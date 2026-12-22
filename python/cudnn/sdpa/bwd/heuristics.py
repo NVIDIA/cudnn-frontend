@@ -110,11 +110,16 @@ def _leads(spec: EngineSpec, facts) -> bool:
     sm103_d256_bwd_thd_offtile_20261031 off it); its dense graphs, which lost on small-work holdout cases in two studies,
     still trail the backend there.
 
-    A measured entry in ``cudnn.sdpa.placement_table`` answers first; the rules above decide every graph without one."""
+    A measured entry in ``cudnn.sdpa.placement_table`` answers first, except where its study is in :data:`SQUARE_ONLY_STUDIES`
+    and the graph is not a full-length square; the rules above decide every other graph."""
     from cudnn.sdpa import placement_table
 
     name = policy_name(spec)
-    measured = placement_table.lookup(_placement_row(spec), facts)
+    row = _placement_row(spec)
+    measured = placement_table.lookup(row, facts)
+    entry = placement_table.matched_entry(row, facts) if measured is not None else None
+    if entry is not None and entry.study.startswith(SQUARE_ONLY_STUDIES) and (facts.s_q != facts.s_kv or _runtime_lengths(facts)):
+        measured = None
     if measured is not None:
         return measured
     if name == "sdpa_bwd_sm100_d128":
@@ -155,7 +160,7 @@ backend declines it (a correctness fallback, not a performance claim) -- except 
 leads the graph's class (:func:`_measured_lead`) or the graph is in the quantized lead box (:func:`_sm100_quantized_leads`)."""
 
 
-SQUARE_ONLY_STUDIES = ("sm80_bwd_square_", "sm120_bwd_", "sm120_det_bwd_", "sm80_det_bwd_", "sm90_bwd_")
+SQUARE_ONLY_STUDIES = ("sm80_bwd_square_", "sm120_bwd_", "sm120_det_bwd_", "sm80_det_bwd_", "sm90_bwd_", "b200_d128_gqa_bwd_")
 """Study name prefixes whose train and holdout timed square graphs only. ``class_key`` excludes squareness (Rule S12: a feature the key does not
 hold), so a non-square graph that one of their entries answers for keeps trailing. A100 under a left window: every square holdout case ran faster
 than the backend, while q < kv ran up to 1.45x slower in the same classes (b12 40/8 d64 q128 kv8960, 7.0 vs 4.8 ms). RTX 5090 (cc 12.0): the
@@ -175,8 +180,12 @@ def _measured_lead(spec: EngineSpec, facts) -> bool:
     entry = placement_table.matched_entry(name, facts)
     if entry is not None and facts.s_q != facts.s_kv and entry.study.startswith(SQUARE_ONLY_STUDIES):
         return False
-    runtime_lengths = (facts.padded and not facts.thd) or facts.seq_q_trim
-    return not runtime_lengths and placement_table.lookup(name, facts) is True
+    return not _runtime_lengths(facts) and placement_table.lookup(name, facts) is True
+
+
+def _runtime_lengths(facts) -> bool:
+    """A BSHD graph whose live lengths are runtime values (a padding mask, or ``seq_len_q`` without one)."""
+    return bool((facts.padded and not facts.thd) or facts.seq_q_trim)
 
 
 SM100_QUANTIZED_ROWS = ("sdpa_bwd_sm100_d128_fp8", "sdpa_bwd_sm100_mxfp8")

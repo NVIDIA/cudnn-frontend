@@ -2511,13 +2511,18 @@ OVERRIDE_UNSAFE_BACKEND_CCS = frozenset({(10, 0), (10, 3)})
 
 
 def _backend_misreads_dense_overrides(facts) -> bool:
-    """A correctness verdict, not a timing one: under execute-time shape overrides the backend's dense half-precision forward
-    plans on these parts read Q/K/V rows past the live length and write O past it, so the live rows of O
-    depend on the declared-but-unused rows. Every FROST plan proposed here honours the override, so FROST leads."""
+    """A correctness verdict, not a timing one: under execute-time shape overrides the backend's dense half-precision causal
+    forward plans on these parts read Q/K/V rows past the live length and write O past it, so non-finite unused rows corrupt
+    the live rows of O. The FROST plans proposed here serve every live length of a causal graph, so FROST leads. A mask-free
+    graph keeps its timed order: FROST refuses a live S_kv off the 128-key tile there, while the backend serves zero-filled
+    unused rows correctly. Windows, bias, dropout and sinks were not probed."""
     return bool(
         facts.shape_overrides
         and tuple(facts.device_cc or ()) in OVERRIDE_UNSAFE_BACKEND_CCS
+        and facts.causal
+        and facts.window_left is None
         and not (facts.thd or facts.has_paged_kv or facts.is_fp8 or facts.is_mxfp8)
+        and not (facts.has_bias or facts.has_dropout or facts.has_sink)
     )
 
 
