@@ -3330,6 +3330,38 @@ def _bf16_of_fp64_by_integers(t):
     return (pattern | (sign << 15)).to(torch.int16).view(torch.bfloat16)
 
 
+def _conv_silu_by_fp32_steps(total, e=None):
+    """The SiLU behind the conv of a linear-attention layer as the reference computes it, written out a second time, one
+    fp32 operation a line: the sum rounded to fp32, ``e`` = ``exp(-x)`` as the fp32 value nearest to it, ``d = 1 + e``,
+    ``r = 1 / d``, ``x * r`` -> ``(the fp32 value, d)``.  Every operation is formed in fp64 from fp32 operands and
+    rounded to fp32 once: 53 bits hold a product of two fp32 values exactly, and a sum or a quotient of two closely
+    enough that its rounding to fp32 is the rounding of the exact result.  Each line is therefore one IEEE fp32
+    operation, whatever the spelling of the function under test.  ``e``: the exponential where the caller forms it
+    another way, an fp32 tensor."""
+    x = total.float()
+    wide = x.double()
+    d = (1 + (torch.exp(-wide).float() if e is None else e).double()).float()
+    r = (1 / d.double()).float()
+    return (wide * r.double()).float(), d
+
+
+def _fp32_sums_of_three_bf16_rows(sums):
+    """Made-up operands of a conv whose sum is a chosen fp32 value: positive fp32 ``sums`` ``[channels]`` -> ``(layer,
+    history [taps, channels], row [1, channels])`` with every tap weight 1.0, so that every product is the operand
+    itself.  The 24 significant bits of a sum are cut into three bytes; each byte at its place is a bf16 value, the
+    upper two are the first two columns of the history, the third column is zero and the lowest byte is the token's
+    row.  Their sum is the fp32 value in either accumulation precision, without a rounding."""
+    from model_samples.providers import GdnParams
+
+    bf16 = torch.bfloat16
+    mantissa, exponent = torch.frexp(sums.double())
+    bits, unit = (mantissa * 2.0**24).to(torch.int64), torch.ldexp(torch.ones_like(mantissa), exponent - 24)
+    parts = [((bits >> shift) & 0xFF).double() * 2.0**shift * unit for shift in (16, 8, 0)]
+    assert all(torch.equal(part.to(bf16).double(), part) for part in parts) and torch.equal(sum(parts), sums.double()), "three bf16 values, the fp32 sum"
+    layer = GdnParams(1, 1, 1, torch.ones(sums.shape[0], 4, dtype=bf16), None, None, None, None, None)
+    return layer, torch.stack((parts[0], parts[1], torch.zeros_like(parts[2]))).to(bf16), parts[2][None].to(bf16)
+
+
 @pytest.mark.cpu_only_test
 def test_the_reference_rounds_an_fp64_value_to_bf16_once():
     """``torch_ref.round_bf16`` takes an fp64 value to the nearest bf16 value, a tie to the even one, in ONE rounding.  The
@@ -3405,13 +3437,17 @@ def test_the_reference_rounds_an_fp64_value_to_bf16_once():
 
 
 @pytest.mark.cpu_only_test
-def test_the_linear_attention_step_of_the_reference_rounds_each_of_its_values_once(monkeypatch):
-    """The four bf16 roundings of the reference's linear-attention step -- the SiLU of the conv, the gate logits, the rows in
-    front of the gated norm, the gated norm -- each go from the accumulation precision to bf16 in one rounding
-    (``torch_ref.round_bf16``).  On made-up rows wide enough to hold values within half an fp32 unit of a midpoint the conv
-    has the bytes of the rounding in integer arithmetic where two roundings -- to fp32, then to bf16, written out -- have
-    others; a step hands that one function its four values in the accumulation precision, and its codes and state are
-    those of the integer rounding at all four."""
+def test_the_linear_attention_step_of_the_reference_computes_the_silu_of_its_conv_in_fp32_and_rounds_its_other_values_once(monkeypatch):
+    """The four bf16 roundings of the reference's linear-attention step.  Three -- the gate logits, the rows in front of
+    the gated norm, the gated norm -- go from the accumulation precision to bf16 in one rounding
+    (``torch_ref.round_bf16``).  The SiLU of the conv is not evaluated in that precision: the sum is rounded to fp32,
+    the SiLU is computed there -- ``1 + exp(-x)``, the reciprocal, the product with the sum -- and that fp32 value is
+    rounded to bf16 once.  On made-up rows wide enough to hold values near a midpoint the conv has the fp32 values of
+    that chain, written out one fp32 operation a line, bit for bit in front of its rounding, and their bf16 values
+    behind it, where the two roundings of the exact value -- to fp32, then to bf16 -- have others, and so has its
+    single rounding in integer arithmetic.  A step hands the one function the conv's SiLU as an fp32 value and its
+    other three values in the accumulation precision, and its codes and state are those of the integer rounding at
+    those three."""
     import torch.nn.functional as F
     from model_samples.providers import GdnParams, torch_ref
     from model_samples.state import RecurrentSlots
@@ -3423,15 +3459,22 @@ def test_the_linear_attention_step_of_the_reference_rounds_each_of_its_values_on
     channels, taps = 1 << 20, 3
     wide = GdnParams(1, 1, 1, draw(channels, taps + 1), None, None, None, None, None)
     slots = RecurrentSlots(torch.zeros(2, 1, 1, 1), draw(2, taps, channels))
-    x, history = draw(1, channels), slots.conv_storage[1].clone()
+    x, history, before = draw(1, channels), slots.conv_storage[1].clone(), slots.conv_storage.clone()
     conv = torch_ref.gdn_conv(x, one_slot, wide, slots, torch.float64)
     products = torch.cat((history.T.float() * wide.conv_weight[:, :taps].float(), (x[0].float() * wide.conv_weight[:, -1].float())[:, None]), dim=1)
     rounded = products.to(torch.bfloat16).double()  # every tap's product rounded to bf16, then summed in fp64: the history first, then the row
-    silu = F.silu(rounded[:, :taps].sum(-1) + rounded[:, -1])
-    want = _bf16_of_fp64_by_integers(silu)
-    assert conv.dtype == torch.float64 and torch.equal(conv[0], want.double()), "the conv's values: the fp64 SiLU rounded once"
-    control = silu.float().to(torch.bfloat16)  # two roundings, to fp32 and then to bf16: a bf16 value, held as one
-    assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
+    total = rounded[:, :taps].sum(-1) + rounded[:, -1]
+    assert int((total.float().double() != total).sum()) > 0, "among these rows a sum is not an fp32 value: the chain starts with its rounding"
+    chain = _conv_silu_by_fp32_steps(total)[0]
+    want = chain.to(torch.bfloat16)  # the fp32 chain, then ONE rounding, to bf16
+    assert conv.dtype == torch.float64 and torch.equal(conv[0], want.double()), "the conv's values: the SiLU of the fp32 sum in fp32, rounded to bf16"
+    front = torch_ref.gdn_conv(x, one_slot, wide, RecurrentSlots(torch.zeros(2, 1, 1, 1), before), torch.float64, rounded=False)
+    assert torch.equal(front[0].float().view(torch.int32), chain.view(torch.int32)), "in front of that rounding: the fp32 chain, bit for bit"
+    silu = F.silu(total)  # the exact value, in fp64
+    for control in (silu.float().to(torch.bfloat16), _bf16_of_fp64_by_integers(silu)):  # two roundings, each cast written out; one rounding
+        assert (
+            control.dtype == want.dtype and int((control != want).sum()) > 0
+        ), "the control: among these rows a rounding of the exact value takes another neighbour"
     assert torch.equal(slots.conv_storage[1], torch.cat((history[1:], x))), "and the history moved on by the row"
     # (2) a step of a small layer: its four roundings, and nothing else, go through the one function
     keys, heads, width, hidden, rows = 2, 4, 16, 48, 3
@@ -3458,23 +3501,29 @@ def test_the_linear_attention_step_of_the_reference_rounds_each_of_its_values_on
     monkeypatch.setattr(torch_ref, "round_bf16", lambda t: (seen.append((t.dtype, tuple(t.shape))), real(t))[1])
     assert all(torch.equal(a, b) for a, b in zip(step(torch.float64), plain))
     shapes = [(rows, layer.qkv_channels), (rows, 2 * heads), (rows, heads, width), (rows, heads, width)]
-    assert seen == [(torch.float64, shape) for shape in shapes], "the conv's SiLU, the logits, the rows in front of the gated norm, the gated norm"
+    handed = [(torch.float32, shapes[0])] + [(torch.float64, shape) for shape in shapes[1:]]
+    assert seen == handed, "the conv's SiLU, an fp32 value; the logits, the rows in front of the gated norm, the gated norm in the accumulation precision"
     seen.clear()
     step(torch.float32)
     assert seen == [(torch.float32, shape) for shape in shapes], "an fp32 reference hands it fp32 values: one rounding as they are"
     monkeypatch.setattr(torch_ref, "round_bf16", lambda t: _bf16_of_fp64_by_integers(t) if t.dtype == torch.float64 else t.to(torch.bfloat16))
-    assert all(torch.equal(a, b) for a, b in zip(step(torch.float64), plain)), "the step's codes and state: those of the integer rounding at its four points"
+    assert all(
+        torch.equal(a, b) for a, b in zip(step(torch.float64), plain)
+    ), "the step's codes and state: those of the integer rounding at its three fp64 points"
 
 
 @pytest.mark.cpu_only_test
-def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_norm_once(monkeypatch):
+def test_the_twin_of_a_prompt_pass_on_its_entries_computes_the_silu_of_its_conv_in_fp32_and_rounds_its_gated_norm_once(monkeypatch):
     """The twin of a prompt pass on its entries forms two of the step's values for a whole pass: the SiLU of the conv
-    (``torch_ref.gdn_conv_rows``) and the gated norm in front of its quantisation (``GdnPromptEntries.normed_of``).  Each goes
-    from the accumulation precision to bf16 in one rounding (``torch_ref.round_bf16``), as the step's own functions round
-    them.  On made-up rows wide enough to hold values within half an fp32 unit of a midpoint both have the bytes of the
-    rounding in integer arithmetic where two roundings -- to fp32, then to bf16, written out -- have others; the conv of a
-    pass with every product rounded is the step's conv token by token, and the gated norm of handed rows is the value the
-    step's gated norm codes."""
+    (``torch_ref.gdn_conv_rows``) and the gated norm in front of its quantisation (``GdnPromptEntries.normed_of``).  Each
+    is formed as the step's own function forms it: the SiLU of the conv in fp32 on the sum rounded to fp32
+    (``1 + exp(-x)``, the reciprocal, the product with the sum), with one rounding to bf16; the gated norm from the
+    accumulation precision to bf16 in one rounding (``torch_ref.round_bf16``).  On made-up rows wide enough to hold
+    values near a midpoint the conv has the bytes of that fp32 chain, written out one operation a line, where two
+    roundings of the exact value -- to fp32, then to bf16 -- and its one rounding in integer arithmetic have others,
+    and the gated norm the bytes of the rounding in integer arithmetic where two roundings have others; the conv of a
+    pass with every product rounded is the step's conv token by token, and the gated norm of handed rows is the value
+    the step's gated norm codes."""
     from types import SimpleNamespace
 
     import torch.nn.functional as F
@@ -3495,12 +3544,16 @@ def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_
             product = line[:, tap : tap + tokens].T * weight[:, tap]
             product = product.to(torch.bfloat16).double() if tap_rounding else product
             total = product if total is None else total + product
-        silu = F.silu(total)
-        want = _bf16_of_fp64_by_integers(silu)
+        want = _conv_silu_by_fp32_steps(total)[0].to(torch.bfloat16)  # the fp32 chain, then ONE rounding, to bf16
         rows = torch_ref.gdn_conv_rows(x, history, wide, tokens, torch.float64, tap_rounding=tap_rounding)
-        assert rows.dtype == torch.bfloat16 and torch.equal(rows.view(torch.int16), want.view(torch.int16)), "the conv of a pass: the fp64 SiLU rounded once"
-        control = silu.float().to(torch.bfloat16)  # two roundings, to fp32 and then to bf16: a bf16 value, held as one
-        assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows two roundings take another neighbour"
+        assert rows.dtype == torch.bfloat16 and torch.equal(
+            rows.view(torch.int16), want.view(torch.int16)
+        ), "the conv of a pass: the SiLU of the fp32 sum in fp32, rounded to bf16"
+        silu = F.silu(total)  # the exact value, in fp64
+        for control in (silu.float().to(torch.bfloat16), _bf16_of_fp64_by_integers(silu)):  # two roundings, each cast written out; one rounding
+            assert (
+                control.dtype == want.dtype and int((control != want).sum()) > 0
+            ), "the control: among these rows a rounding of the exact value takes another neighbour"
     step = torch.cat([torch_ref.gdn_conv(x[token : token + 1], one_slot, wide, slots, torch.float64) for token in range(tokens)])
     assert torch.equal(rows.double(), step), "with every product rounded: the step's conv, token by token"
     # (2) the gated norm of handed rows: 64 rows of 32 value heads, 1,024 wide
@@ -3519,6 +3572,258 @@ def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_its_conv_and_its_gated_
     monkeypatch.setattr(torch_ref, "round_bf16", lambda t: (coded.append(real(t)), coded[-1])[1])
     torch_ref.gdn_norm_quantize(o, z, layer, eps, torch.float64)
     assert len(coded) == 1 and torch.equal(coded[0].flatten(1).view(torch.int16), normed.view(torch.int16)), "the value the step's gated norm codes"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("precision", ["fp64", "ieee-fp32"])
+def test_the_silu_of_the_conv_is_its_fp32_chain_operation_by_operation_where_no_exponential_can_move_it(precision):
+    """The rule of the SiLU behind the conv, pinned down to its operations on constructed sums.  A channel's operands
+    are three bf16 values whose sum is a chosen fp32 value between 2.25 and 9.25 (made up, seeded).  Kept are the sums
+    whose ``d = 1 + e`` is the same fp32 value for every exponential within four fp32 units of the exact one: the value
+    the rule returns for such a sum does not depend on how a library evaluates the exponential, so it is formed here
+    from ``1 / exp(x)`` in fp64, one fp32 operation a line.  The reference returns that fp32 value bit for bit with its
+    last rounding left to the caller (``gdn_conv(rounded=False)``), and its bf16 rounding from the conv of a token and
+    from the conv of a pass (``gdn_conv``, ``gdn_conv_rows``), in both accumulation precisions.  Every neighbouring rule
+    is told apart by kept sums: the division ``x / d`` in place of the multiplication by the reciprocal (other fp32
+    values, and other bf16 values); the exact value rounded to fp32 and then to bf16, and rounded once (other bf16
+    values); the exponential ``2 ** (x * c)`` of an fp32 product with ``c = -log2(e)`` in place of ``exp(-x)`` (other
+    fp32 values)."""
+    import torch.nn.functional as F
+    from model_samples.providers import torch_ref
+    from model_samples.state import RecurrentSlots
+
+    acc, bf16, taps, channels = torch.float64 if precision == "fp64" else torch.float32, torch.bfloat16, 3, 1 << 22
+    sums = (2.25 + 7.0 * torch.rand(channels, dtype=torch.float64, generator=torch.Generator().manual_seed(29))).float()
+    wide = sums.double()
+    # the kept sums: 1 + exp(-x) stands farther from the midpoint of two fp32 values than four fp32 units of the exponential
+    exact = 1 / torch.exp(wide)
+    unit = torch.ldexp(torch.ones_like(exact), torch.frexp(exact).exponent - 24)
+    kept = (((1 + exact) * 2.0**24) % 2 - 1).abs() * 2.0**-24 > 4 * unit
+    assert int(kept.sum()) > channels // 2, "most of the sums"
+    want, d = _conv_silu_by_fp32_steps(sums, e=exact.float())
+    as_bf16 = want.to(bf16)
+
+    def same(got, expected) -> bool:  # bit for bit at the kept sums
+        view = torch.int32 if expected.dtype == torch.float32 else torch.int16
+        return got.dtype == expected.dtype and got.shape == expected.shape and torch.equal(got.view(view)[kept], expected.view(view)[kept])
+
+    def apart(other, expected) -> int:  # the kept sums at which a control has another pattern
+        view = torch.int32 if expected.dtype == torch.float32 else torch.int16
+        return int((other.view(view) != expected.view(view))[kept].sum())
+
+    layer, history, row = _fp32_sums_of_three_bf16_rows(sums)
+    start, one_slot = torch.zeros(2, taps, channels, dtype=bf16), torch.ones(1, dtype=torch.int32)
+    start[1] = history
+    front = torch_ref.gdn_conv(row, one_slot, layer, RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone()), acc, rounded=False)
+    assert front.dtype == acc and torch.equal(front.float().to(acc), front), "in front of the last rounding: fp32 values, held in the accumulation precision"
+    assert same(front[0].float(), want), "the fp32 chain, bit for bit: 1 + exp(-x), the reciprocal, the product with the sum"
+    rounded = torch_ref.gdn_conv(row, one_slot, layer, RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone()), acc)
+    assert (
+        rounded.dtype == acc and torch.equal(rounded.to(bf16).to(acc), rounded) and same(rounded[0].to(bf16), as_bf16)
+    ), "the conv of a token: that value rounded to bf16"
+    past = RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone()).conv[one_slot.long()]  # [1, channels, taps]: a copy
+    for tap_rounding in (False, True):  # every product here is a bf16 value either way
+        assert same(torch_ref.gdn_conv_rows(row, past, layer, 1, acc, tap_rounding=tap_rounding)[0], as_bf16), "the conv of a pass: the same bf16 values"
+    # the neighbouring rules, each told apart by kept sums
+    quotient = (wide / d.double()).float()  # the division x / d, one IEEE fp32 operation
+    assert apart(quotient, want) > 0 and apart(quotient.to(bf16), as_bf16) > 0, "the division is another fp32 value at many sums, another bf16 value at some"
+    silu = F.silu(wide)  # the exact value, in fp64
+    assert apart(silu.float().to(bf16), as_bf16) > 0, "two roundings of the exact value, each cast written out: another bf16 value at some sums"
+    assert apart(_bf16_of_fp64_by_integers(silu), as_bf16) > 0, "one rounding of the exact value: another bf16 value at some sums"
+    product = (wide * struct.unpack("<f", struct.pack("<I", 0xBFB8AA3B))[0]).float()  # x * c in fp32, c the fp32 value of -log2(e)
+    assert apart((1 + torch.exp2(product.double())).float(), d) > 0, "2 ** (x * c) in place of exp(-x): another fp32 value of d at some sums"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("precision", ["fp64", "ieee-fp32"])
+def test_the_silu_of_the_conv_takes_the_even_neighbour_where_the_sum_of_the_conv_is_a_bf16_midpoint(precision):
+    """The tie the reference models at the SiLU of the conv, constructed.  A channel's four rounded products sum to
+    ``lower + 1/16``, the midpoint of the neighbouring bf16 values ``lower = k / 8`` and ``upper = (k + 1) / 8`` between
+    20 and 30.125.  The SiLU of that sum lies less than half an fp32 unit under it, and at a sum this large the fp32
+    chain the reference computes returns the sum itself (``1 + exp(-x)`` is 1 in fp32): its fp32 value is the midpoint.
+    The reference rounds that fp32 value to bf16: it returns the neighbour whose pattern is even -- the upper one where
+    ``k`` is odd -- where one rounding of the exact value returns the lower one.  Held at every entry of the two
+    functions that return this value, in both accumulation precisions: the conv of a token with its last rounding
+    (``gdn_conv``); the same with that rounding left to the caller, which makes it in one call for both tokens
+    (``rounded=False``); and the conv of a whole pass at its entry's rounding points and at the chain's
+    (``gdn_conv_rows``).  With fp32 accumulation the sum, its SiLU and the midpoint are one fp32 value."""
+    import torch.nn.functional as F
+    from model_samples.providers import GdnParams, torch_ref
+    from model_samples.state import RecurrentSlots
+
+    acc, bf16 = torch.float64 if precision == "fp64" else torch.float32, torch.bfloat16
+    k = torch.stack((torch.arange(160, 240), torch.arange(161, 241))).double()  # [tokens, channels]: token 1 sits on the next bf16 value, of the other parity
+    tokens, channels, taps = k.shape[0], k.shape[1], 3
+    lower, upper, odd = k / 8, (k + 1) / 8, k % 2 == 1
+    midpoint, even = lower + 0.0625, torch.where(odd, upper, lower)
+    # a token's sum is the row in front of it plus its own row: 1/16 + lower, then lower + 3/16 = the next bf16 value + 1/16
+    layer = GdnParams(1, 1, 1, torch.tensor([0.0, 0.0, 1.0, 1.0]).repeat(channels, 1).to(bf16), None, None, None, None, None)
+    x = torch.stack((lower[0], torch.full((channels,), 0.1875, dtype=torch.float64))).to(bf16)
+    start = torch.zeros(2, taps, channels, dtype=bf16)
+    start[1, -1] = 0.0625
+    one_slot = torch.ones(1, dtype=torch.int32)
+    # the tie itself: one rounding of the exact value takes the lower neighbour, the fp32 value the even one -- another value on every odd ``k``
+    silu = F.silu(midpoint)
+    assert bool((silu < midpoint).all()) and torch.equal(silu.float().double(), midpoint), "under the midpoint in fp64, the midpoint in fp32"
+    assert torch.equal(_bf16_of_fp64_by_integers(silu).double(), lower), "one rounding of the fp64 value: the lower neighbour"
+    assert torch.equal(_conv_silu_by_fp32_steps(midpoint)[0].double(), midpoint), "the fp32 chain, written out: the sum itself, the midpoint"
+    assert torch.equal(silu.float().to(bf16).double(), even), "the midpoint rounded to bf16: the even neighbour"
+    assert int((even != lower).sum()) == int(odd.sum()) == channels, "the two differ on half of the channels of each token"
+
+    def same(got, want) -> bool:  # values that are bf16 values, against the expected ones in fp64
+        return got.shape == want.shape and torch.equal(got.double(), want)
+
+    # the conv of a token with its last rounding
+    pool = RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone())
+    for token in range(tokens):
+        c = torch_ref.gdn_conv(x[token : token + 1], one_slot, layer, pool, acc)
+        assert c.dtype == acc and same(c[0], even[token]), "the conv of a token: the fp32 value rounded, the even neighbour"
+    assert torch.equal(pool.conv_storage[1], torch.cat((start[1, tokens:], x))), "and the history moved on by the two rows"
+    # the last rounding left to the caller: the value in front of it is the fp32 value, and one call rounds both tokens
+    pool, front = RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone()), []
+    for token in range(tokens):
+        front.append(torch_ref.gdn_conv(x[token : token + 1], one_slot, layer, pool, acc, rounded=False))
+        assert front[-1].dtype == acc and same(front[-1][0], midpoint[token]), "in front of the last rounding: the fp32 value, the midpoint"
+    together = torch_ref.round_bf16(torch.stack(front, dim=1))  # [1, tokens, channels] in the accumulation precision
+    assert together.dtype == bf16 and same(together[0], even), "rounded by the caller, both tokens in one call: the same bf16 values"
+    assert torch.equal(pool.conv_storage[1], torch.cat((start[1, tokens:], x))), "the history moves on all the same"
+    # the conv of a whole pass, at the entry's rounding points and at the chain's (every product here is a bf16 value either way)
+    history = RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone()).conv[one_slot.long()]  # [1, channels, taps]: a copy
+    for tap_rounding in (False, True):
+        rows = torch_ref.gdn_conv_rows(x, history, layer, tokens, acc, tap_rounding=tap_rounding)
+        assert rows.dtype == bf16 and same(rows, even), "the conv of a pass: the fp32 value rounded, the even neighbour"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("precision", ["fp64", "ieee-fp32"])
+@pytest.mark.parametrize("group_rows, tokens", [(None, 11), (12, 12), (12, 11)], ids=["one-group", "whole-groups", "groups-and-a-part"])
+def test_the_silu_of_the_conv_rounded_once_a_group_of_tokens_is_its_token_by_token_value_at_every_tie(monkeypatch, group_rows, tokens, precision):
+    """The SiLU of the conv with its last rounding left to the caller (``gdn_conv(rounded=False)``) and made once a group
+    of tokens (``fe._RoundedByGroup``) is, value for value, what the conv of a token returns with that rounding made
+    (``rounded=True``); and so is the conv of a pass (``gdn_conv_rows``) called part by part on the history the part
+    before left.  Held on a pass of three sequences in which EVERY value is the constructed tie -- a sum that is the
+    midpoint of two bf16 values between 20 and 30, where the fp32 chain returns the sum itself and one rounding of the
+    exact value takes another neighbour than the rounding of that fp32 value on half of the values -- with the pass
+    inside one group, in whole groups, and in groups and a part of one, in both accumulation precisions."""
+    import torch.nn.functional as F
+    from model_samples.providers import GdnParams, fe, torch_ref
+    from model_samples.state import RecurrentSlots
+
+    sequences, channels, taps, acc, bf16 = 3, 64, 3, torch.float64 if precision == "fp64" else torch.float32, torch.bfloat16
+    if group_rows is not None:
+        monkeypatch.setattr(fe, "ROUNDING_GROUP_ROWS", group_rows)
+    per_group = max(1, fe.ROUNDING_GROUP_ROWS // sequences)
+    parts = [min(per_group, tokens - first) for first in range(0, tokens, per_group)]
+    assert parts == {(None, 11): [11], (12, 12): [4, 4, 4], (12, 11): [4, 4, 3]}[group_rows, tokens], "the tokens of each group"
+    # token t of sequence s sums the row in front of it and its own to (k + t) / 8 + 1/16 with k = 160 + channel + s: an even
+    # token's row is (k + t / 2) / 8, an odd token's (t + 2) / 16, and the column in front of the pass 1/16
+    first = (160 + torch.arange(channels)[None, :] + torch.arange(sequences)[:, None]).double()  # [sequences, channels]
+    xs = torch.stack([(first + t // 2) / 8 if t % 2 == 0 else torch.full_like(first, (t + 2) / 16) for t in range(tokens)], dim=1).to(bf16)
+    k = first[:, None, :] + torch.arange(tokens)[None, :, None]  # [sequences, tokens, channels]
+    lower, midpoint, even = k / 8, k / 8 + 0.0625, torch.where(k % 2 == 1, (k + 1) / 8, k / 8)
+    layer = GdnParams(1, 1, 1, torch.tensor([0.0, 0.0, 1.0, 1.0]).repeat(channels, 1).to(bf16), None, None, None, None, None)
+    start = torch.zeros(sequences + 1, taps, channels, dtype=bf16)
+    start[1:, -1] = 0.0625
+    slot_ids = torch.arange(1, sequences + 1, dtype=torch.int32)
+    silu = F.silu(midpoint)
+    assert torch.equal(_bf16_of_fp64_by_integers(silu).double(), lower) and torch.equal(silu.float().to(bf16).double(), even), "the tie at every value"
+    assert torch.equal(_conv_silu_by_fp32_steps(midpoint)[0].double(), midpoint), "the fp32 chain, written out: the sum itself at every value"
+    assert 0 < int((even != lower).sum()) < even.numel(), "one rounding of the exact value takes another neighbour on a part of the values"
+    # token by token, the last rounding made
+    pool = RecurrentSlots(torch.zeros(sequences + 1, 1, 1, 1), start.clone())
+    step = torch.stack([torch_ref.gdn_conv(xs[:, t], slot_ids, layer, pool, acc) for t in range(tokens)], dim=1)  # [sequences, tokens, channels]
+    assert step.dtype == acc and torch.equal(step.double(), even), "token by token: the fp32 value rounded, the even neighbour"
+    step = step.to(bf16)
+    # the last rounding left to the caller and made once a group
+    grouped, group = RecurrentSlots(torch.zeros(sequences + 1, 1, 1, 1), start.clone()), fe._RoundedByGroup(sequences)
+    for t in range(tokens):
+        group.take(torch_ref.gdn_conv(xs[:, t], slot_ids, layer, grouped, acc, rounded=False))
+    rows = group.rows()
+    assert [part.shape[1] for part in group.rounded] == parts, "one rounding a group"
+    assert rows.dtype == bf16 and torch.equal(rows.view(torch.int16), step.flatten(0, 1).view(torch.int16)), "once a group: the token-by-token bytes"
+    assert torch.equal(grouped.conv_storage.view(torch.int16), pool.conv_storage.view(torch.int16)), "and the same history behind the pass"
+    # the conv of a pass, part by part on the history the part before left
+    for tap_rounding in (False, True):  # every product here is a bf16 value either way
+        history, done, of_parts = RecurrentSlots(torch.zeros(sequences + 1, 1, 1, 1), start.clone()).conv[slot_ids.long()], 0, []
+        for part in parts:
+            x = xs[:, done : done + part]
+            of_parts.append(torch_ref.gdn_conv_rows(x.flatten(0, 1), history, layer, part, acc, tap_rounding=tap_rounding).unflatten(0, (sequences, part)))
+            history, done = torch.cat((history, x.transpose(1, 2)), dim=2)[:, :, -taps:], done + part
+        of_pass = torch.cat(of_parts, dim=1)
+        assert of_pass.dtype == bf16 and torch.equal(of_pass.view(torch.int16), step.view(torch.int16)), "the conv of a pass: the token-by-token bytes"
+
+
+@pytest.mark.cpu_only_test
+def test_the_other_values_of_the_linear_attention_step_keep_their_single_rounding_at_a_constructed_tie():
+    """The values of the reference's linear-attention step that take ONE rounding -- the gate logits, the rows in
+    front of the gated norm, the gated norm, and the gated norm of the twin of a prompt pass on its entries -- on
+    operands constructed so that the fp64 value lies less than half an fp32 unit from the midpoint of two bf16 values,
+    on the side of the neighbour whose pattern is odd.  Each returns that nearer neighbour: one rounding.  Two
+    roundings -- to fp32, then to bf16, written out -- return the even one, and the step's 8-bit codes would be
+    others.  Beside every such value stands one on the even neighbour's side, where one rounding and two agree."""
+    from types import SimpleNamespace
+
+    from model_samples.providers import GdnParams, torch_ref
+    from model_samples.state import RecurrentSlots
+
+    bf16, f64 = torch.bfloat16, torch.float64
+    twice = lambda t: t.float().to(bf16).double()  # noqa: E731  the control: two roundings, each cast written out
+    heads, width, hair, scale, eps = 4, 4, 2.0**-26, 123 / 128, 1e-6  # the hair: an eighth of an fp32 unit at 1
+    # the fp64 value as three terms, each a bf16 value: around the midpoint of 1 and 1 + 2^-7 or of 1 + 2^-7 and 1 + 2^-6
+    terms = torch.tensor([[1.0, 2.0**-8, hair], [1.0, 3 * 2.0**-8, -hair], [-1.0, -(2.0**-8), -hair], [1.0, 2.0**-8, -hair]], dtype=f64)
+    one = torch.tensor([1.0078125, 1.0078125, -1.0078125, 1.0], dtype=f64)  # one rounding: the nearer neighbour
+    two = torch.tensor([1.0, 1.015625, -1.0, 1.0], dtype=f64)  # two roundings: the even neighbour
+    exact = terms.sum(-1)
+    assert torch.equal(terms.to(bf16).double(), terms) and torch.equal(_bf16_of_fp64_by_integers(exact).double(), one) and torch.equal(twice(exact), two)
+    layer = GdnParams(
+        1,
+        heads,
+        width,
+        None,
+        torch.zeros(heads),
+        torch.zeros(heads, dtype=bf16),
+        torch.tensor([17 / 16, 13 / 16, -17 / 16, 1.0]).to(bf16),
+        terms.repeat(2, 1).to(bf16),
+        torch.tensor([scale]),
+        scale,
+    )
+    one_slot = torch.ones(1, dtype=torch.int32)
+    # (1) the gate logits: a hidden row of ones, so that a logit is the sum of its weights
+    hidden = torch.ones(1, terms.shape[1], dtype=bf16)
+    logits = torch_ref.gdn_gates(hidden, layer, f64)
+    assert logits.dtype == f64 and torch.equal(logits[0], one.repeat(2)), "the gate logits: one rounding of the fp64 value"
+    front = torch_ref.gdn_gates(hidden, layer, f64, rounded=False)
+    assert torch.equal(front[0], exact.repeat(2)), "left to the caller: the fp64 value itself, no fp32 value in between"
+    assert torch.equal(torch_ref.round_bf16(front).double()[0], one.repeat(2)), "and the caller's rounding of it: one rounding"
+    # (2) the rows in front of the gated norm.  The query and the key are (2^40, 0, 0, 0), so the scaled query is (1/2, 0, 0, 0)
+    # and the key (1, 0, 0, 0) exactly; alpha logits of -1000 leave the state undecayed and beta logits of 0 write half of the
+    # difference.  Element i of every head's row is then (state[i, 0] + value[i]) / 4, exactly
+    state = torch.zeros(2, heads, width, width)
+    state[1, :, :, 0] = (4 * (terms[:, 0] + terms[:, 1])).float()
+    large = torch.tensor([2.0**40, 0.0, 0.0, 0.0], dtype=f64)
+    c = torch.cat((large, large, (4 * terms[:, 2]).repeat(heads)))[None]  # [1, (2 + heads) * width]: the query, the key, the values
+    ba = torch.cat((torch.zeros(heads, dtype=f64), torch.full((heads,), -1000.0, dtype=f64)))[None]  # the beta logits first
+    assert torch.equal(c.to(bf16).double(), c) and torch.equal(state.double()[1, 0, :, 0] / 4 + c[0, 2 * width : 3 * width] / 4, exact)
+    pool = RecurrentSlots(state.clone(), torch.zeros(2, 3, layer.qkv_channels, dtype=bf16))
+    rows = torch_ref.gdn_recurrence(c, ba, one_slot, layer, pool, f64)
+    assert rows.dtype == bf16 and torch.equal(rows[0].double(), one.expand(heads, width)), "the rows in front of the gated norm: one rounding"
+    # (3) the gated norm.  A row of 2^40 norms to ones exactly, and the SiLU of a gate of 19 or 25 is the gate less a hair: the
+    # value is a weight times the gate -- 323/16 or 325/16, the midpoint of two bf16 values -- less that hair
+    o = torch.full((1, heads, width), 2.0**40, dtype=bf16)
+    z = torch.tensor([19.0, 25.0, 19.0, 0.0]).to(bf16).expand(1, heads, width)
+    one_norm = torch.tensor([20.125, 20.25, -20.125, 0.0], dtype=f64).repeat(heads)  # one rounding: the nearer neighbour
+    two_norm = torch.tensor([20.25, 20.25, -20.25, 0.0], dtype=f64).repeat(heads)  # two roundings: the even neighbour
+    gate = z.double()
+    value = ((o.double() * torch.rsqrt(o.double().square().mean(-1, keepdim=True) + eps)) * layer.norm_weight.double()) * (gate / (1 + torch.exp(-gate)))
+    assert torch.equal(_bf16_of_fp64_by_integers(value).double().flatten(), one_norm) and torch.equal(twice(value).flatten(), two_norm)
+    twin = SimpleNamespace(params=layer, gate=z, eps=eps, acc=f64)  # what the method reads of its twin
+    normed = torch_ref.GdnPromptEntries.normed_of(twin, o)
+    assert normed.dtype == bf16 and torch.equal(normed[0].double(), one_norm), "the gated norm of the twin of a pass: one rounding"
+    # the step codes that value under a scale that puts the two neighbours on either side of a midpoint of two 8-bit codes
+    codes = torch_ref.gdn_norm_quantize(o, z, layer, eps, f64).codes
+    coded = codes.view(torch.float8_e4m3fn).double()[0]
+    assert torch.equal(coded, torch.tensor([20.0, 22.0, -20.0, 0.0], dtype=f64).repeat(heads)), "the step's codes: those of one rounding"
+    assert torch.equal((two_norm.float() / scale).to(torch.float8_e4m3fn).double(), torch.tensor([22.0, 22.0, -22.0, 0.0], dtype=f64).repeat(heads))
 
 
 def _prompt_layer(sequences, tokens, heads, seed=7):
@@ -3555,26 +3860,30 @@ def _prompt_layer(sequences, tokens, heads, seed=7):
 def _chain_in_front_of_the_recurrence(x, hidden, slot_ids, p, history, tokens, acc):
     """The reference chain in front of the recurrence for every token of a pass in turn, written out a second time: the
     conv with its SiLU over the history, which moves on with the token, and the beta / alpha projection, each at the
-    decode step's shapes and each rounded to bf16 ONCE -- an fp64 value by this module's rounding in integer arithmetic,
-    an fp32 value by its cast.  ``history`` ``[slots, taps, channels]`` is read and not written.  -> ``(c [rows,
-    channels], ba [rows, 2 V], the history behind the pass, twice)``: the first two bf16, sequence by sequence;
-    ``twice`` counts, for the conv and for the logits, the values two roundings -- to fp32, then to bf16 -- take to
-    another bf16 value."""
+    decode step's shapes.  The SiLU of the conv is the fp32 chain on the sum rounded to fp32, written out one operation
+    a line, and that fp32 value rounded to bf16 once; the logits are rounded to bf16 ONCE -- an fp64 value by this
+    module's rounding in integer arithmetic, an fp32 value by its cast.  ``history`` ``[slots, taps, channels]`` is read
+    and not written.  -> ``(c [rows, channels], ba [rows, 2 V], the history behind the pass, apart)``: the first two
+    bf16, sequence by sequence; ``apart`` counts the values a control takes to another bf16 value -- for the conv, one
+    rounding of the SiLU evaluated in the accumulation precision; for the logits, two roundings, to fp32 and then to
+    bf16."""
     import torch.nn.functional as F
 
     bf16 = torch.bfloat16
     once = _bf16_of_fp64_by_integers if acc == torch.float64 else (lambda t: t.to(bf16))
     idx, history, weight = slot_ids.long(), history.clone(), p.conv_weight.float()
     xs, hs = x.unflatten(0, (-1, tokens)), hidden.unflatten(0, (-1, tokens))
-    c, ba, twice = [], [], [0, 0]
+    c, ba, apart = [], [], [0, 0]
     for t in range(tokens):
         taps = history.transpose(1, 2)[idx].float()
         conv = (taps * weight[:, : taps.shape[-1]]).to(bf16).to(acc).sum(-1) + (xs[:, t].float() * weight[:, -1]).to(bf16).to(acc)
-        for at, (rounded, value) in enumerate(((c, F.silu(conv)), (ba, hs[:, t].to(acc) @ p.ba_weight.to(acc).T))):
-            rounded.append(once(value))
-            twice[at] += int((value.float().to(bf16) != rounded[-1]).sum())
+        c.append(_conv_silu_by_fp32_steps(conv)[0].to(bf16))
+        apart[0] += int((c[-1] != once(F.silu(conv))).sum())
+        logits = hs[:, t].to(acc) @ p.ba_weight.to(acc).T
+        ba.append(once(logits))
+        apart[1] += int((ba[-1] != logits.float().to(bf16)).sum())
         history[idx] = torch.cat((history[idx][:, 1:], xs[:, t][:, None]), dim=1)
-    return torch.stack(c, dim=1).flatten(0, 1), torch.stack(ba, dim=1).flatten(0, 1), history, twice
+    return torch.stack(c, dim=1).flatten(0, 1), torch.stack(ba, dim=1).flatten(0, 1), history, apart
 
 
 def _block_of_a_pass(entries, precision, handed, conv=None):
@@ -3619,12 +3928,16 @@ def test_a_block_of_a_prompt_pass_hands_its_operation_the_chains_bytes_whatever_
     """A block of a prompt pass forms the chain's values in front of the operation token by token at the decode step's
     shapes and leaves their last rounding to one call for a group of tokens (``fe.ROUNDING_GROUP_ROWS`` rows of the pass
     at most).  What it hands the operation -- the conv's rows as queries, keys and values, and the beta / alpha logits
-    -- has the bytes of the chain token by token: of the chain written out here, with one rounding in integer
-    arithmetic, and of the chain's own functions as the decode step calls them.  Held for three sequences on made-up
-    rows wide enough that two roundings take another bf16 value at both sites, in both accumulation precisions, for
-    both blocks of a pass, with the pass inside one group, in whole groups, in groups and a part of one, and in groups
-    of one token where the sequences alone are more rows than a group.  The history of the conv behind the pass is the
-    chain's as well: the last columns of the history in front of it and the rows of the pass."""
+    -- has the bytes of the chain token by token: of the chain written out here -- the SiLU of the conv as its fp32
+    chain with one rounding to bf16, the logits with one rounding in integer arithmetic -- and of the chain's own
+    functions as the decode step calls them.  Held for three sequences on made-up rows wide enough that a control takes
+    other bf16 values at both sites with fp64 accumulation (one rounding of the exact SiLU of the conv; two roundings
+    of the logits), in both accumulation precisions, for both blocks of a pass, with the pass
+    inside one group, in whole groups, in groups and a part of one, and in groups of one token where the sequences
+    alone are more rows than a group.  The history of the conv behind the pass is the chain's as well: the last columns
+    of the history in front of it and the rows of the pass.  On the row of the entries a run that accumulates in fp64
+    makes the logits in ONE call of the chain's function over the rows of the pass, not token by token: they are held
+    to the same bytes."""
     from model_samples.providers import fe, torch_ref
     from model_samples.state import RecurrentSlots
 
@@ -3639,11 +3952,11 @@ def test_a_block_of_a_prompt_pass_hands_its_operation_the_chains_bytes_whatever_
     x, z, hidden, slot_ids, params, slots = _prompt_layer(sequences, tokens, 1 << 15)
     assert not x.is_contiguous() and x.shape == (sequences * tokens, params.qkv_channels), "the rows of the pass: a view of a wider slab"
     before = slots.conv_storage.clone()
-    c, ba, history, twice = _chain_in_front_of_the_recurrence(x, hidden, slot_ids, params, before, tokens, acc)
+    c, ba, history, apart = _chain_in_front_of_the_recurrence(x, hidden, slot_ids, params, before, tokens, acc)
     if acc == torch.float64:
-        assert min(twice) > 0, "the control: among these rows two roundings take another neighbour, of the conv's values and of the logits"
+        assert min(apart) > 0, "the controls: among these rows a rounding of the exact SiLU and two roundings of a logit take another neighbour"
     else:
-        assert twice == [0, 0], "an fp32 value takes one rounding to bf16 either way"
+        assert apart[1] == 0, "an fp32 logit takes one rounding to bf16 either way"
     # the chain's own functions, token by token as the decode step calls them, on a pool of their own
     pool = RecurrentSlots(slots.state.clone(), before.clone())
     xs, hs = x.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
@@ -3673,8 +3986,10 @@ def test_the_roundings_of_a_prompt_pass_are_one_call_a_group_and_do_not_grow_wit
     site -- the conv's SiLU and the logits; on the row of the entries the logits alone -- whatever its token count: 2,
     64 and 512 tokens of two sequences are the same number of calls.  A longer pass is one call a group and site, a
     group ``fe.ROUNDING_GROUP_ROWS`` rows of the pass at most, so the largest pass is eight calls a site and no call
-    holds more than a group in the accumulation precision.  The gated norm behind the operation, where the block
-    makes it with the chain, is its one call for the pass, as before."""
+    holds more than a group in the accumulation precision.  One site is not rounded by group: on the row of the
+    entries a run that accumulates in fp64 makes the logits in ONE call of the chain's function over the rows of the
+    pass, so their rounding is one call a pass, of the pass's rows, at every token count.  The gated norm behind the
+    operation, where the block makes it with the chain, is its one call for the pass, as before."""
     from model_samples.providers import fe, torch_ref
     from model_samples.qwen_dense import configs
 
@@ -3693,19 +4008,23 @@ def test_the_roundings_of_a_prompt_pass_are_one_call_a_group_and_do_not_grow_wit
         per_group = fe.ROUNDING_GROUP_ROWS // sequences
         groups = [min(per_group, tokens - first) for first in range(0, tokens, per_group)]
         logits = [(acc, (sequences, group, 2 * heads)) for group in groups]
-        if entries:
-            return logits
+        if entries:  # under fp64 accumulation one call of the chain's function for the pass: its rows as they stand
+            return [(acc, (sequences * tokens, 2 * heads))] if one_call else logits
         silu = [(acc, (sequences, group, params.qkv_channels)) for group in groups]
         return [call for pair in zip(silu, logits) for call in pair] + [(acc, (sequences * tokens, heads, params.head_dim))]
 
+    one_call = entries and acc == torch.float64  # the logits of the entries' row: one call of the chain's function for the pass, not one a group
     sites = 1 if entries else 3  # the logits; on the row of the operation alone the conv's SiLU in front of them and the gated norm behind
     for tokens in (2, 64, 512):
         calls, params = roundings(tokens)
         assert len(calls) == sites and calls == expected(tokens, params), tokens
     calls, params = roundings(1300)  # 2,600 rows: two groups and a part of one
-    assert calls == expected(1300, params) and len(calls) == (3 if entries else 7), "one call a group and site, never one a token"
+    assert calls == expected(1300, params) and len(calls) == (1 if one_call else 3 if entries else 7), "one call a group and site, never one a token"
     in_front = calls if entries else calls[:-1]
-    assert all(shape[0] * shape[1] <= fe.ROUNDING_GROUP_ROWS for _, shape in in_front), "no call holds more than a group"
+    if one_call:
+        assert in_front == [(acc, (2600, 2 * heads))] and 2600 <= configs.PASS_ROWS, "the one call holds the rows of the pass, which a pass bounds"
+    else:
+        assert all(shape[0] * shape[1] <= fe.ROUNDING_GROUP_ROWS for _, shape in in_front), "no call holds more than a group"
 
 
 @pytest.mark.cpu_only_test

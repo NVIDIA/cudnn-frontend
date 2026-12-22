@@ -177,14 +177,14 @@ def _check(name, reference, actual, tolerance):
     )
 
 
-def _assert_all_ranks(ok, message, device):
+def _assert_all_ranks(ok: bool, message: str, device: torch.device, *, check: str = "check") -> None:
     """``assert ok, message`` on every rank together: the failures are counted over the ranks first (an all-reduce),
     so a check that fails on some ranks fails it on all of them instead of leaving the others in the next collective
     (the next call's kernels, or the next test's prepare)."""
     failed = torch.tensor(0 if ok else 1, dtype=torch.int32, device=device)
     dist.all_reduce(failed)
     failed = int(failed.item())
-    assert failed == 0, f"{message if not ok else 'passed on this rank'} (failed on {failed} of {dist.get_world_size()} ranks)"
+    assert failed == 0, f"{message if not ok else 'passed on this rank'} ({check} failed on {failed} of {dist.get_world_size()} ranks)"
 
 
 def _config():
@@ -232,6 +232,15 @@ def test_forward_backward(group, case):
         quantized = cutemok_quantize_weights(*routed)
         assert isinstance(quantized, TupleDict) and list(quantized.keys()) == ["forward_weights", "backward_weights"]
         forward_routed, backward_routed = quantized
+        # The columnwise pass must match rowwise quantization of the explicit transpose, including the scale bytes.
+        rowwise, _ = cutemok_quantize_weights(*(w.transpose(1, 2).contiguous() for w in routed))  # Gate/Up [E,H,I], Down [E,I,H]
+        mismatches = []
+        for name, actual, expected in zip(("gate", "up", "down"), backward_routed, rowwise, strict=True):
+            try:
+                assert_bitwise(dict(payload=actual[-2], scale=actual[-1]), dict(payload=expected[0], scale=expected[1]), name)
+            except AssertionError as error:
+                mismatches.append(str(error))
+        _assert_all_ranks(not mismatches, "; ".join(mismatches), device, check="MXFP8 transpose")
     elif case == "split_weights":
         # One allocation per expert: a combined FC1 [2I, H] (gate rows first) and FC2 [H, I], each with an FP32
         # main_grad of its own; the shared expert's main_grads are three FP32 buffers.

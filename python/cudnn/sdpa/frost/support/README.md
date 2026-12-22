@@ -86,8 +86,8 @@ body (paged THD, or nonpaged THD with split-KV); the native `sdpa_fwd_sm107_d256
 error does not name 20570 ([SM107](sm107.md#runtime-attn_scale)). Bind the scale as a constant there. Backend plans
 follow the same contract. From cuDNN 9.30.0, the engines that fold the scale into the softmax
 decline a constant scale <= 0 at build, and FROST serves it; they reject a runtime one at execute ("SDPA requires a finite,
-positive attention scale"), and the frontend raises the same `ValueError` from exactly that rejection. Earlier backends,
-including early 9.30.0 builds, compute NaN or wrong values. The SM80 forward backend engines 1 and 8 serve any sign. Detector:
+positive attention scale"), and the frontend raises the same `ValueError` from exactly that rejection. Earlier backends
+compute NaN or wrong values. The SM80 forward backend engines 1 and 8 serve any sign. Detector:
 `test_sdpa_backend_runtime_scale.py`.
 
 ## Compile target on a host with different GPUs
