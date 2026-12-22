@@ -1153,6 +1153,29 @@ def test_a_tensor_one_side_alone_hands_over_fails_its_block(band):
 
 
 @pytest.mark.cpu_only_test
+def test_the_line_of_a_block_names_one_element_and_a_tensor_of_none_that_one_side_alone_hands_over():
+    """The line of a block that failed because one side alone handed a tensor over says so by the count of its elements: in
+    the singular for one element, and with a count of 0 for a tensor of no element -- nothing was compared with that
+    tensor either, the block fails for it, and never without words.  In every band without a judge of its own, from
+    either side."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+
+    ref = torch.arange(1, 9, dtype=torch.float32).view(2, 4).to(torch.bfloat16)
+    one, none = ref[:1, :1], ref[:0]
+    for band in ("bf16_rounding", "bf16_rounding_row", "bf16_unit", "bitwise"):
+        for surplus, said in ((one, "1 ELEMENT"), (none, "0 ELEMENTS")):
+            for out, twin_out in (((ref.clone(),), (ref, surplus)), ((ref.clone(), surplus.clone()), (ref,))):
+                stats = tie_out.BlockStats(band, calls=1)
+                tie_out.BlockTap._judge(stats, out, twin_out, [], [])
+                held, _, lines = tie_out._block_lines(SimpleNamespace(calls=1, stats={"a block": stats}), "fp64")
+                assert not stats.ok and not held, (band, lines)
+                assert lines[1].endswith(f"; {said} OF TENSORS THAT ONE SIDE ALONE HANDED OVER  [band: {band}]  FAIL"), (band, lines)
+                assert (stats.unpaired_tensors, stats.unpaired) == (1, surplus.numel()), (band, lines)
+
+
+@pytest.mark.cpu_only_test
 def test_the_token_check_has_a_declared_band_and_can_fail():
     """The logits band is declared in bf16 units of the run's largest reference logit, not taken from the run's own distance:
     a band that follows the distance forces the tokens to be equal at every decidable step and can never fail."""

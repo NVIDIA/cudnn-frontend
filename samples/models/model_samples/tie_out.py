@@ -597,6 +597,7 @@ class BlockStats:
     #: of a band without a judge of its own: the elements of the tensors one side of a call handed the comparison beyond the other side's
     #: count.  Nothing was compared with them, and they fail the block
     unpaired: int = 0
+    unpaired_tensors: int = 0  # ... and those tensors: one of no element adds nothing to ``unpaired`` and fails the block all the same
     #: gate_fp8, add_norm_quant: bytes (elements) that are the code of neither bf16 value around the judged value; row_quantize_fp4: block
     #: scales that are not the twin's byte and codes outside their bracket
     outside: int = 0
@@ -817,8 +818,8 @@ class BlockStats:
             )
         share = self.off_by_one / max(self.elements, 1)
         state = "" if self.state_equal else "; STATE DIFFERS"
-        if self.unpaired:
-            state += f"; {self.unpaired:,} ELEMENTS OF TENSORS THAT ONE SIDE ALONE HANDED OVER"
+        if self.unpaired_tensors:  # also where they hold no element: the block failed for them, and its line says so
+            state += f"; {self.unpaired:,} ELEMENT{'S' if self.unpaired != 1 else ''} OF TENSORS THAT ONE SIDE ALONE HANDED OVER"
         if self.band == "bitwise":  # a band of bytes: how many of the compared outputs' bytes are not the reference's
             return f"{self.total_bytes:,} bytes, {self.total_bytes - self.equal_bytes:,} of them not the reference's{state}{loud}"
         return f"largest distance {self.worst_units:.2f} bf16 units; {share:.1%} of elements differ by one unit{state}{loud}"
@@ -1033,6 +1034,7 @@ class BlockTap:
             return
         if len(out) != len(ref):  # one side handed the comparison fewer tensors: none may go unjudged, whatever the band
             stats.ok = False
+            stats.unpaired_tensors += abs(len(out) - len(ref))
             stats.unpaired += sum(t.numel() for t in (*out[len(ref) :], *ref[len(out) :]))
         for o, r in zip(out, ref):
             if o.is_floating_point():
