@@ -580,10 +580,11 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   launch after it must wait for.
 - A scale element a kernel reads ahead of its dependent-launch wait is a constant no launch writes. A fill on the device
   inside a call (`torch.full`) is a launch that writes it, directly in front of the entry's: sound only where the
-  entry's page says the kernel reads the element below its wait (`cudnn.SwigluFp4Decode`: `alpha`,
-  `out_global_scale`). Every other such element is made before the call; a host tensor copied over in the first call
-  that meets a new scale is complete when the launch starts, but the copy waits for the stream (rule 4), once per
-  value. Detector: the entry's page, under dependent launch, names what the kernel reads ahead of its wait.
+  entry's launch is an ordinary one, or its page says the kernel reads the element below its wait
+  (`cudnn.SwigluFp4Decode`: `alpha`, `out_global_scale`). Every other such element is made before the call; a host
+  tensor copied over in the first call that meets a new scale is complete when the launch starts, but the copy waits
+  for the stream (rule 4), once per value. Detector: the entry's page, under dependent launch, names what the kernel
+  reads ahead of its wait.
 - A launch issued while a launch sequence is recorded does not run until a replay. Make no device element there: an
   adapter refuses a scale it has not met, as the recording refuses a host tensor copied over, and the element is made
   by a call in front of the recording (the load's warm-up steps call every block of every plan it records). Detector:
