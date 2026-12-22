@@ -3105,7 +3105,9 @@ def test_key_ranges_declines(case):
     o.set_output(True)
     if case != "no_note":
         g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
-    with pytest.raises((cudnn.cudnnGraphNotSupportedError, ValueError, RuntimeError), match="key_ranges" if case != "no_note" else None):
+    # SM107 has no prefill-optimized class, so that graph is refused before key_ranges is considered.
+    named = case != "no_note" and not (case == "prefill_optimized" and _SM == 107)
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, ValueError, RuntimeError), match="key_ranges" if named else None):
         g.validate()
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
