@@ -94,6 +94,7 @@ This module imports nothing beyond the standard library.
 from __future__ import annotations
 
 import difflib
+import functools
 import hashlib
 import json
 import re
@@ -307,15 +308,26 @@ def copy_name(name: str) -> bool:
     return name.startswith(("Memcpy", "Memset")) or bool(COPY_NODE.match(name))
 
 
+@functools.lru_cache(maxsize=None)
+def _kernel_id(name: str) -> str:
+    """:func:`canonical` of a kernel record of this name.  The id is a function of the name alone, so the patterns are
+    searched once per distinct name of the process and the answer is kept -- of a kernel's name, nothing of a prompt: a
+    traced prompt pass repeats a few dozen names over hundreds of thousands of records, and its check asks the id of each
+    record up to four times.  The kept answers outlive a replacement of :data:`FAMILIES` or :data:`COPY_NODE`: code that
+    replaces either (a test with stand-ins for the patterns) asks names of its own or drops them
+    (``_kernel_id.cache_clear()``)."""
+    if COPY_NODE.match(name):
+        return COPY
+    for kernel_id, pattern in FAMILIES:
+        if pattern.search(name):
+            return kernel_id
+    return ""
+
+
 def canonical(record: Launch) -> str:
     """The canonical id of a record: ``"copy"`` for a copy, the id of the first pattern of :data:`FAMILIES` that names the
     kernel, ``""`` for a kernel no pattern names."""
-    if record.kind == COPY or COPY_NODE.match(record.name):
-        return COPY
-    for kernel_id, pattern in FAMILIES:
-        if pattern.search(record.name):
-            return kernel_id
-    return ""
+    return COPY if record.kind == COPY else _kernel_id(record.name)
 
 
 # ---------------------------------------------------------------------------------------------------------- the trace
@@ -606,11 +618,16 @@ def expected(plan, model, rows: Optional[int] = None) -> List[Site]:
     (``Plan.at``): where several rows serve the calls of a block, each call has the census entries of its own row.  An entry that declines to state them for a row count
     its row claims, or a call site the row has no form for, is recorded on the site (``wrong``): the check then fails,
     because the table is wrong.  A block that states what a recording of the step holds beside its kernels
-    (``recording_only``) is asked for it at the same rows (``Site.recording``)."""
-    rows = plan.sequences * plan.tokens if rows is None else rows
+    (``recording_only``) is asked for it at the same rows (``Site.recording``).  Where ``rows`` is left out and the plan
+    holds a block that is called with another count of tokens per sequence than its own (``Plan.tokens_of``: the head of
+    a prompt pass), that block's entry is asked at the rows of its own calls.  A block whose launches follow what the plan
+    puts in front of it states its census entries for the plan (``kernels_in(plan)``: the library's 4-bit multiply behind
+    a reference chain brings the chain's block scales into its layout by a launch of PyTorch's)."""
+    asked, called_with = rows, getattr(plan, "tokens_of", None)
     stated: Dict[Tuple[str, str], Tuple[tuple, Optional[Facts], str, tuple]] = {}
     sites = []
     for (name, layer), at in zip(model.wiring(), call_sites(model)):
+        rows = plan.sequences * (called_with(name) if callable(called_with) else plan.tokens) if asked is None else asked
         unserved = ""
         try:
             row, block = _part(plan, name, at)  # of this call's site, for a block whose calls several rows serve
@@ -637,7 +654,9 @@ def expected(plan, model, rows: Optional[int] = None) -> List[Site]:
                     wrong = str(error)
             stated[(name, at)] = (form, facts, wrong, only)
         form, facts, wrong, only = stated[(name, at)]
-        sites.append(Site(name, layer, tuple(block.kernels), block.entry, form, facts, wrong, at, only))
+        in_plan = getattr(block, "kernels_in", None)  # a block whose launches follow the block that hands it its operand
+        kernels = tuple(in_plan(plan)) if callable(in_plan) else tuple(block.kernels)
+        sites.append(Site(name, layer, kernels, block.entry, form, facts, wrong, at, only))
     return sites
 
 
@@ -1389,7 +1408,8 @@ def table(plan) -> str:
     parts = _parts(plan)
     for label, name, site, row, block in parts:
         calls = plan.calls.get(label, "")
-        kernels = tuple(block.kernels)
+        in_plan = getattr(block, "kernels_in", None)  # as the kernel check holds a call (``expected``): with what it launches behind a chain
+        kernels = tuple(in_plan(plan)) if callable(in_plan) else tuple(block.kernels)
         launches, checked = "--", "nothing declared"
         if any(kernel.relation == "exact" for kernel in kernels):
             per_call = sum(kernel.launches for kernel in kernels if kernel.relation == "exact")

@@ -195,6 +195,8 @@ class LaGraphFacts:
     has_num_accepted_tokens: bool = False  # the accepted counts of a window call on the slots (GDP)
     num_accepted_tokens_dtype: Optional[object] = None
     slot_ports: tuple = ()  # (port, dtype, dims) of open_chunk, positions, num_accepted_tokens and the state pool, as declared
+    has_train_states: bool = False  # the train_states operand: the block-start state series of a stateless call (GDP)
+    train_states_dtype: Optional[object] = None
     overwrite_initial_state: bool = False
     num_householder: int = 1
 
@@ -564,6 +566,8 @@ def analyze(graph: "cudnn.pygraph") -> Optional[LaGraphFacts]:
             for port in ("open_chunk", "positions", "num_accepted_tokens", "initial_state", "state_indices")
             if port in ins
         ),
+        has_train_states="train_states" in ins,
+        train_states_dtype=in_dt.get("train_states"),
         overwrite_initial_state=overwrite_initial_state,
         num_householder=num_householder,
         has_d="d" in ins,

@@ -88,6 +88,8 @@ def _stage_input(
     activation_sf: torch.Tensor,
     routing_topk_idx: torch.Tensor,
     routing_topk_weights: torch.Tensor,
+    *,
+    batch_invariant: bool = False,
 ) -> None:
     """Stage into private symmetric memory, bypassing quantization for MXFP8."""
 
@@ -100,6 +102,7 @@ def _stage_input(
             activation_sf,
             routing_topk_idx,
             routing_topk_weights,
+            batch_invariant=batch_invariant,
         )
         return
 
@@ -168,6 +171,7 @@ def launch_training_forward(
         activation_sf,
         scratch.routing_topk_idx,
         scratch.routing_topk_weights,
+        batch_invariant=config.batch_invariant,
     )
     _runtime_debug("training-forward.stage.end")
 

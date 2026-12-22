@@ -382,8 +382,8 @@ def _pad_sf_atoms_thd(
     sfm = cutlass.make_array_view(sf_meta_t)
     cu0 = (cutlass.Int32(2) * n_batch + cutlass.Int32(1)) if cutlass.const_expr(kv_side) else n_batch
     sf0 = cutlass.Int32(THD_SF_CU_K_OFF(n_batch)) if cutlass.const_expr(kv_side) else cutlass.Int32(THD_SF_CU_Q_OFF)
-    src_ptr = src.iterator.raw_ptr()
-    dst_ptr = dst.iterator.raw_ptr()
+    src_ptr = cute.recast_ptr(src.iterator, dtype=cutlass.Int8).raw_ptr()
+    dst_ptr = cute.recast_ptr(dst.iterator, dtype=cutlass.Int8).raw_ptr()
     total = cutlass.Int64(n_heads) * cutlass.Int64(n_tiles)
     slab = cutlass.Int64(bid)
     while slab < total:

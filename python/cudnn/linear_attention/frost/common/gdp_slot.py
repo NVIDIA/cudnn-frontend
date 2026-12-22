@@ -75,6 +75,12 @@ STEP_U_BF = STEP_Y + CHUNK_ROWS * VALUE_DIM * IO_BYTES
 STEP_BYTES = STEP_U_BF + CHUNK_ROWS * VALUE_DIM * IO_BYTES
 
 
+def block_start_rows(total_tokens: int, num_sequences: int) -> int:
+    """Block starts a call of ``total_tokens`` tokens in ``num_sequences`` sequences can hold, however the tokens are
+    split (a sequence of ``L`` tokens has ``ceil(L / 64)``): the rows of a ``train_states`` buffer."""
+    return max(1, min(total_tokens, (total_tokens + (BLOCK_TOKENS - 1) * num_sequences) // BLOCK_TOKENS))
+
+
 class SlotTables(NamedTuple):
     """Byte offsets of the tables in a row, and the row's size."""
 
