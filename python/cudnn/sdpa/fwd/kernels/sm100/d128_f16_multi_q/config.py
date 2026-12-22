@@ -424,28 +424,25 @@ _RAW_SMEM_HEADROOM = 2 * 1024
 
 
 def _convert_fields(params: TemplateParams) -> dict:
-    """Half Q over FP8 K/V: the converter warpgroup (warps 16-19) and its register share. The two softmax warpgroups keep
-    168; correction, the service warpgroup and the converter split the rest of the 20-warp launch pool
-    (2 x 168 + 80 + 40 + 24 = 5 x 96)."""
+    """Half Q over FP8 K/V: the converter warpgroup (warps 16-19) and its register share. setmaxnreg only moves registers
+    inside the 20-warp launch pool, 5 x 96: the two softmax warpgroups take 184, correction 48, the service warpgroup 40
+    and the converter 24."""
     if params.dtype_kv not in (DTYPE_E4M3, DTYPE_E5M2) or params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         return {}
-    import os
-
-    s, c, o, v = (int(x) for x in os.environ.get("FP8KVP_REGS", "168,80,40,24").split(","))
     return dict(
         CONVERT_WARPS=4,
         CONVERT_WARP_BASE=16,
         TOTAL_WARPS=20,
         THREADS_PER_CTA=20 * 32,
-        RAW_STAGES=int(os.environ.get("FP8KVP_RAW", "2")),
-        SOFTMAX_REGS=s,
-        CORRECTION_REGS=c,
-        MMA_REGS=o,
-        TMALDG_REGS=o,
-        TMASTG_REGS=o,
-        SCHEDULER_REGS=o,
-        OTHER_REGS=o,
-        CONVERT_REGS=v,
+        RAW_STAGES=2,
+        SOFTMAX_REGS=184,
+        CORRECTION_REGS=48,
+        MMA_REGS=40,
+        TMALDG_REGS=40,
+        TMASTG_REGS=40,
+        SCHEDULER_REGS=40,
+        OTHER_REGS=40,
+        CONVERT_REGS=24,
     )
 
 

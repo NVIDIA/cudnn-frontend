@@ -230,9 +230,7 @@ assert (CFG.CONVERT_WARPS > 0) == MIXED_FP8_KV
 # Raw FP8 slots per side: K slot i at i * RAW_KV_ELEMS, V slot i at (RAW_STAGES + i) * RAW_KV_ELEMS; tile t uses slot t % RAW_STAGES.
 RAW_STAGES = CFG.RAW_STAGES
 # Each converter lane widens this many 8-element groups per asm block (_mixed_kv strided form).
-import os as _os
-
-CVT_CHUNKS = int(_os.environ.get("FP8KVP_CHUNKS", "4"))
+CVT_CHUNKS = 4
 
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
