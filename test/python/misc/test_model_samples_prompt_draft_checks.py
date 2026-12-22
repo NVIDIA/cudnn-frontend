@@ -831,6 +831,27 @@ def test_a_run_whose_drafter_is_not_called_behind_a_pass_fails_its_own_verdict(m
     assert all(line.endswith("    PASS") for line in lines[start + 1 : start + 8]), "the model's side holds"
 
 
+@pytest.mark.parametrize("check", ["pass_checks", "draft_pass_checks"])
+def test_a_check_of_the_route_that_does_not_hold_alone_fails_the_verdict_of_the_run(check, monkeypatch, capsys):
+    """What counts the two checks of the route into the verdict: a run every other check of which holds, and whose pass check
+    -- or whose draft check -- answers that it did not hold, ends in ``[02] FAIL`` with exit code 1.  No line of the run
+    says FAIL: the verdict alone carries it."""
+    from model_samples import tie_out
+
+    sample = _sample_on_the_cpu(monkeypatch)
+    held = getattr(tie_out, check)
+
+    def not_held(*arguments, **more):
+        checks = held(*arguments, **more)
+        assert checks.ok, checks.text()
+        return dataclasses.replace(checks, ok=False)
+
+    monkeypatch.setattr(tie_out, check, not_held)
+    code, lines = _run(sample, capsys, [*REFERENCE, *ROUTED, "--draft-tokens", "3"])
+    assert code == 1 and lines[-1] == "[02] FAIL", "\n".join(lines[-30:])
+    assert not any(line.endswith("    FAIL") for line in lines), "every line of every check held"
+
+
 def test_what_the_route_refuses_of_a_run_with_draft_tokens_is_one_error_line_before_the_load(monkeypatch, capsys):
     """What route ``prompt-pass`` still refuses of a session with a drafter is refused where its plans are resolved, and the
     program prints the session's sentence under the flag as ``[02] ERROR``, exit code 1, before a table and before a
