@@ -75,6 +75,8 @@ Numbered so reviews can cite them. Append, never renumber.
 - **SM80 THD (issue #604, closed) is the pattern to copy:** symbolic packed extents; the backward host takes Int64 capacities and launch bounds at runtime (Stats head pitch, deterministic-counter size); tensor compiles key on `b = 1, sq = skv = 0` plus plan-time sequence count. Detectors: `test_sm80_bwd_thd_compile_key_plan_time_only`, `test_graph_thd_compile_key_is_plan_time_only`.
 - **Key on exactly the contract-relevant set.** Under-keying (shape only while `check_support()` validates weight/RoPE/scale descriptors) returns a wrong artifact; over-keying (`alpha`, `m`/`n`/`k` on a shape-generic kernel) recompiles spuriously (#553). The key is what `check_support()` validates plus what the kernel specializes on.
 - **Shared scratch needs an owner.** When cached plans share an allocation, invalidate cached geometry when another plan writes it. Test A→B→A with the same pointer (`test_te_workspace_plan_switch`).
+- **CUDA Graph replay can outlive a cache entry.** Keep private packed weights live across eager cache eviction while a graph can replay. Detector: capture with A, run eagerly with B, then replay A (`test_moe_ep_bi_formats`).
+- **MoeEp first launch is per role.** Until all ranks finish staging, coordinate local validation errors on every attempt, including retries after a failed pack. Keep peer-dependent kernels outside the preflight. Cache only routing checks actually performed in eager mode. Detectors are `test_moe_ep_bi_formats_ep2` and `test_bi_inference_retries_request_preflight_after_pack_failure`.
 
 **Rule 5 — every torch operation on the execute path is ordered on the LAUNCH stream.**
 
@@ -286,6 +288,7 @@ Performance claims:
 - `gemm/frost/sm100/` and `sm120/` each own a `compiler.py`, `epilogue_codegen.py` and `kernel_templates/`. `cudnn.gemm.frost.compiler` / `.epilogue_codegen` are facades that become the active family's module on first import (`arch_family.active_family()`: once per process from the current GPU; pin with `CUDNN_FRONTEND_GEMM_ARCH_FAMILY=sm100|sm120`). Import the facade path; `monkeypatch.setattr(compiler, ...)` reaches the real module.
 - Each tree renders only its own pipelines: `_check_own_family` declines the other family's template after the semantic gates (`is served by the sm<N> arch tree, but this process runs the sm<M> tree`; the frost test conftest reports it as a skip). The sm120 pipeline on an SM 10.x GPU needs `CUDNN_FRONTEND_GEMM_ARCH_FAMILY=sm120`.
 - A fix that applies to both trees lands in both copies. A test of one tree's renderer imports that tree by name (`cudnn.gemm.frost.sm120.compiler`).
+- Tap pointer types match the emitted store casts in ordinary and workspace split-K epilogues. UINT8 stores bitcast to Int8 and use the shared typed binding in both families; test a forced workspace split-K configuration as well as the ordinary path (`test_epilogue_uint8_output_preserves_values_above_int8_positive_range`).
 - Locate a template with `kernel_registry.template_path(file)` / `KernelTemplate.path`, never `Path(compiler.__file__)`. Code both trees import stays in `gemm/frost/kernel_templates/` ([frost/README.md](frost/README.md), owner-names-the-directory rule).
 
 ## FROST GEMM planning invariants
