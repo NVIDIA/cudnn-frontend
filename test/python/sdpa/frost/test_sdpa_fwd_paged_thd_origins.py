@@ -503,6 +503,7 @@ def test_native_sm107_paged_origins_window_and_sink(cga, sink):
         pytest.param(128, 1, 5, 28, 4, 15, marks=pytest.mark.L1, id="d128_g7_split5_short"),
         pytest.param(128, 2, 1, 20, 4, None, marks=pytest.mark.L0, id="d128_multi_q_g5"),
         pytest.param(128, 2, 1, 12, 4, 15, marks=pytest.mark.L1, id="d128_multi_q_g3_short"),
+        pytest.param(128, 2, 1, 24, 4, None, marks=pytest.mark.L1, id="d128_multi_q_g6"),
         pytest.param(256, 2, 1, 12, 4, None, marks=pytest.mark.L0, id="d256_g3"),
         pytest.param(256, 2, 3, 20, 4, 15, marks=pytest.mark.L1, id="d256_g5_split3_short"),
     ],

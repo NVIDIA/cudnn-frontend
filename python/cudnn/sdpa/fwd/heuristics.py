@@ -2817,7 +2817,7 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
         # cga2 2.8 ms against the packed set's 0.22 ms at b128 64/4 q 1 / 4 / 8 KV 2k (page 16 and 128), 184 vs 43 us at b24 mixed.
         and (
             group in ((2, 4, 8, 16) if _sm100_f16(caps, facts) and not facts.has_paged_kv else (4, 8, 16))
-            # SM100 paged: multi-Q packs an odd group whole.
+            # SM100 paged: multi-Q packs a group the tile does not divide whole.
             or (_sm100_f16(caps, facts) and facts.has_paged_kv and _multi_q_packs_whole(group, thd=True, paged=True, split_kv=1))
         )
     )
@@ -2842,7 +2842,7 @@ def _sm100_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
 
 
 def _sm100_paged_multi_q_whole_pack(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]) -> bool:
-    """Paged THD d128 prefill on the SM100 half row whose unsplit multi-Q body packs an odd group whole."""
+    """Paged THD d128 prefill on the SM100 half row whose unsplit multi-Q body packs a group the tile does not divide whole."""
     from .kernels.sm100.d128_f16_multi_q.contract import packs_whole_group
 
     g = facts.h_q // facts.h_kv if facts.h_kv else 0
