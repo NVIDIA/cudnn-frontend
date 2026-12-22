@@ -77,10 +77,11 @@ FILL_KERNEL = (  # what ``torch.full`` launches on a device, as a profile names 
     "(int, at::native::FillFunctor<float>, std::array<char*, 1ul>)"
 )
 GATHER = "void at::native::(anonymous namespace)::indexSelectLargeIndex<float, int>(int)"
-#: the blocks of the MLP and of the head and the block of an attention layer, which have kernel rows of a pass of their own
-#: (``test_model_samples_prompt_mlp_head.py``, ``test_model_samples_prompt_block.py``): where a test of this module states the whole
-#: list of what serves a pass, or writes out the launches of one, they are held to their chains
-BEHIND = ("mlp.gate_up", "mlp.down", "attention.prompt", "output_head.quantize", "output_head")
+#: the blocks of the MLP and of the head, the block of an attention layer and the add + RMSNorm + quantise, which have kernel rows of
+#: a pass of their own (``test_model_samples_prompt_mlp_head.py``, ``test_model_samples_prompt_block.py``,
+#: ``test_model_samples_prompt_norm.py``): where a test of this module states the whole list of what serves a pass, or writes out the
+#: launches of one, they are held to their chains.  A pass with the norm's row AND the graph's rows is planned in the norm's module.
+BEHIND = ("mlp.gate_up", "mlp.down", "attention.prompt", "output_head.quantize", "output_head", "add_norm_quantize")
 #: the row of the linear-attention block that runs the public operation alone, between the chain's functions: the default row of a
 #: pass runs the conv and the gated norm on their entries beside it (``test_model_samples_prompt_layer.py``)
 OPERATION_KEY = "fe.gated_delta_net+torch_ref.gdn_chains"
@@ -425,7 +426,7 @@ def test_the_plan_of_a_pass_on_the_graph_on_stated_device_facts(monkeypatch):
 
     passes = QwenDense().pass_model()
     table = configs.PROMPT_PROVIDERS
-    # the linear-attention block, the MLP, the attention layer and the head on their chains: their rows are not this module's
+    # the linear-attention block, the MLP, the attention layer, the head and the norm on their chains: their rows are not this module's
     on_chain = {RECURRENCE: "torch_ref.gdn_prompt", **{block: table[block][-1].key for block in BEHIND}}
 
     def planned(sequences, tokens, stack="native", facts=DeviceFacts((10, 0)), **options):
@@ -521,7 +522,7 @@ def test_the_graph_serves_the_default_merge_rule_and_the_chain_a_rule_that_keeps
     full = QwenDense()
     passes = full.pass_model()
     table = configs.PROMPT_PROVIDERS
-    # the linear-attention block, the MLP, the attention layer and the head on their chains: their rows are not this module's
+    # the linear-attention block, the MLP, the attention layer, the head and the norm on their chains: their rows are not this module's
     on_chain = {RECURRENCE: "torch_ref.gdn_prompt", **{block: table[block][-1].key for block in BEHIND}}
 
     def planned(tokens, stack, merge_rule=None, **named):
@@ -985,7 +986,8 @@ def test_the_kernel_check_holds_a_call_of_the_graph_to_the_kernels_of_its_engine
     from model_samples.qwen_dense import QwenDense, configs
 
     passes = QwenDense().pass_model()
-    # the linear-attention block, the MLP, the attention layer and the head on their chains: the records below are written for the graph's calls and for chains
+    # the linear-attention block, the MLP, the attention layer, the head and the norm on their chains: the records below are written
+    # for the graph's calls and for chains
     on_chain = {RECURRENCE: "torch_ref.gdn_prompt", **{block: configs.PROMPT_PROVIDERS[block][-1].key for block in BEHIND}}
     plan = blocks.plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 8192, "native", on_chain, model=passes, source=passes.table_source)
     sites = census.expected(plan, passes)
@@ -1042,7 +1044,7 @@ def test_a_kernel_of_the_graphs_engine_is_no_kernel_of_the_recurrence():
     from model_samples.qwen_dense import QwenDense, configs
 
     passes = QwenDense().pass_model()
-    # the row of the operation alone, and the MLP, the attention layer and the head on their chains: the records are written for these rows
+    # the row of the operation alone, and the MLP, the attention layer, the head and the norm on their chains: the records are written for these rows
     selected = {RECURRENCE: OPERATION_KEY, **{block: configs.PROMPT_PROVIDERS[block][-1].key for block in BEHIND}}
     plan = blocks.plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 8192, "native", selected, model=passes, source=passes.table_source)
     sites = census.expected(plan, passes)
@@ -1083,7 +1085,7 @@ def test_what_served_the_two_projections_in_the_passes_of_a_prompt_is_read_from_
     monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
-    for block in BEHIND:  # the MLP, the attention layer and the head on their chains: their rows are not this module's, and its lists are whole
+    for block in BEHIND:  # the MLP, the attention layer, the head and the norm on their chains: their rows are not this module's, and its lists are whole
         monkeypatch.setitem(configs.PROMPT_PROVIDERS, block, configs.PROMPT_PROVIDERS[block][-1:])
 
     def loaded(stack, sequences=1):

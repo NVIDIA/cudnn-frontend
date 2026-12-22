@@ -187,8 +187,9 @@ the mean and the root evaluated in fp64, and writes the cache through its access
 it is handed as a host integer.  Per call:
 
 * a query element that is not rotated: within one bf16 unit of the twin's, the unit taken at the larger magnitude;
-* a rotated one: inside that unit plus ``|cos|`` and ``|sin|`` times one unit of its two normalised operands (each may be
-  one unit off in the kernel; the twin keeps that part per element, ``torch_ref.prepare_rows``);
+* a rotated one: inside that unit plus ``|cos|`` times one unit of the normalised operand the cosine multiplies and
+  ``|sin|`` times one unit of the one the sine multiplies -- the two operands change places between the rotary halves
+  -- (each may be one unit off in the kernel; the twin keeps that part per element, ``torch_ref.prepare_rows``);
 * the gate rows: the twin's bytes;
 * the cache: the key rows at the positions of the call held as the query rows are, against the key rows the twin wrote;
   their value rows the twin's bytes; and every other byte of the pool the byte the twin's pool has -- a row the kernel
@@ -406,7 +407,7 @@ BLOCK_ACROSS = 2.0**-7 + 2.0**-6
 #: the largest distance of an element of those outputs against ``BLOCK_ABSOLUTE`` -- no page validates that number for
 #: these rows at the rows of a pass, and one bf16 step of a value from 4 on is wider than it
 #: (``BLOCK_COSINE`` and ``BLOCK_ABSOLUTE`` are the two names above: one value each, for every kernel row of a pass they hold)
-ROW_WISE_BANDS = ("bf16_rounding", "row_quantize_fp4", "swiglu_fp4")
+ROW_WISE_BANDS = ("bf16_rounding", "row_quantize_fp4", "swiglu_fp4", "add_norm_quant")
 #: the bands of ``ROW_WISE_BANDS`` whose calls write 4-bit codes with their block scales and no bf16 output.  The bar of a
 #: pass is the same one, ``BLOCK_COSINE``, held on the rows the codes stand for (``_code_rows``): the cosine of every
 #: dequantised row against the same row of the twin's.  The distance of an element is the band's own statement there,
@@ -458,9 +459,9 @@ BANDS = {
     ),
     "attention_prepare": (
         "against the preparation at the kernel's rounding points (the norm's mean and root in fp64): every query element that is not rotated within one "
-        "bf16 unit at the larger magnitude, every rotated one inside that unit plus |cos| and |sin| times one unit of its two normalised operands; the gate "
-        "rows bitwise; in the cache, the key rows at the positions of the call held as the query rows, their value rows and every other byte of the pool "
-        "bitwise; every value finite"
+        "bf16 unit at the larger magnitude, every rotated one inside that unit plus |cos| times one unit of the normalised operand the cosine multiplies "
+        "and |sin| times one unit of the one the sine multiplies; the gate rows bitwise; in the cache, the key rows at the positions of the call held as "
+        "the query rows, their value rows and every other byte of the pool bitwise; every value finite"
     ),
     "attention_bf16_weights": (
         "against the reference chain before its rounding to bf16 (chain = sum p v over the attended rows under their softmax weights p, spread = sum p |v|, "
@@ -833,6 +834,15 @@ def _smallest(counts: torch.Tensor, total: int, layer: int) -> Tuple[float, str]
     return float(counts.flatten()[at]) / max(total, 1), f"layer {layer}, sequence {sequence}, value head {head}"
 
 
+def _release(twin) -> None:
+    """Behind a judged call: a twin that keeps tensors of the call for its band and says how to drop them (``release``)
+    drops them.  A twin is kept by its block and the block by the plan of its step or of its pass size, so what it
+    kept would stay allocated as long as the session has that plan -- once per pass size a prompt was fed in."""
+    release = getattr(twin, "release", None)
+    if release is not None:
+        release()
+
+
 class BlockTap:
     """The hook of a checked pass: runs the provider block, then the reference block and -- with more than one sequence -- the
     provider block on one sequence alone (sequence ``step`` modulo the count), each from the same state, and restores the
@@ -905,8 +915,11 @@ class BlockTap:
             self._load(holders, before)
             if hasattr(ref, "anchor"):  # a reference block that follows a kernel through a step of several tokens: handed what the kernel left
                 ref.anchor = after
-            ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))  # a copy made now is dropped here
-            self._judge(stats, compared, _tensors(ref.compared(ref_out)), after, self._save(holders), layer, ref)
+            try:
+                ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))  # a copy made now is dropped here
+                self._judge(stats, compared, _tensors(ref.compared(ref_out)), after, self._save(holders), layer, ref)
+            finally:  # also where the comparison raises
+                _release(ref)
         if alone:
             s = self.step % self.plan.sequences
             first, last = s * self.plan.tokens, (s + 1) * self.plan.tokens  # the rows of sequence s in a step: one per token it is fed
@@ -1379,13 +1392,16 @@ class PassTap:
         after = BlockTap._save(holders)
         BlockTap._load(holders, before)
         handed = operands if self.on_demand is None else self.on_demand.operands(operands)
-        ref_out = ref(*handed)
-        ref_compared = _tensors(ref.compared(ref_out))
-        BlockTap._judge(stats, compared, ref_compared, after, BlockTap._save(holders), layer, ref)
-        if row.band in ROW_WISE_BANDS:
-            _judge_rows(stats, compared, ref_compared)
-        if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
-            _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
+        try:
+            ref_out = ref(*handed)
+            ref_compared = _tensors(ref.compared(ref_out))
+            BlockTap._judge(stats, compared, ref_compared, after, BlockTap._save(holders), layer, ref)
+            if row.band in ROW_WISE_BANDS:
+                _judge_rows(stats, compared, ref_compared)
+            if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
+                _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
+        finally:  # every bar of the call is judged, or the comparison raised: what the twin kept for it has the rows of the pass
+            _release(ref)
         if self.forced != "reference":  # the pass goes on from what the block left; with the reference's, from what the chain left
             BlockTap._load(holders, after)
         elif not (ref is chain or getattr(ref, "returns_chain", False)):  # a twin at the kernel's rounding points: the chain itself, from the same state

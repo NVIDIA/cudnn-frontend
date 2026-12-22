@@ -10626,6 +10626,117 @@ def test_the_attention_preparations_twin_and_its_band_on_stated_tensors(monkeypa
 
 
 @pytest.mark.cpu_only_test
+def test_the_attention_preparations_band_takes_the_unit_of_each_operand_beside_its_own_factor(monkeypatch):
+    """The band of a rotated element is what its two normalised operands may move it by, each one bf16 unit off (the
+    kernel's root is approximate), and the two rotary halves multiply the operands the other way round: ``out[r] = n[r]
+    cos - n[r + half] sin`` and ``out[r + half] = n[r + half] cos + n[r] sin``.  Held through the judge on the rows of one
+    call.  The rows the kernel's rotation writes from the twin's operands with ONE of them moved to a bf16 neighbour --
+    either operand, either way -- are inside in both halves, where the first half's term would refuse second-half
+    elements.  The band of each half is its own term, element for element.  And it is a bound, not a width for both
+    halves: a second-half element is refused one unit past its own term -- at an element whose term is the smaller of
+    the two, a distance the first half's term would admit.  Last, one row CONSTRUCTED to the case: the operand the
+    sine multiplies rounds from the midpoint of two bf16 values, and its other neighbour moves the second-half element
+    by two of its units -- inside its band, outside the first half's term."""
+    from model_samples import tie_out
+    from model_samples.providers import torch_ref
+    from model_samples.qwen_dense import configs
+
+    block, cache, qkv, params, _, model = _prepare_block(monkeypatch, [], sequences=2, tokens=3)
+    g, position, rows, half = model.geometry, 62, 6, 32
+    reference = torch_ref.AttentionPrepare(configs.PROVIDERS["attention.prepare"][1], model, block.facts, block.options)
+    twin = block.twin(reference)
+    ref = tuple(t.clone() for t in twin(qkv, cache, position, params))
+    ref_after = cache.pool.clone()
+    turns = [torch_ref.rope_cos_sin(position + token, g.rotary_dim, g.rope_theta, "cpu") for token in range(3)]
+    cos, sin = (torch.stack([turn[part] for turn in turns]).repeat(2, 1)[:, None].float() for part in (0, 1))  # row (sequence, token): its token's position
+    still = (torch.ones_like(cos), torch.zeros_like(sin))  # a cosine of one and a sine of zero rotate nothing: the twin's normalised operands
+
+    def up(v):  # one bf16 unit, taken one unit up
+        return torch_ref.bf16_unit(v.abs() + torch_ref.bf16_unit(v))
+
+    def terms(x, weight):  # the operand terms of out[r] and of out[r + half], written out from the two products of each
+        n = torch_ref.prepare_rows(x, weight, *still, model.norm_eps)[0]
+        low, high = up(n[..., :half].double()), up(n[..., half:64].double())
+        return n, cos.double().abs() * low + sin.double().abs() * high, cos.double().abs() * high + sin.double().abs() * low
+
+    n, of_first, of_second = terms(qkv[:, :12288].view(rows, 24, 512)[..., :256], params.q_norm)
+    _, key_first, key_second = terms(qkv[:, 12288:13312].view(rows, 4, 256), params.k_norm)
+
+    def rotated(n1, n2):  # the two rotary halves from normalised operands: one fp32 product, the fused sum, one bf16 rounding
+        n1, n2 = n1.float(), n2.float()
+        first = (n1.double() * cos.double() - (n2 * sin).double()).float().bfloat16()
+        second = (n2.double() * cos.double() + (n1 * sin).double()).float().bfloat16()
+        return torch.cat((first, second, ref[0][..., 64:]), dim=-1)
+
+    def neighbour(t, step):  # the bf16 values one unit of their own away in magnitude: +1 away from zero, -1 toward it
+        pattern = t.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        return ((((pattern & 0x8000) | ((pattern & 0x7FFF) + step)) ^ 0x8000) - 0x8000).to(torch.int16).view(torch.bfloat16)
+
+    def judged(q):
+        stats = tie_out.BlockStats("attention_prepare")
+        tie_out.BlockTap._judge(stats, (q, ref[1]), ref, [(ref_after,)], [(ref_after,)], 1, twin)
+        return stats
+
+    n1, n2 = n[..., :half], n[..., half:64]
+    assert bool((n[..., :64].float() != 0).all()) and torch.equal(rotated(n1, n2).view(torch.int16), ref[0].view(torch.int16)), "written out here: the twin"
+    refused = 0
+    for name, step1, step2 in (("n[r] up", 1, 0), ("n[r] down", -1, 0), ("n[r + half] up", 0, 1), ("n[r + half] down", 0, -1)):
+        q = rotated(neighbour(n1, step1) if step1 else n1, neighbour(n2, step2) if step2 else n2)
+        stats = judged(q)
+        assert stats.ok and (stats.outside, stats.keys_outside) == (0, 0) and stats.other_value > rows * 24 * half, f"{name}: {stats.line()}"
+        distance = (q.double() - ref[0].double()).abs()[..., half:64]
+        allowed = torch_ref.bf16_unit(torch.maximum(q.double().abs(), ref[0].double().abs()))[..., half:64]
+        refused += int((distance > allowed + of_first).sum())
+    assert refused > 0, "these rows hold second-half elements that the FIRST half's term would refuse: the cell tells the two terms apart"
+
+    value = ref[0][..., half:64].double()
+    units = torch_ref.bf16_unit(value)
+    admits, would = 1 + torch.floor(of_second / units), 1 + torch.floor(of_first / units)  # whole units inside `unit + term`, toward zero
+    clear = value.abs() > (torch.maximum(admits, would) + 2) * units  # the moved value keeps its sign: the unit of the pair stays the twin's
+    for name, cells in (("smaller", clear & (admits < would)), ("larger", clear & (admits > would))):
+        assert cells.any(), f"a second-half element whose term is {name} than the first half's term of its pair"
+        row, head, r = (int(i) for i in cells.nonzero()[0])
+        at, most = (row, head, half + r), int(admits[row, head, r])
+        toward_zero = (-1.0 if float(ref[0][at]) > 0 else 1.0) * float(units[row, head, r])
+        moved = ref[0].clone()
+        moved[at] = float(ref[0][at].double() + most * toward_zero)
+        assert judged(moved).ok, f"a second-half element with the {name} term, moved by the {most} units its band admits: inside"
+        moved[at] = float(ref[0][at].double() + (most + 1) * toward_zero)
+        one_more = judged(moved)
+        assert not one_more.ok and (one_more.outside, one_more.keys_outside) == (1, 0), f"the {name} term: one unit past its own band is outside"
+        if name == "smaller":
+            assert most + 1 <= int(would[row, head, r]), "that distance is one the first half's term would admit"
+
+    for name, band, first, second in (("query", twin.terms.q_band, of_first, of_second), ("key", twin.terms.k_band, key_first, key_second)):
+        assert torch.equal(band[..., :half], first), f"the {name} rows, first rotary half: |cos| unit(n[r]) + |sin| unit(n[r + half])"
+        assert torch.equal(band[..., half:64], second), f"the {name} rows, second rotary half: |cos| unit(n[r + half]) + |sin| unit(n[r])"
+        assert not band[..., 64:].any() and not torch.equal(first, second), f"the {name} rows: no operand term behind the rotary part"
+
+    # the constructed row.  Every element has magnitude 1024: the mean square is 2^20, the root's inverse 2^-10 in fp32, and the
+    # fp32 normalised value of an element is its gain 1 + weight with the element's sign.  The gain of element 0 is 1 + 17/256,
+    # half way between the bf16 values 1.0625 and 1.0703125; the gain of element `half` is small; position 5 turns the pair by
+    # five radians -- a large sine, a small cosine -- so out[half] = n[half] cos + n[0] sin is carried by n[0] sin
+    made = torch.full((1, 1, 256), 1024.0).bfloat16()
+    made[0, 0, 0] = made[0, 0, half] = -1024.0
+    gains = torch.zeros(256).bfloat16()
+    gains[0], gains[half] = 17 / 256, -49 / 64
+    c, s = (part.reshape(1, 1, half) for part in torch_ref.rope_cos_sin(5, 64, g.rope_theta, "cpu"))
+    want, share = torch_ref.prepare_rows(made, gains, c, s, model.norm_eps)
+    operands = torch_ref.prepare_rows(made, gains, torch.ones_like(c), torch.zeros_like(s), model.norm_eps)[0]
+    even, odd = -1.0625, -1.0703125
+    assert float(((made.float() * 2.0**-10) * (gains.float() + 1.0))[0, 0, 0]) == (even + odd) / 2, "on the midpoint of two bf16 values"
+    assert (float(operands[0, 0, 0]), float(operands[0, 0, half])) == (even, -15 / 64), "the twin rounds it to the even neighbour"
+    cosine, sine = c[0, 0, 0].float(), s[0, 0, 0].float()
+    assert abs(float(sine)) > 0.9 and abs(float(cosine)) < 0.3
+    other = (operands[0, 0, half].double() * cosine.double() + (torch.tensor(odd) * sine).double()).float().bfloat16()  # with the other neighbour of n[0]
+    distance = abs(float(other) - float(want[0, 0, half]))
+    unit = float(torch_ref.bf16_unit(torch.tensor(max(abs(float(other)), abs(float(want[0, 0, half]))), dtype=torch.float64)))
+    assert distance == 2 * unit, "the other neighbour of n[0] moves out[half] by two units of the result"
+    assert distance > unit + float(share[0, 0, 0]), "outside what the term of out[0], |cos| unit(n[0]) + |sin| unit(n[half]), would allow"
+    assert distance <= unit + float(share[0, 0, half]), "and inside the band of out[half]: its term holds |sin| unit(n[0])"
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "where, value",
     [("gate", float("nan")), ("value", float("inf")), ("value", float("nan")), ("unwritten", float("inf"))],

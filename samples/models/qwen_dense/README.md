@@ -2463,10 +2463,11 @@ python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --prompt-route prom
 ```
 
 The default does not change by itself: a run never picks a route by the length of its prompt or by what is installed.
-Eight blocks of a pass have a kernel row on compute capability 10.0 -- the recurrence of a linear-attention layer on
-cuDNN Frontend's operation, the two projections around it on the decode step's rows, the attention layer on the
-gated attention block, and the MLP and the head on the decode step's rows, all below -- and every other block of a
-pass is a reference chain today, so the route is there to be checked, not to be fast: it states no speed, and a run
+Nine blocks of a pass have a kernel row on compute capability 10.0 -- the recurrence of a linear-attention layer on
+cuDNN Frontend's operation, the two projections around it on the decode step's rows, the add + RMSNorm + quantise on
+the decode step's entry, the attention layer on the gated attention block, and the MLP and the head on the decode
+step's rows, all below -- each where its row serves, and a reference chain elsewhere. The route is there to be
+checked, not to be fast: no time of it has been measured and it states no speed, and a run
 on it keeps a bf16 copy of every weight a chain of a pass multiplies on ("What the route costs" below).
 
 On a provider stack the two routes need not write the same text. A pass of reference chains leaves behind the prompt
@@ -2507,7 +2508,7 @@ table of the step with the line `the prompt of this session goes through prompt 
 Its row-wise blocks are the step's blocks at the rows of the pass; a linear-attention layer is one block for its `C`
 steps and an attention layer one block from its 8-bit operand to its branch; the head runs on the last row of every
 sequence alone. The published 64 layers are 421 block calls a pass where a decode step is 485. **Every block of a pass
-has a reference chain in every stack**, and its row says so; eight blocks have a kernel row above it on compute
+has a reference chain in every stack**, and its row says so; nine blocks have a kernel row above it on compute
 capability 10.0 (below). This is the table of a pass on the stack `reference`, and of every stack on a GPU class
 without a kernel row of a pass:
 
@@ -2532,7 +2533,7 @@ kernels, as they did: a pass and those steps differ by what the kernels round ot
 distance to a band: the comparison below reports its largest value on every line it cannot gate.
 
 
-**A linear-attention layer of a pass on cuDNN Frontend's entries.** Four blocks of a pass have a kernel row above
+**A linear-attention layer of a pass on cuDNN Frontend's entries.** Five blocks of a pass have a kernel row above
 their chain; the block of a linear-attention layer is the first, and it has two, of which a plan takes the first
 that serves. On compute capability 10.0, in the stacks `fe-cublas`, `native` and
 `fe-entries`, at the published head counts (16 key heads, 48 value heads of width 128) and the conv's four taps, the
@@ -2787,12 +2788,12 @@ EXTEND form with 8-bit projections and bf16 attention (provider key `fe.gated_at
 attention layer over the whole chunk, from the 8-bit operand of the in-projection to the layer's branch. The table of
 such a pass names the block in the layer's row
 (`attention.prompt ... cuDNN FE  cudnn.GatedAttentionBlockFwd  1 sequence x 2-8,192 tokens, ... pages of 64`) and
-counts it under `cuDNN FE`, with the graph of the two projections and beside the recurrence's row
-(`by provider: cuDNN FE 2 | cuDNN FE + PyTorch 1 | fallbacks 5 (PyTorch chains 5) | PyTorch 2` on the stack `fe-entries` at four
-sequences; at one sequence the entry of the quantise of the head's operand is counted with them, `by provider: cuDNN FE 3 |
-cuDNN FE + PyTorch 1 | fallbacks 4 (PyTorch chains 4) | PyTorch 2`; on `native` the library's rows of the MLP's down multiply
-and the head stand behind the two, at one sequence `by provider: cuDNN FE 3 | cuDNN FE + PyTorch 1 | FlashInfer 2 | fallbacks 2
-(PyTorch chains 2) | PyTorch 2 | unverified in CI: 2`); the table `kernels, planned` prints the row's form behind the entry
+counts it under `cuDNN FE`, with the norm's row (below) and the graph of the two projections, in front of the recurrence's row
+(`by provider: cuDNN FE 3 | cuDNN FE + PyTorch 1 | fallbacks 4 (PyTorch chains 4) | PyTorch 2` on the stack `fe-entries` at four
+sequences; at one sequence the entry of the quantise of the head's operand is counted with them, `by provider: cuDNN FE 4 |
+cuDNN FE + PyTorch 1 | fallbacks 3 (PyTorch chains 3) | PyTorch 2`; on `native` the library's rows of the MLP's down multiply
+and the head stand behind the recurrence's, at one sequence `by provider: cuDNN FE 4 | cuDNN FE + PyTorch 1 | FlashInfer 2 |
+fallbacks 1 (PyTorch chains 1) | PyTorch 2 | unverified in CI: 2`); the table `kernels, planned` prints the row's form behind the entry
 (`cudnn.GatedAttentionBlockFwd [thd True, cu_seqlens True, kv_source paged, paged_kv_page_size 64, quant bf16_attention]`).
 The rows' upper ends are read from `PASS_ROWS`, not written beside it: whoever changes the
 rows of a pass changes what these rows claim, and runs the block's cells -- which take their longest prompt from the
@@ -2879,6 +2880,54 @@ call --, the cos / sin rows are the state's rows of the call's positions, and th
 lengths are those of the call. Two items of the block's contract are judged nowhere in this sample and rest on the
 block's own tests: that a prompt leaves the same rows whatever chunks it is fed in, and whatever the page of the pool.
 
+**The add + RMSNorm + quantise on the decode step's entry.** One more block of a pass has a kernel row above its
+chain. On compute capability 10.0, in the stacks `native` and `fe-entries`, at the published width (hidden 5120), the
+table of a pass has this line instead:
+
+| block | calls per pass (64 layers) | provider key | entry [form] |
+|---|---|---|---|
+| residual add + RMSNorm + quantise | 129 | `fe.add_norm_quant_decode` | cudnn.AddNormQuantDecode [PDL True, PDL_RELEASE True] + one of 6 forms, by call site |
+
+It is the decode step's row at the rows of a pass (`configs._step_rows`): the same entry, key, band and launch form,
+and the same six forms by call site -- a layer's input norm writes the 8-bit operand of the in-projection, and the
+normed bf16 rows where a linear-attention layer reads them; the norm in front of an MLP writes 4-bit codes; the final
+norm writes bf16 rows. A norm of a pass is ONE launch over every row of the pass, 129 launches a pass at the published
+layers, where the chain is PyTorch's launches. What the row states for itself:
+
+* **Its rows: 2 to 8,192.** The entry serves 8,192 rows a call, the rows of the longest pass; the step's own row ends
+  at 1,024. A part of one token is a decode step and takes the step's row.
+* **Its class: compute capability 10.0**, the one class the row has run on at the rows of a pass. On 10.3, 10.7 and
+  12.x, in the stacks `fe-cublas` and `reference`, and for a model of another width, the chain serves.
+* **Its launch form: the step's**, early release included (`PDL_RELEASE`). In a pass every launch behind a norm is one
+  of PyTorch's -- the first launch of the reference chain of the in-projection, of an attention layer, of the MLP's
+  gate / up or of the head's quantise --, which carries no dependent-launch attribute and starts when the norm's
+  kernel has ended. A row that puts a kernel of cuDNN Frontend behind a norm of a pass has to state, as the step's
+  table does for its pairs, that this kernel waits in front of its first read of the norm's rows.
+  Four rows do, and are the exceptions to the sentence above. The in-projection's, in a pass of up to 32 rows on these
+  stacks: there the launch behind a layer's input norm is that entry's, the step's own pair, which waits for the norm's
+  kernel right before it reads the 8-bit operand. (In a pass of 33 rows or more the in-projection is on the graph the
+  sample builds, above. That row states that its kernel carries no dependent-launch attribute: like a launch of
+  PyTorch's it starts when the norm's kernel has ended, and the norm's early release changes nothing for it.)
+  And the gated attention block's, at one sequence and at four on these stacks: the first kernel of a call is the
+  block's multiply of the in-projection, which reads the 8-bit operand the layer's input norm wrote. It is a kernel of
+  cuDNN Frontend's matrix-multiply engine; where that engine launches it as a dependent launch (its template's own
+  constant, not the block's switch), it waits for the kernel in front of it at the head of every role that reads or
+  writes global memory. What the adapter launches in front of a call -- PyTorch's, above -- stands between the two
+  where it runs.
+  The MLP's gate / up entry, in a pass of 2 to 64 rows on these stacks (below): the step's own pair with the norm in
+  front of the MLP. The entry takes the norm's 4-bit operand as it is, in one launch, and every role of its kernel
+  waits for the norm's kernel in front of its first read of the operand and of its scales and in front of every store;
+  what it loads above a wait is its own weight.
+  And the entry of the quantise of the head's operand, at one sequence on these stacks (below): the step's pair with
+  the final norm. It waits in front of its first read of the row; the one load in front of that wait is the layer's
+  constant scale.
+
+**The band of that row** is the step's (`add_norm_quant`: the norm at the kernel's rounding points). In a pass two bars
+stand beside it on the block's line (`of a pass: ...`): every row of every bf16 output of a call is held at a cosine
+above 0.999 against the same row of the twin (`tie_out.BLOCK_COSINE`, gated), and the largest distance of an element
+is printed with the count of elements beyond 0.02 (`tie_out.BLOCK_ABSOLUTE`), which gates nothing. The band is the
+tighter statement of the two.
+
 **The MLP and the head on the decode step's kernel rows.** Four more blocks of a pass have a kernel row above their
 chain on compute capability 10.0: the decode step's own rows -- the same entry, form, band and twin -- at the rows of a
 pass. In the stack `native` the table of a pass of one sequence of 64 tokens has these lines instead; in `fe-entries`
@@ -2894,9 +2943,11 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
 * **MLP gate / up.** The entry serves a pass of 2 to 64 rows -- sequences x tokens per sequence --, each row count on
   the row of its token tile (2-8, 9-16, 17-32, 33-64), as in a verify step. **Above 64 rows the block stays on its
   reference chain**: the entry reads the weight once per token tile, and no measurement picks it there. Its operand
-  is the quantised row of the norm in front of the MLP, a reference chain in a pass today: the block scales come row
+  is the quantised row of the norm in front of the MLP. Where that norm is on its kernel row (above: these two
+  stacks), the operand comes in the entry's layout and the call is the entry's one launch, as in a decode step.
+  Behind the norm's reference chain the block scales come row
   by row, and the block brings them into its layout by launches of PyTorch's, which the kernel check of a pass names
-  beside the entry's kernel. Behind that norm's kernel, as in a decode step, the call is the entry's one launch. An
+  beside the entry's kernel. An
   override of the step's block (`--provider mlp.gate_up=torch_ref.linear+torch_ref.silu_mul_quantize`) selects no row
   of a pass. The step is then on the chain by the override and the full chunk by its rows, no plan the load is
   planned with reads the 4-bit codes of that weight in the entry's row order, and the load keeps none: a part of 2 to
@@ -2920,9 +2971,9 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
   an element is printed against 0.02 and gates nothing. A call that writes 4-bit codes with their block scales -- the
   gate / up entry, the head's quantise entry -- has no bf16 output: it is held at the same cosine on the rows its
   codes stand for, every code times the scale of its block, against the same rows of its twin's. A held pass goes on
-  with the chain's own result behind such a call, so its byte lines stay gated. The `blocks of a pass` line of a run counts these rows beside the recurrence's,
-  the projections' and the gated attention block's -- `7 of 7 kernel rows` for one sequence of 1,024 tokens in `native`,
-  `8 of 8` at 64 tokens or fewer --, with a line
+  with the chain's own result behind such a call, so its byte lines stay gated. The `blocks of a pass` line of a run counts these rows beside the norm's, the recurrence's,
+  the projections' and the gated attention block's -- `8 of 8 kernel rows` for one sequence of 1,024 tokens in `native`,
+  `9 of 9` at 64 tokens or fewer --, with a line
   per block under it, and `kernels, a pass` holds every call to the row of its block.
 * **Where these rows do not serve**: the stacks `fe-cublas` and `reference`, and every other GPU class -- compute
   capability 10.3 and 10.7 have not run them. The table of a pass has the chains' lines there.
@@ -3035,15 +3086,16 @@ prompt passes against decode steps (4 sequences, a prompt of 26 tokens fed as 26
 
 Where a kernel row serves a block of the run's passes -- on compute capability 10.0 the recurrence of a
 linear-attention layer in the provider stacks, the two projections around it on their rows and, in the stacks
-`native` and `fe-entries` at one sequence and at four, the attention layer on the gated attention block, and in those
-two stacks blocks of the MLP and of the head -- the table
-of the pass names it and the line under it counts it: on the stack `fe-entries`, `by provider: cuDNN FE 3 | cuDNN FE
-+ PyTorch 1 | fallbacks 4 (PyTorch chains 4) | PyTorch 2` at one sequence, where the block and the entry of the head's
-quantise serve beside the graph of the two projections and the recurrence, `by provider: cuDNN FE 2 | cuDNN FE +
-PyTorch 1 | fallbacks 5 (PyTorch chains 5) | PyTorch 2` at four, where the block does, and on the stack `fe-cublas`
-`by provider: cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2`, with the recurrence's row alone; on
-`native` each of the first two lines has `FlashInfer 2` behind the recurrence's row, for the MLP's down multiply and
-the head, and two chains fewer, and ends in `unverified in CI: 2`. The pass
+`native` and `fe-entries`, the add + RMSNorm + quantise, at one sequence and at four the attention layer on the gated
+attention block, and blocks of the MLP and of the head -- the table
+of the pass names it and the line under it counts it: on the stack `fe-entries`, `by provider: cuDNN FE 4 | cuDNN FE +
+PyTorch 1 | fallbacks 3 (PyTorch chains 3) | PyTorch 2` at one sequence, where the block and the entry of the head's
+quantise serve beside the norm, the graph of the two projections and the recurrence, `by provider: cuDNN FE 3 | cuDNN
+FE + PyTorch 1 | fallbacks 4 (PyTorch chains 4) | PyTorch 2` at four, where the block does, and `by provider: cuDNN FE
+2 | cuDNN FE + PyTorch 1 | fallbacks 5 (PyTorch chains 5) | PyTorch 2` at another count; on the stack `fe-cublas`, `by
+provider: cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2`, the recurrence's row alone; on `native`
+each of the first three lines has `FlashInfer 2` behind the recurrence's row, for the MLP's down multiply and the
+head, and two chains fewer, and ends in `unverified in CI: 2`. The pass
 check prints the lines of "A pass with a kernel row" below: the seven lines of a held pass, then `blocks of a pass`,
 on the row a pass takes by default `gate values`, `hand-over` and, with the block, `next token`. A line of them that
 fails is the run's `FAIL` too: a pass of such a run that hands over no recurrent state ends it in `[00] FAIL` on the
@@ -3095,11 +3147,23 @@ token`); ids and stored integers are compared by their bytes alone.
 attention layer on the gated attention block -- the seven lines above are of a HELD pass: the prompt is fed under
 the hook with the chain's result going on behind every call of a kernel row. The row is still
 called at every layer and judged there, from the chain's own state, and every other call of the pass computes what a
-pass of chains computes -- so the byte lines keep their gate. Four things follow them on the row a pass takes by
-default, the conv and the gated norm on their entries, five with the block; on the row of the recurrence alone
-there is no line `gate values`, the block's line and band are that row's (`gdn_prompt_op`) and the sub-line of
-`kernels, a pass` names `cudnn.linear_attention.gated_delta_net` alone. With the row of a linear-attention layer
-alone:
+pass of chains computes -- so the byte lines keep their gate. What goes on is always the chain's result: where the
+twin of a row is not the chain itself -- the twin of the norm's entry is the norm at the kernel's rounding points,
+which writes what the form of the call's site writes -- the chain is called once more from the same state. Four
+things follow the seven lines on the row a pass takes by default, the conv and the gated norm on their entries, five
+with the block; on the row of the recurrence alone there is no line `gate values`, the block's line and band are
+that row's (`gdn_prompt_op`) and the sub-line of `kernels, a pass` names `cudnn.linear_attention.gated_delta_net`
+alone. The first counts the blocks the run's passes have on a kernel row: the row of a linear-attention layer alone
+on `fe-cublas`; in the stacks of the norm's row that row too, the block's at one sequence and at four, and each row
+of a projection the passes have -- the in-projection's, its entry in a pass of up to 32 rows and the graph's behind
+them; the out-projection's, the library's on `native` below 64 rows and the graph's from 64 rows.
+The line of the norm stands above the linear-attention layer's:
+
+```
+    add_norm_quantize         <calls> calls  residual stream equal; ... normed elements, ... of them the other bf16 value around the normalised value; ...; 0 outside; of a pass: the cosine of a row of a bf16 output >= ... (gated above 0.999), the largest distance of an element ..., ... beyond 0.02 (printed, not gated)  [band: add_norm_quant]  PASS
+```
+
+With the row of a linear-attention layer alone:
 
 ```
   blocks of a pass  1 of 1 kernel row of the passes inside their bands against the fp64-accumulated reference chain, every call from the chain's own state (the lines above are of that held pass)    PASS
@@ -3111,8 +3175,10 @@ alone:
     linear_attention.prompt (layers ...): its 2 operations with an engine of their own launched <count> kernels of cuDNN Frontend a call (printed, not gated)
 ```
 
-Where the attention layer is on the gated attention block too the first line counts its row with the others (`2 of 2
-kernel rows` beside the recurrence alone), the attention layer's line stands under theirs with the smallest cosine
+Where the attention layer is on the gated attention block too the first line counts its row with the others (`5 of 5
+kernel rows` beside the norm, the recurrence and the graph's rows of the two projections, at four sequences in a pass
+of more than 64 rows on `fe-entries`), the attention
+layer's line stands under theirs with the smallest cosine
 of one row of a call under it, each band prints its text once, and the ids of the feed of `hand-over` have a line
 of their own:
 
@@ -3234,8 +3300,8 @@ a kernel whose row claims the chain's bytes (the rows of their pass plans), a by
 reason, never `PASS`. A prompt the rule cuts into the same parts for both sessions -- one no longer than a pass of the
 smaller session -- would hold a pass to itself: the comparison refuses it by name, in front of the first call.
 
-A kernel row with a band of its own -- the recurrence on the operation, a projection on its row, the attention layer
-on the gated attention block -- is held in this form as in the first: both
+A kernel row with a band of its own -- the recurrence on the operation, a projection on its row, the norm on its
+entry, the attention layer on the gated attention block -- is held in this form as in the first: both
 sides are fed under the hook with the chain's result going on, so the seven lines are of held passes and keep their
 gate, and the row is called, and judged in its band, at every layer of every pass of both sizes. Behind the seven
 lines `blocks of a pass` has a line per side, with the block's line under it and the band's text once, `gate values`
@@ -3390,23 +3456,27 @@ block of a pass is on a fallback row -- a reference chain, a library call over a
 `orientation` (`blocks of a prompt pass on fallback rows`) and its line ends in `not a time to first token of
 record`: kernel rows beside chains do not make that time a figure of record.
 
-**What is not here.** A kernel under every block of a pass, and so a time to first token of record. The kernel rows
+**What is not here.** A kernel under every block of a pass beyond one shape -- on compute capability 10.0 the stack
+`native` at one sequence, in a pass of 2 to 64 rows, where the line of a run no longer ends in `not a time to first
+token of record` --, and a time to first token of record: no time of the route has been measured, and this file
+states no speed and no time of it. The kernel rows
 of a pass are those of a linear-attention layer -- its conv, its recurrence and its gated norm on their entries, the
 row a pass takes by default, or its recurrence alone by an override of the block; its two projections on the rows of
 "The two projections of a linear-attention layer" above --,
-the gated attention block of an attention layer, at one sequence and at four on the stacks `native` and
-`fe-entries`, and those of the MLP and the head: the MLP's gate / up in a pass of up to 64 rows, its down multiply on
-the stack `native`, the quantise of the head's operand at one sequence, the head's multiply on the stack `native`. The
-add + RMSNorm + quantise, the gate values of a linear-attention layer, the MLP's gate / up in a pass of more than 64
-rows, the quantise of the head's operand at two sequences or more
-and the attention layer at any other sequence count or on the stack `fe-cublas` are reference chains. Those rows on
+the add + RMSNorm + quantise in the stacks `native` and `fe-entries`, the gated attention block of an attention
+layer, at one sequence and at four on those stacks, and those of the MLP and the head: the MLP's gate / up in a pass
+of up to 64 rows, its down multiply on the stack `native`, the quantise of the head's operand at one sequence, the
+head's multiply on the stack `native`. The gate values of a linear-attention layer, the MLP's gate / up in a pass of
+more than 64 rows, the quantise of the head's operand at two sequences or more and the attention layer at any other
+sequence count or on the stack `fe-cublas` are reference chains. Those rows on
 another GPU class than compute capability 10.0 -- 10.3 and 10.7 wait for a run of each row there, and a class the
 block has not run on is uncovered, not passing. A prompt longer than one pass in one call of the operation. Any time
 of a kernel row in a pass: the rows were run for what they compute. The working memory of the block in the memory
-sentence, and a load that drops the bf16 copies of the two projections the block multiplies on. A pass in a recorded
-sequence. The route with draft tokens in the program or on a provider stack, and any time of it; the drafter's cache
-in pages on the route on a GPU -- the rows that ask for one are kernel rows, so the pool was held at the rows of a
-part on the host alone; draft tokens of the caller behind passes. A default that follows the prompt's length.
+sentence, and a load that drops the bf16 copies of the two projections the block multiplies on. A pick between the
+norm's entry and cuDNN Frontend's norm operation at the rows of a pass. A pass in a recorded sequence. The route with
+draft tokens in the program or on a provider stack, and any time of it; the drafter's cache in pages on the route on
+a GPU -- the rows that ask for one are kernel rows, so the pool was held at the rows of a part on the host alone;
+draft tokens of the caller behind passes. A default that follows the prompt's length.
 
 ## Who serves each block (stack `fe-cublas`)
 
@@ -3584,8 +3654,9 @@ points (`AttentionPrepareRounded`), and its band (`attention_prepare`) is the nu
 root in fp64 and rounds them to fp32 once, forms the two products of the norm in fp32 and rounds the normed value once
 to bf16; a rotated value is one fp32 product and one fused sum, rounded once. Every query and key element must be within
 one bf16 unit of the twin's value, taken at the larger of the two magnitudes, and a rotated element also within what its
-two normed operands may move it by, each one unit off: the cosine times a unit of the first and the sine times a unit of
-the second. The gate rows and the value rows must be the twin's bytes. The key and the value row of every row of the
+two normed operands may move it by, each one unit off: the cosine times a unit of the operand the cosine multiplies and
+the sine times a unit of the one the sine multiplies (the two operands change places between the two rotary halves).
+The gate rows and the value rows must be the twin's bytes. The key and the value row of every row of the
 step must stand at the page and the row of its position, which the judge forms from host integers -- the position of the
 call, the sequences and the shape of the pool -- and from no table of the cache; and every other row of the pool must be
 what it was before the call. Every value the call wrote must be finite: the queries, the gate rows, and the key and the

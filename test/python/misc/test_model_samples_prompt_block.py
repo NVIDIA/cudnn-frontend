@@ -2138,7 +2138,8 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
     block's order, with nothing between them, behind what the adapter prepares for the call --, 48 calls of the
     operation that serves the recurrence, each with a kernel of its engine, and 48 calls of the out-projection of a
     linear-attention layer, each one launch of the library's 8-bit multiply (the in-projection on its chain, by
-    name); the lookup's gather; and the kernels of the chains around them.
+    name); the lookup's gather; and the kernels of the chains around them.  (The norm's row of a pass is put on its
+    chain here too: the kernels of its calls are held in the norm's own host module.)
     The names of a trace on that class are the block's census entries.  A call of the block with a kernel missing,
     with a launch or a copy between two of its eight, with its kernels in another order, with the multiply launched
     once, a kernel no pattern names, one of its eight under a symbol of the package that no family of the block
@@ -2169,6 +2170,8 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
     # ... and so are the in-projection, which a pass of 63 rows runs on a graph the sample builds, and the MLP's gate / up, which it runs on its
     # entry; 63 rows are the last of the library's row of the out-projection: from 64 the graph serves it too
     on_chains.update({block: configs.PROMPT_PROVIDERS[block][-1].key for block in ("projection.fp8.in", "mlp.gate_up")})
+    # the norm of a pass on its chain for this test: its row is not this module's, and the launch facts of its row are read from the built entry
+    on_chains["add_norm_quantize"] = "torch_ref.add_norm_quantize"
     # ... and the recurrence on the row of the operation alone: by itself a pass takes the row of the three entries (the tests of that row hold it)
     written_on = {"linear_attention.prompt": "fe.gated_delta_net+torch_ref.gdn_chains", **on_chains}
     resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 63, "native", written_on, model=passes, source=passes.table_source)
