@@ -26,9 +26,13 @@ Every cell is a small program in a fresh interpreter (the helper of ``test_model
   there; the quantise entry declines the last rows of several sequences, a strided view, by name, and two sequences
   select the chain; the library's multiply refuses a bf16 operand by name; 129 sequences are no pass.
 * **no wait in the first call** -- stack ``fe-entries``, nothing loaded: the first call of the gate / up entry of a pass
-  behind its first launch, with scales that launch did not have, under PyTorch's guard against synchronising
-  operations (``set_sync_debug_mode("error")``); behind the guard the two elements the call made are held to the fp32
-  values formed on the host, bit for bit, and its rows to the gate / up step in fp64 in the band of the row.
+  behind its first launch, with scales that launch did not have and whose two elements were made in front of the
+  call, as a load makes them, under PyTorch's guard against synchronising operations
+  (``set_sync_debug_mode("error")``); behind the guard the two elements are held to the fp32 values formed on the
+  host, bit for bit, and the rows of the call to the gate / up step in fp64 in the band of the row.
+* **on the host** -- every cell above is called as pytest calls it, with no GPU and with a GPU claimed: it reaches the
+  shared helper with a program its fields fill completely, so a mistake of a cell in front of its program shows
+  where no GPU is.
 
 The cells run where the rows serve -- the run reads that from the sample's own table -- and where the library is
 installed.  Elsewhere they skip by name: uncovered there, not passing.  What a passing cell shows goes to the routing
@@ -258,7 +262,7 @@ from model_samples.providers import Quant, torch_ref
 from model_samples.qwen_dense import QwenDense
 from model_samples.weights import Dequantized, TiledBlockScaledTensor, dequantize, quantize_nvfp4, tile_scales
 
-DEVICE, ROWS, BLOCK, KEY, BAND = "cuda:0", {rows}, "mlp.gate_up", {key!r}, {band!r}
+DEVICE, ROWS, BLOCK, KEY, BAND = "cuda:0", {rows}, "mlp.gate_up", {row_key!r}, {band!r}
 failed = []
 
 
@@ -312,11 +316,14 @@ quant = Quant("nvfp4", 32.0 / unit)
 del merged
 
 made.compile(1, ROWS)  # the first launch, as a load makes it: zero operands, both scalars 1.0
-kept = len(made._scalars)
+made.make_scale_elements(BLOCK, [(qx.scale, stored.scale, quant.scale)])  # ... and the elements of the call's scales, as a load makes them
+# the two values the kernel reads, formed on the host in fp32, and the element each has on the device before the call
+wanted = (torch_ref.fp32_product(qx.scale, stored.scale), torch_ref.nvfp4_global_scale(quant.scale, "cpu"))
+elements = [made.scale_element(value.item(), qx.codes.device) for value in wanted]
 torch.cuda.synchronize()
 torch.cuda.set_sync_debug_mode("error")  # from here an operation of PyTorch that waits for the device raises
 try:
-    out, said = made(qx, weight, quant), ""  # the first call behind that launch: it meets the three scales for the first time
+    out, said = made(qx, weight, quant), ""  # the first call behind that launch: it binds two elements that launch did not have
 except RuntimeError as error:
     out, said = None, f"RuntimeError: {{str(error)[:260]}}"
 finally:
@@ -325,14 +332,11 @@ said = said or f"scales {{qx.scale:.6g}} x {{stored.scale:.6g}} and 1 / {{quant.
 hold(f"{{BLOCK}}, the first call under the guard", out is not None, said)
 if out is not None:
     torch.cuda.synchronize()
-    # behind the guard: the two elements that call made, as the block keeps them, against the fp32 values formed on the host
-    new = len(made._scalars) - kept
-    elements = (made._scalar(qx.codes.device, product=(qx.scale, stored.scale)), made._scalar(qx.codes.device, reciprocal=quant.scale))
-    wanted = (torch_ref.fp32_product(qx.scale, stored.scale), torch_ref.nvfp4_global_scale(quant.scale, "cpu"))
+    # behind the guard: the two elements, as they stand behind the call, against the fp32 values formed on the host
     same = [bits(element) == bits(value) for element, value in zip(elements, wanted)]
     whole = all(element.dtype == torch.float32 and tuple(element.shape) == (1,) and element.device == qx.codes.device for element in elements)
-    fine = new == 2 and len(made._scalars) == kept + 2 and whole and all(same)
-    hold(f"{{BLOCK}}, the two elements", fine, f"{{new}} made by the call and kept; the bits of the fp32 product and of the fp32 reciprocal formed on the host: {{same}}")
+    said = f"made before the call; the bits of the fp32 product and of the fp32 reciprocal formed on the host: {{same}}"
+    hold(f"{{BLOCK}}, the two elements", whole and all(same), said)
     # ... and its rows against the gate / up step in fp64 with its error bound, in the band of the row
     twin = torch_ref.GateUpFp4Bound(None, None, None, {{}})
     expected = twin(qx, dequantize(stored), quant)
@@ -531,18 +535,79 @@ def test_the_longest_prompt_pass_on_the_mlp_and_head_rows_is_held_to_passes_of_1
 def test_the_first_call_of_the_gate_up_entry_behind_its_first_launch_waits_for_nothing():
     """Stack ``fe-entries``, nothing loaded.  The first launch of the gate / up entry of a pass (``compile``) has zero operands
     and both scalars at 1.0; the first call behind it brings the scales of its operands and of its consumer, which that
-    launch did not have.  Under PyTorch's guard against synchronising operations the call returns: the two elements are
-    filled on the device, nothing is copied over from the host and nothing waits for the stream.  A repeat of the call
-    would find both elements kept and show nothing.  Behind the guard the two elements are held to the fp32 product and
-    the fp32 reciprocal formed on the host, bit for bit, and the rows of the call to the gate / up step in fp64 with its
-    error bound, in the band of the row."""
+    launch did not have.  Their two elements were made in front of the call, as a load makes them
+    (``make_scale_elements``), and each is found there under the fp32 value formed on the host.  Under PyTorch's guard
+    against synchronising operations the call returns: it copies nothing over from the host and waits for nothing.
+    Behind the guard the two elements are held to the fp32 product and the fp32 reciprocal formed on the host, bit
+    for bit, and the rows of the call to the gate / up step in fp64 with its error bound, in the band of the row.
+    What a call launches is not read here: that a call makes no element is held on the host, by the objects the entry
+    is handed and every tensor operation of the call (``test/python/misc/test_model_samples_census.py``)."""
     key = "model sample qwen_dense prompt pass, the first call of the gate / up entry under the guard against synchronising, stack fe-entries"
-    fields = dict(rows=ENTRY_ROWS, layers=LAYERS, key=KERNEL["mlp.gate_up"], band=BAND["mlp.gate_up"])
+    fields = dict(rows=ENTRY_ROWS, layers=LAYERS, row_key=KERNEL["mlp.gate_up"], band=BAND["mlp.gate_up"])
     out = area._program(FIRST_CALL_PROGRAM, "[mlp]", key, "run of the first call of the gate / up entry under the guard", **fields)
     held = {line[2:46].strip(): line for line in out.splitlines() if line.startswith("  mlp.gate_up, ") and line.endswith(("    PASS", "    FAIL"))}
     assert list(held) == [f"mlp.gate_up, {name}" for name in ("the first call under the guard", "the two elements", "against the twin")], list(held)
     assert all(line.endswith("    PASS") for line in held.values()), held
-    assert "2 made by the call and kept" in held["mlp.gate_up, the two elements"] and held["mlp.gate_up, against the twin"].endswith(
+    assert "made before the call; " in held["mlp.gate_up, the two elements"] and held["mlp.gate_up, against the twin"].endswith(
         "; 0 outside their bounds    PASS"
     )
     frost_routing.measured(key, f"{len(held)} lines PASS: the first call with new scales waits for nothing; its two elements bit for bit; its rows in the band")
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_every_gpu_cell_of_this_module_reaches_the_helper_with_a_whole_program_and_skips_where_no_gpu_is(monkeypatch):
+    """On the host.  A GPU cell of this module is not collected where no GPU is, so a mistake of the cell's own code in
+    front of its program -- a field the shared helper already takes by name, a field its program names and the cell
+    does not hand over -- would show on a GPU only.  Here every cell is called as pytest calls it, twice, with the
+    check for the library stepped over so that the helper is what decides.  With no GPU each ends in the helper's own
+    skip, ``needs a CUDA GPU``, having entered the helper once.  With a GPU claimed and the start of the child process
+    held back, each has handed the helper a program that its fields fill completely and that compiles."""
+    import inspect
+    import sys
+    import types
+
+    cells = {
+        name: cell
+        for name, cell in vars(sys.modules[__name__]).items()
+        if name.startswith("test_") and inspect.isfunction(cell) and "cpu_only_test" not in [mark.name for mark in getattr(cell, "pytestmark", [])]
+    }
+    assert len(cells) >= 5 and not any(inspect.signature(cell).parameters for cell in cells.values()), sorted(cells)
+
+    class Started(Exception):
+        """The child process a cell would start: its program."""
+
+    def started(command, **how):
+        raise Started(command[-1])
+
+    entered, helper = [], area._program
+
+    def counted(*args, **fields):
+        entered.append(args[1:3])
+        return helper(*args, **fields)
+
+    def ends(cell):
+        """How a call of ``cell`` ends, and how often it entered the helper."""
+        del entered[:]
+        try:
+            cell()
+            end = "returned"
+        except pytest.skip.Exception as skipped:
+            end = f"skip: {skipped.msg}"
+        except Started as child:
+            try:
+                compile(child.args[0], "the program of a cell", "exec")
+                end = "a program that compiles"
+            except SyntaxError as error:
+                end = f"SyntaxError: {error}"
+        except Exception as error:  # of the cell's own code, in front of its program
+            end = f"{type(error).__name__}: {error}"
+        return end, len(entered)
+
+    monkeypatch.setattr(area, "_needs_the_library", lambda: None)
+    monkeypatch.setattr(area, "_program", counted)
+    monkeypatch.setattr(area, "subprocess", types.SimpleNamespace(run=started, TimeoutExpired=area.subprocess.TimeoutExpired))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert {name: ends(cell) for name, cell in cells.items()} == {name: ("skip: needs a CUDA GPU", 1) for name in cells}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert {name: ends(cell) for name, cell in cells.items()} == {name: ("a program that compiles", 1) for name in cells}

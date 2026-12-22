@@ -467,10 +467,7 @@ PROVIDERS = {
                 # thread blocks, launched as a dependent of its predecessor.  It waits for that launch -- the norm in front of
                 # the MLP, which releases at its own wait -- before it reads the 4-bit operand, its block scales and the two
                 # scalars; only weight tiles are read ahead of the wait.  The launch before it must not write the weight or
-                # its block scales: both are constants of the layer.  In the first call that meets new scales the adapter's
-                # fills of the two scalars stand between that launch and this one: ordinary launches, which write only
-                # what the kernel reads behind its wait, and never part of a recorded step (the adapter refuses one
-                # there).  It signals the launch after it before its last output
+                # its block scales: both are constants of the layer.  It signals the launch after it before its last output
                 # tile is written: a launch behind it that carries the attribute must wait before it reads the codes; the
                 # multiply behind it carries it where it is the library's (``native``: its row), a multiply over a copy none
                 form=(("TOKEN_TILE", tile), ("PREWAIT_STAGES", 2), ("L2_EVICT_FIRST", True), ("MAX_CLUSTERS", 148), ("PDL", True)),

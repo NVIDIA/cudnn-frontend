@@ -234,6 +234,7 @@ estimate, and nothing was allocated for it.
 from __future__ import annotations
 
 import re
+import struct
 
 from ..census import Facts, Kernel, RecordingOnly
 from ..state import PagedKvCache, RecurrentSlots, TokenSlots
@@ -3074,6 +3075,14 @@ class Fp8ProjectionDecodeBlock(EntryBlock):
         return out.row_major() if isinstance(out, BandOrderRows) else out
 
 
+_FP32 = struct.Struct("<f")
+
+
+def _fp32(value: float) -> float:
+    """``value`` rounded once to fp32 (to nearest, ties to even), as the Python number that fp32 value is: no tensor."""
+    return _FP32.unpack(_FP32.pack(value))[0]
+
+
 class SwigluFp4DecodeBlock(EntryBlock):
     """``cudnn.SwigluFp4Decode``: ``gate`` and ``up`` = ``bf16(alpha * sum_k activation[t, k] * weight[row, k])`` on the packed
     4-bit codes of both operands, ``v = bf16(silu(gate) * up)``, and per block of 16 channels the block scale and the
@@ -3088,8 +3097,8 @@ class SwigluFp4DecodeBlock(EntryBlock):
     # the block scales into the layout by launches of PyTorch's, which the census of such a plan names (``kernels_in``)
     operand_block = "add_norm_quantize"
     layout_kernels = (Kernel("pytorch", "PyTorch"),)
+    scale_elements = True  # the two scalars of a call are fp32 elements formed from its static scales: made before the first call, never in one
     _twin = None
-    _scalars = None  # (kind, values, device) -> the one-element fp32 tensor the kernel reads: filled on the device once per value, never inside a later step
 
     def _geometry(self):
         from cudnn.gemm import SwigluGeometry
@@ -3171,40 +3180,29 @@ class SwigluFp4DecodeBlock(EntryBlock):
             self._twin = torch_ref.GateUpFp4Bound(reference.row, self.model, self.facts, self.options)
         return self._twin
 
-    def _scalar(self, device, product=None, reciprocal=None):
-        """One fp32 element the kernel reads, made once per value: the fp32 product of two static scales (``product``: the
-        pair), or the fp32 reciprocal of one, correctly rounded (``reciprocal``: the global scale of 4-bit codes whose
-        consumer reads ``code * block scale * scale``).  The value is formed on the host, in fp32 -- one rounding, the
-        kernel's operand bit for bit -- and written on the device by a fill of that value: a launch on the current stream,
-        like the call's own.  A host tensor copied over would wait for the stream, inside the first call that meets a scale
-        the first launch did not have.  The fill is the launch in front of the entry's, and the kernel reads both elements
-        below its wait for that launch (the entry's page: they may be the predecessor's outputs); what it reads ahead of
-        the wait, the weight and its block scales, no fill writes.
+    @staticmethod
+    def _alpha(operand: float, weight: float) -> float:
+        """The value the kernel reads as ``alpha`` for an operand and a weight of these static scales: their fp32 product,
+        as a Python number.  Both scales are rounded to fp32; the fp64 product of two fp32 values is exact, so its one
+        rounding to fp32 is the fp32 multiplication's."""
+        return _fp32(_fp32(operand) * _fp32(weight))
 
-        While a launch sequence is recorded a value this block has not met is a ``RuntimeError``, as a host tensor copied
-        over is to the recording: the fill would be a launch of the sequence, which does not run until a replay, and
-        the kept element would hold nothing for a call launched from Python before that.  The element is made by a
-        call in front of the recording -- in a session the warm-up step of the load, which calls every layer."""
-        import torch
+    @staticmethod
+    def _global_scale(written: float) -> float:
+        """The value the kernel reads as the global scale of 4-bit codes whose consumer reads ``code * block scale *
+        written``: the fp32 reciprocal of that static scale, correctly rounded, as a Python number.  The fp64 quotient of
+        1 by the fp32 value, rounded to fp32, is the fp32 quotient."""
+        return _fp32(1.0 / _fp32(written))
 
-        from .torch_ref import fp32_product
-
-        if self._scalars is None:
-            self._scalars = {}
-        key = ("product", *(float(v) for v in product), str(device)) if product is not None else ("reciprocal", float(reciprocal), str(device))
-        if key not in self._scalars:
-            if torch.device(device).type == "cuda" and torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    f"{self.entry} met a new scale while a launch sequence is recorded: the fill of its element would be recorded, not run. "
-                    "Call the block with its scales in front of the recording"
-                )
-            if product is not None:
-                value = fp32_product(*product)
-            else:
-                value = torch.ones(1, dtype=torch.float32) / torch.tensor([float(reciprocal)], dtype=torch.float32)
-            # an fp32 value is a Python float exactly, and that float is the fp32 value again: the element has the host value's bits
-            self._scalars[key] = torch.full((1,), value.item(), dtype=torch.float32, device=device)
-        return self._scalars[key]
+    def make_scale_elements(self, block: str, calls) -> None:
+        """Before the first call: the two elements the kernel reads in every call of ``calls`` -- per call ``(the scale of
+        the 4-bit operand, the scale of the weight, the scale of the codes the call writes)``, as the family states them
+        for this block (``static_scales``).  The elements are not the scales themselves: ``alpha`` is the fp32 product of
+        the first two and the global scale the fp32 reciprocal of the third, each formed on the host in fp32 -- one
+        rounding, the kernel's operand bit for bit -- and kept under that value (``weights.ScaleElements``).  A call
+        forms the same two values from the scales of its operands, with no tensor, and looks their elements up."""
+        values = [value for operand, weight, written in calls for value in (self._alpha(operand, weight), self._global_scale(written))]
+        super().make_scale_elements(block, [values])
 
     def _outputs(self, rows: int, device):
         """This call's own buffers: the packed codes of the rows, and whole bands and tiles of the 128 x 4 layout for their
@@ -3243,7 +3241,7 @@ class SwigluFp4DecodeBlock(EntryBlock):
         weight_scale = torch.zeros((2 * g.mlp, g.hidden // BLOCK), dtype=torch.uint8, device=device)
         activation = torch.zeros((rows, g.hidden // 2), dtype=torch.uint8, device=device)
         activation_scale = torch.zeros((-(-rows // TILE_ROWS) * TILE_ROWS, g.hidden // BLOCK), dtype=torch.uint8, device=device)
-        one = self._scalar(device, product=(1.0, 1.0))
+        one = torch.ones(1, dtype=torch.float32, device=device)  # of this launch alone: no element of a call's scales
         try:
             entry.compile(rows)  # built while the run was planned (``first_use``): the entry finds its kernel
             entry(weight, weight_scale, activation, activation_scale, one, one, *self._outputs(rows, device))  # the first launch, before the first step
@@ -3276,9 +3274,18 @@ class SwigluFp4DecodeBlock(EntryBlock):
         codes, scales = self._operand(qx)
         device, rows = codes.device, int(codes.shape[0])
         entry = self._build(device)
+        # the two elements were made before the call, from the scales the family states for it: a call makes none.  One that is
+        # missing is an error of the hand-over: the lookup names the value, this the scales of the call the value is formed from
+        product, reciprocal = self._alpha(qx.scale, stored.scale), self._global_scale(quant.scale)
+        try:
+            alpha, scale = self.scale_element(product, device), self.scale_element(reciprocal, device)
+        except ValueError as error:
+            raise ValueError(
+                f"{error}. The values of this call: alpha = fp32({qx.scale!r} x {stored.scale!r}) = {product!r}, the operand's scale times the "
+                f"weight's; the global scale = fp32(1 / {quant.scale!r}) = {reciprocal!r}, of the codes it writes"
+            ) from None
         self._served = (entry, rows)  # what the call log of a traced step reads back (``serving``)
         out, out_scales = self._outputs(rows, device)
-        alpha, scale = self._scalar(device, product=(qx.scale, stored.scale)), self._scalar(device, reciprocal=quant.scale)
         try:
             entry(stored.codes, stored.tiled_scales, codes, scales, alpha, scale, out, out_scales)
         except NotImplementedError as error:

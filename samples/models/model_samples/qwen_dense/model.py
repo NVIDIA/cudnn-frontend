@@ -629,7 +629,9 @@ class QwenDense:
         pass call a block at one site with the same scales: the operand's is the static scale its producer quantises
         at, whichever block produces it, and the weight's is the one of the stored tensor.  ``None`` in place of a
         weight's scale where the weight has one per row; nothing for a site the layers of these weights have no call
-        at.  ``ValueError`` for a block this family states no scales of."""
+        at.  The gate / up block of the MLP, one call a layer at no call site of its own, reads a 4-bit operand and
+        writes quantised codes: its tuple has a third number, the static scale of the codes it writes.
+        ``ValueError`` for a block this family states no scales of."""
         if block == "projection.fp8.in":
             kinds = {name: kind for kind, name in IN_PROJECTION_SITES.items()}
             calls = [(w.in_quant.scale, w.in_proj) for w in weights.layers if not site or w.kind == kinds.get(site)]
@@ -637,12 +639,16 @@ class QwenDense:
             kinds = {name: kind for kind, name in OUT_PROJECTION_SITES.items()}
             of_kind = [w for w in weights.layers if not site or w.kind == kinds.get(site)]
             calls = [(w.gdn.out_scale_value if w.kind == "linear_attention" else w.out_quant.scale, w.out_proj) for w in of_kind]
+        elif block == "mlp.gate_up":
+            calls = [(w.mlp_quant.scale, w.gate_up, w.down_quant.scale) for w in weights.layers if not site]
         else:
-            raise ValueError(f"{self.name}: no static scales are stated for the calls of {scoped(block, site)}; they are for {', '.join(WEIGHT_SITES)}")
+            named = ", ".join((*WEIGHT_SITES, "mlp.gate_up"))
+            raise ValueError(f"{self.name}: no static scales are stated for the calls of {scoped(block, site)}; they are for {named}")
         stated = []
-        for operand, weight in calls:
+        for operand, weight, *written in calls:
             scale = weight.scale if getattr(weight, "stored", None) is None else weight.stored.scale
-            stated.append((float(operand), float(scale) if isinstance(scale, (int, float)) else None))  # a scale per row is a tensor
+            scale = float(scale) if isinstance(scale, (int, float)) else None  # a scale per row is a tensor
+            stated.append((float(operand), scale, *(float(each) for each in written)))
         return tuple(stated)
 
     def _elements(self, blocks: Sequence[str]) -> int:

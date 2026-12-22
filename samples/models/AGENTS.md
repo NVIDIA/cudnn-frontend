@@ -123,8 +123,6 @@ does not hold is printed as not known and ignored, so a new name for one of them
    - An adapter launches its entry and nothing else. Conversions a fallback consumer needs (a gather out of the kernel's
      scale layout, a quantisation) are launched by that consumer when it reads the operand (`weights.dequantize`). An
      operand that reaches a kernel in a layout it does not read is converted by that kernel's adapter, with its own launch.
-     The fill of a scale element in the first call that meets a new scale is a launch of the adapter too, in front of
-     the entry's and never in a recorded sequence, and only where the lesson on scale elements admits it.
      A static scale an entry binds as a tensor is an element made before the block's first call (`scale_elements`).
    - Weight forms: an adapter that multiplies on the stored format says so (`stored_weights`); one that reads its own row
      order names it (`stored_layout`, built by the entry's helper). The load keeps one stored form per weight (never a
@@ -593,17 +591,6 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   field the entry would otherwise pick); the adapter refuses a row missing one. A row names the widths it serves.
 - Each row of a chain of dependent launches says in a comment what the launch before it must not write and what the
   launch after it must wait for.
-- A scale element a kernel reads ahead of its dependent-launch wait is a constant no launch writes. A fill on the device
-  inside a call (`torch.full`) is a launch that writes it, directly in front of the entry's: sound only where the
-  entry's launch is an ordinary one, or its page says the kernel reads the element below its wait
-  (`cudnn.SwigluFp4Decode`: `alpha`, `out_global_scale`). Every other such element is made before the call; a host
-  tensor copied over in the first call that meets a new scale is complete when the launch starts, but the copy waits
-  for the stream (rule 4), once per value. Detector: the entry's page, under dependent launch, names what the kernel
-  reads ahead of its wait.
-- A launch issued while a launch sequence is recorded does not run until a replay. Make no device element there: an
-  adapter refuses a scale it has not met, as the recording refuses a host tensor copied over, and the element is made
-  by a call in front of the recording (the load's warm-up steps call every block of every plan it records). Detector:
-  `torch.cuda.is_current_stream_capturing()` in front of the fill; the session prints the capture as declined.
 - Family attribution cannot see a stray launch next to a fallback row; while such rows remain, "the adapter launches nothing but its
   entry" is held on the adapter itself (a host test finds the entry's written tensors in what the adapter returns).
 - A recording can hold a launch the step launched from Python does not: an entry that keeps scratch per recording
@@ -1195,6 +1182,12 @@ The two projections of a linear-attention layer of a pass run on a graph the sam
   by the block and the site, on a scale nobody stated. Detectors: the first call of a plan's blocks under
   `torch.cuda.set_sync_debug_mode("error")`, and the kernel check of the FIRST pass of a plan. A pass traced behind
   another pass of its size finds every cache filled and shows nothing.
+- An element need not be the scale itself. The fused gate / up entry reads the fp32 product of two static scales and
+  the fp32 reciprocal of a third, the scale of the codes it writes, which the family states for that block as a third
+  number. Its adapter forms both values where it is handed the scales (`make_scale_elements`, its own) and again in a
+  call, as Python numbers with no tensor, and looks the element up under the value. Detector: a host test that holds
+  what the entry is handed to the objects made before the call, unwritten since, and records every tensor operation
+  of the call. A list of refused constructors does not see `Tensor.fill_` or `Tensor.new_tensor`.
 
 ## What recording the verify step taught
 

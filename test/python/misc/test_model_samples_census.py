@@ -7644,6 +7644,8 @@ def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     tiled.view(-1)[tile_scale_index(2, 4, "cpu")] = activation.block_scales
     qx = TiledBlockScaledTensor(activation.codes, tiled, 0.017857142857142856)  # as the norm's kernel writes it
     quant = Quant("nvfp4", 0.0625)
+    # the scales of the calls below, handed over in front of the first as a load does: a call looks its two elements up
+    block.make_scale_elements("mlp.gate_up", [(qx.scale, laid.scale, 0.0625), (qx.scale, laid.scale, 1.0 / 3.0)])
     del calls[:]
     out = block(qx, weight, quant)
     again = block(qx, weight, quant)
@@ -7742,31 +7744,51 @@ def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
 
 
 @pytest.mark.cpu_only_test
-def test_the_gate_up_adapters_first_call_with_new_scales_fills_its_elements_and_hands_no_host_tensor_over(monkeypatch):
-    """The first launch of the gate / up adapter (``compile``, as a load makes it) has zero operands and both scalars at 1.0;
-    the first call behind it meets the scales of its operands for the first time.  While every way of a host tensor to a
-    device is refused -- a move of a tensor, a constructor from host values that names a device -- that call returns:
-    each of the two elements its entry is handed is one fill of an fp32 value on the device of the operand, and the next
-    call makes nothing.  A host tensor copied over would wait for the stream inside the call, once per new scale (a
-    block's call neither reads the device nor synchronises); with the adapter as it was this test fails in that move.
+def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and_makes_none(monkeypatch):
+    """The two scalars the gate / up kernel reads are fp32 elements that exist before a call.  Whoever holds the plan and
+    the weights hands the block the static scales of its calls (``make_scale_elements``: per call the operand's, the
+    weight's and the one of the codes the call writes); the adapter forms the two values from them -- the fp32 product
+    of the first two, the fp32 reciprocal of the third -- and a call looks its two up.
 
-    The value of an element is formed on the host in fp32 as before -- the product of the two scales rounded once, the
-    reciprocal of the consumer's rounded once -- and the fill keeps its bits: held against the element as it was made
-    before (the host value itself) and against the same value written out without a tensor, at the scales of this
-    module's stand-in tests, at the seeded model's, and over drawn fp32 values."""
+    A call makes no element.  What the entry is handed are the very objects the hand-over made, unwritten since (their
+    version counters), and the only tensor operations of a call are the allocations of its two output buffers: held
+    by a recorder of every tensor operation, which sees a fill in place and a tensor built from another one as it
+    sees a constructor.  The first launch (``compile``) has an element of its own, which is no element of a call: a
+    1.0 nobody stated is declined like any other scale, by the block and with the values of the call, with no tensor
+    operation and nothing handed to the entry.  So is every scale of a block no hand-over reached, and an operand on
+    another device than the elements.
+
+    The value of an element is the kernel's operand bit for bit, one rounding in fp32: held against PyTorch's fp32
+    arithmetic and against the same value written out without a tensor, at the scales of this module's stand-in
+    tests, at the seeded model's, and over drawn fp32 values -- among them a scale whose fp32 reciprocal is not the
+    rounded fp64 reciprocal of the unrounded scale."""
     import cudnn
+    from torch.utils._python_dispatch import TorchDispatchMode
 
     from model_samples.blocks import DeviceFacts
     from model_samples.providers import Quant, fe
     from model_samples.qwen_dense import QwenDense, configs
     from model_samples.weights import Dequantized, TiledBlockScaledTensor, quantize_nvfp4, tile_scale_index
 
+    class Operations(TorchDispatchMode):
+        """Every tensor operation while it is entered, by its name."""
+
+        def __init__(self):
+            super().__init__()
+            self.seen = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            self.seen.append(func._schema.name)
+            return func(*args, **(kwargs or {}))
+
     calls = []
     monkeypatch.setattr(cudnn, "SwigluFp4Decode", _swiglu_entry(calls), raising=False)
     monkeypatch.setattr(fe, "_ENTRIES", {})
     row = next(row for row in configs.PROVIDERS["mlp.gate_up"] if row.key == "fe.swiglu_fp4_decode")
     model = QwenDense.reduced(2)
-    block = fe.SwigluFp4DecodeBlock(row, model, DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": "cpu"})
+
+    def adapter():
+        return fe.SwigluFp4DecodeBlock(row, model, DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": "cpu"})
 
     def fp32(value):
         """The fp32 value nearest to a Python float, as a Python float: one rounding, no tensor."""
@@ -7780,13 +7802,20 @@ def test_the_gate_up_adapters_first_call_with_new_scales_fills_its_elements_and_
         (value,) = element.view(torch.int32).tolist()
         return value
 
-    def before(product=None, reciprocal=None):
-        """The element as the adapter made it before: formed on the host in fp32, and that tensor copied over."""
+    def by_pytorch(product=None, reciprocal=None):
+        """The value in PyTorch's fp32 arithmetic on the host: the product of two scales, or the reciprocal of one."""
         if product is not None:
             return torch.tensor([float(product[0])], dtype=torch.float32) * torch.tensor([float(product[1])], dtype=torch.float32)
         return torch.ones(1, dtype=torch.float32) / torch.tensor([float(reciprocal)], dtype=torch.float32)
 
-    # the first launch, as a load makes it: zero operands and one element of 1.0 for both scalars
+    def held(made, product=None, reciprocal=None):
+        """The element ``made`` holds for a product of two scales or the reciprocal of one, looked up under the value written out here."""
+        value = fp32(fp32(product[0]) * fp32(product[1])) if product is not None else fp32(1.0 / fp32(reciprocal))
+        return made.scale_element(value, "cpu")
+
+    block = adapter()
+    assert block.scale_elements, "the adapter says that its entry binds elements of static scales"
+    # the first launch, as a load makes it: zero operands and one element of 1.0 for both scalars, of that launch alone
     block.compile(1, 2)
     assert [call[0] for call in calls] == ["swiglu compile", "swiglu launch"] and calls[0][1] == 2
     one = calls[1][5]
@@ -7801,55 +7830,65 @@ def test_the_gate_up_adapters_first_call_with_new_scales_fills_its_elements_and_
     tiled.view(-1)[tile_scale_index(2, 4, "cpu")] = activation.block_scales
     qx = TiledBlockScaledTensor(activation.codes, tiled, 0.017857142857142856)  # as the norm's kernel writes it
     quant = Quant("nvfp4", 1.0 / 3.0)
+    alpha_text = r"alpha = fp32\(0\.017857142857142856 x 0\.013\) = 0\.00023214287648443133, the operand's scale times the weight's"
 
-    fills, fill, move = [], torch.full, torch.Tensor.to
+    def declined(who, value, count, written):
+        """The sentence of a call whose element is missing: the lookup's, by the block and the value, then the values of the call."""
+        return (
+            rf"^cudnn\.SwigluFp4Decode, {who}: no element on cpu for the static scale {re.escape(repr(value))}\. The elements of a block's static scales "
+            rf"are made before its first call, .*; this block holds {count} on cpu\. A call makes none: it neither copies a scale from the host nor "
+            rf"fills one on the device\. The values of this call: {alpha_text}; the global scale = fp32\(1 / {re.escape(repr(written))}\) = "
+            rf"{re.escape(repr(fp32(1.0 / fp32(written))))}, of the codes it writes$"
+        )
 
-    def filled(*args, **kwargs):
-        fills.append((args, kwargs, fill(*args, **kwargs)))
-        return fills[-1][2]
-
-    def moved(tensor, *args, **kwargs):
-        if kwargs.get("device") is not None or any(isinstance(argument, (str, torch.device, torch.Tensor)) for argument in args):
-            raise AssertionError("a call of the block moved a tensor to a device: the element of a new scale is filled there, never copied over")
-        return move(tensor, *args, **kwargs)
-
-    def refused(*args, **kwargs):
-        raise AssertionError("a call of the block moved a tensor to a device: the element of a new scale is filled there, never copied over")
-
-    def named(build):
-        def building(*args, **kwargs):
-            if kwargs.get("device") is not None:
-                raise AssertionError("a call of the block built a tensor from host values for a device: that is filled on the host and copied over")
-            return build(*args, **kwargs)
-
-        return building
-
+    # a block no hand-over reached declines its first call by name: the elements of the first launch are not a call's
     del calls[:]
-    with monkeypatch.context() as first_calls:
-        first_calls.setattr(torch, "full", filled)
-        first_calls.setattr(torch.Tensor, "to", moved)
-        first_calls.setattr(torch.Tensor, "cuda", refused)
-        first_calls.setattr(torch, "tensor", named(torch.tensor))
-        first_calls.setattr(torch, "as_tensor", named(torch.as_tensor))
-        block(qx, weight, quant)  # the first call behind the first launch: both scalars are new
-        made = len(fills)
-        block(qx, weight, quant)  # and the next: nothing is made
-    assert torch.full is fill and torch.Tensor.to is move, "the refusals end with the two calls"
-    assert [call[0] for call in calls] == ["swiglu launch"] * 2
-    alpha, scale = calls[0][5], calls[0][6]
-    assert made == len(fills) == 2 and fills[0][2] is alpha and fills[1][2] is scale, "one fill per new element, and the entry is handed what the fills made"
-    for args, kwargs, element in fills:
-        assert tuple(args[0]) == (1,) and type(args[1]) is float and kwargs == dict(dtype=torch.float32, device=qx.codes.device), (args, kwargs)
-        assert element.dtype == torch.float32 and element.shape == (1,) and element.device == qx.codes.device
-    assert calls[1][5] is alpha and calls[1][6] is scale and alpha is not one and scale is not one, "kept per value: the next call makes nothing"
-    assert bits(alpha) == bits(before(product=(qx.scale, merged.scale))) == word(fp32(qx.scale) * fp32(merged.scale)), "the fp32 product, rounded once"
-    assert bits(alpha) != word(qx.scale * merged.scale), "which these two values tell from a rounded fp64 product of the unrounded scales"
-    assert bits(scale) == bits(before(reciprocal=quant.scale)) == word(1.0 / fp32(quant.scale)), "the fp32 reciprocal, rounded once"
+    unmade = declined("a block no plan handed its scales", fp32(fp32(qx.scale) * fp32(0.013)), 0, quant.scale)
+    with Operations() as unreached, pytest.raises(ValueError, match=unmade):
+        block(qx, weight, quant)
+    assert unreached.seen == [] and not calls and block.serving() == ("cudnn.SwigluFp4Decode", ()), "a declined call makes nothing and reaches no entry"
 
-    # the bits of the element against the element as it was made before, and against the value written out without a tensor
-    # (the fp64 product of two fp32 values is exact, and an fp64 quotient rounded to fp32 is the fp32 quotient): at the
-    # scales of this module's stand-in tests, at the seeded model's -- as its recipe states them and as its checkpoint
-    # holds them, in fp32 --, and over drawn fp32 values of the magnitudes scales have
+    # the hand-over, as a load makes it in front of the first call: the scales of this call
+    block.make_scale_elements("mlp.gate_up", [(qx.scale, merged.scale, quant.scale)])
+    made = [held(block, product=(qx.scale, merged.scale)), held(block, reciprocal=quant.scale)]
+    versions = [element._version for element in made]
+    assert made[0] is not made[1] and all(element is not one and element.dtype == torch.float32 and element.shape == (1,) for element in made)
+    assert all(element.device == qx.codes.device for element in made), "on the device of the block's plan"
+    with Operations() as first:
+        out = block(qx, weight, quant)  # the first call behind the first launch: both scalars are new to the entry
+    with Operations() as second:
+        again = block(qx, weight, quant)
+    assert [call[0] for call in calls] == ["swiglu launch"] * 2
+    for call, operations, wrote in zip(calls, (first, second), (out, again)):
+        assert call[5] is made[0] and call[6] is made[1], "the entry is handed the objects that were made before the call"
+        assert operations.seen == ["aten::empty", "aten::empty"], "the tensor operations of a call: the allocations of its two output buffers"
+        assert wrote.codes is call[7] and wrote.tiled_scales is call[8], "... which are what the call hands back"
+    assert [element._version for element in made] == versions, "and no call wrote into them"
+    alpha, scale = made
+    assert bits(alpha) == bits(by_pytorch(product=(qx.scale, merged.scale))) == word(fp32(qx.scale) * fp32(merged.scale)), "the fp32 product, rounded once"
+    assert bits(alpha) != word(qx.scale * merged.scale), "which these two values tell from a rounded fp64 product of the unrounded scales"
+    assert bits(scale) == bits(by_pytorch(reciprocal=quant.scale)) == word(1.0 / fp32(quant.scale)), "the fp32 reciprocal, rounded once"
+
+    # a scale no hand-over stated -- the 1.0 of the first launch too -- is declined by name: no tensor operation, nothing handed over
+    del calls[:]
+    for unstated in (1.0, 0.25):
+        with Operations() as missing, pytest.raises(ValueError, match=declined("mlp.gate_up", fp32(1.0 / unstated), 2, unstated)):
+            block(qx, weight, Quant("nvfp4", unstated))
+        assert missing.seen == [] and not calls, unstated
+    # ... and so is a call whose operand stands on another device than the elements
+    elsewhere = TiledBlockScaledTensor(activation.codes.to("meta"), tiled.to("meta"), qx.scale)
+    with pytest.raises(ValueError, match=r"^cudnn\.SwigluFp4Decode, mlp\.gate_up: no element on meta for the static scale .* this block holds 2 on cpu\. "):
+        block(elsewhere, weight, quant)
+    assert not calls and block.serving() == ("cudnn.SwigluFp4Decode #1", row.form), "what served is still the last call that reached the entry"
+    # a second hand-over of the same scales makes nothing: the elements a call binds are the first ones
+    block.make_scale_elements("mlp.gate_up", [(qx.scale, merged.scale, quant.scale)])
+    block(qx, weight, quant)
+    assert calls[0][5] is alpha and calls[0][6] is scale and [element._version for element in made] == versions
+
+    # the bits of an element against PyTorch's fp32 arithmetic and against the value written out without a tensor (the fp64
+    # product of two fp32 values is exact, and an fp64 quotient rounded to fp32 is the fp32 quotient): at the scales of
+    # this module's stand-in tests, at the seeded model's -- as its recipe states them and as its checkpoint holds them,
+    # in fp32 --, and over drawn fp32 values of the magnitudes scales have
     specs = {spec.name: spec for spec in model.tensor_specs()}
     recipe = (specs["layers.0.mlp.gate_proj.input_scale"].mean, specs["layers.0.mlp.gate_proj.weight"].scale, specs["layers.0.mlp.down_proj.input_scale"].mean)
     assert all(isinstance(value, float) and 0.0 < value < 1.0 for value in recipe), recipe
@@ -7858,80 +7897,106 @@ def test_the_gate_up_adapters_first_call_with_new_scales_fills_its_elements_and_
     products = [(0.017857142857142856, 0.013), (1.0, 1.0), recipe[:2], (fp32(recipe[0]), fp32(recipe[1])), *zip(drawn[0], drawn[1])]
     reciprocals = [0.0625, 1.0 / 3.0, 1.0, 0.013, recipe[2], fp32(recipe[2]), *drawn[2]]
     assert word(1.0 / fp32(0.013)) != word(1.0 / 0.013), "a scale whose fp32 reciprocal is not the rounded fp64 reciprocal of the unrounded scale"
-    other = fe.SwigluFp4DecodeBlock(row, model, DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": "cpu"})
+    other = adapter()
+    stated = [(*pair, value) for pair, value in zip(products, reciprocals)] + [(1.0, 1.0, value) for value in reciprocals[len(products) :]]
+    other.make_scale_elements("mlp.gate_up", stated)  # one call per pair and reciprocal of the lists
     for pair in products:
-        element = other._scalar("cpu", product=pair)
-        assert bits(element) == bits(before(product=pair)) == word(fp32(pair[0]) * fp32(pair[1])), pair
-        assert other._scalar("cpu", product=pair) is element, pair
+        element = held(other, product=pair)
+        assert bits(element) == bits(by_pytorch(product=pair)) == word(fp32(pair[0]) * fp32(pair[1])), pair
     for value in reciprocals:
-        element = other._scalar("cpu", reciprocal=value)
-        assert bits(element) == bits(before(reciprocal=value)) == word(1.0 / fp32(value)), value
-        assert other._scalar("cpu", reciprocal=value) is element, value
+        element = held(other, reciprocal=value)
+        assert bits(element) == bits(by_pytorch(reciprocal=value)) == word(1.0 / fp32(value)), value
     wide = [fp32(a) * fp32(b) for a, b in products] + [1.0 / fp32(value) for value in reciprocals]  # each result in fp64
     rounded = sum(fp32(value) != value for value in wide)
     assert len(products) == 260 and len(reciprocals) == 262 and rounded >= 500, "values whose fp32 result is a rounding, not a value every form holds exactly"
 
 
 @pytest.mark.cpu_only_test
-def test_the_gate_up_adapter_refuses_a_new_scale_while_a_launch_sequence_is_recorded(monkeypatch):
-    """A fill issued while a launch sequence is recorded is a launch of that sequence: it does not run until a replay, and
-    an element kept from it would hold nothing for a call launched from Python before that.  So the adapter makes no
-    element there: a value it has not met is a ``RuntimeError`` in front of the fill -- what a recording made of the
-    host tensor that was copied over before --, nothing is kept of it, and the same value is made by the next call
-    outside a recording.  A value met before is served inside a recording as it is anywhere, with no question asked.
-    The first sentence of the refusal is what a session prints as the reason of a declined capture, whole.  A block
-    off a CUDA device asks nothing of CUDA.
-
-    The capture state and the fill are stand-ins here (this test has no device): what is held is the adapter's order,
-    the refusal in front of the fill."""
-    from model_samples.blocks import DeviceFacts
+def test_a_session_hands_the_gate_up_adapter_of_every_plan_the_scales_of_its_calls_before_the_first_of_them(monkeypatch):
+    """The fused gate / up entry's own adapter in a real session on the CPU: the entry is a stand-in that writes zeros, its
+    rows of a step and of a pass serve this host and the small widths of this test, every other block is its chain.
+    The load hands the adapter of each plan it has -- the pass of a full chunk, the step -- the scales the family states
+    for the block (``static_scales``: a layer a call, the operand's scale, the weight's and the one of the codes the call
+    writes), in front of the first launch of that adapter; the plan of a shorter part, which the session resolves
+    behind the load, is handed them where it is resolved.  Every call of the run -- the passes of a prompt at both sizes,
+    the decode steps behind it -- is then handed two elements of the adapter of ITS plan: objects that plan's hand-over
+    made, found under the fp32 product and the fp32 reciprocal of the layer's scales.  No scale of the model is 1.0,
+    the one of a first launch."""
+    import cudnn
+    from model_samples import Session, TextIO
     from model_samples.providers import fe
     from model_samples.qwen_dense import QwenDense, configs
 
-    row = next(row for row in configs.PROVIDERS["mlp.gate_up"] if row.key == "fe.swiglu_fp4_decode")
-    block = fe.SwigluFp4DecodeBlock(row, QwenDense.reduced(2), DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": "cpu"})
-    device, fills, asked, capturing, fill = torch.device("cuda:0"), [], [], [False], torch.full
+    events = []
 
-    def filled(*args, **kwargs):
-        fills.append(kwargs.pop("device"))
-        return fill(*args, **kwargs)  # the stand-in of the device's fill: the element on the host
+    class Zeros(_swiglu_entry(events)):
+        def __call__(self, weight, weight_scale, activation, activation_scale, alpha, out_global_scale, out, out_scale):
+            out.zero_(), out_scale.zero_()  # codes and block scales the multiply behind this one can read
+            return super().__call__(weight, weight_scale, activation, activation_scale, alpha, out_global_scale, out, out_scale)
 
-    def is_capturing():
-        asked.append(capturing[0])
-        return capturing[0]
+    monkeypatch.setattr(cudnn, "SwigluFp4Decode", Zeros, raising=False)
+    monkeypatch.setattr(fe, "_ENTRIES", {})
+    make = fe.SwigluFp4DecodeBlock.make_scale_elements
 
-    monkeypatch.setattr(torch, "full", filled)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", is_capturing)
+    def handed_over(self, block, calls):
+        events.append(("hand-over", self, block, tuple(calls)))
+        return make(self, block, calls)
 
-    # outside a recording: one fill per new value, on the device that was named
-    alpha, scale = block._scalar(device, product=(0.5, 0.25)), block._scalar(device, reciprocal=4.0)
-    assert fills == [device, device] and asked == [False, False] and len(block._scalars) == 2
+    monkeypatch.setattr(fe.SwigluFp4DecodeBlock, "make_scale_elements", handed_over)
+    here = dict(classes=("any",), widths=(), stack="reference")  # the entry's rows: on this host, at these widths, among the chains
+    for table in (configs.PROVIDERS, configs.PROMPT_PROVIDERS):
+        rows = [dataclasses.replace(row, **here) if row.key == "fe.swiglu_fp4_decode" else row for row in table["mlp.gate_up"]]
+        monkeypatch.setitem(table, "mlp.gate_up", rows)
+    geometry = dataclasses.replace(_tiny_model().geometry, mlp=128)  # the entry's layout of a weight: tiles of 64 gate and 64 up rows
+    model = QwenDense(geometry, reductions=("tiny geometry",))
+    text = TextIO.synthetic(geometry.vocab)
+    session = Session(model, text, sequences=1, stack="reference", device="cpu", capacity=160, prefill="prompt-pass", pass_rows=64)
+    session.plan_table()
+    assert session.pass_chunk == 64 and session.pass_plans[64].rows["mlp.gate_up"].key == session.plan.rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode"
+    session.load()
+    generator = torch.Generator().manual_seed(7)
+    ids = session.prefill([torch.randint(0, geometry.vocab, (84,), generator=generator)])  # a full chunk of 64 tokens, then a part of 20
+    for _ in range(2):
+        ids = session.step(ids)
+    assert sorted(session.pass_plans) == [20, 64] and session.pass_plans[20].rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode"
 
-    capturing[0] = True
-    # a value met before is served, and nothing is asked
-    assert block._scalar(device, product=(0.5, 0.25)) is alpha and block._scalar(device, reciprocal=4.0) is scale
-    assert len(fills) == 2 and len(asked) == 2
-    # a value not met before is refused in front of its fill, and nothing is kept of it
-    for new in (dict(product=(0.5, 0.125)), dict(reciprocal=8.0)):
-        with pytest.raises(RuntimeError) as refused:
-            block._scalar(device, **new)
-        said = str(refused.value)
-        assert said.startswith(
-            "cudnn.SwigluFp4Decode met a new scale while a launch sequence is recorded: the fill of its element would be recorded, not run. "
-        ), said
-        assert said.endswith("Call the block with its scales in front of the recording") and len(said.split(". ")[0]) <= 160, said
-    assert len(fills) == 2 and asked == [False, False, True, True] and len(block._scalars) == 2
+    # what the family states for the calls of the block: a call a layer, three scales each, none of them 1.0
+    stated = model.static_scales(session.weights, "mlp.gate_up")
+    layers = session.weights.layers
+    assert stated == tuple((w.mlp_quant.scale, w.gate_up.stored.scale, w.down_quant.scale) for w in layers) and len(stated) == 2
+    assert all(isinstance(scale, float) and 0.0 < scale < 1.0 for call in stated for scale in call) and len(set(stated[0])) == 3
+    assert model.static_scales(session.weights, "mlp.gate_up", "no site of this block") == (), "the block is called at no call site of its own"
 
-    capturing[0] = False
-    # the refusal left nothing behind: the next call outside a recording makes the element
-    later = block._scalar(device, reciprocal=8.0)
-    assert len(fills) == 3 and len(block._scalars) == 3 and later.tolist() == [0.125] and block._scalar(device, reciprocal=8.0) is later
+    def fp32(value):
+        return struct.unpack("<f", struct.pack("<f", value))[0]
 
-    capturing[0] = True
-    # off a CUDA device nothing is recorded and CUDA is not asked
-    host = block._scalar("cpu", reciprocal=16.0)
-    assert host.tolist() == [0.0625] and fills[3:] == ["cpu"]
-    assert asked == [False, False, True, True, False], "the capture state was read for a block on the host"
+    adapters = [plan["mlp.gate_up"] for plan in (session.pass_plans[64], session.plan, session.pass_plans[20])]
+    assert all(type(block) is fe.SwigluFp4DecodeBlock for block in adapters) and len({id(block) for block in adapters}) == 3
+    handed = [event for event in events if event[0] == "hand-over"]
+    assert [(event[1], event[2], event[3]) for event in handed] == [(block, "mlp.gate_up", stated) for block in adapters], "once a plan, by whoever holds it"
+    # the elements of each adapter, by identity: whose they are, and which of the two (the layers of a seeded model share their scales)
+    of = {}
+    for at, block in enumerate(adapters):
+        for operand, weight, written in stated:
+            of[id(block.scale_element(fp32(fp32(operand) * fp32(weight)), "cpu"))] = (at, "alpha")
+            of[id(block.scale_element(fp32(1.0 / fp32(written)), "cpu"))] = (at, "global scale")
+    assert len(of) == 6, "an element per value and adapter"
+    run = []  # what the adapters and the entry were asked, in the order of the run
+    for event in events:
+        if event[0] == "hand-over":
+            run.append(f"scales to {adapters.index(event[1])}")
+        elif event[0] == "swiglu launch" and event[5] is event[6]:
+            run.append(f"first launch at {float(event[5])}")  # one element for both scalars, of that launch alone
+        elif event[0] == "swiglu launch":
+            alpha, scale = of.get(id(event[5])), of.get(id(event[6]))
+            assert alpha is not None and scale is not None, "a call was handed an element no hand-over made"
+            assert alpha == (scale[0], "alpha") and scale[1] == "global scale", (alpha, scale)
+            run.append(f"call of {alpha[0]}")
+    # the load: both of its plans are handed their scales in front of every launch, then the first launches and the step the load makes
+    load = ["scales to 0", "scales to 1", "first launch at 1.0", "first launch at 1.0", "call of 1", "call of 1"]
+    # the prompt: the full chunk; the plan of the part, resolved behind the load and handed its scales in front of its pass
+    prompt = ["call of 0", "call of 0", "scales to 2", "call of 2", "call of 2"]
+    assert run == load + prompt + ["call of 1"] * 4, run  # ... and two decode steps, a call a layer
 
 
 @pytest.mark.cpu_only_test
