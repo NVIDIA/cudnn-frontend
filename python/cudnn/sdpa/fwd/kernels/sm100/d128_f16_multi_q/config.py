@@ -226,8 +226,11 @@ def _validate_cfg_d128(cfg: CfgD128) -> None:
     checks = (
         (cfg.MMA_REGS == cfg.TMALDG_REGS == cfg.TMASTG_REGS == cfg.SCHEDULER_REGS, "d128: MMA/TMALDG/TMASTG/SCHEDULER regs must match"),
         (
-            cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS + cfg.CONVERT_REGS * (cfg.CONVERT_WARPS // 4) <= 512,
-            "d128: register budget over 512",
+            cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS + cfg.CONVERT_REGS * (cfg.CONVERT_WARPS // 4)
+            <= (65536 // cfg.THREADS_PER_CTA) // 8 * 8 * (cfg.TOTAL_WARPS // 4),
+            # setmaxnreg moves registers inside the pool the launch allocated: 128 per thread for 16 warps, 96 for 20.
+            # An increase past the pool waits forever.
+            "d128: register budget over the launch pool",
         ),
         (cfg.CONVERT_REGS % 8 == 0 and (cfg.CONVERT_REGS >= 24) == bool(cfg.CONVERT_WARPS), "d128: converter regs must be a multiple of 8, >= 24"),
         (cfg.MMA_REGS % 8 == 0 and cfg.CORRECTION_REGS % 8 == 0 and cfg.SOFTMAX_REGS % 8 == 0, "d128: per-role regs must be multiples of 8"),
@@ -422,12 +425,13 @@ _RAW_SMEM_HEADROOM = 2 * 1024
 
 def _convert_fields(params: TemplateParams) -> dict:
     """Half Q over FP8 K/V: the converter warpgroup (warps 16-19) and its register share. The two softmax warpgroups keep
-    184; correction, the service warpgroup and the converter split the rest (2 x 184 + 80 + 40 + 24 = 512)."""
+    168; correction, the service warpgroup and the converter split the rest of the 20-warp launch pool
+    (2 x 168 + 80 + 40 + 24 = 5 x 96)."""
     if params.dtype_kv not in (DTYPE_E4M3, DTYPE_E5M2) or params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         return {}
     import os
 
-    s, c, o, v = (int(x) for x in os.environ.get("FP8KVP_REGS", "184,80,40,24").split(","))
+    s, c, o, v = (int(x) for x in os.environ.get("FP8KVP_REGS", "168,80,40,24").split(","))
     return dict(
         CONVERT_WARPS=4,
         CONVERT_WARP_BASE=16,
