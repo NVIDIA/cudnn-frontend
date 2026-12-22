@@ -2413,6 +2413,92 @@ python -m pytest -n0 -m L1 -q -rs --tb=short moe_ep/test_moe_ep_determinism.py \
   'moe_ep/test_moe_ep_backward.py::test_discrete_training_forward_backward_and_graph_match_reference[forward-default-baseline]'
 ```
 
+### MoeEp batch-invariant public entry points (2026-12-19 UTC)
+
+[Public format tests](../moe_ep/test_moe_ep_bi_formats.py) use
+`MoeEpConfig(batch_invariant=True)` and logical gate-then-up weights.
+The EP1 checks passed for all nine combinations on SM107 and all eight
+applicable combinations on SM100. They compare against independent
+representable results with nonunit block scales, then compare selected,
+reordered and duplicated tokens bitwise. The new formats also cover
+CUDA Graph replay and zero tokens. BF16 checks the two saved training
+tensors by expert and compares the primary output to rollout.
+
+At EP2 on SM107, the seven BF16, FP4 and mixed cases use 257 and 253
+tokens on the two ranks. Each token visits a local and a remote expert.
+The two matched MXFP8 cases use the existing rollout and training suite.
+All passed. These checks complement the kernel baselines below and do
+not record additional goldens.
+
+```bash
+python -m pytest -n0 -q -m L0 moe_ep/test_moe_ep_bi_formats.py
+python -m pytest -n0 -q -m L1 moe_ep/test_moe_ep_bi_formats.py
+python -m pytest -n0 -q -m L0 moe_ep/test_moe_ep_batch_invariance.py -k ep2
+```
+
+### MegaMoE batch-invariant forward at `f2403f61` (2026-12-18 UTC)
+
+The tests ran on cuDNN Frontend based on `ea730fe0b`, cuDNN 9.26.0,
+PyTorch 2.15.0+cu132, CuTe DSL 4.8.1 (CUDA 13.4 compiler) and TVM FFI
+0.1.15.post2. The [SM100](./230d54c985db5154/) and
+[SM107](./3429d4edc2f899ac/) directories contain separate EP1 records.
+The two MXFP8 main-output records per device were recorded on the previous
+Frontend revision and passed with the new kernels. BF16 and the inference
+formats are new baselines. They passed a second run in comparison mode.
+
+- [BF16](../moe_ep/test_megamoe_bf16_bi.py) compares training at 257 rows
+  against rollout with a different capacity, including one row, reordered
+  rows, repeated routes and a masked row. The independent FP32 calculation
+  uses a tolerance for the main output. Saved FC1 and dispatch values are
+  compared exactly after matching receiver rows. The cross-role comparison
+  is byte for byte.
+- [Inference](../moe_ep/test_megamoe_inference_bi.py) checks exact results
+  on sparse, representable operands and moves rows between a 257-row call
+  and one- and five-row calls. FP4 block-scaled cases switch from standard
+  to GenPhase. Separate staging checks verify the packed codes, scales and
+  zero padding for NVFP4, MXFP4 and MXFP8 inputs to FP4-weight kernels.
+  The BF16 and inference tests check eight replays and input preservation.
+  MXFP4 with MXFP4 activations runs only on SM107.
+- Warm stress passed for BF16 (129 tokens, H=1024, I=256) and each available
+  inference variant (5 tokens, H=4096, I=512). Each ran 3000 warm and 3000
+  poisoned launches with zero mismatches. The cluster-size 2 and 4 unsafe
+  controls failed 200/200. The measured kernels launch at most one block
+  per SM versus three in the controls, so the result is specific to those
+  shapes and launch geometries.
+- [MXFP8](../moe_ep/test_moe_ep_batch_invariance.py) passed for E4M3 and
+  E5M2 at EP1 on both devices and EP2 and EP4 on SM107. Fused input staging
+  matched the standalone input quantizer for both formats, including zero
+  and tiny blocks. The nondefault-device case passed on SM100. The SM107
+  L1 determinism and discrete CUDA Graph checks both passed. The EP4
+  DS3 profile comparison passed uniform and skewed routing on SM107.
+- At EP2 on SM107 the upstream rollout harness also passed all nine
+  formats using the Frontend factory and peer mapping. The harness used
+  row-major MXFP8 column outputs to match the Frontend WGrad ABI.
+  The inference-only checks compared the reordered rows to a full launch
+  and the full launch to an independent reference.
+- The focused L0 selection passed 45 tests on SM100 (68 SMs) and 47 on
+  SM107 (204 SMs), with 4 and 2 architecture skips respectively. The
+  overlapping L0 MoeEp and API index selection passed 246 and 263 tests
+  respectively (21 and 4 skips). SM103 has compile coverage only.
+
+Run from `test/python` with the target devices visible. Select one device
+for EP1, two for EP2 and four for EP4.
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -q -rs -m L0 \
+  moe_ep/test_megamoe_{bf16_bi,inference_bi,vendor_contracts}.py \
+  moe_ep/test_moe_ep_{batch_invariance,backward}.py \
+  -k 'megamoe or ep1 or batch_invariant_activation_staging_bytes'
+python -m pytest -n0 -q -m L0 -rs moe_ep/test_moe_ep_{forward,backward,autotune,determinism,combine_wgrad,wgrad}.py \
+  moe_ep/test_megamoe_vendor_contracts.py api_index/
+python -m pytest -n0 -q -m L0 moe_ep/test_moe_ep_batch_invariance.py -k ep2
+python -m pytest -n0 -q -m L1 moe_ep/test_moe_ep_batch_invariance.py -k ep4
+python -m pytest -n0 -q -m L1 moe_ep/test_moe_ep_determinism.py \
+  'moe_ep/test_moe_ep_backward.py::test_discrete_training_forward_backward_and_graph_match_reference[forward-default-baseline]'
+python -m pytest -n0 -q -m L1 moe_ep/test_moe_ep_backward.py::test_ds3_ep4_profiles_match_baseline_and_reference
+```
+
 ### MoeEp batch-invariant forward on MegaMoE `08f5a3f5` (2026-12-15 PT)
 
 The [rollout and training tests](../moe_ep/test_moe_ep_batch_invariance.py)
@@ -16096,6 +16182,16 @@ SM100. NCHW inference no longer applies the training-only geometry bounds; wide
 inference tests passed. These results add no native SM107/SM103, mixed-device,
 NCHW TMEM-sharing or performance qualification. The existing determinism support
 rows remain unchanged.
+
+### MXFP8 dGeGLU and dSiTU column activation output (2026-12-16)
+
+On GB200 SM100, PyTorch 2.14.0a0+4fdf77b940.nv26.08, CUDA 13.4, cuDNN 9.25 and CuTe DSL 4.8.0,
+`python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up.py -m L0 -k weighted_dglu_h`
+passed all four scalar and packed variants (two invocations split by activation). The test compares
+the column scales to an independent reference and checks replay and layout equivalence on
+a 384-column problem with a zero-row expert and mixed probabilities. It also checks h under
+zero upstream gradient and dprob under changed routing weights. SM103 and general batch
+invariance remain unverified.
 
 ## CuTe MoK BF16 routed FC1 on SM103 — 2026-12-17
 
