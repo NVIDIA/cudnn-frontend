@@ -6239,7 +6239,7 @@ several = {{
     count: model_samples.Session(model, text, share=plain, draft_tokens=count, drafter=QwenDenseDrafter.seeded(model), **common) for count in COUNTS
 }}
 # the control arm: a second session of one token per sequence on the same load.  It is to ``plain`` what every session of ``several`` is
-# -- another session, on a state of its own -- but for the tokens per sequence of that state
+# -- another session, on a state of its own -- but for the tokens per sequence of that state and the drafter such a state comes with
 control = model_samples.Session(model, text, share=plain, **common)
 try:
     say(plain.plan_table([control, *several.values()]))
@@ -6312,8 +6312,9 @@ def test_a_prompt_pass_on_token_0_of_a_state_of_several_tokens_leaves_the_bytes_
     per sequence on the same load, and a second time on the first session.  Both must leave the bytes of the first
     feed -- every tensor the comparison of the states reads; no kernel row of a pass is known not to repeat its
     bytes, so none is left out.  Every line ``bytes`` says what the control found: one that fails beside a control
-    that holds is an effect of the state of several tokens; beside a control that fails, the passes do not repeat
-    their bytes -- from session to session, or from feed to feed -- and the line says nothing about the state."""
+    that holds is an effect of the state of several tokens or of the drafter such a state comes with; beside a
+    control that fails, the passes do not repeat their bytes -- from session to session, or from feed to feed --
+    and the line says nothing about the state."""
     _needs_the_library()
     key = "model sample qwen_dense prompt passes on a state of several tokens per sequence, stack native"
     fields = dict(stack="native", device="cuda:0", counts=STATE_COUNTS, prompts=STATE_PROMPTS, pass_rows=64)
