@@ -3413,10 +3413,12 @@ it, `d = 1 + e`, the reciprocal of `d`, its product with `x`, and one rounding o
 multiplication by the reciprocal is the rule, not the division: the two differ in the last bit of the fp32 value, and
 in the bf16 value where that bit decides. This is arithmetic near the kernel's, not the kernel's instructions: on the
 data it was compared on it still returns another bf16 value than the kernel at about one element in 100,000, where a
-rounding of the exact value does at three to four times as many; those are left to the band. Every operation of
-it is the same on every device -- the exponential is evaluated in fp64 and rounded to fp32, the other three are IEEE
-operations -- so a reference on a CPU and one on a GPU return the same values, and nothing of it is compiled at its
-first use. From a sum of about 16.64 on, `1 + e` is 1 in fp32 and the value is the sum itself: a sum of four bf16
+rounding of the exact value does at three to four times as many; those are left to the band. It is one operation sequence
+on every device -- the exponential is evaluated in fp64 by the device's own library and rounded to fp32, the other three
+are IEEE operations -- and nothing of it is compiled at its first use. That does not guarantee equal values on every
+device: the library's own last bit can decide the rounding of the exponential. Equal values are what was observed on the
+data it was compared on: a GPU of compute capability 10.0, an aarch64 CPU and an x86 CPU returned the same fp32 value at
+every element. From a sum of about 16.64 on, `1 + e` is 1 in fp32 and the value is the sum itself: a sum of four bf16
 values is often exactly the midpoint of two bf16 values, and it then takes the even neighbour, at every step. A bf16
 step at such an element is 0.125 or 0.25, and an element of a key or a value that differs by it moves whole rows of the
 state through the delta rule, by far more than the 1e-4 the band counts its share at. The twin of a prompt pass on its
