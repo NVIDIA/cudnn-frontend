@@ -19,10 +19,13 @@ routes.  Here is what stands on it:
   what it reports where a block is off its chain, what it refuses; a run whose drafter is not called behind a pass
   fails both checks by name;
 * what the route serves of a session with a drafter that it refused before, each on a stand-in for a kernel row: a kernel
-  row of a pass, which the checks of the run judge in its band; the decode step of a part of one token on the rows of
-  the prompt's decode step; a kernel row of the drafter's passes, called at the two row counts of a step and at no
-  other -- and what a pass is handed on a state of several tokens per sequence: the rows of its plan and the operands
-  of every block call are those of a state of one token per sequence, the stride of the history view apart;
+  row of a pass, which the checks of the run judge in its band; the row a pass takes by default -- that of a session
+  without draft tokens, row for row at the published widths --, on which a run is held with its gate values and
+  every entry is handed what it is handed on a state of one token per sequence; the decode step of a part of one
+  token on the rows of the prompt's decode step; a kernel row of the drafter's passes, called at the two row counts
+  of a step and at no other -- and what a pass is handed on a state of several tokens per sequence: the rows of its
+  plan and the operands of every block call are those of a state of one token per sequence, the stride of the
+  history view apart;
 * the program: the flag with draft tokens, its lines, its two checks in the verdict, the route's refusal as one error
   line, a planted defect that fails the verdict, the traced pass, the performance mode on the route and the line
   behind the load.
@@ -42,8 +45,8 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("cudnn")
 
 # the helpers of the modules beside this one (the directory of a test module is on ``sys.path`` while it is collected): the cases and
-# the sessions of the comparison of the two routes, the stand-in for the operation a kernel row of a pass calls, a decode step on
-# provider rows, and the program on the CPU
+# the sessions of the comparison of the two routes, the stand-in for the operation a kernel row of a pass calls, those for the three
+# entries of the row a pass takes by default, a decode step on provider rows, and the program on the CPU
 from test_model_samples_prompt_drafts import (  # noqa: E402
     CASES,
     NEW,
@@ -60,6 +63,8 @@ from test_model_samples_prompt_drafts import (  # noqa: E402
     _sessions,
     _verdicts,
 )
+from test_model_samples_prompt_layer import KEY as ENTRIES  # noqa: E402
+from test_model_samples_prompt_layer import _conv, _gate_line, _kept, _next_value, _norm, _the_entries_are  # noqa: E402
 from test_model_samples_prompt_op import BLOCK, KEY, _recurrence, _the_operation_is  # noqa: E402
 from test_model_samples_prompt_route import MODELS, REFERENCE, ROUTED, _run, _sample_on_the_cpu, _starting  # noqa: E402
 
@@ -491,6 +496,138 @@ def test_the_checks_of_a_run_with_a_drafter_judge_a_kernel_row_of_its_passes():
 
     _, _, _, wrong = run(lambda rows, pool, slots: (pool[1].mul_(1.1), rows)[1])  # the state of the one sequence a tenth off
     assert not wrong.ok and any(line.startswith(f"    {BLOCK} ") and line.endswith("[band: gdn_prompt_op]  FAIL") for line in wrong.lines), wrong.text()
+
+
+# ---------------------------------------------------------------------- the row a pass takes by default, with draft tokens
+def _the_passes_are_planned_for_a_provider_stack(monkeypatch):
+    """From here on every session but the reference of a run's checks plans its prompt passes as the stack ``fe-entries``
+    plans them: the rows of the table in the table's order, with the session's own overrides.  A plan asked for on a
+    named stack -- the reference chains a check holds a pass to -- and every plan that is not of a prompt pass are
+    resolved as they were."""
+    from model_samples import Session
+
+    resolve = Session._resolve
+
+    def for_a_provider_stack(self, tokens, model=None, overrides=None, stack=None, **more):
+        of_a_run = model is not None and model is self.pass_model and stack is None and self.on_demand is None
+        return resolve(self, tokens, model, overrides, "fe-entries" if of_a_run else stack, **more)
+
+    monkeypatch.setattr(Session, "_resolve", for_a_provider_stack)
+
+
+def test_a_run_with_a_drafter_takes_the_row_a_pass_takes_by_default_and_is_held_on_it(monkeypatch):
+    """Draft tokens take no part in the choice of a row of a prompt pass.  At the published widths, on the stated facts of a
+    device of compute capability 10.0 and in every provider stack, the plan of the full pass of a session with a
+    drafter on the route is, row for row, that of a session without draft tokens: a linear-attention layer on the
+    first row of its block -- the conv, the recurrence and the gated norm on their entries, band
+    ``gdn_prompt_entries`` --; the drafter's call behind that pass keeps its chains, and nothing is refused.  On a
+    class that row does not name, both sessions are on the chain.
+
+    Then a run on that row: the tiny model, a stand-in for each of the three entries, the passes planned as a provider
+    stack plans them, no override.  On token 0 of a state of four tokens per sequence every entry is handed operands
+    of the shapes, strides and dtypes it is handed on a state of one -- the conv its history as a block of the call's
+    own, value for value, the operation a pool of the shape of a pool of one token.  The run is held as a run without
+    a drafter is: every line of the comparison with decode steps of the same tokens; in ``run_checks`` the row in its
+    band at every call of the passes fed again, and its gate values byte for byte; in the pass check both, and the
+    hand-over; in the draft check the integer lines, every other line reported with the block that is off its chain.
+    The checks leave no tensor of a pass behind.  One gate value moved to the bf16 value next to it fails the line of
+    the gate values in the run's checks and in the pass check, and with it the run."""
+    from model_samples import Session, TextIO, blocks, loop, tie_out
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
+
+    # the plans, at the published widths: the rows of the family's table as they are
+    full = QwenDense()
+    text = TextIO.synthetic(full.geometry.vocab)
+    for cc, served in (((10, 0), (ENTRIES, "gdn_prompt_entries")), ((10, 7), None)):
+        with monkeypatch.context() as stated:
+            stated.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device, cc=cc: cls(cc, "stated device", 148, 0, 200 << 30)))
+            for stack in configs.PROVIDER_STACKS:
+                common = dict(sequences=1, stack=stack, device="cuda:0", capacity=8192 + 64, prefill=ROUTE)
+                plain = Session(full, text, **common)
+                session = Session(full, text, draft_tokens=5, drafter=QwenDenseDrafter.seeded(full, rows=65536), **common)
+                assert plain.resolve() is not None and session.resolve() is not None, "served: no row of the pass is refused"
+                of_pass = session.pass_plans[8192]
+                assert _rows(of_pass) == _rows(plain.pass_plans[8192]), (stack, cc)
+                row = of_pass.rows[BLOCK]
+                assert ((row.key, row.band) == served) if served else (row.band == "same"), (stack, cc, row.key)
+                assert not loop.off_reference(session.write_plans[8191]), "the drafter's call behind that pass: reference chains alone"
+
+    # a run on that row
+    kinds, pieces, drafted, pass_rows, parts = CASES["64 + 6"]
+    _the_passes_are_planned_for_a_provider_stack(monkeypatch)
+
+    def run(gates=None):
+        handed = [], [], []  # the operands of every call of the conv, of the operation and of the gated norm
+        entries = dict(conv=_conv(handed[0], chain_rounding=True), operation=_recurrence(handed[1]), norm=_norm(handed[2]), gates=gates)
+        with _the_operation_is(_recurrence()), _the_entries_are(**entries):  # both kernel rows of the block serve: the first is taken
+            built = _sessions(kinds, pieces, drafted, pass_rows, plain_route=ROUTE)
+            session = built.routed
+            common = dict(sequences=1, stack="reference", device="cpu", capacity=session.capacity, prefill=ROUTE, pass_rows=pass_rows)
+            one = Session(session.model, session.text, share=built.plain, **common)  # the session without draft tokens that feeds the same parts
+            one.load()
+            fed = {}
+            for side in (one, session):  # the same prompt from a fresh state: a state of one token per sequence, and of four
+                for calls in handed:
+                    calls.clear()
+                side.reset(fresh=True)
+                side.prefill([built.prompt])
+                fed[side] = [list(calls) for calls in handed]
+            scheduled, _ = _ran(built)
+            assert session.prompt_record.parts == parts
+            against = tie_out.speculative_checks(session, built.plain, scheduled)
+            checks = tie_out.run_checks(session, prompt_tokens=built.asked)
+            held = tie_out.pass_checks(session, [built.prompt])
+            drafts = tie_out.draft_pass_checks(session, [built.prompt], NEW, stream=built.stream)
+            assert _kept(session) == [], "no check leaves a tensor of the rows of a pass with the block"
+        return SimpleNamespace(built=built, session=session, fed=(fed[one], fed[session]), against=against, checks=checks, held=held, drafts=drafts)
+
+    ran = run()
+    session, built = ran.session, ran.built
+    assert (session.tokens, session.overrides, built.plain.overrides) == (drafted + 1, {}, {}), "no override: the rows a plan takes by itself"
+    for side in (session, built.plain):
+        for tokens, plan in side.pass_plans.items():
+            assert [rows for rows in _rows(plan) if rows[2] != "same"] == [(BLOCK, ENTRIES, "gdn_prompt_entries")], (tokens, _rows(plan))
+    assert sorted(session.pass_plans) == [6, 64] and not any(loop.off_reference(call) for call in session.write_plans.values())
+
+    # what the three entries are handed: on a state of four tokens per sequence, what they are handed on a state of one
+    of_one, of_several = ran.fed
+    assert [len(calls) for calls in of_several] == [4, 4, 4], "one call of each entry a pass and linear-attention layer"
+    for mine, theirs in zip(of_several, of_one):
+        assert [_handed(tuple(call.items()), []) for call in mine] == [_handed(tuple(call.items()), []) for call in theirs]
+    for mine, theirs in zip(of_several[0], of_one[0]):  # the conv: the history of token 0 as a block of the call's own
+        assert mine["initial_states"].is_contiguous() and torch.equal(mine["initial_states"], theirs["initial_states"]) and torch.equal(mine["x"], theirs["x"])
+    for mine in of_several[1]:  # the operation: the first slots of the session's pool, in the shape of a pool of one token
+        assert tuple(mine["initial_state"].shape) == (2, 2, 8, 8) and mine["initial_state"].is_contiguous() and mine["state_indices"].tolist() == [1]
+
+    # the checks of the run
+    said = _named(ran.against)
+    assert ran.against.ok and list(said) == SPECULATIVE_LINES and all(line.endswith("    PASS") for line in said.values()), ran.against.text()
+    checks = ran.checks
+    assert checks.ok, checks.text()
+    of_passes = [line for line in checks.lines if line.startswith("  blocks  ") and "the prompt's passes: " in line]
+    assert of_passes == [
+        "  blocks            the prompt's passes: 1 of 1 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+    ]
+    assert sum(line.startswith(f"    {BLOCK} ") and line.endswith("[band: gdn_prompt_entries]  PASS") for line in checks.lines) == 1, checks.text()
+    values = ": 560 values compared byte for byte, 0 differ    PASS"  # beta and alpha of two value heads, of the 70 rows of a layer, in two layers
+    gate = _gate_line(checks)
+    assert gate.startswith(f"  gate values       the prompt's passes: {BLOCK}: the beta / alpha logits of 4 calls, ") and gate.endswith(values), gate
+    said = _named(ran.held)
+    assert ran.held.ok and all(said[name].endswith("    PASS") for name in [*PASS_LINES, "blocks of a pass", "gate values", "hand-over"]), ran.held.text()
+    assert said["gate values"].startswith(f"  gate values       {BLOCK}: the beta / alpha logits of 4 calls, ") and said["gate values"].endswith(values)
+    drafts = ran.drafts
+    verdicts = _verdicts(_behind_the_head(drafts))
+    assert drafts.ok and drafts.judged == 2 and verdicts["parts"] == verdicts["position"] == "PASS", drafts.text()
+    assert all(verdict == "REPORTED" for name, verdict in verdicts.items() if name not in ("parts", "position")), drafts.text()
+    reason = f"(not gated: {BLOCK} of a prompt pass of 64 tokens of the session on route prompt-pass is not a reference chain)"
+    for line in drafts.lines[4:7]:  # the model's state, the last rows, the first new token
+        assert "byte-identical " + reason in line, line
+
+    # one gate value moved to the bf16 value next to it, in every call
+    wrong = run(_next_value)
+    for failed in (wrong.checks, wrong.held):
+        assert not failed.ok and _gate_line(failed).endswith(" differ    FAIL") and ", 0 differ" not in _gate_line(failed), failed.text()
+    assert sum(line.startswith(f"    {BLOCK} ") and line.endswith("[band: gdn_prompt_entries]  PASS") for line in wrong.checks.lines) == 1, "the band holds"
 
 
 def _the_decode_step_is_on_provider_rows(monkeypatch):
