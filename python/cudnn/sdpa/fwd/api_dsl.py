@@ -2220,11 +2220,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         )
 
     def _decode_tile_pack_g_divisor(self, cga: Optional[int] = None) -> bool:
-        """Whether the half D128 decode tile compiles its divisor PackGQA form (``config_common.decode_tile_packs_whole``) at
+        """Whether the half D64 / D128 decode tile compiles its divisor PackGQA form (``config_common.decode_tile_packs_whole``) at
         width ``cga`` (default: the requested one).  False for a group that divides the tile, where both forms pack it whole."""
         cga = self.cga if cga is None else cga
         b, h_q, h_kv = int(self.q_desc.shape[0]), int(self.q_desc.shape[1]), int(self.k_desc.shape[1])
-        if self._device_cc == (10, 7) or self._fp8 or self.thd or not self.pack_gqa or self.flavor != _SM100_DECODE_FLAVOR or cga != 1:
+        if self._device_cc == (10, 7) or self._fp8 or self.thd or not self.pack_gqa or self.flavor not in (_SM100_DECODE_FLAVOR, (64, 64)) or cga != 1:
             return False
         if 128 % (h_q // h_kv) == 0:
             return False

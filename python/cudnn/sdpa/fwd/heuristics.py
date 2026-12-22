@@ -3812,7 +3812,8 @@ def paged_d256_prefix_launch(caps: Capabilities, facts) -> Optional[_SplitKvLaun
 
 
 SM100_PAGED_PACKED_SPLIT_CGA = {(64, 64): 1, (256, 256): 2}  # SM100/103 paged half packed split: D64 decode tile, D256 pair
-SM100_PAGED_PACKED_SPLIT_GROUPS = (2, 4, 8, 16)
+# GQA groups up to this many heads; each must pack on the flavor (_pack_gqa_group > 1), so D256 declines groups 3 / 5 / 7.
+SM100_PAGED_PACKED_SPLIT_MAX_GROUP = 16
 # Declared S_q range measured (B200 study sm100_paged_d64_d256_prefill_20261111; 1-15: study sm100_paged_short_declared_q_20261211)
 SM100_PAGED_PACKED_SPLIT_Q = (1, 1024)
 SM100_PAGED_PACKED_SPLIT_KV = (2048, 131072)  # declared S_kv range measured (to 131072: study paged_thd_long_kv_split_20261127)
@@ -3874,7 +3875,7 @@ def _sm100_paged_packed_wave_split(caps: Capabilities, facts) -> int:
         and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)  # the measured dtype, as the D128 split rule
         and facts.h_kv > 0
         and facts.h_q % facts.h_kv == 0
-        and facts.h_q // facts.h_kv in SM100_PAGED_PACKED_SPLIT_GROUPS
+        and 1 < facts.h_q // facts.h_kv <= SM100_PAGED_PACKED_SPLIT_MAX_GROUP
         and facts.causal
         and facts.bottom_right
         and facts.window_left is None
