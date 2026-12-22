@@ -46,6 +46,30 @@ def test_independent_noise_beyond_the_slack_fails():
         _check(actual, emulation, exact, atol=1.0)
 
 
+def _fp8_outputs(perturb, seed=0, shape=(2, 4, 256, 64)):
+    """(actual, emulation, exact, out_code) for gradients stored in E4M3: heavy-tailed magnitudes, so the largest
+    elements carry the plain norm; ``actual`` re-rounds the emulation's pre-rounding values times ``perturb``."""
+    g = torch.Generator().manual_seed(seed)
+    exact = torch.randn(shape, generator=g) * torch.exp(torch.randn(shape, generator=g))
+    pre = exact * (1 + 0.04 * torch.randn(shape, generator=g))
+    scale = 448.0 / pre.abs().max().item()
+    q = lambda x: (x * scale).to(torch.float8_e4m3fn).float() / scale  # noqa: E731
+    return q(pre * perturb), q(pre), exact, (torch.float8_e4m3fn, scale)
+
+
+def test_fp8_output_code_flips_pass_in_code_units():
+    # 1e-3 noise before the output rounding: about 1 % of outputs land one code from the emulation's
+    actual, emulation, exact, code = _fp8_outputs(1 + 1e-3 * torch.randn(2, 4, 256, 64, generator=torch.Generator().manual_seed(1)))
+    assert 0.002 < (actual != emulation).float().mean().item() < 0.05
+    assert_lp_grad(actual, emulation, exact, None, None, tag="dV", out_code=code)
+
+
+def test_fp8_output_wrong_scale_fails_in_code_units():
+    actual, emulation, exact, code = _fp8_outputs(1.02)
+    with pytest.raises(AssertionError, match="systematic"):
+        assert_lp_grad(actual, emulation, exact, None, None, tag="dV", out_code=code)
+
+
 def test_one_large_element_fails_the_cap_not_the_norm():
     exact, emulation = _triple()
     actual = emulation.clone()

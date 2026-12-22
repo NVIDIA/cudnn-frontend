@@ -733,13 +733,20 @@ LP_NORM_SLACK = 0.01
 LP_NORM_FLOOR = 1e-5
 
 
-def _sq_dist_and_norm(x, ref, chunk=1 << 24):
-    """(||x - ref||^2, ||ref||^2) accumulated in fp64 over flattened chunks (an fp32 sum over 10^7+ elements drifts)."""
+def _sq_dist_and_norm(x, ref, chunk=1 << 24, out_code=None):
+    """(||x - ref||^2, ||ref||^2) accumulated in fp64 over flattened chunks (an fp32 sum over 10^7+ elements drifts).
+    ``out_code=(dtype, scale)`` weighs each element by 1 / (the code spacing of ``dtype`` at ``ref * scale``)."""
     x, ref = x.detach().reshape(-1), ref.detach().reshape(-1)
     dist = norm = 0.0
     for i in range(0, x.numel(), chunk):
         r = ref[i : i + chunk].double()
-        dist += (x[i : i + chunk].double() - r).square().sum().item()
+        d = x[i : i + chunk].double() - r
+        if out_code is not None:
+            dtype, scale = out_code
+            fi = torch.finfo(dtype)
+            spacing = fi.eps * torch.exp2(torch.floor(torch.log2((r * scale).abs().clamp(min=fi.smallest_normal))))
+            d, r = d * scale / spacing, r * scale / spacing
+        dist += d.square().sum().item()
         norm += r.square().sum().item()
     return dist, norm
 
@@ -753,16 +760,16 @@ def assert_element_cap(actual, expected, atol, rtol, cap, tag):
     assert bool(bounded.all()), f"{tag}: gradient error exceeds the ordinary tolerance and the cap ({cap}); max |diff|={diff.max().item()}"
 
 
-def lp_norm_errors(actual, emulation, exact):
+def lp_norm_errors(actual, emulation, exact, out_code=None):
     """(rel-L2(actual, exact), rel-L2(emulation, exact)); both 0 when ``exact`` is all zeros and the other side is too, inf when not."""
     errs = []
     for x in (actual, emulation):
-        dist, norm = _sq_dist_and_norm(x, exact)
+        dist, norm = _sq_dist_and_norm(x, exact, out_code=out_code)
         errs.append(math.sqrt(dist / norm) if norm > 0 else (0.0 if dist == 0 else float("inf")))
     return tuple(errs)
 
 
-def assert_lp_grad(actual, emulation, exact, atol, rtol, tag, *, keys=None, element_cap=None, slack=LP_NORM_SLACK, floor=LP_NORM_FLOOR, **flip):
+def assert_lp_grad(actual, emulation, exact, atol, rtol, tag, *, keys=None, element_cap=None, slack=LP_NORM_SLACK, floor=LP_NORM_FLOOR, out_code=None, **flip):
     """The low-precision gradient check: three layers, each catching what the others cannot.
 
     1. Norm, no worse than the emulation: ``rel-L2(actual, exact) <= (1 + slack) * rel-L2(emulation, exact) + floor``.
@@ -770,6 +777,9 @@ def assert_lp_grad(actual, emulation, exact, atol, rtol, tag, *, keys=None, elem
        those intermediates unrounded (``mxfp8_ref.compute_ref_backward(quantize_ds=False, quantize_p=False)``).  This
        catches systematic errors no flip produces and a cosine cannot see: a wrong scale (a cosine is scale-invariant),
        a block scale read from the wrong axis, a stale delta, a dropped tile.
+       ``out_code=(dtype, scale)``, for gradients stored in an FP8 dtype at ``scale``: each error is measured in codes
+       of that output instead.  Kernel and emulation then round some outputs one code apart, and in plain rel-L2 the
+       few such flips on the largest elements decide the ratio (up to 1.09 on clean backend runs).
     2. Elementwise against the emulation with a flip budget: ``assert_close_fp8_grad``.  ``element_cap`` (optional) first
        bounds EVERY element by the ordinary tolerance or ``element_cap``, for callers whose budget must not admit an
        unbounded element (the MXFP8 suites, ``4 * atol``).
@@ -779,9 +789,9 @@ def assert_lp_grad(actual, emulation, exact, atol, rtol, tag, *, keys=None, elem
     ``atol=None`` skips layers 2 and 3 (a caller with no elementwise tolerance yet).  Returns layer 3's attributions."""
     if not bool(torch.isfinite(actual).all()):
         raise AssertionError(f"{tag}: non-finite values")
-    err, emu = lp_norm_errors(actual, emulation, exact)
+    err, emu = lp_norm_errors(actual, emulation, exact, out_code)
     bound = (1.0 + slack) * emu + floor
-    print(f"%%%% '{tag}': rel-L2 vs exact {err:.6g}, emulation {emu:.6g}, ratio {err / emu if emu else float('nan'):.6f} (bound {bound:.6g})")
+    print(f"%%%% '{tag}': {'code-weighted ' if out_code else ''}rel-L2 vs exact {err:.6g}, emulation {emu:.6g}, ratio {err / emu if emu else float('nan'):.6f} (bound {bound:.6g})")
     assert err <= bound, (
         f"{tag}: rel-L2 vs the unrounded reference {err:.6g} exceeds (1 + {slack}) x the emulation's {emu:.6g} + {floor} = {bound:.6g}: "
         f"a systematic error, not a code flip"
@@ -1503,11 +1513,13 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
             # intermediates; ragged keeps the plain cap (packed rows do not name (b, s)), and so does h_k != h_v
             # (compute_ref_backward's intermediates need one GQA group size for dK and dV; the suites draw h_k == h_v).
             bwd_intermediates = None if (is_ragged or h_k != h_v) else (lambda selection: ref_bwd(return_intermediates=selection)[8])
-            assert_lp_grad(dQ_out, dQ_ref_float, exact_refs[0], atol, rtol, tag="dQ", keys=s_kv, operand=k_gen, flip_unit=dP_descale_gpu.item(),
+            fp8_out = torch_otype in (torch.float8_e4m3fn, torch.float8_e5m2)
+            out_codes = [(torch_otype, get_fp8_scale_factor(amax, torch_otype)) if fp8_out else None for amax in (dQ_amax, dK_amax, dV_amax)]
+            assert_lp_grad(dQ_out, dQ_ref_float, exact_refs[0], atol, rtol, tag="dQ", out_code=out_codes[0], keys=s_kv, operand=k_gen, flip_unit=dP_descale_gpu.item(),
                            intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
-            assert_lp_grad(dK_out, dK_ref_float, exact_refs[1], atol, rtol, tag="dK", keys=s_qo, operand=q_gen, flip_unit=dP_descale_gpu.item(),
+            assert_lp_grad(dK_out, dK_ref_float, exact_refs[1], atol, rtol, tag="dK", out_code=out_codes[1], keys=s_qo, operand=q_gen, flip_unit=dP_descale_gpu.item(),
                            intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
-            assert_lp_grad(dV_out, dV_ref_float, exact_refs[2], atol, rtol, tag="dV", keys=s_qo, operand=dO_gen, flip_unit=s_descale_gpu.item(),
+            assert_lp_grad(dV_out, dV_ref_float, exact_refs[2], atol, rtol, tag="dV", out_code=out_codes[2], keys=s_qo, operand=dO_gen, flip_unit=s_descale_gpu.item(),
                            intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
 
             if with_sink_token:
