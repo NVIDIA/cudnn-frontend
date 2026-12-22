@@ -6186,8 +6186,13 @@ def say(text):
     print(text, file=sys.stderr, flush=True)
 
 
+NOT_HELD = []  # the lines that did not hold, named again in front of the verdict: a failure shows the END of this output
+
+
 def hold(name, held, text):
     say(f"[state] {{name}}: {{text}}    {{'PASS' if held else 'FAIL'}}")
+    if not held:
+        NOT_HELD.append(f"{{name}}: {{text}}")
     return bool(held)
 
 
@@ -6276,6 +6281,8 @@ for prompt in prompts:
         held = tie_out.pass_checks(session, [prompt])
         say(held.text())
         passed = hold(f"pass check, {{what}}", held.ok, f"{{held.judged}} lines gated") and passed
+for line in NOT_HELD:
+    say(f"[state] did not hold: {{line}}")
 say("[state] PASS" if passed else "[state] FAIL")
 raise SystemExit(0 if passed else 1)
 """
