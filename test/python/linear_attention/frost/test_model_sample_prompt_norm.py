@@ -243,15 +243,16 @@ def _judged_rows(out, rows, linear=True):
     """The count of kernel rows a pass of ``rows`` rows of a run is judged in, as the cells of the prompt route take it
     (``area._pass_judged_rows``), read from the run's own table of a pass: the norm's row, the recurrence's, the gated
     attention block where the table names it for the attention layer, the blocks of the MLP and of the head the table
-    names on a kernel row (``area._pass_rows_behind``), and the two rows that end below a full pass: the in-projection's
-    in a pass of up to 32 rows and the MLP's gate / up's in one of up to 64.  ``linear``: the model has a linear-attention
-    layer.  One without it calls neither the recurrence nor its projections: the table still names their rows, and no
-    call is judged in them."""
+    names on a kernel row (``area._pass_rows_behind``), the rows of the two projections by what the table names for them
+    and by the rows of the pass (``area._pass_graph_blocks``: the in-projection's entry in a pass of up to 32 rows and
+    the graph behind it; the graph of the out-projection from 64 rows) and the MLP's gate / up's in a pass of up to 64.
+    ``linear``: the model has a linear-attention layer.  One without it calls neither the recurrence nor its
+    projections: the table still names their rows, and no call is judged in them."""
     lines = out.splitlines()
     on_rows = tuple(block for block in area._pass_kernel_rows(lines) if linear or block != area.PASS_KERNEL_BLOCK)
     assert BLOCK in on_rows, f"the run's table of a pass names the row of the norm's entry; its kernel rows: {on_rows}"
-    behind = area._pass_rows_behind(lines)
-    return area._pass_judged_rows(on_rows, area._pass_has_the_library_row(lines), "fe-entries", rows, area._pass_has_the_block(lines), behind)
+    behind, graph = area._pass_rows_behind(lines), area._pass_graph_blocks(lines)
+    return area._pass_judged_rows(on_rows, area._pass_has_the_library_row(lines), "fe-entries", rows, area._pass_has_the_block(lines), behind, graph)
 
 
 def _a_pass_holds(out, sequences, calls, layers, linear=True):
@@ -297,8 +298,9 @@ def test_a_prompt_pass_of_one_sequence_runs_its_norms_on_the_decode_entry():
     """One sequence, a prompt of 2 tokens -- the smallest pass -- and one of 1,024: each one pass of four layers, nine calls of
     the entry at five of its six sites, beside the recurrence on its operation, the attention layer on the gated
     attention block and the head's quantise on its entry -- and, in the pass of 2 rows, beside the in-projection and the
-    MLP's gate / up on the decode step's rows, which a pass of up to 32 rows and one of up to 64 have.  The count of
-    kernel rows is the plan's of each pass, read from the run's own table (``_judged_rows``)."""
+    MLP's gate / up on the decode step's rows, which a pass of up to 32 rows and one of up to 64 have; in the pass of
+    1,024 rows beside the two projections on the graph the sample builds.  The count of kernel rows is the plan's of
+    each pass, read from the run's own table (``_judged_rows``)."""
     cases = [[2], [1024]]
     out = _passes(1, cases)
     assert f"the row of {BLOCK}: {KEY}, band {BAND}, form (('PDL', True), ('PDL_RELEASE', True))" in out, "the step's row, in the step's launch form"

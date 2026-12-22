@@ -472,11 +472,16 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     said = loop.pass_blocks_text(short)
     assert said == f"of a pass a kernel serves {', '.join(short['kernels'])}", "with the norm's row no block of this pass is left on a chain"
     assert gate_up not in loop.pass_fallbacks(short) and loop.pass_fallbacks(short) == short["chains"], "a block on a fallback row is named; this pass has none"
-    # 33 to 64 rows: the in-projection is on its chain, the line names it and the pass keeps a block on a fallback row
-    wider = fed(native, 40)[1]
-    said = loop.pass_blocks_text(wider)
-    assert said == f"of a pass a kernel serves {', '.join(wider['kernels'])}; a reference chain serves {', '.join(wider['chains'])}"
-    assert loop.pass_fallbacks(wider) == wider["chains"] == [in_projection], "blocks on a fallback row remain: no figure of record"
+    # 2 to 64 rows: the graph's row serves the in-projection behind its entry's last row count, the library's the out-projection in
+    # front of the graph's first -- a kernel row under every block of the pass, at either end and on either side of each row's limit
+    for tokens in (2, 32, 33, 40, 63, 64):
+        wider = fed(native, tokens)[1]
+        assert wider == short and loop.pass_fallbacks(wider) == [], f"a pass of {tokens} rows has no block on a fallback row"
+    # one row more: the entry of the MLP's gate / up ends at 64 rows, the line names its chain and the pass keeps a block on a fallback row
+    beyond = fed(native, 65)[1]
+    said = loop.pass_blocks_text(beyond)
+    assert said == f"of a pass a kernel serves {', '.join(beyond['kernels'])}; a reference chain serves {', '.join(beyond['chains'])}"
+    assert loop.pass_fallbacks(beyond) == beyond["chains"] == [gate_up], "a block on a fallback row remains: no figure of record"
     # 33 to 64 rows: the gate / up entry alone beside the rows of every pass; from 65 rows the full chunk's lists, word for word
     assert (
         fed(native, 64)[1]["kernels"]
@@ -492,7 +497,8 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     assert both["kernels"] == [norm, in_projection, recurrence, out_projection, of_passes(gate_up, 26), down, attention, quantise, head]
     assert both["chains"] == [of_passes(label, "8,192") if label in (in_projection, gate_up) else label for label in nominal["chains"]]
     said = loop.pass_blocks_text(both)
-    assert f", {of_passes(gate_up, 26)}, {down}, " in said.split("; ")[0] and f", {of_passes(gate_up, '8,192')}" in said.split("; ")[1]
+    # ... and with the norm on its row the gate / up of the full chunk is the one block the line names on a chain
+    assert f", {of_passes(gate_up, 26)}, {down}, " in said.split("; ")[0] and said.split("; ")[1] == f"a reference chain serves {of_passes(gate_up, '8,192')}"
     assert of_passes(gate_up, "8,192") in loop.pass_fallbacks(both), "the full chunk ran the block on its chain: the time of that prompt is no figure of record"
     # ... a remainder of 33 to 64 tokens: the gate / up block alone is served two ways
     longer = fed(native, 8192 + 40)[1]

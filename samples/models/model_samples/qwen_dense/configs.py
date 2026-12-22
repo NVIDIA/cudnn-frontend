@@ -998,7 +998,9 @@ def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), token
 #: of the pass rows.  It keeps the step's early release at every site.  Behind a norm of a pass the next launch is the first
 #: of the block the wiring calls next -- the in-projection of a linear-attention layer, the block of an attention layer, the
 #: gate / up multiply, the head's quantise -- and where that block is a reference chain it is a launch of PyTorch, which
-#: carries no dependent-launch attribute and starts once this kernel has ended.  A kernel row for one of those blocks has to
+#: carries no dependent-launch attribute and starts once this kernel has ended.  So does the kernel of the graph's row of the
+#: in-projection (``_IN_PROJECTION_GRAPH_ROWS``, a pass of 33 rows or more), which states that it carries no such attribute
+#: either.  Any other kernel row for one of those blocks has to
 #: state, as the step's rows do for their pairs, that its kernel waits in front of its first read of what the norm wrote.
 #: Four such rows stand here.  ``_IN_PROJECTION_PASS_ROWS`` below, in a pass of 2 to 32 rows: there the in-projection is no
 #: chain but the step's own pair with this kernel, a dependent launch that waits for it right before it reads the 8-bit
@@ -1056,7 +1058,9 @@ def _graph_row(site, stacks, first: int, widths) -> ProviderRow:
 
 #: the in-projection of a linear-attention layer in a pass of more rows than the decode entry's row holds: the graph, on
 #: the stored codes the decode entry reads.  Launch order: the graph's kernel carries no dependent-launch attribute; in
-#: front of it stands the norm of the layer -- a chain of PyTorch's own launches in a pass -- and behind it the conv of
+#: front of it stands the norm of the layer -- on its kernel row (``_NORM_PASS_ROWS``) a kernel that releases early, which
+#: changes nothing for a launch without the attribute: it starts when that kernel has ended; on its chain PyTorch's own
+#: launches -- and behind it the conv of
 #: the recurrence's chain.  A call launches the kernels of the graph's engine and nothing else: the two scales it binds
 #: are elements the session made before the pass, from the scales of the call site (``QwenDense.static_scales``)
 _IN_PROJECTION_GRAPH_ROWS = [

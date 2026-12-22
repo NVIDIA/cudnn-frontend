@@ -352,13 +352,15 @@ def _judged_rows(lines, rows, stack="fe-entries"):
     """The count of kernel rows a pass of ``rows`` rows of a run is judged in, as the cells of the prompt route take it
     (``area._pass_judged_rows``): the kernel rows of the run's own table of a pass -- the row of the operation, the norm's
     where the stack has it, the gated attention block where the table names it for the attention layer, the blocks of the
-    MLP and of the head it names on a kernel row -- and the in-projection's in a pass of up to 32 rows and the MLP's
-    gate / up's in one of up to 64.  Read from the run's lines, so it follows the table; a line of the run
-    that counts its kernel rows is held to it and to no number of this module."""
+    MLP and of the head it names on a kernel row -- and the rows of the two projections by what the table names for them
+    and by the rows of the pass (the in-projection's entry in a pass of up to 32 rows and the graph behind it; the
+    graph of the out-projection from 64 rows) and the MLP's gate / up's in a pass of up to 64.  Read from the run's
+    lines, so it follows the table; a line of the run that counts its kernel rows is held to it and to no number of
+    this module."""
     on_rows = area._pass_kernel_rows(lines)
     assert BLOCK in on_rows, f"the run's table of a pass names the row of the operation; its kernel rows: {on_rows}"
     with_library, behind = area._pass_has_the_library_row(lines), area._pass_rows_behind(lines)
-    return area._pass_judged_rows(on_rows, with_library, stack, rows, area._pass_has_the_block(lines), behind)
+    return area._pass_judged_rows(on_rows, with_library, stack, rows, area._pass_has_the_block(lines), behind, area._pass_graph_blocks(lines))
 
 
 def _every_row_inside(line, rows, of=""):
@@ -489,12 +491,14 @@ def _kept(out, sequences, cases):
 def test_a_line_that_counts_kernel_rows_is_held_to_the_runs_own_table_of_a_pass():
     """Without a GPU: the two lines of a run that count the kernel rows of its passes are held to the count of the run's own
     table of a pass, here the tables a plan of a pass prints for a stated device.  On the stack of cuDNN Frontend's
-    entries that table has four kernel rows at one sequence -- the norm's entry, the operation, the gated attention block
-    and the entry of the head's quantise --, a pass of up to 64 rows the MLP's gate / up's as a fifth and one of up to
-    32 rows the in-projection's as a sixth; on a provider stack without the norm's row and without
-    the block one, on the reference stack none.  A line that says ``1 of 1`` holds under the table with one row and
-    is refused under the table with four: a kernel row of the plan that no call was judged in.  So is a line that
-    counts a row outside its band, and one of another size of passes."""
+    entries the table of a pass of 65 rows has six kernel rows at one sequence -- the norm's entry, the operation, the
+    graph of each of the two projections, the gated attention block and the entry of the head's quantise.  A pass of
+    64 rows has the MLP's gate / up's as a seventh; one of 33 to 63 rows has six, the gate / up's and not the graph's of
+    the out-projection, whose first row count is 64; one of up to 32 rows has six too, the in-projection on its entry.
+    On a provider stack without the norm's row, without the graph and without the block the table has one, on the
+    reference stack none.  A line that says ``1 of 1`` holds under the table with one row and is refused under the
+    table with six: a kernel row of the plan that no call was judged in.  So is a line that counts a row outside its
+    band, and one of another size of passes."""
     paths = list(sys.path)
     sys.path.insert(0, str(area.MODELS))
     try:
@@ -507,14 +511,16 @@ def test_a_line_that_counts_kernel_rows_is_held_to_the_runs_own_table_of_a_pass(
             facts = blocks.DeviceFacts((10, 0), "stated device", 152, 2**36, 2**36)
             return blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, 1, 65, stack, model=view).table().splitlines()
 
-        four_rows, one_row, chains = table("fe-entries"), table("fe-cublas"), table("reference")
+        six_rows, one_row, chains = table("fe-entries"), table("fe-cublas"), table("reference")
     finally:
         sys.path[:] = paths
         for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
             del sys.modules[name]
-    assert _judged_rows(four_rows, 65) == 4 and _judged_rows(one_row, 65, "fe-cublas") == 1
-    assert _judged_rows(four_rows, 64) == 5 and _judged_rows(four_rows, 33) == 5, "the gate / up's row, in a pass of up to 64 rows of its stacks"
-    assert _judged_rows(four_rows, 2) == 6 and _judged_rows(one_row, 2, "fe-cublas") == 1, "the in-projection's row, in a pass of up to 32 rows of its stacks"
+    assert _judged_rows(six_rows, 65) == 6 and _judged_rows(one_row, 65, "fe-cublas") == 1
+    assert _judged_rows(six_rows, 64) == 7, "the gate / up's row, in a pass of up to 64 rows of its stacks, beside the graph of the out-projection"
+    assert _judged_rows(six_rows, 63) == _judged_rows(six_rows, 33) == 6, "... and without that graph below its first row count"
+    assert _judged_rows(six_rows, 32) == _judged_rows(six_rows, 2) == 6, "the in-projection on its entry, in a pass of up to 32 rows of its stacks"
+    assert _judged_rows(one_row, 2, "fe-cublas") == 1, "a stack without those rows: the operation's alone at every row count"
     with pytest.raises(AssertionError, match="names the row of the operation"):
         _judged_rows(chains, 65, "reference")
 
@@ -527,7 +533,7 @@ def test_a_line_that_counts_kernel_rows_is_held_to_the_runs_own_table_of_a_pass(
     def fed_again(inside, rows):
         return f"  blocks            the prompt's passes: {inside} of {rows} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
 
-    for lines, stack, rows, other in ((four_rows, "fe-entries", 4, 1), (one_row, "fe-cublas", 1, 4)):
+    for lines, stack, rows, other in ((six_rows, "fe-entries", 6, 1), (one_row, "fe-cublas", 1, 6)):
         count = _judged_rows(lines, 65, stack)
         assert _every_row_inside(of_a_pass(rows, rows), count) and _every_block_inside([fed_again(rows, rows)], count)
         # the count of another table: every row it names inside, and still not what this run's table says

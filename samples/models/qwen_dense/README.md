@@ -2905,7 +2905,9 @@ layers, where the chain is PyTorch's launches. What the row states for itself:
   table does for its pairs, that this kernel waits in front of its first read of the norm's rows.
   Four rows do, and are the exceptions to the sentence above. The in-projection's, in a pass of up to 32 rows on these
   stacks: there the launch behind a layer's input norm is that entry's, the step's own pair, which waits for the norm's
-  kernel right before it reads the 8-bit operand.
+  kernel right before it reads the 8-bit operand. (In a pass of 33 rows or more the in-projection is on the graph the
+  sample builds, above. That row states that its kernel carries no dependent-launch attribute: like a launch of
+  PyTorch's it starts when the norm's kernel has ended, and the norm's early release changes nothing for it.)
   And the gated attention block's, at one sequence and at four on these stacks: the first kernel of a call is the
   block's multiply of the in-projection, which reads the 8-bit operand the layer's input norm wrote. It is a kernel of
   cuDNN Frontend's matrix-multiply engine; where that engine launches it as a dependent launch (its template's own
@@ -3153,7 +3155,8 @@ with the block; on the row of the recurrence alone there is no line `gate values
 that row's (`gdn_prompt_op`) and the sub-line of `kernels, a pass` names `cudnn.linear_attention.gated_delta_net`
 alone. The first counts the blocks the run's passes have on a kernel row: the row of a linear-attention layer alone
 on `fe-cublas`; in the stacks of the norm's row that row too, the block's at one sequence and at four, and each row
-of a projection the passes have -- the out-projection's on `native`, the in-projection's in a pass of up to 32 rows.
+of a projection the passes have -- the in-projection's, its entry in a pass of up to 32 rows and the graph's behind
+them; the out-projection's, the library's on `native` below 64 rows and the graph's from 64 rows.
 The line of the norm stands above the linear-attention layer's:
 
 ```
@@ -3172,8 +3175,9 @@ With the row of a linear-attention layer alone:
     linear_attention.prompt (layers ...): its 2 operations with an engine of their own launched <count> kernels of cuDNN Frontend a call (printed, not gated)
 ```
 
-Where the attention layer is on the gated attention block too the first line counts its row with the others (`3 of 3
-kernel rows` beside the norm and the recurrence, in a pass of more than 32 rows on `fe-entries`), the attention
+Where the attention layer is on the gated attention block too the first line counts its row with the others (`5 of 5
+kernel rows` beside the norm, the recurrence and the graph's rows of the two projections, at four sequences in a pass
+of more than 64 rows on `fe-entries`), the attention
 layer's line stands under theirs with the smallest cosine
 of one row of a call under it, each band prints its text once, and the ids of the feed of `hand-over` have a line
 of their own:
@@ -3453,7 +3457,7 @@ block of a pass is on a fallback row -- a reference chain, a library call over a
 record`: kernel rows beside chains do not make that time a figure of record.
 
 **What is not here.** A kernel under every block of a pass beyond one shape -- on compute capability 10.0 the stack
-`native` at one sequence, in a pass of 2 to 32 rows, where the line of a run no longer ends in `not a time to first
+`native` at one sequence, in a pass of 2 to 64 rows, where the line of a run no longer ends in `not a time to first
 token of record` --, and a time to first token of record: no time of the route has been measured, and this file
 states no speed and no time of it. The kernel rows
 of a pass are those of a linear-attention layer -- its conv, its recurrence and its gated norm on their entries, the

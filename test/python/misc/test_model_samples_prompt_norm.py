@@ -225,8 +225,10 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
     assert step.rows[1] < configs.PASS_ROWS, "the step's row ends below a full pass: the ceiling of the pass row is its own"
     assert providers.factories()[KEY] is fe.AddNormQuantDecodeBlock
     # every kernel row of a pass that is a row of the step keeps the step row's own range from two rows on -- of a block with one row
-    # per token tile, the step's row of the same form --; the norm alone is lifted.  The blocks of the head are called with one row
-    # per sequence, never with the rows of the pass: their rows start at the step's one row and end at or below the step's end
+    # per token tile, the step's row of the same form --; the norm alone is lifted.  One row ends below its step row's end: the
+    # library's of the out-projection, in front of the first row count of the graph that serves the block from there.  The blocks of
+    # the head are called with one row per sequence, never with the rows of the pass: their rows start at the step's one row and end
+    # at or below the step's end
     for block, pass_rows in configs.PROMPT_PROVIDERS.items():
         of_step = {(r.key, r.form): r for r in configs.PROVIDERS.get(block, []) if not r.fallback}
         for r in pass_rows:
@@ -235,7 +237,10 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
                 if block in PASS_HEAD:
                     assert r.rows[0] == low == 1 and r.rows[1] <= (high or configs.PASS_ROWS), (block, r.key)
                 else:
-                    assert r.rows == (max(2, low), min(high or configs.PASS_ROWS, configs.PASS_ROWS)), (block, r.key)
+                    end = min(high or configs.PASS_ROWS, configs.PASS_ROWS)
+                    if (block, r.key) == ("projection.fp8.out", "flashinfer.bmm_fp8"):
+                        end = min(end, configs.GRAPH_OUT_FIRST["native"] - 1)
+                    assert r.rows == (max(2, low), end), (block, r.key)
 
     published, tiny = QwenDense().pass_model(), _tiny_model().pass_model()
 
@@ -271,6 +276,47 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
     assert served in (MODELS / "qwen_dense" / "README.md").read_text().splitlines(), "the line of the row in the family's README is the rendered one"
     for stack, cc in (("native", (10, 3)), ("native", (10, 7)), ("fe-entries", (12, 0)), ("fe-cublas", (10, 0)), ("reference", (10, 0))):
         assert f"| {title} | 129 | `{CHAIN}` | " in configs.readme_table(calls, stack, cc, **of_pass), (stack, cc)
+
+
+def test_a_pass_has_a_kernel_row_under_every_block_on_the_samples_stack_at_one_sequence_of_up_to_64_rows_and_nowhere_else():
+    """The rule of the first-token line of the performance mode, read from the family's table with this row in it: the
+    line names a reference chain and ends in ``not a time to first token of record`` while a block of the pass is on
+    a fallback row (``loop.pass_fallbacks``).  On a stated device of compute capability 10.0, at the published widths,
+    the plan of a pass has a kernel row under every block on the stack ``native`` at one sequence, at every row count
+    from 2 to 64, and the line then names every block behind ``a kernel serves`` and no chain.  It has one nowhere
+    else: from 65 rows the MLP's gate / up is on its chain alone; at two sequences or more the quantise of the head's
+    operand is on its chain; on ``fe-entries`` the library's multiplies are; the other two stacks have this block on
+    its chain."""
+    from model_samples import blocks, loop
+    from model_samples.qwen_dense import QwenDense, configs
+
+    view = QwenDense.reduced().pass_model()
+    facts = blocks.DeviceFacts((10, 0), "stated device", 152, 2**36, 2**36)
+
+    def served(stack, sequences, tokens):
+        return loop.served_by(blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, sequences, tokens, stack, model=view))
+
+    every = [block for block in configs.PROMPT_PROVIDERS if block not in ("embedding", "token_choice")]  # the blocks of a pass with a chain, in its order
+    assert every[0] == BLOCK and len(every) == 9
+    for tokens in range(2, 65):
+        by = served("native", 1, tokens)
+        assert by == {"kernels": every, "copies": [], "chains": []} and loop.pass_fallbacks(by) == [], f"a pass of {tokens} rows"
+        assert loop.pass_blocks_text(by) == f"of a pass a kernel serves {', '.join(every)}", "every block behind the kernels, and no chain named"
+    full = view.chunk(1)
+    for tokens in (65, 66, 128, 1024, full):
+        by = served("native", 1, tokens)
+        assert loop.pass_fallbacks(by) == ["mlp.gate_up"], f"a pass of {tokens} rows: the entry of the gate / up ends at 64"
+        assert loop.pass_blocks_text(by).endswith("; a reference chain serves mlp.gate_up"), "the chain is named"
+    for sequences in (2, 3, 4, 16):  # rows on either side of every row's limit, and the full chunk
+        for tokens in (*range(2, 64 // sequences + 3), view.chunk(sequences)):
+            assert "output_head.quantize" in loop.pass_fallbacks(served("native", sequences, tokens)), (sequences, tokens)
+    for sequences in (1, 4):
+        for tokens in (*range(2, 64 // sequences + 3), view.chunk(sequences)):
+            on_chains = loop.pass_fallbacks(served("fe-entries", sequences, tokens))
+            assert {"mlp.down", "output_head"} <= set(on_chains) and BLOCK not in on_chains, (sequences, tokens)
+    for stack in ("fe-cublas", "reference"):
+        for tokens in (2, 26, 64, 65, full):
+            assert BLOCK in loop.pass_fallbacks(served(stack, 1, tokens)), (stack, tokens)
 
 
 def test_a_plan_of_a_pass_declines_an_installation_without_the_entry_and_does_not_fall_to_the_chain(monkeypatch):

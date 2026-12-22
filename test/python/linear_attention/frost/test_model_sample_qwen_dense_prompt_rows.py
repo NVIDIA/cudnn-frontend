@@ -497,8 +497,11 @@ def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_ch
     rows = len(on_rows) + (2 if area._pass_has_the_graph_rows(lines) else with_library) + on_the_block + len(behind)
     # the count of the plan of a pass, as the cells of the route take it (``_pass_judged_rows``): the same at both sizes, neither has the
     # gate / up's row
-    assert rows == area._pass_judged_rows(on_rows, with_library, "native", 8192, on_the_block, behind), "the kernel rows of the plan of the one pass"
-    assert rows == area._pass_judged_rows(on_rows, with_library, "native", 1024, on_the_block, behind), "the plans of the two sizes have the same kernel rows"
+    graph = area._pass_graph_blocks(lines)  # the projections that table names the graph for
+    assert rows == area._pass_judged_rows(on_rows, with_library, "native", 8192, on_the_block, behind, graph), "the kernel rows of the plan of the one pass"
+    assert rows == area._pass_judged_rows(
+        on_rows, with_library, "native", 1024, on_the_block, behind, graph
+    ), "the plans of the two sizes have the same kernel rows"
     of_sides = [line for line in lines if line.startswith("  blocks of a pass  ")]
     handed = [line for line in lines if line.startswith("  hand-over  ")]
     if rows:

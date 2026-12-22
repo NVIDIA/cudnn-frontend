@@ -509,7 +509,7 @@ block of a pass is on a fallback row -- a reference chain, a library call over a
 first token of record` and the run's class is `orientation` with the reason `blocks of a prompt pass on fallback
 rows`: kernel rows beside chains do not
 make that time a figure of record. One shape of a pass has a kernel row under every block: on compute capability 10.0,
-the stack `native` at one sequence, in a pass of 2 to 32 rows. There the line names every block behind `a kernel
+the stack `native` at one sequence, in a pass of 2 to 64 rows. There the line names every block behind `a kernel
 serves` and carries neither those words nor that reason. No time of the route has been measured, and this file
 states no speed and no time of it.
 
