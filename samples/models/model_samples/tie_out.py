@@ -2144,7 +2144,9 @@ def run_checks(
     -- and a line under ``tokens`` says so; :func:`prompt_checks` is the comparison that does.  Where a kernel row
     serves a block of the passes, the passes fed again run under :class:`PassTap`: every call of that block is
     judged in the band of its row against its twin, from the state the pass left, on ``blocks`` lines of their own
-    (``the prompt's passes:``).  Where such a call writes a pool of pages -- an attention layer in one call, on the
+    (``the prompt's passes:``); a kernel row of the plan of a pass that was fed again, of a block the pass calls, and of
+    which no call was judged fails the run on such a line, by the block's name (``_unjudged``).  Where such a call
+    writes a pool of pages -- an attention layer in one call, on the
     gated attention block -- the rows of its positions are kept once, as the call left them, and read again behind
     the prompt, in front of the first step: the line **cache rows** holds them byte for byte in these passes, which
     go on with the block's own results as the run's do, names the layer of a row that is no longer as its call left
@@ -2373,6 +2375,10 @@ def run_checks(
     for what, each in taps + ([("the prompt's passes: ", pass_tap)] if in_passes else []):
         held, count, block_lines = _block_lines(each, session.reference_precision, what)
         blocks_ok, judged, lines = blocks_ok and held, judged + count, lines + block_lines
+    unheld = _unjudged(session, parts, pass_tap) if routed and fed else ""  # of the passes fed again: a kernel row of their plans without a judged call
+    if unheld:
+        lines.append(f"  blocks            the prompt's passes: {unheld}    {_verdict(False)}")
+        blocks_ok = False
     if wrote_line is not None:  # the passes fed again went on with rows a kernel row wrote into a pool of pages: held from each call to the end of the prompt
         lines.append(wrote_line)
     # what the drafter's plan serves on a provider, against what a call of was judged: the two are read apart, from the plan
@@ -2596,6 +2602,20 @@ def _ids_line(pairs, what: str, theirs: str) -> Tuple[bool, str]:
     return not differing, f"  next token        {what} {said}    {_verdict(not differing)}"
 
 
+def _unjudged(session: Session, parts: Sequence[tuple], held: PassTap) -> str:
+    """What a checked feed of ``session`` owed a judged call and judged no call of, as the text of a line that fails; ``""``
+    where it owed nothing more.  A block that a prompt pass calls (the wiring of the pass) and that the plan of a pass
+    among ``parts`` serves with a kernel row -- the hook's own rule, a row with a band of its own; a part of two tokens
+    or more is one pass -- is owed a judged call of the hook (``held.stats``).  The two are read apart, from the plans
+    and from the hook: a pass whose calls did not reach the hook is held to nothing, and prints no line of a block."""
+    called = {block for block, _ in session.pass_model.wiring()}
+    plans = [session.pass_plans[tokens] for tokens in dict.fromkeys(tokens for _, tokens in parts if tokens > 1) if tokens in session.pass_plans]
+    owed = dict.fromkeys(name for plan in plans for name, row in plan.rows.items() if name in called and row.band != "same")
+    unjudged = [name for name in owed if name not in held.stats]
+    them = "it" if len(unjudged) == 1 else "them"
+    return f"no call of {', '.join(unjudged)} was judged against its twin, and the plan of a pass serves {them} on a kernel row" if unjudged else ""
+
+
 def _pass_block_lines(session: Session, held: PassTap, of: str = "", above: str = "the lines above are of that held pass") -> Tuple[bool, List[str]]:
     """The line **blocks of a pass** of a held feed of ``session`` (:class:`PassTap` with the reference's results going on) and
     under it the line of every kernel row the feed called, as a run prints them, with what its band prints of single
@@ -2786,7 +2806,8 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     * **blocks of a pass** -- every kernel row of the passes inside the band of its row against its twin, with one
       line per block and the band's text, as a run prints them.  Under the line of an attention layer on the gated
       attention block: the smallest cosine of one row of a call against the chain's row, with its place
-      (``BlockStats.rows_line``; printed, never gated).
+      (``BlockStats.rows_line``; printed, never gated).  A kernel row of the plan of a pass, of a block the pass calls,
+      of which the hook judged no call fails the comparison on a line of this name, by the block's (``_unjudged``).
     * **gate values** -- only where a row makes the gate values of a linear-attention layer in ONE call of the chain's
       function for the rows of a pass: those values against the chain's, token by token, element for element, with
       the count compared (``_gate_value_lines``).  A line of bytes: zero values may differ.
@@ -2888,6 +2909,10 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     gated = 2 + (0 if on_kernels else 5)  # the integer lines, and where both sides ran reference chains alone the byte lines
     ok = parts_ok and position_ok and left_ok and token_ok
     status, unobserved = "", ""
+    unheld = _unjudged(session, parts, held)  # a kernel row of the plans of the passes without a judged call: its calls did not reach the hook
+    if unheld:
+        lines.append(f"  blocks of a pass  {unheld}    {_verdict(False)}")
+        ok = False
     if held.stats:  # a kernel row served a block of the passes: its band, the pass as the run makes it, its kernels
         blocks_ok, block_lines = _pass_block_lines(session, held)
         lines += block_lines
@@ -3857,7 +3882,7 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
     lines compare are passes of reference chains: the byte lines keep their gate.  Behind them:
 
     * **blocks of a pass** -- one line per side that called a kernel row, with the line of every block, and the band's
-      text once.
+      text once; and a line that fails per side whose plans have a kernel row of which no call was judged.
     * **gate values** -- one line per side whose row makes the gate values of a layer in one call of the chain's
       function: byte for byte against the chain's token by token, as in ``prompt_checks``.
     * **hand-over** -- the same prompt once more in the larger passes as the run feeds it (the kernel rows' own results
@@ -3960,6 +3985,11 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
     lines.append(f"  first new token   {text}")
     gated = 2 + (0 if on_kernels else 5)  # the integer lines, and where both sides ran reference chains alone the byte lines
     ok = parts_ok and position_ok and left_ok and token_ok
+    for side, tap, fed, size in ((session, held, parts, session.pass_chunk), (smaller, other_held, other_parts, smaller.pass_chunk)):
+        unheld = _unjudged(side, fed, tap)  # a kernel row of the plans of that side's passes without a judged call
+        if unheld:
+            lines.append(f"  blocks of a pass  the passes of up to {size:,} tokens per sequence: {unheld}    {_verdict(False)}")
+            ok = False
     # a kernel row served a block of the passes of either side: its band at both sizes, the larger passes as the run makes them
     if held.stats or other_held.stats:
         above = "the lines above are of those held passes"

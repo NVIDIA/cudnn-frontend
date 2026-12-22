@@ -1099,6 +1099,69 @@ def test_the_checks_of_a_run_judge_the_row_in_the_passes_they_feed_again():
     assert checks.ok and not any("the prompt's passes: " in line and line.startswith("  blocks  ") for line in checks.lines), checks.text()
 
 
+def _no_call_of_a_pass_reaches_the_hook(session):
+    """The session's call of a block of a pass makes the call as it does and hands none to the hook of a checked pass: a feed
+    whose kernel rows are called, and judged nowhere."""
+    call = session._pass_call
+
+    def unhooked(name, layer, *operands):
+        hook, session.pass_tap = session.pass_tap, None
+        try:
+            return call(name, layer, *operands)
+        finally:
+            session.pass_tap = hook
+
+    session._pass_call = unhooked
+
+
+def test_a_kernel_row_of_a_pass_of_which_no_call_was_judged_fails_the_check_that_fed_the_pass():
+    """A check that feeds the passes of a session under its hook owes a judged call to every block a pass calls on a kernel
+    row of its plan; what the plans serve and what the hook judged are read apart.  A feed whose calls never reach
+    the hook has no row judged and prints no line of one: each of the three checks -- of a run, of a pass, of a pass
+    at two sizes -- fails on a line that names the block, and on no other.  At two sizes it is the line of the side
+    whose calls did not reach the hook; the other side's holds.  A model whose passes call no attention layer owes
+    nothing for the row its plan keeps for one."""
+    from model_samples import tie_out
+
+    owed = f"no call of {BLOCK} was judged against its twin, and the plan of a pass serves it on a kernel row    FAIL"
+
+    def failing(checks):
+        return [line for line in checks.lines if line.endswith("    FAIL")]
+
+    with _the_operation_is(_recurrence()):
+        _, session = _pair(2, 76)
+        ids = session.prefill(_prompts(2, 70))
+        for _ in range(4):
+            ids = session.step(ids)
+        _no_call_of_a_pass_reaches_the_hook(session)
+        run = tie_out.run_checks(session, prompt_tokens=70)
+        assert not run.ok and run.judged == 0 and failing(run) == [f"  blocks            the prompt's passes: {owed}"], run.text()
+
+        _, passes = _pair(2, 80)
+        _no_call_of_a_pass_reaches_the_hook(passes)
+        held = tie_out.pass_checks(passes, _prompts(2, 70))
+        assert not held.ok and failing(held) == [f"  blocks of a pass  {owed}"], held.text()
+        assert list(_verdicts(held)) == ["parts", "position", *BYTE_LINES, "blocks of a pass"], held.text()
+
+        _, larger, smaller = _two_sizes(1, 210, 256, 64)
+        _no_call_of_a_pass_reaches_the_hook(larger)
+        sized = tie_out.pass_size_checks(larger, smaller, _prompts(1, 200))
+        assert not sized.ok and failing(sized) == [f"  blocks of a pass  the passes of up to 256 tokens per sequence: {owed}"], sized.text()
+        of_sides = [line for line in sized.lines if line.startswith("  blocks of a pass  ")]
+        of_smaller = "  blocks of a pass  1 of 1 kernel row of the passes of up to 64 tokens per sequence"
+        assert len(of_sides) == 2 and of_sides[1].startswith(of_smaller), sized.text()
+
+        # attention layers alone: the plan of a pass keeps the row for a block that no pass of this model calls, and owes nothing for it
+        from model_samples import Session, TextIO, loop
+
+        common = dict(sequences=2, stack="reference", device="cpu", capacity=80)
+        alone = Session(_tiny_model((FA, FA)), TextIO.synthetic(272), prefill=ROUTE, overrides={BLOCK: KEY}, **common)
+        alone.load()
+        assert loop.off_reference(alone.pass_plan(70)) == [BLOCK] and BLOCK not in {block for block, _ in alone.pass_model.wiring()}
+        checks = tie_out.pass_checks(alone, _prompts(2, 70))
+        assert checks.ok and list(_verdicts(checks)) == ["parts", "position", *BYTE_LINES], checks.text()
+
+
 # ---------------------------------------------------------------------- the kernel check of a pass
 ENGINE = "cudnn_kernel_cutlass_frost_gdn_prefill_bf16_h16x48_d128"
 AROUND = "cudnn_kernel_cutlass_frost_state_snapshot"
