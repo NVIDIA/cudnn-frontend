@@ -24,6 +24,8 @@ projection a pass):
 * **planted faults** -- the scale of the weight handed to the graph of ONE multiply at twice its value: the line of
   that multiply fails in its band, the other multiply's and the byte lines pass; the same pass without a fault
   passes.
+* **the device by another name** -- a session of the helper layer on ``cuda``, no ordinal named, nothing loaded: the
+  graphs of its plan are kept under the name its tensors state, and the first call of each finds its graph.
 
 The cells run where the row serves: the run reads that from the sample's own table.  Elsewhere they skip by the run's
 own line: uncovered there, not passing.  What a passing cell shows goes to the routing record
@@ -221,6 +223,37 @@ raise SystemExit(0 if passed else 1)
 """
 
 
+UNNAMED_ORDINAL_PROGRAM = rows.HEAD + SHARED + """
+session = model_samples.Session(model, text, prefill="prompt-pass", stack=STACK, sequences=SEQUENCES, device="cuda", capacity=ROWS + 2)
+try:
+    say(session.plan_table())
+    served_or_skip(session, [ROWS])
+except NotImplementedError as error:
+    say(f"[proj] SKIP {{error}}")
+    raise SystemExit(0)
+say(f"[proj] {{model_samples.check_environment().header()}}")
+device = session.device  # the operands below are made on the session's device, as the tensors of its passes are
+passed = hold("the device of the session", device.type == "cuda" and device.index is None, f"{{device}}: no ordinal named")
+plan = session.pass_plan(ROWS)  # resolved with the table above: its graphs are built, nothing is loaded
+for block in (IN, OUT):
+    made, site, (n, k) = plan[block], SITES[block], shapes[block]
+    qx, weight = operands(block, ROWS)
+    stated = str(qx.codes.device)
+    kept = sorted(key[0] for key in fe_graph._GRAPHS if key[1:] == (ROWS, n, k))
+    passed = hold(f"{{block}}, the graph of the plan", kept == [stated], f"kept for {{kept}}; an operand on the session's device states {{stated}}") and passed
+    try:
+        out = made(qx, weight, site)  # the first call of this graph in the process
+    except ValueError as error:
+        passed = hold(f"{{block}}, the first call", False, f"ValueError: {{str(error)[:260]}}") and passed
+        continue
+    torch.cuda.synchronize()
+    fine = tuple(out.shape) == (ROWS, n) and out.dtype == torch.bfloat16 and bool(torch.isfinite(out.float()).all())
+    passed = hold(f"{{block}}, the first call", fine, f"{{tuple(out.shape)}} {{out.dtype}}, every element finite; {{made.serving()}}") and passed
+say("[proj] PASS" if passed else "[proj] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+
 def _fields(stack, sequences, wanted, pass_rows, **more):
     return rows._fields(stack, sequences, wanted, graph=KEY, chain=CHAIN_KEY, rows=pass_rows, **more)
 
@@ -316,3 +349,19 @@ def test_a_planted_fault_of_one_multiply_fails_the_line_of_its_graph():
     planted = [line for line in out.splitlines() if line.startswith("[lines]     projection.fp8.") and line.endswith(f"[band: {BAND}]  RED (planted)")]
     assert [line.split()[1] for line in planted] == [IN, OUT], f"one failed line a fault, the multiply's own: {planted}"
     frost_routing.measured(key, "the control passes; twice the weight's scale in one multiply fails the line of that multiply alone, once for each")
+
+
+@pytest.mark.L0
+def test_the_first_call_of_a_session_on_cuda_with_no_ordinal_finds_the_graph_of_its_plan():
+    """Stack ``fe-entries``, nothing loaded, a session of the helper layer on the device ``cuda``: no ordinal named.  The
+    plan of a pass of 64 rows builds its two graphs.  Each is kept under the name an operand made on the session's
+    device states -- the device with its ordinal --, and the first call of each graph, on such operands, finds it and
+    returns rows of the plan's shape with every element finite."""
+    key = "model sample qwen_dense prompt pass, the graphs of a session on cuda with no ordinal, stack fe-entries"
+    wanted = [(IN, KEY, FIRST), (OUT, KEY, FIRST)]
+    out = area._program(UNNAMED_ORDINAL_PROGRAM, "[proj]", key, "run of a session on cuda with no ordinal", **_fields("fe-entries", 1, wanted, FIRST))
+    held = _held(out)
+    names = ["the device of the session"] + [f"{block}, {name}" for block in (IN, OUT) for name in ("the graph of the plan", "the first call")]
+    assert list(held) == names, list(held)
+    assert all(line.endswith("    PASS") for line in held.values()), held
+    frost_routing.measured(key, f"{len(held)} lines PASS: the graphs of a pass of {FIRST} rows are kept under the device's own name; the first call finds each")

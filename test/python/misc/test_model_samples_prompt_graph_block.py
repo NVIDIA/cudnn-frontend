@@ -21,7 +21,8 @@ judge in the band of the rows:
 * the adapter on the stand-in: the graph as it is declared -- the tensors with their shapes, strides and types, the
   three operations, the note --, built once per row count and weight shape and before any call, its engine read back
   and held; the stored weight handed over as a view, no copy; and every decline: another engine, a graph nothing
-  plans, a call at another row count than its plan's, a block no plan checked, a weight in another form;
+  plans, a call at another row count than its plan's, a block no plan checked, a weight in another form; a graph
+  kept under the name the tensors of its device state, also where its plan was handed ``cuda`` with no ordinal;
 * the checks of a pass whose projections run the adapter: one line per row in the band of the rows, a planted fault
   in each multiply failing its own line alone;
 * the kernel check of a traced pass on written-out records: a call of the graph is held to the kernels of ITS
@@ -765,6 +766,35 @@ def test_the_adapter_declines_by_name_and_never_builds_in_a_call():
     package.unmet = True
     with pytest.raises(RuntimeError, match=f"^{ENTRY} declines this installation at its first launch: the plan does not take these operands$"):
         made.compile(1, 64)
+
+
+@pytest.mark.cpu_only_test
+def test_a_plan_on_cuda_without_an_ordinal_finds_the_graph_kept_under_the_name_a_tensor_of_the_device_states(monkeypatch):
+    """A session of the helper layer may name its device ``cuda``, with no ordinal.  Every tensor made there states the
+    ordinal, and a call looks its graph up by the device of its operand.  So a graph is kept under the name of its
+    device WITH the ordinal -- for ``cuda`` the current CUDA device's --, whichever of the two names its plan was
+    handed: the plan of a session on ``cuda`` and a call on that session's operands are one key.  No GPU is needed
+    here: the current device is stated, the graph of that device is a stand-in kept under the name a tensor of it
+    states, and a plan that does not find it there builds, which this package refuses."""
+    from model_samples.providers import fe_graph
+
+    package = _package()
+    package.decline = AssertionError("the plan did not find the graph of its device and builds another")
+    on_the_device = str(torch.device("cuda", 1))  # what the operand of a call on that device states
+    fe_graph._GRAPHS[(on_the_device, 64, 5120, 6144)] = "the graph of 64 rows on that device"
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    for device in ("cuda", torch.device("cuda"), "cuda:1", torch.device("cuda", 1)):
+        made = _block(package, OUT, rows=64, device=device)
+        made.first_use_devices = ("cuda",)
+        made.first_use(1, 64)  # found: nothing is built
+    assert not package.graphs and list(fe_graph._GRAPHS) == [(on_the_device, 64, 5120, 6144)], "one graph of the device under one name"
+    # ``cuda`` is the CURRENT device: with another one current, the graph of device 1 is not this plan's
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    elsewhere = _block(package, OUT, rows=64, device="cuda")
+    elsewhere.first_use_devices = ("cuda",)
+    with pytest.raises(AssertionError, match="^the plan did not find the graph of its device and builds another$"):
+        elsewhere.first_use(1, 64)
+    assert list(fe_graph._GRAPHS) == [(on_the_device, 64, 5120, 6144)], "nothing is kept of a graph that was not planned"
 
 
 # ---------------------------------------------------------------------- the checks of a pass

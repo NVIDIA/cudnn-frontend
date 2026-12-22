@@ -1149,6 +1149,9 @@ The two projections of a linear-attention layer of a pass run on a graph the sam
   Python. At few rows two kernels can be level while their calls differ. Time both and say which one decided.
 - A row that is read back, not named: the graph names no engine, so the adapter holds the name the planned graph
   states. An installation that plans the graph elsewhere is a decline with both names, before the load.
+- A cache keyed by a device is keyed by the name the device's tensors state. A session may be handed `cuda` with no
+  ordinal; a tensor made there says `cuda:0`, so a graph kept under the handed name is not found by its first call.
+  Key by type and ordinal (`fe._ordinal`); a host test states the current device and hands the plan both names.
 
 ## What recording the verify step taught
 

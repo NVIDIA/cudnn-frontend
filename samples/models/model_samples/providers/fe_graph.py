@@ -20,11 +20,12 @@ process and imports no engine, planner or kernel module.  Nothing of the multipl
 kept in another block's row order (``weights.BandOrderWeight``) is multiplied on as it is kept, and the rows written on
 it carry that order to their reader (``weights.BandOrderRows``).
 
-A graph is one row count and one weight shape: ``(device, rows, N, K)``.  A plan of a prompt pass is one chunk size, so
-the block of a plan builds the graph of ITS rows -- while the plan is resolved (``first_use``): the full chunk's before
-the load, where a decline belongs; another size at its first pass -- and keeps it for the process (:data:`_GRAPHS`:
-every session shares it).  ``compile`` launches the built graph once on zero operands.  A call never builds: one at
-another row count than its plan's is a ``ValueError`` that names both counts.
+A graph is one row count and one weight shape: ``(device, rows, N, K)``, the device by the name its tensors state
+(:func:`_named`: a session on ``cuda`` and the operands of its calls are one device).  A plan of a prompt pass is one
+chunk size, so the block of a plan builds the graph of ITS rows -- while the plan is resolved (``first_use``): the full
+chunk's before the load, where a decline belongs; another size at its first pass -- and keeps it for the process
+(:data:`_GRAPHS`: every session shares it).  ``compile`` launches the built graph once on zero operands.  A call
+never builds: one at another row count than its plan's is a ``ValueError`` that names both counts.
 
 The kernel accumulates in fp32 and rounds once, as the reference multiply does in its own precision: the reference
 block of the same name is the twin.  Which kernels the engine launches for a shape, and how many, is its plan and no
@@ -38,7 +39,7 @@ from typing import NamedTuple
 from ..census import Kernel
 from ..weights import BandOrderRows, BandOrderWeight, ScaledTensor
 from . import BlockBase
-from .fe import DSL_FLOOR, serves_floor
+from .fe import DSL_FLOOR, _ordinal, serves_floor
 
 #: the engine a graph of this module is held to, by the name the graph states for its selected plan
 ENGINE = "batch_invariant_gemm"
@@ -46,6 +47,14 @@ ENGINE = "batch_invariant_gemm"
 SHAPE_FIELDS = ("OUT_FEATURES", "IN_FEATURES")
 #: the graphs of the process, one per (device, rows, out features, in features): built once, shared by every session
 _GRAPHS: dict = {}
+
+
+def _named(device) -> str:
+    """A device as a cache of this module names it: its type and, on CUDA, its ordinal.  ``cuda`` without one is the
+    current CUDA device (``fe._ordinal``), and every tensor made there states the ordinal: what a plan keeps for a
+    session on ``cuda`` is found by a call on that session's operands."""
+    kind, index = _ordinal(device)
+    return kind if index is None else f"{kind}:{index}"
 
 
 class OtherEngine(NotImplementedError):
@@ -169,7 +178,7 @@ class MatmulFp8GraphBlock(BlockBase):
 
         device = torch.device(device)
         n, k = self._shape(site)
-        key = (str(device), int(rows), n, k)
+        key = (_named(device), int(rows), n, k)
         if key not in _GRAPHS:
             cudnn = self._cudnn()
             kinds = cudnn.data_type
@@ -226,7 +235,7 @@ class MatmulFp8GraphBlock(BlockBase):
 
         if self._scalars is None:
             self._scalars = {}
-        key = (float(value), str(device))
+        key = (float(value), _named(device))
         if key not in self._scalars:
             self._scalars[key] = torch.tensor([float(value)], dtype=torch.float32, device=device)
         return self._scalars[key]
@@ -291,7 +300,7 @@ class MatmulFp8GraphBlock(BlockBase):
                 f"{self.entry} at {site or 'its one call site'} multiplies rows of {k} codes by a weight {n} x {k}, both in row order; this call has "
                 f"an operand {tuple(qx.codes.shape)} and a weight {tuple(stored.codes.shape)}"
             )
-        built = _GRAPHS.get((str(device), rows, n, k))
+        built = _GRAPHS.get((_named(device), rows, n, k))
         if rows != self._rows or built is None:  # a block no plan checked has no rows, and serves none
             planned = "no pass" if self._rows is None else f"a pass of {self._rows:,} rows"
             raise ValueError(
