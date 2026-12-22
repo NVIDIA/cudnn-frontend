@@ -3136,29 +3136,100 @@ def _softmax_warp_group(
                 rng_lo = cute.math.min(cute.math.max(cutlass.Int32(km[km_b, km_r, 0]), cutlass.Int32(0)), eff_seqlen_kv)
                 rng_hi = cute.math.min(cute.math.max(cutlass.Int32(km[km_b, km_r, 1]), cutlass.Int32(0)), eff_seqlen_kv)
                 key_mask_at = (rng_lo, rng_hi)
-            for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
-                total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
-                    True,
-                    kv_loop,
-                    tmem_ptr_i32,
-                    bars,
-                    q_abs,
-                    eff_seqlen_kv,
-                    eff_seqlen_q,
-                    scale_log2,
-                    total_max,
-                    total_max_safe,
-                    total_sum,
-                    s_idx,
-                    s_phase,
-                    stat_empty_phase,
-                    leader_cta_id,
-                    warp_w,
-                    sAlpha,
-                    kv_left=bounds.left,
-                    key_mask_at=key_mask_at,
-                    sBiX=sBiX,
-                )
+            if cutlass.const_expr(KEY_RANGES):
+                # Ranges walk the band's whole tiles unmasked (the bounds' interior) and build words on the edges only.
+                for kv_loop in cutlass.range(bounds.left, bounds.unmasked_lo, 1, unroll=1):
+                    total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
+                        True,
+                        kv_loop,
+                        tmem_ptr_i32,
+                        bars,
+                        q_abs,
+                        eff_seqlen_kv,
+                        eff_seqlen_q,
+                        scale_log2,
+                        total_max,
+                        total_max_safe,
+                        total_sum,
+                        s_idx,
+                        s_phase,
+                        stat_empty_phase,
+                        leader_cta_id,
+                        warp_w,
+                        sAlpha,
+                        kv_left=bounds.left,
+                        key_mask_at=key_mask_at,
+                        sBiX=sBiX,
+                    )
+                for kv_loop in cutlass.range(bounds.unmasked_lo, bounds.unmasked_hi, 1, unroll=1):
+                    total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
+                        False,
+                        kv_loop,
+                        tmem_ptr_i32,
+                        bars,
+                        q_abs,
+                        eff_seqlen_kv,
+                        eff_seqlen_q,
+                        scale_log2,
+                        total_max,
+                        total_max_safe,
+                        total_sum,
+                        s_idx,
+                        s_phase,
+                        stat_empty_phase,
+                        leader_cta_id,
+                        warp_w,
+                        sAlpha,
+                        kv_left=bounds.left,
+                        sBiX=sBiX,
+                    )
+                for kv_loop in cutlass.range(bounds.unmasked_hi, bounds.right, 1, unroll=1):
+                    total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
+                        True,
+                        kv_loop,
+                        tmem_ptr_i32,
+                        bars,
+                        q_abs,
+                        eff_seqlen_kv,
+                        eff_seqlen_q,
+                        scale_log2,
+                        total_max,
+                        total_max_safe,
+                        total_sum,
+                        s_idx,
+                        s_phase,
+                        stat_empty_phase,
+                        leader_cta_id,
+                        warp_w,
+                        sAlpha,
+                        kv_left=bounds.left,
+                        key_mask_at=key_mask_at,
+                        sBiX=sBiX,
+                    )
+            else:
+                for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
+                    total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
+                        True,
+                        kv_loop,
+                        tmem_ptr_i32,
+                        bars,
+                        q_abs,
+                        eff_seqlen_kv,
+                        eff_seqlen_q,
+                        scale_log2,
+                        total_max,
+                        total_max_safe,
+                        total_sum,
+                        s_idx,
+                        s_phase,
+                        stat_empty_phase,
+                        leader_cta_id,
+                        warp_w,
+                        sAlpha,
+                        kv_left=bounds.left,
+                        key_mask_at=key_mask_at,
+                        sBiX=sBiX,
+                    )
         elif cutlass.const_expr(CFG.MASK_FLAGS == MASK_NONE):
             for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(

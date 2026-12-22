@@ -1276,12 +1276,20 @@ def make_sdpa_helpers(
         tile_hi = (hi_key + cutlass.Int32(CFG.TILE_N - 1)) // cutlass.Int32(CFG.TILE_N)
         left = cutlass.Int32(arith.select(live.ir_value(), cute.math.min(cute.math.max(b.left, tile_lo), b.right).ir_value(), b.left.ir_value()))
         right = cutlass.Int32(arith.select(live.ir_value(), cute.math.max(cute.math.min(b.right, tile_hi), left).ir_value(), b.right.ir_value()))
-        return KvLoopBounds(
-            left=left,
-            unmasked_lo=cute.math.min(cute.math.max(b.unmasked_lo, left), right),
-            unmasked_hi=cute.math.min(cute.math.max(b.unmasked_hi, left), right),
-            right=right,
-        )
+        # The unmasked interior: tiles the band keeps whole for every row of the CGA (ranges only add keys), within the
+        # padding bound b carries. Bits match the masked body's, as the causal graph's interior does.
+        full_lo = cutlass.Int32(0)
+        if cutlass.const_expr(_KR_WL >= 0):
+            full_lo = cute.math.max(last + diag - cutlass.Int32(_KR_WL), cutlass.Int32(0))
+        full_hi = kv
+        if cutlass.const_expr(_KR_CAUSAL):
+            full_hi = cute.math.max(cute.math.min(cute.math.min(q_row_coord + diag, kv - cutlass.Int32(1)) + cutlass.Int32(1), kv), cutlass.Int32(0))
+        u_lo = cute.math.min(cute.math.max(cute.math.max(b.unmasked_lo, (full_lo + cutlass.Int32(CFG.TILE_N - 1)) // cutlass.Int32(CFG.TILE_N)), left), right)
+        u_hi = cute.math.max(cute.math.min(cute.math.min(b.unmasked_hi, full_hi // cutlass.Int32(CFG.TILE_N)), right), u_lo)
+        # The whole-row fallback walks every tile masked.
+        u_lo = cutlass.Int32(arith.select(live.ir_value(), u_lo.ir_value(), left.ir_value()))
+        u_hi = cutlass.Int32(arith.select(live.ir_value(), u_hi.ir_value(), left.ir_value()))
+        return KvLoopBounds(left=left, unmasked_lo=u_lo, unmasked_hi=u_hi, right=right)
 
     @cute.jit
     def _bounds_for_tile_qtrim(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, qh_per_kh: int = 1, key_ranges=None):
