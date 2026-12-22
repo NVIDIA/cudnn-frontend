@@ -411,6 +411,110 @@ def test_the_drafters_plan_its_table_and_its_keys():
 
 
 @pytest.mark.cpu_only_test
+def test_the_drafters_call_behind_a_prompt_pass_its_table_and_its_plans():
+    """The drafter's call behind a prompt pass as a model of a plan (``QwenDenseDrafter.write_model()``): a view of the
+    drafter with a provider table of its own.  Its calls are the six of a pass up to its cache write, at the call
+    sites of a pass.  Every block of it has ONE row, for every stack and every GPU class, at 1 to 8,191 rows -- the
+    rows of the largest pass but the last --, with no form, no width and no band: the reference chain a pass runs
+    the block on, named as a fallback, and for the lookup PyTorch's own launch, which names none.  No provider key
+    is new.  A plan of the call resolves to those rows in every stack and on every class probed, at the reduced
+    widths and at the published ones, at one row, at the rows of a verify step, around a page and at 8,191 rows; a
+    call of more rows is declined by name, and no key of a kernel row of the drafter selects a row here.  The
+    family's page shows the table as the data renders it."""
+    from model_samples import loop, providers
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.providers import torch_ref
+    from model_samples.qwen_dense import DraftWrite, QwenDense, QwenDenseDrafter, configs, wiring
+
+    drafter = QwenDenseDrafter.seeded(QwenDense.reduced())
+    call, table = drafter.write_model(), configs.DRAFT_WRITE_PROVIDERS
+    assert isinstance(call, DraftWrite) and call.drafter is drafter and call.geometry is drafter.geometry and call.norm_eps == drafter.norm_eps
+    assert call.provider_table is table and table is not drafter.provider_table and call.regimes is configs.REGIMES
+    assert call.table_source == "model_samples/qwen_dense/configs.py" and not hasattr(call, "checked_stacks")
+    # the rows of a call at most are those of its table's rows, where a call of more is declined (below): the view has no field for them
+    assert (configs.DRAFT_WRITE_ROWS, configs.PASS_ROWS) == (8191, 8192) and not hasattr(call, "max_rows")
+
+    # the calls of the call: those of a pass up to its cache write, under pass 0, at the call sites they have in a pass
+    assert call.wiring() == drafter.wiring()[:6] == tuple((block, 0) for block, _ in wiring.DRAFT_WRITE) and len(call.wiring()) == drafter.write_calls() == 6
+    assert call.sites() == drafter.sites()[:6] == ("", "", "fc", "input", "qkv", "")
+    assert call.calls() == {"draft.embedding": 1, "draft.pre_fc_norm": 1, "draft.projection": 2, "draft.norm_quantize": 1, "draft.attention.prepare": 1}
+    assert call.calls_text() == {block: str(count) for block, count in call.calls().items()}
+    assert list(table) == list(call.calls()) == list(drafter.provider_table)[:5], "one entry per block, in the order of the call"
+    assert set(table) <= set(configs.DRAFTER_BLOCK_TITLES), "the titles of a pass name its blocks"
+
+    # every block: ONE row -- every stack, every GPU class, 1 to 8,191 rows; no form, no call site, no width, no band, no gate
+    keys = {}
+    for block, rows in table.items():
+        assert len(rows) == 1, f"{block}: no row above the chain"
+        row = rows[0]
+        assert row.stacks == configs.EVERY == ("fe-cublas", "reference", "native", "fe-entries") and row.classes == ("any",), block
+        assert (row.rows, row.serves, row.band, row.batch_invariant, row.ci) == ((1, 8191), "up to 8,191 rows", "same", (), True), block
+        assert (row.form, row.sites, row.widths, row.measured) == ((), (), (), ()), block
+        assert row.fallback == ("" if block == "draft.embedding" else "reference chain"), "a chain says that it is one; PyTorch's own launch is none"
+        assert row.serves_run(1, 1) and row.serves_run(1, 8191) and not row.serves_run(1, 8192) and not row.serves_run(2, 4096), block
+        assert all(row.serves_class(cc) for cc in ((8, 0), *DRAFT_PROBED_CLASSES)) and row.serves_model(call) and row.serves_model(None), block
+        assert row.key == drafter.provider_table[block][-1].key, "the chain a pass of the drafter runs the block on"
+        keys[block] = row.key
+    assert keys == {
+        "draft.embedding": "torch.index_select",
+        "draft.pre_fc_norm": "torch_ref.pre_fc_norm_quantize",
+        "draft.projection": "torch_ref.linear",
+        "draft.norm_quantize": "torch_ref.add_norm_quantize",
+        "draft.attention.prepare": "torch_ref.attention_prepare",
+    }
+    assert set(keys.values()) <= {rows[-1].key for rows in drafter.provider_table.values()} and len(providers.KEYS) == 37, "no key is new to the closed list"
+
+    # a plan of the call: the same rows whatever the stack, the class, the widths and the rows of the call
+    built = {
+        "draft.embedding": torch_ref.Embedding,
+        "draft.pre_fc_norm": torch_ref.PreFcNormQuantize,
+        "draft.projection": torch_ref.Linear,
+        "draft.norm_quantize": torch_ref.AddNormQuantize,
+        "draft.attention.prepare": torch_ref.AttentionPrepare,
+    }
+    wide = QwenDenseDrafter.seeded(QwenDense(), rows=65536).write_model()  # the widths at which the drafter's own table has its kernel rows
+    counts = (1, 2, 4, 6, 63, 64, 65, 1024, 8191)
+    for model in (call, wide):
+        for stack in configs.EVERY:
+            for cc in DRAFT_PROBED_CLASSES:
+                for rows in counts:
+                    resolved = plan(table, model.regimes, DeviceFacts(cc, "stated device", 148), 1, rows, stack, model=model, source=model.table_source)
+                    where = f"{stack}, cc {cc[0]}.{cc[1]}, {rows} rows"
+                    assert {block: row.key for block, row in resolved.rows.items()} == keys, where
+                    assert {block: type(block_of) for block, block_of in resolved.items()} == built, where
+                    assert loop.off_reference(resolved) == [] and (resolved.sequences, resolved.tokens) == (1, rows), where
+    text = plan(table, wide.regimes, DeviceFacts((10, 3), "stated device", 148), 1, 8191, "native", model=wide, source=wide.table_source).table().splitlines()
+    assert text[0] == (
+        "served by (decided before the load from model_samples/qwen_dense/configs.py; stack native, 1 sequence x 8191 tokens per sequence, cc 10.3)"
+    )
+    lines = {line.split()[0]: line.split() for line in text[2:7]}
+    assert list(lines) == list(table) and len(text) == 1 + 1 + 5 + 2 and text[-2] == "  by provider: fallbacks 4 (PyTorch chains 4) | PyTorch 1"
+    assert lines["draft.embedding"] == ["draft.embedding", "1", "PyTorch", "torch.index_select", "up", "to", "8,191", "rows", "none"]
+    assert lines["draft.projection"] == ["draft.projection", "2", "PyTorch", "torch_ref.linear", "up", "to", "8,191", "rows", "fallback:", "reference", "chain"]
+    assert all(lines[block][-3:] == ["fallback:", "reference", "chain"] for block in table if block != "draft.embedding")
+
+    # what the table does not serve, by name: a call of more rows than the largest pass leaves, and the key of a kernel row of a pass
+    with pytest.raises(NotImplementedError, match=r"torch.index_select serves up to 8,191 rows; this run has 1 sequences x 8192 tokens per sequence"):
+        plan(table, call.regimes, DeviceFacts((10, 0), "stated device", 148), 1, 8192, "reference", model=call)
+    for block in ("draft.pre_fc_norm", "draft.projection", "draft.norm_quantize", "draft.attention.prepare"):
+        kernel = drafter.provider_table[block][0].key
+        assert kernel.startswith("fe.") and kernel != keys[block]
+        with pytest.raises(ValueError, match=re.escape(f"--provider {block}={kernel}: not a declared row of this block; declared: {keys[block]}")):
+            plan(table, wide.regimes, DeviceFacts((10, 0), "stated device", 148), 1, 4, "fe-entries", {block: kernel}, model=wide)
+
+    # the family's page shows the table as the data renders it: one table for every stack and every class
+    rendered = configs.readme_table(call.calls_text(), "reference", (10, 0), table, configs.DRAFTER_BLOCK_TITLES, "call")
+    assert rendered.splitlines()[0] == "| block | calls per call | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 5
+    assert all(
+        rendered == configs.readme_table(call.calls_text(), stack, cc, table, configs.DRAFTER_BLOCK_TITLES, "call", tokens)
+        for stack in configs.EVERY
+        for cc in DRAFT_PROBED_CLASSES
+        for tokens in (1, 63, 8191)
+    )
+    assert rendered in (MODELS / "qwen_dense" / "README.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", DRAFT_PROBED_CLASSES, ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
 def test_the_drafters_row_scaled_rows_serve_a_class_they_name_and_no_other(cc):
     """The four kernel rows of the drafter's entries that take or form one scale per row, on the stated facts of one GPU
