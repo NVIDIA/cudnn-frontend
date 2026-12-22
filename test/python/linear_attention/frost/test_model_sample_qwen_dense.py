@@ -6280,7 +6280,8 @@ def _routed_draft_asserts(lines, stack, on_kernels):
       ``kept state`` is gated in the layers both runs fed the same rows.
     * The pass check, the passes of the run against decode steps of the reference stack: its seven lines gated, and
       the lines of its kernel rows where the plan of the pass has them (``_pass_check_lines``), the row of a
-      linear-attention layer in the band of the row the run's table of a pass names (``_pass_kernel_band``).
+      linear-attention layer in the band of the row the run's table of a pass names (``_pass_kernel_band``), the
+      norm's row where that table names it (``_pass_kernel_rows``).
     * The draft check, the draft tokens behind the passes against draft tokens behind decode steps of the run's own
       stack: the two integer lines gated on every stack; every other line gated byte for byte on reference chains
       and REPORTED where a block of either side runs on a kernel (``on_kernels``) -- the proposals and the kept
@@ -6354,10 +6355,12 @@ def _routed_draft_asserts(lines, stack, on_kernels):
     assert lines[start - 1] == f"pass check (the whole prompt of {tokens} tokens; the passes of stack {stack} against decode steps of the reference stack)"
     with_row = _pass_has_the_kernel_row(lines)  # read from the run's own table of a pass: the GPU class and the stack decide
     assert on_kernels or not with_row, "the reference stack has no kernel row"
+    with_norm = PASS_NORM_BLOCK in _pass_kernel_rows(lines)  # the norm's row: read from that table too, in the stacks and on the class that have it
+    assert on_kernels or not with_norm, "the reference stack has no kernel row"
     on_the_block = on_kernels and bool(_block_counts(stack, (1,)))  # the family's table for this device: read on a provider stack alone
     projections = _projection_rows(stack, 1, tokens) if on_kernels else ()
     behind = _projection_rows(stack, 1, tokens, of=PASS_BEHIND_BLOCKS) if on_kernels else ()
-    passes = _pass_check_lines(lines, start, with_row, on_the_block, projections, behind, _pass_kernel_band(lines))
+    passes = _pass_check_lines(lines, start, with_row, on_the_block, projections, behind, _pass_kernel_band(lines), with_norm=with_norm)
     at = lines.index(
         f"draft check (the whole prompt of {tokens} tokens, then 32 new tokens; draft tokens behind the passes of stack {stack} against draft tokens behind "
         "its decode steps)"
