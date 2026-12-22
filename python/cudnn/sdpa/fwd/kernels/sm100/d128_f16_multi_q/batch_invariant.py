@@ -53,7 +53,7 @@ def mismatch(facts, knobs):
     if facts.kv_dtype not in (None, data_type.HALF, data_type.BFLOAT16) or facts.kv_block_descale_k_t is not None:
         return "the batch-invariant 2-Q placement takes half K/V"
     if facts.has_key_mask:
-        return "key_mask on the batch-invariant class runs the single-Q placement"
+        return f"{'key_ranges' if facts.key_mask_format == 'ranges' else 'key_mask'} on the batch-invariant class runs the single-Q placement"
     if _class.warp_gathered(facts):
         return "pages below 8 keys are gathered by the single-Q placement"
     if facts.softmax_precision is not None and facts.softmax_precision != data_type.FLOAT:

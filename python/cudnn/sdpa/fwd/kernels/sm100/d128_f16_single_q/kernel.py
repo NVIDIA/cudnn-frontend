@@ -186,7 +186,9 @@ from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
     swa_first_page,
     apply_mask_chunk,
+    band_mask_words,
     MASK_NONE,
+    MASK_PADDED,
     MASK_SWA,
 )
 
@@ -412,6 +414,12 @@ BI_M_COL = 2
 KEY_MASK = bool(getattr(CFG, "KEY_MASK", 0))
 if KEY_MASK and not BI:
     raise ValueError("key_mask is served by the batch-invariant class only")
+# KEY_MASK == 2: the slot holds the graph's key_ranges, one [lo, hi) per row, and each keep word is built in registers as
+# range OR the graph's band (KEY_RANGES_*). The template's own mask is the non-causal walk, so a ranged row stores the bits
+# of the non-causal graph whose key_mask holds those words.
+KEY_RANGES = int(getattr(CFG, "KEY_MASK", 0)) == 2
+if KEY_RANGES and (CFG.MASK_FLAGS & ~MASK_PADDED or (QUAD and not BI_QUAD)):
+    raise ValueError("key ranges walk the non-causal graph on the batch-invariant single-Q placements")
 
 
 def _e2e_pairs(chunk: int) -> frozenset:
@@ -926,6 +934,7 @@ def _kernel(
             o_scale=o_scale,
             n_splits=rt_splits,
             thd_o_row=thd_o_row,
+            **({"key_mask": key_mask} if KEY_MASK else {}),
         )
 
     elif warp_idx == CFG.MMA_WARP_ID:
@@ -947,6 +956,7 @@ def _kernel(
             cta_in_pair=cta_in_pair,
             qh_per_kh=qh_per_kh,
             n_splits=rt_splits,
+            **({"key_mask": key_mask} if KEY_MASK else {}),
         )
 
     elif warp_idx == CFG.TMALDG_WARP_ID:
@@ -991,6 +1001,7 @@ def _kernel(
             sf_v_tensor=sf_v_tensor,
             th=th,
             n_splits=rt_splits,
+            **({"key_mask": key_mask} if KEY_MASK else {}),
         )
 
     elif warp_idx == CFG.TMASTG_WARP_ID:
@@ -1296,6 +1307,21 @@ def _stage_th_scales(sf_k, sf_v, side, bt_k, bt_v, batch_idx, kv_head_idx, n_pag
     nvvm.inline_ptx("cp.async.mbarrier.arrive.shared.b64 [$0];", read_only_args=[bar.data_ptr()])
 
 
+def _walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, seqlen_q):
+    """Trace-time: the walk bounds' ``key_ranges`` argument under KEY_RANGES (``(ranges, batch, live rows)``), else none.
+    Every role passes the same values, so their walks agree. A THD dead unit (batch_idx == n_batch) has no live row."""
+    if not KEY_RANGES:
+        return {}
+    b = cutlass.Int32(batch_idx)
+    if cutlass.const_expr(CFG.THD_VARLEN):
+        cu = cutlass.make_array_view(seq_kv_lens_tensor)
+        live = b < n_batch
+        b = cute.math.min(b, n_batch - cutlass.Int32(1))
+        n = cutlass.Int32(cu[n_batch + b + cutlass.Int32(1)]) - cutlass.Int32(cu[n_batch + b])
+        return {"key_ranges": (key_mask, b, _select_i32(live, n, cutlass.Int32(0)))}
+    return {"key_ranges": (key_mask, b, seqlen_q)}
+
+
 def _cp_async_row(dst, src, issue, src_bytes, sf_row: int):
     """``cp.async`` of one ``sf_row``-byte (4 or 8) scale row when ``issue``; ``src_bytes`` 0 zero-fills it."""
     nvvm.inline_ptx(
@@ -1533,6 +1559,7 @@ def _tmaldg_warp_group(
     sf_v_tensor=None,
     th=None,
     n_splits=None,
+    key_mask=None,
 ):
     """TMA-LDG warp: one Q slab per tile, then K/V through the STAGES_KV ring (mixed FP8 K/V: through the raw slots)."""
     q_empty_phase = cutlass.Int32(1)
@@ -1610,7 +1637,16 @@ def _tmaldg_warp_group(
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
         eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
         bounds_init = _bounds_for_tile_split(
-            q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+            q_super_idx,
+            eff_seqlen_q,
+            eff_seqlen_kv,
+            cta_in_pair,
+            seq_q_lens_addr,
+            batch_idx,
+            split_idx,
+            HEADS_PER_TILE,
+            n_splits=n_splits,
+            **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
         )
         kv_left = bounds_init.left
         kv_right = bounds_init.right
@@ -1859,7 +1895,16 @@ def _tmaldg_warp_group(
             eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
             eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
             bounds_next = _bounds_for_tile_split(
-                q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+                q_super_idx,
+                eff_seqlen_q,
+                eff_seqlen_kv,
+                cta_in_pair,
+                seq_q_lens_addr,
+                batch_idx,
+                split_idx,
+                HEADS_PER_TILE,
+                n_splits=n_splits,
+                **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
             )
             kv_left = bounds_next.left
             kv_right = bounds_next.right
@@ -2080,6 +2125,7 @@ def _mma_warp_group(
     cta_in_pair,
     qh_per_kh,
     n_splits=None,
+    key_mask=None,
 ):
     """MMA warp (cga1, one Q sub-tile, two S slots): per KV tile i >= 1 issue
     BMM1(i) into slot i % 2 as soon as K(i) has landed, THEN BMM2(i-1) from the
@@ -2163,7 +2209,16 @@ def _mma_warp_group(
             eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
             eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
             bounds_init = _bounds_for_tile_split(
-                q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+                q_super_idx,
+                eff_seqlen_q,
+                eff_seqlen_kv,
+                cta_in_pair,
+                seq_q_lens_addr,
+                batch_idx,
+                split_idx,
+                HEADS_PER_TILE,
+                n_splits=n_splits,
+                **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
             )
             kv_left = bounds_init.left
             kv_right = bounds_init.right
@@ -2312,7 +2367,16 @@ def _mma_warp_group(
                 eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
                 eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
                 bounds_next = _bounds_for_tile_split(
-                    q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+                    q_super_idx,
+                    eff_seqlen_q,
+                    eff_seqlen_kv,
+                    cta_in_pair,
+                    seq_q_lens_addr,
+                    batch_idx,
+                    split_idx,
+                    HEADS_PER_TILE,
+                    n_splits=n_splits,
+                    **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
                 )
                 kv_left = bounds_next.left
                 kv_right = bounds_next.right
@@ -2340,6 +2404,32 @@ def _th_operand(p, s_arg, th, th_base, chunk: cutlass.Constexpr[int], apply_mask
     if cutlass.const_expr(apply_mask):
         q = vec_zero_where_neg_inf(q, s_arg, 64)
     return q
+
+
+def _key_words(key_mask_at, kv_loop, col0, n_cols: int, q_abs, eff_seqlen_kv, eff_seqlen_q):
+    """Trace-time helper: the row's keep words for the ``n_cols`` keys from absolute column ``kv_loop * TILE_N + col0``. Keep words: loaded
+    from the key mask. Key ranges: ``[lo, hi)`` OR the graph's band, whose edges are ``apply_mask_chunk``'s for that band,
+    so an empty range keeps exactly the band graph's keys."""
+    if cutlass.const_expr(not KEY_RANGES):
+        km, km_b, km_r = key_mask_at
+        w0 = kv_loop * cutlass.Int32(CFG.TILE_N // 32) + col0 // cutlass.Int32(32)
+        return tuple(cutlass.Uint32(km[km_b, km_r, w0 + cutlass.Int32(i)]) for i in range(n_cols // 32))
+    lo, hi = key_mask_at
+    base = kv_loop * cutlass.Int32(CFG.TILE_N) + col0
+    in_range = band_mask_words(lo, hi, base, n_cols)
+    anchor = q_abs
+    if cutlass.const_expr(CFG.KEY_RANGES_BOTTOM_RIGHT):
+        anchor = q_abs + (eff_seqlen_kv - eff_seqlen_q)
+    band_lo = None
+    band_hi = None
+    if cutlass.const_expr(CFG.KEY_RANGES_WINDOW_LEFT >= 0):
+        band_lo = anchor - cutlass.Int32(CFG.KEY_RANGES_WINDOW_LEFT)
+    if cutlass.const_expr(CFG.KEY_RANGES_CAUSAL):
+        band_hi = cute.math.min(anchor, cutlass.Int32(2**31 - 2)) + cutlass.Int32(1)
+    if cutlass.const_expr(band_lo is None and band_hi is None):
+        return tuple(cutlass.Uint32(0xFFFFFFFF) for _ in in_range)
+    band = band_mask_words(band_lo, band_hi, base, n_cols)
+    return tuple(r | w for r, w in zip(in_range, band))
 
 
 @cute.jit
@@ -2416,9 +2506,7 @@ def _softmax_kv_body_full(
         kv_col_base = kv_loop * cutlass.Int32(CFG.TILE_N)
         keep = [None] * N_CHUNKS
         if cutlass.const_expr(key_mask_at is not None):
-            km, km_b, km_r = key_mask_at
-            w0 = kv_loop * cutlass.Int32(CFG.TILE_N // 32)
-            words = [cutlass.Uint32(km[km_b, km_r, w0 + cutlass.Int32(i)]) for i in range(CFG.TILE_N // 32)]
+            words = _key_words(key_mask_at, kv_loop, cutlass.Int32(0), CFG.TILE_N, q_abs, eff_seqlen_kv, eff_seqlen_q)
             keep = [tuple(words[c * (CHUNK // 32) : (c + 1) * (CHUNK // 32)]) for c in range(N_CHUNKS)]
         raw_chunks = [
             nvvm.tcgen05_ld(
@@ -2842,9 +2930,7 @@ def _softmax_kv_body_bi_quad(
         keep = None
         if cutlass.const_expr(key_mask_at is not None):
             # This warp's key block: its BLOCK // 32 keep words of the tile.
-            km, km_b, km_r = key_mask_at
-            w0 = kv_loop * cutlass.Int32(CFG.TILE_N // 32) + warp_w * cutlass.Int32(BLOCK // 32)
-            keep = tuple(cutlass.Uint32(km[km_b, km_r, w0 + cutlass.Int32(i)]) for i in range(BLOCK // 32))
+            keep = _key_words(key_mask_at, kv_loop, warp_w * cutlass.Int32(BLOCK), BLOCK, q_abs, eff_seqlen_kv, eff_seqlen_q)
         causal_diag = eff_seqlen_kv - eff_seqlen_q if cutlass.const_expr(CFG.BOTTOM_RIGHT) else None
         blk_S = apply_mask_chunk(
             blk_S,
@@ -2991,7 +3077,16 @@ def _softmax_warp_group(
     eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
     eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
     bounds = _bounds_for_tile_split(
-        q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+        q_super_idx,
+        eff_seqlen_q,
+        eff_seqlen_kv,
+        cta_in_pair,
+        seq_q_lens_addr,
+        batch_idx,
+        split_idx,
+        HEADS_PER_TILE,
+        n_splits=n_splits,
+        **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
     )
 
     tid_in_wg = cute.arch.thread_idx()[0] - cutlass.Int32(CFG.SOFTMAX_WG0_BASE * 32)
@@ -3035,29 +3130,106 @@ def _softmax_warp_group(
             else:
                 # Rows past S_q read the last row's words (their results are never stored).
                 key_mask_at = (key_mask, batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)))
-            for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
-                total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
-                    True,
-                    kv_loop,
-                    tmem_ptr_i32,
-                    bars,
-                    q_abs,
-                    eff_seqlen_kv,
-                    eff_seqlen_q,
-                    scale_log2,
-                    total_max,
-                    total_max_safe,
-                    total_sum,
-                    s_idx,
-                    s_phase,
-                    stat_empty_phase,
-                    leader_cta_id,
-                    warp_w,
-                    sAlpha,
-                    kv_left=bounds.left,
-                    key_mask_at=key_mask_at,
-                    sBiX=sBiX,
-                )
+            if cutlass.const_expr(KEY_RANGES):
+                # The row's range, read once per unit and clipped to [0, S_kv(b)]: the band arithmetic stays far from Int32 wrap.
+                km, km_b, km_r = key_mask_at
+                rng_lo = cute.math.min(cute.math.max(cutlass.Int32(km[km_b, km_r, 0]), cutlass.Int32(0)), eff_seqlen_kv)
+                rng_hi = cute.math.min(cute.math.max(cutlass.Int32(km[km_b, km_r, 1]), cutlass.Int32(0)), eff_seqlen_kv)
+                key_mask_at = (rng_lo, rng_hi)
+            if cutlass.const_expr(KEY_RANGES):
+                # Ranges walk the band's whole tiles unmasked (the bounds' interior) and build words on the edges only.
+                for kv_loop in cutlass.range(bounds.left, bounds.unmasked_lo, 1, unroll=1):
+                    total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
+                        True,
+                        kv_loop,
+                        tmem_ptr_i32,
+                        bars,
+                        q_abs,
+                        eff_seqlen_kv,
+                        eff_seqlen_q,
+                        scale_log2,
+                        total_max,
+                        total_max_safe,
+                        total_sum,
+                        s_idx,
+                        s_phase,
+                        stat_empty_phase,
+                        leader_cta_id,
+                        warp_w,
+                        sAlpha,
+                        kv_left=bounds.left,
+                        key_mask_at=key_mask_at,
+                        sBiX=sBiX,
+                    )
+                for kv_loop in cutlass.range(bounds.unmasked_lo, bounds.unmasked_hi, 1, unroll=1):
+                    total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
+                        False,
+                        kv_loop,
+                        tmem_ptr_i32,
+                        bars,
+                        q_abs,
+                        eff_seqlen_kv,
+                        eff_seqlen_q,
+                        scale_log2,
+                        total_max,
+                        total_max_safe,
+                        total_sum,
+                        s_idx,
+                        s_phase,
+                        stat_empty_phase,
+                        leader_cta_id,
+                        warp_w,
+                        sAlpha,
+                        kv_left=bounds.left,
+                        sBiX=sBiX,
+                    )
+                for kv_loop in cutlass.range(bounds.unmasked_hi, bounds.right, 1, unroll=1):
+                    total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
+                        True,
+                        kv_loop,
+                        tmem_ptr_i32,
+                        bars,
+                        q_abs,
+                        eff_seqlen_kv,
+                        eff_seqlen_q,
+                        scale_log2,
+                        total_max,
+                        total_max_safe,
+                        total_sum,
+                        s_idx,
+                        s_phase,
+                        stat_empty_phase,
+                        leader_cta_id,
+                        warp_w,
+                        sAlpha,
+                        kv_left=bounds.left,
+                        key_mask_at=key_mask_at,
+                        sBiX=sBiX,
+                    )
+            else:
+                for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
+                    total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
+                        True,
+                        kv_loop,
+                        tmem_ptr_i32,
+                        bars,
+                        q_abs,
+                        eff_seqlen_kv,
+                        eff_seqlen_q,
+                        scale_log2,
+                        total_max,
+                        total_max_safe,
+                        total_sum,
+                        s_idx,
+                        s_phase,
+                        stat_empty_phase,
+                        leader_cta_id,
+                        warp_w,
+                        sAlpha,
+                        kv_left=bounds.left,
+                        key_mask_at=key_mask_at,
+                        sBiX=sBiX,
+                    )
         elif cutlass.const_expr(CFG.MASK_FLAGS == MASK_NONE):
             for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
@@ -3187,7 +3359,16 @@ def _softmax_warp_group(
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
         eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
         bounds = _bounds_for_tile_split(
-            q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+            q_super_idx,
+            eff_seqlen_q,
+            eff_seqlen_kv,
+            cta_in_pair,
+            seq_q_lens_addr,
+            batch_idx,
+            split_idx,
+            HEADS_PER_TILE,
+            n_splits=n_splits,
+            **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
         )
 
 
@@ -3481,6 +3662,7 @@ def _correction_warp_group(
     o_scale=None,
     n_splits=None,
     thd_o_row: cutlass.Constexpr[int] = 3,
+    key_mask=None,
 ):
     """Correction warp group: 4 warps x 32 lanes = 128 lanes, 1 lane per O row.
 
@@ -3528,7 +3710,16 @@ def _correction_warp_group(
     eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
     eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
     bounds = _bounds_for_tile_split(
-        q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+        q_super_idx,
+        eff_seqlen_q,
+        eff_seqlen_kv,
+        cta_in_pair,
+        seq_q_lens_addr,
+        batch_idx,
+        split_idx,
+        HEADS_PER_TILE,
+        n_splits=n_splits,
+        **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
     )
 
     bi_acc = None
@@ -3959,7 +4150,16 @@ def _correction_warp_group(
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
         eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
         bounds = _bounds_for_tile_split(
-            q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+            q_super_idx,
+            eff_seqlen_q,
+            eff_seqlen_kv,
+            cta_in_pair,
+            seq_q_lens_addr,
+            batch_idx,
+            split_idx,
+            HEADS_PER_TILE,
+            n_splits=n_splits,
+            **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
         )
 
     bars.mb_tmem_dealloc.arrive()

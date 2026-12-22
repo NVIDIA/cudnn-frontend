@@ -115,10 +115,11 @@ def class_mismatch(facts, knobs):
         return "the SM100 batch-invariant class serves head dims up to 128"
     if template_class(facts) == BI_PREFILL_OPTIMIZED and facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
         return "the prefill-optimized batch-invariant class serves FP16 / BF16 K/V"
+    key_input = "key_ranges" if facts.key_mask_format == "ranges" else "key_mask"
     if template_class(facts) == BI_PREFILL_OPTIMIZED and facts.has_key_mask:
-        return "the prefill-optimized batch-invariant class does not take a key_mask"
+        return f"the prefill-optimized batch-invariant class does not take a {key_input}"
     if facts.has_key_mask and facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
-        return "key_mask on the batch-invariant class serves FP16 / BF16 K/V"
+        return f"{key_input} on the batch-invariant class serves FP16 / BF16 K/V"
     if warp_gathered(facts):
         if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128)):
             return "pages below 8 keys are gathered on the D64 and D128 tiles only"

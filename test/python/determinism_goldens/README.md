@@ -1370,6 +1370,24 @@ them, `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py` passed on a cc 10.0 
 cuDNN 9.28.1, CuTe DSL 4.8.1): **177 passed, 22 skipped** (other architectures' members, and the two D256 paged-decode
 goldens with no record for this environment). SM103 unverified.
 
+With the per-row `key_ranges` input on engine 20572 (D64 / D128, ranges ORed into the band),
+`test_key_ranges_store_the_key_mask_spelling` mixes empty ranges, ranges inside the causal prefix, across the diagonal,
+wholly after the row, over the whole request and a 256-row bidirectional span, with no left bound or a 200-key one and a
+sink. Under every plan, dense prefill (dense and paged K/V), paged decode, chunked prefill and THD prefill (paged in
+reverse batch order, ragged, pages of 8, chunked) stored the raw bytes of the non-causal graph whose `key_mask` holds
+band OR range, and rows were within 2e-2 (O) and 1e-4 (Stats) of FP64. `test_empty_key_ranges_store_the_causal_bits`
+checks that empty ranges store the causal graph's bytes and whole-request ranges the non-causal graph's.
+`test_key_ranges_replay_reads_the_ranges_at_launch` replays a captured launch, then empties the ranges in place and
+replays again to the causal bytes. `test_key_ranges_declines` refuses no note, `key_mask` bound as well, the prefill-optimized
+class, D256 and a widened right bound. On a B200 (cc 10.0, 148 SMs, PyTorch 2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0),
+`pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "key_ranges or key_mask"`: **30 passed, 1 skipped** (13
+`key_ranges` cases; the skip is `test_key_mask_has_no_other_engine[True]`, which the class serves). The same command passed on a GB300 (cc 10.3, PyTorch 2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0): **30 passed, 1 skipped**.
+
+With the walk narrowed to each CTA's live rows' band and ranges (tiles the band keeps whole run unmasked), the spelling
+test also runs FI-style span ranges (rows of a span see the span, other rows an empty range), whose hull is local, under
+every plan and layout above. On a B200 (cc 10.0, 1000 W, PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0), the same
+command: **34 passed, 1 skipped** (17 `key_ranges` cases). On a Rubin part (cc 10.7, 216 SMs, engine 20577): SM107_RESULT.
+
 With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
 `test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
 4 and 16 stored the dense reference's bytes (64 of 64), and the BI L0 suite passed on a cc 10.0 part (PyTorch

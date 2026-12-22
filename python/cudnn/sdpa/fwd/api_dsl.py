@@ -1204,6 +1204,10 @@ class SdpaFwdDsl(APIBase):
         # APPENDED: the THD split count is chosen on the device at execute (the SPLIT_KV_RUNTIME knob); split_kv then only
         # marks the split path. Served by kernels compiled with TemplateParams.runtime_split.
         split_kv_runtime: bool = False,
+        # APPENDED: the graph's key_ranges ride sample_key_mask (one [lo, hi) per row, (B, 1, S_q, 2) int32); this is the
+        # graph's band (causal, bottom_right, window_left) the kernel ORs each range with, the template's own mask being the
+        # non-causal walk. None = sample_key_mask holds keep words.
+        key_ranges_band: Optional[tuple] = None,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1454,6 +1458,7 @@ class SdpaFwdDsl(APIBase):
             raise NotImplementedError("per-key K / V scales (kv_scale_th) are served by the SM100 single-Q and SM90 batch-invariant bodies over FP8 K/V")
         self.kv_scale_th = bool(kv_scale_th)
         self.split_kv_runtime = bool(split_kv_runtime)
+        self.key_ranges_band = None if key_ranges_band is None else tuple(key_ranges_band)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -2811,11 +2816,27 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             )
             self._check_dtype(self.key_mask_desc, [torch.int32], name="key_mask")
             _md, _ms = tuple(int(x) for x in self.key_mask_desc.shape), tuple(int(x) for x in self.key_mask_desc.stride)
-            _words = -(-int(s_kv) // 128) * 4
-            self._value_error_if(
-                len(_md) != 4 or _md[:3] != (int(b), 1, int(s_qo)) or _md[3] < _words or _ms[3] != 1,
-                f"key_mask must be (B, 1, S_q, W >= {_words}) = ({b}, 1, {s_qo}, >= {_words}) int32 words with a contiguous word dim; got {_md} / {_ms}",
-            )
+            if self.key_ranges_band is not None:
+                from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_quad
+                from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_swap
+                from cudnn.sdpa.fwd.kernels.sm107.shared_f16_single_q import batch_invariant_quad as _sm107_quad
+
+                # The swap-AB geometry carries the swap-AB template's implementation name, so it is matched by type.
+                ranged_rows = (_sm100_bi.NAME, _sm107_bi.NAME, _sm100_quad.NAME, _sm107_quad.NAME)
+                self._not_implemented_error_if(
+                    selected.implementation not in ranged_rows and not isinstance(selected, _sm100_swap.Geometry),
+                    "key_ranges are served by the SM100 / SM103 / SM107 batch-invariant single-Q body and its decode placements",
+                )
+                self._value_error_if(
+                    len(_md) != 4 or _md != (int(b), 1, int(s_qo), 2) or _ms[3] != 1,
+                    f"key_ranges must be (B, 1, S_q, 2) = ({b}, 1, {s_qo}, 2) int32 with a contiguous last dim; got {_md} / {_ms}",
+                )
+            else:
+                _words = -(-int(s_kv) // 128) * 4
+                self._value_error_if(
+                    len(_md) != 4 or _md[:3] != (int(b), 1, int(s_qo)) or _md[3] < _words or _ms[3] != 1,
+                    f"key_mask must be (B, 1, S_q, W >= {_words}) = ({b}, 1, {s_qo}, >= {_words}) int32 words with a contiguous word dim; got {_md} / {_ms}",
+                )
 
         for label, val in (
             ("B", b),
@@ -4930,7 +4951,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # shared parameter derivation above, but never apply the legacy
             # standalone body's dual-KV or late swap-AB selection below.
             params = selected.configure_params(params) if hasattr(selected, "configure_params") else params
-            return replace(params, key_mask=1) if self.key_mask_desc is not None else params
+            if self.key_mask_desc is None:
+                return params
+            if self.key_ranges_band is None:
+                return replace(params, key_mask=1)
+            causal, bottom_right, window_left = self.key_ranges_band
+            return replace(
+                params,
+                key_mask=2,
+                key_ranges_causal=int(bool(causal)),
+                key_ranges_bottom_right=int(bool(bottom_right)),
+                key_ranges_window_left=-1 if window_left is None else int(window_left),
+            )
         if self._d64_decode_tile():
             params = replace(params, decode_tile=True)
         if self._decode_early_q(params):

@@ -399,7 +399,8 @@ class TemplateParams:
     o_scale: int = 0
     # The batch-invariant class's per-row key mask (APPENDED; the graph input ``key_mask``): 1 = every walked tile ANDs the
     # row's keep words into its mask. Served by the SM100 half single-Q (D64 / D128) and swap-AB bodies over dense or padded
-    # queries.
+    # queries. 2 = the slot holds the graph's ``key_ranges`` (one [lo, hi) per row) and the words are built in registers:
+    # range OR the key_ranges_* band (the batch-invariant single-Q, quadrant and swap-AB bodies).
     key_mask: int = 0
     # NVFP4 K/V's V block scales in the 4-token in-page swizzle (APPENDED; the graph's block_descale_v_layout=
     # "token_swizzle_4"): 1 = the load warp undoes the swizzle while staging the scales. Paged NVFP4 only; 0 renders every
@@ -418,6 +419,12 @@ class TemplateParams:
     # (APPENDED) The batch-invariant D256 split's chunks per CTA pair: > 1 walks that many consecutive absolute chunks, each
     # stored raw at its own partial. 1 renders every record byte-identically.
     bi_walk_chunks: int = 1
+    # (APPENDED) key_mask == 2: the graph's band the key ranges OR into (the walk itself is the non-causal one): the causal
+    # edge, its bottom-right anchor, the left bound (window_left convention, -1 = none). Defaults render every record
+    # byte-identically.
+    key_ranges_causal: int = 0
+    key_ranges_bottom_right: int = 0
+    key_ranges_window_left: int = -1
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -497,6 +504,12 @@ def _validate_params(
         )
     if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and k.dtype_kv == -1):
         raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q and swap-AB bodies over half K/V")
+    if k.key_mask not in (0, 1, 2):
+        raise ValueError(f"{flavor}: key_mask must be 0, 1 (keep words) or 2 (key ranges); got {k.key_mask}")
+    if (k.key_ranges_causal or k.key_ranges_bottom_right or k.key_ranges_window_left != -1) and k.key_mask != 2:
+        raise ValueError(f"{flavor}: the key_ranges band fields need key_mask == 2")
+    if k.key_mask == 2 and (k.window_right is not None or k.window_left is not None):
+        raise ValueError(f"{flavor}: key ranges walk the non-causal graph; their band is key_ranges_*, not the template's mask")
     if k.causal_exclude_own_block:
         # The one body that reads the field is the MXFP8 d128 prefill (dense, unpadded, unpaged).
         if k.causal_exclude_own_block != 32:

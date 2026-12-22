@@ -76,6 +76,10 @@ class CfgD256DecodeBI(CfgD256Decode):
     BI_CHUNK_TILES: int = 0
     BI_THRESHOLD: float = 0.0
     KEY_MASK: int = 0
+    # KEY_MASK == 2 (key_ranges): the band ORed with each row's range (causal, bottom-right anchor, left bound or -1).
+    KEY_RANGES_CAUSAL: int = 0
+    KEY_RANGES_BOTTOM_RIGHT: int = 0
+    KEY_RANGES_WINDOW_LEFT: int = -1
     # Pages of 1 / 2 / 4 keys: warps behind the TMA warp that gather K / V rows through the page table (gather.py). 0 = none.
     GATHER_WARPS: int = 0
     # Absolute chunks per split CTA of the direct grid.
@@ -210,6 +214,9 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
         BI_CHUNK_TILES=chunk_tiles(head_dim),
         BI_THRESHOLD=rescale_threshold(params.dtype_qkv),
         KEY_MASK=int(params.key_mask),
+        KEY_RANGES_CAUSAL=int(params.key_ranges_causal),
+        KEY_RANGES_BOTTOM_RIGHT=int(params.key_ranges_bottom_right),
+        KEY_RANGES_WINDOW_LEFT=int(params.key_ranges_window_left),
         GATHER_WARPS=gather,
         BI_CPC=1,
         BI_PERSIST=int(persist),

@@ -229,6 +229,7 @@ class ThdLaunchSpec:
         "origin_specs",
         "has_key_mask",
         "key_mask_s_kv",
+        "key_ranges",
     )
 
 
@@ -377,6 +378,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     # form; its words cover the declared S_kv, or the bound table's capacity when paged.
     s.has_key_mask = getattr(api, "key_mask_desc", None) is not None
     s.key_mask_s_kv = int(api.k_desc.shape[2])
+    # The slot holds the graph's key_ranges (one [lo, hi) per row) instead of keep words.
+    s.key_ranges = getattr(api, "key_ranges_band", None) is not None
     scale = float(api.scale_softmax if scale_softmax is None else scale_softmax)
 
     t: List[Any] = [None] * len(order)
@@ -1079,8 +1082,9 @@ class DenseLaunchSpec:
         "bias_granules",
         "has_kv_mask",
         "kv_mask_expect",
-        # The batch-invariant class's per-row key mask (int32 keep words): python frame only, like the kv_mask.
+        # The batch-invariant class's per-row key mask (int32 keep words, or key_ranges): python frame only, like the kv_mask.
         "has_key_mask",
+        "key_ranges",
         "seq_kv_present",
         "seq_q_present",
         "gate_expect",
@@ -1233,6 +1237,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     # The kv_mask's declared dtype: a byte mask (bool / int8 / uint8 -> the bit word) or the ADDITIVE vector's io / fp32 dtype.
     s.kv_mask_expect = str(_kv_mask_desc.dtype).split(".")[-1] if _kv_mask_desc is not None else None
     s.has_key_mask = getattr(api, "key_mask_desc", None) is not None
+    s.key_ranges = getattr(api, "key_ranges_band", None) is not None
     s.seq_kv_present, s.seq_q_present = bool(api.seq_kv_lens_present), bool(api.seq_q_lens_present)
     # The kernel's epilogue gate.  A gate that rides the split COMBINE instead
     # (api._gate_in_combine: the d256 decode tile, split > 1) is NOT the binder's
@@ -1711,26 +1716,28 @@ def _kv_mask_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]]
 def _key_mask_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b: int, s_q: int, s_kv: int):
     """The batch-invariant class's per-row key mask: ``(ptr, (batch, row) element strides)``.  int32 words ``(b, 1, s_q, W)``
     (or ``(b, s_q, W)``), the word dim contiguous, ``W >= ceil(s_kv / 128) * 4`` for the launch's KV walk (paged: the table
-    capacity in keys); row ``(b, s)`` keeps key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set."""
+    capacity in keys); row ``(b, s)`` keeps key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set.  A key_ranges plan
+    (``spec.key_ranges``) binds int32 ``(b, 1, s_q, 2)`` ranges ``[lo, hi)`` in the same slot."""
+    ranges = bool(getattr(spec, "key_ranges", False))
+    name = "key_ranges" if ranges else "key_mask"
     f = facts.get("key_mask")
     if f is None:
-        raise ValueError("cudnn.sdpa: key_mask_tensor is required by this compiled specialization (constructed with sample_key_mask)")
+        raise ValueError(f"cudnn.sdpa: {name} is required by this compiled specialization (constructed with sample_key_mask)")
     if f.dtype != "int32":
-        raise ValueError(f"cudnn.sdpa: key_mask must be int32 words; got {f.dtype}")
-    _on_plan_device(spec, "key_mask", f)
+        raise ValueError(f"cudnn.sdpa: {name} must be int32; got {f.dtype}")
+    _on_plan_device(spec, name, f)
     shape, st = tuple(int(x) for x in f.shape), tuple(int(x) for x in f.strides)
     if len(shape) == 4 and shape[1] == 1:
         shape, st = (shape[0], shape[2], shape[3]), (st[0], st[2], st[3])
-    words = -(-s_kv // 128) * 4
-    if len(shape) != 3 or shape[0] != b or shape[1] != s_q or shape[2] < words or st[2] != 1:
-        raise ValueError(
-            f"cudnn.sdpa: key_mask must be ({b}, 1, {s_q}, W >= {words}) words with a contiguous word dim; got shape {f.shape} strides {f.strides}"
-        )
+    words = 2 if ranges else -(-s_kv // 128) * 4
+    if len(shape) != 3 or shape[0] != b or shape[1] != s_q or (shape[2] != words if ranges else shape[2] < words) or st[2] != 1:
+        want = f"({b}, 1, {s_q}, 2) ranges with a contiguous last dim" if ranges else f"({b}, 1, {s_q}, W >= {words}) words with a contiguous word dim"
+        raise ValueError(f"cudnn.sdpa: {name} must be {want}; got shape {f.shape} strides {f.strides}")
     if f.ptr % _ALIGN_F32:
-        raise ValueError("cudnn.sdpa: key_mask must be 4-byte aligned")
+        raise ValueError(f"cudnn.sdpa: {name} must be 4-byte aligned")
     need = (b - 1) * st[0] + (s_q - 1) * st[1] + words
     if f.span >= 0 and f.span < need:
-        raise ValueError(f"cudnn.sdpa: key_mask spans {f.span} words; this launch reads {need}")
+        raise ValueError(f"cudnn.sdpa: {name} spans {f.span} elements; this launch reads {need}")
     return f.ptr, (st[0], st[1])
 
 

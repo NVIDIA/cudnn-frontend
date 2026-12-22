@@ -5169,7 +5169,9 @@ def _recommend_batch_invariant(kind, facts, offered):
         scheds = [SCHED_NATURAL]
         # A causal prefill leads with its load-balancing order; a decode-shaped query (one tile of rows) has no imbalance
         # to balance and keeps the natural order. The SM90 body walks THD units with the natural decoder only.
-        if (facts.causal or facts.right_band_widening) and facts.s_q * (facts.h_q // facts.h_kv) > tile_m and not (facts.thd and owner is _sm90_bi):
+        # Key ranges OR into a causal band: the walk keeps the band's triangle, so it balances as a causal graph does.
+        causal_walk = facts.causal or facts.right_band_widening or bool(facts.key_ranges_band and facts.key_ranges_band[0])
+        if causal_walk and facts.s_q * (facts.h_q // facts.h_kv) > tile_m and not (facts.thd and owner is _sm90_bi):
             fit = dict(kv_heads=facts.b * facts.h_kv, l2_bytes=facts.device_l2_bytes) if owner is _sm100_bi or prefill_2q else {}
             scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2, **fit), SCHED_NATURAL]))
             # Over the wide dense grid it leads, the decode class's 2-Q placement keeps each KV head's CTAs adjacent.
