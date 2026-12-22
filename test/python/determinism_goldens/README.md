@@ -1386,7 +1386,14 @@ class, D256 and a widened right bound. On a B200 (cc 10.0, 148 SMs, PyTorch 2.14
 With the walk narrowed to each CTA's live rows' band and ranges (tiles the band keeps whole run unmasked), the spelling
 test also runs FI-style span ranges (rows of a span see the span, other rows an empty range), whose hull is local, under
 every plan and layout above. On a B200 (cc 10.0, 1000 W, PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0), the same
-command: **34 passed, 1 skipped** (17 `key_ranges` cases). On a Rubin part (cc 10.7, 216 SMs, engine 20577): SM107_RESULT.
+command: **34 passed, 1 skipped** (17 `key_ranges` cases).
+
+`test_key_ranges_decode_placements_store_the_key_mask_spelling` (D64 / D128 / D256; decode and verify steps over 64-key pages)
+runs every plan of the decode placements (quadrant, swap-AB) against the `key_mask` spelling. On a B200 (cc 10.0, 1000 W,
+PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0), the same command: **37 passed, 1 skipped** (20 `key_ranges` cases). On a
+Rubin part (cc 10.7, 216 SMs, engines 20577 / 20585 / 20586, PyTorch 2.14.1+cu130, cuDNN 9.24.0): **32 passed, 6 skipped**;
+five skips are D256 cases served on SM100 / SM103 only, the sixth is `test_key_mask_has_no_other_engine[True]`. SM103 ran
+before the walk narrowing and the decode placements only.
 
 With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
 `test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
