@@ -2618,7 +2618,7 @@ class Graph : public ICudnn, public INode {
     set_sm_count(int32_t type);
     //! When true, the graph's plans avoid configurations that need all of their CTAs resident on the GPU at once
     //! (cooperative launches, cross-CTA barriers outside a cluster). Those deadlock when other kernels hold SMs
-    //! until this graph's kernel finishes, as communication kernels do. Requires cuDNN 9.31.0 or later, whose
+    //! until this graph's kernel finishes, as communication kernels do. Requires cuDNN 9.30.0 or later, whose
     //! normalization engines and most runtime fusion convolution, matmul and attention engines honor it; other
     //! engines ignore it. The heuristics query leaves those configurations out, create_execution_plan(engine_id,
     //! knobs) refuses them, a restored plan must have been saved with the flag set, and the open-source
@@ -2991,23 +2991,22 @@ class Graph : public ICudnn, public INode {
         return {error_code_t::OK, ""};
     }
 
-    // The flag maps to backend attributes that some pre-release cuDNN 9.30.0 builds lack, and CUDNN_VERSION cannot
-    // tell those builds apart, so it requires 9.31.0. Decline it, never ignore it, when either the headers this was
-    // compiled against or the loaded backend are older.
+    // The flag maps to backend attributes that ship in cuDNN 9.30.0 (pre-release 9.30.0 builds before .32 lack them).
+    // Decline it, never ignore it, when either the headers this was compiled against or the loaded backend are older.
     error_t
     check_backend_supports_disable_cooperative_() const {
         if (!context.get_disable_cooperative()) {
             return {error_code_t::OK, ""};
         }
-#if (CUDNN_VERSION >= 93100)
-        RETURN_CUDNN_FRONTEND_ERROR_IF(detail::get_backend_version() < 93100,
+#if (CUDNN_VERSION >= 93000)
+        RETURN_CUDNN_FRONTEND_ERROR_IF(detail::get_backend_version() < 93000,
                                        error_code_t::GRAPH_NOT_SUPPORTED,
-                                       "set_disable_cooperative(true) requires cuDNN 9.31.0 or later; the backend is " +
+                                       "set_disable_cooperative(true) requires cuDNN 9.30.0 or later; the backend is " +
                                            std::to_string(detail::get_backend_version()) + ".");
         return {error_code_t::OK, ""};
 #else
         return {error_code_t::GRAPH_NOT_SUPPORTED,
-                "set_disable_cooperative(true) requires cuDNN 9.31.0 or later headers; this build uses " +
+                "set_disable_cooperative(true) requires cuDNN 9.30.0 or later headers; this build uses " +
                     std::to_string(CUDNN_VERSION) + "."};
 #endif
     }
