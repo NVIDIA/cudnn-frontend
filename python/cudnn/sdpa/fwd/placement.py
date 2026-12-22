@@ -2450,7 +2450,8 @@ def _sm100_paged_gqa_prefill(facts) -> bool:
 
 
 def _sm100_paged_d128_prefix(facts) -> bool:
-    """cc 10.0 / 10.3 paged bf16 d128 GQA prefix, S_q < S_kv, exact declaration with or without a total-Q (module docstring)."""
+    """cc 10.0 / 10.3 paged bf16 d128 GQA prefix, S_q < S_kv, exact declaration with or without a total-Q (module docstring).
+    Groups 3-7 lead at S_q = 1 only, where single-Q packs them whole; their longer prefixes take the split choosers."""
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     return (
         facts.device_cc in SM100_PAGED_D128_PREFILL_CCS
@@ -2458,7 +2459,7 @@ def _sm100_paged_d128_prefix(facts) -> bool:
         and not facts.shape_overrides
         and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and (facts.d_qk, facts.d_v) == (128, 128)
-        and group in (4, 8, 16)
+        and (group in (4, 8, 16) or (facts.s_q == 1 and 3 <= group <= 7))
         and 1 <= facts.b <= SM100_PAGED_D128_PREFIX_MAX_B
         and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1]
         and (facts.s_q >= 16 or (facts.thd and facts.s_kv >= SM100_PAGED_D128_PREFIX_SHORT_MIN_KV))

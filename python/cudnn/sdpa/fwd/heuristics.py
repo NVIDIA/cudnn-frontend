@@ -4154,7 +4154,9 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     if not (d128 or _sm107_paged_d64_split_domain(caps, facts)):
         return 1, False
     if caps.sm_lo == 100:
-        return sm100_paged_d128_split_class(facts)
+        splits, pack = sm100_paged_d128_split_class(facts)
+        # A group the tile does not divide splits packed, or unpacked within one Q tile (past it the unpacked split trailed).
+        return (splits, pack) if pack or 128 % (facts.h_q // facts.h_kv) == 0 or facts.s_q <= 128 else (1, False)
     # Rubin budget from the same declared packed-token capacity bound as Blackwell.
     # Never read runtime sequence lengths here.
     kv_tiles = _ceil_div(facts.s_kv, 128)

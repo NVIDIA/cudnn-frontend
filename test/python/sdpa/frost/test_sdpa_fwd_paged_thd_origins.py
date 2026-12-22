@@ -501,13 +501,15 @@ def test_native_sm107_paged_origins_window_and_sink(cga, sink):
         pytest.param(64, 1, 5, 12, 4, 15, marks=pytest.mark.L1, id="d64_g3_split5_short"),
         pytest.param(128, 1, 2, 24, 4, None, marks=pytest.mark.L0, id="d128_g6_split2"),
         pytest.param(128, 1, 5, 28, 4, 15, marks=pytest.mark.L1, id="d128_g7_split5_short"),
+        pytest.param(128, 2, 1, 20, 4, None, marks=pytest.mark.L0, id="d128_multi_q_g5"),
+        pytest.param(128, 2, 1, 12, 4, 15, marks=pytest.mark.L1, id="d128_multi_q_g3_short"),
         pytest.param(256, 2, 1, 12, 4, None, marks=pytest.mark.L0, id="d256_g3"),
         pytest.param(256, 2, 3, 20, 4, 15, marks=pytest.mark.L1, id="d256_g5_split3_short"),
     ],
 )
 def test_sm100_paged_whole_group_pack(monkeypatch, dim, cga, splits, heads, kv_heads, q_bound):
-    """A GQA group the 128-row tile does not divide packs whole on the SM100 paged split and lookahead bodies: physical
-    origins, rebinding, capture and a CPU reference over dead tail rows."""
+    """A GQA group the 128-row tile does not divide packs whole on the SM100 paged split, multi-Q and lookahead bodies:
+    physical origins, rebinding, capture and a CPU reference over dead tail rows."""
     import torch
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 

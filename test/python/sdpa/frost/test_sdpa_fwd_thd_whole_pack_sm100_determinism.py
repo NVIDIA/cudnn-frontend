@@ -145,13 +145,23 @@ def test_thd_whole_pack_batch_and_golden(monkeypatch, dtype_name, h_q, h_kv, sch
         ("float16", 64, 1, 9, 14, 2),
         ("bfloat16", 128, 1, 3, 12, 2),
         ("float16", 128, 1, 2, 6, 2),
+        ("bfloat16", 128, 2, 1, 10, 2),
         ("bfloat16", 256, 2, 1, 10, 2),
         ("float16", 256, 2, 3, 12, 2),
     ],
-    ids=["bf16-d64-g5-split2", "fp16-d64-g7-split9", "bf16-d128-g6-split3", "fp16-d128-g3-split2", "bf16-d256-g5", "fp16-d256-g6-split3"],
+    ids=[
+        "bf16-d64-g5-split2",
+        "fp16-d64-g7-split9",
+        "bf16-d128-g6-split3",
+        "fp16-d128-g3-split2",
+        "bf16-d128-multi-q-g5",
+        "bf16-d256-g5",
+        "fp16-d256-g6-split3",
+    ],
 )
 def test_paged_whole_pack_batch_and_golden(dtype_name, d, cga, split_kv, h_q, h_kv):
-    """Paged THD: the packed split bodies (D64 / D128) and the D256 lookahead pack a group the tile does not divide whole."""
+    """Paged THD: the packed split bodies (D64 / D128), the D128 multi-Q and the D256 lookahead pack a group the tile does not
+    divide whole."""
     from native_d64_paged_thd_determinism import test_thd_batch_and_golden
 
     test_thd_batch_and_golden(dtype_name, cga, True, 128, split_kv=split_kv, d=d, arch="sm100", h=h_q, kh=h_kv)

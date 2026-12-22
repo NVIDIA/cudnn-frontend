@@ -97,6 +97,8 @@ def test_thd_batch_and_golden(
                     flavor, expected = (d, d), "sm100/d128_f16_single_q/kernel.py"
                 elif d == 64:
                     flavor, expected = (64, 64), "sm107/d128_f16_multi_q/kernel.py"
+                elif d == 128:
+                    flavor, expected = (128, 128), "sm100/d128_f16_multi_q/kernel.py"
                 else:
                     flavor, expected = ((512, 512), "sm107/d512_f16_2x2/kernel.py") if d == 512 else ((256, 256), "sm100/d256_f16_lookahead/kernel.py")
                 assert api.flavor == flavor
