@@ -115,8 +115,8 @@ def _on_provider_rows(session):
 
 def _routed(sequences, capacity, stack="reference", kernels=False, **more):
     """A session of the tiny model on route ``prompt-pass`` on the CPU, loaded: of the reference stack, or of ``stack``.
-    ``kernels``: its decode step is on provider rows (``_on_provider_rows``); its passes are the reference chains
-    they are on every stack."""
+    ``kernels``: its decode step is on provider rows (``_on_provider_rows``); its passes stay on reference chains
+    alone: on the CPU no kernel row of a pass serves."""
     from model_samples import Session, TextIO
 
     model = _tiny_model()
@@ -783,7 +783,8 @@ def test_what_a_run_says_of_a_prefill_kernel_follows_the_plan_of_the_pass(monkey
     """The first-token line before the load, by route, and where its words about a prefill kernel come from.  On route
     ``decode-step`` it counts decode steps and says that this route has no prefill kernel.  On route ``prompt-pass`` it
     names the parts of every prompt and what serves the blocks of a pass, read from the plan of the pass
-    (``Session.pass_blocks``): every block a reference chain today.  A row of a pass that leaves its chain changes
+    (``Session.pass_blocks``): in this test's session, of the reference stack, every block a reference chain.  A row
+    of a pass that leaves its chain changes
     the sentence without a change of it -- and not what the sentence is for: one kernel row beside chains, or a
     library call over a copy, leaves blocks of the pass on fallback rows, and the class of the run's record stays
     ``orientation`` until the last of them is gone."""

@@ -78,9 +78,10 @@ are: the same kernels, the same tokens, a host round trip per block.
 (``qwen_dense/README.md``, "The prompt pass").  Every block of a pass is a reference chain but where a row of the
 family's table serves it: the recurrence of a linear-attention layer, which cuDNN Frontend's operation serves on
 compute capability 10.0 in the provider stacks, the attention layer, which is one call of
-``cudnn.GatedAttentionBlockFwd`` on compute capability 10.0 in the stacks ``native`` and ``fe-entries``, and blocks of
-the MLP and of the head, which run on the decode step's kernel rows on compute capability 10.0 in the stacks
-``native`` and ``fe-entries``.  The table a run prints says which; the route states no speed, and on a provider stack
+``cudnn.GatedAttentionBlockFwd`` on compute capability 10.0 in the stacks ``native`` and ``fe-entries``, the two
+projections of a linear-attention layer and the add + RMSNorm + quantise, which have kernel rows on compute
+capability 10.0 in those two stacks, and blocks of the MLP and of the head, which run on the decode step's kernel
+rows there.  The table a run prints says which; the route states no speed, and on a provider stack
 the tokens of a run on it can differ from the default route's.  The checks
 of a run feed both of their sides by the run's route, so a run on this one makes one check more, the pass check
 (``tie_out.pass_checks``): its passes against decode steps of the reference stack, line by line and byte for byte,
