@@ -6895,9 +6895,11 @@ def lower_dsl_prefill(
         raise NotImplementedError("block_descale_k / block_descale_v: this plan has no prepared launch to bind them")
     if facts.shape_overrides and _execute.prepared is None:
         raise NotImplementedError("this plan has no prepared shape/stride override executor")
+    from .placement import _backend_misreads_dense_overrides
+
     pinned = getattr(_execute.prepared, "spec", None)
-    if facts.shape_overrides and not facts.thd and (getattr(pinned, "shape_fixed", False) or getattr(pinned, "lpt_grid_fixed", False)):
-        # A lowering that read the declared extents serves only the declaration; under overrides it would refuse every other run.
+    if (getattr(pinned, "shape_fixed", False) or getattr(pinned, "lpt_grid_fixed", False)) and _backend_misreads_dense_overrides(facts):
+        # Placement leads FROST on these override graphs; a lowering that read the declared extents would refuse every other run.
         raise NotImplementedError(f"{spec.name}: this lowering pins the declared extents, so it cannot serve execute-time shape overrides")
     return _execute
 
