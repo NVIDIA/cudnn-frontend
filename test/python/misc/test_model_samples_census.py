@@ -7743,6 +7743,51 @@ def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
         fe.SwigluFp4DecodeBlock(odd, model, facts, {"device": "cpu"})._build("cpu")
 
 
+def _tensor_operations(monkeypatch):
+    """The class of a recorder to enter around a piece of code: ``seen`` lists every tensor operation of that code by its
+    name, as PyTorch dispatches it -- a fill in place and a tensor built from another one as a constructor.  It lists
+    beside them, by their own names, the calls a host dispatches nothing for: ``Tensor.to``, ``torch.as_tensor`` and
+    ``torch.asarray`` -- a move to the device a tensor is on already is no operation and hands the same object back,
+    as on this host; on a device it is the copy that waits -- and the two constructors that read a buffer where it
+    lies, ``torch.frombuffer`` and ``torch.from_dlpack``.  ``Operations(seen)`` adds to a list of the caller's."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    by_name = ((torch.Tensor, "to"), (torch, "as_tensor"), (torch, "asarray"), (torch, "frombuffer"), (torch, "from_dlpack"))
+
+    class Operations(TorchDispatchMode):
+        def __init__(self, seen=None):
+            super().__init__()
+            self.seen = [] if seen is None else seen
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            self.seen.append(func._schema.name)
+            return func(*args, **(kwargs or {}))
+
+        def _noted(self, owner, name):
+            real, seen, said = getattr(owner, name), self.seen, f"{'Tensor' if owner is torch.Tensor else 'torch'}.{name}"
+            return lambda *args, **kwargs: (seen.append(said), real(*args, **kwargs))[1]
+
+        def __enter__(self):
+            self.patch = monkeypatch.context()
+            patched = self.patch.__enter__()
+            for owner, name in by_name:
+                patched.setattr(owner, name, self._noted(owner, name))
+            return super().__enter__()
+
+        def __exit__(self, *raised):
+            self.patch.__exit__(None, None, None)
+            return super().__exit__(*raised)
+
+    return Operations
+
+
+def _elements_held(block):
+    """The elements a block holds for the static scales of its calls, under their values: its table as it stands, read and
+    not looked up.  An element that a lookup made would come back from that lookup like one a hand-over made."""
+    held = block._elements
+    return {} if held is None else dict(held._made)
+
+
 @pytest.mark.cpu_only_test
 def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and_makes_none(monkeypatch):
     """The two scalars the gate / up kernel reads are fp32 elements that exist before a call.  Whoever holds the plan and
@@ -7753,45 +7798,28 @@ def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and
     A call makes no element.  What the entry is handed are the very objects the hand-over made, unwritten since (their
     version counters), and the only tensor operations of a call are the allocations of its two output buffers: held
     by a recorder of every tensor operation, which sees a fill in place and a tensor built from another one as it
-    sees a constructor, and which notes every ``Tensor.to`` beside them.  The first launch (``compile``) has an
-    element of its own, which is no element of a call: a 1.0 nobody stated is declined like any other scale, by the
-    block and with the values of the call, with no tensor operation and nothing handed to the entry.  So is every
-    scale of a block no hand-over reached, and an operand on another device than the elements.
+    sees a constructor, and which notes every ``Tensor.to`` beside them.  Nor does a lookup make one, which in a
+    session would be inside the first call: the block holds both elements behind the hand-over, before anything has
+    looked one up, and every lookup of this test is recorded like a call -- it finds one of those objects, with no
+    tensor operation.
+
+    The first launch (``compile``) has an element of its own, which is no element of a call: a 1.0 nobody stated is
+    declined like any other scale, by the block and with the values of the call, with no tensor operation and nothing
+    handed to the entry.  So is every scale of a block no hand-over reached, and an operand on another device than
+    the elements.
 
     The value of an element is the kernel's operand bit for bit, one rounding in fp32: held against PyTorch's fp32
     arithmetic and against the same value written out without a tensor, at the scales of this module's stand-in
     tests, at the seeded model's, and over drawn fp32 values -- among them a scale whose fp32 reciprocal is not the
     rounded fp64 reciprocal of the unrounded scale."""
     import cudnn
-    from torch.utils._python_dispatch import TorchDispatchMode
 
     from model_samples.blocks import DeviceFacts
     from model_samples.providers import Quant, fe
     from model_samples.qwen_dense import QwenDense, configs
     from model_samples.weights import Dequantized, TiledBlockScaledTensor, quantize_nvfp4, tile_scale_index
 
-    class Operations(TorchDispatchMode):
-        """Every tensor operation while it is entered, by its name -- and every ``Tensor.to``, by that name: a move to the
-        device a tensor is on already is no operation and hands the same object back, as on this host; on a device it
-        is the copy that waits."""
-
-        def __init__(self):
-            super().__init__()
-            self.seen = []
-
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            self.seen.append(func._schema.name)
-            return func(*args, **(kwargs or {}))
-
-        def __enter__(self):
-            self.patch, move, seen = monkeypatch.context(), torch.Tensor.to, self.seen
-            self.patch.__enter__().setattr(torch.Tensor, "to", lambda tensor, *args, **kwargs: (seen.append("Tensor.to"), move(tensor, *args, **kwargs))[1])
-            return super().__enter__()
-
-        def __exit__(self, *raised):
-            self.patch.__exit__(None, None, None)
-            return super().__exit__(*raised)
-
+    Operations = _tensor_operations(monkeypatch)
     calls = []
     monkeypatch.setattr(cudnn, "SwigluFp4Decode", _swiglu_entry(calls), raising=False)
     monkeypatch.setattr(fe, "_ENTRIES", {})
@@ -7820,9 +7848,13 @@ def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and
         return torch.ones(1, dtype=torch.float32) / torch.tensor([float(reciprocal)], dtype=torch.float32)
 
     def held(made, product=None, reciprocal=None):
-        """The element ``made`` holds for a product of two scales or the reciprocal of one, looked up under the value written out here."""
+        """The element ``made`` holds for a product of two scales or the reciprocal of one, looked up under the value written out
+        here -- with the lookup recorded like a call: it finds, and makes, writes and moves no tensor."""
         value = fp32(fp32(product[0]) * fp32(product[1])) if product is not None else fp32(1.0 / fp32(reciprocal))
-        return made.scale_element(value, "cpu")
+        with Operations() as lookup:
+            element = made.scale_element(value, "cpu")
+        assert lookup.seen == [], "a lookup has no tensor operation: it finds the element a hand-over made"
+        return element
 
     block = adapter()
     assert block.scale_elements, "the adapter says that its entry binds elements of static scales"
@@ -7859,9 +7891,12 @@ def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and
         block(qx, weight, quant)
     assert unreached.seen == [] and not calls and block.serving() == ("cudnn.SwigluFp4Decode", ()), "a declined call makes nothing and reaches no entry"
 
-    # the hand-over, as a load makes it in front of the first call: the scales of this call
+    # the hand-over, as a load makes it in front of the first call: the scales of this call.  It is what makes the two
+    # elements: the block holds them before anything has looked one up, and a lookup finds those objects
     block.make_scale_elements("mlp.gate_up", [(qx.scale, merged.scale, quant.scale)])
+    handed = list(_elements_held(block).values())
     made = [held(block, product=(qx.scale, merged.scale)), held(block, reciprocal=quant.scale)]
+    assert len(handed) == 2 and made[0] is handed[0] and made[1] is handed[1], "the hand-over made both: they were the block's before the first lookup"
     versions = [element._version for element in made]
     assert made[0] is not made[1] and all(element is not one and element.dtype == torch.float32 and element.shape == (1,) for element in made)
     assert all(element.device == qx.codes.device for element in made), "on the device of the block's plan"
@@ -7932,7 +7967,12 @@ def test_a_session_hands_the_gate_up_adapter_of_every_plan_the_scales_of_its_cal
     behind the load, is handed them where it is resolved.  Every call of the run -- the passes of a prompt at both sizes,
     the decode steps behind it -- is then handed two elements of the adapter of ITS plan: objects that plan's hand-over
     made, found under the fp32 product and the fp32 reciprocal of the layer's scales.  No scale of the model is 1.0,
-    the one of a first launch."""
+    the one of a first launch.
+
+    The hand-over is what makes them, not a lookup, which in the run stands inside a call: each adapter holds its
+    elements behind its hand-over, before anything has looked one up; every lookup -- those of the run's calls and
+    those of this test -- is recorded and has no tensor operation; and what the lookups find are those objects, all
+    the adapter holds at the end, unwritten since."""
     import cudnn
     from model_samples import Session, TextIO
     from model_samples.providers import fe
@@ -7947,13 +7987,22 @@ def test_a_session_hands_the_gate_up_adapter_of_every_plan_the_scales_of_its_cal
 
     monkeypatch.setattr(cudnn, "SwigluFp4Decode", Zeros, raising=False)
     monkeypatch.setattr(fe, "_ENTRIES", {})
-    make = fe.SwigluFp4DecodeBlock.make_scale_elements
+    make, look = fe.SwigluFp4DecodeBlock.make_scale_elements, fe.SwigluFp4DecodeBlock.scale_element
+    Operations, looked, behind = _tensor_operations(monkeypatch), [], {}
 
     def handed_over(self, block, calls):
         events.append(("hand-over", self, block, tuple(calls)))
-        return make(self, block, calls)
+        out = make(self, block, calls)
+        # what this hand-over made: the block's elements as they stand behind it, in front of every lookup, each with its version
+        behind[id(self)] = [(element, element._version) for element in _elements_held(self).values()]
+        return out
+
+    def looked_up(self, *args, **kwargs):
+        with Operations(looked):  # every lookup, of a call of the run or of this test: what it does with tensors
+            return look(self, *args, **kwargs)
 
     monkeypatch.setattr(fe.SwigluFp4DecodeBlock, "make_scale_elements", handed_over)
+    monkeypatch.setattr(fe.SwigluFp4DecodeBlock, "scale_element", looked_up)
     here = dict(classes=("any",), widths=(), stack="reference")  # the entry's rows: on this host, at these widths, among the chains
     for table in (configs.PROVIDERS, configs.PROMPT_PROVIDERS):
         rows = [dataclasses.replace(row, **here) if row.key == "fe.swiglu_fp4_decode" else row for row in table["mlp.gate_up"]]
@@ -7992,6 +8041,14 @@ def test_a_session_hands_the_gate_up_adapter_of_every_plan_the_scales_of_its_cal
             of[id(block.scale_element(fp32(fp32(operand) * fp32(weight)), "cpu"))] = (at, "alpha")
             of[id(block.scale_element(fp32(1.0 / fp32(written)), "cpu"))] = (at, "global scale")
     assert len(of) == 6, "an element per value and adapter"
+    # ... and the hand-over of each adapter is what made them: what the lookups of this test found -- recorded like those of
+    # the run -- are the objects the block held behind its hand-over, all it holds now, and nothing has written one since
+    assert looked == [], "no lookup has a tensor operation, of a call of the run or of this test: it finds an element, it makes, writes and moves none"
+    for at, block in enumerate(adapters):
+        made = [id(element) for element, _ in behind[id(block)]]
+        assert sorted(made) == sorted(found for found, (owner, _) in of.items() if owner == at), f"adapter {at}: its hand-over made what its lookups find"
+        assert [id(element) for element in _elements_held(block).values()] == made, f"adapter {at}: it holds what its hand-over made and nothing else"
+        assert all(element._version == version for element, version in behind[id(block)]), f"adapter {at}: nothing has written an element"
     run = []  # what the adapters and the entry were asked, in the order of the run
     for event in events:
         if event[0] == "hand-over":

@@ -317,9 +317,9 @@ del merged
 
 made.compile(1, ROWS)  # the first launch, as a load makes it: zero operands, both scalars 1.0
 made.make_scale_elements(BLOCK, [(qx.scale, stored.scale, quant.scale)])  # ... and the elements of the call's scales, as a load makes them
-# the two values the kernel reads, formed on the host in fp32, and the element each has on the device before the call
+# the two values the kernel reads, formed on the host in fp32.  Nothing looks their elements up in front of the call: the
+# call's own lookups are the first, under the guard, where an element copied over at its first lookup would wait
 wanted = (torch_ref.fp32_product(qx.scale, stored.scale), torch_ref.nvfp4_global_scale(quant.scale, "cpu"))
-elements = [made.scale_element(value.item(), qx.codes.device) for value in wanted]
 torch.cuda.synchronize()
 torch.cuda.set_sync_debug_mode("error")  # from here an operation of PyTorch that waits for the device raises
 try:
@@ -332,7 +332,8 @@ said = said or f"scales {{qx.scale:.6g}} x {{stored.scale:.6g}} and 1 / {{quant.
 hold(f"{{BLOCK}}, the first call under the guard", out is not None, said)
 if out is not None:
     torch.cuda.synchronize()
-    # behind the guard: the two elements, as they stand behind the call, against the fp32 values formed on the host
+    # behind the guard: the two elements, looked up here and as they stand behind the call, against the fp32 values formed on the host
+    elements = [made.scale_element(value.item(), qx.codes.device) for value in wanted]
     same = [bits(element) == bits(value) for element, value in zip(elements, wanted)]
     whole = all(element.dtype == torch.float32 and tuple(element.shape) == (1,) and element.device == qx.codes.device for element in elements)
     said = f"made before the call; the bits of the fp32 product and of the fp32 reciprocal formed on the host: {{same}}"
@@ -536,10 +537,11 @@ def test_the_first_call_of_the_gate_up_entry_behind_its_first_launch_waits_for_n
     """Stack ``fe-entries``, nothing loaded.  The first launch of the gate / up entry of a pass (``compile``) has zero operands
     and both scalars at 1.0; the first call behind it brings the scales of its operands and of its consumer, which that
     launch did not have.  Their two elements were made in front of the call, as a load makes them
-    (``make_scale_elements``), and each is found there under the fp32 value formed on the host.  Under PyTorch's guard
-    against synchronising operations the call returns: it copies nothing over from the host and waits for nothing.
-    Behind the guard the two elements are held to the fp32 product and the fp32 reciprocal formed on the host, bit
-    for bit, and the rows of the call to the gate / up step in fp64 with its error bound, in the band of the row.
+    (``make_scale_elements``), and nothing looks one up before the call does: an element that its first lookup copied
+    over would wait there.  Under PyTorch's guard against synchronising operations the call returns: it copies nothing
+    over from the host and waits for nothing.  Behind the guard each element is found under the fp32 value formed on
+    the host, and the two are held to the fp32 product and the fp32 reciprocal formed there, bit for bit, and the
+    rows of the call to the gate / up step in fp64 with its error bound, in the band of the row.
     What a call launches is not read here: that a call makes no element is held on the host, by the objects the entry
     is handed and every tensor operation of the call (``test/python/misc/test_model_samples_census.py``)."""
     key = "model sample qwen_dense prompt pass, the first call of the gate / up entry under the guard against synchronising, stack fe-entries"
