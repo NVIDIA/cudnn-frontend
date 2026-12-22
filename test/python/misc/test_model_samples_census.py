@@ -3252,6 +3252,46 @@ def test_the_gates_twin_and_its_band_on_stated_tensors():
 
 
 @pytest.mark.cpu_only_test
+def test_gate_codes_of_other_rows_than_the_twins_fail_their_block():
+    """The band of the gate + quantise entry holds the entry's codes to the twin's byte by byte.  Codes of other rows than
+    the twin's are held to none of them: no row against the one row of a step of one sequence and one token is no byte
+    at all, and two rows against that one are the same row twice.  Such a call fails the block -- the twin's bytes are
+    counted, each as the code of neither value -- and a later call that holds does not pass it.  Codes of the twin's
+    rows are judged as they were."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import Quant, torch_ref
+    from model_samples.qwen_dense import configs
+
+    generator = torch.Generator().manual_seed(7)
+    attn = torch.randn((1, 64), generator=generator).to(torch.bfloat16)
+    gate = (3 * torch.randn((1, 64), generator=generator)).to(torch.bfloat16)
+    twin = torch_ref.GateQuantizeQuotient(configs.PROVIDERS["attention.gate_quantize"][1], SimpleNamespace(norm_eps=1e-6), DeviceFacts((0, 0), "cpu"), {})
+    nearest = tie_out._tensors(twin(attn, gate, Quant("fp8", 0.02)))[0]
+
+    def judged(*calls):
+        stats = tie_out.BlockStats("gate_fp8")
+        for codes in calls:
+            stats.calls += 1
+            tie_out.BlockTap._judge(stats, (codes,), tie_out._tensors(twin(attn, gate, Quant("fp8", 0.02))), [], [], 0, twin)
+        held, _, lines = tie_out._block_lines(SimpleNamespace(calls=len(calls), stats={"a block": stats}), "fp64")
+        return stats, held, lines
+
+    stats, held, lines = judged(nearest.clone())
+    assert stats.ok and held and (stats.total_bytes, stats.equal_bytes, stats.outside) == (64, 64, 0), lines
+    assert lines[1].endswith("; 0 the code of neither  [band: gate_fp8]  PASS"), lines
+    for codes in (nearest[:0].clone(), nearest.repeat(2, 1)):  # no row, and the twin's row twice
+        stats, held, lines = judged(codes)
+        assert not stats.ok and not held and (stats.total_bytes, stats.equal_bytes, stats.outside) == (64, 0, 64), (tuple(codes.shape), lines)
+        assert "0.0000% of 8-bit bytes are the code of the nearest bf16 value; 0 of 64 the code of the other one around the gated value" in lines[1], lines
+        assert lines[1].endswith("; 64 the code of neither  [band: gate_fp8]  FAIL"), lines
+    stats, held, lines = judged(nearest[:0].clone(), nearest.clone())
+    assert not stats.ok and not held and (stats.total_bytes, stats.equal_bytes, stats.outside) == (128, 64, 64), lines
+
+
+@pytest.mark.cpu_only_test
 def test_the_gates_bracket_holds_both_bf16_values_around_the_quotient():
     """The bracket of the gate's twin is the two bf16 values around the quotient ``attn / (1 + exp(-gate))`` in every branch of
     its rounding: the nearest one first, the one on the other side of the quotient second -- also where the quotient is the

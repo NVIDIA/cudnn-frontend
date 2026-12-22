@@ -921,6 +921,11 @@ class BlockTap:
                 )
             codes, nearest = out[0], ref[0]
             other, margin = twin.bracket
+            if codes.shape != nearest.shape:  # codes of other rows than the twin's are held to none of its bytes: no row against one is no byte at all
+                stats.total_bytes += nearest.numel()  # the twin's bytes, each counted as the code of neither value
+                stats.outside += nearest.numel()
+                stats.ok = False
+                return
             same = codes == nearest
             stats.equal_bytes += int(same.sum())
             stats.total_bytes += codes.numel()
