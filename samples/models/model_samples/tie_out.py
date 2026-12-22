@@ -1548,6 +1548,11 @@ def _judge_norm(stats: BlockStats, out, ref, twin) -> None:
     nearest, other, margin = twin.bracket
     loose = margin <= NORM_MARGIN_ULP32  # where the kernel's fp32 value may lie on the other side of the midpoint
     stats.state_equal = stats.state_equal and bytes_equal(got["residual"], dict(zip(names, ref))["residual"])
+    unheld = sum(r.numel() for name, o, r in zip(names, out, ref) if name != "residual" and o.shape != r.shape)
+    if unheld:  # an output of other rows than the twin's is held to none of its elements: no row against one is no element at all
+        stats.outside += unheld  # the elements of the twin's outputs the call was not held to
+        stats.ok = False
+        return
     if "normed" in got:
         y = got["normed"]
         bits, at_nearest, at_other = torch_ref._bf16_bits(y), torch_ref._bf16_bits(nearest), torch_ref._bf16_bits(other)

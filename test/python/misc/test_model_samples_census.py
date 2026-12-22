@@ -5902,6 +5902,64 @@ def test_the_norms_twin_and_its_band_on_stated_tensors():
 
 
 @pytest.mark.cpu_only_test
+@pytest.mark.parametrize("form", ["codes and normed rows", "normed rows alone", "codes alone", "4-bit codes"])
+def test_norm_outputs_of_other_rows_than_the_twins_fail_their_block(form):
+    """The band of the add + norm + quantise entry holds every output of a call to the twin's bracket element by element.  An
+    output of other rows than the twin's is held to none of it: no row against the one row of a step of one sequence
+    and one token is no element at all, and two rows against that one are the same row twice.  Such a call fails the
+    block in every form -- the elements of the twin's outputs it was not held to are counted as outside, the residual
+    stream is still compared -- and a later call that holds does not pass it.  Outputs of the twin's rows are judged
+    as they were."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+    from model_samples.providers import Quant, torch_ref
+    from model_samples.weights import BLOCK, quantize_fp8
+
+    bf16 = torch.bfloat16
+    nearest = torch.tensor([[1.0, -2.0, 0.5, 3.0] * 8]).to(bf16)  # one row of two blocks of 16
+    other = torch.tensor([[1.0078125, -2.015625, 0.50390625, 3.015625] * 8]).to(bf16)  # one unit away
+    margin = torch.full((1, 32), 1000.0, dtype=torch.float64)
+    residual = torch.ones((1, 32), dtype=bf16)
+    eight, four = Quant("fp8", 0.02), Quant("nvfp4", 0.0205544)
+    codes = quantize_fp8(nearest, eight.scale).codes
+    scales = torch_ref.nvfp4_block_scales(nearest.float().abs().unflatten(-1, (-1, BLOCK)).amax(-1), four.scale)
+    low, _ = torch_ref.nvfp4_code_bracket(nearest, scales, four.scale)
+    names, quant, reference = {
+        "codes and normed rows": (("codes", "normed", "residual"), eight, (codes, nearest, residual)),
+        "normed rows alone": (("normed", "residual"), None, (nearest, residual)),
+        "codes alone": (("codes", "residual"), eight, (codes, residual)),
+        "4-bit codes": (("codes", "scales", "residual"), four, (low[..., 0::2] | (low[..., 1::2] << 4), scales, residual)),
+    }[form]
+    twin = SimpleNamespace(bracket=(nearest, other, margin), outputs=names, quant=quant)
+    written = [name for name in names if name != "residual"]
+
+    def judged(*calls):
+        stats = tie_out.BlockStats("add_norm_quant")
+        for other_rows in calls:  # per call: output name -> the rows that output is handed in, in place of the twin's one
+            stats.calls += 1
+            out = tuple((t[:0] if other_rows.get(name) == 0 else t.repeat(other_rows.get(name, 1), 1)).clone() for name, t in zip(names, reference))
+            tie_out.BlockTap._judge(stats, out, reference, [], [], 0, twin)
+        held, _, lines = tie_out._block_lines(SimpleNamespace(calls=len(calls), stats={"a block": stats}), "fp64")
+        return stats, held, lines
+
+    stats, held, lines = judged({})
+    assert stats.ok and held and stats.outside == 0 and lines[1].endswith("; 0 outside  [band: add_norm_quant]  PASS"), lines
+    whole = sum(t.numel() for name, t in zip(names, reference) if name != "residual")
+    cases = [({name: rows}, reference[names.index(name)].numel()) for name in written for rows in (0, 2)] + [({name: 0 for name in written}, whole)]
+    for other_rows, unheld in cases:
+        stats, held, lines = judged(other_rows)
+        assert not stats.ok and not held, (form, other_rows, lines)
+        assert stats.outside == unheld and stats.state_equal, (form, other_rows, lines)
+        assert lines[1].startswith("    a block                   1 calls  residual stream equal; "), lines
+        assert lines[1].endswith(f"; {unheld} outside  [band: add_norm_quant]  FAIL"), lines
+    stats, held, lines = judged({name: 0 for name in written}, {})
+    assert not stats.ok and not held and stats.outside == whole and lines[1].endswith(f"; {whole} outside  [band: add_norm_quant]  FAIL"), lines
+    stats, held, lines = judged({"residual": 0, written[0]: 0})  # the residual stream of a call that fails so is still compared
+    assert not stats.ok and not stats.state_equal and "residual stream DIFFERS; " in lines[1], lines
+
+
+@pytest.mark.cpu_only_test
 def test_the_norm_row_through_a_session_and_what_fails_it(monkeypatch):
     """The norm row of the ``native`` stack through a real session on the CPU, on the stand-in of its entry.  Clean, the run
     holds: five calls of a step on four forms, each served by the instance of its site, the residual stream in place, the
