@@ -7721,7 +7721,8 @@ def test_the_gate_up_adapters_first_call_with_new_scales_fills_its_elements_and_
     generator = torch.Generator().manual_seed(11)
     drawn = torch.exp(torch.empty(3, 256).uniform_(-16.0, 3.0, generator=generator)).tolist()  # fp32 values, each a Python float exactly
     products = [(0.017857142857142856, 0.013), (1.0, 1.0), recipe[:2], (fp32(recipe[0]), fp32(recipe[1])), *zip(drawn[0], drawn[1])]
-    reciprocals = [0.0625, 1.0 / 3.0, 1.0, recipe[2], fp32(recipe[2]), *drawn[2]]
+    reciprocals = [0.0625, 1.0 / 3.0, 1.0, 0.013, recipe[2], fp32(recipe[2]), *drawn[2]]
+    assert word(1.0 / fp32(0.013)) != word(1.0 / 0.013), "a scale whose fp32 reciprocal is not the rounded fp64 reciprocal of the unrounded scale"
     other = fe.SwigluFp4DecodeBlock(row, model, DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": "cpu"})
     for pair in products:
         element = other._scalar("cpu", product=pair)
@@ -7733,7 +7734,7 @@ def test_the_gate_up_adapters_first_call_with_new_scales_fills_its_elements_and_
         assert other._scalar("cpu", reciprocal=value) is element, value
     wide = [fp32(a) * fp32(b) for a, b in products] + [1.0 / fp32(value) for value in reciprocals]  # each result in fp64
     rounded = sum(fp32(value) != value for value in wide)
-    assert len(products) == 260 and len(reciprocals) == 261 and rounded >= 500, "values whose fp32 result is a rounding, not a value every form holds exactly"
+    assert len(products) == 260 and len(reciprocals) == 262 and rounded >= 500, "values whose fp32 result is a rounding, not a value every form holds exactly"
 
 
 @pytest.mark.cpu_only_test
