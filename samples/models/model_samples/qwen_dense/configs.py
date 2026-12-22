@@ -60,7 +60,7 @@ A prompt pass has a table of its own as well, ``PROMPT_PROVIDERS``: one row per 
 in every stack.  A pass feeds a chunk of a prompt, ``C`` tokens per sequence at once, at up to ``PASS_ROWS`` rows; its
 row-wise blocks are the step's blocks at those rows, a linear-attention layer is one block for its ``C`` steps and an
 attention layer one block from its 8-bit operand to its branch.  Every block of it has a reference chain in every
-stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  Four blocks
+stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  Five blocks
 have rows above their chain.  A linear-attention layer over a whole pass has two.  On the first, the default of a pass where the
 row was run (``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``), the conv, the
 recurrence and the gated norm + quantise are one call each of their own entries of cuDNN Frontend -- the recurrence is
@@ -80,6 +80,9 @@ in-projection and from ``GRAPH_OUT_FIRST`` rows for the out-projection, where th
 served the row count before it.  The graph reads one scale per operand: its rows name the call site whose weight
 they multiply on (``one_scale``), and under a merge rule that keeps one scale per weight row the chain behind them
 serves.
+The residual add + RMSNorm +
+quantise is the decode step's kernel row at the rows of a pass (``_step_rows``): ``cudnn.AddNormQuantDecode``, one
+launch per call in the form of the call's site, at 2 to ``PASS_ROWS`` rows where that row was run.
 The attention layer runs on
 ``cudnn.GatedAttentionBlockFwd`` where that block has run at the model's widths (``_block_row``: compute capability
 10.0, the stacks ``native`` and ``fe-entries``, one sequence and four); an override of the block
@@ -989,6 +992,28 @@ def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), token
     return rows
 
 
+#: the add + RMSNorm + quantise of a pass on the decode step's entry (``cudnn.AddNormQuantDecode``), in the step's six site forms
+#: and the step's band: one launch per call at the rows of the pass.  The one lifted ceiling of the table: the step's row stops at
+#: the rows of a step (1,024), the entry serves ``PASS_ROWS`` rows a launch, and the row is held at those rows by the GPU cells
+#: of the pass rows.  It keeps the step's early release at every site.  Behind a norm of a pass the next launch is the first
+#: of the block the wiring calls next -- the in-projection of a linear-attention layer, the block of an attention layer, the
+#: gate / up multiply, the head's quantise -- and where that block is a reference chain it is a launch of PyTorch, which
+#: carries no dependent-launch attribute and starts once this kernel has ended.  So does the kernel of the graph's row of the
+#: in-projection (``_IN_PROJECTION_GRAPH_ROWS``, a pass of 33 rows or more), which states that it carries no such attribute
+#: either.  Any other kernel row for one of those blocks has to
+#: state, as the step's rows do for their pairs, that its kernel waits in front of its first read of what the norm wrote.
+#: Four such rows stand here.  ``_IN_PROJECTION_PASS_ROWS`` below, in a pass of 2 to 32 rows: there the in-projection is no
+#: chain but the step's own pair with this kernel, a dependent launch that waits for it right before it reads the 8-bit
+#: operand.  The rows of the gated attention block (``attention.prompt``, one sequence and four): the first kernel of a
+#: call is the block's multiply of the in-projection on that operand, a kernel of the package's matrix-multiply engine
+#: which, where the engine launches it as a dependent launch, waits at the head of every role that reads or writes global
+#: memory; what the adapter launches of PyTorch's in front of a call stands between the two where it runs.
+#: ``_GATE_UP_PASS_ROWS`` below, in a pass of 2 to 64 rows: the step's own pair with the norm in front of the MLP -- the
+#: entry takes the 4-bit operand in its own layout, in one launch, and every role of its kernel waits in front of its
+#: first read of the operand and of its scales and in front of every store; what it loads above a wait is its own weight.
+#: And ``_HEAD_QUANTIZE_PASS_ROWS`` below, at one sequence: the step's pair with the final norm -- the entry waits in
+#: front of its first read of the row; the one load in front of that wait is the layer's constant scale
+_NORM_PASS_ROWS = _step_rows("add_norm_quantize", last=PASS_ROWS)
 #: the in-projection of a linear-attention layer in a pass of 2 to 32 rows: the decode step's row of the FP8 projection
 #: entry, at the one call site a pass has (the attention layers' in-projection is inside ``attention.prompt``).  A pass
 #: of more rows is the graph's row below: the entry's kernel of record is one token tile of 32 rows.  Launch order: the row keeps
@@ -1033,7 +1058,9 @@ def _graph_row(site, stacks, first: int, widths) -> ProviderRow:
 
 #: the in-projection of a linear-attention layer in a pass of more rows than the decode entry's row holds: the graph, on
 #: the stored codes the decode entry reads.  Launch order: the graph's kernel carries no dependent-launch attribute; in
-#: front of it stands the norm of the layer -- a chain of PyTorch's own launches in a pass -- and behind it the conv of
+#: front of it stands the norm of the layer -- on its kernel row (``_NORM_PASS_ROWS``) a kernel that releases early, which
+#: changes nothing for a launch without the attribute: it starts when that kernel has ended; on its chain PyTorch's own
+#: launches -- and behind it the conv of
 #: the recurrence's chain.  A call launches the kernels of the graph's engine and nothing else: the two scales it binds
 #: are elements the session made before the pass, from the scales of the call site (``QwenDense.static_scales``)
 _IN_PROJECTION_GRAPH_ROWS = [
@@ -1056,8 +1083,11 @@ _OUT_PROJECTION_GRAPH_ROWS = [
 #: rows the block stays on its chain: the entry's grid of token tiles reads the weight once per tile and is no measured
 #: pick there.  The down multiply is the library's at every row count of a pass (stack ``native``), on the 4-bit operand
 #: the entry hands it in the kernel's layout or the chain row by row.  Launch order: the entry signals early and the
-#: library's kernel waits in front of its first load, the decode step's pair; every other neighbour of the two in a
-#: pass is a reference chain, whose launches are PyTorch's and carry no attribute
+#: library's kernel waits in front of its first load, the decode step's pair.  In front of the entry stands the norm of
+#: the MLP: on its kernel row (``_NORM_PASS_ROWS``) the step's pair, in which the entry waits for the norm's kernel in
+#: front of its first read of the operand; on its chain launches of PyTorch's, which carry no attribute.  Behind the
+#: down multiply stands the norm of the next layer or the final norm: on its kernel row a dependent launch that waits
+#: in front of its first read of the rows, on its chain a launch of PyTorch's
 _GATE_UP_PASS_ROWS = _step_rows("mlp.gate_up")
 _DOWN_PASS_ROWS = _step_rows("mlp.down")
 #: the head of a pass on the decode step's rows.  A plan of a pass resolves the head at one row per sequence, the rows it
@@ -1076,7 +1106,7 @@ _HEAD_PASS_ROWS = _step_rows("output_head", first=1, last=PASS_ROWS // ATTENTION
 #: twin and its lines in the checks of a pass (``tie_out.prompt_checks``)
 PROMPT_PROVIDERS = {
     "embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
-    "add_norm_quantize": [_pass_row("torch_ref.add_norm_quantize")],
+    "add_norm_quantize": [*_NORM_PASS_ROWS, _pass_row("torch_ref.add_norm_quantize")],
     "projection.fp8.in": [*_IN_PROJECTION_PASS_ROWS, *_IN_PROJECTION_GRAPH_ROWS, _pass_row("torch_ref.linear")],
     "linear_attention.prompt": [
         # a linear-attention layer of a whole pass on entries of cuDNN Frontend, one call each for the pass: the causal conv with its

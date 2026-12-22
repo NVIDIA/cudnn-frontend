@@ -516,6 +516,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
       stand-in for the package -- every row count of a pass on exactly one row or on the chain, the graph as it is
       declared, every decline, a fault per multiply and per sentence of the kernel check --;
       `test/python/linear_attention/frost/test_model_sample_prompt_graph_block.py` runs the engine.
+      The norm's row: `test/python/misc/test_model_samples_prompt_norm.py` runs the adapter over a stand-in for the
+      entry -- the kernel's own chain in fp32 -- and holds that a held pass goes on with the chain's result, with one
+      defect per gated thing of the band and the two bars of a row-wise block of a pass;
+      `test/python/linear_attention/frost/test_model_sample_prompt_norm.py` runs the entry itself, at its six forms.
 
 ## Checks, tests and kernels: lessons
 
@@ -1018,6 +1022,11 @@ rule (`fe.SOURCE_FILES`); an override by key takes the row of the run's stack wh
   process's objects that a nested scope of the same function reads as a free variable (a generator expression, and
   before Python 3.12 a comprehension) is held by a cell which the list itself holds; a canary object shows whether a
   census holds what it lists.
+- What a twin keeps of a call for its band has the rows of the call, and a twin lives as long as the plan of its
+  step or of its pass size: the hook that judged the call drops it (`release` of the twin, `tie_out._release`), or
+  it stays allocated once for every pass size a prompt was fed in. Detector:
+  `test_a_judged_call_leaves_no_bracket_of_the_norm_allocated` (`test_model_samples_prompt_norm.py`), on weak
+  references to the tensors the twin formed.
 - When a figure moves, read every passage that states it, in every text, and reword the dated ones as sentences of
   their day.
 

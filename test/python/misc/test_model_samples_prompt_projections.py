@@ -263,6 +263,7 @@ def test_the_plan_of_a_pass_with_the_rows_on_stated_device_facts(monkeypatch):
     table = configs.PROMPT_PROVIDERS
     # the linear-attention block, the attention layer, the MLP and the head on their chains: their rows are not this module's
     on_chain = {RECURRENCE: "torch_ref.gdn_prompt", ATTENTION: "torch_ref.attention_prompt", **{block: table[block][-1].key for block in BEHIND}}
+    on_chain["add_norm_quantize"] = "torch_ref.add_norm_quantize"  # nor is the row of the norm of a pass: on its chain too
 
     def planned(sequences, tokens, stack="native", facts=DeviceFacts((10, 0)), **options):
         return blocks.plan(table, passes.regimes, facts, sequences, tokens, stack, on_chain, model=passes, options=options or None, source=passes.table_source)
@@ -638,6 +639,8 @@ def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    # the norm of a pass on its chain for this test: its row is not this module's, and a session takes no override of a block of the step for its passes
+    monkeypatch.setitem(configs.PROMPT_PROVIDERS, "add_norm_quantize", configs.PROMPT_PROVIDERS["add_norm_quantize"][-1:])
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     for block in BEHIND:  # the MLP and the head on their chains: their rows are not this module's, and its lists are whole
