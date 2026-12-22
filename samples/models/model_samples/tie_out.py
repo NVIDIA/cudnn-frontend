@@ -672,6 +672,9 @@ class BlockStats:
     row_cosine: float = 1.0
     row_distance: float = 0.0
     row_beyond: int = 0
+    #: ... and the bf16 outputs of the twin that no row of the block was held to: the call handed none in their place, or a tensor of
+    #: another shape or dtype.  They fail the bar
+    row_unheld: int = 0
 
     def worst_cell(self, of: Dict[int, Tuple[float, str]]) -> Tuple[float, str]:
         return min(of.values(), default=(1.0, "no cell"))
@@ -687,13 +690,16 @@ class BlockStats:
 
     def line(self) -> str:
         """The line of the band, and behind it the bars of a row-wise block of a prompt pass where a call was held in them."""
+        unheld = ""
+        if self.row_unheld:
+            unheld = f"; of a pass: {self.row_unheld:,} OUTPUT{'S' if self.row_unheld != 1 else ''} OF THE TWIN HELD TO NO ROW OF THE BLOCK"
         if not self.row_outputs:
-            return self._band_line()
+            return self._band_line() + unheld
         if self.band in CODE_ROW_BANDS:  # 4-bit codes with their block scales: the bar is held on the rows they stand for
-            return f"{self._band_line()}; of a pass: the cosine of a dequantised row >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g})"
+            return f"{self._band_line()}; of a pass: the cosine of a dequantised row >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}){unheld}"
         return (
             f"{self._band_line()}; of a pass: the cosine of a row of a bf16 output >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}), the largest "
-            f"distance of an element {self.row_distance:.4g}, {self.row_beyond:,} beyond {BLOCK_ABSOLUTE:g} (printed, not gated)"
+            f"distance of an element {self.row_distance:.4g}, {self.row_beyond:,} beyond {BLOCK_ABSOLUTE:g} (printed, not gated){unheld}"
         )
 
     def _band_line(self) -> str:
@@ -1422,9 +1428,15 @@ def _judge_rows(stats: BlockStats, out, ref) -> None:
     one row against the same row of the twin, in fp64 -- gated above ``BLOCK_COSINE`` -- and the largest distance of an
     element with the count of those beyond ``BLOCK_ABSOLUTE``, which are printed and gate nothing.  A row that is the
     twin's byte for byte is at 1: a row of zeros has no angle.  A cosine that is not a number fails the bar and stays
-    the block's figure: no later output or call that holds replaces it."""
-    for o, r in zip(out, ref):
-        if o.dtype != torch.bfloat16 or r.dtype != torch.bfloat16 or o.shape != r.shape:
+    the block's figure: no later output or call that holds replaces it.  A bf16 output of the twin with nothing of the
+    call in its place, or with a tensor of another shape or dtype there, is held to no row: it is counted and fails
+    the bar too."""
+    for index, r in enumerate(ref):
+        if r.dtype != torch.bfloat16:
+            continue
+        o = out[index] if index < len(out) else None
+        if o is None or o.dtype != torch.bfloat16 or o.shape != r.shape:  # no row of this output of the twin is held to anything
+            stats.row_unheld += 1
             continue
         a, b = o.double().flatten(1), r.double().flatten(1)
         cosine = (a * b).sum(-1) / (a.square().sum(-1).sqrt() * b.square().sum(-1).sqrt())
@@ -1435,7 +1447,7 @@ def _judge_rows(stats: BlockStats, out, ref) -> None:
         stats.row_cosine = float("nan") if math.isnan(smallest) or math.isnan(stats.row_cosine) else min(stats.row_cosine, smallest)
         stats.row_distance = _largest(stats.row_distance, float(distance.amax()))
         stats.row_beyond += int((distance > BLOCK_ABSOLUTE).sum())
-    stats.ok = stats.ok and stats.row_cosine > BLOCK_COSINE  # False for a NaN
+    stats.ok = stats.ok and stats.row_cosine > BLOCK_COSINE and not stats.row_unheld  # False for a NaN
 
 
 def _code_rows(out) -> tuple:
