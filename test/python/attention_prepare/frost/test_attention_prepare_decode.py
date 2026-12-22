@@ -1345,7 +1345,7 @@ def test_band_holds_either_normalized_operand_one_unit_off_in_both_rotary_halves
     an element the kernel's rotation writes from the twin's two operands with ONE of them moved to a neighbour -- either operand,
     either way -- is inside its band, in the first rotary half and in the second.  The second half multiplies the operands the
     other way round (``n[r + HALF] cos + n[r] sin``), so the first half's term is not its term: these rows hold second-half elements
-    that the first half's term puts outside, and no first-half element that the second half's term puts inside."""
+    that the first half's term puts outside, and first-half elements that the second half's term puts outside."""
     ref, band, n, cos, sin, rotated = _rotary_rows(kind)
     n1, n2 = n[..., :HALF], n[..., HALF:ROTARY]
     of_first, of_second = _operand_terms(n, cos, sin)
