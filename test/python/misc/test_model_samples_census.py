@@ -3850,9 +3850,11 @@ def test_the_conv_of_a_step_at_the_silu_site_hands_the_site_the_fp32_sum_in_the_
     """``gdn_conv(site=)``: the sum the site is handed is formed as the fused step forms it -- every product rounded to bf16
     and added in fp32 from +0, the oldest tap first, the token's row last (``torch_ref.conv_sum_fp32``), here against
     the same additions written out one by one -- and on rows wide enough that fp32 additions round, it is not the
-    chain's exact sum of the same products everywhere.  The conv returns what the site hands back, in the accumulation
-    precision, and moves the history on.  Without a site the conv is the chain's own: two roundings of the SiLU of
-    the exact sum, and nothing is asked of a site."""
+    chain's exact sum of the same products everywhere.  Two stated channels hold the order itself: one addend of one
+    and two of 0.625 fp32 units of it.  With the one first each addition rounds up, with the two small ones first
+    none does, so the taps in another order, or the token's row anywhere but last, form another sum.  The conv
+    returns what the site hands back, in the accumulation precision, and moves the history on.  Without a site the
+    conv is the chain's own: two roundings of the SiLU of the exact sum, and nothing is asked of a site."""
     import numpy
     import torch.nn.functional as F
     from model_samples.providers import GdnParams, torch_ref
@@ -3877,6 +3879,12 @@ def test_the_conv_of_a_step_at_the_silu_site_hands_the_site_the_fp32_sum_in_the_
     ((rows, handed),) = recorder.calls
     assert rows is None and handed.dtype == torch.float32 and torch.equal(handed[0], torch.from_numpy(in_order)), "the kernel's own sum, bit for bit"
     assert torch.equal(torch_ref.conv_sum_fp32(start[1].T[None].float(), x, wide.conv_weight), handed)
+    unit = 2.0**-23  # the fp32 unit at one; 0.625 of it is a bf16 value
+    small = 0.625 * unit
+    history = torch.tensor([[1.0, small, small], [small, small, 0.0]], dtype=torch.bfloat16)  # [channels, the oldest tap first]
+    row = torch.tensor([[0.0, 1.0]], dtype=torch.bfloat16)
+    stated = torch_ref.conv_sum_fp32(history[None].float(), row, torch.ones(2, taps + 1, dtype=torch.bfloat16))
+    assert stated.tolist() == [[1.0 + 2 * unit, 1.0 + unit]], "the oldest tap first and the token's row last: any other order is another sum here"
     assert conv.dtype == torch.float64 and torch.equal(
         conv, torch_ref.silu_site_bracket(handed)[0].double()
     ), "what the site hands back, in the accumulation precision"
