@@ -11,11 +11,11 @@ the matmul precision mode of the environment, and a small accumulation error can
 linear-attention step rounds its gate logits, its rows in front of the gated norm and its gated norm to bf16 ONCE from
 that precision (:func:`round_bf16`), and so does the twin of a prompt pass on its entries for its gated norm: a cast of
 an fp64 tensor rounds twice, and takes the even bf16 neighbour of a value near a midpoint whichever side the value
-stands on.  The SiLU behind the step's conv is the exception: the kernel's output goes through fp32 there, so the
-reference rounds that value to fp32 and the fp32 value to bf16 (:func:`silu_rounded_to_fp32`) -- two roundings, in the
-step and in the twin of a pass alike.
-
-A block that runs here is not fast and is not meant to be: one launch per PyTorch operator, temporaries allocated per call.
+stands on.  The SiLU behind the step's conv is the exception, and the one value the reference does not evaluate in
+that precision: the kernel computes it in fp32 with an approximate exponential and an approximate division, so a
+rounding of the exact value is often not the kernel's value near a midpoint.  The reference computes it in fp32 as well
+-- the same arithmetic on every device -- and rounds that fp32 value to bf16 once (:func:`conv_silu_fp32`), in the step
+and in the twin of a pass alike.
 """
 
 from __future__ import annotations
@@ -546,27 +546,41 @@ def gate_up_bound(qx, weight: Dequantized, rows_per_chunk: int = 4096):
     return value, error, gate, up
 
 
-def silu_rounded_to_fp32(total: torch.Tensor) -> torch.Tensor:
-    """The SiLU behind the causal conv of a linear-attention layer, rounded to fp32: the SiLU of the conv's sum
-    ``total`` is evaluated in the precision of ``total``, as every value of the reference is, and that value is rounded
-    to fp32 -> an fp32 tensor, which the caller rounds to bf16.  Two roundings, the order the kernel's output goes
-    through: the fused decode step holds this value in fp32 before it rounds it to bf16, and the causal-conv operation
-    rounds an fp32 value as well.  It is the one value of the step the reference does not take from its accumulation
-    precision to bf16 in a single rounding.  Where it matters: a sum of four bf16 values is often exactly the midpoint
-    of two bf16 values, and from a sum of 17 on the SiLU lies less than half an fp32 unit under its argument.  The fp32
-    value then IS that midpoint and its rounding takes the even neighbour.  One rounding of the fp64 value takes the
-    lower neighbour for as long as that value still lies under the midpoint, so the two orders return different bf16
-    values wherever the upper neighbour is the even one -- at every second such midpoint up to 36.375, not by chance.
-    From a sum of about 36.7 on, ``1 + exp(-x)`` rounds to 1 in fp64, the fp64 SiLU is the sum itself, and one rounding
-    takes the even neighbour as two do.  For an fp32 ``total`` the cast changes nothing."""
-    return F.silu(total).float()
+def conv_silu_fp32(total: torch.Tensor) -> torch.Tensor:
+    """The SiLU behind the causal conv of a linear-attention layer, computed in fp32 -> an fp32 tensor on ``total``'s
+    device, which the caller rounds to bf16 ONCE.  The conv's sum ``total`` is rounded to fp32 (an fp32 sum is taken as
+    it is) and goes through three fp32 operations around one exponential: ``e`` = ``exp(-x)`` as the fp32 value
+    nearest to it (evaluated in fp64 and rounded to fp32), ``d = 1 + e``, the reciprocal of ``d``, and ``x`` times that
+    reciprocal.
+
+    It is the one value of the step the reference does not evaluate in its accumulation precision.  The fused decode
+    step forms this value in fp32 -- an approximate exponential, ``1 + e``, an approximate division -- and rounds it to
+    bf16 once, so what it rounds is not the correctly rounded SiLU.  Near the midpoint of two bf16 values a rounding of
+    the exact value, be it one rounding from fp64 or two through fp32, then returns another bf16 value than the kernel
+    far more often than this chain does, and one such element of a query or a key moves whole rows of the recurrent
+    state.  The chain is arithmetic near the kernel's, not the kernel's instructions: its bf16 value is still another
+    than the kernel's at a few elements in a million, which the step's band holds.  The multiplication by the
+    reciprocal is the rule, never the division ``x / d``: the two differ in the last bit of the fp32 value at many
+    sums, and then in the bf16 value wherever that bit decides.
+
+    Every operation of it is the same on every device: an fp64 exponential rounded to fp32 is the nearest fp32 value
+    whichever library evaluates it (the library's own last bit decides at about one value in 10**8), and the other
+    three are IEEE operations.  So a reference on a CPU and one on a GPU return the same values, and nothing of it is
+    compiled at its first use.  (``torch.exp2`` is not used: on a GPU
+    PyTorch compiles that function at its first use, which it cannot do for every architecture, and it evaluates it
+    with the device's own function, so the values would differ by device.)
+
+    From a sum of about 16.64 on, ``1 + e`` is 1 in fp32 and the value is the sum itself: a sum that is the midpoint
+    of two bf16 values -- a sum of four bf16 values often is -- then takes the even neighbour."""
+    x = total.float()
+    return x * torch.reciprocal(1 + torch.exp(-x.double()).float())
 
 
 def gdn_conv(x, slot_ids, p, slots, acc, rounded: bool = True) -> torch.Tensor:
     """The causal conv of one token of a gated delta-rule linear-attention layer, for ``rows`` sequences whose slots are
-    ``slot_ids``: every tap's product rounded to bf16, their sum over the slot's history and the token's own row, SiLU,
-    that value rounded to fp32 (:func:`silu_rounded_to_fp32`), one more rounding, to bf16.  Moves the history of every
-    slot on by the token, in place, and returns ``[rows, channels]`` in ``acc``, every value a bf16 value.
+    ``slot_ids``: every tap's product rounded to bf16, their sum over the slot's history and the token's own row, the
+    SiLU of that sum in fp32 (:func:`conv_silu_fp32`), one rounding, to bf16.  Moves the history
+    of every slot on by the token, in place, and returns ``[rows, channels]`` in ``acc``, every value a bf16 value.
     ``rounded=False`` leaves that last rounding to the caller and returns the values as they stand in front of it --
     the fp32 values, held in ``acc``: for a pass that rounds the values of many tokens in one call of
     :func:`round_bf16`, which is elementwise and takes an fp32 value to bf16 in one rounding in either dtype.  The
@@ -575,7 +589,7 @@ def gdn_conv(x, slot_ids, p, slots, acc, rounded: bool = True) -> torch.Tensor:
     taps = slots.conv[idx].float()
     cw = p.conv_weight.float()
     conv = (taps * cw[:, : taps.shape[-1]]).to(BF16).to(acc).sum(-1) + (x.float() * cw[:, -1]).to(BF16).to(acc)
-    c = silu_rounded_to_fp32(conv)
+    c = conv_silu_fp32(conv)
     c = round_bf16(c).to(acc) if rounded else c.to(acc)
     history = slots.conv_storage
     for tap in range(history.shape[1] - 1):
@@ -587,11 +601,11 @@ def gdn_conv(x, slot_ids, p, slots, acc, rounded: bool = True) -> torch.Tensor:
 def gdn_conv_rows(x, history, p, tokens: int, acc, tap_rounding: bool = False) -> torch.Tensor:
     """The causal conv of every token of a pass at once: ``x`` ``[rows, channels]`` bf16, sequence by sequence, and
     ``history`` ``[sequences, channels, taps]``, the columns in front of the pass -> ``[rows, channels]`` bf16.  Every
-    tap's product of two bf16 values is exact in ``acc``; they are summed there without a rounding, then SiLU, that
-    value rounded to fp32 (:func:`silu_rounded_to_fp32`) and ONE rounding to bf16: the rounding points of a kernel that
-    sums the products in fp32 and rounds once (``cudnn.ops.causal_conv1d``), where the chain rounds every product to
-    bf16 first (:func:`gdn_conv`).  ``tap_rounding`` adds that rounding of every product: the chain's own values, for a
-    line that prints how many of a kernel's bytes are the chain's.  Reads the history and moves nothing."""
+    tap's product of two bf16 values is exact in ``acc``; they are summed there without a rounding, then the SiLU of
+    the sum in fp32 (:func:`conv_silu_fp32`) and ONE rounding to bf16: the rounding points of a
+    kernel that sums the products in fp32 and rounds once (``cudnn.ops.causal_conv1d``), where the chain rounds every
+    product to bf16 first (:func:`gdn_conv`).  ``tap_rounding`` adds that rounding of every product: the chain's own
+    values, for a line that prints how many of a kernel's bytes are the chain's.  Reads the history and moves nothing."""
     line = torch.cat((history, x.unflatten(0, (-1, tokens)).transpose(1, 2)), dim=2)  # [sequences, channels, taps + tokens]
     cw = p.conv_weight.to(acc)
     total = None
@@ -600,7 +614,7 @@ def gdn_conv_rows(x, history, p, tokens: int, acc, tap_rounding: bool = False) -
         if tap_rounding:
             product = product.to(BF16).to(acc)
         total = product if total is None else total.add_(product)
-    return round_bf16(silu_rounded_to_fp32(total)).transpose(1, 2).flatten(0, 1)
+    return round_bf16(conv_silu_fp32(total)).transpose(1, 2).flatten(0, 1)
 
 
 def gdn_gates(hidden, p, acc, rounded: bool = True) -> torch.Tensor:
