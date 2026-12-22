@@ -4205,6 +4205,9 @@ def _sm100_d256_specs():
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
         nvfp4_kv_d_shapes=frozenset({(256, 256)}),
         kv_descales=frozenset({"tensor"}),
+        # The per-row key mask over half K/V, under dense, padded or THD queries.
+        key_mask=True,
+        key_mask_thd=True,
     )
     return (
         EngineSpec(
@@ -4606,8 +4609,9 @@ def _sm107_bi_lookahead_spec():
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
         mixed_fp8_kv_d_shapes=sm100.mixed_fp8_kv_d_shapes,
         kv_descales=sm100.kv_descales,
-        key_mask=sm100.key_mask,
-        key_mask_thd=sm100.key_mask_thd,
+        # The SM107 row serves D256 key_mask on its swap-AB decode placement only.
+        key_mask=False,
+        key_mask_thd=False,
     )
     return EngineSpec(
         _sm107_bi_lookahead_owner.NAME,

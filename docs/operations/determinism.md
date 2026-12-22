@@ -256,7 +256,8 @@ arbitrary user callbacks.
 | `pygraph.sdpa_fp8`, FROST D64/D128 paged KV with dense Q (fixed CTA width, packing and split count) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or matching FP8 O | Unsupported | Supported (tested configurations) | Unverified by this suite |
 | `pygraph.sdpa_fp8`, FROST D64/D128/D192xD128/D256 paged KV with dense Q on SM107 (engines 20563/20561/20562) and SM120 (FP8 general tile, 20542; THD Q too, unsplit and unpacked); fixed packing and split count | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or matching FP8 O | Unsupported | Supported (SM100, the same portable cases) | Supported (tested configurations); SM120: Supported (tested configurations, RTX PRO 6000) |
 | `pygraph.sdpa_fp8_backward`, packed THD on the FROST FP8 pair (`sdpa_bwd_sm100_d128_fp8_pair`; D64/D128, MHA/GQA, causal, unmasked or D64 causal window) | bprop | E4M3 Q/K/V/O/dO, FP32 tensor scales and Stats; BF16/FP16 dQ/dK/dV, E4M3 at D128; FP32 amax | Unsupported | SM100 and SM103: Supported with `use_deterministic_algorithm` (tested configurations, [packed FP8 pair backward](../../test/python/determinism_goldens/README.md#sm100-packed-thd-fp8-pair-backward-2026-12-02-pt)) | Supported for unwindowed D128 (tested configurations; D64 / windowed THD not served) |
-| `pygraph.sdpa_fp8_backward` with a custom dropout mask, `use_deterministic_algorithm` (backend FP8 backward, tested at D128) | bprop | E4M3 Q/K/V/O/dO; FP32 tensor scales, Stats, mask and dropout scales; E4M3 dQ/dK/dV; FP32 amax | Unsupported (custom-mask dropout declines) | Supported (tested configurations, SM100 and SM103; [custom-mask dropout backward](../../test/python/determinism_goldens/README.md#fp8-backward-with-a-custom-dropout-mask--2026-12-15-pt)) | Supported (tested configurations) |
+| `pygraph.sdpa_fp8_backward` / `sdpa_mxfp8_backward`, `use_deterministic_algorithm` (backend FP8 backward, STAGES 2 config only; tested at D128 GQA causal) | bprop | E4M3 Q/K/V/O/dO with FP32 tensor scales or E8M0 block scales; E4M3 (FP8) or BF16 (MXFP8) dQ/dK/dV | Unsupported (declines: only the atomic dQ path exists) | Supported (tested configurations, SM100 and SM103, cuDNN 9.30; [record](../../test/python/determinism_goldens/README.md#backend-fp8-backward-under-use_deterministic_algorithm--2026-12-17-pt)) | Supported (tested configurations, cuDNN 9.29) |
+| `pygraph.sdpa_fp8_backward` with a custom dropout mask, `use_deterministic_algorithm` (backend FP8 backward) | bprop | E4M3 Q/K/V/O/dO; FP32 tensor scales, Stats, mask and dropout scales; E4M3 dQ/dK/dV; FP32 amax | Unsupported (custom-mask dropout declines) | Unsupported (declines: the deterministic config does not build with a custom mask on cuDNN 9.29 / 9.30, and the other configs carry no determinism guarantee) | Unsupported (declines) |
 | `pygraph.sdpa_fp8`, FROST D128 nonpaged THD with independent physical origins (CGA2, split1, unpacked) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; BF16 O | Unsupported | Supported (SM100, tested configurations); SM103 execution unverified | Supported (tested configurations) |
 | `pygraph.sdpa_fp8`, FROST native D128 dense single-CTA splits (fixed split count and packing) | fprop | E4M3 to BF16; E5M2 to FP16; FP32 tensor scales | Unsupported | Unverified by this suite | Supported (tested configurations) |
 | `pygraph.sdpa_fp8`, FROST D64/D128 dense-Q swap-AB decode (at most eight live query rows per packed unit; fixed packing and split count; default for D64 on SM100 and for D64/D128 on SM107; on SM107 also paged K/V at D128 with the GQA group packed) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported for this lowering | Supported (tested configurations); SM103 D64 unverified; D64 has no golden | Supported (tested configurations); D64 and paged D128 have no golden |
@@ -1440,8 +1441,8 @@ tolerance of an FP64 reference.
 
 The class differs from the SM90 one and from FlashInfer's batch-invariant attention: bytes are not promised across
 architecture families or across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the
-class. Additive bias, score side outputs, FP8 Q/O and D above 256 are unsupported; the per-row `key_mask` runs on the engines and
-query layouts listed below; FP4_E2M1 K/V runs at D64, D128 and D256 (D256 on SM100 / SM103), and FP8 K/V at D64, D128 and D256 (per-tensor descales only at D256); THD queries run the fused fold. Backward graphs do not take the note.
+class. Additive bias, score side outputs, FP8 Q/O and D above 256 are unsupported; the per-row `key_mask` needs FP16 / BF16
+K/V and runs on the engines and query layouts listed below; FP4_E2M1 K/V runs at D64, D128 and D256 (D256 on SM100 / SM103), and FP8 K/V at D64, D128 and D256 (per-tensor descales only at D256); THD queries run the fused fold. Backward graphs do not take the note.
 
 `batch_invariant="prefill_optimized"` on `pygraph.sdpa` selects a second class for prefill-only deployments (diffusion
 LMs, scoring): each row folds its absolute 128-key tiles in ascending order in one CTA, with no 512-key chunk boundary
@@ -1451,14 +1452,16 @@ dense and THD queries, paged and unpaged K/V, every plan, batch order, isolation
 The two classes are not bitwise compatible: rows of at most 512 keys store the same bytes in both, longer rows differ.
 Pick one class per deployment. `batch_invariant=True` or the note alone is `"decode_optimized"`, the class above.
 
-The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, D64 on 20578, dense or padded queries; D64 and D128 on
-20572 over THD queries; on SM107 the same on 20577 over dense, padded or THD queries, and on 20585 and 20586) keeps the same promise: a row walks the tiles its causal and padding bounds give it whatever its bits,
+The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, D64 on 20578, D256 on 20573 and 20574, dense or padded
+queries; D64 and D128 on 20572 and D256 on 20574 over THD queries; on SM107 D64 and D128 on 20577 over dense, padded or THD
+queries, and on 20585 and 20586) keeps the same promise: a row walks the tiles its causal and padding bounds give it whatever its bits,
 so a row's bytes depend only on its own key set, and a mask equal to the causal pattern stores the causal graph's bytes. THD
 rows store the dense padded rows' bytes. Tested on cc 10.0 across every plan, phases, layouts, CUDA Graph replay and a keyless
-row (`O = +0`, `Stats = -inf`), and with a left band bound and a sink (D64 / D128, and D256 on engine 20573), where a row's
+row (`O = +0`, `Stats = -inf`), and with a left band bound and a sink (D64 / D128 / D256), where a row's
 bytes depend on its key set ANDed with its window. The same holds for a key set with no causal edge and a window, spelled
-as a bottom-right band whose right bound lies past every key (D64 / D128; D256 decode and verify rows on 20573). The D256
-lookahead declines it.
+as a bottom-right band whose right bound lies past every key (D64 / D128; D256 decode and verify rows). D256 prefill runs
+`key_mask` on the lookahead pair (20574, the fused fold), whose rows store the swap-AB decode's bytes; the SM107 lookahead
+(20584) declines it.
 
 ## SM120 batch-invariant SDPA forward
 

@@ -460,12 +460,13 @@ def test_the_prompt_plan_its_table_and_its_keys():
     entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # the first kernel row of one block: a pass is on it where it serves
     op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # ... and the kernel row below it, above the chain
     in_key, out_key = "fe.fp8_projection_decode", "flashinfer.bmm_fp8"  # ... and the decode step's rows of two more, at the rows of a pass
+    graph_key = "fe.batch_invariant_matmul_fp8"  # ... with a graph the sample builds above each of the two, at the rows behind them
     norm_key = "fe.add_norm_quant_decode"  # ... and the decode step's row of the add + RMSNorm + quantise, at the rows of a pass
     # ... and the decode step's kernel rows of the MLP and the head, above theirs (``test_model_samples_prompt_mlp_head.py``)
     above = {
         "linear_attention.prompt": [entries_key, op_key],
-        "projection.fp8.in": [in_key],
-        "projection.fp8.out": [out_key],
+        "projection.fp8.in": [in_key, graph_key],
+        "projection.fp8.out": [out_key, graph_key],
         "attention.prompt": [block_key, block_key],
         "add_norm_quantize": [norm_key],
         "mlp.gate_up": ["fe.swiglu_fp4_decode"] * len(configs.GATE_UP_TILES),
@@ -478,13 +479,17 @@ def test_the_prompt_plan_its_table_and_its_keys():
 
     def kernel_rows(stack, sequences, tokens):
         """The blocks of a pass on a kernel row on compute capability 10.0, by the stack and by the rows of the pass."""
-        served = {"linear_attention.prompt": entries_key}
-        if stack in ("native", "fe-entries"):
-            served.update({"projection.fp8.in": in_key} if sequences * tokens <= 32 else {})
-            served.update({"mlp.gate_up": "fe.swiglu_fp4_decode"} if sequences * tokens <= configs.GATE_UP_TILES[-1][1] else {})
+        rows, served = sequences * tokens, {"linear_attention.prompt": entries_key}
+        if stack in ("native", "fe-entries"):  # the decode step's row at its rows, the graph behind them
+            served["projection.fp8.in"] = in_key if rows < configs.GRAPH_IN_FIRST else graph_key
+            if rows >= configs.GRAPH_OUT_FIRST[stack]:
+                served["projection.fp8.out"] = graph_key
+            elif stack == "native":
+                served["projection.fp8.out"] = out_key
+            served.update({"mlp.gate_up": "fe.swiglu_fp4_decode"} if rows <= configs.GATE_UP_TILES[-1][1] else {})
             served.update({"output_head.quantize": "fe.row_quantize_fp4_decode"} if sequences == 1 else {})
         if stack == "native":
-            served.update({"projection.fp8.out": out_key, "mlp.down": "flashinfer.mm_fp4", "output_head": "flashinfer.mm_fp4_head"})
+            served.update({"mlp.down": "flashinfer.mm_fp4", "output_head": "flashinfer.mm_fp4_head"})
         if stack in norm_stacks:  # the norm's row: every pass of two rows or more, in the stacks of that row
             served["add_norm_quantize"] = norm_key
         return served
@@ -588,26 +593,27 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert all(rendered == rendered_for(stack, cc) for stack in configs.EVERY for cc in ((10, 0), (12, 0)) if stack == "reference" or cc == (12, 0))
     assert "| linear-attention layer over the tokens of a pass | 48 | `torch_ref.gdn_prompt` | torch_ref.gdn_prompt, fallback: reference chain" in rendered
     # ... and on compute capability 10.0 the provider stacks' table differs from it in the line of each kernel row of the stack that
-    # serves a pass of 64 rows: the recurrence's in all three; the out-projection's, the MLP's down multiply's and the head's on the stack
-    # of the library; the norm's, the MLP's gate / up's, the attention layer's and the head's quantise's in the two checked stacks (the
-    # in-projection's row ends at 32 rows: a pass of 64 shows its chain)
+    # serves a pass of 64 rows: the recurrence's in all three; the MLP's down multiply's and the head's on the stack of the library; the
+    # norm's, the MLP's gate / up's, the attention layer's and the head's quantise's in the two checked stacks and, on those two stacks of
+    # the graph, the projections' -- the in-projection's entry row ends at 32 rows, so a pass of 64 shows the graph; the out-projection's
+    # line is the graph's from the first row count of the stack, and in front of it the library's on its stack
     for stack in configs.PROVIDER_STACKS:
         served = rendered_for(stack, (10, 0)).splitlines()
         differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
+        # the keys of those lines in the table's order: a projection stands in front of the linear-attention block, so its line is no longer the first
         on_rows = {**kernel_rows(stack, 1, 64), **({"attention.prompt": block_key} if stack in configs.CHECKED_STACKS else {})}
+        wanted = [key for block, key in ((block, on_rows.get(block)) for block in table) if key]
         kernel_lines = (
-            [f"| 129 | `{norm_key}` | "] * (stack in norm_stacks)
-            + [f"| 48 | `{entries_key}` | "]
-            + ([f"| 48 | `{out_key}` | "] if stack == "native" else [])
+            [f"| 48 | `{entries_key}` | "]
+            + [f"| 129 | `{norm_key}` | "] * (stack in norm_stacks)
+            + ([f"| 48 | `{graph_key}` | "] if stack in configs.CHECKED_STACKS else [])
             + ([f"| 16 | `{block_key}` | "] if stack in configs.CHECKED_STACKS else [])
         )
-        assert len(served) == 2 + 11 and len(differs) == len(on_rows) and kernel_lines[0] in served[differs[0]], stack
+        assert len(served) == 2 + 11 and len(differs) == len(on_rows) and kernel_lines[0] in served[differs[wanted.index(entries_key)]], stack
         assert all(any(line in served[index] for index in differs) for line in kernel_lines), stack
         assert all(f"| `{key}` | " in "\n".join(served[index] for index in differs) for key in on_rows.values()), stack
-        # the first line that differs is the first kernel row of the table's order: the norm's in the stacks of its row, the recurrence's elsewhere
-        first = "add_norm_quantize" if stack in norm_stacks else "linear_attention.prompt"
-        behind = [key for block, key in ((block, on_rows.get(block)) for block in table) if key and block != first]
-        assert [served[index].split("`")[1] for index in differs[1:]] == behind, stack
+        # every line that differs, in the table's order: the first is the norm's in the stacks of its row, the recurrence's elsewhere
+        assert [served[index].split("`")[1] for index in differs] == wanted, stack
 
 
 # ---------------------------------------------------------------------- the two blocks of a pass
