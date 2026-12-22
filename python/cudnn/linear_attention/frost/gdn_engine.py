@@ -172,11 +172,11 @@ class CompiledGdn:
     plans and in ``call_invariant`` plans.  A ``call_invariant`` plan runs uncut items while its call holds at most
     ``ANCHOR_HI`` tokens and otherwise the chain over the anchored piece table (``piece_chain.anchor_slots``: fixed token
     positions of a sequence, so the bytes do not depend on the batch).  With fp32 states that plan is split: a sequence's
-    first slot runs as the uncut item, and the chain behind it starts from the state that item stored.  A ``train_states``
-    plan stays uncut at any size (its rows are placed per sequence), and ``kernel/gdp_train_refuse_f16.py`` refuses a
-    sequence past ``TRAIN_MAX_TOKENS``, where the uncut bytes leave the anchored ones.  With states of
+    first slot runs as the uncut item, and the chain behind it starts from the state that item stored.  With states of
     another type, and for one sequence past ``ANCHOR_SWITCH`` tokens that does not fill the device, chain H of a
-    sequence's first slot continues its initial state.  A ``call_invariant`` GDP node with the
+    sequence's first slot continues its initial state.  A ``train_states`` plan stays uncut at any size (its rows are
+    placed per sequence), and ``kernel/gdp_train_refuse_f16.py`` refuses a sequence past ``TRAIN_MAX_TOKENS``, where the
+    uncut bytes leave the anchored ones.  A ``call_invariant`` GDP node with the
     ``open_chunk`` and ``positions`` operands runs as one such forward (two where the call's k or v rows are spaced apart) between the two kernels of
     ``kernel/gdp_open_chunk_f16.py``, every one placed by a sequence plan those kernels write on the device; over rows
     of the long size the tokens behind the open block run the carried chain instead.  ``run`` refuses an operand of

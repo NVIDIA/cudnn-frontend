@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """The refusal of a ``train_states`` call's sequences past ``TRAIN_MAX_TOKENS`` tokens, on the device.
 
 A ``train_states`` call runs the uncut plan, whose bytes are those of the call without the buffer only in front of the
@@ -72,6 +75,9 @@ def frost_gdp_train_refuse(
             blocks = (length + cutlass.Int64(BLOCK_TOKENS - 1)) // cutlass.Int64(BLOCK_TOKENS)
             fill_rows(mTrain, cutlass.Int64(cutlass.Int32(mBase[b])), blocks, tidx, nan)
         b = b + num_ctas
+
+
+frost_gdp_train_refuse.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 
 
 @cute.jit
