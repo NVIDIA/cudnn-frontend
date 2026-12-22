@@ -430,8 +430,13 @@ does not hold is printed as not known and ignored, so a new name for one of them
       the part but the last (`QwenDenseDrafter.write`: the calls of a draft pass up to its cache write,
       `wiring.draft_write`, `DRAFT_WRITE`) on the final-norm rows the pass hands back
       (`prompt_pass(every_row=True)`), and a part of one token as the decode step of the prompt on the prompt's
-      decode plan. It is served where every plan the prompt runs is reference chains alone -- read from the plans --
-      and is `RouteRefused` by name elsewhere. The drafter's cache is taken in either layout: the call asks the
+      decode plan. Its passes, that decode step and the drafter's passes run on the rows of their own tables -- a
+      pass on token 0 of a state of several tokens per sequence (`DecodeState.prompt_layers`), whose blocks are
+      handed what a pass of a session of decode steps is handed; the drafter's rows at the two row counts of a step
+      and at no other. The call behind a pass alone is held to reference chains, read from its plan: no band is
+      declared for the cache it writes, so a row off its chain there is `RouteRefused` by name, in words that say
+      what lifts it. That one refusal is `Session._route_held`; a kernel row of the call arrives with a band for
+      the cache, never by loosening the function. The drafter's cache is taken in either layout: the call asks the
       cache how a call takes it that writes through the accessors (`cache.for_write`), and a pool of pages, whose
       tables hold the rows of the two row counts of a step, takes the rows of a part without them -- held to one
       buffer per sequence at calls of 1, 2, 62, 63, 64, 65, 8,190 and 8,191 rows (a size around a page and the
@@ -451,8 +456,21 @@ does not hold is printed as not known and ignored, so a new name for one of them
       both routes); the pass in front of a part and the passes of a step are `draft_pass` on both. A pass with a
       drafter above 1,024 rows is held to passes of that size by the same check with a second session on the route
       on its other side (`Session(pass_rows=)`): on the host beside the one direct cell, on a GPU at one sequence.
-      The program refuses the flag beside draft tokens until a run holds that comparison in its own verdict.
-      Detector: `test/python/misc/test_model_samples_prompt_drafts.py`; for the plan that serves the call,
+      The program takes the flag beside draft tokens because a run holds that comparison in its own verdict: the
+      draft check (`tie_out.draft_pass_checks`, beside the pass check) feeds the same prompt to a session with the
+      same drafter on route `decode-step` of the run's own stack. Its integer lines -- the parts, the position --
+      are gated on every stack; every other line is gated where both sides ran reference chains alone and
+      `REPORTED` where a block of either side ran a kernel, read from the plans, with no band set for the
+      drafter's cache; a row written behind the prompt fails on every stack. The checks of a run feed the prompt by
+      the run's route on both of their sides (`speculative_checks`, `run_checks`): a replay that fed it through
+      decode steps would hold a route the run did not take, and fails by name (the line `recorded` of the first,
+      `replay` of the second). A new route of a
+      session with a drafter gets its check in the verdict first, then its flag. What no host test holds: a pass
+      on kernel rows fed by such a session on a GPU -- the cells of the routed run with draft tokens do, the bytes
+      a pass leaves on a state of several tokens per sequence against a state of one among them.
+      Detector: `test/python/misc/test_model_samples_prompt_drafts.py` for the session;
+      `test/python/misc/test_model_samples_prompt_draft_checks.py` for the checks, the program and what a block of
+      a pass is handed; for the plan that serves the call,
       `test_the_drafters_call_behind_a_pass_is_served_by_its_own_plan_at_the_row_counts_of_a_pass`, which reads
       the call log.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
