@@ -3486,8 +3486,9 @@ points (`AttentionPrepareRounded`), and its band (`attention_prepare`) is the nu
 root in fp64 and rounds them to fp32 once, forms the two products of the norm in fp32 and rounds the normed value once
 to bf16; a rotated value is one fp32 product and one fused sum, rounded once. Every query and key element must be within
 one bf16 unit of the twin's value, taken at the larger of the two magnitudes, and a rotated element also within what its
-two normed operands may move it by, each one unit off: the cosine times a unit of the first and the sine times a unit of
-the second. The gate rows and the value rows must be the twin's bytes. The key and the value row of every row of the
+two normed operands may move it by, each one unit off: the cosine times a unit of the operand the cosine multiplies and
+the sine times a unit of the one the sine multiplies (the two operands change places between the two rotary halves).
+The gate rows and the value rows must be the twin's bytes. The key and the value row of every row of the
 step must stand at the page and the row of its position, which the judge forms from host integers -- the position of the
 call, the sequences and the shape of the pool -- and from no table of the cache; and every other row of the pool must be
 what it was before the call. Every value the call wrote must be finite: the queries, the gate rows, and the key and the

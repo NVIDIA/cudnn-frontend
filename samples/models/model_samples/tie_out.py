@@ -187,8 +187,9 @@ the mean and the root evaluated in fp64, and writes the cache through its access
 it is handed as a host integer.  Per call:
 
 * a query element that is not rotated: within one bf16 unit of the twin's, the unit taken at the larger magnitude;
-* a rotated one: inside that unit plus ``|cos|`` and ``|sin|`` times one unit of its two normalised operands (each may be
-  one unit off in the kernel; the twin keeps that part per element, ``torch_ref.prepare_rows``);
+* a rotated one: inside that unit plus ``|cos|`` times one unit of the normalised operand the cosine multiplies and
+  ``|sin|`` times one unit of the one the sine multiplies -- the two operands change places between the rotary halves
+  -- (each may be one unit off in the kernel; the twin keeps that part per element, ``torch_ref.prepare_rows``);
 * the gate rows: the twin's bytes;
 * the cache: the key rows at the positions of the call held as the query rows are, against the key rows the twin wrote;
   their value rows the twin's bytes; and every other byte of the pool the byte the twin's pool has -- a row the kernel
@@ -458,9 +459,9 @@ BANDS = {
     ),
     "attention_prepare": (
         "against the preparation at the kernel's rounding points (the norm's mean and root in fp64): every query element that is not rotated within one "
-        "bf16 unit at the larger magnitude, every rotated one inside that unit plus |cos| and |sin| times one unit of its two normalised operands; the gate "
-        "rows bitwise; in the cache, the key rows at the positions of the call held as the query rows, their value rows and every other byte of the pool "
-        "bitwise; every value finite"
+        "bf16 unit at the larger magnitude, every rotated one inside that unit plus |cos| times one unit of the normalised operand the cosine multiplies "
+        "and |sin| times one unit of the one the sine multiplies; the gate rows bitwise; in the cache, the key rows at the positions of the call held as "
+        "the query rows, their value rows and every other byte of the pool bitwise; every value finite"
     ),
     "attention_bf16_weights": (
         "against the reference chain before its rounding to bf16 (chain = sum p v over the attended rows under their softmax weights p, spread = sum p |v|, "
