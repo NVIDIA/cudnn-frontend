@@ -2999,7 +2999,7 @@ def _whole_key_ranges(n, r):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103), reason="key_ranges are served by the SM100 / SM103 class")
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_ranges are served by the SM100 / SM103 / SM107 class")
 @pytest.mark.parametrize("d", [128, 64])
 @pytest.mark.parametrize("window", [None, 200])
 @pytest.mark.parametrize("ranges", ["mixed", "spans"])
@@ -3036,7 +3036,7 @@ def test_key_ranges_store_the_key_mask_spelling(d, window, ranges):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103), reason="key_ranges are served by the SM100 / SM103 class")
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_ranges are served by the SM100 / SM103 / SM107 class")
 @pytest.mark.parametrize("d", [128, 64])
 def test_empty_key_ranges_store_the_causal_bits(d):
     """An empty range on every row stores the causal graph's bits, and a range over the whole request the non-causal
@@ -3053,7 +3053,7 @@ def test_empty_key_ranges_store_the_causal_bits(d):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103), reason="key_ranges are served by the SM100 / SM103 class")
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_ranges are served by the SM100 / SM103 / SM107 class")
 @pytest.mark.parametrize("layout", ["dense", "thd"])
 def test_key_ranges_replay_reads_the_ranges_at_launch(layout):
     """A captured launch reads the ranges on the device: its replay stores the eager rows, and after the range buffer is
@@ -3085,10 +3085,10 @@ def test_key_ranges_replay_reads_the_ranges_at_launch(layout):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("case", ["no_note", "with_key_mask", "prefill_optimized", "d256", "widened_band"])
 def test_key_ranges_declines(case):
-    """key_ranges are served by the SM100 / SM103 class's single-Q row at D64 / D128 only; everything else is refused with
+    """key_ranges are served by the SM100 / SM103 / SM107 class's single-Q row at D64 / D128 only; everything else is refused with
     an error naming key_ranges, never run unmasked."""
-    if case != "no_note" and _SM not in (100, 103):
-        pytest.skip("the other refusals are the SM100 / SM103 class's")
+    if case != "no_note" and _SM not in (100, 103, 107):
+        pytest.skip("the other refusals are the SM100 / SM103 / SM107 class's")
     dtype, d, s = torch.bfloat16, 256 if case == "d256" else 128, 256
     g = _graph(dtype)
     q, k, v = (torch.randn(1, h, s, d, dtype=dtype, device="cuda") for h in (H_Q, H_KV, H_KV))

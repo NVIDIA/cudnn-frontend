@@ -4570,6 +4570,7 @@ def _sm107_bi_spec():
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
         key_mask=True,
         key_mask_thd=True,
+        key_ranges=True,
         # The TMA-LDG warp gathers pages below one TMA box with cp.async (D64 / D128, FP16 / BF16 K/V).
         small_pages=frozenset({1, 2, 4}),
     )
