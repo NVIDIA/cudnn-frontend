@@ -41,12 +41,14 @@ _EPI_FLAG_BATCHES = frozenset(
     }
 )
 _TOKEN_IN_FLAG_BATCHES = frozenset({1, 2, 4, 8, 16})
+_DEFAULT_SHARED_EXPERT_TOKEN_BACK_WARPS = 8
 _GROUP_HINTS = frozenset({64, 128, 256, 512, 768, 1024})
 _DGRAD_OPTIMIZATIONS = frozenset(
     {
         "baseline",
         "rolling",
         "ds3_ep4_pattern",
+        "sm_specialized",
     }
 )
 
@@ -99,6 +101,12 @@ class MoeEpTuningConfig:
     traversal, and ``ds3_ep4_pattern`` is qualified only for the DS3 EP4
     workload; other workloads are declined when training is prepared.
 
+    Rubin training backward also offers ``sm_specialized``. It requires a
+    full receive pool and an external combine, selected by prepare_training.
+    ``dfc2_role_clusters`` selects the number of clusters dedicated to dFC2.
+    For N resident clusters the default is N // 2 and the range is
+    ceil(N / 3) through N - 1. This preset requires manual tuning.
+
     On Rubin, training backward also accepts ``token_back_mode="standalone_warps"``.
     ``input_dedup_mode`` selects how backward dispatch fetches inputs. ``None``
     uses the profile default: ``"rank"`` for DS3 and ``"off"`` otherwise.
@@ -123,6 +131,10 @@ class MoeEpTuningConfig:
     Blackwell SM100 training forward kernel has neither the interleaved
     schedule nor mixed-CGA launches: ``scheduling='phase_interleave'`` and
     ``mixed_cga=True`` are declined there when training is prepared.
+
+    ``shared_expert_token_back_warps`` selects 2, 4 or 8 token-back warps
+    per communication CTA in Rubin BF16 Shared Expert forward. ``None``
+    selects the default of 8 for this mode.
     """
 
     token_back_mode: TokenBackMode = "epi_warps"
@@ -133,13 +145,19 @@ class MoeEpTuningConfig:
         "baseline",
         "rolling",
         "ds3_ep4_pattern",
+        "sm_specialized",
     ] = "baseline"
     scheduling: Scheduling = "static"
     fc2_bulk_store: Literal["off", "auto"] | int = "off"
     mixed_cga: bool = False
     input_dedup_mode: InputDedupMode | None = None
+    dfc2_role_clusters: int | None = None
+    shared_expert_token_back_warps: Literal[2, 4, 8] | None = None
 
     def __post_init__(self) -> None:
+        warps = self.shared_expert_token_back_warps
+        if warps is not None and (type(warps) is not int or warps not in (2, 4, 8)):
+            raise ValueError("shared_expert_token_back_warps must be None, 2, 4, or 8")
         if not isinstance(self.token_back_mode, str) or self.token_back_mode not in _TOKEN_BACK_MODES:
             raise ValueError("token_back_mode must be one of " f"{tuple(sorted(_TOKEN_BACK_MODES))}, got " f"{self.token_back_mode!r}")
         if not isinstance(self.epi_flag_batch, tuple) or self.epi_flag_batch not in _EPI_FLAG_BATCHES:
@@ -168,6 +186,15 @@ class MoeEpTuningConfig:
             raise ValueError(f"mixed_cga must be a bool, got {self.mixed_cga!r}")
         if self.input_dedup_mode is not None and (not isinstance(self.input_dedup_mode, str) or self.input_dedup_mode not in ("off", "rank")):
             raise ValueError(f"input_dedup_mode must be None, 'off', or 'rank', got {self.input_dedup_mode!r}")
+        sm = self.dgrad_optimization == "sm_specialized"
+        k = self.dfc2_role_clusters
+        if k is not None and (not sm or isinstance(k, bool) or not isinstance(k, int) or k < 1):
+            raise ValueError("dfc2_role_clusters requires sm_specialized and a positive integer")
+        if sm:
+            if self.token_back_mode != "epi_warps":
+                raise ValueError("sm_specialized requires the default token_back_mode='epi_warps'")
+            if self.token_in_flag_batch != 1 or self.epi_flag_batch != (1, 1):
+                raise ValueError("sm_specialized requires token_in_flag_batch=1 and epi_flag_batch=(1, 1)")
         if self.dgrad_optimization != "ds3_ep4_pattern":
             return
         if self.input_dedup_mode == "off":

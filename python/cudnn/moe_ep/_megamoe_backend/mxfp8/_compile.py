@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -49,6 +49,7 @@ class PreparedMxfp8Kernel:
     pre_reduced_activation_sf_bytes_per_token: int
     local_workspace_zero_bytes: int
     shared_workspace_zero_bytes: int
+    shared_expert: Any = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,7 @@ def prepare_kernel(
     device: torch.device,
     *,
     architecture: tuple[int, int],
+    shared_expert_token_back_warps: int | None = None,
 ) -> PreparedMxfp8Kernel:
     """Instantiate the kernel and derive exact allocation requirements."""
 
@@ -226,9 +228,18 @@ def prepare_kernel(
     ):
         # The tuning check declines these before preparation; keep the kernel from silently dropping them.
         raise NotImplementedError(f"MoeEp MegaMoE forward schedule options {schedule_kwargs} are not supported on " f"{kernel_architecture.name}")
-    kernel = kernel_class.from_kwargs(**kernel_kwargs)
-    local_bytes, shared_bytes = kernel.get_workspace_sizes()
-    local_zero_bytes, shared_zero_bytes = kernel.require_zero_workspace_leading_bytes
+    shared_expert = None
+    if shared_expert_token_back_warps is not None:
+        from ..cutedsl_src.kernel_src.rubin.training.mega.fwd_glu.shared_expert_entry import RubinTrainingSharedExpertFwd
+
+        kernel_kwargs.pop("drop_on_overflow")  # The CTA-Sp entry always completes the transport protocol.
+        shared_expert = RubinTrainingSharedExpertFwd(**kernel_kwargs, comm_clusters=9, comm_warps=(4, shared_expert_token_back_warps), use_stg_fc1=True)
+        kernel = shared_expert.routed
+        (local_bytes, local_alignment, local_zero_bytes, *_), (shared_bytes, shared_alignment, shared_zero_bytes, *_) = shared_expert.workspace_layout
+    else:
+        kernel = kernel_class.from_kwargs(**kernel_kwargs)
+        local_bytes, shared_bytes = kernel.get_workspace_sizes()
+        local_zero_bytes, shared_zero_bytes = kernel.require_zero_workspace_leading_bytes
     for name, zero_bytes, total_bytes in (
         ("local", local_zero_bytes, local_bytes),
         ("shared", shared_zero_bytes, shared_bytes),
@@ -273,6 +284,18 @@ def prepare_kernel(
         col_quant_data_bytes=col_quant_data_rows * config.hidden,
         col_quant_sf_bytes=col_quant_sf_elements,
     )
+    if shared_expert is not None:
+        requirements = replace(
+            requirements,
+            local_regions=tuple(
+                replace(region, alignment=max(region.alignment, local_alignment)) if region.name == "kernel_local_workspace" else region
+                for region in requirements.local_regions
+            ),
+            symmetric_regions=tuple(
+                replace(region, alignment=max(region.alignment, shared_alignment)) if region.name == "kernel_shared_workspace" else region
+                for region in requirements.symmetric_regions
+            ),
+        )
     (
         pre_reduced_activation_offset,
         pre_reduced_activation_bytes_per_token,
@@ -309,6 +332,7 @@ def prepare_kernel(
         pre_reduced_activation_sf_bytes_per_token=(pre_reduced_activation_sf_bytes_per_token),
         local_workspace_zero_bytes=int(local_zero_bytes),
         shared_workspace_zero_bytes=int(shared_zero_bytes),
+        shared_expert=shared_expert,
     )
 
 

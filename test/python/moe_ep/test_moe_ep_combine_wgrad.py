@@ -215,7 +215,7 @@ def test_combine_wgrad_empty_group_and_noncontiguous_subgroup(torchrun_world):
     try:
         rank = dist.get_rank(group)
         assert dist.get_global_rank(group, 1) in (2, 3)
-        for all_empty in (False, True):
+        for all_empty, sm in ((False, False), (True, False), (False, True), (True, True)):
             for fmt in ("bf16", "mxfp8"):
                 _run_combine_wgrad_case(
                     device=world.device,
@@ -227,6 +227,7 @@ def test_combine_wgrad_empty_group_and_noncontiguous_subgroup(torchrun_world):
                     replays=2,
                     empty_source=True,
                     all_empty=all_empty,
+                    sm_dispatch=sm,
                 )
         # Finalize while each noncontiguous group is still valid.
         dist.barrier(group=group)
@@ -342,3 +343,110 @@ def test_combine_wgrad_problem_contract(monkeypatch):
     monkeypatch.setattr(fused, "build_wgrad_problem_desc", wrong_padding)
     with pytest.raises(ValueError, match="backward producer"):
         fused.prepare_combine_wgrad(producer)
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("combine_format", ["bf16", "mxfp8"])
+def test_combine_wgrad_sm_ep1(combine_format, record_property):
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) != (10, 7):
+        pytest.skip("Combine–WGrad requires a Rubin SM107 device")
+    for rank_dedup in (False, True):
+        _run_combine_wgrad_case(
+            device=device,
+            sm_dispatch=True,
+            ep_group=None,
+            rank=0,
+            world=1,
+            record_metrics=record_property,
+            combine_format=combine_format,
+            peer_stride=0,
+            replays=4,
+            cover_boundaries=True,
+            rank_dedup=rank_dedup,
+        )
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("combine_format", ["bf16", "mxfp8"])
+def test_combine_wgrad_sm_single_node(torchrun_world, combine_format, record_property):
+    world = torchrun_world
+    if world.world_size not in (2, 4) or world.local_world_size != world.world_size:
+        pytest.skip("requires EP2 or EP4 in one node")
+    assert torch.cuda.get_device_capability(world.device) == (10, 7)
+    from cudnn.moe_ep._megamoe_backend.mxfp8._compile_common import _prepare_environment
+
+    _, n = _prepare_environment(world.device, cluster_size=2, context="SM role boundaries")
+    cases = [(world.world_size == 4, None)]
+    if combine_format == "bf16":
+        cases.extend([(False, (n + 2) // 3), (True, n - 1)])
+    for dedup, k in cases:
+        _run_combine_wgrad_case(
+            device=world.device,
+            sm_dispatch=True,
+            ep_group=dist.group.WORLD,
+            rank=world.rank,
+            world=world.world_size,
+            record_metrics=record_property,
+            combine_format=combine_format,
+            peer_stride=1,
+            replays=4,
+            empty_source=True,
+            rank_dedup=dedup,
+            sm_clusters=k,
+        )
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+def test_combine_wgrad_sm_preflight(torchrun_world, monkeypatch):
+    from cudnn import MoeEp, MoeEpTuningConfig
+    from cudnn.moe_ep._megamoe_backend.mxfp8._standalone_combine import PreparedStandalone
+
+    world = torchrun_world
+    if world.world_size != 2:
+        pytest.skip("requires EP2")
+    tuning = MoeEpTuningConfig(dgrad_optimization="sm_specialized")
+    config = _training_config(
+        ep_size=2,
+        ep_rank=world.rank,
+        ep_global_ranks=(0, 1),
+        ep_group=dist.group.WORLD,
+        num_experts=4,
+        hidden_size=1024,
+        intermediate_size=512,
+        physical_recv_pool_rows=None,
+        drop_on_overflow=False,
+        training_backward_tuning=tuning,
+    ).public_config
+    with MoeEp(config) as op:
+        with pytest.raises(RuntimeError, match="enable_combine_wgrad must match"):
+            op.prepare_training(device=world.device, enable_combine_wgrad=world.rank == 0)
+        assert op._training_state is None
+
+    from cudnn.moe_ep._megamoe_backend.mxfp8._compile_common import _prepare_environment
+
+    _, n = _prepare_environment(world.device, cluster_size=2, context="SM preflight")
+    for other in (MoeEpTuningConfig(), replace(tuning, dfc2_role_clusters=n - 1)):
+        with MoeEp(replace(config, training_backward_tuning=other if world.rank else tuning)) as op:
+            with pytest.raises(RuntimeError, match="prepare_training config must match"):
+                op.prepare_training(device=world.device, enable_combine_wgrad=True)
+            assert op._training_state is None
+
+    original = PreparedStandalone.bind
+
+    def fail_one_rank(*args):
+        bound = original(*args)
+        if world.rank == 0:
+            raise RuntimeError("injected standalone binding failure")
+        return bound
+
+    with MoeEp(config) as op:
+        with monkeypatch.context() as patch:
+            patch.setattr(PreparedStandalone, "bind", fail_one_rank)
+            with pytest.raises(RuntimeError, match="injected standalone binding failure"):
+                op.prepare_training(device=world.device)
+        assert op._training_state is None
+        assert op.prepare_training(device=world.device)["grad_activation"]

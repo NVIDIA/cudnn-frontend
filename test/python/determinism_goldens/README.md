@@ -2343,6 +2343,25 @@ shared-memory-poisoned launches matched the independent reference bitwise.
 The unsafe control produced a mismatch in all 200 launches. SM103 and SM107
 remain unverified.
 
+### Rubin Shared Expert forward
+
+`moe_ep/test_moe_ep_shared_expert_abi.py` checks the opt-in CTA-Sp E4M3
+forward with BF16 combine, caller-provided blocked scales and separate
+routed and shared destinations. The L0 test compares twenty fixed-input
+CUDA Graph replays to eager bytes, then changes operands in place.
+On 2026-12-21 the single-host Rubin EP4 run (SM107, CUDA 13.2,
+public CuTe DSL 4.8.1) passed the private ABI test and all five public
+cases on each rank. H=1024 used default, 2, 4 and 8 token-back warps.
+H=1280 used 8 and 40 compact scale columns. Both used I=512 and T=129.
+Reproduce on four GPUs from `test/python` with
+`torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_expert_abi.py -k 'not ep32'`.
+On eight Rubin nodes with four GPUs each, all 32 ranks passed the public
+`test_shared_expert_bf16_public_forward[ep32]` case with default token-back
+tuning, H=1024, I=512 and a capacity of 129 tokens per rank. This includes
+20 fixed-input byte replays and cross-host routing. This test establishes
+neither a cross-version golden nor batch invariance. Shared backward and
+WGrad are unavailable.
+
 ### MoeEp staging and Blackwell EP1 backward (2026-12-16 UTC)
 
 The staging fixes on top of `093679382` were tested with cuDNN 9.29.0,

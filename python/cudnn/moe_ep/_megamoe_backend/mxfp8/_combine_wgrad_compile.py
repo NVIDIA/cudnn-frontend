@@ -15,6 +15,7 @@ from ..._config import ResolvedMoeEpConfig
 from ..._types import MoeFormat
 from .._workspace import WorkspaceViews
 from ._adapter import _typed_view
+from ._combine_common import bind_combine_views, producer_offsets
 from ._backward_compile import PreparedMxfp8BackwardKernel
 from ._compile_common import _prepare_environment
 from ._cutedsl import require_rubin_wgrad_cutedsl
@@ -31,8 +32,13 @@ def validate_combine_wgrad(config: ResolvedMoeEpConfig, architecture: tuple[int,
         raise NotImplementedError("Combine–WGrad requires a Rubin SM107 device")
     if public.data_path.operand_format is not MoeFormat.MXFP8:
         raise NotImplementedError("Combine–WGrad requires MXFP8 E4M3 operands")
-    if (tuning.dgrad_optimization, tuning._effective_input_dedup_mode) not in {("baseline", "off"), ("rolling", "rank")}:
-        raise NotImplementedError("Combine–WGrad requires baseline + off or rolling + rank backward tuning")
+    if (tuning.dgrad_optimization, tuning._effective_input_dedup_mode) not in {
+        ("baseline", "off"),
+        ("rolling", "rank"),
+        ("sm_specialized", "off"),
+        ("sm_specialized", "rank"),
+    }:
+        raise NotImplementedError("Combine–WGrad requires baseline + off or rolling + rank backward tuning, or sm_specialized")
     if tuning.token_back_mode != "epi_warps":
         raise ValueError("enable_combine_wgrad conflicts with an explicit token_back_mode override")
     if public.training_weight_storage_mode.value != "contiguous":
@@ -111,7 +117,6 @@ def prepare_combine_wgrad(producer: PreparedMxfp8BackwardKernel) -> PreparedComb
         dw1_problem=dw1,
         dw2_problem=dw2,
     )
-    kernel = producer.kernel
     if (
         (entry.experts, entry.hidden, entry.intermediate) != (config.num_experts, config.hidden, config.intermediate)
         or entry.pool_padding != config.token_padding_block
@@ -123,21 +128,7 @@ def prepare_combine_wgrad(producer: PreparedMxfp8BackwardKernel) -> PreparedComb
         raise ValueError("Combine–WGrad descriptors do not match the backward producer")
     entry.validate_launch_geometry(pool_token_capacity=producer.pool_token_capacity, max_tokens_per_rank=config.max_tokens_per_rank)
     resources = entry.get_resource_requirements()
-    if resources.row_bytes != kernel.combine_row_bytes:
-        raise RuntimeError("Combine–WGrad producer and consumer row formats differ")
-    workspace = kernel._mega_device_workspace
-    rows = workspace.offset(kernel.combine_row_pool_region)
-    metadata = kernel._shared_metadata_offset
-    counts = workspace.offset(kernel.grad_y2_sizes_region)
-    local, shared = kernel.get_workspace_sizes()
-    pool = producer.pool_token_capacity
-    for name, offset, length, capacity, alignment in (
-        ("rows", rows, pool * resources.row_bytes, local, 16),
-        ("metadata", metadata, pool * torch.int64.itemsize, shared, 8),
-        ("counts", counts, config.num_experts * torch.int32.itemsize, local, 4),
-    ):
-        if offset < 0 or offset % alignment or offset + length > capacity:
-            raise ValueError(f"Invalid Combine–WGrad producer region for {name}")
+    rows, metadata, counts = producer_offsets(producer, resources.row_bytes)
     return PreparedCombineWgrad(producer, entry, resources, rows, metadata, counts)
 
 
@@ -146,22 +137,12 @@ def bind_combine_wgrad(
     flat: WorkspaceViews,
     backward: WorkspaceViews,
 ) -> CombineWgradBuffers:
-    config = prepared.producer.config
     resources = prepared.resources
-    pool = prepared.producer.pool_token_capacity
-    experts = config.num_experts
-    rows = backward.local["kernel_local_workspace"].narrow(0, prepared.rows_offset, pool * resources.row_bytes)
-    metadata = backward.symmetric["kernel_shared_workspace"].narrow(0, prepared.metadata_offset, pool * torch.int64.itemsize)
-    counts = backward.local["kernel_local_workspace"].narrow(0, prepared.counts_offset, experts * torch.int32.itemsize)
+    experts = prepared.producer.config.num_experts
     mapper = flat.peer_mapping
     offsets = mapper.offsets + (0,) * (resources.mapper_offset_count - mapper.world_size)
     return CombineWgradBuffers(
-        rows=_typed_view(rows, torch.uint8, (pool, resources.row_bytes)),
-        metadata=_typed_view(metadata, torch.int64, (pool,)),
-        counts=_typed_view(counts, torch.int32, (experts,)),
-        landing=_typed_view(flat.symmetric["combine.landing"], torch.uint8, (config.max_tokens_per_rank, config.top_k, resources.row_bytes)),
-        counter=_typed_view(flat.symmetric["combine.counter"], torch.int64, (resources.counter_words,)),
-        aux=_typed_view(flat.local["combine.aux"], torch.int32, (resources.aux_words,)),
+        **bind_combine_views(prepared, flat, backward),
         workspace=flat.local["combine.workspace"],
         ends2=_typed_view(flat.local["combine.ends2"], torch.int32, (experts,)),
         mapper_args=(mapper.base_address, *offsets, mapper.rank),

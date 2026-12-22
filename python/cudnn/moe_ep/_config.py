@@ -191,6 +191,9 @@ class MoeEpConfig:
             if tuning._effective_input_dedup_mode != "off":
                 raise ValueError(f"{name}.input_dedup_mode must be 'off' or None")
         backward = self.training_backward_tuning
+        for name in ("inference_tuning", "training_backward_tuning"):
+            if getattr(self, name).shared_expert_token_back_warps is not None:
+                raise ValueError(f"{name}.shared_expert_token_back_warps is only supported in training_forward_tuning")
         if backward.token_back_mode not in ("epi_warps", "standalone_warps"):
             raise ValueError("training_backward_tuning requires token_back_mode='epi_warps' or 'standalone_warps'")
         for name, default in _FORWARD_KERNEL_TUNING_DEFAULTS:
@@ -262,11 +265,12 @@ def _resolve_receive_capacity(
     if physical_rows > _MAX_KERNEL_ROUTE_INDEX:
         raise ValueError(f"resolved physical receive pool exceeds the kernel Int32 route-index limit: P={physical_rows}")
 
-    if config.training_backward_tuning._effective_input_dedup_mode == "rank" and physical_rows < training_required:
+    backward = config.training_backward_tuning
+    sm = backward.dgrad_optimization == "sm_specialized"
+    if (sm or backward._effective_input_dedup_mode == "rank") and physical_rows < training_required:
+        mode = "sm_specialized dispatch" if sm else "rank input deduplication"
         raise ValueError(
-            "training backward rank input deduplication requires "
-            "physical_recv_pool_rows >= the padded full-topology "
-            f"capacity ({training_required}), got {physical_rows}"
+            f"training backward {mode} requires " "physical_recv_pool_rows >= the padded full-topology " f"capacity ({training_required}), got {physical_rows}"
         )
 
     # With coarser SF padding, bound SF rows by both raw routes and the

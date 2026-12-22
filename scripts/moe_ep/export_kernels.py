@@ -11,12 +11,13 @@ import sys
 import tempfile
 
 BASELINE = "f2403f61ed2ebaa7edb154408f4298d7a2ccb6e7"
-PATCHED_TREE = "87d5818f5e166899d738d7e4238484bdf7c48cf3"
+PATCHED_TREE = "ddcb927686086bcf479ff855d8cacbb289415e76"
 KERNELS = (
     "RubinTrainingFwdGluMegaMoE",
     "RubinTrainingBwdDgluMegaMoE",
     "RubinTrainingWgrad",
     "RubinTrainingCombineWgrad",
+    "RubinTrainingSharedExpertFwd",
     "BlackwellTrainingFwdGluMegaMoE",
     "BlackwellTrainingBwdDgluMegaMoE",
 )

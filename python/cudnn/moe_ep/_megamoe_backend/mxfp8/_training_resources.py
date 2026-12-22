@@ -112,19 +112,19 @@ def _add_phase_regions(
 
 def build_training_workspace_requirements(
     forward: PreparedMxfp8Kernel,
-    backward: PreparedMxfp8BackwardKernel,
+    backward: PreparedMxfp8BackwardKernel | None,
     wgrad: PreparedMxfp8Wgrad | None = None,
     *,
     combine: PreparedCombineWgrad | None = None,
+    standalone: Any = None,
 ) -> WorkspaceRequirements:
     """Build one deterministic root layout for private instance resources."""
 
     forward_config = forward.config
-    backward_config = backward.config
-    for name, config in (
-        ("forward", forward_config),
-        ("backward", backward_config),
-    ):
+    phases = [("forward", forward_config)]
+    if backward is not None:
+        phases.append(("backward", backward.config))
+    for name, config in phases:
         if not config.generate_c:
             raise ValueError(f"training {name} preparation requires generate_c=True")
         if config.token_padding_block != 128 or config.sf_padding_block != 128:
@@ -133,13 +133,8 @@ def build_training_workspace_requirements(
             raise ValueError(f"training {name} kernel requires drop_on_overflow=True")
     if not forward_config.enable_col_quant:
         raise ValueError("training forward preparation requires column quantization")
-    if not (backward_config.dfc2_recompute and backward_config.dfc2_col_output and backward_config.enable_grad_y2_col_quant):
-        raise ValueError("training backward preparation requires operands specialization")
-    if forward.pool_token_capacity != backward.pool_token_capacity:
-        raise ValueError("forward/backward pool capacities must match, got " f"{forward.pool_token_capacity} and " f"{backward.pool_token_capacity}")
-
     forward_requirements = forward.workspace_requirements
-    backward_requirements = backward.workspace_requirements
+    backward_requirements = None if backward is None else backward.workspace_requirements
     symmetric_regions: list[BufferRegion] = []
     local_regions: list[BufferRegion] = []
 
@@ -166,29 +161,28 @@ def build_training_workspace_requirements(
         space="local",
         excluded_names=_FORWARD_PRIVATE_LOCAL,
     )
-    _add_phase_regions(
-        symmetric_regions,
-        backward_requirements,
-        phase="backward",
-        space="symmetric",
-        excluded_names=_BACKWARD_PRIVATE_SYMMETRIC,
-    )
-    _add_phase_regions(
-        local_regions,
-        backward_requirements,
-        phase="backward",
-        space="local",
-        excluded_names=_BACKWARD_PRIVATE_LOCAL,
-    )
-
     forward_symmetric = _region_map(forward_requirements, "symmetric")
     forward_local = _region_map(forward_requirements, "local")
-    backward_symmetric = _region_map(backward_requirements, "symmetric")
-    backward_local = _region_map(backward_requirements, "local")
-    fc1_c_shape = tuple(int(extent) for extent in forward.kernel.get_aux_output_shapes()["fc1_c"])
-    backward_fc1_preact_shape = tuple(int(extent) for extent in backward.kernel.get_fc1_preact_shape())
-    if fc1_c_shape != backward_fc1_preact_shape:
-        raise ValueError("forward fc1_c and backward fc1_preact shapes differ: " f"{fc1_c_shape} != {backward_fc1_preact_shape}")
+    backward_symmetric = {}
+    backward_local = {}
+    if backward is not None:
+        backward_config = backward.config
+        if not (backward_config.dfc2_recompute and backward_config.dfc2_col_output and backward_config.enable_grad_y2_col_quant):
+            raise ValueError("training backward preparation requires operands specialization")
+        if forward.pool_token_capacity != backward.pool_token_capacity:
+            raise ValueError(f"forward/backward pool capacities must match, got {forward.pool_token_capacity} and {backward.pool_token_capacity}")
+        fc1_c_shape = tuple(int(extent) for extent in forward.kernel.get_aux_output_shapes()["fc1_c"])
+        backward_fc1_preact_shape = tuple(int(extent) for extent in backward.kernel.get_fc1_preact_shape())
+        if fc1_c_shape != backward_fc1_preact_shape:
+            raise ValueError(f"forward fc1_c and backward fc1_preact shapes differ: {fc1_c_shape} != {backward_fc1_preact_shape}")
+        assert backward_requirements is not None
+        for regions, space, excluded in (
+            (symmetric_regions, "symmetric", _BACKWARD_PRIVATE_SYMMETRIC),
+            (local_regions, "local", _BACKWARD_PRIVATE_LOCAL),
+        ):
+            _add_phase_regions(regions, backward_requirements, phase="backward", space=space, excluded_names=excluded)
+        backward_symmetric = _region_map(backward_requirements, "symmetric")
+        backward_local = _region_map(backward_requirements, "local")
     for name in sorted(_FORWARD_PRIVATE_SYMMETRIC):
         if name in _ROUTING_SYMMETRIC:
             continue
@@ -198,9 +192,7 @@ def build_training_workspace_requirements(
                 forward_symmetric[name],
             )
         )
-    for name in sorted(_BACKWARD_PRIVATE_SYMMETRIC):
-        if name in _ROUTING_SYMMETRIC:
-            continue
+    for name in sorted(_BACKWARD_PRIVATE_SYMMETRIC - _ROUTING_SYMMETRIC if backward is not None else ()):
         symmetric_regions.append(
             _clone_region(
                 _resource_name("backward", "symmetric", name),
@@ -218,9 +210,7 @@ def build_training_workspace_requirements(
                     region,
                 )
             )
-    for name in sorted(_BACKWARD_PRIVATE_LOCAL):
-        if name in _ROUTING_LOCAL:
-            continue
+    for name in sorted(_BACKWARD_PRIVATE_LOCAL - _ROUTING_LOCAL if backward is not None else ()):
         local_regions.append(
             _clone_region(
                 _resource_name("backward", "local", name),
@@ -246,6 +236,7 @@ def build_training_workspace_requirements(
         )
     )
     if wgrad is not None:
+        assert backward is not None
         if wgrad.pool_rows != backward.pool_token_capacity:
             raise ValueError("WGrad pool rows must match the backward pool capacity, got " f"{wgrad.pool_rows} and {backward.pool_token_capacity}")
         local_regions.append(
@@ -255,18 +246,21 @@ def build_training_workspace_requirements(
                 alignment=128,
             )
         )
-    if combine is not None:
-        resources = combine.resources
+    consumer = combine or standalone
+    if consumer is not None:
+        assert backward is not None
+        resources = consumer.resources
         experts = backward_config.num_experts
         symmetric_regions.extend(
             (
-                BufferRegion("combine.landing", combine.landing_bytes, 128),
+                BufferRegion("combine.landing", consumer.landing_bytes, 128),
                 BufferRegion("combine.counter", resources.counter_words * torch.int64.itemsize, 128),
             )
         )
+        local_regions.append(BufferRegion("combine.aux", resources.aux_words * torch.int32.itemsize, 128))
+    if combine is not None:
         local_regions.extend(
             (
-                BufferRegion("combine.aux", resources.aux_words * torch.int32.itemsize, 128),
                 BufferRegion("combine.workspace", resources.workspace_bytes, 128),
                 BufferRegion("combine.ends2", experts * torch.int32.itemsize, 16),
             )
@@ -390,7 +384,7 @@ def _prepared_kernel_abi(prepared) -> dict[str, object]:
 def _build_training_abi_facts(
     config: ResolvedMoeEpConfig,
     forward: PreparedMxfp8Kernel,
-    backward: PreparedMxfp8BackwardKernel,
+    backward: PreparedMxfp8BackwardKernel | None,
     requirements: WorkspaceRequirements,
     *,
     source_tree_digest: str | None = None,
@@ -438,7 +432,7 @@ def _build_training_abi_facts(
         },
         "native_weight_layouts": [layout.value for layout in MoeEpNativeWeightLayout],
         "forward_kernel": _prepared_kernel_abi(forward),
-        "backward_kernel": _prepared_kernel_abi(backward),
+        "backward_kernel": None if backward is None else _prepared_kernel_abi(backward),
         "wgrad_kernel": None if wgrad is None else wgrad.abi(),
     }
 
@@ -479,10 +473,10 @@ class Mxfp8TrainingScratch:
     routing_topk_idx: torch.Tensor
     routing_topk_weights: torch.Tensor
     forward_output: torch.Tensor
-    backward_output: torch.Tensor
-    dprob: torch.Tensor
+    backward_output: torch.Tensor | None
+    dprob: torch.Tensor | None
     forward_overflow: torch.Tensor
-    backward_overflow: torch.Tensor
+    backward_overflow: torch.Tensor | None
 
 
 @dataclass(frozen=True)
@@ -491,7 +485,7 @@ class Mxfp8TrainingExecutionViews:
 
     scratch: Mxfp8TrainingScratch
     forward: PreparedResources
-    backward: PreparedResources
+    backward: PreparedResources | None
     forward_expert_size_snapshot: torch.Tensor
     wgrad_workspace: torch.Tensor | None = None
 
@@ -504,7 +498,7 @@ class _Mxfp8TrainingState:
         config: ResolvedMoeEpConfig,
         device: torch.device,
         forward: PreparedMxfp8Kernel,
-        backward: PreparedMxfp8BackwardKernel,
+        backward: PreparedMxfp8BackwardKernel | None,
         *,
         runtime_manager: Optional[RuntimeManager] = None,
         symmetric_provider: Optional[SymmetricMemoryProvider] = None,
@@ -513,18 +507,32 @@ class _Mxfp8TrainingState:
         wgrad_unavailable_reason: str | None = None,
         combine: PreparedCombineWgrad | None = None,
         combine_callable: Any = None,
+        standalone: Any = None,
     ) -> None:
         self.resolved_config = config
         self.device = torch.device(device)
         self.forward_prepared = forward
         self.backward_prepared = backward
+        self.shared_enabled = forward.shared_expert is not None
+        self.shared_compiled = None
         self.wgrad_prepared = wgrad
+        if combine is not None and standalone is not None:
+            raise ValueError("a backward producer cannot have two combine consumers")
+        if (
+            backward is not None
+            and config.public_config.training_backward_tuning.dgrad_optimization == "sm_specialized"
+            and combine is None
+            and standalone is None
+        ):
+            raise ValueError("sm_specialized backward requires a prepared combine consumer")
+        self.standalone_prepared = standalone
+        self.standalone_buffers = None
         self.combine_prepared = combine
         self.combine_callable = combine_callable
         self.combine_buffers = None
         self._public_requirements = None
         self.wgrad_unavailable_reason = None if wgrad is not None else (wgrad_unavailable_reason or "MoeEp training WGrad was not prepared")
-        if forward.config.weight_storage_mode != backward.config.weight_storage_mode:
+        if backward is not None and forward.config.weight_storage_mode != backward.config.weight_storage_mode:
             raise ValueError(
                 "forward/backward native weight storage modes must match, got "
                 f"{forward.config.weight_storage_mode!r} and "
@@ -536,16 +544,21 @@ class _Mxfp8TrainingState:
             model.hidden_size,
             model.top_k,
         )
-        self.beta = torch.ones(
-            (config.topology.experts_per_rank,),
-            dtype=torch.float32,
-            device=self.device,
+        self.beta = (
+            None
+            if backward is None
+            else torch.ones(
+                (config.topology.experts_per_rank,),
+                dtype=torch.float32,
+                device=self.device,
+            )
         )
         self.requirements = build_training_workspace_requirements(
             forward,
             backward,
             wgrad,
             combine=combine,
+            standalone=standalone,
         )
         self._runtime_manager = runtime_manager or get_runtime_manager()
         self._symmetric_provider = symmetric_provider
@@ -578,10 +591,11 @@ class _Mxfp8TrainingState:
                 runtime_ref_count=self._runtime_manager.ref_count,
             )
             self._runtime = runtime
-            combined = self.combine_prepared
+            combined = self.combine_prepared or self.standalone_prepared
+            coordinated = combined is not None or self.shared_enabled
 
             def preflight(stage):
-                return training_preflight(self.resolved_config, device=self.device, stage=stage) if combined is not None else nullcontext()
+                return training_preflight(self.resolved_config, device=self.device, stage=stage) if coordinated else nullcontext()
 
             try:
                 layout_watchdog = _RuntimeWatchdog("training-state.symmetric-layout-harmonize")
@@ -592,7 +606,7 @@ class _Mxfp8TrainingState:
                         self.requirements,
                         runtime,
                         self.device,
-                        preflight=preflight if combined is not None else None,
+                        preflight=preflight if coordinated else None,
                     )
                 finally:
                     layout_watchdog.close()
@@ -611,12 +625,20 @@ class _Mxfp8TrainingState:
                                 wgrad=self.wgrad_prepared,
                             )
                             if combined is not None:
-                                abi_facts["combine_wgrad"] = combined.abi()
+                                mode = "standalone" if self.standalone_prepared is not None else "combine_wgrad"
+                                abi_facts[mode] = combined.abi()
+                            if self.shared_enabled:
+                                entry = self.forward_prepared.shared_expert
+                                abi_facts["shared_expert"] = {
+                                    "name": entry.name(),
+                                    "outputs": entry.get_aux_output_shapes(),
+                                    "workspace": repr(entry.workspace_layout),
+                                }
                         abi_fingerprint = _verify_training_abi_across_ranks(
                             abi_facts,
                             runtime,
                             self.device,
-                            preflight=preflight if combined is not None else None,
+                            preflight=preflight if coordinated else None,
                         )
                     finally:
                         abi_watchdog.close()
@@ -641,14 +663,19 @@ class _Mxfp8TrainingState:
                 allocation_watchdog = _RuntimeWatchdog("training-state.workspace-allocate")
                 allocation_watchdog.start()
                 try:
-                    if combined is None:
-                        workspace.ensure_allocated()
-                    else:
+                    if coordinated:
                         workspace.allocate_collectively(preflight)
-                        with preflight("Combine–WGrad workspace bindings"):
+                    else:
+                        workspace.ensure_allocated()
+                    if combined is not None:
+                        with preflight("standalone combine bindings" if self.standalone_prepared is not None else "Combine–WGrad workspace bindings"):
+                            assert self.backward_prepared is not None
                             flat = workspace.views(0)
                             backward = self._phase_workspace(flat, self.backward_prepared.workspace_requirements, phase="backward")
-                            self.combine_buffers = bind_combine_wgrad(combined, flat, backward)
+                            if self.standalone_prepared is not None:
+                                self.standalone_buffers = combined.bind(flat, backward)
+                            else:
+                                self.combine_buffers = bind_combine_wgrad(combined, flat, backward)
                 finally:
                     allocation_watchdog.close()
                 _runtime_debug("training-state.workspace-allocate.end")
@@ -674,6 +701,7 @@ class _Mxfp8TrainingState:
                         barrier_watchdog.close()
                     _runtime_debug("training-state.rank-barrier.end")
             except Exception:
+                self.standalone_buffers = None
                 self.combine_buffers = None
                 if self._workspace is not None:
                     self._workspace.close()
@@ -722,11 +750,17 @@ class _Mxfp8TrainingState:
     ) -> Mxfp8TrainingScratch:
         public = self.resolved_config.public_config
         capacity = int(public.parallel.max_tokens_per_rank)
-        bwd_shapes = {name: tuple(int(extent) for extent in shape) for name, shape in self.backward_prepared.kernel.get_aux_output_shapes().items()}
 
         def local_bytes(name: str) -> torch.Tensor:
             return flat.local[_resource_name("routing", "local", name)]
 
+        def backward_buffer(space: str, name: str, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor | None:
+            if self.backward_prepared is None:
+                return None
+            regions = flat.symmetric if space == "symmetric" else flat.local
+            return _typed_view(regions[_resource_name("backward", space, name)], dtype, shape)
+
+        dprob_shape = () if self.backward_prepared is None else self.backward_prepared.kernel.get_aux_output_shapes()["dprob"]
         return Mxfp8TrainingScratch(
             routing_topk_idx=_typed_view(
                 local_bytes("routing_topk_idx"),
@@ -755,28 +789,8 @@ class _Mxfp8TrainingState:
                 torch.bfloat16,
                 (capacity, public.model.hidden_size),
             ),
-            backward_output=_typed_view(
-                flat.symmetric[
-                    _resource_name(
-                        "backward",
-                        "symmetric",
-                        "output_data",
-                    )
-                ],
-                torch.bfloat16,
-                (capacity, public.model.hidden_size),
-            ),
-            dprob=_typed_view(
-                flat.symmetric[
-                    _resource_name(
-                        "backward",
-                        "symmetric",
-                        "backward_dprob",
-                    )
-                ],
-                torch.float32,
-                bwd_shapes["dprob"],
-            ),
+            backward_output=backward_buffer("symmetric", "output_data", torch.bfloat16, (capacity, public.model.hidden_size)),
+            dprob=backward_buffer("symmetric", "backward_dprob", torch.float32, tuple(map(int, dprob_shape))),
             forward_overflow=_typed_view(
                 flat.local[
                     _resource_name(
@@ -788,17 +802,7 @@ class _Mxfp8TrainingState:
                 torch.int32,
                 (1,),
             ),
-            backward_overflow=_typed_view(
-                flat.local[
-                    _resource_name(
-                        "backward",
-                        "local",
-                        "overflow_flag",
-                    )
-                ],
-                torch.int32,
-                (1,),
-            ),
+            backward_overflow=backward_buffer("local", "overflow_flag", torch.int32, (1,)),
         )
 
     def public_symmetric_buffers(
@@ -828,6 +832,8 @@ class _Mxfp8TrainingState:
             )
 
         forward_data, forward_scale = activation_views(execution.forward.workspace)
+        if execution.backward is None:
+            return MappingProxyType({"forward_input": forward_data, "forward_input_scale": forward_scale, "output": execution.scratch.forward_output})
         backward_data, backward_scale = activation_views(execution.backward.workspace)
         return MappingProxyType(
             {
@@ -856,15 +862,10 @@ class _Mxfp8TrainingState:
         capacity = int(public.parallel.max_tokens_per_rank)
         pool_rows = int(self.forward_prepared.pool_token_capacity)
         forward_shapes = {name: tuple(int(extent) for extent in shape) for name, shape in self.forward_prepared.kernel.get_aux_output_shapes().items()}
-        backward_shapes = {name: tuple(int(extent) for extent in shape) for name, shape in self.backward_prepared.kernel.get_aux_output_shapes().items()}
         fc1_sfa_rows = round_up(model.hidden_size, 128)
         fc1_sfa_elements = math.prod(forward_shapes["col_quant_sf"])
         if fc1_sfa_elements % fc1_sfa_rows:
             raise ValueError("forward fc1_sfa producer size is not atom aligned")
-        fc2_sfb_rows = round_up(model.hidden_size, 128)
-        fc2_sfb_elements = math.prod(backward_shapes["grad_y2_sf"])
-        if fc2_sfb_elements % fc2_sfb_rows:
-            raise ValueError("backward fc2_sfb producer size is not atom aligned")
         requirements = {
             "output": (
                 (capacity, model.hidden_size),
@@ -902,6 +903,34 @@ class _Mxfp8TrainingState:
                 torch.int32,
                 16,
             ),
+        }
+        if self.shared_enabled:
+            shared_shapes = self.forward_prepared.shared_expert.get_aux_output_shapes()
+            preact = shared_shapes["shared_fc1_c"]
+            payload = shared_shapes["shared_col_quant_data"]
+            requirements.update(
+                # The shared FC2 epilogue writes 16 BF16 values per 256-bit store.
+                shared_output=(*requirements["output"][:3], 32),
+                shared_fc1_preact=(preact, (preact[1], 1), torch.bfloat16, 128),
+                shared_fc1_a=(payload, (1, payload[0]), public.data_path.operand_format._mxfp8_dtype, 128),
+                shared_fc1_sfa=(shared_shapes["shared_col_quant_sf"], (1,), _SCALE_DTYPE, 128),
+            )
+        if self.backward_prepared is not None:
+            requirements.update(self._backward_requirements(pool_rows))
+        self._public_requirements = MappingProxyType(requirements)
+        return self._public_requirements
+
+    def _backward_requirements(self, pool_rows: int) -> dict:
+        assert self.backward_prepared is not None
+        public = self.resolved_config.public_config
+        model = public.model
+        capacity = int(public.parallel.max_tokens_per_rank)
+        backward_shapes = {name: tuple(int(extent) for extent in shape) for name, shape in self.backward_prepared.kernel.get_aux_output_shapes().items()}
+        fc2_sfb_rows = round_up(model.hidden_size, 128)
+        fc2_sfb_elements = math.prod(backward_shapes["grad_y2_sf"])
+        if fc2_sfb_elements % fc2_sfb_rows:
+            raise ValueError("backward fc2_sfb producer size is not atom aligned")
+        return {
             "grad_activation": (
                 (capacity, model.hidden_size),
                 (model.hidden_size, 1),
@@ -951,8 +980,6 @@ class _Mxfp8TrainingState:
                 128,
             ),
         }
-        self._public_requirements = MappingProxyType(requirements)
-        return self._public_requirements
 
     def views(
         self,
@@ -969,11 +996,6 @@ class _Mxfp8TrainingState:
                 self.forward_prepared.workspace_requirements,
                 phase="forward",
             )
-            backward_workspace = self._phase_workspace(
-                flat,
-                self.backward_prepared.workspace_requirements,
-                phase="backward",
-            )
             snapshot_bytes = forward_workspace.local["kernel_local_workspace"].narrow(
                 0,
                 col_quant_sizes_offset,
@@ -988,16 +1010,19 @@ class _Mxfp8TrainingState:
             wgrad_workspace = None
             if self.wgrad_prepared is not None:
                 wgrad_workspace = flat.local[_resource_name("wgrad", "local", "kernel_local_workspace")]
+            backward = None
+            if self.backward_prepared is not None:
+                backward = PreparedResources(
+                    runtime=self._runtime,
+                    workspace=self._phase_workspace(flat, self.backward_prepared.workspace_requirements, phase="backward"),
+                )
             return Mxfp8TrainingExecutionViews(
                 scratch=self._scratch_views(flat),
                 forward=PreparedResources(
                     runtime=self._runtime,
                     workspace=forward_workspace,
                 ),
-                backward=PreparedResources(
-                    runtime=self._runtime,
-                    workspace=backward_workspace,
-                ),
+                backward=backward,
                 forward_expert_size_snapshot=snapshot,
                 wgrad_workspace=wgrad_workspace,
             )
@@ -1006,6 +1031,7 @@ class _Mxfp8TrainingState:
         with self._lock:
             if self._closed:
                 return
+            self.standalone_buffers = None
             self.combine_buffers = None
             if self._workspace is not None:
                 self._workspace.close()

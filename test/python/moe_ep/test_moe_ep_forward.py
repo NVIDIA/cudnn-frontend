@@ -690,6 +690,16 @@ def test_forward_kernel_tuning_public_contract_and_phase_scope():
     for fc2_bulk_store in ("off", "auto", 1, 2, 4, 8):
         assert MoeEpTuningConfig(fc2_bulk_store=fc2_bulk_store).fc2_bulk_store == fc2_bulk_store
     assert MoeEpTuningConfig(mixed_cga=True).mixed_cga is True
+    assert baseline.shared_expert_token_back_warps is None
+    for warps in (2, 4, 8):
+        tuning = MoeEpTuningConfig(shared_expert_token_back_warps=warps)
+        assert _moe_ep_config(**_forward_config(), training_forward_tuning=tuning).training_forward_tuning is tuning
+        for phase in ("inference_tuning", "training_backward_tuning"):
+            with pytest.raises(ValueError, match=rf"{phase}\.shared_expert_token_back_warps"):
+                _moe_ep_config(**_forward_config(), **{phase: tuning})
+    for invalid in (True, False, 0, 3, 16, "8", 8.0):
+        with pytest.raises(ValueError, match="shared_expert_token_back_warps"):
+            MoeEpTuningConfig(shared_expert_token_back_warps=invalid)
 
     with pytest.raises(ValueError, match="scheduling must be one of"):
         MoeEpTuningConfig(scheduling="cluster_launch_control")
@@ -2290,3 +2300,31 @@ def test_nvshmem_uid_broadcast_uses_subgroup_root_global_rank(
     assert broadcast_args["tensor"].device.type == "cpu"
     assert init_args["rank"] == 0
     assert init_args["nranks"] == 2
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_shared_forward_contract(monkeypatch):
+    from cudnn import MoeEp, MoeEpTrainingForwardOutputs, MoeEpTuningConfig
+    from cudnn.moe_ep._megamoe_backend.mxfp8 import _shared_forward
+    from cudnn.moe_ep._validation import shared_activation_scale_spec
+    from moe_ep.moe_ep_test_support import _training_config
+
+    prepare = inspect.signature(MoeEp.prepare_training).parameters
+    assert prepare["enable_shared_expert"].default is False
+    call = inspect.signature(MoeEp.training_forward).parameters
+    for name in ("shared_weights", "shared_activation_scale"):
+        assert call[name].kind == inspect.Parameter.KEYWORD_ONLY
+        assert call[name].default is None
+    out = MoeEpTrainingForwardOutputs(fc1_preact=torch.empty(0))
+    assert all(getattr(out, name) is None for name in ("shared_output", "shared_fc1_preact", "shared_fc1_a", "shared_fc1_sfa"))
+    config = _training_config(ep_size=4, num_experts=8, hidden_size=1280, max_tokens_per_rank=129, physical_recv_pool_rows=640, combine_format="bf16")
+    assert shared_activation_scale_spec(config) == ((256, 40), (40, 1), torch.float8_e8m0fnu, 16)
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 0))
+    with pytest.raises(NotImplementedError, match="SM107"):
+        _shared_forward.prepare_shared_forward(config, device)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 7))
+    public = replace(config.public_config, training_forward_tuning=MoeEpTuningConfig(scheduling="atomic"))
+    with pytest.raises(ValueError, match="shared_expert_token_back_warps"):
+        _shared_forward.prepare_shared_forward(replace(config, public_config=public), device)

@@ -318,13 +318,15 @@ _MIXED_CGA_PHASE_INTERLEAVE = {"mixed_cga": True, "scheduling": "phase_interleav
 
 
 @pytest.mark.parametrize(
-    "combine_format",
+    "combine_format,sm_dispatch",
     [
-        pytest.param("bf16", id="combine-wgrad-ep8-world8-rolling-rank-bf16"),
-        pytest.param("mxfp8", id="combine-wgrad-ep8-world8-rolling-rank-mxfp8"),
+        pytest.param("bf16", True, id="combine-wgrad-ep8-world8-sm-rank-bf16"),
+        pytest.param("mxfp8", True, id="combine-wgrad-ep8-world8-sm-rank-mxfp8"),
+        pytest.param("bf16", False, id="combine-wgrad-ep8-world8-rolling-rank-bf16"),
+        pytest.param("mxfp8", False, id="combine-wgrad-ep8-world8-rolling-rank-mxfp8"),
     ],
 )
-def test_combine_wgrad_multinode(torchrun_world, combine_format):
+def test_combine_wgrad_multinode(torchrun_world, combine_format, sm_dispatch, record_property):
     world = torchrun_world
     if world.world_size != 8 or world.local_world_size != 4:
         pytest.skip("Combine–WGrad EP8 requires two nodes with four ranks each")
@@ -338,8 +340,10 @@ def test_combine_wgrad_multinode(torchrun_world, combine_format):
         ep_group=dist.group.WORLD,
         rank=world.rank,
         world=8,
+        record_metrics=record_property,
         combine_format=combine_format,
         peer_stride=4,
+        sm_dispatch=sm_dispatch,
         replays=20,
     )
 
