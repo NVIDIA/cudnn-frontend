@@ -3441,10 +3441,11 @@ def test_the_linear_attention_step_of_the_reference_computes_the_silu_of_its_con
     """The four bf16 roundings of the reference's linear-attention step.  Three -- the gate logits, the rows in front of
     the gated norm, the gated norm -- go from the accumulation precision to bf16 in one rounding
     (``torch_ref.round_bf16``).  The SiLU of the conv is not evaluated in that precision: the sum is rounded to fp32,
-    the SiLU is computed there in the kernel's order of operations, and that fp32 value is rounded to bf16 once.  On
-    made-up rows wide enough to hold values near a midpoint the conv has the bytes of that chain, written out one fp32
-    operation a line, where the two roundings of the exact value -- to fp32, then to bf16 -- have others, and so has
-    its single rounding in integer arithmetic.  A step hands the one function the conv's SiLU as an fp32 value and its
+    the SiLU is computed there -- ``1 + exp(-x)``, the reciprocal, the product with the sum -- and that fp32 value is
+    rounded to bf16 once.  On made-up rows wide enough to hold values near a midpoint the conv has the fp32 values of
+    that chain, written out one fp32 operation a line, bit for bit in front of its rounding, and their bf16 values
+    behind it, where the two roundings of the exact value -- to fp32, then to bf16 -- have others, and so has its
+    single rounding in integer arithmetic.  A step hands the one function the conv's SiLU as an fp32 value and its
     other three values in the accumulation precision, and its codes and state are those of the integer rounding at
     those three."""
     import torch.nn.functional as F
@@ -3515,13 +3516,14 @@ def test_the_linear_attention_step_of_the_reference_computes_the_silu_of_its_con
 def test_the_twin_of_a_prompt_pass_on_its_entries_computes_the_silu_of_its_conv_in_fp32_and_rounds_its_gated_norm_once(monkeypatch):
     """The twin of a prompt pass on its entries forms two of the step's values for a whole pass: the SiLU of the conv
     (``torch_ref.gdn_conv_rows``) and the gated norm in front of its quantisation (``GdnPromptEntries.normed_of``).  Each
-    is formed as the step's own function forms it: the SiLU of the conv in fp32 in the kernel's order of operations on
-    the sum rounded to fp32, with one rounding to bf16; the gated norm from the accumulation precision to bf16 in one
-    rounding (``torch_ref.round_bf16``).  On made-up rows wide enough to hold values near a midpoint the conv has the
-    bytes of that fp32 chain, written out one operation a line, where two roundings of the exact value -- to fp32, then
-    to bf16 -- and its one rounding in integer arithmetic have others, and the gated norm the bytes of the rounding in
-    integer arithmetic where two roundings have others; the conv of a pass with every product rounded is the step's
-    conv token by token, and the gated norm of handed rows is the value the step's gated norm codes."""
+    is formed as the step's own function forms it: the SiLU of the conv in fp32 on the sum rounded to fp32
+    (``1 + exp(-x)``, the reciprocal, the product with the sum), with one rounding to bf16; the gated norm from the
+    accumulation precision to bf16 in one rounding (``torch_ref.round_bf16``).  On made-up rows wide enough to hold
+    values near a midpoint the conv has the bytes of that fp32 chain, written out one operation a line, where two
+    roundings of the exact value -- to fp32, then to bf16 -- and its one rounding in integer arithmetic have others,
+    and the gated norm the bytes of the rounding in integer arithmetic where two roundings have others; the conv of a
+    pass with every product rounded is the step's conv token by token, and the gated norm of handed rows is the value
+    the step's gated norm codes."""
     from types import SimpleNamespace
 
     import torch.nn.functional as F
@@ -3638,7 +3640,7 @@ def test_the_silu_of_the_conv_takes_the_even_neighbour_where_the_sum_of_the_conv
     """The tie the reference models at the SiLU of the conv, constructed.  A channel's four rounded products sum to
     ``lower + 1/16``, the midpoint of the neighbouring bf16 values ``lower = k / 8`` and ``upper = (k + 1) / 8`` between
     20 and 30.125.  The SiLU of that sum lies less than half an fp32 unit under it, and at a sum this large the fp32
-    chain the reference computes returns the sum itself (``1 + 2 ** t`` is 1 in fp32): its fp32 value is the midpoint.
+    chain the reference computes returns the sum itself (``1 + exp(-x)`` is 1 in fp32): its fp32 value is the midpoint.
     The reference rounds that fp32 value to bf16: it returns the neighbour whose pattern is even -- the upper one where
     ``k`` is odd -- where one rounding of the exact value returns the lower one.  Held at every entry of the two
     functions that return this value, in both accumulation precisions: the conv of a token with its last rounding

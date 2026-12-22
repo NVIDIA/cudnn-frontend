@@ -3331,7 +3331,7 @@ it, `d = 1 + e`, the reciprocal of `d`, its product with `x`, and one rounding o
 multiplication by the reciprocal is the rule, not the division: the two differ in the last bit of the fp32 value, and
 in the bf16 value where that bit decides. This is arithmetic near the kernel's, not the kernel's instructions: on the
 data it was compared on it still returns another bf16 value than the kernel at about one element in 100,000, where a
-rounding of the exact value does at three to four times as many, and the band is what holds those. Every operation of
+rounding of the exact value does at three to four times as many; those are left to the band. Every operation of
 it is the same on every device -- the exponential is evaluated in fp64 and rounded to fp32, the other three are IEEE
 operations -- so a reference on a CPU and one on a GPU return the same values, and nothing of it is compiled at its
 first use. From a sum of about 16.64 on, `1 + e` is 1 in fp32 and the value is the sum itself: a sum of four bf16
