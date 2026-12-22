@@ -300,7 +300,9 @@ arbitrary user callbacks.
 | MXFP8 GLU kernel on SM107 (`BlockScaledMoEGroupedGemmGluKernel`, Rubin) with `d_col` and `sfd_col_tensor` None | fprop | MXFP8 E4M3/E8M0 D_row and SFD_row; BF16 C; FP32 amax | Unsupported for this kernel | Unsupported for this kernel | As the full launch: byte equality of C, D_row and SFD_row with it, and of C, D_row, SFD_row and amax between an N cluster of 2 over one N tile and an N cluster of 1 over three launches (tested configurations); batch invariance unverified |
 | `grouped_gemm_glu_hadamard_wrapper_sm100`, `srelu` with `tanh_clamp_scale` and `rht_sign_mask` | fprop | FP4 inputs with E8M0 block scales; BF16 C/D; FP32 Amax and PostRhtAmax | Unsupported | Replay only (tested configurations) | Unverified |
 | `grouped_gemm_glu_hadamard_wrapper_sm100`, packed TMEM post-RHT amax | fprop | FP4 inputs; BF16 or FP16 C/D; FP32 Amax and PostRhtAmax | Unsupported | Unverified | Unverified |
-| `cutemok_forward` / `cutemok_backward` | fprop, bprop | BF16; MXFP8 routed weights | Unsupported | Unverified (MXFP8 replay checked on SM100, BF16 and MXFP8 replay checked on SM103 at EP1 and EP4. Batch invariance unverified) | Unsupported |
+| `cutemok_forward` / `cutemok_backward` with saved context | fprop, bprop | BF16 and MXFP8 routed and shared weights | Unsupported | Unverified (SM100 MXFP8 replay checked. SM103 BF16 and MXFP8 replay checked at EP1 and EP4, BF16 and MXFP8 graph replay at EP8. Batch invariance unverified) | Unsupported |
+| `cutemok_backward` with `recompute_forward_context=True` | bprop, routed replay with optional shared FC1 recomputation | BF16 and MXFP8 routed and shared weights | Unsupported | Unverified (SM103 EP8 replay checked against saved context, including BF16 and MXFP8 graph replay. SM100 and batch invariance unverified) | Unsupported |
+| `cutemok_quantize_input` | quantization | BF16 to MXFP8 | Unsupported | Unverified (SM103 replay and whole 128-token tile moves checked. SM100 and general batch invariance unverified) | Unsupported |
 | BF16 grouped GEMM kernels (`MoEGroupedGemmBf16Kernel`, `MoEGroupedGemmGluBiasBf16Kernel`), `use_dynamic_sched=True` with `streaming_signal_capacity` (host or `device_layout` expert layout, optional PDL triggers), dense weights, (2, 1) cluster | fprop | BF16 A/B/C/D; FP32 accumulate | Unsupported | SM100: Supported (tested configurations; bytes equal the stock dynamic scheduler's for every producer release order); SM103: Unverified | Supported (tested configurations; bytes equal the stock dynamic scheduler's for every producer release order) |
 | `MoEGroupedGemmBf16Kernel`, `use_dynamic_sched=True` with `streaming_output_notify` (`N_CHUNK`), dense weights | fprop | BF16 A/B/C/D; FP32 accumulate | Unsupported | SM100: Supported (tested configurations, early-stopping and non-stopping extra clusters); SM103: Unverified | Supported (tested configurations, early-stopping and non-stopping extra clusters) |
 | `BlockScaledMoEGroupedGemmQuantKernel` (SM100, `quant/grouped_gemm_quant.py`; Rubin twin `quant/moe_blockscaled_grouped_gemm_quant_rubin.py` on SM107; both also through `grouped_gemm_quant_wrapper_sm100`), `use_dynamic_sched=True` with `streaming_output_notify` (`N_CHUNK`), dense weights, BF16 D | fprop | MXFP8 A/B (E4M3, E8M0 block scales); BF16 D; FP32 accumulate | Unsupported | SM100: Supported (tested configurations: cluster (2, 1) and (1, 1), early-stopping and non-stopping extra clusters, chunk sizes); SM103: Unverified | Supported (tested configurations as on SM100; bytes equal the stock dynamic scheduler's; the claim-slot warm stress is a coverage gap) |
@@ -1441,8 +1443,8 @@ tolerance of an FP64 reference.
 
 The class differs from the SM90 one and from FlashInfer's batch-invariant attention: bytes are not promised across
 architecture families or across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the
-class. Additive bias, score side outputs, FP8 Q/O and D above 256 are unsupported; the per-row `key_mask` runs on the engines and
-query layouts listed below; FP4_E2M1 K/V runs at D64, D128 and D256 (D256 on SM100 / SM103), and FP8 K/V at D64, D128 and D256 (per-tensor descales only at D256); THD queries run the fused fold. Backward graphs do not take the note.
+class. Additive bias, score side outputs, FP8 Q/O and D above 256 are unsupported; the per-row `key_mask` needs FP16 / BF16
+K/V and runs on the engines and query layouts listed below; FP4_E2M1 K/V runs at D64, D128 and D256 (D256 on SM100 / SM103), and FP8 K/V at D64, D128 and D256 (per-tensor descales only at D256); THD queries run the fused fold. Backward graphs do not take the note.
 
 `batch_invariant="prefill_optimized"` on `pygraph.sdpa` selects a second class for prefill-only deployments (diffusion
 LMs, scoring): each row folds its absolute 128-key tiles in ascending order in one CTA, with no 512-key chunk boundary
@@ -1452,14 +1454,16 @@ dense and THD queries, paged and unpaged K/V, every plan, batch order, isolation
 The two classes are not bitwise compatible: rows of at most 512 keys store the same bytes in both, longer rows differ.
 Pick one class per deployment. `batch_invariant=True` or the note alone is `"decode_optimized"`, the class above.
 
-The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, D64 on 20578, dense or padded queries; D64 and D128 on
-20572 over THD queries; on SM107 the same on 20577 over dense, padded or THD queries, and on 20585 and 20586) keeps the same promise: a row walks the tiles its causal and padding bounds give it whatever its bits,
+The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, D64 on 20578, D256 on 20573 and 20574, dense or padded
+queries; D64 and D128 on 20572 and D256 on 20574 over THD queries; on SM107 D64 and D128 on 20577 over dense, padded or THD
+queries, and on 20585 and 20586) keeps the same promise: a row walks the tiles its causal and padding bounds give it whatever its bits,
 so a row's bytes depend only on its own key set, and a mask equal to the causal pattern stores the causal graph's bytes. THD
 rows store the dense padded rows' bytes. Tested on cc 10.0 across every plan, phases, layouts, CUDA Graph replay and a keyless
-row (`O = +0`, `Stats = -inf`), and with a left band bound and a sink (D64 / D128, and D256 on engine 20573), where a row's
+row (`O = +0`, `Stats = -inf`), and with a left band bound and a sink (D64 / D128 / D256), where a row's
 bytes depend on its key set ANDed with its window. The same holds for a key set with no causal edge and a window, spelled
-as a bottom-right band whose right bound lies past every key (D64 / D128; D256 decode and verify rows on 20573). The D256
-lookahead declines it.
+as a bottom-right band whose right bound lies past every key (D64 / D128; D256 decode and verify rows). D256 prefill runs
+`key_mask` on the lookahead pair (20574, the fused fold), whose rows store the swap-AB decode's bytes; the SM107 lookahead
+(20584) declines it.
 
 ## SM120 batch-invariant SDPA forward
 

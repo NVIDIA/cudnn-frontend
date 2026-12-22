@@ -310,6 +310,7 @@ def test_a_short_part_behind_a_steps_override_of_the_gate_up_runs_on_the_row_of_
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     block, entry, chain = "mlp.gate_up", KERNEL["mlp.gate_up"], CHAIN["mlp.gate_up"]
@@ -419,17 +420,20 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     (``Session.fed_blocks``, the list of a performance report and of its first-token line) is read from the plan of
     every part: a short prompt names the entry; a prompt of a full chunk and a short remainder names the block in both
     lists, each time with the passes it is said of; a prompt whose passes are all above 64 rows has the full chunk's
-    lists.  The down multiply and the head, whose rows serve every pass, are named alike for every part, and the
-    in-projection, whose row ends at 32 rows, stands beside the gate / up block with its own passes.  Rows count, not
-    tokens, and the head's quantise entry serves one sequence.  A part behind a step's override is named on the row
-    it ran.  The attention block of a pass, whose row serves every pass of one and of four sequences on the two
-    stacks that run it, is named alike for every part.  Stated device facts, no load."""
+    lists.  The down multiply and the head, whose rows serve every pass, are named alike for every part, and so is the
+    in-projection: its entry serves up to 32 rows and the graph's row behind it every pass above them, a kernel either
+    way.  On the stack of the entries the out-projection is on its chain below the graph's first row count and stands
+    beside the gate / up block with its own passes.  Rows count, not tokens, and the head's quantise entry serves one
+    sequence.  A part behind a step's override is named on the row it ran.  The attention block of a pass, whose row
+    serves every pass of one and of four sequences on the two stacks that run it, is named alike for every part.
+    Stated device facts, no load."""
     from model_samples import Session, TextIO, blocks, loop
     from model_samples.qwen_dense import QwenDense
 
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     gate_up, down, quantise, head = BLOCKS
@@ -451,8 +455,9 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
 
     native = loaded("native")
     nominal = native.pass_blocks()  # of the full chunk: what the table of a pass and the line before the load say
-    assert native.pass_chunk == 8192 and nominal["kernels"] == [recurrence, out_projection, down, attention, quantise, head] and nominal["copies"] == []
-    assert gate_up in nominal["chains"] and in_projection in nominal["chains"], "the full chunk: the gate / up block on its chain"
+    assert native.pass_chunk == 8192 and nominal["kernels"] == [in_projection, recurrence, out_projection, down, attention, quantise, head]
+    assert nominal["copies"] == []
+    assert gate_up in nominal["chains"] and in_projection not in nominal["chains"], "the gate / up block of a full chunk is on its chain"
     # a short prompt: its one pass ran the entry, and the list names it -- the full chunk's names the chain of a pass that did not run
     parts, short = fed(native, 26)
     assert (
@@ -466,36 +471,39 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     assert said == f"of a pass a kernel serves {', '.join(short['kernels'])}; a reference chain serves {', '.join(short['chains'])}"
     assert gate_up not in loop.pass_fallbacks(short) and loop.pass_fallbacks(short) == short["chains"], "blocks on a fallback row remain: no figure of record"
     # 33 to 64 rows: the gate / up entry alone beside the rows of every pass; from 65 rows the full chunk's lists, word for word
-    assert fed(native, 64)[1]["kernels"] == fed(native, 33)[1]["kernels"] == [recurrence, out_projection, gate_up, down, attention, quantise, head]
+    assert (
+        fed(native, 64)[1]["kernels"] == fed(native, 33)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, quantise, head]
+    )
     for tokens, parts in ((65, "65 tokens"), (8192, "8,192 tokens"), (8192 + 65, "8,192 + 65 tokens"), (2 * 8192 + 1, "2 x 8,192 tokens + 1 decode step")):
         assert fed(native, tokens) == (parts, nominal), tokens
     # a full chunk and a short remainder: the block is on its chain in one pass and on its entry in the other, and each list says of which
     parts, both = fed(native, 8192 + 26)
     assert parts == "8,192 + 26 tokens" and both["copies"] == []
-    assert both["kernels"] == [of_passes(in_projection, 26), recurrence, out_projection, of_passes(gate_up, 26), down, attention, quantise, head]
+    # the in-projection is on its entry in the remainder and on the graph in the full chunk: a kernel in both passes, named once
+    assert both["kernels"] == [in_projection, recurrence, out_projection, of_passes(gate_up, 26), down, attention, quantise, head]
     assert both["chains"] == [of_passes(label, "8,192") if label in (in_projection, gate_up) else label for label in nominal["chains"]]
     said = loop.pass_blocks_text(both)
     assert f", {of_passes(gate_up, 26)}, {down}, " in said.split("; ")[0] and f", {of_passes(gate_up, '8,192')}" in said.split("; ")[1]
     assert of_passes(gate_up, "8,192") in loop.pass_fallbacks(both), "the full chunk ran the block on its chain: the time of that prompt is no figure of record"
     # ... a remainder of 33 to 64 tokens: the gate / up block alone is served two ways
     longer = fed(native, 8192 + 40)[1]
-    assert longer["kernels"] == [recurrence, out_projection, of_passes(gate_up, 40), down, attention, quantise, head] and in_projection in longer["chains"]
+    assert longer["kernels"] == [in_projection, recurrence, out_projection, of_passes(gate_up, 40), down, attention, quantise, head]
+    assert in_projection not in longer["chains"]
     assert fed(native, 3 * 8192 + 2)[1]["kernels"][3] == of_passes(gate_up, 2), "three full chunks and a remainder of two tokens: 3 x 8,192 + 2"
     # rows, not tokens: at four sequences a pass of 16 tokens is 64 rows and one of 17 tokens 68; the quantise entry of the head serves one sequence
     four = loaded("native", sequences=4)
-    assert (
-        four.pass_chunk == 2048
-        and four.pass_blocks()["kernels"] == [recurrence, out_projection, down, attention, head]
-        and quantise in four.pass_blocks()["chains"]
-    )
-    assert fed(four, 16)[1]["kernels"] == [recurrence, out_projection, gate_up, down, attention, head] and fed(four, 17)[1] == four.pass_blocks()
+    assert four.pass_chunk == 2048 and four.pass_blocks()["kernels"] == [in_projection, recurrence, out_projection, down, attention, head]
+    assert quantise in four.pass_blocks()["chains"]
+    assert fed(four, 16)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, head] and fed(four, 17)[1] == four.pass_blocks()
     assert fed(four, 8)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, head], "32 rows: both entries"
-    # the stack of the entries alone: the two entries of this branch beside the in-projection's, the recurrence and the attention block;
-    # the multiplies on their chains
+    # the stack of the entries alone: the two entries of this branch beside the in-projection's, the recurrence and the attention block; the
+    # down multiply and the head on their chains; the out-projection on its chain in a pass below 64 rows and on the graph from there on,
+    # named with its passes
     entries = loaded("fe-entries")
-    assert entries.pass_blocks()["kernels"] == [recurrence, attention, quantise] and gate_up in entries.pass_blocks()["chains"]
+    assert entries.pass_blocks()["kernels"] == [in_projection, recurrence, out_projection, attention, quantise] and gate_up in entries.pass_blocks()["chains"]
     assert fed(entries, 26)[1]["kernels"] == [in_projection, recurrence, gate_up, attention, quantise] and {down, head} <= set(fed(entries, 26)[1]["chains"])
-    assert fed(entries, 8192 + 26)[1]["kernels"] == [of_passes(in_projection, 26), recurrence, of_passes(gate_up, 26), attention, quantise]
+    assert fed(entries, 8192 + 26)[1]["kernels"] == [in_projection, recurrence, of_passes(out_projection, "8,192"), of_passes(gate_up, 26), attention, quantise]
+    assert of_passes(out_projection, 26) in fed(entries, 8192 + 26)[1]["chains"], "the remainder ran the out-projection on its chain"
     for stack in ("fe-cublas", "reference"):  # a stack without the rows: no change
         other = loaded(stack)
         assert fed(other, 26)[1] == fed(other, 8192 + 26)[1] == other.pass_blocks(), stack
@@ -516,7 +524,8 @@ def test_stack_native_without_the_library_declines_and_does_not_fall_to_a_chain(
     """Where the plan of a pass is for a device the library launches on and the package is not installed, the row of the
     library's multiply declines by its name: the plan raises, and no chain serves in its place.  The stack that runs
     without the package has no such row.  The first row of the library a plan of a pass meets is the out-projection's
-    8-bit multiply, which declines the same way; with that block on its chain the decline is the 4-bit multiply's."""
+    8-bit multiply in a pass below 64 rows, which declines the same way; with that block on its chain, and from 64
+    rows, where the graph the sample builds serves it, the decline is the 4-bit multiply's."""
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import flashinfer_calls
     from model_samples.qwen_dense import QwenDense, configs
@@ -527,6 +536,11 @@ def test_stack_native_without_the_library_declines_and_does_not_fall_to_a_chain(
     monkeypatch.setattr(flashinfer_calls, "installed", lambda: None)
     out_on_chain = {"projection.fp8.out": "torch_ref.linear"}  # the out-projection's row is not this module's
     for sequences, tokens in ((1, 8192), (1, 64), (4, 16)):
+        with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.mm_fp4 needs .* which is not installed"):
+            plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, sequences, tokens, "native", out_on_chain, model=passes, options={"device": "cpu"})
+        with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.mm_fp4 needs .* which is not installed"):
+            plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, sequences, tokens, "native", model=passes, options={"device": "cpu"})
+    for sequences, tokens in ((1, 63), (1, 33), (4, 10)):  # below the graph's first row count the library's 8-bit multiply is met first
         with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.mm_fp4 needs .* which is not installed"):
             plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, sequences, tokens, "native", out_on_chain, model=passes, options={"device": "cpu"})
         with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.bmm_fp8 needs .* which is not installed"):
@@ -652,6 +666,76 @@ def test_the_cosine_beside_the_band_of_a_row_wise_block():
     codes = tie_out.BlockStats("row_quantize_fp4")
     tie_out._judge_rows(codes, (torch.zeros(2, 8, dtype=torch.uint8),), (torch.ones(2, 8, dtype=torch.uint8),))
     assert (codes.row_outputs, codes.ok) == (0, True) and "gated above" not in codes.line()
+
+
+@pytest.mark.cpu_only_test
+def test_an_output_of_the_twin_that_no_row_is_held_to_fails_the_bar():
+    """The bar of a row-wise block of a pass holds every bf16 output of the twin, row by row, to the block's output in its
+    place.  Where the block hands none there, or a tensor of another shape or dtype, no row of that output is held to
+    anything: the cosine stays at 1 and the line prints no figure of a pass.  Such an output is counted and fails the
+    bar; the line names the count beside the figures of the outputs that were held, and a later call that holds does
+    not pass the block.  Through the hook of a checked pass: a block that hands one row where its twin hands four
+    equal rows is inside the band, element against element, and fails by the bar.  An output of the twin that is no
+    bf16 tensor is not this bar's, as before."""
+    from model_samples import tie_out
+
+    generator = torch.Generator().manual_seed(5)
+    rows = torch.randn(4, 32, generator=generator).to(torch.bfloat16)
+    unheld = "OF THE TWIN HELD TO NO ROW OF THE BLOCK"
+    for out, what in (((rows[:1].clone(),), "another shape"), ((), "none handed"), ((rows.float(),), "another dtype")):
+        stats = tie_out.BlockStats("bf16_rounding")
+        tie_out._judge_rows(stats, out, (rows,))
+        assert not stats.ok, (what, stats.line())
+        assert (stats.row_outputs, stats.row_unheld, stats.row_cosine) == (0, 1, 1.0) and stats.line().endswith(f"; of a pass: 1 OUTPUT {unheld}"), what
+        tie_out._judge_rows(stats, (rows.clone(),), (rows,))
+        assert not stats.ok and (stats.row_outputs, stats.row_unheld) == (1, 1), "a later call that holds does not pass the block"
+        assert "the cosine of a row of a bf16 output >= 1.000000000 (gated above 0.999)" in stats.line() and stats.line().endswith(
+            f"; of a pass: 1 OUTPUT {unheld}"
+        )
+    two = tie_out.BlockStats("bf16_rounding")
+    tie_out._judge_rows(two, (rows.clone(),), (rows, rows.clone()))
+    tie_out._judge_rows(two, (rows.clone(), rows[:0].clone()), (rows, rows.clone()))
+    assert not two.ok and (two.row_outputs, two.row_unheld) == (2, 2) and two.line().endswith(f"; of a pass: 2 OUTPUTS {unheld}")
+    codes = tie_out.BlockStats("row_quantize_fp4")
+    tie_out._judge_rows(codes, (), (rows,))  # what the codes of a call stand for, where they are no pair of codes and block scales
+    assert not codes.ok and codes.row_unheld == 1 and codes.line().endswith(f"; of a pass: 1 OUTPUT {unheld}")
+    other = tie_out.BlockStats("bf16_rounding")
+    tie_out._judge_rows(other, (), (torch.ones(2, 8, dtype=torch.uint8), torch.ones(2, 8)))
+    tie_out._judge_rows(other, (rows.clone(), rows.clone()), (rows,))
+    assert other.ok and (other.row_outputs, other.row_unheld) == (1, 0) and unheld not in other.line(), "no bf16 output of the twin went unheld"
+
+    # through the hook: the twin hands four equal rows, the block one of them -- element against element every row is the twin's
+    equal = rows[:1].repeat(4, 1)
+
+    class Twin:
+        def __call__(self, x):
+            return x.clone()
+
+        def compared(self, out):
+            return out
+
+    class Entry(Twin):
+        """A stand-in for a block of a pass: the first ``handed`` rows of what its twin writes."""
+
+        state_args = ()
+
+        def __init__(self, handed):
+            self.handed = handed
+
+        def __call__(self, x):
+            return x[: self.handed].clone()
+
+        def twin(self, reference):
+            return Twin()
+
+    session = SimpleNamespace(_running=SimpleNamespace(rows={"a block": SimpleNamespace(band="bf16_rounding")}, tokens=4))
+    for handed in (4, 1):
+        tap = tie_out.PassTap(session, lambda tokens: {"a block": None})
+        tap("a block", 0, Entry(handed), (equal,))
+        stats = tap.stats["a block"]
+        assert (stats.worst_units, stats.elements) == (0.0, 128), "inside the band, element against element"
+        assert stats.ok == (handed == 4), (handed, stats.line())
+        assert (stats.row_outputs, stats.row_unheld) == ((1, 0) if handed == 4 else (0, 1)), (handed, stats.line())
 
 
 @pytest.mark.cpu_only_test
