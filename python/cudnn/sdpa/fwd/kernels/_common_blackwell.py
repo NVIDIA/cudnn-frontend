@@ -956,7 +956,9 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         return q, h, b % n_batch, b // n_batch
 
     @cute.jit
-    def _bounds_for_tile_split(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, qh_per_kh: int = 1, n_splits=None):
+    def _bounds_for_tile_split(
+        q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, qh_per_kh: int = 1, n_splits=None, key_ranges=None
+    ):
         """The flavor's (possibly packed) bounds, narrowed to this split's slice
         of the KV range.
 
@@ -968,7 +970,10 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         preserves the ``left <= unmasked_lo <= unmasked_hi <= right`` invariant
         the mainloop relies on, because clamping is monotone.
         """
-        b = bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, qh_per_kh)
+        if cutlass.const_expr(key_ranges is None):
+            b = bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, qh_per_kh)
+        else:
+            b = bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, qh_per_kh, key_ranges)
         if cutlass.const_expr(SPLIT_KV == 1):
             return b
         lo, hi = _split_chunk(b.left, b.right, split_idx, n_splits)
@@ -1224,8 +1229,62 @@ def make_sdpa_helpers(
             window_right=int(CFG.WINDOW_RIGHT),
         )
 
+    # Key ranges (Cfg.KEY_MASK == 2) OR each row's [lo, hi) into the band (KEY_RANGES_CAUSAL / _BOTTOM_RIGHT / _WINDOW_LEFT)
+    # over a non-causal walk. Keys outside every live row's band and range are masked for the whole CTA, so those tiles
+    # are null steps and the walk narrows to the hull of the CGA's rows without changing a bit.
+    _KR_CAUSAL = int(getattr(CFG, "KEY_RANGES_CAUSAL", 0)) == 1
+    _KR_BR = int(getattr(CFG, "KEY_RANGES_BOTTOM_RIGHT", 0)) == 1
+    _KR_WL = int(getattr(CFG, "KEY_RANGES_WINDOW_LEFT", -1))
+    _KR_NARROWS = _KR_CAUSAL or _KR_WL >= 0  # a band of every key leaves nothing to narrow
+
     @cute.jit
-    def _bounds_for_tile_qtrim(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, qh_per_kh: int = 1):
+    def _key_ranges_hull(b, key_ranges, q_row_coord, n_tokens: int, seqlen_q, seqlen_kv):
+        """``b`` narrowed to the tiles holding any key of the band or range of a live row in ``[q_row_coord,
+        q_row_coord + n_tokens)``. ``key_ranges`` is ``(ranges, batch, live_q)``: the (B, S_q, 2) view, its batch row and
+        the request's query length. Every lane of the calling warp must take part (a butterfly min / max)."""
+        ranges, rb, live_q = key_ranges
+        kv = seqlen_kv
+        lane = cute.arch.lane_idx()
+        r_lo = kv
+        r_hi = cutlass.Int32(0)
+        for i in cutlass.range_constexpr((n_tokens + 31) // 32):
+            t = q_row_coord + lane + cutlass.Int32(32 * i)
+            if t < live_q:
+                lo = cute.math.min(cute.math.max(cutlass.Int32(ranges[rb, t, 0]), cutlass.Int32(0)), kv)
+                hi = cute.math.min(cute.math.max(cutlass.Int32(ranges[rb, t, 1]), cutlass.Int32(0)), kv)
+                if lo < hi:
+                    r_lo = cute.math.min(r_lo, lo)
+                    r_hi = cute.math.max(r_hi, hi)
+        for bit in cutlass.range_constexpr(5):
+            r_lo = cute.math.min(r_lo, cute.arch.shuffle_sync_bfly(r_lo, 1 << bit))
+            r_hi = cute.math.max(r_hi, cute.arch.shuffle_sync_bfly(r_hi, 1 << bit))
+        # The band is monotone in the row, so its union over the live rows lies in [band(first).lo, band(last).hi).
+        last = cute.math.min(q_row_coord + cutlass.Int32(n_tokens), live_q) - cutlass.Int32(1)
+        diag = (kv - seqlen_q) if cutlass.const_expr(_KR_BR) else cutlass.Int32(0)
+        b_lo = cutlass.Int32(0)
+        if cutlass.const_expr(_KR_WL >= 0):
+            b_lo = cute.math.max(q_row_coord + diag - cutlass.Int32(_KR_WL), cutlass.Int32(0))
+        b_hi = kv
+        if cutlass.const_expr(_KR_CAUSAL):
+            b_hi = cute.math.max(cute.math.min(cute.math.min(last + diag, kv - cutlass.Int32(1)) + cutlass.Int32(1), kv), cutlass.Int32(0))
+        band_live = b_lo < b_hi
+        lo_key = cutlass.Int32(arith.select(band_live.ir_value(), cute.math.min(b_lo, r_lo).ir_value(), r_lo.ir_value()))
+        hi_key = cutlass.Int32(arith.select(band_live.ir_value(), cute.math.max(b_hi, r_hi).ir_value(), r_hi.ir_value()))
+        # No live row keeps a key (or no live row): keep the unnarrowed walk, whose bits the empty-unit path need not match.
+        live = (last >= q_row_coord) & (lo_key < hi_key)
+        tile_lo = lo_key // cutlass.Int32(CFG.TILE_N)
+        tile_hi = (hi_key + cutlass.Int32(CFG.TILE_N - 1)) // cutlass.Int32(CFG.TILE_N)
+        left = cutlass.Int32(arith.select(live.ir_value(), cute.math.min(cute.math.max(b.left, tile_lo), b.right).ir_value(), b.left.ir_value()))
+        right = cutlass.Int32(arith.select(live.ir_value(), cute.math.max(cute.math.min(b.right, tile_hi), left).ir_value(), b.right.ir_value()))
+        return KvLoopBounds(
+            left=left,
+            unmasked_lo=cute.math.min(cute.math.max(b.unmasked_lo, left), right),
+            unmasked_hi=cute.math.min(cute.math.max(b.unmasked_hi, left), right),
+            right=right,
+        )
+
+    @cute.jit
+    def _bounds_for_tile_qtrim(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, qh_per_kh: int = 1, key_ranges=None):
         """bounds_for_tile + cuDNN-style dead-Q-tile KV-loop collapse.
 
         Mirrors cuDNN fort (mma_pipeline_op_native_sdpa_prefill_sm100_nonfp8
@@ -1258,7 +1317,11 @@ def make_sdpa_helpers(
             dead_lo = cutlass.Int32(arith.select(tile_dead.ir_value(), b.left.ir_value(), b.unmasked_lo.ir_value()))
             dead_hi = cutlass.Int32(arith.select(tile_dead.ir_value(), b.left.ir_value(), b.unmasked_hi.ir_value()))
             dead_right = cutlass.Int32(arith.select(tile_dead.ir_value(), b.left.ir_value(), b.right.ir_value()))
-            return KvLoopBounds(left=b.left, unmasked_lo=dead_lo, unmasked_hi=dead_hi, right=dead_right)
+            b = KvLoopBounds(left=b.left, unmasked_lo=dead_lo, unmasked_hi=dead_hi, right=dead_right)
+        if cutlass.const_expr(key_ranges is not None and _KR_NARROWS):
+            n_tokens = q_tiles_live * (CFG.TILE_M // qh_per_kh) * _q_supers_per_cluster if CFG.PACK_GQA else cga_tile_m
+            tokens_per_super = q_tiles_live * (CFG.TILE_M // qh_per_kh) if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
+            b = _key_ranges_hull(b, key_ranges, (q_super_idx - cta_in_pair) * cutlass.Int32(tokens_per_super), n_tokens, seqlen_q, seqlen_kv)
         return b
 
     @cute.jit

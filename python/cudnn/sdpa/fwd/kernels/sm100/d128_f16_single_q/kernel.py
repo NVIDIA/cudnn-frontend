@@ -934,6 +934,7 @@ def _kernel(
             o_scale=o_scale,
             n_splits=rt_splits,
             thd_o_row=thd_o_row,
+            **({"key_mask": key_mask} if KEY_MASK else {}),
         )
 
     elif warp_idx == CFG.MMA_WARP_ID:
@@ -955,6 +956,7 @@ def _kernel(
             cta_in_pair=cta_in_pair,
             qh_per_kh=qh_per_kh,
             n_splits=rt_splits,
+            **({"key_mask": key_mask} if KEY_MASK else {}),
         )
 
     elif warp_idx == CFG.TMALDG_WARP_ID:
@@ -999,6 +1001,7 @@ def _kernel(
             sf_v_tensor=sf_v_tensor,
             th=th,
             n_splits=rt_splits,
+            **({"key_mask": key_mask} if KEY_MASK else {}),
         )
 
     elif warp_idx == CFG.TMASTG_WARP_ID:
@@ -1304,6 +1307,21 @@ def _stage_th_scales(sf_k, sf_v, side, bt_k, bt_v, batch_idx, kv_head_idx, n_pag
     nvvm.inline_ptx("cp.async.mbarrier.arrive.shared.b64 [$0];", read_only_args=[bar.data_ptr()])
 
 
+def _walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, seqlen_q):
+    """Trace-time: the walk bounds' ``key_ranges`` argument under KEY_RANGES (``(ranges, batch, live rows)``), else none.
+    Every role passes the same values, so their walks agree. A THD dead unit (batch_idx == n_batch) has no live row."""
+    if not KEY_RANGES:
+        return {}
+    b = cutlass.Int32(batch_idx)
+    if cutlass.const_expr(CFG.THD_VARLEN):
+        cu = cutlass.make_array_view(seq_kv_lens_tensor)
+        live = b < n_batch
+        b = cute.math.min(b, n_batch - cutlass.Int32(1))
+        n = cutlass.Int32(cu[n_batch + b + cutlass.Int32(1)]) - cutlass.Int32(cu[n_batch + b])
+        return {"key_ranges": (key_mask, b, _select_i32(live, n, cutlass.Int32(0)))}
+    return {"key_ranges": (key_mask, b, seqlen_q)}
+
+
 def _cp_async_row(dst, src, issue, src_bytes, sf_row: int):
     """``cp.async`` of one ``sf_row``-byte (4 or 8) scale row when ``issue``; ``src_bytes`` 0 zero-fills it."""
     nvvm.inline_ptx(
@@ -1541,6 +1559,7 @@ def _tmaldg_warp_group(
     sf_v_tensor=None,
     th=None,
     n_splits=None,
+    key_mask=None,
 ):
     """TMA-LDG warp: one Q slab per tile, then K/V through the STAGES_KV ring (mixed FP8 K/V: through the raw slots)."""
     q_empty_phase = cutlass.Int32(1)
@@ -1618,7 +1637,16 @@ def _tmaldg_warp_group(
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
         eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
         bounds_init = _bounds_for_tile_split(
-            q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+            q_super_idx,
+            eff_seqlen_q,
+            eff_seqlen_kv,
+            cta_in_pair,
+            seq_q_lens_addr,
+            batch_idx,
+            split_idx,
+            HEADS_PER_TILE,
+            n_splits=n_splits,
+            **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
         )
         kv_left = bounds_init.left
         kv_right = bounds_init.right
@@ -1867,7 +1895,16 @@ def _tmaldg_warp_group(
             eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
             eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
             bounds_next = _bounds_for_tile_split(
-                q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+                q_super_idx,
+                eff_seqlen_q,
+                eff_seqlen_kv,
+                cta_in_pair,
+                seq_q_lens_addr,
+                batch_idx,
+                split_idx,
+                HEADS_PER_TILE,
+                n_splits=n_splits,
+                **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
             )
             kv_left = bounds_next.left
             kv_right = bounds_next.right
@@ -2088,6 +2125,7 @@ def _mma_warp_group(
     cta_in_pair,
     qh_per_kh,
     n_splits=None,
+    key_mask=None,
 ):
     """MMA warp (cga1, one Q sub-tile, two S slots): per KV tile i >= 1 issue
     BMM1(i) into slot i % 2 as soon as K(i) has landed, THEN BMM2(i-1) from the
@@ -2171,7 +2209,16 @@ def _mma_warp_group(
             eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
             eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
             bounds_init = _bounds_for_tile_split(
-                q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+                q_super_idx,
+                eff_seqlen_q,
+                eff_seqlen_kv,
+                cta_in_pair,
+                seq_q_lens_addr,
+                batch_idx,
+                split_idx,
+                HEADS_PER_TILE,
+                n_splits=n_splits,
+                **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
             )
             kv_left = bounds_init.left
             kv_right = bounds_init.right
@@ -2320,7 +2367,16 @@ def _mma_warp_group(
                 eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
                 eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
                 bounds_next = _bounds_for_tile_split(
-                    q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+                    q_super_idx,
+                    eff_seqlen_q,
+                    eff_seqlen_kv,
+                    cta_in_pair,
+                    seq_q_lens_addr,
+                    batch_idx,
+                    split_idx,
+                    HEADS_PER_TILE,
+                    n_splits=n_splits,
+                    **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
                 )
                 kv_left = bounds_next.left
                 kv_right = bounds_next.right
@@ -3021,7 +3077,16 @@ def _softmax_warp_group(
     eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
     eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
     bounds = _bounds_for_tile_split(
-        q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+        q_super_idx,
+        eff_seqlen_q,
+        eff_seqlen_kv,
+        cta_in_pair,
+        seq_q_lens_addr,
+        batch_idx,
+        split_idx,
+        HEADS_PER_TILE,
+        n_splits=n_splits,
+        **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
     )
 
     tid_in_wg = cute.arch.thread_idx()[0] - cutlass.Int32(CFG.SOFTMAX_WG0_BASE * 32)
@@ -3223,7 +3288,16 @@ def _softmax_warp_group(
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
         eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
         bounds = _bounds_for_tile_split(
-            q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+            q_super_idx,
+            eff_seqlen_q,
+            eff_seqlen_kv,
+            cta_in_pair,
+            seq_q_lens_addr,
+            batch_idx,
+            split_idx,
+            HEADS_PER_TILE,
+            n_splits=n_splits,
+            **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
         )
 
 
@@ -3517,6 +3591,7 @@ def _correction_warp_group(
     o_scale=None,
     n_splits=None,
     thd_o_row: cutlass.Constexpr[int] = 3,
+    key_mask=None,
 ):
     """Correction warp group: 4 warps x 32 lanes = 128 lanes, 1 lane per O row.
 
@@ -3564,7 +3639,16 @@ def _correction_warp_group(
     eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
     eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
     bounds = _bounds_for_tile_split(
-        q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+        q_super_idx,
+        eff_seqlen_q,
+        eff_seqlen_kv,
+        cta_in_pair,
+        seq_q_lens_addr,
+        batch_idx,
+        split_idx,
+        HEADS_PER_TILE,
+        n_splits=n_splits,
+        **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
     )
 
     bi_acc = None
@@ -3995,7 +4079,16 @@ def _correction_warp_group(
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
         eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
         bounds = _bounds_for_tile_split(
-            q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+            q_super_idx,
+            eff_seqlen_q,
+            eff_seqlen_kv,
+            cta_in_pair,
+            seq_q_lens_addr,
+            batch_idx,
+            split_idx,
+            HEADS_PER_TILE,
+            n_splits=n_splits,
+            **_walk_key_ranges(key_mask, seq_kv_lens_tensor, batch_idx, n_batch, eff_seqlen_q),
         )
 
     bars.mb_tmem_dealloc.arrive()

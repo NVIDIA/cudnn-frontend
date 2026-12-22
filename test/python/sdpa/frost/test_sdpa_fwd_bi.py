@@ -2979,6 +2979,17 @@ def _mixed_key_ranges(n, r):
     return torch.stack((lo, hi), 1).to(torch.int32)
 
 
+def _span_key_ranges(n, r):
+    """Bidirectional spans (images): rows of a span see its whole span, every other row has an empty range. The ranges
+    stay local, so a CTA's walk narrows to its rows' causal prefix plus the span's tail."""
+    p = torch.arange(n, device="cuda")
+    lo, hi = torch.zeros_like(p), torch.zeros_like(p)
+    for st, en in ((40 + 17 * r, 296 + 17 * r), (700, 1000)):
+        inside = (p >= st) & (p < min(en, n))
+        lo, hi = torch.where(inside, torch.full_like(p, st), lo), torch.where(inside, torch.full_like(p, min(en, n)), hi)
+    return torch.stack((lo, hi), 1).to(torch.int32)
+
+
 def _empty_key_ranges(n, r):
     return torch.zeros(n, 2, dtype=torch.int32, device="cuda")
 
@@ -2991,15 +3002,18 @@ def _whole_key_ranges(n, r):
 @pytest.mark.skipif(_SM not in (100, 103), reason="key_ranges are served by the SM100 / SM103 class")
 @pytest.mark.parametrize("d", [128, 64])
 @pytest.mark.parametrize("window", [None, 200])
-def test_key_ranges_store_the_key_mask_spelling(d, window):
+@pytest.mark.parametrize("ranges", ["mixed", "spans"])
+def test_key_ranges_store_the_key_mask_spelling(d, window, ranges):
     """Per-row key ranges ORed into a causal band (a left bound or none, a sink) store, under every plan, the bits of the
     non-causal graph whose key_mask keeps the band's keys and the range's: dense and THD queries, dense, ragged and paged
-    K/V, prefill, chunked prefill and decode, requests reversed. Rows are within the usual tolerance of FP64."""
+    K/V, prefill, chunked prefill and decode, requests reversed. Span ranges narrow each CTA's walk to its rows' keys. Rows are within the usual tolerance of FP64.
+    """
     dtype = torch.bfloat16
     reqs = _problem(dtype, d)
+    key_ranges = _mixed_key_ranges if ranges == "mixed" else _span_key_ranges
     n = reqs[0][0].shape[0]
     sink = torch.linspace(-0.75, 0.9375, H_Q, device="cuda")
-    spelling = _key_ranges_spelling(_mixed_key_ranges, window)
+    spelling = _key_ranges_spelling(key_ranges, window)
     decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, n - 1)] + [(1, 516, 517), (3, 0, 1)]
     chunked = [(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n)]
     for label, layout, segments, page in (
@@ -3012,11 +3026,11 @@ def test_key_ranges_store_the_key_mask_spelling(d, window):
         ("THD chunked prefill over pages of 8", _thd, chunked, 8),
     ):
         reference = layout(reqs, segments, d, dtype, sink=sink, page=page, causal=False, key_mask=spelling).launch()
-        run = layout(reqs, segments, d, dtype, sink=sink, page=page, window=window, key_ranges=_mixed_key_ranges)
+        run = layout(reqs, segments, d, dtype, sink=sink, page=page, window=window, key_ranges=key_ranges)
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
     exact = _reference(reqs, d, sink=sink, key_mask=spelling, causal=False)
-    rows = _dense(reqs, _full(reqs), d, dtype, sink=sink, window=window, key_ranges=_mixed_key_ranges).launch()
+    rows = _dense(reqs, _full(reqs), d, dtype, sink=sink, window=window, key_ranges=key_ranges).launch()
     assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) < 2e-2
     assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items()) < 1e-4
 
