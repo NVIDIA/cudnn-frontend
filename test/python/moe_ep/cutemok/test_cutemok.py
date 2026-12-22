@@ -480,6 +480,11 @@ def test_quantize_input(group, case):
         with pytest.raises(NotImplementedError, match="negative view"):
             public.ops.mxfp8_quantize(neg, True, transposed)
 
+    from cudnn.moe_ep._cutemok.cutedsl.mxfp8_quantize import mxfp8_quantize
+
+    with pytest.raises(NotImplementedError, match="out_bf16: negative view"):
+        mxfp8_quantize(x, True, True, out_bf16=torch._neg_view(torch.empty_like(x)))
+
     def run(fwd=None, bwd=None):
         output, schedule, saved = cutemok_forward(x, top_experts, router_weights, *forward_shared, *forward_routed, plan=plan, config=config, **(fwd or {}))
         grads = cutemok_backward(d_output, x, router_weights, *backward_shared, *backward_routed, schedule, saved, plan=plan, config=config, **(bwd or {}))
@@ -762,6 +767,13 @@ def test_recompute_forward_context(group, case):
     kwargs = dict(config=config, shared_output_gate_weight=gate)
     _, schedule, saved = cutemok_forward(x, top, rw, *fsh, *frt, plan=baseline, situ_beta=beta, **kwargs)
     dropped = saved.without_routed()
+
+    def storages(*values):
+        return {t.untyped_storage().data_ptr() for v in values for t in (v if isinstance(v, tuple) else (v,)) if isinstance(t, torch.Tensor)}
+
+    kept = storages(*(getattr(dropped, field.name) for field in dataclasses.fields(dropped)))
+    routed_ptrs = storages(saved.x_routed, saved.gate_routed, saved.up_routed, saved.hidden_routed)
+    assert routed_ptrs and kept.isdisjoint(routed_ptrs), f"{case}: without_routed() shares storage with routed activations"
 
     def backward(plan, ctx, **options):
         grads = cutemok_backward(dy, x, rw, *bsh, *brt, schedule, ctx, plan=plan, **kwargs, **options)

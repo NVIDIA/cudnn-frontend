@@ -676,15 +676,18 @@ def _prepare_full_state(num_local_tokens: int, schedule_capacity: int, device, p
         buf = torch.empty((total,), dtype=dtype, device=device)
         return [buf[off : off + numel].view(shape) for shape, off, numel in items]
 
-    # Separate call-scratch vs context storages so keeping forward_context alive never pins call scratch.
+    # Keep call scratch, shared context and routed context in separate storages so without_routed() can release routed memory.
     x_rt, hid_sh, hid_rt = _pack([(m, hr), (t, i), (m, i)], torch.float8_e4m3fn)
     x_rt_sc, hid_sh_sc, hid_rt_sc = _pack([(m // 128, hr // 128, 32, 16), (t // 128, i // 128, 32, 16), (m // 128, i // 128, 32, 16)], torch.uint8)
     y_sh = torch.empty((t, h), dtype=torch.bfloat16, device=device)
     y_rt = torch.empty((m, hr), dtype=torch.bfloat16, device=device)
     if gate_up_context == "bf16":
-        x_rt_t, hid_rt_t, hid_sh_t = _pack([(hr, m), (i, m), (i, t)], torch.float8_e4m3fn)
-        x_rt_sc_t, hid_rt_sc_t, hid_sh_sc_t = _pack([(hr // 128, m // 128, 32, 16), (i // 128, m // 128, 32, 16), (i // 128, t // 128, 32, 16)], torch.uint8)
-        g_sh, g_rt, u_sh, u_rt = _pack([(t, i), (m, i), (t, i), (m, i)], torch.bfloat16)
+        x_rt_t, hid_rt_t = _pack([(hr, m), (i, m)], torch.float8_e4m3fn)
+        x_rt_sc_t, hid_rt_sc_t = _pack([(hr // 128, m // 128, 32, 16), (i // 128, m // 128, 32, 16)], torch.uint8)
+        hid_sh_t = torch.empty((i, t), dtype=torch.float8_e4m3fn, device=device)
+        hid_sh_sc_t = torch.empty((i // 128, t // 128, 32, 16), dtype=torch.uint8, device=device)
+        g_sh, u_sh = _pack([(t, i), (t, i)], torch.bfloat16)
+        g_rt, u_rt = _pack([(m, i), (m, i)], torch.bfloat16)
         return PersistentMxfp8FullState(
             x_routed=x_rt,
             x_routed_sc=x_rt_sc,
@@ -706,15 +709,14 @@ def _prepare_full_state(num_local_tokens: int, schedule_capacity: int, device, p
             y_routed=y_rt,
             **counter_kw,
         )
-    x_rt_t, g_sh, g_rt, u_sh, u_rt, hid_sh_t, hid_rt_t = _pack([(hr, m), (t, i), (m, i), (t, i), (m, i), (i, t), (i, m)], torch.float8_e4m3fn)
-    x_rt_sc_t, g_sh_sc, g_rt_sc, u_sh_sc, u_rt_sc, hid_sh_sc_t, hid_rt_sc_t = _pack(
+    g_sh, u_sh, hid_sh_t = _pack([(t, i), (t, i), (i, t)], torch.float8_e4m3fn)
+    x_rt_t, g_rt, u_rt, hid_rt_t = _pack([(hr, m), (m, i), (m, i), (i, m)], torch.float8_e4m3fn)
+    g_sh_sc, u_sh_sc, hid_sh_sc_t = _pack([(t // 128, i // 128, 32, 16), (t // 128, i // 128, 32, 16), (i // 128, t // 128, 32, 16)], torch.uint8)
+    x_rt_sc_t, g_rt_sc, u_rt_sc, hid_rt_sc_t = _pack(
         [
             (hr // 128, m // 128, 32, 16),
-            (t // 128, i // 128, 32, 16),
             (m // 128, i // 128, 32, 16),
-            (t // 128, i // 128, 32, 16),
             (m // 128, i // 128, 32, 16),
-            (i // 128, t // 128, 32, 16),
             (i // 128, m // 128, 32, 16),
         ],
         torch.uint8,
@@ -750,7 +752,7 @@ def _lifetime(name: str, context_buffers=_CONTEXT_BUFFERS) -> str:
     """How long a state buffer lives: the forward context's until the backward; ``y_shared`` until
     the backward when the shared output gate keeps it (otherwise one call); the rest one call."""
     if name in context_buffers:
-        return "context"
+        return "shared_context" if name in SHARED_BUFFERS else "routed_context"
     return "shared_output" if name == "y_shared" else "call"
 
 

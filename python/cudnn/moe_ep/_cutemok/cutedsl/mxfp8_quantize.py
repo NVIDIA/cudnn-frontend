@@ -583,6 +583,8 @@ def mxfp8_quantize(
         if buf is not None
     ]
     for i, (name_i, buf_i) in enumerate(out_buffers):
+        if buf_i.is_neg():
+            raise NotImplementedError(f"{name_i}: negative views are not supported; call resolve_neg() first")
         if _overlaps(x_bf16, buf_i):
             raise ValueError(f"{name_i} must not alias or overlap x_bf16")
         for name_j, buf_j in out_buffers[i + 1 :]:
