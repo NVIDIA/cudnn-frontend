@@ -25,6 +25,10 @@ Every cell is a small program in a fresh interpreter (the helper of ``test_model
 * **reject** -- the gate / up entry asked for 65 rows by its key declines by its range, and the stack serves the chain
   there; the quantise entry declines the last rows of several sequences, a strided view, by name, and two sequences
   select the chain; the library's multiply refuses a bf16 operand by name; 129 sequences are no pass.
+* **no wait in the first call** -- stack ``fe-entries``, nothing loaded: the first call of the gate / up entry of a pass
+  behind its first launch, with scales that launch did not have, under PyTorch's guard against synchronising
+  operations (``set_sync_debug_mode("error")``); behind the guard the two elements the call made are held to the fp32
+  values formed on the host, bit for bit, and its rows to the gate / up step in fp64 in the band of the row.
 
 The cells run where the rows serve -- the run reads that from the sample's own table -- and where the library is
 installed.  Elsewhere they skip by name: uncovered there, not passing.  What a passing cell shows goes to the routing
@@ -238,6 +242,107 @@ say("[mlp] PASS" if all(held) else "[mlp] FAIL")
 raise SystemExit(0 if all(held) else 1)
 """
 
+#: the first call of the gate / up entry of a pass behind its first launch, nothing loaded.  Its own head: the session is on the stack
+#: ``fe-entries``, which calls no library
+FIRST_CALL_PROGRAM = """
+import faulthandler, sys
+faulthandler.dump_traceback_later({deadline}, exit=True)
+sys.path.insert(0, {package_root!r})
+import cudnn
+assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
+import torch
+sys.path.insert(0, {models!r})
+import model_samples
+from model_samples import tie_out
+from model_samples.providers import Quant, torch_ref
+from model_samples.qwen_dense import QwenDense
+from model_samples.weights import Dequantized, TiledBlockScaledTensor, dequantize, quantize_nvfp4, tile_scales
+
+DEVICE, ROWS, BLOCK, KEY, BAND = "cuda:0", {rows}, "mlp.gate_up", {key!r}, {band!r}
+failed = []
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def hold(name, held, text):
+    say(f"  {{name:<44}} {{text}}    {{'PASS' if held else 'FAIL'}}")
+    if not held:
+        failed.append(name)
+
+
+def bits(element):
+    return element.cpu().view(torch.int32).reshape(-1).tolist()
+
+
+model = QwenDense.reduced(layers={layers})
+text = model_samples.TextIO.synthetic(model.geometry.vocab)
+# a session whose full pass is ROWS rows: the plan of that pass is resolved with the session's own, in front of any load
+session = model_samples.Session(model, text, prefill="prompt-pass", stack="fe-entries", sequences=1, device=DEVICE, capacity=ROWS + 16, pass_rows=ROWS)
+try:
+    say(session.plan_table())
+    plan = session.pass_plan(session.pass_chunk)
+except NotImplementedError as error:
+    say(f"[mlp] SKIP {{error}}")
+    raise SystemExit(0)
+served = plan.rows[BLOCK]
+if served.key != KEY or session.pass_chunk != ROWS:
+    declared = next(row for row in model.pass_model().provider_table[BLOCK] if row.key == KEY)
+    say(
+        f"[mlp] SKIP the gate / up entry of a pass claims {{declared.classes_text()}}: the pass of this run, 1 x {{session.pass_chunk}}, "
+        f"is on {{served.key}} (uncovered here, not passing)"
+    )
+    raise SystemExit(0)
+say(f"[mlp] {{model_samples.check_environment().header()}}")
+say(f"[mlp] rows 1 x {{ROWS}}: {{BLOCK}} = {{served.key}} [{{served.serves}}]")
+made, g = plan[BLOCK], model.geometry
+
+# the operands of the call, made in front of the guard: a merged gate / up weight in the kernel's layout and ROWS rows of a
+# 4-bit activation with its block scales in the 128 x 4 layout, as the norm's kernel writes it, under the scales of the
+# family's recipe -- none of them 1.0, and the consumer's one whose reciprocal is rounded
+unit = 448.0 * 6.0
+drawn = torch.Generator(DEVICE).manual_seed(3)
+merged = quantize_nvfp4(torch.randn((2 * g.mlp, g.hidden), generator=drawn, device=DEVICE) * g.hidden**-0.5, 6.5 * g.hidden**-0.5 / unit)
+stored = made.stored_layout(merged)
+weight = Dequantized(None, stored.scale, stored)
+activation = quantize_nvfp4(torch.randn((ROWS, g.hidden), generator=drawn, device=DEVICE), 8.0 / unit)
+qx = TiledBlockScaledTensor(activation.codes, tile_scales(activation.block_scales), activation.scale)
+quant = Quant("nvfp4", 32.0 / unit)
+del merged
+
+made.compile(1, ROWS)  # the first launch, as a load makes it: zero operands, both scalars 1.0
+kept = len(made._scalars)
+torch.cuda.synchronize()
+torch.cuda.set_sync_debug_mode("error")  # from here an operation of PyTorch that waits for the device raises
+try:
+    out, said = made(qx, weight, quant), ""  # the first call behind that launch: it meets the three scales for the first time
+except RuntimeError as error:
+    out, said = None, f"RuntimeError: {{str(error)[:260]}}"
+finally:
+    torch.cuda.set_sync_debug_mode("default")
+said = said or f"scales {{qx.scale:.6g}} x {{stored.scale:.6g}} and 1 / {{quant.scale:.6g}}: nothing waited for the device"
+hold(f"{{BLOCK}}, the first call under the guard", out is not None, said)
+if out is not None:
+    torch.cuda.synchronize()
+    # behind the guard: the two elements that call made, as the block keeps them, against the fp32 values formed on the host
+    new = len(made._scalars) - kept
+    elements = (made._scalar(qx.codes.device, product=(qx.scale, stored.scale)), made._scalar(qx.codes.device, reciprocal=quant.scale))
+    wanted = (torch_ref.fp32_product(qx.scale, stored.scale), torch_ref.nvfp4_global_scale(quant.scale, "cpu"))
+    same = [bits(element) == bits(value) for element, value in zip(elements, wanted)]
+    whole = all(element.dtype == torch.float32 and tuple(element.shape) == (1,) and element.device == qx.codes.device for element in elements)
+    fine = new == 2 and len(made._scalars) == kept + 2 and whole and all(same)
+    hold(f"{{BLOCK}}, the two elements", fine, f"{{new}} made by the call and kept; the bits of the fp32 product and of the fp32 reciprocal formed on the host: {{same}}")
+    # ... and its rows against the gate / up step in fp64 with its error bound, in the band of the row
+    twin = torch_ref.GateUpFp4Bound(None, None, None, {{}})
+    expected = twin(qx, dequantize(stored), quant)
+    stats = tie_out.BlockStats(served.band)
+    tie_out.BlockTap._judge(stats, out.tensors(), expected.tensors(), [], [], 0, twin)
+    hold(f"{{BLOCK}}, against the twin", served.band == BAND and stats.ok and stats.outside == 0 and stats.total_bytes == ROWS * g.mlp, stats.line())
+say("[mlp] FAIL" if failed else "[mlp] PASS")
+raise SystemExit(1 if failed else 0)
+"""
+
 
 def _run(program, key, what, sequences, **fields):
     area._needs_the_library()
@@ -420,3 +525,24 @@ def test_the_longest_prompt_pass_on_the_mlp_and_head_rows_is_held_to_passes_of_1
         "model sample qwen_dense prompt pass on the MLP and head rows, 1 sequence: the longest pass against smaller passes",
         f"{full:,} tokens against {count} x {SMALLER:,}: the down multiply inside bf16_rounding at both sizes; kernels of a pass {kernels[0].rsplit('    ', 1)[-1]}",
     )
+
+
+@pytest.mark.L0
+def test_the_first_call_of_the_gate_up_entry_behind_its_first_launch_waits_for_nothing():
+    """Stack ``fe-entries``, nothing loaded.  The first launch of the gate / up entry of a pass (``compile``) has zero operands
+    and both scalars at 1.0; the first call behind it brings the scales of its operands and of its consumer, which that
+    launch did not have.  Under PyTorch's guard against synchronising operations the call returns: the two elements are
+    filled on the device, nothing is copied over from the host and nothing waits for the stream.  A repeat of the call
+    would find both elements kept and show nothing.  Behind the guard the two elements are held to the fp32 product and
+    the fp32 reciprocal formed on the host, bit for bit, and the rows of the call to the gate / up step in fp64 with its
+    error bound, in the band of the row."""
+    key = "model sample qwen_dense prompt pass, the first call of the gate / up entry under the guard against synchronising, stack fe-entries"
+    fields = dict(rows=ENTRY_ROWS, layers=LAYERS, key=KERNEL["mlp.gate_up"], band=BAND["mlp.gate_up"])
+    out = area._program(FIRST_CALL_PROGRAM, "[mlp]", key, "run of the first call of the gate / up entry under the guard", **fields)
+    held = {line[2:46].strip(): line for line in out.splitlines() if line.startswith("  mlp.gate_up, ") and line.endswith(("    PASS", "    FAIL"))}
+    assert list(held) == [f"mlp.gate_up, {name}" for name in ("the first call under the guard", "the two elements", "against the twin")], list(held)
+    assert all(line.endswith("    PASS") for line in held.values()), held
+    assert "2 made by the call and kept" in held["mlp.gate_up, the two elements"] and held["mlp.gate_up, against the twin"].endswith(
+        "; 0 outside their bounds    PASS"
+    )
+    frost_routing.measured(key, f"{len(held)} lines PASS: the first call with new scales waits for nothing; its two elements bit for bit; its rows in the band")

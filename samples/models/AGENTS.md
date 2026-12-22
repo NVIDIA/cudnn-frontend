@@ -576,6 +576,12 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   field the entry would otherwise pick); the adapter refuses a row missing one. A row names the widths it serves.
 - Each row of a chain of dependent launches says in a comment what the launch before it must not write and what the
   launch after it must wait for.
+- A scale element a kernel reads ahead of its dependent-launch wait is a constant no launch writes. A fill on the device
+  inside a call (`torch.full`) is a launch that writes it, directly in front of the entry's: sound only where the
+  entry's page says the kernel reads the element below its wait (`cudnn.SwigluFp4Decode`: `alpha`,
+  `out_global_scale`). Every other such element is made before the call; a host tensor copied over in the first call
+  that meets a new scale is complete when the launch starts, but the copy waits for the stream (rule 4), once per
+  value. Detector: the entry's page, under dependent launch, names what the kernel reads ahead of its wait.
 - Family attribution cannot see a stray launch next to a fallback row; while such rows remain, "the adapter launches nothing but its
   entry" is held on the adapter itself (a host test finds the entry's written tensors in what the adapter returns).
 - A recording can hold a launch the step launched from Python does not: an entry that keeps scratch per recording

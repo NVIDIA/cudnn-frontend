@@ -7495,6 +7495,136 @@ def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
 
 
 @pytest.mark.cpu_only_test
+def test_the_gate_up_adapters_first_call_with_new_scales_fills_its_elements_and_hands_no_host_tensor_over(monkeypatch):
+    """The first launch of the gate / up adapter (``compile``, as a load makes it) has zero operands and both scalars at 1.0;
+    the first call behind it meets the scales of its operands for the first time.  While every way of a host tensor to a
+    device is refused -- a move of a tensor, a constructor from host values that names a device -- that call returns:
+    each of the two elements its entry is handed is one fill of an fp32 value on the device of the operand, and the next
+    call makes nothing.  A host tensor copied over would wait for the stream inside the call, once per new scale (a
+    block's call neither reads the device nor synchronises); with the adapter as it was this test fails in that move.
+
+    The value of an element is formed on the host in fp32 as before -- the product of the two scales rounded once, the
+    reciprocal of the consumer's rounded once -- and the fill keeps its bits: held against the element as it was made
+    before (the host value itself) and against the same value written out without a tensor, at the scales of this
+    module's stand-in tests, at the seeded model's, and over drawn fp32 values."""
+    import cudnn
+
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import Quant, fe
+    from model_samples.qwen_dense import QwenDense, configs
+    from model_samples.weights import Dequantized, TiledBlockScaledTensor, quantize_nvfp4, tile_scale_index
+
+    calls = []
+    monkeypatch.setattr(cudnn, "SwigluFp4Decode", _swiglu_entry(calls), raising=False)
+    monkeypatch.setattr(fe, "_ENTRIES", {})
+    row = next(row for row in configs.PROVIDERS["mlp.gate_up"] if row.key == "fe.swiglu_fp4_decode")
+    model = QwenDense.reduced(2)
+    block = fe.SwigluFp4DecodeBlock(row, model, DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": "cpu"})
+
+    def fp32(value):
+        """The fp32 value nearest to a Python float, as a Python float: one rounding, no tensor."""
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+
+    def word(value):
+        """The 32 bits of that fp32 value."""
+        return struct.unpack("<i", struct.pack("<f", value))[0]
+
+    def bits(element):
+        (value,) = element.view(torch.int32).tolist()
+        return value
+
+    def before(product=None, reciprocal=None):
+        """The element as the adapter made it before: formed on the host in fp32, and that tensor copied over."""
+        if product is not None:
+            return torch.tensor([float(product[0])], dtype=torch.float32) * torch.tensor([float(product[1])], dtype=torch.float32)
+        return torch.ones(1, dtype=torch.float32) / torch.tensor([float(reciprocal)], dtype=torch.float32)
+
+    # the first launch, as a load makes it: zero operands and one element of 1.0 for both scalars
+    block.compile(1, 2)
+    assert [call[0] for call in calls] == ["swiglu compile", "swiglu launch"] and calls[0][1] == 2
+    one = calls[1][5]
+    assert calls[1][6] is one and one.dtype == torch.float32 and one.shape == (1,) and bits(one) == word(1.0)
+
+    # operands with two scales that launch did not have, and a consumer's scale whose reciprocal is rounded
+    torch.manual_seed(5)
+    merged = quantize_nvfp4(torch.randn(256, 64), 0.013)
+    weight = Dequantized(None, merged.scale, block.stored_layout(merged))
+    activation = quantize_nvfp4(torch.randn(2, 64), 0.017857142857142856)
+    tiled = torch.zeros((128, 4), dtype=torch.uint8)
+    tiled.view(-1)[tile_scale_index(2, 4, "cpu")] = activation.block_scales
+    qx = TiledBlockScaledTensor(activation.codes, tiled, 0.017857142857142856)  # as the norm's kernel writes it
+    quant = Quant("nvfp4", 1.0 / 3.0)
+
+    fills, fill, move = [], torch.full, torch.Tensor.to
+
+    def filled(*args, **kwargs):
+        fills.append((args, kwargs, fill(*args, **kwargs)))
+        return fills[-1][2]
+
+    def moved(tensor, *args, **kwargs):
+        if kwargs.get("device") is not None or any(isinstance(argument, (str, torch.device, torch.Tensor)) for argument in args):
+            raise AssertionError("a call of the block moved a tensor to a device: the element of a new scale is filled there, never copied over")
+        return move(tensor, *args, **kwargs)
+
+    def refused(*args, **kwargs):
+        raise AssertionError("a call of the block moved a tensor to a device: the element of a new scale is filled there, never copied over")
+
+    def named(build):
+        def building(*args, **kwargs):
+            if kwargs.get("device") is not None:
+                raise AssertionError("a call of the block built a tensor from host values for a device: that is filled on the host and copied over")
+            return build(*args, **kwargs)
+
+        return building
+
+    del calls[:]
+    with monkeypatch.context() as first_calls:
+        first_calls.setattr(torch, "full", filled)
+        first_calls.setattr(torch.Tensor, "to", moved)
+        first_calls.setattr(torch.Tensor, "cuda", refused)
+        first_calls.setattr(torch, "tensor", named(torch.tensor))
+        first_calls.setattr(torch, "as_tensor", named(torch.as_tensor))
+        block(qx, weight, quant)  # the first call behind the first launch: both scalars are new
+        made = len(fills)
+        block(qx, weight, quant)  # and the next: nothing is made
+    assert torch.full is fill and torch.Tensor.to is move, "the refusals end with the two calls"
+    assert [call[0] for call in calls] == ["swiglu launch"] * 2
+    alpha, scale = calls[0][5], calls[0][6]
+    assert made == len(fills) == 2 and fills[0][2] is alpha and fills[1][2] is scale, "one fill per new element, and the entry is handed what the fills made"
+    for args, kwargs, element in fills:
+        assert tuple(args[0]) == (1,) and type(args[1]) is float and kwargs == dict(dtype=torch.float32, device=qx.codes.device), (args, kwargs)
+        assert element.dtype == torch.float32 and element.shape == (1,) and element.device == qx.codes.device
+    assert calls[1][5] is alpha and calls[1][6] is scale and alpha is not one and scale is not one, "kept per value: the next call makes nothing"
+    assert bits(alpha) == bits(before(product=(qx.scale, merged.scale))) == word(fp32(qx.scale) * fp32(merged.scale)), "the fp32 product, rounded once"
+    assert bits(alpha) != word(qx.scale * merged.scale), "which these two values tell from a rounded fp64 product of the unrounded scales"
+    assert bits(scale) == bits(before(reciprocal=quant.scale)) == word(1.0 / fp32(quant.scale)), "the fp32 reciprocal, rounded once"
+
+    # the bits of the element against the element as it was made before, and against the value written out without a tensor
+    # (the fp64 product of two fp32 values is exact, and an fp64 quotient rounded to fp32 is the fp32 quotient): at the
+    # scales of this module's stand-in tests, at the seeded model's -- as its recipe states them and as its checkpoint
+    # holds them, in fp32 --, and over drawn fp32 values of the magnitudes scales have
+    specs = {spec.name: spec for spec in model.tensor_specs()}
+    recipe = (specs["layers.0.mlp.gate_proj.input_scale"].mean, specs["layers.0.mlp.gate_proj.weight"].scale, specs["layers.0.mlp.down_proj.input_scale"].mean)
+    assert all(isinstance(value, float) and 0.0 < value < 1.0 for value in recipe), recipe
+    generator = torch.Generator().manual_seed(11)
+    drawn = torch.exp(torch.empty(3, 256).uniform_(-16.0, 3.0, generator=generator)).tolist()  # fp32 values, each a Python float exactly
+    products = [(0.017857142857142856, 0.013), (1.0, 1.0), recipe[:2], (fp32(recipe[0]), fp32(recipe[1])), *zip(drawn[0], drawn[1])]
+    reciprocals = [0.0625, 1.0 / 3.0, 1.0, recipe[2], fp32(recipe[2]), *drawn[2]]
+    other = fe.SwigluFp4DecodeBlock(row, model, DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": "cpu"})
+    for pair in products:
+        element = other._scalar("cpu", product=pair)
+        assert bits(element) == bits(before(product=pair)) == word(fp32(pair[0]) * fp32(pair[1])), pair
+        assert other._scalar("cpu", product=pair) is element, pair
+    for value in reciprocals:
+        element = other._scalar("cpu", reciprocal=value)
+        assert bits(element) == bits(before(reciprocal=value)) == word(1.0 / fp32(value)), value
+        assert other._scalar("cpu", reciprocal=value) is element, value
+    wide = [fp32(a) * fp32(b) for a, b in products] + [1.0 / fp32(value) for value in reciprocals]  # each result in fp64
+    rounded = sum(fp32(value) != value for value in wide)
+    assert len(products) == 260 and len(reciprocals) == 261 and rounded >= 500, "values whose fp32 result is a rounding, not a value every form holds exactly"
+
+
+@pytest.mark.cpu_only_test
 def test_the_gate_ups_twin_and_its_band_on_stated_tensors():
     """The fused gate / up step evaluated in fp64 with its error bound, and the band its entry is judged with: the entry's
     documented contract, an interval.  The terms of the bound are those of the entry's own suite.  The kernel's chain in

@@ -3085,7 +3085,7 @@ class SwigluFp4DecodeBlock(EntryBlock):
     operand_block = "add_norm_quantize"
     layout_kernels = (Kernel("pytorch", "PyTorch"),)
     _twin = None
-    _scalars = None  # (kind, values, device) -> the one-element fp32 tensor the kernel reads: built once per value, never inside a later step
+    _scalars = None  # (kind, values, device) -> the one-element fp32 tensor the kernel reads: filled on the device once per value, never inside a later step
 
     def _geometry(self):
         from cudnn.gemm import SwigluGeometry
@@ -3168,9 +3168,14 @@ class SwigluFp4DecodeBlock(EntryBlock):
         return self._twin
 
     def _scalar(self, device, product=None, reciprocal=None):
-        """One fp32 element the kernel reads, formed on the host once per value: the fp32 product of two static scales
-        (``product``: the pair), or the fp32 reciprocal of one, correctly rounded (``reciprocal``: the global scale of 4-bit
-        codes whose consumer reads ``code * block scale * scale``)."""
+        """One fp32 element the kernel reads, made once per value: the fp32 product of two static scales (``product``: the
+        pair), or the fp32 reciprocal of one, correctly rounded (``reciprocal``: the global scale of 4-bit codes whose
+        consumer reads ``code * block scale * scale``).  The value is formed on the host, in fp32 -- one rounding, the
+        kernel's operand bit for bit -- and written on the device by a fill of that value: a launch on the current stream,
+        like the call's own.  A host tensor copied over would wait for the stream, inside the first call that meets a scale
+        the first launch did not have.  The fill is the launch in front of the entry's, and the kernel reads both elements
+        below its wait for that launch (the entry's page: they may be the predecessor's outputs); what it reads ahead of
+        the wait, the weight and its block scales, no fill writes."""
         import torch
 
         from .torch_ref import fp32_product
@@ -3183,7 +3188,8 @@ class SwigluFp4DecodeBlock(EntryBlock):
                 value = fp32_product(*product)
             else:
                 value = torch.ones(1, dtype=torch.float32) / torch.tensor([float(reciprocal)], dtype=torch.float32)
-            self._scalars[key] = value.to(device)
+            # an fp32 value is a Python float exactly, and that float is the fp32 value again: the element has the host value's bits
+            self._scalars[key] = torch.full((1,), value.item(), dtype=torch.float32, device=device)
         return self._scalars[key]
 
     def _outputs(self, rows: int, device):
