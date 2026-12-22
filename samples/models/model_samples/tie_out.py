@@ -261,6 +261,25 @@ step stays inside the band.  The line of the step also prints the state's rms ra
 of the reference state, at the worst call -- as a second, averaged view of the same comparison: one flipped head barely moves
 it, an error of the wiring moves it to order one.  It is printed, not gated.
 
+The SiLU behind the step's conv is judged in front of that band, by a bar of its own, wherever the kernel hands the check
+its values there (``cudnn.GdnDecodeFused`` and ``cudnn.GdnVerifyFused``, in the form that writes them).  The kernel adds the
+four rounded products in fp32 and forms ``x / (1 + exp(-x))`` in four fp32 operations, two of them approximate, then rounds
+ONCE to bf16.  Its fp32 value stands a few fp32 units from the exact one, so its bf16 value is the one rounding of the
+exact value except where that value stands within those few units of the midpoint of two bf16 values: there it is either
+of the two, and no rounding rule of a reference says which.  One such element is a whole bf16 unit of a query, a key or a
+value; where a head's query and key are nearly perpendicular it changes their dot product by a large factor, and the
+delta rule carries that into every row of the head's state: not the event the band behind is stated for, and not an
+error of the kernel.  So the bar is the statement itself (``torch_ref.SiluSite``): on
+the sum the kernel formed, every value is the one rounding, or -- within ``SILU_SITE_BASE + (SILU_SITE_EXPONENTIAL +
+SILU_SITE_PER_SUM |x|) / (1 + exp(x))`` fp32 units of a midpoint, the sum of the documented errors of the four operations
+-- one of the two values around the exact one; every value finite.  A value outside fails the block, the first one named.
+The twin goes on with the kernel's value at the elements within that distance and with the one rounding everywhere
+else (``torch_ref.GdnStepAtSite``), so nothing but those elements enters the reference from the kernel, and the band
+behind keeps every bar and cell it has.  The values are read by one more launch of the step from the state the judged
+call started from; they count as the judged launch's only where that launch returned and left the judged call's
+bytes, which the line of the site counts and gates.  A block that hands no such values is judged as before, against the
+chain's own rounding of that SiLU.
+
 ``gdn_prompt_op``, the band of the recurrence of a whole prompt pass in one call of cuDNN Frontend's gated delta-rule
 operation (``cudnn.linear_attention.gated_delta_net``), is the band that operation's own tests hold it to for bf16
 operands (``test/python/linear_attention/test_la.py``: ``FWD_TOL``, ``STATE_TOL``): the rms of the difference over the rms
@@ -648,6 +667,35 @@ class BlockStats:
     row_cosine: float = 1.0
     row_distance: float = 0.0
     row_beyond: int = 0
+    #: gdn_step, of a kernel that hands the check its values at the SiLU behind its conv (``site_line``): the calls whose values were
+    #: read by one more launch, those of them in which that launch returned and left the bytes of the judged call, and what the
+    #: site's bar counted over them (``torch_ref.SiluSiteCount``).  ``None``: no call of the block was judged at the site
+    site_calls: int = 0
+    site_same: int = 0
+    site: Optional[object] = None
+
+    def site_held(self) -> bool:
+        """Whether the SiLU site of the step holds: no value outside its bar, and every launch that wrote the values returned
+        and left the bytes of the call it stands for.  True where no call was judged at the site."""
+        return self.site is None or (self.site.outside == 0 and self.site_same == self.site_calls)
+
+    def site_line(self) -> str:
+        """Of the band ``gdn_step``, the line under the block's own where its kernel's values at the SiLU behind the conv were
+        judged: what the site's bar counted, and how many of the launches that wrote the values are proven to be the judged
+        launch's.  Gated: a value outside the bar fails the block, with the first such element named.  ``""`` where no
+        call was judged at the site."""
+        if self.site is None:
+            return ""
+        count = self.site
+        distance, bar = count.furthest
+        moved = f" (the furthest {distance:.3f} fp32 units from its midpoint, bar {bar:.3f})" if count.other else ""
+        outside = f"; {count.outside:,} OUTSIDE THE BAR, the first at {count.first}" if count.outside else ""
+        proof = "" if self.site_same == self.site_calls else " -- THE VALUES ARE NOT PROVEN TO BE THE JUDGED LAUNCH'S"
+        return (
+            f"SiLU site: {count.elements:,} values of the kernel against one rounding of the SiLU of its own fp32 sum; {count.in_band:,} within "
+            f"the bar's distance of a midpoint, {count.other:,} of them the other bf16 value{moved}{outside}; the launch that wrote "
+            f"them returned and left the judged call's bytes in {self.site_same:,} of {self.site_calls:,} calls{proof}"
+        )
 
     def worst_cell(self, of: Dict[int, Tuple[float, str]]) -> Tuple[float, str]:
         return min(of.values(), default=(1.0, "no cell"))
@@ -787,6 +835,19 @@ class BlockStats:
         return f"largest distance {self.worst_units:.2f} bf16 units; {share:.1%} of elements differ by one unit{state}{loud}"
 
 
+def silu_site_text() -> str:
+    """The bar of the SiLU behind the conv of the fused linear-attention step, in the words the checks print it in: its
+    constants are the kernel's (``torch_ref.SILU_SITE_BASE`` and those beside it)."""
+    from .providers import torch_ref
+
+    base, exponential, per_sum = torch_ref.SILU_SITE_BASE, torch_ref.SILU_SITE_EXPONENTIAL, torch_ref.SILU_SITE_PER_SUM
+    return (
+        "every value the kernel writes behind its conv is finite and the one rounding to bf16 of the exact SiLU x / (1 + exp(-x)) of its "
+        f"own fp32 sum x, or, within {base:g} + ({exponential:g} + {per_sum:g} |x|) / (1 + exp(x)) fp32 units of the midpoint of the two bf16 "
+        "values around that SiLU, either of the two; the reference takes the kernel's value there and the one rounding everywhere else"
+    )
+
+
 def _smallest(counts: torch.Tensor, total: int, layer: int) -> Tuple[float, str]:
     """The cell with the fewest counted elements of ``counts`` ``[sequences, value heads]``: its share of ``total`` and its name."""
     at = int(counts.argmin())
@@ -863,6 +924,14 @@ class BlockTap:
         compared = tuple(t.clone() for t in _tensors(block.compared(out)))
         after = self._save(holders)
         if independent:
+            if hasattr(ref, "at_site"):  # a twin that takes one site of the step from the kernel: handed what the kernel wrote there
+                # one more launch from the state the judged call started from, by the block's form that writes those values.  They
+                # belong to the judged launch where this one returned and left the same bytes: counted here, gated with the site
+                self._load(holders, before)
+                values, again = block.site_values(*operands)
+                stats.site_calls += 1
+                stats.site_same += int(bytes_equal(compared, block.compared(again)) and bytes_equal(after, self._save(holders)))
+                ref.at_site(values, f"layer {layer}, step {self.step}")
             self._load(holders, before)
             if hasattr(ref, "anchor"):  # a reference block that follows a kernel through a step of several tokens: handed what the kernel left
                 ref.anchor = after
@@ -978,8 +1047,14 @@ class BlockTap:
             cells.calls += tokens  # token steps: a call of a step of several tokens is that many
             stats.cell_bytes[layer] = _smallest(cells.equal, cells.calls * dim, layer)
             stats.cell_state[layer] = _smallest(cells.inside, cells.calls * dim * dim, layer)
+            counted = getattr(twin, "site_count", None)  # of a twin that took the SiLU site from the kernel: what the site's bar counted
+            if counted is not None:
+                if stats.site is None:
+                    stats.site = type(counted)()
+                stats.site.add(counted)
             stats.ok = (
-                stats.finite
+                stats.site_held()
+                and stats.finite
                 and stats.equal_bytes > GDN_EQUAL_BYTES * stats.total_bytes
                 and stats.state_inside > GDN_STATE_SHARE * stats.state_elements
                 and stats.worst_cell(stats.cell_bytes)[0] > GDN_CELL_BYTES
@@ -1921,8 +1996,12 @@ def _block_lines(tap: BlockTap, precision: str, what: str = "") -> Tuple[bool, i
         lines = [f"  blocks            {what}no provider block to judge: every block of this run is the reference chain itself    REPORTED"]
     for name, s in judged.items():
         lines.append(f"    {name:<22} {s.calls:>4} calls  {s.line()}  [band: {s.band}]  {_verdict(s.ok)}")
+        if s.site_line():  # the kernel's values at the SiLU behind the conv, under the line of the step: a bar of its own, gated
+            lines.append(f"      {s.site_line()}    {_verdict(s.site_held())}")
     for band in dict.fromkeys(s.band for s in judged.values()):  # each band's text once, on a line of its own
         lines.append(f"    band {band}: {BANDS[band]}")
+    if any(s.site is not None for s in judged.values()):  # ... and the bar of the site
+        lines.append(f"    SiLU site: {silu_site_text()}")
     return blocks_ok, len(judged), lines
 
 

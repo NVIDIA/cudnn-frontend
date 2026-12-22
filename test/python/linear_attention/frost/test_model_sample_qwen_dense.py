@@ -5997,3 +5997,253 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     )
     assert min(judged["position"] for judged in data["checks"]["judged_positions"]) == tokens, "no position of the prompt is a decode step of a request"
     assert data["statistics"]["time_to_first_token"]["value"] > 0 and data["protocol"]["first_timed_position"] == tokens
+
+
+#: the operands of one call of the fused linear-attention step that put its SiLU at midpoints, as source: the program of the device
+#: cell and the host case below run the same text.  Every conv weight is one, so the sum of a channel is its newest history tap
+#: plus the token's own row -- two bf16 values whose sum is exact in fp32.  Five sums put the exact SiLU within one fp32 unit of
+#: the midpoint of two bf16 values (``SITE_SUMS``).  Two of them are an element of a key whose head has a query nearly
+#: perpendicular to it (``SITE_PAIRS``): the dot product of the two has one sign with one bf16 value around that SiLU and the
+#: other sign with the other, so which value stands there is the sign of every output byte of the head's value heads.  The
+#: other three stand in a head whose values are zero.  Every other sum is zero or far from a midpoint; the gates and the scale
+#: put each output of the two heads near the middle of an 8-bit code
+SITE_OPERANDS = '''
+SITE_SUMS = {
+    "13717/8192": (1.671875, 21 / 8192),
+    "24177/8192": (2.9375, 113 / 8192),
+    "-479/8192": (-478 / 8192, -1 / 8192),
+    "58557/131072": (0.4453125, 189 / 131072),
+    "5883/16384": (0.357421875, 27 / 16384),
+}
+#: (key head, the element of the key near a midpoint, its sum, the query there, a second element, its query, its key, the gate)
+SITE_PAIRS = (
+    (9, 100, "13717/8192", 0.059814453125, 37, -0.306640625, 0.53125, 4.0),
+    (10, 85, "24177/8192", 0.05908203125, 21, -0.349609375, 0.84375, 4.40625),
+)
+SITE_INERT = ((3, "q", 5, "-479/8192"), (3, "q", 6, "58557/131072"), (3, "k", 7, "5883/16384"))  # (key head, part, element, sum)
+SITE_VALUE, SITE_SCALE = 1.0, 0.078
+
+
+def site_operands(model, device):
+    """``(x, z, hidden, slot_ids, params, slots)`` of one decode step of one sequence on a fresh state, as a plan hands them."""
+    import torch
+    from model_samples.providers import GdnParams, split_qkvz
+    from model_samples.state import RecurrentSlots
+
+    g = model.geometry
+    keys, heads, width, taps = g.la_key_heads, g.la_value_heads, g.la_head_dim, g.la_conv_width - 1
+    qkv, ratio = (2 * keys + heads) * width, heads // keys
+    bf16 = dict(dtype=torch.bfloat16, device=device)
+    x, z = split_qkvz(torch.zeros((1, qkv + heads * width), **bf16), qkv, heads, width)
+    slots = RecurrentSlots(torch.zeros((2, heads, width, width), dtype=torch.float32, device=device), torch.zeros((2, taps, qkv), **bf16))
+
+    def put(part, head, element, addends):
+        channel = {"q": 0, "k": keys * width, "v": 2 * keys * width}[part] + head * width + element
+        x[0, channel] = addends[0]
+        if len(addends) == 2:
+            slots.conv_storage[1, -1, channel] = addends[1]
+
+    for head, at, name, query, second, second_query, second_key, gate in SITE_PAIRS:
+        put("k", head, at, SITE_SUMS[name])
+        put("q", head, at, (query,))
+        put("q", head, second, (second_query,))
+        put("k", head, second, (second_key,))
+        for value_head in range(head * ratio, (head + 1) * ratio):
+            x[0, (2 * keys + value_head) * width : (2 * keys + value_head + 1) * width] = SITE_VALUE
+            z[0, value_head] = gate
+    for head, part, at, name in SITE_INERT:
+        put(part, head, at, SITE_SUMS[name])
+    scale = torch.tensor([SITE_SCALE], dtype=torch.float32, device=device)
+    params = GdnParams(
+        keys,
+        heads,
+        width,
+        torch.ones((qkv, taps + 1), **bf16),
+        torch.zeros(heads, dtype=torch.float32, device=device),
+        torch.zeros(heads, **bf16),
+        torch.ones(width, **bf16),
+        torch.zeros((2 * heads, g.hidden), **bf16),
+        scale,
+        float(scale),
+    )
+    return x, z, torch.zeros((1, g.hidden), **bf16), torch.arange(1, 2, dtype=torch.int32, device=device), params, slots
+'''
+
+
+SITE_PROGRAM = """
+import faulthandler, sys
+faulthandler.dump_traceback_later({deadline}, exit=True)
+sys.path.insert(0, {package_root!r})
+import cudnn
+assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
+import torch
+sys.path.insert(0, {models!r})
+import model_samples
+from model_samples import blocks, tie_out
+from model_samples.qwen_dense import QwenDense
+{helpers}
+
+DEVICE = "cuda:0"
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+try:
+    model = QwenDense.reduced()
+    options = {{"device": DEVICE, "check_kernels": False, "reference_precision": "fp64"}}
+    plan, reference = (blocks.plan(model.provider_table, model.regimes, DEVICE, 1, 1, stack, model=model, options=options) for stack in ("fe-cublas", "reference"))
+    block = plan["linear_attention.step"]
+    block.compile(1, 1)
+except NotImplementedError as error:
+    say(f"[site] SKIP {{error}}")
+    raise SystemExit(0)
+say(f"[site] {{model_samples.check_environment().header()}}")
+say(f"[site] {{block.entry}} against {{type(block.twin(reference['linear_attention.step'])).__name__}}")
+tap = tie_out.BlockTap(plan, reference)
+tap("linear_attention.step", 0, block, site_operands(model, DEVICE))
+held, judged, lines = tie_out._block_lines(tap, "fp64")
+for line in lines:
+    say(line)
+passed = held and judged == 1
+say("[site] PASS" if passed else "[site] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+
+@pytest.mark.L0
+def test_the_fused_step_holds_its_band_where_sums_of_its_conv_put_the_silu_at_a_midpoint():
+    """One call of the fused linear-attention decode step (``cudnn.GdnDecodeFused``, the row of the stack ``fe-cublas``) on
+    operands that put the SiLU behind its conv within one fp32 unit of the midpoint of two bf16 values at five elements
+    (``SITE_OPERANDS``), judged the way a run judges a call (``SITE_PROGRAM``, a fresh interpreter).  At two of the five,
+    which bf16 value stands there is the sign of every output byte of three value heads.  The kernel forms that SiLU
+    in fp32 through two approximate instructions and may write either value; a reference that rounds by a rule of its
+    own agrees with it only where the rule names the value the kernel wrote at both, and differs by every byte of
+    three value heads at each where it does not.  The call holds its band, and the line of the site under it says
+    how the five were written: all of them within the bar's distance of a midpoint, every value inside the bar, and
+    the launch that wrote the values returned the judged call's bytes.  Skipped where the plan declines the GPU:
+    uncovered, not passing."""
+    key = "model sample qwen_dense: the fused linear-attention step at sums that put its SiLU at a midpoint"
+    out = _program(SITE_PROGRAM, "[site]", key, "run of the SiLU site", unobserved="RAN (never printed: ", helpers=SITE_OPERANDS)
+    lines = out.splitlines()
+    (step,) = [line for line in lines if line.split()[:1] == ["linear_attention.step"] and "[band: gdn_step]" in line]
+    assert step.split()[1:3] == ["1", "calls"] and step.endswith("[band: gdn_step]  PASS"), step
+    (site,) = [line for line in lines if line.strip().startswith("SiLU site: ") and line.endswith(("    PASS", "    FAIL"))]
+    assert site.endswith("    PASS") and "; 5 within the bar's distance of a midpoint, " in site, site
+    assert "returned and left the judged call's bytes in 1 of 1 calls" in site, site
+    frost_routing.measured(key + ": the site", " ".join(site.split()))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_operands_of_the_silu_site_cell_fail_a_reference_that_rounds_by_a_rule_and_hold_at_the_site(sample):
+    """The operands of the device cell above, without a GPU: a stand-in for the fused step that writes the SiLU behind
+    its conv the way that kernel may -- the one rounding of the exact SiLU of the fp32 sum, or at chosen sums the other
+    bf16 value around it -- runs the chain behind it, and is judged the way a run judges a call.
+
+    * Judged against the reference chain, which rounds that SiLU twice, the stand-in holds its band only where it
+      writes the chain's own value at both sums whose element decides a head.  With the one rounding at both, or the
+      other value at both, every byte of three value heads differs; with the chain's value at neither, of six.
+    * Judged against the twin at the site, it holds its band with every byte equal, whichever of the two values it
+      writes at each of the five sums; the line of the site counts the five and those written as the other value.
+    * The stand-in that writes the other value at a sum far from every midpoint is outside the site's bar, and so is
+      the one whose launch for the site returns other bytes than the judged call: the block fails, with its reason."""
+    from model_samples import blocks, tie_out
+    from model_samples.providers import factories, torch_ref
+    from model_samples.qwen_dense import QwenDense
+
+    cell: dict = {}
+    exec(SITE_OPERANDS, cell)
+    model = QwenDense.reduced()
+    facts = blocks.DeviceFacts((10, 0), "stated device", 148, 0, 0)
+    options = {"reference_precision": "fp64", "device": "cpu"}
+    sums = {name: sum(addends) for name, addends in cell["SITE_SUMS"].items()}
+    for name, addends in cell["SITE_SUMS"].items():
+        numerator, denominator = (int(part) for part in name.split("/"))
+        assert (
+            all(float(torch.tensor(a).to(torch.bfloat16)) == a for a in addends)
+            and float(torch.tensor(addends[0]) + torch.tensor(addends[1])) == numerator / denominator
+        )
+
+    class Writes:
+        """The SiLU site of the stand-in: the one rounding, or at the sums of ``other`` the other bf16 value."""
+
+        def __init__(self, other):
+            self.other, self.values = other, None
+
+        def take(self, total):
+            nearest, second, _, _, _ = torch_ref.silu_site_bracket(total)
+            moved = torch.zeros_like(total, dtype=torch.bool)
+            for value in self.other:
+                moved |= total == value
+            self.values = torch.where(moved, second, nearest)
+            return self.values
+
+    def judged(other=(), at_site=True, returns=None):
+        class Step(torch_ref.GdnDecodeStep):
+            def run(self, x, z, hidden, slot_ids, params, slots):
+                site = Writes(other)
+                return site, torch_ref.gdn_decode_step(x, z, hidden, slot_ids, params, slots, self.eps, self.acc, site=site)
+
+            def __call__(self, *operands):
+                return self.run(*operands)[1]
+
+            def site_values(self, *operands):
+                site, out = self.run(*operands)
+                return site.values, out if returns is None else returns(out)
+
+            if at_site:
+
+                def twin(self, reference):
+                    return torch_ref.GdnStepAtSite(reference.row, reference.model, reference.facts, reference.options)
+
+        plan, reference = (
+            blocks.plan(
+                model.provider_table,
+                model.regimes,
+                facts,
+                1,
+                1,
+                stack,
+                model=model,
+                options=options,
+                factories=dict(factories(), **{"fe.gdn_decode_fused": Step}),
+            )
+            for stack in ("fe-cublas", "reference")
+        )
+        tap = tie_out.BlockTap(plan, reference)
+        tap("linear_attention.step", 0, plan["linear_attention.step"], cell["site_operands"](model, "cpu"))
+        (stats,) = tap.stats.values()
+        return stats, tie_out._block_lines(tap, "fp64")
+
+    heads, width = model.geometry.la_value_heads // model.geometry.la_key_heads, model.geometry.la_head_dim
+    decides = [sums[pair[2]] for pair in cell["SITE_PAIRS"]]
+    # (1) against the chain's two roundings, which name the other value at the first of the two sums and the one rounding at the second
+    for other, differing in (((), 1), (decides, 1), (decides[1:], 2), (decides[:1], 0)):
+        stats, (held, _, lines) = judged(other, at_site=False)
+        assert stats.site is None and stats.total_bytes - stats.equal_bytes == differing * heads * width, (other, stats.line())
+        assert held == (differing == 0) and not any("SiLU site" in line for line in lines), lines
+    # (2) at the site: every byte equal whichever value stands at each of the five, and the line counts them
+    for other in ((), decides, decides[:1], decides[1:], list(sums.values())):
+        stats, (held, count, lines) = judged(other)
+        assert held and count == 1 and stats.ok and stats.equal_bytes == stats.total_bytes and stats.state_inside == stats.state_elements, (other, lines)
+        (line,) = [line for line in lines if line.strip().startswith("SiLU site: ") and line.endswith(("    PASS", "    FAIL"))]
+        assert f"; 5 within the bar's distance of a midpoint, {len(other)} of them the other bf16 value" in line and "in 1 of 1 calls" in line, line
+        assert (stats.site.elements, stats.site.in_band, stats.site.other, stats.site.outside) == (model.geometry.qkv_channels, 5, len(other), 0)
+        assert lines[-1].strip() == f"SiLU site: {tie_out.silu_site_text()}" and lines[1].endswith("[band: gdn_step]  PASS"), lines
+    # (3) outside the bar: the other value far from a midpoint -- the sum of the values' channels --, and a launch that is not the judged one
+    stats, (held, _, lines) = judged([cell["SITE_VALUE"]])
+    planted = heads * len(decides) * width
+    assert not held and not stats.ok and stats.site.outside == planted and stats.site.other == 0, lines
+    (line,) = [line for line in lines if line.strip().startswith("SiLU site: ") and line.endswith(("    PASS", "    FAIL"))]
+    assert (
+        line.endswith("    FAIL")
+        and f"{planted:,} OUTSIDE THE BAR, the first at layer 0, step 0, row 0, channel " in line
+        and lines[1].endswith("[band: gdn_step]  FAIL")
+    ), lines
+    flipped = lambda out: type(out)(out.codes ^ 1, out.scale)  # noqa: E731
+    stats, (held, _, lines) = judged(returns=flipped)
+    assert not held and not stats.ok and (stats.site_same, stats.site_calls, stats.site.outside) == (0, 1, 0)
+    (line,) = [line for line in lines if line.strip().startswith("SiLU site: ") and line.endswith(("    PASS", "    FAIL"))]
+    assert line.endswith("    FAIL") and "in 0 of 1 calls -- THE VALUES ARE NOT PROVEN TO BE THE JUDGED LAUNCH'S" in line, line

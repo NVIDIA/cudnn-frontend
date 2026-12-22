@@ -415,6 +415,10 @@ def serves_floor(installed: str, floor: tuple) -> bool:
 
 #: the entries of the process, one per (entry, device, geometry, form): an entry compiles once per form, and every session shares it
 _ENTRIES: dict = {}
+#: the forms of the fused linear-attention steps that also write their values at the SiLU behind the conv (the entries' ``debug=True``),
+#: one per (entry, device, geometry, form): what the block check launches beside a judged call (``site_values``).  Kept apart from
+#: ``_ENTRIES``: no session runs on them, and the call log numbers the entries of a run
+_SITE_ENTRIES: dict = {}
 #: rows -> device bytes the first launch of that form took outside PyTorch's allocator in this process, as measured
 _FIRST_LAUNCH: dict = {}
 #: the (sequences, tokens) step shapes of the fused verify step that were launched in this process
@@ -667,19 +671,22 @@ class GdnDecodeFusedBlock(EntryBlock):
         # one launch: the entry zeroes the tickets of one size with one ``torch.zeros``, once per stream of a capture
         return (RecordingOnly(f"the fill of the reader tickets of {self.entry}", TICKET_FILL, (self.entry, id(tickets), size), launches=1),)
 
-    def _build(self, device):
+    def _build(self, device, dumps: bool = False):
+        """The entry of this row's form on ``device``.  ``dumps``: its form that also writes its values at the SiLU behind the
+        conv (``debug=True``), with the same arguments -- the entry of ``site_values``, never of a run."""
         import torch
 
         g = self.model.geometry
         device = torch.device(device)
         key = (str(device), g.la_key_heads, g.la_value_heads, g.hidden, self.model.norm_eps, tuple(self.row.form))
-        if key not in _ENTRIES:
+        entries = _SITE_ENTRIES if dumps else _ENTRIES
+        if key not in entries:
             cudnn = self._cudnn()
             from cudnn.linear_attention.frost import GdnGeometry
 
             geometry = GdnGeometry(g.la_key_heads, g.la_value_heads, g.hidden)
-            _ENTRIES[key] = cudnn.GdnDecodeFused(device, eps=self.model.norm_eps, geometry=geometry, **self._arguments())
-        return _ENTRIES[key]
+            entries[key] = cudnn.GdnDecodeFused(device, eps=self.model.norm_eps, geometry=geometry, **self._arguments(), **({"debug": True} if dumps else {}))
+        return entries[key]
 
     def _scratch(self, sequences: int, tokens: int):
         import torch
@@ -747,6 +754,30 @@ class GdnDecodeFusedBlock(EntryBlock):
         except NotImplementedError as error:
             raise RuntimeError(f"cudnn.GdnDecodeFused declined the operands of this step: {error}") from error
         return ScaledTensor(qout.view(torch.uint8).view(x.shape[0], -1), params.out_scale_value)
+
+    def twin(self, reference):
+        """The reference block this adapter is compared with: the step's chain with the SiLU behind the conv taken at the
+        kernel's own site (``torch_ref.GdnStepAtSite``) -- the block check hands it what ``site_values`` returns."""
+        from .torch_ref import GdnStepAtSite
+
+        return GdnStepAtSite(reference.row, reference.model, reference.facts, reference.options)
+
+    def site_values(self, x, z, hidden, slot_ids, params, slots):
+        """What the kernel writes at the SiLU behind its conv for the operands of a call: one more launch of the step, by the
+        entry's form that also writes those values (``debug=True``, built with this row's arguments) -> ``(values,
+        result)``.  ``values`` is ``[rows, channels]`` bf16, a copy; ``result`` is what that launch returned, as
+        ``__call__`` returns it.  The launch updates the state as the step does: the caller restores the state the
+        judged call started from in front of it and holds ``result`` and the state it leaves to the judged call's, byte
+        for byte -- the proof that the values are those of the launch it judges.  Not a call of a run: the call log and
+        the kernel check read the entry of ``__call__``."""
+        import torch
+
+        entry, rows = self._build(x.device, dumps=True), int(x.shape[0])
+        try:
+            qout = entry(*self._operands(x, z, hidden, slot_ids, params, slots))
+        except NotImplementedError as error:
+            raise RuntimeError(f"cudnn.GdnDecodeFused declined the operands of this step in its form that writes the SiLU site: {error}") from error
+        return entry.outputs(rows)["convout"].clone(), ScaledTensor(qout.view(torch.uint8).view(rows, -1), params.out_scale_value)
 
 
 #: the rows of a pass (sequences x tokens) one call of the chain's last rounding takes at most, where a pass rounds the
@@ -1214,19 +1245,22 @@ class GdnVerifyFusedBlock(EntryBlock):
         size = self._step_of(rows)[0] * entry.geometry.TICKET_STRIDE
         return (RecordingOnly(f"the fill of the reader tickets of {self.entry}", TICKET_FILL, (self.entry, id(tickets), size), launches=1),)
 
-    def _build(self, device, site: str = ""):  # one form per row: the call site is not read
+    def _build(self, device, site: str = "", dumps: bool = False):  # one form per row: the call site is not read
+        """The entry of this row's form on ``device``.  ``dumps``: its form that also writes its values at the SiLU behind the
+        conv (``debug=True``), with the same arguments -- the entry of ``site_values``, never of a run."""
         import torch
 
         g = self.model.geometry
         device = torch.device(device)
         key = ("gdn_verify_fused", str(device), g.la_key_heads, g.la_value_heads, g.hidden, self.model.norm_eps, tuple(self.row.form))
-        if key not in _ENTRIES:
+        entries = _SITE_ENTRIES if dumps else _ENTRIES
+        if key not in entries:
             cudnn = self._cudnn()
             from cudnn.linear_attention.frost import GdnGeometry
 
             geometry = GdnGeometry(g.la_key_heads, g.la_value_heads, g.hidden)
-            _ENTRIES[key] = cudnn.GdnVerifyFused(device, eps=self.model.norm_eps, geometry=geometry, **self._arguments())
-        return _ENTRIES[key]
+            entries[key] = cudnn.GdnVerifyFused(device, eps=self.model.norm_eps, geometry=geometry, **self._arguments(), **({"debug": True} if dumps else {}))
+        return entries[key]
 
     def _scratch(self, sequences: int, tokens: int):
         import torch
@@ -1321,6 +1355,30 @@ class GdnVerifyFusedBlock(EntryBlock):
         except NotImplementedError as error:
             raise RuntimeError(f"cudnn.GdnVerifyFused declined the operands of this step: {error}") from error
         return ScaledTensor(out.view(torch.uint8).view(rows, -1), params.out_scale_value)
+
+    def twin(self, reference):
+        """The reference block this adapter is compared with: the step's chain with the SiLU behind the conv taken at the
+        kernel's own site, token by token (``torch_ref.GdnStepAtSite``) -- the block check hands it what ``site_values``
+        returns."""
+        from .torch_ref import GdnStepAtSite
+
+        return GdnStepAtSite(reference.row, reference.model, reference.facts, reference.options)
+
+    def site_values(self, x, z, hidden, table, params, slots):
+        """What the kernel writes at the SiLU behind its conv for the operands of a call, as the decode entry's adapter
+        returns it (``GdnDecodeFusedBlock.site_values``): one more launch of the step by the entry's form that also
+        writes those values -> ``(values, result)``, ``values`` ``[rows, channels]`` bf16 in the step's row order."""
+        import torch
+
+        self._held(table)
+        entry, rows = self._build(x.device, dumps=True), int(x.shape[0])
+        out = torch.empty((rows, params.value_heads, params.head_dim), dtype=torch.float8_e4m3fn, device=x.device)
+        try:
+            entry(*self._operands(x, z, hidden, table, params, slots), out)
+        except NotImplementedError as error:
+            raise RuntimeError(f"cudnn.GdnVerifyFused declined the operands of this step in its form that writes the SiLU site: {error}") from error
+        values = entry.outputs(*(int(n) for n in table.indices.shape))["convout"].clone()
+        return values, ScaledTensor(out.view(torch.uint8).view(rows, -1), params.out_scale_value)
 
 
 def attention_block_geometry(model):

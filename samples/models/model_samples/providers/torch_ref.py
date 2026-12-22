@@ -11,9 +11,13 @@ the matmul precision mode of the environment, and a small accumulation error can
 linear-attention step rounds its gate logits, its rows in front of the gated norm and its gated norm to bf16 ONCE from
 that precision (:func:`round_bf16`), and so does the twin of a prompt pass on its entries for its gated norm: a cast of
 an fp64 tensor rounds twice, and takes the even bf16 neighbour of a value near a midpoint whichever side the value
-stands on.  The SiLU behind the step's conv is the exception: the kernel's output goes through fp32 there, so the
-reference rounds that value to fp32 and the fp32 value to bf16 (:func:`silu_rounded_to_fp32`) -- two roundings, in the
-step and in the twin of a pass alike.
+stands on.  The SiLU behind the step's conv is the exception.  The reference chain rounds that value to fp32 and the
+fp32 value to bf16 (:func:`silu_rounded_to_fp32`) -- two roundings, in the step and in the twin of a pass alike: a
+rule of its own, which is what it computes wherever it serves a block.  No rounding rule is what the fused step
+writes there: that kernel forms the SiLU in fp32 through two approximate instructions, a few fp32 units from the exact
+value, so where the exact value stands that near the midpoint of two bf16 values it writes either of them.  The twin
+of the fused step therefore holds the kernel's own values at that site to the site's bar and goes on with them
+(:func:`silu_site_bracket`, :class:`SiluSite`, :class:`GdnStepAtSite`).
 
 A block that runs here is not fast and is not meant to be: one launch per PyTorch operator, temporaries allocated per call.
 """
@@ -549,10 +553,13 @@ def gate_up_bound(qx, weight: Dequantized, rows_per_chunk: int = 4096):
 def silu_rounded_to_fp32(total: torch.Tensor) -> torch.Tensor:
     """The SiLU behind the causal conv of a linear-attention layer, rounded to fp32: the SiLU of the conv's sum
     ``total`` is evaluated in the precision of ``total``, as every value of the reference is, and that value is rounded
-    to fp32 -> an fp32 tensor, which the caller rounds to bf16.  Two roundings, the order the kernel's output goes
-    through: the fused decode step holds this value in fp32 before it rounds it to bf16, and the causal-conv operation
-    rounds an fp32 value as well.  It is the one value of the step the reference does not take from its accumulation
-    precision to bf16 in a single rounding.  Where it matters: a sum of four bf16 values is often exactly the midpoint
+    to fp32 -> an fp32 tensor, which the caller rounds to bf16.  Two roundings, the order a kernel's output goes
+    through that holds this value in fp32 before it rounds it to bf16.  It is the rule of the reference chain, the one
+    value of the step it does not take from its accumulation precision to bf16 in a single rounding -- and it is not
+    the value of the fused step at every element: that kernel's fp32 value is a few fp32 units from the correctly
+    rounded one, so near the midpoint of two bf16 values it writes either of them, which neither one rounding nor two
+    reproduce (:func:`silu_site_bracket`: the bar its values are held to where a check compares them).  Where the
+    rule matters: a sum of four bf16 values is often exactly the midpoint
     of two bf16 values, and from a sum of 17 on the SiLU lies less than half an fp32 unit under its argument.  The fp32
     value then IS that midpoint and its rounding takes the even neighbour.  One rounding of the fp64 value takes the
     lower neighbour for as long as that value still lies under the midpoint, so the two orders return different bf16
@@ -562,7 +569,136 @@ def silu_rounded_to_fp32(total: torch.Tensor) -> torch.Tensor:
     return F.silu(total).float()
 
 
-def gdn_conv(x, slot_ids, p, slots, acc, rounded: bool = True) -> torch.Tensor:
+#: the bar of the SiLU behind the conv of the fused linear-attention step (``cudnn.GdnDecodeFused``, ``cudnn.GdnVerifyFused``): how
+#: far the kernel's fp32 value can stand from the exact SiLU ``x / (1 + exp(-x))`` of its own fp32 sum ``x``, in fp32 units of
+#: that value -- ``BASE + (EXPONENTIAL + PER_SUM * |x|) / (1 + exp(x))``.  The kernel forms it in four fp32 operations, and the
+#: terms are their documented errors (the PTX manual; one fp32 unit of a value is at least ``2**-24`` of it): the product
+#: ``x * -log2(e)`` rounds once and its constant is 0.224 units off, which the base-2 exponential multiplies by ``|x|`` (``PER_SUM``);
+#: ``ex2.approx`` is within 2 units of the correctly rounded exponential, so 2.5 of the exact one, and a unit there is up
+#: to ``2**-23`` of the value (``EXPONENTIAL``); the denominator ``1 + exp(-x)`` takes both scaled by ``exp(-x) / (1 + exp(-x))``
+#: and rounds once; and ``div.full`` is within 2 units of the correctly rounded quotient (``BASE``: its 5 and the 1 of the
+#: denominator's rounding).  Below ``FLOOR`` the kernel's exponential may overflow fp32 and the bound does not hold: there
+#: the value is held to its sign and its magnitude alone.  Not tolerances of this sample: they move only with that kernel
+SILU_SITE_BASE = 6.0
+SILU_SITE_EXPONENTIAL = 5.0
+SILU_SITE_PER_SUM = 1.25
+SILU_SITE_FLOOR = -88.5
+
+
+def conv_sum_fp32(taps: torch.Tensor, x: torch.Tensor, cw: torch.Tensor) -> torch.Tensor:
+    """The sum the fused linear-attention step hands its SiLU, bit for bit: ``taps`` ``[rows, channels, history]`` and the
+    token's rows ``x`` ``[rows, channels]`` times the conv weight ``cw`` ``[channels, history + 1]``, every product
+    rounded to bf16 and added in fp32 from +0, the oldest tap first and the token's own row last -> ``[rows, channels]``
+    fp32.  Every operation is one IEEE rounding, so a host forms the kernel's value; the reference chain adds the same
+    products in its accumulation precision, where the sum is exact, and the two differ wherever an fp32 addition
+    rounds."""
+    weight = cw.float()
+    products = (taps.float() * weight[:, : taps.shape[-1]]).to(BF16).float()
+    total = torch.zeros_like(products[..., 0])
+    for tap in range(products.shape[-1]):
+        total = total + products[..., tap]
+    return total + (x.float() * weight[:, -1]).to(BF16).float()
+
+
+def silu_site_bracket(total: torch.Tensor):
+    """The SiLU of the fp32 sum ``total`` (:func:`conv_sum_fp32`) as the bar of the fused step's site holds it: ``(nearest,
+    other, margin, limit, low)``.  The exact value ``x / (1 + exp(-x))`` is formed in fp64 on the fp32 sum; ``nearest``
+    is its ONE rounding to bf16, ``other`` the bf16 value on its other side and ``margin`` its distance from the
+    midpoint of the two in fp32 units of the value (:func:`bf16_bracket`).  ``limit`` is, per element, how far the
+    kernel's fp32 value can stand from the exact one (``SILU_SITE_BASE`` and the constants beside it): beyond that
+    distance from the midpoint the kernel writes ``nearest``, within it either of the two.  ``low`` marks the sums
+    below ``SILU_SITE_FLOOR``, where the bound is not stated."""
+    x = total.double()
+    nearest, other, margin = bf16_bracket(x / (1.0 + torch.exp(-x)))
+    limit = SILU_SITE_BASE + (SILU_SITE_EXPONENTIAL + SILU_SITE_PER_SUM * x.abs()) / (1.0 + torch.exp(x))
+    return nearest, other, margin, limit, x < SILU_SITE_FLOOR
+
+
+class SiluSiteCount:
+    """What the bar of the SiLU site counted over the calls it judged: the ``elements``; those of them whose exact value
+    stands within the bar's distance of a midpoint (``in_band``); of those, the ones the kernel wrote as the other
+    neighbour and not as the one rounding (``other``), with the largest distance of such an element from its midpoint
+    in fp32 units and the bar at that element (``furthest``); and the elements outside the bar (``outside``), the
+    first of them named (``first``)."""
+
+    def __init__(self):
+        self.elements = self.in_band = self.other = self.outside = 0
+        self.furthest = (0.0, 0.0)
+        self.first = ""
+
+    def add(self, more: "SiluSiteCount") -> None:
+        self.elements += more.elements
+        self.in_band += more.in_band
+        self.other += more.other
+        self.outside += more.outside
+        self.furthest = max(self.furthest, more.furthest)
+        self.first = self.first or more.first
+
+
+class SiluSite:
+    """The values one launch of the fused linear-attention step wrote at the SiLU behind its conv, held to the site's
+    bar: ``values`` ``[rows, channels]`` bf16 in the step's row order, as the entry's own form that writes them returns
+    them, and ``where``, the call in the words of the check that names an element outside the bar.
+
+    The bar, element by element, on the sum the kernel itself formed (:func:`conv_sum_fp32`): the kernel's value is the
+    ONE rounding to bf16 of the exact SiLU of that sum, except where the exact value stands within the bar's distance
+    of the midpoint of the two bf16 values around it (:func:`silu_site_bracket`); there it is one of the two.
+    Anything else is outside the bar -- a value that is not finite always.  Below ``SILU_SITE_FLOOR`` a value is held
+    to what is left of the statement: finite, not above zero, and no larger in magnitude than the two.
+
+    :meth:`take` returns what the reference goes on with behind the site: the kernel's value wherever it is inside
+    the bar -- which is the one rounding itself at every element away from a midpoint -- and the one rounding where it
+    is not.  So the kernel's value enters the reference at the elements near a midpoint and nowhere else, and an
+    element outside the bar is counted and named, never taken.  ``count`` holds what the calls counted."""
+
+    def __init__(self, values: torch.Tensor, where: str = "", count: Optional[SiluSiteCount] = None, rows=None):
+        self.values, self.where, self.rows = values, where, rows
+        self.count = SiluSiteCount() if count is None else count
+
+    def of(self, rows: torch.Tensor) -> "SiluSite":
+        """The site of the rows ``rows`` of the step alone (a token of a step of several): the same values and count."""
+        return SiluSite(self.values, self.where, self.count, rows)
+
+    def take(self, total: torch.Tensor) -> torch.Tensor:
+        """Judge the kernel's values of these rows against the fp32 sums ``total`` ``[rows, channels]`` and return the
+        values the reference goes on with, bf16."""
+        kernel = self.values if self.rows is None else self.values[self.rows]
+        if kernel.dtype != BF16 or kernel.shape != total.shape:
+            raise ValueError(
+                f"the values at the SiLU site are bf16 [rows, channels] of the step's own rows; got {kernel.dtype} {tuple(kernel.shape)} "
+                f"for sums of shape {tuple(total.shape)}"
+            )
+        nearest, other, margin, limit, low = silu_site_bracket(total)
+        in_band = (margin <= limit) | low
+        bits = _bf16_bits(kernel)
+        rounded_once = bits == _bf16_bits(nearest)
+        magnitude = torch.maximum(nearest.double().abs(), other.double().abs())
+        below = (kernel <= 0) & (kernel.double().abs() <= magnitude)
+        held = torch.isfinite(kernel) & torch.where(low, below, rounded_once | (in_band & (bits == _bf16_bits(other))))
+        moved = held & ~rounded_once & ~low
+        count = self.count
+        count.elements += kernel.numel()
+        count.in_band += int(in_band.sum())
+        count.other += int(moved.sum())
+        if bool(moved.any()):
+            at = int(torch.where(moved, margin, torch.full_like(margin, -1.0)).argmax())
+            count.furthest = max(count.furthest, (float(margin.flatten()[at]), float(limit.flatten()[at])))
+        if not bool(held.all()):
+            count.outside += int((~held).sum())
+            if not count.first:
+                at = int((~held).flatten().int().argmax())
+                row, channel = divmod(at, kernel.shape[1])
+                row = row if self.rows is None else int(self.rows[row])
+                pick = [float(t.flatten()[at]) for t in (kernel, total, nearest, other, margin, limit)]
+                count.first = (
+                    f"{self.where + ', ' if self.where else ''}row {row}, channel {channel}: the kernel wrote {pick[0]!r} for the sum {pick[1]!r}; "
+                    f"one rounding of its SiLU is {pick[2]!r}, the other value around it {pick[3]!r}, {pick[4]:.3f} fp32 units from their "
+                    f"midpoint (bar {pick[5]:.3f})"
+                )
+        return torch.where(held, kernel, nearest)
+
+
+def gdn_conv(x, slot_ids, p, slots, acc, rounded: bool = True, site: Optional[SiluSite] = None) -> torch.Tensor:
     """The causal conv of one token of a gated delta-rule linear-attention layer, for ``rows`` sequences whose slots are
     ``slot_ids``: every tap's product rounded to bf16, their sum over the slot's history and the token's own row, SiLU,
     that value rounded to fp32 (:func:`silu_rounded_to_fp32`), one more rounding, to bf16.  Moves the history of every
@@ -570,13 +706,21 @@ def gdn_conv(x, slot_ids, p, slots, acc, rounded: bool = True) -> torch.Tensor:
     ``rounded=False`` leaves that last rounding to the caller and returns the values as they stand in front of it --
     the fp32 values, held in ``acc``: for a pass that rounds the values of many tokens in one call of
     :func:`round_bf16`, which is elementwise and takes an fp32 value to bf16 in one rounding in either dtype.  The
-    history moves on all the same."""
+    history moves on all the same.
+
+    ``site``, for the twin of a fused step alone, is what that kernel's launch wrote at this SiLU (:class:`SiluSite`):
+    the sum is then formed as the kernel forms it (:func:`conv_sum_fp32`), the kernel's values are held to the site's
+    bar against it and the values the site hands back are returned, bf16 values whatever ``rounded`` says.  Without
+    it nothing here reads a kernel: the chain's own two roundings."""
     idx = slot_ids.long()
     taps = slots.conv[idx].float()
     cw = p.conv_weight.float()
-    conv = (taps * cw[:, : taps.shape[-1]]).to(BF16).to(acc).sum(-1) + (x.float() * cw[:, -1]).to(BF16).to(acc)
-    c = silu_rounded_to_fp32(conv)
-    c = round_bf16(c).to(acc) if rounded else c.to(acc)
+    if site is None:
+        conv = (taps * cw[:, : taps.shape[-1]]).to(BF16).to(acc).sum(-1) + (x.float() * cw[:, -1]).to(BF16).to(acc)
+        c = silu_rounded_to_fp32(conv)
+        c = round_bf16(c).to(acc) if rounded else c.to(acc)
+    else:
+        c = site.take(conv_sum_fp32(taps, x, cw)).to(acc)
     history = slots.conv_storage
     for tap in range(history.shape[1] - 1):
         history[idx, tap] = history[idx, tap + 1]
@@ -644,22 +788,23 @@ def gdn_norm_quantize(o, z, p, eps: float, acc) -> ScaledTensor:
     return ScaledTensor(codes.reshape(o.shape[0], p.value_heads * p.head_dim), p.out_scale_value)
 
 
-def gdn_decode_step(x, z, hidden, slot_ids, p, slots, eps: float, acc, rows: Optional[list] = None) -> ScaledTensor:
+def gdn_decode_step(x, z, hidden, slot_ids, p, slots, eps: float, acc, rows: Optional[list] = None, site: Optional[SiluSite] = None) -> ScaledTensor:
     """One decode step of a gated delta-rule linear-attention layer, for ``rows`` sequences whose slots are ``slot_ids``:
     the causal conv over the slot's history with SiLU (:func:`gdn_conv`), the beta / alpha projection of the normed hidden
     state (:func:`gdn_gates`), the scaled query and key and the state update ``S <- S * decay + ((v - S k) * beta) k^T``
     (:func:`gdn_recurrence`), the gated RMSNorm of ``S q`` and the static 8-bit quantisation (:func:`gdn_norm_quantize`).
     Updates the slot's state and conv history in place and returns the 8-bit output ``[rows, V * D]``.  ``rows``, a
     list, is handed the rows ``S q`` in front of the gated norm, ``[rows, V, D]`` bf16: what a kernel of the recurrence
-    alone returns."""
-    c = gdn_conv(x, slot_ids, p, slots, acc)
+    alone returns.  ``site``: what a fused step's launch wrote at the conv's SiLU, for that kernel's twin
+    (``gdn_conv(site=)``)."""
+    c = gdn_conv(x, slot_ids, p, slots, acc, site=site)
     o = gdn_recurrence(c, gdn_gates(hidden, p, acc), slot_ids, p, slots, acc)
     if rows is not None:
         rows.append(o)
     return gdn_norm_quantize(o, z, p, eps, acc)
 
 
-def gdn_verify_step(x, z, hidden, table: TokenSlots, p, slots, eps: float, acc, anchor=None) -> ScaledTensor:
+def gdn_verify_step(x, z, hidden, table: TokenSlots, p, slots, eps: float, acc, anchor=None, site: Optional[SiluSite] = None) -> ScaledTensor:
     """One verify step of a gated delta-rule linear-attention layer: ``tokens`` decode steps (:func:`gdn_decode_step`) per
     sequence in one call, on rows that are sequence by sequence, each token's state kept in a slot of its own.  A sequence
     starts from the slot of the token the last step kept (``table.accept``) and from the three history columns that
@@ -671,7 +816,9 @@ def gdn_verify_step(x, z, hidden, table: TokenSlots, p, slots, eps: float, acc, 
     ``anchor`` is for the check of a kernel that makes this step in one launch: the state pool as that kernel left it.
     Every token after the first then starts from the state the KERNEL wrote for the token before it, so each token is
     one decode step compared on its own -- the comparison the decode step's band is stated for, in which a rounding
-    that falls on the other side of a midpoint is seen at the token where it happens and not again at every later one."""
+    that falls on the other side of a midpoint is seen at the token where it happens and not again at every later one.
+    ``site`` is for the same check: what that kernel's launch wrote at the conv's SiLU of every row of the step, in the
+    step's row order; token ``t`` of every sequence is judged against its rows of it (``gdn_conv(site=)``)."""
     sequences, tokens = table.sequences, table.tokens
     slot, kept = table.indices.long(), table.accept
     home = slot[:, 0]  # a sequence's history lives in its plain slot
@@ -686,7 +833,8 @@ def gdn_verify_step(x, z, hidden, table: TokenSlots, p, slots, eps: float, acc, 
     for t in range(tokens):
         if anchor is not None and t:
             work.state[1:] = anchor[slot[:, t - 1]]
-        codes.append(gdn_decode_step(xs[:, t], zs[:, t], hs[:, t], ids, p, work, eps, acc).codes)
+        of_token = None if site is None else site.of(torch.arange(sequences, device=x.device) * tokens + t)
+        codes.append(gdn_decode_step(xs[:, t], zs[:, t], hs[:, t], ids, p, work, eps, acc, site=of_token).codes)
         slots.state[slot[:, t]] = work.state[1:]
     slots.conv_storage[home] = torch.cat((last, xs), dim=1)
     return ScaledTensor(torch.stack(codes, dim=1).flatten(0, 1), p.out_scale_value)
@@ -1106,6 +1254,45 @@ class GdnDecodeStep(_Reference):
             return gdn_verify_step(x, z, hidden, slot_ids, params, slots, self.eps, self.acc, pool)
         self.tokens = 1
         return gdn_decode_step(x, z, hidden, slot_ids, params, slots, self.eps, self.acc)
+
+
+class GdnStepAtSite(GdnDecodeStep):
+    """The twin of a fused linear-attention step (``cudnn.GdnDecodeFused``, ``cudnn.GdnVerifyFused``): the reference chain
+    of the step with the SiLU behind its conv taken at the kernel's own site.  That kernel forms the SiLU in fp32
+    through two approximate instructions, so near the midpoint of two bf16 values it writes either of them, and no
+    rounding rule of a reference reproduces which.  One such element is a whole bf16 unit of a query, a key or a value,
+    and the delta rule carries it into whole rows of the state.  So the twin does not guess: the block check hands it,
+    for ONE call, what the entry's own form that writes its values at the site returned for the judged operands
+    (``at_site``), the chain holds every one of them to the site's bar on the sum the kernel formed
+    (:class:`SiluSite`) and goes on with them behind the site.  A value outside the bar is counted and named and the
+    chain goes on with its own rounding there: the band behind the site then sees it as well.  ``site_count`` is what
+    the last call counted; a call that was handed no values raises -- this block computes nothing of its own at the
+    site and is no row of a table."""
+
+    entry = "torch_ref.gdn_decode_step at the kernel's SiLU site"
+    site = None  # set by the block check for ONE call (``at_site``)
+    site_count = None  # of the last call: ``SiluSiteCount``
+
+    def at_site(self, values: torch.Tensor, where: str = "") -> None:
+        """Hand the next call what the kernel wrote at the SiLU site for its operands: ``values`` ``[rows, channels]`` bf16
+        in the step's row order; ``where`` names the call in the sentence of an element outside the bar."""
+        self.site = SiluSite(values, where)
+
+    def __call__(self, x, z, hidden, slot_ids, params, slots):
+        site, self.site = self.site, None
+        if site is None:
+            raise ValueError(
+                "the twin of the fused linear-attention step is handed the kernel's values at the SiLU site for every call "
+                "(GdnStepAtSite.at_site); it was called without them"
+            )
+        anchor, self.anchor = self.anchor, None
+        self.site_count = site.count
+        if isinstance(slot_ids, TokenSlots):
+            self.tokens = slot_ids.tokens
+            pool = None if anchor is None else anchor[0][0]
+            return gdn_verify_step(x, z, hidden, slot_ids, params, slots, self.eps, self.acc, pool, site)
+        self.tokens = 1
+        return gdn_decode_step(x, z, hidden, slot_ids, params, slots, self.eps, self.acc, site=site)
 
 
 class GdnPrompt(_Reference):

@@ -3408,7 +3408,7 @@ def test_the_reference_rounds_an_fp64_value_to_bf16_once():
 def test_the_linear_attention_step_of_the_reference_rounds_the_silu_of_its_conv_twice_and_its_other_values_once(monkeypatch):
     """The four bf16 roundings of the reference's linear-attention step.  Three -- the gate logits, the rows in front of
     the gated norm, the gated norm -- go from the accumulation precision to bf16 in one rounding
-    (``torch_ref.round_bf16``).  The SiLU of the conv takes two, the order the kernel's output goes through: the value
+    (``torch_ref.round_bf16``).  The SiLU of the conv takes two, the chain's own rule at that value: the value
     is rounded to fp32 and that fp32 value to bf16.  On made-up rows wide enough to hold values within half an fp32 unit
     of a midpoint the conv has the bytes of those two roundings, each cast written out, where the single rounding in
     integer arithmetic has others.  A step hands the one function the conv's SiLU as an fp32 value and its other three
@@ -3715,6 +3715,298 @@ def test_the_other_values_of_the_linear_attention_step_keep_their_single_roundin
     coded = codes.view(torch.float8_e4m3fn).double()[0]
     assert torch.equal(coded, torch.tensor([20.0, 22.0, -20.0, 0.0], dtype=f64).repeat(heads)), "the step's codes: those of one rounding"
     assert torch.equal((two_norm.float() / scale).to(torch.float8_e4m3fn).double(), torch.tensor([22.0, 22.0, -22.0, 0.0], dtype=f64).repeat(heads))
+
+
+#: fp32 sums of the conv whose exact SiLU stands within one fp32 unit of the midpoint of two bf16 values, each the sum of two
+#: bf16 values; and sums whose SiLU stands far from every midpoint
+SITE_NEAR = ((1.671875, 21 / 8192), (2.9375, 113 / 8192), (-478 / 8192, -1 / 8192), (0.4453125, 189 / 131072), (0.357421875, 27 / 16384))
+SITE_FAR = (1.0, -2.25, 0.5, 3.0, 17.0, -6.5)
+
+
+def _bf16_beside(value, toward):
+    """The bf16 value next to ``value`` on the side away from ``toward``, its neighbour: by the bit patterns of the three."""
+    from model_samples.providers import torch_ref
+
+    bits, other = torch_ref._bf16_bits(value), torch_ref._bf16_bits(toward)
+    return torch_ref._bf16_from_bits(bits + (bits - other))
+
+
+@pytest.mark.cpu_only_test
+def test_the_bar_of_the_silu_site_holds_one_rounding_and_near_a_midpoint_either_neighbour():
+    """The bar of the SiLU behind the conv of the fused linear-attention step (``torch_ref.SiluSite``) on stated sums: five
+    whose exact SiLU stands within one fp32 unit of the midpoint of two bf16 values and six whose SiLU stands far from
+    every midpoint.  The bracket is the one rounding of the exact value, by this module's integer rounding, and its
+    neighbour; the bar is the sum of the documented errors of the kernel's four fp32 operations, written out here.
+
+    * A value that is the one rounding is inside, and nothing but the elements near a midpoint is counted.
+    * Far from a midpoint the other neighbour is OUTSIDE: counted, named with its call, row and channel, and not taken --
+      the reference goes on with the one rounding.
+    * Near a midpoint a value that is neither of the two is OUTSIDE, on either side of the bracket.
+    * Near a midpoint the other neighbour is inside: counted with its distance and the bar at it, and TAKEN.
+    * A value that is not finite is outside wherever it stands; below the floor of the bar a value is held to its sign
+      and its magnitude."""
+    from model_samples.providers import torch_ref
+
+    bits = torch_ref._bf16_bits
+    total = torch.tensor([a + b for a, b in SITE_NEAR] + list(SITE_FAR), dtype=torch.float32)[None]
+    near, columns = len(SITE_NEAR), total.shape[1]
+    assert all(float(torch.tensor(part).to(torch.bfloat16)) == part for pair in SITE_NEAR for part in pair), "every addend is a bf16 value"
+    nearest, other, margin, limit, low = torch_ref.silu_site_bracket(total)
+    exact = total.double() / (1.0 + torch.exp(-total.double()))
+    assert torch.equal(bits(nearest), bits(_bf16_of_fp64_by_integers(exact))), "the one rounding of the exact SiLU of the fp32 sum"
+    assert bool(((other.double() - exact) * (nearest.double() - exact) < 0).all()), "and the bf16 value on its other side"
+    assert bool((torch.abs(bits(nearest) - bits(other)) == 1).all()), "the two are neighbours"
+    assert (torch_ref.SILU_SITE_BASE, torch_ref.SILU_SITE_EXPONENTIAL, torch_ref.SILU_SITE_PER_SUM, torch_ref.SILU_SITE_FLOOR) == (6.0, 5.0, 1.25, -88.5)
+    # the bar: the division (2 units of the correctly rounded quotient: 2.5 of the exact one, a unit up to 2**-23 of the value) and the
+    # denominator's own rounding; then, by the denominator's share exp(-x) / (1 + exp(-x)), the exponential (2.5 units again) and the
+    # product in front of it (its rounding and its constant: 1.224 units of 2**-24, times |x| through the exponential)
+    for column in range(columns):
+        x = float(total[0, column])
+        share = math.exp(-x) / (1.0 + math.exp(-x))
+        assert float(limit[0, column]) == pytest.approx((2 * 2.5 + 1.0) + share * (2 * 2.5 + 1.25 * abs(x)), rel=1e-12)
+    assert float(torch_ref.silu_site_bracket(torch.zeros(1, 1))[3]) == 8.5 and float(torch_ref.silu_site_bracket(torch.full((1, 1), 40.0))[3]) == pytest.approx(
+        6.0
+    )
+    assert bool((margin[0, :near] < 1.0).all()) and bool((margin[0, near:] > 1000.0).all()) and not bool(low.any())
+    assert bool((margin[0, :near] < limit[0, :near]).all()), "the five stand inside the bar's distance"
+
+    def judged(values):
+        site = torch_ref.SiluSite(values, "the call")
+        return site.take(total), site.count
+
+    taken, count = judged(nearest.clone())
+    assert (count.elements, count.in_band, count.other, count.outside, count.furthest, count.first) == (columns, near, 0, 0, (0.0, 0.0), "")
+    assert torch.equal(bits(taken), bits(nearest))
+    for column in range(columns):
+        values = nearest.clone()
+        values[0, column] = other[0, column]
+        taken, count = judged(values)
+        if column >= near:  # far from a midpoint: outside, named, and the reference goes on with the one rounding
+            assert (count.in_band, count.other, count.outside) == (near, 0, 1), column
+            said = f"the call, row 0, channel {column}: the kernel wrote {float(other[0, column])!r} for the sum {float(total[0, column])!r}; one rounding of its SiLU is "
+            assert count.first.startswith(said + repr(float(nearest[0, column]))) and count.first.endswith(f"(bar {float(limit[0, column]):.3f})"), count.first
+            assert torch.equal(bits(taken), bits(nearest)), "a value outside the bar is not taken"
+        else:  # near a midpoint: inside, counted with its distance, and taken
+            assert (count.in_band, count.other, count.outside, count.first) == (near, 1, 0, ""), column
+            assert count.furthest == (float(margin[0, column]), float(limit[0, column]))
+            assert torch.equal(bits(taken), bits(values)) and not torch.equal(
+                bits(taken), bits(nearest)
+            ), "the kernel's value is what the reference goes on with"
+        for third in (_bf16_beside(other[0, column], nearest[0, column]), _bf16_beside(nearest[0, column], other[0, column])):  # neither of the two
+            values = nearest.clone()
+            values[0, column] = third
+            taken, count = judged(values)
+            assert (count.other, count.outside) == (0, 1) and f"channel {column}: the kernel wrote {float(third)!r}" in count.first, (column, count.first)
+            assert torch.equal(bits(taken), bits(nearest))
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            values = nearest.clone()
+            values[0, column] = bad
+            taken, count = judged(values)
+            assert (count.other, count.outside) == (0, 1) and torch.equal(bits(taken), bits(nearest)), (column, bad)
+    counted = torch_ref.SiluSiteCount()
+    for column in (0, 1):  # the count of several calls: the furthest of them, the first named element
+        values = nearest.clone()
+        values[0, column] = other[0, column]
+        values[0, near + column] = other[0, near + column]
+        counted.add(judged(values)[1])
+    assert (counted.elements, counted.in_band, counted.other, counted.outside) == (2 * columns, 2 * near, 2, 2)
+    assert counted.furthest == max((float(margin[0, c]), float(limit[0, c])) for c in (0, 1)) and f"channel {near}: " in counted.first
+    # below the floor the kernel's exponential may be infinite and its value a zero: the sign and the magnitude are what is left
+    deep = torch.tensor([[-90.0, -88.25]])
+    nearest, other, margin, limit, low = torch_ref.silu_site_bracket(deep)
+    assert low.tolist() == [[True, False]] and float(nearest[0, 0]) < 0
+    for value, outside in ((-0.0, 0), (float(nearest[0, 0]), 0), (0.0, 0), (2 * float(nearest[0, 0]), 1), (-float(nearest[0, 0]), 1), (float("nan"), 1)):
+        values = nearest.clone()
+        values[0, 0] = value
+        site = torch_ref.SiluSite(values)
+        taken = site.take(deep)
+        assert (site.count.in_band, site.count.other, site.count.outside) == (1, 0, outside), value
+        assert torch.equal(bits(taken), bits(nearest if outside else values))
+    with pytest.raises(ValueError, match="the values at the SiLU site are bf16 .rows, channels. of the step's own rows"):
+        torch_ref.SiluSite(nearest.float()).take(deep)
+    with pytest.raises(ValueError, match="the values at the SiLU site are bf16 .rows, channels. of the step's own rows"):
+        torch_ref.SiluSite(nearest[:, :1]).take(deep)
+
+
+class _SiteRecorder:
+    """A stand-in for the site of a fused step that keeps what the chain hands it: per call of ``take`` the rows it was
+    asked for and the sums, and returns the one rounding of their SiLU."""
+
+    def __init__(self, calls=None, rows=None):
+        self.calls, self.rows = [] if calls is None else calls, rows
+
+    def of(self, rows):
+        return _SiteRecorder(self.calls, rows)
+
+    def take(self, total):
+        from model_samples.providers import torch_ref
+
+        self.calls.append((self.rows, total.clone()))
+        return torch_ref.silu_site_bracket(total)[0]
+
+
+@pytest.mark.cpu_only_test
+def test_the_conv_of_a_step_at_the_silu_site_hands_the_site_the_fp32_sum_in_the_kernels_order(monkeypatch):
+    """``gdn_conv(site=)``: the sum the site is handed is formed as the fused step forms it -- every product rounded to bf16
+    and added in fp32 from +0, the oldest tap first, the token's row last (``torch_ref.conv_sum_fp32``), here against
+    the same additions written out one by one -- and on rows wide enough that fp32 additions round, it is not the
+    chain's exact sum of the same products everywhere.  The conv returns what the site hands back, in the accumulation
+    precision, and moves the history on.  Without a site the conv is the chain's own: two roundings of the SiLU of
+    the exact sum, and nothing is asked of a site."""
+    import numpy
+    import torch.nn.functional as F
+    from model_samples.providers import GdnParams, torch_ref
+    from model_samples.state import RecurrentSlots
+
+    generator = torch.Generator().manual_seed(11)
+    draw = lambda *shape: torch.randn(*shape, generator=generator).to(torch.bfloat16)  # noqa: E731
+    channels, taps = 1 << 16, 3
+    wide = GdnParams(1, 1, 1, draw(channels, taps + 1), None, None, None, None, None)
+    start = draw(2, taps, channels)
+    x, one_slot = draw(1, channels), torch.ones(1, dtype=torch.int32)
+    products = torch.cat((start[1].T.float() * wide.conv_weight[:, :taps].float(), (x[0].float() * wide.conv_weight[:, -1].float())[:, None]), dim=1)
+    rounded = products.to(torch.bfloat16).float().numpy()
+    in_order = numpy.zeros(channels, dtype=numpy.float32)
+    for tap in range(taps + 1):
+        in_order = (in_order + rounded[:, tap]).astype(numpy.float32)
+    exact = rounded.astype(numpy.float64).sum(-1)
+    assert int((in_order.astype(numpy.float64) != exact).sum()) > 0, "the control: on these rows an fp32 addition rounds somewhere"
+    recorder = _SiteRecorder()
+    slots = RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone())
+    conv = torch_ref.gdn_conv(x, one_slot, wide, slots, torch.float64, site=recorder)
+    ((rows, handed),) = recorder.calls
+    assert rows is None and handed.dtype == torch.float32 and torch.equal(handed[0], torch.from_numpy(in_order)), "the kernel's own sum, bit for bit"
+    assert torch.equal(torch_ref.conv_sum_fp32(start[1].T[None].float(), x, wide.conv_weight), handed)
+    assert conv.dtype == torch.float64 and torch.equal(
+        conv, torch_ref.silu_site_bracket(handed)[0].double()
+    ), "what the site hands back, in the accumulation precision"
+    assert torch.equal(slots.conv_storage[1], torch.cat((start[1][1:], x))), "and the history moved on by the row"
+    slots = RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone())
+    monkeypatch.setattr(torch_ref, "conv_sum_fp32", lambda *_: pytest.fail("the chain's own conv forms no fp32 sum"))
+    own = torch_ref.gdn_conv(x, one_slot, wide, slots, torch.float64)
+    assert torch.equal(
+        own[0], F.silu(torch.from_numpy(exact)).float().to(torch.bfloat16).double()
+    ), "without a site: the chain's two roundings of the exact sum"
+
+
+@pytest.mark.cpu_only_test
+def test_the_twin_of_the_fused_step_goes_on_with_the_kernels_values_at_the_silu_site(monkeypatch):
+    """``torch_ref.GdnStepAtSite``, the twin of the fused linear-attention step, on a small layer whose first five conv
+    channels of every row hold sums near a midpoint.  It computes nothing of its own at the site: a call that was
+    handed no values raises, and the values are for one call.  Handed the one rounding everywhere, it returns the
+    chain behind that rounding.  The recurrence is handed the kernel's value wherever it is inside the bar -- the other
+    neighbour at an element near a midpoint -- and the twin's own rounding at an element outside it, which the count
+    names by the step's row.  A step of several tokens per sequence judges token ``t`` of every sequence against its
+    rows of the values, which are in the step's row order."""
+    from types import SimpleNamespace
+
+    from model_samples.providers import GdnParams, torch_ref
+    from model_samples.state import RecurrentSlots, TokenSlots
+
+    bits = torch_ref._bf16_bits
+    generator = torch.Generator().manual_seed(13)
+    draw = lambda *shape, dtype=torch.bfloat16: torch.randn(*shape, generator=generator).to(dtype)  # noqa: E731
+    keys, heads, width, hidden, taps, near = 2, 4, 16, 48, 3, len(SITE_NEAR)
+    channels = (2 * keys + heads) * width
+    weight = draw(channels, taps + 1) * 0.3
+    weight[:near] = torch.tensor([0.0, 0.0, 1.0, 1.0])  # the first channels: the newest tap plus the row
+    layer = GdnParams(
+        keys,
+        heads,
+        width,
+        weight,
+        draw(heads, dtype=torch.float32) * 0.5,
+        draw(heads) * 0.5,
+        1 + 0.2 * draw(width),
+        draw(2 * heads, hidden) * hidden**-0.5,
+        torch.tensor([0.05]),
+        0.05,
+    )
+    twin = torch_ref.GdnStepAtSite(SimpleNamespace(key="torch_ref.gdn_decode_step"), SimpleNamespace(norm_eps=1e-6), None, {"reference_precision": "fp64"})
+    assert twin.entry == "torch_ref.gdn_decode_step at the kernel's SiLU site" and isinstance(twin, torch_ref.GdnDecodeStep)
+
+    def operands(rows, history):
+        x, start = draw(rows, channels), draw(*history, channels)
+        x[:, :near] = torch.tensor([pair[0] for pair in SITE_NEAR])
+        return x, start
+
+    def of_the_recurrence(run):
+        seen, real = [], torch_ref.gdn_recurrence
+        monkeypatch.setattr(torch_ref, "gdn_recurrence", lambda c, *rest: (seen.append(c.clone()), real(c, *rest))[1])
+        out = run()
+        monkeypatch.setattr(torch_ref, "gdn_recurrence", real)
+        return out, seen
+
+    # (1) the decode step: three rows, each in its slot
+    rows = 3
+    x, start = operands(rows, (rows + 1, taps))
+    start[1:, -1, :near] = torch.tensor([pair[1] for pair in SITE_NEAR])
+    rest = (draw(rows, heads, width), draw(rows, hidden), torch.arange(1, rows + 1, dtype=torch.int32))
+    state = 0.1 * draw(rows + 1, heads, width, width, dtype=torch.float32)
+    pool = lambda: RecurrentSlots(state.clone(), start.clone())  # noqa: E731
+    recorder, slots = _SiteRecorder(), pool()
+    chain = torch_ref.gdn_decode_step(x, *rest, layer, slots, 1e-6, torch.float64, site=recorder)
+    ((_, sums),) = recorder.calls
+    nearest, other, margin, limit, _ = torch_ref.silu_site_bracket(sums)
+    assert (
+        bool((margin[:, :near] < limit[:, :near]).all()) and int((margin <= limit).sum()) == rows * near
+    ), "the five channels of every row, and no other element"
+    with pytest.raises(ValueError, match="is handed the kernel's values at the SiLU site for every call"):
+        twin(x, *rest, layer, pool())
+    twin.at_site(nearest.clone(), "layer 0, step 0")
+    again = pool()
+    out = twin(x, *rest, layer, again)
+    assert torch.equal(out.codes, chain.codes) and torch.equal(again.state, slots.state) and torch.equal(again.conv_storage, slots.conv_storage)
+    assert (twin.site_count.elements, twin.site_count.in_band, twin.site_count.other, twin.site_count.outside, twin.tokens) == (
+        rows * channels,
+        rows * near,
+        0,
+        0,
+        1,
+    )
+    with pytest.raises(ValueError, match="is handed the kernel's values at the SiLU site for every call"):
+        twin(x, *rest, layer, pool())
+    values = nearest.clone()
+    values[1, 2], values[2, near + 3] = other[1, 2], other[2, near + 3]  # one near a midpoint, one far from every midpoint
+    twin.at_site(values, "layer 0, step 0")
+    _, (handed,) = of_the_recurrence(lambda: twin(x, *rest, layer, pool()))
+    expected = nearest.clone()
+    expected[1, 2] = other[1, 2]
+    assert handed.dtype == torch.float64 and torch.equal(
+        handed, expected.double()
+    ), "the kernel's value near the midpoint, the twin's own rounding outside the bar"
+    count = twin.site_count
+    assert (count.in_band, count.other, count.outside) == (rows * near, 1, 1) and count.first.startswith(
+        f"layer 0, step 0, row 2, channel {near + 3}: the kernel wrote "
+    )
+    # (2) a step of three tokens per sequence, two sequences: rows sequence by sequence, a slot per (sequence, token)
+    sequences, tokens = 2, 3
+    table = TokenSlots.build(sequences, tokens, "cpu")
+    x, start = operands(sequences * tokens, (sequences + 1, taps - 1 + tokens))
+    rest = (draw(sequences * tokens, heads, width), draw(sequences * tokens, hidden), table)
+    state = 0.1 * draw(sequences * tokens + 1, heads, width, width, dtype=torch.float32)
+    pool = lambda: RecurrentSlots(state.clone(), start.clone(), tokens)  # noqa: E731
+    recorder, slots = _SiteRecorder(), pool()
+    chain = torch_ref.gdn_verify_step(x, *rest, layer, slots, 1e-6, torch.float64, site=recorder)
+    assert [asked.tolist() for asked, _ in recorder.calls] == [[t, tokens + t] for t in range(tokens)], "token t of every sequence: its rows of the step"
+    sums = torch.empty(sequences * tokens, channels)
+    for asked, total in recorder.calls:
+        sums[asked] = total
+    nearest, other, margin, limit, _ = torch_ref.silu_site_bracket(sums)
+    twin.at_site(nearest.clone(), "layer 0, step 0")
+    again = pool()
+    out = twin(x, *rest, layer, again)
+    assert torch.equal(out.codes, chain.codes) and torch.equal(again.state, slots.state) and torch.equal(again.conv_storage, slots.conv_storage)
+    assert (twin.site_count.elements, twin.site_count.outside, twin.tokens) == (sequences * tokens * channels, 0, tokens)
+    far = int((margin[5] > 1000.0).nonzero()[0])  # an element of sequence 1, token 2, far from every midpoint
+    values = nearest.clone()
+    values[5, far] = other[5, far]
+    twin.at_site(values, "layer 0, step 0")
+    _, handed = of_the_recurrence(lambda: twin(x, *rest, layer, pool()))
+    assert len(handed) == tokens and all(
+        torch.equal(c, nearest[[t, tokens + t]].double()) for t, c in enumerate(handed)
+    ), "the twin's own rounding at every row"
+    assert twin.site_count.outside == 1 and twin.site_count.first.startswith(f"layer 0, step 0, row 5, channel {far}: the kernel wrote ")
 
 
 def _prompt_layer(sequences, tokens, heads, seed=7):

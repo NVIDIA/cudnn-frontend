@@ -3321,21 +3321,55 @@ goes through fp32: a value within half an fp32 unit of the midpoint of two bf16 
 then takes the even neighbour, whichever side it stood on. A difference of that kind would be the reference's own
 rounding, not the kernel's, so the step's reference does not make it at those three.
 
-The SiLU of the conv is the exception: it takes two roundings, because the kernel's value goes through fp32 on its way
-to bf16. The kernel sums the four rounded products in fp32, holds the SiLU as an fp32 value and rounds that value to
-bf16. The reference evaluates the SiLU in its accumulation precision, as it evaluates every value, rounds that value to
-fp32 and the fp32 value to bf16 (`silu_rounded_to_fp32`, in `gdn_conv`): the same two roundings in the same order. At
-this value the difference between one rounding and two is not a rare accident. A sum of four bf16 values is often
+The SiLU of the conv is the exception, in two ways.
+
+The reference chain takes two roundings there. It evaluates the SiLU in its accumulation precision, as it evaluates
+every value, rounds that value to fp32 and the fp32 value to bf16 (`silu_rounded_to_fp32`, in `gdn_conv`): the order of
+a value that goes through fp32 on its way to bf16. That is the chain's own rule, and what it computes wherever it
+serves the block. At this value the difference between one rounding and two is not a rare accident. A sum of four bf16 values is often
 exactly the midpoint of two bf16 values, and from a sum of 17 on the SiLU lies less than half an fp32 unit under its
 argument: the fp32 value is that midpoint and takes the even neighbour. A single rounding of the fp64 value takes the
 lower neighbour for as long as that value still lies under the midpoint, so the two differ wherever the upper neighbour
 is the even one: at every second such midpoint up to 36.375, at every step. From a sum of about 36.7 on, `1 + exp(-x)`
 rounds to 1 in fp64, the fp64 value of the SiLU is the sum itself, and one rounding takes the even neighbour as two do.
 A bf16 step where the two differ is 0.125 or 0.25, and an element of a key or a value that differs by it moves whole
-rows of the state through the delta rule, by far more than the 1e-4 the band counts its share at. A reference with a
-single rounding there would hold the kernel to a value fp32 cannot hold. The twin of a prompt pass on its entries rounds
-the SiLU of its conv the same way (`gdn_conv_rows`) and its gated norm once (`GdnPromptEntries.normed_of`): a pass is
-held against decode steps, so both sides round a value alike.
+rows of the state through the delta rule, by far more than the 1e-4 the band counts its share at. The twin of a prompt
+pass on its entries rounds the SiLU of its conv the same way (`gdn_conv_rows`) and its gated norm once
+(`GdnPromptEntries.normed_of`): a pass is held against decode steps, so both sides round a value alike.
+
+The fused step is held to no rounding rule at that value, because none is what the kernel computes. The kernel adds the
+four rounded products in fp32 and forms `x / (1 + exp(-x))` of that sum in four fp32 operations -- a product, a base-2
+exponential, an addition and a division, the exponential and the division approximate instructions, each documented
+within two units of the correctly rounded result -- and rounds the fp32 value to bf16 once. Its fp32 value stands a few
+fp32 units from the exact SiLU. So its bf16 value is the one rounding of the exact value, except where the exact value
+stands within those few units of the midpoint of two bf16 values: there the kernel writes either of the two, and neither
+one rounding nor two say which. Measured on compute capability 10.0 over the 4.8 million such values of one run of the
+four-layer reduced model at 1 and at 4 sequences: 160 were not the one rounding, 209 were not the two roundings, and
+every one of the 160 stood within one fp32 unit of a midpoint. One such element is a whole bf16 unit of a query, a key or a value. Where the
+query and the key of a head are nearly perpendicular, that unit changes their dot product by a large factor, and the
+delta rule carries it into every row of the head's state and a large part of its output bytes at that step: not an
+error of the kernel, and not the event the band of the step is stated for.
+
+So the step's twin takes that one value from the kernel and holds it to a bar of its own
+(`model_samples/providers/torch_ref.py`: `GdnStepAtSite`, `SiluSite`). The check launches the step once more from the
+state the judged call started from, in the form of the entry that also writes its values behind the conv (`debug=True`,
+with the row's arguments), and counts that launch as the judged one only where it returned the judged call's output
+bytes and left its state, byte for byte. Each value is judged on the sum the kernel formed -- the products added in
+fp32 in the kernel's order, which the reference forms bit for bit. The value must be finite and the one rounding of
+the exact SiLU of that sum, or, where the exact value stands within `6 + (5 + 1.25 |x|) / (1 + exp(x))` fp32 units of
+the midpoint of the two bf16 values around it, one of those two. That distance is the sum of the documented errors of
+the four operations: 6 units far up the positive sums, 8.5 at zero, more below it (17.5 at a sum of -5.2). Measured
+on compute capability 10.0 on sums of -5.2 to 4.9, the kernel's fp32 value stood up to 4.0 fp32 units from the exact
+one, where the bound is 14.7; and the largest distance from a midpoint at a value the kernel wrote as the other of
+the two was 0.996 units, where the bar is 6.4. A value outside the bar fails the block, and the first such element is named with its layer, step, row and channel. The
+reference goes on with the kernel's value at the elements inside that distance and with the one rounding everywhere
+else: nothing else of the kernel enters the reference, and the band behind the site keeps its bars, its cells and its
+text. The line of the site stands under the step's line: the values judged, those within the bar's distance of a
+midpoint, those of them written as the other value with the furthest such distance, and in how many calls the launch
+that wrote the values is proven to be the judged one. What it costs a checked run: one more build of the step's kernel
+per row count, and one more launch of the step per judged call. Both fused steps hand their values this way, the
+decode step and the step of several tokens per sequence; a block that hands none is judged against the chain's two
+roundings.
 
 The gate + quantise entry is not compared with the reference chain of its block but with its twin, the same gate
 written at the kernel's rounding points (`model_samples/providers/torch_ref.py`: `GateQuantizeQuotient`). The reference
