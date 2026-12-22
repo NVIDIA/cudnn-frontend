@@ -4527,7 +4527,9 @@ def step_fwd(case, initial_state=None, window=None, **kw):
 def recorded_plans(monkeypatch):
     """The forward plans that run from here on, each as ``(anchored, split_first, pieces)``."""
     from cudnn.linear_attention.frost import gdn_engine
+    from cudnn.linear_attention.ops import gdp
 
+    monkeypatch.setattr(gdp, "run_gdp_fwd", getattr(gdp.run_gdp_fwd, "__wrapped__", gdp.run_gdp_fwd))
     seen = []
     inner = gdn_engine.CompiledGdn.run
 
@@ -4540,9 +4542,10 @@ def recorded_plans(monkeypatch):
 
 
 def recorded_graph(monkeypatch):
-    """``{"graph", "pack"}`` of the GDP op's last execute from here on."""
+    """``{"graph", "pack"}`` of the GDP op's last execute from here on; every forward runs its Python, none is replayed."""
     from cudnn.linear_attention.ops import gdp
 
+    monkeypatch.setattr(gdp, "run_gdp_fwd", getattr(gdp.run_gdp_fwd, "__wrapped__", gdp.run_gdp_fwd))
     held = {}
     inner = gdp.execute_graph
 
