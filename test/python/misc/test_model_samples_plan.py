@@ -1173,6 +1173,10 @@ def test_the_line_of_a_block_names_one_element_and_a_tensor_of_none_that_one_sid
                 assert not stats.ok and not held, (band, lines)
                 assert lines[1].endswith(f"; {said} OF TENSORS THAT ONE SIDE ALONE HANDED OVER  [band: {band}]  FAIL"), (band, lines)
                 assert (stats.unpaired_tensors, stats.unpaired) == (1, surplus.numel()), (band, lines)
+        stats = tie_out.BlockStats(band, calls=1)
+        tie_out.BlockTap._judge(stats, (ref.clone(),), (ref, one, none), [], [])  # two such tensors in one call: each is counted
+        assert not stats.ok and (stats.unpaired_tensors, stats.unpaired) == (2, 1), (band, stats.line())
+        assert stats.line().endswith("; 1 ELEMENT OF TENSORS THAT ONE SIDE ALONE HANDED OVER"), (band, stats.line())
 
 
 @pytest.mark.cpu_only_test
