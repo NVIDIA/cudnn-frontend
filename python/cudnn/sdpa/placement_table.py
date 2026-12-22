@@ -1984,6 +1984,34 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (576, 512), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
         "ge", 3.0, "sm80_d576_prefill_20261117", "tiles"
     ),
+    # study h200_d576_later_parts_20261222 (H200 700 W, cuDNN 9.24.0.43, FE 2792b6a31b; (576, 512) dense BSHD prefill, MHA and MQA,
+    # causal bottom-right and mask-free, chunks S_q 64-2048 over KV 512-32k and squares 128-8192, on and off the tile; 112 train cells,
+    # the backend's eng8 the only other plan). Changed train cells 0.44-0.57 geomean (worst 0.887); holdout at fresh h_q, scored once,
+    # 0.46-0.57 geomean (worst 0.819), every twin passes.
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
+        "ge", 4.0, "h200_d576_later_parts_20261222", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
+        "ge", 3.0, "h200_d576_later_parts_20261222", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "causal_br", False, "mha", False): Entry(
+        "always", None, "h200_d576_later_parts_20261222"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "causal_br", False, "mha", True): Entry(
+        "always", None, "h200_d576_later_parts_20261222"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "none", False, "gqa", False): Entry(
+        "ge", 25.587, "h200_d576_later_parts_20261222"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "none", False, "gqa", True): Entry(
+        "always", None, "h200_d576_later_parts_20261222"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "none", False, "mha", False): Entry(
+        "ge", 26.587, "h200_d576_later_parts_20261222"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "none", False, "mha", True): Entry(
+        "always", None, "h200_d576_later_parts_20261222"
+    ),
     # study sm80_dense_d128_gqa_v4_split_20261117 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43, FE 0f8b0426d; dense BSHD d128 GQA causal
     # prefill, refit on the 252 v3 cells at the SM80 split fix (FROST timed at the split the fixed planner picks)). On the tile: lead
     # iff launch tiles <= 2^6.453 and KV >= 2^10.5; off it: iff b * h_q * S_q <= 2^13.497. Holdout at 8 fresh head pairs, measured at

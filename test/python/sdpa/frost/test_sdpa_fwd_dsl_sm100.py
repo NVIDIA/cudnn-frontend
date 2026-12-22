@@ -3686,3 +3686,66 @@ class TestSplitCombineZeroWeight:
 
     test_partial_and_chain = staticmethod(_checks.test_zero_weight_partial_and_chain_are_excluded)
     test_replay_and_batch_invariance = staticmethod(_checks.test_zero_weight_replay_and_batch_invariance)
+
+
+def _override_default_plan_case(d_shape, causal, declared):
+    """Dense BSHD bf16 with execute-time overrides, declared at ``declared`` rows and run at 300 (off the KV tile; causal) or
+    256 (mask-free, on it). Rows past the run hold NaN in Q / K / V and a sentinel in O."""
+    import cudnn
+
+    b, hq, hk, d, dv = 1, 4, 4, *d_shape
+    s = 300 if causal else 256
+
+    def make(h, width, fill):
+        t = torch.full((b, declared, h, width), fill, device="cuda", dtype=torch.bfloat16)
+        t[:, :s] = torch.randn(b, s, h, width, device="cuda").to(torch.bfloat16)
+        return t
+
+    q, k, v, o = make(hq, d, float("nan")), make(hk, d, float("nan")), make(hk, dv, float("nan")), make(hq, dv, -7.0)
+    st = lambda h, w: [declared * h * w, w, h * w, 1]  # noqa: E731
+    g = cudnn.pygraph(
+        io_data_type=cudnn.data_type.BFLOAT16,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        is_override_shape_enabled=True,
+    )
+    tq, tk, tv = (g.tensor(dim=[b, h, declared, w], stride=st(h, w), data_type=cudnn.data_type.BFLOAT16) for h, w in ((hq, d), (hk, d), (hk, dv)))
+    to, _ = g.sdpa(q=tq, k=tk, v=tv, generate_stats=False, attn_scale=d**-0.5, use_causal_mask_bottom_right=causal)
+    to.set_output(True).set_dim([b, hq, declared, dv]).set_stride(st(hq, dv)).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.check_support()
+    g.build_plans()
+    tensors = (tq, tk, tv, to)
+    ov = dict(
+        override_uids=[t.get_uid() for t in tensors],
+        override_shapes=[[b, h, s, w] for h, w in ((hq, d), (hk, d), (hk, dv), (hq, dv))],
+        override_strides=[st(h, w) for h, w in ((hq, d), (hk, d), (hk, dv), (hq, dv))],
+    )
+    ws = torch.empty(max(1, g.get_workspace_size(**ov)), device="cuda", dtype=torch.uint8)
+    g.execute({tq: q, tk: k, tv: v, to: o}, ws, **ov)
+    torch.cuda.synchronize()
+    ref = torch.nn.functional.scaled_dot_product_attention(*(x[:, :s].transpose(1, 2).float() for x in (q, k, v)), is_causal=causal).transpose(1, 2)
+    return g, o[:, :s].float(), ref
+
+
+@pytest.mark.skipif(_SM not in (100, 103), reason="the backend misreads dense overrides on cc 10.0 / 10.3")
+@pytest.mark.parametrize(
+    "d_shape,causal,declared",
+    [
+        pytest.param((128, 128), True, 1024, marks=pytest.mark.L0),
+        pytest.param((128, 128), False, 1024, marks=pytest.mark.L1),
+        pytest.param((64, 64), True, 1024, marks=pytest.mark.L1),
+        pytest.param((192, 128), True, 16384, marks=pytest.mark.L1),
+        pytest.param((256, 256), True, 1024, marks=pytest.mark.L1),
+        pytest.param((512, 512), True, 1024, marks=pytest.mark.L1),
+    ],
+)
+def test_dense_override_default_plan_ignores_the_unused_rows(d_shape, causal, declared):
+    """The default plan of a dense override-enabled graph serves a shorter run whose unused rows hold NaN: O's live rows
+    match the reference, and it is a FROST plan."""
+    _require_dsl()
+    g, out, ref = _override_default_plan_case(d_shape, causal, declared)
+    assert not g.get_plan_name_at_index(g._plan_index).startswith("eng")
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
