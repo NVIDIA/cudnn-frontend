@@ -170,6 +170,9 @@ class CfgD256:
     KV_MASK_FORM: int = 0
     # The bias form (0 none, 4 read per lane from GMEM). Append-only.
     BIAS_MODE: int = 0
+    # The batch-invariant class's per-row key mask (graph input ``key_mask``): every walked tile ANDs the row's keep words
+    # into its band. Append-only.
+    KEY_MASK: int = 0
 
 
 def d256_gate_smem_bytes(cfg: CfgD256) -> int:
@@ -271,7 +274,13 @@ def _bi_fields(params: TemplateParams) -> dict:
     split = params.split_kv > 1 and params.bi_om_slots == 0 and not params.thd_varlen
     if params.epilogue_gate or not (fused or split):
         raise ValueError("d256 batch-invariant: the fused fold over a slotted merged-O scratch, or the dense-Q chunk split; no gate")
-    return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(256), BI_OM_SLOTS=int(params.bi_om_slots), BI_WALK_CHUNKS=int(params.bi_walk_chunks))
+    return dict(
+        BI=1,
+        BI_CHUNK_TILES=chunk_tiles(256),
+        BI_OM_SLOTS=int(params.bi_om_slots),
+        BI_WALK_CHUNKS=int(params.bi_walk_chunks),
+        KEY_MASK=int(params.key_mask),
+    )
 
 
 def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:

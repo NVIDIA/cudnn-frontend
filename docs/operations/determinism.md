@@ -1441,8 +1441,8 @@ tolerance of an FP64 reference.
 
 The class differs from the SM90 one and from FlashInfer's batch-invariant attention: bytes are not promised across
 architecture families or across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the
-class. Additive bias, score side outputs, FP8 Q/O and D above 256 are unsupported; the per-row `key_mask` runs on the engines and
-query layouts listed below; FP4_E2M1 K/V runs at D64, D128 and D256 (D256 on SM100 / SM103), and FP8 K/V at D64, D128 and D256 (per-tensor descales only at D256); THD queries run the fused fold. Backward graphs do not take the note.
+class. Additive bias, score side outputs, FP8 Q/O and D above 256 are unsupported; the per-row `key_mask` needs FP16 / BF16
+K/V and runs on the engines and query layouts listed below; FP4_E2M1 K/V runs at D64, D128 and D256 (D256 on SM100 / SM103), and FP8 K/V at D64, D128 and D256 (per-tensor descales only at D256); THD queries run the fused fold. Backward graphs do not take the note.
 
 `batch_invariant="prefill_optimized"` on `pygraph.sdpa` selects a second class for prefill-only deployments (diffusion
 LMs, scoring): each row folds its absolute 128-key tiles in ascending order in one CTA, with no 512-key chunk boundary
@@ -1452,14 +1452,16 @@ dense and THD queries, paged and unpaged K/V, every plan, batch order, isolation
 The two classes are not bitwise compatible: rows of at most 512 keys store the same bytes in both, longer rows differ.
 Pick one class per deployment. `batch_invariant=True` or the note alone is `"decode_optimized"`, the class above.
 
-The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, D64 on 20578, dense or padded queries; D64 and D128 on
-20572 over THD queries; on SM107 the same on 20577 over dense, padded or THD queries, and on 20585 and 20586) keeps the same promise: a row walks the tiles its causal and padding bounds give it whatever its bits,
+The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, D64 on 20578, D256 on 20573 and 20574, dense or padded
+queries; D64 and D128 on 20572 and D256 on 20574 over THD queries; on SM107 D64 and D128 on 20577 over dense, padded or THD
+queries, and on 20585 and 20586) keeps the same promise: a row walks the tiles its causal and padding bounds give it whatever its bits,
 so a row's bytes depend only on its own key set, and a mask equal to the causal pattern stores the causal graph's bytes. THD
 rows store the dense padded rows' bytes. Tested on cc 10.0 across every plan, phases, layouts, CUDA Graph replay and a keyless
-row (`O = +0`, `Stats = -inf`), and with a left band bound and a sink (D64 / D128, and D256 on engine 20573), where a row's
+row (`O = +0`, `Stats = -inf`), and with a left band bound and a sink (D64 / D128 / D256), where a row's
 bytes depend on its key set ANDed with its window. The same holds for a key set with no causal edge and a window, spelled
-as a bottom-right band whose right bound lies past every key (D64 / D128; D256 decode and verify rows on 20573). The D256
-lookahead declines it.
+as a bottom-right band whose right bound lies past every key (D64 / D128; D256 decode and verify rows). D256 prefill runs
+`key_mask` on the lookahead pair (20574, the fused fold), whose rows store the swap-AB decode's bytes; the SM107 lookahead
+(20584) declines it.
 
 ## SM120 batch-invariant SDPA forward
 
