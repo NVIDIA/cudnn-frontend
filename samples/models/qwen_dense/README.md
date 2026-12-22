@@ -1461,7 +1461,8 @@ What differs between the sites (`configs.DRAFT_PROJECTION_SITES`, `configs.DRAFT
 prompt set, with no position of its own. With `page=` it is a pool of pages of that many positions with tables of
 its own (`tokens=`: the rows per sequence of the first pass behind a verify step), which a session builds where a
 block of the drafter's plans asks for one; a pass takes either layout at its own rows per sequence
-(`cache.for_pass(rows / sequences)`), and a pool refuses a row count it has no tables for. The attention of a row
+(`cache.for_pass(rows / sequences)`), and a pool refuses a row count it has no tables for; the call behind a prompt
+pass, which writes through the accessors alone, takes either at any row count (`cache.for_write`). The attention of a row
 reads every position of its sequence from 0 to its
 own, so a position in front that no pass wrote is read as those zeros and nothing refuses it: filling the cache over
 a prompt, one body pass per position, is the caller's. A session with the drafter does it in `prefill`. A step
@@ -2868,11 +2869,15 @@ It also counts the record of the prompt's parts and
 the working memory of ONE pass, the largest a session of the run can feed -- a full chunk, or as many tokens per
 sequence as the session has positions where those are fewer; the sessions of a run feed one after the other --: about
 7.3 GiB at 8,192 rows, where the widest reference multiply holds its sums in fp64, their scaled copy and its result
-beside its operand, and about 1.2 GiB at 1,024 rows, where a chunk of its weight in fp64 is the most. A run that does
-not fit is a SKIP with its estimate, before anything is allocated. Where the block serves the attention layers of a
-pass, the load keeps the in-projection's codes in the block's band order **beside** the copies the layer had: the bf16
-copies of its two projections stay, for the chain the block is judged against, and the working memory of the block's
-declarations is not in the sentence yet.
+beside its operand, and about 1.2 GiB at 1,024 rows, where a chunk of its weight in fp64 is the most. For a session
+with a drafter it also counts the final-norm rows that pass hands over, which the session holds to the end of the
+drafter's call behind the pass (`QwenDense.pass_rows_bytes`: arithmetic on the one tensor, two bytes a row and
+column, 80 MiB at 8,192 rows). The working memory of that call is no term of the sentence: the call runs when the
+pass has returned its own, and each of its two multiplies is narrower than the widest multiply of a pass; no run on
+a GPU has read it. A run that does not fit is a SKIP with its estimate, before anything is allocated.
+Where the block serves the attention layers of a pass, the load keeps the in-projection's codes in the block's band
+order **beside** the copies the layer had: the bf16 copies of its two projections stay, for the chain the block is
+judged against, and the working memory of the block's declarations is not in the sentence yet.
 
 **The prompt record.** The session keeps the whole prompt, the tokens of every `prefill` call, the parts it was fed in and
 one row per part -- the ids of the part's last token, the logits and the ids behind it (`Session.prompt_record`); its
@@ -3165,7 +3170,7 @@ serves, eight here:
 rows of a pass leave a page each for (128 at 8,192 rows, 16 in a session built with `pass_rows=1024`);
 a `pass_rows` that is no whole number from one page to 8,192 rows, or one on route `decode-step`;
 a session with draft tokens and no drafter; a session with a drafter whose prompt would run a block that is not a
-reference chain, or whose drafter's cache is in pages (below); a session of
+reference chain (below); a session of
 several tokens per sequence; a pass of fewer than two tokens, of more than 8,192 rows, or behind a verify step; a
 prompt behind the first step; a token stream of such a run (`tie_out.Stream.of`: its record starts behind the
 prompt); a pass check of a session on route `decode-step`. The program prints the session's refusal as `[00] ERROR
@@ -3183,12 +3188,37 @@ of a draft pass up to its cache write -- a prompt position has no proposal); a p
 of the prompt, on the prompt's decode plan. A prompt of 8,192 tokens is then one pass and one call of the drafter at
 8,191 rows in place of 8,192 decode steps and 8,191 passes of the drafter.
 
+That call has a provider table of its own (`configs.DRAFT_WRITE_PROVIDERS`; as a model of a plan,
+`QwenDenseDrafter.write_model()`): its five blocks, under the names they have in a pass, at 1 to 8,191 rows -- the
+rows of the largest pass but the last. The rows of the drafter's own table serve a pass of the drafter at the row
+counts of a step and say nothing of this call. **Every block of the call is its reference chain in every stack**, and
+its row says so; the lookup is PyTorch's own launch. The session resolves a plan of the call per size of the call,
+as it does for a pass (`Session.write_plan`, by the rows per sequence of the call): the plan of the call behind a
+full chunk with its own plans, printed under the drafter's table with the line `behind a prompt pass the drafter is
+called once, 6 block calls ...` and first launched with the load; the plan of another size in front of the first
+launch of the `prefill` call that meets it. The call names its plan where it is made: behind a part of two tokens
+it has one row, behind a part of the tokens of a verify step and one the rows of that step -- the two row counts
+at which a pass of the drafter is served by the drafter's own plans -- so its rows do not say which plan serves
+it. This is its table in every stack and on every GPU class:
+
+| block | calls per call | provider key | entry [form] |
+|---|---|---|---|
+| token embedding lookup | 1 | `torch.index_select` | torch.index_select |
+| RMSNorm of the embedding rows and of the hidden rows + one quantisation per row over both | 1 | `torch_ref.pre_fc_norm_quantize` | torch_ref.pre_fc_norm_quantize, fallback: reference chain |
+| 8-bit multiply, a scale per weight row and per row of the step | 2 | `torch_ref.linear` | torch_ref.linear, fallback: reference chain |
+| (residual add +) RMSNorm + quantise per row | 1 | `torch_ref.add_norm_quantize` | torch_ref.add_norm_quantize, fallback: reference chain |
+| attention preparation | 1 | `torch_ref.attention_prepare` | torch_ref.attention_prepare, fallback: reference chain |
+
 It is served where every plan the prompt runs -- the passes, the decode step of a part of one token, the drafter's
 -- is reference chains alone, which is read from the plans (no row whose band is not `same`) and not from the name of
-the stack, and where the drafter's cache is one buffer per sequence: a kernel row of the drafter serves the two row
-counts of a step, a pool of pages has the tables of those two, and neither has run at the rows of a part. Elsewhere
-the session is refused where its plans are resolved (`RouteRefused`), by the block and the row, and feeds its prompt
-on route `decode-step`. The comparison is `tie_out.drafted_prompt_checks`: the session against one on route
+the stack: a kernel row of the drafter serves the two row counts of a step and has not run at the rows of a part.
+Elsewhere the session is refused where its plans are resolved (`RouteRefused`), by the block and the row, and feeds
+its prompt on route `decode-step`. The drafter's cache is taken in either layout. A pool of pages has the position
+and slot rows of the two row counts of a step; the call behind a pass has the rows of a part, writes through the
+accessors of the cache and reads no table, so it takes the pool at its own rows without them
+(`PagedKvCache.for_write`), and a block that asked such a pool for the rows of its tables would be refused by the
+count. At calls of 1, 2, 62, 63, 64, 65, 8,190 and 8,191 rows the pool holds, read through the accessors, the
+bytes of one buffer per sequence. The comparison is `tie_out.drafted_prompt_checks`: the session against one on route
 `decode-step`, on one load -- the parts, the position, what every layer stands on, the last row, the first new token,
 the drafter's cache behind the prompt with zeros from the last prompt position on, the window, the greedy ids, the
 kept count and the drafter's proposals of every step behind the prompt, and the drafter's cache at the end --, gated
@@ -3224,8 +3254,9 @@ another GPU class than compute capability 10.0 -- 10.3 and 10.7 wait for a run o
 block has not run on is uncovered, not passing. A prompt longer than one pass in one call of the operation. Any time
 of a kernel row in a pass: the rows were run for what they compute. The working memory of the block in the memory
 sentence, and a load that drops the bf16 copies of the two projections the block multiplies on. A pass in a recorded
-sequence. The route with draft tokens in the program, on a provider stack or with a drafter's cache in pages, and
-any time of it; draft tokens of the caller behind passes. A default that follows the prompt's length.
+sequence. The route with draft tokens in the program or on a provider stack, and any time of it; the drafter's cache
+in pages on the route on a GPU -- the rows that ask for one are kernel rows, so the pool was held at the rows of a
+part on the host alone; draft tokens of the caller behind passes. A default that follows the prompt's length.
 
 ## Who serves each block (stack `fe-cublas`)
 
@@ -3318,12 +3349,26 @@ slot; and any element beyond the cap. One wrong output byte of one head at every
 prints the state's rms ratio (the rms of the difference over the rms of the reference state, at the worst call) as a second
 view of the same comparison; it is printed, not gated.
 
-The reference rounds each value of the step to bf16 once from its fp64 value -- the SiLU of the conv, the gate logits, the
-rows in front of the gated norm, the gated norm (`model_samples/providers/torch_ref.py`: `round_bf16`). A cast of an fp64
-tensor to bf16 goes through fp32: a value within half an fp32 unit of the midpoint of two bf16 values becomes that midpoint
-there and then takes the even neighbour, whichever side it stood on. A difference of that kind would be the reference's
-own rounding, not the kernel's, so the step's reference does not make it. The twin of a prompt pass on its entries
-rounds the SiLU of its conv and its gated norm the same way (`gdn_conv_rows`, `GdnPromptEntries.normed_of`): a pass is
+The reference rounds three values of the step to bf16 once from their fp64 value -- the gate logits, the rows in front of
+the gated norm, the gated norm (`model_samples/providers/torch_ref.py`: `round_bf16`). A cast of an fp64 tensor to bf16
+goes through fp32: a value within half an fp32 unit of the midpoint of two bf16 values becomes that midpoint there and
+then takes the even neighbour, whichever side it stood on. A difference of that kind would be the reference's own
+rounding, not the kernel's, so the step's reference does not make it at those three.
+
+The SiLU of the conv is the exception: it takes two roundings, because the kernel's value goes through fp32 on its way
+to bf16. The kernel sums the four rounded products in fp32, holds the SiLU as an fp32 value and rounds that value to
+bf16. The reference evaluates the SiLU in its accumulation precision, as it evaluates every value, rounds that value to
+fp32 and the fp32 value to bf16 (`silu_rounded_to_fp32`, in `gdn_conv`): the same two roundings in the same order. At
+this value the difference between one rounding and two is not a rare accident. A sum of four bf16 values is often
+exactly the midpoint of two bf16 values, and from a sum of 17 on the SiLU lies less than half an fp32 unit under its
+argument: the fp32 value is that midpoint and takes the even neighbour. A single rounding of the fp64 value takes the
+lower neighbour for as long as that value still lies under the midpoint, so the two differ wherever the upper neighbour
+is the even one: at every second such midpoint up to 36.375, at every step. From a sum of about 36.7 on, `1 + exp(-x)`
+rounds to 1 in fp64, the fp64 value of the SiLU is the sum itself, and one rounding takes the even neighbour as two do.
+A bf16 step where the two differ is 0.125 or 0.25, and an element of a key or a value that differs by it moves whole
+rows of the state through the delta rule, by far more than the 1e-4 the band counts its share at. A reference with a
+single rounding there would hold the kernel to a value fp32 cannot hold. The twin of a prompt pass on its entries rounds
+the SiLU of its conv the same way (`gdn_conv_rows`) and its gated norm once (`GdnPromptEntries.normed_of`): a pass is
 held against decode steps, so both sides round a value alike.
 
 The gate + quantise entry is not compared with the reference chain of its block but with its twin, the same gate
