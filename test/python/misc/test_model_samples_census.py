@@ -3289,6 +3289,9 @@ def test_gate_codes_of_other_rows_than_the_twins_fail_their_block():
         assert lines[1].endswith("; 64 the code of neither  [band: gate_fp8]  FAIL"), lines
     stats, held, lines = judged(nearest[:0].clone(), nearest.clone())
     assert not stats.ok and not held and (stats.total_bytes, stats.equal_bytes, stats.outside) == (128, 64, 64), lines
+    stats, held, lines = judged(nearest.t().clone())  # the twin's count of codes in another shape: 64 rows of one code against its one row of 64
+    assert not stats.ok and not held and (stats.total_bytes, stats.equal_bytes, stats.outside) == (64, 0, 64), lines
+    assert lines[1].endswith("; 64 the code of neither  [band: gate_fp8]  FAIL"), lines
 
 
 @pytest.mark.cpu_only_test
@@ -6069,6 +6072,7 @@ def test_norm_outputs_of_other_rows_than_the_twins_fail_their_block(form):
     assert not stats.ok and not held and stats.outside == whole and lines[1].endswith(f"; {whole} outside  [band: add_norm_quant]  FAIL"), lines
     stats, held, lines = judged({"residual": 0, written[0]: 0})  # the residual stream of a call that fails so is still compared
     assert not stats.ok and not stats.state_equal and "residual stream DIFFERS; " in lines[1], lines
+    assert stats.outside == reference[names.index(written[0])].numel(), lines  # the stream's own elements are in no count: its words say it differs
 
 
 @pytest.mark.cpu_only_test

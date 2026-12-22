@@ -1181,6 +1181,30 @@ def test_a_kernel_row_of_the_smaller_passes_of_which_no_call_was_judged_fails_th
     assert len(of_sides) == 2 and of_sides[1].startswith(of_larger) and of_sides[1].endswith("    PASS"), sized.text()
 
 
+def test_a_judged_call_of_one_kernel_row_does_not_pay_for_another():
+    """What a checked feed owes is counted block by block.  On a plan of a pass with two kernel rows a judged call of one
+    block does not pay for the other: the text names the block without one, alone.  With no call judged it names both,
+    and with a call of each it is empty.  A row the plan keeps for a block that no pass calls is owed nothing in any
+    of them."""
+    from model_samples import tie_out
+
+    rows = {"embedding": "same", "first": "bf16_rounding", "second": "gdn_prompt_op", "kept and never called": "attention_block_extend"}
+    session = SimpleNamespace(
+        pass_model=SimpleNamespace(wiring=lambda: (("embedding", -1), ("first", 0), ("second", 0), ("first", 1))),
+        pass_plans={64: SimpleNamespace(rows={name: SimpleNamespace(band=band) for name, band in rows.items()})},
+    )
+
+    def unjudged(*judged):
+        held = SimpleNamespace(stats={name: tie_out.BlockStats(rows[name], calls=1) for name in judged})
+        return tie_out._unjudged(session, [(0, 64), (64, 64)], held)
+
+    served = "was judged against its twin, and the plan of a pass serves"
+    assert unjudged("first", "second") == ""
+    assert unjudged("first") == f"no call of second {served} it on a kernel row"
+    assert unjudged("second") == f"no call of first {served} it on a kernel row"
+    assert unjudged() == f"no call of first, second {served} them on a kernel row"
+
+
 # ---------------------------------------------------------------------- the kernel check of a pass
 ENGINE = "cudnn_kernel_cutlass_frost_gdn_prefill_bf16_h16x48_d128"
 AROUND = "cudnn_kernel_cutlass_frost_state_snapshot"
