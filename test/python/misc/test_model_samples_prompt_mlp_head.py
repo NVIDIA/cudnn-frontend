@@ -310,6 +310,7 @@ def test_a_short_part_behind_a_steps_override_of_the_gate_up_runs_on_the_row_of_
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     block, entry, chain = "mlp.gate_up", KERNEL["mlp.gate_up"], CHAIN["mlp.gate_up"]
@@ -419,17 +420,20 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     (``Session.fed_blocks``, the list of a performance report and of its first-token line) is read from the plan of
     every part: a short prompt names the entry; a prompt of a full chunk and a short remainder names the block in both
     lists, each time with the passes it is said of; a prompt whose passes are all above 64 rows has the full chunk's
-    lists.  The down multiply and the head, whose rows serve every pass, are named alike for every part, and the
-    in-projection, whose row ends at 32 rows, stands beside the gate / up block with its own passes.  Rows count, not
-    tokens, and the head's quantise entry serves one sequence.  A part behind a step's override is named on the row
-    it ran.  The attention block of a pass, whose row serves every pass of one and of four sequences on the two
-    stacks that run it, is named alike for every part.  Stated device facts, no load."""
+    lists.  The down multiply and the head, whose rows serve every pass, are named alike for every part, and so is the
+    in-projection: its entry serves up to 32 rows and the graph's row behind it every pass above them, a kernel either
+    way.  On the stack of the entries the out-projection is on its chain below the graph's first row count and stands
+    beside the gate / up block with its own passes.  Rows count, not tokens, and the head's quantise entry serves one
+    sequence.  A part behind a step's override is named on the row it ran.  The attention block of a pass, whose row
+    serves every pass of one and of four sequences on the two stacks that run it, is named alike for every part.
+    Stated device facts, no load."""
     from model_samples import Session, TextIO, blocks, loop
     from model_samples.qwen_dense import QwenDense
 
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     gate_up, down, quantise, head = BLOCKS
@@ -451,8 +455,9 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
 
     native = loaded("native")
     nominal = native.pass_blocks()  # of the full chunk: what the table of a pass and the line before the load say
-    assert native.pass_chunk == 8192 and nominal["kernels"] == [recurrence, out_projection, down, attention, quantise, head] and nominal["copies"] == []
-    assert gate_up in nominal["chains"] and in_projection in nominal["chains"], "the full chunk: the gate / up block on its chain"
+    assert native.pass_chunk == 8192 and nominal["kernels"] == [in_projection, recurrence, out_projection, down, attention, quantise, head]
+    assert nominal["copies"] == []
+    assert gate_up in nominal["chains"] and in_projection not in nominal["chains"], "the gate / up block of a full chunk is on its chain"
     # a short prompt: its one pass ran the entry, and the list names it -- the full chunk's names the chain of a pass that did not run
     parts, short = fed(native, 26)
     assert (
@@ -466,36 +471,39 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     assert said == f"of a pass a kernel serves {', '.join(short['kernels'])}; a reference chain serves {', '.join(short['chains'])}"
     assert gate_up not in loop.pass_fallbacks(short) and loop.pass_fallbacks(short) == short["chains"], "blocks on a fallback row remain: no figure of record"
     # 33 to 64 rows: the gate / up entry alone beside the rows of every pass; from 65 rows the full chunk's lists, word for word
-    assert fed(native, 64)[1]["kernels"] == fed(native, 33)[1]["kernels"] == [recurrence, out_projection, gate_up, down, attention, quantise, head]
+    assert (
+        fed(native, 64)[1]["kernels"] == fed(native, 33)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, quantise, head]
+    )
     for tokens, parts in ((65, "65 tokens"), (8192, "8,192 tokens"), (8192 + 65, "8,192 + 65 tokens"), (2 * 8192 + 1, "2 x 8,192 tokens + 1 decode step")):
         assert fed(native, tokens) == (parts, nominal), tokens
     # a full chunk and a short remainder: the block is on its chain in one pass and on its entry in the other, and each list says of which
     parts, both = fed(native, 8192 + 26)
     assert parts == "8,192 + 26 tokens" and both["copies"] == []
-    assert both["kernels"] == [of_passes(in_projection, 26), recurrence, out_projection, of_passes(gate_up, 26), down, attention, quantise, head]
+    # the in-projection is on its entry in the remainder and on the graph in the full chunk: a kernel in both passes, named once
+    assert both["kernels"] == [in_projection, recurrence, out_projection, of_passes(gate_up, 26), down, attention, quantise, head]
     assert both["chains"] == [of_passes(label, "8,192") if label in (in_projection, gate_up) else label for label in nominal["chains"]]
     said = loop.pass_blocks_text(both)
     assert f", {of_passes(gate_up, 26)}, {down}, " in said.split("; ")[0] and f", {of_passes(gate_up, '8,192')}" in said.split("; ")[1]
     assert of_passes(gate_up, "8,192") in loop.pass_fallbacks(both), "the full chunk ran the block on its chain: the time of that prompt is no figure of record"
     # ... a remainder of 33 to 64 tokens: the gate / up block alone is served two ways
     longer = fed(native, 8192 + 40)[1]
-    assert longer["kernels"] == [recurrence, out_projection, of_passes(gate_up, 40), down, attention, quantise, head] and in_projection in longer["chains"]
+    assert longer["kernels"] == [in_projection, recurrence, out_projection, of_passes(gate_up, 40), down, attention, quantise, head]
+    assert in_projection not in longer["chains"]
     assert fed(native, 3 * 8192 + 2)[1]["kernels"][3] == of_passes(gate_up, 2), "three full chunks and a remainder of two tokens: 3 x 8,192 + 2"
     # rows, not tokens: at four sequences a pass of 16 tokens is 64 rows and one of 17 tokens 68; the quantise entry of the head serves one sequence
     four = loaded("native", sequences=4)
-    assert (
-        four.pass_chunk == 2048
-        and four.pass_blocks()["kernels"] == [recurrence, out_projection, down, attention, head]
-        and quantise in four.pass_blocks()["chains"]
-    )
-    assert fed(four, 16)[1]["kernels"] == [recurrence, out_projection, gate_up, down, attention, head] and fed(four, 17)[1] == four.pass_blocks()
+    assert four.pass_chunk == 2048 and four.pass_blocks()["kernels"] == [in_projection, recurrence, out_projection, down, attention, head]
+    assert quantise in four.pass_blocks()["chains"]
+    assert fed(four, 16)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, head] and fed(four, 17)[1] == four.pass_blocks()
     assert fed(four, 8)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, head], "32 rows: both entries"
-    # the stack of the entries alone: the two entries of this branch beside the in-projection's, the recurrence and the attention block;
-    # the multiplies on their chains
+    # the stack of the entries alone: the two entries of this branch beside the in-projection's, the recurrence and the attention block; the
+    # down multiply and the head on their chains; the out-projection on its chain in a pass below 64 rows and on the graph from there on,
+    # named with its passes
     entries = loaded("fe-entries")
-    assert entries.pass_blocks()["kernels"] == [recurrence, attention, quantise] and gate_up in entries.pass_blocks()["chains"]
+    assert entries.pass_blocks()["kernels"] == [in_projection, recurrence, out_projection, attention, quantise] and gate_up in entries.pass_blocks()["chains"]
     assert fed(entries, 26)[1]["kernels"] == [in_projection, recurrence, gate_up, attention, quantise] and {down, head} <= set(fed(entries, 26)[1]["chains"])
-    assert fed(entries, 8192 + 26)[1]["kernels"] == [of_passes(in_projection, 26), recurrence, of_passes(gate_up, 26), attention, quantise]
+    assert fed(entries, 8192 + 26)[1]["kernels"] == [in_projection, recurrence, of_passes(out_projection, "8,192"), of_passes(gate_up, 26), attention, quantise]
+    assert of_passes(out_projection, 26) in fed(entries, 8192 + 26)[1]["chains"], "the remainder ran the out-projection on its chain"
     for stack in ("fe-cublas", "reference"):  # a stack without the rows: no change
         other = loaded(stack)
         assert fed(other, 26)[1] == fed(other, 8192 + 26)[1] == other.pass_blocks(), stack
@@ -516,7 +524,8 @@ def test_stack_native_without_the_library_declines_and_does_not_fall_to_a_chain(
     """Where the plan of a pass is for a device the library launches on and the package is not installed, the row of the
     library's multiply declines by its name: the plan raises, and no chain serves in its place.  The stack that runs
     without the package has no such row.  The first row of the library a plan of a pass meets is the out-projection's
-    8-bit multiply, which declines the same way; with that block on its chain the decline is the 4-bit multiply's."""
+    8-bit multiply in a pass below 64 rows, which declines the same way; with that block on its chain, and from 64
+    rows, where the graph the sample builds serves it, the decline is the 4-bit multiply's."""
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import flashinfer_calls
     from model_samples.qwen_dense import QwenDense, configs
@@ -527,6 +536,11 @@ def test_stack_native_without_the_library_declines_and_does_not_fall_to_a_chain(
     monkeypatch.setattr(flashinfer_calls, "installed", lambda: None)
     out_on_chain = {"projection.fp8.out": "torch_ref.linear"}  # the out-projection's row is not this module's
     for sequences, tokens in ((1, 8192), (1, 64), (4, 16)):
+        with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.mm_fp4 needs .* which is not installed"):
+            plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, sequences, tokens, "native", out_on_chain, model=passes, options={"device": "cpu"})
+        with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.mm_fp4 needs .* which is not installed"):
+            plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, sequences, tokens, "native", model=passes, options={"device": "cpu"})
+    for sequences, tokens in ((1, 63), (1, 33), (4, 10)):  # below the graph's first row count the library's 8-bit multiply is met first
         with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.mm_fp4 needs .* which is not installed"):
             plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, sequences, tokens, "native", out_on_chain, model=passes, options={"device": "cpu"})
         with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.bmm_fp8 needs .* which is not installed"):

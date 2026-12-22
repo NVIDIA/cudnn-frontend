@@ -4658,19 +4658,25 @@ def _block_lines(out, sequences, prompts, stack, kernels=True, attention_layers=
     assert f"[block] the row of attention.prompt: {BLOCK_ROW}, band attention_block_extend, 8 exact launches a call" in lines, "the row of the block"
     with_row = _pass_has_the_kernel_row(lines)  # the recurrence of a linear-attention layer of the pass is on its kernel row too: from the run's own table
     with_library = _pass_has_the_library_row(lines)  # ... and the out-projection of that layer on the library's row: from the same table
+    with_graph = _pass_has_the_graph_rows(lines)  # ... or both projections on the graph the sample builds, where the table of a full pass names it
     behind = _pass_rows_behind(lines)  # ... and the MLP's and the head's blocks on the decode step's kernel rows in a full pass: from the same table
-    rows = sorted([PASS_KERNEL_BLOCK] * with_row + [PASS_OUT_BLOCK] * with_library + ["attention.prompt", *behind])  # the kernel rows every pass of the run has
+    # the kernel rows every pass of the run has.  With the graph the in-projection is on a kernel row at every row count of a pass (its entry
+    # to 32 rows, the graph behind them), and so is the out-projection on the sample's stack (the library's row in front of the graph's first)
+    projections = ([PASS_IN_BLOCK] + [PASS_OUT_BLOCK] * (stack == "native")) if with_graph else [PASS_OUT_BLOCK] * with_library
+    rows = sorted([PASS_KERNEL_BLOCK] * with_row + projections + ["attention.prompt", *behind])
     firsts = [line for line in lines if line.startswith("prompt passes against decode steps (")]
     assert len(firsts) == 2 * len(prompts), firsts
     of_rows = [index for index, line in enumerate(lines) if line.startswith("  blocks of a pass  ")]
     assert len(of_rows) == 2 * len(prompts), [lines[index] for index in of_rows]
     # a comparison: the rows judged under its line are those rows -- and, where the MLP's rows serve, the gate / up's in a pass of at most 64 rows;
-    # and the in-projection's, where a pass has at most 32 rows
+    # and the in-projection's, where a pass has at most 32 rows -- or, with the graph, where the in-projection is among those rows, the
+    # out-projection's from the graph's first row count on the stack of the entries
     short = sorted(["mlp.gate_up", *rows]) if behind else rows
+    some = PASS_OUT_BLOCK if with_graph else PASS_IN_BLOCK
     for index in of_rows:
         end = next((at for at in range(index + 1, len(lines)) if not lines[at].startswith("    ")), len(lines))
         under = sorted(found.group(1) for found in map(PASS_ROW_LINE.match, lines[index + 1 : end]) if found)
-        assert under in (rows, short, sorted([PASS_IN_BLOCK, *rows]), sorted([PASS_IN_BLOCK, *short])), f"the kernel rows of the passes of a prompt: {under}"
+        assert under in (rows, short, sorted({some, *rows}), sorted({some, *short})), f"the kernel rows of the passes of a prompt: {under}"
         counted = f"  blocks of a pass  {len(under)} of {len(under)} kernel row{'s' if len(under) > 1 else ''} of the passes inside their bands against the "
         assert lines[index].startswith(counted) and lines[index].endswith("    PASS"), lines[index]
     judged = [found.groups() for found in map(PASS_ROW_LINE.match, lines) if found and found.group(1) in (PASS_KERNEL_BLOCK, "attention.prompt")]
@@ -5327,9 +5333,10 @@ SEEDED_PROMPT = 26  # the tokens of the seeded prompt: one pass at every sequenc
 PASS_LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
 PASS_KERNEL_BLOCK = "linear_attention.prompt"  # the block the kernel rows of a pass serve: a linear-attention layer over the tokens of a pass
 PASS_KERNEL_ENTRY = "cudnn.linear_attention.gated_delta_net"  # ... and the entry the run's table of a pass names in a kernel row of that block: its recurrence
-PASS_OUT_BLOCK = "projection.fp8.out"  # a block of a pass that the library serves on the sample's stack: the out-projection of a linear-attention layer
+PASS_OUT_BLOCK = "projection.fp8.out"  # a block of a short pass that the library serves on the sample's stack: the out-projection of a linear-attention layer
 PASS_OUT_ENTRY = "flashinfer.gemm.bmm_fp8"  # ... and the call the run's table of a pass names in the row of that block
-PASS_IN_BLOCK = "projection.fp8.in"  # the in-projection of a linear-attention layer: on its entry in a pass of up to 32 rows, on its chain in a full pass
+PASS_IN_BLOCK = "projection.fp8.in"  # the in-projection of a linear-attention layer: on its entry in a pass of up to 32 rows; with the out-projection, on a graph of the sample's own in a full pass
+PASS_GRAPH_ENTRY = "cudnn.pygraph matmul"  # ... and how the entry the run's table of a pass names in the rows of those two blocks begins
 #: the blocks of the MLP and of the head, in the order of the table of a pass: on the decode step's kernel rows on compute capability 10.0 -- the
 #: down multiply and the head on the library's, on the sample's stack; the gate / up on its entry in a pass of up to 64 rows and the quantise of
 #: the head's operand on its entry at one sequence, in the stacks ``native`` and ``fe-entries`` -- and on their chains elsewhere
@@ -5394,6 +5401,23 @@ def _pass_has_the_library_row(lines):
     return False
 
 
+def _pass_has_the_graph_rows(lines):
+    """Whether a table of a pass among a run's lines names the graph the sample builds in the rows of BOTH projections of a
+    linear-attention layer: the table of a full pass on the two stacks that have those rows.  Read as the library's row
+    is: from a table of a pass alone."""
+    inside, found = False, set()
+    for line in lines:
+        if line.startswith("served by ("):
+            inside = " tokens per sequence, cc " in line
+        elif not line.startswith("  "):
+            inside = False  # the table ended: what a run prints behind it is no row of a pass
+        elif inside:
+            columns = re.split(r"\s{2,}", line.strip())
+            if columns[0] in (PASS_IN_BLOCK, PASS_OUT_BLOCK) and any(column.startswith(PASS_GRAPH_ENTRY) for column in columns[1:]):
+                found.add(columns[0])
+    return found == {PASS_IN_BLOCK, PASS_OUT_BLOCK}
+
+
 def _pass_rows_behind(lines):
     """The blocks of the MLP and of the head that a table of a pass among a run's lines names on a kernel row -- the provider
     of the row is not PyTorch --, in the order of ``PASS_BEHIND_BLOCKS``.  Read as the library's row of the out-projection
@@ -5426,19 +5450,46 @@ def _passes_by_provider(lines, with_row):
     return [parts for parts in counted if (PASS_KERNEL_PROVIDER in parts if with_row else parts == PASS_OF_CHAINS.split(" | "))]
 
 
-def _pass_providers(with_row, with_library=False, with_block=False, with_entry=False):
+#: under the table of a pass of one sequence of up to 32 rows on the sample's stack, where every kernel row of a pass serves: the
+#: entries of the in-projection, of the MLP's gate / up and of the head's quantise and the gated attention block; the layer's block;
+#: the library's rows of the out-projection, of the MLP's down multiply and of the head
+PASS_SHORT_NATIVE = "cuDNN FE 4 | cuDNN FE + PyTorch 1 | FlashInfer 3 | fallbacks 1 (PyTorch chains 1) | PyTorch 2 | unverified in CI: 3"
+
+
+def _pass_library_blocks(lines):
+    """The blocks a table of a pass among a run's lines gives to the library, by the table's provider column: read as the
+    library's row of the out-projection is, from a table of a pass alone."""
+    inside, found = False, set()
+    for line in lines:
+        if line.startswith("served by ("):
+            inside = " tokens per sequence, cc " in line
+        elif not line.startswith("  "):
+            inside = False  # the table ended: what a run prints behind it is no row of a pass
+        elif inside:
+            columns = re.split(r"\s{2,}", line.strip())
+            if len(columns) > 2 and columns[2] == "FlashInfer":
+                found.add(columns[0])
+    return found
+
+
+def _pass_providers(with_row, with_library=False, with_block=False, with_entry=False, with_graph=False):
     """The line under the table of a full pass, by what the table names: the kernel row of the recurrence; beside it the
-    library's rows -- of the out-projection, of the MLP's down multiply and of the head, which the sample's stack has together
-    (the in-projection and the MLP's gate / up of a full pass are on their chains: their rows end at 32 and at 64 rows) --;
-    the gated attention block for the attention layer (one chain fewer, one block of cuDNN Frontend more); and the entry of
-    the quantise of the head's operand, which serves a pass of one sequence (one chain fewer and one block more again).  The
-    line counts block kinds, and the two projections are one kind: it stays among the chains with the in-projection."""
+    library's rows -- of the MLP's down multiply and of the head, which the sample's stack has together, and of the
+    out-projection where the graph does not serve it --; the gated attention block for the attention layer (one chain
+    fewer, one block of cuDNN Frontend more); the entry of the quantise of the head's operand, which serves a pass of
+    one sequence (one chain fewer and one block more again); and the graph the sample builds for both projections, one
+    kind of block of cuDNN Frontend's, which stands in front of the recurrence in the table and so in the line (the
+    MLP's gate / up of a full pass is on its chain: its row ends at 64 rows).  The line counts block kinds, and the
+    two projections are one kind: without the graph it stays among the chains with the in-projection."""
     if not with_row:
         return "fallbacks 8 (PyTorch chains 8) | PyTorch 2"
-    entries = (1 if with_block else 0) + (1 if with_entry else 0)  # the blocks of a full pass on an entry of cuDNN Frontend alone
+    library = (2 if with_graph else 3) if with_library else 0
+    entries = (1 if with_graph else 0) + (1 if with_block else 0) + (1 if with_entry else 0)  # the blocks of a full pass on an entry of cuDNN Frontend alone
     chains = 7 - (2 if with_library else 0) - entries
-    counted = ["cuDNN FE + PyTorch 1", *(["FlashInfer 3"] if with_library else []), *([f"cuDNN FE {entries}"] if entries else [])]
-    return " | ".join([*counted, f"fallbacks {chains} (PyTorch chains {chains})", "PyTorch 2", *(["unverified in CI: 3"] if with_library else [])])
+    of_entries = [f"cuDNN FE {entries}"] if entries else []
+    of_library = [f"FlashInfer {library}"] if library else []
+    counted = [*of_entries, "cuDNN FE + PyTorch 1", *of_library] if with_graph else ["cuDNN FE + PyTorch 1", *of_library, *of_entries]
+    return " | ".join([*counted, f"fallbacks {chains} (PyTorch chains {chains})", "PyTorch 2", *([f"unverified in CI: {library}"] if library else [])])
 
 
 def _routed_run(arguments, stack, key=None):
@@ -5635,14 +5686,18 @@ def _routed_asserts(lines, counts, stack, layers=2):
     assert not (with_row and stack == "reference"), "the reference stack has no kernel row"
     with_library = _pass_has_the_library_row(lines)  # ... and so is the library's row of the out-projection: on the sample's stack, where the row serves
     assert not (with_library and stack != "native"), "the library's row of a pass is the sample's stack's alone"
+    with_graph = _pass_has_the_graph_rows(lines)  # ... and the graph's rows of both projections: the table of a full pass, which a run prints
+    assert not (with_graph and stack not in ("native", "fe-entries")), "the graph's rows of a pass are the two provider stacks' that name them"
     # the family's table has the rows of the block on a class and on stacks that have the row of the recurrence: a table that parts the two needs a
     # by-provider line of its own here, and this says so instead of passing on a line nobody derived
     assert with_row or not on_the_block, "a row of the gated attention block without the kernel row of the recurrence: no by-provider line is derived for it"
     # the line under the table of a pass counts what that table names (``_pass_providers``): the library's rows, which every table of a pass of
     # this run names or none does; the gated attention block at the counts a row of it serves; the entry of the head's quantise at one
-    # sequence, in the stacks of the entries, where the recurrence has its row; and the chains alone
+    # sequence, in the stacks of the entries, where the recurrence has its row; the graph of both projections, which every table of a full
+    # pass of this run names or none does; and the chains alone
     on_the_entry = tuple(count for count in counts if count == 1 and with_row and stack in ("native", "fe-entries"))
-    said = {count: f"by provider: {_pass_providers(with_row, with_library, count in on_the_block, count in on_the_entry)}" for count in counts}
+    of_library = bool(_pass_library_blocks(lines))  # with the graph the out-projection is not the library's: the MLP's down multiply and the head are
+    said = {count: f"by provider: {_pass_providers(with_row, of_library, count in on_the_block, count in on_the_entry, with_graph)}" for count in counts}
     for text in dict.fromkeys(said.values()):  # as often as the counts whose table of a pass names those rows
         assert sum(line.strip() == text for line in lines) >= sum(one == text for one in said.values()), f"under the table of a pass: {text}"
     row, chains = (sum(line.strip() == f"by provider: {_pass_providers(*which)}" for line in lines) for which in ((True, with_library), (False,)))
@@ -5650,11 +5705,11 @@ def _routed_asserts(lines, counts, stack, layers=2):
     counted = _passes_by_provider(lines, with_row)
     assert len(counted) >= len(counts), "under the table of a pass, at every count: each block a reference chain or a plain PyTorch call, but its kernel rows"
     assert all(
-        any(part.startswith("FlashInfer ") for part in parts) == with_library for parts in counted
-    ), "the library is counted under a table of a pass that names its row"
+        any(part.startswith("FlashInfer ") for part in parts) == bool(_pass_library_blocks(lines)) for parts in counted
+    ), "the library is counted under a table of a pass that gives it a block"
     assert all(f"by provider: {' | '.join(parts)}" in said.values() for parts in counted), "the whole line under a table of a pass: its kernel rows, its chains"
     alone = [parts for parts in counted if any(part.startswith("cuDNN FE ") and not part.startswith("cuDNN FE + ") for part in parts)]
-    assert on_the_block or on_the_entry or not alone, "a block of cuDNN Frontend alone is counted where a row of the block or of the entry serves"
+    assert on_the_block or on_the_entry or with_graph or not alone, "a block of cuDNN Frontend alone is counted where the block, the entry or the graph serves"
     assert with_row or not row, "the by-provider line of the kernel row is printed where the table names the row, and nowhere else"
     named = sum(line.startswith("  attention.prompt ") and " cuDNN FE " in line and " cudnn.GatedAttentionBlockFwd " in line for line in lines)
     assert named >= len(on_the_block) and (on_the_block or not named), "the table of a pass names the block at the counts a row of it serves, and at no other"
@@ -5679,9 +5734,12 @@ def _routed_asserts(lines, counts, stack, layers=2):
         start = lines.index(f"prompt passes against decode steps ({of}, a prompt of {tokens} tokens fed as {tokens} tokens; {layers} layers)")
         assert lines[start - 1] == f"pass check (the whole prompt of {tokens} tokens; the passes of stack {stack} against decode steps of the reference stack)"
         projections = _projection_rows(stack, sequences, tokens)  # the projections of a linear-attention layer on a kernel row at the rows of this pass
-        assert (PASS_OUT_BLOCK in projections) == with_library, "the library's row serves every row count: the run's table of a pass names it"
+        if with_graph:  # the table of a full pass names the graph: a pass of these rows has the in-projection on its entry or on the graph
+            assert PASS_IN_BLOCK in projections and (PASS_OUT_BLOCK in projections or stack != "native"), "... and on the sample's stack the out-projection too"
+        else:
+            assert (PASS_OUT_BLOCK in projections) == with_library, "the library's row serves every row count: the run's table of a pass names it"
         behind = _projection_rows(stack, sequences, tokens, of=PASS_BEHIND_BLOCKS)  # ... and the MLP's and the head's blocks on a kernel row there
-        assert ("mlp.down" in behind) == ("output_head" in behind) == with_library, "the library's rows of the MLP and the head: with its out-projection's"
+        assert ("mlp.down" in behind) == ("output_head" in behind) == of_library, "the library's rows of the MLP and the head: the table of a pass names them"
         held.append(
             _pass_check_lines(lines, start, with_row, sequences in on_the_block, projections, behind, _pass_kernel_band(lines), _attention_layers(layers))
         )
@@ -5703,12 +5761,13 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
     another count --; it is not found on another class or on the reference stack, where the chain serves.  The table
     prints the entry of a row and never its provider key: a reader that looks for the key finds the row nowhere, and
     the cells then ask a run with the row for the lines of a pass of reference chains.  A line that only quotes the
-    entry, and the row of another block, are no row of the recurrence.  The library's row of the out-projection is read
-    the same way, from a table of a pass alone -- the table of a step names the same call -- and stands under the table
-    of a full pass on the sample's stack, with one provider more on the line under it.  A full pass names the chain of
-    the in-projection, whose row ends at 32 rows: which projections are on a kernel row at the rows of a shorter pass
-    is read from the family's table for a class (``_projection_rows``), here for stated ones.  The band of the
-    recurrence's row is read from the table itself (``_pass_kernel_band``)."""
+    entry, and the row of another block, are no row of the recurrence.  The rows of the two projections are read the
+    same way, from a table of a pass alone: the graph's rows of both under the table of a full pass on the two stacks
+    that name them, and the library's row of the out-projection -- the table of a step names the same call -- under
+    the table of a short pass on the sample's stack, each with the line of providers the cells expect under it.  A
+    full pass names the graph for the in-projection, whose entry row ends at 32 rows: which projections are on a
+    kernel row at the rows of a shorter pass is read from the family's table for a class (``_projection_rows``), here
+    for stated ones.  The band of the recurrence's row is read from the table itself (``_pass_kernel_band``)."""
     paths = list(sys.path)
     sys.path.insert(0, str(MODELS))
     try:
@@ -5733,13 +5792,25 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
             del sys.modules[name]
     assert _pass_has_the_kernel_row(seeded), seeded
     assert len(_passes_by_provider(seeded, True)) == 1 and not _passes_by_provider(seeded, False), seeded
-    # under the table of a full pass, which a run prints: the library's rows on the sample's stack, and nowhere else; the gated attention block
-    # and the entry of the head's quantise in the two checked stacks, at this one sequence, and not in the third; the line under the table
-    # counts what the table names
-    for stack, with_library, with_block, with_entry in (("native", True, True, True), ("fe-entries", False, True, True), ("fe-cublas", False, False, False)):
-        assert _pass_has_the_kernel_row(full[stack]) and _pass_has_the_library_row(full[stack]) == with_library, full[stack]
+    # under the table of a full pass, which a run prints: both projections on the graph on the two stacks that name its rows, and the
+    # library's row of the out-projection nowhere; the library's rows of the MLP's down multiply and of the head on the sample's stack,
+    # and nowhere else; the gated attention block and the entry of the head's quantise in the two checked stacks, at this one sequence,
+    # and not in the third; the line under the table counts what the table names
+    for stack, with_library, with_block, with_entry, with_graph in (
+        ("native", True, True, True, True),
+        ("fe-entries", False, True, True, True),
+        ("fe-cublas", False, False, False, False),
+    ):
+        assert _pass_has_the_kernel_row(full[stack]) and _pass_has_the_graph_rows(full[stack]) == with_graph, full[stack]
+        assert not _pass_has_the_library_row(full[stack]), full[stack]
+        assert _pass_library_blocks(full[stack]) == ({"mlp.down", "output_head"} if with_library else set()), full[stack]
         assert _pass_has_the_block(full[stack]) == with_block, full[stack]
-        assert f"  by provider: {_pass_providers(True, with_library, with_block, with_entry)}" in full[stack], full[stack]
+        assert f"  by provider: {_pass_providers(True, with_library, with_block, with_entry, with_graph)}" in full[stack], full[stack]
+    # ... and under the table of a short pass on the sample's stack the library's row of the out-projection, beside the entry of the
+    # in-projection: the line of a full pass without the graph, with the entry of the MLP's gate / up counted and the in-projection's
+    assert _pass_has_the_library_row(seeded) and not _pass_has_the_graph_rows(seeded), seeded
+    assert _pass_library_blocks(seeded) == {PASS_OUT_BLOCK, "mlp.down", "output_head"}, seeded
+    assert f"  by provider: {PASS_SHORT_NATIVE}" in seeded, seeded
     step = ["served by (decided before the load; stack native, 1 sequence, cc 10.0)", f"  {PASS_OUT_BLOCK}  1 / 1  FlashInfer  {PASS_OUT_ENTRY}  any  none"]
     assert not _pass_has_the_library_row(step) and not _pass_has_the_library_row(chains[0]), "the row of a step, and the chain of another class"
     # ... and what a run prints behind a table of a pass is no row of it: the table of the kernels it plans names the step's call of the same block
@@ -5747,25 +5818,38 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
         "kernels, planned (decided before the load; stack native, 1 sequence, cc 10.3, 152 SMs)",
         f"  {PASS_OUT_BLOCK}  1 / 1  FlashInfer  {PASS_OUT_ENTRY} [BACKEND auto]",
     ]
-    assert not _pass_has_the_library_row([*chains[0], *planned]), "a pass of chains with the kernel table of its step behind it"
-    assert _pass_has_the_library_row([*full["native"], *planned]), "the table of a pass decides: the sample's stack on compute capability 10.0"
-    assert not _pass_has_the_library_row([*full["fe-entries"], *planned]), "the table of a pass decides: the stack of the entries"
+    for lines in (chains[0], seeded, *full.values()):
+        behind = [*lines, *planned]
+        assert _pass_has_the_library_row(behind) == _pass_has_the_library_row(lines), "the library's row is read from the table of a pass alone"
+        assert _pass_library_blocks(behind) == _pass_library_blocks(lines), "the library's blocks are read from the table of a pass alone"
+    behind = [*chains[0], *planned]
+    assert not _pass_has_the_library_row(behind) and not _pass_library_blocks(behind), "a pass of chains with the kernel table of its step behind it"
+    # the graph's rows are read the same way: lines behind the table that name the graph's entry for both blocks are no rows of the pass
+    named = [planned[0], *(f"  {block}  1 / 1  cuDNN FE  {PASS_GRAPH_ENTRY}" for block in (PASS_IN_BLOCK, PASS_OUT_BLOCK))]
+    assert not any(_pass_has_the_graph_rows([*lines, *named]) for lines in (chains[0], seeded)), "the graph's rows are read from the table of a pass alone"
+    # they are tables of a full pass: the graph serves both projections, and the library the MLP's down multiply and the head on its stack
     for lines, sequences in zip(both_rows, (1, 4, 1, 4)):  # the kernel rows of a full pass: the line under the table counts them, and the table names the block
-        counted = _pass_providers(True, _pass_has_the_library_row(lines), True, sequences == 1)
+        of_library, with_graph = bool(_pass_library_blocks(lines)), _pass_has_the_graph_rows(lines)
+        counted = _pass_providers(True, of_library, True, sequences == 1, with_graph)
         assert _pass_has_the_kernel_row(lines) and f"  by provider: {counted}" in lines, lines
         assert any(line.startswith("  attention.prompt ") and " cuDNN FE " in line and " cudnn.GatedAttentionBlockFwd " in line for line in lines), lines
-    for lines in with_row:  # the kernel row of the recurrence alone: the attention layer is its reference chain
-        assert _pass_has_the_kernel_row(lines) and f"  by provider: {_pass_providers(True, _pass_has_the_library_row(lines))}" in lines, lines
+    for lines in with_row:  # the kernel row of the recurrence without the block's: the attention layer is its reference chain
+        of_library, with_graph = bool(_pass_library_blocks(lines)), _pass_has_the_graph_rows(lines)
+        assert _pass_has_the_kernel_row(lines) and f"  by provider: {_pass_providers(True, of_library, with_graph=with_graph)}" in lines, lines
         assert not any(" cudnn.GatedAttentionBlockFwd " in line for line in lines), lines
-    assert [_pass_has_the_library_row(lines) for lines in both_rows + with_row] == [True, True, False, False, False, True], "the sample's stack alone"
+    assert [bool(_pass_library_blocks(lines)) for lines in both_rows + with_row] == [True, True, False, False, False, True], "the sample's stack alone"
+    assert [_pass_has_the_graph_rows(lines) for lines in both_rows + with_row] == [True, True, True, True, False, True], "the two stacks that name the graph"
+    assert not any(_pass_has_the_library_row(lines) for lines in both_rows + with_row), "under a full pass the out-projection is the graph's or its chain"
     # the three lines of a table without the library's row, as they are typed above: what the function gives for such a table
     typed = tuple(f"by provider: {_pass_providers(*which)}" for which in ((False,), (True,), (True, False, True)))
     assert (PASS_ON_CHAINS, PASS_ON_THE_ROW, PASS_ON_BOTH_ROWS) == typed, typed
     # the projections of a linear-attention layer on a kernel row at the rows of a pass: the seeded prompt's 26 rows of one sequence hold the
-    # in-projection's row, its 104 rows of four do not; the library's row serves every row count of the sample's stack; another class has neither
+    # in-projection's entry row and, on the sample's stack, the library's row of the out-projection; its 104 rows of four and its 416 of
+    # sixteen hold the graph's rows of both, on the two stacks that name them; another stack or class has neither
     assert _projection_rows("native", 1, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK, PASS_OUT_BLOCK)
-    assert _projection_rows("native", 4, SEEDED_PROMPT, (10, 0)) == _projection_rows("native", 16, SEEDED_PROMPT, (10, 0)) == (PASS_OUT_BLOCK,)
-    assert _projection_rows("fe-entries", 1, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK,) and _projection_rows("fe-entries", 4, SEEDED_PROMPT, (10, 0)) == ()
+    assert _projection_rows("native", 4, SEEDED_PROMPT, (10, 0)) == _projection_rows("native", 16, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK, PASS_OUT_BLOCK)
+    assert _projection_rows("fe-entries", 1, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK,)
+    assert _projection_rows("fe-entries", 4, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK, PASS_OUT_BLOCK)
     others = (("fe-cublas", (10, 0)), ("reference", (10, 0)), ("native", (10, 3)), ("native", (12, 0)))
     assert not any(_projection_rows(stack, 1, SEEDED_PROMPT, cc) for stack, cc in others), others
     # the blocks of the MLP and of the head on a kernel row, read the same two ways: at the 26 rows of the seeded pass of one sequence all four on the
@@ -6006,8 +6090,9 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     blocks = prompt["pass_blocks"]  # the blocks of the pass that fed the prompt by what served them, read from the plan of that pass: none on a copy, ...
     # ... on a kernel the blocks with a kernel row where this GPU has them: on the sample's stack the recurrence, both projections, the MLP and
     # the head -- the in-projection and the MLP's gate / up too, on their entries at the 26 rows of this pass: the table of a full pass, printed
-    # before the load, names their chains -- and the attention layer on the gated attention block: the rows this GPU has, in the order of the
-    # table of a pass (``behind``: the MLP's and the head's blocks on a kernel row at these rows, read above with the projections)
+    # before the load, names the graph of the in-projection and the chain of the gate / up -- and the attention layer on the gated attention
+    # block: the rows this GPU has, in the order of the table of a pass (``behind``: the MLP's and the head's blocks on a kernel row at these
+    # rows, read above with the projections)
     of_plan = (
         (PASS_IN_BLOCK, PASS_IN_BLOCK in projections),
         (PASS_KERNEL_BLOCK, with_row),
