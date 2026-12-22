@@ -1136,8 +1136,7 @@ def test_the_memory_sentence_of_a_session_with_a_drafter_on_the_route_counts_the
     session on decode steps, the record of its parts, the working memory of one pass and those rows; a session
     without a drafter on the route counts none.  And the tensor a pass hands over is that many bytes at the tiny
     widths, read by the drafter's call without a copy."""
-    import model_samples
-    from model_samples import blocks, loop
+    from model_samples import Session, TextIO, blocks, loop
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
 
     full = QwenDense()
@@ -1146,7 +1145,7 @@ def test_the_memory_sentence_of_a_session_with_a_drafter_on_the_route_counts_the
     assert full.pass_rows_bytes(4, 256) == full.pass_rows_bytes(1, 1024) == 2 * 1024 * g.hidden and full.pass_rows_bytes(1, 2) == 4 * g.hidden
 
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
-    text = model_samples.TextIO.synthetic(g.vocab)
+    text = TextIO.synthetic(g.vocab)
     needs, sessions = {}, {}
     for capacity in (8192 + 64, 600):
         for route in loop.PREFILL_ROUTES:
@@ -1154,7 +1153,7 @@ def test_the_memory_sentence_of_a_session_with_a_drafter_on_the_route_counts_the
                 asked = []
                 monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more, asked=asked: asked.append(need) or "sentence")
                 more = dict(draft_tokens=5, drafter=QwenDenseDrafter.seeded(full, rows=65536)) if drafted else {}
-                session = model_samples.Session(full, text, sequences=1, stack="reference", device="cuda:0", capacity=capacity, prefill=route, **more)
+                session = Session(full, text, sequences=1, stack="reference", device="cuda:0", capacity=capacity, prefill=route, **more)
                 assert session.plan_table().splitlines()[-1].strip() == "sentence"
                 needs[capacity, route, drafted], sessions[capacity, route, drafted] = asked[0], session
     for capacity, tokens in ((8192 + 64, 8192), (600, 600)):  # the largest pass the session can feed: a full chunk, or its positions
