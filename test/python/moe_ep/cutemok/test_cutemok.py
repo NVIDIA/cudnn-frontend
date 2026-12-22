@@ -751,18 +751,33 @@ def test_two_resident_clusters(group, case, hidden):
     dist.barrier()
 
 
-@pytest.mark.parametrize("case", ["bf16", "mxfp8", "mxfp8_bf16_ctx", "mxfp8_shared_bf16_ctx", "mxfp8_shared_mxfp8_ctx", "gated", "situ"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "bf16",
+        "mxfp8",
+        "mxfp8_bf16_ctx",
+        "mxfp8_shared_bf16_ctx",
+        "mxfp8_shared_mxfp8_ctx",
+        "gated",
+        "gated_mxfp8_shared_bf16_ctx",
+        "gated_mxfp8_shared_mxfp8_ctx",
+        "situ",
+    ],
+)
 def test_recompute_forward_context(group, case):
     """Compare every gradient with saved-context backward while alternating replay modes on one plan."""
     rank, world_size, device = group
-    opts = dict(CASES.get(case, {}), shared_output_gate=case == "gated", situ=case == "situ")
+    gated = case.startswith("gated")
+    base_case = case.removeprefix("gated_") if gated else case
+    opts = dict(CASES.get(base_case, {}), shared_output_gate=gated, situ=case == "situ")
     config = dataclasses.replace(_config(opts.pop("gate_up_context", "mxfp8")), macrobatch_size=2048)
     baseline = _prepare(config, device, **opts)
     replay = _prepare(config, device, recompute_forward_context=True, **opts)
     x, top, rw, shared, routed, dy = _inputs(rank, world_size, device, 70)
     frt, brt = cutemok_quantize_weights(*routed) if opts.get("routed_precision") == "mxfp8" else (routed, routed)
     fsh, bsh = cutemok_quantize_weights(*shared) if opts.get("shared_precision") == "mxfp8" else (shared, shared)
-    gate = _gate_weight(rank, device, 71) if case == "gated" else None
+    gate = _gate_weight(rank, device, 71) if gated else None
     beta = (2.0, 8.0) if case == "situ" else None
     kwargs = dict(config=config, shared_output_gate_weight=gate)
     _, schedule, saved = cutemok_forward(x, top, rw, *fsh, *frt, plan=baseline, situ_beta=beta, **kwargs)
@@ -773,6 +788,8 @@ def test_recompute_forward_context(group, case):
 
     kept = storages(*(getattr(dropped, field.name) for field in dataclasses.fields(dropped)))
     routed_ptrs = storages(saved.x_routed, saved.gate_routed, saved.up_routed, saved.hidden_routed)
+    if gated:
+        assert dropped.shared_output is not None and dropped.shared_output_gate is not None
     assert routed_ptrs and kept.isdisjoint(routed_ptrs), f"{case}: without_routed() shares storage with routed activations"
 
     def backward(plan, ctx, **options):
