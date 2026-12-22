@@ -2935,8 +2935,10 @@ The count is of block names over the passes of one feed -- the passes a run's ch
 check holds, the passes of one side: the kernel rows of the plans of every size of pass that feed fed, each name
 once, and one judged call of a block pays for its name. That is where it ends. It does not count how many calls of a
 block were judged, at which layers, in which passes or at which size of pass: a block whose calls were judged in the
-passes of one size and in no pass of another still passes, and so does one that was judged at one layer of several.
-The count of calls on the block's line is lower then, and no line of these checks holds it to a number. Nothing is
+passes of one size and in no pass of another is not named by it, and neither is one that was judged at one layer of
+several. The count of calls on the block's line is lower then, and no line of these checks holds it to a number. In a
+held pass a call that did not reach the hook goes on with the row's own result, so the byte lines of that check can
+fail where that result is not the chain's bytes. Nothing is
 owed for a block on a row without a band of its own (a reference chain, PyTorch's own call, a kernel whose row claims
 the chain's bytes: the hook calls it as it is), for a row the plan keeps for a block that no pass of the model
 calls, or for a part of one token, which is a decode step; and the checks of a run ask the count only of a session
