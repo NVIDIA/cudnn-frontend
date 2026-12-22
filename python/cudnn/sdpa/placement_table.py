@@ -760,9 +760,11 @@ HAND_RULE_SIDES: FrozenSet[Tuple] = frozenset(
         for group in ("gqa_m128", "gqa_m128p", "gqa_m64", "gqa_m64p", "mha_m128", "mha_m64")
     }
     | {("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "gqa_m128", True)}
+    | {("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True)}
 )
 """Class sides a placement hand rule answers while the twin keeps its table entry (sm107_d128_window_mtp_v4_20261118; the off-tile
-sides of the sm120_dense_q_plan studies, which timed caches on the 128-key tile only)."""
+sides of the sm120_dense_q_plan studies, which timed caches on the 128-key tile only; the off-tile causal side of
+b200_d128_gqa_bwd_20261222, whose fitted entry lost on the holdout)."""
 
 
 def _answer(entry: Entry, facts) -> bool:
@@ -3367,6 +3369,18 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm120", (12, 0), "f16", (64, 64), "prefill", "dense", "window", False, "gqa", True): Entry("always", None, "sm120_bwd_f16_20261107"),
     ("sdpa_bwd_sm120", (12, 0), "f16", (64, 64), "prefill", "dense", "window", False, "mha", False): Entry("always", None, "sm120_bwd_f16_20261107"),
     ("sdpa_bwd_sm120", (12, 0), "f16", (64, 64), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm120_bwd_f16_20261107"),
+    # study b200_d128_gqa_bwd_20261222 (B200 1000 W, cuDNN 9.30.0.32 and 9.24.0.43, FE 2792b6a31b): bf16 d128 dense BSHD GQA / MQA
+    # backward, squares S 512-32768 on and one key off the 128-key tile, causal and mask-free, determinism unspecified; 144 train cells,
+    # fitted on 9.30.0.32. On the tile the row's 2-CTA accumulation body runs 0.92-0.96 of the backend (mask-free S >= 8192, causal S >= 16384). Holdout at fresh
+    # heads, scored once on both versions: mask-free twin passes (0.93 geomean, worst 0.945). The causal twin failed off the tile, so
+    # its on-tile side was confirmed alone on 24 fresh causal squares (S 4096-32768): the 12 changed cells ran 0.94 geomean, worst 0.965.
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
+        "ge", 13.5, "b200_d128_gqa_bwd_20261222", "kv"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill", "dense", "none", False, "gqa", False): Entry(
+        "ge", 12.5, "b200_d128_gqa_bwd_20261222", "kv"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill", "dense", "none", False, "gqa", True): Entry("never", None, "b200_d128_gqa_bwd_20261222"),
     # study sm100_det_bwd_20261122: deterministic dense d64 / d128 backward on cc 10.0 and cc 10.3, the row's dK / dV + dQ kernel pair
     # against the backend's deterministic engine. The row serves no bottom-right causal graph, so the causal classes answer squares and
     # the windowed ones top-left graphs. Classes without an entry lost on GQA holdout cells with few KV heads (d64 causal GQA on both
