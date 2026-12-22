@@ -225,7 +225,6 @@ class RoutedDgluMixin:
         dprob_swiglu: Optional[cute.Tensor] = None,
     ):
         h_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32) if cutlass.const_expr(self.generate_h) else None
-        LOG2_E = cutlass.Float32(1.4426950408889634)
         x_dtype = x1_vec_load.element_type
         # Clamp limits as the input dtype for the bf16x2 fast path; the same
         # values (cast to f32) drive the gradient mask further down.
@@ -233,7 +232,6 @@ class RoutedDgluMixin:
         geglu_min_value = x_dtype(glu_clamp_min)
         geglu_max_value_f32 = cutlass.Float32(glu_clamp_max)
         geglu_min_value_f32 = cutlass.Float32(glu_clamp_min)
-        zero_x_dtype = x_dtype(0.0)
         fmul2 = partial(cute.arch.mul_packed_f32x2, rnd="rn", ftz=False)
         fadd2 = partial(cute.arch.add_packed_f32x2, rnd="rn", ftz=False)
         scale_alpha = (alpha, alpha)
@@ -252,10 +250,6 @@ class RoutedDgluMixin:
                 x2_0 = x2_vec_load[i]
                 x2_1 = x2_vec_load[i + 1]
 
-                y1_0 = 0.0
-                y1_1 = 0.0
-                y2_0 = 0.0
-                y2_1 = 0.0
                 if cutlass.const_expr(x_dtype == cutlass.BFloat16):
                     y1_0, y1_1 = fmin_bf16x2(x1_0, x1_1, geglu_max_value, geglu_max_value)
                     y2_0, y2_1 = fmax_bf16x2(x2_0, x2_1, geglu_min_value, geglu_min_value)
