@@ -228,16 +228,27 @@ class MoEGroupedGemmWgradBF16Kernel:
         pdl_mode: str = "wait_at_start",
         streaming_signal_rows: int = 0,
         producer_is_pdl_primary: bool = False,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        has_per_expert_descs = input_order == WGradInputOrder.TensorRagged or weight_mode == MoEWeightMode.DISCRETE
+        if (descriptors_only or descriptors_prebuilt) and not has_per_expert_descs:
+            raise ValueError("descriptors_only and descriptors_prebuilt require TensorRagged input or weight_mode=MoEWeightMode.DISCRETE")
         if pdl_mode not in PDL_MODES:
             raise ValueError(f"pdl_mode must be one of {PDL_MODES}, got {pdl_mode!r}")
         wait_at_exit = pdl_mode == "trigger_then_wait_at_exit"
         if pdl_mode != "wait_at_start" and (not use_pdl or launch_pdl_dependents_at_entry):
             raise ValueError(f"pdl_mode={pdl_mode!r} requires use_pdl and sets the trigger itself (no launch_pdl_dependents_at_entry)")
-        if wait_at_exit and (input_order != WGradInputOrder.Tensor2D or weight_mode != MoEWeightMode.DENSE):
+        if wait_at_exit and ((input_order != WGradInputOrder.Tensor2D or weight_mode != MoEWeightMode.DENSE) and not descriptors_prebuilt):
             raise ValueError(f"pdl_mode={pdl_mode!r}: the kernel reads the descriptors its helper kernel writes; use Tensor2D input and dense output")
         if not isinstance(streaming_signal_rows, int) or streaming_signal_rows < 0:
             raise ValueError(f"streaming_signal_rows must be a non-negative int, got {streaming_signal_rows!r}")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         self.expert_cnt = expert_cnt
         self.acc_dtype = acc_dtype
         self.use_2cta_instrs = use_2cta_instrs
@@ -589,9 +600,9 @@ class MoEGroupedGemmWgradBF16Kernel:
             a_op_helper = None
             b_op_helper = None
 
-        needs_descriptors = self.input_order == WGradInputOrder.TensorRagged or self.weight_mode == MoEWeightMode.DISCRETE
+        needs_descriptors = (self.input_order == WGradInputOrder.TensorRagged or self.weight_mode == MoEWeightMode.DISCRETE) and not self.descriptors_prebuilt
         # A caller's scheduler_counter leaves the helper no counter to reset.
-        needs_counter_reset = self.atomic_counter_claim and not self._caller_counter
+        needs_counter_reset = self.atomic_counter_claim and not self._caller_counter and not self.descriptors_only
         if cutlass.const_expr((needs_descriptors or needs_counter_reset) and self._wait_at_exit):
             raise ValueError(
                 "pdl_mode='trigger_then_wait_at_exit' with atomic_counter_claim needs a caller's scheduler_counter: "
@@ -603,17 +614,17 @@ class MoEGroupedGemmWgradBF16Kernel:
                 workspace.iterator,
                 tiled_mma,
                 self.cluster_layout_vmnk.shape,
-                out if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else None,
-                c_gemm if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else None,
-                c_tma_op if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else None,
-                epi_smem_layout_helper,
-                self.epi_tile if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else None,
-                a_gemm_helper,
-                b_gemm_helper,
-                a_op_helper,
-                b_op_helper,
-                a_smem_layout_helper,
-                b_smem_layout_helper,
+                out if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt) else None,
+                c_gemm if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt) else None,
+                c_tma_op if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt) else None,
+                epi_smem_layout_helper if cutlass.const_expr(not self.descriptors_prebuilt) else None,
+                self.epi_tile if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt) else None,
+                a_gemm_helper if cutlass.const_expr(not self.descriptors_prebuilt) else None,
+                b_gemm_helper if cutlass.const_expr(not self.descriptors_prebuilt) else None,
+                a_op_helper if cutlass.const_expr(not self.descriptors_prebuilt) else None,
+                b_op_helper if cutlass.const_expr(not self.descriptors_prebuilt) else None,
+                a_smem_layout_helper if cutlass.const_expr(not self.descriptors_prebuilt) else None,
+                b_smem_layout_helper if cutlass.const_expr(not self.descriptors_prebuilt) else None,
             ).launch(
                 grid=(expert_cnt if cutlass.const_expr(needs_descriptors) else 1, 1, 1),
                 block=(1, 1, 1),
@@ -621,6 +632,8 @@ class MoEGroupedGemmWgradBF16Kernel:
                 min_blocks_per_mp=1,
                 use_pdl=self.use_pdl,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # Build A, B, C TMA atoms AFTER the helper kernel launch.
         # make_tiled_tma_atom_*() stores smem_layout on the TMA op object.
@@ -729,7 +742,9 @@ class MoEGroupedGemmWgradBF16Kernel:
         # use_pdl: the kernel before this one on the stream may still be writing the offsets or the operands.
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        if cutlass.const_expr(self.input_order == WGradInputOrder.TensorRagged or self.weight_mode == MoEWeightMode.DISCRETE):
+        if cutlass.const_expr(
+            (self.input_order == WGradInputOrder.TensorRagged or self.weight_mode == MoEWeightMode.DISCRETE) and not self.descriptors_prebuilt
+        ):
             ctor = WgradTensormapConstructor(
                 weight_mode=self.weight_mode,
                 tiled_mma=tiled_mma,
@@ -756,7 +771,7 @@ class MoEGroupedGemmWgradBF16Kernel:
             expert_idx = cute.arch.block_idx()[0]
             ctor.construct_and_write(expert_idx)
         # A caller's scheduler_counter is never reset here: launches sharing it split one tile list.
-        if cutlass.const_expr(self.atomic_counter_claim and not self._caller_counter):
+        if cutlass.const_expr(self.atomic_counter_claim and not self._caller_counter and not self.descriptors_only):
             if cute.arch.block_idx()[0] == cutlass.Int32(0):
                 counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
                 counter[0] = cutlass.Int32(0)

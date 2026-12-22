@@ -24,14 +24,14 @@ def qsa_forward(
     scale: float,
     block_size: int = 4,
 ) -> TupleDict:
-    ...  # out, out_fp32, lse
+    ...  # out, lse
 
 def qsa_backward(
     grad_out: Tensor,
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    out_fp32: Tensor,
+    out: Tensor,
     lse: Tensor,
     sel_blocks: Tensor,
     lo: Tensor,
@@ -133,14 +133,13 @@ all sequences. All tensors must be contiguous and on the same CUDA device.
 | `blk_base` | `[T]` | int32 | First global block of the query's sequence |
 | `tok_base` | `[T]` | int32 | First global token of the query's sequence |
 | `block_first`, `block_last` | `[NB]` | int32 | Inclusive global token span of each block |
-| `out` | `[T, Hq, 256]` | Same as `q` | Attention output |
-| `out_fp32` | `[T, Hq, 256]` | FP32 | Output before its cast to the input type; save for backward |
+| `out` | `[T, Hq, 256]` | Same as `q` | Attention output saved for backward |
 | `lse` | `[Hq, T]` | FP32 | Natural-log softmax normalizer; save for backward |
 | `grad_out` | `[T, Hq, 256]` | Same as `q` | Upstream output gradient |
 | `dq` | Same as `q` | Same as `q` | Query gradient |
 | `dk`, `dv` | Same as `k`, `v` | Same as `q` | Key/value gradients, summed over query heads |
 
-Q/K/V, `grad_out`, and `out_fp32` must be 16-byte aligned. FP32 LSE and int32
+Q/K/V, `grad_out`, and `out` must be 16-byte aligned. FP32 LSE and int32
 metadata must be 4-byte aligned. The implementation rejects unsupported layouts
 before launch. It does not copy or repack inputs.
 
@@ -163,12 +162,12 @@ Forward uses dense tiles for short key spans and gathers selected blocks for
 other tiles. GPU preparation checks the current K/V values and bounds, then
 builds exact masks. Nonfinite K/V uses the gather path to exclude unused values
 before arithmetic. Both paths compute scaled QK scores, apply the bounds, and
-use online softmax followed by PV. They write FP32 output and natural-log LSE,
-then cast output to the input type. Empty rows produce zero output and negative-infinity LSE.
+use online softmax followed by PV. They write `out` in the input type and
+natural-log LSE in FP32. Empty rows produce zero output and negative-infinity LSE.
 
-Backward compacts the current selection, computes
-`delta = sum(grad_out * out_fp32, dim=-1)`, reconstructs probabilities from QK
-and LSE, and forms dQ/dK/dV. Accumulation uses FP32; output gradients use the input type.
+Backward computes `delta` from the rounded forward output. This can affect dQ and
+dK when attention concentrates on a few keys. It reconstructs probabilities from
+QK and LSE and forms dQ/dK/dV. Accumulation uses FP32; output gradients use the input type.
 K/V gradient contributions from all query heads are summed. Without
 `deterministic=True`, floating-point reductions of the dense prefix can change
 low bits between runs. The dense prefix of each sequence
@@ -188,7 +187,7 @@ For each query head and its shared KV head, the backward equations are:
 ```python
 S = scale * Q @ K.T
 P = exp(S - lse[:, None])  # zero outside the allowed keys
-delta = sum(grad_out * out_fp32, dim=-1)
+delta = (grad_out.float() * out.float()).sum(dim=-1)
 dP = grad_out @ V.T
 dS = P * (dP - delta[:, None])
 dQ = scale * dS @ K
@@ -203,7 +202,7 @@ full score or probability matrices.
 |---|---|---|
 | Forward | Tile bounds, K/V checks, exact mask preparation | Private tile modes, key ranges and token masks |
 | Both | Selection compaction | Private block IDs and counts for gathered queries |
-| Forward | Dense or gathered QK, online softmax, PV | `out`, `out_fp32`, `lse` |
+| Forward | Dense or gathered QK, online softmax, PV | `out`, `lse` |
 | Backward | Preparation | FP32 `delta`; cleared gradient accumulators |
 | Backward | Gather, probability reconstruction, gradient products | FP32 dQ/dK/dV accumulators |
 | Backward | Final cast | `dq`, `dk`, `dv` in the input type |
@@ -212,8 +211,8 @@ The selection bitmap must include any desired causal tail. The implementation
 does not add a tail automatically. The forward does not truncate the selection
 at 512 blocks. The backward caps queries past the dense prefix at 513 blocks
 (above).
-Pass the same Q/K/V, selection, metadata, and scale to both calls. Casting `out`
-back to FP32 does not reconstruct `out_fp32`.
+Pass the same Q/K/V, selection, metadata, and scale to both calls. Save both
+`out` and `lse` and pass them unchanged to backward.
 
 With `deterministic=True` the backward returns the same `dq`, `dk` and `dv`
 bytes on every run with the same inputs and packed layout: the FP32

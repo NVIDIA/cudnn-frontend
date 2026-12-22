@@ -49,7 +49,7 @@ This feature is currently supported by normal convolutions (`Fprop`, `Dgrad`, an
 
 Some execution plans need all of their CTAs resident on the GPU at the same time: a cooperative launch, or CTAs that wait on each other through global memory outside a thread block cluster. Examples are the persistent normalization engines when they split one row across more CTAs than a cluster holds, and split-K or stream-K matmul and convolution configurations that reduce inside the kernel. If another kernel occupies SMs until this plan's kernel finishes, as communication kernels that wait on a peer GPU do, such a plan cannot start and the two kernels deadlock. A target SM count alone does not prevent this when the other kernel holds more SMs than the carveout leaves.
 
-`Graph::set_disable_cooperative(true)` (cuDNN 9.31.0 or later) keeps those configurations out of the graph's plans. The backend honors it in the normalization engines and in most runtime fusion convolution, matmul and attention engines; other engines ignore it. With the flag set:
+`Graph::set_disable_cooperative(true)` (cuDNN 9.30.0 or later) keeps those configurations out of the graph's plans. The backend honors it in the normalization engines and in most runtime fusion convolution, matmul and attention engines; other engines ignore it. With the flag set:
 
 - The heuristics query returns only configurations whose CTAs can start as SMs become free. The layer and RMS normalization engines keep their thread block cluster configurations, which need free SMs for one cluster at a time; the convolution, matmul and attention engines drop cluster configurations as well.
 - `create_execution_plan(engine_id, knobs)` returns an error for a configuration the flag refuses.

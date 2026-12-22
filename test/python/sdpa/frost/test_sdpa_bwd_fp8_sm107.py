@@ -745,6 +745,7 @@ def _run_fp8(
     pin=True,
     input_dtype=_T_E4M3,
     deterministic=False,
+    s_descale_mul=1.0,
 ):
     """Quantize unit-normal operands per tensor, run the oracle (forward for O / Stats, then backward with the oracle's
     Stats injected -- the kernel recomputes P from the forward's exact LSE), build the graph with the contract's twelve
@@ -754,7 +755,9 @@ def _run_fp8(
     reading a dS tile the main kernel skipped lands NaN in an output (``check`` asserts finite first).  ``left`` without
     ``causal`` is a sliding window alone.  ``attn_scale`` (None = 1/sqrt(d)) declares an EXPLICIT scale on the graph and the
     oracle alike -- 0.0 included, a valid scale the adapter must preserve.  ``d_v`` (None = ``_D``) is the value head
-    dimension of V / O / dO / dV for the rectangular rows.  ``pin=False`` takes the default walk instead of pinning ``_ENGINE``."""
+    dimension of V / O / dO / dV for the rectangular rows.  ``pin=False`` takes the default walk instead of pinning ``_ENGINE``.
+    ``s_descale_mul`` declares ``descale_s = s_descale_mul / scale_s``: the graph's dS uses the unscaled P, so a pair that is not
+    reciprocal changes dV (and O) but not dS, dQ, dK or amax_dP."""
     from sdpa.fp8_ref import compute_ref, compute_ref_backward
     from sdpa.helpers import get_fp8_descale_factor, get_fp8_scale_factor
     from sdpa.ref_cache import cached_reference  # a node-local DISK cache of oracle outputs; off unless CUDNN_TEST_REF_CACHE names a dir
@@ -780,7 +783,7 @@ def _run_fp8(
     do8, do_ds = quant(do32)
     scale = 1.0 / math.sqrt(_D) if attn_scale is None else float(attn_scale)
     s_scale = get_fp8_scale_factor(1.0, input_dtype)  # P <= 1
-    s_descale = 1.0 / s_scale
+    s_descale = s_descale_mul / s_scale
     right = 0 if causal else None
     align = (cudnn.diagonal_alignment.BOTTOM_RIGHT if bottom_right else cudnn.diagonal_alignment.TOP_LEFT) if causal else None
     # Everything the oracles depend on that this module's content does not pin: the operands are drawn from `seed` on the CPU
@@ -788,9 +791,11 @@ def _run_fp8(
     # RECIPE itself -- this function: the draw order, the quantization call sites, `ref_bwd` -- reaches the disk key as the content
     # of this WHOLE module (sdpa/ref_cache.py hashes the file the oracle callable is defined in and every test-tree file on the call
     # stack at the call), so an edit here is a miss; `quant` scales through sdpa/helpers.py, a listed reference source.
-    fwd_key = ("fwd", b, hq, hkv, sq, skv, causal, bottom_right, left, seed, scale)
+    fwd_key = ("fwd", b, hq, hkv, sq, skv, causal, bottom_right, left, seed, scale) + ((s_descale_mul,) if s_descale_mul != 1.0 else ())
     _KEY_NAMES = ("b", "hq", "hkv", "sq", "skv", "causal", "bottom_right", "left", "seed", "scale")
     _disk_key_common = dict(d=_D, in_dtype=str(input_dtype)) if d_v == _D else dict(d=_D, d_v=d_v, in_dtype=str(input_dtype))
+    if s_descale_mul != 1.0:
+        _disk_key_common["s_descale_mul"] = s_descale_mul
 
     def _fwd_oracle():
         return compute_ref(
@@ -822,7 +827,7 @@ def _run_fp8(
             quantize_ds=quantize_ds, quantize_grads=quantize_grads,
         )  # fmt: skip
 
-    bwd_key = ("bwd", b, hq, hkv, sq, skv, causal, bottom_right, left, seed, scale, ds_knob == DTYPE_E4M3)
+    bwd_key = ("bwd", b, hq, hkv, sq, skv, causal, bottom_right, left, seed, scale, ds_knob == DTYPE_E4M3) + fwd_key[11:]
 
     def _bwd_oracle():
         dq32, dk32, dv32, _dsink, dp_amax, dq_amax, dk_amax, dv_amax, inter = ref_bwd(return_intermediates=True, quantize_grads=False)

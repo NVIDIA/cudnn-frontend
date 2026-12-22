@@ -1,7 +1,7 @@
 """Symmetric-heap peer pointer mapping carried in kernel arguments."""
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from packaging.version import Version
 
@@ -90,14 +90,25 @@ class SymmetricBufferDevice:
         )
 
 
-@dataclass(frozen=True)
-class SymmetricBufferHost:
-    """Host launch payload used to construct a SymmetricBufferDevice."""
-
+class _PeerFields(NamedTuple):
     base_address: Int64
     offsets: tuple
     rank: Int32
-    max_ranks: cutlass.Constexpr[int]
+
+
+class SymmetricBufferHost(_PeerFields):
+    """Pass only runtime values through TVM-FFI. The tuple length fixes the rank count."""
+
+    __slots__ = ()
+
+    def __new__(cls, base_address, offsets, rank, max_ranks=None):
+        if max_ranks is not None and len(offsets) != max_ranks:
+            raise ValueError(f"Expected {max_ranks} peer offsets, got {len(offsets)}.")
+        return super().__new__(cls, base_address, offsets, rank)
+
+    @property
+    def max_ranks(self) -> int:
+        return len(self.offsets)
 
     @staticmethod
     def _as_int64(value) -> Int64:
@@ -106,9 +117,6 @@ class SymmetricBufferHost:
     @dsl_user_op
     def make_device_object(self, *, loc=None, ip=None) -> SymmetricBufferDevice:
         offsets = tuple(self.offsets)
-        if len(offsets) != self.max_ranks:
-            raise ValueError(f"Expected {self.max_ranks} peer offsets, got {len(offsets)}.")
-
         if self.max_ranks <= _byval_rank_limit:
             pointer_type = ir.Type.parse("!llvm.ptr")
             struct_type = _byval_struct_type(self.max_ranks)
@@ -134,11 +142,7 @@ class SymmetricBufferHost:
 @JitArgAdapterRegistry.register_jit_arg_adapter(SymmetricBufferHost)
 class _SymmetricBufferHostAdapter:
     def __init__(self, argument: SymmetricBufferHost) -> None:
-        self._argument = argument
-        offsets = tuple(argument.offsets)
-        if len(offsets) != int(argument.max_ranks):
-            raise ValueError(f"Expected {int(argument.max_ranks)} peer offsets, got {len(offsets)}.")
-        self._fields = (Int64(argument.base_address), *(Int64(offset) for offset in offsets), Int32(argument.rank))
+        self._fields = (Int64(argument.base_address), *(Int64(offset) for offset in argument.offsets), Int32(argument.rank))
 
     def __c_pointers__(self) -> list[Any]:
         pointers: list[Any] = []
@@ -168,12 +172,7 @@ class _SymmetricBufferHostAdapter:
         if value_index != len(values):
             raise ValueError(f"Consumed {value_index} MLIR values, got {len(values)}.")
 
-        result = object.__new__(SymmetricBufferHost)
-        object.__setattr__(result, "base_address", rebuilt[0])
-        object.__setattr__(result, "offsets", tuple(rebuilt[1:-1]))
-        object.__setattr__(result, "rank", rebuilt[-1])
-        object.__setattr__(result, "max_ranks", self._argument.max_ranks)
-        return result
+        return SymmetricBufferHost(rebuilt[0], tuple(rebuilt[1:-1]), rebuilt[-1])
 
 
 __all__ = ["SymmetricBufferDevice", "SymmetricBufferHost"]
