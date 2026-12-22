@@ -263,9 +263,8 @@ def host(
         causal,
         stream,
         ratio,
-        split=split,
-        dk_part=_scratch(payload, regions[1]) if cutlass.const_expr(split > 1) else None,
-        dv_part=_scratch(payload, regions[2]) if cutlass.const_expr(split > 1) else None,
+        # Only the SM100 pair's dK / dV host takes a split; the SM120 host this module also binds does not.
+        **({"split": split, "dk_part": _scratch(payload, regions[1]), "dv_part": _scratch(payload, regions[2])} if cutlass.const_expr(split > 1) else {}),
     )
     dq_host(
         q,
