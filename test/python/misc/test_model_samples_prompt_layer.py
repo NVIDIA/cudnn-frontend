@@ -5,15 +5,18 @@
 linear-attention layer on entries of cuDNN Frontend, each ONE call a layer for the whole pass: the causal conv
 (``cudnn.ops.causal_conv1d``), the recurrence (``cudnn.linear_attention.gated_delta_net``) and the gated RMSNorm with
 the static 8-bit quantisation (``cudnn.GatedNormQuantPrefill``); the beta / alpha projection has no entry and stays
-the reference chain's (provider key ``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``).
+the reference chain's function, one call a layer for the rows of the pass as well (provider key
+``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``).
 
 Stand-ins for the three entries run here, each the reference's arithmetic at its entry's rounding points on the operands
 the adapter hands it: the conv with one rounding, the recurrence token by token, the gated norm in the accumulation
 precision with the codes of the static rule.  So these tests hold everything of the row but the entries' own
 arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` judge in the band of the row:
 
-* the row: below the row of the recurrence alone, reached by an override of the block; its band, key, factory, kernels;
+* the row: the first row of its block, above the row of the recurrence alone: the default of a pass where it serves; its band, key, factory, kernels;
 * the calls: one call of each entry a layer and pass, the operands in each entry's layout, the history written back;
+* the gate values: one call of the chain's function a layer and pass, counted; in the checks of a pass a line of
+  bytes of its own against the chain's calls token by token, seen failing on planted differences;
 * the band of the row (``tie_out``: ``gdn_prompt_entries``): every part against the chain on the operands its entry
   was handed, with one defect for each thing it gates;
 * the checks of a pass with the row: the held pass and its seven byte lines, the block's line;
@@ -74,10 +77,12 @@ def _tiny_model(kinds=(LA, FA, LA)):
     return QwenDense(geometry, reductions=("tiny geometry",))
 
 
-def _conv(calls=None, spoil=None, acc=torch.float64):
+def _conv(calls=None, spoil=None, acc=torch.float64, chain_rounding=False):
     """A stand-in for ``cudnn.ops.causal_conv1d``: the conv with one rounding (``torch_ref.gdn_conv_rows``) on the operands
     it is handed -- ``x`` ``[sequences, channels, tokens]``, the history ``[sequences, channels, taps]`` -- and the
-    history behind the call.  ``spoil(out, history)`` changes what the call returns."""
+    history behind the call.  ``spoil(out, history)`` changes what the call returns.  With ``chain_rounding`` every
+    product is rounded as the chain rounds it: the conv's rows are then the chain's bytes, and with the other two
+    stand-ins a pass on the row computes what a pass of chains computes."""
 
     def operation(x, weight, bias, activation, *, initial_states, return_final_states):
         from model_samples.providers import torch_ref
@@ -85,7 +90,7 @@ def _conv(calls=None, spoil=None, acc=torch.float64):
         if calls is not None:
             calls.append(dict(x=x, weight=weight, bias=bias, activation=activation, initial_states=initial_states, return_final_states=return_final_states))
         sequences, _, tokens = x.shape
-        rows = torch_ref.gdn_conv_rows(x.transpose(1, 2).flatten(0, 1), initial_states, SimpleNamespace(conv_weight=weight), tokens, acc)
+        rows = torch_ref.gdn_conv_rows(x.transpose(1, 2).flatten(0, 1), initial_states, SimpleNamespace(conv_weight=weight), tokens, acc, chain_rounding)
         out = rows.unflatten(0, (sequences, tokens)).transpose(1, 2).contiguous()
         history = torch.cat((initial_states, x), dim=2)[:, :, -initial_states.shape[2] :].contiguous()
         return (out, history) if spoil is None else spoil(out, history)
@@ -142,10 +147,11 @@ def _norm(calls=None, spoil=None, acc=torch.float64):
 
 
 @contextlib.contextmanager
-def _the_entries_are(conv=None, operation=None, norm=None):
+def _the_entries_are(conv=None, operation=None, norm=None, gates=None):
     """Inside: the row of the three entries serves every GPU class and the tiny model's head counts; its adapter calls the
     stand-ins in place of the installed entries and asks nothing of the installation; a plan on the CPU makes its
-    first use.  A session selects the row by its key (``overrides``)."""
+    first use.  A session selects the row by its key (``overrides``).  ``gates(values)`` changes the gate values the
+    adapter made for a call, in place: what its one call of the chain's function returned, ``[rows, 2 V]`` bf16."""
     from model_samples import providers
     from model_samples.providers import fe
     from model_samples.qwen_dense import configs
@@ -167,6 +173,12 @@ def _the_entries_are(conv=None, operation=None, norm=None):
         def _norm(self, device, heads):
             return norm(self.eps)
 
+        def _gate_values(self, hidden, p):
+            made = super()._gate_values(hidden, p)
+            if gates is not None:
+                gates(made)
+            return made
+
         def _installed(self):
             return None
 
@@ -182,15 +194,15 @@ def _the_entries_are(conv=None, operation=None, norm=None):
         providers.factories = registry
 
 
-def _pair(sequences, capacity, key=KEY):
+def _pair(sequences, capacity, key=KEY, precision="fp64"):
     """Two sessions of the tiny model on one load, on the CPU: one feeds its prompt through decode steps of the reference
-    stack, the other in prompt passes whose linear-attention layers run on the row ``key``.  -> ``(decode, passes)``,
-    loaded; to be used inside ``_the_entries_are``."""
+    stack, the other in prompt passes whose linear-attention layers run on the row ``key``.  ``precision`` is the
+    accumulation of their reference blocks.  -> ``(decode, passes)``, loaded; to be used inside ``_the_entries_are``."""
     from model_samples import Session, TextIO
 
     model = _tiny_model()
     text = TextIO.synthetic(model.geometry.vocab)
-    common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
+    common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity, reference_precision=precision)
     decode = Session(model, text, **common)
     passes = Session(model, text, share=decode, prefill="prompt-pass", overrides={BLOCK: key}, **common)
     decode.plan_table([passes])
@@ -219,8 +231,9 @@ def _judged(checks):
 
 # ---------------------------------------------------------------------- the row
 def test_the_row_of_the_entries_and_where_it_serves():
-    """The row stands below the row of the recurrence alone and above the chain: a plan takes the first row that serves,
-    so a pass is on it by an override of the block alone.  It claims what the row above it claims -- compute capability
+    """The row is the first row of its block, above the row of the recurrence alone and the chain: a plan takes the first
+    row that serves, so a pass is on it wherever it serves, and on the row below it there by an override of the block
+    alone.  It claims what the row below it claims -- compute capability
     10.0, the three provider stacks, two tokens per sequence or more at up to ``PASS_ROWS`` rows, the published head
     counts -- and the conv's four taps; its band is ``gdn_prompt_entries``.  Its key is in the closed list with its
     factory and its entry text, which names the part that has no entry; it is no row of a step."""
@@ -230,17 +243,18 @@ def test_the_row_of_the_entries_and_where_it_serves():
     from model_samples.qwen_dense import QwenDense, configs
 
     rows = configs.PROMPT_PROVIDERS[BLOCK]
-    assert [row.key for row in rows] == [RECURRENCE, KEY, CHAIN], "below the row of the recurrence alone, above the chain"
-    above, row, _ = rows
-    assert (row.classes, row.stacks, row.sequences, row.tokens, row.rows) == (above.classes, above.stacks, above.sequences, above.tokens, above.rows)
+    assert [row.key for row in rows] == [KEY, RECURRENCE, CHAIN], "above the row of the recurrence alone, which stands above the chain"
+    row, below, _ = rows
+    assert (row.classes, row.stacks, row.sequences, row.tokens, row.rows) == (below.classes, below.stacks, below.sequences, below.tokens, below.rows)
     assert row.rows == (2, configs.PASS_ROWS), "the row's ceiling is the configuration's, never a number of the row"
-    assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more, by an override of the block"
-    assert row.widths == (*above.widths, ("la_conv_width", 4)) and row.form == () and row.sites == () and row.batch_invariant == ()
+    assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more"
+    assert below.serves == f"{row.serves}, where the row above does not serve"
+    assert row.widths == (*below.widths, ("la_conv_width", 4)) and row.form == () and row.sites == () and row.batch_invariant == ()
     assert row.band == "gdn_prompt_entries" and row.band in tie_out.BANDS and row.fallback == "" and row.measured == ()
     assert KEY in providers.KEYS and providers.factories()[KEY] is fe.GdnPromptEntriesBlock
     assert providers.ENTRY_NAMES[KEY] == (
         "cudnn.ops.causal_conv1d, cudnn.linear_attention.gated_delta_net and cudnn.GatedNormQuantPrefill, one call each for the pass, with "
-        "torch_ref.gdn_gates in front of the recurrence"
+        "torch_ref.gdn_gates in front of the recurrence (one call for the pass as well under fp64 accumulation)"
     )
     assert not any(r.key == KEY for step_rows in configs.PROVIDERS.values() for r in step_rows), "no row of a step"
     block = fe.GdnPromptEntriesBlock
@@ -262,15 +276,21 @@ def test_the_row_of_the_entries_and_where_it_serves():
         return blocks.select_row(BLOCK, rows, DeviceFacts(cc), sequences, tokens, stack, key, model).key
 
     for stack in configs.PROVIDER_STACKS:
-        assert selected((10, 0), 1, published.chunk(1), stack) == RECURRENCE, "the default of a pass is the row above"
+        assert selected((10, 0), 1, published.chunk(1), stack) == KEY and selected((10, 0), 4, 2, stack) == KEY, "the default of a pass is this row"
         assert selected((10, 0), 1, published.chunk(1), stack, key=KEY) == KEY and selected((10, 0), 4, 2, stack, key=KEY) == KEY
+        assert selected((10, 0), 1, published.chunk(1), stack, key=RECURRENCE) == RECURRENCE, "an override of the block: the row below"
+        assert selected((10, 0), 1, published.chunk(1), stack, key=CHAIN) == CHAIN, "an override of the block: the chain"
+        assert selected((10, 7), 4, 256, stack) == CHAIN, "another GPU class, one the row has not run on: the chain"
         with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.0; this device is 10\.7"):
             selected((10, 7), 4, 256, stack, key=KEY)
     with pytest.raises(NotImplementedError, match="serves la_key_heads 16, la_value_heads 48, la_head_dim 128, la_conv_width 4; this model has"):
         selected((10, 0), 4, 256, "native", key=KEY, model=tiny)
-    # the README's table of a pass is the default's: the row above
+    assert (
+        selected((10, 0), 4, 256, "reference") == CHAIN and selected((10, 0), 4, 256, "native", model=tiny) == CHAIN
+    ), "the reference stack, another head count"
+    # the README's table of a pass is the default's: this row
     of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=64)
-    assert f"| 48 | `{RECURRENCE}` |" in configs.readme_table(published.calls_text(), "native", (10, 0), **of_pass)
+    assert f"| 48 | `{KEY}` | {providers.ENTRY_NAMES[KEY]} |" in configs.readme_table(published.calls_text(), "native", (10, 0), **of_pass)
 
 
 # ---------------------------------------------------------------------- the calls
@@ -316,7 +336,287 @@ def test_a_pass_is_one_call_of_each_entry_a_layer():
         fed = torch.cat((call["initial_states"], call["x"]), dim=2)[:, :, 1 - g.la_conv_width :].transpose(1, 2)
         assert _same(passes.state.layers[i].conv_storage[1:], fed), f"layer {i}"
     assert _same(passes.state.layers[layers[0]].conv_storage, chain.state.layers[layers[0]].conv_storage)
-    assert configs.PROMPT_PROVIDERS[BLOCK][1].key == KEY, "the table is as it was"
+    assert [row.key for row in configs.PROMPT_PROVIDERS[BLOCK]] == [KEY, RECURRENCE, CHAIN], "the table is as it was"
+
+
+# ---------------------------------------------------------------------- what a call keeps
+KEPT = ("conv", "normed", "gate_values")  # what the block hands the check of a pass beside its rows and codes: tensors of the rows of a pass
+
+
+def _kept(session, sizes=None):
+    """``(tokens per sequence, name)`` of every tensor of ``KEPT`` that the block of a plan of ``session`` holds: the plans
+    of the pass sizes it has met (``sizes``: of those alone)."""
+    plans = session.pass_plans if sizes is None else {tokens: session.pass_plans[tokens] for tokens in sizes}
+    return sorted((tokens, name) for tokens, plan in plans.items() for name in KEPT if getattr(plan[BLOCK], name) is not None)
+
+
+def test_a_plain_pass_keeps_none_of_what_the_check_of_a_pass_compares():
+    """A session keeps the plan of every pass size it has met, with its blocks, across resets, and the block of the row
+    hands the check of a pass three tensors of the rows of a call -- the conv's rows, the gated norm's rows, the gate
+    values.  A pass that no check compares keeps none of them: prompts of 3, 5 and 7 tokens for two sequences, a reset
+    behind each, leave three plans of the row whose blocks hold no tensor of a call -- of the pass, or of the call on
+    scratch operands that a plan's first use makes."""
+    sizes = (3, 5, 7)
+    with _the_entries_are():
+        decode, passes = _pair(2, 80)
+        for tokens in sizes:
+            passes.prefill(_prompts(2, tokens))
+            passes.reset()
+        assert all(passes.pass_plans[tokens].rows[BLOCK].key == KEY for tokens in sizes)
+        assert len({id(passes.pass_plans[tokens][BLOCK]) for tokens in sizes}) == 3, "a block of its own a plan"
+        assert _kept(passes, sizes) == [], "a plain pass keeps tensors of its rows for a comparison that nothing makes"
+
+
+def test_a_checked_pass_is_handed_every_part_and_keeps_none_behind_the_comparison(monkeypatch):
+    """The check of a pass has the block keep the three for the call it judges: every comparison is handed the rows, the
+    codes, the conv's rows, the gated norm's rows and the gate values, and the lines of the block and of the gate
+    values pass with their counts.  Behind the comparison the blocks hold none -- also where an entry declined the
+    call the check was judging, or the comparison itself raised --, and a plain pass behind the check keeps none."""
+    from model_samples import tie_out
+
+    handed = []
+    with _the_entries_are() as entries:
+        real = entries.compared
+
+        def recorded(self, out):
+            parts = real(self, out)
+            handed.append(tuple(part is not None for part in parts))
+            return parts
+
+        monkeypatch.setattr(entries, "compared", recorded)
+        decode, passes = _pair(2, 80)
+        checks = tie_out.prompt_checks(passes, decode, _prompts(2, 7))
+        verdicts = _verdicts(checks)
+        assert verdicts["blocks of a pass"] == verdicts["gate values"] == "PASS" and "112 values compared byte for byte, 0 differ" in _gate_line(checks)
+        assert handed and set(handed) == {(True,) * 5}, f"every part of the row, in every comparison: {handed}"
+        assert _kept(passes) == [], "behind the comparison the block has released what it compared"
+        passes.reset()
+        passes.prefill(_prompts(2, 5))
+        assert _kept(passes) == [], "a plain pass behind a checked one"
+
+    declines = []
+
+    def norm(eps):
+        entry = _norm()(eps)
+
+        def declining(*operands):
+            if declines:
+                raise NotImplementedError("no route for these operands")
+            return entry(*operands)
+
+        return declining
+
+    with _the_entries_are(norm=norm):  # the last entry of a call: the conv's rows and the gate values are made by then
+        decode, passes = _pair(2, 80)
+        passes.pass_plan(7)  # the plan's first use, a call on scratch operands, in front of the decline
+        declines.append(True)
+        with pytest.raises(RuntimeError, match=r"^cudnn\.GatedNormQuantPrefill declined the operands of this pass: no route for these operands$"):
+            tie_out.prompt_checks(passes, decode, _prompts(2, 7))
+        assert _kept(passes) == [], "a call that an entry declined under the check leaves nothing either"
+
+    def raising(*operands, **named):
+        raise ArithmeticError("planted: the comparison of the call does not end")
+
+    with _the_entries_are():  # the block's call has ended and kept the three when the comparison raises
+        decode, passes = _pair(2, 80)
+        monkeypatch.setattr(tie_out.BlockTap, "_judge", staticmethod(raising))
+        with pytest.raises(ArithmeticError, match="^planted: the comparison of the call does not end$"):
+            tie_out.prompt_checks(passes, decode, _prompts(2, 7))
+        assert _kept(passes) == [], "a comparison that raised leaves nothing either"
+
+
+# ---------------------------------------------------------------------- the gate values
+def test_a_pass_makes_the_gate_values_of_a_layer_in_one_call(monkeypatch):
+    """A plain pass of 70 tokens for two sequences -- no check beside it -- calls the reference function of the beta /
+    alpha projection (``torch_ref.gdn_gates``) ONCE a linear-attention layer, with every row of the pass, where the
+    chain calls it once a token.  What that call returns is what the recurrence is handed: the beta logits first,
+    then the alpha logits, rounded to bf16."""
+    from model_samples.providers import torch_ref
+
+    real, made, operations = torch_ref.gdn_gates, [], []
+
+    def counted(hidden, p, acc):
+        out = real(hidden, p, acc)
+        made.append((hidden, out))
+        return out
+
+    with _the_entries_are(operation=_recurrence(operations)):
+        decode, passes = _pair(2, 80)
+        made.clear(), operations.clear()  # the plan's first use is a call of the block on scratch operands: not of the pass
+        monkeypatch.setattr(torch_ref, "gdn_gates", counted)
+        passes.prefill(_prompts(2, 70))
+    g = passes.model.geometry
+    heads = g.la_value_heads
+    assert len(made) == 2, f"one call of the gate function a linear-attention layer of a pass, not one a token: {len(made)} calls"
+    assert len(operations) == 2
+    for (hidden, out), fed in zip(made, operations):
+        assert hidden.shape == (140, g.hidden) and out.shape == (140, 2 * heads), "every row of the pass, sequence by sequence"
+        assert _same(fed["beta"], out[:, :heads].to(torch.bfloat16)) and _same(fed["g"], out[:, heads:].to(torch.bfloat16))
+
+
+def test_under_fp32_accumulation_a_pass_keeps_the_chains_calls_of_the_gate_function(monkeypatch, request):
+    """One call over the rows of a pass gives the chain's bytes where the sums are fp64.  In fp32 the multiply sums a row's
+    products to another bf16 value at another row count for a few values in ten thousand, so a run that accumulates in
+    fp32 keeps the chain's calls: the same pass of 70 tokens for two sequences calls the function once a token and
+    layer, one row a sequence, and hands the recurrence those values in the pass's row order -- the bytes the chain's
+    call of the same rows rounds, where the pass leaves that rounding to one call a group of tokens.  The checks of such
+    a pass say on the line of the gate values how the values were made, and hold them byte for byte all the same."""
+    from model_samples import tie_out
+    from model_samples.providers import torch_ref
+
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, "fp32_precision"):
+        # a session of this precision sets it for the process: put back behind the test, by assignment.  The backend serves the
+        # name through its accessors and keeps no attribute of that name, so a patch that restores by deleting cannot undo it
+        request.addfinalizer(lambda kept=matmul.fp32_precision: setattr(matmul, "fp32_precision", kept))
+    real, made, operations = torch_ref.gdn_gates, [], []
+
+    def counted(hidden, p, acc, **how):  # ``how``: the pass leaves the function's rounding to one call a group of tokens
+        made.append((hidden, real(hidden, p, acc), acc))  # what the chain's call of these rows returns, rounded as the chain rounds it
+        return real(hidden, p, acc, **how)
+
+    with _the_entries_are(operation=_recurrence(operations, acc=torch.float32)):
+        decode, passes = _pair(2, 80, precision="ieee-fp32")
+        made.clear(), operations.clear()  # the plan's first use is a call of the block on scratch operands: not of the pass
+        with monkeypatch.context() as patched:
+            patched.setattr(torch_ref, "gdn_gates", counted)
+            passes.prefill(_prompts(2, 70))
+        calls, fed = list(made), list(operations)
+        passes.reset(fresh=True)
+        checks = tie_out.prompt_checks(passes, decode, _prompts(2, 70))
+    g = passes.model.geometry
+    heads = g.la_value_heads
+    assert len(calls) == 2 * 70, f"the chain's calls: one a token and linear-attention layer, not one a layer: {len(calls)} calls"
+    assert all(hidden.shape == (2, g.hidden) and out.shape == (2, 2 * heads) and acc == torch.float32 for hidden, out, acc in calls)
+    assert len(fed) == 2
+    for layer, operands in enumerate(fed):
+        of_layer = torch.stack([out for _, out, _ in calls[70 * layer : 70 * (layer + 1)]], dim=1).flatten(0, 1).to(torch.bfloat16)
+        assert _same(operands["beta"], of_layer[:, :heads]) and _same(operands["g"], of_layer[:, heads:]), "sequence by sequence, in the pass's row order"
+    assert _gate_line(checks) == (
+        f"  gate values       {BLOCK}: the beta / alpha logits of 2 calls, each call's from the chain's function token by token as well (under this "
+        "accumulation ONE call over the rows of a pass gives other bytes), against that function token by token at the decode step's shapes "
+        "(ieee-fp32-accumulated): 1,120 values compared byte for byte, 0 differ    PASS"
+    )
+
+
+def _gate_line(checks):
+    return next(line for line in checks.lines if line.startswith("  gate values  "))
+
+
+def test_the_checks_of_a_pass_hold_the_gate_values_to_the_chains_byte_for_byte():
+    """``tie_out.prompt_checks`` on a session whose passes run the row prints a line of its own, ``gate values``, behind
+    the line of the block: the values the adapter made in one call a layer against the chain's -- the same function
+    token by token at the decode step's shapes, which the twin keeps of the same call --, element for element, with
+    the count of values compared: two calls of 140 rows and four logits a row here.  It is a line of bytes: no band
+    stands behind it, and the band of the row says nothing of the gate values."""
+    from model_samples import tie_out
+
+    with _the_entries_are(conv=_conv(chain_rounding=True)):  # every part the chain's bytes: the pass as the run feeds it is the chain's too
+        decode, passes = _pair(2, 80)
+        checks = tie_out.prompt_checks(passes, decode, _prompts(2, 70))
+    verdicts = _verdicts(checks)
+    assert checks.ok and set(verdicts.values()) == {"PASS"} and checks.judged == 7, checks.text()
+    names = list(verdicts)
+    assert names == ["parts", "position", *BYTE_LINES, "blocks of a pass", "gate values", "hand-over"], names
+    assert _gate_line(checks) == (
+        f"  gate values       {BLOCK}: the beta / alpha logits of 2 calls, each call's from ONE call of the chain's function over the rows of its "
+        "pass, against that function token by token at the decode step's shapes (fp64-accumulated): 1,120 values compared byte for byte, 0 differ    PASS"
+    )
+    assert "gate values" not in tie_out.BANDS["gdn_prompt_entries"], "a line of bytes of its own: the band of the row is as it was"
+
+
+def _next_value(values):
+    """One gate value moved to the bf16 value next to it, in place: one unit of its last bit."""
+    values.view(torch.int16)[3, 1] += 1
+
+
+def _exchanged_rows(values):
+    """The gate values of two rows of a call exchanged, in place: a token's values at the token beside it."""
+    values[[5, 6]] = values[[6, 5]]
+
+
+def _halves_exchanged(values):
+    """The beta and the alpha logits of every row exchanged, in place."""
+    half = values.shape[1] // 2
+    values.copy_(torch.cat((values[:, half:], values[:, :half]), dim=1))
+
+
+#: a planted difference -> (what it does to the values of a call, the count of differing values the line must name -- a number, or the least
+#: of them --, the verdicts of the two lines around it where they are pinned: ``blocks of a pass`` and ``hand-over``)
+PLANTED = {
+    "one value the bf16 value next to it": (_next_value, 2, ("PASS", "PASS")),
+    "two rows exchanged": (_exchanged_rows, 16, None),
+    "the beta and the alpha logits exchanged": (_halves_exchanged, (1_000,), ("FAIL", "FAIL")),
+    "a value that is not a number": (lambda values: values[0, 0].fill_(float("nan")), 2, None),
+}
+
+
+@pytest.mark.parametrize("planted", sorted(PLANTED))
+def test_a_planted_difference_of_the_gate_values_fails_their_line(planted):
+    """The line ``gate values`` is seen failing.  The pass under it computes the chain's bytes in every part and passes
+    every line -- the test above -- until a difference is planted in what the adapter's one call of the gate function
+    returned: the line then fails by the count of values that differ, and the checks fail with it, while the seven
+    lines of the held pass still pass (the chain's result goes on behind every call).  ONE value moved by one unit
+    of its last bit, in every call, fails this line ALONE: the recurrence it feeds stays inside the operation's band
+    and the logits inside theirs, so the line of the block and the hand-over pass -- the reason the gate values are
+    held by their bytes."""
+    import re
+
+    from model_samples import tie_out
+
+    spoil, differ, around = PLANTED[planted]
+    with _the_entries_are(conv=_conv(chain_rounding=True), gates=spoil):
+        decode, passes = _pair(2, 80)
+        checks = tie_out.prompt_checks(passes, decode, _prompts(2, 70))
+    verdicts = _verdicts(checks)
+    assert not checks.ok and verdicts["gate values"] == "FAIL" and checks.judged == 7, checks.text()
+    assert [verdicts[name] for name in ("parts", "position", *BYTE_LINES)] == ["PASS"] * 7, "the held pass is a pass of chains"
+    line = _gate_line(checks)
+    said = re.search(r": 1,120 values compared byte for byte, ([\d,]+) differ(; NON-FINITE VALUES)?    FAIL$", line)
+    assert said, line
+    counted = int(said.group(1).replace(",", ""))
+    assert counted >= differ[0] if isinstance(differ, tuple) else counted == differ, line
+    assert bool(said.group(2)) == (planted == "a value that is not a number"), line
+    if around is not None:
+        assert (verdicts["blocks of a pass"], verdicts["hand-over"]) == around, checks.text()
+
+
+def test_the_twin_keeps_the_chains_gate_values_token_by_token(monkeypatch):
+    """What the line compares with: the twin calls the chain's function once a token, with one row a sequence -- the
+    decode step's shapes --, and keeps what those calls returned in the pass's row order, rounded to bf16."""
+    from model_samples.providers import torch_ref
+
+    with _the_entries_are():
+        decode, passes = _pair(2, 80)
+        block = passes.pass_plan(8)[BLOCK]
+        twin = block.twin(passes.reference_pass_plan(8)[BLOCK])
+    operands = block._scratch(2, 8)
+    x, z, hidden, slot_ids, params, slots, tokens = operands
+    generator = torch.Generator().manual_seed(5)
+    for tensor in (x, z, hidden, params.conv_weight, params.ba_weight, slots.state[1:], slots.conv_storage[1:]):
+        tensor.copy_(torch.randn(tensor.shape, generator=generator).to(tensor.dtype))
+    # one gate value a cast through fp32 rounds the other way: 1 + 2**-8 + 2**-30 stands above the midpoint of two bf16 values by less
+    # than half an fp32 unit (the beta logit of the first value head, in the first row of the pass)
+    hidden[0].zero_()
+    hidden[0, :3] = torch.tensor([1.0, 2.0**-8, 2.0**-30]).to(hidden.dtype)
+    params.ba_weight[0].zero_()
+    params.ba_weight[0, :3] = 1.0
+    real, handed = torch_ref.gdn_gates, []
+
+    def counted(rows, p, acc):
+        handed.append(tuple(rows.shape))
+        return real(rows, p, acc)
+
+    monkeypatch.setattr(torch_ref, "gdn_gates", counted)
+    block.conv = None
+    twin(*operands)
+    width = hidden.shape[1]
+    assert handed.count((2, width)) == 2 * 8 and set(handed) == {(2, width)}, "the forced recurrence and the chain itself: one call a token each"
+    monkeypatch.setattr(torch_ref, "gdn_gates", real)
+    by_token = torch.stack([real(hidden.unflatten(0, (2, 8))[:, t], params, twin.acc) for t in range(8)], dim=1).flatten(0, 1).to(torch.bfloat16)
+    assert twin.gate_values.shape == (16, 2 * params.value_heads) and twin.gate_values.dtype == torch.bfloat16 and _same(twin.gate_values, by_token)
+    assert twin.acc != torch.float64 or twin.gate_values[0, 0].item() == 1.0078125, "the kept value is rounded once: a cast through fp32 gives 1.0"
+    assert _same(block._gate_values(hidden, params), twin.gate_values), "one call over the rows of the pass: the same bytes on this host"
 
 
 # ---------------------------------------------------------------------- the band and the checks of a pass
@@ -409,6 +709,7 @@ def test_the_band_judges_every_part_on_the_operands_its_entry_was_handed():
     normed = torch.full((4, 16), 0.5, dtype=torch.bfloat16)
     codes = quantize_fp8(normed, 0.25).codes
     pool, history = torch.ones(3, 2, 8, 8), torch.zeros(3, 3, 32, dtype=torch.bfloat16)
+    gates = torch.arange(16, dtype=torch.float32).view(4, 4).to(torch.bfloat16)
 
     def twin(**changed):
         kept = dict(
@@ -417,6 +718,7 @@ def test_the_band_judges_every_part_on_the_operands_its_entry_was_handed():
             chain_conv=conv_rows,
             forced_rows=rows,
             forced_state=pool[1:],
+            gate_values=gates,
             params=SimpleNamespace(out_scale_value=0.25),
             normed_of=lambda r: normed,
             codes_of=lambda r: codes,
@@ -425,11 +727,28 @@ def test_the_band_judges_every_part_on_the_operands_its_entry_was_handed():
 
     def judge(out, ref=(rows, codes), state=(pool, history), ref_state=(pool, history), **changed):
         stats = tie_out.BlockStats("gdn_prompt_entries")
-        tie_out.BlockTap._judge(stats, out, ref, [state], [ref_state], 3, twin(**changed))
+        tie_out.BlockTap._judge(stats, (*out, gates) if len(out) == 4 else out, ref, [state], [ref_state], 3, twin(**changed))
         return stats
 
     exact = judge((rows, codes, conv_rows, normed))
     assert exact.ok and exact.conv_elements == 128 and exact.conv_outside == 0 and exact.outside == 0 and exact.not_of_out == 0
+    # the gate values: counted byte for byte against the twin's, for a line of their own -- the band's verdict does not read them
+    assert (exact.gate_values, exact.gate_values_differ, exact.gate_values_finite) == (16, 0, True)
+    one_off = gates.clone()
+    one_off.view(torch.int16)[2, 1] += 1
+    moved = judge((rows, codes, conv_rows, normed, one_off))
+    assert moved.ok and (moved.gate_values, moved.gate_values_differ) == (16, 1) and "gate values" not in moved.line()
+    assert tie_out._gate_value_lines({"a block": exact}, "fp64")[0] and not tie_out._gate_value_lines({"a block": moved}, "fp64")[0]
+    assert tie_out._gate_value_lines({"a block": tie_out.BlockStats("gdn_prompt_op")}, "fp64") == (True, []), "a row that makes none in one call: no line"
+    other_shape = judge((rows, codes, conv_rows, normed, gates[:3]))
+    assert (other_shape.gate_values, other_shape.gate_values_differ) == (12, 12), "values of another shape all differ"
+    not_finite = judge((rows, codes, conv_rows, normed, gates), gate_values=gates * float("inf"))
+    assert not not_finite.gate_values_finite and not tie_out._gate_value_lines({"a block": not_finite}, "fp64")[0]
+    for handed, kept in (((rows, codes, conv_rows, normed), gates), ((rows, codes, conv_rows, normed, gates), None)):
+        with pytest.raises(ValueError, match="hands the check its rows, codes, conv rows, gated norm's rows and gate values"):
+            tie_out.BlockTap._judge(
+                tie_out.BlockStats("gdn_prompt_entries"), handed, (rows, codes), [(pool, history)], [(pool, history)], 3, twin(gate_values=kept)
+            )
     # the conv: inside its band, another byte than the reference's -- and the chain's own conv is a printed share
     near = judge((rows, codes, conv_rows * 1.02, normed), chain_conv=conv_rows * 1.5)
     assert near.ok and near.conv_twin_equal == 0 and near.conv_chain_equal == 0 and 1.0 < near.conv_units < 8.0, near.line()
@@ -640,3 +959,31 @@ def test_the_kernel_check_of_a_traced_pass_names_the_kernels_of_the_three_entrie
     # the table of a plan says how the row's kernels are checked
     assert "name; its operations by name, at least one a call: their own plans, printed" in table
     assert "causal_conv1d, gdn_forward, gated_norm_quant_prefill, " in table
+
+
+def test_the_first_line_of_the_kernel_check_counts_a_call_by_every_operation_with_an_engine():
+    """The first line of the kernel check counts the calls of a row as the verdict judges them: a call of a row with two
+    operations that have engines of their own is among those that launched their kernels where a kernel of EACH was
+    launched.  A call without a kernel of the conv -- or without one of the recurrence -- fails the check by its name,
+    and the line counts one call of two: the other operation's kernels in that call do not count it in."""
+    from model_samples import census
+
+    with _the_entries_are():
+        _, passes = _pair(2, 80)
+        sites = census.expected(passes.pass_plans[passes.pass_chunk], passes.pass_model)
+    first = next(index for index, site in enumerate(sites) if site.block == BLOCK)
+    line = "calls of an operation with an engine of its own launched its kernels"
+    whole = census.TracedPass.of(sites, _records(census, sites))
+    assert whole.judge() == (census.PASS, []) and whole.summary().endswith(f"; 2 of 2 {line}")
+    for missing, kernel_id, others in ((CONV_KERNEL, "causal_conv1d", 2), (ENGINE, "gdn_forward", 1)):
+
+        def without(index, site, call, launch, missing=missing):
+            return [r for r in call if r.name != missing] if index == first else call
+
+        traced = census.TracedPass.of(sites, _records(census, sites, change=without))
+        status, sentences = traced.judge()
+        assert status == census.FAIL and len(sentences) == 1 and f"({kernel_id}: none among {others + 2} launches)" in sentences[0], sentences
+        assert traced.engine_launches(first) == others, "the other operation's kernels were launched in that call"
+        assert traced.summary().endswith(f"; 1 of 2 {line}"), f"the verdict fails the call for {kernel_id}; the first line says: {traced.summary()}"
+        assert not traced.engines_launched(first)
+    assert all(whole.engines_launched(index) for index, site in enumerate(sites) if site.block == BLOCK)

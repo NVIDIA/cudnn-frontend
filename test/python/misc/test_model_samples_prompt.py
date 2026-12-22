@@ -455,12 +455,12 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "output_head": "torch_ref.linear",
         "token_choice": "torch.argmax",
     }
-    op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # the kernel row of one block, above its chain
-    entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # ... and the row an override reaches
+    entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # the first kernel row of one block: a pass is on it where it serves
+    op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # ... and the kernel row below it, above the chain
     in_key, out_key = "fe.fp8_projection_decode", "flashinfer.bmm_fp8"  # ... and the decode step's rows of two more, at the rows of a pass
     # ... and the decode step's kernel rows of the MLP and the head, above theirs (``test_model_samples_prompt_mlp_head.py``)
     above = {
-        "linear_attention.prompt": [op_key, entries_key],
+        "linear_attention.prompt": [entries_key, op_key],
         "projection.fp8.in": [in_key],
         "projection.fp8.out": [out_key],
         "attention.prompt": [block_key, block_key],
@@ -472,7 +472,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
 
     def kernel_rows(stack, sequences, tokens):
         """The blocks of a pass on a kernel row on compute capability 10.0, by the stack and by the rows of the pass."""
-        served = {"linear_attention.prompt": op_key}
+        served = {"linear_attention.prompt": entries_key}
         if stack in ("native", "fe-entries"):
             served.update({"projection.fp8.in": in_key} if sequences * tokens <= 32 else {})
             served.update({"mlp.gate_up": "fe.swiglu_fp4_decode"} if sequences * tokens <= configs.GATE_UP_TILES[-1][1] else {})
@@ -533,6 +533,19 @@ def test_the_prompt_plan_its_table_and_its_keys():
                     for name, block in served.items()
                     if _is_chain(name) and name not in on_rows
                 )
+                below = plan(
+                    table,
+                    passes.regimes,
+                    DeviceFacts(cc),
+                    sequences,
+                    tokens,
+                    stack,
+                    {"linear_attention.prompt": op_key},
+                    model=passes,
+                    source=passes.table_source,
+                )
+                expected = {**keys, **on_rows, "linear_attention.prompt": op_key}
+                assert {block: row.key for block, row in below.rows.items()} == expected, (stack, cc, sequences)
         text = plan(
             table, passes.regimes, DeviceFacts((10, 0)), 4, 256, stack, chains if stack != "reference" else {}, model=passes, source=passes.table_source
         )
@@ -573,7 +586,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
         differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
         on_rows = {**kernel_rows(stack, 1, 64), **({"attention.prompt": block_key} if stack in configs.CHECKED_STACKS else {})}
         kernel_lines = (
-            [f"| 48 | `{op_key}` | "]
+            [f"| 48 | `{entries_key}` | "]
             + ([f"| 48 | `{out_key}` | "] if stack == "native" else [])
             + ([f"| 16 | `{block_key}` | "] if stack in configs.CHECKED_STACKS else [])
         )
