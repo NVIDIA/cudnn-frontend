@@ -505,6 +505,9 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   against the format definition in its own test (loader output against shard bytes read by header offsets, not through the
   reader under test). Say what does verify a checkpoint read (the text, dumped ids); the verdict line implies no more.
 - A check with nothing to judge cannot fail: count what was judged; a zero count prints `REPORTED` and the run `RAN`.
+- A count of what one side handed reads an empty tensor as nothing to judge. Where the other side holds values, count
+  those as well and fail the line by them: a line skipped at a zero count passed a call that handed none. Detector:
+  `test_gate_values_of_another_count_than_the_chains_fail_their_line` (`test_model_samples_prompt_layer.py`).
 - A kernel breaks exact rounding ties its own way (its reciprocal); the twin of such a kernel keeps a bracket. An fp32 sum
   over thousands of products has no bracket: its contract is an interval (fp64 chain with a propagated error bound, terms
   taken from the entry's own suite and held to it by a host test).

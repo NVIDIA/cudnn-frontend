@@ -2646,6 +2646,8 @@ sums a row's products to the same bf16 value at both row counts is the library's
 checked pass computes both: the adapter's one call, and the chain's calls token by token at the decode step's shapes,
 which the twin keeps of the same call. A line of its own, `gate values`, compares them element for element and
 prints the count compared and the count that differ; it passes at zero differing values and on finite values alone.
+A call that hands it values of another shape than the chain's -- none at all included -- fails it by the count of
+the chain's values.
 No band stands behind it. A plain pass makes the one call and no other. The line is the only one that sees a single
 value on the other side of a rounding: the recurrence such a value feeds stays far inside the operation's band.
 The one call is the row's way where the run accumulates in fp64, the default: the two sums of a row are then far
