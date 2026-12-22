@@ -7746,10 +7746,15 @@ def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
 def _tensor_operations(monkeypatch):
     """The class of a recorder to enter around a piece of code: ``seen`` lists every tensor operation of that code by its
     name, as PyTorch dispatches it -- a fill in place and a tensor built from another one as a constructor.  It lists
-    beside them, by their own names, the calls a host dispatches nothing for: ``Tensor.to``, ``torch.as_tensor`` and
-    ``torch.asarray`` -- a move to the device a tensor is on already is no operation and hands the same object back,
-    as on this host; on a device it is the copy that waits -- and the two constructors that read a buffer where it
-    lies, ``torch.frombuffer`` and ``torch.from_dlpack``.  ``Operations(seen)`` adds to a list of the caller's."""
+    beside them, by their own names, five calls a host dispatches nothing for, where the code reaches them by those
+    names: ``Tensor.to``, ``torch.as_tensor`` and ``torch.asarray`` -- a move to the device a tensor is on already is
+    no operation and hands the same object back, as on this host; on a device it is the copy that waits -- and the two
+    constructors that read a buffer where it lies, ``torch.frombuffer`` and ``torch.from_dlpack``.  It does not note a
+    move spelled otherwise (``Tensor.type_as``, ``Tensor.cpu``, a ``Tensor.to`` bound to another name beforehand),
+    which hands the same object back on one device too, nor a ``torch.tensor`` of Python values on the meta device,
+    for which nothing is dispatched: code that must be held to those runs with its operands on another device than
+    its host tensors' and is held to the objects it hands on and to the data under them.  ``Operations(seen)`` adds
+    to a list of the caller's."""
     from torch.utils._python_dispatch import TorchDispatchMode
 
     by_name = ((torch.Tensor, "to"), (torch, "as_tensor"), (torch, "asarray"), (torch, "frombuffer"), (torch, "from_dlpack"))
@@ -7798,10 +7803,18 @@ def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and
     A call makes no element.  What the entry is handed are the very objects the hand-over made, unwritten since (their
     version counters), and the only tensor operations of a call are the allocations of its two output buffers: held
     by a recorder of every tensor operation, which sees a fill in place and a tensor built from another one as it
-    sees a constructor, and which notes every ``Tensor.to`` beside them.  Nor does a lookup make one, which in a
-    session would be inside the first call: the block holds both elements behind the hand-over, before anything has
-    looked one up, and every lookup of this test is recorded like a call -- it finds one of those objects, with no
-    tensor operation.
+    sees a constructor, and which notes a ``Tensor.to`` by that name beside them.  Nor does a lookup make one, which
+    in a session would be inside the first call: the block holds both elements behind the hand-over, before anything
+    has looked one up, and every lookup of this test is recorded like a call -- it finds one of those objects, with
+    no tensor operation.
+
+    This host has one device.  There a move of a host tensor to the device of a call's operands hands the same object
+    back under any name, and an adapter that builds an element only where its device is not the host builds none.  So
+    a second block has its plan on the meta device -- shapes and no values, no hardware: its hand-over makes both
+    elements there, its lookups find them, and a call there, its operands on that device, is handed those two
+    objects, has the same two allocations as its only tensor operations and leaves under each element the data the
+    hand-over put there (a ``torch.tensor`` of Python values on the meta device is no recorded operation, and other
+    data put under the same object moves no version counter).
 
     The first launch (``compile``) has an element of its own, which is no element of a call: a 1.0 nobody stated is
     declined like any other scale, by the block and with the values of the call, with no tensor operation and nothing
@@ -7938,8 +7951,22 @@ def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and
     away.make_scale_elements("mlp.gate_up", [(qx.scale, merged.scale, quant.scale)])
     there = list(_elements_held(away).values())
     assert len(there) == 2 and all(element.device == torch.device("meta") for element in there), "made on the device of the plan, not on the host"
+    under = [element.untyped_storage() for element in there]  # the data under each, kept: while it lives no other can stand in its place
     found = [held(away, product=(qx.scale, merged.scale), device="meta"), held(away, reciprocal=quant.scale, device="meta")]
     assert found[0] is there[0] and found[1] is there[1], "... and found there by a lookup"
+    # ... and a CALL there, its operands on that device, binds them.  On the host's one device a call that moved a host tensor
+    # to the device of its operands is handed the same object back, by whatever name it moves, and one that built its elements
+    # only off the host builds none.  Here the move is a copy the record sees, a tensor the call built is another object,
+    # and other data put under an element -- no recorded operation on this device, no step of a version counter -- is
+    # another storage than the one the hand-over made
+    del calls[:]
+    with Operations() as far:
+        away(elsewhere, weight, quant)
+    assert [call[0] for call in calls] == ["swiglu launch"], "a call there reaches the entry once"
+    assert calls[0][5] is there[0] and calls[0][6] is there[1], "a call on the device of that plan is handed the objects its hand-over made"
+    assert far.seen == ["aten::empty", "aten::empty"], "... its tensor operations are the allocations of its two output buffers"
+    data = [element.untyped_storage()._cdata for element in there]
+    assert data == [kept._cdata for kept in under], "... and neither a lookup nor that call has put other data under an element"
 
     # the bits of an element against PyTorch's fp32 arithmetic and against the value written out without a tensor (the fp64
     # product of two fp32 values is exact, and an fp64 quotient rounded to fp32 is the fp32 quotient): at the scales of
