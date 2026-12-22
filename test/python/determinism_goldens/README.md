@@ -16123,8 +16123,8 @@ python -m pytest -v -rs --tb=short \
   gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py
 ```
 
-135 passed, 4 skipped. Three parameterized NVFP4 forward cases are outside
-the Rubin canonical activation contract; the JAX rejection test could not
+135 passed, 4 skipped. Three parameterized NVFP4 forward cases were outside
+the Rubin canonical activation contract at that revision; the JAX rejection test could not
 import JAX. No BF16 or MXFP8 routed activation case was skipped.
 
 For clamped SwiGLU and SiTU, the canonical forward cases compare live values
@@ -16133,6 +16133,42 @@ The four weighted MXFP8 h cases include a zero-row expert, mixed probabilities,
 zero upstream gradient and a 384-column tail. They check independent column
 scales and payloads, layout parity and deterministic dprob. These results do
 not establish general batch invariance or deterministic atomic reductions.
+
+### NVFP4 grouped GLU and dGLU activation coverage (2026-12-22 UTC)
+
+Tested the Torch implementation at `c109f06d2` with the accompanying tests,
+using CuTe DSL 4.8.0. These results supersede the NVFP4 activation exclusions
+in the preceding SM107 report. From `test/python` (the cases were split by
+path across devices):
+
+```bash
+python -m pytest -q -rs --tb=short -m 'L0 or L1' \
+  gemm/cutedsl/test_grouped_gemm_nvfp4_routed.py \
+  gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_gate_then_up.py::test_canonical_rht_quant_rejects_unsupported
+```
+
+| GPU | Torch / cuDNN | Passed | Skipped |
+| --- | --- | ---: | ---: |
+| SM100 | 2.13.0a0 / 9.25.0 | 39 | 18 |
+| SM103 | 2.13.0a0 / 9.25.0 | 39 | 18 |
+| SM107 | 2.14.0a0 / 9.26.1 | 57 | 0 |
+
+The 18 skipped cases on each Blackwell GPU require SM107 UE5M3. E4M3
+covers all four paths. UE5M3 covers GLU, dGLU and RHT with quantization,
+not RHT with amax. The five rejection cases are included in the counts.
+
+For clamped SwiGLU, clamped QGeGLU and SiTU-GLU, compare both branch orders
+with packed or discrete weights. Check decoded inputs against an independent
+reference and compare live outputs as bytes after mapping saved C back to
+gate/up order. The cases include an empty expert, K tails, zero routing
+weights and explicit clamp probes. The RHT quantization checks also decode
+the FP4 data and scales. Both Hadamard paths switch cached activation
+parameters and replay a graph after changing A.
+
+The single-N-tile backward checks compare dgrad, dprob and amax bytes;
+dbias uses a numerical tolerance because of the atomic reduction. This
+does not establish general batch invariance, deterministic multi-tile
+atomic reductions or NVFP4 activation reconstruction.
 
 ## CuTe MoK BF16 routed FC1 on SM103 — 2026-12-17
 

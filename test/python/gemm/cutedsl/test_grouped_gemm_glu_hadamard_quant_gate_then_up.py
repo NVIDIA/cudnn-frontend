@@ -11,6 +11,7 @@ from gemm.cutedsl.test_grouped_gemm_glu_branch_layout import (
     pack_scales,
     unpack_fp4,
     canonicalize_c,
+    reference_activation,
     snapshot_inputs,
     select_experts,
     decode_scales,
@@ -108,7 +109,7 @@ def check_reference(problem, out, mode, norm_const=16.0, stagewise_bf16_rht=Fals
         if options["bias_tensor"] is not None:
             pre += options["bias_tensor"][:, expert].double()
         torch.testing.assert_close(out["c_tensor"][start:end, :, 0].float(), pre.float(), atol=0.005, rtol=0.01)
-        ref_d[start:end] = (torch.nn.functional.silu(pre[:, :f]) * pre[:, f:] * options["prob_tensor"][start:end, None]).float()
+        ref_d[start:end] = (reference_activation(pre[:, :f], pre[:, f:], options) * options["prob_tensor"][start:end, None]).float()
         start = end
     if out["d_tensor"].dtype == torch.bfloat16:
         torch.testing.assert_close(out["d_tensor"][:, :, 0].float(), ref_d, atol=0.005, rtol=0.015)
@@ -242,8 +243,8 @@ def test_canonical_rht_quant_rejects_unsupported(option):
     elif option == "branch":
         kwargs["b_tensor"] = kwargs["b_tensor"][:128]
     else:
-        kwargs["act_func"] = "geglu"
-    with pytest.raises(ValueError, match="glu_layout|gate_then_up"):
+        kwargs["act_func"] = "srelu"
+    with pytest.raises(ValueError, match="glu_layout|gate_then_up|act_func"):
         call(**kwargs)
 
 

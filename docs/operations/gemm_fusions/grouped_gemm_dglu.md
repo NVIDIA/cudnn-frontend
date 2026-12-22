@@ -47,8 +47,8 @@ Groups are contiguous in the M dimension and described by `padded_offsets` (cumu
 
 Mixed families and unsupported pairs are rejected before allocation or
 compilation. Each backend's argument contract is described below.
-`dsituglu` supports Torch BF16 and MXFP8 on SM100/SM103 and SM107, and NVFP4
-on SM100/SM103. It is not available with BF16 JAX operands.
+`dsituglu` supports Torch BF16, MXFP8 and NVFP4 on SM100, SM103 and SM107.
+It is not available with BF16 JAX operands.
 The block-scaled dGeGLU path supports configurable activation alpha, clamp
 bounds, and linear offset on both Blackwell and Rubin in dense and discrete
 weight modes. These values are constructor configuration and remain part of
@@ -249,8 +249,9 @@ its layout does not change. The default `glu_layout="interleaved_32"`
 preserves the existing contract below.
 
 This option requires Torch tensors, BF16 saved C, and N divisible by 128.
-On SM100/SM103, it supports `dswiglu`, `dgeglu` (including clamped SwiGLU),
-and `dsituglu`. SM107 supports all three with BF16 or MXFP8, and only `dswiglu` with NVFP4.
+On SM100, SM103 and SM107, both layouts support `dswiglu`, `dgeglu` (including
+clamped SwiGLU and clamped QGeGLU), and `dsituglu` with BF16, MXFP8 or NVFP4.
+This does not enable `generate_h` for NVFP4.
 It supports BF16 inputs with BF16 outputs on SM100, SM103 and SM107;
 NVFP4 E2M1 inputs with E4M3 block-16 scales and BF16 outputs on SM100, SM103
 and SM107; and MXFP8 E4M3 inputs with E8M0 block-32 scales and E4M3 row/column
@@ -861,7 +862,7 @@ launch stream; `use_dynamic_sched` stays supported and the other outputs are unc
 
 Cost per call: a zeroed `valid_m x ceil(N / 256)` fp32 workspace (default tile and cluster) and a
 two-op reduction. Both `glu_layout` values support all three derivatives with BF16
-and MXFP8 on SM100/SM103 and SM107. Canonical NVFP4 on SM107 supports only dSwiGLU.
+and MXFP8 on SM100/SM103 and SM107. NVFP4 activation support does not imply deterministic reductions.
 Use dense or discrete weights, Torch tensors and no dbias;
 other configurations raise when the flag is set. The BF16 kernel sums a tile's subtiles
 in a fixed order already, so only the slots change. On SM100, at the DeepSeek-V3, Qwen3.5-397B and

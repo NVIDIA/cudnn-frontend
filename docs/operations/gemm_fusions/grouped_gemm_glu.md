@@ -41,8 +41,7 @@ Groups are contiguous in the M dimension and described by `padded_offsets` (cumu
 
 Mixed families and unsupported pairs are rejected before allocation or
 compilation. Each backend's argument contract is described below.
-Torch SiTU-GLU supports BF16 and MXFP8 on SM100/SM103 and SM107, and
-NVFP4 on SM100/SM103.
+Torch SiTU-GLU supports BF16, MXFP8 and NVFP4 on SM100, SM103 and SM107.
 Both the BF16 and block-scaled GeGLU forward paths support runtime activation
 alpha, clamp limits, and linear offset. The corresponding
 [dGeGLU backward path](/operations/Matmul/gemm_fusions/grouped_gemm_dglu) supports the same activation
@@ -139,9 +138,9 @@ scale buffers keep the ordinary activated-channel order in either mode.
 
 `gate_then_up` requires Torch tensors, K-major FC1 weights, and `N/2` divisible
 by 128. Both packed expert weights and discrete expert pointers are supported.
-On SM100 and SM103, it supports SwiGLU (`swiglu`), GeGLU (`geglu`, including
-parameterized clamped SwiGLU), and SiTU-GLU (`situglu`) with BF16, NVFP4, or
-MXFP8. SM107 supports all three with BF16 or MXFP8, and only `swiglu` with NVFP4. Saved C
+On SM100, SM103 and SM107, both layouts support SwiGLU (`swiglu`), GeGLU (`geglu`,
+including clamped SwiGLU and clamped QGeGLU), and SiTU-GLU (`situglu`) with
+BF16, NVFP4 or MXFP8. Saved C
 contains the unclamped preactivation in either layout. The supported precision
 contracts are:
 
@@ -196,7 +195,7 @@ additional global repacking kernel is required. Canonical
 [dGLU (`grouped_gemm_dglu`)](grouped_gemm_dglu.md) consumes C and writes FC1
 gradients in the same canonical order for `dswiglu`, `dgeglu` (including
 clamped SwiGLU), and `dsituglu` across Torch BF16, MXFP8, and NVFP4 on
-SM100/SM103. SM107 supports all three with BF16 or MXFP8, and only `dswiglu` with NVFP4.
+SM100, SM103 and SM107.
 
 The remaining block-scaled examples use the default interleaved layout unless
 they explicitly select `gate_then_up`.

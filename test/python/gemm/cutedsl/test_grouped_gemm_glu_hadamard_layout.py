@@ -13,6 +13,7 @@ from gemm.cutedsl.test_grouped_gemm_glu_branch_layout import (
     canonicalize_c,
     make_problem,
     pack_scales,
+    reference_activation,
     physical_outputs,
     select_experts,
     snapshot_inputs,
@@ -72,7 +73,7 @@ def reference(problem, actual):
             pre = (a_deq[start:end].double() @ b_deq[expert].double().t()) * options["alpha_tensor"][expert].double()
             if options["bias_tensor"] is not None:
                 pre += options["bias_tensor"][:, expert].double()
-            out = torch.nn.functional.silu(pre[:, :f]) * pre[:, f:]
+            out = reference_activation(pre[:, :f], pre[:, f:], options)
             if options["prob_tensor"] is not None:
                 out *= options["prob_tensor"][start:end, None]
             torch.testing.assert_close(actual["c_tensor"][start:end].float(), pre.float(), rtol=0.01, atol=0.005)
