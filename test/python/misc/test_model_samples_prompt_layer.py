@@ -354,8 +354,9 @@ def test_a_plain_pass_keeps_none_of_what_the_check_of_a_pass_compares():
     """A session keeps the plan of every pass size it has met, with its blocks, across resets, and the block of the row
     hands the check of a pass three tensors of the rows of a call -- the conv's rows, the gated norm's rows, the gate
     values.  A pass that no check compares keeps none of them: prompts of 3, 5 and 7 tokens for two sequences, a reset
-    behind each, leave three plans of the row whose blocks hold no tensor of a call -- of the pass, or of the call on
-    scratch operands that a plan's first use makes."""
+    behind each, leave three plans of the row whose blocks hold none of the three -- of the pass, or of the call on
+    scratch operands that a plan's first use makes.  What the recurrence last returned (``rows``) is not one of the
+    three: it stays with the block, and this test does not hold it."""
     sizes = (3, 5, 7)
     with _the_entries_are():
         decode, passes = _pair(2, 80)
