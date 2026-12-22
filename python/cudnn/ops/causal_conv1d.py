@@ -776,6 +776,8 @@ def _se_packed_operands(x: Tensor, cu_seqlens: Optional[Tensor]) -> Optional[Tup
     if cu_seqlens is not None:
         return x, cu_seqlens
     batch, channels, tokens = x.shape
+    if tokens == 0:
+        return None  # zero offset step; native owns the empty contract
     x_btd = x.transpose(1, 2)
     if not x_btd.is_contiguous():
         return None
