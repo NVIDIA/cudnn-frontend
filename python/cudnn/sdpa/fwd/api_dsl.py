@@ -2800,14 +2800,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 self._value_error_if(self.split_kv != chunks, f"SM100 batch-invariant split_kv must be the chunk count ceil(S_kv / {chunk_keys}) = {chunks}")
         if self.key_mask_desc is not None:
             from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+            from cudnn.sdpa.fwd.kernels.sm100.d256_f16_contract import LOOKAHEAD as _lookahead
             from cudnn.sdpa.fwd.kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
 
             selected = getattr(self, "_selected_kernel", None)
             self._not_implemented_error_if(
                 not self.batch_invariant
                 or selected is None
-                or not (selected.implementation in (_sm100_bi.NAME, _sm107_bi.NAME) or (getattr(selected, "bi", False) and not self.thd)),
-                "key_mask is served by the SM100 / SM107 batch-invariant single-Q body, and by the swap-AB body over dense or padded queries",
+                or not (
+                    selected.implementation in (_sm100_bi.NAME, _sm107_bi.NAME)
+                    or (getattr(selected, "bi", False) and (not self.thd or selected.implementation == _lookahead))
+                ),
+                "key_mask is served by the SM100 / SM107 batch-invariant single-Q body, the SM100 D256 lookahead body, and the swap-AB body over dense or padded queries",
             )
             self._check_dtype(self.key_mask_desc, [torch.int32], name="key_mask")
             _md, _ms = tuple(int(x) for x in self.key_mask_desc.shape), tuple(int(x) for x in self.key_mask_desc.stride)
@@ -5367,15 +5371,16 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from cudnn.sdpa.fwd.prepared import bind_dense, bind_dense_split, execute_native_dense_tensors, facts_of_tensor
 
         workspace_ptr = 0
-        if self.split_kv > 1:
+        if self.split_kv > 1 or self._bi_om_bytes():
+            # Split partials, or a slotted batch-invariant placement's merged-O scratch.
             required = self.scratch_workspace_bytes()
             if workspace is None:
-                raise ValueError(f"cudnn.sdpa: split prepared execution requires a {required}-byte workspace")
+                raise ValueError(f"cudnn.sdpa: split or merged-O prepared execution requires a {required}-byte workspace")
             ws = facts_of_tensor(workspace)
             if ws.device != (2, int(q_tensor.device.index or 0)) or not ws.contiguous:
-                raise ValueError("cudnn.sdpa: split workspace must be contiguous and on the Q tensor's CUDA device")
+                raise ValueError("cudnn.sdpa: the workspace must be contiguous and on the Q tensor's CUDA device")
             if ws.numel * workspace.element_size() < required:
-                raise ValueError(f"cudnn.sdpa: split workspace requires {required} bytes")
+                raise ValueError(f"cudnn.sdpa: the workspace requires {required} bytes")
             workspace_ptr = ws.ptr
 
         # Use the compiled operand contract: ragged THD requires Q lengths
@@ -5457,7 +5462,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 return
             frame, combine_args = bound
         else:
-            frame = bind_dense(spec, facts, current_stream, stream_int)
+            frame = bind_dense(spec, facts, current_stream, stream_int, workspace_ptr)
         if scale_softmax_log2 != spec.template[spec.index["scale_softmax_log2"]]:
             frame[spec.index["scale_softmax_log2"]] = scale_softmax_log2
         if "inv_scale_softmax" in spec.index:
@@ -8598,6 +8603,9 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
     declarations and RoPE decline before compilation.
     """
 
+    _parts = None  # the SM80 row parts; a subclass names its own
+    _packed_gpu_arch = "sm_80"  # the packed hosts' compile target; None = the device's own
+
     def __init__(
         self,
         *args,
@@ -8883,7 +8891,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self._device_cc = (major, minor)
         from cudnn.sdpa.native_sm80 import part_mismatch, smem_budget_bytes
 
-        part_reason = part_mismatch(self._device_cc, "SdpaFwdDslSm80")
+        part_reason = part_mismatch(self._device_cc, type(self).__name__, *(() if self._parts is None else (self._parts,)))
         self._value_error_if(part_reason is not None, f"{part_reason} on {device}")
 
         self.flavor = _sm80_pick_flavor(d_qk, d_v)
@@ -9038,6 +9046,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self._k_mod = _sm80_load_kernel_module(self.flavor, self._params, getattr(selected_kernel, "kernel_file", None))
         self.kernel_template = getattr(self._k_mod, "TEMPLATE_NAME", os.path.splitext(os.path.basename(self._k_mod.__file__))[0])
         if self.thd:
+            from cudnn.frost.compiled_cache import memo_device
             from cudnn.sdpa.fwd.kernels.sm80.prepared_host import compile_thd_host
 
             self._sm80_extended_origins = self.paged or self._sm80_origin_geometry is not None or any(s is not None for s in self._thd_origin_batch_strides)
@@ -9049,6 +9058,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 int(self.swa_window_runtime),
                 lse_stride=self._lse_stride,
                 initialize_outputs=False,
+                gpu_arch=self._packed_gpu_arch,
+                device_key=memo_device(),
                 o_stride=(int(self.o_desc.stride[2]), int(self.o_desc.stride[1])),
                 dimensions=(self.head_dim_qk, self.head_dim_v),
                 paged_geometry=(
@@ -9088,7 +9099,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             cutlass.Int32(0),
             cutlass.Int32(0),
             make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi --gpu-arch=sm_80",
+            options="--enable-tvm-ffi" + (f" --gpu-arch={self._packed_gpu_arch}" if self._packed_gpu_arch else ""),
         )
 
     def scratch_workspace_bytes(self) -> int:
@@ -9408,6 +9419,14 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             return
 
         raise RuntimeError("SM80 forward is missing its prepared launch plan")
+
+
+class SdpaFwdDslSm80LaterParts(SdpaFwdDslSm80):
+    """The SM80 half bodies compiled for a later part's own target (cc 9.0, 10.0, 10.3, 10.7, 12.0, 12.1)."""
+
+    from cudnn.sdpa.native_sm80 import SM80_FORWARD_LATER_PARTS as _parts
+
+    _packed_gpu_arch = None
 
 
 def _sm80_thd_forward(q, k, v, *, cu_q, cu_k, max_s_q, scale_softmax, is_causal, window_size, causal_bottom_right, bias_tensor, sinks, current_stream=None):

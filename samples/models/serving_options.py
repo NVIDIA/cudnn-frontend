@@ -485,15 +485,26 @@ def parse_speculative_config(text: str, shown: str) -> tuple:
     return config["num_speculative_tokens"], line
 
 
-def speculative_line(prompts: Sequence[tuple], draft_tokens: int) -> str:
+def speculative_line(prompts: Sequence[tuple], draft_tokens: int, passes: str = "") -> str:
     """What a speculative run does before its first new token and in every step behind it, said before anything is loaded: a
-    rule and counts, never a time.  ``prompts``: ``(shown, prompt tokens)`` per request; a run of several names each."""
+    rule and counts, never a time.  ``prompts``: ``(shown, prompt tokens)`` per request; a run of several names each.
+    On route ``prompt-pass`` (``passes`` given, as for ``first_token_line``: what serves the blocks of a pass, read from
+    its plan): ``(shown, prompt tokens, parts)`` -- the parts the prompt is fed in, as a run prints them -- and the
+    line says what the drafter does with them: one call behind every pass, one pass in front of every part but the first."""
     named = len(prompts) > 1
-    each = "; ".join(
-        f"prompt of {tokens:,} tokens{f' ({shown})' if named else ''} = {tokens:,} decode steps and {tokens - 1:,} passes of the drafter "
-        "before the first token"
-        for shown, tokens in prompts
-    )
+    if passes:
+        each = "; ".join(
+            f"prompt of {tokens:,} tokens{f' ({shown})' if named else ''} in prompt passes (--prompt-route prompt-pass) as {parts}, the drafter called "
+            "once behind every pass and for one pass in front of every part but the first, before the first token"
+            for shown, tokens, parts in prompts
+        )
+        each += f"; {passes}"
+    else:
+        each = "; ".join(
+            f"prompt of {tokens:,} tokens{f' ({shown})' if named else ''} = {tokens:,} decode steps and {tokens - 1:,} passes of the drafter "
+            "before the first token"
+            for shown, tokens in prompts
+        )
     passes = f"{draft_tokens} draft pass{'es' if draft_tokens > 1 else ''}"
     return f"{each}; then every step is {passes} and one verify step of {draft_tokens + 1} tokens, and keeps 1 to {draft_tokens + 1} of them"
 
