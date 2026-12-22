@@ -4366,6 +4366,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 not self._fp8_swap_ab_leg(),
                 "SWAP_AB requires per-tensor FP8 SM100 D64 paged, SM107 D128 paged (group packed) or SM100/SM103/SM107 D128 dense decode, CGA1 and supported query geometry, without extra epilogues",
             )
+            self._not_implemented_error_if(
+                self.swap_ab == 1 and self.sched_policy not in (None, SCHED_NATURAL),
+                f"SWAP_AB=1: the FP8 swap-AB decode tile runs SCHED_NATURAL only; got sched_policy={self.sched_policy}",
+            )
         if self.cluster_reduce:
             reason = self._cluster_reduce_decline()
             self._not_implemented_error_if(reason is not None, reason or "")
@@ -4846,6 +4850,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                             (self._fp8 and self.flavor == (256, 256))
                             or self.flavor in ((32, 32), (64, 64))
                             or (self._device_cc == (10, 7) and self.flavor in _SM107_F16_SMALL_D_SHAPES)
+                            # An explicit swap-AB request runs the one-CTA tile.
+                            or (self.swap_ab == 1 and self._fp8_swap_ab_leg())
                         )
                         and not self._rubin_mxfp8_d64()
                         else 2
@@ -5083,8 +5089,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 or d128_live_columns(self.s_q_max, decode_pack, self._device_cc)
                 or (self._fp8 and self.flavor == (128, 128) and _d128_wide(decode_rows, decode_pack, self._device_cc))
             )
-            # SWAP_AB=0 asks for the 128-row FP8 bodies, as on the graph route.
-            and not (self._fp8 and self.swap_ab == 0)
+            # SWAP_AB=0 asks for the 128-row FP8 bodies, as on the graph route; so does a scheduler other than NATURAL, which
+            # only they honor.
+            and not (self._fp8 and (self.swap_ab == 0 or self.sched_policy not in (None, SCHED_NATURAL)))
             and (
                 (not self._fp8 and params.dtype_o in (-1, params.dtype_qkv))
                 or (
@@ -5112,7 +5119,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
                 q_tile, live = d128_tile(decode_rows, decode_pack, self._device_cc)
                 units = d128_launch_units(self.batch_size, self.h_q, decode_pack, self.s_q_max, q_tile)
-                resident = d128_wide_resident_ctas(q_tile, units, params.split_kv or 1, _device_sm_count(self.q_desc.device), self.s_k_max)
+                resident = d128_wide_resident_ctas(q_tile, units, params.split_kv or 1, _device_sm_count(self.q_desc.device))
 
             if fp8_d64_decode:
                 from .kernels.sm100.d128_fp8_swap_ab.contract import d64_columns

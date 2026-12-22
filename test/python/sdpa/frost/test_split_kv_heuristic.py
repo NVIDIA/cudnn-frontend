@@ -1849,16 +1849,16 @@ def test_sm100_fp8_paged_swap_split_prices_only_swap_ab_plans(device_cc, monkeyp
 
 # Recorded split x reduction-form ladders of the paged FP8 D128 swap-AB tile's 16- and 32-column units (GB200 and GB300, 152
 # SMs; Rubin, 212 SMs): every cell's time in us at each split, "<split>" over two launches and "<split>c" in-launch.
-# SM100_FP8_SWAP_AB_SPLIT_COSTS was fitted on the GB200 cells, SM107_FP8_SWAP_AB_SPLIT_COSTS on the Rubin ones. Bounds sit
-# above the models' regret (geomean 1.004 / 1.005 / 1.010, worst 1.25).
+# SM100_FP8_SWAP_AB_SPLIT_COSTS was fitted on the GB200 and GB300 cells, SM107_FP8_SWAP_AB_SPLIT_COSTS on the Rubin ones. Bounds sit
+# above the models' regret (geomean 1.003 / 1.005 / 1.004, worst 1.11).
 _D128_SWAP_SPLIT_LADDERS = "swap_split_ladders_sm100_fp8_d128.json"
 _D128_SWAP_SPLIT_GEOMEAN_BOUND = 1.02
-_D128_SWAP_SPLIT_CELL_BOUND = {(10, 0): 1.12, (10, 3): 1.12, (10, 7): 1.3}
+_D128_SWAP_SPLIT_CELL_BOUND = 1.12
 
 
 @pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
-def test_sm100_fp8_d128_swap_split_is_near_best_on_recorded_ladders():
+def test_sm100_fp8_d128_swap_split_is_near_best_on_recorded_ladders(monkeypatch):
     """The first FROST plan of a recorded cell runs the swap-AB tile at a timed split and reduction form within the bounds of
     the cell's best, and within the geomean bound per part."""
     import json
@@ -1867,7 +1867,12 @@ def test_sm100_fp8_d128_swap_split_is_near_best_on_recorded_ladders():
 
     from cudnn.engines.heuristics import is_backend_block
     from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd import heuristics as H
+
+    # The Rubin cells plan for cc 10.7 on any lane: model its compiler target, whatever the lane's DSL compiles.
+    monkeypatch.setattr(engines, "cutedsl_arch_requirement_error", lambda cc: None)
+    monkeypatch.setattr(engines, "cutedsl_compiler_requirement_error", lambda cc: None)
 
     offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
     cells = json.loads((Path(__file__).parent / _D128_SWAP_SPLIT_LADDERS).read_text())
@@ -1881,7 +1886,7 @@ def test_sm100_fp8_d128_swap_split_is_near_best_on_recorded_ladders():
         assert key in c["us"], (c, key)
         regret = c["us"][key] / min(c["us"].values())
         by_cc.setdefault(tuple(c["cc"]), []).append(regret)
-        if regret > _D128_SWAP_SPLIT_CELL_BOUND[tuple(c["cc"])]:
+        if regret > _D128_SWAP_SPLIT_CELL_BOUND:
             over.append((round(regret, 3), key, c))
     assert not over, over
     for cc, regrets in by_cc.items():
@@ -1915,8 +1920,8 @@ def test_sm100_fp8_d128_swap_split_counts_the_keys_it_walks(device_cc):
 @pytest.mark.cpu_only_test
 def test_sm100_fp8_d128_swap_split_cost_orders_by_its_terms():
     """The swap-AB split model's cost grows with the CTAs an SM runs in turn and with the reduction it adds: an in-launch split
-    costs less than the same split over two launches, a deeper split of a launch already past one CTA per SM costs more, and
-    an unsplit launch pays no reduction."""
+    costs less than the same split over two launches, a deeper split of a launch of whole waves costs more, and an unsplit
+    launch pays no reduction."""
     from cudnn.sdpa.fwd.heuristics import SM100_FP8_SWAP_AB_SPLIT_COSTS, SM107_FP8_SWAP_AB_SPLIT_COSTS, fp8_swap_ab_split_cost
 
     for (q_tile, live), costs in ((key, c) for c in (SM100_FP8_SWAP_AB_SPLIT_COSTS, SM107_FP8_SWAP_AB_SPLIT_COSTS) for key in c.cta):
@@ -1925,7 +1930,7 @@ def test_sm100_fp8_d128_swap_split_cost_orders_by_its_terms():
             fold, combine = (fp8_swap_ab_split_cost(split, units=4, in_launch=f, **geometry) for f in (True, False))
             assert fold < combine, (q_tile, split)
         assert fp8_swap_ab_split_cost(1, units=4, in_launch=True, **geometry) == fp8_swap_ab_split_cost(1, units=4, in_launch=False, **geometry)
-        full = [fp8_swap_ab_split_cost(s, units=256, in_launch=False, **geometry) for s in (1, 2, 4, 8)]
+        full = [fp8_swap_ab_split_cost(s, units=2 * 152, in_launch=False, **geometry) for s in (1, 2, 4, 8)]
         assert full == sorted(full), (q_tile, full)
 
 
@@ -2022,13 +2027,14 @@ def test_sm100_fp8_paged_decode_split_is_near_best_on_recorded_ladders():
     import math
     from pathlib import Path
 
-    by_cc, over = {}, []
+    by_cc, over, untimed = {}, [], []
     for c in json.loads((Path(__file__).parent / _FP8_DECODE_LADDERS).read_text()):
         key = _first_fp8_decode_key(_fp8_paged_decode(c))
         body_pack = "/".join(key.split("/")[:2]) + "/"
         if not any(k.startswith(body_pack) for k in c["us"]):
-            # The ladder never timed the body and packing the route picks for this cell (packed paged D128 swap-AB past eight
-            # rows): no regret to score.
+            # A swap-AB tile the ladder never timed: paged D128 and cc 10.3 paged D64 (their split is scored on the swap ladders).
+            assert key.startswith("swap_ab/1/") and (c.get("d", 128) == 128 or tuple(c["cc"]) == (10, 3)), (c, key)
+            untimed.append(c)
             continue
         assert key in c["us"], (c["cc"], c["b"], c["h_q"], c["s_q"], c["s_kv"], key)
         regret = c["us"][key] / min(c["us"].values())
@@ -2036,6 +2042,8 @@ def test_sm100_fp8_paged_decode_split_is_near_best_on_recorded_ladders():
         if regret > _FP8_DECODE_CELL_BOUND:
             over.append((round(regret, 3), key, c["cc"], c["b"], c["h_q"], c["h_kv"], c["s_q"], c["s_kv"]))
     assert not over, over
+    # The cc 10.0 D64 G8 cells of 16 or 32 packed rows keep a scored route.
+    assert len(by_cc.get((10, 0), ())) >= 18, (len(by_cc.get((10, 0), ())), len(untimed))
     for cc, regrets in by_cc.items():
         geomean = math.exp(sum(map(math.log, regrets)) / len(regrets))
         assert geomean <= _FP8_DECODE_GEOMEAN_BOUND, (cc, geomean)

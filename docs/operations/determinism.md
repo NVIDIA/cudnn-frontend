@@ -262,7 +262,7 @@ arbitrary user callbacks.
 | `pygraph.sdpa_fp8_backward` with a custom dropout mask, `use_deterministic_algorithm` (backend FP8 backward) | bprop | E4M3 Q/K/V/O/dO; FP32 tensor scales, Stats, mask and dropout scales; E4M3 dQ/dK/dV; FP32 amax | Unsupported (custom-mask dropout declines) | Unsupported (declines: the deterministic config does not build with a custom mask on cuDNN 9.29 / 9.30, and the other configs carry no determinism guarantee) | Unsupported (declines) |
 | `pygraph.sdpa_fp8`, FROST D128 nonpaged THD with independent physical origins (CGA2, split1, unpacked) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; BF16 O | Unsupported | Supported (SM100, tested configurations); SM103 execution unverified | Supported (tested configurations) |
 | `pygraph.sdpa_fp8`, FROST native D128 dense single-CTA splits (fixed split count and packing) | fprop | E4M3 to BF16; E5M2 to FP16; FP32 tensor scales | Unsupported | Unverified by this suite | Supported (tested configurations) |
-| `pygraph.sdpa_fp8`, FROST D64/D128 dense-Q swap-AB decode (at most eight live query rows per packed unit; fixed packing and split count; default for D64 on SM100 and for D64/D128 on SM107; on SM107 also paged K/V at D128 with the GQA group packed) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported for this lowering | Supported (tested configurations); SM103 D64 unverified; D64 has no golden | Supported (tested configurations); D64 and paged D128 have no golden |
+| `pygraph.sdpa_fp8`, FROST D64/D128 dense-Q swap-AB decode (at most eight live query rows per packed unit; fixed packing and split count; default for D64 on SM100 and for D64/D128 on SM107; on SM107 also paged K/V at D128 with the GQA group packed, up to eight packed rows; more rows take the paged D128 tiles above) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported for this lowering | Supported (tested configurations); SM103 D64 unverified; D64 has no golden | Supported (tested configurations); D64 and paged D128 have no golden |
 | `pygraph.sdpa` / `sdpa_fp8`, FROST D512 nonpaged THD with independent physical origins (unsplit, unpacked) | fprop | FP16/BF16; E4M3/E5M2 with FP32 tensor scales and BF16 O | Unverified by this suite | Supported (SM100, tested configurations); full SM103 suite unverified | Supported (tested configurations) |
 | `pygraph.sdpa_fp8`, FROST native D192/V128 and D256 nonpaged THD with independent physical origins (unsplit, unpacked) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; BF16 O | Unsupported | Supported (SM100, tested configurations); SM103 execution unverified | Supported (tested configurations) |
 | Standalone `SdpaFwdDslSm100`, FROST SM107 D256 per-tensor FP8 two-warpgroup body (explicit `cga=2`, `softmax_precision=HALF`; dense or masked: causal, bottom-right, window, per-batch lengths, sink; unsplit, unpacked, ungated) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; BF16 O; FP32 Stats | Unsupported for this body | Unsupported for this body | Supported (tested configurations: fixed-input replay under concurrent work, batch isolation (alone, reordered, changed neighbors), fp64 reference, warm stress of the refilled shared-memory slots) |
@@ -372,16 +372,19 @@ the form; on other compute capability 10.0 parts the heuristics do not apply
 it and an explicit record is unverified. See the
 [coverage record](../../test/python/determinism_goldens/README.md#sm100-d128-single-q-in-launch-reduction-2026-12-11-pt).
 
-The SM100 D128 per-tensor FP8 swap-AB decode tile has the same in-launch form,
-for FP16/BF16 O without Amax. The default plan takes it on 148-SM parts for
-2, 4 and 8 chunks up to 64, 32 and 8 units (batch x KV heads), at the split
-it chose; elsewhere it is an explicit knob record. In the tested configurations (2, 4 and 8 chunks;
-head ratios 8/1, 8/8, 16/2 and 32/4; pages of 16 and 64 and a dense cache;
-live lengths including 0 and 1) both forms store identical O and Stats bytes,
-and at a fixed split count a sequence keeps its bytes alone, among 8 and among
-66, reordered and duplicated. Verified on a 68-SM compute capability 10.0
-device; other compute capabilities decline the form. See the
-[coverage record](../../test/python/determinism_goldens/README.md#sm100-d128-fp8-swap-ab-in-launch-reduction-2026-12-11-pt).
+The D128 per-tensor FP8 swap-AB decode tile (the SM100 and SM107 engines) has
+the same in-launch form, for FP16/BF16 O without Amax, at 2 to 16 chunks on
+the 16- and 32-column tiles and their token units. The default plan takes it on
+148-, 152- and 212-SM parts up to a unit bound per split and tile width, at the
+split it chose; elsewhere it is an explicit knob record. In the tested
+configurations (2 to 16 chunks; head ratios 8/1, 8/8, 16/2 and 32/4; pages of
+16 and 64 and a dense cache; live lengths including 0 and 1) both forms store
+identical O and Stats bytes, and at a fixed split count a sequence keeps its
+bytes alone, among 8 and among 66, reordered and duplicated. Verified on
+compute capability 10.0 (68 and 152 SMs), 10.3 and 10.7; the 64-row body and
+other compute capabilities decline the form. See the
+[coverage record](../../test/python/determinism_goldens/README.md#sm100-d128-fp8-swap-ab-in-launch-reduction-2026-12-11-pt)
+and the [paged D128 record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-swap-ab-past-sixteen-rows-2026-12-21-pt).
 
 The D64/D128 per-tensor FP8 paging checks preserve quantized payloads and
 scales across reordered, duplicated and changed-neighbor batches. O and Stats

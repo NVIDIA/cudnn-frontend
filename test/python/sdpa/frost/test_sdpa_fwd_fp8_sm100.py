@@ -2659,6 +2659,8 @@ class TestNativeFp8DecodeDeterminism:
     test_wide_d64_swap_ab_replay_batch = staticmethod(_decode.test_wide_d64_swap_ab_replay_batch)
     test_wide_d128_swap_ab_replay_batch = staticmethod(_decode.test_wide_d128_swap_ab_replay_batch)
     test_nonpositive_descale_swap_ab = staticmethod(_decode.test_nonpositive_descale_swap_ab)
+    test_large_logits_swap_ab = staticmethod(_decode.test_large_logits_swap_ab)
+    test_explicit_swap_ab_request_past_sixteen_rows = staticmethod(_decode.test_explicit_swap_ab_request_past_sixteen_rows)
 
 
 @pytest.mark.L0
@@ -2691,9 +2693,10 @@ class TestDenseFp8SwapAB:
 
 
 @pytest.mark.L0
-@requires_pre_rubin_blackwell
+@requires_blackwell
 class TestFp8ClusterReduce:
-    """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE): one cell of each form, batch invariance and replay."""
+    """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE) on the SM100 and SM107 engines: one cell of each form,
+    batch invariance and replay."""
 
     from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
 
@@ -2702,7 +2705,7 @@ class TestFp8ClusterReduce:
 
 
 @pytest.mark.L1
-@requires_pre_rubin_blackwell
+@requires_blackwell
 class TestFp8ClusterReduceSweep:
     from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
 

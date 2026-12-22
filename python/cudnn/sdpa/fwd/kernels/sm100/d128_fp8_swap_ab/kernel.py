@@ -75,6 +75,10 @@ P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 4.0
 # The scale a zero Q / K descale runs with: -inf x 0 would be NaN on a masked key. A raw score of FP8 Q and K over at most 128
 # dims stays below 2^39, so every scaled score stays below 2^-61: the softmax is uniform over the live keys to FP32 precision.
 ZERO_SCALE_STAND_IN = 2.0**-100
+# The 64-row body's exponent fuses the scale into one multiply-add against the rounded scaled max, exact to 2^-24 of it: inside
+# the P cast's headroom while the max stays below this many log2 units. A warp with a lane past it subtracts the raw max before
+# scaling, as the 16dp softmax always does, which makes the argument at the max exact for any logit magnitude.
+EXACT_EXP2_FROM_LOG2 = 2.0**20
 MMA_KIND = nvvm.Tcgen05MMAKind.F8F6F4
 CTA_GROUP_KIND = nvvm.CTAGroup.CTA_1
 OUT_STORAGE_DTYPE = (cutlass.Float8E4M3FN, cutlass.Float8E5M2, cutlass.BFloat16, cutlass.Float16)[CFG.DTYPE_O]
@@ -937,8 +941,8 @@ def _softmax_warp_group(
     # The group column (0 .. COLS - 1) each of this thread's DP_CPT columns is, and its Q token.
     my_col = [cutlass.Int32(8 * (c // 2) + (c % 2)) + cutlass.Int32(2) * qd for c in range(DP_CPT)]
     q_abs = [tok0 + (col0 + my_col[c]) // G for c in range(DP_CPT)]
-    # Running column state for the thread's DP_CPT columns: max in the scaled log2 domain (-inf = no live key yet), this
-    # lane's partial sum (folded over the group once, at the end).
+    # Running column state for the thread's DP_CPT columns: max of sign * s on raw scores (-inf = no live key yet; scaled to the
+    # log2 domain once, after the loop), this lane's partial sum (folded over the group once, at the end).
     m_vec = cutlass.Vector.from_elements(tuple(NEG_INF for _ in range(DP_CPT)), cutlass.Float32)
     # The column max runs on raw scores: a negative Q / K descale makes the scaled maximum the raw minimum, so the exchange
     # takes max(sign * s) and the running max scales it by |scale_log2|; a masked or absent key holds the raw value the scale
@@ -1037,10 +1041,9 @@ def _softmax_warp_group(
             rbase = (((j + cutlass.Int32(2)) % cutlass.Int32(MAX_RED_SLOTS)) * cutlass.Int32(COL_GROUPS) + grp) * cutlass.Int32(COLS)
             (mred_ptr + (rbase + key_col)).store(cutlass.Int32(INT32_MIN))
 
-        # Online update per column, once per pair: the running max in the scaled log2 domain, the exponent bias c - m with the
-        # P cast scale c, and the exponents two columns per packed FMA. The FMA scales each raw score unrounded while m is the
-        # rounded product, so the argument at the max is off by at most 2^-24 m: inside the cast's headroom while the scaled
-        # logits stay below 2^24 (log2 units).
+        # Online update per column, once per pair: the running max on raw scores, the rescale and the exponents with the max
+        # subtracted before scaling -- (s - sign * m) * scale_log2 + c, c the P cast scale -- so the argument at the max is c
+        # exactly whatever the logits' magnitude.
         P_C = cutlass.Float32(float(P_CAST_LOG2_SCALE) if cutlass.const_expr(FP8) else 0.0)
         m_new = []
         alpha = []
@@ -1048,13 +1051,13 @@ def _softmax_warp_group(
         all_one = None
         for c in cutlass.range_constexpr(DP_CPT):
             m_old_c = cutlass.Float32(m_vec[c])
-            m_new_c = cute.math.max(m_old_c, tile_max[c] * scale_abs, ftz=True)
-            ms_old = row_max_for_exp2(m_old_c)
-            ms_new = row_max_for_exp2(m_new_c)
-            alpha_c = cute.math.exp2(cute.math.min(ms_old - ms_new, ZERO), fastmath=True)
+            m_new_c = cute.math.max(m_old_c, tile_max[c], ftz=True)
+            mr_old = row_max_for_exp2(m_old_c)
+            mr_new = row_max_for_exp2(m_new_c)
+            alpha_c = cute.math.exp2(cute.math.min((mr_old - mr_new) * scale_abs, ZERO), fastmath=True)
             m_new.append(m_new_c)
             alpha.append(alpha_c)
-            bias.append(P_C - ms_new)
+            bias.append(_select_f32(neg_scale, mr_new, -mr_new))
             is_one = alpha_c == ONE
             all_one = is_one if all_one is None else (all_one & is_one)
         m_vec = cutlass.Vector.from_elements(tuple(m_new), cutlass.Float32)
@@ -1062,7 +1065,8 @@ def _softmax_warp_group(
         p_cols0 = []
         for i in cutlass.range_constexpr(0, DP_VALS, 2):
             r = (i % (4 * DP_REPS)) // 4
-            a0, a1 = ffma2(s_cols0[i], s_cols0[i + 1], scale_log2, scale_log2, bias[2 * r], bias[2 * r + 1])
+            d0, d1 = fadd2(s_cols0[i], s_cols0[i + 1], bias[2 * r], bias[2 * r + 1])
+            a0, a1 = ffma2(d0, d1, scale_log2, scale_log2, P_C, P_C)
             p_cols0.append(cute.math.exp2(a0, fastmath=True))
             p_cols0.append(cute.math.exp2(a1, fastmath=True))
         l_new = []
@@ -1091,7 +1095,8 @@ def _softmax_warp_group(
             p_cols1 = []
             for i in cutlass.range_constexpr(0, DP_VALS, 2):
                 r = (i % (4 * DP_REPS)) // 4
-                b0_, b1_ = ffma2(s_cols1[i], s_cols1[i + 1], scale_log2, scale_log2, bias[2 * r], bias[2 * r + 1])
+                d0, d1 = fadd2(s_cols1[i], s_cols1[i + 1], bias[2 * r], bias[2 * r + 1])
+                b0_, b1_ = ffma2(d0, d1, scale_log2, scale_log2, P_C, P_C)
                 p_cols1.append(cute.math.exp2(b0_, fastmath=True))
                 p_cols1.append(cute.math.exp2(b1_, fastmath=True))
             l_new1 = []
@@ -1138,6 +1143,8 @@ def _softmax_warp_group(
         nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
         bars.mb_p_full[q].arrive()
 
+    # The epilogue and the split partials carry the max in the scaled log2 domain.
+    m_vec = cutlass.Vector.from_elements(tuple(cutlass.Float32(m_vec[c]) * scale_abs for c in range(DP_CPT)), cutlass.Float32)
     if cutlass.const_expr(FP8):
         # The sums ran in the cast scale's unit (2^P_CAST_LOG2_SCALE per probability); back to probabilities, exactly.
         l_vec = cutlass.Vector.from_elements(
@@ -1703,6 +1710,22 @@ def _rows_mask(s_vec, kv_tile, half, q_tok, tok0, causal_diag, eff_seqlen_kv, ma
 
 
 @cute.jit
+def _rows_exp2(vals, scale_log2, bias, p_c, subtract_first: cutlass.Constexpr[bool]):
+    """exp2 of a row's scores' arguments, two per packed op: s * scale_log2 + bias (bias = c - the rounded scaled max), or, when
+    ``subtract_first``, (s + bias) * scale_log2 + c (bias = -(sign * the raw max))."""
+    out = []
+    for c in cutlass.range_constexpr(0, ROWS_HALF, 2):
+        if cutlass.const_expr(subtract_first):
+            d0, d1 = fadd2(vals[c], vals[c + 1], bias, bias)
+            a0, a1 = ffma2(d0, d1, scale_log2, scale_log2, p_c, p_c)
+        else:
+            a0, a1 = ffma2(vals[c], vals[c + 1], scale_log2, scale_log2, bias, bias)
+        out.append(cute.math.exp2(a0, fastmath=True))
+        out.append(cute.math.exp2(a1, fastmath=True))
+    return cutlass.Vector.from_elements(tuple(out), cutlass.Float32)
+
+
+@cute.jit
 def _rows_max4(vals, neg: cutlass.Constexpr[bool]):
     """Max of a list of fp32 (of their negations when ``neg``) in four independent chains."""
     chains = []
@@ -1759,19 +1782,23 @@ def _rows_tile(
     else:
         x = _rows_max4(s, False)
     x = cute.math.max(x, _dp_xor(x, 16), ftz=True)
-    m_cand = x * scale_abs
-    # -inf - -inf is NaN, which compares false: a row's first live max always moves it.
-    m_new = _select_f32(m_cand - m_run > cutlass.Float32(ROWS_LAZY_MAX_LOG2), m_cand, m_run)
-    ms_old = row_max_for_exp2(m_run)
-    ms_new = row_max_for_exp2(m_new)
-    alpha = cute.math.exp2(cute.math.min(ms_old - ms_new, ZERO), fastmath=True)
-    # The fused exponent is exact to 2^-24 of the scaled max, as in the swap-AB softmax.
-    bias = P_C - ms_new
-    p = []
-    for c in cutlass.range_constexpr(0, ROWS_HALF, 2):
-        a0, a1 = ffma2(s[c], s[c + 1], scale_log2, scale_log2, bias, bias)
-        p.append(cute.math.exp2(a0, fastmath=True))
-        p.append(cute.math.exp2(a1, fastmath=True))
+    # The running max holds sign * s on raw scores; the exponents (_rows_exp2) take one multiply-add against the rounded scaled
+    # max, or the raw max subtracted first in a warp with a max past EXACT_EXP2_FROM_LOG2. -inf - -inf is NaN, which compares
+    # false: a row's first live max always moves it.
+    exact_from = cutlass.Float32(EXACT_EXP2_FROM_LOG2)
+    xs = row_max_for_exp2(x) * scale_abs
+    rs = row_max_for_exp2(m_run) * scale_abs
+    exact = cute.arch.vote_ballot_sync((xs >= exact_from) | (xs <= -exact_from) | (rs >= exact_from) | (rs <= -exact_from)) != cutlass.Int32(0)
+    moves = _select_f32(exact, (x - m_run) * scale_abs, x * scale_abs - m_run * scale_abs) > cutlass.Float32(ROWS_LAZY_MAX_LOG2)
+    m_new = _select_f32(moves, x, m_run)
+    mr_old = row_max_for_exp2(m_run)
+    mr_new = row_max_for_exp2(m_new)
+    ms_new = mr_new * scale_abs
+    alpha = cute.math.exp2(cute.math.min(_select_f32(exact, (mr_old - mr_new) * scale_abs, mr_old * scale_abs - ms_new), ZERO), fastmath=True)
+    pv = _rows_exp2(s, scale_log2, P_C - ms_new, P_C, False)
+    if exact:
+        pv = _rows_exp2(s, scale_log2, _select_f32(neg_scale, mr_new, -mr_new), P_C, True)
+    p = [cutlass.Float32(pv[c]) for c in range(ROWS_HALF)]
     acc = [(ZERO, ZERO) for _ in range(4)]
     for c in cutlass.range_constexpr(0, ROWS_HALF, 2):
         k = (c // 2) % 4
@@ -1941,9 +1968,12 @@ def _rows_softmax(
     l1 = cutlass.Float32((xch + (cutlass.Int32(2 * ROWS_M) + row * cutlass.Int32(2) + cutlass.Int32(1))).load())
     m_both = cute.math.max(m0, m1, ftz=True)
     ms = row_max_for_exp2(m_both)
-    a0 = _select_f32(l0 > ZERO, cute.math.exp2(m0 - ms, fastmath=True), ZERO)
-    a1 = _select_f32(l1 > ZERO, cute.math.exp2(m1 - ms, fastmath=True), ZERO)
+    a0 = _select_f32(l0 > ZERO, cute.math.exp2((m0 - ms) * scale_abs, fastmath=True), ZERO)
+    a1 = _select_f32(l1 > ZERO, cute.math.exp2((m1 - ms) * scale_abs, fastmath=True), ZERO)
     l_tot = a0 * l0 + a1 * l1
+    # The sink fold, the LSE and the split partials carry the max in the scaled log2 domain.
+    m_both = m_both * scale_abs
+    ms = row_max_for_exp2(m_both)
     LN2_F = cutlass.Float32(LN2)
     TINY = cutlass.Float32(1e-30)
     dead = l_tot <= ZERO

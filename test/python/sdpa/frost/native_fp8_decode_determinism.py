@@ -30,7 +30,25 @@ IDS = [
 ]
 
 
-def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap_ab", cga=1, n_q=None, descale_k=1.25, poison_q_tail=False):
+def _runner(
+    dtype,
+    out_dtype,
+    sq,
+    h,
+    d,
+    dv,
+    split,
+    amax,
+    stats,
+    log2,
+    body="swap_ab",
+    cga=1,
+    n_q=None,
+    descale_k=1.25,
+    poison_q_tail=False,
+    swap_ab=None,
+    sched_policy=None,
+):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
     arch = "sm107" if torch.cuda.get_device_capability() == (10, 7) else "sm100"
@@ -148,7 +166,8 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
                 cga=cga,
                 split_kv=split,
                 pack_gqa=True,
-                swap_ab=1 if body == "swap_ab" and (max(d, dv) <= 64 or arch == "sm107") else None,
+                swap_ab=swap_ab if swap_ab is not None else (1 if body == "swap_ab" and (max(d, dv) <= 64 or arch == "sm107") else None),
+                sched_policy=sched_policy,
             )
             if body != "swap_ab":
                 # The fixed implementation record the graph engine binds before support: it owns the packing contract.
@@ -383,6 +402,34 @@ def test_nonpositive_descale_swap_ab(sq, n_q, order, descale_k):
     if n_q is not None and torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
         pytest.skip("paged D128 swap-AB past sixteen rows serves cc 10.0, 10.3 and 10.7")
     run, _, _, _, _ = _runner(torch.float8_e4m3fn, torch.bfloat16, sq, 8, 128, 128, 4, True, True, False, n_q=n_q, descale_k=descale_k)
+    run(order)
+
+
+@pytest.mark.parametrize("sched_policy", [None, 1], ids=["natural", "lpt"])
+def test_explicit_swap_ab_request_past_sixteen_rows(sched_policy):
+    """SWAP_AB=1 without a CGA runs the paged D128 swap-AB tile past sixteen packed rows (the 32-column unit), and a scheduler
+    other than NATURAL is declined rather than dropped."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("paged D128 swap-AB past sixteen rows serves cc 10.0, 10.3 and 10.7")
+    run, _, _, _, _ = _runner(
+        torch.float8_e4m3fn, torch.bfloat16, 3, 8, 128, 128, 1, False, True, False, cga=None, n_q=32, swap_ab=1, sched_policy=sched_policy
+    )
+    if sched_policy is None:
+        run([0, 1, 2])
+    else:
+        with pytest.raises(NotImplementedError, match="SCHED_NATURAL"):
+            run([0, 1, 2])
+
+
+@pytest.mark.parametrize("descale_k", [2.0**34, -(2.0**34)], ids=["positive", "negative"])
+@pytest.mark.parametrize("sq,n_q,order", [(1, None, [0, 1, 2]), (3, 32, [0, 1, 2]), (5, 64, [0, 1, 2])], ids=["q1", "r24-unit32", "r40-body64"])
+def test_large_logits_swap_ab(sq, n_q, order, descale_k):
+    """Scaled logits near 2^30 (log2 units), far past the 24 bits a rounded max keeps: each row's top key still takes
+    probability one, so O is its V row, on every mask path of each D128 swap-AB tile and through the split combine. Stats
+    are not compared (an FP32 LSE of that size has no 6e-4 resolution)."""
+    if n_q is not None and torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("paged D128 swap-AB past sixteen rows serves cc 10.0, 10.3 and 10.7")
+    run, _, _, _, _ = _runner(torch.float8_e4m3fn, torch.bfloat16, sq, 8, 128, 128, 4, False, False, False, n_q=n_q, descale_k=descale_k)
     run(order)
 
 

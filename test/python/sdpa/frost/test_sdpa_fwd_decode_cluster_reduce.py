@@ -23,6 +23,7 @@ from cudnn.sdpa.fwd.kernels.sm100.d256_f16_contract import LOOKAHEAD, SWAP_AB
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import contract as swap_ab
 from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import contract as single_q
 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab import contract as fp8_swap_ab
+from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_swap_ab.contract import NAME as FP8_SWAP_AB_SM107
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
 pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
@@ -922,7 +923,7 @@ def test_fp8_rule_marks_only_admitted_sets_and_keeps_their_split(monkeypatch):
         for name, knobs in plans:
             if knobs.cluster_reduce and name == fp8_swap_ab.NAME:
                 assert engines.mismatch(caps, f, knobs) is None, cell
-                assert 0 < f.b * f.h_kv <= heur.FUSED_FP8_SWAP_AB_UNIT_BOUND[(f.device_sm_count, knobs.split_kv, knobs.tile_m or 16)], cell
+                assert 0 < f.b * f.h_kv <= heur.FUSED_FP8_SWAP_AB_UNIT_BOUND[((10, 0), f.device_sm_count, knobs.split_kv, knobs.tile_m or 16)], cell
                 seen.add((f.device_sm_count, knobs.split_kv))
                 marked[cell] = plans
     assert {sm for sm, _ in seen} == {148, 152}, seen
@@ -935,15 +936,20 @@ def test_fp8_rule_marks_only_admitted_sets_and_keeps_their_split(monkeypatch):
 def test_fp8_rule_follows_the_recorded_rows(monkeypatch):
     """A set at a row's unit count is marked, one unit more is not; another part, an Amax output or a removed row keeps the two
     launches."""
-    for (sm, split, cols), units in heur.FUSED_FP8_SWAP_AB_UNIT_BOUND.items():
+    for (line, sm, split, cols), units in heur.FUSED_FP8_SWAP_AB_UNIT_BOUND.items():
         if cols != 16:
             continue  # the 32-column rows serve 17-32 packed rows, which fp8_facts does not build
         k = _fp8_request(split_kv=split, cluster_reduce=None)
-        sel = [heur.fused_selected(fp8_facts(b=b, device_sm_count=sm), k, fp8_swap_ab.NAME) for b in (1, units, units + 1)]
-        assert sel == [True, True, False], (sm, split)
-        assert not heur.fused_selected(fp8_facts(b=1, device_sm_count=132), k, fp8_swap_ab.NAME)
-        assert not heur.fused_selected(fp8_facts(b=1, cc=(10, 9), device_sm_count=sm), k, fp8_swap_ab.NAME)
-        assert not heur.fused_selected(fp8_facts(b=1, device_sm_count=sm, amax_o_t=object()), k, fp8_swap_ab.NAME)
+        name = fp8_swap_ab.NAME if line == (10, 0) else FP8_SWAP_AB_SM107
+        sel = [heur.fused_selected(fp8_facts(b=b, cc=line, device_sm_count=sm), k, name) for b in (1, units, units + 1)]
+        assert sel == [True, True, False], (line, sm, split)
+        assert not heur.fused_selected(fp8_facts(b=1, cc=line, device_sm_count=132), k, name)
+        assert not heur.fused_selected(fp8_facts(b=1, cc=(10, 9), device_sm_count=sm), k, name)
+        assert not heur.fused_selected(fp8_facts(b=1, cc=line, device_sm_count=sm, amax_o_t=object()), k, name)
+        # The other line's rows do not apply at this SM count.
+        other = (10, 7) if line == (10, 0) else (10, 0)
+        if (other, sm, split, cols) not in heur.FUSED_FP8_SWAP_AB_UNIT_BOUND:
+            assert not heur.fused_selected(fp8_facts(b=1, cc=other, device_sm_count=sm), k, FP8_SWAP_AB_SM107 if other == (10, 7) else fp8_swap_ab.NAME)
     monkeypatch.setattr(heur, "FUSED_FP8_SWAP_AB_UNIT_BOUND", {})
     for cell in FP8_GRID[::7]:
         assert all(not k.cluster_reduce for name, k in _plans(_fp8_grid_facts(*cell)) if name == fp8_swap_ab.NAME), cell

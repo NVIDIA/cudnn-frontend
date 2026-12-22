@@ -10,7 +10,6 @@ from cudnn import data_type
 from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
 from ..small_fp8_contract import in_domain
 from ..fp8_flavor_contract import padded_shape
-from ..d256_f16_swap_ab.contract import D128_LIVE16_CCS
 
 NAME = "sdpa_fwd_sm100_d128_fp8_swap_ab"
 TEMPLATE_NAME = "decode_d128_fp8"
@@ -126,7 +125,7 @@ def d64_columns(rows: int, group: int, device_cc, tile_m=None) -> Tuple[int, int
 
 def d128_live_columns(s_q: int, group: int, device_cc) -> int:
     """The paged D128 unit's live Q columns for ``s_q`` tokens of ``group`` packed heads, or 0 where this tile does not serve
-    them: eight up to eight rows, sixteen for nine to sixteen rows on ``D128_LIVE16_CCS``. Any group fits: the Q box holds
+    them: eight up to eight rows, sixteen for nine to sixteen rows on ``PAGED_D128_CCS``. Any group fits: the Q box holds
     the unit's whole groups and the rows past them stay dead."""
     rows = s_q * group
     if 0 < rows <= 8:
@@ -140,11 +139,6 @@ def d128_wide(rows: int, group: int, device_cc) -> bool:
     return tuple(device_cc) in PAGED_D128_CCS and 16 < rows and 0 < group <= 16
 
 
-# The longest chunk (keys per CTA) a 32-column CTA streams alone on its SM. Past it the lone CTA's softmax latency, which
-# scales with the SM clock, sets the launch's time, and two co-resident CTAs hide it.
-D128_ONE_PER_SM_MAX_CHUNK_KEYS = 2048
-
-
 def d128_launch_units(b: int, h_q: int, group: int, s_q: int, q_tile: int) -> int:
     """CTAs per KV chunk of a launch of the tile: batch x unit heads (``h_q // group``) x token units of ``q_tile // group``
     tokens (one where a unit holds every token)."""
@@ -152,16 +146,14 @@ def d128_launch_units(b: int, h_q: int, group: int, s_q: int, q_tile: int) -> in
     return int(b) * (int(h_q) // group) * -(-int(s_q) // max(1, int(q_tile) // group))
 
 
-def d128_wide_resident_ctas(q_tile: int, units: Optional[int], split: int, sm_count: Optional[int], s_kv: Optional[int]) -> int:
+def d128_wide_resident_ctas(q_tile: int, units: Optional[int], split: int, sm_count: Optional[int]) -> int:
     """CTAs per SM a 32-column unit is built for: one, with the whole SM's shared memory for a deeper K / V ring, when the
-    launch's ``units`` CTAs per chunk (:func:`d128_launch_units`) times ``split`` fit one per SM and each streams at most
-    ``D128_ONE_PER_SM_MAX_CHUNK_KEYS`` keys; else two. Other tiles keep their default (0). The residency changes neither the
-    arithmetic nor the stored bytes."""
+    launch's ``units`` CTAs per chunk (:func:`d128_launch_units`) times ``split`` fit one per SM; else two. Other tiles keep
+    their default (0). The residency changes neither the arithmetic nor the stored bytes."""
     if q_tile != 32:
         return 0
     split = max(int(split), 1)
-    fits = bool(units and sm_count and s_kv) and units * split <= sm_count and -(-s_kv // split) <= D128_ONE_PER_SM_MAX_CHUNK_KEYS
-    return 1 if fits else 2
+    return 1 if bool(units and sm_count) and units * split <= sm_count else 2
 
 
 def d128_tile(rows: int, group: int, device_cc, tile_m: Optional[int] = None) -> Optional[Tuple[int, int]]:
@@ -219,7 +211,7 @@ def geometry(facts, knobs, kind=None) -> "Geometry":
     if padded_shape(facts) == (128, 128):
         split = (knobs.split_kv if knobs is not None else None) or 1
         units = d128_launch_units(facts.b, facts.h_q, _group(facts, knobs), facts.s_q, tile)
-        resident = d128_wide_resident_ctas(tile, units, split, facts.device_sm_count, facts.s_kv)
+        resident = d128_wide_resident_ctas(tile, units, split, facts.device_sm_count)
     return (kind or Geometry)(
         d_flavor=padded_shape(facts)[0], live_columns=live_columns(facts, knobs), query_tile=tile, decode_q_tile=tile, resident_ctas=resident
     )
@@ -275,7 +267,7 @@ def unit_mismatch(facts, knobs):
             stats_log2=facts.has_stats_log2,
             half_o=facts.dtype_o in (data_type.HALF, data_type.BFLOAT16),
             has_amax=facts.amax_o_t is not None,
-            q_tile=knobs.tile_m or 16,
+            q_tile=(_unit_columns(facts, knobs) or (16,))[0],
         )
     return None
 
