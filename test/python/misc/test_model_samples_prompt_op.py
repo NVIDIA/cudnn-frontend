@@ -1162,6 +1162,25 @@ def test_a_kernel_row_of_a_pass_of_which_no_call_was_judged_fails_the_check_that
         assert checks.ok and list(_verdicts(checks)) == ["parts", "position", *BYTE_LINES], checks.text()
 
 
+def test_a_kernel_row_of_the_smaller_passes_of_which_no_call_was_judged_fails_the_line_of_its_side():
+    """The comparison of a prompt's passes at two sizes owes a judged call to the kernel rows of both sides, each by the
+    plans of its own passes.  Where the calls of the smaller passes never reach the hook, the comparison fails on the
+    line of that side, by the block's name and the size of its passes, and on no other; the line of the larger passes
+    holds."""
+    from model_samples import tie_out
+
+    owed = f"no call of {BLOCK} was judged against its twin, and the plan of a pass serves it on a kernel row    FAIL"
+    with _the_operation_is(_recurrence()):
+        _, larger, smaller = _two_sizes(1, 210, 256, 64)
+        _no_call_of_a_pass_reaches_the_hook(smaller)
+        sized = tie_out.pass_size_checks(larger, smaller, _prompts(1, 200))
+    failing = [line for line in sized.lines if line.endswith("    FAIL")]
+    assert not sized.ok and failing == [f"  blocks of a pass  the passes of up to 64 tokens per sequence: {owed}"], sized.text()
+    of_sides = [line for line in sized.lines if line.startswith("  blocks of a pass  ")]
+    of_larger = "  blocks of a pass  1 of 1 kernel row of the passes of up to 256 tokens per sequence"
+    assert len(of_sides) == 2 and of_sides[1].startswith(of_larger) and of_sides[1].endswith("    PASS"), sized.text()
+
+
 # ---------------------------------------------------------------------- the kernel check of a pass
 ENGINE = "cudnn_kernel_cutlass_frost_gdn_prefill_bf16_h16x48_d128"
 AROUND = "cudnn_kernel_cutlass_frost_state_snapshot"
