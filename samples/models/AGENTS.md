@@ -699,6 +699,9 @@ A session built with `draft_tokens=` feeds its prompt through decode steps and r
 - Tokens are blind where a model's token does not follow its state (the seeded output head permutes the embedding): three wrong loops -- the position moved by the kept count alone, the prompt's attention cache not the one the verify steps read, a row that attends over the whole window -- kept every greedy token and stayed inside the logits band at the published widths. Hold each by what it is: the position as an integer, the prompt byte for byte, rejected rows by a second replay with other tokens. Run wrong loops where the gate runs.
 - Gate on every stack a line that cannot fail by rounding (`position`, `prompt`, `rejected rows`); `bytes` is gated on the
   reference stack, `REPORTED` on a provider stack, with no band of its own.
+- A line of two halves passes only where both were checked: with a near-tie in the first step `acceptance` held no step
+  to its schedule and prints `REPORTED`, and `FAIL` on a count never kept. Detector:
+  `test_a_schedule_that_no_step_was_held_to_is_reported_and_never_passes` (`test_model_samples_verify.py`).
 - The token line also holds the greedy rule: every window starts with the greedy token kept last; every kept drafted
   token is the greedy token in front of it.
 - A kernel on a view is another compiled form, under the same name. The adapter builds it with the plan.

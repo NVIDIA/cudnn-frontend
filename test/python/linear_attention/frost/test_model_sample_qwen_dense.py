@@ -6717,6 +6717,32 @@ DRAFT_CHECK_LINES = (
 DRAFTER_BEHIND_PASSES = "the drafter called once behind every pass and for one pass in front of every part but the first"
 
 
+def _acceptance_held(line):
+    """Whether the line ``acceptance`` of a run against decode steps of the same tokens holds: ``PASS`` -- or, where the first
+    step of the run held a near-tie among its compared rows, so that no step was held to its schedule, ``REPORTED`` with
+    every count kept.  Which of the two a run prints follows its logits, which a kernel rounds: a cell that reads the
+    word of this line reads it here."""
+    no_step = " 0 of 0 steps kept the count they were scheduled to keep (the comparison ends at step 1: "
+    return line.endswith("was kept at least once    REPORTED" if no_step in line else "    PASS")
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_cells_of_the_draft_runs_take_a_schedule_held_at_no_step_as_reported_and_as_nothing_else():
+    """What the cells of the runs with draft tokens take of the line ``acceptance``, without a GPU, by the three words it can
+    end in: ``PASS`` where steps were held to their schedule, a near-tie behind them or none; ``REPORTED`` where the
+    near-tie stood in the first step and every count was kept -- neither word in the other's place; ``FAIL`` nowhere."""
+    ends = " (the comparison ends at step {}: a near-tie among its compared rows)"
+
+    def taken(held, ended="", counts="every count from 0 to 5 was kept at least once"):
+        line = f"  acceptance        {held} steps kept the count they were scheduled to keep{ended}; {counts}    "
+        return [_acceptance_held(line + word) for word in ("PASS", "REPORTED", "FAIL")]
+
+    assert taken("10 of 10") == taken("4 of 4", ends.format(5)) == [True, False, False]
+    assert taken("0 of 0", ends.format(1)) == [False, True, False]
+    assert taken("0 of 0", ends.format(1), "never kept: 4, 5") == [False, False, False]
+
+
 def _routed_draft_run(arguments, stack, key=None):
     """The program with draft tokens on route ``prompt-pass`` (``ROUTED`` and ``DRAFT`` in front of ``arguments``) in a fresh
     interpreter: ``(exit code, the run's lines, its last tagged line)``.  Skips by the run's own ``SKIP`` line; a
@@ -6798,6 +6824,8 @@ def _routed_draft_asserts(lines, stack, on_kernels):
             assert line.endswith("    REPORTED") and f"(reported: on stack {stack} the two kinds of step may launch other kernels for a block)" in line, line
         elif name == "kept state" and on_kernels:
             assert line.endswith(("    PASS", "    REPORTED")), line
+        elif name == "acceptance":  # PASS, or REPORTED where the first step held a near-tie
+            assert _acceptance_held(line), line
         else:
             assert line.endswith("    PASS"), line
     assert (
@@ -7262,8 +7290,9 @@ def test_draft_tokens_behind_a_prompt_pass_longer_than_a_page_move_the_drafters_
     speculative = {line[2:20].strip(): line for line in lines[against + 1 : against + 11]}
     assert tuple(speculative) == SPECULATIVE_LINES, list(speculative)
     assert "100 prompt tokens + the kept ones = 184; the session's own run ended there    PASS" in speculative["position"]
-    for name in ("prompt", "recorded", "drafter cache", "draft proposals", "acceptance"):
+    for name in ("prompt", "recorded", "drafter cache", "draft proposals"):
         assert speculative[name].endswith("    PASS"), speculative[name]
+    assert _acceptance_held(speculative["acceptance"]), speculative["acceptance"]
     assert " 24 of 24 steps" in speculative["drafter cache"] and " 24 of 24 steps" in speculative["draft proposals"]
     at = next(index for index, line in enumerate(lines) if line.startswith("draft check ("))
     drafts = {line[2:26].strip(): line for line in lines[at + 2 : at + 15]}

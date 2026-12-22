@@ -1847,7 +1847,9 @@ methods ran. `bytes`: the logits of every kept row and every layer after every s
 `rejected rows`: a second replay with other tokens behind the kept ones leaves the kept rows and the standing state
 byte-identical. `acceptance`, for a scheduled run -- one whose drafted tokens are built so that a correct step keeps
 a stated number of them (`tie_out.forced_drafts`): every step kept the count it was scheduled to keep, and every
-count was kept. `position`, `prompt`, `recorded` and `rejected rows` cannot fail by rounding and are gated on every
+count was kept. The schedule is held in the steps in front of the first near-tie among the compared rows: with that
+near-tie in the first step no step is held to it, and the line is `REPORTED`, never `PASS`, and still fails on a
+count that was never kept. `position`, `prompt`, `recorded` and `rejected rows` cannot fail by rounding and are gated on every
 stack. `bytes` is gated on the stack `reference`, where a verify step is that many decode steps of one chain, and
 `REPORTED` on a provider stack, where the two kinds of step launch other kernels for some blocks. On a checkpoint,
 which declares no logits band, `tokens` is `REPORTED`: how many kept tokens equal the decode steps' and the first
