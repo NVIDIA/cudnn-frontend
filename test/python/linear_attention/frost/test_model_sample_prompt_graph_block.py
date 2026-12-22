@@ -26,6 +26,9 @@ projection a pass):
   passes.
 * **the device by another name** -- a session of the helper layer on ``cuda``, no ordinal named, nothing loaded: the
   graphs of its plan are kept under the name its tensors state, and the first call of each finds its graph.
+* **no wait in a call** -- nothing loaded: the first call of each graph behind its first launch, with two scales that
+  launch did not have, under PyTorch's guard against synchronising operations (``set_sync_debug_mode("error")``);
+  behind the guard its rows are held to the reference multiply in the band of the row.
 
 The cells run where the row serves: the run reads that from the sample's own table.  Elsewhere they skip by the run's
 own line: uncovered there, not passing.  What a passing cell shows goes to the routing record
@@ -254,6 +257,48 @@ raise SystemExit(0 if passed else 1)
 """
 
 
+SYNC_GUARD_PROGRAM = rows.HEAD + SHARED + """
+from model_samples.providers import torch_ref
+
+session, common = sessions(ROWS + 6)
+try:
+    say(session.plan_table())
+    served_or_skip(session, [ROWS])
+except NotImplementedError as error:
+    say(f"[proj] SKIP {{error}}")
+    raise SystemExit(0)
+say(f"[proj] {{model_samples.check_environment().header()}}")
+passed = True
+plan = session.pass_plan(ROWS)  # resolved with the table above: its graphs are built, nothing is loaded
+for block in (IN, OUT):
+    made, site, (n, k) = plan[block], SITES[block], shapes[block]
+    qx, weight = operands(block, ROWS)  # one scale each, neither of them 1.0
+    made.compile(1, ROWS)  # the first launch, as a load makes it: zero operands, both scales 1.0
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")  # from here an operation of PyTorch that waits for the device raises
+    try:
+        out, text = made(qx, weight, site), ""  # the first call behind that launch: it meets both scales for the first time
+    except RuntimeError as error:
+        out, text = None, f"RuntimeError: {{str(error)[:260]}}"
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    text = text or f"scales {{qx.scale}} and {{weight.stored.scale}}: nothing waited for the device"
+    passed = hold(f"{{block}}, the first call under the guard", out is not None, text) and passed
+    if out is None:
+        continue
+    # behind the guard: the rows against the reference multiply on the same operands, in the band of the row
+    torch.cuda.synchronize()
+    copy = Dequantized(weight.stored.codes.view(torch.float8_e4m3fn).to(torch.bfloat16), weight.scale, weight.stored)
+    twin = torch_ref.linear(qx, copy, torch.float64)
+    units = tie_out.bf16_units(out, twin)
+    fine = tuple(out.shape) == tuple(twin.shape) == (ROWS, n) and bool(torch.isfinite(out.float()).all()) and bool((units <= 1.0).all())
+    text = f"{{tuple(out.shape)}}, every element finite and within one bf16 unit of the reference multiply (largest: {{float(units.amax()):.3f}})"
+    passed = hold(f"{{block}}, against the reference", fine, text) and passed
+say("[proj] PASS" if passed else "[proj] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+
 def _fields(stack, sequences, wanted, pass_rows, **more):
     return rows._fields(stack, sequences, wanted, graph=KEY, chain=CHAIN_KEY, rows=pass_rows, **more)
 
@@ -365,3 +410,21 @@ def test_the_first_call_of_a_session_on_cuda_with_no_ordinal_finds_the_graph_of_
     assert list(held) == names, list(held)
     assert all(line.endswith("    PASS") for line in held.values()), held
     frost_routing.measured(key, f"{len(held)} lines PASS: the graphs of a pass of {FIRST} rows are kept under the device's own name; the first call finds each")
+
+
+@pytest.mark.L0
+def test_the_first_call_behind_the_first_launch_waits_for_nothing():
+    """Stack ``fe-entries``, nothing loaded.  The first launch of a graph (``compile``) has zero operands and both scales
+    at 1.0; the first call behind it brings two scales that launch did not have.  Under PyTorch's guard against
+    synchronising operations the call returns: the elements of its scales are filled on the device, nothing is copied
+    over from the host and nothing waits for the stream.  A repeat of the call would find both elements kept and show
+    nothing.  Behind the guard the rows of the call are held to the reference multiply on the same operands, every
+    element finite and within one bf16 unit."""
+    key = "model sample qwen_dense prompt pass, the first call of a graph under the guard against synchronising, stack fe-entries"
+    wanted = [(IN, KEY, FIRST), (OUT, KEY, FIRST)]
+    out = area._program(SYNC_GUARD_PROGRAM, "[proj]", key, "run of the first call of a graph under the guard", **_fields("fe-entries", 1, wanted, FIRST))
+    held = _held(out)
+    names = [f"{block}, {name}" for block in (IN, OUT) for name in ("the first call under the guard", "against the reference")]
+    assert list(held) == names, list(held)
+    assert all(line.endswith("    PASS") for line in held.values()), held
+    frost_routing.measured(key, f"{len(held)} lines PASS: the first call of each graph with two new scales waits for nothing; its rows in the band")

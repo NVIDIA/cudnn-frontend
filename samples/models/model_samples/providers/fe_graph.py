@@ -230,14 +230,17 @@ class MatmulFp8GraphBlock(BlockBase):
                 ) from None
 
     def _scalar(self, value: float, device):
-        """One fp32 element on the device that holds ``value``: built once per value, never inside a later call."""
+        """One fp32 element on the device that holds ``value``, kept per value.  A call that meets a scale for the first
+        time makes its element with a fill on the device (``torch.full``), a launch on the current stream like the
+        call's own: a tensor built from a Python value is filled on the host and copied over, and that copy waits for
+        the stream."""
         import torch
 
         if self._scalars is None:
             self._scalars = {}
         key = (float(value), _named(device))
         if key not in self._scalars:
-            self._scalars[key] = torch.tensor([float(value)], dtype=torch.float32, device=device)
+            self._scalars[key] = torch.full((1,), float(value), dtype=torch.float32, device=device)
         return self._scalars[key]
 
     def _execute(self, built: Built, activation, weight, activation_scale, weight_scale, out) -> None:

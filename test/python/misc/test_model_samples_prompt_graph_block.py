@@ -22,7 +22,8 @@ judge in the band of the rows:
   three operations, the note --, built once per row count and weight shape and before any call, its engine read back
   and held; the stored weight handed over as a view, no copy; and every decline: another engine, a graph nothing
   plans, a call at another row count than its plan's, a block no plan checked, a weight in another form; a graph
-  kept under the name the tensors of its device state, also where its plan was handed ``cuda`` with no ordinal;
+  kept under the name the tensors of its device state, also where its plan was handed ``cuda`` with no ordinal; the
+  elements of the scales of a first call made with no tensor built from host values;
 * the checks of a pass whose projections run the adapter: one line per row in the band of the rows, a planted fault
   in each multiply failing its own line alone;
 * the kernel check of a traced pass on written-out records: a call of the graph is held to the kernels of ITS
@@ -795,6 +796,38 @@ def test_a_plan_on_cuda_without_an_ordinal_finds_the_graph_kept_under_the_name_a
     with pytest.raises(AssertionError, match="^the plan did not find the graph of its device and builds another$"):
         elsewhere.first_use(1, 64)
     assert list(fe_graph._GRAPHS) == [(on_the_device, 64, 5120, 6144)], "nothing is kept of a graph that was not planned"
+
+
+@pytest.mark.cpu_only_test
+def test_the_first_call_with_new_scales_builds_no_tensor_from_host_values(monkeypatch):
+    """The first launch of a graph (``compile``) has both scales at 1.0; the first pass brings the scales of its operands.
+    A call neither reads the device nor waits for it, so the element of a scale it meets for the first time is filled
+    on the device: a tensor built from a Python value is filled on the host and copied over, and that copy waits
+    for the stream.  A host has no stream to wait for; here every constructor of a tensor from host values is
+    refused while the call runs.  The call makes one fp32 element per scale, holding the scale as fp32, and keeps
+    both: the next call makes none.  The GPU cell of ``test/python/linear_attention/frost`` runs the same call under
+    PyTorch's guard against synchronising operations."""
+    package = _package()
+    made = _block(package, OUT, rows=64)
+    made.first_use(1, 64)
+    made.compile(1, 64)
+    package.handed.clear()
+    qx, weight = _operands(64, PUBLISHED[OUT], scales=(0.1, 0.01171875))  # neither is 1.0; the first is no fp32 value
+
+    def refused(*args, **kwargs):
+        raise AssertionError("a call built a tensor from host values")
+
+    with monkeypatch.context() as inside:
+        for constructor in ("tensor", "as_tensor", "from_numpy"):
+            inside.setattr(torch, constructor, refused)
+        made(qx, weight, site=OUT_SITE)
+        _, _, sa, sb, _, _ = package.handed.pop()
+        made(qx, weight, site=OUT_SITE)
+        _, _, sa_again, sb_again, _, _ = package.handed.pop()
+    assert (sa.dtype, sb.dtype, tuple(sa.shape), tuple(sb.shape)) == (torch.float32, torch.float32, (1,), (1,))
+    assert torch.equal(sa, torch.tensor([qx.scale], dtype=torch.float32)) and torch.equal(sb, torch.tensor([weight.stored.scale], dtype=torch.float32))
+    assert float(sa) != qx.scale and float(sb) == weight.stored.scale, "the scale as fp32: rounded once, where it is no fp32 value"
+    assert sa_again is sa and sb_again is sb, "made once, kept for the next call"
 
 
 # ---------------------------------------------------------------------- the checks of a pass

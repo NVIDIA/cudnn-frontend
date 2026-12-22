@@ -1152,6 +1152,10 @@ The two projections of a linear-attention layer of a pass run on a graph the sam
 - A cache keyed by a device is keyed by the name the device's tensors state. A session may be handed `cuda` with no
   ordinal; a tensor made there says `cuda:0`, so a graph kept under the handed name is not found by its first call.
   Key by type and ordinal (`fe._ordinal`); a host test states the current device and hands the plan both names.
+- A tensor built from a Python value inside a call is a blocking upload: it is filled on the host and the copy waits
+  for the stream. Fill it on the device (`torch.full`) or make it before the call. Detector: the first call behind
+  the load, with values the load did not see, under `torch.cuda.set_sync_debug_mode("error")`; a repeat of the call
+  finds its cache filled and shows nothing.
 
 ## What recording the verify step taught
 
