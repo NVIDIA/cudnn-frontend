@@ -7753,10 +7753,10 @@ def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and
     A call makes no element.  What the entry is handed are the very objects the hand-over made, unwritten since (their
     version counters), and the only tensor operations of a call are the allocations of its two output buffers: held
     by a recorder of every tensor operation, which sees a fill in place and a tensor built from another one as it
-    sees a constructor.  The first launch (``compile``) has an element of its own, which is no element of a call: a
-    1.0 nobody stated is declined like any other scale, by the block and with the values of the call, with no tensor
-    operation and nothing handed to the entry.  So is every scale of a block no hand-over reached, and an operand on
-    another device than the elements.
+    sees a constructor, and which notes every ``Tensor.to`` beside them.  The first launch (``compile``) has an
+    element of its own, which is no element of a call: a 1.0 nobody stated is declined like any other scale, by the
+    block and with the values of the call, with no tensor operation and nothing handed to the entry.  So is every
+    scale of a block no hand-over reached, and an operand on another device than the elements.
 
     The value of an element is the kernel's operand bit for bit, one rounding in fp32: held against PyTorch's fp32
     arithmetic and against the same value written out without a tensor, at the scales of this module's stand-in
@@ -7771,7 +7771,9 @@ def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and
     from model_samples.weights import Dequantized, TiledBlockScaledTensor, quantize_nvfp4, tile_scale_index
 
     class Operations(TorchDispatchMode):
-        """Every tensor operation while it is entered, by its name."""
+        """Every tensor operation while it is entered, by its name -- and every ``Tensor.to``, by that name: a move to the
+        device a tensor is on already is no operation and hands the same object back, as on this host; on a device it
+        is the copy that waits."""
 
         def __init__(self):
             super().__init__()
@@ -7780,6 +7782,15 @@ def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
             self.seen.append(func._schema.name)
             return func(*args, **(kwargs or {}))
+
+        def __enter__(self):
+            self.patch, move, seen = monkeypatch.context(), torch.Tensor.to, self.seen
+            self.patch.__enter__().setattr(torch.Tensor, "to", lambda tensor, *args, **kwargs: (seen.append("Tensor.to"), move(tensor, *args, **kwargs))[1])
+            return super().__enter__()
+
+        def __exit__(self, *raised):
+            self.patch.__exit__(None, None, None)
+            return super().__exit__(*raised)
 
     calls = []
     monkeypatch.setattr(cudnn, "SwigluFp4Decode", _swiglu_entry(calls), raising=False)
