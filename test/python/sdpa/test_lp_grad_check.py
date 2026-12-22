@@ -1,0 +1,106 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""``assert_lp_grad``: each layer rejects an error the others admit, and none rejects code flips."""
+
+import pytest
+import torch
+
+from sdpa.fp8 import assert_lp_grad
+
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
+
+
+def _triple(seed=0, shape=(2, 4, 64, 128)):
+    """(exact, emulation): the emulation sits about 4 % (rel-L2) from the exact result, like an E4M3 intermediate."""
+    g = torch.Generator().manual_seed(seed)
+    exact = torch.randn(shape, generator=g)
+    emulation = exact * (1 + 0.04 * torch.randn(shape, generator=g))
+    return exact, emulation
+
+
+def _check(actual, emulation, exact, atol=0.05):
+    assert_lp_grad(actual, emulation, exact, atol, 0.05, tag="dQ", keys=actual.shape[-2], element_cap=4 * atol)
+
+
+def test_emulation_and_flips_pass():
+    exact, emulation = _triple()
+    _check(emulation.clone(), emulation, exact)
+    actual = emulation.clone()
+    actual[0, 0, 3] += 0.125 * torch.sign(actual[0, 0, 3])  # one d-row moved by one code step: a flip
+    _check(actual, emulation, exact)
+
+
+def test_wrong_scale_fails_though_the_cosine_is_one():
+    exact, emulation = _triple()
+    actual = emulation * 1.02  # inside atol + rtol |ref| almost everywhere, and the cosine is exactly 1
+    assert torch.nn.functional.cosine_similarity(actual.flatten(), emulation.flatten(), dim=0).item() > 0.99999
+    with pytest.raises(AssertionError, match="systematic"):
+        _check(actual, emulation, exact)
+
+
+def test_independent_noise_beyond_the_slack_fails():
+    exact, emulation = _triple()
+    actual = emulation + 0.02 * torch.randn(emulation.shape, generator=torch.Generator().manual_seed(1))  # half the emulation's error
+    with pytest.raises(AssertionError, match="systematic"):
+        _check(actual, emulation, exact, atol=1.0)
+
+
+def test_one_large_element_fails_the_cap_not_the_norm():
+    exact, emulation = _triple()
+    actual = emulation.clone()
+    actual[1, 2, 5, 7] += 1.0  # invisible in the norm of 65k elements, 20x atol
+    with pytest.raises(AssertionError, match="cap"):
+        _check(actual, emulation, exact)
+
+
+@pytest.mark.parametrize("nonzero", [False, True])
+def test_zero_reference(nonzero):
+    zero = torch.zeros(1, 2, 32, 64)
+    actual = zero.clone()
+    actual[0, 0, 0, 0] = 1e-3 if nonzero else 0.0
+    if nonzero:
+        with pytest.raises(AssertionError, match="systematic"):
+            assert_lp_grad(actual, zero, zero, None, None, tag="dQ")
+    else:
+        assert_lp_grad(actual, zero, zero, None, None, tag="dQ")
+
+
+def test_non_finite_fails():
+    exact, emulation = _triple()
+    actual = emulation.clone()
+    actual[0, 0, 0, 0] = float("nan")
+    with pytest.raises(AssertionError, match="non-finite"):
+        _check(actual, emulation, exact)
+
+
+@pytest.mark.parametrize("spread", [0, 4])
+def test_v_scale_axis_error(spread):
+    """A dP that reads V's along-S scales instead of its along-D ones (dQ / dK wrong, dV right) is invisible under one
+    scale per tensor and caught by the norm layer once the block scales differ."""
+    from sdpa.mxfp8_quant import quantize_to_mxfp8
+    from sdpa.mxfp8_ref import compute_ref_backward
+
+    torch.manual_seed(0)
+    b, h, s, d = 1, 2, 128, 64
+    q, k, do = (torch.randn(b, h, s, d) for _ in range(3))
+    v = torch.randn(b, h, s, d).clamp(-1.7, 1.7)
+    v = torch.where(torch.arange(s)[:, None] % 32 == torch.arange(d)[None, :] % 32, torch.full_like(v, 1.7), v)  # one scale per tensor
+    if spread:
+        e = torch.randint(-spread, spread + 1, (b, h, s, d // 32)).float()  # per (token, 32-wide D block): the two axes' scales differ
+        v = v * torch.pow(2.0, e).repeat_interleave(32, 3)
+    Q, K, V, DO = (quantize_to_mxfp8(x, b, h, s, d) for x in (q, k, v, do))
+    o = torch.randn(b, h, s, d).to(torch.bfloat16)
+
+    def ref(sf_v, **hooks):
+        return compute_ref_backward(Q[0], Q[3], K[0], K[3], V[0], o, do.to(torch.bfloat16), DO[0], DO[3], d**-0.5, Q[1], Q[4], K[1], K[4], sf_v,
+                                    DO[1], DO[4], **hooks)[:3]  # fmt: skip
+
+    emulation, exact = ref(V[1]), ref(V[1], quantize_ds=False, quantize_p=False)
+    wrong_axis = ref(V[4])
+    for name, x, e, xx in zip(("dQ", "dK", "dV"), wrong_axis, emulation, exact):
+        if spread and name != "dV":
+            with pytest.raises(AssertionError, match="systematic"):
+                assert_lp_grad(x, e, xx, None, None, tag=name)
+        else:
+            assert_lp_grad(x, e, xx, None, None, tag=name)
