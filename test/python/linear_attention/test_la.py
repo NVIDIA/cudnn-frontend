@@ -6521,6 +6521,8 @@ def test_gdp_train_states_declines_by_name(backend):
     for options in (dict(positions=[0, 0]), dict(checkpoint_dtype=torch.float32), dict(checkpoint_after_block=True)):
         with pytest.raises(ValueError, match="train_states cannot combine with positions, checkpoint_dtype or checkpoint_after_block"):
             call(states, **options)
+    with pytest.raises(ValueError, match="train_states cannot combine with open_piece"):
+        call(states, open_piece=torch.zeros(2, case.HO, 256, case.K, device="cuda"))
     with pytest.raises(NotImplementedError, match="train_states is written as stored bytes"):
         call(torch._neg_view(states))
     with pytest.raises(TypeError, match="train_states must be a torch.Tensor"):
