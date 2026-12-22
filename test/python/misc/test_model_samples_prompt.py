@@ -878,11 +878,11 @@ def test_a_row_written_behind_the_prompt_fails_the_cache_line_between_caches_of_
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_decode_session_built_with_draft_tokens_is_refused_in_front_of_the_first_reset():
-    """The comparison reads the record a plain decode session keeps of its steps.  A session built with draft tokens feeds its
-    prompt through decode steps too, and keeps their rows in another record: held against it, the first new token
-    would fail on rows that were never written.  It is refused by name, in front of the first reset -- both sessions
-    stand where they stood.  A session of several tokens a step that has no draft tokens (``tokens=``) feeds no prompt
-    at all: it is refused there too, and the message names what it was built with, not draft tokens."""
+    """The comparison holds two sessions whose states are of one layout: both built without draft tokens, or both with the same
+    count.  A decode session built with draft tokens against a session on the route built without is refused by
+    name, in front of the first reset -- both sessions stand where they stood.  A session of several tokens a step
+    that has no draft tokens (``tokens=``) feeds no prompt at all: it is refused there too, and the message names
+    what it was built with, not draft tokens."""
     from model_samples import Session, TextIO, tie_out
 
     model = _tiny_model()
@@ -895,7 +895,10 @@ def test_a_decode_session_built_with_draft_tokens_is_refused_in_front_of_the_fir
     passes.load()
     prompts = _prompts(1, 5)
     passes.prefill(prompts)
-    with pytest.raises(ValueError, match=r"built with draft tokens \(draft_tokens=1, 2 tokens per sequence a step\)"):
+    with pytest.raises(
+        ValueError,
+        match="built with the same draft_tokens=, whose states are of one layout; got draft_tokens=None on route prompt-pass and draft_tokens=1 on route",
+    ):
         tie_out.prompt_checks(passes, drafted, prompts)
     assert (passes.state.position, drafted.state.position) == (5, 0), "refused in front of the first reset"
     several = Session(model, text, tokens=3, **common)
