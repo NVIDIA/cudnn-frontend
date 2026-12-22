@@ -618,10 +618,12 @@ S_kv 3000-100000). The 208 train cells whose default changed (backend -> FROST) 
 0.586). Graphs no prefix or split lead covers keep the backend: d128 group 16, d128 MHA at S_q 1.
 Groups 3 / 5 / 6 / 7 (study gqa356_nonpow2_paged_20261222): the paged split, multi-Q and lookahead bodies pack a group the
 128-row tile does not divide whole (``128 // G`` tokens per tile, dead tail rows), so the split choosers and this prefix rule
-(S_q = 1, where the paged d128 split is not offered) take them. FlashInfer's exact paged declaration, B200 1000 W, cuDNN
+(groups 3-7 up to S_q 128; at S_q 1 the paged d128 split is not offered) take them. FlashInfer's exact paged declaration, B200 1000 W, cuDNN
 9.30.0.32: 360 lattice cells (d64 / d128 / d256, heads 24/8, 40/8, 48/8, 56/8, 12/2, 32/8 control, S_q 1-64, b 1-16) came to
 7.7-10.9x (d64), 4.6-5.9x (d128) and 4.8-6.6x (d256) faster than develop by group geomean, the G4 control flat; a GB300
-transfer to 3.5-9.9x. Odd-group d128 prefixes past one tile (S_q 128, b >= 4) trail.
+transfer to 3.5-9.9x. 120 d128 prefix cells (S_q 1-2048, b 1-64): groups 3-7 2.1-2.3x faster than develop by geomean; at S_q
+128, b >= 4 packed multi-Q ran 1.3-1.9x faster than the backend. Past one tile (S_q 512, 2048) packed multi-Q ran 0.97-1.29x the
+backend's time, so those trail.
 
 SM100 paged bf16 d128 full squares (2026-10-25, ``_sm100_paged_full_square``): Q = KV per graph (full paged prefill),
 b 1-4, page 16, head-major in-page K, causal, no window / sink: GQA 4 / 8 / 16 lead for 1024 <= S <= 8192. A
