@@ -325,7 +325,9 @@ values.  It is a line of bytes -- no band stands behind it and none was moved fo
 sees a single value on the other side of a rounding: the recurrence such a value feeds stays far inside the
 operation's band.  A plain pass makes the one call alone.  The one call is the adapter's way where the run
 accumulates in fp64; under fp32 accumulation one call gives other bytes than the chain's calls, so there the adapter
-keeps the chain's calls and the line says so.
+keeps the chain's calls and the line says so.  A call that hands the check values of another shape or dtype than the
+chain's -- none at all included -- fails the line by the count of the chain's values: a count of what was handed
+alone would read an empty tensor as nothing to judge.
 """
 
 from __future__ import annotations
@@ -632,11 +634,13 @@ class BlockStats:
     chain_state_rms: float = 0.0
     own_equal_bytes: int = 0
     #: of a row that makes the gate values of a layer in one call of the chain's function (gdn_prompt_entries): the values compared with the
-    #: chain's token by token, those of them that are another byte, and whether all of both sides were finite.  No part of the band and of
+    #: chain's token by token, those of them that are another byte, and whether all of both sides were finite; and the values the chain
+    #: made in the calls whose own are of another shape or dtype -- a call that hands none is such a call.  No part of the band and of
     #: ``ok``: the line ``gate values`` of a checked feed gates them (``_gate_value_lines``)
     gate_values: int = 0
     gate_values_differ: int = 0
     gate_values_finite: bool = True
+    gate_values_unmatched: int = 0
     cells: Dict[int, _Cells] = field(default_factory=dict)
     cell_bytes: Dict[int, Tuple[float, str]] = field(default_factory=dict)  # layer -> (the smallest share of a cell, which cell)
     cell_state: Dict[int, Tuple[float, str]] = field(default_factory=dict)
@@ -1235,11 +1239,13 @@ def _judge_prompt_entries(stats: BlockStats, out, ref, state, ref_state, twin, l
     from .weights import quantize_fp8
 
     (rows, codes, conv_rows, normed, gate_values), (ref_rows, ref_codes) = out, ref
-    # the gate values: the one call's against the chain's token by token, byte for byte; values of another shape or dtype all differ
+    # the gate values: the one call's against the chain's token by token, byte for byte; values of another shape or dtype all differ, and
+    # the chain's own are counted beside them: a call that hands none has nothing to count, and must not read as nothing to judge
     chain_gates = twin.gate_values
     alike = gate_values.shape == chain_gates.shape and gate_values.dtype == chain_gates.dtype == torch.bfloat16
     stats.gate_values += gate_values.numel()
     stats.gate_values_differ += int((gate_values.view(torch.int16) != chain_gates.view(torch.int16)).sum()) if alike else gate_values.numel()
+    stats.gate_values_unmatched += 0 if alike else chain_gates.numel()
     stats.gate_values_finite = stats.gate_values_finite and bool(torch.isfinite(gate_values.float()).all()) and bool(torch.isfinite(chain_gates.float()).all())
     (recurrent, conv), (ref_recurrent, ref_conv) = state[0], ref_state[0]
     slots = twin.slot_ids.long()
@@ -2639,14 +2645,16 @@ def _gate_value_lines(stats: Dict[str, BlockStats], precision: str, what: str = 
     a layer in ONE call of the chain's function (``stats``: the judged rows of a :class:`PassTap`): the values of every
     judged call against the values the twin's chain made token by token in the same call, element for element --
     the count compared and the count that differ.  Gated at zero differing values and on finite values; no band
-    stands behind it.  ``precision`` is the run's: under fp32 accumulation such a row keeps the chain's calls, and
+    stands behind it.  A call whose values are not of the shape and dtype of the chain's fails the line by the count
+    of the chain's values -- also a call that hands none, where nothing was compared and nothing differs.
+    ``precision`` is the run's: under fp32 accumulation such a row keeps the chain's calls, and
     the line says so.  ``what`` names the feed where a comparison prints several.  -> ``(held, the lines)``: no line
     where no row of the feed makes its gate values so."""
     held, lines = True, []
     for name, each in stats.items():
-        if not each.gate_values:
+        if not each.gate_values and not each.gate_values_unmatched:
             continue
-        ok = each.gate_values_differ == 0 and each.gate_values_finite
+        ok = each.gate_values_differ == 0 and each.gate_values_finite and each.gate_values_unmatched == 0
         held = held and ok
         made = "from ONE call of the chain's function over the rows of its pass"
         if precision != "fp64":  # the adapter's own rule: one call gives the chain's bytes where the sums are fp64
@@ -2656,6 +2664,7 @@ def _gate_value_lines(stats: Dict[str, BlockStats], precision: str, what: str = 
             f"against that function token by token at the decode step's shapes "
             f"({precision}-accumulated): {each.gate_values:,} values compared byte for byte, {each.gate_values_differ:,} differ"
             + ("" if each.gate_values_finite else "; NON-FINITE VALUES")
+            + (f"; THE CHAIN MADE {each.gate_values_unmatched:,} VALUES OF ANOTHER SHAPE OR DTYPE" if each.gate_values_unmatched else "")
             + f"    {_verdict(ok)}"
         )
     return held, lines
