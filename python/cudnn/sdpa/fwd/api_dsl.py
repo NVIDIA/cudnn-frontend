@@ -3381,6 +3381,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and getattr(getattr(self, "_selected_kernel", None), "implementation", _MULTI_Q) == _MULTI_Q
                 and _multi_q_packs_whole(int(h_qo) // int(h_kv), thd=self.thd, paged=self.paged, split_kv=self.split_kv or 1)
             )
+            from .kernels.sm100.d256_f16_lookahead.contract import NAME as _LOOKAHEAD, packs_whole_group as _d256_packs_whole
+
+            # The SM100 / SM103 half D256 lookahead body packs a group the tile does not divide whole on paged THD.
+            _d256_whole = (
+                not self._fp8
+                and self._device_cc != (10, 7)
+                and self.flavor == (256, 256)
+                and getattr(getattr(self, "_selected_kernel", None), "implementation", _LOOKAHEAD) == _LOOKAHEAD
+                and _d256_packs_whole(
+                    int(h_qo) // int(h_kv), thd=self.thd, paged=self.paged, batch_invariant=bool(self.batch_invariant), epilogue_gate=self.gate_desc is not None
+                )
+            )
             self._value_error_if(
                 not pack_gqa_supported(
                     int(h_qo),
@@ -3390,6 +3402,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                     requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", _default_divisible)
                     and not (self._device_cc != (10, 7) and not self._fp8 and not self.thd and self.flavor == _SM100_DECODE_FLAVOR and _width == 1)
                     and not _multi_q_whole
+                    and not _d256_whole
                     or self._decode_tile_pack_g_divisor(_width),
                 )
                 and not (self._device_cc == (10, 7) and self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))),

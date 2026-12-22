@@ -4037,7 +4037,8 @@ def sm100_paged_d128_split_class(facts) -> Tuple[int, bool]:
     """(2, packing) when the declared class splits (the kernel picks the count), else (1, False); packing: strictly fewer Q tiles. One-tile
     chunks split packed, or unpacked within one wave of units (the multi-Q tile wins past it); longer ones need two partitions per unit."""
     group, one_tile = facts.h_q // facts.h_kv, facts.s_q <= 128
-    pack = group > 1 and _ceil_div(facts.s_q * group, 128) * facts.h_kv < _ceil_div(facts.s_q, 128) * facts.h_q
+    # Whole-group tiles hold 128 // G tokens (dead tail rows when G does not divide 128).
+    pack = group > 1 and _ceil_div(facts.s_q, 128 // group) * facts.h_kv < _ceil_div(facts.s_q, 128) * facts.h_q
     units, sm_count = _d128_thd_split_units(facts, group if pack else 1), facts.device_sm_count or 128
     fits = (pack or units <= sm_count) if one_tile else 2 * units <= (3 if facts.s_kv >= 4096 else 1) * sm_count
     capped = not one_tile and (facts.s_kv > 16384 or group == 16) and _ceil_div(2 * units, sm_count) > 2
@@ -4140,7 +4141,7 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         and 4 <= facts.h_q <= 64
         and facts.h_kv > 0
         and facts.h_q % facts.h_kv == 0
-        and facts.h_q // facts.h_kv in (1, 2, 4, 8, 16)
+        and (facts.h_q // facts.h_kv in (1, 2, 4, 8, 16) or (caps.sm_lo == 100 and facts.h_q // facts.h_kv <= 16))
         and facts.page_size in (SM100_PAGED_D128_WIDE_PAGES if wide else (16, 128) if caps.sm_lo == 100 else (16,))
         and facts.causal
         and facts.bottom_right
