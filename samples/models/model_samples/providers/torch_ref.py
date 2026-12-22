@@ -194,7 +194,9 @@ def prepare_rows(x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor, sin: 
     rotated value is one fp32 product and one fused sum (formed exactly, rounded to fp32 and then to bf16).  ``order``
     is the position form of the kernel, which decides which product of the second rotary half is the fused one.
     ``band`` (fp64) is what the two normalised operands of a rotated element may move it by, each one bf16 unit off:
-    ``|cos| unit(n1) + |sin| unit(n2)`` with the units taken one unit up; zero for an element that is not rotated."""
+    ``|cos| unit(a) + |sin| unit(b)`` with ``a`` the operand the cosine multiplies and ``b`` the one the sine multiplies
+    -- ``n[r]`` and ``n[r + half]`` for ``out[r]``, ``n[r + half]`` and ``n[r]`` for ``out[r + half]`` -- and the units
+    taken one unit up; zero for an element that is not rotated."""
     half = cos.shape[-1]
     xf = x.float()
     eps32 = float(torch.tensor(eps, dtype=torch.float32).double())  # the fp32 value the kernel adds
@@ -213,8 +215,11 @@ def prepare_rows(x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor, sin: 
     def up(v):  # the unit one unit up: the kernel's operand may be the neighbour
         return bf16_unit(v.abs() + bf16_unit(v))
 
-    spread = c.double().abs() * up(n[..., :half]) + s.double().abs() * up(n[..., half : 2 * half])
-    band = torch.cat((spread, spread, torch.zeros_like(n[..., 2 * half :])), dim=-1)
+    low, high = up(n[..., :half]), up(n[..., half : 2 * half])  # the units of n[r] and of n[r + half]
+    # each unit beside the factor that multiplies its operand: out[r] = n[r] cos - n[r + half] sin, out[r + half] = n[r + half] cos + n[r] sin
+    of_first = c.double().abs() * low + s.double().abs() * high
+    of_second = c.double().abs() * high + s.double().abs() * low
+    band = torch.cat((of_first, of_second, torch.zeros_like(n[..., 2 * half :])), dim=-1)
     return torch.cat((first, second, normed[..., 2 * half :]), dim=-1), band
 
 
