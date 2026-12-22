@@ -16107,6 +16107,33 @@ a 384-column problem with a zero-row expert and mixed probabilities. It also che
 zero upstream gradient and dprob under changed routing weights. SM103 and general batch
 invariance remain unverified.
 
+### SM107 routed GLU and dGLU (2026-12-21)
+
+Tested the Python kernels at `7982671c9206` (based on the merge of #3707) on
+SM107 with PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26.1
+and CuTe DSL 4.8.0. From `test/python`:
+
+```bash
+python -m pytest -v -rs --tb=short \
+  gemm/cutedsl/test_grouped_gemm_glu_branch_layout.py::test_gate_then_up_parameterized_activations \
+  gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up_rubin.py \
+  gemm/cutedsl/test_grouped_gemm_dglu.py::test_grouped_gemm_dglu_h_cached_width \
+  gemm/cutedsl/test_grouped_gemm_dglu.py::test_grouped_gemm_dglu_h_rejections \
+  gemm/cutedsl/test_grouped_gemm_glu.py::test_grouped_gemm_glu_bf16_activation_parity_smoke \
+  gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py
+```
+
+135 passed, 4 skipped. Three parameterized NVFP4 forward cases are outside
+the Rubin canonical activation contract; the JAX rejection test could not
+import JAX. No BF16 or MXFP8 routed activation case was skipped.
+
+For clamped SwiGLU and SiTU, the canonical forward cases compare live values
+against a mathematical reference, then check replay and interleaved parity.
+The four weighted MXFP8 h cases include a zero-row expert, mixed probabilities,
+zero upstream gradient and a 384-column tail. They check independent column
+scales and payloads, layout parity and deterministic dprob. These results do
+not establish general batch invariance or deterministic atomic reductions.
+
 ## CuTe MoK BF16 routed FC1 on SM103 — 2026-12-17
 
 `test_forward_backward[bf16]` checks width 3 (four columns, one partial group)
