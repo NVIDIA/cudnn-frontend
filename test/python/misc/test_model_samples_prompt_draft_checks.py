@@ -242,6 +242,25 @@ def test_a_check_that_feeds_the_prompt_of_a_routed_run_through_decode_steps_fail
     assert tie_out.run_checks(built.routed, prompt_tokens=built.asked).ok
 
 
+def test_both_replays_of_the_speculative_check_feed_the_parts_the_run_recorded():
+    """The two replays of ``tie_out.speculative_checks`` on a routed run, by the calls they make of the session: the first
+    feeds the parts of the run one by one, the second feeds them in one call.  On reference chains a second replay
+    through decode steps leaves the bytes the route leaves, so no line of the check sees it: the calls do."""
+    from model_samples import tie_out
+
+    built = _case("64 + 6", plain_route=ROUTE)
+    scheduled, _ = _ran(built)
+    session, parts = built.routed, [tuple(part) for part in built.parts]
+    fed, feed = [], session._feed_parts
+    session._feed_parts = lambda ids, of, **more: fed.append([tuple(part) for part in of]) or feed(ids, of, **more)
+    try:
+        checks = tie_out.speculative_checks(session, built.plain, scheduled)
+    finally:
+        del session._feed_parts
+    assert checks.ok, checks.text()
+    assert fed == [[part] for part in parts] + [parts], fed
+
+
 def test_the_speculative_check_refuses_a_pair_of_sessions_on_two_routes():
     """``speculative_checks`` feeds both of its sessions by the route of the one with draft tokens.  A session on route
     ``prompt-pass`` beside a session of one token per sequence on route ``decode-step`` -- which has no pass to feed -- is a
