@@ -853,7 +853,8 @@ def test_a_call_looks_up_the_elements_of_its_scales_and_makes_no_tensor(monkeypa
     # a second hand-over of the same scales makes nothing: the elements a call binds are the first ones
     made.make_scale_elements(OUT, [(qx.scale, weight.stored.scale)])
     made(qx, weight, site=OUT_SITE)
-    assert package.handed.pop()[2] is sa
+    _, _, sa_bound, _, _, _ = package.handed.pop()
+    assert sa_bound is sa
 
 
 # ---------------------------------------------------------------------- the checks of a pass
