@@ -554,8 +554,11 @@ def silu_rounded_to_fp32(total: torch.Tensor) -> torch.Tensor:
     rounds an fp32 value as well.  It is the one value of the step the reference does not take from its accumulation
     precision to bf16 in a single rounding.  Where it matters: a sum of four bf16 values is often exactly the midpoint
     of two bf16 values, and from a sum of 17 on the SiLU lies less than half an fp32 unit under its argument.  The fp32
-    value then IS that midpoint and its rounding takes the even neighbour, where one rounding of the fp64 value takes
-    the lower one -- at every such sum, not by chance.  For an fp32 ``total`` the cast changes nothing."""
+    value then IS that midpoint and its rounding takes the even neighbour.  One rounding of the fp64 value takes the
+    lower neighbour for as long as that value still lies under the midpoint, so the two orders return different bf16
+    values wherever the upper neighbour is the even one -- at every second such midpoint up to 36.375, not by chance.
+    From a sum of about 36.7 on, ``1 + exp(-x)`` rounds to 1 in fp64, the fp64 SiLU is the sum itself, and one rounding
+    takes the even neighbour as two do.  For an fp32 ``total`` the cast changes nothing."""
     return F.silu(total).float()
 
 
