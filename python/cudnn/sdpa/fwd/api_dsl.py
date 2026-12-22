@@ -2820,11 +2820,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_quad
                 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_swap
                 from cudnn.sdpa.fwd.kernels.sm107.shared_f16_single_q import batch_invariant_quad as _sm107_quad
-                from cudnn.sdpa.fwd.kernels.sm107.shared_f16_swap_ab import batch_invariant as _sm107_swap
 
-                ranged_rows = (_sm100_bi.NAME, _sm107_bi.NAME, _sm100_quad.NAME, _sm107_quad.NAME, _sm100_swap.NAME, _sm107_swap.NAME)
+                # The swap-AB geometry carries the swap-AB template's implementation name, so it is matched by type.
+                ranged_rows = (_sm100_bi.NAME, _sm107_bi.NAME, _sm100_quad.NAME, _sm107_quad.NAME)
                 self._not_implemented_error_if(
-                    selected.implementation not in ranged_rows,
+                    selected.implementation not in ranged_rows and not isinstance(selected, _sm100_swap.Geometry),
                     "key_ranges are served by the SM100 / SM103 / SM107 batch-invariant single-Q body and its decode placements",
                 )
                 self._value_error_if(
