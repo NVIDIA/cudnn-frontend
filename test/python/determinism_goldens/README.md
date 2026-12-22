@@ -1085,6 +1085,26 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_gold
 
 Record goldens with `CUDNN_DETERMINISM_RECORD=<dir>` in place of `CUDNN_DETERMINISM_GOLDENS`.
 
+
+### SM100 FP8 pair dK / dV head split (2026-12-22 PT)
+
+Dense unwindowed D64 GQA `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair` with `SPLIT_K_SLC` > 1: each split CTA writes
+an fp32 dK / dV partial plane and a fold kernel sums the planes in plane order, so a pinned split repeats its bytes. The
+default split follows batch x H_kv x S_kv, so batch invariance holds only at a pinned split.
+
+| Check | Measured result (B200, cc 10.0, 148 SMs) |
+| --- | --- |
+| Pinned splits 2, 4 and 8 (MQA causal E4M3, GQA mask-free FP16, MQA mask-free BF16, B 2, S 300): two launches | dQ / dK / dV / amax bytes matched; dQ and amax_dQ bytes equal to split 1; all within the oracle |
+| Shared replay / batch check at causal GQA 2/1, S_q 17, S_kv 33, split 2 pinned on every graph (B 1, 3, 4, 129, reordered and duplicated, changed neighbour, CUDA Graph replay) | Matched bytewise, E4M3 / FP16 / BF16 gradients |
+| Split against split 1, 108 cells (ratio 32/1 and others, S 129 / 1000, wide row magnitudes, three gradient dtypes) | dK / dV values identical to split 1 in every cell (not a guaranteed property: the fp32 sum order differs) |
+
+No golden is recorded for the split configuration; the split-1 goldens above cover the unsplit bytes.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.30.0.32, CuTe DSL 4.8.0, PyTorch 2.14.1+cu130 | `pytest sdpa/frost/test_sdpa_bwd_fp8_sm100.py -k split`: 8 passed |
+| cc 10.7 (208 SMs) | cuDNN 9.29.0.40 | the FP8 SM100 and SM107 suites, L0 and L1: 349 passed, 13 skipped (new split cases not listed separately) |
+| SM103 | not run | coverage gap |
 ### JAX sparse indexer backward: BSHD and packed THD (2026-11-23)
 
 On B200 (SM100), cuDNN 92700, CuTe DSL 4.8.0 and JAX 0.12 development
