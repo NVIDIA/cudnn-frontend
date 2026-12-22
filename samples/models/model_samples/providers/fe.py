@@ -1037,8 +1037,10 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         Kernel("gated_norm_quant_prefill", "cuDNN FE", "exact", 1),
         *PYTORCH_CHAIN_WITH_MULTIPLY,
     )
-    #: set around a call a check of the pass compares (``tie_out.PassTap``); every other call keeps none of the three below,
-    #: so a plan a session caches for a pass size holds no tensor of the pass it last ran
+    #: set around a call a check of the pass compares (``tie_out.PassTap``); every other call keeps none of the three below
+    #: (``conv``, ``normed``, ``gate_values``), so a plan a session caches for a pass size holds none of these comparison
+    #: tensors of the pass it last ran.  ``rows`` is none of the three: what the recurrence last returned stays with the
+    #: block, compared or not, until a later call replaces it
     comparing = False
     conv = None  # of a compared call: the conv's rows ``[rows, channels]`` bf16, as the entry returned them
     normed = None  # of a compared call: the gated norm's rows ``[rows, V * D]`` bf16, as the entry wrote them
@@ -1049,7 +1051,9 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         return self._asked
 
     def release(self) -> None:
-        """Drops what a compared call kept: behind the comparison the block holds none of the pass's tensors."""
+        """Drops the three tensors a compared call kept for the comparison alone: ``conv``, ``normed`` and
+        ``gate_values``.  Behind the comparison the block holds none of these.  It still holds ``rows``, what the
+        recurrence last returned, until a later call replaces it."""
         self.conv = self.normed = self.gate_values = None
 
     def _causal_conv(self):
