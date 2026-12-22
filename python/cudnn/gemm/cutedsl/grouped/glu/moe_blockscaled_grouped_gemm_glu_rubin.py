@@ -143,6 +143,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
     FIX_PAD_SIZE = 256
     supported_mxfp8_activations = ("swiglu", "geglu", "situglu")
+    supported_nvfp4_activations = ("swiglu", "geglu", "situglu")
 
     @staticmethod
     def can_implement(
@@ -869,8 +870,10 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             self.sf_dtype: Type[cutlass.Numeric] = self.sf_dtype_override
         else:
             self.sf_dtype: Type[cutlass.Numeric] = sfa.element_type
-        if cutlass.const_expr(self.act_func == "situglu" and self.sf_dtype != cutlass.Float8E8M0FNU):
-            raise ValueError("Rubin SiTU requires MXFP8 inputs")
+        if cutlass.const_expr(
+            self.act_func == "situglu" and self.sf_dtype != cutlass.Float8E8M0FNU and not (self.a_dtype.width == 4 and self.sf_vec_size == 16)
+        ):
+            raise ValueError("Rubin SiTU requires MXFP8 or NVFP4 inputs")
         self.bias_dtype = bias.element_type if cutlass.const_expr(self.enable_bias) else cutlass.BFloat16
         self.a_major_mode = LayoutEnum.from_tensor(a).mma_major_mode()
         self.c_layout = LayoutEnum.from_tensor(c)

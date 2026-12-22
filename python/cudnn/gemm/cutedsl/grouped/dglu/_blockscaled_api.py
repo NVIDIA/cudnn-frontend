@@ -556,8 +556,6 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             canonical_nvfp4 = (
                 self.a_desc.dtype in (torch.float4_e2m1fn_x2, torch.uint8) and self.sf_vec_size == 16 and self.sfa_desc.dtype == torch.float8_e4m3fn
             )
-            if self._is_rubin_kernel and canonical_nvfp4 and self.act_func != "dswiglu":
-                raise NotImplementedError("Rubin gate_then_up NVFP4 dGLU requires dswiglu")
             if not (canonical_mxfp8 or canonical_nvfp4):
                 raise NotImplementedError("gate_then_up dGLU requires E4M3/E8M0 MXFP8 or E2M1/E4M3 NVFP4")
             expected_d_dtype = torch.float8_e4m3fn if canonical_mxfp8 else torch.bfloat16
@@ -831,8 +829,15 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         self._not_implemented_error_if(
             self._is_rubin_kernel
             and self.act_func == "dsituglu"
-            and (self.sfa_desc.dtype != torch.float8_e8m0fnu or self.sf_vec_size != 32 or self.mma_tiler_mn[1] != 256 or self.mma_tiler_mn[0] == 512),
-            "Rubin block-scaled dsituglu requires MXFP8 with tile N=256 without B reuse",
+            and (
+                self.mma_tiler_mn[1] != 256
+                or self.mma_tiler_mn[0] == 512
+                or not (
+                    (self.sfa_desc.dtype == torch.float8_e8m0fnu and self.sf_vec_size == 32)
+                    or (self._is_fp4x2(self.ab_dtype) and self.sfa_desc.dtype == torch.float8_e4m3fn and self.sf_vec_size == 16)
+                )
+            ),
+            "Rubin block-scaled dsituglu requires MXFP8 or NVFP4 with tile N=256 without B reuse",
         )
 
         # ---- Discrete-mode-specific validation ----

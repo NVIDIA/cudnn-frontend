@@ -173,6 +173,7 @@ class GroupedGemmDgluSm100(APIBase):
 
     supports_glu_layouts = GLU_LAYOUTS
     supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")
+    supports_gate_then_up_activations = ("dswiglu", "dgeglu", "dsituglu")
     supports_gate_then_up_archs = ((10, 0), (10, 3), (10, 7))
     supports_gate_then_up_sf_fp8_dtype_overrides = ("e5m3",)
 
@@ -1543,9 +1544,9 @@ def grouped_gemm_dglu_wrapper_sm100(
     ``glu_layout="gate_then_up"`` consumes canonical C and returns canonical
     gate/up halves in D, dbias and both D scale buffers. It is independent of
     the natural-rank tensor convention advertised by ``supports_canonical_layouts``.
-    Both branch orders support BF16 and MXFP8 on SM100/103/107 with ``dswiglu``,
+    Both branch orders support BF16, MXFP8 and NVFP4 on SM100/103/107 with ``dswiglu``,
     ``dgeglu`` (including clamped SwiGLU), and Torch ``dsituglu`` (with compile-time
-    ``situ_beta1`` and ``situ_beta2``). SM107 NVFP4 gate_then_up requires dswiglu.
+    ``situ_beta1`` and ``situ_beta2``).
     ``generate_h=True`` (MXFP8 dGLU) also returns ``h_tensor`` and
     ``sfh_col_tensor``, the forward activation h column-quantized for the FC2 weight gradient.
     ``generate_d_col=False`` (block-scaled MXFP8 D) skips the column-quantized D: ``d_col_tensor`` and
@@ -1824,6 +1825,7 @@ grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_archs = GroupedGemmDgluSm1
 grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_sf_fp8_dtype_overrides = GroupedGemmDgluSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 
 grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")
+grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_activations = GroupedGemmDgluSm100.supports_gate_then_up_activations
 
 
 def _check_backward_gpu(a_tensor) -> None:

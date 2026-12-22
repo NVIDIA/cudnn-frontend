@@ -159,6 +159,7 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
     FIX_PAD_SIZE = 256
     supported_mxfp8_h_activations = ("dswiglu", "dgeglu", "dsituglu")
+    supported_nvfp4_activations = ("dswiglu", "dgeglu", "dsituglu")
 
     @staticmethod
     def can_implement(
@@ -181,7 +182,11 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
         act_func: str,
     ) -> bool:
         FPS = BlockScaledMoEGroupedGemmDgluKernel.FIX_PAD_SIZE
-        if act_func == "dsituglu" and (sf_dtype != cutlass.Float8E8M0FNU or mma_tiler_mn[1] != 256 or mma_tiler_mn[0] == 512):
+        if act_func == "dsituglu" and (
+            mma_tiler_mn[1] != 256
+            or mma_tiler_mn[0] == 512
+            or (sf_dtype != cutlass.Float8E8M0FNU and not (ab_dtype == cutlass.Float4E2M1FN and sf_vec_size == 16))
+        ):
             return False
         # B-reuse case: 2CTA + mma_tiler_mn[0] = 512 (two 256-M instructions per tile)
         if use_2cta_instrs and mma_tiler_mn[0] == 512:
@@ -898,8 +903,10 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
         self.generate_dprob = dprob is not None
         self.generate_h = h_tensor is not None
         h_tensor = kernel_facing_mx(h_tensor)
-        if cutlass.const_expr(self.act_func == "dsituglu" and self.sf_dtype != cutlass.Float8E8M0FNU):
-            raise ValueError("Rubin dSiTU requires MXFP8 inputs")
+        if cutlass.const_expr(
+            self.act_func == "dsituglu" and self.sf_dtype != cutlass.Float8E8M0FNU and not (self.a_dtype.width == 4 and self.sf_vec_size == 16)
+        ):
+            raise ValueError("Rubin dSiTU requires MXFP8 or NVFP4 inputs")
 
         # Check if input data types are compatible with MMA instruction
         if cutlass.const_expr(self.a_dtype != self.b_dtype):

@@ -604,8 +604,15 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         self._not_implemented_error_if(
             self._is_rubin_kernel
             and self.act_func == "situglu"
-            and (self.sfa_desc.dtype != torch.float8_e8m0fnu or self.sf_vec_size != 32 or self.mma_tiler_mn[1] != 256 or self.mma_tiler_mn[0] == 512),
-            "Rubin block-scaled situglu requires MXFP8 with tile N=256 without B reuse",
+            and (
+                self.mma_tiler_mn[1] != 256
+                or self.mma_tiler_mn[0] == 512
+                or not (
+                    (self.sfa_desc.dtype == torch.float8_e8m0fnu and self.sf_vec_size == 32)
+                    or (self._is_fp4x2(self.ab_dtype) and self.sfa_desc.dtype == torch.float8_e4m3fn and self.sf_vec_size == 16)
+                )
+            ),
+            "Rubin block-scaled situglu requires MXFP8 or NVFP4 with tile N=256 without B reuse",
         )
 
         # ---- Discrete-mode-specific validation ----
@@ -737,10 +744,6 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             self._not_implemented_error_if(
                 compute_capability not in (100, 103, 107) or not (is_mxfp8 or is_nvfp4),
                 "gate_then_up GLU requires MXFP8 E4M3/E8M0 or NVFP4 E2M1/E4M3 on SM100/103/107",
-            )
-            self._not_implemented_error_if(
-                compute_capability == 107 and not is_mxfp8 and self.act_func != "swiglu",
-                "gate_then_up NVFP4 GLU on SM107 supports swiglu only",
             )
             self._not_implemented_error_if(n % 256 != 0 or self.mma_tiler_mn[1] != 256, "gate_then_up GLU requires N divisible by 256 and tile_N=256")
             self._not_implemented_error_if(self.b_major != "k", "gate_then_up GLU requires K-major weights")
