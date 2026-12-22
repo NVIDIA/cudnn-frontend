@@ -19,6 +19,7 @@ python samples/models/run.py --no-capture                              # the sam
 python samples/models/run.py --stack fe-entries                        # a functional-validation stack: no package beyond cuDNN Frontend and PyTorch
 python samples/models/run.py --stack reference                         # every block on the reference: RAN, never PASS
 python samples/models/run.py --prompt-route prompt-pass                 # the prompt in prompt passes (reference chains and a few kernel rows today), held against decode steps
+python samples/models/run.py --prompt-route prompt-pass --draft-tokens 5   # the same route with draft tokens: the drafter called once behind every pass, held against decode steps
 
 # A checkpoint is your own download: the sample fetches nothing. 22 GB of disk; a GPU of compute capability 10.x with
 # about 28 GiB free on 10.0, 10.3 and 10.7 ("A checkpoint from local disk" has the details).
@@ -2159,6 +2160,9 @@ loads anything, as a rule and counts, never as a time:
 [02] prompt of 58 tokens = 58 decode steps and 57 passes of the drafter before the first token; then every step is 5 draft passes and one verify step of 6 tokens, and keeps 1 to 6 of them
 ```
 
+With `--prompt-route prompt-pass` the prompt is fed in prompt passes, with ONE call of the drafter behind each, and the
+line says so ("A run with draft tokens on the route", in the section "The prompt pass").
+
 Every token of a speculative run after the first is a greedy token of a verify step; the first is the greedy token of
 the prompt's last decode step. The drafter decides how many tokens a step keeps, never which. In the stacks `native` and
 `fe-entries` on compute capability 10.0 a verify step and a decode step launch different kernels for two blocks (the linear-attention step, and the out-projection of the
@@ -3169,15 +3173,16 @@ serves, eight here:
 **What is refused**, each by a `ValueError` that names it, in front of the first block call: more sequences than the
 rows of a pass leave a page each for (128 at 8,192 rows, 16 in a session built with `pass_rows=1024`);
 a `pass_rows` that is no whole number from one page to 8,192 rows, or one on route `decode-step`;
-a session with draft tokens and no drafter; a session with a drafter whose prompt would run a block that is not a
-reference chain (below); a session of
+a session with draft tokens and no drafter; a session with a drafter whose call of the drafter behind a pass would
+run a block that is not a reference chain (below), or of more than one sequence; a session of
 several tokens per sequence; a pass of fewer than two tokens, of more than 8,192 rows, or behind a verify step; a
 prompt behind the first step; a token stream of such a run (`tie_out.Stream.of`: its record starts behind the
 prompt); a pass check of a session on route `decode-step`. The program prints the session's refusal as `[00] ERROR
---prompt-route prompt-pass: ...` before anything is planned, and refuses the flag beside draft tokens as a usage error.
+--prompt-route prompt-pass: ...` before anything is planned, and that of a run with draft tokens as `[02] ERROR
+--prompt-route prompt-pass: ...`.
 
-**A session with a drafter on the route** (`Session(prefill="prompt-pass", draft_tokens=, drafter=)`; the helper
-layer, not the program). The drafter's cache of a prompt holds one key and one value per position in front of the
+**A session with a drafter on the route** (`Session(prefill="prompt-pass", draft_tokens=, drafter=)`; the program:
+`--prompt-route prompt-pass --draft-tokens N`). The drafter's cache of a prompt holds one key and one value per position in front of the
 last, each made from the final-norm row of that position and the token that follows it. On route `decode-step` a
 pass of the drafter at one row writes it in front of every prompt step. On the route the session feeds part by part:
 in front of every part that pass over the position in front of it -- in front of the prompt pass, which writes its
@@ -3209,11 +3214,18 @@ it. This is its table in every stack and on every GPU class:
 | (residual add +) RMSNorm + quantise per row | 1 | `torch_ref.add_norm_quantize` | torch_ref.add_norm_quantize, fallback: reference chain |
 | attention preparation | 1 | `torch_ref.attention_prepare` | torch_ref.attention_prepare, fallback: reference chain |
 
-It is served where every plan the prompt runs -- the passes, the decode step of a part of one token, the drafter's
--- is reference chains alone, which is read from the plans (no row whose band is not `same`) and not from the name of
-the stack: a kernel row of the drafter serves the two row counts of a step and has not run at the rows of a part.
-Elsewhere the session is refused where its plans are resolved (`RouteRefused`), by the block and the row, and feeds
-its prompt on route `decode-step`. The drafter's cache is taken in either layout. A pool of pages has the position
+The passes of such a session, the decode step of a part of one token and the drafter's passes run on the rows of
+their own tables, as those of a session without a drafter do. A pass works on token 0 of the session's state of N + 1
+tokens per sequence (`DecodeState.prompt_layers`): the rows of its plan are those of a session of decode steps, and
+every block call is handed operands of the same shapes, strides and values -- the history view of a linear-attention
+layer apart, which keeps the stride of its pool and is handed to no entry as one block. A part of one token is the
+decode step of the prompt on the rows of that step. The drafter's own rows are called at the two row counts of a step
+-- one row, and the rows of a verify step -- and at no other: the call behind a pass goes to its own plan at every
+size. That plan alone is held to reference chains, which is read from the plan (no row whose band is not `same`) and
+not from the name of the stack: no band is declared for the cache the call writes, so a row off its chain there is
+refused where the plan is resolved (`RouteRefused`), by the block, the call and the row, and such a session feeds its
+prompt on route `decode-step` until a kernel row of the call comes with a band for that cache. The drafter's cache is
+taken in either layout. A pool of pages has the position
 and slot rows of the two row counts of a step; the call behind a pass has the rows of a part, writes through the
 accessors of the cache and reads no table, so it takes the pool at its own rows without them
 (`PagedKvCache.for_write`), and a block that asked such a pool for the rows of its tables would be refused by the
@@ -3225,8 +3237,42 @@ kept count and the drafter's proposals of every step behind the prompt, and the 
 byte for byte where both ran reference chains alone and reported elsewhere. With a second session on the route on
 its other side, built for fewer rows a pass (`Session(pass_rows=)`), the same lines hold a pass and its one call of
 the drafter to smaller passes with theirs: the form in which the pass of 8,192 rows is held on a GPU, where the
-decode steps of its tokens cost too much. The checks of a run (`tie_out.run_checks`, `tie_out.speculative_checks`)
-feed a prompt through decode steps and refuse such a session by name.
+decode steps of its tokens cost too much.
+
+**A run with draft tokens on the route** (`--prompt-route prompt-pass --draft-tokens N`, one sequence). The run says
+before the load what its prompt is fed as, and the first-token line of its report names the route:
+
+```text
+[02] prompt of 26 tokens in prompt passes (--prompt-route prompt-pass) as 26 tokens, the drafter called once behind every pass and for one pass in front of every part but the first, before the first token; ...; then every step is 5 draft passes and one verify step of 6 tokens, and keeps 1 to 6 of them
+```
+
+Its own checks (`tie_out.speculative_checks`, `tie_out.run_checks`) feed the prompt by the route on both of their
+sides, in the parts the run recorded, and write the drafter's rows a second time at the launch shapes of the route; the
+line `prompt` holds the session against the plain session of the same load, fed the same passes on a state of one
+token per sequence. A check that fed such a prompt through decode steps would hold a route the run did not take: it
+fails by name, on the line that holds the run's own record. Behind them the run makes two checks more and counts both
+into its last line:
+
+* the **pass check** (`tie_out.pass_checks`), as for a plain run on the route, with the decode steps of a session
+  built with the run's draft tokens on the reference stack: the seven lines of a pass against decode steps, on the
+  state layout the run has;
+* the **draft check** (`tie_out.draft_pass_checks`): the same prompt and the same steps on a session with the same
+  drafter on route `decode-step` of the run's own stack -- the parts, the position, what every layer stands on, the
+  last row, the first new token, the drafter's cache behind the prompt, the window, the greedy ids, the kept count and
+  the drafter's proposals of every step, and the drafter's cache at the end. The parts and the position are whole
+  numbers and are gated on every stack. Every other line is gated byte for byte where both sides ran reference chains
+  alone, and `REPORTED` where a block of either side ran a kernel -- no band is set for the drafter's cache, so the
+  proposals and the kept counts of the two routes are printed there and decide nothing. A row written behind the prompt
+  fails on every stack. `--pass-check-tokens N` bounds both checks.
+
+A run whose drafter is not called behind a pass fails its verdict on the lines `drafter cache` and `draft proposals`
+of its own checks and on the draft check's, with the pass check passing: the passes are right and the drafter was
+handed nothing. The performance mode on the route with draft tokens names the route, the parts, the passes and the
+drafter's calls in its first-token line and in its file (`protocol.prompt`: `route`, `parts`, `passes`,
+`decode_steps`, `pass_blocks`, `drafter_passes`, `drafter_calls`, `drafter_call_fallbacks`), and is of class
+`orientation` while a block of a pass or of the drafter's call is on a fallback row (`blocks of the drafter's call
+behind a prompt pass on fallback rows`): the call is a reference chain in every stack, so no time on this route is a
+figure of record.
 
 **The performance mode on the route** (`--perf --prompt-route prompt-pass`). Every request feeds its prompt in passes,
 so the time to first token is the route's; the definition of the statistic is the one of every run. The judged

@@ -68,12 +68,16 @@ one token is the decode step of the prompt, on the prompt's decode plan.  That c
 and, as a pass has, a plan per size (``write_plan``, by the rows of the call: the full chunk's is resolved with the
 session's, its table stands under the drafter's and the load makes its first launches at those rows).  It says
 which call it is where it is made: at one row and at the rows of a verify step it has the row count of a pass of
-the drafter, so its rows do not tell which plan serves it.  Such a session is served where every plan
-its prompt runs -- of its passes, of that decode step, of the drafter -- is reference chains alone, which is read
-from the plans when they are resolved; the drafter's cache is taken in either layout, since that call writes a pool
-of pages through the accessors of the cache as it writes one buffer per sequence.  Draft tokens without a
+the drafter, so its rows do not tell which plan serves it.  The passes, that decode step and the drafter's passes
+run on the rows of their tables, as on route ``decode-step``: a row of the drafter's passes is called at the two row
+counts of a step and at no other.  The call itself is served on reference chains alone, which is read from its plan
+when it is resolved, and a row of it that is none is refused by name: it writes the drafter's cache at the prompt's
+positions, and no band is declared for that cache.  The cache is taken in either layout, since that call writes a
+pool of pages through the accessors of the cache as it writes one buffer per sequence.  Draft tokens without a
 drafter, a session of several tokens per sequence and more sequences than a pass of one page has rows for are
-refused by name where the session is built, as is a prompt behind the first step.
+refused by name where the session is built, as is a prompt behind the first step.  (The reference of a run's checks
+is the one session with draft tokens and no drafter on the route: it is fed the parts and the windows the run
+recorded, ``tie_out.run_checks``.)
 
 A session built with ``capture=True`` records its decode step once as a launch sequence and replays it for every token
 (:class:`Recorded`): ``prefill`` and ``step`` then issue one replay where they issue every block's launch from Python, and
@@ -108,6 +112,7 @@ what ``reset`` clears.
 
 from __future__ import annotations
 
+import contextlib
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -134,7 +139,7 @@ DRAFTER_ROWS = (
 PART_ROWS = "a part of one token of the prompt of this session goes through a decode step, on these rows:"
 DRAFTER_PASS_ROWS = (
     "the drafter: {calls} block calls a pass; the first pass of a step behind a verify step runs at S x T rows, every other pass and the pass "
-    "in front of every part of the prompt at S rows; every row of this table is a reference chain"
+    "in front of every part of the prompt at S rows; every row of this table serves both row counts of this run"
 )
 #: ... and the line under the drafter's table, in front of the table of the drafter's call behind a prompt pass (``{calls}``: its
 #: block calls; ``{rows}``: its rows per sequence behind a pass of a full chunk, the call whose table stands under the line -- a
@@ -206,12 +211,13 @@ DRAFT_ROWS, DRAFT_INPUTS = "drafter rows of a verify step", "pass-0 inputs"
 
 class RouteRefused(ValueError):
     """What route ``prompt-pass`` does not serve.  Refused where a session is built and before anything is planned: a family
-    without a prompt pass, draft tokens without a drafter, a session of several tokens per sequence, a count of
-    sequences whose page no longer fits the rows of a pass.  Refused where the plans of a session with a drafter are
-    resolved, before anything is loaded: a block of the prompt that is not a reference chain (``Session.resolve``; a
-    part of another size than the full chunk where its plan is resolved, in front of the first launch of its
-    ``prefill`` call).  A ``ValueError`` of its own type: a caller that names the route in front of the sentence
-    catches this, and no other refusal of the constructor."""
+    without a prompt pass, draft tokens without a drafter (the reference session of a run's checks, ``on_demand=``, is
+    served), a session of several tokens per sequence, a count of sequences whose page no longer fits the rows of a
+    pass.  Refused where the plans of a session with a drafter are resolved, before anything is loaded: a block of the
+    drafter's call behind a prompt pass that is not a reference chain (``Session.resolve``; the call behind a part of
+    another size than the full chunk where its plan is resolved, in front of the first launch of its ``prefill``
+    call).  A ``ValueError`` of its own type: a caller that names the route in front of the sentence catches this, and
+    no other refusal of the constructor."""
 
 
 def prompt_chunks(position: int, tokens: int, chunk: int, page: int) -> List[tuple]:
@@ -790,7 +796,7 @@ class Session:
                 raise RouteRefused(
                     f"route {PROMPT_PASS} feeds a prompt in prompt passes, which this family of models does not have; route decode-step feeds any prompt"
                 )
-            if draft_tokens is not None and drafter is None:
+            if draft_tokens is not None and drafter is None and on_demand is None:  # (the reference of a run's checks replays that run's parts)
                 raise RouteRefused(
                     f"route {PROMPT_PASS} feeds the prompt of a session with draft tokens where the session has a drafter (drafter=), whose cache "
                     "one call of the drafter writes behind every pass; a session whose caller drafts feeds its prompt on route decode-step"
@@ -892,6 +898,9 @@ class Session:
         #: the hook of a checked prompt pass: ``pass_tap(name, layer, block, operands)`` then makes every block call of a pass
         #: and returns what the pass goes on with (``tie_out.PassTap``).  None: the block is called as it is
         self.pass_tap = None
+        #: the hook of a check that writes the drafter's passes out a second time: ``rows_tap(position, tokens, rows)`` is handed,
+        #: by every prompt pass of a session with a drafter, the final-norm rows the pass hands over to the drafter's call behind it
+        self.rows_tap = None
         self._rows = self.sequences * self.tokens
         self._open = False  # a verify step has run and has not been told how many of its tokens are kept
 
@@ -923,31 +932,34 @@ class Session:
         if self.write_model is not None and self.pass_chunk - 1 not in self.write_plans:
             written = self._resolve(self.pass_chunk - 1, self.write_model, {})
         if self.pass_model is not None and self.drafter is not None:
-            self._route_held(written, passed)  # both are kept behind the route's checks, never in front
+            self._route_held(written)  # both are kept behind the route's check of the call's plan, never in front
         if passed is not None:
             self.pass_plans[self.pass_chunk] = passed
         if written is not None:
             self.write_plans[self.pass_chunk - 1] = written
         return self.plan
 
-    def _route_held(self, written: Optional[blocks.Plan] = None, passed: Optional[blocks.Plan] = None) -> None:
-        """What route ``prompt-pass`` serves of a session with a drafter, read from the plans its prompt runs -- the pass of a
-        full chunk, the decode step of a part of one token, the drafter's passes, the drafter's call behind a pass
-        -- and refused by name where it does not hold (``RouteRefused``).  Every block of those plans is the reference chain itself: no row whose band
-        against the reference is not ``same``, whatever the stack is called and whatever was overridden.  What the
-        drafter reads of a prompt fed in passes -- the rows a pass hands over, its own cache at the prompt's
-        positions -- is held to the decode steps of the same tokens byte for byte, which a kernel row of a pass, of a
-        decode step or of a pass of the drafter does not leave, and no band is declared for it.  The layout of the
-        drafter's cache is not asked: the call behind a pass writes a pool of pages through its accessors, at the
-        rows of a part, as it writes one buffer per sequence.  The plans of a part of another size are asked where
-        they are resolved (``pass_plan``, ``write_plan``).  ``written``, ``passed``: the plans of a full chunk -- of the
-        drafter's call behind the pass, of the pass -- where ``resolve`` has just resolved them and does not hold
-        them yet: asked with the plans the session holds, and kept by ``resolve`` only where nothing here refused."""
-        chunk = self.pass_plans[self.pass_chunk] if passed is None else passed
-        self._on_chains(chunk, f"a prompt pass of {self.pass_chunk:,} tokens per sequence")
-        self._on_chains(self.prefill_plan, "the decode step of a part of one token")
-        for plan in (self.draft_plan, *([self.draft_first_plan] if self.draft_first_plan is not None else [])):
-            self._on_chains(plan, "the drafter's passes")
+    def _route_held(self, written: Optional[blocks.Plan] = None) -> None:
+        """What route ``prompt-pass`` does not serve of a session with a drafter, read from the plans of the drafter's call
+        behind a pass and refused by name (``RouteRefused``): a block of that call that is not the reference chain
+        itself -- a row whose band against the reference is not ``same``, whatever the stack is called.  The call
+        writes the drafter's cache at the positions of a part, which on route ``decode-step`` the drafter's passes
+        write one position at a time, and no band is declared for a drafter's cache: the call's table holds chains
+        alone, and a row of it that is none has nothing to be held in.
+
+        The other plans the prompt runs are served on the rows of their tables, as on route ``decode-step``: the
+        pass of every part, the decode step of a part of one token, the drafter's passes.  The call names its own
+        plan where it is made (``_write``), so a row of the drafter's passes is called in front of a part at one row
+        per sequence and in a step at the rows of a step, the two counts its table serves, and at no other.  What a
+        kernel row of those plans leaves is judged where the checks of a run judge it -- a block of a pass and of a
+        step in the band of its row, the drafter's passes against the drafter's reference plan -- and the
+        comparison of the two routes reports its byte lines wherever a block is off its chain
+        (``tie_out.drafted_prompt_checks``).  The layout of the drafter's cache is not asked: the call behind a pass
+        writes a pool of pages through its accessors, at the rows of a part, as it writes one buffer per sequence.
+        The call's plan of a part of another size is asked where it is resolved (``write_plan``).  ``written``: the plan
+        of the call behind a full chunk where ``resolve`` has just resolved it and does not hold it yet: asked with the
+        plans of the call the session holds, and kept by ``resolve`` -- as the pass's plan of the full chunk is --
+        only where nothing here refused."""
         for rows, plan in (*([(self.pass_chunk - 1, written)] if written is not None else []), *self.write_plans.items()):
             self._on_chains(plan, self._write_name(rows))
 
@@ -958,15 +970,15 @@ class Session:
 
     @staticmethod
     def _on_chains(plan: blocks.Plan, whose: str) -> None:
-        """``plan`` -- of ``whose``, a plan the prompt of a session with a drafter runs on route ``prompt-pass`` -- is
-        reference chains alone: a ``RouteRefused`` names the first block of it that is not, with the row that serves
-        it."""
+        """``plan`` -- of ``whose``, the drafter's call behind a prompt pass of some size -- is reference chains alone: a
+        ``RouteRefused`` names the first block of it that is not, with the row that serves it."""
         off = [(label, row.key) for label, _, _, row, _ in plan.parts() if row.band != "same"]
         if off:
             (label, key), more = off[0], f" (and {len(off) - 1} more)" if len(off) > 1 else ""
             raise RouteRefused(
-                f"route {PROMPT_PASS} feeds the prompt of a session with a drafter where every block of the prompt is a reference chain: "
-                f"{label} of {whose} is served by {key}{more}; such a session feeds its prompt on route decode-step"
+                f"route {PROMPT_PASS} writes the drafter's cache behind a prompt pass on reference chains, and no band is declared for that cache: "
+                f"{label} of {whose} is served by {key}{more}, which is none.  The route takes a kernel row of that call once a band is declared "
+                "for the cache it writes; until then such a session feeds its prompt on route decode-step"
             )
 
     def _one_row(self, one: blocks.Plan, first: blocks.Plan, own: dict) -> blocks.Plan:
@@ -1049,9 +1061,10 @@ class Session:
         first (``_unkept_rows``), so no adapter is built for a call the part never makes: one that is built is asked
         for its support, and would answer for the form of a weight the load does not hold.
 
-        A plan of another size than the full chunk's is kept once it has made its first use: one that the route
-        refused, or whose first use raised, is not held, and the next lookup of its size resolves it again and raises
-        again.  The full chunk's is kept by ``resolve`` -- of a session with a drafter, once the route holds -- in
+        A plan of another size than the full chunk's is kept once it has made its first use: one whose first use
+        raised is not held, and the next lookup of its size resolves it again and raises again.  The route asks
+        nothing of a pass's plan (``_route_held``: it holds the drafter's call behind a pass to chains).  The full
+        chunk's is kept by ``resolve`` -- of a session with a drafter, once the route holds for that call -- in
         front of its first use, which the session's table or, without one, its load makes (``_first_used``): a lookup
         of it does not wait for that first use and makes none -- on a session that was not planned yet it hands
         back the plan ``resolve`` has just kept, and builds no second one."""
@@ -1069,8 +1082,6 @@ class Session:
                 plan = self._resolve(tokens, self.pass_model, {**own, **moved})
             if moved:
                 plan.overridden = tuple(own)
-            if self.drafter is not None:  # a block with a row for a range of row counts can have one at a part's rows: asked in front of its first use
-                self._on_chains(plan, f"a prompt pass of {tokens:,} tokens per sequence")
             plan.first_use()
             self.pass_plans[tokens] = plan
         return plan
@@ -1082,12 +1093,12 @@ class Session:
         the load and the load makes its first launches at those rows; another size is resolved in front of the first
         launch of the ``prefill`` call that meets it, where its blocks make their first use.  No override selects a
         row of it: an override that names a block of the drafter selects its row in the drafter's passes.  A row
-        that is not a reference chain is refused as in every plan the prompt of such a session runs
-        (``_route_held``).  A plan of another size than the full chunk's is kept once it has made its first use: one
-        that the route refused, or whose first use raised, is not held, and the next lookup of its size resolves it
-        again and raises again.  The full chunk's is kept by ``resolve`` once the route holds, in front of its first
-        use, which the session's table or, without one, its load makes (``_first_used``): a lookup of it does not
-        wait for that first use.
+        that is not a reference chain is refused by name (``_route_held``): of the plans the prompt of such a session
+        runs, this is the one that is held to chains.  A plan of another size than the full chunk's is kept once it
+        has made its first use: one that the route refused, or whose first use raised, is not held, and the next
+        lookup of its size resolves it again and raises again.  The full chunk's is kept by ``resolve`` once the route
+        holds, in front of its first use, which the session's table or, without one, its load makes
+        (``_first_used``): a lookup of it does not wait for that first use.
         A session that makes no such call -- one without a drafter, or on route ``decode-step`` --
         has no plan of it: a ``ValueError`` that names what the session lacks, and nothing is resolved or kept."""
         if self.write_model is None:
@@ -1162,6 +1173,16 @@ class Session:
         self.resolve()
         line = PASS_TABLE.format(tokens=self.pass_chunk, calls=self.pass_model.calls_per_pass(), rows=self.prompt_record_rows())
         return f"{line}\n{self.pass_plans[self.pass_chunk].table()}"
+
+    def write_table(self) -> str:
+        """The line in front of the table of the drafter's call behind a prompt pass and that table, at the rows of the call
+        behind a full chunk, as ``plan_table`` prints them under the drafter's table.  For a caller that prints the
+        tables of a session with a drafter itself; ``""`` for a session that makes no such call."""
+        if self.write_model is None:
+            return ""
+        self.resolve()
+        rows = self.pass_chunk - 1
+        return f"{DRAFTER_WRITE_ROWS.format(calls=self.drafter.write_calls(), rows=rows)}\n{self.write_plans[rows].table()}"
 
     def pass_blocks(self) -> Optional[Dict[str, List[str]]]:
         """The blocks of this session's prompt pass by what serves them, as the table of the pass labels them (``served_by`` on
@@ -1708,9 +1729,7 @@ class Session:
             line = DRAFTER_PASS_ROWS.format(calls=calls) if routed else DRAFTER_ROWS.format(calls=calls)
             table = f"{table}\n{line}\n{self.draft_plan.table()}"
         if self.write_model is not None:  # the drafter's call behind a pass of a full chunk: its own table, under the drafter's
-            rows = self.pass_chunk - 1
-            line = DRAFTER_WRITE_ROWS.format(calls=self.drafter.write_calls(), rows=rows)
-            table = f"{table}\n{line}\n{self.write_plans[rows].table()}"
+            table = f"{table}\n{self.write_table()}"
         if self.pass_model is not None:
             line = PASS_TABLE.format(tokens=self.pass_chunk, calls=self.pass_model.calls_per_pass(), rows=self.prompt_record_rows())
             table = f"{table}\n{line}\n{self.pass_plans[self.pass_chunk].table()}"
@@ -1755,7 +1774,9 @@ class Session:
             forms = {**self._kept(), **({"layouts": layouts} if layouts else {})}  # ... and the layouts asked above
             self.weights = self.model.load(self.checkpoint, self.device, self.stages, self.merge_rule, **forms)
         self._check_forms()
-        if self.drafter is not None:  # with the table the model loaded: the drafter holds no second copy of it
+        # with the table the model loaded: the drafter holds no second copy of it.  A session that was handed the loaded weights of its
+        # drafter before this call keeps them (``tie_out.draft_pass_checks``: the other side of a check, on the run's load)
+        if self.drafter is not None and self.draft_weights is None:
             checkpoint = self._weights_owner().checkpoint  # the one the weights were loaded from: a session that shares holds none
             if getattr(checkpoint, "synthetic_weights", False):  # a seeded model: the drafter's tensors are drawn by name from the seed of ITS checkpoint
                 from .weights import Checkpoint
@@ -2584,6 +2605,8 @@ class Session:
         else:  # ... and the final-norm rows of every row of the part, for the drafter's cache of its positions
             position = self.state.position
             next_ids, logits, normed = self.model.prompt_pass(self._pass_call, self.weights, self.state, ids, tokens, every_row=True)
+            if self.rows_tap is not None:  # a check keeps the rows of the part in books of its own
+                self.rows_tap(position, tokens, normed)
             self._write(normed, ids, position, tokens)
         self.prompt_record.add(ids.view(self.sequences, tokens)[:, -1], logits, next_ids)
         return next_ids
@@ -2601,9 +2624,17 @@ class Session:
         the drafter's plans."""
         rows = normed.unflatten(0, (self.sequences, tokens))[:, :-1].reshape(-1, normed.shape[1])
         following = ids.view(self.sequences, tokens)[:, 1:].reshape(-1)
-        self._written = self.write_plan(tokens - 1)
-        try:
+        with self._writing(tokens - 1):
             self.drafter.write(self._draft_call, self.draft_weights, self.state.draft, rows, following, position)
+
+    @contextlib.contextmanager
+    def _writing(self, rows: int):
+        """While it is open, a block call of the drafter is one of its call behind a prompt pass, of ``rows`` rows per
+        sequence, and is served by that call's plan (``write_plan``): ``_draft_call`` reads the name set here.  Used
+        where the call is made (``_write``) and where a check makes it a second time on a cache of its own."""
+        self._written = self.write_plan(rows)
+        try:
+            yield
         finally:
             self._written = None
 
@@ -2627,9 +2658,10 @@ class Session:
 
         With a drafter every part but the first of a prompt begins with the drafter's pass over the position in front
         of it (``_fill``), which reads the final-norm row the part before left: in front of a pass, because a pass
-        writes its own last row into the buffer that row stands in (``state.pass_hidden``).  A part of one token is
-        then the decode step of the prompt, on the prompt's decode plan (``_feed``; one replay where that step is
-        recorded on the present state), and never ``_prompt_step``, whose plan is the verify step's there."""
+        writes its own last row into the buffer that row stands in (``state.pass_hidden``).  A part of one token of
+        a session built with ``draft_tokens=`` is the decode step of the prompt, on the prompt's decode plan
+        (``_feed``; one replay where that step is recorded on the present state), and never ``_prompt_step``, whose
+        plan is the verify step's there."""
         record = self.prompt_record
         rows = int(record.inputs.shape[0])
         if rows and record.count + len(parts) > rows:  # a prompt fed in more calls than the record was made for
@@ -2645,7 +2677,7 @@ class Session:
                 if self.drafter is not None:  # in front of the pass, which writes its own last row where this pass reads the row before
                     self._fill(chunk[:, 0].contiguous())
                 next_ids = self._pass(chunk.reshape(-1), tokens)
-            elif self.drafter is not None:  # the decode step of the prompt: the session's own plan is its verify step's
+            elif self.draft_tokens is not None:  # the decode step of the prompt: the session's own plan is its verify step's
                 first = chunk[:, 0].contiguous()
                 next_ids = self._feed(first) if python or not self._prompt_replays() else self._feed_replayed(first)
             else:
@@ -2668,7 +2700,7 @@ class Session:
             )
         self._fits(int(ids.shape[1]))
         parts = prompt_chunks(state.position, int(ids.shape[1]), self.pass_chunk, self.pass_model.page)
-        if self.drafter is not None:  # the plans of every part: one with a block off its chain is refused here, and the call fed nothing
+        if self.drafter is not None:  # the plans of every part: a call of the drafter with a block off its chain is refused here, and fed nothing
             for tokens in dict.fromkeys(tokens for _, tokens in parts if tokens > 1):
                 self.pass_plan(tokens)
                 self.write_plan(tokens - 1)  # ... of its pass and of the drafter's call behind it
@@ -2687,8 +2719,8 @@ class Session:
         a tap of the drafter's own plans, never the step's ``tap``, which is built on the model's.
 
         A block call of the drafter's call behind a prompt pass is served by the plan that call named (``_write``),
-        whatever its rows: they can be those of a pass.  It is no call of a pass, and no block of the drafter's own
-        plan was called by it (``draft_called``)."""
+        whatever its rows: they can be those of a pass.  It is no call of a pass, no block of the drafter's own
+        plan was called by it (``draft_called``), and it is not handed to ``draft_tap``."""
         self._calls += 1
         self.python_calls += 1
         if isinstance(operands[0], torch.Tensor):
@@ -2699,7 +2731,9 @@ class Session:
             self.draft_called.add(name)
             first = self.draft_first_plan is not None and self._draft_rows == self.sequences * self.tokens
             block = (self.draft_first_plan if first else self.draft_plan)[name]
-        out = self.draft_tap(name, index, block, operands) if self.draft_tap is not None else block(*operands)
+        # the tap is built on the drafter's own plans: a block of the call behind a pass is a chain of another table and is not handed to it
+        tapped = self.draft_tap is not None and self._written is None
+        out = self.draft_tap(name, index, block, operands) if tapped else block(*operands)
         if self._call_log is not None:  # a traced step: at the rows of the call
             self._rows = self._draft_rows
             self._call_log.append(census.Call(name, index, self._rows, *block.serving()))
@@ -2979,7 +3013,9 @@ class Session:
         launched from Python, WITHOUT the profiler and ended by the host read that ends a prompt; the traced steps are
         then the first ``steps`` steps behind the prompt, and the kernels of the prompt's passes are not observed.  Where
         the run replayed its steps the prompt is fed the same way on the run's own state too, so the replays of the
-        pass stand at the positions of the traced steps they are held against.
+        pass stand at the positions of the traced steps they are held against.  A session with a drafter feeds it as
+        its run did: the drafter's pass in front of every part, its one call behind every pass, a part of one token
+        as the decode step of the prompt -- all in front of the window, and none of it observed.
 
         On a session that replayed its request the pass runs ``REPLAYED_TRACED`` steps more: the first traced steps
         again as replays of the recorded step, on the run's own state from zero (saved before, written back after).
