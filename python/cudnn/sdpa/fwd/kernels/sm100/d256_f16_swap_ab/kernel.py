@@ -1835,15 +1835,16 @@ def _bi_store_chunk(tmem_base, o_tensor, lse_tensor, m_vec, l_vec, lane, col0, G
         lse_arr[o_batch + n_batch * cutlass.Int32(SPLIT_KV), head_idx * G + (jg % G), tok0 + jg // G] = my_l
 
 
-def _key_range_masked(ranges, b, row, q_abs, key_abs, eff_seqlen_kv, eff_seqlen_q):
+def _key_range_masked(ranges, b, row, q_abs, key_abs, eff_seqlen_kv, q_len):
     """Trace-time: whether ``key_abs`` is outside both the row's ``[lo, hi)`` and the KEY_RANGES_* band. Raw bounds compare
-    as their clip to [0, S_kv] does for every key below S_kv; the padding bound masks the rest."""
+    as their clip to [0, S_kv] does for every key below S_kv; the padding bound masks the rest. ``q_len`` is the request's
+    own query length: the lowered graph is non-causal, so the body's ``eff_seqlen_q`` stays the padded S_q."""
     lo = cutlass.Int32(ranges[b, row, 0])
     hi = cutlass.Int32(ranges[b, row, 1])
     out = (key_abs < lo) | (key_abs >= hi)
     anchor = q_abs
     if cutlass.const_expr(CFG.KEY_RANGES_BOTTOM_RIGHT):
-        anchor = q_abs + (eff_seqlen_kv - eff_seqlen_q)
+        anchor = q_abs + (eff_seqlen_kv - q_len)
     out_band = None
     if cutlass.const_expr(CFG.KEY_RANGES_CAUSAL):
         out_band = key_abs > anchor
@@ -1961,7 +1962,13 @@ def _softmax_warp_group(
                     masked = term if masked is None else (masked | term)
                 if cutlass.const_expr(KEY_RANGES):
                     term = _key_range_masked(
-                        key_mask, batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)), q_abs, key_abs, eff_seqlen_kv, eff_seqlen_q
+                        key_mask,
+                        batch_idx,
+                        cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)),
+                        q_abs,
+                        key_abs,
+                        eff_seqlen_kv,
+                        cute.math.max(cutlass.Int32(0), cute.math.min(q_len_b, seqlen_q)),
                     )
                     masked = term if masked is None else (masked | term)
                 elif cutlass.const_expr(KEY_MASK):
@@ -2367,7 +2374,13 @@ def _bi_softmax_segment(
                     masked = term if masked is None else (masked | term)
                 if cutlass.const_expr(KEY_RANGES):
                     term = _key_range_masked(
-                        key_mask, batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)), q_abs, key_abs, eff_seqlen_kv, eff_seqlen_q
+                        key_mask,
+                        batch_idx,
+                        cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)),
+                        q_abs,
+                        key_abs,
+                        eff_seqlen_kv,
+                        cute.math.max(cutlass.Int32(0), cute.math.min(q_len_b, seqlen_q)),
                     )
                     masked = term if masked is None else (masked | term)
                 elif cutlass.const_expr(KEY_MASK):
