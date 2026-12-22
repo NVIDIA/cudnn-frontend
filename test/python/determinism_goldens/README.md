@@ -7295,8 +7295,8 @@ BF16 dKV/dScore plus FP32 dAPE bytes.
 At revision `dcb7bddaa358`, the new SM100 run (CUDA 13.0, cuDNN 9.24, PyTorch
 2.14.1, CUTLASS DSL 4.8.1) reported 18/18 batch cases, 5/5 replay cases, and 6/6
 golden/reference cases passed. The SM103 run (CUDA 13.0, cuDNN 9.20, PyTorch
-2.12.1, CUTLASS DSL 4.7.1) reported the same 29 passes. The two committed runtime
-baselines use keys `842e0ee8788d6de6` and `4e05d04e8e72ed1b`; identical inputs
+2.12.1, CUTLASS DSL 4.7.1) reported the same 29 passes. The committed runtime
+baseline uses key `4e05d04e8e72ed1b`; identical inputs
 produced identical output hashes across the two recorded runtimes. Current-head CI pipeline
 80937667 later observed one of 1024 BF16 output bytes differ in
 `r128-c2-d512-small-to-default-fprop` when the target moved from the standalone small
@@ -10048,7 +10048,7 @@ TFLOPS, 3.258 GiB). The upstream + physical-cluster-fix D512 C16
 logical/C8 physical baseline measures 484.915 ms and 4.508 GiB: 4.07x speedup
 and 33.3% less workspace.
 
-The AIStudio H200 allocation (runtime name `NVIDIA L20X`) used PyTorch
+The AIStudio H200 allocation used PyTorch
 2.12.1+cu130, CUDA 13.0, cuDNN 9.19.0, CuTe DSL 4.8.1 with the CUDA 13 extra
 (CUDA 13.4 lowering), and `cuda-bindings` 13.0.3. The prepared plan selected
 one 128-CTA wave instead of two 64-CTA phases. The same high-conflict reference
@@ -10946,7 +10946,7 @@ Torch `2.14.1+cu130`, CUDA `13.0`, cuDNN `92400`, and CuTe DSL `4.8.1`.
 
 ### Hopper compact H32 sparse indexer backward
 
-Verified after the rebase on 2026-11-09 with NVIDIA L20X SM90 (132 SMs),
+Verified after the rebase on 2026-11-09 with an SM90 (132 SM) part,
 PyTorch 2.12.1+cu130, cuDNN 9.20.0, and CuTe DSL 4.8.0 compiling with the
 CUDA 13.4 flavor. The checkout was the exact pushed commit `f4540d88` on
 develop parent `7a68feff`. `cudnn`, the API module, and the SM90 kernel all
@@ -10955,8 +10955,8 @@ resolved from `/tmp/cudnn-fe-h32-f4540d88/python`, reporting frontend version
 
 The L0 `test_sm90_deterministic_h32_topk512` cases cover BF16 and FP32 dK,
 sparse negative IDs, replay, short five-query batch reordering with global
-IDs, and an independent gradient reference. Strict replay against the
-committed runtime key `70c200b13182bbc2` passed 2/2 cases in 7.63 seconds. The
+IDs, and an independent gradient reference. Strict replay of the
+recorded SM90 H32 run passed 2/2 cases in 7.63 seconds. The
 L0 support-envelope cells passed 24/24 in 0.38 seconds. Four H32 L0 stress
 cases passed in 15.25 seconds, covering Top-K 384/512/2048, both deterministic
 dW folds, BF16 and FP32 dK, local and global IDs, and 194 query rows over 96
