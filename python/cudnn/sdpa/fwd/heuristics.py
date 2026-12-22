@@ -2799,7 +2799,10 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
         return _sm90_paged_thd_packed(caps, facts)
     if caps.sm_lo == 120:
         return _sm120_thd_packed(caps, facts)
+    from .kernels.sm100.d128_f16_multi_q.contract import packs_whole_group as _multi_q_packs_whole
+
     native_half = _sm100_f16(caps, facts) or _sm107_paged_half(caps, facts)
+    group = facts.h_q // facts.h_kv if facts.h_kv else 0
     return (
         native_half
         and (facts.d_qk, facts.d_v) == (128, 128)
@@ -2812,7 +2815,11 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
         # (packed matched or beat unpacked on all 72 measured cases, e.g. 1.58 -> 0.94). So does cc 10.7
         # paged THD with GQA16 (216 SMs, cuDNN 9.26 / 9.27, CUDA-graph replay, with or without a sink): unpacked
         # cga2 2.8 ms against the packed set's 0.22 ms at b128 64/4 q 1 / 4 / 8 KV 2k (page 16 and 128), 184 vs 43 us at b24 mixed.
-        and facts.h_q // facts.h_kv in ((2, 4, 8, 16) if _sm100_f16(caps, facts) and not facts.has_paged_kv else (4, 8, 16))
+        and (
+            group in ((2, 4, 8, 16) if _sm100_f16(caps, facts) and not facts.has_paged_kv else (4, 8, 16))
+            # SM100 paged: multi-Q packs an odd group whole.
+            or (_sm100_f16(caps, facts) and facts.has_paged_kv and _multi_q_packs_whole(group, thd=True, paged=True, split_kv=1))
+        )
     )
 
 
