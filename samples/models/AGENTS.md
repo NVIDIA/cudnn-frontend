@@ -123,6 +123,7 @@ does not hold is printed as not known and ignored, so a new name for one of them
    - An adapter launches its entry and nothing else. Conversions a fallback consumer needs (a gather out of the kernel's
      scale layout, a quantisation) are launched by that consumer when it reads the operand (`weights.dequantize`). An
      operand that reaches a kernel in a layout it does not read is converted by that kernel's adapter, with its own launch.
+     A static scale an entry binds as a tensor is an element made before the block's first call (`scale_elements`).
    - Weight forms: an adapter that multiplies on the stored format says so (`stored_weights`); one that reads its own row
      order names it (`stored_layout`, built by the entry's helper). The load keeps one stored form per weight (never a
      second stored tensor, never a layout made inside a call) and a bf16 copy only where some plan of the run reads one,
@@ -1152,10 +1153,14 @@ The two projections of a linear-attention layer of a pass run on a graph the sam
 - A cache keyed by a device is keyed by the name the device's tensors state. A session may be handed `cuda` with no
   ordinal; a tensor made there says `cuda:0`, so a graph kept under the handed name is not found by its first call.
   Key by type and ordinal (`fe._ordinal`); a host test states the current device and hands the plan both names.
-- A tensor built from a Python value inside a call is a blocking upload: it is filled on the host and the copy waits
-  for the stream. Fill it on the device (`torch.full`) or make it before the call. Detector: the first call behind
-  the load, with values the load did not see, under `torch.cuda.set_sync_debug_mode("error")`; a repeat of the call
-  finds its cache filled and shows nothing.
+- A scale that an entry binds as a tensor exists before the block's first call. Built from the Python value inside a
+  call it is a blocking upload: it is filled on the host and the copy waits for the stream. Filled on the device
+  inside a call (`torch.full`) it is a launch of PyTorch's that the row does not declare: the kernel check of a pass
+  fails on it. Make the elements where the session loads or resolves the plan, from the scales the family states
+  for the block's call sites (`Plan.make_scale_elements`, `weights.ScaleElements`); a call looks them up and raises,
+  by the block and the site, on a scale nobody stated. Detectors: the first call of a plan's blocks under
+  `torch.cuda.set_sync_debug_mode("error")`, and the kernel check of the FIRST pass of a plan. A pass traced behind
+  another pass of its size finds every cache filled and shows nothing.
 
 ## What recording the verify step taught
 

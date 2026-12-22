@@ -1054,7 +1054,11 @@ class Session:
         again.  The full chunk's is kept by ``resolve`` -- of a session with a drafter, once the route holds -- in
         front of its first use, which the session's table or, without one, its load makes (``_first_used``): a lookup
         of it does not wait for that first use and makes none -- on a session that was not planned yet it hands
-        back the plan ``resolve`` has just kept, and builds no second one."""
+        back the plan ``resolve`` has just kept, and builds no second one.
+
+        A plan that is resolved behind the load is handed the static scales of its calls where it is resolved, here
+        (``_make_scale_elements``): a pass makes this lookup in front of its first block call, and a traced pass in front
+        of its window.  A plan resolved in front of the load is handed them by the load."""
         if tokens not in self.pass_plans:
             self.resolve()  # the full chunk's, where the session was not planned yet
         plan = self.pass_plans.get(tokens)
@@ -1072,6 +1076,8 @@ class Session:
             if self.drafter is not None:  # a block with a row for a range of row counts can have one at a part's rows: asked in front of its first use
                 self._on_chains(plan, f"a prompt pass of {tokens:,} tokens per sequence")
             plan.first_use()
+            if self.weights is not None:  # resolved behind the load: its scale elements here, in front of its first call
+                self._make_scale_elements(plan)
             self.pass_plans[tokens] = plan
         return plan
 
@@ -1283,6 +1289,25 @@ class Session:
             options=options,
             source=model.table_source,
         )
+
+    def _make_scale_elements(self, plan: blocks.Plan) -> None:
+        """The elements of the static scales the blocks of ``plan`` bind as tensors, made from the weights of this
+        session's load (``blocks.Plan.make_scale_elements``): for a plan of the session's model, with the scales the
+        family states for the calls of a block (``static_scales``).  Called where no block is being called, no pass is
+        traced and no launch sequence is recorded: by the load, for every plan the session has by then and in front of
+        the first launch of any of them, and by ``pass_plan`` for a plan it resolves behind the load.  A plan with
+        such a block of a family that states no scales is a wrong table."""
+
+        def scales(block: str, site: str) -> tuple:
+            stated = getattr(self.model, "static_scales", None)
+            if stated is None:
+                raise ValueError(
+                    f"the provider table is wrong: the row of {blocks.scoped(block, site)} binds static scales as elements on the device, and "
+                    f"{self.model.name} states no static scales for its calls (static_scales)"
+                )
+            return stated(self.weights, block, site)
+
+        plan.make_scale_elements(scales)
 
     def _kinds(self) -> list:
         """``(plan, tokens per sequence)`` of every kind of step this session runs, in the order it runs them: the decode
@@ -1755,6 +1780,8 @@ class Session:
             forms = {**self._kept(), **({"layouts": layouts} if layouts else {})}  # ... and the layouts asked above
             self.weights = self.model.load(self.checkpoint, self.device, self.stages, self.merge_rule, **forms)
         self._check_forms()
+        for each, _ in self._kinds():  # the scale elements of every plan of the model: in front of the first launch, the warm-up and a recording
+            self._make_scale_elements(each)
         if self.drafter is not None:  # with the table the model loaded: the drafter holds no second copy of it
             checkpoint = self._weights_owner().checkpoint  # the one the weights were loaded from: a session that shares holds none
             if getattr(checkpoint, "synthetic_weights", False):  # a seeded model: the drafter's tensors are drawn by name from the seed of ITS checkpoint

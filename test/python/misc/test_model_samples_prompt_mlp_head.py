@@ -310,6 +310,7 @@ def test_a_short_part_behind_a_steps_override_of_the_gate_up_runs_on_the_row_of_
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     block, entry, chain = "mlp.gate_up", KERNEL["mlp.gate_up"], CHAIN["mlp.gate_up"]
@@ -432,6 +433,7 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     gate_up, down, quantise, head = BLOCKS

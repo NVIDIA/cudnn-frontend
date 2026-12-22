@@ -13,7 +13,11 @@
 transposed view ``[K, N]`` -- the tensor the decode step's adapter multiplies on, read in place: the load keeps no second
 layout of it and the call copies nothing --, ``sa`` and ``sb`` the two static scales as one fp32 element each on the
 device (the operand's and the weight's: the graph multiplies them in fp32), and ``y`` ``[rows, N]`` bf16 in row order, a
-buffer of the call's own.  The graph asks for the numerical note ``BATCH_INVARIANT`` and is planned by ``build()``: the
+buffer of the call's own.  The two elements exist before the block's first call (``scale_elements``): the session
+makes them from the scales of the block's call sites where it loads or resolves the plan, and a call looks them up --
+it launches the engine's kernels and nothing else, and waits for nothing.
+
+The graph asks for the numerical note ``BATCH_INVARIANT`` and is planned by ``build()``: the
 engine that serves it is the package's own choice under that note, and the adapter reads its name back
 (``selected_engine``) and holds it to :data:`ENGINE`.  It names no engine id, passes no knob, sets nothing of the
 process and imports no engine, planner or kernel module.  Nothing of the multiply names a weight row: a weight the load
@@ -87,9 +91,9 @@ class MatmulFp8GraphBlock(BlockBase):
     kernels = (Kernel(ENGINE, "cuDNN FE", "engine"),)
     #: the device types on which the plan makes the first use (a host test names its own to run it on a stand-in)
     first_use_devices = ("cuda",)
+    scale_elements = True  # the two static scales of a call are bound as fp32 elements: made before the first call, never in one
     _rows = None  # of the plan this block serves: sequences x tokens per sequence
     _served = None  # the graph of the last call
-    _scalars = None  # (value, device) -> the one fp32 element of that scale on the device: built once per value
 
     def _cudnn(self):
         import cudnn  # before torch in a sample's own imports; here torch is already loaded by the sample
@@ -229,20 +233,6 @@ class MatmulFp8GraphBlock(BlockBase):
                     f"BATCH_INVARIANT serves that graph: {error}"
                 ) from None
 
-    def _scalar(self, value: float, device):
-        """One fp32 element on the device that holds ``value``, kept per value.  A call that meets a scale for the first
-        time makes its element with a fill on the device (``torch.full``), a launch on the current stream like the
-        call's own: a tensor built from a Python value is filled on the host and copied over, and that copy waits for
-        the stream."""
-        import torch
-
-        if self._scalars is None:
-            self._scalars = {}
-        key = (float(value), _named(device))
-        if key not in self._scalars:
-            self._scalars[key] = torch.full((1,), float(value), dtype=torch.float32, device=device)
-        return self._scalars[key]
-
     def _execute(self, built: Built, activation, weight, activation_scale, weight_scale, out) -> None:
         with self._on(out.device):
             built.graph.execute(
@@ -268,7 +258,7 @@ class MatmulFp8GraphBlock(BlockBase):
                 weight = torch.zeros((n, k), dtype=torch.uint8, device=device).view(e4m3)
                 activation = torch.zeros((rows, k), dtype=torch.uint8, device=device).view(e4m3)
                 out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
-                one = self._scalar(1.0, device)
+                one = torch.ones(1, dtype=torch.float32, device=device)  # of this launch alone: no element of a call's scale
                 self._execute(built, activation, weight.t(), one, one, out)  # the first launch of the planned graph, before the first pass
             except self._declines() as error:  # after the plan nothing skips: the sentence says whose the decline is
                 whose = "this installation" if self._unmet() else "the operands this adapter built"
@@ -310,11 +300,13 @@ class MatmulFp8GraphBlock(BlockBase):
                 f"{self.entry} is one graph per row count, built with the plan of its pass; this block is of the plan of {planned} and is called "
                 f"with {rows:,} rows: a pass of another size has a plan, and a graph, of its own (Session.pass_plan)"
             )
+        # the elements of the two scales were made before the pass; one that is missing is an error of the hand-over, by name
+        scales = self.scale_element(qx.scale, device, site), self.scale_element(stored.scale, device, site)
         self._served = built
         e4m3 = torch.float8_e4m3fn
         out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)  # this call's own
         try:
-            self._execute(built, qx.codes.view(e4m3), stored.codes.view(e4m3).t(), self._scalar(qx.scale, device), self._scalar(stored.scale, device), out)
+            self._execute(built, qx.codes.view(e4m3), stored.codes.view(e4m3).t(), *scales, out)
         except self._declines() as error:
             raise RuntimeError(f"{self.entry} declined the operands of this pass: {error}") from error
         return stored.written(out) if isinstance(stored, BandOrderWeight) else out  # the rows say whose order their columns stand in

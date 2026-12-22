@@ -35,6 +35,9 @@ can hold says so (``captures``): a plan every block of which says it can have it
 adapter whose entry issues launches inside a recording that a step launched from Python does not have -- the
 initialisation of scratch the entry keeps per recording -- states them (``recording_only(rows)``,
 :class:`model_samples.census.RecordingOnly`): the recorded step is held to exactly those, by name, count and place.
+An adapter whose entry binds a static scale as a tensor -- one fp32 element on the device -- says so
+(``scale_elements``): the session then makes the elements of the scales of its calls before its first call
+(``make_scale_elements``), and a call looks its own up (``scale_element``) and makes none.
 """
 
 from __future__ import annotations
@@ -244,10 +247,37 @@ class BlockBase:
     #: launch (``weights.tile_scales``); a kernel on the stored formats hands them in the layout, and nothing is added
     operand_block = None
     layout_kernels: Tuple[Kernel, ...] = ()
+    #: for a block whose entry binds a static scale as a tensor operand -- one fp32 element on the device: True.  The
+    #: elements of the scales of its calls are then made BEFORE its first call, where the plan and the weights are held
+    #: and no block is being called (``blocks.Plan.make_scale_elements``: a session at its load, and for a plan it
+    #: resolves behind the load where it resolves it).  A call looks its elements up (``scale_element``): it neither
+    #: copies a scale over from the host, which waits for the stream, nor fills one on the device, which is a launch
+    #: its row does not declare
+    scale_elements = False
+    _elements = None  # ``weights.ScaleElements`` of this block, from its first hand-over on
 
     def __init__(self, row, model, facts, options):
         self.row, self.model, self.facts, self.options = row, model, facts, options
         self.entry = self.entry or ENTRY_NAMES[row.key]
+
+    def make_scale_elements(self, block: str, calls) -> None:
+        """Before the first call: the elements of the static scales this block's calls bind (``weights.ScaleElements``), on
+        the device of its plan.  ``block``: the name the block has in its plan; ``calls``: for every call of it, the
+        static scales of that call -- Python numbers, ``None`` where an operand has a scale per row and no static one.
+        This default makes one element per scale; a second hand-over of a scale makes nothing."""
+        from ..weights import ScaleElements
+
+        if self._elements is None:
+            self._elements = ScaleElements(self.options.get("device", "cuda"), block)
+        self._elements.make(scale for scales in calls for scale in scales if scale is not None)
+
+    def scale_element(self, scale: float, device, site: str = ""):
+        """In a call at ``site`` on operands of ``device``: the element of the static scale ``scale``, made before the call.
+        ``ValueError``, by the block and the call site, for a scale no hand-over stated: the call makes none."""
+        from ..weights import ScaleElements
+
+        held = self._elements if self._elements is not None else ScaleElements(device)
+        return held.of(scale, device, site, self.entry)
 
     def kernels_in(self, plan) -> tuple:
         """The census entries of a call of this block in ``plan``: ``kernels``, and behind a reference chain that hands a

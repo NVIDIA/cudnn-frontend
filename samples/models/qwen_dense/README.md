@@ -2733,7 +2733,9 @@ graph on another engine is a SKIP that names both.
 
 - **The weight** is the stored 8-bit tensor the decode step's rows multiply on, handed over as its transposed view:
   the graph declares `[K, N]` with the strides of the stored `[N, K]` rows. The load keeps no second layout of the
-  weight and a call copies nothing; the two scales are one fp32 element each on the device, made once. Nothing of
+  weight and a call copies nothing; the two scales are one fp32 element each on the device, made before the block's
+  first call from the scales of its call site -- at the load, or where a pass of another size has its plan
+  resolved. A call launches the kernels of the graph's engine and nothing else, and waits for nothing. Nothing of
   the multiply names a weight row (`any_row_order`): the gated attention block of the same run asks the load for
   the in-projection of ITS call site in its own band order, which is one row order of that weight and not two, and
   rows the graph wrote on a weight kept in such an order would carry it to their reader.

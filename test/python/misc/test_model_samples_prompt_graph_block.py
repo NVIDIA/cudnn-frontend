@@ -23,11 +23,15 @@ judge in the band of the rows:
   and held; the stored weight handed over as a view, no copy; and every decline: another engine, a graph nothing
   plans, a call at another row count than its plan's, a block no plan checked, a weight in another form; a graph
   kept under the name the tensors of its device state, also where its plan was handed ``cuda`` with no ordinal; the
-  elements of the scales of a first call made with no tensor built from host values;
+  elements of the two scales made before the first call, from the scales the family states for the block's calls,
+  and a call that makes no tensor and declines a scale nobody stated, by the block and the call site;
 * the checks of a pass whose projections run the adapter: one line per row in the band of the rows, a planted fault
   in each multiply failing its own line alone;
 * the kernel check of a traced pass on written-out records: a call of the graph is held to the kernels of ITS
   engine -- a kernel of another operation's engine in it fails, and so does the graph's kernel anywhere else;
+* the kernel check of the FIRST pass of a plan, on a seeded model whose scales are not 1.0, with a stand-in for the
+  profiler that writes what each call of the graph did: a kernel of the engine and nothing else, for the plan of the
+  load and for one resolved behind it;
 * the lines the table renders of the rows for a README (``configs.readme_table``): the graph's from the first row
   count of each row, and the line of the row in front of it below.
 
@@ -68,6 +72,10 @@ KERNEL = (
 OTHER_ENGINE = "cudnn_kernel_cutlass_frost_gdn_prefill_bf16_h16x48_d128"  # a kernel of another operation's engine
 AROUND = "cudnn_kernel_cutlass_frost_state_snapshot"  # a kernel of cuDNN Frontend that no entry names
 CHAIN_KERNEL = "void at::native::(anonymous namespace)::elementwise_kernel<at::native::mul>(int)"
+FILL_KERNEL = (  # what ``torch.full`` launches on a device, as a profile names it
+    "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul> >"
+    "(int, at::native::FillFunctor<float>, std::array<char*, 1ul>)"
+)
 GATHER = "void at::native::(anonymous namespace)::indexSelectLargeIndex<float, int>(int)"
 #: the blocks of the MLP and of the head and the block of an attention layer, which have kernel rows of a pass of their own
 #: (``test_model_samples_prompt_mlp_head.py``, ``test_model_samples_prompt_block.py``): where a test of this module states the whole
@@ -602,8 +610,8 @@ def test_the_adapter_declares_the_graph_and_hands_over_the_stored_weight_as_a_vi
     numerical note ``BATCH_INVARIANT`` alone.  A plan builds the graph of its rows before any call (``first_use``) and
     once per row count and weight shape for the process; ``compile`` launches it once on zero operands.  A call hands
     over the operand's codes and the stored weight's codes in place -- the weight as its transposed view, no byte
-    copied --, the two scales as fp32 elements made once, an output of its own, and returns what the graph wrote: the
-    reference multiply's bytes on these operands.  A weight the load kept in another block's row order is multiplied
+    copied --, the two scales as the fp32 elements made before the call, an output of its own, and returns what the
+    graph wrote: the reference multiply's bytes on these operands.  A weight the load kept in another block's row order is multiplied
     on as it is kept, and the rows written on it carry that order (``weights.BandOrderRows``).  Nothing of the
     process's environment is set."""
     from model_samples.providers import fe_graph, torch_ref
@@ -650,8 +658,9 @@ def test_the_adapter_declares_the_graph_and_hands_over_the_stored_weight_as_a_vi
     assert (tuple(activation.shape), tuple(weight.shape), float(one), float(other)) == ((64, 6144), (6144, 5120), 1.0, 1.0)
     assert not activation.view(torch.uint8).any() and not weight.view(torch.uint8).any() and not zeros.any() and workspace is built.workspace
 
-    # a call: the stored codes in place
+    # a call: the stored codes in place, the elements of its two scales made before it
     qx, weight = _operands(64, PUBLISHED[OUT])
+    made.make_scale_elements(OUT, [(qx.scale, weight.stored.scale)])
     out = made(qx, weight, site=OUT_SITE)
     activation, handed, sa, sb, written, workspace = package.handed.pop()
     e4m3 = torch.float8_e4m3fn
@@ -664,7 +673,7 @@ def test_the_adapter_declares_the_graph_and_hands_over_the_stored_weight_as_a_vi
     twin = torch_ref.linear(qx, weight, torch.float64)
     assert torch.equal(out, twin), "the stand-in computes the reference multiply on what it is handed: the weight is the right way round"
     assert made.serving() == ("cudnn.pygraph matmul, 64 rows", (("OUT_FEATURES", 5120), ("IN_FEATURES", 6144)))
-    # the scales are made once, the output is each call's own
+    # the elements of the scales are the ones made before the first call, the output is each call's own
     second = made(qx, weight, site=OUT_SITE)
     _, _, sa_again, sb_again, _, _ = package.handed.pop()
     assert sa_again is sa and sb_again is sb and second is not out and torch.equal(second, out)
@@ -735,6 +744,7 @@ def test_the_adapter_declines_by_name_and_never_builds_in_a_call():
     wider.first_use(1, 65)
     qx, weight = _operands(64, PUBLISHED[OUT])
     one_more, _ = _operands(65, PUBLISHED[OUT])
+    made.make_scale_elements(OUT, [(qx.scale, weight.stored.scale)])
     assert len(package.graphs) == 2 and tuple(made(qx, weight, site=OUT_SITE).shape) == (64, 5120)
     said = "is one graph per row count, built with the plan of its pass; this block is of the plan of a pass of 64 rows and is called with 65 rows: "
     with pytest.raises(ValueError, match=f"^{ENTRY} {said}a pass of another size has a plan, and a graph, of its own"):
@@ -799,35 +809,51 @@ def test_a_plan_on_cuda_without_an_ordinal_finds_the_graph_kept_under_the_name_a
 
 
 @pytest.mark.cpu_only_test
-def test_the_first_call_with_new_scales_builds_no_tensor_from_host_values(monkeypatch):
-    """The first launch of a graph (``compile``) has both scales at 1.0; the first pass brings the scales of its operands.
-    A call neither reads the device nor waits for it, so the element of a scale it meets for the first time is filled
-    on the device: a tensor built from a Python value is filled on the host and copied over, and that copy waits
-    for the stream.  A host has no stream to wait for; here every constructor of a tensor from host values is
-    refused while the call runs.  The call makes one fp32 element per scale, holding the scale as fp32, and keeps
-    both: the next call makes none.  The GPU cell of ``test/python/linear_attention/frost`` runs the same call under
-    PyTorch's guard against synchronising operations."""
+def test_a_call_looks_up_the_elements_of_its_scales_and_makes_no_tensor(monkeypatch):
+    """The two scales of a call are bound as fp32 elements that exist before the call: whoever holds the plan and the
+    weights hands the block the scales of its calls (``make_scale_elements``), and a call looks its two up.  A call
+    builds no tensor from a value: every constructor that fills one -- from host values, which is a copy that waits
+    for the stream, or on the device, which is a launch of PyTorch's the row does not declare -- is refused here while
+    the call runs.  The elements hold the scales as fp32 and are the same objects at every call.  A scale nobody stated
+    is declined by the block and the call site, with nothing handed to the graph -- also the 1.0 of the first launch
+    (``compile``), whose elements are that launch's own -- and so is every scale of a block no hand-over reached."""
     package = _package()
     made = _block(package, OUT, rows=64)
     made.first_use(1, 64)
     made.compile(1, 64)
     package.handed.clear()
     qx, weight = _operands(64, PUBLISHED[OUT], scales=(0.1, 0.01171875))  # neither is 1.0; the first is no fp32 value
+    assert made.scale_elements, "the adapter says that its entry binds its scales as elements"
+    made.make_scale_elements(OUT, [(qx.scale, weight.stored.scale), (qx.scale, None)])  # a call's pair; no static scale where one is per row
 
     def refused(*args, **kwargs):
-        raise AssertionError("a call built a tensor from host values")
+        raise AssertionError("a call built a tensor from a value")
 
     with monkeypatch.context() as inside:
-        for constructor in ("tensor", "as_tensor", "from_numpy"):
+        for constructor in ("tensor", "as_tensor", "from_numpy", "full", "ones", "zeros"):
             inside.setattr(torch, constructor, refused)
         made(qx, weight, site=OUT_SITE)
         _, _, sa, sb, _, _ = package.handed.pop()
         made(qx, weight, site=OUT_SITE)
         _, _, sa_again, sb_again, _, _ = package.handed.pop()
+        # a scale no hand-over stated: declined by name, nothing made for it and nothing handed to the graph
+        for unstated in (1.0, 0.25):  # the scale of the first launch, and any other
+            other, _ = _operands(64, PUBLISHED[OUT], scales=(unstated, weight.stored.scale))
+            said = rf"^{ENTRY}, {OUT} at {OUT_SITE}: no element on cpu for the static scale {unstated!r}\. The elements of a block's static scales are made "
+            with pytest.raises(ValueError, match=said + r"before its first call, .* this block holds 2 on cpu\. A call makes none: "):
+                made(other, weight, site=OUT_SITE)
+        unreached = _block(package, OUT, rows=64)
+        with pytest.raises(ValueError, match=rf"^{ENTRY}, a block no plan handed its scales at {OUT_SITE}: no element on cpu for the static scale 0\.1\. "):
+            unreached(qx, weight, site=OUT_SITE)
+    assert not package.handed and unreached.serving() == ("", ()), "a declined call reached no graph"
     assert (sa.dtype, sb.dtype, tuple(sa.shape), tuple(sb.shape)) == (torch.float32, torch.float32, (1,), (1,))
     assert torch.equal(sa, torch.tensor([qx.scale], dtype=torch.float32)) and torch.equal(sb, torch.tensor([weight.stored.scale], dtype=torch.float32))
     assert float(sa) != qx.scale and float(sb) == weight.stored.scale, "the scale as fp32: rounded once, where it is no fp32 value"
-    assert sa_again is sa and sb_again is sb, "made once, kept for the next call"
+    assert sa_again is sa and sb_again is sb, "made before the first call, looked up by every call"
+    # a second hand-over of the same scales makes nothing: the elements a call binds are the first ones
+    made.make_scale_elements(OUT, [(qx.scale, weight.stored.scale)])
+    made(qx, weight, site=OUT_SITE)
+    assert package.handed.pop()[2] is sa
 
 
 # ---------------------------------------------------------------------- the checks of a pass
@@ -1052,6 +1078,7 @@ def test_what_served_the_two_projections_in_the_passes_of_a_prompt_is_read_from_
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     for block in BEHIND:  # the MLP, the attention layer and the head on their chains: their rows are not this module's, and its lists are whole
@@ -1118,6 +1145,111 @@ def test_what_served_the_two_projections_in_the_passes_of_a_prompt_is_read_from_
     ):
         assert fed(native, tokens) == (parts, nominal) and rows(native, tokens % 8192) == of_part, tokens
     assert fed(native, 26)[1] == loop.served_by(native.pass_plans[26]), "read from the plan the pass runs on"
+
+
+def _first_pass_traced(monkeypatch, passes, tokens):
+    """``tie_out.pass_kernel_check`` of a pass of ``tokens`` tokens per sequence of ``passes``, with a stand-in for the
+    profiler that runs the pass and writes its records from what every call DID: a chain's launches, the lookup's
+    gather, one kernel of the engine for a call of the graph -- and, for a call of the graph, one fill kernel of
+    PyTorch's for every tensor the call filled on the device.  -> ``(status, lines, calls)``, ``calls`` the calls of
+    the graph in the order of the pass as ``(block, layer, tensors filled on the device, tensors built from host
+    values)``."""
+    from model_samples import census, tie_out
+
+    calls, read = [], tie_out._CallMarks.__call__
+
+    def counted(constructor, seen):
+        make = getattr(torch, constructor)
+
+        def counting(*args, **named):
+            seen.append(constructor)
+            return make(*args, **named)
+
+        return counting
+
+    def observed(self, name, layer, block, operands):
+        filled, built = [], []
+        with monkeypatch.context() as inside:
+            if name in (IN, OUT):  # a call of the graph: what it constructs is counted, and constructed as before
+                for constructor in ("full", "ones", "zeros"):
+                    inside.setattr(torch, constructor, counted(constructor, filled))
+                for constructor in ("tensor", "as_tensor", "from_numpy"):
+                    inside.setattr(torch, constructor, counted(constructor, built))
+            out = read(self, name, layer, block, operands)
+        calls.append((name, layer, len(filled), len(built)))
+        return out
+
+    def with_its_fills(index, site, call, launch):
+        return [*call, *(launch(FILL_KERNEL) for _ in range(calls[index][2]))]
+
+    def profiler(step, count, device=None, records=None, **more):
+        assert count == 1 and not calls
+        step(0)
+        sites = census.expected(passes.pass_plans[tokens], passes.pass_model)
+        assert [(name, layer) for name, layer, _, _ in calls] == [(site.block, site.layer) for site in sites], "a host read behind every call of the wiring"
+        records.extend(_records(census, sites, change=with_its_fills))
+        return None, "a stand-in ran the pass"
+
+    monkeypatch.setattr(tie_out._CallMarks, "__call__", observed)
+    monkeypatch.setattr(tie_out, "trace_steps", profiler)
+    prompt = torch.stack(_prompts(passes.sequences, tokens, seed=9)).to(torch.int32)
+    status, _, lines = tie_out.pass_kernel_check(passes, prompt, [(0, tokens)])
+    return status, lines, [call for call in calls if call[0] in (IN, OUT)]
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("tokens", [64, 40], ids=["the plan of the load", "a plan resolved behind the load"])
+def test_the_first_pass_of_a_plan_launches_nothing_but_the_engines_kernel_in_a_call_of_the_graph(monkeypatch, tokens):
+    """The kernel check of the FIRST pass of a plan, on a seeded model whose scales are not 1.0: a session is loaded and
+    one pass is traced before any other pass has called the blocks of its plan -- the full chunk's plan, which the
+    load resolved, and the plan of another size, which the check's own lookup resolves in front of its window.  Every
+    call of the graph then meets the two scales of ITS layer for the first time.  The line ``kernels, a pass`` holds:
+    each call of the graph launched a kernel of its engine and nothing else, so no call filled an element on the
+    device, and none built one from host values either.  The elements the graph is handed are the scales the load
+    fixed for the two operands of each call, none of them 1.0 -- and those are what the family states for the calls
+    of the block (``static_scales``), from which the session made the elements before the pass."""
+    from model_samples import census
+    from model_samples.providers import fe_graph
+
+    package = _package()
+    with _the_graph_rows_run_on(package):
+        decode, passes = _pair(2, 80, pass_rows=128)  # a full chunk of 64 tokens per sequence: 128 rows
+        assert passes.pass_chunk == 64 and list(passes.pass_plans) == [64], "loaded with the full chunk's plan; no pass has run"
+        model, weights = passes.model, passes.weights
+        recurrent = [layer for layer in weights.layers if layer.kind == "linear_attention"]
+        scales = {  # what the calls of each block bind, a pair a layer: read from the load, operand by operand
+            IN: tuple((layer.in_quant.scale, layer.in_proj.stored.scale) for layer in recurrent),
+            OUT: tuple((layer.gdn.out_scale_value, layer.out_proj.stored.scale) for layer in recurrent),
+        }
+        every = [scale for calls in scales.values() for pair in calls for scale in pair]
+        assert len(recurrent) == 2 and all(isinstance(scale, float) and 0.0 < scale < 1.0 for scale in every), "a seeded model's scales: none of them 1.0"
+        assert len({pair[1] for calls in scales.values() for pair in calls}) == 4, "... and every weight has its own"
+        package.handed.clear()
+        status, lines, calls = _first_pass_traced(monkeypatch, passes, tokens)
+        plan = passes.pass_plans[tokens]
+        assert (plan.rows[IN].key, plan.rows[OUT].key) == (KEY, KEY) and (tokens == 64 or plan[IN] is not passes.pass_plans[64][IN])
+        assert not [line for line in lines if "which the row of its block does not declare" in line], lines
+        assert (
+            status == census.PASS and lines[0].startswith("  kernels, a pass   of a prompt pass: ") and lines[0].endswith(f" (2 x {tokens} tokens)    PASS")
+        ), lines
+        assert "; 4 of 4 calls of an operation with an engine of its own launched its kernels" in lines[0], lines[0]
+        assert calls == [(IN, 0, 0, 0), (OUT, 0, 0, 0), (IN, 2, 0, 0), (OUT, 2, 0, 0)], "a call of the graph neither fills a tensor nor builds one"
+        # what the graph was handed: the elements of the two scales of each call's own layer, as fp32
+        handed = [(tuple(weight.shape), float(sa), float(sb)) for _, weight, sa, sb, _, _ in package.handed]
+        as_fp32 = {block: torch.tensor(scales[block], dtype=torch.float32).tolist() for block in (IN, OUT)}
+        wanted = [(tuple(reversed(TINY[block])), *as_fp32[block][layer]) for layer in (0, 1) for block in (IN, OUT)]
+        assert handed == wanted, "each call binds the elements of its own layer's scales"
+        assert sorted(fe_graph._GRAPHS) == sorted(("cpu", 2 * size, *TINY[block]) for size in {64, tokens} for block in (IN, OUT))
+        # the family states exactly these for the calls of a block at its site -- what the session made the elements from
+        stated = {IN: model.static_scales(weights, IN, IN_SITE), OUT: model.static_scales(weights, OUT, OUT_SITE)}
+        assert stated == scales, "a tuple a call: (the operand's scale, the weight's)"
+        other = {IN: "full_attention.qkv", OUT: "full_attention.out"}  # without a site: the calls of a block at every call site
+        assert all(sorted(model.static_scales(weights, b)) == sorted(stated[b] + model.static_scales(weights, b, other[b])) for b in stated)
+        assert all(len(model.static_scales(weights, b)) == len(weights.layers) for b in stated) and model.static_scales(weights, IN, "no such site") == ()
+        with pytest.raises(
+            ValueError, match=r"no static scales are stated for the calls of mlp\.gate_up; they are for projection\.fp8\.in, projection\.fp8\.out$"
+        ):
+            model.static_scales(weights, "mlp.gate_up")
 
 
 # ---------------------------------------------------------------------- the lines of the rows as the table renders them

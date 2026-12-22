@@ -27,8 +27,13 @@ projection a pass):
 * **the device by another name** -- a session of the helper layer on ``cuda``, no ordinal named, nothing loaded: the
   graphs of its plan are kept under the name its tensors state, and the first call of each finds its graph.
 * **no wait in a call** -- nothing loaded: the first call of each graph behind its first launch, with two scales that
-  launch did not have, under PyTorch's guard against synchronising operations (``set_sync_debug_mode("error")``);
-  behind the guard its rows are held to the reference multiply in the band of the row.
+  launch did not have and whose elements were made in front of the call, under PyTorch's guard against synchronising
+  operations (``set_sync_debug_mode("error")``); behind the guard its rows are held to the reference multiply in the
+  band of the row.
+* **the first pass of a plan** -- a seeded load whose scales are not 1.0, and three passes that are each the first
+  of their plan: every call of the graph of one under that guard; one traced before any other pass has called the
+  blocks of its plan, for a plan the load resolved and for one that is resolved behind the load -- each call of
+  the graph launched the kernels of its engine and nothing else (``kernels, a pass``).
 
 The cells run where the row serves: the run reads that from the sample's own table.  Elsewhere they skip by the run's
 own line: uncovered there, not passing.  What a passing cell shows goes to the routing record
@@ -115,6 +120,7 @@ for block in (IN, OUT):
     built = fe_graph._GRAPHS.get((str(device), ROWS, n, k))
     passed = hold(f"{{block}}, the graph of the plan", built is not None and built.engine == fe_graph.ENGINE, f"{{ROWS}} rows x weight {{n}} x {{k}} planned on {{getattr(built, 'engine', None)}} before the load") and passed
     qx, weight = operands(block, ROWS)
+    made.make_scale_elements(block, [(qx.scale, weight.stored.scale)])  # nothing is loaded: the elements of this call's scales, in front of it
     out = made(qx, weight, site)
     torch.cuda.synchronize()
     fine = tuple(out.shape) == (ROWS, n) and out.dtype == torch.bfloat16 and bool(torch.isfinite(out.float()).all())
@@ -244,6 +250,7 @@ for block in (IN, OUT):
     stated = str(qx.codes.device)
     kept = sorted(key[0] for key in fe_graph._GRAPHS if key[1:] == (ROWS, n, k))
     passed = hold(f"{{block}}, the graph of the plan", kept == [stated], f"kept for {{kept}}; an operand on the session's device states {{stated}}") and passed
+    made.make_scale_elements(block, [(qx.scale, weight.stored.scale)])  # on the session's device, as its load makes them
     try:
         out = made(qx, weight, site)  # the first call of this graph in the process
     except ValueError as error:
@@ -274,10 +281,11 @@ for block in (IN, OUT):
     made, site, (n, k) = plan[block], SITES[block], shapes[block]
     qx, weight = operands(block, ROWS)  # one scale each, neither of them 1.0
     made.compile(1, ROWS)  # the first launch, as a load makes it: zero operands, both scales 1.0
+    made.make_scale_elements(block, [(qx.scale, weight.stored.scale)])  # ... and the elements of the call's scales, as a load makes them
     torch.cuda.synchronize()
     torch.cuda.set_sync_debug_mode("error")  # from here an operation of PyTorch that waits for the device raises
     try:
-        out, text = made(qx, weight, site), ""  # the first call behind that launch: it meets both scales for the first time
+        out, text = made(qx, weight, site), ""  # the first call behind that launch: it binds two scales the launch did not have
     except RuntimeError as error:
         out, text = None, f"RuntimeError: {{str(error)[:260]}}"
     finally:
@@ -295,6 +303,97 @@ for block in (IN, OUT):
     text = f"{{tuple(out.shape)}}, every element finite and within one bf16 unit of the reference multiply (largest: {{float(units.amax()):.3f}})"
     passed = hold(f"{{block}}, against the reference", fine, text) and passed
 say("[proj] PASS" if passed else "[proj] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+
+FIRST_PASS_PROGRAM = rows.HEAD + SHARED + """
+GUARDED, LOADED, LATER = {sizes!r}  # the tokens per sequence of three passes, each the first of its plan
+generator = torch.Generator().manual_seed(0)
+session, common = sessions(max(GUARDED, LOADED, LATER))
+try:
+    say(session.plan_table())
+    served_or_skip(session, [GUARDED, LOADED])  # resolved here, in front of the load; the plan of LATER is resolved behind it
+except NotImplementedError as error:
+    say(f"[proj] SKIP {{error}}")
+    raise SystemExit(0)
+say(f"[proj] {{model_samples.check_environment().header()}}")
+session.load()
+recurrent = [layer for layer, kind in enumerate(model.geometry.layer_kinds) if kind == "linear_attention"]
+# what the calls of the graph bind, read from the load operand by operand: the operand's static scale and the stored weight's
+loaded = [session.weights.layers[layer] for layer in recurrent]
+bound = [(w.in_quant.scale, w.in_proj.stored.scale, w.gdn.out_scale_value, w.out_proj.stored.scale) for w in loaded]
+stated = [scale for layer in bound for scale in layer]
+values = sorted({{scale for scale in stated if isinstance(scale, float)}})
+held = len(stated) == 4 * len(recurrent) and len(values) > 2 and all(isinstance(scale, float) and scale != 1.0 for scale in stated)
+text = f"{{len(stated)}} static scales of the calls of {{len(recurrent)}} layers, {{len(values)}} values from {{values[0]:.3g}} to {{values[-1]:.3g}}: none of them 1.0"
+passed = hold("the scales of the two projections", held, text)
+prompts = {{
+    tokens: [torch.randint(0, model.geometry.vocab, (tokens,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
+    for tokens in (GUARDED, LOADED, LATER)
+}}
+
+# the first pass of the session: every call of the graph under the guard, each with the two scales of its layer
+calls = []
+
+
+def under_the_guard(name, layer, block, operands):
+    if name not in (IN, OUT):
+        return block(*operands)
+    torch.cuda.set_sync_debug_mode("error")  # from here an operation of PyTorch that waits for the device raises
+    try:
+        out = block(*operands)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    calls.append((name, layer))
+    return out
+
+
+session.pass_tap = under_the_guard
+try:
+    session.prefill(prompts[GUARDED])
+    text = ""
+except RuntimeError as error:
+    text = f"RuntimeError: {{str(error)[:260]}}"
+finally:
+    session.pass_tap = None
+    torch.cuda.set_sync_debug_mode("default")
+torch.cuda.synchronize()
+held = not text and calls == [(block, layer) for layer in recurrent for block in (IN, OUT)]
+text = text or f"{{len(calls)}} calls of the graph in a pass of {{SEQUENCES}} x {{GUARDED}} tokens: nothing waited for the device"
+passed = hold("the first pass, every call of the graph under the guard", held, text) and passed
+session.reset(fresh=True)
+
+
+def traced_first(name, tokens, resolved):
+    # one pass traced before any other pass has called the blocks of its plan -> (whether the line holds, why nothing was observed)
+    there = tokens in session.pass_plans
+    ids = torch.stack(prompts[tokens]).to(session.device)
+    status, why, lines = tie_out.pass_kernel_check(session, ids, [(0, tokens)])
+    for line in lines:
+        say(line)
+    plan = session.pass_plans[tokens]
+    on_graph = (plan.rows[IN].key, plan.rows[OUT].key) == (KEY, KEY)
+    undeclared = sum("which the row of its block does not declare" in line for line in lines)
+    said = f"a pass of {{SEQUENCES}} x {{tokens}} tokens, its plan resolved {{'in front of' if there else 'behind'}} the load"
+    if status == census.NOT_OBSERVED:  # no verdict of this line: uncovered here
+        say(f"[proj] {{name}}: {{said}}: {{why}}    NOT OBSERVED")
+        return there == resolved and on_graph, why
+    held = there == resolved and on_graph and status == census.PASS and not undeclared
+    return hold(name, held, f"{{said}}: {{undeclared}} launches that a row does not declare"), ""
+
+
+unobserved = ""
+for name, tokens, resolved in (
+    ("the plan of the load, its first pass traced", LOADED, True),
+    ("a plan resolved behind the load, its first pass traced", LATER, False),
+):
+    held, why = traced_first(name, tokens, resolved)
+    passed, unobserved = passed and held, unobserved or why
+if passed and unobserved:
+    say(f"[proj] RAN {{STACK}} stack (kernels not observed: {{unobserved}})")
+else:
+    say("[proj] PASS" if passed else "[proj] FAIL")
 raise SystemExit(0 if passed else 1)
 """
 
@@ -416,10 +515,9 @@ def test_the_first_call_of_a_session_on_cuda_with_no_ordinal_finds_the_graph_of_
 def test_the_first_call_behind_the_first_launch_waits_for_nothing():
     """Stack ``fe-entries``, nothing loaded.  The first launch of a graph (``compile``) has zero operands and both scales
     at 1.0; the first call behind it brings two scales that launch did not have.  Under PyTorch's guard against
-    synchronising operations the call returns: the elements of its scales are filled on the device, nothing is copied
-    over from the host and nothing waits for the stream.  A repeat of the call would find both elements kept and show
-    nothing.  Behind the guard the rows of the call are held to the reference multiply on the same operands, every
-    element finite and within one bf16 unit."""
+    synchronising operations the call returns: the elements of its scales were made in front of it, so the call
+    copies nothing over from the host and waits for nothing.  Behind the guard the rows of the call are held to the
+    reference multiply on the same operands, every element finite and within one bf16 unit."""
     key = "model sample qwen_dense prompt pass, the first call of a graph under the guard against synchronising, stack fe-entries"
     wanted = [(IN, KEY, FIRST), (OUT, KEY, FIRST)]
     out = area._program(SYNC_GUARD_PROGRAM, "[proj]", key, "run of the first call of a graph under the guard", **_fields("fe-entries", 1, wanted, FIRST))
@@ -428,3 +526,40 @@ def test_the_first_call_behind_the_first_launch_waits_for_nothing():
     assert list(held) == names, list(held)
     assert all(line.endswith("    PASS") for line in held.values()), held
     frost_routing.measured(key, f"{len(held)} lines PASS: the first call of each graph with two new scales waits for nothing; its rows in the band")
+
+
+@pytest.mark.L0
+def test_the_first_pass_of_a_plan_waits_for_nothing_and_launches_nothing_but_the_kernels_of_the_engine():
+    """Stack ``fe-entries``, a seeded load, three passes of 64 rows or more, each the first of its plan: every call of the
+    graph then binds the two scales of ITS layer for the first time, and none of them is 1.0.  The first pass of the
+    session runs every call of the graph under PyTorch's guard against synchronising operations: nothing is copied
+    over from the host.  Two more are traced before any other pass has called the blocks of their plan -- a plan the
+    load resolved, and a plan that the check's own lookup resolves behind the load -- and the line ``kernels, a
+    pass`` holds for both: each call of the graph launched the kernels of its engine and nothing else, so nothing
+    was filled on the device inside a call either.  The elements of the scales exist before the first call of a plan.
+    Where the kernels of a traced pass cannot be observed the cell skips: uncovered there, not passing."""
+    key = "model sample qwen_dense prompt pass, the first pass of a plan on the graph: no wait and no launch but the engine's, stack fe-entries"
+    guarded, loaded, later = FIRST, 2 * FIRST, FIRST + FIRST // 2
+    wanted = [(block, KEY, tokens) for tokens in (guarded, loaded) for block in (IN, OUT)]
+    fields = _fields("fe-entries", 1, wanted, FIRST, sizes=(guarded, loaded, later))
+    out = area._program(FIRST_PASS_PROGRAM, "[proj]", key, "run of the first pass of three plans on the graph", **fields)
+    held = _held(out)
+    names = ["the scales of the two projections", "the first pass, every call of the graph under the guard"]
+    traced = ["the plan of the load, its first pass traced", "a plan resolved behind the load, its first pass traced"]
+    kernels = [line for line in out.splitlines() if line.startswith("  kernels, a pass   ")]
+    assert len(kernels) == 2 and "which the row of its block does not declare" not in out, kernels
+    observed = all(line.endswith("    PASS") for line in kernels)
+    assert list(held) == names + (traced if observed else []), list(held)
+    assert all(line.endswith("    PASS") for line in held.values()), held
+    assert f"{2 * rows.RECURRENT} calls of the graph in a pass of 1 x {guarded} tokens: nothing waited for the device" in held[names[1]]
+    if not observed:
+        assert all(line.endswith("    NOT OBSERVED") for line in kernels), kernels
+        frost_routing.measured(
+            key, f"no call of the graph waits for the device ({2 * rows.RECURRENT} calls of a first pass); the kernels of a pass were not observed"
+        )
+        pytest.skip("the kernels of the traced passes were not observed here: the line `kernels, a pass` is uncovered, not passing")
+    for line, name, tokens, where in zip(kernels, traced, (loaded, later), ("in front of", "behind")):
+        served = re.search(r"; (\d+) of (\d+) calls of an operation with an engine of its own launched its kernels \(1 x (\d+) tokens\)    PASS$", line)
+        assert served and int(served.group(1)) == int(served.group(2)) >= 2 * rows.RECURRENT and int(served.group(3)) == tokens, line
+        assert f"a pass of 1 x {tokens} tokens, its plan resolved {where} the load: 0 launches that a row does not declare" in held[name], held[name]
+    frost_routing.measured(key, f"{len(held)} lines PASS: no call of the graph waits for the device; `kernels, a pass` PASS on the first pass of two plans")

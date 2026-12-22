@@ -1034,12 +1034,14 @@ def _graph_row(site, stacks, first: int, widths) -> ProviderRow:
 #: the in-projection of a linear-attention layer in a pass of more rows than the decode entry's row holds: the graph, on
 #: the stored codes the decode entry reads.  Launch order: the graph's kernel carries no dependent-launch attribute; in
 #: front of it stands the norm of the layer -- a chain of PyTorch's own launches in a pass -- and behind it the conv of
-#: the recurrence's chain
+#: the recurrence's chain.  A call launches the kernels of the graph's engine and nothing else: the two scales it binds
+#: are elements the session made before the pass, from the scales of the call site (``QwenDense.static_scales``)
 _IN_PROJECTION_GRAPH_ROWS = [
     _graph_row(PROJECTION_SITES[0], CHECKED_STACKS, GRAPH_IN_FIRST, (("hidden", 5120), ("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128)))
 ]
 #: the out-projection of a linear-attention layer in a pass on the graph, from the first row count of each stack
-#: (``GRAPH_OUT_FIRST``); below it the stack's row of the step or the chain serves.  Launch order: as the row above
+#: (``GRAPH_OUT_FIRST``); below it the stack's row of the step or the chain serves.  Launch order and the elements of
+#: the two scales: as the row above
 _OUT_PROJECTION_GRAPH_ROWS = [
     _graph_row(
         OUT_PROJECTION_SITES[0],
