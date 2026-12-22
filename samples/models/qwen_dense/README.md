@@ -3391,8 +3391,8 @@ The state band has a share and a cap because a state "within 1e-4 everywhere" do
 reference: the fused step rounds its gates and conv taps to bf16 as the reference chain does, and where its fp32 sum falls on the
 other side of a rounding midpoint one head's state moves by up to a few 1e-3 while the rest agrees to fp32 rounding. The band
 tolerates such a move of one head at one step. Measured on runs of this sample with four layers, the worst cell of
-a run had up to about 0.5 % of its output bytes different, half of what the band allows, and up to about 0.02 % of its
-state outside 1e-4, a fifth of it.
+a run had up to about 0.5 % of its output bytes different, half of what the band allows, and under 0.01 % of its
+state outside 1e-4, less than a tenth of it.
 The band still catches a value head of one sequence that is wrong at every step, from two of its 128 output bytes or
 0.1 % of its state's elements on; a NaN anywhere; any error of the wiring or of an operand's layout; a write to the null
 slot; and any element beyond the cap. One wrong output byte of one head at every step stays inside it. The step's line also

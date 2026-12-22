@@ -254,8 +254,8 @@ element.  The cap is one unit for each of the two gates of a head.
 
 What the band tolerates: such a move of one head at one step.  It is an event, not a state of the head: the reference starts
 every call from the provider's state, so the move is seen once.  Measured on runs of this sample with four layers,
-the worst cell of a run had up to about 0.5 % of its output bytes different, half of what the band allows, and up to about
-0.02 % of its state outside 1e-4, a fifth of it.
+the worst cell of a run had up to about 0.5 % of its output bytes different, half of what the band allows, and under
+0.01 % of its state outside 1e-4, less than a tenth of it.
 What it still catches: a value head of one sequence that is wrong at every step, from two of its 128
 output bytes or 0.1 % of its state's elements on; a NaN anywhere; any error of the wiring or of an operand's layout (with the
 beta and alpha rows exchanged, 23 % of the output bytes were equal, a tenth of the state was within 1e-4 and the largest
