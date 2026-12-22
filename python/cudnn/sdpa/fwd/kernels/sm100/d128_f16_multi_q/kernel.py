@@ -1516,7 +1516,7 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
     # cga2: the leader's multicast empty commits of the last STAGES_KV tiles land in this CTA's barriers; wait them so
     # SMEM is not torn down under them.
     if cutlass.const_expr(CFG.CTA_MMA == 2):
-        for _ks in cutlass.range_constexpr(CFG.STAGES_KV):
+        for _ in cutlass.range_constexpr(CFG.STAGES_KV):
             bars.mb_k_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
             bars.mb_v_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
             kv_state = advance(kv_state, CFG.STAGES_KV)
@@ -2272,7 +2272,7 @@ def _tmaldg_warp_group(
             mb_q_reload[_qs].wait(q_empty_phase)
         q_empty_phase = q_empty_phase ^ cutlass.Int32(1)
         if cutlass.const_expr(not MIXED_FP8_KV):
-            for _ks in cutlass.range_constexpr(CFG.STAGES_KV):
+            for _ in cutlass.range_constexpr(CFG.STAGES_KV):
                 bars.mb_k_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
                 bars.mb_v_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
                 kv_state = advance(kv_state, CFG.STAGES_KV)
