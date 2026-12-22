@@ -45,7 +45,7 @@ _OUTPUT_DTYPES = (torch.bfloat16, torch.float32)
 
 
 @dataclass(frozen=True)
-class Mxfp8WgradGemm:
+class Mxfp8WgradProblem:
     """One per-expert WGrad GEMM: ``out[e] (m, n) = A[e] (m, K_e) @ B[e] (K_e, n)``."""
 
     name: str
@@ -54,6 +54,12 @@ class Mxfp8WgradGemm:
     a_k_major: bool
     b_k_major: bool
     input_order: str
+
+
+@dataclass(frozen=True)
+class Mxfp8WgradGemm(Mxfp8WgradProblem):
+    """A standalone GEMM with its selected tile and cluster."""
+
     mma_tiler_mnk: tuple[int, int, int]
     cluster_shape_mn: tuple[int, int]
 
@@ -140,21 +146,21 @@ def wgrad_input_order(a_k_major: bool, b_k_major: bool) -> str:
     return "tensor2d" if (a_k_major or b_k_major) else "tensor_ragged"
 
 
-def _gemm(name: str, m: int, n: int, *, a_k_major: bool, b_k_major: bool) -> Mxfp8WgradGemm:
-    selected = select_wgrad_tile(m, n)
+def wgrad_problems(hidden: int, intermediate: int, *, fused: bool) -> tuple[Mxfp8WgradProblem, Mxfp8WgradProblem]:
+    # Both paths transpose token-major A. Only fc2_b has unit stride along the pool.
+    def problem(name, m, n, b_k_major):
+        order = "tensor2d" if fused else wgrad_input_order(False, b_k_major)
+        return Mxfp8WgradProblem(name, m, n, False, b_k_major, order)
+
+    return problem("fc1", hidden, 2 * intermediate, False), problem("fc2", intermediate, hidden, True)
+
+
+def _gemm(problem: Mxfp8WgradProblem) -> Mxfp8WgradGemm:
+    selected = select_wgrad_tile(problem.m, problem.n)
     if selected is None:
-        raise ValueError(f"no Rubin WGrad tile divides the {name} GEMM ({m} x {n})")
+        raise ValueError(f"no Rubin WGrad tile divides the {problem.name} GEMM ({problem.m} x {problem.n})")
     tile, cluster = selected
-    return Mxfp8WgradGemm(
-        name=name,
-        m=m,
-        n=n,
-        a_k_major=a_k_major,
-        b_k_major=b_k_major,
-        input_order=wgrad_input_order(a_k_major, b_k_major),
-        mma_tiler_mnk=tile,
-        cluster_shape_mn=cluster,
-    )
+    return Mxfp8WgradGemm(**vars(problem), mma_tiler_mnk=tile, cluster_shape_mn=cluster)
 
 
 def _cutlass_dtype(dtype: torch.dtype):
@@ -167,8 +173,8 @@ def _cutlass_dtype(dtype: torch.dtype):
     raise ValueError(f"WGrad output dtype must be one of {_OUTPUT_DTYPES}, got {dtype}")
 
 
-def _build_kernel(
-    gemm: Mxfp8WgradGemm,
+def build_wgrad_problem_desc(
+    gemm: Mxfp8WgradProblem,
     *,
     experts: int,
     token_padding: int,
@@ -178,12 +184,9 @@ def _build_kernel(
     from cutlass.cute.nvgpu import OperandMajorMode
 
     from ...._cutlass_compat import LayoutEnum
-    from ..cutedsl_src.api import ImplDesc, ProblemDesc
-    from ..cutedsl_src.kernel_src.rubin.training.traditional.wgrad.block_scaled_moe_wgrad_kernel import (
-        BlockScaledMoeWgradKernel,
-    )
+    from ..cutedsl_src.api import ProblemDesc
 
-    problem = ProblemDesc(
+    return ProblemDesc(
         {
             "expert_count": experts,
             "hidden": gemm.m,
@@ -204,6 +207,21 @@ def _build_kernel(
             "fix_pad_size": token_padding,
         }
     )
+
+
+def _build_kernel(
+    gemm: Mxfp8WgradGemm,
+    *,
+    experts: int,
+    token_padding: int,
+    variant: Mxfp8WgradVariant,
+):
+    from ..cutedsl_src.api import ImplDesc
+    from ..cutedsl_src.kernel_src.rubin.training.traditional.wgrad.block_scaled_moe_wgrad_kernel import (
+        BlockScaledMoeWgradKernel,
+    )
+
+    problem = build_wgrad_problem_desc(gemm, experts=experts, token_padding=token_padding, variant=variant)
     impl = ImplDesc(
         {
             "mma_tiler_mnk": gemm.mma_tiler_mnk,
@@ -245,10 +263,7 @@ def prepare_wgrad(
     hidden = int(model.hidden_size)
     intermediate = int(model.intermediate_size)
     experts = int(resolved_config.topology.experts_per_rank)
-    # dW1 = fc1_a^T @ fc1_b: A = (H, P) stride (1, H), B = (P, 2I) stride (2I, 1).
-    fc1 = _gemm("fc1", hidden, 2 * intermediate, a_k_major=False, b_k_major=False)
-    # dW2 = fc2_a^T @ fc2_b: A = (I, P) stride (1, I), B = (P, H) stride (1, P).
-    fc2 = _gemm("fc2", intermediate, hidden, a_k_major=False, b_k_major=True)
+    fc1, fc2 = map(_gemm, wgrad_problems(hidden, intermediate, fused=False))
     workspace_bytes = 0
     zero_bytes = 0
     default_variant = Mxfp8WgradVariant(

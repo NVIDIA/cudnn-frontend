@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+from typing import Mapping
+
 import torch
 
 from ..._math import round_up
@@ -60,12 +63,13 @@ def _activation_views(
     execution: Mxfp8TrainingExecutionViews,
     *,
     backward: bool,
+    caller_tensors: Mapping[str, torch.Tensor | None] | None,
     dtype: torch.dtype,
     capacity: int,
     hidden: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     workspace = execution.backward.workspace if backward else execution.forward.workspace
-    return (
+    staging = (
         _typed_view(
             workspace.symmetric["activation_data"],
             dtype,
@@ -77,6 +81,11 @@ def _activation_views(
             (round_up(capacity, 128), padded_mxfp8_scale_columns(hidden)),
         ),
     )
+    if caller_tensors is not None:
+        from ..._validation import validate_training_non_aliasing
+
+        validate_training_non_aliasing(caller_tensors, staging=staging, backward=backward)
+    return staging
 
 
 def _stage_input(
@@ -142,6 +151,10 @@ def launch_training_forward(
     *,
     weights: MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights,
     out: MoeEpTrainingForwardOutputs,
+    caller_tensors: Mapping[str, torch.Tensor | None] | None,
+    shared_weights: MoeEpNativeForwardWeights | None = None,
+    shared_activation_scale: torch.Tensor | None = None,
+    cold_start: ExitStack | None = None,
 ) -> torch.Tensor:
     """Launch one stateless forward over caller-owned outputs."""
 
@@ -154,6 +167,7 @@ def launch_training_forward(
     activation_data, activation_sf = _activation_views(
         execution,
         backward=False,
+        caller_tensors=caller_tensors,
         dtype=config.operand_format._mxfp8_dtype,
         capacity=capacity,
         hidden=config.hidden,
@@ -215,20 +229,20 @@ def launch_training_forward(
         token_count=token_count,
     )
     _runtime_debug("training-forward.compile.begin")
-    compiled = compile_or_get(
-        prepared,
-        inputs,
-        execution.forward,
-    )
-    _runtime_debug("training-forward.compile.end")
-    _runtime_debug("training-forward.launch.begin")
-    compiled.callable(
-        **build_runtime_kwargs(
+    if shared_weights is not None:
+        from ._shared_forward import launch_shared_forward
+
+        assert shared_activation_scale is not None
+        launch_shared_forward(state, execution, inputs, shared_weights, shared_activation_scale, out, cold_start)
+    else:
+        compiled = compile_or_get(
+            prepared,
             inputs,
             execution.forward,
-            weight_storage_mode=state.weight_storage_mode,
         )
-    )
+        _runtime_debug("training-forward.compile.end")
+        _runtime_debug("training-forward.launch.begin")
+        compiled.callable(**build_runtime_kwargs(inputs, execution.forward, weight_storage_mode=state.weight_storage_mode))
     _runtime_debug("training-forward.launch.end")
     _runtime_debug("training-forward.offsets.begin")
     _write_expert_offsets(
@@ -259,6 +273,7 @@ def launch_training_backward(
     valid_route_counts: torch.Tensor | None,
     expert_offsets: torch.Tensor | None,
     out: MoeEpTrainingBackwardOutputs,
+    caller_tensors: Mapping[str, torch.Tensor | None] | None,
     wgrad_out: MoeEpTrainingWgradOutputs | None = None,
 ) -> (
     tuple[
@@ -283,6 +298,7 @@ def launch_training_backward(
     activation_data, activation_sf = _activation_views(
         execution,
         backward=True,
+        caller_tensors=caller_tensors,
         dtype=config.operand_format._mxfp8_dtype,
         capacity=capacity,
         hidden=config.hidden,
@@ -386,6 +402,8 @@ def launch_training_backward(
     _runtime_debug("training-backward.launch.end")
     if wgrad_out is not None:
         launch_combine_wgrad(state.combine_prepared, state.combine_callable, state.combine_buffers, combine_args)
+    elif state.standalone_prepared is not None:
+        state.standalone_prepared.launch(state.standalone_buffers, out.grad_activation, token_count, execution.backward.runtime.current_stream())
     state.apply_overflow(phase="backward")
 
     grad_activation = out.grad_activation[:token_count]

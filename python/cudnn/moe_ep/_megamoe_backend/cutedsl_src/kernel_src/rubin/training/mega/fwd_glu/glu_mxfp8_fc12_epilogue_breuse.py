@@ -8,7 +8,7 @@ is held. The kernel instantiates it for the B-reuse tiler and ``GluMxfp8Epilogue
 import cutlass
 import cutlass.cute as cute
 
-from ..helpers.utils import quant_sfd_row
+from ......helpers.act_quant import quant_sfd_row
 from .....schedulers.fc12_mapping import NonSwapAbFc12WorkTileInfo
 from .glu_mxfp8_fc12_epilogue import (
     EpilogueTileN,

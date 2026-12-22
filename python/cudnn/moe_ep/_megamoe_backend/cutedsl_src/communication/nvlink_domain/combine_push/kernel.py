@@ -19,29 +19,43 @@ Arguments (identical every launch, CUDA-graph capturable):
 """
 from __future__ import annotations
 
+from typing import Optional
+
 import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Int32
 
+from .dedup_role import CombinePushDedupRole
 from .plan import PushRingPlan, default_push_warps, row_layout
 from .role import CombinePushRole
 
 
 class CombinePush:
-    """Compile once per (hidden, topk, world, format, experts, pad, push_ctas)."""
+    """Compile once per (hidden, topk, world, format, experts, pad, push_ctas, combine_dedup)."""
 
     row_layout = staticmethod(row_layout)
 
     def __init__(self, hidden: int, num_topk: int, world: int, *, experts: int, pad: int, push_ctas: int = 28,
-                 combine_format: str = "bf16") -> None:
+                 combine_format: str = "bf16", combine_dedup: bool = False) -> None:
         self.push_ctas = int(push_ctas)
+        self.combine_dedup = bool(combine_dedup)
         row_bytes = row_layout(hidden, combine_format)[2]
         span = int(cutlass.utils.get_smem_capacity_in_bytes()) - PushRingPlan.SPAN_ALIGN   # allocator alignment slack
-        self.role = CombinePushRole(hidden, num_topk, world, combine_format, warps=default_push_warps(row_bytes),
-                                    span_bytes=span, experts=experts, pad=pad, chains_per_warp=1,
-                                    free_release="launch_start")
+        if self.combine_dedup:
+            warps = CombinePushDedupRole.default_warps(row_bytes, span, experts)
+            self.role = CombinePushDedupRole(
+                hidden, num_topk, world, combine_format, warps=warps, span_bytes=span,
+                experts=experts, pad=pad, free_release="launch_start",
+            )
+            self.smem_bytes = self.role.total
+        else:
+            self.role = CombinePushRole(
+                hidden, num_topk, world, combine_format, warps=default_push_warps(row_bytes),
+                span_bytes=span, experts=experts, pad=pad, chains_per_warp=1, free_release="launch_start",
+            )
+            self.smem_bytes = self.role.plan.total
         self.sync = self.role.sync
         self.counter_words, self.aux_words = self.sync.counter_words, self.sync.aux_words
         self.row_bytes, self.data_bytes = self.role.row_bytes, self.role.data_bytes
@@ -51,13 +65,17 @@ class CombinePush:
 
     @cute.kernel
     def _kernel(self, src_pool: cute.Tensor, metadata: cute.Tensor, counts: cute.Tensor, pre_reduced: cute.Tensor,
-                counter: cute.Tensor, aux: cute.Tensor, mapper, my_rank: Int32) -> None:
+                counter: cute.Tensor, aux: cute.Tensor, mapper, my_rank: Int32,
+                links: Optional[cute.Tensor] = None) -> None:
         tid = cute.arch.thread_idx()[0]
         smem = cutlass.utils.SmemAllocator()
-        region = smem.allocate_array(cutlass.Uint8, self.role.plan.total, byte_alignment=PushRingPlan.SPAN_ALIGN)
+        region = smem.allocate_array(cutlass.Uint8, self.smem_bytes, byte_alignment=PushRingPlan.SPAN_ALIGN)
         # stream order put this rank's previous reduce (the landing's reader) before this launch
         self.sync.release_landing_free(tid, counter, aux, mapper, my_rank)
-        self.role.run(region, tid, src_pool, metadata, counts, pre_reduced, counter, aux, mapper)
+        if cutlass.const_expr(self.combine_dedup):
+            self.role.run(region, tid, src_pool, metadata, links, counts, pre_reduced, counter, aux, mapper, my_rank)
+        else:
+            self.role.run(region, tid, src_pool, metadata, counts, pre_reduced, counter, aux, mapper)
         cute.arch.sync_threads()   # every chain of the CTA past its last per-launch atomic
         if tid == Int32(0):
             if self.sync.arrive_done(aux):
@@ -66,10 +84,13 @@ class CombinePush:
 
     @cute.jit
     def __call__(self, src_pool: cute.Tensor, metadata: cute.Tensor, counts: cute.Tensor, pre_reduced: cute.Tensor,
-                 counter: cute.Tensor, aux: cute.Tensor, mapper_host, my_rank: Int32, stream: cuda.CUstream) -> None:
+                 counter: cute.Tensor, aux: cute.Tensor, mapper_host, my_rank: Int32, stream: cuda.CUstream,
+                 links: Optional[cute.Tensor] = None) -> None:
         self.role.validate_src_pool(src_pool)
+        if cutlass.const_expr(self.combine_dedup and links is None):
+            raise ValueError("CombinePush(combine_dedup=True) requires links.")
         mapper = mapper_host.make_device_object()
-        self._kernel(src_pool, metadata, counts, pre_reduced, counter, aux, mapper, my_rank).launch(
+        self._kernel(src_pool, metadata, counts, pre_reduced, counter, aux, mapper, my_rank, links).launch(
             grid=[self.push_ctas, 1, 1], block=[self.role.warps * 32, 1, 1], stream=stream)
 
 

@@ -470,6 +470,7 @@ def _training_prepared_pair(config, pool_rows: int = 512):
         "grad_y2_sf": (2048,),
     }
     forward = SimpleNamespace(
+        shared_expert=None,
         pool_token_capacity=pool_rows,
         config=SimpleNamespace(
             generate_c=True,

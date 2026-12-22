@@ -5,6 +5,13 @@ SM107 and Blackwell SM100/SM103.
 
 ## Capability
 
+- Rubin Shared Expert training forward accepts single-host EP4 or EP32
+  in a direct NVLink domain. It requires CuTe DSL 4.8.1, CUDA 13, mixed CGA
+  with fallback clusters, contiguous E4M3 weights, BF16 combine,
+  `hidden_size % 256 == 0` and `batch_invariant=False`. No backward,
+  WGrad or Combine consumer is prepared. The EP32 test uses eight nodes
+  with four GPUs each. Dual-output tests passed on single-host EP4 and
+  on this EP32 topology with default token-back tuning.
 - On SM100, SM103 and SM107, `batch_invariant=True` selects the same MXFP8
   forward arithmetic for rollout and training. Each rank must select the
   same operand format (E4M3 or E5M2), BF16 combine, static scheduling and
@@ -15,13 +22,17 @@ SM107 and Blackwell SM100/SM103.
   DSL Rubin TMA overrides and a CUDA 13.4 or newer compiler. The fused path
   requires contiguous native weights, `drop_on_overflow=False`, hidden and
   intermediate sizes divisible by 512, and up to eight EP ranks in one
-  NVLink domain. It accepts `baseline + off` or `rolling + rank` backward
+  NVLink domain. It accepts `baseline + off`, `rolling + rank`, or Rubin `sm_specialized` (off/rank) backward
   tuning with the default `token_back_mode`.
 - Blackwell SM100 supports training forward and backward. Grouped WGrad can
   consume the resulting operands.
 - Rubin SM107 training backward supports epilogue and standalone combine and
   independent rank input deduplication with the baseline and rolling profiles.
   The DS3 preset requires epilogue combine and rank deduplication.
+- Experimental Rubin SM dispatch requires a full training receive pool
+  for both off and rank. Ordinary backward uses external push and reduction
+  with a symmetric landing buffer. Fused backward uses the existing WGrad
+  consumer. Both paths passed tests at EP1, EP2, EP4 and EP8.
 - Blackwell backward uses epilogue combine. Rank deduplication requires
   the DS3 preset on SM100 with the qualified EP4 workload, MXFP8 combine
   and `batch_invariant=False`. SM103 requires BF16 combine and cannot use DS3.
@@ -54,6 +65,15 @@ indices, contiguous FP32 routing weights, and independent native forward and
 backward weight packs. Every active routing index is a valid global expert ID;
 the `-1` sentinel is reserved for private capacity-tail staging.
 
+## Receive capacity
+
+All four MegaMoE kernels receive the exact physical row count as
+`data_token_capacity`. The raw route count in the plan identifies the
+topology. The deterministic router checks the sum of actual padded expert
+sizes against the complete token blocks in the pool. Batch invariance and
+rank input deduplication still require a full pool. Scale-factor and ready
+storage follow the kernel's physical bounds.
+
 ## Execution state
 
 `MoeEp.prepare_training` creates one private `Mxfp8TrainingState`, which owns
@@ -67,6 +87,21 @@ only:
 It does not own or retain caller weights, output bundles, saved forward state,
 WGrad operands, weight gradients, or weight-staging bundles. No slot is
 exposed by the public API.
+
+Opt-in shared forward prepares the Rubin CTA-Sp entry with forward resources
+only. The shared GEMM reuses the local activation payload and binds the
+caller's blocked E8M0 scale tensor directly. The shared column quantizer
+reads compact tiles with H/32 columns. The transport may pad its row
+stride to 16 scale bytes. Never pass the transport scale buffer as blocked
+storage. The caller must keep both encodings consistent across replays.
+
+Bind the local BF16 FC2 destination directly to `out.shared_output`.
+Its 256-bit stores require a 32-byte aligned destination. The routed
+output retains its separate 16-byte alignment requirement.
+The routed Top-K tail writes only `out.output`. The caller controls any
+addition or gating. Avoid inserting a scale conversion or output add in
+the frontend. Profile caller-side packing and combination separately. Keep the two destinations and all saved tensors
+disjoint. Verify each branch separately, including overflow and empty ranks.
 
 ## Native weights
 
@@ -150,6 +185,13 @@ and dW2 boundaries in the local slab. After the group allocates the symmetric
 root, ranks coordinate peer mapping and bindings before publishing the
 prepared state. A recoverable rank-local mapping failure releases the root
 in the same order across the group and permits the same instance to retry.
+
+Standalone and fused WGrad share the GEMM problem builder. Both read
+MN-major dW1 A. The standalone dW1 uses `tensor_ragged` while the fused
+entry requires `tensor2d` for both GEMMs. The entry validates the pair
+before planning preferred and fallback clusters, reports storage sizes
+and constructs the AOT signature. Preparation checks the producer layout
+and regions before ranks compare their training ABI.
 
 `training_backward_with_wgrad()` launches producer-only dGLU on the caller's
 stream. The fused kernel reads its local row pool, shared route metadata,

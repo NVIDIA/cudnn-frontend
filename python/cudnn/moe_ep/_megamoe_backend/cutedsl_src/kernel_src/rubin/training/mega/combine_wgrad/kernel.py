@@ -13,54 +13,27 @@ So any mix of cluster shapes, down to 2x1 clusters only, runs all of dW1 / dW2, 
 starts once every rank's rows have landed (``sync.wait_rows``); the last CTA frees the landing buffer for the peers'
 next launch and resets the per-launch counters, so back-to-back launches need no host work. Work is claimed from GMEM
 counters (wgrad tickets by cluster leaders, push rows and reduce tokens by any CTA). The push and the reduce reuse the
-wgrad SMEM arena after a cluster barrier, and a 2x1 CTA's wgrad reuses the push's (``smem_plan``).
+wgrad SMEM arena after a cluster barrier, and a 2x1 CTA's wgrad reuses the push's (``combine_smem_plan``).
 """
 from __future__ import annotations
-
-from typing import NamedTuple
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass.base_dsl.dsl import get_mlir_types, new_from_mlir_values
-from cutlass.base_dsl.runtime.jit_arg_adapters import JitArgAdapterRegistry
-from cutlass.base_dsl.typing import get_c_pointers
-from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cutlass_dsl import Int32
 
-from ......helpers.ptx_helpers import mbarrier_inval
 from ......communication.nvlink_domain.combine_push.role import CombinePushRole
-from .reduce_role import TopkReduceRole
-from .smem_plan import mbarrier_free_span
-from .wgrad_role import DualWgradRole, DualWgradScheduler, WgradOperands, gemm_views
-
-
-class CombineBuffers(NamedTuple):
-    """Buffers of the push and the reduce. ``counter`` / ``aux`` are zeroed once, before the first launch."""
-
-    src_pool: cute.Tensor   # (pool rows, row_bytes) byte tensor with strides (row_bytes, 1)
-    metadata: cute.Tensor   # the pool rows' token source metadata
-    counts: cute.Tensor     # Int32[experts]: the producer's per-expert row counts (device)
-    landing: cute.Tensor    # (T, topk, row_bytes) uint8, symmetric
-    counter: cute.Tensor    # symmetric Int64[counter_words]
-    aux: cute.Tensor        # local Int32[aux_words]
-    output: cute.Tensor     # (T, hidden): the reduced grad_x
-    mapper: object          # SymmetricBufferHost of the symmetric pool
-    my_rank: Int32
-
-    # the DSL adapts only top-level arguments, so the group adapts its mapper itself before flattening
-    def _jit_fields(self) -> tuple:
-        adapter = JitArgAdapterRegistry.get_registered_adapter(self.mapper)
-        return tuple(self._replace(mapper=adapter(self.mapper))) if adapter else tuple(self)
-
-    def __c_pointers__(self) -> list:
-        return get_c_pointers(self._jit_fields())
-
-    def __get_mlir_types__(self) -> list:
-        return get_mlir_types(self._jit_fields())
-
-    def __new_from_mlir_values__(self, values: list) -> "CombineBuffers":
-        return CombineBuffers(*new_from_mlir_values(self._jit_fields(), values))
+from ......communication.nvlink_domain.combine_reduce import CombineBuffers, TopkReduceRole
+from ......communication.nvlink_domain.combine_smem_plan import mbarrier_free_span
+from ......helpers.ptx_helpers import mbarrier_inval
+from .wgrad_role import (
+    DualWgradRole,
+    DualWgradScheduler,
+    WgradOperands,
+    default_wgrad_problems,
+    gemm_views,
+    positive_int,
+)
 
 
 class CombineWgradKernel:
@@ -78,16 +51,23 @@ class CombineWgradKernel:
     push_cluster_mn = (2, 1)
 
     def __init__(self, *, experts: int, hidden: int, intermediate: int, num_topk: int, world: int, quant_kind: str,
-                 combine_format: str, pool_padding: int, slots: int,
-                 dw1_a_major_mode: OperandMajorMode = OperandMajorMode.K) -> None:
-        slots = int(slots)
-        if slots <= 0:
-            raise ValueError("slots must be positive")
-        self.wgrad = DualWgradRole(experts=experts, hidden=hidden, intermediate=intermediate, quant_kind=quant_kind,
-                                   pool_padding=pool_padding, slots=slots, dw1_a_major_mode=dw1_a_major_mode)
-        k_tile = self.wgrad.mma_tiler_mnk[2]
-        if int(pool_padding) <= 0 or int(pool_padding) % k_tile:
-            raise ValueError(f"pool_padding {pool_padding} must be a positive multiple of the wgrad K tile {k_tile}")
+                 combine_format: str, pool_padding: int, slots: int) -> None:
+        dw1, dw2 = default_wgrad_problems(experts=experts, hidden=hidden, intermediate=intermediate,
+                                          quant_kind=quant_kind, pool_padding=pool_padding)
+        self._initialize(dw1, dw2, num_topk, world, combine_format, slots)
+
+    @classmethod
+    def from_problems(cls, *, dw1_problem, dw2_problem, num_topk, world, combine_format, slots):
+        kernel = cls.__new__(cls)
+        kernel._initialize(dw1_problem, dw2_problem, num_topk, world, combine_format, slots)
+        return kernel
+
+    def _initialize(self, dw1, dw2, num_topk, world, combine_format, slots):
+        positive_int("world", world)
+        positive_int("num_topk", num_topk)
+        self.wgrad = DualWgradRole(dw1_problem=dw1, dw2_problem=dw2, slots=slots)
+        hidden = self.wgrad.dw1.hidden
+        pool_padding = self.wgrad.dw1.fix_pad_size
         self.slots = slots
         self.threads_per_cta = self.wgrad.threads_per_cta
         lo, hi = mbarrier_free_span(self.wgrad.smem_workspace)

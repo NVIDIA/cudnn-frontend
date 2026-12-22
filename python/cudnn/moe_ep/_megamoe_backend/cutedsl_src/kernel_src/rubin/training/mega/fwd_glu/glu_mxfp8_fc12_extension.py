@@ -16,6 +16,7 @@ from ......helpers.discrete_weight import WeightStorageMode, copy_discrete_weigh
 from ......helpers.dsl_helpers import spin_peek, spin_wait
 from .....schedulers.fc12_mapping import BlockPhase, NonSwapAbFc12WorkTileInfo, peek_ready_bit
 from ....custom_mix_cga_helpers import PipelineTmaUmmaMixedCga
+from ......helpers.ptx_helpers import red_add_relaxed_gpu_s32
 
 
 # Forward GLU tensor roles: FC1 activation is token-indexed (M), FC1 weight is
@@ -55,6 +56,17 @@ class GluMxFp8Fc12SchedExtension:
     weight_storage_mode: WeightStorageMode = "contiguous"
     weight_descriptor_workspace: Optional[Pointer] = None
     is_mixed_cga: bool = False
+    # FC1-output ring (routed CTA-Sp stage): when fc1_ring_slots > 0 the FC1 output and its
+    # scale plane hold only that many cluster token blocks; slot = token-block counter mod
+    # slots. An FC1 tile waits until every FC2 tile of the block that last used its slot has
+    # counted itself into fc2_read_done (fc2_read_target counts per block).
+    fc1_ring_slots: int = 0
+    fc1_ring_block_rows: int = 0
+    fc2_read_done_pointer: Optional[Pointer] = None
+    fc2_read_target: int = 0
+    # True when the dispatch pool (token rows and scales) also lives in fc1_ring_slots slots,
+    # retired by token_in's slot lease on fc2_done (no GEMM-side fc2_read_done wait/signal).
+    dispatch_pool_in_ring: bool = False
 
     def __post_init__(self) -> None:
         if self.sf_vec_size <= 0:
@@ -82,6 +94,19 @@ class GluMxFp8Fc12SchedExtension:
             raise ValueError(
                 f"is_mixed_cga must be a bool, got {self.is_mixed_cga!r}."
             )
+        if self.fc1_ring_slots > 0 and (
+            self.fc1_ring_block_rows <= 0 or self.fc1_ring_block_rows % 128 != 0
+        ):
+            raise ValueError("FC1-output ring blocks must be positive multiples of 128-row scale atoms.")
+        if self.dispatch_pool_in_ring:
+            if self.fc1_ring_slots <= 0:
+                raise ValueError("dispatch_pool_in_ring requires fc1_ring_slots > 0.")
+            if self.fc2_read_done_pointer is not None or self.fc2_read_target != 0:
+                raise ValueError("dispatch_pool_in_ring uses token_in's lease and takes no fc2_read_done counter.")
+        elif self.fc1_ring_slots > 0 and (
+            self.fc2_read_done_pointer is None or self.fc2_read_target <= 0
+        ):
+            raise ValueError("An FC1-output ring needs fc2_read_done_pointer, block rows and a read target.")
         object.__setattr__(self, "fc2_spin_threshold", Int32(self.fc2_spin_threshold))
 
     def __extract_mlir_values__(self) -> List[ir.Value]:
@@ -92,6 +117,8 @@ class GluMxFp8Fc12SchedExtension:
             values.extend(extract_mlir_values(self.fc1_ready_counter_pointer))
         if self.weight_descriptor_workspace is not None:
             values.extend(extract_mlir_values(self.weight_descriptor_workspace))
+        if self.fc2_read_done_pointer is not None:
+            values.extend(extract_mlir_values(self.fc2_read_done_pointer))
         return values
 
     def __new_from_mlir_values__(self, values: List[ir.Value]) -> "GluMxFp8Fc12SchedExtension":
@@ -114,22 +141,71 @@ class GluMxFp8Fc12SchedExtension:
             if self.weight_descriptor_workspace is not None
             else None
         )
+        ring = {}
+        if self.fc2_read_done_pointer is not None:
+            ring["fc2_read_done_pointer"] = rebuild(self.fc2_read_done_pointer)
         if value_index != len(values):
             raise ValueError(
                 f"GluMxFp8Fc12SchedExtension MLIR value count mismatch: consumed {value_index}, got {len(values)}."
             )
-        return type(self)(
-            sf_vec_size=self.sf_vec_size,
+        return dataclasses.replace(
+            self,
             fc1_done_counter_pointer=fc1_done_counter_pointer,
             fc2_spin_threshold=fc2_spin_threshold,
             fc1_ready_counter_pointer=fc1_ready_counter_pointer,
-            cluster_m=self.cluster_m,
-            done_slot_m=self.done_slot_m,
-            fc2_ready_is_mask=self.fc2_ready_is_mask,
-            weight_storage_mode=self.weight_storage_mode,
             weight_descriptor_workspace=weight_descriptor_workspace,
-            is_mixed_cga=self.is_mixed_cga,
+            **ring,
         )
+
+    @property
+    def fc1_ring_enabled(self) -> bool:
+        return self.fc1_ring_slots > 0 and self.fc2_read_target > 0
+
+    @cute.jit
+    def _ring_row_offset(self, work_tile: NonSwapAbFc12WorkTileInfo) -> Int32:
+        """Row offset that lands this tile's expert-local rows in its ring slot."""
+        local_block = work_tile.tile_m_idx // Int32(self.cluster_m)
+        slot = (work_tile.cumulative_token_block_count + local_block) % Int32(self.fc1_ring_slots)
+        return (slot - local_block) * Int32(self.fc1_ring_block_rows)
+
+    @cute.jit
+    def wait_fc1_ring_slot(self, work_tile: NonSwapAbFc12WorkTileInfo, async_writer: bool = True) -> None:
+        """Block an FC1 tile until FC2 has finished reading its slot's previous block.
+
+        Lane 0 of each warp polls (acquire) and the warp syncs, which orders every lane's
+        later stores after it. ``async_writer`` (trace-time): the slot is written by TMA, so
+        the generic-proxy acquire must also be fenced into the async proxy.
+        """
+        if cutlass.const_expr(self.fc1_ring_enabled):
+            previous_block = self._counter_slot(work_tile) - Int32(self.fc1_ring_slots)
+            if previous_block >= Int32(0):
+                if cute.arch.lane_idx() == Int32(0):
+                    spin_wait(
+                        self.fc2_read_done_pointer + previous_block,
+                        lambda value: value >= Int32(self.fc2_read_target),
+                    )
+                cute.arch.sync_warp()
+                if cutlass.const_expr(async_writer):
+                    cute.arch.fence_proxy("async")
+
+    @cute.jit
+    def signal_fc2_ring_read(self, counter_slot: Int32) -> None:
+        """Count one finished FC2 tile (its A operand fully consumed) for this block.
+
+        Relaxed on purpose: the count must not order the tile's FC2 output stores before it
+        (a release here waits for all of them, ~10 us per launch at DS3). The A-operand TMA
+        loads it vouches for are already complete: the MMA consumed them before the
+        accumulator this epilogue waited on became full.
+        """
+        if cutlass.const_expr(self.fc1_ring_enabled):
+            red_add_relaxed_gpu_s32(self.fc2_read_done_pointer + counter_slot, Int32(1))
+
+    @cute.jit
+    def _ring_sf_view(self, gmem_tensor_in_moe_view: cute.Tensor, work_tile_info) -> cute.Tensor:
+        # The ring offset can be negative; address the 128-row atom mode directly so it
+        # never goes through idx2crd's div/mod.
+        atom_offset = self._ring_row_offset(work_tile_info) // Int32(128)
+        return cute.domain_offset((((0, 0), atom_offset), 0, 0), gmem_tensor_in_moe_view)
 
     @cute.jit
     def _counter_slot(self, work_tile: NonSwapAbFc12WorkTileInfo) -> Int32:
@@ -204,6 +280,20 @@ class GluMxFp8Fc12SchedExtension:
                 lambda value: value >= work_tile.valid_tokens_in_cluster_tile,
                 peek_status=work_tile.peek_ready,
             )
+            # The pool rows fc1_ready publishes (scale rows via generic stores) are read by the
+            # A-side TMA.
+            cute.arch.fence_proxy("async.global")
+
+    @cute.jit
+    def acquire_input(self, work_tile: NonSwapAbFc12WorkTileInfo) -> None:
+        """Order this warp, and its TMA reads, behind the stored pool rows of this tile's token block.
+
+        For a caller that knows the block's fc1_ready count is complete (an FC2 tile whose accumulator wait
+        has returned): one acquire load of the count instead of the wait of ``wait_for_input``."""
+        counter_pointer = self.fc1_ready_counter_pointer + self._counter_slot(work_tile)
+        cute.arch.load(counter_pointer, counter_pointer.dtype, sem="acquire", scope="gpu")
+        # The pool rows fc1_ready publishes (scale rows via generic stores) are read by TMA.
+        cute.arch.fence_proxy("async.global")
 
     @cute.jit
     def _discrete_weight_descriptor(
@@ -231,8 +321,13 @@ class GluMxFp8Fc12SchedExtension:
         gmem_tensor_in_moe_view: cute.Tensor,
         work_tile_info: NonSwapAbFc12WorkTileInfo,
         is_fallback_cluster: Boolean = False,
+        fc1_output_ring: bool = False,
     ) -> Tuple[cute.Tensor, Optional[Pointer]]:
-        """Phase-invariant GMEM slice for the operands."""
+        """Phase-invariant GMEM slice for the operands.
+
+        ``fc1_output_ring`` (trace-time) marks the FC1-phase "d"/"sfd" views, which land in
+        the FC1-output ring when it is on; the FC2 output also uses "d" and never does.
+        """
         expert_idx = work_tile_info.expert_idx
         data_token_offset = work_tile_info.cumulative_data_physical_row
         sf_token_offset = work_tile_info.cumulative_sf_physical_row
@@ -243,6 +338,8 @@ class GluMxFp8Fc12SchedExtension:
         sf_vec_size = self.sf_vec_size
 
         if cutlass.const_expr(tensor_name == "fc1_activation"):
+            if cutlass.const_expr(self.dispatch_pool_in_ring):
+                data_token_offset = self._ring_row_offset(work_tile_info)
             real = cute.domain_offset((data_token_offset, 0, 0), gmem_tensor_in_moe_view)
             return (_rewrite_tensor_shape(real, (shape[0], shape[1], c1)), None)
 
@@ -259,7 +356,10 @@ class GluMxFp8Fc12SchedExtension:
             return (_rewrite_tensor_shape(real, (shape[0], shape[1], c1)), None)
 
         elif cutlass.const_expr(tensor_name == "fc1_activation_sf"):
-            real = cute.domain_offset((sf_token_offset, 0, 0), gmem_tensor_in_moe_view)
+            if cutlass.const_expr(self.dispatch_pool_in_ring):
+                real = self._ring_sf_view(gmem_tensor_in_moe_view, work_tile_info)
+            else:
+                real = cute.domain_offset((sf_token_offset, 0, 0), gmem_tensor_in_moe_view)
             per_expert_shape = (shape[0], shape[1], c1)
             sf_layout = tile_atom_to_shape_SF(per_expert_shape, sf_vec_size)
             real = cute.make_tensor(real.iterator, cute.make_layout(sf_layout.shape, stride=stride))
@@ -289,11 +389,16 @@ class GluMxFp8Fc12SchedExtension:
             return (_rewrite_tensor_shape(real, (shape[0], shape[1], c1)), None)
 
         elif cutlass.const_expr(tensor_name == "d"):
+            if cutlass.const_expr(fc1_output_ring and self.fc1_ring_slots > 0):
+                data_token_offset = self._ring_row_offset(work_tile_info)
             real = cute.domain_offset((data_token_offset, 0, 0), gmem_tensor_in_moe_view)
             return (_rewrite_tensor_shape(real, (shape[0], shape[1], c1)), None)
 
         elif cutlass.const_expr(tensor_name == "sfd"):
-            real = cute.domain_offset((sf_token_offset, 0, 0), gmem_tensor_in_moe_view)
+            if cutlass.const_expr(fc1_output_ring and self.fc1_ring_slots > 0):
+                real = self._ring_sf_view(gmem_tensor_in_moe_view, work_tile_info)
+            else:
+                real = cute.domain_offset((sf_token_offset, 0, 0), gmem_tensor_in_moe_view)
             per_expert_shape = (shape[0], shape[1], c1)
             sf_layout = tile_atom_to_shape_SF(per_expert_shape, sf_vec_size)
             real = cute.make_tensor(real.iterator, cute.make_layout(sf_layout.shape, stride=stride))
@@ -304,11 +409,16 @@ class GluMxFp8Fc12SchedExtension:
             return (real, None)
 
         elif cutlass.const_expr(tensor_name == "fc2_activation"):
+            if cutlass.const_expr(self.fc1_ring_slots > 0):
+                data_token_offset = self._ring_row_offset(work_tile_info)
             real = cute.domain_offset((data_token_offset, 0, 0), gmem_tensor_in_moe_view)
             return (_rewrite_tensor_shape(real, (shape[0], shape[1], c1)), None)
 
         elif cutlass.const_expr(tensor_name == "fc2_activation_sf"):
-            real = cute.domain_offset((sf_token_offset, 0, 0), gmem_tensor_in_moe_view)
+            if cutlass.const_expr(self.fc1_ring_slots > 0):
+                real = self._ring_sf_view(gmem_tensor_in_moe_view, work_tile_info)
+            else:
+                real = cute.domain_offset((sf_token_offset, 0, 0), gmem_tensor_in_moe_view)
             per_expert_shape = (shape[0], shape[1], c1)
             sf_layout = tile_atom_to_shape_SF(per_expert_shape, sf_vec_size)
             real = cute.make_tensor(real.iterator, cute.make_layout(sf_layout.shape, stride=stride))

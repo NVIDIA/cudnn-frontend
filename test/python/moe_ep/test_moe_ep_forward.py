@@ -132,14 +132,8 @@ def _inference_overflow_error_mode_worker(graph_mode: bool = False) -> None:
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-@pytest.mark.parametrize(
-    ("physical_capacity", "logical_limit"),
-    ((128, 1), (256, 129), (384, 257)),
-)
-def test_reverse_capacity_preserves_the_prescribed_physical_pool(
-    physical_capacity,
-    logical_limit,
-):
+@pytest.mark.parametrize("physical_capacity", (128, 256, 384))
+def test_prescribed_physical_pool_keeps_raw_route_bound(physical_capacity):
     from cudnn import MoeEp
     from cudnn.moe_ep._megamoe_backend.mxfp8._config import (
         Mxfp8KernelConfig,
@@ -164,12 +158,12 @@ def test_reverse_capacity_preserves_the_prescribed_physical_pool(
         )
 
     assert config.physical_recv_pool_size == physical_capacity
-    assert config.max_recv_size_per_rank == logical_limit
+    assert config.max_recv_size_per_rank == 512
 
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-def test_reverse_capacity_preserves_overprovisioned_physical_pool():
+def test_capacity_preserves_overprovisioned_physical_pool():
     from cudnn import MoeEp
     from cudnn.moe_ep._megamoe_backend.mxfp8._config import (
         Mxfp8KernelConfig,
@@ -243,7 +237,7 @@ def test_overflow_policy_honors_drop_mode(monkeypatch):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-def test_receive_capacity_is_static_with_operation_scoped_logical_limits():
+def test_receive_capacity_covers_both_padding_domains():
     from cudnn import MoeEp
     from cudnn.moe_ep._megamoe_backend.mxfp8._config import (
         Mxfp8KernelConfig,
@@ -297,14 +291,43 @@ def test_explicit_pool_resolves_each_padding_domain_independently():
             launch_cluster_count=16,
         )
 
-    assert inference.max_recv_size_per_rank == 1
+    assert inference.max_recv_size_per_rank == 10
     assert training.max_recv_size_per_rank == 10
 
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+def test_small_pool_rejects_only_the_phase_that_cannot_fit_a_block():
+    from cudnn import MoeEp
+    from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
+
+    with MoeEp(_moe_ep_config(**_forward_config(), token_padding_size=256, physical_recv_pool_rows=128)) as op:
+        resolved = op._execution_state.resolved_config
+        assert Mxfp8KernelConfig.for_training_forward(resolved, launch_cluster_count=16).physical_recv_pool_size == 128
+        with pytest.raises(ValueError, match="token_padding_block"):
+            Mxfp8KernelConfig.for_inference(resolved, launch_cluster_count=16)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("block, sf, rows, usable, sf_rows", [(256, 128, 384, 256, 384), (128, 256, 256, 256, 512)])
+def test_physical_pool_matches_router_padding_bounds(block, sf, rows, usable, sf_rows):
+    from cudnn import MoeEp
+    from cudnn.moe_ep._megamoe_backend.mxfp8._compile import prepare_kernel
+    from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
+
+    with MoeEp(_moe_ep_config(**_forward_config(), token_padding_size=block, sf_padding_size=sf, physical_recv_pool_rows=rows)) as op:
+        resolved = op._execution_state.resolved_config
+        config = Mxfp8KernelConfig.for_inference(resolved, launch_cluster_count=16)
+        prepared = prepare_kernel(resolved, config, torch.device("cuda", 0), architecture=(10, 7))
+        comm = prepared.kernel.token_comm
+        assert prepared.pool_token_capacity == rows
+        assert comm.effective_token_capacity == usable
+        assert comm.worst_case_sf_token_count == resolved.receive_capacity.inference_sf_pool_rows == sf_rows
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("physical_capacity", (127, 129))
-def test_reverse_capacity_rejects_misaligned_physical_pool(physical_capacity):
+def test_capacity_rejects_misaligned_physical_pool(physical_capacity):
     from cudnn import MoeEp
 
     with pytest.raises(ValueError, match=r"P % 128 == 0"):
@@ -438,9 +461,13 @@ def test_router_uses_independent_exact_physical_data_capacity():
     assert exact_router.logical_route_capacity == 10
     assert exact_router.worst_case_token_count == 384
 
-    with pytest.raises(ValueError, match="must cover the padded logical"):
+    del problem["max_recv_size_per_rank"]
+    small = _MetadataPushRouter(ProblemDesc({**problem, "data_token_capacity": 128}), ImplDesc(implementation))
+    assert small.logical_route_capacity == 10
+    assert small.effective_token_capacity == 128
+    with pytest.raises(ValueError, match="max_recv_size_per_rank"):
         _MetadataPushRouter(
-            ProblemDesc({**problem, "data_token_capacity": 128}),
+            ProblemDesc({**problem, "data_token_capacity": 128, "max_recv_size_per_rank": 1}),
             ImplDesc(implementation),
         )
 
@@ -456,9 +483,7 @@ def test_router_uses_independent_exact_physical_data_capacity():
         ("blackwell.training.mega.bwd_dglu.dglu_mxfp8_mega_moe_kernel", "Sm100MegaMoEMxfp8DgluKernel"),
     ],
 )
-def test_vendored_mega_kernels_keep_data_token_capacity_overlay(module_name, class_name):
-    # Each architecture's vendored copy carries its own overlay; an upstream
-    # sync that drops one copy must fail here rather than at kernel construction.
+def test_vendored_mega_kernels_accept_physical_capacity(module_name, class_name):
     from cudnn.moe_ep._megamoe_backend.mxfp8._cutedsl import (
         require_megamoe_cutedsl,
     )
@@ -470,7 +495,9 @@ def test_vendored_mega_kernels_keep_data_token_capacity_overlay(module_name, cla
     module = importlib.import_module(f"cudnn.moe_ep._megamoe_backend.cutedsl_src.kernel_src.{module_name}")
     kernel_class = getattr(module, class_name)
 
-    assert "data_token_capacity" in inspect.signature(kernel_class.from_kwargs).parameters
+    params = inspect.signature(kernel_class.from_kwargs).parameters
+    assert params["max_recv_size_per_rank"].default is None
+    assert "data_token_capacity" in params
     assert "data_token_capacity" in kernel_class.problem_desc_require()
 
 
@@ -663,6 +690,16 @@ def test_forward_kernel_tuning_public_contract_and_phase_scope():
     for fc2_bulk_store in ("off", "auto", 1, 2, 4, 8):
         assert MoeEpTuningConfig(fc2_bulk_store=fc2_bulk_store).fc2_bulk_store == fc2_bulk_store
     assert MoeEpTuningConfig(mixed_cga=True).mixed_cga is True
+    assert baseline.shared_expert_token_back_warps is None
+    for warps in (2, 4, 8):
+        tuning = MoeEpTuningConfig(shared_expert_token_back_warps=warps)
+        assert _moe_ep_config(**_forward_config(), training_forward_tuning=tuning).training_forward_tuning is tuning
+        for phase in ("inference_tuning", "training_backward_tuning"):
+            with pytest.raises(ValueError, match=rf"{phase}\.shared_expert_token_back_warps"):
+                _moe_ep_config(**_forward_config(), **{phase: tuning})
+    for invalid in (True, False, 0, 3, 16, "8", 8.0):
+        with pytest.raises(ValueError, match="shared_expert_token_back_warps"):
+            MoeEpTuningConfig(shared_expert_token_back_warps=invalid)
 
     with pytest.raises(ValueError, match="scheduling must be one of"):
         MoeEpTuningConfig(scheduling="cluster_launch_control")
@@ -1371,7 +1408,7 @@ def test_inference_ep_asymmetric_overflow_policy(
 
 @pytest.mark.L1
 @pytest.mark.gpu_exclusive
-@pytest.mark.parametrize("mismatch", ["drop_on_overflow", "forward_tuning"])
+@pytest.mark.parametrize("mismatch", ["drop_on_overflow", "forward_tuning", "small_pool"])
 def test_inference_ep2_rejects_overflow_policy_mismatch(tmp_path, mismatch):
     world_size = 2
     _require_distributed_sm107(world_size)
@@ -2263,3 +2300,31 @@ def test_nvshmem_uid_broadcast_uses_subgroup_root_global_rank(
     assert broadcast_args["tensor"].device.type == "cpu"
     assert init_args["rank"] == 0
     assert init_args["nranks"] == 2
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_shared_forward_contract(monkeypatch):
+    from cudnn import MoeEp, MoeEpTrainingForwardOutputs, MoeEpTuningConfig
+    from cudnn.moe_ep._megamoe_backend.mxfp8 import _shared_forward
+    from cudnn.moe_ep._validation import shared_activation_scale_spec
+    from moe_ep.moe_ep_test_support import _training_config
+
+    prepare = inspect.signature(MoeEp.prepare_training).parameters
+    assert prepare["enable_shared_expert"].default is False
+    call = inspect.signature(MoeEp.training_forward).parameters
+    for name in ("shared_weights", "shared_activation_scale"):
+        assert call[name].kind == inspect.Parameter.KEYWORD_ONLY
+        assert call[name].default is None
+    out = MoeEpTrainingForwardOutputs(fc1_preact=torch.empty(0))
+    assert all(getattr(out, name) is None for name in ("shared_output", "shared_fc1_preact", "shared_fc1_a", "shared_fc1_sfa"))
+    config = _training_config(ep_size=4, num_experts=8, hidden_size=1280, max_tokens_per_rank=129, physical_recv_pool_rows=640, combine_format="bf16")
+    assert shared_activation_scale_spec(config) == ((256, 40), (40, 1), torch.float8_e8m0fnu, 16)
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 0))
+    with pytest.raises(NotImplementedError, match="SM107"):
+        _shared_forward.prepare_shared_forward(config, device)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 7))
+    public = replace(config.public_config, training_forward_tuning=MoeEpTuningConfig(scheduling="atomic"))
+    with pytest.raises(ValueError, match="shared_expert_token_back_warps"):
+        _shared_forward.prepare_shared_forward(replace(config, public_config=public), device)

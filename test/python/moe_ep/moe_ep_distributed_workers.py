@@ -472,6 +472,8 @@ def _distributed_inference_policy_mismatch_worker(
 
         if mismatch == "drop_on_overflow":
             overrides = {"drop_on_overflow": bool(rank % 2)}
+        elif mismatch == "small_pool":
+            overrides = {"physical_recv_pool_rows": 128, "token_padding_size": 256 if rank == 0 else 128}
         elif mismatch == "forward_tuning":
             overrides = {"inference_tuning": MoeEpTuningConfig(scheduling="atomic" if rank % 2 else "static")}
         else:
@@ -490,8 +492,13 @@ def _distributed_inference_policy_mismatch_worker(
         try:
             try:
                 op(*args)
-            except RuntimeError as exc:
-                assert "must match on every expert-parallel rank" in str(exc)
+            except (RuntimeError, ValueError) as exc:
+                if mismatch == "small_pool":
+                    assert "token_padding_block" in str(exc)
+                    if rank != 0:
+                        assert "rank 0" in str(exc)
+                else:
+                    assert "must match on every expert-parallel rank" in str(exc)
             else:
                 raise AssertionError(f"rank-mismatched {mismatch} reached the kernel")
         finally:
@@ -619,6 +626,34 @@ def _make_distributed_backward_inputs(
     ), grad_output
 
 
+def _check_sm_landing(state, group, rank, world, tokens):
+    """Reconstruct every active landing slot from the actual producer rows."""
+    rows, metadata, counts, landing = state.standalone_buffers[0][:4]
+    records = []
+    base = 0
+    for count in counts.tolist():
+        for offset, word in enumerate(metadata[base : base + count].tolist()):
+            records.append(((word >> 24) & 255, word & 65535, (word >> 16) & 255, bytes(rows[base + offset].cpu().numpy())))
+        base += (count + 127) // 128 * 128
+    all_rows = [records]
+    if group is not None:
+        all_rows = [None] * world
+        dist.all_gather_object(all_rows, records, group=group)
+
+    def check():
+        active = landing[:tokens].cpu().numpy()
+        seen = set()
+        for peer in all_rows:
+            for source, token, slot, row in peer:
+                if source == rank:
+                    assert (token, slot) not in seen
+                    seen.add((token, slot))
+                    assert row == bytes(active[token, slot]), (rank, token, slot)
+        assert len(seen) == tokens * landing.shape[1]
+
+    _check_training_on_all_ranks(group, check)
+
+
 def _run_combine_wgrad_case(
     *,
     device,
@@ -634,6 +669,9 @@ def _run_combine_wgrad_case(
     cover_boundaries=False,
     rank_dedup=None,
     check_contracts=False,
+    sm_dispatch=False,
+    sm_clusters=None,
+    record_metrics=None,
 ):
     """Compare the real fused entry with independent and legacy training steps."""
 
@@ -664,6 +702,9 @@ def _run_combine_wgrad_case(
     gates = args[4]
     if small_pool:
         route.copy_(_combine_small_pool_routes(rank, device))
+    if sm_clusters is not None:
+        # All sources target one expert twice. Keep the two top-k slots distinct.
+        route.zero_()
     swapped = route.flip(1).contiguous()
     if not small_pool:
         swapped.add_(1)
@@ -692,11 +733,12 @@ def _run_combine_wgrad_case(
 
     weights = _fixed_training_weights(args)
 
-    def make_op(fused):
+    def make_op(fused, sm=False):
         tuning = MoeEpTuningConfig(
-            dgrad_optimization="rolling" if rank_dedup else "baseline",
+            dfc2_role_clusters=sm_clusters if sm else None,
+            dgrad_optimization="sm_specialized" if sm else ("rolling" if rank_dedup else "baseline"),
             input_dedup_mode="rank" if rank_dedup else "off",
-            token_back_mode="standalone_warps" if rank_dedup and not fused else "epi_warps",
+            token_back_mode="standalone_warps" if rank_dedup and not fused and not sm else "epi_warps",
         )
         return MoeEp(
             _moe_ep_config(
@@ -721,6 +763,63 @@ def _run_combine_wgrad_case(
     def select(case):
         route.copy_(routes[case])
         gates.copy_(weights_per_route[case])
+
+    def measure(op, native, outputs, gradients, consumer):
+        if record_metrics is None:
+            return
+        from cudnn.moe_ep._autotune import benchmark_candidate, synchronize_candidate
+
+        select(0)
+        forward, backward = outputs
+        op.training_forward(args[0], route, gates, weights=native[0], out=forward)
+        kwargs = dict(
+            weights=native[1],
+            fc1_preact=forward.fc1_preact,
+            fc1_a=forward.fc1_a,
+            fc1_sfa=forward.fc1_sfa,
+            valid_route_counts=forward.valid_route_counts,
+            expert_offsets=forward.expert_offsets,
+            out=backward,
+        )
+
+        def run():
+            if consumer == "fused":
+                op.training_backward_with_wgrad(grad, route, gates, **kwargs, wgrad_out=gradients)
+            else:
+                _, _, operands = op.training_backward(grad, route, gates, **kwargs)
+                if consumer == "independent":
+                    op.training_wgrad(operands, out=gradients)
+
+        run()
+        synchronize_candidate(device=device, group=ep_group)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                run()
+            graph.replay()
+            synchronize_candidate(device=device, group=ep_group)
+            median, samples = benchmark_candidate(graph.replay, device=device, group=ep_group, timed_iters=10)
+        finally:
+            graph.reset()
+        state = op._training_state
+        workspace = state._workspace
+        kernel = state.backward_prepared.kernel
+        record_metrics(
+            f"{op.training_backward_tuning.dgrad_optimization}-{consumer}-rank_dedup={rank_dedup}-requested_k={sm_clusters}",
+            dict(
+                ep=world,
+                rank=rank,
+                tokens=len(route),
+                hidden=hidden,
+                intermediate=intermediate,
+                combine=combine_format,
+                clusters=kernel.launch_cluster_count,
+                k=kernel.sm_dfc2_role_clusters,
+                workspace_bytes=workspace.local_layout.total_bytes + workspace.symmetric_layout.total_bytes,
+                median_ms=median,
+                slow_rank_ms=samples,
+            ),
+        )
 
     baseline = []
     with make_op(False) as legacy:
@@ -747,10 +846,80 @@ def _run_combine_wgrad_case(
             baseline.append(tuple(value.clone() for value in (y, dx, dprob, gradients.fc1, gradients.fc2)))
         torch.cuda.synchronize(device)
 
-    with make_op(True) as op:
+        measure(legacy, native, outputs, gradients, "dx")
+        measure(legacy, native, outputs, gradients, "independent")
+
+    if sm_dispatch:
+        with make_op(False, sm=True) as ordinary:
+            native, outputs, gradients = buffers(ordinary, False)
+            state = ordinary._training_state
+            kernel = state.backward_prepared.kernel
+            assert kernel.sm_specialized_dispatch and kernel.token_back_mode is None
+            assert state.standalone_prepared is not None and state.combine_prepared is None
+            assert kernel.sm_dfc2_role_clusters == (sm_clusters or kernel.launch_cluster_count // 2)
+
+            def ordinary_step():
+                _poison_training_outputs_for_test(*outputs)
+                return _run_stateless_training_step(ordinary, args, grad, native, outputs)
+
+            # Check dx before asking for any weight gradient. Only take host
+            # assertions after the last collective launch on all ranks.
+            snapshots = []
+            for case in range(2):
+                select(case)
+                y, dx, dprob, operands = ordinary_step()
+                result = tuple(t.clone() for t in (y, dx, dprob))
+                _check_sm_landing(state, ep_group, rank, world, dx.shape[0])
+                ordinary.training_wgrad(operands, out=gradients)
+                dw = (gradients.fc1.clone(), gradients.fc2.clone())
+                ordinary.training_wgrad(operands, out=gradients, accumulate=True)
+                snapshots.append((result, dw, (gradients.fc1.clone(), gradients.fc2.clone())))
+            graph = torch.cuda.CUDAGraph()
+            try:
+                # Delay one nonempty receiver after push, before reading landing.
+                # The next replay on peers must wait for this reader to release it.
+                consumer = state.standalone_prepared
+
+                def delayed_reduce(*launch_args):
+                    torch.cuda._sleep(500000)
+                    consumer.reduce(*launch_args)
+
+                capture_consumer = replace(consumer, reduce=delayed_reduce) if world > 1 and rank == 1 else consumer
+                with patch.object(state, "standalone_prepared", capture_consumer), torch.cuda.graph(graph):
+                    captured = ordinary_step()[:3]
+                replayed = []
+                for index in range(replays):
+                    if (rank + index) % 3 == 0:
+                        time.sleep(0.002)
+                    select(index % 2)
+                    graph.replay()
+                    replayed.append(tuple(t.clone() for t in captured))
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+            def check_ordinary():
+                for case, (result, dw, accumulated) in enumerate(snapshots):
+                    _assert_matches_reference(result[0], independent[case][0])
+                    _assert_backward_matches(result[1:], independent[case][1:3], routes[case])
+                    for actual, twice, ref in zip(dw, accumulated, independent[case][3:], strict=True):
+                        torch.testing.assert_close(actual.float(), ref.float(), rtol=0.1, atol=0.1)
+                        torch.testing.assert_close(twice.float(), 2 * actual.float(), rtol=0.1, atol=0.1)
+                for index, result in enumerate(replayed):
+                    case = index % 2
+                    _assert_backward_matches(result[1:], independent[case][1:3], routes[case])
+
+            _check_training_on_all_ranks(ep_group, check_ordinary)
+            measure(ordinary, native, outputs, gradients, "dx")
+            measure(ordinary, native, outputs, gradients, "independent")
+
+    with make_op(True, sm=sm_dispatch) as op:
         native, outputs, gradients = buffers(op, True)
         forward, backward = outputs
         producer = op._training_state.backward_prepared.kernel
+        assert producer.sm_specialized_dispatch == sm_dispatch
+        if sm_dispatch:
+            assert producer.sm_dfc2_role_clusters == (sm_clusters or producer.launch_cluster_count // 2)
         assert producer.token_back_mode is None
         assert producer.input_dedup_mode == ("rank" if rank_dedup else "off")
         assert op._training_state.combine_prepared.entry.fused.wgrad.dw1.a_major_mode.name == "MN"
@@ -793,7 +962,7 @@ def _run_combine_wgrad_case(
             if small_pool:
                 counts = (128, 1) if rank == 0 else (65, 64)
                 assert tuple(op._training_state.combine_buffers.counts.tolist()) == counts
-                assert op._execution_state.resolved_config.receive_capacity.training_logical_route_capacity == 129
+                assert op.physical_recv_pool_rows == 256
                 assert op._training_state.views(token_count=tokens).scratch.backward_overflow.item() == 0
         torch.cuda.synchronize(device)
         if ep_group is not None:
@@ -832,10 +1001,10 @@ def _run_combine_wgrad_case(
                     assert all(value.count_nonzero().item() == 0 for value in (*actual[3:5], *actual[5:7]))
             for case, actual in snapshots:
                 reference = eager[case]
-                outputs = ((0, "y"), (1, "dx"), (3, "dW1"), (4, "dW2"), (5, "dW1 ends"), (6, "dW2 ends"))
+                replay_fields = ((0, "y"), (1, "dx"), (3, "dW1"), (4, "dW2"), (5, "dW1 ends"), (6, "dW2 ends"))
                 assert_bitwise(
-                    {name: actual[index] for index, name in outputs},
-                    {name: reference[index] for index, name in outputs},
+                    {name: actual[index] for index, name in replay_fields},
+                    {name: reference[index] for index, name in replay_fields},
                     label=f"Combine–WGrad replay case {case}",
                 )
                 torch.testing.assert_close(actual[2], reference[2], rtol=1e-5, atol=1e-4)
@@ -850,6 +1019,7 @@ def _run_combine_wgrad_case(
                 raise AssertionError(f"Combine–WGrad checks failed on peers: {errors}")
         if error is not None:
             raise error
+        measure(op, native, outputs, gradients, "fused")
         if cover_boundaries:
             compiled = op._training_state.combine_callable
             select(0)
@@ -1178,6 +1348,7 @@ def _run_backward_reference_case(
     empty_source_rank: bool = False,
     graph_replay: bool = False,
     token_count: int = 2,
+    sm_drop: bool = False,
 ) -> None:
     """Run stateless training after the independent distributed oracle."""
 
@@ -1227,7 +1398,7 @@ def _run_backward_reference_case(
             grad_output = grad_output[:0]
         if dedup_peer_stride is not None:
             physical_recv_pool_rows = None
-    drop_on_overflow = dedup_peer_stride is None
+    drop_on_overflow = dedup_peer_stride is None or sm_drop
     num_experts = 2 * ep_size
 
     # Finish all collective reference work, including dense local dW, before
@@ -1328,9 +1499,14 @@ def _run_backward_reference_case(
             else:
                 tuning = op.training_backward_tuning
                 kernel = op._training_state.backward_prepared.kernel
-                assert kernel.token_back_mode == tuning.token_back_mode
+                if tuning.dgrad_optimization == "sm_specialized":
+                    assert kernel.sm_specialized_dispatch and kernel.token_back_mode is None
+                    assert kernel.sm_dfc2_role_clusters == tuning.dfc2_role_clusters
+                    assert kernel.token_comm.dispatch_pull_every_route == (tuning._effective_input_dedup_mode == "off")
+                else:
+                    assert kernel.token_back_mode == tuning.token_back_mode
+                    assert kernel.token_comm.input_dedup_mode == tuning._effective_input_dedup_mode
                 assert kernel.input_dedup_mode == tuning._effective_input_dedup_mode
-                assert kernel.token_comm.input_dedup_mode == tuning._effective_input_dedup_mode
                 destination = (ep_rank + dedup_peer_stride) % ep_size
                 assert (args[3] // 2 == destination).all()
                 assert (args[3][:, 0] != args[3][:, 1]).all()
@@ -1706,8 +1882,6 @@ def _check_ds3_profiles(outputs, resolved, expected) -> None:
     # The optimized profiles only reschedule work. With the same FP8 conversion as
     # baseline they must reproduce its bits; dprob may differ only by FP32 reduction order.
     for profile in ("rolling", "ds3_ep4_pattern"):
-        if resolved[profile]["use_scaled_cvt"] != resolved["baseline"]["use_scaled_cvt"]:
-            continue
         actual = outputs[profile]
         for name in ("y", "dx", "valid_route_counts", "expert_offsets"):
             _assert_same_bits(f"{profile} {name}", actual[name], baseline[name])

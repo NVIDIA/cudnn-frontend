@@ -217,7 +217,10 @@ def _prepare_case(
             device=device,
         )
         if rank == 0:
-            topk_idx.reshape(-1)[0] = pattern.num_experts // world_size
+            # Two nonempty experts on rank 0 need two padded blocks.
+            # Rank 1 receives one route and fits in its single block.
+            topk_idx[0, 0] = pattern.num_experts // world_size
+            topk_idx[0, 1] = 1
         topk_weights = args[4][:1].expand(token_count, -1).contiguous()
         args = (
             activation,
@@ -328,22 +331,15 @@ def _require_group_overflow(op: MoeEp, topk_idx: torch.Tensor, world_size: int) 
     invalid = (topk_idx < 0) | (topk_idx >= experts_per_rank * world_size)
     if bool(invalid.any().item()):
         raise ValueError("error-mode probe requires valid dense routing IDs")
-    destinations = torch.div(
-        topk_idx.reshape(-1).to(torch.int64),
-        experts_per_rank,
-        rounding_mode="floor",
-    )
-    receive_counts = torch.bincount(destinations, minlength=world_size)
-    dist.all_reduce(receive_counts, op=dist.ReduceOp.SUM)
-    logical_limit = int(config.max_recv_size_per_rank)
-    counts = tuple(int(count) for count in receive_counts.cpu().tolist())
-    _runtime_debug(
-        "probe.error.route-preflight",
-        logical_limit=logical_limit,
-        receive_counts=counts,
-    )
-    if not any(count > logical_limit for count in counts):
-        raise ValueError("error-mode routing must overflow at least one receiving rank: " f"receive_counts={counts}, logical_limit={logical_limit}")
+    counts = torch.bincount(topk_idx.reshape(-1).long(), minlength=experts_per_rank * world_size)
+    dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+    block = config.token_padding_block
+    padded = ((counts + block - 1) // block * block).view(world_size, experts_per_rank).sum(dim=1)
+    required = tuple(int(count) for count in padded.cpu().tolist())
+    capacity = config.physical_recv_pool_size // block * block
+    _runtime_debug("probe.error.route-preflight", capacity=capacity, required=required)
+    if max(required) <= capacity:
+        raise ValueError(f"error-mode routing must overflow at least one receiving rank: required={required}, capacity={capacity}")
 
 
 def _run_error_mode_assert_probe(

@@ -90,6 +90,14 @@ def _dgrad_selector_kwargs(
     ``"auto"`` defaults, so the profile pins both explicitly.
     """
 
+    if config.dgrad_optimization == "sm_specialized":
+        return dict(
+            schedule_mode="phase_interleave",
+            input_dedup_mode=config.input_dedup_mode,
+            token_in_async_flags=True,
+            dispatch_mode="sm_specialized",
+            dfc2_role_clusters=config.dfc2_role_clusters,
+        )
     ds3 = config.dgrad_optimization == "ds3_ep4_pattern"
     return {
         "schedule_mode": "grouped" if config.dgrad_optimization == "baseline" else "phase_interleave",
@@ -123,16 +131,15 @@ def _blackwell_dgrad_selector_kwargs(
 
 
 # Upstream fields each public profile must resolve to. The phase-interleaved
-# profiles carry upstream's tuned schedule bundle (dfc1_m_group, use_scaled_cvt).
+# profiles carry upstream's tuned schedule bundle (dfc1_m_group).
 _RESOLVED_DGRAD_PROFILES = {
-    "baseline": {"schedule_mode": "grouped", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 1, "use_scaled_cvt": False},
-    "rolling": {"schedule_mode": "phase_interleave", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 16, "use_scaled_cvt": True},
+    "baseline": {"schedule_mode": "grouped", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 1},
+    "rolling": {"schedule_mode": "phase_interleave", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 16},
     "ds3_ep4_pattern": {
         "schedule_mode": "phase_interleave",
         "input_dedup_mode": "rank",
         "token_in_async_flags": True,
         "dfc1_m_group": 16,
-        "use_scaled_cvt": True,
     },
 }
 # On Blackwell, ``optimized`` keeps M1 traversal and every profile keeps the
@@ -144,12 +151,10 @@ _BLACKWELL_RESOLVED_DGRAD_PROFILES = {
         "dgrad_optimization_profile": "optimized",
         **_RESOLVED_DGRAD_PROFILES["rolling"],
         "dfc1_m_group": 1,
-        "use_scaled_cvt": False,
     },
     "ds3_ep4_pattern": {
         "dgrad_optimization_profile": "ds3_ep4_v1",
         **_RESOLVED_DGRAD_PROFILES["ds3_ep4_pattern"],
-        "use_scaled_cvt": False,
     },
 }
 
@@ -162,7 +167,32 @@ def _validate_resolved_dgrad_profile(
     """Reject drift between the MoeEP profile and upstream resolution."""
 
     profiles = _BLACKWELL_RESOLVED_DGRAD_PROFILES if kernel_architecture.uses_blackwell_dgrad else _RESOLVED_DGRAD_PROFILES
-    expected = profiles[config.dgrad_optimization]
+    if config.dgrad_optimization == "sm_specialized":
+        if kernel_architecture.uses_blackwell_dgrad:
+            raise NotImplementedError("sm_specialized dispatch requires Rubin SM107")
+        from ..cutedsl_src.communication.nvlink_domain.sm_dispatch.plan import SmDispatchRolePlan
+
+        roles = SmDispatchRolePlan.build(config.launch_cluster_count, requested=config.dfc2_role_clusters)
+        if not (
+            kernel.sm_specialized_dispatch
+            and kernel.sm_dfc2_role_mask == roles.role_mask
+            and kernel.group_hint == config.launch_cluster_count
+            and kernel.mma_tiler_mnk == (256, 256, 128)
+            and kernel.cluster_shape_mnk == (2, 1, 1)
+            and kernel.use_2cta_instrs
+            and kernel.load_balance_mode == "atomic_counter"
+            and kernel.token_in_transfer_warp_count == 3
+            and kernel.dfc2_d_pipe_stages == 2
+            and kernel.sm_dfc2_role_clusters == config.dfc2_role_clusters
+            and kernel.launch_cluster_count == config.launch_cluster_count
+            and kernel.token_comm.dispatch_pull_every_route == (config.input_dedup_mode == "off")
+            and kernel.flag_batch == 1
+            and kernel.epi_flag_batch == (1, None)
+        ):
+            raise RuntimeError("sm_specialized dispatch resolved to an incompatible role split or transport")
+        expected = {"schedule_mode": "phase_interleave", "dfc1_m_group": 16, "token_in_async_flags": True}
+    else:
+        expected = profiles[config.dgrad_optimization]
     if not kernel_architecture.uses_blackwell_dgrad:
         expected = {**expected, "input_dedup_mode": config.input_dedup_mode}
     resolved_dgrad = kernel.resolved_dgrad_config
@@ -213,7 +243,6 @@ def prepare_backward_kernel(
             local_rank=0,
             num_topk=config.top_k,
             max_tokens_per_rank=config.max_tokens_per_rank,
-            max_recv_size_per_rank=config.max_recv_size_per_rank,
             data_token_capacity=config.physical_recv_pool_size,
             hidden=config.hidden,
             launch_cluster_count=config.launch_cluster_count,
@@ -242,6 +271,8 @@ def prepare_backward_kernel(
         actual, expected = getattr(kernel, name), getattr(config, name)
         if actual != expected:
             raise RuntimeError(f"MegaMoE backward {name} resolved to {actual!r}, expected {expected!r}")
+    if not kernel_architecture.uses_blackwell_dgrad and config.dgrad_optimization != "sm_specialized" and kernel.sm_specialized_dispatch:
+        raise RuntimeError("Rubin warp dispatch unexpectedly resolved to sm_specialized")
     _validate_resolved_dgrad_profile(config, kernel, kernel_architecture)
     local_bytes, shared_bytes = kernel.get_workspace_sizes()
     local_zero, shared_zero = kernel.require_zero_workspace_leading_bytes
@@ -400,6 +431,8 @@ def compile_backward_or_get(
         prepared.architecture,
         signature,
     )
+    if prepared.config.dgrad_optimization == "sm_specialized":
+        key += (prepared.kernel.sm_dfc2_role_mask,)
     with _COMPILE_LOCK:
         cached = _COMPILE_CACHE.get(key)
         if cached is not None:
