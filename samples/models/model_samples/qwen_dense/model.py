@@ -254,6 +254,10 @@ class PromptPass:
     table_source = "model_samples/qwen_dense/configs.py"
     max_rows = configs.PASS_ROWS  # of a pass, sequences x tokens per sequence: the family's, or the smaller number a view was made with
     page = configs.ATTENTION_PAGE  # the positions a chunk border is a multiple of
+    #: the blocks whose bf16 copies a chain of ANOTHER block of a pass multiplies on: the chain of an attention layer
+    #: (``attention.prompt``) holds both of its projections.  The load of a run with a pass keeps these copies whatever
+    #: serves the projections' own calls (``Session.uncopied_weights``)
+    chain_copies = ("projection.fp8.in", "projection.fp8.out")
 
     def __init__(self, model: "QwenDense", pass_rows: Optional[int] = None):
         """``pass_rows``: the rows of a pass at most for the session this view is made for -- a whole number from one page
@@ -320,10 +324,17 @@ class PromptPass:
         """The call site of every call of ``wiring()``, by the names a step's calls have (``QwenDense.sites``)."""
         return _call_sites(self.geometry.layer_kinds, self.wiring())
 
+    def tokens_of(self, block: str, tokens: int) -> int:
+        """The tokens per sequence ``block`` is called with in a pass of ``tokens`` tokens per sequence: ``tokens``, and one
+        for the blocks of the head, which run on the last row of every sequence alone.  A plan of a pass selects the row
+        of a block, asks its entry whether it serves, makes its first use and compiles it at that count
+        (``blocks.plan``): the head of a pass of 8,192 rows is one row per sequence, never 8,192."""
+        return 1 if block in PASS_HEAD else tokens
+
     def rows(self, sequences: int, tokens: int) -> Tuple[int, ...]:
         """The rows of every call of ``wiring()`` in a pass of ``tokens`` tokens per sequence: ``sequences x tokens``, and
         ``sequences`` for the calls of the head."""
-        return tuple(sequences if block in PASS_HEAD else sequences * tokens for block, _ in self.wiring())
+        return tuple(sequences * self.tokens_of(block, tokens) for block, _ in self.wiring())
 
 
 @dataclass
@@ -337,6 +348,7 @@ class QwenDense:
     regimes = configs.REGIMES
     first_launch_reserve = configs.FIRST_LAUNCH_RESERVE
     logits_band_units = configs.LOGITS_BAND_UNITS
+    logits_band_layers = configs.LOGITS_BAND_VALIDATED_LAYERS  # the deepest model that band is a gate for (``tie_out.logits_band``)
     table_source = "model_samples/qwen_dense/configs.py"
     checked_stacks = configs.CHECKED_STACKS  # the stacks a run of which always checks its kernels
     attention_page = configs.ATTENTION_PAGE  # positions per page of the paged attention cache: where a timed run is judged
@@ -498,6 +510,13 @@ class QwenDense:
         """What the record of a prompt that is fed in passes holds for ``rows`` parts, in bytes: per part and sequence the
         logits behind the part's last token (bf16) and the id fed there and the id chosen (int32 each)."""
         return rows * sequences * (2 * self.geometry.vocab + 8)
+
+    def pass_rows_bytes(self, sequences: int, tokens: int) -> int:
+        """What a prompt pass of ``sequences x tokens`` rows hands back where it hands back every row
+        (``prompt_pass(every_row=True)``), in bytes: its final-norm rows, bf16 -- the pass's own tensor, which its
+        caller holds behind the pass while a drafter writes its cache of the part from them.  Arithmetic on the one
+        tensor, with no headroom: 83,886,080 bytes (80 MiB) for a pass of 8,192 rows at the published width."""
+        return 2 * sequences * tokens * self.geometry.hidden
 
     def pass_bytes(self, sequences: int, tokens: int) -> int:
         """What a prompt pass of ``sequences x tokens`` rows on reference chains needs on the device beyond what is held, in
@@ -1061,11 +1080,13 @@ class QwenDense:
         return next_ids, logits
 
     # ------------------------------------------------------------------ one prompt pass
-    def prompt_pass(self, call, weights: Weights, state, ids, tokens: int):
+    def prompt_pass(self, call, weights: Weights, state, ids, tokens: int, every_row: bool = False):
         """One prompt pass: a chunk of ``tokens`` tokens of every sequence at once.  ``ids`` ``[sequences x tokens]`` int32 on
         the device, sequence by sequence -> ``(next ids [sequences] int32, logits [sequences, vocabulary])`` behind the
         last token of every sequence.  ``call(block, layer, *operands)`` runs one block of the pass's plan
-        (``prompt()``).
+        (``prompt()``).  With ``every_row`` the final-norm rows of every row of the pass are handed back as a third
+        result, ``[sequences x tokens, hidden]`` bf16, sequence by sequence: what a drafter writes its cache of the
+        part from.  They are the pass's own tensor and no buffer of the state: the next pass does not write them.
 
         The chunk stands at the state's position, and the pass leaves the state where ``tokens`` decode steps over the
         same ids leave it: every linear-attention layer's recurrent state and history in the slot of its sequence, the
@@ -1107,4 +1128,4 @@ class QwenDense:
         state.pass_hidden.copy_(normed.unflatten(0, (state.sequences, tokens))[:, -1])
         state.hidden, state.greedy = state.pass_hidden, next_ids
         state.position = position + tokens
-        return next_ids, logits
+        return (next_ids, logits, normed) if every_row else (next_ids, logits)

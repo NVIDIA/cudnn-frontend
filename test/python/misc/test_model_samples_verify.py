@@ -107,13 +107,15 @@ def _a_block_asks_for_a_page(page=PAGE, key="torch_ref.attention_prepare"):
         providers.factories = registry
 
 
-def _pair(sequences, tokens, steps=32, page=None):
+def _pair(sequences, tokens, steps=32, page=None, layers=None):
     """A decode session that has run ``steps`` decode steps, and a verify session of ``tokens`` tokens per sequence on its
     weights: the reference stack on the CPU.  ``page``: the verify session's attention cache is paged (a block of its
-    plan asks for pages of that many positions); the decode session's stays plain."""
+    plan asks for pages of that many positions); the decode session's stays plain.  ``layers``: the tiny widths with
+    that many layers, the last ones of the published order."""
     from model_samples import Session, TextIO
+    from model_samples.qwen_dense import Geometry
 
-    model = _tiny_model()
+    model = _tiny_model() if layers is None else _tiny_model(Geometry().layer_kinds[-layers:])
     text = TextIO.synthetic(model.geometry.vocab)
     decode = Session(model, text, sequences=sequences, stack="reference", device="cpu", capacity=steps + tokens)
     verify = Session(model, text, sequences=sequences, stack="reference", device="cpu", capacity=steps + tokens, share=decode, tokens=tokens)
@@ -1675,16 +1677,18 @@ def test_a_row_that_hands_a_call_site_on_and_the_parts_of_its_block():
 
 
 # ---------------------------------------------------------------- one session for the prompt's decode steps and the verify steps
-def _speculative(sequences, drafted, new=24, prompt=5, drafter=None, page=None, **more):
+def _speculative(sequences, drafted, new=24, prompt=5, drafter=None, page=None, layers=None, **more):
     """A plain session and a session built with ``draft_tokens=drafted`` on its weights -- the reference stack on the CPU,
     the tiny geometry -- both loaded; the prompts; and the plain run's new tokens of every sequence (``new`` and the
     ``drafted - 1`` more the last window reads): ``(plain, session, prompts, stream)``.  ``drafter``: what makes the
     session's drafter from the model (``QwenDenseDrafter.seeded``, or a wrong one's); left out, the session has none.
     ``page``: the session's attention cache is paged -- a block of both of its plans asks for pages of that many
-    positions -- while the plain session's stays plain."""
+    positions -- while the plain session's stays plain.  ``layers``: the tiny widths with that many layers, the last
+    ones of the published order."""
     from model_samples import Session, TextIO
+    from model_samples.qwen_dense import Geometry
 
-    model = _tiny_model()
+    model = _tiny_model() if layers is None else _tiny_model(Geometry().layer_kinds[-layers:])
     if drafter is not None:
         more["drafter"] = drafter(model)
     text = TextIO.synthetic(model.geometry.vocab)
@@ -1957,6 +1961,59 @@ def test_the_first_kept_token_that_differs_is_named_by_its_number_and_its_sequen
     assert f"(the first that differs is {named});" in line, line
 
 
+def test_the_token_lines_of_both_comparisons_report_the_distance_above_the_validated_depth(monkeypatch):
+    """The ``tokens`` line of a verify comparison and of a speculative one stand on the token check of a run, so they hold the
+    family's logits band as deep as it is validated (``configs.LOGITS_BAND_VALIDATED_LAYERS``).  With one layer more
+    both print the distance beside the band as REPORTED and hold; a token that is not the decode step's fails the line
+    of either there, as it does below that depth."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    reason = f"declared; a gate up to {depth} layers: at {depth + 1} layers the distance is reported and the greedy tokens stay gated]"
+    endings = ((depth, "declared]    PASS"), (depth + 1, f"{reason}    REPORTED"))
+
+    def another_token(session, behind=-1):
+        run = type(session)._run
+
+        def other(self, plan, tokens, ids):
+            next_ids, logits = run(self, plan, tokens, ids)
+            if self is session and self.state.position > behind:
+                next_ids = (next_ids + 1) % 272
+            return next_ids, logits
+
+        return other
+
+    # a verify comparison: the same arithmetic at the same shapes on the reference stack, so the distance is 0 at any depth
+    for layers, ending in endings:
+        decode, verify = _pair(1, 3, steps=12, layers=layers)
+        checks = tie_out.verify_checks(verify, decode)
+        line = _line(checks, "tokens")
+        assert checks.ok and line.endswith(ending) and "largest logit distance 0 = 0.00 bf16 units" in line, checks.text()
+    decode, verify = _pair(1, 3, steps=12, layers=depth + 1)
+    monkeypatch.setattr(type(verify), "_run", another_token(verify))  # every token of the verify steps one id further
+    checks = tie_out.verify_checks(verify, decode)
+    monkeypatch.undo()
+    line = _line(checks, "tokens")
+    assert not checks.ok and line.endswith(f"{reason}    FAIL"), checks.text()
+    assert "  tokens            0 of " in line and "; 0 of " in line and "largest logit distance 0 = 0.00 bf16 units" in line, line
+
+    # a speculative comparison
+    for layers, ending in endings:
+        plain, session, prompts, stream = _speculative(1, 2, new=12, layers=layers)
+        _, scheduled = _scheduled_loop(session, prompts, stream, new=12)
+        checks = tie_out.speculative_checks(session, plain, scheduled)
+        assert checks.ok and _line(checks, "tokens").endswith(ending), checks.text()
+    plain, session, prompts, stream = _speculative(1, 2, new=12, layers=depth + 1)
+    _, scheduled = _scheduled_loop(session, prompts, stream, new=12)
+    monkeypatch.setattr(type(plain), "_run", another_token(plain, behind=5))  # the decode session, behind the prompt: another token at every step
+    checks = tie_out.speculative_checks(session, plain, scheduled)
+    monkeypatch.undo()
+    line = _line(checks, "tokens")
+    assert not checks.ok and line.endswith(f"{reason}    FAIL"), checks.text()
+    assert "  tokens            0 of " in line and "(the first that differs is kept token 1);" in line, line
+
+
 WRONG_LOOPS = {
     "the kept count forgotten": ("kept state", "LAYER 0 IS FED THE SAME BYTES BY BOTH RUNS"),
     "two states": ("prompt", "is the decode session's bytes in 0 of 3 layers"),
@@ -2120,6 +2177,29 @@ def test_a_wrong_loop_fails_the_line_that_sees_it(monkeypatch, defect):
     elif failing in ("position", "prompt", "rejected rows"):  # integers and bytes: the lines beside the token comparison, each for one thing
         others = {"position", "prompt", "rejected rows"} - {failing}
         assert all(_line(checks, name).endswith("    PASS") for name in others), f"{defect}: only its own line of the three fails\n{checks.text()}"
+
+
+def test_a_token_its_step_did_not_choose_fails_the_tokens_line_above_the_validated_depth():
+    """The greedy rule of a speculative run stands on no distance: a loop that keeps a drafted token its own step did not
+    choose is no rounding at any depth.  With one layer more than the logits band is validated at
+    (``configs.LOGITS_BAND_VALIDATED_LAYERS``) the ``tokens`` line of the speculative comparison fails on such a loop as
+    it does at that depth, where the token check itself has nothing to hold against it: every kept token is the one the
+    decode steps of the same tokens give, and the logits are their bytes."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    reason = f"declared; a gate up to {depth} layers: at {depth + 1} layers the distance is reported and the greedy tokens stay gated]"
+    for layers, band in ((depth, "declared]"), (depth + 1, reason)):
+        plain, session, prompts, stream = _speculative(1, 2, new=12, layers=layers)
+        _, scheduled = _scheduled_loop(session, prompts, stream, new=12, keep=_keep_what_the_schedule_says)  # every step keeps one drafted token too many
+        checks = tie_out.speculative_checks(session, plain, scheduled)
+        line = _line(checks, "tokens")
+        assert not checks.ok and line.endswith(f"{band}    FAIL"), f"{layers} layers:\n{checks.text()}"
+        equal, kept = (int(count) for count in line.split("  tokens  ", 1)[1].split(" kept tokens equal to those of the decode steps", 1)[0].split(" of "))
+        greedy, of = (int(count) for count in line.split("(none differs); ", 1)[1].split(" are the greedy token of the session's own step", 1)[0].split(" of "))
+        assert equal == kept == of and greedy < kept, f"every kept token the decode steps', and not every one its own step's greedy token: {line}"
+        assert f"{kept} of {kept} decidable greedy tokens equal; 0 near-ties" in line and "largest logit distance 0 = 0.00 bf16 units" in line, line
 
 
 def test_what_a_session_with_draft_tokens_refuses():
