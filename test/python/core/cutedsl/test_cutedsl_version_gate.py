@@ -16,7 +16,7 @@ import torch
 import cudnn
 from cudnn.frost import buffers
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _FLOOR = ".".join(str(x) for x in buffers.CUTEDSL_MIN_VERSION)
 

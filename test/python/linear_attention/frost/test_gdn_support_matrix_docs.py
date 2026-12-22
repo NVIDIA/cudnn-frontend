@@ -18,7 +18,7 @@ from cudnn.linear_attention.frost.kernel import gdn_verify_fused_config as kvcfg
 from test_gdn_decode_fused import _binding_args, make_operands as decode_operands  # noqa: E402  (the suite's operand builders)
 from test_gdn_verify_fused import make_operands as verify_operands  # noqa: E402
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 SM100_READING = (kvcfg.SM100_SMEM_PER_SM_BYTES, kvcfg.SM100_SMEM_OPTIN_BYTES)  # 233,472 / 232,448: the cc 10.0 part validated
 SM120_READING = (kvcfg.SM120_SMEM_PER_SM_BYTES, kvcfg.SM120_SMEM_OPTIN_BYTES)  # 102,400 / 101,376: the cc 12.0 part validated

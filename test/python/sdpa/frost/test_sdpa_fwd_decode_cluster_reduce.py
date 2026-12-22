@@ -25,7 +25,7 @@ from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import contract as single_q
 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab import contract as fp8_swap_ab
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 OFFERED = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()

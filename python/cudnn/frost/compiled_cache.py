@@ -93,6 +93,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import tempfile
 import threading
 import uuid
@@ -611,6 +612,50 @@ def _try_load(entry: Path, key: str, symbol: str):
         return None
 
 
+#: ``e_machine`` of a CUDA device image (ELF64), which an exported host object embeds for its kernels.
+_EM_CUDA = 190
+
+
+def device_binary(compiled: Any) -> Optional[bytes]:
+    """The device image (cubin) of a kernel :func:`compile_cached` returned, for driver queries such as its register
+    count; None when the object carries none.
+
+    A reloaded entry's host object embeds the device image of its kernels, whose first CUDA ELF this returns. An
+    in-process object (the cache disabled, or a kernel it does not persist) returns its ``CUBIN`` artifact, which the DSL
+    keeps only when compiled with ``--keep-cubin``."""
+    entry = getattr(compiled, "_compiled_cache_entry", None)
+    if entry is None:
+        artifacts = getattr(compiled, "artifacts", None)
+        return getattr(artifacts, "CUBIN", None)
+    try:
+        data = (Path(entry) / _OBJECT).read_bytes()
+    except OSError:
+        return None
+    at = 0
+    while (at := data.find(b"\x7fELF", at)) >= 0:
+        if len(data) - at >= 64 and data[at + 4] == 2 and int.from_bytes(data[at + 18 : at + 20], "little") == _EM_CUDA:
+            return _elf_image(data, at)
+        at += 4
+    return None
+
+
+def _elf_image(data: bytes, at: int) -> Optional[bytes]:
+    """The ELF64 image starting at ``data[at]``: through the end of its program headers, section headers and the
+    contents of every section that occupies file space. None if a header runs past ``data``."""
+    phoff, shoff = struct.unpack_from("<QQ", data, at + 32)
+    phentsize, phnum, shentsize, shnum = struct.unpack_from("<HHHH", data, at + 54)
+    end = max(at + phoff + phentsize * phnum, at + shoff + shentsize * shnum)
+    if end > len(data):
+        return None
+    for i in range(shnum):
+        header = at + shoff + i * shentsize
+        (kind,) = struct.unpack_from("<I", data, header + 4)
+        offset, size = struct.unpack_from("<QQ", data, header + 24)
+        if kind != 8:  # SHT_NOBITS occupies no file space
+            end = max(end, at + offset + size)
+    return data[at:end] if end <= len(data) else None
+
+
 def _export(entry: Path, compiled: Any, key: str, symbol: str, manifest: Dict[str, str], wrapper: Dict[str, Any]) -> None:
     """Publish ``compiled`` under ``entry``: object first, record last (the commit marker)."""
     entry.mkdir(parents=True, exist_ok=True)
@@ -672,6 +717,13 @@ def _memo_device() -> Tuple[Optional[int], Optional[int]]:
             return None
 
     return ordinal(_dev.current_device), ordinal(_dev.ambient_device)
+
+
+def memo_device() -> Tuple[Optional[int], Optional[int]]:
+    """The device pair :func:`compile_cached` keys its in-process memo by. A cache placed in front of
+    :func:`compile_cached` adds this pair to its own key, so that it never returns one device context's object to
+    another."""
+    return _memo_device()
 
 
 def _locked_compile(cute, fn, args, kwargs):

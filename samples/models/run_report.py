@@ -19,7 +19,7 @@ import json
 import os
 import sys
 
-from run_options import SAMPLE_STACK, VALIDATION_STACKS
+from run_options import PROMPT_PASS, SAMPLE_STACK, VALIDATION_STACKS
 
 #: the ``"sample"`` value of a file a run writes (``--dump-tokens``, ``--dump-census``): of a plain run, of a run with draft tokens
 SAMPLE = "qwen_dense/00_decode"
@@ -88,15 +88,48 @@ def _launch_line(session, args) -> str:
     return f"launched from Python: {session.python_reason}"
 
 
-def _draft_launch_line(session, stack: str) -> str:
-    """The one line a run with draft tokens prints behind its load: its steps are launched from Python, and why -- the
-    stack is one for functional validation, or the session's own reason (a step of speculative decoding is not recorded)."""
+def _draft_launch_line(session, stack: str, no_capture: bool = False, mode: bool = False) -> str:
+    """The one line a run with draft tokens prints behind its load.  Where the session recorded its verify step: what
+    that sequence holds, what the recorded step of its prompt holds -- or why the prompt's steps are launched from
+    Python --, what the two recorded sequences of the drafter's passes hold, and what is launched from Python all the
+    same, with its count of block calls: one pass of the drafter in front of every prompt token but the first -- on
+    route ``prompt-pass`` in front of every part of the prompt but the first, and the drafter's call behind every
+    prompt pass, which like the pass itself is never recorded.  Where
+    the drafter's passes are not recorded they are named there too, with their count a step, and the line ends with
+    why.  Else that the steps are launched from Python, and why: the stack is one for functional validation, the
+    flag, or the session's own reason (``mode``: the performance mode, which says so in its report too)."""
+    if session.recorded is not None:
+        drafter, passes = session.drafter, session.draft_tokens
+        routed = getattr(session, "prefill_route", "") == PROMPT_PASS
+        steps = "the decode step of a part of one token of the prompt is" if routed else "the prompt's decode steps are"
+        prompt = session.recorded_prompt.text() if session.recorded_prompt is not None else f"{steps} launched from Python: {session.prompt_reason}"
+        front = "in front of every prompt token but the first"
+        if routed:  # the passes of the prompt and the drafter's call behind each are launched from Python, whatever is recorded
+            front = (
+                f"in front of every part of the prompt but the first, the prompt's passes and the drafter's call of {drafter.write_calls()} block "
+                "calls behind each of them"
+            )
+        calls = drafter.calls_per_pass()
+        if session.recorded_draft is not None and session.recorded_draft_first is not None:
+            return (
+                f"{session.recorded.text()}; {prompt}; {session.recorded_draft.text()}; {session.recorded_draft_first.text()}; launched from Python: "
+                f"one pass of the drafter of {drafter.body_calls()} block calls {front}, and no block call of a step "
+                "(--no-capture launches every block of every step from Python)"
+            )
+        return (
+            f"{session.recorded.text()}; {prompt}; launched from Python: the drafter's passes -- {passes} of {calls} block calls each in front "
+            f"of every verify step ({passes * calls} block calls a step) and one of {drafter.body_calls()} {front} "
+            f"(--no-capture launches every block of every step from Python); the drafter's passes are not recorded: {session.draft_reason}"
+        )
     if stack in VALIDATION_STACKS:
         return (
             f"launched from Python: {stack} is a functional-validation stack, taken by --stack alone -- what the checks compare against, "
             f"no step recorded, no speed stated; the sample's stack is {SAMPLE_STACK}"
         )
-    return f"launched from Python: {session.recordable()}"
+    if no_capture:
+        return "launched from Python: --no-capture"
+    why = session.python_reason or session.recordable()
+    return f"launched from Python: {why}" + ("; the performance mode's report says so, and calls no figure of it a controlled one" if mode else "")
 
 
 def _verdict(stack: str, passed: bool, judged: int, unobserved: str = "") -> str:
@@ -105,7 +138,8 @@ def _verdict(stack: str, passed: bool, judged: int, unobserved: str = "") -> str
     judged block on its reference row, compared the reference with itself: it reports ``RAN``.  So does a run that was
     asked to check its kernels and could not observe them (``unobserved``: why): its other checks held, the one it was
     asked for did not run.  A failed check is ``FAIL`` whatever else is true, on the reference stack too: a plain run
-    checks nothing there, and a run with draft tokens compares itself with decode steps on every stack."""
+    checks nothing there but the passes of a prompt fed on route ``prompt-pass``, which it holds against decode steps
+    on every stack, and a run with draft tokens compares itself with decode steps on every stack."""
     if not passed:
         return "FAIL"
     if stack == "reference":

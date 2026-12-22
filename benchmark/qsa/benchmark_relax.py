@@ -158,14 +158,14 @@ def main():
 
         def qsa_backward(**kwargs):
             options = dict(selection_mode="causal_topk", cu_seqlens=cu_seqlens, max_seq_len=max(lengths)) if args.causal_topk else {}
-            return qsa_indexed_backward(kwargs["grad_out"], q, k, v, kwargs["out_fp32"], kwargs["lse"], indices, 1 / 16, **options)
+            return qsa_indexed_backward(kwargs["grad_out"], q, k, v, kwargs["out"], kwargs["lse"], indices, 1 / 16, **options)
 
     def native_forward():
         return qsa_forward(**inputs)
 
     out_relax, ctx = relax_forward()
     native = native_forward()
-    back_inputs = dict(inputs, grad_out=grad, out_fp32=native["out_fp32"], lse=native["lse"])
+    back_inputs = dict(inputs, grad_out=grad, out=native["out"], lse=native["lse"])
     native_grads = qsa_backward(**back_inputs)
     relax_grads = grouped._Grouped.backward(ctx, grad)[:3]
     report = dict(
@@ -205,21 +205,23 @@ def main():
         checks={},
         timings={},
     )
-    names = ("out", "out_fp32", "lse", "dq", "dk", "dv")
+    names = ("out", "lse", "dq", "dk", "dv")
     actual_native = dict(zip(names, (*native, *native_grads)))
-    actual_relax = dict(zip(names, (out_relax, ctx.saved_tensors[-2], ctx.saved_tensors[-1].T.contiguous(), *relax_grads)))
+    actual_relax = dict(zip(names, (out_relax, ctx.saved_tensors[-1].T.contiguous(), *relax_grads)))
     report["checks"]["native_vs_relax"] = reference.compare(actual_relax, actual_native)
     expected_fwd = reference.forward_reference(**reference_inputs)
     for arm, actual in (("native", actual_native), ("relax", actual_relax)):
         # Test the exact saved state consumed by each backward separately.
-        expected_bwd = reference.backward_reference(**dict(reference_inputs, grad_out=grad, out_fp32=actual["out_fp32"], lse=actual["lse"]))
+        expected_bwd = reference.backward_reference(
+            **dict(reference_inputs, grad_out=grad, out=actual["out"] if arm == "native" else ctx.saved_tensors[-2], lse=actual["lse"])
+        )
         report["checks"][arm + "_vs_fp32"] = reference.compare(dict(zip(names, (*expected_fwd, *expected_bwd))), actual)
 
     def general_backward():
-        return qsa_indexed_backward(grad, q, k, v, native["out_fp32"], native["lse"], indices)
+        return qsa_indexed_backward(grad, q, k, v, native["out"], native["lse"], indices)
 
     if args.compare_general:
-        report["checks"]["general_vs_native"] = reference.compare(dict(zip(names[3:], native_grads)), dict(zip(names[3:], general_backward())))
+        report["checks"]["general_vs_native"] = reference.compare(dict(zip(names[2:], native_grads)), dict(zip(names[2:], general_backward())))
     report["passed"] = all(r["passed"] for group in report["checks"].values() for r in group.values())
     save(args.output, report)
     print("All pre-timing output checks:", report["passed"], flush=True)
@@ -254,7 +256,7 @@ def main():
 
     def native_forward_backward():
         saved = native_forward()
-        grads = qsa_backward(**dict(inputs, grad_out=grad, out_fp32=saved["out_fp32"], lse=saved["lse"]))
+        grads = qsa_backward(**dict(inputs, grad_out=grad, out=saved["out"], lse=saved["lse"]))
         return (*saved, *grads)
 
     def relax_forward_backward():
@@ -283,10 +285,10 @@ def main():
     report["checks"]["native_after_timing"] = reference.compare(actual_native, dict(zip(names, native_forward_backward())))
     post_out, post_ctx, post_grads = relax_forward_backward()
     report["checks"]["relax_after_timing"] = reference.compare(
-        actual_relax, dict(zip(names, (post_out, post_ctx.saved_tensors[-2], post_ctx.saved_tensors[-1].T.contiguous(), *post_grads)))
+        actual_relax, dict(zip(names, (post_out, post_ctx.saved_tensors[-1].T.contiguous(), *post_grads)))
     )
     if args.compare_general:
-        report["checks"]["general_after_timing"] = reference.compare(dict(zip(names[3:], native_grads)), dict(zip(names[3:], general_backward())))
+        report["checks"]["general_after_timing"] = reference.compare(dict(zip(names[2:], native_grads)), dict(zip(names[2:], general_backward())))
     report["passed"] = all(r["passed"] for group in report["checks"].values() for r in group.values())
     save(args.output, report)
     if not report["passed"]:

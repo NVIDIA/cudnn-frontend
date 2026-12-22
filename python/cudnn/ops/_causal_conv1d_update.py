@@ -35,21 +35,41 @@ def _validate_x_stride(x: Tensor) -> None:
         raise ValueError("padded x rows must start at 16-byte-aligned addresses " f"(ld % 8 == 0), got D={n_channels}, ld={row_stride}")
 
 
-def _has_supported_conv_state_layout(conv_state: Tensor) -> bool:
-    """Recognize the two state layouts consumed by the native family.
+def _is_supported_state_stride(n_slots: int, n_channels: int, state_len: int, stride: tuple) -> bool:
+    """Admit compact or L=3 channel-last slots at any non-overlapping slot stride.
 
-    Decode caches commonly use compact ``[S, D, L]`` storage.  Full-sequence
-    prefill returns its ``W - 1`` state as a zero-copy ``[S, D, 3]`` transpose
-    backed by contiguous ``[S, 3, D]`` storage.  Admit that exact handoff
-    layout without opening the kernel contract to arbitrary striding.
+    The L=4 kernel moves each channel's state with one 8-byte vector access,
+    so its slot stride must keep every slot 8-byte aligned.
+    """
+
+    slot_stride, channel_stride, token_stride = stride
+    if (channel_stride, token_stride) == (state_len, 1):
+        pass
+    elif state_len == 3 and (channel_stride, token_stride) == (1, n_channels):
+        pass
+    else:
+        return False
+    if n_slots == 1:
+        return True
+    if slot_stride < n_channels * state_len:
+        return False
+    return state_len != 4 or slot_stride % 4 == 0
+
+
+def _has_supported_conv_state_layout(conv_state: Tensor) -> bool:
+    """Recognize the slot layouts consumed by the native family.
+
+    Each slot is compact ``[D, L]``, or for ``L=3`` the zero-copy ``[3, D]``
+    transpose that full-sequence prefill returns.  The slot stride may exceed
+    ``D * L`` so a slot can live inside a larger paged cache block.
     """
 
     if conv_state.is_contiguous():
         return True
-    if conv_state.ndim != 3 or conv_state.shape[2] != 3:
+    if conv_state.ndim != 3:
         return False
-    _, n_channels, state_len = conv_state.shape
-    return tuple(conv_state.stride()) == (n_channels * state_len, 1, n_channels)
+    n_slots, n_channels, state_len = conv_state.shape
+    return _is_supported_state_stride(n_slots, n_channels, state_len, tuple(conv_state.stride()))
 
 
 def _validate_semantic_contract(
@@ -59,6 +79,7 @@ def _validate_semantic_contract(
     bias: Optional[Tensor],
     cache_seqlens: Optional[Tensor],
     conv_state_indices: Optional[Tensor],
+    null_slot_index: Optional[int] = None,
 ) -> None:
     if x.ndim != 2:
         raise ValueError(f"x must have shape [N, D], got {tuple(x.shape)}")
@@ -94,6 +115,13 @@ def _validate_semantic_contract(
         raise ValueError(f"conv_state_indices must have shape {(n_rows,)}, got {tuple(conv_state_indices.shape)}")
     if cache_seqlens is not None and tuple(cache_seqlens.shape) != (n_rows,):
         raise ValueError(f"cache_seqlens must have shape {(n_rows,)}, got {tuple(cache_seqlens.shape)}")
+    if null_slot_index is not None:
+        if isinstance(null_slot_index, bool) or not isinstance(null_slot_index, int):
+            raise TypeError(f"null_slot_index must be an int or None, got {type(null_slot_index).__name__}")
+        if conv_state_indices is None:
+            raise ValueError("null_slot_index requires conv_state_indices")
+        if not -1 <= null_slot_index < n_slots:
+            raise ValueError(f"null_slot_index must be -1 or in [0, S={n_slots}), got {null_slot_index}")
 
     dtype = x.dtype
     if dtype not in (torch.float16, torch.bfloat16):
@@ -109,8 +137,8 @@ def _validate_semantic_contract(
         elif name == "conv_state":
             if not _has_supported_conv_state_layout(tensor):
                 raise ValueError(
-                    "conv_state must be contiguous [S, D, L], or for L=3 a "
-                    "[S, 3, D]-backed transpose with strides (3 * D, 1, D); "
+                    "conv_state slots must be compact [D, L], or for L=3 a [3, D]-backed "
+                    "transpose, with slot stride P >= D * L (P % 4 == 0 for L=4); "
                     f"got shape {tuple(tensor.shape)}, strides {tuple(tensor.stride())}"
                 )
         elif not tensor.is_contiguous():
@@ -160,10 +188,11 @@ def _validated_native_update(
     activation: str,
     cache_seqlens: Optional[Tensor],
     conv_state_indices: Optional[Tensor],
+    null_slot_index: Optional[int] = None,
 ) -> Tensor:
     """Validate the semantic contract and enter the prepared native route."""
 
-    _validate_semantic_contract(x, conv_state, weight, bias, cache_seqlens, conv_state_indices)
+    _validate_semantic_contract(x, conv_state, weight, bias, cache_seqlens, conv_state_indices, null_slot_index)
     _require_native_subset(x, conv_state, weight, cache_seqlens)
 
     from cudnn.frost.buffers import cutedsl_requirement_error
@@ -183,6 +212,7 @@ def _validated_native_update(
         bias,
         activation,
         conv_state_indices=conv_state_indices,
+        null_slot_index=null_slot_index,
     )
 
 
@@ -234,6 +264,7 @@ def _causal_conv1d_update_primitive(
     activation: str,
     cache_seqlens: Optional[Tensor],
     conv_state_indices: Optional[Tensor],
+    null_slot_index: Optional[int] = None,
 ) -> Tensor:
     activation = _normalize_activation(activation)
     return _validated_native_update(
@@ -244,6 +275,7 @@ def _causal_conv1d_update_primitive(
         activation,
         cache_seqlens,
         conv_state_indices,
+        null_slot_index,
     )
 
 
@@ -256,9 +288,10 @@ def _causal_conv1d_update_fake(
     activation: str,
     cache_seqlens: Optional[Tensor],
     conv_state_indices: Optional[Tensor],
+    null_slot_index: Optional[int] = None,
 ) -> Tensor:
     _normalize_activation(activation)
-    _validate_semantic_contract(x, conv_state, weight, bias, cache_seqlens, conv_state_indices)
+    _validate_semantic_contract(x, conv_state, weight, bias, cache_seqlens, conv_state_indices, null_slot_index)
     _require_native_subset(x, conv_state, weight, cache_seqlens)
     return torch.empty_like(x, memory_format=torch.contiguous_format)
 
@@ -272,6 +305,7 @@ def causal_conv1d_update(
     *,
     cache_seqlens: Optional[Tensor] = None,
     conv_state_indices: Optional[Tensor] = None,
+    null_slot_index: Optional[int] = None,
 ) -> Tensor:
     r"""Advance a mutable causal-convolution state for one decode step.
 
@@ -286,16 +320,24 @@ def causal_conv1d_update(
             ``ld > D`` must be divisible by eight so each row starts at a
             16-byte-aligned address.
         conv_state: CUDA tensor with shape ``[S, D, L]`` and the same dtype as ``x``, where
-            ``L >= W - 1``. Compact storage is accepted. For ``L=3``, the
+            ``L >= W - 1``. Each slot is compact ``[D, L]``; for ``L=3``, the
             channel-last view returned by :func:`cudnn.ops.causal_conv1d` is
-            also accepted directly.
+            also accepted directly. The slot stride may exceed ``D * L``, so a
+            view into a larger paged cache block is accepted (for ``L=4`` the
+            slot stride must be a multiple of four elements).
         weight: Contiguous CUDA tensor with shape ``[D, W]`` and the same dtype as ``x``.
         bias: Optional contiguous CUDA tensor with shape ``[D]`` and the same dtype as ``x``.
         activation: ``None``, ``"identity"``, ``"silu"``, or ``"swish"``.
         cache_seqlens: Reserved compatibility keyword. The current
             implementation accepts only ``None``.
         conv_state_indices: Optional contiguous CUDA int32 tensor with shape
-            ``[N]`` selecting unique state slots.
+            ``[N]`` selecting state slots. ``-1`` marks a padding row: its
+            output is zero and no state is read or written. Other slots must
+            be unique and in ``[0, S)``; a violation traps the launch.
+        null_slot_index: Optional slot in ``[0, S)`` that ``conv_state_indices``
+            uses as a padding marker in addition to ``-1`` (vLLM's
+            ``null_block_id``). Rows that name it behave like ``-1`` rows and
+            may repeat. Requires ``conv_state_indices``.
 
     Returns:
         A contiguous CUDA Tensor with shape ``[N, D]`` and the same dtype as ``x``.
@@ -327,6 +369,7 @@ def causal_conv1d_update(
             normalized_activation,
             cache_seqlens,
             conv_state_indices,
+            null_slot_index,
         )
 
     return torch.ops.cudnn._causal_conv1d_update(
@@ -337,6 +380,7 @@ def causal_conv1d_update(
         normalized_activation,
         cache_seqlens,
         conv_state_indices,
+        null_slot_index,
     )
 
 

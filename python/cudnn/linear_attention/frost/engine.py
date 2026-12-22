@@ -181,6 +181,65 @@ def level_plan_refusal(kernel_module, facts: LevelFacts):
     return None
 
 
+# Token rows of a one-sequence call that takes the prefill kernel's output-first order (``output_first_refusal``): the
+# range in which that order measured faster than the default one.
+OUTPUT_FIRST_ROWS = (1024, 12096)
+
+
+class OutputFirstFacts(NamedTuple):
+    """What decides whether a forward plan takes the prefill kernel's output-first order (``output_first_refusal``)."""
+
+    compute_capability: Tuple[int, int]  # of the part the plan is built for
+    num_seqs: int
+    rows: int  # token rows of the batch
+    scheme: str  # the scheme the plan chose: uncut, warmup, dv_split or chain
+    expand_num: int = 1
+    state_in_place: bool = True  # one fp32 state table is the seed and receives the final state, with no folded seed
+    checkpoints: bool = False
+    tail: bool = False  # a tail or a chain group runs beside the prefill
+    context: bool = False  # the forward reads or leaves a context
+    open_chunk: bool = False
+    io_name: str = "bfloat16"  # the dtype of q, k, v and the output: float16 or bfloat16
+    dim_k: int = 128  # the key width
+
+
+def output_first_refusal(facts: OutputFirstFacts):
+    """Why a forward plan keeps the prefill kernel's default order, or ``None`` where it takes the output-first one
+    (``kernel/gdn_prefill_f16.py``: the operands of a chunk's output product first; the same bytes).  The order is a
+    choice of speed, made from the call's configuration alone, and it is taken only where it measured faster than the
+    default order: on compute capability 10.0, for one bf16 sequence of key width 128 that runs as one launch of the
+    value-width split (two tiles of half the value columns per head, on an fp32 state table that is the seed and receives
+    the final state), at one step per token, with ``OUTPUT_FIRST_ROWS[0]`` to ``OUTPUT_FIRST_ROWS[1]`` token rows.
+    Several sequences measured slower with it, a chain of pieces spends its time in other kernels, and key width 64
+    measured little or no gain; a plan with checkpoint rows, a tail, a context or an open chunk, and fp16 operands, are
+    not measured.  All of these keep the default order."""
+    if tuple(facts.compute_capability) != (10, 0):
+        return "capability"
+    if facts.num_seqs != 1:
+        return "sequences"
+    if facts.scheme != "dv_split":
+        return "scheme"
+    if facts.expand_num != 1:
+        return "expand_num"
+    if not facts.state_in_place:
+        return "state"
+    if facts.checkpoints:
+        return "checkpoints"
+    if facts.tail:
+        return "tail"
+    if facts.context:
+        return "context"
+    if facts.open_chunk:
+        return "open_chunk"
+    if facts.io_name != "bfloat16":
+        return "dtype"
+    if facts.dim_k != 128:
+        return "key_width"
+    if not OUTPUT_FIRST_ROWS[0] <= facts.rows <= OUTPUT_FIRST_ROWS[1]:
+        return "rows"
+    return None
+
+
 def dense_layout_message(plan_name, ports, offender, rule="must have a stride-1 innermost dim (buffers pass straight to the kernel)") -> str:
     """Name the port behind ``all_dense_layout``'s failing slot. Buffers pass
     straight to the stride-plumbed kernels, so the execute-time rules are a
@@ -207,6 +266,7 @@ class FrostLaPlan(CompiledPlan):
         self.tma_indices = []
         self.indices = None
         self.context_size = int(getattr(compiled, "context_size", 0))
+        self.check_producers = getattr(compiled, "check_producers", None)
 
     def get_workspace_size(self) -> int:
         return self.compiled.workspace_bytes()
@@ -235,6 +295,8 @@ class FrostLaPlan(CompiledPlan):
         ok, offender = variant_pack.all_tma_layout(self.tma_indices)
         if not ok:
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender, "needs 16-byte aligned outer strides and base (TMA)"))
+        if self.check_producers is not None:
+            self.check_producers(variant_pack, self.indices)
         views = variant_pack.operands(self.indices)
         workspace = Workspace.over(variant_pack, self.compiled.workspace_size, type(self.compiled).__name__)
         if not self.context_size:

@@ -49,6 +49,8 @@ from cudnn.engines.heuristics import is_backend_block, is_last_resort
 from cudnn.engines.manifest import MANIFEST
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
+pytestmark = pytest.mark.cpu_only_test
+
 FIXTURE = os.path.join(os.path.dirname(__file__), "placement_cells.json.gz")
 PRIVATE_FIXTURES = "CUDNN_FE_PLACEMENT_CELLS"
 CLASS_GEOMEAN_BOUND = 1.05

@@ -31,6 +31,7 @@ def _device(arch):
     return cc
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch,d,dv,split", _CASES)
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
 @pytest.mark.parametrize("output", ["float16", "bfloat16", "float8_e4m3fn", "float8_e5m2"])
@@ -56,6 +57,7 @@ def test_fp8_arch_actual_host_frame_and_partial_width(arch, d, dv, split, dtype,
             assert combined.pop() == tail
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("output", ["float16", "bfloat16", "float8_e4m3fn", "float8_e5m2"])
 @pytest.mark.parametrize("bad", ["partial_dtype", "partial_offset", "scalar_offset", "overflow"])
 def test_fp8_half_partial_contract_rejected_before_entry(output, bad):

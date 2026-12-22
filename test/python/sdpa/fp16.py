@@ -1456,12 +1456,14 @@ def _run_recipe(cfg, request, cudnn_handle, recipe, name):
 class KnownIssue(NamedTuple):
     """A tracked defect, matched on the plan name and the failure text. `applies(cfg, cc)` predicts exactly the cases
     the defect breaks on this arch, so the table is strict both ways: a failure it does not predict fails the case,
-    and a case it predicts that no longer fails also fails (remove the entry; pytest's strict XPASS)."""
+    and a case it predicts that no longer fails also fails (remove the entry; pytest's strict XPASS).
+    `or_fixed` also accepts a case where no matching plan fails."""
 
     ref: str
     plan: str
     failure: str
     applies: Callable
+    or_fixed: bool = False
 
 
 def _nonpositive_scale(cfg):
@@ -1469,6 +1471,13 @@ def _nonpositive_scale(cfg):
 
 
 _SM10X = ((10, 0), (10, 3))
+
+
+def _backend_mis_serves_nonpositive_scale(cfg):
+    """A runtime attn_scale <= 0 on a backend that computes it instead of refusing it (cuDNN 9.29 and earlier)."""
+    from cudnn.sdpa.graph_analyzer import BACKEND_REJECTS_NONPOSITIVE_SCALE
+
+    return _nonpositive_scale(cfg) and cudnn.backend_version() < BACKEND_REJECTS_NONPOSITIVE_SCALE
 
 
 def _paged_window_nan(cfg, cc):
@@ -1479,9 +1488,25 @@ def _paged_window_nan(cfg, cc):
     return not cfg.batch_invariant or cc == (9, 0) or (cc in _SM10X and cfg.d_qk != 256)
 
 
+def _paged_tail_rows(cfg, cc):
+    """A served case of test_sdpa_paged_window_recycled_pages_* with NaN in the unwritten rows past seq_len_kv inside
+    the last live page, outside the batch-invariant class."""
+    return _paged_window_nan(cfg, cc) and cfg.paged_nan_tail_rows and not cfg.batch_invariant
+
+
+def _sm100_line(cc):
+    return cc in _SM10X or cc == (10, 7)
+
+
 KNOWN_ISSUES = [
-    # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V.
-    KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant),
+    # The backend engines that load a page whole read the last live page's unwritten rows into P.V. One of them serves
+    # every such case on the SM100 line; on the other archs a case without one passes.
+    KnownIssue("#3194", r"^eng(10|11|18)_", r"mismatches", lambda cfg, cc: _sm100_line(cc) and _paged_tail_rows(cfg, cc)),
+    KnownIssue("#3194", r"^eng(9|11)_", r"mismatches", lambda cfg, cc: not _sm100_line(cc) and _paged_tail_rows(cfg, cc), or_fixed=True),
+    # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V. Fixed backends
+    # do not read those pages, and no version tells them apart: TEMPORARY, accept either outcome until every tested
+    # backend carries the fix, then drop this entry.
+    KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant, or_fixed=True),
     # The unwritten rows past seq_len_kv inside the last live page are promised by the batch-invariant class only;
     # these SM100-line rows still read them into P.V.
     KnownIssue(
@@ -1490,20 +1515,26 @@ KNOWN_ISSUES = [
         r"mismatches",
         lambda cfg, cc: (cc in _SM10X or cc == (10, 7)) and _paged_window_nan(cfg, cc) and cfg.paged_nan_tail_rows and not cfg.batch_invariant,
     ),
-    # cuDNN backend: runtime-compiled engines return NaN for attn_scale <= 0 (eng8 is correct). No backend
-    # engine serves the d512 backward these graphs use, so that cell never reaches it.
-    KnownIssue("NVBug 7197634", r"^eng9_", r"mismatches", lambda cfg, cc: cc == (9, 0) and _nonpositive_scale(cfg) and cfg.is_infer and not cfg.is_ragged),
+    # cuDNN backend before 9.30.0: runtime-compiled engines return NaN or wrong values for attn_scale <= 0 (eng8 is
+    # correct). No backend engine serves the d512 backward these graphs use, so that cell never reaches it. From 9.30.0
+    # the backend refuses the scale at execute, a decline.
+    KnownIssue(
+        "NVBug 7197634",
+        r"^eng9_",
+        r"mismatches",
+        lambda cfg, cc: cc == (9, 0) and _backend_mis_serves_nonpositive_scale(cfg) and cfg.is_infer and not cfg.is_ragged,
+    ),
     KnownIssue(
         "NVBug 7197634",
         r"^eng(5|7|10)_",
         r"mismatches",
-        lambda cfg, cc: cc in _SM10X and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
+        lambda cfg, cc: cc in _SM10X and _backend_mis_serves_nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
     ),
     KnownIssue(
         "NVBug 7197634",
         r"^eng(10|17|18)_",
         r"mismatches",
-        lambda cfg, cc: cc == (10, 7) and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
+        lambda cfg, cc: cc == (10, 7) and _backend_mis_serves_nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
     ),
     # This forward leg ignores the bound THD offsets at head_dim 64.
     KnownIssue(
@@ -1541,7 +1572,7 @@ def exec_sdpa_every_plan(cfg, request, cudnn_handle):
     unknown = [(name, why) for name, why in wrong if known[name] is None]
     if unknown:
         pytest.fail(f"plans that mis-serve the graph: {unknown}", pytrace=False)
-    fixed = sorted({k.ref for k in expected if k not in known.values()})
+    fixed = sorted({k.ref for k in expected if k not in known.values() and not k.or_fixed})
     if fixed:
         pytest.fail(f"known issues no longer reproduce here, update their KNOWN_ISSUES entries: {fixed}", pytrace=False)
     if wrong:

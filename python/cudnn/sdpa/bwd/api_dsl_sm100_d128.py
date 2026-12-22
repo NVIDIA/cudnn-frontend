@@ -249,7 +249,7 @@ class SdpaBwdDslSm100D128(SdpaBwdDsl):
         bk, hk, sk, dk = self.k_desc.shape
         require(d == dk and d in (64, 128), "D_QK and D_V must equal 64 or 128")
         require(b == bk and hk > 0 and h % hk == 0, "Q and KV require equal batch counts and an integral head ratio")
-        require(h == hk or self.deterministic, "grouped heads take the dense route only under a deterministic request")
+        require(h == hk or self._pair_grouped(), "grouped heads take the dense route only on the kernel pair")
         try:
             validate_dense_bounds(b, h, sq, sk, self.window_size_left)
         except ValueError as error:

@@ -122,6 +122,7 @@ def test_fp8_training_ragged_offset_units(monkeypatch, dtype, multiplier, reques
         cudnn.set_stream(handle=cudnn_handle, stream=stream)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2], ids=["e4m3", "e5m2"])
 @pytest.mark.parametrize("widths", [(64, 128), (128, 64)], ids=["d64-v128", "d128-v64"])

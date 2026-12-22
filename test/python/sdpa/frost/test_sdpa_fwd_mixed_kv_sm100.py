@@ -13,6 +13,7 @@ from frost_test_utils import _SM, requires_dsl
 from test_utils import torch_fork_set_rng
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("qdtype", ["BFLOAT16", "HALF"])
 @pytest.mark.parametrize("kvdtype", ["FP8_E4M3", "FP8_E5M2"])
@@ -82,6 +83,7 @@ def test_mixed_physical_thd_origins(qdtype, kvdtype, paged, splits, monkeypatch)
     assert loaded and all(m.MIXED_FP8_KV for m in loaded)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("q,kv", itertools.product((2, 3), (0, 1)))
 def test_mixed_decode_resource_domain(q, kv):

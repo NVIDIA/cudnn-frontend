@@ -41,9 +41,10 @@ WIDTH_STEP = BLOCK * WARP
 MAX_WIDTH = BLOCK * 1024
 #: the widths the entry serves.
 SERVED_WIDTH: Tuple[int, ...] = (5120,)
-#: the served row ceiling per call (the ceiling of the other row decode steps of this library).  Whether a call of this many
-#: rows crosses a scheduling wave depends on the part: one wave holds ``CTAS_PER_SM`` x the SM count rows.
-MAX_ROWS = 1024
+#: the served row ceiling per call: the rows of one prompt of 8192 tokens (a row per token; the ceiling of the add + RMSNorm +
+#: quantize decode step), so a decode step's row counts and a prompt's are served by the one compiled kernel.  More rows than one
+#: scheduling wave holds on every served part: one wave holds ``CTAS_PER_SM`` x the SM count rows.
+MAX_ROWS = 8192
 #: the element index ``row x width + column`` is a signed 32-bit value: ``MAX_ROWS x MAX_WIDTH`` stays below it (an invariant of these
 #: constants, never a decline of a call).
 ROW_ADDRESS_LIMIT = 2**31 - 1
