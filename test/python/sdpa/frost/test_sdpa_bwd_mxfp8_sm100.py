@@ -106,6 +106,7 @@ def _build_graph(
     seq_len_dims=None,
     dv=None,
     runtime_scale=False,
+    sf_v_dims=None,
     **sdpa_kwargs,
 ):
     """An ``sdpa_mxfp8_backward`` graph over BSHD-physical tensors (``dv`` = D_V, default D_QK). ``runtime_scale`` declares
@@ -124,7 +125,7 @@ def _build_graph(
     t["stats"] = g.tensor(name="stats", dim=[b, hq, sq, 1], stride=[hq * sq, sq, 1, 1], data_type=cudnn.data_type.FLOAT)
     q_row, q_col = _sf_dims(b, hq, sq, d)
     k_row, k_col = _sf_dims(b, hkv, skv, d)
-    v_row, _v_col = _sf_dims(b, hkv, skv, dv)
+    v_row = _sf_dims(b, hkv, skv, dv)[0] if sf_v_dims is None else sf_v_dims
     do_row, do_col = _sf_dims(b, hq, sq, dv)
     for name, dims in (
         ("sf_q", q_row),
