@@ -1105,12 +1105,13 @@ def test_the_byte_lines_are_reported_and_hold_finite_values_where_the_decode_ste
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_pass_of_another_stack_is_held_to_the_bytes_of_decode_steps_of_the_reference_stack(monkeypatch):
-    """Every block of a pass is a reference chain on every stack.  So where the decode steps run on the reference stack and
+    """Every block of a pass of the session of the route is a reference chain, on its provider stack too: on the CPU no
+    kernel row of a pass serves.  So where the decode steps run on the reference stack and
     the prompt of the session of the route goes through passes alone, the byte lines are gated whatever stack that
     session is of: all seven lines are judged, and a pass that leaves a row a little off fails its line instead of
     being reported.  A part of one token is a decode step of the session's own stack: with one, the byte lines are
     reported again, and the reason is on the line.  (The decode step of that session is on provider rows served by
-    stand-ins that run the reference's own arithmetic; its passes are the reference chains they are on every stack.)"""
+    stand-ins that run the reference's own arithmetic; its passes run on reference chains alone.)"""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense
 
