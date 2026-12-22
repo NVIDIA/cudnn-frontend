@@ -123,6 +123,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
    - An adapter launches its entry and nothing else. Conversions a fallback consumer needs (a gather out of the kernel's
      scale layout, a quantisation) are launched by that consumer when it reads the operand (`weights.dequantize`). An
      operand that reaches a kernel in a layout it does not read is converted by that kernel's adapter, with its own launch.
+     The fill of a scale element in the first call that meets a new scale is a launch of the adapter too, in front of
+     the entry's and never in a recorded sequence, and only where the lesson on scale elements admits it.
    - Weight forms: an adapter that multiplies on the stored format says so (`stored_weights`); one that reads its own row
      order names it (`stored_layout`, built by the entry's helper). The load keeps one stored form per weight (never a
      second stored tensor, never a layout made inside a call) and a bf16 copy only where some plan of the run reads one,
@@ -582,6 +584,10 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   `out_global_scale`). Every other such element is made before the call; a host tensor copied over in the first call
   that meets a new scale is complete when the launch starts, but the copy waits for the stream (rule 4), once per
   value. Detector: the entry's page, under dependent launch, names what the kernel reads ahead of its wait.
+- A launch issued while a launch sequence is recorded does not run until a replay. Make no device element there: an
+  adapter refuses a scale it has not met, as the recording refuses a host tensor copied over, and the element is made
+  by a call in front of the recording (the load's warm-up steps call every block of every plan it records). Detector:
+  `torch.cuda.is_current_stream_capturing()` in front of the fill; the session prints the capture as declined.
 - Family attribution cannot see a stray launch next to a fallback row; while such rows remain, "the adapter launches nothing but its
   entry" is held on the adapter itself (a host test finds the entry's written tensors in what the adapter returns).
 - A recording can hold a launch the step launched from Python does not: an entry that keeps scratch per recording

@@ -7625,6 +7625,68 @@ def test_the_gate_up_adapters_first_call_with_new_scales_fills_its_elements_and_
 
 
 @pytest.mark.cpu_only_test
+def test_the_gate_up_adapter_refuses_a_new_scale_while_a_launch_sequence_is_recorded(monkeypatch):
+    """A fill issued while a launch sequence is recorded is a launch of that sequence: it does not run until a replay, and
+    an element kept from it would hold nothing for a call launched from Python before that.  So the adapter makes no
+    element there: a value it has not met is a ``RuntimeError`` in front of the fill -- what a recording made of the
+    host tensor that was copied over before --, nothing is kept of it, and the same value is made by the next call
+    outside a recording.  A value met before is served inside a recording as it is anywhere, with no question asked.
+    The first sentence of the refusal is what a session prints as the reason of a declined capture, whole.  A block
+    off a CUDA device asks nothing of CUDA.
+
+    The capture state and the fill are stand-ins here (this test has no device): what is held is the adapter's order,
+    the refusal in front of the fill."""
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import QwenDense, configs
+
+    row = next(row for row in configs.PROVIDERS["mlp.gate_up"] if row.key == "fe.swiglu_fp4_decode")
+    block = fe.SwigluFp4DecodeBlock(row, QwenDense.reduced(2), DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": "cpu"})
+    device, fills, asked, capturing, fill = torch.device("cuda:0"), [], [], [False], torch.full
+
+    def filled(*args, **kwargs):
+        fills.append(kwargs.pop("device"))
+        return fill(*args, **kwargs)  # the stand-in of the device's fill: the element on the host
+
+    def is_capturing():
+        asked.append(capturing[0])
+        return capturing[0]
+
+    monkeypatch.setattr(torch, "full", filled)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", is_capturing)
+
+    # outside a recording: one fill per new value, on the device that was named
+    alpha, scale = block._scalar(device, product=(0.5, 0.25)), block._scalar(device, reciprocal=4.0)
+    assert fills == [device, device] and asked == [False, False] and len(block._scalars) == 2
+
+    capturing[0] = True
+    # a value met before is served, and nothing is asked
+    assert block._scalar(device, product=(0.5, 0.25)) is alpha and block._scalar(device, reciprocal=4.0) is scale
+    assert len(fills) == 2 and len(asked) == 2
+    # a value not met before is refused in front of its fill, and nothing is kept of it
+    for new in (dict(product=(0.5, 0.125)), dict(reciprocal=8.0)):
+        with pytest.raises(RuntimeError) as refused:
+            block._scalar(device, **new)
+        said = str(refused.value)
+        assert said.startswith(
+            "cudnn.SwigluFp4Decode met a new scale while a launch sequence is recorded: the fill of its element would be recorded, not run. "
+        ), said
+        assert said.endswith("Call the block with its scales in front of the recording") and len(said.split(". ")[0]) <= 160, said
+    assert len(fills) == 2 and asked == [False, False, True, True] and len(block._scalars) == 2
+
+    capturing[0] = False
+    # the refusal left nothing behind: the next call outside a recording makes the element
+    later = block._scalar(device, reciprocal=8.0)
+    assert len(fills) == 3 and len(block._scalars) == 3 and later.tolist() == [0.125] and block._scalar(device, reciprocal=8.0) is later
+
+    capturing[0] = True
+    # off a CUDA device nothing is recorded and CUDA is not asked
+    host = block._scalar("cpu", reciprocal=16.0)
+    assert host.tolist() == [0.0625] and fills[3:] == ["cpu"]
+    assert asked == [False, False, True, True, False], "the capture state was read for a block on the host"
+
+
+@pytest.mark.cpu_only_test
 def test_the_gate_ups_twin_and_its_band_on_stated_tensors():
     """The fused gate / up step evaluated in fp64 with its error bound, and the band its entry is judged with: the entry's
     documented contract, an interval.  The terms of the bound are those of the entry's own suite.  The kernel's chain in

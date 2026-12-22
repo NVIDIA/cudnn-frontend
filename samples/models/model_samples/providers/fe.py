@@ -3175,7 +3175,12 @@ class SwigluFp4DecodeBlock(EntryBlock):
         like the call's own.  A host tensor copied over would wait for the stream, inside the first call that meets a scale
         the first launch did not have.  The fill is the launch in front of the entry's, and the kernel reads both elements
         below its wait for that launch (the entry's page: they may be the predecessor's outputs); what it reads ahead of
-        the wait, the weight and its block scales, no fill writes."""
+        the wait, the weight and its block scales, no fill writes.
+
+        While a launch sequence is recorded a value this block has not met is a ``RuntimeError``, as a host tensor copied
+        over is to the recording: the fill would be a launch of the sequence, which does not run until a replay, and
+        the kept element would hold nothing for a call launched from Python before that.  The element is made by a
+        call in front of the recording -- in a session the warm-up step of the load, which calls every layer."""
         import torch
 
         from .torch_ref import fp32_product
@@ -3184,6 +3189,11 @@ class SwigluFp4DecodeBlock(EntryBlock):
             self._scalars = {}
         key = ("product", *(float(v) for v in product), str(device)) if product is not None else ("reciprocal", float(reciprocal), str(device))
         if key not in self._scalars:
+            if torch.device(device).type == "cuda" and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"{self.entry} met a new scale while a launch sequence is recorded: the fill of its element would be recorded, not run. "
+                    "Call the block with its scales in front of the recording"
+                )
             if product is not None:
                 value = fp32_product(*product)
             else:
