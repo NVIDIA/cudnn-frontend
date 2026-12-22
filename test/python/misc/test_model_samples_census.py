@@ -7826,8 +7826,8 @@ def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and
     row = next(row for row in configs.PROVIDERS["mlp.gate_up"] if row.key == "fe.swiglu_fp4_decode")
     model = QwenDense.reduced(2)
 
-    def adapter():
-        return fe.SwigluFp4DecodeBlock(row, model, DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": "cpu"})
+    def adapter(device="cpu"):
+        return fe.SwigluFp4DecodeBlock(row, model, DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": device})
 
     def fp32(value):
         """The fp32 value nearest to a Python float, as a Python float: one rounding, no tensor."""
@@ -7847,12 +7847,12 @@ def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and
             return torch.tensor([float(product[0])], dtype=torch.float32) * torch.tensor([float(product[1])], dtype=torch.float32)
         return torch.ones(1, dtype=torch.float32) / torch.tensor([float(reciprocal)], dtype=torch.float32)
 
-    def held(made, product=None, reciprocal=None):
+    def held(made, product=None, reciprocal=None, device="cpu"):
         """The element ``made`` holds for a product of two scales or the reciprocal of one, looked up under the value written out
         here -- with the lookup recorded like a call: it finds, and makes, writes and moves no tensor."""
         value = fp32(fp32(product[0]) * fp32(product[1])) if product is not None else fp32(1.0 / fp32(reciprocal))
         with Operations() as lookup:
-            element = made.scale_element(value, "cpu")
+            element = made.scale_element(value, device)
         assert lookup.seen == [], "a lookup has no tensor operation: it finds the element a hand-over made"
         return element
 
@@ -7930,6 +7930,16 @@ def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and
     block.make_scale_elements("mlp.gate_up", [(qx.scale, merged.scale, quant.scale)])
     block(qx, weight, quant)
     assert calls[0][5] is alpha and calls[0][6] is scale and [element._version for element in made] == versions
+    # the hand-over makes them ON the device of the block's plan, whatever that device is.  This host has one device, where an
+    # element built on the host and moved to its device at its first lookup would never move; so a block whose plan is on
+    # the meta device -- shapes and no values, no hardware -- shows it: its elements stand there behind the hand-over, and
+    # a lookup there finds those objects with no tensor operation
+    away = adapter("meta")
+    away.make_scale_elements("mlp.gate_up", [(qx.scale, merged.scale, quant.scale)])
+    there = list(_elements_held(away).values())
+    assert len(there) == 2 and all(element.device == torch.device("meta") for element in there), "made on the device of the plan, not on the host"
+    found = [held(away, product=(qx.scale, merged.scale), device="meta"), held(away, reciprocal=quant.scale, device="meta")]
+    assert found[0] is there[0] and found[1] is there[1], "... and found there by a lookup"
 
     # the bits of an element against PyTorch's fp32 arithmetic and against the value written out without a tensor (the fp64
     # product of two fp32 values is exact, and an fp64 quotient rounded to fp32 is the fp32 quotient): at the scales of
