@@ -47,8 +47,11 @@ block of its own session's plans reads it: on this stack no block of a session o
 layer of that pass runs on its reference chain.  The cells of the block itself are in ``test_model_sample_qwen_dense``;
 on the sample's stack, where such a state has the table, they hold a step of several tokens behind a pass on the block.
 
-The cells run where the row serves: the run reads that from the sample's own table -- the GPU class, the stack and the
-head counts the row claims -- and with the CuTe DSL the operation's engine needs.  Elsewhere they skip by the run's own
+The row is the second of its block: the first also runs the conv and the gated norm on their entries
+(``test_model_sample_prompt_layer.py``) and is the default of a pass where both serve, so every session of the route
+here selects this row by an override of the block.  The cells run where the row serves: the run reads that from the
+sample's own table -- the GPU class, the stack and the head counts the row claims -- and with the CuTe DSL the
+operation's engine needs.  Elsewhere they skip by the run's own
 line -- uncovered there, not passing.  What a passing cell shows goes to the routing record (``frost_routing.measured``):
 per case the ratios of the band, the largest ratio of one (sequence, value head) and of one row (printed by the run,
 gated nowhere), the count of parts whose ids are equal and the verdict of the kernel check.  Where the profiler gives
@@ -68,6 +71,9 @@ from linear_attention.frost import test_model_sample_qwen_dense as area  # noqa:
 
 BLOCK = "linear_attention.prompt"
 KEY = "fe.gated_delta_net+torch_ref.gdn_chains"
+#: in a program: the session of the route selects the row by an override of the block.  The row stands below the row that
+#: also runs the conv and the gated norm on their entries, which a pass takes where both serve
+OVERRIDE = f"overrides={{{BLOCK!r}: {KEY!r}}}"
 ENTRY = "cudnn.linear_attention.gated_delta_net"
 BYTE_LINES = ("recurrent state", "history", "attention cache", "last rows", "first new token")
 LONGEST = "longest"  # in a case: the tokens per sequence of the longest pass at the run's sequences, by the sample's configuration
@@ -142,9 +148,9 @@ generator = torch.Generator().manual_seed(0)
 drawn = [torch.randint(0, model.geometry.vocab, (longest,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
 common = dict(sequences=SEQUENCES, device="cuda:0", capacity=longest + 2)
 # the session of the route, on the stack of cuDNN Frontend's entries, and one that feeds decode steps on the reference stack
-session = model_samples.Session(model, text, prefill="prompt-pass", stack="fe-entries", **common)
-plain = model_samples.Session(model, text, share=session, stack="reference", **common)
-try:
+try:  # the override of a row is held where the session is made: a class the row does not serve ends here, in the sample's own words
+    session = model_samples.Session(model, text, prefill="prompt-pass", stack="fe-entries", {override}, **common)
+    plain = model_samples.Session(model, text, share=session, stack="reference", **common)
     say(session.plan_table([plain]))
     of_pass = session.pass_plan(session.pass_chunk)
     say(census.table(of_pass))
@@ -213,11 +219,11 @@ full = model.pass_model().chunk(SEQUENCES)
 say(f"[op] the longest pass: {{full}} tokens per sequence, {{full * SEQUENCES:,}} rows")
 generator = torch.Generator().manual_seed(0)
 prompts = [torch.randint(0, model.geometry.vocab, (full,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
-common = dict(sequences=SEQUENCES, device="cuda:0", capacity=full + 2, prefill="prompt-pass", stack="fe-entries")
+common = dict(sequences=SEQUENCES, device="cuda:0", capacity=full + 2, prefill="prompt-pass", stack="fe-entries", {override})
 # two sessions of the route on the stack of cuDNN Frontend's entries, on one load: passes of the family's size, and of SMALLER_ROWS rows
-session = model_samples.Session(model, text, **common)
-smaller = model_samples.Session(model, text, share=session, pass_rows=SMALLER_ROWS, **common)
-try:
+try:  # the override of a row is held where the session is made
+    session = model_samples.Session(model, text, **common)
+    smaller = model_samples.Session(model, text, share=session, pass_rows=SMALLER_ROWS, **common)
     say(session.plan_table([smaller]))
     of_pass = session.pass_plan(session.pass_chunk)
     say(census.table(of_pass))
@@ -255,7 +261,8 @@ def _passes(sequences, cases, layers=LAYERS, which=""):
     stack ``fe-entries`` and through decode steps of the reference stack, on one load, in a fresh interpreter
     (``PASS_PROGRAM``): the run's lines.  ``which`` names the run in the routing record beside its sequences."""
     key = f"model sample qwen_dense prompt pass on the operation, {sequences} sequence{'s' if sequences > 1 else ''}{which}, stack fe-entries"
-    fields = dict(sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=LONGEST, row_or_skip=_row_or_skip("[op]"), kernel_rows=KERNEL_ROWS)
+    fields = dict(sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=LONGEST, row_or_skip=_row_or_skip("[op]"), override=OVERRIDE)
+    fields["kernel_rows"] = KERNEL_ROWS
     return area._program(PASS_PROGRAM, "[op]", key, "run of prompt passes on the operation", **fields)
 
 
@@ -450,7 +457,7 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
     The cell of one sequence at L0 holds the same pass to the decode steps of its tokens; this one holds it to
     passes of another size, three linear-attention layers deep."""
     key = "model sample qwen_dense prompt pass on the operation, the longest pass against smaller passes, 1 sequence, stack fe-entries"
-    fields = dict(sequences=1, smaller_rows=SMALLER, layers=LAYERS, block=BLOCK, row_or_skip=_row_or_skip("[op]"), kernel_rows=KERNEL_ROWS)
+    fields = dict(sequences=1, smaller_rows=SMALLER, layers=LAYERS, block=BLOCK, row_or_skip=_row_or_skip("[op]"), override=OVERRIDE, kernel_rows=KERNEL_ROWS)
     out = area._program(SIZES_PROGRAM, "[op]", key, "run of the longest prompt pass on the operation against smaller passes", **fields)
     lines = out.splitlines()
     found = re.search(r"^\[op\] the longest pass: (\d+) tokens per sequence, ", out, re.MULTILINE)
@@ -553,10 +560,10 @@ drafted = torch.randint(0, model.geometry.vocab, (SEQUENCES, TOKENS - 1), genera
 common = dict(sequences=SEQUENCES, device="cuda:0", capacity=PASS + max(RUN, STEPS + TOKENS) + 2)
 # the run: its prompt in a pass, decode steps behind it.  Then two sessions of verify steps on the same load: on the stack of
 # the run, and on the reference stack -- the reference route, whose prompt goes through decode steps of reference chains
-session = model_samples.Session(model, text, prefill="prompt-pass", stack="fe-entries", **common)
-verify = model_samples.Session(model, text, draft_tokens=TOKENS - 1, stack="fe-entries", share=session, **common)
-plain = model_samples.Session(model, text, draft_tokens=TOKENS - 1, stack="reference", share=session, **common)
-try:
+try:  # the override of a row is held where the session is made
+    session = model_samples.Session(model, text, prefill="prompt-pass", stack="fe-entries", {override}, **common)
+    verify = model_samples.Session(model, text, draft_tokens=TOKENS - 1, stack="fe-entries", share=session, **common)
+    plain = model_samples.Session(model, text, draft_tokens=TOKENS - 1, stack="reference", share=session, **common)
     say(session.plan_table([verify, plain]))
     of_pass = session.pass_plan(PASS)
     say(census.table(of_pass))
@@ -663,7 +670,9 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     of verify steps has no page table for the block (the run's line says so, and the line is held)."""
     sequences, tokens, run, steps, window = 1, 65, 12, 3, 6
     key = "model sample qwen_dense prompt pass on the operation: decode steps and a verify step behind it, stack fe-entries"
-    fields = dict(sequences=sequences, tokens=tokens, run=run, steps=steps, window=window, layers=LAYERS, row_or_skip=_row_or_skip("[hand-over]"))
+    fields = dict(
+        sequences=sequences, tokens=tokens, run=run, steps=steps, window=window, layers=LAYERS, row_or_skip=_row_or_skip("[hand-over]"), override=OVERRIDE
+    )
     fields["kernel_rows"] = KERNEL_ROWS
     out = area._program(HAND_OVER_PROGRAM, "[hand-over]", key, "run of a pass, decode steps and a verify step", **fields)
     lines = out.splitlines()
