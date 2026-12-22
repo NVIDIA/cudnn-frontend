@@ -147,6 +147,8 @@ def warmup_forward_host(
     factor_rows: Optional[cute.Tensor] = None,
     factor_row_count: Optional[cute.Tensor] = None,
     seq_plan: Optional[cute.Tensor] = None,
+    train_states: Optional[cute.Tensor] = None,
+    train_base: Optional[cute.Tensor] = None,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
     tail_tinv_cfg: cutlass.Constexpr = None,
@@ -339,6 +341,7 @@ def warmup_forward_host(
         level_group=prefill_cfg.level_group,
         level_pool_rows=seed_indices if cutlass.const_expr(prefill_cfg.level_plan) else None,
         seq_plan=seq_plan,
+        train_base=train_base,
     )
     if cutlass.const_expr(factor_cfg is not None):
         gdn_tinv_f16.host(
@@ -384,6 +387,8 @@ def warmup_forward_host(
         stream,
         level_order,
         seq_plan,
+        train_states,
+        train_base,
     )
     if cutlass.const_expr(tail_summary_cfg is not None):
         gdn_chain_forward_f16.chain_forward_host(
@@ -633,6 +638,8 @@ def build_warmup_forward(
     call_invariant_rows=False,
     factor_buffers=(None,) * 4,
     seq_plan=None,
+    train_states=None,
+    train_base=None,
     output_first=False,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags, the split-K geometry, the d_v split, state and checkpoint
@@ -648,14 +655,19 @@ def build_warmup_forward(
     without a tail; the chunk factor then comes from the chunk-factor pass (``gdn_tinv_f16.py``, launched here between the
     prologue and the prefill) through ``factor_buffers``, the plan's ``(tinv, tinv_words, tinv_rows, tinv_row_count)``.
     ``seq_plan``: the int64 ``[N, SEQ_PLAN_FIELDS]`` sequence plan (``common/thd.py``) of a ``call_invariant_rows`` plan;
-    ``cu_seqlens`` then only counts each sequence's tokens and ``gate`` / ``beta`` are packed by it.  ``output_first``: the
-    prefill's output-first order (``gdn_prefill_f16.build_cfg``), which the plan chooses (``engine.output_first_refusal``)."""
+    ``cu_seqlens`` then only counts each sequence's tokens and ``gate`` / ``beta`` are packed by it.  ``train_states``: the
+    fp32 ``[rows, HO, V, K]`` buffer of a ``call_invariant_rows`` plan from the zero state, which takes the state each block
+    of ``expand_num`` chunks starts from (its presence is in the key), and ``train_base`` the plan's int32 ``[N]`` table the
+    prologue fills with each sequence's first row of it.  ``output_first``: the prefill's output-first order
+    (``gdn_prefill_f16.build_cfg``), which the plan chooses (``engine.output_first_refusal``)."""
     DK = q.shape[2]
     DV = v.shape[-1]
     if call_invariant_rows and (split or tail is not None or ragged_pieces or level_plan):
         raise ValueError("call_invariant_rows runs one uncut item per sequence and head: no split-K table, tail, chain group or level plan")
     if seq_plan is not None and not call_invariant_rows:
         raise ValueError("a sequence plan needs call_invariant_rows: the chunk factor of every other build reads its rows at cu_seqlens")
+    if train_states is not None and (not call_invariant_rows or seq_plan is not None or state_in is not None or composed is not None):
+        raise ValueError("train_states needs a call_invariant_rows plan from the zero state, without a sequence plan")
     if level_plan and (item_limit_word is not None or tail_enable is not None):
         # the levelled table is written by two CTAs of the prologue: both take the item number from its argument
         raise ValueError("a level plan has no tail: its prologue takes no item-limit word and no tail-enable word")
@@ -748,6 +760,7 @@ def build_warmup_forward(
             else False
         ),
         seq_plan is not None,
+        train_states is not None,
         bool(output_first),
     )
     key = (*disk_key, int(device))
@@ -1076,6 +1089,8 @@ def build_warmup_forward(
             factor_cfg,
             *factor_placeholders,
             from_dlpack(seq_plan, assumed_align=16).mark_layout_dynamic(leading_dim=1) if seq_plan is not None else None,
+            from_dlpack(train_states, assumed_align=16).mark_layout_dynamic(leading_dim=3) if train_states is not None else None,
+            from_dlpack(train_base, assumed_align=4).mark_layout_dynamic() if train_states is not None else None,
             *tail_constexprs,
             *tail_placeholders,
             *ragged_constexprs,
@@ -1132,6 +1147,8 @@ def run_warmup_forward(
     level_order=None,
     factor_buffers=(None,) * 4,
     seq_plan=None,
+    train_states=None,
+    train_base=None,
 ) -> None:
     """Replay the warmup or uncut forward: one crossing into the DSL for the table, prologue and prefill launches.  The
     plan validated the contract at build, so nothing here raises."""
@@ -1184,6 +1201,8 @@ def run_warmup_forward(
         float(l2norm_eps),
         *factor_buffers,
         seq_plan,
+        train_states,
+        train_base,
         *tail_scalars,
         *tail_buffers,
         *((*ragged_scalars, *ragged_buffers, ragged_enable) if ragged_buffers else ()),
