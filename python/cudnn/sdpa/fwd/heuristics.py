@@ -2841,6 +2841,20 @@ def _sm100_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
     )
 
 
+def _sm100_paged_multi_q_whole_pack(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]) -> bool:
+    """Paged THD d128 prefill on the SM100 half row whose unsplit multi-Q body packs an odd group whole."""
+    from .kernels.sm100.d128_f16_multi_q.contract import packs_whole_group
+
+    g = facts.h_q // facts.h_kv if facts.h_kv else 0
+    split = (knobs.split_kv if knobs else None) or 1
+    return (
+        _sm100_f16(caps, facts)
+        and facts.has_paged_kv
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and packs_whole_group(g, thd=facts.thd, paged=True, split_kv=split)
+    )
+
+
 def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs] = None, tile_m: int = 128) -> bool:
     """``pack_gqa_requires_divisible`` as the row prefers it. Where the Rubin policy row's owner packs a whole group that leaves
     dead tail rows, the plan offers packing for such a group only on decode-shaped graphs, whose S_q tokens fit one cluster of
@@ -2856,7 +2870,7 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
         if not caps.is_fp8:
             # The SM100 half row and its owners: mask-free THD prefill, whose multi-Q body packs the whole group at every length;
             # elsewhere decode-shaped graphs only (S_q tokens within one tile).
-            return not _sm100_mask_free_thd_pack(caps, facts) and facts.s_q > tile_m // g
+            return not (_sm100_mask_free_thd_pack(caps, facts) or _sm100_paged_multi_q_whole_pack(caps, facts, knobs)) and facts.s_q > tile_m // g
         # The SM100 FP8 bodies leave the choice to the packed-win test on the D128 / D256 flavors (the measured ones) for decode-shaped
         # graphs (S_q tokens within one cluster's packed rows), except where the split model would split a windowed packed
         # launch: it counts the whole cache, not the window the kernel walks.
