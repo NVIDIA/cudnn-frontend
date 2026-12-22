@@ -3389,7 +3389,7 @@ than 99 % of the cell's output bytes equal and more than 99.9 % of the cell's st
 The state band has a share and a cap because a state "within 1e-4 everywhere" does not hold against an fp64-accumulated
 reference: the fused step rounds its gates and conv taps to bf16 as the reference chain does, and where its fp32 sum falls on the
 other side of a rounding midpoint one head's state moves by up to a few 1e-3 while the rest agrees to fp32 rounding. The band
-tolerates such a move of one head at one step. Measured over runs of this sample with two to eight layers, the worst cell of
+tolerates such a move of one head at one step. Measured on runs of this sample with four layers, the worst cell of
 a run had up to about 0.5 % of its output bytes different, half of what the band allows, and up to about 0.02 % of its
 state outside 1e-4, a fifth of it.
 The band still catches a value head of one sequence that is wrong at every step, from two of its 128 output bytes or
