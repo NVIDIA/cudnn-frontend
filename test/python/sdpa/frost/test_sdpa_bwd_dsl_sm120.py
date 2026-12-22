@@ -1385,6 +1385,73 @@ def test_sdpa_bwd_dsl_sm120_runtime_scale_matches_static(mask: str):
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("head_dim", [128, 256])
+@torch_fork_set_rng(seed=13)
+def test_sm120_backward_warm_refill(head_dim):
+    """Stress both kernels of the deterministic split, with double and single Q/dO buffers."""
+    _require_dsl()
+    import os
+    import cutlass
+    import cutlass.cute as cute
+    import warm_stress
+    from cuda.bindings import driver
+    from cutlass.cute.runtime import from_dlpack
+    from cudnn.frost.template_loader import load_template
+    from cudnn.sdpa.bwd import api_dsl
+    from cudnn.sdpa.bwd.config_sm120 import DTYPE_BF16, TemplateParams
+    from cudnn.sdpa.bwd.kernels.sm120.bprop_chain_f16 import SM120DetDqGemmKernel
+
+    # Isolate one launch at a time, without the cross-kernel PDL dependency.
+    params = TemplateParams(dtype_qkv=DTYPE_BF16, deterministic=True, det_2kernel=True, use_pdl=False)
+    path = os.path.join(os.path.dirname(api_dsl.__file__), "kernels", api_dsl._SM120_KERNEL_FILE)
+    mod = load_template(path, params, tag="sm120_bwd_refill")
+    main = mod.SM120FusedMultiHeadAttentionFP16Backward(
+        cutlass.BFloat16, head_dim_qk=head_dim, head_dim_v=head_dim, deterministic=True, det_2kernel=True, use_pdl=False
+    )
+    b, s, h = 4, 256, 16
+    stream = driver.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    def run(kernel, tensors, scales, outputs, reference, blocks, refills):
+        args = [from_dlpack(t, assumed_align=16) if t is not None else None for t in tensors]
+        args.extend(cutlass.Float32(x) for x in scales)
+        args.append(stream)
+        fn = cute.compile(kernel, *args)
+        case = warm_stress.StressCase(f"{type(kernel).__name__}-d{head_dim}", lambda: fn(*args), outputs, blocks, refills, reference=reference)
+        warm_stress.assert_warm_stress(case)
+
+    # Zero K gives uniform probabilities. With zero delta, small integer inputs and
+    # power-of-two S, all three reference products are exact before BF16 rounding.
+    def sample(*shape):
+        return torch.randint(-1, 2, shape, device="cuda").bfloat16()
+
+    q, v, do = (sample(b, s, h, head_dim) for _ in range(3))
+    lse = torch.full((b, h, s), math.log(s), device="cuda")
+    ds = torch.empty((b, h, s, s), dtype=q.dtype, device=q.device)
+    dk, dv = torch.empty_like(q), torch.empty_like(v)
+    ref_ds = do.float().transpose(1, 2) @ v.float().transpose(1, 2).transpose(2, 3) / s
+    ref_dk = (ref_ds.transpose(2, 3) @ q.float().transpose(1, 2)).transpose(1, 2)
+    ref_dv = do.float().mean(1, keepdim=True).expand_as(do)
+    run(
+        main,
+        (q, torch.zeros_like(q), v, do, lse, torch.zeros_like(lse), None, None, ds, dk, dv, None, None, None, None),
+        (math.log2(math.e), 1.0),
+        {"ds": ds, "dk": dk, "dv": dv},
+        {"ds": ref_ds.bfloat16(), "dk": ref_dk.bfloat16().contiguous(), "dv": ref_dv.bfloat16().contiguous()},
+        b * h * (s // main.kv_tile),
+        s // main.q_tile - max(main.q_stages, main.do_stages),
+    )
+
+    # Independent nonzero K and dS make stale tiles visible in dQ.
+    k, panels, dq = sample(*q.shape), sample(*ds.shape), torch.empty_like(q)
+    ref_dq = (panels.float() @ k.float().transpose(1, 2)).transpose(1, 2).bfloat16().contiguous()
+    tile = 128 if head_dim == 128 else 64
+    gemm = SM120DetDqGemmKernel(cutlass.BFloat16, False, True, 0, head_dim, tile, 64, main.q_tile, False)
+    run(gemm, (k, panels, dq), (1.0,), {"dq": dq}, {"dq": ref_dq}, b * h * (s // tile), s // 64 - gemm.stages)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("mask", ["dense", "causal", "swa", "causal_negative_scale"])
 @torch_fork_set_rng(seed=13)

@@ -354,8 +354,9 @@ def test_a_plain_pass_keeps_none_of_what_the_check_of_a_pass_compares():
     """A session keeps the plan of every pass size it has met, with its blocks, across resets, and the block of the row
     hands the check of a pass three tensors of the rows of a call -- the conv's rows, the gated norm's rows, the gate
     values.  A pass that no check compares keeps none of them: prompts of 3, 5 and 7 tokens for two sequences, a reset
-    behind each, leave three plans of the row whose blocks hold no tensor of a call -- of the pass, or of the call on
-    scratch operands that a plan's first use makes."""
+    behind each, leave three plans of the row whose blocks hold none of the three -- of the pass, or of the call on
+    scratch operands that a plan's first use makes.  What the recurrence last returned (``rows``) is not one of the
+    three: it stays with the block, and this test does not hold it."""
     sizes = (3, 5, 7)
     with _the_entries_are():
         decode, passes = _pair(2, 80)
@@ -581,6 +582,41 @@ def test_a_planted_difference_of_the_gate_values_fails_their_line(planted):
         assert (verdicts["blocks of a pass"], verdicts["hand-over"]) == around, checks.text()
 
 
+#: what a call hands the check of a pass in place of the 56 gate values it made (14 rows of four logits; the twin's chain keeps as many
+#: of the call) -> (what is handed, the values the line counts of the two calls of the pass)
+OTHER_COUNT = {
+    "none": (lambda made: made[:0], 0),
+    "fewer": (lambda made: made[:-1], 104),
+    "more": (lambda made: torch.cat((made, made[:1])), 120),
+}
+
+
+@pytest.mark.parametrize("handed", sorted(OTHER_COUNT))
+def test_gate_values_of_another_count_than_the_chains_fail_their_line(handed, monkeypatch):
+    """The line ``gate values`` fails where a call hands the check gate values of another count than the chain made
+    of the same call: fewer, more -- and none at all, which leaves nothing to compare and nothing that differs, so
+    a count of what was handed alone reads it as a row that makes no gate values in one call.  The pass is the
+    chain's in every byte here, so the line fails ALONE, by the count of the chain's values, and the checks with it."""
+    from model_samples import tie_out
+
+    cut, counted = OTHER_COUNT[handed]
+    with _the_entries_are(conv=_conv(chain_rounding=True)) as entries:
+        real = entries.compared
+
+        def other_count(self, out):
+            *parts, made = real(self, out)
+            return (*parts, cut(made))
+
+        monkeypatch.setattr(entries, "compared", other_count)
+        decode, passes = _pair(2, 80)
+        checks = tie_out.prompt_checks(passes, decode, _prompts(2, 7))
+    verdicts = _verdicts(checks)
+    assert not checks.ok and verdicts.get("gate values") == "FAIL", checks.text()
+    assert {verdict for name, verdict in verdicts.items() if name != "gate values"} == {"PASS"}, checks.text()
+    said = f": {counted:,} values compared byte for byte, {counted:,} differ; THE CHAIN MADE 112 VALUES OF ANOTHER SHAPE OR DTYPE    FAIL"
+    assert _gate_line(checks).endswith(said), _gate_line(checks)
+
+
 def test_the_twin_keeps_the_chains_gate_values_token_by_token(monkeypatch):
     """What the line compares with: the twin calls the chain's function once a token, with one row a sequence -- the
     decode step's shapes --, and keeps what those calls returned in the pass's row order, rounded to bf16."""
@@ -744,6 +780,12 @@ def test_the_band_judges_every_part_on_the_operands_its_entry_was_handed():
     assert (other_shape.gate_values, other_shape.gate_values_differ) == (12, 12), "values of another shape all differ"
     not_finite = judge((rows, codes, conv_rows, normed, gates), gate_values=gates * float("inf"))
     assert not not_finite.gate_values_finite and not tie_out._gate_value_lines({"a block": not_finite}, "fp64")[0]
+    # values of another count than the chain's 16 -- none at all included -- fail the line by the chain's count, whatever was counted of them
+    for handed, counted in ((gates[:0], 0), (gates[:3], 12), (torch.cat((gates, gates[:1])), 20)):
+        unlike = judge((rows, codes, conv_rows, normed, handed))
+        assert not tie_out._gate_value_lines({"a block": unlike}, "fp64")[0], f"{counted} values handed where the chain made 16"
+        assert unlike.ok and (unlike.gate_values, unlike.gate_values_differ, unlike.gate_values_unmatched) == (counted, counted, 16)
+    assert exact.gate_values_unmatched == moved.gate_values_unmatched == not_finite.gate_values_unmatched == 0, "values of the chain's shape"
     for handed, kept in (((rows, codes, conv_rows, normed), gates), ((rows, codes, conv_rows, normed, gates), None)):
         with pytest.raises(ValueError, match="hands the check its rows, codes, conv rows, gated norm's rows and gate values"):
             tie_out.BlockTap._judge(
@@ -929,7 +971,7 @@ def test_the_kernel_check_of_a_traced_pass_names_the_kernels_of_the_three_entrie
     names = {CONV_KERNEL: "causal_conv1d", CONV_KERNEL_SCALAR: "causal_conv1d", ENGINE: "gdn_forward", NORM_KERNEL: "gated_norm_quant_prefill"}
     for name, kernel_id in names.items():
         assert census.canonical(census.Launch(name, "kernel", 0.0, 1.0)) == kernel_id, name
-    assert census.ENGINE_IDS == ("gdn_forward", "cudnn_fe"), "the conv's kernels are accepted in the calls of a row that declares them, and nowhere else"
+    assert census.ENGINE_AROUND == "cudnn_fe", "the conv's kernels are accepted in the calls of a row that declares them, and nowhere else"
     traced = census.TracedPass.of(sites, _records(census, sites))
     assert traced.judge() == (census.PASS, []), traced.judge()
     assert traced.summary().endswith("; 2 of 2 calls of an operation with an engine of its own launched its kernels")

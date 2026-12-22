@@ -3252,6 +3252,49 @@ def test_the_gates_twin_and_its_band_on_stated_tensors():
 
 
 @pytest.mark.cpu_only_test
+def test_gate_codes_of_other_rows_than_the_twins_fail_their_block():
+    """The band of the gate + quantise entry holds the entry's codes to the twin's byte by byte.  Codes of other rows than
+    the twin's are held to none of them: no row against the one row of a step of one sequence and one token is no byte
+    at all, and two rows against that one are the same row twice.  Such a call fails the block -- the twin's bytes are
+    counted, each as the code of neither value -- and a later call that holds does not pass it.  Codes of the twin's
+    rows are judged as they were."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import Quant, torch_ref
+    from model_samples.qwen_dense import configs
+
+    generator = torch.Generator().manual_seed(7)
+    attn = torch.randn((1, 64), generator=generator).to(torch.bfloat16)
+    gate = (3 * torch.randn((1, 64), generator=generator)).to(torch.bfloat16)
+    twin = torch_ref.GateQuantizeQuotient(configs.PROVIDERS["attention.gate_quantize"][1], SimpleNamespace(norm_eps=1e-6), DeviceFacts((0, 0), "cpu"), {})
+    nearest = tie_out._tensors(twin(attn, gate, Quant("fp8", 0.02)))[0]
+
+    def judged(*calls):
+        stats = tie_out.BlockStats("gate_fp8")
+        for codes in calls:
+            stats.calls += 1
+            tie_out.BlockTap._judge(stats, (codes,), tie_out._tensors(twin(attn, gate, Quant("fp8", 0.02))), [], [], 0, twin)
+        held, _, lines = tie_out._block_lines(SimpleNamespace(calls=len(calls), stats={"a block": stats}), "fp64")
+        return stats, held, lines
+
+    stats, held, lines = judged(nearest.clone())
+    assert stats.ok and held and (stats.total_bytes, stats.equal_bytes, stats.outside) == (64, 64, 0), lines
+    assert lines[1].endswith("; 0 the code of neither  [band: gate_fp8]  PASS"), lines
+    for codes in (nearest[:0].clone(), nearest.repeat(2, 1)):  # no row, and the twin's row twice
+        stats, held, lines = judged(codes)
+        assert not stats.ok and not held and (stats.total_bytes, stats.equal_bytes, stats.outside) == (64, 0, 64), (tuple(codes.shape), lines)
+        assert "0.0000% of 8-bit bytes are the code of the nearest bf16 value; 0 of 64 the code of the other one around the gated value" in lines[1], lines
+        assert lines[1].endswith("; 64 the code of neither  [band: gate_fp8]  FAIL"), lines
+    stats, held, lines = judged(nearest[:0].clone(), nearest.clone())
+    assert not stats.ok and not held and (stats.total_bytes, stats.equal_bytes, stats.outside) == (128, 64, 64), lines
+    stats, held, lines = judged(nearest.t().clone())  # the twin's count of codes in another shape: 64 rows of one code against its one row of 64
+    assert not stats.ok and not held and (stats.total_bytes, stats.equal_bytes, stats.outside) == (64, 0, 64), lines
+    assert lines[1].endswith("; 64 the code of neither  [band: gate_fp8]  FAIL"), lines
+
+
+@pytest.mark.cpu_only_test
 def test_the_gates_bracket_holds_both_bf16_values_around_the_quotient():
     """The bracket of the gate's twin is the two bf16 values around the quotient ``attn / (1 + exp(-gate))`` in every branch of
     its rounding: the nearest one first, the one on the other side of the quotient second -- also where the quotient is the
@@ -3330,6 +3373,38 @@ def _bf16_of_fp64_by_integers(t):
     return (pattern | (sign << 15)).to(torch.int16).view(torch.bfloat16)
 
 
+def _conv_silu_by_fp32_steps(total, e=None):
+    """The SiLU behind the conv of a linear-attention layer as the reference computes it, written out a second time, one
+    fp32 operation a line: the sum rounded to fp32, ``e`` = ``exp(-x)`` as the fp32 value nearest to it, ``d = 1 + e``,
+    ``r = 1 / d``, ``x * r`` -> ``(the fp32 value, d)``.  Every operation is formed in fp64 from fp32 operands and
+    rounded to fp32 once: 53 bits hold a product of two fp32 values exactly, and a sum or a quotient of two closely
+    enough that its rounding to fp32 is the rounding of the exact result.  Each line is therefore one IEEE fp32
+    operation, whatever the spelling of the function under test.  ``e``: the exponential where the caller forms it
+    another way, an fp32 tensor."""
+    x = total.float()
+    wide = x.double()
+    d = (1 + (torch.exp(-wide).float() if e is None else e).double()).float()
+    r = (1 / d.double()).float()
+    return (wide * r.double()).float(), d
+
+
+def _fp32_sums_of_three_bf16_rows(sums):
+    """Made-up operands of a conv whose sum is a chosen fp32 value: positive fp32 ``sums`` ``[channels]`` -> ``(layer,
+    history [taps, channels], row [1, channels])`` with every tap weight 1.0, so that every product is the operand
+    itself.  The 24 significant bits of a sum are cut into three bytes; each byte at its place is a bf16 value, the
+    upper two are the first two columns of the history, the third column is zero and the lowest byte is the token's
+    row.  Their sum is the fp32 value in either accumulation precision, without a rounding."""
+    from model_samples.providers import GdnParams
+
+    bf16 = torch.bfloat16
+    mantissa, exponent = torch.frexp(sums.double())
+    bits, unit = (mantissa * 2.0**24).to(torch.int64), torch.ldexp(torch.ones_like(mantissa), exponent - 24)
+    parts = [((bits >> shift) & 0xFF).double() * 2.0**shift * unit for shift in (16, 8, 0)]
+    assert all(torch.equal(part.to(bf16).double(), part) for part in parts) and torch.equal(sum(parts), sums.double()), "three bf16 values, the fp32 sum"
+    layer = GdnParams(1, 1, 1, torch.ones(sums.shape[0], 4, dtype=bf16), None, None, None, None, None)
+    return layer, torch.stack((parts[0], parts[1], torch.zeros_like(parts[2]))).to(bf16), parts[2][None].to(bf16)
+
+
 @pytest.mark.cpu_only_test
 def test_the_reference_rounds_an_fp64_value_to_bf16_once():
     """``torch_ref.round_bf16`` takes an fp64 value to the nearest bf16 value, a tie to the even one, in ONE rounding.  The
@@ -3405,14 +3480,17 @@ def test_the_reference_rounds_an_fp64_value_to_bf16_once():
 
 
 @pytest.mark.cpu_only_test
-def test_the_linear_attention_step_of_the_reference_rounds_the_silu_of_its_conv_twice_and_its_other_values_once(monkeypatch):
+def test_the_linear_attention_step_of_the_reference_computes_the_silu_of_its_conv_in_fp32_and_rounds_its_other_values_once(monkeypatch):
     """The four bf16 roundings of the reference's linear-attention step.  Three -- the gate logits, the rows in front of
     the gated norm, the gated norm -- go from the accumulation precision to bf16 in one rounding
-    (``torch_ref.round_bf16``).  The SiLU of the conv takes two, the order the kernel's output goes through: the value
-    is rounded to fp32 and that fp32 value to bf16.  On made-up rows wide enough to hold values within half an fp32 unit
-    of a midpoint the conv has the bytes of those two roundings, each cast written out, where the single rounding in
-    integer arithmetic has others.  A step hands the one function the conv's SiLU as an fp32 value and its other three
-    values in the accumulation precision, and its codes and state are those of the integer rounding at those three."""
+    (``torch_ref.round_bf16``).  The SiLU of the conv is not evaluated in that precision: the sum is rounded to fp32,
+    the SiLU is computed there -- ``1 + exp(-x)``, the reciprocal, the product with the sum -- and that fp32 value is
+    rounded to bf16 once.  On made-up rows wide enough to hold values near a midpoint the conv has the fp32 values of
+    that chain, written out one fp32 operation a line, bit for bit in front of its rounding, and their bf16 values
+    behind it, where the two roundings of the exact value -- to fp32, then to bf16 -- have others, and so has its
+    single rounding in integer arithmetic.  A step hands the one function the conv's SiLU as an fp32 value and its
+    other three values in the accumulation precision, and its codes and state are those of the integer rounding at
+    those three."""
     import torch.nn.functional as F
     from model_samples.providers import GdnParams, torch_ref
     from model_samples.state import RecurrentSlots
@@ -3424,15 +3502,22 @@ def test_the_linear_attention_step_of_the_reference_rounds_the_silu_of_its_conv_
     channels, taps = 1 << 20, 3
     wide = GdnParams(1, 1, 1, draw(channels, taps + 1), None, None, None, None, None)
     slots = RecurrentSlots(torch.zeros(2, 1, 1, 1), draw(2, taps, channels))
-    x, history = draw(1, channels), slots.conv_storage[1].clone()
+    x, history, before = draw(1, channels), slots.conv_storage[1].clone(), slots.conv_storage.clone()
     conv = torch_ref.gdn_conv(x, one_slot, wide, slots, torch.float64)
     products = torch.cat((history.T.float() * wide.conv_weight[:, :taps].float(), (x[0].float() * wide.conv_weight[:, -1].float())[:, None]), dim=1)
     rounded = products.to(torch.bfloat16).double()  # every tap's product rounded to bf16, then summed in fp64: the history first, then the row
-    silu = F.silu(rounded[:, :taps].sum(-1) + rounded[:, -1])
-    want = silu.float().to(torch.bfloat16)  # rounded to fp32, then to bf16: two roundings, each cast written out
-    assert conv.dtype == torch.float64 and torch.equal(conv[0], want.double()), "the conv's values: the fp64 SiLU rounded to fp32, then to bf16"
-    control = _bf16_of_fp64_by_integers(silu)  # one rounding of the fp64 value: a bf16 value, held as one
-    assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows a single rounding takes another neighbour"
+    total = rounded[:, :taps].sum(-1) + rounded[:, -1]
+    assert int((total.float().double() != total).sum()) > 0, "among these rows a sum is not an fp32 value: the chain starts with its rounding"
+    chain = _conv_silu_by_fp32_steps(total)[0]
+    want = chain.to(torch.bfloat16)  # the fp32 chain, then ONE rounding, to bf16
+    assert conv.dtype == torch.float64 and torch.equal(conv[0], want.double()), "the conv's values: the SiLU of the fp32 sum in fp32, rounded to bf16"
+    front = torch_ref.gdn_conv(x, one_slot, wide, RecurrentSlots(torch.zeros(2, 1, 1, 1), before), torch.float64, rounded=False)
+    assert torch.equal(front[0].float().view(torch.int32), chain.view(torch.int32)), "in front of that rounding: the fp32 chain, bit for bit"
+    silu = F.silu(total)  # the exact value, in fp64
+    for control in (silu.float().to(torch.bfloat16), _bf16_of_fp64_by_integers(silu)):  # two roundings, each cast written out; one rounding
+        assert (
+            control.dtype == want.dtype and int((control != want).sum()) > 0
+        ), "the control: among these rows a rounding of the exact value takes another neighbour"
     assert torch.equal(slots.conv_storage[1], torch.cat((history[1:], x))), "and the history moved on by the row"
     # (2) a step of a small layer: its four roundings, and nothing else, go through the one function
     keys, heads, width, hidden, rows = 2, 4, 16, 48, 3
@@ -3471,15 +3556,17 @@ def test_the_linear_attention_step_of_the_reference_rounds_the_silu_of_its_conv_
 
 
 @pytest.mark.cpu_only_test
-def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_the_silu_of_its_conv_twice_and_its_gated_norm_once(monkeypatch):
+def test_the_twin_of_a_prompt_pass_on_its_entries_computes_the_silu_of_its_conv_in_fp32_and_rounds_its_gated_norm_once(monkeypatch):
     """The twin of a prompt pass on its entries forms two of the step's values for a whole pass: the SiLU of the conv
-    (``torch_ref.gdn_conv_rows``) and the gated norm in front of its quantisation (``GdnPromptEntries.normed_of``).  Each is
-    rounded as the step's own function rounds it: the SiLU of the conv to fp32 and that fp32 value to bf16, the gated
-    norm from the accumulation precision to bf16 in one rounding (``torch_ref.round_bf16``).  On made-up rows wide enough
-    to hold values within half an fp32 unit of a midpoint the conv has the bytes of two roundings -- to fp32, then to
-    bf16, written out -- where the rounding in integer arithmetic has others, and the gated norm the bytes of the
-    rounding in integer arithmetic where two roundings have others; the conv of a pass with every product rounded is the
-    step's conv token by token, and the gated norm of handed rows is the value the step's gated norm codes."""
+    (``torch_ref.gdn_conv_rows``) and the gated norm in front of its quantisation (``GdnPromptEntries.normed_of``).  Each
+    is formed as the step's own function forms it: the SiLU of the conv in fp32 on the sum rounded to fp32
+    (``1 + exp(-x)``, the reciprocal, the product with the sum), with one rounding to bf16; the gated norm from the
+    accumulation precision to bf16 in one rounding (``torch_ref.round_bf16``).  On made-up rows wide enough to hold
+    values near a midpoint the conv has the bytes of that fp32 chain, written out one operation a line, where two
+    roundings of the exact value -- to fp32, then to bf16 -- and its one rounding in integer arithmetic have others,
+    and the gated norm the bytes of the rounding in integer arithmetic where two roundings have others; the conv of a
+    pass with every product rounded is the step's conv token by token, and the gated norm of handed rows is the value
+    the step's gated norm codes."""
     from types import SimpleNamespace
 
     import torch.nn.functional as F
@@ -3500,14 +3587,16 @@ def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_the_silu_of_its_conv_tw
             product = line[:, tap : tap + tokens].T * weight[:, tap]
             product = product.to(torch.bfloat16).double() if tap_rounding else product
             total = product if total is None else total + product
-        silu = F.silu(total)
-        want = silu.float().to(torch.bfloat16)  # rounded to fp32, then to bf16: two roundings, each cast written out
+        want = _conv_silu_by_fp32_steps(total)[0].to(torch.bfloat16)  # the fp32 chain, then ONE rounding, to bf16
         rows = torch_ref.gdn_conv_rows(x, history, wide, tokens, torch.float64, tap_rounding=tap_rounding)
         assert rows.dtype == torch.bfloat16 and torch.equal(
             rows.view(torch.int16), want.view(torch.int16)
-        ), "the conv of a pass: the fp64 SiLU rounded to fp32, then to bf16"
-        control = _bf16_of_fp64_by_integers(silu)  # one rounding of the fp64 value: a bf16 value, held as one
-        assert control.dtype == want.dtype and int((control != want).sum()) > 0, "the control: among these rows a single rounding takes another neighbour"
+        ), "the conv of a pass: the SiLU of the fp32 sum in fp32, rounded to bf16"
+        silu = F.silu(total)  # the exact value, in fp64
+        for control in (silu.float().to(torch.bfloat16), _bf16_of_fp64_by_integers(silu)):  # two roundings, each cast written out; one rounding
+            assert (
+                control.dtype == want.dtype and int((control != want).sum()) > 0
+            ), "the control: among these rows a rounding of the exact value takes another neighbour"
     step = torch.cat([torch_ref.gdn_conv(x[token : token + 1], one_slot, wide, slots, torch.float64) for token in range(tokens)])
     assert torch.equal(rows.double(), step), "with every product rounded: the step's conv, token by token"
     # (2) the gated norm of handed rows: 64 rows of 32 value heads, 1,024 wide
@@ -3530,15 +3619,109 @@ def test_the_twin_of_a_prompt_pass_on_its_entries_rounds_the_silu_of_its_conv_tw
 
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize("precision", ["fp64", "ieee-fp32"])
+def test_the_silu_of_the_conv_is_its_fp32_chain_operation_by_operation_where_no_exponential_can_move_it(precision):
+    """The rule of the SiLU behind the conv, pinned down to its operations on constructed sums.  A channel's operands
+    are three bf16 values whose sum is a chosen fp32 value between 2.25 and 9.25 (made up, seeded).  Kept are the sums
+    whose ``d = 1 + e`` is the same fp32 value for every exponential within four fp32 units of the exact one: the value
+    the rule returns for such a sum does not depend on how a library evaluates the exponential, so it is formed here
+    from ``1 / exp(x)`` in fp64, one fp32 operation a line.  The reference returns that fp32 value bit for bit with its
+    last rounding left to the caller (``gdn_conv(rounded=False)``), and its bf16 rounding from the conv of a token and
+    from the conv of a pass (``gdn_conv``, ``gdn_conv_rows``), in both accumulation precisions.  Every neighbouring rule
+    is told apart by kept sums: the division ``x / d`` in place of the multiplication by the reciprocal (other fp32
+    values, and other bf16 values); the exact value rounded to fp32 and then to bf16, and rounded once (other bf16
+    values); the exponential ``2 ** (x * c)`` of an fp32 product with ``c = -log2(e)`` in place of ``exp(-x)`` (other
+    fp32 values)."""
+    import torch.nn.functional as F
+    from model_samples.providers import torch_ref
+    from model_samples.state import RecurrentSlots
+
+    acc, bf16, taps, channels = torch.float64 if precision == "fp64" else torch.float32, torch.bfloat16, 3, 1 << 22
+    sums = (2.25 + 7.0 * torch.rand(channels, dtype=torch.float64, generator=torch.Generator().manual_seed(29))).float()
+    wide = sums.double()
+    # the kept sums: 1 + exp(-x) stands farther from the midpoint of two fp32 values than four fp32 units of the exponential
+    exact = 1 / torch.exp(wide)
+    unit = torch.ldexp(torch.ones_like(exact), torch.frexp(exact).exponent - 24)
+    kept = (((1 + exact) * 2.0**24) % 2 - 1).abs() * 2.0**-24 > 4 * unit
+    assert int(kept.sum()) > channels // 2, "most of the sums"
+    want, d = _conv_silu_by_fp32_steps(sums, e=exact.float())
+    as_bf16 = want.to(bf16)
+
+    def same(got, expected) -> bool:  # bit for bit at the kept sums
+        view = torch.int32 if expected.dtype == torch.float32 else torch.int16
+        return got.dtype == expected.dtype and got.shape == expected.shape and torch.equal(got.view(view)[kept], expected.view(view)[kept])
+
+    def apart(other, expected) -> int:  # the kept sums at which a control has another pattern
+        view = torch.int32 if expected.dtype == torch.float32 else torch.int16
+        return int((other.view(view) != expected.view(view))[kept].sum())
+
+    layer, history, row = _fp32_sums_of_three_bf16_rows(sums)
+    start, one_slot = torch.zeros(2, taps, channels, dtype=bf16), torch.ones(1, dtype=torch.int32)
+    start[1] = history
+    front = torch_ref.gdn_conv(row, one_slot, layer, RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone()), acc, rounded=False)
+    assert front.dtype == acc and torch.equal(front.float().to(acc), front), "in front of the last rounding: fp32 values, held in the accumulation precision"
+    assert same(front[0].float(), want), "the fp32 chain, bit for bit: 1 + exp(-x), the reciprocal, the product with the sum"
+    rounded = torch_ref.gdn_conv(row, one_slot, layer, RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone()), acc)
+    assert (
+        rounded.dtype == acc and torch.equal(rounded.to(bf16).to(acc), rounded) and same(rounded[0].to(bf16), as_bf16)
+    ), "the conv of a token: that value rounded to bf16"
+    past = RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone()).conv[one_slot.long()]  # [1, channels, taps]: a copy
+    for tap_rounding in (False, True):  # every product here is a bf16 value either way
+        assert same(torch_ref.gdn_conv_rows(row, past, layer, 1, acc, tap_rounding=tap_rounding)[0], as_bf16), "the conv of a pass: the same bf16 values"
+    # the neighbouring rules, each told apart by kept sums
+    quotient = (wide / d.double()).float()  # the division x / d, one IEEE fp32 operation
+    assert apart(quotient, want) > 0 and apart(quotient.to(bf16), as_bf16) > 0, "the division is another fp32 value at many sums, another bf16 value at some"
+    silu = F.silu(wide)  # the exact value, in fp64
+    assert apart(silu.float().to(bf16), as_bf16) > 0, "two roundings of the exact value, each cast written out: another bf16 value at some sums"
+    assert apart(_bf16_of_fp64_by_integers(silu), as_bf16) > 0, "one rounding of the exact value: another bf16 value at some sums"
+    product = (wide * struct.unpack("<f", struct.pack("<I", 0xBFB8AA3B))[0]).float()  # x * c in fp32, c the fp32 value of -log2(e)
+    assert apart((1 + torch.exp2(product.double())).float(), d) > 0, "2 ** (x * c) in place of exp(-x): another fp32 value of d at some sums"
+
+
+@pytest.mark.cpu_only_test
+def test_the_silu_of_the_conv_takes_the_fp32_value_nearest_to_its_exponential_where_the_neighbouring_value_moves_it():
+    """The exponential of the rule, held where it decides: at sums of the kind the operation-by-operation test leaves
+    out.  A channel's operands are three bf16 values whose sum is a chosen fp32 value between 2.25 and 9.25 (made up,
+    seeded).  ``e`` of the rule is the fp32 value nearest to ``exp(-x)``.  The exponential lies between that value and
+    one fp32 neighbour of it, and an exponential evaluated in fp32 may return the neighbour: an fp32 library function
+    does not promise the nearest value.  Kept are the sums at which the neighbour gives the chain another fp32 value.
+    At every one of them the reference returns the chain of the nearest value, bit for bit with its last rounding left
+    to the caller (``gdn_conv(rounded=False)``), in both accumulation precisions: a reference that takes its
+    exponential in fp32 fails here wherever its library returns the neighbour at a kept sum."""
+    from model_samples.providers import torch_ref
+    from model_samples.state import RecurrentSlots
+
+    bf16, taps, channels = torch.bfloat16, 3, 1 << 20
+    sums = (2.25 + 7.0 * torch.rand(channels, dtype=torch.float64, generator=torch.Generator().manual_seed(31))).float()
+    exact = torch.exp(-sums.double())
+    nearest = exact.float()  # the rule's e: the fp64 exponential rounded to fp32 once
+    beyond = torch.where(exact > nearest.double(), torch.ones_like(nearest), torch.zeros_like(nearest))  # the side of the exact value: e is below 1
+    neighbour = torch.nextafter(nearest, beyond)
+    assert bool(((neighbour.double() - exact) * (nearest.double() - exact) <= 0).all()), "the fp64 exponential lies between the two fp32 values"
+    want = _conv_silu_by_fp32_steps(sums, e=nearest)[0]
+    kept = _conv_silu_by_fp32_steps(sums, e=neighbour)[0].view(torch.int32) != want.view(torch.int32)
+    assert int(kept.sum()) > channels // 256, "at many of the sums the last fp32 bit of the exponential decides the fp32 value of the chain"
+    layer, history, row = _fp32_sums_of_three_bf16_rows(sums)
+    start, one_slot = torch.zeros(2, taps, channels, dtype=bf16), torch.ones(1, dtype=torch.int32)
+    start[1] = history
+    for acc in (torch.float64, torch.float32):
+        front = torch_ref.gdn_conv(row, one_slot, layer, RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone()), acc, rounded=False)
+        assert front.dtype == acc and torch.equal(
+            front[0].float().view(torch.int32)[kept], want.view(torch.int32)[kept]
+        ), "the chain of the fp32 value nearest to exp(-x), bit for bit, at every sum where the neighbour gives another value"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("precision", ["fp64", "ieee-fp32"])
 def test_the_silu_of_the_conv_takes_the_even_neighbour_where_the_sum_of_the_conv_is_a_bf16_midpoint(precision):
     """The tie the reference models at the SiLU of the conv, constructed.  A channel's four rounded products sum to
     ``lower + 1/16``, the midpoint of the neighbouring bf16 values ``lower = k / 8`` and ``upper = (k + 1) / 8`` between
-    20 and 30.125.  The SiLU of that sum lies less than half an fp32 unit under it, so its fp32 value is the midpoint.
-    The reference rounds the value to fp32 and that fp32 value to bf16: it returns the neighbour whose pattern is even
-    -- the upper one where ``k`` is odd -- where one rounding of the fp64 value returns the lower one.  Held at every
-    entry of the two functions that return this value, in both accumulation precisions: the conv of a token with its
-    last rounding (``gdn_conv``); the same with that rounding left to the caller, which makes it in one call for both
-    tokens (``rounded=False``); and the conv of a whole pass at its entry's rounding points and at the chain's
+    20 and 30.125.  The SiLU of that sum lies less than half an fp32 unit under it, and at a sum this large the fp32
+    chain the reference computes returns the sum itself (``1 + exp(-x)`` is 1 in fp32): its fp32 value is the midpoint.
+    The reference rounds that fp32 value to bf16: it returns the neighbour whose pattern is even -- the upper one where
+    ``k`` is odd -- where one rounding of the exact value returns the lower one.  Held at every entry of the two
+    functions that return this value, in both accumulation precisions: the conv of a token with its last rounding
+    (``gdn_conv``); the same with that rounding left to the caller, which makes it in one call for both tokens
+    (``rounded=False``); and the conv of a whole pass at its entry's rounding points and at the chain's
     (``gdn_conv_rows``).  With fp32 accumulation the sum, its SiLU and the midpoint are one fp32 value."""
     import torch.nn.functional as F
     from model_samples.providers import GdnParams, torch_ref
@@ -3555,11 +3738,12 @@ def test_the_silu_of_the_conv_takes_the_even_neighbour_where_the_sum_of_the_conv
     start = torch.zeros(2, taps, channels, dtype=bf16)
     start[1, -1] = 0.0625
     one_slot = torch.ones(1, dtype=torch.int32)
-    # the tie itself, in fp64: one rounding takes the lower neighbour, two take the even one -- another value on every odd ``k``
+    # the tie itself: one rounding of the exact value takes the lower neighbour, the fp32 value the even one -- another value on every odd ``k``
     silu = F.silu(midpoint)
     assert bool((silu < midpoint).all()) and torch.equal(silu.float().double(), midpoint), "under the midpoint in fp64, the midpoint in fp32"
     assert torch.equal(_bf16_of_fp64_by_integers(silu).double(), lower), "one rounding of the fp64 value: the lower neighbour"
-    assert torch.equal(silu.float().to(bf16).double(), even), "two roundings, each cast written out: the even neighbour"
+    assert torch.equal(_conv_silu_by_fp32_steps(midpoint)[0].double(), midpoint), "the fp32 chain, written out: the sum itself, the midpoint"
+    assert torch.equal(silu.float().to(bf16).double(), even), "the midpoint rounded to bf16: the even neighbour"
     assert int((even != lower).sum()) == int(odd.sum()) == channels, "the two differ on half of the channels of each token"
 
     def same(got, want) -> bool:  # values that are bf16 values, against the expected ones in fp64
@@ -3594,9 +3778,9 @@ def test_the_silu_of_the_conv_rounded_once_a_group_of_tokens_is_its_token_by_tok
     of tokens (``fe._RoundedByGroup``) is, value for value, what the conv of a token returns with that rounding made
     (``rounded=True``); and so is the conv of a pass (``gdn_conv_rows``) called part by part on the history the part
     before left.  Held on a pass of three sequences in which EVERY value is the constructed tie -- a sum that is the
-    midpoint of two bf16 values between 20 and 30, where one rounding of the fp64 value and two take different
-    neighbours on half of the values -- with the pass inside one group, in whole groups, and in groups and a part of
-    one, in both accumulation precisions."""
+    midpoint of two bf16 values between 20 and 30, where the fp32 chain returns the sum itself and one rounding of the
+    exact value takes another neighbour than the rounding of that fp32 value on half of the values -- with the pass
+    inside one group, in whole groups, and in groups and a part of one, in both accumulation precisions."""
     import torch.nn.functional as F
     from model_samples.providers import GdnParams, fe, torch_ref
     from model_samples.state import RecurrentSlots
@@ -3619,7 +3803,8 @@ def test_the_silu_of_the_conv_rounded_once_a_group_of_tokens_is_its_token_by_tok
     slot_ids = torch.arange(1, sequences + 1, dtype=torch.int32)
     silu = F.silu(midpoint)
     assert torch.equal(_bf16_of_fp64_by_integers(silu).double(), lower) and torch.equal(silu.float().to(bf16).double(), even), "the tie at every value"
-    assert 0 < int((even != lower).sum()) < even.numel(), "one rounding and two take different neighbours on a part of the values"
+    assert torch.equal(_conv_silu_by_fp32_steps(midpoint)[0].double(), midpoint), "the fp32 chain, written out: the sum itself at every value"
+    assert 0 < int((even != lower).sum()) < even.numel(), "one rounding of the exact value takes another neighbour on a part of the values"
     # token by token, the last rounding made
     pool = RecurrentSlots(torch.zeros(sequences + 1, 1, 1, 1), start.clone())
     step = torch.stack([torch_ref.gdn_conv(xs[:, t], slot_ids, layer, pool, acc) for t in range(tokens)], dim=1)  # [sequences, tokens, channels]
@@ -3751,28 +3936,30 @@ def _prompt_layer(sequences, tokens, heads, seed=7):
 def _chain_in_front_of_the_recurrence(x, hidden, slot_ids, p, history, tokens, acc):
     """The reference chain in front of the recurrence for every token of a pass in turn, written out a second time: the
     conv with its SiLU over the history, which moves on with the token, and the beta / alpha projection, each at the
-    decode step's shapes.  The SiLU of the conv is rounded to fp32 and that fp32 value to bf16 -- two roundings of an
-    fp64 value, each cast written out; the logits are rounded to bf16 ONCE -- an fp64 value by this module's rounding in
-    integer arithmetic, an fp32 value by its cast.  ``history`` ``[slots, taps, channels]`` is read and not written.  ->
-    ``(c [rows, channels], ba [rows, 2 V], the history behind the pass, twice)``: the first two bf16, sequence by
-    sequence; ``twice`` counts, for the conv and for the logits, the values that one rounding and two roundings -- to
-    fp32, then to bf16 -- take to different bf16 values."""
+    decode step's shapes.  The SiLU of the conv is the fp32 chain on the sum rounded to fp32, written out one operation
+    a line, and that fp32 value rounded to bf16 once; the logits are rounded to bf16 ONCE -- an fp64 value by this
+    module's rounding in integer arithmetic, an fp32 value by its cast.  ``history`` ``[slots, taps, channels]`` is read
+    and not written.  -> ``(c [rows, channels], ba [rows, 2 V], the history behind the pass, apart)``: the first two
+    bf16, sequence by sequence; ``apart`` counts the values a control takes to another bf16 value -- for the conv, one
+    rounding of the SiLU evaluated in the accumulation precision; for the logits, two roundings, to fp32 and then to
+    bf16."""
     import torch.nn.functional as F
 
     bf16 = torch.bfloat16
     once = _bf16_of_fp64_by_integers if acc == torch.float64 else (lambda t: t.to(bf16))
-    through_fp32 = lambda t: t.float().to(bf16)  # noqa: E731  two roundings of an fp64 value, one of an fp32 value
     idx, history, weight = slot_ids.long(), history.clone(), p.conv_weight.float()
     xs, hs = x.unflatten(0, (-1, tokens)), hidden.unflatten(0, (-1, tokens))
-    c, ba, twice = [], [], [0, 0]
+    c, ba, apart = [], [], [0, 0]
     for t in range(tokens):
         taps = history.transpose(1, 2)[idx].float()
         conv = (taps * weight[:, : taps.shape[-1]]).to(bf16).to(acc).sum(-1) + (xs[:, t].float() * weight[:, -1]).to(bf16).to(acc)
-        for at, (rounded, value, form) in enumerate(((c, F.silu(conv), through_fp32), (ba, hs[:, t].to(acc) @ p.ba_weight.to(acc).T, once))):
-            rounded.append(form(value))
-            twice[at] += int((through_fp32(value) != once(value)).sum())
+        c.append(_conv_silu_by_fp32_steps(conv)[0].to(bf16))
+        apart[0] += int((c[-1] != once(F.silu(conv))).sum())
+        logits = hs[:, t].to(acc) @ p.ba_weight.to(acc).T
+        ba.append(once(logits))
+        apart[1] += int((ba[-1] != logits.float().to(bf16)).sum())
         history[idx] = torch.cat((history[idx][:, 1:], xs[:, t][:, None]), dim=1)
-    return torch.stack(c, dim=1).flatten(0, 1), torch.stack(ba, dim=1).flatten(0, 1), history, twice
+    return torch.stack(c, dim=1).flatten(0, 1), torch.stack(ba, dim=1).flatten(0, 1), history, apart
 
 
 def _block_of_a_pass(entries, precision, handed, conv=None):
@@ -3817,10 +4004,11 @@ def test_a_block_of_a_prompt_pass_hands_its_operation_the_chains_bytes_whatever_
     """A block of a prompt pass forms the chain's values in front of the operation token by token at the decode step's
     shapes and leaves their last rounding to one call for a group of tokens (``fe.ROUNDING_GROUP_ROWS`` rows of the pass
     at most).  What it hands the operation -- the conv's rows as queries, keys and values, and the beta / alpha logits
-    -- has the bytes of the chain token by token: of the chain written out here -- the SiLU of the conv rounded to fp32
-    and then to bf16, the logits with one rounding in integer arithmetic -- and of the chain's own functions as the
-    decode step calls them.  Held for three sequences on made-up rows wide enough that one rounding and two take
-    different bf16 values at both sites, in both accumulation precisions, for both blocks of a pass, with the pass
+    -- has the bytes of the chain token by token: of the chain written out here -- the SiLU of the conv as its fp32
+    chain with one rounding to bf16, the logits with one rounding in integer arithmetic -- and of the chain's own
+    functions as the decode step calls them.  Held for three sequences on made-up rows wide enough that a control takes
+    other bf16 values at both sites with fp64 accumulation (one rounding of the exact SiLU of the conv; two roundings
+    of the logits), in both accumulation precisions, for both blocks of a pass, with the pass
     inside one group, in whole groups, in groups and a part of one, and in groups of one token where the sequences
     alone are more rows than a group.  The history of the conv behind the pass is the chain's as well: the last columns
     of the history in front of it and the rows of the pass.  On the row of the entries a run that accumulates in fp64
@@ -3840,11 +4028,11 @@ def test_a_block_of_a_prompt_pass_hands_its_operation_the_chains_bytes_whatever_
     x, z, hidden, slot_ids, params, slots = _prompt_layer(sequences, tokens, 1 << 15)
     assert not x.is_contiguous() and x.shape == (sequences * tokens, params.qkv_channels), "the rows of the pass: a view of a wider slab"
     before = slots.conv_storage.clone()
-    c, ba, history, twice = _chain_in_front_of_the_recurrence(x, hidden, slot_ids, params, before, tokens, acc)
+    c, ba, history, apart = _chain_in_front_of_the_recurrence(x, hidden, slot_ids, params, before, tokens, acc)
     if acc == torch.float64:
-        assert min(twice) > 0, "the control: among these rows one rounding and two take different neighbours, of the conv's values and of the logits"
+        assert min(apart) > 0, "the controls: among these rows a rounding of the exact SiLU and two roundings of a logit take another neighbour"
     else:
-        assert twice == [0, 0], "an fp32 value takes one rounding to bf16 either way"
+        assert apart[1] == 0, "an fp32 logit takes one rounding to bf16 either way"
     # the chain's own functions, token by token as the decode step calls them, on a pool of their own
     pool = RecurrentSlots(slots.state.clone(), before.clone())
     xs, hs = x.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
@@ -5862,6 +6050,65 @@ def test_the_norms_twin_and_its_band_on_stated_tensors():
 
 
 @pytest.mark.cpu_only_test
+@pytest.mark.parametrize("form", ["codes and normed rows", "normed rows alone", "codes alone", "4-bit codes"])
+def test_norm_outputs_of_other_rows_than_the_twins_fail_their_block(form):
+    """The band of the add + norm + quantise entry holds every output of a call to the twin's bracket element by element.  An
+    output of other rows than the twin's is held to none of it: no row against the one row of a step of one sequence
+    and one token is no element at all, and two rows against that one are the same row twice.  Such a call fails the
+    block in every form -- the elements of the twin's outputs it was not held to are counted as outside, the residual
+    stream is still compared -- and a later call that holds does not pass it.  Outputs of the twin's rows are judged
+    as they were."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+    from model_samples.providers import Quant, torch_ref
+    from model_samples.weights import BLOCK, quantize_fp8
+
+    bf16 = torch.bfloat16
+    nearest = torch.tensor([[1.0, -2.0, 0.5, 3.0] * 8]).to(bf16)  # one row of two blocks of 16
+    other = torch.tensor([[1.0078125, -2.015625, 0.50390625, 3.015625] * 8]).to(bf16)  # one unit away
+    margin = torch.full((1, 32), 1000.0, dtype=torch.float64)
+    residual = torch.ones((1, 32), dtype=bf16)
+    eight, four = Quant("fp8", 0.02), Quant("nvfp4", 0.0205544)
+    codes = quantize_fp8(nearest, eight.scale).codes
+    scales = torch_ref.nvfp4_block_scales(nearest.float().abs().unflatten(-1, (-1, BLOCK)).amax(-1), four.scale)
+    low, _ = torch_ref.nvfp4_code_bracket(nearest, scales, four.scale)
+    names, quant, reference = {
+        "codes and normed rows": (("codes", "normed", "residual"), eight, (codes, nearest, residual)),
+        "normed rows alone": (("normed", "residual"), None, (nearest, residual)),
+        "codes alone": (("codes", "residual"), eight, (codes, residual)),
+        "4-bit codes": (("codes", "scales", "residual"), four, (low[..., 0::2] | (low[..., 1::2] << 4), scales, residual)),
+    }[form]
+    twin = SimpleNamespace(bracket=(nearest, other, margin), outputs=names, quant=quant)
+    written = [name for name in names if name != "residual"]
+
+    def judged(*calls):
+        stats = tie_out.BlockStats("add_norm_quant")
+        for other_rows in calls:  # per call: output name -> the rows that output is handed in, in place of the twin's one
+            stats.calls += 1
+            out = tuple((t[:0] if other_rows.get(name) == 0 else t.repeat(other_rows.get(name, 1), 1)).clone() for name, t in zip(names, reference))
+            tie_out.BlockTap._judge(stats, out, reference, [], [], 0, twin)
+        held, _, lines = tie_out._block_lines(SimpleNamespace(calls=len(calls), stats={"a block": stats}), "fp64")
+        return stats, held, lines
+
+    stats, held, lines = judged({})
+    assert stats.ok and held and stats.outside == 0 and lines[1].endswith("; 0 outside  [band: add_norm_quant]  PASS"), lines
+    whole = sum(t.numel() for name, t in zip(names, reference) if name != "residual")
+    cases = [({name: rows}, reference[names.index(name)].numel()) for name in written for rows in (0, 2)] + [({name: 0 for name in written}, whole)]
+    for other_rows, unheld in cases:
+        stats, held, lines = judged(other_rows)
+        assert not stats.ok and not held, (form, other_rows, lines)
+        assert stats.outside == unheld and stats.state_equal, (form, other_rows, lines)
+        assert lines[1].startswith("    a block                   1 calls  residual stream equal; "), lines
+        assert lines[1].endswith(f"; {unheld} outside  [band: add_norm_quant]  FAIL"), lines
+    stats, held, lines = judged({name: 0 for name in written}, {})
+    assert not stats.ok and not held and stats.outside == whole and lines[1].endswith(f"; {whole} outside  [band: add_norm_quant]  FAIL"), lines
+    stats, held, lines = judged({"residual": 0, written[0]: 0})  # the residual stream of a call that fails so is still compared
+    assert not stats.ok and not stats.state_equal and "residual stream DIFFERS; " in lines[1], lines
+    assert stats.outside == reference[names.index(written[0])].numel(), lines  # the stream's own elements are in no count: its words say it differs
+
+
+@pytest.mark.cpu_only_test
 def test_the_norm_row_through_a_session_and_what_fails_it(monkeypatch):
     """The norm row of the ``native`` stack through a real session on the CPU, on the stand-in of its entry.  Clean, the run
     holds: five calls of a step on four forms, each served by the instance of its site, the residual stream in place, the
@@ -7397,6 +7644,8 @@ def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     tiled.view(-1)[tile_scale_index(2, 4, "cpu")] = activation.block_scales
     qx = TiledBlockScaledTensor(activation.codes, tiled, 0.017857142857142856)  # as the norm's kernel writes it
     quant = Quant("nvfp4", 0.0625)
+    # the scales of the calls below, handed over in front of the first as a load does: a call looks its two elements up
+    block.make_scale_elements("mlp.gate_up", [(qx.scale, laid.scale, 0.0625), (qx.scale, laid.scale, 1.0 / 3.0)])
     del calls[:]
     out = block(qx, weight, quant)
     again = block(qx, weight, quant)
@@ -7492,6 +7741,367 @@ def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
         ValueError, match=r"^the provider table is wrong: cudnn.SwigluFp4Decode declines the geometry or the form .*Cfg.PREWAIT_STAGES must be one of"
     ):
         fe.SwigluFp4DecodeBlock(odd, model, facts, {"device": "cpu"})._build("cpu")
+
+
+def _tensor_operations(monkeypatch):
+    """The class of a recorder to enter around a piece of code: ``seen`` lists every tensor operation of that code by its
+    name, as PyTorch dispatches it -- a fill in place and a tensor built from another one as a constructor.  It lists
+    beside them, by their own names, five calls a host dispatches nothing for, where the code reaches them by those
+    names: ``Tensor.to``, ``torch.as_tensor`` and ``torch.asarray`` -- a move to the device a tensor is on already is
+    no operation and hands the same object back, as on this host; on a device it is the copy that waits -- and the two
+    constructors that read a buffer where it lies, ``torch.frombuffer`` and ``torch.from_dlpack``.  It does not note a
+    move spelled otherwise (``Tensor.type_as``, ``Tensor.cpu``, a ``Tensor.to`` bound to another name beforehand),
+    which hands the same object back on one device too, nor a ``torch.tensor`` of Python values on the meta device,
+    for which nothing is dispatched: code that must be held to those runs with its operands on another device than
+    its host tensors' and is held to the objects it hands on and to the data under them.  ``Operations(seen)`` adds
+    to a list of the caller's."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    by_name = ((torch.Tensor, "to"), (torch, "as_tensor"), (torch, "asarray"), (torch, "frombuffer"), (torch, "from_dlpack"))
+
+    class Operations(TorchDispatchMode):
+        def __init__(self, seen=None):
+            super().__init__()
+            self.seen = [] if seen is None else seen
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            self.seen.append(func._schema.name)
+            return func(*args, **(kwargs or {}))
+
+        def _noted(self, owner, name):
+            real, seen, said = getattr(owner, name), self.seen, f"{'Tensor' if owner is torch.Tensor else 'torch'}.{name}"
+            return lambda *args, **kwargs: (seen.append(said), real(*args, **kwargs))[1]
+
+        def __enter__(self):
+            self.patch = monkeypatch.context()
+            patched = self.patch.__enter__()
+            for owner, name in by_name:
+                patched.setattr(owner, name, self._noted(owner, name))
+            return super().__enter__()
+
+        def __exit__(self, *raised):
+            self.patch.__exit__(None, None, None)
+            return super().__exit__(*raised)
+
+    return Operations
+
+
+def _elements_held(block):
+    """The elements a block holds for the static scales of its calls, under their values: its table as it stands, read and
+    not looked up.  An element that a lookup made would come back from that lookup like one a hand-over made."""
+    held = block._elements
+    return {} if held is None else dict(held._made)
+
+
+@pytest.mark.cpu_only_test
+def test_a_call_of_the_gate_up_adapter_binds_the_two_elements_made_before_it_and_makes_none(monkeypatch):
+    """The two scalars the gate / up kernel reads are fp32 elements that exist before a call.  Whoever holds the plan and
+    the weights hands the block the static scales of its calls (``make_scale_elements``: per call the operand's, the
+    weight's and the one of the codes the call writes); the adapter forms the two values from them -- the fp32 product
+    of the first two, the fp32 reciprocal of the third -- and a call looks its two up.
+
+    A call makes no element.  What the entry is handed are the very objects the hand-over made, unwritten since (their
+    version counters), and the only tensor operations of a call are the allocations of its two output buffers: held
+    by a recorder of every tensor operation, which sees a fill in place and a tensor built from another one as it
+    sees a constructor, and which notes a ``Tensor.to`` by that name beside them.  Nor does a lookup make one, which
+    in a session would be inside the first call: the block holds both elements behind the hand-over, before anything
+    has looked one up, and every lookup of this test is recorded like a call -- it finds one of those objects, with
+    no tensor operation.
+
+    This host has one device.  There a move of a host tensor to the device of a call's operands hands the same object
+    back under any name, and an adapter that builds an element only where its device is not the host builds none.  So
+    a second block has its plan on the meta device -- shapes and no values, no hardware: its hand-over makes both
+    elements there, its lookups find them, and a call there, its operands on that device, is handed those two
+    objects, has the same two allocations as its only tensor operations and leaves under each element the data the
+    hand-over put there (a ``torch.tensor`` of Python values on the meta device is no recorded operation, and other
+    data put under the same object moves no version counter).
+
+    The first launch (``compile``) has an element of its own, which is no element of a call: a 1.0 nobody stated is
+    declined like any other scale, by the block and with the values of the call, with no tensor operation and nothing
+    handed to the entry.  So is every scale of a block no hand-over reached, and an operand on another device than
+    the elements.
+
+    The value of an element is the kernel's operand bit for bit, one rounding in fp32: held against PyTorch's fp32
+    arithmetic and against the same value written out without a tensor, at the scales of this module's stand-in
+    tests, at the seeded model's, and over drawn fp32 values -- among them a scale whose fp32 reciprocal is not the
+    rounded fp64 reciprocal of the unrounded scale."""
+    import cudnn
+
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import Quant, fe
+    from model_samples.qwen_dense import QwenDense, configs
+    from model_samples.weights import Dequantized, TiledBlockScaledTensor, quantize_nvfp4, tile_scale_index
+
+    Operations = _tensor_operations(monkeypatch)
+    calls = []
+    monkeypatch.setattr(cudnn, "SwigluFp4Decode", _swiglu_entry(calls), raising=False)
+    monkeypatch.setattr(fe, "_ENTRIES", {})
+    row = next(row for row in configs.PROVIDERS["mlp.gate_up"] if row.key == "fe.swiglu_fp4_decode")
+    model = QwenDense.reduced(2)
+
+    def adapter(device="cpu"):
+        return fe.SwigluFp4DecodeBlock(row, model, DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": device})
+
+    def fp32(value):
+        """The fp32 value nearest to a Python float, as a Python float: one rounding, no tensor."""
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+
+    def word(value):
+        """The 32 bits of that fp32 value."""
+        return struct.unpack("<i", struct.pack("<f", value))[0]
+
+    def bits(element):
+        (value,) = element.view(torch.int32).tolist()
+        return value
+
+    def by_pytorch(product=None, reciprocal=None):
+        """The value in PyTorch's fp32 arithmetic on the host: the product of two scales, or the reciprocal of one."""
+        if product is not None:
+            return torch.tensor([float(product[0])], dtype=torch.float32) * torch.tensor([float(product[1])], dtype=torch.float32)
+        return torch.ones(1, dtype=torch.float32) / torch.tensor([float(reciprocal)], dtype=torch.float32)
+
+    def held(made, product=None, reciprocal=None, device="cpu"):
+        """The element ``made`` holds for a product of two scales or the reciprocal of one, looked up under the value written out
+        here -- with the lookup recorded like a call: it finds, and makes, writes and moves no tensor."""
+        value = fp32(fp32(product[0]) * fp32(product[1])) if product is not None else fp32(1.0 / fp32(reciprocal))
+        with Operations() as lookup:
+            element = made.scale_element(value, device)
+        assert lookup.seen == [], "a lookup has no tensor operation: it finds the element a hand-over made"
+        return element
+
+    block = adapter()
+    assert block.scale_elements, "the adapter says that its entry binds elements of static scales"
+    # the first launch, as a load makes it: zero operands and one element of 1.0 for both scalars, of that launch alone
+    block.compile(1, 2)
+    assert [call[0] for call in calls] == ["swiglu compile", "swiglu launch"] and calls[0][1] == 2
+    one = calls[1][5]
+    assert calls[1][6] is one and one.dtype == torch.float32 and one.shape == (1,) and bits(one) == word(1.0)
+
+    # operands with two scales that launch did not have, and a consumer's scale whose reciprocal is rounded
+    torch.manual_seed(5)
+    merged = quantize_nvfp4(torch.randn(256, 64), 0.013)
+    weight = Dequantized(None, merged.scale, block.stored_layout(merged))
+    activation = quantize_nvfp4(torch.randn(2, 64), 0.017857142857142856)
+    tiled = torch.zeros((128, 4), dtype=torch.uint8)
+    tiled.view(-1)[tile_scale_index(2, 4, "cpu")] = activation.block_scales
+    qx = TiledBlockScaledTensor(activation.codes, tiled, 0.017857142857142856)  # as the norm's kernel writes it
+    quant = Quant("nvfp4", 1.0 / 3.0)
+    alpha_text = r"alpha = fp32\(0\.017857142857142856 x 0\.013\) = 0\.00023214287648443133, the operand's scale times the weight's"
+
+    def declined(who, value, count, written):
+        """The sentence of a call whose element is missing: the lookup's, by the block and the value, then the values of the call."""
+        return (
+            rf"^cudnn\.SwigluFp4Decode, {who}: no element on cpu for the static scale {re.escape(repr(value))}\. The elements of a block's static scales "
+            rf"are made before its first call, .*; this block holds {count} on cpu\. A call makes none: it neither copies a scale from the host nor "
+            rf"fills one on the device\. The values of this call: {alpha_text}; the global scale = fp32\(1 / {re.escape(repr(written))}\) = "
+            rf"{re.escape(repr(fp32(1.0 / fp32(written))))}, of the codes it writes$"
+        )
+
+    # a block no hand-over reached declines its first call by name: the elements of the first launch are not a call's
+    del calls[:]
+    unmade = declined("a block no plan handed its scales", fp32(fp32(qx.scale) * fp32(0.013)), 0, quant.scale)
+    with Operations() as unreached, pytest.raises(ValueError, match=unmade):
+        block(qx, weight, quant)
+    assert unreached.seen == [] and not calls and block.serving() == ("cudnn.SwigluFp4Decode", ()), "a declined call makes nothing and reaches no entry"
+
+    # the hand-over, as a load makes it in front of the first call: the scales of this call.  It is what makes the two
+    # elements: the block holds them before anything has looked one up, and a lookup finds those objects
+    block.make_scale_elements("mlp.gate_up", [(qx.scale, merged.scale, quant.scale)])
+    handed = list(_elements_held(block).values())
+    made = [held(block, product=(qx.scale, merged.scale)), held(block, reciprocal=quant.scale)]
+    assert len(handed) == 2 and made[0] is handed[0] and made[1] is handed[1], "the hand-over made both: they were the block's before the first lookup"
+    versions = [element._version for element in made]
+    assert made[0] is not made[1] and all(element is not one and element.dtype == torch.float32 and element.shape == (1,) for element in made)
+    assert all(element.device == qx.codes.device for element in made), "on the device of the block's plan"
+    with Operations() as first:
+        out = block(qx, weight, quant)  # the first call behind the first launch: both scalars are new to the entry
+    with Operations() as second:
+        again = block(qx, weight, quant)
+    assert [call[0] for call in calls] == ["swiglu launch"] * 2
+    for call, operations, wrote in zip(calls, (first, second), (out, again)):
+        assert call[5] is made[0] and call[6] is made[1], "the entry is handed the objects that were made before the call"
+        assert operations.seen == ["aten::empty", "aten::empty"], "the tensor operations of a call: the allocations of its two output buffers"
+        assert wrote.codes is call[7] and wrote.tiled_scales is call[8], "... which are what the call hands back"
+    assert [element._version for element in made] == versions, "and no call wrote into them"
+    alpha, scale = made
+    assert bits(alpha) == bits(by_pytorch(product=(qx.scale, merged.scale))) == word(fp32(qx.scale) * fp32(merged.scale)), "the fp32 product, rounded once"
+    assert bits(alpha) != word(qx.scale * merged.scale), "which these two values tell from a rounded fp64 product of the unrounded scales"
+    assert bits(scale) == bits(by_pytorch(reciprocal=quant.scale)) == word(1.0 / fp32(quant.scale)), "the fp32 reciprocal, rounded once"
+
+    # a scale no hand-over stated -- the 1.0 of the first launch too -- is declined by name: no tensor operation, nothing handed over
+    del calls[:]
+    for unstated in (1.0, 0.25):
+        with Operations() as missing, pytest.raises(ValueError, match=declined("mlp.gate_up", fp32(1.0 / unstated), 2, unstated)):
+            block(qx, weight, Quant("nvfp4", unstated))
+        assert missing.seen == [] and not calls, unstated
+    # ... and so is a call whose operand stands on another device than the elements
+    elsewhere = TiledBlockScaledTensor(activation.codes.to("meta"), tiled.to("meta"), qx.scale)
+    with pytest.raises(ValueError, match=r"^cudnn\.SwigluFp4Decode, mlp\.gate_up: no element on meta for the static scale .* this block holds 2 on cpu\. "):
+        block(elsewhere, weight, quant)
+    assert not calls and block.serving() == ("cudnn.SwigluFp4Decode #1", row.form), "what served is still the last call that reached the entry"
+    # a second hand-over of the same scales makes nothing: the elements a call binds are the first ones
+    block.make_scale_elements("mlp.gate_up", [(qx.scale, merged.scale, quant.scale)])
+    block(qx, weight, quant)
+    assert calls[0][5] is alpha and calls[0][6] is scale and [element._version for element in made] == versions
+    # the hand-over makes them ON the device of the block's plan, whatever that device is.  This host has one device, where an
+    # element built on the host and moved to its device at its first lookup would never move; so a block whose plan is on
+    # the meta device -- shapes and no values, no hardware -- shows it: its elements stand there behind the hand-over, and
+    # a lookup there finds those objects with no tensor operation
+    away = adapter("meta")
+    away.make_scale_elements("mlp.gate_up", [(qx.scale, merged.scale, quant.scale)])
+    there = list(_elements_held(away).values())
+    assert len(there) == 2 and all(element.device == torch.device("meta") for element in there), "made on the device of the plan, not on the host"
+    under = [element.untyped_storage() for element in there]  # the data under each, kept: while it lives no other can stand in its place
+    found = [held(away, product=(qx.scale, merged.scale), device="meta"), held(away, reciprocal=quant.scale, device="meta")]
+    assert found[0] is there[0] and found[1] is there[1], "... and found there by a lookup"
+    # ... and a CALL there, its operands on that device, binds them.  On the host's one device a call that moved a host tensor
+    # to the device of its operands is handed the same object back, by whatever name it moves, and one that built its elements
+    # only off the host builds none.  Here the move is a copy the record sees, a tensor the call built is another object,
+    # and other data put under an element -- no recorded operation on this device, no step of a version counter -- is
+    # another storage than the one the hand-over made
+    del calls[:]
+    with Operations() as far:
+        away(elsewhere, weight, quant)
+    assert [call[0] for call in calls] == ["swiglu launch"], "a call there reaches the entry once"
+    assert calls[0][5] is there[0] and calls[0][6] is there[1], "a call on the device of that plan is handed the objects its hand-over made"
+    assert far.seen == ["aten::empty", "aten::empty"], "... its tensor operations are the allocations of its two output buffers"
+    data = [element.untyped_storage()._cdata for element in there]
+    assert data == [kept._cdata for kept in under], "... and neither a lookup nor that call has put other data under an element"
+
+    # the bits of an element against PyTorch's fp32 arithmetic and against the value written out without a tensor (the fp64
+    # product of two fp32 values is exact, and an fp64 quotient rounded to fp32 is the fp32 quotient): at the scales of
+    # this module's stand-in tests, at the seeded model's -- as its recipe states them and as its checkpoint holds them,
+    # in fp32 --, and over drawn fp32 values of the magnitudes scales have
+    specs = {spec.name: spec for spec in model.tensor_specs()}
+    recipe = (specs["layers.0.mlp.gate_proj.input_scale"].mean, specs["layers.0.mlp.gate_proj.weight"].scale, specs["layers.0.mlp.down_proj.input_scale"].mean)
+    assert all(isinstance(value, float) and 0.0 < value < 1.0 for value in recipe), recipe
+    generator = torch.Generator().manual_seed(11)
+    drawn = torch.exp(torch.empty(3, 256).uniform_(-16.0, 3.0, generator=generator)).tolist()  # fp32 values, each a Python float exactly
+    products = [(0.017857142857142856, 0.013), (1.0, 1.0), recipe[:2], (fp32(recipe[0]), fp32(recipe[1])), *zip(drawn[0], drawn[1])]
+    reciprocals = [0.0625, 1.0 / 3.0, 1.0, 0.013, recipe[2], fp32(recipe[2]), *drawn[2]]
+    assert word(1.0 / fp32(0.013)) != word(1.0 / 0.013), "a scale whose fp32 reciprocal is not the rounded fp64 reciprocal of the unrounded scale"
+    other = adapter()
+    stated = [(*pair, value) for pair, value in zip(products, reciprocals)] + [(1.0, 1.0, value) for value in reciprocals[len(products) :]]
+    other.make_scale_elements("mlp.gate_up", stated)  # one call per pair and reciprocal of the lists
+    for pair in products:
+        element = held(other, product=pair)
+        assert bits(element) == bits(by_pytorch(product=pair)) == word(fp32(pair[0]) * fp32(pair[1])), pair
+    for value in reciprocals:
+        element = held(other, reciprocal=value)
+        assert bits(element) == bits(by_pytorch(reciprocal=value)) == word(1.0 / fp32(value)), value
+    wide = [fp32(a) * fp32(b) for a, b in products] + [1.0 / fp32(value) for value in reciprocals]  # each result in fp64
+    rounded = sum(fp32(value) != value for value in wide)
+    assert len(products) == 260 and len(reciprocals) == 262 and rounded >= 500, "values whose fp32 result is a rounding, not a value every form holds exactly"
+
+
+@pytest.mark.cpu_only_test
+def test_a_session_hands_the_gate_up_adapter_of_every_plan_the_scales_of_its_calls_before_the_first_of_them(monkeypatch):
+    """The fused gate / up entry's own adapter in a real session on the CPU: the entry is a stand-in that writes zeros, its
+    rows of a step and of a pass serve this host and the small widths of this test, every other block is its chain.
+    The load hands the adapter of each plan it has -- the pass of a full chunk, the step -- the scales the family states
+    for the block (``static_scales``: a layer a call, the operand's scale, the weight's and the one of the codes the call
+    writes), in front of the first launch of that adapter; the plan of a shorter part, which the session resolves
+    behind the load, is handed them where it is resolved.  Every call of the run -- the passes of a prompt at both sizes,
+    the decode steps behind it -- is then handed two elements of the adapter of ITS plan: objects that plan's hand-over
+    made, found under the fp32 product and the fp32 reciprocal of the layer's scales.  No scale of the model is 1.0,
+    the one of a first launch.
+
+    The hand-over is what makes them, not a lookup, which in the run stands inside a call: each adapter holds its
+    elements behind its hand-over, before anything has looked one up; every lookup -- those of the run's calls and
+    those of this test -- is recorded and has no tensor operation; and what the lookups find are those objects, all
+    the adapter holds at the end, unwritten since."""
+    import cudnn
+    from model_samples import Session, TextIO
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import QwenDense, configs
+
+    events = []
+
+    class Zeros(_swiglu_entry(events)):
+        def __call__(self, weight, weight_scale, activation, activation_scale, alpha, out_global_scale, out, out_scale):
+            out.zero_(), out_scale.zero_()  # codes and block scales the multiply behind this one can read
+            return super().__call__(weight, weight_scale, activation, activation_scale, alpha, out_global_scale, out, out_scale)
+
+    monkeypatch.setattr(cudnn, "SwigluFp4Decode", Zeros, raising=False)
+    monkeypatch.setattr(fe, "_ENTRIES", {})
+    make, look = fe.SwigluFp4DecodeBlock.make_scale_elements, fe.SwigluFp4DecodeBlock.scale_element
+    Operations, looked, behind = _tensor_operations(monkeypatch), [], {}
+
+    def handed_over(self, block, calls):
+        events.append(("hand-over", self, block, tuple(calls)))
+        out = make(self, block, calls)
+        # what this hand-over made: the block's elements as they stand behind it, in front of every lookup, each with its version
+        behind[id(self)] = [(element, element._version) for element in _elements_held(self).values()]
+        return out
+
+    def looked_up(self, *args, **kwargs):
+        with Operations(looked):  # every lookup, of a call of the run or of this test: what it does with tensors
+            return look(self, *args, **kwargs)
+
+    monkeypatch.setattr(fe.SwigluFp4DecodeBlock, "make_scale_elements", handed_over)
+    monkeypatch.setattr(fe.SwigluFp4DecodeBlock, "scale_element", looked_up)
+    here = dict(classes=("any",), widths=(), stack="reference")  # the entry's rows: on this host, at these widths, among the chains
+    for table in (configs.PROVIDERS, configs.PROMPT_PROVIDERS):
+        rows = [dataclasses.replace(row, **here) if row.key == "fe.swiglu_fp4_decode" else row for row in table["mlp.gate_up"]]
+        monkeypatch.setitem(table, "mlp.gate_up", rows)
+    geometry = dataclasses.replace(_tiny_model().geometry, mlp=128)  # the entry's layout of a weight: tiles of 64 gate and 64 up rows
+    model = QwenDense(geometry, reductions=("tiny geometry",))
+    text = TextIO.synthetic(geometry.vocab)
+    session = Session(model, text, sequences=1, stack="reference", device="cpu", capacity=160, prefill="prompt-pass", pass_rows=64)
+    session.plan_table()
+    assert session.pass_chunk == 64 and session.pass_plans[64].rows["mlp.gate_up"].key == session.plan.rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode"
+    session.load()
+    generator = torch.Generator().manual_seed(7)
+    ids = session.prefill([torch.randint(0, geometry.vocab, (84,), generator=generator)])  # a full chunk of 64 tokens, then a part of 20
+    for _ in range(2):
+        ids = session.step(ids)
+    assert sorted(session.pass_plans) == [20, 64] and session.pass_plans[20].rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode"
+
+    # what the family states for the calls of the block: a call a layer, three scales each, none of them 1.0
+    stated = model.static_scales(session.weights, "mlp.gate_up")
+    layers = session.weights.layers
+    assert stated == tuple((w.mlp_quant.scale, w.gate_up.stored.scale, w.down_quant.scale) for w in layers) and len(stated) == 2
+    assert all(isinstance(scale, float) and 0.0 < scale < 1.0 for call in stated for scale in call) and len(set(stated[0])) == 3
+    assert model.static_scales(session.weights, "mlp.gate_up", "no site of this block") == (), "the block is called at no call site of its own"
+
+    def fp32(value):
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+
+    adapters = [plan["mlp.gate_up"] for plan in (session.pass_plans[64], session.plan, session.pass_plans[20])]
+    assert all(type(block) is fe.SwigluFp4DecodeBlock for block in adapters) and len({id(block) for block in adapters}) == 3
+    handed = [event for event in events if event[0] == "hand-over"]
+    assert [(event[1], event[2], event[3]) for event in handed] == [(block, "mlp.gate_up", stated) for block in adapters], "once a plan, by whoever holds it"
+    # the elements of each adapter, by identity: whose they are, and which of the two (the layers of a seeded model share their scales)
+    of = {}
+    for at, block in enumerate(adapters):
+        for operand, weight, written in stated:
+            of[id(block.scale_element(fp32(fp32(operand) * fp32(weight)), "cpu"))] = (at, "alpha")
+            of[id(block.scale_element(fp32(1.0 / fp32(written)), "cpu"))] = (at, "global scale")
+    assert len(of) == 6, "an element per value and adapter"
+    # ... and the hand-over of each adapter is what made them: what the lookups of this test found -- recorded like those of
+    # the run -- are the objects the block held behind its hand-over, all it holds now, and nothing has written one since
+    assert looked == [], "no lookup has a tensor operation, of a call of the run or of this test: it finds an element, it makes, writes and moves none"
+    for at, block in enumerate(adapters):
+        made = [id(element) for element, _ in behind[id(block)]]
+        assert sorted(made) == sorted(found for found, (owner, _) in of.items() if owner == at), f"adapter {at}: its hand-over made what its lookups find"
+        assert [id(element) for element in _elements_held(block).values()] == made, f"adapter {at}: it holds what its hand-over made and nothing else"
+        assert all(element._version == version for element, version in behind[id(block)]), f"adapter {at}: nothing has written an element"
+    run = []  # what the adapters and the entry were asked, in the order of the run
+    for event in events:
+        if event[0] == "hand-over":
+            run.append(f"scales to {adapters.index(event[1])}")
+        elif event[0] == "swiglu launch" and event[5] is event[6]:
+            run.append(f"first launch at {float(event[5])}")  # one element for both scalars, of that launch alone
+        elif event[0] == "swiglu launch":
+            alpha, scale = of.get(id(event[5])), of.get(id(event[6]))
+            assert alpha is not None and scale is not None, "a call was handed an element no hand-over made"
+            assert alpha == (scale[0], "alpha") and scale[1] == "global scale", (alpha, scale)
+            run.append(f"call of {alpha[0]}")
+    # the load: both of its plans are handed their scales in front of every launch, then the first launches and the step the load makes
+    load = ["scales to 0", "scales to 1", "first launch at 1.0", "first launch at 1.0", "call of 1", "call of 1"]
+    # the prompt: the full chunk; the plan of the part, resolved behind the load and handed its scales in front of its pass
+    prompt = ["call of 0", "call of 0", "scales to 2", "call of 2", "call of 2"]
+    assert run == load + prompt + ["call of 1"] * 4, run  # ... and two decode steps, a call a layer
 
 
 @pytest.mark.cpu_only_test
@@ -10013,6 +10623,117 @@ def test_the_attention_preparations_twin_and_its_band_on_stated_tensors(monkeypa
     with pytest.raises(ValueError, match="the band attention_prepare is judged against the preparation at the kernel's rounding points"):
         judged(against=reference)
     assert "attention_prepare" in tie_out.BANDS and "one bf16 unit" in tie_out.BANDS["attention_prepare"] and "bitwise" in tie_out.BANDS["attention_prepare"]
+
+
+@pytest.mark.cpu_only_test
+def test_the_attention_preparations_band_takes_the_unit_of_each_operand_beside_its_own_factor(monkeypatch):
+    """The band of a rotated element is what its two normalised operands may move it by, each one bf16 unit off (the
+    kernel's root is approximate), and the two rotary halves multiply the operands the other way round: ``out[r] = n[r]
+    cos - n[r + half] sin`` and ``out[r + half] = n[r + half] cos + n[r] sin``.  Held through the judge on the rows of one
+    call.  The rows the kernel's rotation writes from the twin's operands with ONE of them moved to a bf16 neighbour --
+    either operand, either way -- are inside in both halves, where the first half's term would refuse second-half
+    elements.  The band of each half is its own term, element for element.  And it is a bound, not a width for both
+    halves: a second-half element is refused one unit past its own term -- at an element whose term is the smaller of
+    the two, a distance the first half's term would admit.  Last, one row CONSTRUCTED to the case: the operand the
+    sine multiplies rounds from the midpoint of two bf16 values, and its other neighbour moves the second-half element
+    by two of its units -- inside its band, outside the first half's term."""
+    from model_samples import tie_out
+    from model_samples.providers import torch_ref
+    from model_samples.qwen_dense import configs
+
+    block, cache, qkv, params, _, model = _prepare_block(monkeypatch, [], sequences=2, tokens=3)
+    g, position, rows, half = model.geometry, 62, 6, 32
+    reference = torch_ref.AttentionPrepare(configs.PROVIDERS["attention.prepare"][1], model, block.facts, block.options)
+    twin = block.twin(reference)
+    ref = tuple(t.clone() for t in twin(qkv, cache, position, params))
+    ref_after = cache.pool.clone()
+    turns = [torch_ref.rope_cos_sin(position + token, g.rotary_dim, g.rope_theta, "cpu") for token in range(3)]
+    cos, sin = (torch.stack([turn[part] for turn in turns]).repeat(2, 1)[:, None].float() for part in (0, 1))  # row (sequence, token): its token's position
+    still = (torch.ones_like(cos), torch.zeros_like(sin))  # a cosine of one and a sine of zero rotate nothing: the twin's normalised operands
+
+    def up(v):  # one bf16 unit, taken one unit up
+        return torch_ref.bf16_unit(v.abs() + torch_ref.bf16_unit(v))
+
+    def terms(x, weight):  # the operand terms of out[r] and of out[r + half], written out from the two products of each
+        n = torch_ref.prepare_rows(x, weight, *still, model.norm_eps)[0]
+        low, high = up(n[..., :half].double()), up(n[..., half:64].double())
+        return n, cos.double().abs() * low + sin.double().abs() * high, cos.double().abs() * high + sin.double().abs() * low
+
+    n, of_first, of_second = terms(qkv[:, :12288].view(rows, 24, 512)[..., :256], params.q_norm)
+    _, key_first, key_second = terms(qkv[:, 12288:13312].view(rows, 4, 256), params.k_norm)
+
+    def rotated(n1, n2):  # the two rotary halves from normalised operands: one fp32 product, the fused sum, one bf16 rounding
+        n1, n2 = n1.float(), n2.float()
+        first = (n1.double() * cos.double() - (n2 * sin).double()).float().bfloat16()
+        second = (n2.double() * cos.double() + (n1 * sin).double()).float().bfloat16()
+        return torch.cat((first, second, ref[0][..., 64:]), dim=-1)
+
+    def neighbour(t, step):  # the bf16 values one unit of their own away in magnitude: +1 away from zero, -1 toward it
+        pattern = t.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        return ((((pattern & 0x8000) | ((pattern & 0x7FFF) + step)) ^ 0x8000) - 0x8000).to(torch.int16).view(torch.bfloat16)
+
+    def judged(q):
+        stats = tie_out.BlockStats("attention_prepare")
+        tie_out.BlockTap._judge(stats, (q, ref[1]), ref, [(ref_after,)], [(ref_after,)], 1, twin)
+        return stats
+
+    n1, n2 = n[..., :half], n[..., half:64]
+    assert bool((n[..., :64].float() != 0).all()) and torch.equal(rotated(n1, n2).view(torch.int16), ref[0].view(torch.int16)), "written out here: the twin"
+    refused = 0
+    for name, step1, step2 in (("n[r] up", 1, 0), ("n[r] down", -1, 0), ("n[r + half] up", 0, 1), ("n[r + half] down", 0, -1)):
+        q = rotated(neighbour(n1, step1) if step1 else n1, neighbour(n2, step2) if step2 else n2)
+        stats = judged(q)
+        assert stats.ok and (stats.outside, stats.keys_outside) == (0, 0) and stats.other_value > rows * 24 * half, f"{name}: {stats.line()}"
+        distance = (q.double() - ref[0].double()).abs()[..., half:64]
+        allowed = torch_ref.bf16_unit(torch.maximum(q.double().abs(), ref[0].double().abs()))[..., half:64]
+        refused += int((distance > allowed + of_first).sum())
+    assert refused > 0, "these rows hold second-half elements that the FIRST half's term would refuse: the cell tells the two terms apart"
+
+    value = ref[0][..., half:64].double()
+    units = torch_ref.bf16_unit(value)
+    admits, would = 1 + torch.floor(of_second / units), 1 + torch.floor(of_first / units)  # whole units inside `unit + term`, toward zero
+    clear = value.abs() > (torch.maximum(admits, would) + 2) * units  # the moved value keeps its sign: the unit of the pair stays the twin's
+    for name, cells in (("smaller", clear & (admits < would)), ("larger", clear & (admits > would))):
+        assert cells.any(), f"a second-half element whose term is {name} than the first half's term of its pair"
+        row, head, r = (int(i) for i in cells.nonzero()[0])
+        at, most = (row, head, half + r), int(admits[row, head, r])
+        toward_zero = (-1.0 if float(ref[0][at]) > 0 else 1.0) * float(units[row, head, r])
+        moved = ref[0].clone()
+        moved[at] = float(ref[0][at].double() + most * toward_zero)
+        assert judged(moved).ok, f"a second-half element with the {name} term, moved by the {most} units its band admits: inside"
+        moved[at] = float(ref[0][at].double() + (most + 1) * toward_zero)
+        one_more = judged(moved)
+        assert not one_more.ok and (one_more.outside, one_more.keys_outside) == (1, 0), f"the {name} term: one unit past its own band is outside"
+        if name == "smaller":
+            assert most + 1 <= int(would[row, head, r]), "that distance is one the first half's term would admit"
+
+    for name, band, first, second in (("query", twin.terms.q_band, of_first, of_second), ("key", twin.terms.k_band, key_first, key_second)):
+        assert torch.equal(band[..., :half], first), f"the {name} rows, first rotary half: |cos| unit(n[r]) + |sin| unit(n[r + half])"
+        assert torch.equal(band[..., half:64], second), f"the {name} rows, second rotary half: |cos| unit(n[r + half]) + |sin| unit(n[r])"
+        assert not band[..., 64:].any() and not torch.equal(first, second), f"the {name} rows: no operand term behind the rotary part"
+
+    # the constructed row.  Every element has magnitude 1024: the mean square is 2^20, the root's inverse 2^-10 in fp32, and the
+    # fp32 normalised value of an element is its gain 1 + weight with the element's sign.  The gain of element 0 is 1 + 17/256,
+    # half way between the bf16 values 1.0625 and 1.0703125; the gain of element `half` is small; position 5 turns the pair by
+    # five radians -- a large sine, a small cosine -- so out[half] = n[half] cos + n[0] sin is carried by n[0] sin
+    made = torch.full((1, 1, 256), 1024.0).bfloat16()
+    made[0, 0, 0] = made[0, 0, half] = -1024.0
+    gains = torch.zeros(256).bfloat16()
+    gains[0], gains[half] = 17 / 256, -49 / 64
+    c, s = (part.reshape(1, 1, half) for part in torch_ref.rope_cos_sin(5, 64, g.rope_theta, "cpu"))
+    want, share = torch_ref.prepare_rows(made, gains, c, s, model.norm_eps)
+    operands = torch_ref.prepare_rows(made, gains, torch.ones_like(c), torch.zeros_like(s), model.norm_eps)[0]
+    even, odd = -1.0625, -1.0703125
+    assert float(((made.float() * 2.0**-10) * (gains.float() + 1.0))[0, 0, 0]) == (even + odd) / 2, "on the midpoint of two bf16 values"
+    assert (float(operands[0, 0, 0]), float(operands[0, 0, half])) == (even, -15 / 64), "the twin rounds it to the even neighbour"
+    cosine, sine = c[0, 0, 0].float(), s[0, 0, 0].float()
+    assert abs(float(sine)) > 0.9 and abs(float(cosine)) < 0.3
+    other = (operands[0, 0, half].double() * cosine.double() + (torch.tensor(odd) * sine).double()).float().bfloat16()  # with the other neighbour of n[0]
+    distance = abs(float(other) - float(want[0, 0, half]))
+    unit = float(torch_ref.bf16_unit(torch.tensor(max(abs(float(other)), abs(float(want[0, 0, half]))), dtype=torch.float64)))
+    assert distance == 2 * unit, "the other neighbour of n[0] moves out[half] by two units of the result"
+    assert distance > unit + float(share[0, 0, 0]), "outside what the term of out[0], |cos| unit(n[0]) + |sin| unit(n[half]), would allow"
+    assert distance <= unit + float(share[0, 0, half]), "and inside the band of out[half]: its term holds |sin| unit(n[0])"
 
 
 @pytest.mark.cpu_only_test

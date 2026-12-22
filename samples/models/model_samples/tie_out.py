@@ -91,8 +91,10 @@ cache --, and of every step the window, the greedy ids, the kept count and the d
 cache at the end.  The two runs call the drafter by two functions of the wiring (the six calls up to the cache write
 over the rows of a part, the body of a pass at one row), so the lines hold the call behind a pass to the passes it
 stands for.  With a second session on the route on its other side, built for fewer rows a pass, the same lines hold a
-larger pass and its one call to smaller passes with theirs.  The checks above feed the prompt of a session with draft
-tokens through decode steps and refuse such a session by name.
+larger pass and its one call to smaller passes with theirs.  The checks above feed the prompt of such a session by its
+route on both of their sides -- the parts it recorded, the drafter's rows written out a second time at the launch
+shapes of the route -- and so hold no call behind a pass against passes behind decode steps: ``draft_pass_checks``
+does, for the verdict of a run, with a session on the default route that it builds on the run's load.
 
 Bands: ``bf16_rounding`` / ``bf16_unit`` = every element finite and within one bf16 unit of the reference, the unit taken at
 the larger magnitude and not below 2**-8 of the tensor's largest value (a multiply that rounds its unscaled sum to bf16 and the
@@ -185,8 +187,9 @@ the mean and the root evaluated in fp64, and writes the cache through its access
 it is handed as a host integer.  Per call:
 
 * a query element that is not rotated: within one bf16 unit of the twin's, the unit taken at the larger magnitude;
-* a rotated one: inside that unit plus ``|cos|`` and ``|sin|`` times one unit of its two normalised operands (each may be
-  one unit off in the kernel; the twin keeps that part per element, ``torch_ref.prepare_rows``);
+* a rotated one: inside that unit plus ``|cos|`` times one unit of the normalised operand the cosine multiplies and
+  ``|sin|`` times one unit of the one the sine multiplies -- the two operands change places between the rotary halves
+  -- (each may be one unit off in the kernel; the twin keeps that part per element, ``torch_ref.prepare_rows``);
 * the gate rows: the twin's bytes;
 * the cache: the key rows at the positions of the call held as the query rows are, against the key rows the twin wrote;
   their value rows the twin's bytes; and every other byte of the pool the byte the twin's pool has -- a row the kernel
@@ -251,9 +254,10 @@ largest distance of a default run is a few 1e-4 to a few 1e-3), and it is not wh
 element.  The cap is one unit for each of the two gates of a head.
 
 What the band tolerates: such a move of one head at one step.  It is an event, not a state of the head: the reference starts
-every call from the provider's state, so the move is seen once.  Measured over runs of this sample with two to eight layers,
-the worst cell of a run had about 0.1 % of its output bytes different and about 0.01 % of its state outside 1e-4, a tenth of
-what the band allows.  What it still catches: a value head of one sequence that is wrong at every step, from two of its 128
+every call from the provider's state, so the move is seen once.  Measured on runs of this sample with four layers and
+with one and four sequences, the worst cell of a run had up to about 0.5 % of its output bytes different, half of what
+the band allows, and under 0.01 % of its state outside 1e-4, less than a tenth of it.
+What it still catches: a value head of one sequence that is wrong at every step, from two of its 128
 output bytes or 0.1 % of its state's elements on; a NaN anywhere; any error of the wiring or of an operand's layout (with the
 beta and alpha rows exchanged, 23 % of the output bytes were equal, a tenth of the state was within 1e-4 and the largest
 distance was 0.99); a write to the null slot; and any element beyond the cap.  One wrong output byte of one head at every
@@ -323,12 +327,15 @@ values.  It is a line of bytes -- no band stands behind it and none was moved fo
 sees a single value on the other side of a rounding: the recurrence such a value feeds stays far inside the
 operation's band.  A plain pass makes the one call alone.  The one call is the adapter's way where the run
 accumulates in fp64; under fp32 accumulation one call gives other bytes than the chain's calls, so there the adapter
-keeps the chain's calls and the line says so.
+keeps the chain's calls and the line says so.  A call that hands the check values of another shape or dtype than the
+chain's -- none at all included -- fails the line by the count of the chain's values: a count of what was handed
+alone would read an empty tensor as nothing to judge.
 """
 
 from __future__ import annotations
 
 import contextlib
+import itertools
 import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -400,7 +407,7 @@ BLOCK_ACROSS = 2.0**-7 + 2.0**-6
 #: the largest distance of an element of those outputs against ``BLOCK_ABSOLUTE`` -- no page validates that number for
 #: these rows at the rows of a pass, and one bf16 step of a value from 4 on is wider than it
 #: (``BLOCK_COSINE`` and ``BLOCK_ABSOLUTE`` are the two names above: one value each, for every kernel row of a pass they hold)
-ROW_WISE_BANDS = ("bf16_rounding", "row_quantize_fp4", "swiglu_fp4")
+ROW_WISE_BANDS = ("bf16_rounding", "row_quantize_fp4", "swiglu_fp4", "add_norm_quant")
 #: the bands of ``ROW_WISE_BANDS`` whose calls write 4-bit codes with their block scales and no bf16 output.  The bar of a
 #: pass is the same one, ``BLOCK_COSINE``, held on the rows the codes stand for (``_code_rows``): the cosine of every
 #: dequantised row against the same row of the twin's.  The distance of an element is the band's own statement there,
@@ -452,9 +459,9 @@ BANDS = {
     ),
     "attention_prepare": (
         "against the preparation at the kernel's rounding points (the norm's mean and root in fp64): every query element that is not rotated within one "
-        "bf16 unit at the larger magnitude, every rotated one inside that unit plus |cos| and |sin| times one unit of its two normalised operands; the gate "
-        "rows bitwise; in the cache, the key rows at the positions of the call held as the query rows, their value rows and every other byte of the pool "
-        "bitwise; every value finite"
+        "bf16 unit at the larger magnitude, every rotated one inside that unit plus |cos| times one unit of the normalised operand the cosine multiplies "
+        "and |sin| times one unit of the one the sine multiplies; the gate rows bitwise; in the cache, the key rows at the positions of the call held as "
+        "the query rows, their value rows and every other byte of the pool bitwise; every value finite"
     ),
     "attention_bf16_weights": (
         "against the reference chain before its rounding to bf16 (chain = sum p v over the attended rows under their softmax weights p, spread = sum p |v|, "
@@ -589,6 +596,10 @@ class BlockStats:
     conv_equal: bool = True
     null_equal: bool = True
     state_equal: bool = True  # of a band without a rule for state: what the call updated, byte for byte
+    #: of a band without a judge of its own: the elements of the tensors one side of a call handed the comparison beyond the other side's
+    #: count.  Nothing was compared with them, and they fail the block
+    unpaired: int = 0
+    unpaired_tensors: int = 0  # ... and those tensors: one of no element adds nothing to ``unpaired`` and fails the block all the same
     #: gate_fp8, add_norm_quant: bytes (elements) that are the code of neither bf16 value around the judged value; row_quantize_fp4: block
     #: scales that are not the twin's byte and codes outside their bracket
     outside: int = 0
@@ -626,11 +637,13 @@ class BlockStats:
     chain_state_rms: float = 0.0
     own_equal_bytes: int = 0
     #: of a row that makes the gate values of a layer in one call of the chain's function (gdn_prompt_entries): the values compared with the
-    #: chain's token by token, those of them that are another byte, and whether all of both sides were finite.  No part of the band and of
+    #: chain's token by token, those of them that are another byte, and whether all of both sides were finite; and the values the chain
+    #: made in the calls whose own are of another shape or dtype -- a call that hands none is such a call.  No part of the band and of
     #: ``ok``: the line ``gate values`` of a checked feed gates them (``_gate_value_lines``)
     gate_values: int = 0
     gate_values_differ: int = 0
     gate_values_finite: bool = True
+    gate_values_unmatched: int = 0
     cells: Dict[int, _Cells] = field(default_factory=dict)
     cell_bytes: Dict[int, Tuple[float, str]] = field(default_factory=dict)  # layer -> (the smallest share of a cell, which cell)
     cell_state: Dict[int, Tuple[float, str]] = field(default_factory=dict)
@@ -667,6 +680,9 @@ class BlockStats:
     row_cosine: float = 1.0
     row_distance: float = 0.0
     row_beyond: int = 0
+    #: ... and the bf16 outputs of the twin that no row of the block was held to: the call handed none in their place, or a tensor of
+    #: another shape or dtype.  They fail the bar
+    row_unheld: int = 0
 
     def worst_cell(self, of: Dict[int, Tuple[float, str]]) -> Tuple[float, str]:
         return min(of.values(), default=(1.0, "no cell"))
@@ -682,13 +698,16 @@ class BlockStats:
 
     def line(self) -> str:
         """The line of the band, and behind it the bars of a row-wise block of a prompt pass where a call was held in them."""
+        unheld = ""
+        if self.row_unheld:
+            unheld = f"; of a pass: {self.row_unheld:,} OUTPUT{'S' if self.row_unheld != 1 else ''} OF THE TWIN HELD TO NO ROW OF THE BLOCK"
         if not self.row_outputs:
-            return self._band_line()
+            return self._band_line() + unheld
         if self.band in CODE_ROW_BANDS:  # 4-bit codes with their block scales: the bar is held on the rows they stand for
-            return f"{self._band_line()}; of a pass: the cosine of a dequantised row >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g})"
+            return f"{self._band_line()}; of a pass: the cosine of a dequantised row >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}){unheld}"
         return (
             f"{self._band_line()}; of a pass: the cosine of a row of a bf16 output >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}), the largest "
-            f"distance of an element {self.row_distance:.4g}, {self.row_beyond:,} beyond {BLOCK_ABSOLUTE:g} (printed, not gated)"
+            f"distance of an element {self.row_distance:.4g}, {self.row_beyond:,} beyond {BLOCK_ABSOLUTE:g} (printed, not gated){unheld}"
         )
 
     def _band_line(self) -> str:
@@ -801,6 +820,8 @@ class BlockStats:
             )
         share = self.off_by_one / max(self.elements, 1)
         state = "" if self.state_equal else "; STATE DIFFERS"
+        if self.unpaired_tensors:  # also where they hold no element: the block failed for them, and its line says so
+            state += f"; {self.unpaired:,} ELEMENT{'S' if self.unpaired != 1 else ''} OF TENSORS THAT ONE SIDE ALONE HANDED OVER"
         if self.band == "bitwise":  # a band of bytes: how many of the compared outputs' bytes are not the reference's
             return f"{self.total_bytes:,} bytes, {self.total_bytes - self.equal_bytes:,} of them not the reference's{state}{loud}"
         return f"largest distance {self.worst_units:.2f} bf16 units; {share:.1%} of elements differ by one unit{state}{loud}"
@@ -811,6 +832,15 @@ def _smallest(counts: torch.Tensor, total: int, layer: int) -> Tuple[float, str]
     at = int(counts.argmin())
     sequence, head = divmod(at, counts.shape[1])
     return float(counts.flatten()[at]) / max(total, 1), f"layer {layer}, sequence {sequence}, value head {head}"
+
+
+def _release(twin) -> None:
+    """Behind a judged call: a twin that keeps tensors of the call for its band and says how to drop them (``release``)
+    drops them.  A twin is kept by its block and the block by the plan of its step or of its pass size, so what it
+    kept would stay allocated as long as the session has that plan -- once per pass size a prompt was fed in."""
+    release = getattr(twin, "release", None)
+    if release is not None:
+        release()
 
 
 class BlockTap:
@@ -885,8 +915,11 @@ class BlockTap:
             self._load(holders, before)
             if hasattr(ref, "anchor"):  # a reference block that follows a kernel through a step of several tokens: handed what the kernel left
                 ref.anchor = after
-            ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))  # a copy made now is dropped here
-            self._judge(stats, compared, _tensors(ref.compared(ref_out)), after, self._save(holders), layer, ref)
+            try:
+                ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))  # a copy made now is dropped here
+                self._judge(stats, compared, _tensors(ref.compared(ref_out)), after, self._save(holders), layer, ref)
+            finally:  # also where the comparison raises
+                _release(ref)
         if alone:
             s = self.step % self.plan.sequences
             first, last = s * self.plan.tokens, (s + 1) * self.plan.tokens  # the rows of sequence s in a step: one per token it is fed
@@ -914,6 +947,11 @@ class BlockTap:
                 )
             codes, nearest = out[0], ref[0]
             other, margin = twin.bracket
+            if codes.shape != nearest.shape:  # codes of other rows than the twin's are held to none of its bytes: no row against one is no byte at all
+                stats.total_bytes += nearest.numel()  # the twin's bytes, each counted as the code of neither value
+                stats.outside += nearest.numel()
+                stats.ok = False
+                return
             same = codes == nearest
             stats.equal_bytes += int(same.sum())
             stats.total_bytes += codes.numel()
@@ -1008,8 +1046,10 @@ class BlockTap:
                 and stats.null_equal
             )
             return
-        if stats.band == "bitwise" and len(out) != len(ref):  # one side handed the comparison fewer tensors: none may go unjudged
+        if len(out) != len(ref):  # one side handed the comparison fewer tensors: none may go unjudged, whatever the band
             stats.ok = False
+            stats.unpaired_tensors += abs(len(out) - len(ref))
+            stats.unpaired += sum(t.numel() for t in (*out[len(ref) :], *ref[len(out) :]))
         for o, r in zip(out, ref):
             if o.is_floating_point():
                 stats.finite = stats.finite and bool(torch.isfinite(o).all())
@@ -1215,11 +1255,13 @@ def _judge_prompt_entries(stats: BlockStats, out, ref, state, ref_state, twin, l
     from .weights import quantize_fp8
 
     (rows, codes, conv_rows, normed, gate_values), (ref_rows, ref_codes) = out, ref
-    # the gate values: the one call's against the chain's token by token, byte for byte; values of another shape or dtype all differ
+    # the gate values: the one call's against the chain's token by token, byte for byte; values of another shape or dtype all differ, and
+    # the chain's own are counted beside them: a call that hands none has nothing to count, and must not read as nothing to judge
     chain_gates = twin.gate_values
     alike = gate_values.shape == chain_gates.shape and gate_values.dtype == chain_gates.dtype == torch.bfloat16
     stats.gate_values += gate_values.numel()
     stats.gate_values_differ += int((gate_values.view(torch.int16) != chain_gates.view(torch.int16)).sum()) if alike else gate_values.numel()
+    stats.gate_values_unmatched += 0 if alike else chain_gates.numel()
     stats.gate_values_finite = stats.gate_values_finite and bool(torch.isfinite(gate_values.float()).all()) and bool(torch.isfinite(chain_gates.float()).all())
     (recurrent, conv), (ref_recurrent, ref_conv) = state[0], ref_state[0]
     slots = twin.slot_ids.long()
@@ -1350,13 +1392,16 @@ class PassTap:
         after = BlockTap._save(holders)
         BlockTap._load(holders, before)
         handed = operands if self.on_demand is None else self.on_demand.operands(operands)
-        ref_out = ref(*handed)
-        ref_compared = _tensors(ref.compared(ref_out))
-        BlockTap._judge(stats, compared, ref_compared, after, BlockTap._save(holders), layer, ref)
-        if row.band in ROW_WISE_BANDS:
-            _judge_rows(stats, compared, ref_compared)
-        if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
-            _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
+        try:
+            ref_out = ref(*handed)
+            ref_compared = _tensors(ref.compared(ref_out))
+            BlockTap._judge(stats, compared, ref_compared, after, BlockTap._save(holders), layer, ref)
+            if row.band in ROW_WISE_BANDS:
+                _judge_rows(stats, compared, ref_compared)
+            if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
+                _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
+        finally:  # every bar of the call is judged, or the comparison raised: what the twin kept for it has the rows of the pass
+            _release(ref)
         if self.forced != "reference":  # the pass goes on from what the block left; with the reference's, from what the chain left
             BlockTap._load(holders, after)
         elif not (ref is chain or getattr(ref, "returns_chain", False)):  # a twin at the kernel's rounding points: the chain itself, from the same state
@@ -1409,9 +1454,15 @@ def _judge_rows(stats: BlockStats, out, ref) -> None:
     one row against the same row of the twin, in fp64 -- gated above ``BLOCK_COSINE`` -- and the largest distance of an
     element with the count of those beyond ``BLOCK_ABSOLUTE``, which are printed and gate nothing.  A row that is the
     twin's byte for byte is at 1: a row of zeros has no angle.  A cosine that is not a number fails the bar and stays
-    the block's figure: no later output or call that holds replaces it."""
-    for o, r in zip(out, ref):
-        if o.dtype != torch.bfloat16 or r.dtype != torch.bfloat16 or o.shape != r.shape:
+    the block's figure: no later output or call that holds replaces it.  A bf16 output of the twin with nothing of the
+    call in its place, or with a tensor of another shape or dtype there, is held to no row: it is counted and fails
+    the bar too."""
+    for index, r in enumerate(ref):
+        if r.dtype != torch.bfloat16:
+            continue
+        o = out[index] if index < len(out) else None
+        if o is None or o.dtype != torch.bfloat16 or o.shape != r.shape:  # no row of this output of the twin is held to anything
+            stats.row_unheld += 1
             continue
         a, b = o.double().flatten(1), r.double().flatten(1)
         cosine = (a * b).sum(-1) / (a.square().sum(-1).sqrt() * b.square().sum(-1).sqrt())
@@ -1422,7 +1473,7 @@ def _judge_rows(stats: BlockStats, out, ref) -> None:
         stats.row_cosine = float("nan") if math.isnan(smallest) or math.isnan(stats.row_cosine) else min(stats.row_cosine, smallest)
         stats.row_distance = _largest(stats.row_distance, float(distance.amax()))
         stats.row_beyond += int((distance > BLOCK_ABSOLUTE).sum())
-    stats.ok = stats.ok and stats.row_cosine > BLOCK_COSINE  # False for a NaN
+    stats.ok = stats.ok and stats.row_cosine > BLOCK_COSINE and not stats.row_unheld  # False for a NaN
 
 
 def _code_rows(out) -> tuple:
@@ -1473,7 +1524,8 @@ def pass_kernel_check(session: Session, prompt: Optional[torch.Tensor] = None, p
     as a pass of their own from position 0, and the line names both counts.  What the check holds is the wiring of a
     pass -- which kernels each block call launches -- and that is the same at every size; which kernels the engine of
     an operation plans for a call's shape is printed, never gated, so the lines of a shortened pass are those of its
-    own shape."""
+    own shape.  Of a session with a drafter the pass is traced alone: the drafter's call behind a pass runs on a plan of
+    its own, and its launches are no launches of a block of the pass."""
     record = session.prompt_record
     prompt = record.prompt if prompt is None else prompt
     parts = list(record.parts if parts is None else parts)
@@ -1494,8 +1546,16 @@ def pass_kernel_check(session: Session, prompt: Optional[torch.Tensor] = None, p
     plan = session.pass_plan(tokens)  # its first use, where this size has not run, comes before the traced window
     launches: list = []
     session.pass_tap = _CallMarks(session.device)
+
+    def traced_pass(_) -> None:
+        if session.drafter is None:
+            session._feed_parts(ids, [(0, tokens)], python=True)
+        else:  # the pass alone: the drafter's call behind it is no block of the pass's plan, and none of its launches is held to that plan
+            session._running = plan
+            session.model.prompt_pass(session._pass_call, session.weights, session.state, ids.reshape(-1), tokens)
+
     try:
-        _, reason = trace_steps(lambda _: session._feed_parts(ids, [(0, tokens)], python=True), 1, session.device, records=launches)
+        _, reason = trace_steps(traced_pass, 1, session.device, records=launches)
     finally:
         session.pass_tap = None
         session.reset(fresh=True)
@@ -1526,6 +1586,11 @@ def _judge_norm(stats: BlockStats, out, ref, twin) -> None:
     nearest, other, margin = twin.bracket
     loose = margin <= NORM_MARGIN_ULP32  # where the kernel's fp32 value may lie on the other side of the midpoint
     stats.state_equal = stats.state_equal and bytes_equal(got["residual"], dict(zip(names, ref))["residual"])
+    unheld = sum(r.numel() for name, o, r in zip(names, out, ref) if name != "residual" and o.shape != r.shape)
+    if unheld:  # an output of other rows than the twin's is held to none of its elements: no row against one is no element at all
+        stats.outside += unheld  # the elements of the twin's outputs the call was not held to
+        stats.ok = False
+        return
     if "normed" in got:
         y = got["normed"]
         bits, at_nearest, at_other = torch_ref._bf16_bits(y), torch_ref._bf16_bits(nearest), torch_ref._bf16_bits(other)
@@ -1587,11 +1652,12 @@ def _judge_row_scaled(stats: BlockStats, out, ref, twin) -> None:
     if getattr(twin, "bracket", None) is None:  # a table that names this band for a block whose twin is another chain
         raise ValueError(f"the band {stats.band} is judged against the block at the kernel's rounding points: the block's twin keeps no bracket")
     names = tuple(twin.outputs)
-    if len(out) != len(names) or len(ref) != len(names) or out[0].shape != ref[0].shape:
-        stats.outside += 1  # the call wrote other outputs than its twin names: nothing can be compared
+    got, want = dict(zip(names, out)), dict(zip(names, ref))
+    # other outputs than the twin names, or codes or scales of other rows than the twin's (a scale per row, in either shape): nothing can be compared
+    if len(out) != len(names) or len(ref) != len(names) or out[0].shape != ref[0].shape or got["scales"].numel() != want["scales"].numel():
+        stats.outside += 1
         stats.ok = False
         return
-    got, want = dict(zip(names, out)), dict(zip(names, ref))
     nearest, other, margin = twin.bracket
     limit = getattr(twin, "limit", None)
     loose = margin <= (NORM_MARGIN_ULP32 if limit is None else limit)  # where the kernel's fp32 value may lie on the other side of the midpoint
@@ -1850,9 +1916,11 @@ DEFERRED = "DEFERRED"
 
 
 #: what a check that feeds the prompt of a session with draft tokens through decode steps says of one that fed it in passes
-DRAFTED_ROUTE = (
-    "{what} feeds the prompt of a session with draft tokens through decode steps, and this session fed its prompt in prompt passes "
-    f"(route {PROMPT_PASS}): tie_out.drafted_prompt_checks holds such a session against one on route decode-step"
+#: what ``speculative_checks`` answers a pair of sessions that would not feed the prompt the same way
+OTHER_ROUTE = (
+    "speculative_checks feeds the prompt of both sessions by the route of the session with draft tokens, in the parts its run fed: that session "
+    "is on route {mine} and the session of one token per sequence on route {theirs} (tie_out.drafted_prompt_checks and "
+    "tie_out.prompt_checks are the comparisons of the two routes)"
 )
 #: under ``replay`` and ``tokens`` of a run whose prompt was fed in prompt passes: what those two lines did not look at
 PASSES_NOT_HELD = (
@@ -2080,6 +2148,18 @@ def run_checks(
     which is fed the recorded window -- and ``replay`` holds the drafter's proposals of every recorded step beside the
     ids and logits.  The reference sessions have no drafter: they are fed the recorded windows.
 
+    **A session built with ``draft_tokens=`` on route ``prompt-pass``** is both: its recorded verify steps stand behind a
+    prompt that every replay feeds again by the route, in the parts the run fed it in.  The session's own replay feeds
+    it as its run did -- with a drafter, the drafter's pass in front of every part and its one call behind every
+    pass -- under :class:`PassTap`, as below; the drafter's blocks of the passes in front of the parts are judged
+    with those of the steps, against the drafter's reference plan, and its call behind a pass, which runs on
+    reference chains alone, has no block to judge.  The reference sessions are built with the session's
+    ``draft_tokens`` on the same route and without a drafter -- the one kind of session with draft tokens and no
+    drafter the route serves (``Session(on_demand=)``) -- and feed the same parts: their part of one token is the
+    decode step of the prompt.  The first line names the verify steps and the parts; the line ``blocks`` of the
+    prompt's decode steps is not printed (a part of one token is not judged here: the ``tokens`` line holds it), and
+    the line under ``tokens`` says that no pass is held to decode steps here.
+
     **A session that fed its prompt in prompt passes** (route ``prompt-pass``) records the steps behind its prompt alone:
     ``max_steps``, ``positions`` and ``reach`` count those steps from 0, and ``prompt_tokens`` is not read -- the prompt
     is the one the session kept.  Every replay first feeds that prompt again by the route, in the parts the run fed
@@ -2089,7 +2169,12 @@ def run_checks(
     -- and a line under ``tokens`` says so; :func:`prompt_checks` is the comparison that does.  Where a kernel row
     serves a block of the passes, the passes fed again run under :class:`PassTap`: every call of that block is
     judged in the band of its row against its twin, from the state the pass left, on ``blocks`` lines of their own
-    (``the prompt's passes:``).  Where such a call writes a pool of pages -- an attention layer in one call, on the
+    (``the prompt's passes:``); a kernel row of the plan of a pass that was fed again, of a block the pass calls, and of
+    which no call was judged fails the run on such a line, by the block's name (``_unjudged``).  That count is of
+    block names over all the passes fed again: one judged call of a block pays for its name, whatever the layer and
+    the size of its pass, and a row of band ``same`` and a part of one token owe nothing (``_unjudged`` states the
+    reach); it is asked of a session of the route that kept a prompt, and of no other.  Where such a call
+    writes a pool of pages -- an attention layer in one call, on the
     gated attention block -- the rows of its positions are kept once, as the call left them, and read again behind
     the prompt, in front of the first step: the line **cache rows** holds them byte for byte in these passes, which
     go on with the block's own results as the run's do, names the layer of a row that is no longer as its call left
@@ -2104,8 +2189,6 @@ def run_checks(
     if positions is not None and session.draft_tokens is not None:
         raise ValueError("judged positions are steps of a decode run; a session built with draft_tokens= has two kinds of step")
     session._closed("run_checks")
-    if session.drafter is not None and session.prefill_route == PROMPT_PASS:
-        raise ValueError(DRAFTED_ROUTE.format(what="run_checks"))
     main = session.record
     steps = last = min(main.count, main.inputs.shape[0])  # ``steps``: of the reference stack's own pass; ``last``: the steps replayed here
     if max_steps is not None:
@@ -2179,7 +2262,7 @@ def run_checks(
         )
 
     tap = BlockTap(session.plan, reference.plan, cost)
-    prompt_tap = BlockTap(session.prefill_plan, reference.prefill_plan, cost) if drafted else None
+    prompt_tap = BlockTap(session.prefill_plan, reference.prefill_plan, cost) if drafted and not routed else None
     # a drafter's passes run in front of the steps they belong to, and their blocks are judged with those steps: against the
     # drafter's own plan on the reference stack (the reference session has no drafter).  A plan of chains alone is not tapped
     draft_tap = None
@@ -2194,8 +2277,9 @@ def run_checks(
         own = None  # of a replayed run: the ids the step in front chose, as this pass computed them
         if routed and fed:  # the prompt again by the run's route, in its parts and launched from Python: the steps stand on what it leaves
             session.pass_tap = pass_tap
+            session.draft_tap = draft_tap  # with a drafter: its passes in front of the parts, judged with those of the steps
             own = session._feed_parts(prompt, parts, python=True)  # ... and the first of them feeds on the ids behind it
-            session.pass_tap = None
+            session.pass_tap = session.draft_tap = None
             if pass_tap.wrote:  # a judged call wrote a pool of pages: its rows now, behind the prompt and in front of the first step
                 wrote_ok, wrote_line = _wrote_line(pass_tap.wrote)
         for t in range(0 if routed else fed):  # the prompt's decode steps, on the decode plan: the first of them under its block check
@@ -2209,7 +2293,7 @@ def run_checks(
             tap.step = t
             # a step of a replayed run behind its prompt is launched again as the loop launched it: on the ids the step in front
             # of it chose.  A replayed step that was fed anything else -- an ids buffer that did not hold them -- differs from here on
-            feeds = own if replays and own is not None and t >= prompt_tokens else inputs[t]
+            feeds = own if replays and own is not None and not drafted and t >= prompt_tokens else inputs[t]
             own = session._advance(feeds, accepted[t])
     finally:
         session.tap = session.draft_tap = session.pass_tap = None
@@ -2283,13 +2367,16 @@ def run_checks(
         ]
     # the kinds of step of the run, each with the tap of its plan: one, or -- behind a prompt -- the prompt's decode steps first
     taps = [("", tap)]
-    if drafted:
+    if drafted and routed:  # verify steps behind a prompt fed again by its route: the parts' rows are in ``replay``, a pass is judged below
+        lines[0] = lines[0][:-1] + f"; behind a prompt of {fed} tokens fed as {parts_text(parts)})"
+        taps = [("the verify steps: ", tap)]
+    elif drafted:
         some = f", the first {judged_prompt} of them judged" if judged_prompt < fed else ""
         lines[0] = lines[0][:-1] + f"; behind a prompt of {fed} decode steps{some})"
         taps = [("the prompt's decode steps: ", prompt_tap), ("the verify steps: ", tap)]
     if draft_tap is not None:  # the blocks of the passes a provider serves, over the passes of every judged step
         taps.append(("the drafter's passes: ", draft_tap))
-    if routed:  # the steps are those behind the prompt; the prompt was fed again by its route, and its parts' rows are in ``replay``
+    if routed and not drafted:  # the steps are those behind the prompt; the prompt was fed again by its route, and its parts' rows are in ``replay``
         said = f"{'the first ' if steps < main.count else ''}{steps} steps: {steps} decode"
         if judged_at is not None:  # a judged position is a step of the record: the position of the sequence it stands at is said beside it
             said = (
@@ -2316,6 +2403,10 @@ def run_checks(
     for what, each in taps + ([("the prompt's passes: ", pass_tap)] if in_passes else []):
         held, count, block_lines = _block_lines(each, session.reference_precision, what)
         blocks_ok, judged, lines = blocks_ok and held, judged + count, lines + block_lines
+    unheld = _unjudged(session, parts, pass_tap) if routed and fed else ""  # of the passes fed again: a kernel row of their plans without a judged call
+    if unheld:
+        lines.append(f"  blocks            the prompt's passes: {unheld}    {_verdict(False)}")
+        blocks_ok = False
     if wrote_line is not None:  # the passes fed again went on with rows a kernel row wrote into a pool of pages: held from each call to the end of the prompt
         lines.append(wrote_line)
     # what the drafter's plan serves on a provider, against what a call of was judged: the two are read apart, from the plan
@@ -2327,7 +2418,9 @@ def run_checks(
     drafter_judged = draft_tap.judged() if draft_tap is not None else ()
     on_providers = [name for name, row in session.draft_plan.rows.items() if row.band != "same"] if session.drafter is not None else []
     owed = []  # the blocks of a pass, in its wiring order: all of them behind a verify step, the body's behind prompt steps alone
-    if on_providers and (judged_prompt > 1 or steps > 0):
+    # a pass of the drafter ran in front of a judged prompt step but the first; on route prompt-pass in front of every part but the first
+    in_prompt = len(parts) > 1 if routed else judged_prompt > 1
+    if on_providers and (in_prompt or steps > 0):
         owed = [block for block, _ in session.drafter.wiring()]
         if not steps:
             owed = owed[: session.drafter.body_calls()]
@@ -2368,7 +2461,7 @@ def run_checks(
                 lines += pass_lines
                 if of_pass == census.FAIL or (of_pass == census.NOT_OBSERVED and status == census.PASS):
                     status, unobserved = of_pass, why
-        if drafted:  # the traced window holds the verify steps alone: what this check did not look at is said beside its verdict
+        if drafted and not routed:  # the traced window holds the verify steps alone: what this check did not look at is said beside its verdict
             lines.append(
                 f"    the prompt's decode steps: {fed} replayed in front of the traced window, their kernels not observed (the check is of the verify steps)"
             )
@@ -2537,6 +2630,31 @@ def _ids_line(pairs, what: str, theirs: str) -> Tuple[bool, str]:
     return not differing, f"  next token        {what} {said}    {_verdict(not differing)}"
 
 
+def _unjudged(session: Session, parts: Sequence[tuple], held: PassTap) -> str:
+    """What a checked feed of ``session`` owed a judged call and judged no call of, as the text of a line that fails; ``""``
+    where it owed nothing more.  A block that a prompt pass calls (the wiring of the pass) and that the plan of a pass
+    among ``parts`` serves with a kernel row -- the hook's own rule, a row with a band of its own; a part of two tokens
+    or more is one pass -- is owed a judged call of the hook (``held.stats``).  The two are read apart, from the plans
+    and from the hook: a pass whose calls did not reach the hook is held to nothing, and prints no line of a block.
+
+    **The reach of the count.**  It counts block NAMES over one feed, the parts ``parts`` under the hook ``held``: the
+    kernel rows of the plans the session keeps for the sizes of those parts, each name once, and ONE call of a block
+    that the hook judged, in any pass of the feed, pays for its name.  It ends there, and does not count how many
+    calls of a block were judged, at which layers, in which passes or at which size of pass: a block whose calls were
+    judged in the passes of one size and in no pass of another is not named, nor is one judged at one layer of
+    several -- the count of calls on the block's line is lower then, and no line of these checks holds it to a
+    number.  Owed nothing: a row of band ``same``, whatever serves it (the hook calls that block as it is); a row
+    the plan keeps for a block that no pass of the model calls; a part of one token, a decode step, which reads no
+    plan of a pass; a plan of a size this feed did not feed, and a size of which the session keeps no plan.  Whether
+    a judged call is inside its band is the verdict of the block's own line, not of this count."""
+    called = {block for block, _ in session.pass_model.wiring()}
+    plans = [session.pass_plans[tokens] for tokens in dict.fromkeys(tokens for _, tokens in parts if tokens > 1) if tokens in session.pass_plans]
+    owed = dict.fromkeys(name for plan in plans for name, row in plan.rows.items() if name in called and row.band != "same")
+    unjudged = [name for name in owed if name not in held.stats]
+    them = "it" if len(unjudged) == 1 else "them"
+    return f"no call of {', '.join(unjudged)} was judged against its twin, and the plan of a pass serves {them} on a kernel row" if unjudged else ""
+
+
 def _pass_block_lines(session: Session, held: PassTap, of: str = "", above: str = "the lines above are of that held pass") -> Tuple[bool, List[str]]:
     """The line **blocks of a pass** of a held feed of ``session`` (:class:`PassTap` with the reference's results going on) and
     under it the line of every kernel row the feed called, as a run prints them, with what its band prints of single
@@ -2560,14 +2678,16 @@ def _gate_value_lines(stats: Dict[str, BlockStats], precision: str, what: str = 
     a layer in ONE call of the chain's function (``stats``: the judged rows of a :class:`PassTap`): the values of every
     judged call against the values the twin's chain made token by token in the same call, element for element --
     the count compared and the count that differ.  Gated at zero differing values and on finite values; no band
-    stands behind it.  ``precision`` is the run's: under fp32 accumulation such a row keeps the chain's calls, and
+    stands behind it.  A call whose values are not of the shape and dtype of the chain's fails the line by the count
+    of the chain's values -- also a call that hands none, where nothing was compared and nothing differs.
+    ``precision`` is the run's: under fp32 accumulation such a row keeps the chain's calls, and
     the line says so.  ``what`` names the feed where a comparison prints several.  -> ``(held, the lines)``: no line
     where no row of the feed makes its gate values so."""
     held, lines = True, []
     for name, each in stats.items():
-        if not each.gate_values:
+        if not each.gate_values and not each.gate_values_unmatched:
             continue
-        ok = each.gate_values_differ == 0 and each.gate_values_finite
+        ok = each.gate_values_differ == 0 and each.gate_values_finite and each.gate_values_unmatched == 0
         held = held and ok
         made = "from ONE call of the chain's function over the rows of its pass"
         if precision != "fp64":  # the adapter's own rule: one call gives the chain's bytes where the sums are fp64
@@ -2577,6 +2697,7 @@ def _gate_value_lines(stats: Dict[str, BlockStats], precision: str, what: str = 
             f"against that function token by token at the decode step's shapes "
             f"({precision}-accumulated): {each.gate_values:,} values compared byte for byte, {each.gate_values_differ:,} differ"
             + ("" if each.gate_values_finite else "; NON-FINITE VALUES")
+            + (f"; THE CHAIN MADE {each.gate_values_unmatched:,} VALUES OF ANOTHER SHAPE OR DTYPE" if each.gate_values_unmatched else "")
             + f"    {_verdict(ok)}"
         )
     return held, lines
@@ -2707,9 +2828,13 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     logits behind every part (first new token); ids and stored integers are compared by their bytes alone.
 
     ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
-    is refused, since the logits behind a part would then be compared with nothing.  ``decode`` is a plain session, one
-    token per sequence a step: one built with draft tokens keeps the rows of its prompt in another record than the
-    one read here, one built with ``tokens=`` feeds no prompt, and each is refused by name.  Both refusals come in front
+    is refused, since the logits behind a part would then be compared with nothing.  The two sessions are built with
+    the same ``draft_tokens=``: both without -- plain sessions, one token per sequence a step -- or both with the same
+    count.  A session with draft tokens feeds its prompt on token 0 of a state of several tokens per sequence, so
+    the two states are then of one layout and the lines above compare them whole; the rows of the prompt of such a
+    ``decode`` are read from the record of its prompt (``prompt_record``), and what the drafter of either session
+    does with the prompt is no line here (``drafted_prompt_checks`` holds it).  Sessions of two counts, and a
+    ``decode`` built with ``tokens=``, which feeds no prompt, are refused by name.  The refusals come in front
     of the first reset: the sessions stand where they stood.  What ``prefill`` itself refuses -- prompts of two lengths,
     a prompt of no token -- is refused behind it: the sessions are reset by then.
 
@@ -2723,7 +2848,10 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     * **blocks of a pass** -- every kernel row of the passes inside the band of its row against its twin, with one
       line per block and the band's text, as a run prints them.  Under the line of an attention layer on the gated
       attention block: the smallest cosine of one row of a call against the chain's row, with its place
-      (``BlockStats.rows_line``; printed, never gated).
+      (``BlockStats.rows_line``; printed, never gated).  A kernel row of the plan of a pass, of a block the pass calls,
+      of which the hook judged no call fails the comparison on a line of this name, by the block's (``_unjudged``):
+      counted by block name over all the passes of the held feed, so one judged call of a block pays for its name
+      at every layer and every size of pass (``_unjudged`` states the reach).
     * **gate values** -- only where a row makes the gate values of a linear-attention layer in ONE call of the chain's
       function for the rows of a pass: those values against the chain's, token by token, element for element, with
       the count compared (``_gate_value_lines``).  A line of bytes: zero values may differ.
@@ -2753,15 +2881,16 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         raise ValueError(f"prompt_checks compares a session on route {PROMPT_PASS} with a session on route decode-step")
     if decode.sequences != session.sequences or decode.weights is not session.weights or decode.weights is None:
         raise ValueError("prompt_checks compares two sessions of the same sequences on one load (share=), both loaded")
-    if decode.tokens != 1 or decode.draft_tokens is not None:
-        if decode.draft_tokens is not None:
-            built = (
-                f"with draft tokens (draft_tokens={decode.draft_tokens!r}, {decode.tokens} tokens per sequence a step): the rows of its prompt are not in "
-                "the record this comparison reads"
-            )
-        else:
-            built = f"with tokens={decode.tokens} ({decode.tokens} tokens per sequence a step): it feeds no prompt through decode steps"
-        raise ValueError(f"prompt_checks compares with a plain session on route decode-step, one token per sequence a step; this one is built {built}")
+    if decode.tokens != 1 and decode.draft_tokens is None:
+        built = f"with tokens={decode.tokens} ({decode.tokens} tokens per sequence a step): it feeds no prompt through decode steps"
+        raise ValueError(
+            f"prompt_checks compares with a session that feeds its prompt through decode steps, one token per sequence a step; this one is built {built}"
+        )
+    if decode.draft_tokens != session.draft_tokens:
+        raise ValueError(
+            "prompt_checks compares two sessions built with the same draft_tokens=, whose states are of one layout; got draft_tokens="
+            f"{session.draft_tokens!r} on route {PROMPT_PASS} and draft_tokens={decode.draft_tokens!r} on route decode-step"
+        )
     calls = [list(prompts)] if isinstance(prompts[0], torch.Tensor) else [list(call) for call in prompts]
     asked = sum(int(call[0].numel()) for call in calls)
     if decode.record_steps < asked:
@@ -2784,6 +2913,8 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     for call in calls:
         theirs = decode.prefill(call)
     record, state, other = session.prompt_record, session.state, decode.state
+    # the rows of the decode steps of the prompt: of a session with draft tokens they are in the record of its prompt
+    stepped = decode.record if decode.draft_tokens is None else decode.prompt_record
     tokens, parts = int(record.prompt.shape[1]), list(record.parts)
     on_kernels = ""  # what of the two runs ran on kernels, by the plans they resolved: the byte lines are then reported, not gated
     if decode.step_kernels():
@@ -2809,9 +2940,9 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     pairs = [(mine, theirs, "the ids prefill returned"), (state.greedy, other.greedy, "the ids the state keeps")]
     for index, (position, size) in enumerate(parts):
         last, where = position + size - 1, f"part {index} (positions {position} to {position + size - 1})"
-        pairs.append((record.inputs[index], decode.record.inputs[last], f"the ids of the last token of {where}"))
-        pairs.append((record.outputs[index], decode.record.outputs[last], f"the ids behind {where}"))
-        pairs.append((record.logits[index], decode.record.logits[last], f"the logits behind {where}"))
+        pairs.append((record.inputs[index], stepped.inputs[last], f"the ids of the last token of {where}"))
+        pairs.append((record.outputs[index], stepped.outputs[last], f"the ids behind {where}"))
+        pairs.append((record.logits[index], stepped.logits[last], f"the logits behind {where}"))
     token_ok, text = _held(
         pairs,
         f"the ids behind the prompt and the row of each of its {len(parts)} part{'s' if len(parts) != 1 else ''} (the ids of its last token, the ids "
@@ -2822,6 +2953,10 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     gated = 2 + (0 if on_kernels else 5)  # the integer lines, and where both sides ran reference chains alone the byte lines
     ok = parts_ok and position_ok and left_ok and token_ok
     status, unobserved = "", ""
+    unheld = _unjudged(session, parts, held)  # a kernel row of the plans of the passes without a judged call: its calls did not reach the hook
+    if unheld:
+        lines.append(f"  blocks of a pass  {unheld}    {_verdict(False)}")
+        ok = False
     if held.stats:  # a kernel row served a block of the passes: its band, the pass as the run makes it, its kernels
         blocks_ok, block_lines = _pass_block_lines(session, held)
         lines += block_lines
@@ -2832,9 +2967,7 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         # the same prompt as the run feeds it: the kernel rows' own results go on.  The decode steps' state and record still stand
         last = [position + size - 1 for position, size in parts]
         returned: list = []
-        handed_ok, handed = _handed_line(
-            session, calls, parts, list(range(len(parts))), decode.record.logits[last], decode.record.outputs[last], other, returned=returned
-        )
+        handed_ok, handed = _handed_line(session, calls, parts, list(range(len(parts))), stepped.logits[last], stepped.outputs[last], other, returned=returned)
         lines.append(handed)
         ok = ok and blocks_ok and gates_ok and handed_ok
         if any(stats.band in EXACT_IDS_BANDS for stats in held.stats.values()):
@@ -2844,7 +2977,7 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
                 session,
                 returned,
                 parts,
-                [(index, decode.record.inputs[at], decode.record.outputs[at]) for index, at in enumerate(last)],
+                [(index, stepped.inputs[at], stepped.outputs[at]) for index, at in enumerate(last)],
                 theirs,
                 other,
                 f"the ids behind the prompt and behind each of its {len(parts)} part{'s' if len(parts) != 1 else ''}",
@@ -2899,7 +3032,13 @@ def pass_checks(session: Session, prompts: Sequence[torch.Tensor], max_tokens: O
     passes, byte for byte -- and the line says so.  That step is fed in front of the steps whose blocks
     ``run_checks`` judges, so of the run's checks the ``tokens`` line alone holds it: inside the band the family
     declares for its logits, and on finite values where it declares none (``logits_band``).  A prompt of one token
-    has no pass: nothing is fed, one line says so, and ``Checks.judged`` is 0."""
+    has no pass: nothing is fed, one line says so, and ``Checks.judged`` is 0.
+
+    For a session built with ``draft_tokens=`` the session built here has the same draft tokens and no drafter: it
+    feeds the prompt through the decode steps of such a session, on token 0 of a state of the run's layout, and
+    ``prompt_checks`` reads the rows of those steps from the record of its prompt.  The passes of a run with a
+    drafter are held like those of a plain run; what its drafter did with the prompt is held by
+    ``draft_pass_checks``."""
     if session.prefill_route != PROMPT_PASS:
         raise ValueError(f"pass_checks holds the prompt passes of a session on route {PROMPT_PASS}; this session feeds its prompt on route decode-step")
     held, what = pass_held(session, int(prompts[0].numel()), max_tokens)
@@ -2920,9 +3059,83 @@ def pass_checks(session: Session, prompts: Sequence[torch.Tensor], max_tokens: O
         share=session,
         record_steps=held,
         on_demand=OnDemand() if uncopied else None,
+        **({} if session.draft_tokens is None else {"draft_tokens": session.draft_tokens}),  # the decode steps of such a session's prompt
     )
     decode.load()
     checks = prompt_checks(session, decode, [prompt[:held] for prompt in prompts])
+    return Checks([head, *checks.lines], checks.ok, checks.judged)
+
+
+def draft_pass_checks(
+    session: Session, prompts: Sequence[torch.Tensor], new: int, max_tokens: Optional[int] = None, stream: Optional[Sequence[int]] = None
+) -> Checks:
+    """The draft tokens of a run behind its prompt passes against draft tokens behind decode steps, for the run's own
+    verdict.  ``session`` is the run's session with a drafter on route ``prompt-pass``, loaded; ``prompts`` the prompt it
+    was fed.  The checks that replay a run feed both of their sides by the route (``speculative_checks``,
+    ``run_checks``) and so hold no call of the drafter behind a pass against the drafter's passes behind decode
+    steps; this is the check of a run that does.  A session on route ``decode-step`` is built here on the run's load
+    (``share=``): the run's own stack with the run's overrides of its steps and of its drafter (one that names a block
+    only a prompt pass has selects no row of a session that feeds decode steps, and is left out), its draft tokens
+    and its drafter -- the session a run with draft tokens builds on the default route -- recording no step as a
+    launch sequence.  The drafter's
+    weights are the run's too, handed over before its load, where both sessions keep them in the same layouts;
+    else the session reads its own.  Its state and its drafter's cache are its own: one sequence of the run's capacity.
+    ``drafted_prompt_checks`` then runs both from a fresh state, and its lines come back under one line that says
+    what was held.  Leaves the session reset; the session it built goes with the call.
+
+    What is held: the whole prompt, or its first ``max_tokens`` tokens fed as a prompt of their own (a decode step
+    and a pass of the drafter per held token is what the other side costs, so a run with a long prompt bounds it;
+    the line names both counts), and behind it ``new`` new tokens of each side, the prompt's first among them --
+    fewer where the capacity or the record of the run's session does not hold as many, and the line names the count.
+    ``stream`` (the new tokens a plain run produced behind the WHOLE prompt) schedules the drafted tokens of the
+    steps, as in ``drafted_prompt_checks``; it is not read where the prompt is held in part, since no plain run
+    stands behind those tokens.
+
+    The byte lines are gated where every block both sessions ran is a reference chain, read from their plans, and
+    REPORTED elsewhere, with what is equal and the count over every step: on a provider stack the drafter's cache
+    behind a pass is written by reference chains and behind decode steps by the rows of the drafter's table, and
+    no band is declared between the two.  The integer lines are gated on every stack.  Where no step fits -- fewer
+    than two new tokens -- nothing is fed, one line says so, and ``Checks.judged`` is 0."""
+    if session.prefill_route != PROMPT_PASS or session.drafter is None:
+        raise ValueError(
+            f"draft_pass_checks holds the draft tokens of a session with a drafter on route {PROMPT_PASS}; this session "
+            + ("has no drafter" if session.drafter is None else f"feeds its prompt on route {session.prefill_route}")
+        )
+    tokens, drafted = int(prompts[0].numel()), session.draft_tokens
+    held = tokens if max_tokens is None else min(tokens, int(max_tokens))
+    what = f"the whole prompt of {tokens:,} token{'s' if tokens != 1 else ''}"
+    if held < tokens:
+        what = f"the first {held:,} of {tokens:,} prompt tokens, fed as a prompt of their own"
+    # the new tokens of each side: what the run asked for, inside the positions and the recorded steps of the run's session
+    most = min(int(new), session.capacity - held - drafted + 1, session.record_steps + 1)
+    said = f"{most} new tokens" if most == int(new) else f"{most} of {int(new)} new tokens, which the capacity and the record of the run's session hold"
+    head = f"draft check ({what}, then {said}; draft tokens behind the passes of stack {session.stack} against draft tokens behind its decode steps)"
+    if most < 2:
+        return Checks([head, "  steps             fewer than two new tokens fit behind the held prompt: no step was run and none is held    REPORTED"], True, 0)
+    of_passes = session._overrides(of_pass=True)  # the overrides of blocks a pass alone has: no block of a session on route decode-step
+    decode = Session(
+        session.model,
+        session.text,
+        session.sequences,
+        stack=session.stack,
+        device=session.device,
+        overrides={block: key for block, key in session.overrides.items() if block not in of_passes},
+        reference_precision=session.reference_precision,
+        capacity=session.capacity,
+        share=session,
+        record_steps=most - 1,
+        draft_tokens=drafted,
+        drafter=session.drafter,
+        max_model_len=session.max_model_len,
+    )
+    decode.resolve()
+    if tuple(decode._draft_layouts()) == tuple(session._draft_layouts()):  # the same drafter, its weights in the same layouts: read once
+        decode.draft_weights = session.draft_weights
+    decode.load()
+    scheduled = stream if held == tokens else None  # a plain run's tokens stand behind the whole prompt alone
+    if scheduled is not None and len(scheduled) < most + drafted - 1:
+        scheduled = None
+    checks = drafted_prompt_checks(session, decode, [prompt[:held] for prompt in prompts], most, scheduled)
     return Checks([head, *checks.lines], checks.ok, checks.judged)
 
 
@@ -3145,7 +3358,10 @@ class _Shadow:
     with a drafter.  It keeps a cache of its own and its own books: the kept tokens of the run in order -- the prompt, then
     the tokens of the rows every step kept -- and, for every kept position, the model's final-norm row of it.  A position
     gets its pass when the token that follows it is known.  The positions of the prompt get theirs at ONE row each, as the
-    session's.  The positions a verify step kept get theirs in ONE call of that step's rows -- the kept rows from these
+    session's -- or, of a prompt that was fed in prompt passes, at the launch shapes of that route (``over_prompt``): the
+    position in front of every part at one row, the positions of a part but the last in ONE call of the drafter, of
+    that many rows, on the plan of that call.  The positions a verify step kept get theirs in ONE call of that step's
+    rows -- the kept rows from these
     books, each with the token that follows it, and behind them the rows the step did not keep (``keep(.., rest=)``) --
     because a kernel of the drafter's plan may be another at another row count (a library's attention states no equality
     between the two), and the lines hold bytes: the launch shape is the session's, and which rows are kept, which
@@ -3174,6 +3390,29 @@ class _Shadow:
             self.tokens.append(tokens[:, t].clone())
             self.rows.append(hidden[:, t].clone())
         self.rest = None if rest is None else (rest[0].clone(), rest[1].clone())
+
+    def over_prompt(self, parts: Sequence[tuple], writing) -> None:
+        """The prompt in these books was fed on route ``prompt-pass`` in ``parts`` -- ``(position, tokens)`` each, from
+        position 0: its positions get their passes at the launch shapes of that route, by the route's rule written out
+        here from the books.  In front of every part but the first, the position in front of it: one row, with the
+        first token of the part.  Behind a part of two tokens or more, ONE call of the drafter over the positions of
+        the part but the last -- the rows these books hold of them, each with the token that follows it -- from the
+        position the part begins at, inside ``writing(rows per sequence)``, which names the plan of that call to the
+        session's block calls (``Session._writing``).  The last position of the prompt is left to the first step."""
+        for position, tokens in parts:
+            if position:  # the pass in front of the part: it must be the next position without one
+                if self.done != position - 1:
+                    raise ValueError(
+                        f"the parts of the prompt are not contiguous from position 0: a part begins at {position} behind {self.done + 1} positions"
+                    )
+                self.last = self.drafter.body(self.call, self.weights, self.cache, self.rows[position - 1], self.tokens[position], position - 1)
+                self.done = position
+            if tokens > 1:
+                rows = torch.stack(self.rows[position : position + tokens - 1], dim=1).flatten(0, 1)  # sequence by sequence
+                following = torch.stack(self.tokens[position + 1 : position + tokens], dim=1).reshape(-1).contiguous()
+                with writing(tokens - 1):
+                    self.drafter.write(self.call, self.weights, self.cache, rows, following, position)
+                self.done = position + tokens - 1
 
     def step(self, first: torch.Tensor) -> torch.Tensor:
         """The passes of the step whose window starts with ``first`` ``[sequences]``, the token that follows the last kept
@@ -3344,11 +3583,14 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
       every step it ran is in its record).  Integers: no rounding is involved, on any stack.
     * **prompt** -- after the prompt, what every layer stands on (the attention caches included) and the logits and ids
       of every prompt step are the decode session's bytes.  Both ran the same decode rows at the same row count, on the
-      same kernels: gated on every stack.
+      same kernels: gated on every stack.  On route ``prompt-pass`` the rows are those of the prompt's parts: both
+      sessions were fed the same parts, a pass on the same rows of its plan.
     * **recorded** -- the ids and logits of every step the session recorded of its own run, the prompt's decode steps
       and the verify steps, are the bytes of the first replay.  The replays here are driven by this comparison (the
       family's step on the session's plans and state); this line and the own run's position hold that what they judge
       is the run the session's own methods ran.  Two runs of the same kernels on the same rows: gated on every stack.
+      On route ``prompt-pass`` the rows of the prompt are those of its parts, and the line also holds that the replay
+      fed the parts the run recorded: a replay that feeds the prompt another way fails here by name.
     * **bytes** -- the logits of every kept row and what every layer stands on after every verify step are the decode
       session's bytes.  Gated on the reference stack, where a verify step is that many decode steps of the same chain;
       REPORTED on a provider stack, where the two kinds of step launch other kernels for some blocks.
@@ -3357,7 +3599,8 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
       replay.  A kept row does not read what a rejected token wrote; no rounding separates the two replays on any stack.
     * **acceptance** -- with ``scheduled`` (the count each step was scheduled to keep, as :func:`forced_drafts` drafts
       it): every step in front of the first near-tie among the compared rows kept its scheduled count, and every count
-      from 0 to ``draft_tokens`` was kept at least once.
+      from 0 to ``draft_tokens`` was kept at least once.  Where the first step holds such a near-tie no step was held
+      to its schedule: the line is then REPORTED, never PASS, and still fails on a count that was never kept.
 
     For a session with a drafter the first replay runs the drafter's passes as the session runs them, and a shadow run
     beside it writes them out from books of its own, at the row counts the session launches them at (:class:`_Shadow`).
@@ -3372,6 +3615,16 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
 
     Both sides call the same blocks: neither line is a check of a block's arithmetic.
 
+    **A session on route ``prompt-pass``** fed its prompt in parts, and so does everything here that feeds it again: both
+    replays, and the session of one token per sequence beside the first, which is on the route too -- another pair
+    of sessions is refused by name in front of the first reset (``OTHER_ROUTE``).  Each replay feeds the parts the
+    run recorded, launched from Python, as the run fed them: with a drafter the drafter's pass in front of every
+    part and its one call behind every pass.  The shadow keeps the
+    final-norm rows every pass hands over (``Session.rows_tap``) and writes the drafter's passes over the prompt out
+    from them at the launch shapes of the route (``_Shadow.over_prompt``).  Both sides then ran the same passes, so no
+    line here holds a pass against decode steps: ``prompt_checks`` holds the model's side of the two routes and
+    ``drafted_prompt_checks`` the drafter's.
+
     Both sessions are left reset; ``session`` keeps its records, so its traced pass and its own checks (``run_checks``)
     run on them afterwards -- a new prompt set starts with ``Session.reset``, as always.  The comparison is made once
     per run, on the session as its run left it: a session that stands behind no verify step and holds recorded ones was
@@ -3382,8 +3635,9 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
     if decode.sequences != session.sequences or decode.weights is not session.weights or decode.weights is None:
         raise ValueError("speculative_checks compares two sessions of the same sequences on one load (share=), both loaded")
     session._closed("speculative_checks")
-    if session.prefill_route == PROMPT_PASS:
-        raise ValueError(DRAFTED_ROUTE.format(what="speculative_checks"))
+    routed = session.prefill_route == PROMPT_PASS  # the prompt was fed in parts: both sides feed it again in those parts
+    if routed and decode.prefill_route != PROMPT_PASS:
+        raise ValueError(OTHER_ROUTE.format(mine=session.prefill_route, theirs=decode.prefill_route))
     S, T, vocab = session.sequences, session.tokens, session.model.geometry.vocab
     ran, ran_prompt = session.record, session.prompt_record  # the session's own run: what it recorded of its steps
     steps = min(ran.count, ran.inputs.shape[0])
@@ -3414,7 +3668,34 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
     prompt_steps = layers_alike = greedy_kept = greedy_all = as_ran = 0
     recorded = min(fed, ran_prompt.inputs.shape[0])  # the prompt steps whose ids and logits a run keeps
     last = None  # the greedy ids of the row the run kept last: what the next window starts with
-    for t in range(fed):
+    parts = list(ran_prompt.parts) if routed else []  # of a prompt fed in prompt passes: the parts the run fed it in
+    as_fed = True  # ... and whether this replay fed those parts
+    if routed:  # one row per part: the ids of its last token, the logits and the ids behind it
+        recorded = min(len(parts), ran_prompt.count, ran_prompt.inputs.shape[0])
+    if routed and fed:
+        handed = []  # of the pass that ran last: the final-norm rows it handed to the drafter's call behind it
+        session.rows_tap = (lambda position, tokens, rows: handed.append(rows.clone())) if shadow is not None else None
+        try:
+            for position, tokens in parts:  # both sides by the route, part by part as the run fed them, launched from Python
+                chunk = prompt[:, position : position + tokens]
+                last = session._feed_parts(chunk, [(position, tokens)], python=True)  # with a drafter: its passes as the run made them
+                decode._feed_parts(chunk, [(position, tokens)], python=True)
+                if shadow is not None:  # the books: the token and the final-norm row of every position of the part
+                    shadow.keep(chunk, handed.pop().unflatten(0, (S, tokens)) if tokens > 1 else session.state.hidden[:, None])
+        finally:
+            session.rows_tap = None
+        mine, theirs = session.prompt_record, decode.prompt_record
+        as_fed = list(mine.parts) == parts
+        for index in range(len(parts)):  # the row of every part on both sides, and against what the run recorded of it
+            row = (mine.outputs[index], mine.logits[index]) if index < mine.inputs.shape[0] else None
+            other = (theirs.outputs[index], theirs.logits[index]) if index < theirs.inputs.shape[0] else None
+            prompt_steps += int(row is not None and other is not None and bytes_equal(row, other))
+            if row is not None and index < recorded:
+                same_ids = torch.equal(mine.inputs[index], ran_prompt.inputs[index])
+                as_ran += int(same_ids and bytes_equal(row, (ran_prompt.outputs[index], ran_prompt.logits[index])))
+        if shadow is not None:  # the drafter's passes over the prompt, at the launch shapes of the route, from the shadow's books
+            shadow.over_prompt(parts, session._writing)
+    for t in range(0 if routed else fed):
         ids = prompt[:, t].contiguous()
         session._fill(ids)  # with a drafter: its pass over the position in front, as ``prefill`` runs it
         mine, theirs = session._run(session.prefill_plan, 1, ids), decode._run(decode.plan, 1, ids)
@@ -3470,7 +3751,9 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
         other[j][:, counts[j] + 1 :] = (other[j][:, counts[j] + 1 :] + 1) % vocab
     replaced = sum(S * (T - 1 - count) for count in counts)
     session.reset(fresh=True)
-    for t in range(fed):
+    if routed and fed:  # by the route again, in the run's parts
+        session._feed_parts(prompt, parts, python=True)
+    for t in range(0 if routed else fed):
         session._run(session.prefill_plan, 1, prompt[:, t].contiguous())
     untouched = 0  # the steps whose kept rows and standing state did not move with the tokens behind them
     for j in range(steps):
@@ -3483,8 +3766,9 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
     # ---- the lines
     band_units, reported = logits_band(session.model)
     plural = "s" if S > 1 else ""
+    as_parts = f" fed as {parts_text(parts)}" if routed and fed else ""
     lines = [
-        f"speculative against decode ({S} sequence{plural} x {T} tokens per sequence, {steps} speculative steps behind a prompt of {fed} tokens; "
+        f"speculative against decode ({S} sequence{plural} x {T} tokens per sequence, {steps} speculative steps behind a prompt of {fed} tokens{as_parts}; "
         f"tokens kept behind the first: {', '.join(str(count) for count in counts)}; {layers} layers)"
     ]
     near = [False] * steps
@@ -3534,18 +3818,27 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
             f"{fed} prompt tokens + the kept ones = {expected}; {ended}"
         )
     lines.append(f"  position          {position_text}    {_verdict(position_ok)}")
-    prompt_ok = prompt_steps == fed and layers_alike == layers
+    prompt_ok = prompt_steps == (len(parts) if routed else fed) and layers_alike == layers
     if fed:
+        rows_of = f"the rows of {prompt_steps} of {len(parts)} parts of the prompt" if routed else f"{prompt_steps} of {fed} prompt steps"
         lines.append(
             f"  prompt            after the prompt, what the session stands on is the decode session's bytes in {layers_alike} of {layers} layers "
-            f"(states and caches); ids and logits of {prompt_steps} of {fed} prompt steps byte-equal    {_verdict(prompt_ok)}"
+            f"(states and caches); ids and logits of {rows_of} byte-equal    {_verdict(prompt_ok)}"
         )
     else:  # a line that compares nothing is not printed as a pass
         lines.append("  prompt            no prompt was fed: the verify steps of this run began on a zero state    REPORTED")
-    lines.append(
-        f"  recorded          ids and logits of {as_ran} of {recorded + steps} steps the session recorded of its own run ({recorded} of its prompt, "
-        f"{steps} verify steps) are this replay's bytes    {_verdict(as_ran == recorded + steps)}"
-    )
+    if routed:  # the rows of the prompt are those of its parts, and the replay fed the parts the run recorded
+        fed_as = "this replay fed the parts the run recorded" if as_fed else "THIS REPLAY DID NOT FEED THE PARTS THE RUN RECORDED"
+        lines.append(
+            f"  recorded          ids and logits of {as_ran} of {recorded + steps} rows the session recorded of its own run ({recorded} of the parts "
+            f"of its prompt, {steps} verify steps) are this replay's bytes; {fed_as} ({parts_text(parts) if parts else 'no part'})    "
+            f"{_verdict(as_ran == recorded + steps and as_fed and recorded == len(parts))}"
+        )
+    else:
+        lines.append(
+            f"  recorded          ids and logits of {as_ran} of {recorded + steps} steps the session recorded of its own run ({recorded} of its prompt, "
+            f"{steps} verify steps) are this replay's bytes    {_verdict(as_ran == recorded + steps)}"
+        )
     rows_equal = sum(int(bytes_equal(mine[n], theirs[n])) for mine, theirs in zip(kept_logits, ref_logits) for n in range(mine.shape[0]))
     rows_all = sum(int(mine.shape[0]) for mine in kept_logits)
     layers_equal = sum(standing.equal.values())
@@ -3582,7 +3875,8 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
         if stop < steps:
             text += f" (the comparison ends at step {stop + 1}: a near-tie among its compared rows)"
         text += f"; every count from 0 to {T - 1} was kept at least once" if not never else f"; never kept: {', '.join(never)}"
-        lines.append(f"  acceptance        {text}    {_verdict(acceptance_ok)}")
+        # a near-tie in the first step: no step was held to its schedule, so the half that was checked is no pass of the line
+        lines.append(f"  acceptance        {text}    {'REPORTED' if acceptance_ok and stop == 0 else _verdict(acceptance_ok)}")
     for name, block in session.plan.items():
         if getattr(block, "batch_note", ""):
             lines.append(f"    {name}: {block.batch_note}")
@@ -3634,7 +3928,10 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
     lines compare are passes of reference chains: the byte lines keep their gate.  Behind them:
 
     * **blocks of a pass** -- one line per side that called a kernel row, with the line of every block, and the band's
-      text once.
+      text once; and a line that fails per side whose plans have a kernel row of which no call was judged.  That line
+      starts with the size of the side's passes (``the passes of up to N tokens per sequence:``), and its count is
+      the side's own: by block name over all the passes of that side, whatever their sizes (``_unjudged`` states
+      the reach).
     * **gate values** -- one line per side whose row makes the gate values of a layer in one call of the chain's
       function: byte for byte against the chain's token by token, as in ``prompt_checks``.
     * **hand-over** -- the same prompt once more in the larger passes as the run feeds it (the kernel rows' own results
@@ -3737,6 +4034,11 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
     lines.append(f"  first new token   {text}")
     gated = 2 + (0 if on_kernels else 5)  # the integer lines, and where both sides ran reference chains alone the byte lines
     ok = parts_ok and position_ok and left_ok and token_ok
+    for side, tap, fed, size in ((session, held, parts, session.pass_chunk), (smaller, other_held, other_parts, smaller.pass_chunk)):
+        unheld = _unjudged(side, fed, tap)  # a kernel row of the plans of that side's passes without a judged call
+        if unheld:
+            lines.append(f"  blocks of a pass  the passes of up to {size:,} tokens per sequence: {unheld}    {_verdict(False)}")
+            ok = False
     # a kernel row served a block of the passes of either side: its band at both sizes, the larger passes as the run makes them
     if held.stats or other_held.stats:
         above = "the lines above are of those held passes"
@@ -4051,7 +4353,10 @@ def drafted_prompt_checks(session: Session, decode: Session, prompts: Sequence[t
         f"behind {asked:,} prompt tokens the state of {mine_fed} stands at {mine.position:,} on token {mine.kept} of its state, {theirs_fed}' at "
         f"{theirs.position:,} on token {theirs.kept}    {_verdict(position_ok)}",
     )
-    pairs = [(a, b, f"layer {i}") for i, (own, other) in enumerate(zip(mine.standing, theirs.standing)) for a, b in zip(own, other)]
+    pairs = []  # every layer of the model and every tensor either side stands on: one that a side does not hand over is ``None`` and fails the line
+    for i in range(max(layers, len(mine.standing), len(theirs.standing))):
+        own, other = (side.standing[i] if i < len(side.standing) else () for side in (mine, theirs))
+        pairs += [(a, b, f"layer {i}") for a, b in itertools.zip_longest(own, other)] or [(None, None, f"layer {i}")]
     state_ok, text = _alike(
         pairs, f"what the {layers} layers stand on behind the prompt (states, history taps, cached keys and values up to the position)", on_kernels
     )

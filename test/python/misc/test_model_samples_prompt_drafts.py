@@ -29,8 +29,11 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
   route's loop and the first block call of the pass, where the kernel check of a traced pass would count a launch;
 * a wrong loop for each thing the drafter is handed: it fails the line of the drafter's cache, and the model's lines
   stay as they were;
-* what the route refuses of a session with draft tokens, by name: no drafter, a block of a plan of the prompt that is
-  not a reference chain -- and what it refused before and still does; a drafter's cache in pages is served;
+* a layer, or a tensor of a layer, that one side does not hand the comparison: it fails the line of the model's state;
+* what the route refuses of a session with draft tokens, by name: no drafter, a block of the drafter's call behind a
+  pass that is not a reference chain -- and what it refused before and still does; what it serves on the rows of the
+  tables: a kernel row of a pass, provider rows of the decode step of a part of one token and of the drafter's
+  passes; a drafter's cache in pages;
 * the drafter's call behind a pass on a plan of its own: one per part size, the full chunk's resolved with the session's,
   printed under the drafter's table and first launched with the load; the call served by that plan at the two row
   counts of a pass of the drafter, read from the call log; a plan of the call, and of a pass, kept once the route
@@ -39,8 +42,8 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
   front of the session's plans, its first use left to the table or the load, where a decline of it is raised;
   the rows a pass hands over to that call in the memory sentence, as arithmetic and against the tensor that is
   handed over;
-* what the comparison refuses, where its lines are reported and not gated, and the two checks of a run that feed a
-  prompt through decode steps and say so by name.
+* what the comparison refuses, and where its lines are reported and not gated.  (The checks of a run on such a
+  session: ``test_model_samples_prompt_draft_checks.py``.)
 
 No GPU, no weights on disk, no profiler."""
 
@@ -508,7 +511,7 @@ def test_the_table_of_a_session_with_a_drafter_on_the_route_says_what_its_prompt
     built = _case("64 + 6")
     routed, decode = built.routed._tables(), built.decode._tables()
     line = loop.DRAFTER_PASS_ROWS.format(calls=18)
-    assert line.endswith("the pass in front of every part of the prompt at S rows; every row of this table is a reference chain")
+    assert line.endswith("the pass in front of every part of the prompt at S rows; every row of this table serves both row counts of this run")
     call = loop.DRAFTER_WRITE_ROWS.format(calls=6, rows=63)
     assert call == (
         "behind a prompt pass the drafter is called once, 6 block calls -- those of a pass up to its cache write --, at the rows of the part but the "
@@ -972,6 +975,50 @@ def test_a_row_written_behind_the_prompt_fails_the_line_of_the_drafters_cache_wh
     assert f"the drafter's cache was WRITTEN behind the prompt, at position {position} on route {route}    FAIL" in _line(checks, "drafter cache, prompt")
 
 
+#: name -> (what a state hands the comparison in place of what its layers stand on, the first layer that leaves something out of,
+#: whether the line also fails where BOTH sides hand that)
+STATES_NOT_HANDED_OVER = {
+    "no layer": (lambda layers: [], 0, True),
+    "layers of no tensor": (lambda layers: [() for _ in layers], 0, True),
+    "the last layer left out": (lambda layers: layers[:-1], 2, True),
+    # handed alike by both sides this is a layer of one tensor, and the comparison holds what it is handed
+    "one tensor of the two of a layer": (lambda layers: [layers[0], layers[1][:1], *layers[2:]], 1, False),
+}
+
+
+@pytest.mark.parametrize("left_out", list(STATES_NOT_HANDED_OVER))
+def test_a_state_one_side_does_not_hand_over_fails_the_line_of_the_model_state(three_cases, monkeypatch, left_out):
+    """The line ``model state`` holds what every layer stands on behind the prompt, tensor against tensor.  A layer, or a
+    tensor of a layer, that one side does not hand the comparison is held to nothing: the line fails by the name of
+    the first such layer, on either side -- and so does a layer of the model of which neither side hands a tensor.
+    The plant is in what the comparison is handed, not in what the sessions ran: every other line holds."""
+    from model_samples import tie_out
+
+    built = three_cases[ONE_PASS]
+    handed, first, on_both = STATES_NOT_HANDED_OVER[left_out]
+
+    def plant(session, planted):
+        fresh = session._fresh_state
+
+        def state_of_the_run():
+            state = fresh()
+            standing = state.standing
+            state.standing = lambda: handed(standing())
+            return state
+
+        planted.setattr(session, "_fresh_state", state_of_the_run)
+
+    for sessions in [(built.routed,), (built.decode,), *([(built.routed, built.decode)] if on_both else [])]:
+        with monkeypatch.context() as planted:
+            for session in sessions:
+                plant(session, planted)
+            checks = tie_out.drafted_prompt_checks(built.routed, built.decode, built.calls, NEW, built.stream)
+        for session in sessions:
+            session.reset()  # a state of the session's own again
+        assert not checks.ok and _failing(checks) == ["model state"], (left_out, len(sessions), checks.lines)
+        assert f"are not of one shape at layer {first}    FAIL" in _line(checks, "model state"), (left_out, len(sessions), checks.lines)
+
+
 # ---------------------------------------------------------------------- what the route refuses, and what it serves
 def test_what_the_route_refuses_of_a_session_with_draft_tokens_where_it_is_built():
     """A session with draft tokens and a drafter is built on the route.  Still refused where the session is built, each by
@@ -1026,12 +1073,35 @@ def _on_the_route(drafted):
     return Session(model, TextIO.synthetic(model.geometry.vocab), sequences=1, stack="reference", device="cpu", capacity=100, prefill=ROUTE, pass_rows=64)
 
 
-def test_the_route_refuses_a_session_with_a_drafter_whose_prompt_would_run_a_kernel_row(monkeypatch):
-    """The route feeds the prompt of a session with a drafter where every plan the prompt runs is reference chains alone,
-    read from the plans and not from the name of the stack: a row whose band against the reference is not ``same``
-    in the pass of a full chunk, in the decode step of a part of one token or in the drafter's passes is a
-    ``RouteRefused`` where the plans are resolved, which names the block, its plan and the row -- and route
-    ``decode-step``.  The session on the reference stack with no such row resolves."""
+def test_the_route_serves_a_session_with_a_drafter_whose_pass_runs_a_kernel_row():
+    """The pass of a session with a drafter runs on the rows of its table, as the pass of a session without one does: a row
+    whose band against the reference is not ``same`` -- here the recurrence of a linear-attention layer on a stand-in
+    for the public operation, selected by its key -- is the row of the full chunk's plan where the plans are resolved.
+    The drafter's call behind that pass keeps its chains, and so do the plans no override named.  A name no table
+    holds is refused with the blocks of the three tables."""
+    from model_samples import loop
+
+    assert _routed().resolve() is not None
+    with _the_operation_is(_recurrence()):
+        session = _routed(overrides={BLOCK: KEY})
+        assert session.resolve() is not None
+        with pytest.raises(
+            ValueError, match=r"--provider no\.block=\.\.\.: no such block; .*; blocks of the drafter: .*; blocks of a prompt pass alone: .*" + re.escape(BLOCK)
+        ):
+            _routed(overrides={"no.block": KEY}).resolve()
+    plan = session.pass_plans[session.pass_chunk]
+    assert session.pass_chunk == 8192 and loop.off_reference(plan) == [BLOCK] and (plan.rows[BLOCK].key, plan.rows[BLOCK].band) == (KEY, "gdn_prompt_op")
+    assert not loop.off_reference(session.write_plans[8191]), "the drafter's call behind that pass: reference chains alone"
+    assert not loop.off_reference(session.prefill_plan) and not loop.off_reference(session.draft_plan), "an override of a pass names no other plan"
+
+
+def test_the_route_serves_a_session_with_a_drafter_whose_decode_step_and_whose_drafter_run_provider_rows(monkeypatch):
+    """The decode step of a part of one token and the drafter's passes run on the rows of their tables on the route, as on
+    route ``decode-step``.  Provider rows in the prompt's decode step -- stand-ins that run the reference's arithmetic
+    with a band of their own -- are resolved; so is a kernel row in the drafter's passes -- the gate on a stand-in for
+    its entry, on the stated facts of the class the row names --, and it is the row the same session resolves on
+    route ``decode-step``.  The drafter's call behind a pass keeps its chains in both.  (What each then runs, and at
+    which rows: ``test_model_samples_prompt_draft_checks.py``.)"""
     from dataclasses import replace
 
     import cudnn
@@ -1040,29 +1110,13 @@ def test_the_route_refuses_a_session_with_a_drafter_whose_prompt_would_run_a_ker
     from model_samples.providers import fe
     from model_samples.weights import quantize_fp8_per_row
 
-    assert _routed().resolve() is not None
-
-    # a kernel row in the pass of a full chunk: the recurrence of a linear-attention layer on a stand-in for the operation
-    with _the_operation_is(_recurrence()):
-        session = _routed(overrides={BLOCK: KEY})
-        with pytest.raises(loop.RouteRefused) as error:
-            session.resolve()
-        with pytest.raises(
-            ValueError, match=r"--provider no\.block=\.\.\.: no such block; .*; blocks of the drafter: .*; blocks of a prompt pass alone: .*" + re.escape(BLOCK)
-        ):
-            _routed(overrides={"no.block": KEY}).resolve()
-    said = str(error.value)
-    assert "where every block of the prompt is a reference chain: " in said and said.endswith("such a session feeds its prompt on route decode-step")
-    assert f"{BLOCK} of a prompt pass of 8,192 tokens per sequence is served by {KEY}" in said
-
     # provider rows in the decode step of a part of one token
     session = _routed()
     donor = Session(session.model, TextIO.synthetic(272), sequences=1, stack="reference", device="cpu", capacity=100)
     _on_provider_rows(donor)
     session.prefill_plan = donor.plan
-    with pytest.raises(loop.RouteRefused, match=r"of the decode step of a part of one token is served by \S+ \(and \d+ more\); such a session") as error:
-        session.resolve()
-    assert any(f"{label} of the decode step" in str(error.value) for label in loop.off_reference(donor.plan))
+    assert session.resolve() is not None and session.prefill_plan is donor.plan and loop.off_reference(session.prefill_plan)
+    assert not loop.off_reference(session.write_plans[8191])
 
     # a kernel row in the drafter's passes: the gate on a stand-in for its entry, on the stated facts of the class the row names
     class Gate:
@@ -1094,28 +1148,27 @@ def test_the_route_refuses_a_session_with_a_drafter_whose_prompt_would_run_a_ker
         return blocks.plan(table, self.drafter.regimes, facts, self.sequences, tokens, stack or "fe-entries", overrides, model=self.drafter, options=options)
 
     monkeypatch.setattr(Session, "_resolve", one_kernel_row)
-    session = _routed()
-    with pytest.raises(
-        loop.RouteRefused, match="draft.gate_quantize of the drafter's passes is served by .*; such a session feeds its prompt on route decode-step"
-    ):
-        session.resolve()
-    on_steps = _routed(prefill="decode-step")
-    assert on_steps.resolve() is not None and on_steps.draft_plan.rows["draft.gate_quantize"].band != "same", "route decode-step takes the same drafter"
+    session, on_steps = _routed(), _routed(prefill="decode-step")
+    assert session.resolve() is not None and on_steps.resolve() is not None
+    for plan, other in ((session.draft_plan, on_steps.draft_plan), (session.draft_first_plan, on_steps.draft_first_plan)):
+        assert loop.off_reference(plan) == ["draft.gate_quantize"] and plan.rows["draft.gate_quantize"].key == other.rows["draft.gate_quantize"].key
+    assert not loop.off_reference(session.write_plans[8191]), "the drafter's call behind a pass: reference chains alone"
 
 
 def test_the_route_serves_a_session_with_a_drafter_by_its_plans_whatever_its_stack_is_called():
-    """The lift is read from the plans, not from the name of the stack: a session whose every plan is reference chains is
-    served under another stack's name too."""
+    """What the route holds to chains is read from the plans of the drafter's call, not from the name of the stack: a
+    session whose every plan is reference chains is served under another stack's name too."""
     session = _routed()
     session.resolve()
     session.stack = "native"  # the name alone: the plans stay the chains they were resolved to
     session._route_held()  # no RouteRefused
 
 
-def test_the_route_refuses_a_part_whose_pass_would_run_a_kernel_row_in_front_of_the_first_call():
+def test_the_route_serves_a_part_whose_pass_runs_a_kernel_row():
     """The plan of a part of another size than the full chunk is resolved where the prompt is fed.  Where it has a row that
-    is not a reference chain, ``prefill`` is a ``RouteRefused`` in front of the first block call: nothing ran, the
-    state did not move, and the session kept nothing of the call."""
+    is not a reference chain -- here a stand-in for the public operation at a part of six tokens, while the full chunk
+    keeps its chain -- the part is fed on that row: the operation is called once a linear-attention layer, at the
+    part's shape; the drafter's call behind the part runs on its chains; the prompt stands as it was fed."""
     from model_samples import loop
 
     session = _routed(pass_rows=64)
@@ -1124,20 +1177,19 @@ def test_the_route_refuses_a_part_whose_pass_would_run_a_kernel_row_in_front_of_
 
     def a_kernel_row_at_six_tokens(tokens, model=None, overrides=None, stack=None, **more):
         if model is session.pass_model and tokens == 6:
-            with _the_operation_is(_recurrence()):
-                return resolve(tokens, model, {**(overrides or {}), BLOCK: KEY}, stack, **more)
+            return resolve(tokens, model, {**(overrides or {}), BLOCK: KEY}, stack, **more)
         return resolve(tokens, model, overrides, stack, **more)
 
     session._resolve = a_kernel_row_at_six_tokens
     prompt = torch.randint(0, 272, (70,), generator=torch.Generator().manual_seed(7))
-    calls = session._calls
-    with pytest.raises(loop.RouteRefused, match=re.escape(f"{BLOCK} of a prompt pass of 6 tokens per sequence is served by {KEY}")):
-        session.prefill([prompt])
-    record = session.prompt_record
-    assert session._calls == calls and session.state.position == 0 and not session.state.draft.k.any()
-    assert record.prompt is None and record.calls == [] and record.parts == [] and 6 not in session.pass_plans
-    assert session.read(session.prefill([prompt[:64]])), "a prompt of whole chunks is fed: its one plan is reference chains"
-    assert session.state.position == 64 and record.parts == [(0, 64)]
+    calls = []
+    with _the_operation_is(_recurrence(calls)):
+        assert session.read(session.prefill([prompt]))
+    plan, record = session.pass_plans[6], session.prompt_record
+    assert loop.off_reference(plan) == [BLOCK] and plan.rows[BLOCK].key == KEY and not loop.off_reference(session.pass_plans[64])
+    assert [tuple(call["q"].shape) for call in calls] == [(6, 1, 8)] * 2, "one call a linear-attention layer, at the part's shape"
+    assert session.state.position == 70 and record.parts == [(0, 64), (64, 6)]
+    assert list(session.write_plans) == [63, 5] and not any(loop.off_reference(call) for call in session.write_plans.values())
 
 
 def test_the_memory_sentence_of_a_session_with_a_drafter_on_the_route_counts_the_rows_a_pass_hands_over(monkeypatch):
@@ -1203,9 +1255,10 @@ def test_the_memory_sentence_of_a_session_with_a_drafter_on_the_route_counts_the
 
 
 def test_the_route_refuses_a_drafters_call_behind_a_pass_whose_plan_has_a_row_off_its_chain():
-    """The plan of the drafter's call behind a pass is one of the plans the prompt of such a session runs: a row of it whose
-    band against the reference is not ``same`` is a ``RouteRefused`` that names the block, the call by the tokens of
-    its pass, and the row -- where the plans are resolved for the call behind a full chunk, and in front of the first
+    """The plan of the drafter's call behind a pass is the one plan of such a session that the route holds to reference chains:
+    it writes the drafter's cache, and no band is declared for that cache.  A row of it whose band against the
+    reference is not ``same`` is a ``RouteRefused`` that names the block, the call by the tokens of its pass, and the
+    row, and says what lifts it -- where the plans are resolved for the call behind a full chunk, and in front of the first
     block call of ``prefill`` for a part of another size, where nothing ran and the session kept nothing of the
     call.  The table of the call has no such row: here one stands in it under the chain's own key."""
     from dataclasses import replace
@@ -1219,8 +1272,9 @@ def test_the_route_refuses_a_drafters_call_behind_a_pass_whose_plan_has_a_row_of
     with pytest.raises(loop.RouteRefused) as error:
         session.resolve()
     assert str(error.value) == (
-        "route prompt-pass feeds the prompt of a session with a drafter where every block of the prompt is a reference chain: draft.projection of the "
-        "drafter's call behind a prompt pass of 64 tokens per sequence is served by torch_ref.linear; such a session feeds its prompt on route decode-step"
+        "route prompt-pass writes the drafter's cache behind a prompt pass on reference chains, and no band is declared for that cache: draft.projection "
+        "of the drafter's call behind a prompt pass of 64 tokens per sequence is served by torch_ref.linear, which is none.  The route takes a kernel "
+        "row of that call once a band is declared for the cache it writes; until then such a session feeds its prompt on route decode-step"
     )
 
     # a row for calls of up to 8 rows: the session resolves and loads, and the part of 6 tokens is refused where it is fed
@@ -1246,9 +1300,9 @@ def test_a_session_whose_route_is_refused_holds_no_plan_of_the_drafters_call_beh
     """A lookup of the plan of the drafter's call behind a pass is no way around the route's refusal.  Where the plan of
     the call behind a full chunk has a row off its chain, ``resolve`` is a ``RouteRefused`` and the session holds no
     plan of the call: every later lookup -- of that size, twice, and of a part's -- is the same refusal by name,
-    and so is asking for the plans of the call the session resolved.  Where the route is refused for another plan
-    of the prompt -- here a row off its chain in the pass of a full chunk -- the plan of the call is reference
-    chains itself, and is not held or handed out either: a plan of the call is kept once the route holds."""
+    and so is asking for the plans of the call the session resolved.  A row off its chain in another plan of the
+    prompt -- here in the pass of a full chunk -- is no refusal of the route, which asks the plan of the call alone:
+    ``resolve`` returns, and the plan of the call is kept with the plan of the pass and handed out by every lookup."""
     from dataclasses import replace
 
     from model_samples import loop
@@ -1271,18 +1325,17 @@ def test_a_session_whose_route_is_refused_holds_no_plan_of_the_drafters_call_beh
     assert str(again.value) == said and session.write_plans == {}
     assert type(session.write_model).provider_table == table, "the family's table is as it was"
 
-    # the pass of a full chunk refused, the call's own plan on its chains: no plan of the call is kept in front of the route's checks
+    # a row off its chain in the pass of a full chunk, the call's own plan on its chains: the route holds, and both plans are kept
     session = _routed(pass_rows=64)
     of_pass = dict(session.pass_model.provider_table)
-    (norm,) = of_pass["add_norm_quantize"]
+    norm = of_pass["add_norm_quantize"][-1]  # the block's chain: its last row, below the kernel rows a class and a stack have for the block
+    assert norm.key == "torch_ref.add_norm_quantize" and norm.band == "same", "the row this case takes off its chain is the chain's"
     session.pass_model.provider_table = {**of_pass, "add_norm_quantize": [replace(norm, band="bf16_rounding_row", fallback="")]}
-    with pytest.raises(loop.RouteRefused, match="add_norm_quantize of a prompt pass of 64 tokens per sequence is served by ") as refused:
-        session.resolve()
-    assert session.write_plans == {}
-    for rows in (63, 63, 5):
-        with pytest.raises(loop.RouteRefused) as again:
-            session.write_plan(rows)
-        assert str(again.value) == str(refused.value) and session.write_plans == {}, f"a lookup at {rows} rows behind the refusal"
+    assert session.resolve() is not None and list(session.pass_plans) == [64] and list(session.write_plans) == [63]
+    assert loop.off_reference(session.pass_plans[64]) and not loop.off_reference(session.write_plans[63])
+    kept = session.write_plans[63]
+    for rows in (63, 63):
+        assert session.write_plan(rows) is kept and list(session.write_plans) == [63], f"a lookup at {rows} rows behind the route's check"
     assert type(session.pass_model).provider_table == of_pass, "the family's table is as it was"
 
 
@@ -1337,31 +1390,16 @@ def test_a_plan_of_the_drafters_call_behind_a_pass_is_kept_once_it_made_its_firs
 
 
 def test_a_session_whose_route_is_refused_holds_no_plan_of_a_prompt_pass():
-    """The same on the pass's side.  Where the plan of the pass of a full chunk has a row off its chain, ``resolve`` is a
-    ``RouteRefused`` and the session holds no plan of a pass: every later lookup -- of the full chunk's size, twice,
-    and of a part's -- is the same refusal by name, and so is a lookup of the plan of the drafter's call.  Where
-    the route is refused for the plan of that call, the plan of the pass is reference chains itself, and is not
-    held or handed out either: of a session with a drafter, a plan of a pass is kept once the route holds."""
+    """The same on the pass's side.  Where the route is refused -- the plan of the drafter's call behind a full chunk has
+    a row off its chain -- ``resolve`` is a ``RouteRefused`` and the session holds no plan of a pass, though the plan
+    of the pass is reference chains itself: every later lookup -- of the full chunk's size, twice, and of a part's
+    -- is the same refusal by name, and so is a lookup of the plan of the drafter's call.  Of a session with a
+    drafter, a plan of a pass is kept once the route holds.  A row off its chain in the plan of the pass itself is no
+    refusal of the route, which asks the plan of the call alone: ``resolve`` returns and keeps that plan, and every
+    lookup of the full chunk's size hands out a plan with that row."""
     from dataclasses import replace
 
     from model_samples import loop
-
-    session = _routed(pass_rows=64)
-    of_pass = dict(session.pass_model.provider_table)
-    (norm,) = of_pass["add_norm_quantize"]
-    session.pass_model.provider_table = {**of_pass, "add_norm_quantize": [replace(norm, band="bf16_rounding_row", fallback="")]}
-    with pytest.raises(loop.RouteRefused, match="add_norm_quantize of a prompt pass of 64 tokens per sequence is served by ") as refused:
-        session.resolve()
-    said = str(refused.value)
-    assert session.pass_plans == {} and session.write_plans == {}
-    for tokens in (64, 64, 6):
-        with pytest.raises(loop.RouteRefused) as again:
-            session.pass_plan(tokens)
-        assert str(again.value) == said and session.pass_plans == {}, f"a lookup at {tokens} tokens behind the refusal"
-    with pytest.raises(loop.RouteRefused) as again:
-        session.write_plan(63)
-    assert str(again.value) == said and session.pass_plans == {} and session.write_plans == {}
-    assert type(session.pass_model).provider_table == of_pass, "the family's table is as it was"
 
     # the call of the drafter refused, the pass's own plan on its chains: no plan of a pass is kept in front of the route's checks
     session = _routed(pass_rows=64)
@@ -1372,12 +1410,29 @@ def test_a_session_whose_route_is_refused_holds_no_plan_of_a_prompt_pass():
         loop.RouteRefused, match="draft.projection of the drafter's call behind a prompt pass of 64 tokens per sequence is served by "
     ) as refused:
         session.resolve()
-    assert session.pass_plans == {}
+    said = str(refused.value)
+    assert session.pass_plans == {} and session.write_plans == {}
     for tokens in (64, 64, 6):
         with pytest.raises(loop.RouteRefused) as again:
             session.pass_plan(tokens)
-        assert str(again.value) == str(refused.value) and session.pass_plans == {}, f"a lookup at {tokens} tokens behind the refusal"
+        assert str(again.value) == said and session.pass_plans == {}, f"a lookup at {tokens} tokens behind the refusal"
+    with pytest.raises(loop.RouteRefused) as again:
+        session.write_plan(63)
+    assert str(again.value) == said and session.pass_plans == {} and session.write_plans == {}
     assert type(session.write_model).provider_table == table, "the family's table is as it was"
+
+    # a row off its chain in the pass of a full chunk: the route asks nothing of it, and the plan is kept where the plans are resolved
+    session = _routed(pass_rows=64)
+    of_pass = dict(session.pass_model.provider_table)
+    norm = of_pass["add_norm_quantize"][-1]  # the block's chain: its last row, below the kernel rows a class and a stack have for the block
+    assert norm.key == "torch_ref.add_norm_quantize" and norm.band == "same", "the row this case takes off its chain is the chain's"
+    session.pass_model.provider_table = {**of_pass, "add_norm_quantize": [replace(norm, band="bf16_rounding_row", fallback="")]}
+    assert session.resolve() is not None and list(session.pass_plans) == [64] and list(session.write_plans) == [63]
+    kept = session.pass_plans[64]
+    assert loop.off_reference(kept) and not loop.off_reference(session.write_plans[63])
+    for _ in range(2):
+        assert session.pass_plan(64) is kept and list(session.pass_plans) == [64], "a lookup of the full chunk's size behind the route's check"
+    assert type(session.pass_model).provider_table == of_pass, "the family's table is as it was"
 
 
 @pytest.mark.parametrize("drafted", [True, False], ids=["a session with a drafter", "a session without one"])
@@ -1738,27 +1793,3 @@ def test_the_lines_of_the_comparison_are_reported_where_a_side_ran_a_kernel_row(
         and _failing(wrong) == ["drafter cache, prompt"]
         and "WRITTEN behind the prompt, at position 69 on route prompt-pass" in "\n".join(wrong.lines)
     )
-
-
-def test_the_checks_of_a_run_refuse_a_session_with_a_drafter_that_fed_its_prompt_in_passes(three_cases):
-    """The checks of a run with draft tokens (``tie_out.run_checks``, ``tie_out.speculative_checks``) feed the prompt again
-    through decode steps.  Handed a session with a drafter on route ``prompt-pass`` they would hold a prompt it did
-    not feed: each is a ``ValueError`` that names the route and the comparison that holds such a session, and the
-    session stands where it stood."""
-    from model_samples import tie_out
-
-    built = three_cases[ONE_PASS]
-    session = built.routed
-    session.prefill(built.calls[0])
-    position = session.state.position
-    for check, what in (
-        (lambda: tie_out.run_checks(session, prompt_tokens=built.asked), "run_checks"),
-        (lambda: tie_out.speculative_checks(session, built.plain), "speculative_checks"),
-    ):
-        with pytest.raises(
-            ValueError, match=f"{what} feeds the prompt of a session with draft tokens through decode steps, and this session fed its prompt in prompt passes"
-        ) as error:
-            check()
-        assert "tie_out.drafted_prompt_checks holds such a session against one on route decode-step" in str(error.value)
-        assert session.state.position == position == built.asked
-    session.reset(fresh=True)

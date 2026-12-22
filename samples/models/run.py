@@ -78,9 +78,10 @@ are: the same kernels, the same tokens, a host round trip per block.
 (``qwen_dense/README.md``, "The prompt pass").  Every block of a pass is a reference chain but where a row of the
 family's table serves it: the recurrence of a linear-attention layer, which cuDNN Frontend's operation serves on
 compute capability 10.0 in the provider stacks, the attention layer, which is one call of
-``cudnn.GatedAttentionBlockFwd`` on compute capability 10.0 in the stacks ``native`` and ``fe-entries``, and blocks of
-the MLP and of the head, which run on the decode step's kernel rows on compute capability 10.0 in the stacks
-``native`` and ``fe-entries``.  The table a run prints says which; the route states no speed, and on a provider stack
+``cudnn.GatedAttentionBlockFwd`` on compute capability 10.0 in the stacks ``native`` and ``fe-entries``, the two
+projections of a linear-attention layer and the add + RMSNorm + quantise, which have kernel rows on compute
+capability 10.0 in those two stacks, and blocks of the MLP and of the head, which run on the decode step's kernel
+rows there.  The table a run prints says which; the route states no speed, and on a provider stack
 the tokens of a run on it can differ from the default route's.  The checks
 of a run feed both of their sides by the run's route, so a run on this one makes one check more, the pass check
 (``tie_out.pass_checks``): its passes against decode steps of the reference stack, line by line and byte for byte,
@@ -88,7 +89,11 @@ on the whole prompt of the seeded run and on the first 64 prompt tokens of a che
 or ``all`` holds another count: the check costs a decode step of the reference stack per held token and sequence).
 A line of it that fails is the run's ``[00] FAIL``, on the reference stack too.  ``--perf`` on the route times the
 same requests: the time to first token is the route's, and the report names the route, the parts and what serves
-a pass.  Not with draft tokens.
+a pass.  With draft tokens (``--draft-tokens N`` beside the flag) the drafter is called once behind every pass, on
+reference chains, and makes one pass in front of every part but the first; such a run makes the pass check and
+one check more, the draft check (``tie_out.draft_pass_checks``): its draft tokens behind the passes against draft
+tokens behind decode steps of its own stack, gated where every block of both is a reference chain and reported
+where a block runs on a kernel.
 
     python samples/models/run.py --prompt-route prompt-pass
 
@@ -132,7 +137,8 @@ nothing, or refused by name -- none is ignored, because each selects what is lau
 select such a run; given together they must name one count.  ``--draft-tokens N`` stands for the object
 ``{"method": "mtp", "num_speculative_tokens": N, "use_local_argmax_reduction": true}``.
 
-One request, one sequence.  The prompt goes through decode steps, each but the first behind one pass of the drafter; then
+One request, one sequence.  The prompt goes through decode steps, each but the first behind one pass of the drafter
+(on route ``prompt-pass`` through prompt passes, the drafter called once behind each); then
 every step is the drafter's passes, one verify step of the drafted tokens behind the token kept last, and ONE host
 read, after which the loop of this program (``_speculate``) counts the drafted tokens the model would have chosen itself
 and keeps them.  Every token after the first is a greedy token of a verify step; the drafter decides how many tokens a
@@ -336,8 +342,9 @@ def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=No
     checks nothing else, included: the pass check (``tie_out.pass_checks``), its passes against decode steps of the
     reference stack on the whole prompt or on its first ``pass_tokens`` tokens.  Its outcome is part of ``passed``;
     it adds no block to the count: a kernel row of a pass is counted where the checks above judge it, in the passes
-    they feed again, and the pass check holds it once more on lines of its own (``blocks of a pass``, ``hand-over``,
-    and ``next token`` where the attention layer of a pass is one kernel call).
+    they feed again, and the pass check holds it once more on lines of its own (``blocks of a pass``, ``gate values``
+    on the row a pass takes by default, ``hand-over``, and ``next token`` where the attention layer of a pass is one
+    kernel call).
 
     Two lines say what comes next before the phases that print nothing for a while (the prompt and the decode loop; the
     checks).  They are printed outside every timed interval, and flushed, so a run through a pipe shows them too."""
@@ -789,7 +796,8 @@ def _speculate(session, text, rule, prompt, sampling, forced=None, sink=None, tr
     request, so the traced pass and the report are the mode's own, behind its timed requests.  ``later``, of that request:
     a list that takes the text of a checkpoint in the place of the sink -- the mode writes it once, behind its report.
 
-    The loop: ``prefill`` (decode steps, the drafter's passes over the prompt) and the read of the first new token; then per
+    The loop: ``prefill`` (decode steps, the drafter's passes over the prompt; on route ``prompt-pass`` prompt passes, the
+    drafter's call behind each) and the read of the first new token; then per
     step ``speculate`` -- the drafter's passes and one verify step, nothing read --, the ONE host read of the pair,
     ``sampling.accepted`` on the host, ``accept``.  The tokens of a step are the greedy tokens of its kept rows; those
     behind an end token or the limit are not emitted.  ``forced`` ``[new tokens so far - 1, scheduled count]`` -> the
@@ -807,12 +815,18 @@ def _speculate(session, text, rule, prompt, sampling, forced=None, sink=None, tr
     where = sink.announced() if language else "the report and the text follow, the text is not streamed"
     if not traced:  # the checked request of the performance mode: its report is the mode's, behind the timed requests
         where = "the checks follow, then the performance mode; the text is not streamed"
+    through = "through the decode step, each but the first behind one pass of the drafter"
+    if session.prefill_route == PROMPT_PASS:
+        from model_samples.loop import parts_text  # the helper layer is loaded: the session is one of its objects
+
+        fed_as = parts_text(session.prompt_parts(int(prompt.numel())))
+        through = f"in prompt passes ({fed_as}), the drafter called once behind every pass and for one pass in front of every part but the first"
     _say(
-        f"{DRAFT_TAG} decoding: {int(prompt.numel())} prompt tokens through the decode step, each but the first behind one pass of the drafter, then "
+        f"{DRAFT_TAG} decoding: {int(prompt.numel())} prompt tokens {through}, then "
         f"{new_tokens} in steps of {drafted} draft passes and one verify step{', and a traced pass' if traced else ''}; {where}",
         flush=True,
     )
-    tokens = session.read(session.prefill([prompt]))  # the first new token: the greedy token of the prompt's last decode step
+    tokens = session.read(session.prefill([prompt]))  # the first new token: the greedy token of the prompt's last row
     produced, stream, pieces, scheduled, done, text_seconds = [], text.decoder(prompt), "", [], False, 0.0
     while True:
         started = time.perf_counter()
@@ -861,14 +875,20 @@ def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, 
     """The checks of one prompt: the run against decode steps of the same tokens (``tie_out.speculative_checks``), the ids
     of both arms where a plain run made a stream, and the checks of every run (``tie_out.run_checks``).  Returns ``(held,
     provider blocks judged, the blocks of the drafter's plan a call of which was judged against its reference chain)``.
-    ``deferred``: the kernel check is the caller's, behind a traced request it makes later (the performance mode)."""
+    ``deferred``: the kernel check is the caller's, behind a traced request it makes later (the performance mode).
+    On route ``prompt-pass`` both of these checks feed the prompt by the route, in the parts the run fed it in: what holds
+    a pass and the drafter's call behind it against decode steps is the caller's, behind this (``_route_checks``)."""
+    routed = session.prefill_route == PROMPT_PASS
     steps = f"the first {DRAFT_TRACED_STEPS} steps" if real else "every step"
     own = f"the first {DRAFT_CHECKED_PROMPT_STEPS} prompt steps and the first {DRAFT_CHECKED_STEPS} steps" if real else "every step"
+    if routed:  # the prompt is fed again in its parts: no prompt token is a step of these checks
+        own = f"the first {DRAFT_CHECKED_STEPS} steps behind the prompt" if real else "every step behind the prompt"
+    same = "decode steps of the same tokens behind the same prompt passes" if routed else "decode steps of the same tokens"
     also = "; the kernels of the traced steps against the plan" if session.check_kernels and not deferred else ""
     # the drafter's blocks on a provider are judged too, under a line of their own: said where its plan has one
     drafters = " and of the drafter's passes" if any(row.band != "same" for row in session.draft_plan.rows.values()) else ""
     _say(
-        f"{DRAFT_TAG} checks on {steps}: the run against decode steps of the same tokens (tokens, kept state, position, prompt, recorded, bytes, "
+        f"{DRAFT_TAG} checks on {steps}: the run against {same} (tokens, kept state, position, prompt, recorded, bytes, "
         f"rejected rows, the drafter's cache and proposals); then on {own} against the {session.reference_precision}-accumulated reference "
         f"(replay with the drafter's proposals, every provider block of the model{drafters}, the tokens){also}",
         flush=True,
@@ -903,6 +923,29 @@ def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, 
     )
     _say(checks.text())
     return held and same and checks.ok, checks.judged, checks.drafter_judged
+
+
+def _route_checks(session, tie_out, prompt, new, stream, pass_tokens) -> bool:
+    """What the checks of a run with draft tokens on route ``prompt-pass`` cannot see -- they feed both of their sides by the
+    route --, held in the run's own verdict on every stack: the pass check (``tie_out.pass_checks``: the prompt's passes
+    against decode steps of the reference stack) and the draft check (``tie_out.draft_pass_checks``: the draft tokens
+    behind the passes against draft tokens behind decode steps of the run's own stack, ``new`` new tokens of each).
+    ``pass_tokens``: the prompt tokens both hold, the first ones (``None``: the whole prompt); ``stream``: the new tokens
+    of the plain run of a seeded run, which schedule the drafted tokens of the draft check.  Both leave the session
+    reset; returns whether every gated line of both held."""
+    fed = int(prompt.numel())
+    _, held = tie_out.pass_held(session, fed, pass_tokens)  # what the pass check holds, in the words of its own first line
+    _say(
+        f"{DRAFT_TAG} pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token ({held}); "
+        "then the draft check: the draft tokens behind the passes against draft tokens behind decode steps of this stack, a decode step and a "
+        "pass of the drafter per held prompt token",
+        flush=True,
+    )
+    passes = tie_out.pass_checks(session, [prompt], max_tokens=pass_tokens)
+    _say(passes.text())
+    drafts = tie_out.draft_pass_checks(session, [prompt], new, max_tokens=pass_tokens, stream=stream)
+    _say(drafts.text())
+    return passes.ok and drafts.ok
 
 
 #: how the first line of a run with draft tokens ends: on a stack the family checks, where the plan decides the drafter's rows
@@ -977,7 +1020,8 @@ def _drafter_line(session, judged=(), called=()) -> str:
 
 def _draft_run(args) -> int:
     """A run with draft tokens, from the imports to its last line: one request, the prompt through decode steps behind
-    the drafter's passes, then steps of draft passes and one verify step, held against a plain session of the same tokens."""
+    the drafter's passes -- or, on route ``prompt-pass``, in prompt passes with the drafter's call behind each --, then
+    steps of draft passes and one verify step, held against a plain session of the same tokens on the same route."""
     try:
         import cudnn  # noqa: F401  before torch: the first cuDNN library loaded wins
         import torch
@@ -1109,10 +1153,17 @@ def _draft_run(args) -> int:
     except ValueError as error:  # a template that refuses its messages or renders them to nothing; a request beyond the context
         _say(f"{DRAFT_TAG} ERROR {error}")
         return 1
+    routed = args.prompt_route == PROMPT_PASS  # the prompt in prompt passes, the drafter called once behind each; the default feeds decode steps
+    # what the pass check and the draft check of such a run hold (None: the whole prompt): the flag's count, else the seeded run's whole
+    # prompt and a checkpoint's first tokens
+    pass_tokens = PASS_CHECKED_TOKENS if real else None
+    if args.pass_check_tokens is not None:
+        pass_tokens = None if args.pass_check_tokens == "all" else args.pass_check_tokens
     # a step at position p needs p + drafted + 1 positions: the last step of a run can start at its last new token but one
     common = dict(
         sequences=1,
         stack=args.stack,
+        prefill=args.prompt_route,
         device=device,
         overrides=overrides,
         reference_precision=args.reference_precision,
@@ -1123,14 +1174,24 @@ def _draft_run(args) -> int:
     # the plain session loads: it is handed the checkpoint.  It makes the token stream of a seeded run and is what every run is compared with
     # ... on the model's rows alone: a --provider that names a block of the drafter selects a row of the drafter's plan, which the
     # session with the drafter resolves; a name neither table holds is that session's to refuse, with the blocks of both tables
-    of_model = {block: key for block, key in overrides.items() if block in model.provider_table}
-    plain = Session(model, text, checkpoint=checkpoint, record_steps=1 if real else None, **{**common, "overrides": of_model})
+    # ... and, on route prompt-pass, the rows of the blocks a pass alone has: the plain session feeds the same passes
+    of_pass = model.pass_model().provider_table if routed else {}
+    of_model = {block: key for block, key in overrides.items() if block in model.provider_table or block in of_pass}
+    try:
+        plain = Session(model, text, checkpoint=checkpoint, record_steps=1 if real else None, **{**common, "overrides": of_model})
+    except loop.RouteRefused as error:  # what route prompt-pass does not serve, in the session's sentence: before anything is planned or loaded
+        _say(f"{DRAFT_TAG} ERROR --prompt-route {args.prompt_route}: {error}")
+        return 1
     recorded = max(DRAFT_CHECKED_PROMPT_STEPS, DRAFT_TRACED_STEPS) if real else None
     # the sample's stack records the verify step and the prompt's decode step of the session with the drafter, and its drafter's passes where
     # the drafter's plans can be recorded; else those passes are launched from Python, and the line behind the load says why.  The performance
     # mode with draft tokens runs on the same session: its report states what its timed requests launched from Python, by a count
     capture = args.stack == SAMPLE_STACK and not args.no_capture
-    session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, record_steps=recorded, capture=capture, **common)
+    try:
+        session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, record_steps=recorded, capture=capture, **common)
+    except loop.RouteRefused as error:
+        _say(f"{DRAFT_TAG} ERROR --prompt-route {args.prompt_route}: {error}")
+        return 1
     if args.stack != "reference":  # said before a phase that prints nothing, outside its timed interval
         _say(
             f"{DRAFT_TAG} planning: on a GPU an entry of this stack builds its kernel for each kind of step now, before anything is loaded "
@@ -1142,8 +1203,13 @@ def _draft_run(args) -> int:
         # what a library row of the stack does at its first use beyond an entry's build, said before it is made (as a plain run says it)
         for note in dict.fromkeys(note for each in (plain, session) for note in each.resolve().announcements()):
             _say(f"{DRAFT_TAG} planning: {note}", flush=True)
-        tables = [plain.plan_table([session]), session.plan.table(), loop.PROMPT_ROWS, session.prefill_plan.table()]
-        tables += [loop.DRAFTER_ROWS.format(calls=drafter.calls_per_pass()), session.draft_plan.table()]
+        tables = [plain.plan_table([session]), session.plan.table(), loop.PART_ROWS if routed else loop.PROMPT_ROWS, session.prefill_plan.table()]
+        tables += [(loop.DRAFTER_PASS_ROWS if routed else loop.DRAFTER_ROWS).format(calls=drafter.calls_per_pass()), session.draft_plan.table()]
+        if routed:  # under the drafter's table its call behind a pass of a full chunk, then the pass itself: as the session prints its tables
+            tables += [session.write_table(), session.pass_table()]
+    except loop.RouteRefused as error:  # a block of the drafter's call behind a pass that is no reference chain: read from the plans, before the load
+        _say(f"{DRAFT_TAG} ERROR --prompt-route {args.prompt_route}: {error}")
+        return 1
     except MissingPackage as error:  # a package the stack calls is not installed: the run stops here, and no other stack takes its place
         _say(f"{DRAFT_TAG} ERROR the stack {args.stack} cannot run: {error}")
         return 1
@@ -1167,13 +1233,17 @@ def _draft_run(args) -> int:
     if args.perf_clock_lock is not None:  # a declaration of the performance mode: its report holds it against the clock it observes
         clock = f"clock lock declared: {args.perf_clock_lock} MHz, set outside this sample, which sets no clock"
     _say(f"{DRAFT_TAG} {clock} | reference precision {args.reference_precision}")
-    _say(f"{DRAFT_TAG} {serving_options.speculative_line([(request.shown, int(ids.numel())) for request, (ids, _, _) in zip(requests, sets)], drafted)}")
+    counts = [(request.shown, int(ids.numel())) for request, (ids, _, _) in zip(requests, sets)]
+    if routed:  # the parts of every prompt, and what the plan of a pass says serves its blocks
+        counts = [(shown, tokens, loop.parts_text(session.prompt_parts(tokens))) for shown, tokens in counts]
+    _say(f"{DRAFT_TAG} {serving_options.speculative_line(counts, drafted, loop.pass_blocks_text(session.pass_blocks()) if routed else '')}")
     protocol = observer = None
     if args.perf:  # before the load: what the mode will run, a rule and counts; the GPU and the host before the load -- nothing is set
         protocol = perf_draft.Protocol(args.perf_warmup, args.perf_steps, args.perf_requests)
         # what the session decided before its load: no step recorded (None), its verify step alone (False), its drafter's passes too (True)
         steps = None if not capture or session.recordable() else not session.draft_recordable()
-        _say(f"{DRAFT_TAG} {perf_draft.line(protocol, drafted, int(sets[0][0].numel()), steps)}")
+        tokens = int(sets[0][0].numel())
+        _say(f"{DRAFT_TAG} {perf_draft.line(protocol, drafted, tokens, steps, session.prompt_parts(tokens))}")  # on route prompt-pass: the parts
         observer = perf_draft.Observer(device, args.perf_clock_lock)
         observer.read("before the load")
     _say()
@@ -1217,6 +1287,8 @@ def _draft_run(args) -> int:
         owed = [] if args.perf else None  # the text of the mode's checked request: written behind the mode's report
         produced, kept, scheduled = _speculate(session, text, rule, prompt, sampling, forced, sink, traced=not args.perf, later=owed)
         ok, blocks_judged, of_drafter = _check(session, plain, tie_out, produced, scheduled, stream, int(prompt.numel()), real, deferred=args.perf)
+        if routed:  # what the checks above cannot see: they feed both of their sides by the route.  On every stack, and counted into the verdict
+            ok = _route_checks(session, tie_out, prompt, len(produced), stream, pass_tokens) and ok
         if args.perf:  # the mode behind its checked request: the warm-up and the timed requests, the traced request, the kernel check, the report
             outcome = perf_draft.run(
                 session,
@@ -1271,7 +1343,8 @@ def _draft_run(args) -> int:
             f"(PyTorch's reservation behind a recording less in front of it; the plan counted {session._recorded_bytes() / mib:,.0f} MiB)"
         )
     allowance = getattr(model, "first_launch_reserve", {}).get(f"cc{facts.cc[0]}.x", 0)
-    for kind, plan in (("the plain decode step", plain.plan), ("the verify step", session.plan), ("the prompt's decode step", session.prefill_plan)):
+    of_prompt = "the decode step of a part of one token" if routed else "the prompt's decode step"
+    for kind, plan in (("the plain decode step", plain.plan), ("the verify step", session.plan), (of_prompt, session.prefill_plan)):
         for name, block in plan.items():
             launches = block.first_launch()  # measured by the block: rows -> device bytes outside PyTorch's pool
             if launches:
