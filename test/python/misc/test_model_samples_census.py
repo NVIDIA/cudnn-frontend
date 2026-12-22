@@ -3678,6 +3678,39 @@ def test_the_silu_of_the_conv_is_its_fp32_chain_operation_by_operation_where_no_
 
 
 @pytest.mark.cpu_only_test
+def test_the_silu_of_the_conv_takes_the_fp32_value_nearest_to_its_exponential_where_the_neighbouring_value_moves_it():
+    """The exponential of the rule, held where it decides: at sums of the kind the operation-by-operation test leaves
+    out.  A channel's operands are three bf16 values whose sum is a chosen fp32 value between 2.25 and 9.25 (made up,
+    seeded).  ``e`` of the rule is the fp32 value nearest to ``exp(-x)``.  The exponential lies between that value and
+    one fp32 neighbour of it, and an exponential evaluated in fp32 may return the neighbour: an fp32 library function
+    does not promise the nearest value.  Kept are the sums at which the neighbour gives the chain another fp32 value.
+    At every one of them the reference returns the chain of the nearest value, bit for bit with its last rounding left
+    to the caller (``gdn_conv(rounded=False)``), in both accumulation precisions: a reference that takes its
+    exponential in fp32 fails here wherever its library returns the neighbour at a kept sum."""
+    from model_samples.providers import torch_ref
+    from model_samples.state import RecurrentSlots
+
+    bf16, taps, channels = torch.bfloat16, 3, 1 << 20
+    sums = (2.25 + 7.0 * torch.rand(channels, dtype=torch.float64, generator=torch.Generator().manual_seed(31))).float()
+    exact = torch.exp(-sums.double())
+    nearest = exact.float()  # the rule's e: the fp64 exponential rounded to fp32 once
+    beyond = torch.where(exact > nearest.double(), torch.ones_like(nearest), torch.zeros_like(nearest))  # the side of the exact value: e is below 1
+    neighbour = torch.nextafter(nearest, beyond)
+    assert bool(((neighbour.double() - exact) * (nearest.double() - exact) <= 0).all()), "the fp64 exponential lies between the two fp32 values"
+    want = _conv_silu_by_fp32_steps(sums, e=nearest)[0]
+    kept = _conv_silu_by_fp32_steps(sums, e=neighbour)[0].view(torch.int32) != want.view(torch.int32)
+    assert int(kept.sum()) > channels // 256, "at many of the sums the last fp32 bit of the exponential decides the fp32 value of the chain"
+    layer, history, row = _fp32_sums_of_three_bf16_rows(sums)
+    start, one_slot = torch.zeros(2, taps, channels, dtype=bf16), torch.ones(1, dtype=torch.int32)
+    start[1] = history
+    for acc in (torch.float64, torch.float32):
+        front = torch_ref.gdn_conv(row, one_slot, layer, RecurrentSlots(torch.zeros(2, 1, 1, 1), start.clone()), acc, rounded=False)
+        assert front.dtype == acc and torch.equal(
+            front[0].float().view(torch.int32)[kept], want.view(torch.int32)[kept]
+        ), "the chain of the fp32 value nearest to exp(-x), bit for bit, at every sum where the neighbour gives another value"
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("precision", ["fp64", "ieee-fp32"])
 def test_the_silu_of_the_conv_takes_the_even_neighbour_where_the_sum_of_the_conv_is_a_bf16_midpoint(precision):
     """The tie the reference models at the SiLU of the conv, constructed.  A channel's four rounded products sum to

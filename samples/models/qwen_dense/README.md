@@ -2986,8 +2986,9 @@ quantise serve beside the recurrence, `by provider: cuDNN FE + PyTorch 1 | cuDNN
 PyTorch 2` with the recurrence's row alone; on `native` each line has `FlashInfer 3` behind the recurrence's row, for
 the out-projection, the MLP's down multiply and the head, and two chains fewer, and ends in `unverified in CI: 3`. The pass
 check prints the lines of "A pass with a kernel row" below: the seven lines of a held pass, then `blocks of a pass`,
-`hand-over` and, with the block, `next token`. A line of them that fails is the run's `FAIL` too: a pass of such a
-run that hands over no recurrent state ends it in `[00] FAIL` on the line `recurrent state`, as on reference chains.
+on the row a pass takes by default `gate values`, `hand-over` and, with the block, `next token`. A line of them that
+fails is the run's `FAIL` too: a pass of such a run that hands over no recurrent state ends it in `[00] FAIL` on the
+line `recurrent state`, as on reference chains.
 
 `tie_out.prompt_checks(session, decode, prompts)` is the comparison itself: it holds a session of the route against
 a session that feeds decode steps, on one load, one line per item of the table above:
@@ -3429,9 +3430,10 @@ than 99 % of the cell's output bytes equal and more than 99.9 % of the cell's st
 The state band has a share and a cap because a state "within 1e-4 everywhere" does not hold against an fp64-accumulated
 reference: the fused step rounds its gates and conv taps to bf16 as the reference chain does, and where its fp32 sum falls on the
 other side of a rounding midpoint one head's state moves by up to a few 1e-3 while the rest agrees to fp32 rounding. The band
-tolerates such a move of one head at one step. Measured over runs of this sample with two to eight layers, the worst cell of
-a run had about 0.1 % of its output bytes different and about 0.01 % of its state outside 1e-4, a tenth of what the band
-allows. The band still catches a value head of one sequence that is wrong at every step, from two of its 128 output bytes or
+tolerates such a move of one head at one step. Measured on runs of this sample with four layers and with one and four
+sequences, the worst cell of a run had up to about 0.5 % of its output bytes different, half of what the band allows,
+and under 0.01 % of its state outside 1e-4, less than a tenth of it.
+The band still catches a value head of one sequence that is wrong at every step, from two of its 128 output bytes or
 0.1 % of its state's elements on; a NaN anywhere; any error of the wiring or of an operand's layout; a write to the null
 slot; and any element beyond the cap. One wrong output byte of one head at every step stays inside it. The step's line also
 prints the state's rms ratio (the rms of the difference over the rms of the reference state, at the worst call) as a second
@@ -3453,10 +3455,12 @@ it, `d = 1 + e`, the reciprocal of `d`, its product with `x`, and one rounding o
 multiplication by the reciprocal is the rule, not the division: the two differ in the last bit of the fp32 value, and
 in the bf16 value where that bit decides. This is arithmetic near the kernel's, not the kernel's instructions: on the
 data it was compared on it still returns another bf16 value than the kernel at about one element in 100,000, where a
-rounding of the exact value does at three to four times as many; those are left to the band. Every operation of
-it is the same on every device -- the exponential is evaluated in fp64 and rounded to fp32, the other three are IEEE
-operations -- so a reference on a CPU and one on a GPU return the same values, and nothing of it is compiled at its
-first use. From a sum of about 16.64 on, `1 + e` is 1 in fp32 and the value is the sum itself: a sum of four bf16
+rounding of the exact value does at three to four times as many; those are left to the band. It is one operation sequence
+on every device -- the exponential is evaluated in fp64 by the device's own library and rounded to fp32, the other three
+are IEEE operations -- and nothing of it is compiled at its first use. That does not guarantee equal values on every
+device: the library's own last bit can decide the rounding of the exponential. Equal values are what was observed on the
+data it was compared on: a GPU of compute capability 10.0, an aarch64 CPU and an x86 CPU returned the same fp32 value at
+every element. From a sum of about 16.64 on, `1 + e` is 1 in fp32 and the value is the sum itself: a sum of four bf16
 values is often exactly the midpoint of two bf16 values, and it then takes the even neighbour, at every step. A bf16
 step at such an element is 0.125 or 0.25, and an element of a key or a value that differs by it moves whole rows of the
 state through the delta rule, by far more than the 1e-4 the band counts its share at. The twin of a prompt pass on its
