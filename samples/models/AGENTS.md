@@ -1194,6 +1194,12 @@ The two projections of a linear-attention layer of a pass run on a graph the sam
   by the block and the site, on a scale nobody stated. Detectors: the first call of a plan's blocks under
   `torch.cuda.set_sync_debug_mode("error")`, and the kernel check of the FIRST pass of a plan. A pass traced behind
   another pass of its size finds every cache filled and shows nothing.
+- An element need not be the scale itself. The fused gate / up entry reads the fp32 product of two static scales and
+  the fp32 reciprocal of a third, the scale of the codes it writes, which the family states for that block as a third
+  number. Its adapter forms both values where it is handed the scales (`make_scale_elements`, its own) and again in a
+  call, as Python numbers with no tensor, and looks the element up under the value. Detector: a host test that holds
+  what the entry is handed to the objects made before the call, unwritten since, and records every tensor operation
+  of the call. A list of refused constructors does not see `Tensor.fill_` or `Tensor.new_tensor`.
 
 ## What recording the verify step taught
 

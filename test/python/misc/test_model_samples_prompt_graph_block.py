@@ -597,7 +597,8 @@ def test_the_graph_serves_the_default_merge_rule_and_the_chain_a_rule_that_keeps
                 default.stored_layouts()
         assert {IN, OUT} <= set(loop.pass_fallbacks(ruled.pass_blocks())) and not {IN, OUT} & set(loop.pass_fallbacks(default.pass_blocks()))
         # behind the load a part is asked as its plan asks: one row past the entry's last the in-projection's row is the chain, and no block is moved
-        ruled.weights = types.SimpleNamespace(stored=ruled.stored_weights(), uncopied=ruled.uncopied_weights())  # what its load keeps
+        kept = dict(stored=ruled.stored_weights(), uncopied=ruled.uncopied_weights())  # what its load keeps
+        ruled.weights = types.SimpleNamespace(**kept, layers=())  # ... of no layer: the gate / up entry of the part's plan is handed the scales of no call
         part = configs.GRAPH_IN_FIRST
         assert ruled._unkept_rows(part, {}) == () and keys(ruled.pass_plan(part)) == (CHAIN_KEY, LIBRARY_KEY if stack == "native" else CHAIN_KEY), stack
 
@@ -1249,10 +1250,9 @@ def test_the_first_pass_of_a_plan_launches_nothing_but_the_engines_kernel_in_a_c
         other = {IN: "full_attention.qkv", OUT: "full_attention.out"}  # without a site: the calls of a block at every call site
         assert all(sorted(model.static_scales(weights, b)) == sorted(stated[b] + model.static_scales(weights, b, other[b])) for b in stated)
         assert all(len(model.static_scales(weights, b)) == len(weights.layers) for b in stated) and model.static_scales(weights, IN, "no such site") == ()
-        with pytest.raises(
-            ValueError, match=r"no static scales are stated for the calls of mlp\.gate_up; they are for projection\.fp8\.in, projection\.fp8\.out$"
-        ):
-            model.static_scales(weights, "mlp.gate_up")
+        unstated = r"no static scales are stated for the calls of mlp\.down; they are for projection\.fp8\.in, projection\.fp8\.out, mlp\.gate_up$"
+        with pytest.raises(ValueError, match=unstated):
+            model.static_scales(weights, "mlp.down")
 
 
 # ---------------------------------------------------------------------- the lines of the rows as the table renders them
