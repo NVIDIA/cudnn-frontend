@@ -35,8 +35,10 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
   printed under the drafter's table and first launched with the load; the call served by that plan at the two row
   counts of a pass of the drafter, read from the call log; a plan of the call, and of a pass, kept once the route
   holds -- a part's once it has also made its first use --, so a lookup behind a refusal, or behind the decline of
-  a part's first use, raises it again; the rows a pass hands over to that call in the memory sentence, as
-  arithmetic and against the tensor that is handed over;
+  a part's first use, raises it again; the plan of a pass of a full chunk built once where a lookup of it comes in
+  front of the session's plans, its first use left to the table or the load, where a decline of it is raised;
+  the rows a pass hands over to that call in the memory sentence, as arithmetic and against the tensor that is
+  handed over;
 * what the comparison refuses, where its lines are reported and not gated, and the two checks of a run that feed a
   prompt through decode steps and say so by name.
 
@@ -1014,6 +1016,16 @@ def _routed(model=None, **more):
     return Session(model, TextIO.synthetic(model.geometry.vocab), drafter=QwenDenseDrafter.seeded(model), **{**common, **more})
 
 
+def _on_the_route(drafted):
+    """A session on the route whose full chunk is 64 tokens, not yet planned: with a drafter, or without one."""
+    from model_samples import Session, TextIO
+
+    if drafted:
+        return _routed(pass_rows=64)
+    model = _model()
+    return Session(model, TextIO.synthetic(model.geometry.vocab), sequences=1, stack="reference", device="cpu", capacity=100, prefill=ROUTE, pass_rows=64)
+
+
 def test_the_route_refuses_a_session_with_a_drafter_whose_prompt_would_run_a_kernel_row(monkeypatch):
     """The route feeds the prompt of a session with a drafter where every plan the prompt runs is reference chains alone,
     read from the plans and not from the name of the stack: a row whose band against the reference is not ``same``
@@ -1376,15 +1388,7 @@ def test_a_plan_of_a_prompt_pass_is_kept_once_it_made_its_first_use(drafted):
     alone; the next lookup of that size resolves the plan again and raises again, so no plan is handed out that has
     not made its first use.  With nothing declining, the size is planned once, makes its first use and is the plan
     of every later lookup, and a prompt of a full chunk and that part is fed."""
-    from model_samples import Session, TextIO
-
-    if drafted:
-        session = _routed(pass_rows=64)
-    else:
-        model = _model()
-        session = Session(
-            model, TextIO.synthetic(model.geometry.vocab), sequences=1, stack="reference", device="cpu", capacity=100, prefill=ROUTE, pass_rows=64
-        )
+    session = _on_the_route(drafted)
     resolve, asked, seen = session._resolve, [], []
 
     def a_part_declines(tokens, model=None, overrides=None, *rest, **more):
@@ -1407,6 +1411,78 @@ def test_a_plan_of_a_prompt_pass_is_kept_once_it_made_its_first_use(drafted):
     assert part.first_used and again is part and list(session.pass_plans) == [64, 6] and session.pass_plans[64] is full
     session.prefill([torch.randint(0, 272, (70,), generator=torch.Generator().manual_seed(7))])
     assert session.prompt_record.parts == [(0, 64), (64, 6)] and session.state.position == 70 and list(session.pass_plans) == [64, 6]
+
+
+def _a_block_of_the_pass_is_watched(session, declines=False):
+    """Every plan of a pass that ``session`` -- not yet planned -- resolves serves one block with a stand-in: one that records
+    every first use and every compile it is asked for or, with ``declines``, one whose first use declines.  Handed
+    back: ``built``, the plans of a pass the session resolved, in order; ``kept``, the plan of a full chunk the
+    session held each time ``resolve`` returned; ``seen``, what the stand-in was asked for."""
+    resolve, plans = session._resolve, session.resolve
+    watch = SimpleNamespace(built=[], kept=[], seen=[])
+    stand_in = _a_block_declines_its_first_use if declines else _a_block_compiles
+
+    def a_plan(tokens, model=None, overrides=None, *rest, **more):
+        if model is not session.pass_model:
+            return resolve(tokens, model, overrides, *rest, **more)
+        with stand_in(watch.seen, key="torch_ref.add_norm_quantize"):
+            watch.built.append(resolve(tokens, model, overrides, *rest, **more))
+        return watch.built[-1]
+
+    def the_plans():
+        plan = plans()
+        watch.kept.append(session.pass_plans[session.pass_chunk])
+        return plan
+
+    session._resolve, session.resolve = a_plan, the_plans
+    return watch
+
+
+@pytest.mark.parametrize("drafted", [True, False], ids=["a session with a drafter", "a session without one"])
+def test_a_lookup_of_the_full_chunks_plan_on_a_session_not_yet_planned_hands_back_the_plan_the_session_kept(drafted):
+    """The plan of a pass of a full chunk is built once, also where a lookup of it is the first thing a session is asked.
+    The lookup finds no plan, has the session's plans resolved, and hands back the plan ``resolve`` kept: it builds no
+    second plan of that size and makes no first use.  The first use is made once, by the table and, in a session
+    loaded without one, by the load: the table makes it behind the memory sentence, where a run that does not fit
+    has built nothing.  Here a block of the pass is a stand-in that records every first use and every compile it
+    is asked for."""
+    for with_a_table in (True, False):
+        session = _on_the_route(drafted)
+        watch = _a_block_of_the_pass_is_watched(session)
+        full = session.pass_plan(64)
+        again = session.pass_plan(64)
+        assert len(watch.built) == 1 and full is watch.built[0] and full is watch.kept[0], "built once: the lookup hands back the plan resolve kept"
+        assert again is full and watch.seen == [] and not full.first_used and list(session.pass_plans) == [64], "no lookup makes a first use"
+        if with_a_table:
+            session.plan_table()
+            assert watch.seen == [("first use", 1, 64)] and full.first_used, "the first use: the table's"
+        session.load()
+        assert watch.seen == [("first use", 1, 64), ("compile", 1, 64)] and full.first_used, "one first use: the load's where no table made it"
+        behind = session.pass_plan(64)
+        assert behind is full and len(watch.built) == 1 and all(plan is full for plan in watch.kept)
+
+
+@pytest.mark.parametrize("drafted", [True, False], ids=["a session with a drafter", "a session without one"])
+def test_a_declined_first_use_of_the_full_chunks_plan_is_raised_by_the_table_or_the_load_and_by_no_lookup(drafted):
+    """A block of the pass of a full chunk declines its first use -- a stand-in for an entry that declines what its adapter
+    built.  A lookup of that plan on a session not yet planned makes no first use, so it does not raise: it and the
+    next lookup hand back the one plan the session keeps.  The decline is raised where the first use is made, by the
+    table or by the load, at every call of either, and each asks one first use of the one plan.  A lookup that built
+    a second plan and made its first use would raise the decline once and hand back, at the next lookup of the same
+    size, the plan ``resolve`` kept, which made no first use."""
+    for first_use_by in ("plan_table", "load"):
+        session = _on_the_route(drafted)
+        watch = _a_block_of_the_pass_is_watched(session, declines=True)
+        full = session.pass_plan(64)
+        again = session.pass_plan(64)
+        assert again is full and full is watch.kept[0] and len(watch.built) == 1, "two lookups, one plan: the one resolve kept"
+        assert watch.seen == [] and not full.first_used, "no lookup asked for a first use"
+        for calls in (1, 2):
+            with pytest.raises(ValueError, match="the stand-in entry declines its first use at 1 x 64 rows"):
+                getattr(session, first_use_by)()
+            behind = session.pass_plan(64)  # no first use is asked here: the count below is the table's or the load's alone
+            assert watch.seen == [(1, 64)] * calls and len(watch.built) == 1 and not full.first_used, f"{first_use_by}: asked at every call, of the one plan"
+            assert behind is full, "a lookup behind the decline hands back the one plan"
 
 
 def test_the_route_serves_a_session_whose_drafters_cache_is_a_pool_of_pages():

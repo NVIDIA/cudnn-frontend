@@ -1080,6 +1080,12 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   `test_a_plan_of_the_drafters_call_behind_a_pass_is_kept_once_it_made_its_first_use`,
   `test_a_session_whose_route_is_refused_holds_no_plan_of_a_prompt_pass` and
   `test_a_plan_of_a_prompt_pass_is_kept_once_it_made_its_first_use`.
+- In a lookup that has the plans resolved on a miss, read the record again behind `Session.resolve`. A lookup of
+  the full chunk's plan of a pass on a session not yet planned built a second plan of that size and made its first
+  use there, in front of the memory sentence; where that first use raised, the next lookup handed back the plan
+  `resolve` had kept, which had made none. Detector, in the same module:
+  `test_a_lookup_of_the_full_chunks_plan_on_a_session_not_yet_planned_hands_back_the_plan_the_session_kept` and
+  `test_a_declined_first_use_of_the_full_chunks_plan_is_raised_by_the_table_or_the_load_and_by_no_lookup`.
 
 ## What the operation's row of a prompt pass taught
 
