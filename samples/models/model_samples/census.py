@@ -234,6 +234,10 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     # the forward kernels of cuDNN Frontend's causal conv over the tokens of a call (the public operation's route): which of
     # the two a call launches is the operation's choice for the GPU class and the channel count
     ("causal_conv1d", re.compile(r"causal_conv1d_bulk_(?:vec8_)?fwd_kernel")),
+    # the kernels of cuDNN Frontend's batch-invariant multiply on quantised operands with scalar or block scales (the engine
+    # that serves a matmul graph under the numerical note BATCH_INVARIANT).  A name carries the tile of its multiply, never
+    # the rows or the weight of a call: which of them a call launches is the engine's plan for the call's shape
+    ("batch_invariant_gemm", re.compile(r"^cudnn_kernel_cutlass_kernel_cudnngemmbatch_invariant_quantizedkernelScaledBlockGemm_")),
     ("gate_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_quant_")),
     ("gate_row_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_row_quant_")),
     ("add_norm_quant", re.compile(r"^cudnn_kernel_cutlass_frost_add_rms_norm_quant_")),
@@ -290,9 +294,10 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
 #: which is another kernel of PyTorch); where it has none, the kernel counts as its family's
 FAMILY_OF = {"embedding_gather": "pytorch", "cublaslt_fp8_gemm": "cublas"}
 FAMILY_IDS = ("cublas", "pytorch")
-#: the ids a call of an operation with an engine of its own may launch beside PyTorch's: the family of that engine's
-#: kernels and the kernels of cuDNN Frontend that no entry names (what the engine launches around them)
-ENGINE_IDS = ("gdn_forward", "cudnn_fe")
+#: what a call of an operation with an engine of its own may launch beside the kernels of ITS engine's family (the ids of
+#: its ``engine`` entries) and the families its row declares: the kernels of cuDNN Frontend that no entry names -- what
+#: an engine launches around its own.  The family of another operation's engine is no member: a call that launches it fails
+ENGINE_AROUND = "cudnn_fe"
 COPY = "copy"
 #: a copy is a record of the profiler's copy or fill categories -- or, for the copy node of a replayed launch graph that was
 #: captured before the process's first profiler pass, a kernel record of this name
@@ -485,8 +490,8 @@ class TracedPass:
     def launched(self, index: int) -> Counter:
         """Of call ``index``: the names of the cuDNN Frontend kernels it launched, with their counts -- the engine's own and
         what the engine launches around them: what the lines of :meth:`details` print."""
-        own = {kernel.id for kernel in self.sites[index].kernels if kernel.relation == "engine"}
-        return Counter(record.name for record in self.calls[index] if record.kind != COPY and (canonical(record) in ENGINE_IDS or canonical(record) in own))
+        engine = {kernel.id for kernel in self.sites[index].kernels if kernel.relation == "engine"}
+        return Counter(record.name for record in self.calls[index] if record.kind != COPY and engine and canonical(record) in (*engine, ENGINE_AROUND))
 
     def engine_launches(self, index: int) -> int:
         """Of call ``index``: its launches of the kernels of its block's ``engine`` entries, all of them together -- not
@@ -519,7 +524,7 @@ class TracedPass:
                 found[kernel_id] += 1
                 if not kernel_id:
                     wrong.append(f"{site.name}: launched a kernel that no pattern names: {_short(record.name)}")
-                elif kernel_id in exact or kernel_id in engine or (engine and kernel_id in ENGINE_IDS):
+                elif kernel_id in exact or kernel_id in engine or (engine and kernel_id == ENGINE_AROUND):
                     continue
                 elif kernel_id in families or FAMILY_OF.get(kernel_id) in families:
                     continue
@@ -1432,10 +1437,12 @@ def table(plan) -> str:
         elif kernels:
             chains += _total(calls)
             checked = "by family" + (f"; fallback: {row.fallback}" if row.fallback else "")
-        # a part of a block several rows serve is one call site: its form is printed whole.  A row that serves every call
-        # of its block in a form per call site prints the fields they share, and the sites under the table
-        forms = f" + one of {len(row.served)} forms, by call site" if row.sites and not site else ""
-        form = row.site_form(site) if site else row.form
+        # a part of a block several rows serve is one call site: its form is printed whole, and so is the form of a row
+        # with a single call site.  A row that serves every call of its block in a form per call site prints the fields
+        # they share, and the sites under the table
+        at = site or (row.served[0] if len(row.served) == 1 else "")
+        forms = f" + one of {len(row.served)} forms, by call site" if row.sites and not at else ""
+        form = row.site_form(at) if at else row.form
         cells = (label, calls, block.provider, block.entry + form_text(form) + forms, ", ".join(kernel.id for kernel in kernels) or "--", launches, checked)
         lines.append(cells)
     widths = [max(len(line[i]) for line in lines) for i in range(len(head))]
@@ -1445,7 +1452,7 @@ def table(plan) -> str:
     text = [f"kernels, planned (decided before the load from {plan.source}; {run})"]
     text += ["  " + "  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip() for line in lines]
     for _, name, site, row, _ in parts:  # a row whose entry is called in several forms: the form of every call site it serves
-        text += [f"  {name} at {at}:{form_text(fields)}" for at, fields in row.sites if fields is not None and not site]
+        text += [f"  {name} at {at}:{form_text(fields)}" for at, fields in row.sites if fields is not None and not site and len(row.served) > 1]
     text.append(
         f"  per step: {exact} launch{'es' if exact != 1 else ''} on {rows} exact row{'s' if rows != 1 else ''}, checked one by one in the wiring order; "
         f"the launches of {chains} fallback call{'s' if chains != 1 else ''} and of the host path are attributed by family"

@@ -115,8 +115,8 @@ def _on_provider_rows(session):
 
 def _routed(sequences, capacity, stack="reference", kernels=False, **more):
     """A session of the tiny model on route ``prompt-pass`` on the CPU, loaded: of the reference stack, or of ``stack``.
-    ``kernels``: its decode step is on provider rows (``_on_provider_rows``); its passes are the reference chains
-    they are on every stack."""
+    ``kernels``: its decode step is on provider rows (``_on_provider_rows``); its passes stay on reference chains
+    alone: on the CPU no kernel row of a pass serves."""
     from model_samples import Session, TextIO
 
     model = _tiny_model()
@@ -205,8 +205,8 @@ def _starting(lines, start):
 def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatch, capsys):
     """``--prompt-route``: the routes are the helper layer's, the default is ``decode-step`` -- a run that does not name the
     flag is the run it always was -- and the ``--help`` text says what the other route is, what serves a pass, what a
-    run on it holds and what it is not for.  A route that is not one of the two, and the route with draft tokens, are
-    usage errors that name what was asked."""
+    run on it holds and what it is not for.  A route that is not one of the two is a usage error that names what was
+    asked.  The route with draft tokens is taken: what it does not serve of such a run is the session's to refuse."""
     import run_options
     from model_samples import loop
 
@@ -223,9 +223,9 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
         return capsys.readouterr().err.splitlines()[-1].split(": error: ", 1)[1]
 
     assert "argument --prompt-route: invalid choice: 'chunks'" in usage(["--prompt-route", "chunks"])
-    refused = "--prompt-route prompt-pass: not with draft tokens; the prompt of such a run goes through the decode step, each step but the first behind "
-    assert usage([*ROUTED, "--draft-tokens", "2"]) == refused + "one pass of the drafter"
-    assert usage([*ROUTED, "--speculative-config", '{"method": "mtp", "num_speculative_tokens": 2}']).startswith(refused)
+    drafted = sample._arguments([*ROUTED, "--draft-tokens", "2"])
+    assert drafted.drafting and drafted.prompt_route == ROUTE, "the route with draft tokens: taken"
+    assert sample._arguments([*ROUTED, "--speculative-config", '{"method": "mtp", "num_speculative_tokens": 2}']).prompt_route == ROUTE
     assert sample._arguments(["--prompt-route", "decode-step", "--draft-tokens", "2"]).drafting, "the default route, named: the run with draft tokens"
     # how many prompt tokens the pass check of a run holds: unset (the program's rule), a count from 2, or all of them -- with the route alone
     assert sample._arguments(ROUTED).pass_check_tokens is None and sample._arguments([]).pass_check_tokens is None
@@ -247,10 +247,13 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
         "the attention layer one kernel call in the stacks native and fe-entries): the route states no speed",
         "its tokens can differ from the default route's on a provider stack",
         "the run holds its passes against decode steps of the reference stack in its last line (--pass-check-tokens)",
-        'see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
+        'see "The prompt pass" in samples/models/qwen_dense/README.md.',
+        "With draft tokens the drafter is called once behind every pass, on reference chains, and the run also holds its draft tokens against those "
+        "behind decode steps of its own stack: gated on reference chains, reported where a block runs on a kernel",
         "--pass-check-tokens N|all",
         "the prompt tokens the pass check holds, the first N (from 2) or all of them (default: the whole prompt of the seeded run, the first 64 prompt "
-        "tokens with --model); the check costs a decode step of the reference stack per held token and sequence",
+        "tokens with --model); the check costs a decode step of the reference stack per held token and sequence; with draft tokens the draft check "
+        "holds the same tokens, at a decode step of the run's own stack and a pass of the drafter per held token",
         "unless --prompt-route prompt-pass feeds it in prompt passes",
         "A run on that route keeps a bf16 copy of every weight a pass multiplies on beside what its stack holds",
         "about 51 GiB of bf16 copies more on the stack native",
@@ -780,7 +783,8 @@ def test_what_a_run_says_of_a_prefill_kernel_follows_the_plan_of_the_pass(monkey
     """The first-token line before the load, by route, and where its words about a prefill kernel come from.  On route
     ``decode-step`` it counts decode steps and says that this route has no prefill kernel.  On route ``prompt-pass`` it
     names the parts of every prompt and what serves the blocks of a pass, read from the plan of the pass
-    (``Session.pass_blocks``): every block a reference chain today.  A row of a pass that leaves its chain changes
+    (``Session.pass_blocks``): in this test's session, of the reference stack, every block a reference chain.  A row
+    of a pass that leaves its chain changes
     the sentence without a change of it -- and not what the sentence is for: one kernel row beside chains, or a
     library call over a copy, leaves blocks of the pass on fallback rows, and the class of the run's record stays
     ``orientation`` until the last of them is gone."""
