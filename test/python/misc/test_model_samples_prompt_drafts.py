@@ -33,9 +33,9 @@ side, in the drafter's cache, and in every step of speculative decoding behind t
   not a reference chain -- and what it refused before and still does; a drafter's cache in pages is served;
 * the drafter's call behind a pass on a plan of its own: one per part size, the full chunk's resolved with the session's,
   printed under the drafter's table and first launched with the load; the call served by that plan at the two row
-  counts of a pass of the drafter, read from the call log; a plan of the call kept once the route holds and it has
-  made its first use, so a lookup behind a refusal or a decline raises it again; the rows a pass hands over to
-  that call in the memory sentence, as arithmetic and against the tensor that is handed over;
+  counts of a pass of the drafter, read from the call log; a plan of the call, and of a pass, kept once the route
+  holds and it has made its first use, so a lookup behind a refusal or a decline raises it again; the rows a pass
+  hands over to that call in the memory sentence, as arithmetic and against the tensor that is handed over;
 * what the comparison refuses, where its lines are reported and not gated, and the two checks of a run that feed a
   prompt through decode steps and say so by name.
 
@@ -1322,6 +1322,91 @@ def test_a_plan_of_the_drafters_call_behind_a_pass_is_kept_once_it_made_its_firs
         assert list(session.write_plans) == [63]
     served = session.write_plan(20)
     assert served.first_used and list(session.write_plans) == [63, 20], "a size the row does not serve is planned on the chain"
+
+
+def test_a_session_whose_route_is_refused_holds_no_plan_of_a_prompt_pass():
+    """The same on the pass's side.  Where the plan of the pass of a full chunk has a row off its chain, ``resolve`` is a
+    ``RouteRefused`` and the session holds no plan of a pass: every later lookup -- of the full chunk's size, twice,
+    and of a part's -- is the same refusal by name, and so is a lookup of the plan of the drafter's call.  Where
+    the route is refused for the plan of that call, the plan of the pass is reference chains itself, and is not
+    held or handed out either: of a session with a drafter, a plan of a pass is kept once the route holds."""
+    from dataclasses import replace
+
+    from model_samples import loop
+
+    session = _routed(pass_rows=64)
+    of_pass = dict(session.pass_model.provider_table)
+    (norm,) = of_pass["add_norm_quantize"]
+    session.pass_model.provider_table = {**of_pass, "add_norm_quantize": [replace(norm, band="bf16_rounding_row", fallback="")]}
+    with pytest.raises(loop.RouteRefused, match="add_norm_quantize of a prompt pass of 64 tokens per sequence is served by ") as refused:
+        session.resolve()
+    said = str(refused.value)
+    assert session.pass_plans == {} and session.write_plans == {}
+    for tokens in (64, 64, 6):
+        with pytest.raises(loop.RouteRefused) as again:
+            session.pass_plan(tokens)
+        assert str(again.value) == said and session.pass_plans == {}, f"a lookup at {tokens} tokens behind the refusal"
+    with pytest.raises(loop.RouteRefused) as again:
+        session.write_plan(63)
+    assert str(again.value) == said and session.pass_plans == {} and session.write_plans == {}
+    assert type(session.pass_model).provider_table == of_pass, "the family's table is as it was"
+
+    # the call of the drafter refused, the pass's own plan on its chains: no plan of a pass is kept in front of the route's checks
+    session = _routed(pass_rows=64)
+    table = dict(session.write_model.provider_table)
+    (chain,) = table["draft.projection"]
+    session.write_model.provider_table = {**table, "draft.projection": [replace(chain, band="bf16_rounding_row", fallback="")]}
+    with pytest.raises(
+        loop.RouteRefused, match="draft.projection of the drafter's call behind a prompt pass of 64 tokens per sequence is served by "
+    ) as refused:
+        session.resolve()
+    assert session.pass_plans == {}
+    for tokens in (64, 64, 6):
+        with pytest.raises(loop.RouteRefused) as again:
+            session.pass_plan(tokens)
+        assert str(again.value) == str(refused.value) and session.pass_plans == {}, f"a lookup at {tokens} tokens behind the refusal"
+    assert type(session.write_model).provider_table == table, "the family's table is as it was"
+
+
+@pytest.mark.parametrize("drafted", [True, False], ids=["a session with a drafter", "a session without one"])
+def test_a_plan_of_a_prompt_pass_is_kept_once_it_made_its_first_use(drafted):
+    """The plan of a pass of another size than the full chunk is kept once it was asked and has made its first use, in a
+    session with a drafter and in one without.  Where a block of it declines its first use -- a stand-in for an
+    entry that declines what its adapter built -- the lookup raises and the session holds the full chunk's plan
+    alone; the next lookup of that size resolves the plan again and raises again, so no plan is handed out that has
+    not made its first use.  With nothing declining, the size is planned once, makes its first use and is the plan
+    of every later lookup, and a prompt of a full chunk and that part is fed."""
+    from model_samples import Session, TextIO
+
+    if drafted:
+        session = _routed(pass_rows=64)
+    else:
+        model = _model()
+        session = Session(
+            model, TextIO.synthetic(model.geometry.vocab), sequences=1, stack="reference", device="cpu", capacity=100, prefill=ROUTE, pass_rows=64
+        )
+    resolve, asked, seen = session._resolve, [], []
+
+    def a_part_declines(tokens, model=None, overrides=None, *rest, **more):
+        if model is not session.pass_model or tokens != 6:
+            return resolve(tokens, model, overrides, *rest, **more)
+        asked.append(tokens)
+        with _a_block_declines_its_first_use(seen, key="torch_ref.add_norm_quantize"):
+            return resolve(tokens, model, overrides, *rest, **more)
+
+    session._resolve = a_part_declines
+    session.load()
+    full = session.pass_plans[64]
+    for lookups in (1, 2):
+        with pytest.raises(ValueError, match="the stand-in entry declines its first use at 1 x 6 rows"):
+            session.pass_plan(6)
+        assert list(session.pass_plans) == [64] and asked == [6] * lookups and seen == [(1, 6)] * lookups, "resolved again, asked again, not kept"
+    session._resolve = resolve
+    part = session.pass_plan(6)
+    again = session.pass_plan(6)
+    assert part.first_used and again is part and list(session.pass_plans) == [64, 6] and session.pass_plans[64] is full
+    session.prefill([torch.randint(0, 272, (70,), generator=torch.Generator().manual_seed(7))])
+    assert session.prompt_record.parts == [(0, 64), (64, 6)] and session.state.position == 70 and list(session.pass_plans) == [64, 6]
 
 
 def test_the_route_serves_a_session_whose_drafters_cache_is_a_pool_of_pages():
