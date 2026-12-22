@@ -57,12 +57,16 @@ def _inputs(device, dtype, dim, heads, rows=257, width=2051):
 def _reference(inputs, outputs, scale=0.0625, multiplier=1.0):
     q, kv, ids, lengths = inputs
     assert outputs["output"].dtype == BF16 and outputs["lse"].dtype == torch.float32
-    assert outputs["output"][0].count_nonzero() == 0
-    assert torch.equal(outputs["lse"].isneginf(), (lengths == 0)[:, None].expand_as(outputs["lse"]))
-    assert torch.isfinite(outputs["lse"][1:]).all() and torch.isfinite(outputs["output"]).all()
+    empty = lengths == 0
+    assert outputs["output"][empty].count_nonzero() == 0
+    assert torch.equal(outputs["lse"].isneginf(), empty[:, None].expand_as(outputs["lse"]))
+    assert torch.isfinite(outputs["lse"][~empty]).all() and torch.isfinite(outputs["output"]).all()
     cache = kv.double()
     for i in (1, 2, 3, 4, len(q) - 1):
-        keys = cache.index_select(0, ids[i, : int(lengths[i])])
+        length = int(lengths[i])
+        if not length:
+            continue
+        keys = cache.index_select(0, ids[i, :length])
         scores = q[i].double() @ keys.T * scale
         expected = scores.softmax(-1) @ keys[:, :512] * multiplier
         error = torch.linalg.vector_norm(outputs["output"][i].double() - expected) / torch.linalg.vector_norm(expected)
@@ -118,6 +122,26 @@ def test_reference_replay_and_placements(device, dtype, dim, heads, monkeypatch)
         assert_bitwise({k: v[keep] for k, v in neighbors.items()}, {k: v[keep] for k, v in expected.items()}, "other queries")
     for x, y in zip(inputs, saved, strict=True):
         assert torch.equal(x.contiguous().view(torch.uint8), y.view(torch.uint8))
+
+
+@pytest.mark.L0
+def test_fp8_d512_h128_staged_output_across_waves(device):
+    # Each two-CTA cluster reuses its BF16 staging buffer one grid stride later.
+    stride = torch.cuda.get_device_properties(device).multi_processor_count // 2
+    inputs = _inputs(device, FP8, 512, 128, rows=max(257, 2 * stride + 1), width=257)
+    q, kv, ids, lengths = inputs
+    row = torch.arange(len(q), device=device)
+    key = torch.arange(ids.size(1), device=device)
+    live = torch.tensor([1, 127, 128, 129, 257], dtype=torch.int32, device=device)
+    # Flip each cluster's empty/nonempty assignment even when the stride is even.
+    mask = (row % stride + row // stride) % 2 == 0
+    for empty in (mask, ~mask):
+        lengths.copy_(torch.where(empty, 0, live[row % len(live)]))
+        ids.copy_(torch.where(key < lengths[:, None], (row[:, None] + key) % len(kv), -1))
+        batched = assert_replays(lambda: _call(*inputs), repeats=3)
+        single = [_call(q[i : i + 1], kv, ids[i : i + 1], lengths[i : i + 1]) for i in range(len(q))]
+        assert_bitwise(batched, {k: torch.cat([result[k] for result in single]) for k in batched}, "multi-wave vs single-row")
+        _reference(inputs, batched)
 
 
 @_shapes

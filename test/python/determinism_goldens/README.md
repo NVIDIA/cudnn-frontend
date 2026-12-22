@@ -279,6 +279,12 @@ The independent FP64 reference checks selected rows including the long tail,
 with relative output norm error below 0.01 for BF16 and 0.05 for E4M3,
 and LSE absolute error at most 0.001.
 
+The L0 E4M3 D512 case with 128 heads reuses the shared-memory buffer for
+BF16 output across persistent work tiles. Each two-CTA cluster alternates
+empty and nonempty lists. The test reverses the pattern and compares every
+row's output and LSE bytes with single-row calls in both runs. On the
+148-SM device, 257 rows span four waves of up to 74 rows each.
+
 The [goldens](../sparse_mla/cutedsl/goldens/) cover four forward paths.
 CuTe DSL 4.9 drives persistent tiles through the work queue. Its new
 runtime records match the 4.8.0 and 4.8.1 input, output and LSE hashes
@@ -302,12 +308,12 @@ python -m pytest -n0 -m cpu_only_test sparse_mla/test_mla_lean.py -q -rs
 
 | CuTe DSL | CUDA compiler | L0 | L1 GPU |
 | --- | --- | --- | --- |
-| 4.8.0 | 12.9 | 19 passed | 5 passed |
-| 4.8.0 | 13.4 | 19 passed | 5 passed |
-| 4.8.1 | 12.9 | 19 passed | 5 passed |
-| 4.8.1 | 13.4 | 19 passed | 5 passed |
-| 4.9.0 | 12.9 | 19 passed | 5 passed |
-| 4.9.0 | 13.4 | 19 passed | 5 passed |
+| 4.8.0 | 12.9 | 20 passed | 5 passed |
+| 4.8.0 | 13.4 | 20 passed | 5 passed |
+| 4.8.1 | 12.9 | 20 passed | 5 passed |
+| 4.8.1 | 13.4 | 20 passed | 5 passed |
+| 4.9.0 | 12.9 | 20 passed | 5 passed |
+| 4.9.0 | 13.4 | 20 passed | 5 passed |
 
 No failures or skips. Each dtype had zero mismatches in 3,000 warm and
 3,000 poisoned launches per run. The two-CTA control reproduced. The FP8
@@ -318,7 +324,9 @@ for 128-head E4M3 D512. After comparing both 4.9 recordings, a strict
 with `-k golden` on 4.9.0/cu13 passed all four cases. The separate Lean
 4.15.0 test passed, including the axiom check and 17 list lengths. The model
 assumes a deterministic row function and proves placement properties.
-Physical SM103 and SM107 execution remains unverified.
+Before the staged-output L0 case was added, separate SM100, SM103 and SM107
+runs each passed 15 tests and skipped four runtime-specific golden checks
+because the corresponding records were unavailable.
 
 ### Batch-invariant Gated Delta Net forward (`gdn.bf16.c64`, 2026-12-14)
 
