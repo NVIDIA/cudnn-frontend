@@ -75,6 +75,8 @@ Numbered so reviews can cite them. Append, never renumber.
 - **SM80 THD (issue #604, closed) is the pattern to copy:** symbolic packed extents; the backward host takes Int64 capacities and launch bounds at runtime (Stats head pitch, deterministic-counter size); tensor compiles key on `b = 1, sq = skv = 0` plus plan-time sequence count. Detectors: `test_sm80_bwd_thd_compile_key_plan_time_only`, `test_graph_thd_compile_key_is_plan_time_only`.
 - **Key on exactly the contract-relevant set.** Under-keying (shape only while `check_support()` validates weight/RoPE/scale descriptors) returns a wrong artifact; over-keying (`alpha`, `m`/`n`/`k` on a shape-generic kernel) recompiles spuriously (#553). The key is what `check_support()` validates plus what the kernel specializes on.
 - **Shared scratch needs an owner.** When cached plans share an allocation, invalidate cached geometry when another plan writes it. Test A→B→A with the same pointer (`test_te_workspace_plan_switch`).
+- **CUDA Graph replay can outlive a cache entry.** Keep private packed weights live across eager cache eviction while a graph can replay. Detector: capture with A, run eagerly with B, then replay A (`test_moe_ep_bi_formats`).
+- **MoeEp first launch is per role.** Until all ranks finish staging, coordinate local validation errors on every attempt, including retries after a failed pack. Keep peer-dependent kernels outside the preflight. Cache only routing checks actually performed in eager mode. Detectors are `test_moe_ep_bi_formats_ep2` and `test_bi_inference_retries_request_preflight_after_pack_failure`.
 
 **Rule 5 — every torch operation on the execute path is ordered on the LAUNCH stream.**
 
