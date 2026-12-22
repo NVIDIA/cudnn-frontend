@@ -221,7 +221,7 @@ def _gpu_lock_devices():
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_protocol(item, nextitem):
     # Torchrun ranks must enter collectives together, each on its own GPU.
-    if os.name != "posix" or int(os.environ.get("WORLD_SIZE", "1")) > 1:
+    if os.name != "posix" or _host_only or int(os.environ.get("WORLD_SIZE", "1")) > 1:
         return (yield)
     import fcntl
 

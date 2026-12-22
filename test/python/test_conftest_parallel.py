@@ -459,6 +459,7 @@ def test_gpu_exclusive_protocol_blocks_conflicts_and_releases(top_conftest, monk
     import fcntl
 
     monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setattr(top_conftest, "_host_only", False)
     monkeypatch.setattr(top_conftest, "_FROST_ROUTING_DIR", str(tmp_path))
     monkeypatch.setattr(top_conftest, "_gpu_lock_devices", lambda: ["own", "other"])
     item = SimpleNamespace(get_closest_marker=lambda name: pytest.mark.gpu_exclusive.mark if exclusive else None)
@@ -482,12 +483,14 @@ def test_gpu_exclusive_protocol_blocks_conflicts_and_releases(top_conftest, monk
     assert [_probe_lock(tmp_path / f"gpu-{device}.lock", fcntl.LOCK_EX) for device in ("own", "other")] == [0, 0]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.skipif(os.name != "posix", reason="POSIX GPU test locking")
 @pytest.mark.parametrize("body_raises", [False, True], ids=["return", "raise"])
 def test_gpu_exclusive_own_device_protocol_leaves_the_other_devices_free(top_conftest, monkeypatch, tmp_path, body_raises):
     import fcntl
 
     monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setattr(top_conftest, "_host_only", False)
     monkeypatch.setattr(top_conftest, "_FROST_ROUTING_DIR", str(tmp_path))
     monkeypatch.setattr(top_conftest, "_gpu_lock_devices", lambda: ["own", "other"])
     item = SimpleNamespace(get_closest_marker=lambda name: pytest.mark.gpu_exclusive(own_device=True).mark)
