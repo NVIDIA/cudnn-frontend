@@ -3002,10 +3002,12 @@ weights. The plan of a pass is one of the session's plans, so the load of a sess
 every weight a chain of a pass multiplies on -- also of those the decode step reads on their stored format alone, and
 of the two projections where a row of a pass multiplies on their stored codes: the chain of an attention layer reads
 the copies of both of its projections (`Session.uncopied_weights`) -- and
-the memory sentence counts them: about 51 GiB more for the published 64 layers, and about 15 GiB in the stack `native`
+the memory sentence counts them: for the published 64 layers about 51 GiB more in the stack `native` on compute
+capability 10.3 and 10.7 (about 34 GiB in `fe-entries`), and about 15 GiB in the stack `native`
 on compute capability 10.0, where the library multiplies the down projections and the head, and the entry the gate /
 up, on their stored format in the step and in every pass and the load keeps no copy of those (the checks make the
-copy their chains read, per call); about 13 GiB in `fe-entries` there, where the gate / up alone is read so in both.
+copy their chains read, per call); about 13 GiB in `fe-entries` there, where the gate / up alone is read so in both;
+none in `fe-cublas`, which holds a copy of every weight for its step.
 It also counts the record of the prompt's parts and
 the working memory of ONE pass, the largest a session of the run can feed -- a full chunk, or as many tokens per
 sequence as the session has positions where those are fewer; the sessions of a run feed one after the other --: about
