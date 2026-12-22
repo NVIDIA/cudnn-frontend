@@ -3583,7 +3583,8 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
       replay.  A kept row does not read what a rejected token wrote; no rounding separates the two replays on any stack.
     * **acceptance** -- with ``scheduled`` (the count each step was scheduled to keep, as :func:`forced_drafts` drafts
       it): every step in front of the first near-tie among the compared rows kept its scheduled count, and every count
-      from 0 to ``draft_tokens`` was kept at least once.
+      from 0 to ``draft_tokens`` was kept at least once.  Where the first step holds such a near-tie no step was held
+      to its schedule: the line is then REPORTED, never PASS, and still fails on a count that was never kept.
 
     For a session with a drafter the first replay runs the drafter's passes as the session runs them, and a shadow run
     beside it writes them out from books of its own, at the row counts the session launches them at (:class:`_Shadow`).
@@ -3858,7 +3859,8 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
         if stop < steps:
             text += f" (the comparison ends at step {stop + 1}: a near-tie among its compared rows)"
         text += f"; every count from 0 to {T - 1} was kept at least once" if not never else f"; never kept: {', '.join(never)}"
-        lines.append(f"  acceptance        {text}    {_verdict(acceptance_ok)}")
+        # a near-tie in the first step: no step was held to its schedule, so the half that was checked is no pass of the line
+        lines.append(f"  acceptance        {text}    {'REPORTED' if acceptance_ok and stop == 0 else _verdict(acceptance_ok)}")
     for name, block in session.plan.items():
         if getattr(block, "batch_note", ""):
             lines.append(f"    {name}: {block.batch_note}")
