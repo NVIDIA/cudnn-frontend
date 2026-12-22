@@ -4540,9 +4540,10 @@ def recorded_plans(monkeypatch):
 
 
 def recorded_graph(monkeypatch):
-    """``{"graph", "pack"}`` of the GDP op's last execute from here on."""
+    """``{"graph", "pack"}`` of the GDP op's last execute from here on; every forward runs its Python, none is replayed."""
     from cudnn.linear_attention.ops import gdp
 
+    monkeypatch.setattr(gdp, "run_gdp_fwd", getattr(gdp.run_gdp_fwd, "__wrapped__", gdp.run_gdp_fwd))
     held = {}
     inner = gdp.execute_graph
 
