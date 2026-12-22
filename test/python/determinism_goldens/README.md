@@ -1090,7 +1090,8 @@ Record goldens with `CUDNN_DETERMINISM_RECORD=<dir>` in place of `CUDNN_DETERMIN
 
 Dense unwindowed D64 GQA `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair` with `SPLIT_K_SLC` > 1: each split CTA writes
 an fp32 dK / dV partial plane and a fold kernel sums the planes in plane order, so a pinned split repeats its bytes. The
-default split follows batch x H_kv x S_kv, so batch invariance holds only at a pinned split.
+default split follows batch x H_kv x S_kv, so batch invariance holds only at a pinned split; a graph that requests batch invariance
+gets the batch-1 split for every batch (CPU test `test_pair_default_split_is_batch_free_under_batch_invariance`).
 
 | Check | Measured result (B200, cc 10.0, 148 SMs) |
 | --- | --- |

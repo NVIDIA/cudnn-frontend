@@ -55,10 +55,12 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         external_delta=False,
         implementation=None,
         pair_split=None,
+        batch_invariant=False,
     ):
         names = tuple(amax_requested)
         self._body = implementation
         self._requested_split = None if pair_split is None else int(pair_split)
+        self._batch_invariant = bool(batch_invariant)
         unknown = [n for n in names if n not in FP8_AMAX]
         if unknown:
             raise ValueError(f"{self._NAME}: unknown amax outputs {unknown}; expected a subset of {FP8_AMAX}")
@@ -203,7 +205,7 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
             if not serves:
                 return 1
             sms = multiprocessor_count(resolve_device(self.q_desc.device))
-            return fp8_pair_split(self.batch_size, self.h_kv, ratio, self.s_k_max, self.is_causal, sms)
+            return fp8_pair_split(self.batch_size, self.h_kv, ratio, self.s_k_max, self.is_causal, sms, self._batch_invariant)
         if split not in FP8_PAIR_SPLITS or ratio % split or (split > 1 and not serves):
             raise NotImplementedError(
                 f"{self._NAME}: split_k={split} is outside {FP8_PAIR_SPLITS}, does not divide H_q / H_kv, or the graph is not dense unwindowed D64"

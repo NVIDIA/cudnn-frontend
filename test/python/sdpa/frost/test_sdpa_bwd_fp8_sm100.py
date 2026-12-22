@@ -443,6 +443,28 @@ def test_pair_lists_its_default_split(monkeypatch):
         assert heuristics.default_knobs(spec, facts) is None, kw
 
 
+@pytest.mark.cpu_only_test
+def test_pair_default_split_is_batch_free_under_batch_invariance(monkeypatch):
+    """A graph that requests batch invariance gets one default split for every batch size (the batch-1 split), so its bytes
+    never rest on two splits happening to agree; without the request the default follows the batch."""
+    import dataclasses
+
+    from cudnn.sdpa.bwd import heuristics
+    from cudnn.sdpa.bwd.kernels.sm100.quantized_contract import fp8_pair_split
+
+    engines, facts = _pair_facts(monkeypatch, b=1, h=32, hkv=1, s=1024)
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_bwd_sm100_d128_fp8_pair")
+    for causal in (False, True):
+        listed = {}
+        for b in (1, 4, 16, 64):
+            bi = dataclasses.replace(facts, b=b, causal=causal, batch_invariant=True)
+            listed[b] = heuristics.default_knobs(spec, bi).split_k
+            assert fp8_pair_split(b, 1, 32, 1024, causal, 148, batch_invariant=True) == listed[b]
+        assert set(listed.values()) == {fp8_pair_split(1, 1, 32, 1024, causal, 148)}, listed
+        following = {b: heuristics.default_knobs(spec, dataclasses.replace(facts, b=b, causal=causal)).split_k for b in (1, 64)}
+        assert following[64] < following[1], following
+
+
 @requires_pair
 @pytest.mark.parametrize(
     "hkv,causal,split,grad_dtype",

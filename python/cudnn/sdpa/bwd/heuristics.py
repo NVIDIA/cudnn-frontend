@@ -64,7 +64,9 @@ def _default_split(facts) -> Optional[SdpaBwdKnobs]:
 
     if not fp8_pair_splits_serve(facts.d_qk, facts.window_left, facts.thd) or not facts.h_kv:
         return None
-    return SdpaBwdKnobs(split_k=fp8_pair_split(facts.b, facts.h_kv, facts.h_q // facts.h_kv, facts.s_kv, facts.causal, facts.device_sm_count))
+    return SdpaBwdKnobs(
+        split_k=fp8_pair_split(facts.b, facts.h_kv, facts.h_q // facts.h_kv, facts.s_kv, facts.causal, facts.device_sm_count, facts.batch_invariant)
+    )
 
 
 def default_knobs(spec: EngineSpec, facts) -> Optional[SdpaBwdKnobs]:

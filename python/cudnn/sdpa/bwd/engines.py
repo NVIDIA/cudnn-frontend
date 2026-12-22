@@ -2084,6 +2084,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         **_thd_ctor_facts(facts, stats_geom),
         **({"thd_ragged_offsets": {port: (dtype, mult) for port, (_, dtype, mult) in ragged.items()}} if ragged else {}),
         **({"pair_split": requested.split_k} if requested is not None and requested.split_k is not None else {}),
+        **({"batch_invariant": True} if api_type == _SM100_D128_FP8 and facts.batch_invariant else {}),
     )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
     api.compile()

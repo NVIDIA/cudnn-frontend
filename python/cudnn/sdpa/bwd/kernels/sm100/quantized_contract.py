@@ -62,13 +62,14 @@ def fp8_pair_splits_serve(d, window_left, thd):
 _FP8_PAIR_SPLIT_WAVE = 0.85
 
 
-def fp8_pair_split(batch, heads_kv, ratio, skv, causal, sms):
+def fp8_pair_split(batch, heads_kv, ratio, skv, causal, sms, batch_invariant=False):
     """The default head split: the smallest member of FP8_PAIR_SPLITS dividing ``ratio`` that fills the target CTA count,
-    else the largest such member. The split follows the batch, so bytes are batch-invariant only at a pinned split."""
+    else the largest such member. The split follows the batch, so its bytes may change with the batch; a graph that requests
+    batch invariance gets the batch-1 split for every batch."""
     splits = [split for split in FP8_PAIR_SPLITS if ratio % split == 0]
     if not sms or sms <= 0:
         return 1
-    ctas = batch * heads_kv * ((skv + 127) // 128)
+    ctas = (1 if batch_invariant else batch) * heads_kv * ((skv + 127) // 128)
     target = _FP8_PAIR_SPLIT_WAVE * sms * (2 if causal else 1)
     return next((split for split in splits if ctas * split >= target), splits[-1])
 
