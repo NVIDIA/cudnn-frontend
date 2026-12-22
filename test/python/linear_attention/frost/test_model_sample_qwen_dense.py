@@ -6207,6 +6207,21 @@ def handed_on(session, prompt):
     return dict(parts=list(record.parts), position=state.position, standing=standing, last=(state.hidden.clone(), ids.clone()), rows=rows)
 
 
+def compared(mine, of_one, tokens):
+    # two feeds of one prompt, as ``handed_on`` returns them: whether everything ``mine`` holds is the bytes of ``of_one``, and the sentence
+    layers = sum(tie_out.bytes_equal(a, b) for a, b in zip(mine["standing"], of_one["standing"]))
+    rows = sum(tie_out.bytes_equal(a, b) for a, b in zip(mine["rows"], of_one["rows"]))
+    last = tie_out.bytes_equal(mine["last"], of_one["last"])
+    alike = layers == len(of_one["standing"]) and rows == len(of_one["rows"]) == len(mine["rows"]) and last
+    text_ = (
+        f"{{layers}} of {{len(of_one['standing'])}} layers stand on the bytes the passes leave on a state of one token per sequence; the ids and "
+        f"the logits behind {{rows}} of {{len(of_one['rows'])}} parts are those bytes; the last final-norm row and the ids behind it "
+        f"{{'are' if last else 'ARE NOT'}}; "
+        f"position {{mine['position']}} and {{of_one['position']}}"
+    )
+    return alike and mine["position"] == of_one["position"] == tokens, text_
+
+
 model = QwenDense.reduced()
 text = model_samples.TextIO.synthetic(model.geometry.vocab)
 generator = torch.Generator().manual_seed(0)
@@ -6218,13 +6233,17 @@ plain = model_samples.Session(model, text, **common)
 several = {{
     count: model_samples.Session(model, text, share=plain, draft_tokens=count, drafter=QwenDenseDrafter.seeded(model), **common) for count in COUNTS
 }}
+# the control arm: a second session of one token per sequence on the same load.  It is to ``plain`` what every session of ``several`` is
+# -- another session, on a state of its own -- but for the tokens per sequence of that state
+control = model_samples.Session(model, text, share=plain, **common)
 try:
-    say(plain.plan_table(list(several.values())))
+    say(plain.plan_table([control, *several.values()]))
 except NotImplementedError as error:
     say(f"[state] SKIP {{error}}")
     raise SystemExit(0)
 say(f"[state] {{model_samples.check_environment().header()}}")
 plain.load()
+control.load()
 for session in several.values():
     session.load()
 passed = True
@@ -6238,23 +6257,22 @@ for prompt in prompts:
     of_sizes = " and ".join(str(size) for size in sizes)
     text_ = f"{{held.judged}} lines gated; passes of {{of_sizes}} tokens; kernel rows of their plans: {{', '.join(kernels) or 'none'}}"
     passed = hold(f"pass check, a state of 1 token per sequence, {{tokens}} prompt tokens", held.ok, text_) and passed
+    # the control arm: the same prompt on the second session of one token per sequence, and a second time on the first.  No kernel row of
+    # a pass is known not to repeat its bytes, so both are held on everything the lines ``bytes`` below compare
+    repeats = True
+    for name, session in (("a second session", control), ("a second feed of the first session", plain)):
+        equal, text_ = compared(handed_on(session, prompt), of_one, tokens)
+        repeats = hold(f"control, {{name}} of 1 token per sequence, {{tokens}} prompt tokens", equal, text_) and repeats
+    passed = passed and repeats
+    control_ = f"the control, two more feeds of a state of one token per sequence, {{'repeats' if repeats else 'DOES NOT repeat'}} these bytes"
     for count, session in several.items():
         what = f"a state of {{count + 1}} tokens per sequence, {{tokens}} prompt tokens"
         of_several = handed_on(session, prompt)
         same_rows = all(rows_of(session.pass_plan(size)) == rows_of(plain.pass_plan(size)) for size in sizes)
         text_ = f"the passes of {{of_sizes}} tokens run on the rows they run on for a state of one token per sequence"
         passed = hold(f"plans, {{what}}", same_rows and of_several["parts"] == of_one["parts"], text_) and passed
-        layers = sum(tie_out.bytes_equal(mine, theirs) for mine, theirs in zip(of_several["standing"], of_one["standing"]))
-        rows = sum(tie_out.bytes_equal(mine, theirs) for mine, theirs in zip(of_several["rows"], of_one["rows"]))
-        last = tie_out.bytes_equal(of_several["last"], of_one["last"])
-        alike = layers == len(of_one["standing"]) and rows == len(of_one["rows"]) == len(of_several["rows"]) and last
-        text_ = (
-            f"{{layers}} of {{len(of_one['standing'])}} layers stand on the bytes the passes leave on a state of one token per sequence; the ids and "
-            f"the logits behind {{rows}} of {{len(of_one['rows'])}} parts are those bytes; the last final-norm row and the ids behind it "
-            f"{{'are' if last else 'ARE NOT'}}; "
-            f"position {{of_several['position']}} and {{of_one['position']}}"
-        )
-        passed = hold(f"bytes, {{what}}", alike and of_several["position"] == of_one["position"] == tokens, text_) and passed
+        equal, text_ = compared(of_several, of_one, tokens)
+        passed = hold(f"bytes, {{what}}", equal, f"{{text_}}; {{control_}}") and passed
         held = tie_out.pass_checks(session, [prompt])
         say(held.text())
         passed = hold(f"pass check, {{what}}", held.ok, f"{{held.judged}} lines gated") and passed
@@ -6281,7 +6299,14 @@ def test_a_prompt_pass_on_token_0_of_a_state_of_several_tokens_leaves_the_bytes_
     bytes the passes leave on the state of one token per sequence; and the pass check of every state holds its
     passes against decode steps of the reference stack, every kernel row of a pass in its band at every call.  On
     compute capability 10.0 the plans name the recurrence of a linear-attention layer and the gated attention block
-    among the kernel rows."""
+    among the kernel rows.
+
+    The control arm feeds the state of one token per sequence twice more: each prompt on a second session of one token
+    per sequence on the same load, and a second time on the first session.  Both must leave the bytes of the first
+    feed -- every tensor the comparison of the states reads; no kernel row of a pass is known not to repeat its
+    bytes, so none is left out.  Every line ``bytes`` says what the control found: one that fails beside a control
+    that holds is an effect of the state of several tokens; beside a control that fails, the passes do not repeat
+    their bytes -- from session to session, or from feed to feed -- and the line says nothing about the state."""
     _needs_the_library()
     key = "model sample qwen_dense prompt passes on a state of several tokens per sequence, stack native"
     fields = dict(stack="native", device="cuda:0", counts=STATE_COUNTS, prompts=STATE_PROMPTS, pass_rows=64)
@@ -6297,11 +6322,16 @@ def test_a_prompt_pass_on_token_0_of_a_state_of_several_tokens_leaves_the_bytes_
         kernels = of_one.split("kernel rows of their plans: ", 1)[1].rsplit("    ", 1)[0]
         if tuple(torch.cuda.get_device_capability()) == (10, 0):  # the class the kernel rows of a pass serve: what this cell is for
             assert PASS_KERNEL_BLOCK in kernels.split(", ") and "attention.prompt" in kernels.split(", "), of_one
+        for name in ("a second session", "a second feed of the first session"):  # the control arm: two more feeds of the state of one token per sequence
+            (line,) = [line for line in lines if line.startswith(f"[state] control, {name} of 1 token per sequence, {tokens} prompt tokens: ")]
+            assert line.endswith("    PASS"), line
+            held.append(f"control, {name} of 1 token per sequence, {tokens} prompt tokens: PASS")
         for count in STATE_COUNTS:
             what = f"a state of {count + 1} tokens per sequence, {tokens} prompt tokens"
             for name in ("plans", "bytes", "pass check"):
                 (line,) = [line for line in lines if line.startswith(f"[state] {name}, {what}: ")]
                 assert line.endswith("    PASS"), line
+                assert name != "bytes" or "; the control, two more feeds of a state of one token per sequence, repeats these bytes" in line, line
                 held.append(f"{name}, {what}: PASS")
         held.append(f"kernel rows of the passes of {tokens} prompt tokens: {kernels}")
     judged = [line for line in lines if line.startswith("  blocks of a pass  ")]
