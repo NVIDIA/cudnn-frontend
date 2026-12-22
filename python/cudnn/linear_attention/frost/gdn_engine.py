@@ -939,7 +939,7 @@ class CompiledGdn:
         described, native = variant_pack.graph_described, variant_pack.native
         for name, index, _, kind in self.shaped_ports:
             slot = slots[index]
-            if kind == (0, 0) or slot in described:
+            if kind == (0, 0) or slot in described or name == "train_states":  # run checks the buffer
                 continue
             bound = tuple(native.dtype(slot))
             if bound[1] != kind[1] or (kind[0] >= 0 and bound != kind):  # an untyped output: its width alone

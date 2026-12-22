@@ -5841,6 +5841,33 @@ def test_gdp_train_states_are_the_forward_states(backend, H):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize(
+    ("lengths", "checked"),
+    [([4166, 4096, 130], [(0, 1), (0, 65), (1, 63), (2, 2)]), ([10500, 130], [(0, 1), (0, 128), (0, 129), (0, 164), (1, 2)])],
+    ids=["short-sequences", "a-sequence-past-the-boundary"],
+)
+def test_gdp_train_states_in_a_call_past_the_first_boundary(backend, lengths, checked, monkeypatch):
+    """A call of more than 8192 tokens runs the anchored plan without the buffer and the uncut plan with it, and keeps
+    its bytes: ``O`` and the final state are those of the call without the buffer, a sequence past 8192 tokens
+    included, and the rows are the states of each sequence alone."""
+    plans = recorded_plans(monkeypatch)
+    case = step_case(seq_lens=lengths, H=2)
+    plain = step_fwd(case, call_invariant=True)
+    assert plans[-1][0], "the call without the buffer did not run the anchored plan"
+    states = train_buffer(case)
+    o, final_state = train_fwd(case, states)
+    assert not plans[-1][0], "the call with the buffer did not run the uncut plan"
+    assert_bitwise("o with train_states", o, plain[0])
+    assert_bitwise("final_state with train_states", final_state, plain[1])
+    rows = la_ops.gated_delta_product_train_state_rows(lengths)
+    used = sum(len(r) for r in rows)
+    assert (states[used:] == TRAIN_FILL).all(), "rows behind the last sequence's were written"
+    for i, j in checked:
+        carried = step_fwd(window(sequence_window(case, i, i + 1), 0, 64 * j), call_invariant=True)[1]
+        assert_bitwise(f"sequence {i} row {j} vs the final state of its first {64 * j} tokens", states[rows[i][j] : rows[i][j] + 1], carried)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_train_states_do_not_depend_on_the_packing(backend):
     """A sequence's rows are the same bytes alone, packed, and packed in another order with other neighbours; a buffer
     that held other rows is overwritten where the call stores and nowhere else."""
