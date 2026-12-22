@@ -35,6 +35,57 @@ def _conv3d_exact_reference(image: torch.Tensor, weight: torch.Tensor, pre_paddi
         return torch.nn.functional.conv3d(padded, weight.float()).to(image.dtype)
 
 
+def _assert_tmem_release_order(ptx: str, *, sites: int, words: int) -> list:
+    """Verify data dependence plus per-site tcgen05 load -> wait -> fence -> arrive and acquire -> fence -> mma order."""
+    lines = ptx.splitlines()
+    dependent = sorted((s for s in assert_release_dependence(ptx, sites=sites, words=words) if s.dependent), key=lambda s: s.line)
+
+    prev_line = 0
+    for site in dependent:
+        window = range(prev_line + 1, site.line)
+        load_lines = [i for i in window if "tcgen05.ld." in lines[i - 1]]
+        assert load_lines, f"no tcgen05.ld preceding dependent arrive at PTX line {site.line}"
+        load_line = load_lines[-1]
+
+        for i in range(load_line + 1, site.line):
+            stripped = lines[i - 1].strip()
+            assert not stripped.endswith(":") and not stripped.startswith(
+                ("bra", "@")
+            ), f"unexpected control flow at PTX line {i} between tcgen05.ld (L{load_line}) and arrive (L{site.line}): {stripped}"
+
+        wait_lines = [i for i in range(load_line + 1, site.line) if "tcgen05.wait::ld.sync.aligned;" in lines[i - 1]]
+        assert wait_lines, f"no tcgen05.wait::ld between tcgen05.ld (L{load_line}) and dependent arrive (L{site.line})"
+        wait_line = wait_lines[0]
+
+        fence_lines = [i for i in range(wait_line + 1, site.line) if "tcgen05.fence::before_thread_sync;" in lines[i - 1]]
+        assert fence_lines, f"no tcgen05.fence::before_thread_sync between tcgen05.wait::ld (L{wait_line}) and dependent arrive (L{site.line})"
+        prev_line = site.line
+
+    mma_lines = [i for i, line in enumerate(lines, 1) if "tcgen05.mma." in line]
+    assert mma_lines, "no tcgen05.mma instruction found in PTX"
+    first_mma = mma_lines[0]
+    after_fences = [i for i in range(1, first_mma) if "tcgen05.fence::after_thread_sync;" in lines[i - 1]]
+    assert after_fences, f"no tcgen05.fence::after_thread_sync before first tcgen05.mma (L{first_mma})"
+    after_fence = after_fences[-1]
+    assert any(
+        "mbarrier.try_wait.parity" in lines[i - 1] for i in range(1, after_fence)
+    ), f"no mbarrier.try_wait.parity before tcgen05.fence::after_thread_sync (L{after_fence})"
+    return dependent
+
+
+def _move_line_past(ptx: str, token: str, anchor_line: int, *, occurrence: int = 0) -> str:
+    """Mutate captured PTX by moving one matching instruction line immediately after ``anchor_line`` (1-based)."""
+    lines = ptx.splitlines()
+    matches = [i for i, line in enumerate(lines) if token in line]
+    assert len(matches) > occurrence, f"token {token!r} occurrence {occurrence} not found in PTX"
+    src_idx = matches[occurrence]
+    dst_idx = anchor_line - 1
+    assert src_idx < dst_idx, f"expected {token!r} (L{src_idx + 1}) before anchor L{anchor_line}"
+    moved = lines.pop(src_idx)
+    lines.insert(dst_idx, moved)
+    return "\n".join(lines) + "\n"
+
+
 @pytest.mark.host_only(100)
 def test_frost_fprop_release_rendering(tmp_path) -> None:
     """Verify PTX data dependence and tcgen05 ordering on 1-CTA local, 2-CTA peer, and C96 four-output arrivals."""
@@ -46,11 +97,8 @@ def test_frost_fprop_release_rendering(tmp_path) -> None:
         "cudnn.conv.frost.templates.sm100_conv_fprop",
         'from cudnn.conv.frost.tile_config import by_name; compile(tile_config=by_name("CONFIG_sm100_128x128x128_128x128x32_cluster1x1_1ctamma"))',
     )
-    local_sites = [s for s in assert_release_dependence(local_ptx, sites=1, words=32) if s.dependent]
+    local_sites = _assert_tmem_release_order(local_ptx, sites=1, words=32)
     assert "shared::cluster" not in local_sites[0].text
-    assert "tcgen05.wait::ld.sync.aligned;" in local_ptx
-    assert "tcgen05.fence::before_thread_sync;" in local_ptx
-    assert "tcgen05.fence::after_thread_sync;" in local_ptx
 
     # 1-CTA half-row-split local arrival (16x32bx2 LDTM -> 16 words per subtile).
     half_dir = tmp_path / "cta1_64x64"
@@ -60,7 +108,7 @@ def test_frost_fprop_release_rendering(tmp_path) -> None:
         "cudnn.conv.frost.templates.sm100_conv_fprop",
         'from cudnn.conv.frost.tile_config import by_name; compile(tile_config=by_name("CONFIG_sm100_64x64x128_64x64x32_cluster1x1_1ctamma"))',
     )
-    half_sites = [s for s in assert_release_dependence(half_ptx, sites=2, words=16) if s.dependent]
+    half_sites = _assert_tmem_release_order(half_ptx, sites=2, words=16)
     assert all("shared::cluster" not in s.text for s in half_sites)
 
     # 2-CTA peer arrival (32x32b LDTM -> 32 words, CTA-scope release on peer, relaxed TMEM dealloc).
@@ -71,13 +119,10 @@ def test_frost_fprop_release_rendering(tmp_path) -> None:
         "cudnn.conv.frost.templates.sm100_conv_fprop",
         'from cudnn.conv.frost.tile_config import by_name; compile(tile_config=by_name("CONFIG_sm100_128x128x128_128x128x32_cluster2x1_2ctamma"))',
     )
-    peer_sites = [s for s in assert_release_dependence(peer_ptx, sites=1, words=32) if s.dependent]
+    peer_sites = _assert_tmem_release_order(peer_ptx, sites=1, words=32)
     assert "mbarrier.arrive.release.cta.shared::cluster.b64" in peer_sites[0].text
     assert "mbarrier.arrive.release.cluster.shared::cluster.b64" not in peer_ptx
     assert "mbarrier.arrive.relaxed.cluster.shared::cluster.b64" in peer_ptx
-    assert "tcgen05.wait::ld.sync.aligned;" in peer_ptx
-    assert "tcgen05.fence::before_thread_sync;" in peer_ptx
-    assert "tcgen05.fence::after_thread_sync;" in peer_ptx
 
     # C96 four-output schedule (m_tiles_per_work == 4 -> 4 adjacent accumulator slots).
     c96_dir = tmp_path / "c96_4out"
@@ -87,9 +132,23 @@ def test_frost_fprop_release_rendering(tmp_path) -> None:
         "cudnn.conv.frost.templates.sm100_conv_fprop",
         "compile(ncdhw=(1, 96, 4, 16, 16), ktrs=(96, 3, 3, 3), lower_padding_dhw=(2, 1, 1), upper_padding_dhw=(0, 1, 1))",
     )
-    c96_sites = [s for s in assert_release_dependence(c96_ptx, sites=4, words=32) if s.dependent]
+    c96_sites = _assert_tmem_release_order(c96_ptx, sites=4, words=32)
     assert all("mbarrier.arrive.release.cta.shared::cluster.b64" in s.text for s in c96_sites)
     assert "mbarrier.arrive.release.cluster.shared::cluster.b64" not in c96_ptx
+
+    # Negative controls on captured PTX (no unsafe kernel execution): moving any
+    # wait or fence past its paired arrive / MMA must fail the order check.
+    with pytest.raises(AssertionError, match="tcgen05.fence::before_thread_sync"):
+        _assert_tmem_release_order(_move_line_past(peer_ptx, "tcgen05.fence::before_thread_sync;", peer_sites[0].line), sites=1, words=32)
+    with pytest.raises(AssertionError, match="tcgen05.wait::ld"):
+        _assert_tmem_release_order(_move_line_past(local_ptx, "tcgen05.wait::ld.sync.aligned;", local_sites[0].line), sites=1, words=32)
+    with pytest.raises(AssertionError, match="tcgen05.fence::before_thread_sync"):
+        _assert_tmem_release_order(_move_line_past(half_ptx, "tcgen05.fence::before_thread_sync;", half_sites[1].line, occurrence=1), sites=2, words=16)
+    with pytest.raises(AssertionError, match="tcgen05.fence::before_thread_sync"):
+        _assert_tmem_release_order(_move_line_past(c96_ptx, "tcgen05.fence::before_thread_sync;", c96_sites[2].line, occurrence=2), sites=4, words=32)
+    first_mma_line = next(i for i, line in enumerate(peer_ptx.splitlines(), 1) if "tcgen05.mma." in line)
+    with pytest.raises(AssertionError, match="tcgen05.fence::after_thread_sync"):
+        _assert_tmem_release_order(_move_line_past(peer_ptx, "tcgen05.fence::after_thread_sync;", first_mma_line), sites=1, words=32)
 
 
 @pytest.mark.gpu_exclusive
