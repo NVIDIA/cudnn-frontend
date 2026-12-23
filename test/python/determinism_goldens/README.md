@@ -26,10 +26,10 @@ calls with each other on the device it runs on.
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| B200 (SM100, 148 SMs) | cuDNN frontend 1.36.0, Torch 2.15.0+cu134, CuTe DSL (CUDA 13.4) | `pytest -m L0 linear_attention/test_la.py -k window`; `-k "open_chunk and not window"`; `-k "call_invariant and not open_chunk"`; `-k train_states` | 41 passed; 68 passed; 21 passed; 20 passed |
+| B200 (SM100, 148 SMs) | cuDNN frontend 1.36.0, Torch 2.15.0+cu134, CuTe DSL (CUDA 13.4) | `pytest -m L0 linear_attention/test_la.py -k window`; `-k "open_chunk and not window"`; `-k "call_invariant and not open_chunk"`; `-k train_states` | 41 passed; 69 passed; 21 passed; 20 passed |
 | B200 (SM100, 148 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py`; `linear_attention/frost/test_gdp_determinism.py` | 191 passed; 47 passed, 2 skipped |
-| B300 (SM103, 148 SMs) | same | the six commands above | 41, 68, 21, 20, 191 passed; 47 passed, 2 skipped |
-| R100 (SM107, 208 SMs) | same | the six commands above | 41, 68, 21, 20, 191 passed; 47 passed, 2 skipped |
+| B300 (SM103, 148 SMs) | same | the six commands above | 41, 69, 21, 20, 191 passed; 47 passed, 2 skipped |
+| R100 (SM107, 208 SMs) | same | the six commands above | 41, 69, 21, 20, 191 passed; 47 passed, 2 skipped |
 
 `test_gdp_open_chunk_window_offsets_that_do_not_partition_the_call` (offsets on the device that fall, leave the call
 or wrap in 32 bits, int32 and int64, in a window call that steps its tokens: the sequence is refused, with guard rows
@@ -37,7 +37,10 @@ around the output, the inputs and the slots) and
 `test_gdp_open_chunk_direct_graph_refuses_slot_buffers_of_another_size` (a slot graph executed directly on `open_chunk`
 or pool storage that holds more than it declares, as a torch tensor, a DLPack object and an array interface object, in
 a window call, a one-token call and a prefill: refused before a kernel runs, the slot beside the call's keeps its bytes
-and its sequence past token 8192) cover the entries the op's own checks do not.
+and its sequence past token 8192) cover the entries the op's own checks do not, with
+`test_gdp_open_chunk_direct_graph_refuses_a_pool_whose_rows_overlap` (a pool view whose slots or heads share bytes or
+whose slot and head axes are swapped is refused; slots spaced apart run with the dense pool's bytes; an output or a
+final state of other extents is refused).
 
 The runs loaded this change's Python sources over the compiled 1.36.0 package built from develop `b21957d66`, which
 holds the variant pack's reading of compact storage in any axis order (#3873). Not covered: a window call on rows of
