@@ -77,7 +77,7 @@ Nothing reaches the host (python/cudnn/AGENTS.md Rule 3): lengths, page
 tables and the split chunking are all resolved on device.
 
 In-launch reduction (``compile(cluster_combine=True)``, the engine's
-``CLUSTER_K_REDUCE`` knob; 2 .. 8 chunks on the 16-column D256 rendering): the
+``CLUSTER_K_REDUCE`` knob; 2 .. 16 chunks on the 16-column D256 rendering): the
 chunks of one unit are launched as one thread-block cluster ``(1, 1, SPLIT_KV)``.
 Every chunk writes its fp32 partial to the workspace exactly as above; all
 threads of the cluster then pass one ordered cluster barrier and each folds its
@@ -143,7 +143,7 @@ from cudnn.frost.tile_dsl.tma import st_shared_v4
 from cudnn.sdpa.fwd.kernels.sm100 import bi_arith
 from cudnn.sdpa.fwd.kernels._common_blackwell import row_max_for_exp2, sdpa_key_mask_tensor, sdpa_operand_tensors
 from cudnn.sdpa.fwd.kernels._load_stage import GATHER_CONSUMER_FENCE, PagedSource, Ring, gather_k_ahead_of_v, gather_key_stride
-from cudnn.sdpa.fwd.kernels.sm100.split_combine import G_LEAN_SMALL as _FOLD_MAX_SPLITS, lean_fold_quad, lean_fold_stats
+from cudnn.sdpa.fwd.kernels.sm100.split_combine import G_S as _FOLD_MAX_SPLITS, lean_fold_quad, lean_fold_stats
 from cutlass.base_dsl.version_info import CUDA_VERSION
 
 if CFG.DTYPE_QKV == 2:
@@ -3707,8 +3707,8 @@ CLUSTER_COMBINE_BY_KNOB = True
 
 
 def cluster_combine_supported(d_qk: int, d_v: int) -> bool:
-    """Whether THIS rendering has the in-launch reduction: 2 .. 8 chunks (one portable thread-block cluster, the lean group of the
-    separate pass), the 16-column D256 rendering, O in the Q/K/V half type, a head width of whole warps (a multiple of 32: the
+    """Whether THIS rendering has the in-launch reduction: 2 .. 16 chunks (one thread-block cluster, non-portable past 8; the lean group of the
+    separate pass, its 16-split group past 8), the 16-column D256 rendering, O in the Q/K/V half type, a head width of whole warps (a multiple of 32: the
     four-column groups tile it, and the epilogue's range guard in front of its warp-collective load is uniform per warp), and neither of
     the folds the separate pass carries instead (a sink, base-2 Stats).  The dense padded-Q trim needs nothing here: a trimmed row's
     partials are dead in every chunk, which the reduction turns into O = 0 / Stats = -inf.  It selects no split count.  A split

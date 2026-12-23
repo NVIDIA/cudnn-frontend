@@ -3611,25 +3611,26 @@ def lean_fold_quad(o_partial, lse_partial, o_out, n_batch, n_splits, batch, q_ro
     """The lean group's reduction of ONE lane's quad -- columns ``d0 .. d0 + 3`` of the final row ``(batch, q_row, head)`` -- for a
     kernel that reduces its own split partials inside its launch (the split decode tile under ``CLUSTER_K_REDUCE``).
 
-    It runs what the lean path of ``_combine_kernel`` runs for at most ``G_LEAN_SMALL`` splits, operation for operation:
-    :func:`_lean_accumulate` at ``G_LEAN_SMALL`` over the split-major fp32 partials (every load first; the weights in split order
+    It runs what the lean path of ``_combine_kernel`` (``lean_wide``) runs for at most ``G_S`` splits, operation for operation:
+    :func:`_lean_accumulate` at ``G_LEAN_SMALL`` (``G_S`` past it) over the split-major fp32 partials (every load first; the weights in split order
     from +0), the reciprocal of the floored denominator, the dead-row SELECT, the four products and the half store of
     :func:`_store_half_quad`.  A caller that publishes its partials before calling it therefore stores the bytes the separate pass
     would store from the same slab; the decode suite compares the two forms byte for byte, so an edit to either sequence is an edit to
-    both.  ``n_splits`` is a Python int in ``2 .. G_LEAN_SMALL`` (a trace-time constant: a slot past it adds an exact +0 to each sum, as
+    both.  ``n_splits`` is a Python int in ``2 .. G_S`` (a trace-time constant: a slot past it adds an exact +0 to each sum, as
     it does in the separate pass; those adds are part of the sequence -- they keep the sign of a zero sum equal in both forms).  The partial slab must be 16-byte aligned and ``d_v`` a multiple of 4 -- the lean path's own
     conditions, which the separate pass checks at run time and the caller's plan guarantees here.  No sink, natural-log Stats.
 
     Returns ``(all_dead, den, m_safe)`` for :func:`lean_fold_stats`; every quad of a row returns the same three values."""
-    if not 2 <= int(n_splits) <= G_LEAN_SMALL:
-        raise ValueError(f"lean_fold_quad reduces 2 .. {G_LEAN_SMALL} splits; got {n_splits}")
+    if not 2 <= int(n_splits) <= G_S:
+        raise ValueError(f"lean_fold_quad reduces 2 .. {G_S} splits; got {n_splits}")
+    group = G_LEAN_SMALL if int(n_splits) <= G_LEAN_SMALL else G_S
     zero = cutlass.Float32(0.0)
     lse_base = lse_partial.iterator.toint() + cutlass.Int64(cute.crd2idx((batch, head, q_row), lse_partial.layout)) * 4
     lse_step = cutlass.Int64(lse_partial.stride[0]) * cutlass.Int64(n_batch) * 4
     o_step = cutlass.Int64(o_partial.stride[0]) * cutlass.Int64(n_batch) * 4
     o_row_base = o_partial.iterator.toint() + cutlass.Int64(cute.crd2idx((batch, q_row, head, d0), o_partial.layout)) * 4
     all_dead, den, acc0, acc1, acc2, acc3, m_safe = _lean_accumulate(
-        G_LEAN_SMALL, lse_base, lse_step, o_row_base, o_step, cutlass.Int32(int(n_splits) - 1), cutlass.Int32(int(n_splits)), None
+        group, lse_base, lse_step, o_row_base, o_step, cutlass.Int32(int(n_splits) - 1), cutlass.Int32(int(n_splits)), None
     )
     inv_den = cutlass.Float32(1.0) / cute.math.max(den, cutlass.Float32(1e-30))
     inv_den = cutlass.Float32(arith.select(all_dead.ir_value(), zero.ir_value(), inv_den.ir_value()))

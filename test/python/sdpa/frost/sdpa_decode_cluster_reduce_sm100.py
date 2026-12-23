@@ -336,6 +336,10 @@ CELLS = {
     "bf16-q2-u-s2-dense-causal": dict(s_q=2, split=2, page=0, pack=False, causal=True, kv_lens=False, q_lens_present=False, lens=(2048, 2048)),
     "bf16-q2-p-s4-causal-top-left": dict(s_q=2, split=4, causal="top-left", lens=(2048, 700)),
     "bf16-q1-p-s8-window": dict(s_q=1, split=8, causal=True, window_left=300, lens=(2048, 700, 100)),
+    # past the lean small group: the 16-split group of a non-portable cluster
+    "bf16-q1-p-s16": dict(s_q=1, split=16, declared=4096, lens=(4096, 2047)),
+    "bf16-q2-p-s12-causal": dict(s_q=2, split=12, causal=True, declared=3072, lens=(3072, 1027), q_lens=(2, 1)),
+    "bf16-q1-p-s16-short-live": dict(s_q=1, split=16, declared=4096, lens=(0, 1, 129, 1000, 4096)),
 }
 
 
@@ -653,10 +657,10 @@ def test_default_plan_takes_the_form_inside_the_recorded_bound(heads, users, dec
 @pytest.mark.parametrize(
     "change,match",
     [
-        (dict(split=16), "2 to 8 KV chunks"),
-        (dict(split=1), "2 to 8 KV chunks"),
+        (dict(split=32), "2 to 16 KV chunks"),
+        (dict(split=1), "2 to 16 KV chunks"),
     ],
-    ids=["split16", "unsplit"],
+    ids=["split32", "unsplit"],
 )
 def test_explicit_record_outside_the_form_is_declined(change, match):
     """A public record asking for the knob where the form does not exist is refused when the plan is built; the same record
@@ -678,14 +682,14 @@ def test_explicit_record_outside_the_form_is_declined(change, match):
 @pytest.mark.parametrize(
     "kwargs,match,width",
     [
-        (dict(split_kv=16), "2 to 8 KV chunks", D),
-        (dict(split_kv=1), "2 to 8 KV chunks", D),
+        (dict(split_kv=32), "2 to 16 KV chunks", D),
+        (dict(split_kv=1), "2 to 16 KV chunks", D),
         (dict(split_kv=4, use_pdl=True), "programmatic-dependent-launch", D),
         (dict(split_kv=4, has_sink=True), "does not carry a sink", D),
         (dict(split_kv=4, stats_log2=True), "does not carry a sink", D),
         (dict(split_kv=8), "multiples of 32", 200),
     ],
-    ids=["split16", "unsplit", "pdl", "sink", "log2-stats", "width200"],
+    ids=["split32", "unsplit", "pdl", "sink", "log2-stats", "width200"],
 )
 def test_standalone_request_outside_the_form_is_declined(kwargs, match, width):
     """The standalone adapter's twin of the row decline: typed, before any kernel is built."""
@@ -834,6 +838,9 @@ D128_SWAP_CELLS = {
     "bf16-h16x1-q1-s8-live16": dict(heads=(16, 1), s_q=1, split=8, lens=(2048, 777)),
     "bf16-h8x2-q2-s4-causal": dict(heads=(8, 2), s_q=2, split=4, causal=True, lens=(2048, 513), q_lens=(2, 1)),
     "bf16-h16x2-q1-s3-page32": dict(heads=(16, 2), s_q=1, split=3, page=32, declared=1536, lens=(1536, 700)),
+    "bf16-h16x1-q1-s16-live16": dict(heads=(16, 1), s_q=1, split=16, declared=4096, lens=(4096, 1777)),
+    "f16-h16x2-q1-s12-short-live": dict(dtype=torch.float16, heads=(16, 2), s_q=1, split=12, declared=3072, lens=(0, 1, 129, 1000, 3072)),
+    "bf16-h32x8-q1-s9": dict(heads=(32, 8), s_q=1, split=9, declared=2304, lens=(2304, 1500)),
 }
 
 
@@ -854,8 +861,9 @@ def test_d128_swap_ab_byte_identity_element_budget():
     """Byte identity over enough elements to see a one-ulp difference of the fold order (full caches, 2, 4 and 8 chunks)."""
     _device()
     compared = 0
-    for i, split in enumerate((2, 4, 8)):
-        runner = Runner(d=128, heads=(16, 2), page=16, s_q=1, lens=[2048] * 128, seed=500 + i)
+    for i, split in enumerate((2, 4, 8, 16)):
+        keys = 2048 * max(1, split // 8)
+        runner = Runner(d=128, heads=(16, 2), page=16, s_q=1, declared=keys, lens=[keys] * 128, seed=500 + i)
         order = list(range(128))
         two, _ = _d128_swap_run(runner, order, split, None)
         one, _ = _d128_swap_run(runner, order, split, True)
@@ -865,7 +873,7 @@ def test_d128_swap_ab_byte_identity_element_budget():
     assert compared >= 750_000
 
 
-@pytest.mark.parametrize("split", [2, 8])
+@pytest.mark.parametrize("split", [2, 8, 16])
 def test_d128_swap_ab_batch_invariance_and_replay(split):
     """In the in-launch form, a sequence alone, among 8 and among 64, reordered and duplicated keeps its O and Stats bytes,
     and eight fresh-workspace launches of one batch store the same bytes."""

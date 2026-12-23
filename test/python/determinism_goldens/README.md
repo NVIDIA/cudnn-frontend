@@ -485,6 +485,24 @@ recorded 148-SM unit bounds, at the plan's own split.
 | --- | --- | --- | --- |
 | SM100, 148 SMs (compute capability 10.0) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 8 "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py` | 9 D128 swap-AB device cells and 4 D128 swap-AB CPU cells passed, among 259 cells of the two files (2,368 passed, 9 skipped with the related decode suites) |
 
+### SM100 swap-AB in-launch reduction past 8 chunks (2026-12-23 PT)
+
+`CLUSTER_K_REDUCE=1` on the SM100 swap-AB decode tile now takes 2 to 16 chunks: past 8 the chunks of one unit form a
+non-portable cluster (up to 16 blocks) and fold with the separate pass's 16-split group. `sdpa/frost/sdpa_decode_cluster_reduce_sm100.py`
+(through `test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce`) adds cells to the D256 and D128 groups above: forward only,
+graph API, pinned engine and knob record, both forms against the float64 reference and byte for byte.
+
+| Group | Cells | What varies |
+| --- | --- | --- |
+| D256 numerics and two-form bytes | 3 | splits 12 and 16; 1 and 2 query tokens, causal; 3,072- and 4,096-key declarations; live lengths 0, 1, 129, 1,000, 1,027, 2,047 and 4,096 |
+| D128 swap-AB numerics and two-form bytes | 3 | splits 9, 12 and 16; head ratios 16/1 (sixteen live columns), 16/2 and 32/8; FP16 and BF16; live lengths 0, 1, 129, 1,000, 1,500, 1,777, 2,304, 3,072 and 4,096 |
+| D128 swap-AB element budget | 1 | 128 users x 16/2 heads at 2, 4, 8 and 16 chunks, full caches of 2,048 keys (4,096 at 16 chunks): 1,048,576 BF16 O elements |
+| D128 swap-AB batch invariance and replay | 1 | at 16 chunks, as the 2- and 8-chunk cells |
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100, 148 SMs (compute capability 10.0) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 6 "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_fwd_decode_live_columns_sm100.py` | 864 passed, 5 skipped |
+
 ### GDP `open_chunk` slots (2026-12-11)
 
 `linear_attention/frost/test_gdp_determinism.py` has `test_call_invariant_open_chunk` (fprop, BF16, two heads, K=128,
