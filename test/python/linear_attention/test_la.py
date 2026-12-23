@@ -6522,7 +6522,9 @@ def test_gdp_slot_call_holds_the_slot_buffers_to_their_declaration():
     bindings = [("initial_state", (3, 2, 64, 128), "float32")]
     assert slot_call_refusal(pool(3 * 16384), bindings, 0, size) is None and slot_call_refusal(pool(-1), bindings, 0, size) is None
     assert "initial_state is bound to storage of 81920 elements" in slot_call_refusal(pool(5 * 16384), bindings, 0, size)
-    assert "initial_state is bound through a view of another shape or axis order" in slot_call_refusal(pool(3 * 16384), bindings, 0, size, described=["initial_state"])
+    assert "initial_state is bound through a view of another shape or axis order" in slot_call_refusal(
+        pool(3 * 16384), bindings, 0, size, described=["initial_state"]
+    )
     q = [(4096, "bfloat16", here, 4096, (4, 2, 128), (256, 128, 1))]
     assert slot_call_refusal(q, [("q", (4, 2, 128), "bfloat16")], 0, size, described=["q"]) is None
 
