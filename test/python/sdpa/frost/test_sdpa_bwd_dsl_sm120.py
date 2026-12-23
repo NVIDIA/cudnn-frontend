@@ -1828,7 +1828,7 @@ def test_sdpa_bwd_dsl_sm120_det_2kernel_tails():
     rows past S_q are TMA zero-fill."""
 
     _run_case(s_q=1000, s_kv=999, head_dim=128, is_causal=True, deterministic=True)
-    _run_case(s_q=193, s_kv=161, head_dim=128, is_causal=True, deterministic=True)
+    _run_bitwise_case(s_q=193, s_kv=161, head_dim=128, is_causal=True, isolation=True, check_reference=True)
 
 
 @pytest.mark.L0

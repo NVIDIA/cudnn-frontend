@@ -1860,6 +1860,16 @@ serves every scale in [2^-64, 2^12], and for each value it writes the bytes the 
 built with that constant writes, amax included
 ([record](../../test/python/determinism_goldens/README.md#sm100sm103-d128-mxfp8-backward-runtime-attn_scale-2026-12-15-pt)).
 
+## SM120 causal two-kernel backward
+
+With `use_deterministic_algorithm=True`, the dense FP16 D128 split on
+`sdpa_bwd_sm120_f16_fused` preserves dQ, dK and dV bytes across replays
+and changes to another batch member's dO, including partial causal tiles
+on SM120. Causal dQ launches `(H_q, B, num_q_tiles)` with reversed
+`q_block` (when `num_q_tiles <= 65535`); each dQ tile still accumulates
+keys in ascending order. This does not establish invariance across plans
+or SM121 hardware.
+
 ## SM120 packed backward
 
 The native FP16/BF16 THD backward path through D256/GQA accumulates dQ with
