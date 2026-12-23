@@ -1573,7 +1573,7 @@ warpgroup's bias slot passes sustained warm stress.
 
 This covers dense, unpaged, unsplit, unpacked forward. An FP32 bias is served
 by the D512 body, not this owner. Other runtimes and cross-GPU byte identity
-are unverified; bias backward is unsupported. The bias-free specializations of
+are unverified; the forward checks do not cover backward. The bias-free specializations of
 this template compile to identical PTX, so their earlier results are unchanged.
 
 ## SM100 additive-bias and KV-mask forward
@@ -1604,9 +1604,18 @@ replay on SM120 (cc 12.0). The M128 path also passes sustained K/V stage-refill
 stress with its result-dependent stores before stage reuse.
 
 This covers unpaged, unpacked, unsplit forward with no physical origins;
-bias backward is unsupported. SM121 execution and cross-GPU, cross-plan or
+the forward checks do not cover backward. SM121 execution and cross-GPU, cross-plan or
 cross-runtime bitwise identity remain unverified. The coverage report records
 both tested DSL compiler flavors and the original stress failure.
+
+## SM120 per-batch bias backward
+
+With `use_deterministic_algorithm=True`, `sdpa_bwd_sm120_f16_fused`
+reproduces dQ, dK, dV and per-batch dBias bytes for dense FP16 D64,
+dense FP16/BF16 D128, causal BF16 D128, and dense BF16 D128 with FP32
+dBias on SM120. A shared bias with multiple batches requires a reduction
+and is rejected in deterministic mode when dBias is requested. Batch
+invariance and SM121 execution are unverified by these replay tests.
 
 ## SM120 paged SDPA
 
