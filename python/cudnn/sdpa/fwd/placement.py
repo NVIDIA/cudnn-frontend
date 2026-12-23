@@ -156,6 +156,11 @@ so that rule now needs 512 keys. A 192-cell ABBA ledger (120 fit cells and a 72-
 b 1-32, groups 1-16, KV 768-100k, pages 16-64) placed 0.397 / 0.413 of the backend's time on 9.24 / 9.30: 146 cells led at 0.297 / 0.313
 (worst 0.887 / 0.966) and no cell exceeded 1.011 / 1.032 (holdout alone 0.505 / 0.522). THD decode-shaped graphs key as
 unpacked in the placement table: the decode tile is dense-only.
+One-row THD queries (s_q == 1) trail on the unpacked tile, but GQA graphs lead on the packed KV split while b * h_kv stays within
+SM120_PAGED_THD_SQ1_MAX_UNITS (D64 64, D128 32), with the split rule's cache floors (study sm120_paged_thd_sq1_20261223, RTX PRO 6000
+Server, cuDNN 9.30.0.32, CUDA-graph replay, 416 cells: groups 3-8, b 1-64, KV 1k-64k, page 16). Led cells ran 0.07-0.85 (D64) /
+0.12-0.62 (D128) of the backend's time. Past the bound D64 ran 0.92-1.31 and D128 at 64 units 0.58-2.21; D128 caches under the
+split floor (1k keys) ran faster but stay trailed with the floor.
 Heads past D128 (D192, D192xV128, D256xV128 on the general tile, D256 on the D256 tile) follow ``_sm120_paged_thd_wide_lead``
 (study sm120_paged_thd_wide_20261208, same GPU and backends, 409 / 369 cells: s_q 16-32768, b 1-16, KV 512-131k, windows 128 /
 512 / 1024, sinks). They lead from 64 query rows once the units fill half the SMs; 246 / 214 cells led at 0.30-1.05 of the
@@ -913,6 +918,8 @@ SM120_PAGED_THD_PACK_WIDE_MAX_SQ = 32  # GQA D128 leads a filled packed launch o
 SM120_PAGED_THD_PACK_WIDE_MIN_GROUP = 4  # ... with at least this many query heads sharing each KV head
 SM120_PAGED_THD_SPLIT_MAX_UNITS = 64  # fewer 128-row units than this (packed or not) split KV on the general tile and lead ...
 SM120_PAGED_THD_SPLIT_WIDE_MIN_KV = 2048  # ... over SM120_PAGED_THD_SHORT_MIN_KV keys at D64 and this many at D128
+# One-row THD queries lead on the packed KV split up to this many b * h_kv units, by head dim (module docstring).
+SM120_PAGED_THD_SQ1_MAX_UNITS = {64: 64, 128: 32}
 
 
 def _sm120_paged_thd_split_lead(facts, units: int) -> bool:
@@ -1005,7 +1012,11 @@ def _sm120_paged_dense_q_lead(facts) -> bool:
 def _sm120_paged_thd_lead(facts) -> bool:
     """Whether FROST leads a THD-query, paged-KV half graph on SM120 (module docstring)."""
     if facts.s_q < 2:
-        return False
+        # The unpacked tile trails one-row queries; the packed split leads only small launches.
+        units = facts.b * facts.h_kv
+        if facts.h_q == facts.h_kv or not pack_gqa_supported(facts.h_q, facts.h_kv, SM120_PAGED_THD_Q_TILE, requires_divisible=False):
+            return False
+        return units <= SM120_PAGED_THD_SQ1_MAX_UNITS.get(facts.d_qk, 0) and _sm120_paged_thd_split_lead(facts, 0)
     if max(facts.d_qk, facts.d_v) > SM120_PAGED_THD_WIDE_HEAD:
         return _sm120_paged_thd_wide_lead(facts)
     narrow = max(facts.d_qk, facts.d_v) <= SM120_PAGED_THD_NARROW_HEAD

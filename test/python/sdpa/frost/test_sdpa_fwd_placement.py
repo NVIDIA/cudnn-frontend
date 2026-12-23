@@ -856,7 +856,8 @@ def test_sm120_mxfp8_placement_leads_everywhere(over):
 
 @pytest.mark.L0
 def test_sm120_paged_thd_half_placement_properties():
-    """SM120 THD queries over paged K/V on the half general tile. Decode rows trail; short queries lead only unmasked, and at D128
+    """SM120 THD queries over paged K/V on the half general tile. Decode rows lead only packed, unmasked and within the small-launch
+    bound, and a bigger batch never turns their trail into a lead; short queries lead only unmasked, and at D128
     only packed or as a launch small enough to split KV; a bigger batch never turns their trail into a lead; a smaller GPU never
     turns a trail into a lead; and a backend engine measured fast never makes FROST lead where a slower one trails."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
@@ -877,7 +878,10 @@ def test_sm120_paged_thd_half_placement_properties():
             row = [at(engine, s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, window_left=window, has_sink=sink) for b in batches]
             where = f"h{h_q}/{h_kv} kv{s_kv} d{d} window {window} sink {sink} q{q} behind {engine}"
             if q == 1:
-                assert not any(row), f"{where}: a decode row leads"
+                for b, lead in zip(batches, row):
+                    small = b * h_kv <= placement.SM120_PAGED_THD_SQ1_MAX_UNITS.get(d, 0)
+                    assert not lead or (h_q > h_kv and window is None and not sink and small), f"{where} b{b}: a decode row leads"
+                assert row == sorted(row, reverse=True), f"{where}: a bigger batch turns a decode trail into a lead"
             if q <= short:
                 packed_d128 = q <= placement.SM120_PAGED_THD_PACK_WIDE_MAX_SQ and h_q // h_kv >= placement.SM120_PAGED_THD_PACK_WIDE_MIN_GROUP
                 assert not any(row) or (window is None and not sink), f"{where}: a masked short query leads"
