@@ -69,8 +69,9 @@ def build_spec(api):
     else:
         operands.append(None)
         geometry.append(None)
-    # A graph declares the sink's head pitch (_sm80_sink_stride); a standalone carrier must be contiguous.
-    sink_stride = getattr(api, "_sm80_sink_stride", None) or 1
+    # A graph declares the sink's head pitch (_sm80_sink_stride, 0 broadcasts one value); a standalone carrier must be contiguous.
+    declared_sink_stride = getattr(api, "_sm80_sink_stride", None)
+    sink_stride = 1 if declared_sink_stride is None else declared_sink_stride
     for enabled, count, dtype, stride in (
         (api.seq_kv_lens_present, api.batch_size + int(api.cu_seq_kv_lens), "int32", 1),
         (api.seq_q_lens_present, api.batch_size + int(api.cu_seq_q_lens), "int32", 1),

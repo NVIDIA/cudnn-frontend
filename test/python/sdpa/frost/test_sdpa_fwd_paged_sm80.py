@@ -87,8 +87,13 @@ def test_native_paged_adapter_rebind_replay(
         return [q, *pools, o, stats, klens, qlens, kt, vt], backing_o, backing_l
 
     buffers, ob, lb = allocate()
-    sink_raw = torch.empty(h * sink_stride, device="cuda", dtype=torch.float32) if has_sink else None
-    sink = sink_raw[::sink_stride] if has_sink else None
+
+    def make_sink():
+        # Stride 0 broadcasts element 0; the backing keeps h floats so the binding sees distinct tail values.
+        raw = torch.empty(h * max(sink_stride, 1), device="cuda", dtype=torch.float32)
+        return raw, (raw[:1].expand(h) if sink_stride == 0 else raw[::sink_stride])
+
+    sink_raw, sink = make_sink() if has_sink else (None, None)
     q, k, v, o, stats, klens, qlens, kt, vt = buffers
     descs = []
     for name, tensor in zip(("q", "k", "v", "o"), (q, k, v, o)):
@@ -200,8 +205,7 @@ def test_native_paged_adapter_rebind_replay(
         if binding:
             buffers, ob, lb = allocate()
             if has_sink:
-                sink_raw = torch.empty(h * sink_stride, device="cuda", dtype=torch.float32)
-                sink = sink_raw[::sink_stride]
+                sink_raw, sink = make_sink()
         q, k, v, o, stats, klens, qlens, kt, vt = buffers
         graph = torch.cuda.CUDAGraph()
         origin_buffers = [torch.empty(b + 1, dtype=torch.int64, device="cuda") for _ in range(3)] if graph_mode and thd else []
@@ -222,8 +226,12 @@ def test_native_paged_adapter_rebind_replay(
                         buf.copy_(torch.tensor([x * stride for x in starts] + [cap * stride], dtype=torch.int64, device="cuda"))
                 q.mul_(-0.7)
                 if has_sink:
-                    sink_raw.fill_(float("nan"))
-                    sink.copy_(torch.linspace(-5 + phase, 5 + binding, h, device="cuda"))
+                    if sink_stride == 0:
+                        sink_raw.copy_(torch.arange(h, device="cuda", dtype=torch.float32) * 7 + 100)
+                        sink_raw[0] = -1.5 + phase - binding
+                    else:
+                        sink_raw.fill_(float("nan"))
+                        sink.copy_(torch.linspace(-5 + phase, 5 + binding, h, device="cuda"))
                     if sink_endpoints:
                         sink[0::4] = -float("inf")
                         sink[1::4] = float("inf")
@@ -373,9 +381,11 @@ def test_native_paged_adapter_rebind_replay(
 
 
 @pytest.mark.parametrize("splits", [1, 2])
+@pytest.mark.parametrize("sink_stride", [3, 0], ids=["pitch3", "broadcast"])
 @pytest.mark.parametrize("dims", [(64, 64), (128, 128)])
-def test_native_dense_paged_strided_sink(dims, splits, cudnn_handle, monkeypatch):
-    """A dense-Q graph reads the sink at its declared head pitch (three floats here, the gaps NaN), unsplit and through the split combine."""
+def test_native_dense_paged_strided_sink(dims, sink_stride, splits, cudnn_handle, monkeypatch):
+    """A dense-Q graph reads the sink at its declared head pitch, unsplit and through the split combine: pitch 3 with NaN gaps,
+    and pitch 0, which broadcasts element 0 over backing storage whose other elements are large finite values."""
     knobs = {cudnn.knob_type.PACK_GQA: 0, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.SCHED_POLICY: 0}
     test_native_paged_adapter_rebind_replay(
         (*dims, 16, "HND", "NHD", "br"),
@@ -388,7 +398,7 @@ def test_native_dense_paged_strided_sink(dims, splits, cudnn_handle, monkeypatch
         graph_knobs=knobs,
         split_kv=splits,
         has_sink=True,
-        sink_stride=3,
+        sink_stride=sink_stride,
     )
 
 
@@ -572,3 +582,20 @@ def test_native_thd_paged_sink_endpoints(dtype, graph_mode, dims, cudnn_handle, 
         has_sink=True,
         sink_endpoints=True,
     )
+
+
+def test_native_dense_negative_sink_stride_declines(cudnn_handle):
+    """A sink declared at a negative head pitch is refused before a dense SM80 plan is formed."""
+    b, h, s, d = 1, 4, 64, 64
+    io = cudnn.data_type.BFLOAT16
+    fe = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT, handle=cudnn_handle)
+    q, k, v = (fe.tensor(name=n, dim=(b, h, s, d), stride=(h * s * d, s * d, d, 1), data_type=io) for n in ("q", "k", "v"))
+    sink = fe.tensor(name="sink", dim=(1, h, 1, 1), stride=(h, -1, 1, 1), data_type=cudnn.data_type.FLOAT)
+    out, _ = fe.sdpa(q=q, k=k, v=v, name="dense", sink_token=sink, attn_scale=1 / math.sqrt(d), generate_stats=False, use_causal_mask=True)
+    out.set_output(True).set_data_type(io).set_dim((b, h, s, d)).set_stride((h * s * d, s * d, d, 1))
+    fe.validate()
+    fe.build_operation_graph()
+    fe.create_execution_plans([cudnn.heur_mode.A])
+    with pytest.raises(Exception, match="sink head stride"):
+        select_engine(fe, half_engine_names("sm80"))
+        fe.build_plans()

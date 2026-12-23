@@ -8756,6 +8756,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 "SM80 paged KV requires per-request KV lengths",
             )
         self._not_implemented_error_if(self.gate_desc is not None, "epilogue gate fusion is served by the SM107 d256 SDPA engines only")
+        declared_sink_stride = getattr(self, "_sm80_sink_stride", None)
+        self._value_error_if(declared_sink_stride is not None and declared_sink_stride < 0, "SM80 sink head stride must be nonnegative")
         for desc in (self.q_desc, self.k_desc, self.v_desc, self.o_desc):
             self._value_error_if(
                 desc.ndim != 4,
