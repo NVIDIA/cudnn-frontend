@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Half Q stays half when native D128 reads independently typed FP8 K/V."""
+"""Half Q stays half when native D128 / D64 reads independently typed FP8 K/V."""
 
 import itertools
 
@@ -253,7 +253,7 @@ def test_nvfp4_conversion_all_encodings(qdtype):
 _MULTI_Q = "sdpa_fwd_sm100_d128_multi_q"
 
 
-def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed):
+def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed, d=128):
     """Half-Q causal prefill over K/V stored as ``kv_dtype``, and the same graph over the K/V values widened to bf16.
 
     Returns ``(launch, outputs, widened_outputs, plan)``: ``launch`` runs the FP8 graph's multi-Q plan; the widened graph runs
@@ -261,7 +261,6 @@ def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed):
     import cudnn
 
     g = torch.Generator(device="cuda").manual_seed(seed)
-    d = 128
     q = torch.randn(b, hq, s_q, d, device="cuda", dtype=torch.bfloat16, generator=g)
     if page:
         pages = b * (s_kv // page)
@@ -327,11 +326,12 @@ def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed):
 @pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103 mixed KV")
 @pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"])
 @pytest.mark.parametrize("page", [0, 64], ids=["dense", "paged64"])
-def test_multi_q_fp8_kv_stores_the_widened_half_bytes(kv_dtype, page):
+@pytest.mark.parametrize("d", [64, 128], ids=["d64", "d128"])
+def test_multi_q_fp8_kv_stores_the_widened_half_bytes(kv_dtype, page, d):
     """The multi-Q body's converter warpgroup widens each raw FP8 K/V slot exactly, so its O and Stats bytes equal the same plan
     over the widened half K/V (independent of the converter). Five KV tiles per query tile refill both raw slots and both half
     stages; GQA 4, causal, ragged-free."""
-    launch, out, wide, plan = _multi_q_prefill(kv_dtype, 2, 640, 640, 8, 2, page, seed=31)
+    launch, out, wide, plan = _multi_q_prefill(kv_dtype, 2, 640, 640, 8, 2, page, seed=31, d=d)
     for _ in range(3):
         for t in out.values():
             t.fill_(torch.nan)
