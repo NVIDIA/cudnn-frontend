@@ -624,7 +624,16 @@ B200 / B300 1000 W / 1100 W: 288 lattice cells (d64 / d128 / d256, groups 1 / 3 
 b 1-16, S_kv 4096-65552) and a 72-cell seeded holdout off the lattice (groups 2 / 6 / 8 / 16 at fresh head counts, S_q 2-14, b 2-12,
 S_kv 3000-100000). The 208 train cells whose default changed (backend -> FROST) came to 0.102 / 0.098 of the backend
 (geomean B200 / B300, worst 0.762 / 0.786); the holdout's 59 changed cells, scored once, to 0.127 / 0.122 (worst 0.678 /
-0.586). Graphs no prefix or split lead covers keep the backend: groups 3 / 5 / 6, d128 group 16, d128 MHA at S_q 1.
+0.586). Graphs no prefix or split lead covers keep the backend: d128 group 16, d128 MHA at S_q 1.
+Groups 3 / 5 / 6 / 7 (study gqa356_nonpow2_paged_20261222): the paged split, multi-Q and lookahead bodies pack a group the
+128-row tile does not divide whole (``128 // G`` tokens per tile, dead tail rows), so the split choosers and this prefix rule
+(groups 3-7 up to S_q 128; at S_q 1 the paged d128 split is not offered) take them. FlashInfer's exact paged declaration, B200 1000 W, cuDNN
+9.30.0.32: 360 lattice cells (d64 / d128 / d256, heads 24/8, 40/8, 48/8, 56/8, 12/2, 32/8 control, S_q 1-64, b 1-16) came to
+7.7-10.9x (d64), 4.6-5.9x (d128) and 4.8-6.6x (d256) faster than develop by group geomean, the G4 control flat; a GB300
+transfer to 3.5-9.9x. 120 d128 prefix cells (S_q 1-2048, b 1-64): groups 3-7 2.1-2.3x faster than develop by geomean; at S_q
+128, b >= 4 packed multi-Q ran 1.3-1.9x faster than the backend. Past one tile (S_q 512, 2048) packed multi-Q ran 0.97-1.29x the
+backend's time, so those trail. A 270-cell holdout at fresh head pairs (36/12, 20/4, 30/5, 28/4, 60/10, 16/4 control; S_q 1-1000,
+b 2-32), scored once: the 139 changed cells came to 0.213 of develop's time (geomean), worst 1.045.
 
 SM100 paged bf16 d128 full squares (2026-10-25, ``_sm100_paged_full_square``): Q = KV per graph (full paged prefill),
 b 1-4, page 16, head-major in-page K, causal, no window / sink: GQA 4 / 8 / 16 lead for 1024 <= S <= 8192. A
@@ -2471,7 +2480,8 @@ def _sm100_paged_gqa_prefill(facts) -> bool:
 
 
 def _sm100_paged_d128_prefix(facts) -> bool:
-    """cc 10.0 / 10.3 paged bf16 d128 GQA prefix, S_q < S_kv, exact declaration with or without a total-Q (module docstring)."""
+    """cc 10.0 / 10.3 paged bf16 d128 GQA prefix, S_q < S_kv, exact declaration with or without a total-Q (module docstring).
+    Groups 3-7 lead up to one 128-token tile, where single-Q (S_q = 1) and multi-Q pack them whole."""
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     return (
         facts.device_cc in SM100_PAGED_D128_PREFILL_CCS
@@ -2479,7 +2489,7 @@ def _sm100_paged_d128_prefix(facts) -> bool:
         and not facts.shape_overrides
         and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and (facts.d_qk, facts.d_v) == (128, 128)
-        and group in (4, 8, 16)
+        and (group in (4, 8, 16) or (3 <= group <= 7 and facts.s_q <= 128))
         and 1 <= facts.b <= SM100_PAGED_D128_PREFIX_MAX_B
         and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1]
         and (facts.s_q >= 16 or (facts.thd and facts.s_kv >= SM100_PAGED_D128_PREFIX_SHORT_MIN_KV))

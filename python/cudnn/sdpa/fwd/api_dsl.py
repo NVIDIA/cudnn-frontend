@@ -2223,11 +2223,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         )
 
     def _decode_tile_pack_g_divisor(self, cga: Optional[int] = None) -> bool:
-        """Whether the half D128 decode tile compiles its divisor PackGQA form (``config_common.decode_tile_packs_whole``) at
+        """Whether the half D64 / D128 decode tile compiles its divisor PackGQA form (``config_common.decode_tile_packs_whole``) at
         width ``cga`` (default: the requested one).  False for a group that divides the tile, where both forms pack it whole."""
         cga = self.cga if cga is None else cga
         b, h_q, h_kv = int(self.q_desc.shape[0]), int(self.q_desc.shape[1]), int(self.k_desc.shape[1])
-        if self._device_cc == (10, 7) or self._fp8 or self.thd or not self.pack_gqa or self.flavor != _SM100_DECODE_FLAVOR or cga != 1:
+        if self._device_cc == (10, 7) or self._fp8 or self.thd or not self.pack_gqa or self.flavor not in (_SM100_DECODE_FLAVOR, (64, 64)) or cga != 1:
             return False
         if 128 % (h_q // h_kv) == 0:
             return False
@@ -3388,6 +3388,31 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and getattr(getattr(self, "_selected_kernel", None), "implementation", _MULTI_Q) == _MULTI_Q
                 and _multi_q_packs_whole(int(h_qo) // int(h_kv), thd=self.thd, paged=self.paged, split_kv=self.split_kv or 1)
             )
+            from .kernels.sm100.d128_f16_single_q.contract import NAME as _SINGLE_Q
+
+            # A CGA 1 THD split lowers onto the SM100 / SM103 half single-Q body, which packs the whole group on its D64 and D128 flavors.
+            _single_q_whole = (
+                not self._fp8
+                and self._device_cc != (10, 7)
+                and self.flavor in ((64, 64), (128, 128))
+                and self.thd
+                and _width == 1
+                and (self.split_kv or 1) > 1
+                and not self.batch_invariant
+                and getattr(getattr(self, "_selected_kernel", None), "implementation", _SINGLE_Q) == _SINGLE_Q
+            )
+            from .kernels.sm100.d256_f16_lookahead.contract import NAME as _LOOKAHEAD, packs_whole_group as _d256_packs_whole
+
+            # The SM100 / SM103 half D256 lookahead body packs a group the tile does not divide whole on paged THD.
+            _d256_whole = (
+                not self._fp8
+                and self._device_cc != (10, 7)
+                and self.flavor == (256, 256)
+                and getattr(getattr(self, "_selected_kernel", None), "implementation", _LOOKAHEAD) == _LOOKAHEAD
+                and _d256_packs_whole(
+                    int(h_qo) // int(h_kv), thd=self.thd, paged=self.paged, batch_invariant=bool(self.batch_invariant), epilogue_gate=self.gate_desc is not None
+                )
+            )
             self._value_error_if(
                 not pack_gqa_supported(
                     int(h_qo),
@@ -3397,6 +3422,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                     requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", _default_divisible)
                     and not (self._device_cc != (10, 7) and not self._fp8 and not self.thd and self.flavor == _SM100_DECODE_FLAVOR and _width == 1)
                     and not _multi_q_whole
+                    and not _single_q_whole
+                    and not _d256_whole
                     or self._decode_tile_pack_g_divisor(_width),
                 )
                 and not (self._device_cc == (10, 7) and self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))),

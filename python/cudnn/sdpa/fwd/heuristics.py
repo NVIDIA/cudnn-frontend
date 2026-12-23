@@ -2840,7 +2840,10 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
         return _sm90_paged_thd_packed(caps, facts)
     if caps.sm_lo == 120:
         return _sm120_thd_packed(caps, facts)
+    from .kernels.sm100.d128_f16_multi_q.contract import packs_whole_group as _multi_q_packs_whole
+
     native_half = _sm100_f16(caps, facts) or _sm107_paged_half(caps, facts)
+    group = facts.h_q // facts.h_kv if facts.h_kv else 0
     return (
         native_half
         and (facts.d_qk, facts.d_v) == (128, 128)
@@ -2853,7 +2856,11 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
         # (packed matched or beat unpacked on all 72 measured cases, e.g. 1.58 -> 0.94). So does cc 10.7
         # paged THD with GQA16 (216 SMs, cuDNN 9.26 / 9.27, CUDA-graph replay, with or without a sink): unpacked
         # cga2 2.8 ms against the packed set's 0.22 ms at b128 64/4 q 1 / 4 / 8 KV 2k (page 16 and 128), 184 vs 43 us at b24 mixed.
-        and facts.h_q // facts.h_kv in ((2, 4, 8, 16) if _sm100_f16(caps, facts) and not facts.has_paged_kv else (4, 8, 16))
+        and (
+            group in ((2, 4, 8, 16) if _sm100_f16(caps, facts) and not facts.has_paged_kv else (4, 8, 16))
+            # SM100 paged: multi-Q packs a group the tile does not divide whole.
+            or (_sm100_f16(caps, facts) and facts.has_paged_kv and _multi_q_packs_whole(group, thd=True, paged=True, split_kv=1))
+        )
     )
 
 
@@ -2875,6 +2882,20 @@ def _sm100_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
     )
 
 
+def _sm100_paged_multi_q_whole_pack(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]) -> bool:
+    """Paged THD d128 prefill on the SM100 half row whose unsplit multi-Q body packs a group the tile does not divide whole."""
+    from .kernels.sm100.d128_f16_multi_q.contract import packs_whole_group
+
+    g = facts.h_q // facts.h_kv if facts.h_kv else 0
+    split = (knobs.split_kv if knobs else None) or 1
+    return (
+        _sm100_f16(caps, facts)
+        and facts.has_paged_kv
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and packs_whole_group(g, thd=facts.thd, paged=True, split_kv=split)
+    )
+
+
 def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs] = None, tile_m: int = 128) -> bool:
     """``pack_gqa_requires_divisible`` as the row prefers it. Where the Rubin policy row's owner packs a whole group that leaves
     dead tail rows, the plan offers packing for such a group only on decode-shaped graphs, whose S_q tokens fit one cluster of
@@ -2890,7 +2911,7 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
         if not caps.is_fp8:
             # The SM100 half row and its owners: mask-free THD prefill, whose multi-Q body packs the whole group at every length;
             # elsewhere decode-shaped graphs only (S_q tokens within one tile).
-            return not _sm100_mask_free_thd_pack(caps, facts) and facts.s_q > tile_m // g
+            return not (_sm100_mask_free_thd_pack(caps, facts) or _sm100_paged_multi_q_whole_pack(caps, facts, knobs)) and facts.s_q > tile_m // g
         # The SM100 FP8 bodies leave the choice to the packed-win test on the D128 / D256 flavors (the measured ones) for decode-shaped
         # graphs (S_q tokens within one cluster's packed rows), except where the split model would split a windowed packed
         # launch: it counts the whole cache, not the window the kernel walks.
@@ -3855,7 +3876,8 @@ def paged_d256_prefix_launch(caps: Capabilities, facts) -> Optional[_SplitKvLaun
 
 
 SM100_PAGED_PACKED_SPLIT_CGA = {(64, 64): 1, (256, 256): 2}  # SM100/103 paged half packed split: D64 decode tile, D256 pair
-SM100_PAGED_PACKED_SPLIT_GROUPS = (2, 4, 8, 16)
+# GQA groups up to this many heads; each must pack on the flavor (_pack_gqa_group > 1), so D256 declines groups 3 / 5 / 7.
+SM100_PAGED_PACKED_SPLIT_MAX_GROUP = 16
 # Declared S_q range measured (B200 study sm100_paged_d64_d256_prefill_20261111; 1-15: study sm100_paged_short_declared_q_20261211)
 SM100_PAGED_PACKED_SPLIT_Q = (1, 1024)
 SM100_PAGED_PACKED_SPLIT_KV = (2048, 131072)  # declared S_kv range measured (to 131072: study paged_thd_long_kv_split_20261127)
@@ -3917,7 +3939,7 @@ def _sm100_paged_packed_wave_split(caps: Capabilities, facts) -> int:
         and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)  # the measured dtype, as the D128 split rule
         and facts.h_kv > 0
         and facts.h_q % facts.h_kv == 0
-        and facts.h_q // facts.h_kv in SM100_PAGED_PACKED_SPLIT_GROUPS
+        and 1 < facts.h_q // facts.h_kv <= SM100_PAGED_PACKED_SPLIT_MAX_GROUP
         and facts.causal
         and facts.bottom_right
         and facts.window_left is None
@@ -4079,7 +4101,8 @@ def sm100_paged_d128_split_class(facts) -> Tuple[int, bool]:
     """(2, packing) when the declared class splits (the kernel picks the count), else (1, False); packing: strictly fewer Q tiles. One-tile
     chunks split packed, or unpacked within one wave of units (the multi-Q tile wins past it); longer ones need two partitions per unit."""
     group, one_tile = facts.h_q // facts.h_kv, facts.s_q <= 128
-    pack = group > 1 and _ceil_div(facts.s_q * group, 128) * facts.h_kv < _ceil_div(facts.s_q, 128) * facts.h_q
+    # Whole-group tiles hold 128 // G tokens (dead tail rows when G does not divide 128).
+    pack = group > 1 and _ceil_div(facts.s_q, 128 // group) * facts.h_kv < _ceil_div(facts.s_q, 128) * facts.h_q
     units, sm_count = _d128_thd_split_units(facts, group if pack else 1), facts.device_sm_count or 128
     fits = (pack or units <= sm_count) if one_tile else 2 * units <= (3 if facts.s_kv >= 4096 else 1) * sm_count
     capped = not one_tile and (facts.s_kv > 16384 or group == 16) and _ceil_div(2 * units, sm_count) > 2
@@ -4182,7 +4205,7 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         and 4 <= facts.h_q <= 64
         and facts.h_kv > 0
         and facts.h_q % facts.h_kv == 0
-        and facts.h_q // facts.h_kv in (1, 2, 4, 8, 16)
+        and (facts.h_q // facts.h_kv in (1, 2, 4, 8, 16) or (caps.sm_lo == 100 and facts.h_q // facts.h_kv <= 16))
         and facts.page_size in (SM100_PAGED_D128_WIDE_PAGES if wide else (16, 128) if caps.sm_lo == 100 else (16,))
         and facts.causal
         and facts.bottom_right
@@ -4195,7 +4218,9 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     if not (d128 or _sm107_paged_d64_split_domain(caps, facts)):
         return 1, False
     if caps.sm_lo == 100:
-        return sm100_paged_d128_split_class(facts)
+        splits, pack = sm100_paged_d128_split_class(facts)
+        # A group the tile does not divide splits packed, or unpacked within one Q tile (past it the unpacked split trailed).
+        return (splits, pack) if pack or 128 % (facts.h_q // facts.h_kv) == 0 or facts.s_q <= 128 else (1, False)
     # Rubin budget from the same declared packed-token capacity bound as Blackwell.
     # Never read runtime sequence lengths here.
     kv_tiles = _ceil_div(facts.s_kv, 128)
