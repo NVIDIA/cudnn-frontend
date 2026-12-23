@@ -802,16 +802,17 @@ class TemplateParams:
     runtime_scale: bool = False
 
 
-# The measured whole-group band: decode / MTP graphs (declared S_q 1-16, a THD envelope included) with equal Q/K and V head dims,
-# left-windowed or not, pack a group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past
-# (64 // G) * G dead. A widened right band, unequal head dims and longer graphs keep the divisor pack gcd(G, 64), which leaves no
-# dead rows.
-PACK_WHOLE_S_Q = (1, 1 << 20)
+# The measured whole-group band: decode / MTP graphs (declared S_q 1-16, a THD envelope included), and THD queries over paged K/V
+# at any length, with equal Q/K and V head dims, left-windowed or not, pack a group that does not divide the 64-row tile whole,
+# 64 // G tokens per tile, the rows past (64 // G) * G dead. A widened right band, unequal head dims and other longer graphs keep
+# the divisor pack gcd(G, 64), which leaves no dead rows.
+PACK_WHOLE_S_Q = (1, 16)
 
 
-def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, right_widened: bool, tile_m: int = TILE_M) -> bool:
+def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, right_widened: bool, tile_m: int = TILE_M, paged_thd: bool = False) -> bool:
     """Whether PackGQA packs the whole non-dividing group (the adapter, engines and heuristics ask this)."""
-    return 1 < qh_per_kh <= tile_m and tile_m % qh_per_kh != 0 and PACK_WHOLE_S_Q[0] <= s_q <= PACK_WHOLE_S_Q[1] and d_qk == d_v and not right_widened
+    in_band = PACK_WHOLE_S_Q[0] <= s_q and (paged_thd or s_q <= PACK_WHOLE_S_Q[1])
+    return 1 < qh_per_kh <= tile_m and tile_m % qh_per_kh != 0 and in_band and d_qk == d_v and not right_widened
 
 
 def pack_group(qh_per_kh: int, pack_whole: bool, tile_m: int = TILE_M) -> int:

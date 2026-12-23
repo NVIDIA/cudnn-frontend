@@ -1449,7 +1449,9 @@ def sm90_packs_whole_group(facts: "ga.SdpaGraphFacts") -> bool:
     return (
         facts.h_kv > 0
         and facts.h_q % facts.h_kv == 0
-        and packs_whole_group(facts.h_q // facts.h_kv, facts.s_q, facts.d_qk, facts.d_v, facts.right_band_widening)
+        and packs_whole_group(
+            facts.h_q // facts.h_kv, facts.s_q, facts.d_qk, facts.d_v, facts.right_band_widening, paged_thd=bool(facts.thd and facts.has_paged_kv)
+        )
     )
 
 
