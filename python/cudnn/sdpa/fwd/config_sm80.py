@@ -81,9 +81,12 @@ def default_tile_n(d_qk: int, d_v: int, s_q: int, thd: bool, tile_m: int) -> int
     """The KV tile the adapter runs when the graph requests none; the split-KV planner reads the same rule.
 
     At D256 the 64-key double buffers still occupy 128 KiB. The short-d256 64-row Q tile pairs with 32-key buffers to reduce
-    that total to 64 KiB.
+    that total to 64 KiB. Dense prefill in the qwen envelope also runs 32-key buffers: at 64 keys the 255-register body spills
+    in its KV loop.
     """
     if not thd and d_qk == d_v == 256 and s_q <= 128 and tile_m == 64:
+        return 32
+    if not thd and s_q > 128 and pick_flavor(d_qk, d_v) == "qwen":
         return 32
     return FLAVOR_CFGS[pick_flavor(d_qk, d_v)].TILE_N
 
