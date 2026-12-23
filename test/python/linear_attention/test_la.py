@@ -5384,22 +5384,23 @@ def test_gdp_span_call_graph_executed_directly_refuses_other_operands(backend, m
         flat_state = torch.full((state.numel() + 8,), 3.0, device="cuda")
         flat_piece = torch.full((piece.numel() + 8,), 5.0, device="cuda")
         guards = (guard_state, guard_piece, flat_state, flat_piece)
+        bound, dense = "must be bound as", "16-byte aligned"
         swaps = {
-            "one state row": (state, guard_state[1:2]),
-            "one piece row": (piece, guard_piece[1:2]),
-            "a narrower piece": (piece, guard_piece[1:3, :, :128]),
-            "state rows two apart": (state, guard_state[::2]),
-            "piece rows two apart": (piece, guard_piece[::2]),
-            "a bf16 state": (state, guard_state[1:3].bfloat16()),
-            "an fp16 piece": (piece, guard_piece[1:3].half()),
-            "a state 4 bytes off alignment": (state, flat_state[1 : 1 + state.numel()].view_as(state)),
-            "a piece 4 bytes off alignment": (piece, flat_piece[1 : 1 + piece.numel()].view_as(piece)),
-            "one position": (positions, positions[:1]),
-            "int32 positions": (positions, positions.int()),
+            "one state row": (state, guard_state[1:2], f"initial_state {bound}"),
+            "one piece row": (piece, guard_piece[1:2], f"open_piece {bound}"),
+            "a narrower piece": (piece, guard_piece[1:3, :, :128], f"open_piece {bound}"),
+            "state rows two apart": (state, guard_state[::2], f"initial_state of a span call must be dense and {dense}"),
+            "piece rows two apart": (piece, guard_piece[::2], f"open_piece must be dense and {dense}"),
+            "a bf16 state": (state, guard_state[1:3].bfloat16(), f"initial_state {bound}"),
+            "an fp16 piece": (piece, guard_piece[1:3].half(), f"open_piece {bound}"),
+            "a state 4 bytes off alignment": (state, flat_state[1 : 1 + state.numel()].view_as(state), dense),
+            "a piece 4 bytes off alignment": (piece, flat_piece[1 : 1 + piece.numel()].view_as(piece), dense),
+            "one position": (positions, positions[:1], f"positions {bound}"),
+            "int32 positions": (positions, positions.int(), f"positions {bound}"),
         }
-        for label, swap in swaps.items():
-            with pytest.raises(ValueError):
-                execute_recorded(held, [swap])
+        for label, (old, new, message) in swaps.items():
+            with pytest.raises(ValueError, match=message):
+                execute_recorded(held, [(old, new)])
             assert all(bool((t == t.flatten()[0]).all()) for t in guards), label
             assert_bitwise(f"the output after {label}", o, want)
             assert_bitwise(f"the bound state after {label}", state, start)
