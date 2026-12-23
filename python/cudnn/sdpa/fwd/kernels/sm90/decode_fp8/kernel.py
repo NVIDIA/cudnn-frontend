@@ -357,25 +357,40 @@ class SM90DecodeFp8:
         tk_s, tk_g = cute.nvgpu.cpasync.tma_partition(ak, *part, cute.zipped_divide(sk, (box, D)), gk)
         tv_s, tv_g = cute.nvgpu.cpasync.tma_partition(av, *part, cute.zipped_divide(sr, (box, D)), gv)
         st = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.stages)
+        # Paged: lane i holds the K / V page of the tile's box i, read one tile ahead so the table loads overlap the
+        # ring wait instead of serializing ahead of each box's TMA.
+        lane = cute.arch.lane_idx()
+        nxt_k, nxt_v = self.tile_pages(table, table_v, b, t0, lane, kv_len)
         for t in cutlass.range(t0, t1, unroll=1):
+            cur_k, cur_v = nxt_k, nxt_v
+            if t + 1 < t1:
+                nxt_k, nxt_v = self.tile_pages(table, table_v, b, t + 1, lane, kv_len)
             kpipe.producer_acquire(st)
             vrpipe.producer_acquire(st)
             for i in cutlass.range_constexpr(nsub):
                 row = t * KT + i * box
                 coord = coord_v = (row // box, 0, b)
                 if cutlass.const_expr(self.page_size > 0):
-                    page = cutlass.Int32(-1)
-                    page_v = cutlass.Int32(-1)
-                    if row < kv_len:
-                        page = cutlass.Int32(table[b, row // self.page_size])
-                        page_v = cutlass.Int32(table_v[b, row // self.page_size])
-                    coord = ((row % self.page_size) // box, 0, page)
-                    coord_v = ((row % self.page_size) // box, 0, page_v)
+                    sub = (row % self.page_size) // box
+                    coord = (sub, 0, cute.arch.shuffle_sync(cur_k, cutlass.Int32(i)))
+                    coord_v = (sub, 0, cute.arch.shuffle_sync(cur_v, cutlass.Int32(i)))
                 cute.copy(ak, tk_g[None, coord], tk_s[None, (i, 0, st.index)], tma_bar_ptr=kpipe.producer_get_barrier(st))
                 cute.copy(av, tv_g[None, coord_v], tv_s[None, (i, 0, st.index)], tma_bar_ptr=vrpipe.producer_get_barrier(st))
             st.advance()
         kpipe.producer_tail(st.clone())
         vrpipe.producer_tail(st)
+
+    @cute.jit
+    def tile_pages(self, table, table_v, b, t, lane, kv_len):
+        """This lane's K and V page for box ``lane`` of tile ``t``; -1 (a zero-filled TMA box) past the KV length."""
+        page_k = cutlass.Int32(-1)
+        page_v = cutlass.Int32(-1)
+        if cutlass.const_expr(self.page_size > 0):
+            row = t * KT + lane * self.box
+            if lane < KT // self.box and row < kv_len:
+                page_k = cutlass.Int32(table[b, row // self.page_size])
+                page_v = cutlass.Int32(table_v[b, row // self.page_size])
+        return page_k, page_v
 
     @cute.jit
     def transpose_v(self, smem, vrpipe, vpipe, part, t0, t1, kv_len):
