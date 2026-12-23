@@ -1660,14 +1660,19 @@ checks the values independently. Split THD-paged plans on the general tile
 (FP16 D128 unpacked at split 3, BF16 D64 packed at split 2, sinks folded by
 the combine) keep the same properties with the split count held fixed; this
 does not claim equality across split counts, which the default plan picks by
-launch size. SM121 and cross-runtime identity remain unverified.
+launch size. Packed THD plans that hold a GQA group the 128-row tile does not
+divide (dead tail rows: BF16 D128 and D256 at group 5, FP16 D256 at group 6,
+the D256 tile included) keep the same properties. SM121 and cross-runtime
+identity remain unverified.
 
 Dense-query paged plans on the general tile also split the KV walk (FP16/BF16
-D64 unpacked M64 and D120/V88 packed M128 at split 3, sinks folded once by the
-combine). With the split count held fixed they keep O and Stats bytes across
-replay, reordered/duplicated/changed-neighbor batches and captured replay on
-RTX PRO 6000. This does not claim equality across split counts or with the
-unsplit plan. SM121 remains unverified.
+D64 unpacked M64, D120/V88 packed M128 and D128 packed M64 at group 5, all at
+split 3, sinks folded once by the combine). With the split count held fixed
+they keep O and Stats bytes across replay, reordered/duplicated/changed-neighbor
+batches and captured replay on RTX PRO 6000. The default plan leads with such a
+split for small paged D128 MTP launches and picks its count by launch size, so
+a batch change can change the reduction order. This does not claim equality
+across split counts or with the unsplit plan. SM121 remains unverified.
 
 The SM120 paged16/32-row decode tiles additionally have eight fixed-runtime
 replay/batch goldens for FP16/BF16 D64/V64 and D120/V88 with split1/3.

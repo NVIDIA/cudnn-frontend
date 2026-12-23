@@ -156,6 +156,17 @@ so that rule now needs 512 keys. A 192-cell ABBA ledger (120 fit cells and a 72-
 b 1-32, groups 1-16, KV 768-100k, pages 16-64) placed 0.397 / 0.413 of the backend's time on 9.24 / 9.30: 146 cells led at 0.297 / 0.313
 (worst 0.887 / 0.966) and no cell exceeded 1.011 / 1.032 (holdout alone 0.505 / 0.522). THD decode-shaped graphs key as
 unpacked in the placement table: the decode tile is dense-only.
+One-row THD queries (s_q == 1) trail on the unpacked tile, but GQA graphs lead on the packed KV split while b * h_kv stays within
+SM120_PAGED_THD_SQ1_MAX_UNITS (D64 64, D128 32), with the split rule's cache floors (study sm120_paged_thd_sq1_20261223, RTX PRO 6000
+Server, cuDNN 9.30.0.32, CUDA-graph replay, 416 cells: groups 3-8, b 1-64, KV 1k-64k, page 16). Led cells ran 0.07-0.85 (D64) /
+0.12-0.62 (D128) of the backend's time. Past the bound D64 ran 0.92-1.31 and D128 at 64 units 0.58-2.21; D128 caches under the
+split floor (1k keys) ran faster but stay trailed with the floor.
+The D256 tile leads every bottom-right causal THD launch with s_q > 1 whose first plan packs the GQA group
+(``SM120_PAGED_THD_PACKED_D256``; heuristics._sm120_thd_packed: s_q <= 64, no window or sink, a packed launch of at least 64 units
+or a split), short queries included (study sm120_paged_thd_d256_pack_20261223, RTX PRO 6000 Server, cuDNN 9.30.0.32, CUDA-graph
+replay, 294 cells: groups 3-8, b 1-64, KV 1k-32k, s_q 1-64, page 16). The 109 launches it adds ran 0.26-0.98 of the backend's
+time (geomean 0.41). Unpacked short launches (87 cells) ran 1.00-1.36 and keep the rule below; packed one-row queries ran 0.99-1.14
+and trail.
 Heads past D128 (D192, D192xV128, D256xV128 on the general tile, D256 on the D256 tile) follow ``_sm120_paged_thd_wide_lead``
 (study sm120_paged_thd_wide_20261208, same GPU and backends, 409 / 369 cells: s_q 16-32768, b 1-16, KV 512-131k, windows 128 /
 512 / 1024, sinks). They lead from 64 query rows once the units fill half the SMs; 246 / 214 cells led at 0.30-1.05 of the
@@ -188,6 +199,13 @@ exceeded 1.034 / 1.017. Dense queries over paged K/V at these widths were not me
 decode-shaped graphs that fit the decode tile keep the rules below and study sm120_decode_20261112's entries. The rule covers
 head dims the decode tile can take (d <= 256): wide paged MLA (d512 / D576xV512) runs a different body and leads its MTP rows,
 0.04-0.40 of the backend over 108 nightly cells (deepseek_v4, kimi_k3, s_q 2-4, groups 8-128, run 534 and run 540).
+Paged d128 MTP whose packed rows pass the 32-row decode tile (``placement_table._sm120_paged_body``) leads ahead of its ``gqa_body``
+entries wherever its first plan splits KV: plain bottom-right causal launches of up to heuristics._SM120_PAGED_BODY_SPLIT_MAX_UNITS packed
+128-row units, on the smallest packed tile holding the rows (else the 128-row tile) and its narrowest KV tile (study sm120_paged_body_split_20261223, RTX PRO 6000 Server, cuDNN 9.30.0.32,
+CUDA-graph replay, dense Q over paged K/V as FlashInfer's generation call declares it, page 16 / 64, s_q 4-16, groups 5-16,
+h_kv 1-16, b 1-64, KV 2k-131k). Those `gqa_body` entries were fitted when the body had no KV split (b 1 then ran 1.5x behind the
+backend); split, 357 small launches ran 0.016-0.67 of the backend's time and 0.15 of develop's default (geomean, worst 0.96).
+Larger launches keep the unsplit plan and the entries.
 bf16 paged d128 MTP (``2 <= s_q <= 4`` under the bottom-right diagonal, packed GQA, no sink) is placed by the GQA group, ahead
 of that guard: FROST's time is flat in the group while the backend's grows with it (b 64, KV 8k, 8 KV heads: FROST 2.26-2.33 ms
 at groups 4-8, the backend 1.69 ms at group 4 and 3.17 ms at group 8). From group 4 FROST leads at any size; groups 2 / 3 lead
@@ -906,6 +924,7 @@ SM120_PAGED_THD_WIDE_SHORT_MIN_KV = 512  # wide heads, s_q <= SM120_PAGED_THD_SH
 SM120_PAGED_THD_WIDE_V_MIN_SQ = 2048  # D_v > D_qk > SM120_PAGED_THD_NARROW_HEAD: shorter queries trail ...
 SM120_PAGED_THD_WIDE_V_MIN_WAVES = 2  # ... as do fewer than this many waves of units
 SM120_PAGED_THD_WIDE_PARTIAL_MAX_TILES = 8  # D_v < D_qk: up to this many query tiles with the last at most half full trail
+SM120_PAGED_THD_PACKED_D256 = (256, 256)  # the D256 tile leads wherever its first THD plan packs the GQA group (module docstring)
 SM120_PAGED_THD_WIDE_M64_SQ = 64  # D_v < D_qk: up to this many query rows run on one 64-row tile (heuristics._SM120_THD_WIDE_SHORT_TILE_M)
 SM120_PAGED_THD_WIDE_M64_WIDTHS = ((192, 128), (256, 128))  # (D_qk, D_v) the study timed (heuristics._SM120_THD_WIDE_SHORT_WIDTHS)
 SM120_PAGED_THD_WIDE_M64_MASKED_MIN_KV = 8192  # ... a sink or a band of SM120_PAGED_THD_WIDE_MIN_WINDOW keys leads over this many keys
@@ -919,6 +938,8 @@ SM120_PAGED_THD_PACK_WIDE_MAX_SQ = 32  # GQA D128 leads a filled packed launch o
 SM120_PAGED_THD_PACK_WIDE_MIN_GROUP = 4  # ... with at least this many query heads sharing each KV head
 SM120_PAGED_THD_SPLIT_MAX_UNITS = 64  # fewer 128-row units than this (packed or not) split KV on the general tile and lead ...
 SM120_PAGED_THD_SPLIT_WIDE_MIN_KV = 2048  # ... over SM120_PAGED_THD_SHORT_MIN_KV keys at D64 and this many at D128
+# One-row THD queries lead on the packed KV split up to this many b * h_kv units, by head dim (module docstring).
+SM120_PAGED_THD_SQ1_MAX_UNITS = {64: 64, 128: 32}
 
 
 def _sm120_paged_thd_split_lead(facts, units: int) -> bool:
@@ -955,6 +976,12 @@ def _sm120_paged_thd_packed_lead(facts) -> bool:
 
 def _sm120_paged_thd_wide_lead(facts) -> bool:
     """Whether FROST leads a THD-query, paged-KV half graph with max(D) > 128 on SM120 (module docstring)."""
+    if (facts.d_qk, facts.d_v) == SM120_PAGED_THD_PACKED_D256 and facts.causal and facts.bottom_right:
+        from .heuristics import planned_launch
+
+        launch = planned_launch(facts)
+        if launch is not None and launch.pack_g > 1:
+            return True
     tiles = -(-facts.s_q // SM120_PAGED_THD_Q_TILE)
     units = facts.b * facts.h_q * tiles
     short_plain = facts.window_left is None and not facts.has_sink and facts.s_kv >= SM120_PAGED_THD_WIDE_SHORT_MIN_KV
@@ -1008,10 +1035,26 @@ def _sm120_paged_dense_q_lead(facts) -> bool:
     return 0 < tiles <= (facts.device_sm_count or 0)
 
 
+def _sm120_paged_body_split_lead(spec, facts) -> bool:
+    """Whether SM120 paged D128 MTP off the decode tile runs a KV-split first plan, which leads ahead of its ``gqa_body`` entries
+    (module docstring)."""
+    from cudnn.sdpa import placement_table
+    from .heuristics import planned_launch
+
+    if spec.name != "sdpa_fwd_prefill_sm120" or not placement_table._sm120_paged_body(spec.name, facts):
+        return False
+    launch = planned_launch(facts)
+    return launch is not None and launch.split_kv > 1
+
+
 def _sm120_paged_thd_lead(facts) -> bool:
     """Whether FROST leads a THD-query, paged-KV half graph on SM120 (module docstring)."""
     if facts.s_q < 2:
-        return False
+        # The unpacked tile trails one-row queries; the packed split leads only small launches.
+        units = facts.b * facts.h_kv
+        if facts.h_q == facts.h_kv or not pack_gqa_supported(facts.h_q, facts.h_kv, SM120_PAGED_THD_Q_TILE, requires_divisible=False):
+            return False
+        return units <= SM120_PAGED_THD_SQ1_MAX_UNITS.get(facts.d_qk, 0) and _sm120_paged_thd_split_lead(facts, 0)
     if max(facts.d_qk, facts.d_v) > SM120_PAGED_THD_WIDE_HEAD:
         return _sm120_paged_thd_wide_lead(facts)
     narrow = max(facts.d_qk, facts.d_v) <= SM120_PAGED_THD_NARROW_HEAD
@@ -1316,6 +1359,8 @@ def place(spec, facts, knobs=None) -> str:
     # placement, including a measured TRAIL and non-default legal variants.
     if _sm100_paged_d192x128_behind_fast_backend(facts):
         return TRAIL
+    if _sm120_paged_body_split_lead(spec, facts):
+        return LEAD
     measured = placement_table.lookup(spec.name, facts)
     if measured is not None:
         return LEAD if measured else TRAIL
@@ -1481,6 +1526,8 @@ def place(spec, facts, knobs=None) -> str:
             return LEAD
         if _sm100_paged_d192x128_behind_fast_backend(facts):
             return TRAIL
+        if _sm120_paged_body_split_lead(spec, facts):
+            return LEAD
         measured = placement_table.lookup(spec.name, facts)
         if measured is not None:
             return LEAD if measured else TRAIL

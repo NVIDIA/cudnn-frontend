@@ -588,7 +588,16 @@ and its multi-wave case cover the four masks, sinks and packing against the refe
 | RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 -n 6 sdpa/frost/test_sdpa_fwd_paged_sm120.py sdpa/frost/test_sdpa_fwd_split_kv_sm120.py` after recording the four files with `CUDNN_DETERMINISM_RECORD` (4 passed) | 445 passed, 72 skipped (the four split determinism cases compared against their goldens; the D512/D576 FP8-K/V split cases included) |
 
 Not covered: SM121, equality across split counts or with the unsplit plan (not expected), and a split count chosen by the
-default plan (the split sets run behind the unsplit lead).
+default plan (small paged D128 MTP launches now lead with a split whose count follows the launch size).
+
+**2026-12-23 PT addition.** `test_sm120_frost_paged_prefill_split_determinism` gains D128 packed M64 at 10/2 heads (group 5,
+dead tail rows in the 64-row tile), the tile the default plan's MTP split runs on. Goldens:
+`9e65719bf18ebccb/sdpa-sm120-paged-d128v128-*-pack1-m64-split3-h10-page16-blocks8.json` (two new files, recorded with
+`CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or prefill_split_determinism or thd_split_determinism"` | GOLD2_RESULT |
 
 ### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
 
@@ -697,7 +706,16 @@ The checks match the section below, window and sink included; goldens are
 | --- | --- | --- | --- |
 | RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or thd_wide_determinism or thd_determinism"` | 12 passed (the two cases above plus the ten THD cases below) |
 
-Not covered: SM121, packed THD at widths other than D64 / D128 (declined), and equality between packed and unpacked plans.
+**2026-12-23 PT addition.** Three cases pack a group the 128-row tile does not divide, so each tile carries dead tail rows:
+BF16 D128 10/2 (group 5) on engine 20544, and BF16 D256 10/2 (group 5) and FP16 D256 12/2 (group 6) on the D256 tile (engine
+20537). Goldens: `9e65719bf18ebccb/sdpa-half-d{128,256}-thd-paged-*-pack1-n64-sm120-m128-g{5,6}.json` (three new files, recorded
+with `CUDNN_DETERMINISM_RECORD` and reviewed before copying; the name carries the group when it is not 4).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k thd_packed_determinism` (in the run above) | 5 cases (the two below plus three new) |
+
+Not covered: SM121, packed THD at widths other than D64 / D128 / D256 (declined), and equality between packed and unpacked plans.
 
 ### DeCo attention forward (2026-12-09 PT)
 
