@@ -2845,7 +2845,7 @@ def test_grouped_gemm_dglu_deterministic_dprob(request, use_dynamic_sched):
     kernels = [
         o._implementation._kernel_obj for o in dglu_api._cache_of_GroupedGemmDgluSm100Objects.values() if getattr(o._implementation, "_deterministic", False)
     ]
-    assert any(k is not None and k.dprob_slot_parking for k in kernels)
+    assert any(k is not None and getattr(k, "dprob_slot_parking", False) for k in kernels)
 
 
 @pytest.mark.L1
