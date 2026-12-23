@@ -244,8 +244,14 @@ live batch (a per-CTA prologue that fences every declared entry's TMA descriptor
 9.30.0.27, BF16 causal GQA 32/8 D128, graph replay, 73 cells of live b 1-256 x S 64-4096 x declared batch (tight, the
 power-of-two bound, 256, 4096): the owner ran 0.02-0.83 of engine 9 at declared batch >= 256 except a tight 256 declaration
 of 64- / 256-token sequences (1.09-1.14), and 0.94-1.18 at tighter declarations. Leading from 256: worst regret 1.136,
-geomean 1.0095 (engine 9 everywhere: 53.8, 1.77) -> LEAD. Behind engine 8 (cuDNN 9.24), paged K/V and other dtypes or
-head pairs were not measured -> the rules below.
+geomean 1.0095 (engine 9 everywhere: 53.8, 1.77) -> LEAD. Paged K/V was not measured -> the rules below.
+Behind engine 8, on cuDNN 9.24 only (``SM90_THD_OVERRIDE_ENG8_BACKENDS``), the owner leads at every declared batch as an
+interim that does NOT meet the near-best bar. H200 SXM and H100 SXM, 9.24.0.43, graph replay, 3+3 ABBA, 312 / 324 of 364
+cells (the rest unrun behind an engine-8 fault on a 3.2 GB Q): D64, D128, D192/V128 and D256, MHA and GQA, unmasked and
+causal, BF16 and FP16, live batches of 1-256 sequences of 64-4096 tokens, declared batch tight to 4096. Regret geomean
+1.024 / 1.029 and worst 1.67 / 1.77, against engine 8's 2.84 / 2.83 and 31.2 / 30.2 (it runs mixed 64-4096-token batches
+23-31x slower). The worst cells are 64-129-token sequences, which half-fill the owner's 128-row tile, and batches of one
+to four sequences (2-8 us of fixed cost); no declared fact separates them, so no declared-batch floor helps.
 
 SM100 per-tensor FP8 row (B200, E4M3 Q/K/V/O, Amax_O; FROST does not produce Amax_S, so graphs
 requesting it keep the backend): prefill d256 0.47-0.58 and d512 0.34-0.49 -> LEAD; d192 0.92-0.99 and
@@ -1042,6 +1048,8 @@ SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q = 256
 # live batch (a per-CTA prologue), FROST's multi-Q owner does not. From this declared batch FROST leads.
 SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
 SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES = (9,)
+# Behind engine 8 on these backend versions [lo, hi) FROST leads at every declared batch: an interim below the near-best bar.
+SM90_THD_OVERRIDE_ENG8_BACKENDS = (92400, 92500)
 SM90_BIAS_MIN_S_Q = 32  # biased dense d128 / d256: the smallest query length study sm90_bias_fwd_20261123 timed
 D512_SWA_MIN_S_Q = 128  # d512 sliding-window prefill: measured from this query length ...
 D512_SWA_MIN_KV = 1024  # ... and this cache length (B200 / H100 / Rubin 0.18-0.97, module docstring)
@@ -2318,16 +2326,19 @@ def _sm90_backend_tile_use(facts) -> float:
     return rows / 128 / (sms * -(-ctas // sms))
 
 
+def _sm90_thd_override_leads(facts) -> bool:
+    if facts.backend_lead_engine in SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES:
+        return facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B
+    if facts.backend_lead_engine == 8:
+        lo, hi = SM90_THD_OVERRIDE_ENG8_BACKENDS
+        return lo <= cudnn.backend_version() < hi
+    return False
+
+
 def _place_sm90_f16(caps: Capabilities, facts) -> str:
     if _sm90_bias_lead(facts):
         return LEAD
-    if (
-        facts.thd
-        and facts.shape_overrides
-        and not facts.has_paged_kv
-        and facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B
-        and facts.backend_lead_engine in SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES
-    ):
+    if facts.thd and facts.shape_overrides and not facts.has_paged_kv and _sm90_thd_override_leads(facts):
         return LEAD
     from .backend_guard import sm90_ragged_score_guarded
 
