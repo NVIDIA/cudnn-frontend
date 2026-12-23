@@ -190,19 +190,22 @@ def pool_rows_nest(shape, steps, unit: int) -> bool:
 DTYPE_BYTES = {"uint8": 1, "int8": 1, "bool": 1, "float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "int64": 8, "float64": 8}
 SLOT_OVERRIDES = "a slot call takes each operand's extents from the buffer bound, so execute-time shape or stride overrides are not supported"
 SLOT_WRITTEN = ("open_chunk", "initial_state", "O")
+SPAN_OVERRIDES = SLOT_OVERRIDES.replace("a slot call", "a span call")
+SPAN_WRITTEN = ("open_piece", "initial_state", "O")  # a span call's carry rows and its output
 
 
-def slot_overlap_refusal(written, read):
+def slot_overlap_refusal(written, read, kernels: str = "slot"):
     """Why a slot call cannot run on these buffers, or ``None``: the kernels write the slot rows, the state pool and
-    the output while they read every other operand.  Entries are ``(port, (lo, hi))``."""
+    the output while they read every other operand.  Entries are ``(port, (lo, hi))``.  ``kernels``: ``"span"`` for a
+    span call, whose kernels write its two carry buffers and the output."""
     for i, (name, (lo, hi)) in enumerate(written):
         for other, (other_lo, other_hi) in written[i + 1 :] + read:
             if lo < other_hi and other_lo < hi:
-                return f"{name} is written by the slot kernels and must not share bytes with {other}"
+                return f"{name} is written by the {kernels} kernels and must not share bytes with {other}"
     return None
 
 
-def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
+def slot_call_refusal(facts, bindings, device: int, size: int, described=(), kernels: str = "slot"):
     """Why a slot call cannot run on the operands a variant pack holds, or ``None``.  ``bindings`` are the plan's
     ``(port, declared dims, declared dtype name)`` and ``facts`` each operand's ``(address, dtype name, (device type,
     device), elements the producer holds or -1, shape, strides)`` as the pack describes it for this call.  The kernels
@@ -215,7 +218,11 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
     here; a bare address states no size; ``described`` are the ports of the operands the pack read as
     their declaration from a view of another shape or axis order, which is declined too, also where the view's bytes
     lie as the declaration's do); the pool's slots, heads and rows must not overlap (the kernels follow its three outer
-    strides, as the op requires them); and nothing may share bytes with what the kernels write."""
+    strides, as the op requires them); and nothing may share bytes with what the kernels write.  ``kernels="span"``
+    holds a span call's operands to the same rules, with ``open_piece`` and ``initial_state`` in the place of the slot
+    rows and the pool (the plan itself takes both dense and 16-byte aligned, one row per sequence)."""
+    span = kernels == "span"
+    wrote = SPAN_WRITTEN if span else SLOT_WRITTEN
     written, read, here, unknown = [], [], (2, device), (-1, -1)
     for (port, dims, dtype), (address, bound, where, held, shape, steps) in zip(bindings, facts):
         if where != here and where != unknown:
@@ -230,7 +237,7 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
             reach = 0
         if backward or 0 <= held < reach:
             return f"{port} is bound with extents {list(shape)} and strides {list(steps)} that reach {reach} elements of storage that holds {held}"
-        if port == "open_chunk" or port == "initial_state":
+        if port in wrote[:2]:
             if held > reach:  # more storage than declared would run at the declared pitch, across the caller's rows
                 return f"{port} is bound to storage of {held} elements, and its declaration {list(shape)} with strides {list(steps)} reaches {reach}"
             if held >= 0 and port in described:  # a directly executed graph takes the declared view only
@@ -240,7 +247,7 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
                     f"open_chunk must be bound as [N_pool, open_chunk_size] = {list(shape)} rows of unit stride, 16-byte aligned, not "
                     f"overlapping and less than {MAX_ROW_PITCH} bytes apart, got strides {list(steps)} at address % 16 = {address % 16}"
                 )
-            if port == "initial_state" and len(steps) == 4:
+            if port == "initial_state" and len(steps) == 4 and not span:  # a span plan takes its rows dense (run_span)
                 unit = 16 // DTYPE_BYTES.get(bound, 4)
                 nested = steps[3] == 1 and steps[2] >= shape[3] and steps[1] >= shape[2] * steps[2] and steps[0] >= shape[1] * steps[1]
                 # the op's rule; where it fails, the same rule without the strides of axes of one element
@@ -250,9 +257,9 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
                         f"head and slot strides do not overlap, got strides {list(steps)}"
                     )
         if port != "final_state":  # the pool, bound a second time
-            (written if port in SLOT_WRITTEN else read).append((port, (address, address + reach * DTYPE_BYTES.get(bound, 1))))
-    written.sort(key=lambda entry: SLOT_WRITTEN.index(entry[0]))
-    return slot_overlap_refusal(written, read)
+            (written if port in wrote else read).append((port, (address, address + reach * DTYPE_BYTES.get(bound, 1))))
+    written.sort(key=lambda entry: wrote.index(entry[0]))
+    return slot_overlap_refusal(written, read, kernels)
 
 
 def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str, long: bool = False) -> int:

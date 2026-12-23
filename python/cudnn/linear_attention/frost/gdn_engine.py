@@ -704,6 +704,19 @@ class CompiledGdn:
                 ("rest_state_x", layout.add(rest * HO * V * K * 4), "float32", (rest, HO, V, K)),
             ]
 
+        def declared_geometry():
+            # every operand's declared dims and dtype (O's dims by its tokens where the graph gives none)
+            dtype_names = {**BUFFER_NAME_FROM_CUDNN, cudnn.data_type.UINT8: "uint8"}
+            shapes = {port: shape for port, (shape, _) in self.declared.items()}
+            geometry = {
+                port: (shapes.get(port) or tuple(int(d) for d in t.dim or ()), dtype_names.get(t.get_data_type()))
+                for port, t in {**node.inputs, **node.outputs}.items()
+                if t is not None
+            }
+            if "final_state" in geometry and not geometry["final_state"][0]:  # the pool, bound a second time
+                geometry["final_state"] = (geometry["initial_state"][0], geometry["final_state"][1])
+            return geometry
+
         if self.open_chunk:
             from .common.gdp_slot import BLOCK_TOKENS, HEADER_BYTES, LONG_BYTES, WINDOW_STEP_TOKENS, slot_operand_refusal, slot_tables
             from .common.thd import SEQ_PLAN_FIELDS
@@ -728,16 +741,7 @@ class CompiledGdn:
             refusal = slot_operand_refusal(ports, B, HK, int(v.dim[-2]), HO)
             if refusal:  # a plan built past the engine's gate
                 raise ValueError(f"{self.plan_name}: {refusal}")
-            dtype_names = {**BUFFER_NAME_FROM_CUDNN, cudnn.data_type.UINT8: "uint8"}
-            # every operand's declared dims and dtype (O's dims by its tokens where the graph gives none)
-            shapes = {port: shape for port, (shape, _) in self.declared.items()}
-            self.slot_geometry = {
-                port: (shapes.get(port) or tuple(int(d) for d in t.dim or ()), dtype_names.get(t.get_data_type()))
-                for port, t in {**node.inputs, **node.outputs}.items()
-                if t is not None
-            }
-            if "final_state" in self.slot_geometry and not self.slot_geometry["final_state"][0]:  # the pool, bound a second time
-                self.slot_geometry["final_state"] = (self.slot_geometry["initial_state"][0], self.slot_geometry["final_state"][1])
+            self.slot_geometry = declared_geometry()
             self.gate_name, self.beta_name = ({"FLOAT": "float32", "HALF": "float16"}.get(t.get_data_type().name, "bfloat16") for t in (g, node.inputs["beta"]))
             # the slot forward always runs; a second token can leave tokens behind the open block
             tokens = self.q_rows
@@ -822,6 +826,7 @@ class CompiledGdn:
                     f"{self.plan_name}: a span call takes initial_state [{B}, {HO}, {V}, {K}], positions [{B}] and open_piece "
                     f"[{B}, {HO}, {LONG_BYTES // (4 * K)}, {K}] (one row per sequence); got {carry_dims}"
                 )
+            self.slot_geometry = declared_geometry()  # held on every execute, as a slot call's (slot_call_refusal)
             regions += [
                 ("oc_cu_rest", layout.add((B + 1) * 4), "int32", (B + 1,)),
                 ("oc_plan_rest", layout.add(B * SEQ_PLAN_FIELDS * 8, align=16), "int64", (B, SEQ_PLAN_FIELDS)),
@@ -874,8 +879,8 @@ class CompiledGdn:
         self.index_accepted = pos.get("num_accepted_tokens")
         self.shaped_ports = tuple((name, pos[name], shape, kind) for name, (shape, kind) in self.declared.items() if name in pos)
         self.checks_shapes = self.open_chunk or self.anchored or self.span
-        # a slot call's operands are held to their declared shapes and types on every execute (slot_call_refusal)
-        typed = self.slot_geometry if self.open_chunk else {}
+        # a slot or span call's operands are held to their declared shapes and types on every execute (slot_call_refusal)
+        typed = self.slot_geometry if self.open_chunk or self.span else {}
         self.typed_ports = tuple(port for port in self.shaped_ports if typed.get(port[0], ((), None))[1] is None)
         self.index_train_states = pos.get("train_states")
         self.train_others = [(name, slot) for name, slot in pos.items() if name != "train_states"]
@@ -984,8 +989,8 @@ class CompiledGdn:
 
     def check_producers(self, variant_pack, slots) -> None:
         """Refuse what would make a kernel address bytes an operand does not hold.  On ``open_chunk`` plans and on the
-        anchored ones: an operand of another element type than declared (``run`` refuses another shape; a slot call's
-        declared shapes and types are held by ``slot_call_refusal``, and only its untyped outputs, ``O`` and a
+        anchored ones: an operand of another element type than declared (``run`` refuses another shape; a slot or span
+        call's declared shapes and types are held by ``slot_call_refusal``, and only its untyped outputs, ``O`` and a
         ``final_state`` without a type, are read here) and every shape override.  On the other ``call_invariant`` plans:
         a shape override that changes a shape, spaces an operand's rows apart, or names more bytes than the operand's
         producer holds (the regions are sized when the plan is built).
@@ -1029,7 +1034,7 @@ class CompiledGdn:
                     raise ValueError(f"{self.plan_name}: {name} holds {holds} bytes under a shape override that names {need} (-1: its producer states none)")
 
     def run(self, views, workspace, stream, context=None) -> None:
-        if self.anchored or self.span:  # an operand smaller than its declaration keeps its own shape (a slot call: slot_call_refusal)
+        if self.anchored:  # an operand smaller than its declaration keeps its own shape (a slot or span call: slot_call_refusal)
             for name, index, shape, _ in self.shaped_ports:
                 if tuple(views[index].shape) != shape:
                     raise ValueError(f"{self.plan_name}: {name} is {list(views[index].shape)}, the plan was built for {list(shape)}")

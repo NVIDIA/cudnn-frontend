@@ -596,7 +596,7 @@ def test_packed_span_calls_return_each_sequence_bytes_and_write_the_saved_record
 
 
 def test_a_span_call_declines_by_name_and_refuses_a_position_on_the_device():
-    """The typed declines of a span call (slot operands beside ``open_piece``, a missing carry operand, a carry buffer of
+    """The typed declines of a span call (slot operands or window counts beside ``open_piece``, a missing carry operand, a carry buffer of
     another shape or dtype, an operand that requires grad, carry buffers that share bytes), none of which writes a row;
     and a position that is no multiple of 64 gives that sequence NaN rows and leaves the other sequence's bytes."""
     device = served_device()
@@ -611,6 +611,8 @@ def test_a_span_call_declines_by_name_and_refuses_a_position_on_the_device():
     good = dict(state=state, conv_state=conv_state, positions=positions, open_piece=piece)
     with pytest.raises(TypeError, match="neither open_chunk nor state_indices"):
         model.block(x, cu, *model.weights, **good, state_indices=torch.zeros(2, dtype=torch.int32, device=device))
+    with pytest.raises(TypeError, match="num_accepted_tokens are the counts of a window call on slots; a span call .open_piece. takes none"):
+        model.block(x, cu, *model.weights, **good, num_accepted_tokens=torch.ones(2, dtype=torch.int32, device=device))
     for name in ("state", "conv_state", "positions"):
         with pytest.raises(TypeError, match=name):
             model.block(x, cu, *model.weights, **{**good, name: None})
@@ -650,6 +652,37 @@ def test_a_span_call_declines_by_name_and_refuses_a_position_on_the_device():
         out = span(model, x, lens, [bad, 0], span_carry(model, 2))
         assert bool(torch.isnan(out[:200].float()).all()), bad
         assert bits_equal(out[200:], one[200:]), bad
+
+
+def test_a_span_call_refuses_offsets_that_wrap_in_32_bits():
+    """``cu_seqlens`` that leave the call's rows or wrap in 32 bits (int32 and int64) in a span call: every row of the
+    output is NaN, and the rows around the output and around the call's carry rows keep their bytes."""
+    device = served_device()
+    model = Model(6, 4, device, long=True)
+    x = model.rows(8, 3)
+    one = model.stateless(x, [4, 4])
+    patterns = (
+        ([0, 4, 2**32 + 8], torch.int64),
+        ([2**32, 2**32 + 4, 2**32 + 8], torch.int64),
+        ([0, 2**32 + 4, 8], torch.int64),
+        ([2**31 - 1, -(2**31), 8], torch.int32),
+        ([0, 4, 8], torch.int32),
+    )
+    for offsets, dtype in patterns:
+        carry = span_carry(model, 4)  # rows 0 and 3 stand guard
+        kept = [t.clone() for t in carry]
+        out = torch.full((24, model.heads * V), 9, dtype=torch.bfloat16, device=device)
+        model.block(
+            x, torch.tensor(offsets, dtype=dtype, device=device), *model.weights, state=carry[0][1:3], conv_state=carry[1][1:3],
+            positions=torch.zeros(2, dtype=torch.int64, device=device), out=out[8:16], open_piece=carry[2][1:3],
+        )  # fmt: skip
+        if offsets == [0, 4, 8]:
+            assert bits_equal(out[8:16], one), "offsets in range"
+        else:
+            assert bool(torch.isnan(out[8:16].float()).all()), offsets
+        assert bool((out[:8] == 9).all()) and bool((out[16:] == 9).all()), offsets
+        for t, was in zip(carry, kept):
+            assert bits_equal(t[0], was[0]) and bits_equal(t[3], was[3]), offsets
 
 
 def test_a_span_call_repeated_past_the_launcher_threshold_follows_its_carry():

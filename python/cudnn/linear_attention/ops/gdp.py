@@ -2056,7 +2056,8 @@ def gated_delta_product(
             the whole sequence, and the rows a span leaves are the pool row and the long region a slot holds after
             a prefill of the same tokens.  A position that is negative, not a multiple of 64 or past the token
             range raises when passed on the host; on the device that sequence's rows of ``O`` are NaN and its
-            ``initial_state`` and ``open_piece`` rows are unspecified.  Forward only.  Returns ``(o, initial_state)``.
+            ``initial_state`` and ``open_piece`` rows are unspecified.  Forward only; it cannot combine with
+            ``num_accepted_tokens`` or ``train_states``.  Returns ``(o, initial_state)``.
         num_accepted_tokens: with ``open_chunk``, makes the call a window call of speculative decoding: an int32
             ``[N]`` tensor on the device, as in the fused GDN verify step.  A window call brings each sequence its
             next token and drafts behind it, and the slot's next window call names in ``num_accepted_tokens[i]`` how
