@@ -690,12 +690,15 @@ class CompiledGdn:
             if refusal:  # a plan built past the engine's gate
                 raise ValueError(f"{self.plan_name}: {refusal}")
             dtype_names = {**BUFFER_NAME_FROM_CUDNN, cudnn.data_type.UINT8: "uint8"}
-            # every operand's declared dims and dtype; final_state is the pool, held to initial_state's
+            # every operand's declared dims and dtype (O's dims by its tokens where the graph gives none)
+            shapes = {port: shape for port, (shape, _) in self.declared.items()}
             self.slot_geometry = {
-                port: (() if port == "final_state" else tuple(int(d) for d in t.dim or ()), dtype_names.get(t.get_data_type()))
+                port: (shapes.get(port) or tuple(int(d) for d in t.dim or ()), dtype_names.get(t.get_data_type()))
                 for port, t in {**node.inputs, **node.outputs}.items()
                 if t is not None
             }
+            if "final_state" in self.slot_geometry and not self.slot_geometry["final_state"][0]:  # the pool, bound a second time
+                self.slot_geometry["final_state"] = (self.slot_geometry["initial_state"][0], self.slot_geometry["final_state"][1])
             self.gate_name, self.beta_name = ({"FLOAT": "float32", "HALF": "float16"}.get(t.get_data_type().name, "bfloat16") for t in (g, node.inputs["beta"]))
             # the slot forward always runs; a second token can leave tokens behind the open block
             tokens = self.q_rows
@@ -942,8 +945,8 @@ class CompiledGdn:
     def check_producers(self, variant_pack, slots) -> None:
         """Refuse what would make a kernel address bytes an operand does not hold.  On ``open_chunk`` plans and on the
         anchored ones: an operand of another element type than declared (``run`` refuses another shape; a slot call's
-        declared shapes and types are held by ``slot_call_refusal``, and only its untyped output is read here) and
-        every shape override.  On the other ``call_invariant`` plans: a shape override that changes a shape, spaces an operand's
+        declared shapes and types are held by ``slot_call_refusal``, and only its untyped outputs, ``O`` and a
+        ``final_state`` without a type, are read here) and every shape override.  On the other ``call_invariant`` plans: a shape override that changes a shape, spaces an operand's
         rows apart, or names more bytes than the operand's producer holds (the regions are sized when the plan is built).
         A ``train_states`` slot whose producer holds fewer bytes than the declared buffer or sits on another device."""
         if self.train_states:

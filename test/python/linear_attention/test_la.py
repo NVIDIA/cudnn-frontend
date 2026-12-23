@@ -6525,6 +6525,15 @@ def test_gdp_slot_call_holds_the_slot_buffers_to_their_declaration():
     assert "initial_state is bound through a view of another shape or axis order" in slot_call_refusal(
         pool(3 * 16384), bindings, 0, size, described=["initial_state"]
     )
+    # the pool's slots, heads and rows do not overlap: spaced apart they pass, sharing bytes or swapped they do not
+    strided = lambda *steps: [(4096, "float32", here, 1 + 2 * steps[0] + steps[1] + 63 * steps[2] + 127 * steps[3], (3, 2, 64, 128), steps)]  # noqa: E731
+    for steps in ((32768, 8192, 128, 1), (65536, 32768, 256, 1), (65536, 16384, 128, 1)):
+        assert slot_call_refusal(strided(*steps), bindings, 0, size) is None, steps
+    for steps in ((8192, 8192, 128, 1), (16384, 4096, 128, 1), (8192, 16384, 128, 1), (16384, 8192, 64, 2), (16386, 8192, 128, 1)):
+        assert "do not overlap" in slot_call_refusal(strided(*steps), bindings, 0, size), steps
+    final = [("final_state", (3, 2, 64, 128), "float32")]
+    assert slot_call_refusal(pool(3 * 16384), final, 0, size) is None
+    assert "final_state must be bound as" in slot_call_refusal([(4096, "float32", here, 16384, (1, 2, 64, 128), (16384, 8192, 128, 1))], final, 0, size)
     q = [(4096, "bfloat16", here, 4096, (4, 2, 128), (256, 128, 1))]
     assert slot_call_refusal(q, [("q", (4, 2, 128), "bfloat16")], 0, size, described=["q"]) is None
 
@@ -6828,6 +6837,79 @@ def test_gdp_open_chunk_direct_graph_refuses_slot_buffers_of_another_size(backen
     # the sequence on slot 0 goes on with the bytes of the one call
     more = window_call(case, (pool, wide), indices[:1], [list(range(8300, 8320))], [8300])[0]
     assert_bitwise("the sequence beside the refused calls", more, whole[8300:8320])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_direct_graph_refuses_a_pool_whose_rows_overlap(backend, monkeypatch):
+    """A slot graph executed directly takes the state pool as rows that do not overlap, as the op does: a view of the
+    declared shape whose slots share bytes, or whose slot and head axes are swapped, is refused before a kernel runs
+    (as a torch tensor, a DLPack object and an array interface object), with nothing written to it, around it or to
+    the plan's own buffers.  Slots spaced apart, and a pool that starts inside larger storage, run and return the
+    dense pool's bytes; an output or a ``final_state`` bound with other extents than declared is refused."""
+    from cudnn.linear_attention.ops import gdp as gdp_ops
+
+    recorded = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[70, 70], H=2)
+    state = random_state(case)
+    indices = torch.arange(2, dtype=torch.int32, device="cuda")
+    row = case.HO * case.V * case.K
+    pool, chunk = new_slots(case, 2)
+    pool[:] = state
+    want = window_call(case, (pool, chunk), indices, [list(range(70)), list(range(70, 140))], [0, 0])
+    want = torch.cat(want), pool.clone(), chunk.clone()
+    pool[:] = state
+    kept = pool.clone(), chunk.clone()
+    o = next(t for t in recorded["pack"].values() if t.dtype == torch.bfloat16 and tuple(t.shape) == (140, case.HO, case.V))
+
+    def refusal(swaps):
+        try:
+            execute_recorded(recorded, swaps)
+        except ValueError as error:
+            return str(error)
+        return "(the graph ran)"
+
+    def fresh():
+        """The pool's elements inside larger storage, between guard elements."""
+        base = torch.full((4 * row + 8192,), 0.25, device="cuda")
+        base[4096 : 4096 + 2 * row] = state.flatten()
+        return base, base.clone()
+
+    views = (
+        ("slots that share bytes", lambda t: t.as_strided((2, case.HO, case.V, case.K), (row // 2, row // 2, case.K, 1), 4096)),
+        ("heads that share bytes", lambda t: t.as_strided((2, case.HO, case.V, case.K), (row, row // 4, case.K, 1), 4096)),
+        ("slot and head axes swapped", lambda t: t[4096 : 4096 + 2 * row].view(2, case.HO, case.V, case.K).transpose(0, 1)),
+    )
+    for kind, producer in slot_producers().items():
+        for name, shaped in views:
+            base, was = fresh()
+            said = refusal([(pool, producer(shaped(base)))])
+            assert torch.equal(base, was), f"{name} as {kind}: the storage and the elements around it ({said})"
+            assert "initial_state must be bound as" in said and "do not overlap" in said, f"{name} as {kind}: {said}"
+        assert torch.equal(pool, kept[0]) and torch.equal(chunk, kept[1]), f"{kind}: the plan's own pool and rows"
+        assert torch.equal(o, want[0]), f"{kind}: the plan's own output"
+    # slots spaced apart inside larger storage: the dense pool's bytes
+    base, was = fresh()
+    base[4096 : 4096 + 3 * row] = 0.25
+    apart = base.as_strided((2, case.HO, case.V, case.K), (2 * row, case.V * case.K, case.K, 1), 4096)
+    apart.copy_(state)
+    rows = torch.full_like(chunk, SLOT_FILL)
+    out = torch.ones(156, case.HO, case.V, dtype=o.dtype, device="cuda")
+    execute_recorded(recorded, [(pool, apart), (chunk, rows), (o, out[8:148])])
+    assert_bitwise("slots spaced apart: o", out[8:148], want[0])
+    assert_bitwise("slots spaced apart: the pool rows", apart, want[1])
+    assert_bitwise("slots spaced apart: the slot rows", rows, want[2])
+    assert bool((out[:8] == 1).all()) and bool((out[148:] == 1).all()), "slots spaced apart: rows around the output"
+    assert bool((base[:4096] == 0.25).all()) and bool((base[4096 + row : 4096 + 2 * row] == 0.25).all()) and bool((base[4096 + 3 * row :] == 0.25).all())
+    # an output or a final_state of other extents than declared
+    before = pool.clone(), chunk.clone()
+    assert "O must be bound as" in refusal([(o, out[8:147])])
+    pack = dict(recorded["pack"])
+    final = next(port for port in pack if getattr(port, "name", "") == "final_state")
+    pack[final] = pool[:1]
+    workspace, handle = gdp_ops.make_execution_resources(recorded["graph"], torch.device("cuda", torch.cuda.current_device()))
+    with pytest.raises(ValueError, match="final_state must be bound as"):
+        recorded["graph"].execute(pack, workspace=workspace, handle=handle)
+    assert torch.equal(pool, before[0]) and torch.equal(chunk, before[1]), "the declines write nothing"
 
 
 def test_gdp_window_limit_helper():

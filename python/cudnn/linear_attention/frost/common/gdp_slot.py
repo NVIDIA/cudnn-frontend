@@ -195,7 +195,8 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
     declaration by the pack, at the declared row pitch: rows of the other size, or another row count, are declined
     here; a bare address states no size; ``described`` are the ports of the operands the pack read as
     their declaration from a view of another shape or axis order, which is declined too, also where the view's bytes
-    lie as the declaration's do); and nothing may share bytes with what the kernels write."""
+    lie as the declaration's do); the pool's slots, heads and rows must not overlap (the kernels follow its three outer
+    strides, as the op requires them); and nothing may share bytes with what the kernels write."""
     written, read, here, unknown = [], [], (2, device), (-1, -1)
     for (port, dims, dtype), (address, bound, where, held, shape, steps) in zip(bindings, facts):
         if where != here and where != unknown:
@@ -220,6 +221,14 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
                     f"open_chunk must be bound as [N_pool, open_chunk_size] = {list(shape)} rows of unit stride, 16-byte aligned, not "
                     f"overlapping and less than {MAX_ROW_PITCH} bytes apart, got strides {list(steps)} at address % 16 = {address % 16}"
                 )
+            if port == "initial_state" and len(steps) == 4:
+                unit = 16 // DTYPE_BYTES.get(bound, 4)
+                nested = steps[3] == 1 and steps[2] >= shape[3] and steps[1] >= shape[2] * steps[2] and steps[0] >= shape[1] * steps[1]
+                if not nested or steps[0] % unit or steps[1] % unit or steps[2] % unit:
+                    return (
+                        f"initial_state must be bound as {list(shape)} rows of unit stride in their last axis whose 16-byte aligned row, "
+                        f"head and slot strides do not overlap, got strides {list(steps)}"
+                    )
         if port != "final_state":  # the pool, bound a second time
             (written if port in SLOT_WRITTEN else read).append((port, (address, address + reach * DTYPE_BYTES.get(bound, 1))))
     written.sort(key=lambda entry: SLOT_WRITTEN.index(entry[0]))
