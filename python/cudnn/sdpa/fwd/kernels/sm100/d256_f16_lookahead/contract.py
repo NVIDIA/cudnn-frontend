@@ -13,10 +13,11 @@ CGA = 2
 RUNTIME_SCALE_SIGN = True
 
 
-def packs_whole_group(group: int, *, thd: bool, paged: bool, batch_invariant: bool, epilogue_gate: bool) -> bool:
-    """Whether PackGQA packs ``group`` whole on a paged THD launch although it does not divide the 128-row tile (3, 5, 6, 7,
-    ...): each tile holds 128 // G tokens and its last 128 % G rows stay dead. Other graphs pack the largest divisor of the tile."""
-    return thd and paged and not batch_invariant and not epilogue_gate and 1 < group < QUERY_TILE and QUERY_TILE % group != 0
+def packs_whole_group(group: int, *, paged: bool, batch_invariant: bool, epilogue_gate: bool) -> bool:
+    """Whether PackGQA packs ``group`` whole on a paged launch (THD or dense queries) although it does not divide the 128-row
+    tile (3, 5, 6, 7, ...): each tile holds 128 // G tokens and its last 128 % G rows stay dead. Other graphs pack the largest
+    divisor of the tile."""
+    return paged and not batch_invariant and not epilogue_gate and 1 < group < QUERY_TILE and QUERY_TILE % group != 0
 
 
 def mismatch(facts, knobs):

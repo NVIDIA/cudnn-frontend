@@ -1549,7 +1549,6 @@ def _sm100_d256_packs_whole(facts) -> bool:
         and (facts.d_qk, facts.d_v) == (256, 256)
         and packs_whole_group(
             facts.h_q // facts.h_kv,
-            thd=bool(facts.thd),
             paged=bool(facts.has_paged_kv),
             batch_invariant=bool(facts.batch_invariant),
             epilogue_gate=bool(facts.has_epilogue_gate),

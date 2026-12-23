@@ -21,6 +21,7 @@ those support checks have a gap.
 from __future__ import annotations
 
 import math
+import os  # PROBE toggle (D256MTP); removed before commit
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Optional, Tuple
@@ -970,6 +971,8 @@ _D256_DECODE_NARROW_Q_TILE = 16
 # serial combine of its 64-128 splits) and at 64 units x 16-32 tiles (+2..+7 %).
 D256_WIDE_DECODE_MIN_UNITS = 8
 D256_WIDE_DECODE_MIN_KV_TILES = 4096
+# Token units the wide tile may take for an even group the prefill tile does not divide (decode_d256_q_tile).
+D256_NONDIVISOR_MAX_TOKEN_UNITS = 2
 
 
 def d256_wide_decode_launch(batch: int, groups: int, s_kv: int, windowed: bool = False) -> bool:
@@ -1014,6 +1017,11 @@ def decode_d256_q_tile(s_q: int, pack_g: int, routed_max_rows: int = D256_DECODE
     if rows <= _D256_DECODE_NARROW_Q_TILE:
         return _D256_DECODE_NARROW_Q_TILE
     wide = D256_DECODE_MAX_Q_ROWS
+    # An even group the 128-row prefill tile does not divide (6, 10, 12, 14): the wide tile packs it whole, in up to
+    # D256_NONDIVISOR_MAX_TOKEN_UNITS units, at every launch size.
+    nondivisor = pack_g % 2 == 0 and 128 % pack_g != 0 and os.environ.get("D256MTP_NO_SWAP_ROUTE") != "1"  # PROBE toggle
+    if nondivisor:
+        wide_launch, max_token_units = True, max(int(max_token_units), D256_NONDIVISOR_MAX_TOKEN_UNITS)
     if (wide > int(routed_max_rows) and not wide_launch) or pack_g > wide:
         return 0
     if decode_d256_q_units(s_q, pack_g, wide) > int(max_token_units):

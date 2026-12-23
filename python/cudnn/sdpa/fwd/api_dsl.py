@@ -3410,7 +3410,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and self.flavor == (256, 256)
                 and getattr(getattr(self, "_selected_kernel", None), "implementation", _LOOKAHEAD) == _LOOKAHEAD
                 and _d256_packs_whole(
-                    int(h_qo) // int(h_kv), thd=self.thd, paged=self.paged, batch_invariant=bool(self.batch_invariant), epilogue_gate=self.gate_desc is not None
+                    int(h_qo) // int(h_kv), paged=self.paged, batch_invariant=bool(self.batch_invariant), epilogue_gate=self.gate_desc is not None
                 )
             )
             self._value_error_if(
