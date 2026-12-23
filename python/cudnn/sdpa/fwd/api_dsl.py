@@ -6637,13 +6637,14 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             (
                 self._mixed_fp8_kv
                 and (
-                    not self.batch_invariant
-                    or self.flavor not in (_SM90_D512_FLAVOR, _SM90_D128_FLAVOR)
+                    self.flavor not in (_SM90_D512_FLAVOR, _SM90_D128_FLAVOR)
+                    or (self.flavor == _SM90_D128_FLAVOR and not self.batch_invariant)
                     or max(d_qk, d_v) > 128
                     or (self.paged and self.paged_page_size < 8)
+                    or (self.thd and not self.paged and not self.batch_invariant)
                     or self.bias_desc is not None
                 ),
-                "FP8 K/V outside the batch-invariant class at head dims up to 128 (paged: pages of at least 8)",
+                "FP8 K/V outside head dims up to 128 on the three-warpgroup body (paged: pages of at least 8; nonpaged THD and the dedicated D128 body in the batch-invariant class only)",
             ),
             (
                 self._nvfp4_kv

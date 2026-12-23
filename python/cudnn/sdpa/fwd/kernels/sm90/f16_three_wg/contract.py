@@ -119,6 +119,14 @@ def mismatch(facts, knobs):
         reason = _score_mismatch(facts, knobs)
         if reason is not None:
             return reason
+    if getattr(facts, "kv_dtype", None) in (data_type.FP8_E4M3, data_type.FP8_E5M2):
+        # The producer warpgroup widens raw FP8 tiles whole, one TMA box per page part.
+        if facts.has_paged_kv and facts.page_size and facts.page_size < 8:
+            return "FP8 K/V needs pages of at least 8 tokens"
+        if facts.thd and not facts.has_paged_kv:
+            return "FP8 K/V over nonpaged THD runs the batch-invariant class"
+        if facts.has_bias or facts.has_score_max or facts.has_score_sum_exp:
+            return "FP8 K/V runs without a bias or score outputs"
     if knobs is not None:
         if knobs.tile_m not in (None, 64) or knobs.tile_n not in (None, 64):
             return "SM90 sdpa_fwd_sm90_f16_three_wg requires TILE_M=TILE_N=64"
