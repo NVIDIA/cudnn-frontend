@@ -2972,8 +2972,11 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             # graph that lowers onto it (api_dsl.check_support exempts the same graphs).  The SM100 line
             # keeps the rule as is: its partial PackGQA already admits such groups on the prefill tile.
             # The SM107 batch-invariant rows run the SM100 bodies, so they keep the SM100 rule.
+            # The SM90 FP8 decode body packs the whole group into its MMA N axis; its owner bounds the rows.
             _decode_packs_whole_group = (
-                capabilities.sm_lo == 107 and not capabilities.batch_invariant and decode_tile and facts.h_kv > 0 and facts.h_q % facts.h_kv == 0
+                ((capabilities.sm_lo == 107 and not capabilities.batch_invariant and decode_tile) or capabilities.implementation == _sm90_decode_fp8_owner.NAME)
+                and facts.h_kv > 0
+                and facts.h_q % facts.h_kv == 0
             )
             # SM80 maps each MMA row to (query, subhead), so a group may
             # straddle tile boundaries without padding or a divisibility rule.
@@ -7369,7 +7372,7 @@ def _sm90_specs():
         tile_ns_by_d_shape=(),
         sched_policies=frozenset({SCHED_NATURAL}),
         sched_policies_by_d_shape=(),
-        pack_gqas=frozenset({True}),
+        pack_gqas=frozenset({True, False}),  # unpacked only at MHA: the owner declines it for a group
         pack_gqa_d_shapes=decode_shape,
         pack_gqa_partial_d_shapes=None,
         split_kv_supported=True,

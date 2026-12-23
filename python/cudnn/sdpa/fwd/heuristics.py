@@ -2766,6 +2766,8 @@ def _pack_gqa_group(caps: Capabilities, facts, tile_m: Optional[int], packed: Op
     if not packed:
         return 1
     g = facts.h_q // facts.h_kv
+    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+        return g
     # The launched geometry: the owner's contract, not _requires_divisible's decode-only preference.
     p = pack_gqa_group_size(
         g, tile_m or 128, partial=pack_gqa_partial(caps, facts), requires_divisible=pack_gqa_requires_divisible(caps, facts, SdpaFwdKnobs(split_kv=split_kv))
@@ -2941,6 +2943,9 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
     ``(False, True)`` when it is only eligible, ``(False,)`` when it is not.
     ``split_kv`` is the set's split (None = some plan): a GATED d256 graph packs
     only on the decode tile's split, whose combine applies the gate."""
+    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+        # The decode body packs the whole group into its MMA N axis, whatever the group's divisibility of tile_m.
+        return (facts.h_q != facts.h_kv,)
     if not _pack_gqa_eligible(caps, facts, tile_m, split_kv, cga) or _sm90_one_wg_graph(caps, facts):
         return (False,)
     if facts.thd and not _thd_decode_leg(caps, facts):

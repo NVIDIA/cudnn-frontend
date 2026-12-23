@@ -492,11 +492,11 @@ def _check_sequences(bufs, mask, lens_q, lens_kv, output_dtype):
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize(
     "sq,heads,mask,split_kv",
-    [(1, (32, 8), "none", 1), (4, (16, 2), "bottom_right", 1), (1, (8, 1), "none", 4), (2, (32, 8), "bottom_right", 3), (3, (16, 4), "top_left", 2)],
+    [(1, (32, 8), "none", 1), (4, (16, 16), "bottom_right", 1), (1, (8, 1), "none", 4), (2, (32, 8), "bottom_right", 3), (3, (40, 8), "top_left", 2)],
 )
 def test_sm90_fp8_decode_matches_reference(sq, heads, mask, split_kv, dtype, output_dtype):
-    """FP8 Q/K/V on the decode body, unsplit and split, MQA to GQA-8 and multi-token causal (top-left leaves the last
-    split empty): O, Stats and Amax_O match the FP32 reference over a KV length off the 128-key tile."""
+    """FP8 Q/K/V on the decode body, unsplit and split, MHA, MQA and groups of 4, 5 and 8, multi-token causal (top-left
+    leaves the last split empty): O, Stats and Amax_O match the FP32 reference over a KV length off the 128-key tile."""
     g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=2, sq=sq, skv=1000, heads=heads, dtype=dtype, output_dtype=output_dtype, sdpa_kwargs=_CAUSAL[mask])
     g.execute(vp, ws)
     torch.cuda.synchronize()
@@ -530,6 +530,18 @@ def test_sm90_fp8_decode_paged_matches_reference(page_size, split_kv, output_dty
     for name, value in first.items():
         assert torch.equal(value.view(torch.uint8), bufs[name].view(torch.uint8)), f"{name} bytes differ on replay"
     _check_sequences(bufs, "bottom_right", lens_q, lens_kv, output_dtype)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("sq,heads", [(1, (8, 8)), (1, (24, 8)), (3, (40, 8))])
+def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads):
+    """The default heuristic plans include the decode body for MHA and for groups that do not divide its 64-row N axis
+    (the body packs the whole group), and the plan they lead with matches the reference."""
+    g, vp, ws, bufs, _ = harness._case(arch="sm90", b=2, sq=sq, skv=700, heads=heads, sdpa_kwargs=_CAUSAL["bottom_right"])
+    assert any(g.get_plan_name_at_index(i).startswith(_DECODE) for i in range(len(g.plans)))
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    _check(bufs, "bottom_right")
 
 
 @pytest.mark.L0
