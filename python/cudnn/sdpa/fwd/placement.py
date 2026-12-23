@@ -614,8 +614,8 @@ Token-major (NHD) pools (2026-12-23): these three cc 10.0 / 10.3 rules and the p
 head-major ones (the full-square and GQA prefill rules need V in K's order; the prefix rule and split also take mixed pools,
 measured on cc 10.3). FlashInfer's NHD cache had fallen to engine 8 / 10 on every d128 GQA prefix. B200 1000 W, cuDNN
 9.30.0.32, FlashInfer's paged wrapper, CUDA-graph replay, 140 NHD cells over eight models (two runs per arm, ABBA across GPUs):
-48 changed cells ran 0.46 of the measured default (gm; worst 1.04, best 0.04) and 1.00 of the HND twin (worst 1.04); no
-head-major plan changed.
+46 changed cells ran 0.44 of the measured default (gm; 0.04-0.98) and 1.00 of the HND twin (0.88-1.04); no head-major plan
+changed.
 Study sm100_paged_d128_prefix_declq_20261117 timed the harness's exact declaration (the sum of the chunk lengths) through its
 cuDNN legs at cuDNN 9.24.0.43, where the backend's engine 8 ran 3.6-5.1x FROST's first plan at b 4-16, S_q 64-128. A fit of
 "lead when S_q <= T" on 200 frozen B200 cells chose the whole range (121 changed cells at 0.616 of the measured default, worst
