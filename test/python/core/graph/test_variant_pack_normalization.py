@@ -289,11 +289,11 @@ def test_a_strided_view_of_the_declared_elements_in_another_axis_order_is_re_des
 
 @pytest.mark.L0
 def test_a_compact_transposed_buffer_is_re_described_by_capacity():
-    """The capacity fallback accepts compact storage in any axis order, but not a gapped view."""
+    """Capacity accepts compact storage with non-permutable extents, but not a gapped view."""
     from cudnn import _pybind_module as native_mod
     from cudnn.datatypes import _dlpack_code_bits, _dlpack_lanes
 
-    shape, strides = [1, 32, 48], [32 * 48, 48, 1]
+    shape, strides = [1, 24, 64], [24 * 64, 64, 1]
     dtype = cudnn.data_type.BFLOAT16
     code, bits = _dlpack_code_bits(dtype)
     layout = native_mod.DeclaredLayout(1)
