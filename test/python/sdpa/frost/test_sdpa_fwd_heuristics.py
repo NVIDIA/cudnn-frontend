@@ -1671,12 +1671,10 @@ def test_rubin_decode_width_is_64_exactly_when_two_32_column_units_would_be_need
 @pytest.mark.L0
 @pytest.mark.parametrize("s_q", [1, 4, 128, 512])
 def test_rubin_paged_thd_d256_keeps_its_packed_candidate(sm107_metadata_target, s_q):
-    """The paged half THD d256 graph on cc 10.7 packs on the paged prefill pipeline (CGA2, unsplit;
-    config_sm100.supports_paged_d256_pack_gqa) -- a route the Rubin d256 decode tile never touched, so the
-    proposal helpers keep emitting its packed candidate exactly as they did before the tile's d256 PackGQA
-    rule arrived (B = 32, 32/2 heads, page 128, 4096 keys, S_q from one token to a long prefill): one
-    pack_gqa=True set at CGA2 unsplit, admissible, and no packed SPLIT (the route has none).  The explicit
-    packed knobs passing mismatch() is not enough -- the candidate LIST is what a caller without knobs sees."""
+    """The paged half THD d256 graph on cc 10.7 packs on the paged prefill pipeline at CGA2, unsplit or split
+    (config_sm100.supports_paged_d256_pack_gqa; B = 32, 32/2 heads, page 128, 4096 keys, S_q from one token to a long
+    prefill): every packed set rides CGA2 and is admissible, and CGA1 never packs.  The explicit packed knobs passing
+    mismatch() is not enough -- the candidate LIST is what a caller without knobs sees."""
     from cudnn.sdpa.fwd.heuristics import _pack_gqa_eligible
 
     row = engines.sm100_legacy_policy_spec(_RUBIN_F16).capabilities
@@ -1686,10 +1684,11 @@ def test_rubin_paged_thd_d256_keeps_its_packed_candidate(sm107_metadata_target, 
     for k in plans:
         assert engines.mismatch(row, f, k) is None, (k, engines.mismatch(row, f, k))
     packed = [k for k in plans if k.pack_gqa is True]
-    assert packed and all(k.cga == 2 and (k.split_kv or 1) == 1 for k in packed), plans
-    assert _pack_gqa_eligible(row, f, 128) and _pack_gqa_eligible(row, f, 128, 1, 2), "the route: some plan / CGA2 unsplit"
-    assert not _pack_gqa_eligible(row, f, 128, 2) and not _pack_gqa_eligible(row, f, 128, 1, 1), "no packed split, no CGA1 packing"
-    assert engines.mismatch(row, f, engines.SdpaFwdKnobs(pack_gqa=True, cga=2, split_kv=1)) is None
+    assert packed and all(k.cga == 2 for k in packed), plans
+    assert _pack_gqa_eligible(row, f, 128, 1, 2) and _pack_gqa_eligible(row, f, 128, 2, 2), "CGA2, unsplit and split"
+    assert not _pack_gqa_eligible(row, f, 128, 1, 1), "no CGA1 packing"
+    for split in (1, 2):
+        assert engines.mismatch(row, f, engines.SdpaFwdKnobs(pack_gqa=True, cga=2, split_kv=split)) is None
 
 
 @pytest.mark.cpu_only_test
@@ -2013,11 +2012,10 @@ def test_sm100_paged_d128_wide_batch_split_needs_one_packed_tile(h_kv, s_q, b, s
         dict(b=16, s_q=1024, s_kv=4096),  # the packed launch fills the part: no split
         dict(h_q=32, h_kv=32),  # MHA: nothing to pack
         dict(causal=False, bottom_right=False),
-        dict(device_cc=(10, 7), device_sm_count=208),
         dict(s_kv=512),
         dict(dtype=cudnn.data_type.FP8_E4M3),
     ],
-    ids=["full-grid", "mha", "mask-free", "rubin", "short-kv", "fp8"],
+    ids=["full-grid", "mha", "mask-free", "short-kv", "fp8"],
 )
 def test_sm100_paged_packed_split_stays_inside_its_domain(over):
     from cudnn.sdpa.fwd.heuristics import sm100_paged_packed_split_choice
@@ -2027,6 +2025,23 @@ def test_sm100_paged_packed_split_stays_inside_its_domain(over):
     for d in (64, 256):
         spec = engines.sm100_legacy_policy_spec(LOOKAHEAD if d == 256 else _LEGACY_F16)
         assert sm100_paged_packed_split_choice(spec.capabilities, _sm100_paged_prefix(d, heads["h_q"], heads["h_kv"], **over)) == 1, (d, over)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("d,h_q,h_kv", [(64, 16, 4), (64, 64, 8), (256, 32, 2)])
+@pytest.mark.parametrize("s_kv", [65536, 100000, 24000, 6000])
+def test_rubin_short_q_paged_gqa_leads_with_an_admissible_packed_split(sm107_metadata_target, d, h_q, h_kv, s_kv):
+    """Short-Q paged THD GQA over a long cache on cc 10.7 leads with a packed split its engine row admits, whatever the
+    cache's tail past a 128-key tile: a D64 split runs the shared single-Q body, so the lead keeps its 128-wide KV tile."""
+    f = _sm100_paged_prefix(d, h_q, h_kv, b=8, s_q=16, s_kv=s_kv, device_cc=(10, 7), device_sm_count=216, max_total_seq_len_q=None)
+    lead = recommend("A", f, _RUBIN_OFFERED)[0]
+    name = next(n for n, i in _RUBIN_OFFERED.items() if i == lead.engine_id)
+    k = lead.knobs
+    assert k.pack_gqa is True and (k.split_kv or 1) > 1, (name, k)
+    assert engines.mismatch(next(s for s in engines.ENGINE_SPECS if s.name == name).capabilities, f, k) is None
+    if d == 64:
+        assert k.tile_n == 128, k
 
 
 @pytest.mark.cpu_only_test

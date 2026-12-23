@@ -647,7 +647,7 @@ def test_d256_thd_split_explicit_contract(monkeypatch, splits, cga, device_cc, p
     assert heur.SdpaFwdKnobs.from_public({int(k): v for k, v in knobs.to_public().items()}) == knobs
     assert mismatch(spec.capabilities, facts, replace(knobs, cga=1)) is not None
     packed = replace(knobs, pack_gqa=True)
-    if paged and device_cc in ((10, 0), (10, 3)):
+    if paged:
         assert mismatch(spec.capabilities, facts, packed) is None
         assert heur.SdpaFwdKnobs.from_public({int(k): v for k, v in packed.to_public().items()}) == packed
     else:

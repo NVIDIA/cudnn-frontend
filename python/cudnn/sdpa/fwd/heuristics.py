@@ -3875,16 +3875,17 @@ def paged_d256_prefix_launch(caps: Capabilities, facts) -> Optional[_SplitKvLaun
     return launch if units <= resident else None
 
 
-SM100_PAGED_PACKED_SPLIT_CGA = {(64, 64): 1, (256, 256): 2}  # SM100/103 paged half packed split: D64 decode tile, D256 pair
+SM100_PAGED_PACKED_SPLIT_CGA = {(64, 64): 1, (256, 256): 2}  # SM100/103/107 paged half packed split: D64 decode tile, D256 pair
+SM100_PAGED_PACKED_SPLIT_CCS = frozenset({(10, 0), (10, 3), (10, 7)})
 # GQA groups up to this many heads; each must pack on the flavor (_pack_gqa_group > 1), so D256 declines groups 3 / 5 / 7.
 SM100_PAGED_PACKED_SPLIT_MAX_GROUP = 16
 # Declared S_q range measured (B200 study sm100_paged_d64_d256_prefill_20261111; 1-15: study sm100_paged_short_declared_q_20261211)
 SM100_PAGED_PACKED_SPLIT_Q = (1, 1024)
 SM100_PAGED_PACKED_SPLIT_KV = (2048, 131072)  # declared S_kv range measured (to 131072: study paged_thd_long_kv_split_20261127)
 SM100_PAGED_PACKED_SPLIT_KV_PER_Q = 2  # declared S_kv >= this x S_q
-# Past the first wave (study sm100_paged_packed_split_waves_20261112; B200, B300 transfer): the parts timed, the declared S_q up to which the
+# Past the first wave (study sm100_paged_packed_split_waves_20261112; B200, B300 and Rubin transfer): the parts timed, the declared S_q up to which the
 # packed split still leads, D64 also to 128 rows over at least this many KV tiles, and at most this many partitions.
-SM100_PAGED_PACKED_SPLIT_WAVE_CCS = frozenset({(10, 0), (10, 3)})
+SM100_PAGED_PACKED_SPLIT_WAVE_CCS = frozenset({(10, 0), (10, 3), (10, 7)})
 SM100_PAGED_PACKED_SPLIT_WAVE_Q = {(64, 64): 64, (256, 256): 128}
 SM100_PAGED_PACKED_SPLIT_D64_Q128_KV_TILES = 128
 SM100_PAGED_PACKED_SPLIT_WAVE_MAX = 4
@@ -3933,8 +3934,8 @@ def _sm100_paged_packed_wave_split(caps: Capabilities, facts) -> int:
     cga = SM100_PAGED_PACKED_SPLIT_CGA.get(d_shape)
     if not (
         cga is not None
-        and caps.sm_lo == 100
-        and facts.device_cc in ((10, 0), (10, 3))
+        and caps.sm_lo in (100, 107)
+        and facts.device_cc in SM100_PAGED_PACKED_SPLIT_CCS
         and paged_thd_split_domain(caps, facts)
         and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)  # the measured dtype, as the D128 split rule
         and facts.h_kv > 0
@@ -4409,6 +4410,12 @@ def _sm90_d192_128_split(caps: Capabilities, facts, tile_m: int, tile_n: int) ->
     return split
 
 
+def _sm107_d64_split_rides_shared_body(caps: Capabilities, facts) -> bool:
+    """A Rubin paged THD D64 split runs only on the shared single-Q body, which renders N128; at the multi-Q body's narrow
+    tile the selection keeps the native body, which has no paged THD split, and the set is dropped (``sm107_half_selection``)."""
+    return caps.sm_lo == 107 and _selected_d_shape(caps, facts, None) == (64, 64) and facts.uniform_dtype and facts.thd and facts.has_paged_kv
+
+
 def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> List[SdpaFwdKnobs]:
     """The cell's ordered COMPLETE knob assignments.
 
@@ -4593,6 +4600,10 @@ def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> 
     if nonpaged_splits > 1:
         unique.insert(
             0, replace(base, cga=1, pack_gqa=nonpaged_packed, split_kv=nonpaged_splits, sched_policy=SCHED_NATURAL if caps.sm_lo == 107 else SCHED_LPT)
+        )
+    if _sm107_d64_split_rides_shared_body(caps, facts):
+        unique = list(
+            dict.fromkeys(replace(knobs, tile_n=_config_sm107.SM107_SMALL_TILE_N_DEFAULT) if (knobs.split_kv or 1) > 1 else knobs for knobs in unique)
         )
     if device_split_domain(caps, facts) if device_split is None else device_split:
         # The split count is not a placement axis here: the kernel picks it per launch from the live lengths.
