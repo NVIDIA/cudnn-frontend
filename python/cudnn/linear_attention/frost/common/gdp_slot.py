@@ -169,16 +169,21 @@ def slot_operand_refusal(ports, sequences: int, heads_k: int, heads_v: int, head
 
 
 def pool_rows_nest(shape, steps, unit: int) -> bool:
-    """Whether a state pool's elements lie as rows that do not overlap: unit stride along the last axis, and each
-    outer axis stepping a multiple of ``unit`` elements that is no less than the span of the block inside it.  The
-    stride of an axis of one element addresses nothing and is not looked at."""
-    span, last = 1, len(shape) - 1
-    for axis in range(last, -1, -1):
-        extent, step = shape[axis], steps[axis]
+    """Whether a state pool bound as its declared ``[N, HO, V, K]`` lies as the op requires: unit stride along K, a row
+    stride of ``K`` or more, a head stride of ``V`` rows or more, a slot stride of ``HO`` heads or more, the three in
+    multiples of ``unit`` elements.  An axis of one element is not held to its stride, which addresses nothing (a
+    DLPack export may rewrite it); the axis outside it then spans the block inside."""
+    if len(shape) != 4 or len(steps) != 4:
+        return False
+    slots, heads, rows, columns = shape
+    if columns > 1 and steps[3] != 1:
+        return False
+    block = columns
+    for extent, step in ((rows, steps[2]), (heads, steps[1]), (slots, steps[0])):
         if extent > 1:
-            if (step != 1) if axis == last else (step < span or step % unit):
+            if step < block or step % unit:
                 return False
-            span += (extent - 1) * step
+            block = extent * step
     return True
 
 

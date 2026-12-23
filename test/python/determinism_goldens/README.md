@@ -42,7 +42,8 @@ and its sequence past token 8192) cover the entries the op's own checks do not, 
 whose slot and head axes are swapped is refused; slots spaced apart run with the dense pool's bytes; an output or a
 final state of other extents is refused),
 `test_gdp_open_chunk_pool_strides_of_an_axis_of_one_element_do_not_count` (a pool of one slot or of one head with any
-stride on that axis, through the op and as a directly executed graph) and
+stride on that axis as a directly executed graph; the op keeps its rule on every axis),
+`test_gdp_state_pool_smaller_than_the_calls_rows_is_refused` (the op, under the default plan and `call_invariant`) and
 `test_gdp_open_chunk_spaced_pools_return_the_dense_pools_bytes` (slots, heads and rows spaced apart inside larger
 storage under a prefill, one-token steps, window calls on both routes and a sequence across token 8192 on rows of the
 long size: the dense pool's outputs, pool rows and slot rows, nothing written in the gaps).

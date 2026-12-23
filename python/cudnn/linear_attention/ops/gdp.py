@@ -34,7 +34,6 @@ from .common import (
     summary_setup_context,
     torch_dtype_to_cudnn,
 )
-from ..frost.common.gdp_slot import pool_rows_nest
 from .gdp_open_chunk import WINDOW_LONG_ROWS, check_accepted, check_open_chunk, device_positions, open_chunk_size, window_limit
 from .gdp_train_states import OPERAND_NAMES, check_train_states, refuse_train_states_flags, train_state_rows, train_state_slots
 
@@ -526,7 +525,15 @@ def run_gdp_fwd(
         check_dtype("state_indices", state_indices, (torch.int32, torch.int64))
         if state_indices.dim() != 1 or state_indices.shape[0] != N:
             raise ValueError(f"gated_delta_product: state_indices must be [N] = [{N}]; got {tuple(state_indices.shape)}")
-        if not pool_rows_nest(tuple(initial_state.shape), initial_state.stride(), 16 // initial_state.element_size()):
+        state_strides = initial_state.stride()
+        state_align = 16 // initial_state.element_size()
+        if (
+            state_strides[3] != 1
+            or any(stride % state_align for stride in state_strides[:3])
+            or state_strides[2] < K
+            or state_strides[1] < V * state_strides[2]
+            or state_strides[0] < max(H, HV) * state_strides[1]
+        ):
             raise ValueError(
                 "gated_delta_product: state_indices requires a pool of [HO, V, K] rows with unit K stride and 16-byte aligned, non-overlapping row, head and slot strides"
             )

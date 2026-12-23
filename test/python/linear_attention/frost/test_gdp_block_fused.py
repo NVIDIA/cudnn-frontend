@@ -1668,19 +1668,26 @@ def test_slot_buffers_of_another_size_are_declined_by_shape():
         assert bits_equal(t, was), "a declined call writes no slot buffer"
 
 
-def test_a_pool_of_one_slot_takes_any_slot_stride():
-    """The stride of the slot axis of a one-slot pool addresses nothing: padded, 1 or off the 16-byte grid, the block
-    returns the dense pool's bytes and writes nothing around the slot's row."""
+def test_a_pool_of_one_slot_keeps_the_blocks_stride_rule():
+    """The block holds the state pool to its rule on every axis, also on a pool of one slot: a padded, 16-byte aligned
+    slot stride returns the dense pool's bytes and writes nothing around the slot's row, and a slot stride of 1 or off
+    the 16-byte grid is declined by name with nothing written."""
     device = served_device()
     dense = Model(6, 1, device)
     x = dense.rows(70, 93)
     want = dense.call(x, [70], [0], [0]), dense.state.clone()
     row = 6 * V * K
-    for step in (row + 512, 1, row + 2):
+    for step, served in ((row + 512, True), (1, False), (row + 2, False)):
         model = Model(6, 1, device)
         base = torch.full((row + 8192,), 0.25, device=device)
         model.state = base.as_strided((1, 6, V, K), (step, V * K, K, 1), 4096)
         model.state.copy_(Model(6, 1, device).state)
-        assert bits_equal(model.call(x, [70], [0], [0]), want[0]), f"slot stride {step}"
-        assert bits_equal(model.state, want[1]), f"slot stride {step}: the slot's row"
-        assert bool((base[:4096] == 0.25).all()) and bool((base[4096 + row :] == 0.25).all()), f"slot stride {step}: around the row"
+        was = base.clone()
+        if served:
+            assert bits_equal(model.call(x, [70], [0], [0]), want[0]), f"slot stride {step}"
+            assert bits_equal(model.state, want[1]), f"slot stride {step}: the slot's row"
+            assert bool((base[:4096] == 0.25).all()) and bool((base[4096 + row :] == 0.25).all()), f"slot stride {step}: around the row"
+        else:
+            with pytest.raises(ValueError, match="state needs .* non-overlapping row, head and slot strides"):
+                model.call(x, [70], [0], [0])
+            assert bits_equal(base, was), f"slot stride {step}: a declined call writes nothing"

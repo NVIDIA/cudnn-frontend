@@ -6895,7 +6895,7 @@ def test_gdp_open_chunk_direct_graph_refuses_a_pool_whose_rows_overlap(backend, 
             said = refusal([(pool, producer(shaped(base)))])
             assert torch.equal(base, was), f"{name} as {kind}: the storage and the elements around it ({said})"
             assert "initial_state must be bound as" in said and "do not overlap" in said, f"{name} as {kind}: {said}"
-        assert torch.equal(chunk, kept[1]) and torch.equal(o, want[0]), f"{kind}: the plan's own rows and output"
+        assert torch.equal(pool, kept[0]) and torch.equal(chunk, kept[1]) and torch.equal(o, want[0]), f"{kind}: the plan's own pool, rows and output"
     # slots spaced apart inside larger storage: the dense pool's bytes
     base, was = fresh()
     base[4096 : 4096 + 3 * row] = 0.25
@@ -6921,6 +6921,30 @@ def test_gdp_open_chunk_direct_graph_refuses_a_pool_whose_rows_overlap(backend, 
     assert torch.equal(pool, before[0]) and torch.equal(chunk, before[1]), "the declines write nothing"
 
 
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("plan", ["default", "invariant"])
+def test_gdp_state_pool_smaller_than_the_calls_rows_is_refused(backend, plan):
+    """The op takes a state pool of ``[HO, V, K]`` rows: one with fewer heads, rows or columns than the call's, or of
+    rank 3, is refused before a kernel runs, under the default plan and under ``call_invariant``, and nothing is written
+    to it or around it (the kernels would index the call's heads and rows by the pool's strides)."""
+    case = step_case(seq_lens=[70, 70], H=2)
+    kw = dict(batch_invariant=True, call_invariant=True) if plan == "invariant" else {}
+    indices = torch.tensor([1, 3], dtype=torch.int32, device="cuda")
+    for shape, error in (
+        ((4, 1, case.V, case.K), ValueError),
+        ((4, case.HO, case.V // 2, case.K), ValueError),
+        ((4, case.HO, case.V, case.K // 2), ValueError),
+        ((4, case.HO, case.V * case.K), IndexError),
+    ):
+        count = math.prod(shape)
+        base = torch.full((count + 2 * 4 * case.HO * case.V * case.K,), 0.25, device="cuda")
+        was = base.clone()
+        pool = base[(base.numel() - count) // 2 :][:count].view(shape)
+        with pytest.raises(error, match="state_indices requires a pool of" if error is ValueError else "index out of range"):
+            op("gdp")(*op_args(case), initial_state=pool, state_indices=indices, **kw)
+        assert torch.equal(base, was), f"a pool of {list(shape)}: the pool and the elements around it"
+
+
 def spaced_pool(shape, steps, guard=4096):
     """A state pool of ``shape`` with element strides ``steps`` inside larger storage: the view, the storage, and the
     mask of the storage's elements that are not the pool's (the gaps between its rows and the guards around it)."""
@@ -6934,10 +6958,12 @@ def spaced_pool(shape, steps, guard=4096):
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("layout", ["one slot", "one head"])
 def test_gdp_open_chunk_pool_strides_of_an_axis_of_one_element_do_not_count(backend, monkeypatch, layout):
-    """The stride of a pool axis of one element addresses nothing: a pool of one slot, or of one head, with any stride
-    on that axis (padded, 1, off the 16-byte grid) runs through the op and as a directly executed graph, as a torch
-    tensor, a DLPack object and an array interface object, with the dense pool's bytes and nothing written between or
-    around its rows.  An output of another element type of the same width is refused by the launch."""
+    """The stride of a pool axis of one element addresses nothing, and a DLPack export may rewrite it: a pool of one
+    slot, or of one head, with any stride on that axis (padded, 1, off the 16-byte grid) runs as a directly executed
+    graph, as a torch tensor, a DLPack object and an array interface object, with the dense pool's bytes and nothing
+    written between or around its rows.  The op holds every axis to its rule, as it always did: it serves the strides
+    the rule passes and refuses the others by name.  An output of another element type of the same width is refused
+    by the launch, and nothing is written."""
     recorded = recorded_graph(monkeypatch)
     slots, heads = (1, 2) if layout == "one slot" else (2, 1)
     case = step_case(seq_lens=[70] * slots, H=heads)
@@ -6954,6 +6980,11 @@ def test_gdp_open_chunk_pool_strides_of_an_axis_of_one_element_do_not_count(back
 
     dense, chunk = new_slots(case, slots)
     want = through_op(dense)
+    again = [[70 * i + 69] for i in range(slots)]  # one more token per sequence, behind the 70
+    reference = new_slots(case, slots)
+    reference[0].copy_(state)
+    window_call(case, reference, indices, tokens, [0] * slots)
+    reference = torch.cat(window_call(case, reference, indices, again, [70] * slots))
     steps = {
         "one slot": [(row + 512, inner, case.K, 1), (3 * row, inner, case.K, 1), (1, inner, case.K, 1), (row + 2, inner, case.K, 1)],
         "one head": [(row + 1024, inner + 512, case.K, 1), (2 * row, 1, case.K, 1), (row, inner + 2, case.K, 1)],
@@ -6961,12 +6992,16 @@ def test_gdp_open_chunk_pool_strides_of_an_axis_of_one_element_do_not_count(back
     seen = {}
     for step in steps:
         pool, base, gaps = spaced_pool(shape, step)
-        try:
+        passes = step[3] == 1 and not any(s % 4 for s in step[:3]) and step[2] >= case.K and step[1] >= case.V * step[2] and step[0] >= case.HO * step[1]
+        if passes:  # the op's rule on every axis
             got = through_op(pool)
             same = all(torch.equal(bits(a), bits(b)) for a, b in zip(got, want)) and bool((base[gaps] == 0.25).all())
-            seen[f"op, strides {step}"] = "ran, the dense pool's bytes" if same else "ran, OTHER BYTES"
-        except Exception as error:  # noqa: BLE001
-            seen[f"op, strides {step}"] = f"{type(error).__name__}: {str(error)[:110]}"
+            assert same, f"the op, strides {step}: the dense pool's bytes"
+        else:
+            with pytest.raises(ValueError, match="state_indices requires a pool of .* non-overlapping row, head and slot strides"):
+                through_op(pool)
+            assert bool((base[gaps] == 0.25).all()), f"the op, strides {step}: nothing written around the pool"
+    assert [step for step in steps if step[0] % 4 or step[1] % 4 or step[0] < case.HO * step[1]], "no stride the op refuses"
     window_call(case, (dense, chunk), indices, tokens, [0] * slots)  # the graph of the dense call, recorded again
     own = next(t for t in recorded["pack"].values() if t is not None and t.dtype == torch.float32 and tuple(t.shape) == shape)
     rows = next(t for t in recorded["pack"].values() if t.dtype == torch.uint8)
@@ -6983,23 +7018,18 @@ def test_gdp_open_chunk_pool_strides_of_an_axis_of_one_element_do_not_count(back
                 seen[f"graph, {kind}, strides {step}"] = "ran, the dense pool's bytes" if same else "ran, OTHER BYTES"
             except Exception as error:  # noqa: BLE001
                 seen[f"graph, {kind}, strides {step}"] = f"{type(error).__name__}: {str(error)[:110]}"
-    try:
-        execute_recorded(recorded, [(o, torch.ones(tuple(o.shape), dtype=torch.float16, device="cuda"))])
-        half = "ran"
-    except Exception as error:  # noqa: BLE001
-        half = f"{type(error).__name__}: {str(error)[:110]}"
     assert all(outcome == "ran, the dense pool's bytes" for outcome in seen.values()), seen
-    assert half.startswith("ValueError: Mismatched Tensor"), f"a float16 output under bfloat16 rows: {half}"
-    # the same under the graph of a call of one token per sequence
-    one = torch.cat(window_call(case, (dense, chunk), indices, [[70 * i + 69] for i in range(slots)], [70] * slots))
-    o = next(t for t in recorded["pack"].values() if t.dtype == torch.bfloat16 and tuple(t.shape) == (slots, case.HO, case.V))
-    try:
-        execute_recorded(recorded, [(o, torch.ones(tuple(o.shape), dtype=torch.float16, device="cuda"))])
-        half = "ran"
-    except Exception as error:  # noqa: BLE001
-        half = f"{type(error).__name__}: {str(error)[:110]}"
-    assert torch.isfinite(one.float()).all()
-    assert half.startswith("ValueError: Mismatched Tensor"), f"a float16 output under bfloat16 rows, one token per sequence: {half}"
+    # a float16 output under bfloat16 rows: refused by the launch, in a prefill and in a call of one token per sequence
+    for route, rows_out in (("a prefill", 70 * slots), ("one token per sequence", slots)):
+        if route == "one token per sequence":
+            one = torch.cat(window_call(case, (dense, chunk), indices, again, [70] * slots))
+            assert_bitwise("one token per sequence behind the refusals", one, reference)
+        o = next(t for t in recorded["pack"].values() if t.dtype == torch.bfloat16 and tuple(t.shape) == (rows_out, case.HO, case.V))
+        half = torch.ones(tuple(o.shape), dtype=torch.float16, device="cuda")
+        held = dense.clone(), chunk.clone()
+        with pytest.raises(ValueError, match="Mismatched Tensor"):
+            execute_recorded(recorded, [(o, half)])
+        assert bool((half == 1).all()) and torch.equal(dense, held[0]) and torch.equal(chunk, held[1]), f"{route}: a refused output writes nothing"
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
