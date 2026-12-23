@@ -14,8 +14,8 @@ an fp64 tensor rounds twice, and takes the even bf16 neighbour of a value near a
 stands on.  The SiLU behind the step's conv is the exception, and the one value the reference does not evaluate in
 that precision: the kernel computes it in fp32 with an approximate exponential and an approximate division, so a
 rounding of the exact value is often not the kernel's value near a midpoint.  The reference computes it in fp32 as well
--- the same arithmetic on every device -- and rounds that fp32 value to bf16 once (:func:`conv_silu_fp32`), in the step
-and in the twin of a pass alike.
+-- by one operation sequence on every device -- and rounds that fp32 value to bf16 once (:func:`conv_silu_fp32`), in
+the step and in the twin of a pass alike.
 
 A block that runs here is not fast and is not meant to be: one launch per PyTorch operator, temporaries allocated per call.
 """
@@ -194,7 +194,9 @@ def prepare_rows(x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor, sin: 
     rotated value is one fp32 product and one fused sum (formed exactly, rounded to fp32 and then to bf16).  ``order``
     is the position form of the kernel, which decides which product of the second rotary half is the fused one.
     ``band`` (fp64) is what the two normalised operands of a rotated element may move it by, each one bf16 unit off:
-    ``|cos| unit(n1) + |sin| unit(n2)`` with the units taken one unit up; zero for an element that is not rotated."""
+    ``|cos| unit(a) + |sin| unit(b)`` with ``a`` the operand the cosine multiplies and ``b`` the one the sine multiplies
+    -- ``n[r]`` and ``n[r + half]`` for ``out[r]``, ``n[r + half]`` and ``n[r]`` for ``out[r + half]`` -- and the units
+    taken one unit up; zero for an element that is not rotated."""
     half = cos.shape[-1]
     xf = x.float()
     eps32 = float(torch.tensor(eps, dtype=torch.float32).double())  # the fp32 value the kernel adds
@@ -213,8 +215,11 @@ def prepare_rows(x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor, sin: 
     def up(v):  # the unit one unit up: the kernel's operand may be the neighbour
         return bf16_unit(v.abs() + bf16_unit(v))
 
-    spread = c.double().abs() * up(n[..., :half]) + s.double().abs() * up(n[..., half : 2 * half])
-    band = torch.cat((spread, spread, torch.zeros_like(n[..., 2 * half :])), dim=-1)
+    low, high = up(n[..., :half]), up(n[..., half : 2 * half])  # the units of n[r] and of n[r + half]
+    # each unit beside the factor that multiplies its operand: out[r] = n[r] cos - n[r + half] sin, out[r + half] = n[r + half] cos + n[r] sin
+    of_first = c.double().abs() * low + s.double().abs() * high
+    of_second = c.double().abs() * high + s.double().abs() * low
+    band = torch.cat((of_first, of_second, torch.zeros_like(n[..., 2 * half :])), dim=-1)
     return torch.cat((first, second, normed[..., 2 * half :]), dim=-1), band
 
 
@@ -560,17 +565,19 @@ def conv_silu_fp32(total: torch.Tensor) -> torch.Tensor:
     bf16 once, so what it rounds is not the correctly rounded SiLU.  Near the midpoint of two bf16 values a rounding of
     the exact value, be it one rounding from fp64 or two through fp32, then returns another bf16 value than the kernel
     far more often than this chain does, and one such element of a query or a key moves whole rows of the recurrent
-    state.  The chain is arithmetic near the kernel's, not the kernel's instructions: its bf16 value is still another
-    than the kernel's at a few elements in a million, and those are left to the step's band.  The multiplication by
-    the reciprocal is the rule, never the division ``x / d``: the two differ in the last bit of the fp32 value at many
-    sums, and then in the bf16 value wherever that bit decides.
+    state.  The chain is arithmetic near the kernel's, not the kernel's instructions: on the data it was compared on
+    its bf16 value is still another than the kernel's at about ten elements in a million, and those are left to the
+    step's band.  The multiplication by the reciprocal is the rule, never the division ``x / d``: the two differ in
+    the last bit of the fp32 value at many sums, and then in the bf16 value wherever that bit decides.
 
-    Every operation of it is the same on every device: an fp64 exponential rounded to fp32 is the nearest fp32 value
-    whichever library evaluates it (the library's own last bit decides at about one value in 10**8), and the other
-    three are IEEE operations.  So a reference on a CPU and one on a GPU return the same values, and nothing of it is
-    compiled at its first use.  (``torch.exp2`` is not used: on a GPU PyTorch compiles that function at its first use,
-    which it cannot do for every architecture, and it evaluates it with the device's own function, so the values
-    would differ by device.)
+    It is ONE operation sequence on every device, and nothing of it is compiled at its first use: the exponential is
+    evaluated in fp64 by the device's own library and rounded to fp32, and the other three are IEEE operations.  The
+    rounded exponential is the fp32 value nearest to ``exp(-x)`` wherever the library's own last bit does not decide
+    that rounding (it does at about one value in 10**8), so equal values on every device are not guaranteed.  They
+    are what was observed where the chain was compared: on the same data a GPU of compute capability 10.0, an
+    aarch64 CPU and an x86 CPU returned the same fp32 value at every element.  (``torch.exp2`` is not used: on a GPU
+    PyTorch compiles that function at its first use, which it cannot do for every architecture, and it evaluates it
+    with the device's own function, so the values would differ by device.)
 
     From a sum of about 16.64 on, ``1 + e`` is 1 in fp32 and the value is the sum itself: a sum that is the midpoint
     of two bf16 values -- a sum of four bf16 values often is -- then takes the even neighbour."""
@@ -877,7 +884,9 @@ class AddNormQuantizeBracket(_Reference):
     site -> the fields of the adapter's row there) from the NEAREST bf16 value, and keeps of the last call what the band
     of the entry is judged with (``tie_out``: ``add_norm_quant``): the names of the outputs it compares (``outputs``),
     ``bracket`` = the nearest bf16 value, the other one around the normalised value and that value's distance from their
-    midpoint, and the quantisation of the call (``quant``)."""
+    midpoint, and the quantisation of the call (``quant``).  The bracket is three tensors with the rows of the call, and
+    this twin lives as long as the adapter that made it: the hook of a check drops the bracket once it has judged the
+    call (``release``), so no checked step or pass leaves one allocated."""
 
     entry = "torch_ref.add_norm_quantize at the kernel's rounding points"
     per_row = (0, 1)
@@ -885,6 +894,10 @@ class AddNormQuantizeBracket(_Reference):
     bracket = None
     outputs: tuple = ()
     quant = None
+
+    def release(self) -> None:
+        """Drop the bracket of the last call: a judge of the band without a call in front of it then finds none."""
+        self.bracket = None
 
     def __call__(self, branch, residual, weight, quant, site=""):
         form = self.forms[site]

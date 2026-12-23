@@ -621,6 +621,36 @@ class QwenDense:
         family does not know is answered as a merged weight."""
         return merge_rule != "largest_scale" and site not in OUT_PROJECTION_SITES.values()
 
+    def static_scales(self, weights: "Weights", block: str, site: str = "") -> Tuple[tuple, ...]:
+        """The static scales of every call of ``block`` at the call site ``site`` -- without one: at every call site of
+        the block -- on the weights of a load, a tuple per call: ``(the scale of the 8-bit operand, the scale of the
+        weight it multiplies)``, as the Python numbers the load fixed -- what a block whose entry binds a scale as an
+        element on the device is handed before its first call (``blocks.Plan.make_scale_elements``).  A step and a
+        pass call a block at one site with the same scales: the operand's is the static scale its producer quantises
+        at, whichever block produces it, and the weight's is the one of the stored tensor.  ``None`` in place of a
+        weight's scale where the weight has one per row; nothing for a site the layers of these weights have no call
+        at.  The gate / up block of the MLP, one call a layer at no call site of its own, reads a 4-bit operand and
+        writes quantised codes: its tuple has a third number, the static scale of the codes it writes.
+        ``ValueError`` for a block this family states no scales of."""
+        if block == "projection.fp8.in":
+            kinds = {name: kind for kind, name in IN_PROJECTION_SITES.items()}
+            calls = [(w.in_quant.scale, w.in_proj) for w in weights.layers if not site or w.kind == kinds.get(site)]
+        elif block == "projection.fp8.out":
+            kinds = {name: kind for kind, name in OUT_PROJECTION_SITES.items()}
+            of_kind = [w for w in weights.layers if not site or w.kind == kinds.get(site)]
+            calls = [(w.gdn.out_scale_value if w.kind == "linear_attention" else w.out_quant.scale, w.out_proj) for w in of_kind]
+        elif block == "mlp.gate_up":
+            calls = [(w.mlp_quant.scale, w.gate_up, w.down_quant.scale) for w in weights.layers if not site]
+        else:
+            named = ", ".join((*WEIGHT_SITES, "mlp.gate_up"))
+            raise ValueError(f"{self.name}: no static scales are stated for the calls of {scoped(block, site)}; they are for {named}")
+        stated = []
+        for operand, weight, *written in calls:
+            scale = weight.scale if getattr(weight, "stored", None) is None else weight.stored.scale
+            scale = float(scale) if isinstance(scale, (int, float)) else None  # a scale per row is a tensor
+            stated.append((float(operand), scale, *(float(each) for each in written)))
+        return tuple(stated)
+
     def _elements(self, blocks: Sequence[str]) -> int:
         """The weight elements the blocks ``blocks`` multiply in a step."""
         return sum(out * inner for block in blocks for out, inner in self.weight_shapes(block)[1])
