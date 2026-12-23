@@ -213,6 +213,7 @@ def test_combine_wgrad_empty_group_and_noncontiguous_subgroup(torchrun_world):
         dist.destroy_process_group(group)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_combine_wgrad_prepare_config_contracts():
     from cudnn import MoeEp, MoeEpFc1WeightLayout, MoeEpNativeWeightStorageMode, MoeEpTuningConfig
@@ -231,6 +232,7 @@ def test_combine_wgrad_prepare_config_contracts():
     with pytest.raises(NotImplementedError, match="requires a Rubin SM107 device"):
         validate_combine_wgrad(config, (10, 0))
     cases = (
+        ({"batch_invariant": True, "operand_format": "mxfp8_e5m2"}, NotImplementedError, "E4M3"),
         ({"drop_on_overflow": True}, ValueError, "requires drop_on_overflow=False"),
         ({"intermediate_size": 256}, NotImplementedError, "multiples of 512"),
         ({"training_weight_storage_mode": MoeEpNativeWeightStorageMode.DISCRETE}, NotImplementedError, "contiguous native training weights"),
@@ -252,6 +254,7 @@ def test_combine_wgrad_prepare_config_contracts():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_combine_wgrad_rejects_cu12_before_kernel_import(monkeypatch):
     from types import SimpleNamespace

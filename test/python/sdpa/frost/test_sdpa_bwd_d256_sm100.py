@@ -100,6 +100,7 @@ def _spec(name=_ENGINE):
 # =========================================================================== registration / capabilities (host)
 
 
+@pytest.mark.cpu_only_test
 def test_engine_is_registered_and_offered_by_default():
     from cudnn.engines.engine_ids import FROST_SDPA_BWD_ID_BASE
     from cudnn.engines.manifest import MANIFEST
@@ -120,12 +121,13 @@ def test_engine_is_registered_and_offered_by_default():
     assert names.index(_ENGINE) > names.index("sdpa_bwd_sm107_fp8"), names
 
 
+@pytest.mark.cpu_only_test
 def test_capabilities_match_what_is_implemented():
     """The row claims exactly what the accept tests run; every deferral is pinned False with its reject test."""
     c = _spec().capabilities
     assert (c.sm_lo, c.sm_hi) == _SM_RANGE and c.sm_extra == frozenset({110}), "SM100 / SM103 (cc 10.0-10.6) plus Thor; the native Rubin row owns 107-109"
-    assert c.d == frozenset(range(8, 257, 8)) and not c.d_envelope and c.dqk_ge_dv
-    assert c.declaration_check is not None, "D256 and D192x128 natively, every other dense D_V <= D_QK <= 256 pair on the D256 geometry"
+    assert c.d == frozenset(range(8, 257, 8)) and not c.d_envelope and c.independent_head_dims
+    assert c.declaration_check is not None, "D256 and D192x128 natively, every other pair up to 256 on the D256 geometry"
     assert c.dtypes == frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16})
     assert not c.is_fp8 and not c.is_mxfp8 and c.out_dtypes == frozenset()
     assert c.causal and c.bottom_right and c.swa and c.gqa
@@ -135,8 +137,8 @@ def test_capabilities_match_what_is_implemented():
     assert c.layouts == frozenset({"bshd", "dense_flex"})
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
     assert c.deterministic
-    for deferred in ("padded", "sink", "dsink"):
-        assert not getattr(c, deferred), f"{deferred} is deferred: claim it together with its accept test here and the tracker line"
+    assert not c.padded, "padded is deferred: claim it together with its accept test here and the tracker line"
+    assert c.sink and c.dsink and c.dsink_pass == "always", "sink / dSink through the shared dSink pass"
     for never in (
         "dropout",
         "score_mod",
@@ -146,11 +148,11 @@ def test_capabilities_match_what_is_implemented():
         "rng_dump",
         "score_max",
         "score_sum_exp",
-        "dynamic_scale",
         "unfuse_fma",
         "seq_q_trim",
     ):
         assert not getattr(c, never), never
+    assert c.dynamic_scale
 
 
 def test_adapter_is_the_rubin_chain_over_the_2x2_body():
@@ -205,6 +207,7 @@ def _eligible(monkeypatch, cc=_SM100_CC, **kw):
     return {s.name for s in bwd_engines.ENGINE_SPECS if bwd_engines.analyze_for(s, g, None)[1] is None}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw",
     [
@@ -226,27 +229,35 @@ def test_served_graph_passes_the_row_probe(monkeypatch, kw):
     assert _decline_reason(monkeypatch, **kw) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
 def test_d256_half_graph_is_served_by_exactly_this_row_on_the_sm100_line(monkeypatch, cc):
-    """No other python row serves the bf16 d256 backward on cc 10.0 / 10.3 (the d512 row's envelope floor is exclusive at
-    256, the MXFP8 row is E4M3-only, the Rubin rows start at 107): the plan list offers this row and the backend's."""
-    assert _eligible(monkeypatch, cc=cc) == {_ENGINE}
-    assert _eligible(monkeypatch, cc=cc, use_causal_mask=True, hq=8, hkv=2) == {_ENGINE}
+    """No other row written for the part serves the bf16 d256 backward on cc 10.0 / 10.3 (the d512 row's envelope floor
+    is exclusive at 256, the MXFP8 row is E4M3-only, the SM107 rows start at cc 10.7): the plan list offers this row, the
+    SM80 body's trailing row and the backend's."""
+    ported = "sdpa_bwd_sm100_f16_two_subgroup"
+    assert _eligible(monkeypatch, cc=cc) == {_ENGINE, ported}
+    assert _eligible(monkeypatch, cc=cc, use_causal_mask=True, hq=8, hkv=2) == {_ENGINE, ported}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [60, 264, 512])
 def test_reject_other_head_dims(monkeypatch, d):
     assert _decline_reason(monkeypatch, d=d) is not None
 
 
-def test_reject_a_value_head_wider_than_the_query_head(monkeypatch):
-    assert _decline_reason(monkeypatch, d=128, d_v=256) is not None
+@pytest.mark.cpu_only_test
+def test_accept_a_value_head_wider_than_the_query_head(monkeypatch):
+    assert _decline_reason(monkeypatch, d=128, d_v=256) is None
+    assert _decline_reason(monkeypatch, d=8, d_v=64) is None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_gqa_ratio_not_integer(monkeypatch):
     assert _decline_reason(monkeypatch, hq=6, hkv=4) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "dim,stride,dtype",
     [
@@ -261,29 +272,36 @@ def test_accept_bias(monkeypatch, dim, stride, dtype):
     assert _decline_reason(monkeypatch, bias=(dim, stride, dtype)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_bias_under_thd(monkeypatch):
     assert _decline_reason(monkeypatch, thd=True, bias=True) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_a_bias_of_another_dtype(monkeypatch):
     assert _decline_reason(monkeypatch, dt=torch.bfloat16, bias=((1, 1, 256, 256), (65536, 65536, 256, 1), cudnn.data_type.HALF)) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_right_band_widening(monkeypatch):
     """``diagonal_band_right_bound`` alone (passing use_causal_mask with it forces the bound back to 0)."""
     assert _decline_reason(monkeypatch, diagonal_band_right_bound=64) is not None
 
 
-def test_reject_sink(monkeypatch):
-    assert _decline_reason(monkeypatch, sink=True) is not None
+@pytest.mark.cpu_only_test
+def test_accept_sink(monkeypatch):
+    """Served by the shared dSink pass; the numerics are ``test_sdpa_bi_fwd_det_bwd.py``."""
+    assert _decline_reason(monkeypatch, sink=True) is None
 
 
+@pytest.mark.cpu_only_test
 def test_accept_thd(monkeypatch):
     """The shared graph builder supplies declared capacities and ragged offsets."""
     assert _decline_reason(monkeypatch, thd=True) is None
     assert _decline_reason(monkeypatch, thd=True, use_causal_mask=True, hq=8, hkv=2) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
 @pytest.mark.parametrize("kv_heads", [4, 2], ids=["mha", "gqa"])
 def test_standalone_adapter_accepts_thd(dt, kv_heads):
@@ -297,10 +315,12 @@ def test_standalone_adapter_accepts_thd(dt, kv_heads):
     assert _adapter(SdpaBwdDslSm100D256, **options).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_reject_decode_shaped(monkeypatch):
     assert _decline_reason(monkeypatch, sq=1) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_dense_layouts_follow_the_claim(monkeypatch):
     """Dense ports may sit head-major, all of them or some; packed THD ports stay BSHD rows."""
     from test_sdpa_bwd_dsl_sm107 import _bhsd_stride
@@ -310,22 +330,26 @@ def test_dense_layouts_follow_the_claim(monkeypatch):
     assert _decline_reason(monkeypatch, thd=True, stride_fn=_bhsd_stride) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_padding_mask_follows_the_padded_claim(monkeypatch):
     claimed = _spec().capabilities.padded
     assert (_decline_reason(monkeypatch, padded=True) is None) == claimed
 
 
+@pytest.mark.cpu_only_test
 def test_deterministic_follows_the_claim(monkeypatch):
     claimed = _spec().capabilities.deterministic
     assert (_decline_reason(monkeypatch, use_deterministic_algorithm=True) is None) == claimed
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 7), (11, 5), (12, 0), (8, 0), (9, 0)], ids=["sm107", "sm115", "sm120", "sm80", "sm90"])
 def test_reject_other_arch_lines(monkeypatch, cc):
     reason = _decline_reason(monkeypatch, cc=cc)
     assert reason is not None and "SM100-106" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_reject_quantized_graphs(monkeypatch):
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.bwd.engines import mismatch
@@ -837,6 +861,7 @@ def test_prepared_backward_artifact_reloads_in_fresh_process(dtype, tmp_path):
 # =========================================================================== adapter host pins
 
 
+@pytest.mark.cpu_only_test
 def test_head_subgroups_preserve_whole_group_choices_and_cover_each_kv_group():
     from cudnn.sdpa.bwd.api_dsl_sm107 import _sm107_chunks
     from cudnn.sdpa.bwd.config_sm107 import validate_head_chunk
@@ -869,6 +894,7 @@ def test_head_subgroups_preserve_whole_group_choices_and_cover_each_kv_group():
                 assert visited == list(range(hq)), "all global per-Q-head partials must be written before the single fold"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("h_q,h_kv,chunk", [(0, 1, 1), (8, 0, 1), (7, 2, 1), (8, 2, 0), (8, 2, 3), (12, 2, 4)])
 def test_head_subgroups_reject_invalid_or_crossing_chunks(h_q, h_kv, chunk):
     from cudnn.sdpa.bwd.config_sm107 import validate_head_chunk
@@ -877,6 +903,7 @@ def test_head_subgroups_reject_invalid_or_crossing_chunks(h_q, h_kv, chunk):
         validate_head_chunk(h_q, h_kv, chunk, allow_subgroups=True)
 
 
+@pytest.mark.cpu_only_test
 def test_head_subgroups_remain_an_explicit_validation_contract():
     from cudnn.sdpa.bwd.config_sm107 import validate_head_chunk
 
@@ -886,6 +913,7 @@ def test_head_subgroups_remain_an_explicit_validation_contract():
         validate_head_chunk(8, 2, chunk, allow_subgroups=True)
 
 
+@pytest.mark.cpu_only_test
 def test_head_subgroup_rule_is_scoped_and_workspace_is_honest(monkeypatch):
     from cudnn.sdpa.bwd import api_dsl_sm107 as sm107, prepared_sm107 as prepared
     from cudnn.sdpa.bwd.api_dsl_sm100_d256 import SdpaBwdDslSm100D256
@@ -924,6 +952,7 @@ def test_head_subgroup_rule_is_scoped_and_workspace_is_honest(monkeypatch):
     assert not _adapter(sm107.SdpaBwdDslSm107, hq=8, hkv=2)._allow_head_subgroups()
 
 
+@pytest.mark.cpu_only_test
 def test_chunk_partials_workspace_and_subgroup_boundary(monkeypatch):
     from cudnn.sdpa.bwd import api_dsl_sm107 as sm107, prepared_sm107 as prepared
     from cudnn.sdpa.bwd.api_dsl_sm100_d256 import SdpaBwdDslSm100D256
@@ -1142,6 +1171,7 @@ def test_adapter_backstop_refuses_what_the_row_declines(kw, needle):
         _adapter(SdpaBwdDslSm100D256, **kw).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_prepared_host_admits_the_sm100_line_for_the_half_chain(monkeypatch):
     """``compile_host_f16`` compiles for sm_100a / sm_103a (the 2x2 body) and still for the Rubin line; the fp8 host keeps
     the Rubin-only range; the artifact symbol is the row's."""
@@ -1164,6 +1194,7 @@ def test_prepared_host_admits_the_sm100_line_for_the_half_chain(monkeypatch):
 # =========================================================================== static pins on the 2x2 body
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("profile", [1, 2])
 def test_descriptor_version_is_derived_per_profile(profile):
     from cudnn.sdpa.bwd import config_d256_2x2 as c2
@@ -1174,6 +1205,7 @@ def test_descriptor_version_is_derived_per_profile(profile):
     assert mod.LAYOUT.TOTAL_COLS == 512 and mod.L_CNT == (512 if profile == 1 else 256)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_every_smem_tile_takes_the_module_desc_version():
     code = _code_lines(_kernel_source())
@@ -1184,6 +1216,7 @@ def test_every_smem_tile_takes_the_module_desc_version():
     assert len(re.findall(r"^DESC_VERSION\b.*=", code, re.M)) == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_ring_waits_take_the_module_spin_constant():
     from test_sdpa_bwd_dsl_sm107 import _wait_sites
@@ -1199,6 +1232,7 @@ def test_ring_waits_take_the_module_spin_constant():
     assert not [t for t in spun if t.startswith("mb_tmem_dealloc") or t.startswith("sched.")], "whole-tile idle waits keep the sleeping form"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_no_cluster_scope_release_arrive_and_no_ptxas_knobs():
     code = _code_lines(_kernel_source())
@@ -1208,6 +1242,7 @@ def test_no_cluster_scope_release_arrive_and_no_ptxas_knobs():
     assert not re.findall("|".join(knobs), _kernel_source())
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_idesc_k_dim_and_q_loop_bounds_come_from_the_shared_primitives():
     code = _code_only(_kernel_source())
@@ -1221,6 +1256,7 @@ def test_idesc_k_dim_and_q_loop_bounds_come_from_the_shared_primitives():
     assert "Producer.LEADER_RELEASE" in code, "mb_p_full publishes the lane-written sP slab with the .release.cta leader arrive"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_mbarrier_ledger_matches_the_config():
     """Host-only ledger pin (P3): every MBarrier(...) in _make_bars allocates, stages and initialises exactly what the config
@@ -1267,6 +1303,7 @@ def test_mbarrier_ledger_matches_the_config():
         assert mod.READ_TILE_ARRIVERS_TOT == 21
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_kernel_is_named_by_geometry():
     src = _kernel_source()
@@ -1510,6 +1547,7 @@ def _sass_probe(tmp_path, arch, profile, mask):
     return stats, order
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arch, profile, mask", _SASS_ROWS)
 def test_register_split_spills_and_drains_sass_pins(tmp_path, arch, profile, mask):
@@ -1519,6 +1557,7 @@ def test_register_split_spills_and_drains_sass_pins(tmp_path, arch, profile, mas
     assert (stats["USETMAXREG_ALLOC"], stats["USETMAXREG_DEALLOC"]) == (stats["SOFTMAX_REGS"], stats["OTHER_REGS"]), stats
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arch, profile, mask", _SASS_ROWS)
 def test_every_tmem_load_precedes_the_arrive_that_frees_its_slot(tmp_path, arch, profile, mask):
@@ -1532,6 +1571,7 @@ def test_every_tmem_load_precedes_the_arrive_that_frees_its_slot(tmp_path, arch,
     assert order["LDTM_ORDER_VIOLATIONS"] == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arch, profile, mask", [r for r in _SASS_ROWS if r.values[2] != "dense"])
 def test_masked_arm_lowers_to_the_bit_word_form(tmp_path, arch, profile, mask):
@@ -1559,6 +1599,7 @@ _RUBIN_PROFILE_PROBE = textwrap.dedent(r"""
 """)
 
 
+@pytest.mark.cpu_only_test
 def test_rubin_profile_traces_or_names_the_missing_dsl_intrinsic():
     """Rule S6: profile 2 (the Rubin interleaved twin) traces from this box.  Its descriptor version 1 lowers through the
     DSL's ``_tcgen05_mma_smem_desc_v2`` intrinsic (>= 4.8.0); a DSL without it fails the trace with that name, which this

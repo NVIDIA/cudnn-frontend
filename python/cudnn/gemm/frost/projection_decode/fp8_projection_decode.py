@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host entry of the FP8 split-K projection for decode rows (``kernel/fp8_projection_decode_e4m3.py``): validation with typed declines,
+"""Host entry of the FP8 split-K projection for decode rows and, as a grid of token tiles in one launch, for the rows of a prompt
+(``kernel/fp8_projection_decode_e4m3.py``): validation with typed declines,
 the plan-time compile and the launch.  No DSL import at module level -- the CuTe DSL is imported inside
 :meth:`Fp8ProjectionDecode.compile` after the version / architecture / layer gate (python/cudnn/AGENTS.md Rule 7), so a host without it
 can still construct the entry and run its declines.  The binding checks (:func:`check_binding`: type, dtype, device, the lazy negative
@@ -29,12 +30,19 @@ cluster reduction) and the decline names the splits the geometry is served at.  
 (weight tile, ring stages, tensor-memory columns, token tile, the weight stream ahead of the dependent-launch wait, the release of the
 tensor memory): :func:`pick` per row count on THIS part's readings -- a measured form at the classes of ``ONE_WAVE_CLASSES``, the table
 row as written (not measured with this entry; its grid may take more than one wave) with the late tensor-memory release at every
-other class -- or the caller's ``form`` as a whole; no form changes a byte, and a row's bytes are the same alone and among up to 32
-rows.  Every class of the per-channel-row form runs its row as written and releases the tensor memory late; a caller's own ``form``
+other class -- or the caller's ``form`` as a whole; no form changes a byte, and a row's bytes are the same alone and among any
+served number of rows.  Every class of the per-channel-row form runs its row as written and releases the tensor memory late; a caller's own ``form``
 there says ``HOLD_TMEM=True`` (the early release is declined by name at construction) and, at a split above one, keeps the 64-row
 weight tile (``MMA_M=128`` is declined by name there; the split-1 class takes both tiles).
 
-Served (declined otherwise, by name): the geometries, splits and scale forms of ``SERVED_CLASSES``, rows 1 .. 32, contiguous
+ROWS.  Up to 32 rows (``ONE_TILE_ROWS``) a call is ONE token tile.  A call of 33 .. 8,192 rows (``MAX_ROWS``, the largest row count
+the entry is validated at) is ONE launch too: a grid of ``ceil(rows / 32)`` token tiles of 32 rows, each the thread blocks of a 32-row
+call, so its bytes are those of the same rows handed over in calls of 32.  That form always runs the 32-row token tile and always
+releases the tensor memory late (its grid takes more than one wave), at every class and under a caller's ``form`` as well; it is the
+table row of 32 rows as written and is NOT a measured form -- it is here so that a prompt's rows have this entry's bytes in one call,
+not as a statement about its speed.  More than ``MAX_ROWS`` rows are declined by name.
+
+Served (declined otherwise, by name): the geometries, splits and scale forms of ``SERVED_CLASSES``, rows 1 .. 8,192, contiguous
 operands with 32-byte aligned storage (4-byte for a scale operand), every operand on the entry's device, no operand a view with torch's
 lazy negative bit (``Tensor.is_neg()``, e.g. ``.imag`` of a conjugated complex tensor: its values are the negation of the bytes the
 kernel addresses), a compute capability 10.x part, a CuTe DSL >= 4.8.0 that provides the ``cutlass.cute.experimental`` layer the kernel
@@ -45,11 +53,13 @@ per-channel-row form ARE checked before every launch: ``weight_scale`` (its ``OU
 first ``rows`` elements, what the kernel reads) may not share a byte with ``out`` -- ``activation_scale`` is typically another
 kernel's output carved from a caller's buffer, and the result of an overlap would depend on the order thread blocks run in.
 
-THE ROW COUNT IS A COMPILE KEY (a stated deviation from python/cudnn/AGENTS.md Rule 4, bounded and precedented).  The kernel is
-specialised on ``rows`` (its output bounds and token tile are trace-time constants), so there is one rendering per row count: at most
-32 per entry, each a fraction of a second to compile; ``GdnDecodeFused`` keys on its row count the same way.  The plan-time site is
-:meth:`Fp8ProjectionDecode.compile` -- ``compile(rows)`` for one count, ``compile()`` for all 32 -- after which every launch is a
-cache hit; a launch at a row count that was not compiled compiles it on first use, which a serving path should never rely on.
+THE ROW COUNT IS A COMPILE KEY UP TO 32 ROWS (a stated deviation from python/cudnn/AGENTS.md Rule 4, bounded and precedented).  A
+one-tile rendering is specialised on ``rows`` (its output bounds and token tile are trace-time constants), so there is one rendering
+per row count up to 32, each a fraction of a second to compile; ``GdnDecodeFused`` keys on its row count the same way.  Above 32 rows
+the row count is NOT a compile key: every such count runs the ONE token-grid rendering, whose row count is a launch argument, so an
+entry holds at most 33 renderings and the length of a prompt never compiles anything.  The plan-time site is
+:meth:`Fp8ProjectionDecode.compile` -- ``compile(rows)`` for the rendering of one count, ``compile()`` for all 33 -- after which every
+launch is a cache hit; a launch whose rendering was not compiled compiles it on first use, which a serving path should never rely on.
 
 Launch knobs: ``pdl`` (default off) puts the programmatic-stream-serialization attribute on every launch; the kernel then waits for its
 predecessor right before it reads ``activation``, while the barrier inits, the tensor-memory allocation and the first weight K tiles
@@ -83,8 +93,8 @@ from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
 from .kernel.fp8_projection_decode_config import (
-    MAX_ROWS,
     NAME,
+    ONE_TILE_ROWS,
     OPERAND_ALIGN_BYTES,
     SCALE_ALIGN_BYTES,
     SCALE_PER_CHANNEL_ROW,
@@ -99,6 +109,7 @@ from .kernel.fp8_projection_decode_config import (
     check_geometry_form,
     check_numerics,
     check_scale_form,
+    grid_for,
     part_readings,
     pick,
     resolve_form,
@@ -345,8 +356,8 @@ def check_support(weight, activation, scale, out, device_cc=None, device=None, g
 
 
 class Fp8ProjectionDecode:
-    """One projection geometry at one split and one scale form, compiled per row count and shared by every layer of that geometry: the
-    tensors are launch arguments, nothing is captured at construction.
+    """One projection geometry at one split and one scale form, compiled per row count up to 32 rows and once for every larger row
+    count, and shared by every layer of that geometry: the tensors are launch arguments, nothing is captured at construction.
 
     ``geometry``: the weight's ``Geometry(OUT_FEATURES, IN_FEATURES)``.  ``split_k``: the number of K slices, a NUMERICS attribute (None =
     :func:`split_k_for` of the geometry); it is fixed for the entry's life.  ``form``: a ``Form`` that overrides the measured pick as a
@@ -394,7 +405,11 @@ class Fp8ProjectionDecode:
                 raise NotImplementedError(f"{NAME} serves compute capability {SUPPORTED_CC_TEXT}; this device is {self.device_cc[0]}.{self.device_cc[1]}")
             readings = device_readings(self.device)
         self.readings: Dict[str, int] = part_readings(*readings)
-        self.cfgs: Dict[int, Cfg] = {rows: self._resolve(rows) for rows in range(1, MAX_ROWS + 1)}
+        #: the one-tile renderings, by row count
+        self.cfgs: Dict[int, Cfg] = {rows: self._resolve(rows) for rows in range(1, ONE_TILE_ROWS + 1)}
+        #: the token-grid rendering: the one every row count above ``ONE_TILE_ROWS`` runs (resolved at the first such count; the
+        #: resolution reads nothing of the count but that it is above one tile)
+        self.grid_cfg: Cfg = self._resolve(ONE_TILE_ROWS + 1)
         self.compiled: Dict[Cfg, Any] = {}
         self._kernel_module = None
         #: the device's records of entry-owned allocations whose initialization may be pending (shared by every entry of the device)
@@ -421,17 +436,20 @@ class Fp8ProjectionDecode:
 
     def cfg_for(self, rows: int) -> Cfg:
         """The rendering a row count runs: its numerics, its performance form (the pick or the given form) and the launch knobs; resolved
-        and validated at construction (the typed declines of a row count outside 1 .. 32 are raised on every call)."""
+        and validated at construction (the typed declines of a row count outside 1 .. ``MAX_ROWS`` are raised on every call).  Every
+        row count above ``ONE_TILE_ROWS`` returns the SAME rendering, the token-grid one."""
         token_tile_for(rows)
-        return self.cfgs[rows]
+        return self.cfgs[rows] if rows <= ONE_TILE_ROWS else self.grid_cfg
 
     def key(self, rows: int) -> tuple:
-        """The compile key: plan-time facts only -- the rendering of the row count (geometry, split, rows, form, launch knobs)."""
+        """The compile key: plan-time facts only -- the rendering of the row count (geometry, split, form, launch knobs, and the row
+        count itself up to ``ONE_TILE_ROWS``; one key for every count above)."""
         return (self.cfg_for(rows),)
 
     # ---- launch facts (cudnn.frost.launch_facts): three read-only answers per served row count ----
     def kernel_symbols_for(self, rows: int) -> Tuple[str, ...]:
-        """The symbol of the kernel this entry has compiled for ``rows``: a one-element tuple, empty until that row count is compiled.
+        """The symbol of the kernel this entry has compiled for ``rows``: a one-element tuple, empty until that row count's rendering
+        is compiled (every row count above ``ONE_TILE_ROWS`` shares one rendering, hence one symbol, with ``r0`` for its rows).
         At a class of ``SHAPE_SYMBOL_CLASSES`` the symbol names the weight's shape and nothing of the split, the form or the row count
         -- every rendering of one geometry shares it -- so it never proves a form (:meth:`form_for` states it).  At every other class
         the symbol carries the rendering's ``Cfg.SYMBOL_TEXT`` right behind the kernel's name (inside its first 100 characters): two
@@ -441,25 +459,27 @@ class Fp8ProjectionDecode:
 
     def form_for(self, rows: int) -> Dict[str, Any]:
         """The form of ``rows`` as plain data: every field of the rendering :meth:`cfg_for` returns -- the geometry as a nested
-        ``dict``, the split, the row count, the performance form resolved for it (weight tile, stages, token tile, tensor-memory
-        columns, the weight stream ahead of the wait, the tensor-memory release), the launch knobs, this part's readings and the scale
-        form.  The rendering is the whole compile key, so nothing else is part of it."""
+        ``dict``, the split, the row count (``ROWS``; 0 = the token-grid rendering, which is not specialised on a count), the
+        performance form resolved for it (weight tile, stages, token tile, tensor-memory columns, the weight stream ahead of the wait,
+        the tensor-memory release), the launch knobs, this part's readings and the scale form.  The rendering is the whole compile key,
+        so nothing else is part of it."""
         return plain_form(self.cfg_for(rows))
 
     def launch_shape_for(self, rows: int) -> LaunchShape:
         """``(grid, block, shared memory)`` of the launch of ``rows``: one cluster of ``SPLIT_K`` thread blocks along y per ``MMA_M``
-        weight rows along x, so grid ``(OUT_FEATURES / MMA_M, SPLIT_K, 1)`` (the one token tile holds every served row count); 256
-        threads; ``SMEM_BYTES`` of shared memory per thread block (the two operand rings, the barriers and the reduction mailbox: what
-        the launch reserves)."""
+        weight rows along x and per token tile, so grid ``(OUT_FEATURES / MMA_M, SPLIT_K x token tiles, 1)`` -- one token tile up to
+        ``ONE_TILE_ROWS`` rows, ``ceil(rows / 32)`` above; 256 threads; ``SMEM_BYTES`` of shared memory per thread block (the two
+        operand rings, the barriers and the reduction mailbox: what the launch reserves)."""
         cfg = self.cfg_for(rows)
-        return LaunchShape((cfg.N // cfg.MMA_M, cfg.SPLIT_K, 1), (THREADS_PER_CTA, 1, 1), cfg.SMEM_BYTES)
+        return LaunchShape(grid_for(cfg, rows), (THREADS_PER_CTA, 1, 1), cfg.SMEM_BYTES)
 
     def compile(self, rows: Optional[int] = None) -> None:
-        """Plan-time compile: one row count, or every served one when ``rows`` is None.  Typed declines first (the row count, the device,
-        the compute capability), then the DSL gate, then one trace-compile per rendering that is not compiled yet, under the entry's
-        device.  Needs no operand."""
+        """Plan-time compile: the rendering of one row count, or every rendering when ``rows`` is None (the ``ONE_TILE_ROWS`` one-tile
+        renderings and the token-grid rendering, which serves every larger row count).  Typed declines first (the row count, the
+        device, the compute capability), then the DSL gate, then one trace-compile per rendering that is not compiled yet, under the
+        entry's device.  Needs no operand."""
         if rows is None:
-            for r in range(1, MAX_ROWS + 1):
+            for r in range(1, ONE_TILE_ROWS + 2):
                 self.compile(r)
             return
         cfg = self.cfg_for(rows)
@@ -481,13 +501,13 @@ class Fp8ProjectionDecode:
     def __call__(self, weight, activation, scale, out):
         """Launch on torch's current stream of the entry's device; returns ``out`` (the caller's tensor, every row written).  ``scale``
         is what the entry's scale form says: one fp32 element, or the pair ``(weight_scale, activation_scale)``.  Every launch re-runs
-        the binding checks before the compiled kernel is looked up.  Compiles on first use of a row count that :meth:`compile` has not
+        the binding checks before the compiled kernel is looked up.  Compiles on first use of a rendering that :meth:`compile` has not
         seen."""
         import cuda.bindings.driver as cuda
         import torch
 
         rows = check_binding(weight, activation, scale, out, device=self.device, geometry=self.geometry, scale_form=self.scale_form)
-        cfg = self.cfgs[rows]
+        cfg = self.cfgs[rows] if rows <= ONE_TILE_ROWS else self.grid_cfg
         if cfg not in self.compiled:
             self.compile(rows)
         # A compiled launchable belongs to its device's context: launch under the one it was compiled in.  The DLPack views of the
@@ -498,7 +518,9 @@ class Fp8ProjectionDecode:
                 scales = (None, scale[0].reshape(-1), scale[1].reshape(-1)[:rows])
             else:
                 scales = (scale.reshape(1), None, None)
-            args = self._kernel_module.launch_args(weight.view(torch.uint8), activation.view(torch.uint8), out, *scales)
+            # The token-grid rendering declares the row extents of ``out`` and of ``activation_scale`` symbolic: its own views.
+            views = self._kernel_module.token_grid_launch_args if cfg.TOKEN_GRID else self._kernel_module.launch_args
+            args = views(weight.view(torch.uint8), activation.view(torch.uint8), out, *scales)
             stream = torch.cuda.current_stream(self.device)
             if self._pending:  # empty in the steady state: a warm call does nothing here
                 init_order.order_behind(self._pending, stream, (init_order.span(out),))

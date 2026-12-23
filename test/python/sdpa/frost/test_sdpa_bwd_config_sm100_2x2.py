@@ -47,7 +47,7 @@ from cudnn.sdpa.bwd.config_sm100 import (
     tmem_cols_2x2,
 )
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _KERNELS = Path(__file__).resolve().parents[4] / "python" / "cudnn" / "sdpa" / "bwd" / "kernels" / "sm100"
 _KERNEL_2X2 = _KERNELS / "d512_f16_2x2/kernel.py"

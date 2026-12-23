@@ -84,26 +84,15 @@ def _launch_context(device: torch.device, stream):
             yield stream, consumer
 
 
-# First head of each 64-head window the H64 kernel runs. H96 launches the H64
-# kernel twice, on heads [0, 64) and [32, 96), as views of the caller's
-# tensors: it does the work of 128 heads, and the second launch rewrites heads
-# [32, 64). The kernel takes its rescale decision per 32-head warp, so windows
-# that start at multiples of 32 give those heads the same group, and the
-# second launch writes the bytes the first one wrote. H128 shapes that the
-# dedicated H128 kernel does not serve (D576, and D512 with indexer_topk=2048)
-# launch it on the disjoint windows [0, 64) and [64, 128).
-_HEAD64_WINDOW_STARTS = {64: (0,), 96: (0, 32), 128: (0, 64)}
-_HEAD64_KERNEL_HEADS = 64
-_HEAD64_INDEXER_TOPKS = (0, 512, 1024, 2048)
-# indexer_topk values of the dedicated H128 D512 small-top-k kernel.
-_HEAD128_SMALL_TOPK_INDEXER_TOPKS = (0, 512, 1024)
+_INDEXER_TOPKS = (0, 512, 1024, 2048)
 
 
-def _kernel_variant(num_heads: int, head_dim: int, indexer_topk: int = 0) -> str:
-    if num_heads == 128 and head_dim == 512 and indexer_topk in _HEAD128_SMALL_TOPK_INDEXER_TOPKS:
-        return "head128_small_topk_prefill"
-    if num_heads in _HEAD64_WINDOW_STARTS and head_dim in (512, 576):
-        return "head64_regular"
+def _kernel_variant(num_heads: int, head_dim: int) -> str:
+    if head_dim in (512, 576):
+        if num_heads in (96, 128):
+            return "head128_prefill"
+        if num_heads == 64:
+            return "head64_regular"
     raise ValueError(f"Unsupported SparseAttentionForward variant H={num_heads}, D_qk={head_dim}")
 
 
@@ -113,10 +102,10 @@ def _make_kernel(variant: str, head_dim: int, indexer_topk: int):
         from .dsa_fwd_sm100_head64 import SparseAttentionForwardSm100Head64
 
         return SparseAttentionForwardSm100Head64(head_dim=head_dim, indexer_topk=indexer_topk)
-    if variant == "head128_small_topk_prefill":
-        from .dsa_fwd_sm100_head128_small_topk import SparseAttentionForwardSm100Head128SmallTopKPrefill
+    if variant == "head128_prefill":
+        from .dsa_fwd_sm100_head128 import SparseAttentionForwardSm100Head128
 
-        return SparseAttentionForwardSm100Head128SmallTopKPrefill(d_qk=head_dim, indexer_topk=indexer_topk)
+        return SparseAttentionForwardSm100Head128(d_qk=head_dim, indexer_topk=indexer_topk)
     raise AssertionError(f"Unknown kernel variant {variant}")
 
 
@@ -136,6 +125,10 @@ def _compile_kernel(
     device: torch.device,
 ):
     """Compile both variants through their shared flat-tensor call contract."""
+    # PyTorch allows any outer stride for a single query. CuTe needs a
+    # compact stride order at compile time, even when that stride is unused.
+    if out.shape[0] == 1:
+        out = out.as_strided(out.shape, _contiguous_strides(out.shape))
     return cute.compile(
         kernel_obj,
         to_cute_tensor(q, divisibility=q.shape[-1]),
@@ -211,37 +204,6 @@ def _contiguous_aligned(tensor: torch.Tensor, alignment: int) -> torch.Tensor:
     return tensor
 
 
-# Positions of the per-head operands in the kernels' tensor-argument order
-# (q, kv, indices, out, max_logits, lse, lse_indexer, attn_sink, topk_length).
-_PER_HEAD_ARGS = (0, 3, 4, 5, 6, 7)
-
-
-def _head_window_args(tensors: tuple, start: int, heads: int) -> tuple:
-    """Restrict the kernel tensor arguments to heads ``[start, start + heads)``.
-
-    Per-head operands become views along their head mode (mode 0 of the sink,
-    mode 1 otherwise); a window starting at a multiple of 32 heads keeps the
-    16-byte base alignment of every view. Other operands pass through, and a
-    window that covers every head returns the tensors themselves.
-    """
-    windowed = list(tensors)
-    for position in _PER_HEAD_ARGS:
-        tensor = tensors[position]
-        if tensor is not None:
-            head_mode = 0 if tensor.ndim == 1 else 1
-            if tensor.shape[head_mode] != heads:
-                windowed[position] = tensor.narrow(head_mode, start, heads)
-    return tuple(windowed)
-
-
-def _compact_alias(tensor: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
-    """Return a compact tensor of ``tensor``'s shape starting at its first element, to compile on only."""
-    if tensor is None:
-        return None
-    strides = _contiguous_strides(tuple(tensor.shape))
-    return tensor if tensor.stride() == strides else tensor.as_strided(tensor.shape, strides)
-
-
 def _record_stream(tensors, consumer: torch.cuda.Stream) -> None:
     """Tell PyTorch's allocator that raw kernel pointers live on ``consumer``."""
     for tensor in tensors:
@@ -276,10 +238,9 @@ def _normalize_and_validate(
         raise ValueError(f"KV head dimension ({kv.shape[1]}) must match Q ({head_dim})")
     if topk_idxs.shape[0] != total_s_q:
         raise ValueError(f"topk_idxs first dimension ({topk_idxs.shape[0]}) must match Q ({total_s_q})")
-    variant = _kernel_variant(num_heads, head_dim, indexer_topk)
-    valid_indexer = _HEAD64_INDEXER_TOPKS if variant == "head64_regular" else _HEAD128_SMALL_TOPK_INDEXER_TOPKS
-    if indexer_topk not in valid_indexer:
-        raise ValueError(f"indexer_topk={indexer_topk} is unsupported for H={num_heads}; expected one of {valid_indexer}")
+    variant = _kernel_variant(num_heads, head_dim)
+    if indexer_topk not in _INDEXER_TOPKS:
+        raise ValueError(f"indexer_topk={indexer_topk} is unsupported for H={num_heads}; expected one of {_INDEXER_TOPKS}")
     logical_topk = topk_idxs.shape[1]
     if indexer_topk > logical_topk:
         raise ValueError(f"indexer_topk ({indexer_topk}) must not exceed logical K ({logical_topk})")
@@ -394,18 +355,12 @@ def sparse_attention_forward_sm100(
         # ``to_cute_tensor`` makes the sequence/top-k extents and their
         # normalized layouts runtime-dynamic.  Cache only properties that
         # change the generated kernel or its optional-argument signature.
-        # H64, H96 and the windowed H128 shapes share one compiled H64 kernel,
-        # launched once per window.
-        if variant == "head64_regular":
-            kernel_heads, window_starts = _HEAD64_KERNEL_HEADS, _HEAD64_WINDOW_STARTS[num_heads]
-        else:
-            kernel_heads, window_starts = num_heads, (0,)
+        # H96 and H128 share one kernel with a dynamic TMA head extent.
         tensors = (q, kv, topk_idxs, out, max_logits, lse, lse_indexer, attn_sink, topk_length)
         compile_key = (
             device,
             capability,
             variant,
-            int(kernel_heads),
             int(head_dim),
             q.dtype,
             kv.dtype,
@@ -417,19 +372,11 @@ def sparse_attention_forward_sm100(
         compiled = _compile_cache.get(compile_key)
         if compiled is None:
             kernel_obj = _make_kernel(variant, head_dim, int(indexer_topk))
-            # ``to_cute_tensor`` marks a compact shape, which a head window of
-            # a wider tensor is not. Shapes and strides stay runtime-dynamic,
-            # so the kernel compiled on compact aliases accepts the windows.
-            compile_args = tuple(_compact_alias(tensor) for tensor in _head_window_args(tensors, 0, kernel_heads))
             with torch.cuda.nvtx.range("dsa_sparse_attention_forward_compile"):
-                compiled = _compile_kernel(kernel_obj, *compile_args, scale, current_stream, device)
+                compiled = _compile_kernel(kernel_obj, *tensors, scale, current_stream, device)
             _compile_cache[compile_key] = compiled
 
         with torch.cuda.nvtx.range("dsa_sparse_attention_forward_kernel"):
-            for start in window_starts:
-                compiled(*_head_window_args(tensors, start, kernel_heads), cutlass.Float32(scale), current_stream)
-        _record_stream(
-            (q, kv, topk_idxs, out, max_logits, lse, lse_indexer, attn_sink, topk_length),
-            consumer,
-        )
+            compiled(*tensors, cutlass.Float32(scale), current_stream)
+        _record_stream(tensors, consumer)
         return out, max_logits, lse, lse_indexer

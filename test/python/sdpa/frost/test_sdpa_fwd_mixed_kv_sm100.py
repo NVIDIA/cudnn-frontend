@@ -13,6 +13,7 @@ from frost_test_utils import _SM, requires_dsl
 from test_utils import torch_fork_set_rng
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("qdtype", ["BFLOAT16", "HALF"])
 @pytest.mark.parametrize("kvdtype", ["FP8_E4M3", "FP8_E5M2"])
@@ -82,6 +83,7 @@ def test_mixed_physical_thd_origins(qdtype, kvdtype, paged, splits, monkeypatch)
     assert loaded and all(m.MIXED_FP8_KV for m in loaded)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("q,kv", itertools.product((2, 3), (0, 1)))
 def test_mixed_decode_resource_domain(q, kv):
@@ -246,3 +248,131 @@ def test_nvfp4_conversion_all_encodings(qdtype):
     fn = cute.compile(convert_host, tx, ts, ty)
     fn(tx, ts, ty)
     assert torch.equal(y.cpu().view(torch.int16), expected.view(torch.int16))
+
+
+_MULTI_Q = "sdpa_fwd_sm100_d128_multi_q"
+
+
+def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed):
+    """Half-Q causal prefill over K/V stored as ``kv_dtype``, and the same graph over the K/V values widened to bf16.
+
+    Returns ``(launch, outputs, widened_outputs, plan)``: ``launch`` runs the FP8 graph's multi-Q plan; the widened graph runs
+    the multi-Q plan with the same name, so both share every knob and every operation after the widening."""
+    import cudnn
+
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    d = 128
+    q = torch.randn(b, hq, s_q, d, device="cuda", dtype=torch.bfloat16, generator=g)
+    if page:
+        pages = b * (s_kv // page)
+        shape = (pages, hk, page, d)
+        table = torch.randperm(pages, device="cuda", dtype=torch.int32).view(b, 1, s_kv // page, 1).contiguous()
+    else:
+        shape, table = (b, hk, s_kv, d), None
+    k = (torch.randn(shape, device="cuda", generator=g) * 2).to(kv_dtype)
+    v = torch.randn(shape, device="cuda", generator=g).to(kv_dtype)
+    lq = torch.full((b, 1, 1, 1), s_q, dtype=torch.int32, device="cuda")
+    lk = torch.full((b, 1, 1, 1), s_kv, dtype=torch.int32, device="cuda")
+
+    def graph(kk, vv, pick):
+        io = cudnn.data_type.BFLOAT16
+        gr = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        tq, tk, tv, tlq, tlk = (gr.tensor_like(x) for x in (q, kk, vv, lq, lk))
+        if kk.dtype != torch.bfloat16:
+            kv_type = {torch.float8_e4m3fn: cudnn.data_type.FP8_E4M3, torch.float8_e5m2: cudnn.data_type.FP8_E5M2}[kk.dtype]
+            tk.set_data_type(kv_type)
+            tv.set_data_type(kv_type)
+        kw, vp = {}, {}
+        if table is not None:
+            tt = gr.tensor_like(table)
+            kw = dict(paged_attention_k_table=tt, paged_attention_v_table=tt, paged_attention_max_seq_len_kv=s_kv)
+            vp[tt] = table
+        o, stats = gr.sdpa(
+            q=tq,
+            k=tk,
+            v=tv,
+            generate_stats=True,
+            attn_scale=d**-0.5,
+            use_causal_mask_bottom_right=True,
+            use_padding_mask=True,
+            seq_len_q=tlq,
+            seq_len_kv=tlk,
+            **kw,
+        )
+        out = {"o": torch.empty_like(q), "stats": torch.empty(b, hq, s_q, 1, device="cuda", dtype=torch.float32)}
+        o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
+        stats.set_output(True).set_data_type(cudnn.data_type.FLOAT)
+        gr.validate()
+        gr.build_operation_graph()
+        gr.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        gr.check_support()
+        names = [gr.get_plan_name_at_index(i) for i in range(gr.get_execution_plan_count())]
+        index = pick(names)
+        gr.build_plan_at_index(index)
+        ws = torch.empty(max(gr.get_workspace_size_plan_at_index(index), 1), dtype=torch.uint8, device="cuda")
+        vp.update({tq: q, tk: kk, tv: vv, tlq: lq, tlk: lk, o: out["o"], stats: out["stats"]})
+        return (lambda: gr.execute_plan_at_index(vp, ws, index=index)), out, names[index], (gr, ws, kk, vv)
+
+    launch, out, plan, keep = graph(k, v, lambda names: next(i for i, n in enumerate(names) if n.startswith(_MULTI_Q)))
+    wide_launch, wide, wide_plan, wide_keep = graph(k.to(torch.bfloat16), v.to(torch.bfloat16), lambda names: names.index(plan))
+    assert wide_plan == plan
+    wide_launch()
+    torch.cuda.synchronize()
+    launch.keep = (keep, wide_keep, q, table, lq, lk)
+    return launch, out, {n: t.clone() for n, t in wide.items()}, plan
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103 mixed KV")
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"])
+@pytest.mark.parametrize("page", [0, 64], ids=["dense", "paged64"])
+def test_multi_q_fp8_kv_stores_the_widened_half_bytes(kv_dtype, page):
+    """The multi-Q body's converter warpgroup widens each raw FP8 K/V slot exactly, so its O and Stats bytes equal the same plan
+    over the widened half K/V (independent of the converter). Five KV tiles per query tile refill both raw slots and both half
+    stages; GQA 4, causal, ragged-free."""
+    launch, out, wide, plan = _multi_q_prefill(kv_dtype, 2, 640, 640, 8, 2, page, seed=31)
+    for _ in range(3):
+        for t in out.values():
+            t.fill_(torch.nan)
+        launch()
+        torch.cuda.synchronize()
+        for name in out:
+            assert torch.equal(out[name].view(torch.uint8), wide[name].view(torch.uint8)), f"{plan}: {name} differs from the widened half plan"
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103 mixed KV")
+def test_multi_q_fp8_kv_raw_slots_under_warm_stress():
+    """The converter warpgroup releases each raw FP8 slot after reading it and the load warp refills it (AGENTS.md Rule 11).
+    A causal prefill that refills the raw and half rings many times per CTA stores, across warm launches and launches behind
+    a shared-memory poison, the bytes of the same plan over the widened half K/V; the control runs in clusters of two."""
+    import warm_stress
+
+    b, s, hq, hk = 4, 2048, 16, 4
+    launch, out, wide, plan = _multi_q_prefill(torch.float8_e4m3fn, b, s, s, hq, hk, 64, seed=7)
+    # One cluster of two CTAs per 512 query rows; causal query tile t (128 rows, of 16) reads K/V tiles [0, t] per head.
+    clusters = b * hq * (s // 512)
+    case = warm_stress.StressCase(
+        name=f"multi-Q FP8 K/V raw slots ({plan}, paged prefill, page 64)",
+        launch=launch,
+        outputs=out,
+        thread_blocks=2 * clusters,
+        refills_per_launch=b * hq * sum(t + 1 for t in range(s // 128)),
+        reference=wide,
+    )
+    warm_stress.assert_warm_stress(case, validation=warm_stress.stress_validation(cluster=2))
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103 mixed KV")
+class TestMultiQPagedDeterminism:
+    """The D128 multi-Q body at CGA 2 over half and FP8 K/V: replay, reordered / duplicated batches, retained capture and goldens."""
+
+    from native_d128_dense_paged_determinism import test_sm100_replay_batch_and_golden as _replay
+
+    test_sm100_replay_batch_and_golden = staticmethod(_replay)

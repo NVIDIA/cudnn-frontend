@@ -12,6 +12,7 @@ from frost_test_utils import _SM, assert_no_new_spills, requires_dsl, run_sass_p
 from test_utils import torch_fork_set_rng
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_half_fused_correction_config_and_register_pool():
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams, _validate_cfg_d256, make_cfg_d256, make_cfg_d256_mxfp8
@@ -170,6 +171,7 @@ def test_half_fused_correction_rebind_and_capture(b, sq, sk, hq, hkv, pack, sink
             cudnn.set_stream(handle, saved_stream)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.L0
 @requires_dsl

@@ -11,7 +11,7 @@ from cudnn import _pybind_module
 from cudnn.sdpa.fwd import prepared
 from cudnn.sdpa.fwd.thd_origins import ROLES as ORIGIN_ROLES
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _PREFIX = ("q", "k", "v", "o", "q_lens", "kv_lens", "lse", "sinks", "block_table", "block_table_v")
 _SCORES = ("score_max", "score_sum_exp")

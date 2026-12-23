@@ -645,8 +645,10 @@ def _stage3_trim_window(window: Optional[int], causal: bool, bottom_right: bool,
 
 def _bshd_physical_ok(desc: TensorDesc, *, allow_batch_padding: bool = False) -> bool:
     """Compact BSHD rows, optionally separated by a nonoverlapping, 16-byte aligned batch pitch."""
+    from cudnn.sdpa.fwd.config_sm100 import canonical_bhsd_strides
+
     b, h, s, d = (int(x) for x in desc.shape)
-    bs, hs, ss, ds = (int(x) for x in desc.stride)
+    bs, hs, ss, ds = canonical_bhsd_strides((b, h, s, d), tuple(int(x) for x in desc.stride))
     if (hs, ss, ds) != (d, h * d, 1):
         return False
     return bs >= s * h * d and bs % 8 == 0 if allow_batch_padding else bs == s * h * d

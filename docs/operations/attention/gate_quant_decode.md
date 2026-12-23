@@ -8,7 +8,7 @@ decode-time row counts, as ONE CuTe DSL launch:
 out[r, c] = e4m3( bf16( attn[r, c] / (1 + exp(-gate[r, c])) ) * (1 / scale) )
 ```
 
-`attn` (the attention output) and `gate` (the PRE-sigmoid gate) are `[rows, width]` bf16 with `rows` in 1 .. 160 (a
+`attn` (the attention output) and `gate` (the PRE-sigmoid gate) are `[rows, width]` bf16 with `rows` in 1 .. 8192 (a
 runtime argument) and `width` a positive multiple of 8 up to 32768 (`heads x head_dim` of the attention output, fixed at
 construction). `scale` is one fp32 element (0-d or `[1]`): the static per-tensor dequantization scale of the consumer, a
 projection with an E4M3 input. `out` is `[rows, width]` E4M3 (`torch.float8_e4m3fn`), written into a caller-owned
@@ -69,14 +69,14 @@ no workspace; a warm call allocates nothing and reads no device memory to the ho
 Everything the entry does not serve is declined by name: `TypeError` for a non-tensor, a dtype, a `width` that is not
 an `int`, or a `cfg` of another type; `ValueError` for a shape, a non-contiguous operand, an alignment, a device
 mismatch, an `out` that overlaps an input, an empty call, or a knob outside its vocabulary; `NotImplementedError` for a
-row count above 160, an unserved width, a compute capability outside 10.x, and the CuTe DSL gates (not installed, below
+row count above 8192, an unserved width, a compute capability outside 10.x, and the CuTe DSL gates (not installed, below
 4.8.0, without the part's target, or with a compiler that cannot assemble it). The operand checks import no DSL module
 and run before every compile and every launch; the architecture gate and the DSL gates run in `compile()`, before the
 kernel module is imported.
 
 **Output ownership.** With `out` the caller owns the storage and gets the same tensor back; rows past the call's are
-never written. Without it the entry returns a view of ONE entry-owned `[160, width]` buffer whose bytes are valid until
-the entry's NEXT call from any host thread. Stream order does not serialize host calls, so two host threads that share
+never written. Without it the entry returns a view of ONE entry-owned `[8192, width]` buffer (the row ceiling; one byte
+per element, 48 MiB at width 6144) whose bytes are valid until the entry's NEXT call from any host thread. Stream order does not serialize host calls, so two host threads that share
 one entry, on one stream or two, pass their own `out` (or build one entry each). The entry-owned buffer is allocated
 at the first `compile()`, `output(rows)` or call that passes no `out` and is not declined (every decline runs before
 the allocation: a declined one allocates nothing); compile without `out` before a CUDA-graph capture if a captured
@@ -127,15 +127,15 @@ The entry states what a row count launches without launching it: three read-only
 | `form_for(rows)` | the form as plain data: `{"THREADS": ..., "PDL_RELEASE": ...}`, the fields of the config `cfg_for` returns with the launch knob applied. The compile key is the config alone, so nothing else is part of it. A fresh `dict` on every call |
 | `launch_shape_for(rows)` | `(grid, block, shared_memory)`: a flat grid of `ceil(rows x width / 8 / THREADS)` thread blocks, `THREADS` threads, no shared memory -- `((3, 1, 1), (256, 1, 1), 0)` for one row of width 6144. A profiler's kernel record of the launch reads the same three values |
 
-A row count outside 1 .. 160 is a typed decline (`ValueError` for one that is not a positive `int`,
-`NotImplementedError` past 160), and none of the three compiles, launches or touches device memory.
+A row count outside 1 .. 8192 is a typed decline (`ValueError` for one that is not a positive `int`,
+`NotImplementedError` past 8192), and none of the three compiles, launches or touches device memory.
 
 ## Support matrix
 
 | question | answer |
 | --- | --- |
 | device | compute capability 10.x; validated on cc 10.3 and cc 10.7. The kernel's rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets: cc 10.0 is admitted on that basis and has not run on a device, and any other 10.x minor is admitted by the range alone. 9.0 and 12.x are declined by type |
-| rows | 1 .. 160 per call (runtime argument); 161 and up declined by name |
+| rows | 1 .. 8192 per call (runtime argument); 8193 and up declined by name. The ceiling is one prompt of 8192 tokens, a row per token: the one compiled kernel serves a decode step's row counts and a prompt's. The suite runs 8192 and 8191 rows at width 6144 in one call against the reference, and the largest slab, 8192 x 32768, against the same operands 160 rows per call |
 | width | a positive multiple of 8 up to 32768, fixed at construction |
 | dtypes | bf16 `attn` / `gate`; one fp32 `scale`; E4M3 `out`; fp32 arithmetic, rounded once to bf16 and once to E4M3 |
 | layouts | contiguous slabs; 16-byte aligned operands (`scale`: 4-byte); `out` must not overlap an input |

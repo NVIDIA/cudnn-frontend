@@ -609,8 +609,8 @@ def _pad_sf_atoms(
     tid, _, _ = cute.arch.thread_idx()
     bid, _, _ = cute.arch.block_idx()
     blocks, _, _ = cute.arch.grid_dim()
-    src_ptr = src.iterator.raw_ptr()
-    dst_ptr = dst.iterator.raw_ptr()
+    src_ptr = cute.recast_ptr(src.iterator, dtype=cutlass.Int8).raw_ptr()
+    dst_ptr = cute.recast_ptr(dst.iterator, dtype=cutlass.Int8).raw_ptr()
     total = groups * t_dst * _SF_ATOMS_PER_TILE * SF_ATOM_BYTES
     i = cutlass.Int64(bid) * _THREADS + tid
     while i < total:

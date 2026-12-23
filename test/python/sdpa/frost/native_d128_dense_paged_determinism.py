@@ -18,11 +18,14 @@ _CASES = [
 ]
 
 
-def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=None, pack=True, num_q_heads=8, shared=False):
+def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=None, pack=True, num_q_heads=8, shared=False, arch="sm107"):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
     from cudnn.sdpa.fwd.kernels.sm107 import shared_half_contract
 
-    _rubin_only()
+    if arch == "sm107":
+        _rubin_only()
+    elif torch.cuda.get_device_capability() not in ((10, 0), (10, 3)) or head_dim != 128 or shared:
+        pytest.skip("the SM100 / SM103 D128 bodies")
     dtype, kv_dtype = getattr(torch, dtype_name), getattr(torch, kv_name)
     h, kh, sq, d, page, blocks = num_q_heads, 2, 17, head_dim, 16, 17
     dv = d if value_dim is None else value_dim
@@ -117,7 +120,9 @@ def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=Non
                 if head_dim >= 512
                 else {256: "d256_f16_lookahead/kernel.py", 192: "d192_f16_multi_q/kernel.py"}.get(head_dim, "d128_f16_multi_q/kernel.py")
             )
-            assert api._k_mod.__file__.endswith("sm100/d128_f16_single_q/kernel.py" if shared else f"sm107/{kernel}")
+            if arch == "sm100":
+                kernel = "d128_f16_multi_q/kernel.py" if cga == 2 else "d128_f16_single_q/kernel.py"
+            assert api._k_mod.__file__.endswith("sm100/d128_f16_single_q/kernel.py" if shared else f"{arch}/{kernel}")
             assert api.flavor == (head_dim, dv)
             assert api._k_mod.CFG.PAGED_KV and not api._k_mod.CFG.THD_VARLEN
             assert not pack or api._k_mod.CFG.PACK_G == h // kh
@@ -185,8 +190,10 @@ _WHOLE_GROUP_CASES = [
 
 
 @pytest.mark.parametrize("dtype_name,kv_name,cga,split,tile_n", _CASES)
-def test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=None, pack=True, num_q_heads=8, shared=False):
-    run, inputs = _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=head_dim, value_dim=value_dim, pack=pack, num_q_heads=num_q_heads, shared=shared)
+def test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=None, pack=True, num_q_heads=8, shared=False, arch="sm107"):
+    run, inputs = _runner(
+        dtype_name, kv_name, cga, split, tile_n, head_dim=head_dim, value_dim=value_dim, pack=pack, num_q_heads=num_q_heads, shared=shared, arch=arch
+    )
     target = assert_replays(lambda: run([0]), repeats=4)
     for order in ([1, 0, 2], [2, 1, 0], [0, 1, 0, 2, 3], [4, 0, 3], [1] * 64 + [0] + [2] * 64):
         actual = snapshot(run(order))
@@ -224,3 +231,16 @@ def test_d192_whole_group_replay_batch(dtype_name, num_q_heads):
 def test_shared_single_q_replay_batch_and_golden(dtype_name, kv_name, split, head_dim):
     """Dense-Q paged graphs at CGA 1 / TILE_N 128 select the shared single-Q body."""
     test_replay_batch_and_golden(dtype_name, kv_name, 1, split, 128, head_dim=head_dim, shared=True)
+
+
+# SM100 / SM103: the D128 multi-Q body at CGA 2, whose FP8 K/V runs through the converter warpgroup's raw slots.
+_SM100_CASES = [
+    ("bfloat16", "bfloat16", 2, 1, 128),
+    ("bfloat16", "float8_e4m3fn", 2, 1, 128),
+    ("float16", "float8_e5m2", 2, 3, 128),
+]
+
+
+@pytest.mark.parametrize("dtype_name,kv_name,cga,split,tile_n", _SM100_CASES)
+def test_sm100_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n):
+    test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, arch="sm100")

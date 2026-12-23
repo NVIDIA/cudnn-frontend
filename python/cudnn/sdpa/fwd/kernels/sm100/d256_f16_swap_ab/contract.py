@@ -22,6 +22,34 @@ CLUSTER_REDUCE_WIDTH_STEP = 32
 CLUSTER_REDUCE_VERIFIED_CCS = ((10, 0),)
 
 
+# The batch-invariant class's in-launch fold (kernel._bi_fold_quad, the ordered fixup's sequence): one portable thread-block cluster
+# of one-chunk CTAs. It carries the sink, the Stats base and the padded-Q trim itself.
+BI_FOLD_SPLITS = (2, 8)
+BI_FOLD_VERIFIED_CCS = ((10, 0), (10, 7))
+
+
+def bi_cluster_fold_decline(*, device_cc, split_kv, kv_chunk_split, d_v, gathered, o_matches_qkv=True, low_bit_kv=False, o_scale=False):
+    """Why ``CLUSTER_K_REDUCE=1`` is not served on the batch-invariant swap-AB placement, or None. Read by the class's rows
+    (``batch_invariant.placement_mismatch``), the standalone adapter and the heuristics' proposal."""
+    lo, hi = BI_FOLD_SPLITS
+    if tuple(device_cc or ()) not in BI_FOLD_VERIFIED_CCS:
+        return "CLUSTER_K_REDUCE=1 on the batch-invariant class is verified on compute capability 10.0 and 10.7 only"
+    if kv_chunk_split != 1:
+        return "CLUSTER_K_REDUCE=1 on the batch-invariant class folds the one-chunk-per-CTA split (KV_CHUNK_SPLIT=1)"
+    if not lo <= split_kv <= hi:
+        return f"CLUSTER_K_REDUCE=1 on the batch-invariant class needs {lo} to {hi} KV chunks in one thread-block cluster"
+    if d_v % CLUSTER_REDUCE_WIDTH_STEP:
+        return f"CLUSTER_K_REDUCE=1 is implemented for head widths that are multiples of {CLUSTER_REDUCE_WIDTH_STEP}"
+    if gathered:
+        return "CLUSTER_K_REDUCE=1 on the batch-invariant class keeps the ordered fixup over gathered pages (1, 2 or 4 keys)"
+    if not o_matches_qkv:
+        return "CLUSTER_K_REDUCE=1 stores O in the Q/K/V half type"
+    if low_bit_kv or o_scale:
+        # The fold rounds acc * inv with no descale_v; FP8 K/V keep the scaled fixup.
+        return "CLUSTER_K_REDUCE=1 on the batch-invariant class folds half K/V without descale_v; FP8 K/V keep the two-launch split"
+    return None
+
+
 # Where sixteen live D128 columns beat the single-Q tile: on cc 10.3 one-KV-head launches lost 4-7 %.
 D128_LIVE16_CCS = ((10, 0),)
 

@@ -6,7 +6,8 @@ A dense plan's sequence-dependent extents, strides and workspace offsets are mon
 runtime integers (the sequence lengths and their tile-padded extents).  A *template* spells each such value as the primitive
 tuple ``(MARK, coeff, dims)`` (artifact Constexpr arguments must be primitive) and every other value as the plain int it is.
 Region offsets are ``(OFFSET_MARK, base, ((coeff, dims, itemsize), ...))``: ``base`` plus each earlier region's
-``ws_align(numel * itemsize)``.
+``ws_align(numel * itemsize)``.  A term may carry a fourth element, its alignment in bytes, when the carve aligns to
+something other than 128.
 
 * :func:`evaluate` -- a template at given dims, as Python ints (a plan checks its template reproduces its own facts exactly).
 * :func:`resolve` -- a template at the traced runtime dims, as DSL integers (trace time, plain Python).
@@ -80,15 +81,20 @@ def to_template(x):
     return x
 
 
-def offset_template(base, terms):
-    """A region offset: ``base`` bytes plus ``ws_align(numel * itemsize)`` of each runtime-sized earlier region."""
+def offset_template(base, terms, align=_WS_ALIGN):
+    """A region offset: ``base`` bytes plus each runtime-sized earlier region's ``numel * itemsize`` rounded up to ``align``."""
     if not terms:
         return base
-    return (OFFSET_MARK, base, tuple((t.coeff, t.index, itemsize) for t, itemsize in terms))
+    extra = () if align == _WS_ALIGN else (align,)
+    return (OFFSET_MARK, base, tuple((t.coeff, t.index, itemsize) + extra for t, itemsize in terms))
 
 
-def _ws_align(n):
-    return -(-n // _WS_ALIGN) * _WS_ALIGN
+def _ws_align(n, align=_WS_ALIGN):
+    return -(-n // align) * align
+
+
+def _term_align(term):
+    return term[3] if len(term) > 3 else _WS_ALIGN
 
 
 def evaluate(x, dims):
@@ -98,7 +104,7 @@ def evaluate(x, dims):
     if is_marked(x, MARK):
         return x[1] * math.prod(dims[i] for i in x[2])
     if is_marked(x, OFFSET_MARK):
-        return x[1] + sum(_ws_align(c * math.prod(dims[i] for i in idx) * itemsize) for c, idx, itemsize in x[2])
+        return x[1] + sum(_ws_align(t[0] * math.prod(dims[i] for i in t[1]) * t[2], _term_align(t)) for t in x[2])
     if isinstance(x, tuple):
         return tuple(evaluate(e, dims) for e in x)
     return x
@@ -127,11 +133,12 @@ def resolve(x, dims, int_type, offset_type):
         return value
     if is_marked(x, OFFSET_MARK):
         value = offset_type(x[1])
-        for coeff, index, itemsize in x[2]:
+        for term in x[2]:
+            coeff, index, itemsize, align = term[0], term[1], term[2], _term_align(term)
             nbytes = offset_type(coeff * itemsize)
             for i in index:
                 nbytes = nbytes * offset_type(dims[i])
-            value = value + (nbytes + (_WS_ALIGN - 1)) // _WS_ALIGN * _WS_ALIGN
+            value = value + (nbytes + (align - 1)) // align * align
         return value
     if isinstance(x, tuple):
         return tuple(resolve(e, dims, int_type, offset_type) for e in x)

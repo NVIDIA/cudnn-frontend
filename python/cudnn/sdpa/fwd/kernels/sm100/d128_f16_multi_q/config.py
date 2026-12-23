@@ -3,7 +3,9 @@
 
 """Independent half multi-Q configuration; D32/D64/D128 are local variants."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+from .contract import packs_whole_group
 
 
 from typing import Optional, Tuple
@@ -180,6 +182,11 @@ class CfgD128:
     BI: int = 0
     BI_CHUNK_TILES: int = 0
     BI_OM_SLOTS: int = 0
+    # Mixed FP8 K/V (half Q): a fifth warpgroup widens raw FP8 K/V slots (RAW_STAGES per side) into the half ring.
+    CONVERT_WARPS: int = 0
+    CONVERT_WARP_BASE: int = 0
+    CONVERT_REGS: int = 0
+    RAW_STAGES: int = 0
 
 
 _SM100_MAX_DYN_SMEM = 227 * 1024
@@ -210,7 +217,7 @@ def _d128_smem_bytes(cfg) -> int:
     # step's QK^T can overlap the softmax; counted for every quantized row (pessimistic for MXFP8).
     p = cfg.TILES_Q * cfg.TILE_M * cfg.TILE_N * cfg.BPE if cfg.DTYPE_QKV <= 1 else 0
     raw_kv = max(cfg.TILE_N * cfg.TILE_K, cfg.TILE_O * cfg.TILE_N) // cfg.CTA_MMA if cfg.DTYPE_KV in (DTYPE_E4M3, DTYPE_E5M2) and cfg.DTYPE_QKV > 1 else 0
-    return qo + k + v + p + raw_kv
+    return qo + k + v + p + 2 * raw_kv * getattr(cfg, "RAW_STAGES", 0)  # RAW_STAGES raw FP8 slots each for K and V
 
 
 def _validate_cfg_d128(cfg: CfgD128) -> None:
@@ -218,7 +225,14 @@ def _validate_cfg_d128(cfg: CfgD128) -> None:
     _fp8 = cfg.DTYPE_QKV <= 1  # E4M3/E5M2 inputs (MXFP8): STAGES_KV=4, TILE_K_HW=32, independent DTYPE_O
     checks = (
         (cfg.MMA_REGS == cfg.TMALDG_REGS == cfg.TMASTG_REGS == cfg.SCHEDULER_REGS, "d128: MMA/TMALDG/TMASTG/SCHEDULER regs must match"),
-        (cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512, "d128: register budget over 512"),
+        (
+            cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS + cfg.CONVERT_REGS * (cfg.CONVERT_WARPS // 4)
+            <= (65536 // cfg.THREADS_PER_CTA) // 8 * 8 * (cfg.TOTAL_WARPS // 4),
+            # setmaxnreg moves registers inside the pool the launch allocated: 128 per thread for 16 warps, 96 for 20.
+            # An increase past the pool waits forever.
+            "d128: register budget over the launch pool",
+        ),
+        (cfg.CONVERT_REGS % 8 == 0 and (cfg.CONVERT_REGS >= 24) == bool(cfg.CONVERT_WARPS), "d128: converter regs must be a multiple of 8, >= 24"),
         (cfg.MMA_REGS % 8 == 0 and cfg.CORRECTION_REGS % 8 == 0 and cfg.SOFTMAX_REGS % 8 == 0, "d128: per-role regs must be multiples of 8"),
         (cfg.CGA_M == cfg.CTA_MMA and cfg.CTA_MMA in (1, 2), "d128 SM100: CGA_M must equal CTA_MMA, and CTA_MMA must be 1 (cga1) or 2 (cga2)"),
         (
@@ -243,7 +257,15 @@ def _validate_cfg_d128(cfg: CfgD128) -> None:
         (cfg.TILES_Q == 2, "d128 (llama): TILES_Q must be 2"),
         (cfg.SOFTMAX_WARPGROUPS == 2, "d128 (llama): SOFTMAX_WARPGROUPS must be 2"),
         (cfg.CORRECTION_WARPS == 4, "d128 (llama): CORRECTION_WARPS must be 4"),
-        (cfg.TOTAL_WARPS == 16 and cfg.THREADS_PER_CTA == 512, "d128 (llama): 16 warps / 512 threads"),
+        (
+            cfg.TOTAL_WARPS == 16 + cfg.CONVERT_WARPS and cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS and cfg.CONVERT_WARPS in (0, 4),
+            "d128 (llama): 16 warps / 512 threads, plus the converter warpgroup under mixed FP8 K/V",
+        ),
+        (
+            (cfg.CONVERT_WARPS == 4 and cfg.CONVERT_WARP_BASE == 16 and cfg.RAW_STAGES >= 1)
+            == (cfg.DTYPE_KV in (DTYPE_E4M3, DTYPE_E5M2) and cfg.DTYPE_QKV > 1),
+            "d128: the converter warpgroup (warps 16-19) and its raw slots exist exactly for half Q over FP8 K/V",
+        ),
         (cfg.READ_TILE_ARRIVERS == 15, f"d128 llama: expected READ_TILE_ARRIVERS=15, got {cfg.READ_TILE_ARRIVERS}"),
         (
             (cfg.STAGES_KV == 4 if (cfg.CTA_MMA == 2 or cfg.DUAL_KV_STREAM) else cfg.STAGES_KV in (2, 3)) if _fp8 else cfg.STAGES_KV == 2,
@@ -366,7 +388,13 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         QH_PER_KH=int(params.qh_per_kh),
         # Partial PackGQA is wired in the f16/bf16 d128 kernel; the fp8 / mxfp8
         # siblings pack HEADS_PER_TILE = QH_PER_KH and keep the full-ratio contract.
-        PACK_G=_pack_g(params, CfgD128.TILE_M, partial=not fp8),
+        PACK_G=_pack_g(
+            params,
+            CfgD128.TILE_M,
+            partial=not fp8,
+            requires_divisible=fp8
+            or not packs_whole_group(int(params.qh_per_kh), thd=bool(params.thd_varlen), paged=bool(params.paged_kv), split_kv=int(params.split_kv)),
+        ),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         # f16 / bf16 register split: 8 more per lane to the MMA / TMA / scheduler warpgroup, taken from the two
@@ -384,8 +412,38 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         OTHER_REGS=CfgD128.OTHER_REGS if fp8 else 56,
         **_bi_fields(params),
     )
+    cfg = replace(cfg, **_convert_fields(params))
+    if cfg.RAW_STAGES and _d128_smem_bytes(cfg) > _SM100_MAX_DYN_SMEM - _RAW_SMEM_HEADROOM:
+        cfg = replace(cfg, RAW_STAGES=1)
     _validate_cfg_d128(cfg)
     return cfg, _tma_iters(cfg)
+
+
+# Barriers, the TMEM pointer and alignment padding, kept free when the raw ring's depth is chosen.
+_RAW_SMEM_HEADROOM = 2 * 1024
+
+
+def _convert_fields(params: TemplateParams) -> dict:
+    """Half Q over FP8 K/V: the converter warpgroup (warps 16-19) and its register share. setmaxnreg only moves registers
+    inside the 20-warp launch pool, 5 x 96: the two softmax warpgroups take 184, correction 48, the service warpgroup 40
+    and the converter 24."""
+    if params.dtype_kv not in (DTYPE_E4M3, DTYPE_E5M2) or params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
+        return {}
+    return dict(
+        CONVERT_WARPS=4,
+        CONVERT_WARP_BASE=16,
+        TOTAL_WARPS=20,
+        THREADS_PER_CTA=20 * 32,
+        RAW_STAGES=2,
+        SOFTMAX_REGS=184,
+        CORRECTION_REGS=48,
+        MMA_REGS=40,
+        TMALDG_REGS=40,
+        TMASTG_REGS=40,
+        SCHEDULER_REGS=40,
+        OTHER_REGS=40,
+        CONVERT_REGS=24,
+    )
 
 
 def _bi_fields(params: TemplateParams) -> dict:

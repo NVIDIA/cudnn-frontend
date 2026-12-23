@@ -35,15 +35,15 @@ from typing import Literal, Tuple, Type
 import cutlass
 from cutlass.experimental import primitives as prims
 from cutlass import Numeric, testing
-from cutlass._mlir.dialects import llvm as llvm
 import cutlass.experimental.cuda as cuda
 import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
 from cudnn.frost.device import build_target, device_context
+from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arrive_on_peer, release_zero
 
-from .epilogue import get_epilogue_op
+from .epilogue import get_unary_epilogue_op
 from .sm100_common import _select_epi_datapath, _c_smem_swizzle, _to_tensor_map_swizzle, _mma_kind_for_dtype
 from ..tile_config import ConvTileConfig, _get_config
 
@@ -103,14 +103,20 @@ def _kernel(
     tma_c_desc: cutlass.GridConstant[cuda.TensorMap],
     epilogue_op: cutlass.Constexpr,
     padded_plane_flags,
+    release_arg: cutlass.Int32,
 ) -> None:
     """Implicit-GEMM fprop kernel: TMA load + tcgen05 MMA + TMA store."""
+
+    # Rule 11 release-zero: host passes literal 0; single use is inside
+    # consume_then_arrive* to prove TMEM registers are read before acc_empty arrive.
+    release_zero_mask = release_zero(release_arg)
 
     # Warp / thread / cluster identity
     warp_idx = cute.arch.warp_idx()
     warp_idx = cute.arch.make_warp_uniform(warp_idx)
     tidx, _, _ = cute.arch.thread_idx()
     cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+    is_elected = prims.elect_sync()
 
     if cutlass.const_expr(first_filter_t == 2):
         # Cache all 96 exception bits once per warp, before the persistent loop.
@@ -188,7 +194,7 @@ def _kernel(
     # for subtile_n / c_tile_rows (see _select_epi_datapath); deriving the SMEM
     # byte size here from the same descriptor keeps this site, the device
     # epilogue, and the host C descriptor byte-for-byte consistent.
-    _epi = _select_epi_datapath(_m_per_cta, use_2cta_instrs, c_dtype, num_epi_warps=len(epilogue_warp_ids))
+    _epi = _select_epi_datapath(_m_per_cta, use_2cta_instrs, num_epi_warps=len(epilogue_warp_ids))
     _epi_subtile_n = _epi.subtile_n
     _c_tile_rows = _epi.c_tile_rows
     _c_stage_bytes = _c_tile_rows * _epi_subtile_n * (c_dtype.width // 8)
@@ -217,10 +223,12 @@ def _kernel(
         )
 
     # mbarrier_init: one warp / one lane initializes every barrier.
-    # arrive_count for acc_empty is (4 epilogue warps) × (2 CTAs if 2cta else 1).
-    num_acc_empty_arrives = len(epilogue_warp_ids) * (2 if use_2cta_instrs else 1)
+    # arrive_count for acc_empty: every epilogue lane arrives once per subtile
+    # via consume_then_arrive*.
+    _subtile_cnt = (mma_tiler[1] // _epi.warp_n_count) // _epi.subtile_n
+    num_acc_empty_arrives = len(epilogue_warp_ids) * cute.arch.WARP_SIZE * _subtile_cnt * _atom_thr
     if warp_idx == 0:
-        if prims.elect_sync():
+        if is_elected:
             prims.mbarrier_init(tmem_dealloc_mbar_ptr, cute.arch.WARP_SIZE)
             for i in cutlass.range_constexpr(num_acc_stage):
                 prims.mbarrier_init(acc_empty_mbar_ptr.subview(i), num_acc_empty_arrives)
@@ -362,7 +370,7 @@ def _kernel(
                 sA_stage = sA.subview(ab_stage_idx * a_bytes_per_stage)
                 sB_stage = sB.subview(ab_stage_idx * b_bytes_per_stage)
 
-                if prims.elect_sync():
+                if is_elected:
                     # Group leader sets the byte expectation. In 2cta the
                     # per-group leader (even rank) counts both pair members'
                     # loads (num_tma_copy_bytes doubled, bit-24 routing folds
@@ -412,6 +420,16 @@ def _kernel(
             # Advance to next persistent work-tile (static schedule).
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
+        # The group leader's MMA warp multicasts every stage release into both
+        # CTAs, so stay resident until each stage's final release has landed.
+        if cutlass.const_expr(use_2cta_instrs):
+            for _ in cutlass.range_constexpr(num_ab_stage):
+                while not prims.mbarrier_try_wait_parity(ab_empty_mbar_ptr.subview(ab_stage_idx), ab_empty_phase_bit, time_limit=10000000):
+                    pass
+                ab_stage_idx += 1
+                if ab_stage_idx == num_ab_stage:
+                    ab_stage_idx = 0
+                    ab_empty_phase_bit = ab_empty_phase_bit ^ 1
 
     # ---- MMA consumer warp ----
     elif warp_idx == mma_warp_id:
@@ -482,6 +500,7 @@ def _kernel(
                         time_limit=10000000,
                     ):
                         pass
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                 # Per-stage TMEM pointer. A TMEM Pointer holds a packed i32
                 # address token (col in bits [0:16), row in [16:32)); adding an
@@ -506,15 +525,15 @@ def _kernel(
                     while not prims.mbarrier_try_wait_parity(ab_full_mbar_ptr_stage, ab_full_phase_bit, time_limit=10000000):
                         pass
 
-                    for output_tile in cutlass.range_constexpr(m_tiles_per_work):
-                        tmem_ptr_output = cutlass.Array(tmem_ptr_for_mma + output_tile * mma_tiler[1], dtype=cutlass.Int32, addrspace=6)
-                        # Reuse B across the independent output accumulators.
-                        # Each output visits K blocks in the original order.
-                        desc_a_cur_ = desc_a_cur + output_tile * ((a_bytes_per_stage // m_tiles_per_work) >> 4)
-                        desc_b_cur_ = desc_b_cur
-                        for kb_idx in cutlass.range_constexpr(num_k_blocks):
-                            scale_d_now = (k_idx > 0) | (kb_idx > 0)
-                            if prims.elect_sync():
+                    if is_elected:
+                        for output_tile in cutlass.range_constexpr(m_tiles_per_work):
+                            tmem_ptr_output = cutlass.Array(tmem_ptr_for_mma + output_tile * mma_tiler[1], dtype=cutlass.Int32, addrspace=6)
+                            # Reuse B across the independent output accumulators.
+                            # Each output visits K blocks in the original order.
+                            desc_a_cur_ = desc_a_cur + output_tile * ((a_bytes_per_stage // m_tiles_per_work) >> 4)
+                            desc_b_cur_ = desc_b_cur
+                            for kb_idx in cutlass.range_constexpr(num_k_blocks):
+                                scale_d_now = (k_idx > 0) | (kb_idx > 0)
                                 prims.tcgen05_mma(
                                     mma_kind,
                                     _cta_group,
@@ -524,8 +543,16 @@ def _kernel(
                                     idesc,
                                     scale_d_now,
                                 )
-                            desc_a_cur_ = desc_a_cur_ + increment
-                            desc_b_cur_ = desc_b_cur_ + increment
+                                desc_a_cur_ = desc_a_cur_ + increment
+                                desc_b_cur_ = desc_b_cur_ + increment
+                        # Release this AB stage to the TMA producer. In 2cta
+                        # _commit_mask = 3 << rank broadcasts to the issuing
+                        # group's pair; in 1cta it is None (arrive on own mbar).
+                        prims.tcgen05_commit(
+                            ab_empty_mbar_ptr_stage,
+                            multicast_mask=_commit_mask,
+                            group=_cta_group,
+                        )
 
                     # Advance AB stage state.
                     ab_stage_idx += 1
@@ -537,17 +564,7 @@ def _kernel(
                         desc_b_cur = desc_b_base
                         ab_full_phase_bit = ab_full_phase_bit ^ 1
 
-                    if prims.elect_sync():
-                        # Release this AB stage to the TMA producer. In 2cta
-                        # _commit_mask = 3 << rank broadcasts to the issuing
-                        # group's pair; in 1cta it is None (arrive on own mbar).
-                        prims.tcgen05_commit(
-                            ab_empty_mbar_ptr_stage,
-                            multicast_mask=_commit_mask,
-                            group=_cta_group,
-                        )
-
-                if prims.elect_sync():
+                if is_elected:
                     # K-tile loop done — signal accumulator full to epilogue
                     # warps (both CTAs of the group in 2cta; own CTA in 1cta).
                     for output_tile in cutlass.range_constexpr(m_tiles_per_work):
@@ -571,7 +588,7 @@ def _kernel(
                 if tail_stage == num_acc_stage:
                     tail_stage = 0
                     tail_phase = tail_phase ^ 1
-            if prims.elect_sync():
+            if is_elected:
                 while not prims.mbarrier_try_wait_parity(
                     acc_empty_mbar_ptr.subview(tail_stage),
                     tail_phase,
@@ -584,27 +601,23 @@ def _kernel(
         # Per-CTA M tile size — 2cta cluster halves mma_tiler[0] across the pair.
         mma_tiler_per_cta_m = mma_tiler[0] // 2 if cutlass.const_expr(use_2cta_instrs) else mma_tiler[0]
         # Epilogue datapath descriptor — resolved once by _select_epi_datapath
-        # (called in the prologue, reused here). It owns every cfgA / cfgB
-        # (stmatrix | fp8-SIMT) / cfgC decision: store kind, LDTM shape/repx/
-        # offset, N-subtile width, and the (warp_m, warp_n) split. Reusing the
-        # prologue descriptor is what keeps this site, the SMEM sizing, and the
-        # host C descriptor in lockstep. See _EpiDatapath for the datapath table.
-        use_stmatrix_epi = _epi.use_stmatrix
-        use_fp8_simt_epi = _epi.use_fp8_simt
+        # (called in the prologue, reused here). It owns every cfgA / cfgB /
+        # cfgC decision: LDTM shape/repx/offset, N-subtile width, and the
+        # (warp_m, warp_n) split. Reusing the prologue descriptor is what keeps
+        # this site, the SMEM sizing, and the host C descriptor in lockstep.
+        use_half_row_split = _epi.use_half_row_split
         warp_m_count = _epi.warp_m_count
         warp_n_count = _epi.warp_n_count
         # This warp's position in the (warp_m, warp_n) grid.
         warp_m_idx = warp_idx % warp_m_count
         warp_n_idx = warp_idx // warp_m_count
         # TMEM->RMEM (LDTM) shape + SMEM N-subtile width + column half-split
-        # offset (only 16x32bx2 fp8 uses a non-zero offset).
+        # offset (set for 16x32bx2 cfgB, None for 32x32b).
         t2r_inst_shape = _epi.ldtm_shape
         t2r_inst_repx = _epi.ldtm_repx
         t2r_ld_offset = _epi.ldtm_offset
         subtile_n = _epi.subtile_n
         # N-subtiles per warp = warp's N-band width (full N / warp_n) / subtile_n.
-        #   cfgB fp16: 256/16=16.  cfgB fp32: 256/8=32.  cfgB fp8: 256/64=4.
-        #   cfgA: 256/32=8.  cfgC: 128/32=4.
         subtile_cnt = (mma_tiler[1] // warp_n_count) // subtile_n
 
         # Sync ids — tmem_bar_id=1 already used by the MMA consumer warp.
@@ -615,34 +628,16 @@ def _kernel(
         tmem_bar_id = 1
         tmem_bar_threads = 32 * (1 + len(epilogue_warp_ids))
 
-        # 128-bit (16-byte) SMEM store width — store_swizzled vectorizes per lane.
-        vsize = 128 // c_dtype.width
-
-        # per-CTA M=64 thread->SMEM placement (hoisted, CTA-invariant). Shared by
-        # both cfgB datapaths because the 16x256b/16x128b stmatrix LDTM and the
-        # 16x32bx2 fp8 LDTM route TMEM by the SAME thread->(row,channel-half) map:
-        # thread (warp w, lane_lo L=tid%16, lane_hi H=(tid//16)%2) owns SMEM M-row
-        # (w*16+L), channel-half H. Decomposing tidx (0..127): t_mod_16 = L,
-        # (t_div_16 % 2) = H, (t_div_16 // 2) = w. So final_offset = L*subtile_n +
-        # H*(subtile_n//2) + w*16*subtile_n = base of M-row (w*16+L) at channel
-        # half H. Element offsets scale with subtile_n so the byte layout is the
-        # same for fp16 (subtile_n=16, 8 f16), fp32 (subtile_n=8, 4 f32) and fp8
-        # (subtile_n=64, 32 fp8 contiguous channels). The middle term is the
-        # half-fragment / lane-half column step = subtile_n // 2.
-        if cutlass.const_expr(use_stmatrix_epi or use_fp8_simt_epi):
+        # Thread->SMEM placement (hoisted, CTA-invariant):
+        #   - cfgB (16x32bx2): thread (warp w, lane_lo L=tidx%16, half H=(tidx//16)%2)
+        #     owns SMEM M-row (w*16+L) at channel half H (offset H*t2r_ld_offset).
+        #   - cfgA/cfgC (32x32b): thread tidx owns contiguous SMEM row tidx.
+        if cutlass.const_expr(use_half_row_split):
             t_div_16 = tidx // 16
             t_mod_16 = tidx % 16
-            final_offset = t_mod_16 * subtile_n + (t_div_16 % 2) * (subtile_n // 2) + (t_div_16 // 2) * 16 * subtile_n
-        # stmatrix-only constants. stmatrix.8x8.x4 lays an 8x8 b16 fragment per
-        # call (16 B/thread = 8 f16 or 4 f32) into SW32-swizzled C SMEM (s32b
-        # descriptor), so the store address is XOR-permuted by hand: Swizzle(1,4,3)
-        # => mask=128,shift=3. The fp8 SIMT path uses store_swizzled instead and
-        # needs none of these.
-        if cutlass.const_expr(use_stmatrix_epi):
-            stmatrix_layout = prims.MMALayout.ROW
-            stmatrix_shape = "m8n8"
-            _swz_mask = cutlass.Int64(128)
-            _swz_shift = cutlass.Int64(3)
+            smem_thread_offset = t_mod_16 * subtile_n + (t_div_16 % 2) * t2r_ld_offset + (t_div_16 // 2) * 16 * subtile_n
+        else:
+            smem_thread_offset = tidx * subtile_n
 
         # C-side im2col store coords are computed by hand. The im2col STORE op
         # has no im2col-offset operand (unlike the A LOAD), and the C descriptor
@@ -735,14 +730,32 @@ def _kernel(
                         base_col_id + subtile_idx * subtile_n,
                         cutlass.Float32,
                     )
-                    # offset= is mandatory for 16x32bx2 (the fp8 column half-split)
-                    # and rejected for every other shape, so pass it only for fp8.
+                    # offset= is mandatory for 16x32bx2 and None for 32x32b.
                     t2r_rmem = prims.tcgen05_ld(
                         t2r_inst_shape,
                         tmem,
                         num=t2r_inst_repx,
-                        offset=t2r_ld_offset if cutlass.const_expr(use_fp8_simt_epi) else None,
+                        offset=t2r_ld_offset,
                     )
+                    prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+                    # Release the accumulator slot after TMEM load completion and
+                    # register consumption (Rule 11), before SMEM staging and TMA
+                    # stores so the MMA warp can reuse the slot early.
+                    if cutlass.const_expr(use_2cta_instrs):
+                        leader_cta_rank = (cta_rank_in_cluster // _atom_thr) * _atom_thr
+                        consume_then_arrive_on_peer(
+                            acc_empty_mbar_ptr_stage,
+                            leader_cta_rank,
+                            t2r_rmem,
+                            release_zero_mask,
+                        )
+                    else:
+                        consume_then_arrive(
+                            acc_empty_mbar_ptr_stage,
+                            t2r_rmem,
+                            release_zero_mask,
+                        )
                     # Apply the user-supplied epilogue_op (constexpr fn) on the FP32
                     # accumulator before casting to the output dtype (defaults to
                     # identity).
@@ -760,76 +773,15 @@ def _kernel(
                         t2r_rmem = corrected[0:32]
                     t2r_rmem = epilogue_op(t2r_rmem)
 
-                    # RMEM -> SMEM. sC is a flat cutlass.Array (c_dtype elements);
-                    # per-stage stride = _c_tile_rows * _epi_subtile_n elems
-                    # (_c_tile_rows = 128 for store_swizzled so cfgC's two N-bands
-                    # both fit; = _epi_m=64 for cfgB stmatrix). Two paths, keyed on
-                    # the datapath predicate (constexpr):
+                    # RMEM -> SMEM. Every datapath writes its contiguous per-lane
+                    # channel vector (t2r_inst_repx elements) with store_swizzled,
+                    # using the same swizzle helper as the host C descriptor.
                     smem_tile_base = sC.subview(epi_stage_idx * (_c_tile_rows * _epi_subtile_n))
-                    if cutlass.const_expr(use_fp8_simt_epi):
-                        # fp8 cfgB SIMT store. This thread holds 32 contiguous
-                        # channels of one M-row/half; final_offset is that row/half
-                        # base in the C SMEM. Write them in vsize-wide store_swizzled
-                        # chunks (fp8 vsize=16, so 2 stores). Same swizzle helper as
-                        # the host C descriptor so the two layouts match.
-                        for j in cutlass.range_constexpr(32 // vsize):
-                            vec_f32 = t2r_rmem[j * vsize : j * vsize + vsize]
-                            vec_io = vec_f32.to(c_dtype)
-                            smem_thr_ptr = smem_tile_base.subview(cutlass.Int32(final_offset) + j * vsize)
-                            smem_thr_ptr.data_ptr().store_swizzled(
-                                vec_io,
-                                alignment=64,
-                                swizzle=_c_smem_swizzle(c_dtype, subtile_n),
-                            )
-                    elif cutlass.const_expr(not use_stmatrix_epi):
-                        # (4,1) path: 32x32b LDTM gives 1 contiguous row/thread. Each
-                        # lane writes vsize elements per (i, j); tiles cover
-                        # (t2r_inst_repx rows) x (subtile_n cols). The store_swizzled
-                        # pattern is derived from the output dtype (same helper as the
-                        # host C descriptor) so it matches for fp16/bf16 (s64b), fp32
-                        # (s128b) and fp8 at m128/m64+2cta (s32b, subtile_n=32).
-                        for i in cutlass.range_constexpr(t2r_inst_repx // 32):
-                            for j in cutlass.range_constexpr(32 // vsize):
-                                vec_f32 = t2r_rmem[i * 32 + j * vsize : i * 32 + j * vsize + vsize]
-                                vec_io = vec_f32.to(c_dtype)
-                                # offset by elements then take .data_ptr() for the
-                                # cutlass.Pointer that exposes store_swizzled.
-                                smem_thr_ptr = smem_tile_base.subview((tidx + i * 128) * subtile_n + j * vsize)
-                                smem_thr_ptr.data_ptr().store_swizzled(
-                                    vec_io,
-                                    alignment=64,
-                                    swizzle=_c_smem_swizzle(c_dtype, subtile_n),
-                                )
-                    else:
-                        # per-CTA M=64 + 1cta: LDTM gives 2 interleaved rows/thread,
-                        # which is the 8x8 fragment layout stmatrix expects. One
-                        # stmatrix.8x8.x4 per thread writes a 16-byte fragment (4 i32)
-                        # = 8 f16 or 4 f32, so the per-thread element count tracks the
-                        # C dtype (= LDTM vector length = 128 // width). The C SMEM is
-                        # SW32 (s32b descriptor), so the destination address is
-                        # XOR-permuted by hand (store_swizzled cannot express the
-                        # stmatrix fragment shape). final_offset is hoisted above.
-                        _st_nelem = cutlass.const_expr(128 // c_dtype.width)
-                        acc_f16 = cutlass.Array(c_dtype, _st_nelem, alignment=32)
-                        acc_f16[0:_st_nelem] = t2r_rmem[0:_st_nelem].to(c_dtype)
-                        smem_thr_ptr = smem_tile_base.subview(cutlass.Int32(final_offset))
-                        smem_ptr_raw = smem_thr_ptr.data_ptr()
-                        smem_addr0 = cutlass.Int64(llvm.ptrtoint(cutlass.Int64.mlir_type, smem_ptr_raw))
-                        swz_addr0 = smem_addr0 ^ ((smem_addr0 & _swz_mask) >> _swz_shift)
-                        dst0 = llvm.inttoptr(llvm.PointerType.get(3), swz_addr0.ir_value())
-                        tmp_i32_0 = cutlass.Array(
-                            acc_f16.ir_value(),
-                            dtype=cutlass.Int32,
-                            shape=(4,),
-                            addrspace=acc_f16.space,
-                        )
-                        regs0 = tmp_i32_0[0:4]
-                        prims.stmatrix(
-                            dst0,
-                            [regs0[0], regs0[1], regs0[2], regs0[3]],
-                            stmatrix_layout,
-                            shape=stmatrix_shape,
-                        )
+                    smem_tile_base.subview(cutlass.Int32(smem_thread_offset)).data_ptr().store_swizzled(
+                        t2r_rmem.to(c_dtype),
+                        alignment=t2r_inst_repx * (c_dtype.width // 8),
+                        swizzle=_c_smem_swizzle(c_dtype, subtile_n),
+                    )
 
                     # Make swizzled SMEM stores visible to the TMA proxy.
                     cute.arch.fence_view_async_shared()
@@ -853,7 +805,7 @@ def _kernel(
                     if warp_m_idx == 0:
                         k_off = k_off_base + warp_n_idx * (mma_tiler[1] // warp_n_count) + subtile_idx * subtile_n
                         band_smem_base = smem_tile_base.subview(warp_n_idx * mma_tiler_per_cta_m * subtile_n)
-                        if prims.elect_sync():
+                        if is_elected:
                             prims.cp_async_bulk_tensor_global_shared_cta(
                                 tma_c_desc.get_ptr(),
                                 band_smem_base,
@@ -866,21 +818,6 @@ def _kernel(
                         prims.cp_async_bulk_wait_group(num_c_stage - 1, read=True)
 
                     prims.barrier_cta_sync(epilog_sync_bar_id, thread_count=threads_in_epilogue)
-
-                # Signal acc_empty back to the group leader's mbarrier. In 2cta the
-                # mbar lives in the even-rank leader's SMEM and arrive_count was set
-                # to (4 epi warps * 2 CTAs); the per-group leader rank is
-                # (rank // _atom_thr) * _atom_thr (degrades to 0 for the single
-                # group, 2 for group 1, etc.). In 1cta _atom_thr=1 so this is the
-                # CTA's own rank (count 4, own mbar).
-                if prims.elect_sync():
-                    leader_cta_rank = (cta_rank_in_cluster // _atom_thr) * _atom_thr
-                    mbar_cluster_ptr = prims.mapa(acc_empty_mbar_ptr_stage, leader_cta_rank)
-                    prims.mbarrier_arrive(
-                        mbar_cluster_ptr,
-                        count=1,
-                        scope=prims.MemScope.CLUSTER,
-                    )
 
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
@@ -905,6 +842,7 @@ def _kernel(
                     peer_mbar,
                     count=1,
                     scope=prims.MemScope.CLUSTER,
+                    relaxed=True,
                 )
 
                 # Wait until peer also signalled, then physically free the TMEM.
@@ -1191,19 +1129,11 @@ class _PersistentConvSetup:
             raise testing.CantImplementError(f"Invalid mma tiler & use_2cta_instrs: {self.mma_tiler_mn}, {self.use_2cta_instrs}")
         if self.mma_tiler_mn[1] not in range(32, 257, 32):
             raise testing.CantImplementError(f"Invalid mma tiler N: {self.mma_tiler_mn[1]}")
-        # Epilogue path selection (per-CTA M = mma_tiler M / atom_thr); the
-        # accumulator shape fixes the LDTM shape, which in turn picks the store:
-        #   cfgA / 1cta-128 (per-CTA M==128): 32x32b LDTM +
-        #     store_swizzled (32-col, s64b), warp (4,1).
-        #   cfgC (per-CTA M==64 AND 2cta):     32x32b LDTM +
-        #     store_swizzled (32-col, s64b), warp (2,2) — same datapath as cfgA.
-        #     (2,2) is the standard TMEM-load warp tiling for M==64+2cta (every
-        #     other per-CTA-M/2cta combo uses (4,1)).
-        #   cfgB (per-CTA M==64 AND 1cta):      store/LDTM/subtile are
-        #     dtype-dependent (stmatrix for >=16-bit, fp8_simt for fp8); see
-        #     _select_epi_datapath for the resolved fields, warp (4,1).
-        # The cfgB/cfgC split on the same per-CTA M=64 is gated by use_2cta_instrs
-        # throughout the epilogue (use_stmatrix_epi = M==64 AND not 2cta).
+        # Epilogue path selection (per-CTA M = mma_tiler M / atom_thr); all
+        # three configurations use store_swizzled (see _select_epi_datapath):
+        #   cfgA / 1cta-128 (per-CTA M==128): 32x32b LDTM, warp (4,1).
+        #   cfgC (per-CTA M==64 AND 2cta):    32x32b LDTM, warp (2,2).
+        #   cfgB (per-CTA M==64 AND 1cta):    16x32bx2 LDTM (half-row split), warp (4,1).
         # Skip illegal cluster shape
         if self.cluster_shape_mn[0] % (2 if self.use_2cta_instrs else 1) != 0:
             raise testing.CantImplementError(f"Invalid cluster shape M: {self.cluster_shape_mn[0]}")
@@ -1224,7 +1154,7 @@ class _PersistentConvSetup:
 
     def _check_epilogue_tile(self, c_dtype: Type[Numeric]) -> None:
         """Require every epilogue warp band to contain whole store subtiles."""
-        epi = _select_epi_datapath(self.tile_config.cta_tile_m, self.use_2cta_instrs, c_dtype)
+        epi = _select_epi_datapath(self.tile_config.cta_tile_m, self.use_2cta_instrs)
         n_per_warp_band = self.tile_config.cta_tile_n // epi.warp_n_count
         if n_per_warp_band < epi.subtile_n or n_per_warp_band % epi.subtile_n:
             raise testing.CantImplementError(
@@ -1237,7 +1167,7 @@ class _PersistentConvSetup:
         k_tile = self.tile_config.cta_tile_k(ab_dtype.width)
         m_per_cta = self.tile_config.cta_tile_m
         n_per_cta = self.tile_config.cta_tile_n // self.tile_config.cta_group
-        epi = _select_epi_datapath(m_per_cta, self.use_2cta_instrs, c_dtype)
+        epi = _select_epi_datapath(m_per_cta, self.use_2cta_instrs)
         a_bytes_per_stage = m_per_cta * k_tile * (ab_dtype.width // 8)
         b_bytes_per_stage = n_per_cta * k_tile * (ab_dtype.width // 8)
         c_bytes_per_stage = epi.c_tile_rows * epi.subtile_n * (c_dtype.width // 8)
@@ -1434,7 +1364,7 @@ class _FpropKernel:
         # below; reading it from _select_epi_datapath (the same source the device
         # epilogue and SMEM sizing use) is what keeps channels_per_pixel and the
         # store_swizzled width in lockstep.
-        subtile_n = _select_epi_datapath(mma_tiler_per_cta_m, p.use_2cta_instrs, p.c_dtype).subtile_n
+        subtile_n = _select_epi_datapath(mma_tiler_per_cta_m, p.use_2cta_instrs).subtile_n
 
         # Activation A: NDHWC raw, im2col descriptor.
         # stride_order=(4,3,2,1,0): C innermost, then W, H, D, N outermost.
@@ -1570,6 +1500,7 @@ class _FpropKernel:
             tma_c_desc,
             epilogue_op,
             padded_plane_flags,
+            cutlass.Int32(0),
         ).launch(
             grid=grid,
             block=[p.threads_per_cta, 1, 1],
@@ -1732,7 +1663,7 @@ def _compile_cached(
 ):
     """Reuse runtime geometry within each device, target, and C96 schedule variant."""
     with device_context(device):
-        epilogue_op = get_epilogue_op(epilogue, epilogue_attrs)
+        epilogue_op = get_unary_epilogue_op(epilogue, epilogue_attrs)
         fprop_op = _FpropKernel(
             cutlass.Float32,
             tile_config,

@@ -52,6 +52,7 @@ def test_grouped_gemm_quant_jax_discrete_rejected_with_clear_error():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_grouped_gemm_quant_jax_api_class_rejected():
     from cudnn.gemm.cutedsl.grouped.quant.api import GroupedGemmQuantSm100

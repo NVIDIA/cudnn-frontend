@@ -17,7 +17,7 @@ from cudnn.QSA._contract import DTYPES, HEAD_GEOMETRIES, check_tensor
 KV_HEADS = dict(HEAD_GEOMETRIES)  # query heads -> KV heads
 
 
-def _validate(q, k, v, indices, scale, grad=None, out32=None, lse=None, cu_seqlens=None):
+def _validate(q, k, v, indices, scale, grad=None, out=None, lse=None, cu_seqlens=None):
     if not isinstance(q, torch.Tensor) or not q.is_cuda or q.ndim != 3:
         raise ValueError("q must be a CUDA tensor with shape [T, Hq, 256]")
     total, hq = q.shape[0], q.shape[1]
@@ -43,7 +43,7 @@ def _validate(q, k, v, indices, scale, grad=None, out32=None, lse=None, cu_seqle
     check_tensor("indices", indices, (total, width), torch.int32, q.device)
     if grad is not None:
         check_tensor("grad_out", grad, q.shape, q.dtype, q.device, 16)
-        check_tensor("out_fp32", out32, q.shape, torch.float32, q.device, 16)
+        check_tensor("out", out, q.shape, q.dtype, q.device, 16)
         check_tensor("lse", lse, (hq, total), torch.float32, q.device)
     if cu_seqlens is not None:
         if not isinstance(cu_seqlens, torch.Tensor) or cu_seqlens.ndim != 1 or cu_seqlens.shape[0] < 2:
@@ -140,7 +140,10 @@ class _QsaIndexedPlan(APIBase):
                 else:
                     module = "fprop_sm100"
                 self.impl = importlib.import_module(f"cudnn.QSA.kernels.{module}")
-                self._compiled_kernel = self.impl.compile_kernel(dtype, self.hq, self.hkv, self.arch)
+                if module == "fprop_sm100" and self.arch in (100, 103):
+                    self._compiled_kernel = self.impl.compile_kernel(dtype, self.hq, self.hkv, self.arch, use_pdl=True)
+                else:
+                    self._compiled_kernel = self.impl.compile_kernel(dtype, self.hq, self.hkv, self.arch)
             else:
                 from cudnn.QSA import _backward as engine
 
@@ -150,31 +153,31 @@ class _QsaIndexedPlan(APIBase):
     def scratch_workspace_bytes(self):
         return self.workspace_bytes
 
-    def execute(self, q, k, v, indices, outputs, scale, workspace, grad=None, out32=None, lse=None, current_stream=None, cu_seqlens=None):
+    def execute(self, q, k, v, indices, outputs, scale, workspace, grad=None, out=None, lse=None, current_stream=None, cu_seqlens=None):
         if self._compiled_kernel is None:
             raise RuntimeError("Indexed QSA plan must be compiled before execute")
         if self.direction == "bprop" and grad is None:
-            raise ValueError("grad_out, out_fp32 and lse are required for backward")
-        if self.direction == "fprop" and any(value is not None for value in (grad, out32, lse, cu_seqlens)):
+            raise ValueError("grad_out, out and lse are required for backward")
+        if self.direction == "fprop" and any(value is not None for value in (grad, out, lse, cu_seqlens)):
             raise ValueError("forward does not accept backward saved state")
-        total, keys, width = _validate(q, k, v, indices, scale, grad, out32, lse, cu_seqlens)
+        total, keys, width = _validate(q, k, v, indices, scale, grad, out, lse, cu_seqlens)
         if (total, keys, width, q.shape[1], q.device, q.dtype) != (self.total, self.keys, self.width, self.hq, self.device, self.dtype):
             raise ValueError("Inputs must match the compiled token count, K/V rows, index width, query heads, device and dtype")
         if (0 if cu_seqlens is None else cu_seqlens.shape[0] - 1) != self.num_seqs:
             raise ValueError("cu_seqlens must match the compiled sequence count")
-        if len(outputs) != 3:
-            raise ValueError("Indexed QSA requires three preallocated outputs")
         specifications = (
-            ((q.shape, q.dtype), (q.shape, torch.float32), ((self.hq, total), torch.float32))
+            ((q.shape, q.dtype), ((self.hq, total), torch.float32))
             if self.direction == "fprop"
             else ((q.shape, q.dtype), (k.shape, k.dtype), (v.shape, v.dtype))
         )
+        if len(outputs) != len(specifications):
+            raise ValueError(f"Indexed QSA requires {len(specifications)} preallocated outputs")
         for index, (tensor, (shape, dtype)) in enumerate(zip(outputs, specifications)):
-            check_tensor(f"output[{index}]", tensor, shape, dtype, q.device, 4 if self.direction == "fprop" and index == 2 else 16)
+            check_tensor(f"output[{index}]", tensor, shape, dtype, q.device, 4 if self.direction == "fprop" and index == 1 else 16)
         if not isinstance(workspace, torch.Tensor) or workspace.device != q.device:
             raise ValueError(f"workspace must be a torch.Tensor on {q.device}")
         carver = WorkspaceCarver(workspace, self.workspace_bytes, "Indexed QSA")
-        inputs = (q, k, v, indices) + (() if grad is None else (grad, out32, lse)) + (() if cu_seqlens is None else (cu_seqlens,))
+        inputs = (q, k, v, indices) + (() if grad is None else (grad, out, lse)) + (() if cu_seqlens is None else (cu_seqlens,))
         span = lambda tensor: (tensor.data_ptr(), tensor.data_ptr() + tensor.numel() * tensor.element_size())
         overlaps = lambda a, b: a[0] < b[1] and b[0] < a[1]
         ws_span = (workspace.data_ptr(), workspace.data_ptr() + self.workspace_bytes)
@@ -200,7 +203,7 @@ class _QsaIndexedPlan(APIBase):
                     q,
                     k,
                     v,
-                    out32,
+                    out,
                     grad,
                     lse,
                     ids,
@@ -226,7 +229,7 @@ def _plan(total, width, device, direction, num_seqs=0, hq=12, max_seq_len=None, 
 
 
 def qsa_indexed_forward(q, k, v, indices, scale=1 / 16):
-    """Return ``(out, out_fp32, lse)`` from complete four-token groups and a tail.
+    """Return ``(out, lse)`` from complete four-token groups and a tail.
 
     ``k`` and ``v`` may hold more rows than ``q``: the queries are then the last rows of the K/V, query ``i`` at key
     position ``k.shape[0] - q.shape[0] + i``, the position its causal bound and indices refer to.
@@ -234,10 +237,10 @@ def qsa_indexed_forward(q, k, v, indices, scale=1 / 16):
     total, keys, width = _validate(q, k, v, indices, scale)
     plan = _plan(total, width, q.device, "fprop", 0, q.shape[1], dtype=q.dtype, keys=keys)
     with torch.cuda.device(q.device):
-        outputs = (torch.empty_like(q), torch.empty_like(q, dtype=torch.float32), torch.empty((q.shape[1], total), dtype=torch.float32, device=q.device))
+        outputs = (torch.empty_like(q), torch.empty((q.shape[1], total), dtype=torch.float32, device=q.device))
         workspace = torch.empty(plan.scratch_workspace_bytes(), dtype=torch.uint8, device=q.device)
         plan.execute(q, k, v, indices, outputs, scale, workspace)
-    return TupleDict(zip(("out", "out_fp32", "lse"), outputs))
+    return TupleDict(zip(("out", "lse"), outputs))
 
 
 def qsa_indexed_backward(
@@ -245,7 +248,7 @@ def qsa_indexed_backward(
     q,
     k,
     v,
-    out_fp32,
+    out,
     lse,
     indices,
     scale=1 / 16,
@@ -255,7 +258,7 @@ def qsa_indexed_backward(
     max_seq_len=None,
     deterministic=False,
 ):
-    """Return ``(dq, dk, dv)`` in the input type using forward's FP32 output and LSE.
+    """Return ``(dq, dk, dv)`` in the input type using forward's output and LSE.
 
     ``general`` preserves arbitrary group ordering, padding holes and empty rows and treats the rows as one sequence,
     which stays exact for packed documents (the selection says which keys a query sees) but serves only the first
@@ -275,7 +278,7 @@ def qsa_indexed_backward(
         raise ValueError("cu_seqlens and max_seq_len require selection_mode='causal_topk'; general selection encodes its bounds in indices")
     if grad_out is None:
         raise ValueError("grad_out is required")
-    total, keys, width = _validate(q, k, v, indices, scale, grad_out, out_fp32, lse, cu_seqlens)
+    total, keys, width = _validate(q, k, v, indices, scale, grad_out, out, lse, cu_seqlens)
     if selection_mode == "causal_topk":
         if width != 2052 or scale != 1 / 16:
             raise NotImplementedError("causal_topk requires index width 2052 and scale=1/16")
@@ -292,5 +295,5 @@ def qsa_indexed_backward(
     with torch.cuda.device(q.device):
         outputs = (torch.empty_like(q), torch.empty_like(k), torch.empty_like(v))
         workspace = torch.empty(plan.scratch_workspace_bytes(), dtype=torch.uint8, device=q.device)
-        plan.execute(q, k, v, indices, outputs, scale, workspace, grad_out, out_fp32, lse, cu_seqlens=cu_seqlens)
+        plan.execute(q, k, v, indices, outputs, scale, workspace, grad_out, out, lse, cu_seqlens=cu_seqlens)
     return TupleDict(zip(("dq", "dk", "dv"), outputs))

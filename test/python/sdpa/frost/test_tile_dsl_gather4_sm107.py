@@ -61,6 +61,7 @@ def _code_lines(src: str) -> str:
 
 
 # ============================================================================ host: the primitive's contract
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_gather4_primitive_imports_nothing_private_and_nothing_of_the_old_dsl():
     """``tile_dsl`` is the shared library: the gather4 / membership primitives import no kernel-private module (the DSA
@@ -84,6 +85,7 @@ def test_gather4_primitive_imports_nothing_private_and_nothing_of_the_old_dsl():
     assert "def apply_membership_words(" in _tile_dsl_source("mask.py")
 
 
+@pytest.mark.cpu_only_test
 def test_tma_gather4_rejects_a_cta_group_outside_1_2():
     """The ``cta_group`` contract is checked first, by value, before any operand is touched."""
     from cudnn.frost.tile_dsl.tma import tma_gather4
@@ -92,6 +94,7 @@ def test_tma_gather4_rejects_a_cta_group_outside_1_2():
         tma_gather4(None, None, None, 0, 0, 0, 0, 0, cta_group=3)
 
 
+@pytest.mark.cpu_only_test
 def test_tma_gather4_declines_a_dsl_below_the_floor_by_name(monkeypatch):
     """Rule 7: a DSL below ``CUTEDSL_MIN_VERSION`` is refused by the gate -- host-callable (``tile_dsl.requirements``, which
     ``tma`` re-exports) and at trace time, BEFORE the inline-asm atom import -- with a message naming the installed and the
@@ -111,6 +114,7 @@ def test_tma_gather4_declines_a_dsl_below_the_floor_by_name(monkeypatch):
         tma_gather4(None, None, None, 0, 0, 0, 0, 0)  # the gate fires before any operand is touched
 
 
+@pytest.mark.cpu_only_test
 def test_tma_gather4_declines_a_dsl_without_the_sm_107a_target_by_name(monkeypatch):
     """Rule 7, the arch half: on a cc 10.7 part a DSL whose ``Arch`` lacks ``sm_107a`` (every public wheel before 4.8.0)
     is refused by name through the host-callable gate the adapters run before importing their kernel module; the gate
@@ -125,6 +129,7 @@ def test_tma_gather4_declines_a_dsl_without_the_sm_107a_target_by_name(monkeypat
 
 
 # ============================================================================ host: the sm_107a form
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("cta_group", [1, 2])
 def test_sm107a_trace_compile_gather4_form(tmp_path, cta_group):

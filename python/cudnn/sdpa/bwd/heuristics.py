@@ -13,6 +13,8 @@ when handed no knobs:
 - a row whose kernel takes a tile choice (``Capabilities.tile_ms`` /
   ``tile_ns`` non-empty) gets its default pair as ``TILE_M`` / ``TILE_N`` --
   the SM120 kernel's per-head-dim table, or the sole point of a fixed domain;
+- the FP8 pair (``Capabilities.split_ks``) gets its default head split as
+  ``SPLIT_K_SLC`` on the dense unwindowed D64 graphs that have that axis;
 - a row with no tile axis lists no knobs: its geometry is not a tuning
   decision, so ``{}`` is the complete record.
 
@@ -35,8 +37,9 @@ def _sm120_default_tiles(facts) -> Optional[Tuple[int, int]]:
     """The SM120 f16 kernel's default (q_tile, kv_tile) for these head dims
     (``config_sm120.DEFAULT_TILES``, keyed by the padded d_qk the kernel runs at)."""
     from .config_sm120 import DEFAULT_TILES, padded_head_dims
+    from .sm120_wide_contract import is_wide
 
-    if facts.d_qk > 256:
+    if is_wide(facts.d_qk, facts.d_v):
         return (16, 16)
     if facts.thd:
         from .sm120_thd_contract import native_tiles
@@ -55,10 +58,23 @@ _DEFAULT_TILE_RESOLVERS: Dict[str, Callable[[object], Optional[Tuple[int, int]]]
 }
 
 
+def _default_split(facts) -> Optional[SdpaBwdKnobs]:
+    """The FP8 pair's head split for this graph and device, or None where it has no split axis."""
+    from .kernels.sm100.quantized_contract import fp8_pair_split, fp8_pair_splits_serve
+
+    if not fp8_pair_splits_serve(facts.d_qk, facts.window_left, facts.thd) or not facts.h_kv:
+        return None
+    return SdpaBwdKnobs(
+        split_k=fp8_pair_split(facts.b, facts.h_kv, facts.h_q // facts.h_kv, facts.s_kv, facts.causal, facts.device_sm_count, facts.batch_invariant)
+    )
+
+
 def default_knobs(spec: EngineSpec, facts) -> Optional[SdpaBwdKnobs]:
     """The knobs the lowering would resolve for ``facts`` when handed none:
     ``None`` for a row with no tile axis, else a complete ``SdpaBwdKnobs``."""
     caps = spec.capabilities
+    if caps.split_ks:
+        return _default_split(facts)
     if not caps.tile_ms and not caps.tile_ns:
         return None
     resolver = _DEFAULT_TILE_RESOLVERS.get(policy_name(spec))
@@ -138,7 +154,11 @@ TRAIL_ONLY_ROWS = frozenset(
         "sdpa_bwd_sm107_fp8",
         "sdpa_bwd_sm107_mxfp8",
         "sdpa_bwd_sm107_d192",
+        "sdpa_bwd_sm107_d256_envelope",
         "sdpa_bwd_sm90",
+        "sdpa_bwd_sm100_d256_fp8",
+        "sdpa_bwd_sm90_f16_two_subgroup",
+        "sdpa_bwd_sm100_f16_two_subgroup",
         "sdpa_bwd_d512_fp8",
         "sdpa_bwd_d512_mxfp8",
         "sdpa_bwd_sm120_fp8",
@@ -182,8 +202,11 @@ def _sm100_quantized_leads(facts) -> bool:
     square, full-length graphs in the classes where FROST led the backend on two holdouts. Inside it: a sliding window with
     GQA (D64 / D128), or with FP8 at D64; causal GQA D128 for MXFP8, and on cc 10.0 for FP8. Every other graph trails the
     backend, including D64 without a window (parity), tile-aligned D128 MHA and D128 without a mask. Only the measured
-    gradient dtypes lead: E4M3 for the per-tensor FP8 row, BF16 for MXFP8. A deterministic per-tensor FP8 graph trails: the
-    study timed none. Off the 128-key tile the box widens (:func:`_sm100_quantized_off_tile_leads`)."""
+    gradient dtypes lead: E4M3 for the per-tensor FP8 row, BF16 for MXFP8. A deterministic per-tensor FP8 graph trails
+    except unwindowed D64 GQA on cc 10.0. Off the 128-key tile the box widens (:func:`_sm100_quantized_off_tile_leads`), and on cc 10.0 so does
+    unwindowed D64 GQA with the per-tensor FP8 row (:func:`_sm100_fp8_d64_gqa_leads`)."""
+    if _sm100_fp8_d64_gqa_leads(facts):
+        return True
     if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q != facts.s_kv or facts.padded or facts.seq_q_trim:
         return False
     if facts.is_fp8 and facts.deterministic:
@@ -198,6 +221,49 @@ def _sm100_quantized_leads(facts) -> bool:
     else:
         box = facts.d_qk == 128 and facts.causal and gqa and (facts.is_mxfp8 or facts.device_cc == (10, 0))
     return box or (facts.s_q % 128 != 0 and _sm100_quantized_off_tile_leads(facts, gqa))
+
+
+SM100_FP8_D64_GQA_HALF_GRAD_LEADS = {
+    # S_kv off the 128-key tile -> conditions on placement_table.FEATURES that must all hold (mask-free graphs only)
+    False: (("le", 8.5, "q"), ("ge", 6.5, "tiles")),
+    True: (("ge", 6.533, "kv_tiles"),),
+}
+
+SM100_FP8_D64_GQA_PAIR_MAX_KV_TILES = {
+    # (deterministic, causal) -> the most 128-key tiles at which the pair, at its default head split, leads (study
+    # sm100_fp8_pair_split_20261222). Without determinism this box covers FP16 gradients only.
+    (True, True): 48,
+    (True, False): 17,
+    (False, True): 24,
+    (False, False): 8,
+}
+
+
+def _sm100_fp8_d64_gqa_leads(facts) -> bool:
+    """Unwindowed D64 GQA on the per-tensor FP8 row, cc 10.0 (studies sm100_bwd_pair_unspec_20261217 and
+    sm100_fp8_pair_split_20261222, B200 against cuDNN 9.24.0.43, and 9.30.0.26 for the first). Without a determinism request
+    and with E4M3 gradients the row's accumulation body leads on causal squares (S_q == S_kv) and on mask-free graphs with
+    S_kv >= S_q. The pair serves deterministic requests and FP16 gradients; it leads up to the key-tile counts in
+    SM100_FP8_D64_GQA_PAIR_MAX_KV_TILES, and FP16-gradient mask-free graphs also lead where the conditions hold.
+    placement_table keys no FP8 class, hence the hand-written conditions."""
+    if not facts.is_fp8 or facts.device_cc != (10, 0) or facts.thd or facts.padded or facts.seq_q_trim:
+        return False
+    if (facts.d_qk, facts.d_v) != (64, 64) or facts.h_q == facts.h_kv or facts.window_left is not None or facts.right_band_widening:
+        return False
+    if facts.s_q != facts.s_kv if facts.causal else facts.s_kv < facts.s_q:
+        return False
+    if not facts.deterministic and facts.dtype_o == cudnn.data_type.FP8_E4M3:
+        return True
+    if not facts.deterministic and facts.dtype_o != cudnn.data_type.HALF:
+        return False
+    if (facts.s_kv + 127) // 128 <= SM100_FP8_D64_GQA_PAIR_MAX_KV_TILES[(facts.deterministic, facts.causal)]:
+        return True
+    if facts.deterministic or facts.causal:
+        return False
+    from cudnn.sdpa import placement_table
+
+    conditions = SM100_FP8_D64_GQA_HALF_GRAD_LEADS[facts.s_kv % 128 != 0]
+    return all(placement_table._holds(d, t, feature, facts) for d, t, feature in conditions)
 
 
 def _sm100_quantized_off_tile_leads(facts, gqa: bool) -> bool:
@@ -268,13 +334,17 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     return lead + [BACKEND] + trail if trail else lead
 
 
-def _lists_last(spec: EngineSpec, facts) -> bool:
+def _lists_last(spec: EngineSpec, facts) -> int:
     """Rows listed after the other eligible rows: the d192 half row on a dense graph, where the d256 row's native
     192/128 geometry serves the same declaration, and the d256 row on a head pair below its native geometries, which
-    the rows native to that pair serve first."""
+    the rows native to that pair serve first. The SM80 body compiled for a later part lists after all of them."""
     name = policy_name(spec)
+    if name in ("sdpa_bwd_sm90_f16_two_subgroup", "sdpa_bwd_sm100_f16_two_subgroup"):
+        return 2
     if name == "sdpa_bwd_sm100_d256":
         return (facts.d_qk, facts.d_v) not in ((256, 256), (192, 128))
+    if name == "sdpa_bwd_sm107_d256_envelope":
+        return True  # every pair it serves is below the native geometries
     return name == "sdpa_bwd_sm100_d192" and not facts.thd
 
 

@@ -18,7 +18,7 @@ from deepseek_sparse_attention.cutedsl.dsa_reference import (
 )
 from deepseek_sparse_attention.cutedsl.test_DSA_determinism import supported_runtime
 
-pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
+pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive"), pytest.mark.usefixtures("supported_runtime")]
 SCORE_INF = {"scores": -torch.inf}
 SM_SCALE = 128**-0.5
 BACKWARD_CASES = [

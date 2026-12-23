@@ -28,7 +28,7 @@ import pytest
 
 from frost_test_utils import arch_known_to_the_dsl, requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 
 def _develop_rs(n, kind, accumulate_bit, transpose_bit):

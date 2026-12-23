@@ -118,12 +118,13 @@ def bi_prefill(pieces: list[dict], pool: torch.Tensor, slots: list[int], p: dict
     lens = [int(x["q"].shape[0]) for x in pieces]
     cu = torch.tensor([0] + list(torch.tensor(lens).cumsum(0)), dtype=torch.int64, device=dev)
     cat = {key: torch.cat([x[key] for x in pieces], 0)[None] for key in KEYS}
-    res = cudnn.ops.batch_invariant_recurrent_kda_forward(
+    res = cudnn.ops.kimi_delta_attention_forward(
         cat["q"],
         cat["k"],
         cat["v"],
         cat["g"],
         cat["beta"],
+        batch_invariant=True,
         initial_state=pool,
         output_final_state=True,
         cu_seqlens=cu,
@@ -145,12 +146,13 @@ def bi_decode(tokens: dict, pool: torch.Tensor, slots: list[int], p: dict, packe
     else:
         args = {key: tokens[key][:, None] for key in KEYS}
         extra = {}
-    res = cudnn.ops.batch_invariant_recurrent_kda_forward(
+    res = cudnn.ops.kimi_delta_attention_forward(
         args["q"],
         args["k"],
         args["v"],
         args["g"],
         args["beta"],
+        batch_invariant=True,
         initial_state=pool,
         ssm_state_indices=ids,
         **p,
@@ -177,6 +179,7 @@ def decode_range(s: dict, pool: torch.Tensor, slot: int, p: dict, start: int, st
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_supported_head_counts_and_cpu_rejection():
     assert [h for h in range(0, 34) if bi_spec.heads_supported(h)] == [*range(1, 11), 12, 16, 24, 32]
@@ -184,12 +187,13 @@ def test_supported_head_counts_and_cpu_rejection():
     h = 16
     x = torch.zeros(1, 4, h, D, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="CUDA"):
-        cudnn.ops.batch_invariant_recurrent_kda_forward(
+        cudnn.ops.kimi_delta_attention_forward(
             x,
             x,
             x,
             x,
             torch.zeros(1, 4, h, dtype=torch.bfloat16),
+            batch_invariant=True,
             A_log=torch.zeros(h),
             dt_bias=torch.zeros(h, D),
             lower_bound=LB,
@@ -212,16 +216,17 @@ def test_rule7_dsl_floor_and_sm107_compiler_decline(monkeypatch):
     monkeypatch.setattr(qapi, "cutedsl_requirement_error", lambda what, floor=None: f"{what} needs nvidia-cutlass-dsl >= 4.8.0")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d=None: (10, 0))
     with pytest.raises(ImportError, match="4.8.0"):
-        cudnn.ops.batch_invariant_recurrent_kda_forward(x, x, x, x, b, A_log=a_log, dt_bias=dt_bias)
+        cudnn.ops.kimi_delta_attention_forward(x, x, x, x, b, batch_invariant=True, A_log=a_log, dt_bias=dt_bias)
 
     monkeypatch.setattr(qapi, "cutedsl_requirement_error", lambda what, floor=None: None)
     monkeypatch.setattr(qapi, "cutedsl_arch_requirement_error", lambda cc: None)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d=None: (10, 7))
     monkeypatch.setattr(qapi, "_dsl_compiler_version", lambda: (12, 9))
     with pytest.raises(ImportError, match="13.4"):
-        cudnn.ops.batch_invariant_recurrent_kda_forward(x, x, x, x, b, A_log=a_log, dt_bias=dt_bias)
+        cudnn.ops.kimi_delta_attention_forward(x, x, x, x, b, batch_invariant=True, A_log=a_log, dt_bias=dt_bias)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.host_only(100)
 def test_prefill_ptx_pins_consume_then_arrive_and_unaligned_subset_barriers(tmp_path):
@@ -465,12 +470,13 @@ def test_chunked_prefill_and_multi_token_extend_invariance():
     pos = list(n0)
     for T in (7, 36):
         stacked = {key: torch.stack([sq[key][q0 : q0 + T] for sq, q0 in zip(seqs, pos, strict=True)], 0) for key in KEYS}
-        res_ext = cudnn.ops.batch_invariant_recurrent_kda_extend_forward(
+        res_ext = cudnn.ops.kimi_delta_attention_extend_forward(
             stacked["q"],
             stacked["k"],
             stacked["v"],
             stacked["g"],
             stacked["beta"],
+            batch_invariant=True,
             A_log=p["A_log"],
             dt_bias=p["dt_bias"],
             initial_state=pool_ext,
@@ -516,12 +522,13 @@ def test_speculative_verify_and_accept_across_chunk_boundaries():
             for i in range(n)
         ]
         stacked = {key: torch.stack([d[key] for d in drafts], 0) for key in KEYS}
-        res_v = cudnn.ops.batch_invariant_recurrent_kda_forward(
+        res_v = cudnn.ops.kimi_delta_attention_forward(
             stacked["q"],
             stacked["k"],
             stacked["v"],
             stacked["g"],
             stacked["beta"],
+            batch_invariant=True,
             initial_state=pool,
             ssm_state_indices=ids,
             num_spec_tokens=T - 1,
@@ -546,7 +553,7 @@ def test_speculative_verify_and_accept_across_chunk_boundaries():
         pos = [pos[i] + kept[i] for i in range(n)]
         pending_accept = torch.tensor(kept, dtype=torch.int32, device="cuda")
 
-    cudnn.ops.accept_batch_invariant_recurrent_kda_tokens(pool, pending_accept, ssm_state_indices=ids)
+    cudnn.ops.kimi_delta_attention_accept_tokens(pool, pending_accept, ssm_state_indices=ids)
     # After explicit accept, pool and twin must emit identical decode rows and boundary states
     next_dec_pool = bi_decode(gather_tokens(true_seqs, pos), pool, slots, p)
     next_dec_twin = bi_decode(gather_tokens(true_seqs, pos), twin, slots, p)
@@ -568,12 +575,13 @@ def test_stateless_forward_and_checkpoints_match_pool(ckpt_dtype: torch.dtype):
     ckpt_buf = torch.empty(total_ckpts, h, D, D, dtype=ckpt_dtype, device="cuda")
 
     def run_stateless():
-        raw = cudnn.ops.batch_invariant_recurrent_kda_forward(
+        raw = cudnn.ops.kimi_delta_attention_forward(
             cat["q"],
             cat["k"],
             cat["v"],
             cat["g"],
             cat["beta"],
+            batch_invariant=True,
             cu_seqlens=cu,
             checkpoint_every_n_tokens=16,
             state_checkpoints=ckpt_buf.clone(),
@@ -644,12 +652,13 @@ def test_cuda_graph_capture_no_sync_no_alloc_and_side_stream_ordering():
     out_buf = torch.empty_like(static["v"])
 
     def step():
-        return cudnn.ops.batch_invariant_recurrent_kda_forward(
+        return cudnn.ops.kimi_delta_attention_forward(
             static["q"],
             static["k"],
             static["v"],
             static["g"],
             static["beta"],
+            batch_invariant=True,
             initial_state=pool,
             ssm_state_indices=ids,
             cu_seqlens=cu,
@@ -708,12 +717,13 @@ def test_cuda_graph_capture_no_sync_no_alloc_and_side_stream_ordering():
     ext_static = {key: torch.stack([s[key][:ext_T] for s in seqs], 0).contiguous() for key in KEYS}
 
     def run_extend():
-        return cudnn.ops.batch_invariant_recurrent_kda_extend_forward(
+        return cudnn.ops.kimi_delta_attention_extend_forward(
             ext_static["q"],
             ext_static["k"],
             ext_static["v"],
             ext_static["g"],
             ext_static["beta"],
+            batch_invariant=True,
             initial_state=ext_pool,
             **p,
         )["output"]
@@ -754,12 +764,13 @@ def test_cuda_graph_capture_no_sync_no_alloc_and_side_stream_ordering():
     ver_out = torch.empty_like(ver_static["v"])
 
     def run_verify():
-        return cudnn.ops.batch_invariant_recurrent_kda_verify_forward(
+        return cudnn.ops.kimi_delta_attention_verify_forward(
             ver_static["q"],
             ver_static["k"],
             ver_static["v"],
             ver_static["g"],
             ver_static["beta"],
+            batch_invariant=True,
             initial_state=ver_pool,
             ssm_state_indices=ver_ids,
             num_accepted_tokens=ver_accepted,
@@ -822,7 +833,7 @@ def test_slot_stamp_replacement_explicit_reset_and_validation_errors():
     ref_same, _ = one_shot_engine(new_same_s0, p)
     pool_short = new_pool([old], [0])
     decode_range(old, pool_short, 0, p, 0, 7)
-    cudnn.ops.reset_batch_invariant_recurrent_kda_state(pool_short, torch.zeros(1, dtype=torch.int32, device="cuda"))
+    cudnn.ops.kimi_delta_attention_reset_state(pool_short, torch.zeros(1, dtype=torch.int32, device="cuda"))
     got_reset = decode_range(new_same_s0, pool_short, 0, p, 0, 35)
     assert_bitwise({"output": got_reset}, {"output": ref_same[:35]}, "explicit slot reset")
 
@@ -840,20 +851,20 @@ def test_slot_stamp_replacement_explicit_reset_and_validation_errors():
     args = tuple(tok[k][None] for k in KEYS)
     cu = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
     with pytest.raises(ValueError, match="no slot"):
-        cudnn.ops.reset_batch_invariant_recurrent_kda_state(empty_pool)
+        cudnn.ops.kimi_delta_attention_reset_state(empty_pool)
     with pytest.raises(ValueError, match="no slot"):
-        cudnn.ops.accept_batch_invariant_recurrent_kda_tokens(empty_pool, None)
+        cudnn.ops.kimi_delta_attention_accept_tokens(empty_pool, None)
     with pytest.raises(ValueError, match="no slot"):
-        cudnn.ops.batch_invariant_recurrent_kda_forward(
-            *args, initial_state=empty_pool, ssm_state_indices=torch.tensor([-1], dtype=torch.int32, device="cuda"), **p
+        cudnn.ops.kimi_delta_attention_forward(
+            *args, batch_invariant=True, initial_state=empty_pool, ssm_state_indices=torch.tensor([-1], dtype=torch.int32, device="cuda"), **p
         )
     with pytest.raises(ValueError, match="no slot"):
-        cudnn.ops.batch_invariant_recurrent_kda_extend_forward(
-            *args, initial_state=empty_pool, ssm_state_indices=torch.tensor([-1], dtype=torch.int32, device="cuda"), **p
+        cudnn.ops.kimi_delta_attention_extend_forward(
+            *args, batch_invariant=True, initial_state=empty_pool, ssm_state_indices=torch.tensor([-1], dtype=torch.int32, device="cuda"), **p
         )
     with pytest.raises(ValueError, match="no slot"):
-        cudnn.ops.batch_invariant_recurrent_kda_verify_forward(
-            *args, initial_state=empty_pool, ssm_state_indices=torch.tensor([-1], dtype=torch.int32, device="cuda"), **p
+        cudnn.ops.kimi_delta_attention_verify_forward(
+            *args, batch_invariant=True, initial_state=empty_pool, ssm_state_indices=torch.tensor([-1], dtype=torch.int32, device="cuda"), **p
         )
 
     # 5. Neutral num_spec_tokens=False / 0 / int-subclass(0) and num_accepted_tokens=False / 0 match plain decode
@@ -868,7 +879,7 @@ def test_slot_stamp_replacement_explicit_reset_and_validation_errors():
         dict(num_spec_tokens=0, num_accepted_tokens=0),
     ):
         p_n = new_pool([new], [0])
-        out_n, _ = cudnn.ops.batch_invariant_recurrent_kda_forward(*args, initial_state=p_n, **p, **neutral_kw)
+        out_n, _ = cudnn.ops.kimi_delta_attention_forward(*args, batch_invariant=True, initial_state=p_n, **p, **neutral_kw)
         assert_bitwise({"output": out_n[0, 0]}, {"output": ref_new[0]}, f"neutral {neutral_kw}")
 
     # 6. Validation errors leave caller pool untouched
@@ -891,7 +902,10 @@ def test_slot_stamp_replacement_explicit_reset_and_validation_errors():
         call_kw = dict(initial_state=sub_pool, cu_seqlens=cu, **p)
         call_kw.update(bad_kw)
         with pytest.raises((ValueError, TypeError)):
-            cudnn.ops.batch_invariant_recurrent_kda_forward(*args, **call_kw)
+            cudnn.ops.kimi_delta_attention_forward(*args, batch_invariant=True, **call_kw)
+    for entry in (cudnn.ops.kimi_delta_attention_forward, cudnn.ops.kimi_delta_attention_extend_forward, cudnn.ops.kimi_delta_attention_verify_forward):
+        with pytest.raises(ValueError, match="batch_invariant=True"):
+            entry(*args, initial_state=sub_pool, **p)
     assert_bitwise({"pool": sub_pool}, {"pool": before}, "validation preserves pool")
 
     # Swapped-axis dt_bias [128, H] with H != 128 rejected on extend and verify as well
@@ -899,18 +913,18 @@ def test_slot_stamp_replacement_explicit_reset_and_validation_errors():
     assert tuple(bad_dt.shape) == (D, h) and bad_dt.numel() == h * D
     bad_p = dict(A_log=p["A_log"], dt_bias=bad_dt, lower_bound=LB)
     with pytest.raises(ValueError, match="dt_bias"):
-        cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args, initial_state=sub_pool, **bad_p)
+        cudnn.ops.kimi_delta_attention_extend_forward(*args, batch_invariant=True, initial_state=sub_pool, **bad_p)
     with pytest.raises(ValueError, match="dt_bias"):
-        cudnn.ops.batch_invariant_recurrent_kda_verify_forward(*args, initial_state=sub_pool, **bad_p)
+        cudnn.ops.kimi_delta_attention_verify_forward(*args, batch_invariant=True, initial_state=sub_pool, **bad_p)
     flat_p = dict(A_log=p["A_log"], dt_bias=p["dt_bias"].reshape(h * D).contiguous(), lower_bound=LB)
     p_flat = new_pool([new], [0])
-    out_flat, _ = cudnn.ops.batch_invariant_recurrent_kda_forward(*args, initial_state=p_flat, **flat_p)
+    out_flat, _ = cudnn.ops.kimi_delta_attention_forward(*args, batch_invariant=True, initial_state=p_flat, **flat_p)
     assert_bitwise({"output": out_flat[0, 0]}, {"output": ref_new[0]}, "1D dt_bias [H * 128] matches [H, 128]")
 
     # Pool cleanup on GC
     tmp_pool = torch.zeros(2, h, D, D, dtype=torch.float32, device="cuda")
     key = bi_pool.pool_key(tmp_pool)
-    cudnn.ops.reset_batch_invariant_recurrent_kda_state(tmp_pool)
+    cudnn.ops.kimi_delta_attention_reset_state(tmp_pool)
     assert key in bi_pool._POOLS
     del tmp_pool
     gc.collect()
@@ -940,40 +954,40 @@ def test_state_pool_version_tracking_and_inference_mode():
 
     # 1. Extend (span path, T=16 < 32)
     assert_saved_pool_raises(
-        lambda pool: cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args16, initial_state=pool, **p),
+        lambda pool: cudnn.ops.kimi_delta_attention_extend_forward(*args16, batch_invariant=True, initial_state=pool, **p),
         "extend_span",
     )
     # 2. Extend (_append path, T=32 >= 2 * CHUNK)
     args32 = tuple(seq[k][None, :32].contiguous() for k in KEYS)
     assert_saved_pool_raises(
-        lambda pool: cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args32, initial_state=pool, **p),
+        lambda pool: cudnn.ops.kimi_delta_attention_extend_forward(*args32, batch_invariant=True, initial_state=pool, **p),
         "extend_append",
     )
-    # 3. Prefill (batch_invariant_recurrent_kda_forward with initial_state)
+    # 3. Prefill (kimi_delta_attention_forward with initial_state)
     assert_saved_pool_raises(
-        lambda pool: cudnn.ops.batch_invariant_recurrent_kda_forward(*args16, initial_state=pool, cu_seqlens=cu16, **p),
+        lambda pool: cudnn.ops.kimi_delta_attention_forward(*args16, batch_invariant=True, initial_state=pool, cu_seqlens=cu16, **p),
         "prefill",
     )
     # 4. Decode step (single-token step_kernel)
     assert_saved_pool_raises(
-        lambda pool: cudnn.ops.batch_invariant_recurrent_kda_forward(*args1, initial_state=pool, **p),
+        lambda pool: cudnn.ops.kimi_delta_attention_forward(*args1, batch_invariant=True, initial_state=pool, **p),
         "decode_step",
     )
     # 5. Speculative verify + accept/settle rollback
     assert_saved_pool_raises(
-        lambda pool: cudnn.ops.batch_invariant_recurrent_kda_verify_forward(*args16, initial_state=pool, **p),
+        lambda pool: cudnn.ops.kimi_delta_attention_verify_forward(*args16, batch_invariant=True, initial_state=pool, **p),
         "verify",
     )
 
     def verify_then_settle(pool: torch.Tensor) -> None:
-        cudnn.ops.batch_invariant_recurrent_kda_verify_forward(*args16, initial_state=pool, **p)
+        cudnn.ops.kimi_delta_attention_verify_forward(*args16, batch_invariant=True, initial_state=pool, **p)
 
     pool_settle = torch.zeros(1, h, D, D, dtype=torch.float32, device="cuda")
     verify_then_settle(pool_settle)
     x_s = torch.ones_like(pool_settle, requires_grad=True)
     loss_s = (x_s * pool_settle).sum()
     v_before_settle = pool_settle._version
-    cudnn.ops.accept_batch_invariant_recurrent_kda_tokens(
+    cudnn.ops.kimi_delta_attention_accept_tokens(
         pool_settle,
         torch.zeros(1, dtype=torch.int32, device="cuda"),
     )
@@ -985,23 +999,23 @@ def test_state_pool_version_tracking_and_inference_mode():
     #    and inside torch.inference_mode() all stateful paths succeed cleanly without version-counter errors.
     grad_pool = torch.zeros(1, h, D, D, dtype=torch.float32, device="cuda", requires_grad=True)
     with pytest.raises(ValueError, match="requires grad"):
-        cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args16, initial_state=grad_pool, **p)
+        cudnn.ops.kimi_delta_attention_extend_forward(*args16, batch_invariant=True, initial_state=grad_pool, **p)
 
     with torch.inference_mode():
         inf_pool = torch.zeros(1, h, D, D, dtype=torch.float32, device="cuda")
         inf_out = torch.empty(1, 16, h, D, dtype=torch.bfloat16, device="cuda")
     assert inf_pool.is_inference()
     with pytest.raises(ValueError, match="inference tensor"):
-        cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args16, initial_state=inf_pool, **p)
+        cudnn.ops.kimi_delta_attention_extend_forward(*args16, batch_invariant=True, initial_state=inf_pool, **p)
     with pytest.raises(ValueError, match="inference tensor"):
-        cudnn.ops.batch_invariant_recurrent_kda_forward(*args1, initial_state=inf_pool, **p)
+        cudnn.ops.kimi_delta_attention_forward(*args1, batch_invariant=True, initial_state=inf_pool, **p)
 
     with torch.inference_mode():
-        cudnn.ops.batch_invariant_recurrent_kda_forward(*args16, initial_state=inf_pool, cu_seqlens=cu16, output=inf_out, **p)
-        cudnn.ops.batch_invariant_recurrent_kda_forward(*args1, initial_state=inf_pool, **p)
-        cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args16, initial_state=inf_pool, **p)
-        cudnn.ops.batch_invariant_recurrent_kda_verify_forward(*args16, initial_state=inf_pool, output=inf_out, **p)
-        cudnn.ops.accept_batch_invariant_recurrent_kda_tokens(
+        cudnn.ops.kimi_delta_attention_forward(*args16, batch_invariant=True, initial_state=inf_pool, cu_seqlens=cu16, output=inf_out, **p)
+        cudnn.ops.kimi_delta_attention_forward(*args1, batch_invariant=True, initial_state=inf_pool, **p)
+        cudnn.ops.kimi_delta_attention_extend_forward(*args16, batch_invariant=True, initial_state=inf_pool, **p)
+        cudnn.ops.kimi_delta_attention_verify_forward(*args16, batch_invariant=True, initial_state=inf_pool, output=inf_out, **p)
+        cudnn.ops.kimi_delta_attention_accept_tokens(
             inf_pool,
             torch.tensor([4], dtype=torch.int32, device="cuda"),
         )
@@ -1023,8 +1037,9 @@ def test_flashinfer_recurrent_kda_parity():
     pool_fe = new_pool([s], [0])
     pool_fi = new_pool([s], [0])
 
-    out_fe, _ = cudnn.ops.batch_invariant_recurrent_kda_forward(
+    out_fe, _ = cudnn.ops.kimi_delta_attention_forward(
         *(s[k][None, :37] for k in KEYS),
+        batch_invariant=True,
         initial_state=pool_fe,
         output_final_state=True,
         cu_seqlens=cu,
@@ -1044,8 +1059,9 @@ def test_flashinfer_recurrent_kda_parity():
     assert_bitwise({"output": out_fe, "pool": pool_fe}, {"output": out_fi, "pool": pool_fi}, "FlashInfer prefill parity")
 
     for pos in range(37, 53):
-        d_fe, _ = cudnn.ops.batch_invariant_recurrent_kda_forward(
+        d_fe, _ = cudnn.ops.kimi_delta_attention_forward(
             *(s[k][None, pos : pos + 1] for k in KEYS),
+            batch_invariant=True,
             initial_state=pool_fe,
             **p,
         )
@@ -1063,7 +1079,7 @@ def test_flashinfer_recurrent_kda_parity():
 
 
 @pytest.mark.L0
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 def test_prefill_and_span_warm_stress_stage_refill():
     """Warm stress (3,000 + 3,000 launches) on refilled SMEM stages of prefill (8-stage raw, 2-stage decay/pairwise) and span."""
     _skip_if_unsupported_device()
@@ -1100,12 +1116,13 @@ def test_prefill_and_span_warm_stress_stage_refill():
         # Copy s0_b inside launch because warm_stress._prepare fills every listed output
         # (including in-place `pool_b`) with SENTINEL_BYTE after `reset()`.
         pool_b.copy_(s0_b)
-        cudnn.ops.batch_invariant_recurrent_kda_forward(
+        cudnn.ops.kimi_delta_attention_forward(
             q_b,
             k_b,
             v_b,
             g_b,
             beta_b,
+            batch_invariant=True,
             initial_state=pool_b,
             output=out_b,
             **p,

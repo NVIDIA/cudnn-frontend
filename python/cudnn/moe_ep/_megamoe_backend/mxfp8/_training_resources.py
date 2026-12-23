@@ -17,7 +17,7 @@ from typing import Any, Mapping, Optional
 import torch
 import torch.distributed as dist
 
-from ..._backend import training_preflight
+from ..._contracts import training_preflight
 from ..._config import ResolvedMoeEpConfig
 from ..._math import round_up
 from ..._types import MoeEpNativeWeightLayout
@@ -47,7 +47,6 @@ from ._overflow import apply_overflow_policy
 from ._training_stage import Mxfp8TrainingStager
 from ._wgrad_compile import PreparedMxfp8Wgrad
 
-_DATA_DTYPE = torch.float8_e4m3fn
 _SCALE_DTYPE = torch.float8_e8m0fnu
 
 _ROUTING_SYMMETRIC = frozenset({"topk_weights"})
@@ -818,7 +817,7 @@ class _Mxfp8TrainingState:
             return (
                 _typed_view(
                     workspace.symmetric["activation_data"],
-                    _DATA_DTYPE,
+                    public.data_path.operand_format._mxfp8_dtype,
                     (capacity, hidden),
                 ),
                 _typed_view(
@@ -882,7 +881,7 @@ class _Mxfp8TrainingState:
             "fc1_a": (
                 (pool_rows, model.hidden_size),
                 (model.hidden_size, 1),
-                _DATA_DTYPE,
+                public.data_path.operand_format._mxfp8_dtype,
                 128,
             ),
             "fc1_sfa": (
@@ -918,7 +917,7 @@ class _Mxfp8TrainingState:
             "fc1_b": (
                 backward_shapes["fc1_col_output"],
                 (2 * model.intermediate_size, 1),
-                _DATA_DTYPE,
+                public.data_path.operand_format._mxfp8_dtype,
                 128,
             ),
             "fc1_sfb": (
@@ -930,7 +929,7 @@ class _Mxfp8TrainingState:
             "fc2_a": (
                 backward_shapes["fc1_recompute"],
                 (backward_shapes["fc1_recompute"][1], 1),
-                _DATA_DTYPE,
+                public.data_path.operand_format._mxfp8_dtype,
                 128,
             ),
             "fc2_sfa": (
@@ -942,7 +941,7 @@ class _Mxfp8TrainingState:
             "fc2_b": (
                 backward_shapes["grad_y2"],
                 (1, pool_rows),
-                _DATA_DTYPE,
+                public.data_path.operand_format._mxfp8_dtype,
                 128,
             ),
             "fc2_sfb": (
