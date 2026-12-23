@@ -727,6 +727,82 @@ def assert_close_fp8_grad(actual, expected, atol, rtol, tag, budget=1e-5, keys=N
     return fits
 
 
+# Layer 1 of assert_lp_grad.  Code flips leave a kernel at the emulation's own distance from the exact result; an
+# independent error adds in quadrature, so a 1 % slack admits one of at most 0.14 x the emulation's error.
+LP_NORM_SLACK = 0.01
+LP_NORM_FLOOR = 1e-5
+
+
+def _sq_dist_and_norm(x, ref, chunk=1 << 24, out_code=None):
+    """(||x - ref||^2, ||ref||^2) accumulated in fp64 over flattened chunks (an fp32 sum over 10^7+ elements drifts).
+    ``out_code=(dtype, scale)`` weighs each element by 1 / (the code spacing of ``dtype`` at ``ref * scale``)."""
+    x, ref = x.detach().reshape(-1), ref.detach().reshape(-1)
+    dist = norm = 0.0
+    for i in range(0, x.numel(), chunk):
+        r = ref[i : i + chunk].double()
+        d = x[i : i + chunk].double() - r
+        if out_code is not None:
+            dtype, scale = out_code
+            fi = torch.finfo(dtype)
+            spacing = fi.eps * torch.exp2(torch.floor(torch.log2((r * scale).abs().clamp(min=fi.smallest_normal))))
+            d, r = d * scale / spacing, r * scale / spacing
+        dist += d.square().sum().item()
+        norm += r.square().sum().item()
+    return dist, norm
+
+
+def assert_element_cap(actual, expected, atol, rtol, cap, tag):
+    """Every element within the ordinary tolerance or ``cap``, both sides finite: the bound ``assert_close_fp8_grad``'s
+    element-count arm lacks (it admits a few elements with no bound on their size)."""
+    a, e = actual.detach().float(), expected.detach().float()
+    diff = (a - e).abs()
+    bounded = torch.isfinite(a) & torch.isfinite(e) & ((diff <= atol + rtol * e.abs()) | (diff <= cap))
+    assert bool(bounded.all()), f"{tag}: gradient error exceeds the ordinary tolerance and the cap ({cap}); max |diff|={diff.max().item()}"
+
+
+def lp_norm_errors(actual, emulation, exact, out_code=None):
+    """(rel-L2(actual, exact), rel-L2(emulation, exact)); both 0 when ``exact`` is all zeros and the other side is too, inf when not."""
+    errs = []
+    for x in (actual, emulation):
+        dist, norm = _sq_dist_and_norm(x, exact, out_code=out_code)
+        errs.append(math.sqrt(dist / norm) if norm > 0 else (0.0 if dist == 0 else float("inf")))
+    return tuple(errs)
+
+
+def assert_lp_grad(actual, emulation, exact, atol, rtol, tag, *, keys=None, element_cap=None, slack=LP_NORM_SLACK, floor=LP_NORM_FLOOR, out_code=None, **flip):
+    """The low-precision gradient check: three layers, each catching what the others cannot.
+
+    1. Norm, no worse than the emulation: ``rel-L2(actual, exact) <= (1 + slack) * rel-L2(emulation, exact) + floor``.
+       ``emulation`` rounds every intermediate the kernel rounds (P, dS, operands); ``exact`` is the same arithmetic with
+       those intermediates unrounded (``mxfp8_ref.compute_ref_backward(quantize_ds=False, quantize_p=False)``).  This
+       catches systematic errors no flip produces and a cosine cannot see: a wrong scale (a cosine is scale-invariant),
+       a block scale read from the wrong axis, a stale delta, a dropped tile.
+       ``out_code=(dtype, scale)``, for gradients stored in an FP8 dtype at ``scale``: each error is measured in codes
+       of that output instead.  Kernel and emulation then round some outputs one code apart, and in plain rel-L2 the
+       few such flips on the largest elements decide the ratio (up to 1.09 on clean backend runs).
+    2. Elementwise against the emulation with a flip budget: ``assert_close_fp8_grad``.  ``element_cap`` (optional) first
+       bounds EVERY element by the ordinary tolerance or ``element_cap``, for callers whose budget must not admit an
+       unbounded element (the MXFP8 suites, ``4 * atol``).
+    3. Flip attribution, only when layer 2's cap fails: pass ``assert_close_fp8_grad``'s ``operand`` / ``flip_unit`` /
+       ``intermediates`` / ``kind`` / ``fp8_dtype`` / ``out_dtype`` through ``flip``.
+
+    ``atol=None`` skips layers 2 and 3 (a caller with no elementwise tolerance yet).  Returns layer 3's attributions."""
+    if not bool(torch.isfinite(actual).all()):
+        raise AssertionError(f"{tag}: non-finite values")
+    err, emu = lp_norm_errors(actual, emulation, exact, out_code)
+    bound = (1.0 + slack) * emu + floor
+    print(f"%%%% '{tag}': {'code-weighted ' if out_code else ''}rel-L2 vs exact {err:.6g}, emulation {emu:.6g}, ratio {err / emu if emu else float('nan'):.6f} (bound {bound:.6g})")
+    assert err <= bound, (
+        f"{tag}: rel-L2 vs the unrounded reference {err:.6g} exceeds (1 + {slack}) x the emulation's {emu:.6g} + {floor} = {bound:.6g}: "
+        f"a systematic error, not a code flip"
+    )
+    if atol is None:
+        return None
+    if element_cap is not None:
+        assert_element_cap(actual, emulation, atol, rtol, element_cap, tag)
+    return assert_close_fp8_grad(actual, emulation, atol, rtol, tag, keys=keys, **flip)
+
+
 def p_code_step(torch_itype):
     """One code of the FP8 format P is stored in, relative to the value: 2 mantissa bits (E5M2) = 25 %, 3 (E4M3) = 12.5 %."""
     return 0.25 if torch_itype == torch.float8_e5m2 else 0.125
@@ -1262,7 +1338,7 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         o_descale_gpu = torch.tensor([get_fp8_descale_factor(o_amax, torch_otype)], dtype=torch.float, device="cuda")
         dO_descale_gpu = torch.tensor([get_fp8_descale_factor(dO_amax, torch_itype)], dtype=torch.float, device="cuda")
 
-        dQ_ref = dK_ref = dV_ref = dSink_token_ref = None
+        dQ_ref = dK_ref = dV_ref = dSink_token_ref = exact_refs = None
         if perf:
             dP_amax = 1.0
             dQ_amax = 1.0
@@ -1285,8 +1361,8 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
 
             padding_bwd = (seq_len_q_ref, seq_len_kv_ref) if is_ragged else None
 
-            def ref_bwd(return_intermediates=False):
-                # One closure, so a flip attribution re-runs the reference with exactly these arguments.
+            def ref_bwd(return_intermediates=False, **hooks):
+                # One closure, so a flip attribution (and the unrounded anchor) re-runs the reference with exactly these arguments.
                 return compute_ref_backward(
                     q_ref_bwd, k_ref_bwd, v_ref_bwd, o_ref_bwd, dO_ref_bwd, attn_scale=attn_scale,
                     q_descale=q_descale_gpu, k_descale=k_descale_gpu, v_descale=v_descale_gpu,
@@ -1306,8 +1382,10 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
                     # fix for the graph scalars and this mirror TOGETHER; the comparison must not move alone.
                     dP_scale_dtype=torch_otype,
                     dP_descale_dtype=torch_itype,
+                    **hooks,
                 )
             dQ_ref, dK_ref, dV_ref, dSink_token_ref, dP_amax, dQ_amax, dK_amax, dV_amax = ref_bwd()
+            exact_refs = ref_bwd(quantize_ds=False, quantize_p=False, quantize_grads=False)[:3]
 
         dP_descale_gpu = torch.tensor([get_fp8_descale_factor(dP_amax, torch_itype)], dtype=torch.float, device="cuda")
         dQ_scale_gpu = torch.tensor([get_fp8_scale_factor(dQ_amax, torch_otype)], dtype=torch.float, device="cuda")
@@ -1402,6 +1480,10 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
                 dQ_ref = convert_uniform_to_packed(torch.einsum("bshd->bhsd", dQ_ref), seq_len_q_ref, max_t_q, origins=origins.get("q"))
                 dK_ref = convert_uniform_to_packed(torch.einsum("bshd->bhsd", dK_ref), seq_len_kv_ref, max_t_kv, origins=origins.get("k"))
                 dV_ref = convert_uniform_to_packed(torch.einsum("bshd->bhsd", dV_ref), seq_len_kv_ref, max_t_kv, origins=origins.get("v"))
+                exact_refs = tuple(
+                    convert_uniform_to_packed(torch.einsum("bshd->bhsd", x), lengths, capacity, origins=origins.get(port))
+                    for x, lengths, capacity, port in zip(exact_refs, (seq_len_q_ref, seq_len_kv_ref, seq_len_kv_ref), (max_t_q, max_t_kv, max_t_kv), "qkv")
+                )
 
             dQ_out = dQ_gpu.detach().float() * get_fp8_descale_factor(dQ_amax, torch_otype)
             dK_out = dK_gpu.detach().float() * get_fp8_descale_factor(dK_amax, torch_otype)
@@ -1411,17 +1493,19 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
             dK_ref_float = dK_ref.detach().float() * get_fp8_descale_factor(dK_amax, torch_otype)
             dV_ref_float = dV_ref.detach().float() * get_fp8_descale_factor(dV_amax, torch_otype)
 
+            exact_refs = tuple(x.detach().float() for x in exact_refs)
             if is_ragged:
-                for port, actual, expected, lengths, capacity in (
-                    ("q", dQ_out, dQ_ref_float, seq_len_q_list, max_t_q),
-                    ("k", dK_out, dK_ref_float, seq_len_kv_list, max_t_kv),
-                    ("v", dV_out, dV_ref_float, seq_len_kv_list, max_t_kv),
+                for port, actual, expected, exact, lengths, capacity in (
+                    ("q", dQ_out, dQ_ref_float, exact_refs[0], seq_len_q_list, max_t_q),
+                    ("k", dK_out, dK_ref_float, exact_refs[1], seq_len_kv_list, max_t_kv),
+                    ("v", dV_out, dV_ref_float, exact_refs[2], seq_len_kv_list, max_t_kv),
                 ):
                     live = ragged_live_rows(lengths, capacity, origins.get(port), device=actual.device)
                     if origins:
                         assert torch.isnan(actual[~live]).all(), f"d{port.upper()} wrote physical padding"
                     actual[~live] = 0
                     expected[~live] = 0
+                    exact[~live] = 0
 
             # E5M2 is less precise than E4M3, so its P quantization needs one wider step.
             atol, rtol = (0.125 if torch_itype == torch.float8_e5m2 else 0.08), 0.2
@@ -1429,12 +1513,17 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
             # intermediates; ragged keeps the plain cap (packed rows do not name (b, s)), and so does h_k != h_v
             # (compute_ref_backward's intermediates need one GQA group size for dK and dV; the suites draw h_k == h_v).
             bwd_intermediates = None if (is_ragged or h_k != h_v) else (lambda selection: ref_bwd(return_intermediates=selection)[8])
-            assert_close_fp8_grad(dQ_out, dQ_ref_float, atol, rtol, tag="dQ", keys=s_kv, operand=k_gen, flip_unit=dP_descale_gpu.item(),
-                                  intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
-            assert_close_fp8_grad(dK_out, dK_ref_float, atol, rtol, tag="dK", keys=s_qo, operand=q_gen, flip_unit=dP_descale_gpu.item(),
-                                  intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
-            assert_close_fp8_grad(dV_out, dV_ref_float, atol, rtol, tag="dV", keys=s_qo, operand=dO_gen, flip_unit=s_descale_gpu.item(),
-                                  intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
+            # The backend's per-tensor dS chain is not bit-identical to the emulation: its dK error sits on either side
+            # of the emulation's, so the norm layer needs a wider slack than the MXFP8 suites.
+            norm_slack = 0.05
+            fp8_out = torch_otype in (torch.float8_e4m3fn, torch.float8_e5m2)
+            out_codes = [(torch_otype, get_fp8_scale_factor(amax, torch_otype)) if fp8_out else None for amax in (dQ_amax, dK_amax, dV_amax)]
+            assert_lp_grad(dQ_out, dQ_ref_float, exact_refs[0], atol, rtol, tag="dQ", out_code=out_codes[0], slack=norm_slack, keys=s_kv, operand=k_gen, flip_unit=dP_descale_gpu.item(),
+                           intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
+            assert_lp_grad(dK_out, dK_ref_float, exact_refs[1], atol, rtol, tag="dK", out_code=out_codes[1], slack=norm_slack, keys=s_qo, operand=q_gen, flip_unit=dP_descale_gpu.item(),
+                           intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
+            assert_lp_grad(dV_out, dV_ref_float, exact_refs[2], atol, rtol, tag="dV", out_code=out_codes[2], slack=norm_slack, keys=s_qo, operand=dO_gen, flip_unit=s_descale_gpu.item(),
+                           intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
 
             if with_sink_token:
                 torch.testing.assert_close(dSink_token_gpu, dSink_token_ref, atol=0.02, rtol=0.2)
