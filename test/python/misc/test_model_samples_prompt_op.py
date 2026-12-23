@@ -46,6 +46,7 @@ LA, FA = "linear_attention", "full_attention"
 ROUTE = "prompt-pass"
 BLOCK = "linear_attention.prompt"
 KEY = "fe.gated_delta_net+torch_ref.gdn_chains"
+ENTRIES = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # the row above it: the default of a pass
 CHAIN = "torch_ref.gdn_prompt"
 BYTE_LINES = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
 
@@ -118,7 +119,8 @@ def _the_operation_is(operation, form=(), unmet=False, gate=None, codes=None):
     from model_samples.qwen_dense import configs
 
     rows, registry = configs.PROMPT_PROVIDERS[BLOCK], providers.factories
-    declared = rows[0]
+    at = next(index for index, row in enumerate(rows) if row.key == KEY)  # the row of the operation, wherever it stands in its block
+    declared = rows[at]
 
     class OnAStandIn(fe.GatedDeltaNetPromptBlock):
         first_use_devices = ("cpu",)
@@ -136,12 +138,12 @@ def _the_operation_is(operation, form=(), unmet=False, gate=None, codes=None):
             out = super().__call__(x, z if gate is None else gate(z), hidden, slot_ids, params, slots, tokens)
             return out if codes is None else type(out)(codes(out.codes.clone()), out.scale)
 
-    rows[0] = dataclasses.replace(declared, classes=("any",), widths=(), form=tuple(form))
+    rows[at] = dataclasses.replace(declared, classes=("any",), widths=(), form=tuple(form))
     providers.factories = lambda: dict(registry(), **{KEY: OnAStandIn})
     try:
         yield OnAStandIn
     finally:
-        rows[0] = declared
+        rows[at] = declared
         providers.factories = registry
 
 
@@ -240,24 +242,31 @@ def _verdicts(checks):
 
 # ---------------------------------------------------------------------- the row
 def test_the_row_of_the_operation_and_where_it_serves():
-    """The first row of a pass's linear-attention block is the operation's: compute capability 10.0 -- the class the row
-    has run on --, the three provider stacks, a pass of two tokens per sequence or more at up to ``PASS_ROWS`` rows, the
-    published head counts, the default form -- no field -- and the band ``gdn_prompt_op``.  Everywhere else the chain
-    below it serves: another GPU class, the other 10.x classes included, the reference stack, another head count; and
-    an override of the block puts a pass back on the chain where the row would serve.  The key is in the closed list
-    with its factory and its entry text; it is no row of a step."""
+    """The second row of a pass's linear-attention block is the operation's between the chain's functions: compute
+    capability 10.0 -- the class the row has run on --, the three provider stacks, a pass of two tokens per sequence or
+    more at up to ``PASS_ROWS`` rows, the published head counts, the default form -- no field -- and the band
+    ``gdn_prompt_op``.  A plan takes the first row that serves: where the row above serves -- the one that also runs
+    the conv and the gated norm on entries -- a pass is on that row, and on this one by an override of the block.
+    Everywhere else the chain below it serves: another GPU class, the other 10.x classes included, the reference
+    stack, another head count; and an override of the block puts a pass back on the chain where the row would serve.
+    The key is in the closed list with its factory and its entry text; it is no row of a step."""
     from model_samples import blocks, providers, tie_out
     from model_samples.blocks import DeviceFacts
     from model_samples.providers import fe, torch_ref
     from model_samples.qwen_dense import QwenDense, configs
 
     rows = configs.PROMPT_PROVIDERS[BLOCK]
-    row, chain = rows[0], rows[-1]  # between them: the row that also runs the conv and the gated norm on entries, reached by an override alone
+    above, row, chain = (
+        rows[0],
+        rows[1],
+        rows[-1],
+    )  # above it: the row that also runs the conv and the gated norm on entries, the default of a pass where it serves
+    assert above.key == ENTRIES
     assert (row.key, chain.key) == (KEY, CHAIN) and chain.band == "same" and chain.stacks == configs.EVERY and len(rows) == 3
     assert row.classes == ("cc10.0",) and row.stacks == configs.PROVIDER_STACKS and "reference" not in row.stacks
     # the row's ceiling is the configuration's, never a number of the row
     assert (row.sequences, row.tokens, row.rows) == ((1, None), (2, None), (2, configs.PASS_ROWS))
-    assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more"
+    assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more, where the row above does not serve"
     assert row.form == () and row.sites == () and row.batch_invariant == (), "the default form: no field, and no class on which it is batch-invariant"
     assert row.widths == (("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128))
     assert row.band == "gdn_prompt_op" and row.band in tie_out.BANDS and row.fallback == "" and row.measured == () and row.ci is True
@@ -280,7 +289,8 @@ def test_the_row_of_the_operation_and_where_it_serves():
     for stack in configs.PROVIDER_STACKS:
         full = published.chunk  # the tokens per sequence of the longest pass, by the configuration
         for sequences, tokens in ((1, full(1)), (16, full(16)), (4, full(4)), (1, 2), (3, 7)):
-            assert selected((10, 0), sequences, tokens, stack) == KEY, (stack, sequences, tokens)
+            assert selected((10, 0), sequences, tokens, stack, key=KEY) == KEY, (stack, sequences, tokens)
+            assert selected((10, 0), sequences, tokens, stack) == ENTRIES, "the default of a pass is the row above, where that row serves"
         for cc in ((8, 0), (9, 0), (10, 3), (10, 7), (12, 0), (12, 1)):
             assert selected(cc, 4, 256, stack) == CHAIN, "another GPU class, one the row has not run on: the chain"
         assert selected((10, 0), 4, 256, stack, model=tiny) == CHAIN, "another head count: the chain"
@@ -293,9 +303,9 @@ def test_the_row_of_the_operation_and_where_it_serves():
         selected((10, 0), 4, 256, "native", key=KEY, model=tiny)
     # the README's table of a pass names the row where it serves a full pass, and the chain where it does not
     calls = published.calls_text()
-    of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=64)
-    served = configs.readme_table(calls, "native", (10, 0), **of_pass)
-    assert f"| linear-attention layer over the tokens of a pass | 48 | `{KEY}` | {providers.ENTRY_NAMES[KEY]} |" in served
+    of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=64, tokens_of=published.tokens_of)
+    served = configs.readme_table(calls, "native", (10, 0), **of_pass)  # ... which is the row above this one: the table is the default's
+    assert f"| linear-attention layer over the tokens of a pass | 48 | `{ENTRIES}` | {providers.ENTRY_NAMES[ENTRIES]} |" in served
     for stack, cc in (("native", (12, 0)), ("native", (10, 7)), ("reference", (10, 0))):
         assert f"| linear-attention layer over the tokens of a pass | 48 | `{CHAIN}` | " in configs.readme_table(calls, stack, cc, **of_pass)
 
@@ -401,7 +411,7 @@ def test_what_the_adapter_declines_and_how_the_operations_declines_are_named(mon
     from model_samples.providers import fe
     from model_samples.qwen_dense import configs
 
-    row = configs.PROMPT_PROVIDERS[BLOCK][0]
+    row = next(row for row in configs.PROMPT_PROVIDERS[BLOCK] if row.key == KEY)
     model = _tiny_model().pass_model()
     facts = DeviceFacts((10, 0), "a stated device", 148, 2**34, 2**34)
 
@@ -1089,6 +1099,112 @@ def test_the_checks_of_a_run_judge_the_row_in_the_passes_they_feed_again():
     assert checks.ok and not any("the prompt's passes: " in line and line.startswith("  blocks  ") for line in checks.lines), checks.text()
 
 
+def _no_call_of_a_pass_reaches_the_hook(session):
+    """The session's call of a block of a pass makes the call as it does and hands none to the hook of a checked pass: a feed
+    whose kernel rows are called, and judged nowhere."""
+    call = session._pass_call
+
+    def unhooked(name, layer, *operands):
+        hook, session.pass_tap = session.pass_tap, None
+        try:
+            return call(name, layer, *operands)
+        finally:
+            session.pass_tap = hook
+
+    session._pass_call = unhooked
+
+
+def test_a_kernel_row_of_a_pass_of_which_no_call_was_judged_fails_the_check_that_fed_the_pass():
+    """A check that feeds the passes of a session under its hook owes a judged call to every block a pass calls on a kernel
+    row of its plan; what the plans serve and what the hook judged are read apart.  A feed whose calls never reach
+    the hook has no row judged and prints no line of one: each of the three checks -- of a run, of a pass, of a pass
+    at two sizes -- fails on a line that names the block, and on no other.  At two sizes it is the line of the side
+    whose calls did not reach the hook; the other side's holds.  A model whose passes call no attention layer owes
+    nothing for the row its plan keeps for one."""
+    from model_samples import tie_out
+
+    owed = f"no call of {BLOCK} was judged against its twin, and the plan of a pass serves it on a kernel row    FAIL"
+
+    def failing(checks):
+        return [line for line in checks.lines if line.endswith("    FAIL")]
+
+    with _the_operation_is(_recurrence()):
+        _, session = _pair(2, 76)
+        ids = session.prefill(_prompts(2, 70))
+        for _ in range(4):
+            ids = session.step(ids)
+        _no_call_of_a_pass_reaches_the_hook(session)
+        run = tie_out.run_checks(session, prompt_tokens=70)
+        assert not run.ok and run.judged == 0 and failing(run) == [f"  blocks            the prompt's passes: {owed}"], run.text()
+
+        _, passes = _pair(2, 80)
+        _no_call_of_a_pass_reaches_the_hook(passes)
+        held = tie_out.pass_checks(passes, _prompts(2, 70))
+        assert not held.ok and failing(held) == [f"  blocks of a pass  {owed}"], held.text()
+        assert list(_verdicts(held)) == ["parts", "position", *BYTE_LINES, "blocks of a pass"], held.text()
+
+        _, larger, smaller = _two_sizes(1, 210, 256, 64)
+        _no_call_of_a_pass_reaches_the_hook(larger)
+        sized = tie_out.pass_size_checks(larger, smaller, _prompts(1, 200))
+        assert not sized.ok and failing(sized) == [f"  blocks of a pass  the passes of up to 256 tokens per sequence: {owed}"], sized.text()
+        of_sides = [line for line in sized.lines if line.startswith("  blocks of a pass  ")]
+        of_smaller = "  blocks of a pass  1 of 1 kernel row of the passes of up to 64 tokens per sequence"
+        assert len(of_sides) == 2 and of_sides[1].startswith(of_smaller), sized.text()
+
+        # attention layers alone: the plan of a pass keeps the row for a block that no pass of this model calls, and owes nothing for it
+        from model_samples import Session, TextIO, loop
+
+        common = dict(sequences=2, stack="reference", device="cpu", capacity=80)
+        alone = Session(_tiny_model((FA, FA)), TextIO.synthetic(272), prefill=ROUTE, overrides={BLOCK: KEY}, **common)
+        alone.load()
+        assert loop.off_reference(alone.pass_plan(70)) == [BLOCK] and BLOCK not in {block for block, _ in alone.pass_model.wiring()}
+        checks = tie_out.pass_checks(alone, _prompts(2, 70))
+        assert checks.ok and list(_verdicts(checks)) == ["parts", "position", *BYTE_LINES], checks.text()
+
+
+def test_a_kernel_row_of_the_smaller_passes_of_which_no_call_was_judged_fails_the_line_of_its_side():
+    """The comparison of a prompt's passes at two sizes owes a judged call to the kernel rows of both sides, each by the
+    plans of its own passes.  Where the calls of the smaller passes never reach the hook, the comparison fails on the
+    line of that side, by the block's name and the size of its passes, and on no other; the line of the larger passes
+    holds."""
+    from model_samples import tie_out
+
+    owed = f"no call of {BLOCK} was judged against its twin, and the plan of a pass serves it on a kernel row    FAIL"
+    with _the_operation_is(_recurrence()):
+        _, larger, smaller = _two_sizes(1, 210, 256, 64)
+        _no_call_of_a_pass_reaches_the_hook(smaller)
+        sized = tie_out.pass_size_checks(larger, smaller, _prompts(1, 200))
+    failing = [line for line in sized.lines if line.endswith("    FAIL")]
+    assert not sized.ok and failing == [f"  blocks of a pass  the passes of up to 64 tokens per sequence: {owed}"], sized.text()
+    of_sides = [line for line in sized.lines if line.startswith("  blocks of a pass  ")]
+    of_larger = "  blocks of a pass  1 of 1 kernel row of the passes of up to 256 tokens per sequence"
+    assert len(of_sides) == 2 and of_sides[1].startswith(of_larger) and of_sides[1].endswith("    PASS"), sized.text()
+
+
+def test_a_judged_call_of_one_kernel_row_does_not_pay_for_another():
+    """What a checked feed owes is counted block by block.  On a plan of a pass with two kernel rows a judged call of one
+    block does not pay for the other: the text names the block without one, alone.  With no call judged it names both,
+    and with a call of each it is empty.  A row the plan keeps for a block that no pass calls is owed nothing in any
+    of them."""
+    from model_samples import tie_out
+
+    rows = {"embedding": "same", "first": "bf16_rounding", "second": "gdn_prompt_op", "kept and never called": "attention_block_extend"}
+    session = SimpleNamespace(
+        pass_model=SimpleNamespace(wiring=lambda: (("embedding", -1), ("first", 0), ("second", 0), ("first", 1))),
+        pass_plans={64: SimpleNamespace(rows={name: SimpleNamespace(band=band) for name, band in rows.items()})},
+    )
+
+    def unjudged(*judged):
+        held = SimpleNamespace(stats={name: tie_out.BlockStats(rows[name], calls=1) for name in judged})
+        return tie_out._unjudged(session, [(0, 64), (64, 64)], held)
+
+    served = "was judged against its twin, and the plan of a pass serves"
+    assert unjudged("first", "second") == ""
+    assert unjudged("first") == f"no call of second {served} it on a kernel row"
+    assert unjudged("second") == f"no call of first {served} it on a kernel row"
+    assert unjudged() == f"no call of first, second {served} them on a kernel row"
+
+
 # ---------------------------------------------------------------------- the kernel check of a pass
 ENGINE = "cudnn_kernel_cutlass_frost_gdn_prefill_bf16_h16x48_d128"
 AROUND = "cudnn_kernel_cutlass_frost_state_snapshot"
@@ -1612,7 +1728,8 @@ def test_the_decode_steps_chain_is_its_four_functions_in_order(acc):
     from model_samples.qwen_dense import configs
 
     model = _tiny_model().pass_model()
-    block = GatedDeltaNetPromptBlock(configs.PROMPT_PROVIDERS[BLOCK][0], model, DeviceFacts((10, 0)), {"device": "cpu"})
+    row = next(row for row in configs.PROMPT_PROVIDERS[BLOCK] if row.key == KEY)
+    block = GatedDeltaNetPromptBlock(row, model, DeviceFacts((10, 0)), {"device": "cpu"})
     generator = torch.Generator().manual_seed(11)
     sequences, steps = 3, 4
     x, z, hidden, slot_ids, params, slots, _ = block._scratch(sequences, 1)

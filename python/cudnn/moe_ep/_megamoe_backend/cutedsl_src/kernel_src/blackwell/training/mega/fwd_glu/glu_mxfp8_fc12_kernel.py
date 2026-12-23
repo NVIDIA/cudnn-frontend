@@ -29,7 +29,7 @@ from ......quant_def import CombineFormat, QuantKind
 from ......communication.nvlink_domain.token_comm import TokenCommArgs
 from .....schedulers.fc12_mapping import BlockPhase
 from .....schedulers.base import WorkIdAcquisitionMode
-from .....schedulers.fc12_scheduler import BlackwellFusedFc12Scheduler
+from .....schedulers.fc12_scheduler import BlackwellFusedFc12Scheduler, PhaseInterleavedFc12Scheduler
 from .glu_mxfp8_fc12_epilogue import GluMxfp8Epilogue
 from .glu_mxfp8_fc12_extension import GluMxFp8Fc12SchedExtension
 from ......helpers.discrete_weight import (
@@ -122,7 +122,9 @@ class Sm100Mxfp8GluFc12Kernel:
         # Discrete TensorMaps, bulk stores, and top-k reduction use the shared
         # training ABI.  Keep the SM100 MMA/overlapping-accumulator geometry;
         # those memory and communication choices do not change its TMEM plan.
-        if mma_tiler_mnk != (256, 256, 128) or cluster_shape_mnk != (2, 1, 1):
+        if not getattr(self, "batch_invariant", False) and (
+            mma_tiler_mnk != (256, 256, 128) or cluster_shape_mnk != (2, 1, 1)
+        ):
             raise NotImplementedError(
                 "Blackwell training currently requires mma_tiler_mnk=(256, 256, 128) "
                 "and cluster_shape_mnk=(2, 1, 1)."
@@ -174,14 +176,8 @@ class Sm100Mxfp8GluFc12Kernel:
                 "'swiglu' is currently supported (geglu support is planned)."
             )
 
-        # Only (M=256, N=256) with 2-CTA instructions is validated now.
-        m, n, _k = mma_tiler_mnk
-        if (m, n) != (256, 256) or not use_2cta_instrs:
-            raise ValueError(
-                "Sm100Mxfp8GluFc12Kernel only supports mma_tiler (M, N) = "
-                "(256, 256) with use_2cta_instrs=True; "
-                f"got mma_tiler_mnk={mma_tiler_mnk}, use_2cta_instrs={use_2cta_instrs}."
-            )
+        if not use_2cta_instrs:
+            raise ValueError("Sm100Mxfp8GluFc12Kernel requires use_2cta_instrs=True.")
 
         # Store ab_dtype so workspace-size helpers can use it without tensors.
         self.ab_dtype = ab_dtype
@@ -398,7 +394,12 @@ class Sm100Mxfp8GluFc12Kernel:
                 "launch_cluster_count": launch_cluster_count,
             }
         )
-        self.scheduler = BlackwellFusedFc12Scheduler(problem_desc, impl_desc)
+        scheduler = (
+            PhaseInterleavedFc12Scheduler
+            if getattr(self, "schedule_mode", "grouped") == "phase_interleave"
+            else BlackwellFusedFc12Scheduler
+        )
+        self.scheduler = scheduler(problem_desc, impl_desc)
 
         sched_smem_ws = SmemWorkspace()
         self.scheduler.register_smem_regions(sched_smem_ws)
@@ -495,6 +496,8 @@ class Sm100Mxfp8GluFc12Kernel:
             token_back_by_dispatch=self.token_back_by_dispatch,
             epi_flag_batch=self.epi_flag_batch,
             glu_clamp=self.gate_up_clamp,
+            activation_variant=getattr(self, "activation_variant", None),
+            batch_invariant=getattr(self, "batch_invariant", False),
             apply_topk_in_fc1=self.apply_topk_in_fc1,
             generate_c=self.generate_c,
             use_stg_fc1=self.use_stg_fc1,
@@ -510,7 +513,8 @@ class Sm100Mxfp8GluFc12Kernel:
         if self.num_sched_stages is None:
             self.num_sched_stages = 2
 
-        self.num_d_stage = self.epilogue.subtile_cnt
+        # Each epilogue warp stores one token slice, irrespective of the N tile.
+        self.num_d_stage = len(self.epilogue_warp_id)
         # Direct FC1 stores bypass this staging buffer. Reclaim its SMEM for
         # the A/B pipeline. Raw gate/up has its own selectable store path.
         d_bytes_total = (
@@ -1848,7 +1852,7 @@ class Sm100Mxfp8GluFc12Kernel:
                         acc_fake.stride[0],
                         acc_fake.stride[1],
                         acc_fake.stride[2],
-                        (256 - self.num_sf_tmem_cols) * acc_fake.stride[0][1],
+                        (self.mma_tiler[1] - self.num_sf_tmem_cols) * acc_fake.stride[0][1],
                     ),
                 ),
             )

@@ -13,12 +13,16 @@ _COMBINE_WIRE_FORMATS = {
 }
 
 
+def operand_quant_kind(value: MoeFormat) -> str:
+    return {MoeFormat.MXFP8: "mxfp8_e4m3", MoeFormat.MXFP8_E5M2: "mxfp8_e5m2"}[value]
+
+
 def operand_dtype(value: MoeFormat):
     """Resolve the kernel payload type only after the DSL compatibility check."""
 
-    import cutlass
+    from ..cutedsl_src.quant_def import QuantKind
 
-    return {MoeFormat.MXFP8: cutlass.Float8E4M3FN, MoeFormat.MXFP8_E5M2: cutlass.Float8E5M2}[value]
+    return QuantKind(operand_quant_kind(value)).activation_dtype
 
 
 def combine_wire_format(value: MoeFormat | str) -> str:
@@ -27,4 +31,4 @@ def combine_wire_format(value: MoeFormat | str) -> str:
     return _COMBINE_WIRE_FORMATS[parse_format(value)]
 
 
-__all__ = ["combine_wire_format", "operand_dtype"]
+__all__ = ["combine_wire_format", "operand_dtype", "operand_quant_kind"]

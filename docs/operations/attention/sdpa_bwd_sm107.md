@@ -161,11 +161,7 @@ row still chunks); the artifact's host loops over the chunks with `head_base` /
 `batch_base`, so one compiled artifact serves every launch of a plan.  The budget is
 a chunking constant: `get_workspace_size()` reports the chunk's whole carve and the
 caller allocates it -- a caller that cannot hold it bounds the plan with
-`deselect_workspace_greater_than(...)`, a typed decline before any launch.  Measured on
-Rubin (cc 10.7, 212 SMs, SM clock 2376 MHz) at that shape, whole row: 8 GiB over 4 GiB
-is +3.7 % causal / +0.8 % dense on the bf16 row (4 -> 2 launches), +0.9 % dense on the
-fp8 row (2 -> 1), and +9.3 % causal / +1.4 % dense on the MXFP8 row (8 -> 4; the control
-twin's value -- the arm read +11.6 % against a slot whose control pair spread 2 %); every
+`deselect_workspace_greater_than(...)`, a typed decline before any launch. Every
 extra chunk launch ends in a scheduler tail the next launch cannot fill.
 
 On the SM100 / SM103 dense BF16 d = 256 row, a chunk may also divide one GQA
