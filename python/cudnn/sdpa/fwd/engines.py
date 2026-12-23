@@ -3206,6 +3206,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     if _mixed_fp8_kv(capabilities, facts):
         if capabilities.sm_lo == 120 and (not facts.has_paged_kv or facts.thd):
             return "SM120 mixed FP8 KV requires paged storage with dense Q"
+        # The SM100 row also serves Thor (sm_extra); its kernels widen FP8 K/V on cc 10.0 / 10.3 only.
+        if capabilities.sm_lo == 100 and facts.device_cc not in ((10, 0), (10, 3)):
+            return "SM100 mixed FP8 KV requires cc 10.0 or 10.3"
         if (
             capabilities.sm_lo in (100, 107)
             and (facts.d_qk, facts.d_v) == (512, 512)
