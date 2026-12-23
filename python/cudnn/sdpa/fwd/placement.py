@@ -238,6 +238,15 @@ on the multi-Q body -> the backend. Per-batch lengths, masks, bias, chunks (S_q 
 1.02-1.38, unmasked at parity) were not led. Cells the default left on eng9 (eng9 against itself) spread 0.92-1.09 in
 the same run.
 
+SM90 f16/bf16 nonpaged THD with shape overrides (``shape_overrides``) behind the backend's engine 9, on the multi-Q owner's
+pinned 128-row tile (``SM90_THD_OVERRIDE_LEAD_MIN_DECL_B``): engine 9 pays ~0.18 us per DECLARED batch entry whatever the
+live batch (a per-CTA prologue that fences every declared entry's TMA descriptor); the owner does not. H100 NVL, cuDNN
+9.30.0.27, BF16 causal GQA 32/8 D128, graph replay, 73 cells of live b 1-256 x S 64-4096 x declared batch (tight, the
+power-of-two bound, 256, 4096): the owner ran 0.02-0.83 of engine 9 at declared batch >= 256 except a tight 256 declaration
+of 64- / 256-token sequences (1.09-1.14), and 0.94-1.18 at tighter declarations. Leading from 256: worst regret 1.136,
+geomean 1.0095 (engine 9 everywhere: 53.8, 1.77) -> LEAD. Behind engine 8 (cuDNN 9.24), paged K/V and other dtypes or
+head pairs were not measured -> the rules below.
+
 SM100 per-tensor FP8 row (B200, E4M3 Q/K/V/O, Amax_O; FROST does not produce Amax_S, so graphs
 requesting it keep the backend): prefill d256 0.47-0.58 and d512 0.34-0.49 -> LEAD; d192 0.92-0.99 and
 d128 0.98-1.03 squares -> TRAIL. ``s_q == 1``: d128 loses 1.3-2.7x; for d192-d512 the backend has no
@@ -1020,6 +1029,10 @@ SM90_PAGED_THD_D256_MAX_BACKEND_TILE_USE = 0.9
 SM100_PAGED_D192X128_FAST_BACKEND_ENGINES = frozenset({10})
 SM100_PAGED_D192X128_FAST_BACKEND_SINCE = 92900
 SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q = 256
+# Bounded THD (shape overrides) behind the backend's engine 9: that engine pays ~0.18 us per DECLARED batch entry whatever the
+# live batch (a per-CTA prologue), FROST's multi-Q owner does not. From this declared batch FROST leads.
+SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
+SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES = (9,)
 SM90_BIAS_MIN_S_Q = 32  # biased dense d128 / d256: the smallest query length study sm90_bias_fwd_20261123 timed
 D512_SWA_MIN_S_Q = 128  # d512 sliding-window prefill: measured from this query length ...
 D512_SWA_MIN_KV = 1024  # ... and this cache length (B200 / H100 / Rubin 0.18-0.97, module docstring)
@@ -2296,6 +2309,14 @@ def _sm90_backend_tile_use(facts) -> float:
 
 def _place_sm90_f16(caps: Capabilities, facts) -> str:
     if _sm90_bias_lead(facts):
+        return LEAD
+    if (
+        facts.thd
+        and facts.shape_overrides
+        and not facts.has_paged_kv
+        and facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B
+        and facts.backend_lead_engine in SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES
+    ):
         return LEAD
     from .backend_guard import sm90_ragged_score_guarded
 
