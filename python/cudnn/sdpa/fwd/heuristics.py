@@ -2795,7 +2795,7 @@ def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
     if not (facts.causal and 64 % g != 0 and g <= 16):
         return False
     # A whole non-dividing group (64 // G tokens per tile) pays for a part-empty last tile; past 63 query rows that costs more
-    # than packing saves unless the packed launch fits one wave (sm90_paged_thd_whole_pack_20261223).
+    # than packing saves unless the packed launch fits one wave.
     launch = _split_launch(caps, facts, 64, 64, 1, g)
     return facts.s_q < 64 or launch.q_tiles * launch.heads_q * facts.b < (facts.device_sm_count or 0)
 
