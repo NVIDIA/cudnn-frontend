@@ -138,6 +138,7 @@ from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_PADDED, MASK_SWA, compute_kv_loop_bounds, swa_first_page, _div_up
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16
+from cudnn.frost.tile_dsl.rowwise import _target_has_redux_f32
 from cudnn.frost.tile_dsl import fp_rn
 from cudnn.frost.tile_dsl.tma import st_shared_v4
 from cudnn.sdpa.fwd.kernels.sm100 import bi_arith
@@ -1565,6 +1566,10 @@ def _bi_zero_v_tail(v_slot_base, row_lo):
 
 @cute.jit
 def _warp_reduce_max(x):
+    # One redux.sync per column at sixteen columns, where the sixteen butterflies below were the longest step of every KV
+    # tile's serial chain; at eight columns the butterfly is as fast.
+    if cutlass.const_expr(COLS == 16 and _target_has_redux_f32()):
+        return cute.arch.warp_redux_sync(x, "fmax")
     # ftz=True (the FMNMX intrinsic, as tile_dsl's row_max_reduction and the sparse sibling spell it): the bare
     # cute.math.max lowers to compare + select -- FSETP.NAN + FSETP.GTU + two FSEL per max, every predicate register busy
     # -- which tipped the 18-warp (N_Q = 64) tile's KV loop over ptxas's 96-register cap; the inline-asm max.f32 form
