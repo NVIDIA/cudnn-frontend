@@ -358,7 +358,7 @@ def test_two_subgroup_packed_up_to_d256_matches_fp64(dtype, declared):
         check_case(case, workspace)
 
 
-@_ON_LATER_PARTS
+@pytest.mark.skipif(_SM not in (80, 86, 89, 90, 100, 103, 107), reason="requires cc 8.0, 8.6, 8.9, 9.0, 10.0, 10.3 or 10.7")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("d", [64, 256])
 def test_two_subgroup_deterministic_replay_batch_and_capture(dtype, d):

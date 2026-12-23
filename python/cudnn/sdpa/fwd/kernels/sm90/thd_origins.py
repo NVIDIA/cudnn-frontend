@@ -71,7 +71,6 @@ def emit_origin_maps(
     slot_base: cutlass.Int32,
     first_batch,
     batch_step,
-    lane,
     origins,
     row: cutlass.Constexpr[int],
 ) -> None:
@@ -81,8 +80,8 @@ def emit_origin_maps(
     well as to the sequence length (``meta[cu0 + b + 1] - meta[cu0 + b]``). The extent stays >= 1:
     a zero-extent map is invalid, and the scheduler hands out no tile of an empty sequence.
 
-    Called by every lane of a warp: the warp's lanes copy a map's 16 qwords together, and lane 0
-    patches it after the warp barrier (``3B + 1`` maps would otherwise serialize on one thread)."""
+    Each thread copies and patches whole maps for its own sequences (``first_batch``,
+    ``first_batch + batch_step``, ...), so all ``3B + 1`` maps are written in parallel."""
     desc_base = maps.iterator.raw_ptr()
     src_words = Pointer(base_desc.get_ptr(), dtype=cutlass.Int64)
     base = base_tensor.iterator.raw_ptr()
@@ -90,16 +89,14 @@ def emit_origin_maps(
         cu_b = cutlass.Int32(meta[cu0 + b])
         s_b = cutlass.Int64(cutlass.Int32(meta[cu0 + b + cutlass.Int32(1)]) - cu_b)
         dptr = desc_base + (b + slot_base) * cutlass.Int32(TENSOR_MAP_QWORDS)
-        if lane < cutlass.Int32(TENSOR_MAP_QWORDS):
-            (dptr + lane).store((src_words + lane).load())
-        nvvm.bar_warp_sync(cute.arch.FULL_MASK)
-        if lane == cutlass.Int32(0):
-            # Compact prefixes are bounded by the binder's capacity; origins are clamped by the writer.
-            origin = cute.math.min(thd_port_origin(origins, row, b, cu_b), cute.math.max(cap - cutlass.Int64(1), cutlass.Int64(0)))
-            extent = cutlass.Int32(cute.math.max(cute.math.min(s_b, cap - origin), cutlass.Int64(1)))
-            nvvm.tensormap_replace(nvvm.TensormapField.GLOBAL_ADDRESS, dptr, new_value=(base + origin * row_stride).toint(cutlass.Int64))
-            nvvm.tensormap_replace(nvvm.TensormapField.GLOBAL_DIM, dptr, new_value=extent, ord=2)
-            set_tensor_map_bit21(dptr, cutlass.Int64(extent) * row_stride * cutlass.Int64(base_tensor.element_type.width // 8))
+        for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
+            (dptr + i).store((src_words + i).load())
+        # Compact prefixes are bounded by the binder's capacity; origins are clamped by the writer.
+        origin = cute.math.min(thd_port_origin(origins, row, b, cu_b), cute.math.max(cap - cutlass.Int64(1), cutlass.Int64(0)))
+        extent = cutlass.Int32(cute.math.max(cute.math.min(s_b, cap - origin), cutlass.Int64(1)))
+        nvvm.tensormap_replace(nvvm.TensormapField.GLOBAL_ADDRESS, dptr, new_value=(base + origin * row_stride).toint(cutlass.Int64))
+        nvvm.tensormap_replace(nvvm.TensormapField.GLOBAL_DIM, dptr, new_value=extent, ord=2)
+        set_tensor_map_bit21(dptr, cutlass.Int64(extent) * row_stride * cutlass.Int64(base_tensor.element_type.width // 8))
 
 
 @cute.kernel
@@ -133,7 +130,7 @@ def build_thd_origin_setup_kernel(
 
     ``token_strides`` and ``caps`` are each port's (Q, K, V, O, Stats) token stride in elements
     and token capacity. Two warps build the prefixes for B > 1, as in the shared setup launches;
-    every thread writes origins; after the block barrier each warp builds disjoint sequences'
+    every thread writes origins; after the block barrier each thread builds disjoint sequences'
     maps and releases them to the tensor-map proxy. Callers launch
     ``THD_SETUP_THREADS`` threads."""
     tid = cutlass.Int32(cute.arch.thread_idx()[0])
@@ -159,7 +156,7 @@ def build_thd_origin_setup_kernel(
         write_thd_batch_remap(meta, n_batch, tid, cutlass.Int32(THD_SETUP_THREADS), rank_by_kv=True)
         cute.arch.barrier()
         write_thd_work_prefix(meta, n_batch, heads, rows, grid, tid, 1)
-    step = cutlass.Int32(THD_SETUP_THREADS // 32)
+    step = cutlass.Int32(THD_SETUP_THREADS)
     emit_origin_maps(
         base_o_desc,
         maps,
@@ -170,9 +167,8 @@ def build_thd_origin_setup_kernel(
         token_strides[ROW_O],
         cutlass.Int64(caps[ROW_O]),
         cutlass.Int32(0),
-        warp,
+        tid,
         step,
-        lane,
         origins,
         # Split partials sit at compact prefixes; the combine places final O rows.
         -1 if o_compact else origin_row(specs, ROW_O),
@@ -190,9 +186,8 @@ def build_thd_origin_setup_kernel(
             token_strides[ROW_K],
             cutlass.Int64(caps[ROW_K]),
             n_batch + 1,
-            warp,
+            tid,
             step,
-            lane,
             origins,
             origin_row(specs, ROW_K),
         )
@@ -206,9 +201,8 @@ def build_thd_origin_setup_kernel(
             token_strides[ROW_V],
             cutlass.Int64(caps[ROW_V]),
             2 * n_batch + 1,
-            warp,
+            tid,
             step,
-            lane,
             origins,
             origin_row(specs, ROW_V),
         )

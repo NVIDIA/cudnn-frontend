@@ -66,7 +66,7 @@ assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{c
 import torch
 sys.path.insert(0, {models!r})
 import model_samples
-from model_samples import census, tie_out
+from model_samples import census, loop, tie_out
 from model_samples.providers import fe
 from model_samples.qwen_dense import QwenDense
 
@@ -116,6 +116,10 @@ for calls in CASES:
     against = tie_out.prompt_checks(session, plain, prompts_of(calls), kernels=True)
     say(f"[layer] case {{SEQUENCES}} x {{' + '.join(str(tokens) for tokens in calls)}} tokens: {{against.judged}} lines gated by their bytes or integers")
     say(against.text())
+    # the blocks of the case's first pass -- the one the case traces -- that are operations with an engine of their own: what its kernel line counts
+    first = next(iter(loop.prompt_chunks(0, calls[0], session.pass_chunk, session.pass_model.page)))[1]
+    engines = sorted(name for name, block in session.pass_plan(first).items() if any(kernel.relation == "engine" for kernel in block.kernels)) if first > 1 else []
+    say(f"[layer] case engines: the plan of its first pass has {{len(engines)}} blocks with an engine of their own ({{', '.join(engines)}})")
     say(f"[layer] case end ({{time.perf_counter() - began:.0f}} s, not a time of the pass)")
     passed = passed and against.ok
     unobserved = unobserved or against.unobserved
@@ -207,6 +211,21 @@ def _case(out, sequences, calls):
     return lines[start], body, named
 
 
+def _kernel_line_counts_the_plan(body, line):
+    """The kernel line of a case counts every call the plan of its traced pass names, and no other count holds: one call
+    a linear-attention layer for each block of that plan that is an operation with an engine of its own -- the block
+    of this row, and a projection on the graph the sample builds where a pass of that many rows has one --, as the run
+    read them from the plan of that pass."""
+    engines = re.search(
+        r"^\[layer\] case engines: the plan of its first pass has (\d+) blocks with an engine of their own \((.*)\)$", "\n".join(body), re.MULTILINE
+    )
+    assert engines and BLOCK in engines.group(2).split(
+        ", "
+    ), "the run prints the blocks of the traced pass with an engine of their own, the block of this row among them"
+    counted = RECURRENT * int(engines.group(1))
+    assert f"; {counted} of {counted} calls of an operation with an engine of its own launched its kernels" in line, line
+
+
 def _a_pass_holds(out, sequences, calls):
     """What a case whose every part is a pass shows; -> what the record keeps of it."""
     header, body, named = _case(out, sequences, calls)
@@ -250,7 +269,7 @@ def _a_pass_holds(out, sequences, calls):
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        assert f"; {RECURRENT} of {RECURRENT} calls of an operation with an engine of its own launched its kernels" in kernels[0], kernels[0]
+        _kernel_line_counts_the_plan(body, kernels[0])
         several = f"; the exact kernels of {ATTENTION} call of several held in the order of their row, with nothing between them"
         assert (several in kernels[0]) == other, f"the block's kernels of a call in the order of its row, where it serves: {kernels[0]}"
         launched = [each for each in body if each.startswith(f"    {BLOCK} (layer") and ": its 2 operations with an engine of their own launched " in each]
@@ -339,6 +358,7 @@ def _made_up_run(sequences, calls, other):
         "of its own launched its kernels    PASS",
         f"    {BLOCK} (layer 0): its 2 operations with an engine of their own launched 2 kernels of cuDNN Frontend a call (printed, not gated)",
         "      1 x 'a_made_up_causal_conv1d_bulk_kernel'",
+        f"[layer] case engines: the plan of its first pass has 1 blocks with an engine of their own ({BLOCK})",
         "[layer] case end (0 s, not a time of the pass)",
     ]
     return "\n".join(lines)

@@ -123,6 +123,7 @@ does not hold is printed as not known and ignored, so a new name for one of them
    - An adapter launches its entry and nothing else. Conversions a fallback consumer needs (a gather out of the kernel's
      scale layout, a quantisation) are launched by that consumer when it reads the operand (`weights.dequantize`). An
      operand that reaches a kernel in a layout it does not read is converted by that kernel's adapter, with its own launch.
+     A static scale an entry binds as a tensor is an element made before the block's first call (`scale_elements`).
    - Weight forms: an adapter that multiplies on the stored format says so (`stored_weights`); one that reads its own row
      order names it (`stored_layout`, built by the entry's helper). The load keeps one stored form per weight (never a
      second stored tensor, never a layout made inside a call) and a bf16 copy only where some plan of the run reads one,
@@ -368,6 +369,13 @@ does not hold is printed as not known and ignored, so a new name for one of them
       pass -- in a commit of its own, once the GPU cells of the route, the seeded pass at the largest and at a
       smaller size and a checkpoint have passed through it; the cells of the row it moves above then select their
       row by an override, or they skip and cover nothing.
+    - A row may run a graph the sample builds itself with the public graph API (`providers/fe_graph.py`). The graph
+      asks for a numerical note and nothing else: no engine id, no knob, nothing of the process's environment. The
+      adapter reads the engine's name back from the planned graph and holds it to the one the row has run on; the
+      census entry is `engine`, of a family of its own. A graph is one row count: the plan of a pass builds it
+      (`first_use`), a call never does, and a call at another row count than its plan's declines by both counts.
+      Such a row starts at the row count where it was timed faster than what served that row count before it, and
+      the rows of a block leave no row count of a pass out and share none.
     - Check a pass with a kernel row twice (`tie_out.PassTap`): held, the chain's result going on behind every call
       of the row, for the byte lines and the row's band; and as the run feeds it (`hand-over`). Trace one pass call
       by call (`pass_kernel_check`): a row lists every family its adapter launches, and the exact kernels of a call
@@ -504,6 +512,14 @@ does not hold is printed as not known and ignored, so a new name for one of them
       The rows of the two projections: `test/python/misc/test_model_samples_prompt_projections.py` holds the rows
       against the step's, their ranges by rows, the cosine bar of a row-wise block and a distance on either side of
       the band; `test/python/linear_attention/frost/test_model_sample_prompt_projections.py` runs the kernels.
+      The graph behind them: `test/python/misc/test_model_samples_prompt_graph_block.py` runs the adapter over a
+      stand-in for the package -- every row count of a pass on exactly one row or on the chain, the graph as it is
+      declared, every decline, a fault per multiply and per sentence of the kernel check --;
+      `test/python/linear_attention/frost/test_model_sample_prompt_graph_block.py` runs the engine.
+      The norm's row: `test/python/misc/test_model_samples_prompt_norm.py` runs the adapter over a stand-in for the
+      entry -- the kernel's own chain in fp32 -- and holds that a held pass goes on with the chain's result, with one
+      defect per gated thing of the band and the two bars of a row-wise block of a pass;
+      `test/python/linear_attention/frost/test_model_sample_prompt_norm.py` runs the entry itself, at its six forms.
 
 ## Checks, tests and kernels: lessons
 
@@ -683,6 +699,9 @@ A session built with `draft_tokens=` feeds its prompt through decode steps and r
 - Tokens are blind where a model's token does not follow its state (the seeded output head permutes the embedding): three wrong loops -- the position moved by the kept count alone, the prompt's attention cache not the one the verify steps read, a row that attends over the whole window -- kept every greedy token and stayed inside the logits band at the published widths. Hold each by what it is: the position as an integer, the prompt byte for byte, rejected rows by a second replay with other tokens. Run wrong loops where the gate runs.
 - Gate on every stack a line that cannot fail by rounding (`position`, `prompt`, `rejected rows`); `bytes` is gated on the
   reference stack, `REPORTED` on a provider stack, with no band of its own.
+- A line of two halves passes only where both were checked: with a near-tie in the first step `acceptance` held no step
+  to its schedule and prints `REPORTED`, and `FAIL` on a count never kept. Detector:
+  `test_a_schedule_that_no_step_was_held_to_is_reported_and_never_passes` (`test_model_samples_verify.py`).
 - The token line also holds the greedy rule: every window starts with the greedy token kept last; every kept drafted
   token is the greedy token in front of it.
 - A kernel on a view is another compiled form, under the same name. The adapter builds it with the plan.
@@ -1006,6 +1025,11 @@ rule (`fe.SOURCE_FILES`); an override by key takes the row of the run's stack wh
   process's objects that a nested scope of the same function reads as a free variable (a generator expression, and
   before Python 3.12 a comprehension) is held by a cell which the list itself holds; a canary object shows whether a
   census holds what it lists.
+- What a twin keeps of a call for its band has the rows of the call, and a twin lives as long as the plan of its
+  step or of its pass size: the hook that judged the call drops it (`release` of the twin, `tie_out._release`), or
+  it stays allocated once for every pass size a prompt was fed in. Detector:
+  `test_a_judged_call_leaves_no_bracket_of_the_norm_allocated` (`test_model_samples_prompt_norm.py`), on weak
+  references to the tensors the twin formed.
 - When a figure moves, read every passage that states it, in every text, and reword the dated ones as sentences of
   their day.
 
@@ -1080,6 +1104,14 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   the route on a provider stack until its kernel rows land, and the memory sentence counts it.
 - A kernel under a pass ends the byte gate at the state. Judge the call itself against its twin, and gate the ids
   the run goes on with.
+- A decode kernel that stands in for a chain at the rows of a pass, before the block has a prefill kernel of its
+  own, is an INTERIM row: named (`configs.GATE_UP_INTERIM_ROW`), in the form of the decode row it comes from with
+  nothing of it changed, on a range that overlaps no other row, and called an interim in the table's comment and in
+  the family README, with the kernel that replaces it -- which takes its one place in the table. It is checked as
+  every kernel row of a pass, at its first and its last row count, with a fault planted in rows the decode step
+  never reaches, and the launch behind it is held where the kernel signals early. A run counts it as the kernel row
+  it is. No text states a time of it. Detector, in `test/python/misc/test_model_samples_prompt_mlp_head.py`:
+  `test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up`.
 - A kernel under one block of a pass turned every byte line to `REPORTED`, and with them the hand-over of the layers
   no kernel had reached: a pass that handed over no state passed. Keep the byte gate on what stands in front of the
   first kernel of a pass, and say what stays printed behind it.
@@ -1139,6 +1171,43 @@ The recurrence of a linear-attention layer of a pass runs on cuDNN Frontend's pu
   that serves two tokens or more.
 - What a passing GPU cell must show in a job log goes to the routing record (`frost_routing.measured`), not to its
   captured output.
+
+## What the graph of a prompt pass taught
+
+The two projections of a linear-attention layer of a pass run on a graph the sample builds (rule 22).
+
+- A cache of built graphs outlives the block that built them. A block that no plan had checked found a graph of its
+  call's shape in the process and was served by it. A call is held to the rows of ITS plan, and a host test calls a
+  block of another plan, and one of no plan, where the graph exists.
+- An allowance of the kernel check that names every engine's family lets one engine's kernel pass in another
+  engine's call. A call is held to the `engine` ids of its own row; what any engine may launch around its own is
+  one id, and a test plants each engine's kernel in the other's call.
+- Hand a stored weight over as a view and let the graph's strides state its layout: `[K, N]` at the strides of the
+  stored `[N, K]` rows. A host test holds the pointer of the handed tensor to the stored one's, and a stand-in that
+  computes on what it is handed shows that the weight is the right way round.
+- A stand-in package and a cache per process: clear the adapter's cache where a test makes a second package, or
+  the second test executes the first one's graph and its planted fault never arrives.
+- Where a row starts is a measured fact with two clocks: the kernel's own time and the time of the call from
+  Python. At few rows two kernels can be level while their calls differ. Time both and say which one decided.
+- A row that is read back, not named: the graph names no engine, so the adapter holds the name the planned graph
+  states. An installation that plans the graph elsewhere is a decline with both names, before the load.
+- A cache keyed by a device is keyed by the name the device's tensors state. A session may be handed `cuda` with no
+  ordinal; a tensor made there says `cuda:0`, so a graph kept under the handed name is not found by its first call.
+  Key by type and ordinal (`fe._ordinal`); a host test states the current device and hands the plan both names.
+- A scale that an entry binds as a tensor exists before the block's first call. Built from the Python value inside a
+  call it is a blocking upload: it is filled on the host and the copy waits for the stream. Filled on the device
+  inside a call (`torch.full`) it is a launch of PyTorch's that the row does not declare: the kernel check of a pass
+  fails on it. Make the elements where the session loads or resolves the plan, from the scales the family states
+  for the block's call sites (`Plan.make_scale_elements`, `weights.ScaleElements`); a call looks them up and raises,
+  by the block and the site, on a scale nobody stated. Detectors: the first call of a plan's blocks under
+  `torch.cuda.set_sync_debug_mode("error")`, and the kernel check of the FIRST pass of a plan. A pass traced behind
+  another pass of its size finds every cache filled and shows nothing.
+- An element need not be the scale itself. The fused gate / up entry reads the fp32 product of two static scales and
+  the fp32 reciprocal of a third, the scale of the codes it writes, which the family states for that block as a third
+  number. Its adapter forms both values where it is handed the scales (`make_scale_elements`, its own) and again in a
+  call, as Python numbers with no tensor, and looks the element up under the value. Detector: a host test that holds
+  what the entry is handed to the objects made before the call, unwritten since, and records every tensor operation
+  of the call. A list of refused constructors does not see `Tensor.fill_` or `Tensor.new_tensor`.
 
 ## What recording the verify step taught
 

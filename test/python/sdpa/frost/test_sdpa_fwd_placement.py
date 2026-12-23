@@ -1465,6 +1465,27 @@ def test_sm90_d128_declined_graphs_trail(monkeypatch, over, want):
 
 
 @pytest.mark.L0
+def test_sm90_bounded_thd_lists_the_multi_q_owner_and_leads_loose_declarations_behind_engine_9():
+    """A THD graph with shape overrides gets the SM90 multi-Q owner listed; it leads once the declared batch reaches the threshold
+    behind the backend engine that pays per declared batch entry, and is monotone in the declared batch."""
+    owner = "sdpa_fwd_sm90_d128_multi_q"
+    offered = {owner: _OFFERED[owner]}
+    graph = dict(h_q=32, h_kv=8, s_q=1024, s_kv=1024, thd=True, padded=True, shape_overrides=True, device_cc=(9, 0), device_sm_count=132)
+    lead_b = placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_B
+
+    def order(b, engine):
+        plans = heuristics.propose("A", _facts(b=b, backend_lead_engine=engine, **graph), offered)
+        assert [p.engine_id for p in plans if not is_backend_block(p)] == [_OFFERED[owner]], plans
+        return is_backend_block(plans[-1])
+
+    leads = [order(b, 9) for b in (1, lead_b // 2, lead_b - 1, lead_b, 4 * lead_b)]
+    assert leads == sorted(leads) and leads[-1] and not leads[0]
+    assert order(lead_b - 1, 9) is False and order(lead_b, 9) is True
+    assert order(4 * lead_b, 8) is False
+    assert heuristics.propose("A", _facts(b=4 * lead_b, backend_lead_engine=9, **{**graph, "shape_overrides": False}), offered) == []
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize(
     "version, fixed_in, over, want",
     [
