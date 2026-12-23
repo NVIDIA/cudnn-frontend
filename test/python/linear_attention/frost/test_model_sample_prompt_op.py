@@ -354,7 +354,8 @@ def _judged_rows(lines, rows, stack="fe-entries"):
     where the stack has it, the gated attention block where the table names it for the attention layer, the blocks of the
     MLP and of the head it names on a kernel row -- and the rows of the two projections by what the table names for them
     and by the rows of the pass (the in-projection's entry in a pass of up to 32 rows and the graph behind it; the
-    graph of the out-projection from 64 rows) and the MLP's gate / up's in a pass of up to 64.  Read from the run's
+    graph of the out-projection from 64 rows).  The MLP's gate / up's entry is among the blocks the table names, at
+    every row count of a pass.  Read from the run's
     lines, so it follows the table; a line of the run that counts its kernel rows is held to it and to no number of
     this module."""
     on_rows = area._pass_kernel_rows(lines)
@@ -491,13 +492,14 @@ def _kept(out, sequences, cases):
 def test_a_line_that_counts_kernel_rows_is_held_to_the_runs_own_table_of_a_pass():
     """Without a GPU: the two lines of a run that count the kernel rows of its passes are held to the count of the run's own
     table of a pass, here the tables a plan of a pass prints for a stated device.  On the stack of cuDNN Frontend's
-    entries the table of a pass of 65 rows has six kernel rows at one sequence -- the norm's entry, the operation, the
-    graph of each of the two projections, the gated attention block and the entry of the head's quantise.  A pass of
-    64 rows has the MLP's gate / up's as a seventh; one of 33 to 63 rows has six, the gate / up's and not the graph's of
+    entries the table of a pass of 65 rows has seven kernel rows at one sequence -- the norm's entry, the operation, the
+    graph of each of the two projections, the entry of the MLP's gate / up (its interim row), the gated attention block
+    and the entry of the head's quantise.  A pass of 64 rows has seven too, the gate / up on the row of its token
+    tile; one of 33 to 63 rows has six, without the graph of
     the out-projection, whose first row count is 64; one of up to 32 rows has six too, the in-projection on its entry.
     On a provider stack without the norm's row, without the graph and without the block the table has one, on the
     reference stack none.  A line that says ``1 of 1`` holds under the table with one row and is refused under the
-    table with six: a kernel row of the plan that no call was judged in.  So is a line that counts a row outside its
+    table with seven: a kernel row of the plan that no call was judged in.  So is a line that counts a row outside its
     band, and one of another size of passes."""
     paths = list(sys.path)
     sys.path.insert(0, str(area.MODELS))
@@ -511,15 +513,16 @@ def test_a_line_that_counts_kernel_rows_is_held_to_the_runs_own_table_of_a_pass(
             facts = blocks.DeviceFacts((10, 0), "stated device", 152, 2**36, 2**36)
             return blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, 1, 65, stack, model=view).table().splitlines()
 
-        six_rows, one_row, chains = table("fe-entries"), table("fe-cublas"), table("reference")
+        seven_rows, one_row, chains = table("fe-entries"), table("fe-cublas"), table("reference")
     finally:
         sys.path[:] = paths
         for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
             del sys.modules[name]
-    assert _judged_rows(six_rows, 65) == 6 and _judged_rows(one_row, 65, "fe-cublas") == 1
-    assert _judged_rows(six_rows, 64) == 7, "the gate / up's row, in a pass of up to 64 rows of its stacks, beside the graph of the out-projection"
-    assert _judged_rows(six_rows, 63) == _judged_rows(six_rows, 33) == 6, "... and without that graph below its first row count"
-    assert _judged_rows(six_rows, 32) == _judged_rows(six_rows, 2) == 6, "the in-projection on its entry, in a pass of up to 32 rows of its stacks"
+    assert _judged_rows(seven_rows, 65) == 7 and _judged_rows(one_row, 65, "fe-cublas") == 1
+    assert "mlp.gate_up" in area._pass_rows_behind(seven_rows), "the gate / up's entry, which the table of a pass of its stacks names at every row count"
+    assert _judged_rows(seven_rows, 64) == 7, "the gate / up's row, at every row count of a pass of its stacks, beside the graph of the out-projection"
+    assert _judged_rows(seven_rows, 63) == _judged_rows(seven_rows, 33) == 6, "... and without that graph below its first row count"
+    assert _judged_rows(seven_rows, 32) == _judged_rows(seven_rows, 2) == 6, "the in-projection on its entry, in a pass of up to 32 rows of its stacks"
     assert _judged_rows(one_row, 2, "fe-cublas") == 1, "a stack without those rows: the operation's alone at every row count"
     with pytest.raises(AssertionError, match="names the row of the operation"):
         _judged_rows(chains, 65, "reference")
@@ -533,7 +536,7 @@ def test_a_line_that_counts_kernel_rows_is_held_to_the_runs_own_table_of_a_pass(
     def fed_again(inside, rows):
         return f"  blocks            the prompt's passes: {inside} of {rows} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
 
-    for lines, stack, rows, other in ((six_rows, "fe-entries", 6, 1), (one_row, "fe-cublas", 1, 6)):
+    for lines, stack, rows, other in ((seven_rows, "fe-entries", 7, 1), (one_row, "fe-cublas", 1, 7)):
         count = _judged_rows(lines, 65, stack)
         assert _every_row_inside(of_a_pass(rows, rows), count) and _every_block_inside([fed_again(rows, rows)], count)
         # the count of another table: every row it names inside, and still not what this run's table says
