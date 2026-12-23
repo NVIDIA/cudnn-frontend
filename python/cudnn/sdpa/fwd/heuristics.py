@@ -1330,7 +1330,9 @@ def choose_decode_tile_split_kv(
     return pick
 
 
-def choose_sm120_decode_split_kv(*, units: int, kv_stages: int, stage_bytes: int, d_v: int, sm_count: int, paged: bool = False) -> int:
+def choose_sm120_decode_split_kv(
+    *, units: int, kv_stages: int, stage_bytes: int, d_v: int, sm_count: int, paged: bool = False, streams: Optional[int] = None
+) -> int:
     """How many KV chunks the SM120 decode tile cuts each unit into; 1 = do not split.
 
     ``units`` is the launch's CTA count before splitting (Q tiles x batch x
@@ -1347,14 +1349,16 @@ def choose_sm120_decode_split_kv(*, units: int, kv_stages: int, stage_bytes: int
     6000 Server). Unsplit, the paged tile streams slower again: at 512-2048
     units split 1 ran 1.34-1.49x the best split at the same bytes, so split 1
     prices paged bytes at its own rate (study _v5; raising the shared rates
-    instead over-split small launches, _v3 / _v4). Candidates are
+    instead over-split small launches, _v3 / _v4). ``streams`` is the number of
+    distinct K/V ranges the units read (default ``units``): Q tiles of one KV
+    head read its range concurrently, so DRAM serves it once. Candidates are
     :func:`split_kv_candidates`; ties keep the smaller split.
     """
     if min(units, kv_stages, stage_bytes, d_v, sm_count) <= 0:
         return 1
     cta_rate, dram_rate = (7.0e3, 9.0e5) if paged else (4.0e4, 1.55e6)  # bytes / us: one CTA streaming alone; all CTAs together
     unsplit_rate = 8.75e5 if paged else dram_rate
-    nbytes = units * kv_stages * stage_bytes
+    nbytes = (streams or units) * kv_stages * stage_bytes
 
     def cost_us(split: int) -> float:
         chain_us = _ceil_div(units * split, sm_count) * _ceil_div(kv_stages, split) * stage_bytes / cta_rate
@@ -1380,6 +1384,11 @@ def _sm120_fits_smem(facts, tile_m: int, tile_n: int) -> bool:
     return smem_bytes(d_qp, d_vp, tile_m, tile_n, 1 if quantized else 2, 2, mxfp8=facts.is_mxfp8) <= SMEM_CAPACITY_BYTES
 
 
+_SM120_DENSE_VERIFY_MAX_S_Q = 16
+_SM120_DENSE_VERIFY_MAX_Q_TILES = 2
+_SM120_DENSE_VERIFY_SHORT_KV = 2048
+
+
 def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
     """The decode tile's Q tile (16 or 32) for a decode-shaped graph on the SM120
     half row, else 0.
@@ -1399,6 +1408,12 @@ def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
     verify rows (``5 <= s_q <= 8``) take it too, over the prefill body the
     paged guard trails: 0.37 of the backend, worst 0.89 (_d64_verify_v2); d128
     lost up to 1.36x at groups 5 / 10 / 12 (_d64_d128_verify) and keeps its path.
+
+    Dense verify past 32 rows (``s_q <= 16``, ``rows <= 128``, no sink or window)
+    takes it too while one KV head's Q tiles share its cache: at most two Q tiles,
+    or more on a short cache while the decode launch fits one wave. Past that each
+    extra Q tile streams the cache again and the prefill tile wins (study
+    sm120_dense_verify_decode_20261222).
     """
     if facts.is_fp8 or facts.is_mxfp8 or facts.thd:
         return 0
@@ -1410,7 +1425,19 @@ def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
     head = max(facts.d_qk, facts.d_v)
     verify = 5 <= facts.s_q <= 8
     multi_q = facts.has_paged_kv and group <= 32 and 32 in caps.tile_ms and ((head == 256 and facts.s_q <= 8) or (head == 64 and verify))
-    return tile_m or (32 if multi_q else 0)
+    q_tiles = -(-facts.s_q // max(1, 32 // group))
+    dense_verify = (
+        not (facts.has_paged_kv or facts.has_sink or facts.window_left is not None)
+        and 1 < facts.s_q <= _SM120_DENSE_VERIFY_MAX_S_Q
+        and rows <= 128
+        and group <= 32
+        and 32 in caps.tile_ms
+        and (
+            q_tiles <= _SM120_DENSE_VERIFY_MAX_Q_TILES
+            or (facts.s_kv <= _SM120_DENSE_VERIFY_SHORT_KV and q_tiles * facts.b * facts.h_kv <= (facts.device_sm_count or 0))
+        )
+    )
+    return tile_m or (32 if multi_q or dense_verify else 0)
 
 
 def _sm120_prefers_tile_m_64(facts) -> bool:
@@ -1541,8 +1568,8 @@ def _tile_points(spec: EngineSpec, facts) -> List[Tuple[Optional[int], Optional[
         return [(_sole(caps.tile_ms), _sole(caps.tile_ns))]
     best = _sm120_tiles(caps, facts)
     tile_choices = tile_domain(facts.d_qk, facts.d_v, facts.is_fp8 or facts.is_mxfp8)
-    # The decode tiles are candidates on decode-shaped graphs only: past 32 packed
-    # rows they would only spend set-cap slots on a 16-row tile over a prefill grid.
+    # The decode tiles are candidates on decode-shaped graphs only: elsewhere they
+    # would only spend set-cap slots on a 16-row tile over a prefill grid.
     decode_shaped = _sm120_decode_tile_m(caps, facts) > 0
     domain = [
         (m, n)
@@ -3606,6 +3633,8 @@ def _split_points(
             d_v=envelope[1],
             sm_count=sm_count,
             paged=facts.has_paged_kv,
+            # the paged rates were fitted counting every Q tile's stream
+            streams=None if facts.has_paged_kv else facts.b * (facts.h_q // pack_g),
         )
         return [split, no_split] if split > 1 else [no_split]
     swap_pack_g = _decode_tile_pack_g(facts, pack_g)
