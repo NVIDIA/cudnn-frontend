@@ -171,6 +171,7 @@ def slot_operand_refusal(ports, sequences: int, heads_k: int, heads_v: int, head
 DTYPE_BYTES = {"uint8": 1, "int8": 1, "bool": 1, "float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "int64": 8, "float64": 8}
 SLOT_OVERRIDES = "a slot call takes each operand's extents from the buffer bound, so execute-time shape or stride overrides are not supported"
 SLOT_WRITTEN = ("open_chunk", "initial_state", "O")
+SLOT_SIZED = ("open_chunk", "initial_state")  # held to the storage they declare, where the producer states its size
 
 
 def slot_overlap_refusal(written, read):
@@ -190,8 +191,10 @@ def slot_call_refusal(facts, bindings, device: int, size: int):
     index every operand by its declared extents, so each must be CUDA storage of the plan's device that holds those
     extents in elements of the declared width (the pack reads such a buffer as the declared dtype, and leaves one that
     is smaller or of another shape with its own description, which is declined here); the slot rows of ``size`` bytes
-    must be 16-byte aligned and lie as :func:`row_pitch_served` allows; and nothing may share bytes with what the
-    kernels write."""
+    must be 16-byte aligned and lie as :func:`row_pitch_served` allows; the slot rows and the state pool must be the
+    storage they declare where the producer states its size (a contiguous buffer that holds more is read as the
+    declaration by the pack, at the declared row pitch: rows of the other size, or another row count, are declined
+    here; a bare address states no size); and nothing may share bytes with what the kernels write."""
     written, read, here, unknown = [], [], (2, device), (-1, -1)
     for (port, dims, dtype), (address, bound, where, held, shape, steps) in zip(bindings, facts):
         if where != here and where != unknown:
@@ -206,6 +209,8 @@ def slot_call_refusal(facts, bindings, device: int, size: int):
             reach = 0
         if backward or 0 <= held < reach:
             return f"{port} is bound with extents {list(shape)} and strides {list(steps)} that reach {reach} elements of storage that holds {held}"
+        if port in SLOT_SIZED and held > reach:  # more storage than declared would run at the declared pitch, across the caller's rows
+            return f"{port} is bound to storage of {held} elements, and its declaration {list(shape)} with strides {list(steps)} reaches {reach}"
         if port == "open_chunk" and (steps[1] != 1 or not row_pitch_served(steps[0], size) or address % 16):
             return (
                 f"open_chunk must be bound as [N_pool, open_chunk_size] = {list(shape)} rows of unit stride, 16-byte aligned, not "

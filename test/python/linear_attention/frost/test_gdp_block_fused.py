@@ -1639,3 +1639,30 @@ def test_a_window_call_takes_rows_of_the_default_size_and_stops_at_token_8192():
     assert int(model.open_chunk[1, :8].view(torch.int64)[0]) == -1, "the refused sequence's slot"
     for t, was in zip((model.state, model.open_chunk, model.conv_state), guard):
         assert bits_equal(t[[0, 3]], was), "the slots beside the call's"
+
+
+def test_slot_buffers_of_another_size_are_declined_by_shape():
+    """The block takes its slot buffers by their shapes: ``open_chunk`` rows of a size that is neither the default nor
+    the long one, or another row count than the pool's, and a ``conv_state`` of another row count are declined before
+    a launch, in a plain call and in a window call, and no slot buffer is written."""
+    from cudnn.linear_attention import gated_delta_product_open_chunk_size as size
+
+    device = served_device()
+    model = Model(6, 2, device, spec=5)
+    x = model.rows(4, 91)
+    good = model.open_chunk, model.conv_state
+    kept = [t.clone() for t in (model.state, model.open_chunk, model.conv_state)]
+    short, long = size(6), size(6, long_sequences=True)
+    for shape in ((2, short + 16), (2, long + 16), (3, short), (-(-2 * long // short), short)):
+        model.open_chunk = torch.zeros(shape, dtype=torch.uint8, device=device)
+        for accepted in (None, [1]):
+            with pytest.raises(ValueError, match="open_chunk must be"):
+                model.call(x, [4], [1], [0], accepted=accepted)
+    model.open_chunk = good[0]
+    model.conv_state = torch.zeros(3, *good[1].shape[1:], dtype=torch.bfloat16, device=device)
+    for accepted in (None, [1]):
+        with pytest.raises(ValueError, match="conv_state must be"):
+            model.call(x, [4], [1], [0], accepted=accepted)
+    model.conv_state = good[1]
+    for t, was in zip((model.state, model.open_chunk, model.conv_state), kept):
+        assert bits_equal(t, was), "a declined call writes no slot buffer"

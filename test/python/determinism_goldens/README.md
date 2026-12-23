@@ -31,9 +31,19 @@ calls with each other on the device it runs on.
 | B300 (SM103, 148 SMs) | same | the six commands above | 39, 66, 21, 20, 190 passed; 47 passed, 2 skipped |
 | R100 (SM107, 208 SMs) | same | the six commands above | 39, 66, 21, 20, 190 passed; 47 passed, 2 skipped |
 
+`test_gdp_open_chunk_window_offsets_that_do_not_partition_the_call` (offsets on the device that fall, leave the call
+or wrap in 32 bits, int32 and int64, in a window call that steps its tokens: the sequence is refused, with guard rows
+around the output, the inputs and the slots) and
+`test_gdp_open_chunk_direct_graph_refuses_slot_buffers_of_another_size` (a slot graph executed directly on `open_chunk`
+or pool storage that holds more than it declares, as a torch tensor, a DLPack object and an array interface object, in
+a window call, a one-token call and a prefill: refused before a kernel runs, the slot beside the call's keeps its bytes
+and its sequence past token 8192) cover the entries the op's own checks do not.
+
 The runs loaded this change's Python sources over the compiled 1.36.0 package. Not covered: a window call on rows of
-the long size or past token 8192 (declined, above), a guard around `O` of the op (the op allocates it; the block's
-`out` is guarded).
+the long size or past token 8192 (declined, above); a guard around `O` of the op (the op allocates it; the block's
+`out` and a directly executed graph's `O` are guarded); a slot buffer bound as a bare address or by a producer that
+states no size, which is taken as the declaration (the test shows only that such an execute stays inside the storage);
+storage of another shape whose byte count equals the declaration's.
 
 ### GDP window calls (2026-12-17 PT)
 

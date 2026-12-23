@@ -5105,7 +5105,7 @@ def test_gdp_open_chunk_refuses_a_row_pitch_out_of_range(backend, monkeypatch):
         apart = chunk.as_strided(tuple(chunk.shape), (pitch, 1))
         with pytest.raises(ValueError, match="bytes apart"):
             slot_run(case, state, [[100]], slots=(pool, apart))
-        with pytest.raises(ValueError, match="open_chunk (must be bound as .* bytes apart|rows must start 16-byte aligned)"):
+        with pytest.raises(ValueError, match="open_chunk must be bound as .* bytes apart"):
             execute_recorded(held, [(chunk, apart)])
     assert torch.equal(chunk, rows)
 
@@ -5175,14 +5175,14 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
     with pytest.raises(ValueError, match="open_chunk must be bound as"):
         execute_recorded(held, [(chunk, small)])
     capsule = types.SimpleNamespace(__dlpack__=small.__dlpack__, __dlpack_device__=small.__dlpack_device__)
-    with pytest.raises(ValueError, match="open_chunk (must be bound as|is)"):
+    with pytest.raises(ValueError, match="open_chunk must be bound as"):
         execute_recorded(held, [(chunk, capsule)])
     with pytest.raises(ValueError, match="_state must be bound as"):
         execute_recorded(held, [(pool, pool[:1])])
     o_slots = next(tensor for tensor in held["pack"].values() if tuple(tensor.shape) == (8300, case.HO, case.V))
     with pytest.raises(ValueError, match="O must be bound as"):
         execute_recorded(held, [(o_slots, o_slots[:8000])])
-    with pytest.raises(ValueError, match="O must (be bound as|have its declared element type)"):
+    with pytest.raises(ValueError, match="O must have its declared element type"):
         execute_recorded(held, [(o_slots, torch.ones(tuple(o_slots.shape), dtype=torch.uint8, device="cuda"))])
     assert bool((small == SLOT_FILL).all()) and torch.equal(pool, kept[0]) and torch.equal(chunk, kept[1])
 
@@ -6175,8 +6175,9 @@ def direct_slot_graph(case, *, sequences, pool_rows, chunk, positions=None, coun
     ports["cu_seqlens"] = port("cu_seqlens", [sequences + 1], kinds.INT32)
     ports["initial_state"] = port("initial_state", [pool_rows, case.HO, case.V, case.K], kinds.FLOAT)
     ports["state_indices"] = port("state_indices", [sequences], kinds.INT32)
-    ports["open_chunk"] = port("open_chunk", chunk, chunk_dtype or kinds.UINT8)
-    ports["positions"] = port("positions", [sequences] if positions is None else positions, positions_dtype or kinds.INT64)
+    if chunk is not None:
+        ports["open_chunk"] = port("open_chunk", chunk, chunk_dtype or kinds.UINT8)
+        ports["positions"] = port("positions", [sequences] if positions is None else positions, positions_dtype or kinds.INT64)
     if counts is not None:
         ports["num_accepted_tokens"] = port("num_accepted_tokens", counts, counts_dtype or kinds.INT32)
     graph.gdp(
@@ -6495,6 +6496,32 @@ def test_gdp_open_chunk_row_layout_of_both_sizes():
             assert all(lo + n <= short.window for lo, n in gdp_slot.live_bytes(position, heads_k, heads_v, heads_o))
 
 
+def test_gdp_slot_call_holds_the_slot_buffers_to_their_declaration():
+    """``slot_call_refusal`` on the facts a pack states: ``open_chunk`` and the state pool are the storage they declare
+    where the producer states its size (dense, or rows spaced apart), and storage that holds more is declined; a
+    producer that states no size passes, and so does a read operand inside larger storage."""
+    from cudnn.linear_attention.frost.common.gdp_slot import slot_call_refusal, slot_tables
+
+    size, long = slot_tables(2, 2, 2).size, slot_tables(2, 2, 2, True).size
+    here = (2, 0)
+    rows = lambda held, pitch=size, shape=(3, size): [(4096, "uint8", here, held, shape, (pitch, 1))]  # noqa: E731
+    bindings = [("open_chunk", (3, size), "uint8")]
+    assert slot_call_refusal(rows(3 * size), bindings, 0, size) is None
+    assert slot_call_refusal(rows(2 * (size + 64) + size, size + 64), bindings, 0, size) is None  # rows spaced apart: their own span
+    assert slot_call_refusal(rows(-1), bindings, 0, size) is None  # a bare address
+    for held in (3 * size + 1, 3 * long, 7 * size):
+        assert f"open_chunk is bound to storage of {held} elements" in slot_call_refusal(rows(held), bindings, 0, size)
+    assert "storage that holds" in slot_call_refusal(rows(3 * size - 1), bindings, 0, size)
+    many = -(-3 * long // size) * size  # rows of the default size that hold a declaration of rows of the long size
+    assert "open_chunk is bound to storage" in slot_call_refusal(rows(many, long, (3, long)), [("open_chunk", (3, long), "uint8")], 0, long)
+    pool = lambda held: [(4096, "float32", here, held, (3, 2, 64, 128), (16384, 8192, 128, 1))]  # noqa: E731
+    bindings = [("initial_state", (3, 2, 64, 128), "float32")]
+    assert slot_call_refusal(pool(3 * 16384), bindings, 0, size) is None and slot_call_refusal(pool(-1), bindings, 0, size) is None
+    assert "initial_state is bound to storage of 81920 elements" in slot_call_refusal(pool(5 * 16384), bindings, 0, size)
+    q = [(4096, "bfloat16", here, 4096, (4, 2, 128), (256, 128, 1))]
+    assert slot_call_refusal(q, [("q", (4, 2, 128), "bfloat16")], 0, size) is None
+
+
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_open_chunk_window_on_long_rows_is_refused_by_name(backend):
     """A window call takes rows without the long region.  On rows of the long size the op raises ``ValueError`` (with
@@ -6523,6 +6550,9 @@ def test_gdp_open_chunk_window_on_long_rows_is_refused_by_name(backend):
         select_plan(direct_slot_graph(case, **good, counts=[2]), "gdp_step_frost")
     with pytest.raises(ValueError, match="rows without the long region"):
         build_gdn(direct_slot_graph(case, **good, counts=[2]))
+    # counts without slots: a plan built past the engine's gate
+    with pytest.raises(ValueError, match="num_accepted_tokens are the counts of a window call on open_chunk slots"):
+        build_gdn(direct_slot_graph(case, sequences=2, pool_rows=3, chunk=None, counts=[2]))
     assert_bitwise("pool after the declines", pool, held[0])
     assert_bitwise("open_chunk after the declines", chunk, held[1])
     a, b = window_call(case, (pool, chunk), indices, span(6, 20), [6, 6])
@@ -6614,6 +6644,150 @@ def test_gdp_open_chunk_window_beside_long_rows_in_one_pool(backend):
     assert_bitwise("the long sequence without the window calls", plain, solo[0])
     assert_bitwise("its pool row", pool[1], solo[1][1])
     assert_bitwise("its live slot bytes", wide, solo[2][1:])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_window_offsets_that_do_not_partition_the_call(backend, monkeypatch):
+    """``cu_seqlens`` on the device that fall, leave the call's rows or wrap in 32 bits (int32 and int64), in a window
+    call that steps its tokens: each sequence is checked alone, in 64 bits.  One whose range is not in the call is
+    refused (its slot invalid, no row of the output written for it), the sequence beside it keeps its bytes, and
+    nothing is written around the output, the inputs or the two slots."""
+    recorded = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[4, 4], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[4, 4]])[0]
+    indices = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    inputs = []
+    for t in thd_tensors(case):  # every input between guard rows
+        wide = torch.full((t.shape[0] + 16, *t.shape[1:]), 0.5, dtype=t.dtype, device="cuda")
+        wide[8:-8] = t
+        inputs.append(wide)
+    kept = [t.clone() for t in inputs]
+    patterns = (
+        ([0, 4, 2**32 + 8], torch.int64),
+        ([2**32, 2**32 + 4, 2**32 + 8], torch.int64),
+        ([0, 2**32 + 4, 8], torch.int64),
+        ([0, 8, 4], torch.int64),
+        ([0, 8, 4], torch.int32),
+        ([-4, 4, 8], torch.int32),
+        ([0, 4, 100], torch.int32),
+        ([2**31 - 1, -(2**31), 8], torch.int32),
+    )
+    for bad, dtype in patterns:
+        name = f"cu_seqlens {bad} ({dtype})"
+        cu = torch.tensor(bad, dtype=dtype, device="cuda")
+        pool, chunk = new_slots(case, 4)  # rows 0 and 3 stand guard
+        pool[indices.long()] = state
+        rows = pool.clone(), chunk.clone()
+        slots = dict(
+            initial_state=pool,
+            state_indices=indices,
+            open_chunk=chunk,
+            positions=torch.zeros(2, dtype=torch.int64, device="cuda"),
+            num_accepted_tokens=torch.ones(2, dtype=torch.int32, device="cuda"),
+        )
+        o = op("gdp")(*(t[8:-8] for t in inputs), cu, case.n, batch_invariant=True, call_invariant=True, **slots)[0]
+        written = torch.zeros(8, dtype=torch.bool, device="cuda")
+        for i, (first, end) in enumerate(zip(bad, bad[1:])):
+            header = int(chunk[1 + i, :8].view(torch.int64)[0])
+            if 0 <= first <= end <= 8:
+                written[first:end] = True
+                assert header == end - first, f"{name}: sequence {i} is in the call"
+                assert torch.isfinite(o[first:end].float()).all(), f"{name}: sequence {i}"
+                if first == 4 * i and end - first <= 4:
+                    assert_bitwise(f"{name}: sequence {i}", o[first:end], whole[first:end])
+            else:
+                assert header == -1, f"{name}: the slot of sequence {i}, whose range is not in the call"
+        assert torch.equal(pool[[0, 3]], rows[0][[0, 3]]) and torch.equal(chunk[[0, 3]], rows[1][[0, 3]]), f"{name}: the rows beside the slots"
+        pool.copy_(rows[0])
+        chunk.copy_(rows[1])
+        guarded = torch.ones(24, *o.shape[1:], dtype=o.dtype, device="cuda")
+        execute_recorded(recorded, [(o, guarded[8:16])])
+        assert bool((guarded[:8] == 1).all()) and bool((guarded[16:] == 1).all()), f"{name}: rows around the output"
+        assert bool((guarded[8:16][~written] == 1).all()), f"{name}: rows of the output outside every sequence in the call"
+        assert all(torch.equal(t, was) for t, was in zip(inputs, kept)), f"{name}: the inputs and the rows around them"
+
+
+def slot_producers():
+    """A torch tensor and the same storage as an object that speaks DLPack only or the CUDA array interface only."""
+    return {
+        "torch": lambda t: t,
+        "dlpack": lambda t: SimpleNamespace(__dlpack__=t.__dlpack__, __dlpack_device__=t.__dlpack_device__),
+        "array interface": lambda t: SimpleNamespace(__cuda_array_interface__=t.__cuda_array_interface__),
+    }
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("call", ["window", "step", "prefill"])
+def test_gdp_open_chunk_direct_graph_refuses_slot_buffers_of_another_size(backend, monkeypatch, call):
+    """A slot graph executed directly takes ``open_chunk`` and the state pool as it declares them.  Storage that holds
+    more than the declaration (rows of the long size under a plan for rows of the default size, more rows of the
+    default size under a plan for rows of the long size, a pool of more rows) would run at the declared row pitch,
+    across the caller's rows: it is refused before a kernel runs, as a torch tensor, a DLPack object and an array
+    interface object, and the slot beside the call's keeps its bytes and its sequence.  A bare address states no size
+    and is taken as given (it stays inside the storage)."""
+    recorded = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[8320, 12], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[8320, 0]], keep_empty=False, long=True)[0]
+    indices = torch.arange(3, dtype=torch.int32, device="cuda")
+    short, long = (la_ops.gated_delta_product_open_chunk_size(case.H, case.HV, case.HK, long_sequences=size) for size in (False, True))
+    # rows of the long size between guard bytes; slot 0 holds a sequence past token 8192
+    store = torch.full((5 * long,), SLOT_FILL, dtype=torch.uint8, device="cuda")
+    wide = store[long : 4 * long].view(3, long)
+    pool = new_slots(case, 3)[0]
+    pool[0] = state[0]
+    window_call(case, (pool, wide), indices[:1], [list(range(8300))], [0])
+    kept = pool.clone(), store.clone()
+    tokens = {"window": [8320, 8321], "step": [8320], "prefill": list(range(8320, 8332))}[call]
+    counts = [1] if call == "window" else None
+
+    def unchanged(name):
+        moved = (store != kept[1]).nonzero().flatten()
+        span = f"bytes {int(moved[0]) - long}..{int(moved[-1]) - long} of the rows (a row is {long})" if moved.numel() else ""
+        assert not moved.numel(), f"{name}: the rows of the long size and the bytes around them changed, {span}"
+        assert torch.equal(pool, kept[0]), f"{name}: the pool"
+
+    def refusal(swaps):
+        try:
+            execute_recorded(recorded, swaps)
+        except ValueError as error:
+            return str(error)
+        return "(the graph ran)"
+
+    # a call on rows of the default size, then its graph on the rows of the long size
+    own_pool, own = new_slots(case, 3)
+    window_call(case, (own_pool, own), indices[1:2], [tokens], [0], counts)
+    for name, producer in slot_producers().items():
+        said = refusal([(own_pool, pool), (own, producer(wide))])
+        unchanged(f"rows of the long size as {name}")
+        assert "open_chunk is bound to storage" in said, f"rows of the long size as {name}: {said}"
+        more = torch.full((5, *pool.shape[1:]), 0.25, device="cuda")
+        said = refusal([(own_pool, producer(more))])
+        assert bool((more == 0.25).all()), f"a pool of more rows as {name}"
+        assert "initial_state is bound to storage" in said, f"a pool of more rows as {name}: {said}"
+    execute_recorded(recorded, [(own_pool, pool), (own, wide.data_ptr())])  # a bare address: no size to hold it to
+    assert torch.equal(store[:long], kept[1][:long]) and torch.equal(store[4 * long :], kept[1][4 * long :]), "a bare address: the bytes around the storage"
+    store.copy_(kept[1])
+    pool.copy_(kept[0])
+    if call != "window":  # rows of the long size take no window call
+        # a call on rows of the long size, then its graph on more rows of the default size (as many bytes and more)
+        own_pool, own = new_slots(case, 3, long=True)
+        window_call(case, (own_pool, own), indices[1:2], [tokens], [0])
+        count = -(-3 * long // short) + 1
+        many = torch.full(((count + 2) * short,), SLOT_FILL, dtype=torch.uint8, device="cuda")
+        for name, producer in slot_producers().items():
+            said = refusal([(own, producer(many[short:-short].view(count, short)))])
+            assert bool((many == SLOT_FILL).all()), f"more rows of the default size as {name}"
+            assert "open_chunk is bound to storage" in said, f"more rows of the default size as {name}: {said}"
+    # the op itself refuses rows of another size or count by shape
+    for rows in (torch.zeros(3, short + 16), torch.zeros(3, long + 16), torch.zeros(4, short), torch.zeros(-(-3 * long // short), short)):
+        with pytest.raises(ValueError, match="open_chunk must be uint8"):
+            window_call(case, (pool, rows.to("cuda", torch.uint8)), indices[1:2], [tokens], [0], counts)
+    unchanged("the op's refusals")
+    # the sequence on slot 0 goes on with the bytes of the one call
+    more = window_call(case, (pool, wide), indices[:1], [list(range(8300, 8320))], [8300])[0]
+    assert_bitwise("the sequence beside the refused calls", more, whole[8300:8320])
 
 
 def test_gdp_window_limit_helper():

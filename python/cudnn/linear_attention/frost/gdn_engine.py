@@ -425,6 +425,8 @@ class CompiledGdn:
             self.num_pieces = anchor_capacity(num_seqs=B, total_tokens=self.q_rows)
         self.tinv_pass = self.chain or self.call_invariant
         self.window = "num_accepted_tokens" in node.inputs  # a slot call that may start behind tokens its slots hold
+        if self.window and not self.open_chunk:
+            raise ValueError(f"{self.plan_name}: num_accepted_tokens are the counts of a window call on open_chunk slots")
         self.train_states = "train_states" in node.inputs
         if self.train_states and not (self.call_invariant and not self.open_chunk and "initial_state" not in node.inputs):
             raise ValueError(f"{self.plan_name}: train_states is written by a call_invariant forward from the zero state, without slots")
