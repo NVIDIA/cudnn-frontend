@@ -112,6 +112,49 @@ def test_grouped_gemm_glu_wrapper_bf16(discrete, b_major, offsets_dtype):
 
 
 @pytest.mark.L0
+def test_grouped_gemm_glu_bf16_replay_rejects_negative_view(monkeypatch):
+    """A negative view of A has the recorded call's signature and data pointer; it must not replay the recording."""
+    import functools
+    import inspect
+
+    from cudnn import cpp_launcher
+    from cudnn.gemm.cutedsl.grouped.backend_utils import LAUNCHER_ENV
+
+    _require_bf16_glu_device()
+    if not cpp_launcher.ENABLED or cpp_launcher.VERIFY:
+        pytest.skip("needs the C++ launcher's replay: CUDNN_FRONTEND_CPP_LAUNCHER is 0 or verify")
+    monkeypatch.setattr(cpp_launcher, "HOT_CALLS", 2)  # record a signature's second call
+    plain = inspect.unwrap(cudnn.grouped_gemm_glu_wrapper_sm100)
+    python_calls = []
+
+    @functools.wraps(plain)
+    def counted(*args, **kwargs):
+        python_calls.append(1)
+        return plain(*args, **kwargs)
+
+    run = cpp_launcher.cpp_launched(counted, env=LAUNCHER_ENV, stream="current_stream")
+    problem = make_grouped_gemm_glu_bf16_problem()
+    kwargs = dict(
+        a_tensor=problem["a"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["b"],
+        sfb_tensor=None,
+        prob_tensor=problem["prob"],
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+    )
+    for _ in range(3):  # compile, record, replay
+        run(**kwargs)
+    torch.cuda.synchronize()
+    assert [type(r).__name__ for r in run.recordings.values()] == ["_Recording"]
+    assert len(python_calls) == 2, "the third call ran the Python wrapper instead of the replay"
+    with pytest.raises(ValueError, match="negative view"):
+        run(**dict(kwargs, a_tensor=torch._neg_view(problem["a"])))
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize(
     ("discrete", "dynamic", "glu_layout"),
     [(False, None, "interleaved_32"), (True, True, "interleaved_32"), (False, None, "gate_then_up")],

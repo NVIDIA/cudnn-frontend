@@ -5,8 +5,8 @@
 
 :func:`cpp_launched` wraps an API function whose GPU work is kernel launches made
 through :func:`launch`, plus torch allocations and fills. Calls are keyed by
-their arguments (each tensor's dtype, shape, strides and device, and the other
-arguments' values and types). A signature runs as usual until it has been called
+their arguments (each tensor's dtype, shape, strides, device and negative and
+conjugate view bits, and the other arguments' values and types). A signature runs as usual until it has been called
 ``HOT_CALLS`` times (the first half of them counted by the first argument's shape
 alone, which is all a shape that never repeats costs); that call runs as usual
 too and records what it does: each
@@ -282,6 +282,7 @@ def signature(types, env, stream):
             plain.append(i)
     pick_plain, pick_tensors, pick_floats = picker(plain), picker(tensors), picker(floats)
     meta, stride, sign, ones, cuda = attrgetter("dtype", "shape", "device"), torch.Tensor.stride, math.copysign, itertools.repeat(1.0), torch.cuda
+    is_neg, is_conj = torch.Tensor.is_neg, torch.Tensor.is_conj
     read = environment(env)
 
     def key(values):
@@ -289,6 +290,8 @@ def signature(types, env, stream):
         given, numbers = pick_tensors(values), pick_floats(values)
         # 0.0 == -0.0, and they are different arguments
         key = (ident, device, pick_plain(values), tuple(map(meta, given)), tuple(map(stride, given)), numbers, tuple(map(sign, ones, numbers)))
+        # A negative or conjugate view binds its storage's pointer and keeps the sign as a view bit: not the recorded tensor.
+        key += (tuple(map(is_neg, given)), tuple(map(is_conj, given)))
         if streams:  # whether it is torch's current stream decides which allocations a recording can place on it
             current = _current_stream(device)
             key += tuple([_stream_handle(values[i]) == current for i in streams])
