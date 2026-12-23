@@ -496,11 +496,15 @@ def test_prefill_equals_chunked_prefill_equals_decode_past_the_first_boundary():
 
 
 def span_carry(model, sequences, seed=3):
-    """The three carry buffers of a span call of ``sequences`` sequences, with arbitrary first contents (NaN in ``open_piece``)."""
+    """The three carry buffers of a span call of ``sequences`` sequences, with arbitrary first contents: ``open_piece``
+    holds ``PIECE_FILL``, a finite value, so a row the call left and a row a refusal filled with NaN differ."""
     g = torch.Generator(device=model.device).manual_seed(seed)
     state = torch.randn(sequences, model.heads, V, K, generator=g, device=model.device)
     conv_state = torch.randn(sequences, entry.TAPS - 1, entry.conv_channels(model.heads), generator=g, device=model.device).to(torch.bfloat16)
-    return state, conv_state, torch.full((sequences, model.heads, 256, K), float("nan"), device=model.device)
+    return state, conv_state, torch.full((sequences, model.heads, 256, K), PIECE_FILL, device=model.device)
+
+
+PIECE_FILL = 5.0
 
 
 def span(model, x, lens, positions, carry, **kw):
@@ -649,13 +653,14 @@ def test_a_span_call_declines_by_name_and_refuses_a_position_on_the_device():
         model.block(
             x, cu, *model.weights, **{**good, "state": shared[: state.numel()].view_as(state), "open_piece": shared[64 : 64 + piece.numel()].view_as(piece)}
         )
-    assert bits_equal(state, kept[0]) and bits_equal(conv_state, kept[1]) and bool(torch.isnan(piece).all())
+    assert bits_equal(state, kept[0]) and bits_equal(conv_state, kept[1]) and bool((piece == PIECE_FILL).all())
     for bad in (32, -64, 2**40, 2**63 - 64):
         carry = span_carry(model, 2)
         out = span(model, x, lens, [bad, 0], carry)
         assert bool(torch.isnan(out[:200].float()).all()), bad
         assert bool(torch.isnan(carry[0][0]).all()) and bool(torch.isnan(carry[2][0]).all()), f"the carry of the span refused at {bad}"
         assert bits_equal(out[200:], one[200:]), bad
+        assert bool((carry[2][1] == PIECE_FILL).all()), f"the open_piece row beside the span refused at {bad}"
         behind = span(model, x[:64], [64], [256], [t[:1] for t in carry])
         assert bool(torch.isnan(behind.float()).all()), f"the span behind the one refused at {bad}"
     carry = span_carry(model, 2)
@@ -693,6 +698,7 @@ def test_a_span_call_refuses_offsets_that_wrap_in_32_bits():
             assert bits_equal(out[8:16], one), "offsets in range"
         else:
             assert bool(torch.isnan(out[8:16].float()).all()), offsets
+            assert bool(torch.isnan(carry[0][1:3]).all()) and bool(torch.isnan(carry[2][1:3]).all()), f"the state and open_piece rows of the call refused whole, {offsets}"
         assert bool((out[:8] == 9).all()) and bool((out[16:] == 9).all()), offsets
         for t, was in zip(carry, kept):
             assert bits_equal(t[0], was[0]) and bits_equal(t[3], was[3]), offsets
@@ -700,18 +706,23 @@ def test_a_span_call_refuses_offsets_that_wrap_in_32_bits():
 
 def test_a_span_call_keeps_the_carry_of_a_sequence_without_tokens():
     """A sequence without tokens in a span call of several is not run: its ``state``, ``conv_state`` and ``open_piece``
-    rows keep their bytes, and the sequences around it return the stateless call's bytes."""
+    rows keep their bytes, and the sequences around it return the stateless call's bytes.  At a refused position its
+    ``state`` and ``open_piece`` rows are NaN."""
     device = served_device()
     model = Model(6, 2, device)
     x = model.rows(130, 8)
     one = model.stateless(x, [70, 60])
     carry = span_carry(model, 3)
-    carry[2].fill_(5.0)
     kept = [t.clone() for t in carry]
     out = span(model, x, [70, 0, 60], [0, 64, 0], carry)
     assert bits_equal(out, one)
     for t, was in zip(carry, kept):
         assert bits_equal(t[1], was[1])
+    for bad in (32, -64, 2**40):
+        carry = span_carry(model, 3)
+        assert bits_equal(span(model, x, [70, 0, 60], [0, bad, 0], carry), one), bad
+        assert bool(torch.isnan(carry[0][1]).all()) and bool(torch.isnan(carry[2][1]).all()), f"the carry of the sequence without tokens refused at {bad}"
+        assert bool((carry[2][2] == PIECE_FILL).all()), bad
 
 
 def test_the_span_table_is_made_by_the_first_span_call():
