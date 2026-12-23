@@ -8550,25 +8550,26 @@ _SM80_FLAVOR_CAUSAL_L2_MIB = {
     "llama": 16,
     "gptoss": 16,
     "dsv3": 8,
+    "d192": 8,
     "qwen": 8,
     "wide512": 8,
     "mla576": 8,
 }
 
 # Ascending (D_QK, D_V) order so the flavor pick walks closest-from-above.
-_SM80_SUPPORTED_FLAVORS = ("gptoss", "llama", "dsv3", "qwen", "wide512", "mla576")
+_SM80_SUPPORTED_FLAVORS = ("gptoss", "llama", "dsv3", "d192", "qwen", "wide512", "mla576")
 
 # Flavors that route to the dedicated d=256 kernel (symmetric K+V prefetch);
 # all others use the shared generic kernel.
 _SM80_D256_FLAVORS = ("qwen", "wide512", "mla576")
 
 
-def _sm80_pick_flavor(d_qk: int, d_v: int) -> str:
+def _sm80_pick_flavor(d_qk: int, d_v: int, paged: bool = False) -> str:
     """Smallest kernel flavor whose ``(D_QK, D_V)`` envelope covers
     ``(d_qk, d_v)``.  Exact-match wins when both axes match; otherwise walk
     the supported flavors in ascending order and pick the first that fits.
     Raises if either head dimension exceeds the native envelopes."""
-    return _sm80_config.pick_flavor(d_qk, d_v)
+    return _sm80_config.pick_flavor(d_qk, d_v, paged)
 
 
 def _sm80_resolve_scheduler(
@@ -8948,13 +8949,13 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         part_reason = part_mismatch(self._device_cc, type(self).__name__, *(() if self._parts is None else (self._parts,)))
         self._value_error_if(part_reason is not None, f"{part_reason} on {device}")
 
-        self.flavor = _sm80_pick_flavor(d_qk, d_v)
+        self.flavor = _sm80_pick_flavor(d_qk, d_v, bool(self.paged))
         self.flavor_d_qk, self.flavor_d_v = _SM80_FLAVOR_DIMS[self.flavor]
         _, num_warps_default, _ = _SM80_FLAVOR_KNOBS[self.flavor]
         # The shared rule (the split-KV model reads it too); explicit TILE_M requests stay intact.
         tile_m_default = _sm80_config.default_tile_m(d_qk, d_v, s_qo, self.thd)
         self.kernel_tile_m = tile_m_default if self.tile_m is None else int(self.tile_m)
-        self.kernel_num_warps = 4 if self.flavor in ("llama", "dsv3", "qwen") and self.kernel_tile_m == 64 else num_warps_default
+        self.kernel_num_warps = 4 if self.flavor in ("llama", "dsv3", "d192", "qwen") and self.kernel_tile_m == 64 else num_warps_default
         if self.flavor not in ("wide512", "mla576") and self.kernel_tile_m in (16, 32):
             self.kernel_num_warps = self.kernel_tile_m // 16
         # Shared with the split-KV planner, like the Q tile.
