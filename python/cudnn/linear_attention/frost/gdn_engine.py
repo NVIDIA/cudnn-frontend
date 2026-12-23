@@ -946,8 +946,9 @@ class CompiledGdn:
         """Refuse what would make a kernel address bytes an operand does not hold.  On ``open_chunk`` plans and on the
         anchored ones: an operand of another element type than declared (``run`` refuses another shape; a slot call's
         declared shapes and types are held by ``slot_call_refusal``, and only its untyped outputs, ``O`` and a
-        ``final_state`` without a type, are read here) and every shape override.  On the other ``call_invariant`` plans: a shape override that changes a shape, spaces an operand's
-        rows apart, or names more bytes than the operand's producer holds (the regions are sized when the plan is built).
+        ``final_state`` without a type, are read here) and every shape override.  On the other ``call_invariant`` plans:
+        a shape override that changes a shape, spaces an operand's rows apart, or names more bytes than the operand's
+        producer holds (the regions are sized when the plan is built).
         A ``train_states`` slot whose producer holds fewer bytes than the declared buffer or sits on another device."""
         if self.train_states:
             slot, need = slots[self.index_train_states], 4 * math.prod(self.train_shape)
