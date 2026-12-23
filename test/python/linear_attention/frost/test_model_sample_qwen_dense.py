@@ -148,13 +148,22 @@ blocks back to the driver; a host case holds it.
 Every line of a run is read from standard error, which is not the sample's alone: a library may print there first, and
 behind the run's last line.  A cell that reads the header of a run finds it by the run's tag (``_header``), and
 one that reads the line in front of the verdict counts from the verdict (``_in_front_of_the_verdict``); host cases
-hold both, and the cells of a run with draft tokens read every run between two lines that are not the sample's."""
+hold both, and the cells of a run with draft tokens read every run between two lines that are not the sample's.
 
+A program of a cell takes its turn on the GPU where the card cannot hold a program of every pytest process that shares
+it (``model_sample_gpu_turn``): the fresh interpreters through ``_gpu_program``, the runs in this process through
+``_in_this_process``.  The workers of a parallel run start their programs at the same moment; on a small card the one
+that allocates last runs out of memory, which its cell reads as a failed run and which no retry of a test sees.  Where
+one process runs, or the card holds a program of each, nothing is taken.  Host cases hold both, between two processes."""
+
+import errno
 import gc
 import importlib.util
 import math
 import os
 import re
+import signal
+import stat
 import subprocess
 import sys
 import time
@@ -168,6 +177,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("cudnn")
 
 import frost_routing  # noqa: E402
+from linear_attention.frost import model_sample_gpu_turn as gpu_turn  # noqa: E402
 
 MODELS = Path(__file__).resolve().parents[4] / "samples" / "models"
 SCRIPT = MODELS / "run.py"  # the sample's program: a plain run, or -- behind DRAFT -- a run with draft tokens
@@ -367,6 +377,18 @@ def test_a_block_whose_row_gates_nothing_on_a_class_may_differ_among_four_there(
 CHILD_SECONDS = 3600  # the fresh interpreter's deadline: imports, the compiles of both sequence counts and the run, far above what they take
 
 
+def _gpu_program(program, environment=None):
+    """``program`` in a fresh interpreter, the one way the cells of the sample's test modules start one: what
+    ``subprocess.run`` returns, both streams read as text, or its ``subprocess.TimeoutExpired`` at ``CHILD_SECONDS``.
+    ``environment``: the interpreter's variables, this process's where it is None.
+
+    The interpreter starts inside this process's turn on the GPU (``model_sample_gpu_turn``): on a card that cannot hold
+    a program of every pytest process that shares it, it starts when the program of another process has ended.  The
+    turn is taken in front of the start, so the deadline counts from the start and never over a wait."""
+    with gpu_turn.turn(record=frost_routing.measured):
+        return subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=CHILD_SECONDS, env=environment)
+
+
 def _fresh_interpreter(arguments, tag="[00]", environment=None):
     """The sample's program as a user runs it: in a fresh interpreter, which imports the ``cudnn`` package this process imported.
     Returns ``(exit code, the run's lines, what the run wrote to standard output)``: a sample writes every line of a run
@@ -387,7 +409,7 @@ def _fresh_interpreter(arguments, tag="[00]", environment=None):
     )
     try:
         env = None if environment is None else {**os.environ, **environment}
-        done = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=CHILD_SECONDS, env=env)
+        done = _gpu_program(child, env)
     except subprocess.TimeoutExpired as late:
         shown = [part.decode(errors="replace") if isinstance(part, bytes) else (part or "") for part in (late.stdout, late.stderr)]
         pytest.fail(f"the sample did not end within {CHILD_SECONDS} s in a fresh interpreter\n--- stdout\n{shown[0][-6000:]}\n--- stderr\n{shown[1][-6000:]}")
@@ -416,24 +438,29 @@ def _in_this_process(sample, capsys, arguments):
     and behind it as ``sys.last_traceback`` until the next test that runs.  Either way the memory would stay allocated
     in this worker while later cells are planned against what is free.  So the frames of a failure and of every failure
     it was raised from are cleared where it is raised, the cycles are collected on both ways out, and PyTorch's cached
-    blocks go back to the driver; a failure is raised as it was, with its lines."""
-    try:
-        code = sample.main(arguments)
-    except BaseException as failure:
-        chain, seen = failure, set()
-        while chain is not None and id(chain) not in seen:
-            seen.add(id(chain))
-            traceback.clear_frames(chain.__traceback__)
-            chain = chain.__cause__ or chain.__context__
-        raise
-    finally:
-        gc.collect()  # the sessions of the run, and what the cleared frames held
-        if torch.cuda.is_available() and torch.cuda.is_initialized():
-            try:  # a context a failure left unusable is reported by the crash guard of conftest.py: what is raised here is the run's failure
-                torch.cuda.synchronize()  # before the cache is released (test/AGENTS.md, "Memory and parallel workers")
-                torch.cuda.empty_cache()
-            except RuntimeError:
-                pass
+    blocks go back to the driver; a failure is raised as it was, with its lines.
+
+    The run holds what a program in a fresh interpreter holds, so it takes this process's turn on the GPU as one does
+    (``_gpu_program``), and gives it back when its memory is back with the driver."""
+    with gpu_turn.turn(record=frost_routing.measured):
+        try:
+            code = sample.main(arguments)
+        except BaseException as failure:
+            chain, seen = failure, set()
+            while chain is not None and id(chain) not in seen:
+                seen.add(id(chain))
+                traceback.clear_frames(chain.__traceback__)
+                chain = chain.__cause__ or chain.__context__
+            raise
+        finally:
+            gc.collect()  # the sessions of the run, and what the cleared frames held
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                try:
+                    torch.cuda.synchronize()  # before the cache is released (test/AGENTS.md, "Memory and parallel workers")
+                    torch.cuda.empty_cache()
+                except RuntimeError:
+                    # a context a failure left unusable is reported by the crash guard of conftest.py: what is raised here is the run's failure
+                    pass
     captured = capsys.readouterr()
     return code, captured.err, captured.out  # the run's lines; and standard output, which is for generated text
 
@@ -2847,7 +2874,7 @@ def _program(program, tag, key, what, unobserved="RAN fe-entries stack (kernels 
     )
     start = time.perf_counter()
     try:
-        done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=CHILD_SECONDS)
+        done = _gpu_program(program)
     except subprocess.TimeoutExpired as late:
         shown = [part.decode(errors="replace") if isinstance(part, bytes) else (part or "") for part in (late.stdout, late.stderr)]
         pytest.fail(f"the {what} did not end within {CHILD_SECONDS} s in a fresh interpreter\n--- stdout\n{shown[0][-6000:]}\n--- stderr\n{shown[1][-6000:]}")
@@ -3095,6 +3122,332 @@ def test_a_run_in_this_process_leaves_nothing_of_itself_behind(capsys):
     finally:
         if collecting:
             gc.enable()
+
+
+NO_FILE_LOCK = "this platform has no advisory file lock: a program takes no turn on it"
+#: The lock file of the card the host cases of a turn state, as ``model_sample_gpu_turn`` names it.
+TURN_LOCK = "cudnn-frontend-tests-gpu-a-made-up-card.lock"
+
+#: A stand-in for a GPU program in the host cases of a turn: no GPU, no model.  It writes its start and its end to a file.
+#: The first one ends when the second process's program has started beside it, or when the file ``waits`` is there: the
+#: second process writes it when it waits for its turn.  ``waits`` empty: the first one ends behind the second one's start.
+TURN_PROGRAM = """
+import os, time
+
+
+def note(word):
+    with open({log!r}, "a") as lines:
+        lines.write({name!r} + " " + word + "\\n")
+
+
+note("start")
+if {name!r} == "first":
+    deadline = time.monotonic() + 120
+    while not ("second start" in open({log!r}).read() or os.path.exists({waits!r})) and time.monotonic() < deadline:
+        time.sleep(0.05)
+note("end")
+"""
+
+#: The other pytest process of those cases, without pytest: it loads the helper by its path, states the card and the
+#: directory of the case and runs the first program inside its turn -- to the program's end, or, where it ``dies``, until
+#: the second process waits for its turn: then it is killed with the turn held and its program running.
+TURN_OTHER_PROCESS = """
+import importlib.util, os, signal, subprocess, sys, time
+
+spec = importlib.util.spec_from_file_location("model_sample_gpu_turn", {helper!r})
+turn = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(turn)
+turn.card, turn.directory = (lambda: {card!r}), (lambda: {directory!r})
+with turn.turn() as held:
+    assert held, "the first process holds the turn"
+    if {dies!r}:
+        subprocess.Popen([sys.executable, "-c", {first!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 120
+        while not (os.path.exists({waits!r}) or os.path.exists({log!r}) and "second start" in open({log!r}).read()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGKILL)
+    code = subprocess.run([sys.executable, "-c", {first!r}]).returncode
+raise SystemExit(code)
+"""
+
+
+def _turns_among(monkeypatch, tmp_path, workers, shared, card, wait):
+    """The configuration a host case of a turn states: ``workers`` of a pytest-xdist run, a GPU declared ``shared`` (None:
+    the variable is not set) and no per-test deadline -- variables, which a process that this one starts has as well --
+    and, in this process, the ``card`` it sees, the lock file in ``tmp_path`` and ``wait`` seconds as the longest that a
+    test waits.  The count of this process's turns starts at nothing, and so does what the test has waited.  Returns
+    the list the record of the job log is written to."""
+    for name, value in (("PYTEST_XDIST_WORKER_COUNT", workers), ("CUDNN_TEST_SHARED_GPU", shared), ("CUDNN_TEST_TIMEOUT", None)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    record = []
+    monkeypatch.setattr(gpu_turn, "card", lambda: card)
+    monkeypatch.setattr(gpu_turn, "directory", lambda: str(tmp_path))
+    monkeypatch.setattr(gpu_turn, "WAIT_SECONDS", wait)
+    monkeypatch.setattr(gpu_turn, "_count", {name: type(value)() for name, value in gpu_turn._count.items()})
+    monkeypatch.setattr(gpu_turn, "_spent", {"test": "", "seconds": 0.0})
+    monkeypatch.setattr(frost_routing, "measured", lambda key, text: record.append((key, text)))  # the made-up programs stay out of the routing record
+    return record
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.skipif(gpu_turn.fcntl is None, reason=NO_FILE_LOCK)
+@pytest.mark.parametrize("dies", [False, True], ids=["ends", "dies"])
+def test_a_gpu_program_starts_when_the_program_of_another_process_has_ended_or_that_process_has_died(dies, monkeypatch, tmp_path, capfd, request):
+    """The turn between two processes, without a GPU: four workers are stated on a made-up card that holds three programs,
+    and the programs are stand-ins that write their start and their end to one file.  Another process takes its turn
+    through the helper and starts the first program; this process then starts the second one the way every cell does
+    (``_gpu_program``).  The first program ends when the second process waits for its turn, or when the second program
+    has started beside it: without a turn that start comes first, and the file holds it in front of the first one's end.
+    With the turn the file holds the first program from its start to its end, then the second; the wait is said on
+    standard error by the test that waits, with its bound, and is counted in the record of the job log.
+    Where the other process is killed with its turn held and its program still running, the turn is not left behind:
+    the second process, which waited for it, has it, and its program starts beside the first, which ends behind that
+    start."""
+    log, waits = tmp_path / "log", tmp_path / "waits"
+    card = ("a-made-up-card", 4 * gpu_turn.PROGRAM_BYTES - 1)
+    record = _turns_among(monkeypatch, tmp_path, "4", None, card, wait=120)  # a host budget for a case that fails; none is waited out
+    say = gpu_turn.say
+
+    def say_and_tell(line):
+        say(line)
+        if ": waits for its turn on the GPU" in line:
+            waits.write_text(line)
+
+    monkeypatch.setattr(gpu_turn, "say", say_and_tell)
+    first = TURN_PROGRAM.format(log=str(log), name="first", waits="" if dies else str(waits))
+    other = TURN_OTHER_PROCESS.format(helper=gpu_turn.__file__, card=card, directory=str(tmp_path), dies=dies, first=first, waits=str(waits), log=str(log))
+    process = subprocess.Popen([sys.executable, "-c", other], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 120  # a host budget: two interpreters start
+        while not (log.exists() and log.read_text()) and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        started = log.exists() and log.read_text() == "first start\n"
+        if started:
+            done = _gpu_program(TURN_PROGRAM.format(log=str(log), name="second", waits=""))
+            process.wait(timeout=120)
+            deadline = time.monotonic() + 120
+            while "first end" not in log.read_text() and time.monotonic() < deadline:  # the first program, where it outlives its process
+                time.sleep(0.05)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        printed = process.communicate()[0]
+    assert started, f"the other process did not start its program inside its turn\n{printed}"
+    assert done.returncode == 0 and done.stdout == "" and done.stderr == "", done.stderr
+    lines, said = log.read_text().splitlines(), capfd.readouterr().err
+    if dies:
+        beside = lines[:2] == ["first start", "second start"] and sorted(lines[2:]) == ["first end", "second end"]
+        assert beside, f"the second program starts when the process that held the turn has died\n{lines}"
+        assert process.returncode == -signal.SIGKILL, printed
+    else:
+        assert lines == ["first start", "first end", "second start", "second end"], f"the second program starts when the first has ended\n{lines}"
+        assert process.returncode == 0, printed
+    who = re.escape(f"{request.node.nodeid} ({gpu_turn._process()})")
+    waits_and_waited = (
+        rf"\[gpu-turn\] {who}: waits for its turn on the GPU, at most 120 s \(.+{re.escape(TURN_LOCK)}\)\n",
+        rf"\[gpu-turn\] {who}: waited \d+ s for its turn on the GPU\n",
+    )
+    assert re.fullmatch("".join(waits_and_waited), said), f"the test that waits says that it waits, and how long it waited; it said\n{said}"
+    counted = rf"1 asked; 1 waited, \d+ s in all, the longest \d+ s: {re.escape(request.node.nodeid)}; 0 ran without a turn"
+    assert len(record) == 1 and record[0][0] == f"model sample: its GPU programs in turns, {gpu_turn._process()}", record
+    assert re.fullmatch(counted, record[0][1]), record
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.skipif(gpu_turn.fcntl is None, reason=NO_FILE_LOCK)
+@pytest.mark.parametrize(
+    "workers, shared, programs, short, takes",
+    [
+        (None, None, 1, 1, False),
+        ("1", None, 1, 1, False),
+        ("4", None, 4, 0, False),
+        ("4", None, 4, 1, True),
+        ("2", None, 2, 1, True),
+        (None, "1", gpu_turn.SHARED_GPU_PROCESSES, 0, False),
+        (None, "1", gpu_turn.SHARED_GPU_PROCESSES, 1, True),
+        ("8", "1", 8, 0, False),
+        ("8", "1", 8, 1, True),
+        ("4", None, None, 0, False),
+    ],
+    ids=[
+        "one-process",
+        "one-worker",
+        "four-workers-on-a-card-of-four-programs",
+        "four-workers-on-a-card-one-byte-short-of-four-programs",
+        "two-workers-on-a-card-one-byte-short-of-two-programs",
+        "shared-on-a-card-of-the-programs-counted",
+        "shared-on-a-card-one-byte-short-of-them",
+        "shared-eight-workers-on-a-card-of-eight-programs",
+        "shared-eight-workers-on-a-card-one-byte-short-of-eight-programs",
+        "four-workers-and-no-gpu-that-states-an-id",
+    ],
+)
+def test_a_gpu_program_takes_a_turn_only_among_several_processes_on_a_card_that_cannot_hold_a_program_of_each(
+    workers, shared, programs, short, takes, monkeypatch, tmp_path, capfd
+):
+    """The rule of a turn, without a GPU, on stated configurations: the workers of a pytest-xdist run, a GPU declared
+    shared, and a made-up card whose total memory is that of ``programs`` programs, less ``short`` bytes.  One process
+    takes no turn on any card; several take none on a card that holds a program of each, and one where a byte is
+    missing; a GPU declared shared counts the processes of ``SHARED_GPU_PROCESSES``, or the workers where they are more.
+    Both ways a cell runs a program are held: the fresh interpreter (a stand-in for it) and the run in this process.
+    Where no turn is needed, none is asked for: the lock of the card is held here by another descriptor for the length
+    of the case, and each program runs at once all the same, says nothing and counts nothing.  Where one is needed,
+    the lock is held while the program runs -- another descriptor does not get it -- and is free behind it."""
+    fcntl = gpu_turn.fcntl
+    card = None if programs is None else ("a-made-up-card", programs * gpu_turn.PROGRAM_BYTES - short)
+    record = _turns_among(monkeypatch, tmp_path, workers, shared, card, wait=1)  # a turn wrongly asked for ends the case in a second, said
+    lock = tmp_path / TURN_LOCK
+
+    def free():
+        """Whether another descriptor gets the lock of the card at this moment."""
+        descriptor = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(descriptor)
+        return True
+
+    during = []
+
+    class Program:
+        @staticmethod
+        def main(arguments):
+            during.append(free())
+            return 0
+
+    monkeypatch.setattr(subprocess, "run", lambda *_, **__: during.append(free()) or subprocess.CompletedProcess([], 0, stdout="", stderr=""))
+    assert gpu_turn.needed() == takes, "the rule"
+    another = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o600)
+    try:
+        if not takes:
+            fcntl.flock(another, fcntl.LOCK_EX)
+        assert _gpu_program("").returncode == 0
+        code, said, _ = _in_this_process(Program, capfd, [])
+    finally:
+        os.close(another)
+    assert code == 0 and "[gpu-turn]" not in said + capfd.readouterr().err, "no program waited"
+    assert during == [False, False], "both programs ran with the lock of the card held: by their turns, or by the other descriptor"
+    assert free(), "no turn is left behind"
+    counts = ["1 asked; 0 waited, 0 s in all; 0 ran without a turn", "2 asked; 0 waited, 0 s in all; 0 ran without a turn"]
+    assert [text for _, text in record] == (counts if takes else []), record
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.skipif(gpu_turn.fcntl is None, reason=NO_FILE_LOCK)
+def test_a_wait_for_a_turn_ends_at_its_bound_and_the_program_runs_without_one(monkeypatch, tmp_path, capfd, request):
+    """What bounds a wait, without a GPU: four workers stated on a made-up card that holds three programs, the lock of the
+    card held by another descriptor that never gives it back, and one second as the longest that a test waits.  The
+    program -- a stand-in for the fresh interpreter -- waits that second and then runs without a turn; the test that
+    waits says both on standard error, and the record of the job log counts a program that ran without one.  The next
+    program of the same test does not wait a second time: the bound is that of the test's waits together.  It is the
+    smaller of ``WAIT_SECONDS`` and ``WAIT_SHARE`` of a per-test deadline that is set.  A turn asked for inside a turn
+    waits for nothing: this process holds it.  A lock file that cannot be opened, and a platform without the lock, leave
+    the program to run as it did before there were turns -- the first says so."""
+    fcntl = gpu_turn.fcntl
+    card = ("a-made-up-card", 4 * gpu_turn.PROGRAM_BYTES - 1)
+    record = _turns_among(monkeypatch, tmp_path, "4", None, card, wait=1)
+    lock, who = tmp_path / TURN_LOCK, f"{request.node.nodeid} ({gpu_turn._process()})"
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda *_, **__: ran.append(len(ran)) or subprocess.CompletedProcess([], 0, stdout="", stderr=""))
+    for deadline, bound in (("0", 1), ("2", 2 * gpu_turn.WAIT_SHARE), ("1500", 1)):
+        monkeypatch.setenv("CUDNN_TEST_TIMEOUT", deadline)
+        assert gpu_turn.wait_seconds() == pytest.approx(bound), deadline
+    monkeypatch.delenv("CUDNN_TEST_TIMEOUT")
+    assert gpu_turn.wait_seconds() == 1
+
+    with gpu_turn.turn() as outer:
+        with gpu_turn.turn() as inner:
+            pass
+    assert (outer, inner) == (True, False) and capfd.readouterr().err == "", "a turn inside a turn"
+
+    another = os.open(lock, os.O_RDONLY)
+    try:
+        fcntl.flock(another, fcntl.LOCK_EX)
+        assert _gpu_program("").returncode == 0 and ran == [0]
+        first = capfd.readouterr().err
+        assert _gpu_program("").returncode == 0 and ran == [0, 1]
+        second = capfd.readouterr().err
+    finally:
+        os.close(another)
+    without = "runs without a turn, none came within the {} s its test may still wait"
+    assert first == f"[gpu-turn] {who}: waits for its turn on the GPU, at most 1 s ({lock})\n[gpu-turn] {who}: {without.format(1)}\n"
+    assert second == f"[gpu-turn] {who}: {without.format(0)}\n", "the test has waited its second: its next program asks once and runs"
+    counted = rf"3 asked; 1 waited, \d+ s in all, the longest \d+ s: {re.escape(request.node.nodeid)}; 2 ran without a turn"
+    assert len(record) == 2 and re.fullmatch(counted, record[1][1]), record
+
+    monkeypatch.setattr(gpu_turn, "directory", lambda: str(tmp_path / "no such directory"))
+    assert _gpu_program("").returncode == 0 and ran == [0, 1, 2]
+    said = capfd.readouterr().err
+    assert said.startswith(f"[gpu-turn] {who}: runs without a turn, the lock file ") and said.count("\n") == 1, said
+    assert len(record) == 3 and record[2][1].endswith("; 3 ran without a turn"), record
+
+    monkeypatch.setattr(gpu_turn, "fcntl", None)
+    assert not gpu_turn.needed()
+    assert _gpu_program("").returncode == 0 and ran == [0, 1, 2, 3] and capfd.readouterr().err == "" and len(record) == 3
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.skipif(gpu_turn.fcntl is None, reason=NO_FILE_LOCK)
+def test_the_lock_file_of_a_turn_is_its_owners_alone_and_a_program_whose_process_cannot_open_it_runs_without_a_turn(monkeypatch, tmp_path, capfd, request):
+    """The lock file a turn makes, without a GPU: four workers stated on a made-up card that holds three programs.  The
+    file is its owner's alone: it has no bit of the group and none of the world, made under a process mask that keeps
+    every bit a creation asks for.  So a process of another account cannot open it.  That process is stood in for
+    twice: by an ``os.open`` that refuses the lock file with the error the operating system has for a file of another
+    account, and -- where this process is not the superuser, whom no mode refuses -- by a lock file without a
+    permission bit, which the operating system itself refuses.  Each time the program runs all the same, without a
+    turn; the test says so on standard error, with the file and the reason, and the record of the job log counts a
+    program that ran without one.  The helper changes no mode: the file is opened as it is found."""
+    card = ("a-made-up-card", 4 * gpu_turn.PROGRAM_BYTES - 1)
+    record = _turns_among(monkeypatch, tmp_path, "4", None, card, wait=1)
+    lock, who = tmp_path / TURN_LOCK, f"{request.node.nodeid} ({gpu_turn._process()})"
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda *_, **__: ran.append(len(ran)) or subprocess.CompletedProcess([], 0, stdout="", stderr=""))
+    mask = os.umask(0)  # every bit a creation asks for is kept: the mode of the file is the one the helper asks for
+    try:
+        assert not lock.exists() and _gpu_program("").returncode == 0 and ran == [0] and capfd.readouterr().err == ""
+    finally:
+        os.umask(mask)
+    mode = stat.S_IMODE(lock.stat().st_mode)
+    assert mode & stat.S_IRUSR and not mode & (stat.S_IRWXG | stat.S_IRWXO), f"the lock file a turn made has the mode {mode:03o}"
+    assert [text for _, text in record] == ["1 asked; 0 waited, 0 s in all; 0 ran without a turn"], record
+
+    refused = f"[gpu-turn] {who}: runs without a turn, the lock file {lock} cannot be opened ({os.strerror(errno.EACCES)})\n"
+    opened = os.open
+
+    def of_another_account(path, *arguments, **named):
+        if os.fspath(path) == str(lock):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(lock))
+        return opened(path, *arguments, **named)
+
+    monkeypatch.setattr(os, "open", of_another_account)
+    try:
+        assert _gpu_program("").returncode == 0 and ran == [0, 1]
+    finally:
+        monkeypatch.setattr(os, "open", opened)
+    assert capfd.readouterr().err == refused, "the program ran, and its test says that it took no turn and why"
+    assert len(record) == 2 and record[1][1] == "2 asked; 0 waited, 0 s in all; 1 ran without a turn", record
+    asked = 2
+    if os.geteuid() != 0:
+        lock.chmod(0)
+        try:
+            assert _gpu_program("").returncode == 0 and ran == [0, 1, 2]
+        finally:
+            lock.chmod(mode)
+        assert capfd.readouterr().err == refused, "the operating system's own refusal reads the same"
+        asked = 3
+        assert len(record) == 3 and record[2][1] == "3 asked; 0 waited, 0 s in all; 2 ran without a turn", record
+    assert stat.S_IMODE(lock.stat().st_mode) == mode, "no mode was changed by a turn"
+    assert _gpu_program("").returncode == 0 and len(ran) == asked + 1 and capfd.readouterr().err == "", "... and the next program of its owner takes its turn"
+    assert record[-1][1] == f"{asked + 1} asked; 0 waited, 0 s in all; {asked - 1} ran without a turn", record
 
 
 PAGED_PROGRAM = """
@@ -4658,19 +5011,25 @@ def _block_lines(out, sequences, prompts, stack, kernels=True, attention_layers=
     assert f"[block] the row of attention.prompt: {BLOCK_ROW}, band attention_block_extend, 8 exact launches a call" in lines, "the row of the block"
     with_row = _pass_has_the_kernel_row(lines)  # the recurrence of a linear-attention layer of the pass is on its kernel row too: from the run's own table
     with_library = _pass_has_the_library_row(lines)  # ... and the out-projection of that layer on the library's row: from the same table
+    with_graph = _pass_has_the_graph_rows(lines)  # ... or both projections on the graph the sample builds, where the table of a full pass names it
     behind = _pass_rows_behind(lines)  # ... and the MLP's and the head's blocks on the decode step's kernel rows in a full pass: from the same table
-    rows = sorted([PASS_KERNEL_BLOCK] * with_row + [PASS_OUT_BLOCK] * with_library + ["attention.prompt", *behind])  # the kernel rows every pass of the run has
+    with_norm = PASS_NORM_BLOCK in _pass_kernel_rows(lines)  # ... and the norm on its row, in the stacks of that row: from the same table
+    # the kernel rows every pass of the run has.  With the graph the in-projection is on a kernel row at every row count of a pass (its entry
+    # to 32 rows, the graph behind them), and so is the out-projection on the sample's stack (the library's row in front of the graph's first)
+    projections = ([PASS_IN_BLOCK] + [PASS_OUT_BLOCK] * (stack == "native")) if with_graph else [PASS_OUT_BLOCK] * with_library
+    rows = sorted([PASS_NORM_BLOCK] * with_norm + [PASS_KERNEL_BLOCK] * with_row + projections + ["attention.prompt", *behind])
     firsts = [line for line in lines if line.startswith("prompt passes against decode steps (")]
     assert len(firsts) == 2 * len(prompts), firsts
     of_rows = [index for index, line in enumerate(lines) if line.startswith("  blocks of a pass  ")]
     assert len(of_rows) == 2 * len(prompts), [lines[index] for index in of_rows]
-    # a comparison: the rows judged under its line are those rows -- and, where the MLP's rows serve, the gate / up's in a pass of at most 64 rows;
-    # and the in-projection's, where a pass has at most 32 rows
-    short = sorted(["mlp.gate_up", *rows]) if behind else rows
+    # a comparison: the rows judged under its line are those rows -- the MLP's gate / up's among them at every row count of a pass, where the
+    # MLP's rows serve -- and the in-projection's, where a pass has at most 32 rows -- or, with the graph, where the in-projection is among
+    # those rows, the out-projection's from the graph's first row count on the stack of the entries
+    some = PASS_OUT_BLOCK if with_graph else PASS_IN_BLOCK
     for index in of_rows:
         end = next((at for at in range(index + 1, len(lines)) if not lines[at].startswith("    ")), len(lines))
         under = sorted(found.group(1) for found in map(PASS_ROW_LINE.match, lines[index + 1 : end]) if found)
-        assert under in (rows, short, sorted([PASS_IN_BLOCK, *rows]), sorted([PASS_IN_BLOCK, *short])), f"the kernel rows of the passes of a prompt: {under}"
+        assert under in (rows, sorted({some, *rows})), f"the kernel rows of the passes of a prompt: {under}"
         counted = f"  blocks of a pass  {len(under)} of {len(under)} kernel row{'s' if len(under) > 1 else ''} of the passes inside their bands against the "
         assert lines[index].startswith(counted) and lines[index].endswith("    PASS"), lines[index]
     judged = [found.groups() for found in map(PASS_ROW_LINE.match, lines) if found and found.group(1) in (PASS_KERNEL_BLOCK, "attention.prompt")]
@@ -5327,13 +5686,18 @@ SEEDED_PROMPT = 26  # the tokens of the seeded prompt: one pass at every sequenc
 PASS_LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
 PASS_KERNEL_BLOCK = "linear_attention.prompt"  # the block the kernel rows of a pass serve: a linear-attention layer over the tokens of a pass
 PASS_KERNEL_ENTRY = "cudnn.linear_attention.gated_delta_net"  # ... and the entry the run's table of a pass names in a kernel row of that block: its recurrence
-PASS_OUT_BLOCK = "projection.fp8.out"  # a block of a pass that the library serves on the sample's stack: the out-projection of a linear-attention layer
+PASS_OUT_BLOCK = "projection.fp8.out"  # a block of a short pass that the library serves on the sample's stack: the out-projection of a linear-attention layer
 PASS_OUT_ENTRY = "flashinfer.gemm.bmm_fp8"  # ... and the call the run's table of a pass names in the row of that block
-PASS_IN_BLOCK = "projection.fp8.in"  # the in-projection of a linear-attention layer: on its entry in a pass of up to 32 rows, on its chain in a full pass
+PASS_IN_BLOCK = "projection.fp8.in"  # the in-projection of a linear-attention layer: on its entry in a pass of up to 32 rows; with the out-projection, on a graph of the sample's own in a full pass
+PASS_GRAPH_ENTRY = "cudnn.pygraph matmul"  # ... and how the entry the run's table of a pass names in the rows of those two blocks begins
 #: the blocks of the MLP and of the head, in the order of the table of a pass: on the decode step's kernel rows on compute capability 10.0 -- the
-#: down multiply and the head on the library's, on the sample's stack; the gate / up on its entry in a pass of up to 64 rows and the quantise of
-#: the head's operand on its entry at one sequence, in the stacks ``native`` and ``fe-entries`` -- and on their chains elsewhere
+#: down multiply and the head on the library's, on the sample's stack; the gate / up on its entry at every row count of a pass (above 64 rows
+#: on its interim row) and the quantise of the head's operand on its entry at one sequence, in the stacks ``native`` and ``fe-entries`` -- and
+#: on their chains elsewhere
 PASS_BEHIND_BLOCKS = ("mlp.gate_up", "mlp.down", "output_head.quantize", "output_head")
+PASS_NORM_BLOCK = "add_norm_quantize"  # a block of a pass that a decode step's entry serves at the rows of a pass, where its stack has the row
+#: block -> the entry a run's table of a pass names where a kernel row serves the block, in the order of the table
+PASS_KERNEL_ROWS = {PASS_NORM_BLOCK: "cudnn.AddNormQuantDecode", PASS_KERNEL_BLOCK: PASS_KERNEL_ENTRY}
 
 
 def _pass_has_the_kernel_row(lines):
@@ -5365,6 +5729,29 @@ def _pass_kernel_band(lines):
     return None
 
 
+def _pass_kernel_rows(lines):
+    """The blocks a run's table of a pass serves with a kernel row, in the order of the table: read from the tables of a pass
+    among the run's lines -- a table that has the row of a block only a pass has -- and never from the table of a
+    step, which names the same entry for a block both have.  A row is read as ``_pass_has_the_kernel_row`` reads it: the
+    entry in the column of the entry, the fourth -- alone there or beside the other entries of its row, as in the row
+    that runs the conv and the gated norm on their entries --, and never in the row's last column."""
+    named, table = [], []
+    for line in lines:
+        if line.startswith("served by ("):
+            table = []
+        elif line.strip().startswith("by provider:"):
+            rows = [re.split(r"\s{2,}", row.strip()) for row in table]
+            if any(columns[0] == PASS_KERNEL_BLOCK for columns in rows):
+                for columns in rows:
+                    entry = PASS_KERNEL_ROWS.get(columns[0])
+                    if entry and len(columns) > 3 and entry in columns[3] and columns[0] not in named:
+                        named.append(columns[0])
+            table = []
+        else:
+            table.append(line)
+    return tuple(block for block in PASS_KERNEL_ROWS if block in named)
+
+
 def _pass_has_the_block(lines):
     """Whether a run's table of a pass names the gated attention block for the attention layer: the row of the block
     ``attention.prompt`` on cuDNN Frontend whose entry is the block.  The GPU class, the stack and the sequences
@@ -5394,12 +5781,37 @@ def _pass_has_the_library_row(lines):
     return False
 
 
+def _pass_has_the_graph_rows(lines):
+    """Whether a table of a pass among a run's lines names the graph the sample builds in the rows of BOTH projections of a
+    linear-attention layer: the table of a full pass on the two stacks that have those rows.  Read as the library's row
+    is: from a table of a pass alone."""
+    return _pass_graph_blocks(lines) == (PASS_IN_BLOCK, PASS_OUT_BLOCK)
+
+
+def _pass_graph_blocks(lines):
+    """The projections of a linear-attention layer that a table of a pass among a run's lines names the graph the sample
+    builds for, in the order of a pass: both under the table of a full pass on the two stacks that have those rows, the
+    in-projection alone under the table of a pass of 33 to 63 rows, none under a shorter one.  Read as the library's row
+    is: from a table of a pass alone."""
+    inside, found = False, set()
+    for line in lines:
+        if line.startswith("served by ("):
+            inside = " tokens per sequence, cc " in line
+        elif not line.startswith("  "):
+            inside = False  # the table ended: what a run prints behind it is no row of a pass
+        elif inside:
+            columns = re.split(r"\s{2,}", line.strip())
+            if columns[0] in (PASS_IN_BLOCK, PASS_OUT_BLOCK) and any(column.startswith(PASS_GRAPH_ENTRY) for column in columns[1:]):
+                found.add(columns[0])
+    return tuple(block for block in (PASS_IN_BLOCK, PASS_OUT_BLOCK) if block in found)
+
+
 def _pass_rows_behind(lines):
     """The blocks of the MLP and of the head that a table of a pass among a run's lines names on a kernel row -- the provider
     of the row is not PyTorch --, in the order of ``PASS_BEHIND_BLOCKS``.  Read as the library's row of the out-projection
     is (``_pass_has_the_library_row``): from a table of a pass alone, whose first line states the tokens per sequence of
-    the pass.  A run prints the table of a full pass: the gate / up of the MLP, whose entry ends at 64 rows, is its chain
-    there."""
+    the pass.  A run prints the table of a full pass: the gate / up of the MLP is on its entry there too, on the interim
+    row, in the stacks of that entry."""
     inside, found = False, set()
     for line in lines:
         if line.startswith("served by ("):
@@ -5426,19 +5838,77 @@ def _passes_by_provider(lines, with_row):
     return [parts for parts in counted if (PASS_KERNEL_PROVIDER in parts if with_row else parts == PASS_OF_CHAINS.split(" | "))]
 
 
-def _pass_providers(with_row, with_library=False, with_block=False, with_entry=False):
+#: under the table of a pass of one sequence of up to 32 rows on the sample's stack, where every kernel row of a pass serves: the
+#: entries of the norm, of the in-projection, of the MLP's gate / up and of the head's quantise and the gated attention block; the
+#: layer's block; the library's rows of the out-projection, of the MLP's down multiply and of the head.  No block is left on a chain,
+#: and the line has no count of fallbacks
+PASS_SHORT_NATIVE = "cuDNN FE 5 | cuDNN FE + PyTorch 1 | FlashInfer 3 | PyTorch 2 | unverified in CI: 3"
+
+
+def _pass_library_blocks(lines):
+    """The blocks a table of a pass among a run's lines gives to the library, by the table's provider column: read as the
+    library's row of the out-projection is, from a table of a pass alone."""
+    inside, found = False, set()
+    for line in lines:
+        if line.startswith("served by ("):
+            inside = " tokens per sequence, cc " in line
+        elif not line.startswith("  "):
+            inside = False  # the table ended: what a run prints behind it is no row of a pass
+        elif inside:
+            columns = re.split(r"\s{2,}", line.strip())
+            if len(columns) > 2 and columns[2] == "FlashInfer":
+                found.add(columns[0])
+    return found
+
+
+def _pass_providers(with_row, with_library=False, with_block=False, with_entry=False, with_norm=False, with_graph=False):
     """The line under the table of a full pass, by what the table names: the kernel row of the recurrence; beside it the
-    library's rows -- of the out-projection, of the MLP's down multiply and of the head, which the sample's stack has together
-    (the in-projection and the MLP's gate / up of a full pass are on their chains: their rows end at 32 and at 64 rows) --;
-    the gated attention block for the attention layer (one chain fewer, one block of cuDNN Frontend more); and the entry of
-    the quantise of the head's operand, which serves a pass of one sequence (one chain fewer and one block more again).  The
-    line counts block kinds, and the two projections are one kind: it stays among the chains with the in-projection."""
+    library's rows -- of the MLP's down multiply and of the head, which the sample's stack has together, and of the
+    out-projection where the graph does not serve it --; the gated attention block for the attention layer (one chain
+    fewer, one block of cuDNN Frontend more); the entry of the quantise of the head's operand, which serves a pass of
+    one sequence (one chain fewer and one block more again); and the graph the sample builds for both projections, one
+    kind of block of cuDNN Frontend's, which stands in front of the recurrence in the table and so in the line.  The
+    line counts block kinds, and the
+    two projections are one kind: without the graph it stays among the chains with the in-projection.  ``with_norm``: the
+    table names the norm's row too, which stands first in it -- the count of cuDNN Frontend's own blocks then leads the
+    line, as it does with the graph -- and it is one more block on an entry of cuDNN Frontend alone, one chain fewer; the
+    norm's row stands in stacks that have the recurrence's.  The entry of the MLP's gate / up stands in the stacks and
+    on the class of the norm's row, at every row count of a pass (above 64 rows its interim row): with the norm's row
+    the table of a full pass names it too, one more such block and one chain fewer.  A line without a chain left
+    counts no fallbacks."""
     if not with_row:
+        assert not with_norm, "no line is stated for the norm's row of a pass without the kernel row of the recurrence"
         return "fallbacks 8 (PyTorch chains 8) | PyTorch 2"
-    entries = (1 if with_block else 0) + (1 if with_entry else 0)  # the blocks of a full pass on an entry of cuDNN Frontend alone
+    library = (2 if with_graph else 3) if with_library else 0
+    # the blocks of a full pass on an entry of cuDNN Frontend alone: with the norm's row, the MLP's gate / up beside it
+    entries = (2 if with_norm else 0) + (1 if with_graph else 0) + (1 if with_block else 0) + (1 if with_entry else 0)
     chains = 7 - (2 if with_library else 0) - entries
-    counted = ["cuDNN FE + PyTorch 1", *(["FlashInfer 3"] if with_library else []), *([f"cuDNN FE {entries}"] if entries else [])]
-    return " | ".join([*counted, f"fallbacks {chains} (PyTorch chains {chains})", "PyTorch 2", *(["unverified in CI: 3"] if with_library else [])])
+    of_entries = [f"cuDNN FE {entries}"] if entries else []
+    of_library = [f"FlashInfer {library}"] if library else []
+    counted = [*of_entries, "cuDNN FE + PyTorch 1", *of_library] if with_norm or with_graph else ["cuDNN FE + PyTorch 1", *of_library, *of_entries]
+    of_chains = [f"fallbacks {chains} (PyTorch chains {chains})"] if chains else []
+    return " | ".join([*counted, *of_chains, "PyTorch 2", *([f"unverified in CI: {library}"] if library else [])])
+
+
+def _pass_judged_rows(on_rows, with_library, stack, rows, with_block=False, behind=(), graph=()):
+    """The count of kernel rows a pass of ``rows`` rows is judged in: those of the run's table of a full pass -- ``on_rows``, where that table names
+    it for the attention layer (``with_block``) the gated attention block, and the blocks of the MLP and of the head it names on a kernel row
+    (``behind``, as ``_pass_rows_behind`` reads them from the table of that pass) -- and the rows of the two projections of a linear-attention
+    layer.  The MLP's gate / up is on its entry at every row count of a pass, in the stacks of that entry: the table of a full pass, which a run
+    prints, names the entry (the interim row), the block is among ``behind`` and is counted there, once, whatever the rows of the pass.
+    The projections, by what the table names for them (``graph``, as ``_pass_graph_blocks`` reads it,
+    and ``with_library``, the library's row of the out-projection): the in-projection is on a kernel row at every row count where the table
+    names the graph for it -- its entry serves a pass of up to 32 rows, the graph one of 33 or more -- and in a pass of up to 32 rows where it
+    does not; the out-projection where the table names the library's row, and, where it names the graph, in a pass of 64 rows or more -- on
+    the sample's stack at every row count: the library's row serves below the graph's first.  The class of those rows is the one of the rows
+    ``on_rows`` names (compute capability 10.0).  The projections are calls of a linear-attention layer and count beside the recurrence's row
+    alone; the MLP is a call of every layer, so its entry counts beside any row of ``on_rows`` (a model without a linear-attention layer: the
+    norm's)."""
+    entries = stack in ("native", "fe-entries")  # the stacks of the entries of a short pass and of the graph
+    linear = PASS_KERNEL_BLOCK in on_rows
+    in_projection = entries and linear and (PASS_IN_BLOCK in graph or rows <= 32)
+    out_projection = linear and (bool(with_library) or (PASS_OUT_BLOCK in graph and (rows >= 64 or stack == "native")))
+    return len(on_rows) + out_projection + bool(with_block) + len(behind) + in_projection
 
 
 def _routed_run(arguments, stack, key=None):
@@ -5536,7 +6006,7 @@ def _projection_rows(stack, sequences, tokens, cc=None, of=(PASS_IN_BLOCK, PASS_
 
 #: the by-provider line under the table of a pass: every block a reference chain or a plain PyTorch call; with the recurrence of a linear-attention layer
 #: on its kernel row; and with the attention layer on the gated attention block beside it -- the three lines of a table without the library's row of
-#: the out-projection (``_pass_providers`` has the line of every table of a pass; a host case holds these three to it)
+#: the out-projection and without the norm's row (``_pass_providers`` has the line of every table of a pass; a host case holds these three to it)
 PASS_ON_CHAINS = "by provider: fallbacks 8 (PyTorch chains 8) | PyTorch 2"
 PASS_ON_THE_ROW = "by provider: cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2"
 PASS_ON_BOTH_ROWS = "by provider: cuDNN FE + PyTorch 1 | cuDNN FE 1 | fallbacks 6 (PyTorch chains 6) | PyTorch 2"
@@ -5545,7 +6015,7 @@ PASS_ROW_LINE = re.compile(
 )  # the line of one kernel row under a ``blocks`` line: name, calls, band, verdict
 
 
-def _pass_check_lines(lines, start, with_row, on_the_block, projections=(), behind=(), recurrence="gdn_prompt_op", attention_layers=1):
+def _pass_check_lines(lines, start, with_row, on_the_block, projections=(), behind=(), recurrence="gdn_prompt_op", attention_layers=1, with_norm=False):
     """The lines of one pass check by name, from the line ``start`` that names the comparison, held to what the plan of the
     pass says.  On every plan the seven lines, every one gated and ``PASS``, the byte lines byte-identical: a pass
     with a kernel row is a held pass -- the chain's results go on behind every judged call -- so none of its byte
@@ -5559,7 +6029,9 @@ def _pass_check_lines(lines, start, with_row, on_the_block, projections=(), behi
     them) are kernel rows of the plan too, each with a line of its own inside the band of the decode step's row, and so
     are the blocks of the MLP and of the head on a kernel row there (``behind``, read the same way).  ``recurrence``:
     the band of the recurrence's kernel row, as ``_pass_kernel_band`` reads it from the run's table of a pass; without
-    one, the band of the operation alone.  Returns the gated lines by name."""
+    one, the band of the operation alone.
+    The norm on its row (``with_norm``, as the run's table of a pass names it) is one more, inside the band of its row.
+    Returns the gated lines by name."""
     compared = {line[2:20].strip(): line for line in lines[start + 1 : start + 8]}
     assert tuple(compared) == PASS_LINES and all(line.endswith("    PASS") for line in compared.values()), lines[start : start + 8]
     assert all("byte-identical    PASS" in compared[name] for name in PASS_LINES[2:]), "every byte line is gated: none is reported"
@@ -5567,6 +6039,7 @@ def _pass_check_lines(lines, start, with_row, on_the_block, projections=(), behi
     under = lines[start + 8 : end]
     of_rows = {line[2:20].strip(): line for line in under if line.startswith(("  blocks of a pass  ", "  hand-over  ", "  next token  "))}
     of_plan = (
+        (PASS_NORM_BLOCK, with_norm),
         (PASS_IN_BLOCK, PASS_IN_BLOCK in projections),
         (PASS_KERNEL_BLOCK, with_row),
         (PASS_OUT_BLOCK, PASS_OUT_BLOCK in projections),
@@ -5584,6 +6057,7 @@ def _pass_check_lines(lines, start, with_row, on_the_block, projections=(), behi
     rows = f"{len(served)} of {len(served)} kernel row{'s' if len(served) > 1 else ''} of the passes inside their bands against the "
     assert of_rows["blocks of a pass"].startswith(f"  blocks of a pass  {rows}"), "every kernel row of the plan was called and judged, and no other"
     of_bands = (
+        (PASS_NORM_BLOCK, "add_norm_quant"),
         (PASS_IN_BLOCK, "bf16_rounding"),
         (PASS_KERNEL_BLOCK, recurrence),
         (PASS_OUT_BLOCK, "bf16_rounding"),
@@ -5615,10 +6089,12 @@ def _routed_asserts(lines, counts, stack, layers=2):
     library's row of the out-projection is read from the run's table too (``_pass_has_the_library_row``), and the
     projections on a kernel row at the rows of the seeded pass from the family's table (``_projection_rows``); the band
     of the recurrence's row is read from the run's table (``_pass_kernel_band``).  The
+    norm's row, in the stacks of its row, is read from the run's own table of a pass beside the recurrence's (``_pass_kernel_rows``).  The
     line under the table of a pass counts the providers of that plan -- every block a reference chain, the
     recurrence on its row, or both rows --, the table names the block at the counts a row of it serves and at no
     other, the run's checks judge the kernel rows in the passes they feed again, and the pass check holds the pass
-    by the lines of ``_pass_check_lines``.  Returns the gated lines of the pass check per count."""
+    by the lines of ``_pass_check_lines``; the count of kernel rows on either line is the count of the plan of the pass that fed
+    the prompt (``_pass_judged_rows``).  Returns the gated lines of the pass check per count."""
     tokens, held = SEEDED_PROMPT, []
     rows, page = _pass_limits()
     on_the_block = _block_counts(stack, counts)
@@ -5631,37 +6107,58 @@ def _routed_asserts(lines, counts, stack, layers=2):
     assert len(first) == len(counts) and all(
         f"prefill route: prompt pass, {tokens} tokens as {tokens} tokens; not a time to first token of record" in line for line in first
     ), first
-    with_row = _pass_has_the_kernel_row(lines)  # read from the run's own table of a pass: the GPU class and the stack decide
-    assert not (with_row and stack == "reference"), "the reference stack has no kernel row"
+    on_rows = _pass_kernel_rows(lines)  # read from the run's own table of a pass: the GPU class and the stack decide
+    with_row = bool(on_rows)
+    assert (PASS_KERNEL_BLOCK in on_rows) == _pass_has_the_kernel_row(lines) and not (
+        with_row and stack == "reference"
+    ), "the reference stack has no kernel row"
     with_library = _pass_has_the_library_row(lines)  # ... and so is the library's row of the out-projection: on the sample's stack, where the row serves
     assert not (with_library and stack != "native"), "the library's row of a pass is the sample's stack's alone"
+    with_graph = _pass_has_the_graph_rows(lines)  # ... and the graph's rows of both projections: the table of a full pass, which a run prints
+    assert not (with_graph and stack not in ("native", "fe-entries")), "the graph's rows of a pass are the two provider stacks' that name them"
     # the family's table has the rows of the block on a class and on stacks that have the row of the recurrence: a table that parts the two needs a
     # by-provider line of its own here, and this says so instead of passing on a line nobody derived
     assert with_row or not on_the_block, "a row of the gated attention block without the kernel row of the recurrence: no by-provider line is derived for it"
+    with_norm = PASS_NORM_BLOCK in on_rows  # the norm's row: in every table of a pass of this run or in none -- its stacks and its class decide, no count
     # the line under the table of a pass counts what that table names (``_pass_providers``): the library's rows, which every table of a pass of
     # this run names or none does; the gated attention block at the counts a row of it serves; the entry of the head's quantise at one
-    # sequence, in the stacks of the entries, where the recurrence has its row; and the chains alone
+    # sequence, in the stacks of the entries, where the recurrence has its row; the graph of both projections, which every table of a full
+    # pass of this run names or none does; and the chains alone
     on_the_entry = tuple(count for count in counts if count == 1 and with_row and stack in ("native", "fe-entries"))
-    said = {count: f"by provider: {_pass_providers(with_row, with_library, count in on_the_block, count in on_the_entry)}" for count in counts}
+    on_library = bool(_pass_library_blocks(lines))  # with the graph the out-projection is not the library's: the MLP's down multiply and the head are
+    of_table = {count: _pass_providers(with_row, on_library, count in on_the_block, count in on_the_entry, with_norm, with_graph) for count in counts}
+    said = {count: f"by provider: {line}" for count, line in of_table.items()}
     for text in dict.fromkeys(said.values()):  # as often as the counts whose table of a pass names those rows
         assert sum(line.strip() == text for line in lines) >= sum(one == text for one in said.values()), f"under the table of a pass: {text}"
-    row, chains = (sum(line.strip() == f"by provider: {_pass_providers(*which)}" for line in lines) for which in ((True, with_library), (False,)))
+    of_alone = ((True, with_library, False, False, with_norm), (False,))  # the recurrence's row without the block and the entry; the chains alone
+    row, chains = (sum(line.strip() == f"by provider: {_pass_providers(*which)}" for line in lines) for which in of_alone)
     assert with_row or not row, "the by-provider line of the kernel row is printed where the table names the row, and nowhere else"
     counted = _passes_by_provider(lines, with_row)
     assert len(counted) >= len(counts), "under the table of a pass, at every count: each block a reference chain or a plain PyTorch call, but its kernel rows"
     assert all(
-        any(part.startswith("FlashInfer ") for part in parts) == with_library for parts in counted
-    ), "the library is counted under a table of a pass that names its row"
+        any(part.startswith("FlashInfer ") for part in parts) == bool(_pass_library_blocks(lines)) for parts in counted
+    ), "the library is counted under a table of a pass that gives it a block"
     assert all(f"by provider: {' | '.join(parts)}" in said.values() for parts in counted), "the whole line under a table of a pass: its kernel rows, its chains"
     alone = [parts for parts in counted if any(part.startswith("cuDNN FE ") and not part.startswith("cuDNN FE + ") for part in parts)]
-    assert on_the_block or on_the_entry or not alone, "a block of cuDNN Frontend alone is counted where a row of the block or of the entry serves"
+    assert (
+        on_the_block or on_the_entry or with_norm or with_graph or not alone
+    ), "a block of cuDNN Frontend alone is counted where the block, the entry, the norm or the graph serves"
     assert with_row or not row, "the by-provider line of the kernel row is printed where the table names the row, and nowhere else"
     named = sum(line.startswith("  attention.prompt ") and " cuDNN FE " in line and " cudnn.GatedAttentionBlockFwd " in line for line in lines)
     assert named >= len(on_the_block) and (on_the_block or not named), "the table of a pass names the block at the counts a row of it serves, and at no other"
     again = [
         line for line in lines if line.startswith("  blocks            the prompt's passes: ")
     ]  # the kernel rows in the passes the run's checks feed again
-    assert len(again) == (len(counts) if with_row else 0) and all(line.endswith("    PASS") for line in again), again
+    # the count on such a line is the count of the plan of the pass that fed the prompt: the rows of the run's table, the block's at its counts, the two
+    # projections' by what the table names for them and by the rows -- and the MLP's and the head's: the library's two where the table gives them to
+    # the library, the entry of the head's quantise at one sequence, the gate / up's entry at every count in the stacks of the entries
+    of_library = tuple(block for block in PASS_BEHIND_BLOCKS if block in _pass_library_blocks(lines))
+    of_entries = ("mlp.gate_up",) if with_row and stack in ("native", "fe-entries") else ()
+    in_full = {count: (*of_entries, *of_library, *(("output_head.quantize",) if count in on_the_entry else ())) for count in counts}
+    graph = _pass_graph_blocks(lines)  # the projections the table of a full pass names the graph for
+    in_pass = {count: _pass_judged_rows(on_rows, with_library, stack, count * tokens, count in on_the_block, in_full[count], graph) for count in counts}
+    every = [f": {n} of {n} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS" for n in in_pass.values()]
+    assert len(again) == (len(counts) if with_row else 0) and all(line.endswith(end) for line, end in zip(again, every)), again  # the count of that pass's plan
     of_block = [found.groups() for found in map(PASS_ROW_LINE.match, lines) if found and found.group(1) == "attention.prompt"]
     assert len(of_block) >= 2 * len(on_the_block) and (on_the_block or not of_block), "the block's row is judged in the passes fed again and in the pass check"
     assert all(band == "attention_block_extend" and verdict == "PASS" for _, _, band, verdict in of_block), of_block
@@ -5679,12 +6176,21 @@ def _routed_asserts(lines, counts, stack, layers=2):
         start = lines.index(f"prompt passes against decode steps ({of}, a prompt of {tokens} tokens fed as {tokens} tokens; {layers} layers)")
         assert lines[start - 1] == f"pass check (the whole prompt of {tokens} tokens; the passes of stack {stack} against decode steps of the reference stack)"
         projections = _projection_rows(stack, sequences, tokens)  # the projections of a linear-attention layer on a kernel row at the rows of this pass
-        assert (PASS_OUT_BLOCK in projections) == with_library, "the library's row serves every row count: the run's table of a pass names it"
+        if with_graph:  # the table of a full pass names the graph: a pass of these rows has the in-projection on its entry or on the graph
+            assert PASS_IN_BLOCK in projections and (PASS_OUT_BLOCK in projections or stack != "native"), "... and on the sample's stack the out-projection too"
+        else:
+            assert (PASS_OUT_BLOCK in projections) == with_library, "the library's row serves every row count: the run's table of a pass names it"
         behind = _projection_rows(stack, sequences, tokens, of=PASS_BEHIND_BLOCKS)  # ... and the MLP's and the head's blocks on a kernel row there
-        assert ("mlp.down" in behind) == ("output_head" in behind) == with_library, "the library's rows of the MLP and the head: with its out-projection's"
-        held.append(
-            _pass_check_lines(lines, start, with_row, sequences in on_the_block, projections, behind, _pass_kernel_band(lines), _attention_layers(layers))
+        assert ("mlp.down" in behind) == ("output_head" in behind) == on_library, "the library's rows of the MLP and the head: the table of a pass names them"
+        checked = _pass_check_lines(
+            lines, start, with_row, sequences in on_the_block, projections, behind, _pass_kernel_band(lines), _attention_layers(layers), with_norm
         )
+        if with_row:  # the line counts what the helper counts for this pass, as the lines of the passes fed again do
+            n = in_pass[sequences]  # the kernel rows of the plan of this pass: the table's, and those a pass of these rows has beside them
+            judged = f"  blocks of a pass  {n} of {n} kernel row{'s' if n != 1 else ''} of the passes inside their bands "
+            line = checked["blocks of a pass"]
+            assert line.startswith(judged), f"every kernel row of the plan of the pass that fed the prompt is judged: {line}"
+        held.append(checked)
     if stack != "reference":  # the checks of the run's steps: behind the prompt, fed again by the route -- and they say what they do not hold
         checks = [line for line in lines if line.startswith("checks (")]
         assert len(checks) == len(counts) and all(line.endswith(f"behind a prompt of {tokens} tokens fed as {tokens} tokens)") for line in checks), checks
@@ -5698,17 +6204,19 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
     """The cells of the route read from a run's own table of a pass whether the recurrence of a pass is on its kernel row, and
     ask the run's lines for what follows from it.  Without a GPU, on the tables a plan of a pass prints for stated
     devices: the row is found on compute capability 10.0 on a provider stack, with the count of providers the cells
-    expect under it -- with the gated attention block beside it where a row of the block serves the attention layer too
+    expect under it -- beside the row of the norm's entry in the stacks that row names, and with the gated attention block
+    beside it where a row of the block serves the attention layer too
     (the stacks ``native`` and ``fe-entries`` at one sequence and at four), without it on the stack ``fe-cublas`` and at
     another count --; it is not found on another class or on the reference stack, where the chain serves.  The table
     prints the entry of a row and never its provider key: a reader that looks for the key finds the row nowhere, and
     the cells then ask a run with the row for the lines of a pass of reference chains.  A line that only quotes the
-    entry, and the row of another block, are no row of the recurrence.  The library's row of the out-projection is read
-    the same way, from a table of a pass alone -- the table of a step names the same call -- and stands under the table
-    of a full pass on the sample's stack, with one provider more on the line under it.  A full pass names the chain of
-    the in-projection, whose row ends at 32 rows: which projections are on a kernel row at the rows of a shorter pass
-    is read from the family's table for a class (``_projection_rows``), here for stated ones.  The band of the
-    recurrence's row is read from the table itself (``_pass_kernel_band``)."""
+    entry, and the row of another block, are no row of the recurrence.  The rows of the two projections are read the
+    same way, from a table of a pass alone: the graph's rows of both under the table of a full pass on the two stacks
+    that name them, and the library's row of the out-projection -- the table of a step names the same call -- under
+    the table of a short pass on the sample's stack, each with the line of providers the cells expect under it.  A
+    full pass names the graph for the in-projection, whose entry row ends at 32 rows: which projections are on a
+    kernel row at the rows of a shorter pass is read from the family's table for a class (``_projection_rows``), here
+    for stated ones.  The band of the recurrence's row is read from the table itself (``_pass_kernel_band``)."""
     paths = list(sys.path)
     sys.path.insert(0, str(MODELS))
     try:
@@ -5726,20 +6234,67 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
         with_row = [table((10, 0), "fe-cublas", tokens=view.chunk(1)), table((10, 0), "native", 16, view.chunk(16))]
         seeded = table((10, 0), "native")  # the pass of the seeded prompt, 26 rows: both projections on their kernel rows beside the recurrence
         full = {stack: table((10, 0), stack, tokens=view.chunk(1)) for stack in ("native", "fe-entries", "fe-cublas")}
+        one_row = table((10, 0), "fe-cublas")  # the pass of the seeded prompt on a provider stack without the norm's row: the recurrence's alone
+
+        def judged(stack, sequences):  # the kernel rows of the plan of a pass of the seeded prompt: its rows with a band of their own
+            facts = blocks.DeviceFacts((10, 0), "stated device", 152, 2**36, 2**36)
+            served = blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, sequences, SEEDED_PROMPT, stack, model=view)
+            return sum(row.band != "same" for row in served.rows.values())
+
+        plans = {(stack, sequences): judged(stack, sequences) for stack in (*full, "reference") for sequences in (1, 4, 16)}
+        # the table of a full pass a run of each of those stacks and counts prints: what the cells read the kernel rows from
+        printed = {(stack, sequences): table((10, 0), stack, sequences, view.chunk(sequences)) for stack, sequences in plans}
         chains = [table((10, 3), "native"), table((12, 0), "native"), table((10, 0), "reference")]
     finally:
         sys.path[:] = paths
         for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
             del sys.modules[name]
     assert _pass_has_the_kernel_row(seeded), seeded
+    # a stack of the norm's row names it beside the recurrence's (the two rows ``_pass_kernel_rows`` reads); a provider stack without it the recurrence's alone
+    for lines, rows in ((seeded, (PASS_NORM_BLOCK, PASS_KERNEL_BLOCK)), (one_row, (PASS_KERNEL_BLOCK,))):
+        assert _pass_has_the_kernel_row(lines) and _pass_kernel_rows(lines) == rows, lines
     assert len(_passes_by_provider(seeded, True)) == 1 and not _passes_by_provider(seeded, False), seeded
-    # under the table of a full pass, which a run prints: the library's rows on the sample's stack, and nowhere else; the gated attention block
-    # and the entry of the head's quantise in the two checked stacks, at this one sequence, and not in the third; the line under the table
-    # counts what the table names
-    for stack, with_library, with_block, with_entry in (("native", True, True, True), ("fe-entries", False, True, True), ("fe-cublas", False, False, False)):
-        assert _pass_has_the_kernel_row(full[stack]) and _pass_has_the_library_row(full[stack]) == with_library, full[stack]
+    # under the table of a full pass, which a run prints: both projections on the graph on the two stacks that name its rows, and the
+    # library's row of the out-projection nowhere; the library's rows of the MLP's down multiply and of the head on the sample's stack,
+    # and nowhere else; the gated attention block and the entry of the head's quantise in the two checked stacks, at this one sequence,
+    # and not in the third; the line under the table counts what the table names
+    for stack, with_library, with_block, with_entry, with_graph in (
+        ("native", True, True, True, True),
+        ("fe-entries", False, True, True, True),
+        ("fe-cublas", False, False, False, False),
+    ):
+        assert _pass_has_the_kernel_row(full[stack]) and _pass_has_the_graph_rows(full[stack]) == with_graph, full[stack]
+        assert not _pass_has_the_library_row(full[stack]), full[stack]
+        assert _pass_library_blocks(full[stack]) == ({"mlp.down", "output_head"} if with_library else set()), full[stack]
         assert _pass_has_the_block(full[stack]) == with_block, full[stack]
-        assert f"  by provider: {_pass_providers(True, with_library, with_block, with_entry)}" in full[stack], full[stack]
+        rows = (PASS_KERNEL_BLOCK,) if stack == "fe-cublas" else (PASS_NORM_BLOCK, PASS_KERNEL_BLOCK)  # ... and the norm's row in the stacks of that row
+        line = _pass_providers(True, with_library, with_block, with_entry, PASS_NORM_BLOCK in rows, with_graph)
+        assert _pass_kernel_rows(full[stack]) == rows and f"  by provider: {line}" in full[stack], full[stack]
+    # ... and under the table of a short pass on the sample's stack the library's row of the out-projection, beside the entry of the
+    # in-projection: the line of a full pass without the graph, with the entry of the MLP's gate / up counted and the in-projection's
+    assert _pass_has_the_library_row(seeded) and not _pass_has_the_graph_rows(seeded), seeded
+    assert _pass_library_blocks(seeded) == {PASS_OUT_BLOCK, "mlp.down", "output_head"}, seeded
+    assert f"  by provider: {PASS_SHORT_NATIVE}" in seeded, seeded
+    # the count the cells hold a run's lines to is the count of the plan of the pass that fed the prompt, at every sequence count of the cells: a pass of
+    # the seeded prompt at one sequence has the in-projection on its entry, where the table of a full pass names the graph, and the MLP's gate / up on the
+    # row of its token tile, where that table names the interim row -- the entry either way; on the sample's stack the out-projection is the library's
+    # there, where that table names the graph; the gated attention block is counted at the counts whose table names it (one sequence and four, the two
+    # checked stacks)
+    for (stack, sequences), count in plans.items():
+        of_full = printed[stack, sequences]
+        behind = _pass_rows_behind(of_full)  # the MLP's and the head's blocks that table names on a kernel row
+        rows = _pass_judged_rows(
+            _pass_kernel_rows(of_full),
+            _pass_has_the_library_row(of_full),
+            stack,
+            sequences * SEEDED_PROMPT,
+            _pass_has_the_block(of_full),
+            behind,
+            _pass_graph_blocks(of_full),
+        )
+        assert rows == count, (stack, sequences, rows, count)
+    assert [plans[stack, 1] for stack in (*full, "reference")] == [9, 6, 1, 0] and [plans[stack, 4] for stack in (*full, "reference")] == [8, 6, 1, 0]
+    assert [plans[stack, 16] for stack in (*full, "reference")] == [7, 5, 1, 0], "sixteen sequences: no row of the gated attention block"
     step = ["served by (decided before the load; stack native, 1 sequence, cc 10.0)", f"  {PASS_OUT_BLOCK}  1 / 1  FlashInfer  {PASS_OUT_ENTRY}  any  none"]
     assert not _pass_has_the_library_row(step) and not _pass_has_the_library_row(chains[0]), "the row of a step, and the chain of another class"
     # ... and what a run prints behind a table of a pass is no row of it: the table of the kernels it plans names the step's call of the same block
@@ -5747,38 +6302,55 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
         "kernels, planned (decided before the load; stack native, 1 sequence, cc 10.3, 152 SMs)",
         f"  {PASS_OUT_BLOCK}  1 / 1  FlashInfer  {PASS_OUT_ENTRY} [BACKEND auto]",
     ]
-    assert not _pass_has_the_library_row([*chains[0], *planned]), "a pass of chains with the kernel table of its step behind it"
-    assert _pass_has_the_library_row([*full["native"], *planned]), "the table of a pass decides: the sample's stack on compute capability 10.0"
-    assert not _pass_has_the_library_row([*full["fe-entries"], *planned]), "the table of a pass decides: the stack of the entries"
+    for lines in (chains[0], seeded, *full.values()):
+        behind = [*lines, *planned]
+        assert _pass_has_the_library_row(behind) == _pass_has_the_library_row(lines), "the library's row is read from the table of a pass alone"
+        assert _pass_library_blocks(behind) == _pass_library_blocks(lines), "the library's blocks are read from the table of a pass alone"
+    behind = [*chains[0], *planned]
+    assert not _pass_has_the_library_row(behind) and not _pass_library_blocks(behind), "a pass of chains with the kernel table of its step behind it"
+    # the graph's rows are read the same way: lines behind the table that name the graph's entry for both blocks are no rows of the pass
+    named = [planned[0], *(f"  {block}  1 / 1  cuDNN FE  {PASS_GRAPH_ENTRY}" for block in (PASS_IN_BLOCK, PASS_OUT_BLOCK))]
+    assert not any(_pass_has_the_graph_rows([*lines, *named]) for lines in (chains[0], seeded)), "the graph's rows are read from the table of a pass alone"
+    # they are tables of a full pass: the graph serves both projections, and the library the MLP's down multiply and the head on its stack
     for lines, sequences in zip(both_rows, (1, 4, 1, 4)):  # the kernel rows of a full pass: the line under the table counts them, and the table names the block
-        counted = _pass_providers(True, _pass_has_the_library_row(lines), True, sequences == 1)
+        assert _pass_kernel_rows(lines) == (PASS_NORM_BLOCK, PASS_KERNEL_BLOCK), lines  # ... beside the norm's row, which both checked stacks have
+        of_library, with_graph = bool(_pass_library_blocks(lines)), _pass_has_the_graph_rows(lines)
+        counted = _pass_providers(True, of_library, True, sequences == 1, True, with_graph)
         assert _pass_has_the_kernel_row(lines) and f"  by provider: {counted}" in lines, lines
         assert any(line.startswith("  attention.prompt ") and " cuDNN FE " in line and " cudnn.GatedAttentionBlockFwd " in line for line in lines), lines
-    for lines in with_row:  # the kernel row of the recurrence alone: the attention layer is its reference chain
-        assert _pass_has_the_kernel_row(lines) and f"  by provider: {_pass_providers(True, _pass_has_the_library_row(lines))}" in lines, lines
+    for lines, with_norm in zip(with_row, (False, True)):  # the kernel row of the recurrence without the block's: the attention layer is its reference chain
+        assert (PASS_NORM_BLOCK in _pass_kernel_rows(lines)) == with_norm, lines  # the norm's row: not on ``fe-cublas``, beside it on the sample's stack
+        of_library, with_graph = bool(_pass_library_blocks(lines)), _pass_has_the_graph_rows(lines)
+        line = _pass_providers(True, of_library, with_norm=with_norm, with_graph=with_graph)
+        assert _pass_has_the_kernel_row(lines) and f"  by provider: {line}" in lines, lines
         assert not any(" cudnn.GatedAttentionBlockFwd " in line for line in lines), lines
-    assert [_pass_has_the_library_row(lines) for lines in both_rows + with_row] == [True, True, False, False, False, True], "the sample's stack alone"
+    assert [bool(_pass_library_blocks(lines)) for lines in both_rows + with_row] == [True, True, False, False, False, True], "the sample's stack alone"
+    assert [_pass_has_the_graph_rows(lines) for lines in both_rows + with_row] == [True, True, True, True, False, True], "the two stacks that name the graph"
+    assert not any(_pass_has_the_library_row(lines) for lines in both_rows + with_row), "under a full pass the out-projection is the graph's or its chain"
     # the three lines of a table without the library's row, as they are typed above: what the function gives for such a table
     typed = tuple(f"by provider: {_pass_providers(*which)}" for which in ((False,), (True,), (True, False, True)))
     assert (PASS_ON_CHAINS, PASS_ON_THE_ROW, PASS_ON_BOTH_ROWS) == typed, typed
     # the projections of a linear-attention layer on a kernel row at the rows of a pass: the seeded prompt's 26 rows of one sequence hold the
-    # in-projection's row, its 104 rows of four do not; the library's row serves every row count of the sample's stack; another class has neither
+    # in-projection's entry row and, on the sample's stack, the library's row of the out-projection; its 104 rows of four and its 416 of
+    # sixteen hold the graph's rows of both, on the two stacks that name them; another stack or class has neither
     assert _projection_rows("native", 1, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK, PASS_OUT_BLOCK)
-    assert _projection_rows("native", 4, SEEDED_PROMPT, (10, 0)) == _projection_rows("native", 16, SEEDED_PROMPT, (10, 0)) == (PASS_OUT_BLOCK,)
-    assert _projection_rows("fe-entries", 1, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK,) and _projection_rows("fe-entries", 4, SEEDED_PROMPT, (10, 0)) == ()
+    assert _projection_rows("native", 4, SEEDED_PROMPT, (10, 0)) == _projection_rows("native", 16, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK, PASS_OUT_BLOCK)
+    assert _projection_rows("fe-entries", 1, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK,)
+    assert _projection_rows("fe-entries", 4, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK, PASS_OUT_BLOCK)
     others = (("fe-cublas", (10, 0)), ("reference", (10, 0)), ("native", (10, 3)), ("native", (12, 0)))
     assert not any(_projection_rows(stack, 1, SEEDED_PROMPT, cc) for stack, cc in others), others
     # the blocks of the MLP and of the head on a kernel row, read the same two ways: at the 26 rows of the seeded pass of one sequence all four on the
-    # sample's stack and the two entries on the stack of the entries; at its 104 rows of four sequences the library's two; a full pass, whose table a
-    # run prints, has the gate / up on its chain; another class and the other stacks have none
+    # sample's stack and the two entries on the stack of the entries; at its 104 rows of four sequences the gate / up's entry -- its interim row --
+    # and the library's two; a full pass, whose table a run prints, has the gate / up on that row too; another class and the other stacks have none
     assert _projection_rows("native", 1, SEEDED_PROMPT, (10, 0), PASS_BEHIND_BLOCKS) == PASS_BEHIND_BLOCKS == _pass_rows_behind(seeded)
-    assert _projection_rows("native", 4, SEEDED_PROMPT, (10, 0), PASS_BEHIND_BLOCKS) == ("mlp.down", "output_head")
+    assert _projection_rows("native", 4, SEEDED_PROMPT, (10, 0), PASS_BEHIND_BLOCKS) == ("mlp.gate_up", "mlp.down", "output_head")
     assert _projection_rows("fe-entries", 1, SEEDED_PROMPT, (10, 0), PASS_BEHIND_BLOCKS) == ("mlp.gate_up", "output_head.quantize")
-    assert _projection_rows("fe-entries", 4, SEEDED_PROMPT, (10, 0), PASS_BEHIND_BLOCKS) == ()
+    assert _projection_rows("fe-entries", 4, SEEDED_PROMPT, (10, 0), PASS_BEHIND_BLOCKS) == ("mlp.gate_up",)
     assert not any(_projection_rows(stack, 1, SEEDED_PROMPT, cc, PASS_BEHIND_BLOCKS) for stack, cc in others), others
     in_full = [_pass_rows_behind(full[stack]) for stack in ("native", "fe-entries", "fe-cublas")]
-    assert in_full == [("mlp.down", "output_head.quantize", "output_head"), ("output_head.quantize",), ()], in_full
-    assert [_pass_rows_behind(lines) for lines in both_rows] == [in_full[0], ("mlp.down", "output_head"), in_full[1], ()], "one sequence, then four"
+    assert in_full == [PASS_BEHIND_BLOCKS, ("mlp.gate_up", "output_head.quantize"), ()], in_full
+    of_four = [("mlp.gate_up", "mlp.down", "output_head"), ("mlp.gate_up",)]  # four sequences: no entry of the head's quantise
+    assert [_pass_rows_behind(lines) for lines in both_rows] == [in_full[0], of_four[0], in_full[1], of_four[1]], "one sequence, then four"
     assert not any(_pass_rows_behind(lines) for lines in chains) and not _pass_rows_behind(step), "a table of chains, and the table of a step"
     assert not _pass_rows_behind([*chains[0], "kernels, planned (decided before the load)", "  mlp.down  1  FlashInfer  a made-up call"]), "behind a table"
     # the band of the kernel row of the recurrence, read from a run's table of a pass: the row that also runs the conv and the gated norm on
@@ -5791,6 +6363,14 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
         assert not _pass_has_the_kernel_row(lines) and any(line.startswith(f"  {PASS_KERNEL_BLOCK} ") for line in lines), lines
         assert len(_passes_by_provider(lines, False)) == 1 and not _passes_by_provider(lines, True), lines
         assert f"  {PASS_ON_CHAINS}" in lines, lines
+        assert _pass_kernel_rows(lines) == (), lines
+    # the table of a step names the norm's entry too: it is no table of a pass, and its row is not read
+    step = [
+        "served by (stack native, 4 sequences, cc 10.0)",
+        f"  {PASS_NORM_BLOCK}  5  cuDNN FE  cudnn.AddNormQuantDecode  rows 1-1,024  none",
+        "  by provider: cuDNN FE 1",
+    ]
+    assert _pass_kernel_rows(step) == () and _pass_kernel_rows([*step, *one_row]) == (PASS_KERNEL_BLOCK,)
     quoting = (
         f"  hand-over         the results of {PASS_KERNEL_ENTRY} going on    PASS",
         f"  attention.prompt  1  PyTorch  {PASS_KERNEL_ENTRY}  any  none",
@@ -5805,6 +6385,54 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
         "  attention.prompt  1  PyTorch  torch_ref.attention_prompt  any  fallback: cudnn.GatedAttentionBlockFwd serves another class",
     )
     assert not any(_pass_has_the_block([line]) for line in quoting), quoting
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_count_of_kernel_rows_of_a_pass_counts_the_gate_up_entry_once_from_the_table_of_that_pass():
+    """``_pass_judged_rows`` fed from the table of the pass itself.  The cells feed it from the table of a full pass, which a
+    run prints and which names the entry of the MLP's gate / up -- the interim row -- as the table of every shorter
+    pass of the entry's stacks does, on the row of its rows: the block is among ``behind`` either way, and the helper
+    counts it there, once, and not by the rows of the pass.  Without a GPU, on the plans of a stated
+    device of compute capability 10.0, at the stacks and the sequence counts of the cells and at rows on either side
+    of 32 and of 64: fed from the pass's own table the count is the plan's -- its rows with a band of their own.  The
+    passes whose table names the entry are all those of the two stacks of the entry, on either side of 64 rows, and no
+    other.  The
+    two projections are counted by what that table names for them (``_pass_graph_blocks``): the graph for the
+    in-projection from 33 rows and for the out-projection from 64, on those two stacks, and for neither below."""
+    paths = list(sys.path)
+    sys.path.insert(0, str(MODELS))
+    try:
+        from model_samples import blocks
+        from model_samples.qwen_dense import QwenDense, configs
+
+        view = QwenDense.reduced().pass_model()
+        facts = blocks.DeviceFacts((10, 0), "stated device", 152, 2**36, 2**36)
+        passes = {}  # (stack, sequences, tokens per sequence) -> the table of that pass, the kernel rows of its plan
+        for stack in ("native", "fe-entries", "fe-cublas", "reference"):
+            for sequences in (1, 4, 16):
+                for tokens in (2, 4, 5, 8, 9, 16, 17, SEEDED_PROMPT, 32, 33, 64, 65):
+                    served = blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, sequences, tokens, stack, model=view)
+                    passes[stack, sequences, tokens] = (served.table().splitlines(), sum(row.band != "same" for row in served.rows.values()))
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+    named = []  # the passes whose own table names the gate / up entry
+    for (stack, sequences, tokens), (own, count) in passes.items():
+        behind = _pass_rows_behind(own)
+        graph = _pass_graph_blocks(own)  # the projections that table names the graph for: none below 33 rows, the in-projection alone below 64
+        rows = _pass_judged_rows(_pass_kernel_rows(own), _pass_has_the_library_row(own), stack, sequences * tokens, _pass_has_the_block(own), behind, graph)
+        assert rows == count, (stack, sequences, tokens, rows, count, behind)
+        of_entries = stack in ("native", "fe-entries")
+        assert graph == (PASS_IN_BLOCK,) * (of_entries and sequences * tokens >= 33) + (PASS_OUT_BLOCK,) * (of_entries and sequences * tokens >= 64), graph
+        if "mlp.gate_up" in behind:
+            named.append((stack, sequences, tokens))
+    of_the_entry = [key for key in passes if key[0] in ("native", "fe-entries")]
+    assert named == of_the_entry and ("native", 1, SEEDED_PROMPT) in named and ("fe-entries", 16, 4) in named, named
+    assert any(sequences * tokens > 64 for _, sequences, tokens in named) and any(
+        sequences * tokens <= 64 for _, sequences, tokens in named
+    ), "on either side of 64 rows"
 
 
 @pytest.mark.L0
@@ -5878,7 +6506,7 @@ def test_a_pass_that_hands_over_no_recurrent_state_fails_the_verdict_of_a_run_on
         arguments=arguments,
     )
     start = time.perf_counter()
-    done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=CHILD_SECONDS)
+    done = _gpu_program(program)
     lines = done.stderr.splitlines()
     tagged = [line for line in lines if line.startswith("[00] ")]
     verdict = tagged[-1] if tagged else f"no verdict (exit code {done.returncode})"
@@ -5969,33 +6597,47 @@ def test_a_run_at_the_validated_depth_holds_the_logits_band_behind_a_prompt_pass
 
 
 @pytest.mark.L1
-def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_token_line(tmp_path):
-    """``--perf --prompt-route prompt-pass`` on the reduced seeded model, the sample's stack, in a fresh interpreter: every
+@pytest.mark.parametrize("stack", ["native", "fe-entries"])
+def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_token_line(stack, tmp_path):
+    """``--perf --prompt-route prompt-pass`` on the reduced seeded model, on the sample's stack and on the cuDNN Frontend
+    rows alone, in a fresh interpreter: every
     request feeds its prompt in one prompt pass; the judged positions are timed positions; the pass check runs behind
     the checks; the line of the time to first token names the route, the parts and what serves a pass, and says that
-    it is no time to first token of record; the file holds the same, and the run's class is ``orientation`` with the
-    reason of the route.  What serves a pass is read from the run's table of a pass and from the family's table for this
-    device: every block a reference chain, or -- where their kernel rows serve one sequence -- the recurrence of a
-    linear-attention layer, its two projections, the MLP and the head at the 26 rows of this pass and the attention
-    layer on kernels and the others on their chains, which keeps the run in that class.  No time of it is held
-    against anything."""
+    it is no time to first token of record while a block of that pass is on a fallback row; the file holds the same,
+    and the run's class is ``orientation`` -- the model is the reduced one --, with the reason of the route while such
+    a block is.  What serves a pass is read from the run's table of a pass and from the family's table for this
+    device, block by block: every block a reference chain, or -- where their kernel rows serve one sequence -- the
+    norm, the recurrence of a linear-attention layer, its two projections, the MLP and the head at the 26 rows of this
+    pass and the attention layer on kernels and the others on their chains.  The line is held word for word on both
+    sides of the run's rule (``perf.passes_reason``).  Where a block of this pass is on a fallback row -- the cuDNN
+    Frontend rows alone, whose multiplies of the library's stay chains, and every stack on a class without the rows --
+    it names the chains and ends in the caveat, and the reason of the route is among the run's reasons.  Where every
+    block is on a kernel row -- the sample's stack on compute capability 10.0 -- it names no chain and has no caveat,
+    and the reason is not among them.  Which side a run was on, and on which device, goes to the record.  No time of
+    it is held against anything."""
     import json
 
-    _needs_the_library()
+    if not torch.cuda.is_available():  # decided here, before a child is started
+        pytest.skip("needs a CUDA GPU")
+    if stack == "native":
+        _needs_the_library()
     report = tmp_path / "report.json"
-    arguments = [*ROUTED, "--perf", "--perf-steps", "16", "--perf-requests", "2", "--perf-warmup", "4", "--perf-report", str(report)]
-    code, lines, verdict = _routed_run(arguments, "native", key="model sample qwen_dense run --prompt-route prompt-pass --perf")
-    assert code == 0 and verdict.startswith(("[00] PASS", "[00] RAN native stack (kernels not observed: ")), "\n".join(lines[-60:])
+    named = [] if stack == "native" else ["--stack", stack]  # the sample's stack is the default; a validation stack is named
+    arguments = [*named, *ROUTED, "--perf", "--perf-steps", "16", "--perf-requests", "2", "--perf-warmup", "4", "--perf-report", str(report)]
+    key = "model sample qwen_dense run --prompt-route prompt-pass --perf" + ("" if stack == "native" else f" --stack {stack}")
+    code, lines, verdict = _routed_run(arguments, stack, key=key)
+    assert code == 0 and verdict.startswith(("[00] PASS", f"[00] RAN {stack} stack (kernels not observed: ")), "\n".join(lines[-60:])
     tokens = SEEDED_PROMPT
     banner = next(line for line in lines if line.startswith("[00] performance mode: the checked request ("))
     assert f"({tokens} prompt tokens in prompt passes ({tokens} tokens), the first new token, 16 forced steps)" in banner
     assert banner.endswith("; then the pass check: the prompt's passes against decode steps of the reference stack")
     with_row = _pass_has_the_kernel_row(lines)  # the recurrence of this run's pass is on its kernel row: read from the run's own table of a pass
-    on_the_block = bool(_block_counts("native", (1,)))  # a row of the gated attention block serves the attention layer of this run's pass
-    projections = _projection_rows("native", 1, tokens)  # ... and the projections of a linear-attention layer on a kernel row at its 26 rows
-    behind = _projection_rows("native", 1, tokens, of=PASS_BEHIND_BLOCKS)  # ... and the MLP's and the head's blocks on a kernel row at those rows
+    on_the_block = bool(_block_counts(stack, (1,)))  # a row of the gated attention block serves the attention layer of this run's pass
+    projections = _projection_rows(stack, 1, tokens)  # ... and the projections of a linear-attention layer on a kernel row at its 26 rows
+    behind = _projection_rows(stack, 1, tokens, of=PASS_BEHIND_BLOCKS)  # ... and the MLP's and the head's blocks on a kernel row at those rows
+    with_norm = PASS_NORM_BLOCK in _pass_kernel_rows(lines)  # ... and the norm on its row: read from the run's own table of a pass, as the recurrence's is
     start = lines.index(f"prompt passes against decode steps (1 sequence, a prompt of {tokens} tokens fed as {tokens} tokens; 2 layers)")
-    _pass_check_lines(lines, start, with_row, on_the_block, projections, behind, _pass_kernel_band(lines))
+    _pass_check_lines(lines, start, with_row, on_the_block, projections, behind, _pass_kernel_band(lines), with_norm=with_norm)
     screen = lines[lines.index("cuDNN Frontend model sample: decode performance report") :]
     at = next(index for index, line in enumerate(screen) if line.startswith("time to first token   "))
     under = next(index for index in range(at + 1, len(screen) + 1) if index == len(screen) or not screen[index].startswith(" " * 22))
@@ -6004,11 +6646,13 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     prompt = data["protocol"]["prompt"]
     assert (prompt["tokens"], prompt["route"], prompt["parts"]) == (tokens, "prompt-pass", f"{tokens} tokens")
     blocks = prompt["pass_blocks"]  # the blocks of the pass that fed the prompt by what served them, read from the plan of that pass: none on a copy, ...
-    # ... on a kernel the blocks with a kernel row where this GPU has them: on the sample's stack the recurrence, both projections, the MLP and
+    # ... on a kernel the blocks with a kernel row where this GPU has them: on the sample's stack the norm, the recurrence, both projections, the MLP and
     # the head -- the in-projection and the MLP's gate / up too, on their entries at the 26 rows of this pass: the table of a full pass, printed
-    # before the load, names their chains -- and the attention layer on the gated attention block: the rows this GPU has, in the order of the
-    # table of a pass (``behind``: the MLP's and the head's blocks on a kernel row at these rows, read above with the projections)
+    # before the load, names the graph of the in-projection and the interim row of the gate / up -- and the attention layer on the gated attention
+    # block: the rows this GPU has, in the order of the table of a pass (``behind``: the MLP's and the head's blocks on a kernel row at these
+    # rows, read above with the projections)
     of_plan = (
+        (PASS_NORM_BLOCK, with_norm),
         (PASS_IN_BLOCK, PASS_IN_BLOCK in projections),
         (PASS_KERNEL_BLOCK, with_row),
         (PASS_OUT_BLOCK, PASS_OUT_BLOCK in projections),
@@ -6016,21 +6660,29 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
         ("attention.prompt", on_the_block),
         *((name, name in behind) for name in PASS_BEHIND_BLOCKS[2:]),
     )
-    kernels = [name for name, there in of_plan if there]
-    assert blocks["copies"] == [] and blocks["kernels"] == kernels, blocks
+    kernels, chains = [name for name, there in of_plan if there], [name for name, there in of_plan if not there]
+    # the family's table for this device names the same rows for this pass, block by block: the plan the run fed its prompt on
+    assert kernels == list(_projection_rows(stack, 1, tokens, of=tuple(name for name, _ in of_plan))), (stack, kernels)
+    assert blocks["copies"] == [] and blocks["kernels"] == kernels and blocks["chains"] == chains, blocks
     assert not set(blocks["kernels"]) & set(blocks["chains"]), blocks
     assert (PASS_IN_BLOCK in blocks["chains"]) != (PASS_IN_BLOCK in blocks["kernels"]), "one pass fed the prompt: the block stands in one list, as it is"
     served = "every block of a pass is a reference chain: no prefill kernel"
-    if kernels:
-        served = f"of a pass a kernel serves {', '.join(kernels)}; a reference chain serves {', '.join(blocks['chains'])}"
+    if kernels:  # ... and the chains behind them, while the pass has one: a pass with a kernel row under every block names none
+        on_chains = [f"a reference chain serves {', '.join(chains)}"] if chains else []
+        served = "; ".join([f"of a pass a kernel serves {', '.join(kernels)}", *on_chains])
+    # the caveat of the route stands while a block of the pass is on a fallback row, and nowhere else: the sample's own rule (``perf.passes_reason``)
+    on_fallback = bool(chains)
+    caveat = "; not a time to first token of record)" if on_fallback else ")"
     assert said.startswith("time to first token   reduced model: ") and said.endswith(
-        f" ms for a {tokens}-token prompt (route prompt-pass: 1 pass, {tokens} tokens; {served}; not a time to first token of record)"
+        f" ms for a {tokens}-token prompt (route prompt-pass: 1 pass, {tokens} tokens; {served}{caveat}"
     ), said
+    assert ("not a time to first token of record" in said) == on_fallback, said
     assert "            the prompt's passes against decode steps of the reference stack: PASS" in screen
     added = {PASS_KERNEL_BLOCK, "attention.prompt"}  # the two blocks a pass adds: each on a kernel or on its chain, never on both
     assert added <= set(kernels) | set(blocks["chains"]) and not set(kernels) & set(blocks["chains"]), blocks
     assert (prompt["passes"], prompt["decode_steps"]) == (1, 0), "one pass fed the prompt: what a row of a chart reads"
-    assert data["record"]["class"] == "orientation" and "blocks of a prompt pass on fallback rows" in data["record"]["reasons"]
+    assert data["record"]["class"] == "orientation" and "reduced model" in data["record"]["reasons"], data["record"]
+    assert ("blocks of a prompt pass on fallback rows" in data["record"]["reasons"]) == on_fallback, data["record"]
     judged = 8 if on_the_block else 7  # the seven lines of a pass, every one gated; and the ids of the feed that goes on with the block's results
     assert data["record"]["performance_claim_eligible"] is False and (data["checks"]["passes"]["verdict"], data["checks"]["passes"]["judged"]) == (
         "PASS",
@@ -6038,6 +6690,18 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     )
     assert min(judged["position"] for judged in data["checks"]["judged_positions"]) == tokens, "no position of the prompt is a decode step of a request"
     assert data["statistics"]["time_to_first_token"]["value"] > 0 and data["protocol"]["first_timed_position"] == tokens
+    # which side of the rule this run was on, and on which device: the record names it, and what the family's table says of the other stack here
+    device = next((line[5:].split(" | ")[0] for line in lines if line.startswith("[00] ") and " SMs)" in line), "no device line")
+    other = "fe-entries" if stack == "native" else "native"
+    elsewhere = len(_projection_rows(other, 1, tokens, of=tuple(name for name, _ in of_plan))) < len(of_plan)
+    sides = {
+        True: "a block of the pass on a fallback row: the caveat and the reason of the route are there",
+        False: "no block of the pass on a fallback row: no caveat, no reason",
+    }
+    frost_routing.measured(
+        f"{key}: the rule of the first-token line",
+        f"{sides[on_fallback]}; stack {stack}; {device}; the stack {other} on this device, by the family's table: {sides[elsewhere]} (held by its own case)",
+    )
 
 
 # ---------------------------------------------------------------------- draft tokens behind a prompt fed in prompt passes
@@ -6060,6 +6724,32 @@ DRAFT_CHECK_LINES = (
 )
 #: what a run with draft tokens on the route says the drafter does with a prompt fed in passes
 DRAFTER_BEHIND_PASSES = "the drafter called once behind every pass and for one pass in front of every part but the first"
+
+
+def _acceptance_held(line):
+    """Whether the line ``acceptance`` of a run against decode steps of the same tokens holds: ``PASS`` -- or, where the first
+    step of the run held a near-tie among its compared rows, so that no step was held to its schedule, ``REPORTED`` with
+    every count kept.  Which of the two a run prints follows its logits, which a kernel rounds: a cell that reads the
+    word of this line reads it here."""
+    no_step = " 0 of 0 steps kept the count they were scheduled to keep (the comparison ends at step 1: "
+    return line.endswith("was kept at least once    REPORTED" if no_step in line else "    PASS")
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_cells_of_the_draft_runs_take_a_schedule_held_at_no_step_as_reported_and_as_nothing_else():
+    """What the cells of the runs with draft tokens take of the line ``acceptance``, without a GPU, by the three words it can
+    end in: ``PASS`` where steps were held to their schedule, a near-tie behind them or none; ``REPORTED`` where the
+    near-tie stood in the first step and every count was kept -- neither word in the other's place; ``FAIL`` nowhere."""
+    ends = " (the comparison ends at step {}: a near-tie among its compared rows)"
+
+    def taken(held, ended="", counts="every count from 0 to 5 was kept at least once"):
+        line = f"  acceptance        {held} steps kept the count they were scheduled to keep{ended}; {counts}    "
+        return [_acceptance_held(line + word) for word in ("PASS", "REPORTED", "FAIL")]
+
+    assert taken("10 of 10") == taken("4 of 4", ends.format(5)) == [True, False, False]
+    assert taken("0 of 0", ends.format(1)) == [False, True, False]
+    assert taken("0 of 0", ends.format(1), "never kept: 4, 5") == [False, False, False]
 
 
 def _routed_draft_run(arguments, stack, key=None):
@@ -6093,7 +6783,8 @@ def _routed_draft_asserts(lines, stack, on_kernels):
       ``kept state`` is gated in the layers both runs fed the same rows.
     * The pass check, the passes of the run against decode steps of the reference stack: its seven lines gated, and
       the lines of its kernel rows where the plan of the pass has them (``_pass_check_lines``), the row of a
-      linear-attention layer in the band of the row the run's table of a pass names (``_pass_kernel_band``).
+      linear-attention layer in the band of the row the run's table of a pass names (``_pass_kernel_band``), the
+      norm's row where that table names it (``_pass_kernel_rows``).
     * The draft check, the draft tokens behind the passes against draft tokens behind decode steps of the run's own
       stack: the two integer lines gated on every stack; every other line gated byte for byte on reference chains
       and REPORTED where a block of either side runs on a kernel (``on_kernels``) -- the proposals and the kept
@@ -6142,6 +6833,8 @@ def _routed_draft_asserts(lines, stack, on_kernels):
             assert line.endswith("    REPORTED") and f"(reported: on stack {stack} the two kinds of step may launch other kernels for a block)" in line, line
         elif name == "kept state" and on_kernels:
             assert line.endswith(("    PASS", "    REPORTED")), line
+        elif name == "acceptance":  # PASS, or REPORTED where the first step held a near-tie
+            assert _acceptance_held(line), line
         else:
             assert line.endswith("    PASS"), line
     assert (
@@ -6167,10 +6860,12 @@ def _routed_draft_asserts(lines, stack, on_kernels):
     assert lines[start - 1] == f"pass check (the whole prompt of {tokens} tokens; the passes of stack {stack} against decode steps of the reference stack)"
     with_row = _pass_has_the_kernel_row(lines)  # read from the run's own table of a pass: the GPU class and the stack decide
     assert on_kernels or not with_row, "the reference stack has no kernel row"
+    with_norm = PASS_NORM_BLOCK in _pass_kernel_rows(lines)  # the norm's row: read from that table too, in the stacks and on the class that have it
+    assert on_kernels or not with_norm, "the reference stack has no kernel row"
     on_the_block = on_kernels and bool(_block_counts(stack, (1,)))  # the family's table for this device: read on a provider stack alone
     projections = _projection_rows(stack, 1, tokens) if on_kernels else ()
     behind = _projection_rows(stack, 1, tokens, of=PASS_BEHIND_BLOCKS) if on_kernels else ()
-    passes = _pass_check_lines(lines, start, with_row, on_the_block, projections, behind, _pass_kernel_band(lines))
+    passes = _pass_check_lines(lines, start, with_row, on_the_block, projections, behind, _pass_kernel_band(lines), with_norm=with_norm)
     at = lines.index(
         f"draft check (the whole prompt of {tokens} tokens, then 32 new tokens; draft tokens behind the passes of stack {stack} against draft tokens behind "
         "its decode steps)"
@@ -6469,7 +7164,7 @@ def test_a_run_whose_drafter_is_not_called_behind_a_pass_fails_its_verdict_on_th
         arguments=arguments,
     )
     start = time.perf_counter()
-    done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=CHILD_SECONDS)
+    done = _gpu_program(program)
     lines = done.stderr.splitlines()
     tagged = [line for line in lines if line.startswith("[02] ")]
     verdict = tagged[-1] if tagged else f"no verdict (exit code {done.returncode})"
@@ -6604,8 +7299,9 @@ def test_draft_tokens_behind_a_prompt_pass_longer_than_a_page_move_the_drafters_
     speculative = {line[2:20].strip(): line for line in lines[against + 1 : against + 11]}
     assert tuple(speculative) == SPECULATIVE_LINES, list(speculative)
     assert "100 prompt tokens + the kept ones = 184; the session's own run ended there    PASS" in speculative["position"]
-    for name in ("prompt", "recorded", "drafter cache", "draft proposals", "acceptance"):
+    for name in ("prompt", "recorded", "drafter cache", "draft proposals"):
         assert speculative[name].endswith("    PASS"), speculative[name]
+    assert _acceptance_held(speculative["acceptance"]), speculative["acceptance"]
     assert " 24 of 24 steps" in speculative["drafter cache"] and " 24 of 24 steps" in speculative["draft proposals"]
     at = next(index for index, line in enumerate(lines) if line.startswith("draft check ("))
     drafts = {line[2:26].strip(): line for line in lines[at + 2 : at + 15]}

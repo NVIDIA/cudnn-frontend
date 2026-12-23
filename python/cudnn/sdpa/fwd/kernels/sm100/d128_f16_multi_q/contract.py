@@ -12,6 +12,9 @@ TEMPLATE_NAME = "prefill_d128_f16"
 KERNEL_FILE = "sm100/d128_f16_multi_q/kernel.py"
 LEGACY_ROW = "sdpa_fwd_prefill_sm100"
 
+# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit): a plan serves any sign.
+RUNTIME_SCALE_SIGN = True
+
 
 def packs_whole_group(group: int, *, thd: bool, paged: bool, split_kv: int) -> bool:
     """Whether D128 PackGQA packs ``group`` whole on a nonpaged unsplit THD launch although it shares no factor with the

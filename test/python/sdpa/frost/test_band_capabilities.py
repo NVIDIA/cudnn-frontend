@@ -609,10 +609,11 @@ def test_a_band_only_claim_is_enforced_on_every_axis(kind):
 
 
 def test_geometry_relations_do_not_change_the_band_decision():
+    """Band support is independent of per-implementation tile eligibility."""
     # A causal top-left band is served whatever the Q/KV relation; the LENGTH
     # relation must not leak into the band decision.
     for kind, spec in _rows():
-        caps = spec.capabilities
+        caps = dataclasses.replace(spec.capabilities, select_implementation=None) if kind == "bwd" else spec.capabilities
         expected = None if declares(caps, right=band.RIGHT_CAUSAL) else band.feature_reason(band.LABEL_RIGHT_CAUSAL)
         geometries = ((128, 128), (64, 128), (256, 128))
         if getattr(caps, "implementation", "") in {"sdpa_fwd_sm100_d128_fp8_swap_ab", "sdpa_fwd_sm107_d128_fp8_swap_ab"}:
