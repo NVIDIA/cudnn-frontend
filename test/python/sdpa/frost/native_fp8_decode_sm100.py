@@ -650,7 +650,6 @@ def check_architecture_route(monkeypatch):
     from cudnn.sdpa import graph_analyzer
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
     from cudnn.sdpa.fwd.heuristics import select_sm100_small_fp8_geometry
-    from frost_test_utils import _SM
 
     loaded = _observe_loader(monkeypatch)
     graph, _, _, _, _ = paged._run_graph_fp8(
@@ -671,11 +670,10 @@ def check_architecture_route(monkeypatch):
     facts = graph_analyzer.analyze(graph)
     knobs = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, pack_gqa=True, split_kv=2)
     select = lambda **changes: select_sm100_small_fp8_geometry(replace(facts, **changes), knobs)
-    assert select(device_cc=(10, 0), b=65535).decode_q_tile == 16
-    assert select(device_cc=(10, 0), b=65536).decode_q_tile == 0
-    assert select(device_cc=(10, 3)).decode_q_tile == 0
-    expected = "d128_fp8_swap_ab/kernel.py" if _SM == 100 else "d128_fp8_dual_kv/kernel.py"
-    assert loaded[-1].__file__.endswith("sm100/" + expected)
+    for cc in ((10, 0), (10, 3)):
+        assert select(device_cc=cc, b=65535).decode_q_tile == 16
+        assert select(device_cc=cc, b=65536).decode_q_tile == 0
+    assert loaded[-1].__file__.endswith("sm100/d128_fp8_swap_ab/kernel.py")
 
 
 @pytest.mark.host_only(100)
