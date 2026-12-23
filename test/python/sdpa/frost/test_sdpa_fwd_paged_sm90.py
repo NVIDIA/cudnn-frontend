@@ -240,8 +240,32 @@ def test_paged_admission_and_optional_stats():
     for page in (1, 2, 4):
         with pytest.raises(NotImplementedError, match="page size"):
             make(tile_m=128, paged_page_size=page).check_support()
+    # Repeated page IDs can address a logical sequence far larger than the physical pools.
+    last = 2**31 - pinned.tile_n
+    assert mismatch(multi_q, replace(facts, s_kv=last), pinned) is None
+    assert "Int32" in mismatch(multi_q, replace(facts, s_kv=last + 1), pinned)
     for tile in (None, 128):
         _run_optional_stats(make(tile_m=tile), bufs)
+
+
+@pytest.mark.parametrize("d, tile_n", [(128, 128), (256, 64)])
+def test_multi_q_paged_int32_tile_ceiling(d, tile_n):
+    """Check only descriptors. Page rounding must leave room for the Int32 KV tile ceiling."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q = torch.empty((1, 1, 2, d), device="cuda", dtype=torch.float16)
+    k = torch.empty((1, 1, 64, d), device="cuda", dtype=q.dtype)
+
+    def check(length):
+        api = SdpaFwdDslSm90(
+            q, k, torch.empty_like(k), torch.empty_like(q), tile_m=128, paged_page_size=64, paged_max_seq_len_kv=length, seq_kv_lens_present=True
+        )
+        return api.check_support()
+
+    last = 2**31 - tile_n
+    assert check(last)
+    with pytest.raises(NotImplementedError, match="Int32"):
+        check(last + 1)
 
 
 def _run_optional_stats(api, bufs):

@@ -6603,7 +6603,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         paged_multi_q = self.paged and tile_m == 128 and not self._fp8
         persistent_thd = self.thd and self.flavor in _SM90_MULTI_Q_THD_GEOMETRY and not (self.batch_invariant or self._fp8)
         if paged_multi_q:
+            from cudnn.sdpa.fwd.config_sm90 import multi_q_paged_length_decline
+
             tile_n = _SM90_MULTI_Q_PAGED_GEOMETRY[self.flavor][0]
+            why = multi_q_paged_length_decline(self.paged_max_seq_len_kv, self.paged_page_size, tile_n)
+            if why is not None:
+                self._not_implemented_error_if(True, why)
         elif persistent_thd:
             tile_n = _SM90_MULTI_Q_THD_GEOMETRY[self.flavor][0]
 

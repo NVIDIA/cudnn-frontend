@@ -642,12 +642,20 @@ def d192_128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) 
     return why if why is not None else _row_graph_declines(facts, declared)
 
 
+def multi_q_paged_length_decline(s_kv: int, page_size: int, tile_n: int) -> str | None:
+    # The launch envelope covers complete pages. The device adds tile_n - 1 before dividing in Int32.
+    if -(-s_kv // page_size) * page_size + tile_n - 1 >= 2**31:
+        return f"SM90 paged multi-Q KV length exceeds Int32 tile rounding for TILE_N={tile_n}"
+    return None
+
+
 def multi_q_paged_decline(facts) -> str | None:
     """Pinned half multi-Q serving dense queries over page pools. Leave the policy row's tile selection unchanged."""
     declared = _graph_declared(facts, False, 1)
     if facts.seq_kv_t is None or declared != MULTI_Q_PAGED_FEATURES:
         return "SM90 paged multi-Q requires dense Q and device KV lengths without bias, sink or window"
-    return _row_graph_declines(facts, declared)
+    tile_n = MULTI_Q_PAGED_GEOMETRY[facts.d_qk, facts.d_v][0]
+    return multi_q_paged_length_decline(facts.s_kv, facts.page_size, tile_n) or _row_graph_declines(facts, declared)
 
 
 def multi_q_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
