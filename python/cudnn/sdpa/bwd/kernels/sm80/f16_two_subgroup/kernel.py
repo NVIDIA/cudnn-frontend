@@ -1425,7 +1425,7 @@ def _bprop_kernel(
                     Pointer((dK_view.data_ptr() + base_bot), dtype=cutlass.Int32).store(_kb, alignment=4)
 
 
-_bprop_kernel.set_name_prefix("cudnn")
+_bprop_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit

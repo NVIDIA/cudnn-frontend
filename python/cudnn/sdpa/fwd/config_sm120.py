@@ -31,8 +31,8 @@ GENERAL_HEAD_TILE_MAX = 256
 SUPPORTED_HEAD_TILE_MAX = 576
 GENERAL_HEAD_TILES = tuple(range(SUPPORTED_HEAD_TILE_MIN, GENERAL_HEAD_TILE_MAX + 1, HEAD_TILE_GRANULE))
 PAGED_D_SHAPES = frozenset((q, v) for q in GENERAL_HEAD_TILES for v in GENERAL_HEAD_TILES) | {(512, 512), (576, 512)}
-# THD queries pack GQA on the general half tile at these widths.
-THD_PACK_GQA_SHAPES = frozenset({(64, 64), (128, 128)})
+# THD queries pack GQA at these widths: the general half tile (D64, D128) and the D256 tile.
+THD_PACK_GQA_SHAPES = frozenset({(64, 64), (128, 128), (256, 256)})
 
 
 def paged_head_dims_supported(d_qk: int, d_v: int, *, d512: bool = False, d576: bool = False) -> bool:
