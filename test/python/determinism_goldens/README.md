@@ -193,6 +193,19 @@ partial tiles, a changed neighbour) before the golden step. The replays also sub
 Not covered: goldens (the three cells skip at the golden step), SM103, split, paged and FP8 graphs (they do not take
 this pack), and a measurement that the second-stream work overlaps the replays.
 
+### SM107 paged THD packed split: shared D256 lookahead and shared single-Q (2026-12-23 PT)
+
+`TestPagedThdWide::test_wide_thd_batch_and_golden[bfloat16-256-2-True-3]` in `sdpa/frost/test_sdpa_fwd_native_paged_sm107.py`
+(L0) runs the shared paged THD batch suite on the shared D256 lookahead body at CGA 2, `PACK_GQA=1`, `SPLIT_KV=3`, the record
+Rubin now leads for short-Q paged THD GQA. The D64 packed split on the shared single-Q body is the existing
+`TestNativeD64Paged::test_thd_split_determinism[bfloat16-True-9]` in `sdpa/frost/test_sdpa_fwd_dsl_sm107.py`.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| Rubin (SM107, 216 SMs) | cuDNN 9.30.0.26, torch 2.14.1+cu130, CuTe DSL 4.8 | `pytest -n0 -m L0 "sdpa/frost/test_sdpa_fwd_native_paged_sm107.py::TestPagedThdWide" "sdpa/frost/test_sdpa_fwd_dsl_sm107.py::TestNativeD64Paged" sdpa/frost/test_sdpa_fwd_paged_thd_origins.py sdpa/frost/test_sdpa_fwd_heuristics.py -k "TestPagedThdWide or TestNativeD64Paged or origins or rubin"` | 87 passed, 30 skipped (golden step: no golden recorded; scope skips); the D256 split-3 cell passes its reference, replay and batch checks |
+
+Not covered: goldens, and FP8 K/V (the packed split rule is half-precision only).
+
 ### SM100 paged THD whole-group pack: single-Q split, multi-Q and D256 lookahead (2026-12-22 PT)
 
 `test_paged_whole_pack_batch_and_golden` in `sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py` (L0) runs
