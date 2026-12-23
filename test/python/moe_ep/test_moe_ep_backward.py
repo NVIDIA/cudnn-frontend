@@ -39,6 +39,7 @@ from cudnn.moe_ep import (
     pack_backward_weights,
     pack_forward_weights,
 )
+from cudnn.moe_ep._contracts import _TrainingPreflightError
 from cudnn.moe_ep._megamoe_backend.mxfp8._training_resources import (
     _Mxfp8TrainingState,
     _build_training_abi_facts,
@@ -294,6 +295,7 @@ def _source_weights(config):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_only_stateless_training_types_are_public():
     removed = (
@@ -316,6 +318,7 @@ def test_only_stateless_training_types_are_public():
         assert hasattr(cudnn, name)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_device_prefers_explicit_then_current(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -329,6 +332,7 @@ def test_training_device_prefers_explicit_then_current(monkeypatch):
         _resolve_training_device("cpu")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_input_rejects_noncontiguous_plain_tensor():
     config = _training_config()
@@ -348,6 +352,7 @@ def test_training_input_rejects_noncontiguous_plain_tensor():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("operand_format", [MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2], ids=["e4m3", "e5m2"])
 def test_training_input_accepts_logical_view_of_padded_instance_scale(operand_format):
@@ -394,6 +399,7 @@ def test_training_input_accepts_logical_view_of_padded_instance_scale(operand_fo
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_input_strict_requires_dense_routes_and_trusted_skips_value_checks():
     config = _training_config()
@@ -430,6 +436,7 @@ def test_training_input_strict_requires_dense_routes_and_trusted_skips_value_che
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_input_strict_accepts_dense_routes():
     config = _training_config()
@@ -452,6 +459,7 @@ def test_training_input_strict_accepts_dense_routes():
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_forward_propagates_trusted_validation_mode(monkeypatch):
     import cudnn.moe_ep.api as api_module
@@ -484,6 +492,7 @@ def test_training_forward_propagates_trusted_validation_mode(monkeypatch):
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_bundle_fields_match_public_contracts():
     dummy = object()
@@ -514,6 +523,7 @@ def test_training_bundle_fields_match_public_contracts():
     ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_native_weight_validation_and_kernel_views_are_zero_copy():
     config = _training_config()
@@ -532,6 +542,7 @@ def test_native_weight_validation_and_kernel_views_are_zero_copy():
     assert backward_kernel.fc2_weight_sf.data_ptr() == backward.w1_transpose.scale.data_ptr()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_discrete_native_weight_types_and_kernel_views_are_zero_copy():
     config = _training_config()
@@ -555,6 +566,7 @@ def test_discrete_native_weight_types_and_kernel_views_are_zero_copy():
     assert backward_kernel.fc2_weight_sf is backward.w1_transpose.scale_ptrs
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_discrete_native_weight_validation_rejects_host_pointer_tables():
     config = _training_config()
@@ -576,6 +588,7 @@ def test_discrete_native_weight_validation_rejects_host_pointer_tables():
         validate_native_discrete_backward_weights(config, wrong_layout)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_discrete_native_weight_validation_checks_table_shape_and_dtype():
     config = _training_config()
@@ -603,6 +616,7 @@ def test_discrete_native_weight_validation_checks_table_shape_and_dtype():
         validate_native_discrete_forward_weights(config, wrong_dtype)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_strict_discrete_pointer_tables_must_be_warmed_before_capture(
     monkeypatch,
@@ -702,6 +716,7 @@ def _attach_mock_training_group(op, group):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(monkeypatch):
     import cudnn.moe_ep.api as api_module
@@ -736,10 +751,10 @@ def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(monkeypatch):
     op.close()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("local_failure", [True, False], ids=["failing-rank", "peer-rank"])
 def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, local_failure):
-    from cudnn.moe_ep import _backend
 
     device = torch.device("cuda", 1)
     op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
@@ -755,7 +770,7 @@ def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, loc
     def gather(output, value, *, group):
         assert group is op.ep_group
         assert entered_devices == [device]
-        error = _backend._TrainingPreflightError("ValueError", "training device must be CUDA, got cpu")
+        error = _TrainingPreflightError("ValueError", "training device must be CUDA, got cpu")
         mode = ("contiguous", False)
         assert value == (error if local_failure else mode)
         output[:] = [error, mode]
@@ -767,6 +782,7 @@ def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, loc
     assert op._execution_state.backend is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("mode", ["prepare", "autotune"])
 def test_training_peer_creation_error_closes_only_new_backend(monkeypatch, mode):
@@ -804,7 +820,7 @@ def test_training_peer_creation_error_closes_only_new_backend(monkeypatch, mode)
 
     def gather(output, value, *, group):
         assert group is op.ep_group
-        peer = _backend._TrainingPreflightError("RuntimeError", "creation failed") if next(phases) == "creation" else value
+        peer = _TrainingPreflightError("RuntimeError", "creation failed") if next(phases) == "creation" else value
         output[:] = [value, peer]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
@@ -826,10 +842,10 @@ def test_training_peer_creation_error_closes_only_new_backend(monkeypatch, mode)
     op.close()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("local_failure", [True, False], ids=["failing-rank", "peer-rank"])
 def test_training_state_construction_error_is_agreed_before_runtime(monkeypatch, local_failure):
-    from cudnn.moe_ep import _backend
     from cudnn.moe_ep._megamoe_backend.mxfp8 import _backend as mxfp8
     from cudnn.moe_ep._megamoe_backend.mxfp8 import _training_resources, _wgrad_compile
 
@@ -850,7 +866,7 @@ def test_training_state_construction_error_is_agreed_before_runtime(monkeypatch,
 
     def gather(output, value, *, group):
         assert group is op.ep_group
-        error = _backend._TrainingPreflightError("ValueError", "state construction failed")
+        error = _TrainingPreflightError("ValueError", "state construction failed")
         assert value == (error if local_failure else None)
         output[:] = [error, None]
 
@@ -867,6 +883,7 @@ def test_training_state_construction_error_is_agreed_before_runtime(monkeypatch,
     assert closed == ([] if local_failure else [True])
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "factory",
@@ -899,6 +916,7 @@ def test_native_weight_storage_mode_separates_kernel_config_and_cache_key(
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("factory", "expected_flags"),
@@ -947,6 +965,7 @@ _DEFAULT_FORWARD_KERNEL_FIELDS = {
 }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("factory_name", "phase"),
@@ -1003,6 +1022,7 @@ def test_forward_kernel_tuning_public_values_map_to_kernel_parameters(factory_na
         factory(_training_config(**{phase: MoeEpTuningConfig(mixed_cga=True)}), launch_cluster_count=16)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_forward_kernel_tuning_leaves_backward_kernel_config_unchanged():
     from cudnn import MoeEpTuningConfig
@@ -1022,6 +1042,7 @@ def test_forward_kernel_tuning_leaves_backward_kernel_config_unchanged():
     assert forward.tuning_signature()[4:] == (True, None, "atomic_counter", "phase_interleave", (4, 1, 1), (2, 1))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("preferred", "fallback_total", "expected_fallback", "expected_launch"),
@@ -1060,6 +1081,7 @@ def test_resolve_mixed_cga_launch_matches_vendored_geometry(preferred, fallback_
     assert vendored.total_cta_cnt <= fallback_total * 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "architecture",
@@ -1071,7 +1093,7 @@ def test_resolve_mixed_cga_launch_matches_vendored_geometry(preferred, fallback_
     [({}, False), ({"token_back_mode": "standalone_warps", "token_in_flag_batch": 8}, False), ({}, True)],
     ids=("default", "standalone-batched", "batch-invariant-e5m2"),
 )
-def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forward_tuning, batch_invariant):
+def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forward_tuning, batch_invariant, monkeypatch):
     # Standalone backward must retain a token return path. Check the gate/up
     # layout and workspace regions that the frontend relies on after a vendor sync.
     from cudnn import MoeEpTuningConfig
@@ -1091,6 +1113,12 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forwar
     except RuntimeError as error:
         pytest.skip(str(error))
 
+    from cutlass.base_dsl import Arch
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    # BatchInvariantMegaMoE selects the kernel from the active compiler target.
+    target = Arch.from_string(f"sm_{architecture[0]}{architecture[1]}a")
+    monkeypatch.setattr(CuTeDSL._get_dsl(), "get_arch_enum", lambda: target)
     device = torch.device("cuda", 0)
     resolved = _training_config(
         training_forward_tuning=MoeEpTuningConfig(**forward_tuning),
@@ -1114,6 +1142,13 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forwar
     assert forward.kernel.token_back_mode == forward_tuning.get("token_back_mode", "epi_warps")
     assert forward.kernel.batch_invariant is batch_invariant
     assert forward.kernel.token_comm._router.batch_invariant is batch_invariant
+    assert forward.kernel.generate_c and forward.kernel.enable_col_quant
+    if batch_invariant:
+        rollout = prepare_kernel(resolved, Mxfp8KernelConfig.for_inference(resolved, launch_cluster_count=16), device, architecture=architecture)
+        assert type(rollout.kernel) is type(forward.kernel)
+        assert not rollout.kernel.generate_c and not rollout.kernel.enable_col_quant
+        assert rollout.kernel.batch_invariant
+        assert rollout.kernel.quant_kind == forward.kernel.quant_kind
     assert forward.kernel.quant_kind == backward.kernel.quant_kind == ("mxfp8_e5m2" if batch_invariant else "mxfp8_e4m3")
     assert backward.kernel.token_back_mode == "epi_warps"
     for prepared in (forward, backward):
@@ -1131,6 +1166,7 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forwar
             backward.kernel._mega_device_workspace.region(backward.kernel.combine_row_pool_region)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_resolve_mixed_cga_launch_rejects_unusable_occupancy():
     from cudnn.moe_ep._megamoe_backend.mxfp8._config import resolve_mixed_cga_launch
@@ -1176,6 +1212,7 @@ def test_forward_kernel_construction_enforces_tuning_constraints():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_backend_queries_cluster4_only_for_mixed_cga_phase(monkeypatch):
     from cudnn import MoeEpTuningConfig
@@ -1219,6 +1256,7 @@ def _vendored_dgrad_kernel_class():
     return Sm107MegaMoEMxfp8DgluKernel
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "profile, dedup_mode",
@@ -1281,6 +1319,7 @@ def test_vendored_dgrad_resolver_matches_moe_ep_profiles(profile, dedup_mode):
         assert resolved["load_balance_mode"] == implementation["load_balance_mode"]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_backward_transport_tuning_defaults_and_phase_isolation():
     from cudnn import MoeEpTuningConfig
@@ -1331,6 +1370,7 @@ def test_backward_transport_tuning_defaults_and_phase_isolation():
     assert canonical_json_sha256(backward.effective_config()) != canonical_json_sha256(changed.effective_config())
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("profile", ["baseline", "rolling"])
 @pytest.mark.parametrize("combine_format", ["bf16", "mxfp8"])
@@ -1367,9 +1407,9 @@ def test_rubin_backward_kernel_prepares_standalone_and_rank_dedup(combine_format
     assert wire_config["input_dedup_mode"] == "rank"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
-    from cudnn.moe_ep import _backend
 
     communication_device = torch.device("cuda", 1)
     op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
@@ -1382,7 +1422,7 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
         yield
 
     def gather(output, value, *, group):
-        assert isinstance(value, _backend._TrainingPreflightError)
+        assert isinstance(value, _TrainingPreflightError)
         output[:] = [value, ("contiguous", False)]
 
     monkeypatch.setattr(torch.cuda, "device", device_context)
@@ -1392,6 +1432,7 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
     assert op._execution_state.backend is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("mismatch", ["transport", "batch_invariant", "operand_format"])
 def test_training_agreement_rejects_different_effective_config(monkeypatch, mismatch):
@@ -1425,6 +1466,7 @@ def test_training_agreement_rejects_different_effective_config(monkeypatch, mism
     assert next(exchanges, None) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_rank_dedup_route_limit_is_checked_only_in_training(monkeypatch):
     from cudnn import MoeEpTuningConfig
@@ -1471,6 +1513,7 @@ def test_rank_dedup_route_limit_is_checked_only_in_training(monkeypatch):
     assert isinstance(exc.value.__cause__, NotImplementedError)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("profile", ("baseline", "rolling", "ds3_ep4_pattern"))
 def test_vendored_blackwell_dgrad_resolver_matches_moe_ep_profiles(profile):
@@ -1546,6 +1589,7 @@ def _qualified_ds3_training_config(
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_dgrad_profiles_resolve_kernel_config_cache_and_capacity():
     from cudnn import MoeEpTuningConfig
@@ -1621,6 +1665,7 @@ def test_dgrad_profiles_resolve_kernel_config_cache_and_capacity():
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_ds3_public_config_accepts_upstream_expanded_topology_and_shape():
     from cudnn import MoeEpTuningConfig
@@ -1659,6 +1704,7 @@ def test_ds3_public_config_accepts_upstream_expanded_topology_and_shape():
     }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("physical_pool", (131072, 131840))
 def test_ds3_rejects_undersized_public_physical_pool(physical_pool):
@@ -1671,6 +1717,7 @@ def test_ds3_rejects_undersized_public_physical_pool(physical_pool):
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_ds3_accepts_overprovisioned_exact_physical_pool():
     from cudnn import MoeEpTuningConfig
@@ -1710,6 +1757,7 @@ def _prepare_blackwell_backward(resolved):
     return prepare_backward_kernel(resolved, config, torch.device("cuda", 0), architecture=(10, 0))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_blackwell_backward_declines_ds3_outside_qualified_workload():
     from cudnn import MoeEpTuningConfig
@@ -1733,6 +1781,7 @@ def test_blackwell_backward_declines_ds3_outside_qualified_workload():
         _prepare_blackwell_backward(resolved)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_resolved_dgrad_profile_guard_rejects_upstream_drift():
     from cudnn import MoeEpTuningConfig
@@ -1768,14 +1817,14 @@ def test_resolved_dgrad_profile_guard_rejects_upstream_drift():
     with pytest.raises(RuntimeError, match="resolution drifted"):
         _validate_resolved_dgrad_profile(
             ds3,
-            SimpleNamespace(resolved_dgrad_config={**resolved, "use_scaled_cvt": False}),
+            SimpleNamespace(resolved_dgrad_config={**resolved, "dfc1_m_group": 1}),
             RUBIN_SM107,
         )
 
     # Blackwell keeps upstream's named presets; overrides rename ds3_ep4_v1.
     resolved = dict(_BLACKWELL_RESOLVED_DGRAD_PROFILES["ds3_ep4_pattern"])
     _validate_resolved_dgrad_profile(ds3, SimpleNamespace(resolved_dgrad_config=resolved), BLACKWELL_SM100)
-    for drift in ({"dgrad_optimization_profile": "ds3_ep4_v1_custom"}, {"use_scaled_cvt": True}):
+    for drift in ({"dgrad_optimization_profile": "ds3_ep4_v1_custom"}, {"token_in_async_flags": False}):
         with pytest.raises(RuntimeError, match="resolution drifted"):
             _validate_resolved_dgrad_profile(
                 ds3,
@@ -1784,6 +1833,7 @@ def test_resolved_dgrad_profile_guard_rejects_upstream_drift():
             )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_graph_patterns_preserve_smoke_and_qualify_ds3():
     from argparse import Namespace
@@ -1902,6 +1952,7 @@ def test_training_graph_patterns_preserve_smoke_and_qualify_ds3():
     assert overprovisioned_capacity == 132096
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("operand_format", [MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2], ids=["e4m3", "e5m2"])
 def test_standalone_weight_packers_write_only_caller_staging(operand_format):
@@ -1920,6 +1971,7 @@ def test_standalone_weight_packers_write_only_caller_staging(operand_format):
     validate_native_backward_weights(config, native_backward)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("operand_format", [MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2], ids=["e4m3", "e5m2"])
 def test_batch_invariant_inference_packs_the_same_native_weights_as_training(operand_format):
@@ -1947,6 +1999,7 @@ def test_batch_invariant_inference_packs_the_same_native_weights_as_training(ope
         assert torch.equal(trained.view(torch.uint8), inferred.view(torch.uint8)), field.name
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_mxfp8_operand_format_mismatch_rejected_before_execution():
     config = _training_config(batch_invariant=True, operand_format=MoeFormat.MXFP8_E5M2, validation_mode="trusted")
@@ -1975,6 +2028,7 @@ def test_mxfp8_operand_format_mismatch_rejected_before_execution():
         validate_native_discrete_forward_weights(config, _discrete_forward(config), validate_pointees=False)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_weight_packing_rejects_source_staging_alias():
     config = _training_config()
@@ -1991,6 +2045,7 @@ def test_weight_packing_rejects_source_staging_alias():
         pack_backward_weights(source[1], out=aliased_out)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_weight_staging_uses_singleton_expert_abi_strides():
     dtype = torch.float8_e4m3fn
@@ -2036,7 +2091,8 @@ def test_training_weight_staging_uses_singleton_expert_abi_strides():
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("payload_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
-def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_dtype):
+@pytest.mark.parametrize("batch_invariant", [False, True], ids=["ordinary", "batch-invariant"])
+def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_dtype, batch_invariant):
     from unittest.mock import patch
 
     import cutlass.cute as cute
@@ -2049,14 +2105,16 @@ def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_
     ulp = torch.finfo(payload_dtype).eps
     block = torch.tensor([limit, -limit, 1.0 + ulp / 2, -(1.0 + 1.5 * ulp)], device=device).repeat(8)
     source = torch.empty(capacity * hidden + 1, device=device, dtype=dtype)[1:].view(capacity, hidden)
-    source.copy_(torch.cat((torch.zeros_like(block), block, block * 2, block * 32)))
+    # Tiny scales distinguish the unified BI input arithmetic from the ordinary FC1 soft mask.
+    last_scale = 2.0**-120 if batch_invariant else 32
+    source.copy_(torch.cat((torch.zeros_like(block), block, block * 2, block * last_scale)))
     assert source.data_ptr() % 16 == source.element_size()
     payload = torch.empty((capacity, hidden), device=device, dtype=payload_dtype)
     scales = torch.empty((256, 16), device=device, dtype=torch.float8_e8m0fnu)
     ids = torch.ones((capacity, top_k), device=device, dtype=torch.int32)
     scores = torch.ones((capacity, top_k), device=device)
     expected = torch.cat((torch.zeros_like(block), block.repeat(3))).to(payload.dtype)
-    expected_sf = torch.tensor([0, 127, 128, 132], device=device, dtype=torch.uint8)
+    expected_sf = torch.tensor([1, 127, 128, 7] if batch_invariant else [0, 127, 128, 132], device=device, dtype=torch.uint8)
     stager = Mxfp8TrainingStager(hidden, top_k)
     with patch.object(cute, "compile", wraps=cute.compile) as compile_kernel:
         for count in (1, 17, capacity, 17, 0):
@@ -2068,7 +2126,7 @@ def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_
             live_ids, live_scores = ids[:count], scores[:count]
             if count == capacity:
                 live_ids, live_scores = torch._neg_view(-live_ids), torch._neg_view(-live_scores)
-            stager.stage(live, live_ids, live_scores, payload, scales, ids, scores)
+            stager.stage(live, live_ids, live_scores, payload, scales, ids, scores, batch_invariant=batch_invariant)
             assert torch.equal(payload[:count].view(torch.uint8), expected.view(torch.uint8).expand(count, -1))
             assert torch.equal(scales[:count, :4].view(torch.uint8), expected_sf.expand(count, -1))
             assert ids[:count].eq(1).all()
@@ -2077,6 +2135,7 @@ def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_
         compile_kernel.assert_called_once()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_mxfp8_training_input_bypasses_quantization_stager():
     class RejectingStager:
@@ -2120,6 +2179,7 @@ def test_mxfp8_training_input_bypasses_quantization_stager():
     assert routing_idx[token_count:].eq(-1).all()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("alias_routes", [False, True])
 def test_mxfp8_training_input_already_in_symmetric_staging_is_not_copied(alias_routes):
@@ -2161,6 +2221,7 @@ def test_mxfp8_training_input_already_in_symmetric_staging_is_not_copied(alias_r
     assert routing_idx[token_count:].eq(-1).all()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_native_execution_rejects_compact_or_wrong_layout_scales():
     config = _training_config()
@@ -2186,6 +2247,7 @@ def test_native_execution_rejects_compact_or_wrong_layout_scales():
         validate_native_forward_weights(config, bad)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("phase", "missing"),
@@ -2241,6 +2303,7 @@ def test_training_output_requirements_reject_missing_fields(phase, missing):
         validate(output, requirements, device=torch.device("cpu"))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_output_types_remain_optional_before_validation():
     with pytest.raises(TypeError, match="fc1_preact"):
@@ -2251,6 +2314,7 @@ def test_training_output_types_remain_optional_before_validation():
     assert backward.grad_activation is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_forward_state_validation_uses_output_contract_names():
     requirement = ((1,), (1,), torch.float32, 1)
@@ -2279,6 +2343,7 @@ def test_training_forward_state_validation_uses_output_contract_names():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_backward_rejects_missing_output_bundle_after_prepare():
     op = MoeEp(_training_public_config())
@@ -2301,6 +2366,7 @@ def test_training_backward_rejects_missing_output_bundle_after_prepare():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_assembly_returns_only_caller_owned_views():
     buffers = {
@@ -2338,6 +2404,7 @@ def test_wgrad_assembly_returns_only_caller_owned_views():
         assert getattr(operands, name).data_ptr() == buffers[name].data_ptr()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_private_training_state_has_no_bound_weights_or_wgrad_exporter():
     config = _training_config()
@@ -2377,6 +2444,7 @@ def test_private_training_state_has_no_bound_weights_or_wgrad_exporter():
     assert requirements["grad_activation"][2] is torch.bfloat16
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_private_training_workspace_keeps_only_live_instance_scratch():
     config = _training_config()
@@ -2444,6 +2512,7 @@ def test_private_training_workspace_keeps_only_live_instance_scratch():
     assert "backward.symmetric.backward_dprob" in names
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_views_require_col_quant_snapshot():
     config = _training_config()
@@ -2459,6 +2528,7 @@ def test_training_views_require_col_quant_snapshot():
         state.views(token_count=0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_abi_fingerprint_covers_workspace_and_native_layouts():
     config = _training_config(
@@ -2529,6 +2599,7 @@ def test_training_abi_fingerprint_covers_workspace_and_native_layouts():
     assert canonical_json_sha256(first) != canonical_json_sha256(changed_storage_mode)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_workspace_harmonizes_symmetric_regions(monkeypatch):
     requirements = WorkspaceRequirements(
@@ -2560,6 +2631,7 @@ def test_training_workspace_harmonizes_symmetric_regions(monkeypatch):
     assert harmonized.local_regions == requirements.local_regions
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_contract_rejects_cross_bundle_aliases():
     storage = torch.empty(16)
@@ -2572,6 +2644,7 @@ def test_training_contract_rejects_cross_bundle_aliases():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_methods_require_prepare_and_do_not_expose_cleanup():
     op = MoeEp(_training_public_config())
@@ -3117,7 +3190,7 @@ def test_ds3_ep4_profiles_match_baseline_and_reference(routing, tmp_path):
 
     Kernel and oracle consume one pre-quantized MXFP8 output gradient. Each profile must
     meet norm bounds against the independent oracle and stay within 10% of baseline's
-    error. Profiles that share baseline's FP8 conversion must also reproduce its outputs
+    error. All profiles use the same FP8 conversion and must reproduce baseline outputs
     bit for bit, with dprob allowed FP32 reduction-order noise.
     """
 

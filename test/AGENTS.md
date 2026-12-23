@@ -1,6 +1,6 @@
 # test — Agent Guide
 
-Two suites: `test/cpp` (Catch2, C++ graph API) and `test/python` (pytest). Both need an NVIDIA GPU and a cuDNN 9.x backend at runtime. Build/install commands: [../AGENTS.md](../AGENTS.md).
+Two suites: `test/cpp` (Catch2, C++ graph API) and `test/python` (pytest). GPU tests need an NVIDIA GPU and a cuDNN 9.x backend. Build/install commands: [../AGENTS.md](../AGENTS.md).
 
 - New numerical APIs and kernel paths: use the [determinism skill](../skills/determinism_tests/SKILL.md) to add/run L0 tests.
 - Kernel determinism changes follow the [root rules](../AGENTS.md#kernel-determinism-and-batch-invariance) and the [coverage table](python/determinism_goldens/README.md). Determinism details are in [Determinism and batch invariance](#determinism-and-batch-invariance) below.
@@ -34,6 +34,8 @@ Run from `test/python` so `pytest.ini` and `conftest.py` apply:
 ```bash
 cd test/python
 pytest                       # pytest.ini addopts default to -m L0 (smoke) --tb=short --no-header
+pytest -m "L0 and cpu_only_test"  # CPU runner, no GPU or driver required
+pytest -m "L0 and not cpu_only_test"  # GPU portion of L0
 pytest -m L1                 # levels L0..L4; higher = larger sweeps
 pytest -n 4                  # pytest-xdist; mind marker gpu_exclusive for tests that need the GPU alone
 pytest -m smoke sdpa/frost   # the SMOKE tier: one cell per code path, marked from tiers/smoke_<arch>.txt (tiers/README.md)
@@ -43,7 +45,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 ```
 
 - **Read pytest's own summary line; do not post-process the output.** `... | grep -c "passed"` counts a collection error as a pass, and `cmd | tail` reports tail's exit status.
-- Requirements: `pip install -e .` plus `pytest pytest-xdist looseversion`. `cutedsl/` directories need an SM90/SM100-class GPU; unsupported arch/dtype/backend-version combos must skip, never fail.
+- Requirements: `pip install -e .` plus `pytest pytest-xdist looseversion`. For GPU tests, skip unsupported architecture, dtype or backend combinations.
 - **Levels.** Mark tests `@pytest.mark.L0` ... `L4`. L0 stays fast (default CI smoke); big sweeps go higher. Check for a module-level `pytestmark` before adding per-test markers; duplicating it is noise.
 - **Tiers are lists, not markers in test files.** `conftest.py` marks cells `smoke` / `nightly_only` at collection from the committed node-id lists in `tiers/` (`smoke_<arch>.txt` per compute capability, `nightly_only.txt`). `CUDNN_TEST_TIER_ARCH=cc107` applies another arch's list on any host. Rules for listed cells, the kept twin of every demoted cell, and run lines are in `tiers/README.md`. CI keeps `-m L0`; tiers are opt-in. `test_tiers.py` asserts every listed id still collects and the markers select exactly the listed cells: when you rename or re-parametrize a listed test, edit the list in the same commit.
 - **Keep `sdpa/frost/` paths contiguous on the command line.** `sdpa/frost/conftest.py` sets `CUDNN_FRONTEND_ENABLE_FROST_ENGINES` through an autouse fixture (FROST manifest rows are opt-in). Any top-level path placed between two `sdpa/frost/` paths drops that fixture for everything after it: no FROST row is offered, engine pins fail loudly, and tests that `pytest.skip` on a missing python plan go falsely green. Detector, as its own plugin:
@@ -72,7 +74,8 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 
 - `PYTORCH_CUDA_ALLOC_CONF` is set at the very top, **before any torch import** (torch reads it once at allocator init). Do not move it or import torch in a plugin that loads earlier.
 - `import transformer_engine` (in try/except) happens **before** `import cudnn`; the other order conflicts. Preserve it.
-- `pytest_configure` asserts `torch.cuda.is_available()`; there is no CPU-only mode.
+- Keep CUDA queries and GPU allocations out of module scope in files that contain CPU-only tests.
+- The selectors `cpu_only_test` and `L0 and cpu_only_test` bypass CUDA setup. Directory collection imports only test files that contain `pytest.mark.cpu_only_test`. Other selectors require a GPU.
 - Custom CLI options exist (`--dryrun`, `--repro`, `--seed`, `--perf`, per-op overrides like `--b/--s_q`, `--nsa-*`, `--dsa-*`); check `pytest_addoption` before adding one.
 - **Crash isolation** (`# Crash isolation` block): `pytest_cmdline_main` injects `-n1 --max-worker-restart=100000`, so a segfault, poisoned CUDA context or hang kills one xdist worker, which is replaced. After every test `pytest_runtest_logfinish` probes the context with `torch.cuda.synchronize()`. A per-test `faulthandler.dump_traceback_later(exit=True)` deadline (`CUDNN_TEST_TIMEOUT`, default 1500 s, `0` disables) covers the probe; it is a C watchdog because a hung driver call holds the GIL. Not injected under `-n<N>`, `-s`, `--pdb`, `--collect-only`, or `CUDNN_TEST_NO_ISOLATION=1`; then a dead context stops the run via `pytest.exit`. Killing a worker does not stop a kernel it left running; the next worker can block behind it.
 - **`cudnn_handle` executes on its own `cudaStreamNonBlocking` stream**, which never waits for torch's stream. A warm graph build no longer synchronizes the device, so `graph.execute` right after `torch.randn` can read inputs that are not written yet. Call `torch.cuda.synchronize()` before executing on torch-produced tensors. Detector: enqueue `torch.cuda._sleep(6_000_000_000)` before the input fills; a racing test then reads zero outputs (`test_sdpa_stats_log2.py`).
@@ -130,16 +133,18 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 
 ### General
 
+- **CPU-only Python tests.** Mark every test that runs all its checks without a GPU or CUDA driver with `@pytest.mark.cpu_only_test` in addition to its level marker. Use a class or module marker only if every case qualifies. Run `pytest -m cpu_only_test` on a CPU runner and confirm that the new cases pass without skipping.
+
 - Do not pin PTX, SASS or module hashes or exact mnemonic counts. Assert a kernel-scoped ordering or register-balance property whose violation can cause wrong output or a hang. Detect pins by searching for `md5`, `hashlib` or `sha` near `ptx`, `sass` or `cubin`, and `== <integer>` on mnemonic counts.
 
-- Mark every test that only compiles, disassembles or inspects generated code (PTX, SASS, cubin, registers or instructions) and never launches a kernel with `@pytest.mark.host_only(owner_cc)`. Keep it beside the kernel it tests and select its owner in the shared pytest collection hook so the suite can move to a CPU-only runner through one selector change. Collection rejects compile/disassembly helper use without a launch or an owner marker.
+- Mark every test that only compiles, disassembles or inspects generated code (PTX, SASS, cubin, registers or instructions) and never launches a kernel with `@pytest.mark.host_only(owner_cc)`. Keep this owner marker even when the test also has `@pytest.mark.cpu_only_test`. Collection rejects compile/disassembly helper use without a launch or an owner marker.
 
 - **A regression test must be seen RED.** Restore the old line, confirm the test fails, restore the fix.
 - Gate on capability: skip via `check_support()` failures, `cudnn.backend_version()`, `torch.cuda.get_device_capability()`. Architecture-specific adjustments use device capability, not engine-name suffixes.
 - **Family checks compare a range.** CI `sm120` lanes include GB10 (SM 12.1). In `gemm/frost`, branch on `active_family() == "sm120"` (or `120 <= arch < 130`). Detector: `git grep -nE '_current_arch\(\) *== *12[0-9]' test/python/gemm`. A helper that looks for one engine's plan must catch `cudnnGraphNotSupportedError` from `create_execution_plans` (raised when no engine proposes a plan).
 - When a test uses a local after a guarded import or allocation, raise `pytest.skip.Exception(reason) from None` in the exception handler. Check CodeQL's uninitialized-variable and mixed-returns alerts as well as the workflow.
 - Compare against an independent reference (`*_ref.py` / `*_reference.py`) with dtype-appropriate tolerances.
-- **Scale the tolerance to the tensor:** `TOL * max(|ref|.max(), 1.0)`. GQA dK/dV sum over `h_q/h_kv` heads, so absolute bounds break at larger group sizes.
+- **Scale the tolerance to the tensor:** `TOL * max(|ref|.max(), 1.0)`. GQA dK/dV sum over `h_q/h_kv` heads, so absolute bounds break at larger group sizes. An absolute bound below one unit in the last place of the output dtype at the largest element fails a correctly rounded value on the GPU whose dataset draws it; bound each element by the tolerance or that unit, whichever is larger (`error_beyond_tolerance` in `sdpa/torch/_provider_test_utils.py`).
 - **Build the reference in fp64 when the bound is tighter than ~1e-3.** CI containers run fp32 matmul as TF32 (`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1`). Use `sdpa/fp8_ref.compute_ref(dtype=torch.float64)`; in a hand-rolled reference `.double()` the operands before the matmul.
 - **Check reference GEMM rounding before relaxing a chained-kernel tolerance.** Compare the projection in FP64 before its BF16 cast; the serving pool tests use `acc_dtype=torch.float64` while keeping intermediate casts and tolerances.
 - **Seed before you allocate.** For comparable runs, build inputs once and reuse them. Every randomized SDPA input, including block masks, uses `generator=rng_data_gen` (`test_block_mask_uses_the_per_test_data_generator`). Compare actual masks as well as Q/K/V before blaming an earlier engine for an order-dependent failure.
@@ -151,6 +156,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 - Shape-override tests cover a backend lowering decline as well as a lowered graph. Filter ragged-offset (backend-only) overrides against `_variant_pack_uids()` while requiring every Q/K/V/O, Stats and length operand (`test_thd_cache_shape_grid_tracks_runtime_capacity`).
 - **When you remove a fallback, invert its counter assertion.** E.g. "`calls["bwd"]` increments and `bwd_cpp` does not".
 - **Version-bounded backend workarounds ship with a re-measuring detector.** For a constant such as `sdpa/fwd/backend_guard.py::SQ1_MXFP8_PLANNING_CRASH_FIXED_IN`, `sdpa/graph/test_mhas_v2.py::test_sdpa_mxfp8_cc107_backend_planning_crash_guard_is_current_L0` runs the trigger matrix one interpreter per contract with the guard disabled in the child (crash = child rc 139), plus a control, and fails with the version to record once the backend plans cleanly or crashes again above a recorded version.
+- A guard-disabled detector marks an engine sampled only after a configuration executes. Test a refused prefix followed by an executable configuration of the same engine, and fail rather than silently skip that regression (`test_nonpositive_scale_detector_samples_after_refused_config`). Normal-ranking numerical checks explicitly skip when every offered backend plan refuses.
 - Memo-key regression tests observe the actual lookup and selected plan, not tuple offsets (`test_block_scaled_memo_respects_overlap_margin`).
 - Workspace device checks compare storage with the declared launch device (`core/cutedsl/test_workspace_device.py`).
 - Source-routing regexes must not backtrack exponentially on long multiline non-matches (`gemm/cutedsl/test_sm110_amax_reduction.py::test_direct_redux_scan_handles_multiline_call`).
@@ -165,7 +171,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 
 ### Public API index and bindings
 
-- When adding a public Python export (including an enum member), regenerate `test/python/api_index/api_index.txt` from the built package, inspect the diff, and run the API-index suite with `CUDNN_API_INDEX_PACKAGE_ROOT` set (otherwise the runtime check skips). No GPU needed. The scanner inspects Enum descriptors without evaluating them (`api_index/test_api_index.py`). Signature tests accept `object` and `object | None` for `None` defaults.
+- When adding or removing a function in `cudnn.ops` or one of its families, regenerate `test/python/api_index/api_index.txt` from the built package, inspect the diff, and run the API-index suite with `CUDNN_API_INDEX_PACKAGE_ROOT` set (otherwise the runtime check skips). No GPU needed. The index holds only those functions; classes, constants and other packages are not indexed. Signature tests accept `object` and `object | None` for `None` defaults.
 - When changing direct CPython C API calls, build with `CUDNN_FRONTEND_PYTHON_STABLE_ABI=ON` and import the abi3 module (`PyFloat_AS_DOUBLE` is unavailable under `Py_LIMITED_API`; use `PyFloat_AsDouble`). To qualify a build flag, inspect compiler definitions; `CUDNN_FRONTEND_SKIP_JSON_LIB=ON` in a CMake cache alone proves nothing.
 - For DLPack dtype regressions, assert the descriptor dtype right after `tensor_like`, and exercise the raw C++ binding separately from the wrapper (`core/graph/test_raw_tensor_like_dtype.py`).
 - When patching a newly allocated pybind tuple, move its unique ownership; an extra owning cast makes `PyTuple_SetItem` reject it.
@@ -174,7 +180,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 
 - **Large-grid regressions budget verification tensors too.** Compare every element in bounded chunks; keep boundary shapes. Qualify under a per-process allocator cap that makes the old test fail, then under the CI worker count; a four-worker run on a larger GPU does not establish the CI budget. Reduce only contraction width when launch geometry is independent of it; keep true large-index detectors at their address spans (`test_sdpa_bwd_dot_grid_determinism.py`, the delta suite).
 - **Bound dense references independently of kernel memory.** Compute heads separately (mapping query head to KV head), keep workload/masks/precision/tolerances, validate against the dense oracle on small MHA/GQA/MQA (`test_sdpa_fwd_split_kv_sm120.py`). Recurrent FP64 references: chunk heads, compare chunked gradients to the whole-head reference on small ragged/empty cases. A reference OOM after kernel comparisons passed is not a kernel allocation failure; say so in triage.
-- Large physical-stride tests: catch `torch.OutOfMemoryError` only around the large storage allocation and skip; never around launch or assertions. Mark tests that need idle GPUs `gpu_exclusive`. On POSIX, the pytest protocol lock excludes other tests in the same run through setup, call, teardown and CUDA cleanup; torchrun ranks remain concurrent on their assigned GPUs. Detector: `test_gpu_exclusive_protocol_blocks_conflicts_and_releases`.
+- Large physical-stride tests: catch `torch.OutOfMemoryError` only around the large storage allocation and skip; never around launch or assertions. Mark tests that need idle GPUs `gpu_exclusive`. On POSIX, the pytest protocol lock excludes other tests in the same run through setup, call, teardown and CUDA cleanup; torchrun ranks remain concurrent on their assigned GPUs. Detector: `test_gpu_exclusive_protocol_blocks_conflicts_and_releases`. A test that touches no device but its own (`cuda:0` of its worker) takes `gpu_exclusive(own_device=True)`: it excludes every test that can see that device and every plain `gpu_exclusive` test, and runs beside tests of its kind on other GPUs. Detector: `test_gpu_exclusive_own_device_protocol_leaves_the_other_devices_free`.
 - Before releasing Torch's cache, synchronize every device with reserved memory (`test_empty_cache_waits_for_other_devices_default_stream`).
 - An asynchronous CUDA failure in an SDPA reference is not proof of a kernel defect: reproduce the reference alone with its batch sizes, strides and per-GPU process count. On SM107, varied-shape FP32 strided-batched cuBLAS can fail or hang; the shared reference uses ordinary GEMMs per broadcast batch (`sdpa/graph/test_mhas_v2.py::test_sdpa_reference_matmul`).
 
@@ -199,6 +205,7 @@ A two-launch equality check is not a race test. For a kernel that hands a shared
 
 ### Poisoning, numerics and quantization
 
+- For seeded KDA projection cancellation, exercise the direct summary kernel and verify that an early BF16 cast loses the analytic correction. A piece chain can preserve the correction when it applies the seed after computing the local H/M summary (see `test_kda_frost_fp32_residual.py`).
 - **Poison caller workspace, including physical padding**: fill with both zero and `0xff`, poison outputs, compare eager and captured results (`test_delta_workspace_padding_does_not_feed_dkdv`). Keep the original cold initialization when adding warm/replay controls (`TestSM120EmptyQueryCompatibility`).
 - **Poison unused attention storage** with NaN, infinities and large finite values; require unchanged valid gradients and zero unused gradients in eager and replay. Check `+inf` sinks against a finite dominant-sink control.
 - Sink logits at both infinities with live Q and zero KV iterations: disabled sink gives O=0/LSE=-inf, dominating +inf sink gives O=0/LSE=+inf (`test_native_thd_paged_sink_endpoints`). A strided graph sink descriptor with a flat carrier passes the declared head pitch to the native THD host; validate sink presence/dtype/device/span before length writes (`test_native_thd_paged_sink_rebind_replay`).
@@ -227,9 +234,20 @@ torch 2.14 changed `clamp`'s backward exactly on the limit. State the kernel's c
 
 ### Sanitizer diagnostic controls
 
+For SM100-family H96/H128 sparse prefill, run the D512 and D576 cases of `test_DSA_sparse_attention_forward_executes_all_frozen_instances` under Racecheck. Run `test_DSA_sparse_attention_forward_head128_long_prefix` under Memcheck to catch scalar accesses beyond head 95 that the TMA bounds cannot mask. Check that both CTAs complete pipeline initialization before TMEM allocation if the allocator warp reports a barrier hazard.
+
+For SM100/SM103 D576 backward, run `test_DSA_sparse_attention_backward_sm100_h96_native_boundaries` with `-m "L0 or L1"` under Racecheck. Include the unsplit case to cover index slot reuse during KV loads as well as the split path's prefetch reads.
+
 Keep `--dump-kernel-launches` out of the pass/fail sanitizer run: some builds count dump records in `ERROR SUMMARY`. Verify with a valid-memory control and a known-bad canary. Run racecheck for scratch reuse (sparse metadata, cross-warp reductions, paged rings, V-scale tails).
 
 A read past a caller tensor's end usually lands in a neighbouring allocation and faults only intermittently under CI's memory churn. For a regression test that faults on every run without the sanitizer, place the operand with `frost_test_utils.tensor_ending_at_unmapped_page` (`test_dense_tail_tile_reads_stats_in_bounds`). Run the sanitizer with `--report-api-errors no`, or cuda-python's `cuGetProcAddress` probes use up `--print-limit` before the kernel errors print.
+
+For SM100 two-CTA D576 backward, run
+`test_DSA_sparse_attention_backward_sm100_h96_native_boundaries` under
+Synccheck for both sentinel padding and explicit lengths. A split dedicated
+to dQ can release the P/dS stage before its producer commits. A split
+can also advance a dQ- or dKV-only barrier with no waiter. Numerical
+checks can pass in both cases.
 
 ## Determinism and batch invariance
 
@@ -237,7 +255,8 @@ A read past a caller tensor's end usually lands in a neighbouring allocation and
 - Name parameter IDs with direction, dtype and shape; report collected cases separately from replay executions. Cover tile/routing boundaries, grouped-head reductions, duplicate sequences, changed neighbors and isolated upstream-gradient sources.
 - Backward batch checks slice fixed upstream gradients with the inputs; never a batch-mean loss. Validate with all gradients.
 - GDP expands K/V/beta by `num_householder`; Q/G stay on the token axis. QSA packing shifts token and block metadata and keeps each sequence's selection mask.
-- DSA: shift valid Top-K indices by the KV offset, keep invalid ones invalid; use unique active indices except in cases pinned to an SM100/SM103 conflict-rank dKV layout (assert that layout). dKV is not batch invariant once a batch spans several waves: compare forward, dQ and generic dSink and name the gap. H128 D576 has no public forward kernel; feed reference forward results. Isolate the target's upstream gradient for the shared sink gradient; check signed infinity sentinels before byte comparison.
+- DSA: shift valid Top-K indices by the KV offset, keep invalid ones invalid; use unique active indices except in cases pinned to an SM100/SM103 conflict-rank dKV layout (assert that layout). dKV is not batch invariant once a batch spans several waves: compare forward, dQ and generic dSink and name the gap. On SM90, compare dSink at a fixed query offset because moving the target changes its reduction lanes (`TestSM90FP32DKV.test_replay_and_packing`). Feed the public forward outputs to H128 D576 backward (detector: `test_DSA_determinism.py -k h128-d576`). Isolate the target's upstream gradient for the shared sink gradient; check signed infinity sentinels before byte comparison.
+- To check a change in SM90 dKV reduction order, give each query a separate copy of KV and shift its valid indices. Hold the forward outputs fixed. Compare the per-query FP32 contributions bitwise, then regroup them by plane and check each schedule against its own output. See [the records comparison](python/determinism_goldens/README.md#sm90-fp32-dkv-after-the-global-rank-change).
 - DSA indexer backward: restore mutated score buffers, keep `loss_coeff / query_count` and `grad_loss` fixed, compare all three gradients and scores, test BF16/FP32 dK separately, remap Top-K IDs and keep negative padding. Cover large TopK with more than twice as many query rows as producer planes; poison workspace/outputs; use `assert_bitwise_runs` (`test_DSA_indexer_backward_deterministic_topk2048_boundary`, L1).
 - Split batch-invariance fixtures reserve total-Q capacity for inserted/duplicated sequences and keep `max_total_seq_len_q`; head-major Stats controls need storage for `H * head_stride`.
 - API-by-dtype/GPU support goes in [the status page](../docs/operations/determinism.md); counts, commands, runtimes and diagnostics go in [the test report](python/determinism_goldens/README.md).
@@ -289,6 +308,7 @@ A read past a caller tensor's end usually lands in a neighbouring allocation and
 - When retiring a fake-tensor builder, move negative guards to `cute.runtime.make_fake_tensor` / `make_fake_compact_tensor`; patching a deleted helper with `raising=False` proves nothing.
 - After a kernel consolidation, trace each public wrapper to the kernel it compiles and run regressions through the public wrapper.
 - Keep earlier PTX probe arguments live when parameter positions matter. Measure launch counts with a launch-counter test.
+- Exercise caller-provided contiguous outputs with a zero stride on a singleton axis both before and after compiling with a regular output. A warm cache can hide CuTe stride-order failures (`test_DSA_sparse_attention_forward_singleton_output`).
 - Unchanged device-function ASTs do not imply unchanged code; a unit-stride fast path also exercises nonunit strides (`test_d256_paged_host_rebinds_table_column_stride`).
 - Compiled DSL call arity excludes `cutlass.Constexpr` parameters and the stream keyword (`test_every_combine_call_site_matches_the_compiled_arity`).
 - A standalone FROST adapter compiles at plan time: every driver calls `compile()` before `execute()`. Detector: an `.execute(` without a preceding `.compile(` in the same driver (`sdpa/frost/test_sdpa_fwd_sparse_sm107.py`, `sdpa/frost/sparse_item_sequences.py`).
@@ -301,6 +321,7 @@ A read past a caller tensor's end usually lands in a neighbouring allocation and
 - Wide strides stay Int64 through every host and setup argument, including page tables, `lse_ext`, SF strides (16-byte units) and ragged divisors. Exercise physical strides above `2**32` with two live sequences and a narrower stride whose product overflows, with wrapped addresses poisoned inside allocated guard storage. Detectors: `test_graph_decode_prepared_keeps_int64_page_table_batch_stride`, `test_thd_output_row_stride_above_int32_reaches_device_descriptors`, `test_mhas_v2.py::test_sdpa_thd_output_stride_int64`, `test_sdpa_prepared_stats_int64.py`, `test_mxfp8_v_scale_plane_stride_multiplies_in_int64`, `test_prepared_mxfp8_sf_head_stride_above_int32_units` (L1), `test_sf_repack_steps_past_int32_with_allocated_guards`, `test_quantized_gate_batch_stride_above_int32`, `test_sdpa_native_ragged_decode_binding.py`, `sdpa/torch/test_varlen_metadata.py`, `test_sdpa_sm80_packed_init.py`, `test_sdpa_sm80_packed_metadata.py`. Cover every served arch/flavor.
 - Compile-time stride fakes for Int64 slots use Int64 values; a plain Python `0` can infer Int32. A singleton axis with a stride above `2**31` catches narrowing at binding time without a large allocation.
 - Default-provider passes alone cannot qualify an advertised native path; pin the native route.
+- For a flattened CuTe tensor, test the extent and the address arithmetic separately. Give a wide axis a `cute.sym_int64()` extent and widen the row before multiplying by its width. A live row just past 2^32 elements makes a truncated store land inside the allocation. See `test_DSA_sparse_attention_backward_sm90_direct_fp32_dkv_wide_row`.
 - A CuTeDSL `cutlass.Array` scalar index is a flat element offset; form non-contiguous offsets in Int64. Use full multidimensional indexing for wide-stride global stores.
 - Multistage descriptors check the end of the highest addressed stage against the address window (`TestNativeD576Half.test_admission`).
 - When fixing grid bounds, audit auxiliary launches too.

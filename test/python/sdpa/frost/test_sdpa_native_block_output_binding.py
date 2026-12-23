@@ -41,6 +41,7 @@ def _execute(s, facts, roles, workspace=0x50000000, stream=17):
     return s.native.execute(prep._native_pack_from_facts(facts, roles), tuple(range(len(roles))), stream, workspace=workspace)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("block,mx,has_scale", _CASES)
 @pytest.mark.parametrize("d", [128, 192])
@@ -58,6 +59,7 @@ def test_block_output_native_actual_host_frame(block, mx, has_scale, d):
         assert frames.pop() == expected
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("block", [16, 32])
 def test_block_output_sm120_host_frame(block):
@@ -68,6 +70,7 @@ def test_block_output_sm120_host_frame(block):
     assert frames.pop() == expected
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("mx", [False, True])
 @pytest.mark.parametrize(
@@ -102,6 +105,7 @@ def test_block_output_bad_current_sf_rejected_before_writes(mx, kind, monkeypatc
     assert frames == writes == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("mx", [False, True])
 @pytest.mark.parametrize("span", [3072, -1])
@@ -122,6 +126,7 @@ def test_block_output_native_token_major_padding_and_alias(mx, span):
     assert len(frames) == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("has_scale", [False, True])
 def test_block_output_native_mx_scale_presence(has_scale):

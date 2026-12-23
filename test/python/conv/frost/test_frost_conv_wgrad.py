@@ -215,6 +215,7 @@ def test_frost_wgrad_rejections(monkeypatch, change, match):
             engine.FrostConvWgradEngine().build_plan(short_reduction, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2}))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("axis", range(3), ids=("D", "H", "W"))
 @pytest.mark.parametrize("filter_extent,value", ((1, 64), (2, 31), (2, 32), (3, 15), (3, 16), (4, 11)))
 def test_frost_wgrad_filter_offset_limit(monkeypatch, axis, filter_extent, value):
@@ -327,6 +328,7 @@ def test_frost_wgrad_warm_refill(monkeypatch, dtype, group, split_k):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation,match",
     [
@@ -364,6 +366,7 @@ def test_frost_wgrad_graph_rejections(monkeypatch, mutation, match):
         engine.FrostConvWgradEngine().check_support(graph)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("version", ["4.8.0", "4.8.2"])
 def test_frost_wgrad_dependency_gate(monkeypatch, version):
     graph, _ = declaration((1, 128, 1, 8, 8), (128, 128, 1, 1, 1))
@@ -372,6 +375,7 @@ def test_frost_wgrad_dependency_gate(monkeypatch, version):
         engine.FrostConvWgradEngine().check_support(graph)
 
 
+@pytest.mark.cpu_only_test
 def test_frost_wgrad_knob_rejection():
     engine = FrostConvWgradEngine()
     assert engine.knobs_to_public(engine.knobs_from_public(fixed_knobs())) == fixed_knobs()
@@ -455,10 +459,10 @@ def test_frost_wgrad_binding_rejection(monkeypatch, role, field):
 @pytest.mark.host_only(100)
 def test_frost_wgrad_release_rendering(tmp_path):
     ptx = dump_compiled_ptx(tmp_path, "cudnn.conv.frost.templates.sm100_conv_wgrad")
-    assert_release_dependence(ptx, sites=1, words=64)
+    assert_release_dependence(ptx, sites=1, words=32)
     assert "setmaxnreg.dec.sync.aligned.u32" in ptx
     assert "setmaxnreg.inc.sync.aligned.u32" in ptx
-    assert "tcgen05.ld.sync.aligned.32x32b.x64.b32" in ptx
+    assert "tcgen05.ld.sync.aligned.32x32b.x32.b32" in ptx
     # Epilogue barrier 2 is used only once (at kernel exit before TMEM dealloc), never inside the subtile loop.
     assert ptx.count("barrier.sync \t2, 128;") == 1
 
@@ -471,6 +475,7 @@ def test_frost_wgrad_release_rendering(tmp_path):
     assert "griddepcontrol.wait;" in split_ptx
 
 
+@pytest.mark.cpu_only_test
 def test_frost_wgrad_slot_and_ranking(monkeypatch):
     graph, _ = declaration((1, 128, 1, 8, 8), (128, 128, 1, 1, 1))
     family = family_for(graph)
@@ -543,7 +548,7 @@ def test_frost_wgrad_all_dtypes(monkeypatch, dtype, output_dtype, minimal):
     torch.testing.assert_close(dw.float(), reference(x, dy, dw.shape, output_dtype=output_dtype).float(), atol=0, rtol=0)
 
 
-# All geometric knob combinations, including dtype-dependent epilogue refusals.
+# All geometric knob combinations, including epilogue band-width refusals.
 CONFIGS = [(m, n, red, group) for m in (64, 128) for n in range(32, 257, 32) for red in (64, 128, 256) for group in (1, 2)]
 
 
@@ -557,7 +562,7 @@ def test_frost_wgrad_configuration_sweep(monkeypatch, config, dtype, output_dtyp
     k = cudnn.knob_type
     knobs = {k.TILE_M: m, k.TILE_N: n, k.TILEK: red, k.CTA_GROUP: group}
     # Explicit independent legality oracle for the implemented TMEM/store paths.
-    legal = not (m == 64 and ((group == 2 and n % 64) or (group == 1 and output_dtype in DTYPES[3:] and n % 64)))
+    legal = not (m == 64 and group == 2 and n % 64)
     if not legal:
         with pytest.raises(ValueError, match="epilogue datapath"):
             prepare(monkeypatch, (1, 80, 1, 3, 37), (144, 80, 1, 1, 1), dtype=dtype, output_dtype=output_dtype, knobs=knobs)
@@ -656,6 +661,7 @@ def test_frost_wgrad_rounding(monkeypatch, dtype):
     torch.testing.assert_close(dw, want, atol=0.002 if dtype == torch.float32 else 2e-6, rtol=0.002 if dtype == torch.float32 else 2e-5)
 
 
+@pytest.mark.cpu_only_test
 @requires_dense_cutedsl
 def test_frost_wgrad_operand_descriptor_swizzles():
     from cudnn.conv.frost.templates.sm100_common import MNMajorOperandLayout
@@ -677,22 +683,29 @@ def test_frost_wgrad_operand_descriptor_swizzles():
             assert layout.stage_bytes >= channels * 128
             assert layout.stride_bytes == (512 if bits == 32 else 8 * layout.tma_box_bytes)
 
-    from cudnn.conv.frost.templates.sm100_conv_wgrad import _WgradKernel, _select_wgrad_epi_datapath
+    from cudnn.conv.frost.templates.sm100_common import _select_epi_datapath
+    from cudnn.conv.frost.templates.sm100_conv_wgrad import _select_wgrad_stages
     from cudnn.conv.frost.tile_config import ConvTileConfig
     import cutlass
 
-    assert _select_wgrad_epi_datapath(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16).subtile_n == 64
-    assert _select_wgrad_epi_datapath(ConvTileConfig(128, 256, 128, 2), cutlass.Float32).subtile_n == 32
-    assert _select_wgrad_epi_datapath(ConvTileConfig(128, 96, 128, 1), cutlass.BFloat16).subtile_n == 32
+    cfga = _select_epi_datapath(128, True)
+    assert (cfga.subtile_n, cfga.ldtm_shape, cfga.ldtm_repx, cfga.ldtm_offset, cfga.warp_m_count, cfga.warp_n_count) == (32, "32x32b", 32, None, 4, 1)
+    cfgc = _select_epi_datapath(64, True)
+    assert (cfgc.subtile_n, cfgc.ldtm_shape, cfgc.ldtm_repx, cfgc.ldtm_offset, cfgc.warp_m_count, cfgc.warp_n_count) == (32, "32x32b", 32, None, 2, 2)
+    cfgb = _select_epi_datapath(64, False)
+    assert (cfgb.subtile_n, cfgb.ldtm_shape, cfgb.ldtm_repx, cfgb.ldtm_offset, cfgb.warp_m_count, cfgb.warp_n_count) == (32, "16x32bx2", 16, 16, 4, 1)
     smem_cap = 227 * 1024
-    assert _WgradKernel(ConvTileConfig(128, 128, 128, 1), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 6
-    assert _WgradKernel(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 6
-    assert _WgradKernel(ConvTileConfig(128, 256, 128, 1), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 4
-    assert _WgradKernel(ConvTileConfig(128, 256, 256, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 3
-    assert _WgradKernel(ConvTileConfig(128, 256, 256, 1), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 2
-    assert _WgradKernel(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap, stages=3).ab_stages == 3
+    assert _select_wgrad_stages(ConvTileConfig(128, 128, 128, 1), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (6, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (6, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 128, 1), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (4, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 256, 2), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (3, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 256, 1), cutlass.BFloat16, cutlass.BFloat16, smem_cap) == (2, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, smem_cap, stages=3) == (3, 4)
+    assert _select_wgrad_stages(ConvTileConfig(128, 256, 256, 2), cutlass.BFloat16, cutlass.Float32, smem_cap) == (3, 2)
+    assert _select_wgrad_stages(ConvTileConfig(128, 128, 128, 2), cutlass.BFloat16, cutlass.Float32, smem_cap) == (6, 4)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation,match",
     [

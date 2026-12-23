@@ -555,9 +555,10 @@ class FrostConvFpropEngine(BaseEngine):
 def FrostConvFpropEngines(ids: dict[str, int]) -> list[BaseEngine]:
     """The forward-convolution engines the manifest asked for, with assigned ids."""
     from .depthwise_engine import ConvDepthwiseEngine
+    from .small_dense_engine import ConvSmallDenseEngine
 
     out = []
-    for cls in (FrostConvFpropEngine, ConvDepthwiseEngine):
+    for cls in (FrostConvFpropEngine, ConvDepthwiseEngine, ConvSmallDenseEngine):
         if cls.name in ids:
             engine = cls()
             engine.engine_id = ids[cls.name]

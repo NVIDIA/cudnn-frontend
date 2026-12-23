@@ -33,6 +33,7 @@ LAKE = shutil.which("lake") or os.path.expanduser("~/.elan/bin/lake")
 needs_lake = pytest.mark.skipif(not os.path.exists(LAKE), reason="Lean toolchain (elan / lake) not installed")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_generated_cases_are_current():
     with open(gdn_lean_cases.CASES_PATH, encoding="utf-8") as f:
@@ -42,6 +43,7 @@ def test_generated_cases_are_current():
     assert gdn_lean_cases.conformance_lines()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_spec_arithmetic_and_fingerprint():
     for p in range(0, 5000):

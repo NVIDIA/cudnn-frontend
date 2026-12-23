@@ -195,7 +195,8 @@ class Weights:
     """The weights of one load.  ``stored`` and ``uncopied`` say what that load kept of the multiplied weights, by block
     (``STORED_WEIGHTS``): the blocks whose weights it holds on their stored format, and those of them it holds on that
     format alone, without a bf16 copy; ``laid_out`` those of ``stored`` it holds in the layout a provider multiplies on
-    (``load(layouts=)``) in place of the checkpoint's row order.  A session reads them before its first step: a block
+    (``load(layouts=)``, under the names the layouts came with: a block, or ``<block> at <call site>``) in place of the
+    checkpoint's row order.  A session reads them before its first step: a block
     must find the form it reads.  ``alone`` lists the weights of the blocks ``uncopied`` one by one -- ``(block, layer, weight)``, the layer ``None``
     for the output head -- each with the checksum of its stored bytes at this load (``weights.Dequantized.checksum``):
     the checks of a run hold these bytes to it, because their reference of such a weight is made from them."""
@@ -253,6 +254,10 @@ class PromptPass:
     table_source = "model_samples/qwen_dense/configs.py"
     max_rows = configs.PASS_ROWS  # of a pass, sequences x tokens per sequence: the family's, or the smaller number a view was made with
     page = configs.ATTENTION_PAGE  # the positions a chunk border is a multiple of
+    #: the blocks whose bf16 copies a chain of ANOTHER block of a pass multiplies on: the chain of an attention layer
+    #: (``attention.prompt``) holds both of its projections.  The load of a run with a pass keeps these copies whatever
+    #: serves the projections' own calls (``Session.uncopied_weights``)
+    chain_copies = ("projection.fp8.in", "projection.fp8.out")
 
     def __init__(self, model: "QwenDense", pass_rows: Optional[int] = None):
         """``pass_rows``: the rows of a pass at most for the session this view is made for -- a whole number from one page
@@ -294,6 +299,17 @@ class PromptPass:
             "token_choice": (1,),
         }
 
+    def layer_weights(self, block: str) -> Dict[str, str]:
+        """The multiplied weights a block of a whole layer is handed with its call, as a load names them (``<block> at <call
+        site>``): for the block of an attention layer, the layer's two projections.  Empty for every other block: a
+        row-wise block multiplies the weight of its own name."""
+        if block != "attention.prompt":
+            return {}
+        return {
+            "in_proj": scoped("projection.fp8.in", IN_PROJECTION_SITES["full_attention"]),
+            "out_proj": scoped("projection.fp8.out", OUT_PROJECTION_SITES["full_attention"]),
+        }
+
     def calls_per_pass(self) -> int:
         return sum(sum(c) for c in self.calls().values())
 
@@ -308,10 +324,17 @@ class PromptPass:
         """The call site of every call of ``wiring()``, by the names a step's calls have (``QwenDense.sites``)."""
         return _call_sites(self.geometry.layer_kinds, self.wiring())
 
+    def tokens_of(self, block: str, tokens: int) -> int:
+        """The tokens per sequence ``block`` is called with in a pass of ``tokens`` tokens per sequence: ``tokens``, and one
+        for the blocks of the head, which run on the last row of every sequence alone.  A plan of a pass selects the row
+        of a block, asks its entry whether it serves, makes its first use and compiles it at that count
+        (``blocks.plan``): the head of a pass of 8,192 rows is one row per sequence, never 8,192."""
+        return 1 if block in PASS_HEAD else tokens
+
     def rows(self, sequences: int, tokens: int) -> Tuple[int, ...]:
         """The rows of every call of ``wiring()`` in a pass of ``tokens`` tokens per sequence: ``sequences x tokens``, and
         ``sequences`` for the calls of the head."""
-        return tuple(sequences if block in PASS_HEAD else sequences * tokens for block, _ in self.wiring())
+        return tuple(sequences * self.tokens_of(block, tokens) for block, _ in self.wiring())
 
 
 @dataclass
@@ -325,6 +348,7 @@ class QwenDense:
     regimes = configs.REGIMES
     first_launch_reserve = configs.FIRST_LAUNCH_RESERVE
     logits_band_units = configs.LOGITS_BAND_UNITS
+    logits_band_layers = configs.LOGITS_BAND_VALIDATED_LAYERS  # the deepest model that band is a gate for (``tie_out.logits_band``)
     table_source = "model_samples/qwen_dense/configs.py"
     checked_stacks = configs.CHECKED_STACKS  # the stacks a run of which always checks its kernels
     attention_page = configs.ATTENTION_PAGE  # positions per page of the paged attention cache: where a timed run is judged
@@ -487,6 +511,13 @@ class QwenDense:
         logits behind the part's last token (bf16) and the id fed there and the id chosen (int32 each)."""
         return rows * sequences * (2 * self.geometry.vocab + 8)
 
+    def pass_rows_bytes(self, sequences: int, tokens: int) -> int:
+        """What a prompt pass of ``sequences x tokens`` rows hands back where it hands back every row
+        (``prompt_pass(every_row=True)``), in bytes: its final-norm rows, bf16 -- the pass's own tensor, which its
+        caller holds behind the pass while a drafter writes its cache of the part from them.  Arithmetic on the one
+        tensor, with no headroom: 83,886,080 bytes (80 MiB) for a pass of 8,192 rows at the published width."""
+        return 2 * sequences * tokens * self.geometry.hidden
+
     def pass_bytes(self, sequences: int, tokens: int) -> int:
         """What a prompt pass of ``sequences x tokens`` rows on reference chains needs on the device beyond what is held, in
         bytes: an allowance, with a tenth of headroom, held against a measured pass (the GPU test of a prompt pass).
@@ -589,6 +620,36 @@ class QwenDense:
         ``"own_scale"``).  The out-projection's weight is one stored tensor: one scale under every rule.  A site this
         family does not know is answered as a merged weight."""
         return merge_rule != "largest_scale" and site not in OUT_PROJECTION_SITES.values()
+
+    def static_scales(self, weights: "Weights", block: str, site: str = "") -> Tuple[tuple, ...]:
+        """The static scales of every call of ``block`` at the call site ``site`` -- without one: at every call site of
+        the block -- on the weights of a load, a tuple per call: ``(the scale of the 8-bit operand, the scale of the
+        weight it multiplies)``, as the Python numbers the load fixed -- what a block whose entry binds a scale as an
+        element on the device is handed before its first call (``blocks.Plan.make_scale_elements``).  A step and a
+        pass call a block at one site with the same scales: the operand's is the static scale its producer quantises
+        at, whichever block produces it, and the weight's is the one of the stored tensor.  ``None`` in place of a
+        weight's scale where the weight has one per row; nothing for a site the layers of these weights have no call
+        at.  The gate / up block of the MLP, one call a layer at no call site of its own, reads a 4-bit operand and
+        writes quantised codes: its tuple has a third number, the static scale of the codes it writes.
+        ``ValueError`` for a block this family states no scales of."""
+        if block == "projection.fp8.in":
+            kinds = {name: kind for kind, name in IN_PROJECTION_SITES.items()}
+            calls = [(w.in_quant.scale, w.in_proj) for w in weights.layers if not site or w.kind == kinds.get(site)]
+        elif block == "projection.fp8.out":
+            kinds = {name: kind for kind, name in OUT_PROJECTION_SITES.items()}
+            of_kind = [w for w in weights.layers if not site or w.kind == kinds.get(site)]
+            calls = [(w.gdn.out_scale_value if w.kind == "linear_attention" else w.out_quant.scale, w.out_proj) for w in of_kind]
+        elif block == "mlp.gate_up":
+            calls = [(w.mlp_quant.scale, w.gate_up, w.down_quant.scale) for w in weights.layers if not site]
+        else:
+            named = ", ".join((*WEIGHT_SITES, "mlp.gate_up"))
+            raise ValueError(f"{self.name}: no static scales are stated for the calls of {scoped(block, site)}; they are for {named}")
+        stated = []
+        for operand, weight, *written in calls:
+            scale = weight.scale if getattr(weight, "stored", None) is None else weight.stored.scale
+            scale = float(scale) if isinstance(scale, (int, float)) else None  # a scale per row is a tensor
+            stated.append((float(operand), scale, *(float(each) for each in written)))
+        return tuple(stated)
 
     def _elements(self, blocks: Sequence[str]) -> int:
         """The weight elements the blocks ``blocks`` multiply in a step."""
@@ -734,7 +795,9 @@ class QwenDense:
         A session with a drafter records two steps and counts each by this arithmetic: its verify step at the rows of
         that step, ``sequences`` x tokens, and its prompt's decode step at its sequences.  At one sequence and six
         tokens that is 22 MiB + 2 MiB for the published model and 2 MiB + 2 MiB for the two-layer model, and what the
-        two recordings of such a run took on compute capability 10.0; a run prints what each took beside the count."""
+        two recordings of such a run took on compute capability 10.0; a run prints what each took beside the count.
+        Where it records its drafter's passes too, their two sequences are counted by the drafter's arithmetic
+        (``QwenDenseDrafter.recorded_passes_bytes``)."""
         mib = 1 << 20
         logits = 2 * self.geometry.vocab * sequences
         large = 0 if logits < mib else max(20 * mib, -(-logits // (2 * mib)) * 2 * mib)
@@ -857,8 +920,10 @@ class QwenDense:
         from these bytes, so the checks hold them to what they are now.  Every other multiplied weight is dequantised to
         its bf16 copy, as every stack of this family did.  The returned weights say what was kept.
 
-        ``layouts`` maps a block of ``stored`` to the layout its provider multiplies on: a function of the merged stored
-        tensor that returns it in that layout (``Block.stored_layout``; stage ``lay out``).  The weight is then kept in
+        ``layouts`` maps a block of ``stored`` -- or ``<block> at <call site>``, for the weights of its calls at one site
+        alone, which ``stored`` names by the block or by that site -- to the layout its provider multiplies on: a function
+        of the merged stored tensor that returns it in that layout (``Block.stored_layout``, or ``Block.stored_operands``
+        for a block of a whole layer; stage ``lay out``).  The weight is then kept in
         that layout and in no other stored form -- the same bytes in the kernel's order -- its checksum is taken of
         what the block multiplies on, and a bf16 copy of it, kept or made later, is in the checkpoint's row order
         either way (``weights.dequantize``)."""
@@ -877,9 +942,23 @@ class QwenDense:
         if bare:
             raise ValueError(f"a load that keeps no bf16 copy of the weights of {', '.join(bare)} must keep their stored format, and was not asked to")
         kept, copyless, layouts = tuple(stored), tuple(uncopied), dict(layouts or {})
-        unasked = sorted(set(layouts) - set(kept))
-        if unasked:  # a layout is a form of a stored weight: without the stored weight there is nothing to lay out
+        # a layout is a form of a stored weight: without the stored weight -- of every layer kind the name stands for -- there
+        # is nothing to lay out
+        unasked = sorted(name for name in layouts if not (found := self._kept_by_name(name)) or not all(_names(kept, block, kind) for block, kind in found))
+        if unasked:
             raise ValueError(f"a load was handed a layout of the stored weights of {', '.join(unasked)}, and was not asked to keep them")
+        twice = sorted(name for name in layouts if weights_of(name)[1] is not None and weights_of(name)[0] in layouts)
+        if twice:  # one stored form per weight: a layout of a block's every call and another of its calls at one site are two
+            raise ValueError(
+                f"a load was handed two layouts of the stored weights of {', '.join(twice)}: one of the block's every call, one of this call site's"
+            )
+
+        def layout_of(block, kind):
+            """The layout the weight of ``block`` in a layer of ``kind`` is kept in: the block's, or the one of its call site
+            in such a layer; ``None``: the checkpoint's row order."""
+            site = WEIGHT_SITES.get(block, {}).get(kind)
+            return layouts.get(block) or (layouts.get(scoped(block, site)) if site is not None else None)
+
         alone = []  # (block, layer, weight) of every weight kept on its stored format alone
         g = self.geometry
         read = "draw" if getattr(checkpoint, "synthetic_weights", False) else "read"
@@ -900,9 +979,10 @@ class QwenDense:
             if not _names(copyless, block, kind):  # a block of the plans reads the copy: made from the merged tensor, as every stack made it
                 with stages.stage("dequantise"):
                     copied = dequantize(whole)
-            if block in layouts:  # the provider multiplies on a layout of its own: the one stored form this load keeps
+            layout = layout_of(block, kind)
+            if layout is not None:  # the provider multiplies on a layout of its own: the one stored form this load keeps
                 with stages.stage("lay out"):
-                    merged, whole = whole, layouts[block](whole)
+                    merged, whole = whole, layout(whole)
                     # a layout that states its way back to the checkpoint's order (``row_major``) is held to the bytes it was
                     # made from, here: the reference's copy of such a weight is made through that way back, so no later
                     # check of the run could tell a wrong layout from a right one
@@ -986,7 +1066,7 @@ class QwenDense:
             stored=kept,
             uncopied=copyless,
             alone=tuple(alone),  # read after the head's weight was made, two lines up
-            laid_out=tuple(name for name in kept if name in layouts),
+            laid_out=tuple(layouts),
         )
 
     # ------------------------------------------------------------------ one decode step
@@ -1030,11 +1110,13 @@ class QwenDense:
         return next_ids, logits
 
     # ------------------------------------------------------------------ one prompt pass
-    def prompt_pass(self, call, weights: Weights, state, ids, tokens: int):
+    def prompt_pass(self, call, weights: Weights, state, ids, tokens: int, every_row: bool = False):
         """One prompt pass: a chunk of ``tokens`` tokens of every sequence at once.  ``ids`` ``[sequences x tokens]`` int32 on
         the device, sequence by sequence -> ``(next ids [sequences] int32, logits [sequences, vocabulary])`` behind the
         last token of every sequence.  ``call(block, layer, *operands)`` runs one block of the pass's plan
-        (``prompt()``).
+        (``prompt()``).  With ``every_row`` the final-norm rows of every row of the pass are handed back as a third
+        result, ``[sequences x tokens, hidden]`` bf16, sequence by sequence: what a drafter writes its cache of the
+        part from.  They are the pass's own tensor and no buffer of the state: the next pass does not write them.
 
         The chunk stands at the state's position, and the pass leaves the state where ``tokens`` decode steps over the
         same ids leave it: every linear-attention layer's recurrent state and history in the slot of its sequence, the
@@ -1076,4 +1158,4 @@ class QwenDense:
         state.pass_hidden.copy_(normed.unflatten(0, (state.sequences, tokens))[:, -1])
         state.hidden, state.greedy = state.pass_hidden, next_ids
         state.position = position + tokens
-        return next_ids, logits
+        return (next_ids, logits, normed) if every_row else (next_ids, logits)

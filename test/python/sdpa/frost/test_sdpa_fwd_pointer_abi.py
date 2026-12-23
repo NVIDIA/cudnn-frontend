@@ -14,6 +14,7 @@ from frost_test_utils import launch_f16, requires_blackwell, requires_dsl, requi
 pytestmark = [pytest.mark.L0, requires_dsl]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "host_attr,flag", [("_host", None), ("_host_prepared", "_prepared_fp8"), ("_host_prepared", "_prepared_mxfp8"), ("_host_thd_split", "packed_thd_split")]
 )
@@ -52,6 +53,7 @@ def test_host_order_reused_but_each_compiled_wrapper_still_checked(monkeypatch, 
     assert prepared._positional_order(api) == (new_entry, new_entry, ["q", "extra", "stream"])
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "module,entry",
     [("prepared_host", n) for n in ("host", "paged_host", "bias_host", "fp8_host", "fp8_paged_host")] + [("prepared_mxfp8_host", "host")],
@@ -106,6 +108,7 @@ _F16_HOSTS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch,template,d_qk,d_v", _F16_HOSTS)
 def test_direct_launcher_fills_every_required_slot_of_the_host(arch, template, d_qk, d_v):
     """``launch_f16`` is the direct tests' binder for the explicit host ABI.  Its signature filter DROPS a keyword the host
@@ -214,6 +217,7 @@ def test_page_table_singleton_batch_stride_is_int64(arch, template, d_qk, d_v):
     torch.testing.assert_close(lse[0], scores.logsumexp(-1).float(), atol=2e-3, rtol=2e-3)
 
 
+@pytest.mark.cpu_only_test
 def test_gate_in_combine_binding_keeps_the_plans_device_check():
     """The d256 decode tile's gated split binds G outside the native dense binder (prepared.CombineGate), whose
     operand check therefore never sees it: the binding keeps the plan's CUDA device itself -- a gate observed on the
@@ -258,6 +262,7 @@ def _fixed_tile_host(n_q, heads_per_tile, token_units):
     return namespace["host"]
 
 
+@pytest.mark.cpu_only_test
 def test_direct_decode_row_guard_yields_to_the_token_unit_axis():
     """The direct driver's row guard is the fixed-tile contract: a body without ``Q_TOKEN_UNITS`` rejects
     ``S_q x HEADS_PER_TILE > N_Q``; a body that declares the axis covers the same shape as token units."""
@@ -365,6 +370,7 @@ def test_d256_paged_host_rebinds_table_column_stride(batch, splits):
                     torch.testing.assert_close(lse[out_index, :, 0], scores.logsumexp(-1).float(), atol=2e-3, rtol=2e-3)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("d", [256, 512])
 def test_mxfp8_v_scale_plane_stride_multiplies_in_int64(d, monkeypatch):
@@ -413,6 +419,7 @@ def test_mxfp8_v_scale_plane_stride_multiplies_in_int64(d, monkeypatch):
     assert len(widths) >= 3 and set(widths) == {"i64"}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d,dv", [(128, 128), (192, 128), (256, 256), (512, 512)])
 @pytest.mark.parametrize("has_amax", [False, True])
 def test_mxfp8_prepared_amax_flag_reaches_compiler(d, dv, has_amax, monkeypatch):

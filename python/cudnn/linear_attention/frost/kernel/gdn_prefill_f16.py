@@ -107,6 +107,7 @@ from ..common.thd import (
     SEQ_PLAN_K,
     SEQ_PLAN_QO,
     SEQ_PLAN_SKIP,
+    SEQ_PLAN_STORE,
     SEQ_PLAN_V,
     emit_checkpoint_seq_descs,
     emit_family_descs,
@@ -263,6 +264,19 @@ LEVEL_RELOAD_COUNT = False
 # the cost model says.
 LEVEL_FORCE = False
 
+# The output-first order (cfg.output_first; the engine takes it where it measured faster than the order of every other
+# build: engine.output_first_refusal).  The output product of a chunk needs two things of the compute groups, the chunk's
+# A tile (group 0) and the packed state input (group 1).  This order puts both in front of work the product does not need:
+# - group 0, a full pair: the warps of pair half 1 build member 0's A tile in front of the beta scaling of member 1's
+#   inverse, which the tensor-core warp needs one chunk later, and scale behind it.  Half 0, whose A tile is member 1's,
+#   keeps its order.
+# - group 1: the state input stands in front of the wait for the chunk's gate stage, and a chunk's stored output stage is
+#   handed to the store warp behind the NEXT chunk's state input (an item's last chunk hands its stage over at once).
+# Barriers, counts and buffers are those of the other order.  Its releases of the gate stages and of group 0's
+# accumulator stage take the words loaded from them (consume_then_arrive) and its scheduler slot is published in front
+# of the load warp's own read, so that no load stands across the release of what it reads.  Built for the factor built
+# in the kernel, one step per token, an initial state, no checkpoint rows and no level plan (build_cfg raises elsewhere).
+
 
 def seed_copy_fills(d_k: int, d_v: int, kq_stage_bytes: int, state_bytes: int, kq_stages: int):
     """``(seed_box_cols, seed_subtiles_per_fill, seed_fills)`` of the seed copy, or ``None`` where the K + Q ring cannot
@@ -367,7 +381,7 @@ def make_bars(cfg) -> GdnPrefillBars:
             alloc(cfg.smem_gate_stages),
             try_wait=True,
             stages=cfg.smem_gate_stages,
-            init_count=(CG0_THREADS if cfg.tinv_source == "gmem" else CG0_THREADS // 2) + CG1_THREADS,
+            init_count=CG0_PLUS_CG1,
             producer=Producer.THREAD,
         ),
         mb_state_acc_ready=MBarrier(
@@ -451,12 +465,13 @@ def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, n
     first: no lane's load of the slot is left unordered against a store to it.  The arrive is delayed, never skipped; a
     ticket at or past ``total_tiles`` names no row and reads no order entry.  A test build without the order
     (``LEVEL_UNORDERED``): the elected lane arrives right behind its store of the slot and the warp reads the slot behind
-    that arrive -- no load of the slot is live across the arrive that hands it to the consumers."""
+    that arrive -- no load of the slot is live across the arrive that hands it to the consumers.  The output-first
+    order (``cfg.output_first``) publishes the same way: the slot is not written again before this warp's next call."""
     bars.mb_scheduler_done[scheduler_state.idx].wait(scheduler_state.phase)
     if elect_one:
         fetched = cutlass.Int32(nvvm.atomicrmw("add", mScheduler.iterator, cutlass.Int32(1), mem_order="relaxed", syncscope="gpu"))
         sScheduler[scheduler_state.idx] = fetched if cutlass.const_expr(cfg.level_plan) else num_ctas + fetched
-        if cutlass.const_expr(cfg.level_plan and cfg.level_wait == 0):
+        if cutlass.const_expr((cfg.level_plan and cfg.level_wait == 0) or cfg.output_first):
             bars.mb_scheduler_ready[scheduler_state.idx].arrive()
     nvvm.bar_warp_sync(cute.arch.FULL_MASK)
     next_tile = sScheduler[scheduler_state.idx]
@@ -470,7 +485,7 @@ def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, n
         if elect_one:
             sScheduler[scheduler_state.idx] = next_tile
             bars.mb_scheduler_ready[scheduler_state.idx].arrive()
-    elif cutlass.const_expr(not cfg.level_plan):
+    elif cutlass.const_expr(not cfg.level_plan and not cfg.output_first):
         if elect_one:
             bars.mb_scheduler_ready[scheduler_state.idx].arrive()
     return next_tile, advance(scheduler_state, cfg.scheduler_stages)
@@ -542,6 +557,7 @@ def tmastg_warp(
     bars,
     rz,
     mSeqPlan=None,
+    late_words=None,
 ):
     """Epilogue warp role (warp 11): persistent scheduler loop issuing the
     per-chunk O and state-checkpoint TMA stores."""
@@ -595,6 +611,9 @@ def tmastg_warp(
         desc_o_slot = (desc_o_base + slot).tospace(cutlass.AddressSpace.generic)
         if elect_one:
             tma_tensormap_acquire(desc_o_slot)
+            if cutlass.const_expr(late_words is not None):
+                if batch_num_chunks > cutlass.Int32(cfg.expand_num):
+                    tma_tensormap_acquire((desc_o_base + slot + late_words).tospace(cutlass.AddressSpace.generic))
         if cutlass.const_expr(cfg.enable_checkpoints):
             desc_checkpoint_slot = (desc_checkpoint_base + slot).tospace(cutlass.AddressSpace.generic)
             if cutlass.const_expr(cfg.checkpoint_after_block):
@@ -638,9 +657,16 @@ def tmastg_warp(
                         tok_coord = (chunk_idx // cutlass.Int32(cfg.expand_num)) * cutlass.Int32(cfg.b_t)
                     o_slice = tma_slice_runtime_desc(desc_o_slot, v_offset, head_o, tok_coord)
                     if cutlass.const_expr(mSeqPlan is not None):
-                        tma_store_tile(
-                            sO_tma[o_idx].shifted(cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_SKIP]) * cutlass.Int32(box_elems)), o_slice, acquire=False
-                        )
+                        # the first block's box starts behind its skipped tokens; a later block stores whole through the late map
+                        o_tokens = cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_SKIP])
+                        o_skip = o_tokens * cutlass.Int32(box_elems)
+                        if cutlass.const_expr(late_words is not None):
+                            o_late = chunk_idx >= cutlass.Int32(cfg.expand_num)
+                            o_below = o_tokens if o_late else cutlass.Int32(0)
+                            o_skip = cutlass.Int32(0) if o_late else o_skip
+                            desc_o_chunk = (desc_o_base + slot + (late_words if o_late else cutlass.Int32(0))).tospace(cutlass.AddressSpace.generic)
+                            o_slice = tma_slice_runtime_desc(desc_o_chunk, v_offset, head_o, tok_coord - o_below)
+                        tma_store_tile(sO_tma[o_idx].shifted(o_skip), o_slice, acquire=False)
                     else:
                         tma_store_tile(sO_tma[o_idx], o_slice, acquire=False)
                     tma_store_commit()
@@ -1348,6 +1374,7 @@ def tmaldg_warp(
     state_seed_map=None,
     mLevelOrder=None,
     mSeqPlan=None,
+    late_words=None,
 ):
     """TMA-LDG warp role (warp 9): persistent scheduler loop + per-chunk
     Q/K/V G->S TMA loads, plus the chunk-factor tile TMA loads at the V
@@ -1435,6 +1462,9 @@ def tmaldg_warp(
         desc_q_slot = (desc_q_base + slot).tospace(cutlass.AddressSpace.generic)
         desc_k_family = desc_k_base + slot
         desc_v_family = desc_v_base + slot
+        late_rows = None
+        if cutlass.const_expr(late_words is not None):
+            late_rows = cutlass.Int32(0)
         if cutlass.const_expr(cfg.tinv_source == "gmem"):
             desc_tinv_slot = (desc_tinv_base + slot).tospace(cutlass.AddressSpace.generic)
         if batch_idx != acquired_batch:
@@ -1445,6 +1475,13 @@ def tmaldg_warp(
                     tma_tensormap_acquire((desc_k_family + s * arr_words).tospace(cutlass.AddressSpace.generic))
                 for s in cutlass.range_constexpr(1 if cfg.b_t % cfg.v_slots == 0 else cfg.v_slots + 1):
                     tma_tensormap_acquire((desc_v_family + s * arr_words).tospace(cutlass.AddressSpace.generic))
+                if cutlass.const_expr(late_words is not None):
+                    if batch_num_chunks > cutlass.Int32(cfg.expand_num):
+                        tma_tensormap_acquire((desc_q_base + slot + late_words).tospace(cutlass.AddressSpace.generic))
+                        for s in cutlass.range_constexpr(1 if cfg.b_t % cfg.k_slots == 0 else cfg.k_slots + 1):
+                            tma_tensormap_acquire((desc_k_family + s * arr_words + late_words).tospace(cutlass.AddressSpace.generic))
+                        for s in cutlass.range_constexpr(1 if cfg.b_t % cfg.v_slots == 0 else cfg.v_slots + 1):
+                            tma_tensormap_acquire((desc_v_family + s * arr_words + late_words).tospace(cutlass.AddressSpace.generic))
                 if cutlass.const_expr(cfg.tinv_source == "gmem"):
                     tma_tensormap_acquire(desc_tinv_slot)
 
@@ -1476,15 +1513,40 @@ def tmaldg_warp(
             kq_bytes = cfg.tma_kq_bytes
             if cutlass.const_expr(mSeqPlan is not None):
                 # the q box starts behind the block's skipped tokens: those rows of the tile are not loaded
-                q_skip = cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_SKIP]) * cutlass.Int32(box_elems)
+                late_tokens = cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_SKIP])
+                first_skip = late_tokens * cutlass.Int32(box_elems)
+                q_skip = first_skip
+                if cutlass.const_expr(late_words is not None):
+                    # behind the first block a late map starts at the sequence's first q / O token: its skipped tokens lie below
+                    late_rows = late_tokens * cutlass.Int32(cfg.expand_num)
+                    q_skip = first_skip if compute_start < cutlass.Int32(cfg.expand_num) else cutlass.Int32(0)
                 kq_bytes = cutlass.Int32(cfg.tma_kq_bytes) - q_skip * cutlass.Int32((cfg.d_k // box_elems) * bytes_per_element)
             if elect_one:
                 bars.mb_kq_ready[kq_idx].arrive(n_bytes=kq_bytes)
             tok_coord = compute_start * cutlass.Int32(cfg.b_t)
             q_coord = tok_coord if cutlass.const_expr(cfg.expand_num == 1) else (compute_start // cutlass.Int32(cfg.expand_num)) * cutlass.Int32(cfg.b_t)
             kq_tile = sKQ_lo_tma[kq_idx]
-            tma_load_family(kq_tile, desc_k_family, arr_words, head_k, compute_start, bars.mb_kq_ready[kq_idx].smem_ptr, cutlass.Int32(0), cfg.b_t, cfg.k_slots)
+            tma_load_family(
+                kq_tile,
+                desc_k_family,
+                arr_words,
+                head_k,
+                compute_start,
+                bars.mb_kq_ready[kq_idx].smem_ptr,
+                cutlass.Int32(0),
+                cfg.b_t,
+                cfg.k_slots,
+                late_words=late_words,
+                late_chunk=cfg.expand_num,
+                late_rows=late_rows,
+            )
             q_slice = tma_slice_runtime_desc(desc_q_slot, cutlass.Int32(0), head_q, q_coord)
+            if cutlass.const_expr(late_words is not None):
+                q_shift = late_words if compute_start >= cutlass.Int32(cfg.expand_num) else cutlass.Int32(0)
+                q_below = late_tokens if compute_start >= cutlass.Int32(cfg.expand_num) else cutlass.Int32(0)
+                q_slice = tma_slice_runtime_desc(
+                    (desc_q_base + slot + q_shift).tospace(cutlass.AddressSpace.generic), cutlass.Int32(0), head_q, q_coord - q_below
+                )
             if cutlass.const_expr(mSeqPlan is not None):
                 tma_load_tile(kq_tile.shifted(cutlass.Int32(kq_box_elements) + q_skip), q_slice, bars.mb_kq_ready[kq_idx].smem_ptr, acquire=False)
             else:
@@ -1496,15 +1558,37 @@ def tmaldg_warp(
                 kq_idx = kq_index.idx
                 bars.mb_kq_done[kq_idx].wait(kq_index.phase)
                 kq_index = advance(kq_index, cfg.smem_kq_stages)
+                if cutlass.const_expr(late_words is not None):
+                    # behind the sequence's first block q loads whole, through the late map
+                    q_late = chunk_idx >= cutlass.Int32(cfg.expand_num)
+                    q_skip = cutlass.Int32(0) if q_late else first_skip
+                    kq_bytes = cutlass.Int32(cfg.tma_kq_bytes) - q_skip * cutlass.Int32((cfg.d_k // box_elems) * bytes_per_element)
                 if elect_one:
                     bars.mb_kq_ready[kq_idx].arrive(n_bytes=kq_bytes)
                 member = (chunk_idx - compute_start) & 1
                 kq_tile = sKQ_lo_tma[kq_idx]
                 q_coord = tok_coord if cutlass.const_expr(cfg.expand_num == 1) else (chunk_idx // cutlass.Int32(cfg.expand_num)) * cutlass.Int32(cfg.b_t)
                 q_slice = tma_slice_runtime_desc(desc_q_slot, cutlass.Int32(0), head_q, q_coord)
+                if cutlass.const_expr(late_words is not None):
+                    q_shift = late_words if q_late else cutlass.Int32(0)
+                    q_below = late_tokens if q_late else cutlass.Int32(0)
+                    q_slice = tma_slice_runtime_desc(
+                        (desc_q_base + slot + q_shift).tospace(cutlass.AddressSpace.generic), cutlass.Int32(0), head_q, q_coord - q_below
+                    )
                 if member == 0:
                     tma_load_family(
-                        kq_tile, desc_k_family, arr_words, head_k, chunk_idx, bars.mb_kq_ready[kq_idx].smem_ptr, cutlass.Int32(0), cfg.b_t, cfg.k_slots
+                        kq_tile,
+                        desc_k_family,
+                        arr_words,
+                        head_k,
+                        chunk_idx,
+                        bars.mb_kq_ready[kq_idx].smem_ptr,
+                        cutlass.Int32(0),
+                        cfg.b_t,
+                        cfg.k_slots,
+                        late_words=late_words,
+                        late_chunk=cfg.expand_num,
+                        late_rows=late_rows,
                     )
                     if cutlass.const_expr(mSeqPlan is not None):
                         tma_load_tile(kq_tile.shifted(cutlass.Int32(kq_box_elements) + q_skip), q_slice, bars.mb_kq_ready[kq_idx].smem_ptr, acquire=False)
@@ -1525,6 +1609,9 @@ def tmaldg_warp(
                         cutlass.Int32(0),
                         cfg.b_t,
                         cfg.k_slots,
+                        late_words=late_words,
+                        late_chunk=cfg.expand_num,
+                        late_rows=late_rows,
                     )
 
                 # ---- V load ----------------------------------------------------------
@@ -1543,6 +1630,9 @@ def tmaldg_warp(
                     v_offset,
                     cfg.b_t,
                     cfg.v_slots,
+                    late_words=late_words,
+                    late_chunk=cfg.expand_num,
+                    late_rows=late_rows,
                 )
 
                 # ---- chunk-factor tile load ------------------------------------------
@@ -1562,7 +1652,18 @@ def tmaldg_warp(
             if elect_one:
                 bars.mb_v_ready[v_idx].arrive(n_bytes=cfg.tma_v_bytes)
             tma_load_family(
-                sV_tma[v_idx], desc_v_family, arr_words, head_v, write_end - cutlass.Int32(1), bars.mb_v_ready[v_idx].smem_ptr, v_offset, cfg.b_t, cfg.v_slots
+                sV_tma[v_idx],
+                desc_v_family,
+                arr_words,
+                head_v,
+                write_end - cutlass.Int32(1),
+                bars.mb_v_ready[v_idx].smem_ptr,
+                v_offset,
+                cfg.b_t,
+                cfg.v_slots,
+                late_words=late_words,
+                late_chunk=cfg.expand_num,
+                late_rows=late_rows,
             )
             if cutlass.const_expr(cfg.tinv_source == "gmem"):
                 tinv_idx = tinv_index.idx
@@ -1740,6 +1841,42 @@ def compute0_warp_group_gmem(
 
 
 @cute.jit
+def scale_inverse_columns(cfg, bars, sBeta, beta_idx, tinv_base, tinv_idx, lane_idx, store_row, store_col):
+    """Beta column scaling of one member's inverse on the calling thread's rows, T^-1[i,j] *= Beta[j].  The scaled rows
+    are stored and fenced in front of the two arrives: the inverse goes to the tensor-core warp, the beta stage back to
+    the gate warp."""
+    num_vals = 32
+    FRAG_COLS = 16
+    ACC_N_FRAGS = cfg.b_t // FRAG_COLS
+    beta_col = []
+    for k in cutlass.range_constexpr(num_vals):
+        beta_col.append(sBeta[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), 0, beta_idx])
+    tinv_frags = []
+    for c in cutlass.range_constexpr(ACC_N_FRAGS):
+        tinv_frags += list(
+            nvvm.ldmatrix(
+                tinv_base + store_row * cfg.b_t + swizzle_xor_128b(store_row, store_col + c * FRAG_COLS),
+                4,
+                nvvm.MMALayout.ROW,
+            )
+        )
+    tinv_pack = []
+    for j in cutlass.range_constexpr(num_vals // 2):
+        lo, hi = f16x2_to_f32(tinv_frags[j], dtype=cfg.io_dtype)
+        s0, s1 = fmul2(lo, hi, beta_col[2 * j], beta_col[2 * j + 1])
+        tinv_pack.append(fp32_to_fp16(s0, s1, dtype=cfg.io_dtype))
+    for c in cutlass.range_constexpr(ACC_N_FRAGS):
+        nvvm.stmatrix(
+            tinv_base + store_row * cfg.b_t + swizzle_xor_128b(store_row, store_col + c * FRAG_COLS),
+            [tinv_pack[c * 4 + 0], tinv_pack[c * 4 + 1], tinv_pack[c * 4 + 2], tinv_pack[c * 4 + 3]],
+            nvvm.MMALayout.ROW,
+        )
+    nvvm.fence_proxy("async.shared", space="cta")
+    bars.mb_t_inv_ready[tinv_idx].arrive()
+    bars.mb_beta_done[beta_idx].arrive()
+
+
+@cute.jit
 def cg0_pair(
     cfg,
     have_m1: cutlass.Constexpr[bool],
@@ -1772,6 +1909,7 @@ def cg0_pair(
     sTinv,
     sA,
     bars,
+    rz,
 ):
     """One chunk pair of compute group 0 with the chunk factor built in-kernel: both members' KK epilogues, the pair
     inverse, the beta scaling and the A epilogues.  ``have_m1`` False is the odd tail: member 0 alone, warps 0-1 own the
@@ -1949,62 +2087,19 @@ def cg0_pair(
         thread_count=cfg.inverse_barrier_threads,
     )
 
-    # ---- Beta column scaling, member 0: T^-1[i,j] *= Beta[j] -------------------------
-    beta_col = []
-    for k in cutlass.range_constexpr(num_vals):
-        beta_col.append(sBeta[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), 0, beta0_idx])
-    tinv_frags = []
-    for c in cutlass.range_constexpr(ACC_N_FRAGS):
-        tinv_frags += list(
-            nvvm.ldmatrix(
-                tinv0_base + store_row * cfg.b_t + swizzle_xor_128b(store_row, store_col + c * FRAG_COLS),
-                4,
-                nvvm.MMALayout.ROW,
-            )
-        )
-    tinv_pack = []
-    for j in cutlass.range_constexpr(num_vals // 2):
-        lo, hi = f16x2_to_f32(tinv_frags[j], dtype=cfg.io_dtype)
-        s0, s1 = fmul2(lo, hi, beta_col[2 * j], beta_col[2 * j + 1])
-        tinv_pack.append(fp32_to_fp16(s0, s1, dtype=cfg.io_dtype))
-    for c in cutlass.range_constexpr(ACC_N_FRAGS):
-        nvvm.stmatrix(
-            tinv0_base + store_row * cfg.b_t + swizzle_xor_128b(store_row, store_col + c * FRAG_COLS),
-            [tinv_pack[c * 4 + 0], tinv_pack[c * 4 + 1], tinv_pack[c * 4 + 2], tinv_pack[c * 4 + 3]],
-            nvvm.MMALayout.ROW,
-        )
-    nvvm.fence_proxy("async.shared", space="cta")
-    bars.mb_t_inv_ready[tinv0_idx].arrive()
-    bars.mb_beta_done[beta0_idx].arrive()
+    # ---- Beta column scaling, member 0 ------------------------------------------------
+    scale_inverse_columns(cfg, bars, sBeta, beta0_idx, tinv0_base, tinv0_idx, lane_idx, store_row, store_col)
 
-    if have_m1:
-        # ---- Beta column scaling, member 1: T^-1[i,j] *= Beta[j] ---------------------
-        beta_col = []
-        for k in cutlass.range_constexpr(num_vals):
-            beta_col.append(sBeta[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), 0, beta1_idx])
-        tinv_frags = []
-        for c in cutlass.range_constexpr(ACC_N_FRAGS):
-            tinv_frags += list(
-                nvvm.ldmatrix(
-                    tinv1_base + store_row * cfg.b_t + swizzle_xor_128b(store_row, store_col + c * FRAG_COLS),
-                    4,
-                    nvvm.MMALayout.ROW,
-                )
-            )
-        tinv_pack = []
-        for j in cutlass.range_constexpr(num_vals // 2):
-            lo, hi = f16x2_to_f32(tinv_frags[j], dtype=cfg.io_dtype)
-            s0, s1 = fmul2(lo, hi, beta_col[2 * j], beta_col[2 * j + 1])
-            tinv_pack.append(fp32_to_fp16(s0, s1, dtype=cfg.io_dtype))
-        for c in cutlass.range_constexpr(ACC_N_FRAGS):
-            nvvm.stmatrix(
-                tinv1_base + store_row * cfg.b_t + swizzle_xor_128b(store_row, store_col + c * FRAG_COLS),
-                [tinv_pack[c * 4 + 0], tinv_pack[c * 4 + 1], tinv_pack[c * 4 + 2], tinv_pack[c * 4 + 3]],
-                nvvm.MMALayout.ROW,
-            )
-        nvvm.fence_proxy("async.shared", space="cta")
-        bars.mb_t_inv_ready[tinv1_idx].arrive()
-        bars.mb_beta_done[beta1_idx].arrive()
+    # ---- Beta column scaling, member 1 ------------------------------------------------
+    # The output-first order: the output product of member 0's chunk waits for that member's A tile, which the warps of
+    # pair half 1 build, and the scaled inverse of member 1 is needed a chunk later.  So half 1 builds its A tile first
+    # and scales member 1's rows behind it (at the end of this function); half 0, whose A tile is member 1's, scales here.
+    # Every warp of the group is in exactly one half and scales its own rows once.
+    if cutlass.const_expr(have_m1 and cfg.output_first):
+        if pair_half == 0:
+            scale_inverse_columns(cfg, bars, sBeta, beta1_idx, tinv1_base, tinv1_idx, lane_idx, store_row, store_col)
+    elif cutlass.const_expr(have_m1):
+        scale_inverse_columns(cfg, bars, sBeta, beta1_idx, tinv1_base, tinv1_idx, lane_idx, store_row, store_col)
 
     # ---- A-member decay tile ---------------------------------------------------------
     a_cumsumlog_rows = []
@@ -2028,7 +2123,7 @@ def cg0_pair(
             col = (k // 4) * 2 + (k % 2)
             decay_t_a.append(cute.math.exp2(a_row_cumsumlog - a_cumsumlog_cols[col], fastmath=True) if is_lower else mask_zero)
     if cutlass.const_expr(cfg.expand_num > 1):
-        a_chunk_idx = compute_start + pair_i * 2 + (cutlass.Int32(0) if pair_half == 1 else cutlass.Int32(1))
+        a_chunk_idx = compute_start + pair_i * 2 + (cutlass.Int32(0) if pair_half == 1 else cutlass.Int32(1 if have_m1 else 0))
         block_chunk = a_chunk_idx % cutlass.Int32(cfg.expand_num)
         block_slot = (a_chunk_idx // cutlass.Int32(cfg.expand_num)) % cutlass.Int32(cfg.smem_gate_stages)
         prefix_index = block_chunk - cutlass.Int32(1) if block_chunk >= 1 else cutlass.Int32(0)
@@ -2048,9 +2143,14 @@ def cg0_pair(
                 decay_t_a[u * num_vals + k] = (
                     cute.math.exp2(token_cumsum[row_idx] - a_cumsumlog_cols[col], fastmath=True) if chunk_col <= token_slot[row_idx] else mask_zero
                 )
-        if do_a and (block_chunk == cutlass.Int32(cfg.expand_num - 1) or a_chunk_idx == write_end - 1):
-            bars.mb_gate_cumsum_done[block_slot].arrive()
-    bars.mb_gate_done[gate0_idx].arrive()
+        for member in cutlass.range_constexpr(2 if have_m1 else 1):
+            member_chunk = compute_start + pair_i * 2 + member
+            if member_chunk % cutlass.Int32(cfg.expand_num) == cutlass.Int32(cfg.expand_num - 1) or member_chunk == write_end - 1:
+                bars.mb_gate_cumsum_done[(member_chunk // cutlass.Int32(cfg.expand_num)) % cutlass.Int32(cfg.smem_gate_stages)].arrive()
+    if cutlass.const_expr(cfg.output_first):
+        consume_then_arrive(bars.mb_gate_done[gate0_idx], (a_cumsumlog_rows, a_cumsumlog_cols), rz)
+    else:
+        bars.mb_gate_done[gate0_idx].arrive()
     if have_m1:
         bars.mb_gate_done[gate1_idx].arrive()
 
@@ -2072,7 +2172,11 @@ def cg0_pair(
         a_vec_lo = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_lo_addr + tmem_cg0_acc_col + a_acc_idx * ACC_STAGE_COLS, cutlass.Float32), num=8)
         a_vec_hi = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_hi_addr + tmem_cg0_acc_col + a_acc_idx * ACC_STAGE_COLS, cutlass.Float32), num=8)
         nvvm.tcgen05_wait("load")
-        bars.mb_cg0_acc_done[a_acc_idx].arrive()
+        if cutlass.const_expr(cfg.output_first):
+            # The tensor-core warp overwrites this accumulator stage behind the arrive: the release takes every loaded word.
+            consume_then_arrive(bars.mb_cg0_acc_done[a_acc_idx], ([a_vec_lo[k] for k in range(num_vals)], [a_vec_hi[k] for k in range(num_vals)]), rz)
+        else:
+            bars.mb_cg0_acc_done[a_acc_idx].arrive()
         bars.mb_a_done[my_a_idx].wait(my_a_phase)
         for u in cutlass.range_constexpr(2):
             a_vec = a_vec_hi if cutlass.const_expr(u == 1) else a_vec_lo
@@ -2090,6 +2194,11 @@ def cg0_pair(
                 )
         nvvm.fence_proxy("async.shared", space="cta")
         bars.mb_a_ready[my_a_idx].arrive()
+
+    # ---- Beta column scaling, member 1, behind member 0's A tile (the output-first order, pair half 1) ----
+    if cutlass.const_expr(have_m1 and cfg.output_first):
+        if pair_half == 1:
+            scale_inverse_columns(cfg, bars, sBeta, beta1_idx, tinv1_base, tinv1_idx, lane_idx, store_row, store_col)
     return gate_index, beta_index, cg0_acc_ready, tinv_index, a_index
 
 
@@ -2192,6 +2301,7 @@ def compute0_warp_group(
                 sTinv,
                 sA,
                 bars,
+                rz,
             )
         if n_local - n_pairs_full * 2 == 1:
             gate_index, beta_index, cg0_acc_ready, tinv_index, a_index = cg0_pair(
@@ -2226,6 +2336,7 @@ def compute0_warp_group(
                 sTinv,
                 sA,
                 bars,
+                rz,
             )
         tile_idx, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
     for _ in range(cfg.smem_t_inv_stages):
@@ -2255,6 +2366,26 @@ def final_key_held(final_keys, guard_items: int, key):
         held = held or ((final_keys + entry).load() == key)
     nvvm.bar_warp_sync(cute.arch.FULL_MASK)
     return held
+
+
+def require_state_stage_per_chunk(cfg):
+    """The output-first order of compute group 1 waits for a chunk's gate stage inside the chunk's state stage and advances
+    the stage outside it.  That is right only where every chunk has a state stage, which an initial state gives: a build
+    whose first chunk has none would read that chunk's gate words without the wait.  Raises for such a build while the
+    kernel is traced (``build_cfg`` refuses it first)."""
+    if cfg.output_first and not cfg.use_initial_state:
+        raise ValueError(
+            "output_first: compute group 1 waits for a chunk's gate stage inside the chunk's state stage, so every chunk needs "
+            "one; got use_initial_state=False, where the first chunk has none"
+        )
+
+
+@cute.jit
+def publish_output_stage(bars, o_stage):
+    """Hand a stored output stage to the store warp: the cross-proxy fence behind this thread's last store to the stage,
+    then its arrive."""
+    nvvm.fence_proxy("async.shared", space="cta")
+    bars.mb_o_tmastg_ready[o_stage].arrive()
 
 
 @cute.jit
@@ -2289,11 +2420,15 @@ def compute1_warp_group(
     sFinalKeys=None,
     mScheduler=None,
     mLevelOrder=None,
+    mSeqPlan=None,
+    mTrainStates=None,
+    mTrainBase=None,
 ):
     """Compute warp-group 1 role (warps 4-7): persistent scheduler loop
     running the per-chunk state-update and output epilogues.  In a level plan that orders its cut tiles the group adds
     to the level word of an item that hands its state over, behind the final-state store, and takes that item's next
-    ticket behind the add (a level plan)."""
+    ticket behind the add (a level plan).  ``mTrainStates``: the fp32 series ``(V, K, head, row)`` that takes the state
+    each block of ``expand_num`` chunks starts from, a sequence's rows from row ``mTrainBase[sequence]`` on (the prologue's table)."""
     nvvm.setmaxregister(cfg.num_regs_compute_group_1, nvvm.SetMaxRegisterAction.INCREASE)
 
     v_index = PipelineState.start(phase=0)
@@ -2410,6 +2545,9 @@ def compute1_warp_group(
                 ahead_final_dst = mWorkItems[tile_idx, WORK_ITEM_FINAL_DST]
     if cutlass.const_expr(cfg.call_invariant_rows):
         o_cur = cutlass.Int32(0)
+    if cutlass.const_expr(cfg.output_first):
+        # the output stage whose rows are stored and not yet handed to the store warp; -1: none
+        o_stored = cutlass.Int32(-1)
     while tile_idx < total_tiles:
         if cutlass.const_expr(early_handover):
             batch_idx, head_idx, batch_start, batch_end, batch_seqlen, batch_num_chunks, write_start, write_end, compute_start, compute_end = ahead
@@ -2428,6 +2566,20 @@ def compute1_warp_group(
         if cutlass.const_expr(cfg.enable_checkpoints):
             checkpoint_chunks = checkpoint_every_n_tokens // cutlass.Int32(cfg.b_t)
             checkpoint_mod = compute_start % checkpoint_chunks
+        if cutlass.const_expr(mSeqPlan is not None and cfg.store_final_state):
+            # a sequence that ends inside a block stores its state at the last block boundary: the chunk that starts from it
+            boundary_chunk = cutlass.Int32(0)
+            if cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_STORE]) != cutlass.Int32(0):
+                boundary_chunk = (batch_seqlen // cutlass.Int32(cfg.b_t * cfg.expand_num)) * cutlass.Int32(cfg.expand_num)
+        if cutlass.const_expr(mTrainStates is not None):
+            train_rows = cutlass.Int32(mTrainStates.shape[3])
+            train_row = cutlass.Int32(mTrainBase[batch_idx])
+            # a row outside the buffer (offsets that do not partition the tokens) is not written
+            if n_local > 0 and compute_start == 0 and state_row_valid and train_row >= 0 and train_row < train_rows:
+                gTrain = mTrainStates[None, None, head_o, train_row]
+                train_dst = (gTrain.iterator + gTrain.layout((state_gmem_row + v_offset, 0))).raw_ptr()
+                for i in cutlass.range_constexpr(cfg.d_k // 4):
+                    (train_dst + i * 4).store(cutlass.Vector.from_elements((cutlass.Float32(0.0),) * 4, cutlass.Float32), alignment=16)
         if n_local > 0:
             if cutlass.const_expr(cfg.use_initial_state):
                 if cutlass.const_expr(cfg.state_table and not cfg.state_seed_copy):
@@ -2529,11 +2681,12 @@ def compute1_warp_group(
                     valid_state = cutlass.Boolean(True) if cutlass.const_expr(cfg.use_initial_state) else cutlass.const_expr(peel == 1)
 
                     gate_idx = gate_index.idx
-                    bars.mb_gate_ready[gate_idx].wait(gate_index.phase)
-                    gate_index = advance(gate_index, cfg.smem_gate_stages)
-                    cumprod_total = sCumprod[sCumprod.shape[0] - 1, 0, gate_idx]
+                    if cutlass.const_expr(not cfg.output_first):
+                        bars.mb_gate_ready[gate_idx].wait(gate_index.phase)
+                        gate_index = advance(gate_index, cfg.smem_gate_stages)
+                        cumprod_total = sCumprod[sCumprod.shape[0] - 1, 0, gate_idx]
 
-                    # ---- state stage + rescale ---------------------------------------
+                    # ---- state stage + rescale (the output-first order: the state input in front of the gate stage) ----
                     if valid_state:
                         if cutlass.const_expr(cfg.use_initial_state):
                             if local_idx > 0:
@@ -2543,6 +2696,46 @@ def compute1_warp_group(
                             bars.mb_state_acc_ready[kv_acc_index.idx].wait(kv_acc_index.phase)
                             kv_acc_index = advance(kv_acc_index, cfg.tmem_state_acc_stages)
 
+                        if cutlass.const_expr(mSeqPlan is not None and cfg.store_final_state):
+                            if (chunk_idx == boundary_chunk) and (chunk_idx > 0):
+                                boundary_row = batch_idx
+                                if cutlass.const_expr(mFinalIndices is not None):
+                                    boundary_row = cutlass.Int32(mFinalIndices[batch_idx])
+                                gBoundary = mState_out[None, None, head_o, boundary_row]
+                                boundary_vw = 16 // (mState_out.element_type.width // 8)
+                                boundary_dst = (gBoundary.iterator + gBoundary.layout((state_gmem_row + v_offset, 0))).raw_ptr()
+                                for i in cutlass.range_constexpr(num_ldtms):
+                                    boundary_vec = nvvm.tcgen05_ld(
+                                        "32x32b", nvvm.make_tmem_ptr(row_lo_addr + tmem_state_col + i * ldtm_width, cutlass.Float32), num=32
+                                    )
+                                    if state_row_valid:
+                                        for g in cutlass.range_constexpr(ldtm_width // boundary_vw):
+                                            (boundary_dst + i * ldtm_width + g * boundary_vw).store(
+                                                cutlass.Vector.from_elements(
+                                                    tuple(boundary_vec[g * boundary_vw + t].to(mState_out.element_type) for t in range(boundary_vw)),
+                                                    mState_out.element_type,
+                                                ),
+                                                alignment=16,
+                                            )
+                                nvvm.tcgen05_wait("load")
+                        if cutlass.const_expr(mTrainStates is not None):
+                            if (chunk_idx % cutlass.Int32(cfg.expand_num) == 0) and (chunk_idx > 0):
+                                block_row = train_row + chunk_idx // cutlass.Int32(cfg.expand_num)
+                                block_ok = state_row_valid and block_row >= 0 and block_row < train_rows
+                                block_row = block_row if block_ok else cutlass.Int32(0)
+                                gBlock = mTrainStates[None, None, head_o, block_row]
+                                block_dst = (gBlock.iterator + gBlock.layout((state_gmem_row + v_offset, 0))).raw_ptr()
+                                for i in cutlass.range_constexpr(num_ldtms):
+                                    block_vec = nvvm.tcgen05_ld(
+                                        "32x32b", nvvm.make_tmem_ptr(row_lo_addr + tmem_state_col + i * ldtm_width, cutlass.Float32), num=32
+                                    )
+                                    if block_ok:
+                                        for g in cutlass.range_constexpr(ldtm_width // 4):
+                                            (block_dst + i * ldtm_width + g * 4).store(
+                                                cutlass.Vector.from_elements(tuple(block_vec[g * 4 + t] for t in range(4)), cutlass.Float32),
+                                                alignment=16,
+                                            )
+                                nvvm.tcgen05_wait("load")
                         state_input_stage_idx = state_input_cnt % cfg.tmem_state_input_stages
                         state_regs = [[cutlass.Float32(0.0) for _ in range(num_ldtms)] for _ in range(32)]
                         state_halves = []
@@ -2578,6 +2771,11 @@ def compute1_warp_group(
                         nvvm.tcgen05_wait("store")
                         bars.mb_state_input_ready[state_input_stage_idx].arrive()
                         state_input_cnt = state_input_cnt + 1
+                        if cutlass.const_expr(cfg.output_first):
+                            # ---- the previous chunk's output stage ----------------------
+                            if o_stored >= 0:
+                                publish_output_stage(bars, o_stored)
+                                o_stored = cutlass.Int32(-1)
 
                         if cutlass.const_expr(cfg.enable_checkpoints):
                             # ---- state checkpoint ------------------------------------
@@ -2655,11 +2853,19 @@ def compute1_warp_group(
                                 bars.mb_checkpoint_tmastg_ready[checkpoint_stage].arrive()
                                 checkpoint_cnt = checkpoint_cnt + 1
 
+                        if cutlass.const_expr(cfg.output_first):
+                            # The gate stage is waited for directly in front of the rescale that reads the chunk's total
+                            # decay, so that no arrive stands between the load of that word and its use.
+                            bars.mb_gate_ready[gate_idx].wait(gate_index.phase)
+                            chunk_decay = sCumprod[sCumprod.shape[0] - 1, 0, gate_idx]
+                        else:
+                            chunk_decay = cumprod_total
+
                         if cutlass.const_expr(cfg.d_v == 64):
                             for hh in cutlass.range_constexpr(state_halves_n):
                                 state_scaled = []
                                 for j in cutlass.range_constexpr(16):
-                                    s0, s1 = fmul2(state_halves[hh][2 * j], state_halves[hh][2 * j + 1], cumprod_total, cumprod_total)
+                                    s0, s1 = fmul2(state_halves[hh][2 * j], state_halves[hh][2 * j + 1], chunk_decay, chunk_decay)
                                     state_scaled += [s0, s1]
                                 nvvm.tcgen05_st(
                                     "16x256b",
@@ -2670,7 +2876,7 @@ def compute1_warp_group(
                             for i in cutlass.range_constexpr(num_ldtms):
                                 state_scaled = []
                                 for j in cutlass.range_constexpr(16):
-                                    s0, s1 = fmul2(state_regs[2 * j][i], state_regs[2 * j + 1][i], cumprod_total, cumprod_total)
+                                    s0, s1 = fmul2(state_regs[2 * j][i], state_regs[2 * j + 1][i], chunk_decay, chunk_decay)
                                     state_scaled += [s0, s1]
                                 nvvm.tcgen05_st(
                                     "32x32b",
@@ -2678,21 +2884,40 @@ def compute1_warp_group(
                                     cutlass.Vector.from_elements(tuple(state_scaled), cutlass.Float32),
                                 )
                         nvvm.tcgen05_wait("store")
+                    if cutlass.const_expr(cfg.output_first):
+                        # The wait this advance belongs to stands inside the state stage above.
+                        require_state_stage_per_chunk(cfg)
+                        gate_index = advance(gate_index, cfg.smem_gate_stages)
 
                     # ---- per-row Gate register builds --------------------------------
-                    cumprod_vals = []
-                    for k in cutlass.range_constexpr(num_vals):
-                        cumprod_vals.append(sCumprod[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), 0, gate_idx])
-                    last_cumsumlog = sCumsumlog[cfg.b_t - 1, 0, gate_idx]
-                    cumsumlog_vals = []
-                    for k in cutlass.range_constexpr(num_vals):
-                        cumsumlog_vals.append(sCumsumlog[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), 0, gate_idx])
+                    if cutlass.const_expr(cfg.output_first):
+                        # each gate column once: the release below takes these words
+                        gate_cols = [(lane_idx % 4) * 2 + g * 8 + b for g in range(8) for b in range(2)]
+                        cumprod_cols = [sCumprod[col, 0, gate_idx] for col in gate_cols]
+                        last_cumsumlog = sCumsumlog[cfg.b_t - 1, 0, gate_idx]
+                        cumsumlog_cols = [sCumsumlog[col, 0, gate_idx] for col in gate_cols]
+                        cumprod_vals = [cumprod_cols[(k // 4) * 2 + k % 2] for k in range(num_vals)]
+                        cumsumlog_vals = [cumsumlog_cols[(k // 4) * 2 + k % 2] for k in range(num_vals)]
+                    else:
+                        cumprod_vals = []
+                        for k in cutlass.range_constexpr(num_vals):
+                            cumprod_vals.append(sCumprod[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), 0, gate_idx])
+                        last_cumsumlog = sCumsumlog[cfg.b_t - 1, 0, gate_idx]
+                        cumsumlog_vals = []
+                        for k in cutlass.range_constexpr(num_vals):
+                            cumsumlog_vals.append(sCumsumlog[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), 0, gate_idx])
                     decay_scale_vals = []
                     for k in cutlass.range_constexpr(0, num_vals, 2):
                         d0, d1 = fadd2(last_cumsumlog, last_cumsumlog, -cumsumlog_vals[k], -cumsumlog_vals[k + 1])
                         decay_scale_vals.append(cute.math.exp2(d0, fastmath=True))
                         decay_scale_vals.append(cute.math.exp2(d1, fastmath=True))
-                    bars.mb_gate_done[gate_idx].arrive()
+                    if cutlass.const_expr(cfg.output_first):
+                        # The gate warp refills this stage behind the arrive, and the arithmetic on the words loaded above
+                        # may be placed behind it: the release takes them.  The chunk's total decay went into the stored
+                        # rescale above.
+                        consume_then_arrive(bars.mb_gate_done[gate_idx], (cumprod_cols, last_cumsumlog, cumsumlog_cols), rz)
+                    else:
+                        bars.mb_gate_done[gate_idx].arrive()
 
                     # ---- Y = V - k state (packed 16-bit) -----------------------------
                     v_idx = v_index.idx
@@ -2909,8 +3134,16 @@ def compute1_warp_group(
                                     o_pack,
                                     nvvm.MMALayout.COL,
                                 )
-                        nvvm.fence_proxy("async.shared", space="cta")
-                        bars.mb_o_tmastg_ready[o_idx].arrive()
+                        if cutlass.const_expr(cfg.output_first):
+                            # The stage goes to the store warp behind the next chunk's state input; an item's last chunk
+                            # has no next one and hands it over here.
+                            if local_idx + 1 == n_local:
+                                publish_output_stage(bars, o_idx)
+                            else:
+                                o_stored = o_idx
+                        else:
+                            nvvm.fence_proxy("async.shared", space="cta")
+                            bars.mb_o_tmastg_ready[o_idx].arrive()
 
         if cutlass.const_expr(sets_level_words):
             # ---- a level plan that orders its cut tiles.  An item that hands its state over (the first part of a cut
@@ -3188,6 +3421,9 @@ def build_descs_body(
     arr_words = n_batch * cutlass.Int32(TENSOR_MAP_QWORDS)
     if cutlass.const_expr(n_emit is not None):
         n_batch = n_emit
+    late_words = None
+    if cutlass.const_expr(seq_plan is not None):
+        late_words = cutlass.Int32(desc_workspace.shape[0]) // cutlass.Int32(2)  # the workspace's second half holds the late maps
     family_arrays = 1 if b_t % expand_num == 0 else expand_num + 1
     sub0 = cute.make_tensor(desc_workspace.iterator, cute.make_layout((arr_words,), stride=(1,)))
     sub1 = cute.make_tensor(desc_workspace.iterator + arr_words, cute.make_layout((family_arrays * arr_words,), stride=(1,)))
@@ -3197,19 +3433,39 @@ def build_descs_body(
     sub5 = cute.make_tensor(desc_workspace.iterator + (3 + 2 * family_arrays) * arr_words, cute.make_layout((arr_words,), stride=(1,)))
 
     if widx == 0:
-        emit_seq_descs(base_q, sub0, cu_seqlens, q, n_batch, 2, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_QO, plan_box=b_t)
+        emit_seq_descs(
+            base_q, sub0, cu_seqlens, q, n_batch, 2, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_QO, plan_box=b_t, late_words=late_words, late_tokens=b_t
+        )
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if widx == 1:
-        emit_family_descs(base_k, sub1, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K)
+        emit_family_descs(
+            base_k, sub1, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K, late_words=late_words
+        )
         if cutlass.const_expr(tinv is not None):
             emit_tile_seq_descs(base_tinv, sub5, cu_seqlens, tinv, n_batch, b_t, 3, expand_num, lanes=32)
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if widx == 2:
-        emit_family_descs(base_v, sub2, cu_seqlens, v, n_batch, b_t, v_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_V)
+        emit_family_descs(
+            base_v, sub2, cu_seqlens, v, n_batch, b_t, v_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_V, late_words=late_words
+        )
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if cutlass.const_expr(o is not None):
         if widx == 3:
-            emit_seq_descs(base_o, sub3, cu_seqlens, o, n_batch, 2, 1, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_QO, plan_box=b_t)
+            emit_seq_descs(
+                base_o,
+                sub3,
+                cu_seqlens,
+                o,
+                n_batch,
+                2,
+                1,
+                lanes=32,
+                seq_plan=seq_plan,
+                plan_field=SEQ_PLAN_QO,
+                plan_box=b_t,
+                late_words=late_words,
+                late_tokens=b_t,
+            )
             nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if cutlass.const_expr(state_checkpoints_out is not None):
         if widx == 4:
@@ -3270,6 +3526,7 @@ def frost_gdn_prefill_prologue(
     level_group: cutlass.Constexpr[int] = 1,
     mPoolRows: Optional[cute.Tensor] = None,
     mSeqPlan: Optional[cute.Tensor] = None,
+    mTrainBase: Optional[cute.Tensor] = None,
 ) -> None:
     """Two-CTA prologue: block 0 LPT-orders the work-item table and zeroes the
     scheduler rings via :func:`order_body` (with ``level_blocks`` > 0 it writes the
@@ -3282,13 +3539,22 @@ def frost_gdn_prefill_prologue(
     parts of the levelled table and the item count via
     :func:`level_closing_body`.  ``mPoolRows``: the state pool's row per
     sequence, where the state lives in a pool.  ``mSeqPlan``: the sequence plan
-    (``common/thd.py``) of an uncut table, whose rows and final-state stores it places."""
+    (``common/thd.py``) of an uncut table, whose rows and final-state stores it places.  ``mTrainBase``: int32 ``[N]``,
+    written by one thread of block 1 with each sequence's first row of a block-start state series (one row per ``b_t``
+    tokens of the sequences in front of it)."""
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
     tidx, _, _ = cute.arch.thread_idx()
     tidx = cutlass.Int32(tidx)
     widx = tidx // cutlass.Int32(32)
     bidx = cutlass.Int32(cute.arch.block_idx()[0])
+    if cutlass.const_expr(mTrainBase is not None):
+        if bidx == cutlass.Int32(1) and tidx == cutlass.Int32(ORDER_THREADS - 1):
+            train_run = cutlass.Int32(0)
+            for train_seq in cutlass.range(0, n_batch, 1, unroll=1):
+                mTrainBase[train_seq] = train_run
+                train_len = cutlass.Int32(cu_seqlens[train_seq + cutlass.Int32(1)]) - cutlass.Int32(cu_seqlens[train_seq])
+                train_run = train_run + (train_len + cutlass.Int32(b_t - 1)) // cutlass.Int32(b_t)
     if bidx == cutlass.Int32(0):
         sKey = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
         sIdx = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
@@ -3446,6 +3712,7 @@ def prologue(
     level_group: cutlass.Constexpr[int] = 1,
     level_pool_rows: Optional[cute.Tensor] = None,
     seq_plan: Optional[cute.Tensor] = None,
+    train_base: Optional[cute.Tensor] = None,
 ):
     """One-launch prologue: LPT-order the work items (``level_blocks`` > 0: the
     levelled table for that many main-kernel CTAs in groups of ``level_group``
@@ -3574,6 +3841,7 @@ def prologue(
         level_group,
         level_pool_rows,
         seq_plan,
+        train_base,
     ).launch(grid=(3 if cutlass.const_expr(level_blocks > 0) else 2, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
@@ -3604,6 +3872,8 @@ def host(
     stream: cuda.CUstream,
     level_order: Optional[cute.Tensor] = None,
     seq_plan: Optional[cute.Tensor] = None,
+    train_states: Optional[cute.Tensor] = None,
+    train_base: Optional[cute.Tensor] = None,
 ):
     batch_size = cu_seqlens.shape[0] - 1
     heads_out = cutlass.Int32(gate.shape[1])
@@ -3644,6 +3914,14 @@ def host(
             cute.make_layout(
                 (state_out.shape[2], state_out.shape[3], state_out.shape[1], state_out.shape[0]),
                 stride=(state_out.stride[2], state_out.stride[3], state_out.stride[1], state_out.stride[0]),
+            ),
+        )
+    if cutlass.const_expr(train_states is not None):
+        train_states = cute.make_tensor(
+            train_states.iterator,
+            cute.make_layout(
+                (train_states.shape[2], train_states.shape[3], train_states.shape[1], train_states.shape[0]),
+                stride=(train_states.stride[2], train_states.stride[3], train_states.stride[1], train_states.stride[0]),
             ),
         )
 
@@ -3721,6 +3999,8 @@ def host(
         state_seed_map,
         level_order if cutlass.const_expr(cfg.level_plan and cfg.level_wait != 0) else None,
         seq_plan,
+        train_states,
+        train_base,
     ).launch(
         grid=grid_shape,
         block=(cfg.threads_per_cta, 1, 1),
@@ -3765,10 +4045,12 @@ def frost_gdn_prefill(
     state_seed_map: Optional[cutlass.GridConstant[tma.TensorMap]] = None,
     mLevelOrder: Optional[cute.Tensor] = None,
     mSeqPlan: Optional[cute.Tensor] = None,
+    mTrainStates: Optional[cute.Tensor] = None,
+    mTrainBase: Optional[cute.Tensor] = None,
 ):
     """Main GDN chunked kernel: warp-specialized persistent tile loop.  ``mSeqPlan``: the sequence plan
     (``common/thd.py``); a sequence's first ``SEQ_PLAN_SKIP`` tokens load no q row (their rows of the tile keep what
-    it held) and store no O row."""
+    it held) and store no O row.  ``mTrainStates``: the block-start state series (``compute1_warp_group``)."""
     rz = release_zero(rz_arg)
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -3782,6 +4064,9 @@ def frost_gdn_prefill(
     desc_base_words = tensormap_workspace.iterator.raw_ptr()
     desc_qwords = cutlass.Int32(TENSOR_MAP_QWORDS)
     arr_words = n_desc * desc_qwords
+    late_words = None
+    if cutlass.const_expr(mSeqPlan is not None):
+        late_words = cutlass.Int32(tensormap_workspace.shape[0]) // cutlass.Int32(2)
     family_arrays = 1 if cfg.b_t % cfg.expand_num == 0 else cfg.expand_num + 1
     desc_q_base = desc_base_words
     desc_k_base = desc_base_words + arr_words
@@ -4092,6 +4377,9 @@ def frost_gdn_prefill(
             sFinalKeys=sFinalKeys,
             mScheduler=mScheduler,
             mLevelOrder=mLevelOrder,
+            mSeqPlan=mSeqPlan,
+            mTrainStates=mTrainStates,
+            mTrainBase=mTrainBase,
         )
 
     elif warp_idx == cfg.load_gate_warp_id:
@@ -4176,6 +4464,7 @@ def frost_gdn_prefill(
             state_seed_map=state_seed_map,
             mLevelOrder=mLevelOrder,
             mSeqPlan=mSeqPlan,
+            late_words=late_words,
         )
 
     if warp_idx == cfg.epilogue_warp_id:
@@ -4196,6 +4485,7 @@ def frost_gdn_prefill(
             bars=bars,
             rz=rz,
             mSeqPlan=mSeqPlan,
+            late_words=late_words,
         )
 
 
@@ -4232,6 +4522,7 @@ class GdnPrefillCfg:
     state_seed_copy: bool = False
     seed_alias_guard: bool = False
     call_invariant_rows: bool = False
+    output_first: bool = False
     seed_box_rows: int = 0
     seed_row_boxes: int = 0
     tma_seed_bytes: int = 0
@@ -4339,6 +4630,7 @@ def build_cfg(
     level_plan: bool = False,
     level_group: int = 1,
     call_invariant_rows: bool = False,
+    output_first: bool = False,
 ) -> GdnPrefillCfg:
     """Build the per-compile ``GdnPrefillCfg`` (io_dtype in {Float16, BFloat16}; acc is
     always Float32).  ``tinv_source`` "compute" builds the chunk factor in compute
@@ -4348,7 +4640,8 @@ def build_cfg(
     from the stored state; such a build orders the two items of a cut tile, takes the module's test knobs only under
     ``LEVEL_TEST`` and raises where it does not take the seed copy (``level_plan_form``).  ``call_invariant_rows``: the
     three-step product rows whose bytes do not depend on the call (docs/operations/LinearAttention.md); raises outside the
-    builds that have them."""
+    builds that have them.  ``output_first``: the output-first order of the two compute groups (the module comment above
+    ``scale_inverse_columns``'s callers); the same bytes as the other order; raises outside the builds that have it."""
     if tinv_source not in TINV_SOURCES:
         raise ValueError(f"tinv_source must be one of {TINV_SOURCES}, got {tinv_source!r}")
     cfg = GdnPrefillCfg(
@@ -4448,6 +4741,16 @@ def build_cfg(
             f"tiles_per_head={tiles_per_head}, enable_checkpoints={bool(enable_checkpoints)}, has_composed={bool(has_composed)}"
         )
     cfg.call_invariant_rows = bool(call_invariant_rows)
+    if output_first and not (
+        tinv_source == "compute" and expand_num == 1 and use_initial_state and not enable_checkpoints and not level_plan and not call_invariant_rows
+    ):
+        raise ValueError(
+            "output_first is built with the chunk factor built in the kernel, one step per token and an initial state, without "
+            f"checkpoint rows, a level plan or call-invariant rows; got tinv_source={tinv_source!r}, expand_num={expand_num}, "
+            f"use_initial_state={bool(use_initial_state)}, enable_checkpoints={bool(enable_checkpoints)}, level_plan={bool(level_plan)}, "
+            f"call_invariant_rows={bool(call_invariant_rows)}"
+        )
+    cfg.output_first = bool(output_first)
     n_cg0 = len(cfg.compute_group_0_warp_ids)
     n_cg1 = len(cfg.compute_group_1_warp_ids)
     cfg.threads_per_cta = cfg.threads_per_warp * (4 + n_cg0 + n_cg1)

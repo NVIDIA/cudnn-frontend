@@ -163,11 +163,16 @@ class CfgD256:
     BI: int = 0
     BI_CHUNK_TILES: int = 0
     BI_OM_SLOTS: int = 0
+    # The split's chunks per CTA pair (> 1: a walk storing each chunk raw at its own partial). Append-only.
+    BI_WALK_CHUNKS: int = 1
 
     # The per-key kv_mask form (0 none, 1 the bit word, 2 / 3 the additive io-dtype / fp32 vector). Append-only.
     KV_MASK_FORM: int = 0
     # The bias form (0 none, 4 read per lane from GMEM). Append-only.
     BIAS_MODE: int = 0
+    # The batch-invariant class's per-row key mask (graph input ``key_mask``): every walked tile ANDs the row's keep words
+    # into its band. Append-only.
+    KEY_MASK: int = 0
 
 
 def d256_gate_smem_bytes(cfg: CfgD256) -> int:
@@ -263,9 +268,19 @@ def _bi_fields(params: TemplateParams) -> dict:
         return {}
     from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
 
-    if params.split_kv != 1 or params.epilogue_gate or params.bi_om_slots <= 0:
-        raise ValueError("d256 batch-invariant: the fused fold over a slotted merged-O scratch, no split or gate")
-    return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(256), BI_OM_SLOTS=int(params.bi_om_slots))
+    # The fused fold merges its chunks through a slotted merged-O scratch; the split runs one absolute chunk per CTA pair
+    # (or walks BI_WALK_CHUNKS consecutive ones) and leaves the merge to the ordered fixup, so it has no slots.
+    fused = params.split_kv == 1 and params.bi_om_slots > 0
+    split = params.split_kv > 1 and params.bi_om_slots == 0 and not params.thd_varlen
+    if params.epilogue_gate or not (fused or split):
+        raise ValueError("d256 batch-invariant: the fused fold over a slotted merged-O scratch, or the dense-Q chunk split; no gate")
+    return dict(
+        BI=1,
+        BI_CHUNK_TILES=chunk_tiles(256),
+        BI_OM_SLOTS=int(params.bi_om_slots),
+        BI_WALK_CHUNKS=int(params.bi_walk_chunks),
+        KEY_MASK=int(params.key_mask),
+    )
 
 
 def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:

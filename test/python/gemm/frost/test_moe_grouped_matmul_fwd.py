@@ -229,6 +229,7 @@ def _build_graph(
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_moe_grouped_matmul_fwd() -> None:
     E, S, N, K = 8, 768, 256, 128
     chain = analyze(_build_graph(E, S, N, K))
@@ -241,11 +242,13 @@ def test_analyzer_detects_moe_grouped_matmul_fwd() -> None:
     assert chain.output_dtype == "bf16"
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_offset_dtype_int64() -> None:
     chain = analyze(_build_graph(8, 768, 256, 128, offset_dt=cudnn.data_type.INT64))
     assert chain.moe.offset_dtype == "int64"
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_moe_grouped_matmul_fwd_reduction() -> None:
     chain = analyze(
         _build_graph(
@@ -265,6 +268,7 @@ def test_analyzer_detects_moe_grouped_matmul_fwd_reduction() -> None:
     assert [o.source for o in chain.outputs] == ["matmul", "reduction_0"]
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_moe_grouped_matmul_fwd_group_reduction() -> None:
     chain = analyze(
         _build_graph(
@@ -284,6 +288,7 @@ def test_analyzer_detects_moe_grouped_matmul_fwd_group_reduction() -> None:
     assert chain.reductions[0].grouped_by_moe
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_rejects_moe_group_reduction_without_group_offset() -> None:
     with pytest.raises(ValueError, match="axis 0"):
         analyze(
@@ -298,6 +303,7 @@ def test_analyzer_rejects_moe_group_reduction_without_group_offset() -> None:
         )
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_rejects_moe_group_reduction_wrong_offset_dim() -> None:
     with pytest.raises(ValueError, match="groupOffset.*num_groups"):
         analyze(
@@ -313,6 +319,7 @@ def test_analyzer_rejects_moe_group_reduction_wrong_offset_dim() -> None:
         )
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_rejects_gather_index_with_wrong_axes() -> None:
     E, S, N, K = 8, 768, 256, 128
     g = cudnn.pygraph(
@@ -456,6 +463,7 @@ def test_combine_shape_binding_and_support():
         analyze(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fault", ["missing", "dtype", "shape", "stride", "output", "other_mode"])
 def test_combine_metadata_rejected(fault):
     g, *_, scores, y = _build_combine_graph()
@@ -663,6 +671,7 @@ def test_combine_small_tokens_and_runtime_shape(swap_ab, count, n, geometry):
         torch.testing.assert_close(out[0], ref, atol=1e-4, rtol=1e-5)
 
 
+@pytest.mark.cpu_only_test
 def test_scatter_shape_and_binding():
     g, _, _, _, indices, ks, y = _build_scatter_graph()
     chain, binding = analyze_with_binding(g)
@@ -675,6 +684,7 @@ def test_scatter_shape_and_binding():
     assert y.get_dim() == [1, 387, 96]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fault", ["missing_ks", "ks_dtype", "ks_stride", "ks_shape", "index_rows", "top_k_zero", "top_k_large", "top_k_indivisible"])
 def test_scatter_metadata_rejected(fault):
     g, _, _, _, indices, ks, _ = _build_scatter_graph()
@@ -697,6 +707,7 @@ def test_scatter_metadata_rejected(fault):
         analyze_with_binding(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("family", ["sm100", "sm120"])
 @pytest.mark.parametrize("feature", ["quant", "reduction", "packed_output"])
 def test_scatter_epilogue_support_surface(family, feature):
@@ -909,6 +920,7 @@ def test_scatter_parallel_gemms(swap_ab):
     torch.testing.assert_close(out, ref.to(torch.bfloat16).view(1, 387, 1).expand_as(out), atol=0.01, rtol=0.01)
 
 
+@pytest.mark.cpu_only_test
 def test_gather_shape_and_binding():
     g, x, weights, offsets, indices, y = _build_gather_graph(swiglu=True)
     assert g.nodes[0].outputs["OUT_0"].get_dim() == [1, 257, 96]
@@ -921,6 +933,7 @@ def test_gather_shape_and_binding():
     assert indices in binding.bound_tensors()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fault", ["missing", "dtype", "stride", "different_indices", "different_modes"])
 def test_gather_metadata_rejected(fault):
     g, _, _, _, indices, _ = _build_gather_graph(swiglu=True)
@@ -939,6 +952,7 @@ def test_gather_metadata_rejected(fault):
         analyze_with_binding(g)
 
 
+@pytest.mark.cpu_only_test
 def test_gather_requires_index_in_frontend_validation():
     g, *_ = _build_gather_graph()
     g.nodes[0].inputs.pop("token_index")
@@ -1312,6 +1326,7 @@ def test_sm120_moe_scheduler_lane_search_is_unsigned(swap_ab, monkeypatch, tmp_p
     assert set(lane_search) == {"u32"}, f"the grouped scheduler's lane search uses {['bfind.' + t for t in lane_search]}, not bfind.u32"
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_n_major_weight() -> None:
     chain = analyze(_build_graph(8, 768, 256, 128, weight_major="n"))
     assert chain.matmul.a_major == "k" and chain.matmul.b_major == "n"
@@ -1377,6 +1392,7 @@ def test_moe_grouped_matmul_fwd_n_major_weight_more_groups_than_experts() -> Non
     torch.testing.assert_close(output[0], _ref_f32(token, weight_k, offsets, S, N, E).to(torch.bfloat16), atol=1e-1, rtol=1e-2)
 
 
+@pytest.mark.cpu_only_test
 def test_select_config_lifts_the_n_tile_for_n_major_b() -> None:
     """N-major B loads whole swizzle groups of columns, so the auto heuristic
     must not hand back a per-CTA N tile smaller than one group."""
@@ -1416,6 +1432,7 @@ def test_moe_grouped_matmul_fwd_auto_config_n_major_small_n() -> None:
     torch.testing.assert_close(output[0], _ref_f32(token, weight_k, offsets, S, N, E).to(torch.bfloat16), atol=1e-1, rtol=1e-2)
 
 
+@pytest.mark.cpu_only_test
 @requires_sm100_tree
 @pytest.mark.L0
 @pytest.mark.parametrize("major", ("n", "m"))
@@ -1444,6 +1461,7 @@ def test_moe_tma_store_uses_rank2_output_descriptor(major: str) -> None:
     assert f"tma_c_m_major = ({major == 'm'},)" in _tma_c_plumbing(chain)["INJECT_TMA_C_LISTS"]
 
 
+@pytest.mark.cpu_only_test
 def test_moe_dim0_descriptor_patch_ir() -> None:
     """Keep the dim-0 update below the public NVVM ordinal verifier, with
     memory side effects so the following descriptor copy cannot pass it."""
@@ -1596,6 +1614,7 @@ def test_moe_m_major_alignment_is_per_output_dtype(offset_multiple: int, S: int,
         torch.testing.assert_close(actual.float(), expected.to(actual.dtype).float(), atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only_test
 def test_moe_grouped_matmul_fwd_rejects_m_major_token() -> None:
     from cudnn.gemm.frost.compiler import jit_from_cudnn_graph
 
@@ -1976,6 +1995,7 @@ def test_moe_int8(cta_group):
 # order against the rendered `_host` signature.
 
 
+@pytest.mark.cpu_only_test
 def test_moe_launch_tail_puts_the_tma_slot_last():
     """The host signature is TAP, AUX, then the trailing TMA-C parameter. Under
     STG every dense output rides a tap slot; an output on the TMA surface binds a
@@ -2448,6 +2468,7 @@ _SM120_MOE_TEMPLATES = (
 )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("template", _SM120_MOE_TEMPLATES)
 def test_sm120_moe_external_counter_reset_states_its_contract(template: str) -> None:
     """Rendering ``external_counter_reset = True`` drops the host's counter-zeroing
@@ -2824,6 +2845,7 @@ def test_moe_swap_ab_sweep_includes_geometry_rejected_by_original_graph(monkeypa
     C.probe_chain(chain, swapped)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block_scale", [False, True])
 @pytest.mark.parametrize("swap", [False, True])
 def test_moe_norm2_is_refused_at_probe_and_jit(block_scale, swap):
@@ -2987,6 +3009,7 @@ def test_moe_swap_ab_quant(case):
     _run_moe_swap_ab_quant(case)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block_scale", [False, True])
 @pytest.mark.parametrize("grouped", [False, True])
 def test_moe_swap_ab_token_quant_requires_aligned_groups(block_scale, grouped, monkeypatch):
@@ -3010,6 +3033,7 @@ def test_moe_swap_ab_token_quant_requires_aligned_groups(block_scale, grouped, m
     C.probe_chain(analyze(graph), cfg)
 
 
+@pytest.mark.cpu_only_test
 def test_moe_swap_ab_segmented_feature_quant_requires_scale_prefix(monkeypatch):
     from cudnn.gemm.frost.graph_analyzer import analyze_with_binding
 

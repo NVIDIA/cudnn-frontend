@@ -53,6 +53,8 @@ def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, sta
             raise TypeError(f"{name}: open_chunk cannot hold {label} of dtype {tensor.dtype}")
     H, HK, HV = q.shape[1], k.shape[-2], v.shape[-2]
     size = open_chunk_size(H, HV, HK)
+    if initial_state.shape[0] < 1:
+        raise ValueError(f"{name}: open_chunk needs a state pool of at least one row; got initial_state {tuple(initial_state.shape)}")
     if open_chunk.dtype != torch.uint8 or open_chunk.dim() != 2 or tuple(open_chunk.shape) != (initial_state.shape[0], size):
         raise ValueError(
             f"{name}: open_chunk must be uint8 [N_pool, open_chunk_size] = [{initial_state.shape[0]}, {size}] "

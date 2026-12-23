@@ -33,7 +33,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 REPO = Path(__file__).resolve().parents[3]
 MODELS = REPO / "samples" / "models"  # the helper layer, the sample's program and, beside it, serving_options.py
@@ -1357,7 +1357,7 @@ def test_the_text_is_written_between_the_steps_of_the_loop_and_every_other_line_
     monkeypatch.setattr(sample, "_say", say)
     capsys.readouterr()
     forced = StopRule(text.eos_ids, max_new_tokens=256, force_tokens=6)
-    ok, judged, produced = sample._decode(
+    ok, judged, produced, _ = sample._decode(
         session, text, forced, prompts, tie_out, check=False, checked_steps=16, sink=serving_options.TextSink(stream=_Recorder(events))
     )
     captured = capsys.readouterr()
@@ -2785,18 +2785,21 @@ def test_one_help_text_holds_both_kinds_of_run_and_names_no_other_program(monkey
         "--draft-vocab FILE",
         "read only beside one of the two flags above",
         "With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request; its verify step is recorded and "
-        "replayed, the drafter's passes are launched from Python.",
+        "replayed, and so are the drafter's passes where their blocks can be recorded.",
         "with draft tokens the verify step and the prompt's decode step too",
         "python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT",
-        "Only compute capability 10.0 has run with draft tokens: the figures of the other classes are the plan's, and no run was made there.",
+        "Compute capability 10.0 has run with draft tokens, and compute capability 10.3 and 10.7 with the checkpoint on the stack native alone: "
+        "the figures of their other stacks and of compute capability 12.x are the plan's, and no run was made for them.",
         "a run with draft tokens: --draft-tokens or --speculative-config makes the run one; no other flag does",
         "The generated text goes to standard output; every other line of a run goes to standard error.",
         "samples/models/qwen_dense/README.md",
     ):
         assert part in shown, part
-    assert shown.count("; not with draft tokens") == 3, "--prompt-route, --dump-census and --perf-trace-records: each flag such a run refuses says so"
+    assert shown.count("; not with draft tokens") == 2, "--dump-census and --perf-trace-records: each flag such a run refuses says so"
     assert "it traces the first that do; not with draft tokens (default 160000)" in shown
-    assert "With --draft-tokens N: the decode rate at N draft tokens, every step launched from Python (the report says so)" in shown, "--perf serves both kinds"
+    assert (
+        "With --draft-tokens N: the decode rate at N draft tokens; the report says what the steps of its timed requests launched from Python" in shown
+    ), "--perf serves both kinds"
     assert sorted(set(re.findall(r"[\w/.-]+\.py\b", out))) == [
         "run.py",
         "samples/models/run.py",

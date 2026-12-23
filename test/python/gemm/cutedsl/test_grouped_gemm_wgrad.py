@@ -35,6 +35,7 @@ from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import (
 )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("callable_obj", "legacy_positional_parameters"),
@@ -831,6 +832,7 @@ def _make_wgrad_wrapper_cache_inputs(group_k_list, sf_vec_size=16):
     }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("output_mode", ["dense", "discrete"])
 def test_grouped_gemm_wgrad_wrapper_dynamic_tokens_cache_behavior(monkeypatch, output_mode):
@@ -885,6 +887,7 @@ def test_grouped_gemm_wgrad_wrapper_dynamic_tokens_cache_behavior(monkeypatch, o
     assert cache_entries == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("caller_owned_workspace", [False, True], ids=["internal-workspace", "caller-workspace"])
 def test_grouped_gemm_wgrad_wrapper_explicit_dense_output_cache(
@@ -938,6 +941,7 @@ def test_grouped_gemm_wgrad_wrapper_explicit_dense_output_cache(
     assert cache_entries == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_grouped_gemm_wgrad_wrapper_discrete_accepts_caller_workspace(monkeypatch):
     from cudnn.gemm.cutedsl.grouped.wgrad import api as grouped_gemm_wgrad_api
@@ -993,6 +997,7 @@ def test_grouped_gemm_wgrad_wrapper_discrete_accepts_caller_workspace(monkeypatc
     assert cache_entries == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_grouped_gemm_wgrad_workspace_size():
     assert cudnn.get_grouped_gemm_wgrad_workspace_size_sm100(2) == 1024
@@ -1005,6 +1010,7 @@ def test_grouped_gemm_wgrad_workspace_size():
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_blockscaled_wgrad_execute_uses_caller_workspace(monkeypatch):
     from cudnn.gemm.cutedsl.grouped.wgrad import _blockscaled_api
@@ -1055,6 +1061,7 @@ def test_blockscaled_wgrad_execute_uses_caller_workspace(monkeypatch):
     assert launch_workspaces[0].data_ptr() != launch_workspaces[2].data_ptr()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_blockscaled_discrete_wgrad_execute_uses_caller_workspace(monkeypatch):
     from cudnn.gemm.cutedsl.grouped.wgrad import _blockscaled_api
@@ -1234,6 +1241,7 @@ _EXPERT_START_LAYOUTS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("input_order", ["tensor2d", "tensor_ragged"])
 @pytest.mark.parametrize("output_mode", ["dense", "discrete"])
@@ -1270,6 +1278,7 @@ def test_grouped_gemm_wgrad_blockscaled_expert_starts_check_support(monkeypatch,
             op.check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("output_mode", ["dense", "discrete"])
 def test_grouped_gemm_wgrad_wrapper_rejects_off_atom_expert_starts(monkeypatch, output_mode):
@@ -1302,6 +1311,7 @@ def test_grouped_gemm_wgrad_wrapper_rejects_off_atom_expert_starts(monkeypatch, 
     assert len(grouped_gemm_wgrad_api._wgrad_wrapper_memo) == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("output_mode", ["dense", "discrete"])
 def test_blockscaled_wgrad_debug_execute_checks_expert_starts(monkeypatch, output_mode):
@@ -1557,6 +1567,7 @@ def test_grouped_gemm_wgrad_bf16_rejects_sf_fp8_dtype_override():
         cudnn.grouped_gemm_wgrad_wrapper_sm100(**kwargs, sf_fp8_dtype_override="e5m3")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("kernel", ["moe_grouped_gemm_wgrad.py", "moe_blockscaled_grouped_gemm_wgrad.py", "moe_grouped_gemm_wgrad_sm90.py"])
 def test_wgrad_scheduler_advances_before_producer_tail(kernel):
@@ -1778,6 +1789,7 @@ def _global_desc_selection_api(
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_variant_selection_per_architecture():
     """The dense-output variants the API picks on SM100/SM103 and on SM107 (Rubin). Global descriptors wherever their
@@ -1860,6 +1872,7 @@ _WGRAD_BENCHMARK_PICKS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("device_type", ["blackwell", "rubin"])
 def test_wgrad_variant_selection_at_benchmark_shapes(device_type):
@@ -1907,6 +1920,7 @@ def test_rubin_global_descriptor_wgrad_matches_rubin_stock(monkeypatch, n, group
 # per N tile.
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_reuse_selection_rule():
     """Host-side rule: more than one N tile per unit and at most 6 x 128 tokens per expert on average; the API also
@@ -2202,6 +2216,7 @@ WIDE_RULE_GEMMS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("name, m, n, experts, wide_gb200, wide_vr200", WIDE_RULE_GEMMS, ids=[g[0] for g in WIDE_RULE_GEMMS])
 def test_bf16_wgrad_wide_rule_on_moe_shapes(name, m, n, experts, wide_gb200, wide_vr200):
@@ -2212,6 +2227,7 @@ def test_bf16_wgrad_wide_rule_on_moe_shapes(name, m, n, experts, wide_gb200, wid
     assert GroupedGemmWgradBf16API._wide_tiles_pay_off(m, n, experts, 106) is wide_vr200
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("m, n", [(3072, 1024), (2048, 3072), (4096, 2048), (4096, 7168)])
 @pytest.mark.parametrize("clusters", [1, 76, 106])
@@ -2225,6 +2241,7 @@ def test_bf16_wgrad_wide_rule_boundary(m, n, clusters):
     assert not GroupedGemmWgradBf16API._wide_tiles_pay_off(m, n, experts, 0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("rubin", [False, True], ids=["sm100", "sm107"])
 @pytest.mark.parametrize("counter", [False, True], ids=["clc", "counter"])
@@ -2358,6 +2375,7 @@ def test_bf16_wgrad_wide_matches_stock(monkeypatch, groups, m, n, counter, major
     assert_grouped_gemm_wgrad_bf16_close(wide, grouped_gemm_wgrad_bf16_reference(problem))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("a_major,b_major", [("m", "n"), ("k", "n"), ("m", "k"), ("k", "k")])
 def test_grouped_gemm_wgrad_bf16_infers_zero_token_majors(a_major, b_major):

@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _HEAVY = ("torch", "jax", "jaxlib", "cutlass", "nvidia_cutlass_dsl")
 
@@ -431,6 +431,92 @@ def test_classification_and_facts_pull_no_framework(module):
         _imported_by(f"import cudnn\nfrom cudnn.engines import manifest\nimport {module}"),
         "classification + facts",
     )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("op", ["fprop", "wgrad", "dgrad"])
+@pytest.mark.parametrize("with_epilogue", [False, True], ids=["identity", "epilogue"])
+def test_conv_analysis_and_disabled_ranking_pull_no_framework(op, with_epilogue):
+    """Invoking conv graph analysis and disabled-family ranking pulls neither frameworks nor Cutlass."""
+    probe = f"""
+import importlib
+import importlib.abc
+import os
+import sys
+
+os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "0"
+
+class BlockCutlass(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "cutlass" or fullname.startswith(("cutlass.", "nvidia_cutlass_dsl.")):
+            raise ImportError("blocked cutlass for import-boundary test")
+        return None
+
+sys.meta_path.insert(0, BlockCutlass())
+
+import cudnn
+from cudnn.engines import heuristics, manifest
+from cudnn.engines.base import PlanConfig
+
+def stride_5d(dim):
+    _n, c, d, h, w = dim
+    return (c * d * h * w, 1, h * w * c, w * c, c)
+
+g = cudnn.pygraph(
+    io_data_type=cudnn.data_type.BFLOAT16,
+    intermediate_data_type=cudnn.data_type.FLOAT,
+    compute_data_type=cudnn.data_type.FLOAT,
+)
+x_shape = (1, 64, 4, 4, 4)
+w_shape = (64, 64, 1, 1, 1)
+op = {op!r}
+with_epilogue = {with_epilogue!r}
+if op == "fprop":
+    x = g.tensor(dim=x_shape, stride=stride_5d(x_shape), data_type=cudnn.data_type.BFLOAT16)
+    w = g.tensor(dim=w_shape, stride=stride_5d(w_shape), data_type=cudnn.data_type.BFLOAT16)
+    out = g.conv_fprop(x, w, pre_padding=(0, 0, 0), post_padding=(0, 0, 0), stride=(1, 1, 1), dilation=(1, 1, 1))
+    out.set_dim(x_shape).set_stride(stride_5d(x_shape))
+    if with_epilogue:
+        out.set_data_type(cudnn.data_type.FLOAT)
+        out = g.relu(input=out)
+    out.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_dim(x_shape).set_stride(stride_5d(x_shape))
+    heuristics_module = "cudnn.conv.frost.fprop_heuristics"
+elif op == "wgrad":
+    x = g.tensor(dim=x_shape, stride=stride_5d(x_shape), data_type=cudnn.data_type.BFLOAT16)
+    dy = g.tensor(dim=x_shape, stride=stride_5d(x_shape), data_type=cudnn.data_type.BFLOAT16)
+    out = g.conv_wgrad(x, dy, pre_padding=(0, 0, 0), post_padding=(0, 0, 0), stride=(1, 1, 1), dilation=(1, 1, 1))
+    out.set_dim(w_shape).set_stride(stride_5d(w_shape))
+    if with_epilogue:
+        out.set_data_type(cudnn.data_type.FLOAT)
+        out = g.relu(input=out)
+    out.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_dim(w_shape).set_stride(stride_5d(w_shape))
+    heuristics_module = "cudnn.conv.frost.wgrad_heuristics"
+else:
+    dy = g.tensor(dim=x_shape, stride=stride_5d(x_shape), data_type=cudnn.data_type.BFLOAT16)
+    w = g.tensor(dim=w_shape, stride=stride_5d(w_shape), data_type=cudnn.data_type.BFLOAT16)
+    out = g.conv_dgrad(dy, w, pre_padding=(0, 0, 0), post_padding=(0, 0, 0), stride=(1, 1, 1), dilation=(1, 1, 1))
+    out.set_dim(x_shape).set_stride(stride_5d(x_shape))
+    if with_epilogue:
+        out.set_data_type(cudnn.data_type.FLOAT)
+        aux = g.tensor(dim=x_shape, stride=stride_5d(x_shape), data_type=cudnn.data_type.BFLOAT16)
+        out = g.relu_backward(loss=out, input=aux)
+    out.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_dim(x_shape).set_stride(stride_5d(x_shape))
+    heuristics_module = "cudnn.conv.frost.dgrad_heuristics"
+
+assert manifest.family_for(g).offered_ids(g) == {{}}
+backend = [PlanConfig(0, mode=cudnn.heur_mode.A)]
+ranked = heuristics.rank(g, [], backend, [cudnn.heur_mode.A])
+assert [p.engine_id for p in ranked] == [0]
+
+analyze_facts = importlib.import_module(heuristics_module).analyze_facts
+facts = analyze_facts(g)
+assert facts is not None
+expected_epilogue = ("relu_backward" if op == "dgrad" else "relu") if with_epilogue else "identity"
+assert facts.epilogue == expected_epilogue
+"""
+    loaded = _imported_by(probe)
+    _assert_absent(loaded, f"conv {op} analysis + disabled ranking")
+    assert "cudnn.conv.frost.templates.epilogue" not in loaded
 
 
 @pytest.mark.L0
