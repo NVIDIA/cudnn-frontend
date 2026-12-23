@@ -107,16 +107,8 @@ def _sm103_paged_thd_facts(*, k_layout: str = "nhd", v_layout: str = "nhd", s_q:
     return SdpaGraphFacts(**base)
 
 
-@pytest.mark.parametrize(
-    "k_layout,v_layout,multi_q_admitted",
-    [
-        ("nhd", "nhd", True),
-        ("hnd", "hnd", True),
-        ("nhd", "hnd", False),
-        ("hnd", "nhd", False),
-    ],
-)
-def test_sm103_paged_thd_nhd_hnd_and_mixed_pool_routing(k_layout, v_layout, multi_q_admitted):
+@pytest.mark.parametrize("k_layout,v_layout", [("nhd", "nhd"), ("hnd", "hnd"), ("nhd", "hnd"), ("hnd", "nhd")])
+def test_sm103_paged_thd_nhd_hnd_and_mixed_pool_routing(k_layout, v_layout):
     facts = _sm103_paged_thd_facts(k_layout=k_layout, v_layout=v_layout)
     plans = heuristics.propose("A", facts, OFFERED)
     assert plans and not is_backend_block(plans[0])
@@ -124,8 +116,8 @@ def test_sm103_paged_thd_nhd_hnd_and_mixed_pool_routing(k_layout, v_layout, mult
     assert placement.place(SPECS[single_q.NAME], facts, knobs=plans[0].knobs) == placement.LEAD
     assert (plans[0].knobs.split_kv or 1) >= 2
     assert single_q.mismatch(facts, engines.SdpaFwdKnobs(cga=1, tile_m=128, tile_n=128, pack_gqa=True, split_kv=2)) is None
-    mq_reason = multi_q.mismatch(facts, engines.SdpaFwdKnobs(cga=2, tile_m=128, tile_n=128, pack_gqa=True, split_kv=1))
-    assert (mq_reason is None) is multi_q_admitted
+    # Multi-Q binds K and V pool orders independently, so mixed pools stay on it.
+    assert multi_q.mismatch(facts, engines.SdpaFwdKnobs(cga=2, tile_m=128, tile_n=128, pack_gqa=True, split_kv=1)) is None
 
 
 @pytest.mark.parametrize("batch_stride,page_stride", [(8192, 1), (16384, 1), (16384, 2)])
