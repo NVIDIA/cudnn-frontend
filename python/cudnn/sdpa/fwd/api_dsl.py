@@ -1204,6 +1204,9 @@ class SdpaFwdDsl(APIBase):
         # APPENDED: the THD split count is chosen on the device at execute (the SPLIT_KV_RUNTIME knob); split_kv then only
         # marks the split path. Served by kernels compiled with TemplateParams.runtime_split.
         split_kv_runtime: bool = False,
+        # APPENDED: dense execute-time shape overrides. The kernel reads the live batch and sequence lengths from the bound
+        # operands, each at most its declaration. Served by the SM90 multi-Q owner; the lowering sets it on no other adapter.
+        dense_bounded: bool = False,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1454,6 +1457,7 @@ class SdpaFwdDsl(APIBase):
             raise NotImplementedError("per-key K / V scales (kv_scale_th) are served by the SM100 single-Q and SM90 batch-invariant bodies over FP8 K/V")
         self.kv_scale_th = bool(kv_scale_th)
         self.split_kv_runtime = bool(split_kv_runtime)
+        self.dense_bounded = bool(dense_bounded)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -6879,6 +6883,23 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         if self.seq_q_lens_present or self.seq_kv_lens_present or self._fp8:
             # Dense runtime lengths, batch-invariant THD and FP8 keep one tile per CTA.
             persistent, causal_walk = False, 0
+        if self.dense_bounded:
+            self._not_implemented_error_if(
+                self.thd
+                or self.paged
+                or self.split_kv > 1
+                or self.bias_desc is not None
+                or self.batch_invariant
+                or self.pack_gqa
+                or self._fp8
+                or self._mixed_fp8_kv
+                or self._nvfp4_kv
+                or self.flavor not in _SM90_MULTI_Q_GEOMETRY,
+                "SM90 dense shape overrides run the half-precision multi-Q body, unsplit, unpaged, unbiased and unpacked",
+            )
+            self._not_implemented_error_if(self.sched_policy not in (None, SCHED_NATURAL), "SM90 dense shape overrides launch the live tiles in NATURAL order")
+            # The grid is sized from the live extents on every launch.
+            persistent, causal_walk, sched = False, 0, SCHED_NATURAL
         if persistent_thd:
             # THD setup publishes the live tile count and reseeds the claim counter on every replay.
             persistent = True
@@ -6925,6 +6946,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             o_scale=self.o_scale,
             kv_scale_th=self.kv_scale_th,
             v_sf_swizzled=self.nvfp4_v_sf_swizzled,
+            dense_bounded=self.dense_bounded,
         )
         if self._fp8:
             # D128: contract_fp8.d128_kv_tile (128-key overlapped tiles for a causal band short of a long walk, 256-key

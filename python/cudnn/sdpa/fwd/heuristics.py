@@ -5575,13 +5575,13 @@ def _sm80_later_part_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
     return []
 
 
-def _sm90_thd_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
-    """The SM90 multi-Q owner on its pinned 128-row tile, for a THD graph with shape overrides: the SM90 policy row declines
-    overrides, and this owner is the one SM90 body with an override executor."""
+def _sm90_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """The SM90 multi-Q owner on its pinned 128-row tile, for a THD or dense graph with shape overrides: the SM90 policy row
+    declines overrides, and this owner is the one SM90 body with an override executor."""
     from .kernels.sm90.d128_f16_multi_q import contract as d128
 
     engine_id = offered.get(d128.NAME)
-    if engine_id is None or not (facts.shape_overrides and facts.thd and d128.in_domain(facts)):
+    if engine_id is None or not (facts.shape_overrides and d128.in_domain(facts)):
         return []
     spec = next(s for s in ENGINE_SPECS if s.name == d128.NAME)
     knobs = d128.geometry(facts).canonical_knobs(_fallback_knobs(spec, facts))
@@ -5710,7 +5710,7 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
         return _recommend_sm100_implementation(kind, facts, offered, sm120_half.select_geometry, policy=sm100_legacy_policy_spec(sm120_half.LEGACY_ROW))
     if facts.device_cc == (9, 0) and not (facts.is_fp8 or facts.is_mxfp8 or facts.is_backward):
         plans = _recommend_sm100_implementation(kind, facts, offered, select_sm90_geometry, policy=sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90"))
-        return plans or _sm90_thd_override_plan(facts, offered)
+        return plans or _sm90_override_plan(facts, offered)
     out: List[PlanConfig] = []
     for engine_id, spec in _eligible(facts, offered):
         caps = spec.capabilities

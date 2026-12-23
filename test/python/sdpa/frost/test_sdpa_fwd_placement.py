@@ -1466,6 +1466,51 @@ def test_sm90_bounded_thd_lists_the_multi_q_owner_and_leads_loose_declarations_b
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("b", [1, 64, 4096])
+@pytest.mark.parametrize("engine", [8, 9])
+@pytest.mark.parametrize("causal", [False, True])
+def test_sm90_bounded_dense_d128_leads_on_the_multi_q_owner(b, engine, causal):
+    """A dense D128 graph with shape overrides runs FROST's multi-Q owner ahead of the backend whatever the declaration: the
+    backend's dense override engines read or write past the live extent. Paged K/V and fixed graphs keep their own rules."""
+    owner = "sdpa_fwd_sm90_d128_multi_q"
+
+    class _Bshd:
+        def __init__(self, h, s):
+            self.dim, self.stride = [b, h, s, 128], [s * h * 128, 128, h * 128, 1]
+
+        def get_dim(self):
+            return self.dim
+
+        def get_stride(self):
+            return self.stride
+
+        def get_data_type(self):
+            return cudnn.data_type.BFLOAT16
+
+    operands = dict(q_t=_Bshd(32, 1024), k_t=_Bshd(8, 1024), v_t=_Bshd(8, 1024), o_t=_Bshd(32, 1024))
+    graph = dict(
+        b=b,
+        h_q=32,
+        h_kv=8,
+        s_q=1024,
+        s_kv=1024,
+        causal=causal,
+        bottom_right=causal,
+        device_cc=(9, 0),
+        device_sm_count=132,
+        backend_lead_engine=engine,
+        **operands,
+    )
+    plans = heuristics.propose("A", _facts(shape_overrides=True, **graph), _OFFERED)
+    frost = [p.engine_id for p in plans if not is_backend_block(p)]
+    assert frost and frost[0] == _OFFERED[owner], plans
+    assert is_backend_block(plans[-1]) and not any(is_backend_block(p) for p in plans[:-1]), plans
+    offered = {owner: _OFFERED[owner]}
+    paged = heuristics.propose("A", _facts(shape_overrides=True, has_paged_kv=True, **graph), offered)
+    assert _OFFERED[owner] not in [p.engine_id for p in paged if not is_backend_block(p)], paged
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize(
     "version, fixed_in, over, want",
     [
