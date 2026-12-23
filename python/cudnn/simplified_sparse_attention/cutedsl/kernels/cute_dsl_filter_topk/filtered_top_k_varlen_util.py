@@ -54,10 +54,9 @@ _LARGE_OCCUPANCY_MIN_BLOCKS_PER_MP = {
     (10, 0): 4,
     (10, 3): 4,
     (10, 7): 2,
-    (10, 9): 2,
 }
 # 228 KiB SMEM / 108 KiB L1 tier in Rubin's 336 KiB unified pool.
-_RUBIN_TOPK_ARCHITECTURES = ("sm_107", "sm_109")
+_RUBIN_TOPK_ARCHITECTURES = ("sm_107",)
 # TODO: for tma_load=on and smem_cache_value=true,
 # there're no L1 data flows. So we could increase SMEM carveout to the max SMEM size
 # and make the candidate buffer larger.
@@ -348,7 +347,7 @@ class FilteredTopKKernelVarlen:
     ):
         """
         Args:
-            architecture: Target SM string (e.g. "sm_100", "sm_107", "sm_109")
+            architecture: Target SM string (e.g. "sm_100", "sm_107")
                 used to select architecture-specific SMEM sizing, occupancy
                 launch bounds, and copy/atomic paths.
             unroll_factor: load-instruction unroll factor for the coarse/filter input scans,

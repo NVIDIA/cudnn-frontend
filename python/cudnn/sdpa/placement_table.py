@@ -484,7 +484,7 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         # Separate the first partial 128-key placement tile from later partial tiles. On RTX 5090, short wide
         # squares lose while long squares win; one threshold fitted to both sacrifices the long-S leads (#2349).
         # No study has qualified this new class yet, so it falls back to the existing backend-first order.
-        # This is row/part-local: GB10 and every other row keep their existing classification and studies.
+        # This is row/part-local: DGX Spark and every other row keep their existing classification and studies.
         phase = "prefill_short_square"
     elif verify and facts.s_q <= _VERIFY_MAX_S_Q and facts.h_q != facts.h_kv and (row in _VERIFY_ROWS or (row == "sdpa_fwd_prefill_sm107" and not facts.thd)):
         # SM80 / SM90 GQA spec-decode verify rows run the packed split-KV decode tile, a different regime from the prefill bodies the
@@ -3167,7 +3167,7 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "prefill", "dense", "window", False, "mha", True): Entry(
         "always", None, "sm103_dense_prefill_bf16_20261107"
     ),
-    # study sm121_bwd_bf16_20261107 (GB10, cuDNN 9.27.0.42; dense BSHD squares, 288 train cases: d64 / d128, no mask / causal / causal + left window,
+    # study sm121_bwd_bf16_20261107 (DGX Spark, cuDNN 9.27.0.42; dense BSHD squares, 288 train cases: d64 / d128, no mask / causal / causal + left window,
     # MHA / GQA, S on and off the 128-key tile, 128-16k; 96 off-lattice holdout cases: FROST / backend geomean 0.75, 0.47-0.98).
     ("sdpa_bwd_sm120", (12, 1), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry("always", None, "sm121_bwd_bf16_20261107"),
     ("sdpa_bwd_sm120", (12, 1), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True): Entry("always", None, "sm121_bwd_bf16_20261107"),
@@ -3193,7 +3193,7 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm120", (12, 1), "bf16", (64, 64), "prefill", "dense", "window", False, "gqa", True): Entry("always", None, "sm121_bwd_bf16_20261107"),
     ("sdpa_bwd_sm120", (12, 1), "bf16", (64, 64), "prefill", "dense", "window", False, "mha", False): Entry("always", None, "sm121_bwd_bf16_20261107"),
     ("sdpa_bwd_sm120", (12, 1), "bf16", (64, 64), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm121_bwd_bf16_20261107"),
-    # study sm121_bwd_fp16_20261107 (GB10, cuDNN 9.27.0.42; dense BSHD squares, 288 train cases: d64 / d128, no mask / causal / causal + left window,
+    # study sm121_bwd_fp16_20261107 (DGX Spark, cuDNN 9.27.0.42; dense BSHD squares, 288 train cases: d64 / d128, no mask / causal / causal + left window,
     # MHA / GQA, S on and off the 128-key tile, 128-16k; 96 off-lattice holdout cases: FROST / backend geomean 0.74, 0.37-1.00).
     ("sdpa_bwd_sm120", (12, 1), "f16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry("always", None, "sm121_bwd_fp16_20261107"),
     ("sdpa_bwd_sm120", (12, 1), "f16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True): Entry("always", None, "sm121_bwd_fp16_20261107"),

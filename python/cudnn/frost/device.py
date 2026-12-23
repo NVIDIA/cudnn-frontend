@@ -35,7 +35,7 @@ from cudnn._device import device_count, is_available  # noqa: F401 — re-export
 #: Engram gate. A part joins once those kernels have been run on it.
 PORTABLE_ELEMENTWISE_CCS = ((9, 0), (10, 0), (10, 3), (12, 0), (12, 1))
 #: Parts with the FP4 (e2m1x2) converts the fp4 RoPE QDQ emits, run on each: B200, B300, RTX PRO 6000 and
-#: GB10 (DGX Spark, SM121).
+#: DGX Spark (SM121).
 FP4_CONVERT_CCS = ((10, 0), (10, 3), (12, 0), (12, 1))
 #: Default SM100-family CuTe target names keyed by compute capability.
 SM100_FAMILY_TARGETS = {(10, 0): "sm_100a", (10, 3): "sm_103a"}
