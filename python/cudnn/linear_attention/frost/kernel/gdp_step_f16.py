@@ -1396,6 +1396,8 @@ def frost_gdp_step(
     if good:
         if (position == I64(0)) and (length > I32(0)):
             restart(tidx, a_pool, pool_row_bytes, a_step)
+            if (tidx == 0) and (head == 0):  # a restart ends the window the slot's words tell of
+                stg_b64(a_step + I64(tables.window - tables.step), I64(INVALID_POSITION))
             nvvm.barrier_cta_sync()
     else:
         if in_call and (length > I32(0)) and (tidx < 64):

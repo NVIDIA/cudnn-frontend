@@ -9,6 +9,9 @@ boundary of the sequence.  A slot therefore keeps the fp32 state at the sequence
 pool row) and, in one row of the uint8 ``open_chunk`` buffer, the inputs of the tokens behind that boundary (at most 63)
 and what a one-token call needs of the open 64-row chunk.  A call of several tokens replays the open tokens together with
 its own from the boundary state; a call of one token per sequence continues the open chunk (``kernel/gdp_step_f16.py``).
+A window call (``num_accepted_tokens``) starts ``num_accepted_tokens`` tokens behind the row's window word and drops
+the tokens the slot holds behind that position (:func:`window_limit` bounds the drafts that stay droppable); a sequence
+it brings no token keeps its slot as it is (at position 0 it restarts).
 
 One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output heads (:func:`slot_tables`)::
 
@@ -19,6 +22,13 @@ One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output
     beta  [64, 3, HO]       4 bytes per value reserved; the call's beta dtype
     g     [64, HO]          4 bytes per value reserved; the call's g dtype
     step  [HO, STEP_BYTES]  per head, the open chunk of the one-token step (``STEP_*`` offsets)
+    int64 window     the first token of the slot's last window call: the next window call starts behind it by the
+                     count of tokens it keeps
+    int64 held       the count that call left the slot at; the window word counts while the slot still holds it (a
+                     call without counts that brings tokens moves the slot on, and then a window call starts at the
+                     count the slot holds, with a count of 1).  A call without counts that brings tokens to
+                     position 0 writes the window word invalid, so the count it reaches cannot revive the pair
+    48 bytes reserved (the tables in front keep the offsets and the row its alignment of layout version 2)
     long  [HO, LONG_BYTES]  per head, the open piece of a sequence past its first piece (``LONG_*`` offsets); a row of
                             the long size only
 
@@ -36,7 +46,8 @@ Token ``t`` of the open block is row ``t`` of each table.  A head's step region:
 
 With ``o`` open tokens the open chunk is ``3 o // 64`` and holds ``3 o % 64`` rows.  Live are the tables' rows of the open
 tokens, ``state_bf``, ``state`` behind the block's first chunk and the open chunk's rows of ``factor``, ``y`` and ``u_bf``;
-what lies behind them is not specified and never read (:func:`live_bytes`).
+what lies behind them is not specified and never read (:func:`live_bytes`).  The live bytes are those one call over the
+sequence leaves, however it was cut into calls; the window word is not among them.
 
 A row comes in two sizes (:func:`slot_tables`), and the size a call's buffer has says which the call serves.  A row
 without the long region holds a sequence of up to ``LONG_FROM`` tokens.  A sequence past them is cut at the boundaries
@@ -48,7 +59,8 @@ slot's last block boundary ``P``, live once ``P >= LONG_FROM``::
     h  [64, 128]   the piece's state summary up to ``P`` (the recurrence from zero)
     m  [128, 128]  the piece's transition up to ``P`` (the recurrence without values from the identity)
 
-On a boundary ``x`` is the pool row, ``h`` zero and ``m`` the identity.
+On a boundary ``x`` is the pool row, ``h`` zero and ``m`` the identity.  A window call runs on rows without the long
+region only (:func:`slot_operand_refusal`).
 """
 
 from typing import NamedTuple
@@ -56,13 +68,15 @@ from typing import NamedTuple
 BLOCK_TOKENS = 64
 STEPS, KEY_DIM, VALUE_DIM = 3, 128, 64
 HEADER_BYTES = 16
+TAIL_BYTES = 64  # the window and held words and reserved bytes behind the step regions
 IO_BYTES = 2
 GATE_BYTES = 4
 INVALID_POSITION = -1
 MAX_SEQUENCES = 4096  # sequences of one slot call
+WINDOW_STEP_TOKENS = 8  # a window call of at most this many tokens per sequence, on average, steps them; a longer one replays
 DTYPE_CODES = {"bfloat16": 1, "float16": 2, "float32": 3}
-FORMAT_VERSION = 2
-FORMAT_VERSION_LONG = 3  # a row with the long region
+FORMAT_VERSION = 3
+FORMAT_VERSION_LONG = 4  # a row with the long region
 FORMAT_STEP = 1 << 52  # set by a plan that keeps the step regions
 CHUNK_ROWS = 64
 STEP_POSITION = 0
@@ -97,6 +111,7 @@ class SlotTables(NamedTuple):
     beta: int
     g: int
     step: int
+    window: int
     long: int
     size: int
 
@@ -108,8 +123,9 @@ def slot_tables(heads_k: int, heads_v: int, heads_o: int, long: bool = False) ->
     beta = v + BLOCK_TOKENS * STEPS * heads_v * VALUE_DIM * IO_BYTES
     g = beta + BLOCK_TOKENS * STEPS * heads_o * GATE_BYTES
     step = g + BLOCK_TOKENS * heads_o * GATE_BYTES
-    behind = step + heads_o * STEP_BYTES
-    return SlotTables(k, v, beta, g, step, behind, behind + (heads_o * LONG_BYTES if long else 0))
+    window = step + heads_o * STEP_BYTES
+    behind = window + TAIL_BYTES
+    return SlotTables(k, v, beta, g, step, window, behind, behind + (heads_o * LONG_BYTES if long else 0))
 
 
 MAX_ROW_PITCH = 1 << 33  # the long region is addressed in fp32 words of 31 bits
@@ -119,6 +135,86 @@ def row_pitch_served(pitch: int, size: int) -> bool:
     """Whether rows of ``size`` bytes may lie ``pitch`` bytes apart: 16-byte aligned, not overlapping, and near enough
     for the kernels' row strides."""
     return pitch % 16 == 0 and size <= pitch < MAX_ROW_PITCH
+
+
+WINDOW_LONG_ROWS = (
+    "num_accepted_tokens (a window call) is served on open_chunk rows without the long region, inside a sequence's first "
+    f"{LONG_FROM} tokens; rows of the long_sequences size take calls without it"
+)
+
+
+def slot_operand_refusal(ports, sequences: int, heads_k: int, heads_v: int, heads_o: int):
+    """Why the declared slot operands are not a slot call's of ``sequences`` sequences, or ``None``.  ``ports`` maps a
+    port to its ``(dtype name, dims)``: the kernels index ``positions`` and ``num_accepted_tokens`` by sequence and write
+    a row of ``open_chunk`` through its last byte for every row of the state pool.  The row has one of the two sizes of
+    :func:`slot_tables`; a window call takes the one without the long region."""
+    size, long_size = slot_tables(heads_k, heads_v, heads_o).size, slot_tables(heads_k, heads_v, heads_o, True).size
+    pool = ports.get("initial_state")
+    pool_rows = pool[1][0] if pool is not None and pool[1] else 0
+    dtype, dims = ports.get("open_chunk", (None, ()))
+    if dtype != "UINT8" or tuple(dims) not in ((pool_rows, size), (pool_rows, long_size)) or pool_rows < 1:
+        return (
+            f"open_chunk must be uint8 [N_pool, open_chunk_size] = [{pool_rows}, {size}] (one row per state pool row; "
+            f"{long_size} with long_sequences), got {dtype} {list(dims)}"
+        )
+    if "num_accepted_tokens" in ports and dims[1] == long_size:
+        return WINDOW_LONG_ROWS
+    for port, wants in (("positions", ("INT32", "INT64")), ("state_indices", ("INT32", "INT64")), ("num_accepted_tokens", ("INT32",))):
+        if port not in ports:
+            continue
+        dtype, dims = ports[port]
+        if dtype not in wants or tuple(dims) != (sequences,):
+            return f"{port} must be {' or '.join(w.lower() for w in wants)} [N] = [{sequences}] (one per sequence of cu_seqlens), got {dtype} {list(dims)}"
+    return None
+
+
+DTYPE_BYTES = {"uint8": 1, "int8": 1, "bool": 1, "float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "int64": 8, "float64": 8}
+SLOT_OVERRIDES = "a slot call takes each operand's extents from the buffer bound, so execute-time shape or stride overrides are not supported"
+SLOT_WRITTEN = ("open_chunk", "initial_state", "O")
+
+
+def slot_overlap_refusal(written, read):
+    """Why a slot call cannot run on these buffers, or ``None``: the kernels write the slot rows, the state pool and
+    the output while they read every other operand.  Entries are ``(port, (lo, hi))``."""
+    for i, (name, (lo, hi)) in enumerate(written):
+        for other, (other_lo, other_hi) in written[i + 1 :] + read:
+            if lo < other_hi and other_lo < hi:
+                return f"{name} is written by the slot kernels and must not share bytes with {other}"
+    return None
+
+
+def slot_call_refusal(facts, bindings, device: int, size: int):
+    """Why a slot call cannot run on the operands a variant pack holds, or ``None``.  ``bindings`` are the plan's
+    ``(port, declared dims, declared dtype name)`` and ``facts`` each operand's ``(address, dtype name, (device type,
+    device), elements the producer holds or -1, shape, strides)`` as the pack describes it for this call.  The kernels
+    index every operand by its declared extents, so each must be CUDA storage of the plan's device that holds those
+    extents in elements of the declared width (the pack reads such a buffer as the declared dtype, and leaves one that
+    is smaller or of another shape with its own description, which is declined here); the slot rows of ``size`` bytes
+    must be 16-byte aligned and lie as :func:`row_pitch_served` allows; and nothing may share bytes with what the
+    kernels write."""
+    written, read, here, unknown = [], [], (2, device), (-1, -1)
+    for (port, dims, dtype), (address, bound, where, held, shape, steps) in zip(bindings, facts):
+        if where != here and where != unknown:
+            return f"{port} must be CUDA storage on cuda:{device}"
+        if (dims and shape != dims) or (dtype is not None and bound != dtype):
+            return f"{port} must be bound as {dtype or bound} {list(dims or shape)} (its declaration), got {bound or 'another dtype'} {list(shape)}"
+        reach, backward = 1, False
+        for extent, step in zip(shape, steps):
+            reach += (extent - 1) * step
+            backward |= step < 0
+        if 0 in shape:
+            reach = 0
+        if backward or 0 <= held < reach:
+            return f"{port} is bound with extents {list(shape)} and strides {list(steps)} that reach {reach} elements of storage that holds {held}"
+        if port == "open_chunk" and (steps[1] != 1 or not row_pitch_served(steps[0], size) or address % 16):
+            return (
+                f"open_chunk must be bound as [N_pool, open_chunk_size] = {list(shape)} rows of unit stride, 16-byte aligned, not "
+                f"overlapping and less than {MAX_ROW_PITCH} bytes apart, got strides {list(steps)} at address % 16 = {address % 16}"
+            )
+        if port != "final_state":  # the pool, bound a second time
+            (written if port in SLOT_WRITTEN else read).append((port, (address, address + reach * DTYPE_BYTES.get(bound, 1))))
+    written.sort(key=lambda entry: SLOT_WRITTEN.index(entry[0]))
+    return slot_overlap_refusal(written, read)
 
 
 def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype: str, beta_dtype: str, long: bool = False) -> int:
@@ -148,7 +244,7 @@ def live_bytes(
     tables = slot_tables(heads_k, heads_v, heads_o, long)
     held = position % BLOCK_TOKENS
     rows = held * STEPS
-    spans = [(0, HEADER_BYTES)]
+    spans = [(0, HEADER_BYTES)]  # the window word behind the tables tells of the last call, not of the sequence
     spans.append((tables.k, rows * heads_k * KEY_DIM * IO_BYTES))
     spans.append((tables.v, rows * heads_v * VALUE_DIM * IO_BYTES))
     spans.append((tables.beta, rows * heads_o * beta_bytes))
@@ -166,3 +262,10 @@ def live_bytes(
     if long and position - held >= LONG_FROM:
         spans.append((tables.long, heads_o * LONG_BYTES))
     return [span for span in spans if span[1]]
+
+
+def window_limit(position: int) -> int:
+    """The most tokens a window call at ``position`` may hold for every token behind its first to stay droppable: none of
+    them may close the sequence's 64-token block (the first token is committed and may)."""
+    held = position % BLOCK_TOKENS
+    return BLOCK_TOKENS if held == BLOCK_TOKENS - 1 else BLOCK_TOKENS - 1 - held

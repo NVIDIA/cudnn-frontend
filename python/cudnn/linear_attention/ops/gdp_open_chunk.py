@@ -5,12 +5,15 @@
 checks of the slot operands that need no value from the device.  The row layout is ``frost/common/gdp_slot.py``'s; the
 engine reads and writes the slots on the device (``frost/kernel/gdp_open_chunk_f16.py``, ``frost/kernel/gdp_step_f16.py``)."""
 
+import numbers
 from typing import Optional
 
 import torch
 
 from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
-from ..frost.common.gdp_slot import DTYPE_CODES, KEY_DIM, LONG_FROM, MAX_ROW_PITCH, MAX_SEQUENCES, MAX_TOKENS, STEPS, VALUE_DIM, row_pitch_served, slot_tables
+from ..frost.common.gdp_slot import BLOCK_TOKENS, DTYPE_CODES, KEY_DIM, LONG_FROM, MAX_ROW_PITCH, MAX_SEQUENCES, MAX_TOKENS, STEPS, VALUE_DIM
+from ..frost.common.gdp_slot import WINDOW_LONG_ROWS, row_pitch_served, slot_tables
+from ..frost.common.gdp_slot import window_limit as slot_window_limit
 
 
 def open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None, long_sequences: bool = False) -> int:
@@ -62,6 +65,8 @@ def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, sta
             f"(one row per state pool row; {sizes[1]} with long_sequences), got {open_chunk.dtype} {tuple(open_chunk.shape)}"
         )
     size = int(open_chunk.shape[1])
+    if size == sizes[1] and any(label == "num_accepted_tokens" and tensor is not None for label, tensor in others):
+        raise ValueError(f"{name}: {WINDOW_LONG_ROWS}")
     if open_chunk.device != q.device:
         raise ValueError(f"{name}: open_chunk must be on q's device ({q.device}); got {open_chunk.device}")
     if open_chunk.stride(1) != 1 or not row_pitch_served(open_chunk.stride(0), size) or open_chunk.data_ptr() % 16 or open_chunk.storage_offset() % 16:
@@ -121,3 +126,38 @@ def device_positions(positions, state_indices, cu_seqlens, total, device, long_s
             + f", got {int((host + cu[1:] - cu[:-1]).max())}"
         )
     return host.to(device)
+
+
+def check_accepted(num_accepted_tokens, open_chunk, state_indices) -> None:
+    """Validate the accepted counts of a window call from their metadata: an int32 ``[N]`` tensor, contiguous, on the
+    slots' device.  Their values are checked on the device, against each slot's header."""
+    name = "gated_delta_product"
+    if open_chunk is None or state_indices is None:
+        raise ValueError(f"{name}: num_accepted_tokens are the counts of a window call on open_chunk slots, so open_chunk is required")
+    if not isinstance(num_accepted_tokens, torch.Tensor):
+        raise TypeError(f"{name}: num_accepted_tokens must be a torch.Tensor, got {type(num_accepted_tokens).__name__}")
+    if num_accepted_tokens.dtype != torch.int32:
+        raise TypeError(f"{name}: num_accepted_tokens must be torch.int32, got {num_accepted_tokens.dtype}")
+    N = state_indices.shape[0]
+    if num_accepted_tokens.dim() != 1 or num_accepted_tokens.shape[0] != N or not num_accepted_tokens.is_contiguous():
+        raise ValueError(
+            f"{name}: num_accepted_tokens must be a contiguous [N] = [{N}] tensor (one count per sequence), "
+            f"got {tuple(num_accepted_tokens.shape)} with strides {tuple(num_accepted_tokens.stride())}"
+        )
+    if num_accepted_tokens.device != open_chunk.device:
+        raise ValueError(f"{name}: num_accepted_tokens must be on the slots' device ({open_chunk.device}); got {num_accepted_tokens.device}")
+
+
+def window_limit(positions):
+    """``63 - positions % 64``, and 64 where that is 0 tokens behind a block's last token: see
+    :func:`cudnn.linear_attention.gated_delta_product_window_limit`."""
+    if isinstance(positions, torch.Tensor):
+        if positions.is_floating_point() or positions.dtype == torch.bool:
+            raise TypeError(f"gated_delta_product_window_limit: positions must be integers, got {positions.dtype}")
+        held = positions % BLOCK_TOKENS
+        return torch.where(held == BLOCK_TOKENS - 1, BLOCK_TOKENS, BLOCK_TOKENS - 1 - held).to(positions.dtype)
+    if isinstance(positions, numbers.Integral) and not isinstance(positions, bool):
+        return slot_window_limit(int(positions))
+    if isinstance(positions, bool) or not hasattr(positions, "__iter__"):
+        raise TypeError(f"gated_delta_product_window_limit: positions must be an int, a sequence of ints or an integer tensor, got {type(positions).__name__}")
+    return [slot_window_limit(int(position)) for position in positions]

@@ -91,7 +91,9 @@ step's own kernel rows above their chains on compute capability 10.0 (``_step_ro
 rows of a pass and the head's quantise entry for one sequence (``native``, ``fe-entries``), and the library's 4-bit
 multiply for the down projection at every row count of a pass and for the head (``native``).  The head of a pass runs
 on the last row of every sequence: a plan of a pass resolves its blocks at one row per sequence
-(``model.PromptPass.tokens_of``).
+(``model.PromptPass.tokens_of``).  Above 64 rows the gate / up of a pass has an INTERIM row, ``GATE_UP_INTERIM_ROW``:
+the same entry in one launch, 65 to ``PASS_ROWS`` rows, in place of the chain -- the decode step's kernel over a grid
+of its token tiles, which a kernel written for the rows of a pass replaces by a change of that one row.
 
 The drafter's call behind a prompt pass has a table of its own too, ``DRAFT_WRITE_PROVIDERS``: one row per block of the
 call (``wiring.draft_write``: the calls of a draft pass up to its cache write), in every stack, at up to
@@ -950,7 +952,9 @@ def _block_row(sequences: int, tokens: int) -> ProviderRow:
     )
 
 
-def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), tokens=(2, None), classes=("cc10.0",), keep=lambda row: True) -> list[ProviderRow]:
+def _step_rows(
+    block: str, last=None, first: int = 2, sequences=(1, None), tokens=(2, None), classes=("cc10.0",), keep=lambda row: True, beyond=None
+) -> list[ProviderRow]:
     """The decode step's kernel rows of ``block`` as rows of a prompt pass, in the step's order: each is its row of
     ``PROVIDERS`` in key, stack, band, form, call sites and widths, so a pass calls the entry as the step does and is held
     to the step's band.  A fallback row of the step is no row of a pass: the chain of a pass is :func:`_pass_row`'s.
@@ -961,16 +965,29 @@ def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), token
     does not ask the next one when that row's entry declines, so the rows of a block with one row per token tile must not
     overlap.  ``last``: the last row count of the row, where the entry serves another count of rows than its row of the
     step claims; only for a block with ONE kernel row.  ``keep``: which kernel rows of the step a pass takes.  No record
-    of the step is one of a pass, and no row of a pass is gated on batch invariance.  ``ValueError`` for a wrong table:
-    ``last`` where the block has not exactly one kernel row, and a row that is left without a row count."""
+    of the step is one of a pass, and no row of a pass is gated on batch invariance.
+
+    ``beyond``: a row count above the last kernel row's own, up to which a pass is served by ONE ROW MORE behind the
+    step's -- that last row once more, in key, stack, band, form and widths, for the row counts above its own.  It is
+    for an entry that runs more rows than its last row of the step claims on the form of that row and in one launch
+    (the gate / up entry: a grid of its widest token tile); the row is the last of the list, its range starts one row
+    above the step's last and overlaps none, and what it serves says ``one launch``.
+
+    ``ValueError`` for a wrong table: ``last`` where the block has not exactly one kernel row, a row that is left
+    without a row count, and ``beyond`` at or below the last row count of the step's rows."""
     kept = [row for row in PROVIDERS[block] if not row.fallback and keep(row)]
     if last is not None and len(kept) != 1:
         raise ValueError(f"{block}: a last row count is for a block with exactly one kernel row, found {len(kept)}")
     spans = [(max(first, row.rows[0]), min(last or row.rows[1] or PASS_ROWS, PASS_ROWS)) for row in kept]
+    lifted = len(kept) if beyond is not None else None  # the index of the one row more
+    if beyond is not None:
+        if not kept or beyond <= spans[-1][1]:
+            raise ValueError(f"{block}: a row beyond the step's rows starts above their last row count, found {beyond:,}")
+        kept, spans = [*kept, kept[-1]], [*spans, (spans[-1][1] + 1, min(beyond, PASS_ROWS))]
     few, most = sequences
     among = "" if (few, most) == (1, None) else f", sequences {few:,}" + ("" if most == few else " or more" if most is None else f"-{most:,}")
     rows = []
-    for row, (low, high) in zip(kept, spans):
+    for index, (row, (low, high)) in enumerate(zip(kept, spans)):
         if low > high:
             raise ValueError(f"{block}: the row of {row.key} ends at {high:,} rows and is left without a row count where a pass row starts at {low:,}")
         # as the step's rows say it: one row of several of an entry names the range of all of them, so a decline says what
@@ -984,7 +1001,7 @@ def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), token
                 sequences=(few, most),
                 tokens=tuple(tokens),
                 rows=(low, high),
-                serves=f"rows {low:,}-{high:,}{whole}{among}",
+                serves=f"rows {low:,}-{high:,}{whole}{among}" + (", one launch" if index == lifted else ""),
                 measured=(),
                 batch_invariant=(),
             )
@@ -1008,9 +1025,11 @@ def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), token
 #: call is the block's multiply of the in-projection on that operand, a kernel of the package's matrix-multiply engine
 #: which, where the engine launches it as a dependent launch, waits at the head of every role that reads or writes global
 #: memory; what the adapter launches of PyTorch's in front of a call stands between the two where it runs.
-#: ``_GATE_UP_PASS_ROWS`` below, in a pass of 2 to 64 rows: the step's own pair with the norm in front of the MLP -- the
-#: entry takes the 4-bit operand in its own layout, in one launch, and every role of its kernel waits in front of its
-#: first read of the operand and of its scales and in front of every store; what it loads above a wait is its own weight.
+#: ``_GATE_UP_PASS_ROWS`` and ``GATE_UP_INTERIM_ROW`` below, at every row count of a pass (above 64 rows the interim
+#: row: the kernel of 33 to 64 rows over a grid of token tiles): the step's own pair with the norm in front of the MLP
+#: -- the entry takes the 4-bit operand in its own layout, in one launch, and every role of its kernel waits in front
+#: of its first read of the operand and of its scales and in front of every store; what it loads above a wait is its
+#: own weight.
 #: And ``_HEAD_QUANTIZE_PASS_ROWS`` below, at one sequence: the step's pair with the final norm -- the entry waits in
 #: front of its first read of the row; the one load in front of that wait is the layer's constant scale
 _NORM_PASS_ROWS = _step_rows("add_norm_quantize", last=PASS_ROWS)
@@ -1079,16 +1098,28 @@ _OUT_PROJECTION_GRAPH_ROWS = [
     for first in dict.fromkeys(GRAPH_OUT_FIRST.values())
 ]
 #: the MLP of a pass on the decode step's rows.  The gate / up entry serves a pass whose rows are one token tile at most
-#: -- its four rows of the step, each with its own range and token tile, from two rows --; above ``GATE_UP_TILES[-1][1]``
-#: rows the block stays on its chain: the entry's grid of token tiles reads the weight once per tile and is no measured
-#: pick there.  The down multiply is the library's at every row count of a pass (stack ``native``), on the 4-bit operand
-#: the entry hands it in the kernel's layout or the chain row by row.  Launch order: the entry signals early and the
-#: library's kernel waits in front of its first load, the decode step's pair.  In front of the entry stands the norm of
-#: the MLP: on its kernel row (``_NORM_PASS_ROWS``) the step's pair, in which the entry waits for the norm's kernel in
-#: front of its first read of the operand; on its chain launches of PyTorch's, which carry no attribute.  Behind the
-#: down multiply stands the norm of the next layer or the final norm: on its kernel row a dependent launch that waits
-#: in front of its first read of the rows, on its chain a launch of PyTorch's
-_GATE_UP_PASS_ROWS = _step_rows("mlp.gate_up")
+#: on its four rows of the step, each with its own range and token tile, from two rows.  The down multiply is the
+#: library's at every row count of a pass (stack ``native``), on the 4-bit operand the entry hands it in the kernel's
+#: layout or the chain row by row.  Launch order: the entry signals early and the library's kernel waits in front of
+#: its first load, the decode step's pair.  In front of the entry stands the norm of the MLP: on its kernel row
+#: (``_NORM_PASS_ROWS``) the step's pair, in which the entry waits for the norm's kernel in front of its first read of
+#: the operand; on its chain launches of PyTorch's, which carry no attribute.  Behind the down multiply stands the norm
+#: of the next layer or the final norm: on its kernel row a dependent launch that waits in front of its first read of
+#: the rows, on its chain a launch of PyTorch's.
+#:
+#: ``GATE_UP_INTERIM_ROW`` -- INTERIM.  Above ``GATE_UP_TILES[-1][1]`` rows, up to ``PASS_ROWS``, a pass runs the same
+#: entry in ONE launch: the entry's own grid of 64-token tiles, on the form of the step's last row -- nothing of the
+#: form, the band, the twin or the stored layout of the weight is another one, and every row count of a pass is on
+#: exactly one row.  It is the decode step's kernel at the rows of a pass and no kernel written for them: its grid
+#: reads the whole weight once per token tile, and the entry states that its form is measured for 64 rows and for no
+#: more.  The row is here so that a long pass does not run the block on its reference chain until a kernel written
+#: for the rows of a pass exists; THAT KERNEL'S ROW REPLACES THIS ONE: a change of this one name in
+#: ``PROMPT_PROVIDERS`` (and no ``beyond`` below), with the four rows of the step and the chain as they are.  Launch
+#: order at these rows: as below 65 -- it is the same compiled kernel, a dependent launch that waits in front of its
+#: first read of the operand, behind the norm's kernel row as behind its chain, and signals early; the library's
+#: multiply behind it waits in front of its first load (``native``), a chain behind it is PyTorch's launches, which
+#: start when the kernel has ended (``fe-entries``)
+*_GATE_UP_PASS_ROWS, GATE_UP_INTERIM_ROW = _step_rows("mlp.gate_up", beyond=PASS_ROWS)
 _DOWN_PASS_ROWS = _step_rows("mlp.down")
 #: the head of a pass on the decode step's rows.  A plan of a pass resolves the head at one row per sequence, the rows it
 #: is called with (``model.PromptPass.tokens_of``).  The quantise entry reads one block of memory and makes no copy: the
@@ -1144,7 +1175,7 @@ PROMPT_PROVIDERS = {
         _pass_row("torch_ref.gdn_prompt", "reference chain, the decode step's token by token"),
     ],
     "projection.fp8.out": [*_OUT_PROJECTION_PASS_ROWS, *_OUT_PROJECTION_GRAPH_ROWS, _pass_row("torch_ref.linear")],
-    "mlp.gate_up": [*_GATE_UP_PASS_ROWS, _pass_row("torch_ref.linear+torch_ref.silu_mul_quantize")],
+    "mlp.gate_up": [*_GATE_UP_PASS_ROWS, GATE_UP_INTERIM_ROW, _pass_row("torch_ref.linear+torch_ref.silu_mul_quantize")],
     "mlp.down": [*_DOWN_PASS_ROWS, _pass_row("torch_ref.linear")],
     # the layer in one call of the block where it has run: a full chunk at one sequence and at four.  The block writes the
     # chunk's keys and values into the pool of pages the decode step's preparation and attention read next, and multiplies

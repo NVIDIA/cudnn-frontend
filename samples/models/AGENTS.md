@@ -1104,6 +1104,14 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   the route on a provider stack until its kernel rows land, and the memory sentence counts it.
 - A kernel under a pass ends the byte gate at the state. Judge the call itself against its twin, and gate the ids
   the run goes on with.
+- A decode kernel that stands in for a chain at the rows of a pass, before the block has a prefill kernel of its
+  own, is an INTERIM row: named (`configs.GATE_UP_INTERIM_ROW`), in the form of the decode row it comes from with
+  nothing of it changed, on a range that overlaps no other row, and called an interim in the table's comment and in
+  the family README, with the kernel that replaces it -- which takes its one place in the table. It is checked as
+  every kernel row of a pass, at its first and its last row count, with a fault planted in rows the decode step
+  never reaches, and the launch behind it is held where the kernel signals early. A run counts it as the kernel row
+  it is. No text states a time of it. Detector, in `test/python/misc/test_model_samples_prompt_mlp_head.py`:
+  `test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up`.
 - A kernel under one block of a pass turned every byte line to `REPORTED`, and with them the hand-over of the layers
   no kernel had reached: a pass that handed over no state passed. Keep the byte gate on what stands in front of the
   first kernel of a pass, and say what stays printed behind it.
