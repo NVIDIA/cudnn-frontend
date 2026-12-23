@@ -2792,7 +2792,15 @@ def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
         return False
     if facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask:
         return False
-    return (facts.causal and facts.h_q // facts.h_kv in (4, 8, 16)) or facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q
+    g = facts.h_q // facts.h_kv
+    if (facts.causal and g in (4, 8, 16)) or facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q:
+        return True
+    if not (facts.causal and 64 % g != 0 and g <= 16):
+        return False
+    # A whole non-dividing group (64 // G tokens per tile) pays for a part-empty last tile; past 63 query rows that costs more
+    # than packing saves unless the packed launch fits one wave.
+    launch = _split_launch(caps, facts, 64, 64, 1, g)
+    return facts.s_q < 64 or launch.q_tiles * launch.heads_q * facts.b < (facts.device_sm_count or 0)
 
 
 def _sm120_paged_thd_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:

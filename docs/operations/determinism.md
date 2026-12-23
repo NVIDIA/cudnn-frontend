@@ -1317,7 +1317,9 @@ payloads, scalar scales, O, Stats and upstream gradients across batch changes;
 it compares dQ/dK/dV bytes and whole-batch Amax reductions. Cases include
 left windows, repeated/reordered/duplicated batches through 129 requests and
 changed-input CUDA Graph replay. The deterministic flag selects the same
-arithmetic. This qualification does not add MXFP8 or packed backward support.
+arithmetic. For non-reciprocal S scales, dS uses unscaled probabilities;
+the S scale pair applies to the dV path. This qualification does not add
+MXFP8 or packed backward support.
 
 The D512 MXFP8 backward pair uses the same fixed owner order, consuming
 canonical E8M0 scale bytes and independently quantized columnwise payloads.
@@ -1577,7 +1579,7 @@ warpgroup's bias slot passes sustained warm stress.
 
 This covers dense, unpaged, unsplit, unpacked forward. An FP32 bias is served
 by the D512 body, not this owner. Other runtimes and cross-GPU byte identity
-are unverified; bias backward is unsupported. The bias-free specializations of
+are unverified; the forward checks do not cover backward. The bias-free specializations of
 this template compile to identical PTX, so their earlier results are unchanged.
 
 ## SM100 additive-bias and KV-mask forward
@@ -1608,9 +1610,18 @@ replay on SM120 (cc 12.0). The M128 path also passes sustained K/V stage-refill
 stress with its result-dependent stores before stage reuse.
 
 This covers unpaged, unpacked, unsplit forward with no physical origins;
-bias backward is unsupported. SM121 execution and cross-GPU, cross-plan or
+the forward checks do not cover backward. SM121 execution and cross-GPU, cross-plan or
 cross-runtime bitwise identity remain unverified. The coverage report records
 both tested DSL compiler flavors and the original stress failure.
+
+## SM120 per-batch bias backward
+
+With `use_deterministic_algorithm=True`, `sdpa_bwd_sm120_f16_fused`
+reproduces dQ, dK, dV and per-batch dBias bytes for dense FP16 D64,
+dense FP16/BF16 D128, causal BF16 D128, and dense BF16 D128 with FP32
+dBias on SM120. A shared bias with multiple batches requires a reduction
+and is rejected in deterministic mode when dBias is requested. Batch
+invariance and SM121 execution are unverified by these replay tests.
 
 ## SM120 paged SDPA
 
@@ -1853,6 +1864,16 @@ A pass-by-value `attn_scale` is a launch argument of all three kernels. One plan
 serves every scale in [2^-64, 2^12], and for each value it writes the bytes the plan
 built with that constant writes, amax included
 ([record](../../test/python/determinism_goldens/README.md#sm100sm103-d128-mxfp8-backward-runtime-attn_scale-2026-12-15-pt)).
+
+## SM120 causal two-kernel backward
+
+With `use_deterministic_algorithm=True`, the dense FP16 D128 split on
+`sdpa_bwd_sm120_f16_fused` preserves dQ, dK and dV bytes across replays
+and changes to another batch member's dO, including partial causal tiles
+on SM120. Causal dQ launches `(H_q, B, num_q_tiles)` with reversed
+`q_block` (when `num_q_tiles <= 65535`); each dQ tile still accumulates
+keys in ascending order. This does not establish invariance across plans
+or SM121 hardware.
 
 ## SM120 packed backward
 
