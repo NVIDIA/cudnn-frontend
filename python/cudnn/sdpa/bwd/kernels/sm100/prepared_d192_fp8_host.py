@@ -121,13 +121,25 @@ FP8_AMAX = ("amax_dQ", "amax_dK", "amax_dV", "amax_dP")
 _SCALAR_GEOMETRY = ((1,), (1,))
 
 
-def workspace_layout(batch, heads, sq):
-    """Return the aligned-payload-relative delta region and the advertised allocation bytes."""
-    if any(type(n) is not int or n <= 0 for n in (batch, heads, sq)):
+def workspace_layout(batch, heads, sq, split=1, heads_kv=0, skv=0, dqk=0, dv=0):
+    """Return the aligned-payload-relative regions and the advertised allocation bytes: the fp32 delta rows over the
+    128-rounded S_q and, under a dK / dV head split, the fp32 dK then dV partial planes ``[batch * split, 128-rounded
+    S_kv, H_kv, D]``."""
+    if any(type(n) is not int or n <= 0 for n in (batch, heads, sq, split)):
         raise ValueError("dense d192 fp8 workspace dimensions must be positive integers")
+    if split > 1 and any(type(n) is not int or n <= 0 for n in (heads_kv, skv, dqk, dv)):
+        raise ValueError("the dK / dV head split requires positive KV dimensions")
     rounded = (sq + 127) // 128 * 128
-    regions = ((0, (batch, heads, rounded), (heads * rounded, rounded, 1)),)
-    total = 4 * batch * heads * rounded + WORKSPACE_SLACK
+    regions = [(0, (batch, heads, rounded), (heads * rounded, rounded, 1))]
+    total = 4 * batch * heads * rounded
+    if split > 1:
+        rows = (skv + 127) // 128 * 128
+        for d in (dqk, dv):
+            total = (total + 255) // 256 * 256
+            regions.append((total, (split * batch, rows, heads_kv, d), (rows * heads_kv * d, heads_kv * d, d, 1)))
+            total += 4 * split * batch * rows * heads_kv * d
+    regions = tuple(regions)
+    total += WORKSPACE_SLACK
     if total > 2**63 - 1:
         raise ValueError("dense d192 fp8 workspace exceeds the signed pointer range")
     return regions, total
@@ -198,6 +210,7 @@ def host(
     causal: cutlass.Constexpr[bool],
     ratio: cutlass.Constexpr[int],
     stream: driver.CUstream,
+    split: cutlass.Constexpr[int] = 1,
 ):
     q = _view(q_ptr, geometry[0])
     k = _view(k_ptr, geometry[1])
@@ -250,6 +263,8 @@ def host(
         causal,
         stream,
         ratio,
+        # Only the SM100 pair's dK / dV host takes a split; the SM120 host this module also binds does not.
+        **({"split": split, "dk_part": _scratch(payload, regions[1]), "dv_part": _scratch(payload, regions[2])} if cutlass.const_expr(split > 1) else {}),
     )
     dq_host(
         q,
@@ -277,13 +292,13 @@ def host(
     )
 
 
-def compile_host(geometry, regions, grad_dtype, causal, sm, amax_requested, dqk=192, dv=128, ratio=1, window=0, input_dtype=cutlass.Float8E4M3FN):
+def compile_host(geometry, regions, grad_dtype, causal, sm, amax_requested, dqk=192, dv=128, ratio=1, window=0, input_dtype=cutlass.Float8E4M3FN, split=1):
     """Compile from declarations only; addresses and scale remain runtime slots."""
     spec = _spec(dqk, dv, sm, False, window)
     if input_dtype == cutlass.Float8E5M2:
         spec += ("e5m2",)
     if spec != SPEC:
-        return _specialized(spec).compile_host(geometry, regions, grad_dtype, causal, sm, amax_requested, dqk, dv, ratio, window, input_dtype)
+        return _specialized(spec).compile_host(geometry, regions, grad_dtype, causal, sm, amax_requested, dqk, dv, ratio, window, input_dtype, split)
     _bind()
     head_dims = spec[:2]
     types = [input_dtype] * 5 + [cutlass.Float32] + [grad_dtype] * 3
@@ -300,6 +315,7 @@ def compile_host(geometry, regions, grad_dtype, causal, sm, amax_requested, dqk=
         bool(causal),
         int(ratio),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+        int(split),
         options=f"--enable-tvm-ffi --gpu-arch sm_{sm}a",
         cache_key=repr(
             (
@@ -315,6 +331,7 @@ def compile_host(geometry, regions, grad_dtype, causal, sm, amax_requested, dqk=
                 head_dims,
                 int(ratio),
                 int(window),
+                int(split),
             )
         ),
         symbol="frost_sdpa_bwd_sm100_d192_fp8_prepared",

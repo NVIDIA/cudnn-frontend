@@ -45,8 +45,10 @@ functional-validation stacks, by --stack alone: fe-entries, about 37 GiB on comp
 about 60 GiB on compute capability 12.x; fe-cublas, which holds a bf16 copy of every weight, about 57 GiB (about 60 GiB
 on compute capability 12.x).
 A prompt goes through the decode step, one step per prompt token, unless --prompt-route prompt-pass feeds it in prompt
-passes.  A run on that route keeps a bf16 copy of every weight a pass multiplies on beside what its stack holds: with
-the 27B checkpoint about 51 GiB of bf16 copies more on the stack native.  With draft tokens the route calls the
+passes.  A run on that route keeps a bf16 copy of every weight a reference chain of a pass multiplies on beside what
+its stack holds: with the 27B checkpoint about 15 GiB more on the stack native on compute capability 10.0 and about
+51 GiB on 10.3 and 10.7; on the stack fe-entries about 13 GiB and about 34 GiB; none on the stack fe-cublas, which
+holds a copy of every weight.  With draft tokens the route calls the
 drafter once behind every pass, on reference chains.
 With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request; its verify step is
 recorded and replayed, and so are the drafter's passes where their blocks can be recorded.  With --model it needs a draft vocabulary

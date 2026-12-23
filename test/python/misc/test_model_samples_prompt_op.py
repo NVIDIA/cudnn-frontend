@@ -1253,7 +1253,7 @@ def test_the_kernel_check_of_a_traced_pass_on_written_out_records():
         plan = passes.pass_plans[passes.pass_chunk]
         sites = census.expected(plan, passes.pass_model)
     assert len(sites) == passes.pass_model.calls_per_pass() and [site.block for site in sites].count(BLOCK) == 2
-    assert census.RELATIONS == ("exact", "fallback", "host", "engine") and census.ENGINE_IDS == ("gdn_forward", "cudnn_fe")
+    assert census.RELATIONS == ("exact", "fallback", "host", "engine") and census.ENGINE_AROUND == "cudnn_fe"
     assert census.canonical(census.Launch(ENGINE, "kernel", 0.0, 1.0)) == "gdn_forward"
     assert census.canonical(census.Launch("cudnn_kernel_cutlass_frost_gdn_decode_fused_x", "kernel", 0.0, 1.0)) == "gdn_decode_fused"
     assert census.canonical(census.Launch("cudnn_kernel_cutlass_frost_gdn_verify_fused_x", "kernel", 0.0, 1.0)) == "gdn_verify_fused"

@@ -383,7 +383,7 @@ def validate_params(
         if params.thd_varlen and not allow_paged_thd:
             raise NotImplementedError("SM120 THD queries over paged KV require the half general tile")
         if params.split_kv != 1 and not (decode_tile or allow_paged_split or (allow_thd_split and params.thd_varlen)):
-            raise NotImplementedError("SM120 paged KV split requires a decode, D512/D576 or FP8 general tile")
+            raise NotImplementedError("SM120 paged KV split requires a decode, D512/D576, FP8 general or FP16/BF16 general tile")
 
     if params.dtype_qkv not in allowed_dtypes:
         raise ValueError(f"SM120 SDPA: dtype_qkv must be one of {allowed_dtypes}; got {params.dtype_qkv}")

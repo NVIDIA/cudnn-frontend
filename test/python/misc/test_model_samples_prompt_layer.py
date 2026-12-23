@@ -971,7 +971,7 @@ def test_the_kernel_check_of_a_traced_pass_names_the_kernels_of_the_three_entrie
     names = {CONV_KERNEL: "causal_conv1d", CONV_KERNEL_SCALAR: "causal_conv1d", ENGINE: "gdn_forward", NORM_KERNEL: "gated_norm_quant_prefill"}
     for name, kernel_id in names.items():
         assert census.canonical(census.Launch(name, "kernel", 0.0, 1.0)) == kernel_id, name
-    assert census.ENGINE_IDS == ("gdn_forward", "cudnn_fe"), "the conv's kernels are accepted in the calls of a row that declares them, and nowhere else"
+    assert census.ENGINE_AROUND == "cudnn_fe", "the conv's kernels are accepted in the calls of a row that declares them, and nowhere else"
     traced = census.TracedPass.of(sites, _records(census, sites))
     assert traced.judge() == (census.PASS, []), traced.judge()
     assert traced.summary().endswith("; 2 of 2 calls of an operation with an engine of its own launched its kernels")

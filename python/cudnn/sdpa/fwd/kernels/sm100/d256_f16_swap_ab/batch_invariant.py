@@ -18,6 +18,7 @@ from cudnn import data_type
 from ..d128_f16_single_q import batch_invariant as _class
 from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole, pack_gqa_supported
 from ..d256_f16_contract import SWAP_AB, D256Geometry
+from .contract import bi_cluster_fold_decline
 
 NAME = "sdpa_fwd_sm100_bi_swap"
 QUERY_TILE = 16
@@ -116,8 +117,12 @@ def placement_mismatch(facts, knobs):
     if knobs is not None:
         if knobs.tile_m not in (None, query_tile(facts, knobs)) or knobs.tile_n not in (None, 128):
             return "the batch-invariant swap-AB placement is the 16-row tile (32-row for FP8 K/V at D256 past 16 rows) over 128-key tiles"
-        if knobs.cga not in (None, 1) or knobs.sched_policy not in (None, 0) or knobs.cluster_reduce:
+        if knobs.cga not in (None, 1) or knobs.sched_policy not in (None, 0):
             return "the batch-invariant swap-AB placement runs one-CTA units on the direct grid"
+        if knobs.cluster_reduce:
+            reason = cluster_fold_decline(facts, knobs)
+            if reason is not None:
+                return reason
         if knobs.kv_chunk_split:
             if knobs.kv_chunk_split == 2 and not persistent_domain(facts):
                 return "KV_CHUNK_SPLIT=2 (the persistent walk) serves a split, unwindowed, unmasked graph over TMA-loaded pages on a known SM count"
@@ -126,6 +131,21 @@ def placement_mismatch(facts, knobs):
         elif (knobs.split_kv or 1) != 1:
             return "the batch-invariant class splits KV only by absolute chunk (KV_CHUNK_SPLIT=1)"
     return None
+
+
+def cluster_fold_decline(facts, knobs):
+    """Why this plan cannot fold its chunks inside the launch (``CLUSTER_K_REDUCE=1``), or None."""
+    from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
+
+    return bi_cluster_fold_decline(
+        device_cc=facts.device_cc,
+        split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1,
+        kv_chunk_split=knobs.kv_chunk_split or 0,
+        d_v=facts.d_v,
+        gathered=bool(facts.has_paged_kv) and facts.page_size in BI_GATHER_PAGES,
+        low_bit_kv=not facts.uniform_dtype,
+        o_scale=facts.kv_descale_v_t is not None,
+    )
 
 
 @dataclass(frozen=True)

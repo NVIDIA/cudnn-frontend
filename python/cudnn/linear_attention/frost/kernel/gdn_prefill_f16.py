@@ -381,7 +381,7 @@ def make_bars(cfg) -> GdnPrefillBars:
             alloc(cfg.smem_gate_stages),
             try_wait=True,
             stages=cfg.smem_gate_stages,
-            init_count=(CG0_THREADS if cfg.tinv_source == "gmem" else CG0_THREADS // 2) + CG1_THREADS,
+            init_count=CG0_PLUS_CG1,
             producer=Producer.THREAD,
         ),
         mb_state_acc_ready=MBarrier(
@@ -2123,7 +2123,7 @@ def cg0_pair(
             col = (k // 4) * 2 + (k % 2)
             decay_t_a.append(cute.math.exp2(a_row_cumsumlog - a_cumsumlog_cols[col], fastmath=True) if is_lower else mask_zero)
     if cutlass.const_expr(cfg.expand_num > 1):
-        a_chunk_idx = compute_start + pair_i * 2 + (cutlass.Int32(0) if pair_half == 1 else cutlass.Int32(1))
+        a_chunk_idx = compute_start + pair_i * 2 + (cutlass.Int32(0) if pair_half == 1 else cutlass.Int32(1 if have_m1 else 0))
         block_chunk = a_chunk_idx % cutlass.Int32(cfg.expand_num)
         block_slot = (a_chunk_idx // cutlass.Int32(cfg.expand_num)) % cutlass.Int32(cfg.smem_gate_stages)
         prefix_index = block_chunk - cutlass.Int32(1) if block_chunk >= 1 else cutlass.Int32(0)
@@ -2143,11 +2143,11 @@ def cg0_pair(
                 decay_t_a[u * num_vals + k] = (
                     cute.math.exp2(token_cumsum[row_idx] - a_cumsumlog_cols[col], fastmath=True) if chunk_col <= token_slot[row_idx] else mask_zero
                 )
-        if do_a and (block_chunk == cutlass.Int32(cfg.expand_num - 1) or a_chunk_idx == write_end - 1):
-            bars.mb_gate_cumsum_done[block_slot].arrive()
+        for member in cutlass.range_constexpr(2 if have_m1 else 1):
+            member_chunk = compute_start + pair_i * 2 + member
+            if member_chunk % cutlass.Int32(cfg.expand_num) == cutlass.Int32(cfg.expand_num - 1) or member_chunk == write_end - 1:
+                bars.mb_gate_cumsum_done[(member_chunk // cutlass.Int32(cfg.expand_num)) % cutlass.Int32(cfg.smem_gate_stages)].arrive()
     if cutlass.const_expr(cfg.output_first):
-        # The gate warp refills the stages behind these arrives, and the A member's decay tile may be placed behind them:
-        # the first release takes the words that tile reads.  The KK member's tile was stored in front of every release.
         consume_then_arrive(bars.mb_gate_done[gate0_idx], (a_cumsumlog_rows, a_cumsumlog_cols), rz)
     else:
         bars.mb_gate_done[gate0_idx].arrive()

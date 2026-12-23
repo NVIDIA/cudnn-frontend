@@ -20,7 +20,11 @@ convolution inputs of v (3 x 64 per head), k (3 x 128) and q (128), the beta inp
   ``o * silu(z)``, RMS norm over a head's 64 channels, times the weight; every row of a call whose offsets do not
   partition its rows is NaN (the recurrence computed none).  The state blocks leave each sequence's last three
   convolution inputs in its slot: the row of token ``t`` of a sequence lies at index ``t % 3``, so a one-token call
-  writes one row and moves none.
+  writes one row and moves none.  A slot of ``3 + num_spec_tokens`` rows holds that many inputs, token ``t`` at index
+  ``t % rows``: a window call leaves its drafts' inputs there, and the call behind it, which starts behind the tokens
+  that were kept, finds its three rows in front by position, whatever was dropped.  In a window call the first restart
+  block of each sequence passes the sequence's accepted count on to the recurrence, or 0 (which the recurrence
+  refuses) where the call starts further behind the tokens the slot holds than the slot's rows reach.
 
 A token's bytes depend on its own rows, the three rows in front of it and the parameters only: every product, sum and
 reduction is a pinned instruction in a fixed order, so a row is the same in any batch and under any cut of its
@@ -220,6 +224,8 @@ def sequence_of(token, mCu, n_seqs):
 def frost_gdp_block_pre(
     heads: cutlass.Constexpr[int],
     stateless: cutlass.Constexpr[bool],
+    window: cutlass.Constexpr[bool],
+    state_rows: cutlass.Constexpr[int],
     mX: cute.Tensor,
     mCu: cute.Tensor,
     mPos: cute.Tensor,
@@ -235,6 +241,9 @@ def frost_gdp_block_pre(
     mBeta: cute.Tensor,
     mState: cute.Tensor,
     mSafe: cute.Tensor,
+    mOpen: cute.Tensor,
+    mAccepted: cute.Tensor,
+    mKept: cute.Tensor,
     total: I32,
     n_seqs: I32,
     n_pool: I32,
@@ -244,9 +253,9 @@ def frost_gdp_block_pre(
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
     if I32(cute.arch.block_idx()[0]) < tiles:
-        prep_rows(heads, stateless, mX, mCu, mPos, mIdx, mConvW, mConvState, mALog, mDtBias, mQ, mK, mV, mG, mBeta, total, n_seqs, n_pool, run)
+        prep_rows(heads, stateless, state_rows, mX, mCu, mPos, mIdx, mConvW, mConvState, mALog, mDtBias, mQ, mK, mV, mG, mBeta, total, n_seqs, n_pool, run)
     else:
-        restart_rows(heads, stateless, mPos, mIdx, mState, mCu, mSafe, total, n_seqs, I32(mState.shape[0]), tiles)
+        restart_rows(heads, stateless, window, state_rows, mPos, mIdx, mState, mCu, mSafe, mOpen, mAccepted, mKept, total, n_seqs, I32(mState.shape[0]), tiles)
 
 
 frost_gdp_block_pre.set_name_prefix("cudnn", remove_cutlass_symbol=False)
@@ -256,6 +265,7 @@ frost_gdp_block_pre.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 def prep_rows(
     heads: cutlass.Constexpr[int],
     stateless: cutlass.Constexpr[bool],
+    state_rows: cutlass.Constexpr[int],
     mX,
     mCu,
     mPos,
@@ -328,9 +338,9 @@ def prep_rows(
                     for tap in cutlass.range_constexpr(TAPS - 1):
                         back = local - I32(TAPS - 1 - tap)  # the row of the tap in the call's rows of the sequence
                         in_call = (back >= I32(0)) and (token >= I32(TAPS - 1 - tap))  # offsets that do not partition the rows read no row in front of the call
-                        row = position + I64(back)  # the tap's row of the sequence: the slot holds it at ``row % 3``
+                        row = position + I64(back)  # the tap's row of the sequence: the slot holds it at ``row % rows``
                         kept = held and (local >= I32(0)) and (local < I32(TAPS - 1 - tap)) and (row >= I64(0))  # nor a row outside the slot
-                        ring = (row - (row // I64(TAPS - 1)) * I64(TAPS - 1)) if kept else I64(0)
+                        ring = (row - (row // I64(state_rows)) * I64(state_rows)) if kept else I64(0)
                         a_held = a_state + ring * state_bytes
                         a_tap = (a_x - I64(TAPS - 1 - tap) * row_bytes) if in_call else (a_held if kept else a_x)
                         for word in ld_global_v4(a_tap, I32):
@@ -385,8 +395,26 @@ def prep_rows(
 
 
 @cute.jit
-def restart_rows(heads: cutlass.Constexpr[int], stateless: cutlass.Constexpr[bool], mPos, mIdx, mState, mCu, mSafe, total, n_seqs, n_pool, tiles):
-    """A restart block of ``pre``: a zero state for its (sequence, head) at position 0; the first one checks the offsets."""
+def restart_rows(
+    heads: cutlass.Constexpr[int],
+    stateless: cutlass.Constexpr[bool],
+    window: cutlass.Constexpr[bool],
+    state_rows: cutlass.Constexpr[int],
+    mPos,
+    mIdx,
+    mState,
+    mCu,
+    mSafe,
+    mOpen,
+    mAccepted,
+    mKept,
+    total,
+    n_seqs,
+    n_pool,
+    tiles,
+):
+    """A restart block of ``pre``: a zero state for its (sequence, head) at position 0; the first one checks the offsets,
+    and in a window call a sequence's first one its accepted count."""
     tidx = I32(cute.arch.thread_idx()[0])
     tile, cb, _ = cute.arch.block_idx()
     block = (I32(tile) - tiles) * I32(conv_channels(heads) // KEY_DIM + 1) + I32(cb)
@@ -416,6 +444,16 @@ def restart_rows(heads: cutlass.Constexpr[int], stateless: cutlass.Constexpr[boo
     if cutlass.const_expr(not stateless):
         if seq < n_seqs:
             slot = I64(mIdx[seq])
+            if cutlass.const_expr(window):
+                if (head == I32(0)) and (tidx == I32(0)):
+                    # the slot's rows hold the three inputs in front of a position at most ``rows - 3`` tokens back
+                    position = I64(mPos[seq])
+                    inside = (slot >= I64(0)) and (slot < I64(n_pool))
+                    a_header = mOpen.iterator.toint() + (slot if inside else I64(0)) * I64(mOpen.stride[0])
+                    held = nvvm.inline_ptx("ld.global.b64 $0, [$1];", write_only_types=[I64], read_only_args=[a_header])
+                    reach = I64(state_rows - (TAPS - 1))
+                    near = (position <= I64(0)) or (not inside) or (held < I64(0)) or (position > held) or (held - position <= reach)
+                    mKept[seq] = I32(mAccepted[seq]) if near else I32(0)
             if (I64(mPos[seq]) == I64(0)) and (slot >= I64(0)) and (slot < I64(n_pool)):
                 a_row = mState.iterator.toint() + (slot * I64(mState.stride[0]) + I64(head) * I64(mState.stride[1]) + I64(tidx) * I64(mState.stride[2])) * I64(
                     4
@@ -429,6 +467,7 @@ def restart_rows(heads: cutlass.Constexpr[int], stateless: cutlass.Constexpr[boo
 def frost_gdp_block_post(
     heads: cutlass.Constexpr[int],
     stateless: cutlass.Constexpr[bool],
+    state_rows: cutlass.Constexpr[int],
     mO: cute.Tensor,
     mX: cute.Tensor,
     mWeight: cute.Tensor,
@@ -465,7 +504,7 @@ def frost_gdp_block_post(
             st_global_v4(mOut.iterator.toint() + (I64(token) * I64(width) + I64(c0)) * I64(2), words, I32)
     else:
         if cutlass.const_expr(not stateless):
-            # a state block: the rows of a sequence's last three tokens of the call, each to ``row % 3`` of its slot
+            # a state block: the rows of a sequence's last tokens of the call, as many as its slot holds, each to ``row % rows``
             parts = cutlass.const_expr(-(-conv_channels(heads) // STATE_CHANNELS))
             block = (I32(tile) - tiles) * I32(heads) + I32(head)
             seq = block // I32(parts)
@@ -482,10 +521,10 @@ def frost_gdp_block_post(
                     a_x = mX.iterator.toint() + I64(width + c0) * I64(2)
                     a_state = mConvState.iterator.toint() + (slot * I64(mConvState.stride[0]) + I64(c0)) * I64(2)
                     state_bytes = I64(mConvState.stride[1]) * I64(2)
-                    phase = I32(start - (start // I64(TAPS - 1)) * I64(TAPS - 1))  # no sum with the position: it could wrap
-                    for back in cutlass.range_constexpr(TAPS - 1):
+                    phase = I32(start - (start // I64(state_rows)) * I64(state_rows))  # no sum with the position: it could wrap
+                    for back in cutlass.range_constexpr(state_rows):
                         if length > I32(back):
-                            ring = I64((phase + (length - I32(1 + back)) % I32(TAPS - 1)) % I32(TAPS - 1))
+                            ring = I64((phase + (length - I32(1 + back)) % I32(state_rows)) % I32(state_rows))
                             words = ld_global_v4(a_x + I64(bound - I32(1 + back)) * row_bytes, I32)
                             st_global_v4(a_state + ring * state_bytes, words, I32)
 
@@ -497,6 +536,8 @@ frost_gdp_block_post.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 def pre_host(
     heads: cutlass.Constexpr[int],
     stateless: cutlass.Constexpr[bool],
+    window: cutlass.Constexpr[bool],
+    state_rows: cutlass.Constexpr[int],
     mX: cute.Tensor,
     mCu: cute.Tensor,
     mPos: cute.Tensor,
@@ -512,6 +553,9 @@ def pre_host(
     mBeta: cute.Tensor,
     mState: cute.Tensor,
     mSafe: cute.Tensor,
+    mOpen: cute.Tensor,
+    mAccepted: cute.Tensor,
+    mKept: cute.Tensor,
     total: I32,
     n_seqs: I32,
     n_pool: I32,
@@ -521,7 +565,33 @@ def pre_host(
     stream: cuda.CUstream,
 ) -> None:
     frost_gdp_block_pre(
-        heads, stateless, mX, mCu, mPos, mIdx, mConvW, mConvState, mALog, mDtBias, mQ, mK, mV, mG, mBeta, mState, mSafe, total, n_seqs, n_pool, run, tiles
+        heads,
+        stateless,
+        window,
+        state_rows,
+        mX,
+        mCu,
+        mPos,
+        mIdx,
+        mConvW,
+        mConvState,
+        mALog,
+        mDtBias,
+        mQ,
+        mK,
+        mV,
+        mG,
+        mBeta,
+        mState,
+        mSafe,
+        mOpen,
+        mAccepted,
+        mKept,
+        total,
+        n_seqs,
+        n_pool,
+        run,
+        tiles,
     ).launch(grid=(tiles + restart_tiles, conv_channels(heads) // KEY_DIM + 1, 1), block=(PREP_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
@@ -529,6 +599,7 @@ def pre_host(
 def post_host(
     heads: cutlass.Constexpr[int],
     stateless: cutlass.Constexpr[bool],
+    state_rows: cutlass.Constexpr[int],
     mO: cute.Tensor,
     mX: cute.Tensor,
     mWeight: cute.Tensor,
@@ -544,7 +615,7 @@ def post_host(
     stream: cuda.CUstream,
 ) -> None:
     tiles = cute.ceil_div(total, TOKENS)
-    frost_gdp_block_post(heads, stateless, mO, mX, mWeight, mOut, mCu, mPos, mIdx, mConvState, total, n_seqs, n_pool, tiles).launch(
+    frost_gdp_block_post(heads, stateless, state_rows, mO, mX, mWeight, mOut, mCu, mPos, mIdx, mConvState, total, n_seqs, n_pool, tiles).launch(
         grid=(tiles + state_tiles, heads, 1), block=(NORM_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL
     )
 
@@ -565,6 +636,9 @@ PRE_BUFFERS = (
     "beta",
     "state",
     "cu_safe",
+    "open_chunk",
+    "accepted",
+    "kept",
 )
 POST_BUFFERS = ("o", "x", "norm_weight", "out", "cu_safe", "positions", "state_indices", "conv_state")
 ALIGNED = ("x", "conv_weight", "conv_state", "q", "k", "v", "o", "norm_weight", "out", "state")
@@ -580,21 +654,26 @@ def views(buffers, names):
     return placed
 
 
-def build_block(buffers, *, heads, device, stream, stateless=False):
-    """Compile (cached per head count, dtypes, ranks and device) the ``pre`` and ``post`` launches over ``buffers``
-    (``PRE_BUFFERS`` and ``POST_BUFFERS``)."""
+def build_block(buffers, *, heads, device, stream, stateless=False, window=False):
+    """Compile (cached per head count, dtypes, ranks, build, rows of a slot's convolution state and device) the ``pre`` and
+    ``post`` launches over ``buffers`` (``PRE_BUFFERS`` and ``POST_BUFFERS``).  ``window``: the build of a window call, whose
+    ``pre`` reads ``open_chunk`` and ``accepted`` and writes ``kept``; the other builds read none of the three.  The rows of
+    ``conv_state`` are a constant of the build: the row of a token is its index modulo them."""
     names = tuple(dict.fromkeys(PRE_BUFFERS + POST_BUFFERS))
-    disk_key = (int(heads), bool(stateless), tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in names))
+    state_rows = TAPS - 1 if stateless else int(buffers["conv_state"].shape[1])
+    disk_key = (
+        int(heads), bool(stateless), bool(window), state_rows, tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in names),
+    )  # fmt: skip
     key = (*disk_key, int(device))
     if key not in block_cache:
         options = "--enable-tvm-ffi --opt-level 2"
         a_stream = cuda.CUstream(int(stream))
         pre = compile_cached(
-            pre_host, int(heads), bool(stateless), *views(buffers, PRE_BUFFERS), I32(1), I32(1), I32(1), I32(1), I32(1), I32(1), a_stream,
+            pre_host, int(heads), bool(stateless), bool(window), state_rows, *views(buffers, PRE_BUFFERS), I32(1), I32(1), I32(1), I32(1), I32(1), I32(1), a_stream,
             cache_key=repr((__name__, "pre", disk_key)), symbol="frost_la_gdp_block_pre_f16", options=options,
         )  # fmt: skip
         post = compile_cached(
-            post_host, int(heads), bool(stateless), *views(buffers, POST_BUFFERS), I32(1), I32(1), I32(1), I32(1), a_stream,
+            post_host, int(heads), bool(stateless), state_rows, *views(buffers, POST_BUFFERS), I32(1), I32(1), I32(1), I32(1), a_stream,
             cache_key=repr((__name__, "post", disk_key)), symbol="frost_la_gdp_block_post_f16", options=options,
         )  # fmt: skip
         block_cache[key] = (pre, post)

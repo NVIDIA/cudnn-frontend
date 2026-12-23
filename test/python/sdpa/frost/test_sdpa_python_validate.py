@@ -20,7 +20,7 @@ import pytest
 
 import cudnn
 from cudnn.engines import manifest
-from frost_test_utils import requires_sm80
+from frost_test_utils import requires_blackwell, requires_sm80
 
 pytestmark = pytest.mark.L0
 
@@ -517,3 +517,21 @@ def test_paged_mxfp8_descale_k_must_match_the_pool(frost_candidate):
 def test_paged_mxfp8_descale_v_scales_the_page_rows(frost_candidate):
     with pytest.raises(ValueError, match="Descale_V s_scale dimension too small"):
         _paged_mxfp8_graph(sf_v_s_scale=2).validate()
+
+
+@pytest.mark.parametrize("skv", [256, 4096])
+@pytest.mark.parametrize("orientation", ["rowwise", "columnwise"])
+@pytest.mark.parametrize("validator", [pytest.param("python", marks=pytest.mark.cpu_only_test), pytest.param("classic", marks=requires_blackwell)])
+def test_mxfp8_bwd_descale_v_is_rowwise(request, validator, orientation, skv):
+    """``sdpa_mxfp8_backward``'s ``descale_v`` is V's along-d scale (dP = dO V^T); the forward's along-s V scale shape
+    is refused at validate() by both validators, so its bytes are never read as along-d scales."""
+    from test_sdpa_bwd_mxfp8_sm100 import _build_graph, _sf_dims
+
+    request.getfixturevalue("frost_candidate" if validator == "python" else "no_candidates")
+    b, h, d = 1, 2, 128
+    sf_v = _sf_dims(b, h, skv, d)[0 if orientation == "rowwise" else 1]
+    if orientation == "rowwise":
+        _build_graph(b, h, h, 256, skv, d, sf_v_dims=sf_v)
+    else:
+        with pytest.raises(ValueError, match="Descale_V must be the rowwise"):
+            _build_graph(b, h, h, 256, skv, d, sf_v_dims=sf_v)

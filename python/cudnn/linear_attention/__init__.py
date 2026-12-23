@@ -11,6 +11,7 @@ _LAZY_EXPORTS = {
     "gated_delta_net_v2": ("cudnn.linear_attention.ops", "gated_delta_net_v2"),
     "gated_delta_product": ("cudnn.linear_attention.ops", "gated_delta_product"),
     "gated_delta_product_open_chunk_size": ("cudnn.linear_attention.ops", "gated_delta_product_open_chunk_size"),
+    "gated_delta_product_window_limit": ("cudnn.linear_attention.ops", "gated_delta_product_window_limit"),
     "gated_delta_product_train_state_rows": ("cudnn.linear_attention.ops", "gated_delta_product_train_state_rows"),
     "gated_delta_product_train_state_slots": ("cudnn.linear_attention.ops", "gated_delta_product_train_state_slots"),
     "gated_delta_net_summary": ("cudnn.linear_attention.ops", "gated_delta_net_summary"),

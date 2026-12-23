@@ -187,8 +187,9 @@ the mean and the root evaluated in fp64, and writes the cache through its access
 it is handed as a host integer.  Per call:
 
 * a query element that is not rotated: within one bf16 unit of the twin's, the unit taken at the larger magnitude;
-* a rotated one: inside that unit plus ``|cos|`` and ``|sin|`` times one unit of its two normalised operands (each may be
-  one unit off in the kernel; the twin keeps that part per element, ``torch_ref.prepare_rows``);
+* a rotated one: inside that unit plus ``|cos|`` times one unit of the normalised operand the cosine multiplies and
+  ``|sin|`` times one unit of the one the sine multiplies -- the two operands change places between the rotary halves
+  -- (each may be one unit off in the kernel; the twin keeps that part per element, ``torch_ref.prepare_rows``);
 * the gate rows: the twin's bytes;
 * the cache: the key rows at the positions of the call held as the query rows are, against the key rows the twin wrote;
   their value rows the twin's bytes; and every other byte of the pool the byte the twin's pool has -- a row the kernel
@@ -253,9 +254,10 @@ largest distance of a default run is a few 1e-4 to a few 1e-3), and it is not wh
 element.  The cap is one unit for each of the two gates of a head.
 
 What the band tolerates: such a move of one head at one step.  It is an event, not a state of the head: the reference starts
-every call from the provider's state, so the move is seen once.  Measured over runs of this sample with two to eight layers,
-the worst cell of a run had about 0.1 % of its output bytes different and about 0.01 % of its state outside 1e-4, a tenth of
-what the band allows.  What it still catches: a value head of one sequence that is wrong at every step, from two of its 128
+every call from the provider's state, so the move is seen once.  Measured on runs of this sample with four layers and
+with one and four sequences, the worst cell of a run had up to about 0.5 % of its output bytes different, half of what
+the band allows, and under 0.01 % of its state outside 1e-4, less than a tenth of it.
+What it still catches: a value head of one sequence that is wrong at every step, from two of its 128
 output bytes or 0.1 % of its state's elements on; a NaN anywhere; any error of the wiring or of an operand's layout (with the
 beta and alpha rows exchanged, 23 % of the output bytes were equal, a tenth of the state was within 1e-4 and the largest
 distance was 0.99); a write to the null slot; and any element beyond the cap.  One wrong output byte of one head at every
@@ -405,7 +407,7 @@ BLOCK_ACROSS = 2.0**-7 + 2.0**-6
 #: the largest distance of an element of those outputs against ``BLOCK_ABSOLUTE`` -- no page validates that number for
 #: these rows at the rows of a pass, and one bf16 step of a value from 4 on is wider than it
 #: (``BLOCK_COSINE`` and ``BLOCK_ABSOLUTE`` are the two names above: one value each, for every kernel row of a pass they hold)
-ROW_WISE_BANDS = ("bf16_rounding", "row_quantize_fp4", "swiglu_fp4")
+ROW_WISE_BANDS = ("bf16_rounding", "row_quantize_fp4", "swiglu_fp4", "add_norm_quant")
 #: the bands of ``ROW_WISE_BANDS`` whose calls write 4-bit codes with their block scales and no bf16 output.  The bar of a
 #: pass is the same one, ``BLOCK_COSINE``, held on the rows the codes stand for (``_code_rows``): the cosine of every
 #: dequantised row against the same row of the twin's.  The distance of an element is the band's own statement there,
@@ -457,9 +459,9 @@ BANDS = {
     ),
     "attention_prepare": (
         "against the preparation at the kernel's rounding points (the norm's mean and root in fp64): every query element that is not rotated within one "
-        "bf16 unit at the larger magnitude, every rotated one inside that unit plus |cos| and |sin| times one unit of its two normalised operands; the gate "
-        "rows bitwise; in the cache, the key rows at the positions of the call held as the query rows, their value rows and every other byte of the pool "
-        "bitwise; every value finite"
+        "bf16 unit at the larger magnitude, every rotated one inside that unit plus |cos| times one unit of the normalised operand the cosine multiplies "
+        "and |sin| times one unit of the one the sine multiplies; the gate rows bitwise; in the cache, the key rows at the positions of the call held as "
+        "the query rows, their value rows and every other byte of the pool bitwise; every value finite"
     ),
     "attention_bf16_weights": (
         "against the reference chain before its rounding to bf16 (chain = sum p v over the attended rows under their softmax weights p, spread = sum p |v|, "
@@ -832,6 +834,15 @@ def _smallest(counts: torch.Tensor, total: int, layer: int) -> Tuple[float, str]
     return float(counts.flatten()[at]) / max(total, 1), f"layer {layer}, sequence {sequence}, value head {head}"
 
 
+def _release(twin) -> None:
+    """Behind a judged call: a twin that keeps tensors of the call for its band and says how to drop them (``release``)
+    drops them.  A twin is kept by its block and the block by the plan of its step or of its pass size, so what it
+    kept would stay allocated as long as the session has that plan -- once per pass size a prompt was fed in."""
+    release = getattr(twin, "release", None)
+    if release is not None:
+        release()
+
+
 class BlockTap:
     """The hook of a checked pass: runs the provider block, then the reference block and -- with more than one sequence -- the
     provider block on one sequence alone (sequence ``step`` modulo the count), each from the same state, and restores the
@@ -904,8 +915,11 @@ class BlockTap:
             self._load(holders, before)
             if hasattr(ref, "anchor"):  # a reference block that follows a kernel through a step of several tokens: handed what the kernel left
                 ref.anchor = after
-            ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))  # a copy made now is dropped here
-            self._judge(stats, compared, _tensors(ref.compared(ref_out)), after, self._save(holders), layer, ref)
+            try:
+                ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))  # a copy made now is dropped here
+                self._judge(stats, compared, _tensors(ref.compared(ref_out)), after, self._save(holders), layer, ref)
+            finally:  # also where the comparison raises
+                _release(ref)
         if alone:
             s = self.step % self.plan.sequences
             first, last = s * self.plan.tokens, (s + 1) * self.plan.tokens  # the rows of sequence s in a step: one per token it is fed
@@ -1378,13 +1392,16 @@ class PassTap:
         after = BlockTap._save(holders)
         BlockTap._load(holders, before)
         handed = operands if self.on_demand is None else self.on_demand.operands(operands)
-        ref_out = ref(*handed)
-        ref_compared = _tensors(ref.compared(ref_out))
-        BlockTap._judge(stats, compared, ref_compared, after, BlockTap._save(holders), layer, ref)
-        if row.band in ROW_WISE_BANDS:
-            _judge_rows(stats, compared, ref_compared)
-        if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
-            _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
+        try:
+            ref_out = ref(*handed)
+            ref_compared = _tensors(ref.compared(ref_out))
+            BlockTap._judge(stats, compared, ref_compared, after, BlockTap._save(holders), layer, ref)
+            if row.band in ROW_WISE_BANDS:
+                _judge_rows(stats, compared, ref_compared)
+            if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
+                _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
+        finally:  # every bar of the call is judged, or the comparison raised: what the twin kept for it has the rows of the pass
+            _release(ref)
         if self.forced != "reference":  # the pass goes on from what the block left; with the reference's, from what the chain left
             BlockTap._load(holders, after)
         elif not (ref is chain or getattr(ref, "returns_chain", False)):  # a twin at the kernel's rounding points: the chain itself, from the same state
@@ -2153,7 +2170,10 @@ def run_checks(
     serves a block of the passes, the passes fed again run under :class:`PassTap`: every call of that block is
     judged in the band of its row against its twin, from the state the pass left, on ``blocks`` lines of their own
     (``the prompt's passes:``); a kernel row of the plan of a pass that was fed again, of a block the pass calls, and of
-    which no call was judged fails the run on such a line, by the block's name (``_unjudged``).  Where such a call
+    which no call was judged fails the run on such a line, by the block's name (``_unjudged``).  That count is of
+    block names over all the passes fed again: one judged call of a block pays for its name, whatever the layer and
+    the size of its pass, and a row of band ``same`` and a part of one token owe nothing (``_unjudged`` states the
+    reach); it is asked of a session of the route that kept a prompt, and of no other.  Where such a call
     writes a pool of pages -- an attention layer in one call, on the
     gated attention block -- the rows of its positions are kept once, as the call left them, and read again behind
     the prompt, in front of the first step: the line **cache rows** holds them byte for byte in these passes, which
@@ -2615,7 +2635,18 @@ def _unjudged(session: Session, parts: Sequence[tuple], held: PassTap) -> str:
     where it owed nothing more.  A block that a prompt pass calls (the wiring of the pass) and that the plan of a pass
     among ``parts`` serves with a kernel row -- the hook's own rule, a row with a band of its own; a part of two tokens
     or more is one pass -- is owed a judged call of the hook (``held.stats``).  The two are read apart, from the plans
-    and from the hook: a pass whose calls did not reach the hook is held to nothing, and prints no line of a block."""
+    and from the hook: a pass whose calls did not reach the hook is held to nothing, and prints no line of a block.
+
+    **The reach of the count.**  It counts block NAMES over one feed, the parts ``parts`` under the hook ``held``: the
+    kernel rows of the plans the session keeps for the sizes of those parts, each name once, and ONE call of a block
+    that the hook judged, in any pass of the feed, pays for its name.  It ends there, and does not count how many
+    calls of a block were judged, at which layers, in which passes or at which size of pass: a block whose calls were
+    judged in the passes of one size and in no pass of another is not named, nor is one judged at one layer of
+    several -- the count of calls on the block's line is lower then, and no line of these checks holds it to a
+    number.  Owed nothing: a row of band ``same``, whatever serves it (the hook calls that block as it is); a row
+    the plan keeps for a block that no pass of the model calls; a part of one token, a decode step, which reads no
+    plan of a pass; a plan of a size this feed did not feed, and a size of which the session keeps no plan.  Whether
+    a judged call is inside its band is the verdict of the block's own line, not of this count."""
     called = {block for block, _ in session.pass_model.wiring()}
     plans = [session.pass_plans[tokens] for tokens in dict.fromkeys(tokens for _, tokens in parts if tokens > 1) if tokens in session.pass_plans]
     owed = dict.fromkeys(name for plan in plans for name, row in plan.rows.items() if name in called and row.band != "same")
@@ -2818,7 +2849,9 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
       line per block and the band's text, as a run prints them.  Under the line of an attention layer on the gated
       attention block: the smallest cosine of one row of a call against the chain's row, with its place
       (``BlockStats.rows_line``; printed, never gated).  A kernel row of the plan of a pass, of a block the pass calls,
-      of which the hook judged no call fails the comparison on a line of this name, by the block's (``_unjudged``).
+      of which the hook judged no call fails the comparison on a line of this name, by the block's (``_unjudged``):
+      counted by block name over all the passes of the held feed, so one judged call of a block pays for its name
+      at every layer and every size of pass (``_unjudged`` states the reach).
     * **gate values** -- only where a row makes the gate values of a linear-attention layer in ONE call of the chain's
       function for the rows of a pass: those values against the chain's, token by token, element for element, with
       the count compared (``_gate_value_lines``).  A line of bytes: zero values may differ.
@@ -3566,7 +3599,8 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
       replay.  A kept row does not read what a rejected token wrote; no rounding separates the two replays on any stack.
     * **acceptance** -- with ``scheduled`` (the count each step was scheduled to keep, as :func:`forced_drafts` drafts
       it): every step in front of the first near-tie among the compared rows kept its scheduled count, and every count
-      from 0 to ``draft_tokens`` was kept at least once.
+      from 0 to ``draft_tokens`` was kept at least once.  Where the first step holds such a near-tie no step was held
+      to its schedule: the line is then REPORTED, never PASS, and still fails on a count that was never kept.
 
     For a session with a drafter the first replay runs the drafter's passes as the session runs them, and a shadow run
     beside it writes them out from books of its own, at the row counts the session launches them at (:class:`_Shadow`).
@@ -3841,7 +3875,8 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
         if stop < steps:
             text += f" (the comparison ends at step {stop + 1}: a near-tie among its compared rows)"
         text += f"; every count from 0 to {T - 1} was kept at least once" if not never else f"; never kept: {', '.join(never)}"
-        lines.append(f"  acceptance        {text}    {_verdict(acceptance_ok)}")
+        # a near-tie in the first step: no step was held to its schedule, so the half that was checked is no pass of the line
+        lines.append(f"  acceptance        {text}    {'REPORTED' if acceptance_ok and stop == 0 else _verdict(acceptance_ok)}")
     for name, block in session.plan.items():
         if getattr(block, "batch_note", ""):
             lines.append(f"    {name}: {block.batch_note}")
@@ -3893,7 +3928,10 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
     lines compare are passes of reference chains: the byte lines keep their gate.  Behind them:
 
     * **blocks of a pass** -- one line per side that called a kernel row, with the line of every block, and the band's
-      text once; and a line that fails per side whose plans have a kernel row of which no call was judged.
+      text once; and a line that fails per side whose plans have a kernel row of which no call was judged.  That line
+      starts with the size of the side's passes (``the passes of up to N tokens per sequence:``), and its count is
+      the side's own: by block name over all the passes of that side, whatever their sizes (``_unjudged`` states
+      the reach).
     * **gate values** -- one line per side whose row makes the gate values of a layer in one call of the chain's
       function: byte for byte against the chain's token by token, as in ``prompt_checks``.
     * **hand-over** -- the same prompt once more in the larger passes as the run feeds it (the kernel rows' own results
