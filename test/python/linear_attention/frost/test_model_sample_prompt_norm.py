@@ -245,7 +245,8 @@ def _judged_rows(out, rows, linear=True):
     attention block where the table names it for the attention layer, the blocks of the MLP and of the head the table
     names on a kernel row (``area._pass_rows_behind``), the rows of the two projections by what the table names for them
     and by the rows of the pass (``area._pass_graph_blocks``: the in-projection's entry in a pass of up to 32 rows and
-    the graph behind it; the graph of the out-projection from 64 rows) and the MLP's gate / up's in a pass of up to 64.
+    the graph behind it; the graph of the out-projection from 64 rows).  The MLP's gate / up's entry is among the blocks
+    the table names, at every row count of a pass.
     ``linear``: the model has a linear-attention layer.  One without it calls neither the recurrence nor its
     projections: the table still names their rows, and no call is judged in them."""
     lines = out.splitlines()
@@ -297,10 +298,11 @@ def _a_pass_holds(out, sequences, calls, layers, linear=True):
 def test_a_prompt_pass_of_one_sequence_runs_its_norms_on_the_decode_entry():
     """One sequence, a prompt of 2 tokens -- the smallest pass -- and one of 1,024: each one pass of four layers, nine calls of
     the entry at five of its six sites, beside the recurrence on its operation, the attention layer on the gated
-    attention block and the head's quantise on its entry -- and, in the pass of 2 rows, beside the in-projection and the
-    MLP's gate / up on the decode step's rows, which a pass of up to 32 rows and one of up to 64 have; in the pass of
-    1,024 rows beside the two projections on the graph the sample builds.  The count of kernel rows is the plan's of
-    each pass, read from the run's own table (``_judged_rows``)."""
+    attention block, the head's quantise on its entry and the MLP's gate / up on its entry -- in the pass of 2 rows on
+    the row of its token tile, in the pass of 1,024 rows on its interim row -- and, in the pass of 2 rows, beside the
+    in-projection on the decode step's row, which a pass of up to 32 rows has; in the pass of 1,024 rows beside the two
+    projections on the graph the sample builds.  The count of kernel rows is the plan's of each pass, read from the
+    run's own table (``_judged_rows``)."""
     cases = [[2], [1024]]
     out = _passes(1, cases)
     assert f"the row of {BLOCK}: {KEY}, band {BAND}, form (('PDL', True), ('PDL_RELEASE', True))" in out, "the step's row, in the step's launch form"
@@ -326,8 +328,8 @@ def test_the_first_norm_of_a_model_that_starts_with_an_attention_layer_is_the_si
     """A model of one layer, an attention layer: its first norm starts the residual stream at the site of an attention layer
     -- the form no pass of the published order calls.  Three calls of the entry a pass; the model calls neither the
     recurrence nor its projections, so the other kernel rows judged are the gated attention block, where the run's
-    table names it for that layer, the head's quantise entry and, in these passes of up to 64 rows, the MLP's gate / up
-    entry."""
+    table names it for that layer, the head's quantise entry and the MLP's gate / up entry, in these passes on the
+    rows of its token tiles."""
     cases = [[2], [64]]
     out = _passes(1, cases, layers=1, which=", one attention layer")
     frost_routing.measured(

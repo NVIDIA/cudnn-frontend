@@ -495,8 +495,8 @@ def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_ch
     # ... and the projections of a linear-attention layer, at both sizes: both on the graph the sample builds where the run's table of a pass
     # names it for them, the out-projection alone on the library's row where the table names that
     rows = len(on_rows) + (2 if area._pass_has_the_graph_rows(lines) else with_library) + on_the_block + len(behind)
-    # the count of the plan of a pass, as the cells of the route take it (``_pass_judged_rows``): the same at both sizes, neither has the
-    # gate / up's row
+    # the count of the plan of a pass, as the cells of the route take it (``_pass_judged_rows``): the same at both sizes, each with the
+    # gate / up's entry among ``behind`` (its interim row)
     graph = area._pass_graph_blocks(lines)  # the projections that table names the graph for
     assert rows == area._pass_judged_rows(on_rows, with_library, "native", 8192, on_the_block, behind, graph), "the kernel rows of the plan of the one pass"
     assert rows == area._pass_judged_rows(

@@ -4398,7 +4398,7 @@ _STRUCTURED_OPS = {
             "open_chunk",
             "positions",
         ),
-        keyword_inputs=("open_piece", "train_states"),
+        keyword_inputs=("num_accepted_tokens", "open_piece", "train_states"),
         attrs=(
             "num_householder",
             "scale",

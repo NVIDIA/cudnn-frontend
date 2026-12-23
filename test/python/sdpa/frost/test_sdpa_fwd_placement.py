@@ -172,6 +172,26 @@ def test_a_trail_only_row_leads_where_a_generated_entry_says_so(monkeypatch, ent
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)], ids=lambda d: f"d{d[0]}x{d[1]}")
+def test_dense_override_graphs_put_every_frost_plan_ahead_of_the_backend(monkeypatch, cc, dims):
+    """Correctness, not timing: on these parts every FROST plan of a dense causal override-enabled half graph, the
+    trail-only rows included, ranks ahead of the backend's block, whatever a table entry or hand rule says of the shape."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    facts = _facts(b=1, h_q=16, h_kv=16, s_q=65536, s_kv=65536, d_qk=dims[0], d_v=dims[1], device_cc=cc, shape_overrides=True, causal=True)
+    for spec in ENGINE_SPECS:
+        assert placement.place(spec, facts) == placement.LEAD, spec.name
+    monkeypatch.setattr(placement_table, "lookup", Mock(return_value=False))
+    ours = [PlanConfig(_OFFERED[_SM100], object()), PlanConfig(_OFFERED["sdpa_fwd_prefill_sm80_later_parts"], object())]
+    monkeypatch.setattr(heuristics, "recommend", Mock(return_value=ours))
+    assert heuristics.propose("A", facts, _OFFERED) == ours + [BACKEND]
+    for outside in (dict(shape_overrides=False), dict(device_cc=(9, 0)), dict(thd=True), dict(has_paged_kv=True, page_size=16), dict(causal=False)):
+        assert not placement._backend_misreads_dense_overrides(replace(facts, **outside)), outside
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 @pytest.mark.parametrize("verdict", [placement.LEAD, placement.TRAIL])
 def test_propose_preserves_recommendations_and_places_one_marker(monkeypatch, recommendations, kind, verdict):
@@ -1442,6 +1462,27 @@ def test_sm90_d128_declined_graphs_trail(monkeypatch, over, want):
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm90_f16_three_wg")
     shape = dict(b=8, d_qk=128, d_v=128, dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0), device_sm_count=132, causal=True, bottom_right=True)
     assert placement.place(spec, _facts(**{**shape, **over})) == want
+
+
+@pytest.mark.L0
+def test_sm90_bounded_thd_lists_the_multi_q_owner_and_leads_loose_declarations_behind_engine_9():
+    """A THD graph with shape overrides gets the SM90 multi-Q owner listed; it leads once the declared batch reaches the threshold
+    behind the backend engine that pays per declared batch entry, and is monotone in the declared batch."""
+    owner = "sdpa_fwd_sm90_d128_multi_q"
+    offered = {owner: _OFFERED[owner]}
+    graph = dict(h_q=32, h_kv=8, s_q=1024, s_kv=1024, thd=True, padded=True, shape_overrides=True, device_cc=(9, 0), device_sm_count=132)
+    lead_b = placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_B
+
+    def order(b, engine):
+        plans = heuristics.propose("A", _facts(b=b, backend_lead_engine=engine, **graph), offered)
+        assert [p.engine_id for p in plans if not is_backend_block(p)] == [_OFFERED[owner]], plans
+        return is_backend_block(plans[-1])
+
+    leads = [order(b, 9) for b in (1, lead_b // 2, lead_b - 1, lead_b, 4 * lead_b)]
+    assert leads == sorted(leads) and leads[-1] and not leads[0]
+    assert order(lead_b - 1, 9) is False and order(lead_b, 9) is True
+    assert order(4 * lead_b, 8) is False
+    assert heuristics.propose("A", _facts(b=4 * lead_b, backend_lead_engine=9, **{**graph, "shape_overrides": False}), offered) == []
 
 
 @pytest.mark.L0

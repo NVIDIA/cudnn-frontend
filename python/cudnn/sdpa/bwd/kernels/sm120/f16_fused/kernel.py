@@ -28,8 +28,8 @@ Support:
 * Causal masks (top-left or bottom-right), right-band-widened causal
   (window_size_right), sliding-window masks, and padding masks.
 * Additive bias ([1|B, H, S_Q, S_KV], post-scale pre-softmax), optionally
-  with a dBias output (fp32 red.add accumulator; a broadcast batch dim
-  reduces over B for free, so dBias is non-deterministic when B > 1).
+  with a dBias output. A batch-broadcast reduction uses unordered fp32
+  atomics; a per-batch gradient writes directly without atomics.
 * LSE input as the natural-log forward stats, fp32 (B, H, S_Q), in any
   non-broadcast layout.
 * Any dense io layout whose head dim is innermost-contiguous and whose
@@ -41,8 +41,9 @@ of this module): every backward call launches ``dot`` (delta =
 rowsum(dO*O), which also zeroes the dq_accum workspace), ``main`` (the
 fused five-GEMM pass writing dK/dV), and ``cvt`` (dq_accum fp32 -> the dQ
 io dtype). GQA adds ``reduce``, a dSink_token output adds ``dsink``, and a
-dBias output adds ``dbias_cvt`` (fp32 accumulator -> the io dtype; an fp32
-dBias output doubles as the accumulator and needs no convert).
+batch reduction into an io-dtype dBias adds ``dbias_cvt``. Per-batch dBias
+outputs (io dtype or fp32) store directly without an fp32 accumulator or
+convert kernel, and skip zero-initialization when no mask can skip tiles.
 
 Deterministic dQ comes in two flavors. The relay (default) keeps the
 fused chain and orders the dq_accum adds per q-tile with turn counters.
@@ -124,11 +125,17 @@ def _red_add_f32x2(ptr, v0: cutlass.Float32, v1: cutlass.Float32) -> None:
 
 
 @cute.jit
-def _red_add_f32(ptr, v0: cutlass.Float32) -> None:
-    prims.inline_ptx(
-        "red.global.add.f32 [$0], $1;",
-        read_only_args=[ptr, v0],
-    )
+def _write_dbias(dst: cute.Tensor, index, value: cutlass.Float32, reduce_batch: cutlass.Constexpr[bool]) -> None:
+    ptr = dst.iterator.raw_ptr() + index
+    if cutlass.const_expr(reduce_batch):
+        prims.inline_ptx("red.global.add.f32 [$0], $1;", read_only_args=[ptr, value])
+    else:
+        # Match red.global.add.f32 into +0, including flush-to-zero for subnormal inputs.
+        rounded = prims.inline_ptx("add.rn.ftz.f32 $0, $1, 0f00000000;", write_only_types=[cutlass.Float32], read_only_args=[value])
+        if cutlass.const_expr(dst.element_type == cutlass.Float32):
+            ptr.store(rounded)
+        else:
+            ptr.store(rounded.to(dst.element_type))
 
 
 @cute.jit
@@ -511,7 +518,7 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         seq_q_lens: Optional[cute.Tensor],  # [B] int32 per-batch Q lengths; None unless seq_q_lens_present
         seq_kv_lens: Optional[cute.Tensor],  # [B] int32 per-batch KV lengths; None unless seq_kv_lens_present
         bias: Optional[cute.Tensor],  # [1|B, H_Q, S_Q, S_KV] additive bias (contiguous); None unless bias_present
-        dbias_accum: Optional[cute.Tensor],  # [1|B, H_Q, S_Q, S_KV] fp32 dBias accumulator; None unless dbias_present
+        dbias_dst: Optional[cute.Tensor],  # [1|B, H_Q, S_Q, S_KV] dBias output or fp32 accumulator
         tma_q_desc: cutlass.GridConstant[cuda.TensorMap],
         tma_k_desc: cutlass.GridConstant[cuda.TensorMap],
         tma_v_desc: cutlass.GridConstant[cuda.TensorMap],
@@ -754,7 +761,7 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                 else:
                     bias_hq_base = (batch * H_Q + q_head) * (S_Q * S_KV)
             if cutlass.const_expr(self.dbias_present):
-                dbias_ptr = dbias_accum.iterator.raw_ptr()
+                dbias_reduce = dbias_dst.shape[0] != q.shape[0]
             # LSE for the first (highest) q-block: per-thread direct loads at
             # this thread's C-fragment rows
             math_warp = warp
@@ -1118,14 +1125,14 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                                 db_k1_ok = db_k0 + 1 < S_KV
                             if db_q0_ok:
                                 if db_k0_ok:
-                                    _red_add_f32(dbias_ptr + db_row0, acc_dp[off + 0])
+                                    _write_dbias(dbias_dst, db_row0, acc_dp[off + 0], dbias_reduce)
                                 if db_k1_ok:
-                                    _red_add_f32(dbias_ptr + db_row0 + 1, acc_dp[off + 1])
+                                    _write_dbias(dbias_dst, db_row0 + 1, acc_dp[off + 1], dbias_reduce)
                             if db_q8_ok:
                                 if db_k0_ok:
-                                    _red_add_f32(dbias_ptr + db_row8, acc_dp[off + 2])
+                                    _write_dbias(dbias_dst, db_row8, acc_dp[off + 2], dbias_reduce)
                                 if db_k1_ok:
-                                    _red_add_f32(dbias_ptr + db_row8 + 1, acc_dp[off + 3])
+                                    _write_dbias(dbias_dst, db_row8 + 1, acc_dp[off + 3], dbias_reduce)
                 cute.arch.barrier(barrier_id=1, number_of_threads=256)
 
                 if cutlass.const_expr(self.det_2k):
@@ -1498,7 +1505,7 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         seq_q_lens: Optional[cute.Tensor],
         seq_kv_lens: Optional[cute.Tensor],
         bias: Optional[cute.Tensor],
-        dbias_accum: Optional[cute.Tensor],
+        dbias_dst: Optional[cute.Tensor],
         softmax_scale_log2: cutlass.Float32,
         attn_scale: cutlass.Float32,
         stream: cuda_driver.CUstream,
@@ -1530,7 +1537,7 @@ class SM120FusedMultiHeadAttentionFP16Backward:
             seq_q_lens,
             seq_kv_lens,
             bias,
-            dbias_accum,
+            dbias_dst,
             tma_q_desc,
             tma_k_desc,
             tma_v_desc,
@@ -1648,7 +1655,7 @@ def compile(  # noqa: A001
     skv_r = ceil_div(skv, ROW_ROUND) * ROW_ROUND
     dq_scratch = region((b, qh, sq, skv_r), 2) if det_2k else region((b * sq_r * qh * d_qk,), 4)
     dq_sem = None if det_2k else region((b * qh * ceil_div(sq, 32),), 4)
-    dbias = region((bias_batch, qh, sq, skv), 4) if PARAMS.dbias_present and not PARAMS.dbias_is_fp32 else None
+    dbias = region((bias_batch, qh, sq, skv), 4) if PARAMS.dbias_present and not PARAMS.dbias_is_fp32 and bias_batch != b else None
     dk_ws = region((b, skv, qh, d_qk), 2) if has_gqa else None
     dv_ws = region((b, skv, qh, d_v), 2) if has_gqa else None
     dq_gemm = None

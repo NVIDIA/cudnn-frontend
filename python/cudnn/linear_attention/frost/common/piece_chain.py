@@ -69,6 +69,7 @@ LENGTH_RULE_PIECE_TOKENS = 8192
 ANCHOR_LO = 2048
 ANCHOR_HI = 8192
 ANCHOR_SWITCH = 32768
+TRAIN_MAX_TOKENS = ANCHOR_HI + ANCHOR_LO - 1  # a train_states sequence ends in front of the anchored schedule's second boundary
 CHAIN_MIN_UNITS_PER_PIECE = 4
 CHAIN_MIN_MEAN_TOKENS = 2048
 DV_SPLIT_TILES = 2

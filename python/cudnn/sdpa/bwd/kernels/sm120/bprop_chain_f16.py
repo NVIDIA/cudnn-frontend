@@ -48,9 +48,12 @@ class SM120DetDqGemmKernel:
     """Deterministic dQ GEMM over the main kernel's dS workspace.
 
     Q-stationary: one CTA per ``q_tile`` rows (grid ``(num_q_tiles, H_q,
-    B)``), streaming (K tile, dS panel) pairs in ascending kv order through
-    a 2-stage TMA pipeline; dQ accumulates in registers and stores directly
-    in the io dtype (no atomics, no fp32 workspace, no convert kernel).
+    B)`` when dense, or ``(H_q, B, num_q_tiles)`` with reversed ``q_block``
+    when causal and ``num_q_tiles <= 65535`` so the longest tiles across
+    all heads and batches launch first), streaming (K tile, dS panel) pairs
+    in ascending kv order through a 2-stage TMA pipeline; dQ accumulates in
+    registers and stores directly in the io dtype (no atomics, no fp32
+    workspace, no convert kernel).
     """
 
     def __init__(
@@ -158,13 +161,22 @@ class SM120DetDqGemmKernel:
         DQ_COL_FRAGS = D // 8
 
         tidx, _, _ = cute.arch.thread_idx()
-        q_block, q_head, batch = cute.arch.block_idx()
+        S_Q = dq.shape[1]
+        n_q_tiles = ceil_div(S_Q, Q_TILE)
+        if cutlass.const_expr(self.is_causal):
+            if cutlass.const_expr(n_q_tiles <= 65535):
+                q_head, batch, q_block = cute.arch.block_idx()
+            else:
+                q_block, q_head, batch = cute.arch.block_idx()
+            # Later query tiles visit more keys. Start them first across all heads and batches.
+            q_block = n_q_tiles - 1 - q_block
+        else:
+            q_block, q_head, batch = cute.arch.block_idx()
         lane = cute.arch.lane_idx()
         warp = cute.arch.warp_idx()
         g_lane = lane // 4
         p_lane = lane % 4
 
-        S_Q = dq.shape[1]
         S_KV = k.shape[1]
         H_Q = dq.shape[2]
         H_KV = k.shape[2]
@@ -240,8 +252,7 @@ class SM120DetDqGemmKernel:
             else:
                 num_kv_blocks_warp = num_kv_blocks
 
-            kv_block = cutlass.Int32(0)
-            while kv_block < num_kv_blocks:
+            for kv_block in cutlass.range(num_kv_blocks, unroll=1):
                 stage = kv_block % STAGES
                 sK_stage = sK.subview(stage * self.k_tile_elems)
                 sDS_stage = sDS.subview(stage * self.ds_tile_elems)
@@ -265,7 +276,6 @@ class SM120DetDqGemmKernel:
                 # Order generic-proxy sK/sDS reads before barrier 2 releases
                 # the stage to TMA refill on the next iteration (Rule 11).
                 cute.arch.fence_proxy("async.shared", space="cta")
-                kv_block += 1
 
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_launch_dependents()
@@ -305,8 +315,12 @@ class SM120DetDqGemmKernel:
         box_ds = (1, 1, self.q_tile, self.ds_chunk_elems)
         tma_ds_desc = cuda.create_tensor_map_tiled_from_view(ds_ws, box_dims=box_ds, stride_order=(3, 2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
         n_q_tiles = ceil_div(dq.shape[1], self.q_tile)
+        if cutlass.const_expr(self.is_causal and n_q_tiles <= 65535):
+            grid = (dq.shape[2], dq.shape[0], n_q_tiles)
+        else:
+            grid = (n_q_tiles, dq.shape[2], dq.shape[0])
         self.kernel(k, ds_ws, dq, tma_k_desc, tma_ds_desc, attn_scale).launch(
-            grid=(n_q_tiles, dq.shape[2], dq.shape[0]),
+            grid=grid,
             block=(self.threads, 1, 1),
             stream=stream,
             min_blocks_per_mp=self.min_blocks,

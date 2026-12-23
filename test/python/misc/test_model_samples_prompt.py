@@ -317,7 +317,9 @@ def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
     batch-invariance gate of the step -- and no fallback row of the step.  Every row keeps its own range of rows: the
     rows of the gate / up entry stay one per token tile, a part is the row's of its tile, and behind the last tile, on
     another GPU class and in the two reference stacks it is the chain's.  A last row count other than the step's is
-    asked for by name and refused where a block has several kernel rows, as is a row left without a row count."""
+    asked for by name and refused where a block has several kernel rows, as is a row left without a row count.  One
+    row more behind the step's rows -- the last of them once more, for the row counts above its own -- is asked for
+    by name too (``beyond``), and refused where it would start inside the step's rows."""
     from model_samples.blocks import DeviceFacts, select_row
     from model_samples.qwen_dense import QwenDense, configs
 
@@ -380,6 +382,24 @@ def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
         configs._step_rows("add_norm_quantize", last=most, keep=lambda row: False)
     with pytest.raises(ValueError, match=r"mlp\.gate_up.*without a row count"):
         configs._step_rows("mlp.gate_up", first=tiles[0].rows[1] + 1)
+
+    # one row more behind the step's, asked for by name: the last kernel row once more, for the row counts above its own
+    *as_they_were, more = configs._step_rows("mlp.gate_up", beyond=most)
+    assert [row.rows for row in as_they_were] == [row.rows for row in tiles] and more.rows == (widest + 1, most)
+    assert dataclasses.replace(more, rows=tiles[-1].rows, serves=tiles[-1].serves) == tiles[-1], "the step's last row in every other field: its form, its band"
+    assert more.serves == f"rows {widest + 1}-{most:,} of 2-{most:,}, one launch" and all(row.serves.endswith(f" of 2-{most:,}") for row in as_they_were)
+    assert [
+        dataclasses.replace(row, serves=of_step.serves) for row, of_step in zip(as_they_were, tiles)
+    ] == tiles, "the step's rows: what they serve names the whole range"
+    assert [selected(tokens) for tokens in (widest, widest + 1, most)] == [tiles[-1], chain, chain], "the table of this cell has no such row"
+    below = configs._step_rows("mlp.gate_up", beyond=widest + 1)[-1]  # the least such row: one row count
+    assert below.rows == (widest + 1, widest + 1) and below.serves == f"rows {widest + 1}-{widest + 1} of 2-{widest + 1}, one launch"
+    assert configs._step_rows("mlp.gate_up", beyond=most + 1)[-1].rows == (widest + 1, most), "no row of a pass is above the rows of a pass"
+    for wrong in (widest, 1):
+        with pytest.raises(ValueError, match=r"mlp\.gate_up: a row beyond the step's rows starts above their last row count"):
+            configs._step_rows("mlp.gate_up", beyond=wrong)
+    with pytest.raises(ValueError, match=r"add_norm_quantize: a row beyond the step's rows starts above their last row count"):
+        configs._step_rows("add_norm_quantize", keep=lambda row: False, beyond=most)
 
 
 # ---------------------------------------------------------------------- the plan of a pass
@@ -469,7 +489,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "projection.fp8.out": [out_key, graph_key],
         "attention.prompt": [block_key, block_key],
         "add_norm_quantize": [norm_key],
-        "mlp.gate_up": ["fe.swiglu_fp4_decode"] * len(configs.GATE_UP_TILES),
+        "mlp.gate_up": ["fe.swiglu_fp4_decode"] * (len(configs.GATE_UP_TILES) + 1),  # the step's four rows and the interim row behind them
         "mlp.down": ["flashinfer.mm_fp4"],
         "output_head.quantize": ["fe.row_quantize_fp4_decode"],
         "output_head": ["flashinfer.mm_fp4_head"],
@@ -486,7 +506,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
                 served["projection.fp8.out"] = graph_key
             elif stack == "native":
                 served["projection.fp8.out"] = out_key
-            served.update({"mlp.gate_up": "fe.swiglu_fp4_decode"} if rows <= configs.GATE_UP_TILES[-1][1] else {})
+            served["mlp.gate_up"] = "fe.swiglu_fp4_decode"  # at every row count of a pass: the step's rows, the interim row above them
             served.update({"output_head.quantize": "fe.row_quantize_fp4_decode"} if sequences == 1 else {})
         if stack == "native":
             served.update({"mlp.down": "flashinfer.mm_fp4", "output_head": "flashinfer.mm_fp4_head"})
@@ -1548,13 +1568,16 @@ def test_the_table_and_the_memory_arithmetic_of_a_session_with_a_pass(monkeypatc
     routed, plain = sessions["native", ROUTE], sessions["native", "decode-step"]
     assert routed._pass_bytes(1) == 3 * full.prompt_record_bytes(4, 4) + full.pass_bytes(4, 256)
     assert routed._pass_bytes(2) - routed._pass_bytes(1) == full.prompt_record_bytes(4, 4), "a second reference stack: one record more"
-    # ... but the two the library multiplies on in the step AND in every pass: the down multiply's and the head's stay on their stored format
-    assert set(routed.uncopied_weights()) == {"mlp.down", "output_head"} < set(plain.uncopied_weights()), "a bf16 copy of every weight a chain of a pass reads"
+    # ... but those a kernel multiplies on in the step AND in every pass: the down multiply's and the head's (the library), and the
+    # gate / up's (the entry: up to 64 rows on the step's rows, above them on the interim row) stay on their stored format
+    assert (
+        set(routed.uncopied_weights()) == {"mlp.gate_up", "mlp.down", "output_head"} < set(plain.uncopied_weights())
+    ), "a bf16 copy of every weight a chain of a pass reads"
     copies = full.memory_bytes(4, 600, **routed._kept(), **routed._paged()) - full.memory_bytes(4, 600, **plain._kept(), **plain._paged())
     assert needs["native", ROUTE] - needs["native", "decode-step"] == routed._pass_bytes(1) + copies
     assert (
-        38 < copies / (1 << 30) < 40
-    ), "the published model: the copies the chains of a pass still read (51 to 52 GiB with the down multiply's and the head's)"
+        14 < copies / (1 << 30) < 16
+    ), "the published model: the copies the chains of a pass still read (51 to 52 GiB with the gate / up's, the down multiply's and the head's)"
 
 
 @pytest.mark.cpu_only_test

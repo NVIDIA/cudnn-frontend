@@ -18,7 +18,9 @@ Where the call's k and v rows lie as the slot's do (dense, token-major), the two
 (``single``): its first block from the slot's rows when the slot phase would run, every later token from the call's rows
 (the plan's late maps, ``common/thd.py``), so a call launches one forward where it launched two.
 
-``enter`` runs in front of the forwards: it checks each position against the slot's header, appends the call's rows
+``enter`` runs in front of the forwards: it checks each position against the slot's header (a window call's against
+the row's window word and the call's accepted counts: such a call may start behind tokens the slot holds, which it
+drops), appends the call's rows
 that the open block takes to the slot, writes the two phases' token counts (``cu``), sequence plans and pool rows,
 packs the gates and betas each phase reads and leaves each phase's token count as the word that enables its forward.
 A sequence whose position, slot or token range is refused, or whose slot another sequence of the call names too, gets
@@ -47,7 +49,7 @@ from cudnn.frost.pdl import graph_pdl_default
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 from cudnn.frost.tile_dsl.tma import ld_global_v4, st_global_v4
 
-from ..common.gdp_slot import BLOCK_TOKENS, INVALID_POSITION, MAX_SEQUENCES, word_halves
+from ..common.gdp_slot import BLOCK_TOKENS, INVALID_POSITION, MAX_SEQUENCES, slot_tables, word_halves
 from ..common.thd import SEQ_PLAN_K, SEQ_PLAN_QO, SEQ_PLAN_QO_TOKENS, SEQ_PLAN_SKIP, SEQ_PLAN_STORE, SEQ_PLAN_V
 
 USE_PDL = graph_pdl_default()
@@ -92,12 +94,15 @@ def find_twice(lane, lo, hi, sKey, sTable, sTwice):
 
 
 @cute.jit
-def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, twice):
+def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, twice, mAccepted=None, window_word: cutlass.Constexpr[int] = 0):
     """Sequence ``b`` of the call: ``(good, slot_ok, row, position, first, length, opened, n_slot, appended, n_whole,
     n_tail)``.  ``row`` is the pool row (0 when ``state_indices[b]`` is outside the pool), ``first`` the sequence's first
     token in the call, ``n_slot`` the tokens of its slot phase, ``n_whole`` + ``n_tail`` those of the rest (whole blocks, then the tail) and ``appended`` the tokens
     of the call that the open block takes.  ``total`` is the call's token count: a sequence outside it is refused, and
-    so is one whose slot is named twice (``twice`` nonzero, :func:`find_twice`)."""
+    so is one whose slot is named twice (``twice`` nonzero, :func:`find_twice`).  With ``mAccepted`` the call is a window
+    call: the position is the slot's last window call's start plus the accepted count (while the slot holds what that
+    call left), or the count the slot holds with a count of 1; at or behind the slot's last block boundary and not
+    behind the tokens it holds."""
     position = cutlass.Int64(mPos[b])
     first_row = cutlass.Int64(mCu[b])
     end_row = cutlass.Int64(mCu[b + cutlass.Int32(1)])
@@ -113,6 +118,17 @@ def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tok
     in_call = inside
     in_range = in_call and (position >= cutlass.Int64(0)) and (position + cutlass.Int64(length) <= cutlass.Int64(max_tokens))
     matches = (position == cutlass.Int64(0)) or ((held == position) and (held_format == word))
+    if cutlass.const_expr(mAccepted is not None):
+        accepted = cutlass.Int64(mAccepted[b])
+        window = cutlass.Int64((header + window_word).load())
+        boundary = held - (held & cutlass.Int64(BLOCK_TOKENS - 1))
+        # the window word counts while the slot holds what the call that wrote it left: a later step or prefill ends that
+        stamp = cutlass.Int64((header + (window_word + 1)).load())
+        led = (window >= cutlass.Int64(0)) and (position - accepted == window) and (stamp == held)
+        # a call that starts at the count the slot holds drops nothing: 1 serves there, whatever the last call was
+        kept = (accepted >= cutlass.Int64(1)) and (led or ((position == held) and (accepted == cutlass.Int64(1))))
+        within = (held >= cutlass.Int64(0)) and (position <= held) and (position >= boundary)
+        matches = (position == cutlass.Int64(0)) or (kept and within and (held_format == word))
     good = slot_ok and in_range and matches and (twice == cutlass.Int32(0))
     opened = cutlass.Int32(position & cutlass.Int64(BLOCK_TOKENS - 1))
     tokens = opened + length
@@ -262,6 +278,7 @@ def frost_gdp_open_chunk_enter(
     mBetaSlot: cute.Tensor,
     mGateRest: Optional[cute.Tensor],
     mBetaRest: Optional[cute.Tensor],
+    mAccepted: Optional[cute.Tensor],
     row_bytes: cutlass.Int64,
     n_pool: cutlass.Int32,
     word: cutlass.Int64,
@@ -270,6 +287,7 @@ def frost_gdp_open_chunk_enter(
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
     steps, heads_k, heads_v, heads_o, d_k, d_v = geometry
+    window_word = cutlass.const_expr(slot_tables(heads_k, heads_v, heads_o).window // 8)  # the row's window word, in int64 words
     tidx = cutlass.Int32(cute.arch.thread_idx()[0])
     bidx = cutlass.Int32(cute.arch.block_idx()[0])
     num_ctas = cutlass.Int32(cute.arch.grid_dim()[0])
@@ -327,7 +345,7 @@ def frost_gdp_open_chunk_enter(
         at = b if live else cutlass.Int32(0)
         twice = sTwice[at]
         good, slot_ok, row, position, first, length, opened, n_slot, appended, n_whole, n_tail = sequence_facts(
-            at, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, twice
+            at, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, twice, mAccepted, window_word
         )
         count_slot = n_slot if live else cutlass.Int32(0)
         count_rest = (n_whole + n_tail) if live else cutlass.Int32(0)
@@ -409,7 +427,7 @@ def frost_gdp_open_chunk_enter(
     b, at, step_items = shares(tidx, bidx, num_ctas, n_seqs)
     while b < n_seqs:
         good, slot_ok, row, position, first, length, opened, n_slot, appended, n_whole, n_tail = sequence_facts(
-            b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, sTwice[b]
+            b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, sTwice[b], mAccepted, window_word
         )
         copy_tokens(at, step_items, geometry, mK, mV, mG, mBeta, mSlotK, mSlotV, mSlotBeta, mSlotG, row, row_bytes, appended, first, opened)
         start = sStart[PHASE_SLOT * MAX_SEQS + b]
@@ -443,6 +461,7 @@ frost_gdp_open_chunk_enter.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 @cute.kernel
 def frost_gdp_open_chunk_leave(
     geometry: cutlass.Constexpr,
+    window: cutlass.Constexpr[bool],
     mPos: cute.Tensor,
     mCu: cute.Tensor,
     mIdx: cute.Tensor,
@@ -471,6 +490,7 @@ def frost_gdp_open_chunk_leave(
     n_seqs = cutlass.Int32(mPos.shape[0])
     row_words = row_bytes // cutlass.Int64(8)
     steps, heads_k, heads_v, heads_o, d_k, d_v = geometry
+    window_word = cutlass.const_expr(slot_tables(heads_k, heads_v, heads_o).window // 8)
     total = cutlass.Int32(mO.shape[0])
     row_elems = cutlass.const_expr(heads_o * d_v)
     b, at, step_items = shares(tidx, bidx, num_ctas, n_seqs)
@@ -514,8 +534,22 @@ def frost_gdp_open_chunk_leave(
                     wide = wide + cutlass.Int64(step_items)
         if slot_ok and (at == cutlass.Int32(0)):
             header = mHeader.iterator.raw_ptr() + row * row_words
-            header.store((position + cutlass.Int64(length)) if good else cutlass.Int64(INVALID_POSITION))
-            (header + 1).store(word)
+            if cutlass.const_expr(window):
+                # a sequence the call brings no token keeps its slot, the tokens behind the position included; at position 0 it restarts
+                if good:
+                    if (length > cutlass.Int32(0)) or (position == cutlass.Int64(0)):
+                        header.store(position + cutlass.Int64(length))
+                        (header + 1).store(word)
+                        (header + window_word).store(position)
+                        (header + (window_word + 1)).store(position + cutlass.Int64(length))
+                else:
+                    header.store(cutlass.Int64(INVALID_POSITION))
+                    (header + 1).store(word)
+            else:
+                header.store((position + cutlass.Int64(length)) if good else cutlass.Int64(INVALID_POSITION))
+                (header + 1).store(word)
+                if good and (position == cutlass.Int64(0)) and (length > cutlass.Int32(0)):  # a restart ends the slot's window
+                    (header + window_word).store(cutlass.Int64(INVALID_POSITION))
         b = b + num_ctas
 
 
@@ -561,6 +595,7 @@ def enter_host(
     mBetaSlot: cute.Tensor,
     mGateRest: Optional[cute.Tensor],
     mBetaRest: Optional[cute.Tensor],
+    mAccepted: Optional[cute.Tensor],
     row_units: cutlass.Int32,
     n_pool: cutlass.Int32,
     word_lo: cutlass.Int32,
@@ -595,6 +630,7 @@ def enter_host(
         mBetaSlot,
         mGateRest,
         mBetaRest,
+        mAccepted,
         cutlass.Int64(row_units) * cutlass.Int64(16),
         n_pool,
         cutlass.Int64(word_hi) * cutlass.Int64(1 << 32) + cutlass.Int64(word_lo),
@@ -605,6 +641,7 @@ def enter_host(
 @cute.jit
 def leave_host(
     geometry: cutlass.Constexpr,
+    window: cutlass.Constexpr[bool],
     mPos: cute.Tensor,
     mCu: cute.Tensor,
     mIdx: cute.Tensor,
@@ -631,6 +668,7 @@ def leave_host(
     steps = geometry[0]
     frost_gdp_open_chunk_leave(
         geometry,
+        window,
         mPos,
         mCu,
         mIdx,
@@ -690,6 +728,7 @@ ENTER_BUFFERS = (
     "beta_slot",
     "gate_rest",
     "beta_rest",
+    "accepted",
 )
 LEAVE_BUFFERS = ENTER_BUFFERS[:12] + ("good", "o")
 
@@ -728,6 +767,7 @@ def build_open_chunk(buffers, *, single, device, stream, carried=False):
         leave = compile_cached(
             leave_host,
             geometry,
+            buffers["accepted"] is not None,
             *table_views(buffers, LEAVE_BUFFERS),
             *scalars,
             cutlass.Float32(0.0),

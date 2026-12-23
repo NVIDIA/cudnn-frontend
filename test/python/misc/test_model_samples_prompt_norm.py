@@ -225,14 +225,17 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
     assert step.rows[1] < configs.PASS_ROWS, "the step's row ends below a full pass: the ceiling of the pass row is its own"
     assert providers.factories()[KEY] is fe.AddNormQuantDecodeBlock
     # every kernel row of a pass that is a row of the step keeps the step row's own range from two rows on -- of a block with one row
-    # per token tile, the step's row of the same form --; the norm alone is lifted.  One row ends below its step row's end: the
+    # per token tile, the step's row of the same form --; the norm alone is lifted, and the interim row of the MLP's gate / up is one
+    # row more behind the rows of its step, from the row count behind the step row of its form.  One row ends below its step row's end: the
     # library's of the out-projection, in front of the first row count of the graph that serves the block from there.  The blocks of
     # the head are called with one row per sequence, never with the rows of the pass: their rows start at the step's one row and end
     # at or below the step's end
     for block, pass_rows in configs.PROMPT_PROVIDERS.items():
         of_step = {(r.key, r.form): r for r in configs.PROVIDERS.get(block, []) if not r.fallback}
         for r in pass_rows:
-            if (r.key, r.form) in of_step and r.band != "same" and block != BLOCK:
+            if r is configs.GATE_UP_INTERIM_ROW:
+                assert block == "mlp.gate_up" and r.rows == (of_step[r.key, r.form].rows[1] + 1, configs.PASS_ROWS), (block, r.key)
+            elif (r.key, r.form) in of_step and r.band != "same" and block != BLOCK:
                 low, high = of_step[r.key, r.form].rows
                 if block in PASS_HEAD:
                     assert r.rows[0] == low == 1 and r.rows[1] <= (high or configs.PASS_ROWS), (block, r.key)
@@ -278,15 +281,16 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
         assert f"| {title} | 129 | `{CHAIN}` | " in configs.readme_table(calls, stack, cc, **of_pass), (stack, cc)
 
 
-def test_a_pass_has_a_kernel_row_under_every_block_on_the_samples_stack_at_one_sequence_of_up_to_64_rows_and_nowhere_else():
+def test_a_pass_has_a_kernel_row_under_every_block_on_the_samples_stack_at_one_sequence_and_nowhere_else(monkeypatch):
     """The rule of the first-token line of the performance mode, read from the family's table with this row in it: the
     line names a reference chain and ends in ``not a time to first token of record`` while a block of the pass is on
     a fallback row (``loop.pass_fallbacks``).  On a stated device of compute capability 10.0, at the published widths,
     the plan of a pass has a kernel row under every block on the stack ``native`` at one sequence, at every row count
-    from 2 to 64, and the line then names every block behind ``a kernel serves`` and no chain.  It has one nowhere
-    else: from 65 rows the MLP's gate / up is on its chain alone; at two sequences or more the quantise of the head's
-    operand is on its chain; on ``fe-entries`` the library's multiplies are; the other two stacks have this block on
-    its chain."""
+    of a pass -- above 64 rows the MLP's gate / up is on its interim row --, and the line then names every block
+    behind ``a kernel serves`` and no chain.  It has one nowhere else: at two sequences or more the quantise of the
+    head's operand is on its chain; on ``fe-entries`` the library's multiplies are; the other two stacks have this
+    block on its chain.  The rule holds a pass by its last fallback row: on the table without the interim row a pass
+    of 65 rows or more keeps the gate / up on its chain alone, and the line names that chain."""
     from model_samples import blocks, loop
     from model_samples.qwen_dense import QwenDense, configs
 
@@ -298,15 +302,11 @@ def test_a_pass_has_a_kernel_row_under_every_block_on_the_samples_stack_at_one_s
 
     every = [block for block in configs.PROMPT_PROVIDERS if block not in ("embedding", "token_choice")]  # the blocks of a pass with a chain, in its order
     assert every[0] == BLOCK and len(every) == 9
-    for tokens in range(2, 65):
+    full = view.chunk(1)
+    for tokens in (*range(2, 67), 128, 1024, full):
         by = served("native", 1, tokens)
         assert by == {"kernels": every, "copies": [], "chains": []} and loop.pass_fallbacks(by) == [], f"a pass of {tokens} rows"
         assert loop.pass_blocks_text(by) == f"of a pass a kernel serves {', '.join(every)}", "every block behind the kernels, and no chain named"
-    full = view.chunk(1)
-    for tokens in (65, 66, 128, 1024, full):
-        by = served("native", 1, tokens)
-        assert loop.pass_fallbacks(by) == ["mlp.gate_up"], f"a pass of {tokens} rows: the entry of the gate / up ends at 64"
-        assert loop.pass_blocks_text(by).endswith("; a reference chain serves mlp.gate_up"), "the chain is named"
     for sequences in (2, 3, 4, 16):  # rows on either side of every row's limit, and the full chunk
         for tokens in (*range(2, 64 // sequences + 3), view.chunk(sequences)):
             assert "output_head.quantize" in loop.pass_fallbacks(served("native", sequences, tokens)), (sequences, tokens)
@@ -317,6 +317,14 @@ def test_a_pass_has_a_kernel_row_under_every_block_on_the_samples_stack_at_one_s
     for stack in ("fe-cublas", "reference"):
         for tokens in (2, 26, 64, 65, full):
             assert BLOCK in loop.pass_fallbacks(served(stack, 1, tokens)), (stack, tokens)
+    # the last fallback row of a pass decides: without the interim row the gate / up's rows end at 64, and one chain is enough
+    gate_up = "mlp.gate_up"
+    monkeypatch.setitem(configs.PROMPT_PROVIDERS, gate_up, [*configs._step_rows(gate_up), configs.PROMPT_PROVIDERS[gate_up][-1]])
+    assert loop.pass_fallbacks(served("native", 1, 64)) == []
+    for tokens in (65, 66, 128, 1024, full):
+        by = served("native", 1, tokens)
+        assert loop.pass_fallbacks(by) == [gate_up], f"a pass of {tokens} rows: the rows of the step end at 64"
+        assert loop.pass_blocks_text(by).endswith(f"; a reference chain serves {gate_up}"), "the chain is named"
 
 
 def test_a_plan_of_a_pass_declines_an_installation_without_the_entry_and_does_not_fall_to_the_chain(monkeypatch):
