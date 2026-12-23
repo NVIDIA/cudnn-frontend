@@ -29,7 +29,7 @@ _BWD_SPEC = next(sp for sp in engines_bwd_sm80.ENGINE_SPECS if sp.name == _BWD)
 
 
 def _fwd_caps(facts):
-    return next(sp for sp in engines_fwd.ENGINE_SPECS if sp.name == sm80_owner(facts.d_qk, facts.d_v, facts.has_paged_kv)).capabilities
+    return next(sp for sp in engines_fwd.ENGINE_SPECS if sp.name == sm80_owner(facts.d_qk, facts.d_v, facts)).capabilities
 
 
 def _is_sm80() -> bool:

@@ -58,11 +58,16 @@ FLAVOR_CFGS = {
 }
 
 
-def pick_flavor(d_qk: int, d_v: int, paged: bool = False) -> str:
-    """Smallest native envelope, shared by graph admission and lowering. Paged KV in the d192 envelope runs the qwen body."""
+def pick_flavor(d_qk: int, d_v: int, paged_q_rows: int | None = None) -> str:
+    """Smallest native envelope, shared by graph admission and lowering.
+
+    ``paged_q_rows`` (``half_flavor_contract.paged_q_rows``) is None for dense or THD KV; over paged KV the d192 envelope runs
+    the qwen body past ``PAGED_D192_MAX_Q_ROWS``."""
+    from cudnn.sdpa.fwd.kernels.sm80.half_flavor_contract import PAGED_D192_MAX_Q_ROWS
+
     for name, cfg in FLAVOR_CFGS.items():
         if d_qk <= cfg.D_QK and d_v <= cfg.D_V:
-            return "qwen" if paged and name == "d192" else name
+            return "qwen" if name == "d192" and paged_q_rows is not None and paged_q_rows > PAGED_D192_MAX_Q_ROWS else name
     dims = {name: (cfg.D_QK, cfg.D_V) for name, cfg in FLAVOR_CFGS.items()}
     raise ValueError(f"SM80 SDPA: no flavor envelope covers (D_QK={d_qk}, D_V={d_v}).  Supported envelopes: {dims}.")
 

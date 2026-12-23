@@ -8557,12 +8557,12 @@ _SM80_SUPPORTED_FLAVORS = ("gptoss", "llama", "dsv3", "d192", "qwen", "wide512",
 _SM80_D256_FLAVORS = ("qwen", "wide512", "mla576")
 
 
-def _sm80_pick_flavor(d_qk: int, d_v: int, paged: bool = False) -> str:
+def _sm80_pick_flavor(d_qk: int, d_v: int, paged_q_rows: Optional[int] = None) -> str:
     """Smallest kernel flavor whose ``(D_QK, D_V)`` envelope covers
     ``(d_qk, d_v)``.  Exact-match wins when both axes match; otherwise walk
     the supported flavors in ascending order and pick the first that fits.
     Raises if either head dimension exceeds the native envelopes."""
-    return _sm80_config.pick_flavor(d_qk, d_v, paged)
+    return _sm80_config.pick_flavor(d_qk, d_v, paged_q_rows)
 
 
 def _sm80_resolve_scheduler(
@@ -8942,7 +8942,9 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         part_reason = part_mismatch(self._device_cc, type(self).__name__, *(() if self._parts is None else (self._parts,)))
         self._value_error_if(part_reason is not None, f"{part_reason} on {device}")
 
-        self.flavor = _sm80_pick_flavor(d_qk, d_v, bool(self.paged))
+        from cudnn.sdpa.fwd.kernels.sm80.half_flavor_contract import paged_q_rows
+
+        self.flavor = _sm80_pick_flavor(d_qk, d_v, paged_q_rows(b, h_qo, s_qo, bool(self.paged)))
         self.flavor_d_qk, self.flavor_d_v = _SM80_FLAVOR_DIMS[self.flavor]
         _, num_warps_default, _ = _SM80_FLAVOR_KNOBS[self.flavor]
         # The shared rule (the split-KV model reads it too); explicit TILE_M requests stay intact.
