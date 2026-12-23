@@ -64,7 +64,6 @@ if (CUDNN_FRONTEND_BUILD_SAMPLES)
 endif()
 
 add_subdirectory(custom-scale)
-
 if (CUDNN_FRONTEND_BUILD_TESTS)
     add_subdirectory(test)
 endif()
