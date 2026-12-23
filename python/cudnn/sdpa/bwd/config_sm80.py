@@ -58,6 +58,8 @@ BWD_FLAVOR_DIMS = {
         ("gptoss", _fwd_config_sm80.GPTOSS_CFG),
         ("llama", _fwd_config_sm80.LLAMA_CFG),
         ("dsv3", _fwd_config_sm80.DSV3_CFG),
+        # Backward-only envelope: D160-192 heads otherwise pay the D256 body.
+        ("d192", Cfg(D_QK=192, D_V=192, TILE_KV=64, TILE_Q=64, WARPS_PER_SG=4)),
         ("qwen", _fwd_config_sm80.QWEN_CFG),
     )
 }
@@ -69,13 +71,14 @@ def d64_smem_bytes(io_bytes: int = 2) -> int:
     return (2 * D64_N_BLOCK * 64 + 4 * D64_M_BLOCK * 64 + 2 * D64_M_BLOCK * D64_N_BLOCK) * io_bytes
 
 
-def default_levers(d_qk: int):
-    """The established ``(qo_stages, dq_smem_coalesce)`` pair of the shared pipeline at ``d_qk``."""
-    return (1 if d_qk >= 256 else 2), d_qk <= 128
+def default_levers(d_qk: int, d_v: int):
+    """The established ``(qo_stages, dq_smem_coalesce)`` pair of the shared pipeline at ``(d_qk, d_v)``.
+    Two Q/dO stages fit the A100 shared-memory cap up to ``d_qk + d_v = 320``."""
+    return (1 if d_qk + d_v > 320 else 2), d_qk <= 128
 
 
 def resolved_levers(p: "TemplateParams"):
-    qo_stages, dq_smem_coalesce = default_levers(p.d_qk)
+    qo_stages, dq_smem_coalesce = default_levers(p.d_qk, p.d_v)
     return (p.qo_stages or qo_stages), (dq_smem_coalesce if p.dq_smem_coalesce is None else p.dq_smem_coalesce)
 
 
