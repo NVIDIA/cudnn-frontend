@@ -1068,6 +1068,23 @@ def runtime_scale_refusal(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requeste
     return mismatch(spec.capabilities, replace(facts, dynamic_scale=False, scale=-1.0), requested)
 
 
+def runtime_scale_refusal_args(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None) -> dict:
+    """PreparedBwdLaunch's refusal arguments: the reason, and the first other offered row that admits the graph and
+    serves any sign ("<id> (<name>)")."""
+    from cudnn.engines.manifest import offered_engine_id
+
+    refusal = runtime_scale_refusal(spec, facts, requested)
+    if refusal is None:
+        return {"scale_refusal": None}
+    for other in ENGINE_SPECS:
+        if other.name == spec.name or mismatch(other.capabilities, facts) is not None or runtime_scale_refusal(other, facts) is not None:
+            continue
+        engine_id = offered_engine_id(other.name)
+        if engine_id is not None:
+            return {"scale_refusal": refusal, "any_sign_engine": f"{engine_id} ({other.name})"}
+    return {"scale_refusal": refusal}
+
+
 def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None, api_type: str = _SM120):
     """Lower the selected SDPA backward engine through its DSL adapter.
 
@@ -1238,7 +1255,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         from types import SimpleNamespace
         from .prepared import PreparedBwdLaunch
 
-        prepared = PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested))
+        prepared = PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested))
         if sink_pass:
             from .dsink_pass import build_launch
 
@@ -1743,7 +1760,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested)),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested)),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -2128,7 +2145,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested)),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested)),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 

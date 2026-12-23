@@ -2074,6 +2074,9 @@ class SdpaFwdDsl(APIBase):
         lse_part = carver.take(lse_shape[0] * self.h_q * self.s_q_max, torch.float32).view(lse_shape)
         return o_part, lse_part
 
+    # A graph-path plan's row that admits the same graph and serves any sign, named by the refusal below (set at lowering).
+    any_sign_engine: Optional[str] = None
+
     @property
     def runtime_scale_sign(self) -> bool:
         """Whether this plan takes an execute-time attn_scale of any sign; otherwise a positive one (the kernel compiles the sign)."""
@@ -2083,7 +2086,7 @@ class SdpaFwdDsl(APIBase):
         """An execute-time attn_scale this plan serves, in natural units; ValueError otherwise."""
         scale = float(scale)
         if not self.runtime_scale_sign and not scale > 0:
-            raise positive_scale_refusal(scale, "its kernel compiles the scale's sign")
+            raise positive_scale_refusal(scale, "its kernel compiles the scale's sign", self.any_sign_engine)
         return scale
 
     def runtime_scale_arg(self, scale: float) -> float:
