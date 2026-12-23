@@ -690,7 +690,18 @@ def _grouped_gemm_glu_block_scaled_call(call: GluCall, memo_key: Optional[tuple]
     sf_dtype = sfa_tensor.dtype if is_fp8_config else None
     # use_pdl: nothing may run between the GEMM's primary and the GEMM, so no amax initialization.
     outputs = glu_block_scaled_outputs(
-        valid_m, n_full, n_out, l, c_dtype, d_dtype, sf_dtype, sf_vec_size, a_tensor.device, a_tensor.ndim == 2, generate_amax=not call.use_pdl
+        valid_m,
+        n_full,
+        n_out,
+        l,
+        c_dtype,
+        d_dtype,
+        sf_dtype,
+        sf_vec_size,
+        a_tensor.device,
+        a_tensor.ndim == 2,
+        generate_amax=not call.use_pdl,
+        current_stream=call.current_stream,
     )
     c_tensor_out, d_tensor, d_col_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor = outputs
 
@@ -942,24 +953,30 @@ def _grouped_gemm_glu_block_scaled_call(call: GluCall, memo_key: Optional[tuple]
     )
 
 
-def glu_block_scaled_outputs(valid_m, n_full, n_out, l, c_dtype, d_dtype, sf_dtype, sf_vec_size, device, canonical=False, generate_amax=True) -> TupleDict:
+def glu_block_scaled_outputs(
+    valid_m, n_full, n_out, l, c_dtype, d_dtype, sf_dtype, sf_vec_size, device, canonical=False, generate_amax=True, current_stream=None
+) -> TupleDict:
     import torch
 
-    sfd_row_tensor = sfd_col_tensor = amax_tensor = None
-    if sf_dtype is not None:
-        sfd_row_tensor, sfd_col_tensor = block_scaled_sfd_tensors(valid_m, n_out, sf_dtype, sf_vec_size, device, canonical)
-    if generate_amax and d_dtype in (torch.bfloat16, torch.float16):
-        amax_tensor = torch.full((l, 1), float("-inf"), dtype=torch.float32, device=device)
-    c_layout = row_major_layout(valid_m, n_full, canonical)
-    d_layout = row_major_layout(valid_m, n_out, canonical)
-    return TupleDict(
-        c_tensor=torch.empty_strided(*c_layout, dtype=c_dtype, device=device),
-        d_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device),
-        d_col_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device),
-        amax_tensor=amax_tensor,
-        sfd_row_tensor=sfd_row_tensor,
-        sfd_col_tensor=sfd_col_tensor,
-    )
+    # Allocate on the launch stream, like the BF16 path: the kernel accumulates into amax, so its
+    # -inf fill must be ordered before the kernel, and the caching allocator must see every output
+    # as used on the stream the kernel writes it on.
+    with _torch_stream_context(current_stream, device):
+        sfd_row_tensor = sfd_col_tensor = amax_tensor = None
+        if sf_dtype is not None:
+            sfd_row_tensor, sfd_col_tensor = block_scaled_sfd_tensors(valid_m, n_out, sf_dtype, sf_vec_size, device, canonical)
+        if generate_amax and d_dtype in (torch.bfloat16, torch.float16):
+            amax_tensor = torch.full((l, 1), float("-inf"), dtype=torch.float32, device=device)
+        c_layout = row_major_layout(valid_m, n_full, canonical)
+        d_layout = row_major_layout(valid_m, n_out, canonical)
+        return TupleDict(
+            c_tensor=torch.empty_strided(*c_layout, dtype=c_dtype, device=device),
+            d_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device),
+            d_col_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device),
+            amax_tensor=amax_tensor,
+            sfd_row_tensor=sfd_row_tensor,
+            sfd_col_tensor=sfd_col_tensor,
+        )
 
 
 def glu_block_scaled_run(
@@ -999,7 +1016,18 @@ def glu_block_scaled_run(
     """Allocate fresh outputs and execute with the current call operands."""
     if outputs is None:
         outputs = glu_block_scaled_outputs(
-            valid_m, n_full, n_out, l, c_dtype, d_dtype, sf_dtype, sf_vec_size, a_tensor.device, a_tensor.ndim == 2, generate_amax=generate_amax
+            valid_m,
+            n_full,
+            n_out,
+            l,
+            c_dtype,
+            d_dtype,
+            sf_dtype,
+            sf_vec_size,
+            a_tensor.device,
+            a_tensor.ndim == 2,
+            generate_amax=generate_amax,
+            current_stream=current_stream,
         )
     api.execute(
         a_tensor=a_tensor,

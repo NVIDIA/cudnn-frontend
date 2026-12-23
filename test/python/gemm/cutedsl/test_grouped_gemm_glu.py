@@ -634,6 +634,64 @@ def test_grouped_gemm_glu_dense_wrapper_fp8(
 
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
+def test_grouped_gemm_glu_dense_wrapper_fp4_amax_on_launch_stream(request, monkeypatch):
+    """NVFP4 with BF16 D on a launch stream other than torch's current one: the -inf amax fill is ordered before the
+    kernel on the cold call and on the memoized ones, though the current stream runs late."""
+    from cudnn import grouped_gemm_glu_wrapper_sm100
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from cuda.bindings import driver as cuda
+
+    cfg = grouped_gemm_swiglu_init(
+        request, torch.float4_e2m1fn_x2, torch.bfloat16, torch.bfloat16, "n", torch.float32, (256, 256), (2, 1), 16, torch.float8_e4m3fn
+    )
+    inputs = allocate_grouped_gemm_input_tensors(
+        n=cfg["n"],
+        k=cfg["k"],
+        l=cfg["l"],
+        group_m_list=cfg["group_m_list"],
+        ab_dtype=cfg["ab_dtype"],
+        sf_dtype=cfg["sf_dtype"],
+        sf_vec_size=cfg["sf_vec_size"],
+        m_aligned=cfg["m_aligned"],
+    )
+    kwargs = dict(
+        a_tensor=inputs["a_tensor"],
+        sfa_tensor=inputs["sfa_tensor"],
+        padded_offsets=inputs["padded_offsets_tensor"],
+        alpha_tensor=inputs["alpha_tensor"],
+        b_tensor=inputs["b_tensor"],
+        sfb_tensor=inputs["sfb_tensor"],
+        norm_const_tensor=inputs.get("norm_const_tensor"),
+        prob_tensor=inputs.get("prob_tensor"),
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        mma_tiler_mn=cfg["mma_tiler_mn"],
+        cluster_shape_mn=cfg["cluster_shape_mn"],
+        sf_vec_size=cfg["sf_vec_size"],
+        use_pdl=False,
+    )
+    ambient = torch.cuda.current_stream()
+    # The same-stream reference compiles and loads the kernel: loading a module waits for the device, which would
+    # order a first call's fill on its own.
+    expected = grouped_gemm_glu_wrapper_sm100(**kwargs, current_stream=cuda.CUstream(ambient.cuda_stream))["amax_tensor"]
+    torch.cuda.synchronize()
+    assert expected is not None and torch.isfinite(expected).all()
+    monkeypatch.setattr(glu_api, "_glu_wrapper_memo", {})  # the first call below is a cold one, past the compiled kernel
+    launch = torch.cuda.Stream()
+    wrong = []
+    for call in ("cold", "memoized", "memoized again"):
+        launch.wait_stream(ambient)
+        torch.cuda._sleep(200_000_000)  # torch's current stream runs late: work enqueued on it lands after the launch
+        amax = grouped_gemm_glu_wrapper_sm100(**kwargs, current_stream=cuda.CUstream(launch.cuda_stream))["amax_tensor"]
+        torch.cuda.synchronize()
+        assert len(glu_api._glu_wrapper_memo) == 1
+        if not torch.equal(amax, expected):
+            wrong.append(f"{call}: {amax.flatten().tolist()}")
+    assert not wrong, f"amax differs from the same-stream {expected.flatten().tolist()} on " + "; ".join(wrong)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
 def test_grouped_gemm_glu_dense_compile_execute_rectangular_zero_prob(request):
     def input_mutator(inputs, _cfg):
         inputs["prob_tensor"].zero_()
