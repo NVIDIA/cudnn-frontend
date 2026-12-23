@@ -458,3 +458,157 @@ def test_sm90_fp8_adapter_declines_wide_d256_tile_with_half_o():
 def test_sm90_fp8_adapter_declines_outside_its_class(kw):
     with pytest.raises(NotImplementedError, match="FP8"):
         _adapter(**kw).check_support()
+
+
+# The FP8 decode body (sdpa_fwd_sm90_decode_fp8): dense Q of at most 64 rows per KV head, dense or paged K/V, split-KV.
+_DECODE = "sdpa_fwd_sm90_decode_fp8"
+
+
+def _decode_case(split_kv=1, **kw):
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
+    knobs = SdpaFwdKnobs(tile_m=64, tile_n=128, cga=1, pack_gqa=True, split_kv=split_kv, sched_policy=0)
+    g, vp, ws, bufs, tensors = harness._case(arch="sm90", split_kv=split_kv, record=(family.offered_ids()[_DECODE], knobs.to_public()), **kw)
+    assert g.selected_engine.name == _DECODE
+    return g, vp, ws, bufs, tensors
+
+
+def _check_sequences(bufs, mask, lens_q, lens_kv, output_dtype):
+    for i, (sq, skv) in enumerate(zip(lens_q, lens_kv)):
+        one = {name: bufs[name][i : i + 1, :, : (sq if name in ("q", "o", "lse") else skv)] for name in ("q", "k", "v", "o", "lse")}
+        one.update({name: bufs[name] for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o")})
+        ref, stats, _ = _reference(one, mask)
+        atol = 0.03
+        if output_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            atol = max(atol, 3.0 * (ref - ref.to(output_dtype).float()).abs().max().item())
+        torch.testing.assert_close(one["o"].float(), ref, atol=atol, rtol=0.03)
+        torch.testing.assert_close(one["lse"], stats, atol=0.01, rtol=0.01)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "sq,heads,mask,split_kv",
+    [(1, (32, 8), "none", 1), (4, (16, 2), "bottom_right", 1), (1, (8, 1), "none", 4), (2, (32, 8), "bottom_right", 3), (3, (16, 4), "top_left", 2)],
+)
+def test_sm90_fp8_decode_matches_reference(sq, heads, mask, split_kv, dtype, output_dtype):
+    """FP8 Q/K/V on the decode body, unsplit and split, MQA to GQA-8 and multi-token causal (top-left leaves the last
+    split empty): O, Stats and Amax_O match the FP32 reference over a KV length off the 128-key tile."""
+    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=2, sq=sq, skv=1000, heads=heads, dtype=dtype, output_dtype=output_dtype, sdpa_kwargs=_CAUSAL[mask])
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    _check(bufs, mask)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page_size,split_kv", [(16, 1), (64, 3), (256, 2)])
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_sm90_fp8_decode_paged_matches_reference(page_size, split_kv, output_dtype):
+    """Paged K/V scattered through a NaN-filled pool under per-sequence Q / KV lengths: each sequence's live rows match
+    the reference on its own gathered K/V (a ragged last page and padded query rows included), and a replay writes the
+    same O / Stats / Amax_O bytes."""
+    lens_q, lens_kv = [4, 1, 3], [333, 100, 150]
+    g, vp, ws, bufs, _ = _decode_case(
+        split_kv=split_kv,
+        b=3,
+        heads=(16, 4),
+        sq=4,
+        skv=333,
+        output_dtype=output_dtype,
+        seq_lens=(lens_q, lens_kv),
+        page_size=page_size,
+        sdpa_kwargs=_CAUSAL["bottom_right"],
+    )
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    first = {name: bufs[name].clone() for name in ("o", "lse", "amax_o")}
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for name, value in first.items():
+        assert torch.equal(value.view(torch.uint8), bufs[name].view(torch.uint8)), f"{name} bytes differ on replay"
+    _check_sequences(bufs, "bottom_right", lens_q, lens_kv, output_dtype)
+
+
+@pytest.mark.L0
+def test_sm90_fp8_decode_declines_too_many_query_rows():
+    """Sixteen query heads per KV head over five tokens are 80 rows, past the body's 64-row N axis."""
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="64 query rows"):
+        _decode_case(b=1, sq=5, skv=256, heads=(16, 1))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv,output_dtype", [(1, torch.float8_e4m3fn), (3, torch.bfloat16)])
+def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype):
+    """Two executes over fresh outputs write the same O, Stats and Amax_O bytes, split partials included."""
+    g, vp, ws, bufs, tensors = _decode_case(
+        split_kv=split_kv, b=3, sq=2, skv=2000, heads=(32, 8), output_dtype=output_dtype, sdpa_kwargs=_CAUSAL["bottom_right"]
+    )
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    first = {name: bufs[name].clone() for name in ("o", "lse", "amax_o")}
+    for name in first:
+        bufs[name] = torch.full_like(bufs[name], float("nan")) if bufs[name].dtype == torch.float32 else torch.zeros_like(bufs[name])
+        vp[tensors[name]] = bufs[name]
+    ws.fill_(0xA5)
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for name, value in first.items():
+        assert torch.equal(value.view(torch.uint8), bufs[name].view(torch.uint8)), name
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv,page_size", [(1, 0), (4, 32)])
+def test_sm90_fp8_decode_batch_invariance(split_kv, page_size):
+    """At a fixed split, a sequence's O and Stats bytes are the same planned alone and placed first, middle and last in a
+    larger batch (each CTA reads one sequence; the split count is the plan's, not the batch's)."""
+    shape = dict(heads=(16, 2), sq=3, skv=1500, output_dtype=torch.float8_e4m3fn, sdpa_kwargs=_CAUSAL["bottom_right"], page_size=page_size)
+    g, vp, ws, alone, _ = _decode_case(split_kv=split_kv, b=1, **shape)
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    want = {name: alone[name][0].contiguous().clone() for name in ("o", "lse")}
+    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=5, **shape)
+    for slot in (0, 2, 4):
+        for name in ("q", "k", "v"):
+            bufs[name][slot].view(torch.uint8).copy_(alone[name][0].view(torch.uint8))
+        if page_size:
+            for name in ("k", "v"):
+                table = bufs[name + "_table"].view(5, -1)
+                for p, page in enumerate(table[slot].tolist()):
+                    rows = alone[name][0, :, p * page_size : (p + 1) * page_size].view(torch.uint8)
+                    bufs[name + "_pool"].view(torch.uint8)[page, :, : rows.shape[1]] = rows
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for slot in (0, 2, 4):
+        for name, value in want.items():
+            assert torch.equal(value.view(torch.uint8), bufs[name][slot].contiguous().view(torch.uint8)), (name, slot)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv", [1, 2])
+def test_sm90_fp8_decode_warm_refill(split_kv):
+    """Thirty-two 128-key tiles per sequence refill the two-slot K, raw V, V^T and P rings many times within each CTA,
+    over several waves of CTAs: every warm launch writes the cold launch's bytes."""
+    from determinism_utils import snapshot
+    from warm_stress import StressCase, assert_warm_stress
+
+    b, h_kv = 64, 8
+    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=b, sq=1, skv=4096, heads=(32, h_kv), output_dtype=torch.float8_e4m3fn)
+    outputs = {"o": bufs["o"].transpose(1, 2), "lse": bufs["lse"], "amax": bufs["amax_o"]}
+
+    def launch():
+        g.execute(vp, ws)
+
+    launch()
+    torch.cuda.synchronize()
+    _check(bufs, "none")
+    reference = snapshot(outputs)
+    assert_warm_stress(
+        StressCase(
+            f"SM90 FP8 decode split {split_kv}", launch, outputs, thread_blocks=split_kv * h_kv * b, refills_per_launch=32 // split_kv // 2, reference=reference
+        ),
+        warm=64,
+        poisoned=64,
+    )

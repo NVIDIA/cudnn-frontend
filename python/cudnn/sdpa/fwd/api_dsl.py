@@ -6578,6 +6578,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         )
         selected_kernel = getattr(self, "_selected_kernel", None)
         self.flavor = selected_kernel.flavor if selected_kernel is not None else _sm90_pick_flavor(d_qk, d_v, pool, declared)
+        # The FP8 decode body (an explicit engine only): its own refusals below replace the multi-Q FP8 row's.
+        from cudnn.sdpa.fwd.kernels.sm90.decode_fp8 import contract as _decode_fp8
+
+        decode_fp8 = getattr(selected_kernel, "implementation", None) == _decode_fp8.NAME
+        self._decode_fp8 = decode_fp8
         if self._fp8 and (d_qk, d_v) == _SM90_D64_FP8 and self.tile_m in (None, 128):
             # Per-tensor FP8 D64 runs the multi-Q body on 128-byte padded rows, never the half D64 / D512 bodies.
             self.flavor = _SM90_D64_FP8
@@ -6605,7 +6610,25 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             (self.gate_desc is not None, "epilogue gate fusion (served by the SM107 d256 SDPA engines only)"),
             (self.pv_bf16 or (self._pertensor and not self._fp8), "PV BF16 or per-tensor FP8 inputs other than E4M3 / E5M2"),
             (
+                decode_fp8
+                and (
+                    not self._fp8
+                    or (d_qk, d_v) != (128, 128)
+                    or self.thd
+                    or (h_q // h_kv) * s_q > _decode_fp8.MAX_ROWS
+                    or (self.paged and not _decode_fp8.page_served(self.paged_page_size))
+                    or self.has_sink
+                    or self.batch_invariant
+                    or self.bias_desc is not None
+                    or left is not None
+                    or right not in (None, 0)
+                ),
+                f"the FP8 decode body outside per-tensor FP8 D128 dense-Q graphs of at most {_decode_fp8.MAX_ROWS} query rows per KV "
+                "head (pages of 8, 16, 32, 64 or a multiple of 128; no sink, bias, sliding window or batch invariance)",
+            ),
+            (
                 self._fp8
+                and not decode_fp8
                 and (
                     self.flavor not in _SM90_FP8_KV_TILES
                     or (d_qk, d_v) != self.flavor
@@ -6686,7 +6709,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 "an additive bias with THD, paged KV, split-KV or PackGQA",
             ),
             (
-                self.tile_m not in (None, tile_m) or self.tile_n not in (None, tile_n, *(_SM90_FP8_KV_TILES.get(self.flavor, ()) if self._fp8 else ())),
+                not decode_fp8
+                and (self.tile_m not in (None, tile_m) or self.tile_n not in (None, tile_n, *(_SM90_FP8_KV_TILES.get(self.flavor, ()) if self._fp8 else ()))),
                 f"tiles other than {tile_m}/{tile_n}" + (f" or {tile_m}/{_SM90_FP8_KV_TILES.get(self.flavor)}" if self._fp8 else ""),
             ),
             (self.cga not in (None, 1), "CGA other than 1"),
@@ -6822,6 +6846,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # The kernel specializes on the scale's sign; a literal zero stays zero.
         scale = self.scale_softmax
         scale_mode = _SM90_SCALE_ZERO if scale == 0 else _SM90_SCALE_NEGATIVE if scale < 0 else _SM90_SCALE_POSITIVE
+        self._not_implemented_error_if(decode_fp8 and scale_mode == _SM90_SCALE_NEGATIVE, "the SM90 FP8 decode body requires a non-negative attn_scale")
         if self.batch_invariant:
             # Score-scale overflow is outside the class, so it has no wide path and no sign-specific anchors.
             self._not_implemented_error_if(
@@ -6845,7 +6870,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         if sched is None:
             # The shared heuristic's first candidate and the sibling adapters' rule.
             sched = SCHED_NATURAL if self.thd or not self.is_causal else _causal_sched_policy(s_kv, d_qk, d_v, elem_bytes=1 if self._fp8 else 2)
-            if self._fp8:
+            if self._fp8 and not decode_fp8:
                 from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract_fp8
 
                 sched = contract_fp8.lead_sched(self.is_causal, self.thd, d_qk, s_kv, h_q, h_kv)
@@ -6862,7 +6887,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened)
         )
         self._not_implemented_error_if(
-            self.pack_gqa and not (pack_whole or pack_gqa_supported(h_q, h_kv, tile_m, partial=True)),
+            self.pack_gqa and not decode_fp8 and not (pack_whole or pack_gqa_supported(h_q, h_kv, tile_m, partial=True)),
             f"SM90 {_flavor_tag(self.flavor).upper()} PackGQA requires a head ratio sharing a factor with tile_m={tile_m}",
         )
 
@@ -7075,9 +7100,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         return self._thd_workspace_layout()[1]
 
     def _prepared_quant_offset(self):
-        # THD's setup writes its metadata and tensor maps from byte 0; the quant words follow them. Dense unsplit FP8
-        # plans carve nothing else.
-        return ws_align(self._thd_workspace_layout()[1]) if self.thd else 0
+        # THD's setup writes its metadata and tensor maps from byte 0, a dense split its partials; the quant words follow
+        # them. Dense unsplit FP8 plans carve nothing else.
+        if self.thd:
+            return ws_align(self._thd_workspace_layout()[1])
+        return self._split_workspace_bytes() if self.split_kv > 1 else 0
 
     def _prepared_softmax_scale(self, scale):
         # SM90 hosts take the scale in natural units.

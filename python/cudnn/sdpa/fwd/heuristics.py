@@ -3212,7 +3212,9 @@ def _window_split(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, s
 def _sm90_decode_split(caps: Capabilities, facts) -> bool:
     """SM90 half causal decode without a window or sink, S_q <= 16, not THD, on the head dims its study timed: the domain of the SM90
     split constants (_SM90_SPLIT_KV_CTA_COST). A single-row graph counts as causal (its mask is a no-op, and the facts drop it).
-    Windowed graphs keep the shared constants."""
+    Windowed graphs keep the shared constants. The FP8 decode body takes the same constants until its own fit."""
+    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+        return True
     return (
         caps.sm_lo == 90
         and caps.sm_hi == 90

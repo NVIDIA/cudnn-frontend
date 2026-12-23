@@ -43,6 +43,7 @@ from .kernels.sm90.f16_three_wg import contract as _sm90_three_wg_owner
 from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi_owner
 from .kernels.sm90.d128_f16_multi_q import contract as _sm90_d128_owner
 from .kernels.sm90.d128_f16_multi_q import contract_fp8 as _sm90_d128_fp8_owner
+from .kernels.sm90.decode_fp8 import contract as _sm90_decode_fp8_owner
 from .kernels.sm90.d192x128_f16_multi_q import contract as _sm90_d192_128_owner
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole
@@ -2441,7 +2442,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         capabilities.sm_lo == 90
         and isinstance(knobs, SdpaFwdKnobs)
         # The FP8 row's owner checks its own tiles (contract_fp8.mismatch).
-        and capabilities.implementation != _sm90_d128_fp8_owner.NAME
+        and capabilities.implementation not in (_sm90_d128_fp8_owner.NAME, _sm90_decode_fp8_owner.NAME)
         and (
             (128 in (knobs.tile_m, knobs.tile_n) and 128 in effective_tile_ms(capabilities, facts, knobs))
             or (knobs.tile_n == 96 and 96 in effective_tile_ns(capabilities, facts, knobs))
@@ -3014,6 +3015,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         _sm90_three_wg_owner,
         _sm90_d128_owner,
         _sm90_d128_fp8_owner,
+        _sm90_decode_fp8_owner,
         _sm90_d192_128_owner,
         _sm90_bi_owner,
         _sm100_bi_owner,
@@ -7212,6 +7214,7 @@ def _sm90_specs():
     from .kernels.sm90.f16_three_wg.host import lower as three_wg_lower
     from .kernels.sm90.d128_f16_multi_q.host import lower as d128_lower
     from .kernels.sm90.d128_f16_multi_q.host_fp8 import lower as fp8_lower
+    from .kernels.sm90.decode_fp8.host import lower as decode_fp8_lower
     from .kernels.sm90.d192x128_f16_multi_q.host import lower as d192_128_lower
     from cudnn.sdpa.fwd.config_sm90 import D192_128_FLAVOR, MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY
 
@@ -7353,6 +7356,34 @@ def _sm90_specs():
         bias_io_dtype_only=False,
         zero_scale=False,
         declaration_check=_sm90_d128_fp8_owner.declaration_mismatch,
+    )
+    # Per-tensor FP8 decode: D128, dense Q of at most 64 rows per KV head (the owner's declaration_mismatch), dense or
+    # paged K/V, split-KV. Listed before the multi-Q FP8 row, whose 128-row Q tile it replaces at decode shapes.
+    decode_shape = frozenset({(128, 128)})
+    decode = replace(
+        fp8,
+        implementation=_sm90_decode_fp8_owner.NAME,
+        d_shapes=decode_shape,
+        tile_ms=frozenset({_sm90_decode_fp8_owner.MAX_ROWS}),
+        tile_ns=frozenset({_sm90_decode_fp8_owner.KV_TILE}),
+        tile_ns_by_d_shape=(),
+        sched_policies=frozenset({SCHED_NATURAL}),
+        sched_policies_by_d_shape=(),
+        pack_gqas=frozenset({True}),
+        pack_gqa_d_shapes=decode_shape,
+        pack_gqa_partial_d_shapes=None,
+        split_kv_supported=True,
+        split_d_shapes=decode_shape,
+        thd=False,
+        cu_seq_len=False,
+        decode=True,
+        skv_tile=0,  # the body masks its last KV tile
+        declaration_check=_sm90_decode_fp8_owner.declaration_mismatch,
+    )
+    specs.append(
+        EngineSpec(
+            _sm90_decode_fp8_owner.NAME, decode, partial(decode_fp8_lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs)
+        )
     )
     specs.append(EngineSpec(_sm90_d128_fp8_owner.NAME, fp8, partial(fp8_lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs)))
     return tuple(specs)
