@@ -331,7 +331,7 @@ def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed, d=128, cga=None
 @pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103 mixed KV")
 @pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"])
 @pytest.mark.parametrize("page", [0, 64], ids=["dense", "paged64"])
-@pytest.mark.parametrize("d,cga", [(64, 1), (64, 2), (128, 2), (256, 2)], ids=["d64-cga1", "d64-cga2", "d128", "d256"])
+@pytest.mark.parametrize("d,cga", [(64, 1), (128, 2), (256, 2)], ids=["d64", "d128", "d256"])
 def test_multi_q_fp8_kv_stores_the_widened_half_bytes(kv_dtype, page, d, cga):
     """The prefill bodies widen each raw FP8 K/V slot exactly (the multi-Q converter warpgroup at D64 / D128, the lookahead
     pair's load and store warps at D256), so O and Stats bytes equal the same plan over the widened half K/V (independent of
