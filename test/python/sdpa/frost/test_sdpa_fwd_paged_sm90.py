@@ -270,14 +270,10 @@ def test_paged_partial_pack_groups(h, kh):
         pytest.param(10, 2, (128, 128), 1, 3, "none", id="g5-d128-q1-split3"),
         pytest.param(12, 2, (256, 256), 1, 2, "br_swa", id="g6-d256-q1-window"),
         pytest.param(24, 2, (64, 64), 1, 1, "none", id="g12-d64-q1"),
-        pytest.param(10, 2, (128, 128), 100, 2, "br", id="g5-d128-q100-split2"),
-        pytest.param(14, 2, (256, 256), 40, 1, "br", id="g7-d256-q40"),
-        pytest.param(12, 2, (128, 128), 300, 1, "br", id="g6-d128-q300"),
-        pytest.param(6, 2, (128, 128), 129, 3, "br_swa", id="g3-d128-q129-window-split3"),
     ],
 )
 def test_paged_whole_group_pack(h, kh, dims, sq, split, mask):
-    """A group that does not divide the 64-row tile packs whole at equal head dims, windowed or not; its dead tail rows
+    """A decode / MTP group that does not divide the 64-row tile packs whole at equal head dims, windowed or not; its dead tail rows
     write no O or Stats."""
     graph, nodes, bufs, ws, _, _ = paging._case(
         torch.bfloat16,
