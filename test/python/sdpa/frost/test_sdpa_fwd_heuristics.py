@@ -2007,6 +2007,18 @@ def test_sm100_paged_d128_wide_batch_split_needs_one_packed_tile(h_kv, s_q, b, s
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+@pytest.mark.parametrize("b,s_q,s_kv", [(4, 128, 131072), (4, 128, 65536), (16, 16, 8192), (8, 64, 32768)])
+def test_rubin_paged_d64_one_tile_gqa_chunk_that_fills_a_wave_splits(b, s_q, s_kv):
+    from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
+
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm107_shared_single_q")
+    facts = _sm100_paged_prefix(64, 32, 8, b=b, s_q=s_q, s_kv=s_kv, device_cc=(10, 7), device_sm_count=212)
+    assert paged_thd_split_choice(spec.capabilities, facts)[0] > 1
+    assert paged_thd_split_choice(spec.capabilities, facts, first_wave=True)[0] == 1, "the first-wave score keeps one wave"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 @pytest.mark.parametrize(
     "over",
     [
