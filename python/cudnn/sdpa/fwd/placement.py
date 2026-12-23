@@ -249,7 +249,7 @@ Behind engine 8, on cuDNN 9.24 only (``SM90_THD_OVERRIDE_ENG8_BACKENDS``), the o
 interim that does NOT meet the near-best bar. H200 SXM and H100 SXM, 9.24.0.43, graph replay, 3+3 ABBA, 312 / 324 of 364
 cells (the rest unrun behind an engine-8 fault on a 3.2 GB Q): D64, D128, D192/V128 and D256, MHA and GQA, unmasked and
 causal, BF16 and FP16, live batches of 1-256 sequences of 64-4096 tokens, declared batch tight to 4096. Regret geomean
-1.023 / 1.028 and worst 1.67 / 1.77, against engine 8's 2.90 / 2.85 and 31.2 / 30.2 (it runs mixed 64-4096-token batches
+1.024 / 1.029 and worst 1.67 / 1.77, against engine 8's 2.84 / 2.83 and 31.2 / 30.2 (it runs mixed 64-4096-token batches
 23-31x slower). The worst cells are 64-129-token sequences, which half-fill the owner's 128-row tile, and batches of one
 to four sequences (2-8 us of fixed cost); no declared fact separates them, so no declared-batch floor helps.
 
