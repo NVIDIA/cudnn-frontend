@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Replay, batch invariance and refill stress for half-width D128 decode.
+"""Replay, batch invariance and refill stress for half-width D128 decode, and for D256 dense-Q paged MTP on a group the
+128-row tile does not divide (packed whole on the swap-AB tile or the lookahead body).
 
 This is forward-only coverage of the standalone API. Graph entry points are
 covered by test_sdpa_fwd_decode_live_columns_sm100; backward uses other kernels.
@@ -27,10 +28,29 @@ BOUNDARY_IDS = ["bf16-q4-g10-split1", "fp16-q2-g6-split4"]
 # Nine to sixteen packed rows of a group dividing the 16-row tile: swap-AB with sixteen live columns on one softmax group.
 LIVE16_CASES = [(torch.bfloat16, 2, 8, 128, 128, 1), (torch.float16, 4, 4, 128, 128, 4), (torch.bfloat16, 8, 2, 80, 120, 1)]
 LIVE16_IDS = ["bf16-q2-g8-split1", "fp16-q4-g4-split4", "bf16-q8-g2-d80-v120"]
+# D256 dense-Q paged MTP, one KV head: an even group the 128-row tile does not divide rides the 32-column swap-AB tile in one or two
+# token units; past two units, and for odd groups, the lookahead body packs the group whole.
+D256_WHOLE_CASES = [
+    (torch.bfloat16, 4, 6, 256, 256, 1),
+    (torch.float16, 8, 6, 256, 256, 4),
+    (torch.bfloat16, 4, 12, 256, 256, 3),
+    (torch.float16, 16, 6, 256, 256, 1),
+    (torch.bfloat16, 8, 3, 256, 256, 3),
+    (torch.float16, 4, 7, 256, 256, 1),
+]
+D256_WHOLE_IDS = [
+    "bf16-q4-g6-swap",
+    "fp16-q8-g6-swap-2units-split4",
+    "bf16-q4-g12-swap-2units-split3",
+    "fp16-q16-g6-lookahead",
+    "bf16-q8-g3-lookahead-split3",
+    "fp16-q4-g7-lookahead",
+]
 
 
 def _runner(dtype, sq, h, d, dv, split, window=73):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from cudnn.sdpa.fwd.config_sm100 import decode_d256_q_tile
     from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
 
     rng = torch.Generator().manual_seed(73199)
@@ -105,14 +125,20 @@ def _runner(dtype, sq, h, d, dv, split, window=73):
                 paged_max_seq_len_kv=page * blocks,
                 paged_table_stride=t["kt"].stride(),
                 paged_table_v_stride=t["vt"].stride(),
-                cga=1,
+                cga=1 if d < 256 else 2,
                 split_kv=split,
                 pack_gqa=True,
             )
             api.check_support()
             api.compile()
-            live = d128_live_columns(sq, h, torch.cuda.get_device_capability())
-            if not live:
+            live = d128_live_columns(sq, h, torch.cuda.get_device_capability()) if d < 256 else 0
+            if d == 256:
+                n_q = decode_d256_q_tile(sq, h)
+                assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py" if n_q else "sm100/d256_f16_lookahead/kernel.py")
+                assert api._k_mod.HEADS_PER_TILE == h
+                if n_q:
+                    assert api._k_mod.N_Q == n_q and api._k_mod.Q_BOX_TOKENS == n_q // h
+            elif not live:
                 assert api._k_mod.__file__.endswith("sm100/d128_f16_single_q/kernel.py")
                 whole = window is None or b >= torch.cuda.get_device_properties(0).multi_processor_count
                 assert api._k_mod.HEADS_PER_TILE == (h if whole else math.gcd(h, 128)), (b, api._k_mod.HEADS_PER_TILE)
@@ -205,6 +231,12 @@ def test_whole_group_replay_batch(dtype, sq, h, d, dv, split):
 
 @pytest.mark.parametrize("dtype,sq,h,d,dv,split", LIVE16_CASES, ids=LIVE16_IDS)
 def test_live16_replay_batch(dtype, sq, h, d, dv, split):
+    run, _, _, _ = _runner(dtype, sq, h, d, dv, split)
+    _replay_batch(run)
+
+
+@pytest.mark.parametrize("dtype,sq,h,d,dv,split", D256_WHOLE_CASES, ids=D256_WHOLE_IDS)
+def test_d256_whole_group_replay_batch(dtype, sq, h, d, dv, split):
     run, _, _, _ = _runner(dtype, sq, h, d, dv, split)
     _replay_batch(run)
 

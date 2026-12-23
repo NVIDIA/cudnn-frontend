@@ -560,6 +560,52 @@ def test_decode_q_tile_rule():
 
 
 @pytest.mark.L0
+def test_decode_q_tile_rule_nondivisor_groups():
+    """An even group the 128-row prefill tile does not divide rides the 32-column tile at any launch size, in up to two token units;
+    odd groups past the 16-column tile keep the prefill tile (swap-AB does not pack them)."""
+    from cudnn.sdpa.fwd.config_sm100 import D256_NONDIVISOR_MAX_TOKEN_UNITS, decode_d256_q_tile, decode_d256_q_units
+
+    assert D256_NONDIVISOR_MAX_TOKEN_UNITS == 2
+    for g in (6, 10, 12, 14):
+        for s_q in range(1, 40):
+            units = decode_d256_q_units(s_q, g, 32)
+            want = 16 if s_q * g <= 16 else (32 if units <= 2 else 0)
+            assert decode_d256_q_tile(s_q, g) == want, (s_q, g)
+    assert decode_d256_q_tile(4, 6) == 32 and decode_d256_q_tile(8, 6) == 32 and decode_d256_q_tile(11, 6) == 0
+    for g in (3, 5, 7):
+        assert decode_d256_q_tile(16 // g, g) == 16 and decode_d256_q_tile(16 // g + 1, g) == 0
+    for g in (2, 4, 8, 16):  # divisors keep the launch-size rule
+        assert decode_d256_q_tile(32 // g, g) == 0
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(("H", "KH", "s_q"), [(24, 4, 4), (24, 4, 8), (24, 2, 4)], ids=["g6_sq4_one_unit", "g6_sq8_two_units", "g12_sq4_two_units"])
+def test_decode_graph_mtp_nondivisor_group_rides_the_wide_tile(H, KH, s_q):
+    """A small paged MTP launch of an even non-divisor group packs it whole on the 32-column tile (one or two token units), with
+    per-batch Q lengths below S_q, and matches the reference."""
+    plan = _run_graph(B=2, H=H, KH=KH, s_q=s_q, lens=[3000, 129], q_lens=[s_q, s_q - 1], page=16, causal_br=True, dtype=torch.bfloat16)
+    assert (plan.knobs.tile_m, plan.knobs.pack_gqa) == (32, True), plan.knobs
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(("H", "KH", "s_q"), [(24, 8, 8), (24, 4, 16)], ids=["g3_sq8", "g6_sq16"])
+def test_decode_graph_mtp_nondivisor_group_packs_whole_on_the_prefill_tile(monkeypatch, H, KH, s_q):
+    """Past the wide tile (odd groups, or a third token unit) dense paged MTP packs the whole group on the lookahead body:
+    128 // G tokens per tile, dead tail rows."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    compiled, original = [], SdpaFwdDslSm100.compile
+
+    def compile_checked(api):
+        original(api)
+        compiled.append(api._k_mod.HEADS_PER_TILE)
+
+    monkeypatch.setattr(SdpaFwdDslSm100, "compile", compile_checked)
+    _run_graph(B=2, H=H, KH=KH, s_q=s_q, lens=[3000, 129], q_lens=[s_q, s_q - 1], page=16, causal_br=True, dtype=torch.bfloat16, expect=PREFILL)
+    assert compiled and set(compiled) == {H // KH}, compiled
+
+
+@pytest.mark.L0
 def test_decode_q_tile_rule_wide_launch():
     """A launch big enough to be HBM-bound rides the 32-column tile for the (16, 32]
     row counts the 16-column tile cannot take; one token unit at most on this line."""
