@@ -25,6 +25,7 @@ def dynamic():
     module._compile_cached.cache_clear()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_geometry_cache_boundaries(monkeypatch, dynamic):
     import cutlass
@@ -142,6 +143,7 @@ def test_separate_graphs_reuse_and_replay(monkeypatch, dynamic, cta_group, dtype
     cudnn.destroy_handle(handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("bad_role", [0, 1, 2])
 @pytest.mark.parametrize("bad_field", ["shape", "stride", "dtype", "alignment"])

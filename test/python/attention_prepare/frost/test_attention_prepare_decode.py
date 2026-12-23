@@ -51,6 +51,7 @@ from attention_prepare_utils import (  # noqa: E402  (the form tables, the opera
     SECTION,
     SENTINEL_BITS,
     _device_or_skip,
+    assert_band,
     assert_twin,
     bind,
     bits,
@@ -61,9 +62,11 @@ from attention_prepare_utils import (  # noqa: E402  (the form tables, the opera
     make_entry,
     make_operands,
     pool_rows,
+    rotary_table,
     twin_rows,
     underflow_operands,
     underflow_rotary_bits,
+    unit,
 )
 
 from cudnn.attention_prepare.frost import prepare_decode as entry  # noqa: E402
@@ -103,6 +106,7 @@ def _needs_paged_contract():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the config
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_config_constants_and_tables():
     """The limits with their derivation, the barrier ledger and the shared-memory table as data: one thread block per (token, head)
     of ``HEAD_DIM / 2`` threads in four full warps; ONE thread-block barrier that every thread issues once (``issuing_lanes ==
@@ -134,6 +138,7 @@ def test_config_constants_and_tables():
     ]
 
 
+@pytest.mark.cpu_only_test
 def test_form_text_is_compact_unique_and_inside_the_first_100_characters_of_the_symbol():
     """``str(cfg)`` -- the text the DSL appends to the kernel's name -- states the form (geometry, position form with its section,
     page size, position and slot dtype, launch arm, the fp32 bits of eps), differs between any two forms and arms, and ends inside
@@ -165,6 +170,7 @@ def _make(**change):
     return entry.make_cfg(geometry, eps, **kw)
 
 
+@pytest.mark.cpu_only_test
 def test_construction_declines_name_the_argument():
     """Every decline of the constructor's arguments, without torch and without the DSL: the geometry (type, sign, the power-of-two
     rule, the served set), eps, the position form and its section, and THE THREE CONSTRUCTION FACTS -- the page size (a positive
@@ -257,6 +263,7 @@ def test_construction_declines_name_the_argument():
         kcfg.validate_rows(1025)
 
 
+@pytest.mark.cpu_only_test
 def test_config_declines_a_geometry_the_body_cannot_hold(monkeypatch):
     """The structural couplings of the kernel body are pinned in the config's validator, behind the served set: with a geometry
     ADMITTED to the served set whose rotary part is not exactly one warp (or whose block is not a power-of-two count of full warps
@@ -282,6 +289,7 @@ def _check(form, ops, **kw):
     return entry.check_support(_cfg(form), *call_args(ops), **kw)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("form", sorted(FORMS))
 def test_served_operands_pass_the_host_checks(form):
     """The operands a decode step holds -- four views of one slab, a ``[3, tokens]`` position tensor whose row stride is not its
@@ -581,6 +589,7 @@ def _mutations():
     return m
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", sorted(_mutations()))
 def test_typed_declines_name_the_operand(name):
     """One mutation of served operands per cell: the decline's type and its text, which names the operand.  The pools and the slot
@@ -594,6 +603,7 @@ def test_typed_declines_name_the_operand(name):
         _check(form, ops, **outs)
 
 
+@pytest.mark.cpu_only_test
 def test_declines_run_in_front_of_the_paged_contract_without_the_dsl(monkeypatch):
     """A host without the CuTe DSL: the checks in front of the pools run and decline by their own type; a call that reaches the
     pools gets the typed decline that names the missing DSL (the paged-pool contract's package imports it), never an import error.
@@ -615,6 +625,7 @@ def test_declines_run_in_front_of_the_paged_contract_without_the_dsl(monkeypatch
         _check(DEFAULT_FORM, ops)
 
 
+@pytest.mark.cpu_only_test
 def test_overlap_rule_separates_views_that_interleave_in_one_allocation():
     """The overlap rule on footprints (start, end, contiguous run, period): two views whose bounding ranges intersect are served
     exactly when every byte of one lies in a residue window modulo the common period that the other never reaches -- the two halves
@@ -645,6 +656,7 @@ def test_overlap_rule_separates_views_that_interleave_in_one_allocation():
     assert foot(q)[2:] == (2 * D, 4 * D) and not share(foot(q), foot(gate)), "the query rows and the gate rows of one slab share no byte"
 
 
+@pytest.mark.cpu_only_test
 def test_a_pools_own_rows_share_no_byte():
     """The walk that proves a pool's rows disjoint (``_own_rows_overlap``): the two halves of a packed cache, a compact pool and a
     pool whose head axis is the inner one (rows of one page side by side) pass at either page size and with ONE page; an expanded
@@ -675,6 +687,7 @@ def _intercepted_entry(monkeypatch, form=DEFAULT_FORM, tokens=3):
     return k, launched
 
 
+@pytest.mark.cpu_only_test
 def test_declines_an_operand_that_overlaps_an_entry_owned_output(monkeypatch):
     """An output the call does not pass is the entry's own buffer of the token count, an operand of the launch like a passed one: a
     tensor an earlier call returned that comes back as an input (here: as the table's storage and as a weight's) is declined by name
@@ -695,6 +708,7 @@ def test_declines_an_operand_that_overlaps_an_entry_owned_output(monkeypatch):
     k._check_entry_owned(rows, dict(zip(entry.OPERAND_NAMES, [*call_args(dict(ops, k_weight=weight)), mine["q_out"], mine["gate_out"]])))
 
 
+@pytest.mark.cpu_only_test
 def test_compile_and_outputs_decline_a_bad_row_count():
     k = make_entry("cpu")
     for call in (k.compile, k.outputs):
@@ -712,6 +726,7 @@ def test_compile_and_outputs_decline_a_bad_row_count():
     assert set(k.outputs(2)) == {"q_out", "gate_out"} and tuple(k.outputs(2)["q_out"].shape) == (2, HEADS, D) and k.outputs(2)["q_out"].dtype == BF16
 
 
+@pytest.mark.cpu_only_test
 def test_outputs_records_the_allocation_before_the_pair_is_published(monkeypatch):
     """The record of a pair's allocation, on stand-ins (no device): both tensors are allocated and only THEN an event is recorded
     on the stream that is current at that moment, with the byte range of BOTH tensors, BEFORE the pair is in the entry's table.
@@ -735,6 +750,7 @@ def test_outputs_records_the_allocation_before_the_pair_is_published(monkeypatch
     assert not s.calls and len(k._pending) == 1, "the pair of a token count is allocated and recorded once"
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_orders_its_launch_behind_a_pending_record_over_any_operand_it_writes(monkeypatch):
     """The wiring, on stand-ins with the launch intercepted (no device): IN FRONT of the launch and on the LAUNCH stream, a call
     is ordered behind a pending record over the bytes of any operand it WRITES -- a passed or an entry-owned output, a pool --
@@ -774,6 +790,7 @@ def test_a_call_orders_its_launch_behind_a_pending_record_over_any_operand_it_wr
     assert got == ordered, "a passed output while the entry holds no pair of the call's token count"
 
 
+@pytest.mark.cpu_only_test
 def test_launch_writes_are_the_live_tokens_of_the_outputs_and_the_bounds_of_the_pools():
     """The byte ranges a launch is ordered by (host arithmetic): the live tokens of ``q_out`` / ``gate_out`` as RESOLVED for the
     call (not a taller tensor's extent) and the BOUNDS of each pool -- which pool rows a launch writes is device data, so a pool
@@ -790,6 +807,7 @@ def test_launch_writes_are_the_live_tokens_of_the_outputs_and_the_bounds_of_the_
     assert outs["q_out"].numel() * 2 > live, "the outputs are taller than the call"
 
 
+@pytest.mark.cpu_only_test
 def test_declines_an_unserved_compute_capability_by_name():
     _needs_paged_contract()
     ops = make_operands(3, DEFAULT_FORM)
@@ -802,6 +820,7 @@ def test_declines_an_unserved_compute_capability_by_name():
         _check(DEFAULT_FORM, ops, device_cc=None)
 
 
+@pytest.mark.cpu_only_test
 def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
     """The capability decline a CALLER reaches: on MODELLED part facts (an entry for ``cuda:0`` with the device's compute capability
     patched: no device is touched) ``compile()`` and ``compile(rows)`` on an unserved part are the typed decline by name, raised in
@@ -825,6 +844,7 @@ def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
         assert not k.compiled and not k.buffers
 
 
+@pytest.mark.cpu_only_test
 def test_compile_key_is_plan_time_only_and_two_keys_are_two_entries():
     """One key per entry whatever the token count; it changes with each field of the config -- with each of the three construction
     facts in particular: a caller that needs two page sizes or two integer dtypes builds two entries."""
@@ -848,6 +868,7 @@ def test_compile_key_is_plan_time_only_and_two_keys_are_two_entries():
         k.cfg_for(kcfg.MAX_ROWS + 1)
 
 
+@pytest.mark.cpu_only_test
 def test_launch_arguments_are_addresses_and_byte_strides():
     """The kernel's runtime arguments of a served call, from the operands' metadata alone: thirteen addresses in call order, the byte
     strides of the four row operands (per token, per head), of the position rows and of the two pools (per page, head, page row), the
@@ -875,6 +896,7 @@ def test_launch_arguments_are_addresses_and_byte_strides():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the launch facts (cudnn.frost.launch_facts) -- the symbol of the compiled form, the form as plain data, the launch shape
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arm, arm_id", list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS)), ids=LAUNCH_ARM_IDS)
 def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm, arm_id):
     """EVERY served token count, 1 .. 1024, per form and launch arm: the launch shape is one thread block per (token, head) over the
@@ -902,6 +924,7 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm,
         )
 
 
+@pytest.mark.cpu_only_test
 def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
     k = make_entry("cpu", arm=(True, None))
     form = k.form_for(7)
@@ -929,6 +952,7 @@ class _CompiledStandIn:
         self.kernel_info = {symbol: {} for symbol in symbols}
 
 
+@pytest.mark.cpu_only_test
 def test_kernel_symbol_is_that_of_the_compiled_form_at_every_row_count():
     k = make_entry("cpu")
     assert k.kernel_symbols_for(1) == () == k.kernel_symbols_for(kcfg.MAX_ROWS)
@@ -944,6 +968,7 @@ def test_kernel_symbol_is_that_of_the_compiled_form_at_every_row_count():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the DSL gates (installed -> version floor -> the part's target -> the compiler that assembles it)
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     from cudnn.frost import buffers
 
@@ -954,6 +979,7 @@ def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     assert entry._dsl_version_error() is None
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_missing_dsl(monkeypatch):
     from cudnn.frost import buffers
 
@@ -962,6 +988,7 @@ def test_declines_a_missing_dsl(monkeypatch):
         assert "requires nvidia-cutlass-dsl >= 4.8.0" in msg and "not installed" in msg
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_dsl_without_the_parts_target_by_name(monkeypatch):
     from cudnn.frost import buffers
 
@@ -979,6 +1006,7 @@ def test_declines_a_dsl_without_the_parts_target_by_name(monkeypatch):
     assert "found 4.7.0" in entry._dsl_error((10, 7))
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_compiler_that_rejects_the_parts_target(monkeypatch):
     """cc 10.7 under a DSL whose compiler is the CUDA 12 toolchain flavour: declined BEFORE JIT, naming the compiler found and the one
     required.  cc 10.0 / 10.3 are served by both flavours."""
@@ -998,6 +1026,7 @@ def test_declines_a_compiler_that_rejects_the_parts_target(monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: exports, the import boundary, the kernel's source and the docs rows
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_cudnn_level_export_resolves_to_the_entry():
     import importlib
 
@@ -1114,6 +1143,7 @@ def _arm_neutral(lines):
     return sorted(re.sub(r"%(r|rd|p|rs)\d+", r"%\1", re.sub(SYMBOL + r"\w+", "ENTRY", ln)) for ln in lines if "griddepcontrol" not in ln)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(100)
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
 def test_rendering_pins_the_convention(arch, cc, tmp_path):
@@ -1255,6 +1285,164 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
     for form in FORMS:
         for arm_id in ("wait", "release-wait"):
             assert neutral[(form, arm_id)] == neutral[(form, "plain")], f"{arch} {form}: the {arm_id} arm holds other instructions than the plain launch"
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# host-only: the reference's band of a rotated element (the share of its two normalized operands), on seeded rows
+# ---------------------------------------------------------------------------------------------------------------------------
+def _neighbour(t, step):
+    """The bf16 values ``step`` units of their own away from ``t`` in magnitude (``+1``: away from zero, ``-1``: toward it), the
+    sign kept; a zero stays a zero toward zero."""
+    pattern = bits(t)
+    moved = (pattern & 0x8000) | ((pattern & 0x7FFF) + step).clamp(min=0)
+    return ((moved ^ 0x8000) - 0x8000).to(I16).view(BF16)
+
+
+def _rotary_case(x, weight, at, table):
+    """Head rows ``x`` ``[tokens, heads, D]`` on the host with token ``t`` at position ``at[t]`` on all three position rows: what
+    the reference states of them and the same written out here from the kernel's rotation, ``(ref, band, n, cos, sin, rotated)``.
+    ``ref`` / ``band`` are the twin's; ``n`` is the twin's normalized value of every element (the twin on a table of cosine one
+    and sine zero rotates nothing); ``cos`` / ``sin`` ``[tokens, 1, HALF]`` are the table rows of the tokens' positions;
+    ``rotated(n1, n2)`` writes the two rotary halves from normalized operands -- one fp32 product, the fused sum, one bf16 rounding."""
+    cfg = _cfg()
+    positions = at.expand(3, at.numel()).contiguous()
+    ref, band = twin_rows(x, weight, positions, table, cfg)
+    still = torch.cat([torch.ones(table.shape[0], HALF), torch.zeros(table.shape[0], HALF)], dim=1).bfloat16()
+    n = twin_rows(x, weight, positions, still, cfg)[0]
+    rows = table[at].float()
+    cos, sin = rows[:, None, :HALF], rows[:, None, HALF:]
+
+    def rotated(n1, n2):
+        n1, n2 = n1.float(), n2.float()
+        first = (n1.double() * cos.double() - (n2 * sin).double()).float().bfloat16()
+        second = (n2.double() * cos.double() + (n1 * sin).double()).float().bfloat16()
+        return torch.cat([first, second, ref[..., ROTARY:]], dim=-1)
+
+    assert bool((n[..., :ROTARY].float() != 0).all()), "the cell's rotary operands are not zero"
+    assert torch.equal(bits(rotated(n[..., :HALF], n[..., HALF:ROTARY])), bits(ref)), "the rotation written out here from the twin's operands is the twin"
+    return ref, band, n, cos, sin, rotated
+
+
+def _rotary_rows(kind):
+    """:func:`_rotary_case` of seeded query head rows, their weight and their table, each token at its drawn position."""
+    ops = make_operands(8, seed=31, kind=kind)
+    return _rotary_case(ops["q"], ops["q_weight"], ops["positions"][0].clone(), ops["cos_sin"])
+
+
+def _operand_terms(n, cos, sin):
+    """``(of_first, of_second)`` fp64 ``[tokens, heads, HALF]``: what the two normalized operands of ``out[r]`` and of ``out[r + HALF]``
+    may move the element by, each one unit off -- the unit of an operand, taken one unit up, times the magnitude of the factor that
+    multiplies THAT operand: ``out[r] = n[r] cos - n[r + HALF] sin`` and ``out[r + HALF] = n[r + HALF] cos + n[r] sin``."""
+    up = lambda v: unit(v.abs() + unit(v))  # noqa: E731
+    low, high = up(n[..., :HALF].double()), up(n[..., HALF:ROTARY].double())
+    return cos.double().abs() * low + sin.double().abs() * high, cos.double().abs() * high + sin.double().abs() * low
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("kind", ("random", "structured"))
+def test_band_holds_either_normalized_operand_one_unit_off_in_both_rotary_halves(kind):
+    """Statement 2 of the reference, held to what it says.  The kernel's normalized operand may be the bf16 neighbour of the twin's:
+    an element the kernel's rotation writes from the twin's two operands with ONE of them moved to a neighbour -- either operand,
+    either way -- is inside its band, in the first rotary half and in the second.  The second half multiplies the operands the
+    other way round (``n[r + HALF] cos + n[r] sin``), so the first half's term is not its term: these rows hold second-half elements
+    that the first half's term puts outside, and first-half elements that the second half's term puts outside."""
+    ref, band, n, cos, sin, rotated = _rotary_rows(kind)
+    n1, n2 = n[..., :HALF], n[..., HALF:ROTARY]
+    of_first, of_second = _operand_terms(n, cos, sin)
+    moved = second_under_first = first_under_second = 0
+    for name, step1, step2 in (("n[r] up", 1, 0), ("n[r] down", -1, 0), ("n[r + HALF] up", 0, 1), ("n[r + HALF] down", 0, -1)):
+        out = rotated(_neighbour(n1, step1) if step1 else n1, _neighbour(n2, step2) if step2 else n2)
+        moved += assert_band(out, ref, band, f"{kind}, {name}")  # raises on an element outside its band
+        distance = (out.double() - ref.double()).abs()
+        allowed = unit(torch.maximum(out.double().abs(), ref.double().abs()))
+        second_under_first += int((distance[..., HALF:ROTARY] > allowed[..., HALF:ROTARY] + of_first).sum())
+        first_under_second += int((distance[..., :HALF] > allowed[..., :HALF] + of_second).sum())
+    assert moved > n1.numel(), "the moved operands moved elements of both halves"
+    assert second_under_first > 0, "the rows hold second-half elements outside the FIRST half's term: the cell tells the two terms apart"
+    assert first_under_second > 0, "and first-half elements outside the SECOND half's term"
+
+
+@pytest.mark.cpu_only_test
+def test_band_holds_a_second_half_element_whose_sine_operand_rounds_from_a_bf16_midpoint():
+    """The same on one row CONSTRUCTED to the case, not left to a draw.  Every element of the row has magnitude 1024: the mean
+    square is 2^20, the root's inverse is 2^-10 in fp32, and the fp32 normalized value of an element is its gain ``1 + weight``
+    with the element's sign.  The gain of element 0 is ``1 + 17/256``, exactly half way between the bf16 values 1.0625 and
+    1.0703125: the twin rounds it to the even one, and a kernel whose approximate root lands a few parts in 10^7 on the other side
+    writes the other.  Position 5 turns the pair ``(0, HALF)`` by an angle of large sine and small cosine and the gain of element
+    ``HALF`` is small, so ``out[HALF] = n[HALF] cos + n[0] sin`` is carried by ``n[0] sin``: the neighbour moves it by two of its own
+    units -- inside its band, whose term holds ``|sin| unit(n[0])``, and outside what the first half's term
+    ``|cos| unit(n[0]) + |sin| unit(n[HALF])`` would allow it."""
+    x = torch.full((1, 1, D), 1024.0).bfloat16()
+    x[0, 0, 0] = x[0, 0, HALF] = -1024.0
+    weight = torch.zeros(D).bfloat16()
+    weight[0], weight[HALF] = 17 / 256, -49 / 64
+    ref, band, n, cos, sin, rotated = _rotary_case(x, weight, torch.tensor([5]), rotary_table())
+    even, odd = -1.0625, -1.0703125
+    normalized = (x.float() * 2.0**-10) * (weight.float() + 1.0)  # fp32, in the twin's order, before its one rounding
+    assert float(normalized[0, 0, 0]) == (even + odd) / 2, "the normalized value of element 0 is on the midpoint of two bf16 values"
+    assert (float(n[0, 0, 0]), float(n[0, 0, HALF])) == (even, -15 / 64), "the twin rounds it to the even neighbour"
+    assert abs(float(sin[0, 0, 0])) > 0.9 and abs(float(cos[0, 0, 0])) < 0.3, "the angle of the pair: a large sine, a small cosine"
+    n1 = n[..., :HALF].clone()
+    n1[0, 0, 0] = odd
+    got = rotated(n1, n[..., HALF:ROTARY])
+    distance = abs(float(got[0, 0, HALF]) - float(ref[0, 0, HALF]))
+    units = float(unit(torch.maximum(got[0, 0, HALF].double().abs(), ref[0, 0, HALF].double().abs())))
+    of_first, of_second = _operand_terms(n, cos, sin)
+    assert distance == 2 * units, "the other neighbour of n[0] moves out[HALF] by two units of the result"
+    assert distance > units + float(of_first[0, 0, 0]), "outside what the first half's term would allow"
+    assert distance <= units + float(of_second[0, 0, 0]), "inside what the second half's term allows"
+    assert assert_band(got, ref, band, "the sine operand on a midpoint") >= 1  # raises on an element outside its band
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("kind", ("random", "structured"))
+def test_band_of_a_rotary_half_is_the_term_of_its_own_two_products(kind):
+    """The band of every element, written out: the first half's operand term for ``out[r]``, the second half's for ``out[r + HALF]``,
+    zero behind the rotary part -- element for element, bit for bit, and the two terms are not one."""
+    _, band, n, cos, sin, _ = _rotary_rows(kind)
+    of_first, of_second = _operand_terms(n, cos, sin)
+    assert torch.equal(band[..., :HALF], of_first), "the first rotary half: |cos| unit(n[r]) + |sin| unit(n[r + HALF])"
+    assert torch.equal(band[..., HALF:ROTARY], of_second), "the second rotary half: |cos| unit(n[r + HALF]) + |sin| unit(n[r])"
+    assert not band[..., ROTARY:].any() and bool((band[..., :ROTARY] > 0).all()), "no operand term behind the rotary part"
+    assert not torch.equal(of_first, of_second), "the rows tell the two terms apart"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("kind", ("random", "structured"))
+def test_band_is_a_bound_of_each_rotary_half_and_no_width_for_both(kind):
+    """An element moved toward zero by the most whole units its own band admits is inside and one unit more is outside: at a
+    second-half element whose term is SMALLER than the first half's term of its pair -- a distance the first half's term would
+    admit is outside there --, at one whose term is larger, and at a first-half element."""
+    ref, band, n, cos, sin, _ = _rotary_rows(kind)
+    of_first, of_second = _operand_terms(n, cos, sin)
+    value = ref[..., HALF:ROTARY].double()
+    units = unit(value)
+    admits, would = 1 + torch.floor(of_second / units), 1 + torch.floor(of_first / units)  # whole units inside `unit + term`, toward zero
+    clear = value.abs() > (torch.maximum(admits, would) + 2) * units  # the moved value keeps its sign: the unit of the pair stays the twin's
+
+    def held(at, steps):  # the twin with the element ``at`` moved toward zero by ``steps`` of its own units: inside its band?
+        got = ref.clone()
+        got[at] = float(ref[at].double() - torch.sign(ref[at].double()) * steps * unit(ref[at].double()))
+        try:
+            assert_band(got, ref, band, f"{kind}: element {at} moved by {steps} units")
+        except AssertionError as error:
+            assert "1 of " in str(error), error
+            return False
+        return True
+
+    for name, cells in (("smaller", clear & (admits < would)), ("larger", clear & (admits > would))):
+        assert cells.any(), f"{kind}: a second-half element whose term is {name} than the first half's term of its pair"
+        token, head, r = (int(i) for i in cells.nonzero()[0])
+        at, most = (token, head, HALF + r), int(admits[token, head, r])
+        assert held(at, most), f"a second-half element with the {name} term, moved by the {most} units its band admits: inside"
+        assert not held(at, most + 1), f"a second-half element with the {name} term, one unit past its band: outside"
+        if name == "smaller":
+            assert most + 1 <= int(would[token, head, r]), "that distance is one the first half's term would admit"
+    value, units = ref[..., :HALF].double(), unit(ref[..., :HALF].double())
+    admits = 1 + torch.floor(of_first / units)
+    token, head, r = (int(i) for i in (value.abs() > (admits + 2) * units).nonzero()[0])
+    most = int(admits[token, head, r])
+    assert held((token, head, r), most) and not held((token, head, r), most + 1), "a first-half element: the most units its band admits, and one more"
 
 
 # ---------------------------------------------------------------------------------------------------------------------------

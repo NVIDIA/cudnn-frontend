@@ -100,8 +100,8 @@ class Geometry:
     knobs: Knobs
     total_clusters: int
     resident_clusters: int
-    #: tf32 with a BF16 activation: "kernel" (converter warps widen it in shared memory) or "prepass" (a cast kernel widens
-    #: it into the workspace and the GEMM reads FP32); "" otherwise. Both read the same values, so the bits are the same.
+    #: TF32 with BF16 input uses "kernel" (shared memory ring), "prepass" (cast into workspace),
+    #: "resident" (whole chunk in shared memory) or "tmem" (TMEM ring). Other inputs use "".
     widen: str = ""
     b_prefetch_tiles: int = 0  # the bf16 kernel's early release and weight L2 prefetch (BlockGemm.b_prefetch_tiles)
 
@@ -166,6 +166,51 @@ def widen_in_kernel(m: int, n: int, chunks: int, sm_count: int) -> bool:
     return n <= TF32_WIDEN_KERNEL_NARROW_N and m >= TF32_WIDEN_KERNEL_NARROW_M
 
 
+def _bf16_decode(m, n, k, b_major, chunks, part, capacity):
+    """Use the narrowest of these SM103 BF16 tiles that covers the weight in one wave."""
+    if part.family != "sm_103" or b_major != "k" or chunks != 1:
+        return None
+    if m <= DECODE_M and 64 * capacity[1] < n <= 96 * capacity[1]:
+        # The general search jumps from 64 to 128 columns, leaving more SMs idle.
+        knobs = Knobs((64, 96), (1, 1), use_2cta_instrs=False)
+    elif DECODE_M < m <= TOKEN_BOX_ROWS and 32 * capacity[2] < n <= 64 * capacity[2]:
+        # Two blocks share the weight tile and cover all token rows together.
+        knobs = Knobs((128, 64), (2, 1), use_2cta_instrs=True)
+    else:
+        return None
+    if not knobs.well_formed("bf16") or not can_implement(knobs, m, n, k, b_major, chunks, "bf16"):
+        return None
+    return "", knobs
+
+
+def _router_decode(m, n, k, b_major, chunks, part, capacity):
+    """BF16 activations and TF32 weights on SM103. Keep the weight's chunk count and ordered workspace fold.
+
+    For a handful of tokens the whole A chunk fits in shared memory. A single tile per block is essential here:
+    the epilogue warps help load A once, before they take their usual role. For larger batches amortize the
+    cost of converting 128 rows by feeding the MMA from TMEM. Target a wave of 128 blocks. For narrow N
+    tiles, doubling the K stage halves the number of hand-offs between the TMA, converter and MMA warps.
+    """
+    if part.family != "sm_103" or b_major != "k" or n != 512 or m > 512 or chunks not in (8, 16) or capacity[1] < 128:
+        return None
+    if k % (32 * chunks) or not 512 <= k // chunks <= 576:
+        return None
+    if m * chunks <= 128:
+        widen = "resident"
+        tm, tn = 64, n * chunks // 128
+    else:
+        widen = "tmem"
+        tm = 128
+        target = -(-m // tm) * n * chunks // 128
+        # Beyond one wave, two complete passes at 128 beat the padded 192-wide pass.
+        tn = target if target in (32, 64, 192) else 128
+    kb = 64 if widen == "tmem" and tn <= 64 else 0
+    knobs = Knobs((tm, tn), (1, 1), use_2cta_instrs=False, k_block=kb)
+    if not can_implement(knobs, m, n, k, b_major, chunks, "tf32"):
+        return None
+    return widen, knobs
+
+
 def _ctas(m, n, knobs):
     return -(-m // knobs.cta_tile_mn[0]) * -(-n // knobs.cta_tile_mn[1]) * knobs.cluster_k
 
@@ -189,12 +234,18 @@ def _widened_decode(candidates, m, n, chunks, sm_count):
     return next(c for c in pool if (c.k_block or 32) == kb)
 
 
-def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=False):
+def candidates_for(m, n, k, b_major, fmt, chunks, sm_count, widen_a=False):
+    """The records the kernel admits for the shape; the cost model picks among them."""
     candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt=fmt) if can_implement(knobs, m, n, k, b_major, chunks, fmt)]
     if fmt == "tf32":
         candidates = [c for c in candidates if widen_ok(c, k, b_major, chunks)] if widen_a else [c for c in candidates if not c.k_block]
         if widen_a:
             candidates = [c for c in candidates if c.cluster_k <= TF32_DECODE_MAX_CLUSTER_K or _ctas(m, n, c) <= sm_count // 2] or candidates
+    return candidates
+
+
+def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=False):
+    candidates = candidates_for(m, n, k, b_major, fmt, chunks, sm_count, widen_a)
     if not candidates:
         raise NotImplementedError(f"no batch_invariant_gemm placement for {(m, n, k)} in {fmt}, layout {b_major}, chunks {chunks}")
     if widen_a and m <= TF32_WIDEN_KERNEL_DECODE_M:
@@ -235,7 +286,15 @@ def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, c
     fmt = _instruction_format(in_fmt, n, k, part.family)
     chunks = chunks_for(n, k, fmt)
     widen = ("kernel" if widen_in_kernel(m, n, chunks, sm_count) else "prepass") if widen_a else ""
-    knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen == "kernel")
+    decode = None
+    if batch == 1 and fmt == "bf16":
+        decode = _bf16_decode(m, n, k, b_major, chunks, part, capacity)
+    elif batch == 1 and fmt == "tf32" and widen_a:
+        decode = _router_decode(m, n, k, b_major, chunks, part, capacity)
+    if decode is not None:
+        widen, knobs = decode
+    else:
+        knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen == "kernel")
     pm, pn = (n, m) if knobs.swap_ab else (m, n)
     cm, cn = knobs.cluster_shape_mn
     rows, cols = knobs.cta_tile_mn
@@ -247,6 +306,7 @@ def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, c
     total = clusters_m * clusters_n * planes
     size = cm * cn * knobs.cluster_k
     resident = min(total, capacity[size])
+    assert widen != "resident" or total == resident, "the entire A chunk is loaded only for the first tile"
     # The in-cluster fold launches all its output tiles on grid.z with adjacent K collaborators.
     advance = total if knobs.cluster_k > 1 else resident
     slow_axis = clusters_m if knobs.raster_along == "m" else clusters_n

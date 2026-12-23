@@ -70,6 +70,7 @@ _LAZY_EXPORTS = {
     "cutemok_forward": ("cudnn.moe_ep.cutemok", "cutemok_forward"),
     "cutemok_backward": ("cudnn.moe_ep.cutemok", "cutemok_backward"),
     "cutemok_quantize_weights": ("cudnn.moe_ep.cutemok", "cutemok_quantize_weights"),
+    "cutemok_quantize_input": ("cudnn.moe_ep.cutemok", "cutemok_quantize_input"),
     "CuteMoKConfig": ("cudnn.moe_ep.cutemok", "CuteMoKConfig"),
     "CuteMoKPlan": ("cudnn.moe_ep.cutemok", "CuteMoKPlan"),
     "CuteMoKSplitWeight": ("cudnn.moe_ep.cutemok", "CuteMoKSplitWeight"),

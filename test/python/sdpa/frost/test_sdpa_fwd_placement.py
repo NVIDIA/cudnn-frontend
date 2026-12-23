@@ -11,6 +11,8 @@ validation; tuning a real workload's ranking must not change these contracts.
 from unittest.mock import Mock
 
 import itertools
+import re
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +23,8 @@ from cudnn.engines.base import PlanConfig
 from cudnn.engines.heuristics import BACKEND, is_backend_block
 from cudnn.sdpa.fwd import heuristics, placement
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+pytestmark = pytest.mark.cpu_only_test
 
 _FAMILY = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd")
 _SM100 = "sdpa_fwd_prefill_sm100"
@@ -1009,6 +1013,110 @@ def test_sm120_paged_dense_q_placement_properties():
     assert at(device_sm_count=128, **edge) and not at(device_sm_count=127, **edge)
 
 
+def _sm120_dense_q(**over):
+    """SM120 padded-Q half (bf16 unless ``dtype`` says) prefill over paged K/V, with the Q / O operands the row's plan admission reads."""
+    kw = dict(b=2, h_q=32, h_kv=8, s_q=512, s_kv=4096, d_qk=64, d_v=64, has_paged_kv=True, padded=True, page_size=32)
+    kw.update(device_cc=(12, 0), device_sm_count=188, dtype=cudnn.data_type.BFLOAT16, kv_dtype=cudnn.data_type.BFLOAT16)
+    kw.update(over)
+    b, h, s = kw["b"], kw["h_q"], kw["s_q"]
+    for name, d in (("q_t", kw["d_qk"]), ("o_t", kw["d_v"])):
+        kw.setdefault(
+            name,
+            SimpleNamespace(get_dim=lambda d=d: (b, h, s, d), get_stride=lambda d=d: (s * h * d, d, h * d, 1), get_data_type=lambda t=kw["dtype"]: t),
+        )
+    return _facts(**kw)
+
+
+@pytest.mark.L0
+def test_sm120_dense_q_class_follows_the_planned_launch(monkeypatch):
+    """SM120 dense-query paged prefill keys on the first FROST plan's query tile and packing (`heuristics.planned_launch`), so
+    a different plan re-keys the graph; outside the shipped range (heads, pages, caches, the timed part's SM count, padded Q, D128 below
+    its query floor) it keeps the shape's class. f16 runs the bf16 plan and borrows the verdict of the classes its transfer study timed."""
+    from cudnn.sdpa import placement_table as pt
+
+    for over in (dict(), dict(h_kv=32), dict(b=16, s_q=4096, s_kv=8192), dict(h_q=40, h_kv=8, b=4), dict(d_qk=128, d_v=128)):
+        f = _sm120_dense_q(**over)
+        launch = heuristics.planned_launch(f)
+        assert launch is not None and launch.tile_m in (64, 128), over
+        group = ("mha" if f.h_q == f.h_kv else "gqa") + f"_m{launch.tile_m}" + ("p" if launch.pack_g > 1 else "")
+        assert pt.class_key(_SM120, f)[8] == group, over
+    for over in (
+        dict(device_sm_count=170),
+        dict(page_size=128),
+        dict(s_kv=65536 + 128),
+        dict(s_q=16),
+        dict(d_qk=128, d_v=128, s_q=placement.SM120_PAGED_DENSE_Q_D128_MIN_S_Q - 1),
+        dict(window_left=1023),
+    ):
+        assert not re.fullmatch(r"(gqa|mha)_m\d+p?", pt.class_key(_SM120, _sm120_dense_q(**over))[8] or ""), over
+    half, borrowed = cudnn.data_type.HALF, 0
+    lent = pt.DTYPE_TRANSFERS[(_SM120, "f16")][1]
+    for over in (dict(), dict(h_kv=32), dict(b=16, s_q=4096, s_kv=8192), dict(d_qk=128, d_v=128, s_q=1024), dict(d_qk=128, d_v=128, b=8, s_q=512)):
+        bf, f16 = _sm120_dense_q(**over), _sm120_dense_q(dtype=half, kv_dtype=half, **over)
+        assert heuristics.planned_launch(f16)[1:] == heuristics.planned_launch(bf)[1:], over
+        kb, kf = pt.class_key(_SM120, bf), pt.class_key(_SM120, f16)
+        assert kf[2] == "f16" and kf[:2] + kf[3:] == kb[:2] + kb[3:], over
+        entry = pt.matched_entry(_SM120, bf)
+        lends = entry is not None and entry.study in lent
+        assert pt.lookup(_SM120, f16) == (pt.lookup(_SM120, bf) if lends else None), over
+        borrowed += lends
+    assert borrowed, "no f16 case borrowed a bf16 entry"
+    first = heuristics.recommend
+    for tile_m, pack in ((64, False), (128, False), (128, True)):
+        flip = lambda kind, facts, offered, t=tile_m, p=pack: [
+            PlanConfig(x.engine_id, replace(x.knobs, tile_m=t, pack_gqa=p)) for x in first(kind, facts, offered)[:1]
+        ]
+        monkeypatch.setattr(heuristics, "recommend", flip)
+        assert pt.class_key(_SM120, _sm120_dense_q())[8] == f"gqa_m{tile_m}" + ("p" if pack else ""), (tile_m, pack)
+
+
+@pytest.mark.L0
+def test_sm120_planned_launch_counts_the_kernel_grid():
+    """`planned_launch` counts the CTAs the SM120 half body launches: ceil(S_q / query rows per tile) tiles for each batch and
+    head on the head axis (H_q / pack width when packed, which is a part of the group when the group overflows the tile), times the
+    KV split; waves divide by the part's SMs."""
+    packed = partial = 0
+    wide = dict(b=1, h_q=128, h_kv=1, s_q=1, s_kv=131072, d_qk=512, d_v=512, has_paged_kv=False, padded=False)  # G overflows the tile
+    for over in (dict(), dict(d_qk=128, d_v=128, s_q=1024), dict(h_kv=32, s_q=96), dict(b=8, h_q=64, h_kv=8, s_q=2048, s_kv=16384), dict(b=1, s_q=16), wide):
+        f = _sm120_dense_q(**over)
+        launch = heuristics.planned_launch(f)
+        rows = launch.tile_m // launch.pack_g
+        assert rows >= 1 and f.h_q % launch.pack_g == 0, over
+        assert launch.ctas == -(-f.s_q // rows) * f.b * (f.h_q // launch.pack_g) * launch.split_kv, over
+        assert launch.waves == launch.ctas / f.device_sm_count, over
+        packed += launch.pack_g > 1
+        partial += 1 < launch.pack_g < f.h_q // f.h_kv
+    assert packed and partial, "no packed or partially packed plan exercised"
+
+
+@pytest.mark.L0
+def test_sm120_dense_q_placement_reads_the_proposed_plan(monkeypatch):
+    """`propose` hands its own first plan to placement: the class key reads that launch rather than running `recommend` again,
+    the verdict is the table entry of the plan's class, and a later proposal of another kind leaves the default lookup alone."""
+    from cudnn.sdpa import placement_table as pt
+
+    calls = []
+    first = heuristics.recommend
+
+    def counted(kind, facts, offered):
+        calls.append(kind)
+        return first(kind, facts, offered)
+
+    monkeypatch.setattr(heuristics, "recommend", counted)
+    for over in (dict(), dict(h_kv=32, s_q=96), dict(b=16, s_q=4096, s_kv=8192), dict(b=1, s_q=32), dict(b=2, h_q=64, h_kv=8, s_q=1024)):
+        f = _sm120_dense_q(**over)
+        calls.clear()
+        plans = heuristics.propose("A", f, _OFFERED)
+        assert calls == ["A"], over
+        assert pt.class_key(_SM120, f)[8].split("_")[-1].startswith("m"), over
+        frost_first = not is_backend_block(plans[0])
+        measured = pt.lookup(_SM120, f)
+        assert measured is not None and frost_first == measured, over
+        # Another kind's proposal does not leave its plan behind for the default lookup of the same graph.
+        heuristics.propose("FALLBACK", f, _OFFERED)
+        assert pt.lookup(_SM120, f) == measured and pt.class_key(_SM120, f) == pt.class_key(_SM120, replace(f)), over
+
+
 @pytest.mark.L0
 def test_sm120_paged_thd_wide_placement_properties():
     """SM120 THD queries over paged K/V past D128. Decode and 16-row queries trail, and short queries trail a band, a sink and a
@@ -1543,14 +1651,14 @@ def test_sm100_thd_mask_free_gqa_places_by_packability_not_length(cc, bounded):
         return _facts(h_q=h_q, h_kv=8, s_q=s, s_kv=s, b=4, thd=True, causal=False, bottom_right=False, device_cc=cc, shape_overrides=bounded)
 
     for s in (512, 4096, 65536):
-        for h_q in (32, 48, 64):
+        for h_q in (24, 32, 40, 48, 56, 64):
             x = f(h_q, s)
             if heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, x)[0] > 1:
                 continue
             assert placement_table.class_key(_SM100, x)[8] == "gqa"
             assert placement.place(row, x) == placement.LEAD
             assert heuristics._pack_gqa_points(heuristics.sm100_legacy_policy_spec().capabilities, x, 128)[0] is True
-        unpackable = f(40, s)
+        unpackable = f(8 * 129, s)
         assert placement_table.class_key(_SM100, unpackable)[8] == "gqa_unpacked"
         assert placement.place(row, unpackable) == placement.TRAIL
 

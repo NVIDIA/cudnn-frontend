@@ -59,6 +59,7 @@ def _reference(s, facts, workspace=0x50000000):
         s.native = native
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", ["sm100", "sm107", "sm120"])
 @pytest.mark.parametrize("d,dv", [pytest.param(128, 128, marks=pytest.mark.L0), (192, 128), (256, 256), (512, 512)])
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
@@ -76,6 +77,7 @@ def test_thd_fp8_actual_host_frames_and_current_pointers(arch, d, dv, dtype, out
         assert frames.pop() == expected
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", prep._QUANT_ROLES)
 @pytest.mark.parametrize("kind", ["dtype", "device", "null", "alignment", "shape", "span", "workspace", "amax_alias"])
 def test_thd_fp8_revalidates_scalars_before_writes(role, kind, monkeypatch):
@@ -101,6 +103,7 @@ def test_thd_fp8_revalidates_scalars_before_writes(role, kind, monkeypatch):
     assert frames == writes == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize("missing", prep._QUANT_ROLES)
 def test_thd_fp8_missing_scalars_and_empty_amax_use_current_workspace(empty, missing, monkeypatch):
@@ -121,6 +124,7 @@ def test_thd_fp8_missing_scalars_and_empty_amax_use_current_workspace(empty, mis
         writes.clear()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["q", "k", "v", "o"])
 @pytest.mark.parametrize("dtype", ["bfloat16", "float8_e4m3fn"])
 def test_thd_fp8_alignment_uses_each_operand_element_width(role, dtype):
@@ -176,6 +180,7 @@ def test_thd_fp8_native_graph_current_scales_and_replay(arch, d, dv, output, mon
         graph.reset()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind", ["workspace", "operand_end", "amax_end", "scratch_offset"])
 def test_thd_fp8_int64_address_overflow_rejects_before_writes(kind, monkeypatch):
     writes = []
@@ -404,6 +409,7 @@ def _paged_origin_fixture():
     return spec, facts, frames, _ROLES + ROLES
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_paged_thd_fp8_binds_scales_and_origins_without_role_aliasing():
     spec, facts, frames, roles = _paged_origin_fixture()
@@ -418,6 +424,7 @@ def test_paged_thd_fp8_binds_scales_and_origins_without_role_aliasing():
     assert frames == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("defect", ["offset_width", "offset_span", "offset_workspace", "offset_amax", "pool_stride", "scalar_shape"])
 def test_paged_thd_fp8_rejects_bad_bindings_before_writes(defect, monkeypatch):

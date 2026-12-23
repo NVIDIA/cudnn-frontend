@@ -10,5 +10,5 @@ def lower(spec, facts, knobs, *, lower_impl):
     # The registry supplies common framework services; this implementation
     # never imports the registry that owns it.
     if select_implementation(facts) != FUSED:
-        raise ValueError(f"{FUSED} lowers dense graphs with D_QK <= 256 only")
+        raise ValueError(f"{FUSED} lowers dense graphs with D_QK and D_V up to 256 only")
     return lower_impl(spec, facts, knobs)

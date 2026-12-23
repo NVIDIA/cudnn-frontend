@@ -375,6 +375,7 @@ def test_block_scaled_mxfp8_scale_presence_matches_compilation(has_scale, monkey
         execute_quantized(spec, facts, ws.data_ptr(), None, 0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("arch", ["sm100", "sm107"])
 @pytest.mark.parametrize("block", [16, 32])
@@ -406,6 +407,7 @@ def test_block_output_compiler_rejects_narrow_v(arch, block, d_v, monkeypatch):
     assert ordinary.compile_prepared.__wrapped__(d_v=d_v) is marker
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("span", [-1, 3072])
 @pytest.mark.parametrize("offset", [2400, 2560, 3072])

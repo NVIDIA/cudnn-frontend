@@ -21,7 +21,7 @@ requirement_error = frost_la_unavailable()
 if requirement_error:
     pytest.skip(requirement_error, allow_module_level=True)
 
-pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
+pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive(own_device=True), pytest.mark.xdist_group(name="gpu_exclusive")]
 
 D = 128
 # family: (public op, its custom op's name, its eager Function, whether its gate is per key channel)

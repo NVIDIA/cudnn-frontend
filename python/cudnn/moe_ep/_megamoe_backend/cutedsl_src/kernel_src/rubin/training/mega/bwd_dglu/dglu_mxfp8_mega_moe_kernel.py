@@ -21,13 +21,18 @@ from ......helpers.smem_workspace import SmemWorkspace
 from ......helpers.topk_reduce import TopkReduce
 from ......helpers.utils import ceil_div, round_up
 from ......quant_def import CombineFormat, QuantKind
-from ......communication.nvlink_domain.token_comm_deterministic import TokenCommDeterministic
+from ......communication.nvlink_domain.token_comm_deterministic import TokenCommDeterministic, resolve_receive_limit
+from ......communication.nvlink_domain.sm_dispatch.plan import SmDispatchRolePlan
+from ......communication.nvlink_domain.sm_dispatch.ring import OperandUnitRing
+from ......communication.nvlink_domain.sm_dispatch.role import TokenCommDeterministicSmSpecialized
 from ......helpers.discrete_weight import (
     WeightStorageMode,
     discrete_weight_descriptor_workspace_alignment,
     discrete_weight_descriptor_workspace_size,
 )
+from .dglu_mxfp8_fc12_epilogue_dual_wg import DgluMxfp8DualWgEpilogue
 from .dglu_mxfp8_fc12_kernel import Sm107Mxfp8DgluDfc21Kernel
+from .dglu_mxfp8_schedule import phase_interleave_fits
 
 
 class _Unspecified(Enum):
@@ -47,6 +52,18 @@ _aot_symbol_prefix = "rubin_mega_moe_dglu_mxfp8_aot"
 
 class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
     """Multi-rank MegaMoE wrapper around the lean mxfp8 dGLU kernel."""
+
+    _DISPATCH_MODES = ("warp_specialized", "sm_specialized")
+    _SM_EPILOGUE_WARPS = 8
+    _SM_TRANSFER_WARPS = 3
+    _SM_TASK_REG_CNT = 56
+    _SM_D_PIPE_STAGES = 2
+    _SM_MMA_TILER_MNK = (256, 256, 128)
+    _SM_CLUSTER_SHAPE_MNK = (2, 1, 1)
+    _UNIT_RING_MAX_UNITS = 18
+    _UNIT_RING_DFC2_UNITS = 2 * 7
+    _UNIT_RING_SF_UNIT_BYTES = 1024
+    _PARTITION_REGS_PER_LANE = 512
 
     # grad_y1 (dfc2 output), its SF, cross-phase counter, and internal dGLU pools.
     fc1_output_region = "rubin.dglu_mxfp8.mega.fc1_output"
@@ -81,8 +98,10 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             "local_rank": int,
             "topk": int,
             "max_tokens_per_rank": int,
-            "max_recv_size_per_rank": int,
-            "data_token_capacity": OptionalRequirement(int),
+            # Logical route limit L (legacy mode); optional once data_token_capacity is given.
+            "max_recv_size_per_rank": OptionalRequirement(int),
+            # Physical receive-pool rows P; selects the physical capacity mode.
+            "data_token_capacity": OptionalRequirement(Optional[int]),
             "gate_up_clamp": Optional[float],
         }
 
@@ -119,13 +138,17 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             "phase_interleave_prologue_tiles": OptionalRequirement(Optional[int]),
             "phase_interleave_defer_consumers_until_full": OptionalRequirement(bool),
             "phase_interleave_fuse_ready_probe_and_producer_claim": OptionalRequirement(bool),
-            # Optional keeps old hand-built ImplDesc objects source-compatible.
-            "use_scaled_cvt": OptionalRequirement(bool),
             "enable_grad_y2_col_quant": bool,
             "weight_storage_mode": OptionalRequirement(str),
             "input_dedup_mode": OptionalRequirement(str),
             "dfc1_m_group": OptionalRequirement(int),
             "gate_up_interleaved": OptionalRequirement(bool),
+            # SM-specialized dispatch: tunable dFC2-role cluster count K, clamped into [ceil(N / 3), N - 1]
+            # Tune per model, EP size and dedup mode. None falls back to N // 2 (sm_dispatch/plan.py).
+            "dfc2_role_clusters": OptionalRequirement(Optional[int]),
+            # The dgrad's dispatch (``Sm107MegaMoEMxfp8DgluKernel._DISPATCH_MODES``; absent == "warp_specialized"). "sm_specialized" needs
+            # token_back_mode None.
+            "dispatch_mode": OptionalRequirement(str),
         }
 
     def name(self) -> str:
@@ -148,10 +171,10 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             f"pro{self.phase_interleave_prologue_tiles}_"
             f"defer{int(self.phase_interleave_defer_consumers_until_full)}_"
             f"fuse{int(self.phase_interleave_fuse_ready_probe_and_producer_claim)}_"
-            f"scaledcvt{int(self.use_scaled_cvt)}_"
             f"preactarg1_"
             f"weight{self.weight_storage_mode}"
             + ("" if self.gate_up_interleaved else "_gusplit")
+            + (f"_pool{self.pool_token_capacity}" if self.token_comm.physical_capacity_mode else "")
             + ("_cleary2tail1" if self.clear_grad_y2_stale_tail else "")
             + (f"_dfc1mg{self.dfc1_m_group}" if self.dfc1_m_group != 1 else "")
             + ("_inputdedup_rank_batched_rows" if self.token_comm.input_dedup_mode != "off" else "")
@@ -160,6 +183,9 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             + (f"_cluster{self.cluster_shape_mn[0]}x{self.cluster_shape_mn[1]}"
                if tuple(self.cluster_shape_mn) != (2, 1) else "")
             + ("_notb" if self.token_back_mode is None else "")
+            + (f"_smdispatch{self.sm_dfc2_role_clusters}" if self.sm_specialized_dispatch else "")
+            + ("p" if self.sm_specialized_dispatch and self.sm_dfc2_role_mask is not None else "")
+            + ("nd" if self.sm_specialized_dispatch and self.token_comm.dispatch_pull_every_route else "")
         )
 
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
@@ -282,12 +308,16 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         return load_module(path, enable_tvm_ffi=True)[_aot_symbol_prefix]
 
     @classmethod
-    def resolve_schedule(cls, fields: Mapping, *, intermediate: int, mma_tiler_mnk, use_2cta_instrs: bool) -> dict:
+    def resolve_schedule(cls, fields: Mapping, *, intermediate: int, mma_tiler_mnk, use_2cta_instrs: bool,
+                         streaming_admission: bool = True) -> dict:
         """Resolve the schedule fields of ``fields``; omitted or "auto" ones take defaults.
 
-        schedule_mode "auto" picks phase_interleave when the shape fits it (N256 tiles, one
-        ready bit per CTA in a positive Int32) and load balancing is not pinned to static, else
-        grouped. The phase-interleaved defaults are the tuned DeepSeek-V3 schedule.
+        schedule_mode "auto" picks phase_interleave when the shape fits it (N256 tiles, N a
+        multiple of 128 with a possibly partial last tile, one ready bit per CTA and N tile in
+        a positive Int32) and load balancing is not pinned to static, else
+        grouped. The phase-interleaved defaults are the tuned DeepSeek-V3 schedule
+        except that
+        partial few-chunk shapes stream dFC1 unless ``streaming_admission`` is False.
         """
         grouped = dict(
             load_balance_mode="static",
@@ -298,7 +328,6 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             phase_interleave_defer_consumers_until_full=False,
             phase_interleave_fuse_ready_probe_and_producer_claim=False,
             dfc1_m_group=1,
-            use_scaled_cvt=False,
         )
         phase_interleave = dict(
             load_balance_mode="atomic_counter",
@@ -309,28 +338,60 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             phase_interleave_defer_consumers_until_full=True,
             phase_interleave_fuse_ready_probe_and_producer_claim=True,
             dfc1_m_group=16,
-            use_scaled_cvt=True,
+        )
+        # Partial last dFC2 N tile with few chunks per token block (e.g. I=640: 3): admitting
+        # dFC1 tiles only once a block is fully ready serializes the short dFC2 phase in front
+        # of every block, so stream dFC1 behind the per-chunk ready frontier instead (minimum
+        # prologue, row-major dFC1 traversal). Full-tile shapes keep the tuned schedule. Applies
+        # only when none of the admission fields is chosen explicitly.
+        streaming = dict(
+            phase_interleave,
+            phase_interleave_prologue_tiles=None,
+            phase_interleave_defer_consumers_until_full=False,
+            phase_interleave_fuse_ready_probe_and_producer_claim=False,
+            dfc1_m_group=1,
         )
         explicit = {k: fields[k] for k in ("schedule_mode", *grouped)
                     if k in fields and fields[k] is not _UNSPECIFIED and fields[k] != "auto"}
         mode = explicit.get("schedule_mode")
         if mode is None:
-            tile_n = mma_tiler_mnk[1]
-            bits = 2 if use_2cta_instrs else 1
-            fits = (tile_n == 256 and intermediate > 0 and intermediate % tile_n == 0
-                    and intermediate // tile_n * bits <= 30)
+            fits = phase_interleave_fits(intermediate, mma_tiler_mnk, use_2cta_instrs)
             mode = "phase_interleave" if fits and explicit.get("load_balance_mode") != "static" else "grouped"
         defaults = phase_interleave if mode == "phase_interleave" else grouped
+        streaming_max_chunks = 4
+        admission_fields = (
+            "phase_interleave_prologue_tiles",
+            "phase_interleave_defer_consumers_until_full",
+            "phase_interleave_fuse_ready_probe_and_producer_claim",
+            "dfc1_m_group",
+        )
+        if (
+            streaming_admission
+            and mode == "phase_interleave"
+            and 0 < intermediate
+            and intermediate % mma_tiler_mnk[1] != 0
+            and -(-intermediate // mma_tiler_mnk[1]) <= streaming_max_chunks
+            and not any(k in explicit for k in admission_fields)
+        ):
+            defaults = streaming
         return {**defaults, **explicit, "schedule_mode": mode}
 
     @classmethod
     def _resolve_tuning(cls, problem: Mapping, implementation: Mapping) -> dict:
-        """Fill defaults for omitted knobs and validate the combination.
+        """Fill defaults for omitted knobs and validate the combination."""
+        return cls._resolve_tuning_with_plan(problem, implementation)[0]
+
+    @classmethod
+    def _resolve_tuning_with_plan(cls, problem: Mapping, implementation: Mapping):
+        """Fill defaults for omitted knobs, validate the combination, and build ``SmDispatchRolePlan`` once.
 
         Both from_kwargs and descriptor callers use this host-only step. The schedule
         follows resolve_schedule (phase_interleave with its tuned fields where the shape
-        fits, else grouped); transport fields default to the plain values. A field that
-        is not one of this kernel's knobs is an error.
+        fits, else grouped); transport fields default to the plain values.
+        dispatch_mode "sm_specialized" (token_back_mode None only) sets the SM-specialized
+        dispatch's tile and rolling schedule instead; the default "warp_specialized" keeps the
+        caller's, with or without a combine. A field that is not one of this kernel's knobs is
+        an error.
         """
         unknown = sorted(set(implementation) - cls.impl_desc_require().keys())
         if unknown:
@@ -339,6 +400,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
 
         resolved = dict(
             token_back_mode="epi_warps",
+            dispatch_mode="warp_specialized",
             epi_flag_batch=(1, 1),
             flag_batch=1,
             token_in_async_flags=False,
@@ -347,20 +409,110 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             input_dedup_mode="auto",  # rank dedup when the transport supports it, else off
         )
         # None is the explicit spelling of the hardware-resident group count.
-        if explicit.get("group_hint", _UNSPECIFIED) is None:
+        hint_from_count = explicit.get("group_hint", _UNSPECIFIED) is None
+        if hint_from_count:
             explicit["group_hint"] = explicit["launch_cluster_count"]
         resolved.update(explicit)
-        resolved.update(cls.resolve_schedule(
-            explicit,
+        # Validate all caller-supplied knob types and ranges up front before any SM-specialized fixed-knob
+        # normalization so illegal values are always rejected rather than silently overwritten.
+        if type(resolved["token_in_async_flags"]) is not bool:
+            raise TypeError("token_in_async_flags must be bool")
+        if type(resolved["token_in_transfer_warp_count"]) is not int or not 1 <= resolved["token_in_transfer_warp_count"] <= 32:
+            raise ValueError("token_in_transfer_warp_count must be an integer in [1, 32]")
+        if type(resolved["dfc2_d_pipe_stages"]) is not int or resolved["dfc2_d_pipe_stages"] not in (1, 2):
+            raise ValueError("dfc2_d_pipe_stages must be 1 or 2")
+        if type(resolved["flag_batch"]) is not int or resolved["flag_batch"] < 1:
+            raise ValueError("flag_batch must be a positive integer")
+        if "schedule_mode" in explicit and explicit["schedule_mode"] not in ("auto", "grouped", "phase_interleave"):
+            raise ValueError(f"unknown schedule_mode {explicit['schedule_mode']!r}")
+        if "load_balance_mode" in explicit and explicit["load_balance_mode"] not in ("auto", "static", "atomic_counter"):
+            raise ValueError(f"unknown load_balance_mode {explicit['load_balance_mode']!r}")
+        if "dfc2_c_pipe_stages" in explicit and explicit["dfc2_c_pipe_stages"] != "auto":
+            _cs = explicit["dfc2_c_pipe_stages"]
+            if type(_cs) is not int or _cs not in (1, 2):
+                raise ValueError("dfc2_c_pipe_stages must be 1 or 2")
+        if "dfc1_m_group" in explicit and explicit["dfc1_m_group"] != "auto":
+            _mg = explicit["dfc1_m_group"]
+            if type(_mg) is not int or _mg not in (1, 16):
+                raise ValueError("dfc1_m_group must be 1 or 16")
+        if "phase_interleave_prologue_tiles" in explicit and explicit["phase_interleave_prologue_tiles"] not in (None, "auto"):
+            _pr = explicit["phase_interleave_prologue_tiles"]
+            if type(_pr) is not int or _pr < 0:
+                raise ValueError("phase_interleave_prologue_tiles must be a non-negative int or None")
+        for _bool_key in (
+            "dfc2_acc_early_release",
+            "dfc2_subtile_publish",
+            "phase_interleave_defer_consumers_until_full",
+            "phase_interleave_fuse_ready_probe_and_producer_claim",
+        ):
+            if _bool_key in explicit and explicit[_bool_key] != "auto" and type(explicit[_bool_key]) is not bool:
+                raise TypeError(f"{_bool_key} must be bool")
+        if "group_hint" in resolved and resolved["group_hint"] is not None:
+            _gh = resolved["group_hint"]
+            if type(_gh) is not int or _gh <= 0:
+                raise ValueError(f"group_hint must be a positive int or None, got {_gh!r}")
+        if resolved["dispatch_mode"] not in Sm107MegaMoEMxfp8DgluKernel._DISPATCH_MODES:
+            raise ValueError(f"dispatch_mode must be one of {Sm107MegaMoEMxfp8DgluKernel._DISPATCH_MODES}, got {resolved['dispatch_mode']!r}")
+        sm_path = resolved["dispatch_mode"] == "sm_specialized"
+        if not sm_path and resolved.get("dfc2_role_clusters") is not None:
+            raise ValueError(
+                "dfc2_role_clusters applies to dispatch_mode='sm_specialized' only; "
+                f"got dispatch_mode={resolved['dispatch_mode']!r}"
+            )
+        if sm_path and resolved["token_back_mode"] is not None:
+            raise ValueError("dispatch_mode='sm_specialized' needs token_back_mode None (the dgrad without a combine); "
+                             f"got token_back_mode={resolved['token_back_mode']!r}")
+        if sm_path:
+            # The SM-specialized dispatch runs on its one tile. The caller's
+            # launch_cluster_count counts clusters of the caller's shape: keep the SM count it promises
+            # (launch_cluster_count * cluster M * cluster N) in clusters of the tile's shape.
+            caller_m, caller_n = tuple(resolved.get("cluster_shape_mnk", Sm107MegaMoEMxfp8DgluKernel._SM_CLUSTER_SHAPE_MNK))[:2]
+            sm_m, sm_n = Sm107MegaMoEMxfp8DgluKernel._SM_CLUSTER_SHAPE_MNK[:2]
+            if "launch_cluster_count" in resolved and (caller_m, caller_n) != (sm_m, sm_n):
+                launch_sms = resolved["launch_cluster_count"] * caller_m * caller_n
+                resolved["launch_cluster_count"] = launch_sms // (sm_m * sm_n)
+                if hint_from_count:
+                    resolved["group_hint"] = resolved["launch_cluster_count"]
+            resolved.update(mma_tiler_mnk=Sm107MegaMoEMxfp8DgluKernel._SM_MMA_TILER_MNK, use_2cta_instrs=True, cluster_shape_mnk=Sm107MegaMoEMxfp8DgluKernel._SM_CLUSTER_SHAPE_MNK)
+        schedule_args = dict(
             intermediate=problem["intermediate_gateup_size"],
             mma_tiler_mnk=resolved["mma_tiler_mnk"],
             use_2cta_instrs=resolved["use_2cta_instrs"],
-        ))
+        )
+        # Build the SM-specialized dispatch plan once via ``_sm_specialized_dispatch_plan`` (single source of truth).
+        sm_role_plan, sm_fallback = cls._sm_specialized_dispatch_plan(resolved)
+        sm_dispatch = sm_role_plan is not None or (sm_path and "launch_cluster_count" not in resolved)
+        if sm_dispatch:
+            # Normalize all SM-specialized fixed knobs here so resolved_dgrad_config matches actual execution
+            # (and explicit bwd_token_in_async_flags=True never conflicts with a caller's default flag_batch).
+            # SM-specialized always runs its role-split schedule (ignoring grouped scheduler's group_hint), so
+            # normalize group_hint to launch_cluster_count to prevent duplicate kernel names / compilations.
+            resolved["token_in_transfer_warp_count"] = Sm107MegaMoEMxfp8DgluKernel._SM_TRANSFER_WARPS
+            resolved["dfc2_d_pipe_stages"] = Sm107MegaMoEMxfp8DgluKernel._SM_D_PIPE_STAGES
+            resolved["token_in_async_flags"] = True
+            resolved["flag_batch"] = 1
+            if sm_role_plan is not None:
+                resolved["group_hint"] = resolved["launch_cluster_count"]
+                resolved["dfc2_role_clusters"] = sm_role_plan.dfc2_role_clusters
+        if sm_dispatch or (sm_path and phase_interleave_fits(**schedule_args)):
+            # Its cluster roles run the rolling schedule with the deferred, fused admission (the tuned
+            # phase-interleaved defaults; the dFC2-role clusters run the short dFC2 phase of a partial few-chunk shape
+            # spatially, so no streaming admission). Its dFC2 tasks count into the ready word, so every dFC2 N fits.
+            schedule = cls.resolve_schedule({"schedule_mode": "phase_interleave"}, **schedule_args,
+                                            streaming_admission=False)
+        else:
+            schedule = cls.resolve_schedule(explicit, **schedule_args)
+        resolved.update(schedule)
         epi = resolved["epi_flag_batch"]
         if resolved["token_back_mode"] is None:
-            # no token-back: only the fc1 batch applies
-            fc1 = 1 if epi is None else epi if isinstance(epi, int) else tuple(epi)[0]
-            resolved["epi_flag_batch"] = (fc1, None)
+            if sm_dispatch:
+                # DualWG epilogue publishes counted ready words directly (no GpuReleaseFlagBatchTracker), so
+                # normalize epi_flag_batch to (1, None) to prevent duplicate kernel names / compilations.
+                resolved["epi_flag_batch"] = (1, None)
+            else:
+                # warp_specialized without token-back: only the fc1 batch applies
+                fc1 = 1 if epi is None else epi if isinstance(epi, int) else tuple(epi)[0]
+                resolved["epi_flag_batch"] = (fc1, None)
         else:
             resolved["epi_flag_batch"] = tuple(epi) if epi is not None else (1, 1)
 
@@ -385,13 +537,12 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             raise ValueError("M16 traversal requires phase_interleave")
         if resolved["input_dedup_mode"] not in ("auto", "off", "rank"):
             raise ValueError("input_dedup_mode must be 'auto', 'off' or 'rank'")
-        if resolved["dfc2_subtile_publish"]:
-            extent = problem["intermediate_gateup_size"]
-            tile_n = resolved["mma_tiler_mnk"][1]
-            bits = 2 if resolved["use_2cta_instrs"] else 1
-            if extent <= 0 or extent % tile_n or extent // tile_n * bits > 30:
+        if resolved["dfc2_subtile_publish"] and not sm_dispatch:
+            if not phase_interleave_fits(
+                problem["intermediate_gateup_size"], resolved["mma_tiler_mnk"], resolved["use_2cta_instrs"]
+            ):
                 raise ValueError("dfc2_subtile_publish requires aligned N and at most 30 ready-mask bits")
-        return resolved
+        return resolved, sm_role_plan, sm_fallback
 
     @classmethod
     def from_kwargs(
@@ -413,11 +564,11 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         local_rank: int,
         num_topk: int,
         max_tokens_per_rank: int,
-        max_recv_size_per_rank: int,
+        max_recv_size_per_rank: Optional[int] = None,
+        data_token_capacity: Optional[int] = None,
         hidden: int,
         launch_cluster_count: int,
         drop_on_overflow: bool,
-        data_token_capacity: Optional[int] = None,
         token_back_mode: Optional[Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"]] = "epi_warps",
         epi_flag_batch: Union[int, Tuple[int, Optional[int]], None] = _UNSPECIFIED,
         flag_batch: int = 1,
@@ -428,7 +579,6 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         dfc2_recompute: bool = False,
         dfc2_col_output: bool = False,
         enable_grad_y2_col_quant: bool = False,
-        use_scaled_cvt: bool = _UNSPECIFIED,
         schedule_mode: Literal["auto", "grouped", "phase_interleave"] = _UNSPECIFIED,
         dfc2_subtile_publish: bool = _UNSPECIFIED,
         dfc2_c_pipe_stages: int = _UNSPECIFIED,
@@ -442,6 +592,8 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         dfc1_m_group: int = _UNSPECIFIED,
         token_in_async_flags: bool = _UNSPECIFIED,
         gate_up_interleaved: bool = True,
+        dfc2_role_clusters: Optional[int] = None,
+        dispatch_mode: Literal["warp_specialized", "sm_specialized"] = "warp_specialized",
     ) -> "Sm107MegaMoEMxfp8DgluKernel":
         """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature."""
         if static_expert_shape is None:
@@ -463,12 +615,14 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
                 "local_rank": local_rank,
                 "topk": num_topk,
                 "max_tokens_per_rank": max_tokens_per_rank,
-                "max_recv_size_per_rank": max_recv_size_per_rank,
+                # Present only when given (absent == physical capacity mode needs no L).
                 **(
-                    {"data_token_capacity": data_token_capacity}
-                    if data_token_capacity is not None
+                    {"max_recv_size_per_rank": max_recv_size_per_rank}
+                    if max_recv_size_per_rank is not None
                     else {}
                 ),
+                # Present only for the physical capacity mode (absent == legacy logical limit).
+                **({"data_token_capacity": data_token_capacity} if data_token_capacity is not None else {}),
                 "gate_up_clamp": gate_up_clamp,
             }
         )
@@ -486,6 +640,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
                 "launch_cluster_count": launch_cluster_count,
                 "drop_on_overflow": drop_on_overflow,
                 "token_back_mode": token_back_mode,
+                "dispatch_mode": dispatch_mode,
                 "epi_flag_batch": epi_flag_batch,
                 "flag_batch": flag_batch,
                 "token_in_async_flags": token_in_async_flags,
@@ -503,19 +658,20 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
                 "phase_interleave_fuse_ready_probe_and_producer_claim": (
                     phase_interleave_fuse_ready_probe_and_producer_claim
                 ),
-                "use_scaled_cvt": use_scaled_cvt,
                 "enable_grad_y2_col_quant": enable_grad_y2_col_quant,
                 "weight_storage_mode": weight_storage_mode,
                 "input_dedup_mode": input_dedup_mode,
                 "dfc1_m_group": dfc1_m_group,
                 # Present only for the non-interleaved gate/up layout (absent == interleaved).
                 **({"gate_up_interleaved": False} if not gate_up_interleaved else {}),
+                # Present only when given (absent == the N // 2 fallback; dfc2_role_clusters is a tunable knob).
+                **({"dfc2_role_clusters": dfc2_role_clusters} if dfc2_role_clusters is not None else {}),
             }
         )
         return cls(problem_desc, impl_desc)
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
-        resolved = self._resolve_tuning(problem_desc, impl_desc)
+        resolved, sm_role_plan, sm_fallback = self._resolve_tuning_with_plan(problem_desc, impl_desc)
         self.resolved_dgrad_config = MappingProxyType(resolved)
         self.input_dedup_mode = resolved["input_dedup_mode"]
         impl_desc = ImplDesc(resolved)
@@ -526,10 +682,9 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         local_rank = problem_desc["local_rank"]
         num_topk = problem_desc["topk"]
         max_tokens_per_rank = problem_desc["max_tokens_per_rank"]
-        max_recv_size_per_rank = min(
-            problem_desc["max_recv_size_per_rank"], world_size * max_tokens_per_rank * num_topk
+        max_recv_size_per_rank, data_token_capacity = resolve_receive_limit(
+            problem_desc, raw_route_count=world_size * max_tokens_per_rank * num_topk
         )
-        data_token_capacity = problem_desc.get("data_token_capacity")
         hidden = problem_desc["hidden_size"]
         combine_format = problem_desc["combine_format"]
         gate_up_clamp = problem_desc["gate_up_clamp"]
@@ -567,7 +722,6 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         phase_interleave_prologue_tiles = impl_desc["phase_interleave_prologue_tiles"]
         phase_interleave_defer_consumers_until_full = impl_desc["phase_interleave_defer_consumers_until_full"]
         phase_interleave_fuse_ready_probe_and_producer_claim = impl_desc["phase_interleave_fuse_ready_probe_and_producer_claim"]
-        use_scaled_cvt = impl_desc["use_scaled_cvt"]
         self.enable_grad_y2_col_quant = impl_desc["enable_grad_y2_col_quant"]
         # Retired rows must be cleared when a captured graph receives fewer tokens.
         self.clear_grad_y2_stale_tail = self.enable_grad_y2_col_quant
@@ -585,6 +739,28 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         if ab_dtype not in _AB_DTYPE_TO_QUANT_KIND:
             raise ValueError(f"ab_dtype {ab_dtype} has no mxfp8 QuantKind.")
 
+        # The SM-specialized dispatch plan was already built once in ``_resolve_tuning_with_plan`` (keeping the
+        # single SmDispatchRolePlan instance with requested/resolved K, source, and role mask).
+        sm_dispatch_role_clusters = sm_role_mask = None
+        if sm_role_plan is not None:
+            sm_dispatch_role_clusters = sm_role_plan.dfc2_role_clusters
+            sm_role_source = sm_role_plan.source
+            sm_role_mask = sm_role_plan.role_mask
+        if token_back_mode is None:
+            self.resolved_dgrad_config = MappingProxyType({
+                **self.resolved_dgrad_config,
+                "dgrad_dispatch": (f"sm_specialized (dfc2_role_clusters={sm_dispatch_role_clusters} "
+                                   f"[{sm_role_source}], roles "
+                                   f"{'locality-domain parity' if sm_role_mask is not None else 'stride'}, "
+                                   f"{Sm107MegaMoEMxfp8DgluKernel._SM_TRANSFER_WARPS} transfer warps, dfc2_d_pipe_stages={Sm107MegaMoEMxfp8DgluKernel._SM_D_PIPE_STAGES}, "
+                                   f"async token-in flags"
+                                   + (", no input dedup: every route row pulled"
+                                      if impl_desc["input_dedup_mode"] == "off" else "") + ")"
+                                   if sm_dispatch_role_clusters is not None else f"warp_specialized ({sm_fallback})"),
+            })
+
+        # Derived internally from the dispatch plan before base __init__ computes dfc2_ready_full_mask.
+        self._use_counted_dfc2_ready = sm_role_plan is not None
         super().__init__(
             mma_tiler_mnk=mma_tiler_mnk,
             cluster_shape_mnk=cluster_shape_mnk,
@@ -612,12 +788,16 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             phase_interleave_fuse_ready_probe_and_producer_claim=(
                 phase_interleave_fuse_ready_probe_and_producer_claim
             ),
-            use_scaled_cvt=use_scaled_cvt,
             act_func=act_func,
             gate_up_clamp=gate_up_clamp,
             weight_storage_mode=weight_storage_mode,
             gate_up_interleaved=impl_desc.get("gate_up_interleaved") is not False,
         )
+
+        # Set after the base constructor (it initializes both for the lean kernel).
+        self.sm_specialized_dispatch = sm_dispatch_role_clusters is not None
+        self.sm_dfc2_role_clusters = sm_dispatch_role_clusters
+        self.sm_dfc2_role_mask = sm_role_mask
 
         # --- Warp topology (realigned for next's TokenCommDeterministic). ---
         # Dispatch owns a contiguous block beginning at warp 8.  TokenComm derives
@@ -687,6 +867,8 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         )
         preferred_epi_regs = 168 if self.token_back_standalone else 200
         self.epi_reg_cnt = min(preferred_epi_regs, epi_register_limit // 8 * 8)
+        if self.sm_specialized_dispatch:
+            self._apply_sm_specialized_topology()
 
         # --- MegaMoE constants. ---
         self.world_size = world_size
@@ -712,54 +894,35 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         )
 
         # --- next Router-push token communication component. ---
-        # dGLU dispatches raw grad_out tokens + the per-token routing prob (topk score)
-        # into the pool; the dfc2 epilogue folds the prob into d_gate/d_up.  So the router
-        # ALWAYS pushes scores into the pool -> apply_topk_at_fc1=True.
-        mma_cta_count = 2 if use_2cta_instrs else 1
-        cta_tile_m = mma_tiler_mnk[0] // mma_cta_count
-        cluster_m, cluster_n = self.cluster_shape_mn
-        tokens_per_fc1_ready_slot = cta_tile_m * cluster_m
-        hidden_per_fc2_cluster_tile = cta_tile_m * cluster_m
-        fc2_done_signals_per_token_tile = ceil_div(hidden, hidden_per_fc2_cluster_tile) * cluster_m * cluster_n
-        promised_launchable_sm_count = launch_cluster_count * cluster_m * cluster_n
-        quant_kind = _AB_DTYPE_TO_QUANT_KIND[ab_dtype]
-        tc_problem_desc = ProblemDesc(
-            {
-                "world_size": world_size,
-                "expert_count": self.num_total_experts,
-                "topk": num_topk,
-                "max_tokens_per_rank": max_tokens_per_rank,
-                "max_recv_size_per_rank": max_recv_size_per_rank,
-                **(
-                    {"data_token_capacity": data_token_capacity}
-                    if data_token_capacity is not None
-                    else {}
-                ),
-                "hidden_size": hidden,
-                "quant_kind": str(quant_kind),
-                "combine_format": combine_format,
-                "apply_topk_at_fc1": True,
-            }
+        tc_problem_desc, tc_impl_desc = self._token_comm_descriptors(
+            problem_desc, impl_desc, self.token_in_transfer_warp_count,
+            receive_limit=(max_recv_size_per_rank, data_token_capacity),
         )
-        tc_impl_desc = ImplDesc(
-            {
-                "token_padding_block": token_padding_block,
-                "sf_padding_block": sf_padding_block,
-                "tokens_per_fc1_ready_slot": tokens_per_fc1_ready_slot,
-                "fc2_done_signals_per_token_tile": fc2_done_signals_per_token_tile,
-                "promised_launchable_sm_count": promised_launchable_sm_count,
-                "token_in_transfer_warp_count": self.token_in_transfer_warp_count,
-                "drop_on_overflow": drop_on_overflow,
-                "token_in_flag_batch": flag_batch,
-                "token_in_async_flags": impl_desc["token_in_async_flags"],
-                "token_back_mode": token_back_mode,
-                "token_back_schedule_mode": self.token_back_schedule_mode,
-                "reduce_topk_in_kernel": False,
-            }
-        )
-        self.token_comm = self._build_token_comm(tc_problem_desc, tc_impl_desc, self.input_dedup_mode)
-        # The mode actually built: "auto" resolves to "rank" or "off" here.
-        self.input_dedup_mode = self.token_comm.input_dedup_mode
+        if self.sm_specialized_dispatch:
+            try:
+                self.token_comm = TokenCommDeterministicSmSpecialized(
+                    tc_problem_desc,
+                    self._sm_token_comm_impl(tc_impl_desc, self.sm_dfc2_role_clusters, self.input_dedup_mode == "off",
+                                             self.sm_dfc2_role_mask),
+                )
+            except ValueError as exc:
+                if data_token_capacity is not None and "Input dedup cannot truncate routes" in str(exc):
+                    raise ValueError(
+                        "dispatch_mode='sm_specialized' uses rank-dedup route words internally (including with "
+                        "input_dedup_mode='off') and does not support a truncated data_token_capacity physical pool "
+                        f"({exc}). Use dispatch_mode='warp_specialized' for truncated physical pools."
+                    ) from exc
+                raise
+            # The dispatch slots fill the operand units the dFC1 unit ring lends (_plan_unit_ring).
+            unit_bytes = self._sm_unit_bytes(ab_dtype)
+            self.unit_ring_lend_units = self._sm_lend_units(self.token_comm.dispatch_row_slot_bytes, unit_bytes)
+            self.token_comm.set_staging(self.unit_ring_lend_units * unit_bytes)
+        else:
+            self.token_comm = self._build_token_comm(tc_problem_desc, tc_impl_desc, self.input_dedup_mode)
+        # The mode actually built: "auto" resolves to "rank" or "off" here. The SM-specialized dispatch without dedup
+        # keeps "off" (every route row is pulled; only its router runs in rank mode for the route table).
+        if not (self.sm_specialized_dispatch and self.token_comm.dispatch_pull_every_route):
+            self.input_dedup_mode = self.token_comm.input_dedup_mode
         if self.token_back_mode is None:
             from ......communication.nvlink_domain.combine_push.kernel import CombinePush
 
@@ -819,7 +982,6 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         self.act_func = act_func
         self.dfc2_recompute = dfc2_recompute
         self.dfc2_col_output = dfc2_col_output
-        self.use_scaled_cvt = use_scaled_cvt
         self.use_2cta_instrs = use_2cta_instrs
 
         # Optional post-kernel token-axis MXFP8 requantization of the routed
@@ -839,6 +1001,217 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
                 sf_padding_block=self.sf_padding_block,
                 dst_k_major=True,
             )
+
+    @staticmethod
+    def _token_comm_descriptors(
+        problem_desc: ProblemDesc,
+        impl_desc: ImplDesc,
+        transfer_warp_count: int,
+        receive_limit: Optional[Tuple[int, Optional[int]]] = None,
+    ):
+        """(ProblemDesc, ImplDesc) of the token-comm transport for a resolved kernel descriptor pair.
+
+        dGLU dispatches raw grad_out tokens + the per-token routing prob (topk score) into the pool; the dfc2
+        epilogue folds the prob into d_gate/d_up. So the router ALWAYS pushes scores into the pool ->
+        apply_topk_at_fc1=True.
+        """
+        world_size = problem_desc["world_size"]
+        num_topk = problem_desc["topk"]
+        max_tokens_per_rank = problem_desc["max_tokens_per_rank"]
+        hidden = problem_desc["hidden_size"]
+        combine_format = problem_desc["combine_format"]
+        mma_tiler_mnk = impl_desc["mma_tiler_mnk"]
+        mma_cta_count = 2 if impl_desc["use_2cta_instrs"] else 1
+        cta_tile_m = mma_tiler_mnk[0] // mma_cta_count
+        cluster_m, cluster_n = tuple(impl_desc["cluster_shape_mnk"])[:2]
+        load_balance_mode = impl_desc["load_balance_mode"]
+        if receive_limit is None:
+            max_recv_size_per_rank, data_token_capacity = resolve_receive_limit(
+                problem_desc, raw_route_count=world_size * max_tokens_per_rank * num_topk
+            )
+        else:
+            max_recv_size_per_rank, data_token_capacity = receive_limit
+        tc_problem_desc = ProblemDesc(
+            {
+                "world_size": world_size,
+                "expert_count": world_size * (problem_desc["expert_count"] // world_size),
+                "topk": num_topk,
+                "max_tokens_per_rank": max_tokens_per_rank,
+                "max_recv_size_per_rank": max_recv_size_per_rank,
+                **({"data_token_capacity": data_token_capacity} if data_token_capacity is not None else {}),
+                "hidden_size": hidden,
+                "quant_kind": str(_AB_DTYPE_TO_QUANT_KIND[_QUANT_KIND_TO_AB_DTYPE[problem_desc["quant_kind"]]]),
+                "combine_format": CombineFormat.parse("bf16" if combine_format is None else str(combine_format)),
+                "apply_topk_at_fc1": True,
+            }
+        )
+        tc_impl_desc = ImplDesc(
+            {
+                "token_padding_block": impl_desc["token_padding_block"],
+                "sf_padding_block": impl_desc["sf_padding_block"],
+                "tokens_per_fc1_ready_slot": cta_tile_m * cluster_m,
+                "fc2_done_signals_per_token_tile": ceil_div(hidden, cta_tile_m * cluster_m) * cluster_m * cluster_n,
+                "promised_launchable_sm_count": impl_desc["launch_cluster_count"] * cluster_m * cluster_n,
+                "token_in_transfer_warp_count": transfer_warp_count,
+                "drop_on_overflow": impl_desc["drop_on_overflow"],
+                "token_in_flag_batch": impl_desc["flag_batch"],
+                "token_in_async_flags": impl_desc["token_in_async_flags"],
+                "token_back_mode": impl_desc["token_back_mode"],
+                # token-back row claiming follows the dgrad's load balancing; None without token-back
+                "token_back_schedule_mode": (
+                    None if impl_desc["token_back_mode"] is None
+                    else load_balance_mode if load_balance_mode == "atomic_counter" else "static"
+                ),
+                "reduce_topk_in_kernel": False,
+            }
+        )
+        return tc_problem_desc, tc_impl_desc
+
+    @staticmethod
+    def _sm_token_comm_impl(tc_impl_desc: ImplDesc, role_clusters: int, pull_every_route: bool,
+                            role_mask=None) -> ImplDesc:
+        return ImplDesc({**tc_impl_desc, "input_dedup_mode": "rank", "dispatch_dfc2_role_clusters": role_clusters,
+                         "dispatch_pull_every_route": pull_every_route, "dispatch_dfc2_role_mask": role_mask})
+
+    @staticmethod
+    def _sm_unit_bytes(ab_dtype) -> int:
+        """One operand unit of the unit ring: the per-CTA A (or B) K-block tile of the 2-CTA tile (128 x K)."""
+        return Sm107MegaMoEMxfp8DgluKernel._SM_MMA_TILER_MNK[0] // 2 * Sm107MegaMoEMxfp8DgluKernel._SM_MMA_TILER_MNK[2] * ab_dtype.width // 8
+
+    @staticmethod
+    def _sm_lend_units(row_slot_bytes: int, unit_bytes: int) -> int:
+        """Operand units a dFC1-role CTA lends to the dispatch slots: room for two whole rows (with scales) per
+        transfer warp, clamped to [2, 3] so pulls stay pipelined without starving the dFC1 ring."""
+        return min(3, max(2, ceil_div(2 * Sm107MegaMoEMxfp8DgluKernel._SM_TRANSFER_WARPS * row_slot_bytes, unit_bytes)))
+
+    @staticmethod
+    def _dual_wg_register_split(num_warps: int, epi_warps: int, task_reg_cnt: int) -> Tuple[int, int]:
+        """``(launch_regs, epilogue_regs)`` for epilogue warps ``0 .. epi_warps - 1`` and task warps above.
+
+        Every warp launches with ``floor8(512 / max_p n_warps(p))`` registers (512 per lane per SM sub-partition,
+        warps ``w % 4 == p``); ``setmaxnreg`` only redistributes what a sub-partition was given, so the epilogue gets
+        ``min_p floor8((n_warps(p) * launch - n_task(p) * task_reg_cnt) / n_epi(p))``.
+        """
+        max_per_partition = (num_warps + 3) // 4
+        entry_regs = min(256, Sm107MegaMoEMxfp8DgluKernel._PARTITION_REGS_PER_LANE // max_per_partition // 8 * 8)
+        epi = 256
+        for partition in range(4):
+            n_epi = sum(1 for w in range(epi_warps) if w % 4 == partition)
+            n_task = sum(1 for w in range(epi_warps, num_warps) if w % 4 == partition)
+            budget = (n_epi + n_task) * entry_regs
+            epi = min(epi, (budget - n_task * task_reg_cnt) // n_epi // 8 * 8)
+        return entry_regs, epi
+
+    @classmethod
+    def _sm_specialized_dispatch_plan(cls, impl_desc: Mapping):
+        """``(SmDispatchRolePlan, None)`` when the kernel runs the SM-specialized dispatch with the dFC1 B-reuse unit
+        ring, else ``(None, reason)``. ``dispatch_mode="sm_specialized"`` (which needs ``token_back_mode=None``) runs
+        on every problem shape except a single-cluster launch (which falls back to warp-specialized). ``K`` is the
+        tunable ``dfc2_role_clusters`` knob clamped into ``[ceil(N / 3), N - 1]``, defaulting to ``N // 2``."""
+        if impl_desc["token_back_mode"] is not None:
+            return None, "combine in the kernel"
+        if impl_desc.get("dispatch_mode", "warp_specialized") != "sm_specialized":
+            return None, "dispatch_mode warp_specialized"
+        if "launch_cluster_count" not in impl_desc:
+            return None, "launch_cluster_count omitted"
+        launch_clusters = impl_desc["launch_cluster_count"]
+        if launch_clusters < 2:
+            return None, "needs at least two clusters"
+        return SmDispatchRolePlan.build(launch_clusters, requested=impl_desc.get("dfc2_role_clusters")), None
+
+    def _apply_sm_specialized_topology(self) -> None:
+        """Renumber the CTA for the SM-specialized dispatch (see ``Sm107MegaMoEMxfp8DgluKernel._SM_EPILOGUE_WARPS``).
+
+        The kernel body selects epilogue warps by ``warp_idx < mma_warp_id`` and every other role by equality, and
+        sizes the accumulator pipeline, TMEM-alloc barrier and scheduler consumers from ``epilogue_warp_id``, so
+        renumbering before ``_setup_attributes`` is enough. The transfer block stays contiguous (TokenComm uses
+        ``thread_idx % transfer_thread_count``).
+        """
+        transfer_warps = len(self.dispatch_warp_id)
+        self.epilogue_warp_id = tuple(range(Sm107MegaMoEMxfp8DgluKernel._SM_EPILOGUE_WARPS))
+        self.mma_warp_id = Sm107MegaMoEMxfp8DgluKernel._SM_EPILOGUE_WARPS
+        self.tma_a_warp_id = Sm107MegaMoEMxfp8DgluKernel._SM_EPILOGUE_WARPS + 1
+        self.tma_b_warp_id = Sm107MegaMoEMxfp8DgluKernel._SM_EPILOGUE_WARPS + 2
+        self.sched_warp_id = Sm107MegaMoEMxfp8DgluKernel._SM_EPILOGUE_WARPS + 3
+        self.dispatch_warp_id = tuple(range(Sm107MegaMoEMxfp8DgluKernel._SM_EPILOGUE_WARPS + 4, Sm107MegaMoEMxfp8DgluKernel._SM_EPILOGUE_WARPS + 4 + transfer_warps))
+        self.c_load_warp_id = self.dispatch_warp_id[-1] + 1
+        num_warps = self.c_load_warp_id + 1
+        self.threads_per_cta = 32 * num_warps
+        _, self.epi_reg_cnt = self._dual_wg_register_split(num_warps, Sm107MegaMoEMxfp8DgluKernel._SM_EPILOGUE_WARPS, Sm107MegaMoEMxfp8DgluKernel._SM_TASK_REG_CNT)
+        self.task_reg_cnt = Sm107MegaMoEMxfp8DgluKernel._SM_TASK_REG_CNT
+        self.dgrad_epilogue_class = DgluMxfp8DualWgEpilogue
+
+    def _setup_attributes(self) -> None:
+        super()._setup_attributes()
+        if self.sm_specialized_dispatch:
+            self._plan_unit_ring()
+
+    def _plan_unit_ring(self) -> None:
+        """SM-specialized dispatch: the dFC1 B-reuse unit ring (fc12 kernel ``dfc1_unit_ring``). Recorded in
+        resolved_dgrad_config["dgrad_dispatch"] (planned when the kernel is compiled).
+
+        Plan, per CTA: ``[U operand units][pad][SF ring of U x 1 KB]`` (+ the misc SMEM). sA and sB alias the unit pool
+        (the per-CTA A and B K-block tiles share one layout), one full / empty barrier pair per unit:
+        * dFC2-role CTAs cycle through the first ``Sm107MegaMoEMxfp8DgluKernel._UNIT_RING_DFC2_UNITS`` units (7 plain K blocks); sPre / sD alias
+          the units after them (spilling into the pad);
+        * dFC1-role CTAs run the dFC1 ring on ``U - L`` units while the dispatch slots occupy the last ``L`` units
+          (``_sm_lend_units``), then grow to ``U`` once the pull of both CTAs is drained.
+        ``U`` = the largest unit count up to ``Sm107MegaMoEMxfp8DgluKernel._UNIT_RING_MAX_UNITS`` that fits. A dFC1 pair takes the second SFA
+        image of the TMEM SF block and two accumulator stages."""
+        import cutlass.utils.blackwell_helpers as sm100_utils
+        import cutlass.utils.blockscaled_layout as blockscaled_utils
+
+        tiled_mma = self._create_tiled_mmas()[0]
+        unit = self._sm_unit_bytes(self.a_dtype)
+        lend = self.unit_ring_lend_units
+        budget = self.smem_capacity // self.occupancy - self._smem_misc_budget_bytes()
+        for units in range(Sm107MegaMoEMxfp8DgluKernel._UNIT_RING_MAX_UNITS, lend + 2, -1):
+            u2 = min(Sm107MegaMoEMxfp8DgluKernel._UNIT_RING_DFC2_UNITS, units)
+            pad = max(0, u2 * unit + self.c_bytes_total + self.d_bytes_total - units * unit)
+            if units * (unit + Sm107MegaMoEMxfp8DgluKernel._UNIT_RING_SF_UNIT_BYTES) + pad <= budget:
+                break
+        segments = self.token_comm.dispatch_segments
+        dispatch = self.resolved_dgrad_config["dgrad_dispatch"].split(", dFC1 B-reuse")[0]
+        self.resolved_dgrad_config = MappingProxyType({
+            **self.resolved_dgrad_config,
+            "dgrad_dispatch": (f"{dispatch}, dFC1 B-reuse unit ring of {units} "
+                               f"units, {lend} lent to the dispatch until it drains (rows pulled "
+                               + (f"in {segments} segments" if segments > 1 else "whole")
+                               + f", {self.token_comm.dispatch_slots} slots per transfer warp"
+                               + f"), dFC2 role {u2} units"),
+        })
+        self.dfc1_unit_ring = True
+        self._unit_ring = OperandUnitRing(full_stages=units, pair=self.use_2cta_instrs)
+        _misc = self._smem_misc_budget_bytes()
+        _ring_used = units * (unit + Sm107MegaMoEMxfp8DgluKernel._UNIT_RING_SF_UNIT_BYTES) + pad + _misc
+        _per_cta = self.smem_capacity // self.occupancy
+        import logging
+        logging.getLogger(__name__).debug(
+            "[smem] capacity=%dB (%dKB)  occupancy=%d  per-CTA budget=%dB (%dKB)\n"
+            "  unit ring: %d x (%dB + %dB SF) + pad=%dB  [dFC1+pull: %d->%du (%d lent=%dKB)"
+            " | dFC2: %du + sPre=%dKB + sD=%dKB]\n"
+            "  fixed: misc=%dB  used=%dB (%.1fKB)  free=%dB (%.1fKB)",
+            self.smem_capacity, self.smem_capacity // 1024, self.occupancy, _per_cta, _per_cta // 1024,
+            units, unit, Sm107MegaMoEMxfp8DgluKernel._UNIT_RING_SF_UNIT_BYTES, pad,
+            units - lend, units, lend, lend * unit // 1024,
+            u2, self.c_bytes_total // 1024, self.d_bytes_total // 1024,
+            _misc, _ring_used, _ring_used / 1024, _per_cta - _ring_used, (_per_cta - _ring_used) / 1024,
+        )
+        self.unit_ring_units = units
+        self.unit_ring_dfc2_units = u2
+        self.unit_ring_lend_units = lend
+        self.unit_ring_unit_bytes = unit
+        self.unit_ring_pad_bytes = pad
+        self.unit_ring_pre_offset = u2 * unit
+        self.unit_ring_d_offset = u2 * unit + self.c_bytes_total
+        self.num_ab_stage = self.num_a_stage = self.num_b_stage = units
+        self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(tiled_mma, self.mma_tiler, self.a_dtype, units)
+        self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tiler, self.b_dtype, units)
+        self.sfa_smem_layout_staged = blockscaled_utils.make_smem_layout_sfa(
+            tiled_mma, self.mma_tiler, self.sf_vec_size, 2 * units)
+        self.sfb_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
+            tiled_mma, self.mma_tiler, self.sf_vec_size, units)
+        self.scheduler.dfc1_pairs = True
 
     @staticmethod
     def _build_token_comm(problem_desc: ProblemDesc, impl_desc: ImplDesc, dedup_mode: str):
@@ -861,7 +1234,8 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
     def _smem_misc_budget_bytes(self) -> int:
         """Reserve the token_comm transport + scheduler SMEM on top of the base misc budget."""
         _sched = getattr(self, "_sched_smem_bytes", 0)
-        return super()._smem_misc_budget_bytes() + self._token_comm_smem_bytes + _sched + self._SMEM_ALLOC_MARGIN
+        _col_sf = 768 if getattr(self, "sm_specialized_dispatch", False) else 0
+        return super()._smem_misc_budget_bytes() + self._token_comm_smem_bytes + _sched + _col_sf + self._SMEM_ALLOC_MARGIN
 
     def get_aux_output_shapes(self) -> dict:
         """Shapes of the fixed-ABI dFC2 auxiliary outputs.

@@ -144,6 +144,9 @@ sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_dense[bf16]
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_causal
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_gqa
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_ragged_tails
+sdpa/frost/test_sdpa_bwd_d256_fp8_sm100.py::test_graph_numerics[mha-full-bf16]
+sdpa/frost/test_sdpa_bwd_d256_fp8_sm100.py::test_graph_numerics[gqa-causal-tail-e4m3]
+sdpa/frost/test_sdpa_bwd_d256_fp8_sm100.py::test_graph_numerics[gqa-rect-tail-fp16]
 # --- MXFP8 backward D128, BHSD (sdpa_bwd_sm100_d128_mxfp8): dense, sequence tail, causal, causal + tail, causal MHA
 # with an odd block count (no walk split), amax, and B = 8 (the unsplit and the split dK/dV plan) (2026-11-13) ---
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_dense[gqa]

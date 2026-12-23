@@ -77,6 +77,7 @@ _STORAGE_TYPES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("code,bits,expected", _STORAGE_TYPES)
 @pytest.mark.parametrize("strides", [None, (24, 1, 6)], ids=["compact", "strided"])
 @pytest.mark.parametrize(
@@ -93,6 +94,7 @@ def test_raw_tensor_like_preserves_storage_dtype(code, bits, expected, strides, 
     assert desc.get_is_pass_by_value()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("code,expected", [(10, cudnn.data_type.FP8_E4M3), (12, cudnn.data_type.FP8_E5M2), (14, cudnn.data_type.FP8_E8M0)])
 @pytest.mark.parametrize("bits,lanes", [(16, 1), (8, 2), (8, 0)], ids=["wrong-width", "vector-lanes", "zero-lanes"])
 def test_raw_tensor_like_does_not_mislabel_non_scalar_fp8(code, expected, bits, lanes):
@@ -102,6 +104,7 @@ def test_raw_tensor_like_does_not_mislabel_non_scalar_fp8(code, expected, bits, 
     assert graph.tensor_like(buffer).get_data_type() != expected
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("code", [7, 8, 9, 11, 13], ids=["e3m4", "e4m3", "e4m3b11fnuz", "e4m3fnuz", "e5m2fnuz"])
 def test_raw_tensor_like_does_not_alias_other_fp8_encodings(code):
     graph = cudnn._pybind_module.backend_graph(handle=0)

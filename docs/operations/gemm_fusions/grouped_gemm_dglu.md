@@ -499,15 +499,16 @@ $$
                     D_row, SFD_row         D_col, SFD_col
 ```
 
-### Optional h output (MXFP8 dSwiGLU)
+### Optional h output (MXFP8 dGLU)
 
-The dSwiGLU epilogue recomputes the forward activation from the saved C to
+The dGLU epilogue recomputes the forward activation from the saved C to
 form D. On request it also writes that activation, column-quantized for the
 FC2 weight gradient, which removes a separate requantization pass before
 that GEMM:
 
 ```text
-h = prob * silu(beta * gate) * (beta * up)
+h = prob * activation(gate, up)
+h = activation(gate, up)          # prob omitted
 ```
 
 - `h`: FP8 codes in D's dtype (E4M3 for MXFP8), shape `(valid_m, N, 1)`
@@ -521,7 +522,11 @@ h = prob * silu(beta * gate) * (beta * up)
   `c` is at byte
   `N*s/32 + (c//128)*4*n + (r//128)*512 + (c%32)*16 + ((c//32)%4)*4 + (r//32)%4`.
 
-Requires SM100/SM103 or SM107, `act_func="dswiglu"`, FP8 A/B with E8M0
+The activation uses the selected parameters, including GeGLU clamping and
+SiTU scales. Multiplication by the optional routing probability occurs
+in FP32 before column quantization and independently of the dprob reduction.
+SM100/SM103 support all three activations. SM107 requires dSwiGLU.
+All paths require FP8 A/B with E8M0
 scales and an FP8 D with E8M0 scales (MXFP8), and N divisible by 128;
 anything else raises `ValueError`. h does not depend on `glu_layout`. D_row,
 D_col and both SFD planes are byte-equal with and without h. With
@@ -859,7 +864,7 @@ Providing both or neither raises `ValueError`.
 - **Optional output h**: `h_tensor` / `sample_h`, with its column scales `sfh_col_tensor` / `sample_sfh_col`
   - h: shape `(valid_m, N, 1)`, stride `(N, 1, valid_m·N)`, dtype must match D_row
   - sfh_col: shape `(valid_m·N/32,)`, contiguous, dtype `float8_e8m0fnu`
-  - See [Optional h output](#optional-h-output-mxfp8-dswiglu)
+  - See [Optional h output](#optional-h-output-mxfp8-dglu)
 
 ### Common Parameters
 
@@ -894,7 +899,7 @@ Providing both or neither raises `ValueError`.
 - `deterministic`: Makes `dprob` bit-exact run to run — see [Deterministic dprob](#deterministic-dprob).
   Default: `False`
 - `generate_h`: Also return the column-quantized activation h and its scales — see
-  [Optional h output](#optional-h-output-mxfp8-dswiglu). Default: `False`
+  [Optional h output](#optional-h-output-mxfp8-dglu). Default: `False`
 - `generate_d_col`: Write the column-quantized D and its scales; `False` returns them as None — see
   [Optional column-quantized D](#optional-column-quantized-d-mxfp8). Default: `True`
 

@@ -84,7 +84,7 @@ def _build_plan(specs, scale, causal, window, deterministic, backward, has_dbias
     graph.deselect_engines([engine.name for engine in graph._candidate_engines()])
     graph.check_support()
     graph.build_plans()
-    return make_call(graph, inputs, outputs, "sdpa_backward" if backward else "sdpa_forward")
+    return make_call(graph, inputs, outputs)
 
 
 def _prepare(

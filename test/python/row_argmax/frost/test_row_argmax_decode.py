@@ -72,6 +72,7 @@ SHARED_MEMORY = 256
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the config
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_config_constants_and_tables():
     """The limits, the derived launch quantities and the two tables: ONE thread-block barrier that every thread issues once, ONE
     shared-memory buffer that is written once."""
@@ -89,6 +90,7 @@ def test_config_constants_and_tables():
     assert str(cfg) == "w65536" and repr(cfg) == "Cfg(WIDTH=65536)" and len(SYMBOL + str(cfg) + "_int64") <= 100
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "width, error, token",
     [
@@ -116,6 +118,7 @@ def test_construction_declines_a_width_by_type(width, error, token):
         entry.RowArgmaxDecode("cpu", width)
 
 
+@pytest.mark.cpu_only_test
 def test_the_kernel_body_refuses_a_config_it_does_not_have():
     """A config of a structurally valid width that is not whole passes of the thread block never reaches a kernel: the config's
     validator declines it, as does an unknown table kind."""
@@ -144,6 +147,7 @@ def _check(ops, **kw):
     return entry.check_support(entry.make_cfg(WIDTH), ops["x"], ops["ids"], ops["out"], **kw)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("table", TABLES)
 def test_served_operands_pass_the_host_checks(table):
     """Every table kind, with and without ``out``, at the row limits, as a strided view of a wider slab and as an expanded row:
@@ -159,6 +163,7 @@ def test_served_operands_pass_the_host_checks(table):
     assert _check(dict(x=slab[1:3, 16 : WIDTH + 16], ids=None, out=None), device_cc=(10, 7)) == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("past", (4, 1), ids=lambda past: f"stride-width-plus-{past}")
 def test_a_one_row_view_binds_whatever_its_row_stride(past):
     """A launch of one row never uses the row stride (the kernel multiplies it by row 0): a one-row view of a slab whose row
@@ -237,6 +242,7 @@ def _mutations():
     return cases
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", sorted(_mutations()))
 def test_typed_declines_name_the_operand(name):
     """One mutation of a served call per decline: the type of the decline and the operand it names, from the support check and
@@ -248,6 +254,7 @@ def test_typed_declines_name_the_operand(name):
         entry.check_binding(entry.make_cfg(WIDTH), ops["x"], ops["ids"], ops["out"])
 
 
+@pytest.mark.cpu_only_test
 def test_binding_check_requires_every_operand_on_the_given_device():
     ops = _host_operands()
     with pytest.raises(ValueError, match="one device"):
@@ -255,6 +262,7 @@ def test_binding_check_requires_every_operand_on_the_given_device():
     assert entry.check_binding(entry.make_cfg(WIDTH), ops["x"], ops["ids"], ops["out"], device="cpu") == 3
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_requires_its_operands_on_the_entrys_device():
     """Operands that agree with each other but not with the entry are declined by name, in front of the compile and the launch:
     the kernel takes addresses, and an address of another device is not one the entry's device can read."""
@@ -268,6 +276,7 @@ def test_a_call_requires_its_operands_on_the_entrys_device():
     assert not k.compiled and not k.buffers
 
 
+@pytest.mark.cpu_only_test
 def test_the_overlap_check_is_over_the_results_a_call_writes():
     """Half-open byte ranges over the first ``rows`` results of ``out``: an ``out`` that ends where ``ids`` begins is served, and
     so is a longer ``out`` whose elements past the call's rows lie over ``ids`` (a launch never writes them); the call's last
@@ -282,6 +291,7 @@ def test_the_overlap_check_is_over_the_results_a_call_writes():
         entry.check_binding(cfg, x, ids, buffer[6:9])
 
 
+@pytest.mark.cpu_only_test
 def test_declines_an_unserved_compute_capability_and_host_operands():
     ops = _host_operands()
     for cc in ((9, 0), (8, 0), (8, 9), (11, 0), (12, 0), (12, 1)):
@@ -293,6 +303,7 @@ def test_declines_an_unserved_compute_capability_and_host_operands():
         _check(ops)
 
 
+@pytest.mark.cpu_only_test
 def test_compile_declines_an_unserved_part_and_a_missing_dsl_before_anything_is_built(monkeypatch):
     """The declines a CALLER reaches, on MODELLED part facts (an entry for ``cuda:0`` with the device's compute capability
     patched: no device is touched): ``compile()``, ``compile(rows)`` and a first call on an unserved part decline by type in
@@ -322,6 +333,7 @@ def test_compile_declines_an_unserved_part_and_a_missing_dsl_before_anything_is_
             host.compile(rows)
 
 
+@pytest.mark.cpu_only_test
 def test_compile_key_holds_the_config_and_the_table_kind():
     """Plan-time facts only: one key per table kind whatever the row count."""
     k = make_entry("cpu")
@@ -333,6 +345,7 @@ def test_compile_key_holds_the_config_and_the_table_kind():
         k.cfg_for(kcfg.MAX_ROWS + 1)
 
 
+@pytest.mark.cpu_only_test
 def test_a_row_count_that_is_not_an_int_is_declined_by_type():
     """``cfg_for``, ``outputs`` and ``compile`` take a row count that is an ``int``: any other type is a ``TypeError`` in front of
     the device, the part and the allocation (the launch facts answer a malformed row count with their own ``ValueError``)."""
@@ -357,6 +370,7 @@ class _CompiledStandIn:
         self.kernel_info = {symbol: {} for symbol in symbols}
 
 
+@pytest.mark.cpu_only_test
 def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count():
     """EVERY served row count: one thread block per row, 1024 threads, the one 256-byte buffer; the form is the config's field."""
     k = make_entry("cpu")
@@ -368,6 +382,7 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count():
     assert k.kernel_symbols_for(1) == () == k.kernel_symbols_for(kcfg.MAX_ROWS), "nothing is compiled: no symbol"
 
 
+@pytest.mark.cpu_only_test
 def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
     k = make_entry("cpu")
     form = k.form_for(7)
@@ -386,6 +401,7 @@ def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
         fact(kcfg.MAX_ROWS)
 
 
+@pytest.mark.cpu_only_test
 def test_kernel_symbols_are_those_of_the_compiled_table_kinds_in_compile_order():
     k = make_entry("cpu")
     k.compiled[k.key("int64")] = _CompiledStandIn(SYMBOL + "w65536_int64_0")
@@ -400,6 +416,7 @@ def test_kernel_symbols_are_those_of_the_compiled_table_kinds_in_compile_order()
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the DSL gates (installed -> version floor -> the part's target -> the compiler that assembles it)
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_dsl_gates_decline_by_version_by_target_and_by_compiler(monkeypatch):
     """A missing DSL and one below the floor name the floor; with the version gate passed a DSL without the part's target
     declines cc 10.7 and serves cc 10.0 / 10.3; with the target present a compiler of the CUDA 12 toolchain flavour declines
@@ -433,6 +450,7 @@ def test_dsl_gates_decline_by_version_by_target_and_by_compiler(monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: exports and the import boundary
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_cudnn_level_export_resolves_to_the_entry():
     import importlib
 
@@ -445,6 +463,7 @@ def test_cudnn_level_export_resolves_to_the_entry():
             module.NoSuchName
 
 
+@pytest.mark.cpu_only_test
 def test_import_cudnn_does_not_import_the_kernel_or_a_heavy_module():
     """The lazy boundary, in fresh interpreters, as a DELTA against an empty interpreter (a distribution can load a package at
     start-up): importing cudnn loads none of the family's modules, no tensor framework and no DSL; the family packages, the
@@ -482,6 +501,7 @@ def test_import_cudnn_does_not_import_the_kernel_or_a_heavy_module():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the reference is the rule
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_reference_gives_the_hand_written_column_of_every_rule_row():
     """The reference of the helpers against the columns written by hand beside each sentence of the rule, and against
     ``torch.argmax`` on the rows that hold no NaN; with a table the result is the table's element at that column."""
@@ -506,6 +526,7 @@ def test_reference_gives_the_hand_written_column_of_every_rule_row():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the order of a launch behind an entry-owned allocation, on stand-ins (cudnn.frost.init_order)
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_the_entry_owned_pair_is_recorded_before_a_launch_can_find_it(monkeypatch):
     """The record of a pair's allocation, on stand-ins (no device): the two vectors are allocated and only THEN an event is
     recorded on the stream that is current at that moment, with both vectors' byte ranges, BEFORE the entry holds the pair.  A
@@ -530,6 +551,7 @@ def test_the_entry_owned_pair_is_recorded_before_a_launch_can_find_it(monkeypatc
     assert k._launch_writes(3, mine) == ((mine.data_ptr(), mine.data_ptr() + 3 * 8),)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("table", TABLES)
 def test_a_call_orders_its_launch_behind_a_pending_record_over_the_out_it_writes(monkeypatch, table):
     """The wiring, on stand-ins with the launch intercepted (no device): IN FRONT of the launch and on the LAUNCH stream, a
@@ -567,6 +589,7 @@ def test_a_call_orders_its_launch_behind_a_pending_record_over_the_out_it_writes
     assert got == alone == s.calls, "without a record: the launch alone"
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_without_out_declines_an_entry_owned_vector_that_lies_over_an_operand(monkeypatch):
     """The overlap check on the RESOLVED operands, on a stand-in pair (an allocation of the entry never lies inside an operand, so
     the case puts a pair there): a call that passes no ``out`` and would write a vector that shares bytes with ``ids`` is declined
@@ -584,6 +607,7 @@ def test_a_call_without_out_declines_an_entry_owned_vector_that_lies_over_an_ope
     assert [c for c in s.calls if c[0] == "launch"] == [("launch",)]
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_takes_the_current_stream_of_the_entrys_device(monkeypatch):
     """The launch stream is torch's current stream OF THE ENTRY'S DEVICE, asked for by device: the caller's current device can be
     another one (on stand-ins; the device case of an entry on a second device needs two devices)."""
@@ -597,6 +621,7 @@ def test_a_call_takes_the_current_stream_of_the_entrys_device(monkeypatch):
     assert asked == [k.device], asked
 
 
+@pytest.mark.cpu_only_test
 def test_a_declined_call_compile_or_outputs_allocates_nothing_and_leaves_no_record(monkeypatch):
     """A decline touches nothing, on stand-ins (no device).  Whatever declines a call, a ``compile`` or an ``outputs`` -- a part
     the kernel does not serve, a DSL gate, a binding check, the row count, a host device -- runs IN FRONT of the pair's
@@ -729,6 +754,7 @@ def _sass(cubin):
     return None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7)), ("sm_120a", None)))
 def test_rendering_holds_the_rule(arch, cc, tmp_path):
     """Trace-compile the kernel for a target and hold, per table kind, the instructions the rule rests on.  The scan: eight

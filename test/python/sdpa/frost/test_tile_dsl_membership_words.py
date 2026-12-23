@@ -80,6 +80,7 @@ def _probe():
 
 
 # ============================================================================ trace-time contracts (no device)
+@pytest.mark.cpu_only_test
 def test_apply_membership_chunk_rejects_a_chunk_wider_than_two_words():
     """``apply_membership_chunk`` serves 1..64 columns (two words); a wider chunk is refused by value."""
     from cudnn.frost.tile_dsl.mask import apply_membership_chunk
@@ -88,6 +89,7 @@ def test_apply_membership_chunk_rejects_a_chunk_wider_than_two_words():
         apply_membership_chunk(None, None, None, n=65)
 
 
+@pytest.mark.cpu_only_test
 def test_apply_membership_words_rejects_too_few_words_for_the_chunk():
     """``apply_membership_words`` refuses a word list that covers fewer columns than the chunk."""
     from cudnn.frost.tile_dsl.mask import apply_membership_words
