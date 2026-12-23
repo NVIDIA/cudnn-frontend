@@ -241,7 +241,10 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
                     f"overlapping and less than {MAX_ROW_PITCH} bytes apart, got strides {list(steps)} at address % 16 = {address % 16}"
                 )
             if port == "initial_state" and len(steps) == 4:
-                if not pool_rows_nest(shape, steps, 16 // DTYPE_BYTES.get(bound, 4)):
+                unit = 16 // DTYPE_BYTES.get(bound, 4)
+                nested = steps[3] == 1 and steps[2] >= shape[3] and steps[1] >= shape[2] * steps[2] and steps[0] >= shape[1] * steps[1]
+                # the op's rule; where it fails, the same rule without the strides of axes of one element
+                if (not nested or steps[0] % unit or steps[1] % unit or steps[2] % unit) and not pool_rows_nest(shape, steps, unit):
                     return (
                         f"initial_state must be bound as {list(shape)} rows of unit stride in their last axis whose 16-byte aligned row, "
                         f"head and slot strides do not overlap, got strides {list(steps)}"
