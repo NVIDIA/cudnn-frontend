@@ -31,6 +31,29 @@ def test_emulation_and_flips_pass():
     _check(actual, emulation, exact)
 
 
+def _heavy_row(exact, emulation, row=(0, 0, 9), weight=300.0):
+    """Scale one row of both tensors (a key every query attends to): it then carries most of the plain norm."""
+    exact, emulation = exact.clone(), emulation.clone()
+    exact[row] *= weight
+    emulation[row] *= weight
+    return exact, emulation
+
+
+def test_one_heavy_row_flip_passes():
+    exact, emulation = _heavy_row(*_triple())
+    actual = emulation.clone()
+    actual[0, 0, 9] *= 1.01  # one dS flip against a large Q row shifts the whole heavy dK row
+    _check(actual, emulation, exact)
+
+
+def test_dropped_rows_fail_beside_a_heavy_row():
+    exact, emulation = _heavy_row(*_triple())
+    actual = emulation.clone()
+    actual[1, 3, :64] = 0.0  # one tile of ordinary rows, a sliver of the plain norm
+    with pytest.raises(AssertionError, match="systematic"):
+        assert_lp_grad(actual, emulation, exact, None, None, tag="dK")
+
+
 def test_wrong_scale_fails_though_the_cosine_is_one():
     exact, emulation = _triple()
     actual = emulation * 1.02  # inside atol + rtol |ref| almost everywhere, and the cosine is exactly 1
