@@ -13,7 +13,9 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason
 
 @pytest.fixture(autouse=True)
 def native(monkeypatch):
-    monkeypatch.setattr(paging, "sm120_half_owner", lambda dq, dv, tile_m=None: sm90_half_owner(dq, dv, paged=True))
+    monkeypatch.setattr(
+        paging, "sm120_half_owner", lambda dq, dv, tile_m=None: "sdpa_fwd_sm90_d128_multi_q" if tile_m == 128 else sm90_half_owner(dq, dv, paged=True)
+    )
     with torch.cuda.stream(torch.cuda.Stream()):
         yield
 
@@ -100,10 +102,108 @@ def test_batch_replay_and_golden(dtype, dims):
     paging.test_sm120_frost_paged_width_determinism(dtype, dims, packed, split_kv=3 if packed else 1, api_type=SdpaFwdDslSm90, arch="sm90")
 
 
+@pytest.mark.parametrize(
+    "page,dims,mask,dtype",
+    [
+        (192, (128, 128), "none", torch.bfloat16),
+        (256, (64, 64), "none", torch.float16),
+        (64, (192, 128), "br", torch.bfloat16),
+        (8, (128, 128), "br", torch.float16),
+        (16, (128, 128), "tl", torch.bfloat16),
+        (256, (192, 192), "none", torch.float16),
+        (192, (256, 256), "br", torch.bfloat16),
+    ],
+)
+def test_multi_q_paged_replay(page, dims, mask, dtype):
+    """Each port has its own page order and pitch. Rebind lengths and page IDs inside a captured graph."""
+    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_PAGED_GEOMETRY
+
+    g, nodes, bufs, ws, _, _ = paging._case(
+        dtype,
+        2,
+        page,
+        True,
+        False,
+        dims=dims,
+        mask=mask,
+        sq=259,
+        tile_m=128,
+        tile_n=MULTI_Q_PAGED_GEOMETRY[dims][0],
+        explicit_plan=True,
+        independent_tables=True,
+    )
+    pack = {nodes[n]: t for n, t in bufs.items()}
+    if mask == "tl":
+        # The second KV page is inside the KV length but wholly beyond the final live query.
+        bufs["ql"][0] = page - 1
+        bufs["vt"][0, 0, 1, 0] = 8
+    g.execute(pack, ws)
+    if mask == "tl":
+        # The dense reference multiplies zero probabilities by V, so restore the finite page for its masked rows.
+        bufs["vt"][0, 0, 1, 0] = 6
+    paging._check(bufs, page, mask=mask)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            g.execute(pack, ws)
+        bufs["kt"][0, 0, 0, 0] = 3
+        bufs["vt"][0, 0, 0, 0] = 7
+        bufs["kl"][0] = page - 1
+        graph.replay()
+        paging._check(bufs, page, mask=mask)
+    finally:
+        graph.reset()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128), (192, 192), (256, 256)])
+def test_multi_q_paged_determinism(dtype, dims):
+    """Forward only. Compare every output after KV ring reuse, replay, request removal, duplication and reordering."""
+    from determinism_utils import assert_bitwise, assert_replays, snapshot
+    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_PAGED_GEOMETRY
+
+    page = 512
+    tile_n = MULTI_Q_PAGED_GEOMETRY[dims][0]
+    g, nodes, bufs, ws, _, _ = paging._case(
+        dtype,
+        2,
+        page,
+        False,
+        True,
+        sq=1153,
+        h=16,
+        dims=dims,
+        tile_m=128,
+        tile_n=tile_n,
+        explicit_plan=True,
+        independent_tables=True,
+    )
+
+    def run():
+        bufs["o"].fill_(float("nan"))
+        bufs["stats"].fill_(float("nan"))
+        g.execute({nodes[n]: t for n, t in bufs.items()}, ws)
+        return {"o": bufs["o"], "lse": bufs["stats"]}
+
+    expected = assert_replays(run)
+    paging._check(bufs, page)
+    for order in ([0], [1, 0, 0]):
+        idx = torch.tensor(order, device="cuda")
+        fresh = {n: t.clone() if n in ("k", "v") else t.index_select(0, idx) for n, t in bufs.items()}
+        fresh["o"].fill_(float("nan"))
+        fresh["stats"].fill_(float("nan"))
+        graph, ports, workspace = paging._build_graph(fresh, page, "none", False, False, 128, tile_n, 1, 0, True)
+        graph.execute({ports[n]: t for n, t in fresh.items()}, workspace)
+        actual = snapshot({"o": fresh["o"], "lse": fresh["stats"]})
+        assert_bitwise(actual, {n: t.index_select(0, idx) for n, t in expected.items()})
+
+
 def test_paged_admission_and_optional_stats():
     from dataclasses import replace
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
-    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs, _sm90_spec, mismatch
+    from cudnn.sdpa.fwd import heuristics
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, SdpaFwdKnobs, _sm90_spec, mismatch
+    from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract
     from cudnn.sdpa.graph_analyzer import analyze
 
     graph, nodes, bufs, ws, _, _ = paging._case(torch.float16, 2, 16, False, True)
@@ -114,6 +214,17 @@ def test_paged_admission_and_optional_stats():
     # THD queries over the pools are admitted; this dense graph's per-batch Stats remain a THD decline of their own.
     assert "dense Q" not in (mismatch(caps, replace(facts, thd=True), SdpaFwdKnobs(tile_m=64, tile_n=64)) or "")
     assert "page_size" in mismatch(caps, replace(facts, page_size=24))
+    multi_q = next(spec.capabilities for spec in ENGINE_SPECS if spec.name == contract.NAME)
+    pinned = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, split_kv=1, pack_gqa=False)
+    assert mismatch(multi_q, facts, pinned) is None
+    for kind in ("A", "FALLBACK"):
+        offered = heuristics.recommend(kind, facts, {"sdpa_fwd_sm90_f16_three_wg": 20540, contract.NAME: 20541})
+        assert offered and all(plan.engine_id != 20541 for plan in offered)
+    for page in (1, 2, 4, 24):
+        assert "page_size" in mismatch(multi_q, replace(facts, page_size=page), pinned)
+    for feature in (dict(thd=True), dict(has_sink=True), dict(window_left=16), dict(seq_kv_t=None)):
+        assert mismatch(multi_q, replace(facts, **feature), pinned) is not None
+
     options = dict(paged_page_size=16, paged_max_seq_len_kv=48, seq_kv_lens_present=True, seq_q_lens_present=True)
 
     def make(**changes):
@@ -126,7 +237,38 @@ def test_paged_admission_and_optional_stats():
     ):
         with pytest.raises(kind, match=message):
             make(**changes).check_support()
-    api = make()
+    for page in (1, 2, 4):
+        with pytest.raises(NotImplementedError, match="page size"):
+            make(tile_m=128, paged_page_size=page).check_support()
+    # Repeated page IDs can address a logical sequence far larger than the physical pools.
+    last = 2**31 - pinned.tile_n
+    assert mismatch(multi_q, replace(facts, s_kv=last), pinned) is None
+    assert "Int32" in mismatch(multi_q, replace(facts, s_kv=last + 1), pinned)
+    for tile in (None, 128):
+        _run_optional_stats(make(tile_m=tile), bufs)
+
+
+@pytest.mark.parametrize("d, tile_n", [(128, 128), (256, 64)])
+def test_multi_q_paged_int32_tile_ceiling(d, tile_n):
+    """Check only descriptors. Page rounding must leave room for the Int32 KV tile ceiling."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q = torch.empty((1, 1, 2, d), device="cuda", dtype=torch.float16)
+    k = torch.empty((1, 1, 64, d), device="cuda", dtype=q.dtype)
+
+    def check(length):
+        api = SdpaFwdDslSm90(
+            q, k, torch.empty_like(k), torch.empty_like(q), tile_m=128, paged_page_size=64, paged_max_seq_len_kv=length, seq_kv_lens_present=True
+        )
+        return api.check_support()
+
+    last = 2**31 - tile_n
+    assert check(last)
+    with pytest.raises(NotImplementedError, match="Int32"):
+        check(last + 1)
+
+
+def _run_optional_stats(api, bufs):
     api.check_support()
     api.compile()
     assert api.scratch_workspace_bytes() == 0

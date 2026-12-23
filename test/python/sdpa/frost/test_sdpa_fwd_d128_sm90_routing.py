@@ -596,6 +596,7 @@ def test_d128_refusal_and_the_picker_read_one_table():
             paged=params.page_size != 0,
             split_kv=params.split_kv,
             bias_fp32=params.bias_fp32,
+            bias=params.has_bias,
         )
         try:
             c.validate_params(params, flavor=c.D128_FLAVOR)
@@ -643,11 +644,11 @@ def test_d512_template_params_messages_are_unchanged():
         (dict(window_left=16), "a sliding window"),
         (dict(window_right=4), "a widened right band"),
         (dict(pack_gqa=True, qh_per_kh=2), "PackGQA"),
-        (dict(page_size=64, seq_kv_lens_present=True), "paged KV"),
+        (dict(page_size=64, seq_kv_lens_present=True, thd_varlen=True), "paged KV"),
         (dict(split_kv=2), "split-KV"),
         (dict(has_bias=True, bias_fp32=True, head_tile=128), "an FP32 additive bias"),
     ],
-    ids=["sink", "swa", "right-band", "pack-gqa", "paged", "split", "fp32-bias"],
+    ids=["sink", "swa", "right-band", "pack-gqa", "paged-thd", "split", "fp32-bias"],
 )
 def test_d128_template_params_refuse_what_d512_keeps(over, feature):
     """validate_params(flavor=D128), one case per refusal; each is a specialization D512 accepts."""
@@ -672,6 +673,7 @@ def test_d128_template_params_accept_the_dense_subset_under_their_own_name():
         dict(has_bias=True),
         dict(has_bias=True, causal=True, intra_wg_overlap=True, persistent=True, causal_walk=1),
         dict(thd_varlen=True, seq_kv_lens_present=True, causal=True, intra_wg_overlap=True),
+        dict(page_size=192, seq_kv_lens_present=True, causal=True, intra_wg_overlap=True),
         dict(thd_varlen=True, seq_kv_lens_present=True, head_tile=128, batch_invariant=True),
     ):
         c.validate_params(dataclasses.replace(c.TemplateParams(), **over), flavor=c.D128_FLAVOR)

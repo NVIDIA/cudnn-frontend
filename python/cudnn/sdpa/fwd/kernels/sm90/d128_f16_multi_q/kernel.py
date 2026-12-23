@@ -55,12 +55,13 @@ a persistent record releases Q after the O store has read it instead of in the w
 
 Constraints:
 - FP16/BF16 in, O in the input dtype, FP32 accumulation.
-- Exact head pairs from MULTI_Q_GEOMETRY and MULTI_Q_THD_GEOMETRY. A partial last Q or KV tile
+- Exact head pairs from MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY and MULTI_Q_PAGED_GEOMETRY. A partial last Q or KV tile
   zero-fills on load and clips on store.
 - Q/K/V/O keep their declared strides: D contiguous, the rest 16-byte multiples.
 - Dense, with optional per-batch lengths, or nonpaged THD on a NATURAL work queue over the live Q tiles
   (one tile per CTA for batch invariance and FP8). Persistent THD supports sinks, sliding windows,
-  widened right bands and score outputs. Split-KV, PackGQA and FP32 bias use the D512 template.
+  widened right bands and score outputs. Paged K/V requires dense Q and device KV lengths. Split-KV, PackGQA and
+  FP32 bias use the D512 template.
 - ``SdpaFwdDslSm90.check_support`` owns the served set.
 
 WGMMA instructions and descriptors live in FROST ``tile_dsl/wgmma.py``, the shared tile
@@ -68,6 +69,7 @@ operations and softmax arithmetic in ``sm90/_common_hopper.py``.
 """
 
 from functools import lru_cache
+from math import gcd
 from types import SimpleNamespace
 from typing import Callable, NamedTuple, Optional, Type
 
@@ -110,6 +112,7 @@ from cudnn.sdpa.fwd.config_sm90 import (  # noqa: F401 (the planner's names stay
     D128_FLAVOR,
     FLAVOR_TILES,
     MULTI_Q_GEOMETRY,
+    MULTI_Q_PAGED_GEOMETRY,
     MULTI_Q_THD_GEOMETRY,
     FP8_GEOMETRY,
     FP8_KV_TILES,
@@ -515,7 +518,7 @@ class SM90FusedMultiHeadAttentionForward:
             its maximum logit with unit scale, whatever the sign of ``scale_mode`` (a zero scale keeps the bias alone).
             ``False`` binds no ``bias`` operand.
         :param bias_fp32: Refused: an FP32 bias tile does not fit beside this body's storage (the D512 body serves it).
-        :param head_dims: The ``(D_QK, D_V)`` storage widths, a ``config_sm90.MULTI_Q_GEOMETRY`` key, which also fixes
+        :param head_dims: The ``(D_QK, D_V)`` storage widths, a key in the selected geometry table, which also fixes
             the KV tile and the K/V stage count. Bias and the batch-invariant class are (128, 128) only.
         :param kv_dtype: FP8 K/V (``Float8E4M3FN`` / ``Float8E5M2``) of the batch-invariant class: WG0 warp 0 loads each
             K and V tile into a raw slot, and warps 1 (K) and 2 (V) widen it exactly into the half ring; O stages in Q's
@@ -531,7 +534,7 @@ class SM90FusedMultiHeadAttentionForward:
         """
 
         fp8 = in_dtype in (cutlass.Float8E4M3FN, cutlass.Float8E5M2)
-        geometry = FP8_GEOMETRY if fp8 else MULTI_Q_THD_GEOMETRY if thd_varlen else MULTI_Q_GEOMETRY
+        geometry = FP8_GEOMETRY if fp8 else MULTI_Q_PAGED_GEOMETRY if page_size else MULTI_Q_THD_GEOMETRY if thd_varlen else MULTI_Q_GEOMETRY
         if head_dims not in geometry:
             raise ValueError(f"prefill_d128_f16_sm90: no geometry for head dims {head_dims}; served: {sorted(geometry)}")
         self.HEAD_QK, self.HEAD_V = head_dims
@@ -636,14 +639,15 @@ class SM90FusedMultiHeadAttentionForward:
             )
         self.has_sink = has_sink
         self.thd_lse_head_stride = 0
-        # Dense-Q paged K/V (FP8 only): each KV tile is KV_TILE // kv_tma_rows boxes, one per page or page part.
-        if page_size and (not self.fp8 or thd_varlen or page_size % 8 or (self.KV_TILE % page_size and page_size % self.KV_TILE)):
-            raise ValueError(
-                f"prefill_d128_f16_sm90: paged K/V is FP8 dense-Q with pages of a multiple of 8 tokens that divide the {self.KV_TILE}-key "
-                f"tile or are a multiple of it; got page_size={page_size}"
-            )
         self.page_size = page_size
-        self.kv_tma_rows = min(page_size, self.KV_TILE) if page_size else self.KV_TILE
+        # A page and a KV tile can meet inside either one. Boxes divide both, keeping the slab pitch of the full tile.
+        self.kv_tma_rows = gcd(page_size, self.KV_TILE)
+        if page_size and (thd_varlen or page_size % 8 or not self.dense_kv_lengths):
+            raise ValueError("prefill_d128_f16_sm90: paged K/V needs dense Q, device KV lengths and pages divisible by 8")
+        if self.fp8 and page_size and self.kv_tma_rows != min(page_size, self.KV_TILE):
+            raise ValueError("prefill_d128_f16_sm90: FP8 page size must divide the KV tile or be a multiple of it")
+        if page_size and not self.fp8 and (batch_invariant or self.low_bit_kv or has_bias):
+            raise ValueError("prefill_d128_f16_sm90: paged half multi-Q requires matching K/V without batch invariance or bias")
         self.split_kv = 1
 
         # Named-barrier ids. The init publish takes barrier_cta_sync's default id 0, so the
@@ -812,11 +816,16 @@ class SM90FusedMultiHeadAttentionForward:
             # One box per page part; dead parts load page -1, which TMA zero-fills, so the byte count never varies.
             table = work.block_table_v if is_v else work.block_table
             parts = self.KV_TILE // self.kv_tma_rows
+            limit = work.kv_len
+            if cutlass.const_expr(not self.fp8 and self.mask_flags & MASK_CAUSAL):
+                # The last live query can end inside a tile. Never look up a page wholly beyond its diagonal.
+                diagonal = work.kv_len - work.q_len if cutlass.const_expr(self.bottom_right) else 0
+                limit = cute.math.min(limit, cute.math.min(work.q_len, work.q_base + self.Q_TILE) + diagonal)
             mbar.arrive(n_bytes=tma_desc.global_tx_bytes() * s_dst.tma_loads_per_tile * parts, pred=prims.elect_sync())
             for part in cutlass.range_constexpr(parts):
                 token = kv_seq_idx + part * self.kv_tma_rows
                 page = cutlass.Int32(-1)
-                if token < work.kv_len:
+                if token < limit:
                     page = table[work.batch, token // self.page_size]
                 source = self.tma_slice(tma_desc, work.kv_head, token % self.page_size, page, order)
                 chunk = SimpleNamespace(
@@ -3423,13 +3432,17 @@ def compile(  # noqa: A001
     that sizes the grid, ``q_stride`` .. ``o_stride`` each port's element strides in
     ``(B, H, S, D)`` mode order and ``lse_stride`` the ``(B, H_q, S_q)`` Stats strides of a
     ``has_lse`` template. The result exposes the positional pointer ABI in
-    ``prepared_host.host``. ``(d_qk, d_v)`` must be a ``config_sm90.MULTI_Q_GEOMETRY`` key (``FP8_GEOMETRY`` for an FP8 graph); this
+    ``prepared_host.host``. ``(d_qk, d_v)`` must be a key in the selected geometry table (``FP8_GEOMETRY`` for an FP8 graph); this
     front coerces them to plain ints, because ``template_key`` refuses a non-plain argument.
     ``persistent_ctas`` caps a persistent record's grid (SdpaFwdDslSm90 sizes it to the
     SM count, as SM120 D512 does): positive exactly when ``PARAMS.persistent``, else 0, so
     a one-tile-per-CTA key never names a device.
     """
-    served = FP8_GEOMETRY if PARAMS.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) else MULTI_Q_THD_GEOMETRY if PARAMS.thd_varlen else MULTI_Q_GEOMETRY
+    served = (
+        FP8_GEOMETRY
+        if PARAMS.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2)
+        else MULTI_Q_PAGED_GEOMETRY if PARAMS.page_size else MULTI_Q_THD_GEOMETRY if PARAMS.thd_varlen else MULTI_Q_GEOMETRY
+    )
     if (d_qk, d_v) not in served:
         raise ValueError(f"prefill_d128_f16_sm90: serves (D_QK, D_V) in {sorted(served)}; got D_QK={d_qk}/D_V={d_v}")
     if isinstance(persistent_ctas, bool) or int(persistent_ctas) < 0 or PARAMS.persistent != (int(persistent_ctas) > 0):

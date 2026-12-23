@@ -2442,6 +2442,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         and isinstance(knobs, SdpaFwdKnobs)
         # The FP8 row's owner checks its own tiles (contract_fp8.mismatch).
         and capabilities.implementation != _sm90_d128_fp8_owner.NAME
+        # Paged half multi-Q is explicit only. Its owner checks geometry and declaration separately.
+        and not (facts.has_paged_kv and capabilities.implementation == _sm90_d128_owner.NAME)
         and (
             (128 in (knobs.tile_m, knobs.tile_n) and 128 in effective_tile_ms(capabilities, facts, knobs))
             or (knobs.tile_n == 96 and 96 in effective_tile_ns(capabilities, facts, knobs))
@@ -7211,9 +7213,13 @@ def _sm90_specs():
     from .kernels.sm90.d128_f16_multi_q.host import lower as d128_lower
     from .kernels.sm90.d128_f16_multi_q.host_fp8 import lower as fp8_lower
     from .kernels.sm90.d192x128_f16_multi_q.host import lower as d192_128_lower
-    from cudnn.sdpa.fwd.config_sm90 import D192_128_FLAVOR, MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY
+    from cudnn.sdpa.fwd.config_sm90 import D192_128_FLAVOR, MULTI_Q_GEOMETRY, MULTI_Q_PAGED_GEOMETRY, MULTI_Q_THD_GEOMETRY
 
-    geometries = MULTI_Q_GEOMETRY | MULTI_Q_THD_GEOMETRY
+    # A head pair's KV tiles across the dense, THD and paged tables; the contract pins the one a graph takes.
+    multi_q_tiles = {}
+    for table in (MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY, MULTI_Q_PAGED_GEOMETRY):
+        for key, geometry in table.items():
+            multi_q_tiles.setdefault(key, set()).add(geometry[0])
 
     legacy = _sm90_spec().capabilities
     specs = []
@@ -7247,16 +7253,16 @@ def _sm90_specs():
             tile_m, tile_n = (_sm90_d192_128_owner.QUERY_TILE, _sm90_d192_128_owner.KV_TILE) if owner is _sm90_d192_128_owner else (dim, dim)
             shapes, tiles_n = frozenset({shape}), ()
             if owner is _sm90_d128_owner:
-                # The multi-Q body's wide geometries, each on its own KV tile (config_sm90.MULTI_Q_GEOMETRY).
-                shapes = frozenset(geometries)
-                tiles_n = tuple((key, frozenset({geometry[0]})) for key, geometry in sorted(geometries.items()))
+                # The multi-Q body's wide geometries, each on its own KV tiles (config_sm90's multi-Q tables).
+                shapes = frozenset(multi_q_tiles)
+                tiles_n = tuple((key, frozenset(tiles)) for key, tiles in sorted(multi_q_tiles.items()))
             capabilities = replace(
                 capabilities,
                 d_shapes=shapes,
                 d_pad_multiple=0,
                 d_envelope_floors=(),
                 tile_ms=frozenset({tile_m}),
-                tile_ns=frozenset({tile_n} | {geometry[0] for geometry in geometries.values()} if owner is _sm90_d128_owner else {tile_n}),
+                tile_ns=frozenset({tile_n}.union(*multi_q_tiles.values()) if owner is _sm90_d128_owner else {tile_n}),
                 tile_ns_by_d_shape=tiles_n,
                 pack_gqa_partial_d_shapes=None,
                 pack_gqas=frozenset({False}),
@@ -7270,7 +7276,7 @@ def _sm90_specs():
                 swa=False,
                 thd_band=band.BandSupport.full_masks() if owner is _sm90_d128_owner else None,
                 padded=owner in (_sm90_d128_owner, _sm90_d192_128_owner),
-                paged_kv=False,
+                paged_kv=owner is _sm90_d128_owner,
                 sink=owner is _sm90_d128_owner,
                 score_max=owner is _sm90_d128_owner,
                 score_sum_exp=owner is _sm90_d128_owner,
