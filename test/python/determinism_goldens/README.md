@@ -1677,6 +1677,12 @@ reached the golden step and skipped there, because no golden is recorded for tha
 python -m pytest -n0 -m L0 sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py -k whole
 ```
 
+Past the MTP band (2026-12-23 PT), THD-Q paged graphs pack such a group whole at any query length. Two more cases cover
+it: BF16 D128 G5 with a 100-token Q envelope at split 2, and FP16 D256 G7 with a 40-token envelope, unsplit, both with
+per-head sinks. On H100 NVL (cuDNN 9.30.0.32, CuTe DSL 4.8.0, Torch 2.14.1+cu130), both passed the FP64 reference, replay
+and batch checks and skipped at the golden step (no golden recorded for that runtime). Goldens and H200 runs of these
+two cases are not covered.
+
 The batch-invariant class (engine 20571) runs the same whole-group pack:
 
 | Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
