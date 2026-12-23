@@ -87,6 +87,21 @@ visibility and tail handling remain part of the QSA contract; this reuse does
 not make QSA and DeepSeek attention interchangeable. Numerical rounding and
 top-k tie rules must also be checked before replacing an external selector.
 
+**Scaled FP8 selection (SM90).** With `torch.float8_e4m3fn` queries and keys,
+supply both `q_scale` and `k_scale` as contiguous, 16-byte aligned FP32 tensors
+on the input device. Each descale multiplies a full 128-channel vector.
+`k_scale` has shape `[B, n_blocks_max]`. Omit both scales for plain E4M3.
+
+- **Prefill:** `qsa_select_forward` takes `q_scale[T, 64]` with `block_size=4`.
+  All inputs (`qi`, `kbar`, `cu_seqlens_q`, optional `q_pos0`, optional BF16 `w`
+  and optional `cand_batch_offsets`) must be contiguous and 16-byte aligned.
+  Caller-supplied `block_ids_out` and `scores_out` must be contiguous and
+  non-overlapping. Neither padded scale prefix is accepted.
+- **Non-paged decode:** `qsa_select_decode_forward` takes
+  `q_scale[B, rows_per_seq, n_heads]` with 32 or 64 heads and `block_size >= 1`.
+  Query and key rows must be 16-byte aligned. With `list_per_sequence=True`,
+  supply all query descales. Only the first row of each sequence is scored.
+
 **Block-scaled selection (SM100, SM103, SM107).** `qsa_select_forward` and
 `qsa_select_decode_forward` infer the format from `qi`, `kbar` and their packed
 `q_scale` and `k_scale` tensors. Both inputs have 128 logical channels.

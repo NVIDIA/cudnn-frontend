@@ -40,7 +40,8 @@ Contract (prefill, THD-packed queries):
 * **The fp8 indexer cache**: ``qi`` and ``kbar`` may both be ``float8_e4m3fn``. On SM100, SM103 and SM107, pass
   ``q_scale`` and ``k_scale`` together for MXFP8, or omit both for plain e4m3 with unit scales. MXFP8 uses DSA-packed
   ``torch.float8_e8m0fnu`` scales, one per 32 channels, contiguous and 16-byte aligned on the input device.
-  On SM90 the plain e4m3 path uses native FP8 WGMMA with reduced internal accumulation precision. Input rounding and accumulation
+  On SM90, pass both scales as contiguous, 16-byte aligned FP32 descales on the input device, one per token and head,
+  or omit both for plain e4m3. Hopper FP8 WGMMA uses reduced internal accumulation precision. Input rounding and accumulation
   precision can affect scores and change the selected blocks near the k-th boundary, even compared with the same values
   upcast to bf16. A mixed pair (one bf16, one e4m3) is refused.
 * **Packed FP4 (SM100, SM103 and SM107)**: ``qi`` and ``kbar`` both use ``torch.float4_e2m1fn_x2`` with a last
@@ -267,8 +268,8 @@ def qsa_select_forward(
 
     Args:
         qi: ``[T, n_heads, head_dim]`` bf16 (or fp16 on SM90) indexer queries, THD-packed; ``n_heads`` in (4, 8, 16, 32, 64)
-            (the groups the DSA unified scorer packs), ``head_dim == 128``. Any strides with a unit last
-            stride are read in place (a column slice of a wider slab needs no copy). ``float8_e4m3fn``
+            (the groups the DSA unified scorer packs), ``head_dim == 128``. Except for SM90 scaled FP8,
+            any strides with a unit last stride are read in place. ``float8_e4m3fn``
             together with an e4m3 ``kbar`` selects the fp8 indexer cache arm. Packed FP4 uses ``[T, n_heads, 64]`` (see module docstring).
         kbar: contiguous compressed keys ``[B, n_blocks_max, head_dim]`` (last dimension 64 for packed FP4), same dtype as ``qi``.
         cu_seqlens_q: ``[B + 1]`` int32 CUDA prefix of the query lengths (``T == cu_seqlens_q[-1]``).
@@ -292,7 +293,10 @@ def qsa_select_forward(
         stream: optional ``cuda.CUstream``; ``None`` = torch's current stream.
         cu_seqlens_q_scale_padded: Q scale prefix in tokens. Defaults to rounding each query length up to a
             multiple of ``128 // n_heads`` on device.
-        q_scale, k_scale: MXFP8, MXFP4 or NVFP4 scales packed by DSA's ``pack_q_scale_thd`` and ``pack_k_scale_thd``.
+        q_scale, k_scale: On SM90, FP32 descales ``[T, n_heads]`` and ``[B, n_blocks_max]`` for E4M3 inputs.
+            This requires 64 heads, ``block_size=4``, contiguous 16-byte aligned inputs and ``cand_batch_offsets``,
+            contiguous ``block_ids_out`` and ``scores_out`` when supplied, and no padded scale prefixes.
+            On SM100-family, MXFP8, MXFP4 or NVFP4 scales packed by DSA's ``pack_q_scale_thd`` and ``pack_k_scale_thd``.
             Both have shape ``[1, M, G]`` with independent capacities ``M`` in multiples of 128 packed rows.
             ``G`` is 8 for NVFP4 and 4 otherwise. Only plain e4m3 can omit both scales among these input dtypes.
         cu_seqlens_k_scale_padded: K scale prefix in compressed blocks. Defaults to ``n_blocks_max`` rounded
@@ -381,8 +385,8 @@ def qsa_select_forward(
                     f"complete blocks, but n_blocks_per_seq = {n_blocks_s} and kbar holds {n_blocks_max} rows per sequence"
                 )
 
-    device_cc = _selector_device("qsa_select_forward", qi, n_heads, q_scale)
-    if device_cc == (9, 0):
+    device_cc = _selector_device("qsa_select_forward", qi, n_heads)
+    if device_cc == (9, 0) and q_scale is None:
         from ._selection_sm90 import select
 
         return select(
@@ -403,7 +407,14 @@ def qsa_select_forward(
             stream=stream,
         )
     k_rows_per_seq = _round_up(n_blocks_max, _SF_ATOM_ROWS)
-    if q_scale is not None:
+    scorer_kwargs = {}
+    if device_cc == (9, 0):
+        from ._selection_sm90 import resolve_max_q, scaled_fp8_args
+
+        if cu_seqlens_q_scale_padded is not None or cu_seqlens_k_scale_padded is not None:
+            raise NotImplementedError("qsa_select_forward on SM90 uses per-token/head FP32 descales and does not accept block-scale padded prefixes")
+        scorer_kwargs = scaled_fp8_args(qi, kbar, q_scale, k_scale, block_size, w=w, cu_seqlens_q=cu_seqlens_q, q_pos0=q_pos0)
+    elif q_scale is not None:
         _check_packed_scale("q_scale", q_scale, precision, qi.device, _round_up(total_q * n_heads, _SF_ATOM_ROWS))
         min_k_rows = batch * k_rows_per_seq if cu_seqlens_k_scale_padded is None else (_SF_ATOM_ROWS if total_q else 0)
         _check_packed_scale("k_scale", k_scale, precision, qi.device, min_k_rows)
@@ -418,8 +429,9 @@ def qsa_select_forward(
     with device_context(qi.device), stream_context(stream, qi.device):
         weights = w if w is not None else _constant_weights(total_q * n_heads, qi.device).view(total_q, n_heads)
         cu_seqlens_k = _padded_cu_seqlens_k(batch, n_blocks_max, qi.device)
-        scorer_kwargs = {}
-        if precision:
+        if device_cc == (9, 0):
+            max_seqlen_q = resolve_max_q(cu_seqlens_q, total_q, n_blocks_max, block_size, max_seqlen_q)
+        elif precision:
             q_align = _SF_ATOM_ROWS // math.gcd(_SF_ATOM_ROWS, n_heads)
             if q_scale is None:
                 sf_groups = INDEXER_SCORER_HEAD_DIM // _SF_VEC_SIZE
@@ -480,7 +492,7 @@ def qsa_select_forward(
     return TupleDict(block_ids=result["indices"], scores=result["logits"])
 
 
-def _selector_device(op, qi, n_heads, q_scale):
+def _selector_device(op, qi, n_heads):
     dsl_problem = cutedsl_requirement_error(op)
     if dsl_problem is not None:
         raise NotImplementedError(dsl_problem)
@@ -495,8 +507,6 @@ def _selector_device(op, qi, n_heads, q_scale):
         raise NotImplementedError(f"{op} requires SM90 or SM100-family (SM100, SM103, SM107), found cc {cc[0]}.{cc[1]}")
     if cc == (9, 0) and _FP4 is not None and qi.dtype == _FP4:
         raise NotImplementedError(f"{op} MXFP4/NVFP4 requires SM100, SM103 or SM107")
-    if cc == (9, 0) and q_scale is not None:
-        raise NotImplementedError(f"{op} on SM90 does not support MXFP8 q_scale and k_scale")
     if cc[0] == 10 and qi.dtype == torch.float16:
         raise NotImplementedError(f"{op} FP16 inputs are currently supported on SM90 and SM100-family supports bfloat16, float8_e4m3fn and packed FP4")
     return cc
@@ -658,7 +668,9 @@ def qsa_select_decode_forward(
       free of concurrent writes until selection completes);
       ``n_blocks_max`` a multiple of 8 (the fp32 score rows are vector-read; size the compressed-key cache to a
       multiple-of-8 row capacity).
-    * ``q_scale``, ``k_scale``: MXFP8, MXFP4 or NVFP4 scales packed by DSA's ``pack_qk_scale_bshd`` with shapes
+    * ``q_scale``, ``k_scale``: On SM90, FP32 descales ``[B, rows_per_seq, n_heads]`` and ``[B, n_blocks_max]`` for
+      E4M3 inputs with 32 or 64 heads and 16-byte aligned query and key rows. Supply every query row even for a shared list.
+      On SM100-family, MXFP8, MXFP4 or NVFP4 scales packed by DSA's ``pack_qk_scale_bshd`` with shapes
       ``[B, round128(rows * n_heads), G]`` and ``[B, round128(n_blocks_max), G]``. ``G`` is 8 for NVFP4 and 4 otherwise.
       ``round128`` rounds up to a multiple of 128. Pack only the first query row (``rows = 1``) for a shared list,
       otherwise all ``rows_per_seq``.
@@ -743,11 +755,17 @@ def qsa_select_decode_forward(
                     f"but n_blocks_per_seq = {n_blocks_s} and kbar holds {n_blocks_max} rows per sequence"
                 )
 
-    device_cc = _selector_device("qsa_select_decode_forward", qi, n_heads, q_scale)
-    if device_cc == (9, 0) and (qi.dtype != torch.bfloat16 or n_heads < 16):
-        return _decode_sm90(qi, kbar, kv_lens, top_k, block_size, list_per_sequence, scale, tie_break, stream)
+    device_cc = _selector_device("qsa_select_decode_forward", qi, n_heads)
     rows = 1 if list_per_sequence else rows_per_seq
-    if precision:
+    scorer_kwargs = {}
+    if device_cc == (9, 0):
+        if q_scale is not None:
+            from ._selection_sm90 import scaled_fp8_args
+
+            scorer_kwargs = scaled_fp8_args(qi, kbar, q_scale, k_scale, block_size, list_per_sequence=list_per_sequence)
+        elif qi.dtype != torch.bfloat16 or n_heads < 16:
+            return _decode_sm90(qi, kbar, kv_lens, top_k, block_size, list_per_sequence, scale, tie_break, stream)
+    elif precision:
         q_rows_padded = _round_up(rows * n_heads, _SF_ATOM_ROWS)
         k_rows_padded = _round_up(n_blocks_max, _SF_ATOM_ROWS)
         if q_scale is not None:
@@ -766,8 +784,7 @@ def qsa_select_decode_forward(
         pos0 = positions if list_per_sequence else positions[:, 0].contiguous()
         q_rows = qi if not list_per_sequence else qi[:, :1]
         weights = _constant_weights(batch * rows * n_heads, qi.device).view(batch, rows, n_heads)
-        scorer_kwargs = {}
-        if precision:
+        if device_cc != (9, 0) and precision:
             if q_scale is None:
                 sf_groups = INDEXER_SCORER_HEAD_DIM // _SF_VEC_SIZE
                 q_scale = _unit_scale_blob((batch, q_rows_padded, sf_groups), qi.device)
