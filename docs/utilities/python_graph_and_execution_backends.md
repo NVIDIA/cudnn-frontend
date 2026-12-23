@@ -970,7 +970,7 @@ admit FP8 K/V use the same FP32 Stats binder. Both note
 queries and graph-plan lowering use the same implementation declaration.
 
 For example, the SM120 general half, D256 all-compute and D512 paired
-implementations can advertise the note on both RTX 5080 and GB10. Dense decode,
+implementations can advertise the note on both RTX 5080 and DGX Spark. Dense decode,
 quantized, token-major and padded Stats plans keep their existing stride contract.
 
 Callers should use the selected plan's note to choose direct HN execution or

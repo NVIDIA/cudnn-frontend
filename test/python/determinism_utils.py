@@ -88,9 +88,14 @@ def runtime():
 
 
 def assert_golden(name, inputs, outputs, *, allowed_inf=None, baseline_dir=None):
-    """Compare committed bytes. A suite can keep its baselines alongside its tests."""
+    """Compare committed bytes with driver-keyed runtime identity and public device labels.
+
+    A suite can keep its baselines alongside its tests.
+    """
     environment = runtime()
     key = hashlib.sha256(json.dumps(environment, sort_keys=True).encode()).hexdigest()[:16]
+    if environment.get("sm") == [12, 1]:
+        environment = {**environment, "gpu": "NVIDIA DGX Spark"}
     record_dir = os.environ.get("CUDNN_DETERMINISM_RECORD")
     check_dir = os.environ.get("CUDNN_DETERMINISM_GOLDENS")
     assert not (record_dir and check_dir), "choose recording or comparison"

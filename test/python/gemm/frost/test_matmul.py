@@ -4210,7 +4210,7 @@ _SPLITK_EPI_CFG = "CONFIG_sm100_128x128x128_128x128x32_cluster1x1_1ctamma"
 def _splitk_cfg(sm100_name=None):
     """The sm120 tree runs every split-K test on one config; the sm100 tree keeps its per-test pick.
 
-    Keyed on the tree, not on SM 12.0 alone: GB10 is SM 12.1, and an sm100 config there is declined by the
+    Keyed on the tree, not on SM 12.0 alone: DGX Spark is SM 12.1, and an sm100 config there is declined by the
     arch gate, which the frost conftest reports as a skip."""
     from cudnn.gemm.frost.tile_config import DEFAULT_CONFIG
 
