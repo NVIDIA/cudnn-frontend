@@ -6860,7 +6860,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # The declared bound, as the planner's right_band_widening fact reads it; the canonical band drops one past Q + KV.
         right_widened = bool(self.window_right)
         pack_whole = (
-            self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened)
+            self.pack_gqa
+            and tile_m == _SM90_TILE_M
+            and h_kv > 0
+            and h_q % h_kv == 0
+            and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened, paged_thd=bool(self.thd and self.paged))
         )
         self._not_implemented_error_if(
             self.pack_gqa and not (pack_whole or pack_gqa_supported(h_q, h_kv, tile_m, partial=True)),

@@ -172,6 +172,26 @@ def test_a_trail_only_row_leads_where_a_generated_entry_says_so(monkeypatch, ent
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)], ids=lambda d: f"d{d[0]}x{d[1]}")
+def test_dense_override_graphs_put_every_frost_plan_ahead_of_the_backend(monkeypatch, cc, dims):
+    """Correctness, not timing: on these parts every FROST plan of a dense causal override-enabled half graph, the
+    trail-only rows included, ranks ahead of the backend's block, whatever a table entry or hand rule says of the shape."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    facts = _facts(b=1, h_q=16, h_kv=16, s_q=65536, s_kv=65536, d_qk=dims[0], d_v=dims[1], device_cc=cc, shape_overrides=True, causal=True)
+    for spec in ENGINE_SPECS:
+        assert placement.place(spec, facts) == placement.LEAD, spec.name
+    monkeypatch.setattr(placement_table, "lookup", Mock(return_value=False))
+    ours = [PlanConfig(_OFFERED[_SM100], object()), PlanConfig(_OFFERED["sdpa_fwd_prefill_sm80_later_parts"], object())]
+    monkeypatch.setattr(heuristics, "recommend", Mock(return_value=ours))
+    assert heuristics.propose("A", facts, _OFFERED) == ours + [BACKEND]
+    for outside in (dict(shape_overrides=False), dict(device_cc=(9, 0)), dict(thd=True), dict(has_paged_kv=True, page_size=16), dict(causal=False)):
+        assert not placement._backend_misreads_dense_overrides(replace(facts, **outside)), outside
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 @pytest.mark.parametrize("verdict", [placement.LEAD, placement.TRAIL])
 def test_propose_preserves_recommendations_and_places_one_marker(monkeypatch, recommendations, kind, verdict):
@@ -1495,8 +1515,9 @@ def test_sm90_ragged_score_graph_leads_only_while_the_backend_plan_is_guarded_of
 
 @pytest.mark.L0
 def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
-    """SM90 paged THD causal graphs on D 64 / 128 / 256 with groups 4 / 8 / 16 pack and take the SM90 split model; other groups keep
-    the unpacked, unsplit plan. Placement properties: queries of up to 64 rows lead whatever the backend; behind a backend engine that
+    """SM90 paged THD causal graphs on D 64 / 128 / 256 with groups 4 / 8 / 16 pack and take the SM90 split model; a group of up to 16
+    that does not divide the 64-row tile packs whole and splits below 64 query rows, and past that only while the packed launch fits
+    one wave; MHA keeps the unpacked, unsplit plan. Placement properties: queries of up to 64 rows lead whatever the backend; behind a backend engine that
     runs D256 fast, the D256 verdict is monotone in the share of that engine's launched tile capacity doing useful work (leads below
     some share, trails above); behind any other backend lead, or none, D256 keeps the packed body."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
@@ -1535,10 +1556,16 @@ def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
     # A backend grid of full tiles in (nearly) full waves leaves the packed body nothing to win back.
     full = [(lead, c) for x, lead, c in by_use if x >= 0.9]
     assert full and not any(lead for lead, _ in full), [c for lead, c in full if lead][:3]
-    for h_q, h_kv in ((40, 8), (16, 16), (24, 8)):  # groups 5, 1, 3 past decode: outside the packed domain
+    for h_q, h_kv in ((40, 8), (24, 8)):  # groups 5, 3 past decode
         x = f(h_q=h_q, h_kv=h_kv, s_q=32, max_total_seq_len_q=128)
-        assert not heuristics._sm90_paged_thd_packed(row.capabilities, x)
-        assert first(x).pack_gqa is not True and first(x).split_kv in (None, 1)
+        assert heuristics._sm90_paged_thd_packed(row.capabilities, x)
+        assert first(x).pack_gqa is True and first(x).split_kv > 1
+    for b in (1, 2, 4, 8, 16):  # group 3 at 128 rows: 21 tokens per tile, 7 tiles x 8 packed heads x b CTAs before the split
+        x = f(h_q=24, h_kv=8, b=b, s_q=128, max_total_seq_len_q=128 * b)
+        assert heuristics._sm90_paged_thd_packed(row.capabilities, x) == (7 * 8 * b < 132), b
+    mha = f(h_q=16, h_kv=16, s_q=32, max_total_seq_len_q=128)
+    assert not heuristics._sm90_paged_thd_packed(row.capabilities, mha)
+    assert first(mha).pack_gqa is not True and first(mha).split_kv in (None, 1)
 
 
 @pytest.mark.L0
@@ -1682,6 +1709,22 @@ def test_sm100_thd_mask_free_gqa_places_by_packability_not_length(cc, bounded):
         unpackable = f(8 * 129, s)
         assert placement_table.class_key(_SM100, unpackable)[8] == "gqa_unpacked"
         assert placement.place(row, unpackable) == placement.TRAIL
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_sm100_paged_window_prefill_keys_a_group_off_the_tile_as_unpacked(cc):
+    """Windowed paged d128 GQA prefill on SM100 / SM103: a group the 128-row tile does not divide keys `gqa_unpacked` even when
+    the row packs it whole with dead tail rows, since the packed class was fit on dividing groups only; a dividing group keys `gqa`."""
+    from cudnn.sdpa import placement_table
+
+    def f(h_q, h_kv):
+        return _facts(b=1, h_q=h_q, h_kv=h_kv, s_q=1024, s_kv=131072, has_paged_kv=True, page_size=16, padded=True, thd=True, window_left=512, device_cc=cc)
+
+    for h_q, h_kv in ((72, 8), (80, 8), (96, 8), (24, 8), (40, 8)):
+        assert placement_table.class_key(_SM100, f(h_q, h_kv))[8] == "gqa_unpacked", (h_q, h_kv)
+    for h_q, h_kv in ((32, 8), (64, 8), (128, 8)):
+        assert placement_table.class_key(_SM100, f(h_q, h_kv))[8] == "gqa", (h_q, h_kv)
 
 
 @pytest.mark.L0
