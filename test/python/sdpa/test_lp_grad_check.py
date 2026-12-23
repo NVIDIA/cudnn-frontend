@@ -65,6 +65,50 @@ def test_flip_in_a_few_term_row_is_left_to_the_elementwise_layer():
         assert_lp_grad(actual, emulation, exact, None, None, tag="dK")  # no elementwise layer: nothing trims it
 
 
+@pytest.mark.parametrize("cap", [False, True])
+def test_outlier_is_trimmed_only_under_an_element_cap(cap):
+    exact, emulation = _triple()
+    actual = emulation.clone()
+    actual[0, 1, 3, 5] += 20.0  # one outlier: an element-count budget admits it, only a cap bounds it
+    if cap:
+        with pytest.raises(AssertionError, match="cap"):
+            _check(actual, emulation, exact)
+    else:
+        with pytest.raises(AssertionError, match="systematic"):
+            assert_lp_grad(actual, emulation, exact, 0.05, 0.05, tag="dQ", keys=actual.shape[-2])
+
+
+def _padded(live=256, rows=1024):
+    """(exact, emulation) whose rows past ``live`` are zero on every side: padding or a masked tail."""
+    exact, emulation = _triple(shape=(1, 1, rows, 64))
+    exact[..., live:, :] = 0.0
+    emulation[..., live:, :] = 0.0
+    return exact, emulation
+
+
+def test_flip_beside_padding_passes():
+    exact, emulation = _padded()
+    actual = emulation.clone()
+    actual[0, 0, 7] *= 1.01
+    _check(actual, emulation, exact)
+
+
+def test_padding_does_not_widen_the_trim():
+    exact, emulation = _padded()
+    actual = emulation.clone()
+    actual[0, 0, 10:13] = 0.0  # three live rows lost: a budget counted over all 1024 rows would trim all three
+    with pytest.raises(AssertionError, match="systematic"):
+        _check(actual, emulation, exact, atol=1.0)
+
+
+def test_written_padding_is_never_trimmed():
+    exact, emulation = _padded()
+    actual = emulation.clone()
+    actual[0, 0, 900] = 0.01  # a row that must stay zero
+    with pytest.raises(AssertionError, match="systematic"):
+        _check(actual, emulation, exact)
+
+
 def test_wrong_scale_fails_though_the_cosine_is_one():
     exact, emulation = _triple()
     actual = emulation * 1.02  # inside atol + rtol |ref| almost everywhere, and the cosine is exactly 1
