@@ -241,6 +241,7 @@ class SM90FusedMultiHeadAttentionForward:
         o_scale: bool = False,
         kv_scale_th: bool = False,
         v_sf_swizzled: bool = False,
+        shared_kv: bool = False,
     ):
         """Initialize the SM90 D512 FMHA prefill kernel configuration.
 
@@ -320,6 +321,8 @@ class SM90FusedMultiHeadAttentionForward:
             and ``l`` sums the unscaled ``p_k``. Dense, paged or ragged K/V; not with ``o_scale``.
         :param v_sf_swizzled: NVFP4 K/V (``kv_dtype`` ``Uint8``, packed E2M1) over paged K/V: V's block scales are in
             the 4-token swizzle (``stage_block_scales``), K's key-major.
+        :param shared_kv: MLA decode (576 / 512) whose V is K's first 512 columns: each K tile is loaded once into a
+            two-slot ring, both PV halves read V from it, and a slot is released after both PV halves.
         """
 
         _, h_q, h_kv, _, _ = shape
@@ -445,6 +448,13 @@ class SM90FusedMultiHeadAttentionForward:
         self.d_v = self.HEAD_TILE if d_v is None else d_v
         # WG2's O half holds no real column: WG1 runs the walk alone. Merged batch-invariant chunks keep WG2.
         self.wg2_idle = d_v is not None and d_v <= self.HEAD_TILE // 2 and not self.bi_merge
+        self.shared_kv = shared_kv
+        if shared_kv:
+            if (self.QK_TILE, self.HEAD_TILE) != (576, 512) or self.low_bit_kv or self.page_gather or has_bias or batch_invariant or self.wg2_idle:
+                raise ValueError("prefill_d512_f16_sm90: shared K/V serves the 16-bit MLA tile (576 / 512) without gather, bias or the batch-invariant class")
+            # V's eight slabs are K's first eight, so the V region becomes a second K slot. P lands in its tile's own
+            # slot, in the ninth (RoPE) slab that QK has finished reading, so the P ring takes no SMEM of its own.
+            self.KV_STAGES, self.P_STAGES = 2, 2
 
         # Named-barrier ids. The init publish takes barrier_cta_sync's default id 0, so
         # the named ones start at 1. Id 1 is the V/O alias rendezvous of the 256 PV
@@ -487,8 +497,10 @@ class SM90FusedMultiHeadAttentionForward:
         self.kv_tile_elems = self.KV_TILE * self.HEAD_TILE
         # One ring slot's distance in 16-byte descriptor start units.
         self.k_slot_units = self.qk_tile_elems * self.storage_dtype.bytes // 16
-        self.v_slot_units = self.kv_tile_elems * self.storage_dtype.bytes // 16
+        self.v_slot_units = self.k_slot_units if self.shared_kv else self.kv_tile_elems * self.storage_dtype.bytes // 16
         self.p_xfer_elems = self.Q_TILE * self.KV_TILE
+        # Distance between P slots: a K slot under shared K/V (P sits in its tile's ninth slab), else one P tile.
+        self.p_slot_elems = self.qk_tile_elems if self.shared_kv else self.p_xfer_elems
 
         # MMA, per 128-thread warpgroup: a thread's QK C slots per row, and its O-half C
         # slots.
@@ -681,14 +693,16 @@ class SM90FusedMultiHeadAttentionForward:
                         slot = kv_empty_state.idx
                         bars.mb_tma_k_empty[slot].wait(kv_empty_state.phase)
                         self.load_one_kv_tile(sK.shifted(slot * self.qk_tile_elems), tma_k_desc, bars.mb_tma_k_full[slot], work, kv_seq_idx, is_v=False)
-                        bars.mb_tma_v_empty[slot].wait(kv_empty_state.phase)
-                        self.load_one_kv_tile(sV.shifted(slot * self.kv_tile_elems), tma_v_desc, bars.mb_tma_v_full[slot], work, kv_seq_idx, is_v=True)
+                        if cutlass.const_expr(not self.shared_kv):
+                            bars.mb_tma_v_empty[slot].wait(kv_empty_state.phase)
+                            self.load_one_kv_tile(sV.shifted(slot * self.kv_tile_elems), tma_v_desc, bars.mb_tma_v_full[slot], work, kv_seq_idx, is_v=True)
                         kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
                 bars.mb_tma_q_empty.wait(q_empty_state.phase)
                 # A slot never filled passes at once (EMPTY starts at phase 1).
                 for _ in cutlass.range_constexpr(self.KV_STAGES):
                     bars.mb_tma_k_empty[kv_empty_state.idx].wait(kv_empty_state.phase)
-                    bars.mb_tma_v_empty[kv_empty_state.idx].wait(kv_empty_state.phase)
+                    if cutlass.const_expr(not self.shared_kv):
+                        bars.mb_tma_v_empty[kv_empty_state.idx].wait(kv_empty_state.phase)
                     kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
             elif cutlass.const_expr(self.page_gather):
                 self.gather_kv_tiles(sK, sV, bars, work, k_pool, v_pool, tid)
@@ -1320,7 +1334,7 @@ class SM90FusedMultiHeadAttentionForward:
             head_tile=self.QK_TILE,
             k_steps=self.qk_steps,
         )
-        if cutlass.const_expr(not self.kv_scale_th):
+        if cutlass.const_expr(not self.kv_scale_th and not self.shared_kv):
             prims.bar_warp_sync(cute.arch.FULL_MASK)
             if prims.elect_sync():
                 bars.mb_tma_k_empty[slot].arrive()
@@ -1354,7 +1368,7 @@ class SM90FusedMultiHeadAttentionForward:
         probability_words = cutlass.Vector.from_elements([s_regs[2 * word] for word in range(self.qk_row_slots)], cutlass.Float32).bitcast(cutlass.Uint32)
         if cutlass.const_expr(not self.wg2_idle):
             bars.mb_p_xfer_empty[p_state.idx].wait(p_state.phase)
-            store_fragment(probability_words, sP_xfer_raw.subview(p_state.idx * self.p_xfer_elems), local_tid)
+            store_fragment(probability_words, sP_xfer_raw.subview(p_state.idx * self.p_slot_elems), local_tid)
             prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
             prims.bar_warp_sync(cute.arch.FULL_MASK)
             if prims.elect_sync():
@@ -1365,11 +1379,12 @@ class SM90FusedMultiHeadAttentionForward:
         alpha = softmax_params.alpha.load(0, 2)
         # As in WG2's step: probe this V generation once, correct the completed O half
         # while V may still land, and wait only on a miss.
-        v_ready = prims.mbarrier_try_wait_parity(bars.mb_tma_v_full[slot].smem_ptr, kv_full_state.phase, time_limit=1)
+        v_full = bars.mb_tma_k_full if cutlass.const_expr(self.shared_kv) else bars.mb_tma_v_full
+        v_ready = prims.mbarrier_try_wait_parity(v_full[slot].smem_ptr, kv_full_state.phase, time_limit=1)
         if cutlass.const_expr(not is_first_kv_tile):
             rescale_output(output, alpha)
         if not v_ready:
-            bars.mb_tma_v_full[slot].wait(kv_full_state.phase)
+            v_full[slot].wait(kv_full_state.phase)
         if cutlass.const_expr(self.page_gather):
             prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
         if cutlass.const_expr(self.sanitize_kv_tail and is_first_kv_tile):
@@ -1383,7 +1398,7 @@ class SM90FusedMultiHeadAttentionForward:
         )
         prims.bar_warp_sync(cute.arch.FULL_MASK)
         if prims.elect_sync():
-            bars.mb_tma_v_empty[slot].arrive()
+            (bars.mb_tma_k_empty if cutlass.const_expr(self.shared_kv) else bars.mb_tma_v_empty)[slot].arrive()
         kv_full_state = advance(kv_full_state, self.KV_STAGES)
         if cutlass.const_expr(self.bi_merge):
             # The walk's last tile always ends a chunk, so the merged state is complete at finalization.
@@ -1437,25 +1452,27 @@ class SM90FusedMultiHeadAttentionForward:
         # this role has not released it and v_full_state advances only after the
         # fallback.
         slot = v_full_state.idx
-        v_ready = prims.mbarrier_try_wait_parity(bars.mb_tma_v_full[slot].smem_ptr, v_full_state.phase, time_limit=1)
+        # Shared K/V: V is the K slot WG1 has already waited on; it stays full until both halves release it.
+        v_full = bars.mb_tma_k_full if cutlass.const_expr(self.shared_kv) else bars.mb_tma_v_full
+        v_ready = prims.mbarrier_try_wait_parity(v_full[slot].smem_ptr, v_full_state.phase, time_limit=1)
         if cutlass.const_expr(not is_first_kv_tile):
             rescale_output(output, alpha)
         bars.mb_p_xfer_full[p_state.idx].wait(p_state.phase)
         if not v_ready:
-            bars.mb_tma_v_full[slot].wait(v_full_state.phase)
+            v_full[slot].wait(v_full_state.phase)
         if cutlass.const_expr(self.page_gather):
             prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
         if cutlass.const_expr(self.sanitize_kv_tail and is_first_kv_tile):
             self.sanitize_v_tail(basic_params.sV_raw, basic_params.work, local_tid, half=1)
         mma_pv(
             SimpleNamespace(o_regs=output, v_desc=mma_params.v_desc + slot * self.v_slot_units),
-            p_desc + p_state.idx * (self.p_xfer_elems * self.storage_dtype.bytes // 16),
+            p_desc + p_state.idx * (self.p_slot_elems * self.storage_dtype.bytes // 16),
             is_first_kv_tile,
             ab_dtype=self.storage_dtype,
         )
         prims.bar_warp_sync(cute.arch.FULL_MASK)
         if prims.elect_sync():
-            bars.mb_tma_v_empty[slot].arrive()
+            (bars.mb_tma_k_empty if cutlass.const_expr(self.shared_kv) else bars.mb_tma_v_empty)[slot].arrive()
         prims.bar_warp_sync(cute.arch.FULL_MASK)
         if prims.elect_sync():
             bars.mb_p_xfer_empty[p_state.idx].arrive()
@@ -2182,10 +2199,18 @@ class SM90FusedMultiHeadAttentionForward:
         # to 16 B, with a ring's stages 8 B apart.
         sQ_raw = cutlass.Array(self.storage_dtype, self.qk_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
         sK_raw = cutlass.Array(self.storage_dtype, self.KV_STAGES * self.qk_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
-        sVO_raw = cutlass.Array(self.storage_dtype, self.KV_STAGES * self.kv_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
+        # Shared K/V: V is each K slot's first eight slabs, and O aliases K's first slot.
+        sVO_raw = (
+            sK_raw
+            if self.shared_kv
+            else cutlass.Array(self.storage_dtype, self.KV_STAGES * self.kv_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
+        )
         sV_raw = sVO_raw
         sO_raw = sVO_raw
-        sP_xfer_raw = cutlass.Array(self.storage_dtype, self.P_STAGES * self.p_xfer_elems, alignment=1024, space=cutlass.AddressSpace.smem)
+        if cutlass.const_expr(self.shared_kv):
+            sP_xfer_raw = sK_raw.subview(self.qk_tile_elems - self.p_xfer_elems)
+        else:
+            sP_xfer_raw = cutlass.Array(self.storage_dtype, self.P_STAGES * self.p_xfer_elems, alignment=1024, space=cutlass.AddressSpace.smem)
         sAlpha_xfer_raw = cutlass.Array(cutlass.Float32, self.row_factor_elems, alignment=128, space=cutlass.AddressSpace.smem)
         sInvSum_xfer_raw = cutlass.Array(cutlass.Float32, self.row_factor_elems, alignment=128, space=cutlass.AddressSpace.smem)
         # Batch-invariant chunk merges: each row's (a1, a2) at slots 2*row and 2*row + 1 (bi_publish_factors).
@@ -2246,7 +2271,8 @@ class SM90FusedMultiHeadAttentionForward:
             mb_tma_k_empty=MBarrier(
                 cutlass.Array(cutlass.Int64, self.KV_STAGES, alignment=16, space=cutlass.AddressSpace.smem),
                 stages=self.KV_STAGES,
-                init_count=cute.arch.WARPS_PER_WARPGROUP,
+                # Shared K/V: the slot holds V too, so both PV halves release it.
+                init_count=(2 if self.shared_kv else 1) * cute.arch.WARPS_PER_WARPGROUP,
                 producer=Producer.THREAD,
             ),
             mb_tma_v_full=MBarrier(
@@ -2862,6 +2888,47 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
     artifact keys on all of these parameters.
     """
     _arguments = dict(locals())
+    kernel, kernel_shared = (
+        _make_kernel(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, d_qk, d_v, shared) for shared in (False, PARAMS.shared_kv)
+    )
+    if not PARAMS.shared_kv:
+        kernel_shared = None
+    if kernel.runtime_s:
+        _arguments = dict(
+            b=b,
+            h_q=h_q,
+            h_kv=h_kv,
+            q_rows_full=kernel.q_rows_full,
+            square=kernel.square,
+            kv_tail_mask=kernel.kv_tail_mask,
+            tma_orders=kernel.tma_orders,
+            has_lse_stride=lse_stride is not None,
+            target=target,
+            d_qk=d_qk,
+            d_v=d_v,
+        )
+    _cache_key = _template_key(globals(), _arguments, "compile")
+    scores = (PARAMS.has_score_max, PARAMS.has_score_sum_exp) if PARAMS.has_score_max or PARAMS.has_score_sum_exp else None
+    return compile_host(
+        kernel,
+        STORAGE_DTYPE,
+        d_qk,
+        d_v,
+        # A THD split always writes partial Stats; this names the final (declared) output.
+        lse_stride is not None if kernel.thd_split else PARAMS.has_lse or scores is not None,
+        bool(PARAMS.thd_varlen and lse_stride and lse_stride[2] == 1 and lse_stride[1] != 1),
+        _cache_key,
+        target,
+        bias_dtype=kernel.bias_dtype,
+        split_host=_host_thd_split if kernel.thd_split else None,
+        scores=scores,
+        kv_dtype=KV_DTYPE,
+        kernel_shared=kernel_shared,
+    )
+
+
+def _make_kernel(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, d_qk, d_v, shared_kv):
+    """One traced tile of this specialization; ``shared_kv`` selects the shared-K/V MLA tile."""
     kernel = SM90FusedMultiHeadAttentionForward(
         (b, h_q, h_kv, s_q, s_kv),
         in_dtype=STORAGE_DTYPE,
@@ -2894,6 +2961,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         o_scale=PARAMS.o_scale,
         kv_scale_th=PARAMS.kv_scale_th,
         v_sf_swizzled=PARAMS.v_sf_swizzled,
+        shared_kv=shared_kv,
     )
     # The V width bounds the batch-invariant split's direct partial stores (the head tile is an envelope).
     kernel.d_v = d_v
@@ -2908,7 +2976,6 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
     kernel.thd_lse_head_stride = int(lse_stride[1]) if PARAMS.thd_varlen and lse_stride else 0
     # Score outputs share Stats' layout; a score-only plan binds that layout through the lse slot and writes no Stats.
     kernel.writes_lse = PARAMS.has_lse
-    scores = (PARAMS.has_score_max, PARAMS.has_score_sum_exp) if PARAMS.has_score_max or PARAMS.has_score_sum_exp else None
     paged = PARAMS.page_size > 0
     kernel.tma_orders = tuple(
         order(stride, shape, heads, pool)
@@ -2922,33 +2989,4 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
     if PARAMS.thd_varlen and PARAMS.split_kv > 1:
         # Compact [split, token, head, D] partials: split is the map's outer axis.
         kernel.tma_orders = (*kernel.tma_orders[:3], (3, 1, 2, 0))
-    if kernel.runtime_s:
-        _arguments = dict(
-            b=b,
-            h_q=h_q,
-            h_kv=h_kv,
-            q_rows_full=kernel.q_rows_full,
-            square=kernel.square,
-            kv_tail_mask=kernel.kv_tail_mask,
-            tma_orders=kernel.tma_orders,
-            has_lse_stride=lse_stride is not None,
-            target=target,
-            d_qk=d_qk,
-            d_v=d_v,
-        )
-    _cache_key = _template_key(globals(), _arguments, "compile")
-    return compile_host(
-        kernel,
-        STORAGE_DTYPE,
-        d_qk,
-        d_v,
-        # A THD split always writes partial Stats; this names the final (declared) output.
-        lse_stride is not None if kernel.thd_split else PARAMS.has_lse or scores is not None,
-        bool(PARAMS.thd_varlen and lse_stride and lse_stride[2] == 1 and lse_stride[1] != 1),
-        _cache_key,
-        target,
-        bias_dtype=kernel.bias_dtype,
-        split_host=_host_thd_split if kernel.thd_split else None,
-        scores=scores,
-        kv_dtype=KV_DTYPE,
-    )
+    return kernel

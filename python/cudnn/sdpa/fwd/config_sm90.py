@@ -800,6 +800,10 @@ class TemplateParams:
     has_amax: bool = False
     # Pass-by-value attn_scale has no build-time sign.
     runtime_scale: bool = False
+    # MLA decode (head_tile 576, V 512) whose V is the first 512 columns of K's own rows (one latent record per token):
+    # the producer loads each K tile once and both PV halves read V from that slot, so the freed V region deepens the
+    # K ring to two slots. The launcher runs it only when the bound V and its page table alias K's. Appended.
+    shared_kv: bool = False
 
 
 # The measured whole-group band: decode / MTP graphs (declared S_q 1-16, a THD envelope included) with equal Q/K and V head dims,

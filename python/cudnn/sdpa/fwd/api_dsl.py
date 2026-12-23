@@ -6925,6 +6925,16 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             o_scale=self.o_scale,
             kv_scale_th=self.kv_scale_th,
             v_sf_swizzled=self.nvfp4_v_sf_swizzled,
+            # MLA latent cache: V may be K's first 512 columns. The plan compiles the shared-K/V tile too, and each call
+            # launches it only when the bound V (and its page table) alias K.
+            shared_kv=(d_qk, d_v) == (576, 512)
+            and not (self._fp8 or self._nvfp4_kv or self._mixed_fp8_kv or self.batch_invariant)
+            and self.bias_desc is None
+            and self.score_max_desc is None
+            and self.score_sum_exp_desc is None
+            and not (self.thd and self.split_kv > 1)
+            and self.k_desc.dtype == self.v_desc.dtype
+            and tuple(self.k_desc.stride) == tuple(self.v_desc.stride),
         )
         if self._fp8:
             # D128: contract_fp8.d128_kv_tile (128-key overlapped tiles for a causal band short of a long walk, 256-key
