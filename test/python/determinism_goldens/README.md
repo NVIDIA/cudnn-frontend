@@ -11307,6 +11307,14 @@ Review closeout: the SM107 D512 FP8 class moved into the actual selected
 `test_sdpa_fp8_sm107.py` entry; direct collection of the former backward file
 was not CI inclusion. The new kernel now carries its required cuDNN prefix.
 
+### D512 FP8 non-reciprocal scales — 2026-12-23
+
+On B200 (Torch 2.14.1+cu130, cuDNN 9.24, CuTe DSL 4.8.1), the six
+non-reciprocal scale cases passed for D512 E4M3 and D256 E4M3/E5M2.
+The D512 BF16 replay and batch test also matched a golden recorded from the
+unmodified kernel on the same runtime. No committed golden changed.
+SM103 and SM107 execution remains unverified for this change.
+
 ### D512 MXFP8 backward — 2026-11-10
 
 `TestD512Mxfp8Backward` is collected by the SM100 MXFP8 entry and the

@@ -1314,7 +1314,9 @@ payloads, scalar scales, O, Stats and upstream gradients across batch changes;
 it compares dQ/dK/dV bytes and whole-batch Amax reductions. Cases include
 left windows, repeated/reordered/duplicated batches through 129 requests and
 changed-input CUDA Graph replay. The deterministic flag selects the same
-arithmetic. This qualification does not add MXFP8 or packed backward support.
+arithmetic. For non-reciprocal S scales, dS uses unscaled probabilities;
+the S scale pair applies to the dV path. This qualification does not add
+MXFP8 or packed backward support.
 
 The D512 MXFP8 backward pair uses the same fixed owner order, consuming
 canonical E8M0 scale bytes and independently quantized columnwise payloads.
