@@ -8,7 +8,6 @@ import pytest
 import torch
 
 from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
-from cudnn.sdpa.fwd.config_sm80 import pick_flavor
 from frost_test_utils import _SM, requires_dsl
 
 pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 80, reason="requires native SM80")]
@@ -79,8 +78,7 @@ def test_short_q_masked_rebind_replay(sq, tile_m, mask, d, dv, tile_n, dtype):
     short_q = (d == dv and d in (128, 256) and sq <= 128) or (d == 192 and dv == 128 and sq <= 64)
     expected = tile_m if tile_m is not None else (64 if short_q else 128)
     assert (api.kernel_tile_m, api.kernel_num_warps) == (expected, expected // 16)
-    short_d256 = d == dv == 256 and sq <= 128 and expected == 64
-    expected_n = tile_n if tile_n is not None else (32 if short_d256 or (sq > 128 and pick_flavor(d, dv) == "qwen") else 64)
+    expected_n = tile_n if tile_n is not None else (32 if d == dv == 256 and sq <= 128 and expected == 64 else 64)
     assert api.kernel_tile_n == expected_n
     api.compile()
     artifact = api._compiled_kernel

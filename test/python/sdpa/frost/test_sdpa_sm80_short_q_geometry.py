@@ -7,7 +7,7 @@ import torch
 
 from cudnn.api_base import TensorDesc
 from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
-from cudnn.sdpa.fwd.config_sm80 import TemplateParams, pick_flavor, validate_params
+from cudnn.sdpa.fwd.config_sm80 import TemplateParams, validate_params
 
 pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
@@ -78,8 +78,7 @@ def test_declared_geometry_and_explicit_tile(sq, d, dv, thd, tile_m, expected, m
     )
     assert api.check_support()
     assert (api.kernel_tile_m, api.kernel_num_warps) == expected
-    short_d256 = d == dv == 256 and sq <= 128 and expected[0] == 64
-    assert api.kernel_tile_n == (32 if not thd and (short_d256 or (sq > 128 and pick_flavor(d, dv) == "qwen")) else 64)
+    assert api.kernel_tile_n == (32 if d == dv == 256 and not thd and sq <= 128 and expected[0] == 64 else 64)
     validate_params(
         TemplateParams(
             d_qk=api.flavor_d_qk,
