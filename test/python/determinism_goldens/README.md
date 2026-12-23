@@ -15303,14 +15303,22 @@ The SM90 (Hopper) BF16 dGLU kernel, now reached through `cudnn.ops.grouped_gemm_
 on SM90 (measured below as `grouped_gemm_dglu_wrapper_sm90`; the rerun under the new name is
 pending), takes the same `deterministic=True` flag:
 each (token, N-tile) partial goes to its own FP32 slot, with one slot per
-SM90 N tile (128 or 256 columns, rounded up to whole clusters along N). The
-wrapper zero-fills the slots and sums them on the launch stream, as on SM100.
+SM90 N tile (128 or 256 columns, rounded up to whole clusters along N). Within
+a tile, the four lanes that hold a row's partial are summed in a fixed order and
+one lane writes the row's slot. The wrapper zero-fills the slots and sums them
+on the launch stream, as on SM100.
 `gemm/cutedsl/test_grouped_gemm_dglu_bf16_sm90_determinism.py` (18 L0 cases,
 plus an L1 case at the DeepSeek-V3 FC2 dgrad shape) checks replay under
 concurrent work at both tiles and the (1, 2) and (2, 2) clusters. It also
 checks partial N tiles, expert reorder, solo, duplicate and changed-neighbor
 runs, D_row against the atomic path, dprob against the Torch reference,
 empty experts, the launch stream, and dbias and JAX rejections.
+
+The H100 results and compile checks below were measured on an earlier kernel in
+which each of the four lanes added its own partial to the row's slot; the
+fixed-order lane sum with one writer replaced it afterwards. They have not been
+rerun on the current kernel, so the deterministic dprob path is unverified on
+SM90 until the suite runs again on H100.
 
 On H100 (NVIDIA H100 80GB HBM3, SM90), the suite passed 19
 of 19 (L0 and L1). The L1 control shows the atomic dprob changed in 19 of 19
