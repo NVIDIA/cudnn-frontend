@@ -866,3 +866,18 @@ def test_native_d576_dense_binding(paged, hnd, v_hnd, d, d_v):
 def test_native_d576_binding_rejects_outside_envelope(d, d_v):
     with pytest.raises(ValueError, match="supported half attention head dimension pair"):
         _fixture(d=d, d_v=d_v)
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_bi_merged_o_scratch_overlap_rejects_before_resetting_locks(observed, monkeypatch):
+    fills = []
+    monkeypatch.setattr(prep._buffers, "fill_word_async", lambda *args: fills.append(args))
+    spec = SimpleNamespace(bi_om_bytes=4096, bi_om_lock_words=16, index={"o_partial_ptr": 0})
+    # A (2, 1, 65, 4) int32 key mask: 520 words from 0x100000; a bare address carries span -1.
+    mask = prep.BufferFacts(0x100000, "int32", (2, 0), 520 if observed else -1, (2, 1, 65, 4), (260, 260, 4, 1))
+    frame = [None]
+    with pytest.raises(ValueError, match="overlaps key_mask"):
+        prep._bind_bi_om(spec, frame, {"key_mask": mask}, 0x100400, 17)
+    assert fills == [] and frame == [None]
+    prep._bind_bi_om(spec, frame, {"key_mask": mask}, 0x100000 + 520 * 4 + 16, 17)
+    assert frame == [0x100000 + 520 * 4 + 16] and len(fills) == 1

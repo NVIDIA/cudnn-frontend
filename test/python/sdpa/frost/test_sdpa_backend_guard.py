@@ -1672,10 +1672,16 @@ def test_nonpositive_scale_engine_guard_is_current(monkeypatch):
         g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
         for index in [i for i, p in enumerate(g.plans) if int(p.engine_id) in engines]:
             o.fill_(float("nan"))
-            _run_plan(g, pack, index)
+            try:
+                _run_plan(g, pack, index)
+            except RuntimeError as error:
+                message = str(error)
+                if "SDPA requires a finite, positive attention scale" in message and "CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND" in message:
+                    continue
+                raise
             outcomes.append((scale, int(g.plans[index].engine_id), _nonpositive_scale_wrong(o, ref)))
     if not outcomes:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} offers none of engines {engines} for this graph")
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no executable guarded plans from engines {engines} for this graph")
     wrong = [outcome for outcome in outcomes if outcome[2]]
     if recorded is None:
         assert len(wrong) == len(outcomes), (

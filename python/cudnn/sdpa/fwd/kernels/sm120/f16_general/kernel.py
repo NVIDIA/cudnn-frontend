@@ -120,7 +120,8 @@ _compile_prepared_host = _prepared_host.compile_host
 PREPARED_KV_TAIL_NATIVE = True
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
-validate_params(PARAMS, allow_paged=True, allow_paged_thd=True, allow_thd_split=True)
+# Mixed FP8 KV stays unsplit.
+validate_params(PARAMS, allow_paged=True, allow_paged_split=PARAMS.dtype_kv == -1, allow_paged_thd=True, allow_thd_split=True)
 _host = _paged_host if PARAMS.page_size else _dense_host
 _host_thd_split = _paged_host_thd_split if PARAMS.page_size else _dense_host_thd_split
 

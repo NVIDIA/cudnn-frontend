@@ -366,8 +366,7 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
     if d <= 128:
         # Tile-only knobs keep the default unsplit value (None) legal.
         assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64)) is None
-        reason = engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, split_kv=2))
-        assert reason is not None and "decode tile" in reason
+        assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, split_kv=2)) is None
     if d <= 256:
         assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=16, split_kv=2)) is None
     if d == 256:

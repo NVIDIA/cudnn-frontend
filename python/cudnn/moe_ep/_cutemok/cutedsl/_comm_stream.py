@@ -6,9 +6,8 @@
 
 """The communication CTAs' task stream loop, shared by the megakernels' forward and backward.
 
-Every communication warp works through one linear stream of blocks (rows x columns of one macrobatch, the caller's
-``block_shape``) in dependency order: it takes its first block statically and every later one by an atomic add on a
-global head, waits until the block's producer is done, loads the block into one of its own buffers in the arena
+A communication warp claims a tile row by an atomic add on a global head and waits for its producer.
+It processes all the row's column blocks in order, loading each into one of its own buffers in the arena
 (MXFP8: two of 16 KiB, the next block's load in flight while the current one is processed; BF16: one of 32 KiB),
 and processes it.  No buffer is shared between warps and no warp has a fixed role: what a block is, what it waits
 for, how it is loaded, what is done with it once it landed and which counter it arrives on come from the caller's
@@ -19,27 +18,26 @@ Private device module of the megakernels.  Every size, count and index is a runt
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Uint32
+from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
-from ._bwd_device_helpers import _nanosleep_compat
+from ._bwd_device_helpers import _load_peer_float, _nanosleep_compat
 from ._host_common import TAIL_WIDTH
 from ._mxfp8_quant import _store_shared_v4_words
 from ._tma_1d import tma_load_1d_raw, tma_store_1d_raw, zero_shared_bulk
 
 # The task stream (``run_stream``).  The comm CTA's warps 0 .. STREAM_WARPS - 1 each own STREAM_WARP_BYTES of the arena
-# and one mbarrier per buffer (one arrival per lane and phase) in the storage struct; a claim takes STREAM_GROUP_BLOCKS
-# consecutive column blocks of one tile row (one atomic per group, the group's readiness read once).  The constants
-# below are the MXFP8 geometry -- STREAM_BUFFERS buffers of STREAM_ROWS x STREAM_COLUMNS BF16 (16 KiB each), whose
-# quantization writes a pulled block's normal and transposed e4m3 and both scale layouts straight to global memory
-# (``_stream_quantize``: STREAM_ROW_TILES_PER_SCALE_TILE 32-row tiles share one 128-row scale tile); the BF16 hooks
-# take one 32 KiB buffer holding a comm_tile_shape tile (``block_shape``).
+# and one mbarrier per buffer (one arrival per lane and phase). One warp owns a tile row across the full hidden
+# dimension, so the first dY block can supply the router weights for every column without a cross-warp wait.
+# The constants below are the MXFP8 geometry -- STREAM_BUFFERS buffers of STREAM_ROWS x STREAM_COLUMNS BF16 (16 KiB
+# each), whose quantization writes a pulled block's normal and transposed e4m3 and both scale layouts straight to
+# global memory (``_stream_quantize``: STREAM_ROW_TILES_PER_SCALE_TILE 32-row tiles share one 128-row scale tile);
+# the BF16 hooks take one 32 KiB buffer holding a comm_tile_shape tile (``block_shape``).
 STREAM_ROWS = 32
 STREAM_COLUMNS = 256  # a hidden that is a multiple of 256 fills every block; a 128-wide H tail (the has_tail
 #                       variant) leaves the last column block half full (_stream_row_bytes)
 STREAM_BUFFERS = 2
-STREAM_GROUP_BLOCKS = 4
 STREAM_WARPS = 7
 # 1 KiB: a warp's STREAM_ROWS rows of 1 KiB hold its two 16 KiB buffers
 STREAM_ROW_BYTES = STREAM_BUFFERS * STREAM_COLUMNS * 2
@@ -205,19 +203,33 @@ def store_row(
 
 
 @cute.jit
-def _group_block(group: Int32, groups: Int32, reciprocal_groups: Int32) -> tuple[Int32, Int32]:
-    """(stream task, first column block) of group ``group``: task ``group / groups``, column block
-    STREAM_GROUP_BLOCKS x (group % groups); ``reciprocal_groups`` is ``_reciprocal_u32(groups)``."""
-    task = _divide_u32(group, groups, reciprocal_groups)
-    return task, (group - task * groups) * Int32(STREAM_GROUP_BLOCKS)
+def init_stream_mbarriers(stream_mbarriers: cute.Pointer, count: cutlass.Constexpr) -> None:
+    """Every thread of a communication CTA, before ``run_stream``: thread 0 initializes the ``count`` stream buffer
+    barriers (STREAM_WARPS x the hooks' buffers; WARP_LANES arrivals each, one per lane and phase), then the init
+    fence and a CTA barrier, so no stream warp arrives on or waits for a barrier before it is initialized.  The four
+    megakernels' streams share it."""
+    if cute.arch.thread_idx()[0] == Int32(0):
+        for barrier in cutlass.range_constexpr(count):
+            cute.arch.mbarrier_init(stream_mbarriers + Int32(barrier), WARP_LANES)
+    cute.arch.mbarrier_init_fence()
+    cute.arch.sync_threads()
 
 
 @cute.jit
-def _group_end(column: Int32, column_blocks: Int32, reciprocal_group: Int32) -> Int32:
-    """One past the last column block of the group of column block ``column``: the next multiple of
-    STREAM_GROUP_BLOCKS, at most ``column_blocks``; ``reciprocal_group`` is ``_reciprocal_u32(STREAM_GROUP_BLOCKS)``."""
-    group_blocks = Int32(STREAM_GROUP_BLOCKS)
-    return cutlass.min((_divide_u32(column, group_blocks, reciprocal_group) + Int32(1)) * group_blocks, column_blocks)
+def load_router_weight(column: Int32, router_peer_table: cute.Tensor, peer: Int32, route: Int32) -> Float32:
+    """Start the peer load with the first dY block. Padding rows have zero weight."""
+    score = Float32(0.0)
+    if column == Int32(0):
+        if peer >= Int32(0):
+            score = _load_peer_float(router_peer_table, peer, route)
+    return score
+
+
+@cute.jit
+def store_router_weight(column: Int32, router_weights: cute.Tensor, index: Int32, weight: Float32) -> None:
+    """Publish one weight per ring row with the dY arrivals for the Down dgrad epilogue."""
+    if column == Int32(0):
+        router_weights[index] = weight
 
 
 def block_shape(rows: int, columns: int, buffers: int) -> tuple:
@@ -250,25 +262,17 @@ def run_stream(
     head: cute.Pointer,
     arena: cute.Pointer,
     stream_mbarriers: cute.Pointer,
-    blocks: Int32,
-    groups: Int32,
-    reciprocal_groups: Int32,
-    reciprocal_group: Int32,
+    tasks: Int32,
     column_blocks: Int32,
-    comm_cta: Int32,
-    num_comm_sms: Int32,
     phase_bits: Int32,
 ) -> Int32:
     """The communication task stream's loop, shared by the forward (``_forward_stream``) and the backward
     (``_backward_stream``): warps 0 .. STREAM_WARPS - 1 of every comm CTA (warp 7 idles) work through the
-    stream's blocks, numbered per group of STREAM_GROUP_BLOCKS consecutive column blocks of one stream task:
-    ``blocks`` is the number of groups (tasks x ``groups``), group ``g`` is column blocks ``STREAM_GROUP_BLOCKS x
-    (g % groups)`` .. of task ``g / groups`` (``_group_block`` / ``_group_end``).  Warp ``w`` takes group ``w x
-    num_comm_sms + comm_cta`` first, then its group's next column block (same rows, already ready), else
-    ``atomic_add(head) + warps_total`` (``head`` zero at launch).  With two buffers the next block is issued into
-    the other buffer before the current one is processed when its producer is done; otherwise (and always with
-    one buffer) at the top of the next iteration, after the pending arrivals were released when the producer is
-    not done (a waiting warp never holds back anything).  One issue site per case and one decode: the first
+    stream in dependency order. Each atomic claim, including the first, assigns one task (a whole tile row)
+    to a running warp. A single communication warp can drain the stream, even with other CTAs off the GPU.
+    With two buffers, issue the next block before processing the current one if its producer is ready. Otherwise
+    (and always with one buffer) issue at the top of the next iteration. Release pending arrivals before waiting
+    for a producer so a waiting warp never holds back its work. One issue site per case and one decode: the first
     block is taken by an iteration with no current block.  Arrivals are batched:
     the warp keeps one pending counter address and releases the count when the next block's address differs
     (``red.release.gpu``).  ``phase_bits`` carries the warp's buffer-barrier phases in and out (the backward
@@ -277,8 +281,10 @@ def run_stream(
     What a block is comes from the caller's hooks, which read their operands from ``operands`` (a list whose
     layout the caller owns): ``_stream_decode`` (task -> queue, macrobatch, tile of ``block_rows`` rows), ``_stream_ready_lane0``
     (lane 0's answer whether the block's producer is done), ``_stream_issue`` (the block into a buffer with
-    the lane's schedule entries read here), ``_stream_arrival`` (the counter word the processed block arrives
-    on, 0 for none), ``_stream_process`` (the block's bytes, landed), ``_stream_drain`` (every lane, before the
+    the lane's schedule entries read here; it returns one Float32 per lane, the block's carry), ``_stream_arrival``
+    (the counter word the processed block arrives on, 0 for none), ``_stream_process`` (the block's bytes, landed,
+    with the carry returned by its issue. With two buffers the first block's carry is reused across the row,
+    so each lane loads its router weight once), ``_stream_drain`` (every lane, before the
     pending arrivals of a queue are released: complete what the counted blocks wrote, when ``_stream_process`` left
     that open) and ``_stream_schedule_row`` (the schedule index of the block's first row; the lane's entries are those
     of that row plus ``lane``).  The
@@ -286,14 +292,10 @@ def run_stream(
     ``self._stream_block`` (compile time, ``block_shape``): (rows, columns, buffers) -- MXFP8 two 16 KiB buffers of
     STREAM_ROWS x STREAM_COLUMNS (the next block loads while the current one is quantized), BF16 one 32 KiB buffer
     holding a whole communication tile (the next tile's decode, readiness and schedule reads overlap the current
-    one's load and stores); lanes past the rows read no schedule entry.
-    ``reciprocal_groups`` /
-    ``reciprocal_group`` are the caller's ``_reciprocal_u32`` of ``groups`` / STREAM_GROUP_BLOCKS (the per-block
-    divisors; no division per block)."""
+    one's load and stores); lanes past the rows read no schedule entry."""
     thread = cute.arch.thread_idx()[0]
     warp = thread >> Int32(5)
     lane = thread & Int32(31)
-    warps_total = Int32(STREAM_WARPS) * num_comm_sms
     # Compile time (``block_shape``): the block's rows and the warp's buffer count; its columns are the hooks' business.
     block_rows = self._stream_block[0]
     buffers = self._stream_block[2]
@@ -306,15 +308,16 @@ def run_stream(
         pending_address = Int64(0)
         pending_queue = Int32(STREAM_PULL)  # the queue of the pending arrivals' blocks
         # The current block, in buffer ``current`` (issued unless ``issued`` is 0); -1 before the first one.
-        block = Int32(-1)
+        task = Int32(-1)
         current = Int32(buffers - 1)  # two buffers: the first block goes to buffer 0, the "other" one
         issued = Int32(1)
         known_ready = Int32(0)  # lane 0's readiness answer for the current block when it was taken
         queue = Int32(STREAM_PULL)
         macro = Int32(0)
         row = Int32(0)
-        column = Int32(0)
-        while block < blocks:
+        column = column_blocks - Int32(1)  # claim the first task on entry
+        carry = Float32(0.0)
+        while task < tasks:
             other = Int32(0)  # one buffer: every block goes through it
             if cutlass.const_expr(buffers == 2):
                 other = Int32(1) - current
@@ -328,7 +331,7 @@ def run_stream(
                         _nanosleep_compat(POLL_SLEEP_NS)
                 cute.arch.sync_warp()
                 schedule_row = self._stream_schedule_row(operands, macro, row) + lane
-                self._stream_issue(
+                carry = self._stream_issue(
                     operands,
                     queue,
                     row,
@@ -339,41 +342,33 @@ def run_stream(
                     _lane_entry(schedule_peer_rank, schedule_row, lane, block_rows),
                     _lane_entry(schedule_peer_token_idx, schedule_row, lane, block_rows),
                 )
-            # The next block: the current group's next column block (same rows, already ready), else a new group --
-            # the warp's first one dealt statically, every later one by the atomic.
-            n_block = block
+            # Continue the current tile row or claim another one at its last column.
+            n_task = task
             n_column = column + Int32(1)
             n_queue = queue
             n_macro = macro
             n_row = row
             n_ready = Int32(1)
-            group_end = _group_end(column, column_blocks, reciprocal_group)
-            new_group = Int32(0)
-            if n_column >= group_end:
-                new_group = Int32(1)
-            if block < Int32(0):
-                new_group = Int32(1)
-            if new_group == Int32(1):
-                n_block = warp * num_comm_sms + comm_cta
-                if block >= Int32(0):
-                    taken = Int32(0)
-                    if lane == Int32(0):
-                        taken = cute.arch.atomic_add(head, Int32(1), sem="relaxed", scope="gpu")
-                    n_block = cute.arch.shuffle_sync(taken, 0) + warps_total
-                if n_block < blocks:
-                    n_task, n_column = _group_block(n_block, groups, reciprocal_groups)
+            if n_column >= column_blocks:
+                n_column = Int32(0)
+                taken = Int32(0)
+                if lane == Int32(0):
+                    taken = cute.arch.atomic_add(head, Int32(1), sem="relaxed", scope="gpu")
+                n_task = cute.arch.shuffle_sync(taken, 0)
+                if n_task < tasks:
                     n_queue, n_macro, n_tile = self._stream_decode(operands, n_task)
                     n_row = n_tile * Int32(block_rows)
                     n_ready = cute.arch.shuffle_sync(self._stream_ready_lane0(operands, n_queue, n_macro, n_row), 0)
             # Issue it into the other buffer now when its producer is done, else after the current one (always after
             # it with one buffer: the next iteration's top waits for the current block's stores to read the buffer).
             n_issued = Int32(0)
+            n_carry = Float32(0.0)
             if cutlass.const_expr(buffers == 2):
-                if n_block < blocks:
+                if n_task < tasks:
                     if n_ready == Int32(1):
                         cute.arch.sync_warp()
                         n_schedule_row = self._stream_schedule_row(operands, n_macro, n_row) + lane
-                        self._stream_issue(
+                        n_carry = self._stream_issue(
                             operands,
                             n_queue,
                             n_row,
@@ -384,8 +379,10 @@ def run_stream(
                             _lane_entry(schedule_peer_rank, n_schedule_row, lane, block_rows),
                             _lane_entry(schedule_peer_token_idx, n_schedule_row, lane, block_rows),
                         )
+                        if n_column != Int32(0):
+                            n_carry = carry  # same row, even when the next buffer is already in flight
                         n_issued = Int32(1)
-            if block >= Int32(0):
+            if task >= Int32(0):
                 # Process the current block; a change of arrival word releases the pending arrivals first.
                 address = self._stream_arrival(operands, queue, macro, row)
                 if pending > Int32(0):
@@ -402,10 +399,12 @@ def run_stream(
                     pending = pending + Int32(1)
                 cute.arch.mbarrier_wait(mbar_base + current, (new_phase_bits >> current) & Int32(1))
                 new_phase_bits = new_phase_bits ^ (Int32(1) << current)
-                self._stream_process(operands, queue, macro, row, column, warp_base + current * buffer_bytes, lane, schedule_peer_rank, schedule_peer_token_idx)
+                self._stream_process(
+                    operands, queue, macro, row, column, warp_base + current * buffer_bytes, lane, schedule_peer_rank, schedule_peer_token_idx, carry
+                )
             # A next block that waits for its producer: release what this warp counted before it waits.
             waits = Int32(0)  # the next block's producer is not done: this warp waits at the next iteration's top
-            if n_block < blocks:
+            if n_task < tasks:
                 if cutlass.const_expr(buffers == 2):
                     waits = Int32(1) - n_issued
                 else:
@@ -419,9 +418,10 @@ def run_stream(
                         _red_release_add_gpu(pending_address, pending)
                     pending = Int32(0)
             current = other
+            carry = n_carry  # a next block not issued yet gets its carry from the issue at the top
             issued = n_issued
             known_ready = n_ready
-            block = n_block
+            task = n_task
             queue = n_queue
             macro = n_macro
             row = n_row

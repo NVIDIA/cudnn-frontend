@@ -12,12 +12,15 @@ TEMPLATE_NAME = "prefill_d128_f16"
 KERNEL_FILE = "sm100/d128_f16_multi_q/kernel.py"
 LEGACY_ROW = "sdpa_fwd_prefill_sm100"
 
+# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit): a plan serves any sign.
+RUNTIME_SCALE_SIGN = True
+
 
 def packs_whole_group(group: int, *, thd: bool, paged: bool, split_kv: int) -> bool:
-    """Whether D128 PackGQA packs ``group`` whole on a nonpaged unsplit THD launch although it shares no factor with the
-    128-row tile (3, 5, 7, ...): each tile holds 128 // G tokens and its last 128 % G rows stay dead. Other groups pack their
-    largest divisor of the tile."""
-    return thd and not paged and split_kv <= 1 and 1 < group < 128 and group % 2 == 1
+    """Whether D128 PackGQA packs ``group`` whole on an unsplit THD launch although the 128-row tile does not divide it: an
+    odd group (3, 5, 7, ...) nonpaged or paged, and any such group (6, 10, 12, ...) paged. Each tile holds 128 // G tokens and
+    its last 128 % G rows stay dead. Other groups pack their largest divisor of the tile."""
+    return thd and split_kv <= 1 and 1 < group < 128 and (128 % group != 0 if paged else group % 2 == 1)
 
 
 @dataclass(frozen=True)

@@ -418,6 +418,15 @@ flashinfer/fused_moe/batch_invariant/{api_w4a16.py,blocks/swap_w4a16.py,spec_w4a
 The W4A16 Lean model and cases in test/python/moe/cutedsl/lean/RoutedMoE/ adapt
 flashinfer/batch_invariant/lean/BIKernels/{MoEW4a16.lean,MoEW4a16Cases.lean}.
 
+The MegaMoE snapshot in python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/
+includes FlashInfer contributions via cutedsl_megamoe (see VENDOR.md in that
+directory for the revision). The arithmetic in helpers/bi_arithmetic/ and
+kernel_src/blackwell/inference/w4a16/decoder_nvfp4.py retain Apache-2.0.
+The files epilogue.py, mainloop.py, megamoe_kernel.py, tmem_epilogue.py
+and token_comm.py in that W4A16 directory and the workspace layout in
+_deps/pre_unification/common/workspace.py retain BSD-3-Clause (entry 3).
+Copyright (c) 2026 FlashInfer contributors.
+
 The batch-invariant recurrent Kimi Delta Attention (class kda.bf16.c16) in
 python/cudnn/linear_attention/batch_invariant/kda/ adapts sources from FlashInfer at
 commit 2cc98cb7b: the persistent BT=16 engine prefill kernel and MMA reference in

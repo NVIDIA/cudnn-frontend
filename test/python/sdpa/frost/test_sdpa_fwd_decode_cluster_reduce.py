@@ -107,10 +107,10 @@ def test_knob_is_a_public_zero_one_knob_that_an_unset_record_does_not_carry():
 
 
 def test_only_the_split_decode_rows_carry_the_form():
-    """The capability domain: the D256 swap-AB, D128 single-Q and D128 FP8 swap-AB rows have True, and every other row declines a
-    request with the same reason."""
+    """The capability domain: the D256 swap-AB, D128 single-Q, D128 FP8 swap-AB and batch-invariant swap-AB rows have True,
+    and every other row declines a request with the same reason."""
     with_form = {s.name for s in engines.ENGINE_SPECS if True in s.capabilities.cluster_reduces}
-    assert with_form == {SWAP_AB, single_q.NAME, fp8_swap_ab.NAME}
+    assert with_form == {SWAP_AB, single_q.NAME, fp8_swap_ab.NAME, "sdpa_fwd_sm100_bi_swap", "sdpa_fwd_sm107_bi_swap"}
     assert all(False in s.capabilities.cluster_reduces for s in engines.ENGINE_SPECS)
     request = SdpaFwdKnobs(split_kv=4, cluster_reduce=True)
     for spec in engines.ENGINE_SPECS:

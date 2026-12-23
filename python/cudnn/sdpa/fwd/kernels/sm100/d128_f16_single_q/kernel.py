@@ -328,6 +328,7 @@ PACKED_HEADS_PER_KV = CFG.QH_PER_KH // HEADS_PER_TILE if CFG.PACK_GQA else 1
 # fills LIVE_Q_ROWS, the tail is zeroed once, and no per-row store reads it.
 LIVE_Q_ROWS = TOKENS_PER_TILE * HEADS_PER_TILE
 CGA_TOKENS = CFG.TILES_Q * TOKENS_PER_TILE * CFG.CTA_MMA
+# With dead tail rows the THD launch counts units of CGA_TOKENS tokens per packed head (api_dsl._thd_unit_geometry).
 THD_UNIT_TOKENS = CGA_TOKENS if LIVE_Q_ROWS < CFG.TILE_M else 0
 qTmaTransactionBytes = LIVE_Q_ROWS * CFG.TILE_K * CFG.BPE
 

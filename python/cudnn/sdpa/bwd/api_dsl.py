@@ -545,19 +545,18 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
         return (rows * self.head_dim_qk_padded, rows * self.head_dim_v_padded)
 
     def _dbias_accum_elems(self) -> int:
-        """fp32 elements of the dBias accumulator ([1|B, H_q, S_q, S_kv]);
-        0 when no dBias output is requested or output dtype = f32."""
+        """Only a batch reduction into a half output needs a separate fp32 accumulator."""
 
-        if self.dbias_desc is None or self.dbias_desc.dtype == torch.float32:
+        if self.dbias_desc is None or self.dbias_desc.dtype == torch.float32 or self.dbias_desc.shape[0] == self.batch_size:
             return 0
-        return int(self.dbias_desc.shape[0]) * self.h_q * self.s_q_max * self.s_k_max
+        return self.h_q * self.s_q_max * self.s_k_max
 
     def scratch_workspace_bytes(self) -> int:
         """delta (fp32 [B, H, SQ_r128]) + the dQ scratch — relay path:
         dq_accum (fp32 flat [B*SQ_r128*H*D_QK]) + dq_sem (int32 flat
         [B*H*ceil(SQ/32)], relay counters); det_2kernel path: ds_ws (io
-        [B, H_q, SQ, SKV_r128]) — + dbias_accum (fp32 [1|B, H_q, S_q, S_kv],
-        io-dtype dBias output only; an fp32 dBias accumulates in place)
+        [B, H_q, SQ, SKV_r128]) — + dbias_accum (fp32 [1, H_q, S_q, S_kv],
+        batch-broadcast io-dtype dBias reduction only)
         + dk_ws/dv_ws (io [B, SKV, H_q, D_QK] / [B, SKV, H_q, D_V],
         per-q-head partials, GQA only)."""
 

@@ -452,3 +452,40 @@ def _validate_backward(node) -> None:
     if node.node_type == NodeType.SDPA_BWD:
         if (d_qk % 8 != 0) or (d_v % 8 != 0):
             raise _not_supported("hidden_dim should be multiple of 8")
+    if node.node_type == NodeType.SDPA_MXFP8_BWD:
+        _validate_mxfp8_bwd_descales(node, q, k, v, s_q, s_kv)
+
+
+def _validate_mxfp8_bwd_descales(node, q, k, v, s_q, s_kv) -> None:
+    """The seven backward descales (``sdpa_fp8_bwd.h``): E8M0, F8_128x4, leading dims of their operand, and the block
+    axis.  ``descale_v`` is V's ROWWISE (along-d) scale, ``[b, h_v, >= s_kv, >= ceil(d_v / 32)]``: dP = dO V^T contracts
+    over d.  The forward's columnwise V scale has too few rows and would be read as along-d scales."""
+    cdiv32 = lambda n: (n + 31) // 32  # noqa: E731
+    b, h_q, h_k, h_v = q.get_dim()[0], q.get_dim()[1], k.get_dim()[1], v.get_dim()[1]
+    d_qk, d_v = q.get_dim()[3], v.get_dim()[3]
+    for port, cap, base, h, need, what in (
+        ("descale_q", "Descale_Q", "Q", h_q, {3: cdiv32(d_qk)}, "d_scale"),
+        ("descale_q_T", "Descale_Q_T", "Q", h_q, {2: cdiv32(s_q)}, "s_scale"),
+        ("descale_k", "Descale_K", "K", h_k, {3: cdiv32(d_qk)}, "d_scale"),
+        ("descale_k_T", "Descale_K_T", "K", h_k, {2: cdiv32(s_kv)}, "s_scale"),
+        ("descale_v", "Descale_V", "V", h_v, {2: s_kv, 3: cdiv32(d_v)}, None),
+        ("descale_dO", "Descale_dO", "dO", h_q, {3: cdiv32(d_v)}, "d_scale"),
+        ("descale_dO_T", "Descale_dO_T", "dO", h_q, {2: cdiv32(s_q)}, "s_scale"),
+    ):
+        t = node.inputs.get(port)
+        if t is None:
+            raise ValueError(f"{node.name}: MXFP8 SDPA requires {port}")
+        if _dtype_name(t) != "FP8_E8M0":
+            raise ValueError(f"MXFP8 SDPA requires {cap} to have FP8_E8M0 data type")
+        if getattr(t.get_reordering_type(), "name", None) != "F8_128x4":
+            raise ValueError(f"MXFP8 SDPA requires {cap} to have F8_128x4 reordering")
+        dim = t.get_dim()
+        if dim[0] != b or dim[1] != h:
+            raise ValueError(f"MXFP8 SDPA: {cap} batch/head dimensions must match {base}")
+        if any(dim[axis] < n for axis, n in need.items()):
+            if what is None:
+                raise ValueError(
+                    f"MXFP8 SDPA: Descale_V must be the rowwise (along-d) scale of V, dims >= [b, h_v, {s_kv}, {cdiv32(d_v)}] "
+                    "(the forward's columnwise V scale does not serve the backward)"
+                )
+            raise ValueError(f"MXFP8 SDPA: {cap} {what} dimension too small (expected >= {next(iter(need.values()))})")

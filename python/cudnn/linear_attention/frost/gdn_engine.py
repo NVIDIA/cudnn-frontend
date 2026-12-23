@@ -14,11 +14,12 @@ import cudnn
 from cudnn import cpp_launcher
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 
-from cudnn.frost.buffers import data_ptr
+from cudnn.frost.buffers import data_ptr, dense_span, dtype_name, is_contiguous
 from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
-from ..graph_analyzer import analyze, qk_l2norm_eps
+from ..graph_analyzer import BUFFER_NAME_FROM_CUDNN, analyze, qk_l2norm_eps
 from .common.context import backward_context, forward_apply_context, forward_context
+from .common.gdp_slot import block_start_rows
 from .engine import (
     FrostLaPlan,
     LevelFacts,
@@ -41,6 +42,24 @@ def dense_rows(t) -> bool:
             return False
         expect *= int(extent)
     return True
+
+
+def check_train_states_binding(plan_name, views, index, shape, others) -> None:
+    """Refuse a bound ``train_states`` buffer the state stores cannot take: fp32 of the declared shape, rows back to
+    back from a 16-byte aligned address, sharing no byte with another operand of the node (``others``: name, index)."""
+    states = views[index]
+    low, strides = states.data_ptr(), states.stride()
+    if dtype_name(states) != "float32" or list(states.shape) != shape or not is_contiguous(shape, strides) or low % 16:
+        raise ValueError(
+            f"{plan_name}: train_states must be bound to a contiguous, 16-byte aligned float32 buffer of the declared shape {shape}; got "
+            f"{dtype_name(states)} {list(states.shape)}, strides {list(strides)}, address % 16 = {low % 16}"
+        )
+    high = low + 4 * states.numel()
+    for name, slot in others:
+        other = views[slot]
+        start = other.data_ptr()
+        if start < high and low < start + dense_span(other.shape, other.stride()) * other.element_size():
+            raise ValueError(f"{plan_name}: train_states must not share bytes with {name}: the forward writes the buffer while it reads or writes {name}")
 
 
 def build_gdn(graph):
@@ -356,6 +375,18 @@ class CompiledGdn:
         self.num_pieces = piece_capacity(num_seqs=B, pieces=self.pieces, total_tokens=self.q_rows, batch_invariant=self.batch_invariant) if self.chain else B
         self.tinv_pass = self.chain or self.call_invariant
         self.open_chunk = "open_chunk" in node.inputs
+        self.window = "num_accepted_tokens" in node.inputs  # a slot call that may start behind tokens its slots hold
+        self.train_states = "train_states" in node.inputs
+        if self.train_states and not (self.call_invariant and not self.open_chunk and "initial_state" not in node.inputs):
+            raise ValueError(f"{self.plan_name}: train_states is written by a call_invariant forward from the zero state, without slots")
+        if self.train_states:
+            self.train_shape = [int(d) for d in node.inputs["train_states"].dim]
+            need = block_start_rows(self.q_rows, B)
+            if self.train_shape[1:] != [HO, V, K] or self.train_shape[0] < need:
+                raise ValueError(
+                    f"{self.plan_name}: train_states must be [rows, {HO}, {V}, {K}] with rows >= {need}, the block starts of "
+                    f"{self.q_rows} tokens in {B} sequences; got {self.train_shape}"
+                )
         self.heads_k, self.heads_v = HK, int(v.dim[-2])
         # tokens a forward of an open_chunk plan may hold: each sequence's open block and the call's own tokens
         factor_tokens = self.q_rows + 64 * B if self.open_chunk else self.q_rows
@@ -562,7 +593,7 @@ class CompiledGdn:
             regions.append(("tinv_rows", layout.add(rows * 16), "int32", (rows, 4)))
             regions.append(("tinv_row_count", layout.add(4), "int32", (1,)))
         if self.open_chunk:
-            from .common.gdp_slot import BLOCK_TOKENS, slot_tables
+            from .common.gdp_slot import BLOCK_TOKENS, HEADER_BYTES, WINDOW_STEP_TOKENS, slot_operand_refusal, slot_tables
             from .common.thd import SEQ_PLAN_FIELDS
             from .kernel.gdp_open_chunk_f16 import MAX_SEQS, PHASES
 
@@ -573,6 +604,21 @@ class CompiledGdn:
                     f"{self.plan_name}: open_chunk runs call_invariant forwards of 1 to {MAX_SEQS} sequences on rows normalized by the caller, "
                     f"got call_invariant={self.call_invariant}, use_qk_l2norm={self.use_qk_l2norm}, {B} sequences"
                 )
+            ports = {
+                port: (node.inputs[port].get_data_type().name, tuple(int(d) for d in node.inputs[port].dim or ()))
+                for port in ("open_chunk", "positions", "num_accepted_tokens", "initial_state", "state_indices")
+                if port in node.inputs
+            }
+            refusal = slot_operand_refusal(ports, B, HK, int(v.dim[-2]), HO)
+            if refusal:  # a plan built past the engine's gate
+                raise ValueError(f"{self.plan_name}: {refusal}")
+            dtype_names = {**BUFFER_NAME_FROM_CUDNN, cudnn.data_type.UINT8: "uint8"}
+            # every operand's declared dims and dtype; final_state is the pool, held to initial_state's
+            self.slot_geometry = {
+                port: (() if port == "final_state" else tuple(int(d) for d in t.dim or ()), dtype_names.get(t.get_data_type()))
+                for port, t in {**node.inputs, **node.outputs}.items()
+                if t is not None
+            }
             self.gate_name, self.beta_name = ({"FLOAT": "float32", "HALF": "float16"}.get(t.get_data_type().name, "bfloat16") for t in (g, node.inputs["beta"]))
             # the slot forward always runs; a second token can leave tokens behind the open block
             tokens = self.q_rows
@@ -612,7 +658,7 @@ class CompiledGdn:
             self.slot_carve = carve_plan(
                 self.plan_name,
                 [
-                    (0, "int64", (2,)),
+                    (0, "int64", (HEADER_BYTES // 8,)),
                     (tables.k, self.io_name, (BLOCK_TOKENS, self.expand_num, HK, K)),
                     (tables.v, self.io_name, (BLOCK_TOKENS, self.expand_num, int(v.dim[-2]), V)),
                     (tables.beta, self.beta_name, (BLOCK_TOKENS, self.expand_num, HO)),
@@ -626,9 +672,14 @@ class CompiledGdn:
             self.phase_launches = {}
             # the one-token step and the fill behind a longer call: bf16 rows, plain gates, one head count
             self.step_served = self.io_name == "bfloat16" and not self.safe_gate and not self.use_beta_sigmoid and HK == HO == HQ == int(v.dim[-2])
-            self.step_call = self.step_served and tokens == B
+            self.step_call = self.step_served and tokens == B and not self.window  # a window call has routes of its own
+            # a short window call steps its tokens from the position it names; a long one replays the open block
+            self.window_step = self.step_served and self.window and tokens <= WINDOW_STEP_TOKENS * B
             self.step_launch = None
             self.fill_launch = None
+            self.window_launch = None
+        if self.train_states:
+            regions.append(("train_base", layout.add(B * 4), "int32", (B,)))
         if self.use_qk_l2norm and not self.output_normalized_rows:
             regions.append(("q_n", layout.add(self.q_rows * HQ * K * 2), self.io_name, (self.q_rows, HQ, K)))
             if not self.has_k_normalized:
@@ -661,6 +712,9 @@ class CompiledGdn:
         self.index_composed = pos.get("composed_initial_state")
         self.index_open_chunk = pos.get("open_chunk")
         self.index_positions = pos.get("positions")
+        self.index_accepted = pos.get("num_accepted_tokens")
+        self.index_train_states = pos.get("train_states")
+        self.train_others = [(name, slot) for name, slot in pos.items() if name != "train_states"]
         if self.chain:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
             if self.has_context:
@@ -763,9 +817,22 @@ class CompiledGdn:
                 0,
             )
 
+    def check_producers(self, variant_pack, slots) -> None:
+        """Refuse a ``train_states`` slot whose producer holds fewer bytes than the declared buffer or sits on another device."""
+        if not self.train_states:
+            return
+        slot, need = slots[self.index_train_states], 4 * math.prod(self.train_shape)
+        capacity = variant_pack.observed_bytes(slot)
+        if 0 <= capacity < need:
+            raise ValueError(f"{self.plan_name}: train_states storage holds {capacity} bytes, the declared {self.train_shape} needs {need}")
+        if tuple(variant_pack.observed_device(slot)) not in ((-1, -1), (2, self.device)):
+            raise ValueError(f"{self.plan_name}: train_states must be on cuda:{self.device}")
+
     def run(self, views, workspace, stream, context=None) -> None:
         composed = views[self.index_composed] if self.index_composed is not None else None
         q = views[self.index_q]
+        if self.train_states:
+            check_train_states_binding(self.plan_name, views, self.index_train_states, self.train_shape, self.train_others)
         if self.chain and self.chain_launch is not None:
             carved = workspace.carve(self.carve)
             context_views = context.carve(self.context.carve) if self.has_context else ()
@@ -822,7 +889,8 @@ class CompiledGdn:
             return
         if self.open_chunk:
             slots = views[self.index_open_chunk], views[self.index_positions]
-            self.run_open_chunk(q, k, v, g, beta, cu, state0, o, final_state, a_log, dt_bias, state_indices, *slots, region, stream)
+            accepted = views[self.index_accepted] if self.window else None
+            self.run_open_chunk(q, k, v, g, beta, cu, state0, o, final_state, a_log, dt_bias, state_indices, *slots, region, stream, accepted)
             return
 
         buffers = dict(
@@ -862,6 +930,9 @@ class CompiledGdn:
         )
         if self.call_invariant:
             buffers["factor_buffers"] = (region["tinv"], region["tinv_tensormaps"], region["tinv_rows"], region["tinv_row_count"])
+        if self.train_states:
+            buffers["train_states"] = views[self.index_train_states]
+            buffers["train_base"] = region["train_base"]
         # A cut tile's second item starts from the row its first item stored: the plan is levelled only while ONE buffer
         # is bound as the seed and as the final state.  Two buffers run the uncut build over the same regions.
         level_plan = self.level_plan and data_ptr(state0) == data_ptr(final_state)
@@ -908,10 +979,14 @@ class CompiledGdn:
                 self.uncut_launch = launch
         self.run_warmup_forward(*launch, **buffers, checkpoint_every_n_tokens=self.checkpoint, scale=self.scale, stream=stream)
 
-    def run_open_chunk(self, q, k, v, g, beta, cu, pool, o, final_state, a_log, dt_bias, state_indices, open_chunk, positions, region, stream) -> None:
+    def run_open_chunk(
+        self, q, k, v, g, beta, cu, pool, o, final_state, a_log, dt_bias, state_indices, open_chunk, positions, region, stream, accepted=None
+    ) -> None:
         """The slot form of the ``call_invariant`` forward.  A call of one token per sequence by its shape is the step of
-        ``kernel/gdp_step_f16.py``; any other call is ``enter``, the forwards of the phases its shape allows (each over
-        the pool, on the tables ``enter`` wrote), ``leave`` and the fill that brings the step regions to the new position."""
+        ``kernel/gdp_step_f16.py``; a window call (``accepted``) of few tokens is that step run over each sequence's window
+        (``kernel/gdp_window_step_f16.py``); any other call is ``enter``, the forwards of the
+        phases its shape allows (each over the pool, on the tables ``enter`` wrote), ``leave`` and the fill that brings the
+        step regions to the new position."""
         from .common.gdp_slot import FORMAT_STEP, format_word
         from .common.piece_chain import LENGTH_RULE_PIECE_TOKENS
         from .kernel import gdp_open_chunk_f16 as slot_kernels
@@ -949,6 +1024,14 @@ class CompiledGdn:
                 stream=stream,
             )
             build = dict(log_gate=self.log_gate, heads=self.n_heads_out, device=self.device, stream=stream)
+            if self.window_step:
+                from .kernel import gdp_window_step_f16 as window_kernels
+
+                loop = dict(step, accepted=accepted, good=region["oc_good"])
+                if self.window_launch is None:
+                    self.window_launch = window_kernels.build_window_step(loop, **build)
+                window_kernels.run_window_step(self.window_launch, loop, **step_launch)
+                return
             if self.step_call:
                 if self.step_launch is None:
                     self.step_launch = step_kernels.build_step(step, fill=False, **build)
@@ -978,6 +1061,7 @@ class CompiledGdn:
             beta_slot=region["oc_beta_single" if single else "oc_beta_slot"],
             gate_rest=None if single else region.get("oc_gate_rest"),
             beta_rest=None if single else region.get("oc_beta_rest"),
+            accepted=accepted,
             o=o,
         )
         if self.open_launch.get(single) is None:

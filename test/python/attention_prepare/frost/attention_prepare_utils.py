@@ -17,8 +17,9 @@ its fp32 normalized value differs from the twin's by a few parts in 10^7 and its
 2^-8 of the value).  The statements (:func:`assert_twin`), each naming its unit -- the bf16 unit at the LARGER of the two magnitudes:
 
 1. *a pass-through element* (index at or past ``ROTARY_DIM``): ``|out - ref| <= unit(out, ref)``;
-2. *a rotated element*: ``|out - ref| <= unit(out, ref) + |cos| unit(n1) + |sin| unit(n2)`` with ``n1`` / ``n2`` the twin's two
-   normalized operands of that element (each may be one unit off in the kernel) and their units taken one unit up;
+2. *a rotated element*: ``|out - ref| <= unit(out, ref) + |cos| unit(a) + |sin| unit(b)`` with ``a`` the twin's normalized
+   operand that the cosine multiplies and ``b`` the one the sine multiplies -- ``n[r]`` and ``n[r + HALF]`` for ``out[r]``,
+   ``n[r + HALF]`` and ``n[r]`` for ``out[r + HALF]`` -- (each may be one unit off in the kernel) and their units taken one unit up;
 3. *the gate rows, the value rows and every pool row no live slot names*: BITWISE (copies, and bytes the launch must not touch).
 
 Nothing here is a tolerance on a product or a root: a rotated element outside its band is a finding with its magnitude."""
@@ -260,9 +261,10 @@ def twin_rows(x, weight, positions, table, cfg):
     out[..., cfg.HALF : cfg.ROTARY_DIM] = second
     band = torch.zeros_like(n)  # the operands' share; the result's own unit is added at the comparison
     up = lambda v: unit(v.abs() + unit(v))  # noqa: E731  (the unit one unit up: the kernel's operand may be the neighbour)
-    spread = cos.double().abs() * up(n[..., : cfg.HALF]) + sin.double().abs() * up(n[..., cfg.HALF : cfg.ROTARY_DIM])
-    band[..., : cfg.HALF] = spread
-    band[..., cfg.HALF : cfg.ROTARY_DIM] = spread
+    low, high = up(n[..., : cfg.HALF]), up(n[..., cfg.HALF : cfg.ROTARY_DIM])  # the units of n[r] and of n[r + HALF]
+    # each unit beside the factor that multiplies its operand: out[r] = n[r] cos - n[r + HALF] sin, out[r + HALF] = n[r + HALF] cos + n[r] sin
+    band[..., : cfg.HALF] = cos.double().abs() * low + sin.double().abs() * high
+    band[..., cfg.HALF : cfg.ROTARY_DIM] = cos.double().abs() * high + sin.double().abs() * low
     return out, band
 
 

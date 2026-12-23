@@ -54,12 +54,15 @@ from test_sdpa_bwd_mxfp8_sm107 import (  # noqa: F401  (ds_policy: fixture by im
     _GRAD_TOL,
     _active_policy,
     _atom_bytes_to_scales,
+    _assert_sf_padding_byte_replays,
     _code_only,
     _def_body,
     _p_b,
     _p_c,
     _report,
     _workspace_region,
+    cuda_driver,
+    cute,
     ds_policy,
 )
 from test_sdpa_bwd_thd_fp8_sm107 import _StandaloneGraphShim, _bitwise, _cu, _finite, _graph_kw_to_direct
@@ -1572,6 +1575,56 @@ def test_graph_thd_mxfp8_two_launches_are_bitwise():
     run = _run_mx_graph((300, 128, 200), (300, 128, 200), h=4, hkv=2, use_causal_mask=True, runs=2)
     for name, a, b in zip(("dQ", "dK", "dV"), run.outs[0], run.outs[1]):
         _bitwise(f"{name} differs between two launches", a, b)
+
+
+@requires_rubin
+@pytest.mark.parametrize("kv_side", [False, True], ids=["query", "kv"])
+@pytest.mark.parametrize("columnwise", [False, True], ids=["rowwise", "columnwise"])
+@pytest.mark.parametrize(
+    "source_dtype,destination_dtype",
+    [(torch.uint8, torch.uint8), (torch.int8, torch.int8), (torch.uint8, torch.int8), (torch.int8, torch.uint8)],
+    ids=["u8-u8", "i8-i8", "u8-i8", "i8-u8"],
+)
+def test_thd_sf_padding_signed_byte_views_replay(kv_side, columnwise, source_dtype, destination_dtype):
+    """Packed byte padding respects each sequence, empty queries, and unused capacity on replay."""
+    from cutlass.cute.runtime import from_dlpack
+    from cudnn.sdpa.bwd.kernels.thd_helpers import pad_sf_atoms_thd_host
+
+    lengths = (33, 129) if kv_side else (65, 0)
+    prefixes = (0, 1, 3) if kv_side else (0, 1, 1)
+    tiles = prefixes[-1] + 1
+    offsets = torch.arange(2 * tiles * 1024, device="cuda")
+    source = ((offsets * 17 + offsets // 512 * 67 + 129) % 256).to(torch.uint8)
+    metadata = torch.tensor([0, 0, 0, 65, 65, 0, 33, 162], device="cuda", dtype=torch.int32)
+    sf_metadata = torch.tensor([0, 1, 1, 0, 1, 3], device="cuda", dtype=torch.int32)
+    tile = (offsets // 1024) % tiles
+    inside = offsets % 512
+    row = inside // 16 + (inside % 16) // 4 * 32
+    keep = torch.zeros_like(offsets, dtype=torch.bool)
+    for sequence, length in enumerate(lengths):
+        local_tile = tile - prefixes[sequence]
+        position = (local_tile * 4 + inside % 4) * 32 if columnwise else local_tile * 128 + row
+        keep |= (tile >= prefixes[sequence]) & (tile < prefixes[sequence + 1]) & (position < length)
+    retained_rank = keep.long().cumsum(0) - 1
+    source = torch.where(keep, retained_rank.remainder(256).to(torch.uint8), source)
+    expected = torch.where(keep, source, 0)
+    assert torch.unique(source[keep]).numel() == 256
+
+    @cute.jit
+    def driver(src: cute.Tensor, dst: cute.Tensor, meta: cute.Tensor, sf_meta: cute.Tensor, stream: cuda_driver.CUstream):
+        pad_sf_atoms_thd_host(src, dst, meta, sf_meta, 2, 2, tiles, kv_side, columnwise, stream)
+
+    def launch(src, dst):
+        stream = cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream)
+        driver(
+            from_dlpack(src, assumed_align=16),
+            from_dlpack(dst, assumed_align=16),
+            from_dlpack(metadata, assumed_align=16),
+            from_dlpack(sf_metadata, assumed_align=16),
+            stream,
+        )
+
+    _assert_sf_padding_byte_replays(source.view(source_dtype), expected, destination_dtype, launch)
 
 
 @requires_rubin
