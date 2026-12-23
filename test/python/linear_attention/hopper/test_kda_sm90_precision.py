@@ -146,6 +146,26 @@ def test_steep_backward_tile_boundaries(length):
     _check_steep_gradients(inputs, run(inputs))
 
 
+@pytest.mark.parametrize(
+    "length, gate, spike",
+    [
+        (71, -0.125, -60.0),
+        (72, -0.125, -60.0),
+        (4, -7.0, None),
+        (4, -8.0, None),
+        (4, -9.0, None),
+    ],
+    ids=["tail-7", "tail-8", "gate-minus-7", "gate-minus-8", "gate-minus-9"],
+)
+def test_short_chunk_reverse_boundaries(length, gate, spike):
+    """Strict FP64 checks straddle the short-chunk length and gate thresholds."""
+    inputs = pack(_steep_samples((length,), heads=1))
+    inputs["g"].fill_(gate)
+    if spike is not None:
+        inputs["g"][64, :, 0] = spike
+    _check_steep_gradients(inputs, run(inputs))
+
+
 @pytest.mark.parametrize("length", [66, 127], ids=lambda length: f"t{length}")
 def test_steep_backward_partial_tail_public_completion(length):
     """Exercise final partial chunks through the public path for memcheck."""
