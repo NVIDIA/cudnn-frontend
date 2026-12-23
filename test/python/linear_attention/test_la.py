@@ -6904,7 +6904,7 @@ def test_gdp_open_chunk_direct_graph_refuses_a_pool_whose_rows_overlap(backend, 
     before = pool.clone(), chunk.clone()
     assert "O must be bound as" in refusal([(o, out[8:147])])
     pack = dict(recorded["pack"])
-    final = next(port for port in pack if getattr(port, "name", "") == "final_state")
+    seed, final = (port for port, bound in pack.items() if bound is pool)  # the pool is bound as the seed and as the final state
     pack[final] = pool[:1]
     workspace, handle = gdp_ops.make_execution_resources(recorded["graph"], torch.device("cuda", torch.cuda.current_device()))
     with pytest.raises(ValueError, match="final_state must be bound as"):
