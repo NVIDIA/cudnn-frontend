@@ -291,6 +291,8 @@ BI_PERSIST = bool(getattr(CFG, "BI_PERSIST", 0))
 # A walk that stores several chunks' partials (a multi-chunk or persistent split CTA).
 BI_MULTI = BI and SPLIT_KV > 1 and (BI_CPC > 1 or BI_PERSIST)
 BI_PERSIST_CTAS = int(getattr(CFG, "BI_PERSIST_CTAS", 0))
+# The batch-invariant in-launch fold's largest split: one portable thread-block cluster of one-chunk CTAs.
+BI_FOLD_MAX_SPLITS = 8
 # The class's per-row key mask (graph input ``key_mask``): each column's word for the tile's 32-key group, bit = the lane's key.
 KEY_MASK = bool(getattr(CFG, "KEY_MASK", 0))
 if KEY_MASK and not BI:
@@ -1778,6 +1780,55 @@ def _bi_persist_dead_stats(seq_kv_lens_tensor, seq_q_lens_addr, lse_tensor, seql
 
 
 @cute.jit
+def _bi_fold_quad(o_tensor, lse_tensor, final_o, final_lse, sinks_tensor, n_batch, batch_idx, tok, head, d0, trim):
+    """The in-launch form of the class's ordered fixup (``sm90/f16_three_wg/bi_fixup.py``, ascending) for four columns of one
+    row: the chunks' (m, l) merge in chunk order, O folds through the last live chunk, then the fused epilogue's finish.
+    Every step is the fixup's explicitly rounded one, so the bits are the two-launch plan's."""
+    ZERO = cutlass.Float32(0.0)
+    NEG_INF = cutlass.Float32(float("-inf"))
+    lse_arr = cutlass.make_array_view(lse_tensor)
+    oo = cutlass.make_array_view(o_tensor)
+    ms = cutlass.Array(cutlass.Float32, SPLIT_KV, alignment=4)
+    ls = cutlass.Array(cutlass.Float32, SPLIT_KV, alignment=4)
+    count = cutlass.Int32(0)
+    for k in cutlass.range_constexpr(SPLIT_KV):
+        plane = batch_idx + cutlass.Int32(k) * n_batch
+        ms[k] = cutlass.Float32(lse_arr[plane, head, tok])
+        ls[k] = cutlass.Float32(lse_arr[plane + n_batch * cutlass.Int32(SPLIT_KV), head, tok])
+        if ls[k] != ZERO:
+            count = cutlass.Int32(k + 1)
+    acc = cutlass.Array(cutlass.Float32, 4, alignment=4)
+    for i in cutlass.range_constexpr(4):
+        acc[i] = ZERO
+    big_m, big_l = NEG_INF, ZERO
+    d_v = cutlass.const_expr(final_o.shape[3])
+    for k in cutlass.range_constexpr(SPLIT_KV):
+        top, a1, a2 = bi_arith.merge_coeffs(big_m, ms[k])
+        big_l = fp_rn.fma(ls[k], a2, fp_rn.mul(big_l, a1))
+        if cutlass.Int32(k) < count:
+            o_row = oo[cutlass.Int64(batch_idx + cutlass.Int32(k) * n_batch), cutlass.Int64(tok), cutlass.Int64(head), :]
+            for i in cutlass.range_constexpr(4):
+                if d0 + cutlass.Int32(i) < cutlass.Int32(d_v):
+                    acc[i] = fp_rn.fma(cutlass.Float32(o_row[d0 + cutlass.Int32(i)]), a2, fp_rn.mul(acc[i], a1))
+        big_m = top
+    sink = None
+    if cutlass.const_expr(CFG.HAS_SINK):
+        sink = cutlass.Float32(cutlass.make_array_view(sinks_tensor)[head])
+    inv, stat = bi_arith.finalize(big_m, big_l, sink, CFG.STATS_LOG2)
+    if cutlass.const_expr(CFG.SEQ_Q_LENS_PRESENT):
+        inv = _select_f32(trim, ZERO, inv)
+        stat = _select_f32(trim, NEG_INF, stat)
+    fo = cutlass.make_array_view(final_o)
+    o_out = fo[cutlass.Int64(batch_idx), cutlass.Int64(tok), cutlass.Int64(head), :]
+    for i in cutlass.range_constexpr(4):
+        if d0 + cutlass.Int32(i) < cutlass.Int32(d_v):
+            o_out[d0 + cutlass.Int32(i)] = fp_rn.add(fp_rn.mul(acc[i], inv), ZERO).to(final_o.element_type)
+    if cutlass.const_expr(final_lse is not None):
+        if d0 == cutlass.Int32(0):
+            cutlass.make_array_view(final_lse)[batch_idx, head, tok] = stat
+
+
+@cute.jit
 def _bi_store_dead_stats(lse_tensor, batch_idx, chunk, n_batch, head, tok):
     """A dead split slot's (m, l) = (-inf, 0), which the ordered fixup reads as empty (it never reads that slot's O)."""
     lse_arr = cutlass.make_array_view(lse_tensor)
@@ -3206,6 +3257,10 @@ def _kernel(
         fold_threads = SPLIT_KV * CFG.THREADS_PER_CTA
         if cutlass.const_expr(final_lse_tensor is not None):
             final_lse = cutlass.make_array_view(final_lse_tensor)
+        fold_q_len = seqlen_q
+        if cutlass.const_expr(BI and CFG.SEQ_Q_LENS_PRESENT == 1):
+            _fold_sq = cute.make_tensor(cute.make_ptr(cutlass.Int32, seq_q_lens_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(1 << 24))
+            fold_q_len = cutlass.Int32(_fold_sq[batch_idx])
         for item in cutlass.range_constexpr((Q_BOX_ROWS * fold_quads + fold_threads - 1) // fold_threads):
             fold_flat = split_idx * cutlass.Int32(CFG.THREADS_PER_CTA) + tidx + cutlass.Int32(item * fold_threads)
             fold_row = fold_flat // cutlass.Int32(fold_quads)
@@ -3214,10 +3269,18 @@ def _kernel(
             fold_head = head_idx * cutlass.Int32(HEADS_PER_TILE) + fold_row % cutlass.Int32(HEADS_PER_TILE)
             # The rows a chunk stores (the epilogue's live_j): inside the Q box and inside S_q.
             if (fold_row < cutlass.Int32(Q_BOX_ROWS)) & (fold_tok < seqlen_q):
-                fold_dead, fold_den, fold_max = lean_fold_quad(o_tensor, lse_tensor, final_o_tensor, n_batch, SPLIT_KV, batch_idx, fold_tok, fold_head, fold_d0)
-                if cutlass.const_expr(final_lse_tensor is not None):
-                    if fold_d0 == cutlass.Int32(0):
-                        final_lse[batch_idx, fold_head, fold_tok] = lean_fold_stats(fold_dead, fold_den, fold_max)
+                if cutlass.const_expr(BI):
+                    fold_trim = fold_tok >= fold_q_len
+                    _bi_fold_quad(
+                        o_tensor, lse_tensor, final_o_tensor, final_lse_tensor, sinks_tensor, n_batch, batch_idx, fold_tok, fold_head, fold_d0, fold_trim
+                    )
+                else:
+                    fold_dead, fold_den, fold_max = lean_fold_quad(
+                        o_tensor, lse_tensor, final_o_tensor, n_batch, SPLIT_KV, batch_idx, fold_tok, fold_head, fold_d0
+                    )
+                    if cutlass.const_expr(final_lse_tensor is not None):
+                        if fold_d0 == cutlass.Int32(0):
+                            final_lse[batch_idx, fold_head, fold_tok] = lean_fold_stats(fold_dead, fold_den, fold_max)
 
 
 _kernel.set_name_prefix("cudnn")
@@ -3650,7 +3713,23 @@ def cluster_combine_supported(d_qk: int, d_v: int) -> bool:
     the folds the separate pass carries instead (a sink, base-2 Stats).  The dense padded-Q trim needs nothing here: a trimmed row's
     partials are dead in every chunk, which the reduction turns into O = 0 / Stats = -inf.  It selects no split count.  A split
     rendering's own Stats are natural-log whatever the graph asks (the separate pass applies the base), so this predicate cannot see
-    a base-2 request: the caller's contract (``contract.cluster_reduce_decline``) declines it before compile()."""
+    a base-2 request: the caller's contract (``contract.cluster_reduce_decline``) declines it before compile().
+
+    The batch-invariant class folds with its ordered fixup's sequence instead (``_bi_fold_quad``), which carries the sink, the
+    Stats base and the padded-Q trim itself, at every head dim the class's swap-AB placement renders, over one chunk per CTA."""
+    if BI:
+        return bool(
+            2 <= SPLIT_KV <= BI_FOLD_MAX_SPLITS
+            and N_Q == 16
+            and BI_CPC == 1
+            and not BI_PERSIST
+            and not GATHER  # the gather warps are a fourth role the cluster barrier would also have to cover
+            and 0 < d_v <= CFG.TILE_O
+            and d_v % 32 == 0
+            and CFG.DTYPE_O == CFG.DTYPE_QKV
+            and not MIXED_FP8_KV  # _bi_fold_quad applies no descale_v
+            and not O_SCALE
+        )
     return bool(
         2 <= SPLIT_KV <= _FOLD_MAX_SPLITS
         and N_Q == 16
@@ -3702,7 +3781,7 @@ def compile(  # noqa: A001
         raise ValueError(f"lse_kind must be one of {LSE_KINDS}; got {lse_kind!r}")
     if paged_hnd and not PAGED_KV:
         raise ValueError("paged_hnd is a paged-KV specialization")
-    if cluster_combine and (not cluster_combine_supported(d_qk, d_v) or use_pdl or not has_lse):
+    if cluster_combine and (not cluster_combine_supported(d_qk, d_v) or (use_pdl and not BI) or not has_lse):
         raise ValueError(
             f"cluster_combine needs 2 .. {_FOLD_MAX_SPLITS} KV chunks on the 16-column D256 rendering with partial Stats, O in the Q/K/V type, "
             "d_v a multiple of 32, and no sink, base-2 Stats or programmatic dependent launch"

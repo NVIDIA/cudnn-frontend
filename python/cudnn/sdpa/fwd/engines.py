@@ -1463,9 +1463,9 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
     if not capabilities.pack_gqa_requires_divisible:
         return False
     if capabilities.implementation == _half_single_q.NAME:
-        # The single-Q body packs the whole group on its D128 flavor (dead tail rows) but for windowed launches below one
-        # wave; D64 keeps the divisor rule.
-        return not (64 < max(facts.d_qk, facts.d_v) <= 128 and _single_q_packs_whole(facts))
+        # The single-Q body packs the whole group on its D64 and D128 flavors (dead tail rows) but for windowed launches
+        # below one wave.
+        return not (max(facts.d_qk, facts.d_v) <= 128 and _single_q_packs_whole(facts))
     if capabilities.sm_lo == 90 and capabilities.implementation in ("", _sm90_three_wg_owner.NAME, _sm90_bi_owner.NAME):
         # The three-WG body (the SM90 policy row and the batch-invariant class pack only through it) packs a whole
         # non-dividing group on its measured MTP band, gcd(G, 64) elsewhere.
@@ -1477,6 +1477,8 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
         and _sm100_multi_q_packs_whole(facts, knobs)
     ):
         return False
+    if capabilities.implementation in ("", _D256_LOOKAHEAD) and 100 <= capabilities.sm_lo and capabilities.sm_hi < 107 and _sm100_d256_packs_whole(facts):
+        return False
     if capabilities.implementation:
         return capabilities.pack_gqa_requires_divisible
     if capabilities.sm_lo != 107:
@@ -1486,6 +1488,20 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
         # The SM100 / SM103 half row lowers a CGA 1 D128 packed set past swap-AB's eight live columns onto the single-Q
         # tile; it answers for its whole-group form on decode-shaped graphs (S_q tokens within one 128-row tile).
         g = facts.h_q // facts.h_kv if facts.h_kv else 0
+        if (
+            100 <= capabilities.sm_lo
+            and capabilities.sm_hi < 107
+            and not (capabilities.is_fp8 or capabilities.is_mxfp8)
+            and facts.thd
+            and knobs is not None
+            and (knobs.split_kv or 1) > 1
+            and knobs.cga in (None, 1)
+            and max(facts.d_qk, facts.d_v) <= 128
+            and 1 < g <= 128
+            and _single_q_packs_whole(facts)
+        ):
+            # A CGA 1 THD split set lowers onto the single-Q body, which packs the whole group on its D64 and D128 flavors.
+            return False
         return not (
             100 <= capabilities.sm_lo
             and capabilities.sm_hi < 107
@@ -1518,6 +1534,25 @@ def _sm100_multi_q_packs_whole(facts, knobs: Optional[SdpaFwdKnobs]) -> bool:
         and 64 < max(facts.d_qk, facts.d_v) <= 128
         and _small_half_multi_q.packs_whole_group(
             facts.h_q // facts.h_kv, thd=bool(facts.thd), paged=bool(facts.has_paged_kv), split_kv=(knobs.split_kv if knobs is not None else None) or 1
+        )
+    )
+
+
+def _sm100_d256_packs_whole(facts) -> bool:
+    """The SM100 / SM103 half D256 lookahead body packs this graph's group whole (``d256_f16_lookahead.contract.packs_whole_group``)."""
+    from .kernels.sm100.d256_f16_lookahead.contract import packs_whole_group
+
+    return (
+        facts.h_kv > 0
+        and facts.h_q % facts.h_kv == 0
+        and not (facts.is_fp8 or facts.is_mxfp8)
+        and (facts.d_qk, facts.d_v) == (256, 256)
+        and packs_whole_group(
+            facts.h_q // facts.h_kv,
+            thd=bool(facts.thd),
+            paged=bool(facts.has_paged_kv),
+            batch_invariant=bool(facts.batch_invariant),
+            epilogue_gate=bool(facts.has_epilogue_gate),
         )
     )
 
@@ -3434,9 +3469,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 and (knobs.split_kv or 1) > 1
                 and knobs.tile_m not in (16, 32)
                 and _selected_d_shape(capabilities, facts, knobs) not in WIDE_F16_FLAVORS
-                and not packed_thd_split(capabilities, facts, knobs)
+                and (_mixed_fp8_kv(capabilities, facts) or _selected_d_shape(capabilities, facts, knobs) == _SM120_D256_FLAVOR)
             ):
-                return "SM120 paged KV split requires a decode tile (tile_m=16 or 32), a D512/D576 tile, or THD queries on the general tile"
+                return "SM120 paged KV split on a prefill tile requires FP16/BF16 K/V and a head shape other than the D256 template's"
             # The D256 template pages through TMA boxes, which cannot widen FP8 pages.
             if (
                 knobs is not None
@@ -4179,7 +4214,8 @@ def _sm100_d256_specs():
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
         tile_ms=frozenset({16}),
-        cluster_reduces=frozenset({False}),
+        # CLUSTER_K_REDUCE: the class's in-launch fold (contract.bi_cluster_fold_decline is its domain).
+        cluster_reduces=frozenset({False, True}),
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
