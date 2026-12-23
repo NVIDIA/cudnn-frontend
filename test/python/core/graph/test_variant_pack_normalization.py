@@ -288,6 +288,31 @@ def test_a_strided_view_of_the_declared_elements_in_another_axis_order_is_re_des
 
 
 @pytest.mark.L0
+def test_a_compact_transposed_buffer_is_re_described_by_capacity():
+    """The capacity fallback accepts compact storage in any axis order, but not a gapped view."""
+    from cudnn import _pybind_module as native_mod
+    from cudnn.datatypes import _dlpack_code_bits, _dlpack_lanes
+
+    shape, strides = [1, 32, 48], [32 * 48, 48, 1]
+    dtype = cudnn.data_type.BFLOAT16
+    code, bits = _dlpack_code_bits(dtype)
+    layout = native_mod.DeclaredLayout(1)
+    layout.set(0, shape, strides, 2, code, bits, _dlpack_lanes(dtype))
+
+    transposed = torch.empty(32, 48, dtype=torch.bfloat16, device="cuda").transpose(0, 1)
+    pack = native_mod.VariantPackNative(1)
+    assert pack.read_from({1: transposed}, [1]) == []
+    assert pack.describe_from(layout, []) == [0]
+    assert list(pack.shape(0)) == shape and list(pack.stride(0)) == strides
+
+    gapped = torch.empty(48, 64, dtype=torch.bfloat16, device="cuda")[:, ::2]
+    pack = native_mod.VariantPackNative(1)
+    assert pack.read_from({1: gapped}, [1]) == []
+    assert pack.describe_from(layout, []) == []
+    assert list(pack.shape(0)) == list(gapped.shape) and list(pack.stride(0)) == list(gapped.stride())
+
+
+@pytest.mark.L0
 def test_an_equal_shaped_storage_view_of_a_non_dense_declaration_is_read_as_declared():
     """With S == H, TransformerEngine's (B, S, H, D) storage slice has the shape of its (B, H, S, D) declaration. When the
     declaration spells non-dense strides and the buffer addresses exactly its elements, the declaration names the axes
