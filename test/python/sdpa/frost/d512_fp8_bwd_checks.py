@@ -155,3 +155,18 @@ def test_default_planning_serves_large_head(d512, monkeypatch):
     engine = run.graph.selected_engine
     assert engine is not None and engine.name == "sdpa_bwd_d512_fp8", engine
     run.check()
+
+
+@pytest.mark.parametrize("s_descale_mul", [0.25, 2.0])
+def test_non_reciprocal_s_scales(d512, s_descale_mul):
+    """dS uses unscaled P; only the dV path consumes the P scale pair."""
+    d512._run_fp8(
+        sq=256,
+        skv=200,
+        hq=4,
+        hkv=2,
+        causal=True,
+        left=127,
+        grad_dtype=torch.bfloat16,
+        s_descale_mul=s_descale_mul,
+    ).check()
