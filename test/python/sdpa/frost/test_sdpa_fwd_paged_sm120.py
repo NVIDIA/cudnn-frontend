@@ -752,9 +752,9 @@ def test_sm120_frost_paged_width_determinism(
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("dims,packed,tile_m", [((64, 64), False, 64), ((120, 88), True, 128)])
-def test_sm120_frost_paged_prefill_split_determinism(dtype, dims, packed, tile_m):
-    test_sm120_frost_paged_width_determinism(dtype, dims, packed, tile_m=tile_m, split_kv=3, blocks=8, kv_lengths=[81, 33, 0, 97, 1])
+@pytest.mark.parametrize("dims,packed,tile_m,num_q_heads", [((64, 64), False, 64, 4), ((120, 88), True, 128, 4), ((128, 128), True, 64, 10)])
+def test_sm120_frost_paged_prefill_split_determinism(dtype, dims, packed, tile_m, num_q_heads):
+    test_sm120_frost_paged_width_determinism(dtype, dims, packed, tile_m=tile_m, split_kv=3, blocks=8, kv_lengths=[81, 33, 0, 97, 1], num_q_heads=num_q_heads)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
