@@ -193,6 +193,13 @@ exceeded 1.034 / 1.017. Dense queries over paged K/V at these widths were not me
 decode-shaped graphs that fit the decode tile keep the rules below and study sm120_decode_20261112's entries. The rule covers
 head dims the decode tile can take (d <= 256): wide paged MLA (d512 / D576xV512) runs a different body and leads its MTP rows,
 0.04-0.40 of the backend over 108 nightly cells (deepseek_v4, kimi_k3, s_q 2-4, groups 8-128, run 534 and run 540).
+Paged d128 MTP whose packed rows pass the 32-row decode tile (``placement_table._sm120_paged_body``) leads ahead of its ``gqa_body``
+entries wherever its first plan splits KV: plain bottom-right causal launches of up to heuristics._SM120_PAGED_BODY_SPLIT_MAX_UNITS packed
+128-row units, on the smallest packed tile holding the rows (else the 128-row tile) and its narrowest KV tile (study sm120_paged_body_split_20261223, RTX PRO 6000 Server, cuDNN 9.30.0.32,
+CUDA-graph replay, dense Q over paged K/V as FlashInfer's generation call declares it, page 16 / 64, s_q 4-16, groups 5-16,
+h_kv 1-16, b 1-64, KV 2k-131k). Those `gqa_body` entries were fitted when the body had no KV split (b 1 then ran 1.5x behind the
+backend); split, 357 small launches ran 0.016-0.67 of the backend's time and 0.15 of develop's default (geomean, worst 0.96).
+Larger launches keep the unsplit plan and the entries.
 bf16 paged d128 MTP (``2 <= s_q <= 4`` under the bottom-right diagonal, packed GQA, no sink) is placed by the GQA group, ahead
 of that guard: FROST's time is flat in the group while the backend's grows with it (b 64, KV 8k, 8 KV heads: FROST 2.26-2.33 ms
 at groups 4-8, the backend 1.69 ms at group 4 and 3.17 ms at group 8). From group 4 FROST leads at any size; groups 2 / 3 lead
@@ -1009,6 +1016,18 @@ def _sm120_paged_dense_q_lead(facts) -> bool:
     return 0 < tiles <= (facts.device_sm_count or 0)
 
 
+def _sm120_paged_body_split_lead(spec, facts) -> bool:
+    """Whether SM120 paged D128 MTP off the decode tile runs a KV-split first plan, which leads ahead of its ``gqa_body`` entries
+    (module docstring)."""
+    from cudnn.sdpa import placement_table
+    from .heuristics import planned_launch
+
+    if spec.name != "sdpa_fwd_prefill_sm120" or not placement_table._sm120_paged_body(spec.name, facts):
+        return False
+    launch = planned_launch(facts)
+    return launch is not None and launch.split_kv > 1
+
+
 def _sm120_paged_thd_lead(facts) -> bool:
     """Whether FROST leads a THD-query, paged-KV half graph on SM120 (module docstring)."""
     if facts.s_q < 2:
@@ -1319,6 +1338,8 @@ def place(spec, facts, knobs=None) -> str:
     # placement, including a measured TRAIL and non-default legal variants.
     if _sm100_paged_d192x128_behind_fast_backend(facts):
         return TRAIL
+    if _sm120_paged_body_split_lead(spec, facts):
+        return LEAD
     measured = placement_table.lookup(spec.name, facts)
     if measured is not None:
         return LEAD if measured else TRAIL
@@ -1484,6 +1505,8 @@ def place(spec, facts, knobs=None) -> str:
             return LEAD
         if _sm100_paged_d192x128_behind_fast_backend(facts):
             return TRAIL
+        if _sm120_paged_body_split_lead(spec, facts):
+            return LEAD
         measured = placement_table.lookup(spec.name, facts)
         if measured is not None:
             return LEAD if measured else TRAIL
