@@ -1168,3 +1168,42 @@ def test_sm120_paged_dense_q_split_runs_behind_unsplit():
         assert heur._sm120_paged_dense_q_prefill_split(spec.capabilities, f)
         for other in (dict(thd=True), dict(d_qk=256, d_v=256), dict(kv_dtype=cudnn.data_type.FP8_E4M3)):
             assert not heur._sm120_paged_dense_q_prefill_split(spec.capabilities, replace(f, **other)), other
+
+
+@requires_dsl
+@pytest.mark.L0
+def test_sm120_paged_dense_q_split_leads_only_where_placed():
+    """The SM120 paged dense-Q lead splits only where placement holds an entry for its split class: the lead keeps its query and KV
+    tiles, CGA and packing, the unsplit lead follows it, and placement keys the split launch. Elsewhere the unsplit plan leads."""
+    from cudnn.sdpa import placement_table as pt
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    led = 0
+    for d, (h_q, h_kv), (b, s_q, s_kv), causal, sms in product(
+        (64, 128), ((32, 8), (8, 8)), ((2, 121, 1792), (1, 300, 32768), (16, 1024, 4096)), (False, True), (188, 170)
+    ):
+        f = _facts(
+            has_paged_kv=True,
+            page_size=32,
+            padded=True,
+            device_cc=(12, 0),
+            device_sm_count=sms,
+            b=b,
+            h_q=h_q,
+            h_kv=h_kv,
+            s_q=s_q,
+            s_kv=s_kv,
+            kv_dtype=cudnn.data_type.BFLOAT16,
+        )
+        f = replace(f, d_qk=d, d_v=d, causal=causal, bottom_right=causal)
+        sets = heur._knob_sets(spec, f)
+        if (sets[0].split_kv or 1) == 1:
+            continue
+        led += 1
+        unsplit = sets[1]
+        assert (unsplit.split_kv or 1) == 1 and replace(sets[0], split_kv=None, sched_policy=unsplit.sched_policy) == replace(unsplit, split_kv=None)
+        assert pt.sm120_dense_q_split_leads(f, spec, sets[0])
+        with heur.holding_plan(f, spec, sets[0]):
+            assert pt.class_key(spec.name, f)[8].endswith("s") and pt.matched_entry(spec.name, f) is not None
+        assert sms == 188 and causal, (d, h_q, b, s_q, s_kv)
+    assert led
