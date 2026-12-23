@@ -161,6 +161,8 @@ _MAX_SETS_PER_ENGINE = 6
 # LPT_L2's block-cyclic head grouping only pays when ONE head's K+V working set
 # can actually stay L2-resident.
 _SM100_L2_BUDGET_BYTES = 50 * 1024 * 1024
+# SM90 D576/V512 causal decode up to this many query rows proposes LPT_L2 first (see _sched_points).
+_SM90_MLA_DECODE_LPT_L2_MAX_Q = 8
 # Below this per-head K+V footprint the SM100 d128 / d64 f16 and per-tensor FP8
 # causal walks take plain LPT (see _sched_points): 8 MiB sits between the measured
 # S=8K bf16 (4 MiB, LPT ahead) and S=32K bf16 (16 MiB, LPT_L2 ahead) points.
@@ -1874,6 +1876,17 @@ def _sched_points(caps: Capabilities, facts, *, d128: bool = False) -> List[Opti
         # the route sends one tile per CTA takes the causal rule below instead, the order the one-tile record keeps and
         # the route was measured on (config_sm90.D128_ROUTE_MAX_L).
         primary = SCHED_NATURAL
+    elif (
+        causal_ish
+        and caps.sm_lo == 90
+        and (facts.d_qk, facts.d_v) == (576, 512)
+        and not facts.is_fp8
+        and facts.s_q <= _SM90_MLA_DECODE_LPT_L2_MAX_Q
+        and SCHED_LPT_L2 in domain
+    ):
+        # SM90 MLA decode (one latent KV head per batch): the L2-grouped walk leads plain LPT at every cache length,
+        # including past the per-head byte budget of the arm below.
+        primary = SCHED_LPT_L2
     elif causal_ish:
         # SM100/SM120: balance the triangular load; pick the LPT variant by
         # whether one head's K+V working set fits the L2 budget.
