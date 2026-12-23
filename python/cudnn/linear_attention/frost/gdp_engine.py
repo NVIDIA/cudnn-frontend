@@ -79,12 +79,17 @@ def step_support_gates(engine: str, facts) -> None:
     if facts.has_open_chunk and not facts.overwrite_initial_state:
         raise NotImplementedError(f"{engine}: open_chunk requires overwrite_initial_state: the state pool receives each sequence's state")
     if facts.has_open_piece and (facts.has_open_chunk or facts.has_num_accepted_tokens or not facts.has_positions):
-        raise NotImplementedError(f"{engine}: open_piece is the carry of a span call: it requires positions and cannot combine with open_chunk or num_accepted_tokens")
+        raise NotImplementedError(
+            f"{engine}: open_piece is the carry of a span call: it requires positions and cannot combine with open_chunk or num_accepted_tokens"
+        )
     if facts.has_positions and not facts.has_open_chunk:
         if not facts.has_open_piece or facts.has_state_indices or facts.state_dtype != cudnn.data_type.FLOAT:
             raise NotImplementedError(f"{engine}: a span call (positions without open_chunk) requires open_piece and an fp32 initial_state row per sequence")
         if facts.use_qk_l2norm or not facts.overwrite_initial_state:
             raise NotImplementedError(f"{engine}: a span call requires overwrite_initial_state and rows normalized by the caller (use_qk_l2norm off)")
+        kind = next((getattr(dtype, "name", None) for port, dtype, _ in facts.slot_ports if port == "positions"), None)
+        if kind not in ("INT32", "INT64"):
+            raise NotImplementedError(f"{engine}: positions of a span call must be int32 or int64, got {kind}")
     if facts.has_num_accepted_tokens and not (facts.has_open_chunk and facts.num_accepted_tokens_dtype == cudnn.data_type.INT32):
         raise NotImplementedError(f"{engine}: num_accepted_tokens are the int32 counts of a window call on open_chunk slots")
     if facts.has_open_chunk:

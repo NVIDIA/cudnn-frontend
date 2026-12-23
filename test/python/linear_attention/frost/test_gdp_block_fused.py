@@ -611,16 +611,18 @@ def test_a_span_call_declines_by_name_and_refuses_a_position_on_the_device():
     good = dict(state=state, conv_state=conv_state, positions=positions, open_piece=piece)
     with pytest.raises(TypeError, match="neither open_chunk nor state_indices"):
         model.block(x, cu, *model.weights, **good, state_indices=torch.zeros(2, dtype=torch.int32, device=device))
+    with pytest.raises(TypeError, match="neither open_chunk nor state_indices"):
+        model.block(x, cu, *model.weights, **good, open_chunk=model.open_chunk)
     with pytest.raises(TypeError, match="num_accepted_tokens are the counts of a window call on slots; a span call .open_piece. takes none"):
         model.block(x, cu, *model.weights, **good, num_accepted_tokens=torch.ones(2, dtype=torch.int32, device=device))
     for name in ("state", "conv_state", "positions"):
-        with pytest.raises(TypeError, match=name):
+        with pytest.raises(TypeError, match=f"; {name} must be a torch.Tensor"):
             model.block(x, cu, *model.weights, **{**good, name: None})
     for name, wrong in (("state", state[:1]), ("conv_state", conv_state[:, :2]), ("open_piece", piece[:, :, :128]), ("positions", positions[:1])):
-        with pytest.raises(ValueError, match=name):
+        with pytest.raises(ValueError, match=f": {name} of a span call must be a contiguous"):
             model.block(x, cu, *model.weights, **{**good, name: wrong})
     for name, wrong in (("state", state.double()), ("open_piece", piece.half()), ("positions", positions.float())):
-        with pytest.raises(TypeError, match=name):
+        with pytest.raises(TypeError, match=f": {name} must be torch"):
             model.block(x, cu, *model.weights, **{**good, name: wrong})
     with pytest.raises(NotImplementedError, match="forward only"):
         model.block(x.clone().requires_grad_(True), cu, *model.weights, **good)
@@ -643,15 +645,26 @@ def test_a_span_call_declines_by_name_and_refuses_a_position_on_the_device():
             if with_saved:
                 assert all(bool((getattr(saved, field.name) == 7).all()) for field in entry.dataclasses.fields(saved)), name
     shared = torch.zeros(piece.numel() + state.numel(), device=device)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must not alias"):
         model.block(
             x, cu, *model.weights, **{**good, "state": shared[: state.numel()].view_as(state), "open_piece": shared[64 : 64 + piece.numel()].view_as(piece)}
         )
     assert bits_equal(state, kept[0]) and bits_equal(conv_state, kept[1]) and bool(torch.isnan(piece).all())
     for bad in (32, -64, 2**40, 2**63 - 64):
-        out = span(model, x, lens, [bad, 0], span_carry(model, 2))
+        carry = span_carry(model, 2)
+        out = span(model, x, lens, [bad, 0], carry)
         assert bool(torch.isnan(out[:200].float()).all()), bad
+        assert bool(torch.isnan(carry[0][0]).all()) and bool(torch.isnan(carry[2][0]).all()), f"the carry of the span refused at {bad}"
         assert bits_equal(out[200:], one[200:]), bad
+        behind = span(model, x[:64], [64], [256], [t[:1] for t in carry])
+        assert bool(torch.isnan(behind.float()).all()), f"the span behind the one refused at {bad}"
+    carry = span_carry(model, 2)
+    cu32 = torch.tensor([0, 200, 330], dtype=torch.int32, device=device)
+    out = torch.empty(330, 6 * V, dtype=torch.bfloat16, device=device)
+    model.block(
+        x, cu32, *model.weights, state=carry[0], conv_state=carry[1], positions=torch.zeros(2, dtype=torch.int32, device=device), out=out, open_piece=carry[2]
+    )
+    assert bits_equal(out, one), "int32 positions"
 
 
 def test_a_span_call_refuses_offsets_that_wrap_in_32_bits():
@@ -683,6 +696,40 @@ def test_a_span_call_refuses_offsets_that_wrap_in_32_bits():
         assert bool((out[:8] == 9).all()) and bool((out[16:] == 9).all()), offsets
         for t, was in zip(carry, kept):
             assert bits_equal(t[0], was[0]) and bits_equal(t[3], was[3]), offsets
+
+
+def test_a_span_call_keeps_the_carry_of_a_sequence_without_tokens():
+    """A sequence without tokens in a span call of several is not run: its ``state``, ``conv_state`` and ``open_piece``
+    rows keep their bytes, and the sequences around it return the stateless call's bytes."""
+    device = served_device()
+    model = Model(6, 2, device)
+    x = model.rows(130, 8)
+    one = model.stateless(x, [70, 60])
+    carry = span_carry(model, 3)
+    carry[2].fill_(5.0)
+    kept = [t.clone() for t in carry]
+    out = span(model, x, [70, 0, 60], [0, 64, 0], carry)
+    assert bits_equal(out, one)
+    for t, was in zip(carry, kept):
+        assert bits_equal(t[1], was[1])
+
+
+def test_the_span_table_is_made_by_the_first_span_call():
+    """Constructing the block and running calls on slots and stateless calls does no device work for span calls: the
+    table of a span call's sequences is absent until the first span call, which makes it once."""
+    device = served_device()
+    model = Model(6, 2, device)
+    assert model.block._rows_of is None
+    x = model.rows(70, 2)
+    one = model.stateless(x, [70])
+    model.call(x, [70], [0], [0])
+    assert model.block._rows_of is None, "calls on slots and stateless calls make no span table"
+    carry = span_carry(model, 1)
+    assert bits_equal(span(model, x, [70], [0], carry), one)
+    table = model.block._rows_of
+    assert table is not None and table.dtype == torch.int32 and bool((table == torch.arange(table.shape[0], device=device)).all())
+    span(model, x, [70], [0], span_carry(model, 1))
+    assert model.block._rows_of is table
 
 
 def test_a_span_call_repeated_past_the_launcher_threshold_follows_its_carry():

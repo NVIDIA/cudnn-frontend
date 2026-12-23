@@ -13,7 +13,7 @@ from cudnn.engines.base import CompiledPlan, bind_ports
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace
 
-from .common.gdp_slot import SLOT_OVERRIDES, SPAN_OVERRIDES, slot_call_refusal
+from .common.gdp_slot import SLOT_OVERRIDES, SPAN_OVERRIDES, slot_call_refusal, span_checked
 
 DTYPE_NAMES = {code_bits: name for name, code_bits in buffers.DTYPES.items()}
 
@@ -301,10 +301,10 @@ class FrostLaPlan(CompiledPlan):
             if getattr(self.compiled, "open_chunk", False) or getattr(self.compiled, "span", False):
                 self.slot_bindings = [(name, *self.compiled.slot_geometry.get(name, ((), None))) for name in names]
             self.ports = ports  # last: a concurrent execute reads the fields above once this is set
-        if self.slot_bindings is not None:
-            span = getattr(self.compiled, "span", False)
-            if variant_pack.overridden:
-                raise ValueError(f"{self.compiled.plan_name}: {SPAN_OVERRIDES if span else SLOT_OVERRIDES}")
+        span = self.slot_bindings is not None and getattr(self.compiled, "span", False)
+        if self.slot_bindings is not None and variant_pack.overridden:
+            raise ValueError(f"{self.compiled.plan_name}: {SPAN_OVERRIDES if span else SLOT_OVERRIDES}")
+        if self.slot_bindings is not None and not (span and span_checked.on):  # the op's span call was held by check_span
             facts = variant_pack.native._facts_as(self.indices, operand_facts, DTYPE_NAMES)  # read every call, nothing kept
             described = variant_pack.graph_described  # empty unless the pack read an operand as its declaration
             if described:

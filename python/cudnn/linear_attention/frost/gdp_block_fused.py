@@ -772,11 +772,7 @@ class GdpBlockFused:
         self.batch_invariant = True
         self.call_invariant = True
         self.conv_channels = conv_channels(self.heads)
-        # the sequences of a span call as slot indices; filled here, so no call writes it on its own stream
-        self._rows_of = None
-        if self.device_index >= 0 and torch.cuda.is_available():
-            self._rows_of = torch.arange(MAX_SPAN_SEQUENCES, dtype=torch.int32, device=self.device)
-            torch.cuda.synchronize(self.device)
+        self._rows_of = None  # the sequences of a span call as slot indices, made by the first span call
         self.row_channels = row_channels(self.heads)
         self.out_channels = out_channels(self.heads)
 
@@ -837,11 +833,16 @@ class GdpBlockFused:
         if self.device_index < 0:
             check_support(self.heads, *operands, None, None, None, None, None, out, device=self.device)
             raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
-        if self._rows_of is None:
-            raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built without a CUDA device")
-        if seqs > self._rows_of.shape[0]:
-            raise ValueError(f"{NAME}: a span call serves 1 to {self._rows_of.shape[0]} sequences, got {seqs}")
-        rows_of = self._rows_of[:seqs]
+        if seqs > MAX_SPAN_SEQUENCES:
+            raise ValueError(f"{NAME}: a span call serves 1 to {MAX_SPAN_SEQUENCES} sequences, got {seqs}")
+        if torch.cuda.is_current_stream_capturing():  # a table of the capture's own: the graph fills it on every replay
+            rows_of = torch.arange(seqs, dtype=torch.int32, device=self.device)
+        else:
+            if self._rows_of is None:  # filled once and waited for, so no later call reads it across streams unfilled
+                table = torch.arange(MAX_SPAN_SEQUENCES, dtype=torch.int32, device=self.device)
+                torch.cuda.synchronize(self.device)
+                self._rows_of = table
+            rows_of = self._rows_of[:seqs]
         written = (out, state, conv_state, open_piece, *rows)
         _phase.at = None
         try:

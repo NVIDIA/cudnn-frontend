@@ -13,9 +13,10 @@ slot's long region, ``common/gdp_slot.py``) and leaves both at the span's last b
 ``enter`` runs in front of the chain.  It checks ``cu_seqlens`` (which must rise from 0 to the call's tokens) and each
 position (a non-negative multiple of 64 that keeps the span inside the token range), and writes the chain's sequence
 plan (``common/thd.py``), its state rows (the call's own, in order), its token counts and the word that enables it.  A
-span whose position is refused runs from position 0 and ``leave`` fills its ``O`` rows with NaN; its state and
-``open_piece`` rows are then unspecified.  Offsets that do not partition the call's tokens refuse every span: the
-chain launches without work and ``leave`` fills every row of ``O``.
+span whose position is refused runs from position 0 and ``leave`` fills its ``O`` rows, its state row and its
+``open_piece`` row with NaN, so the span behind it returns NaN.  A sequence without tokens is not refused and keeps its
+carry rows.  Offsets that do not partition the call's tokens refuse every span: the chain launches without work and
+``leave`` fills every row of ``O`` and of the carry.
 
 Nothing here depends on the host knowing a position.
 """
@@ -102,7 +103,14 @@ frost_gdp_span_enter.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 
 @cute.kernel
 def frost_gdp_span_leave(
-    geometry: cutlass.Constexpr, mCu: cute.Tensor, mGood: cute.Tensor, mEnable: cute.Tensor, mO: cute.Tensor, nan: cutlass.Float32
+    geometry: cutlass.Constexpr,
+    mCu: cute.Tensor,
+    mGood: cute.Tensor,
+    mEnable: cute.Tensor,
+    mO: cute.Tensor,
+    mState: cute.Tensor,
+    mPiece: cute.Tensor,
+    nan: cutlass.Float32,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -114,6 +122,32 @@ def frost_gdp_span_leave(
     heads_o, d_v = geometry
     row_elems = cutlass.const_expr(heads_o * d_v)
     b, at, step_items = shares(tidx, bidx, num_ctas, n_seqs)
+    state_k = cutlass.Int64(mState.shape[3])
+    state_head = cutlass.Int64(mState.shape[2]) * state_k
+    state_row = cutlass.Int64(mState.shape[1]) * state_head
+    piece_k = cutlass.Int64(mPiece.shape[3])
+    piece_head = cutlass.Int64(mPiece.shape[2]) * piece_k
+    piece_row = cutlass.Int64(mPiece.shape[1]) * piece_head
+    if (cutlass.Int32(mEnable[0]) == cutlass.Int32(0)) and (total > cutlass.Int32(0)):
+        # every carry row of the call, striped as the output's rows are below
+        w = cutlass.Int64(bidx) * cutlass.Int64(BLOCK) + cutlass.Int64(tidx)
+        while w < cutlass.Int64(n_seqs) * state_row:
+            c_seq = (w // state_row).to(cutlass.Int32)
+            rest = w - cutlass.Int64(c_seq) * state_row
+            c_head = (rest // state_head).to(cutlass.Int32)
+            rest = rest - cutlass.Int64(c_head) * state_head
+            c_row = (rest // state_k).to(cutlass.Int32)
+            mState[c_seq, c_head, c_row, (rest - cutlass.Int64(c_row) * state_k).to(cutlass.Int32)] = nan
+            w = w + cutlass.Int64(num_ctas) * cutlass.Int64(BLOCK)
+        w = cutlass.Int64(bidx) * cutlass.Int64(BLOCK) + cutlass.Int64(tidx)
+        while w < cutlass.Int64(n_seqs) * piece_row:
+            c_seq = (w // piece_row).to(cutlass.Int32)
+            rest = w - cutlass.Int64(c_seq) * piece_row
+            c_head = (rest // piece_head).to(cutlass.Int32)
+            rest = rest - cutlass.Int64(c_head) * piece_head
+            c_row = (rest // piece_k).to(cutlass.Int32)
+            mPiece[c_seq, c_head, c_row, (rest - cutlass.Int64(c_row) * piece_k).to(cutlass.Int32)] = nan
+            w = w + cutlass.Int64(num_ctas) * cutlass.Int64(BLOCK)
     if cutlass.Int32(mEnable[0]) == cutlass.Int32(0):
         # offsets that do not partition the call: every row of the call, striped over the launch's threads
         u = cutlass.Int64(bidx) * cutlass.Int64(BLOCK) + cutlass.Int64(tidx)
@@ -137,6 +171,21 @@ def frost_gdp_span_leave(
                     head = r // cutlass.Int32(d_v)
                     mO[first + token, head, r - head * cutlass.Int32(d_v)] = nan.to(mO.element_type)
                     u = u + cutlass.Int64(step_items)
+                # the carry of a refused span: the span behind it returns NaN instead of bytes of another position
+                w = cutlass.Int64(at)
+                while w < state_row:
+                    c_head = (w // state_head).to(cutlass.Int32)
+                    rest = w - cutlass.Int64(c_head) * state_head
+                    c_row = (rest // state_k).to(cutlass.Int32)
+                    mState[b, c_head, c_row, (rest - cutlass.Int64(c_row) * state_k).to(cutlass.Int32)] = nan
+                    w = w + cutlass.Int64(step_items)
+                w = cutlass.Int64(at)
+                while w < piece_row:
+                    c_head = (w // piece_head).to(cutlass.Int32)
+                    rest = w - cutlass.Int64(c_head) * piece_head
+                    c_row = (rest // piece_k).to(cutlass.Int32)
+                    mPiece[b, c_head, c_row, (rest - cutlass.Int64(c_row) * piece_k).to(cutlass.Int32)] = nan
+                    w = w + cutlass.Int64(step_items)
         b = b + num_ctas
 
 
@@ -171,22 +220,26 @@ def leave_host(
     mGood: cute.Tensor,
     mEnable: cute.Tensor,
     mO: cute.Tensor,
+    mState: cute.Tensor,
+    mPiece: cute.Tensor,
     nan: cutlass.Float32,
     num_ctas: cutlass.Int32,
     stream: cuda.CUstream,
 ) -> None:
-    frost_gdp_span_leave(geometry, mCu, mGood, mEnable, mO, nan).launch(grid=(num_ctas, 1, 1), block=(BLOCK, 1, 1), stream=stream, use_pdl=USE_PDL)
+    frost_gdp_span_leave(geometry, mCu, mGood, mEnable, mO, mState, mPiece, nan).launch(
+        grid=(num_ctas, 1, 1), block=(BLOCK, 1, 1), stream=stream, use_pdl=USE_PDL
+    )
 
 
 ENTER_BUFFERS = ("positions", "cu_seqlens", "k", "v", "cu_out", "plan", "rows", "good", "enable")
-LEAVE_BUFFERS = ("cu_seqlens", "good", "enable", "o")
+LEAVE_BUFFERS = ("cu_seqlens", "good", "enable", "o", "state", "piece")
 
 
 def build_span(buffers, *, steps, device, stream):
     """Compile (cached per static config: dtypes, ranks, the output's heads and width, ``steps``, device) the ``enter`` and
     ``leave`` launches of one plan over ``buffers`` (``ENTER_BUFFERS`` and ``o``)."""
     disk_key = (
-        tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in (*ENTER_BUFFERS, "o")),
+        tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in (*ENTER_BUFFERS, "o", "state", "piece")),
         tuple(int(extent) for extent in buffers["o"].shape[1:]),
         int(steps),
     )

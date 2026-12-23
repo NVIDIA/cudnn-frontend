@@ -817,6 +817,10 @@ class CompiledGdn:
                     f"{self.plan_name}: a span call runs call_invariant chunks of {BLOCK_TOKENS} rows for 1 to {MAX_SEQS} sequences on rows normalized by "
                     f"the caller, got chunks of {self.b_t} rows, call_invariant={self.call_invariant}, use_qk_l2norm={self.use_qk_l2norm}, {B} sequences"
                 )
+            if "state_indices" in node.inputs:
+                raise ValueError(f"{self.plan_name}: a span call takes one initial_state row per sequence, not a pool with state_indices")
+            if node.inputs["positions"].get_data_type().name not in ("INT32", "INT64"):
+                raise ValueError(f"{self.plan_name}: positions of a span call must be int32 or int64, got {node.inputs['positions'].get_data_type().name}")
             carry_types = [node.inputs[name].get_data_type().name for name in ("initial_state", "open_piece") if name in node.inputs]
             if carry_types != ["FLOAT", "FLOAT"]:
                 raise ValueError(f"{self.plan_name}: a span call takes fp32 initial_state and open_piece; got {carry_types}")
@@ -841,6 +845,8 @@ class CompiledGdn:
             self.span_launch = None
             self.rest_launch = None
             self.step_served = self.io_name == "bfloat16" and not self.safe_gate and not self.use_beta_sigmoid and HK == HO == HQ == int(v.dim[-2])
+        if "open_piece" in node.inputs and not self.span:
+            raise ValueError(f"{self.plan_name}: open_piece is the carry of a span call: it requires positions and cannot combine with open_chunk")
         if self.train_states:
             regions.append(("train_base", layout.add(B * 4), "int32", (B,)))
         if self.use_qk_l2norm and not self.output_normalized_rows:
@@ -1480,6 +1486,9 @@ class CompiledGdn:
         dense = (self.n_heads_out * self.dim_v * self.dim_k, self.dim_v * self.dim_k, self.dim_k, 1)
         if tuple(state.stride()) != dense or data_ptr(state) % 16:
             raise ValueError(f"{self.plan_name}: initial_state of a span call must be dense and 16-byte aligned; got strides {list(state.stride())}")
+        for name, rows in (("g", g), ("beta", beta)):  # the chain's launch takes them at this alignment
+            if data_ptr(rows) % 16:
+                raise ValueError(f"{self.plan_name}: {name} of a span call must start at a 16-byte aligned address")
         (long_rows,) = self.piece_carve.carve(data_ptr(open_piece), self.piece_bytes, self.device)
         buffers = dict(
             positions=positions,
@@ -1492,6 +1501,8 @@ class CompiledGdn:
             good=region["oc_good"],
             enable=region["oc_enable_rest"],
             o=o,
+            state=state,
+            piece=open_piece,
         )
         if self.span_launch is None:
             self.span_launch = span_kernels.build_span(buffers, steps=self.expand_num, device=self.device, stream=stream)

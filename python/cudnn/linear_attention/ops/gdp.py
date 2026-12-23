@@ -18,6 +18,7 @@ import torch
 import cudnn
 from cudnn.cpp_launcher import cpp_launched
 
+from ..frost.common.gdp_slot import span_checked
 from ..graph_analyzer import DEFAULT_QK_L2NORM_EPS, qk_l2norm_eps_error
 from .common import (
     check_composed_state,
@@ -770,7 +771,11 @@ def run_gdp_fwd(
     context_out = torch.empty(graph.get_context_size() if output_context else 0, dtype=torch.uint8, device=device)
     if train_states is not None:
         _train_phase.at = "launch"
-    execute_graph(graph, variant_pack, workspace, handle, context_out if context_out.numel() else context)
+    span_checked.on = open_piece is not None  # check_span held this call's operands
+    try:
+        execute_graph(graph, variant_pack, workspace, handle, context_out if context_out.numel() else context)
+    finally:
+        span_checked.on = False
     return o, final_state, state_checkpoints, composed, context_out
 
 
@@ -2055,8 +2060,8 @@ def gated_delta_product(
             run in order, each from the rows the span in front of it left, return the bytes of the one call over
             the whole sequence, and the rows a span leaves are the pool row and the long region a slot holds after
             a prefill of the same tokens.  A position that is negative, not a multiple of 64 or past the token
-            range raises when passed on the host; on the device that sequence's rows of ``O`` are NaN and its
-            ``initial_state`` and ``open_piece`` rows are unspecified.  Forward only; it cannot combine with
+            range raises when passed on the host; on the device that sequence's rows of ``O`` are NaN and so are its
+            ``initial_state`` and ``open_piece`` rows (the span behind it then returns NaN).  Forward only; it cannot combine with
             ``num_accepted_tokens`` or ``train_states``.  Returns ``(o, initial_state)``.
         num_accepted_tokens: with ``open_chunk``, makes the call a window call of speculative decoding: an int32
             ``[N]`` tensor on the device, as in the fused GDN verify step.  A window call brings each sequence its

@@ -63,6 +63,7 @@ On a boundary ``x`` is the pool row, ``h`` zero and ``m`` the identity.  A windo
 region only (:func:`slot_operand_refusal`).
 """
 
+import threading
 from typing import NamedTuple
 
 BLOCK_TOKENS = 64
@@ -194,6 +195,16 @@ SPAN_OVERRIDES = SLOT_OVERRIDES.replace("a slot call", "a span call")
 SPAN_WRITTEN = ("open_piece", "initial_state", "O")  # a span call's carry rows and its output
 
 
+class SpanChecked(threading.local):
+    """Set on a thread while the op executes a span call whose operands its own checks held (``check_span``): the plan
+    then skips :func:`slot_call_refusal`, which can refuse nothing those checks pass."""
+
+    on = False
+
+
+span_checked = SpanChecked()
+
+
 def slot_overlap_refusal(written, read, kernels: str = "slot"):
     """Why a slot call cannot run on these buffers, or ``None``: the kernels write the slot rows, the state pool and
     the output while they read every other operand.  Entries are ``(port, (lo, hi))``.  ``kernels``: ``"span"`` for a
@@ -223,6 +234,7 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=(), ker
     rows and the pool (the plan itself takes both dense and 16-byte aligned, one row per sequence)."""
     span = kernels == "span"
     wrote = SPAN_WRITTEN if span else SLOT_WRITTEN
+    rows, pool = wrote[0], wrote[1]
     written, read, here, unknown = [], [], (2, device), (-1, -1)
     for (port, dims, dtype), (address, bound, where, held, shape, steps) in zip(bindings, facts):
         if where != here and where != unknown:
@@ -237,7 +249,7 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=(), ker
             reach = 0
         if backward or 0 <= held < reach:
             return f"{port} is bound with extents {list(shape)} and strides {list(steps)} that reach {reach} elements of storage that holds {held}"
-        if port in wrote[:2]:
+        if port == rows or port == pool:
             if held > reach:  # more storage than declared would run at the declared pitch, across the caller's rows
                 return f"{port} is bound to storage of {held} elements, and its declaration {list(shape)} with strides {list(steps)} reaches {reach}"
             if held >= 0 and port in described:  # a directly executed graph takes the declared view only
