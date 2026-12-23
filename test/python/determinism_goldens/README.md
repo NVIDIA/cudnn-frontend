@@ -597,7 +597,7 @@ dead tail rows in the 64-row tile), the tile the default plan's MTP split runs o
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or prefill_split_determinism or thd_split_determinism"` | GOLD2_RESULT |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or prefill_split_determinism or thd_split_determinism"` | 13 passed (every case compared against its golden) |
 
 ### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
 

@@ -1394,6 +1394,26 @@ _SM120_DENSE_VERIFY_MAX_Q_TILES = 2
 _SM120_DENSE_VERIFY_SHORT_KV = 2048
 
 
+def _sm120_paged_mtp_off_decode(facts) -> bool:
+    """Dense-Q paged D64 / D128 MTP whose packed rows fit the decode tile, in a plain bottom-right launch of at most
+    ``_SM120_PAGED_BODY_SPLIT_MAX_UNITS`` KV heads: the 64-row packed KV split (:func:`_sm120_paged_body_split`) beats the decode
+    tile there, so the decode tile declines it (study sm120_paged_decode_boundary_20261223)."""
+    return (
+        facts.has_paged_kv
+        and not (facts.thd or facts.is_fp8 or facts.is_mxfp8)
+        and 0 < facts.h_kv < facts.h_q
+        and facts.s_q > 1
+        and facts.s_q * (facts.h_q // facts.h_kv) <= 32
+        and facts.b * facts.h_kv <= _SM120_PAGED_BODY_SPLIT_MAX_UNITS
+        and (facts.d_qk, facts.d_v) in ((64, 64), (128, 128))
+        and facts.kv_dtype in (None, facts.dtype)
+        and facts.causal
+        and facts.bottom_right
+        and facts.window_left is None
+        and not (facts.has_sink or facts.right_band_widening or facts.has_bias)
+    )
+
+
 def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
     """The decode tile's Q tile (16 or 32) for a decode-shaped graph on the SM120
     half row, else 0.
@@ -1403,7 +1423,8 @@ def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
     warp still runs its MMAs, and the prefill templates single-buffer K/V; the
     decode tile puts its warps on the key axis and rings the K/V stages. Wider
     units keep the prefill rule (MQA at 64 heads: the 128-row packed tile reads
-    the shared KV head once per 128 rows).
+    the shared KV head once per 128 rows). Plain paged D64 / D128 MTP launches of
+    few KV heads take the packed KV split instead (:func:`_sm120_paged_mtp_off_decode`).
 
     Paged d256 MTP and verify rows past 32 rows (``s_q <= 8``, ``G <= 32``) take
     the 32-row tile over several Q tiles: the prefill body has no paged d256
@@ -1423,6 +1444,8 @@ def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
     if facts.is_fp8 or facts.is_mxfp8 or facts.thd:
         return 0
     if max(facts.d_qk, facts.d_v) > _SM120_GENERAL_HEAD_TILE_MAX or facts.h_kv <= 0 or facts.h_q % facts.h_kv != 0:
+        return 0
+    if _sm120_paged_mtp_off_decode(facts):
         return 0
     group = facts.h_q // facts.h_kv
     rows = facts.s_q * group
@@ -2824,11 +2847,14 @@ def _sm120_paged_dense_q_prefill_split(caps: Capabilities, facts) -> bool:
 
 
 def _sm120_paged_body_split(facts, prefill_split: List[SdpaFwdKnobs]) -> Optional[SdpaFwdKnobs]:
-    """The packed split that leads a small plain paged D128 MTP launch off the decode tile, on the smallest packed tile holding the
-    group's rows (the largest when none does) and its narrowest KV tile, else None."""
+    """The packed split that leads a small plain paged D128 MTP launch off the decode tile (D64 too when the decode tile declines it,
+    :func:`_sm120_paged_mtp_off_decode`), on the smallest packed tile holding the group's rows (the largest when none does) and its
+    narrowest KV tile, else None."""
     from cudnn.sdpa.placement_table import _sm120_paged_body
 
-    if facts.window_left is not None or facts.has_sink or not (facts.causal and facts.bottom_right) or not _sm120_paged_body("sdpa_fwd_prefill_sm120", facts):
+    if facts.window_left is not None or facts.has_sink or not (facts.causal and facts.bottom_right):
+        return None
+    if not (_sm120_paged_body("sdpa_fwd_prefill_sm120", facts) or _sm120_paged_mtp_off_decode(facts)):
         return None
     rows = facts.s_q * (facts.h_q // facts.h_kv)
     if facts.b * facts.h_kv * _ceil_div(rows, 128) > _SM120_PAGED_BODY_SPLIT_MAX_UNITS:

@@ -1666,12 +1666,14 @@ the D256 tile included) keep the same properties. SM121 and cross-runtime
 identity remain unverified.
 
 Dense-query paged plans on the general tile also split the KV walk (FP16/BF16
-D64 unpacked M64, D120/V88 packed M128 and D128 packed M64 at group 5, all at
-split 3, sinks folded once by the combine). With the split count held fixed
-they keep O and Stats bytes across replay, reordered/duplicated/changed-neighbor
-batches and captured replay on RTX PRO 6000. The default plan leads with such a
-split for small paged D128 MTP launches and picks its count by launch size, so
-a batch change can change the reduction order. This does not claim equality
+D64 unpacked M64, D64 packed M64 at group 4, D120/V88 packed M128 and D128
+packed M64 at group 5, all at split 3, sinks folded once by the combine). With
+the split count held fixed they keep O and Stats bytes across replay,
+reordered/duplicated/changed-neighbor batches and captured replay on RTX PRO
+6000. The default plan leads with such a split for small paged D64 and D128 MTP
+launches, those whose packed rows fit the 32-row decode tile included, and
+picks its count by launch size, so a batch change can change the reduction
+order. This does not claim equality
 across split counts or with the unsplit plan. SM121 remains unverified.
 
 The SM120 paged16/32-row decode tiles additionally have eight fixed-runtime

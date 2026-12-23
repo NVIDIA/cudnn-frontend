@@ -832,6 +832,37 @@ def test_sm120_paged_mtp_body_small_launch_leads_on_the_packed_split():
 
 @requires_dsl
 @pytest.mark.L0
+def test_sm120_paged_mtp_decode_shaped_small_launch_takes_the_packed_split():
+    """SM120 paged D64 / D128 MTP whose packed rows fit the decode tile: a small plain launch leaves it for the packed KV split on
+    the 64-row tile, which placement leads; a launch past the unit bound, one-row queries and a sink keep the decode tile."""
+    from cudnn.sdpa.fwd import placement
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    general = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm120_f16_general")
+    base = dict(has_paged_kv=True, page_size=16, padded=True, causal=True, bottom_right=True, device_cc=(12, 0), device_sm_count=188, s_kv=131072)
+    max_units = heur._SM120_PAGED_BODY_SPLIT_MAX_UNITS
+
+    def first(**over):
+        facts = _facts(**{**base, **over})
+        sets = heur._knob_sets(spec, facts)
+        with heur.holding_plan(facts, general, sets[0]):
+            return sets[0], placement.place(spec, facts) == placement.LEAD
+
+    for d, (h_q, h_kv, s_q) in product((64, 128), ((6, 1, 4), (8, 2, 4), (16, 8, 2), (4, 1, 8))):
+        assert 1 < s_q * (h_q // h_kv) <= 32
+        for b in (1, 4, 2 * max_units):
+            knobs, lead = first(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, s_q=s_q, b=b)
+            if b * h_kv <= max_units:
+                assert knobs.tile_m == 64 and knobs.pack_gqa and knobs.split_kv > 1 and lead, (d, h_q, h_kv, s_q, b)
+            else:
+                assert knobs.tile_m in (16, 32), (d, h_q, h_kv, s_q, b)
+        for over in (dict(s_q=1), dict(has_sink=True)):
+            knobs, _ = first(**{"d_qk": d, "d_v": d, "h_q": h_q, "h_kv": h_kv, "s_q": s_q, "b": 1, **over})
+            assert knobs.tile_m in (16, 32), (d, h_q, h_kv, s_q, over)
+
+
+@requires_dsl
+@pytest.mark.L0
 def test_sm120_thd_wide_short_query_takes_the_64_row_tile():
     """SM120 THD queries over paged K/V with a wide D_v < D_qk head take the 64-row query tile while one such tile holds every
     query, at any launch size or mask; a longer query, equal widths and an unmeasured padded width (D256/V248) keep the 128-row tile."""
