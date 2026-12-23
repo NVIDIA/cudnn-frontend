@@ -49,9 +49,20 @@ def test_one_heavy_row_flip_passes():
 def test_dropped_rows_fail_beside_a_heavy_row():
     exact, emulation = _heavy_row(*_triple())
     actual = emulation.clone()
-    actual[1, 3, :64] = 0.0  # one tile of ordinary rows, a sliver of the plain norm
+    actual[1, 3, :64] = 0.0  # one tile of ordinary rows, a sliver of the plain norm, inside a loose elementwise cap
     with pytest.raises(AssertionError, match="systematic"):
-        assert_lp_grad(actual, emulation, exact, None, None, tag="dK")
+        _check(actual, emulation, exact, atol=1.0)
+
+
+def test_flip_in_a_few_term_row_is_left_to_the_elementwise_layer():
+    exact, emulation = _triple()
+    exact[0, 0, 0] *= 0.01  # a window edge: a row summing a couple of terms
+    emulation[0, 0, 0] *= 0.01
+    actual = emulation.clone()
+    actual[0, 0, 0] += 0.5 * exact[0, 0, 0].square().mean().sqrt()  # one flip is large next to such a row, tiny in absolute terms
+    _check(actual, emulation, exact)
+    with pytest.raises(AssertionError, match="systematic"):
+        assert_lp_grad(actual, emulation, exact, None, None, tag="dK")  # no elementwise layer: nothing trims it
 
 
 def test_wrong_scale_fails_though_the_cosine_is_one():
