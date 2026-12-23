@@ -517,22 +517,47 @@ def test_decode_rejects_invalid_mxfp8_scales(monkeypatch):
         qsa_select_decode_forward(q8, k8, kv, list_per_sequence=False, q_scale=sf, k_scale=sf.float())
 
 
+@needs_cuda
+@needs_dsl_floor
+@pytest.mark.skipif(not hasattr(torch, "float4_e2m1fn_x2"), reason="packed FP4 unavailable")
+def test_decode_rejects_invalid_fp4_inputs(monkeypatch):
+    qi = torch.empty((2, 4, 64, 64), dtype=torch.float4_e2m1fn_x2, device="cuda")
+    kbar = qi.new_empty((2, 136, 64))
+    kv = _kv_lens([512, 256], 4, "cuda")
+    sf = torch.empty((2, 256, 8), dtype=_E4M3, device="cuda")
+    with pytest.raises(ValueError, match="k_scale"):
+        qsa_select_decode_forward(qi, kbar, kv, q_scale=sf)
+    with pytest.raises(ValueError, match="64"):
+        qsa_select_decode_forward(qi, kbar.new_empty((2, 136, 128)), kv, q_scale=sf, k_scale=sf)
+    with pytest.raises(ValueError, match="k_scale"):
+        qsa_select_decode_forward(qi, kbar, kv, q_scale=sf, k_scale=sf.view(torch.float8_e8m0fnu))
+    for cc in ((9, 0), (10, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cc)
+        with pytest.raises(NotImplementedError, match="SM100"):
+            qsa_select_decode_forward(qi, kbar, kv, list_per_sequence=False, q_scale=sf, k_scale=sf)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    with pytest.raises(ValueError, match="q_scale"):
+        qsa_select_decode_forward(qi, kbar, kv, list_per_sequence=True, q_scale=sf, k_scale=sf)
+
+
 @needs_dsl_floor
 @needs_target
-@pytest.mark.skipif(_cc() not in ((10, 0), (10, 3), (10, 7)), reason="MXFP8 selector requires SM100/103/107")
+@pytest.mark.skipif(_cc() not in ((10, 0), (10, 3), (10, 7)), reason="Block-scaled selector requires SM100/103/107")
+@pytest.mark.parametrize("precision", ["mxfp8", "mxfp4", "nvfp4"])
 @pytest.mark.parametrize("heads", [4, 64])
-def test_decode_block_scaled_shared_and_per_row_scales(heads):
+def test_decode_block_scaled_shared_and_per_row_scales(heads, precision):
     from cudnn.deepseek_sparse_attention.utils.sm100.mxfp8_scale_utils import pack_qk_scale_bshd
     from deepseek_sparse_attention.cutedsl.dsa_utils import _require_sm100_indexer, make_random_indexer_input
 
-    _require_sm100_indexer("mxfp8")
-    rows, capacity, top_k, scale = 4, 264, 128, 0.125
-    qi, q_ref, q_sf = make_random_indexer_input("mxfp8", (2, rows, heads + 1, _D), device="cuda", seed=41)
+    _require_sm100_indexer(precision)
+    rows, capacity, top_k = 4, 264, 128
+    qi, q_ref, q_sf = make_random_indexer_input(precision, (2, rows, heads + 1, _D), device="cuda", seed=41)
     qi, q_ref, q_sf = qi[:, :, :heads], q_ref[:, :, :heads], q_sf[:, :, :heads]
-    kbar, k_ref, k_sf = make_random_indexer_input("mxfp8", (2, capacity, _D), device="cuda", seed=43)
+    kbar, k_ref, k_sf = make_random_indexer_input(precision, (2, capacity, _D), device="cuda", seed=43)
     kv = _kv_lens([1021, 245], rows, "cuda")
     positions = kv[:, None] - rows + torch.arange(rows, device="cuda")
-    ref = _decode_reference(q_ref, k_ref, positions, QSA_BLOCK_SIZE, scale)
+    scale = _D**-0.5 * 0.375 if precision == "nvfp4" else (0.125 if precision == "mxfp8" else None)
+    ref = _decode_reference(q_ref, k_ref, positions, QSA_BLOCK_SIZE, _D**-0.5 if scale is None else scale)
     for shared in (True, False):
         n = 1 if shared else rows
         q_scale, k_scale = pack_qk_scale_bshd(q_sf[:, :n].contiguous(), k_sf.unsqueeze(2), heads)

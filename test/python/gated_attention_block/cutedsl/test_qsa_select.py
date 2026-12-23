@@ -881,28 +881,61 @@ def test_qsa_select_rejects_invalid_mxfp8_scales(monkeypatch):
         qsa_select_forward(q8, k8, cu, q_scale=sf, k_scale=sf[:, :384])
 
 
+@needs_cuda
+@needs_dsl_floor
+@pytest.mark.skipif(not hasattr(torch, "float4_e2m1fn_x2"), reason="packed FP4 unavailable")
+def test_qsa_select_rejects_invalid_fp4_inputs(monkeypatch):
+    qi = torch.empty((8, _H, 64), dtype=torch.float4_e2m1fn_x2, device="cuda")
+    kbar = qi.new_empty((1, 128, 64))
+    cu = _cu([8], "cuda")
+    sf = torch.empty((1, 128, 4), dtype=torch.float8_e8m0fnu, device="cuda")
+    with pytest.raises(ValueError, match="bfloat16"):
+        qsa_select_forward(qi, torch.empty((1, 128, _D), dtype=torch.bfloat16, device="cuda"), cu)
+    with pytest.raises(ValueError, match="bfloat16"):
+        qsa_select_forward(torch.empty_like(qi, dtype=torch.float32), torch.empty_like(kbar, dtype=torch.float32), cu)
+    with pytest.raises(ValueError, match="q_scale and k_scale"):
+        qsa_select_forward(qi, kbar, cu)
+    with pytest.raises(ValueError, match="64"):
+        qsa_select_forward(qi.new_empty((8, _H, 128)), kbar, cu, q_scale=sf, k_scale=sf)
+    with pytest.raises(ValueError, match="k_scale"):
+        qsa_select_forward(qi, kbar, cu, q_scale=sf, k_scale=sf.view(_E4M3))
+    with pytest.raises(ValueError, match="bfloat16 head weights"):
+        qsa_select_forward(qi, kbar, cu, q_scale=sf, k_scale=sf, w=torch.empty((8, _H), device="cuda"))
+    for cc in ((9, 0), (10, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cc)
+        with pytest.raises(NotImplementedError, match="SM100"):
+            qsa_select_forward(qi, kbar, cu, q_scale=sf, k_scale=sf)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    with pytest.raises(ValueError, match="q_scale"):
+        qsa_select_forward(qi, kbar, cu, q_scale=sf.view(_E4M3), k_scale=sf.view(_E4M3))
+    misaligned = sf.new_empty(sf.numel() + 1)[1:].view_as(sf)
+    with pytest.raises(ValueError, match="16-byte"):
+        qsa_select_forward(qi, kbar, cu, q_scale=sf, k_scale=misaligned)
+
+
 @needs_dsl_floor
 @needs_target
-@pytest.mark.skipif(_cc() not in ((10, 0), (10, 3), (10, 7)), reason="MXFP8 selector requires SM100/103/107")
+@pytest.mark.skipif(_cc() not in ((10, 0), (10, 3), (10, 7)), reason="Block-scaled selector requires SM100/103/107")
+@pytest.mark.parametrize("precision", ["mxfp8", "mxfp4", "nvfp4"])
 @pytest.mark.parametrize("heads", [4, 64])
-def test_qsa_select_ragged_scale_prefixes_and_graph_replay(heads):
+def test_qsa_select_ragged_scale_prefixes_and_graph_replay(heads, precision):
     from cudnn import DSA
     from cudnn.deepseek_sparse_attention.utils.sm100.mxfp8_scale_utils import pack_k_scale_thd, pack_q_scale_thd
     from deepseek_sparse_attention.cutedsl.dsa_utils import _require_sm100_indexer, make_random_indexer_input
 
-    _require_sm100_indexer("mxfp8")
+    _require_sm100_indexer(precision)
     lengths, pos0, capacity, top_k = [5, 35], [245, 1021], 264, 128
     cu = _cu(lengths, "cuda")
-    qi, q_ref, q_sf = make_random_indexer_input("mxfp8", (sum(lengths), heads + 1, _D), device="cuda", seed=23)
+    qi, q_ref, q_sf = make_random_indexer_input(precision, (sum(lengths), heads + 1, _D), device="cuda", seed=23)
     qi, q_ref, q_sf = qi[:, :heads], q_ref[:, :heads], q_sf[:, :heads].contiguous()
-    kbar, k_ref, k_sf = make_random_indexer_input("mxfp8", (len(lengths), capacity, _D), device="cuda", seed=27)
+    kbar, k_ref, k_sf = make_random_indexer_input(precision, (len(lengths), capacity, _D), device="cuda", seed=27)
     qi[-1].view(torch.uint8).zero_()
     q_ref[-1].zero_()
     q_pos0 = torch.tensor(pos0, dtype=torch.int32, device="cuda")
     rng = torch.Generator(device="cuda").manual_seed(14)
     w = torch.rand((sum(lengths), heads), generator=rng, device="cuda", dtype=torch.bfloat16) if heads == 64 else None
-    scale = 0.125
-    ref = _qsa_reference(q_ref, k_ref, cu, q_pos0, QSA_BLOCK_SIZE, scale, w)
+    scale = _D**-0.5 * 0.25 if precision == "nvfp4" else (0.125 if precision == "mxfp8" else None)
+    ref = _qsa_reference(q_ref, k_ref, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5 if scale is None else scale, w)
     cu_k = _cu([capacity] * len(lengths), "cuda")
     offsets, size = DSA.compress_topk_cand_buffer_size_thd(cu, cu_k, QSA_BLOCK_SIZE, q_pos0)
     ids = torch.empty((sum(lengths), top_k), dtype=torch.int32, device="cuda")
@@ -921,9 +954,9 @@ def test_qsa_select_ragged_scale_prefixes_and_graph_replay(heads):
 
     def pack(q_spans, k_counts, k_spans, *, explicit):
         q_prefix, k_prefix = _cu(q_spans, "cuda"), _cu(k_spans, "cuda")
-        q_scale = pack_q_scale_thd(q_sf, cu, q_prefix, heads, out=q_sf.new_empty((1, sum(q_spans) * heads, 4)))
+        q_scale = pack_q_scale_thd(q_sf, cu, q_prefix, heads, out=q_sf.new_empty((1, sum(q_spans) * heads, q_sf.shape[-1])))
         keys = torch.cat([s[:n] for s, n in zip(k_sf, k_counts)]).unsqueeze(1)
-        k_scale = pack_k_scale_thd(keys, _cu(k_counts, "cuda"), k_prefix, out=k_sf.new_empty((1, sum(k_spans), 4)))
+        k_scale = pack_k_scale_thd(keys, _cu(k_counts, "cuda"), k_prefix, out=k_sf.new_empty((1, sum(k_spans), k_sf.shape[-1])))
         scales = dict(q_scale=q_scale, k_scale=k_scale)
         if explicit:
             scales.update(cu_seqlens_q_scale_padded=q_prefix, cu_seqlens_k_scale_padded=k_prefix)

@@ -87,16 +87,28 @@ visibility and tail handling remain part of the QSA contract; this reuse does
 not make QSA and DeepSeek attention interchangeable. Numerical rounding and
 top-k tie rules must also be checked before replacing an external selector.
 
-**MXFP8 selection (SM100, SM103, SM107).** For `qsa_select_forward` and
-`qsa_select_decode_forward`, pass `qi` and `kbar` as `torch.float8_e4m3fn`
-with both `q_scale` and `k_scale`, or omit both scales for plain E4M3.
-Each `torch.float8_e8m0fnu` scale multiplies 32 consecutive channels before
-scoring. Use the packers in `cudnn.deepseek_sparse_attention.utils.sm100.mxfp8_scale_utils`.
+**Block-scaled selection (SM100, SM103, SM107).** `qsa_select_forward` and
+`qsa_select_decode_forward` infer the format from `qi`, `kbar` and their packed
+`q_scale` and `k_scale` tensors. Both inputs have 128 logical channels.
+
+| Format | `qi` and `kbar` dtype | Last dimension | Both scale dtypes | Channels per scale | Groups `G` |
+| --- | --- | --- | --- | --- | --- |
+| MXFP8 | `torch.float8_e4m3fn` | 128 | `torch.float8_e8m0fnu` | 32 | 4 |
+| MXFP4 | `torch.float4_e2m1fn_x2` | 64 | `torch.float8_e8m0fnu` | 32 | 4 |
+| NVFP4 | `torch.float4_e2m1fn_x2` | 64 | non-negative `torch.float8_e4m3fn` | 16 | 8 |
+
+Omit both scales for plain E4M3. Packed FP4 stores two E2M1 values per byte
+and requires both scales. The default score multiplier is `128**-0.5` for
+all three formats. For NVFP4, fold the per-tensor global decode scales into
+that multiplier: `scale=q_decode_scale * k_decode_scale * 128**-0.5`. A global
+decode scale is the reciprocal of the corresponding encoding scale.
+
+Use the packers in `cudnn.deepseek_sparse_attention.utils.sm100.mxfp8_scale_utils`.
 Packed scales must be contiguous, 16-byte aligned and on the input device.
 Optional prefill weights `w` must be BF16.
 
 - **Prefill (THD):** `pack_q_scale_thd` and `pack_k_scale_thd` produce
-  `[1, M_q, 4]` and `[1, M_k, 4]`. The default `cu_seqlens_q_scale_padded`
+  `[1, M_q, G]` and `[1, M_k, G]`. The default `cu_seqlens_q_scale_padded`
   rounds each sequence's query length up to a multiple of `128 / n_heads`
   tokens. The default `cu_seqlens_k_scale_padded` rounds `n_blocks_max` up to
   a multiple of 128 blocks per sequence. An explicit K prefix may instead
@@ -110,7 +122,7 @@ Optional prefill weights `w` must be BF16.
 - **Non-paged decode (BSHD):** Use `pack_qk_scale_bshd` with `n_heads` query
   heads per key head. Pack only the first query row when `list_per_sequence=True`
   (`rows = 1`), otherwise pack all `rows_per_seq`. Packed shapes are
-  `[B, round128(rows * n_heads), 4]` and `[B, round128(n_blocks_max), 4]`,
+  `[B, round128(rows * n_heads), G]` and `[B, round128(n_blocks_max), G]`,
   where `round128` rounds up to a multiple of 128.
 
 On every architecture both training entries run one backward engine
