@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Half Q stays half when native D128 reads independently typed FP8 K/V."""
+"""Half Q stays half when native D128 / D64 reads independently typed FP8 K/V."""
 
 import itertools
 
@@ -251,17 +251,18 @@ def test_nvfp4_conversion_all_encodings(qdtype):
 
 
 _MULTI_Q = "sdpa_fwd_sm100_d128_multi_q"
+# The non-batch-invariant prefill body that widens FP8 K/V at each width.
+_PREFILL_BODY = {64: _MULTI_Q, 128: _MULTI_Q, 256: "sdpa_fwd_sm100_d256_lookahead"}
 
 
-def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed):
+def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed, d=128, cga=None):
     """Half-Q causal prefill over K/V stored as ``kv_dtype``, and the same graph over the K/V values widened to bf16.
 
-    Returns ``(launch, outputs, widened_outputs, plan)``: ``launch`` runs the FP8 graph's multi-Q plan; the widened graph runs
-    the multi-Q plan with the same name, so both share every knob and every operation after the widening."""
+    Returns ``(launch, outputs, widened_outputs, plan)``: ``launch`` runs the FP8 graph's plan on the width's prefill body; the
+    widened graph runs the plan with the same name, so both share every knob and every operation after the widening."""
     import cudnn
 
     g = torch.Generator(device="cuda").manual_seed(seed)
-    d = 128
     q = torch.randn(b, hq, s_q, d, device="cuda", dtype=torch.bfloat16, generator=g)
     if page:
         pages = b * (s_kv // page)
@@ -313,7 +314,10 @@ def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed):
         vp.update({tq: q, tk: kk, tv: vv, tlq: lq, tlk: lk, o: out["o"], stats: out["stats"]})
         return (lambda: gr.execute_plan_at_index(vp, ws, index=index)), out, names[index], (gr, ws, kk, vv)
 
-    launch, out, plan, keep = graph(k, v, lambda names: next(i for i, n in enumerate(names) if n.startswith(_MULTI_Q)))
+    def first(names):
+        return next(i for i, n in enumerate(names) if n.startswith(_PREFILL_BODY[d]) and (cga is None or f"TILE_CGA_M={cga}" in n))
+
+    launch, out, plan, keep = graph(k, v, first)
     wide_launch, wide, wide_plan, wide_keep = graph(k.to(torch.bfloat16), v.to(torch.bfloat16), lambda names: names.index(plan))
     assert wide_plan == plan
     wide_launch()
@@ -327,11 +331,12 @@ def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed):
 @pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103 mixed KV")
 @pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"])
 @pytest.mark.parametrize("page", [0, 64], ids=["dense", "paged64"])
-def test_multi_q_fp8_kv_stores_the_widened_half_bytes(kv_dtype, page):
-    """The multi-Q body's converter warpgroup widens each raw FP8 K/V slot exactly, so its O and Stats bytes equal the same plan
-    over the widened half K/V (independent of the converter). Five KV tiles per query tile refill both raw slots and both half
-    stages; GQA 4, causal, ragged-free."""
-    launch, out, wide, plan = _multi_q_prefill(kv_dtype, 2, 640, 640, 8, 2, page, seed=31)
+@pytest.mark.parametrize("d,cga", [(64, 1), (128, 2), (256, 2)], ids=["d64", "d128", "d256"])
+def test_multi_q_fp8_kv_stores_the_widened_half_bytes(kv_dtype, page, d, cga):
+    """The prefill bodies widen each raw FP8 K/V slot exactly (the multi-Q converter warpgroup at D64 / D128, the lookahead
+    pair's load and store warps at D256), so O and Stats bytes equal the same plan over the widened half K/V (independent of
+    the widening). Five KV tiles per query tile refill the raw slots and the half stages; GQA 4, causal, ragged-free."""
+    launch, out, wide, plan = _multi_q_prefill(kv_dtype, 2, 640, 640, 8, 2, page, seed=31, d=d, cga=cga)
     for _ in range(3):
         for t in out.values():
             t.fill_(torch.nan)
@@ -346,32 +351,33 @@ def test_multi_q_fp8_kv_stores_the_widened_half_bytes(kv_dtype, page):
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103 mixed KV")
-def test_multi_q_fp8_kv_raw_slots_under_warm_stress():
+@pytest.mark.parametrize("d,cga", [(128, 2), (64, 1)], ids=["d128-cga2", "d64-cga1"])
+def test_multi_q_fp8_kv_raw_slots_under_warm_stress(d, cga):
     """The converter warpgroup releases each raw FP8 slot after reading it and the load warp refills it (AGENTS.md Rule 11).
     A causal prefill that refills the raw and half rings many times per CTA stores, across warm launches and launches behind
-    a shared-memory poison, the bytes of the same plan over the widened half K/V; the control runs in clusters of two."""
+    a shared-memory poison, the bytes of the same plan over the widened half K/V; the control runs in the plan's cluster."""
     import warm_stress
 
     b, s, hq, hk = 4, 2048, 16, 4
-    launch, out, wide, plan = _multi_q_prefill(torch.float8_e4m3fn, b, s, s, hq, hk, 64, seed=7)
-    # One cluster of two CTAs per 512 query rows; causal query tile t (128 rows, of 16) reads K/V tiles [0, t] per head.
-    clusters = b * hq * (s // 512)
+    launch, out, wide, plan = _multi_q_prefill(torch.float8_e4m3fn, b, s, s, hq, hk, 64, seed=7, d=d, cga=cga)
+    # One CTA per 256 query rows (two 128-row tiles); causal query tile t (of 16) reads K/V tiles [0, t] per head.
     case = warm_stress.StressCase(
         name=f"multi-Q FP8 K/V raw slots ({plan}, paged prefill, page 64)",
         launch=launch,
         outputs=out,
-        thread_blocks=2 * clusters,
+        thread_blocks=b * hq * (s // 256),
         refills_per_launch=b * hq * sum(t + 1 for t in range(s // 128)),
         reference=wide,
     )
-    warm_stress.assert_warm_stress(case, validation=warm_stress.stress_validation(cluster=2))
+    warm_stress.assert_warm_stress(case, validation=warm_stress.stress_validation(cluster=cga))
 
 
 @pytest.mark.L0
 @requires_dsl
 @pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103 mixed KV")
 class TestMultiQPagedDeterminism:
-    """The D128 multi-Q body at CGA 2 over half and FP8 K/V: replay, reordered / duplicated batches, retained capture and goldens."""
+    """The D64 / D128 multi-Q and D256 lookahead bodies over half and FP8 K/V: replay, reordered / duplicated batches, retained
+    capture and goldens."""
 
     from native_d128_dense_paged_determinism import test_sm100_replay_batch_and_golden as _replay
 
