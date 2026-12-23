@@ -447,7 +447,8 @@ ex2(float x) {
     return exp2f(x);
 }
 
-static constexpr float STEEP_LOG2_PREFIX = -120.0f;
+static constexpr float STEEP_LOG2_PREFIX  = -120.0f;
+static constexpr float SHORT_REVERSE_GATE = -8.0f;
 
 // On a steep chunk sG contains exp2(g), not log2 prefixes. Multiplying the
 // intervening factors keeps every interval bounded without an inverse prefix or
@@ -2521,8 +2522,96 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
 #endif
     }
 #if !KDA_BWD_SCALAR_GATE
-    if (steep) __syncthreads();
-    if (steep && L == 1) {
+    if (steep || (L > 1 && L < 8)) __syncthreads();
+    if (L > 1 && L < 8) {
+        bool reverse_short = steep;
+        if (!steep) {
+            if (qd == 0) {
+                for (int i = 0; i < L; ++i) reverse_short |= gg[base + (size_t)i * gs + dd] < SHORT_REVERSE_GATE;
+            }
+            reverse_short = __syncthreads_or(reverse_short ? 1 : 0) != 0;
+        }
+        if (reverse_short) {
+            // Short chunks need the derivative of the saved value updates as well
+            // as the explicit decay factors. Recompute the local forward states and
+            // reverse the recurrence instead of dropping that triangular dependence.
+            const bf16* shg  = hstg + ((size_t)cs * H + h) * DH * DH;
+            const bf16* sdhg = dhstg + ((size_t)cs * H + h) * DH * DH;
+            float* sf        = reinterpret_cast<float*>(smem + OFF_X);
+            float* sr        = reinterpret_cast<float*>(smem + OFF_Y);
+            float* sums      = sPart;
+            for (int idx = tid; idx < DH * DH; idx += BNT) sr[idx] = unbf(sdhg[idx]);
+            __syncthreads();
+            for (int i = L - 1; i >= 0; --i) {
+                for (int idx = tid; idx < DH * DH; idx += BNT) sf[idx] = unbf(shg[idx]);
+                __syncthreads();
+                for (int j = 0; j < i; ++j) {
+                    for (int idx = tid; idx < DH * DH; idx += BNT) {
+                        const int d = idx >> 7;
+                        sf[idx] *= ex2(gg[base + (size_t)j * gs + d] * RCP_LN2);
+                    }
+                    __syncthreads();
+                    if (tid < DH) {
+                        const int x    = tid;
+                        float residual = unbf(vv[base + (size_t)j * gs + x]);
+                        for (int d = 0; d < DH; ++d) residual -= sf[d * DH + x] * unbf(kk[base + (size_t)j * gs + d]);
+                        sums[x] = residual;
+                    }
+                    __syncthreads();
+                    for (int idx = tid; idx < DH * DH; idx += BNT) {
+                        const int d = idx >> 7, x = idx & 127;
+                        sf[idx] += sBeta[j] * sums[x] * unbf(kk[base + (size_t)j * gs + d]);
+                    }
+                    __syncthreads();
+                }
+                if (tid < DH) {
+                    const int x    = tid;
+                    float residual = unbf(vv[base + (size_t)i * gs + x]);
+                    for (int d = 0; d < DH; ++d) {
+                        const float decay = ex2(gg[base + (size_t)i * gs + d] * RCP_LN2);
+                        residual -= sf[d * DH + x] * decay * unbf(kk[base + (size_t)i * gs + d]);
+                    }
+                    sums[x] = residual;
+                }
+                __syncthreads();
+                for (int idx = tid; idx < DH * DH; idx += BNT) {
+                    const int d = idx >> 7, x = idx & 127;
+                    sr[idx] += scale * unbf(q[base + (size_t)i * gs + d]) * unbf(dOg[base + (size_t)i * gs + x]);
+                }
+                __syncthreads();
+                if (tid < DH) {
+                    const int x      = tid;
+                    float projection = 0.f;
+                    for (int d = 0; d < DH; ++d) projection += sr[d * DH + x] * unbf(kk[base + (size_t)i * gs + d]);
+                    sums[DH + x] = projection;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    float value = 0.f;
+                    for (int x = 0; x < DH; ++x) value += sums[x] * sums[DH + x];
+                    dbeta[(size_t)(t0 + i) * H + h] = value;
+                }
+                for (int idx = tid; idx < DH * DH; idx += BNT) {
+                    const int d = idx >> 7;
+                    sr[idx] -= sBeta[i] * sums[DH + (idx & 127)] * unbf(kk[base + (size_t)i * gs + d]);
+                }
+                __syncthreads();
+                if (tid < DH) {
+                    const int d = tid;
+                    float value = 0.f;
+                    for (int x = 0; x < DH; ++x) value += sr[d * DH + x] * sf[d * DH + x];
+                    dgo[base + (size_t)i * gs + d] = ex2(gg[base + (size_t)i * gs + d] * RCP_LN2) * value;
+                }
+                __syncthreads();
+                for (int idx = tid; idx < DH * DH; idx += BNT) {
+                    const int d = idx >> 7;
+                    sr[idx] *= ex2(gg[base + (size_t)i * gs + d] * RCP_LN2);
+                }
+                __syncthreads();
+            }
+        } else if (tid < 64 && tid < L)
+            dbeta[(size_t)(t0 + tid) * H + h] = sRed[tid];
+    } else if (steep && L == 1) {
         // Regions X/Y are dead after the final dq/dk stores. Reload padded state
         // rows to avoid bank conflicts; sdh ends where sDG2 begins at OFF_Z.
         constexpr int DSS = DH + 2;
@@ -2605,8 +2694,8 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
             }
         }
     }
-    if (steep) __syncthreads();
-    if (steep && L > 1 && tid < DH) {
+    if (steep || (L > 1 && L < 8)) __syncthreads();
+    if (steep && L >= 8 && tid < DH) {
         // A gate belongs to an intra-chunk pair exactly when source < gate <=
         // destination. Accumulate those pairs directly instead of recovering
         // them by subtracting row and column totals in the reverse cumsum.
@@ -2630,7 +2719,7 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
     }
 #endif
     // sRed was published before the two barriers of the reverse cumsum above.
-    if (tid < 64 && tid < L) dbeta[(size_t)(t0 + tid) * H + h] = sRed[tid];
+    if (tid < 64 && tid < L && (KDA_BWD_SCALAR_GATE || L <= 1 || L >= 8)) dbeta[(size_t)(t0 + tid) * H + h] = sRed[tid];
 }
 
 // ==================== k_meta (from kernel.cu) ====================

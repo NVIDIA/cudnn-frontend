@@ -139,7 +139,7 @@ def test_reference_and_replay(heads, lengths):
     assert_bitwise(inputs, before, "inputs unchanged")
 
 
-@pytest.mark.parametrize("length", [1, 15, 16, 17, 63, 64, 65, 127, 128, 129], ids=lambda length: f"t{length}")
+@pytest.mark.parametrize("length", [1, 2, 3, 4, 15, 16, 17, 63, 64, 65, 66, 67, 68, 127, 128, 129], ids=lambda length: f"t{length}")
 def test_steep_backward_tile_boundaries(length):
     """Steep backward covers sub-block, chunk, tail and multi-chunk boundaries."""
     inputs = pack(_steep_samples((length,), heads=1))

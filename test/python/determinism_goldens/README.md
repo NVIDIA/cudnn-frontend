@@ -1056,16 +1056,26 @@ The original correctness head and optimized revision were compared with the same
 
 | Case | Original correctness head | Optimized revision |
 | --- | ---: | ---: |
-| T64, H2, mild backward | +25.2% | +10.2% |
-| T65, H2, mild backward | +165.2% | +19.2% |
-| T1024, H2, mild backward | +18.7% | +7.7% |
+| T64, H2, mild backward | +25.2% | +10.5% |
+| T65, H2, mild backward | +165.2% | +19.3% |
+| T1024, H2, mild backward | +18.7% | +7.2% |
 | T1025, H2, mild backward | +112.8% | +13.9% |
-| T65, H16, mild forward+backward | +105.6% | +14.4% |
-| T4096, H32, mild forward+backward | +19.8% | +4.5% |
+| T65, H16, mild forward+backward | +105.6% | +14.6% |
+| T4096, H32, mild forward+backward | +19.8% | +4.4% |
 
 Review follow-up bounds the steep sG fill with `i < L`, so a final partial chunk cannot read caller gate rows beyond T. New T66/T127 public completion cases pass memcheck with allocator caching disabled. These cases cover memory-path completion and do not add T66 to the FP64-qualified boundary set.
 
 The one-token/backward cases remain visible because they dominated the original regression. Small-shape overhead remains; this is not a zero-regression claim. Updated-revision validation: 97 passed Hopper/precision tests, 112 passed and 179 skipped KDA/Hopper-CUDA selections, 23 passed targeted cases, five standard memcheck cases and two no-caching partial-tail memcheck cases with zero errors, two one-token racecheck cases with zero hazards and four one-token/partial-tail synccheck cases with zero errors. Both warm-stress cases completed 3000 warm and 3000 poisoned launches with zero wrong outputs, behind a control that failed 200 of 200 unsafe launches. Changed-file pre-commit passed. Explicit safe-gate backward remains unsupported.
+
+### SM90 KDA short-chunk gate-gradient correction (2026-12-23)
+
+Strict FP64 exposed a short-final-chunk error that was independent of the performance commit: T66 dGate had relative RMS 0.186831, with the full 64-token chunk at 0.001266 and the two-token tail at 0.229326. dOutput-only was accurate while dFinalState-only retained the tail error. A second handwritten V-major FP64 recurrence matched the original oracle to 9.8e-17, and two-token finite differences confirmed the reference.
+
+Although each token used gate=-16, chunks of two to five tokens did not meet the steep classification threshold. Their mild fast path omitted saved-value dependencies in the dFinalState gate derivative. The fix recomputes local forward states and reverses the recurrence for mild-classified chunks of 2–7 tokens with gates below -8, producing dGate and dBeta from the same residual. Ordinary mild chunks, one-token and steep-classified paths are unchanged. The 0.08 tolerance is unchanged; strict standalone/final-tail cases 2/3/4/66/67/68 now pass, and the existing goldens remain unchanged.
+
+Updated validation: 103 Hopper/precision tests, 112 KDA/Hopper-CUDA selections and 29 targeted cases pass. Eleven standard memcheck cases, two no-caching partial-tail memcheck cases, nine synccheck cases and four scoped racecheck cases complete with zero errors/hazards. Both warm-stress cases complete their full launch counts behind the reproducing unsafe control.
+
+The ordinary ragged forward+backward change is +12.1%, and the T4096/H32 mild forward+backward change is +4.4%; the earlier non-steep gains are preserved. Direct short-chunk backward takes about 0.088/0.118/0.152 ms at T=2/3/4. The long steep correctness fallback is about 10% slower than the pre-correction optimized revision; no steep performance-parity claim is made.
 
 ### SM90 KDA steep-decay forward and backward (2026-12-07)
 
