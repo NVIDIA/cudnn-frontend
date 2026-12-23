@@ -99,12 +99,14 @@ from cudnn.sdpa.fwd.config_sm107 import (
 from cudnn.sdpa.fwd import config_sm107 as _config_sm107
 from cudnn.sdpa.fwd.config_sm100 import SM100_BIAS_D_SHAPES, sm100_bias_auto_cga, sm100_tile_n_pick
 from cudnn.sdpa.fwd.config_sm120 import (
+    D256_FLAVOR as _SM120_D256_FLAVOR,
     D512_FLAVOR,
     DECODE_Q_TILES as _SM120_DECODE_Q_TILES,
     FP8_HEAD_TILE_GRANULE,
     GENERAL_HEAD_TILE_MAX as _SM120_GENERAL_HEAD_TILE_MAX,
     HEAD_TILE_GRANULE,
     SMEM_CAPACITY_BYTES,
+    WIDE_F16_FLAVORS as _SM120_WIDE_F16_FLAVORS,
     decode_kv_stage as _sm120_decode_kv_stage,
     decode_stage_bytes as _sm120_decode_stage_bytes,
     head_tiles,
@@ -2798,6 +2800,18 @@ def _sm120_paged_thd_split(caps: Capabilities, facts, tile_m: Optional[int]) -> 
     return not (facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask)
 
 
+def _sm120_paged_dense_q_prefill_split(caps: Capabilities, facts) -> bool:
+    """SM120 FP16/BF16 dense-Q graphs over paged FP16/BF16 KV whose 64/128-row general tile splits the KV walk."""
+    return (
+        caps.sm_lo == 120
+        and facts.has_paged_kv
+        and not facts.thd
+        and not (facts.is_fp8 or facts.is_mxfp8)
+        and facts.kv_dtype in (None, facts.dtype)
+        and _selected_d_shape(caps, facts) not in _SM120_WIDE_F16_FLAVORS | {_SM120_D256_FLAVOR}
+    )
+
+
 def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
     """The SM90 paged THD split domain packs every group the 64-row Q tile divides (packed 0.22-0.99 of unpacked on F1K's rows), and
     on the three-WG body's whole-group band (config_sm90.packs_whole_group) a group it does not divide."""
@@ -4571,6 +4585,11 @@ def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> 
             unique.append(plain)
     # SM90 at exact (128, 128): the dedicated D128 template's 128 x 128 set first, where it serves the graph, then the
     # D512 body's 64 x 64 sets above.
+    if _sm120_paged_dense_q_prefill_split(caps, facts):
+        # The prefill-tile split is unmeasured against the unsplit lead placement timed: it runs behind that lead.
+        prefill_split = [k for k in unique if (k.split_kv or 1) > 1 and not sm120_decode_tile(caps, k.tile_m)]
+        rest = [k for k in unique if k not in prefill_split]
+        unique = rest[:1] + prefill_split + rest[1:]
     lead = _sm90_fp8_knob_sets(spec, facts) or _sm90_d128_knob_sets(spec, facts)
     return (lead + [knobs for knobs in unique if knobs not in lead])[:_MAX_SETS_PER_ENGINE]
 

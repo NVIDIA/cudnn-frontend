@@ -1649,6 +1649,13 @@ the combine) keep the same properties with the split count held fixed; this
 does not claim equality across split counts, which the default plan picks by
 launch size. SM121 and cross-runtime identity remain unverified.
 
+Dense-query paged plans on the general tile also split the KV walk (FP16/BF16
+D64 unpacked M64 and D120/V88 packed M128 at split 3, sinks folded once by the
+combine). With the split count held fixed they keep O and Stats bytes across
+replay, reordered/duplicated/changed-neighbor batches and captured replay on
+RTX PRO 6000. This does not claim equality across split counts or with the
+unsplit plan. SM121 remains unverified.
+
 The SM120 paged16/32-row decode tiles additionally have eight fixed-runtime
 replay/batch goldens for FP16/BF16 D64/V64 and D120/V88 with split1/3.
 The split count is held fixed across batch changes; the common fixed-order
