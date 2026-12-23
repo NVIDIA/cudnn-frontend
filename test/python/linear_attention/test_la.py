@@ -6687,12 +6687,21 @@ def test_gdp_train_states_are_the_forward_states(backend, H):
 @pytest.mark.parametrize(
     ("lengths", "H", "checked"),
     [
+        ([8193], 2, [(0, 1), (0, 127), (0, 128)]),
+        ([8129, 64], 2, [(0, 1), (0, 127)]),
         ([4166, 4096, 130], 2, [(0, 1), (0, 65), (1, 63), (2, 2)]),
         ([8192, 8193, 130], 2, [(0, 127), (1, 128), (2, 2)]),
         ([10239, 130], 2, [(0, 1), (0, 128), (0, 129), (0, 159), (1, 2)]),
         ([10239], 6, [(0, 129), (0, 159)]),
     ],
-    ids=["short-sequences", "sequences-at-the-first-boundary", "a-sequence-at-the-limit", "one-sequence-at-the-limit"],
+    ids=[
+        "one-sequence-of-8193-tokens",
+        "a-call-of-8193-tokens",
+        "short-sequences",
+        "sequences-at-the-first-boundary",
+        "a-sequence-at-the-limit",
+        "one-sequence-at-the-limit",
+    ],
 )
 def test_gdp_train_states_in_a_call_past_the_first_boundary(backend, lengths, H, checked, monkeypatch):
     """A call of more than 8192 tokens runs the anchored plan without the buffer and the uncut plan with it, and keeps
@@ -6712,6 +6721,7 @@ def test_gdp_train_states_in_a_call_past_the_first_boundary(backend, lengths, H,
     rows = la_ops.gated_delta_product_train_state_rows(lengths)
     used = sum(len(r) for r in rows)
     assert (states[used:] == TRAIN_FILL).all(), "rows behind the last sequence's were written"
+    assert not (states[:used] == TRAIN_FILL).flatten(1).all(1).any(), "a row of the sequences was not written"
     for i, j in checked:
         carried = step_fwd(window(sequence_window(case, i, i + 1), 0, 64 * j), call_invariant=True)[1]
         assert_bitwise(f"sequence {i} row {j} vs the final state of its first {64 * j} tokens", states[rows[i][j] : rows[i][j] + 1], carried)
