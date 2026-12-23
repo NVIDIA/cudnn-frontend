@@ -113,6 +113,22 @@ def test_wide_forward_default_tile_follows_packed_rows(s_q, tile):
     assert (api.kernel_tile_m, api.kernel_tile_n, api.kernel_num_warps) == tile
 
 
+def test_wide_forward_keeps_the_narrow_tile_when_the_wide_one_costs_a_wave():
+    """96 packed rows: the 64-row tile launches 2 CTAs per unit at one CTA per SM, the 32-row tile 3 at two per SM. Within one
+    wave of both the wide tile leads; once its CTAs spill past one wave while the narrow tile's do not, the narrow tile leads."""
+    from cudnn._device import device_info
+
+    sms = device_info(torch.cuda.current_device()).sm_count
+    split = sms // 16 + 1  # units = 8 * split lands in (sms / 2, 2 * sms / 3]
+    if not (sms < 16 * split and 24 * split <= 2 * sms):
+        pytest.skip(f"no split puts the wide tile one wave behind on {sms} SMs")
+    narrow = _api("fwd", _descs(576, 512, s_q=96))
+    spilled = _api("fwd", _descs(576, 512, s_q=96), split_kv=split)
+    assert narrow.check_support() and spilled.check_support()
+    assert (narrow.kernel_tile_m, narrow.kernel_tile_n) == (64, 32)
+    assert (spilled.kernel_tile_m, spilled.kernel_tile_n) == (32, 16)
+
+
 @pytest.mark.parametrize("tile_m,tile_n", [(16, None), (128, None), (None, 64)])
 def test_wide_forward_declines_unbounded_explicit_geometry(tile_m, tile_n):
     api = _api("fwd", _descs(576, 512), tile_m=tile_m, tile_n=tile_n)

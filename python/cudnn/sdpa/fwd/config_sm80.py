@@ -49,6 +49,9 @@ MLA576_CFG = Cfg(D_QK=576, D_V=512, TILE_M=32, TILE_N=16, NUM_WARPS=4)
 # eight warps; fewer rows leave half the 64-row tile empty. Parts whose shared memory cannot hold it keep the 32 x 16 tile.
 WIDE_PACKED_TILE = (64, 32)
 WIDE_PACKED_MIN_ROWS = 64
+# A 32 x 16 wave costs this many WIDE_PACKED_TILE waves: the wide tile leads while its wave count stays within this factor of
+# the 32 x 16 tile's (it fits fewer CTAs per SM, so a row count off a multiple of 64 can cost it a wave).
+WIDE_PACKED_WAVE_RATIO = 1.36
 
 FLAVOR_CFGS = {
     "gptoss": GPTOSS_CFG,
@@ -69,15 +72,22 @@ def pick_flavor(d_qk: int, d_v: int) -> str:
     raise ValueError(f"SM80 SDPA: no flavor envelope covers (D_QK={d_qk}, D_V={d_v}).  Supported envelopes: {dims}.")
 
 
-def default_tile_m(d_qk: int, d_v: int, s_q: int, thd: bool, pack_g: int = 1) -> int:
+def default_tile_m(d_qk: int, d_v: int, s_q: int, thd: bool, pack_g: int = 1, units: int = 1, ctas_per_wave=None) -> int:
     """The query tile the adapter runs when the graph requests none; the split-KV cost model reads the same rule.
 
     Smaller CTAs expose more parallelism for short dense queries. At D192, 64 rows also shrink the Q/V shared-memory
     region. Sixteen rows per warp either way. ``pack_g`` (appended) is the PackGQA group: wide heads take
-    WIDE_PACKED_TILE from WIDE_PACKED_MIN_ROWS packed rows.
+    WIDE_PACKED_TILE from WIDE_PACKED_MIN_ROWS packed rows. Given ``ctas_per_wave(tile_m, tile_n)`` (appended) and
+    ``units`` = batch x KV heads x KV split, they keep it only while its waves stay within WIDE_PACKED_WAVE_RATIO of the
+    32 x 16 tile's.
     """
-    if not thd and (d_qk > 256 or d_v > 256) and s_q * pack_g >= WIDE_PACKED_MIN_ROWS:
-        return WIDE_PACKED_TILE[0]
+    rows = s_q * pack_g
+    if not thd and (d_qk > 256 or d_v > 256) and rows >= WIDE_PACKED_MIN_ROWS:
+        if ctas_per_wave is None:
+            return WIDE_PACKED_TILE[0]
+        waves = {m: -(-units * -(-rows // m) // max(1, ctas_per_wave(m, n))) for m, n in (WIDE_PACKED_TILE, (32, 16))}
+        if waves[WIDE_PACKED_TILE[0]] <= WIDE_PACKED_WAVE_RATIO * waves[32]:
+            return WIDE_PACKED_TILE[0]
     short_d256 = not thd and d_qk == d_v == 256 and s_q <= 128
     if short_d256 or (not thd and ((d_qk == d_v == 128 and s_q <= 128) or (d_qk == 192 and d_v == 128 and s_q <= 64))):
         return 64

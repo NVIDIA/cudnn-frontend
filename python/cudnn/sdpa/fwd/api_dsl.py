@@ -8946,8 +8946,19 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         _, num_warps_default, _ = _SM80_FLAVOR_KNOBS[self.flavor]
         # The shared rule (the split-KV model reads it too); explicit TILE_M requests stay intact.
         wide = self.flavor in ("wide512", "mla576")
-        tile_m_default = _sm80_config.default_tile_m(d_qk, d_v, s_qo, self.thd, h_qo // h_kv if self.pack_gqa else 1)
         smem_budget = smem_budget_bytes(self._device_cc)
+        per_wave = None
+        if wide:
+            from cudnn._device import device_info
+
+            sms, smem_per_sm = _device_sm_count(device), device_info(_thd_cache_key(device)).shared_memory_per_multiprocessor
+
+            def per_wave(tile_m, tile_n):
+                return sms * (smem_per_sm // _sm80_config.prefill_smem_bytes(self.flavor_d_qk, self.flavor_d_v, tile_m, tile_n))
+
+        tile_m_default = _sm80_config.default_tile_m(
+            d_qk, d_v, s_qo, self.thd, h_qo // h_kv if self.pack_gqa else 1, units=b * h_kv * self.split_kv, ctas_per_wave=per_wave
+        )
         if wide and smem_budget is not None and _sm80_config.prefill_smem_bytes(self.flavor_d_qk, self.flavor_d_v, tile_m_default, 16) > smem_budget:
             tile_m_default = _SM80_FLAVOR_KNOBS[self.flavor][0]
         self.kernel_tile_m = tile_m_default if self.tile_m is None else int(self.tile_m)
