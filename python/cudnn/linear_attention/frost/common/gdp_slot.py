@@ -168,6 +168,20 @@ def slot_operand_refusal(ports, sequences: int, heads_k: int, heads_v: int, head
     return None
 
 
+def pool_rows_nest(shape, steps, unit: int) -> bool:
+    """Whether a state pool's elements lie as rows that do not overlap: unit stride along the last axis, and each
+    outer axis stepping a multiple of ``unit`` elements that is no less than the span of the block inside it.  The
+    stride of an axis of one element addresses nothing and is not looked at."""
+    span, last = 1, len(shape) - 1
+    for axis in range(last, -1, -1):
+        extent, step = shape[axis], steps[axis]
+        if extent > 1:
+            if (step != 1) if axis == last else (step < span or step % unit):
+                return False
+            span += (extent - 1) * step
+    return True
+
+
 DTYPE_BYTES = {"uint8": 1, "int8": 1, "bool": 1, "float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "int64": 8, "float64": 8}
 SLOT_OVERRIDES = "a slot call takes each operand's extents from the buffer bound, so execute-time shape or stride overrides are not supported"
 SLOT_WRITTEN = ("open_chunk", "initial_state", "O")
@@ -222,9 +236,7 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
                     f"overlapping and less than {MAX_ROW_PITCH} bytes apart, got strides {list(steps)} at address % 16 = {address % 16}"
                 )
             if port == "initial_state" and len(steps) == 4:
-                unit = 16 // DTYPE_BYTES.get(bound, 4)
-                nested = steps[3] == 1 and steps[2] >= shape[3] and steps[1] >= shape[2] * steps[2] and steps[0] >= shape[1] * steps[1]
-                if not nested or steps[0] % unit or steps[1] % unit or steps[2] % unit:
+                if not pool_rows_nest(shape, steps, 16 // DTYPE_BYTES.get(bound, 4)):
                     return (
                         f"initial_state must be bound as {list(shape)} rows of unit stride in their last axis whose 16-byte aligned row, "
                         f"head and slot strides do not overlap, got strides {list(steps)}"

@@ -26,10 +26,10 @@ calls with each other on the device it runs on.
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| B200 (SM100, 148 SMs) | cuDNN frontend 1.36.0, Torch 2.15.0+cu134, CuTe DSL (CUDA 13.4) | `pytest -m L0 linear_attention/test_la.py -k window`; `-k "open_chunk and not window"`; `-k "call_invariant and not open_chunk"`; `-k train_states` | 41 passed; 69 passed; 21 passed; 20 passed |
-| B200 (SM100, 148 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py`; `linear_attention/frost/test_gdp_determinism.py` | 191 passed; 47 passed, 2 skipped |
-| B300 (SM103, 148 SMs) | same | the six commands above | 41, 69, 21, 20, 191 passed; 47 passed, 2 skipped |
-| R100 (SM107, 208 SMs) | same | the six commands above | 41, 69, 21, 20, 191 passed; 47 passed, 2 skipped |
+| B200 (SM100, 148 SMs) | cuDNN frontend 1.36.0, Torch 2.15.0+cu134, CuTe DSL (CUDA 13.4) | `pytest -m L0 linear_attention/test_la.py -k window`; `-k "open_chunk and not window"`; `-k "call_invariant and not open_chunk"`; `-k train_states` | 41 passed; 75 passed; 21 passed; 20 passed |
+| B200 (SM100, 148 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py`; `linear_attention/frost/test_gdp_determinism.py` | 192 passed; 47 passed, 2 skipped |
+| B300 (SM103, 148 SMs) | same | the six commands above | 41, 75, 21, 20, 192 passed; 47 passed, 2 skipped |
+| R100 (SM107, 208 SMs) | same | the six commands above | 41, 75, 21, 20, 192 passed; 47 passed, 2 skipped |
 
 `test_gdp_open_chunk_window_offsets_that_do_not_partition_the_call` (offsets on the device that fall, leave the call
 or wrap in 32 bits, int32 and int64, in a window call that steps its tokens: the sequence is refused, with guard rows
@@ -40,7 +40,12 @@ a window call, a one-token call and a prefill: refused before a kernel runs, the
 and its sequence past token 8192) cover the entries the op's own checks do not, with
 `test_gdp_open_chunk_direct_graph_refuses_a_pool_whose_rows_overlap` (a pool view whose slots or heads share bytes or
 whose slot and head axes are swapped is refused; slots spaced apart run with the dense pool's bytes; an output or a
-final state of other extents is refused).
+final state of other extents is refused),
+`test_gdp_open_chunk_pool_strides_of_an_axis_of_one_element_do_not_count` (a pool of one slot or of one head with any
+stride on that axis, through the op and as a directly executed graph) and
+`test_gdp_open_chunk_spaced_pools_return_the_dense_pools_bytes` (slots, heads and rows spaced apart inside larger
+storage under a prefill, one-token steps, window calls on both routes and a sequence across token 8192 on rows of the
+long size: the dense pool's outputs, pool rows and slot rows, nothing written in the gaps).
 
 The runs loaded this change's Python sources over the compiled 1.36.0 package built from develop `b21957d66`, which
 holds the variant pack's reading of compact storage in any axis order (#3873). Not covered: a window call on rows of

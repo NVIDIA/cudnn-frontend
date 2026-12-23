@@ -268,16 +268,10 @@ def check_binding(
                 f"{NAME}: {name} must start at a {ALIGN_BYTES}-byte aligned address, got data_ptr % {ALIGN_BYTES} = {tensors[name].data_ptr() % ALIGN_BYTES}"
             )
     if not stateless:
-        step = ALIGN_BYTES // state.element_size()
+        from .common.gdp_slot import pool_rows_nest
+
         strides = state.stride()
-        if (
-            strides[3] != 1
-            or any(s % step for s in strides[:3])
-            or strides[2] < KEY_DIM
-            or strides[1] < VALUE_DIM * strides[2]
-            or strides[0] < heads * strides[1]
-            or state.data_ptr() % ALIGN_BYTES
-        ):
+        if not pool_rows_nest(tuple(state.shape), strides, ALIGN_BYTES // state.element_size()) or state.data_ptr() % ALIGN_BYTES:
             raise ValueError(
                 f"{NAME}: state needs [{heads}, {VALUE_DIM}, {KEY_DIM}] rows with unit K stride and 16-byte aligned, non-overlapping row, head and slot strides; got {tuple(strides)}"
             )
