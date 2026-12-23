@@ -184,7 +184,7 @@ def slot_overlap_refusal(written, read):
     return None
 
 
-def slot_call_refusal(facts, bindings, device: int, size: int):
+def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
     """Why a slot call cannot run on the operands a variant pack holds, or ``None``.  ``bindings`` are the plan's
     ``(port, declared dims, declared dtype name)`` and ``facts`` each operand's ``(address, dtype name, (device type,
     device), elements the producer holds or -1, shape, strides)`` as the pack describes it for this call.  The kernels
@@ -194,9 +194,11 @@ def slot_call_refusal(facts, bindings, device: int, size: int):
     must be 16-byte aligned and lie as :func:`row_pitch_served` allows; the slot rows and the state pool must be the
     storage they declare where the producer states its size (a contiguous buffer that holds more is read as the
     declaration by the pack, at the declared row pitch: rows of the other size, or another row count, are declined
-    here; a bare address states no size); and nothing may share bytes with what the kernels write."""
+    here; a bare address states no size; ``described`` are the positions in ``facts`` of the operands the pack read as
+    their declaration whatever geometry their producers stated, so compact storage in another axis order or of another
+    shape is declined too); and nothing may share bytes with what the kernels write."""
     written, read, here, unknown = [], [], (2, device), (-1, -1)
-    for (port, dims, dtype), (address, bound, where, held, shape, steps) in zip(bindings, facts):
+    for at, ((port, dims, dtype), (address, bound, where, held, shape, steps)) in enumerate(zip(bindings, facts)):
         if where != here and where != unknown:
             return f"{port} must be CUDA storage on cuda:{device}"
         if (dims and shape != dims) or (dtype is not None and bound != dtype):
@@ -211,6 +213,8 @@ def slot_call_refusal(facts, bindings, device: int, size: int):
             return f"{port} is bound with extents {list(shape)} and strides {list(steps)} that reach {reach} elements of storage that holds {held}"
         if port in SLOT_SIZED and held > reach:  # more storage than declared would run at the declared pitch, across the caller's rows
             return f"{port} is bound to storage of {held} elements, and its declaration {list(shape)} with strides {list(steps)} reaches {reach}"
+        if port in SLOT_SIZED and held >= 0 and at in described:  # the producer's own rows are not the declaration's
+            return f"{port} is bound to storage of another geometry than its declaration {list(shape)} with strides {list(steps)}"
         if port == "open_chunk" and (steps[1] != 1 or not row_pitch_served(steps[0], size) or address % 16):
             return (
                 f"open_chunk must be bound as [N_pool, open_chunk_size] = {list(shape)} rows of unit stride, 16-byte aligned, not "

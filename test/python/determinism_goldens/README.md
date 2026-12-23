@@ -42,8 +42,7 @@ and its sequence past token 8192) cover the entries the op's own checks do not.
 The runs loaded this change's Python sources over the compiled 1.36.0 package. Not covered: a window call on rows of
 the long size or past token 8192 (declined, above); a guard around `O` of the op (the op allocates it; the block's
 `out` and a directly executed graph's `O` are guarded); a slot buffer bound as a bare address or by a producer that
-states no size, which is taken as the declaration (the test shows only that such an execute stays inside the storage);
-storage of another shape whose byte count equals the declaration's.
+states no size, which is taken as the declaration (the test shows only that such an execute stays inside the storage).
 
 ### SM100 D128 multi-Q prefill with FP8 K/V: the converter warpgroup (2026-12-22 PT)
 
