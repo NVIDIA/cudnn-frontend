@@ -9,6 +9,7 @@ neither its role defaults nor its register tuning can change this body.
 
 from dataclasses import dataclass
 from typing import Tuple
+from .contract import packs_whole_group
 
 from cudnn.frost.tile_dsl.constants import (
     DTYPE_BF16,
@@ -356,7 +357,20 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         SPLIT_KV=int(params.split_kv),
         PACK_GQA=int(params.pack_gqa),
         QH_PER_KH=int(params.qh_per_kh),
-        PACK_G=_pack_g(params, CfgD256.TILE_M, partial=True),
+        PACK_G=_pack_g(
+            params,
+            CfgD256.TILE_M,
+            partial=True,
+            # pack_g_divisor: the cc 10.7 rendering of this body keeps the divisor form.
+            requires_divisible=params.pack_g_divisor
+            or not packs_whole_group(
+                int(params.qh_per_kh),
+                thd=bool(params.thd_varlen),
+                paged=bool(params.paged_kv),
+                batch_invariant=bool(params.batch_invariant),
+                epilogue_gate=bool(params.epilogue_gate),
+            ),
+        ),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         EPILOGUE_GATE=int(params.epilogue_gate),

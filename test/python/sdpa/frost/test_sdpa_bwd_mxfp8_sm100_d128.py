@@ -24,7 +24,6 @@ import cudnn
 _ENGINE = "sdpa_bwd_sm100_d128_mxfp8"
 _D = 128
 _BLOCK = 32
-_TOL_COS = 0.9995
 
 requires_sm100_family = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
@@ -209,7 +208,8 @@ def _execute(g, t, outs, inp, b, hq, hkv, s, amax=False, extra=None):
     return (dq, dk, dv), amaxes, pack, ws
 
 
-def _reference(inp, b, hq, hkv, s):
+def _reference(inp, b, hq, hkv, s, **exact):
+    """The emulation; ``exact`` = ``quantize_ds=False, quantize_p=False`` gives ``assert_lp_grad``'s unrounded anchor."""
     from sdpa.mxfp8_ref import compute_ref_backward
 
     Q, K, V, DO = inp["Q"], inp["K"], inp["V"], inp["DO"]
@@ -217,8 +217,15 @@ def _reference(inp, b, hq, hkv, s):
         Q["row"], Q["col"], K["row"], K["col"], V["row"], inp["o"], inp["dO"], DO["row"], DO["col"], inp["scale"],
         Q["sf_row_ref"], Q["sf_col_ref"], K["sf_row_ref"], K["sf_col_ref"], V["sf_row_ref"], DO["sf_row_ref"], DO["sf_col_ref"],
         torch_otype=torch.bfloat16, stats=inp["stats"],
-        **(dict(right_bound=0, diag_align=cudnn.diagonal_alignment.TOP_LEFT) if inp.get("causal") else {}),
+        **(dict(right_bound=0, diag_align=cudnn.diagonal_alignment.TOP_LEFT) if inp.get("causal") else {}), **exact,
     )[:3]  # fmt: skip
+
+
+def _assert_matches_reference(got, inp, b, hq, hkv, s):
+    from sdpa.mxfp8 import assert_mxfp8_bwd_grads
+
+    exact = _reference(inp, b, hq, hkv, s, quantize_ds=False, quantize_p=False)
+    assert_mxfp8_bwd_grads(got, _reference(inp, b, hq, hkv, s), exact, (s, s, s))
 
 
 def _run(b=1, hq=8, hkv=2, s=256, scale=None, amax=False, seed=0, **sdpa_kwargs):
@@ -233,11 +240,7 @@ def _run(b=1, hq=8, hkv=2, s=256, scale=None, amax=False, seed=0, **sdpa_kwargs)
     g.check_support()
     g.build_plans()
     got, amaxes, pack, ws = _execute(g, t, outs, inp, b, hq, hkv, s, amax=amax)
-    ref = _reference(inp, b, hq, hkv, s)
-    for name, x, r in zip(("dQ", "dK", "dV"), got, ref):
-        assert torch.isfinite(x).all(), f"{name} has non-finite values"
-        cos = torch.nn.functional.cosine_similarity(x.float().flatten(), r.float().flatten(), dim=0).item()
-        assert cos > _TOL_COS, f"{name}: cos={cos:.6f}"
+    _assert_matches_reference(got, inp, b, hq, hkv, s)
     for name, x in zip(("dQ", "dK", "dV"), got):
         if name in amaxes:
             a, want = amaxes[name].item(), x.float().abs().max().item()  # amax is of the fp32 values before the bf16 cast
@@ -292,24 +295,19 @@ def test_attn_scale():
 @pytest.mark.L0
 @pytest.mark.parametrize("s", [256, 2048])
 def test_smallest_attn_scale(s):
-    """At the row's smallest attn_scale (2^-64) the gradients match the reference, through a constant and a runtime plan; the
-    cosine is taken after dividing by the reference maximum, since squares of values this small underflow FP32."""
+    """At the row's smallest attn_scale (2^-64) the gradients match the reference, through a constant and a runtime plan."""
     from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.geometry import MIN_SCALE
 
     b, hq, hkv = 1, 4, 2
     inp = _inputs(b, hq, hkv, s, seed=0, scale=MIN_SCALE, causal=False)
-    ref = _reference(inp, b, hq, hkv, s)
     g, t, outs = _build_graph(b, hq, hkv, s, scale=MIN_SCALE)
     constant = _execute(_built_row_plan(g), t, outs, inp, b, hq, hkv, s)[0]
     g, t, outs = _build_graph(b, hq, hkv, s, runtime_scale=True)
     bound = torch.full((1, 1, 1, 1), MIN_SCALE, dtype=torch.float32)
     runtime = _execute(_built_row_plan(g), t, outs, inp, b, hq, hkv, s, extra={t["attn_scale"]: bound})[0]
-    for name, x, y, r in zip(("dQ", "dK", "dV"), constant, runtime, ref):
+    for name, x, y in zip(("dQ", "dK", "dV"), constant, runtime):
         assert torch.equal(_bits(x), _bits(y)), f"{name}: runtime bytes differ from the constant plan's"
-        k = r.double().abs().max()
-        assert k > 0, f"{name}: reference is all zeros"
-        cos = torch.nn.functional.cosine_similarity((x.double() / k).flatten(), (r.double() / k).flatten(), dim=0).item()
-        assert cos > _TOL_COS, f"{name}: cos={cos:.6f}"
+    _assert_matches_reference(constant, inp, b, hq, hkv, s)
 
 
 def _built_row_plan(g):
@@ -652,13 +650,6 @@ def _deterministic_run(inp, b, hq, hkv, s, **sdpa_kwargs):
 # --------------------------------------------------------------------------- #
 # Rules 1 / 4 / 8: plan build and execute                                     #
 # --------------------------------------------------------------------------- #
-
-
-def _assert_matches_reference(got, inp, b, hq, hkv, s):
-    for name, x, r in zip(("dQ", "dK", "dV"), got, _reference(inp, b, hq, hkv, s)):
-        assert torch.isfinite(x).all(), f"{name} has non-finite values"
-        cos = torch.nn.functional.cosine_similarity(x.float().flatten(), r.float().flatten(), dim=0).item()
-        assert cos > _TOL_COS, f"{name}: cos={cos:.6f}"
 
 
 def _fresh_build_state(monkeypatch, tmp_path):
