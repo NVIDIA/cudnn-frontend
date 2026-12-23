@@ -610,6 +610,12 @@ at both versions (223 changed cells, worst 1.09).
 S_kv 65537-131072 (study sm100_paged_d128_prefix_kv131k_20261112, 120 train + 40 holdout cells on B200 and B300 at both
 versions): the changed cells came to 0.66-0.83 of the measured default, worst 1.03.
 A declared total-Q (2026-11-17; FlashInfer's CUDA-graph ``max_total_num_rows``, the inference harness's default) leads too.
+Token-major (NHD) pools (2026-12-23): these three cc 10.0 / 10.3 rules and the paged d128 split choice admit NHD pools as well as
+head-major ones (the full-square and GQA prefill rules need V in K's order; the prefix rule and split also take mixed pools,
+measured on cc 10.3). FlashInfer's NHD cache had fallen to engine 8 / 10 on every d128 GQA prefix. B200 1000 W, cuDNN
+9.30.0.32, FlashInfer's paged wrapper, CUDA-graph replay, 140 NHD cells over eight models (two runs per arm, ABBA across GPUs):
+48 changed cells ran 0.46 of the measured default (gm; worst 1.04, best 0.04) and 1.00 of the HND twin (worst 1.04); no
+head-major plan changed.
 Study sm100_paged_d128_prefix_declq_20261117 timed the harness's exact declaration (the sum of the chunk lengths) through its
 cuDNN legs at cuDNN 9.24.0.43, where the backend's engine 8 ran 3.6-5.1x FROST's first plan at b 4-16, S_q 64-128. A fit of
 "lead when S_q <= T" on 200 frozen B200 cells chose the whole range (121 changed cells at 0.616 of the measured default, worst
@@ -2434,8 +2440,14 @@ def _in_paged_d256_prefill_domain(facts) -> bool:
     )
 
 
+def _sm100_paged_pools_measured(facts) -> bool:
+    """Pool orders the SM100 paged lead rules were measured on: HND K, or NHD K with V in the same order."""
+    k_hnd = facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+    return k_hnd or (facts.v_t is not None and not facts.v_t.get_stride()[2] < facts.v_t.get_stride()[1])
+
+
 def _sm100_paged_full_square(facts) -> bool:
-    """cc 10.0 / 10.3 paged bf16 full prefill (Q = KV), head-major in-page K (module docstring): d128 GQA16 (b <= 4, S 1024-8192,
+    """cc 10.0 / 10.3 paged bf16 full prefill (Q = KV), HND or NHD pools (module docstring): d128 GQA16 (b <= 4, S 1024-8192,
     page 16), d128 GQA 4 / 8 and d256 MHA (``SM100_PAGED_FULL_SQUARE_*``)."""
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     if not (
@@ -2447,7 +2459,7 @@ def _sm100_paged_full_square(facts) -> bool:
         and facts.window_left is None
         and not (facts.has_sink or facts.right_band_widening)
         and facts.k_t is not None
-        and facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+        and _sm100_paged_pools_measured(facts)
     ):
         return False
     wide = SM100_PAGED_FULL_SQUARE_S[0] <= facts.s_q <= SM100_PAGED_FULL_SQUARE_S[1] and facts.page_size in SM100_PAGED_FULL_SQUARE_PAGES and facts.b >= 1
@@ -2459,7 +2471,7 @@ def _sm100_paged_full_square(facts) -> bool:
 
 
 def _sm100_paged_gqa_prefill(facts) -> bool:
-    """cc 10.0 / 10.3 paged bf16 d128 GQA prefill, page 16, head-major in-page K (module docstring): GQA16 exact or bounded;
+    """cc 10.0 / 10.3 paged bf16 d128 GQA prefill, page 16, HND or NHD pools (module docstring): GQA16 exact or bounded;
     GQA 4 / 8 when the declared total-Q capacity is loose (``shape_overrides`` or no ``max_total_seq_len_q``)."""
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     return (
@@ -2477,14 +2489,7 @@ def _sm100_paged_gqa_prefill(facts) -> bool:
         and facts.window_left is None
         and not (facts.has_sink or facts.right_band_widening)
         and facts.k_t is not None
-        and (
-            facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
-            or (
-                facts.device_cc == (10, 3)
-                and facts.v_t is not None
-                and (facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]) == (facts.v_t.get_stride()[2] < facts.v_t.get_stride()[1])
-            )
-        )
+        and _sm100_paged_pools_measured(facts)
     )
 
 
@@ -2509,7 +2514,6 @@ def _sm100_paged_d128_prefix(facts) -> bool:
         and facts.window_left is None
         and not (facts.has_sink or facts.right_band_widening)
         and facts.k_t is not None
-        and (facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1] or facts.device_cc == (10, 3))
     )
 
 
