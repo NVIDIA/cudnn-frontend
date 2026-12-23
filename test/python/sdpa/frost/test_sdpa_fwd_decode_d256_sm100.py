@@ -455,7 +455,7 @@ def test_decode_graph_serving_shape_leads_unsplit_with_the_split_as_runner_up():
     if sm == 148:
         assert (lead.knobs.split_kv, runner.knobs.split_kv) == (1, 2), (lead.knobs, runner.knobs)
     # The same shape one token wider (S_q=2 bottom-right: 32 packed rows) is
-    # the 32-column tile's, which is NOT routed: on B200 it ran 90 us unsplit
+    # the 32-column tile's, which is NOT routed for G 16 (it divides the tile): on B200 it ran 90 us unsplit
     # and 96-103 us eager / 58 us replay split 2 against the prefill tile's
     # 66 / 66 us, so the prefill tile and its own (unsplit) model serve it.
     mtp = _run_graph(B=32, H=32, KH=2, s_q=2, lens=[4096] * 32, page=16, stats=False, dtype=torch.bfloat16, causal_br=True, expect=PREFILL)

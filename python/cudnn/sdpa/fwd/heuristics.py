@@ -655,7 +655,8 @@ def decode_tile_split_candidates(*, sm_count: int, kv_tiles: int) -> List[int]:
 # same byte rate, so a slower stream also needs proportionally more CTAs to
 # reach it.  The Blackwell line routes that tile only for a launch big enough to
 # be HBM-bound (config_sm100.d256_wide_decode_launch; S_q x G in (16, 32] stays
-# on the prefill tile below it) and prices every width past 16 at this fit; the
+# on the prefill tile below it), or over a paged cache for an even group the
+# 128-row tile does not divide (config_sm100.decode_d256_q_tile), and prices every width past 16 at this fit; the
 # Rubin line routes its own widths and carries its own measured table below.
 _DECODE_TILE_WIDE_Q_TILE_COST = 1.6
 # A KV tile's cost to a lone CTA by the tile's N extent (its packed Q rows), in

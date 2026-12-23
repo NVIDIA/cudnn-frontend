@@ -1570,7 +1570,7 @@ def test_decode_tile_split_points_lead_with_the_eager_safe_choice():
     mtp16 = sets(h_q=16, s_q=2, causal=True, bottom_right=True)
     assert mtp16[0].split_kv == 1 and mtp16[0].pack_gqa is True, mtp16[0]
     assert [k.split_kv for k in mtp16 if k.split_kv > 1] == [2], mtp16
-    # The 32-row MTP step (32/2 at S_q=2) is NOT routed onto the decode tile
+    # The 32-row MTP step (32/2 at S_q=2; G 16 divides the tile) is NOT routed onto the decode tile
     # (config_sm100.D256_DECODE_ROUTED_MAX_Q_ROWS): the prefill model, unsplit.
     mtp32 = sets(s_q=2, causal=True, bottom_right=True)
     assert mtp32[0].split_kv == 1 and mtp32[0].pack_gqa is True and all(k.split_kv == 1 for k in mtp32), mtp32

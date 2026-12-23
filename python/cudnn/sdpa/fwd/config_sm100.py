@@ -1009,6 +1009,9 @@ def decode_d256_q_tile(
     per-CTA stream); past 16 rows the 32-column tile serves
     ``ceil(s_q / (32 // pack_g))`` units when that count is within the cap, the
     line routes it (or the launch qualifies) and the group fits the tile, else 0.
+    ``paged`` (appended): over a paged cache an even group the 128-row prefill tile
+    does not divide (6, 10, 12, 14) takes the 32-column tile at any launch size, in
+    up to D256_NONDIVISOR_MAX_TOKEN_UNITS units.
     With the defaults this is the SM100 rule for a launch too small for the wide
     tile (16 for S_q x G <= 16 rows, 0 above)."""
     s_q, pack_g = int(s_q), int(pack_g)

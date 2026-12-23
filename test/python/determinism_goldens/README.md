@@ -212,6 +212,21 @@ batches with empty and one-token neighbours.
 
 Not covered: goldens, SM103 runs of this suite, and the FP8 bodies (they do not take this pack).
 
+### SM100 D256 dense-Q paged MTP on a group the tile does not divide (2026-12-23 PT)
+
+`test_d256_whole_group_replay_batch` in `sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py` (L0) runs the
+standalone API on dense-Q MTP steps over a page-16 cache with one KV head and `PACK_GQA=1`: G 6 and 12 on
+`sdpa_fwd_sm100_d256_swap_ab` (the 32-column tile, one or two token units; S_q 4 / 8, split 1 / 3 / 4) and G 3, 6, 7 on
+`sdpa_fwd_sm100_d256_lookahead` packing the whole group (S_q 16 / 8 / 4, split 1 / 3). It asserts the compiled body,
+`HEADS_PER_TILE == G` and, on swap-AB, `N_Q` and `Q_BOX_TOKENS`. Each cell takes four replays, then compares the raw
+bytes of the target sequence across reordered, duplicated and 513-sequence batches, and replays a captured CUDA graph.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0.32, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" -n 6 sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py sdpa/frost/test_sdpa_fwd_paged_thd_origins.py sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_thd_work_lookup.py` | 820 passed, 53 skipped (SM107 / Rubin-only cases; golden step); the six D256 cells pass |
+
+Not covered: goldens, SM103 runs, and B200 runs of this suite.
+
 ### Fused GDP block (2026-12-14)
 
 `linear_attention/frost/test_gdp_block_fused.py` has 81 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters
