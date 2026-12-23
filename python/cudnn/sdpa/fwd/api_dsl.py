@@ -921,11 +921,9 @@ def _sm100_kernel_choice(flavor: tuple[int, int], params: Sm100TemplateParams, f
     tag = _flavor_tag(flavor)
     if rubin and not fp8 and flavor == (128, 128) and params.softmax_wgs == 1:
         return "sm107/d256_f16_lookahead/kernel.py", params, "sdpa_fwd_sm107_d128_single_q"
-    mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512)) if rubin else ((128, 128), (256, 256)) if params.batch_invariant else ((128, 128),)
+    mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512)) if rubin else ((64, 64), (128, 128), (256, 256))
     if params.dtype_kv != -1 and (fp8 or flavor not in mixed_kv_flavors):
-        raise ValueError(
-            "independent FP8 KV storage requires SM100 D128 (D256 too in the batch-invariant class) or native SM107 D64/D128/D256/D512 half prefill"
-        )
+        raise ValueError("independent FP8 KV storage requires SM100 D64/D128/D256 or native SM107 D64/D128/D256/D512 half prefill")
     if rubin and not fp8 and flavor == (192, 128) and (params.paged_kv or params.cta_mma == 2):
         params = replace(params, d_flavor=192)
         return "sm107/d192_f16_multi_q/kernel.py", params, f"sdpa_fwd_sm107_{tag}_multi_q"
@@ -2973,8 +2971,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             bi_swap_decode = self.batch_invariant and getattr(getattr(self, "_selected_kernel", None), "decode_q_tile", 0) > 0
             self._not_implemented_error_if(
                 (int(d_qk), int(d_v)) == (256, 256)
-                and ((self.cga != 2 and not bi_swap_decode) or self.gate_desc is not None or (not self.batch_invariant and (self.thd or self.pack_gqa))),
-                "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing",
+                and (
+                    (self.cga != 2 and not bi_swap_decode)
+                    or self.gate_desc is not None
+                    or (not self.batch_invariant and (self.thd or self.pack_gqa or ((major, minor) != (10, 7) and self.split_kv > 1)))
+                ),
+                "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing (unsplit on SM100)",
             )
             self._not_implemented_error_if(
                 (int(d_qk), int(d_v)) == (512, 512) and (self.cga != 2 or self.thd or self.gate_desc is not None),
@@ -2983,10 +2985,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             if self._device_cc == (10, 7):
                 mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512))
             else:
-                mixed_kv_flavors = ((64, 64), (128, 128), (256, 256)) if self.batch_invariant else ((128, 128),)
+                mixed_kv_flavors = ((64, 64), (128, 128), (256, 256))
             self._not_implemented_error_if(
                 major != 10 or (int(d_qk), int(d_v)) not in mixed_kv_flavors,
-                "mixed half-Q/FP8-KV requires SM100/SM103 D128 (D64 and D256 too in the batch-invariant class) or native SM107 D64/D128/D256/D512 prefill",
+                "mixed half-Q/FP8-KV requires SM100/SM103 D64/D128/D256 or native SM107 D64/D128/D256/D512 prefill",
             )
             self._not_implemented_error_if(
                 self._device_cc == (10, 7) and (int(d_qk), int(d_v)) == (64, 64) and self.thd and self.split_kv > 1,
@@ -6884,7 +6886,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # The declared bound, as the planner's right_band_widening fact reads it; the canonical band drops one past Q + KV.
         right_widened = bool(self.window_right)
         pack_whole = (
-            self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened)
+            self.pack_gqa
+            and tile_m == _SM90_TILE_M
+            and h_kv > 0
+            and h_q % h_kv == 0
+            and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened, paged_thd=bool(self.thd and self.paged))
         )
         self._not_implemented_error_if(
             self.pack_gqa and not decode_fp8 and not (pack_whole or pack_gqa_supported(h_q, h_kv, tile_m, partial=True)),

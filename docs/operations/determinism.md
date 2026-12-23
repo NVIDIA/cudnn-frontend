@@ -242,8 +242,8 @@ arbitrary user callbacks.
 | FROST native D512 dense-Q paged forward (standalone qualification) | fprop | matching FP16/BF16 Q/K/V/O | Unsupported | Unverified | Supported (tested configurations) |
 | FROST SM107 THD-Q paged forward: D512 2x2 and the shared lookahead at D256 envelopes (unsplit, unpacked) | fprop | matching FP16/BF16 Q/K/V/O | Unsupported | Unsupported for these owners | Supported (tested configurations) |
 | FROST native D512 dense-Q mixed-KV forward (CGA2, dense/paged KV) | fprop | FP16/BF16 Q/O, E4M3/E5M2 KV | Unsupported | Unsupported | Supported (tested configurations) |
-| FROST native D256 dense-Q mixed-KV forward (CGA2, unpacked, dense/paged KV) | fprop | FP16/BF16 Q/O, E4M3/E5M2 KV | Unsupported | Unsupported | Supported (tested configurations) |
-| FROST native D64 dense/THD paged forward (standalone qualification; fixed split count and packing) | fprop | FP16/BF16 Q/O; matching half or E4M3/E5M2 KV | Unsupported | Unverified | Supported (tested configurations, including matching-half THD splits) |
+| FROST native D256 dense-Q mixed-KV forward (CGA2, unpacked, dense/paged KV) | fprop | FP16/BF16 Q/O, E4M3/E5M2 KV | Unsupported | SM100: Supported for the tested lookahead-pair configuration (BF16 over E4M3, split 1); SM103 unverified | Supported (tested configurations) |
+| FROST native D64 dense/THD paged forward (standalone qualification; fixed split count and packing) | fprop | FP16/BF16 Q/O; matching half or E4M3/E5M2 KV | Unsupported | SM100: Supported for the tested multi-Q FP8 K/V configurations (BF16 over E4M3 at CGA1, FP16 over E5M2 at CGA2; split 1); matching half and SM103 unverified | Supported (tested configurations, including matching-half THD splits) |
 | FROST native D128 dense-Q paged forward (standalone qualification, including PackGQA groups that do not divide the 128-row tile) | fprop | FP16/BF16 Q/O; matching half or E4M3/E5M2 KV | Unsupported | SM100: Supported for the tested multi-Q CGA2 configurations (BF16, E4M3 and E5M2 K/V; split 1 and 3); SM103 unverified | Supported (tested configurations) |
 | FROST shared single-Q dense-Q paged forward on SM107 (D64/D128, CGA1, N128; fixed packing and split count) | fprop | FP16/BF16 Q/O; matching half KV, or E4M3 KV at D128 | Unverified by this suite | Unverified by this suite | Supported (tested configurations) |
 | FROST D128 paged forward with at most eight live query rows per packed unit (fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O | Unsupported for this lowering | Supported (tested configurations) | Unsupported for this lowering |
@@ -1319,7 +1319,9 @@ payloads, scalar scales, O, Stats and upstream gradients across batch changes;
 it compares dQ/dK/dV bytes and whole-batch Amax reductions. Cases include
 left windows, repeated/reordered/duplicated batches through 129 requests and
 changed-input CUDA Graph replay. The deterministic flag selects the same
-arithmetic. This qualification does not add MXFP8 or packed backward support.
+arithmetic. For non-reciprocal S scales, dS uses unscaled probabilities;
+the S scale pair applies to the dV path. This qualification does not add
+MXFP8 or packed backward support.
 
 The D512 MXFP8 backward pair uses the same fixed owner order, consuming
 canonical E8M0 scale bytes and independently quantized columnwise payloads.
@@ -1579,7 +1581,7 @@ warpgroup's bias slot passes sustained warm stress.
 
 This covers dense, unpaged, unsplit, unpacked forward. An FP32 bias is served
 by the D512 body, not this owner. Other runtimes and cross-GPU byte identity
-are unverified; bias backward is unsupported. The bias-free specializations of
+are unverified; the forward checks do not cover backward. The bias-free specializations of
 this template compile to identical PTX, so their earlier results are unchanged.
 
 ## SM100 additive-bias and KV-mask forward
@@ -1610,9 +1612,18 @@ replay on SM120 (cc 12.0). The M128 path also passes sustained K/V stage-refill
 stress with its result-dependent stores before stage reuse.
 
 This covers unpaged, unpacked, unsplit forward with no physical origins;
-bias backward is unsupported. SM121 execution and cross-GPU, cross-plan or
+the forward checks do not cover backward. SM121 execution and cross-GPU, cross-plan or
 cross-runtime bitwise identity remain unverified. The coverage report records
 both tested DSL compiler flavors and the original stress failure.
+
+## SM120 per-batch bias backward
+
+With `use_deterministic_algorithm=True`, `sdpa_bwd_sm120_f16_fused`
+reproduces dQ, dK, dV and per-batch dBias bytes for dense FP16 D64,
+dense FP16/BF16 D128, causal BF16 D128, and dense BF16 D128 with FP32
+dBias on SM120. A shared bias with multiple batches requires a reduction
+and is rejected in deterministic mode when dBias is requested. Batch
+invariance and SM121 execution are unverified by these replay tests.
 
 ## SM120 paged SDPA
 
@@ -1651,14 +1662,19 @@ checks the values independently. Split THD-paged plans on the general tile
 (FP16 D128 unpacked at split 3, BF16 D64 packed at split 2, sinks folded by
 the combine) keep the same properties with the split count held fixed; this
 does not claim equality across split counts, which the default plan picks by
-launch size. SM121 and cross-runtime identity remain unverified.
+launch size. Packed THD plans that hold a GQA group the 128-row tile does not
+divide (dead tail rows: BF16 D128 and D256 at group 5, FP16 D256 at group 6,
+the D256 tile included) keep the same properties. SM121 and cross-runtime
+identity remain unverified.
 
 Dense-query paged plans on the general tile also split the KV walk (FP16/BF16
-D64 unpacked M64 and D120/V88 packed M128 at split 3, sinks folded once by the
-combine). With the split count held fixed they keep O and Stats bytes across
-replay, reordered/duplicated/changed-neighbor batches and captured replay on
-RTX PRO 6000. This does not claim equality across split counts or with the
-unsplit plan. SM121 remains unverified.
+D64 unpacked M64, D120/V88 packed M128 and D128 packed M64 at group 5, all at
+split 3, sinks folded once by the combine). With the split count held fixed
+they keep O and Stats bytes across replay, reordered/duplicated/changed-neighbor
+batches and captured replay on RTX PRO 6000. The default plan leads with such a
+split for small paged D128 MTP launches and picks its count by launch size, so
+a batch change can change the reduction order. This does not claim equality
+across split counts or with the unsplit plan. SM121 remains unverified.
 
 The SM120 paged16/32-row decode tiles additionally have eight fixed-runtime
 replay/batch goldens for FP16/BF16 D64/V64 and D120/V88 with split1/3.
@@ -1850,6 +1866,16 @@ A pass-by-value `attn_scale` is a launch argument of all three kernels. One plan
 serves every scale in [2^-64, 2^12], and for each value it writes the bytes the plan
 built with that constant writes, amax included
 ([record](../../test/python/determinism_goldens/README.md#sm100sm103-d128-mxfp8-backward-runtime-attn_scale-2026-12-15-pt)).
+
+## SM120 causal two-kernel backward
+
+With `use_deterministic_algorithm=True`, the dense FP16 D128 split on
+`sdpa_bwd_sm120_f16_fused` preserves dQ, dK and dV bytes across replays
+and changes to another batch member's dO, including partial causal tiles
+on SM120. Causal dQ launches `(H_q, B, num_q_tiles)` with reversed
+`q_block` (when `num_q_tiles <= 65535`); each dQ tile still accumulates
+keys in ascending order. This does not establish invariance across plans
+or SM121 hardware.
 
 ## SM120 packed backward
 

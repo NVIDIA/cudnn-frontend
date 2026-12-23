@@ -795,6 +795,43 @@ def test_sm120_thd_packs_short_plain_gqa_first():
 
 @requires_dsl
 @pytest.mark.L0
+def test_sm120_paged_mtp_body_small_launch_leads_on_the_packed_split():
+    """SM120 paged D128 MTP whose packed rows pass the decode tile: a small plain launch leads with a packed KV split on the smallest
+    packed tile holding the rows (the 128-row tile past it) and its narrowest KV tile, and placement leads that plan; a filled launch, a window or a sink
+    keeps the unsplit first plan."""
+    from cudnn.sdpa.fwd import placement
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    general = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm120_f16_general")
+    base = dict(has_paged_kv=True, page_size=16, padded=True, causal=True, bottom_right=True, device_cc=(12, 0), device_sm_count=188)
+    base.update(s_kv=131072, b=1, d_qk=128, d_v=128)
+    max_units = heur._SM120_PAGED_BODY_SPLIT_MAX_UNITS
+
+    def first(**over):
+        facts = _facts(**{**base, **over})
+        sets = heur._knob_sets(spec, facts)
+        with heur.holding_plan(facts, general, sets[0]):
+            return sets[0], placement.place(spec, facts) == placement.LEAD, sets
+
+    for h_q, h_kv, s_q in ((10, 1, 4), (6, 1, 8), (40, 8, 8), (80, 8, 8), (80, 8, 16)):
+        rows = s_q * (h_q // h_kv)
+        assert rows > 32
+        for b in (1, 8, 64):
+            knobs, lead, sets = first(h_q=h_q, h_kv=h_kv, s_q=s_q, b=b)
+            small = b * h_kv * -(-rows // 128) <= max_units
+            assert (knobs.split_kv > 1) == small, (h_q, h_kv, s_q, b)
+            if small:
+                assert knobs.pack_gqa and lead, (h_q, h_kv, s_q, b)
+                assert knobs.tile_m >= min(rows, 128) and (knobs.tile_m == 64 or rows > 64), (h_q, h_kv, s_q, b)
+                same_tile = [k.tile_n for k in sets if k.pack_gqa and k.split_kv > 1 and k.tile_m == knobs.tile_m]
+                assert knobs.tile_n == min(same_tile), (h_q, h_kv, s_q, b)
+        for over in (dict(window_left=1023), dict(has_sink=True)):
+            facts = _facts(**{**base, "h_q": h_q, "h_kv": h_kv, "s_q": s_q, **over})
+            assert heur._sm120_paged_body_split(facts, heur._knob_sets(spec, facts)) is None, (h_q, h_kv, s_q, over)
+
+
+@requires_dsl
+@pytest.mark.L0
 def test_sm120_thd_wide_short_query_takes_the_64_row_tile():
     """SM120 THD queries over paged K/V with a wide D_v < D_qk head take the 64-row query tile while one such tile holds every
     query, at any launch size or mask; a longer query, equal widths and an unmeasured padded width (D256/V248) keep the 128-row tile."""
