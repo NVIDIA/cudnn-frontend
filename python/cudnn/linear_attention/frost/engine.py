@@ -305,7 +305,9 @@ class FrostLaPlan(CompiledPlan):
             if variant_pack.overridden:
                 raise ValueError(f"{self.compiled.plan_name}: {SLOT_OVERRIDES}")
             facts = variant_pack.native._facts_as(self.indices, operand_facts, DTYPE_NAMES)  # read every call, nothing kept
-            described = [at for at, slot in enumerate(self.indices) if slot in variant_pack.graph_described]
+            described = variant_pack.graph_described  # empty unless the pack read an operand as its declaration
+            if described:
+                described = [at for at, slot in enumerate(self.indices) if slot in described]
             refusal = slot_call_refusal(facts, self.slot_bindings, self.compiled.device, self.compiled.slot_bytes, described)
             if refusal:
                 raise ValueError(f"{self.compiled.plan_name}: {refusal}")

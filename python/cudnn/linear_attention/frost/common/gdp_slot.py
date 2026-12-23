@@ -195,8 +195,8 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
     storage they declare where the producer states its size (a contiguous buffer that holds more is read as the
     declaration by the pack, at the declared row pitch: rows of the other size, or another row count, are declined
     here; a bare address states no size; ``described`` are the positions in ``facts`` of the operands the pack read as
-    their declaration whatever geometry their producers stated, so compact storage in another axis order or of another
-    shape is declined too); and nothing may share bytes with what the kernels write."""
+    their declaration from a view of another shape or axis order, which is declined too, also where the view's bytes
+    lie as the declaration's do); and nothing may share bytes with what the kernels write."""
     written, read, here, unknown = [], [], (2, device), (-1, -1)
     for at, ((port, dims, dtype), (address, bound, where, held, shape, steps)) in enumerate(zip(bindings, facts)):
         if where != here and where != unknown:
@@ -213,8 +213,8 @@ def slot_call_refusal(facts, bindings, device: int, size: int, described=()):
             return f"{port} is bound with extents {list(shape)} and strides {list(steps)} that reach {reach} elements of storage that holds {held}"
         if port in SLOT_SIZED and held > reach:  # more storage than declared would run at the declared pitch, across the caller's rows
             return f"{port} is bound to storage of {held} elements, and its declaration {list(shape)} with strides {list(steps)} reaches {reach}"
-        if port in SLOT_SIZED and held >= 0 and at in described:  # the producer's own rows are not the declaration's
-            return f"{port} is bound to storage of another geometry than its declaration {list(shape)} with strides {list(steps)}"
+        if port in SLOT_SIZED and held >= 0 and at in described:  # a directly executed graph takes the declared view only
+            return f"{port} is bound through a view of another shape or axis order than its declaration {list(shape)} with strides {list(steps)}"
         if port == "open_chunk" and (steps[1] != 1 or not row_pitch_served(steps[0], size) or address % 16):
             return (
                 f"open_chunk must be bound as [N_pool, open_chunk_size] = {list(shape)} rows of unit stride, 16-byte aligned, not "

@@ -6513,8 +6513,8 @@ def test_gdp_slot_call_holds_the_slot_buffers_to_their_declaration():
     for held in (3 * size + 1, 3 * long, 7 * size):
         assert f"open_chunk is bound to storage of {held} elements" in slot_call_refusal(rows(held), bindings, 0, size)
     assert "storage that holds" in slot_call_refusal(rows(3 * size - 1), bindings, 0, size)
-    # storage the pack read as the declaration from another geometry (as many bytes): declined where the producer stated one
-    assert "open_chunk is bound to storage of another geometry" in slot_call_refusal(rows(3 * size), bindings, 0, size, described=[0])
+    # the declared bytes through a view of another shape or axis order: declined where the producer stated its extents
+    assert "open_chunk is bound through a view of another shape or axis order" in slot_call_refusal(rows(3 * size), bindings, 0, size, described=[0])
     assert slot_call_refusal(rows(-1), bindings, 0, size, described=[0]) is None
     many = -(-3 * long // size) * size  # rows of the default size that hold a declaration of rows of the long size
     assert "open_chunk is bound to storage" in slot_call_refusal(rows(many, long, (3, long)), [("open_chunk", (3, long), "uint8")], 0, long)
@@ -6522,7 +6522,7 @@ def test_gdp_slot_call_holds_the_slot_buffers_to_their_declaration():
     bindings = [("initial_state", (3, 2, 64, 128), "float32")]
     assert slot_call_refusal(pool(3 * 16384), bindings, 0, size) is None and slot_call_refusal(pool(-1), bindings, 0, size) is None
     assert "initial_state is bound to storage of 81920 elements" in slot_call_refusal(pool(5 * 16384), bindings, 0, size)
-    assert "initial_state is bound to storage of another geometry" in slot_call_refusal(pool(3 * 16384), bindings, 0, size, described=[0])
+    assert "initial_state is bound through a view of another shape or axis order" in slot_call_refusal(pool(3 * 16384), bindings, 0, size, described=[0])
     q = [(4096, "bfloat16", here, 4096, (4, 2, 128), (256, 128, 1))]
     assert slot_call_refusal(q, [("q", (4, 2, 128), "bfloat16")], 0, size, described=[0]) is None
 
@@ -6729,9 +6729,10 @@ def test_gdp_open_chunk_direct_graph_refuses_slot_buffers_of_another_size(backen
     more than the declaration (rows of the long size under a plan for rows of the default size, more rows of the
     default size under a plan for rows of the long size, a pool of more rows) would run at the declared row pitch,
     across the caller's rows: it is refused before a kernel runs, as a torch tensor, a DLPack object and an array
-    interface object, and the slot beside the call's keeps its bytes and its sequence.  So is storage of another
-    geometry that the pack reads by its capacity (compact rows in another axis order, as many bytes under another
-    shape).  A bare address states no size and is taken as given (it stays inside the storage)."""
+    interface object, and the slot beside the call's keeps its bytes and its sequence.  So are ``open_chunk`` and the
+    pool bound through a view of another shape or axis order (other extents with as many bytes, one row of elements,
+    an axis more), also where the bytes lie as the declaration's do: such a graph takes the declared view only.  A
+    bare address states no size and is taken as given (it stays inside the storage)."""
     recorded = recorded_graph(monkeypatch)
     case = step_case(seq_lens=[8320, 12], H=2)
     state = random_state(case)
@@ -6772,22 +6773,37 @@ def test_gdp_open_chunk_direct_graph_refuses_slot_buffers_of_another_size(backen
         said = refusal([(own_pool, producer(more))])
         assert bool((more == 0.25).all()), f"a pool of more rows as {name}"
         assert "initial_state is bound to storage" in said, f"a pool of more rows as {name}: {said}"
-    # storage of another geometry: the pack reads compact storage of other extents by its capacity, in any axis order
-    # (more bytes, or as many); rows of the declared extents in another axis order keep their strides
-    fill = lambda *shape: torch.full(shape, SLOT_FILL, dtype=torch.uint8, device="cuda")  # noqa: E731
-    for name, rows, message in (
-        ("rows of the long size, turned", fill(long, 3).t(), "open_chunk is bound to storage"),
-        ("as many bytes under another shape, turned", fill(3, short).t(), "open_chunk is bound to storage of another geometry"),
-        ("as many bytes under another shape", fill(short, 3), "open_chunk is bound to storage of another geometry"),
-        ("rows of the default size, turned", fill(short, 3).t(), "open_chunk must be bound as .* rows of unit stride"),
-    ):
-        said = refusal([(own, rows)])
-        assert bool((rows == SLOT_FILL).all()), f"{name}: the storage"
-        assert re.search(message, said), f"{name}: {said}"
-    other = torch.full((3, case.HO, case.K, case.V), 0.25, device="cuda")
-    said = refusal([(own_pool, other)])
-    assert bool((other == 0.25).all()), "a pool of another shape"
-    assert "initial_state is bound to storage of another geometry" in said, f"a pool of another shape: {said}"
+    # the plan's buffers through views of another shape or axis order, between guard bytes; the declared rows in another
+    # axis order keep their strides and fall to the row rule
+    own_kept = own_pool.clone(), own.clone()
+    view = "open_chunk is bound through a view of another shape or axis order"
+    rows_views = (
+        ("rows of the long size in another axis order", 3 * long, lambda t: t.view(long, 3).t(), "open_chunk is bound to storage of"),
+        ("other extents with as many bytes, in another axis order", 3 * short, lambda t: t.view(3, short).t(), view),
+        ("other extents with as many bytes", 3 * short, lambda t: t.view(short, 3), view),
+        ("the declared bytes as one row of elements", 3 * short, lambda t: t, view),
+        ("the declared rows with an axis more", 3 * short, lambda t: t.view(1, 3, short), view),
+        ("the declared rows in another axis order", 3 * short, lambda t: t.view(short, 3).t(), "open_chunk must be bound as .* rows of unit stride"),
+    )
+    pool_shape = tuple(pool.shape)
+    pool_views = (
+        ("the pool with an axis more", lambda t: t.view(1, *pool_shape)),
+        ("the pool as one row of elements", lambda t: t),
+        ("the pool under another shape", lambda t: t.view(3, case.HO, case.K, case.V)),
+    )
+    for kind, producer in slot_producers().items():
+        for name, nbytes, shaped, message in rows_views:
+            base = torch.full((nbytes + 2 * short,), SLOT_FILL, dtype=torch.uint8, device="cuda")
+            said = refusal([(own, producer(shaped(base[short:-short])))])
+            assert bool((base == SLOT_FILL).all()), f"{name} as {kind}: the storage and the bytes around it"
+            assert re.search(message, said), f"{name} as {kind}: {said}"
+        for name, shaped in pool_views:
+            base = torch.full((pool.numel() + 2 * 4096,), 0.25, device="cuda")
+            said = refusal([(own_pool, producer(shaped(base[4096:-4096])))])
+            assert bool((base == 0.25).all()), f"{name} as {kind}: the storage and the elements around it"
+            assert "initial_state is bound through a view of another shape or axis order" in said, f"{name} as {kind}: {said}"
+        unchanged(f"views of another shape or axis order as {kind}")
+        assert torch.equal(own_pool, own_kept[0]) and torch.equal(own, own_kept[1]), f"views as {kind}: the plan's own pool and rows"
     execute_recorded(recorded, [(own_pool, pool), (own, wide.data_ptr())])  # a bare address: no size to hold it to
     assert torch.equal(store[:long], kept[1][:long]) and torch.equal(store[4 * long :], kept[1][4 * long :]), "a bare address: the bytes around the storage"
     store.copy_(kept[1])

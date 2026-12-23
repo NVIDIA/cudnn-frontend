@@ -39,7 +39,8 @@ or pool storage that holds more than it declares, as a torch tensor, a DLPack ob
 a window call, a one-token call and a prefill: refused before a kernel runs, the slot beside the call's keeps its bytes
 and its sequence past token 8192) cover the entries the op's own checks do not.
 
-The runs loaded this change's Python sources over the compiled 1.36.0 package. Not covered: a window call on rows of
+The runs loaded this change's Python sources over the compiled 1.36.0 package built from develop `b21957d66`, which
+holds the variant pack's reading of compact storage in any axis order (#3873). Not covered: a window call on rows of
 the long size or past token 8192 (declined, above); a guard around `O` of the op (the op allocates it; the block's
 `out` and a directly executed graph's `O` are guarded); a slot buffer bound as a bare address or by a producer that
 states no size, which is taken as the declaration (the test shows only that such an execute stays inside the storage).
