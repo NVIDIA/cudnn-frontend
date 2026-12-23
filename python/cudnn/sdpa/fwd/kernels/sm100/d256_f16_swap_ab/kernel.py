@@ -3733,9 +3733,7 @@ def cluster_combine_supported(d_qk: int, d_v: int) -> bool:
     return bool(
         2 <= SPLIT_KV <= _FOLD_MAX_SPLITS
         and N_Q == 16
-        and COLS == 16
-        and CFG.TILE_K == 256
-        and CFG.TILE_O == 256
+        and ((COLS == 16 and CFG.TILE_K == 256 and CFG.TILE_O == 256) or (COLS in (8, 16) and CFG.TILE_K == 128 and CFG.TILE_O == 128))
         and 0 < d_v <= CFG.TILE_O
         and d_v % 32 == 0
         and CFG.DTYPE_O == CFG.DTYPE_QKV

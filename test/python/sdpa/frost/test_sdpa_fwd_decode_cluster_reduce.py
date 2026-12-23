@@ -123,7 +123,7 @@ def test_only_the_split_decode_rows_carry_the_form():
     [
         ({}, dict(split_kv=1), "needs 2 to 8 KV chunks"),
         ({}, dict(split_kv=16), "needs 2 to 8 KV chunks"),
-        ({}, dict(split_kv=2, tile_m=32), "16-column D256 swap-AB rendering"),
+        ({}, dict(split_kv=2, tile_m=32), "16-column D256 and the paged D128"),
         (dict(cc=(10, 3)), dict(split_kv=8), "verified on compute capability 10.0 only"),
         (dict(has_stats_log2=True), dict(split_kv=4), "does not carry a sink, base-2 Stats"),
     ],
@@ -146,7 +146,8 @@ def test_row_declines_a_request_outside_the_form(overrides, knobs, reason):
         (dict(gated=True), "does not carry"),
         (dict(o_matches_qkv=False), "does not carry"),
         (dict(use_pdl=True), "programmatic-dependent-launch"),
-        (dict(d_shape=(128, 128)), "16-column D256"),
+        (dict(d_shape=(192, 192)), "16-column D256"),
+        (dict(d_shape=(128, 128), tile=32), "16-column D256"),
         (dict(split_kv=9), "2 to 8"),
         (dict(q_rows=17), "one token unit per head group"),
         (dict(d_v=200), "multiples of 32"),
@@ -156,6 +157,7 @@ def test_row_declines_a_request_outside_the_form(overrides, knobs, reason):
 def test_contract_predicate_rows(kwargs, reason):
     base = dict(device_cc=(10, 0), d_shape=(256, 256), tile=16, split_kv=8)
     assert swap_ab.cluster_reduce_decline(**base) is None
+    assert swap_ab.cluster_reduce_decline(**{**base, "d_shape": (128, 128), "d_v": 128}) is None
     assert all(swap_ab.cluster_reduce_decline(**{**base, "split_kv": s}) is None for s in range(2, 9))
     assert swap_ab.cluster_reduce_decline(**{**base, "q_rows": 16}) is None
     assert all(swap_ab.cluster_reduce_decline(**{**base, "d_v": d}) is None for d in (160, 192, 224, 256))
@@ -813,6 +815,62 @@ def test_d128_rule_follows_the_recorded_rows(monkeypatch):
     monkeypatch.setattr(heur, "FUSED_SINGLE_Q_UNIT_BOUND", {})
     for cell in D128_GRID[:200]:
         assert all(not k.cluster_reduce for name, k in _plans(d128_facts(*cell[:4], heads=cell[4])) if name == single_q.NAME), cell
+
+
+# --- the half D128 swap-AB tile (paged, eight or sixteen live columns) -------------------------------------------------
+
+
+def d128_swap_facts(b=1, s_kv=4096, sm=148, cc=(10, 0), heads=(16, 2), **overrides):
+    """A paged D128 bf16 decode graph that lowers onto the swap-AB tile (S_q x G <= 16)."""
+    base = dict(
+        b=b,
+        h_q=heads[0],
+        h_kv=heads[1],
+        s_q=1,
+        s_kv=s_kv,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.BFLOAT16,
+        device_cc=cc,
+        device_sm_count=sm,
+        padded=True,
+        has_paged_kv=True,
+        page_size=16,
+    )
+    return SdpaGraphFacts(**dict(base, **overrides))
+
+
+@pytest.mark.parametrize("heads", [(16, 2), (32, 8), (16, 1)], ids=["g8", "g4", "g16-live16"])
+def test_d128_swap_ab_rule_follows_the_recorded_rows(monkeypatch, heads):
+    """A packed D128 swap-AB set at a row's unit count (batch x KV head) is marked, one unit more is not; the part's other
+    compute capability and a removed row keep the two launches."""
+    knobs = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True)
+    for (sm, split), units in heur.FUSED_D128_SWAP_AB_UNIT_BOUND.items():
+        k = dataclasses.replace(knobs, split_kv=split)
+        per_batch = heads[1]
+        sel = [heur.fused_selected(d128_swap_facts(b, sm=sm, heads=heads), k) for b in (1, units // per_batch, units // per_batch + 1)]
+        assert sel == [True, True, False], (sm, split, sel)
+        assert not heur.fused_selected(d128_swap_facts(1, sm=sm, heads=heads, cc=(10, 3)), k)
+        assert not heur.fused_selected(d128_swap_facts(1, sm=sm, heads=heads), dataclasses.replace(k, pack_gqa=False))
+    monkeypatch.setattr(heur, "FUSED_D128_SWAP_AB_UNIT_BOUND", {})
+    assert not heur.fused_selected(d128_swap_facts(1, heads=heads), dataclasses.replace(knobs, split_kv=4))
+
+
+def test_d128_swap_ab_default_plan_marks_inside_the_rows_only():
+    """The ranked list marks a D128 swap-AB set only at a split and unit count of a recorded row, and the marked set is one
+    the row admits."""
+    caps = SPECS[SWAP_AB].capabilities
+    marked = 0
+    for heads in ((16, 2), (32, 8), (16, 1)):
+        for b in (1, 2, 4, 8, 16, 32, 64, 128):
+            for s_kv in (1024, 2048, 8192, 32768):
+                f = d128_swap_facts(b, s_kv=s_kv, heads=heads)
+                for name, k in _plans(f):
+                    if name == SWAP_AB and k.cluster_reduce:
+                        assert engines.mismatch(caps, f, k) is None, (heads, b, s_kv, k)
+                        assert f.b * f.h_kv <= heur.FUSED_D128_SWAP_AB_UNIT_BOUND[(148, k.split_kv)], (heads, b, s_kv, k)
+                        marked += 1
+    assert marked
 
 
 # --- the D128 FP8 swap-AB tile ----------------------------------------------------------------------------------------

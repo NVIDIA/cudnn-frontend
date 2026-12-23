@@ -462,6 +462,29 @@ that the heuristics set the knob only on sets the row admits, within the recorde
 | NVIDIA DRIVE P2021 (SM100, 68 SMs) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 4 "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduce" "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduceSweep" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py` | 12 device cells and 166 CPU cells passed |
 | B200 (SM100, 148 SMs, 1000 W) | same | graph-replay benchmark, 8/1 heads, 1 query token, page 16, 512 to 4,096 keys, batches 1, 8 and 32, splits 2, 4 and 8 | raw O bytes of the two forms equal in all 18 cells (not a pytest run) |
 
+### SM100 D128 half swap-AB in-launch reduction (2026-12-23 PT)
+
+`sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through
+`test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce`) covers the paged D128 rendering of the SM100 half swap-AB
+decode tile (`sdpa_fwd_sm100_d256_swap_ab` at a 128-wide envelope, eight or sixteen live columns) with
+`CLUSTER_K_REDUCE=1`. Forward only, through the graph API with a pinned engine and knob record. Each cell runs the
+two-launch and the in-launch form of one split count on the same inputs, checks each against the float64 reference,
+then compares O and FP32 Stats byte for byte.
+
+| Group | Cells | What varies |
+| --- | --- | --- |
+| Numerics and two-form bytes | 6 | splits 2, 3, 4 and 8; head ratios 16/2, 32/8, 16/1 (sixteen live columns) and 8/2 with 2 query tokens, causal; pages 16 and 32; a 1,536-key declaration; BF16 and FP16; live lengths 0, 1, 127, 128, 129, 513, 700, 777, 1,000 and 2,048 |
+| Element budget | 1 | 128 users x 16/2 heads, full 2,048-key caches, at 2, 4 and 8 chunks (786,432 BF16 O elements) |
+| Batch invariance and replay | 2 | at 2 and 8 chunks, one sequence alone, among 8, among 64, reversed and duplicated keeps its bytes; eight fresh-workspace launches of one batch store the same bytes |
+
+The CPU cells in `test_sdpa_fwd_decode_cluster_reduce.py` cover the contract predicate (the D128 envelope accepted, a
+32-column tile and other envelopes declined) and that the heuristics set the knob on a D128 swap-AB plan only within the
+recorded 148-SM unit bounds, at the plan's own split.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100, 148 SMs (compute capability 10.0) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 8 "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py` | 9 D128 swap-AB device cells and 4 D128 swap-AB CPU cells passed, among 259 cells of the two files (2,368 passed, 9 skipped with the related decode suites) |
+
 ### GDP `open_chunk` slots (2026-12-11)
 
 `linear_attention/frost/test_gdp_determinism.py` has `test_call_invariant_open_chunk` (fprop, BF16, two heads, K=128,

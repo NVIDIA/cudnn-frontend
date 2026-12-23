@@ -16,6 +16,7 @@ CGA = 1
 # One unit's chunks form one thread-block cluster and reduce with the separate pass's lean group, which holds 8 splits.
 CLUSTER_REDUCE_SPLITS = (2, 8)
 CLUSTER_REDUCE_QUERY_TILE = 16
+CLUSTER_REDUCE_D_SHAPES = ((256, 256), (128, 128))
 # The form's head widths: whole warps of the epilogue (its range guard sits in front of a warp-collective load).
 CLUSTER_REDUCE_WIDTH_STEP = 32
 # The compute capabilities the form has run on. Another part of the line stays declined until a device run exists for it.
@@ -78,8 +79,8 @@ def cluster_reduce_decline(
     lo, hi = CLUSTER_REDUCE_SPLITS
     if tuple(device_cc) not in CLUSTER_REDUCE_VERIFIED_CCS:
         return "CLUSTER_K_REDUCE=1 is verified on compute capability 10.0 only; it is unverified on this device"
-    if tuple(d_shape) != (256, 256) or tile != CLUSTER_REDUCE_QUERY_TILE:
-        return "CLUSTER_K_REDUCE=1 is implemented on the 16-column D256 swap-AB rendering"
+    if tuple(d_shape) not in CLUSTER_REDUCE_D_SHAPES or tile != CLUSTER_REDUCE_QUERY_TILE:
+        return "CLUSTER_K_REDUCE=1 is implemented on the 16-column D256 and the paged D128 swap-AB renderings"
     if not lo <= split_kv <= hi:
         return f"CLUSTER_K_REDUCE=1 needs {lo} to {hi} KV chunks (SPLIT_KV) in one thread-block cluster"
     if q_rows is not None and q_rows > tile:
