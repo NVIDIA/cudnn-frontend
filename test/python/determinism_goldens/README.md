@@ -368,6 +368,17 @@ between executes of one plan on one row per backward family and checks each resu
 Not covered: batch isolation under a runtime scale, goldens, SM121, and the opt-in `sdpa_bwd_sm100_d128_mxfp8`, which
 declines a runtime scale.
 
+### SM120 causal dQ tails
+
+The FP16 D128 causal split uses a `(H_q, B, num_q_tiles)` grid with reversed
+`q_block` (for `num_q_tiles <= 65535`) and checks dQ/dK/dV against the
+reference at Q1000/K999 and Q193/K161. The smaller case also checks three
+independent graph runs and changes the other example's dO. No golden changed.
+
+| GPU | Runtime | Command from `test/python` | Result |
+| --- | --- | --- | --- |
+| RTX 5070 Laptop (SM120) | cuDNN 9.26, CuTe DSL 4.8.1, PyTorch 2.15.0+cu132 | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsl_sm120.py -k det_2kernel_tails` | 1 passed |
+
 ### SM120 backward stage refill
 
 The BF16 deterministic split uses double-buffered Q and dO at D128 and single buffers at D256.
@@ -381,6 +392,19 @@ zero delta. The dQ case uses independent nonzero K and dS.
 | RTX 5070 Laptop GPU (cc 12.0) | cuDNN 9.26, CuTe DSL 4.8.1, PyTorch 2.15.0+cu132 | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsl_sm120.py -k warm_refill` | 2 passed. Each of four kernel shapes matched for 3,000 warm and 3,000 poisoned launches. The unsafe control failed 200/200. |
 
 This checks stage reuse within a launch. It does not cover SM121, FP16, or batch invariance. No golden hashes changed.
+
+### SM120 per-batch dBias
+
+At B2/H4/Q257/K257, the dense FP16 D64 relay and D128 split (dense FP16,
+dense BF16, causal BF16, and dense BF16 with FP32 dBias) compare each
+example's dQ/dK/dV/dBias with an independent reference and replay with
+fresh outputs and concurrent work. Fully masked rows and causal upper
+triangles stay zero. The BF16 cases check the fp32 reduction's
+flush-to-zero behavior. No golden changed.
+
+| GPU | Runtime | Command from `test/python` | Result |
+| --- | --- | --- | --- |
+| RTX 5070 Laptop (SM120) | cuDNN 9.26, CuTe DSL 4.8.1, PyTorch 2.15.0+cu132 | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsl_sm120.py -k bias_masked_rows` | 5 passed |
 
 ### SM120 FP16/BF16 fused backward with a negative attn_scale (2026-12-14 PT)
 
@@ -11512,6 +11536,14 @@ on SM107; it is not a full random-matrix oracle or a performance result.
 Review closeout: the SM107 D512 FP8 class moved into the actual selected
 `test_sdpa_fp8_sm107.py` entry; direct collection of the former backward file
 was not CI inclusion. The new kernel now carries its required cuDNN prefix.
+
+### D512 FP8 non-reciprocal scales — 2026-12-23
+
+On B200 (Torch 2.14.1+cu130, cuDNN 9.24, CuTe DSL 4.8.1), the six
+non-reciprocal scale cases passed for D512 E4M3 and D256 E4M3/E5M2.
+The D512 BF16 replay and batch test also matched a golden recorded from the
+unmodified kernel on the same runtime. No committed golden changed.
+SM103 and SM107 execution remains unverified for this change.
 
 ### D512 MXFP8 backward — 2026-11-10
 

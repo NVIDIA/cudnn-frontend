@@ -774,9 +774,11 @@ HAND_RULE_SIDES: FrozenSet[Tuple] = frozenset(
         ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", heads, "prefill", "paged", "causal_br", False, group, True)
         for heads, group in (((128, 128), "gqa_m128"), ((64, 64), "gqa_m128ps"), ((128, 128), "gqa_m128ps"))
     }
+    | {("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True)}
 )
 """Class sides a placement hand rule answers while the twin keeps its table entry (sm107_d128_window_mtp_v4_20261118; the off-tile
-sides of the sm120_dense_q_plan and sm120_paged_dense_q_split studies, which timed caches on the 128-key tile only)."""
+sides of the sm120_dense_q_plan and sm120_paged_dense_q_split studies, which timed caches on the 128-key tile only; the off-tile
+causal side of b200_d128_gqa_bwd_20261222, whose fitted entry lost on the holdout)."""
 
 
 def _answer(entry: Entry, facts) -> bool:
@@ -2005,6 +2007,34 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (576, 512), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
         "ge", 3.0, "sm80_d576_prefill_20261117", "tiles"
+    ),
+    # study h200_d576_later_parts_20261222 (H200 700 W, cuDNN 9.24.0.43, FE 2792b6a31b; (576, 512) dense BSHD prefill, MHA and MQA,
+    # causal bottom-right and mask-free, chunks S_q 64-2048 over KV 512-32k and squares 128-8192, on and off the tile; 112 train cells,
+    # the backend's eng8 the only other plan). Changed train cells 0.44-0.57 geomean (worst 0.887); holdout at fresh h_q, scored once,
+    # 0.46-0.57 geomean (worst 0.819), every twin passes.
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
+        "ge", 4.0, "h200_d576_later_parts_20261222", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
+        "ge", 3.0, "h200_d576_later_parts_20261222", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "causal_br", False, "mha", False): Entry(
+        "always", None, "h200_d576_later_parts_20261222"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "causal_br", False, "mha", True): Entry(
+        "always", None, "h200_d576_later_parts_20261222"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "none", False, "gqa", False): Entry(
+        "ge", 25.587, "h200_d576_later_parts_20261222"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "none", False, "gqa", True): Entry(
+        "always", None, "h200_d576_later_parts_20261222"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "none", False, "mha", False): Entry(
+        "ge", 26.587, "h200_d576_later_parts_20261222"
+    ),
+    ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "none", False, "mha", True): Entry(
+        "always", None, "h200_d576_later_parts_20261222"
     ),
     # study sm80_dense_d128_gqa_v4_split_20261117 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43, FE 0f8b0426d; dense BSHD d128 GQA causal
     # prefill, refit on the 252 v3 cells at the SM80 split fix (FROST timed at the split the fixed planner picks)). On the tile: lead
@@ -3372,6 +3402,19 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm120", (12, 0), "f16", (64, 64), "prefill", "dense", "window", False, "gqa", True): Entry("always", None, "sm120_bwd_f16_20261107"),
     ("sdpa_bwd_sm120", (12, 0), "f16", (64, 64), "prefill", "dense", "window", False, "mha", False): Entry("always", None, "sm120_bwd_f16_20261107"),
     ("sdpa_bwd_sm120", (12, 0), "f16", (64, 64), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm120_bwd_f16_20261107"),
+    # study b200_d128_gqa_bwd_20261222 (B200 1000 W, cuDNN 9.30.0.32 and 9.24.0.43, FE 2792b6a31b): bf16 d128 dense BSHD GQA / MQA
+    # backward, squares S 512-32768 on and one key off the 128-key tile, causal and mask-free, determinism unspecified; 144 train cells,
+    # fitted on 9.30.0.32. On the tile the row's 2-CTA accumulation body runs 0.92-0.96 of the backend (mask-free S >= 8192, causal
+    # S >= 16384). Holdout at fresh heads, scored once on both versions: mask-free twin passes (0.93 geomean, worst 0.945). The causal
+    # twin failed off the tile, so its on-tile side was confirmed alone on 24 fresh causal squares (S 4096-32768): the 12 changed cells
+    # ran 0.94 geomean, worst 0.965.
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
+        "ge", 13.5, "b200_d128_gqa_bwd_20261222", "kv"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill", "dense", "none", False, "gqa", False): Entry(
+        "ge", 12.5, "b200_d128_gqa_bwd_20261222", "kv"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill", "dense", "none", False, "gqa", True): Entry("never", None, "b200_d128_gqa_bwd_20261222"),
     # study sm100_det_bwd_20261122: deterministic dense d64 / d128 backward on cc 10.0 and cc 10.3, the row's dK / dV + dQ kernel pair
     # against the backend's deterministic engine. The row serves no bottom-right causal graph, so the causal classes answer squares and
     # the windowed ones top-left graphs. Classes without an entry lost on GQA holdout cells with few KV heads (d64 causal GQA on both
