@@ -561,8 +561,9 @@ def test_decode_q_tile_rule():
 
 @pytest.mark.L0
 def test_decode_q_tile_rule_nondivisor_groups():
-    """An even group the 128-row prefill tile does not divide rides the 32-column tile at any launch size, in up to two token units;
-    odd groups past the 16-column tile keep the prefill tile (swap-AB does not pack them)."""
+    """Over a paged cache, an even group the 128-row prefill tile does not divide rides the 32-column tile at any launch
+    size, in up to two token units; odd groups past the 16-column tile keep the prefill tile (swap-AB does not pack
+    them), and so does a dense cache."""
     from cudnn.sdpa.fwd.config_sm100 import D256_NONDIVISOR_MAX_TOKEN_UNITS, decode_d256_q_tile, decode_d256_q_units
 
     assert D256_NONDIVISOR_MAX_TOKEN_UNITS == 2
@@ -570,12 +571,13 @@ def test_decode_q_tile_rule_nondivisor_groups():
         for s_q in range(1, 40):
             units = decode_d256_q_units(s_q, g, 32)
             want = 16 if s_q * g <= 16 else (32 if units <= 2 else 0)
-            assert decode_d256_q_tile(s_q, g) == want, (s_q, g)
-    assert decode_d256_q_tile(4, 6) == 32 and decode_d256_q_tile(8, 6) == 32 and decode_d256_q_tile(11, 6) == 0
+            assert decode_d256_q_tile(s_q, g, paged=True) == want, (s_q, g)
+            assert decode_d256_q_tile(s_q, g) == (16 if s_q * g <= 16 else 0), (s_q, g)
+    assert decode_d256_q_tile(4, 6, paged=True) == 32 and decode_d256_q_tile(8, 6, paged=True) == 32 and decode_d256_q_tile(11, 6, paged=True) == 0
     for g in (3, 5, 7):
-        assert decode_d256_q_tile(16 // g, g) == 16 and decode_d256_q_tile(16 // g + 1, g) == 0
+        assert decode_d256_q_tile(16 // g, g, paged=True) == 16 and decode_d256_q_tile(16 // g + 1, g, paged=True) == 0
     for g in (2, 4, 8, 16):  # divisors keep the launch-size rule
-        assert decode_d256_q_tile(32 // g, g) == 0
+        assert decode_d256_q_tile(32 // g, g, paged=True) == 0
 
 
 @pytest.mark.L0

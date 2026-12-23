@@ -133,7 +133,7 @@ def _runner(dtype, sq, h, d, dv, split, window=73):
             api.compile()
             live = d128_live_columns(sq, h, torch.cuda.get_device_capability()) if d < 256 else 0
             if d == 256:
-                n_q = decode_d256_q_tile(sq, h)
+                n_q = decode_d256_q_tile(sq, h, paged=True)
                 assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py" if n_q else "sm100/d256_f16_lookahead/kernel.py")
                 assert api._k_mod.HEADS_PER_TILE == h
                 if n_q:

@@ -4552,7 +4552,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # (a cap off cc 10.7 was refused once, in check_support, before this dispatch is reached)
         from cudnn.sdpa.fwd.heuristics import select_sm100_d256_geometry_for_shape
 
-        return select_sm100_d256_geometry_for_shape(int(s_q), pack_g, batch=b, h_q=int(h_q), s_kv=s_kv, windowed=self.window_left is not None).decode_q_tile
+        return select_sm100_d256_geometry_for_shape(
+            int(s_q), pack_g, batch=b, h_q=int(h_q), s_kv=s_kv, windowed=self.window_left is not None, paged=bool(self.paged)
+        ).decode_q_tile
 
     def _gate_in_combine_for(self, s_q: int, h_q: int, h_kv: int) -> bool:
         """:meth:`_gate_in_combine` on explicit shapes (for ``check_support``, like

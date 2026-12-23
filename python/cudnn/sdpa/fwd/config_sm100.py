@@ -21,7 +21,6 @@ those support checks have a gap.
 from __future__ import annotations
 
 import math
-import os  # PROBE toggle (D256MTP); removed before commit
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Optional, Tuple
@@ -989,7 +988,9 @@ def d256_wide_decode_launch(batch: int, groups: int, s_kv: int, windowed: bool =
     return units >= D256_WIDE_DECODE_MIN_UNITS and units * -(-int(s_kv) // 128) >= D256_WIDE_DECODE_MIN_KV_TILES
 
 
-def decode_d256_q_tile(s_q: int, pack_g: int, routed_max_rows: int = D256_DECODE_ROUTED_MAX_Q_ROWS, max_token_units: int = 1, wide_launch: bool = False) -> int:
+def decode_d256_q_tile(
+    s_q: int, pack_g: int, routed_max_rows: int = D256_DECODE_ROUTED_MAX_Q_ROWS, max_token_units: int = 1, wide_launch: bool = False, paged: bool = False
+) -> int:
     """The decode tile's N extent -- the Q rows of ONE TOKEN UNIT -- for ``s_q``
     tokens packed ``pack_g`` heads per token (1 = unpacked), or 0 when the
     prefill tile serves the graph.
@@ -1017,10 +1018,9 @@ def decode_d256_q_tile(s_q: int, pack_g: int, routed_max_rows: int = D256_DECODE
     if rows <= _D256_DECODE_NARROW_Q_TILE:
         return _D256_DECODE_NARROW_Q_TILE
     wide = D256_DECODE_MAX_Q_ROWS
-    # An even group the 128-row prefill tile does not divide (6, 10, 12, 14): the wide tile packs it whole, in up to
-    # D256_NONDIVISOR_MAX_TOKEN_UNITS units, at every launch size.
-    nondivisor = pack_g % 2 == 0 and 128 % pack_g != 0 and os.environ.get("D256MTP_NO_SWAP_ROUTE") != "1"  # PROBE toggle
-    if nondivisor:
+    # Over a paged cache, an even group the 128-row prefill tile does not divide (6, 10, 12, 14) rides the wide tile
+    # whole, in up to D256_NONDIVISOR_MAX_TOKEN_UNITS units, at every launch size.
+    if paged and pack_g % 2 == 0 and 128 % pack_g != 0:
         wide_launch, max_token_units = True, max(int(max_token_units), D256_NONDIVISOR_MAX_TOKEN_UNITS)
     if (wide > int(routed_max_rows) and not wide_launch) or pack_g > wide:
         return 0

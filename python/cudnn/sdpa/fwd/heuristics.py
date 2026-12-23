@@ -4670,7 +4670,7 @@ def _fallback_knobs(spec: EngineSpec, facts) -> SdpaFwdKnobs:
 
 
 def select_sm100_d256_geometry_for_shape(
-    s_q, pack_g, *, batch=None, h_q=None, s_kv=None, windowed=False, thd=False, prefolded=False, gated=False, kv_masked=False
+    s_q, pack_g, *, batch=None, h_q=None, s_kv=None, windowed=False, thd=False, prefolded=False, gated=False, kv_masked=False, paged=False
 ):
     """The sole SM100 half D256 implementation/Q-tile performance choice.
 
@@ -4684,7 +4684,7 @@ def select_sm100_d256_geometry_for_shape(
     # A per-key kv_mask rides the lookahead body's masked softmax at any Q row count.
     if not (thd or prefolded or gated or kv_masked):
         wide = batch is not None and h_q is not None and s_kv is not None and d256_wide_decode_launch(batch, h_q // pack_g, s_kv, windowed)
-        q_tile = decode_d256_q_tile(s_q, pack_g, wide_launch=wide)
+        q_tile = decode_d256_q_tile(s_q, pack_g, wide_launch=wide, paged=paged)
         if q_tile:
             return D256Geometry(SWAP_AB, q_tile)
     return D256Geometry(LOOKAHEAD, 128)
@@ -4702,6 +4702,7 @@ def select_sm100_d256_geometry(facts, pack_gqa=False, *, pack_g=None):
         prefolded=facts.attn_scale_prefolded,
         gated=facts.has_epilogue_gate,
         kv_masked=facts.has_kv_mask or facts.has_bias,
+        paged=bool(facts.has_paged_kv),
     )
 
 
