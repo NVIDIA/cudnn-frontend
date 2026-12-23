@@ -51,7 +51,7 @@ def _install(monkeypatch, entries):
     monkeypatch.setattr(pt, "TABLE", dict(entries))
 
 
-_SM120_PLAN_GROUP = re.compile(r"(gqa|mha)_m(64|128)p?")
+_SM120_PLAN_GROUP = re.compile(r"(gqa|mha)_m(64|128)p?s?")
 
 
 @pytest.mark.L0

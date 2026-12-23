@@ -4611,10 +4611,18 @@ def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> 
     # SM90 at exact (128, 128): the dedicated D128 template's 128 x 128 set first, where it serves the graph, then the
     # D512 body's 64 x 64 sets above.
     if _sm120_paged_dense_q_prefill_split(caps, facts):
-        # The prefill-tile split is unmeasured against the unsplit lead placement timed: it runs behind that lead.
+        # The prefill-tile split runs behind the unsplit lead. Where placement timed it leading, the lead itself splits at the count
+        # chosen for its query tile and packing (its KV tile and CGA unchanged: the plan that was timed).
+        from cudnn.sdpa.placement_table import sm120_dense_q_split_leads
+
         prefill_split = [k for k in unique if (k.split_kv or 1) > 1 and not sm120_decode_tile(caps, k.tile_m)]
         rest = [k for k in unique if k not in prefill_split]
-        unique = rest[:1] + prefill_split + rest[1:]
+        own = next((k for k in prefill_split if rest and (k.tile_m, bool(k.pack_gqa)) == (rest[0].tile_m, bool(rest[0].pack_gqa))), None)
+        split_lead = []
+        if own is not None:
+            split_lead = [replace(rest[0], split_kv=own.split_kv, sched_policy=own.sched_policy)]
+            split_lead = split_lead if sm120_dense_q_split_leads(facts, spec, split_lead[0]) else []
+        unique = split_lead + rest[:1] + [k for k in prefill_split if k not in split_lead] + rest[1:]
     lead = _sm90_fp8_knob_sets(spec, facts) or _sm90_d128_knob_sets(spec, facts)
     return (lead + [knobs for knobs in unique if knobs not in lead])[:_MAX_SETS_PER_ENGINE]
 
