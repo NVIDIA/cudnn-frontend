@@ -13,6 +13,14 @@ from cudnn.engines.base import CompiledPlan, bind_ports
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace
 
+from .common.gdp_slot import SLOT_OVERRIDES, slot_call_refusal
+
+DTYPE_NAMES = {code_bits: name for name, code_bits in buffers.DTYPES.items()}
+
+
+def operand_facts(*fields):
+    return fields
+
 
 def frost_la_gate(engine: str, facts, op: str) -> None:
     """The FROST LA engines' shared check_support core: the analyzer record,
@@ -266,6 +274,7 @@ class FrostLaPlan(CompiledPlan):
         self.tma_indices = []
         self.indices = None
         self.context_size = int(getattr(compiled, "context_size", 0))
+        self.slot_bindings = None  # (port, declared dims, declared dtype) of a plan on open_chunk slots
         self.check_producers = getattr(compiled, "check_producers", None)
 
     def get_workspace_size(self) -> int:
@@ -282,13 +291,23 @@ class FrostLaPlan(CompiledPlan):
             )
         ports = self.ports
         if ports is None:
-            ports = self.ports = bind_ports(graph, variant_pack)
+            ports = bind_ports(graph, variant_pack)
             (slots,) = ports.values()
             names = list(slots.inputs) + list(slots.outputs)
             self.indices = list(slots.inputs.values()) + list(slots.outputs.values())
             tma_ports = getattr(self.compiled, "tma_ports", frozenset())
             self.tma_indices = [slot for direction in (slots.inputs, slots.outputs) for port, slot in direction.items() if port in tma_ports]
             self.compiled.bind(names)
+            if getattr(self.compiled, "open_chunk", False):
+                self.slot_bindings = [(name, *self.compiled.slot_geometry.get(name, ((), None))) for name in names]
+            self.ports = ports  # last: a concurrent execute reads the fields above once this is set
+        if self.slot_bindings is not None:
+            if variant_pack.overridden:
+                raise ValueError(f"{self.compiled.plan_name}: {SLOT_OVERRIDES}")
+            facts = variant_pack.native._facts_as(self.indices, operand_facts, DTYPE_NAMES)  # read every call, nothing kept
+            refusal = slot_call_refusal(facts, self.slot_bindings, self.compiled.device, self.compiled.slot_bytes)
+            if refusal:
+                raise ValueError(f"{self.compiled.plan_name}: {refusal}")
         ok, offender = variant_pack.all_dense_layout()
         if not ok:
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender))

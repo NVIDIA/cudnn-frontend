@@ -1713,9 +1713,11 @@ def _safe_uid(t: Any) -> Optional[int]:
     return uid if isinstance(uid, int) and uid >= 0 else None
 
 
-def positive_scale_refusal(scale: float, why: str) -> ValueError:
-    """The error every plan, FROST or backend, raises at execute for a runtime attn_scale it needs to be positive."""
-    return ValueError(f"runtime attn_scale = {scale}: this plan needs a positive attn_scale ({why}); bind attn_scale as a constant or choose another plan")
+def positive_scale_refusal(scale: float, why: str, any_sign_engine: Optional[str] = None) -> ValueError:
+    """The error every plan, FROST or backend, raises at execute for a runtime attn_scale it needs to be positive.
+    ``any_sign_engine`` names a row that admits the same graph and serves a runtime scale of any sign."""
+    other = "another plan" if any_sign_engine is None else f"another plan, such as engine {any_sign_engine}, which serves any sign"
+    return ValueError(f"runtime attn_scale = {scale}: this plan needs a positive attn_scale ({why}); bind attn_scale as a constant or choose {other}")
 
 
 # The first backend version whose scale-folding engines reject attn_scale <= 0 or non-finite: NOT_SUPPORTED at build for

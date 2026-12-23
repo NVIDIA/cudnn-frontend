@@ -305,6 +305,30 @@ dense_on_extents(const std::vector<int64_t> &shape, const std::vector<int64_t> &
     return true;
 }
 
+bool
+dense_on_any_axis_order(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride) {
+    if (!stride.empty() && stride.size() != shape.size()) return false;
+    int64_t count = 0;
+    if (!checked_numel_of(shape, count)) return false;
+    if (count == 0) return true;
+    if (stride.empty()) return true;
+
+    std::vector<std::pair<int64_t, int64_t>> axes;
+    for (size_t d = 0; d < shape.size(); d++) {
+        if (shape[d] <= 1) continue;
+        if (stride[d] <= 0) return false;
+        axes.emplace_back(stride[d], shape[d]);
+    }
+    std::sort(axes.begin(), axes.end());
+    int64_t expected_stride = 1;
+    for (const auto &[actual_stride, extent] : axes) {
+        if (actual_stride != expected_stride || expected_stride > std::numeric_limits<int64_t>::max() / extent)
+            return false;
+        expected_stride *= extent;
+    }
+    return expected_stride == count;
+}
+
 // A cuDNN (element) geometry as the STORAGE-slot geometry a buffer reports
 // (graph_types.storage_geometry): fp4 packs two elements per slot along the
 // unit-stride axis, so that extent halves and every other stride halves with it.
@@ -1109,9 +1133,10 @@ class VariantPackNative {
                 described.push_back(i);
                 continue;
             }
-            // Only a dense buffer is its element count in slots: a strided one keeps its own description.
             int64_t own_count = 0, own_total = 0;
-            if (!checked_numel_of(operand.shape, own_count) || (own_count > 0 && !operand_contiguous(i))) continue;
+            if (!checked_numel_of(operand.shape, own_count) ||
+                (own_count > 0 && !dense_on_any_axis_order(operand.shape, operand.stride)))
+                continue;
             if (!packed_bytes_of(own_count, operand.dtype, own_total) || own_total < want.span * want.slot_bytes)
                 continue;
             operand.ndim   = static_cast<int32_t>(want.shape.size());

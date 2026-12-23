@@ -73,6 +73,11 @@ class Geometry:
         return config, None if config == expected else f"expected {expected}"
 
 
+def signed_runtime_scale(facts) -> bool:
+    """Whether a plan takes a runtime attn_scale of any sign: the signed body runs on persistent THD only."""
+    return bool(facts.dynamic_scale and facts.thd)
+
+
 def geometry(facts) -> Geometry:
     """The geometry of ``facts``' head pair: D128's, or a wide pair's KV tile under its own flavor."""
     from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY
@@ -82,7 +87,7 @@ def geometry(facts) -> Geometry:
     if shape not in geometries:
         return Geometry()
     # THD compiles the signed runtime-scale body; dense keeps the constant plan's kernel (positive scale only).
-    return Geometry(kv_tile=geometries[shape][0], flavor=shape, runtime_scale=facts.dynamic_scale and facts.thd)
+    return Geometry(kv_tile=geometries[shape][0], flavor=shape, runtime_scale=signed_runtime_scale(facts))
 
 
 def mismatch(facts, knobs):
