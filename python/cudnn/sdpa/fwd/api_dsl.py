@@ -6809,7 +6809,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 "SM90 SDPA: a diagonal band needs S_q + S_kv below 2**30 (Int32 band coordinates)",
             )
             causal = right == 0
-            bottom_right = self.causal_bottom_right or (unpadded and s_q == s_kv)
+            # A square declaration makes the two causal alignments one mask, unless overrides change the live lengths.
+            bottom_right = self.causal_bottom_right or (unpadded and s_q == s_kv and not self.dense_bounded)
             band = dict(causal=causal, window_left=left, window_right=right or None, bottom_right=None if bottom_right == causal else bottom_right)
         # Pending cases inspect the declared left bound, vacuous bounds included.
         pending = (
