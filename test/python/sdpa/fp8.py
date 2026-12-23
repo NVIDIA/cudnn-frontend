@@ -1338,7 +1338,7 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         o_descale_gpu = torch.tensor([get_fp8_descale_factor(o_amax, torch_otype)], dtype=torch.float, device="cuda")
         dO_descale_gpu = torch.tensor([get_fp8_descale_factor(dO_amax, torch_itype)], dtype=torch.float, device="cuda")
 
-        dQ_ref = dK_ref = dV_ref = dSink_token_ref = None
+        dQ_ref = dK_ref = dV_ref = dSink_token_ref = exact_refs = None
         if perf:
             dP_amax = 1.0
             dQ_amax = 1.0
