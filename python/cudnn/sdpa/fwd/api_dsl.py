@@ -5216,14 +5216,13 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 self.use_pdl, "use_pdl=True: the packed THD split host carries no programmatic-dependent-launch form; declare use_pdl=False"
             )
             ps = self._paged_pool_stride(self.k_desc) if self.paged else None
-            accepted_thd_split = _parameter_names(self._k_mod.compile_thd_split)
             return dict(
                 has_lse=self.lse_desc is not None,
                 lse_kind="head" if self.thd_stats_head_major else "token",
                 paged_hnd=ps is not None and ps[1] < ps[2],
                 **(
-                    {"paged_v_hnd": self.paged and self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
-                    if "paged_v_hnd" in accepted_thd_split
+                    {"paged_v_hnd": self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
+                    if self.paged and "paged_v_hnd" in _parameter_names(self._k_mod.compile_thd_split)
                     else {}
                 ),
                 **({"has_sink": True} if self.has_sink else {}),
