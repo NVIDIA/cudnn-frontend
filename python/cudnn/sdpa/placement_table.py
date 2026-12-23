@@ -190,11 +190,12 @@ def _sm100_unpacked_window_prefill(row: str, facts) -> bool:
     """SM100 / SM103 windowed prefill whose GQA group the row does not pack whole (the packed group must divide its tile), in the
     measured classes: paged d128, where groups 5 / 6 / 9 / 10 / 12 ran unpacked at parity with the backend (up to 1.23) and group 8
     ran 0.75-0.80 (sm100_prefill_d192_gaps_20261118, d128 diagnostic family); dense d192 x 128 with a window, where group 6 ran
-    at parity and groups 4 / 8 / 16 ran 0.66-0.72 (sm100_d192x128_swa_sink_pack_20261118)."""
+    at parity and groups 4 / 8 / 16 ran 0.66-0.72 (sm100_d192x128_swa_sink_pack_20261118). A group packed whole that does not
+    divide the tile (dead tail rows) keys here too: the packed class's entries were fit on dividing groups only."""
     if not _sm100_window_prefill_measured(row, facts):
         return False
     pack = _row_pack_group(row, facts)
-    return pack is not None and pack < facts.h_q // facts.h_kv
+    return pack is not None and (pack < facts.h_q // facts.h_kv or 128 % pack != 0)
 
 
 def _sm100_long_cache_window_d192(row: str, facts) -> bool:

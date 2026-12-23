@@ -752,9 +752,9 @@ def test_sm120_frost_paged_width_determinism(
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("dims,packed,tile_m", [((64, 64), False, 64), ((120, 88), True, 128)])
-def test_sm120_frost_paged_prefill_split_determinism(dtype, dims, packed, tile_m):
-    test_sm120_frost_paged_width_determinism(dtype, dims, packed, tile_m=tile_m, split_kv=3, blocks=8, kv_lengths=[81, 33, 0, 97, 1])
+@pytest.mark.parametrize("dims,packed,tile_m,num_q_heads", [((64, 64), False, 64, 4), ((120, 88), True, 128, 4), ((128, 128), True, 64, 10)])
+def test_sm120_frost_paged_prefill_split_determinism(dtype, dims, packed, tile_m, num_q_heads):
+    test_sm120_frost_paged_width_determinism(dtype, dims, packed, tile_m=tile_m, split_kv=3, blocks=8, kv_lengths=[81, 33, 0, 97, 1], num_q_heads=num_q_heads)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -1225,12 +1225,23 @@ def test_sm120_frost_paged_thd_determinism(dtype_name, d, tile_m, tile_n):
     test_thd_batch_and_golden(dtype_name, 1, False, tile_n, d=d, arch="sm120", tile_m=tile_m)
 
 
-@pytest.mark.parametrize("dtype_name,d,tile_n", [("bfloat16", 64, 128), ("float16", 128, 64)])
-def test_sm120_frost_paged_thd_packed_determinism(dtype_name, d, tile_n):
-    """THD queries packing the GQA group into the 128-row tile: replay, batch invariance and goldens."""
+@pytest.mark.parametrize(
+    "dtype_name,d,tile_n,h,kh",
+    [
+        ("bfloat16", 64, 128, 8, 2),
+        ("float16", 128, 64, 8, 2),
+        ("bfloat16", 128, 64, 10, 2),
+        ("bfloat16", 256, 64, 10, 2),
+        ("float16", 256, 64, 12, 2),
+    ],
+    ids=["bf16-d64-g4", "fp16-d128-g4", "bf16-d128-g5", "bf16-d256-g5", "fp16-d256-g6"],
+)
+def test_sm120_frost_paged_thd_packed_determinism(dtype_name, d, tile_n, h, kh):
+    """THD queries packing the whole GQA group into the 128-row tile (dead tail rows where it does not divide 128): replay,
+    batch invariance and goldens."""
     from native_d64_paged_thd_determinism import test_thd_batch_and_golden
 
-    test_thd_batch_and_golden(dtype_name, 1, True, tile_n, d=d, arch="sm120", tile_m=128)
+    test_thd_batch_and_golden(dtype_name, 1, True, tile_n, d=d, arch="sm120", tile_m=128, h=h, kh=kh)
 
 
 @pytest.mark.parametrize("dtype_name,d,packed,split_kv,tile_m", [("float16", 128, False, 3, 64), ("bfloat16", 64, True, 2, 128)])

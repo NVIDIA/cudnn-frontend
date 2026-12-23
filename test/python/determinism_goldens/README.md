@@ -24,6 +24,27 @@ and split KV for THD Q; the split combine writes O and Stats at each sequence's 
 
 Not covered: THD pack and split goldens at D128 / D256 / D512, L40S and RTX A6000 goldens, and the backward.
 
+### SM100 D64 multi-Q and D256 lookahead prefill with FP8 K/V (2026-12-23 PT)
+
+The converter warpgroup of the D128 multi-Q body (below) now also serves D64, at one or two CTAs, and the D256
+lookahead pair widens FP8 K/V for FP16/BF16 Q outside the batch-invariant class (dense, unpacked, unsplit queries).
+Forward only.
+
+- `TestMultiQPagedDeterminism` gains three cases on the shared `native_d128_dense_paged_determinism.py` checks: D64
+  BF16 over E4M3 at CGA1, D64 FP16 over E5M2 at CGA2 (both multi-Q, split 1, packed), and D256 BF16 over E4M3 on the
+  lookahead pair (CGA2, split 1, unpacked). Same inputs and byte checks as the D128 cases.
+- `test_multi_q_fp8_kv_stores_the_widened_half_bytes` adds D64 (CGA1) and D256 (lookahead, CGA2) cells, E4M3 / E5M2,
+  dense and page 64.
+- `test_multi_q_fp8_kv_raw_slots_under_warm_stress` adds D64 at CGA1: 512 thread blocks (3.46 per SM), 8704 refills
+  of the raw stage per launch.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.30.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 (CUDA 13.4 compiler) | `CUDNN_DETERMINISM_RECORD=<new dir> pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_mixed_kv_sm100.py::TestMultiQPagedDeterminism`, then the same with `CUDNN_DETERMINISM_GOLDENS=<that dir>` | 6 recorded, 6 passed against them (`6be875a1049be7e8`); the three D128 files recorded byte-identical to the committed ones |
+| B200 (same) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_mixed_kv_sm100.py` | 111 passed, 3 skipped (golden step without the golden dir); warm stress 0 wrong of 3000 warm launches at D128 CGA2 and D64 CGA1, controls failed 200 of 200 at clusters 1 and 2 |
+
+Not covered: SM103 execution, D64 matching-half on SM100, D256 split or packed queries (declined), THD Q.
+
 ### SM100 D128 multi-Q prefill with FP8 K/V: the converter warpgroup (2026-12-22 PT)
 
 `sdpa_fwd_sm100_d128_multi_q` widens E4M3/E5M2 K/V for FP16/BF16 Q in a fifth warpgroup that reads a ring of raw FP8
@@ -608,7 +629,16 @@ and its multi-wave case cover the four masks, sinks and packing against the refe
 | RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 -n 6 sdpa/frost/test_sdpa_fwd_paged_sm120.py sdpa/frost/test_sdpa_fwd_split_kv_sm120.py` after recording the four files with `CUDNN_DETERMINISM_RECORD` (4 passed) | 445 passed, 72 skipped (the four split determinism cases compared against their goldens; the D512/D576 FP8-K/V split cases included) |
 
 Not covered: SM121, equality across split counts or with the unsplit plan (not expected), and a split count chosen by the
-default plan (the split sets run behind the unsplit lead).
+default plan (small paged D128 MTP launches now lead with a split whose count follows the launch size).
+
+**2026-12-23 PT addition.** `test_sm120_frost_paged_prefill_split_determinism` gains D128 packed M64 at 10/2 heads (group 5,
+dead tail rows in the 64-row tile), the tile the default plan's MTP split runs on. Goldens:
+`9e65719bf18ebccb/sdpa-sm120-paged-d128v128-*-pack1-m64-split3-h10-page16-blocks8.json` (two new files, recorded with
+`CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or prefill_split_determinism or thd_split_determinism"` | GOLD2_RESULT |
 
 ### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
 
@@ -717,7 +747,16 @@ The checks match the section below, window and sink included; goldens are
 | --- | --- | --- | --- |
 | RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or thd_wide_determinism or thd_determinism"` | 12 passed (the two cases above plus the ten THD cases below) |
 
-Not covered: SM121, packed THD at widths other than D64 / D128 (declined), and equality between packed and unpacked plans.
+**2026-12-23 PT addition.** Three cases pack a group the 128-row tile does not divide, so each tile carries dead tail rows:
+BF16 D128 10/2 (group 5) on engine 20544, and BF16 D256 10/2 (group 5) and FP16 D256 12/2 (group 6) on the D256 tile (engine
+20537). Goldens: `9e65719bf18ebccb/sdpa-half-d{128,256}-thd-paged-*-pack1-n64-sm120-m128-g{5,6}.json` (three new files, recorded
+with `CUDNN_DETERMINISM_RECORD` and reviewed before copying; the name carries the group when it is not 4).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k thd_packed_determinism` (in the run above) | 5 cases (the two below plus three new) |
+
+Not covered: SM121, packed THD at widths other than D64 / D128 / D256 (declined), and equality between packed and unpacked plans.
 
 ### DeCo attention forward (2026-12-09 PT)
 
@@ -1696,6 +1735,12 @@ reached the golden step and skipped there, because no golden is recorded for tha
 ```bash
 python -m pytest -n0 -m L0 sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py -k whole
 ```
+
+Past the MTP band (2026-12-23 PT), THD-Q paged graphs pack such a group whole at any query length. Two more cases cover
+it: BF16 D128 G5 with a 100-token Q envelope at split 2, and FP16 D256 G7 with a 40-token envelope, unsplit, both with
+per-head sinks. On H100 NVL (cuDNN 9.30.0.32, CuTe DSL 4.8.0, Torch 2.14.1+cu130), both passed the FP64 reference, replay
+and batch checks and skipped at the golden step (no golden recorded for that runtime). Goldens and H200 runs of these
+two cases are not covered.
 
 The batch-invariant class (engine 20571) runs the same whole-group pack:
 

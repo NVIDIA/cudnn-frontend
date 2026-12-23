@@ -301,6 +301,9 @@ _SM120_THD_PACK_MAX_SQ = 64
 # ... once the packed launch has this many 128-row units. A smaller launch packs only over paged K/V, where the KV split
 # refills the machine; unsplit, it idles either way.
 _SM120_THD_PACK_MIN_UNITS = 64
+# Paged D128 MTP / verify off the decode tile (placement_table._sm120_paged_body): up to this many packed 128-row units the packed
+# KV split leads, on the smallest tile that holds the packed rows (study sm120_paged_body_split_20261223).
+_SM120_PAGED_BODY_SPLIT_MAX_UNITS = 64
 # SM120 THD over paged KV, wide D_v < D_qk heads: the query length up to which the 64-row tile holds every query (_sm120_prefers_tile_m_64).
 _SM120_THD_WIDE_SHORT_TILE_M = 64
 # SM120 half dense MHA prefill (_sm120_priced_tiles): choose_split_kv prices every (tile, split) of the general tile and the
@@ -2795,7 +2798,15 @@ def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
         return False
     if facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask:
         return False
-    return (facts.causal and facts.h_q // facts.h_kv in (4, 8, 16)) or facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q
+    g = facts.h_q // facts.h_kv
+    if (facts.causal and g in (4, 8, 16)) or facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q:
+        return True
+    if not (facts.causal and 64 % g != 0 and g <= 16):
+        return False
+    # A whole non-dividing group (64 // G tokens per tile) pays for a part-empty last tile; past 63 query rows that costs more
+    # than packing saves unless the packed launch fits one wave.
+    launch = _split_launch(caps, facts, 64, 64, 1, g)
+    return facts.s_q < 64 or launch.q_tiles * launch.heads_q * facts.b < (facts.device_sm_count or 0)
 
 
 def _sm120_paged_thd_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
@@ -2833,6 +2844,21 @@ def _sm120_paged_dense_q_prefill_split(caps: Capabilities, facts) -> bool:
         and facts.kv_dtype in (None, facts.dtype)
         and _selected_d_shape(caps, facts) not in _SM120_WIDE_F16_FLAVORS | {_SM120_D256_FLAVOR}
     )
+
+
+def _sm120_paged_body_split(facts, prefill_split: List[SdpaFwdKnobs]) -> Optional[SdpaFwdKnobs]:
+    """The packed split that leads a small plain paged D128 MTP launch off the decode tile, on the smallest packed tile holding the
+    group's rows (the largest when none does) and its narrowest KV tile, else None."""
+    from cudnn.sdpa.placement_table import _sm120_paged_body
+
+    if facts.window_left is not None or facts.has_sink or not (facts.causal and facts.bottom_right) or not _sm120_paged_body("sdpa_fwd_prefill_sm120", facts):
+        return None
+    rows = facts.s_q * (facts.h_q // facts.h_kv)
+    if facts.b * facts.h_kv * _ceil_div(rows, 128) > _SM120_PAGED_BODY_SPLIT_MAX_UNITS:
+        return None
+    packed = [k for k in prefill_split if k.pack_gqa]
+    fits = [k for k in packed if k.tile_m >= rows]
+    return min(fits, key=lambda k: (k.tile_m, k.tile_n)) if fits else max(packed, key=lambda k: (k.tile_m, -k.tile_n), default=None)
 
 
 def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
@@ -4660,6 +4686,8 @@ def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> 
         if own is not None:
             split_lead = [replace(rest[0], split_kv=own.split_kv, sched_policy=own.sched_policy)]
             split_lead = split_lead if sm120_dense_q_split_leads(facts, spec, split_lead[0]) else []
+        body = _sm120_paged_body_split(facts, prefill_split)
+        split_lead = [body] if body is not None else split_lead
         unique = split_lead + rest[:1] + [k for k in prefill_split if k not in split_lead] + rest[1:]
     lead = _sm90_fp8_knob_sets(spec, facts) or _sm90_d128_knob_sets(spec, facts)
     return (lead + [knobs for knobs in unique if knobs not in lead])[:_MAX_SETS_PER_ENGINE]
