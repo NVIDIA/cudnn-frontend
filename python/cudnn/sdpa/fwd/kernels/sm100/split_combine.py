@@ -524,7 +524,8 @@ def _row_sink_logit(sinks, q_lens, head, batch, q_row):
     """The sink logit one row folds: its head's, or -inf (no sink at all) on a PADDED row -- a query row at or past its batch's Q length
     ``q_lens[batch]`` (the dense padded-Q trim), whose O / Stats stay 0 / -inf whatever the sink.  The partials of such a row and of a valid row whose
     every key is masked are the same (every split dead), so the reduction cannot tell them apart without the length."""
-    sink_logit = cutlass.Float32(cutlass.make_array_view(sinks)[head])
+    # Index through the layout: an SM80 graph hands the sink at its declared head pitch.
+    sink_logit = cutlass.Float32(sinks[head])
     if cutlass.const_expr(q_lens is not None):
         padded = cutlass.Int32(q_row) >= cutlass.Int32(_query_length(q_lens, batch))
         sink_logit = cutlass.Float32(arith.select(padded.ir_value(), cutlass.Float32(NEG_INF).ir_value(), sink_logit.ir_value()))
@@ -1918,7 +1919,7 @@ def _combine_packed_kernel(
     # exactly once, in the same stable normalizer as the real split weights.
     sink = neg_inf
     if cutlass.const_expr(sinks is not None):
-        sink = cutlass.Float32(cutlass.make_array_view(sinks)[head])
+        sink = cutlass.Float32(sinks[head])
     if cutlass.const_expr(split_count is not None):
         # A device-chosen count: the attention launch wrote it before this launch (stream order).
         n_splits = cutlass.make_array_view(split_count)[0].to(cutlass.Int32)

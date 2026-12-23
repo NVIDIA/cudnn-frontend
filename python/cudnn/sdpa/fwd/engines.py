@@ -6338,10 +6338,11 @@ def lower_dsl_prefill(
     api._selected_kernel = selected_kernel
     # Per-key K / V scales are bound by the graph's side-scale binding; the SM90 stand-alone execute() has no operand for them.
     api._graph_binds_kv_scale_th = bool(facts.kv_descale_token_head)
-    if facts.thd and lowering_row_name in SM80_KERNEL_ROWS:
+    if lowering_row_name in SM80_KERNEL_ROWS:
         # Graph carriers expose raw storage; the declaration owns the sink's
         # head pitch, independently of the carrier's observed dimensions.
-        api._thd_sink_stride = int(facts.sink_t.get_stride()[1]) if facts.has_sink else None
+        api._sm80_sink_stride = int(facts.sink_t.get_stride()[1]) if facts.has_sink else None
+    if facts.thd and lowering_row_name in SM80_KERNEL_ROWS:
         # No ragged declaration means the port keeps its dense batch pitch.
         api._thd_origin_batch_strides = tuple(
             int(t.get_stride()[0]) if t is not None and getattr(t, "ragged_offset", None) is None and not (facts.has_paged_kv and i in (1, 2)) else None

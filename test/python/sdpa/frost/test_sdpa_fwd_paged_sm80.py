@@ -372,6 +372,26 @@ def test_native_paged_adapter_rebind_replay(
     assert len(observations) == 4
 
 
+@pytest.mark.parametrize("splits", [1, 2])
+@pytest.mark.parametrize("dims", [(64, 64), (128, 128)])
+def test_native_dense_paged_strided_sink(dims, splits, cudnn_handle, monkeypatch):
+    """A dense-Q graph reads the sink at its declared head pitch (three floats here, the gaps NaN), unsplit and through the split combine."""
+    knobs = {cudnn.knob_type.PACK_GQA: 0, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.SCHED_POLICY: 0}
+    test_native_paged_adapter_rebind_replay(
+        (*dims, 16, "HND", "NHD", "br"),
+        torch.bfloat16,
+        False,
+        True,
+        cudnn_handle,
+        monkeypatch,
+        case_index=21,
+        graph_knobs=knobs,
+        split_kv=splits,
+        has_sink=True,
+        sink_stride=3,
+    )
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("graph_mode", [False, True])
 @pytest.mark.parametrize("mask", ["causal", "br_swa"])

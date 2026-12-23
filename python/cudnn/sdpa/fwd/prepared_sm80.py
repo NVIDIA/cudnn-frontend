@@ -69,13 +69,15 @@ def build_spec(api):
     else:
         operands.append(None)
         geometry.append(None)
-    for enabled, count, dtype in (
-        (api.seq_kv_lens_present, api.batch_size + int(api.cu_seq_kv_lens), "int32"),
-        (api.seq_q_lens_present, api.batch_size + int(api.cu_seq_q_lens), "int32"),
-        (api.has_sink, api.h_q, "float32"),
+    # A graph declares the sink's head pitch (_sm80_sink_stride); a standalone carrier must be contiguous.
+    sink_stride = getattr(api, "_sm80_sink_stride", None) or 1
+    for enabled, count, dtype, stride in (
+        (api.seq_kv_lens_present, api.batch_size + int(api.cu_seq_kv_lens), "int32", 1),
+        (api.seq_q_lens_present, api.batch_size + int(api.cu_seq_q_lens), "int32", 1),
+        (api.has_sink, api.h_q, "float32", sink_stride),
     ):
         if enabled:
-            add((count,), (1,), dtype, 4)
+            add((count,), (stride,), dtype, 4)
         else:
             operands.append(None)
             geometry.append(None)
