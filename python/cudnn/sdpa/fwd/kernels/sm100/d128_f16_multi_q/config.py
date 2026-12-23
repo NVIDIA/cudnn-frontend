@@ -555,6 +555,11 @@ class CfgD64:
     PAGED_KV: int = 0
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
+    # Mixed FP8 K/V (half Q): CfgD128's converter warpgroup fields.
+    CONVERT_WARPS: int = 0
+    CONVERT_WARP_BASE: int = 0
+    CONVERT_REGS: int = 0
+    RAW_STAGES: int = 0
     # The batch-invariant class (CfgD128's fields): D64 runs the prefill-optimized class only.
     BI: int = 0
     BI_CHUNK_TILES: int = 0
@@ -568,7 +573,11 @@ def _validate_cfg_d64(cfg: CfgD64) -> None:
         (cfg.DTYPE_QKV in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16), "d64: DTYPE_QKV must be E4M3/E5M2/BF16/FP16"),
         (cfg.DTYPE_QKV <= 1 or cfg.DTYPE_O == cfg.DTYPE_QKV, "d64: DTYPE_O must equal DTYPE_QKV for half input"),
         (cfg.MMA_REGS == cfg.TMALDG_REGS == cfg.TMASTG_REGS == cfg.SCHEDULER_REGS, "d64: MMA/TMALDG/TMASTG/SCHEDULER regs must match"),
-        (cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512, "d64: register budget over 512"),
+        (
+            cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS + cfg.CONVERT_REGS * (cfg.CONVERT_WARPS // 4)
+            <= (65536 // cfg.THREADS_PER_CTA) // 8 * 8 * (cfg.TOTAL_WARPS // 4),
+            "d64: register budget over the launch pool",
+        ),
         (cfg.MMA_REGS % 8 == 0 and cfg.CORRECTION_REGS % 8 == 0 and cfg.SOFTMAX_REGS % 8 == 0, "d64: per-role regs must be multiples of 8"),
         (cfg.CGA_M == cfg.CTA_MMA and cfg.CTA_MMA in (1, 2), "d64 SM100: CGA_M must equal CTA_MMA, and CTA_MMA must be 1 (cga1) or 2 (cga2)"),
         (
@@ -578,7 +587,15 @@ def _validate_cfg_d64(cfg: CfgD64) -> None:
         (cfg.TILES_Q == 2, "d64: TILES_Q must be 2"),
         (cfg.SOFTMAX_WARPGROUPS == 2, "d64: SOFTMAX_WARPGROUPS must be 2"),
         (cfg.CORRECTION_WARPS == 4, "d64: CORRECTION_WARPS must be 4"),
-        (cfg.TOTAL_WARPS == 16 and cfg.THREADS_PER_CTA == 512, "d64: 16 warps / 512 threads"),
+        (
+            cfg.TOTAL_WARPS == 16 + cfg.CONVERT_WARPS and cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS and cfg.CONVERT_WARPS in (0, 4),
+            "d64: 16 warps / 512 threads, plus the converter warpgroup under mixed FP8 K/V",
+        ),
+        (
+            (cfg.CONVERT_WARPS == 4 and cfg.CONVERT_WARP_BASE == 16 and cfg.RAW_STAGES >= 1)
+            == (cfg.DTYPE_KV in (DTYPE_E4M3, DTYPE_E5M2) and cfg.DTYPE_QKV > 1),
+            "d64: the converter warpgroup (warps 16-19) and its raw slots exist exactly for half Q over FP8 K/V",
+        ),
         (cfg.READ_TILE_ARRIVERS == 15, f"d64: expected READ_TILE_ARRIVERS=15, got {cfg.READ_TILE_ARRIVERS}"),
         (
             cfg.TILE_K_HW_BMM1 == (32 if cfg.DTYPE_QKV <= 1 else 16) and cfg.TILE_K_HW_BMM2 == (16 if cfg.PV_BF16 else (32 if cfg.DTYPE_QKV <= 1 else 16)),
@@ -608,6 +625,8 @@ def make_cfg_d64(params: TemplateParams) -> Tuple[CfgD64, TmaIters]:
     _validate_params("d64", params)
     if params.decode_tile:
         raise ValueError("d64: decode_tile selects the decode tile (make_cfg_d64_decode), not the prefill one")
+    if params.dtype_kv not in (-1, DTYPE_E4M3, DTYPE_E5M2):
+        raise ValueError("d64: the multi-Q body widens FP8 K/V only")
     b = bpe(params.dtype_qkv)
     fp8 = params.dtype_qkv <= 1  # E4M3/E5M2 inputs: the FP8 / MXFP8 d128 kernel files at d_flavor=64
     dtype_o = params.dtype_qkv if params.dtype_o < 0 else params.dtype_o
@@ -667,8 +686,12 @@ def make_cfg_d64(params: TemplateParams) -> Tuple[CfgD64, TmaIters]:
         PACK_G=_pack_g(params, CfgD64.TILE_M, partial=False),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
+        DTYPE_KV=params.dtype_kv,
         **_bi_fields(params),
     )
+    cfg = replace(cfg, **_convert_fields(params))
+    if cfg.RAW_STAGES and _d128_smem_bytes(cfg) > _SM100_MAX_DYN_SMEM - _RAW_SMEM_HEADROOM:
+        cfg = replace(cfg, RAW_STAGES=1)
     _validate_cfg_d64(cfg)
     return cfg, _tma_iters(cfg)
 
@@ -877,6 +900,8 @@ def _make_cfg_small_d_sm100(params: TemplateParams, *, tile_k: int) -> Tuple[Cfg
         )
     if params.decode_tile or params.decode_q_tile:
         raise ValueError(f"{tag}: the decode tiles do not consume the small-tile record fields")
+    if params.dtype_kv != -1:
+        raise ValueError(f"{tag}: the small-tile forms read half K/V; FP8 K/V rides the native d64 record's converter warpgroup")
     if params.thd_varlen or params.split_kv != 1 or params.pack_gqa or params.paged_kv or params.epilogue_gate:
         raise ValueError(
             f"{tag}: the small-tile forms serve dense, unsplit, unpaged, non-PackGQA, ungated graphs (global or per-batch Q / KV lengths, the sm107 "

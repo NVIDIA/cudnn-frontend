@@ -856,7 +856,8 @@ def test_sm120_mxfp8_placement_leads_everywhere(over):
 
 @pytest.mark.L0
 def test_sm120_paged_thd_half_placement_properties():
-    """SM120 THD queries over paged K/V on the half general tile. Decode rows trail; short queries lead only unmasked, and at D128
+    """SM120 THD queries over paged K/V on the half general tile. Decode rows lead only packed, unmasked and within the small-launch
+    bound, and a bigger batch never turns their trail into a lead; short queries lead only unmasked, and at D128
     only packed or as a launch small enough to split KV; a bigger batch never turns their trail into a lead; a smaller GPU never
     turns a trail into a lead; and a backend engine measured fast never makes FROST lead where a slower one trails."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
@@ -877,7 +878,10 @@ def test_sm120_paged_thd_half_placement_properties():
             row = [at(engine, s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, window_left=window, has_sink=sink) for b in batches]
             where = f"h{h_q}/{h_kv} kv{s_kv} d{d} window {window} sink {sink} q{q} behind {engine}"
             if q == 1:
-                assert not any(row), f"{where}: a decode row leads"
+                for b, lead in zip(batches, row):
+                    small = b * h_kv <= placement.SM120_PAGED_THD_SQ1_MAX_UNITS.get(d, 0)
+                    assert not lead or (h_q > h_kv and window is None and not sink and small), f"{where} b{b}: a decode row leads"
+                assert row == sorted(row, reverse=True), f"{where}: a bigger batch turns a decode trail into a lead"
             if q <= short:
                 packed_d128 = q <= placement.SM120_PAGED_THD_PACK_WIDE_MAX_SQ and h_q // h_kv >= placement.SM120_PAGED_THD_PACK_WIDE_MIN_GROUP
                 assert not any(row) or (window is None and not sink), f"{where}: a masked short query leads"
@@ -1225,6 +1229,33 @@ def test_sm120_paged_thd_wide_placement_properties():
 
 
 @pytest.mark.L0
+def test_sm120_paged_thd_d256_packed_plan_leads():
+    """SM120 D256 THD queries over paged K/V lead wherever the D256 tile's first plan packs the GQA group under the bottom-right
+    diagonal, short queries included; an unpacked first plan, one-row queries and a top-left diagonal keep the wide rule."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+    d256 = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm120_d256_all_compute")
+    base = dict(has_paged_kv=True, page_size=16, device_cc=(12, 0), device_sm_count=188, thd=True, d_qk=256, d_v=256, s_kv=8192)
+    base.update(backend_lead_engine=8, stats_t=SimpleNamespace(ragged_offset=object()))
+    seen = set()
+    for (h_q, h_kv), s_q, b in itertools.product(((40, 8), (48, 8), (12, 2)), (1, 8, 16, 32), (1, 8, 32)):
+        for over in ({}, dict(bottom_right=False)):
+            facts = _facts(**{**base, "h_q": h_q, "h_kv": h_kv, "s_q": s_q, "b": b, **over})
+            knobs = heuristics._knob_sets(d256, facts)[0]
+            with heuristics.holding_plan(facts, d256, knobs):
+                packed = heuristics.planned_launch(facts).pack_g > 1
+                lead = placement.place(spec, facts) == placement.LEAD
+            where = (h_q, h_kv, s_q, b, over)
+            if s_q > 1 and not over:
+                seen.add(packed)
+                assert lead == packed or (not packed and s_q >= placement.SM120_PAGED_THD_WIDE_MIN_SQ), where
+            else:
+                assert not lead, where
+    assert seen == {True, False}
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 def test_propose_ranks_the_sm120_fp8_row_per_its_band_without_the_flag(monkeypatch, kind):
     """The arm is wired into place(): with recommend mocked and the flag deleted, propose puts the row ahead of the backend
@@ -1465,7 +1496,7 @@ def test_sm90_d128_declined_graphs_trail(monkeypatch, over, want):
 
 
 @pytest.mark.L0
-def test_sm90_bounded_thd_lists_the_multi_q_owner_and_leads_loose_declarations_behind_engine_9():
+def test_sm90_bounded_thd_lists_the_multi_q_owner_and_leads_loose_declarations_behind_engine_9(monkeypatch):
     """A THD graph with shape overrides gets the SM90 multi-Q owner listed; it leads once the declared batch reaches the threshold
     behind the backend engine that pays per declared batch entry, and is monotone in the declared batch."""
     owner = "sdpa_fwd_sm90_d128_multi_q"
@@ -1478,11 +1509,34 @@ def test_sm90_bounded_thd_lists_the_multi_q_owner_and_leads_loose_declarations_b
         assert [p.engine_id for p in plans if not is_backend_block(p)] == [_OFFERED[owner]], plans
         return is_backend_block(plans[-1])
 
+    monkeypatch.setattr(cudnn, "backend_version", lambda: placement.SM90_THD_OVERRIDE_ENG8_BACKENDS[1])
     leads = [order(b, 9) for b in (1, lead_b // 2, lead_b - 1, lead_b, 4 * lead_b)]
     assert leads == sorted(leads) and leads[-1] and not leads[0]
     assert order(lead_b - 1, 9) is False and order(lead_b, 9) is True
     assert order(4 * lead_b, 8) is False
     assert heuristics.propose("A", _facts(b=4 * lead_b, backend_lead_engine=9, **{**graph, "shape_overrides": False}), offered) == []
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("engine", [8, 9])
+def test_sm90_bounded_thd_leads_behind_engine_8_only_on_the_listed_backends(monkeypatch, engine):
+    """Behind engine 8 the multi-Q owner leads bounded THD at every declared batch, only on the backend versions the interim
+    names; elsewhere, and behind engine 9, the declared-batch rule above decides."""
+    owner = "sdpa_fwd_sm90_d128_multi_q"
+    offered = {owner: _OFFERED[owner]}
+    graph = dict(h_q=32, h_kv=8, s_q=1024, s_kv=1024, thd=True, padded=True, shape_overrides=True, device_cc=(9, 0), device_sm_count=132)
+    lo, hi = placement.SM90_THD_OVERRIDE_ENG8_BACKENDS
+    small = placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_B - 1
+
+    def leads(version, b, **over):
+        monkeypatch.setattr(cudnn, "backend_version", lambda: version)
+        plans = heuristics.propose("A", _facts(b=b, backend_lead_engine=engine, **{**graph, **over}), offered)
+        return bool(plans) and is_backend_block(plans[-1])
+
+    inside = [leads(v, b) for v in (lo, hi - 1) for b in (1, small)]
+    assert all(inside) if engine == 8 else not any(inside)
+    assert not any(leads(v, b) for v in (lo - 1, hi) for b in (1, small))
+    assert not leads(lo, 1, shape_overrides=False)
 
 
 @pytest.mark.L0
