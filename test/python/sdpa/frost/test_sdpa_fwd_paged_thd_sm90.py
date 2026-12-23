@@ -41,6 +41,19 @@ def test_origins_decode_splits(dim, heads, q_bound, splits, pack_gqa):
     _check_origins(dim, "bfloat16", "hnd", "token", 1, splits, pack_gqa, kv_bound=1024, q_bound=q_bound, heads_override=heads, allow_sm90=True)
 
 
+@pytest.mark.parametrize(
+    "dim,heads,q_bound,splits,window",
+    [
+        pytest.param(128, 20, 100, 2, None, marks=pytest.mark.L0, id="d128_g5_q100_split2"),
+        pytest.param(256, 28, 40, 1, None, marks=pytest.mark.L1, id="d256_g7_q40"),
+        pytest.param(128, 12, 129, 3, 97, marks=pytest.mark.L1, id="d128_g3_q129_window_split3"),
+    ],
+)
+def test_origins_whole_group_prefill(dim, heads, q_bound, splits, window):
+    """Past the MTP band, a group that does not divide the 64-row tile still packs whole over paged K/V (dead tail rows)."""
+    _check_origins(dim, "bfloat16", "hnd", "token", 1, splits, True, kv_bound=1024, q_bound=q_bound, heads_override=heads, window_left=window, allow_sm90=True)
+
+
 @pytest.mark.L1
 @pytest.mark.parametrize("splits,sink", [(1, 2.0), (4, -3.0)])
 def test_origins_window_and_sink(splits, sink):
