@@ -228,7 +228,7 @@ MIXED_FP8_KV = PARAMS.dtype_kv in (0, 1)
 if PARAMS.dtype_kv not in (-1, 0, 1):
     raise ValueError(f"this body widens FP8 K/V only; dtype_kv={PARAMS.dtype_kv} (NVFP4 K/V is the single-Q body's)")
 KV_STORAGE_DTYPE = (cutlass.Float8E4M3FN if PARAMS.dtype_kv == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE
-from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile
+from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_slab, fp8_slab_lane_offsets
 
 # The converter warpgroup (warps 16-19) exists exactly for mixed FP8 K/V (config._convert_fields), at D128 and D64.
 assert (getattr(CFG, "CONVERT_WARPS", 0) > 0) == MIXED_FP8_KV
@@ -1486,6 +1486,9 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
     leader = (cute.arch.block_idx_in_cluster() & cutlass.Int32(~1 & 0xFFFFFFFF)) if cutlass.const_expr(CFG.CTA_MMA == 2) else cutlass.Int32(0)
     kv_state = PipelineState.start(phase=1)
     raw_state = PipelineState.start(phase=0)
+    # Lane offsets into every K / V slab: fixed for the role's lifetime.
+    k_src0, k_dst0 = fp8_slab_lane_offsets(sK[0], part, CFG.CONVERT_WARPS)
+    v_src0, v_dst0 = fp8_slab_lane_offsets(sV[0], part, CFG.CONVERT_WARPS)
     live = cutlass.Int32(1)
     while live > cutlass.Int32(0):
         mb_kv_copy[raw_state.idx].wait(raw_state.phase)
@@ -1494,7 +1497,7 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
             bars.mb_k_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
             dst = sK[kv_state.idx]
             raw_k = sKV_copy.subview(raw_state.idx * cutlass.Int32(RAW_KV_ELEMS))
-            convert_fp8_smem_tile(replace(dst, base=raw_k), dst, CFG.K_SWZ_BYTES, STORAGE_DTYPE, chunks=CVT_CHUNKS, part=part, parts=CFG.CONVERT_WARPS)
+            convert_fp8_slab(raw_k, k_src0, dst, k_dst0, CFG.K_SWZ_BYTES, STORAGE_DTYPE, CVT_CHUNKS, CFG.CONVERT_WARPS)
             nvvm.fence_proxy("async.shared", space="cta")
             nvvm.bar_warp_sync(cute.arch.FULL_MASK)
             if nvvm.elect_sync():
@@ -1505,7 +1508,7 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
             bars.mb_v_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
             dst = sV[kv_state.idx]
             raw_v = sKV_copy.subview((raw_state.idx + cutlass.Int32(RAW_STAGES)) * cutlass.Int32(RAW_KV_ELEMS))
-            convert_fp8_smem_tile(replace(dst, base=raw_v), dst, CFG.V_SWZ_BYTES, STORAGE_DTYPE, chunks=CVT_CHUNKS, part=part, parts=CFG.CONVERT_WARPS)
+            convert_fp8_slab(raw_v, v_src0, dst, v_dst0, CFG.V_SWZ_BYTES, STORAGE_DTYPE, CVT_CHUNKS, CFG.CONVERT_WARPS)
             nvvm.fence_proxy("async.shared", space="cta")
             nvvm.bar_warp_sync(cute.arch.FULL_MASK)
             if nvvm.elect_sync():
