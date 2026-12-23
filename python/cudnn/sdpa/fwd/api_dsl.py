@@ -2973,8 +2973,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             bi_swap_decode = self.batch_invariant and getattr(getattr(self, "_selected_kernel", None), "decode_q_tile", 0) > 0
             self._not_implemented_error_if(
                 (int(d_qk), int(d_v)) == (256, 256)
-                and ((self.cga != 2 and not bi_swap_decode) or self.gate_desc is not None or (not self.batch_invariant and (self.thd or self.pack_gqa))),
-                "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing",
+                and (
+                    (self.cga != 2 and not bi_swap_decode)
+                    or self.gate_desc is not None
+                    or (not self.batch_invariant and (self.thd or self.pack_gqa or ((major, minor) != (10, 7) and self.split_kv > 1)))
+                ),
+                "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing (unsplit on SM100)",
             )
             self._not_implemented_error_if(
                 (int(d_qk), int(d_v)) == (512, 512) and (self.cga != 2 or self.thd or self.gate_desc is not None),
@@ -2983,10 +2987,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             if self._device_cc == (10, 7):
                 mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512))
             else:
-                mixed_kv_flavors = ((64, 64), (128, 128), (256, 256)) if self.batch_invariant else ((128, 128),)
+                mixed_kv_flavors = ((64, 64), (128, 128), (256, 256))
             self._not_implemented_error_if(
                 major != 10 or (int(d_qk), int(d_v)) not in mixed_kv_flavors,
-                "mixed half-Q/FP8-KV requires SM100/SM103 D128 (D64 and D256 too in the batch-invariant class) or native SM107 D64/D128/D256/D512 prefill",
+                "mixed half-Q/FP8-KV requires SM100/SM103 D64/D128/D256 or native SM107 D64/D128/D256/D512 prefill",
             )
             self._not_implemented_error_if(
                 self._device_cc == (10, 7) and (int(d_qk), int(d_v)) == (64, 64) and self.thd and self.split_kv > 1,

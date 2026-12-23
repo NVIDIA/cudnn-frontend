@@ -3219,11 +3219,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 facts.has_epilogue_gate
                 # The batch-invariant swap-AB decode placement widens FP8 K/V in its converter warps, one CTA per unit.
                 or (knobs is not None and knobs.cga not in (None, 2) and capabilities.implementation != _sm100_bi_swap_owner.NAME)
-                # The batch-invariant lookahead placement takes THD and packed queries over FP8 K/V.
-                or (not capabilities.batch_invariant and (facts.thd or (knobs is not None and knobs.pack_gqa)))
+                # The batch-invariant lookahead placement takes THD, packed and split queries over FP8 K/V.
+                or (
+                    not capabilities.batch_invariant
+                    and (facts.thd or (knobs is not None and (knobs.pack_gqa or (capabilities.sm_lo == 100 and (knobs.split_kv or 1) > 1))))
+                )
             )
         ):
-            return "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing"
+            return "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing (unsplit on SM100)"
         if facts.device_cc == (10, 7) and (facts.d_qk, facts.d_v) == (64, 64) and facts.thd and knobs is not None and (knobs.split_kv or 1) > 1:
             return "native D64 mixed FP8 KV keeps THD execution unsplit"
         binder = cudnn._pybind_module._SdpaThdBinder if facts.thd else cudnn._pybind_module._SdpaDenseBinder
@@ -4187,6 +4190,8 @@ def _sm100_d256_specs():
         tile_ms=frozenset({128}),
         bias=True,
         kv_mask=True,
+        # FP8 K/V widened in the load and store warps; dense, unpacked, unsplit queries outside the batch-invariant class.
+        mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
     )
     swap_ab = replace(
         base,

@@ -102,9 +102,9 @@ elif CFG.DTYPE_QKV == 3:
 if CFG.DTYPE_O != CFG.DTYPE_QKV:
     raise NotImplementedError(f"prefill_sdpa_d256_f16: DTYPE_O={CFG.DTYPE_O} != DTYPE_QKV={CFG.DTYPE_QKV} not yet supported.")
 OUT_STORAGE_DTYPE = STORAGE_DTYPE
-# FP8 K/V (batch-invariant class only): each CTA's load warp TMAs its raw byte half into a local slab (one for K, one for
-# V); the load and store warps widen it exactly into the half KV ring and release it to the leader; o_scale is the graph's
-# per-tensor descale_v (O times it before its one rounding).
+# FP8 K/V: each CTA's load warp TMAs its raw byte half into a local slab (one for K, one for V); the load and store warps
+# widen it exactly into the half KV ring and release it to the leader; o_scale is the graph's per-tensor descale_v (O times
+# it before its one rounding).
 MIXED_FP8_KV = PARAMS.dtype_kv in (0, 1)
 # NVFP4 K/V (batch-invariant class only): the raw slabs hold packed e2m1 bytes (two values each) and each fill brings its
 # E4M3 block scales (D / 16 per key) into a side slab by cp.async on the same barrier; the widening applies them exactly.
@@ -363,8 +363,8 @@ if BI_WALK != 1 and not (BI_SPLIT and SPLIT_KV > BI_WALK > 1):
     raise ValueError("d256 batch-invariant: BI_WALK_CHUNKS walks the chunk split (1 < BI_WALK_CHUNKS < SPLIT_KV)")
 if BI and (CFG.CTA_MMA != 2 or CFG.HALF_FUSED_CORR_SPLIT_P or EPILOGUE_GATE or (BI_SPLIT and CFG.THD_VARLEN)):
     raise ValueError("d256 batch-invariant: the unfused cga2 fold, fused or split over dense Q; no gate")
-if LOW_BIT_KV and not BI:
-    raise ValueError("d256 lookahead: low-bit K/V is wired for the batch-invariant class only")
+if LOW_BIT_KV and not BI and (NVFP4_KV or CFG.THD_VARLEN or CFG.PACK_GQA or SPLIT_KV > 1 or EPILOGUE_GATE):
+    raise ValueError("d256 lookahead: outside the batch-invariant class, low-bit K/V is FP8 over dense, unpacked, unsplit queries")
 if V_SF_SWIZZLED and not (NVFP4_KV and PAGED_KV):
     raise ValueError("d256 lookahead: the swizzled V scale layout needs paged NVFP4 K/V")
 # A slot holds TILE_M rows x TILE_O fp32 as [d // 4][row][d % 4]: a warp's 32 rows read 512 contiguous bytes per float4.

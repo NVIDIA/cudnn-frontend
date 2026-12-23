@@ -251,13 +251,15 @@ def test_nvfp4_conversion_all_encodings(qdtype):
 
 
 _MULTI_Q = "sdpa_fwd_sm100_d128_multi_q"
+# The non-batch-invariant prefill body that widens FP8 K/V at each width.
+_PREFILL_BODY = {64: _MULTI_Q, 128: _MULTI_Q, 256: "sdpa_fwd_sm100_d256_lookahead"}
 
 
 def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed, d=128):
     """Half-Q causal prefill over K/V stored as ``kv_dtype``, and the same graph over the K/V values widened to bf16.
 
-    Returns ``(launch, outputs, widened_outputs, plan)``: ``launch`` runs the FP8 graph's multi-Q plan; the widened graph runs
-    the multi-Q plan with the same name, so both share every knob and every operation after the widening."""
+    Returns ``(launch, outputs, widened_outputs, plan)``: ``launch`` runs the FP8 graph's plan on the width's prefill body; the
+    widened graph runs the plan with the same name, so both share every knob and every operation after the widening."""
     import cudnn
 
     g = torch.Generator(device="cuda").manual_seed(seed)
@@ -312,7 +314,7 @@ def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed, d=128):
         vp.update({tq: q, tk: kk, tv: vv, tlq: lq, tlk: lk, o: out["o"], stats: out["stats"]})
         return (lambda: gr.execute_plan_at_index(vp, ws, index=index)), out, names[index], (gr, ws, kk, vv)
 
-    launch, out, plan, keep = graph(k, v, lambda names: next(i for i, n in enumerate(names) if n.startswith(_MULTI_Q)))
+    launch, out, plan, keep = graph(k, v, lambda names: next(i for i, n in enumerate(names) if n.startswith(_PREFILL_BODY[d])))
     wide_launch, wide, wide_plan, wide_keep = graph(k.to(torch.bfloat16), v.to(torch.bfloat16), lambda names: names.index(plan))
     assert wide_plan == plan
     wide_launch()
@@ -326,11 +328,11 @@ def _multi_q_prefill(kv_dtype, b, s_q, s_kv, hq, hk, page, seed, d=128):
 @pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103 mixed KV")
 @pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"])
 @pytest.mark.parametrize("page", [0, 64], ids=["dense", "paged64"])
-@pytest.mark.parametrize("d", [64, 128], ids=["d64", "d128"])
+@pytest.mark.parametrize("d", [64, 128, 256], ids=["d64", "d128", "d256"])
 def test_multi_q_fp8_kv_stores_the_widened_half_bytes(kv_dtype, page, d):
-    """The multi-Q body's converter warpgroup widens each raw FP8 K/V slot exactly, so its O and Stats bytes equal the same plan
-    over the widened half K/V (independent of the converter). Five KV tiles per query tile refill both raw slots and both half
-    stages; GQA 4, causal, ragged-free."""
+    """The prefill bodies widen each raw FP8 K/V slot exactly (the multi-Q converter warpgroup at D64 / D128, the lookahead
+    pair's load and store warps at D256), so O and Stats bytes equal the same plan over the widened half K/V (independent of
+    the widening). Five KV tiles per query tile refill the raw slots and the half stages; GQA 4, causal, ragged-free."""
     launch, out, wide, plan = _multi_q_prefill(kv_dtype, 2, 640, 640, 8, 2, page, seed=31, d=d)
     for _ in range(3):
         for t in out.values():
