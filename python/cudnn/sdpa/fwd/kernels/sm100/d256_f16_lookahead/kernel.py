@@ -21,8 +21,12 @@ from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 from cudnn.sdpa.fwd.config_common import TemplateParams
+from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead import contract as _sign_contract
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.contract import TEMPLATE_NAME as TEMPLATE_NAME
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.config import bi_lock_words, make_cfg_d256
+
+# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
+RUNTIME_SCALE_SIGN = _sign_contract.RUNTIME_SCALE_SIGN
 
 # The per-graph params are injected as a module global by the loader
 # (api._load_kernel_module) before this body executes; a plain import gets
@@ -378,8 +382,6 @@ SF_SLAB_BYTES = CFG.TILE_N * SF_ROW if NVFP4_KV else 0
 # both meet at named barrier CVT_TAIL_BAR_ID before a V tail is zeroed.
 CVT_WARPS = 2
 CVT_TAIL_BAR_ID = 4
-# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
-RUNTIME_SCALE_SIGN = True
 # The class's per-row key mask (graph input ``key_mask``): every walked tile takes the masked body and ANDs the row's keep
 # words into the band; the walk stays the causal / padding bound, so a row's tile set never depends on mask data.
 KEY_MASK = bool(CFG.KEY_MASK)

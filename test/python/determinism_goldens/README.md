@@ -28,6 +28,43 @@ slots, so the forward now has a refilled raw stage besides the half ring. Forwar
 Not covered: SM103 execution, CGA1 (one raw slot per side), THD Q, and batch invariance across plans with different
 split counts (not expected).
 
+### GDP window calls (2026-12-17 PT)
+
+Window calls of speculative decoding (`num_accepted_tokens`) on the `open_chunk` slots of
+`gated_delta_product(..., call_invariant=True)` and on `GdpBlockFused` (fprop, BF16 rows, FP32 state pool, K=128, V=64,
+three Householder steps). `linear_attention/frost/test_gdp_determinism.py::TestGDP::test_call_invariant_window_calls`:
+three sequences prefilled to tokens 21, 43 and 63, decoded in windows of five drafts of which the next call keeps one,
+three or all tokens (a dropped draft is another token's rows), on permuted slots; the kept rows of four executions from
+fresh slots equal each other and the one `call_invariant` call over the batch. `linear_attention/test_la.py -k "window and gdp"`
+(23 cases): window walks from tokens 0, 21, 22, 43, 63 and 85 with 0 to 20 drafts against the one call's rows, pool
+row and live slot bytes; a packed batch on permuted slots against each sequence alone; window calls mixed with
+one-token steps and a prefill from the kept position; a sequence a call brings no token; the refusals (a count that
+does not lead to the position, a position behind the held tokens, in front of the last call or of the last 64-token
+boundary, a count taken from a window in front of one-token steps, a restart without tokens, a count taken from a
+window in front of calls without counts that restart the slot to the same count); a captured call replayed
+with other positions, counts and rows, on both routes of a window call (a call of at most 8 tokens per sequence on
+average steps its tokens with `gdp_window_step_f16.py`, a longer one replays the open block); the same schedules
+forced down either route against the one call (`test_gdp_open_chunk_window_routes_agree`, 2 and 6 heads). `linear_attention/frost/test_gdp_block_fused.py` (186 cases, the last group on window
+calls): the same properties through the block, where a kept token's convolution rows come from a slot of
+`3 + num_spec_tokens` rows; decode on a slot sized for windows against a three-row slot; a non-finite draft (rows of
+its call may be NaN, never finite and different; every row behind the call that drops it is exact).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B100 (SM100, 148 SMs) | CuTe DSL of the cu134 CI image, torch 2.15.0+cu134 | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 47 passed, 2 skipped |
+| B100 (SM100) | same | `pytest -m L0 linear_attention/test_la.py -k "window and gdp"`; `-k "open_chunk and not window"`; `linear_attention/frost/test_gdp_block_fused.py` | 23 passed; 46 passed; 186 passed |
+| B300 (SM103, 148 SMs) | same | same three commands and the determinism file | 47 passed, 2 skipped; 23; 46; 186 |
+| R100 (SM107, 208 SMs) | same | same | 47 passed, 2 skipped; 23; 46; 186 |
+
+The window tests also pass under the C++ launcher's verify mode on the three devices. A graph built on `graph.gdp`
+whose slot rows, positions or counts are not a slot call's is declined by `gdp_step_frost` before a launch
+(`test_gdp_open_chunk_direct_graph_declines_operands_that_are_not_a_slot_calls`), and a slot call declines
+execute-time shape or stride overrides and operands bound with other extents or another element width than declared, through the map and
+the ordered form of `graph.execute` (`test_gdp_open_chunk_slot_call_declines_overrides_and_storage_it_cannot_trust`);
+both are among the 46. Not covered: stored goldens (the
+tests compare bytes within one device), FP16 rows, a draft that crosses a 64-token block boundary and is dropped
+afterwards (refused), GB200 / GB300.
+
 ### SM107 paged D192/V128 per-tensor FP8 and MXFP8 D64 forward (2026-12-17 PT)
 
 Paged D192/V128 per-tensor FP8 (engine 20561, the D128-family body at its D192 flavor, two CTAs):
@@ -15118,6 +15155,76 @@ eight gradients with eager execution byte for byte over eight successive replays
 The destinations take turns receiving no expert rows. The tests check zero
 routed weight gradients on that rank and zero router gradients on a fully masked
 source. EP2 on SM100, batch invariance and cross-run goldens remain unverified.
+
+## CuTe MoK communication and shared inputs — 2026-12-13 UTC
+
+The CuTe MoK L0 suite ran on two nodes with four GB300 GPUs each (SM103,
+EP8, driver 580.159.03, PyTorch 2.12.0a0+5aff3928d8.nv26.05, CUDA 13.2
+and CuTe DSL 4.8.0). The run used an empty compiled-executor cache,
+`CUBLAS_WORKSPACE_CONFIG=:4096:8` and the package built for this change.
+
+The standard case uses 1,024 tokens per rank, hidden size 1,024, intermediate
+size 512, four local experts and top-4 routing. Six graph cases compare output,
+input and router gradients, all routed and shared weight gradients and the
+optional gate gradient against eager execution as raw bytes. The input and
+routing seeds change in the order 51, 52, 51. The four MXFP8 cases cover
+both Gate/Up context types and both shared weight types. Before graph
+capture, each case records one eager result, then compares seven more
+executions against it while submitting work on a second CUDA stream.
+Separate BF16 reference checks retain their numerical error bounds.
+
+The shared MXFP8 input test compares every gradient using only the rowwise
+pair in forward and only the transposed pair in backward, with and without
+the output gate. The standalone quantizer test checks all four outputs for
+384 × 512 BF16 inputs across eight executions, then isolates and reorders
+whole 128-token tiles. This preserves the 32-element scale groups in both
+layouts. The rowwise-only mode matches the first two outputs byte for byte.
+
+The distributed run used a standalone pytest launcher. All 54 cases passed
+on each rank without skips.
+
+This update changes no golden hashes. The SM100 replay result in the
+support table comes from the earlier single-rank run. This run did not
+check SM100, MoE batch invariance or warm-stress behavior. The API support
+rows remain unverified.
+
+## CuTe MoK forward context recomputation on SM103 — 2026-12-17
+
+The L0 suite compares all backward results byte for byte against a plan
+that saves the full context. `test_recompute_forward_context` alternates
+`None`, `saved.without_routed()` and `None` on one ungated recompute plan.
+It covers BF16, both Gate/Up context precisions crossed with both shared
+precisions for MXFP8 routing, transposed-only quantized input and SiTU-GLU.
+The gated case keeps the shared output and gate and checks the gate gradient.
+
+The split cases in `test_forward_backward` reset and compare every expert's
+FP32 gradient buffers, including combined FC1 and native MXFP8 columnwise
+weights. The independent PyTorch reference checks remain separate.
+`test_cuda_graph` adds BF16 and full MXFP8 recomputation with concurrent
+work during eager replay and changed inputs and routing during graph replay.
+
+At `9195ee73`, the L0 suite ran on eight GB300 GPUs (SM103, EP8, two nodes
+with four GPUs each) with PyTorch 2.12.0a0 (26.05), CUDA 13.2 and CuTe DSL
+4.8.0. Each node started with an empty `MOK_CUTEDSL_CACHE_DIR`. All 62 cases
+passed on each rank (496/496 rank tests, 0 failed, 0 skipped).
+
+This run covers SM103 EP8 recomputation with both `None` and
+`saved.without_routed()`. SM100 recomputation and MoE batch invariance
+remain unverified. No golden hashes changed.
+
+The standalone launcher selected the local CUDA device before invoking
+pytest. To reproduce from `test/python`, run this on each node with a
+common rendezvous address and distinct node ranks. `CUDNN_TEST_NO_ISOLATION=1`
+disables the repository's automatic pytest-xdist worker so torchrun manages
+the rank processes.
+
+```bash
+export MOK_CUTEDSL_CACHE_DIR="$(mktemp -d)"
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_TEST_NO_ISOLATION=1 \
+  torchrun --nnodes=2 --nproc-per-node=4 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  -m pytest -p no:cacheprovider -v --tb=short --maxfail=1 -m L0 moe_ep/cutemok/test_cutemok.py
+```
 
 ## MoE MXFP8 scale-row offsets — 2026-11-21
 

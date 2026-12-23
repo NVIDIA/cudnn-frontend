@@ -112,7 +112,12 @@ import cuda.bindings.driver as _cuda_driver  # noqa: F401  (cute.compile pulls c
 from dataclasses import dataclass
 
 from cudnn.sdpa.fwd.config_d128_family import d128_family_tmem_layout
+
+from cudnn.sdpa.fwd.kernels.sm100.d128_f16_multi_q import contract as _sign_contract
 from cudnn.sdpa.fwd.kernels.sm100.d128_f16_multi_q.config import SM100_ARCH, TemplateParams, make_cfg_d32, make_cfg_d64, make_cfg_d128
+
+# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
+RUNTIME_SCALE_SIGN = _sign_contract.RUNTIME_SCALE_SIGN
 
 # The template loader (api_dsl._load_kernel_module) injects FROST_TEMPLATE_PARAMS
 # as a module global before this body executes; a plain import falls back to
@@ -785,10 +790,6 @@ if CFG.N_BMM2_CHUNKS not in (1, 2):
 
 
 # === Kernel ===
-
-
-# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
-RUNTIME_SCALE_SIGN = True
 
 
 @cute.kernel
