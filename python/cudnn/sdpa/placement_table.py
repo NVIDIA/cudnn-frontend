@@ -2138,19 +2138,14 @@ TABLE: Dict[Tuple, Entry] = {
     # study sm80_paged_thd_splitpack_20261223 (A100-SXM4-80GB, cuDNN 9.24.0.43 and 9.30.0.32): paged GQA, bottom-right causal, after
     # the SM80 bodies gained THD-Q split and PackGQA; THD-Q context and padded-Q generation cells of each class, 720 train cells
     # (constrained fit on 9.24) and a 252-cell holdout at fresh head pairs, scored once per tier. Twins passed on both tiers:
-    # d128 prefill (changed cells at geomean 0.33-0.68 of the measured default, worst 0.78) and d64 mtp (0.79-0.83). The other classes failed or had a side with
+    # d128 prefill (changed cells at geomean 0.33-0.68 of the measured default, worst 0.78) and d64 mtp. The d64 mtp key holds
+    # sm80_gen_gaps_20261117's entries, which cc 8.6 / 8.9 and f16 borrow, so it stays. The other classes failed or had a side with
     # no changed cell, and keep their entries or the hand rules.
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
         "le", 4.544, "sm80_paged_thd_splitpack_20261223", "q"
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
         "le", 6.5, "sm80_paged_thd_splitpack_20261223", "tiles"
-    ),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", False, "gqa", False): Entry(
-        "ge", 20.049, "sm80_paged_thd_splitpack_20261223"
-    ),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", False, "gqa", True): Entry(
-        "ge", 19.049, "sm80_paged_thd_splitpack_20261223"
     ),
     # study sm80_paged_d64_swa_pcie_20261118 (A100 80GB PCIe 300 W; paged THD-Q d64 sliding-window prefill, 80 train cells per class):
     # with or without a sink, FROST leads from 256 query tokens per request (without a sink, off the tile, from 2^6.5 parallel tiles).
