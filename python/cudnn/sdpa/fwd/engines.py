@@ -7211,7 +7211,7 @@ def _sm90_specs():
     from .kernels.sm90.d128_f16_multi_q.host import lower as d128_lower
     from .kernels.sm90.d128_f16_multi_q.host_fp8 import lower as fp8_lower
     from .kernels.sm90.d192x128_f16_multi_q.host import lower as d192_128_lower
-    from cudnn.sdpa.fwd.config_sm90 import D192_128_FLAVOR, MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY
+    from cudnn.sdpa.fwd.config_sm90 import D192_128_FLAVOR, MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY, MULTI_Q_THD_PACK_GQA
 
     geometries = MULTI_Q_GEOMETRY | MULTI_Q_THD_GEOMETRY
 
@@ -7258,8 +7258,11 @@ def _sm90_specs():
                 tile_ms=frozenset({tile_m}),
                 tile_ns=frozenset({tile_n} | {geometry[0] for geometry in geometries.values()} if owner is _sm90_d128_owner else {tile_n}),
                 tile_ns_by_d_shape=tiles_n,
-                pack_gqa_partial_d_shapes=None,
-                pack_gqas=frozenset({False}),
+                # The multi-Q body packs gcd(G, 64) heads on persistent nonpaged THD at (128, 128) (contract.mismatch).
+                pack_gqa_partial_d_shapes=MULTI_Q_THD_PACK_GQA if owner is _sm90_d128_owner else None,
+                pack_gqa_d_shapes=MULTI_Q_THD_PACK_GQA if owner is _sm90_d128_owner else capabilities.pack_gqa_d_shapes,
+                thd_pack_gqa_d_shapes=MULTI_Q_THD_PACK_GQA if owner is _sm90_d128_owner else capabilities.thd_pack_gqa_d_shapes,
+                pack_gqas=frozenset({False, True}) if owner is _sm90_d128_owner else frozenset({False}),
                 # The D192/V128 body splits dense KV for the shared combine.
                 split_kv_supported=owner is _sm90_d192_128_owner,
                 split_d_shapes=shapes if owner is _sm90_d192_128_owner else capabilities.split_d_shapes,
@@ -7346,6 +7349,10 @@ def _sm90_specs():
         bias=False,
         bias_io_dtype_only=False,
         zero_scale=False,
+        pack_gqas=frozenset({False}),
+        pack_gqa_partial_d_shapes=None,
+        pack_gqa_d_shapes=legacy.pack_gqa_d_shapes,
+        thd_pack_gqa_d_shapes=legacy.thd_pack_gqa_d_shapes,
         declaration_check=_sm90_d128_fp8_owner.declaration_mismatch,
     )
     specs.append(EngineSpec(_sm90_d128_fp8_owner.NAME, fp8, partial(fp8_lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs)))

@@ -4,6 +4,25 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM90 D128 multi-Q persistent THD with PackGQA (2026-12-23 PT)
+
+`sdpa/frost/test_sdpa_fwd_sm90_pack_gqa_thd_determinism.py` (L0) covers `sdpa_fwd_sm90_d128_multi_q` (20541) with
+`TILE_M=128, PACK_GQA=1` through `pygraph.sdpa`: nonpaged THD, 16 Q heads over 2 KV heads (8 heads per tile, 16 tokens
+per tile), O and token-major FP32 Stats. Cells: FP16 and BF16, each causal top-left without sinks and causal
+bottom-right with per-head sinks. Lengths 1100, 64, 0, 1, 777 give more packed units than CTAs, so a CTA claims several. Each cell checks
+replays of the full batch, then compares the raw bytes of every sequence across reordered, duplicated, single and
+partial batches, and checks that inputs are untouched. Forward only.
+`sdpa/frost/test_sdpa_fwd_thd_sm90_pack_gqa.py` is the independent check: each case matches the reference and its packed
+O and Stats equal the unpacked plan's byte for byte (L0: G 2, 4, 6, 8 and 32; L1: G 2, 6, 8 and 16 over five masks).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| H100 NVL (SM90, 132 SMs) | cuDNN 9.30.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 sdpa/frost/test_sdpa_fwd_thd_sm90_pack_gqa.py sdpa/frost/test_sdpa_fwd_sm90_pack_gqa_thd_determinism.py` | 11 passed (4 determinism cells) |
+| H100 NVL (same) | same | `pytest -m "L0 or L1"` over both files and the SM90 THD / D128 suites | all passed, the 20 L1 cases included |
+
+Not covered: goldens (none recorded), batch invariance between packed and unpacked plans beyond the bitwise check above,
+paged KV and score outputs (declined when packing).
+
 ### SM100 D128 multi-Q prefill with FP8 K/V: the converter warpgroup (2026-12-22 PT)
 
 `sdpa_fwd_sm100_d128_multi_q` widens E4M3/E5M2 K/V for FP16/BF16 Q in a fifth warpgroup that reads a ring of raw FP8

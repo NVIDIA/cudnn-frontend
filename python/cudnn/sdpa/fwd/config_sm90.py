@@ -127,8 +127,13 @@ D128_NOT_SERVED = {
 # What the D128 template serves only on its pinned 128 tile: pick_flavor keeps such a declaration on the D512 body
 # unless the caller pins 128 (the batch-invariant class's D128 placement does). Dense-K/V THD, packed or at caller origins.
 D128_PINNED_ONLY = frozenset({"thd"})
-# THD on the multi-Q body shares one persistent loop and epilogue across head widths.
-MULTI_Q_THD_NOT_SERVED = {**{k: v for k, v in D128_NOT_SERVED.items() if k not in ("sink", "window_left", "window_right")}, "bias": "an additive bias"}
+# THD on the multi-Q body shares one persistent loop and epilogue across head widths. It packs GQA heads at the head
+# pairs of MULTI_Q_THD_PACK_GQA only (multi_q_pack_group).
+MULTI_Q_THD_NOT_SERVED = {
+    **{k: v for k, v in D128_NOT_SERVED.items() if k not in ("sink", "window_left", "window_right", "pack_gqa")},
+    "bias": "an additive bias",
+}
+MULTI_Q_THD_PACK_GQA = frozenset({D128_FLAVOR})
 _WIDE_NOT_SERVED = {"thd": "THD (ragged) layouts", **D128_NOT_SERVED, "bias": "an additive bias"}
 # The D192/V128 template splits dense KV for the shared combine.
 D192_128_NOT_SERVED = {feature: label for feature, label in _WIDE_NOT_SERVED.items() if feature != "split_kv"}
@@ -642,6 +647,8 @@ def multi_q_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -
         return f"SM90's multi-Q geometries serve exact (D_QK, D_V) in {sorted(geometry)}; graph has D_QK={facts.d_qk}/D_V={facts.d_v}"
     declared = _graph_declared(facts, pack_gqa, split_kv)
     limits = MULTI_Q_THD_NOT_SERVED if facts.thd else NOT_SERVED[shape]
+    if facts.thd and shape not in MULTI_Q_THD_PACK_GQA:
+        limits = {**limits, "pack_gqa": D128_NOT_SERVED["pack_gqa"]}
     for feature, label in limits.items():
         if feature in declared:
             return f"SM90's 128 x {geometry[shape][0]} tile (the D{shape[0]} multi-Q geometry) does not serve {label}"
@@ -817,6 +824,19 @@ def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, right_widen
 def pack_group(qh_per_kh: int, pack_whole: bool, tile_m: int = TILE_M) -> int:
     """Heads one packed Q tile row-group holds: the whole group under ``pack_whole``, else its largest divisor of the tile."""
     return pack_gqa_group_size(qh_per_kh, tile_m, partial=True, requires_divisible=not pack_whole)
+
+
+def multi_q_pack_group(qh_per_kh: int) -> int:
+    """Heads one packed row-group of the multi-Q body holds under PackGQA: gcd(G, 64), since each 64-row compute warpgroup
+    stores its O as one (heads, 64 / heads) box."""
+    return pack_gqa_group_size(qh_per_kh, 64, partial=True)
+
+
+def multi_q_thd_units(b: int, h_q: int, s_q: int, heads_per_tile: int) -> int:
+    """Work units of a persistent multi-Q THD envelope: (Q tile, packed head, sequence) items of 128 // heads_per_tile
+    tokens over h_q // heads_per_tile packed heads."""
+    tokens = FLAVOR_TILES[D128_FLAVOR][0] // heads_per_tile
+    return b * (h_q // heads_per_tile) * -(-s_q // tokens)
 
 
 # Tiles per merged chunk of the batch-invariant class: 512 keys.

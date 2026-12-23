@@ -1313,6 +1313,9 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     # The SM90 batch-invariant class runs the three-WG body, so it packs as that row does.
     sm90_bi = "sdpa_fwd_sm90_bi"
     assert by_name[sm90_bi].pack_gqa_partial_d_shapes == by_name[native_sm90].pack_gqa_partial_d_shapes
+    # The SM90 multi-Q body packs gcd(G, 64) heads on persistent nonpaged THD at (128, 128) only.
+    sm90_multi_q = "sdpa_fwd_sm90_d128_multi_q"
+    assert by_name[sm90_multi_q].pack_gqa_partial_d_shapes == frozenset({(128, 128)})
     # The SM100 class runs the single-Q body, so it packs as that row does.
     sm100_bi = "sdpa_fwd_sm100_bi"
     assert by_name[sm100_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_single_q"].pack_gqa_partial_d_shapes
@@ -1362,6 +1365,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             "sdpa_fwd_sm107_d512_2x2",
             native_sm90,
             sm90_bi,
+            sm90_multi_q,
             sm100_bi,
             sm107_bi,
             sm120_bi,

@@ -101,6 +101,13 @@ def mismatch(facts, knobs):
             return f"SM90 sdpa_fwd_sm90_d128_multi_q requires TILE_M=128, TILE_N={kv_tile} at D{facts.d_qk}"
         if knobs.cga not in (None, 1):
             return "SM90 sdpa_fwd_sm90_d128_multi_q requires one-CTA clusters"
+        if knobs.pack_gqa:
+            from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_THD_PACK_GQA
+
+            if not facts.thd or facts.has_paged_kv or (facts.d_qk, facts.d_v) not in MULTI_Q_THD_PACK_GQA:
+                return f"SM90 sdpa_fwd_sm90_d128_multi_q packs GQA on nonpaged THD at {sorted(MULTI_Q_THD_PACK_GQA)} only"
+            if facts.has_score_max or facts.has_score_sum_exp:
+                return "SM90 sdpa_fwd_sm90_d128_multi_q stores score outputs unpacked only"
     return None
 
 

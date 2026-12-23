@@ -51,6 +51,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     D64_FP8 as _SM90_D64_FP8,
     MULTI_Q_GEOMETRY as _SM90_MULTI_Q_GEOMETRY,
     MULTI_Q_THD_GEOMETRY as _SM90_MULTI_Q_THD_GEOMETRY,
+    MULTI_Q_THD_PACK_GQA as _SM90_MULTI_Q_THD_PACK_GQA,
     D128_CLAIM_NATURAL as _SM90_D128_CLAIM_NATURAL,
     D128_CLAIM_OFF as _SM90_D128_CLAIM_OFF,
     D128_CLAIM_WORKSPACE_BYTES as _SM90_D128_CLAIM_WORKSPACE_BYTES,
@@ -69,6 +70,8 @@ from cudnn.sdpa.fwd.config_sm90 import (
     declared_features as _sm90_declared_features,
     d128_decline as _sm90_d128_decline,
     head_dims_mismatch as _sm90_head_dims_mismatch,
+    multi_q_pack_group as _sm90_multi_q_pack_group,
+    multi_q_thd_units as _sm90_multi_q_thd_units,
     pack_group as _sm90_pack_group,
     packs_whole_group as _sm90_packs_whole_group,
     pick_flavor as _sm90_pick_flavor,
@@ -6811,7 +6814,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         pending = (
             (self.causal_bottom_right and unpadded and s_q > s_kv, "unpadded bottom-right S_q > S_kv"),
             (self.window_size_left is not None and unpadded and s_q > s_kv, "unpadded sliding-window S_q > S_kv"),
-            (self.pack_gqa and self.thd and not self.paged, "THD PackGQA"),
+            (self.pack_gqa and self.thd and not self.paged and not (persistent_thd and self.flavor in _SM90_MULTI_Q_THD_PACK_GQA), "THD PackGQA"),
         )
         for refused, feature in pending:
             self._not_implemented_error_if(refused, f"{feature} is not yet supported on SM90")
@@ -6882,7 +6885,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         if persistent_thd:
             # THD setup publishes the live tile count and reseeds the claim counter on every replay.
             persistent = True
-            max_units = b * h_q * ((s_q + tile_m - 1) // tile_m)
+            max_units = _sm90_multi_q_thd_units(b, h_q, s_q, _sm90_multi_q_pack_group(h_q // h_kv) if self.pack_gqa else 1)
             self._not_implemented_error_if(max_units + self._persistent_ctas(self.q_desc.device) >= 2**31, "SM90 THD claims must fit positive Int32")
         # A causal record of the walk's rule walks NATURAL unless the caller pinned an order: the stride it may keep
         # then runs a group's Q tiles in one round (D128_PERSISTENT_CAUSAL_WALK's comment). The one-tile record keeps
@@ -7106,6 +7109,10 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         """The Hopper host takes attn_scale in natural units; a plan without the signed body needs it positive."""
         return self.checked_runtime_scale(scale)
 
+    def _multi_q_heads_per_tile(self) -> int:
+        """Heads one Q tile of the persistent multi-Q THD loop packs (config_sm90.multi_q_pack_group), 1 unpacked."""
+        return _sm90_multi_q_pack_group(self.h_q // self.h_kv) if self.pack_gqa else 1
+
     def _persistent_ctas(self, device) -> int:
         """The persistent D128 grid cap: the SMs the plan may use (_device_sm_count: the build's green-context
         partition, else the device). One CTA per SM fits (min_blocks_per_mp=1, 196,704 B of SMEM), and a CTA with no
@@ -7285,9 +7292,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         persistent = getattr(self._k_mod, "THD_PERSISTENT", False)
         rows = _SM90_FLAVOR_TILES[_SM90_D128_FLAVOR][0] if persistent else _SM90_TILE_M
         units = b * self.h_q * ((self.s_q_max + rows - 1) // rows)
+        # PackGQA units are 128 // hpt tokens of h_q // hpt packed heads; the binder bounds each call's grid by them.
+        hpt = self._multi_q_heads_per_tile() if persistent else 1
         if persistent:
-            units = min(units, self._persistent_ctas(self.q_desc.device))
+            units = min(_sm90_multi_q_thd_units(b, self.h_q, self.s_q_max, hpt), self._persistent_ctas(self.q_desc.device))
         return SimpleNamespace(
+            unit_geometry=(rows // hpt, self.h_q // hpt) if hpt > 1 else None,
             q=self._thd_decl(self.q_desc),
             k=self._thd_decl(self.k_desc),
             v=self._thd_decl(self.v_desc),

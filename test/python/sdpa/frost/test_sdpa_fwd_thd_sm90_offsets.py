@@ -78,6 +78,7 @@ def _run_padded_full(
     stats_log2=False,
     multi_q=False,
     packed_kv=False,
+    pack_gqa=False,
 ):
     """Build and execute a padded THD forward graph on the SM90 row; returns the packed Q/K/V,
     the O (and Stats) storage and the per-port geometry. ``stats`` is None, ``"token_major"``
@@ -89,7 +90,7 @@ def _run_padded_full(
     is None, or with ``handles`` the graph, its variant pack, workspace, offset and length tensors
     and token strides, for a caller that re-executes or captures the plan. ``inputs`` gives the packed Q/K/V by port
     instead of random data. ``d_qk`` / ``d_v`` (default the module's D) set the Q/K and V/O head dims; ``stats_log2``
-    asks for base-2 Stats. ``cu_offsets`` declares the lengths as ``cu_seq_len_q/kv`` and binds those same tensors as
+    asks for base-2 Stats. ``pack_gqa`` pins the multi-Q plan's PACK_GQA knob. ``cu_offsets`` declares the lengths as ``cu_seq_len_q/kv`` and binds those same tensors as
     every port's offsets (in tokens, so ``pads`` must be empty). A failure after the plan is built raises ``ExecuteFailed``."""
     assert not (cu_offsets and any(any(p) for p in pads.values())), "cu_seq_len offsets are the packed prefixes"
     dev = "cuda"
@@ -247,9 +248,10 @@ def _run_padded_full(
         from cudnn.engines.manifest import family_for
 
         engine = family_for(g).offered_ids()["sdpa_fwd_sm90_d128_multi_q"]
-        g.create_execution_plan(engine, {cudnn.knob_type.TILE_M: 128})
+        g.create_execution_plan(engine, {cudnn.knob_type.TILE_M: 128, **({cudnn.knob_type.PACK_GQA: 1} if pack_gqa else {})})
         g.select_plan(g.get_execution_plan_count() - 1)
-        assert g.get_engine_and_knobs_at_index(g._plan_index)[0] == engine
+        chosen, knobs = g.get_engine_and_knobs_at_index(g._plan_index)
+        assert chosen == engine and knobs.get(cudnn.knob_type.PACK_GQA, 0) == int(pack_gqa), knobs
     else:
         _select_engine(g, "sdpa_fwd_sm90_f16_three_wg")
     g.check_support()
