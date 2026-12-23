@@ -1601,6 +1601,62 @@ def test_split_fixup_across_fold_segments(d, chunks):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 107), reason="the swap-AB cluster fold is verified on SM100 and SM107")
+@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("sink_value", [None, 2.0], ids=["no_sink", "sink"])
+def test_cluster_fold_matches_the_fixup_split(d, sink_value):
+    """The swap-AB split that folds its chunks inside one cluster launch (CLUSTER_K_REDUCE) stores the bytes of the fused
+    plan and of the two-launch split, for decode and multi-token rows, short and empty KV, with and without a sink; the
+    padded query slots of the shorter steps hold O = +0 and Stats = -inf."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, lengths=(4 * 512, 3 * 512 + 7, 600, 5))
+    sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
+    for label, segments in (
+        ("decode", [(0, 2047, 2048), (1, 1542, 1543), (2, 599, 600), (3, 4, 5)]),
+        ("multi-token", [(0, 2044, 2048), (1, 1541, 1543), (2, 599, 600)]),
+    ):
+        run = _dense(reqs, segments, d, dtype, sink=sink, page=64)
+        knobs = {p: run.g.get_engine_and_knobs_at_index(p)[1] for p in run.plans}
+        fold = [p for p, k in knobs.items() if k.get(cudnn.knob_type.CLUSTER_K_REDUCE, 0) == 1]
+        fixup = [p for p, k in knobs.items() if k.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1 and p not in fold]
+        fused = [p for p in run.plans if p not in fold and p not in fixup]
+        assert fold and fixup and fused, (label, [run.g.get_plan_name_at_index(p) for p in run.plans])
+        reference = run.launch(fused[0])
+        live = [kv_len - q_lo for _, q_lo, kv_len in segments]
+        for plan in fold + fixup:
+            name = run.g.get_plan_name_at_index(plan)
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {name}")
+            for i, n in enumerate(live):
+                for j in range(n, max(live)):
+                    o, st = run.out["row"](i, j)
+                    assert not torch.any(o.contiguous().view(torch.int16)), (label, name, i, j)
+                    assert bool(torch.all(st == float("-inf"))), (label, name, i, j)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the D256 swap-AB placement takes FP8 K/V on SM100 / SM103")
+def test_cluster_fold_leaves_fp8_kv_to_the_scaled_fixup():
+    """FP8 K/V with descale_v keep the two-launch split, whose fixup applies descale_v: no offered plan folds in the
+    cluster, a pinned fold is declined, and over unit V every plan stores O = descale_v."""
+    d, dtype, descale_v = 256, torch.bfloat16, 2.5
+    reqs = [(q, k, torch.ones(v.shape, device="cuda").to(v.dtype)) for q, k, v in _problem(dtype, d, lengths=(1024, 1024), kv_dtype=torch.float8_e4m3fn)]
+    run = _dense(reqs, [(0, 1023, 1024), (1, 1023, 1024)], d, dtype, page=64, descale=(1.0, descale_v))
+    knobs = {p: run.g.get_engine_and_knobs_at_index(p) for p in run.plans}
+    split = [p for p, (_, k) in knobs.items() if k.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1]
+    assert split, [run.g.get_plan_name_at_index(p) for p in run.plans]
+    assert not any(k.get(cudnn.knob_type.CLUSTER_K_REDUCE, 0) for _, k in knobs.values())
+    for plan in run.plans:
+        for key, (o, _) in run.launch(plan).items():
+            assert torch.all(o.float() == descale_v), (run.g.get_plan_name_at_index(plan), key)
+    engine, split_knobs = knobs[split[0]]
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, ValueError, NotImplementedError, RuntimeError), match="CLUSTER_K_REDUCE"):
+        run.g.create_execution_plan(engine, {**split_knobs, cudnn.knob_type.CLUSTER_K_REDUCE: 1})
+        run.g.select_plan(run.g.get_execution_plan_count() - 1)
+        run.g.check_support()
+        run.g.build_plans()
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(256 not in NVFP4_KV_DIMS, reason="the D256 lookahead pair's chunk split: SM100 / SM103")
 @pytest.mark.parametrize("kv", ["bf16", "e4m3", "e4m3_token_head", "nvfp4"])
 def test_d256_lookahead_split_matches_the_fused_rows(kv):

@@ -1328,7 +1328,8 @@ def test_a_session_whose_route_is_refused_holds_no_plan_of_the_drafters_call_beh
     # a row off its chain in the pass of a full chunk, the call's own plan on its chains: the route holds, and both plans are kept
     session = _routed(pass_rows=64)
     of_pass = dict(session.pass_model.provider_table)
-    (norm,) = of_pass["add_norm_quantize"]
+    norm = of_pass["add_norm_quantize"][-1]  # the block's chain: its last row, below the kernel rows a class and a stack have for the block
+    assert norm.key == "torch_ref.add_norm_quantize" and norm.band == "same", "the row this case takes off its chain is the chain's"
     session.pass_model.provider_table = {**of_pass, "add_norm_quantize": [replace(norm, band="bf16_rounding_row", fallback="")]}
     assert session.resolve() is not None and list(session.pass_plans) == [64] and list(session.write_plans) == [63]
     assert loop.off_reference(session.pass_plans[64]) and not loop.off_reference(session.write_plans[63])
@@ -1423,7 +1424,8 @@ def test_a_session_whose_route_is_refused_holds_no_plan_of_a_prompt_pass():
     # a row off its chain in the pass of a full chunk: the route asks nothing of it, and the plan is kept where the plans are resolved
     session = _routed(pass_rows=64)
     of_pass = dict(session.pass_model.provider_table)
-    (norm,) = of_pass["add_norm_quantize"]
+    norm = of_pass["add_norm_quantize"][-1]  # the block's chain: its last row, below the kernel rows a class and a stack have for the block
+    assert norm.key == "torch_ref.add_norm_quantize" and norm.band == "same", "the row this case takes off its chain is the chain's"
     session.pass_model.provider_table = {**of_pass, "add_norm_quantize": [replace(norm, band="bf16_rounding_row", fallback="")]}
     assert session.resolve() is not None and list(session.pass_plans) == [64] and list(session.write_plans) == [63]
     kept = session.pass_plans[64]

@@ -78,9 +78,10 @@ are: the same kernels, the same tokens, a host round trip per block.
 (``qwen_dense/README.md``, "The prompt pass").  Every block of a pass is a reference chain but where a row of the
 family's table serves it: the recurrence of a linear-attention layer, which cuDNN Frontend's operation serves on
 compute capability 10.0 in the provider stacks, the attention layer, which is one call of
-``cudnn.GatedAttentionBlockFwd`` on compute capability 10.0 in the stacks ``native`` and ``fe-entries``, and blocks of
-the MLP and of the head, which run on the decode step's kernel rows on compute capability 10.0 in the stacks
-``native`` and ``fe-entries``.  The table a run prints says which; the route states no speed, and on a provider stack
+``cudnn.GatedAttentionBlockFwd`` on compute capability 10.0 in the stacks ``native`` and ``fe-entries``, the two
+projections of a linear-attention layer and the add + RMSNorm + quantise, which have kernel rows on compute
+capability 10.0 in those two stacks, and blocks of the MLP and of the head, which run on the decode step's kernel
+rows there.  The table a run prints says which; the route states no speed, and on a provider stack
 the tokens of a run on it can differ from the default route's.  The checks
 of a run feed both of their sides by the run's route, so a run on this one makes one check more, the pass check
 (``tie_out.pass_checks``): its passes against decode steps of the reference stack, line by line and byte for byte,
@@ -341,8 +342,9 @@ def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=No
     checks nothing else, included: the pass check (``tie_out.pass_checks``), its passes against decode steps of the
     reference stack on the whole prompt or on its first ``pass_tokens`` tokens.  Its outcome is part of ``passed``;
     it adds no block to the count: a kernel row of a pass is counted where the checks above judge it, in the passes
-    they feed again, and the pass check holds it once more on lines of its own (``blocks of a pass``, ``hand-over``,
-    and ``next token`` where the attention layer of a pass is one kernel call).
+    they feed again, and the pass check holds it once more on lines of its own (``blocks of a pass``, ``gate values``
+    on the row a pass takes by default, ``hand-over``, and ``next token`` where the attention layer of a pass is one
+    kernel call).
 
     Two lines say what comes next before the phases that print nothing for a while (the prompt and the decode loop; the
     checks).  They are printed outside every timed interval, and flushed, so a run through a pipe shows them too."""

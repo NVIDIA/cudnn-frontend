@@ -107,8 +107,8 @@ def select_ftz(compare: str, a: Float32, b: Float32, if_true: Float32, if_false:
 
 @dsl_user_op
 def inverse_router_weight(weight: Float32, *, loc=None, ip=None) -> Float32:
-    """``w > 0.0f ? 1.0f / w : 0.0f`` (``setp.gt.ftz`` + ``rcp.approx.ftz``)."""
-    return select_ftz("gt", weight, Float32(0.0), rcp_ftz(weight, loc=loc, ip=ip), Float32(0.0), loc=loc, ip=ip)
+    """``w != 0.0f ? 1.0f / w : 0.0f`` (``setp.ne.ftz`` + ``rcp.approx.ftz``)."""
+    return select_ftz("ne", weight, Float32(0.0), rcp_ftz(weight, loc=loc, ip=ip), Float32(0.0), loc=loc, ip=ip)
 
 
 def swiglu_bwd_pair(gate: Float32, up: Float32, d_hidden: Float32, limit: Float32, clamped: bool):
@@ -216,6 +216,12 @@ def router_partial(
     return add_ftz(partial, fma_ftz(mul_ftz(inverse_weight, d_hidden_low), hidden_low, high))
 
 
+def router_partial_unscaled(partial: Float32, d_hidden_low: Float32, d_hidden_high: Float32, hidden_low: Float32, hidden_high: Float32) -> Float32:
+    """``partial += dh.x * h.x + dh.y * h.y`` (``dh`` the unscaled dH: the router weight is applied after the
+    dgrad GEMM, in the SwiGLU backward): ``add(partial, fma(dh.x, h.x, dh.y * h.y))``."""
+    return add_ftz(partial, fma_ftz(d_hidden_low, hidden_low, mul_ftz(d_hidden_high, hidden_high)))
+
+
 __all__ = [
     "add_ftz",
     "add_rn",
@@ -230,6 +236,7 @@ __all__ = [
     "neg_ftz",
     "rcp_ftz",
     "router_partial",
+    "router_partial_unscaled",
     "select_ftz",
     "situ_bwd",
     "situ_fwd",

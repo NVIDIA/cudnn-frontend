@@ -115,8 +115,8 @@ def _on_provider_rows(session):
 
 def _routed(sequences, capacity, stack="reference", kernels=False, **more):
     """A session of the tiny model on route ``prompt-pass`` on the CPU, loaded: of the reference stack, or of ``stack``.
-    ``kernels``: its decode step is on provider rows (``_on_provider_rows``); its passes are the reference chains
-    they are on every stack."""
+    ``kernels``: its decode step is on provider rows (``_on_provider_rows``); its passes stay on reference chains
+    alone: on the CPU no kernel row of a pass serves."""
     from model_samples import Session, TextIO
 
     model = _tiny_model()
@@ -200,12 +200,47 @@ def _starting(lines, start):
 
 
 # ---------------------------------------------------------------------- the flag
+def _the_copies_of_the_route(monkeypatch):
+    """What the help text says of the bf16 copies a run on the route keeps beside what its stack holds, with the 27B model:
+    its sentences, their figures counted here as the memory sentence counts them -- the published geometry, the plans
+    of a session on each route on stated device facts, per stack and GPU class -- and rounded to the GiB.  A row of a
+    pass that takes a block off its chain, or puts one back, changes these figures and so the text."""
+    import model_samples
+    from model_samples import blocks
+    from model_samples.qwen_dense import QwenDense
+
+    full, classes = QwenDense(), ((10, 0), (10, 3), (10, 7))
+    text = model_samples.TextIO.synthetic(full.geometry.vocab)
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+
+    def more(stack, cc):
+        monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls(cc, "stated device", 148, 0, 200 << 30)))
+        held = []
+        for route in (ROUTE, "decode-step"):
+            session = model_samples.Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=route)
+            session.plan_table()
+            held.append(full.memory_bytes(1, 600, **session._kept(), **session._paged()))
+        return (held[0] - held[1]) / (1 << 30)
+
+    counted = {(stack, cc): more(stack, cc) for stack in ("native", "fe-entries", "fe-cublas") for cc in classes}
+    assert all(counted[stack, (10, 3)] == counted[stack, (10, 7)] for stack in ("native", "fe-entries")), "one figure for the two classes named together"
+    assert not any(counted["fe-cublas", cc] for cc in classes), "the stack that holds a copy of every weight keeps none more"
+    assert all(counted[stack, (10, 0)] < counted[stack, (10, 3)] for stack in ("native", "fe-entries")), "fewer where more blocks of a pass have rows"
+    native, entries = (tuple(round(counted[stack, cc]) for cc in ((10, 0), (10, 3))) for stack in ("native", "fe-entries"))
+    return (
+        f"with the 27B checkpoint about {native[0]} GiB more on the stack native on compute capability 10.0 and about {native[1]} GiB on 10.3 and 10.7",
+        f"on the stack fe-entries about {entries[0]} GiB and about {entries[1]} GiB",
+        "none on the stack fe-cublas, which holds a copy of every weight",
+    )
+
+
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatch, capsys):
     """``--prompt-route``: the routes are the helper layer's, the default is ``decode-step`` -- a run that does not name the
     flag is the run it always was -- and the ``--help`` text says what the other route is, what serves a pass, what a
-    run on it holds and what it is not for.  A route that is not one of the two is a usage error that names what was
+    run on it holds, the bf16 copies it keeps per stack and GPU class as the memory sentence counts them, and what it
+    is not for.  A route that is not one of the two is a usage error that names what was
     asked.  The route with draft tokens is taken: what it does not serve of such a run is the session's to refuse."""
     import run_options
     from model_samples import loop
@@ -255,8 +290,8 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
         "tokens with --model); the check costs a decode step of the reference stack per held token and sequence; with draft tokens the draft check "
         "holds the same tokens, at a decode step of the run's own stack and a pass of the drafter per held token",
         "unless --prompt-route prompt-pass feeds it in prompt passes",
-        "A run on that route keeps a bf16 copy of every weight a pass multiplies on beside what its stack holds",
-        "about 51 GiB of bf16 copies more on the stack native",
+        "A run on that route keeps a bf16 copy of every weight a reference chain of a pass multiplies on beside what its stack holds",
+        *_the_copies_of_the_route(monkeypatch),
     ):
         assert "".join(sentence.split()) in text, sentence
     assert (MODELS / "qwen_dense" / "README.md").read_text().count("\n## The prompt pass\n") == 1, "the section the help text points at"
@@ -783,7 +818,8 @@ def test_what_a_run_says_of_a_prefill_kernel_follows_the_plan_of_the_pass(monkey
     """The first-token line before the load, by route, and where its words about a prefill kernel come from.  On route
     ``decode-step`` it counts decode steps and says that this route has no prefill kernel.  On route ``prompt-pass`` it
     names the parts of every prompt and what serves the blocks of a pass, read from the plan of the pass
-    (``Session.pass_blocks``): every block a reference chain today.  A row of a pass that leaves its chain changes
+    (``Session.pass_blocks``): in this test's session, of the reference stack, every block a reference chain.  A row
+    of a pass that leaves its chain changes
     the sentence without a change of it -- and not what the sentence is for: one kernel row beside chains, or a
     library call over a copy, leaves blocks of the pass on fallback rows, and the class of the run's record stays
     ``orientation`` until the last of them is gone."""

@@ -69,8 +69,8 @@ class Geometry:
 
     @property
     def pack_gqa_requires_divisible(self):
-        # The D128 flavor packs the whole group when it fits the Q tile; the rows past (128 // G) * G stay dead.
-        return self.d_flavor != 128
+        # The D64 and D128 flavors pack the whole group when it fits the Q tile; the rows past (128 // G) * G stay dead.
+        return self.d_flavor not in (64, 128)
 
     def canonical_knobs(self, knobs):
         return replace(

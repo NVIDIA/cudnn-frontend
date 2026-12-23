@@ -550,18 +550,20 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                 error_code_t::ATTRIBUTE_NOT_SET,
                 "MXFP8 SDPA: Descale_K_T s_scale dimension too small (expected >= " + std::to_string(s_kv_scale) + ")");
 
-            // Validate dimension consistency for SF_V. NOTE: Descale_V is the ROWWISE (along-d) scale of V in the
-            // backward -- the reference math below dequantizes V exactly like K (block_size {1, 32} over the swapped
-            // dims), and both the backend and the FROST MXFP8 rows (sdpa_bwd_sm100_mxfp8, sdpa_bwd_sm107_mxfp8) bind
-            // the rowwise tensor [b, h_v, s_kv_padded(128), d_v_scale_padded(4)]; the ">=" check below passes it.
+            // Validate dimension consistency for SF_V: [b, h_v, s_kv_padded, d_v_scale_padded]. Descale_V is the
+            // ROWWISE (along-d) scale of V in the backward (dP = dO V^T contracts over d), unlike the forward's
+            // columnwise V scale. The forward tensor [b, h_v, s_kv_scale_padded, d_v_padded] has too few rows; with
+            // non-uniform scales the kernel would read its bytes as along-d scales and get dQ / dK wrong.
             auto const& sf_v_dim = descale_v->get_dim();
             RETURN_CUDNN_FRONTEND_ERROR_IF(sf_v_dim[0] != b || sf_v_dim[1] != h_v,
                                            error_code_t::ATTRIBUTE_NOT_SET,
                                            "MXFP8 SDPA: Descale_V batch/head dimensions must match V");
             RETURN_CUDNN_FRONTEND_ERROR_IF(
-                sf_v_dim[2] < s_kv_scale,
+                sf_v_dim[2] < s_kv || sf_v_dim[3] < d_v_scale,
                 error_code_t::ATTRIBUTE_NOT_SET,
-                "MXFP8 SDPA: Descale_V s_scale dimension too small (expected >= " + std::to_string(s_kv_scale) + ")");
+                "MXFP8 SDPA: Descale_V must be the rowwise (along-d) scale of V, dims >= [b, h_v, " +
+                    std::to_string(s_kv) + ", " + std::to_string(d_v_scale) +
+                    "] (the forward's columnwise V scale does not serve the backward)");
             
             // Validate dimension consistency for SF_dO: [b, h_q, s_q_padded, d_v_scale_padded]
             auto const& sf_do_dim = descale_do->get_dim();
