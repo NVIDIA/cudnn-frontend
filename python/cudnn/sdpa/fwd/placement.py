@@ -161,6 +161,12 @@ SM120_PAGED_THD_SQ1_MAX_UNITS (D64 64, D128 32), with the split rule's cache flo
 Server, cuDNN 9.30.0.32, CUDA-graph replay, 416 cells: groups 3-8, b 1-64, KV 1k-64k, page 16). Led cells ran 0.07-0.85 (D64) /
 0.12-0.62 (D128) of the backend's time. Past the bound D64 ran 0.92-1.31 and D128 at 64 units 0.58-2.21; D128 caches under the
 split floor (1k keys) ran faster but stay trailed with the floor.
+The D256 tile leads every bottom-right causal THD launch with s_q > 1 whose first plan packs the GQA group
+(``SM120_PAGED_THD_PACKED_D256``; heuristics._sm120_thd_packed: s_q <= 64, no window or sink, a packed launch of at least 64 units
+or a split), short queries included (study sm120_paged_thd_d256_pack_20261223, RTX PRO 6000 Server, cuDNN 9.30.0.32, CUDA-graph
+replay, 294 cells: groups 3-8, b 1-64, KV 1k-32k, s_q 1-64, page 16). The 109 launches it adds ran 0.26-0.98 of the backend's
+time (geomean 0.41). Unpacked short launches (87 cells) ran 1.00-1.36 and keep the rule below; packed one-row queries ran 0.99-1.14
+and trail.
 Heads past D128 (D192, D192xV128, D256xV128 on the general tile, D256 on the D256 tile) follow ``_sm120_paged_thd_wide_lead``
 (study sm120_paged_thd_wide_20261208, same GPU and backends, 409 / 369 cells: s_q 16-32768, b 1-16, KV 512-131k, windows 128 /
 512 / 1024, sinks). They lead from 64 query rows once the units fill half the SMs; 246 / 214 cells led at 0.30-1.05 of the
