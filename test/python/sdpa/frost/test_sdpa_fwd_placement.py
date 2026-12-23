@@ -1686,6 +1686,22 @@ def test_sm100_thd_mask_free_gqa_places_by_packability_not_length(cc, bounded):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_sm100_paged_window_prefill_keys_a_group_off_the_tile_as_unpacked(cc):
+    """Windowed paged d128 GQA prefill on SM100 / SM103: a group the 128-row tile does not divide keys `gqa_unpacked` even when
+    the row packs it whole with dead tail rows, since the packed class was fit on dividing groups only; a dividing group keys `gqa`."""
+    from cudnn.sdpa import placement_table
+
+    def f(h_q, h_kv):
+        return _facts(b=1, h_q=h_q, h_kv=h_kv, s_q=1024, s_kv=131072, has_paged_kv=True, page_size=16, padded=True, thd=True, window_left=512, device_cc=cc)
+
+    for h_q, h_kv in ((72, 8), (80, 8), (96, 8), (24, 8), (40, 8)):
+        assert placement_table.class_key(_SM100, f(h_q, h_kv))[8] == "gqa_unpacked", (h_q, h_kv)
+    for h_q, h_kv in ((32, 8), (64, 8), (128, 8)):
+        assert placement_table.class_key(_SM100, f(h_q, h_kv))[8] == "gqa", (h_q, h_kv)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("s_q", [8, 25, 26, 128, 2048])
 def test_sm100_thd_mask_free_class_follows_the_first_candidates_packing(cc, s_q):
     """The class reads the row's first FROST candidate: a group 5 graph whose short Q fits one tile (where single-Q could pack
