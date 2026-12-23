@@ -5362,10 +5362,10 @@ and left windows share fixed output ownership and linear delta workspace.
 O/dO_f16 and gradients are FP16 or BF16. Optional FP32 amax_dQ/dK/dV outputs
 are initialized in the existing delta launch and folded by each gradient
 owner; omitted outputs add no reduction work. The amax extension passes
-14 native/strict cases on DGX Spark SM121, including four six-output byte goldens;
+14 native/strict cases on GB10 SM121, including four six-output byte goldens;
 all parent gradient hashes are unchanged. SM120 execution remains unverified.
 No global SF repack or dequantization staging is introduced. DSL 4.8 minimum;
-THD, padding, bottom-right, sinks and bias remain declined. DGX Spark SM121 passes
+THD, padding, bottom-right, sinks and bias remain declined. GB10 SM121 passes
 55 native/strict cases (four byte goldens), 79 per-tensor FP8 regression cases
 and eleven cases per memory/race/synchronization sanitizer. Host admission
 passes 44 MXFP8 checks; SM100/SM120 D128 and D512 compile offline. SM120

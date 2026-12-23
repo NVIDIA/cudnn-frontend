@@ -159,7 +159,7 @@ SQUARE_ONLY_STUDIES = ("sm80_bwd_square_", "sm120_bwd_", "sm120_det_bwd_", "sm80
 """Study name prefixes whose train and holdout timed square graphs only. ``class_key`` excludes squareness (Rule S12: a feature the key does not
 hold), so a non-square graph that one of their entries answers for keeps trailing. A100 under a left window: every square holdout case ran faster
 than the backend, while q < kv ran up to 1.45x slower in the same classes (b12 40/8 d64 q128 kv8960, 7.0 vs 4.8 ms). RTX 5090 (cc 12.0): the
-studies timed s_q == s_kv only, and an earlier single-timing sweep had 2 of 200 non-square d64 / d128 cases above 1.05 of the backend. The DGX Spark
+studies timed s_q == s_kv only, and an earlier single-timing sweep had 2 of 200 non-square d64 / d128 cases above 1.05 of the backend. The GB10
 (cc 12.1) studies are not listed: their entries keep answering for non-square graphs as merged."""
 
 

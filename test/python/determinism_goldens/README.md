@@ -4,10 +4,6 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
-SM121 golden records use the public NVIDIA DGX Spark device label. Runtime-key
-directories retain their original driver-metadata identity; only the readable
-device label is normalized, not the input or output byte hashes.
-
 ### GDP window calls (2026-12-17 PT)
 
 Window calls of speculative decoding (`num_accepted_tokens`) on the `open_chunk` slots of
@@ -144,7 +140,7 @@ plan doing so fails. Packed THD with a sink skips below cuDNN 9.26, and packed T
 | B200 | cuDNN 9.24.0.43, same | same | 12 passed, 6 xfailed, 6 skipped (THD + sink) |
 | B300 (SM103, 1100 W) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
 | DRIVE P2021 (SM100, 68 SMs) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed |
-| DGX Spark (SM121, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` | D64 / D128 dense: 4 passed, 4 xfailed; the 8 THD cells had no plan (now skipped as a named gap) |
+| GB10 (SM121, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` | D64 / D128 dense: 4 passed, 4 xfailed; the 8 THD cells had no plan (now skipped as a named gap) |
 | GB300 (SM103, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` (JUnit) | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
 | VR NVL72 (SM107, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` (JUnit) | 8 passed, 8 xfailed (dSink on engines 17 / 7), 8 skipped (D256: not in the SM107 class) |
 
@@ -1488,7 +1484,7 @@ duplicated batches, CUDA Graph replay, SM counts 1, 8 and 1000 in the planner, T
 keyless-row sink contract, the note-timing and no-fallback checks, FP16 and BF16 at D128 and D64, BF16 with sinks and a
 200-key left window, and `test_non_causal_rows_agree` (unmasked rows across layouts, batch orders, query sub-ranges and
 plans, FP16 / BF16 at D64 / D128). Outputs stayed within the FP64 tolerances above. The class has no split placement, so
-the split-only checks skip. SM121 (DGX Spark) was not run.
+the split-only checks skip. SM121 (GB10) was not run.
 
 From `test/python`, with the SM120 forward suites that share the general body (`test_sdpa_fwd_dsl_sm120.py`,
 `test_sdpa_fwd_paged_sm120.py`, `test_sdpa_fwd_sm120_half_exact_contract.py`, `test_sdpa_fwd_decode_sm120.py`):
@@ -11857,7 +11853,7 @@ The owned SM120 allocation completed normally after these checks.
 autograd, including per-port origins, GQA, bottom-right quiet rows and empty
 sequences. Its L0 single-KV-tile byte checks preserve fixed inputs/upstream
 gradients across fresh storage, concurrent work, B1/B3/B129, duplicates,
-reordering and changed-neighbor capture. On DGX Spark/SM121 (driver 580.142,
+reordering and changed-neighbor capture. On GB10/SM121 (driver 580.142,
 Torch 2.9.0a0+50eac811a6.nv25.09/cu130, cuDNN 9.13.0, DSL 4.8.0/compiler 12.9),
 both FP16/BF16 cases pass recording and fresh-process strict checks, using
 runtime key `d2d1094fc872ddba`. All three gradients match their independent
@@ -11875,13 +11871,13 @@ D512, GQA 6:2, Q17/KV19 crossing two native KV tiles, bottom-right SWA,
 FP16/BF16. The deterministic relay is exercised under fresh allocations,
 repeated calls, CUDA Graph replay, changed neighbors, duplicate/reordered
 sequences and batches 1/3/129. dQ/dK/dV are checked against independent CPU
-FP64 autograd before strict raw-byte comparison. Recorded on SM121 DGX Spark;
+FP64 autograd before strict raw-byte comparison. Recorded on SM121 GB10;
 this fingerprint does not qualify SM120 hardware or low-precision backward.
 
 ### SM120 native per-tensor FP8 backward
 
 `sdpa/frost/test_sdpa_bwd_fp8_sm120.py::test_replay_batch_and_golden` adds six
-SM121/DGX Spark runtime-keyed records for D192/D512 and E4M3/FP16/BF16 gradients.
+SM121/GB10 runtime-keyed records for D192/D512 and E4M3/FP16/BF16 gradients.
 Each checks dQ/dK/dV and amax_dQ/dK/dV/dP with fixed scalar scales and payloads
 across batch reorder/duplication, fresh pointers, changed-dO capture replay,
 and repeated calls. The independent FP8 numerical oracle is checked first.
@@ -11891,14 +11887,14 @@ SM120 hardware and cross-runtime bit identity are not covered.
 ### SM120 native MXFP8 backward
 
 `test_sdpa_bwd_mxfp8_sm120.py::test_replay_batch_and_golden` adds four
-SM121/DGX Spark records for D128/D512 with FP16/BF16 gradients. Input payloads
+SM121/GB10 records for D128/D512 with FP16/BF16 gradients. Input payloads
 and all seven canonical SF tensors are reordered together, including the
 D-plane-major transposed atoms. The checks cover B1/3/4/129, fresh storage,
 repeated calls, changed-payload capture and live SF mutation. The independent
 MXFP8 numerical oracle passes before byte comparisons. SM120 hardware and
 cross-runtime identity remain unverified.
 
-Qualification on 2026-11-10: DGX Spark SM121, driver 580.126.20, Torch
+Qualification on 2026-11-10: GB10 SM121, driver 580.126.20, Torch
 2.9.0a0+50eac811a6.nv25.09/cu130, cuDNN 9.13, DSL 4.8/compiler 12.9.
 The full new suite passes **55 tests, zero skips**, including the four goldens
 in a fresh strict-check process; the existing per-tensor FP8 suite passes
@@ -11934,7 +11930,7 @@ output invariant to adding arbitrary neighbors. Standalone checks also
 require invalid optional bindings to leave outputs and workspace untouched,
 followed by successful execution on the same plan.
 
-Recorded on DGX Spark SM121, driver 580.126.20, Torch
+Recorded on GB10 SM121, driver 580.126.20, Torch
 2.9.0a0+50eac811a6.nv25.09/cu130, cuDNN9.13, DSL4.8/compiler12.9 and
 tvm-ffi0.1.14.post1. SM120 hardware and cross-runtime bit identity remain
 unverified. This extension changes no forward kernel or existing golden.
@@ -11971,7 +11967,7 @@ neighbors under capture. Compact THD repacks inputs and declared offsets as
 a neighbor changes between empty and live; independent physical gaps are not
 part of this existing path's contract. Backward is unsupported by this addition.
 
-DGX Spark (SM121,48SMs), driver580.142/CUDA13.0, Torch2.9.0a0+50eac811a6.nv25.09,
+GB10 (SM121,48SMs), driver580.142/CUDA13.0, Torch2.9.0a0+50eac811a6.nv25.09,
 cuDNN9.13.0, CuTeDSL4.8.0/compiler12.9, tvm-ffi0.1.14.post1, matching native
 FE extension and verified isolated import: **18 passed,35 deselected** when
 recording into a fresh directory (178.53s), followed by **18 passed,35

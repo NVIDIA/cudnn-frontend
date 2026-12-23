@@ -183,7 +183,7 @@ _SM107_THD_LPT_MAX_WAVES = 10
 _SM100_D192_PAIR_ROWS = 512
 _SM100_MEASURED_SMS = 148
 _SM100_D192_LPT_MAX_WAVES = 12
-# DGX Spark (cc 12.1): its SM count, the fallback where the graph facts carry none (the causal NATURAL rule in _sched_points).
+# GB10 (cc 12.1): its SM count, the fallback where the graph facts carry none (the causal NATURAL rule in _sched_points).
 _SM121_MEASURED_SMS = 48
 # The SM90 D128 causal route's CTA count where the facts carry no device (a host without CUDA): an H100 SXM's SM count,
 # the board the route was measured on (config_sm90.D128_ROUTE_MAX_L).
@@ -1884,9 +1884,9 @@ def _sched_points(caps: Capabilities, facts, *, d128: bool = False) -> List[Opti
             and facts.window_left is None
             and int(facts.b) * int(facts.h_q) > int(facts.device_sm_count or _SM121_MEASURED_SMS)
         ):
-            # DGX Spark (cc 12.1: 48 SMs, 24 MiB L2, LPDDR5X): with more (batch, head) streams than SMs the natural walk
+            # GB10 (cc 12.1: 48 SMs, 24 MiB L2, LPDDR5X): with more (batch, head) streams than SMs the natural walk
             # keeps each resident wave on a few heads' K/V, while both LPT walks spread it over as many heads as there
-            # are SMs -- the cc 10.3 d192 rule above, measured here on the d64 / d128 half kernels.  MEASURED on DGX Spark
+            # are SMs -- the cc 10.3 d192 rule above, measured here on the d64 / d128 half kernels.  MEASURED on GB10
             # (cuDNN 9.27.0.42, bf16, bottom-right causal dense prefill, every policy of the 128x128 tile timed
             # round-robin): a 145-cell MHA grid (b 1-16, h 8-32, S 512-8192) and a 320-cell holdout off it (b 3-12,
             # h 12-40, GQA 1 / 4 / 8, S 768-6144); against LPT_L2 first, NATURAL/LPT_L2 ran 0.49x at b*h = 512 and 1.08-1.11x

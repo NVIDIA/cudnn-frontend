@@ -88,7 +88,7 @@
     "cuda_driver": 13000,
     "cudnn": 91300,
     "cutlass": "4.8.0",
-    "gpu": "NVIDIA DGX Spark",
+    "gpu": "NVIDIA GB10",
     "sm": [
       12,
       1

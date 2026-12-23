@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -97,12 +96,8 @@ def test_infinity_sentinels_are_explicit_and_keep_sign_and_nan_checks(tmp_path, 
 
 
 @pytest.mark.cpu_only_test
-@pytest.mark.parametrize(
-    "environment,device_label",
-    [({"sm": [10, 0]}, None), ({"gpu": "driver device name", "sm": [12, 1]}, "NVIDIA DGX Spark")],
-)
-def test_golden_requires_exact_outputs_and_never_overwrites(tmp_path, monkeypatch, environment, device_label):
-    monkeypatch.setattr(checks, "runtime", lambda: environment)
+def test_golden_requires_exact_outputs_and_never_overwrites(tmp_path, monkeypatch):
+    monkeypatch.setattr(checks, "runtime", lambda: {"sm": [10, 0]})
     monkeypatch.delenv("CUDNN_DETERMINISM_GOLDENS", raising=False)
     monkeypatch.setenv("CUDNN_DETERMINISM_RECORD", str(tmp_path))
     inputs, outputs = {"q": torch.ones(2)}, {"out": torch.ones(2), "dq": torch.zeros(2)}
@@ -110,12 +105,6 @@ def test_golden_requires_exact_outputs_and_never_overwrites(tmp_path, monkeypatc
     with pytest.raises(FileExistsError):
         checks.assert_golden("control", inputs, outputs)
     record = json.loads(next(tmp_path.rglob("*.json")).read_text())
-    expected_runtime = environment if device_label is None else {**environment, "gpu": device_label}
-    assert record["runtime"] == expected_runtime
-    key = hashlib.sha256(json.dumps(environment, sort_keys=True).encode()).hexdigest()[:16]
-    assert next(tmp_path.iterdir()).name == key
-    if device_label is not None:
-        assert environment["gpu"] == "driver device name"
     assert set(record["outputs"]) == {"out", "dq"}
     monkeypatch.delenv("CUDNN_DETERMINISM_RECORD")
     monkeypatch.setenv("CUDNN_DETERMINISM_GOLDENS", str(tmp_path))

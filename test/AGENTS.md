@@ -141,7 +141,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 
 - **A regression test must be seen RED.** Restore the old line, confirm the test fails, restore the fix.
 - Gate on capability: skip via `check_support()` failures, `cudnn.backend_version()`, `torch.cuda.get_device_capability()`. Architecture-specific adjustments use device capability, not engine-name suffixes.
-- **Family checks compare a range.** CI `sm120` lanes include DGX Spark (SM 12.1). In `gemm/frost`, branch on `active_family() == "sm120"` (or `120 <= arch < 130`). Detector: `git grep -nE '_current_arch\(\) *== *12[0-9]' test/python/gemm`. A helper that looks for one engine's plan must catch `cudnnGraphNotSupportedError` from `create_execution_plans` (raised when no engine proposes a plan).
+- **Family checks compare a range.** CI `sm120` lanes include GB10 (SM 12.1). In `gemm/frost`, branch on `active_family() == "sm120"` (or `120 <= arch < 130`). Detector: `git grep -nE '_current_arch\(\) *== *12[0-9]' test/python/gemm`. A helper that looks for one engine's plan must catch `cudnnGraphNotSupportedError` from `create_execution_plans` (raised when no engine proposes a plan).
 - When a test uses a local after a guarded import or allocation, raise `pytest.skip.Exception(reason) from None` in the exception handler. Check CodeQL's uninitialized-variable and mixed-returns alerts as well as the workflow.
 - Compare against an independent reference (`*_ref.py` / `*_reference.py`) with dtype-appropriate tolerances.
 - **Scale the tolerance to the tensor:** `TOL * max(|ref|.max(), 1.0)`. GQA dK/dV sum over `h_q/h_kv` heads, so absolute bounds break at larger group sizes. An absolute bound below one unit in the last place of the output dtype at the largest element fails a correctly rounded value on the GPU whose dataset draws it; bound each element by the tolerance or that unit, whichever is larger (`error_beyond_tolerance` in `sdpa/torch/_provider_test_utils.py`).
@@ -252,7 +252,6 @@ checks can pass in both cases.
 
 ## Determinism and batch invariance
 
-- Compute golden runtime keys from the original driver metadata before normalizing device labels for publication. Preserve input/output byte hashes and runtime-key directories when updating labels; detector: `core/test_determinism_utils.py::test_golden_requires_exact_outputs_and_never_overwrites`.
 - The shared comparator checks bytes, names, shapes and dtypes. Clone each result before the next launch. Keep these suites in L0, including stress cases.
 - Name parameter IDs with direction, dtype and shape; report collected cases separately from replay executions. Cover tile/routing boundaries, grouped-head reductions, duplicate sequences, changed neighbors and isolated upstream-gradient sources.
 - Backward batch checks slice fixed upstream gradients with the inputs; never a batch-mean loss. Validate with all gradients.

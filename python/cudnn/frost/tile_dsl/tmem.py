@@ -9,7 +9,7 @@ import cutlass.cute as cute
 
 @cute.jit
 def tmem_alloc(tmem_ptr_i32, num_cols: int, cta_group_kind, is_exclusive: cutlass.Constexpr[bool] = False):
-    # is_exclusive is the SM107 >512-column mechanism (GR100's 576-col
+    # is_exclusive is the sm_107/sm_109 >512-column mechanism (GR100's 576-col
     # TMEM; cute.arch.tmem.is_tmem_allocation_exclusive) — pass True only
     # there.  The kwarg is emitted ONLY on the True branch because FROST's
     # declared cutlass-dsl floor is 4.7.0, whose tcgen05_alloc wrapper does not

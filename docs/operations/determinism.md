@@ -311,7 +311,7 @@ arbitrary user callbacks.
 | `cutemok_forward` / `cutemok_backward` with two expert-parallel ranks | fprop, bprop | BF16 and MXFP8 routed weights | Unsupported | Unverified (replay checked on SM103. SM100 and batch invariance unverified) | Unsupported |
 | Grouped GEMM wrappers (unfused, GLU, dGLU, quant, wgrad) with int64 `padded_offsets` / `offsets_tensor` | fprop, bprop | BF16; MXFP8 E4M3/E8M0 | Unsupported | As with int32 offsets: replay and byte equality with the int32 call verified on SM103 (tested configurations); SM100 unverified | Unverified |
 
-SM120 / SM121: `pygraph.sdpa` with numerical note `BATCH_INVARIANT` is supported on the RTX PRO 6000 (cc 12.0) for the tested configurations, FP16 or BF16 at D64 and D128 ([SM120 batch-invariant SDPA forward](#sm120-batch-invariant-sdpa-forward)); cc 12.1 (DGX Spark) is unverified. `pygraph.sdpa_backward` with `use_deterministic_algorithm` on the FROST SM120 FP16/BF16 fused body repeats bitwise on the RTX PRO 6000 for the tested configurations, a negative `attn_scale` included, with batch isolation verified at the negative scale ([SM120 fused backward with a negative attn_scale](../../test/python/determinism_goldens/README.md#sm120-fp16bf16-fused-backward-with-a-negative-attn_scale-2026-12-14-pt)). The deterministic BF16 backward split also passed [shared-memory refill checks](../../test/python/determinism_goldens/README.md#sm120-backward-stage-refill) at D128 and D256 on cc 12.0. These kernel checks do not establish batch invariance. The other rows were not run on SM120 / SM121.
+SM120 / SM121: `pygraph.sdpa` with numerical note `BATCH_INVARIANT` is supported on the RTX PRO 6000 (cc 12.0) for the tested configurations, FP16 or BF16 at D64 and D128 ([SM120 batch-invariant SDPA forward](#sm120-batch-invariant-sdpa-forward)); cc 12.1 (GB10) is unverified. `pygraph.sdpa_backward` with `use_deterministic_algorithm` on the FROST SM120 FP16/BF16 fused body repeats bitwise on the RTX PRO 6000 for the tested configurations, a negative `attn_scale` included, with batch isolation verified at the negative scale ([SM120 fused backward with a negative attn_scale](../../test/python/determinism_goldens/README.md#sm120-fp16bf16-fused-backward-with-a-negative-attn_scale-2026-12-14-pt)). The deterministic BF16 backward split also passed [shared-memory refill checks](../../test/python/determinism_goldens/README.md#sm120-backward-stage-refill) at D128 and D256 on cc 12.0. These kernel checks do not establish batch invariance. The other rows were not run on SM120 / SM121.
 
 On SM89 (GeForce RTX 4090), the FP16 width-four `cudnn.ops.causal_conv1d_update`
 passed replay, batch-isolation, and golden checks for both output and state.
@@ -1476,7 +1476,7 @@ decode of the same token, permuted, isolated and duplicated batches, every plan 
 PackGQA on dense queries, scheduler order), any SM count the planner reads, repeated launches and CUDA Graph replay, for
 FP16 and BF16 at D64 and D128, bottom-right causal and unmasked (bidirectional), with request lengths that cross many
 128-key tiles, sinks and a left window. Unused paged-pool rows hold NaN in these checks. Outputs stay within the usual
-tolerance of an FP64 reference. Tested on an RTX PRO 6000 Blackwell Server Edition (cc 12.0, 188 SMs); SM121 (DGX Spark) is
+tolerance of an FP64 reference. Tested on an RTX PRO 6000 Blackwell Server Edition (cc 12.0, 188 SMs); SM121 (GB10) is
 unverified.
 
 The class differs from the SM90 and SM100 classes: bytes are not promised across architecture families or across a change
@@ -1493,7 +1493,7 @@ so the pair's gradients are repeatable, not batch invariant.
 deterministic backward offers on that forward's bytes. Each plan stores the same dQ / dK / dV bytes on every launch and
 keeps one sequence's dQ / dK / dV bytes when the other sequences are redrawn. Its gradients match FP64. Cells: dense BSHD
 (three sequences of 640 tokens) and packed THD (700, 257, 1 and 130 tokens), causal, 8 query and 2 KV heads, FP16 and
-BF16, D64 / D128 / D256, with and without a sink. Tested on H200, B200, B300, GB300, VR NVL72 and DGX Spark
+BF16, D64 / D128 / D256, with and without a sink. Tested on H200, B200, B300, GB300, VR NVL72 and GB10
 ([record](../../test/python/determinism_goldens/README.md#batch-invariant-forward-paired-with-the-deterministic-backward-2026-12-15-pt)).
 
 Which plans serve the pair (cuDNN 9.30.0.26):
@@ -1517,7 +1517,7 @@ Gaps:
 - **SM90 packed THD.** `sdpa_bwd_sm90` serves dense graphs only, so packed THD runs on backend engine 6, which passes.
   With a sink this cell has no plan below cuDNN 9.30.0.
 - **SM120 / SM121 packed THD.** No plan: the FROST THD row declines deterministic mode and the backend has no
-  deterministic THD backward on SM8x / SM12x (GitHub #3659). Dense cells pass on DGX Spark (cc 12.1, cuDNN 9.29); the backend
+  deterministic THD backward on SM8x / SM12x (GitHub #3659). Dense cells pass on GB10 (cc 12.1, cuDNN 9.29); the backend
   sink cells xfail on dSink.
 - **SM107** passes at D64 and D128; D256 pairing is unverified. No deterministic FROST row serves packed THD at those
   widths, so THD runs on backend engine 17. The backend sink cells xfail on dSink; the FROST sink cells repeat it.
@@ -1859,7 +1859,7 @@ kernel.
 
 The native E4M3 backward engine assigns each gradient row and column partition
 to one fixed query/key owner. Key owners visit GQA heads in ascending order;
-there are no gradient atomic reductions. The bounded SM121 (DGX Spark) suite
+there are no gradient atomic reductions. The bounded SM121 (GB10) suite
 preserves dQ/dK/dV and all four amax outputs across repeated execution, fresh
 storage, duplicated/reordered batches of 1, 3, 4 and 129 members, and changed
 input capture replay. Six runtime-keyed goldens cover D192 and D512 with
@@ -1874,7 +1874,7 @@ unverified.
 The native block-scaled backward engine uses fixed query/key owners and
 fixed-order GQA accumulation. Canonical rowwise and columnwise scale atoms
 are read from current device storage, without a global scale repack.
-The bounded DGX Spark SM121 checks preserve dQ/dK/dV bytes across replays,
+The bounded GB10 SM121 checks preserve dQ/dK/dV bytes across replays,
 fresh storage, duplicated/reordered batches of 1, 3, 4 and 129 members,
 and changed-payload capture. Captured execution also observes changed
 scale bytes. Four runtime goldens cover D128/D512 with FP16/BF16 gradients.
@@ -1901,7 +1901,7 @@ supported; bias and sink are outside this wide path.
 
 The measured D512 configurations preserve dQ/dK/dV raw bytes across repeat
 execution, fresh pointers, batch reordering/duplication and changed-neighbor
-CUDA Graph replay on SM121 (DGX Spark). Independent native SM120 (RTX 5080)
+CUDA Graph replay on SM121 (GB10). Independent native SM120 (RTX 5080)
 validation also covers the wide deterministic path. These are runtime-specific
 results; they do not guarantee bitwise identity across GPUs or software
 versions, or extend the generally unordered through-D256 THD path above.
@@ -1936,7 +1936,7 @@ replay, batch and capture checks on those four parts, in FP16 and BF16.
 ## SM120 D576 forward
 
 D576/V512 dense, compact THD and paged forward preserves O/Stats bytes in
-the tested FP16/BF16 configurations on DGX Spark (SM121), including half-Q with
+the tested FP16/BF16 configurations on GB10 (SM121), including half-Q with
 FP8 E4M3/E5M2 paged KV. Split count and packing stay fixed across batch
 reordering, duplication and changed-neighbor capture replay. Compact THD
 repacking follows changed lengths; this earlier qualification covered compact
