@@ -178,6 +178,7 @@ def time_fn(fn, num_warmup, num_iters) -> float:
 
 
 HOST = {}  # host-side costs of the cuDNN legs, printed on the META line
+OSS_PLANS = []  # cudnn_oss --oss_plans: (plan, fn) of each built FROST plan in heuristic order, timed like the leg
 
 
 def timed_build(build):
@@ -441,10 +442,37 @@ def setup_cudnn(args, dtype, oss=False, auto=False):
         graph.execute(variant_pack, workspace, handle=handle)
 
     if oss:
-        return fn, f"cudnn_oss plan={_require_python_oss_plan(graph)}"
+        detail = f"cudnn_oss plan={_require_python_oss_plan(graph)}"
+        _collect_oss_plans(args, graph, variant_pack, handle)
+        return fn, detail
     if auto:
         return fn, f"cudnn_auto plan={_built_plan_name(graph)}"
     return fn, f"cudnn {cudnn.backend_version_string()} plan={_built_plan_name(graph)}"
+
+
+def _collect_oss_plans(args, graph, variant_pack, handle):
+    """Queue the first ``args.oss_plans`` FROST plans of the heuristic list, the built default included, for timing after
+    the leg (so the first of them runs warm). A plan that does not build is recorded by name in ``oss_plan_errors``."""
+    if args.oss_plans <= 1:
+        return
+    import cudnn
+
+    for index in range(min(args.oss_plans, graph.get_execution_plan_count())):
+        key = graph.get_plan_name_at_index(index)  # engine[every public knob]
+        if key == "backend_heuristics":  # the backend's own OSS candidate space, not a FROST plan
+            continue
+        try:
+            if index != graph._plan_index:
+                graph.build_plan_at_index(index)
+            workspace = torch.empty(graph.get_workspace_size_plan_at_index(index), device="cuda", dtype=torch.uint8)
+        except cudnn.cudnnGraphNotSupportedError as e:
+            HOST.setdefault("oss_plan_errors", {})[key] = str(e).splitlines()[0][:200]
+            continue
+
+        def run(index=index, workspace=workspace):
+            graph.execute_plan_at_index(variant_pack, workspace, index, handle=handle)
+
+        OSS_PLANS.append((key, run))
 
 
 def _deselect_frost_sdpa(graph):
@@ -607,7 +635,9 @@ def setup_cudnn_fp8(args, cudnn, oss=False, auto=False):
         graph.execute(variant_pack, workspace, handle=handle)
 
     if oss:
-        return fn, f"cudnn_oss fp8 plan={_require_python_oss_plan(graph)}"
+        detail = f"cudnn_oss fp8 plan={_require_python_oss_plan(graph)}"
+        _collect_oss_plans(args, graph, variant_pack, handle)
+        return fn, detail
     if auto:
         return fn, f"cudnn_auto fp8 plan={_built_plan_name(graph)}"
     return fn, f"cudnn fp8 {cudnn.backend_version_string()} plan={_built_plan_name(graph)}"
@@ -1097,6 +1127,13 @@ def main():
     p.add_argument("--num_iterations", type=int, default=20)
     p.add_argument("--num_warmup_iterations", type=int, default=5)
     p.add_argument("--graph_replay", type=int, default=0, metavar="N", help="capture N cuDNN executions per graph and measure warm replay with CUDA events")
+    p.add_argument(
+        "--oss_plans",
+        type=int,
+        default=0,
+        metavar="K",
+        help="cudnn_oss: also time the first K FROST plans of the heuristic list (the default included) and report [[plan, ms], ...] as oss_plans",
+    )
     p.add_argument("--fa4_num_splits", default="auto", help="'auto', or an integer for a fixed split count")
     p.add_argument(
         "--kv_layout",
@@ -1149,11 +1186,17 @@ def main():
     # Build and bind the cuDNN handle on the side stream before capture.
     with torch.cuda.stream(torch.cuda.Stream()) if args.graph_replay else nullcontext():
         fn, detail = SETUPS[args.backend](args, dtype)
+
+        def timed(f):
+            if args.graph_replay:
+                return time_graph_replay(f, args.num_warmup_iterations, args.num_iterations, args.graph_replay)
+            return time_fn(f, args.num_warmup_iterations, args.num_iterations)
+
+        ms = timed(fn)
         if args.graph_replay:
-            ms = time_graph_replay(fn, args.num_warmup_iterations, args.num_iterations, args.graph_replay)
             detail += f" [graph-replay x{args.graph_replay}]"
-        else:
-            ms = time_fn(fn, args.num_warmup_iterations, args.num_iterations)
+        if OSS_PLANS:
+            HOST["oss_plans"] = [[key, round(timed(run), 6)] for key, run in OSS_PLANS]  # heuristic order
         if cudnn_leg:
             HOST["host_exec_us"] = round(time_host_execute(fn), 3)
             HOST.update(_versions())

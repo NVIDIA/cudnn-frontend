@@ -181,6 +181,10 @@ class BenchmarkResult:
     host_build_ms: Optional[float] = None
     host_exec_us: Optional[float] = None
     dsl_version: Optional[str] = None
+    # cudnn_oss rows run with --oss-plans: JSON [[plan, ms], ...] of the first K FROST plans in heuristic order, and
+    # {plan: error} of those that did not build
+    oss_plans: Optional[str] = None
+    oss_plan_errors: Optional[str] = None
 
 
 def attn_mask(phase: str, context_causal: bool, q_tokens: int, kv_len: int, sliding_window_size: Optional[int]) -> str:
