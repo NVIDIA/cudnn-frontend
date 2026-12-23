@@ -120,17 +120,27 @@ def test_pack_forward_determinism(d, splits, g, m, n, dtype):
     test_split_forward_determinism(d, splits, dtype, tile_m=m, tile_n=n, golden_suffix=f"-pack{g}-m{m}-n{n}", pack_gqa=True, heads=(g * 2, 2))
 
 
-def test_standalone_thd_pack_declines(cudnn_handle, monkeypatch):
+@pytest.mark.parametrize("dims", [(128, 128), (256, 256), (512, 512)])
+@pytest.mark.parametrize("pack_gqa,splits", [(True, 1), (False, 3), (True, 3)])
+@pytest.mark.parametrize("graph_mode", [True, pytest.param(False, id="standalone")])
+def test_thd_pack_split_rebind(dims, pack_gqa, splits, graph_mode, cudnn_handle, monkeypatch):
+    """THD Q over paged K/V packs heads and splits KV on every SM80 body; the combine places O / Stats at their ragged origins."""
     from test_sdpa_fwd_paged_sm80 import test_native_paged_adapter_rebind_replay
 
-    with pytest.raises(NotImplementedError, match="PackGQA requires dense Q"):
-        test_native_paged_adapter_rebind_replay(
-            (128, 128, 16, "HND", "NHD", "br_swa"),
-            torch.bfloat16,
-            True,
-            False,
-            cudnn_handle,
-            monkeypatch,
-            case_index=61,
-            pack_gqa=True,
-        )
+    if not graph_mode and (dims != (128, 128) or not (pack_gqa and splits > 1)):
+        pytest.skip("the standalone adapter is covered once")
+    knobs = {cudnn.knob_type.PACK_GQA: int(pack_gqa), cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.SCHED_POLICY: 0}
+    test_native_paged_adapter_rebind_replay(
+        (*dims, 16, "HND", "NHD", "br"),
+        torch.bfloat16,
+        True,
+        graph_mode,
+        cudnn_handle,
+        monkeypatch,
+        case_index=61,
+        graph_knobs=knobs,
+        split_kv=splits,
+        pack_gqa=pack_gqa,
+        has_sink=True,
+        heads=(8, 2),
+    )

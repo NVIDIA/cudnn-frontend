@@ -65,12 +65,15 @@ def pick_flavor(d_qk: int, d_v: int) -> str:
     raise ValueError(f"SM80 SDPA: no flavor envelope covers (D_QK={d_qk}, D_V={d_v}).  Supported envelopes: {dims}.")
 
 
-def default_tile_m(d_qk: int, d_v: int, s_q: int, thd: bool) -> int:
+def default_tile_m(d_qk: int, d_v: int, s_q: int, thd: bool, pack_g: int = 1) -> int:
     """The query tile the adapter runs when the graph requests none; the split-KV cost model reads the same rule.
 
     Smaller CTAs expose more parallelism for short dense queries. At D192, 64 rows also shrink the Q/V shared-memory
-    region. Sixteen rows per warp either way.
+    region. Sixteen rows per warp either way. A packed THD envelope of at most 64 rows (``s_q * pack_g``) at D64 / D128
+    fills one 64-row tile instead of half a 128-row one.
     """
+    if thd and pack_g > 1 and d_qk == d_v and d_qk <= 128 and s_q * pack_g <= 64:
+        return 64
     short_d256 = not thd and d_qk == d_v == 256 and s_q <= 128
     if short_d256 or (not thd and ((d_qk == d_v == 128 and s_q <= 128) or (d_qk == 192 and d_v == 128 and s_q <= 64))):
         return 64
@@ -157,7 +160,7 @@ class TemplateParams:
     has_bias: bool = False
     bias_is_fp32: bool = False
     has_rope: bool = False
-    # Packed varlen (wrapper-only today; the engine row declares thd=False).
+    # Packed varlen Q/K/V/O with cumulative lengths.
     thd_varlen: bool = False
     # Tile-scheduler policy, in the SHARED frost vocabulary
     # (tile_dsl.constants.SCHED_*; the kernel's grid mapping interprets
@@ -197,12 +200,10 @@ def kernel_scale(scale: float) -> float:
 def validate_params(p: TemplateParams) -> None:
     """Raising validator — a failure here means the capability row or the
     adapter lied about what this template can serve (README Rule 2)."""
-    if p.pack_g < 1 or (p.pack_g > 1 and p.thd_varlen):
-        raise ValueError("sm80: PackGQA requires a positive head group and dense Q")
+    if p.pack_g < 1:
+        raise ValueError("sm80: PackGQA requires a positive head group")
     if not 1 <= p.split_kv <= 65535:
         raise ValueError("sm80: split_kv must be in [1, 65535]")
-    if p.split_kv > 1 and p.thd_varlen:
-        raise ValueError("sm80: split-KV currently requires dense Q")
     if p.cu_seq_q_lens and (p.thd_varlen or not p.has_seq_q_lens):
         raise ValueError("sm80: dense cumulative Q lengths require the dense Q-length operand")
     if p.cu_seq_kv_lens and (p.thd_varlen or not p.has_seq_kv_lens):

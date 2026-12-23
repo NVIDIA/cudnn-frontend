@@ -8916,13 +8916,32 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             self._rope_max_s and (self.seq_kv_lens_present or self.seq_q_lens_present),
             "SM80 SDPA: RoPE fusion is dense-unpadded-only",
         )
-        self._not_implemented_error_if(self.pack_gqa and self.thd, "SM80 PackGQA requires dense Q")
         self._value_error_if(not 1 <= self.split_kv <= 65535, "SM80 split_kv must be in [1, 65535]")
         self._not_implemented_error_if(self.split_kv > 1 and max(b, h_qo) > 65535, "SM80 split-KV requires batch and heads each at most 65535")
-        self._not_implemented_error_if(
-            self.split_kv > 1 and self.thd,
-            "SM80 split-KV requires dense Q (dense or paged K/V)",
-        )
+        self._thd_combine_divs = (1, 1)
+        if self.split_kv > 1 and self.thd:
+            self._not_implemented_error_if(b * self.split_kv > 65535, "SM80 THD split-KV requires batch * split_kv at most 65535")
+            # The combine places each final row at its port's origin in whole tokens: ragged offsets divided by the
+            # elements per token, or the cumulative Q lengths. A dense batch pitch has no such form.
+            self._not_implemented_error_if(
+                any(stride is not None for stride in self._thd_origin_batch_strides[3:]),
+                "SM80 THD split-KV places O and Stats rows by ragged offsets or Q lengths, not a dense batch pitch",
+            )
+            divs = []
+            for index, row_elems in (
+                (3, int(self.o_desc.stride[2])),
+                (4, None if self.lse_desc is None else int(self._lse_stride[2] if self._lse_stride else 1)),
+            ):
+                multiplier = self._sm80_origin_multipliers[index]
+                if self._sm80_origin_descs[index] is None or row_elems is None:
+                    divs.append(1)
+                    continue
+                self._not_implemented_error_if(
+                    row_elems % multiplier != 0,
+                    f"SM80 THD split-KV needs the {('O', 'Stats')[index - 3]} ragged-offset multiplier {multiplier} to divide its token stride {row_elems}",
+                )
+                divs.append(row_elems // multiplier)
+            self._thd_combine_divs = tuple(divs)
         self._value_error_if(
             self.softmax_precision is not None,
             "SM80 SDPA has no softmax-precision arm yet (softmax_precision must be unset)",
@@ -8945,7 +8964,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self.flavor_d_qk, self.flavor_d_v = _SM80_FLAVOR_DIMS[self.flavor]
         _, num_warps_default, _ = _SM80_FLAVOR_KNOBS[self.flavor]
         # The shared rule (the split-KV model reads it too); explicit TILE_M requests stay intact.
-        tile_m_default = _sm80_config.default_tile_m(d_qk, d_v, s_qo, self.thd)
+        tile_m_default = _sm80_config.default_tile_m(d_qk, d_v, s_qo, self.thd, h_qo // h_kv if self.pack_gqa else 1)
         self.kernel_tile_m = tile_m_default if self.tile_m is None else int(self.tile_m)
         self.kernel_num_warps = 4 if self.flavor in ("llama", "dsv3", "qwen") and self.kernel_tile_m == 64 else num_warps_default
         if self.flavor not in ("wide512", "mla576") and self.kernel_tile_m in (16, 32):
@@ -9096,7 +9115,9 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             from cudnn.frost.compiled_cache import memo_device
             from cudnn.sdpa.fwd.kernels.sm80.prepared_host import compile_thd_host
 
-            self._sm80_extended_origins = self.paged or self._sm80_origin_geometry is not None or any(s is not None for s in self._thd_origin_batch_strides)
+            self._sm80_extended_origins = (
+                self.paged or self.split_kv > 1 or self._sm80_origin_geometry is not None or any(s is not None for s in self._thd_origin_batch_strides)
+            )
             self._compiled_kernel, self._thd_launch = compile_thd_host(
                 self._k_mod,
                 self.h_q,
@@ -9120,6 +9141,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 max_skv=self.s_k_max if self.paged else 0,
                 ragged_geometry=self._sm80_origin_geometry,
                 origin_batch_strides=self._thd_origin_batch_strides,
+                split_rows=self.s_q_max if self.split_kv > 1 else 0,
+                combine_divs=self._thd_combine_divs,
             )
             self._compile_thd_meta()
             self._logger.debug("compile completed")
@@ -9152,14 +9175,15 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
     def scratch_workspace_bytes(self) -> int:
         """Split partials and packed length metadata use caller-owned scratch."""
         self._ensure_support_checked()
+        partials = 0
+        if self.split_kv > 1:
+            rows = self.split_kv * self.batch_size * self.h_q * self.s_q_max
+            partials = ws_align(rows * self.head_dim_v * 2) + ws_align(rows * 4)
         if self.thd:
             from cudnn.frost.tile_dsl.thd import THD_META_WORDS
 
-            return ws_align(THD_META_WORDS(self.batch_size) * 4)
-        if self.split_kv > 1:
-            rows = self.split_kv * self.batch_size * self.h_q * self.s_q_max
-            return ws_align(rows * self.head_dim_v * 2) + ws_align(rows * 4)
-        return 0
+            return ws_align(THD_META_WORDS(self.batch_size) * 4) + partials
+        return partials
 
     def _execute_thd(
         self,
@@ -9303,6 +9327,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         from cudnn.frost.tile_dsl.thd import THD_META_WORDS
 
         meta = carver.take(THD_META_WORDS(self.batch_size), torch.int32)
+        partials = carver.remaining() if self.split_kv > 1 else None
         b = self.batch_size
         cu_q = meta[b : 2 * b + 1]
         cu_kv = meta[2 * b + 1 : 3 * b + 2]
@@ -9349,6 +9374,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                     if self._sm80_extended_origins
                     else ()
                 ),
+                *((partials.data_ptr() if partials is not None else None,) if self._sm80_extended_origins else ()),
             )
 
     def _check_sm80_origins(self, tensors):

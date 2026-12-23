@@ -114,6 +114,12 @@ def _facts_inference_context(c, s):
         has_paged_kv=True,
         page_size=page,
         k_t=SimpleNamespace(get_stride=lambda: (page * d_qk * c["hkv"], page * d_qk, d_qk, 1)),
+        # THD O at int64 element offsets over a (B, S, H, D) buffer: the ragged origin the SM80 split combine places rows by.
+        o_t=SimpleNamespace(
+            get_stride=lambda: (c["q"] * c["hq"] * d_v, d_v, c["hq"] * d_v, 1),
+            get_ragged_offset_multiplier=lambda: 1,
+            ragged_offset=SimpleNamespace(get_data_type=lambda: cudnn.data_type.INT64),
+        ),
         padded=True,
         thd=True,
         max_total_seq_len_q=int(q_lens.sum()) if c.get("total_q", "exact") == "exact" else None,
@@ -123,6 +129,15 @@ def _facts_inference_context(c, s):
         has_dropout=False,
         right_band_widening=False,
     )
+
+
+def _facts_inference_serving(c, s):
+    """Inference harness cells of both phases in one study: a paged context cell is THD Q (:func:`_facts_inference_context`), any
+    other the padded Q its phase builds (:func:`_facts_inference`). A paged class answers both Q layouts, so a study that fits it
+    times both."""
+    if c.get("phase") == "context" and c.get("layout", s.get("layout")) == "paged":
+        return _facts_inference_context(c, s)
+    return _facts_inference(c, s)
 
 
 def _facts_training(c, s):
@@ -166,7 +181,13 @@ def _facts_recorded(c, s):
     return SdpaGraphFacts(**kw)
 
 
-ADAPTERS = {"inference": _facts_inference, "inference_context": _facts_inference_context, "training": _facts_training, "recorded": _facts_recorded}
+ADAPTERS = {
+    "inference": _facts_inference,
+    "inference_context": _facts_inference_context,
+    "inference_serving": _facts_inference_serving,
+    "training": _facts_training,
+    "recorded": _facts_recorded,
+}
 
 
 def harness_operands(f):

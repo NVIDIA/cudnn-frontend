@@ -85,9 +85,10 @@ def _decode_pack_group(row: str, facts) -> Optional[int]:
     from the packed graphs the studies measured (paged d512 at G = 12-96 ran 5-21x slower than its packed neighbours). The
     row's own heuristics decide it, so the class follows the kernel rather than a shape proxy.
 
-    The SM80 k_prefetch / d256 engines reach the verify depth: THD Q cannot pack or split there (``config_sm80.validate_params``),
-    and paged THD-Q verify ran 1.25-3.3x behind the backend, where the padded-Q graphs sm80_decode_20261112 measured ran packed at
-    0.2-0.5. The SM80 wide engine's THD-Q verify won unpacked (sm80_d576_prefill_20261117: 0.34-0.55); SM90's is unmeasured."""
+    The SM80 k_prefetch / d256 engines reach the verify depth. Their THD Q packs and splits only inside the paged split domain
+    (``heuristics._sm80_paged_thd_split``); elsewhere it runs unpacked and unsplit, and paged THD-Q verify there ran 1.25-3.3x behind
+    the backend, where the padded-Q graphs sm80_decode_20261112 measured ran packed at 0.2-0.5. The SM80 wide engine's THD-Q verify
+    won unpacked (sm80_d576_prefill_20261117: 0.34-0.55); SM90's is unmeasured."""
     depth = 4
     if row == "sdpa_fwd_prefill_sm80":
         from cudnn.sdpa.fwd.kernels.sm80 import half_flavor_contract as sm80_half

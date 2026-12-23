@@ -4,6 +4,25 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM80 THD forward: PackGQA and split-KV (2026-12-23 PT)
+
+The SM80 half forward bodies (`sdpa_fwd_sm80_f16_k_prefetch`, `d256_kv_prefetch`, `wide_cooperative`) now pack GQA heads
+and split KV for THD Q; the split combine writes O and Stats at each sequence's ragged origin. Forward only.
+
+- `sdpa/frost/test_sdpa_fwd_paged_sm80.py::test_native_thd_sink_determinism` gains the `pack` and `pack-split3` cases
+  beside `unpacked`: THD Q, dense and paged (page 16) K/V, D64, GQA 8/2, a sink, causal and a 16-token bottom-right
+  window. Each case checks four replays, an FP64 reference, three reordered / duplicated batch orders with empty
+  sequences under CUDA Graph replay, a changed neighbour, and then the golden.
+- The eight `unpacked` goldens recorded on this runtime equal, output for output, those already recorded under
+  `a29ca37b88513cb6` (A100, cuDNN 9.28, driver 13020): the change leaves the unpacked plan's bytes unchanged.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| A100-PCIE-40GB (SM80, 108 SMs) | cuDNN 9.30.0, torch 2.14.1+cu130, CUDA 13.0, CuTe DSL 4.8.0 (`7a6a3a13719e4329`) | `CUDNN_DETERMINISM_RECORD=<new dir> pytest -p no:randomly -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm80.py::test_native_thd_sink_determinism` | 24 recorded (8 unpacked, 8 pack, 8 pack-split3) |
+| same | same | `pytest -n 4 -m "L0 or L1"` over the 32 SM80 forward files | 2004 passed, 67 skipped |
+
+Not covered: THD pack and split goldens at D128 / D256 / D512, L40S and RTX A6000 goldens, and the backward.
+
 ### SM100 D128 multi-Q prefill with FP8 K/V: the converter warpgroup (2026-12-22 PT)
 
 `sdpa_fwd_sm100_d128_multi_q` widens E4M3/E5M2 K/V for FP16/BF16 Q in a fifth warpgroup that reads a ring of raw FP8
