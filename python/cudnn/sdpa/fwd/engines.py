@@ -1504,6 +1504,19 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
         ):
             # A CGA 1 THD split set lowers onto the single-Q body, which packs the whole group on its D64 and D128 flavors.
             return False
+        if (
+            100 <= capabilities.sm_lo
+            and capabilities.sm_hi < 107
+            and not (capabilities.is_fp8 or capabilities.is_mxfp8)
+            and 64 < max(facts.d_qk, facts.d_v) <= 128
+            and (knobs is None or knobs.cga in (None, 1))
+            and facts.has_paged_kv
+            and not facts.thd
+            and 1 < g
+            and _d128_live_columns(facts.s_q, g, facts.device_cc)
+        ):
+            # A paged decode set within the swap-AB tile's live columns packs the whole group (dead tail columns).
+            return False
         return not (
             100 <= capabilities.sm_lo
             and capabilities.sm_hi < 107
@@ -1557,6 +1570,12 @@ def _sm100_d256_packs_whole(facts) -> bool:
             epilogue_gate=bool(facts.has_epilogue_gate),
         )
     )
+
+
+def _d128_live_columns(s_q: int, group: int, device_cc) -> int:
+    from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+
+    return d128_live_columns(s_q, group, device_cc)
 
 
 def _single_q_packs_whole(facts) -> bool:
