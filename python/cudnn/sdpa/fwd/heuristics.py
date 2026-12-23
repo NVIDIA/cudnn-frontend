@@ -2789,7 +2789,8 @@ def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
         return False
     if facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask:
         return False
-    return (facts.causal and facts.h_q // facts.h_kv in (4, 8, 16)) or facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q
+    g = facts.h_q // facts.h_kv
+    return (facts.causal and (g in (4, 8, 16) or (64 % g != 0 and g <= 16))) or facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q
 
 
 def _sm120_paged_thd_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
