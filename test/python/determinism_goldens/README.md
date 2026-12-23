@@ -341,6 +341,19 @@ zero delta. The dQ case uses independent nonzero K and dS.
 
 This checks stage reuse within a launch. It does not cover SM121, FP16, or batch invariance. No golden hashes changed.
 
+### SM120 per-batch dBias
+
+At B2/H4/Q257/K257, the dense FP16 D64 relay and D128 split (dense FP16,
+dense BF16, causal BF16, and dense BF16 with FP32 dBias) compare each
+example's dQ/dK/dV/dBias with an independent reference and replay with
+fresh outputs and concurrent work. Fully masked rows and causal upper
+triangles stay zero. The BF16 cases check the fp32 reduction's
+flush-to-zero behavior. No golden changed.
+
+| GPU | Runtime | Command from `test/python` | Result |
+| --- | --- | --- | --- |
+| RTX 5070 Laptop (SM120) | cuDNN 9.26, CuTe DSL 4.8.1, PyTorch 2.15.0+cu132 | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsl_sm120.py -k bias_masked_rows` | 5 passed |
+
 ### SM120 FP16/BF16 fused backward with a negative attn_scale (2026-12-14 PT)
 
 `sdpa/frost/test_sdpa_bwd_dsl_sm120.py::test_sdpa_bwd_dsl_sm120_deterministic_bitwise` runs `pygraph.sdpa_backward` with
