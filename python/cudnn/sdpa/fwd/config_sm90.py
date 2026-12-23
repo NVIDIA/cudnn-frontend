@@ -1000,14 +1000,14 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if params.kv_scale_th and (params.dtype_kv in (-1, DTYPE_KV_NVFP4) or params.o_scale or flavor != D512_FLAVOR):
         raise ValueError(f"{name} kv_scale_th needs FP8 K/V without o_scale, on the three-warpgroup body")
     if params.dtype_kv != -1 and (
-        not params.batch_invariant
-        or flavor not in (D512_FLAVOR, D128_FLAVOR)
+        flavor not in (D512_FLAVOR, D128_FLAVOR)
         or (flavor == D512_FLAVOR and (params.head_tile != 128 or 0 < params.page_size < 8))
-        or (flavor == D128_FLAVOR and params.dtype_kv == DTYPE_KV_NVFP4)
+        or (flavor == D128_FLAVOR and (params.dtype_kv == DTYPE_KV_NVFP4 or not params.batch_invariant))
+        or (not params.batch_invariant and (params.dtype_kv == DTYPE_KV_NVFP4 or params.kv_scale_th))
     ):
         raise ValueError(
-            f"{name} low-bit K/V runs the batch-invariant class on the three-warpgroup body at head tile 128 (paged: pages of at least 8) "
-            "or, FP8 only, on the dedicated D128 body"
+            f"{name} low-bit K/V runs on the three-warpgroup body at head tile 128 (paged: pages of at least 8; NVFP4 and per-key "
+            "scales in the batch-invariant class only) or, FP8 in the batch-invariant class, on the dedicated D128 body"
         )
     if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
         raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
