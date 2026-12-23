@@ -12,7 +12,7 @@ from determinism_utils import assert_bitwise, snapshot
 from linear_attention.determinism import pack, sequences
 from linear_attention.test_la import frost_la_unavailable, prepared_kda_graph as _prepared
 
-pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
+pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive(own_device=True), pytest.mark.xdist_group(name="gpu_exclusive")]
 
 
 @pytest.mark.parametrize("key_dim,value_dim", [(64, 128), (128, 64)])

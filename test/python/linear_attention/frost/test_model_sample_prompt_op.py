@@ -35,8 +35,10 @@ weights:
   route with the pass on reference chains is printed beside it for scale.
 
 The attention layer of these passes is on a kernel row too where a row of the gated attention block serves it -- the same
-GPU class, this stack, one sequence and four: every case of these cells there.  A pass then carries both kernel rows,
-and what counts the rows of a pass counts both (``_kernel_rows``, read from the run's own table of a pass): the line
+GPU class, this stack, one sequence and four: every case of these cells there.  A pass then carries both kernel rows
+-- and the norm's, which this stack has on that class, and those of the MLP's and the head's entries where they serve --,
+and what counts the rows of a pass counts every one
+(``_kernel_rows``, read from the run's own table of a pass; ``_judged_rows``, the count the cells of the route take): the line
 ``blocks of a pass`` holds the block's row beside the operation's (and beside the in-projection's, in a pass of at most 32
 rows: counted from the plans of the case's passes), each judged in its band at every call; the
 ids of the pass as the run makes it are held to the other side's on the line ``next token``, one more gated line;
@@ -47,16 +49,24 @@ block of its own session's plans reads it: on this stack no block of a session o
 layer of that pass runs on its reference chain.  The cells of the block itself are in ``test_model_sample_qwen_dense``;
 on the sample's stack, where such a state has the table, they hold a step of several tokens behind a pass on the block.
 
-The cells run where the row serves: the run reads that from the sample's own table -- the GPU class, the stack and the
-head counts the row claims -- and with the CuTe DSL the operation's engine needs.  Elsewhere they skip by the run's own
+The row is the second of its block: the first also runs the conv and the gated norm on their entries
+(``test_model_sample_prompt_layer.py``) and is the default of a pass where both serve, so every session of the route
+here selects this row by an override of the block.  The cells run where the row serves: the run reads that from the
+sample's own table -- the GPU class, the stack and the head counts the row claims -- and with the CuTe DSL the
+operation's engine needs.  Elsewhere they skip by the run's own
 line -- uncovered there, not passing.  What a passing cell shows goes to the routing record (``frost_routing.measured``):
 per case the ratios of the band, the largest ratio of one (sequence, value head) and of one row (printed by the run,
 gated nowhere), the count of parts whose ids are equal and the verdict of the kernel check.  Where the profiler gives
 no records the kernel check of a pass says so, the cell holds the rest and its record reads ``NOT OBSERVED`` -- uncovered
 there, as in the other GPU cells of the sample; records that could not be cut into the calls of a pass fail the cell:
-that is the check's own defect, not the profiler's."""
+that is the check's own defect, not the profiler's.
+
+One case runs without a GPU: the two lines of a run that count the kernel rows of its passes -- ``blocks of a pass`` and
+the line of the passes a run's checks feed again -- are held to the count of the run's own table of a pass, never to a
+number of this module and never to "any count that is whole"."""
 
 import re
+import sys
 
 import pytest
 
@@ -68,6 +78,9 @@ from linear_attention.frost import test_model_sample_qwen_dense as area  # noqa:
 
 BLOCK = "linear_attention.prompt"
 KEY = "fe.gated_delta_net+torch_ref.gdn_chains"
+#: in a program: the session of the route selects the row by an override of the block.  The row stands below the row that
+#: also runs the conv and the gated norm on their entries, which a pass takes where both serve
+OVERRIDE = f"overrides={{{BLOCK!r}: {KEY!r}}}"
 ENTRY = "cudnn.linear_attention.gated_delta_net"
 BYTE_LINES = ("recurrent state", "history", "attention cache", "last rows", "first new token")
 LONGEST = "longest"  # in a case: the tokens per sequence of the longest pass at the run's sequences, by the sample's configuration
@@ -142,9 +155,9 @@ generator = torch.Generator().manual_seed(0)
 drawn = [torch.randint(0, model.geometry.vocab, (longest,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
 common = dict(sequences=SEQUENCES, device="cuda:0", capacity=longest + 2)
 # the session of the route, on the stack of cuDNN Frontend's entries, and one that feeds decode steps on the reference stack
-session = model_samples.Session(model, text, prefill="prompt-pass", stack="fe-entries", **common)
-plain = model_samples.Session(model, text, share=session, stack="reference", **common)
-try:
+try:  # the override of a row is held where the session is made: a class the row does not serve ends here, in the sample's own words
+    session = model_samples.Session(model, text, prefill="prompt-pass", stack="fe-entries", {override}, **common)
+    plain = model_samples.Session(model, text, share=session, stack="reference", **common)
     say(session.plan_table([plain]))
     of_pass = session.pass_plan(session.pass_chunk)
     say(census.table(of_pass))
@@ -175,6 +188,10 @@ for calls in CASES:
         position += tokens
     rows = sorted({{name for size in sizes for name, row in session.pass_plan(size).rows.items() if row.band != "same"}})
     say(f"[op] case rows: the plans of its passes have {{len(rows)}} kernel rows ({{', '.join(rows)}})")
+    # ... and the blocks of its first pass -- the one the case traces -- that are operations with an engine of their own: what the kernel line counts
+    first = next(iter(loop.prompt_chunks(0, calls[0], session.pass_chunk, session.pass_model.page)))[1]
+    engines = sorted(name for name, block in session.pass_plan(first).items() if any(kernel.relation == "engine" for kernel in block.kernels)) if first > 1 else []
+    say(f"[op] case engines: the plan of its first pass has {{len(engines)}} blocks with an engine of their own ({{', '.join(engines)}})")
     say(f"[op] case end ({{time.perf_counter() - began:.0f}} s, not a time of the pass)")
     passed = passed and against.ok
     unobserved = unobserved or against.unobserved
@@ -213,14 +230,19 @@ full = model.pass_model().chunk(SEQUENCES)
 say(f"[op] the longest pass: {{full}} tokens per sequence, {{full * SEQUENCES:,}} rows")
 generator = torch.Generator().manual_seed(0)
 prompts = [torch.randint(0, model.geometry.vocab, (full,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
-common = dict(sequences=SEQUENCES, device="cuda:0", capacity=full + 2, prefill="prompt-pass", stack="fe-entries")
+common = dict(sequences=SEQUENCES, device="cuda:0", capacity=full + 2, prefill="prompt-pass", stack="fe-entries", {override})
 # two sessions of the route on the stack of cuDNN Frontend's entries, on one load: passes of the family's size, and of SMALLER_ROWS rows
-session = model_samples.Session(model, text, **common)
-smaller = model_samples.Session(model, text, share=session, pass_rows=SMALLER_ROWS, **common)
-try:
+try:  # the override of a row is held where the session is made
+    session = model_samples.Session(model, text, **common)
+    smaller = model_samples.Session(model, text, share=session, pass_rows=SMALLER_ROWS, **common)
     say(session.plan_table([smaller]))
     of_pass = session.pass_plan(session.pass_chunk)
     say(census.table(of_pass))
+    # the kernel rows of the plans of both sizes, and the blocks of the one pass with an engine of their own: what the lines below are held to
+    for plan, size in ((of_pass, full), (smaller.pass_plan(smaller.pass_chunk), smaller.pass_chunk)):
+        say(f"[op] the plan of a pass of {{SEQUENCES}} x {{size}} tokens has {{sum(row.band != 'same' for row in plan.rows.values())}} kernel rows")
+    engines = sorted(name for name, block in of_pass.items() if any(kernel.relation == "engine" for kernel in block.kernels))
+    say(f"[op] the plan of a pass of {{SEQUENCES}} x {{full}} tokens has {{len(engines)}} blocks with an engine of their own ({{', '.join(engines)}})")
 except NotImplementedError as error:
     say(f"[op] SKIP {{error}}")
     raise SystemExit(0)
@@ -255,7 +277,8 @@ def _passes(sequences, cases, layers=LAYERS, which=""):
     stack ``fe-entries`` and through decode steps of the reference stack, on one load, in a fresh interpreter
     (``PASS_PROGRAM``): the run's lines.  ``which`` names the run in the routing record beside its sequences."""
     key = f"model sample qwen_dense prompt pass on the operation, {sequences} sequence{'s' if sequences > 1 else ''}{which}, stack fe-entries"
-    fields = dict(sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=LONGEST, row_or_skip=_row_or_skip("[op]"), kernel_rows=KERNEL_ROWS)
+    fields = dict(sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=LONGEST, row_or_skip=_row_or_skip("[op]"), override=OVERRIDE)
+    fields["kernel_rows"] = KERNEL_ROWS
     return area._program(PASS_PROGRAM, "[op]", key, "run of prompt passes on the operation", **fields)
 
 
@@ -267,10 +290,13 @@ def _resolved(out, cases):
 
 
 def _kernel_rows(out):
-    """The kernel rows of the passes of a run, read from its own table of a pass: the row of the operation -- a run without
-    it ends in the sample's ``SKIP`` -- and, where the table names the gated attention block for the attention layer,
-    the row of that block."""
-    return [BLOCK] + ([OTHER] if area._pass_has_the_block(out.splitlines()) else [])
+    """The kernel rows of the passes of a run, read from its own table of a pass, in the table's order: the norm's row where
+    the run's stack has it, the row of the operation -- a run without it ends in the sample's ``SKIP`` -- and, where the
+    table names the gated attention block for the attention layer, the row of that block."""
+    lines = out.splitlines()
+    rows = area._pass_kernel_rows(lines)  # the norm's row, where the table names it, and the operation's
+    assert BLOCK in rows, f"the run's table of a pass names the row of the operation; its kernel rows: {rows}"
+    return [*rows] + ([OTHER] if area._pass_has_the_block(lines) else [])
 
 
 def _rows_text(rows):
@@ -320,6 +346,41 @@ def _planned_rows(out, of, tag="[op]"):
     names = found.group(2).split(", ") if found.group(2) else []
     assert int(found.group(1)) == len(names) == len(set(names)) and BLOCK in names, found.group(0)
     return names
+
+
+def _judged_rows(lines, rows, stack="fe-entries"):
+    """The count of kernel rows a pass of ``rows`` rows of a run is judged in, as the cells of the prompt route take it
+    (``area._pass_judged_rows``): the kernel rows of the run's own table of a pass -- the row of the operation, the norm's
+    where the stack has it, the gated attention block where the table names it for the attention layer, the blocks of the
+    MLP and of the head it names on a kernel row -- and the rows of the two projections by what the table names for them
+    and by the rows of the pass (the in-projection's entry in a pass of up to 32 rows and the graph behind it; the
+    graph of the out-projection from 64 rows).  The MLP's gate / up's entry is among the blocks the table names, at
+    every row count of a pass.  Read from the run's
+    lines, so it follows the table; a line of the run that counts its kernel rows is held to it and to no number of
+    this module."""
+    on_rows = area._pass_kernel_rows(lines)
+    assert BLOCK in on_rows, f"the run's table of a pass names the row of the operation; its kernel rows: {on_rows}"
+    with_library, behind = area._pass_has_the_library_row(lines), area._pass_rows_behind(lines)
+    return area._pass_judged_rows(on_rows, with_library, stack, rows, area._pass_has_the_block(lines), behind, area._pass_graph_blocks(lines))
+
+
+def _every_row_inside(line, rows, of=""):
+    """Whether a ``blocks of a pass`` line says that every kernel row of the passes (``of``: of which size) is inside its
+    band: ``rows`` of ``rows``, the count of the run's own table of a pass (``_judged_rows``).  A line that counts fewer
+    rows than the table has -- a kernel row of the plan that no call was judged in -- does not say it."""
+    found = re.match(
+        rf"  blocks of a pass  (\d+) of (\d+) kernel rows? of the passes{of} inside their bands against the fp64-accumulated reference chain, ", line
+    )
+    return bool(found) and int(found.group(1)) == int(found.group(2)) == rows
+
+
+def _every_block_inside(blocks, rows):
+    """Whether the lines ``blocks`` are the one line of the prompt's passes a run's checks fed again, and it says that every
+    kernel row is inside its band: ``rows`` of ``rows`` provider blocks, the count of the run's own table of a pass."""
+    inside = re.search(
+        r": (\d+) of (\d+) provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS$", "\n".join(blocks)
+    )
+    return len(blocks) == 1 and bool(inside) and int(inside.group(1)) == int(inside.group(2)) == rows
 
 
 def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRENT):
@@ -381,7 +442,15 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        _the_traced_pass_holds(kernels[0], rows, recurrent)
+        # the calls the line counts: one a linear-attention layer for the operation and for every other block of the traced pass with an
+        # engine of its own -- a projection on the graph the sample builds --, as the run read them from the plan of that pass
+        engines = re.search(
+            r"^\[op\] case engines: the plan of its first pass has (\d+) blocks with an engine of their own \((.*)\)$", "\n".join(body), re.MULTILINE
+        )
+        assert engines and BLOCK in engines.group(2).split(
+            ", "
+        ), "the run prints the blocks of the traced pass with an engine of their own, the operation among them"
+        _the_traced_pass_holds(kernels[0], rows, recurrent * int(engines.group(1)))
         launched = [line for line in body if line.startswith(f"    {BLOCK} (layer") and f": {ENTRY} launched " in line]
         assert launched and all(line.endswith(" of cuDNN Frontend a call (printed, not gated)") for line in launched), launched
     return (
@@ -418,6 +487,66 @@ def _kept(out, sequences, cases):
     return "; ".join(kept)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_a_line_that_counts_kernel_rows_is_held_to_the_runs_own_table_of_a_pass():
+    """Without a GPU: the two lines of a run that count the kernel rows of its passes are held to the count of the run's own
+    table of a pass, here the tables a plan of a pass prints for a stated device.  On the stack of cuDNN Frontend's
+    entries the table of a pass of 65 rows has seven kernel rows at one sequence -- the norm's entry, the operation, the
+    graph of each of the two projections, the entry of the MLP's gate / up (its interim row), the gated attention block
+    and the entry of the head's quantise.  A pass of 64 rows has seven too, the gate / up on the row of its token
+    tile; one of 33 to 63 rows has six, without the graph of
+    the out-projection, whose first row count is 64; one of up to 32 rows has six too, the in-projection on its entry.
+    On a provider stack without the norm's row, without the graph and without the block the table has one, on the
+    reference stack none.  A line that says ``1 of 1`` holds under the table with one row and is refused under the
+    table with seven: a kernel row of the plan that no call was judged in.  So is a line that counts a row outside its
+    band, and one of another size of passes."""
+    paths = list(sys.path)
+    sys.path.insert(0, str(area.MODELS))
+    try:
+        from model_samples import blocks
+        from model_samples.qwen_dense import QwenDense, configs
+
+        view = QwenDense.reduced().pass_model()
+
+        def table(stack):
+            facts = blocks.DeviceFacts((10, 0), "stated device", 152, 2**36, 2**36)
+            return blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, 1, 65, stack, model=view).table().splitlines()
+
+        seven_rows, one_row, chains = table("fe-entries"), table("fe-cublas"), table("reference")
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+    assert _judged_rows(seven_rows, 65) == 7 and _judged_rows(one_row, 65, "fe-cublas") == 1
+    assert "mlp.gate_up" in area._pass_rows_behind(seven_rows), "the gate / up's entry, which the table of a pass of its stacks names at every row count"
+    assert _judged_rows(seven_rows, 64) == 7, "the gate / up's row, at every row count of a pass of its stacks, beside the graph of the out-projection"
+    assert _judged_rows(seven_rows, 63) == _judged_rows(seven_rows, 33) == 6, "... and without that graph below its first row count"
+    assert _judged_rows(seven_rows, 32) == _judged_rows(seven_rows, 2) == 6, "the in-projection on its entry, in a pass of up to 32 rows of its stacks"
+    assert _judged_rows(one_row, 2, "fe-cublas") == 1, "a stack without those rows: the operation's alone at every row count"
+    with pytest.raises(AssertionError, match="names the row of the operation"):
+        _judged_rows(chains, 65, "reference")
+
+    def of_a_pass(inside, rows, of=""):
+        return (
+            f"  blocks of a pass  {inside} of {rows} kernel row{'s' if rows != 1 else ''} of the passes{of} inside their bands against the "
+            "fp64-accumulated reference chain, every call from the chain's own state (the lines above are of those held passes)    PASS"
+        )
+
+    def fed_again(inside, rows):
+        return f"  blocks            the prompt's passes: {inside} of {rows} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+
+    for lines, stack, rows, other in ((seven_rows, "fe-entries", 7, 1), (one_row, "fe-cublas", 1, 7)):
+        count = _judged_rows(lines, 65, stack)
+        assert _every_row_inside(of_a_pass(rows, rows), count) and _every_block_inside([fed_again(rows, rows)], count)
+        # the count of another table: every row it names inside, and still not what this run's table says
+        assert not _every_row_inside(of_a_pass(other, other), count) and not _every_block_inside([fed_again(other, other)], count)
+    assert not _every_row_inside(of_a_pass(1, 2), 2) and not _every_block_inside([fed_again(1, 2)], 2), "a row outside its band"
+    assert not _every_block_inside([], 2) and not _every_block_inside([fed_again(2, 2)] * 2, 2), "one line of the passes fed again"
+    of = " of up to 1,024 tokens per sequence"
+    assert _every_row_inside(of_a_pass(2, 2, of), 2, of) and not _every_row_inside(of_a_pass(2, 2), 2, of) and not _every_row_inside(of_a_pass(2, 2, of), 2)
+
+
 @pytest.mark.L0
 def test_a_prompt_pass_of_one_sequence_runs_its_recurrence_on_the_operation():
     """One sequence, one case per path: a prompt of 2 tokens, the smallest pass; of 65, one token past a whole number of the
@@ -450,7 +579,7 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
     The cell of one sequence at L0 holds the same pass to the decode steps of its tokens; this one holds it to
     passes of another size, three linear-attention layers deep."""
     key = "model sample qwen_dense prompt pass on the operation, the longest pass against smaller passes, 1 sequence, stack fe-entries"
-    fields = dict(sequences=1, smaller_rows=SMALLER, layers=LAYERS, block=BLOCK, row_or_skip=_row_or_skip("[op]"), kernel_rows=KERNEL_ROWS)
+    fields = dict(sequences=1, smaller_rows=SMALLER, layers=LAYERS, block=BLOCK, row_or_skip=_row_or_skip("[op]"), override=OVERRIDE, kernel_rows=KERNEL_ROWS)
     out = area._program(SIZES_PROGRAM, "[op]", key, "run of the longest prompt pass on the operation against smaller passes", **fields)
     lines = out.splitlines()
     found = re.search(r"^\[op\] the longest pass: (\d+) tokens per sequence, ", out, re.MULTILINE)
@@ -479,6 +608,18 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
         f"  blocks of a pass  {_rows_text(planned[0])} of up to {full:,} tokens per sequence",
         f"  blocks of a pass  {_rows_text(planned[1])} of up to {SMALLER:,} tokens per sequence",
     ], of_sides
+    # ... and the count on either line is the one the cells of the prompt route take for a pass of that size, from the run's own table (``_judged_rows``)
+    assert len(of_sides) == 2 and all(
+        _every_row_inside(line, _judged_rows(lines, size), f" of up to {size:,} tokens per sequence") for line, size in zip(of_sides, (full, SMALLER))
+    ), of_sides
+    # ... and the count the run printed of the kernel rows of the plan of a pass of either size -- the operation's and, beside it, the rows of
+    # the two projections and of the gated attention block where the plan has them --: the same lines by that count
+    of_plan = {size: re.search(rf"^\[op\] the plan of a pass of 1 x {size} tokens has (\d+) kernel rows$", out, re.MULTILINE) for size in (full, SMALLER)}
+    assert all(of_plan.values()), "the run prints the count of kernel rows of the plans of both sizes"
+    assert [line.split(" inside their bands ")[0] for line in of_sides] == [
+        f"  blocks of a pass  {int(found.group(1))} of {int(found.group(1))} kernel row{'s' if int(found.group(1)) != 1 else ''} of the passes of up to {size:,} tokens per sequence"
+        for size, found in of_plan.items()
+    ], of_sides
     assert all(line.endswith("    PASS") for line in of_sides), of_sides
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     assert len(judged) == 2 and all(line.endswith("[band: gdn_prompt_op]  PASS") for line in judged), judged
@@ -500,7 +641,11 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        _the_traced_pass_holds(kernels[0], rows)
+        engines = re.search(rf"^\[op\] the plan of a pass of 1 x {full} tokens has (\d+) blocks with an engine of their own \((.*)\)$", out, re.MULTILINE)
+        assert engines and BLOCK in engines.group(2).split(
+            ", "
+        ), "the run prints the blocks of the one pass with an engine of their own, the operation among them"
+        _the_traced_pass_holds(kernels[0], rows, RECURRENT * int(engines.group(1)))
         assert kernels[0].endswith(f" launched its kernels (1 x {full} tokens)    PASS"), kernels[0]
     frost_routing.measured(
         "model sample qwen_dense prompt pass on the operation, 1 sequence: the longest pass against smaller passes",
@@ -553,13 +698,17 @@ drafted = torch.randint(0, model.geometry.vocab, (SEQUENCES, TOKENS - 1), genera
 common = dict(sequences=SEQUENCES, device="cuda:0", capacity=PASS + max(RUN, STEPS + TOKENS) + 2)
 # the run: its prompt in a pass, decode steps behind it.  Then two sessions of verify steps on the same load: on the stack of
 # the run, and on the reference stack -- the reference route, whose prompt goes through decode steps of reference chains
-session = model_samples.Session(model, text, prefill="prompt-pass", stack="fe-entries", **common)
-verify = model_samples.Session(model, text, draft_tokens=TOKENS - 1, stack="fe-entries", share=session, **common)
-plain = model_samples.Session(model, text, draft_tokens=TOKENS - 1, stack="reference", share=session, **common)
-try:
+try:  # the override of a row is held where the session is made
+    session = model_samples.Session(model, text, prefill="prompt-pass", stack="fe-entries", {override}, **common)
+    verify = model_samples.Session(model, text, draft_tokens=TOKENS - 1, stack="fe-entries", share=session, **common)
+    plain = model_samples.Session(model, text, draft_tokens=TOKENS - 1, stack="reference", share=session, **common)
     say(session.plan_table([verify, plain]))
     of_pass = session.pass_plan(PASS)
     say(census.table(of_pass))
+    # the kernel rows of the plan of the pass, and its blocks with an engine of their own: what the lines of the run's checks are held to
+    say(f"[hand-over] the plan of the pass has {{sum(row.band != 'same' for row in of_pass.rows.values())}} kernel rows")
+    engines = sorted(name for name, block in of_pass.items() if any(kernel.relation == "engine" for kernel in block.kernels))
+    say(f"[hand-over] the plan of the pass has {{len(engines)}} blocks with an engine of their own ({{', '.join(engines)}})")
 except NotImplementedError as error:
     say(f"[hand-over] SKIP {{error}}")
     raise SystemExit(0)
@@ -663,7 +812,9 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     of verify steps has no page table for the block (the run's line says so, and the line is held)."""
     sequences, tokens, run, steps, window = 1, 65, 12, 3, 6
     key = "model sample qwen_dense prompt pass on the operation: decode steps and a verify step behind it, stack fe-entries"
-    fields = dict(sequences=sequences, tokens=tokens, run=run, steps=steps, window=window, layers=LAYERS, row_or_skip=_row_or_skip("[hand-over]"))
+    fields = dict(
+        sequences=sequences, tokens=tokens, run=run, steps=steps, window=window, layers=LAYERS, row_or_skip=_row_or_skip("[hand-over]"), override=OVERRIDE
+    )
     fields["kernel_rows"] = KERNEL_ROWS
     out = area._program(HAND_OVER_PROGRAM, "[hand-over]", key, "run of a pass, decode steps and a verify step", **fields)
     lines = out.splitlines()
@@ -679,6 +830,15 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     assert len(blocks) == 1 and blocks[0].endswith(
         f"{len(planned)} of {len(planned)} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
     ), blocks
+    # ... and that count is the one the cells of the prompt route take for the pass of this run, from its own table: no number of this module
+    assert _every_block_inside(blocks, _judged_rows(lines, sequences * tokens)), blocks
+    # ... and the count the run printed of the kernel rows of the plan of the pass -- the operation's and, at these rows, the rows of the
+    # two projections --: the same line by that count
+    of_plan = re.search(r"^\[hand-over\] the plan of the pass has (\d+) kernel rows$", out, re.MULTILINE)
+    assert of_plan and int(of_plan.group(1)) >= 1, "the run prints the count of kernel rows of the plan of the pass"
+    assert blocks[0].endswith(
+        f"{of_plan.group(1)} of {of_plan.group(1)} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+    ), blocks
     judged = [line for line in lines if line.split()[:1] == [BLOCK] and "[band: gdn_prompt_op]" in line]
     assert len(judged) == 1 and judged[0].endswith("[band: gdn_prompt_op]  PASS") and int(judged[0].split()[1]) == RECURRENT, judged
     assert "; the codes behind the gated norm the chain's of the block's own rows, byte for byte; " in judged[0], judged[0]
@@ -688,7 +848,9 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        _the_traced_pass_holds(kernels[0], rows)
+        engines = re.search(r"^\[hand-over\] the plan of the pass has (\d+) blocks with an engine of their own \((.*)\)$", out, re.MULTILINE)
+        assert engines and BLOCK in engines.group(2).split(", "), "the run prints the blocks of the pass with an engine of their own, the operation among them"
+        _the_traced_pass_holds(kernels[0], rows, RECURRENT * int(engines.group(1)))
     # the hand-over: the fused decode step and the fused verify step on what the operation wrote.  Its pass has the attention layer on
     # the reference chain where the block serves that layer in the run: said once, for the pass on the operation, and nowhere else
     moved = [line for line in lines if line.startswith("[hand-over] on the state of the verify session ")]

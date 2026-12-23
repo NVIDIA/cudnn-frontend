@@ -2,30 +2,35 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only tests of the MLP and the head of a prompt pass of the model sample (``samples/models``) on the decode step's
-kernel rows: the gate / up entry up to its 64 rows, the library's 4-bit multiply for the down projection at every row
-count of a pass, the head's quantise entry for one sequence and the library's multiply for the head.
+kernel rows: the gate / up entry up to its 64 rows and, as an interim, in one launch at every row count of a pass above
+them; the library's 4-bit multiply for the down projection at every row count of a pass, the head's quantise entry for
+one sequence and the library's multiply for the head.
 
 Nothing of a kernel runs here -- the GPU cells of ``test/python/linear_attention/frost`` judge the rows in their bands:
 
 * the rows: the decode step's row above the chain of each block, in key, band, form, call sites and widths; its range;
-* where each row serves: per stack, GPU class, row count and sequence count, and where the chain below it does;
+* where each row serves: per stack, GPU class, row count and sequence count, and where the chain below it does; every
+  row count of a pass on exactly one row of the gate / up, and one row more than a pass declined;
 * the head of a pass is planned at the rows it is called with -- one per sequence -- by the four readers of the count
   (the row and the entry's own check, the first use, the compile, the census), and a plan of a step is as it was;
-* a short part behind a step's override of the gate / up block runs on the row of the full chunk's plan, the chain,
-  where the load kept no stored codes for the entry;
+* a step's override of the gate / up block selects no row of a pass: the full chunk is on the interim row, the load
+  keeps the entry's stored codes and every part runs the entry; on a table without the interim row -- the full chunk on
+  the chain by its rows -- a short part behind such a load runs on the row of the full chunk's plan, the chain;
 * what a run says served the passes of a prompt it fed is read from the plan of every part: the gate / up block of a
   short prompt, of a full chunk with a short remainder, of several sequences;
 * stack ``native`` without the library declines, by name: it does not fall to a chain;
 * both kinds of 4-bit operand a pass hands the library's multiply, and the launch that brings a chain's block scales
   into its layout in the census of such a call and in the planned kernel table of the run;
 * the bars beside the band of a row-wise block of a pass -- of a bf16 output, and of the rows the codes of a 4-bit
-  output stand for, with faults planted in those codes -- and a held pass that goes on with the chain's bytes where
-  the twin of a row is written at a kernel's rounding points;
+  output stand for, with faults planted in those codes, also above the first token tile of a pass on the interim row
+  -- and a held pass that goes on with the chain's bytes where the twin of a row is written at a kernel's rounding
+  points;
 * the lines the table renders of these rows for a README (``configs.readme_table``): the row of that pass, and at any
   length of a pass the row the plan of that pass selects.
 
 No GPU, no weights on disk, no profiler."""
 
+import dataclasses
 import math
 import sys
 from pathlib import Path
@@ -58,7 +63,8 @@ CHAIN = {
 BAND = {"mlp.gate_up": "swiglu_fp4", "mlp.down": "bf16_rounding", "output_head.quantize": "row_quantize_fp4", "output_head": "bf16_rounding"}
 IN_AT_ATTENTION = "projection.fp8.in at full_attention.qkv"  # the weight the attention block of a pass multiplies on, in the row order it keeps
 STACKS = {block: ("native", "fe-entries") if key.startswith("fe.") else ("native",) for block, key in KERNEL.items()}
-SIZES = (2, 32, 33, 64, 65, 1024, 8192)  # tokens of a pass of one sequence: around the gate / up entry's last row, and the owner's two sizes
+SIZES = (2, 32, 33, 64, 65, 1024, 8192)  # tokens of a pass of one sequence: around the last row of the gate / up entry's token tiles, and two long passes
+ONE_TILE = 64  # the rows one token tile of the gate / up entry holds: the last row of its rows of the step
 OTHER_CLASSES = ((10, 3), (10, 7), (12, 0), (8, 0))
 
 
@@ -128,9 +134,11 @@ def _counts(asked, what, plan):
 def test_the_rows_above_the_chains_are_the_decode_steps():
     """Each of the four blocks has the decode step's kernel row above its chain: the row of the step in key, stack, band, form,
     call sites and widths, on compute capability 10.0 alone, with no record and no fallback.  The gate / up entry
-    keeps its four rows, one per token tile, in the step's own ranges from two rows; the down multiply takes every row
-    count of a pass; the head's quantise names one sequence; the head's multiply takes one row per sequence, up to the
-    sequences a pass has.  The keys are the step's: the closed list of provider keys is as it was."""
+    keeps its four rows, one per token tile, in the step's own ranges from two rows, and has one row more behind them,
+    the interim row: the step's last row once more -- the same form, the 64-token tile -- for every row count of a pass
+    above it, in one launch.  The down multiply takes every row count of a pass; the head's quantise names one
+    sequence; the head's multiply takes one row per sequence, up to the sequences a pass has.  The keys are the step's:
+    the closed list of provider keys is as it was."""
     from model_samples import providers, tie_out
     from model_samples.providers import fe, flashinfer_calls
     from model_samples.qwen_dense import configs
@@ -140,7 +148,10 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
         *rows, chain = table[block]
         of_step = [row for row in step[block] if not row.fallback and row.key == KERNEL[block]]
         assert (chain.key, chain.band, chain.stacks) == (CHAIN[block], "same", configs.EVERY) and chain.fallback.startswith("reference chain"), block
-        assert [row.key for row in rows] == [KERNEL[block]] * len(of_step) and len(rows) == (len(configs.GATE_UP_TILES) if block == "mlp.gate_up" else 1)
+        if block == "mlp.gate_up":  # the interim row: the last row of the step once more
+            assert rows[-1] is configs.GATE_UP_INTERIM_ROW and len(rows) == len(configs.GATE_UP_TILES) + 1
+            of_step = [*of_step, of_step[-1]]
+        assert [row.key for row in rows] == [KERNEL[block]] * len(of_step) and len(rows) == (len(configs.GATE_UP_TILES) + 1 if block == "mlp.gate_up" else 1)
         for row, served in zip(rows, of_step):
             same = ("key", "stacks", "band", "form", "sites", "widths", "ci")
             assert all(getattr(row, name) == getattr(served, name) for name in same), (block, row)
@@ -149,9 +160,23 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
             assert row.band in tie_out.BANDS and row.band in tie_out.ROW_WISE_BANDS, "a row-wise block: the cosine beside its band"
             assert row.key in providers.KEYS and row.serves_class((10, 0)) and not any(row.serves_class(cc) for cc in OTHER_CLASSES), block
     gate_up = table["mlp.gate_up"][:-1]
-    assert [row.rows for row in gate_up] == [(2, 8), (9, 16), (17, 32), (33, 64)], "the step's ranges from two rows: no row count is two rows'"
-    assert [dict(row.form)["TOKEN_TILE"] for row in gate_up] == [8, 16, 32, 64] and all(row.tokens == (2, None) for row in gate_up)
-    assert [row.serves for row in gate_up] == [f"rows {low}-{high} of 2-64" for low, high in ((2, 8), (9, 16), (17, 32), (33, 64))]
+    ranges = [(2, 8), (9, 16), (17, 32), (33, ONE_TILE), (ONE_TILE + 1, configs.PASS_ROWS)]
+    assert [row.rows for row in gate_up] == ranges, "the step's ranges from two rows, then the interim row's: no row count is two rows'"
+    assert [dict(row.form)["TOKEN_TILE"] for row in gate_up] == [8, 16, 32, 64, 64] and all(row.tokens == (2, None) for row in gate_up)
+    assert [row.serves for row in gate_up[:-1]] == [f"rows {low}-{high} of 2-8,192" for low, high in ranges[:-1]]
+    interim, last = gate_up[-1], gate_up[-2]
+    assert interim.serves == "rows 65-8,192 of 2-8,192, one launch" and interim.form == last.form, "the form of the step's last row: nothing of it is another"
+    assert dataclasses.replace(interim, rows=last.rows, serves=last.serves) == last, "... and no other field: the band, the stacks, the class, the widths"
+    assert (interim.sequences, interim.classes, interim.stacks, interim.band, interim.widths) == (
+        (1, None),
+        ("cc10.0",),
+        STACKS["mlp.gate_up"],
+        "swiglu_fp4",
+        last.widths,
+    )
+    assert configs.PASS_ROWS == 8192 and configs.GATE_UP_TILES[-1][1:] == (ONE_TILE, ONE_TILE)
+    assert [row.rows for row in configs._step_rows("mlp.gate_up")] == ranges[:-1], "without it: the four rows of the step, as they were"
+    assert [row.serves for row in configs._step_rows("mlp.gate_up")] == [f"rows {low}-{high} of 2-64" for low, high in ranges[:-1]]
     (down,), (quantise,), (head,) = (table[block][:-1] for block in BLOCKS[1:])
     assert (down.sequences, down.tokens, down.rows, down.serves) == ((1, None), (2, None), (2, configs.PASS_ROWS), "rows 2-8,192")
     assert (quantise.sequences, quantise.tokens, quantise.rows, quantise.serves) == ((1, 1), (1, None), (1, 1024), "rows 1-1,024, sequences 1")
@@ -169,8 +194,8 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
 
 @pytest.mark.cpu_only_test
 def test_where_each_row_serves():
-    """On compute capability 10.0 the gate / up entry serves a pass of 2 to 64 rows in the stacks ``native`` and
-    ``fe-entries``, each row count on the row of its token tile, and the chain every row count above; the library's
+    """On compute capability 10.0 the gate / up entry serves a pass of 2 to 8,192 rows in the stacks ``native`` and
+    ``fe-entries``: up to 64 rows each row count on the row of its token tile, above them on the interim row; the library's
     multiply serves the down projection at every row count of a pass and the head at every sequence count, in the
     stack ``native``; the quantise entry serves the head of one sequence in ``native`` and ``fe-entries``, and the
     chain the head of two or more.  The rows of a pass are its sequences x its tokens per sequence, and the head's
@@ -188,16 +213,21 @@ def test_where_each_row_serves():
     for tokens in SIZES:
         for stack in configs.EVERY:
             gate_up = selected("mlp.gate_up", tokens, stack=stack)
-            on_entry = stack in STACKS["mlp.gate_up"] and tokens <= 64
+            on_entry = stack in STACKS["mlp.gate_up"]
             assert gate_up.key == (KERNEL if on_entry else CHAIN)["mlp.gate_up"], (stack, tokens)
-            if on_entry:  # the row of the token tile that holds the rows of the pass
+            if on_entry and tokens <= ONE_TILE:  # the row of the token tile that holds the rows of the pass
                 assert gate_up.rows[0] <= tokens <= gate_up.rows[1] == dict(gate_up.form)["TOKEN_TILE"], (stack, tokens)
+            elif on_entry:  # above one token tile: the interim row, on the widest tile
+                assert gate_up is configs.GATE_UP_INTERIM_ROW and dict(gate_up.form)["TOKEN_TILE"] == ONE_TILE, (stack, tokens)
             for block in BLOCKS[1:]:
                 assert selected(block, tokens, stack=stack).key == (KERNEL if stack in STACKS[block] else CHAIN)[block], (block, stack, tokens)
         for cc in OTHER_CLASSES:
             assert [selected(block, tokens, cc=cc).key for block in BLOCKS] == [CHAIN[block] for block in BLOCKS], (cc, tokens)
     # several sequences: the rows of a pass decide for the MLP, the sequences for the head
-    assert selected("mlp.gate_up", 16, sequences=4).rows == (33, 64) and selected("mlp.gate_up", 17, sequences=4).key == CHAIN["mlp.gate_up"]
+    assert selected("mlp.gate_up", 16, sequences=4).rows == (33, 64) and selected("mlp.gate_up", 17, sequences=4) is configs.GATE_UP_INTERIM_ROW
+    assert (
+        selected("mlp.gate_up", 64, sequences=128) is selected("mlp.gate_up", 2048, sequences=4) is configs.GATE_UP_INTERIM_ROW
+    ), "8,192 rows of several sequences"
     assert selected("mlp.down", 64, sequences=128).key == selected("mlp.down", 2048, sequences=4).key == KERNEL["mlp.down"]
     for sequences in (2, 4, 16, 128):
         tokens = passes.chunk(sequences)
@@ -206,12 +236,75 @@ def test_where_each_row_serves():
         assert selected("output_head", tokens, sequences=sequences).key == KERNEL["output_head"], "the chain's codes are the library's operand too"
     for block in BLOCKS:
         assert selected(block, 64, key=CHAIN[block]).key == CHAIN[block], "an override of the block: the chain"
-    with pytest.raises(NotImplementedError, match=r"cudnn\.SwigluFp4Decode serves rows 2-8 of 2-64; this run has 1 sequences x 65 tokens per sequence"):
-        selected("mlp.gate_up", 65, key=KERNEL["mlp.gate_up"])
+    assert selected("mlp.gate_up", 65, key=KERNEL["mlp.gate_up"]) is configs.GATE_UP_INTERIM_ROW, "asked for by its key: the same row"
+    assert selected("mlp.gate_up", 65, key=CHAIN["mlp.gate_up"]).key == CHAIN["mlp.gate_up"], "an override of the block above 64 rows: the chain"
+    with pytest.raises(NotImplementedError, match=r"cudnn\.SwigluFp4Decode serves rows 2-8 of 2-8,192; this run has 1 sequences x 8193 tokens per sequence"):
+        selected("mlp.gate_up", configs.PASS_ROWS + 1, key=KERNEL["mlp.gate_up"])
     with pytest.raises(NotImplementedError, match=r"cudnn\.RowQuantizeFp4Decode serves rows 1-1,024, sequences 1; this run has 2 sequences x 1 tokens"):
         selected("output_head.quantize", 64, sequences=2, key=KERNEL["output_head.quantize"])
     with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.0; this device is 10\.3"):
         selected("mlp.down", 64, cc=(10, 3), key=KERNEL["mlp.down"])
+
+
+@pytest.mark.cpu_only_test
+def test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up():
+    """Every row count a pass can have, 2 to 8,192, is served by exactly one row of the gate / up: in the stacks ``native``
+    and ``fe-entries`` on compute capability 10.0 by one of the entry's five rows -- no row count is two rows', none is
+    left out, and the chain below them is never reached --, in the stacks ``reference`` and ``fe-cublas`` and on every
+    other GPU class by the chain.  A row count holds as one sequence and as several: what decides is sequences x tokens
+    per sequence.  One row more than a pass, 8,193, is no row's: the stack declines it, and so does the entry asked for
+    by its key, by the range of all its rows.  The entry itself states one launch for every row count the rows claim,
+    on the form of the row: its own check of the rows, read on the host."""
+    from cudnn.gemm.frost.swiglu_decode.kernel import swiglu_fp4_decode_config as entry_config
+
+    from model_samples.blocks import DeviceFacts, select_row
+    from model_samples.qwen_dense import QwenDense, configs
+
+    table, passes = configs.PROMPT_PROVIDERS["mlp.gate_up"], QwenDense().pass_model()
+    *rows, chain = table
+    assert chain.key == CHAIN["mlp.gate_up"] and all(row.key == KERNEL["mlp.gate_up"] for row in rows)
+    for count in range(2, configs.PASS_ROWS + 1):
+        serving = [row for row in rows if row.serves_run(1, count)]
+        assert len(serving) == 1, (count, [row.serves for row in serving])
+        (row,) = serving
+        tile = dict(row.form)["TOKEN_TILE"]
+        assert tile == entry_config.token_tile_for(count), (count, tile)  # the tile the entry runs these rows on is the row's
+        assert entry_config.check_rows_fit(entry_config.Cfg(TOKEN_TILE=tile), count) == count, count
+        assert chain.serves_run(1, count)
+    assert entry_config.MAX_ROWS == configs.PASS_ROWS, "the entry's last row count is a pass's"
+    with pytest.raises(NotImplementedError, match="serves at most 8192 rows per call"):
+        entry_config.token_tile_for(configs.PASS_ROWS + 1)
+
+    def selected(stack, cc, sequences, tokens, key=None):
+        return select_row("mlp.gate_up", table, DeviceFacts(cc), sequences, tokens, stack, key, passes)
+
+    shapes = [(1, count) for count in range(2, configs.PASS_ROWS + 1)]
+    shapes += [
+        (sequences, count // sequences)
+        for count in range(2, configs.PASS_ROWS + 1)
+        for sequences in (2, 4, 128)
+        if count % sequences == 0 and count >= 2 * sequences
+    ]
+    for stack in configs.EVERY:
+        on_entry = stack in STACKS["mlp.gate_up"]
+        for sequences, tokens in shapes:
+            row = selected(stack, (10, 0), sequences, tokens)
+            if on_entry:
+                assert row.key == KERNEL["mlp.gate_up"] and row.rows[0] <= sequences * tokens <= row.rows[1], (stack, sequences, tokens)
+                assert (row is configs.GATE_UP_INTERIM_ROW) == (sequences * tokens > ONE_TILE), (stack, sequences, tokens)
+            else:
+                assert row is chain, (stack, sequences, tokens)
+        for cc in OTHER_CLASSES:
+            assert all(selected(stack, cc, 1, count) is chain for count in (2, ONE_TILE, ONE_TILE + 1, 1024, configs.PASS_ROWS)), (stack, cc)
+        # one row more than a pass: no row of the stack, and none of the entry's
+        for sequences, tokens in ((1, configs.PASS_ROWS + 1), (4, configs.PASS_ROWS // 4 + 1)):
+            with pytest.raises(NotImplementedError, match=r"serves .*; this run has \d+ sequences x \d+ tokens per sequence"):
+                selected(stack, (10, 0), sequences, tokens)
+            with pytest.raises(NotImplementedError, match=r"cudnn\.SwigluFp4Decode serves rows 2-8 of 2-8,192; this run has"):
+                selected(stack, (10, 0), sequences, tokens, key=KERNEL["mlp.gate_up"])
+    for cc in OTHER_CLASSES:  # the entry asked for by its key on a class its rows of a pass do not name: declined by the class
+        with pytest.raises(NotImplementedError, match=r"cudnn\.SwigluFp4Decode serves compute capability 10\.0; this device is"):
+            selected("native", cc, 1, 1024, key=KERNEL["mlp.gate_up"])
 
 
 # ---------------------------------------------------------------------- the rows the head of a pass is called with
@@ -290,9 +383,59 @@ def test_the_load_compiles_the_head_of_a_pass_at_one_row_per_sequence(monkeypatc
 
 
 # ---------------------------------------------------------------------- a short part behind a step's override
+def _without_the_interim_row(monkeypatch):
+    """The table of a pass with the gate / up's rows of the step alone above its chain, for one test: a full chunk is then
+    on the chain by its rows, which is where a part behind a load that kept no stored codes has a row to run on."""
+    from model_samples.qwen_dense import configs
+
+    block = "mlp.gate_up"
+    monkeypatch.setitem(configs.PROMPT_PROVIDERS, block, [*configs._step_rows(block), configs.PROMPT_PROVIDERS[block][-1]])
+    assert configs.GATE_UP_INTERIM_ROW not in configs.PROMPT_PROVIDERS[block] and len(configs.PROMPT_PROVIDERS[block]) == len(configs.GATE_UP_TILES) + 1
+
+
+@pytest.mark.cpu_only_test
+def test_a_steps_override_of_the_gate_up_leaves_every_part_of_a_pass_on_the_entry(monkeypatch):
+    """A step's override of the gate / up block -- onto its chain, or onto the library's multiply over a bf16 copy --
+    selects no row of a pass.  The full chunk is on the interim row, a plan of the load: the load keeps the block's
+    4-bit codes in the entry's row order (``stored_weights``, ``stored_layouts``) beside the bf16 copy the step's row
+    reads, every part of a prompt -- two rows, a tile, one row above a tile, a full chunk -- is on the entry, as the
+    stack's own choice, and what a run says served the passes names the block among the kernels of every pass.
+    Stated device facts, no load."""
+    from model_samples import Session, TextIO, blocks, loop
+    from model_samples.qwen_dense import QwenDense, configs
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+    monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
+    full = QwenDense()
+    text = TextIO.synthetic(full.geometry.vocab)
+    block, entry, chain = "mlp.gate_up", KERNEL["mlp.gate_up"], CHAIN["mlp.gate_up"]
+    for stack in ("fe-entries", "native"):
+        for named in (chain, "cublas.bf16_dequantized+torch_ref.silu_mul_quantize"):
+            moved = Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=ROUTE, overrides={block: named})
+            moved.plan_table()
+            moved.weights = SimpleNamespace(stored=moved.stored_weights(), uncopied=moved.uncopied_weights(), laid_out=tuple(moved.stored_layouts()))
+            assert moved.pass_chunk == 8192 and moved.plan.rows[block].key == named, "the step by the override"
+            assert moved.pass_plans[moved.pass_chunk].rows[block] is configs.GATE_UP_INTERIM_ROW, "the full chunk by its rows: the interim row"
+            assert block in moved.weights.stored and block in moved.weights.laid_out, f"{stack}: the load keeps the entry's form of the weight"
+            assert block not in moved.weights.uncopied, "... beside the bf16 copy the step's row reads"
+            parts = [moved.pass_plan(tokens) for tokens in (2, 26, ONE_TILE, ONE_TILE + 1, 1024)]
+            assert [part.rows[block].key for part in parts] == [entry] * 5 and all(part.overridden == () for part in parts), stack
+            assert [part.rows[block].rows[1] for part in parts] == [8, 32, ONE_TILE, 8192, 8192], "each on the row of its rows"
+            moved._check_forms()  # every form a block of the session's plans reads is one the load kept
+            for prompt in (26, 8192 + 26):
+                fed = moved.fed_blocks(moved.prompt_parts(prompt))
+                assert block in fed["kernels"] and block not in loop.pass_fallbacks(fed), (stack, named, prompt)
+
+
 @pytest.mark.cpu_only_test
 def test_a_short_part_behind_a_steps_override_of_the_gate_up_runs_on_the_row_of_the_full_chunk(monkeypatch):
-    """A step's override of the gate / up block (``--provider mlp.gate_up=torch_ref.linear+torch_ref.silu_mul_quantize``)
+    """A part of a pass that is planned behind the load runs a block on the row of the full chunk's plan where its own row
+    reads a stored form the load did not keep.  The table of a pass has no such block while the gate / up has its
+    interim row (the test above), so this test states the table without that row: the gate / up entry's four rows of
+    the step, and the chain above 64 rows.  There a step's override of the gate / up block
+    (``--provider mlp.gate_up=torch_ref.linear+torch_ref.silu_mul_quantize``)
     selects no row of a pass, and it takes the block's 4-bit codes out of what the load keeps: the step is on the chain
     by the override and the full chunk by its rows, so no plan the load is planned with multiplies on the weight in
     the entry's row order (``stored_weights``, ``stored_layouts``).  The table still has the entry's rows for a pass of
@@ -310,6 +453,8 @@ def test_a_short_part_behind_a_steps_override_of_the_gate_up_runs_on_the_row_of_
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
+    _without_the_interim_row(monkeypatch)
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     block, entry, chain = "mlp.gate_up", KERNEL["mlp.gate_up"], CHAIN["mlp.gate_up"]
@@ -361,7 +506,9 @@ def test_a_short_part_behind_a_steps_override_of_the_gate_up_runs_on_the_row_of_
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize("prompt", [26, 8192 + 26], ids=["a short prompt", "a short tail behind a full pass"])
 def test_a_prompt_behind_a_steps_override_of_the_gate_up_onto_the_copys_row_is_fed_on_the_chain(monkeypatch, prompt):
-    """A step's override of the gate / up block onto the library's multiply over a bf16 copy (``--provider
+    """On the table of a pass without the gate / up's interim row (``_without_the_interim_row``: the entry's four rows of
+    the step, the chain above 64 rows), a step's override of the gate / up block onto the library's multiply over a
+    bf16 copy (``--provider
     mlp.gate_up=cublas.bf16_dequantized+torch_ref.silu_mul_quantize``): the step is on the named row and the full chunk
     on the chain by its rows, so the load keeps no 4-bit codes of the weight (``stored_weights``).  The table still
     has the entry's rows for a pass of 2 to 64 rows.  A prompt of 26 tokens alone, and a prompt of 8,218 tokens -- one
@@ -378,6 +525,7 @@ def test_a_prompt_behind_a_steps_override_of_the_gate_up_onto_the_copys_row_is_f
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    _without_the_interim_row(monkeypatch)
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     block, entry, chain = "mlp.gate_up", KERNEL["mlp.gate_up"], CHAIN["mlp.gate_up"]
@@ -413,27 +561,37 @@ def test_a_prompt_behind_a_steps_override_of_the_gate_up_onto_the_copys_row_is_f
 # ---------------------------------------------------------------------- what served the passes of a prompt
 @pytest.mark.cpu_only_test
 def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in(monkeypatch):
-    """The gate / up entry serves a pass of 2 to 64 rows and the chain every pass above them.  The full chunk's plan -- the
-    table of a pass a run prints before the load, ``Session.pass_blocks`` -- therefore names the chain of the block,
-    and a prompt of 26 tokens of one sequence runs the entry.  What a run says served the passes of a prompt it fed
-    (``Session.fed_blocks``, the list of a performance report and of its first-token line) is read from the plan of
-    every part: a short prompt names the entry; a prompt of a full chunk and a short remainder names the block in both
-    lists, each time with the passes it is said of; a prompt whose passes are all above 64 rows has the full chunk's
-    lists.  The down multiply and the head, whose rows serve every pass, are named alike for every part, and the
-    in-projection, whose row ends at 32 rows, stands beside the gate / up block with its own passes.  Rows count, not
-    tokens, and the head's quantise entry serves one sequence.  A part behind a step's override is named on the row
-    it ran.  The attention block of a pass, whose row serves every pass of one and of four sequences on the two
-    stacks that run it, is named alike for every part.  Stated device facts, no load."""
+    """The gate / up entry serves every pass of 2 to 8,192 rows: up to 64 rows on its rows of the step, above them on the
+    interim row.  The full chunk's plan -- the table of a pass a run prints before the load, ``Session.pass_blocks`` --
+    therefore names the entry for the block, as the plan of a prompt of 26 tokens of one sequence does.  What a run
+    says served the passes of a prompt it fed (``Session.fed_blocks``, the list of a performance report and of its
+    first-token line) is read from the plan of every part: a short prompt, a prompt of a full chunk and a short
+    remainder and a prompt whose passes are all above 64 rows name the block once, among the kernels.  The down
+    multiply and the head, whose rows serve every pass, are named alike for every part, and so is the
+    in-projection: its entry serves up to 32 rows and the graph's row behind it every pass above them, a kernel either
+    way.  On the stack of the entries the out-projection is on its chain below the graph's first row count and is
+    named with its own passes; the down multiply and the head stay on their chains there, the blocks such a pass
+    keeps on a fallback row.  Rows count, not tokens, and the head's quantise entry serves one
+    sequence.  A step's override selects no row of a pass: the part behind it is named on the entry it ran.  The
+    attention block of a pass, whose row
+    serves every pass of one and of four sequences on the two stacks that run it, is named alike for every part.  So is
+    the norm, whose row of a pass serves those two stacks at every row count and leads the kernels of every part there.
+    A block that is served two ways among the passes of a prompt is named in both lists, each time with the passes it
+    is said of: the out-projection on the stack of the entries and, on the table without the interim row, the gate /
+    up -- there a full chunk keeps the block on its chain and a part behind a step's override runs on that row.
+    Stated device facts, no load."""
     from model_samples import Session, TextIO, blocks, loop
-    from model_samples.qwen_dense import QwenDense
+    from model_samples.qwen_dense import QwenDense, configs
 
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     gate_up, down, quantise, head = BLOCKS
     in_projection, recurrence, out_projection, attention = "projection.fp8.in", "linear_attention.prompt", "projection.fp8.out", "attention.prompt"
+    norm = "add_norm_quantize"  # this branch's row of a pass: a kernel in the stacks ``native`` and ``fe-entries`` at every row count
 
     def loaded(stack, sequences=1, **more):
         session = Session(full, text, sequences=sequences, stack=stack, device="cuda:0", capacity=600, **{"prefill": ROUTE, **more})
@@ -451,63 +609,94 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
 
     native = loaded("native")
     nominal = native.pass_blocks()  # of the full chunk: what the table of a pass and the line before the load say
-    assert native.pass_chunk == 8192 and nominal["kernels"] == [recurrence, out_projection, down, attention, quantise, head] and nominal["copies"] == []
-    assert gate_up in nominal["chains"] and in_projection in nominal["chains"], "the full chunk: the gate / up block on its chain"
-    # a short prompt: its one pass ran the entry, and the list names it -- the full chunk's names the chain of a pass that did not run
+    on_kernels = [norm, in_projection, recurrence, out_projection, gate_up, down, attention, quantise, head]
+    assert native.pass_chunk == 8192 and nominal == {"kernels": on_kernels, "copies": [], "chains": []}, "the gate / up of a full chunk is on the interim row"
+    assert native.pass_plans[8192].rows[gate_up] is configs.GATE_UP_INTERIM_ROW
+    # a short prompt: its one pass ran the entry on the row of its token tile, and the list names the block as the full chunk's does
     parts, short = fed(native, 26)
-    assert (
-        parts == "26 tokens"
-        and short["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, quantise, head]
-        and short["copies"] == []
-    )
-    assert short["chains"] == [label for label in nominal["chains"] if label not in (in_projection, gate_up)] and short != nominal
-    assert native.pass_plans[26].rows[gate_up].key == KERNEL[gate_up] and short == loop.served_by(native.pass_plans[26]), "read from the plan the pass runs on"
+    assert parts == "26 tokens" and short == nominal
+    assert native.pass_plans[26].rows[gate_up].key == KERNEL[gate_up] and native.pass_plans[26].rows[gate_up] is not configs.GATE_UP_INTERIM_ROW
+    assert short == loop.served_by(native.pass_plans[26]), "read from the plan the pass runs on"
     said = loop.pass_blocks_text(short)
-    assert said == f"of a pass a kernel serves {', '.join(short['kernels'])}; a reference chain serves {', '.join(short['chains'])}"
-    assert gate_up not in loop.pass_fallbacks(short) and loop.pass_fallbacks(short) == short["chains"], "blocks on a fallback row remain: no figure of record"
-    # 33 to 64 rows: the gate / up entry alone beside the rows of every pass; from 65 rows the full chunk's lists, word for word
-    assert fed(native, 64)[1]["kernels"] == fed(native, 33)[1]["kernels"] == [recurrence, out_projection, gate_up, down, attention, quantise, head]
+    assert said == f"of a pass a kernel serves {', '.join(short['kernels'])}", "with the norm's row no block of this pass is left on a chain"
+    assert gate_up not in loop.pass_fallbacks(short) and loop.pass_fallbacks(short) == short["chains"], "a block on a fallback row is named; this pass has none"
+    # 2 to 8,192 rows: the graph's row serves the in-projection behind its entry's last row count, the library's the out-projection in
+    # front of the graph's first, the interim row the gate / up above its last token tile -- a kernel row under every block of the pass,
+    # at either end and on either side of each row's limit
+    for tokens in (2, 32, 33, 40, 63, ONE_TILE, ONE_TILE + 1, 130, 1024, 8192):
+        wider = fed(native, tokens)[1]
+        assert wider == short and loop.pass_fallbacks(wider) == [], f"a pass of {tokens} rows has no block on a fallback row"
+    assert loop.pass_blocks_text(fed(native, ONE_TILE + 1)[1]) == said, "one row above a token tile: the line of a pass names no chain"
     for tokens, parts in ((65, "65 tokens"), (8192, "8,192 tokens"), (8192 + 65, "8,192 + 65 tokens"), (2 * 8192 + 1, "2 x 8,192 tokens + 1 decode step")):
         assert fed(native, tokens) == (parts, nominal), tokens
-    # a full chunk and a short remainder: the block is on its chain in one pass and on its entry in the other, and each list says of which
-    parts, both = fed(native, 8192 + 26)
-    assert parts == "8,192 + 26 tokens" and both["copies"] == []
-    assert both["kernels"] == [of_passes(in_projection, 26), recurrence, out_projection, of_passes(gate_up, 26), down, attention, quantise, head]
-    assert both["chains"] == [of_passes(label, "8,192") if label in (in_projection, gate_up) else label for label in nominal["chains"]]
-    said = loop.pass_blocks_text(both)
-    assert f", {of_passes(gate_up, 26)}, {down}, " in said.split("; ")[0] and f", {of_passes(gate_up, '8,192')}" in said.split("; ")[1]
-    assert of_passes(gate_up, "8,192") in loop.pass_fallbacks(both), "the full chunk ran the block on its chain: the time of that prompt is no figure of record"
-    # ... a remainder of 33 to 64 tokens: the gate / up block alone is served two ways
-    longer = fed(native, 8192 + 40)[1]
-    assert longer["kernels"] == [recurrence, out_projection, of_passes(gate_up, 40), down, attention, quantise, head] and in_projection in longer["chains"]
-    assert fed(native, 3 * 8192 + 2)[1]["kernels"][3] == of_passes(gate_up, 2), "three full chunks and a remainder of two tokens: 3 x 8,192 + 2"
+    # a full chunk and a short remainder: the block is on the interim row in one pass and on a row of the step in the other -- the entry in
+    # both, named once; so is the in-projection, on its entry in the remainder and on the graph in the full chunk
+    for tokens, parts in ((8192 + 26, "8,192 + 26 tokens"), (8192 + 40, "8,192 + 40 tokens"), (3 * 8192 + 2, "3 x 8,192 + 2 tokens")):
+        assert fed(native, tokens) == (parts, nominal), tokens
     # rows, not tokens: at four sequences a pass of 16 tokens is 64 rows and one of 17 tokens 68; the quantise entry of the head serves one sequence
     four = loaded("native", sequences=4)
-    assert (
-        four.pass_chunk == 2048
-        and four.pass_blocks()["kernels"] == [recurrence, out_projection, down, attention, head]
-        and quantise in four.pass_blocks()["chains"]
-    )
-    assert fed(four, 16)[1]["kernels"] == [recurrence, out_projection, gate_up, down, attention, head] and fed(four, 17)[1] == four.pass_blocks()
-    assert fed(four, 8)[1]["kernels"] == [in_projection, recurrence, out_projection, gate_up, down, attention, head], "32 rows: both entries"
-    # the stack of the entries alone: the two entries of this branch beside the in-projection's, the recurrence and the attention block;
-    # the multiplies on their chains
+    assert four.pass_chunk == 2048 and four.pass_blocks()["kernels"] == [norm, in_projection, recurrence, out_projection, gate_up, down, attention, head]
+    assert four.pass_blocks()["chains"] == [quantise]
+    assert fed(four, 16)[1] == fed(four, 17)[1] == fed(four, 8)[1] == four.pass_blocks(), "64 rows, 68 rows, 32 rows: the entry"
+    assert four.pass_plans[16].rows[gate_up].rows == (33, ONE_TILE) and four.pass_plans[17].rows[gate_up] is configs.GATE_UP_INTERIM_ROW
+    # the stack of the entries alone: the two entries of the MLP and of the head beside the in-projection's, the recurrence and the attention
+    # block; the down multiply and the head on their chains, at every row count: the blocks a pass of this stack keeps on a fallback row;
+    # the out-projection on its chain in a pass below 64 rows and on the graph from there on, named with its passes
     entries = loaded("fe-entries")
-    assert entries.pass_blocks()["kernels"] == [recurrence, attention, quantise] and gate_up in entries.pass_blocks()["chains"]
-    assert fed(entries, 26)[1]["kernels"] == [in_projection, recurrence, gate_up, attention, quantise] and {down, head} <= set(fed(entries, 26)[1]["chains"])
-    assert fed(entries, 8192 + 26)[1]["kernels"] == [of_passes(in_projection, 26), recurrence, of_passes(gate_up, 26), attention, quantise]
+    assert entries.pass_blocks() == {
+        "kernels": [norm, in_projection, recurrence, out_projection, gate_up, attention, quantise],
+        "copies": [],
+        "chains": [down, head],
+    }
+    assert fed(entries, 26)[1]["kernels"] == [norm, in_projection, recurrence, gate_up, attention, quantise]
+    assert fed(entries, 26)[1]["chains"] == [out_projection, down, head] == loop.pass_fallbacks(fed(entries, 26)[1])
+    assert fed(entries, 65)[1] == fed(entries, 8192)[1] == entries.pass_blocks() and loop.pass_fallbacks(entries.pass_blocks()) == [down, head]
+    said = loop.pass_blocks_text(entries.pass_blocks())
+    assert said == f"of a pass a kernel serves {', '.join(entries.pass_blocks()['kernels'])}; a reference chain serves {down}, {head}"
+    both = fed(entries, 8192 + 26)[1]
+    assert both["kernels"] == [norm, in_projection, recurrence, of_passes(out_projection, "8,192"), gate_up, attention, quantise]
+    assert both["chains"] == [of_passes(out_projection, 26), down, head], "the remainder ran the out-projection on its chain"
+    assert of_passes(out_projection, 26) in loop.pass_fallbacks(both), "a block of one pass on a fallback row: the time of that prompt is no figure of record"
     for stack in ("fe-cublas", "reference"):  # a stack without the rows: no change
         other = loaded(stack)
-        assert fed(other, 26)[1] == fed(other, 8192 + 26)[1] == other.pass_blocks(), stack
-    # behind a step's override the part runs on the row of the full chunk's plan, the chain: named as it ran
+        assert fed(other, 26)[1] == fed(other, 8192 + 26)[1] == other.pass_blocks() and gate_up in other.pass_blocks()["chains"], stack
+    # a step's override selects no row of a pass: the part behind it runs the entry, and is named as it ran
     moved = loaded("native", overrides={gate_up: CHAIN[gate_up]})
-    assert moved.pass_blocks() == nominal and moved.pass_plan(26).rows[gate_up].key == CHAIN[gate_up]
-    assert (
-        fed(moved, 26)[1]["kernels"] == [in_projection, recurrence, out_projection, down, attention, quantise, head] and gate_up in fed(moved, 26)[1]["chains"]
-    )
+    assert moved.plan.rows[gate_up].key == CHAIN[gate_up] and moved.pass_blocks() == nominal and moved.pass_plan(26).rows[gate_up].key == KERNEL[gate_up]
+    assert fed(moved, 26)[1] == fed(moved, 8192 + 26)[1] == nominal
     # route decode-step has no pass: no parts, no list
     steps = loaded("native", prefill="decode-step")
     assert steps.prompt_parts(26) == [] and steps.fed_blocks([]) is None and steps.pass_blocks() is None
+
+    # a block served two ways among the passes of a prompt, on the table without the interim row: the gate / up of a full chunk is on its
+    # chain there and that of a short part on its entry, and each list says of which passes
+    _without_the_interim_row(monkeypatch)
+    without = loaded("native")
+    lists = without.pass_blocks()
+    assert lists == {"kernels": [label for label in on_kernels if label != gate_up], "copies": [], "chains": [gate_up]}
+    assert fed(without, 26)[1] == nominal and fed(without, ONE_TILE)[1] == nominal, "up to 64 rows: the entry, a kernel row under every block"
+    # one row more: the entry's rows of the step end at 64 rows, the line names the chain and the pass keeps a block on a fallback row
+    beyond = fed(without, ONE_TILE + 1)[1]
+    said = loop.pass_blocks_text(beyond)
+    assert beyond == lists and said == f"of a pass a kernel serves {', '.join(beyond['kernels'])}; a reference chain serves {gate_up}"
+    assert loop.pass_fallbacks(beyond) == beyond["chains"] == [gate_up], "a block on a fallback row remains: no figure of record"
+    parts, both = fed(without, 8192 + 26)
+    assert parts == "8,192 + 26 tokens" and both["copies"] == []
+    assert both["kernels"] == [norm, in_projection, recurrence, out_projection, of_passes(gate_up, 26), down, attention, quantise, head]
+    assert both["chains"] == [of_passes(gate_up, "8,192")]
+    said = loop.pass_blocks_text(both)
+    assert f", {of_passes(gate_up, 26)}, {down}, " in said.split("; ")[0] and said.split("; ")[1] == f"a reference chain serves {of_passes(gate_up, '8,192')}"
+    assert of_passes(gate_up, "8,192") in loop.pass_fallbacks(both), "the full chunk ran the block on its chain: the time of that prompt is no figure of record"
+    longer = fed(without, 8192 + 40)[1]  # ... a remainder of 33 to 64 tokens: the gate / up block alone is served two ways
+    assert longer["kernels"] == [norm, in_projection, recurrence, out_projection, of_passes(gate_up, 40), down, attention, quantise, head]
+    assert fed(without, 3 * 8192 + 2)[1]["kernels"][4] == of_passes(gate_up, 2), "three full chunks and a remainder of two tokens: 3 x 8,192 + 2"
+    four = loaded("native", sequences=4)
+    assert fed(four, 16)[1]["kernels"] == [norm, in_projection, recurrence, out_projection, gate_up, down, attention, head]
+    assert fed(four, 17)[1] == four.pass_blocks() and gate_up in four.pass_blocks()["chains"], "68 rows of four sequences: the chain"
+    # ... and behind a step's override the part runs on the row of the full chunk's plan, the chain: named as it ran
+    moved = loaded("native", overrides={gate_up: CHAIN[gate_up]})
+    assert moved.pass_blocks() == lists and moved.pass_plan(26).rows[gate_up].key == CHAIN[gate_up]
+    assert fed(moved, 26)[1] == lists
 
 
 # ---------------------------------------------------------------------- the library's rows
@@ -516,7 +705,8 @@ def test_stack_native_without_the_library_declines_and_does_not_fall_to_a_chain(
     """Where the plan of a pass is for a device the library launches on and the package is not installed, the row of the
     library's multiply declines by its name: the plan raises, and no chain serves in its place.  The stack that runs
     without the package has no such row.  The first row of the library a plan of a pass meets is the out-projection's
-    8-bit multiply, which declines the same way; with that block on its chain the decline is the 4-bit multiply's."""
+    8-bit multiply in a pass below 64 rows, which declines the same way; with that block on its chain, and from 64
+    rows, where the graph the sample builds serves it, the decline is the 4-bit multiply's."""
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import flashinfer_calls
     from model_samples.qwen_dense import QwenDense, configs
@@ -527,6 +717,11 @@ def test_stack_native_without_the_library_declines_and_does_not_fall_to_a_chain(
     monkeypatch.setattr(flashinfer_calls, "installed", lambda: None)
     out_on_chain = {"projection.fp8.out": "torch_ref.linear"}  # the out-projection's row is not this module's
     for sequences, tokens in ((1, 8192), (1, 64), (4, 16)):
+        with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.mm_fp4 needs .* which is not installed"):
+            plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, sequences, tokens, "native", out_on_chain, model=passes, options={"device": "cpu"})
+        with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.mm_fp4 needs .* which is not installed"):
+            plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, sequences, tokens, "native", model=passes, options={"device": "cpu"})
+    for sequences, tokens in ((1, 63), (1, 33), (4, 10)):  # below the graph's first row count the library's 8-bit multiply is met first
         with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.mm_fp4 needs .* which is not installed"):
             plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, sequences, tokens, "native", out_on_chain, model=passes, options={"device": "cpu"})
         with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.bmm_fp8 needs .* which is not installed"):
@@ -541,9 +736,10 @@ def test_the_operand_of_the_librarys_multiply_and_the_launch_of_a_chains_scales(
     scales come in that layout and are handed over as they are; from a reference chain they come row by row, and the
     block brings them into the layout -- the same bytes, by a launch of PyTorch's.  A bf16 operand is refused by name.
     The census of a call follows the plan: behind a chain it names PyTorch's launches beside the library's kernel --
-    the down multiply of a pass above the entry's 64 rows, the head of a pass of several sequences --, behind the
-    entry the library's one launch alone, which is the decode step's pair.  The planned kernel table of a run prints
-    the same entries the kernel check holds a call to."""
+    the down multiply of a pass whose gate / up an override put back on its chain, the head of a pass of several
+    sequences --, behind the entry the library's one launch alone, which is the decode step's pair: at 64 rows and,
+    behind the interim row, at 1,024.  The planned kernel table of a run prints the same entries the kernel check
+    holds a call to."""
     from model_samples import census
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.qwen_dense import QwenDense, configs
@@ -552,10 +748,11 @@ def test_the_operand_of_the_librarys_multiply_and_the_launch_of_a_chains_scales(
     model = QwenDense()
     passes = model.pass_model()
 
-    def of_pass(sequences, tokens, stack="native"):
-        return plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), sequences, tokens, stack, model=passes)
+    def of_pass(sequences, tokens, stack="native", overrides=None):
+        return plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), sequences, tokens, stack, overrides, model=passes)
 
     large, small, several = of_pass(1, 1024), of_pass(1, 64), of_pass(4, 16)
+    chained = of_pass(1, 1024, overrides={"mlp.gate_up": CHAIN["mlp.gate_up"]})  # the gate / up put back on its chain: the operand comes row by row
     down = large["mlp.down"]
     generator = torch.Generator().manual_seed(3)
     codes = torch.randint(0, 256, (128, 16), dtype=torch.uint8, generator=generator)
@@ -572,17 +769,33 @@ def test_the_operand_of_the_librarys_multiply_and_the_launch_of_a_chains_scales(
         return [(kernel.id, kernel.origin, kernel.relation) for kernel in resolved[block].kernels_in(resolved)]
 
     library, layout = ("fi_mm_fp4", "FlashInfer", "exact"), ("pytorch", "PyTorch", "fallback")
-    assert (large.rows["mlp.gate_up"].key, small.rows["mlp.gate_up"].key) == (CHAIN["mlp.gate_up"], KERNEL["mlp.gate_up"])
-    assert ids("mlp.down", large) == [library, layout] and ids("mlp.down", small) == [library]
+    assert large.rows["mlp.gate_up"] is configs.GATE_UP_INTERIM_ROW and small.rows["mlp.gate_up"].key == KERNEL["mlp.gate_up"]
+    assert chained.rows["mlp.gate_up"].key == CHAIN["mlp.gate_up"] and chained.overridden == ("mlp.gate_up",)
+    assert ids("mlp.down", chained) == [library, layout] and ids("mlp.down", large) == ids("mlp.down", small) == [library]
     assert (large.rows["output_head.quantize"].key, several.rows["output_head.quantize"].key) == (KERNEL["output_head.quantize"], CHAIN["output_head.quantize"])
     assert ids("output_head", large) == [library] and ids("output_head", several) == [library, layout]
     assert ids("mlp.down", several) == [library], "64 rows of four sequences: behind the entry"
     step = plan(configs.PROVIDERS, model.regimes, DeviceFacts((10, 0)), 4, 1, "native", model=model)
     assert ids("mlp.down", step) == ids("output_head", step) == [library], "the decode step's pair: as it was"
-    # the gate / up entry reads the row of the norm in front of the MLP the same way: a chain in a pass, a kernel in a step
+    # the gate / up entry reads the row of the norm in front of the MLP the same way.  Behind the norm's chain -- an override of the
+    # block, here -- the scales come row by row; behind its kernel, in a pass as in a step, the call is the entry's one launch
     entry = ("swiglu_fp4", "cuDNN FE", "exact")
-    assert (small.rows["add_norm_quantize"].band, several.rows["add_norm_quantize"].band) == ("same", "same") != (step.rows["add_norm_quantize"].band,) * 2
-    assert ids("mlp.gate_up", small) == ids("mlp.gate_up", several) == [entry, layout] and ids("mlp.gate_up", step) == [entry]
+    norm_on_chain = {"add_norm_quantize": "torch_ref.add_norm_quantize"}
+    behind_chain = [
+        plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), *shape, "native", norm_on_chain, model=passes) for shape in ((1, 64), (4, 16))
+    ]
+    assert [resolved.rows["add_norm_quantize"].band for resolved in behind_chain] == ["same", "same"] != [step.rows["add_norm_quantize"].band] * 2
+    assert [ids("mlp.gate_up", resolved) for resolved in behind_chain] == [[entry, layout]] * 2 and ids("mlp.gate_up", step) == [entry]
+    assert (small.rows["add_norm_quantize"].band, several.rows["add_norm_quantize"].band) == (step.rows["add_norm_quantize"].band,) * 2
+    assert (
+        ids("mlp.gate_up", small) == ids("mlp.gate_up", several) == ids("mlp.gate_up", large) == [entry]
+    ), "behind the norm's kernel row of a pass: the decode step's pair"
+    assert large["mlp.gate_up"].kernels[0].launches == 1, "the interim row: one launch of the entry's kernel per call, at every row count of a pass"
+    behind_chain.append(plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 1024, "native", norm_on_chain, model=passes))
+    assert behind_chain[-1].rows["mlp.gate_up"] is configs.GATE_UP_INTERIM_ROW and ids("mlp.gate_up", behind_chain[-1]) == [
+        entry,
+        layout,
+    ], "... as on a row of the step"
     assert all(step[block].kernels_in(step) is step[block].kernels for block in step.rows), "a decode step on its kernels: every census entry as it was"
 
     # the planned kernel table names, per block, the entries of the plan: the same ones ``expected`` holds a call to
@@ -590,11 +803,11 @@ def test_the_operand_of_the_librarys_multiply_and_the_launch_of_a_chains_scales(
         lines = [line.split("  ") for line in census.table(resolved).splitlines()[2:]]
         return {cells[1].strip(): [cell.strip() for cell in cells[2:] if cell.strip()] for cells in lines if cells[1].strip() in resolved.rows}
 
-    for resolved in (large, small, several, step):
+    for resolved in (large, small, several, step, chained):
         printed = planned(resolved)
         for block in ("mlp.gate_up", "mlp.down", "output_head"):
             assert ", ".join(kernel.id for kernel in resolved[block].kernels_in(resolved)) in printed[block], (block, printed[block])
-    assert "fi_mm_fp4, pytorch" in planned(large)["mlp.down"] and "fi_mm_fp4, pytorch" not in planned(small)["mlp.down"]
+    assert "fi_mm_fp4, pytorch" in planned(chained)["mlp.down"] and not any("fi_mm_fp4, pytorch" in planned(behind)["mlp.down"] for behind in (large, small))
     assert "fi_mm_fp4, pytorch" in planned(several)["output_head"] and "fi_mm_fp4, pytorch" not in planned(large)["output_head"]
     assert not any(
         "pytorch" in cell for block in ("mlp.gate_up", "mlp.down", "output_head") for cell in planned(step)[block]
@@ -655,23 +868,113 @@ def test_the_cosine_beside_the_band_of_a_row_wise_block():
 
 
 @pytest.mark.cpu_only_test
+def test_an_output_of_the_twin_that_no_row_is_held_to_fails_the_bar():
+    """The bar of a row-wise block of a pass holds every bf16 output of the twin, row by row, to the block's output in its
+    place.  Where the block hands none there, or a tensor of another shape or dtype, no row of that output is held to
+    anything: the cosine stays at 1 and the line prints no figure of a pass.  Such an output is counted and fails the
+    bar; the line names the count beside the figures of the outputs that were held, and a later call that holds does
+    not pass the block.  Through the hook of a checked pass: a block that hands one row where its twin hands four
+    equal rows is inside the band, element against element, and fails by the bar.  An output of the twin that is no
+    bf16 tensor is not this bar's, as before."""
+    from model_samples import tie_out
+
+    generator = torch.Generator().manual_seed(5)
+    rows = torch.randn(4, 32, generator=generator).to(torch.bfloat16)
+    unheld = "OF THE TWIN HELD TO NO ROW OF THE BLOCK"
+    for out, what in (((rows[:1].clone(),), "another shape"), ((), "none handed"), ((rows.float(),), "another dtype")):
+        stats = tie_out.BlockStats("bf16_rounding")
+        tie_out._judge_rows(stats, out, (rows,))
+        assert not stats.ok, (what, stats.line())
+        assert (stats.row_outputs, stats.row_unheld, stats.row_cosine) == (0, 1, 1.0) and stats.line().endswith(f"; of a pass: 1 OUTPUT {unheld}"), what
+        tie_out._judge_rows(stats, (rows.clone(),), (rows,))
+        assert not stats.ok and (stats.row_outputs, stats.row_unheld) == (1, 1), "a later call that holds does not pass the block"
+        assert "the cosine of a row of a bf16 output >= 1.000000000 (gated above 0.999)" in stats.line() and stats.line().endswith(
+            f"; of a pass: 1 OUTPUT {unheld}"
+        )
+    two = tie_out.BlockStats("bf16_rounding")
+    tie_out._judge_rows(two, (rows.clone(),), (rows, rows.clone()))
+    tie_out._judge_rows(two, (rows.clone(), rows[:0].clone()), (rows, rows.clone()))
+    assert not two.ok and (two.row_outputs, two.row_unheld) == (2, 2) and two.line().endswith(f"; of a pass: 2 OUTPUTS {unheld}")
+    codes = tie_out.BlockStats("row_quantize_fp4")
+    tie_out._judge_rows(codes, (), (rows,))  # what the codes of a call stand for, where they are no pair of codes and block scales
+    assert not codes.ok and codes.row_unheld == 1 and codes.line().endswith(f"; of a pass: 1 OUTPUT {unheld}")
+    other = tie_out.BlockStats("bf16_rounding")
+    tie_out._judge_rows(other, (), (torch.ones(2, 8, dtype=torch.uint8), torch.ones(2, 8)))
+    tie_out._judge_rows(other, (rows.clone(), rows.clone()), (rows,))
+    assert other.ok and (other.row_outputs, other.row_unheld) == (1, 0) and unheld not in other.line(), "no bf16 output of the twin went unheld"
+
+    # through the hook: the twin hands four equal rows, the block one of them -- element against element every row is the twin's
+    equal = rows[:1].repeat(4, 1)
+
+    class Twin:
+        def __call__(self, x):
+            return x.clone()
+
+        def compared(self, out):
+            return out
+
+    class Entry(Twin):
+        """A stand-in for a block of a pass: the first ``handed`` rows of what its twin writes."""
+
+        state_args = ()
+
+        def __init__(self, handed):
+            self.handed = handed
+
+        def __call__(self, x):
+            return x[: self.handed].clone()
+
+        def twin(self, reference):
+            return Twin()
+
+    session = SimpleNamespace(_running=SimpleNamespace(rows={"a block": SimpleNamespace(band="bf16_rounding")}, tokens=4))
+    for handed in (4, 1):
+        tap = tie_out.PassTap(session, lambda tokens: {"a block": None})
+        tap("a block", 0, Entry(handed), (equal,))
+        stats = tap.stats["a block"]
+        assert (stats.worst_units, stats.elements) == (0.0, 128), "inside the band, element against element"
+        assert stats.ok == (handed == 4), (handed, stats.line())
+        assert (stats.row_outputs, stats.row_unheld) == ((1, 0) if handed == 4 else (0, 1)), (handed, stats.line())
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block", ["mlp.gate_up", "output_head.quantize"])
 def test_the_cosine_of_the_rows_the_codes_of_a_block_stand_for(block):
     """The gate / up entry and the head's quantise entry write 4-bit codes with their block scales and no bf16 output.  Beside
     its band the hook of a checked pass holds such a call at the same bar on the rows the codes stand for -- every code
     times the scale of its block of sixteen -- row by row against the twin's.  The twin's own bytes are at 1 and pass.
-    Planted in the block's output, one each: two rows exchanged, one row with every sign turned, and a block scale
-    that is no finite value.  Each fails the call, and each fails the bar where the rows are judged alone, without
-    the band; the block's line prints the figure, or that it is not a number."""
+    Planted in the block's output, one each, in its last four rows: two rows exchanged, one row with every sign turned,
+    and a block scale that is no finite value.  Each fails the call, and each fails the bar where the rows are judged
+    alone, without the band; the block's line prints the figure, or that it is not a number.  Four rows here."""
+    _the_code_rows_of_a_block_are_held(block, 4)
+
+
+@pytest.mark.cpu_only_test
+def test_the_cosine_of_the_code_rows_of_a_pass_on_the_interim_row_reads_every_row():
+    """The same bar on a pass of the gate / up on its interim row: 130 rows -- three token tiles of the entry and two bands
+    of block scales --, with the row of the plan the interim row itself.  The faults stand in the last four rows of the
+    call, above the first token tile and above the second: the bar reads every row of a pass, not the first tile's."""
+    _the_code_rows_of_a_block_are_held("mlp.gate_up", 130)
+
+
+def _the_code_rows_of_a_block_are_held(block, rows):
+    """The hook of a checked pass on one call of ``block`` of ``rows`` rows whose output is 4-bit codes with their block
+    scales: the control at 1, and each of three faults planted in the last four rows fails the call and the bar."""
     from model_samples import tie_out
     from model_samples.providers import Quant, torch_ref
+    from model_samples.qwen_dense import configs
     from model_samples.weights import BlockScaledTensor, dequantize, quantize_nvfp4
 
     band = BAND[block]
     assert band in tie_out.CODE_ROW_BANDS and set(tie_out.CODE_ROW_BANDS) < set(tie_out.ROW_WISE_BANDS) and "bf16_rounding" not in tie_out.CODE_ROW_BANDS
     torch.manual_seed(11)
-    width, rows = 256, 4
-    if block == "mlp.gate_up":  # four rows of a 256-wide activation on a merged weight of 64 gate and 64 up rows
+    width = 256
+    first, second, turned, lost = range(rows - 4, rows)  # the rows the faults are planted in: the last four of the call
+    of_row = SimpleNamespace(band=band)
+    if rows > ONE_TILE:  # a pass above one token tile: the row of the plan is the interim row, and the faults are above the first tile
+        of_row = configs.GATE_UP_INTERIM_ROW
+        assert block == "mlp.gate_up" and of_row.serves_run(1, rows) and of_row.band == band and first > ONE_TILE
+    if block == "mlp.gate_up":  # rows of a 256-wide activation on a merged weight of 64 gate and 64 up rows
         merged = dequantize(quantize_nvfp4(torch.randn(128, width) * width**-0.5, 6.5 * width**-0.5 / (448 * 6)))
         operands = (quantize_nvfp4(torch.randn(rows, width), 8.0 / (448 * 6)), merged, Quant("nvfp4", 32.0 / (448 * 6)))
         twin, written = (torch_ref.GateUpFp4Bound(None, None, None, {}) for _ in range(2))
@@ -691,11 +994,11 @@ def test_the_cosine_of_the_rows_the_codes_of_a_block_stand_for(block):
             out = written(*handed)
             codes, scales = out.codes.clone(), out.block_scales.clone()
             if self.fault == "two rows exchanged":
-                codes[[0, 1]], scales[[0, 1]] = codes[[1, 0]], scales[[1, 0]]
+                codes[[first, second]], scales[[first, second]] = codes[[second, first]], scales[[second, first]]
             elif self.fault == "one row with every sign turned":
-                codes[2] ^= 0x88  # the sign bit of both codes of a byte
+                codes[turned] ^= 0x88  # the sign bit of both codes of a byte
             elif self.fault == "a block scale that is no finite value":
-                scales[3, 0] = 0x7F
+                scales[lost, 0] = 0x7F
             return BlockScaledTensor(codes, scales, out.scale)
 
         def compared(self, out):
@@ -704,7 +1007,7 @@ def test_the_cosine_of_the_rows_the_codes_of_a_block_stand_for(block):
         def twin(self, reference):
             return twin
 
-    session = SimpleNamespace(_running=SimpleNamespace(rows={block: SimpleNamespace(band=band)}, tokens=rows))
+    session = SimpleNamespace(_running=SimpleNamespace(rows={block: of_row}, tokens=rows))
 
     def checked(fault=""):
         held = tie_out.PassTap(session, lambda tokens: {block: None})
@@ -787,7 +1090,8 @@ def test_a_held_pass_goes_on_with_the_bytes_of_the_chain(twin):
 def test_the_readme_lines_of_the_rows_are_the_rendered_table():
     """The lines the table of a pass renders for a README (``configs.readme_table``): the kernel rows of the MLP and the head
     stand in the place of the chains' lines on compute capability 10.0, in a pass of one sequence of 64 tokens, in the
-    stacks ``native`` and ``fe-entries`` -- for the gate / up entry the row of that pass's token tile.  On another
+    stacks ``native`` and ``fe-entries`` -- for the gate / up entry the row of that pass's token tile, and above 64
+    tokens the same line, the interim row's: the entry in the form of its widest tile.  On another
     class, and in the other two stacks, the table of a pass holds the chains' lines.  The table of a pass of any length
     names for each of the four blocks the row a plan of that pass selects: the head is asked at the one row per sequence
     it is called with, so that a pass above the range of the head's rows still shows them."""
@@ -808,7 +1112,10 @@ def test_the_readme_lines_of_the_rows_are_the_rendered_table():
             on_row = stack in STACKS[block]
             assert (f"| `{KERNEL[block]}` | " in lines[block]) == on_row and (lines[block] == chains[block]) != on_row, (stack, block)
         assert "[TOKEN_TILE 64, " in lines["mlp.gate_up"], "the row of the pass's own token tile"
-        assert "[TOKEN_TILE 8, " in rendered(stack, tokens=8)["mlp.gate_up"] and rendered(stack, tokens=65)["mlp.gate_up"] == chains["mlp.gate_up"]
+        assert "[TOKEN_TILE 8, " in rendered(stack, tokens=8)["mlp.gate_up"]
+        assert all(
+            rendered(stack, tokens=tokens)["mlp.gate_up"] == lines["mlp.gate_up"] for tokens in (65, 1024, 8192)
+        ), "the interim row: the line of 64 tokens"
         assert all(rendered(stack, cc)[block] == chains[block] for cc in OTHER_CLASSES[:2] for block in BLOCKS), stack
     assert all(rendered("fe-cublas")[block] == chains[block] for block in BLOCKS)
     # the table of a pass is the plan of that pass: at every length, the row of each block -- the head's at one row per sequence

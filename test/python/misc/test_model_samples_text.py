@@ -2795,7 +2795,7 @@ def test_one_help_text_holds_both_kinds_of_run_and_names_no_other_program(monkey
         "samples/models/qwen_dense/README.md",
     ):
         assert part in shown, part
-    assert shown.count("; not with draft tokens") == 3, "--prompt-route, --dump-census and --perf-trace-records: each flag such a run refuses says so"
+    assert shown.count("; not with draft tokens") == 2, "--dump-census and --perf-trace-records: each flag such a run refuses says so"
     assert "it traces the first that do; not with draft tokens (default 160000)" in shown
     assert (
         "With --draft-tokens N: the decode rate at N draft tokens; the report says what the steps of its timed requests launched from Python" in shown
