@@ -1684,4 +1684,3 @@ def test_a_pool_of_one_slot_takes_any_slot_stride():
         assert bits_equal(model.call(x, [70], [0], [0]), want[0]), f"slot stride {step}"
         assert bits_equal(model.state, want[1]), f"slot stride {step}: the slot's row"
         assert bool((base[:4096] == 0.25).all()) and bool((base[4096 + row :] == 0.25).all()), f"slot stride {step}: around the row"
-
