@@ -21,6 +21,7 @@ import itertools
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -6771,20 +6772,22 @@ def test_gdp_open_chunk_direct_graph_refuses_slot_buffers_of_another_size(backen
         said = refusal([(own_pool, producer(more))])
         assert bool((more == 0.25).all()), f"a pool of more rows as {name}"
         assert "initial_state is bound to storage" in said, f"a pool of more rows as {name}: {said}"
-    # storage of another geometry that the pack reads by its capacity: compact rows in another axis order (more bytes, and
-    # as many), as many bytes under another shape, a pool of another shape
-    for name, rows in (
-        ("rows of the long size, turned", torch.full((long, 3), SLOT_FILL, dtype=torch.uint8, device="cuda").t()),
-        ("rows of the default size, turned", torch.full((short, 3), SLOT_FILL, dtype=torch.uint8, device="cuda").t()),
-        ("as many bytes under another shape", torch.full((short, 3), SLOT_FILL, dtype=torch.uint8, device="cuda")),
+    # storage of another geometry: the pack reads compact storage of other extents by its capacity, in any axis order
+    # (more bytes, or as many); rows of the declared extents in another axis order keep their strides
+    fill = lambda *shape: torch.full(shape, SLOT_FILL, dtype=torch.uint8, device="cuda")  # noqa: E731
+    for name, rows, message in (
+        ("rows of the long size, turned", fill(long, 3).t(), "open_chunk is bound to storage"),
+        ("as many bytes under another shape, turned", fill(3, short).t(), "open_chunk is bound to storage of another geometry"),
+        ("as many bytes under another shape", fill(short, 3), "open_chunk is bound to storage of another geometry"),
+        ("rows of the default size, turned", fill(short, 3).t(), "open_chunk must be bound as .* rows of unit stride"),
     ):
         said = refusal([(own, rows)])
         assert bool((rows == SLOT_FILL).all()), f"{name}: the storage"
-        assert "open_chunk is bound to storage" in said, f"{name}: {said}"
+        assert re.search(message, said), f"{name}: {said}"
     other = torch.full((3, case.HO, case.K, case.V), 0.25, device="cuda")
     said = refusal([(own_pool, other)])
     assert bool((other == 0.25).all()), "a pool of another shape"
-    assert "initial_state is bound to storage" in said, f"a pool of another shape: {said}"
+    assert "initial_state is bound to storage of another geometry" in said, f"a pool of another shape: {said}"
     execute_recorded(recorded, [(own_pool, pool), (own, wide.data_ptr())])  # a bare address: no size to hold it to
     assert torch.equal(store[:long], kept[1][:long]) and torch.equal(store[4 * long :], kept[1][4 * long :]), "a bare address: the bytes around the storage"
     store.copy_(kept[1])
