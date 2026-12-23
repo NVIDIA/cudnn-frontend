@@ -263,6 +263,7 @@ def test_sm90_glu_outputs_allocated_on_launch_stream():
 
     problem = make_problem((256, 256), n=256, k=256)
     launch = torch.cuda.Stream()
+    launch.wait_stream(torch.cuda.current_stream())
     seen = []
     real = torch.empty_strided
 
