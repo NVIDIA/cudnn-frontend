@@ -307,7 +307,7 @@ class FrostLaPlan(CompiledPlan):
             facts = variant_pack.native._facts_as(self.indices, operand_facts, DTYPE_NAMES)  # read every call, nothing kept
             described = variant_pack.graph_described  # empty unless the pack read an operand as its declaration
             if described:
-                described = [at for at, slot in enumerate(self.indices) if slot in described]
+                described = [binding[0] for binding, slot in zip(self.slot_bindings, self.indices) if slot in described]
             refusal = slot_call_refusal(facts, self.slot_bindings, self.compiled.device, self.compiled.slot_bytes, described)
             if refusal:
                 raise ValueError(f"{self.compiled.plan_name}: {refusal}")

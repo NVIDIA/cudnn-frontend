@@ -831,6 +831,9 @@ class CompiledGdn:
         self.index_accepted = pos.get("num_accepted_tokens")
         self.shaped_ports = tuple((name, pos[name], shape, kind) for name, (shape, kind) in self.declared.items() if name in pos)
         self.checks_shapes = self.open_chunk or self.anchored
+        # a slot call's operands are held to their declared shapes and types on every execute (slot_call_refusal)
+        typed = self.slot_geometry if self.open_chunk else {}
+        self.typed_ports = tuple(port for port in self.shaped_ports if typed.get(port[0], ((), None))[1] is None)
         self.index_train_states = pos.get("train_states")
         self.train_others = [(name, slot) for name, slot in pos.items() if name != "train_states"]
         if self.chain:
@@ -938,8 +941,9 @@ class CompiledGdn:
 
     def check_producers(self, variant_pack, slots) -> None:
         """Refuse what would make a kernel address bytes an operand does not hold.  On ``open_chunk`` plans and on the
-        anchored ones: an operand of another element type than declared (``run`` refuses another shape) and every shape
-        override.  On the other ``call_invariant`` plans: a shape override that changes a shape, spaces an operand's
+        anchored ones: an operand of another element type than declared (``run`` refuses another shape; a slot call's
+        declared shapes and types are held by ``slot_call_refusal``, and only its untyped output is read here) and
+        every shape override.  On the other ``call_invariant`` plans: a shape override that changes a shape, spaces an operand's
         rows apart, or names more bytes than the operand's producer holds (the regions are sized when the plan is built).
         A ``train_states`` slot whose producer holds fewer bytes than the declared buffer or sits on another device."""
         if self.train_states:
@@ -953,7 +957,7 @@ class CompiledGdn:
         if not (self.checks_shapes or overridden):
             return
         described, native = variant_pack.graph_described, variant_pack.native
-        for name, index, _, kind in self.shaped_ports:
+        for name, index, _, kind in self.typed_ports:
             slot = slots[index]
             if kind == (0, 0) or slot in described or name == "train_states":  # run checks the buffer
                 continue
@@ -981,16 +985,15 @@ class CompiledGdn:
                     raise ValueError(f"{self.plan_name}: {name} holds {holds} bytes under a shape override that names {need} (-1: its producer states none)")
 
     def run(self, views, workspace, stream, context=None) -> None:
-        if self.checks_shapes:  # an operand smaller than its declaration keeps its own shape
+        if self.anchored:  # an operand smaller than its declaration keeps its own shape (a slot call: slot_call_refusal)
             for name, index, shape, _ in self.shaped_ports:
                 if tuple(views[index].shape) != shape:
                     raise ValueError(f"{self.plan_name}: {name} is {list(views[index].shape)}, the plan was built for {list(shape)}")
-            # the compiled launches read k and v by family; a slot plan reads beta, and its step call all three, by stride
+        # the compiled launches read k and v by family; a slot plan reads beta, and its step call all three, by stride
+        if self.checks_shapes and not (self.open_chunk and (self.step_call or self.window_step)):
             ranks = ((self.index_k, 3), (self.index_v, 3), (self.index_beta, 2))[: 2 if self.open_chunk else 3]
             families = tuple(family_slots(views[index], self.expand_num, rank) for index, rank in ranks)
-            if self.open_chunk and (self.step_call or self.window_step):
-                pass
-            elif self.row_families is None:
+            if self.row_families is None:
                 self.row_families = families
             elif families != self.row_families:  # the launches were compiled for the first call's row layout
                 raise ValueError(f"{self.plan_name}: the token strides of k, v and beta differ from those of the plan's first call")
@@ -1170,18 +1173,12 @@ class CompiledGdn:
         the long region hold sequences inside the first piece: the tokens behind the open block run as an uncut forward,
         as one forward with the open block where the call's k and v rows lie as the slot's do, and nothing folds; a
         window call runs on such rows only."""
-        from .common.gdp_slot import FORMAT_STEP, MAX_ROW_PITCH, MAX_TOKENS, format_word, row_pitch_served
+        from .common.gdp_slot import FORMAT_STEP, MAX_TOKENS, format_word
         from .common.piece_chain import ANCHOR_HI
         from .kernel import gdp_open_chunk_f16 as slot_kernels
 
         if final_state is None or data_ptr(final_state) != data_ptr(pool):
             raise ValueError(f"{self.plan_name}: open_chunk writes each sequence's state to the pool, so final_state must be bound to the initial_state buffer")
-        pitch = int(open_chunk.stride()[0])
-        if not row_pitch_served(pitch, int(open_chunk.shape[1])) or data_ptr(open_chunk) % 16:
-            raise ValueError(
-                f"{self.plan_name}: open_chunk rows must start 16-byte aligned, not overlap and lie less than {MAX_ROW_PITCH} bytes apart; "
-                f"got a row stride of {pitch} at address {data_ptr(open_chunk)}"
-            )
         slot = dict(zip(self.slot_names, self.slot_carve.carve(data_ptr(open_chunk), self.slot_bytes, self.device)))
         word = format_word(self.heads_k, self.heads_v, self.n_heads_out, self.io_name, self.gate_name, self.beta_name, self.long_slots)
         # a sequence past the first piece needs the long region, and the fold that only the step's plans have

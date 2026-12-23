@@ -6514,17 +6514,17 @@ def test_gdp_slot_call_holds_the_slot_buffers_to_their_declaration():
         assert f"open_chunk is bound to storage of {held} elements" in slot_call_refusal(rows(held), bindings, 0, size)
     assert "storage that holds" in slot_call_refusal(rows(3 * size - 1), bindings, 0, size)
     # the declared bytes through a view of another shape or axis order: declined where the producer stated its extents
-    assert "open_chunk is bound through a view of another shape or axis order" in slot_call_refusal(rows(3 * size), bindings, 0, size, described=[0])
-    assert slot_call_refusal(rows(-1), bindings, 0, size, described=[0]) is None
+    assert "open_chunk is bound through a view of another shape or axis order" in slot_call_refusal(rows(3 * size), bindings, 0, size, described=["open_chunk"])
+    assert slot_call_refusal(rows(-1), bindings, 0, size, described=["open_chunk"]) is None
     many = -(-3 * long // size) * size  # rows of the default size that hold a declaration of rows of the long size
     assert "open_chunk is bound to storage" in slot_call_refusal(rows(many, long, (3, long)), [("open_chunk", (3, long), "uint8")], 0, long)
     pool = lambda held: [(4096, "float32", here, held, (3, 2, 64, 128), (16384, 8192, 128, 1))]  # noqa: E731
     bindings = [("initial_state", (3, 2, 64, 128), "float32")]
     assert slot_call_refusal(pool(3 * 16384), bindings, 0, size) is None and slot_call_refusal(pool(-1), bindings, 0, size) is None
     assert "initial_state is bound to storage of 81920 elements" in slot_call_refusal(pool(5 * 16384), bindings, 0, size)
-    assert "initial_state is bound through a view of another shape or axis order" in slot_call_refusal(pool(3 * 16384), bindings, 0, size, described=[0])
+    assert "initial_state is bound through a view of another shape or axis order" in slot_call_refusal(pool(3 * 16384), bindings, 0, size, described=["initial_state"])
     q = [(4096, "bfloat16", here, 4096, (4, 2, 128), (256, 128, 1))]
-    assert slot_call_refusal(q, [("q", (4, 2, 128), "bfloat16")], 0, size, described=[0]) is None
+    assert slot_call_refusal(q, [("q", (4, 2, 128), "bfloat16")], 0, size, described=["q"]) is None
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
