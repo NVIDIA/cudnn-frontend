@@ -4376,7 +4376,23 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
         selected = getattr(self, "_selected_kernel", None)
         tile = 0 if (self._fp8 or self._low_bit_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
-        if selected is not None and getattr(selected, "implementation", None) == fp8_swap_ab.NAME:
+        from cudnn.sdpa.fwd.kernels.sm100.d256_f16_contract import SWAP_AB
+
+        if getattr(selected, "bi", False) and getattr(selected, "implementation", None) == SWAP_AB and self.batch_invariant:
+            from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
+            from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import bi_cluster_fold_decline
+
+            reason = bi_cluster_fold_decline(
+                device_cc=self._device_cc,
+                split_kv=self.split_kv,
+                kv_chunk_split=1 if self._bi_split() else 0,
+                d_v=int(self.head_dim_v),
+                gathered=bool(self.paged) and int(self.paged_page_size or 0) in BI_GATHER_PAGES,
+                o_matches_qkv=self.o_desc.dtype == self.q_desc.dtype,
+                low_bit_kv=self._low_bit_kv,
+                o_scale=self.o_scale,
+            )
+        elif selected is not None and getattr(selected, "implementation", None) == fp8_swap_ab.NAME:
             reason = fp8_swap_ab.cluster_reduce_decline(
                 device_cc=self._device_cc,
                 d_shape=self.flavor,
@@ -4733,8 +4749,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             has_sink=self.has_sink and not self.packed_thd_split and not (self._fp8 and self.split_kv > 1),
             # Packed split owns the final combine in this template. Its main
             # kernel keeps partial Stats natural-log; retain the requested
-            # final base for the combine instead of discarding it here.
-            stats_log2=self.stats_log2 and (self.split_kv == 1 or self.packed_thd_split),
+            # final base for the combine instead of discarding it here. The
+            # batch-invariant in-launch fold finishes the Stats itself.
+            stats_log2=self.stats_log2 and (self.split_kv == 1 or self.packed_thd_split or (self.batch_invariant and self.cluster_reduce)),
             seq_kv_lens_present=self.seq_kv_lens_present,
             seq_q_lens_present=self.seq_q_lens_present,
             kv_tail_mask=getattr(self, "_kv_tail_mask", False),

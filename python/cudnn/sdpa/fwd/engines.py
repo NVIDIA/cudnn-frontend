@@ -4179,7 +4179,8 @@ def _sm100_d256_specs():
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
         tile_ms=frozenset({16}),
-        cluster_reduces=frozenset({False}),
+        # CLUSTER_K_REDUCE: the class's in-launch fold (contract.bi_cluster_fold_decline is its domain).
+        cluster_reduces=frozenset({False, True}),
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
