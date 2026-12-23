@@ -63,8 +63,9 @@ class Geometry:
 def mismatch(facts, knobs):
     if not in_domain(facts):
         return "small-head half multi-Q requires supported dtypes and exact D32/D64/D128 on SM100/SM103"
-    if facts.has_paged_kv and facts.paged_k_table_t is not None and facts.paged_v_table_t is not None:
-        # The multi-Q host binds a single (batch, page) stride pair for both page tables.
+    tables = (facts.paged_k_table_t, facts.paged_v_table_t)
+    if facts.has_paged_kv and all(hasattr(t, "get_stride") for t in tables):
+        # The multi-Q host binds a single (batch, page) stride pair for both page tables; pure-fact probes may omit the strides.
         k_stride = tuple(facts.paged_k_table_t.get_stride())[::2]
         v_stride = tuple(facts.paged_v_table_t.get_stride())[::2]
         if k_stride != v_stride:
