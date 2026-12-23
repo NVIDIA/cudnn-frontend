@@ -248,7 +248,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert {key: providers.ENTRY_NAMES[key] for key in row_scaled} == row_scaled, "the two entries no row of the model calls"
     assert providers.factories()["fe.norm_pair_quant_decode"] is fe.NormPairQuantDecodeBlock
     assert providers.factories()["fe.attention_gate_row_quant_decode"] is fe.AttentionGateRowQuantDecodeBlock
-    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 37 and set(providers.KEYS) == set(providers.factories())
+    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 38 and set(providers.KEYS) == set(providers.factories())
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
     # ... and four entries of the package are rows of the drafter alone: the 8-bit row quantise under a scale per row, the row argmax, and the two above
@@ -266,7 +266,8 @@ def test_the_drafters_plan_its_table_and_its_keys():
         "fe.gated_attention_block_extend",
         "fe.gated_delta_net+torch_ref.gdn_chains",
         "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
-    }, "the two blocks a pass has and a step has not, the two kernel rows of the first and the kernel row of the second"
+        "fe.batch_invariant_matmul_fp8",
+    }, "the two blocks a pass has and a step has not, the two kernel rows of the first, the kernel row of the second, and the graph of the two projections"
     assert not used_by_the_model & set(row_scaled) and set(providers.KEYS) == used_by_the_model | set(new) | only | used_by_a_prompt_pass | set(
         row_scaled
     ), "no key that no table names"
@@ -462,7 +463,7 @@ def test_the_drafters_call_behind_a_prompt_pass_its_table_and_its_plans():
         "draft.norm_quantize": "torch_ref.add_norm_quantize",
         "draft.attention.prepare": "torch_ref.attention_prepare",
     }
-    assert set(keys.values()) <= {rows[-1].key for rows in drafter.provider_table.values()} and len(providers.KEYS) == 37, "no key is new to the closed list"
+    assert set(keys.values()) <= {rows[-1].key for rows in drafter.provider_table.values()} and len(providers.KEYS) == 38, "no key is new to the closed list"
 
     # a plan of the call: the same rows whatever the stack, the class, the widths and the rows of the call
     built = {
@@ -1116,6 +1117,67 @@ def test_a_value_that_is_not_finite_fails_its_block():
         stats = multiply(out, ref)
         assert not stats.ok and not stats.finite and "NON-FINITE VALUES" in stats.line(), stats.line()
     assert "largest distance nan" in multiply(nan, ref).line()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("band", ["bf16_rounding", "bf16_rounding_row", "bf16_unit", "bitwise"])
+def test_a_tensor_one_side_alone_hands_over_fails_its_block(band):
+    """A call whose block hands the comparison another count of tensors than its twin leaves tensors that nothing was
+    compared with -- every tensor of the twin, where the block hands none.  Each band without a judge of its own fails
+    the block for it, and the block's line counts the elements that stood on one side alone: a distance or a share
+    over no element is not a pass.  The same count on both sides is judged as it was, and a later call that holds
+    does not pass the block."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+
+    ref = torch.arange(1, 9, dtype=torch.float32).view(2, 4).to(torch.bfloat16)
+
+    def judged(*calls):
+        stats = tie_out.BlockStats(band)
+        for out, twin_out in calls:
+            stats.calls += 1
+            tie_out.BlockTap._judge(stats, out, twin_out, [], [])
+        held, _, lines = tie_out._block_lines(SimpleNamespace(calls=len(calls), stats={"a block": stats}), "fp64")
+        return stats, held, lines
+
+    alone = "ELEMENTS OF TENSORS THAT ONE SIDE ALONE HANDED OVER"
+    stats, held, lines = judged(((ref.clone(),), (ref,)))
+    assert stats.ok and held and alone not in lines[1] and lines[1].endswith(f"[band: {band}]  PASS"), lines
+    for out, twin_out, unpaired in (((), (ref,), 8), ((ref.clone(),), (ref, ref[:1]), 4), ((ref.clone(), ref[:1].clone()), (ref,), 4)):
+        stats, held, lines = judged((out, twin_out))
+        assert not stats.ok and not held, (band, lines)
+        assert lines[0].endswith("0 of 1 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    FAIL"), lines
+        assert stats.unpaired == unpaired and lines[1].endswith(f"; {unpaired} {alone}  [band: {band}]  FAIL"), lines
+    stats, held, lines = judged(((), (ref,)), ((ref.clone(),), (ref,)))
+    assert not stats.ok and not held and lines[1].endswith(f"; 8 {alone}  [band: {band}]  FAIL"), lines
+
+
+@pytest.mark.cpu_only_test
+def test_the_line_of_a_block_names_one_element_and_a_tensor_of_none_that_one_side_alone_hands_over():
+    """The line of a block that failed because one side alone handed a tensor over says so by the count of its elements: in
+    the singular for one element, and with a count of 0 for a tensor of no element -- nothing was compared with that
+    tensor either, the block fails for it, and never without words.  In every band without a judge of its own, from
+    either side."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+
+    ref = torch.arange(1, 9, dtype=torch.float32).view(2, 4).to(torch.bfloat16)
+    one, none = ref[:1, :1], ref[:0]
+    for band in ("bf16_rounding", "bf16_rounding_row", "bf16_unit", "bitwise"):
+        for surplus, said in ((one, "1 ELEMENT"), (none, "0 ELEMENTS")):
+            for out, twin_out in (((ref.clone(),), (ref, surplus)), ((ref.clone(), surplus.clone()), (ref,))):
+                stats = tie_out.BlockStats(band, calls=1)
+                tie_out.BlockTap._judge(stats, out, twin_out, [], [])
+                held, _, lines = tie_out._block_lines(SimpleNamespace(calls=1, stats={"a block": stats}), "fp64")
+                assert not stats.ok and not held, (band, lines)
+                assert lines[1].endswith(f"; {said} OF TENSORS THAT ONE SIDE ALONE HANDED OVER  [band: {band}]  FAIL"), (band, lines)
+                assert (stats.unpaired_tensors, stats.unpaired) == (1, surplus.numel()), (band, lines)
+        stats = tie_out.BlockStats(band, calls=1)
+        tie_out.BlockTap._judge(stats, (ref.clone(),), (ref, one, none), [], [])  # two such tensors in one call: each is counted
+        assert not stats.ok and (stats.unpaired_tensors, stats.unpaired) == (2, 1), (band, stats.line())
+        assert stats.line().endswith("; 1 ELEMENT OF TENSORS THAT ONE SIDE ALONE HANDED OVER"), (band, stats.line())
 
 
 @pytest.mark.cpu_only_test
@@ -3028,20 +3090,23 @@ def test_a_plan_says_whether_its_step_can_be_recorded():
     adapters' own data (``Block.captures``) and before anything is built.  The adapters that say yes are the closed
     list's adapters to an entry and to a library call, the lookup, the token choice -- the model's and the one over a
     drafter's listed rows -- and a drafter's SiLU x up: launches of PyTorch's own with nothing formed on the host; every
-    reference chain and every multiply over a copy says no, and so does the adapter of a prompt pass that runs an
-    operation between reference chains (a pass is not recorded).  On compute capability 10.0 the stack ``native`` has no block that says no, at
+    reference chain and every multiply over a copy says no, and so do the two adapters of a prompt pass alone -- the one
+    that runs an operation between reference chains and the one that executes a graph the sample builds (a pass is not
+    recorded).  On compute capability 10.0 the stack ``native`` has no block that says no, at
     two layers and at the published depth; every other stack names its first block that cannot, with the reason of
     its row; and ``native`` itself names one where a block of it falls to a fallback row (a row count past its rows,
     a class its library rows do not serve).  A block whose calls several rows serve answers part by part."""
     from model_samples import blocks, providers
-    from model_samples.qwen_dense import QwenDense
+    from model_samples.qwen_dense import QwenDense, configs
 
     yes = {key for key, factory in providers.factories().items() if getattr(factory, "captures", False)}
     between_chains = {key for key in providers.KEYS if key.startswith("fe.") and "+torch_ref." in key}
     assert between_chains == {"fe.gated_delta_net+torch_ref.gdn_chains", "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"}
+    graphs = {"fe.batch_invariant_matmul_fp8"}  # a graph of the sample's own: a row of a prompt pass, never of a step
+    assert not any(row.key in graphs for table in (configs.PROVIDERS, configs.DRAFTER_PROVIDERS) for rows in table.values() for row in rows)
     own = {"torch.index_select", "torch.argmax", "torch.argmax+lookup", "torch_ref.silu_mul"}  # PyTorch's own launches, nothing formed on the host
     passes_only = {"fe.gated_attention_block_extend"}  # the block of a pass: it writes a layer's scales in front of its launches, and no pass is recorded
-    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains - passes_only | own
+    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains - graphs - passes_only | own
     assert providers.BlockBase.captures is False and blocks.BySite.captures is False, "an adapter that does not say so cannot be recorded"
     cannot = "which a recorded launch sequence cannot hold"
     for layers in (2, 64):

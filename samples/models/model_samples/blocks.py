@@ -372,6 +372,19 @@ class Plan(dict):
                 block.first_use(self.sequences, self.tokens_of(name))
             self.first_used = True
 
+    def make_scale_elements(self, scales: Callable[[str, str], Sequence[tuple]]) -> None:
+        """Before the first call of a block of this plan: every part whose block binds a static scale as an element on the
+        device (``scale_elements``) is handed the scales of its calls and makes their elements
+        (``make_scale_elements``).  ``scales(block, call site)``: for every call of that block at that site, the static
+        scales of the call -- the Python numbers the load fixed (a family's ``static_scales`` on the weights of the
+        session).  Whoever holds the plan and the weights calls this where no block is being called: a session at its
+        load, for every plan it has by then, and for a plan it resolves behind the load where it resolves it.  A
+        plan without such a block asks for nothing, and a second hand-over of a scale makes nothing."""
+        for _, name, site, row, block in self.parts():
+            if getattr(block, "scale_elements", False):
+                sites = (site,) if site else (row.served if row.sites else ("",))
+                block.make_scale_elements(name, [call for each in sites for call in scales(name, each)])
+
     def tokens_of(self, name: str) -> int:
         """The tokens per sequence block ``name`` is called with: the plan's, unless the model said otherwise when the plan
         was resolved (``block_tokens``).  Its row was selected, its entry asked and its first use made at that count."""

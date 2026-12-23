@@ -605,7 +605,9 @@ def test_a_merge_rule_that_keeps_a_scale_per_weight_row_leaves_the_attention_lay
     session, table = planned("largest_scale")
     chunk = session.pass_plans[session.pass_chunk]
     assert chunk.rows["attention.prompt"].key == BLOCK_KEY and chunk.declined == {} and BLOCK_ENTRY in line_of(table)
-    assert IN_AT_ATTENTION in session.stored_weights()
+    # the load keeps the stored in-projection -- under the block's name, where the graph of a full pass multiplies on the codes of its
+    # every call -- and the layout of the attention layers' call site is the block's band order
+    assert IN_AT_ATTENTION.split(" at ")[0] in session.stored_weights() and IN_AT_ATTENTION in session.stored_layouts()
     merged, banded = kept(session, "largest_scale")
     assert isinstance(merged, ScaledTensor) and merged.scale == 0.02, "re-quantised at the largest scale of its parts"
     assert isinstance(banded, BandOrderWeight) and banded.scale == merged.scale and not _same(banded.codes, merged.codes)
@@ -619,7 +621,10 @@ def test_a_merge_rule_that_keeps_a_scale_per_weight_row_leaves_the_attention_lay
     assert _same(merged.codes, torch.cat([part.codes for part in parts])), "... and every part's own codes"
     chunk = session.pass_plans[session.pass_chunk]
     reason = f"{BLOCK_ENTRY} takes one scale per weight; the merge rule 'own_scale' keeps one per weight row"
-    assert chunk.rows["attention.prompt"].key == CHAIN_KEY and chunk.declined == {"attention.prompt": reason}
+    # ... and the plan passes over the graph's rows of the two projections of a linear-attention layer for the same reason, in their entry's words
+    graph = blocks.entry_name("fe.batch_invariant_matmul_fp8")
+    passed_over = {block: reason.replace(BLOCK_ENTRY, graph) for block in ("projection.fp8.in", "projection.fp8.out")}
+    assert chunk.rows["attention.prompt"].key == CHAIN_KEY and chunk.declined == {"attention.prompt": reason, **passed_over}
     assert line_of(table).endswith(f"{chain_reason} ({reason})") and BLOCK_ENTRY not in line_of(table).split("fallback: ")[0]
     assert IN_AT_ATTENTION not in session.stored_weights() and OUT_AT_ATTENTION not in session.stored_weights()
     assert session.pass_plan(33).rows["attention.prompt"].key == CHAIN_KEY, "a part of the prompt: the chain as well"
@@ -628,7 +633,8 @@ def test_a_merge_rule_that_keeps_a_scale_per_weight_row_leaves_the_attention_lay
     with pytest.raises(NotImplementedError, match=rf'^{re.escape(reason)}: load with the merge rule "largest_scale", or select another declared row'):
         planned("own_scale", **{"attention.prompt": BLOCK_KEY})  # the row that was asked for: its decline is the answer
     session, table = planned("own_scale", **{"attention.prompt": CHAIN_KEY})
-    assert session.pass_plans[session.pass_chunk].declined == {} and line_of(table).endswith(chain_reason), "the chain by name: nothing was passed over"
+    by_name = session.pass_plans[session.pass_chunk]
+    assert by_name.declined == passed_over and line_of(table).endswith(chain_reason), "the chain by name: no row of the block was passed over"
 
     # the rows alone: what a row multiplies on with one scale is data of the table, asked of the family per call site
     one, four, chain = configs.PROMPT_PROVIDERS["attention.prompt"]
@@ -2127,12 +2133,13 @@ def _traced(sites, change=None):
 @pytest.mark.cpu_only_test
 def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_attention_layer():
     """The kernel check of a prompt pass holds the launch records of every block call to the row of its block
-    (``census.TracedPass``).  On compute capability 10.0 a pass of 65 rows over the published layers has three kernel
+    (``census.TracedPass``).  On compute capability 10.0 a pass of 63 rows over the published layers has three kernel
     rows on the stack ``native``: 16 calls of the block -- eight launches each, under the block's own names, in the
     block's order, with nothing between them, behind what the adapter prepares for the call --, 48 calls of the
     operation that serves the recurrence, each with a kernel of its engine, and 48 calls of the out-projection of a
-    linear-attention layer, each one launch of the library's 8-bit multiply (the in-projection's row ends at 32 rows:
-    its chain); the lookup's gather; and the kernels of the chains around them.
+    linear-attention layer, each one launch of the library's 8-bit multiply (the in-projection on its chain, by
+    name); the lookup's gather; and the kernels of the chains around them.  (The norm's row of a pass is put on its
+    chain here too: the kernels of its calls are held in the norm's own host module.)
     The names of a trace on that class are the block's census entries.  A call of the block with a kernel missing,
     with a launch or a copy between two of its eight, with its kernels in another order, with the multiply launched
     once, a kernel no pattern names, one of its eight under a symbol of the package that no family of the block
@@ -2157,13 +2164,18 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
 
     model = QwenDense()
     passes = model.pass_model()
-    # the rows this test is written on: by itself a pass of 65 rows runs the MLP's down multiply and the head on the decode step's kernel rows too,
+    # the rows this test is written on: by itself a pass of 63 rows runs the MLP's down multiply and the head on the decode step's kernel rows too,
     # and the entry of the head's quantise states its launches from a device; they are selected on their chains by name (their own tests hold them)
     on_chains = {"mlp.down": "torch_ref.linear", "output_head.quantize": "torch_ref.quantize", "output_head": "torch_ref.linear"}
+    # ... and so are the in-projection, which a pass of 63 rows runs on a graph the sample builds, and the MLP's gate / up, which it runs on its
+    # entry; 63 rows are the last of the library's row of the out-projection: from 64 the graph serves it too
+    on_chains.update({block: configs.PROMPT_PROVIDERS[block][-1].key for block in ("projection.fp8.in", "mlp.gate_up")})
+    # the norm of a pass on its chain for this test: its row is not this module's, and the launch facts of its row are read from the built entry
+    on_chains["add_norm_quantize"] = "torch_ref.add_norm_quantize"
     # ... and the recurrence on the row of the operation alone: by itself a pass takes the row of the three entries (the tests of that row hold it)
     written_on = {"linear_attention.prompt": "fe.gated_delta_net+torch_ref.gdn_chains", **on_chains}
-    resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 65, "native", written_on, model=passes, source=passes.table_source)
-    sites = census.expected(resolved, passes, 65)
+    resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 63, "native", written_on, model=passes, source=passes.table_source)
+    sites = census.expected(resolved, passes, 63)
     on_block = [site for site in sites if site.block == "attention.prompt"]
     on_op = [site for site in sites if site.block == "linear_attention.prompt"]
     assert len(sites) == 421 and len(on_block) == 16 and all(site.entry == BLOCK_ENTRY and site.facts is None and not site.wrong for site in on_block)
