@@ -26,10 +26,10 @@ calls with each other on the device it runs on.
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| B100 (SM100, 148 SMs) | cuDNN frontend 1.36.0, Torch 2.15.0+cu134, CuTe DSL (CUDA 13.4) | `pytest -m L0 linear_attention/test_la.py -k window`; `-k "open_chunk and not window"`; `-k "call_invariant and not open_chunk"`; `-k train_states` | 39 passed; 66 passed; 21 passed; 20 passed |
-| B100 (SM100, 148 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py`; `linear_attention/frost/test_gdp_determinism.py` | 190 passed; 47 passed, 2 skipped |
-| B300 (SM103, 148 SMs) | same | the six commands above | 39, 66, 21, 20, 190 passed; 47 passed, 2 skipped |
-| R100 (SM107, 208 SMs) | same | the six commands above | 39, 66, 21, 20, 190 passed; 47 passed, 2 skipped |
+| B200 (SM100, 148 SMs) | cuDNN frontend 1.36.0, Torch 2.15.0+cu134, CuTe DSL (CUDA 13.4) | `pytest -m L0 linear_attention/test_la.py -k window`; `-k "open_chunk and not window"`; `-k "call_invariant and not open_chunk"`; `-k train_states` | 41 passed; 68 passed; 21 passed; 20 passed |
+| B200 (SM100, 148 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py`; `linear_attention/frost/test_gdp_determinism.py` | 191 passed; 47 passed, 2 skipped |
+| B300 (SM103, 148 SMs) | same | the six commands above | 41, 68, 21, 20, 191 passed; 47 passed, 2 skipped |
+| R100 (SM107, 208 SMs) | same | the six commands above | 41, 68, 21, 20, 191 passed; 47 passed, 2 skipped |
 
 `test_gdp_open_chunk_window_offsets_that_do_not_partition_the_call` (offsets on the device that fall, leave the call
 or wrap in 32 bits, int32 and int64, in a window call that steps its tokens: the sequence is refused, with guard rows
