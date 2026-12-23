@@ -802,16 +802,17 @@ class TemplateParams:
     runtime_scale: bool = False
 
 
-# The measured whole-group band: decode / MTP graphs (declared S_q 1-16, a THD envelope included) with equal Q/K and V head dims,
-# left-windowed or not, pack a group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past
-# (64 // G) * G dead. A widened right band, unequal head dims and longer graphs keep the divisor pack gcd(G, 64), which leaves no
-# dead rows.
+# The measured whole-group band: decode / MTP graphs (declared S_q 1-16, a THD envelope included), and THD queries over paged K/V
+# at any length, with equal Q/K and V head dims, left-windowed or not, pack a group that does not divide the 64-row tile whole,
+# 64 // G tokens per tile, the rows past (64 // G) * G dead. A widened right band, unequal head dims and other longer graphs keep
+# the divisor pack gcd(G, 64), which leaves no dead rows.
 PACK_WHOLE_S_Q = (1, 16)
 
 
-def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, right_widened: bool, tile_m: int = TILE_M) -> bool:
+def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, right_widened: bool, tile_m: int = TILE_M, paged_thd: bool = False) -> bool:
     """Whether PackGQA packs the whole non-dividing group (the adapter, engines and heuristics ask this)."""
-    return 1 < qh_per_kh <= tile_m and tile_m % qh_per_kh != 0 and PACK_WHOLE_S_Q[0] <= s_q <= PACK_WHOLE_S_Q[1] and d_qk == d_v and not right_widened
+    in_band = PACK_WHOLE_S_Q[0] <= s_q and (paged_thd or s_q <= PACK_WHOLE_S_Q[1])
+    return 1 < qh_per_kh <= tile_m and tile_m % qh_per_kh != 0 and in_band and d_qk == d_v and not right_widened
 
 
 def pack_group(qh_per_kh: int, pack_whole: bool, tile_m: int = TILE_M) -> int:
@@ -1000,14 +1001,14 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if params.kv_scale_th and (params.dtype_kv in (-1, DTYPE_KV_NVFP4) or params.o_scale or flavor != D512_FLAVOR):
         raise ValueError(f"{name} kv_scale_th needs FP8 K/V without o_scale, on the three-warpgroup body")
     if params.dtype_kv != -1 and (
-        not params.batch_invariant
-        or flavor not in (D512_FLAVOR, D128_FLAVOR)
+        flavor not in (D512_FLAVOR, D128_FLAVOR)
         or (flavor == D512_FLAVOR and (params.head_tile != 128 or 0 < params.page_size < 8))
-        or (flavor == D128_FLAVOR and params.dtype_kv == DTYPE_KV_NVFP4)
+        or (flavor == D128_FLAVOR and (params.dtype_kv == DTYPE_KV_NVFP4 or not params.batch_invariant))
+        or (not params.batch_invariant and (params.dtype_kv == DTYPE_KV_NVFP4 or params.kv_scale_th))
     ):
         raise ValueError(
-            f"{name} low-bit K/V runs the batch-invariant class on the three-warpgroup body at head tile 128 (paged: pages of at least 8) "
-            "or, FP8 only, on the dedicated D128 body"
+            f"{name} low-bit K/V runs on the three-warpgroup body at head tile 128 (paged: pages of at least 8; NVFP4 and per-key "
+            "scales in the batch-invariant class only) or, FP8 in the batch-invariant class, on the dedicated D128 body"
         )
     if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
         raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
