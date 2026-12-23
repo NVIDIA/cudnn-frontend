@@ -636,6 +636,7 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
                                       PElement* __restrict__ Pg,
                                       float* __restrict__ gn2,
                                       bf16* __restrict__ dvl,
+                                      int* __restrict__ steep_flags,
                                       int T,
                                       int H,
                                       float scale,
@@ -731,19 +732,18 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
     bool steep = false;
 #if !KDA_BWD_SCALAR_GATE
     const int qd = tid >> 7, dd = tid & 127;
-    if (qd == 0) {
-        for (int b = 0; b < L && !steep; b += BCB) {
-            float max_key = 0.f, span = 0.f;
-            const int end = min(b + BCB, L);
-            for (int i = b; i < end; ++i) {
-                max_key = fmaxf(max_key, fabsf(unbf(sK[swz(i, dd, 128)])));
-                span += gg[base + (size_t)i * gs + dd];
-            }
-            const float threshold = fmaxf(STEEP_LOG2_PREFIX, log2f(fmaxf(max_key, 1.f)) - 127.f);
-            steep                 = span * RCP_LN2 < threshold;
-        }
+    const int b = qd * BCB;
+    if (b < L) {
+        // Reuse the natural-log sub-block sum left by the cumsum. Each reduction
+        // group checks its own block instead of re-reading the whole gate plane.
+        float max_key = 0.f;
+        const int end = min(b + BCB, L);
+        for (int i = b; i < end; ++i) max_key = fmaxf(max_key, fabsf(unbf(sK[swz(i, dd, 128)])));
+        const float threshold = fmaxf(STEEP_LOG2_PREFIX, log2f(fmaxf(max_key, 1.f)) - 127.f);
+        steep                 = sAf[qd * 128 + dd] * RCP_LN2 < threshold;
     }
     steep = __syncthreads_or(steep ? 1 : 0) != 0;
+    if (tid == 0) steep_flags[cs * H + h] = steep;
     if (steep) {
         if (qd == 0) {
             for (int i = 0; i < BT; ++i) {
@@ -1602,6 +1602,7 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
                                      bf16* __restrict__ dvo,
                                      float* __restrict__ dgo,
                                      float* __restrict__ dbeta,
+                                     const int* __restrict__ steep_flags,
                                      int T,
                                      int H,
                                      float scale,
@@ -1740,26 +1741,13 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
 
     bool steep = false;
 #if !KDA_BWD_SCALAR_GATE
-    if (qd == 0) {
-        // A one-row tail needs no inverse interval, but its K_g term otherwise
-        // cancels against the last-row seed. Use the direct state path too.
-        steep = L == 1;
-        for (int b = 0; b < L && !steep; b += BCB) {
-            float max_key = 0.f, span = 0.f;
-            const int end = min(b + BCB, L);
-            for (int i = b; i < end; ++i) {
-                max_key = fmaxf(max_key, fabsf(unbf(sK[swz(i, dd, 128)])));
-                span += gg[base + (size_t)i * gs + dd];
-            }
-            const float threshold = fmaxf(STEEP_LOG2_PREFIX, log2f(fmaxf(max_key, 1.f)) - 127.f);
-            steep                 = span * RCP_LN2 < threshold;
-        }
-    }
-    steep = __syncthreads_or(steep ? 1 : 0) != 0;
+    // k_prep has already classified this (chunk, head). A one-row tail also
+    // uses the direct state path to avoid cancelling its K_g term.
+    steep = L == 1 || steep_flags[cs * H + h] != 0;
     if (steep) {
         if (qd == 0) {
-            for (int i = 0; i < BT; ++i) {
-                sG[i * GST + dd] = (i < L) ? ex2(gg[base + (size_t)i * gs + dd] * RCP_LN2) : 1.f;
+            for (int i = 0; i < L; ++i) {
+                sG[i * GST + dd] = ex2(gg[base + (size_t)i * gs + dd] * RCP_LN2);
             }
         }
         __syncthreads();
@@ -1866,10 +1854,14 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
             const float2 gi = *reinterpret_cast<const float2*>(sG + i * GST + d0);
             float prefix0, prefix1, suffix0, suffix1;
             if (steep) {
-                prefix0 = direct_interval_decay(sG, d0, 0, i + 1);
-                prefix1 = direct_interval_decay(sG, d0 + 1, 0, i + 1);
-                suffix0 = direct_interval_decay(sG, d0, i + 1, L);
-                suffix1 = direct_interval_decay(sG, d0 + 1, i + 1, L);
+                if (i < L) {
+                    prefix0 = direct_interval_decay(sG, d0, 0, i + 1);
+                    prefix1 = direct_interval_decay(sG, d0 + 1, 0, i + 1);
+                    suffix0 = direct_interval_decay(sG, d0, i + 1, L);
+                    suffix1 = direct_interval_decay(sG, d0 + 1, i + 1, L);
+                } else {
+                    prefix0 = prefix1 = suffix0 = suffix1 = 0.f;
+                }
             } else {
                 prefix0 = ex2(gi.x);
                 prefix1 = ex2(gi.y);
@@ -2149,8 +2141,12 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
                 const float b   = sBeta[i];
                 float ge0, ge1;
                 if (steep) {
-                    ge0 = direct_interval_decay(sG, d0, 0, i + 1);
-                    ge1 = direct_interval_decay(sG, d0 + 1, 0, i + 1);
+                    if (i < L) {
+                        ge0 = direct_interval_decay(sG, d0, 0, i + 1);
+                        ge1 = direct_interval_decay(sG, d0 + 1, 0, i + 1);
+                    } else {
+                        ge0 = ge1 = 0.f;
+                    }
                 } else {
                     ge0 = ex2(gl.x);
                     ge1 = ex2(gl.y);
@@ -2251,6 +2247,7 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
     __syncthreads();
 #if !KDA_BWD_SCALAR_GATE
     if (steep) {
+#pragma unroll
         for (int j = 0; j < TB::TPW; ++j) {
             const int i0 = bmi * 16 + (lane >> 2);
 #pragma unroll
@@ -2524,7 +2521,46 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
 #endif
     }
 #if !KDA_BWD_SCALAR_GATE
-    if (steep) {
+    if (steep) __syncthreads();
+    if (steep && L == 1) {
+        // Regions X/Y are dead after the final dq/dk stores. Reload padded state
+        // rows to avoid bank conflicts; sdh ends where sDG2 begins at OFF_Z.
+        constexpr int DSS = DH + 2;
+        const bf16* shg   = hstg + ((size_t)cs * H + h) * DH * DH;
+        const bf16* sdhg  = dhstg + ((size_t)cs * H + h) * DH * DH;
+        bf16* sh          = reinterpret_cast<bf16*>(smem + OFF_X);
+        bf16* sdh         = reinterpret_cast<bf16*>(smem + OFF_Z - DH * DSS * 2);
+        for (int idx = tid; idx < DH * DH; idx += BNT) {
+            const int d = idx >> 7, x = idx & 127;
+            sh[d * DSS + x]  = shg[idx];
+            sdh[d * DSS + x] = sdhg[idx];
+        }
+        __syncthreads();
+        // Four reduction groups share the two state projections. The K_g term
+        // is empty for a single row, so only Q_g and the carried state remain.
+        float projection = 0.f;
+        for (int x = qd * 32; x < qd * 32 + 32; ++x) projection += unbf(dOg[base + x]) * unbf(sh[dd * DSS + x]);
+        sQ4[qd * 128 + dd] = projection;
+        __syncthreads();
+        if (qd == 0) {
+#pragma unroll
+            for (int p = 1; p < 4; ++p) projection += sQ4[p * 128 + dd];
+            projection *= scale * direct_interval_decay(sG, dd, 0, 1);
+            sDG2[dd] = unbf(sQ[dd]) * projection;
+        }
+        __syncthreads();
+        if (tid < DH) dgo[base + tid] += sDG2[tid];
+        __syncthreads();
+        projection = 0.f;
+        for (int x = qd * 32; x < qd * 32 + 32; ++x) projection += unbf(sh[dd * DSS + x]) * unbf(sdh[dd * DSS + x]);
+        sQ4[qd * 128 + dd] = projection;
+        __syncthreads();
+        if (qd == 0) {
+#pragma unroll
+            for (int p = 1; p < 4; ++p) projection += sQ4[p * 128 + dd];
+            dgo[base + dd] += projection * direct_interval_decay(sG, dd, 0, 1);
+        }
+    } else if (steep) {
         const bf16* sh  = hstg + ((size_t)cs * H + h) * DH * DH;
         const bf16* sdh = dhstg + ((size_t)cs * H + h) * DH * DH;
         // Q_g^T dO: a gate contributes to every row at or after it.
@@ -2570,7 +2606,7 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
         }
     }
     if (steep) __syncthreads();
-    if (steep && tid < DH) {
+    if (steep && L > 1 && tid < DH) {
         // A gate belongs to an intra-chunk pair exactly when source < gate <=
         // destination. Accumulate those pairs directly instead of recovering
         // them by subtracting row and column totals in the reverse cumsum.

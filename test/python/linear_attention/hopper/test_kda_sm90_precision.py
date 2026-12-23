@@ -146,6 +146,15 @@ def test_steep_backward_tile_boundaries(length):
     _check_steep_gradients(inputs, run(inputs))
 
 
+@pytest.mark.parametrize("length", [66, 127], ids=lambda length: f"t{length}")
+def test_steep_backward_partial_tail_public_completion(length):
+    """Exercise final partial chunks through the public path for memcheck."""
+    inputs = pack(_steep_samples((length,), heads=1))
+    result = run(inputs)
+    for name, value in result.items():
+        assert torch.isfinite(value).all(), name
+
+
 @pytest.mark.parametrize("lengths", [(33, 47), (65, 17, 70)], ids=["33_47", "65_17_70"])
 def test_steep_backward_varlen(lengths):
     """Packed steep sequences retain all six gradients at each sequence/head."""

@@ -1048,6 +1048,25 @@ RTX 5090 runtime; SM103 execution of the D256-geometry cases; packed THD pairs o
 20638 envelopes; general batch invariance of the D256-geometry rows;
 cross-runtime byte identity.
 
+### SM90 KDA non-steep performance follow-up (2026-12-23)
+
+A separate performance commit preserves the finite steep-decay correction, one-token direct state path and public API. It reuses the prep classification in backward, bounds the steep gate fill to valid rows, removes padded direct products, stages one-token state projections without bank conflicts and simplifies the equivalent forward range check.
+
+The original correctness head and optimized revision were compared with the same H100, inputs and process, using 60 interleaved AB/BA CUDA Event pairs per direction. The 22 cases cover T=64/65/1024/1025, ragged lengths, H=2/16/32, gate values 0/-0.125/-1 and a non-steep value near the classification threshold. Selected median paired changes relative to the unmodified parent are:
+
+| Case | Original correctness head | Optimized revision |
+| --- | ---: | ---: |
+| T64, H2, mild backward | +25.2% | +10.2% |
+| T65, H2, mild backward | +165.2% | +19.2% |
+| T1024, H2, mild backward | +18.7% | +7.7% |
+| T1025, H2, mild backward | +112.8% | +13.9% |
+| T65, H16, mild forward+backward | +105.6% | +14.4% |
+| T4096, H32, mild forward+backward | +19.8% | +4.5% |
+
+Review follow-up bounds the steep sG fill with `i < L`, so a final partial chunk cannot read caller gate rows beyond T. New T66/T127 public completion cases pass memcheck with allocator caching disabled. These cases cover memory-path completion and do not add T66 to the FP64-qualified boundary set.
+
+The one-token/backward cases remain visible because they dominated the original regression. Small-shape overhead remains; this is not a zero-regression claim. Updated-revision validation: 97 passed Hopper/precision tests, 112 passed and 179 skipped KDA/Hopper-CUDA selections, 23 passed targeted cases, five standard memcheck cases and two no-caching partial-tail memcheck cases with zero errors, two one-token racecheck cases with zero hazards and four one-token/partial-tail synccheck cases with zero errors. Both warm-stress cases completed 3000 warm and 3000 poisoned launches with zero wrong outputs, behind a control that failed 200 of 200 unsafe launches. Changed-file pre-commit passed. Explicit safe-gate backward remains unsupported.
+
 ### SM90 KDA steep-decay forward and backward (2026-12-07)
 
 `kda_hopper_cuda` forward and per-channel backward handle unfloored finite log gates whose factored inverse-decay operands overflow. Dangerous chunks use bounded direct per-token decay products rather than inverse prefixes or subtracting large FP32 prefixes. The one-token backward tail uses the direct state/W path because its old seed cancellation was not covered by the steep classification; this exception applies under both mild and steep gates. No `-inf` backward support is claimed.

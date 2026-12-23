@@ -342,6 +342,7 @@ def _layout(workspace: int, total_tokens: int, n_heads: int, n_seqs: int, scalar
     cs_len = a.take(ncs, _I32)
     seq_c0 = a.take(n_seqs + 1, _I32)
     seq_nc = a.take(n_seqs + 1, _I32)
+    steep_flags = a.take(ncs * n_heads, _I32)
     gn2 = a.take(ncs * n_heads * DH, _F32)
     amat = a.take(ncs * n_heads * 64 * 64, _BF16)
     wneg = a.take(total_tokens * n_heads * DH, _BF16)
@@ -362,6 +363,7 @@ def _layout(workspace: int, total_tokens: int, n_heads: int, n_seqs: int, scalar
             cs_len=cs_len,
             seq_c0=seq_c0,
             seq_nc=seq_nc,
+            steep_flags=steep_flags,
             gn2=gn2,
             amat=amat,
             wneg=wneg,
@@ -402,13 +404,25 @@ def _reverse_layout(workspace: int, total_tokens: int, n_heads: int, n_seqs: int
     cs_len = a.take(ncs, _I32)
     seq_c0 = a.take(n_seqs + 1, _I32)
     seq_nc = a.take(n_seqs + 1, _I32)
+    steep_flags = a.take(ncs * n_heads, _I32)
     gn2 = a.take(ncs * n_heads * DH, _F32)
     wneg = a.take(total_tokens * n_heads * DH, _BF16)
     kg = a.take(total_tokens * n_heads * DH, _BF16)
     dvl = a.take(total_tokens * n_heads * DH, _BF16)
     pmat = a.take(ncs * n_heads * DH * DH, _F32)
     return (
-        dict(cs_t0=cs_t0, cs_len=cs_len, seq_c0=seq_c0, seq_nc=seq_nc, gn2=gn2, wneg=wneg, kg=kg, dvl=dvl, pmat=pmat),
+        dict(
+            cs_t0=cs_t0,
+            cs_len=cs_len,
+            seq_c0=seq_c0,
+            seq_nc=seq_nc,
+            steep_flags=steep_flags,
+            gn2=gn2,
+            wneg=wneg,
+            kg=kg,
+            dvl=dvl,
+            pmat=pmat,
+        ),
         ncs,
         a.off,
     )
@@ -504,6 +518,7 @@ def launch(
             ws["pmat"],
             ws["gn2"],
             ws["dvl"],
+            ws["steep_flags"],
         ):
             prep.ptr(address)
         prep.i32(T).i32(H).f32(scale).b(single_sequence)
@@ -575,7 +590,27 @@ def launch(
             return
 
         bwd = _Params()
-        for address in (q, k, v, g, beta, dO, ws["amat"], ws["vnew"], ws["dv2"], ws["hst"], ws["dhst"], ws["cs_t0"], ws["cs_len"], dq, dk, dv, dg, dbeta):
+        for address in (
+            q,
+            k,
+            v,
+            g,
+            beta,
+            dO,
+            ws["amat"],
+            ws["vnew"],
+            ws["dv2"],
+            ws["hst"],
+            ws["dhst"],
+            ws["cs_t0"],
+            ws["cs_len"],
+            dq,
+            dk,
+            dv,
+            dg,
+            dbeta,
+            ws["steep_flags"],
+        ):
             bwd.ptr(address)
         bwd.i32(T).i32(H).f32(scale).b(single_sequence)
         compiler.launch(

@@ -810,8 +810,7 @@ __launch_bounds__(128, 2) void kda_fused(const bf16* __restrict__ gq,
             *reinterpret_cast<uint32_t*>(&sm.u[t * kLdA + dd0]) = *reinterpret_cast<const uint32_t*>(&kc);
 #else
             const float u0 = b * kx0 / d0, u1 = b * kx1 / d1;
-            local_steep |=
-                !isfinite(u0) || !isfinite(u1) || fabsf(u0) > kBf16InverseLimit || fabsf(u1) > kBf16InverseLimit;
+            local_steep |= !(fabsf(u0) <= kBf16InverseLimit) || !(fabsf(u1) <= kBf16InverseLimit);
             *reinterpret_cast<uint32_t*>(&sm.u[t * kLdA + dd0]) = pack2(u0, u1);
 #endif
         }
