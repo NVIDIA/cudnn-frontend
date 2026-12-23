@@ -27,11 +27,11 @@ def declared_sm80(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
 
-def _descs(d=96, dv=80, *, bad_role=None, thd=False, singleton=False):
+def _descs(d=96, dv=80, *, bad_role=None, thd=False, singleton=False, s_q=32):
     descs = {}
     for role in DATA_ROLES:
         width = d if role in ("q", "k", "dq", "dk") else dv
-        shape = (1 if singleton else 2, 1 if singleton else 4, 32, width)
+        shape = (1 if singleton else 2, 1 if singleton else 4, s_q, width)
         hs = width + 8
         ts = shape[1] * hs + 16
         stride = (7 if thd or singleton else shape[2] * ts + 8, 3 if singleton else hs, ts, 1)
@@ -106,7 +106,14 @@ def test_wide_forward_admission_keeps_backward_boundary(d, dv, thd):
     assert (_mismatch("bwd", _facts("bwd", descs, thd=thd)) is None) == (dv <= 512 and d <= 576)
 
 
-@pytest.mark.parametrize("tile_m,tile_n", [(64, None), (128, None), (None, 32), (None, 64)])
+@pytest.mark.parametrize("s_q,tile", [(32, (32, 16, 4)), (64, (64, 32, 8))])
+def test_wide_forward_default_tile_follows_packed_rows(s_q, tile):
+    api = _api("fwd", _descs(576, 512, s_q=s_q))
+    assert api.check_support()
+    assert (api.kernel_tile_m, api.kernel_tile_n, api.kernel_num_warps) == tile
+
+
+@pytest.mark.parametrize("tile_m,tile_n", [(16, None), (128, None), (None, 64)])
 def test_wide_forward_declines_unbounded_explicit_geometry(tile_m, tile_n):
     api = _api("fwd", _descs(576, 512), tile_m=tile_m, tile_n=tile_n)
     with pytest.raises(ValueError, match="wide heads require"):
