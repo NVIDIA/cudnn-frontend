@@ -133,9 +133,10 @@ def test_sm103_paged_thd_distinct_tables(batch_stride, page_stride):
     assert NAME_OF[lead.engine_id] == single_q.NAME
     assert single_q.mismatch(facts, lead.knobs) is None
     # Multi-Q and the D256 lookahead bind one (batch, page) table stride pair for both tables.
+    d256 = _sm103_paged_thd_facts(d=256, paged_v_table_t=v_table)
     for reason in (
         multi_q.mismatch(facts, engines.SdpaFwdKnobs(cga=2, tile_m=128, tile_n=128, pack_gqa=True, split_kv=1)),
-        lookahead.mismatch(facts, None),
+        engines.mismatch(SPECS[lookahead.NAME].capabilities, d256, engines.SdpaFwdKnobs(cga=2, tile_m=128, tile_n=128, pack_gqa=True, split_kv=1)),
     ):
         if (batch_stride, page_stride) == (8192, 1):
             assert reason is None
