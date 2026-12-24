@@ -864,6 +864,7 @@ def _sdpa_kernel(
         pool_base=K_view.data_ptr() + K_HEAD_OFF,
         page_stride=K.stride[0],
         batch=batch_idx,
+        row_tile=tile_n,
     )
     cp_async_commit()  # group 1: K[kv_right-1]
     cp_async_wait(1)  # leave K in flight
@@ -1053,6 +1054,7 @@ def _sdpa_kernel(
                 pool_base=V_view.data_ptr() + V_HEAD_OFF,
                 page_stride=V.stride[0],
                 batch=batch_idx,
+                row_tile=tile_n,
             )
             cp_async_commit()  # group: V[i]
 
@@ -1095,6 +1097,7 @@ def _sdpa_kernel(
                 pool_base=K_view.data_ptr() + K_HEAD_OFF,
                 page_stride=K.stride[0],
                 batch=batch_idx,
+                row_tile=tile_n,
             )
             cp_async_commit()  # group: K[i-1] (no-op on first kv_iter == kv_left)
 
