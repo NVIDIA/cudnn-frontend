@@ -113,7 +113,8 @@ def mismatch(facts, knobs):
             return "D128 half swap-AB has no bias, KV-mask or score-output stores"
     if group > tile:
         return "D256 swap-AB packs a whole KV-head group, which must fit TILE_M (N_Q)"
-    if knobs is not None and knobs.pack_gqa and not pack_gqa_supported(facts.h_q, facts.h_kv, partial=True):
+    # The D128 rendering packs any whole group within its live columns; dead columns are tail rows.
+    if knobs is not None and knobs.pack_gqa and padded_shape(facts) == (256, 256) and not pack_gqa_supported(facts.h_q, facts.h_kv, partial=True):
         return "D256 swap-AB retains the SM100 half PackGQA head-ratio domain"
     if knobs is not None and knobs.sched_policy not in (None, 0):
         return "D256 swap-AB has the direct grid only (SCHED_POLICY=0)"
