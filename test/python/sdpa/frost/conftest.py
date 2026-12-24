@@ -12,13 +12,18 @@ import pytest
 _CPU_REFERENCE_THREADS = 16
 
 
-@pytest.fixture(autouse=True, scope="session")
+@pytest.fixture(autouse=True, scope="module")
 def _cap_cpu_reference_threads():
-    """Cap torch's intra-op CPU threads for the session unless OMP_NUM_THREADS already chose a count."""
+    """Cap torch's intra-op CPU threads for each module here, restoring them after it, unless OMP_NUM_THREADS already chose a
+    count or torch is not installed."""
     if os.environ.get("OMP_NUM_THREADS"):
         yield
         return
-    import torch
+    try:
+        import torch
+    except ImportError:
+        yield
+        return
 
     previous = torch.get_num_threads()
     torch.set_num_threads(min(_CPU_REFERENCE_THREADS, previous))
