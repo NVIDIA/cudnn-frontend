@@ -720,7 +720,8 @@ def unread_matrix_loads(sass_lines) -> list:
     """Rule 11 detector for a stage released by a barrier: every ``LDSM`` of a disassembly whose destination registers are
     not all read before the next ``BAR`` (any barrier), branch or exit, in text order. Returns ``(instruction, reason)``
     pairs, empty when each load feeds its consumer in front of every release. ``HMMA.16816`` reads 4 / 2 / 4 registers
-    from its A / B / C operands; a destination overwritten before it is read also counts as unread."""
+    from its A / B / C operands and a ``.64`` / ``.128`` data operand 2 / 4; an address operand reads only the registers
+    it names. A destination overwritten before it is read also counts as unread."""
     code = []
     for line in sass_lines:
         m = re.search(r"/\*[0-9a-f]{4,}\*/\s+(.*?);", line)
@@ -749,7 +750,10 @@ def unread_matrix_loads(sass_lines) -> list:
                 widths = [{None: 1, "64": 2, "128": 4}[wide.group(1) if wide else None]] * len(ops)
 
             def cover(k):
-                return {int(r) + w for r in re.findall(r"\bR(\d+)\b", ops[k]) for w in range(widths[k] if k < len(widths) else 1)}
+                # An address operand ([R2+0x10]) reads only the registers it names: widening it would count reads that
+                # never happen and hide an unread load.
+                width = 1 if "[" in ops[k] else widths[k] if k < len(widths) else 1
+                return {int(r) + w for r in re.findall(r"\bR(\d+)\b", ops[k]) for w in range(width)}
 
             pending -= set().union(set(), *(cover(k) for k in range(nd, len(ops))))
             if not pending:

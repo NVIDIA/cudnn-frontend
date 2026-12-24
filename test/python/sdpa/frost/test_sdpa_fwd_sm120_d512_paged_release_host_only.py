@@ -4,6 +4,7 @@
 ride the K/V slab): compile each rendering without a GPU and check, in its disassembly, that every matrix load of a stage is
 read before the barrier that lets the load warps refill it."""
 
+import hashlib
 import os
 import pathlib
 import subprocess
@@ -26,8 +27,8 @@ dtype = DTYPE_FP16 if spec["dtype"] == "fp16" else DTYPE_BF16
 params = TemplateParams(
     dtype_qkv=dtype,
     dtype_o=dtype,
-    window_right=0,
-    bottom_right=True,
+    window_right=0 if spec.get("causal", True) else None,
+    bottom_right=spec.get("causal", True),
     window_left=spec.get("window_left"),
     has_sink=spec.get("sink", False),
     seq_kv_lens_present=True,
@@ -38,7 +39,7 @@ params = TemplateParams(
     page_size=64,
 )
 path = os.path.join(os.path.dirname(cudnn.__file__), "sdpa/fwd/kernels/sm120/d512_f16_paired/kernel.py")
-mod = load_template(path, params, tag="sm120_d512_paged_release")
+mod = load_template(path, params, tag=spec["tag"])
 qh = 128 if spec["pack"] else 4
 mod.compile((12, 0), b=1, qh=qh, kh=1, sq=1, skv=4096, d_qk=spec["d"][0], d_v=spec["d"][1], has_lse=spec["split"] > 1, prepared=True)
 """
@@ -49,14 +50,19 @@ _RENDERINGS = [
     dict(dtype="fp16", d=(576, 512), split=1, pack=False),
     dict(dtype="bf16", d=(576, 512), split=1, pack=True, window_left=21, sink=True),
     dict(dtype="fp16", d=(568, 504), split=3, pack=True),
+    dict(dtype="bf16", d=(576, 512), split=1, pack=True, causal=False),
+    dict(dtype="fp16", d=(576, 512), split=3, pack=False, causal=False),
 ]
 
 
 def _sass(tmp_path, spec):
+    """The disassembly of the d512_paired kernel's own cubin for ``spec``. Skips only where no nvdisasm decodes sm_120a."""
     import json
 
     if not arch_known_to_the_dsl("sm_120a"):
         pytest.skip("sm_120a not supported by installed CuTe DSL")
+    # Short: the dumped cubin's name keeps only the head of the template tag.
+    tag = "rel" + hashlib.md5(_id(spec).encode()).hexdigest()[:5]
     env = dict(
         os.environ,
         CUDA_VISIBLE_DEVICES="",
@@ -67,23 +73,29 @@ def _sass(tmp_path, spec):
         CUTE_DSL_DUMP_DIR=str(tmp_path),
         PYTHONPATH=os.pathsep.join(sys.path),
     )
-    proc = subprocess.run([sys.executable, "-c", _PROBE, json.dumps(spec)], env=env, capture_output=True, text=True, timeout=1500)
+    proc = subprocess.run([sys.executable, "-c", _PROBE, json.dumps({**spec, "tag": tag})], env=env, capture_output=True, text=True, timeout=1500)
     assert proc.returncode == 0, proc.stderr[-4000:]
-    cubins = sorted(pathlib.Path(tmp_path).glob("*.cubin"))
-    assert cubins, f"no cubin emitted in {tmp_path}"
+    # The paged pointer host of this rendering's template: one cubin, named for both.
+    cubins = [path for path in pathlib.Path(tmp_path).glob("*.cubin") if "paged_host" in path.name and tag in path.name]
+    assert len(cubins) == 1, f"expected one paged-host cubin for {tag}, found {sorted(p.name for p in pathlib.Path(tmp_path).glob('*.cubin'))}"
+    rejected = []
     for tool in nvdisasm_candidates():
-        dis = subprocess.run([tool, "-c", str(cubins[-1])], capture_output=True, text=True, timeout=300)
-        if dis.returncode == 0 and "LDSM" in dis.stdout:
-            return dis.stdout.splitlines()
-    pytest.skip("no nvdisasm decodes sm_120a: the release order is unverified here")
+        dis = subprocess.run([tool, "-c", str(cubins[0])], capture_output=True, text=True, timeout=300)
+        if dis.returncode == 0 and dis.stdout.strip():
+            sass = dis.stdout.splitlines()
+            assert any(".text.cudnn_sdpa_fwd_sm120_d512_paired" in line for line in sass), f"{tool} decoded {cubins[0].name} without the kernel's text"
+            return sass
+        rejected.append(f"{tool}: {(dis.stderr.strip().splitlines() or [str(dis.returncode)])[-1]}")
+    pytest.skip(f"no nvdisasm decodes sm_120a, so the release order is unverified here: {rejected}")
+
+
+def _id(spec):
+    name = f"{spec['dtype']}-d{spec['d'][0]}v{spec['d'][1]}-split{spec['split']}-{'pack' if spec['pack'] else 'unpacked'}"
+    return name + ("-swa-sink" if spec.get("sink") else "") + ("" if spec.get("causal", True) else "-noncausal")
 
 
 @pytest.mark.host_only(120)
-@pytest.mark.parametrize(
-    "spec",
-    _RENDERINGS,
-    ids=lambda s: f"{s['dtype']}-d{s['d'][0]}-split{s['split']}-{'pack' if s['pack'] else 'unpacked'}" + ("-swa-sink" if s.get("sink") else ""),
-)
+@pytest.mark.parametrize("spec", _RENDERINGS, ids=_id)
 def test_paged_kv_stage_loads_read_before_release(spec, tmp_path):
     """The load warps refill a K or V stage after the consumed barrier (``bar_k_consumed`` / ``bar_v_consumed``; the shared-K/V
     tile's slot after ``bar_k_consumed`` behind PV), so every ``ldmatrix`` of the stage must have fed its MMA in front of that
@@ -112,3 +124,7 @@ def test_detector_flags_a_load_left_unread_across_a_barrier():
     for middle in (bar, clobber, branch):
         assert unread_matrix_loads([load, middle, use, use_a]), middle
     assert unread_matrix_loads([load, use, bar, use_a]), "R12/R13 read only after the barrier"
+    # An address operand reads only the register it names, never the vector width of the access.
+    for address_only in ("STS.128 [R12], R20", "LDS.128 R40, [R12]"):
+        line = f"        /*0020*/                   {address_only} ;"
+        assert unread_matrix_loads([load, line, bar, use, use_a]), address_only
