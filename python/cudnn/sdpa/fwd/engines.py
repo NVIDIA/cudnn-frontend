@@ -1516,8 +1516,8 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
             and _single_q_packs_whole(facts)
         )
     if capabilities.is_fp8 and not capabilities.is_mxfp8:
-        # The Rubin FP8 policy row answers for its d64 / d128 per-tensor bodies, which pack the whole group.
-        return not _sm107_small_fp8_domain(facts)
+        # The Rubin FP8 policy row answers for its d64 / d128 / d256 per-tensor bodies, which pack the whole group.
+        return not (_sm107_small_fp8_domain(facts) or _sm107_d256_fp8_owner.in_domain(facts))
     if capabilities.is_mxfp8 or not _sm107_shared_half.in_domain(facts):
         return True
     try:
@@ -5441,6 +5441,7 @@ def _sm107_mid_fp8_specs():
             cgas_by_d_shape=(),
             split_cgas_by_d_shape=(),
             swap_abs=frozenset(),
+            pack_gqa_requires_divisible=getattr(owner, "PACK_GQA_REQUIRES_DIVISIBLE", base.pack_gqa_requires_divisible),
             epilogue_gate=dims == (256, 256),
             epilogue_gate_d_shapes=base.epilogue_gate_d_shapes if dims == (256, 256) else None,
             epilogue_gate_dtypes=base.epilogue_gate_dtypes if dims == (256, 256) else None,

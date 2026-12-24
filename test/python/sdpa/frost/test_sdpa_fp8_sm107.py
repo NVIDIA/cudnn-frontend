@@ -2416,12 +2416,14 @@ class TestNativeD256Fp8Pack:
         test_native_d256_pack_half_softmax as _half,
         test_native_d256_pack_large_group_adapter as _adapter,
         test_native_d256_pack_declines as _declines,
+        test_native_d256_whole_group_pack as _whole,
     )
 
     test_rebind_and_replay = staticmethod(_dense)
     test_half_softmax = staticmethod(_half)
     test_large_group_adapter = staticmethod(_adapter)
     test_declines = staticmethod(_declines)
+    test_whole_group_pack = staticmethod(_whole)
 
 
 @requires_rubin
