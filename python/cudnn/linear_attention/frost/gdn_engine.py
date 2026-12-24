@@ -884,9 +884,6 @@ class CompiledGdn:
         self.index_accepted = pos.get("num_accepted_tokens")
         self.shaped_ports = tuple((name, pos[name], shape, kind) for name, (shape, kind) in self.declared.items() if name in pos)
         self.checks_shapes = self.open_chunk or self.anchored or self.span
-        gdp = self.node.node_type.name == "GDP"  # a GDP plan's regions and schedule are those of the shapes it was built for
-        ports = {**self.node.inputs, "O": None} if gdp and not self.call_invariant else {}
-        self.built_shapes = tuple((name, pos[name], tuple(int(d) for d in t.dim) if t is not None else None) for name, t in ports.items() if name in pos)
         self.holds_shapes = self.call_invariant and not (self.open_chunk or self.span)  # run holds the declared shapes
         self.held_shapes = [list(shape) for _, _, shape, _ in self.shaped_ports]  # an operand's shape is a list
         self.held_views = itemgetter(*(index for _, index, _, _ in self.shaped_ports), self.index_q)  # q again: always a tuple
@@ -1006,7 +1003,6 @@ class CompiledGdn:
         override that changes a shape, spaces an operand's rows apart, or names more bytes than the operand's producer
         holds (the regions are sized when the plan is built); ``run`` refuses an operand of another shape than declared
         on all of them.
-        On a GDP plan without ``call_invariant``: a shape override that changes a shape.
         A ``train_states`` slot whose producer holds fewer bytes than the declared buffer or sits on another device."""
         if self.train_states:
             slot, need = slots[self.index_train_states], 4 * math.prod(self.train_shape)
@@ -1016,15 +1012,6 @@ class CompiledGdn:
             if tuple(variant_pack.observed_device(slot)) not in ((-1, -1), (2, self.device)):
                 raise ValueError(f"{self.plan_name}: train_states must be on cuda:{self.device}")
         if not self.call_invariant:
-            if variant_pack.overridden and self.built_shapes:
-                views = variant_pack.operands(slots)
-                for name, index, shape in self.built_shapes:
-                    shape = shape or (self.q_rows, self.n_heads_out, self.dim_v)
-                    if tuple(views[index].shape) != shape:
-                        raise ValueError(
-                            f"{self.plan_name}: {name} is {list(views[index].shape)} under a shape override, the plan was built for {list(shape)}; "
-                            f"a GDP plan runs the shapes it was built for"
-                        )
             return
         overridden = variant_pack.overridden
         if not (self.checks_shapes or overridden):

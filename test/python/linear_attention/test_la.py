@@ -5435,7 +5435,7 @@ def test_gdp_span_call_refuses_operands_of_other_extents(backend, gate):
         ("v", v.half(), TypeError, "v must have q's dtype"),
         ("q", q.half(), TypeError, "k must have q's dtype"),
         ("k", k[..., :120], ValueError, "k must hold q's 128 values per row"),
-        ("v", v[..., :56], ValueError, "initial_state must be [2, 2, 56, 128]"),
+        ("v", v[..., :56], ValueError, "v holds 56 values per row and initial_state's rows hold 64"),
         ("cu_seqlens", views["cu_seqlens"].unsqueeze(1), ValueError, "cu_seqlens must be [N + 1] offsets"),
         ("positions", views["positions"][:1], ValueError, "positions must be [N] = [2]"),
     ]
@@ -5623,6 +5623,7 @@ def test_gdp_forward_refuses_operands_of_other_extents_on_every_call(backend, ca
     ]
     if call == "pool":
         wrong.append(("initial_state", views["initial_state"][:, :1], ValueError, "state_indices requires a pool of"))
+        wrong.append(("initial_state", torch.cat([views["initial_state"]] * 2, 1)[:, :3], ValueError, "initial_state must be [rows, 2, 64, 128]"))
     elif call == "state":
         wrong.append(("initial_state", views["initial_state"][:, :1], ValueError, "initial_state must be [2, 2, 64, 128]"))
         wrong.append(("initial_state", views["initial_state"][:, :, :63], ValueError, "initial_state must be [2, 2, 64, 128]"))
@@ -5638,6 +5639,74 @@ def test_gdp_forward_refuses_operands_of_other_extents_on_every_call(backend, ca
     assert bool(torch.isfinite(o.float()).all())
     for name, store in stores.items():
         assert_bitwise(f"the elements around {name} after the call", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+
+
+GDP_NODE_ATTRIBUTES = (
+    "num_householder scale output_final_state use_qk_l2norm checkpoint_every_n_tokens checkpoint_after_block use_beta_sigmoid allow_neg_eigval "
+    "safe_gate gate_domain batch_invariant overwrite_initial_state input_context output_context qk_l2norm_eps call_invariant"
+).split()
+
+
+def redeclared_gdp_graph(held, override=False):
+    """The GDP graph of the op's last call declared again port by port, as a caller of the graph API builds one:
+    ``(graph, ports by name with "O" and "final_state", operands by name as the op bound them)``."""
+    (node,) = list(held["graph"].nodes)
+    uid = lambda t: getattr(t, "uid", t)  # noqa: E731
+    named = {uid(t): name for name, t in (*node.inputs.items(), *node.outputs.items()) if t is not None}
+    operands = {named[uid(port)]: tensor for port, tensor in held["pack"].items()}
+    graph = cudnn.pygraph(is_override_shape_enabled=True) if override else cudnn.pygraph()
+    ports = {name: graph.tensor([int(d) for d in t.dim], data_type=t.get_data_type(), name=name) for name, t in node.inputs.items() if t is not None}
+    attributes = {name: node.params.get(name) for name in GDP_NODE_ATTRIBUTES if node.params.get(name) is not None}
+    outputs = graph.gdp(**ports, **attributes, name="gdp")
+    ports["O"] = outputs[0]
+    if "final_state" in operands:
+        ports["final_state"] = outputs[1]
+    return graph, ports, operands
+
+
+def execute_redeclared(graph, ports, operands, **overrides):
+    from cudnn.linear_attention.ops import gdp
+
+    workspace, handle = gdp.make_execution_resources(graph, torch.device("cuda", torch.cuda.current_device()))
+    graph.execute({ports[name]: operands[name] for name in ports}, workspace=workspace, handle=handle, **overrides)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_plan_without_call_invariant_serves_an_override_to_fewer_tokens(backend, monkeypatch):
+    """A ``batch_invariant`` GDP graph without ``call_invariant``, built with shape overrides enabled and executed with
+    overrides that name fewer tokens on every operand over the buffers it was built for, returns the bytes of a graph
+    built for those tokens and leaves the rows behind them, and the elements around every operand, as they were."""
+    held = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[64, 70], H=2)
+    state = random_state(case)
+    step_fwd(case, state.clone())
+    graph, ports, operands = redeclared_gdp_graph(held, override=True)
+    tokens, rows = 64 + 30, (64 + 30) * HOUSEHOLDER
+    cu = torch.tensor([0, 64, tokens], dtype=torch.int32, device="cuda")
+    q, k, v, g, beta = (operands[name] for name in ("q", "k", "v", "g", "beta"))
+    want = op("gdp")(
+        q[:tokens], k[:rows], v[:rows], g[:tokens], beta[:rows], cu, HOUSEHOLDER, initial_state=state.clone(), batch_invariant=True, output_final_state=True
+    )
+    bound = {**operands, "cu_seqlens": cu, "initial_state": state.clone(), "O": torch.full_like(operands["O"], 9.0)}
+    in_place = operands["final_state"] is operands["initial_state"]
+    bound["final_state"] = bound["initial_state"] if in_place else torch.zeros_like(operands["final_state"])
+    stores, views = {}, {}
+    for name, t in bound.items():
+        shared = next((first for first in views if bound[first] is t), None)
+        stores[name], views[name] = (stores[shared], views[shared]) if shared else guarded(t)
+    kept = {name: store.clone() for name, store in stores.items()}
+    shapes = {"q": q[:tokens].shape, "k": k[:rows].shape, "v": v[:rows].shape, "g": g[:tokens].shape, "beta": beta[:rows].shape, "O": (tokens, case.HO, case.V)}
+    dense = lambda shape: [math.prod(shape[axis + 1 :]) for axis in range(len(shape))]  # noqa: E731
+    overrides = dict(override_uids=[getattr(ports[name], "uid", ports[name]) for name in shapes], override_shapes=[list(shape) for shape in shapes.values()])
+    execute_redeclared(graph, ports, views, **overrides, override_strides=[dense(shape) for shape in shapes.values()])
+    assert_bitwise("O of the override against the graph built for its tokens", views["O"][:tokens], want[0])
+    assert_bitwise("the final state", views["final_state"], want[1])
+    assert_bitwise("the rows of O behind the override's tokens", views["O"][tokens:], torch.full_like(views["O"][tokens:], 9.0))
+    for name, store in stores.items():
+        assert_bitwise(f"the elements around {name}", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+        if name not in ("O", "final_state", "initial_state"):
+            assert_bitwise(f"{name} after the call", store, kept[name])
 
 
 def zero_stride_view(target, like):
