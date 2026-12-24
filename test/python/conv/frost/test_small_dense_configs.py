@@ -83,6 +83,7 @@ def test_explicit_config_roundtrip(config):
     SELECTOR.validate(replace(facts_for(), device_cc=(10, 0)), config)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "knobs",
     [

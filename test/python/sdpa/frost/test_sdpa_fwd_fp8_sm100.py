@@ -2316,7 +2316,7 @@ def test_fp8_negative_attn_scale(d_qk, d_v, mask):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(not 100 <= _SM < 107, reason="the SM100 D192 FP8 template")
+@pytest.mark.skipif(_SM is None or not 100 <= _SM < 107, reason="the SM100 D192 FP8 template")
 def test_fp8_d192_causal_probability_rounding():
     """A fixed two-key causal row straddles an E4M3 probability midpoint.
 
@@ -2350,7 +2350,7 @@ def test_fp8_d192_causal_probability_rounding():
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(not 100 <= _SM < 107, reason="the SM100 D192 FP8 rotated-P template")
+@pytest.mark.skipif(_SM is None or not 100 <= _SM < 107, reason="the SM100 D192 FP8 rotated-P template")
 @pytest.mark.parametrize("mask", ["none", "causal"])
 @pytest.mark.parametrize("s_kv", [128, 256, 512])
 def test_fp8_d192_final_p1_reuse_under_mma_skew(monkeypatch, mask, s_kv):
@@ -2591,7 +2591,7 @@ class TestMidwidthPhysicalOrigins:
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM != 100, reason="native FP8 decode lowering is selected on SM100")
+@pytest.mark.skipif(_SM not in (100, 103), reason="native FP8 decode lowering is selected on SM100 and SM103")
 class TestNativeFp8Decode:
     """Paged D64/D128 swap-AB through the architecture-selected CI entry."""
 
@@ -2604,6 +2604,8 @@ class TestNativeFp8Decode:
     test_d64_public_choice = staticmethod(_decode.test_d64_swap_ab_public_choice)
     test_d64_knob_declines = staticmethod(_decode.test_d64_swap_ab_declines_unsupported)
     test_d128_sixteen_live_choice = staticmethod(_decode.test_d128_sixteen_live_swap_ab_choice)
+    test_d128_wide_rows = staticmethod(_decode.test_d128_wide_rows_take_swap_ab)
+    test_d128_body64_sink = staticmethod(_decode.test_d128_body64_folds_a_sink)
 
     test_optional_outputs = staticmethod(_decode.test_native_fp8_decode_optional_outputs)
     test_direct_partial_log_base = staticmethod(_decode.test_native_fp8_decode_direct_partial_log_base)
@@ -2611,7 +2613,7 @@ class TestNativeFp8Decode:
 
 
 @pytest.mark.L1
-@pytest.mark.skipif(_SM != 100, reason="native FP8 decode lowering is selected on SM100")
+@pytest.mark.skipif(_SM not in (100, 103), reason="native FP8 decode lowering is selected on SM100 and SM103")
 class TestNativeFp8DecodePageChunks:
     """Paged D128 swap-AB across page sizes: the block-table chunks the TMA warp reads ahead."""
 
@@ -2655,6 +2657,10 @@ class TestNativeFp8DecodeDeterminism:
     test_warm_refill = staticmethod(_decode.test_warm_refill)
     test_sixteen_live_swap_ab_replay_batch = staticmethod(_decode.test_sixteen_live_swap_ab_replay_batch)
     test_wide_d64_swap_ab_replay_batch = staticmethod(_decode.test_wide_d64_swap_ab_replay_batch)
+    test_wide_d128_swap_ab_replay_batch = staticmethod(_decode.test_wide_d128_swap_ab_replay_batch)
+    test_nonpositive_descale_swap_ab = staticmethod(_decode.test_nonpositive_descale_swap_ab)
+    test_large_logits_swap_ab = staticmethod(_decode.test_large_logits_swap_ab)
+    test_explicit_swap_ab_request_past_sixteen_rows = staticmethod(_decode.test_explicit_swap_ab_request_past_sixteen_rows)
 
 
 @pytest.mark.L0
@@ -2687,9 +2693,10 @@ class TestDenseFp8SwapAB:
 
 
 @pytest.mark.L0
-@requires_pre_rubin_blackwell
+@requires_blackwell
 class TestFp8ClusterReduce:
-    """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE): one cell of each form, batch invariance and replay."""
+    """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE) on the SM100 and SM107 engines: one cell of each form,
+    batch invariance and replay."""
 
     from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
 
@@ -2698,7 +2705,7 @@ class TestFp8ClusterReduce:
 
 
 @pytest.mark.L1
-@requires_pre_rubin_blackwell
+@requires_blackwell
 class TestFp8ClusterReduceSweep:
     from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
 

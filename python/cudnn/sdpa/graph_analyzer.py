@@ -1380,6 +1380,8 @@ def validate_low_bit_kv(
             by_value = t.get_is_pass_by_value() if hasattr(t, "get_is_pass_by_value") else getattr(t, "is_pass_by_value", False)
             if by_value:
                 return f"{name}: per-(token, KV head) scales are a device tensor, not pass-by-value"
+            if _backward_step(t):
+                return f"{name}: per-(token, KV head) scale strides must be non-negative on axes of extent > 1; got {tuple(t.get_stride())}"
         return None
     for name, t in (("descale_k", descale_k), ("descale_v", descale_v)):
         if t is None:
@@ -1407,11 +1409,18 @@ def validate_low_bit_kv(
         # The kernel reads each token's D / 16 scales as one contiguous row; a strided view would read padding.
         if int(t.get_stride()[-1]) != 1:
             return f"{name}: the D / {_NVFP4_BLOCK} scale axis must be contiguous (inner stride 1); got stride {tuple(t.get_stride())}"
+        if _backward_step(t):
+            return f"{name}: strides must be non-negative on axes of extent > 1; got {tuple(t.get_stride())}"
     if block_descale_v_layout not in (None,) + _BLOCK_DESCALE_LAYOUTS:
         return f"block_descale_v_layout must be one of {_BLOCK_DESCALE_LAYOUTS}; got {block_descale_v_layout!r}"
     if block_descale_v_layout == "token_swizzle_4" and (page_size <= 0 or page_size % 4):
         return f"block_descale_v_layout='token_swizzle_4' needs a paged K / V cache with page size % 4 == 0; got page size {page_size or None}"
     return None
+
+
+def _backward_step(t) -> bool:
+    """Whether a side-scale tensor steps backwards along an axis it spans: its bound span is measured from the base up."""
+    return any(int(d) > 1 and int(st) < 0 for d, st in zip(t.get_dim(), t.get_stride()))
 
 
 def _host_fp32_scalar(t) -> bool:
@@ -1704,9 +1713,11 @@ def _safe_uid(t: Any) -> Optional[int]:
     return uid if isinstance(uid, int) and uid >= 0 else None
 
 
-def positive_scale_refusal(scale: float, why: str) -> ValueError:
-    """The error every plan, FROST or backend, raises at execute for a runtime attn_scale it needs to be positive."""
-    return ValueError(f"runtime attn_scale = {scale}: this plan needs a positive attn_scale ({why}); bind attn_scale as a constant or choose another plan")
+def positive_scale_refusal(scale: float, why: str, any_sign_engine: Optional[str] = None) -> ValueError:
+    """The error every plan, FROST or backend, raises at execute for a runtime attn_scale it needs to be positive.
+    ``any_sign_engine`` names a row that admits the same graph and serves a runtime scale of any sign."""
+    other = "another plan" if any_sign_engine is None else f"another plan, such as engine {any_sign_engine}, which serves any sign"
+    return ValueError(f"runtime attn_scale = {scale}: this plan needs a positive attn_scale ({why}); bind attn_scale as a constant or choose {other}")
 
 
 # The first backend version whose scale-folding engines reject attn_scale <= 0 or non-finite: NOT_SUPPORTED at build for

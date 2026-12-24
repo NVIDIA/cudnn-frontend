@@ -14,12 +14,14 @@ from cudnn.norm.cake.zero_centered_rmsnorm import ZeroCenteredRMSNormPlan, _geom
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("shape", [(), (256,), (0, 256), (True, 256), (2**30, 256)])
 def test_invalid_geometry(shape):
     with pytest.raises(ValueError):
         _geometry(shape)
 
 
+@pytest.mark.cpu_only_test
 def test_vendor_hashes():
     root = Path(__file__).resolve().parents[3] / "python/cudnn/_cake/_vendor"
     record = json.loads((root / "VENDORED_ZERO_RMSNORM.json").read_text())

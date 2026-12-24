@@ -26,6 +26,11 @@ def in_domain(facts):
     )
 
 
+# Page pools run the D128-family body at the D192/V128 flavor, which carries the page-table loader.
+PAGED_TEMPLATE_NAME = "prefill_d128_fp8"
+PAGED_KERNEL_FILE = "sm107/d128_fp8_multi_q/kernel.py"
+
+
 @dataclass(frozen=True)
 class Geometry:
     implementation: str = NAME
@@ -35,6 +40,7 @@ class Geometry:
     query_tile: int = 128
     cga: int = 2
     decode_q_tile: int = 0
+    paged: bool = False
 
     @property
     def cluster_m(self):
@@ -55,6 +61,15 @@ class Geometry:
             split_kv=1 if knobs.split_kv is None else knobs.split_kv,
         )
 
+    def configure_params(self, params):
+        if not self.paged:
+            return params
+        return replace(params, d_flavor=192, cta_mma=self.cga, dual_kv_stream=False, decode_q_tile=0)
+
+
+def paged_geometry(cga):
+    return Geometry(template=PAGED_TEMPLATE_NAME, kernel_file=PAGED_KERNEL_FILE, cga=cga, paged=True)
+
 
 def mismatch(facts, knobs):
     if facts.device_cc not in ((10, 7),):
@@ -64,6 +79,8 @@ def mismatch(facts, knobs):
     if knobs is not None:
         if knobs.cga not in (None, 1, 2):
             return "FP8 D192/V128 multi-Q requires TILE_CGA_M=1 or 2 (physical launch cluster)"
+        if facts.has_paged_kv and knobs.cga not in (None, 2):
+            return "FP8 D192/V128 over page pools requires TILE_CGA_M=2"
         if knobs.tile_m not in (None, 128):
             return "FP8 D192/V128 multi-Q requires TILE_M=128"
     return None

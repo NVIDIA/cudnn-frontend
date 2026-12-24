@@ -12,7 +12,7 @@ from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q import contract as native
 from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_swap_ab import contract as swap
 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab import contract as shared_swap
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 OFFERED = {native.LEGACY_ROW: 20514, native.NAME: 20563, swap.NAME: 20564}
 

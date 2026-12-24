@@ -731,7 +731,7 @@ class FusedForward:
             raise ValueError("fused NVFP4 forward requires H and I divisible by 128, top_k <= 16, and experts_per_rank <= 256")
         with torch.cuda.device(dev):
             max_clusters = int(cutlass.utils.HardwareInfo().get_max_active_clusters(2))
-        from . import _backend
+        from ._contracts import gather_training_preflight
         from ._nvfp4_compat import parse_fused_forward_env_overrides, resolve_default_ring_slots
 
         gather_bytes = self.ep * t * (h // 2 + h // 16)
@@ -801,7 +801,7 @@ class FusedForward:
             parse_error = exc
         effective_env = (gc_val, combine_dedup, phase_hint, ring_token_blocks)
         if self.ep > 1:
-            peer_env = _backend.gather_training_preflight(
+            peer_env = gather_training_preflight(
                 state.resolved,
                 effective_env,
                 device=dev,

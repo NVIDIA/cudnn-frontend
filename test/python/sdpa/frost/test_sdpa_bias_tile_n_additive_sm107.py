@@ -66,6 +66,7 @@ pytestmark = [pytest.mark.L0, requires_dsl]
 # --------------------------------------------------------------------------- tier 1: CPU contract
 
 
+@pytest.mark.cpu_only_test
 def test_tile_n_and_kv_mask_form_constants_are_shared_by_row_adapter_and_factory():
     """ONE constant per fact (rule 8b'): the row's per-shape TILE_N domain IS ``config_sm107.SM107_TILE_NS_BY_D_SHAPE``; the kv_mask
     dtype set is the bit word plus the two additive forms; the factory renders the 64-wide tile and every kv_mask form, and
@@ -166,6 +167,7 @@ def _cells():
     ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, fkw, kkw, accept", _cells(), ids=[c[0] for c in _cells()])
 def test_row_accepts_and_declines_tile_n_additive_and_strided_cells(name, fkw, kkw, accept):
     """The engine row's table for the three arms: an accept is ``mismatch() is None`` on a bias shape, a decline names its
@@ -286,6 +288,7 @@ _T64_ARMS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "d, cta, extra, base_arm", _T64_ARMS, ids=["d32_t64_dense", "d32_t64_padded", "d32_t64_bias_kvmask_padded", "d64_t64_bias_kvmask_cga2_padded"]
@@ -327,6 +330,7 @@ _ADDITIVE_ARMS = [
 _ADDITIVE_IDS = ["d32_add16", "d32_addf32", "d32_t64_add16_bias_padded", "d32_t64_addf32_bias_padded"]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("d, cta, extra, twin", _ADDITIVE_ARMS, ids=_ADDITIVE_IDS)
 def test_additive_kv_mask_renderings_fold_the_vector_as_packed_ffma_from_128_bit_loads(tmp_path, d, cta, extra, twin):
@@ -858,6 +862,7 @@ def test_non_16_byte_outer_strides_are_typed_declines_on_real_graphs():
 # software row max, the bit-word pre-mask, no new spills), and the GPU cells against the fp64 oracle and the legacy form.
 
 
+@pytest.mark.cpu_only_test
 def test_padded_tail_form_pick_is_one_arithmetic_with_the_factory():
     """``sm107_padded_tail_form_pick`` returns 0 off the PLAIN padded small-tile body (dense, a bias, a kv_mask, a band, d128) whatever
     the request or the seam say; on it the request wins over the seam, the seam over the default; and the factory refuses form 1 on
@@ -979,6 +984,7 @@ def test_adapter_padded_tail_form_default_is_the_config_pick():
         cfg_mod._PADDED_TAIL_FORM_OVERRIDE_FOR_SWEEPS = saved
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("d, cta, tile_n", [(32, 1, 128), (64, 2, 128)], ids=["d32_t128", "d64_cga2_t128"])
 def test_padded_tail_form_1_rendering_has_one_softmax_body(tmp_path, d, cta, tile_n):
@@ -1063,6 +1069,7 @@ def test_padded_tail_form_1_cells_match_the_fp64_oracle_and_the_legacy_tail(case
 # (the live rows' arithmetic is untouched) and against the fp64 oracle.
 
 
+@pytest.mark.cpu_only_test
 def test_dead_subtile_quiet_pick_is_one_arithmetic_with_the_factory():
     """``sm107_dead_subtile_quiet_pick`` returns 0 off the bias-less one-batch-entry small-tile body (a bias, the pair item, d128) whatever
     the request or the seam say; on it the request wins over the seam, the seam over the default; and the factory refuses form 1 on
@@ -1217,6 +1224,7 @@ def test_adapter_dead_subtile_quiet_default_is_the_config_pick():
         cfg_mod._DEAD_SUBTILE_QUIET_OVERRIDE_FOR_SWEEPS = saved
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("d, cta, tile_n, base_arm", [(32, 1, 128, "d32_dense_bf16"), (32, 1, 128, "d32_padded_bf16")], ids=["d32_t128", "d32_padded_t128"])
 def test_dead_subtile_quiet_rendering_adds_a_quiet_loop_and_no_math(tmp_path, d, cta, tile_n, base_arm):

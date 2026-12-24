@@ -105,6 +105,7 @@ def test_reject_before_writing(device):
         DenseGemmPlan(a[:, ::2], b[::2], out)
 
 
+@pytest.mark.cpu_only_test
 def test_source_hashes():
     vendor = Path(__file__).resolve().parents[4] / "python/cudnn/_cake/_vendor"
     record = json.loads((vendor / "VENDORED_DENSE_GEMM.json").read_text())

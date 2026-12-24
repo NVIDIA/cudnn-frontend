@@ -50,6 +50,7 @@ def _execute(s, facts, native, stream=17, workspace=0x50000000):
         s.native = saved
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("empty", [False, True])
@@ -77,6 +78,7 @@ def test_padded_bind_is_pure_and_execute_seeds_once(monkeypatch, quantized, empt
         writes.clear()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("empty", [False, True])
@@ -103,6 +105,7 @@ def test_padded_rejects_before_any_write(monkeypatch, native, empty, bad):
     assert frames == writes == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
@@ -134,6 +137,7 @@ def test_empty_padded_stats_revalidates_before_initializing(monkeypatch, native,
     assert any(w[0] == "stats" for w in writes)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("bad", ["missing", "cpu", "span"])
@@ -153,6 +157,7 @@ def test_empty_padded_stats_validates_paged_tables(monkeypatch, native, bad):
     assert not _execute(s, facts, native)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("mxfp8", [False, True])

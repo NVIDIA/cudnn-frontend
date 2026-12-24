@@ -31,7 +31,7 @@ from cudnn.sdpa.bwd import engines as bwd_engines
 from cudnn.sdpa.fwd import engines as fwd_engines
 
 # The default pytest.ini addopts is `-m L0`; mark the whole module so it runs.
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.fixture(autouse=True)
@@ -282,7 +282,8 @@ def _values(kind: str, caps, d_qk: int, d_v: int) -> dict:
         thd=False,
         wants_stats=False,
         seq_q_trim=False,
-        device_cc=(int(caps.sm_lo) // 10, int(caps.sm_lo) % 10),
+        # A row runs at the floor of its range; the SM80 bodies' later-parts row, whose range floor it declines, on cc 9.0.
+        device_cc=(9, 0) if caps.sm_lo == 80 and 90 in caps.sm_extra else (int(caps.sm_lo) // 10, int(caps.sm_lo) % 10),
         device_sm_count=1024,
         scale=0.1,
     )
@@ -608,10 +609,11 @@ def test_a_band_only_claim_is_enforced_on_every_axis(kind):
 
 
 def test_geometry_relations_do_not_change_the_band_decision():
+    """Band support is independent of per-implementation tile eligibility."""
     # A causal top-left band is served whatever the Q/KV relation; the LENGTH
     # relation must not leak into the band decision.
     for kind, spec in _rows():
-        caps = spec.capabilities
+        caps = dataclasses.replace(spec.capabilities, select_implementation=None) if kind == "bwd" else spec.capabilities
         expected = None if declares(caps, right=band.RIGHT_CAUSAL) else band.feature_reason(band.LABEL_RIGHT_CAUSAL)
         geometries = ((128, 128), (64, 128), (256, 128))
         if getattr(caps, "implementation", "") in {"sdpa_fwd_sm100_d128_fp8_swap_ab", "sdpa_fwd_sm107_d128_fp8_swap_ab"}:
@@ -695,6 +697,19 @@ def test_right_bound_modes_follow_the_declared_claim():
             assert model_reason == probe_reason, (spec.name, facts, model_reason, probe_reason)
             expected = None if declares(caps, right=right) else label
             assert probe_reason == expected, (spec.name, facts, probe_reason)
+
+
+@pytest.mark.parametrize("thd", [False, True], ids=["dense", "thd"])
+@pytest.mark.parametrize("name", ["sdpa_fwd_sm90_d128_multi_q", "sdpa_fwd_sm90_d128_fp8"])
+def test_sm90_multi_q_band_by_layout(name, thd):
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == name)
+    for sample in (band_causal_bottom_right(), band_right(1), band_window(0), band_window(3, causal=True, bottom_right=True)):
+        facts = legal_facts("fwd", caps, thd=thd, padded=thd, s_kv=256, **sample)
+        windowed = facts.right_band_widening or facts.window_left is not None
+        supported = not windowed or (thd and not caps.is_fp8)
+        reason = caps.band_for(facts).decline(facts.band)
+        assert (reason is None) == supported, sample
+        assert fwd_engines.mismatch(caps, facts) == reason, sample
 
 
 def test_negative_right_bound_is_still_refused_by_the_forward_probe():

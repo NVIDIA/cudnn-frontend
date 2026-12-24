@@ -260,6 +260,9 @@ navigation:
         path: ../../operations/MoeGroupedMatmul.md
         slug: operations/MoeGroupedMatmul
         contents:
+          - page: Expert-parallel MoE (MoeEp)
+            path: ../../operations/moe_ep.md
+            slug: moe_ep
           - page: Batch-invariant routed MoE forward
             path: ../../operations/moe/batch_invariant_moe.md
             slug: batch_invariant_moe
