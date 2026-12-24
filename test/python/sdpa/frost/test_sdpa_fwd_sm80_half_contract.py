@@ -41,13 +41,17 @@ def test_flavor_table_matches_the_config():
     assert half.FLAVOR_DIMS == tuple((name, (cfg.D_QK, cfg.D_V)) for name, cfg in config_sm80.FLAVOR_CFGS.items())
     for q in range(8, 577, 8):
         for v in range(8, 513, 8):
-            assert half.pick_flavor(q, v) == config_sm80.pick_flavor(q, v), (q, v)
+            for paged in (False, True):
+                assert half.pick_flavor(q, v, paged) == config_sm80.pick_flavor(q, v, paged), (q, v, paged)
 
 
 def test_owners_partition_the_eight_aligned_domain():
+    for paged in (False, True):
+        owners = [half.implementation_for(q, v, paged) for q in range(8, 577, 8) for v in range(8, 513, 8)]
+        assert None not in owners and len(owners) == 72 * 64
     shapes = list(half.SHAPES.values())
-    assert sum(map(len, shapes)) == len(frozenset().union(*shapes)) == 72 * 64
-    assert len(half.SHAPES[K_PREFETCH]) == 24 * 16
+    assert len(frozenset().union(*shapes)) == 72 * 64
+    assert len(half.SHAPES[K_PREFETCH]) == 24 * 24
     legacy = SPECS[half.LEGACY_ROW].capabilities
     assert {shape for _, shape in legacy.delegated_exact} == frozenset().union(*shapes)
 
@@ -61,11 +65,20 @@ def test_registry_slots():
 
 @pytest.mark.parametrize(
     "dims,owner",
-    [((8, 8), K_PREFETCH), ((128, 128), K_PREFETCH), ((192, 128), K_PREFETCH), ((200, 128), D256), ((128, 136), D256), ((256, 256), D256)]
+    [((8, 8), K_PREFETCH), ((128, 128), K_PREFETCH), ((192, 128), K_PREFETCH), ((128, 136), K_PREFETCH), ((192, 192), K_PREFETCH)]
+    + [((200, 128), D256), ((192, 200), D256), ((256, 256), D256)]
     + [((264, 256), WIDE), ((512, 512), WIDE), ((576, 512), WIDE), ((520, 504), WIDE)],
 )
 def test_head_dims_name_one_owner(dims, owner):
-    f = facts(d_qk=dims[0], d_v=dims[1])
+    _assert_one_owner(facts(d_qk=dims[0], d_v=dims[1]), owner)
+
+
+@pytest.mark.parametrize("dims,owner", [((192, 128), K_PREFETCH), ((128, 136), D256), ((192, 192), D256), ((256, 256), D256)])
+def test_paged_kv_keeps_the_d192_envelope_on_the_d256_body(dims, owner):
+    _assert_one_owner(facts(d_qk=dims[0], d_v=dims[1], s_q=4, has_paged_kv=True, padded=True, page_size=16), owner)
+
+
+def _assert_one_owner(f, owner):
     assert "owned by the explicit implementation engines" in engines.mismatch(SPECS[half.LEGACY_ROW].capabilities, f)
     assert engines.mismatch(SPECS[owner].capabilities, f) is None
     for other in half.IMPLEMENTATIONS - {owner}:
@@ -121,7 +134,7 @@ def test_candidate_order_and_budget_preserve_the_legacy_policy(kind, dims, overr
     expected = list(dict.fromkeys(k for k in old if engines.mismatch(policy.capabilities, f, k) is None))
     plans = heuristics.recommend(kind, f, OFFERED)
     assert [p.knobs for p in plans] == expected
-    assert {IDS[p.engine_id] for p in plans} <= {half.implementation_for(*dims)}
+    assert {IDS[p.engine_id] for p in plans} <= {half.implementation_for(*dims, f.has_paged_kv)}
     assert all(p.knobs.tile_m is None and p.knobs.tile_n is None for p in plans)
 
 

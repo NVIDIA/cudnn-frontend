@@ -129,10 +129,15 @@ def test_mixed_compact_thd_split_standalone(qdtype, kvdtype):
 
 @pytest.mark.L0
 @requires_dsl
-@pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103 mixed KV")
+@pytest.mark.skipif(_SM not in (90, 100, 103), reason="native SM90/SM100/SM103 mixed KV")
 @pytest.mark.parametrize("qdtype,kvdtype", itertools.product((torch.bfloat16, torch.float16), (torch.float8_e4m3fn, torch.float8_e5m2)))
 @pytest.mark.parametrize("swizzle", [64, 128])
-def test_mixed_conversion_all_encodings(qdtype, kvdtype, swizzle):
+@pytest.mark.parametrize("form", ["packed", "via_f16", "alu"])
+def test_mixed_conversion_all_encodings(qdtype, kvdtype, swizzle, form):
+    """Every FP8 code widens exactly to its swizzled half-layout address. ``packed`` is the SM100 / SM103 form; the
+    strided ``via_f16`` and ``alu`` forms are SM90's (PTX valid from sm_90). ``alu`` leaves NaN and Inf codes unspecified."""
+    if form == "packed" and _SM == 90:
+        pytest.skip("the packed form is SM100 / SM103's")
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import from_dlpack
@@ -140,7 +145,7 @@ def test_mixed_conversion_all_encodings(qdtype, kvdtype, swizzle):
     from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile
 
     @cute.kernel
-    def convert_kernel(inp: cute.Tensor, out: cute.Tensor, swz: cutlass.Constexpr):
+    def convert_kernel(inp: cute.Tensor, out: cute.Tensor, swz: cutlass.Constexpr, form: cutlass.Constexpr):
         lane = cute.arch.thread_idx()[0]
         raw = cutlass.Array(inp.element_type, 16384, alignment=1024, space=cutlass.AddressSpace.smem)
         dest = cutlass.Array(out.element_type, 16384, alignment=1024, space=cutlass.AddressSpace.smem)
@@ -150,14 +155,17 @@ def test_mixed_conversion_all_encodings(qdtype, kvdtype, swizzle):
         width = cutlass.const_expr(swz // 2)
         src = SmemTile(raw, 16384, 16, 1024, 0, tma_granu_elems=width, tma_subtile_stride_elems=width * 128)
         dst = SmemTile(dest, 16384, 16, 1024, 0, tma_granu_elems=width, tma_subtile_stride_elems=width * 128)
-        convert_fp8_smem_tile(src, dst, swz, out.element_type)
+        if cutlass.const_expr(form == "packed"):
+            convert_fp8_smem_tile(src, dst, swz, out.element_type)
+        else:
+            convert_fp8_smem_tile(src, dst, swz, out.element_type, chunks=2, via_f16=True, alu=form == "alu")
         cute.arch.barrier()
         for i in cutlass.range(lane, 16384, 32):
             out[i] = dest[i]
 
     @cute.jit
-    def convert_host(inp: cute.Tensor, out: cute.Tensor, swz: cutlass.Constexpr):
-        convert_kernel(inp, out, swz).launch(grid=(1, 1, 1), block=(32, 1, 1))
+    def convert_host(inp: cute.Tensor, out: cute.Tensor, swz: cutlass.Constexpr, form: cutlass.Constexpr):
+        convert_kernel(inp, out, swz, form).launch(grid=(1, 1, 1), block=(32, 1, 1))
 
     # Enumerate every input code with different row positions. The reference
     # addresses implement the byte-SMEM and half-SMEM layouts independently.
@@ -175,13 +183,15 @@ def test_mixed_conversion_all_encodings(qdtype, kvdtype, swizzle):
     x = values.to("cuda")
     y = torch.empty(16384, dtype=qdtype, device="cuda")
     tx, ty = from_dlpack(x), from_dlpack(y)
-    fn = cute.compile(convert_host, tx, ty, swizzle)
+    fn = cute.compile(convert_host, tx, ty, swizzle, form)
     fn(tx, ty)
     actual = y.cpu()
     expected = torch.empty(16384, dtype=qdtype)
     expected[dst] = values.float()[src].to(qdtype)
     finite = torch.isfinite(expected.float())
     torch.testing.assert_close(actual.view(torch.int16)[finite], expected.view(torch.int16)[finite], rtol=0, atol=0)
+    if form == "alu":
+        return
     assert torch.equal(torch.isnan(actual.float()), torch.isnan(expected.float()))
     assert torch.equal(torch.isinf(actual.float()), torch.isinf(expected.float()))
     non_nan = ~torch.isnan(expected.float())

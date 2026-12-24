@@ -42,6 +42,7 @@ class Cfg:
 GPTOSS_CFG = Cfg(D_QK=64, D_V=64, TILE_M=128, TILE_N=64, NUM_WARPS=4)
 LLAMA_CFG = Cfg(D_QK=128, D_V=128, TILE_M=128, TILE_N=64, NUM_WARPS=8)
 DSV3_CFG = Cfg(D_QK=192, D_V=128, TILE_M=128, TILE_N=64, NUM_WARPS=8)
+D192_CFG = Cfg(D_QK=192, D_V=192, TILE_M=128, TILE_N=64, NUM_WARPS=8)
 QWEN_CFG = Cfg(D_QK=256, D_V=256, TILE_M=128, TILE_N=64, NUM_WARPS=8)
 WIDE512_CFG = Cfg(D_QK=512, D_V=512, TILE_M=32, TILE_N=16, NUM_WARPS=4)
 MLA576_CFG = Cfg(D_QK=576, D_V=512, TILE_M=32, TILE_N=16, NUM_WARPS=4)
@@ -50,17 +51,18 @@ FLAVOR_CFGS = {
     "gptoss": GPTOSS_CFG,
     "llama": LLAMA_CFG,
     "dsv3": DSV3_CFG,
+    "d192": D192_CFG,
     "qwen": QWEN_CFG,
     "wide512": WIDE512_CFG,
     "mla576": MLA576_CFG,
 }
 
 
-def pick_flavor(d_qk: int, d_v: int) -> str:
-    """Smallest native envelope, shared by graph admission and lowering."""
+def pick_flavor(d_qk: int, d_v: int, paged: bool = False) -> str:
+    """Smallest native envelope, shared by graph admission and lowering. Paged KV in the d192 envelope runs the qwen body."""
     for name, cfg in FLAVOR_CFGS.items():
         if d_qk <= cfg.D_QK and d_v <= cfg.D_V:
-            return name
+            return "qwen" if paged and name == "d192" else name
     dims = {name: (cfg.D_QK, cfg.D_V) for name, cfg in FLAVOR_CFGS.items()}
     raise ValueError(f"SM80 SDPA: no flavor envelope covers (D_QK={d_qk}, D_V={d_v}).  Supported envelopes: {dims}.")
 
@@ -222,7 +224,7 @@ def validate_params(p: TemplateParams) -> None:
         raise ValueError(f"sm80: template d_qk must be a positive multiple of 16 (m16n8k16 K); got {p.d_qk}")
     if p.d_v % 16 != 0 or p.d_v <= 0:
         raise ValueError(f"sm80: template d_v must be a positive multiple of 16 (cp.async + STG.128 epilogue); got {p.d_v}")
-    if (p.d_qk, p.d_v) not in {(cfg.D_QK, cfg.D_V) for cfg in (GPTOSS_CFG, LLAMA_CFG, DSV3_CFG, QWEN_CFG, WIDE512_CFG, MLA576_CFG)}:
+    if (p.d_qk, p.d_v) not in {(cfg.D_QK, cfg.D_V) for cfg in (GPTOSS_CFG, LLAMA_CFG, DSV3_CFG, D192_CFG, QWEN_CFG, WIDE512_CFG, MLA576_CFG)}:
         raise ValueError(f"sm80: (d_qk, d_v) = ({p.d_qk}, {p.d_v}) is not a supported flavor envelope")
     if p.sched_policy not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2):
         raise ValueError(f"sm80: sched_policy must be a tile_dsl SCHED_* value; got {p.sched_policy}")
