@@ -3426,7 +3426,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and self.flavor == (256, 256)
                 and getattr(getattr(self, "_selected_kernel", None), "implementation", _LOOKAHEAD) == _LOOKAHEAD
                 and _d256_packs_whole(
-                    int(h_qo) // int(h_kv), thd=self.thd, paged=self.paged, batch_invariant=bool(self.batch_invariant), epilogue_gate=self.gate_desc is not None
+                    int(h_qo) // int(h_kv), paged=self.paged, batch_invariant=bool(self.batch_invariant), epilogue_gate=self.gate_desc is not None
                 )
             )
             self._value_error_if(
@@ -4591,7 +4591,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # (a cap off cc 10.7 was refused once, in check_support, before this dispatch is reached)
         from cudnn.sdpa.fwd.heuristics import select_sm100_d256_geometry_for_shape
 
-        return select_sm100_d256_geometry_for_shape(int(s_q), pack_g, batch=b, h_q=int(h_q), s_kv=s_kv, windowed=self.window_left is not None).decode_q_tile
+        return select_sm100_d256_geometry_for_shape(
+            int(s_q), pack_g, batch=b, h_q=int(h_q), s_kv=s_kv, windowed=self.window_left is not None, paged=bool(self.paged)
+        ).decode_q_tile
 
     def _gate_in_combine_for(self, s_q: int, h_q: int, h_kv: int) -> bool:
         """:meth:`_gate_in_combine` on explicit shapes (for ``check_support``, like
@@ -4622,7 +4624,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         S_q x packed-heads rows fit the line's routed envelope -- the 16-wide N
         tile on SM100 / SM103 (config_sm100.D256_DECODE_ROUTED_MAX_Q_ROWS; the
         32-wide tile is issue-bound per CTA and is routed there only for a launch
-        big enough to be HBM-bound, config_sm100.d256_wide_decode_launch), on
+        big enough to be HBM-bound, config_sm100.d256_wide_decode_launch, or, over
+        a paged cache, for an even group the 128-row tile does not divide, in up
+        to two token units), on
         cc 10.7 also the 32-wide tile in up to two TOKEN UNITS of the
         kernel for a packed MTP step (config_sm107.decode_d256_q_tile; the value
         is the rows of ONE unit); everything else (THD, quantized, larger S_q,

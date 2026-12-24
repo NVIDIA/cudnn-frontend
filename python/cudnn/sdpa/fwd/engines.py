@@ -1062,7 +1062,7 @@ def decode_d256_q_tile_for_row(capabilities: Capabilities, s_q: int, pack_g: int
     (:func:`_facts_decode_form` reads the two Rubin facts off ``SdpaGraphFacts``)."""
     if capabilities.sm_lo == 107:
         return _config_sm107.decode_d256_q_tile(s_q, pack_g, paged=bool(paged), masked=bool(masked))
-    return decode_d256_q_tile(s_q, pack_g, wide_launch=wide_launch)
+    return decode_d256_q_tile(s_q, pack_g, wide_launch=wide_launch, paged=bool(paged))
 
 
 def d256_wide_decode_launch_for_facts(facts: "ga.SdpaGraphFacts", pack_g: int) -> bool:
@@ -1564,7 +1564,6 @@ def _sm100_d256_packs_whole(facts) -> bool:
         and (facts.d_qk, facts.d_v) == (256, 256)
         and packs_whole_group(
             facts.h_q // facts.h_kv,
-            thd=bool(facts.thd),
             paged=bool(facts.has_paged_kv),
             batch_invariant=bool(facts.batch_invariant),
             epilogue_gate=bool(facts.has_epilogue_gate),

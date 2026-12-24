@@ -970,6 +970,8 @@ _D256_DECODE_NARROW_Q_TILE = 16
 # serial combine of its 64-128 splits) and at 64 units x 16-32 tiles (+2..+7 %).
 D256_WIDE_DECODE_MIN_UNITS = 8
 D256_WIDE_DECODE_MIN_KV_TILES = 4096
+# Token units the wide tile may take for an even group the prefill tile does not divide (decode_d256_q_tile).
+D256_NONDIVISOR_MAX_TOKEN_UNITS = 2
 
 
 def d256_wide_decode_launch(batch: int, groups: int, s_kv: int, windowed: bool = False) -> bool:
@@ -986,7 +988,9 @@ def d256_wide_decode_launch(batch: int, groups: int, s_kv: int, windowed: bool =
     return units >= D256_WIDE_DECODE_MIN_UNITS and units * -(-int(s_kv) // 128) >= D256_WIDE_DECODE_MIN_KV_TILES
 
 
-def decode_d256_q_tile(s_q: int, pack_g: int, routed_max_rows: int = D256_DECODE_ROUTED_MAX_Q_ROWS, max_token_units: int = 1, wide_launch: bool = False) -> int:
+def decode_d256_q_tile(
+    s_q: int, pack_g: int, routed_max_rows: int = D256_DECODE_ROUTED_MAX_Q_ROWS, max_token_units: int = 1, wide_launch: bool = False, paged: bool = False
+) -> int:
     """The decode tile's N extent -- the Q rows of ONE TOKEN UNIT -- for ``s_q``
     tokens packed ``pack_g`` heads per token (1 = unpacked), or 0 when the
     prefill tile serves the graph.
@@ -1005,6 +1009,9 @@ def decode_d256_q_tile(s_q: int, pack_g: int, routed_max_rows: int = D256_DECODE
     per-CTA stream); past 16 rows the 32-column tile serves
     ``ceil(s_q / (32 // pack_g))`` units when that count is within the cap, the
     line routes it (or the launch qualifies) and the group fits the tile, else 0.
+    ``paged`` (appended): over a paged cache an even group the 128-row prefill tile
+    does not divide (6, 10, 12, 14) takes the 32-column tile at any launch size, in
+    up to D256_NONDIVISOR_MAX_TOKEN_UNITS units.
     With the defaults this is the SM100 rule for a launch too small for the wide
     tile (16 for S_q x G <= 16 rows, 0 above)."""
     s_q, pack_g = int(s_q), int(pack_g)
@@ -1014,6 +1021,10 @@ def decode_d256_q_tile(s_q: int, pack_g: int, routed_max_rows: int = D256_DECODE
     if rows <= _D256_DECODE_NARROW_Q_TILE:
         return _D256_DECODE_NARROW_Q_TILE
     wide = D256_DECODE_MAX_Q_ROWS
+    # Over a paged cache, an even group the 128-row prefill tile does not divide (6, 10, 12, 14) rides the wide tile
+    # whole, in up to D256_NONDIVISOR_MAX_TOKEN_UNITS units, at every launch size.
+    if paged and pack_g % 2 == 0 and 128 % pack_g != 0:
+        wide_launch, max_token_units = True, max(int(max_token_units), D256_NONDIVISOR_MAX_TOKEN_UNITS)
     if (wide > int(routed_max_rows) and not wide_launch) or pack_g > wide:
         return 0
     if decode_d256_q_units(s_q, pack_g, wide) > int(max_token_units):

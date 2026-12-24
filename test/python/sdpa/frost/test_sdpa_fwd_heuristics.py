@@ -1570,7 +1570,7 @@ def test_decode_tile_split_points_lead_with_the_eager_safe_choice():
     mtp16 = sets(h_q=16, s_q=2, causal=True, bottom_right=True)
     assert mtp16[0].split_kv == 1 and mtp16[0].pack_gqa is True, mtp16[0]
     assert [k.split_kv for k in mtp16 if k.split_kv > 1] == [2], mtp16
-    # The 32-row MTP step (32/2 at S_q=2) is NOT routed onto the decode tile
+    # The 32-row MTP step (32/2 at S_q=2; G 16 divides the tile) is NOT routed onto the decode tile
     # (config_sm100.D256_DECODE_ROUTED_MAX_Q_ROWS): the prefill model, unsplit.
     mtp32 = sets(s_q=2, causal=True, bottom_right=True)
     assert mtp32[0].split_kv == 1 and mtp32[0].pack_gqa is True and all(k.split_kv == 1 for k in mtp32), mtp32
@@ -1598,28 +1598,25 @@ def test_decode_tile_split_points_lead_with_the_eager_safe_choice():
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_decode_tile_model_counts_the_whole_packed_group():
-    """96/8 (G = 12) at d256: the prefill tile packs gcd(12, 128) = 4 heads per
-    row-group (partial PackGQA), the decode tile packs all 12 (HEADS_PER_TILE =
-    QH_PER_KH, no partial form), so its routing test and its split model count
-    S_q x 12 like the adapter does: S_q = 1 is a 12-row decode launch of b x 8
-    units, S_q = 2 (24 rows) is the prefill tile's graph unless the launch is big
-    enough for the 32-column tile (config_sm100.d256_wide_decode_launch).  Fed the
-    partial group the model would call S_q = 2 an 8-row decode launch and cost it
-    with the decode model while the adapter lowers it onto the prefill tile."""
+    """The decode tile packs the whole ratio (HEADS_PER_TILE = QH_PER_KH, no partial form), so its routing test and
+    its split model count S_q x G like the adapter does, whatever group the prefill tile would pack.  On a paged
+    graph the prefill tile packs a non-divisor group whole too (contract.packs_whole_group: 96/8 packs 12, not
+    gcd(12, 128) = 4).  An even non-divisor group rides the 32-column tile in up to two token units at any launch
+    size (config_sm100.decode_d256_q_tile), so 96/8 at S_q = 2 (24 rows) is a decode launch.  The control: 160/8
+    (G = 20) at S_q = 3 is three 32-column units, the prefill tile's graph, though its partial group (4, 12 rows)
+    would admit the 16-column tile."""
     from cudnn.sdpa.fwd.heuristics import _d256_decode_tile_selected, _decode_tile_pack_g, _pack_gqa_group
 
     # This tests central selection before an owner is chosen, using its retained union policy input.
     row = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == _LEGACY_F16)
     one, two = _decode_d256_facts(h_q=96, h_kv=8, s_q=1), _decode_d256_facts(h_q=96, h_kv=8, s_q=2, b=2)
-    partial = _pack_gqa_group(row, one, 128, True)
-    assert partial == 4, partial
-    assert _decode_tile_pack_g(one, partial) == 12 and _decode_tile_pack_g(one, 1) == 1
-    assert _d256_decode_tile_selected(row, one, _decode_tile_pack_g(one, partial))
-    assert _d256_decode_tile_selected(row, two, partial), "the control: the partial group would admit the 24-row graph"
-    assert not _d256_decode_tile_selected(row, two, _decode_tile_pack_g(two, partial))
-    # The same S_q = 2 step in a launch big enough to be HBM-bound rides the 32-column tile.
-    wide = _decode_d256_facts(h_q=96, h_kv=8, s_q=2, b=32, s_kv=8192)
-    assert _d256_decode_tile_selected(row, wide, _decode_tile_pack_g(wide, partial))
+    assert _pack_gqa_group(row, one, 128, True) == 12
+    assert _decode_tile_pack_g(one, 4) == 12 and _decode_tile_pack_g(one, 1) == 1
+    assert _d256_decode_tile_selected(row, one, _decode_tile_pack_g(one, 12))
+    assert _d256_decode_tile_selected(row, two, _decode_tile_pack_g(two, 12))
+    three = _decode_d256_facts(h_q=160, h_kv=8, s_q=3, b=2)
+    assert _d256_decode_tile_selected(row, three, 4), "the control: the partial group would admit the 36-row graph"
+    assert not _d256_decode_tile_selected(row, three, _decode_tile_pack_g(three, 4))
 
 
 @pytest.mark.cpu_only_test
@@ -1660,11 +1657,12 @@ def test_rubin_decode_width_is_64_exactly_when_two_32_column_units_would_be_need
         for s_q in (3, 4):
             assert decode_d256_q_tile(s_q, g, paged=True, masked=True, max_q_tile=32) == 32, (g, s_q)
     assert decode_d256_q_tile(2, 12, paged=True, masked=True, max_q_tile=32) == 32 and decode_d256_q_units(2, 12, 32) == 1
-    # the facts-level twin the heuristics read agrees on the Rubin row and is 0 past 16 rows on the Blackwell row
+    # the facts-level twin the heuristics read agrees on the Rubin row; the Blackwell row takes the 32-column tile for
+    # this even non-divisor group in up to two units (config_sm100.decode_d256_q_tile) and the prefill tile past that
     caps107 = engines.sm100_legacy_policy_spec(_RUBIN_F16).capabilities
     caps100 = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == _F16)
     assert [engines.decode_d256_q_tile_for_row(caps107, s, 12, paged=True, masked=True) for s in (1, 2, 3, 4)] == [16, 32, 64, 64]
-    assert [engines.decode_d256_q_tile_for_row(caps100, s, 12, paged=True, masked=True) for s in (1, 2, 3, 4)] == [16, 0, 0, 0]
+    assert [engines.decode_d256_q_tile_for_row(caps100, s, 12, paged=True, masked=True) for s in (1, 2, 3, 4, 5)] == [16, 32, 32, 32, 0]
 
 
 @pytest.mark.cpu_only_test

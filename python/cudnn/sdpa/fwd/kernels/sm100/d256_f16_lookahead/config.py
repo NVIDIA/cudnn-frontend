@@ -365,7 +365,6 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
             requires_divisible=params.pack_g_divisor
             or not packs_whole_group(
                 int(params.qh_per_kh),
-                thd=bool(params.thd_varlen),
                 paged=bool(params.paged_kv),
                 batch_invariant=bool(params.batch_invariant),
                 epilogue_gate=bool(params.epilogue_gate),

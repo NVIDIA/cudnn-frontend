@@ -455,7 +455,7 @@ def test_decode_graph_serving_shape_leads_unsplit_with_the_split_as_runner_up():
     if sm == 148:
         assert (lead.knobs.split_kv, runner.knobs.split_kv) == (1, 2), (lead.knobs, runner.knobs)
     # The same shape one token wider (S_q=2 bottom-right: 32 packed rows) is
-    # the 32-column tile's, which is NOT routed: on B200 it ran 90 us unsplit
+    # the 32-column tile's, which is NOT routed for G 16 (it divides the tile): on B200 it ran 90 us unsplit
     # and 96-103 us eager / 58 us replay split 2 against the prefill tile's
     # 66 / 66 us, so the prefill tile and its own (unsplit) model serve it.
     mtp = _run_graph(B=32, H=32, KH=2, s_q=2, lens=[4096] * 32, page=16, stats=False, dtype=torch.bfloat16, causal_br=True, expect=PREFILL)
@@ -557,6 +557,54 @@ def test_decode_q_tile_rule():
     assert decode_d256_q_tile(33, 1) == 0
     assert decode_d256_q_tile(1, 64) == 0
     assert decode_d256_q_tile(0, 16) == 0
+
+
+@pytest.mark.L0
+def test_decode_q_tile_rule_nondivisor_groups():
+    """Over a paged cache, an even group the 128-row prefill tile does not divide rides the 32-column tile at any launch
+    size, in up to two token units; odd groups past the 16-column tile keep the prefill tile (swap-AB does not pack
+    them), and so does a dense cache."""
+    from cudnn.sdpa.fwd.config_sm100 import D256_NONDIVISOR_MAX_TOKEN_UNITS, decode_d256_q_tile, decode_d256_q_units
+
+    assert D256_NONDIVISOR_MAX_TOKEN_UNITS == 2
+    for g in (6, 10, 12, 14):
+        for s_q in range(1, 40):
+            units = decode_d256_q_units(s_q, g, 32)
+            want = 16 if s_q * g <= 16 else (32 if units <= 2 else 0)
+            assert decode_d256_q_tile(s_q, g, paged=True) == want, (s_q, g)
+            assert decode_d256_q_tile(s_q, g) == (16 if s_q * g <= 16 else 0), (s_q, g)
+    assert decode_d256_q_tile(4, 6, paged=True) == 32 and decode_d256_q_tile(8, 6, paged=True) == 32 and decode_d256_q_tile(11, 6, paged=True) == 0
+    for g in (3, 5, 7):
+        assert decode_d256_q_tile(16 // g, g, paged=True) == 16 and decode_d256_q_tile(16 // g + 1, g, paged=True) == 0
+    for g in (2, 4, 8, 16):  # divisors keep the launch-size rule
+        assert decode_d256_q_tile(32 // g, g, paged=True) == 0
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(("H", "KH", "s_q"), [(24, 4, 4), (24, 4, 8), (24, 2, 4)], ids=["g6_sq4_one_unit", "g6_sq8_two_units", "g12_sq4_two_units"])
+def test_decode_graph_mtp_nondivisor_group_rides_the_wide_tile(H, KH, s_q):
+    """A small paged MTP launch of an even non-divisor group packs it whole on the 32-column tile (one or two token units), with
+    per-batch Q lengths below S_q, and matches the reference."""
+    plan = _run_graph(B=2, H=H, KH=KH, s_q=s_q, lens=[3000, 129], q_lens=[s_q, s_q - 1], page=16, causal_br=True, dtype=torch.bfloat16)
+    assert (plan.knobs.tile_m, plan.knobs.pack_gqa) == (32, True), plan.knobs
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(("H", "KH", "s_q"), [(24, 8, 8), (24, 4, 16)], ids=["g3_sq8", "g6_sq16"])
+def test_decode_graph_mtp_nondivisor_group_packs_whole_on_the_prefill_tile(monkeypatch, H, KH, s_q):
+    """Past the wide tile (odd groups, or a third token unit) dense paged MTP packs the whole group on the lookahead body:
+    128 // G tokens per tile, dead tail rows."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    compiled, original = [], SdpaFwdDslSm100.compile
+
+    def compile_checked(api):
+        original(api)
+        compiled.append(api._k_mod.HEADS_PER_TILE)
+
+    monkeypatch.setattr(SdpaFwdDslSm100, "compile", compile_checked)
+    _run_graph(B=2, H=H, KH=KH, s_q=s_q, lens=[3000, 129], q_lens=[s_q, s_q - 1], page=16, causal_br=True, dtype=torch.bfloat16, expect=PREFILL)
+    assert compiled and set(compiled) == {H // KH}, compiled
 
 
 @pytest.mark.L0
