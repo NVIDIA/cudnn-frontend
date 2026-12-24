@@ -241,6 +241,13 @@ def test_paged_short_cache_decode_runs_unsplit_under_replay(b, h_kv, s_kv):
     assert _lead(f) == (swap.Geometry(d_flavor=128), 1)
 
 
+@pytest.mark.parametrize("b,h_kv", [(64, 1), (16, 4)])
+def test_paged_2048_key_decode_splits_under_replay(b, h_kv):
+    """At 2048 keys the walk is long enough to repay the combine, so a captured graph leads with swap-AB split."""
+    geometry, split = _lead(replace(_paged_decode(b, 2048), h_q=8 * h_kv, h_kv=h_kv, cuda_graph_replay=True))
+    assert geometry == swap.Geometry(d_flavor=128) and split > 1, split
+
+
 @pytest.mark.parametrize("s_kv", [8192, 32768, 131072])
 def test_paged_full_cache_splits_at_batch_one_and_no_deeper_at_scale(s_kv):
     """On the full cache a long walk at batch 1 splits, and the largest batch splits no deeper. Between them the depth follows
