@@ -698,7 +698,8 @@ def test_a_span_call_refuses_offsets_that_wrap_in_32_bits():
             assert bits_equal(out[8:16], one), "offsets in range"
         else:
             assert bool(torch.isnan(out[8:16].float()).all()), offsets
-            assert bool(torch.isnan(carry[0][1:3]).all()) and bool(torch.isnan(carry[2][1:3]).all()), f"the state and open_piece rows of the call refused whole, {offsets}"
+            filled = bool(torch.isnan(carry[0][1:3]).all()) and bool(torch.isnan(carry[2][1:3]).all())
+            assert filled, f"the state and open_piece rows of the call refused whole, {offsets}"
         assert bool((out[:8] == 9).all()) and bool((out[16:] == 9).all()), offsets
         for t, was in zip(carry, kept):
             assert bits_equal(t[0], was[0]) and bits_equal(t[3], was[3]), offsets

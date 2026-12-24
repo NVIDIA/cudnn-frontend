@@ -5764,7 +5764,8 @@ def test_gdp_span_call_sequence_without_tokens_keeps_its_carry(backend, on_devic
         state[3].copy_(start[1])
         kept = state.clone()
         positions = torch.tensor(held, dtype=torch.int64, device="cuda") if on_device else held
-        call = lambda: op("gdp")(q, k, v, g, beta, cu, n, initial_state=state, positions=positions, open_piece=piece, batch_invariant=True, call_invariant=True)  # noqa: E731
+        operands = dict(initial_state=state, positions=positions, open_piece=piece, batch_invariant=True, call_invariant=True)
+        call = lambda: op("gdp")(q, k, v, g, beta, cu, n, **operands)  # noqa: E731
         if any(bad) and not on_device:
             with pytest.raises(ValueError, match="multiples of 64|at most"):
                 call()
@@ -5775,7 +5776,8 @@ def test_gdp_span_call_sequence_without_tokens_keeps_its_carry(backend, on_devic
         assert_bitwise(f"the sequences around the empty ones at {held}", o, plain)
         for row in (1, 2):
             if bad[row]:
-                assert torch.isnan(state[row]).all() and torch.isnan(piece[row]).all(), f"carry rows of the sequence without tokens refused at position {held[row]}"
+                filled = torch.isnan(state[row]).all() and torch.isnan(piece[row]).all()
+                assert filled, f"carry rows of the sequence without tokens refused at position {held[row]}"
             else:
                 assert_bitwise(f"state row of the sequence without tokens at position {held[row]}", state[row], kept[row])
                 assert piece_kept(piece[row]), f"open_piece row of the sequence without tokens at position {held[row]}"
