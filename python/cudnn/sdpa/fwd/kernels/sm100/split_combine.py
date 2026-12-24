@@ -178,6 +178,7 @@ import hashlib
 from pathlib import Path
 
 from cudnn.sdpa.fwd.kernels._quantized import _unscale_amax_kernel
+from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
 from cudnn.frost.tile_dsl.constants import DECODE_COMBINE_MAX_LEAN_BLOCKS as _DECODE_COMBINE_MAX_LEAN_BLOCKS
 from cudnn.sdpa.fwd.sparse_tile_rules import COMBINE_OUT_ROUNDING_SINGLE, COMBINE_OUT_ROUNDING_STAGED, COMBINE_OUT_ROUNDINGS
 from cudnn._cutlass_compat import SmemAllocator
@@ -1920,8 +1921,9 @@ def _combine_packed_kernel(
     if cutlass.const_expr(sinks is not None):
         sink = cutlass.Float32(cutlass.make_array_view(sinks)[head])
     if cutlass.const_expr(split_count is not None):
-        # A device-chosen count: the attention launch wrote it before this launch (stream order).
-        n_splits = cutlass.make_array_view(split_count)[0].to(cutlass.Int32)
+        # The explicit count does not publish a count word. Only read it for the device choice.
+        if n_splits <= cutlass.Int32(0):
+            n_splits = cutlass.make_array_view(split_count)[0].to(cutlass.Int32)
     if cutlass.const_expr(prefetch_group != 0):
         # The existing small-split reducer prefetches one group before waiting
         # on its loads. Packed rows use the same partial slab geometry with B=1.
@@ -2850,7 +2852,7 @@ def _host_ptr_packed(
     split_count_ptr: Optional[cute.Pointer] = None,
 ) -> None:
     """Combine compact [split, packed token, head, D] partials (B must be 1). ``split_count_ptr``: a device-chosen count
-    (``n_splits`` is then its maximum and ``prefetch_group`` -1)."""
+    (a nonpositive ``n_splits`` requests that word, with ``prefetch_group`` -1)."""
     _launch_packed(
         o_partial_ptr,
         lse_partial_ptr,
@@ -2871,6 +2873,14 @@ def _host_ptr_packed(
         n_batch=n_batch,
         split_count_ptr=split_count_ptr,
     )
+
+
+@cute.jit
+def _device_or_explicit_extent(n_splits):
+    extent = n_splits
+    if n_splits <= cutlass.Int32(0):
+        extent = cutlass.Int32(DEVICE_SPLIT_MAX)
+    return extent
 
 
 def _launch_packed(
@@ -2898,9 +2908,8 @@ def _launch_packed(
 
     ``_host_ptr_packed``'s compiled positional frame stays fixed; in-JIT callers that bound
     origin-placed final rows by the (O, Stats) token capacities pass ``origin_caps`` here."""
-    o_partial, lse_partial, o_out, lse_out = _ptr_operands(
-        o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides
-    )
+    extent = _device_or_explicit_extent(n_splits) if cutlass.const_expr(split_count_ptr is not None) else n_splits
+    o_partial, lse_partial, o_out, lse_out = _ptr_operands(o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, extent, o_strides, lse_strides)
     total_q = cute.make_tensor(total_q_ptr, cute.make_layout((1,), stride=(1,)))
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((problem_size[1],), stride=(1,))) if cutlass.const_expr(sinks_ptr is not None) else None
     args = (o_partial, lse_partial, o_out, lse_out, total_q, n_splits, stats_log2, sinks)

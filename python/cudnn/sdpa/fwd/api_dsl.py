@@ -3377,8 +3377,22 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             _width = self._standalone_cga(int(s_qo))
             from .kernels.sm100.d128_fp8_swap_ab.contract import PACK_GQA_REQUIRES_DIVISIBLE as _SWAP_AB_DIVISIBLE
 
+            from .kernels.sm100.d128_fp8_swap_ab.contract import d128_tile as _fp8_d128_tile
+
             # An explicit per-tensor FP8 swap-AB request packs by that body's rule; a request it cannot serve declines at SWAP_AB below.
-            _default_divisible = _SWAP_AB_DIVISIBLE if (self.swap_ab == 1 and self._fp8 and self._pertensor) else True
+            # So does the paged D128 unit the decode route sends to that body (template_params: every packed row in its live columns).
+            _fp8_paged_d128_swap = (
+                self._fp8
+                and self._pertensor
+                and self.paged
+                and not self.thd
+                and self.flavor == (128, 128)
+                and _width == 1
+                and self._device_cc in ((10, 0), (10, 3))
+                and _fp8_d128_tile(int(s_qo) * (int(h_qo) // int(h_kv)), int(h_qo) // int(h_kv), self._device_cc) is not None
+            )
+            _fp8_swap = self.swap_ab == 1 and self._fp8 and self._pertensor
+            _default_divisible = _SWAP_AB_DIVISIBLE if (_fp8_swap or _fp8_paged_d128_swap) else True
             from .kernels.sm100.d128_f16_multi_q.contract import NAME as _MULTI_Q, packs_whole_group as _multi_q_packs_whole
 
             # The SM100 / SM103 half D128 multi-Q body packs a group with no factor in common with its tile whole on nonpaged THD.
@@ -4354,6 +4368,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 not self._fp8_swap_ab_leg(),
                 "SWAP_AB requires per-tensor FP8 SM100 D64 paged, SM107 D128 paged (group packed) or SM100/SM103/SM107 D128 dense decode, CGA1 and supported query geometry, without extra epilogues",
             )
+            self._not_implemented_error_if(
+                self.swap_ab == 1 and self.sched_policy not in (None, SCHED_NATURAL),
+                f"SWAP_AB=1: the FP8 swap-AB decode tile runs SCHED_NATURAL only; got sched_policy={self.sched_policy}",
+            )
         if self.cluster_reduce:
             reason = self._cluster_reduce_decline()
             self._not_implemented_error_if(reason is not None, reason or "")
@@ -4402,6 +4420,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import contract as single_q
 
         from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab import contract as fp8_swap_ab
+        from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_swap_ab.contract import NAME as RUBIN_FP8_SWAP_AB
 
         selected = getattr(self, "_selected_kernel", None)
         tile = 0 if (self._fp8 or self._low_bit_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
@@ -4421,20 +4440,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 low_bit_kv=self._low_bit_kv,
                 o_scale=self.o_scale,
             )
-        elif selected is not None and getattr(selected, "implementation", None) == fp8_swap_ab.NAME:
+        elif selected is not None and getattr(selected, "implementation", None) in (fp8_swap_ab.NAME, RUBIN_FP8_SWAP_AB):
             reason = fp8_swap_ab.cluster_reduce_decline(
                 device_cc=self._device_cc,
                 d_shape=self.flavor,
                 split_kv=self.split_kv,
-                q_rows=int(self.s_q_max) * ((int(self.h_q) // int(self.h_kv)) if self.pack_gqa else 1),
-                live_columns=int(selected.live_columns),
                 d_v=int(self.head_dim_v),
                 thd=self.thd,
                 has_sink=self.has_sink,
                 stats_log2=self.stats_log2,
                 half_o=self._o_dtype() in (torch.float16, torch.bfloat16),
                 has_amax=self.has_amax_o,
-                use_pdl=self.use_pdl,
+                q_tile=selected.decode_q_tile,
             )
             if reason is None and not getattr(_pybind_module._SdpaDenseBinder, "supports_fused_split_fp8", False):
                 return "CLUSTER_K_REDUCE=1 on an FP8 plan needs the native binder that binds its scalar scales into the reduced launch; rebuild the extension"
@@ -4507,7 +4524,27 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and not self.softmax_scale_prefolded
             and self.score_max_desc is None
             and self.score_sum_exp_desc is None
-            and (supports_d64_fp8_swap_ab(self.flavor, **geometry) or supports_dense_fp8_swap_ab(self.flavor, **geometry, tile_n=self.tile_n))
+            and (
+                supports_d64_fp8_swap_ab(self.flavor, **geometry)
+                or supports_dense_fp8_swap_ab(self.flavor, **geometry, tile_n=self.tile_n)
+                or self._fp8_paged_d128_swap_ab_unit()
+            )
+        )
+
+    def _fp8_paged_d128_swap_ab_unit(self) -> bool:
+        """A paged D128 graph whose packed rows fit a unit of the swap-AB tile (contract.d128_tile) on one CTA."""
+        from .kernels.sm100.d128_fp8_swap_ab.contract import d128_tile
+
+        group = self.h_q // self.h_kv if self.pack_gqa and self.h_kv else 1
+        return (
+            self.paged
+            and not self.thd
+            and self.flavor == (128, 128)
+            and self.cga in (None, 1)
+            and self.tile_n in (None, 128)
+            and 0 < self.batch_size <= 65535
+            and (self.pack_gqa or self.h_q == self.h_kv)
+            and d128_tile(self.s_q_max * group, group, self._device_cc) is not None
         )
 
     def _decode_q_tile_for(self, s_q: int, h_q: int, h_kv: int, b: Optional[int] = None, s_kv: Optional[int] = None) -> int:
@@ -4815,6 +4852,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                             (self._fp8 and self.flavor == (256, 256))
                             or self.flavor in ((32, 32), (64, 64))
                             or (self._device_cc == (10, 7) and self.flavor in _SM107_F16_SMALL_D_SHAPES)
+                            # An explicit swap-AB request runs the one-CTA tile.
+                            or (self.swap_ab == 1 and self._fp8_swap_ab_leg())
                         )
                         and not self._rubin_mxfp8_d64()
                         else 2
@@ -4872,7 +4911,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # not the kernel's: the tile has no gate seams and compiles ungated.
             epilogue_gate=self.gate_desc is not None and not self._gate_in_combine(),
             thd_batch_one=(
-                self.packed_thd_split
+                (self.packed_thd_split and self._device_cc != (10, 3))
                 or (
                     self.thd
                     and not self.thd_decode_leg
@@ -5023,7 +5062,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # independently addressable KV head in that body.
         decode_pack = int(params.qh_per_kh) if self.pack_gqa else 1
         decode_rows = self.s_q_max * decode_pack
-        from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+        from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns as half_d128_live_columns
+        from .kernels.sm100.d128_fp8_swap_ab.contract import d128_live_columns as fp8_d128_live_columns
+
+        d128_live_columns = fp8_d128_live_columns if self._fp8 else half_d128_live_columns
+        from .kernels.sm100.d128_fp8_swap_ab.contract import d128_wide as _d128_wide
 
         # D64 uses the same 128-element physical envelope: TMA zero-fills
         # the extra columns, with no staging copy. Short MTP queries run
@@ -5031,24 +5074,30 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # sub-tiles. D128 keeps its existing one-unit envelope.
         explicit_fp8_decode = self.swap_ab == 1 and self._fp8_swap_ab_leg()
         fp8_d64_decode = explicit_fp8_decode and self.flavor == (64, 64)
-        if explicit_fp8_decode and (not self.paged or self._device_cc == (10, 7)):
+        # cc 10.7 runs paged D128 swap-AB on the shared units only on request (the graph engine's selector routes it).
+        rubin_paged_d128 = explicit_fp8_decode and self._device_cc == (10, 7) and self.paged and self.flavor == (128, 128)
+        if explicit_fp8_decode and (not self.paged or (self._device_cc == (10, 7) and not rubin_paged_d128)):
             params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=8)
         elif (
-            self._device_cc in ((10, 0), (10, 3))
+            (self._device_cc in ((10, 0), (10, 3)) or rubin_paged_d128)
             and (self.flavor == (128, 128) or fp8_d64_decode)
             and params.cta_mma == 1
             and self.paged
             and not self.thd
             and not self._low_bit_kv
-            and (0 < decode_rows <= 8 or fp8_d64_decode or d128_live_columns(self.s_q_max, decode_pack, self._device_cc))
+            and (
+                0 < decode_rows <= 8
+                or fp8_d64_decode
+                or d128_live_columns(self.s_q_max, decode_pack, self._device_cc)
+                or (self._fp8 and self.flavor == (128, 128) and _d128_wide(decode_rows, decode_pack, self._device_cc))
+            )
+            # SWAP_AB=0 asks for the 128-row FP8 bodies, as on the graph route; so does a scheduler other than NATURAL, which
+            # only they honor.
+            and not (self._fp8 and (self.swap_ab == 0 or self.sched_policy not in (None, SCHED_NATURAL)))
             and (
                 (not self._fp8 and params.dtype_o in (-1, params.dtype_qkv))
                 or (
                     self._fp8
-                    # SM103's existing producer schedule is faster on the
-                    # measured D128 FP8 decode cells; keep its current lowering
-                    # there. Explicit D64 swap-AB serves SM103 too.
-                    and (self._device_cc == (10, 0) or fp8_d64_decode)
                     # This decode body always puts batch in gridDim.y.
                     and self.batch_size <= 65535
                     and self._pertensor
@@ -5066,12 +5115,23 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_sum_exp_desc is None
         ):
             q_tile, live = 16, d128_live_columns(self.s_q_max, decode_pack, self._device_cc) or 8
+            resident = 0
+            if self._fp8 and self.flavor == (128, 128) and decode_rows > 16 and _d128_wide(decode_rows, decode_pack, self._device_cc):
+                from .kernels.sm100.d128_fp8_swap_ab.contract import d128_launch_units, d128_tile, d128_wide_resident_ctas
+
+                q_tile, live = d128_tile(decode_rows, decode_pack, self._device_cc)
+                units = d128_launch_units(self.batch_size, self.h_q, decode_pack, self.s_q_max, q_tile)
+                resident = d128_wide_resident_ctas(q_tile, units, params.split_kv or 1, _device_sm_count(self.q_desc.device))
+
             if fp8_d64_decode:
                 from .kernels.sm100.d128_fp8_swap_ab.contract import d64_columns
 
                 q_tile, live = d64_columns(decode_rows, decode_pack, self._device_cc, self.tile_m)
             params = Sm100DecodeTemplateParams(
-                **vars(replace(params, decode_q_tile=q_tile, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live
+                **vars(replace(params, decode_q_tile=q_tile, dual_kv_stream=False)),
+                decode_head_dim=128,
+                decode_live_columns=live,
+                decode_resident_ctas=resident,
             )
         return params
 
@@ -5223,8 +5283,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 lse_kind="head" if self.thd_stats_head_major else "token",
                 paged_hnd=ps is not None and ps[1] < ps[2],
                 **(
-                    {"paged_v_hnd": self.paged and self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
-                    if self.flavor == SM100_NATIVE_D576_SHAPE
+                    {"paged_v_hnd": self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
+                    if self.paged and "paged_v_hnd" in _parameter_names(self._k_mod.compile_thd_split)
                     else {}
                 ),
                 **({"has_sink": True} if self.has_sink else {}),
@@ -5991,7 +6051,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 # tiles of tokens; twice the capacity keeps the floor of 2 for any step.
                 pack_g = self.h_q // self.h_kv if self.pack_gqa and self.h_q != self.h_kv else 1
                 rule_tokens = 3 * _device_sm_count(self.q_desc.device) * (128 // pack_g) // max(1, qh // pack_g)
-                rows = max(2 * capacity, rule_tokens)
+                rows = min(DEVICE_SPLIT_MAX * capacity, max(2 * capacity, rule_tokens))
                 return thd_split_workspace(base, DEVICE_SPLIT_MAX, capacity, qh, self.head_dim_v, rows=rows)
             return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v)
         # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
