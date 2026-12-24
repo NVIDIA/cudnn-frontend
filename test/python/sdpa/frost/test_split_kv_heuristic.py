@@ -1717,8 +1717,9 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
 @pytest.mark.cpu_only_test
 def test_sm80_small_grid_split_fills_two_ctas_per_sm(monkeypatch):
     """A100 paged PackGQA decode on at most _SM80_SMALL_GRID_MAX_UNITS launch units splits to fill two CTAs per SM, bounded by
-    _SM80_SMALL_GRID_MAX_SPLIT and the KV tiles, at a count that need not be a power of two, and the plan admits it. A larger launch,
-    a sink, a window, THD, another part and an unpacked graph keep the split the rule-free planner gives."""
+    _SM80_SMALL_GRID_MAX_SPLIT and the KV tiles, at a count that need not be a power of two, and the plan admits it; a batch of more
+    than one sequence never splits less than the rule-free planner. A larger launch, a sink, a window, THD, another part and an
+    unpacked graph keep the split the rule-free planner gives."""
     from dataclasses import replace
 
     import cudnn
@@ -1771,8 +1772,12 @@ def test_sm80_small_grid_split_fills_two_ctas_per_sm(monkeypatch):
         assert not H._sm80_small_grid_split(caps, f, None, None, 4), f
     assert not H._sm80_small_grid_split(caps, replace(base, h_q=4, h_kv=4), None, None, 1)
     rule = [H._split_points(caps, f, None, None, 1, 4) for f in outside]
+    batched = [(f, H._split_points(caps, f, None, None, 1, f.h_q // f.h_kv)[0]) for f in inside if f.b > 1]
+    assert batched
     monkeypatch.setattr(H, "_sm80_small_grid_split", lambda *a, **k: False)
     assert rule == [H._split_points(caps, f, None, None, 1, 4) for f in outside]
+    for f, split in batched:
+        assert split >= H._split_points(caps, f, None, None, 1, f.h_q // f.h_kv)[0], f
 
 
 def _fp8_paged_d64_decode(device_cc=(10, 0), b=2, h_q=8, h_kv=2, s_q=1, s_kv=65536, window=None, sink=False, page=64, sm=B200_SMS, **kw):

@@ -3873,6 +3873,14 @@ def _split_points(
         split = _fp8_swap_ab_unit_split(facts, swap_tile, swap_live, swap_units, pack_g, sm_count)
     elif _sm80_small_grid_split(caps, facts, tile_m, tile_n, pack_g):
         split = _sm80_small_grid_split_choice(facts, tile_m, tile_n, pack_g, sm_count)
+        if facts.b > 1:
+            # Two equal waves assume equal lengths; a batch may be ragged, where the model's deeper split balances better.
+            model = (
+                _sm80_d256_decode_split_choice(facts, tile_m, tile_n, pack_g, sm_count)
+                if _sm80_d256_decode_split(caps, facts, tile_m)
+                else _choose(physical=True)
+            )
+            split = max(split, model)
     elif _sm80_d256_decode_split(caps, facts, tile_m):
         split = _sm80_d256_decode_split_choice(facts, tile_m, tile_n, pack_g, sm_count)
     else:
