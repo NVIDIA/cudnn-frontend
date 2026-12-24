@@ -165,8 +165,9 @@ The D256 tile leads every bottom-right causal THD launch with s_q > 1 whose firs
 (``SM120_PAGED_THD_PACKED_D256``; heuristics._sm120_thd_packed: s_q <= 64, no window or sink, a packed launch of at least 64 units
 or a split), short queries included (study sm120_paged_thd_d256_pack_20261223, RTX PRO 6000 Server, cuDNN 9.30.0.32, CUDA-graph
 replay, 294 cells: groups 3-8, b 1-64, KV 1k-32k, s_q 1-64, page 16). The 109 launches it adds ran 0.26-0.98 of the backend's
-time (geomean 0.41). Unpacked short launches (87 cells) ran 1.00-1.36 and keep the rule below; packed one-row queries ran 0.99-1.14
-and trail.
+time (geomean 0.41). It also leads every such launch whose first plan splits KV, one-row queries and MHA included: over heads 16/16,
+32/8, 24/8, 12/2, 8/1 and 64/8, s_q 1-512, b 1-16 and KV 4k-131k, 347 of 384 cells changed and ran 0.25 of develop's default time
+(geomean, 0.07-1.01) and at most 1.01 of the backend's (study sm120_paged_thd_d256_split_20261223, same GPU, cuDNN 9.30.0.32).
 Heads past D128 (D192, D192xV128, D256xV128 on the general tile, D256 on the D256 tile) follow ``_sm120_paged_thd_wide_lead``
 (study sm120_paged_thd_wide_20261208, same GPU and backends, 409 / 369 cells: s_q 16-32768, b 1-16, KV 512-131k, windows 128 /
 512 / 1024, sinks). They lead from 64 query rows once the units fill half the SMs; 246 / 214 cells led at 0.30-1.05 of the
@@ -924,7 +925,7 @@ SM120_PAGED_THD_WIDE_SHORT_MIN_KV = 512  # wide heads, s_q <= SM120_PAGED_THD_SH
 SM120_PAGED_THD_WIDE_V_MIN_SQ = 2048  # D_v > D_qk > SM120_PAGED_THD_NARROW_HEAD: shorter queries trail ...
 SM120_PAGED_THD_WIDE_V_MIN_WAVES = 2  # ... as do fewer than this many waves of units
 SM120_PAGED_THD_WIDE_PARTIAL_MAX_TILES = 8  # D_v < D_qk: up to this many query tiles with the last at most half full trail
-SM120_PAGED_THD_PACKED_D256 = (256, 256)  # the D256 tile leads wherever its first THD plan packs the GQA group (module docstring)
+SM120_PAGED_THD_PACKED_D256 = (256, 256)  # the D256 tile leads wherever its first THD plan packs the GQA group or splits KV (module docstring)
 SM120_PAGED_THD_WIDE_M64_SQ = 64  # D_v < D_qk: up to this many query rows run on one 64-row tile (heuristics._SM120_THD_WIDE_SHORT_TILE_M)
 SM120_PAGED_THD_WIDE_M64_WIDTHS = ((192, 128), (256, 128))  # (D_qk, D_v) the study timed (heuristics._SM120_THD_WIDE_SHORT_WIDTHS)
 SM120_PAGED_THD_WIDE_M64_MASKED_MIN_KV = 8192  # ... a sink or a band of SM120_PAGED_THD_WIDE_MIN_WINDOW keys leads over this many keys
@@ -980,7 +981,7 @@ def _sm120_paged_thd_wide_lead(facts) -> bool:
         from .heuristics import planned_launch
 
         launch = planned_launch(facts)
-        if launch is not None and launch.pack_g > 1:
+        if launch is not None and (launch.pack_g > 1 or launch.split_kv > 1):
             return True
     tiles = -(-facts.s_q // SM120_PAGED_THD_Q_TILE)
     units = facts.b * facts.h_q * tiles
@@ -1049,6 +1050,8 @@ def _sm120_paged_body_split_lead(spec, facts) -> bool:
 
 def _sm120_paged_thd_lead(facts) -> bool:
     """Whether FROST leads a THD-query, paged-KV half graph on SM120 (module docstring)."""
+    if facts.s_q < 2 and (facts.d_qk, facts.d_v) == SM120_PAGED_THD_PACKED_D256:
+        return _sm120_paged_thd_wide_lead(facts)
     if facts.s_q < 2:
         # The unpacked tile trails one-row queries; the packed split leads only small launches.
         units = facts.b * facts.h_kv

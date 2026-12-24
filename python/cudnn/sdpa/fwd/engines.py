@@ -1700,12 +1700,12 @@ def sm90_paged_thd_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
 
 
 def sm120_thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
-    """SM120 half THD queries over paged K/V on the general tile: compact per-token partials and the packed combine. The legacy
-    SM120 policy row (no implementation) delegates these shapes to the general tile, so it proposes the split too."""
+    """SM120 half THD queries over paged K/V on the general tile (D256 on its all-compute tile): compact per-token partials and the
+    packed combine. The legacy SM120 policy row (no implementation) delegates these shapes to those tiles, so it proposes the split too."""
     return (
         capabilities.sm_lo == 120
-        and capabilities.implementation in ("", _SM120_F16_GENERAL)
-        and (facts.d_qk, facts.d_v) in _SM120_HALF_EXACT_SHAPES - {_SM120_D256}
+        and (facts.d_qk, facts.d_v) in _SM120_HALF_EXACT_SHAPES
+        and capabilities.implementation in ("", _SM120_D256_ALL_COMPUTE if (facts.d_qk, facts.d_v) == _SM120_D256 else _SM120_F16_GENERAL)
         and facts.thd
         and facts.has_paged_kv
         and not (facts.is_fp8 or facts.is_mxfp8 or facts.has_epilogue_gate)
@@ -3471,9 +3471,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 and (knobs.split_kv or 1) > 1
                 and knobs.tile_m not in (16, 32)
                 and _selected_d_shape(capabilities, facts, knobs) not in WIDE_F16_FLAVORS
-                and (_mixed_fp8_kv(capabilities, facts) or _selected_d_shape(capabilities, facts, knobs) == _SM120_D256_FLAVOR)
+                and (_mixed_fp8_kv(capabilities, facts) or (_selected_d_shape(capabilities, facts, knobs) == _SM120_D256_FLAVOR and not facts.thd))
             ):
-                return "SM120 paged KV split on a prefill tile requires FP16/BF16 K/V and a head shape other than the D256 template's"
+                return "SM120 paged KV split on a prefill tile requires FP16/BF16 K/V and, for the D256 template, THD queries"
             # The D256 template pages through TMA boxes, which cannot widen FP8 pages.
             if (
                 knobs is not None

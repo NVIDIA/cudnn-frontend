@@ -295,6 +295,10 @@ _SM120_SPLIT_KV_COMBINE_FLOOR = 0.1
 # (study sm120_paged_thd_split_20261210) ran splits up to 16 on launches up to 1.4 waves deep; deeper launches keep the constants above.
 _SM120_PAGED_THD_SPLIT_MAX_WAVES = 1.5
 _SM120_PAGED_THD_SPLIT = dict(min_tiles=1, cta_cost=1.0, combine_cost=0.02, combine_floor=0.02, candidates=[1, 2, 3, 4, 6, 8, 16])
+# The D256 template splits bottom-right causal launches only (the timed mask), and not one of at most one wave whose KV heads
+# (b * h_kv) alone occupy more than this share of the SMs: that launch is bound by K/V bandwidth, and the split ran up to 1.09x slower
+# (study sm120_paged_thd_d256_split_20261223).
+_SM120_PAGED_THD_D256_UNSPLIT_KV_SHARE = 0.5
 # SM120 THD prefill packs GQA by default up to this many query tokens (packing shares each K/V tile across the group) ...
 _SM120_THD_PACK_MAX_SQ = 64
 # ... once the packed launch has this many 128-row units. A smaller launch packs only over paged K/V, where the KV split
@@ -3320,8 +3324,14 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
         return _sm120_split_model(tile_m, tile_n)
     if caps.sm_lo == 120 and not (caps.is_fp8 or caps.is_mxfp8):
         units = facts.b * (facts.h_q // pack_g) * _ceil_div(facts.s_q * pack_g, tile_m or 128)
-        if _sm120_paged_thd_split(caps, facts, tile_m) and units <= _SM120_PAGED_THD_SPLIT_MAX_WAVES * (facts.device_sm_count or 0):
-            return dict(_SM120_PAGED_THD_SPLIT)
+        if _sm120_paged_thd_split(caps, facts, tile_m):
+            sms = facts.device_sm_count or 0
+            if _selected_d_shape(caps, facts) == _SM120_D256_FLAVOR and (
+                not (facts.causal and facts.bottom_right) or (units <= sms and facts.b * facts.h_kv > _SM120_PAGED_THD_D256_UNSPLIT_KV_SHARE * sms)
+            ):
+                return dict(_SM120_PAGED_THD_SPLIT, candidates=[1])
+            if units <= _SM120_PAGED_THD_SPLIT_MAX_WAVES * sms:
+                return dict(_SM120_PAGED_THD_SPLIT)
         return dict(min_tiles=_SM120_SPLIT_KV_MIN_TILES, combine_floor=_SM120_SPLIT_KV_COMBINE_FLOOR)
     if _sm80_chunk_split(caps, facts, tile_m):
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)

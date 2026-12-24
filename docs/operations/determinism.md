@@ -1658,7 +1658,8 @@ reordered/duplicated batches, a sequence alone and changed neighbors on
 RTX PRO 6000, with M64 and M128 query tiles held fixed. A float64 reference
 checks the values independently. Split THD-paged plans on the general tile
 (FP16 D128 unpacked at split 3, BF16 D64 packed at split 2, sinks folded by
-the combine) keep the same properties with the split count held fixed; this
+the combine) and on the D256 tile (FP16 unpacked at split 3, BF16 packed at
+split 2) keep the same properties with the split count held fixed; this
 does not claim equality across split counts, which the default plan picks by
 launch size. Packed THD plans that hold a GQA group the 128-row tile does not
 divide (dead tail rows: BF16 D128 and D256 at group 5, FP16 D256 at group 6,

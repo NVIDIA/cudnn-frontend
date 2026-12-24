@@ -1229,9 +1229,9 @@ def test_sm120_paged_thd_wide_placement_properties():
 
 
 @pytest.mark.L0
-def test_sm120_paged_thd_d256_packed_plan_leads():
-    """SM120 D256 THD queries over paged K/V lead wherever the D256 tile's first plan packs the GQA group under the bottom-right
-    diagonal, short queries included; an unpacked first plan, one-row queries and a top-left diagonal keep the wide rule."""
+def test_sm120_paged_thd_d256_packed_or_split_plan_leads():
+    """SM120 D256 THD queries over paged K/V lead wherever the D256 tile's first plan packs the GQA group or splits KV under the
+    bottom-right diagonal, one-row queries included; any other first plan and a top-left diagonal keep the wide rule."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
@@ -1239,20 +1239,44 @@ def test_sm120_paged_thd_d256_packed_plan_leads():
     base = dict(has_paged_kv=True, page_size=16, device_cc=(12, 0), device_sm_count=188, thd=True, d_qk=256, d_v=256, s_kv=8192)
     base.update(backend_lead_engine=8, stats_t=SimpleNamespace(ragged_offset=object()))
     seen = set()
-    for (h_q, h_kv), s_q, b in itertools.product(((40, 8), (48, 8), (12, 2)), (1, 8, 16, 32), (1, 8, 32)):
+    for (h_q, h_kv), s_q, b in itertools.product(((40, 8), (48, 8), (12, 2), (16, 16)), (1, 8, 16, 32, 128), (1, 8, 32)):
         for over in ({}, dict(bottom_right=False)):
             facts = _facts(**{**base, "h_q": h_q, "h_kv": h_kv, "s_q": s_q, "b": b, **over})
             knobs = heuristics._knob_sets(d256, facts)[0]
             with heuristics.holding_plan(facts, d256, knobs):
-                packed = heuristics.planned_launch(facts).pack_g > 1
+                launch = heuristics.planned_launch(facts)
                 lead = placement.place(spec, facts) == placement.LEAD
+            first = (launch.pack_g > 1, launch.split_kv > 1)
             where = (h_q, h_kv, s_q, b, over)
-            if s_q > 1 and not over:
-                seen.add(packed)
-                assert lead == packed or (not packed and s_q >= placement.SM120_PAGED_THD_WIDE_MIN_SQ), where
+            if not over:
+                seen.add(first)
+                assert lead == any(first) or (not any(first) and s_q >= placement.SM120_PAGED_THD_WIDE_MIN_SQ), where
             else:
-                assert not lead, where
-    assert seen == {True, False}
+                assert launch.split_kv == 1, where
+                assert not lead or s_q >= placement.SM120_PAGED_THD_WIDE_MIN_SQ, where
+    assert {(True, True), (False, True), (False, False)} <= seen, seen
+
+
+@pytest.mark.L0
+def test_sm120_paged_thd_d256_split_skips_bandwidth_bound_launches():
+    """The SM120 D256 THD split splits a short bottom-right launch, but not one of at most one wave whose KV heads alone fill over
+    half the SMs (past one wave it splits again), nor a top-left diagonal."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    d256 = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm120_d256_all_compute")
+    base = dict(has_paged_kv=True, page_size=16, device_cc=(12, 0), device_sm_count=188, thd=True, d_qk=256, d_v=256, s_kv=32768, s_q=16)
+    base.update(causal=True, bottom_right=True, h_q=16, h_kv=16, stats_t=SimpleNamespace(ragged_offset=object()))
+    share = heuristics._SM120_PAGED_THD_D256_UNSPLIT_KV_SHARE * 188
+
+    def split(b):
+        facts = _facts(**{**base, "b": b})
+        return heuristics._knob_sets(d256, facts)[0].split_kv
+
+    for b in (1, 4, 8, 16):
+        kv_heads, units = b * 16, b * 16
+        assert (split(b) == 1) == (kv_heads > share and units <= 188), b
+    base["bottom_right"] = False
+    assert split(1) == 1
 
 
 @pytest.mark.L0
