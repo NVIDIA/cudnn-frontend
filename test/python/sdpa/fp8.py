@@ -731,24 +731,34 @@ def assert_close_fp8_grad(actual, expected, atol, rtol, tag, budget=1e-5, keys=N
 # independent error adds in quadrature, so a 1 % slack admits one of at most 0.14 x the emulation's error.
 LP_NORM_SLACK = 0.01
 LP_NORM_FLOOR = 1e-5
+# A row's error is relative to max(its own norm, this fraction of the median live row norm): rows that cancel to
+# almost nothing do not turn rounding noise into a failure, and a dead row that should be zero still weighs fully.
+LP_NORM_ROW_FLOOR = 1e-3
+# With layer 2 bounding every element (``element_cap``), the live rows furthest from the emulation (this fraction of the
+# live rows) leave the norm: a single code flip in a few-term row (a window edge, the first causal rows) or a heavy row
+# is layer 2's to bound.  Without that cap layer 2 admits a few unbounded elements, so nothing is trimmed.
+LP_NORM_TRIM = 1 / 256
 
 
-def _sq_dist_and_norm(x, ref, chunk=1 << 24, out_code=None):
-    """(||x - ref||^2, ||ref||^2) accumulated in fp64 over flattened chunks (an fp32 sum over 10^7+ elements drifts).
+def _row_sq_dist_and_norm(x, ref, chunk=1 << 24, out_code=None):
+    """Per-row (||x - ref||^2, ||ref||^2) in fp64 (an fp32 sum over 10^7+ elements drifts); a row is the last axis.
     ``out_code=(dtype, scale)`` weighs each element by 1 / (the code spacing of ``dtype`` at ``ref * scale``)."""
-    x, ref = x.detach().reshape(-1), ref.detach().reshape(-1)
-    dist = norm = 0.0
-    for i in range(0, x.numel(), chunk):
-        r = ref[i : i + chunk].double()
-        d = x[i : i + chunk].double() - r
+    width = x.shape[-1] if x.dim() else 1
+    x, ref = x.detach().reshape(-1, width), ref.detach().reshape(-1, width)
+    step = max(1, chunk // max(width, 1))
+    dist, norm = [], []
+    for i in range(0, x.shape[0], step):
+        r = ref[i : i + step].double()
+        d = x[i : i + step].double() - r
         if out_code is not None:
             dtype, scale = out_code
             fi = torch.finfo(dtype)
             spacing = fi.eps * torch.exp2(torch.floor(torch.log2((r * scale).abs().clamp(min=fi.smallest_normal))))
             d, r = d * scale / spacing, r * scale / spacing
-        dist += d.square().sum().item()
-        norm += r.square().sum().item()
-    return dist, norm
+        dist.append(d.square().sum(1))
+        norm.append(r.square().sum(1))
+    empty = torch.zeros(0, dtype=torch.float64, device=x.device)
+    return (torch.cat(dist), torch.cat(norm)) if dist else (empty, empty)
 
 
 def assert_element_cap(actual, expected, atol, rtol, cap, tag):
@@ -760,23 +770,40 @@ def assert_element_cap(actual, expected, atol, rtol, cap, tag):
     assert bool(bounded.all()), f"{tag}: gradient error exceeds the ordinary tolerance and the cap ({cap}); max |diff|={diff.max().item()}"
 
 
-def lp_norm_errors(actual, emulation, exact, out_code=None):
-    """(rel-L2(actual, exact), rel-L2(emulation, exact)); both 0 when ``exact`` is all zeros and the other side is too, inf when not."""
-    errs = []
-    for x in (actual, emulation):
-        dist, norm = _sq_dist_and_norm(x, exact, out_code=out_code)
-        errs.append(math.sqrt(dist / norm) if norm > 0 else (0.0 if dist == 0 else float("inf")))
-    return tuple(errs)
+def lp_norm_errors(actual, emulation, exact, out_code=None, trim=0.0):
+    """(err(actual), err(emulation), rows trimmed): the RMS over rows (the last axis) of each row's rel-L2 against
+    ``exact``, the denominator floored at ``LP_NORM_ROW_FLOOR`` x the median live row norm, after dropping from both
+    sides the ``trim`` fraction of live rows where ``actual`` is furthest from ``emulation``.  A row is live when
+    ``exact`` is non-zero there; a row zero on all three sides (padding, a masked tail) is left out, and a non-live row
+    is never trimmed.  Both errors are 0 when ``exact`` is all zeros and the other side is too, inf when not.
+
+    Row by row, because one heavy row (a key every query attends to) can carry most of a gradient's plain norm: one dS
+    code flip there decides a plain ratio while every other row matches, and ordinary rows can be lost without moving it."""
+    dist_a, norm = _row_sq_dist_and_norm(actual, exact, out_code=out_code)
+    dist_e, _ = _row_sq_dist_and_norm(emulation, exact, out_code=out_code)
+    live = norm > 0
+    if not bool(live.any()):
+        return tuple(0.0 if float(d.sum()) == 0 else float("inf") for d in (dist_a, dist_e)) + (0,)
+    weight = norm.clamp(min=(LP_NORM_ROW_FLOOR * norm[live].sqrt().median()).square().item())
+    keep = live | (dist_a > 0) | (dist_e > 0)
+    k = int(int(live.sum()) * trim)
+    if k:
+        dev, _ = _row_sq_dist_and_norm(actual, emulation, out_code=out_code)
+        keep[torch.topk(torch.where(live, dev / weight, -1.0), k).indices] = False
+    return math.sqrt((dist_a / weight)[keep].mean().item()), math.sqrt((dist_e / weight)[keep].mean().item()), k
 
 
 def assert_lp_grad(actual, emulation, exact, atol, rtol, tag, *, keys=None, element_cap=None, slack=LP_NORM_SLACK, floor=LP_NORM_FLOOR, out_code=None, **flip):
     """The low-precision gradient check: three layers, each catching what the others cannot.
 
-    1. Norm, no worse than the emulation: ``rel-L2(actual, exact) <= (1 + slack) * rel-L2(emulation, exact) + floor``.
+    1. Norm, no worse than the emulation: ``err(actual) <= (1 + slack) * err(emulation) + floor``, with ``err`` the
+       row-normalised rel-L2 against ``exact`` (:func:`lp_norm_errors`).
        ``emulation`` rounds every intermediate the kernel rounds (P, dS, operands); ``exact`` is the same arithmetic with
        those intermediates unrounded (``mxfp8_ref.compute_ref_backward(quantize_ds=False, quantize_p=False)``).  This
        catches systematic errors no flip produces and a cosine cannot see: a wrong scale (a cosine is scale-invariant),
-       a block scale read from the wrong axis, a stale delta, a dropped tile.
+       a block scale read from the wrong axis, a stale delta, a dropped tile.  A flip moves one row; a systematic error
+       moves many.  With ``element_cap`` set, the ``LP_NORM_TRIM`` live rows furthest from the emulation are left to
+       layer 2, so a flip in a heavy or a few-term row does not decide the norm.
        ``out_code=(dtype, scale)``, for gradients stored in an FP8 dtype at ``scale``: each error is measured in codes
        of that output instead.  Kernel and emulation then round some outputs one code apart, and in plain rel-L2 the
        few such flips on the largest elements decide the ratio (up to 1.09 on clean backend runs).
@@ -789,11 +816,11 @@ def assert_lp_grad(actual, emulation, exact, atol, rtol, tag, *, keys=None, elem
     ``atol=None`` skips layers 2 and 3 (a caller with no elementwise tolerance yet).  Returns layer 3's attributions."""
     if not bool(torch.isfinite(actual).all()):
         raise AssertionError(f"{tag}: non-finite values")
-    err, emu = lp_norm_errors(actual, emulation, exact, out_code)
+    err, emu, trimmed = lp_norm_errors(actual, emulation, exact, out_code, trim=LP_NORM_TRIM if atol is not None and element_cap is not None else 0.0)
     bound = (1.0 + slack) * emu + floor
-    print(f"%%%% '{tag}': {'code-weighted ' if out_code else ''}rel-L2 vs exact {err:.6g}, emulation {emu:.6g}, ratio {err / emu if emu else float('nan'):.6f} (bound {bound:.6g})")
+    print(f"%%%% '{tag}': {'code-weighted ' if out_code else ''}row rel-L2 vs exact {err:.6g}, emulation {emu:.6g}, ratio {err / emu if emu else float('nan'):.6f} (bound {bound:.6g}, {trimmed} rows trimmed)")
     assert err <= bound, (
-        f"{tag}: rel-L2 vs the unrounded reference {err:.6g} exceeds (1 + {slack}) x the emulation's {emu:.6g} + {floor} = {bound:.6g}: "
+        f"{tag}: row rel-L2 vs the unrounded reference {err:.6g} exceeds (1 + {slack}) x the emulation's {emu:.6g} + {floor} = {bound:.6g}: "
         f"a systematic error, not a code flip"
     )
     if atol is None:

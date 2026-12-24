@@ -161,7 +161,7 @@ def test_thd_batch_and_golden(
     actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
     storage = f"-{kv_name}" if kv_name is not None else ""
     split_tag = f"-split{split_kv}" if split_kv > 1 else ""
-    arch_tag = {"sm107": "", "sm100": f"-sm100-g{h // kh}"}.get(arch, f"-{arch}-m{tile_m}")
+    arch_tag = {"sm107": "", "sm100": f"-sm100-g{h // kh}"}.get(arch, f"-{arch}-m{tile_m}" + (f"-g{h // kh}" if h // kh != 4 else ""))
     width = f"d{d}" if d_v == d else f"d{d}v{d_v}"
     if stats_log2:  # the goldens record natural-log Stats; the reference above checks the base
         return
