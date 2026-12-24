@@ -12051,6 +12051,28 @@ confirms the producer and combine are included; the first audit hit the
 The standalone audit passes one additional graph/capture case. No sanitizer
 finding was suppressed or converted into a pass.
 
+### SM80 paged PackGQA default packed-row tile — 2026-12-24 (PT)
+
+The A100 default paged route (non-THD, sink-free, D64, PackGQA, no window or bias)
+sizes TILE_M to the packed rows: 32 when S_q x G <= 32, 64 when <= 64.
+`test_paged_pack_default_tile_holds_the_packed_rows` runs that route with no
+TILE_M/TILE_N knob at G8 S_q 4 (32 packed rows) and S_q 5 (40), FP16/BF16,
+split 1 and 3, standalone and CUDA Graph, and asserts the compiled pack and tile
+(8, 32) and (8, 64). It drives the `test_native_paged_adapter_rebind_replay`
+harness with default tiles: each launch rebinds Q/KV lengths (S_q phases
+`max, 1` and `1, max`), page tables and buffers, and O and Stats are checked
+after every rebinding.
+`test_pack_forward_determinism` adds D64/G8 split3 M32/N64. Its two new goldens,
+`sdpa-sm80-dense-d64-split3-{float16,bfloat16}-pack8-m32-n64.json`, were recorded
+into a new directory under runtime key `7a6a3a13719e4329` (A100, cuDNN 9.30),
+compared against that directory (2 passed), and copied in as new files only.
+The `a29ca37b88513cb6` runtime of the earlier SM80 entries cannot be reproduced
+on the current driver, so these cases skip at lookup there.
+
+A100, `-m "L0 or L1"`: the new test 16 passed; the SM80 split, paged, PackGQA,
+short-Q replay/geometry, half-contract and prepared-cache suites 480 passed,
+0 failed, 24 skipped.
+
 ### SM90 D512 dense split and partial PackGQA forward — 2026-11-10
 
 `sdpa/frost/test_sdpa_fwd_split_sm90_determinism.py` adds eight L0
