@@ -17,7 +17,7 @@ pytestmark = [requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires Hoppe
 _SENTINEL = -7.0
 _GUARD = 1 << 16
 # One L0 case per dtype x (flavor, mask, storage, lengths) path; the full product is L1.
-_L0 = {(128, "tl", "run_sized", False), (128, "br", "declared", True), (192, "none", "declared", False), (256, "tl", "run_sized", True)}
+_L0 = {(128, "tl", "run_sized", False), (128, "br", "declared", False), (192, "none", "declared", False), (256, "tl", "run_sized", True)}
 _CASES = [
     pytest.param(
         d,
@@ -95,7 +95,8 @@ def _stats_storage(storage, B, b, S, s_live, h):
 def test_dense_override_stays_inside_the_live_extent(dtype, d, mask, storage, padded):
     """A dense graph with shape overrides runs the multi-Q owner on the live (b, s_q, s_kv). Every live O and Stats row
     matches an FP32 reference under the declared mask taken at the live lengths (a square declaration does not make
-    top-left and bottom-right the same mask once s_q != s_kv), and nothing past the live O or Stats extent is written.
+    top-left and bottom-right the same mask once s_q != s_kv; under bottom-right a live s_q > s_kv leaves the first rows
+    keyless), and nothing past the live O or Stats extent is written.
     Unused input rows, and padding inside the live extent with per-batch lengths, hold NaN and must not be read."""
     import cudnn
 
@@ -105,8 +106,6 @@ def test_dense_override_stays_inside_the_live_extent(dtype, d, mask, storage, pa
     ws = torch.empty(max(g.get_workspace_size_plan_at_index(0), 1), device="cuda", dtype=torch.uint8)
 
     for b, sq, skv in ((B, S, S), (2, 300, 300), (3, 200, 457), (1, 1, 257), (2, 129, 300), (2, 300, 129)):
-        if mask == "br" and sq > skv:
-            continue  # bottom-right S_q > S_kv is not served on SM90 (support/sm90.md)
         live = {n: torch.randn(b, s, h, d, device="cuda", dtype=dtype) * 0.5 for n, s, h in (("q", sq, hq), ("k", skv, hk), ("v", skv, hk))}
         q_lengths = [max(sq - 37 * i, 0) if padded else sq for i in range(b)]
         kv_lengths = [max(skv - 53 * i, 1) if padded else skv for i in range(b)]
