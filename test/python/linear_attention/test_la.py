@@ -5673,6 +5673,51 @@ def execute_redeclared(graph, ports, operands, **overrides):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("call", ["stateless", "pool", "train_states"])
+def test_gdp_call_invariant_graph_holds_the_bound_shapes_on_every_execute(backend, monkeypatch, call):
+    """A ``call_invariant`` graph of at most 8192 tokens built on ``graph.gdp`` and executed with ``O``, ``g`` or a
+    state bound with a row fewer than its port declares raises by name, as the graph's first execute and after it has
+    run: the kernels index every operand by the declared extents, so a final state of one sequence fewer would be
+    written past its end.  Every operand and the elements on both sides of it keep their bytes, and the graph bound
+    as declared runs inside the same storage."""
+    held = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[64, 70], H=2)
+    kw = dict(batch_invariant=True, call_invariant=True)
+    if call == "stateless":
+        kw["output_final_state"] = True
+    elif call == "pool":
+        set_seed(SEED + 7)
+        kw.update(initial_state=torch.randn(3, case.HO, case.V, case.K, device="cuda"), state_indices=torch.tensor([1, 0], dtype=torch.int32, device="cuda"))
+    else:
+        kw.update(output_final_state=True, train_states=train_buffer(case))
+    before = {id(t): t.clone() for t in kw.values() if isinstance(t, torch.Tensor)}  # the call writes its pool rows
+    op("gdp")(*op_args(case), **kw)
+    graph, ports, operands = redeclared_gdp_graph(held)
+    stores, views = {}, {}
+    for name, t in operands.items():
+        shared = next((first for first in views if operands[first] is t), None)  # the state written in place
+        stores[name], views[name] = (stores[shared], views[shared]) if shared else guarded(before.get(id(t), t))
+    states = [name for name in ("initial_state", "final_state") if name in views]
+    short = ["O", "g", states[-1]]
+    for stage in ("the first execute", "an execute after a run"):
+        kept = {name: store.clone() for name, store in stores.items()}
+        for name in short:
+            store, bound = guarded(torch.ones_like(views[name][:-1]))
+            was = store.clone()
+            group = [port for port in views if views[port] is views[name]]
+            message = f"({'|'.join(group)}) is {re.escape(str(list(bound.shape)))}, the plan was built for"
+            with pytest.raises(ValueError, match=message):
+                execute_redeclared(graph, ports, {port: bound if port in group else views[port] for port in views})
+            assert_bitwise(f"{stage}: the shorter {name} and the elements around it", store, was)
+            for port, held_store in stores.items():
+                assert_bitwise(f"{stage}: {port} and the elements around it after the refusal of a shorter {name}", held_store, kept[port])
+        execute_redeclared(graph, ports, views)
+        assert bool(torch.isfinite(views["O"].float()).all())
+        for name, store in stores.items():
+            assert_bitwise(f"the elements around {name} after the call", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_plan_without_call_invariant_serves_an_override_to_fewer_tokens(backend, monkeypatch):
     """A ``batch_invariant`` GDP graph without ``call_invariant``, built with shape overrides enabled and executed with
     overrides that name fewer tokens on every operand over the buffers it was built for, returns the bytes of a graph
