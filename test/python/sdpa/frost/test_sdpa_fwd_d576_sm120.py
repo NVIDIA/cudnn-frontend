@@ -281,37 +281,46 @@ def test_sm120_wide_subgroup_dense_determinism(dtype, dims, group, splits):
     test_d576_dense_thd_determinism(dtype, False, splits, dims=dims, num_q_heads=2 * group, num_kv_heads=2, neighbor_repeats=16)
 
 
-@pytest.mark.parametrize("dtype,splits,batch,max_kv", [(torch.float16, 1, 192, 512), (torch.bfloat16, 4, 48, 2048)], ids=["fp16-split1", "bf16-split4"])
-def test_d576_paged_decode_refill_stress(dtype, splits, batch, max_kv):
-    """Warm stress of the paged K/V stage that the load warps refill after the consumed barriers."""
-    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120
-    from warm_stress import StressCase, assert_warm_stress
+def _strided_copy(t, fill=None):
+    out = torch.empty_strided(t.shape, t.stride(), device=t.device, dtype=t.dtype)
+    return out.copy_(t if fill is None else fill(t))
 
-    d, dv, h, page = 576, 512, 128, 64
-    gen = torch.Generator().manual_seed(5760 + splits)
+
+def _mla_paged_decode(dtype, splits, batch, max_kv, latent, *, h=128, page=64, seed=5760):
+    """A one-row paged D576/V512 decode plan over 64-token pages. ``latent``: V is K's first 512 columns under K's
+    table (an MLA latent cache); otherwise V has its own pool and table."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120
+
+    d, dv = 576, 512
+    gen = torch.Generator().manual_seed(seed + splits)
     pages = max_kv // page
     pool = batch * pages + 7
-    q = (torch.randn(batch, h, 1, d, generator=gen) * 0.3).to(dtype).cuda()
-    k = (torch.randn(pool, 1, page, d, generator=gen) * 0.3).to(dtype).cuda()
-    v = (torch.randn(pool, page, 1, dv, generator=gen) * 0.3).to(dtype).cuda().transpose(1, 2)
-    kt = torch.randperm(pool, generator=gen)[: batch * pages].view(batch, pages).int().cuda()
-    vt = torch.randperm(pool, generator=gen)[: batch * pages].view(batch, pages).int().cuda()
-    kl = torch.randint(max_kv - 3 * page, max_kv + 1, (batch,), generator=gen).int().cuda()
-    o = torch.empty(batch, h, 1, dv, dtype=dtype, device="cuda")
-    lse = torch.empty(batch, h, 1, dtype=torch.float32, device="cuda")
+    t = dict(
+        q=(torch.randn(batch, h, 1, d, generator=gen) * 0.3).to(dtype).cuda(),
+        k=(torch.randn(pool, 1, page, d, generator=gen) * 0.3).to(dtype).cuda(),
+        kt=torch.randperm(pool, generator=gen)[: batch * pages].view(batch, pages).int().cuda(),
+        kl=torch.randint(max_kv - 3 * page, max_kv + 1, (batch,), generator=gen).int().cuda(),
+        o=torch.empty(batch, h, 1, dv, dtype=dtype, device="cuda"),
+        lse=torch.empty(batch, h, 1, dtype=torch.float32, device="cuda"),
+    )
+    if latent:
+        t["v"], t["vt"] = t["k"][..., :dv], t["kt"]
+    else:
+        t["v"] = (torch.randn(pool, page, 1, dv, generator=gen) * 0.3).to(dtype).cuda().transpose(1, 2)
+        t["vt"] = torch.randperm(pool, generator=gen)[: batch * pages].view(batch, pages).int().cuda()
     api = SdpaFwdDslSm120(
-        q,
-        k,
-        v,
-        o,
-        lse,
+        t["q"],
+        t["k"],
+        t["v"],
+        t["o"],
+        t["lse"],
         is_causal=True,
         causal_bottom_right=True,
         seq_kv_lens_present=True,
         paged_page_size=page,
         paged_max_seq_len_kv=max_kv,
-        paged_table_stride=kt.stride(),
-        paged_table_v_stride=vt.stride(),
+        paged_table_stride=t["kt"].stride(),
+        paged_table_v_stride=t["vt"].stride(),
         tile_m=64,
         tile_n=32,
         split_kv=splits,
@@ -324,26 +333,72 @@ def test_d576_paged_decode_refill_stress(dtype, splits, batch, max_kv):
     assert api._k_mod.PARAMS.page_size == page and api._k_mod.PARAMS.split_kv == splits
     workspace = torch.empty(api.scratch_workspace_bytes() + 16, dtype=torch.uint8, device="cuda")
 
-    def launch():
-        api.execute(q, k, v, o, lse, seq_kv_lens=kl, block_table=kt, block_table_v=vt, workspace=workspace)
+    def launch(b=t):
+        api.execute(b["q"], b["k"], b["v"], b["o"], b["lse"], seq_kv_lens=b["kl"], block_table=b["kt"], block_table_v=b["vt"], workspace=workspace)
 
+    def check(b=t, every=7):
+        for i in range(0, batch, every):
+            n = int(b["kl"][i])
+            kk = b["k"][b["kt"][i].long()].transpose(0, 1).reshape(page * pages, d)[:n].double()
+            vv = b["v"][b["vt"][i].long()].transpose(0, 1).reshape(page * pages, dv)[:n].double()
+            scores = b["q"][i, :, 0].double() @ kk.t() * d**-0.5
+            torch.testing.assert_close(b["o"][i, :, 0].double(), scores.softmax(-1) @ vv, atol=3e-3, rtol=2e-2)
+            torch.testing.assert_close(b["lse"][i, :, 0].double(), scores.logsumexp(-1), atol=3e-4, rtol=3e-4)
+
+    return t, launch, check
+
+
+@pytest.mark.parametrize("dtype,splits", [(torch.float16, 1), (torch.bfloat16, 3)])
+def test_d576_paged_latent_cache_v_aliasing_k_and_fallback(dtype, splits):
+    """V as K's first 512 columns under K's page table runs the shared-K/V tile; a call whose V or V table differs
+    from K's runs the separate-V tile. A copy of K's pool runs the separate-V tile on the same values: it, and a
+    replay of the aliased binding, match bitwise. Each binding matches the reference."""
+    from determinism_utils import assert_bitwise
+
+    t, launch, check = _mla_paged_decode(dtype, splits, batch=9, max_kv=1024, latent=True)
+    gen = torch.Generator().manual_seed(77)
+    bindings = {
+        "aliased": t,
+        "aliased replay": t,
+        "copied pool": {**t, "v": _strided_copy(t["k"])[..., :512], "vt": _strided_copy(t["kt"])},
+        "separate pool": {
+            **t,
+            "v": _strided_copy(t["k"], lambda k: (torch.randn(k.shape, generator=gen) * 0.3).to(k.dtype).cuda())[..., :512],
+            "vt": _strided_copy(t["kt"]),
+        },
+        "separate table": {**t, "vt": _strided_copy(t["kt"], lambda kt: kt.flip(1))},
+    }
+    outputs = {}
+    for name, binding in bindings.items():
+        binding["o"].fill_(torch.nan)
+        binding["lse"].fill_(torch.nan)
+        launch(binding)
+        check(binding, every=1)
+        outputs[name] = {"o": binding["o"].clone(), "lse": binding["lse"].clone()}
+    for name in ("aliased replay", "copied pool"):
+        assert_bitwise(outputs[name], outputs["aliased"], f"V aliasing K vs {name}")
+    assert not torch.equal(outputs["aliased"]["o"], outputs["separate pool"]["o"])
+    assert not torch.equal(outputs["aliased"]["o"], outputs["separate table"]["o"])
+
+
+@pytest.mark.parametrize("latent", [False, True], ids=["separate_v", "v_aliases_k"])
+@pytest.mark.parametrize("dtype,splits,batch,max_kv", [(torch.float16, 1, 192, 512), (torch.bfloat16, 4, 48, 2048)], ids=["fp16-split1", "bf16-split4"])
+def test_d576_paged_decode_refill_stress(dtype, splits, batch, max_kv, latent):
+    """Warm stress of the paged K/V stages that the load warps refill after the consumed barriers."""
+    from warm_stress import StressCase, assert_warm_stress
+
+    t, launch, check = _mla_paged_decode(dtype, splits, batch, max_kv, latent)
     launch()
     # Toleranced correctness is separate from the stress helper's cold byte reference.
-    for b in range(0, batch, 7):
-        n = int(kl[b])
-        kk = k[kt[b].long()].transpose(0, 1).reshape(page * pages, d)[:n].double()
-        vv = v[vt[b].long()].transpose(0, 1).reshape(page * pages, dv)[:n].double()
-        scores = q[b, :, 0].double() @ kk.t() * d**-0.5
-        torch.testing.assert_close(o[b, :, 0].double(), scores.softmax(-1) @ vv, atol=3e-3, rtol=2e-2)
-        torch.testing.assert_close(lse[b, :, 0].double(), scores.logsumexp(-1), atol=3e-4, rtol=3e-4)
-    blocks = batch * (h // 64) * splits
+    check()
+    blocks = batch * (128 // 64) * splits
     assert blocks >= 2 * torch.cuda.get_device_properties(0).multi_processor_count
     assert_warm_stress(
         StressCase(
-            name=f"sm120-d576v512-paged-{dtype}-split{splits}",
+            name=f"sm120-d576v512-paged-{dtype}-split{splits}-{'v_aliases_k' if latent else 'separate_v'}",
             launch=launch,
-            outputs={"o": o, "lse": lse},
+            outputs={"o": t["o"], "lse": t["lse"]},
             thread_blocks=blocks,
-            refills_per_launch=(max_kv - 3 * page) // (32 * splits) - 1,
+            refills_per_launch=(max_kv - 3 * 64) // (32 * splits) - 1,
         ),
     )
