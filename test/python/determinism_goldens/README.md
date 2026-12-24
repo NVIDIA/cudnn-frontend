@@ -12195,8 +12195,24 @@ SM121/GB10 runtime-keyed records for D192/D512 and E4M3/FP16/BF16 gradients.
 Each checks dQ/dK/dV and amax_dQ/dK/dV/dP with fixed scalar scales and payloads
 across batch reorder/duplication, fresh pointers, changed-dO capture replay,
 and repeated calls. The independent FP8 numerical oracle is checked first.
-SM120 hardware and cross-runtime bit identity are not covered.
+The RTX 5070 Laptop (cc 12.0), CuTe DSL 4.8.1 and PyTorch 2.15.0+cu132
+also passed these six cases against runtime-keyed goldens. Their input and
+output hashes match the unchanged parent for the reciprocal-scale cases.
+The full SM120 FP8 backward file passed 85 cases with strict golden checks.
 
+Four additional cases compare nonreciprocal `descale_s` values with the
+independent reference for BF16 and E4M3 gradients. A device-scale mutation
+under CUDA Graph replay checks that only dV and amax_dV double. All five
+failed on the parent and passed with the corrected scale placement.
+
+From `test/python`, with FROST enabled and recording unset:
+
+```bash
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  pytest -m L0 sdpa/frost/test_sdpa_bwd_fp8_sm120.py -rs
+```
+
+Cross-runtime bit identity remains unverified.
 
 ### SM120 native MXFP8 backward
 
