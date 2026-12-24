@@ -87,7 +87,10 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert (
             mask in ("none", "window", "window_narrow", "causal_br", "causal_tl")
             and isinstance(sink, bool)
-            and (group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache") or _SM120_PLAN_GROUP.fullmatch(group))
+            and (
+                group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache", "gqa_fill")
+                or _SM120_PLAN_GROUP.fullmatch(group)
+            )
         )
         # A planned-launch group (`_sm120_dense_q_plan`) keys SM120 padded-Q paged prefill only.
         assert not _SM120_PLAN_GROUP.fullmatch(group) or (row, phase, layout) == ("sdpa_fwd_prefill_sm120", "prefill", "paged"), key
@@ -307,6 +310,31 @@ def test_sm80_dense_split_class_reads_the_planner():
 
     assert pt.class_key(row, f(device_sm_count=None))[8] == "gqa"  # the planner splits nothing without the SM count
     assert pt.class_key(row, f(s_q=8))[4:9:4] == ("verify", "gqa")  # spec-decode verify keeps its own classes
+
+
+@pytest.mark.L0
+def test_sm80_small_grid_decode_class_reads_the_planner():
+    """A100 paged single-row GQA decode that the SM80 planner splits with its small-grid rule keys `gqa_fill`, read from the planner
+    itself; larger launches, other parts and multi-row graphs keep their classes."""
+    from cudnn.sdpa.fwd import heuristics
+
+    row = "sdpa_fwd_prefill_sm80"
+
+    def f(**over):
+        base = dict(b=1, h_q=16, h_kv=2, s_q=1, s_kv=8192, d_qk=128, d_v=128, causal=True, bottom_right=True, page_size=16)
+        base.update(device_cc=(8, 0), has_paged_kv=True, device_sm_count=108)
+        base.update(over)
+        return _facts(**base)
+
+    shapes = [dict(), dict(b=4, h_kv=2), dict(b=8, h_kv=1, d_qk=256, d_v=256), dict(h_q=32, h_kv=8, d_qk=64, d_v=64), dict(b=16), dict(b=4, h_q=32, h_kv=4)]
+    for over in shapes:
+        x = f(**over)
+        assert pt.class_key(row, x)[8] == ("gqa_fill" if heuristics.sm80_small_grid(x) else "gqa"), over
+    assert {pt.class_key(row, f(**over))[8] for over in shapes} == {"gqa", "gqa_fill"}
+
+    assert pt.class_key(row, f(device_sm_count=84, device_cc=(8, 6)))[8] == "gqa"
+    assert pt.class_key(row, f(s_q=2))[8] != "gqa_fill"  # multi-token decode keeps its own classes
+    assert pt.class_key(row, f(has_paged_kv=False))[8] != "gqa_fill"
 
 
 @pytest.mark.L0
