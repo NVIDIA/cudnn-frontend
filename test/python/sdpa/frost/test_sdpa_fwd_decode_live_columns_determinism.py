@@ -18,8 +18,16 @@ pytestmark = [pytest.mark.L0, requires_pre_rubin_blackwell, requires_dsl]
 CASES = [(torch.float16, 1, 8, 128, 128, 1), (torch.bfloat16, 1, 8, 128, 128, 4), (torch.float16, 2, 4, 80, 120, 1), (torch.bfloat16, 2, 4, 128, 128, 4)]
 IDS = ["fp16-q1-g8-split1", "bf16-q1-g8-split4", "fp16-q2-g4-d80-v120", "bf16-q2-g4-split4"]
 # Groups that do not divide the 128-row tile, past swap-AB's eight live rows (sixteen only for groups dividing its tile): the single-Q tile packs them whole (dead tail rows).
-WHOLE_CASES = [(torch.bfloat16, 4, 10, 128, 128, 1), (torch.float16, 13, 6, 128, 128, 4), (torch.bfloat16, 8, 3, 128, 128, 1)]
-WHOLE_IDS = ["bf16-q4-g10-split1", "fp16-q13-g6-split4", "bf16-q8-g3-split1"]
+# Within swap-AB's eight live rows the D128 swap-AB tile packs them whole (dead tail columns).
+WHOLE_CASES = [
+    (torch.bfloat16, 4, 10, 128, 128, 1),
+    (torch.float16, 13, 6, 128, 128, 4),
+    (torch.bfloat16, 8, 3, 128, 128, 1),
+    (torch.bfloat16, 1, 5, 128, 128, 1),
+    (torch.float16, 1, 7, 128, 128, 4),
+    (torch.bfloat16, 2, 3, 128, 128, 4),
+]
+WHOLE_IDS = ["bf16-q4-g10-split1", "fp16-q13-g6-split4", "bf16-q8-g3-split1", "bf16-q1-g5-swap-split1", "fp16-q1-g7-swap-split4", "bf16-q2-g3-swap-split4"]
 # Windowed: below one wave of (batch, KV head) units the tile compiles its divisor form, from one wave on the whole group;
 # the batch-invariance orders straddle that boundary (1 vs 513 sequences on one KV head).
 BOUNDARY_CASES = [(torch.bfloat16, 4, 10, 128, 128, 1), (torch.float16, 2, 6, 128, 128, 4)]
@@ -119,7 +127,7 @@ def _runner(dtype, sq, h, d, dv, split, window=73):
             else:
                 assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py")
                 assert api._k_mod.CFG.TILE_K == api._k_mod.CFG.TILE_O == 128
-                assert api._k_mod.N_Q == 16 and api._k_mod.COLS == live
+                assert api._k_mod.N_Q == 16 and api._k_mod.COLS == live and api._k_mod.HEADS_PER_TILE == h
             plans[b] = api
         api = plans[b]
         ws = torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device="cuda")
