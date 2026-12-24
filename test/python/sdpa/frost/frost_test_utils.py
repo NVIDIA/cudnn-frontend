@@ -718,11 +718,11 @@ def forward_sass_probe_source(body: str, counts: dict = SASS_OPCODE_COUNTS) -> s
 
 def unread_matrix_loads(sass_lines) -> list:
     """Rule 11 detector for a stage released by a barrier: every ``LDSM`` of a disassembly whose destination registers are
-        not all read before the next ``BAR`` (any barrier), branch or exit, in text order. Returns ``(instruction, reason)``
-        pairs, empty when each load feeds its consumer in front of every release. ``HMMA.16816`` reads 4 / 2 / 4 registers
-        from its A / B / C operands and a ``.64`` / ``.128`` data operand 2 / 4; an address operand reads only the registers
-        it names. A destination overwritten before it is read also counts as unread. A read under a predicate counts only when
-        the load carries the same predicate and that predicate register has not been written since the load (a predicate
+    not all read before the next ``BAR`` (any barrier), branch or exit, in text order. Returns ``(instruction, reason)``
+    pairs, empty when each load feeds its consumer in front of every release. ``HMMA.16816`` reads 4 / 2 / 4 registers
+    from its A / B / C operands and a ``.64`` / ``.128`` data operand 2 / 4; an address operand reads only the registers
+    it names. A destination overwritten before it is read also counts as unread. A read under a predicate counts only when
+    the load carries the same predicate and that predicate register has not been written since the load (a predicate
     in the first three operands, or ``R2P``, counts as a write); a predicated write still counts as an overwrite."""
     code = []
     for line in sass_lines:
