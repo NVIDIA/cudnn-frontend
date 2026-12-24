@@ -1079,6 +1079,44 @@ def _decode_tile_cost(
     return cost
 
 
+# The D512 swap-AB decode tile (sm100/d256_f16_swap_ab at TILE_K 512), Blackwell line, fit on B200 graph replay: one CTA per
+# SM, so a launch pays each full wave of SMs plus its tail wave, each at the rate its CTAs' streams set against the
+# saturation point; every CTA carries a fixed cost of CTA_COST tiles and every partial PER_SPLIT tiles of combine.
+_D512_DECODE_SATURATION_FRACTION = 0.55
+_D512_DECODE_CTA_COST = 3.0
+_D512_DECODE_PER_SPLIT = 0.1
+_D512_DECODE_MAX_SPLIT = 64
+
+
+def _d512_decode_cost(split: int, *, units: int, kv_tiles: int, sm_count: int, launch_cost: float) -> float:
+    """One split's cost on the D512 decode tile, in lone-CTA tile times."""
+    full_waves, tail = divmod(units * split, sm_count)
+    per_cta = _ceil_div(kv_tiles, split) + _D512_DECODE_CTA_COST
+    rate = lambda ctas: max(1.0, ctas / (_D512_DECODE_SATURATION_FRACTION * sm_count))  # noqa: E731
+    cost = full_waves * per_cta * rate(sm_count) + (per_cta * rate(tail) if tail else 0.0)
+    if split > 1:
+        cost += launch_cost + _D512_DECODE_PER_SPLIT * split
+    return cost
+
+
+def choose_d512_decode_split_kv(*, units: int, kv_tiles: int, sm_count: int, launch_cost: float = 0.0) -> int:
+    """How many KV chunks the D512 swap-AB decode tile cuts each unit into (powers of two up to 64; ties go to the
+    smaller split); ``units`` is the unsplit launch's CTAs and ``kv_tiles`` the 128-key tiles each one walks.
+
+    Unlike the D256 Blackwell line this pricing keeps the wave term: a launch just past one wave of SMs (160 units
+    on 148 SMs) runs fastest split 8, not unsplit, and a split that lands just past a wave loses to its neighbours."""
+    if min(units, kv_tiles, sm_count) <= 0:
+        return 1
+    kw = dict(units=units, kv_tiles=kv_tiles, sm_count=sm_count, launch_cost=launch_cost)
+    best, best_cost, split = 1, _d512_decode_cost(1, **kw), 2
+    while split <= min(_D512_DECODE_MAX_SPLIT, kv_tiles):
+        cost = _d512_decode_cost(split, **kw)
+        if cost < best_cost:
+            best, best_cost = split, cost
+        split *= 2
+    return best
+
+
 # The measured floor of a launch that is already past one wave of SMs unsplit (256 units on a
 # 212-SM part): the Rubin performance class ran the B 128 x kv 4K MTP step on the 64-column tile
 # at splits 1 / 2 / 3 / 4 / 6 / 8 and found the floor at 2-3 (120.8 us at 2 against 125.9 unsplit,
@@ -3645,8 +3683,12 @@ def _split_points(
             # there is no adapter route to predict for these candidates.
             decode_q_tile = select_sm100_d256_geometry(facts, decode_pack_g > 1).query_tile
         elif caps.sm_lo == 100 and sm100_d512_swap_ab_geometry(facts, decode_pack_g > 1) is not None:
-            # D512 streams twice the bytes per tile at the same per-CTA rate, so the D256 stream counts price it.
-            decode_q_tile = 16
+            d512_units = facts.b * (facts.h_q // decode_pack_g)
+            d512_tiles = _swa_kv_tiles(facts, token_span=16 // decode_pack_g, tile_n=tile_n or 128)
+            eager = choose_d512_decode_split_kv(units=d512_units, kv_tiles=d512_tiles, sm_count=sm_count, launch_cost=decode_tile_split_launch_cost(caps))
+            captured = choose_d512_decode_split_kv(units=d512_units, kv_tiles=d512_tiles, sm_count=sm_count)
+            lead, runner = (captured, eager) if facts.cuda_graph_replay else (eager, captured)
+            return list(dict.fromkeys((lead, runner, no_split)))
         else:
             decode_q_tile = decode_d256_q_tile_for_row(
                 caps, facts.s_q, decode_pack_g, wide_launch=d256_wide_decode_launch_for_facts(facts, decode_pack_g), **_facts_decode_form_kw(facts)

@@ -786,7 +786,16 @@ def _tmaldg_warp_group(
             else:
                 bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
                 _load_kv(
-                    sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr, h * SLOT_K
+                    sKV[kv_state.idx],
+                    tma_k,
+                    block_table_tensor,
+                    batch_idx,
+                    kv_head_idx,
+                    n_pages_b,
+                    first_page_b,
+                    lo,
+                    bars.mb_kv_full[kv_state.idx].smem_ptr,
+                    h * SLOT_K,
                 )
             kv_state = advance(kv_state, STAGES)
         for i in cutlass.range(0, n_tiles, 1, unroll=1):

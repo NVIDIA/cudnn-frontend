@@ -3516,6 +3516,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             supported_cgas = (getattr(selected_kernel, "cta_group", selected_kernel.cga),)
         elif self._d256_fp8_pair_leg():
             supported_cgas = (1, 2)
+        elif self.cga == 1 and self._d512_swap_ab_live_columns(int(self.q_desc.shape[1]) // int(self.k_desc.shape[1])):
+            supported_cgas = (1,)
         self._value_error_if(
             self.cga is not None and self.cga not in supported_cgas,
             f"SM100 DSL SDPA only supports cga in {supported_cgas}",
@@ -4574,6 +4576,29 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         (its ``split_kv`` argument) is the facts-level twin; keep the two in lockstep."""
         return self._gate_in_combine_for(self.s_q_max, self.h_q, self.h_kv)
 
+    def _d512_swap_ab_live_columns(self, qh_per_kh: int) -> int:
+        """The swap-AB tile's live columns when this standalone D512 plan lowers onto it (the graph's
+        heuristics.sm100_d512_swap_ab_geometry on the adapter's declaration), else 0."""
+        from .kernels.sm100.d256_f16_swap_ab.contract import d512_live_columns
+
+        if not (
+            self._device_cc in ((10, 0), (10, 3))
+            and self.flavor == (512, 512)
+            and not (self._fp8 or self._low_bit_kv or self._mixed_fp8_kv or self.thd or self.batch_invariant)
+            and self.paged
+            and self.paged_page_size >= 8
+            and self.cga in (None, 1)
+            and self.gate_desc is None
+            and self.bias_desc is None
+            and self.kv_mask_desc is None
+            and not self.softmax_scale_prefolded
+            and self.score_max_desc is None
+            and self.score_sum_exp_desc is None
+        ):
+            return 0
+        s_q = self.s_q_max if self.s_q_max is not None else int(self.q_desc.shape[2])
+        return d512_live_columns(s_q, int(qh_per_kh) if self.pack_gqa else 1)
+
     def _decode_q_tile(self) -> int:
         """N extent of the decode tile (config_sm100.decode_d256_q_tile) when this
         plan lowers onto the d256 decode tile -- sm100/d256_f16_swap_ab/kernel.py on the
@@ -5017,6 +5042,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             two_by_two = two_by_two or self._mixed_fp8_kv or (self._rubin_native_d512_leg() and (self.paged or self.pack_gqa or self.split_kv > 1))
             if two_by_two:
                 params = replace(params, mma_2x2=True)
+            d512_live = self._d512_swap_ab_live_columns(params.qh_per_kh)
+            if d512_live:
+                params = Sm100DecodeTemplateParams(
+                    **vars(replace(params, decode_q_tile=16, dual_kv_stream=False, mma_2x2=False)), decode_head_dim=512, decode_live_columns=d512_live
+                )
+                return params
         # A half-width softmax group can cover every declared query row of
         # this paged D128 unit. The MMA keeps its minimum 16-column tile;
         # unused P columns are initialized once by the swap-AB body. Keep the

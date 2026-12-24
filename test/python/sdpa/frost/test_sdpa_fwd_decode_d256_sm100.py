@@ -662,6 +662,95 @@ def test_decode_routing_boundary():
     _run_graph(B=2, H=64, KH=1, s_q=1, lens=[300, 130], page=16, expect=PREFILL)  # 64 packed rows
 
 
+D512_L0 = [
+    dict(B=1, H=8, KH=1, s_q=1, lens=[9000], dtype=torch.bfloat16),
+    dict(B=3, H=16, KH=2, s_q=2, lens=[700, 130, 5], causal_br=True),
+]
+D512_L1 = [
+    dict(B=3, H=16, KH=1, s_q=1, lens=[700, 130, 5]),
+    dict(B=3, H=8, KH=1, s_q=1, lens=[700, 0, 129], sink=True),
+    dict(B=3, H=8, KH=1, s_q=1, lens=[700, 130, 5], window_left=200, causal_br=True),
+    dict(B=3, H=8, KH=1, s_q=1, lens=[700, 130, 5], stats_log2=True),
+    dict(B=3, H=8, KH=1, s_q=1, lens=[700, 130, 5], hnd=False, page=64),
+    dict(B=2, H=4, KH=4, s_q=1, lens=[700, 130]),
+    dict(B=2, H=2, KH=1, s_q=8, lens=[700, 130], causal_br=True, dtype=torch.bfloat16),
+]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("case", D512_L0, ids=["bf16-g8-q1-deep-split", "fp16-g8-q2-mtp"])
+def test_d512_decode_graph(case):
+    """Paged exact-D512 decode rides the swap-AB tile: each 128-key K/V tile fills two 256-wide ring slots."""
+    plan = _run_graph(d=512, expect=DECODE, **case)
+    if case["lens"] == [9000]:
+        assert plan.knobs.split_kv > 1, plan.knobs
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("case", D512_L1, ids=["g16", "sink-empty", "window", "stats-log2", "nhd-page64", "mha", "mtp8-g2"])
+def test_d512_decode_graph_features(case):
+    _run_graph(d=512, expect=DECODE, **case)
+
+
+def _d512_plan_names(*, B, H, KH, s_q, page):
+    """The ranked plan names of a D512 decode graph (built, not executed)."""
+    import cudnn
+    import cudnn.sdpa  # noqa: F401
+
+    d, S = 512, 640
+    q_gpu = torch.empty(B, s_q, H, d, device="cuda", dtype=torch.float16).transpose(1, 2)
+    if page:
+        pool = torch.empty(B * S // page, KH, page, d, device="cuda", dtype=torch.float16)
+        k_c = v_c = pool
+    else:
+        k_c = v_c = torch.empty(B, S, KH, d, device="cuda", dtype=torch.float16).transpose(1, 2)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    lens = torch.full((B, 1, 1, 1), S, dtype=torch.int32, device="cuda")
+    kw = dict(q=g.tensor_like(q_gpu), k=g.tensor_like(k_c), v=g.tensor_like(v_c), attn_scale=d**-0.5, use_padding_mask=True, generate_stats=False)
+    kw.update(seq_len_q=g.tensor_like(lens), seq_len_kv=g.tensor_like(lens))
+    if page:
+        bt = torch.zeros(B, 1, S // page, 1, dtype=torch.int32, device="cuda")
+        kw.update(paged_attention_k_table=g.tensor_like(bt), paged_attention_v_table=g.tensor_like(bt), paged_attention_max_seq_len_kv=S)
+    if s_q > 1:
+        kw["use_causal_mask_bottom_right"] = True
+    o, _ = g.sdpa(name="sdpa", **kw)
+    o.set_output(True).set_dim(q_gpu.shape).set_stride(q_gpu.stride())
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    return [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "B,H,KH,s_q,page,served",
+    [(2, 8, 1, 1, 16, True), (2, 8, 1, 2, 16, True), (2, 8, 1, 1, 0, False), (2, 8, 1, 1, 4, False), (2, 8, 1, 3, 16, False)],
+    ids=["paged-q1", "paged-mtp2", "dense", "page4", "24-rows"],
+)
+def test_d512_decode_routing_boundary(B, H, KH, s_q, page, served):
+    """Paged D512 decode with at most sixteen packed rows over pages of at least 8 keys is offered on the packed swap-AB
+    tile; dense K/V, smaller pages and wider packed launches keep the wide-head prefill bodies (24 packed rows may
+    still run unpacked, 3 rows per CTA)."""
+    names = _d512_plan_names(B=B, H=H, KH=KH, s_q=s_q, page=page)
+    assert any("d256_swap_ab" in n and "PACK_GQA=1" in n for n in names) == served, names
+
+
+@pytest.mark.L0
+def test_d512_decode_split_model_shape():
+    """The D512 tile's split pricing: a power of two within the cache's tiles; a launch just past one wave of SMs splits
+    rather than paying a second wave; a launch of several full waves stays whole; a small launch over a deep cache splits deep."""
+    from cudnn.sdpa.fwd.heuristics import choose_d512_decode_split_kv as choose
+
+    sm = 148
+    for units, tiles in ((1, 1), (2, 12), (sm + 12, 16), (40, 1563), (8 * sm, 32)):
+        s = choose(units=units, kv_tiles=tiles, sm_count=sm)
+        assert s >= 1 and s & (s - 1) == 0 and s <= max(1, tiles), (units, tiles, s)
+    assert choose(units=sm + 12, kv_tiles=32, sm_count=sm) > 1
+    assert choose(units=8 * sm, kv_tiles=32, sm_count=sm) == 1
+    assert choose(units=2, kv_tiles=1024, sm_count=sm) >= 16
+    assert choose(units=2, kv_tiles=1024, sm_count=sm, launch_cost=1e9) == 1
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("splits", [1, 2])
 def test_decode_kernel_two_column_groups(splits):
