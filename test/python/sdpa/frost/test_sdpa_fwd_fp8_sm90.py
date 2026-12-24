@@ -595,6 +595,14 @@ def test_sm90_fp8_decode_underflowing_score_scale(split_kv):
 
 
 @pytest.mark.L0
+def test_sm90_fp8_decode_nan_descale_reaches_o():
+    """An unsplit launch propagates a NaN descale_q to O rather than clamping it into uniform weights (a split's NaN
+    partials follow the shared combine's contract)."""
+    bufs = _constant_decode(q=1.0, k=1.0, v=1.0, skv=200, descale_q=float("nan"))
+    assert torch.isnan(bufs["o"].float()).all(), bufs["o"].flatten()[:4]
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("n_split", [1, 3])
 def test_sm90_fp8_decode_tile_range_at_the_int32_capacity(n_split):
     """At the largest paged capacity (2^31 - 64 keys at page 64) the splits' tile ranges are nonnegative and tile

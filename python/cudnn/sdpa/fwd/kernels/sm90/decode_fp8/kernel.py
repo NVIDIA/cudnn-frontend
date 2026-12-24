@@ -295,8 +295,11 @@ class SM90DecodeFp8:
             kv_len = cutlass.min(cutlass.Int32(seq_kv_lens[b]), kv_len)
         t0, t1 = kv_tile_range(kv_len, split, self.split_kv)
         # A runtime descale product can underflow to zero, and (-inf) * 0 would turn the empty running maximum and masked
-        # keys into NaN; the smallest normal scale gives the same weights and keeps them at zero.
-        scale_log2 = cute.arch.fmax(scale * dq[0] * dk[0] * LOG2_E, cutlass.Float32(FLT_MIN))
+        # keys into NaN; the smallest normal scale gives the same weights and keeps them at zero. A NaN descale fails the
+        # comparison and is not clamped.
+        scale_log2 = scale * dq[0] * dk[0] * LOG2_E
+        if scale_log2 < cutlass.Float32(FLT_MIN):
+            scale_log2 = cutlass.Float32(FLT_MIN)
         if warp < 4:
             cute.arch.setmaxregister_decrease(40)
             if warp == 0:
