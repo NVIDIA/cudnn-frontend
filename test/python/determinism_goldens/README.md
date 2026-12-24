@@ -731,6 +731,17 @@ query rows, KV splits of 4 to 128), O from this kernel and from the previous sin
 
 Not covered: SM121 and goldens; no golden hashes changed.
 
+**Shared K/V tile (2026-12-24 PT).** Paged exact D576/V512 also compiles a tile that reads V from K's slot when V is
+K's first 512 columns under K's page table; the host picks it per call. `test_d576_paged_latent_cache_v_aliasing_k_and_fallback`
+(FP16 unsplit, BF16 split 3) matches the aliased binding, its replay and a copy of K's pool (the separate-V tile) bytewise,
+checks each binding against FP64, and shows that a separate V pool or V table runs the separate-V tile.
+`test_d576_paged_decode_refill_stress` runs both tiles. On six decode shapes through the graph API, O from the two tiles
+matched bytewise.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_d576_sm120.py -k "latent_cache or refill_stress"` | 6 passed. Each stress case matched for 3,000 warm and 3,000 poisoned launches. The unsafe control failed 200/200. |
+
 ### SM120 dense-Q paged-KV half forward, split KV (2026-12-18 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_prefill_split_determinism` runs the paged width harness
