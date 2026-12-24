@@ -1759,6 +1759,15 @@ def launch_grid_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts",
         if knobs.kv_chunk_split == 2 and heads * max(facts.s_q, 1) * split * max(64, 2 * facts.b) >= 2**31:
             return f"the persistent walk indexes heads={heads} x S_q={facts.s_q} x {split} KV chunks x batch={facts.b} past the 32-bit range"
         return None
+    if capabilities.implementation in (_small_fp8_swap_ab.NAME, _sm107_swap_fp8_owner.NAME):
+        # Grid (head units x token units, B, chunks); the two-launch form's combine keeps heads and batch x split_kv on
+        # gridDim.y/z.
+        split = knobs.split_kv or 1
+        if max(facts.b, split) > _GRID_YZ_MAX:
+            return f"the FP8 swap-AB tile launches batch={facts.b} on gridDim.y and {split} KV chunks on gridDim.z, past the CUDA limit of {_GRID_YZ_MAX}"
+        if split > 1 and not knobs.cluster_reduce and max(heads, batch) > _GRID_YZ_MAX:
+            return f"the split-KV combine launches heads={heads} and batch x split_kv={batch} on gridDim.y/z, past the CUDA limit of {_GRID_YZ_MAX}"
+        return None
     if max(batch, heads) <= _GRID_YZ_MAX:
         return None
     if capabilities.sm_lo == 90 and facts.thd:
@@ -5181,7 +5190,7 @@ def _sm100_small_fp8_specs():
         thd_d_shapes=frozenset(),
         cgas=frozenset({1}),
         cgas_by_d_shape=(),
-        tile_ms=frozenset({16, 32}),
+        tile_ms=frozenset({16, 32, 64}),
         sched_policies=frozenset({SCHED_NATURAL}),
         out_dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
         o_block_scales=frozenset({0}),
@@ -5386,12 +5395,13 @@ def _sm107_small_fp8_specs():
         thd_d_shapes=frozenset(),
         cgas=frozenset({1}),
         cgas_by_d_shape=(),
-        tile_ms=frozenset({16}),
+        tile_ms=frozenset({16, 32, 64}),
         sched_policies=frozenset({SCHED_NATURAL}),
         sched_policies_by_d_shape=(),
         out_dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
         o_block_scales=frozenset({0}),
         softmax_precisions=frozenset({cudnn.data_type.FLOAT}),
+        cluster_reduces=frozenset({False, True}),
     )
     return tuple(
         EngineSpec(c.implementation, c, partial(fn, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
