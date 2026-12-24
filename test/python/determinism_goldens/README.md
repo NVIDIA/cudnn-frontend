@@ -1750,6 +1750,8 @@ Paged MLA backward is unsupported.
 | Replay under concurrent work, rebuild with new storage, split, duplicate and reorder batches, change a neighbor under CUDA graph capture | O and Stats matched bytewise through a batch of 130 sequences |
 | Strict runtime goldens | Two new input/output records matched under runtime key `935a1d7372119aa7` |
 | Two-slot probability ring, 512 CTAs, three KV tiles | 0 differences in 1,000 warm and 1,000 poisoned launches. The unsafe control differed in 200 of 200 launches |
+| V as K's first 512 columns under K's page table (shared-K/V tile, two K slots), FP16 split one and BF16 split three | O and Stats matched FP64. Replay, a reordered and duplicated batch, and the separate-V tile on a copy of K's pool matched bytewise. Rebinding V or its page table to storage that does not alias K matched FP64 |
+| Shared-K/V tile, 512 CTAs, three KV tiles | 0 differences in 1,000 warm and 1,000 poisoned launches on H100 NVL (132 SMs) |
 
 From `test/python`, the following command passed all 19 cases, including the numerical width sweep and graph admission controls.
 
