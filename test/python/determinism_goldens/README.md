@@ -4,6 +4,23 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### FROST KDA and GDN-2 FP16 FP32-residual update (2026-12-24)
+
+FP16 paths in `python/cudnn/linear_attention/frost/common/residual.py` (`residual_operand`, `residual_pair`) now form
+`W .* V - projection` and `beta` scaling in FP32 before a single FP16 cast, matching BF16; `kda_bprop_f16.py` hoists
+the FP16 `raw_v` unpack before `mb_state_k_acc_ready.wait()` via `residual_from_fp32_and_operand` while leaving BF16
+codegen unchanged. `linear_attention/frost/test_kda_determinism.py::TestKDA::test_summary_replay_and_batch_invariance`
+now covers both BF16 and FP16 (`H` and `M` replay and batch invariance across lengths 265, 0, 129, 17 at K=128, V=64).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103, 148 SMs) | cuDNN frontend 1.36.0, cuDNN 9.10.2, PyTorch 2.9.1+cu128, CuTe DSL 4.8.1 (CUDA 13.4 compiler) | `CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest linear_attention/frost/test_kda_determinism.py -m L0 -q -rs` | 28 passed, 2 skipped (`test_golden[fprop]` and `test_golden[bprop]` passed replay and FP64 reference checks; golden lookup skipped for this runtime fingerprint) |
+| B300 (SM103, 148 SMs) | same | `CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest linear_attention/frost/test_gdn2_determinism.py -m L0 -q -rs` | 26 passed, 2 skipped (`test_golden[fprop]` and `test_golden[bprop]` passed replay and FP64 reference checks; golden lookup skipped for this runtime fingerprint) |
+
+Not covered on this revision: SM100 (B200) and SM107 (Rubin) re-execution for the updated FP16 kernels, and committed
+golden-file matching on a CI runtime with pre-recorded SM103 goldens (existing KDA/GDN-2 goldens are BF16-only and BF16
+codegen is unchanged).
+
 ### SM100 paged D128 swap-AB: whole non-dividing GQA groups (2026-12-23 PT)
 
 Paged half D128 decode whose packed rows fit the swap-AB tile's live columns (S_q x G <= 8) now packs a group that
@@ -339,6 +356,18 @@ batches with empty and one-token neighbours.
 
 Not covered: goldens, SM103 runs of this suite, and the FP8 bodies (they do not take this pack).
 
+### SM100 paged THD single-Q split over token-major K pools (2026-12-23 PT)
+
+`test_paged_nhd_split_batch_and_golden` in the same file runs the shared batch suite with `k_nhd=True` (the same K values
+in an NHD pool; V stays NHD) on `sdpa_fwd_sm100_d128_single_q`, D128, CGA 1, `PACK_GQA=1`, G 4 / 8 at `SPLIT_KV` 2 / 3, the
+FlashInfer cache layout the cc 10.0 / 10.3 paged split now serves. The checks are the section above's.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs, cc 10.0) | cuDNN 9.30.0.32, torch 2.13.0+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py "sdpa/frost/test_sdpa_fwd_mixed_kv_sm100.py::TestMultiQPagedDeterminism"` | 16 skipped: every cell, the two NHD cells included, passes its reference, replay and batch checks and skips at the golden step (no golden recorded) |
+
+Not covered: goldens, SM103 runs, and the multi-Q / D256 bodies over NHD K pools.
+
 ### Fused GDP block (2026-12-14)
 
 `linear_attention/frost/test_gdp_block_fused.py` has 81 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters
@@ -588,6 +617,29 @@ that the heuristics set the knob only on sets the row admits, within the recorde
 | --- | --- | --- | --- |
 | NVIDIA DRIVE P2021 (SM100, 68 SMs) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 4 "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduce" "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduceSweep" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py` | 12 device cells and 166 CPU cells passed |
 | B200 (SM100, 148 SMs, 1000 W) | same | graph-replay benchmark, 8/1 heads, 1 query token, page 16, 512 to 4,096 keys, batches 1, 8 and 32, splits 2, 4 and 8 | raw O bytes of the two forms equal in all 18 cells (not a pytest run) |
+
+### SM100 D128 half swap-AB in-launch reduction (2026-12-23 PT)
+
+`sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through
+`test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce`) covers the paged D128 rendering of the SM100 half swap-AB
+decode tile (`sdpa_fwd_sm100_d256_swap_ab` at a 128-wide envelope, eight or sixteen live columns) with
+`CLUSTER_K_REDUCE=1`. Forward only, through the graph API with a pinned engine and knob record. Each cell runs the
+two-launch and the in-launch form of one split count on the same inputs, checks each against the float64 reference,
+then compares O and FP32 Stats byte for byte.
+
+| Group | Cells | What varies |
+| --- | --- | --- |
+| Numerics and two-form bytes | 6 | splits 2, 3, 4 and 8; head ratios 16/2, 32/8, 16/1 (sixteen live columns) and 8/2 with 2 query tokens, causal; pages 16 and 32; a 1,536-key declaration; BF16 and FP16; live lengths 0, 1, 127, 128, 129, 513, 700, 777, 1,000 and 2,048 |
+| Element budget | 1 | 128 users x 16/2 heads, full 2,048-key caches, at 2, 4 and 8 chunks (786,432 BF16 O elements) |
+| Batch invariance and replay | 2 | at 2 and 8 chunks, one sequence alone, among 8, among 64, reversed and duplicated keeps its bytes; eight fresh-workspace launches of one batch store the same bytes |
+
+The CPU cells in `test_sdpa_fwd_decode_cluster_reduce.py` cover the contract predicate (the D128 envelope accepted, a
+32-column tile and other envelopes declined) and that the heuristics set the knob on a D128 swap-AB plan only within the
+recorded 148-SM unit bounds, at the plan's own split.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100, 148 SMs (compute capability 10.0) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 8 "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py` | 9 D128 swap-AB device cells and 4 D128 swap-AB CPU cells passed, among 259 cells of the two files (2,368 passed, 9 skipped with the related decode suites) |
 
 ### GDP `open_chunk` slots (2026-12-11)
 
@@ -16998,4 +17050,16 @@ python -m pytest -q -m "L0 or L1" -n 8 sdpa/frost/test_sdpa_fwd_split_sm80.py \
   sdpa/frost/test_sdpa_fwd_pack_gqa_sm80.py sdpa/frost/test_sdpa_sm80_short_q_replay.py \
   sdpa/frost/test_sdpa_fwd_sm80_half_contract.py sdpa/frost/test_sdpa_sm80_prepared_compile_cache.py \
   sdpa/frost/test_sdpa_split_combine_decode_grid.py
+```
+
+## GLU+Hadamard FP32 bias replay and expert order — 2026-12-23
+
+`test_hadamard_fp32_bias_replay_and_expert_order` runs the NVFP4 GLU+Hadamard wrapper
+with an FP32 bias (three experts, 256/512/768 rows): four replays into fresh outputs are
+byte-identical and match the reference, and with the experts reordered (2, 0, 1) each
+expert's C/D, Amax and PostRhtAmax are byte-identical. B200, CUDA 13.0.2,
+PyTorch 2.14.0+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0. From `test/python`:
+
+```bash
+python3 -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py -k fp32_bias -q
 ```
