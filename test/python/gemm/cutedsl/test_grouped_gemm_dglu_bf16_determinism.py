@@ -102,8 +102,8 @@ def test_bf16_deterministic_dprob(act_func, linear_offset, discrete, use_dynamic
     """Bit-exact dprob over replays, same D as the atomic path, and the reference's values."""
     from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
 
-    if act_func == "dsituglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("BF16 dsituglu requires SM100/SM103")
+    if act_func == "dsituglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("BF16 dsituglu requires SM100/SM103/SM107")
     p = make_problem()
     valid_m = p["valid_m"]
     launch = dict(discrete=discrete, use_dynamic_sched=use_dynamic_sched)
@@ -135,10 +135,10 @@ def test_bf16_deterministic_dprob(act_func, linear_offset, discrete, use_dynamic
 def test_bf16_deterministic_dprob_expert_batch_invariance(act_func, glu_layout, situ_options):
     """An expert's dprob and D bytes do not depend on which experts share the launch."""
     cc = torch.cuda.get_device_capability()
-    if act_func == "dsituglu" and cc not in ((10, 0), (10, 3)):
-        pytest.skip("BF16 dsituglu requires SM100/SM103")
-    if glu_layout == "gate_then_up" and (cc not in ((10, 0), (10, 3), (10, 7)) or (cc == (10, 7) and act_func != "dswiglu")):
-        pytest.skip("BF16 gate_then_up dGLU requires SM100/SM103 (or SM107 for dswiglu)")
+    if act_func == "dsituglu" and cc not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("BF16 dsituglu requires SM100/SM103/SM107")
+    if glu_layout == "gate_then_up" and cc not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("BF16 gate_then_up dGLU requires SM100/SM103/SM107")
     group_m = (512, 256, 768)
     p = make_problem(group_m=group_m, tail_m=0, seed=1)
     # Natural ranks: A (m, k), C (m, 2n), prob/dprob (m,), B (experts, n, k).

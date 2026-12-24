@@ -522,7 +522,7 @@ def reference_activation(gate, up, options):
     act_func = options.get("act_func", "swiglu")
     if act_func == "geglu":
         lo, hi = options.get("glu_clamp_min", -7.0), options.get("glu_clamp_max", 7.0)
-        if "glu_clamp_min" in options:
+        if "glu_clamp_min" in options and gate.numel():
             # Every explicit clamp probe must reach all three clipping paths.
             assert (gate > hi).any() and (up < lo).any() and (up > hi).any()
         gate = gate.clamp(max=hi)
@@ -597,8 +597,6 @@ def check_glu_reference(problem, actual):
     ],
 )
 def test_gate_then_up_parameterized_activations(precision, activation, discrete, generate_c, vector_f32):
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("gate_then_up geglu/situglu requires SM100/SM103")
     problem = make_problem(f=128, counts=(256, 0, 256), precision=precision)
     options = problem[0]
     options.update(generate_c=generate_c, vector_f32=vector_f32, use_dynamic_sched=True)

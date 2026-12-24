@@ -240,7 +240,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             keeps gate/up halves contiguous, including both output scale directions.
         :param sample_h: Optional h output (valid_m, n, 1) in D's FP8 dtype: the forward activation
             weighted by prob if supplied, column-quantized for the FC2 weight gradient.
-            Requires FP8 D with E8M0 scales on SM100/103, or dswiglu on SM107. Give both or neither.
+            Requires FP8 D with E8M0 scales. Give both or neither.
         :param sample_sfh_col: Column scales of h, 1-D E8M0 (valid_m * n / 32,): one scale per 32-row block
             of a column, per expert in the MMA scale-factor layout of an n x rows operand
         """
@@ -550,8 +550,6 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
 
         n_out = 2 * n
         if self.glu_layout == "gate_then_up":
-            if self._is_rubin_kernel and self.act_func != "dswiglu":
-                raise NotImplementedError("Rubin gate_then_up dGLU currently supports dswiglu only")
             if self._is_rubin_kernel and (self.mma_tiler_mn[1] != 256 or self.mma_tiler_mn[0] == 512):
                 raise NotImplementedError("Rubin gate_then_up dGLU requires tile N=256 without M512 B-reuse")
             canonical_mxfp8 = self.a_desc.dtype == torch.float8_e4m3fn and self.sf_vec_size == 32 and self.sfa_desc.dtype == torch.float8_e8m0fnu
@@ -813,7 +811,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         # ---- Optional h output ----
         if self.h_desc is not None or self.sfh_col_desc is not None:
             self._value_error_if(self.h_desc is None or self.sfh_col_desc is None, "sample_h and sample_sfh_col must be given together")
-            self._value_error_if(self._is_rubin_kernel and self.act_func != "dswiglu", "SM107 sample_h requires dswiglu")
+            self._value_error_if(self._is_rubin_kernel and self.mma_tiler_mn[0] == 512, "sample_h requires no B reuse")
             self._value_error_if(not self.generate_sfd, "sample_h requires an MXFP8 D (FP8 D with E8M0 scales)")
             self._value_error_if(n % 128 != 0, f"sample_h requires N divisible by 128, got N={n}")
             self._check_tensor_shape(self.h_desc, (tensor_m, n, 1), "h")
@@ -829,8 +827,17 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             f"act_func must be 'dswiglu', 'dgeglu', or 'dsituglu', got {self.act_func}",
         )
         self._not_implemented_error_if(
-            self._is_rubin_kernel and self.act_func == "dsituglu",
-            "Rubin grouped GEMM dGLU does not support dsituglu",
+            self._is_rubin_kernel
+            and self.act_func == "dsituglu"
+            and (
+                self.mma_tiler_mn[1] != 256
+                or self.mma_tiler_mn[0] == 512
+                or not (
+                    (self.sfa_desc.dtype == torch.float8_e8m0fnu and self.sf_vec_size == 32)
+                    or (self._is_fp4x2(self.ab_dtype) and self.sfa_desc.dtype == torch.float8_e4m3fn and self.sf_vec_size == 16)
+                )
+            ),
+            "Rubin block-scaled dsituglu requires MXFP8 or NVFP4 with tile N=256 without B reuse",
         )
 
         # ---- Discrete-mode-specific validation ----
@@ -1235,15 +1242,10 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             geglu_alpha=self.geglu_alpha,
             glu_clamp_max=self.glu_clamp_max,
             glu_clamp_min=self.glu_clamp_min,
+            situ_beta1=self.situ_beta1,
+            situ_beta2=self.situ_beta2,
             options="--enable-tvm-ffi",
         )
-        if not self._is_rubin_kernel:
-            compile_kwargs.update(
-                {
-                    "situ_beta1": self.situ_beta1,
-                    "situ_beta2": self.situ_beta2,
-                }
-            )
         compile_kwargs.update(self._h_fakes(valid_m, dynamic_n=use_full_dynamic))
         _compiled_kernel = cute.compile(gemm_dglu, **compile_kwargs)
 
@@ -1451,15 +1453,10 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             geglu_alpha=self.geglu_alpha,
             glu_clamp_max=self.glu_clamp_max,
             glu_clamp_min=self.glu_clamp_min,
+            situ_beta1=self.situ_beta1,
+            situ_beta2=self.situ_beta2,
             options="--enable-tvm-ffi",
         )
-        if not self._is_rubin_kernel:
-            compile_kwargs.update(
-                {
-                    "situ_beta1": self.situ_beta1,
-                    "situ_beta2": self.situ_beta2,
-                }
-            )
         compile_kwargs.update(self._h_fakes(valid_m))
         _compiled_kernel = cute.compile(gemm_dglu, **compile_kwargs)
 

@@ -24,7 +24,7 @@ For jitted BF16 JAX programs use the same entry point `grouped_gemm_dglu_jax_sm1
 **Unified Grouped GEMM + dGLU fusion**: one public class and wrapper select a
 plain BF16 or legacy block-scaled grouped GEMM fused with a dGLU backward
 epilogue (dSwiGLU, dGeGLU, or dSiTU-GLU) on NVIDIA Blackwell GPUs
-(SM100/SM103). On Rubin (SM107), only dSwiGLU and dGeGLU are available.
+(SM100/SM103) and Rubin (SM107).
 The operation is implemented with CUTLASS/CuTe DSL.
 
 This is a **unified API** that supports both weight layout modes:
@@ -34,7 +34,7 @@ This is a **unified API** that supports both weight layout modes:
 And three backward activation functions:
 - **dSwiGLU**: `act_func="dswiglu"` (default)
 - **dGeGLU**: `act_func="dgeglu"`
-- **dSiTU-GLU**: `act_func="dsituglu"` (Torch BF16 and block-scaled on SM100/SM103)
+- **dSiTU-GLU**: `act_func="dsituglu"`
 
 Groups are contiguous in the M dimension and described by `padded_offsets` (cumulative aligned end offsets).
 
@@ -47,7 +47,8 @@ Groups are contiguous in the M dimension and described by `padded_offsets` (cumu
 
 Mixed families and unsupported pairs are rejected before allocation or
 compilation. Each backend's argument contract is described below.
-`dsituglu` is not available on SM107/Rubin or with BF16 JAX operands.
+`dsituglu` supports Torch BF16, MXFP8 and NVFP4 on SM100, SM103 and SM107.
+It is not available with BF16 JAX operands.
 The block-scaled dGeGLU path supports configurable activation alpha, clamp
 bounds, and linear offset on both Blackwell and Rubin in dense and discrete
 weight modes. These values are constructor configuration and remain part of
@@ -179,7 +180,7 @@ The wrapper return order is exactly `d_row_tensor`, `d_col_tensor`,
 ### Optional recomputed activation for training
 
 For Torch BF16 `C` and `D_row` with `act_func="dgeglu"`, `"dswiglu"` or
-`"dsituglu"` (SM100/SM103 only for dSiTU-GLU), the class accepts
+`"dsituglu"`, the class accepts
 `sample_activation` at construction and requires the corresponding
 `activation_tensor` on every execution. Both parameters default to `None`.
 An undeclared output is rejected at execution. The wrapper accepts the same
@@ -248,8 +249,9 @@ its layout does not change. The default `glu_layout="interleaved_32"`
 preserves the existing contract below.
 
 This option requires Torch tensors, BF16 saved C, and N divisible by 128.
-On SM100/SM103, it supports `dswiglu`, `dgeglu` (including clamped SwiGLU),
-and `dsituglu`. On SM107, `gate_then_up` currently supports `dswiglu` only.
+On SM100, SM103 and SM107, both layouts support `dswiglu`, `dgeglu` (including
+clamped SwiGLU and clamped QGeGLU), and `dsituglu` with BF16, MXFP8 or NVFP4.
+This does not enable `generate_h` for NVFP4.
 It supports BF16 inputs with BF16 outputs on SM100, SM103 and SM107;
 NVFP4 E2M1 inputs with E4M3 block-16 scales and BF16 outputs on SM100, SM103
 and SM107; and MXFP8 E4M3 inputs with E8M0 block-32 scales and E4M3 row/column
@@ -473,7 +475,7 @@ h = activation(gate, up)          # prob omitted
 The activation uses the selected parameters, including GeGLU clamping and
 SiTU scales. Multiplication by the optional routing probability occurs
 in FP32 before column quantization and independently of the dprob reduction.
-SM100/SM103 support all three activations. SM107 requires dSwiGLU.
+SM100/SM103 and SM107 support all three activations for MXFP8.
 All paths require FP8 A/B with E8M0
 scales and an FP8 D with E8M0 scales (MXFP8), and N divisible by 128;
 anything else raises `ValueError`. h does not depend on `glu_layout`. D_row,
@@ -827,7 +829,7 @@ Providing both or neither raises `ValueError`.
   specialization; non-default dSiTU-GLU uses scalar FP32.
 - `m_aligned`: Must be `256`. Default: `256`
 - `discrete_col_sfd`: Generate discrete col-major scale factors. Default: `False`
-- `act_func`: Backward activation function. `"dswiglu"` (default), `"dgeglu"`, or `"dsituglu"` (Torch BF16 and block-scaled on SM100/SM103)
+- `act_func`: Backward activation function. `"dswiglu"` (default), `"dgeglu"`, or `"dsituglu"`
 - `linear_offset`: Offset added to the clamped dGeGLU up branch. Default: `1.0` for dGeGLU
 - `geglu_alpha`: dGeGLU sigmoid input scale. Default: `1.702`
 - `glu_clamp_max`: dGeGLU upper bound for gate and up. Default: `7.0`
@@ -859,10 +861,9 @@ partial goes to its own fp32 slot, and the slots are summed in a fixed order int
 launch stream; `use_dynamic_sched` stays supported and the other outputs are unchanged.
 
 Cost per call: a zeroed `valid_m x ceil(N / 256)` fp32 workspace (default tile and cluster) and a
-two-op reduction. The block-scaled and BF16 kernels support it with dSwiGLU and dGeGLU
-on SM100/SM103 and SM107, and with dSiTU-GLU on SM100/SM103 only. Both `glu_layout`
-values are supported on SM100/SM103 (`gate_then_up` on SM107 currently supports dSwiGLU
-only) with dense or discrete weights, Torch tensors and no dbias;
+two-op reduction. Both `glu_layout` values support all three derivatives with BF16
+and MXFP8 on SM100/SM103 and SM107. NVFP4 activation support does not imply deterministic reductions.
+Use dense or discrete weights, Torch tensors and no dbias;
 other configurations raise when the flag is set. The BF16 kernel sums a tile's subtiles
 in a fixed order already, so only the slots change. On SM100, at the DeepSeek-V3, Qwen3.5-397B and
 Qwen3-2.4T FC2 shapes (EP4 and EP8, 8192 tokens), the flag adds 8-10 us (0.4-1.6%) of GPU time and

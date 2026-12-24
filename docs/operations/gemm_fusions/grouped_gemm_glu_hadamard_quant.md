@@ -33,7 +33,7 @@ scale-quarter permutation before MMA.
 D, RHT and their scale tensors retain their natural post-activation feature order.
 
 The canonical branch option currently requires Torch on SM100/SM103/SM107,
-`act_func="swiglu"`, NVFP4 E2M1 operands with E4M3 or SM107-only UE5M3 scales, `sf_vec_size=16`,
+`act_func="swiglu"`, `"geglu"` or `"situglu"`, NVFP4 E2M1 operands with E4M3 or SM107-only UE5M3 scales, `sf_vec_size=16`,
 K-major weights, BF16 saved C, and `N/2` divisible by 128. Omitting tile and
 cluster arguments selects `mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 1)`.
 The explicit one-CTA configuration
@@ -55,7 +55,7 @@ tensors. Quantized output scales also use UE5M3; their MMA-packed physical
 layout is unchanged. This override does not convert E4M3 input values.
 
 Capability metadata is explicit: `supports_glu_layouts`,
-`supports_gate_then_up_precisions`, and
+`supports_gate_then_up_activations`, `supports_gate_then_up_precisions`, and
 `supports_gate_then_up_launch_configs_by_arch`. The last attribute lists valid
 `(tile, cluster)` pairs per architecture, with the preferred pair first.
 `supports_gate_then_up_archs`, `preferred_gate_then_up_mma_tiler_by_arch`, and
@@ -103,7 +103,7 @@ their wrapper output shapes remain supported.
 
 ### Legacy kernel-facing shapes
 
-Let `N_out = N / 2` for `act_func="swiglu"` or `"geglu"` and `N_out = N` for `act_func="srelu"`. Let `SF(rows, cols)` denote the swizzled scale-factor layout `(32, 4, ceil_div(rows, 128), 4, ceil_div(ceil_div(cols, sf_vec_size), 4), 1)`.
+Let `N_out = N / 2` for `act_func="swiglu"`, `"geglu"` or `"situglu"` and `N_out = N` for `act_func="srelu"`. Let `SF(rows, cols)` denote the swizzled scale-factor layout `(32, 4, ceil_div(rows, 128), 4, ceil_div(ceil_div(cols, sf_vec_size), 4), 1)`.
 
 - **Inputs**
   - `A`: contiguous activation tensor across all groups, shape `(valid_m, K, 1)`
@@ -177,11 +177,27 @@ $$
 D[:, bG:(b+1)G] = \gamma \cdot \mathrm{prob} \cdot U_b \cdot \left(G_b \cdot \sigma(G_b)\right)
 $$
 
-For **GeGLU** (`act_func="geglu"`):
+For **GeGLU** (`act_func="geglu"`), the default is still **unclamped**. In Torch,
+setting `glu_clamp_max` instead of `glu_limit` gives `g = min(G_b, glu_clamp_max)` and
+`u = clamp(U_b, glu_clamp_min, glu_clamp_max)`; otherwise use the branches above.
+Neither clamp modifies saved C.
 
 $$
-D[:, bG:(b+1)G] = \gamma \cdot \mathrm{prob} \cdot (U_b + 1) \cdot G_b \cdot \sigma(1.702 \cdot G_b)
+D[:, bG:(b+1)G] = \gamma \cdot \mathrm{prob} \cdot (u + \mathrm{linear\_offset}) \cdot g \cdot \sigma(\mathrm{geglu\_alpha} \cdot g)
 $$
+
+| Torch GeGLU example | `geglu_alpha` | `linear_offset` | `glu_clamp_min` | `glu_clamp_max` |
+| --- | ---: | ---: | ---: | ---: |
+| Clamped SwiGLU | 1.0 | 0.0 | -10.0 | 10.0 |
+| Clamped QGeGLU | 1.702 | 1.0 | -7.0 | 7.0 |
+
+Use matching parameters with `dgeglu` in backward. The legacy symmetric gate clamp
+in `glu_limit` is not equivalent to these examples.
+
+For **SiTU-GLU** (`act_func="situglu"`, Torch), multiply
+`situ_beta1 * tanh(G_b / situ_beta1) * sigmoid(G_b)` by
+`situ_beta2 * tanh(U_b / situ_beta2)`, the routing probability and the final output scale.
+The activation parameters and SiTU-GLU option here do not extend the JAX API.
 
 For **SReLU** (`act_func="srelu"`), the kernel does not split `N` into gate/up halves:
 
@@ -413,7 +429,7 @@ result = grouped_gemm_glu_hadamard_quant_wrapper_sm100(
 
 ### Configuration
 
-- `act_func`: `"swiglu"`, `"geglu"`, or `"srelu"`
+- `act_func`: `"swiglu"`, `"geglu"`, `"situglu"` or `"srelu"`
 - `cd_major`: must be `"n"`
 - `mma_tiler_mn`: defaults to `(256, 256)` for either GLU layout; `"gate_then_up"` also accepts explicit `(128, 256)` on SM100/SM103
 - `cluster_shape_mn`: when omitted, `(2, 1)` for the 256-row tile or `(1, 1)` for the 128-row tile. For `"gate_then_up"`, these are the supported tile/cluster pairs on SM100/SM103; SM107 requires `(256,256)/(2,1)`. For `"interleaved_32"`, the 2-CTA tiler requires the first dimension to be `2` and the second to be a positive power of two no larger than `4`.
@@ -422,8 +438,11 @@ result = grouped_gemm_glu_hadamard_quant_wrapper_sm100(
 - `m_aligned`: must be `256`
 - `rht_rowwise_dtype`: unset to skip rowwise RHT, `torch.bfloat16` for unquantized rowwise RHT, or `torch.float4_e2m1fn_x2` for NVFP4 rowwise RHT
 - `rht_colwise_dtype`: unset to skip colwise RHT, or `torch.float4_e2m1fn_x2` for NVFP4 colwise RHT in per-expert transposed order
-- `glu_alpha`: optional final output scale for `swiglu`/`geglu`
-- `glu_limit`: optional clamp limit applied to both gate and up blocks for `swiglu`/`geglu`
+- `glu_alpha`: optional final output scale for the three gated activations, not the sigmoid slope
+- `glu_limit`: symmetric clamp on gate and up for `swiglu`/`geglu`; do not combine with `glu_clamp_min/max`
+- `geglu_alpha`, `linear_offset`: GeGLU sigmoid slope (default 1.702) and up-branch offset (default 1.0)
+- `glu_clamp_max`, `glu_clamp_min`: optional GeGLU positive upper bound for both branches and lower bound for up only (defaults to the negative upper bound)
+- `situ_beta1`, `situ_beta2`: positive finite SiTU-GLU soft caps (defaults 4.0 and 25.0)
 - `norm_const`: global encode scale for NVFP4 `D`
 - `rht_norm_const`: global encode scale for NVFP4 `RHT`
 

@@ -138,6 +138,21 @@ def test_rubin_h():
     shared.test_gate_then_up_dglu_h()
 
 
+@pytest.mark.parametrize("activation", shared.WEIGHTED_H_CASES)
+def test_rubin_weighted_dglu_h(activation):
+    shared.test_weighted_dglu_h(activation)
+
+
+@pytest.mark.parametrize("activation,discrete", [("clamped_swiglu", True), ("situ_default", False), ("situ_custom", True)])
+def test_rubin_mxfp8_activations(activation, discrete):
+    shared.test_gate_then_up_blockscaled_activations("mxfp8", activation, discrete, discrete_col_sfd=discrete)
+
+
+@pytest.mark.parametrize("activation,discrete", [("clamped_swiglu", False), ("situ_default", True), ("situ_custom", False)])
+def test_rubin_bf16_activations(activation, discrete):
+    shared.test_gate_then_up_bf16_activations(activation, discrete, b_major="k", dbias=False, rounded=False)
+
+
 @pytest.mark.parametrize("discrete", [False, True])
 @pytest.mark.parametrize("b_major", ["k", "n"])
 @pytest.mark.parametrize("dbias", [False, True])

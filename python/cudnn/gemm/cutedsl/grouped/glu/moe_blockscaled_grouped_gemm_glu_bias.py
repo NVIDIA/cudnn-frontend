@@ -31,6 +31,7 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.typing import Float32, Int32, AddressSpace
 from ..glu_layout import interleaved_glu_view, paired_glu_sfb_view, validate_glu_layout
+from ..moe_glu_activations import SiTUForwardMixin
 from ..moe_persistent_scheduler import (
     MoEPersistentTileScheduler,
     MoESchedulerParams,
@@ -166,7 +167,7 @@ CUDA Graph Support:
 """
 
 
-class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactSfaSfWarpMixin):
+class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactSfaSfWarpMixin, SiTUForwardMixin):
     """Block-scaled grouped GEMM kernel with MoE tile scheduling and GLU fusion.
 
     Supports both dense and discrete weight layouts, static and dynamic
@@ -1690,33 +1691,6 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                 tCompute[i] = acc_vec_up[i] * silu_f32(acc_vec_gate[i], fastmath=True)
                 if cutlass.const_expr(self.has_prob):
                     tCompute[i] = tCompute[i] * mProb
-
-    @cute.jit
-    def situglu_act(
-        self,
-        tCompute: cute.Tensor,
-        acc_vec_up: cute.Tensor,
-        acc_vec_gate: cute.Tensor,
-        mProb: cute.Tensor,
-        beta1: cutlass.Float32,
-        beta2: cutlass.Float32,
-    ):
-        beta1_rcp = cutlass.Float32(1.0 / self.situ_beta1)
-        beta2_rcp = cute.arch.rcp_approx(beta2)
-        beta_product = beta1 * beta2
-        for i in cutlass.range_constexpr(cute.size(tCompute)):
-            gate = acc_vec_gate[i]
-            up = acc_vec_up[i]
-            gate_tanh = cute.math.tanh(gate * beta1_rcp, fastmath=True)
-            up_tanh = cute.math.tanh(up * beta2_rcp, fastmath=True)
-            if cutlass.const_expr(self.situ_beta1 == 4.0):
-                # For a = tanh(gate / 4), sigmoid(gate) = 1/2 + a / (1 + a^2).
-                sigmoid = cutlass.Float32(0.5) + gate_tanh * cute.arch.rcp_approx(cutlass.Float32(1.0) + gate_tanh * gate_tanh)
-            else:
-                sigmoid = cute.arch.rcp_approx(cutlass.Float32(1.0) + cute.math.exp(-gate, fastmath=True))
-            tCompute[i] = beta_product * gate_tanh * sigmoid * up_tanh
-            if cutlass.const_expr(self.has_prob):
-                tCompute[i] = tCompute[i] * mProb
 
     # GPU device kernel
     @cute.kernel

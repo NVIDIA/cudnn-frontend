@@ -431,13 +431,11 @@ class GroupedGemmDgluBf16API(APIBase):
             raise RuntimeError("CUDA is not available")
         major, minor = get_compute_capability()
         capability = major * 10 + minor
-        if self.act_func == "dsituglu" and (major, minor) not in ((10, 0), (10, 3)):
-            raise NotImplementedError(f"BF16 dsituglu requires SM100/SM103, found SM{capability}")
+        if self.act_func == "dsituglu" and (major, minor) not in ((10, 0), (10, 3), (10, 7)):
+            raise NotImplementedError(f"BF16 dsituglu requires SM100/SM103/SM107, found SM{capability}")
         if self.glu_layout == "gate_then_up":
             if (major, minor) not in ((10, 0), (10, 3), (10, 7)) or self._framework != "torch":
                 raise NotImplementedError("gate_then_up BF16 dGLU requires torch tensors on SM100/103/107")
-            if (major, minor) == (10, 7) and self.act_func != "dswiglu":
-                raise NotImplementedError("gate_then_up BF16 dGLU on SM107 currently supports dswiglu only")
             if self.c_desc.dtype != cutlass.BFloat16 or self.d_row_desc.dtype != cutlass.BFloat16:
                 raise NotImplementedError("gate_then_up BF16 dGLU requires BF16 C/D")
             if self.c_desc.shape[1] % 256 != 0:

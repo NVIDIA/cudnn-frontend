@@ -622,8 +622,8 @@ def test_dswiglu_activation_is_bitwise_forward_glu_output(discrete, vector_f32, 
 
 @pytest.mark.parametrize("situ_betas", [(4.0, 25.0), (2.0, 8.0)], ids=["packed_default", "scalar_custom"])
 def test_dsituglu_activation_matches_forward_glu_output(situ_betas):
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("BF16 dsituglu requires SM100/SM103")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("BF16 dsituglu requires SM100/SM103/SM107")
     check_activation_matches_forward(False, False, "gate_then_up", 256, situ_betas)
 
 

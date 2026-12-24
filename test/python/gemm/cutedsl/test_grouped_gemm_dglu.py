@@ -2993,8 +2993,6 @@ def test_grouped_gemm_dglu_wrapper_generate_h(request, monkeypatch, dynamic_mnkl
 def test_grouped_gemm_dglu_h_cached_width(request, monkeypatch, act_func):
     """A dynamic interleaved plan must reject N=192 even after a valid N=256 call."""
     _skip_unless_h_supported()
-    if torch.cuda.get_device_capability() == (10, 7) and act_func != "dswiglu":
-        pytest.skip("SM107 h requires dswiglu")
     from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
 
     launches = []
@@ -3071,8 +3069,6 @@ def test_grouped_gemm_dglu_h_rejections(request):
 
     rejected("together", sample_sfh_col=None)
     rejected("together", sample_h=None)
-    if torch.cuda.get_device_capability() == (10, 7):
-        rejected("dswiglu", act_func="dgeglu")
     rejected("h dtype", sample_h=tensors["h_tensor"].view(torch.float8_e5m2))
     rejected("h", sample_h=tensors["h_tensor"][:, : n // 2])
     rejected("SFH_col", sample_sfh_col=tensors["sfh_col_tensor"][: rows * n // 64])
@@ -3120,10 +3116,6 @@ def test_grouped_gemm_dglu_h_rejections(request):
         with pytest.raises(ValueError, match="C width"):
             api.execute(**{**tensors, "b_tensor": tensors["b_tensor"][: n - 128]}, workspace=ws(api))
     assert len(launches) == 1, "a malformed h buffer reached the launch"
-
-    if torch.cuda.get_device_capability() == (10, 7):
-        with pytest.raises(ValueError, match="dswiglu"):
-            _run_dglu_case(case, act_func="dgeglu", generate_h=True)
 
     # The BF16 backend has no h output, in the class API or the wrapper.
     problem = make_grouped_gemm_dglu_bf16_problem(discrete=False, b_major="k")

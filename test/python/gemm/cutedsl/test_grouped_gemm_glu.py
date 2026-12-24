@@ -297,7 +297,7 @@ def test_grouped_gemm_glu_bf16_activation_parity_smoke(act_kwargs, discrete, b_m
     # scale=1.0 puts pre-activation C at std ~11*|alpha| (spanning ~+-60), so +-3/5/7/10 clamps,
     # large negative gates, and SiTU saturation are exercised (default 0.125 stays near +-0.2).
     problem = make_grouped_gemm_glu_bf16_problem(discrete=discrete, b_major=b_major, enable_bias=enable_bias, scale=1.0)
-    if act_kwargs["act_func"] == "situglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if act_kwargs["act_func"] == "situglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
         with pytest.raises(NotImplementedError, match="does not support situglu"):
             _run_bf16_glu_case(
                 problem,
@@ -338,8 +338,8 @@ def test_grouped_gemm_glu_bf16_activation_parity_smoke(act_kwargs, discrete, b_m
 def test_grouped_gemm_glu_bf16_fp32_numerics_and_tail_n(act_kwargs):
     """Partial N tile (N=320) and FP32 C/D outputs with tight tolerance and deterministic clamp probes."""
     _require_bf16_glu_device()
-    if act_kwargs["act_func"] == "situglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("SiTU-GLU requires SM100/SM103")
+    if act_kwargs["act_func"] == "situglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("SiTU-GLU requires SM100/SM103/SM107")
 
     problem = make_grouped_gemm_glu_bf16_problem(n=320, enable_bias=True, scale=1.0)
     if act_kwargs["act_func"] == "geglu":

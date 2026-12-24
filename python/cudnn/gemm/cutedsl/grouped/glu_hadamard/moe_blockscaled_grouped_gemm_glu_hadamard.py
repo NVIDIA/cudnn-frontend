@@ -64,13 +64,14 @@ from ..moe_sched_extension import (
     DiscreteWeightScaledGemmSchedExtension,
     ContiguousAndConsistentGroupedGemmSchedExtension,
 )
+from ..moe_glu_activations import SiTUForwardMixin
 from ..moe_kernel_helpers import (
     fmin,
     fmax,
     tanh_clamp_unit,
     atomic_max_float32,
     silu_f32,
-    silu_f32_geglu_scaled,
+    silu_f32_scaled,
     compute_grid,
     get_dtype_rcp_limits,
     can_implement,
@@ -78,7 +79,7 @@ from ..moe_kernel_helpers import (
 )
 
 
-class BlockScaledMoEGroupedGemmGluHadamardKernel:
+class BlockScaledMoEGroupedGemmGluHadamardKernel(SiTUForwardMixin):
     """Block-scaled MoE grouped GEMM with GLU activation and Hadamard transform fusion.
 
     Always uses pingpong epilogue (8 epilogue warps: 4 ACT + 4 RHT-store).
@@ -95,6 +96,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
     """
 
     FIX_PAD_SIZE = 256
+    has_prob = True  # Hadamard kernels always supply a routing factor.
 
     @staticmethod
     def can_implement(
@@ -157,6 +159,9 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         rht_sign_mask: int = 0,
         glu_layout: str = "interleaved_32",
         num_tmem_alloc_cols: Optional[int] = None,
+        geglu_alpha: float = 1.702,
+        glu_clamp_min: Optional[float] = -7.0,
+        glu_clamp_max: Optional[float] = 7.0,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -247,6 +252,9 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         self.num_epilog_warps = len(self.epilog_act_warp_id)  # = 4
 
         self.act_func = act_func
+        self.geglu_alpha = float(geglu_alpha)
+        self.glu_clamp_min = glu_clamp_min
+        self.glu_clamp_max = glu_clamp_max
         self.situ_beta1 = float(situ_beta1)
         if act_func not in ["swiglu", "geglu", "situglu", "srelu"]:
             raise ValueError(f"Invalid activation function: {act_func}")
@@ -1077,7 +1085,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             for i in cutlass.range_constexpr(0, cute.size(tCompute), 2):
                 scaled_gate_0, scaled_gate_1 = cute.arch.mul_packed_f32x2(
                     (acc_vec_gate[i], acc_vec_gate[i + 1]),
-                    (1.702, 1.702),
+                    (self.geglu_alpha, self.geglu_alpha),
                     rnd="rn",
                     ftz=False,
                 )
@@ -1119,7 +1127,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 )
         else:
             for i in cutlass.range_constexpr(cute.size(tCompute)):
-                tCompute[i] = (acc_vec_up[i] + linear_offset) * silu_f32_geglu_scaled(acc_vec_gate[i], fastmath=True)
+                tCompute[i] = (acc_vec_up[i] + linear_offset) * silu_f32_scaled(acc_vec_gate[i], alpha=self.geglu_alpha, fastmath=True)
                 tCompute[i] = tCompute[i] * mProb
 
     @cute.jit
@@ -1161,23 +1169,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             for i in cutlass.range_constexpr(cute.size(tCompute)):
                 tCompute[i] = acc_vec_up[i] * silu_f32(acc_vec_gate[i], fastmath=True)
                 tCompute[i] = tCompute[i] * mProb
-
-    @cute.jit
-    def situglu_act(self, tCompute, acc_vec_up, acc_vec_gate, mProb, beta1, beta2):
-        beta1_rcp = cutlass.Float32(1.0 / self.situ_beta1)
-        beta2_rcp = cute.arch.rcp_approx(beta2)
-        beta_product = beta1 * beta2
-        for i in cutlass.range_constexpr(cute.size(tCompute)):
-            gate = acc_vec_gate[i]
-            up = acc_vec_up[i]
-            gate_tanh = cute.math.tanh(gate * beta1_rcp, fastmath=True)
-            up_tanh = cute.math.tanh(up * beta2_rcp, fastmath=True)
-            if cutlass.const_expr(self.situ_beta1 == 4.0):
-                # For a = tanh(gate / 4), sigmoid(gate) = 1/2 + a / (1 + a^2).
-                sigmoid = cutlass.Float32(0.5) + gate_tanh * cute.arch.rcp_approx(cutlass.Float32(1.0) + gate_tanh * gate_tanh)
-            else:
-                sigmoid = cute.arch.rcp_approx(cutlass.Float32(1.0) + cute.math.exp(-gate, fastmath=True))
-            tCompute[i] = beta_product * gate_tanh * sigmoid * up_tanh * mProb
 
     @cute.jit
     def srelu_act(self, tCompute, acc_vec, mProb):
@@ -2327,11 +2318,11 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                             acc_consumer_state.advance()
 
                     #
-                    # GeGLU clamp before C store
+                    # Clamp only after staging the raw pre-activation for backward.
                     #
                     if cutlass.const_expr(self.act_func == "geglu"):
-                        geglu_max_val = cutlass.Float32(7.0)
-                        geglu_min_val = cutlass.Float32(-7.0)
+                        geglu_max_val = cutlass.Float32(self.glu_clamp_max)
+                        geglu_min_val = cutlass.Float32(self.glu_clamp_min)
                         for i in cutlass.range_constexpr(cute.size(tTR_rAcc_up)):
                             tTR_rAcc_gate[i] = fmin(tTR_rAcc_gate[i], geglu_max_val)
                             tTR_rAcc_up[i] = fmin(tTR_rAcc_up[i], geglu_max_val)

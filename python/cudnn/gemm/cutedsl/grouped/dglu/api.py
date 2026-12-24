@@ -173,6 +173,7 @@ class GroupedGemmDgluSm100(APIBase):
 
     supports_glu_layouts = GLU_LAYOUTS
     supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")
+    supports_gate_then_up_activations = ("dswiglu", "dgeglu", "dsituglu")
     supports_gate_then_up_archs = ((10, 0), (10, 3), (10, 7))
     supports_gate_then_up_sf_fp8_dtype_overrides = ("e5m3",)
 
@@ -601,7 +602,7 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
             specialization; non-default dSiTU-GLU uses scalar FP32.
         m_aligned: M alignment (must be 256)
         discrete_col_sfd: Generate discrete col-major scale factor tensor
-        act_func: Activation function ("dswiglu", "dgeglu", or "dsituglu"; dSiTU-GLU requires SM100/SM103)
+        act_func: Activation function ("dswiglu", "dgeglu", or "dsituglu"; dSiTU-GLU requires SM100/SM103/SM107)
         linear_offset: Linear offset matching the forward GeGLU activation, i.e.
             the same value used by ``grouped_gemm_glu_wrapper_sm100`` so the
             backward gradients are mathematically consistent. Affects
@@ -1135,8 +1136,6 @@ def _normalize_dglu_call(
             raise ValueError(f"situ_beta1 must be finite and positive, got {call.situ_beta1}")
         if not math.isfinite(call.situ_beta2) or call.situ_beta2 <= 0.0:
             raise ValueError(f"situ_beta2 must be finite and positive, got {call.situ_beta2}")
-        if get_device_type() == "rubin":
-            raise NotImplementedError("Rubin grouped GEMM dGLU does not support dsituglu")
 
     is_dense = call.b_tensor is not None
     is_discrete = call.b_ptrs is not None
@@ -1263,8 +1262,8 @@ def _normalize_dglu_call(
     if call.act_func == "dsituglu":
         if detect_framework(call.a_tensor) != "torch":
             raise NotImplementedError("BF16 dsituglu requires torch tensors")
-        if (major, minor) not in ((10, 0), (10, 3)):
-            raise NotImplementedError(f"BF16 dsituglu requires SM100/SM103, found SM{capability}")
+        if (major, minor) not in ((10, 0), (10, 3), (10, 7)):
+            raise NotImplementedError(f"BF16 dsituglu requires SM100/SM103/SM107, found SM{capability}")
     if not has_tcgen05(major):
         raise RuntimeError(f"GroupedGemmDgluSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{capability}")
     return normalized, backend
@@ -1545,10 +1544,10 @@ def grouped_gemm_dglu_wrapper_sm100(
     ``glu_layout="gate_then_up"`` consumes canonical C and returns canonical
     gate/up halves in D, dbias and both D scale buffers. It is independent of
     the natural-rank tensor convention advertised by ``supports_canonical_layouts``.
-    On SM100/SM103, both branch orders support ``dswiglu``, ``dgeglu`` (including
-    clamped SwiGLU), and Torch ``dsituglu`` (with compile-time ``situ_beta1``
-    and ``situ_beta2``); on SM107, ``gate_then_up`` currently supports ``dswiglu`` only.
-    ``generate_h=True`` (MXFP8 dGLU on SM100/103, dSwiGLU on SM107) also returns ``h_tensor`` and
+    Both branch orders support BF16, MXFP8 and NVFP4 on SM100/103/107 with ``dswiglu``,
+    ``dgeglu`` (including clamped SwiGLU), and Torch ``dsituglu`` (with compile-time
+    ``situ_beta1`` and ``situ_beta2``).
+    ``generate_h=True`` (MXFP8 dGLU) also returns ``h_tensor`` and
     ``sfh_col_tensor``, the forward activation h column-quantized for the FC2 weight gradient.
     ``generate_d_col=False`` (block-scaled MXFP8 D) skips the column-quantized D: ``d_col_tensor`` and
     ``sfd_col_tensor`` are None and the other outputs are unchanged.
@@ -1826,6 +1825,7 @@ grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_archs = GroupedGemmDgluSm1
 grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_sf_fp8_dtype_overrides = GroupedGemmDgluSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 
 grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")
+grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_activations = GroupedGemmDgluSm100.supports_gate_then_up_activations
 
 
 def _check_backward_gpu(a_tensor) -> None:

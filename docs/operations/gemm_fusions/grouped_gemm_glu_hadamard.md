@@ -59,11 +59,12 @@ fused GEMM. The corresponding weight-scale atoms are loaded intact, with no
 shared-memory scale permutation. No global weight repacking or implicit
 padding is performed. `D`, `amax`, and `post_rht_amax` retain their usual meaning.
 
-This branch-storage option currently supports SwiGLU on SM100/103 with NVFP4
+Both layouts support SwiGLU, GeGLU (including clamped SwiGLU and clamped QGeGLU)
+and SiTU-GLU on SM100, SM103 and SM107 with NVFP4
 E2M1 inputs, E4M3 scales, `sf_vec_size=16`, and BF16 `C`/`D`. Each branch width
 must be divisible by 128. It uses `mma_tiler_mn=(256, 256)` and
 `cluster_shape_mn=(2, 1)` for both dense and discrete weights. The API advertises
-these limits through `supports_gate_then_up_precisions` and
+these limits through `supports_gate_then_up_activations`, `supports_gate_then_up_precisions` and
 `supports_gate_then_up_mma_tilers`.
 
 For canonical discrete weights, use `use_tmem_post_rht_amax=False`, the default
@@ -92,10 +93,11 @@ $$
 X[:, bG:(b+1)G] = \mathrm{prob} \cdot U_b \cdot \left(G_b \cdot \sigma(G_b)\right)
 $$
 
-For **GeGLU** (`act_func="geglu"`):
+For **GeGLU** (`act_func="geglu"`), let `g = min(G_b, glu_clamp_max)` and
+`u = clamp(U_b, glu_clamp_min, glu_clamp_max)`. Saved C remains unclamped.
 
 $$
-X[:, bG:(b+1)G] = \mathrm{prob} \cdot (U_b + 1) \cdot G_b \cdot \sigma(1.702 \cdot G_b)
+X[:, bG:(b+1)G] = \mathrm{prob} \cdot (u + \mathrm{linear\_offset}) \cdot g \cdot \sigma(\mathrm{geglu\_alpha} \cdot g)
 $$
 
 For **SiTU-GLU** (`act_func="situglu"`):
@@ -342,6 +344,10 @@ You may optionally pass a custom `sample_hadamard` / `hadamard_tensor`, but the 
   - Must equal the kernel fixed pad size `256`
 - `act_func: str`
   - Allowed values: `{"swiglu", "geglu", "situglu", "srelu"}`
+- Torch GeGLU parameters: `geglu_alpha` (sigmoid slope), `linear_offset` (added to the clipped up branch), `glu_clamp_min` and `glu_clamp_max`.
+  - Clamped QGeGLU defaults: `1.702, 1.0, -7.0, 7.0`, respectively.
+  - Clamped SwiGLU example: `1.0, 0.0, -10.0, 10.0`. If only the upper bound is specified, the lower bound is its negative.
+  - Pass the same parameters to `dgeglu` when consuming the saved C.
 - `situ_beta1: float`
   - Positive finite gate tanh scale for SiTU-GLU; default `4.0`
   - Compile-time specialized and included in the wrapper cache key
