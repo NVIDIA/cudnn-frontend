@@ -5163,6 +5163,15 @@ FUSED_FP8_SWAP_AB_UNIT_BOUND: Dict[Tuple[Tuple[int, int], int, int, int], int] =
 }
 
 
+# The half D128 swap-AB tile's form (the paged eight / sixteen live-column rendering), keyed (SM count, split): the most
+# grid units (batch x KV head) up to which the form leads the two launches. Same reading as FUSED_FP8_SWAP_AB_UNIT_BOUND.
+FUSED_D128_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
+    (148, 2): 256,
+    (148, 4): 128,
+    (148, 8): 64,
+}
+
+
 def _fused_fp8_swap_ab_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     """:func:`fused_selected` for a listed set of the D128 FP8 swap-AB tile (the SM100 or SM107 engine): its architecture
     contract's admission of the form, and at most :data:`FUSED_FP8_SWAP_AB_UNIT_BOUND` units for the part and the set's split."""
@@ -5230,7 +5239,8 @@ def fused_selected(facts, knobs: SdpaFwdKnobs, implementation: Optional[str] = N
     if declined is not None:
         return False
     units = int(facts.b) * (int(facts.h_q) // pack_g) * decode_d256_q_units(facts.s_q, pack_g, knobs.tile_m)
-    if units <= 0 or units > fused_cluster_bound(sm_count, split):
+    bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0) if tuple(padded_shape(facts)) == (128, 128) else fused_cluster_bound(sm_count, split)
+    if units <= 0 or units > bound:
         return False
     # A static property of the installed extension, not a device query: an older extension keeps every set unmarked, so a
     # default graph keeps the two-launch plan of its split instead of falling to another plan.
