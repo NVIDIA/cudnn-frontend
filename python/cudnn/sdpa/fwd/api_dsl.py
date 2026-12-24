@@ -379,6 +379,7 @@ _EARLY_Q_CC: frozenset[tuple[int, int]] = frozenset({(10, 0), (10, 3)})
 # above, (256, 256) this record -- so _load_sm100_kernel_module tests both.
 _SM100_DECODE_KERNEL_FILES = {
     (256, 256): "sm100/d256_f16_swap_ab/kernel.py",
+    (512, 512): "sm100/d256_f16_swap_ab/kernel.py",
 }
 # The Rubin (cc 10.7) sibling of the d256 decode tile: the same swap-AB body under
 # config_sm107.make_cfg_d256_decode (the Rubin SMEM-carveout and descriptor-window
