@@ -475,7 +475,9 @@ THD origins and dense packing/splits, including the bounded D192 single-CTA
 causal case and D256 sigmoid gate. Dense-Q page pools at exact D192/V128 run
 20561's D128-family body at its D192 flavor (two CTAs): replay, batch
 isolation (page 16, split 2, whole-group packing, an fp64 reference) and a warm
-stress of the refilled K/V ring pass on cc 10.7. Reference checks and replay/batch-byte
+stress of the refilled K/V ring pass on cc 10.7. 20562 packs a GQA group that does not divide its 128-row tile
+whole (dead tail rows): dense-Q page pools at G6 pass replay and batch isolation (page 16, split 2, an fp64 reference)
+on cc 10.7. Reference checks and replay/batch-byte
 checks pass on the qualified runtime; strict historical THD goldens are
 unavailable for that runtime. These identities preserve the existing math
 and do not promise equal bytes across split counts or softmax precisions.
