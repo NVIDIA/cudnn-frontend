@@ -715,8 +715,9 @@ definition), and concurrent-load replay.
 
 ### SM120 paged D576/V512 forward, shared K/V loads (2026-12-24 PT)
 
-The `sdpa_fwd_sm120_d512_paired` paged path copies each K/V tile with the first eight compute warps and publishes it
-through the K/V mbarriers; the copying warps refill a stage after the consumed barrier. The arithmetic is unchanged.
+The `sdpa_fwd_sm120_d512_paired` paged D576/V512 path copies each K/V tile with the first eight compute warps and publishes
+it through the K/V mbarriers; the copying warps refill a stage after the consumed barrier. The arithmetic is unchanged, and
+`test_sdpa_fwd_sm120_d512_paged_release_host_only.py` shows each stage load read before that barrier in the disassembly.
 `sdpa/frost/test_sdpa_fwd_d576_sm120.py::test_d576_paged_decode_refill_stress` runs a one-row decode over 64-token pages
 (128 packed query heads on one KV head, M64/N32) through the standalone API: FP16 unsplit at 192 sequences of up to 512 keys
 and BF16 split 4 at 48 sequences of up to 2048 keys, 384 thread blocks each. It compares O and Stats bytes after every launch
