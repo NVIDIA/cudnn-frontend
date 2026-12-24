@@ -392,6 +392,13 @@ _SPLIT_KV_SERIAL_COMBINE_COST = 0.1
 # ~1.1 us a 128-key tile on B300 against the bf16 decode tile's 0.36), so one
 # split of serial combine is a third as many tile units.
 _SPLIT_KV_SERIAL_COMBINE_COST_QUANTIZED = 0.03
+# cc 10.7 half d128 paged decode (_sm107_half_decode_split): a split's partials cost a tenth of the shared prices, so a small launch
+# splits past 16, and no partition keeps fewer than four KV tiles, which stops a short cache from over-splitting
+# (study sm107_d128_decode_split_partials_20261223).
+_SM107_DECODE_SPLIT = dict(
+    combine_floor=0.1 * _SPLIT_KV_COMBINE_FLOOR, combine_cost=0.1 * _SPLIT_KV_COMBINE_COST, serial_combine_cost=0.1 * _SPLIT_KV_SERIAL_COMBINE_COST, min_tiles=4
+)
+_SM107_DECODE_SPLIT_MAX_S_Q = 16
 # The S_q from which sm100/split_combine launches the serial combine; mirrors
 # its ``SQ <= ROWS_PER_BLOCK // 2`` routing (pinned by test_split_kv_heuristic).
 _SERIAL_COMBINE_MIN_SQ = 3
@@ -3340,7 +3347,27 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
         )
     if _sm100_half_decode_split(caps, facts, cga):
         return dict(_SM100_DECODE_SPLIT)
+    if _sm107_half_decode_split(caps, facts):
+        return dict(_SM107_DECODE_SPLIT)
     return {}
+
+
+def _sm107_half_decode_split(caps: Capabilities, facts) -> bool:
+    """cc 10.7 half d128 paged decode with dense Q on the timed part's SM count: S_q <= 16, causal (or one row), no window or sink, not
+    THD. The domain of _SM107_DECODE_SPLIT."""
+    return (
+        caps.sm_lo == 107
+        and not (caps.is_fp8 or caps.is_mxfp8 or facts.is_fp8 or facts.is_mxfp8)
+        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.device_sm_count == _SM107_MEASURED_SMS
+        and facts.has_paged_kv
+        and not facts.thd
+        and facts.window_left is None
+        and not facts.has_sink
+        and (facts.causal or facts.s_q == 1)
+        and facts.s_q <= _SM107_DECODE_SPLIT_MAX_S_Q
+    )
 
 
 def _sm100_fp8_paged_decode_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
@@ -3769,6 +3796,9 @@ def _split_points(
     if unsplit_knobs is not None:
         unsplit_pack_g = _pack_gqa_group(caps, facts, unsplit_knobs.tile_m, unsplit_knobs.pack_gqa)
     overrides = _split_model_overrides(caps, facts, tile_m, pack_g, cga, tile_n)
+    serial_combine_cost = overrides.pop(
+        "serial_combine_cost", _SPLIT_KV_SERIAL_COMBINE_COST_QUANTIZED if (facts.is_fp8 or facts.is_mxfp8) else _SPLIT_KV_SERIAL_COMBINE_COST
+    )
     if _sm100_fp8_swap_ab_split(caps, facts, cga, pack_g):
         # The swap-AB decode body keeps SM100_FP8_SWAP_AB_RESIDENT_CTAS CTAs per SM.
         overrides["ctas_per_sm"] = SM100_FP8_SWAP_AB_RESIDENT_CTAS
@@ -3793,7 +3823,7 @@ def _split_points(
             unsplit_launch=unsplit_launch,
             **overrides,
             serial_combine=facts.s_q >= _SERIAL_COMBINE_MIN_SQ,
-            serial_combine_cost=_SPLIT_KV_SERIAL_COMBINE_COST_QUANTIZED if (facts.is_fp8 or facts.is_mxfp8) else _SPLIT_KV_SERIAL_COMBINE_COST,
+            serial_combine_cost=serial_combine_cost,
         )
 
     split = _sm80_d256_decode_split_choice(facts, tile_m, tile_n, pack_g, sm_count) if _sm80_d256_decode_split(caps, facts, tile_m) else _choose(physical=True)
