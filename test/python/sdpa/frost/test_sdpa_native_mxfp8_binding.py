@@ -57,6 +57,7 @@ def _fixture(thd=False, d=128, dv=128, split=1, output="bfloat16", carrier="uint
     return s, facts, frames, combined, roles
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("scale_count", [2, 3])
 def test_native_mxfp8_rejects_per_tensor_mla_width(scale_count):
@@ -75,6 +76,7 @@ def _execute(s, facts, roles, thd, workspace=0x50000000):
     return s.native.execute(pack, indices, 17, workspace=workspace)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd,split", [(False, 1), (False, 4), (True, 1)])
 @pytest.mark.parametrize("d,dv", [pytest.param(128, 128, marks=pytest.mark.L0), (192, 128), (256, 256), (512, 512)])
 @pytest.mark.parametrize("output", ["bfloat16", "float8_e4m3fn"])
@@ -95,6 +97,7 @@ def test_mxfp8_native_actual_host_frames(thd, split, d, dv, output, carrier):
             assert combined.pop() == tail
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd", [False, True])
 @pytest.mark.parametrize("role", ["sf_q", "sf_k", "sf_v"])
 @pytest.mark.parametrize("kind", ["missing", "device", "alignment", "null", "span", "hole", "overlap", "negative", "workspace", "amax"])
@@ -123,6 +126,7 @@ def test_mxfp8_current_scale_rejection_precedes_writes(thd, role, kind, monkeypa
     assert frames == combined == writes == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd", [False, True])
 @pytest.mark.parametrize("kind", ["int64_product", "int64_address", "tile_count"])
 def test_mxfp8_wide_geometry_rejects_without_launch(thd, kind):

@@ -67,11 +67,13 @@ def _verdict(out: str) -> str:
     return verdict[0]
 
 
+@pytest.mark.cpu_only_test
 def test_sample_skips_by_name_without_a_cuda_device(monkeypatch, capsys):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert _run_sample(capsys).splitlines() == ["[26] SKIP  needs a CUDA GPU"]
 
 
+@pytest.mark.cpu_only_test
 def test_sample_skips_by_version_without_the_entry(monkeypatch, capsys):
     """A released package next to a newer checkout of the samples: the sample names the version it found, before any device work."""
     sample = _load_sample()

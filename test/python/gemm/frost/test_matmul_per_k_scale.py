@@ -167,6 +167,7 @@ def test_frost_per_k_graph_and_render(options, cta_group, swapped):
                 )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "options,change,reason",
     [
@@ -183,6 +184,7 @@ def test_frost_per_k_capability_not_ir(options, change, reason):
     assert reason in select_template(chain, _config())._other_reject(chain, _config())
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("side", ("a", "b"))
 def test_frost_direct_per_k_ir_still_requires_k_major(side):
     chain = analyze(_graph(side=side)[0])
@@ -190,6 +192,7 @@ def test_frost_direct_per_k_ir_still_requires_k_major(side):
     assert "K-major" in select_template(chain, _config())._other_reject(chain, _config())
 
 
+@pytest.mark.cpu_only_test
 def test_frost_per_k_ir_rejects_invalid_broadcast():
     chain = analyze(_graph()[0])
     with pytest.raises(ValueError, match="mainloop-only"):
@@ -200,6 +203,7 @@ def test_frost_per_k_ir_rejects_invalid_broadcast():
         replace(chain.aux_tensors[0], reduction_axis=None)
 
 
+@pytest.mark.cpu_only_test
 def test_frost_aux_symbolic_shape_contract():
     # Equal and unit extents cannot identify a logical GEMM axis by value.
     cases = [
@@ -426,6 +430,7 @@ compiled = cute.compile(entry, fake_data, fake_scale, fake_data, options="--enab
         torch.testing.assert_close(out, ref, atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("side", ("a", "b"))
 def test_frost_strided_per_k_uses_coordinate_loading(side):
     """A failed vector-load optimization is not a broadcast semantic rejection."""

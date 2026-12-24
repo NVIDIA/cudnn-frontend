@@ -31,9 +31,10 @@ General (unnumbered):
   `length + page_size - 1` (it leaves Int32 near INT32_MAX); `cute.ceil_div(Int32, Int32)` can fail with an illegal
   `cute.derefine` on CuTe DSL 4.8. Detector: page8 case in
   `TestNativeSingleQPaged`. For an opaque compiler failure, retain the module after the failing pass with line info.
-- **Backward band narrowing.** When narrowing a backward owner's mask flags with `dataclasses.replace`, pass
-  `band=None` so `BandSupport` is recomputed. The band matrix samples each owner's real non-mask domain. Detectors:
-  `test_every_row_carries_a_normalized_band_support`, `test_unmasked_baseline_is_accepted_by_every_row`.
+- **Band narrowing.** When narrowing an owner's mask flags with `dataclasses.replace`, pass `band=None` so
+  `BandSupport` is recomputed. Clear an inherited `thd_band` if the new owner lacks that specialization.
+  Detectors include `test_every_row_carries_a_normalized_band_support`, `test_unmasked_baseline_is_accepted_by_every_row`
+  and `test_sm90_multi_q_band_by_layout`.
 
 **Rule S1 — Respect the declared Stats (LSE) packing: packed and explicitly padded Stats are different contracts.**
 
@@ -583,6 +584,17 @@ Backward (d512 stage 2):
 - SM80 THD compiles explicitly for `sm_80` (`test_graph_thd_targets_nonzero_ordinal_a100`). After compiling
   `score_sign`, launch with `config_sm80.kernel_scale`; zero is a logical zero scale
   (`test_graph_thd_nonpositive_scale_and_replay`).
+- A kernel that multiplies a masked score by a runtime scale fills the mask with the infinity that scale turns into
+  `-inf`, or masks after scaling: `-inf * negative` is `+inf` and `-inf * 0` is NaN. At a zero scale, set the live
+  scores to zero and leave the fill unscaled, or zero the probability after the exponential; a small positive
+  multiplier in place of zero keeps a large finite score live. Run a negative and a zero scale over every mask path
+  (diagonal, window, padding, partial last key tile), and the zero scale with a score near the FP32 maximum.
+  Run them on every geometry an adapter compiles the body for: a declaration check can decline a sign the kernel
+  serves (`test_wide_dense_nonpositive_scale_matches_fp64`).
+  Detectors: `test_sdpa_bwd_dsl_sm120_nonpositive_scale`,
+  `test_sdpa_bwd_dsl_sm120_zero_scale_ignores_score_magnitude`. A
+  backend engine with this defect gets an engine guard and its re-measuring detector
+  (`NONPOSITIVE_SCALE_NAN_FIXED_IN` in `fwd/backend_guard.py` and `bwd/backend_guard.py`).
 - **SM120 shared-memory ownership.** A paged producer that zero-fills invalid rows does not also run compute-warp tail
   sanitation; one warp owns zero fill, then sync before PV. Per-thread `cp.async` publishes with
   `cp_async_mbarrier_arrive(noinc=True)`. Prefill keeps producer commit/wait-group completion (the K-only exception in

@@ -17,6 +17,7 @@ pytestmark = [pytest.mark.L0, requires_dsl]
 _ENGINE = "sdpa_bwd_sm107_d192"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d,dv", [(192, 128), (128, 128), (192, 192), (256, 128), (256, 256)])
 @pytest.mark.parametrize("thd", [False, True])
 def test_exact_pair_admission(monkeypatch, d, dv, thd):
@@ -27,11 +28,13 @@ def test_exact_pair_admission(monkeypatch, d, dv, thd):
     assert (reason is None) == ((d, dv) == (192, 128)), reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (12, 0)])
 def test_other_architectures_decline(monkeypatch, cc):
     assert _decline_reason(monkeypatch, engine=_ENGINE, cc=cc, d=192, d_v=128) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("thd", [False, True], ids=["dense", "thd"])
 def test_decode_declines_before_lowering(monkeypatch, dt, thd):
@@ -42,6 +45,7 @@ def test_decode_declines_before_lowering(monkeypatch, dt, thd):
     assert reason is not None and "decode" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_stable_slot_offered_behind_the_backend():
     from cudnn.engines.manifest import MANIFEST
     from cudnn.sdpa.bwd.heuristics import TRAIL_ONLY_ROWS

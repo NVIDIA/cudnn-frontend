@@ -8,7 +8,7 @@ import pytest
 from cudnn.sdpa.fwd.backend_guard import backend_engine_guard
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _facts(**changes):

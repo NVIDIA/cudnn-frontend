@@ -433,6 +433,7 @@ def test_unknown_size_workspace_refuses_to_measure_its_tail():
 # --- seeding a padded reduction output, which the engine owns ----------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "shape,stride,want",
     [
@@ -453,6 +454,7 @@ def test_a_layout_collapses_to_the_runs_a_memset_can_cover(shape, stride, want):
     assert collapse_layout(shape, stride) == want
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "shape,stride",
     [

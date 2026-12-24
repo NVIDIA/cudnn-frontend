@@ -8,6 +8,7 @@ from conv_family_test_utils import assert_explicit_opt_in, assert_decline_before
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 def test_small_dense_is_explicit_opt_in(monkeypatch):
     assert_explicit_opt_in(FAMILY, monkeypatch)
 

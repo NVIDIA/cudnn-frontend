@@ -9,6 +9,15 @@ KERNEL_FILE = "sm100/d256_f16_lookahead/kernel.py"
 QUERY_TILE = 128
 CGA = 2
 
+# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit): a plan serves any sign.
+RUNTIME_SCALE_SIGN = True
+
+
+def packs_whole_group(group: int, *, thd: bool, paged: bool, batch_invariant: bool, epilogue_gate: bool) -> bool:
+    """Whether PackGQA packs ``group`` whole on a paged THD launch although it does not divide the 128-row tile (3, 5, 6, 7,
+    ...): each tile holds 128 // G tokens and its last 128 % G rows stay dead. Other graphs pack the largest divisor of the tile."""
+    return thd and paged and not batch_invariant and not epilogue_gate and 1 < group < QUERY_TILE and QUERY_TILE % group != 0
+
 
 def mismatch(facts, knobs):
     if knobs is not None and knobs.tile_m not in (None, QUERY_TILE):

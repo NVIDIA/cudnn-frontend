@@ -117,6 +117,7 @@ def _render(tmp_path, chain, **fields):
 
 
 # ------------------------------------------------------------------------------------------------------------ host (no GPU)
+@pytest.mark.cpu_only_test
 def test_dkv_accum_domain_is_typed():
     """The vocabulary, the default, the resolver's declines BY NAME, the record default on the adapter, the Constexpr it folds to."""
     from cudnn.sdpa.bwd.api_dsl_sm100_d128 import SdpaBwdDslSm100D128
@@ -134,6 +135,7 @@ def test_dkv_accum_domain_is_typed():
             dkv_accum_fp32(bad)
 
 
+@pytest.mark.cpu_only_test
 def test_dkv_accum_config_is_the_truth():
     """Every number the fp32 store path uses is a config field: the 1-CTA body's four [M x DQ_BOX] fp32 slices fill exactly the 64 KiB ALIAS slab
     (= one fp32 [M x D] tile); the pair body's four slots are the dV / dK bf16 staging bytes re-cut (K2's two halves + ds_own(rank) + XCHG),
@@ -164,6 +166,7 @@ def test_dkv_accum_config_is_the_truth():
         assert thd_fp32_accum_bytes(2048, kv_heads) <= 2048 * heads * 128 * PARTIAL_ITEMSIZE  # the fp32 accumulator fits the partial region
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("chain", ["1cta", "pair"])
 def test_dkv_accum_default_renderings_are_unchanged_and_bf16_partials_named_is_the_default(tmp_path, chain):
@@ -174,6 +177,7 @@ def test_dkv_accum_default_renderings_are_unchanged_and_bf16_partials_named_is_t
     assert census_default["ENTRY_FOLD"] > 0 and census_named["ENTRY_FOLD"] > 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("chain", ["1cta", "pair"])
 def test_dkv_accum_fp32_renders_for_sm_100a_with_the_documented_census(tmp_path, chain):
@@ -184,6 +188,7 @@ def test_dkv_accum_fp32_renders_for_sm_100a_with_the_documented_census(tmp_path,
     assert default["ENTRY_FOLD"] > 0 and fp32["ENTRY_FOLD"] == 0, (default, fp32)
 
 
+@pytest.mark.cpu_only_test
 def test_dkv_accum_declines_by_name_at_the_pair_chain_entry():
     """A value outside the domain and the one unbuilt combination (``fp32_reduce`` under ``warp_roles = "16w_fa4"``) decline BY NAME at the pair
     chain's compile_host before any trace."""
@@ -203,6 +208,7 @@ def _code_lines(text):
     return [ln.split("#")[0].rstrip() for ln in text.splitlines() if ln.split("#")[0].strip() and not ln.strip().startswith("@")]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_dkv_accum_fp32_store_path_credits_the_ring_after_the_dv_reads():
     """SOURCE assertion (the audit's rows): the 1-CTA store path issues the dV slices, then ``tma_store_wait`` -> the ``dq_empty[i].arrive()``

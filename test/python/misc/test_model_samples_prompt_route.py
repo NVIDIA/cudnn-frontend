@@ -115,8 +115,8 @@ def _on_provider_rows(session):
 
 def _routed(sequences, capacity, stack="reference", kernels=False, **more):
     """A session of the tiny model on route ``prompt-pass`` on the CPU, loaded: of the reference stack, or of ``stack``.
-    ``kernels``: its decode step is on provider rows (``_on_provider_rows``); its passes are the reference chains
-    they are on every stack."""
+    ``kernels``: its decode step is on provider rows (``_on_provider_rows``); its passes stay on reference chains
+    alone: on the CPU no kernel row of a pass serves."""
     from model_samples import Session, TextIO
 
     model = _tiny_model()
@@ -200,12 +200,48 @@ def _starting(lines, start):
 
 
 # ---------------------------------------------------------------------- the flag
+def _the_copies_of_the_route(monkeypatch):
+    """What the help text says of the bf16 copies a run on the route keeps beside what its stack holds, with the 27B model:
+    its sentences, their figures counted here as the memory sentence counts them -- the published geometry, the plans
+    of a session on each route on stated device facts, per stack and GPU class -- and rounded to the GiB.  A row of a
+    pass that takes a block off its chain, or puts one back, changes these figures and so the text."""
+    import model_samples
+    from model_samples import blocks
+    from model_samples.qwen_dense import QwenDense
+
+    full, classes = QwenDense(), ((10, 0), (10, 3), (10, 7))
+    text = model_samples.TextIO.synthetic(full.geometry.vocab)
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+
+    def more(stack, cc):
+        monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls(cc, "stated device", 148, 0, 200 << 30)))
+        held = []
+        for route in (ROUTE, "decode-step"):
+            session = model_samples.Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=route)
+            session.plan_table()
+            held.append(full.memory_bytes(1, 600, **session._kept(), **session._paged()))
+        return (held[0] - held[1]) / (1 << 30)
+
+    counted = {(stack, cc): more(stack, cc) for stack in ("native", "fe-entries", "fe-cublas") for cc in classes}
+    assert all(counted[stack, (10, 3)] == counted[stack, (10, 7)] for stack in ("native", "fe-entries")), "one figure for the two classes named together"
+    assert not any(counted["fe-cublas", cc] for cc in classes), "the stack that holds a copy of every weight keeps none more"
+    assert all(counted[stack, (10, 0)] < counted[stack, (10, 3)] for stack in ("native", "fe-entries")), "fewer where more blocks of a pass have rows"
+    native, entries = (tuple(round(counted[stack, cc]) for cc in ((10, 0), (10, 3))) for stack in ("native", "fe-entries"))
+    return (
+        f"with the 27B checkpoint about {native[0]} GiB more on the stack native on compute capability 10.0 and about {native[1]} GiB on 10.3 and 10.7",
+        f"on the stack fe-entries about {entries[0]} GiB and about {entries[1]} GiB",
+        "none on the stack fe-cublas, which holds a copy of every weight",
+    )
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatch, capsys):
     """``--prompt-route``: the routes are the helper layer's, the default is ``decode-step`` -- a run that does not name the
     flag is the run it always was -- and the ``--help`` text says what the other route is, what serves a pass, what a
-    run on it holds and what it is not for.  A route that is not one of the two, and the route with draft tokens, are
-    usage errors that name what was asked."""
+    run on it holds, the bf16 copies it keeps per stack and GPU class as the memory sentence counts them, and what it
+    is not for.  A route that is not one of the two is a usage error that names what was
+    asked.  The route with draft tokens is taken: what it does not serve of such a run is the session's to refuse."""
     import run_options
     from model_samples import loop
 
@@ -222,9 +258,9 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
         return capsys.readouterr().err.splitlines()[-1].split(": error: ", 1)[1]
 
     assert "argument --prompt-route: invalid choice: 'chunks'" in usage(["--prompt-route", "chunks"])
-    refused = "--prompt-route prompt-pass: not with draft tokens; the prompt of such a run goes through the decode step, each step but the first behind "
-    assert usage([*ROUTED, "--draft-tokens", "2"]) == refused + "one pass of the drafter"
-    assert usage([*ROUTED, "--speculative-config", '{"method": "mtp", "num_speculative_tokens": 2}']).startswith(refused)
+    drafted = sample._arguments([*ROUTED, "--draft-tokens", "2"])
+    assert drafted.drafting and drafted.prompt_route == ROUTE, "the route with draft tokens: taken"
+    assert sample._arguments([*ROUTED, "--speculative-config", '{"method": "mtp", "num_speculative_tokens": 2}']).prompt_route == ROUTE
     assert sample._arguments(["--prompt-route", "decode-step", "--draft-tokens", "2"]).drafting, "the default route, named: the run with draft tokens"
     # how many prompt tokens the pass check of a run holds: unset (the program's rule), a count from 2, or all of them -- with the route alone
     assert sample._arguments(ROUTED).pass_check_tokens is None and sample._arguments([]).pass_check_tokens is None
@@ -241,17 +277,21 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
     assert stop.value.code == 0 and "--prompt-route{decode-step,prompt-pass}" in text
     for sentence in (
         "decode-step (default): one decode step per prompt token.",
-        "prompt-pass: prompt passes over chunks of every sequence, each block of a pass a reference chain but the recurrence of a linear-attention "
-        "layer, which cuDNN Frontend's operation serves on compute capability 10.0 in the provider stacks: the route states no speed",
+        "prompt-pass: prompt passes over chunks of every sequence, each block of a pass a reference chain but two where a row of the printed table "
+        "serves them on compute capability 10.0 (the recurrence of a linear-attention layer on cuDNN Frontend's operation in the provider stacks, "
+        "the attention layer one kernel call in the stacks native and fe-entries): the route states no speed",
         "its tokens can differ from the default route's on a provider stack",
         "the run holds its passes against decode steps of the reference stack in its last line (--pass-check-tokens)",
-        'see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
+        'see "The prompt pass" in samples/models/qwen_dense/README.md.',
+        "With draft tokens the drafter is called once behind every pass, on reference chains, and the run also holds its draft tokens against those "
+        "behind decode steps of its own stack: gated on reference chains, reported where a block runs on a kernel",
         "--pass-check-tokens N|all",
         "the prompt tokens the pass check holds, the first N (from 2) or all of them (default: the whole prompt of the seeded run, the first 64 prompt "
-        "tokens with --model); the check costs a decode step of the reference stack per held token and sequence",
+        "tokens with --model); the check costs a decode step of the reference stack per held token and sequence; with draft tokens the draft check "
+        "holds the same tokens, at a decode step of the run's own stack and a pass of the drafter per held token",
         "unless --prompt-route prompt-pass feeds it in prompt passes",
-        "A run on that route keeps a bf16 copy of every weight a pass multiplies on beside what its stack holds",
-        "about 51 GiB of bf16 copies more on the stack native",
+        "A run on that route keeps a bf16 copy of every weight a reference chain of a pass multiplies on beside what its stack holds",
+        *_the_copies_of_the_route(monkeypatch),
     ):
         assert "".join(sentence.split()) in text, sentence
     assert (MODELS / "qwen_dense" / "README.md").read_text().count("\n## The prompt pass\n") == 1, "the section the help text points at"
@@ -263,6 +303,7 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
     assert not any("".join(limit.split()) in text for limit in limits), "a limit of a pass written into the help text"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_what_the_route_does_not_serve_is_an_error_line_before_the_plan(monkeypatch, capsys):
     """One sequence more than the route serves -- a page of every sequence no longer fits the rows of a pass: the session's
@@ -282,6 +323,7 @@ def test_what_the_route_does_not_serve_is_an_error_line_before_the_plan(monkeypa
     assert code == 1 and f"got sequences={2 * most}" in lines[-1] and not any(line.startswith("served by ") for line in lines)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_only_a_refusal_of_the_route_is_printed_under_the_flag(monkeypatch, capsys):
     """What route ``prompt-pass`` does not serve is refused by a type of its own (``loop.RouteRefused``, a ``ValueError``), and
@@ -316,6 +358,7 @@ def test_only_a_refusal_of_the_route_is_printed_under_the_flag(monkeypatch, caps
 
 
 # ---------------------------------------------------------------------- the pass check
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_pass_check_holds_the_passes_of_a_run_against_decode_steps_of_the_reference_stack():
     """``tie_out.pass_checks`` on a loaded session of the route: it builds the session of decode steps itself, on the
@@ -353,6 +396,7 @@ def test_the_pass_check_holds_the_passes_of_a_run_against_decode_steps_of_the_re
         tie_out.pass_checks(decode, prompts)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_pass_check_of_a_provider_stack_gates_every_byte_line(monkeypatch):
     """Where the decode step of the session is on kernels -- by its plan, not by the name of its stack -- a part of one token
@@ -402,6 +446,7 @@ def test_the_pass_check_of_a_provider_stack_gates_every_byte_line(monkeypatch):
         assert whole.lines[1].endswith("a prompt of 65 tokens fed as 64 tokens + 1 decode step; 3 layers)")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_bound_of_the_pass_check_is_a_stated_limit(monkeypatch):
     """What a bounded pass check does not see, pinned as that.  Sixteen sequences of 130 tokens are two passes of 64 tokens
@@ -430,6 +475,7 @@ def test_the_bound_of_the_pass_check_is_a_stated_limit(monkeypatch):
 
 
 # ---------------------------------------------------------------------- the verdict of a run
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_run_on_the_route_counts_its_pass_check_into_its_own_verdict(monkeypatch, capsys):
     """``main()`` on the CPU, the seeded run on the reference stack at one and at two sequences.  On the route every count says
@@ -485,6 +531,7 @@ def test_a_run_on_the_route_counts_its_pass_check_into_its_own_verdict(monkeypat
     assert _starting(plain, "[00] seeded weights: the output is not language; ids hash ") == hashed, "the same tokens by either route"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_flag_sets_how_many_prompt_tokens_the_pass_check_of_a_run_holds(monkeypatch, capsys):
     """``--pass-check-tokens`` under ``main()``, the seeded run on the reference stack.  Without the flag the seeded run holds its
@@ -563,6 +610,7 @@ def _planted(monkeypatch, defect):
     return failing
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("defect", list(WRONG_PASSES))
 def test_a_planted_pass_defect_fails_the_runs_own_verdict(monkeypatch, capsys, defect):
@@ -592,6 +640,7 @@ def test_a_planted_pass_defect_fails_the_runs_own_verdict(monkeypatch, capsys, d
     assert sum(line.endswith("    FAIL") for line in lines) == 1, "one line fails: the one that names the item"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_pass_that_keeps_no_chosen_ids_fails_the_line_of_the_first_new_token():
     """A pass that leaves the state without the ids it chose: the comparison does not stop on the missing tensor, it fails
@@ -618,6 +667,7 @@ def test_a_pass_that_keeps_no_chosen_ids_fails_the_line_of_the_first_new_token()
     assert tie_out.pass_checks(session, prompts).ok, "the same session without the defect"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_same_value_that_is_not_finite_on_both_sides_fails_its_line_on_the_reference_stack():
     """Equal bytes are no pass where they hold a value that is not finite.  The same NaN or infinity behind the prompt in
@@ -687,6 +737,7 @@ def _route_of_a_run(lines, calls):
     return reported
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_run_that_takes_another_route_than_it_was_asked_for_fails_by_name(monkeypatch, capsys):
     """Wrong routes under ``main()``, each failing for the reason it names.  A run reads its route off its session: with the
@@ -724,6 +775,7 @@ def test_a_run_that_takes_another_route_than_it_was_asked_for_fails_by_name(monk
         assert route([]) == ROUTE, "and off a default run that took it"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_routed_run_that_feeds_other_parts_than_the_rule_fails_its_parts_line(monkeypatch, capsys):
     """A session of the route whose prompt is cut into other parts than the route's rule -- here every token a part of its
@@ -743,6 +795,7 @@ def test_a_routed_run_that_feeds_other_parts_than_the_rule_fails_its_parts_line(
     assert " decode steps; 3 layers)" in lines[start], "the first line of the comparison names what the prompt was fed as"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_pass_check_whose_decode_side_is_fed_by_the_route_is_refused(monkeypatch):
     """The blind spot the pass check is there for: a comparison whose other side feeds the prompt by the route as well holds a
@@ -759,12 +812,14 @@ def test_a_pass_check_whose_decode_side_is_fed_by_the_route_is_refused(monkeypat
 
 
 # ---------------------------------------------------------------------- the sentences
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_what_a_run_says_of_a_prefill_kernel_follows_the_plan_of_the_pass(monkeypatch):
     """The first-token line before the load, by route, and where its words about a prefill kernel come from.  On route
     ``decode-step`` it counts decode steps and says that this route has no prefill kernel.  On route ``prompt-pass`` it
     names the parts of every prompt and what serves the blocks of a pass, read from the plan of the pass
-    (``Session.pass_blocks``): every block a reference chain today.  A row of a pass that leaves its chain changes
+    (``Session.pass_blocks``): in this test's session, of the reference stack, every block a reference chain.  A row
+    of a pass that leaves its chain changes
     the sentence without a change of it -- and not what the sentence is for: one kernel row beside chains, or a
     library call over a copy, leaves blocks of the pass on fallback rows, and the class of the run's record stays
     ``orientation`` until the last of them is gone."""
@@ -855,6 +910,7 @@ def _decode_session():
     return Session(model, TextIO.synthetic(model.geometry.vocab), sequences=1, stack="reference", device="cpu", capacity=16)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_performance_mode_names_the_route_and_judges_timed_positions():
     """The pieces of the performance mode that follow the route.  The protocol line counts the decode steps of the stack: on

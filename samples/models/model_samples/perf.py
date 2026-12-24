@@ -532,7 +532,7 @@ def record_class(
     checks: str,
     others: str = "other processes not observed",
     clocks: Sequence[str] = ("clocks not observed",),
-    passes: str = "",
+    passes: Sequence[str] = "",
 ) -> Tuple[str, List[str]]:
     """``(class, reasons)`` of a run, the reasons in the order of the conditions.  A run is ``controlled`` only when every
     condition was observed by the run itself; each argument is a condition, or the reason it is not met (``""``: met):
@@ -541,7 +541,7 @@ def record_class(
     all hold; ``others`` -- why the run cannot say it had the GPU alone; ``clocks`` -- every reason for which its clocks
     are not a controlled run's (one reason, or several); ``passes`` -- of a run whose prompt is fed in prompt passes,
     why its time to first token is no figure of record (``PASS_FALLBACK_ROWS``: a block of a pass is on a fallback
-    row)."""
+    row; one reason, or several)."""
     reasons = [
         "reduced model" if reduced else "",
         "fallback rows present" if fallback_rows else "",
@@ -549,7 +549,7 @@ def record_class(
         checks,
         others,
         *([clocks] if isinstance(clocks, str) else clocks),
-        passes,
+        *([passes] if isinstance(passes, str) else passes),
     ]
     reasons = [reason for reason in reasons if reason]
     return (ORIENTATION if reasons else CONTROLLED), reasons
@@ -561,8 +561,9 @@ PASS_FALLBACK_ROWS = "blocks of a prompt pass on fallback rows"
 
 
 def passes_reason(blocks) -> str:
-    """The ``passes`` condition of ``record_class`` for a run whose pass has ``blocks`` (``Session.pass_blocks``; ``None`` on route
-    ``decode-step``): ``PASS_FALLBACK_ROWS`` while one of them is on a fallback row, ``""`` once a kernel row serves every block."""
+    """The ``passes`` condition of ``record_class`` for a run whose passes have ``blocks`` (``Session.fed_blocks`` of the parts
+    of its prompt; ``None`` on route ``decode-step``): ``PASS_FALLBACK_ROWS`` while one of them is on a fallback row, ``""``
+    once a kernel row serves every block."""
     return PASS_FALLBACK_ROWS if pass_fallbacks(blocks) else ""
 
 
@@ -706,7 +707,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     lines += [" " * 22 + f"token-to-token interval: {prefix}median {interval['median']:.3f}, p90 {interval['p90']:.3f}, p99 {interval['p99']:.3f} ms"]
     prompt = protocol["prompt"]["tokens"]
     route = f"({prompt} decode steps: route decode-step, no prefill kernel)"
-    if protocol["prompt"].get("route") == PROMPT_PASS:  # the route, how many passes, the parts, and what the plan of a pass says serves its blocks
+    if protocol["prompt"].get("route") == PROMPT_PASS:  # the route, how many passes, the parts, and what served the blocks of those passes
         blocks, parts = protocol["prompt"]["pass_blocks"], protocol["prompt"]["parts"]
         fed = fed_text(protocol["prompt"]["passes"], protocol["prompt"]["decode_steps"])
         route = f"(route {PROMPT_PASS}: {fed if fed == parts else f'{fed}, {parts}'}; {pass_blocks_text(blocks)}"
@@ -951,9 +952,10 @@ def run(
     prompt: the judged positions are timed positions (``judged_positions(routed=True)``), and behind the checks the
     run holds its passes against decode steps of the reference stack (``tie_out.pass_checks``, on the whole prompt
     or on its first ``pass_tokens`` tokens) -- a line of that check that fails ends the run as a failed check does:
-    nothing is timed, no file.  The file and the screen name the route, the parts and the blocks of a pass by what
-    serves them (``Session.pass_blocks``); while one is on a fallback row -- a reference chain, a library call over a
-    copy -- the run's class is ``orientation`` (``PASS_FALLBACK_ROWS``)."""
+    nothing is timed, no file.  The file and the screen name the route, the parts and the blocks of the passes of
+    those parts by what served them (``Session.fed_blocks``: read from the plan of each part that ran, not from the
+    full chunk's, whose table the run prints before the load); while one is on a fallback row -- a reference chain,
+    a library call over a copy -- the run's class is ``orientation`` (``PASS_FALLBACK_ROWS``)."""
     import torch
 
     routed = session.prefill_route == PROMPT_PASS
@@ -1050,7 +1052,7 @@ def run(
         if not passes.ok:  # as a check that fails: its lines, and nothing is timed; no file
             say("\n".join([*before.lines, *passes.lines]))
             return Outcome(False, before.judged, "", produced, peaks=peaks)
-    pass_blocks = session.pass_blocks()  # the blocks of a pass by what serves them, from the plan of the pass; None on route decode-step
+    pass_blocks = session.fed_blocks(parts)  # what served the blocks of the passes that fed the prompt, from the plan of each part; None on route decode-step
 
     # phases 5 to 7: settle, the warm-up request, the timed requests -- nothing but the step inside, and no profiler pass so far
     say(
@@ -1232,7 +1234,7 @@ def run(
                 "passes": fed_counts(parts)[0] if routed else 0,  # the prompt passes that feed the prompt of a request: none on route decode-step
                 "decode_steps": fed_counts(parts)[1] if routed else prompt_tokens,  # and the decode steps: every token on route decode-step
                 "parts": parts_text(parts) if routed else None,  # of a prompt fed in prompt passes: a part of two tokens or more is one pass
-                "pass_blocks": pass_blocks,  # of a prompt fed in prompt passes: the blocks of a pass by what serves them (kernels, copies, chains)
+                "pass_blocks": pass_blocks,  # of a prompt fed in prompt passes: the blocks of its passes by what served them (kernels, copies, chains)
             },
             "first_timed_position": prompt_tokens,
             "last_timed_position": prompt_tokens + protocol.steps - 1,

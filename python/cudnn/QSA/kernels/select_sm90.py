@@ -71,7 +71,7 @@ def _view(cta_smem, offset, dtype, count, alignment=16):
 
 # ---------------------------------------------------------------------------
 # Warp-MMA fallback scorer (short decode rows, >65535 batch, or unaligned kbar)
-# TODO: Retire this fallback once the WGMMA scorer adds grid.z K-splitting, batch striding, and a unified kbar alignment policy.
+# TODO: Retire this fallback once the WGMMA scorer adds batch striding and a unified kbar alignment policy.
 # ---------------------------------------------------------------------------
 
 
@@ -432,7 +432,9 @@ def frost_qsa_select_score_wgmma_sm90(
     ltid = tid % _WG_THREADS
     lwarp = cute.arch.make_warp_uniform(ltid // 32)
     lane = ltid % 32
-    tile_x, batch_z, _ = cute.arch.block_idx()
+    tile_x, batch_z, split = cute.arch.block_idx()
+    first_tile = I32(split) if cutlass.const_expr(pos is not None) else 0
+    tile_step = I32(cute.arch.grid_dim()[2]) if cutlass.const_expr(pos is not None) else 1
     grid_x = I32(cute.arch.grid_dim()[0])
 
     cta_smem = cutlass.Array(cutlass.Uint8, smem_bytes, alignment=1024, space=cutlass.AddressSpace.smem)
@@ -465,7 +467,8 @@ def frost_qsa_select_score_wgmma_sm90(
         n_blocks,
     )
 
-    if start_i64 < seq_len_i64 and max_visible > 0:
+    # Splits share a query tile but write disjoint columns of the candidate buffer.
+    if start_i64 < seq_len_i64 and max_visible > first_tile * _TILE_K:
         if tid == 0:
             for st in cutlass.range_constexpr(K_STG):
                 k_full[st].init()
@@ -533,7 +536,7 @@ def frost_qsa_select_score_wgmma_sm90(
             if ltid < 32:
                 k_state = PipelineState.start(phase=1)
                 hint = opaque_i64(TMA_L2_EVICT_LAST)
-                for kt in cutlass.range(n_k_tiles, unroll=1):
+                for kt in cutlass.range(first_tile, n_k_tiles, tile_step, unroll=1):
                     k_row0 = kt * _TILE_K
                     st = k_state.idx
                     k_empty[st].wait(k_state.phase)
@@ -597,7 +600,7 @@ def frost_qsa_select_score_wgmma_sm90(
 
             cand_ptr = cand.iterator.raw_ptr()
             k_state = PipelineState.start(phase=0)
-            for kt in cutlass.range(n_k_tiles, unroll=1):
+            for kt in cutlass.range(first_tile, n_k_tiles, tile_step, unroll=1):
                 st = k_state.idx
                 k_full[st].wait(k_state.phase)
                 k_stage = _view(cta_smem, off_k + st * k_stage_bytes, dtype, _TILE_K * _D, alignment=1024)
@@ -684,6 +687,7 @@ def _host_wgmma(
     scale: F32,
     ratio: I32,
     max_q: I32,
+    sm_count: I32,
     stream: cuda.CUstream,
     HEADS: cutlass.Constexpr[int],
     NUM_CWG: cutlass.Constexpr[int],
@@ -691,7 +695,18 @@ def _host_wgmma(
     Q_ALIGN16: cutlass.Constexpr[bool],
 ):
     tokens_per_cta = cutlass.const_expr((NUM_CWG * _WG_Q) // HEADS)
-    grid = (cute.ceil_div(max_q, tokens_per_cta), I32(k.shape[0]), 1)
+    q_tiles = cute.ceil_div(max_q, tokens_per_cta)
+    batch = I32(k.shape[0])
+    key_splits = I32(1)
+    if cutlass.const_expr(pos is not None):
+        # Limit the grid to one CTA per two key tiles of kbar capacity.
+        split_cap = I32(k.shape[1]) // (2 * _TILE_K)
+        splits_per_tile = sm_count // batch // cute.math.max(I32(1), q_tiles)
+        key_splits = cute.math.max(I32(1), cute.math.min(splits_per_tile, split_cap))
+        # If two splits spill into a second wave, three can use that wave more fully.
+        if (splits_per_tile == 1) & (q_tiles <= (2 * sm_count) // (3 * batch)) & (split_cap >= 3):
+            key_splits = I32(3)
+    grid = (q_tiles, batch, key_splits)
     block = ((NUM_CWG + 1) * _WG_THREADS, 1, 1)
     slab_cols = cutlass.const_expr(128 if k.element_type == cutlass.Float8E4M3FN else 64)
     k_desc = tmap.create_tensor_map_tiled_from_view(
@@ -818,6 +833,7 @@ def compile_score_wgmma(heads, dtype, weight_dtype, has_pos, q_align16=True):
         _compact(F32, (cute.sym_int64(),), 16),
         F32(1),
         I32(4),
+        I32(1),
         I32(1),
         make_fake_stream(use_tvm_ffi_env_stream=False),
         heads,
