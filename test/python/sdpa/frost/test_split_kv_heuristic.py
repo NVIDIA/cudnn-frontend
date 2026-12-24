@@ -2471,3 +2471,50 @@ def test_bi_swap_fp8_d256_admission_ignores_the_cga_spelling(row, device_cc, adm
             for cga in (None, 1):
                 _, why = engines.analyze_for(spec, g, SdpaFwdKnobs(tile_m=16, cga=cga, **kw))
                 assert (why is None) == expected, (dtype, form, cga, why)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("b,s_q,h_q,window", [(1, 1, 8, 1024), (1, 8, 8, 4096), (8, 1, 32, 1024), (32, 8, 32, 256)])
+def test_sm107_fp8_d256_window_split_counts_the_window(b, s_q, h_q, window):
+    """The cc 10.7 per-tensor FP8 D256 body walks only the window, so its split model counts the window-clipped KV tiles and
+    the windowed decode never splits more than the same graph over the whole cache."""
+    from dataclasses import replace
+
+    import cudnn
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+
+    caps = _row_caps("sdpa_fwd_prefill_sm107_fp8")
+    full = ga.SdpaGraphFacts(
+        b=b,
+        h_q=h_q,
+        h_kv=4,
+        s_q=s_q,
+        s_kv=131072,
+        d_qk=256,
+        d_v=256,
+        dtype=cudnn.data_type.FP8_E4M3,
+        dtype_o=cudnn.data_type.FP8_E4M3,
+        is_fp8=True,
+        causal=s_q > 1,
+        bottom_right=s_q > 1,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_cc=(10, 7),
+        device_sm_count=212,
+    )
+    windowed = replace(full, window_left=window, causal=True, bottom_right=True)
+    pack_g = h_q // 4
+    launch = H._split_launch(caps, windowed, 128, 128, 1, pack_g)
+    assert launch.kv_tiles == H._swa_kv_tiles(windowed, token_span=128 // pack_g, tile_n=128) < 131072 // 128
+
+    offered = next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids()
+    d256 = offered["sdpa_fwd_sm107_d256_fp8_single_q"]
+
+    def first_split(facts):
+        return next(p.knobs.split_kv for p in H.recommend("A", facts, offered) if p.engine_id == d256)
+
+    assert first_split(windowed) <= first_split(full)
+    assert first_split(windowed) <= launch.kv_tiles

@@ -3542,6 +3542,9 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
         # SM120 kernels clip the KV loop to the window too: the whole cache split 4 ways ran 2x (study sm120_swa_split_20261117).
         # So do the SM100 / SM103 per-tensor FP8 D64 / D128 bodies.
         kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)
+    elif caps.sm_lo == 107 and facts.is_fp8 and not facts.is_mxfp8 and _selected_d_shape(caps, facts) == (256, 256):
+        # The Rubin per-tensor FP8 D256 body clips its KV walk to the window too.
+        kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)
     elif caps.sm_lo == 90 and caps.sm_hi == 90 and pack_g > 1 and (tile_m or 64) % pack_g:
         # The three-WG body clips its KV walk to the window too; its whole-group launches price the clipped range.
         kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)
