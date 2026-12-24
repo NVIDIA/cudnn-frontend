@@ -300,11 +300,11 @@ def mxfp8_engine_name(arch, d_qk, d_v) -> str:
     return sm120_owner(f"sdpa_fwd_prefill_{arch}_mxfp8", d_qk, d_v) if arch == "sm120" else f"sdpa_fwd_prefill_{arch}_mxfp8"
 
 
-def sm80_owner(d_qk, d_v):
-    """The SM80 forward engine that serves these head dims (legality only, no ranking)."""
+def sm80_owner(d_qk, d_v, paged=False):
+    """The SM80 forward engine that serves these head dims over dense or paged KV (legality only, no ranking)."""
     from cudnn.sdpa.fwd.kernels.sm80 import half_flavor_contract as half
 
-    return half.implementation_for(d_qk, d_v) or half.LEGACY_ROW
+    return half.implementation_for(d_qk, d_v, bool(paged)) or half.LEGACY_ROW
 
 
 def sm120_owner(row, d_qk, d_v, tile_m=None):
@@ -375,6 +375,9 @@ def fp8_engine_names(arch="sm100") -> tuple[str, ...]:
 
 # The SM80 backward row's bodies; a pin to the pair takes whichever the graph selects.
 SM80_BWD_OWNERS = ("sdpa_bwd_sm80_f16_d64", "sdpa_bwd_sm80_f16_two_subgroup")
+# The SM80 bodies compiled for a later part: each lists after every row written for that part. The contract tests of
+# those rows set these aside; test_sdpa_fwd_thd_sm80.py and test_sdpa_bwd_wide_sm80.py pin them.
+SM80_BODY_TRAIL_ROWS = frozenset({"sdpa_fwd_prefill_sm80_later_parts", "sdpa_bwd_sm90_f16_two_subgroup", "sdpa_bwd_sm100_f16_two_subgroup"})
 
 
 def select_engine(graph, name, tiles=None, pack_gqa=None, split_kv=None, sched_policy=None):

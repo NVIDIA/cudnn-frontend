@@ -11,6 +11,8 @@ The dense forward rows TransformerEngine reaches also run over its packed QKV la
 strided slices of one buffer, under a static and a runtime scale.
 """
 
+import re
+
 import pytest
 import torch
 
@@ -38,8 +40,8 @@ CASES = (
     ("bwd", "sdpa_bwd_sm100_d128_accumulation", (100, 103, 107), 128, "-0"),
     ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256, ""),
     ("bwd", "sdpa_bwd_sm107_d512", (107,), 512, ""),
-    ("bwd", "sdpa_bwd_sm120_f16_two_subgroup", (120,), 128, "-0"),
-    ("bwd", "sdpa_bwd_sm89", (89,), 64, ""),
+    ("bwd", "sdpa_bwd_sm120_f16_two_subgroup", (120,), 128, ""),
+    ("bwd", "sdpa_bwd_sm89", (86, 89), 64, ""),
     ("bwd", "sdpa_bwd_sm80_f16_two_subgroup", (80,), 128, ""),
 )
 
@@ -51,6 +53,19 @@ ORDERED_DQ = frozenset({"sdpa_bwd_sm100_d512_role_split", "sdpa_bwd_sm100_d256"}
 # Rows whose runtime-scale kernel applies a negative sign differently from the constant plan's compiled negative mode: a
 # negative value is checked against the reference only. A positive value is still byte-compared.
 SIGNED_BODY = frozenset({"sdpa_fwd_sm90_d128_multi_q"})
+
+# Refusing rows whose error must name an offered row that admits the same graph and serves any sign, and the device ccs
+# where such a row exists. On cc 10.7 no other FROST backward row serves the D128 graph at a runtime scale of any sign.
+NAMES_ANY_SIGN = {"sdpa_fwd_sm100_d512_role_split": (100, 103), "sdpa_bwd_sm100_d128_accumulation": (100, 103)}
+
+# Rows that keep a constant attn_scale: the SM80 bodies compiled for a later part and the cc 10.7 D256-geometry envelope.
+CONSTANT_SCALE_ROWS = (
+    # (direction, engine, device ccs, head dim)
+    ("fwd", "sdpa_fwd_prefill_sm80_later_parts", (90, 100, 103, 107, 120, 121), 128),
+    ("bwd", "sdpa_bwd_sm90_f16_two_subgroup", (90,), 128),
+    ("bwd", "sdpa_bwd_sm100_f16_two_subgroup", (100, 103, 107), 128),
+    ("bwd", "sdpa_bwd_sm107_d256_envelope", (107,), 192),
+)
 
 
 def _scales(d):
@@ -216,8 +231,22 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refus
         pack[scale_t] = torch.tensor([scale], dtype=torch.float32)
         if (scale < 0 and "-" in refused) or (scale == 0 and "0" in refused):
             # A sign the row's constant admission refuses: refused at execute, never computed.
-            with pytest.raises(ValueError, match="attn_scale"):
+            with pytest.raises(ValueError, match="attn_scale") as refusal:
                 _run(g, pack, out, ws)
+            named = re.search(r"such as engine (\d+) \((\w+)\), which serves any sign", str(refusal.value))
+            assert named or _SM not in NAMES_ANY_SIGN.get(engine, ()), f"{engine}: the refusal names no any-sign engine: {refusal.value}"
+            if named:
+                from cudnn.engines import manifest
+
+                engine_id, name = int(named.group(1)), named.group(2)
+                # The named engine serves this graph at this scale, under the id the message gives.
+                ga, pa, oa, sa = case.graph(None, stats)
+                pa[sa] = torch.tensor([scale], dtype=torch.float32)
+                wa = _build(ga, name)
+                assert {e.engine_id for e in manifest.engines_for(ga) if e.name == name} == {
+                    engine_id
+                }, f"{engine}: the refusal names {name} as engine {engine_id}"
+                _check(_run(ga, pa, oa, wa), ref, f"{name}, named by {engine}, scale {scale:+.4f}")
             continue
         got = _run(g, pack, out, ws)
         _check(got, ref, f"{engine} scale {scale:+.4f}{' (logits 2^100)' if huge else ''}")
@@ -229,6 +258,33 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refus
                 assert torch.equal(
                     got[name].view(torch.uint8), got_static[name].view(torch.uint8)
                 ), f"{engine} scale {scale}: {name} differs from the static plan"
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize("direction, engine, sms, d", CONSTANT_SCALE_ROWS, ids=[c[1] for c in CONSTANT_SCALE_ROWS])
+def test_constant_scale_row_declines_a_runtime_scale(direction, engine, sms, d):
+    """The row declines the graph whose attn_scale is a runtime tensor and serves the same graph with a constant one."""
+    from cudnn.engines import manifest
+
+    if _SM not in sms:
+        pytest.skip(f"{engine} runs on sm_{sms}; have sm_{_SM}")
+    case = _Thd(d, direction == "bwd")
+    stats = (torch.empty_like(case.q), torch.empty(case.T, HQ, 1, dtype=torch.float32, device="cuda")) if direction == "bwd" else None
+    g, _, _, _ = case.graph(None, stats)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plan(next(e for e in manifest.engines_for(g) if e.name == engine).engine_id, {})
+    g.select_plan(g.get_execution_plan_count() - 1)
+    with pytest.raises(NotImplementedError, match="attn_scale"):
+        g.check_support()
+    scale = d**-0.5
+    ref = case.reference(scale)
+    if direction == "bwd":
+        stats[0].copy_(ref["o"].to(torch.bfloat16))
+        stats[1].copy_(ref["lse"].unsqueeze(-1))
+    gs, ps, os_, _ = case.graph(scale, stats)
+    _check(_run(gs, ps, os_, _build(gs, engine)), ref, f"{engine} static scale {scale:+.4f}")
 
 
 @requires_dsl

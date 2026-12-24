@@ -14,7 +14,8 @@ import torch
 import cudnn
 from determinism_utils import assert_bitwise, assert_golden, assert_replays
 
-RECIPES = ("bf16", "fp8_per_tensor", "nvfp4", "nvfp4_static", "mxfp4", "mxfp4_mxfp8")
+RECIPES = ("bf16", "fp8_per_tensor", "nvfp4", "nvfp4_static", "mxfp4", "mxfp4_mxfp8", "mxfp4_bf16")
+BF16_ACTIVATIONS = ("bf16", "mxfp4_bf16")
 
 
 @pytest.fixture(autouse=True)
@@ -29,16 +30,16 @@ def supported():
         pytest.skip(str(exc))
 
 
-def make_inputs(identity=False):
+def make_inputs(identity=False, *, hidden=128, intermediate=128):
     # One generator on CPU gives the same operands when replayed on another device.
     g = torch.Generator().manual_seed(2207)
-    T, E, H = 137, 4, 128
+    T, E, H = 137, 4, hidden
 
     def rand(*shape):
         return (torch.randn(shape, generator=g) * 0.18).bfloat16().cuda()
 
     x = rand(T, H)
-    w1, w2 = rand(E, H if identity else 2 * H, H), rand(E, H, H)
+    w1, w2 = rand(E, H if identity else 2 * intermediate, H), rand(E, H, intermediate)
     if identity:
         x = torch.where(x < 0, -1.0, 1.0).bfloat16()
         w1 = torch.eye(H, device="cuda", dtype=torch.bfloat16).repeat(E, 1, 1)
@@ -59,6 +60,19 @@ def prepare(r, w1, w2, identity=False):
 
 def forward(r):
     return functools.partial(cudnn.ops.moe_forward, batch_invariant=True)
+
+
+def mxfp4_checkpoint(w):
+    codes, sf = cudnn.ops.mxfp4_quantize_forward(w, sf_layout="linear")
+    return codes, sf.reshape(*w.shape[:-1], -1)
+
+
+def decode_mxfp4(codes, sf):
+    # Decode checkpoint bytes independently of the kernel's scale layout and up/gate interleave.
+    magnitude = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float64, device=codes.device)
+    nibbles = torch.stack((codes & 15, codes >> 4), dim=-1).flatten(-2)
+    values = torch.cat((magnitude, -magnitude))[nibbles.long()]
+    return torch.ldexp(values, sf.int().repeat_interleave(32, dim=-1) - 127).bfloat16()
 
 
 @pytest.mark.L0
@@ -82,7 +96,10 @@ def test_forward_replay_and_batch(recipe):
         sub = inp.view(torch.uint8)[idx].view(inp.dtype)
         result = fn(sub, w, ids[idx], scales[idx])
         assert_bitwise(result, {"output": outputs["output"][idx]}, recipe)
-    assert_golden("bi_moe_" + recipe, {"x": inp, "ids": ids, "scales": scales}, {"output": outputs["output"]}, baseline_dir=Path(__file__).with_name("goldens"))
+    inputs = {"x": inp, "ids": ids, "scales": scales}
+    if recipe == "mxfp4_bf16":
+        inputs.update(fc1=w1, fc2=w2)
+    assert_golden("bi_moe_" + recipe, inputs, {"output": outputs["output"]}, baseline_dir=Path(__file__).with_name("goldens"))
 
 
 @pytest.mark.L0
@@ -117,27 +134,26 @@ def test_top3_combine_slot_order(recipe):
 @pytest.mark.parametrize("recipe", RECIPES)
 def test_flashinfer_layer_parity(recipe):
     fi = pytest.importorskip("flashinfer.fused_moe")
-    if any(not hasattr(fi, name) for name in ("MoELayer", "BatchInvariantBf16Config", "BatchInvariantFp8PerTensorConfig", "BatchInvariantFp4Config")):
+    backend_name = {"bf16": "Bf16", "fp8_per_tensor": "Fp8PerTensor", "mxfp4_bf16": "W4A16"}.get(recipe, "Fp4")
+    if not hasattr(fi, "MoELayer") or not hasattr(fi, f"BatchInvariant{backend_name}Config"):
         pytest.skip("FlashInfer lacks the batch-invariant MoELayer backends")
     from flashinfer.tllm_enums import RoutingMethodType
 
     x, w1, w2, ids, scales = make_inputs()
     w = prepare(recipe, w1, w2)
-    backend = (
-        fi.BatchInvariantBf16Config()
-        if recipe == "bf16"
-        else (
-            fi.BatchInvariantFp8PerTensorConfig()
-            if recipe == "fp8_per_tensor"
-            else fi.BatchInvariantFp4Config(intermediate="static" if recipe == "nvfp4_static" else "per_token")
-        )
-    )
     quant = fi.QuantConfig()
     kw = {}
-    if recipe == "fp8_per_tensor":
+    if recipe == "bf16":
+        backend = fi.BatchInvariantBf16Config()
+    elif recipe == "mxfp4_bf16":
+        backend = fi.BatchInvariantW4A16Config()
+        quant = fi.QuantConfig(weight=fi.QuantFormat.MXFP4)
+    elif recipe == "fp8_per_tensor":
+        backend = fi.BatchInvariantFp8PerTensorConfig()
         quant = fi.QuantConfig(weight=fi.QuantFormat.FP8PerTensor, activation=fi.QuantFormat.FP8PerTensor)
         kw.update(hidden_states_scale_global=2.0, intermediate_scale_global=1.0)
-    elif recipe != "bf16":
+    else:
+        backend = fi.BatchInvariantFp4Config(intermediate="static" if recipe == "nvfp4_static" else "per_token")
         if recipe == "mxfp4_mxfp8" and not hasattr(fi, "BatchInvariantFp8BlockConfig"):
             pytest.skip("mixed FP4 requires FlashInfer #10175")
         wfmt = fi.QuantFormat.NVFP4 if recipe.startswith("nvfp4") else fi.QuantFormat.MXFP4
@@ -156,7 +172,7 @@ def test_flashinfer_layer_parity(recipe):
     )
     layer = fi.MoELayer(config, device=x.device)
     weights = fi.MoEWeightPack({})
-    key = "batch_invariant_" + (recipe if recipe in ("bf16", "fp8_per_tensor") else "fp4")
+    key = "batch_invariant_" + {"bf16": "bf16", "fp8_per_tensor": "fp8_per_tensor", "mxfp4_bf16": "w4a16"}.get(recipe, "fp4")
     weights.prepare_for(key, backend.prepare_weights(w1, w2, activation=fi.SwiGLU(), **kw))
     act_kw = {"hidden_states_scale_global": 2.0} if recipe == "fp8_per_tensor" else {"quant": quant} if recipe != "bf16" else {}
     xq, sf = backend.prepare_activations(x, **act_kw)
@@ -181,7 +197,8 @@ def test_flashinfer_layer_parity(recipe):
 @pytest.mark.L0
 @pytest.mark.parametrize("recipe", RECIPES)
 def test_gated_swiglu_logits_decode_and_prefill_invariance(recipe):
-    x, w1, w2, ids, scales = make_inputs()
+    # Two and three K tiles exercise both W4A16 stage widths and different scale strides.
+    x, w1, w2, ids, scales = make_inputs(hidden=256, intermediate=384) if recipe == "mxfp4_bf16" else make_inputs()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", DeprecationWarning)
         w = prepare(recipe, w1, w2)
@@ -197,6 +214,19 @@ def test_gated_swiglu_logits_decode_and_prefill_invariance(recipe):
                     dict(routing_logits=logits[idx], top_k=2) if "routing_logits" in args else dict(topk_ids=ids[idx], topk_weights=scales[idx], packed=True)
                 )
                 assert_bitwise(fn(sub, w, **sub_args), {"output": full["output"][idx]}, f"{recipe} {idx}")
+
+        if recipe == "mxfp4_bf16":
+            c1, s1 = mxfp4_checkpoint(w1)
+            c2, s2 = mxfp4_checkpoint(w2)
+            w1, w2 = decode_mxfp4(c1, s1), decode_mxfp4(c2, s2)
+            checkpoint = cudnn.ops.moe_prepare_weights(c1, c2, recipe=recipe, batch_invariant=True, block_scales=(s1, s2))
+            decoded = prepare("bf16", w1, w2)
+            # With four experts and top-2 routing these cover all five token tiles.
+            for n in (1, 17, 33, 65, len(x)):
+                route = dict(routing_logits=logits[:n], top_k=2)
+                expected = fn(x[:n], decoded, **route)
+                assert_bitwise(fn(x[:n], checkpoint, **route), expected, "packed MXFP4 checkpoint")
+                assert_bitwise(fn(x[:n], w, **route), expected, "MXFP4 quantized from BF16")
 
         # Reference check in FP64 (up rows then gate rows, SiLU(gate) * up -> fc2, slot-order combine).
         top_vals, top_idx = torch.topk(torch.softmax(logits.double(), dim=-1), k=2, dim=-1)
@@ -214,7 +244,7 @@ def test_gated_swiglu_logits_decode_and_prefill_invariance(recipe):
                     ref[mask] += out_e * top_w[mask, s : s + 1]
         out_logits = fn(inp, w, routing_logits=logits, top_k=2)["output"]
         assert torch.isfinite(out_logits).all()
-        tol = {"bf16": 0.02, "fp8_per_tensor": 0.035, "nvfp4": 0.12, "nvfp4_static": 0.12, "mxfp4": 0.18, "mxfp4_mxfp8": 0.12}[recipe]
+        tol = {"bf16": 0.02, "fp8_per_tensor": 0.035, "nvfp4": 0.12, "nvfp4_static": 0.12, "mxfp4": 0.18, "mxfp4_mxfp8": 0.12, "mxfp4_bf16": 0.02}[recipe]
         scale = max(ref.abs().max().item(), 1.0)
         torch.testing.assert_close(out_logits.double(), ref, rtol=tol, atol=tol * scale)
 
@@ -223,10 +253,25 @@ def test_gated_swiglu_logits_decode_and_prefill_invariance(recipe):
 
 
 @pytest.mark.L0
-def test_bf16_shard_unfinalized():
+@pytest.mark.parametrize("recipe", BF16_ACTIVATIONS)
+def test_bf16_routing_logits_storage_offset(recipe):
+    x, w1, w2, _, _ = make_inputs(identity=True)
+    weights = prepare(recipe, w1, w2, identity=True)
+    fn = forward(recipe)
+    # A contiguous BF16 view can start two bytes past a word boundary.
+    for n in (3, 65):  # fused route + plan, then standalone routing
+        logits = x.new_empty(n * 4 + 1)[1:].view(n, 4)
+        logits.copy_(x[:n, :4])
+        expected = fn(x[:n], weights, routing_logits=logits.clone(), top_k=2)
+        assert_bitwise(fn(x[:n], weights, routing_logits=logits, top_k=2), expected, f"{recipe} with {n} tokens")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("recipe", BF16_ACTIVATIONS)
+def test_bf16_shard_unfinalized(recipe):
     x, w1, w2, ids, scales = make_inputs(identity=True)
-    fn = forward("bf16")
-    w = prepare("bf16", w1[1:3], w2[1:3], True)
+    fn = forward(recipe)
+    w = prepare(recipe, w1[1:3], w2[1:3], True)
     args = dict(local_expert_offset=1, num_experts=4, packed=True)
     (y,) = fn(x, w, ids, scales, **args)
     intermediate = assert_replays(lambda: fn(x, w, ids, scales, finalize=False, **args), repeats=4)
@@ -248,7 +293,7 @@ def test_empty_batch(recipe):
     fn = forward(recipe)
     (y,) = fn(inp, w, routing_logits=x[:0, :4].float(), top_k=2)
     assert y.shape == (0, w2.shape[1]) and y.dtype == torch.bfloat16
-    if recipe == "bf16":
+    if recipe in BF16_ACTIVATIONS:
         rows, weights, index = fn(inp, w, ids[:0], scales[:0], finalize=False)
         assert rows.shape == y.shape and weights.shape == (0, 2) and index.shape == (0,)
 
@@ -284,6 +329,113 @@ def test_prequantized_input(recipe):
         else:
             pack = cudnn.ops.mxfp4_quantize_forward(x, sf_layout=layout)
         assert_bitwise(fn(tuple(pack), w, ids, scales, sf_layout=layout), reference, layout)
+
+
+@pytest.mark.L0
+def test_mxfp4_bf16_checkpoint_scale_range():
+    # Identity tokens and FC1 expose each decoded FC2 value. Use -1 and +0.5
+    # so the products stay finite across all scale bytes, including 0 and 254.
+    x = torch.eye(128, dtype=torch.bfloat16, device="cuda")
+    c1, s1 = mxfp4_checkpoint(x[None])
+    c2 = torch.full_like(c1, 0x1A)
+    s2 = torch.arange(s1.numel() + 1, device=x.device).remainder(255).to(torch.uint8)[1:].reshape_as(s1)
+    weights = cudnn.ops.moe_prepare_weights(c1, c2, recipe="mxfp4_bf16", block_scales=(s1, s2), gated=False, activation="identity", batch_invariant=True)
+    ids = torch.zeros((len(x), 1), device=x.device, dtype=torch.int32)
+    actual = forward("mxfp4_bf16")(x, weights, ids, torch.ones_like(ids, dtype=torch.float32))
+    assert_bitwise(actual, {"output": decode_mxfp4(c2, s2)[0].T})
+
+
+@pytest.mark.L0
+def test_mxfp4_bf16_checkpoint_validation():
+    x, w1, w2, ids, scales = make_inputs()
+    c1, s1 = mxfp4_checkpoint(w1)
+    c2, s2 = mxfp4_checkpoint(w2)
+    pack = functools.partial(cudnn.ops.moe_prepare_weights, recipe="mxfp4_bf16", batch_invariant=True)
+    host = pack(c1.cpu(), c2.cpu(), block_scales=(s1.cpu(), s2.cpu()))
+    gpu = pack(w1.float().cpu(), w2.float().cpu(), device=x.device)
+    for name in ("w1i", "s1t", "w2", "s2t"):
+        assert torch.equal(getattr(host, name), getattr(gpu, name).cpu()), name
+
+    # An adapter can restore the single K tile with stride 1 while retaining contiguity.
+    def restore_tile(words):
+        view = words.squeeze(1).unsqueeze(-1).transpose(1, 2)
+        assert view.is_contiguous() and view.stride(1) == 1
+        return view
+
+    view = gpu.view()
+    for key in ("s1t", "s2t"):
+        view[key] = restore_tile(view[key])
+    rebuilt = type(gpu).from_view(view)
+    for key in ("w1i", "s1t", "w2", "s2t"):
+        assert getattr(rebuilt, key) is view[key]
+    fn = forward("mxfp4_bf16")
+    assert_bitwise(fn(x, rebuilt, ids, scales), fn(x, gpu, ids, scales), "reconstructed weights")
+    with pytest.raises(TypeError, match="block_scales"):
+        pack(c1, c2)
+    with pytest.raises(ValueError, match="block_scales"):
+        pack(c1, c2, recipe="mxfp4", block_scales=(s1, s2))
+    with pytest.raises(ValueError, match="block_scales"):
+        pack(c1, c2, block_scales=(s1,))
+    with pytest.raises(ValueError, match="block_scales"):
+        pack(c1, c2, block_scales=(s1, s2[..., :-1]))
+    with pytest.raises(TypeError, match="uint8"):
+        pack(c1, c2, block_scales=(s1, s2.float()))
+    misaligned = c2.new_empty(c2.numel() + 1)[1:].view_as(c2)
+    with pytest.raises(ValueError, match="16-byte"):
+        pack(c1, misaligned, block_scales=(s1, s2))
+    with pytest.raises(ValueError, match="128"):
+        pack(w1[:, :128], w2[..., :64])
+    too_wide = 65536 + 128
+    with pytest.raises(ValueError, match="65536"):
+        pack(w1[:1, :1].expand(1, 2 * too_wide, 128), w2[:1, :, :1].expand(1, 128, too_wide))
+    with pytest.raises(TypeError, match="bf16"):
+        forward("mxfp4_bf16")(x.float(), pack(w1, w2), ids, scales)
+    with pytest.raises(ValueError, match="activation_params"):
+        pack(w1, w2, activation="situ", activation_params=(None, None, None))
+    with pytest.raises(ValueError, match="resolve_neg"):
+        forward("mxfp4_bf16")(x, pack(w1, w2), ids, torch._neg_view(scales))
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("tile, experts, rows_per_expert", [(8, 1, 512), (64, 32, 17)], ids=["full", "masked"])
+def test_mxfp4_bf16_warm_refill(tile, experts, rows_per_expert):
+    from cudnn.moe.batch_invariant._bf16 import launch_grid
+    from cudnn.moe.batch_invariant.api_w4a16 import _launch, _scale_words
+    from cudnn.moe.batch_invariant.blocks.epilogue import GroupedChain
+    from cudnn.moe.batch_invariant.blocks.swap_w4a16 import W4A16_RAW_STAGES_MAX
+    from cudnn.moe.batch_invariant.spec_w4a16 import w4a16_knobs
+    from warm_stress import StressCase, assert_warm_stress
+
+    # Isolate the grouped GEMM so stress can poison and compare every byte it writes.
+    # Each K sweep refills even the largest raw ring. The chosen dyadic products
+    # and their partial sums are exactly representable in FP32.
+    # With 17 of 64 tokens live, two epilogue warpgroups must release fully
+    # masked subtiles. Each expert uses the same weights for the FP64 oracle.
+    rows, n, k = experts * rows_per_expert, 1024, 4352
+    g = torch.Generator().manual_seed(31)
+    x = torch.randint(-3, 4, (rows + tile, k), generator=g).bfloat16().cuda()
+    codes = torch.randint(256, (1, n, k // 2), dtype=torch.uint8, generator=g).cuda()
+    sf = torch.randint(125, 130, (1, n, k // 32), dtype=torch.uint8, generator=g).cuda()
+    expected = (x[:rows].double() @ decode_mxfp4(codes, sf)[0].double().T).bfloat16()
+    codes = codes.expand(experts, -1, -1).contiguous()
+    words = _scale_words(sf.expand(experts, -1, -1))
+    out = torch.empty_like(expected)
+    counts = torch.full((experts,), rows_per_expert, device=x.device, dtype=torch.int32)
+    cfg = w4a16_knobs(tile)
+    launch = functools.partial(_launch, x, codes, words, out, counts, cfg, GroupedChain())
+    launch()
+    assert_warm_stress(
+        StressCase(
+            f"W4A16 grouped GEMM tile {tile}",
+            launch=launch,
+            outputs={"out": out},
+            thread_blocks=launch_grid(x.device, cfg, rows, experts, n),
+            refills_per_launch=k // 256 - W4A16_RAW_STAGES_MAX,
+            reference={"out": expected},
+        )
+    )
 
 
 @pytest.mark.L0
@@ -568,19 +720,20 @@ def test_large_batch_matches_split(recipe):
 
 
 @pytest.mark.L1
-def test_grouped_routing_and_shard_decode():
+@pytest.mark.parametrize("recipe", BF16_ACTIVATIONS)
+def test_grouped_routing_and_shard_decode(recipe):
     x, w1, w2, _, _ = make_inputs(identity=True)
-    weights = prepare("bf16", w1[2:], w2[2:], True)
+    weights = prepare(recipe, w1[2:], w2[2:], True)
     bias = torch.tensor([9, 0, 6, 5], device=x.device, dtype=torch.float32)
     for n in (3, 65):
         logits = torch.zeros(n, 4, device=x.device)
         args = dict(num_experts=4, local_expert_offset=2)
-        actual = forward("bf16")(
+        actual = forward(recipe)(
             x[:n], weights, routing_logits=logits, top_k=2, routing_method="sigmoid_renorm_bias_scaled_g2x1", routing_bias=bias, routing_scale=0.25, **args
         )
         # The two largest scores in group 1 sum to 12, versus 10 in group 0.
         # Both selected experts have sigmoid(0) = 0.5 before renormalization.
-        expected = forward("bf16")(
+        expected = forward(recipe)(
             x[:n], weights, torch.tensor([2, 3], device=x.device, dtype=torch.int32).repeat(n, 1), torch.full((n, 2), 0.125, device=x.device), **args
         )
         assert_bitwise(actual, expected, "grouped routing on shard")

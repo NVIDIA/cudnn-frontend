@@ -172,6 +172,11 @@ class TestNativeFp8PagedSwapAB:
     test_golden = staticmethod(_determinism.test_golden)
     test_warm_refill = staticmethod(_determinism.test_warm_refill)
     test_whole_group_swap_ab_replay_batch = staticmethod(_determinism.test_whole_group_swap_ab_replay_batch)
+    test_sixteen_live_swap_ab_replay_batch = staticmethod(_determinism.test_sixteen_live_swap_ab_replay_batch)
+    test_wide_d128_swap_ab_replay_batch = staticmethod(_determinism.test_wide_d128_swap_ab_replay_batch)
+    test_nonpositive_descale_swap_ab = staticmethod(_determinism.test_nonpositive_descale_swap_ab)
+    test_large_logits_swap_ab = staticmethod(_determinism.test_large_logits_swap_ab)
+    test_explicit_swap_ab_request_past_sixteen_rows = staticmethod(_determinism.test_explicit_swap_ab_request_past_sixteen_rows)
 
 
 @requires_rubin
@@ -2930,6 +2935,7 @@ class TestD512Fp8Backward:
     test_unsupported_graphs_decline = staticmethod(d512_checks.test_unsupported_graphs_decline)
     test_graph_numerics = staticmethod(d512_checks.test_graph_numerics)
     test_replay_batch_and_golden = staticmethod(d512_checks.test_replay_batch_and_golden)
+    test_non_reciprocal_s_scales = staticmethod(d512_checks.test_non_reciprocal_s_scales)
 
 
 # Architecture CI entry for the shared exact-D512 block-scale contract.

@@ -8,9 +8,14 @@ The functions keep the quantisation rules and every intermediate cast of the ker
 a SiLU, a gate, the conv taps and the core output of the linear-attention step are each rounded to bf16 where those round them), and they
 accumulate every multiply and every reduction in ``acc`` -- fp64 by default.  fp64 is deliberate: an fp32 reference changes with
 the matmul precision mode of the environment, and a small accumulation error can cross a bf16 rounding midpoint.  The
-linear-attention step rounds each of its values to bf16 ONCE from that precision (:func:`round_bf16`), and so does the
-twin of a prompt pass on its entries for its conv and its gated norm: a cast of an fp64 tensor rounds twice, and takes
-the even bf16 neighbour of a value near a midpoint whichever side the value stands on.
+linear-attention step rounds its gate logits, its rows in front of the gated norm and its gated norm to bf16 ONCE from
+that precision (:func:`round_bf16`), and so does the twin of a prompt pass on its entries for its gated norm: a cast of
+an fp64 tensor rounds twice, and takes the even bf16 neighbour of a value near a midpoint whichever side the value
+stands on.  The SiLU behind the step's conv is the exception, and the one value the reference does not evaluate in
+that precision: the kernel computes it in fp32 with an approximate exponential and an approximate division, so a
+rounding of the exact value is often not the kernel's value near a midpoint.  The reference computes it in fp32 as well
+-- by one operation sequence on every device -- and rounds that fp32 value to bf16 once (:func:`conv_silu_fp32`), in
+the step and in the twin of a pass alike.
 
 A block that runs here is not fast and is not meant to be: one launch per PyTorch operator, temporaries allocated per call.
 """
@@ -41,7 +46,7 @@ from ..weights import (
     quantize_fp8_per_row,
     quantize_nvfp4,
 )
-from . import FP8_ROW, PYTORCH_CHAIN, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, acc_dtype
+from . import FP8_ROW, PYTORCH_CHAIN, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, acc_dtype, attention_rows
 
 BF16 = torch.bfloat16
 
@@ -158,12 +163,10 @@ def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tenso
 def attention_prepare(qkv: torch.Tensor, cache, position: int, p, eps: float, acc):
     """Split the in-projection's row into query, gate, key and value, norm query and key per head, rotate both, and insert key and
     value at ``position`` of the layer's cache (``cache.write``).  The row is ``[q | gate]`` per query head, then the keys, then
-    the values.  Returns ``(q [rows, heads, D] bf16, gate [rows, heads * D] bf16)``."""
-    rows, H, HK, D = qkv.shape[0], p.heads, p.kv_heads, p.head_dim
-    q_gate = qkv[:, : 2 * H * D].view(rows, H, 2 * D)
-    q, gate = q_gate[..., :D], q_gate[..., D:]
-    k = qkv[:, 2 * H * D : (2 * H + HK) * D].view(rows, HK, D)
-    v = qkv[:, (2 * H + HK) * D :].view(rows, HK, D)
+    the values -- or, written on codes a load kept in a provider's band order, in that order, which it carries
+    (``attention_rows``).  Returns ``(q [rows, heads, D] bf16, gate [rows, heads * D] bf16)``."""
+    rows, H, D = qkv.shape[0], p.heads, p.head_dim
+    q, gate, k, v = attention_rows(qkv, H, p.kv_heads, D)
     cos, sin = rope_cos_sin(position, p.rotary_dim, p.rope_theta, qkv.device)
     q = rotate(rms_norm(q.float(), p.q_norm, eps, acc), cos, sin)
     k = rotate(rms_norm(k.float(), p.k_norm, eps, acc), cos, sin)
@@ -191,7 +194,9 @@ def prepare_rows(x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor, sin: 
     rotated value is one fp32 product and one fused sum (formed exactly, rounded to fp32 and then to bf16).  ``order``
     is the position form of the kernel, which decides which product of the second rotary half is the fused one.
     ``band`` (fp64) is what the two normalised operands of a rotated element may move it by, each one bf16 unit off:
-    ``|cos| unit(n1) + |sin| unit(n2)`` with the units taken one unit up; zero for an element that is not rotated."""
+    ``|cos| unit(a) + |sin| unit(b)`` with ``a`` the operand the cosine multiplies and ``b`` the one the sine multiplies
+    -- ``n[r]`` and ``n[r + half]`` for ``out[r]``, ``n[r + half]`` and ``n[r]`` for ``out[r + half]`` -- and the units
+    taken one unit up; zero for an element that is not rotated."""
     half = cos.shape[-1]
     xf = x.float()
     eps32 = float(torch.tensor(eps, dtype=torch.float32).double())  # the fp32 value the kernel adds
@@ -210,8 +215,11 @@ def prepare_rows(x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor, sin: 
     def up(v):  # the unit one unit up: the kernel's operand may be the neighbour
         return bf16_unit(v.abs() + bf16_unit(v))
 
-    spread = c.double().abs() * up(n[..., :half]) + s.double().abs() * up(n[..., half : 2 * half])
-    band = torch.cat((spread, spread, torch.zeros_like(n[..., 2 * half :])), dim=-1)
+    low, high = up(n[..., :half]), up(n[..., half : 2 * half])  # the units of n[r] and of n[r + half]
+    # each unit beside the factor that multiplies its operand: out[r] = n[r] cos - n[r + half] sin, out[r + half] = n[r + half] cos + n[r] sin
+    of_first = c.double().abs() * low + s.double().abs() * high
+    of_second = c.double().abs() * high + s.double().abs() * low
+    band = torch.cat((of_first, of_second, torch.zeros_like(n[..., 2 * half :])), dim=-1)
     return torch.cat((first, second, normed[..., 2 * half :]), dim=-1), band
 
 
@@ -225,11 +233,8 @@ def attention_prepare_rounded(qkv: torch.Tensor, cache, position: int, tokens: i
     and the value rows, in the step's row order, and the position and the tokens per sequence of the call."""
     from types import SimpleNamespace
 
-    rows, H, HK, D = qkv.shape[0], p.heads, p.kv_heads, p.head_dim
-    q_gate = qkv[:, : 2 * H * D].view(rows, H, 2 * D)
-    q, gate = q_gate[..., :D], q_gate[..., D:]
-    k = qkv[:, 2 * H * D : (2 * H + HK) * D].view(rows, HK, D)
-    v = qkv[:, (2 * H + HK) * D :].view(rows, HK, D)
+    rows, H, D = qkv.shape[0], p.heads, p.head_dim
+    q, gate, k, v = attention_rows(qkv, H, p.kv_heads, D)
     pairs = [rope_cos_sin(position + token, p.rotary_dim, p.rope_theta, qkv.device) for token in range(tokens)]
     cos = torch.stack([pair[0] for pair in pairs]).repeat(rows // tokens, 1)[:, None]  # row (sequence, token): the position of its token
     sin = torch.stack([pair[1] for pair in pairs]).repeat(rows // tokens, 1)[:, None]
@@ -548,16 +553,53 @@ def gate_up_bound(qx, weight: Dequantized, rows_per_chunk: int = 4096):
     return value, error, gate, up
 
 
-def gdn_conv(x, slot_ids, p, slots, acc) -> torch.Tensor:
+def conv_silu_fp32(total: torch.Tensor) -> torch.Tensor:
+    """The SiLU behind the causal conv of a linear-attention layer, computed in fp32 -> an fp32 tensor on ``total``'s
+    device, which the caller rounds to bf16 ONCE.  The conv's sum ``total`` is rounded to fp32 (an fp32 sum is taken as
+    it is) and goes through three fp32 operations around one exponential: ``e`` = ``exp(-x)`` as the fp32 value
+    nearest to it (evaluated in fp64 and rounded to fp32), ``d = 1 + e``, the reciprocal of ``d``, and ``x`` times that
+    reciprocal.
+
+    It is the one value of the step the reference does not evaluate in its accumulation precision.  The fused decode
+    step forms this value in fp32 -- an approximate exponential, ``1 + e``, an approximate division -- and rounds it to
+    bf16 once, so what it rounds is not the correctly rounded SiLU.  Near the midpoint of two bf16 values a rounding of
+    the exact value, be it one rounding from fp64 or two through fp32, then returns another bf16 value than the kernel
+    far more often than this chain does, and one such element of a query or a key moves whole rows of the recurrent
+    state.  The chain is arithmetic near the kernel's, not the kernel's instructions: on the data it was compared on
+    its bf16 value is still another than the kernel's at about ten elements in a million, and those are left to the
+    step's band.  The multiplication by the reciprocal is the rule, never the division ``x / d``: the two differ in
+    the last bit of the fp32 value at many sums, and then in the bf16 value wherever that bit decides.
+
+    It is ONE operation sequence on every device, and nothing of it is compiled at its first use: the exponential is
+    evaluated in fp64 by the device's own library and rounded to fp32, and the other three are IEEE operations.  The
+    rounded exponential is the fp32 value nearest to ``exp(-x)`` wherever the library's own last bit does not decide
+    that rounding (it does at about one value in 10**8), so equal values on every device are not guaranteed.  They
+    are what was observed where the chain was compared: on the same data a GPU of compute capability 10.0, an
+    aarch64 CPU and an x86 CPU returned the same fp32 value at every element.  (``torch.exp2`` is not used: on a GPU
+    PyTorch compiles that function at its first use, which it cannot do for every architecture, and it evaluates it
+    with the device's own function, so the values would differ by device.)
+
+    From a sum of about 16.64 on, ``1 + e`` is 1 in fp32 and the value is the sum itself: a sum that is the midpoint
+    of two bf16 values -- a sum of four bf16 values often is -- then takes the even neighbour."""
+    x = total.float()
+    return x * torch.reciprocal(1 + torch.exp(-x.double()).float())
+
+
+def gdn_conv(x, slot_ids, p, slots, acc, rounded: bool = True) -> torch.Tensor:
     """The causal conv of one token of a gated delta-rule linear-attention layer, for ``rows`` sequences whose slots are
-    ``slot_ids``: every tap's product rounded to bf16, their sum over the slot's history and the token's own row, SiLU,
-    one more rounding.  Moves the history of every slot on by the token, in place, and returns ``[rows, channels]`` in
-    ``acc``, every value a bf16 value."""
+    ``slot_ids``: every tap's product rounded to bf16, their sum over the slot's history and the token's own row, the
+    SiLU of that sum in fp32 (:func:`conv_silu_fp32`), one rounding, to bf16.  Moves the history of every slot on by
+    the token, in place, and returns ``[rows, channels]`` in ``acc``, every value a bf16 value.
+    ``rounded=False`` leaves that last rounding to the caller and returns the values as they stand in front of it --
+    the fp32 values, held in ``acc``: for a pass that rounds the values of many tokens in one call of
+    :func:`round_bf16`, which is elementwise and takes an fp32 value to bf16 in one rounding in either dtype.  The
+    history moves on all the same."""
     idx = slot_ids.long()
     taps = slots.conv[idx].float()
     cw = p.conv_weight.float()
     conv = (taps * cw[:, : taps.shape[-1]]).to(BF16).to(acc).sum(-1) + (x.float() * cw[:, -1]).to(BF16).to(acc)
-    c = round_bf16(F.silu(conv)).to(acc)
+    c = conv_silu_fp32(conv)
+    c = round_bf16(c).to(acc) if rounded else c.to(acc)
     history = slots.conv_storage
     for tap in range(history.shape[1] - 1):
         history[idx, tap] = history[idx, tap + 1]
@@ -568,11 +610,11 @@ def gdn_conv(x, slot_ids, p, slots, acc) -> torch.Tensor:
 def gdn_conv_rows(x, history, p, tokens: int, acc, tap_rounding: bool = False) -> torch.Tensor:
     """The causal conv of every token of a pass at once: ``x`` ``[rows, channels]`` bf16, sequence by sequence, and
     ``history`` ``[sequences, channels, taps]``, the columns in front of the pass -> ``[rows, channels]`` bf16.  Every
-    tap's product of two bf16 values is exact in ``acc``; they are summed there without a rounding, then SiLU and ONE
-    rounding to bf16: the rounding points of a kernel that sums the products in fp32 and rounds once
-    (``cudnn.ops.causal_conv1d``), where the chain rounds every product to bf16 first (:func:`gdn_conv`).
-    ``tap_rounding`` adds that rounding of every product: the chain's own values, for a line that prints how many of
-    a kernel's bytes are the chain's.  Reads the history and moves nothing."""
+    tap's product of two bf16 values is exact in ``acc``; they are summed there without a rounding, then the SiLU of
+    the sum in fp32 (:func:`conv_silu_fp32`) and ONE rounding to bf16: the rounding points of a kernel that sums the
+    products in fp32 and rounds once (``cudnn.ops.causal_conv1d``), where the chain rounds every product to bf16 first
+    (:func:`gdn_conv`).  ``tap_rounding`` adds that rounding of every product: the chain's own values, for a line that
+    prints how many of a kernel's bytes are the chain's.  Reads the history and moves nothing."""
     line = torch.cat((history, x.unflatten(0, (-1, tokens)).transpose(1, 2)), dim=2)  # [sequences, channels, taps + tokens]
     cw = p.conv_weight.to(acc)
     total = None
@@ -581,13 +623,20 @@ def gdn_conv_rows(x, history, p, tokens: int, acc, tap_rounding: bool = False) -
         if tap_rounding:
             product = product.to(BF16).to(acc)
         total = product if total is None else total.add_(product)
-    return round_bf16(F.silu(total)).transpose(1, 2).flatten(0, 1)
+    return round_bf16(conv_silu_fp32(total)).transpose(1, 2).flatten(0, 1)
 
 
-def gdn_gates(hidden, p, acc) -> torch.Tensor:
+def gdn_gates(hidden, p, acc, rounded: bool = True) -> torch.Tensor:
     """The beta / alpha projection of the normed hidden rows: ``[rows, 2 V]`` in ``acc``, the beta logits first, every value
-    rounded to bf16."""
-    return round_bf16(hidden.to(acc) @ p.ba_weight.to(acc).T).to(acc)
+    rounded to bf16.  ``rounded=False`` leaves that rounding to the caller and returns the products as they stand in
+    front of it (:func:`gdn_conv`).  Row-wise and without state: it reads no slot, no position and no history, so a
+    row's value is a sum over that row alone.  The chain of a decode step hands it one row a sequence; a caller that
+    hands it every row of a pass at once relies on the multiply summing a row's products to the same bf16 value at both
+    row counts, which the function does not state -- such a caller is held to the chain's values byte for byte
+    (``tie_out``: the line ``gate values``).  With ``acc`` fp64 the two sums are far closer than a bf16 step; with
+    ``acc`` fp32 a few values in ten thousand differ, so a caller keeps the chain's calls there."""
+    ba = hidden.to(acc) @ p.ba_weight.to(acc).T
+    return round_bf16(ba).to(acc) if rounded else ba
 
 
 def gdn_recurrence(c, ba, slot_ids, p, slots, acc) -> torch.Tensor:
@@ -694,6 +743,23 @@ def attention_prompt(q, in_proj: Dequantized, p, out_quant, out_proj: Dequantize
     qh, gate = attention_prepare_tokens(row, cache, position, tokens, p, eps, acc)
     attended = attention_tokens(qh, cache, position, tokens, acc)
     return linear(gate_quantize(attended, gate, out_quant), out_proj, acc)
+
+
+def attention_prompt_stages(q, in_proj: Dequantized, p, out_quant, out_proj: Dequantized, cache, position: int, tokens: int, eps: float, acc):
+    """:func:`attention_prompt` with what it forms on the way: ``(branch, terms)``, the branch byte for byte that function's.
+    ``terms`` keeps the gated attention output ``[rows, heads x D]`` bf16 before its 8-bit cast (the expression of
+    :func:`gate_quantize`) and the code bytes of that cast, with the position, the tokens per sequence and the
+    sequences of the call: what a block that serves the whole layer in one call is judged with beside its branch."""
+    from types import SimpleNamespace
+
+    row = linear(q, in_proj, acc)
+    qh, gate = attention_prepare_tokens(row, cache, position, tokens, p, eps, acc)
+    attended = attention_tokens(qh, cache, position, tokens, acc)
+    gated = (attended.float() * torch.sigmoid(gate.float()).to(BF16).float()).to(BF16)
+    codes = quantize(gated, out_quant)
+    terms = SimpleNamespace(gated=gated, codes=codes.codes, position=int(position), tokens=int(tokens), sequences=int(row.shape[0]) // int(tokens))
+    terms.scale = float(out_quant.scale)
+    return linear(codes, out_proj, acc), terms
 
 
 class _Reference(BlockBase):
@@ -818,7 +884,9 @@ class AddNormQuantizeBracket(_Reference):
     site -> the fields of the adapter's row there) from the NEAREST bf16 value, and keeps of the last call what the band
     of the entry is judged with (``tie_out``: ``add_norm_quant``): the names of the outputs it compares (``outputs``),
     ``bracket`` = the nearest bf16 value, the other one around the normalised value and that value's distance from their
-    midpoint, and the quantisation of the call (``quant``)."""
+    midpoint, and the quantisation of the call (``quant``).  The bracket is three tensors with the rows of the call, and
+    this twin lives as long as the adapter that made it: the hook of a check drops the bracket once it has judged the
+    call (``release``), so no checked step or pass leaves one allocated."""
 
     entry = "torch_ref.add_norm_quantize at the kernel's rounding points"
     per_row = (0, 1)
@@ -826,6 +894,10 @@ class AddNormQuantizeBracket(_Reference):
     bracket = None
     outputs: tuple = ()
     quant = None
+
+    def release(self) -> None:
+        """Drop the bracket of the last call: a judge of the band without a call in front of it then finds none."""
+        self.bracket = None
 
     def __call__(self, branch, residual, weight, quant, site=""):
         form = self.forms[site]
@@ -1094,6 +1166,7 @@ class GdnPromptRecurrence(_Reference):
     gate rows and the parameters the chain behind the recurrence read (``codes_of``)."""
 
     entry = "torch_ref.gdn_prompt with its rows in front of the gated norm"
+    returns_chain = True  # what a call returns and leaves in the state is the chain's, byte for byte: a held pass goes on with it
     kernels = PYTORCH_CHAIN_WITH_MULTIPLY
     per_row = (0, 1, 2)
     state_args = (5,)
@@ -1133,6 +1206,9 @@ class GdnPromptEntries(GdnPromptRecurrence):
     * ``forced_rows`` / ``forced_state`` -- the chain's recurrence, token by token from the state the call started
       from, on the conv rows the BLOCK made in the same call (``block.conv``): the rows in front of the gated norm and
       the state of the call's sequences.  The band of the recurrence is that operation's own, on its own operands;
+    * ``gate_values`` -- the beta / alpha logits that recurrence was fed: the chain's function token by token at the
+      decode step's shapes (:func:`gdn_gates`), ``[rows, 2 V]`` bf16 in the pass's row order.  What the adapter makes
+      in ONE call of the same function over the rows of the pass is held to them byte for byte;
     * ``normed_of(rows)`` -- the chain's gated norm of handed rows before the quantisation, bf16.
 
     ``block`` is the adapter this twin was made for; without one the conv rows fed are this twin's own."""
@@ -1142,6 +1218,7 @@ class GdnPromptEntries(GdnPromptRecurrence):
     chain_conv = None
     forced_rows = None
     forced_state = None
+    gate_values = None
 
     def __init__(self, row, model, facts, options, block=None):
         super().__init__(row, model, facts, options)
@@ -1159,12 +1236,14 @@ class GdnPromptEntries(GdnPromptRecurrence):
     def _recurrence(self, c, hidden, idx, p, slots, tokens: int):
         """The chain's recurrence on the conv rows ``c`` ``[rows, channels]``, token by token at the decode step's shapes
         from the state the slots ``idx`` hold, on a pool of its own -> ``(rows [rows, V, D] bf16, state [sequences, V, D,
-        D])``.  The pool of the call is read and left as it is."""
+        D])``.  The pool of the call is read and left as it is.  Keeps the gate values it was fed (``gate_values``)."""
         sequences = int(idx.shape[0])
         work = RecurrentSlots(torch.cat((torch.zeros_like(slots.state[:1]), slots.state[idx])), torch.zeros_like(slots.conv_storage[:1]))
         ids = torch.arange(1, sequences + 1, dtype=torch.int32, device=c.device)
         cs, hs = c.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
-        rows = [gdn_recurrence(cs[:, t].to(self.acc), gdn_gates(hs[:, t], p, self.acc), ids, p, work, self.acc) for t in range(tokens)]
+        gates = [gdn_gates(hs[:, t], p, self.acc) for t in range(tokens)]  # the chain's: one call a token, one row a sequence
+        self.gate_values = torch.stack(gates, dim=1).flatten(0, 1).to(BF16)
+        rows = [gdn_recurrence(cs[:, t].to(self.acc), gates[t], ids, p, work, self.acc) for t in range(tokens)]
         return torch.stack(rows, dim=1).flatten(0, 1), work.state[1:]
 
     def normed_of(self, rows) -> torch.Tensor:
@@ -1185,3 +1264,23 @@ class AttentionPrompt(_Reference):
 
     def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
         return attention_prompt(q, in_proj, params, out_quant, out_proj, cache, position, tokens, self.eps, self.acc)
+
+
+class AttentionPromptStages(_Reference):
+    """An attention layer of a prompt pass as the reference chain forms it, kept stage by stage: the twin of a block that
+    serves the whole layer in one call (``cudnn.GatedAttentionBlockFwd``).  The branch is the chain's; ``terms`` holds
+    the gated attention output before its 8-bit cast and the codes of that cast, which the band of such a block is
+    judged with beside the branch and the rows of the cache (``tie_out``: ``attention_block_extend``)."""
+
+    entry = "torch_ref.attention_prompt with its stages"
+    returns_chain = True  # the branch a call returns and the cache rows it leaves are the chain's, byte for byte: a held pass goes on with them
+    kernels = PYTORCH_CHAIN_WITH_MULTIPLY
+    state_args = (5,)
+    terms = None
+
+    def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
+        out, self.terms = attention_prompt_stages(q, in_proj, params, out_quant, out_proj, cache, position, tokens, self.eps, self.acc)
+        return out
+
+    def compared(self, out):
+        return (out, self.terms.gated, self.terms.codes)
