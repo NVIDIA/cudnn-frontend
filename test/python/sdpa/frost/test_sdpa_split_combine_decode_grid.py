@@ -277,12 +277,33 @@ def test_decode_grid_stats_bases_and_output_dtypes(dtype, stats):
             assert _same(outs["on"], outs["off"])
 
 
+_HALF_SHAPES = [(1, 6, 4, 128), (1, 16, 4, 64), (1, 24, 1, 256), (2, 3, 5, 160)]
+# One L0 case per dtype: past 16 splits (three chains, a clamped tail) for bf16, the bitwise window's edge for f16.
+_HALF_L0 = {("bf16", (1, 16, 4, 64), 33), ("f16", (2, 3, 5, 160), 16)}
+
+
+def _half_id(tag, shape, splits):
+    return "{}-b{}_h{}_sq{}_d{}-s{}".format(tag, *shape, splits)
+
+
 @L0
-@pytest.mark.parametrize("splits", [2, 8, 16, 33], ids=lambda s: f"s{s}")
-@pytest.mark.parametrize("shape", [(1, 6, 4, 128), (1, 16, 4, 64), (1, 24, 1, 256), (2, 3, 5, 160)], ids=lambda s: "b{}_h{}_sq{}_d{}".format(*s))
-@pytest.mark.parametrize("tag", ["bf16", "f16"])
+@pytest.mark.parametrize("tag,shape,splits", [pytest.param(*c, id=_half_id(*c)) for c in sorted(_HALF_L0)])
 @pytest.mark.parametrize("_m", [pytest.param(None, marks=[requires_dsl, requires_sm80])])
 def test_decode_grid_reads_half_partials(_m, tag, shape, splits):
+    _check_half_partials(tag, shape, splits)
+
+
+@L1
+@pytest.mark.parametrize(
+    "tag,shape,splits",
+    [pytest.param(t, s, n, id=_half_id(t, s, n)) for t in ("bf16", "f16") for s in _HALF_SHAPES for n in (2, 8, 16, 33) if (t, s, n) not in _HALF_L0],
+)
+@pytest.mark.parametrize("_m", [pytest.param(None, marks=[requires_dsl, requires_sm80])])
+def test_decode_grid_reads_half_partials_sweep(_m, tag, shape, splits):
+    _check_half_partials(tag, shape, splits)
+
+
+def _check_half_partials(tag, shape, splits):
     """Half partials (the SM80 split kernels' workspace) under ``DECODE_GRID_ON``: each element is widened exactly, so the
     output matches the float64 reference of the rounded partials and, at <= 16 splits, is bitwise the OFF form's on the same
     partials.  AUTO keeps half partials on the module's own forms (its bound was measured on fp32 partials)."""

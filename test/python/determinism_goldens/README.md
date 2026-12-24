@@ -16919,16 +16919,24 @@ branch checkout's `python/cudnn`.
 | Added L0 coverage | Cases | Contract |
 | --- | --- | --- |
 | `test_sink_free_split_forward_determinism_past_sixteen_splits` | 2 GPU (f16, bf16) | D64, split 32, 16 x 16 tiles, causal bottom-right, no window, S_q 17, S_kv 1024 (every split live, both 16-split chains populated); fresh-buffer replay, float64 reference, batch 1 against batch 129 slots under CUDA Graph replay with reordered, duplicated and empty neighbors, and a changed neighbor |
-| `test_decode_grid_reads_half_partials` | 32 GPU | f16/bf16 partials, four shapes (B1 H6 S_q4 D128, B1 H16 S_q4 D64, B1 H24 S_q1 D256, B2 H3 S_q5 D160), splits 2 / 8 / 16 / 33: float64 reference of the rounded partials, two launches bitwise, the decode-grid kernel bitwise the existing forms at <= 16 splits, the AUTO entry unchanged |
+| `test_decode_grid_reads_half_partials` (L0) and `..._sweep` (L1) | 2 + 30 GPU | f16/bf16 partials (L0: bf16 B1 H16 S_q4 D64 at 33 splits, f16 B2 H3 S_q5 D160 at 16), four shapes (B1 H6 S_q4 D128, B1 H16 S_q4 D64, B1 H24 S_q1 D256, B2 H3 S_q5 D160), splits 2 / 8 / 16 / 33: float64 reference of the rounded partials, two launches bitwise, the decode-grid kernel bitwise the existing forms at <= 16 splits, the AUTO entry unchanged |
 
-Results: both determinism cases pass every replay and batch comparison and
-then skip at the golden lookup (no golden for this runtime; none recorded).
+Goldens: the two determinism cases were recorded into a new directory with
+`CUDNN_DETERMINISM_RECORD` after their replay, reference and batch checks
+passed, compared against it with `CUDNN_DETERMINISM_GOLDENS` (2 passed), and
+added as new files under runtime key `7a6a3a13719e4329`; no existing golden
+changed. A recording with cuDNN 9.28.0 on the same part (key
+`09e1ee581db22f48`, not committed) has the same input and output hashes. The
+SM80 key `a29ca37b88513cb6` records driver 13020; the tester's driver is now
+13050, so that key cannot be reproduced here and holds no golden for these
+cases.
 Against the previous rule, which read the whole batch's grid, the same cases
 fail: `batch slot 0 o: 4/17408 bytes differ`, `lse: 18/544 bytes differ`.
 The SM80 forward split, paged, PackGQA, short-Q replay, half-contract and
 prepared-cache suites plus the combine suite ran at `-m "L0 or L1"`:
 **447 passed, 0 failed, 208 skipped** (the skips are the combine suite's
-Blackwell-only cases). Unverified: SM86 / SM89 (these plans run the same host
+Blackwell-only cases). After the level split, before the goldens were added,
+the same command gave the same counts. Unverified: SM86 / SM89 (these plans run the same host
 on those parts) and every runtime other than the one above.
 
 ```bash
