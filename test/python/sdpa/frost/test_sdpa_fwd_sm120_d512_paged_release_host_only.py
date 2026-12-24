@@ -133,6 +133,11 @@ def test_detector_flags_a_load_left_unread_across_a_barrier():
     assert unread_matrix_loads([load, guarded_use, guarded_use_a, bar]), "predicated consumers"
     guarded_load = load.replace("LDSM", "@P0 LDSM")
     assert unread_matrix_loads([guarded_load, guarded_use, guarded_use_a, bar]) == [], "load and consumers under one predicate"
+    for rewrite in ("ISETP.NE.AND P0, PT, R2, RZ, PT", "IADD3 R30, P0, PT, R30, 0x1, RZ", "R2P PR, R30, 0x7f"):
+        line = f"        /*0020*/                   {rewrite} ;"
+        assert unread_matrix_loads([guarded_load, line, guarded_use, guarded_use_a, bar]), f"predicate rewritten by {rewrite}"
+    reads_p0 = "        /*0020*/                   SEL R30, R31, RZ, P0 ;"
+    assert unread_matrix_loads([guarded_load, reads_p0, guarded_use, guarded_use_a, bar]) == [], "a predicate source is not a write"
     # An address operand reads only the register it names, never the vector width of the access.
     for address_only in ("STS.128 [R12], R20", "LDS.128 R40, [R12]"):
         line = f"        /*0020*/                   {address_only} ;"
