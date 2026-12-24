@@ -219,6 +219,6 @@ def build(
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
             cache_key=f"batch_invariant_sm120_nvfp4_v1_{chunks}_{out_fmt}_{int(has_alpha)}_{ab_stage}_{max_active_ctas}_{int(pdl)}",
             symbol="batch_invariant_gemm_sm120_nvfp4",
-            options="--enable-tvm-ffi --divmod-semantics=python",
+            options="--enable-tvm-ffi",
         )
     return Compiled(launch, (m, n, k, lda, 0), workspace_bytes)

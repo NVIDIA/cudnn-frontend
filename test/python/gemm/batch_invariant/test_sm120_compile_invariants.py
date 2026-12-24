@@ -79,7 +79,7 @@ with warnings.catch_warnings(record=True) as caught:
         Int64(0),
         Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
-        options=f"--enable-tvm-ffi --divmod-semantics=python --keep-ptx --dump-dir={dump}",
+        options=f"--enable-tvm-ffi --keep-ptx --dump-dir={dump}",
     )
 
 deprecation = sum(1 for w in caught if w.category.__name__ == "DSLDeprecationWarning")
