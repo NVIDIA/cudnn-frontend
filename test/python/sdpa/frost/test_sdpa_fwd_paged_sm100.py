@@ -2049,8 +2049,9 @@ def _run_graph_fp8(
 
         selected = g.plans[g._plan_index]
         knobs = replace(selected.knobs, sched_policy=0)
-        if explicit_split is not None:
-            knobs = replace(knobs, split_kv=explicit_split)
+        if explicit_split is not None and explicit_split != (knobs.split_kv or 1):
+            # The leading set's in-launch reduction belongs to its own split; a pinned split runs the two-launch form.
+            knobs = replace(knobs, split_kv=explicit_split, cluster_reduce=None)
         if explicit_pack is not None:
             knobs = replace(knobs, pack_gqa=explicit_pack)
         if explicit_cga is not None:
