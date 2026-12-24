@@ -369,6 +369,7 @@ def _thd_host(
     workspace: Optional[cute.Pointer] = None,
     split_rows: cutlass.Constexpr = 0,
     combine_divs: cutlass.Constexpr = (1, 1),
+    combine_caps: tuple = (0, 0),
 ):
     p = module.PARAMS
     d_qk, d_v = dimensions
@@ -478,7 +479,8 @@ def _thd_host(
                 cutlass.Int64(combine_divs[0] if ragged_o is not None else 1),
                 cutlass.Int64(combine_divs[1] if ragged_stats is not None else 1),
             ),
-            (cutlass.Int32(t_q), cutlass.Int32(t_q)),
+            # Physical O / Stats token capacities: an independent origin may sit past the logical Q extent.
+            (cutlass.Int32(combine_caps[0]), cutlass.Int32(combine_caps[1])),
             None,
             DECODE_GRID_OFF,
             stream,
@@ -635,7 +637,7 @@ def compile_thd_host(
             for g in ragged_geometry
         ) + (ragged_geometry, origin_batch_strides)
         workspace = cute.runtime.make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16) if p.split_kv > 1 else None
-        extra += (workspace, split_rows, tuple(combine_divs))
+        extra += (workspace, split_rows, tuple(combine_divs), (cutlass.Int32(0), cutlass.Int32(0)))
     artifact = compile_cached(
         _thd_host if p.paged_page_size or extended else thd_host,
         *pointers,

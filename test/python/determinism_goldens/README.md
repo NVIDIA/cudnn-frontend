@@ -1718,6 +1718,26 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -m L0 
     -k 'd64_decode_graph_replay or d64-g8-decode'
 ```
 
+### SM90 paged forward with FP8 K/V under FP16 / BF16 Q (2026-12-23 PT)
+
+| Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
+|---|---|---|---|---|
+| 20540 outside the batch-invariant class, dense or THD queries over paged KV (pages of 16) | BF16 Q/O over E4M3 K/V, FP16 Q/O over E5M2 K/V, per-tensor `descale_k` / `descale_v` | O and FP32 Stats | Byte-identical | Byte-identical at a fixed split count and packing |
+
+The cases are D128 with packed heads and three KV splits (BF16/E4M3), D128 unpacked and unsplit (FP16/E5M2), and D64 unpacked
+(BF16/E4M3). The batch harness covers fresh storage, concurrent work, empty sequences, duplication, reordering and a changed
+neighbor under CUDA graph capture. Separate graphs rebind the page table and capture, and a THD-Q graph checks per-sequence
+origins. Before the tests, an oracle compared FP8 K/V at unit descales with the same pinned plan run on torch-widened FP16/BF16
+K/V. It covered every non-NaN code, paged and dense K/V and 1 to 8 query rows, and the outputs matched bitwise.
+
+H100 NVL (SM90, 132 SMs, driver 620.85.02), cuDNN 9.30.0.32, CuTe DSL 4.8.0, Torch 2.14.1+cu130: three new records
+under runtime key `6757e2321d6755d6`. From `test/python`, run
+
+```bash
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -m 'L0 or L1' \
+    sdpa/frost/test_sdpa_fwd_paged_sm90.py sdpa/frost/test_sdpa_fwd_paged_thd_sm90.py -k fp8
+```
+
 ### SM90 whole-group PackGQA, THD-Q over paged KV
 
 | Engine and layout | Datatypes | Outputs | Replay | Batch invariance |

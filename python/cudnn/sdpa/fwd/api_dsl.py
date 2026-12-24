@@ -6637,13 +6637,14 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             (
                 self._mixed_fp8_kv
                 and (
-                    not self.batch_invariant
-                    or self.flavor not in (_SM90_D512_FLAVOR, _SM90_D128_FLAVOR)
+                    self.flavor not in (_SM90_D512_FLAVOR, _SM90_D128_FLAVOR)
+                    or (self.flavor == _SM90_D128_FLAVOR and not self.batch_invariant)
                     or max(d_qk, d_v) > 128
                     or (self.paged and self.paged_page_size < 8)
+                    or (self.thd and not self.paged and not self.batch_invariant)
                     or self.bias_desc is not None
                 ),
-                "FP8 K/V outside the batch-invariant class at head dims up to 128 (paged: pages of at least 8)",
+                "FP8 K/V outside head dims up to 128 on the three-warpgroup body (paged: pages of at least 8; nonpaged THD and the dedicated D128 body in the batch-invariant class only)",
             ),
             (
                 self._nvfp4_kv
@@ -8549,25 +8550,26 @@ _SM80_FLAVOR_CAUSAL_L2_MIB = {
     "llama": 16,
     "gptoss": 16,
     "dsv3": 8,
+    "d192": 8,
     "qwen": 8,
     "wide512": 8,
     "mla576": 8,
 }
 
 # Ascending (D_QK, D_V) order so the flavor pick walks closest-from-above.
-_SM80_SUPPORTED_FLAVORS = ("gptoss", "llama", "dsv3", "qwen", "wide512", "mla576")
+_SM80_SUPPORTED_FLAVORS = ("gptoss", "llama", "dsv3", "d192", "qwen", "wide512", "mla576")
 
 # Flavors that route to the dedicated d=256 kernel (symmetric K+V prefetch);
 # all others use the shared generic kernel.
 _SM80_D256_FLAVORS = ("qwen", "wide512", "mla576")
 
 
-def _sm80_pick_flavor(d_qk: int, d_v: int) -> str:
+def _sm80_pick_flavor(d_qk: int, d_v: int, paged: bool = False) -> str:
     """Smallest kernel flavor whose ``(D_QK, D_V)`` envelope covers
     ``(d_qk, d_v)``.  Exact-match wins when both axes match; otherwise walk
     the supported flavors in ascending order and pick the first that fits.
     Raises if either head dimension exceeds the native envelopes."""
-    return _sm80_config.pick_flavor(d_qk, d_v)
+    return _sm80_config.pick_flavor(d_qk, d_v, paged)
 
 
 def _sm80_resolve_scheduler(
@@ -8966,13 +8968,13 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         part_reason = part_mismatch(self._device_cc, type(self).__name__, *(() if self._parts is None else (self._parts,)))
         self._value_error_if(part_reason is not None, f"{part_reason} on {device}")
 
-        self.flavor = _sm80_pick_flavor(d_qk, d_v)
+        self.flavor = _sm80_pick_flavor(d_qk, d_v, bool(self.paged))
         self.flavor_d_qk, self.flavor_d_v = _SM80_FLAVOR_DIMS[self.flavor]
         _, num_warps_default, _ = _SM80_FLAVOR_KNOBS[self.flavor]
         # The shared rule (the split-KV model reads it too); explicit TILE_M requests stay intact.
         tile_m_default = _sm80_config.default_tile_m(d_qk, d_v, s_qo, self.thd, h_qo // h_kv if self.pack_gqa else 1)
         self.kernel_tile_m = tile_m_default if self.tile_m is None else int(self.tile_m)
-        self.kernel_num_warps = 4 if self.flavor in ("llama", "dsv3", "qwen") and self.kernel_tile_m == 64 else num_warps_default
+        self.kernel_num_warps = 4 if self.flavor in ("llama", "dsv3", "d192", "qwen") and self.kernel_tile_m == 64 else num_warps_default
         if self.flavor not in ("wide512", "mla576") and self.kernel_tile_m in (16, 32):
             self.kernel_num_warps = self.kernel_tile_m // 16
         # Shared with the split-KV planner, like the Q tile.
@@ -9249,7 +9251,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             row_span = (int(desc.shape[1]) - 1) * int(desc.stride[1]) + int(desc.shape[3])
             return max(0, 1 + (span - row_span) // int(desc.stride[2]))
 
-        t_q = min(capacity(q_tensor, self.q_desc), capacity(o_tensor, self.o_desc))
+        o_cap = capacity(o_tensor, self.o_desc)
+        t_q = min(capacity(q_tensor, self.q_desc), o_cap)
         if self.max_total_seq_len_q is not None:
             t_q = min(t_q, self.max_total_seq_len_q)
         if self.max_total_seq_len_q is None and self.lse_desc is not None and not self._thd_lse_token_major:
@@ -9270,11 +9273,13 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         t_kv = min(t_kv, self._t_kv_cap)
 
         lse = None
+        stats_cap = 0
         if lse_tensor is not None:
             self._value_error_if(
                 lse_tensor.dtype != torch.float32 or lse_tensor.device != device,
                 f"SM80 THD Stats must be fp32 on {device}",
             )
+            lse_span = 0 if lse_tensor.numel() == 0 else 1 + sum((n - 1) * st for n, st in zip(lse_tensor.shape, lse_tensor.stride()))
             if self._thd_lse_raw_storage:
                 # Graph variant packs bind storage, not a packed carrier shape.
                 # Bound the view by the exposed carrier span, not unused bytes
@@ -9328,6 +9333,11 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                     lse_tensor.storage_offset(),
                 )
 
+            # Tokens the bound Stats storage holds; the split combine bounds independently placed rows by it.
+            head_pitch, token_pitch = int(lse.stride(1)), int(lse.stride(2))
+            if token_pitch > 0 and lse_span > (self.h_q - 1) * head_pitch:
+                stats_cap = 1 + (lse_span - 1 - (self.h_q - 1) * head_pitch) // token_pitch
+
         self._value_error_if(workspace is not None and workspace.device != device, f"SM80 THD workspace must be on {device}")
         carver = WorkspaceCarver(workspace, self.scratch_workspace_bytes(), "SdpaFwdDslSm80 THD")
         from cudnn.frost.tile_dsl.thd import THD_META_WORDS
@@ -9380,7 +9390,11 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                     if self._sm80_extended_origins
                     else ()
                 ),
-                *((partials.data_ptr() if partials is not None else None,) if self._sm80_extended_origins else ()),
+                *(
+                    (partials.data_ptr() if partials is not None else None, (min(o_cap, 0x7FFFFFFF), min(stats_cap, 0x7FFFFFFF)))
+                    if self._sm80_extended_origins
+                    else ()
+                ),
             )
 
     def _check_sm80_origins(self, tensors):
