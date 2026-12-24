@@ -16,13 +16,15 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 80, reason
 
 @pytest.mark.parametrize("d,splits", [(128, 3), (512, 17)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_split_forward_determinism(d, splits, dtype, tile_m=None, tile_n=None, golden_suffix="", pack_gqa=False, heads=(8, 2)):
+def test_split_forward_determinism(
+    d, splits, dtype, tile_m=None, tile_n=None, golden_suffix="", pack_gqa=False, heads=(8, 2), has_sink=True, s_kv=257, window=63
+):
     h, hk = heads
-    sq, sk = 17, 257
+    sq, sk = 17, s_kv
     rng = torch.Generator().manual_seed(941)
     records = [tuple(torch.randn(shape, generator=rng).to(dtype) * 0.25 for shape in ((h, sq, d), (hk, sk, d), (hk, sk, d))) for _ in range(3)]
     sink_cpu = torch.linspace(-3, 3, h)
-    sink = sink_cpu.cuda()
+    sink = sink_cpu.cuda() if has_sink else None
 
     def prepare(batch):
         q = torch.empty(batch, h, sq, d, dtype=dtype, device="cuda")
@@ -43,12 +45,12 @@ def test_split_forward_determinism(d, splits, dtype, tile_m=None, tile_n=None, g
             sched_policy=0,
             tile_m=tile_m,
             tile_n=tile_n,
-            has_sink=True,
+            has_sink=has_sink,
             seq_q_lens_present=True,
             seq_kv_lens_present=True,
             is_causal=True,
             causal_bottom_right=True,
-            window_size_left=63,
+            window_size_left=window,
         )
         assert api.check_support()
         api.compile()
@@ -84,8 +86,8 @@ def test_split_forward_determinism(d, splits, dtype, tile_m=None, tile_n=None, g
     qq, kk, vv = records[0]
     scores = qq.double() @ kk.double().repeat_interleave(h // hk, 0).transpose(-1, -2) / math.sqrt(d)
     qp, kp = torch.arange(sq)[:, None] + sk - sq, torch.arange(sk)[None, :]
-    scores.masked_fill_((kp > qp) | (kp < qp - 63), -torch.inf)
-    lr = torch.logaddexp(scores.logsumexp(-1), sink_cpu.double()[:, None])
+    scores.masked_fill_((kp > qp) | (kp < qp - (sk if window is None else window)), -torch.inf)
+    lr = torch.logaddexp(scores.logsumexp(-1), sink_cpu.double()[:, None]) if has_sink else scores.logsumexp(-1)
     ref = torch.exp(scores - lr[..., None]) @ vv.double().repeat_interleave(h // hk, 0)
     torch.testing.assert_close(expected["o"].cpu().double(), ref, atol=3e-3, rtol=1e-2)
     torch.testing.assert_close(expected["lse"].cpu().double(), lr, atol=2e-3, rtol=1e-3)
@@ -116,6 +118,14 @@ def test_split_forward_determinism(d, splits, dtype, tile_m=None, tile_n=None, g
         v[0].add_(0.75)
         graph.replay()
         assert_bitwise(snapshot({"o": o[128], "lse": lse[128]}), expected, "changed neighbor")
-        assert_golden(f"sdpa-sm80-dense-d{d}-split{splits}-{str(dtype).split('.')[-1]}{golden_suffix}", {"q": qq, "k": kk, "v": vv, "sink": sink_cpu}, expected)
+        inputs = {"q": qq, "k": kk, "v": vv, "sink": sink_cpu} if has_sink else {"q": qq, "k": kk, "v": vv}
+        assert_golden(f"sdpa-sm80-dense-d{d}-split{splits}-{str(dtype).split('.')[-1]}{golden_suffix}", inputs, expected)
     finally:
         graph.reset()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_sink_free_split_forward_determinism_past_sixteen_splits(dtype):
+    """Without a sink the combine may take its decode-grid form, which past 16 splits rounds differently from the other
+    forms: batch 1 and batch 129 must still take the same one.  Every split holds live keys, in both chains."""
+    test_split_forward_determinism(64, 32, dtype, tile_m=16, tile_n=16, golden_suffix="-nosink-m16-n16", has_sink=False, s_kv=1024, window=None)

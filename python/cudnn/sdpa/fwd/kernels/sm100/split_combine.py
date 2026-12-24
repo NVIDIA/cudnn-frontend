@@ -43,8 +43,9 @@ kernel runs is decided per launch in ``_launch_combine`` from the runtime
 geometry: the decode-grid kernel when the entry's ``decode_grid`` form selector
 (``compile_ptr(decode_grid=)``, ``DECODE_GRID_OFF`` unless named; the cc 10.7 adapter pins it per plan through
 ``heuristics.decode_combine_grid_selected``) is not ``DECODE_GRID_OFF``, the
-launch is a sink-free, unquantized fp32-partial one whose lean geometry holds
-(``d_v % 4 == 0``, a 16-byte aligned slab) and -- under ``DECODE_GRID_AUTO`` --
+launch is a sink-free, unquantized one with fp32 partials (or f16 / bf16 partials
+under ``DECODE_GRID_ON``) whose lean geometry holds (``d_v % 4 == 0``, a slab
+aligned to the four-column load) and -- under ``DECODE_GRID_AUTO`` --
 the lean grid holds at most ``heuristics.DECODE_COMBINE_MAX_LEAN_BLOCKS`` blocks;
 every other launch takes the three-way rule above (the decode form past G_S
 splits at S_q <= 2, the wide lean group within it, the serial form from S_q 3),
@@ -258,7 +259,7 @@ DECODE_RED_ACC_OFF = 2 * DECODE_CHAINS
 DECODE_RED_WORDS = DECODE_RED_ACC_OFF + DECODE_CHAINS * DECODE_LANES_PER_CHAIN * 4
 # ``compile_ptr(decode_grid=...)``: which form a pointer entry launches.
 DECODE_GRID_AUTO = 0  # the grid rule (the cc 10.7 adapters' entry): the decode-grid kernel inside the lean-grid bound, else the module's own forms
-DECODE_GRID_ON = 1  # always the decode-grid kernel where its geometry holds (tests; an explicit decode flag)
+DECODE_GRID_ON = 1  # always the decode-grid kernel where its geometry holds, fp32 or half partials (tests; the SM80 host, which bounds the grid itself)
 DECODE_GRID_OFF = 2  # never the decode-grid kernel: the module's own three-way rule (compile_ptr's default; the Blackwell line's entry; tests; a kill switch)
 # Appended 2026-10-16: the LEAN GROUP WALK (the cc 10.7 adapter's entry on a lean-grid-OVERFLOW plan at a split of at most LEAN_WALK_G_S,
 # heuristics.decode_combine_lean_walk_selected): the module's former lean kernel on a sink-free fp32-partial launch whose lean geometry holds, else the
@@ -293,8 +294,8 @@ def decode_grid_selected(b: int, h: int, s_q: int, d_v: int, has_sink: bool = Fa
     """The host-side twin of ``_launch_combine``'s selection under ``DECODE_GRID_AUTO``: whether a dense half launch with fp32
     partials (16-byte aligned, the lean path's own precondition) of this geometry takes the decode-grid kernel --
     ``d_v % 4 == 0``, the lean grid at most ``heuristics.DECODE_COMBINE_MAX_LEAN_BLOCKS`` blocks, and no sink (``has_sink``,
-    appended: the sink entries fold the sink in the module's own forms).  Quantized entries (an amax or an output scale) and
-    half partials always take the module's own forms; the FUSED gated e4m3 entry (``gate_e4m3``: its static scale is a divisor) follows
+    appended: the sink entries fold the sink in the module's own forms).  Quantized entries (an amax or an output scale) always
+    take the module's own forms, and so do half partials under AUTO (the SM80 host names ON from its own rule); the FUSED gated e4m3 entry (``gate_e4m3``: its static scale is a divisor) follows
     this twin like the half entries."""
     return not has_sink and int(d_v) % 4 == 0 and lean_grid_blocks(b, h, s_q) <= _DECODE_COMBINE_MAX_LEAN_BLOCKS
 
@@ -429,6 +430,22 @@ def _ld_global_f32(addr):
         read_only_args=[addr],
     )
     return cutlass.Float32(r[0] if isinstance(r, (tuple, list)) else r)
+
+
+def _ld_global_half4_f32(addr, bf16: bool):
+    """64-bit global load of four f16 / bf16 at ``addr`` (8-byte aligned), widened EXACTLY to four fp32 in element order."""
+    if bf16:
+        body = "shl.b32 $0, cmb_lo, 16;\n\tand.b32 $1, cmb_lo, 0xFFFF0000;\n\tshl.b32 $2, cmb_hi, 16;\n\tand.b32 $3, cmb_hi, 0xFFFF0000;"
+    else:
+        body = (
+            ".reg .f16 cmb_h<4>;\n\tmov.b32 {cmb_h0, cmb_h1}, cmb_lo;\n\tmov.b32 {cmb_h2, cmb_h3}, cmb_hi;\n\t"
+            "cvt.f32.f16 $0, cmb_h0;\n\tcvt.f32.f16 $1, cmb_h1;\n\tcvt.f32.f16 $2, cmb_h2;\n\tcvt.f32.f16 $3, cmb_h3;"
+        )
+    return nvvm.inline_ptx(
+        "{\n\t.reg .b32 cmb_lo, cmb_hi;\n\tld.global.v2.b32 {cmb_lo, cmb_hi}, [$4];\n\t" + body + "\n\t}",
+        write_only_types=[cutlass.Float32] * 4,
+        read_only_args=[addr],
+    )
 
 
 def _rcp_div_rn(s):
@@ -1491,7 +1508,7 @@ _combine_decode_kernel.set_name_prefix("cudnn")
 
 @cute.kernel
 def _combine_decode_grid_kernel(
-    o_partial: cute.Tensor,  # [S*B, S_q, H, D] fp32 split-major partial O (the lean path's precondition: fp32, 16-byte rows)
+    o_partial: cute.Tensor,  # [S*B, S_q, H, D] split-major partial O: fp32 (16-byte column quads) or f16 / bf16 (8-byte quads)
     lse_partial: cute.Tensor,  # [S*B, H, S_q] fp32 split-major partial LSE (natural log)
     o_out: cute.Tensor,  # [B, S_q, H, D]
     lse_out: Optional[cute.Tensor],  # [B, H, S_q] or None (None-specialized)
@@ -1592,8 +1609,10 @@ def _combine_decode_grid_kernel(
     o_base = o_partial.iterator.toint()
     lse_base = lse_partial.iterator.toint() + cutlass.Int64(cute.crd2idx((batch, head, q_row), lse_partial.layout)) * 4
     lse_step = cutlass.Int64(lse_partial.stride[0]) * cutlass.Int64(n_batch) * 4
-    o_step = cutlass.Int64(o_partial.stride[0]) * cutlass.Int64(n_batch) * 4
-    o_row_base = o_base + cutlass.Int64(cute.crd2idx((batch, q_row, head, d_ld), o_partial.layout)) * 4
+    o_half = cutlass.const_expr(o_partial.element_type != cutlass.Float32)
+    o_bytes = 2 if o_half else 4
+    o_step = cutlass.Int64(o_partial.stride[0]) * cutlass.Int64(n_batch) * o_bytes
+    o_row_base = o_base + cutlass.Int64(cute.crd2idx((batch, q_row, head, d_ld), o_partial.layout)) * o_bytes
     s_last = n_splits - cutlass.Int32(1)
     chain_base = chain * cutlass.Int32(DECODE_SPLITS_PER_CHAIN)
 
@@ -1615,7 +1634,10 @@ def _combine_decode_grid_kernel(
         for j in cutlass.range_constexpr(DECODE_SPLITS_PER_CHAIN):
             s_eff64 = cutlass.Int64(cute.math.min(s_base + cutlass.Int32(j), s_last))
             lse_v.append(_ld_global_f32(lse_base + s_eff64 * lse_step))
-            o_v.append(ld_global_v4(o_row_base + s_eff64 * o_step, cutlass.Float32))
+            if cutlass.const_expr(o_half):
+                o_v.append(_ld_global_half4_f32(o_row_base + s_eff64 * o_step, o_partial.element_type == cutlass.BFloat16))
+            else:
+                o_v.append(ld_global_v4(o_row_base + s_eff64 * o_step, cutlass.Float32))
         m_r = neg_inf
         for j in cutlass.range_constexpr(DECODE_SPLITS_PER_CHAIN):
             in_range = (s_base + cutlass.Int32(j)) < n_splits
@@ -2520,8 +2542,8 @@ def _launch_combine(
     kernel's own arms; ``compile_ptr``'s quantized entries name no form, so only
     a direct call reaches them) -- and never the decode-grid kernel.  Every
     other launch takes the module's own three-way rule (``_launch_own_forms``):
-    under AUTO / ON / OFF a sink, an amax or an output scale, half partials, an
-    unaligned slab, a grid past the bound (AUTO) or OFF itself; under LEAN_WALK
+    under AUTO / ON / OFF a sink, an amax or an output scale, half partials (but
+    not under ON), an unaligned slab, a grid past the bound (AUTO) or OFF itself; under LEAN_WALK
     a sink, half partials or an unaligned slab.  ``quant_divisor`` (appended; the fused gated e4m3 entry) reads ``scale_o`` as the
     static per-tensor DEQUANT scale (``inv = div.rn(1, s)`` on device) and stores the e4m3 row packed; it is the ONE caller whose scale the
     decode-grid kernel admits (``scale_o is None or quant_divisor``) -- the quantized entries' multiplier scale keeps the module's own
@@ -2592,13 +2614,15 @@ def _launch_combine(
                 quant_rounding,
             )
     else:
-        # The decode-grid kernel's geometry test is the lean path's own: lane l reads columns 4l..4l+3 of the compact fp32 partial
-        # rows as one 16-byte load when d_v % 4 == 0 and the slab is 16-byte aligned; any other d_v / base (legal through this
-        # runtime-shape entry) takes the module's forms, whose bounded element loads and stores serve it.
+        # The decode-grid kernel's geometry test is the lean path's own: lane l reads columns 4l..4l+3 of the compact partial rows
+        # as one load (16 bytes fp32, 8 bytes f16 / bf16) when d_v % 4 == 0 and the slab is aligned to it; any other d_v / base
+        # (legal through this runtime-shape entry) takes the module's forms, whose bounded element loads and stores serve it.
+        # Half partials take it only under DECODE_GRID_ON: AUTO's bound was measured on fp32 partials, so the AUTO entries keep
+        # their half launches on the module's forms.
         use_decode_grid = cutlass.Int32(0) == cutlass.Int32(1)
         if cutlass.const_expr(
             decode_grid != DECODE_GRID_OFF
-            and o_partial.element_type == cutlass.Float32
+            and (o_partial.element_type == cutlass.Float32 or (decode_grid == DECODE_GRID_ON and o_partial.element_type in (cutlass.Float16, cutlass.BFloat16)))
             and amax_o is None
             and (scale_o is None or quant_divisor)
             and sinks is None
@@ -2606,7 +2630,8 @@ def _launch_combine(
         ):
             d32 = cutlass.Int32(D)
             o_base = o_partial.iterator.toint()
-            lean_ok = ((d32 & cutlass.Int32(3)) == cutlass.Int32(0)) & ((o_base & cutlass.Int64(15)) == cutlass.Int64(0))
+            align_mask = 15 if cutlass.const_expr(o_partial.element_type == cutlass.Float32) else 7
+            lean_ok = ((d32 & cutlass.Int32(3)) == cutlass.Int32(0)) & ((o_base & cutlass.Int64(align_mask)) == cutlass.Int64(0))
             if cutlass.const_expr(decode_grid == DECODE_GRID_ON):
                 use_decode_grid = lean_ok
             else:

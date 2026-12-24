@@ -33,7 +33,7 @@ import torch
 
 from cudnn.frost.compiled_cache import positional_entry
 
-from frost_test_utils import requires_blackwell, requires_dsl, requires_rubin
+from frost_test_utils import requires_blackwell, requires_dsl, requires_rubin, requires_sm80
 from test_sdpa_fwd_decode_d256_sm107 import _run_graph, requires_sm107_dsl
 
 # No module-level level mark: the direct cells are L0, the full graph-level split ladder below is L1 (its core is L0).
@@ -275,6 +275,47 @@ def test_decode_grid_stats_bases_and_output_dtypes(dtype, stats):
         assert _same(outs["auto"], outs["on"])
         if splits <= 16:
             assert _same(outs["on"], outs["off"])
+
+
+@L0
+@pytest.mark.parametrize("splits", [2, 8, 16, 33], ids=lambda s: f"s{s}")
+@pytest.mark.parametrize("shape", [(1, 6, 4, 128), (1, 16, 4, 64), (1, 24, 1, 256), (2, 3, 5, 160)], ids=lambda s: "b{}_h{}_sq{}_d{}".format(*s))
+@pytest.mark.parametrize("tag", ["bf16", "f16"])
+@pytest.mark.parametrize("_m", [pytest.param(None, marks=[requires_dsl, requires_sm80])])
+def test_decode_grid_reads_half_partials(_m, tag, shape, splits):
+    """Half partials (the SM80 split kernels' workspace) under ``DECODE_GRID_ON``: each element is widened exactly, so the
+    output matches the float64 reference of the rounded partials and, at <= 16 splits, is bitwise the OFF form's on the same
+    partials.  AUTO keeps half partials on the module's own forms (its bound was measured on fp32 partials)."""
+    from torch.profiler import ProfilerActivity, profile
+
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    b, h, sq, d = shape
+    dtype = torch.float16 if tag == "f16" else torch.bfloat16
+    fns = _entries(comb, dtype_o=tag, has_lse=True, dtype_partial=tag)
+    op32, lp, _, _ = _partials(b, h, sq, d, splits)
+    op = op32.to(dtype)
+    o = op.double().cpu().reshape(splits, b, sq, h, d)
+    scores = lp.double().cpu().reshape(splits, b, h, sq)
+    dead = torch.isneginf(scores).permute(0, 1, 3, 2).unsqueeze(-1)
+    maximum = scores.amax(0)
+    safe_maximum = torch.where(torch.isfinite(maximum), maximum, 0)
+    weights = (scores - safe_maximum).exp()
+    denominator = weights.sum(0)
+    ref_o = (weights.permute(0, 1, 3, 2).unsqueeze(-1) * o.masked_fill(dead, 0)).sum(0) / denominator.clamp_min(1).permute(0, 2, 1).unsqueeze(-1)
+    ref_lse = safe_maximum + denominator.log()
+    outs = {}
+    for name, fn in fns.items():
+        first = _launch(fn, op, lp, b, h, sq, d, splits, dtype=dtype)
+        assert _same(first, _launch(fn, op, lp, b, h, sq, d, splits, dtype=dtype)), f"{name}: two launches differ"
+        _check_reference(*first, ref_o, ref_lse, sq)
+        outs[name] = first
+    assert _same(outs["auto"], outs["off"]), "AUTO keeps half partials on the module's own forms"
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        _launch(fns["on"], op, lp, b, h, sq, d, splits, dtype=dtype)
+    assert any(e.name.startswith(_DECODE_GRID_KERNEL) for e in prof.events() if e.device_type.name == "CUDA"), "ON runs the decode-grid kernel"
+    if splits <= 16:
+        assert _same(outs["on"], outs["off"]), f"splits {splits} <= 16: the decode-grid output must be bitwise the OFF form's"
 
 
 @L0

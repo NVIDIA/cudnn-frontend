@@ -12,7 +12,17 @@ from cuda.bindings import driver
 from cudnn.frost.compiled_cache import compile_cached, positional_entry, template_key
 from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_NONE, MASK_SWA
 from .packed_init import FROST_SOURCE_DIGEST as _INIT_DIGEST, zero_outputs
-from cudnn.sdpa.fwd.kernels.sm100.split_combine import _launch_combine, DECODE_GRID_OFF
+from cudnn.sdpa.fwd.kernels.sm100.split_combine import _launch_combine, decode_grid_selected, DECODE_GRID_OFF, DECODE_GRID_ON, DECODE_SPLITS_PER_CHAIN
+
+
+def combine_form(h: int, s_q: int, d_v: int, splits: int, has_sink: bool) -> int:
+    """The split combine form of an SM80 plan, fixed at trace time.  Up to DECODE_SPLITS_PER_CHAIN splits the module's own
+    forms are kept: they are no slower there.  Past it the decode-grid kernel replaces their walk over every split where one
+    batch's grid fits its bound.  The forms round differently past that window, so the batch size never enters the choice and
+    a plan's bytes do not depend on it."""
+    if splits <= DECODE_SPLITS_PER_CHAIN:
+        return DECODE_GRID_OFF
+    return DECODE_GRID_ON if decode_grid_selected(1, h, s_q, d_v, has_sink) else DECODE_GRID_OFF
 
 
 @cute.jit
@@ -117,6 +127,7 @@ def _host(
         if cutlass.const_expr(params.has_sink and params.cu_seq_q_lens):
             # The shared reduction already accepts adjacent prefix pairs.
             combine_q_lens = cute.make_tensor(seq_q, cute.make_layout((b, 2), stride=(1, 1)))
+        decode_grid = combine_form(h, sq, dv, params.split_kv, params.has_sink)
         _launch_combine(
             partial_o,
             partial_stats,
@@ -133,7 +144,7 @@ def _host(
             (1, 1, 1),
             (0, 0),
             None,
-            DECODE_GRID_OFF,
+            decode_grid,
             stream,
             _view(sink, geometry[7]),
             combine_q_lens,

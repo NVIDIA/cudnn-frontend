@@ -16902,3 +16902,40 @@ not Racecheck or Synccheck qualification. Evidence logs and scripts are saved
 locally under the FE-CI workspace's
 `docs/triage_result/92761994/regression_sm107/`; they are not frontend source
 files or strict golden artifacts.
+
+## SM80 split forward with the decode-grid combine on half partials — 2026-12-24 (PT)
+
+A sink-free SM80 split plan past 16 splits now reduces its f16/bf16 partials
+with the shared decode-grid combine kernel when one batch's lean grid fits
+the 128-block bound. At 16 splits or fewer, and with a sink, the plan keeps the
+existing combine forms. Past 16 splits the two forms associate the sum
+differently, so the choice never reads the batch size.
+
+Tester: NVIDIA A100-PCIE-40GB (cc 8.0, 108 SMs), driver 13050; cuDNN 9.30.0
+(`backend_version()` 93000), CUDA 13.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0.
+Source: develop `8012535861` plus this change; the import path resolved to the
+branch checkout's `python/cudnn`.
+
+| Added L0 coverage | Cases | Contract |
+| --- | --- | --- |
+| `test_sink_free_split_forward_determinism_past_sixteen_splits` | 2 GPU (f16, bf16) | D64, split 32, 16 x 16 tiles, causal bottom-right, no window, S_q 17, S_kv 1024 (every split live, both 16-split chains populated); fresh-buffer replay, float64 reference, batch 1 against batch 129 slots under CUDA Graph replay with reordered, duplicated and empty neighbors, and a changed neighbor |
+| `test_decode_grid_reads_half_partials` | 32 GPU | f16/bf16 partials, four shapes (B1 H6 S_q4 D128, B1 H16 S_q4 D64, B1 H24 S_q1 D256, B2 H3 S_q5 D160), splits 2 / 8 / 16 / 33: float64 reference of the rounded partials, two launches bitwise, the decode-grid kernel bitwise the existing forms at <= 16 splits, the AUTO entry unchanged |
+
+Results: both determinism cases pass every replay and batch comparison and
+then skip at the golden lookup (no golden for this runtime; none recorded).
+Against the previous rule, which read the whole batch's grid, the same cases
+fail: `batch slot 0 o: 4/17408 bytes differ`, `lse: 18/544 bytes differ`.
+The SM80 forward split, paged, PackGQA, short-Q replay, half-contract and
+prepared-cache suites plus the combine suite ran at `-m "L0 or L1"`:
+**447 passed, 0 failed, 208 skipped** (the skips are the combine suite's
+Blackwell-only cases). Unverified: SM86 / SM89 (these plans run the same host
+on those parts) and every runtime other than the one above.
+
+```bash
+cd test/python
+python -m pytest -q -m "L0 or L1" -n 8 sdpa/frost/test_sdpa_fwd_split_sm80.py \
+  sdpa/frost/test_sdpa_fwd_split_sm80_determinism.py sdpa/frost/test_sdpa_fwd_paged_sm80.py \
+  sdpa/frost/test_sdpa_fwd_pack_gqa_sm80.py sdpa/frost/test_sdpa_sm80_short_q_replay.py \
+  sdpa/frost/test_sdpa_fwd_sm80_half_contract.py sdpa/frost/test_sdpa_sm80_prepared_compile_cache.py \
+  sdpa/frost/test_sdpa_split_combine_decode_grid.py
+```
