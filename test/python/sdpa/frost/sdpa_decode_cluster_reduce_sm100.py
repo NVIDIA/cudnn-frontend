@@ -23,11 +23,12 @@ O_ATOL = {torch.float16: 2e-2, torch.bfloat16: 5e-2}
 LSE_ATOL = 5e-3
 
 
-def _device():
+def _device(ccs=((10, 0),)):
+    """Skip unless the device is one of ``ccs``, the compute capabilities the tested tile's in-launch reduction is verified on."""
     from frost_test_utils import _dsl_installed
 
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("the in-launch reduction is verified on compute capability 10.0")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ccs:
+        pytest.skip(f"the in-launch reduction of this tile is verified on compute capability {ccs}")
     if not _dsl_installed():
         pytest.skip("requires a supported CuTe DSL")
 
@@ -582,11 +583,11 @@ def _execute_graph(g, pack, t, index):
     torch.cuda.synchronize()
 
 
-def _record(split, pack, reduce=None):
+def _record(split, pack, reduce=None, tile_m=16):
     import cudnn
 
     kt = cudnn.knob_type
-    record = {kt.TILE_M: 16, kt.TILE_N: 128, kt.TILE_CGA_M: 1, kt.SCHED_POLICY: 0, kt.PACK_GQA: int(pack), kt.SPLIT_KV: split}
+    record = {kt.TILE_M: tile_m, kt.TILE_N: 128, kt.TILE_CGA_M: 1, kt.SCHED_POLICY: 0, kt.PACK_GQA: int(pack), kt.SPLIT_KV: split}
     if reduce is not None:
         record[kt.CLUSTER_K_REDUCE] = int(reduce)
     return record
@@ -887,6 +888,13 @@ def test_d128_swap_ab_batch_invariance_and_replay(split):
 
 
 FP8_SWAP_AB = "sdpa_fwd_sm100_d128_fp8_swap_ab"
+# The SM107 engine of the same tile.
+FP8_SWAP_AB_SM107 = "sdpa_fwd_sm107_d128_fp8_swap_ab"
+
+
+def _fp8_swap_ab_engine():
+    """The FP8 swap-AB engine of the device's architecture."""
+    return FP8_SWAP_AB_SM107 if torch.cuda.get_device_capability() == (10, 7) else FP8_SWAP_AB
 
 
 class Fp8Runner(Runner):
@@ -960,13 +968,14 @@ def _fp8_graph(runner, order, knobs):
         pack[st] = stats
     g.validate()
     g.build_operation_graph()
-    g.create_execution_plan(next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[FP8_SWAP_AB], knobs)
+    g.create_execution_plan(next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_fp8_swap_ab_engine()], knobs)
     return g, pack, t
 
 
-def _fp8_run(runner, order, split, reduce):
-    """One pinned FP8 swap-AB plan of ``split`` chunks over a fresh poisoned workspace; returns the checked outputs."""
-    g, pack, t = _fp8_graph(runner, order, _record(split, runner.pack, reduce))
+def _fp8_run(runner, order, split, reduce, tile_m=16):
+    """One pinned FP8 swap-AB plan of ``split`` chunks on a ``tile_m``-column tile over a fresh poisoned workspace; returns the
+    checked outputs."""
+    g, pack, t = _fp8_graph(runner, order, _record(split, runner.pack, reduce, tile_m))
     previous = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")  # lengths, tables and scales are read on the device
     try:
@@ -974,7 +983,7 @@ def _fp8_run(runner, order, split, reduce):
     finally:
         torch.cuda.set_sync_debug_mode(previous)
     name = g.get_plan_name_at_index(0)
-    assert FP8_SWAP_AB in name and ("CLUSTER_K_REDUCE=1" in name) == bool(reduce), name
+    assert _fp8_swap_ab_engine() in name and ("CLUSTER_K_REDUCE=1" in name) == bool(reduce), name
     return snapshot(runner.check(t, f"FP8 split {split}, in-launch={reduce}"))
 
 
@@ -992,20 +1001,29 @@ FP8_CELLS = {
     "e5m2-q1-h32x4-s8-page64": dict(fp8=torch.float8_e5m2, heads=(32, 4), split=8, page=64, lens=(2048, 777, 2047)),
     # A partial last warp of V columns (D_v = 96) skips its TMEM load before the fold; two query rows of a G = 8 group.
     "dv96-q2-h8x1-s4-page16-scaled": dict(d_v=96, s_q=2, heads=(8, 1), split=4, page=16, lens=(2048, 1010, 1, 0), scales=(0.5, 1.75, 1.5, 0.8)),
+    # Sixteen chunks: a non-portable cluster.
+    "q1-h8x1-s16-page16": dict(heads=(8, 1), split=16, page=16, declared=4096, lens=(4096, 2048, 1, 0)),
+    # 24 rows of a G = 8 group on the sixteen-column tile: two token units per head group, each folding its own cluster.
+    "q3-h8x1-s4-page16-token-units": dict(s_q=3, heads=(8, 1), split=4, page=16, lens=(2048, 1010, 1, 0)),
+    # A launch past the small-launch bound (contract.d128_tile): 24 rows on the 32-column unit, 80 rows on 32-column token units.
+    "q3-h8x1-s8-page16-tile32": dict(s_q=3, heads=(8, 1), split=8, page=16, tile_m=32, declared=8192, lens=(8192, 4000, 1, 0, 2047)),
+    "q10-h8x1-s2-page16-tile32-token-units": dict(s_q=10, heads=(8, 1), split=2, page=16, tile_m=32, declared=8192, lens=(8192, 4000, 1, 0, 2047)),
 }
+# The parts the FP8 swap-AB tile's in-launch reduction is verified on.
+FP8_CCS = ((10, 0), (10, 3), (10, 7))
 FP8_SMOKE = "q1-h8x1-s4-page16"
 
 
 @pytest.mark.parametrize("name", sorted(FP8_CELLS))
 def test_fp8_reduction_matches_reference_and_two_launch_bytes(name):
     """Both forms of a pinned FP8 swap-AB split: each against the float64 reference, and the same O and Stats bytes."""
-    _device()
+    _device(FP8_CCS)
     kw = dict(FP8_CELLS[name])
-    split = kw.pop("split")
+    split, tile_m = kw.pop("split"), kw.pop("tile_m", 16)
     runner = Fp8Runner(d=128, seed=sorted(FP8_CELLS).index(name) + 401, **kw)
     order = list(range(len(runner.lens)))
-    two = _fp8_run(runner, order, split, None)
-    one = _fp8_run(runner, order, split, True)
+    two = _fp8_run(runner, order, split, None, tile_m)
+    one = _fp8_run(runner, order, split, True, tile_m)
     assert_bitwise(one, two, f"FP8 in-launch reduction against the two-launch form ({name})")
 
 
@@ -1016,7 +1034,7 @@ def test_fp8_reduction_smoke():
 
 def test_fp8_byte_identity_element_budget():
     """Byte identity over enough elements to see a one-ulp difference of the fold order (full caches, 2, 4 and 8 chunks)."""
-    _device()
+    _device(FP8_CCS)
     compared = 0
     for i, split in enumerate((2, 4, 8)):
         runner = Fp8Runner(d=128, heads=(32, 4), page=16, lens=[2048] * 96, seed=420 + i)
@@ -1033,7 +1051,7 @@ def test_fp8_byte_identity_element_budget():
 def test_fp8_batch_invariance_and_replay(split):
     """In the in-launch form, a sequence alone, among 8 and among 64, reordered and duplicated keeps its O and Stats bytes,
     and eight fresh-workspace launches of one batch store the same bytes."""
-    _device()
+    _device(FP8_CCS)
     lens = [2048, 1000, 0, 129, 1536, 64, 2047, 1]
     runner = Fp8Runner(d=128, heads=(8, 1), page=16, lens=lens, seed=453)
     target = _fp8_run(runner, [0], split, True)

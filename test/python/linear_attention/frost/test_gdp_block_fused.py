@@ -85,6 +85,28 @@ def host_check(positional, keyword, heads=6, **kw):
 
 
 @pytest.mark.cpu_only_test
+def test_a_call_past_the_k_row_range_is_declined_by_name():
+    positional, keyword = operands(lens=(5,))
+    most = ((1 << 31) - 1) // (entry.STEPS * 6 * K)
+    wide = torch.empty(1, entry.row_channels(6), dtype=torch.bfloat16).expand(most + 1, -1)
+    with pytest.raises(ValueError, match=f"a call holds at most {most} tokens at 6 heads"):
+        host_check({**positional, "x": wide}, keyword, device="cpu")
+
+
+@pytest.mark.cpu_only_test
+def test_a_window_call_on_rows_of_the_long_size_is_declined_by_name():
+    from cudnn.linear_attention.frost.common.gdp_slot import slot_tables
+
+    counts = torch.ones(1, dtype=torch.int32)
+    positional, keyword = operands(lens=(5,), open_chunk_size=slot_tables(6, 6, 6, True).size)
+    assert host_check(positional, keyword, device="cpu") == (5, 1)
+    with pytest.raises(ValueError, match="num_accepted_tokens .a window call. is served on open_chunk rows without the long region"):
+        host_check(positional, keyword, device="cpu", num_accepted_tokens=counts)
+    positional, keyword = operands(lens=(5,), open_chunk_size=slot_tables(6, 6, 6).size)
+    assert host_check(positional, keyword, device="cpu", num_accepted_tokens=counts) == (5, 1)
+
+
+@pytest.mark.cpu_only_test
 def test_served_operands_pass_the_host_checks():
     positional, keyword = operands(lens=(5, 1, 9))
     assert host_check(positional, keyword, device="cpu") == (15, 3)
@@ -358,7 +380,7 @@ def bits_equal(a, b):
 class Model:
     """One layer's parameters and a slot pool whose buffers start with arbitrary bytes."""
 
-    def __init__(self, heads, slots, device, seed=0, spec=0):
+    def __init__(self, heads, slots, device, seed=0, spec=0, long=False):
         from cudnn.linear_attention import gated_delta_product_open_chunk_size
 
         self.heads, self.device = heads, device
@@ -367,7 +389,8 @@ class Model:
         self.block = entry.GdpBlockFused(device, heads)
         g = torch.Generator(device=device).manual_seed(seed + 1)
         self.state = torch.randn(slots, heads, V, K, generator=g, device=device)
-        self.open_chunk = torch.randint(0, 255, (slots, gated_delta_product_open_chunk_size(heads)), generator=g, device=device, dtype=torch.uint8)
+        size = gated_delta_product_open_chunk_size(heads, long_sequences=long)
+        self.open_chunk = torch.randint(0, 255, (slots, size), generator=g, device=device, dtype=torch.uint8)
         self.conv_state = torch.randn(slots, entry.conv_state_rows(spec), entry.conv_channels(heads), generator=g, device=device).to(torch.bfloat16)
 
     def rows(self, tokens, seed):
@@ -451,6 +474,25 @@ def test_prefill_equals_chunked_prefill_equals_decode(heads):
     ):
         got = model.cuts(x, cuts, slot)
         assert bits_equal(got, one[: cuts[-1][1]]), label
+
+
+def test_prefill_equals_chunked_prefill_equals_decode_past_the_first_boundary():
+    """A sequence past 8192 tokens, on ``open_chunk`` rows of the long size: the recurrence cuts it at the anchored
+    schedule's boundaries, and the block's calls on a slot (cut on and around them, one token per call across them) and
+    its stateless call return the same bytes."""
+    device = served_device()
+    model = Model(6, 4, device, long=True)
+    tokens = 10400
+    x = model.rows(tokens, 5)
+    one = model.cuts(x, [(0, tokens)], 0)
+    assert bool(torch.isfinite(one.float()).all())
+    assert bits_equal(model.stateless(x, [tokens]), one), "stateless"
+    for label, cuts, slot in (
+        ("cut on and around the boundaries", [(0, 8191), (8191, 8192), (8192, 10239), (10239, 10241), (10241, tokens)], 1),
+        ("one token per call over the first boundary", [(0, 8150)] + [(t, t + 1) for t in range(8150, 8260)] + [(8260, tokens)], 2),
+        ("one token per call over the second boundary", [(0, 10200)] + [(t, t + 1) for t in range(10200, 10300)] + [(10300, tokens)], 3),
+    ):
+        assert bits_equal(model.cuts(x, cuts, slot), one), label
 
 
 @pytest.mark.parametrize("heads", (6, 24))
@@ -1553,3 +1595,99 @@ def test_compile_takes_the_counts_of_a_window_call():
     )  # fmt: skip
     for t, was in zip((model.state, model.open_chunk, model.conv_state), kept):
         assert bits_equal(t, was)
+
+
+def test_a_window_call_takes_rows_of_the_default_size_and_stops_at_token_8192():
+    """A window call runs inside a sequence's first 8192 tokens.  On ``open_chunk`` rows of the long size it is
+    declined by name and no slot buffer is written (such rows serve calls without counts on).  On rows of the default
+    size a window that would pass token 8192 gives NaN rows for its sequence and leaves the slot refused, while the
+    sequence beside it keeps its bytes and nothing around ``out`` or beside the two slots is written."""
+    device = served_device()
+    wide = Model(6, 2, device, spec=5, long=True)
+    x = wide.rows(8192, 79)
+    one = Model(6, 1, device).cuts(x, [(0, 8192)], 0)
+    kept = [t.clone() for t in (wide.state, wide.open_chunk, wide.conv_state)]
+    for position in (0, 8):
+        with pytest.raises(ValueError, match="num_accepted_tokens .a window call. is served on open_chunk rows without the long region"):
+            wide.call(x[:4], [4], [1], [position], accepted=[1])
+    for t, was in zip((wide.state, wide.open_chunk, wide.conv_state), kept):
+        assert bits_equal(t, was), "a declined call writes no slot buffer"
+    assert bits_equal(wide.cuts(x[:150], [(0, 100), (100, 150)], 1), one[:150]), "rows of the long size without counts"
+
+    model = Model(6, 4, device, spec=5)  # slots 0 and 3 stand guard
+    model.call(torch.cat([x[:8188], x[:40]]), [8188, 40], [1, 2], [0, 0])
+    guard = [t[[0, 3]].clone() for t in (model.state, model.open_chunk, model.conv_state)]
+    canary = torch.full((10, 6 * V), 3.0, dtype=torch.bfloat16, device=device)
+
+    def window(rows, position, count, at):
+        """Sequence 1 brings ``rows`` at ``position``, sequence 2 four tokens at ``at``; ``out`` lies between guard rows."""
+        n = rows.shape[0]
+        out = canary[1 : n + 5]
+        model.block(
+            torch.cat([rows, x[at : at + 4]]), torch.tensor([0, n, n + 4], dtype=torch.int32, device=device), *model.weights,
+            state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state,
+            state_indices=torch.tensor([1, 2], dtype=torch.int32, device=device), positions=torch.tensor([position, at], dtype=torch.int64, device=device),
+            out=out, num_accepted_tokens=torch.tensor([count, 1], dtype=torch.int32, device=device),
+        )  # fmt: skip
+        assert bits_equal(out[n:], one[at : at + 4]), "the sequence beside it"
+        assert bool((canary[0] == 3.0).all()) and bool((canary[n + 5 :] == 3.0).all()), "the rows around out"
+        return out[:n].clone()
+
+    assert bits_equal(window(x[8188:8191], 8188, 1, 40), one[8188:8191]), "a window in front of token 8192"
+    refused = window(torch.cat([x[8190:8192], x[:2]]), 8190, 2, 41)
+    assert bool(torch.isnan(refused.float()).all()), "a window that would pass token 8192"
+    assert int(model.open_chunk[1, :8].view(torch.int64)[0]) == -1, "the refused sequence's slot"
+    for t, was in zip((model.state, model.open_chunk, model.conv_state), guard):
+        assert bits_equal(t[[0, 3]], was), "the slots beside the call's"
+
+
+def test_slot_buffers_of_another_size_are_declined_by_shape():
+    """The block takes its slot buffers by their shapes: ``open_chunk`` rows of a size that is neither the default nor
+    the long one, or another row count than the pool's, and a ``conv_state`` of another row count are declined before
+    a launch, in a plain call and in a window call, and no slot buffer is written."""
+    from cudnn.linear_attention import gated_delta_product_open_chunk_size as size
+
+    device = served_device()
+    model = Model(6, 2, device, spec=5)
+    x = model.rows(4, 91)
+    good = model.open_chunk, model.conv_state
+    kept = [t.clone() for t in (model.state, model.open_chunk, model.conv_state)]
+    short, long = size(6), size(6, long_sequences=True)
+    for shape in ((2, short + 16), (2, long + 16), (3, short), (-(-2 * long // short), short)):
+        model.open_chunk = torch.zeros(shape, dtype=torch.uint8, device=device)
+        for accepted in (None, [1]):
+            with pytest.raises(ValueError, match="open_chunk must be"):
+                model.call(x, [4], [1], [0], accepted=accepted)
+    model.open_chunk = good[0]
+    model.conv_state = torch.zeros(3, *good[1].shape[1:], dtype=torch.bfloat16, device=device)
+    for accepted in (None, [1]):
+        with pytest.raises(ValueError, match="conv_state must be"):
+            model.call(x, [4], [1], [0], accepted=accepted)
+    model.conv_state = good[1]
+    for t, was in zip((model.state, model.open_chunk, model.conv_state), kept):
+        assert bits_equal(t, was), "a declined call writes no slot buffer"
+
+
+def test_a_pool_of_one_slot_keeps_the_blocks_stride_rule():
+    """The block holds the state pool to its rule on every axis, also on a pool of one slot: a padded, 16-byte aligned
+    slot stride returns the dense pool's bytes and writes nothing around the slot's row, and a slot stride of 1 or off
+    the 16-byte grid is declined by name with nothing written."""
+    device = served_device()
+    dense = Model(6, 1, device)
+    x = dense.rows(70, 93)
+    want = dense.call(x, [70], [0], [0]), dense.state.clone()
+    row = 6 * V * K
+    for step, served in ((row + 512, True), (1, False), (row + 2, False)):
+        model = Model(6, 1, device)
+        base = torch.full((row + 8192,), 0.25, device=device)
+        model.state = base.as_strided((1, 6, V, K), (step, V * K, K, 1), 4096)
+        model.state.copy_(Model(6, 1, device).state)
+        was = base.clone()
+        if served:
+            assert bits_equal(model.call(x, [70], [0], [0]), want[0]), f"slot stride {step}"
+            assert bits_equal(model.state, want[1]), f"slot stride {step}: the slot's row"
+            assert bool((base[:4096] == 0.25).all()) and bool((base[4096 + row :] == 0.25).all()), f"slot stride {step}: around the row"
+        else:
+            with pytest.raises(ValueError, match="state needs .* non-overlapping row, head and slot strides"):
+                model.call(x, [70], [0], [0])
+            assert bits_equal(base, was), f"slot stride {step}: a declined call writes nothing"

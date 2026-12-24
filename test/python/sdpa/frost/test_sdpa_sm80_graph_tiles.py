@@ -22,8 +22,8 @@ _POINTS = [
         (128, 128, (64, 128), (64, 128)),
         (192, 128, (64, 128), (64, 128)),
         (256, 256, (64, 128), (32, 64)),
-        (512, 512, (32,), (16,)),
-        (576, 512, (32,), (16,)),
+        (512, 512, (32, 64), (16, 32)),
+        (576, 512, (32, 64), (16, 32)),
     )
     for m in ms
     for n in ns
@@ -97,7 +97,7 @@ def test_explicit_graph_geometry(d, dv, m, n, mode):
         (192, 128, {"tile_n": 8}, "tile_n"),
         (256, 256, {"tile_n": 128}, "tile_n"),
         (248, 200, {"tile_n": 128}, "tile_n"),
-        (512, 512, {"tile_m": 64}, "tile_m"),
+        (512, 512, {"tile_m": 128}, "tile_m"),
         (576, 512, {"tile_n": 64}, "tile_n"),
         (192, 128, {"cga": 2}, "cga"),
     ],
@@ -195,7 +195,7 @@ def test_public_graph_geometry_rebind_replay(d, dv, m, n, cudnn_handle, monkeypa
     case = _case(d, dv, sq=192, layout="gapped", stats=m != 128, causal=scheduler == 2, graph_knobs=public)
     g = case.graph
     assert g.get_engine_and_knobs_at_index(g._plan_index)[1] == public
-    warps = m // 16 if m in (16, 32) and d <= 256 else 4 if m == 64 or d == 64 or d > 256 else 8
+    warps = m // 8 if d > 256 else m // 16 if m in (16, 32) else 4 if m == 64 or d == 64 else 8
     assert observed and observed[-1] == (m, n, warps)
     execution_stream = torch.cuda.ExternalStream(cudnn.get_stream(cudnn_handle))
     for binding in range(2):
