@@ -2809,12 +2809,17 @@ def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
     return facts.s_q < 64 or launch.q_tiles * launch.heads_q * facts.b < (facts.device_sm_count or 0)
 
 
+def sm120_d256_split_mask(facts) -> bool:
+    """The D256 THD split's timed mask: bottom-right causal, or one query row without a mask (the same function)."""
+    return (facts.causal and facts.bottom_right) or (facts.s_q == 1 and not facts.causal)
+
+
 def _sm120_paged_thd_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
     """SM120 paged THD graphs whose general-tile launch takes the split model: plain or causal masks without a sink, window, bias
-    or kv_mask (the timed domain); on the D256 tile, bottom-right causal launches over at least _SM120_PAGED_THD_D256_SPLIT_MIN_KV keys."""
+    or kv_mask (the timed domain); on the D256 tile, sm120_d256_split_mask launches over at least _SM120_PAGED_THD_D256_SPLIT_MIN_KV keys."""
     if not (facts.has_paged_kv and sm120_thd_split_domain(caps, facts) and not sm120_decode_tile(caps, tile_m)):
         return False
-    if _selected_d_shape(caps, facts) == _SM120_D256_FLAVOR and not (facts.causal and facts.bottom_right and facts.s_kv >= _SM120_PAGED_THD_D256_SPLIT_MIN_KV):
+    if _selected_d_shape(caps, facts) == _SM120_D256_FLAVOR and not (sm120_d256_split_mask(facts) and facts.s_kv >= _SM120_PAGED_THD_D256_SPLIT_MIN_KV):
         return False
     return not (facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask)
 

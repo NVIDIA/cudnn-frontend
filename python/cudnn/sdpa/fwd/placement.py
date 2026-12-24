@@ -168,7 +168,8 @@ replay, 294 cells: groups 3-8, b 1-64, KV 1k-32k, s_q 1-64, page 16). The 109 la
 time (geomean 0.41). It also leads every such launch whose first plan splits KV, one-row queries and MHA included: over heads 16/16,
 32/8, 24/8, 12/2, 8/1 and 64/8, s_q 1-512, b 1-16 and KV 4k-131k, 347 of 384 cells changed and ran 0.25 of develop's default time
 (geomean, 0.07-1.01) and at most 1.01 of the backend's (study sm120_paged_thd_d256_split_20261223, same GPU, cuDNN 9.30.0.32).
-The split runs from 4k keys under that mask only (heuristics._SM120_PAGED_THD_D256_SPLIT_MIN_KV). A packed, unsplit one-row plan
+The split runs from 4k keys under that mask only, a one-row graph without a mask included (the same function;
+heuristics.sm120_d256_split_mask, _SM120_PAGED_THD_D256_SPLIT_MIN_KV). A packed, unsplit one-row plan
 leads from ``SM120_PAGED_THD_D256_SQ1_PACK_MIN_KV`` keys while b * h_kv fits one wave (timed at 8k-32k keys, b 12-16, groups 3-8:
 0.89-1.01 of the backend's time). Shorter caches, deeper one-row launches and the other masks were not timed and keep the rules below.
 Heads past D128 (D192, D192xV128, D256xV128 on the general tile, D256 on the D256 tile) follow ``_sm120_paged_thd_wide_lead``
@@ -980,10 +981,12 @@ def _sm120_paged_thd_packed_lead(facts) -> bool:
 
 
 def _sm120_paged_thd_d256_lead(facts) -> bool:
-    """Whether the D256 tile's first plan leads a bottom-right causal THD graph over paged K/V on SM120 (module docstring)."""
-    if (facts.d_qk, facts.d_v) != SM120_PAGED_THD_PACKED_D256 or not (facts.causal and facts.bottom_right):
+    """Whether the D256 tile's first plan leads a bottom-right causal (or unmasked one-row) THD graph over paged K/V on SM120
+    (module docstring)."""
+    from .heuristics import planned_launch, sm120_d256_split_mask
+
+    if (facts.d_qk, facts.d_v) != SM120_PAGED_THD_PACKED_D256 or not sm120_d256_split_mask(facts):
         return False
-    from .heuristics import planned_launch
 
     launch = planned_launch(facts)
     if launch is None or (launch.pack_g == 1 and launch.split_kv == 1):

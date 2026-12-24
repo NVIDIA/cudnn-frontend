@@ -1280,10 +1280,64 @@ def test_sm120_paged_thd_d256_split_skips_bandwidth_bound_launches():
     assert split(1) == 1
 
 
+def _sm120_paged_thd_d256_graph_facts(mask, b=1, s_kv=8192, h=32, kh=8, d=256, page=16):
+    """Facts of a one-row THD D256 graph over paged K/V as the analyzer reads them, on an SM120 part."""
+    from cudnn.sdpa.graph_analyzer import analyze
+
+    i32, f32 = cudnn.data_type.INT32, cudnn.data_type.FLOAT
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=f32, compute_data_type=f32)
+    pages = -(-s_kv // page)
+    q = g.tensor(dim=(b, h, 1, d), stride=(h * d, d, h * d, 1), data_type=cudnn.data_type.BFLOAT16)
+    ro, ro_s = (g.tensor(dim=(b + 1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i32) for _ in range(2))
+    q.set_ragged_offset(ro)
+    k, v = (g.tensor(dim=(b * pages, kh, page, d), stride=(kh * page * d, page * d, d, 1), data_type=cudnn.data_type.BFLOAT16) for _ in range(2))
+    tk, tv = (g.tensor(dim=(b, 1, pages, 1), stride=(pages, pages, 1, 1), data_type=i32) for _ in range(2))
+    slq, slk = (g.tensor(dim=(b, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i32) for _ in range(2))
+    masks = {"bottom_right": dict(use_causal_mask_bottom_right=True), "top_left": dict(use_causal_mask=True), "none": {}}
+    o, s = g.sdpa(
+        q=q,
+        k=k,
+        v=v,
+        generate_stats=True,
+        attn_scale=d**-0.5,
+        use_padding_mask=True,
+        seq_len_q=slq,
+        seq_len_kv=slk,
+        paged_attention_k_table=tk,
+        paged_attention_v_table=tv,
+        paged_attention_max_seq_len_kv=s_kv,
+        **masks[mask],
+    )
+    o.set_output(True).set_dim((b, h, 1, d)).set_stride((h * d, d, h * d, 1)).set_ragged_offset(ro)
+    s.set_output(True).set_dim((b, h, 1, 1)).set_stride((h, 1, h, 1)).set_data_type(f32).set_ragged_offset(ro_s)
+    return replace(analyze(g), device_cc=(12, 0), device_sm_count=188, backend_lead_engine=8)
+
+
+@pytest.mark.L0
+def test_sm120_paged_thd_d256_one_row_without_a_mask_splits_and_leads_like_bottom_right():
+    """One query row without a mask is the bottom-right causal row: the D256 THD split and its lead take it as the analyzer reads it,
+    and a one-row top-left diagonal, which sees only the first key, stays out."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+    d256 = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm120_d256_all_compute")
+    seen = {}
+    for mask in ("bottom_right", "none", "top_left"):
+        facts = _sm120_paged_thd_d256_graph_facts(mask)
+        assert facts.thd and facts.s_q == 1 and facts.has_paged_kv, mask
+        knobs = heuristics._knob_sets(d256, facts)[0]
+        with heuristics.holding_plan(facts, d256, knobs):
+            launch = heuristics.planned_launch(facts)
+            seen[mask] = (facts.causal, launch.split_kv > 1, placement.place(spec, facts) == placement.LEAD)
+    assert seen["none"][0] is False and seen["none"][1:] == seen["bottom_right"][1:] == (True, True), seen
+    assert seen["top_left"][1:] == (False, False), seen
+
+
 @pytest.mark.L0
 def test_sm120_paged_thd_d256_untimed_launches_keep_the_rules_below():
-    """Top-left and unmasked diagonals and caches under the split floor neither split nor pack below the packing floor, and their
-    one-row queries trail; a packed, unsplit one-row plan leads only from the cache floor and within one wave of KV heads."""
+    """Top-left diagonals, unmasked launches past one query row and caches under the split floor neither split nor pack below the
+    packing floor, and their one-row queries trail; a packed, unsplit one-row plan leads only from the cache floor and within one
+    wave of KV heads."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
@@ -1301,6 +1355,8 @@ def test_sm120_paged_thd_d256_untimed_launches_keep_the_rules_below():
     masks = (dict(causal=True, bottom_right=False), dict(causal=False, bottom_right=False))
     short = dict(causal=True, bottom_right=True, s_kv=heuristics._SM120_PAGED_THD_D256_SPLIT_MIN_KV // 2)
     for over, s_q, b in itertools.product((*(dict(m, s_kv=32768) for m in masks), short), (1, 4, 16), (1, 4)):
+        if s_q == 1 and not over["causal"]:
+            continue  # one unmasked row is the bottom-right causal row
         launch, lead = first(**over, s_q=s_q, b=b)
         units = b * 8 * -(-s_q * 4 // 128)
         assert launch.split_kv == 1 and (launch.pack_g > 1) == (units >= heuristics._SM120_THD_PACK_MIN_UNITS), (over, s_q, b)
