@@ -986,6 +986,13 @@ def test_collective_prepare_failure():
                 stack.enter_context(patch("cudnn.frost.buffers._cutedsl_has_sm107", return_value=False))
             with expect_prepare_error(NotImplementedError if failing else RuntimeError, "sm_107a" if failing else "another rank"):
                 prepare_kda_cp(bounds, group)
+        with ExitStack() as stack:
+            if failing:
+                stack.enter_context(patch("cudnn.frost.buffers.current_sm", return_value=107))
+                stack.enter_context(patch("cudnn.frost.buffers._cutedsl_has_sm107", return_value=True))
+                stack.enter_context(patch("cudnn.frost.buffers.cutedsl_compiler_version", return_value=(12, 9)))
+            with expect_prepare_error(NotImplementedError if failing else RuntimeError, "CUDA 13.4" if failing else "another rank"):
+                prepare_kda_cp(bounds, group)
         for target in ("kimi_cp.Layout.from_bounds", "_kimi_cp_boundary.BoundaryExchange"):
             inject = patch("cudnn.linear_attention." + target, side_effect=torch.OutOfMemoryError("injected setup failure"))
             with inject if failing else nullcontext():
