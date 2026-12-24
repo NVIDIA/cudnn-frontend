@@ -918,6 +918,21 @@ def _nvfp4_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
     )
 
 
+_FP8_DTYPES = (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
+
+
+def _device_admitted(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
+    """Whether the current device is one of this row's architectures."""
+    cc = facts.device_cc
+    sm = None if cc is None else cc[0] * 10 + cc[1]
+    return sm is not None and (capabilities.sm_lo <= sm <= capabilities.sm_hi or sm in capabilities.sm_extra)
+
+
+def _wrong_device(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> str:
+    extra = "".join(f" or SM{code}" for code in sorted(capabilities.sm_extra))
+    return f"requires SM{capabilities.sm_lo}-{capabilities.sm_hi}{extra}; current device is {facts.device_cc}"
+
+
 def _low_bit_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
     return _mixed_fp8_kv(capabilities, facts) or _nvfp4_kv(capabilities, facts)
 
@@ -926,7 +941,7 @@ def _mixed_fp8_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> boo
     return (
         not (facts.is_fp8 or facts.is_mxfp8 or facts.is_backward)
         and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
-        and facts.kv_dtype in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
+        and facts.kv_dtype in _FP8_DTYPES
         and facts.uniform_qo_dtype
         and (
             (facts.d_qk, facts.d_v) in capabilities.mixed_fp8_kv_d_shapes
@@ -2274,6 +2289,12 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "nonpaged FROST SDPA requires Q, K, and V to be all dense or all ragged"
     if facts.is_backward:
         return "this engine serves sdpa() forward graphs only"
+    if capabilities.sm_hi < 90 and _device_admitted(capabilities, facts):
+        fp8 = "FP8 Q/K/V" if facts.is_fp8 else "MXFP8 Q/K/V" if facts.is_mxfp8 else "FP8 K/V" if facts.kv_dtype in _FP8_DTYPES else None
+        if fp8 is not None:
+            # Ahead of the per-row envelope checks, so every SM8x row gives the same answer.
+            cc = facts.device_cc
+            return f"SM{cc[0]}{cc[1]} has no FP8 attention path: the SM80 engines serve FP16/BF16 Q, K and V; this graph has {fp8}"
     if knobs is not None and not isinstance(knobs, SdpaFwdKnobs):
         return f"knob request is a {type(knobs).__name__}, not SdpaFwdKnobs — wrong operation's vocabulary"
     if knobs is not None and knobs.split_kv_runtime and not _device_split_admits(capabilities, facts, knobs):
@@ -2998,11 +3019,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 return "score_max / score_sum_exp cannot be combined with split_kv > 1 (the combine writes no score outputs)"
             if knobs.cga == 1 and not capabilities.score_stats_thd:
                 return "score_max / score_sum_exp are stored by the 2-CTA prefill tile; cga=1 selects a tile without the store"
+    if not _device_admitted(capabilities, facts):
+        return _wrong_device(capabilities, facts)
     cc = facts.device_cc
-    sm = None if cc is None else cc[0] * 10 + cc[1]
-    if sm is None or not (capabilities.sm_lo <= sm <= capabilities.sm_hi or sm in capabilities.sm_extra):
-        extra = "".join(f" or SM{code}" for code in sorted(capabilities.sm_extra))
-        return f"requires SM{capabilities.sm_lo}-{capabilities.sm_hi}{extra}; current device is {cc}"
     if facts.batch_invariant != capabilities.batch_invariant:
         return (
             "the BATCH_INVARIANT numerical note is served by the batch-invariant rows only"
@@ -6025,6 +6044,9 @@ def analyze_for(spec: EngineSpec, graph, knobs: Optional[SdpaFwdKnobs] = None):
     facts = graph._facts_for(ga.analyze)
     if facts is None:
         return None, "graph is not a single sdpa() forward node (optionally followed by O * sigmoid(G))"
+    if facts.device_cc is not None and not _device_admitted(spec.capabilities, facts):
+        # Ahead of the row's own clauses, so a no-plan error can set other architectures' rows aside.
+        return facts, _wrong_device(spec.capabilities, facts)
     return facts, mismatch(spec.capabilities, facts, knobs)
 
 
