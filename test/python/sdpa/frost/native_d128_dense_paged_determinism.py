@@ -24,8 +24,8 @@ def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=Non
 
     if arch == "sm107":
         _rubin_only()
-    elif torch.cuda.get_device_capability() not in ((10, 0), (10, 3)) or head_dim != 128 or shared:
-        pytest.skip("the SM100 / SM103 D128 bodies")
+    elif torch.cuda.get_device_capability() not in ((10, 0), (10, 3)) or head_dim not in (64, 128, 256) or shared:
+        pytest.skip("the SM100 / SM103 D64 / D128 / D256 bodies")
     dtype, kv_dtype = getattr(torch, dtype_name), getattr(torch, kv_name)
     h, kh, sq, d, page, blocks = num_q_heads, 2, 17, head_dim, 16, 17
     dv = d if value_dim is None else value_dim
@@ -120,8 +120,9 @@ def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=Non
                 if head_dim >= 512
                 else {256: "d256_f16_lookahead/kernel.py", 192: "d192_f16_multi_q/kernel.py"}.get(head_dim, "d128_f16_multi_q/kernel.py")
             )
-            if arch == "sm100":
-                kernel = "d128_f16_multi_q/kernel.py" if cga == 2 else "d128_f16_single_q/kernel.py"
+            if arch == "sm100" and head_dim != 256:
+                # D64 runs the multi-Q body at either CGA; D128 at CGA 1 is the single-Q body.
+                kernel = "d128_f16_multi_q/kernel.py" if cga == 2 or head_dim == 64 else "d128_f16_single_q/kernel.py"
             assert api._k_mod.__file__.endswith("sm100/d128_f16_single_q/kernel.py" if shared else f"{arch}/{kernel}")
             assert api.flavor == (head_dim, dv)
             assert api._k_mod.CFG.PAGED_KV and not api._k_mod.CFG.THD_VARLEN
@@ -233,14 +234,18 @@ def test_shared_single_q_replay_batch_and_golden(dtype_name, kv_name, split, hea
     test_replay_batch_and_golden(dtype_name, kv_name, 1, split, 128, head_dim=head_dim, shared=True)
 
 
-# SM100 / SM103: the D128 multi-Q body at CGA 2, whose FP8 K/V runs through the converter warpgroup's raw slots.
+# SM100 / SM103: the D64 / D128 multi-Q body, whose FP8 K/V runs through the converter warpgroup's raw slots, and the D256
+# lookahead pair, which widens FP8 K/V in its load and store warps over unpacked queries.
 _SM100_CASES = [
-    ("bfloat16", "bfloat16", 2, 1, 128),
-    ("bfloat16", "float8_e4m3fn", 2, 1, 128),
-    ("float16", "float8_e5m2", 2, 3, 128),
+    ("bfloat16", "bfloat16", 2, 1, 128, 128),
+    ("bfloat16", "float8_e4m3fn", 2, 1, 128, 128),
+    ("float16", "float8_e5m2", 2, 3, 128, 128),
+    ("bfloat16", "float8_e4m3fn", 1, 1, 128, 64),
+    ("float16", "float8_e5m2", 2, 1, 128, 64),
+    ("bfloat16", "float8_e4m3fn", 2, 1, 128, 256),
 ]
 
 
-@pytest.mark.parametrize("dtype_name,kv_name,cga,split,tile_n", _SM100_CASES)
-def test_sm100_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n):
-    test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, arch="sm100")
+@pytest.mark.parametrize("dtype_name,kv_name,cga,split,tile_n,head_dim", _SM100_CASES)
+def test_sm100_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, head_dim):
+    test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, head_dim=head_dim, pack=head_dim != 256, arch="sm100")

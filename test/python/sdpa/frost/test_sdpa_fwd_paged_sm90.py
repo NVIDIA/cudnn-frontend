@@ -34,6 +34,20 @@ def native(monkeypatch):
     ],
 )
 def test_paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads):
+    _paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads)
+
+
+@pytest.mark.parametrize("dtype,kv_dtype", [(torch.bfloat16, torch.float8_e4m3fn), (torch.float16, torch.float8_e5m2)], ids=["bf16-e4m3", "fp16-e5m2"])
+@pytest.mark.parametrize(
+    "page,dims,mask,packed,splits,sq,sched,heads",
+    [(8, (128, 128), "none", False, 1, 67, 0, 4), pytest.param(16, (64, 64), "br_swa", True, 3, 1, 0, 16, id="d64-g8-decode")],
+)
+def test_paged_replay_fp8_kv(dtype, kv_dtype, page, dims, mask, packed, splits, sq, sched, heads):
+    """FP8 K/V under half Q/O on the three-warpgroup body, outside the batch-invariant class."""
+    _paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads, kv_dtype=kv_dtype)
+
+
+def _paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads, kv_dtype=None):
     g, nodes, bufs, ws, storage, stats_storage = paging._case(
         dtype,
         2,
@@ -51,6 +65,7 @@ def test_paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads)
         stats_log2=True,
         explicit_plan=True,
         independent_tables=True,
+        kv_dtype=kv_dtype,
     )
     variant = {nodes[n]: t for n, t in bufs.items()}
 
@@ -98,6 +113,21 @@ def test_batch_replay_and_golden(dtype, dims):
 
     packed = dtype == torch.bfloat16
     paging.test_sm120_frost_paged_width_determinism(dtype, dims, packed, split_kv=3 if packed else 1, api_type=SdpaFwdDslSm90, arch="sm90")
+
+
+@pytest.mark.parametrize(
+    "dtype,kv_dtype,dims,packed,split",
+    [
+        (torch.bfloat16, torch.float8_e4m3fn, (128, 128), True, 3),
+        (torch.float16, torch.float8_e5m2, (128, 128), False, 1),
+        (torch.bfloat16, torch.float8_e4m3fn, (64, 64), False, 1),
+    ],
+)
+def test_batch_replay_and_golden_fp8_kv(dtype, kv_dtype, dims, packed, split):
+    """FP8 K/V outside the batch-invariant class: fixed-plan replay, batch-row bits, capture and golden."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    paging.test_sm120_frost_paged_width_determinism(dtype, dims, packed, split_kv=split, kv_dtype=kv_dtype, api_type=SdpaFwdDslSm90, arch="sm90")
 
 
 def test_paged_admission_and_optional_stats():

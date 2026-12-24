@@ -921,11 +921,9 @@ def _sm100_kernel_choice(flavor: tuple[int, int], params: Sm100TemplateParams, f
     tag = _flavor_tag(flavor)
     if rubin and not fp8 and flavor == (128, 128) and params.softmax_wgs == 1:
         return "sm107/d256_f16_lookahead/kernel.py", params, "sdpa_fwd_sm107_d128_single_q"
-    mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512)) if rubin else ((128, 128), (256, 256)) if params.batch_invariant else ((128, 128),)
+    mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512)) if rubin else ((64, 64), (128, 128), (256, 256))
     if params.dtype_kv != -1 and (fp8 or flavor not in mixed_kv_flavors):
-        raise ValueError(
-            "independent FP8 KV storage requires SM100 D128 (D256 too in the batch-invariant class) or native SM107 D64/D128/D256/D512 half prefill"
-        )
+        raise ValueError("independent FP8 KV storage requires SM100 D64/D128/D256 or native SM107 D64/D128/D256/D512 half prefill")
     if rubin and not fp8 and flavor == (192, 128) and (params.paged_kv or params.cta_mma == 2):
         params = replace(params, d_flavor=192)
         return "sm107/d192_f16_multi_q/kernel.py", params, f"sdpa_fwd_sm107_{tag}_multi_q"
@@ -2977,8 +2975,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             bi_swap_decode = self.batch_invariant and getattr(getattr(self, "_selected_kernel", None), "decode_q_tile", 0) > 0
             self._not_implemented_error_if(
                 (int(d_qk), int(d_v)) == (256, 256)
-                and ((self.cga != 2 and not bi_swap_decode) or self.gate_desc is not None or (not self.batch_invariant and (self.thd or self.pack_gqa))),
-                "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing",
+                and (
+                    (self.cga != 2 and not bi_swap_decode)
+                    or self.gate_desc is not None
+                    or (not self.batch_invariant and (self.thd or self.pack_gqa or ((major, minor) != (10, 7) and self.split_kv > 1)))
+                ),
+                "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing (unsplit on SM100)",
             )
             self._not_implemented_error_if(
                 (int(d_qk), int(d_v)) == (512, 512) and (self.cga != 2 or self.thd or self.gate_desc is not None),
@@ -2987,10 +2989,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             if self._device_cc == (10, 7):
                 mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512))
             else:
-                mixed_kv_flavors = ((64, 64), (128, 128), (256, 256)) if self.batch_invariant else ((128, 128),)
+                mixed_kv_flavors = ((64, 64), (128, 128), (256, 256))
             self._not_implemented_error_if(
                 major != 10 or (int(d_qk), int(d_v)) not in mixed_kv_flavors,
-                "mixed half-Q/FP8-KV requires SM100/SM103 D128 (D64 and D256 too in the batch-invariant class) or native SM107 D64/D128/D256/D512 prefill",
+                "mixed half-Q/FP8-KV requires SM100/SM103 D64/D128/D256 or native SM107 D64/D128/D256/D512 prefill",
             )
             self._not_implemented_error_if(
                 self._device_cc == (10, 7) and (int(d_qk), int(d_v)) == (64, 64) and self.thd and self.split_kv > 1,
@@ -6639,13 +6641,14 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             (
                 self._mixed_fp8_kv
                 and (
-                    not self.batch_invariant
-                    or self.flavor not in (_SM90_D512_FLAVOR, _SM90_D128_FLAVOR)
+                    self.flavor not in (_SM90_D512_FLAVOR, _SM90_D128_FLAVOR)
+                    or (self.flavor == _SM90_D128_FLAVOR and not self.batch_invariant)
                     or max(d_qk, d_v) > 128
                     or (self.paged and self.paged_page_size < 8)
+                    or (self.thd and not self.paged and not self.batch_invariant)
                     or self.bias_desc is not None
                 ),
-                "FP8 K/V outside the batch-invariant class at head dims up to 128 (paged: pages of at least 8)",
+                "FP8 K/V outside head dims up to 128 on the three-warpgroup body (paged: pages of at least 8; nonpaged THD and the dedicated D128 body in the batch-invariant class only)",
             ),
             (
                 self._nvfp4_kv
@@ -6863,7 +6866,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # The declared bound, as the planner's right_band_widening fact reads it; the canonical band drops one past Q + KV.
         right_widened = bool(self.window_right)
         pack_whole = (
-            self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened)
+            self.pack_gqa
+            and tile_m == _SM90_TILE_M
+            and h_kv > 0
+            and h_q % h_kv == 0
+            and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened, paged_thd=bool(self.thd and self.paged))
         )
         self._not_implemented_error_if(
             self.pack_gqa and not (pack_whole or pack_gqa_supported(h_q, h_kv, tile_m, partial=True)),
@@ -6947,6 +6954,16 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             o_scale=self.o_scale,
             kv_scale_th=self.kv_scale_th,
             v_sf_swizzled=self.nvfp4_v_sf_swizzled,
+            # MLA latent cache: V may be K's first 512 columns. The plan compiles the shared-K/V tile too, and each call
+            # launches it only when the bound V (and its page table) alias K.
+            shared_kv=(d_qk, d_v) == (576, 512)
+            and not (self._fp8 or self._nvfp4_kv or self._mixed_fp8_kv or self.batch_invariant)
+            and self.bias_desc is None
+            and self.score_max_desc is None
+            and self.score_sum_exp_desc is None
+            and not (self.thd and self.split_kv > 1)
+            and self.k_desc.dtype == self.v_desc.dtype
+            and tuple(self.k_desc.stride) == tuple(self.v_desc.stride),
             dense_bounded=self.dense_bounded,
         )
         if self._fp8:
@@ -8566,25 +8583,26 @@ _SM80_FLAVOR_CAUSAL_L2_MIB = {
     "llama": 16,
     "gptoss": 16,
     "dsv3": 8,
+    "d192": 8,
     "qwen": 8,
     "wide512": 8,
     "mla576": 8,
 }
 
 # Ascending (D_QK, D_V) order so the flavor pick walks closest-from-above.
-_SM80_SUPPORTED_FLAVORS = ("gptoss", "llama", "dsv3", "qwen", "wide512", "mla576")
+_SM80_SUPPORTED_FLAVORS = ("gptoss", "llama", "dsv3", "d192", "qwen", "wide512", "mla576")
 
 # Flavors that route to the dedicated d=256 kernel (symmetric K+V prefetch);
 # all others use the shared generic kernel.
 _SM80_D256_FLAVORS = ("qwen", "wide512", "mla576")
 
 
-def _sm80_pick_flavor(d_qk: int, d_v: int) -> str:
+def _sm80_pick_flavor(d_qk: int, d_v: int, paged: bool = False) -> str:
     """Smallest kernel flavor whose ``(D_QK, D_V)`` envelope covers
     ``(d_qk, d_v)``.  Exact-match wins when both axes match; otherwise walk
     the supported flavors in ascending order and pick the first that fits.
     Raises if either head dimension exceeds the native envelopes."""
-    return _sm80_config.pick_flavor(d_qk, d_v)
+    return _sm80_config.pick_flavor(d_qk, d_v, paged)
 
 
 def _sm80_resolve_scheduler(
@@ -8964,23 +8982,40 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         part_reason = part_mismatch(self._device_cc, type(self).__name__, *(() if self._parts is None else (self._parts,)))
         self._value_error_if(part_reason is not None, f"{part_reason} on {device}")
 
-        self.flavor = _sm80_pick_flavor(d_qk, d_v)
+        self.flavor = _sm80_pick_flavor(d_qk, d_v, bool(self.paged))
         self.flavor_d_qk, self.flavor_d_v = _SM80_FLAVOR_DIMS[self.flavor]
         _, num_warps_default, _ = _SM80_FLAVOR_KNOBS[self.flavor]
         # The shared rule (the split-KV model reads it too); explicit TILE_M requests stay intact.
-        tile_m_default = _sm80_config.default_tile_m(d_qk, d_v, s_qo, self.thd)
+        wide = self.flavor in ("wide512", "mla576")
+        smem_budget = smem_budget_bytes(self._device_cc)
+        per_wave = None
+        if wide:
+            from cudnn._device import device_info
+
+            sms, smem_per_sm = _device_sm_count(device), device_info(_thd_cache_key(device)).shared_memory_per_multiprocessor
+
+            def per_wave(tile_m, tile_n):
+                return sms * (smem_per_sm // _sm80_config.prefill_smem_bytes(self.flavor_d_qk, self.flavor_d_v, tile_m, tile_n))
+
+        tile_m_default = _sm80_config.default_tile_m(
+            d_qk, d_v, s_qo, self.thd, h_qo // h_kv if self.pack_gqa else 1, units=b * h_kv * self.split_kv, ctas_per_wave=per_wave
+        )
+        if wide and smem_budget is not None and _sm80_config.prefill_smem_bytes(self.flavor_d_qk, self.flavor_d_v, tile_m_default, 16) > smem_budget:
+            tile_m_default = _SM80_FLAVOR_KNOBS[self.flavor][0]
         self.kernel_tile_m = tile_m_default if self.tile_m is None else int(self.tile_m)
-        self.kernel_num_warps = 4 if self.flavor in ("llama", "dsv3", "qwen") and self.kernel_tile_m == 64 else num_warps_default
-        if self.flavor not in ("wide512", "mla576") and self.kernel_tile_m in (16, 32):
+        self.kernel_num_warps = 4 if self.flavor in ("llama", "dsv3", "d192", "qwen") and self.kernel_tile_m == 64 else num_warps_default
+        if not wide and self.kernel_tile_m in (16, 32):
             self.kernel_num_warps = self.kernel_tile_m // 16
+        if wide:
+            # Two warps split each 16-row slab's V columns.
+            self.kernel_num_warps = self.kernel_tile_m // 8
         # Shared with the split-KV planner, like the Q tile.
         tile_n_default = _sm80_config.default_tile_n(d_qk, d_v, s_qo, self.thd, self.kernel_tile_m)
         self.kernel_tile_n = tile_n_default if self.tile_n is None else int(self.tile_n)
         self._value_error_if(
-            self.flavor in ("wide512", "mla576") and (self.kernel_tile_m, self.kernel_tile_n, self.kernel_num_warps) != (32, 16, 4),
-            "SM80 wide heads require TILE_M=32 and TILE_N=16 with four warps",
+            wide and (self.kernel_tile_m not in (32, 64) or self.kernel_tile_n not in (16, 32)),
+            "SM80 wide heads require TILE_M 32 or 64 and TILE_N 16 or 32",
         )
-        smem_budget = smem_budget_bytes(self._device_cc)
         if smem_budget is not None:
             from cudnn.sdpa.fwd.config_sm80 import graph_tile_domains, prefill_smem_bytes
 

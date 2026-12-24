@@ -2930,6 +2930,7 @@ class TestD512Fp8Backward:
     test_unsupported_graphs_decline = staticmethod(d512_checks.test_unsupported_graphs_decline)
     test_graph_numerics = staticmethod(d512_checks.test_graph_numerics)
     test_replay_batch_and_golden = staticmethod(d512_checks.test_replay_batch_and_golden)
+    test_non_reciprocal_s_scales = staticmethod(d512_checks.test_non_reciprocal_s_scales)
 
 
 # Architecture CI entry for the shared exact-D512 block-scale contract.
