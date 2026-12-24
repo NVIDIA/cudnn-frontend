@@ -720,7 +720,8 @@ it through the K/V mbarriers; the copying warps refill a stage after the consume
 `test_sdpa_fwd_sm120_d512_paged_release_host_only.py` shows each stage load read before that barrier in the disassembly.
 `sdpa/frost/test_sdpa_fwd_d576_sm120.py::test_d576_paged_decode_refill_stress` runs a one-row decode over 64-token pages
 (128 packed query heads on one KV head, M64/N32) through the standalone API: FP16 unsplit at 192 sequences of up to 512 keys
-and BF16 split 4 at 48 sequences of up to 2048 keys, 384 thread blocks each. It compares O and Stats bytes after every launch
+and BF16 split 4 at 48 sequences of up to 2048 keys. Each case has 384 work units on the shipped persistent grid of one CTA
+per SM (188 blocks on the RTX PRO 6000), so every CTA refills its stages within a unit and again across at least two units. It compares O and Stats bytes after every launch
 and checks O and Stats against FP64 on every seventh sequence. The existing `test_d576_paged_determinism` replay,
 batch-change and CUDA Graph cases cover the same body. On six decode shapes (1 to 128 sequences, 8 to 128 heads, 1 to 8
 query rows, KV splits of 4 to 128), O from this kernel and from the previous single-warp copy matched bytewise.

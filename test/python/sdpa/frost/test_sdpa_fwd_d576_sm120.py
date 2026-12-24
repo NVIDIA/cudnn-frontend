@@ -281,6 +281,8 @@ def test_sm120_wide_subgroup_dense_determinism(dtype, dims, group, splits):
     test_d576_dense_thd_determinism(dtype, False, splits, dims=dims, num_q_heads=2 * group, num_kv_heads=2, neighbor_repeats=16)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group("gpu_exclusive")
 @pytest.mark.parametrize("dtype,splits,batch,max_kv", [(torch.float16, 1, 192, 512), (torch.bfloat16, 4, 48, 2048)], ids=["fp16-split1", "bf16-split4"])
 def test_d576_paged_decode_refill_stress(dtype, splits, batch, max_kv):
     """Warm stress of the paged K/V stage that the load warps refill after the consumed barriers."""
@@ -336,14 +338,18 @@ def test_d576_paged_decode_refill_stress(dtype, splits, batch, max_kv):
         scores = q[b, :, 0].double() @ kk.t() * d**-0.5
         torch.testing.assert_close(o[b, :, 0].double(), scores.softmax(-1) @ vv, atol=3e-3, rtol=2e-2)
         torch.testing.assert_close(lse[b, :, 0].double(), scores.logsumexp(-1), atol=3e-4, rtol=3e-4)
-    blocks = batch * (h // 64) * splits
-    assert blocks >= 2 * torch.cuda.get_device_properties(0).multi_processor_count
+    # The launch is persistent: min(units, one CTA per SM) blocks, each walking its units in turn and refilling the same
+    # stage across them, so the stage is refilled within a unit and again at every unit boundary.
+    units = batch * (h // 64) * splits
+    blocks = min(units, api._persistent_ctas(q.device))
+    assert units >= 2 * blocks
+    unit_tiles = (max_kv - 3 * page) // 32 // splits
     assert_warm_stress(
         StressCase(
             name=f"sm120-d576v512-paged-{dtype}-split{splits}",
             launch=launch,
             outputs={"o": o, "lse": lse},
             thread_blocks=blocks,
-            refills_per_launch=(max_kv - 3 * page) // (32 * splits) - 1,
+            refills_per_launch=units // blocks * unit_tiles - 1,
         ),
     )

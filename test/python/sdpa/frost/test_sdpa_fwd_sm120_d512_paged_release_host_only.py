@@ -7,6 +7,7 @@ read before the barrier that lets the load warps refill it."""
 import hashlib
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -19,7 +20,7 @@ _PROBE = r"""
 import json, os, sys
 import cudnn
 from cudnn.frost.template_loader import load_template
-from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16
+from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16
 from cudnn.sdpa.fwd.config_sm120 import TemplateParams
 
 spec = json.loads(sys.argv[1])
@@ -37,6 +38,7 @@ params = TemplateParams(
     pack_gqa=spec["pack"],
     split_kv=spec["split"],
     page_size=64,
+    dtype_kv={"e4m3": DTYPE_E4M3, "e5m2": DTYPE_E5M2}.get(spec.get("kv"), -1),
 )
 path = os.path.join(os.path.dirname(cudnn.__file__), "sdpa/fwd/kernels/sm120/d512_f16_paired/kernel.py")
 mod = load_template(path, params, tag=spec["tag"])
@@ -52,6 +54,9 @@ _RENDERINGS = [
     dict(dtype="fp16", d=(568, 504), split=3, pack=True),
     dict(dtype="bf16", d=(576, 512), split=1, pack=True, causal=False),
     dict(dtype="fp16", d=(576, 512), split=3, pack=False, causal=False),
+    # FP8 K/V pages are widened through registers and shared-memory stores, not cp.async.
+    dict(dtype="fp16", d=(576, 512), split=1, pack=True, kv="e4m3"),
+    dict(dtype="bf16", d=(576, 512), split=3, pack=True, kv="e5m2"),
 ]
 
 
@@ -91,6 +96,7 @@ def _sass(tmp_path, spec):
 
 def _id(spec):
     name = f"{spec['dtype']}-d{spec['d'][0]}v{spec['d'][1]}-split{spec['split']}-{'pack' if spec['pack'] else 'unpacked'}"
+    name += f"-kv{spec['kv']}" if spec.get("kv") else ""
     return name + ("-swa-sink" if spec.get("sink") else "") + ("" if spec.get("causal", True) else "-noncausal")
 
 
@@ -102,7 +108,10 @@ def test_paged_kv_stage_loads_read_before_release(spec, tmp_path):
     sass = _sass(tmp_path, spec)
     loads = sum(1 for line in sass if "LDSM" in line)
     assert loads >= 64, f"expected the QK and PV matrix loads, found {loads}"
-    assert "LDGSTS" in "\n".join(sass), "expected the paged cp.async copies in the rendering"
+    if spec.get("kv"):
+        assert any(re.search(r"\bSTS(\.|\s)", line) for line in sass), "expected the widened FP8 pages' shared-memory stores"
+    else:
+        assert "LDGSTS" in "\n".join(sass), "expected the paged cp.async copies in the rendering"
     unread = unread_matrix_loads(sass)
     assert not unread, f"{len(unread)} of {loads} matrix loads are not read before a release:\n" + "\n".join(f"  {i} :: {r}" for i, r in unread[:20])
 
@@ -119,6 +128,11 @@ def test_detector_flags_a_load_left_unread_across_a_barrier():
     for middle in (bar, clobber, branch):
         assert unread_matrix_loads([load, middle, use, use_a]), middle
     assert unread_matrix_loads([load, use, bar, use_a]), "R12/R13 read only after the barrier"
+    # A consumer under a predicate the load does not carry leaves the load unread on the predicate-false path.
+    guarded_use, guarded_use_a = (line.replace("HMMA", "@P0 HMMA") for line in (use, use_a))
+    assert unread_matrix_loads([load, guarded_use, guarded_use_a, bar]), "predicated consumers"
+    guarded_load = load.replace("LDSM", "@P0 LDSM")
+    assert unread_matrix_loads([guarded_load, guarded_use, guarded_use_a, bar]) == [], "load and consumers under one predicate"
     # An address operand reads only the register it names, never the vector width of the access.
     for address_only in ("STS.128 [R12], R20", "LDS.128 R40, [R12]"):
         line = f"        /*0020*/                   {address_only} ;"
