@@ -42,9 +42,13 @@ def dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).split(".")[-1]
 
 
-def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, num_householder, use_qk_l2norm_in_kernel=False, others=()) -> None:
+def check_open_chunk(
+    open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, num_householder, use_qk_l2norm_in_kernel=False, others=(), given=None
+) -> None:
     """Validate the slot operands of a call from their shapes, dtypes, strides and addresses; ``positions`` is the device
-    tensor of :func:`device_positions` and ``others`` the call's further ``(name, tensor)`` operands that the kernels read."""
+    tensor of :func:`device_positions` and ``others`` the call's further ``(name, tensor)`` operands that the kernels read.
+    ``given``: the caller's ``(k, v, beta)`` where the launch reads a copy of one (a zero-stride view): the overlap check
+    holds the tensors as given."""
     name = "gated_delta_product"
     if positions is None:
         raise ValueError(f"{name}: open_chunk requires positions (the tokens each sequence has consumed)")
@@ -83,6 +87,7 @@ def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, sta
     if not 1 <= N <= MAX_SEQUENCES:
         raise ValueError(f"{name}: open_chunk serves calls of 1 to {MAX_SEQUENCES} sequences, got {N}")
     written = [("open_chunk", open_chunk), ("initial_state", initial_state)]
+    k, v, beta = given or (k, v, beta)
     read = [("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta), ("state_indices", state_indices), ("positions", positions), *others]
     spans = [byte_span(t) for _, t in written + read if t is not None]
     for i in (0, 1):
@@ -132,11 +137,12 @@ def device_positions(positions, state_indices, cu_seqlens, total, device, long_s
 
 
 def check_span(
-    open_piece, positions, q, k, v, g, beta, initial_state, state_indices, num_sequences, num_householder, use_qk_l2norm_in_kernel=False, others=()
+    open_piece, positions, q, k, v, g, beta, initial_state, state_indices, num_sequences, num_householder, use_qk_l2norm_in_kernel=False, others=(), given=None
 ) -> None:
     """Validate the carry operands of a span call (``positions`` without ``open_chunk``) from their shapes, dtypes, strides
     and addresses; ``positions`` is the device tensor of :func:`span_positions` and ``others`` the call's further
-    ``(name, tensor)`` operands that the kernels read."""
+    ``(name, tensor)`` operands that the kernels read.  ``given``: the caller's ``(k, v, beta)`` where the launch reads a
+    copy of one (a zero-stride view): the alignment checks hold the launch's operands, the overlap check the tensors as given."""
     name = "gated_delta_product"
     if state_indices is not None:
         raise ValueError(f"{name}: a span call (positions without open_chunk) takes one initial_state row per sequence, not a pool with state_indices")
@@ -167,6 +173,7 @@ def check_span(
         if tensor.data_ptr() % 16:
             raise ValueError(f"{name}: {label} of a span call must start at a 16-byte aligned address, got data_ptr % 16 = {tensor.data_ptr() % 16}")
     written = [("open_piece", open_piece), ("initial_state", initial_state)]
+    k, v, beta = given or (k, v, beta)
     read = [("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta), ("positions", positions), *others]
     spans = [byte_span(t) for _, t in written + read if t is not None]
     for i in (0, 1):

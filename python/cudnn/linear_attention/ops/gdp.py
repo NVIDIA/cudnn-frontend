@@ -258,6 +258,28 @@ def check_gdp_rows(op_name, total, num_householder, k, v, beta, g, dO=None) -> N
             raise ValueError(f"{op_name}: {name} must be rank {expanded_rank} (expanded rows) or rank {expanded_rank + 1} (token-major), got rank {t.dim()}")
 
 
+def check_declared_extents(q, k, v, g, beta, cu_seqlens, a_log, dt_bias) -> None:
+    """The forward graph declares k and v in q's dtype and with q's ``K``, ``g`` as ``[q rows, HO]``, beta's last axis as
+    ``HO``, ``cu_seqlens`` as ``[N + 1]`` and ``a_log`` / ``dt_bias`` as ``[HO]`` (``HO = max(H, HV)``), and the kernels
+    index every operand by its declaration: an operand of another element type or extent is refused."""
+    name = "gated_delta_product"
+    heads = max(q.shape[1], v.shape[-2])
+    for label, t in (("k", k), ("v", v)):
+        if t.dtype != q.dtype:
+            raise TypeError(f"{name}: {label} must have q's dtype ({q.dtype}), got {t.dtype}")
+    if k.shape[-1] != q.shape[-1]:
+        raise ValueError(f"{name}: k must hold q's {q.shape[-1]} values per row, got {tuple(k.shape)}")
+    if g.dim() != 2 or g.shape[1] != heads:
+        raise ValueError(f"{name}: g must be [{q.shape[0]}, {heads}] (q rows, max(H, HV)), got {tuple(g.shape)}")
+    if beta.shape[-1] != heads:
+        raise ValueError(f"{name}: beta must hold {heads} values per row (max(H, HV)), got {tuple(beta.shape)}")
+    if cu_seqlens.dim() != 1:
+        raise ValueError(f"{name}: cu_seqlens must be [N + 1] offsets, got {tuple(cu_seqlens.shape)}")
+    for label, t in (("a_log", a_log), ("dt_bias", dt_bias)):
+        if t is not None and tuple(t.shape) != (heads,):
+            raise ValueError(f"{name}: {label} must be [{heads}] (one value per head, max(H, HV)), got {tuple(t.shape)}")
+
+
 def check_tma_strides(op_name, name, t) -> None:
     """The kernels fetch k / v through TMA: a stride-1 innermost dim, every other stride a multiple of 16 bytes and a
     16-byte aligned base (a joint projection's column slice satisfies this when its offset and width are multiples of 8
@@ -456,9 +478,9 @@ def run_gdp_fwd(
     open_chunk: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     output: Optional[torch.Tensor] = None,
-    open_piece: Optional[torch.Tensor] = None,
     train_states: Optional[torch.Tensor] = None,
     num_accepted_tokens: Optional[torch.Tensor] = None,
+    open_piece: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal GDP forward over a cached single-node GDP pygraph in THD layout.
 
@@ -572,16 +594,17 @@ def run_gdp_fwd(
             raise TypeError(f"gated_delta_product: {tensor_name} must be a torch.Tensor, got {type(tensor).__name__}")
         if tensor is not None and tensor.device != device:
             raise ValueError(f"gated_delta_product: {tensor_name} must be on q's device ({device}); got {tensor.device}")
+    check_declared_extents(q, k, v, g, beta, cu_seqlens, a_log, dt_bias)
     if open_piece is not None and num_accepted_tokens is not None:
         raise ValueError("gated_delta_product: open_piece cannot combine with num_accepted_tokens, the counts of a window call on open_chunk slots")
     if num_accepted_tokens is not None:
         check_accepted(num_accepted_tokens, open_chunk, state_indices)
     if open_chunk is not None:
         others = (("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias), ("num_accepted_tokens", num_accepted_tokens))
-        check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, n, use_qk_l2norm_in_kernel, others)
+        check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, n, use_qk_l2norm_in_kernel, others, given)
     elif positions is not None:
         others = (("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias), ("output", output))
-        check_span(open_piece, positions, q, k, v, g, beta, initial_state, state_indices, N, n, use_qk_l2norm_in_kernel, others)
+        check_span(open_piece, positions, q, k, v, g, beta, initial_state, state_indices, N, n, use_qk_l2norm_in_kernel, others, given)
         if not call_invariant or final_state_out is None:
             raise ValueError("gated_delta_product: a span call (positions without open_chunk) requires call_invariant and writes initial_state in place")
     elif open_piece is not None:
@@ -889,8 +912,8 @@ def gdp_fwd_overwrite_state(
     call_invariant: bool = False,
     open_chunk: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
-    open_piece: Optional[torch.Tensor] = None,
     num_accepted_tokens: Optional[torch.Tensor] = None,
+    open_piece: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """GDP forward whose final state overwrites ``initial_state``, the rows ``state_indices`` names when that int32 or int64 ``[N]``
     table addresses a state pool.  The engine runs the chain or the uncut schedule and
@@ -928,8 +951,8 @@ def gdp_fwd_overwrite_state(
         call_invariant=call_invariant,
         open_chunk=open_chunk,
         positions=positions,
-        open_piece=open_piece,
         num_accepted_tokens=num_accepted_tokens,
+        open_piece=open_piece,
     )
     return o, state_checkpoints
 
@@ -1123,8 +1146,8 @@ def gdp_fwd_overwrite_state_fake(
     call_invariant=False,
     open_chunk=None,
     positions=None,
-    open_piece=None,
     num_accepted_tokens=None,
+    open_piece=None,
 ):
     o, _, state_checkpoints, _, _ = gdp_fwd_fake(
         q=q,
@@ -1915,9 +1938,9 @@ def gated_delta_product(
     call_invariant: bool = False,
     open_chunk: Optional[torch.Tensor] = None,
     positions=None,
-    open_piece: Optional[torch.Tensor] = None,
     train_states: Optional[torch.Tensor] = None,
     num_accepted_tokens: Optional[torch.Tensor] = None,
+    open_piece: Optional[torch.Tensor] = None,
 ):
     """Gated DeltaProduct (GDP) linear attention.
 
@@ -2048,21 +2071,6 @@ def gated_delta_product(
             sequences of one call that name one slot (both of them) are refused the same way.  The state row of an
             invalid slot is unspecified.  Without ``open_chunk`` (a span call, with ``open_piece``): the token of its
             sequence that each sequence of the call starts at, a multiple of 64.
-        open_piece: with ``call_invariant`` and ``positions`` and without ``open_chunk``, the call is a span call: each
-            of its sequences is a run of one longer sequence's tokens that starts at a 64-token block boundary of it,
-            as one rank of a context-parallel run holds it.  ``initial_state`` is then fp32 ``[N, HO, V, K]``, one row
-            per sequence of the call: the state at the span's start (the caller's initial state at position ``0``), and
-            it is written in place with the state at the span's last 64-token boundary.  ``open_piece`` is the
-            caller-owned fp32 ``[N, HO, 256, K]`` buffer beside it, read for a span that starts at or past token
-            8192 and written in place: per head the state at the start of the open piece of the schedule
-            ``call_invariant`` cuts long sequences by (64 rows) and the piece's two summaries at that boundary (64
-            and 128 rows), the bytes of the long region of an ``open_chunk`` slot.  Spans cut at multiples of 64 and
-            run in order, each from the rows the span in front of it left, return the bytes of the one call over
-            the whole sequence, and the rows a span leaves are the pool row and the long region a slot holds after
-            a prefill of the same tokens.  A position that is negative, not a multiple of 64 or past the token
-            range raises when passed on the host; on the device that sequence's rows of ``O`` are NaN and so are its
-            ``initial_state`` and ``open_piece`` rows (the span behind it then returns NaN).  Forward only; it cannot combine with
-            ``num_accepted_tokens`` or ``train_states``.  Returns ``(o, initial_state)``.
         num_accepted_tokens: with ``open_chunk``, makes the call a window call of speculative decoding: an int32
             ``[N]`` tensor on the device, as in the fused GDN verify step.  A window call brings each sequence its
             next token and drafts behind it, and the slot's next window call names in ``num_accepted_tokens[i]`` how
@@ -2093,6 +2101,21 @@ def gated_delta_product(
             ``checkpoint_every_n_tokens=192`` with ``call_invariant=False``.  Forward only: an operand that requires
             grad while grad is enabled is refused (``NotImplementedError``); a wrong dtype is a ``TypeError``, a wrong
             shape, device, alignment, row count or an overlap a ``ValueError``.
+        open_piece: with ``call_invariant`` and ``positions`` and without ``open_chunk``, the call is a span call: each
+            of its sequences is a run of one longer sequence's tokens that starts at a 64-token block boundary of it,
+            as one rank of a context-parallel run holds it.  ``initial_state`` is then fp32 ``[N, HO, V, K]``, one row
+            per sequence of the call: the state at the span's start (the caller's initial state at position ``0``), and
+            it is written in place with the state at the span's last 64-token boundary.  ``open_piece`` is the
+            caller-owned fp32 ``[N, HO, 256, K]`` buffer beside it, read for a span that starts at or past token
+            8192 and written in place: per head the state at the start of the open piece of the schedule
+            ``call_invariant`` cuts long sequences by (64 rows) and the piece's two summaries at that boundary (64
+            and 128 rows), the bytes of the long region of an ``open_chunk`` slot.  Spans cut at multiples of 64 and
+            run in order, each from the rows the span in front of it left, return the bytes of the one call over
+            the whole sequence, and the rows a span leaves are the pool row and the long region a slot holds after
+            a prefill of the same tokens.  A position that is negative, not a multiple of 64 or past the token
+            range raises when passed on the host; on the device that sequence's rows of ``O`` are NaN and so are its
+            ``initial_state`` and ``open_piece`` rows (the span behind it then returns NaN).  Forward only; it cannot combine with
+            ``num_accepted_tokens`` or ``train_states``.  Returns ``(o, initial_state)``.
 
     ``preceding_state_update`` / ``preceding_transition`` (context parallelism) and the fourth output
     ``composed_initial_state`` they add follow :func:`gated_delta_net` as well, and so do ``context`` (the forward
@@ -2219,8 +2242,8 @@ def gated_delta_product(
             call_invariant=bool(call_invariant),
             open_chunk=open_chunk,
             positions=positions if open_chunk is not None or span else None,
-            open_piece=open_piece,
             num_accepted_tokens=num_accepted_tokens,
+            open_piece=open_piece,
         )
         if open_chunk is not None or span:
             return o, initial_state

@@ -196,8 +196,9 @@ SPAN_WRITTEN = ("open_piece", "initial_state", "O")  # a span call's carry rows 
 
 
 class SpanChecked(threading.local):
-    """Set on a thread while the op executes a span call: ``check_span`` held its operands and ``O`` is a buffer
-    the op or the block allocated, so the plan skips :func:`slot_call_refusal`."""
+    """Set on a thread while the op executes a span call: the op held every operand to its declared element type and
+    extents, ``check_span`` held the carry and the overlaps, and ``O`` is a buffer the op or the block allocated, so
+    the plan skips :func:`slot_call_refusal`."""
 
     on = False
 

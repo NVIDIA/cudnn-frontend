@@ -225,6 +225,7 @@ def frost_gdp_block_pre(
     heads: cutlass.Constexpr[int],
     stateless: cutlass.Constexpr[bool],
     window: cutlass.Constexpr[bool],
+    span: cutlass.Constexpr[bool],
     state_rows: cutlass.Constexpr[int],
     mX: cute.Tensor,
     mCu: cute.Tensor,
@@ -255,7 +256,7 @@ def frost_gdp_block_pre(
     if I32(cute.arch.block_idx()[0]) < tiles:
         prep_rows(heads, stateless, state_rows, mX, mCu, mPos, mIdx, mConvW, mConvState, mALog, mDtBias, mQ, mK, mV, mG, mBeta, total, n_seqs, n_pool, run)
     else:
-        restart_rows(heads, stateless, window, state_rows, mPos, mIdx, mState, mCu, mSafe, mOpen, mAccepted, mKept, total, n_seqs, I32(mState.shape[0]), tiles)
+        restart_rows(heads, stateless, window, span, state_rows, mPos, mIdx, mState, mCu, mSafe, mOpen, mAccepted, mKept, total, n_seqs, I32(mState.shape[0]), tiles)
 
 
 frost_gdp_block_pre.set_name_prefix("cudnn", remove_cutlass_symbol=False)
@@ -399,6 +400,7 @@ def restart_rows(
     heads: cutlass.Constexpr[int],
     stateless: cutlass.Constexpr[bool],
     window: cutlass.Constexpr[bool],
+    span: cutlass.Constexpr[bool],
     state_rows: cutlass.Constexpr[int],
     mPos,
     mIdx,
@@ -413,8 +415,8 @@ def restart_rows(
     n_pool,
     tiles,
 ):
-    """A restart block of ``pre``: a zero state for its (sequence, head) at position 0; the first one checks the offsets,
-    and in a window call a sequence's first one its accepted count."""
+    """A restart block of ``pre``: a zero state for its (sequence, head) at position 0 (in a ``span`` build, where the
+    sequence has tokens); the first one checks the offsets, and in a window call a sequence's first one its accepted count."""
     tidx = I32(cute.arch.thread_idx()[0])
     tile, cb, _ = cute.arch.block_idx()
     block = (I32(tile) - tiles) * I32(conv_channels(heads) // KEY_DIM + 1) + I32(cb)
@@ -454,7 +456,10 @@ def restart_rows(
                     reach = I64(state_rows - (TAPS - 1))
                     near = (position <= I64(0)) or (not inside) or (held < I64(0)) or (position > held) or (held - position <= reach)
                     mKept[seq] = I32(mAccepted[seq]) if near else I32(0)
-            if (I64(mPos[seq]) == I64(0)) and (slot >= I64(0)) and (slot < I64(n_pool)):
+            restart = (I64(mPos[seq]) == I64(0)) and (slot >= I64(0)) and (slot < I64(n_pool))
+            if cutlass.const_expr(span):  # a span without tokens keeps its state row
+                restart = restart and (I64(mCu[seq + I32(1)]) > I64(mCu[seq]))
+            if restart:
                 a_row = mState.iterator.toint() + (slot * I64(mState.stride[0]) + I64(head) * I64(mState.stride[1]) + I64(tidx) * I64(mState.stride[2])) * I64(
                     4
                 )
@@ -537,6 +542,7 @@ def pre_host(
     heads: cutlass.Constexpr[int],
     stateless: cutlass.Constexpr[bool],
     window: cutlass.Constexpr[bool],
+    span: cutlass.Constexpr[bool],
     state_rows: cutlass.Constexpr[int],
     mX: cute.Tensor,
     mCu: cute.Tensor,
@@ -568,6 +574,7 @@ def pre_host(
         heads,
         stateless,
         window,
+        span,
         state_rows,
         mX,
         mCu,
@@ -654,22 +661,23 @@ def views(buffers, names):
     return placed
 
 
-def build_block(buffers, *, heads, device, stream, stateless=False, window=False):
+def build_block(buffers, *, heads, device, stream, stateless=False, window=False, span=False):
     """Compile (cached per head count, dtypes, ranks, build, rows of a slot's convolution state and device) the ``pre`` and
     ``post`` launches over ``buffers`` (``PRE_BUFFERS`` and ``POST_BUFFERS``).  ``window``: the build of a window call, whose
-    ``pre`` reads ``open_chunk`` and ``accepted`` and writes ``kept``; the other builds read none of the three.  The rows of
+    ``pre`` reads ``open_chunk`` and ``accepted`` and writes ``kept``; the other builds read none of the three.  ``span``: the
+    build of a span call, whose ``pre`` leaves the state row of a sequence without tokens as it is.  The rows of
     ``conv_state`` are a constant of the build: the row of a token is its index modulo them."""
     names = tuple(dict.fromkeys(PRE_BUFFERS + POST_BUFFERS))
     state_rows = TAPS - 1 if stateless else int(buffers["conv_state"].shape[1])
     disk_key = (
-        int(heads), bool(stateless), bool(window), state_rows, tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in names),
+        int(heads), bool(stateless), bool(window), state_rows, tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in names), bool(span),
     )  # fmt: skip
     key = (*disk_key, int(device))
     if key not in block_cache:
         options = "--enable-tvm-ffi --opt-level 2"
         a_stream = cuda.CUstream(int(stream))
         pre = compile_cached(
-            pre_host, int(heads), bool(stateless), bool(window), state_rows, *views(buffers, PRE_BUFFERS), I32(1), I32(1), I32(1), I32(1), I32(1), I32(1), a_stream,
+            pre_host, int(heads), bool(stateless), bool(window), bool(span), state_rows, *views(buffers, PRE_BUFFERS), I32(1), I32(1), I32(1), I32(1), I32(1), I32(1), a_stream,
             cache_key=repr((__name__, "pre", disk_key)), symbol="frost_la_gdp_block_pre_f16", options=options,
         )  # fmt: skip
         post = compile_cached(

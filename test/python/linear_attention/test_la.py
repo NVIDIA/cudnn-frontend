@@ -5279,7 +5279,6 @@ def test_gdp_span_call_refusals(backend):
     case = step_case(seq_lens=seq_lens, H=2)
     start = random_state(case)
     plain = step_fwd(case, start, call_invariant=True)[0]
-    spans = [(0, 0, 200), (1, 0, 130)]
     q, k, v, g, beta = thd_tensors(case)
     kw = dict(batch_invariant=True, call_invariant=True)
 
@@ -5377,13 +5376,164 @@ def test_gdp_span_call_refusals(backend):
             assert torch.isnan(state).all() and torch.isnan(piece).all(), f"the carry rows of the call refused whole, {offsets}"
 
 
+def guarded(t):
+    """``t``'s values as a view inside flat storage with 64 elements of another value on both sides: ``(storage, view)``."""
+    fill = 0.5 if t.dtype.is_floating_point else 77
+    store = torch.full((t.numel() + 128,), fill, dtype=t.dtype, device=t.device)
+    store[64 : 64 + t.numel()] = t.reshape(-1)
+    return store, store[64 : 64 + t.numel()].view(t.shape)
+
+
+def guarded_span(case, gate="log"):
+    """The operands of one span call over the case's sequences from position 0, each inside guarded storage:
+    ``(views by name, storages by name, keywords)``.  ``gate``: ``log``, ``safe`` (with ``a_log`` and ``dt_bias``) or
+    ``linear``."""
+    q, k, v, g, beta = thd_tensors(case)
+    rows = dict(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=case.cu, positions=torch.zeros(case.N, dtype=torch.int64, device="cuda"))
+    kw = dict(batch_invariant=True, call_invariant=True)
+    if gate == "safe":
+        set_seed(SEED + 3)
+        rows.update(g=torch.randn_like(g), a_log=torch.randn(case.HO, device="cuda") * 0.3, dt_bias=torch.randn(case.HO, device="cuda") * 0.3)
+        kw["safe_gate"] = True
+    elif gate == "linear":
+        rows["g"] = g.exp()
+        kw["gate_domain"] = "linear"
+    rows["initial_state"], rows["open_piece"] = random_state(case), torch.full((case.N, case.HO, 256, case.K), PIECE_FILL, device="cuda")
+    stores, views = {}, {}
+    for name, t in rows.items():
+        stores[name], views[name] = guarded(t)
+    return views, stores, kw
+
+
+def guarded_span_call(views, kw):
+    rows = dict(views)
+    leaves = [rows.pop(name) for name in ("q", "k", "v", "g", "beta", "cu_seqlens")]
+    return op("gdp")(*leaves, HOUSEHOLDER, **rows, **kw)[0]
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("gate", ["log", "safe", "linear"])
+def test_gdp_span_call_refuses_operands_of_other_extents(backend, gate):
+    """A span call holds every operand to the element type and the extents its graph declares, by name and before a
+    kernel runs: ``a_log`` / ``dt_bias`` of another length than the heads, ``g`` or beta with other columns, k or v in
+    another dtype than q's or k with other values per row, ``cu_seqlens`` of another rank, positions of another length.
+    After each refusal every operand, both carry buffers and the elements on both sides of each hold their bytes; the
+    call with the operands as declared runs inside the same storage and leaves the elements around them."""
+    case = step_case(seq_lens=[64, 128], H=2)
+    views, stores, kw = guarded_span(case, gate)
+    kept = {name: store.clone() for name, store in stores.items()}
+    q, k, v, g, beta = (views[name] for name in ("q", "k", "v", "g", "beta"))
+    wrong = [
+        ("g", g[:, :1], ValueError, "g must be [192, 2]"),
+        ("g", torch.cat([g, g[:, :1]], 1), ValueError, "g must be [192, 2]"),
+        ("g", g[:-1], ValueError, "g must carry 192 rows"),
+        ("beta", beta[:, :1], ValueError, "beta must hold 2 values per row"),
+        ("beta", torch.cat([beta, beta], 1), ValueError, "beta must hold 2 values per row"),
+        ("k", k.half(), TypeError, "k must have q's dtype"),
+        ("v", v.half(), TypeError, "v must have q's dtype"),
+        ("q", q.half(), TypeError, "k must have q's dtype"),
+        ("k", k[..., :120], ValueError, "k must hold q's 128 values per row"),
+        ("cu_seqlens", views["cu_seqlens"].unsqueeze(1), ValueError, "cu_seqlens must be [N + 1] offsets"),
+        ("positions", views["positions"][:1], ValueError, "positions must be [N] = [2]"),
+    ]
+    for name in ("a_log", "dt_bias") if gate == "safe" else ():
+        t = views[name]
+        wrong += [(name, t[:1], ValueError, f"{name} must be [2]"), (name, torch.cat([t, t]), ValueError, f"{name} must be [2]")]
+        wrong += [(name, t.view(1, 2), ValueError, f"{name} must be [2]")]
+    for name, tensor, error, message in wrong:
+        held, view = guarded(tensor)
+        was = held.clone()
+        with pytest.raises(error, match=re.escape(message)):
+            guarded_span_call({**views, name: view}, kw)
+        assert_bitwise(f"the refused {name} {tuple(tensor.shape)} {tensor.dtype} and the elements around it", held, was)
+        for other, store in stores.items():
+            assert_bitwise(f"{other} and the elements around it after the refusal of {name} {tuple(tensor.shape)} {tensor.dtype}", store, kept[other])
+    o = guarded_span_call(views, kw)
+    assert bool(torch.isfinite(o.float()).all())
+    for name, store in stores.items():
+        assert_bitwise(f"the elements around {name} after the call", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+        if name not in ("initial_state", "open_piece"):
+            assert_bitwise(f"{name} after the call", store, kept[name])
+    assert not torch.equal(stores["initial_state"], kept["initial_state"]), "the call wrote its state rows"
+
+
+def zero_stride_view(target, like):
+    """Row 0 of ``like`` stored in ``target``'s first bytes and expanded over ``like``'s rows with a zero stride."""
+    row = like[:1]
+    base = target.view(-1).view(torch.uint8)[: row.numel() * row.element_size()].view(like.dtype).view(row.shape)
+    base.copy_(row)
+    return base.expand(like.shape)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_call_refuses_a_zero_stride_operand_that_views_the_carry(backend):
+    """k, v or beta given as a zero-stride (expanded) view of bytes of ``initial_state`` or ``open_piece`` is refused
+    by name although the launch reads a dense copy of it: the overlap check holds the operands as given.  Both carry
+    buffers, the operands and the elements around each hold their bytes."""
+    case = step_case(seq_lens=[64], H=2)
+    for name in ("k", "v", "beta"):
+        for target in ("initial_state", "open_piece"):
+            views, stores, kw = guarded_span(case)
+            view = zero_stride_view(views[target], views[name])
+            kept = {other: store.clone() for other, store in stores.items()}
+            with pytest.raises(ValueError, match=f"{target} must not alias {name}"):
+                guarded_span_call({**views, name: view}, kw)
+            for other, store in stores.items():
+                assert_bitwise(f"{other} and the elements around it, {name} a view of {target}", store, kept[other])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_refuses_a_zero_stride_operand_that_views_the_slots(backend):
+    """k, v or beta given as a zero-stride (expanded) view of bytes of the state pool or of ``open_chunk`` is refused
+    by name, as in a span call; the pool, the slot rows and the elements around both hold their bytes."""
+    case = step_case(seq_lens=[64], H=2)
+    rows = dict(zip(("q", "k", "v", "g", "beta"), thd_tensors(case)))
+    index, at = torch.zeros(1, dtype=torch.int32, device="cuda"), torch.zeros(1, dtype=torch.int64, device="cuda")
+    for name in ("k", "v", "beta"):
+        for target in ("initial_state", "open_chunk"):
+            pool, chunk = new_slots(case, 2)
+            stores, slots = {}, {}
+            for label, t in (("initial_state", pool), ("open_chunk", chunk)):
+                stores[label], slots[label] = guarded(t)
+            view = zero_stride_view(slots[target], rows[name])
+            kept = {label: store.clone() for label, store in stores.items()}
+            leaves = [view if label == name else t for label, t in rows.items()]
+            with pytest.raises(ValueError, match=f"{target} must not alias {name}"):
+                op("gdp")(*leaves, case.cu, case.n, state_indices=index, positions=at, batch_invariant=True, call_invariant=True, **slots)
+            for label, store in stores.items():
+                assert_bitwise(f"{label} and the elements around it, {name} a view of {target}", store, kept[label])
+
+
+def test_gdp_span_call_open_piece_follows_the_earlier_parameters():
+    """``open_piece`` is the last parameter of ``gated_delta_product`` and of the state-overwriting op, so every
+    parameter in front of it keeps the position it had: a positional ``train_states`` or ``num_accepted_tokens``
+    binds as before."""
+    import inspect
+
+    earlier = (
+        "q k v g beta cu_seqlens num_householder scale initial_state output_final_state use_qk_l2norm_in_kernel batch_invariant "
+        "use_beta_sigmoid_in_kernel allow_neg_eigval safe_gate gate_domain a_log dt_bias checkpoint_every_n_tokens checkpoint_dtype plan_name "
+        "overwrite_initial_state state_indices preceding_state_update preceding_transition context checkpoint_after_block output_context "
+        "qk_l2norm_eps call_invariant open_chunk positions train_states num_accepted_tokens"
+    ).split()
+    assert list(inspect.signature(la_ops.gated_delta_product).parameters) == earlier + ["open_piece"]
+    earlier = (
+        "q k v g beta cu_seqlens num_householder scale initial_state use_qk_l2norm_in_kernel batch_invariant use_beta_sigmoid_in_kernel "
+        "allow_neg_eigval safe_gate gate_domain a_log dt_bias checkpoint_every_n_tokens checkpoint_dtype plan_name state_indices "
+        "output_final_state context checkpoint_after_block qk_l2norm_eps call_invariant open_chunk positions num_accepted_tokens"
+    ).split()
+    schema = torch.ops.cudnn.gated_delta_product_fwd_overwrite_state.default._schema
+    assert [argument.name for argument in schema.arguments] == earlier + ["open_piece"]
+    fake = importlib.import_module("cudnn.linear_attention.ops.gdp").gdp_fwd_overwrite_state_fake
+    assert list(inspect.signature(fake).parameters) == earlier + ["open_piece"]
+
+
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_span_call_graph_executed_directly_refuses_other_operands(backend, monkeypatch):
     """The graph of a span call executed itself, without the op's checks, raises before a kernel runs for a carry
     buffer of another extent, element type, row stride or alignment, for fewer or narrower positions and for any shape
     override; the rows around every replacement, the output and the bound carry keep their bytes.  Executed with its
     own operands it returns the op's bytes."""
-    import cudnn
     from cudnn.linear_attention.ops import gdp
 
     case = step_case(seq_lens=[264, 136], H=2)
@@ -5392,8 +5542,8 @@ def test_gdp_span_call_graph_executed_directly_refuses_other_operands(backend, m
     state, piece = new_carry(case, 2)
     state.copy_(start)
     positions = torch.zeros(2, dtype=torch.int64, device="cuda")
-    original = cudnn.pygraph
-    monkeypatch.setattr(cudnn, "pygraph", lambda *args, **kwargs: original(*args, is_override_shape_enabled=True, **kwargs))
+    original = gdp.cudnn.pygraph
+    monkeypatch.setattr(gdp.cudnn, "pygraph", lambda *args, **kwargs: original(*args, is_override_shape_enabled=True, **kwargs))
     held = recorded_graph(monkeypatch)
     try:
         o, _ = op("gdp")(

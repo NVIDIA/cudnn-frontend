@@ -646,7 +646,7 @@ def span_call(
     # the op's own checks of its carry operands, in front of the first launch: a call it would decline writes no row
     check_span(open_piece, positions, *held, state, None, seqs, STEPS, False, (("cu_seqlens", cu_seqlens),))
     stream = torch.cuda.current_stream(device).cuda_stream
-    compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream)
+    compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream, span=True)
     _phase.at = "launch"
     kernels.run_pre(compiled, buffers, heads=heads, stream=stream)
     # what gated_delta_product(..., call_invariant=True, positions=, open_piece=) runs under its custom op

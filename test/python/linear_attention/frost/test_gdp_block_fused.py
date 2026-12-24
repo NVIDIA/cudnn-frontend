@@ -706,19 +706,23 @@ def test_a_span_call_refuses_offsets_that_wrap_in_32_bits():
 
 
 def test_a_span_call_keeps_the_carry_of_a_sequence_without_tokens():
-    """A sequence without tokens in a span call of several is not run: its ``state``, ``conv_state`` and ``open_piece``
-    rows keep their bytes, and the sequences around it return the stateless call's bytes.  At a refused position its
-    ``state`` and ``open_piece`` rows are NaN and its ``conv_state`` row keeps its bytes."""
+    """A sequence without tokens in a span call of several is not run: at position 0 as at position 64 its ``state``,
+    ``conv_state`` and ``open_piece`` rows keep their bytes, and the sequences around it, which start at position 0
+    from rows of other contents, return the stateless call's bytes.  At a refused position its ``state`` and
+    ``open_piece`` rows are NaN and its ``conv_state`` row keeps its bytes."""
     device = served_device()
     model = Model(6, 2, device)
     x = model.rows(130, 8)
     one = model.stateless(x, [70, 60])
-    carry = span_carry(model, 3)
-    kept = [t.clone() for t in carry]
-    out = span(model, x, [70, 0, 60], [0, 64, 0], carry)
-    assert bits_equal(out, one)
-    for t, was in zip(carry, kept):
-        assert bits_equal(t[1], was[1])
+    for at in (0, 64):
+        carry = span_carry(model, 3)
+        kept = [t.clone() for t in carry]
+        out = span(model, x, [70, 0, 60], [0, at, 0], carry)
+        assert bits_equal(out, one), at
+        for name, t, was in zip(("state", "conv_state", "open_piece"), carry, kept):
+            assert bits_equal(t[1], was[1]), f"the {name} row of the sequence without tokens at position {at}"
+            assert not bits_equal(t[0], was[0]) or name == "open_piece", f"the {name} row of a sequence with tokens at position 0"
+    kept = [t.clone() for t in span_carry(model, 3)]
     for bad in (32, -64, 2**40):
         carry = span_carry(model, 3)
         assert bits_equal(span(model, x, [70, 0, 60], [0, bad, 0], carry), one), bad
