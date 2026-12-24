@@ -9249,7 +9249,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             row_span = (int(desc.shape[1]) - 1) * int(desc.stride[1]) + int(desc.shape[3])
             return max(0, 1 + (span - row_span) // int(desc.stride[2]))
 
-        t_q = min(capacity(q_tensor, self.q_desc), capacity(o_tensor, self.o_desc))
+        o_cap = capacity(o_tensor, self.o_desc)
+        t_q = min(capacity(q_tensor, self.q_desc), o_cap)
         if self.max_total_seq_len_q is not None:
             t_q = min(t_q, self.max_total_seq_len_q)
         if self.max_total_seq_len_q is None and self.lse_desc is not None and not self._thd_lse_token_major:
@@ -9270,11 +9271,13 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         t_kv = min(t_kv, self._t_kv_cap)
 
         lse = None
+        stats_cap = 0
         if lse_tensor is not None:
             self._value_error_if(
                 lse_tensor.dtype != torch.float32 or lse_tensor.device != device,
                 f"SM80 THD Stats must be fp32 on {device}",
             )
+            lse_span = 0 if lse_tensor.numel() == 0 else 1 + sum((n - 1) * st for n, st in zip(lse_tensor.shape, lse_tensor.stride()))
             if self._thd_lse_raw_storage:
                 # Graph variant packs bind storage, not a packed carrier shape.
                 # Bound the view by the exposed carrier span, not unused bytes
@@ -9328,6 +9331,11 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                     lse_tensor.storage_offset(),
                 )
 
+            # Tokens the bound Stats storage holds; the split combine bounds independently placed rows by it.
+            head_pitch, token_pitch = int(lse.stride(1)), int(lse.stride(2))
+            if token_pitch > 0 and lse_span > (self.h_q - 1) * head_pitch:
+                stats_cap = 1 + (lse_span - 1 - (self.h_q - 1) * head_pitch) // token_pitch
+
         self._value_error_if(workspace is not None and workspace.device != device, f"SM80 THD workspace must be on {device}")
         carver = WorkspaceCarver(workspace, self.scratch_workspace_bytes(), "SdpaFwdDslSm80 THD")
         from cudnn.frost.tile_dsl.thd import THD_META_WORDS
@@ -9380,7 +9388,11 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                     if self._sm80_extended_origins
                     else ()
                 ),
-                *((partials.data_ptr() if partials is not None else None,) if self._sm80_extended_origins else ()),
+                *(
+                    (partials.data_ptr() if partials is not None else None, (min(o_cap, 0x7FFFFFFF), min(stats_cap, 0x7FFFFFFF)))
+                    if self._sm80_extended_origins
+                    else ()
+                ),
             )
 
     def _check_sm80_origins(self, tensors):
