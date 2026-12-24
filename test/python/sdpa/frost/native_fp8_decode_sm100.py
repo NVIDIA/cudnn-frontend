@@ -271,8 +271,8 @@ def test_native_fp8_decode_features(feature, monkeypatch):
 @pytest.mark.parametrize("sq,group", [(1, 8), (2, 4), (2, 8), (3, 4), (4, 8)])
 def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, monkeypatch):
     """Paged D64 decode with every live row in one swap-AB unit takes the swap-AB tile without a swap-AB request, with a sink
-    and a window together (the split walks the window-clipped range): up to 8 packed rows on cc 10.0 and cc 10.3, up to 32
-    on cc 10.0 (sixteen live columns per group, two groups past 16 rows)."""
+    and a window together (the split walks the window-clipped range): up to 8 packed rows on cc 10.0, 10.3 and 10.7, up to 32
+    on cc 10.0 and 10.3 (sixteen live columns per group, two groups past 16 rows)."""
     tile = _d64_auto_tile(sq, group)
     if tile is None:
         pytest.skip("more than eight packed rows run multi-Q on this part")

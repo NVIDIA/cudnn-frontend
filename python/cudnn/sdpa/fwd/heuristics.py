@@ -3453,16 +3453,27 @@ def _sm100_fp8_paged_d64_swap_split(caps: Capabilities, facts, pack_g: int, cga:
     paged FP8 D64 decode route, every live row in one unit (d64_paged_max_rows): its split model counts its own light CTAs
     (_SM100_FP8_D64_PAGED_SWAP_SPLIT). The split is chosen before the body is resolved, so this asks the selector."""
     if not (
-        caps.is_fp8 and caps.sm_lo == 100 and facts.is_fp8 and facts.has_paged_kv and not facts.thd and (facts.d_qk, facts.d_v) == (64, 64) and facts.h_kv > 0
+        caps.is_fp8
+        and caps.sm_lo in (100, 107)
+        and facts.is_fp8
+        and facts.has_paged_kv
+        and not facts.thd
+        and (facts.d_qk, facts.d_v) == (64, 64)
+        and facts.h_kv > 0
     ):
         return False
     from .kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB, d64_paged_max_rows
 
     if facts.s_q * (facts.h_q // facts.h_kv) > d64_paged_max_rows(facts.device_cc, facts.h_q // facts.h_kv):
         return False
+    knobs = SdpaFwdKnobs(pack_gqa=pack_g > 1, cga=cga)
+    if caps.sm_lo == 107:
+        from .kernels.sm107.small_fp8_contract import in_domain as in_domain_107
+
+        return in_domain_107(facts) and isinstance(select_sm107_small_fp8_geometry(facts, knobs), SwapAB)
     from .kernels.sm100.small_fp8_contract import in_domain
 
-    return in_domain(facts) and isinstance(select_sm100_small_fp8_geometry(facts, SdpaFwdKnobs(pack_gqa=pack_g > 1, cga=cga)), SwapAB)
+    return in_domain(facts) and isinstance(select_sm100_small_fp8_geometry(facts, knobs), SwapAB)
 
 
 def _sm80_chunk_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
@@ -4821,13 +4832,14 @@ def select_sm100_small_fp8_geometry(facts, knobs):
 
 def select_sm107_small_fp8_geometry(facts, knobs):
     """Resolve the Rubin native / swap-AB choice before fixed lowering: swap-AB where every live row fits an eight-column unit
-    (supports_dense_fp8_swap_ab, a NATURAL set) or, past eight packed rows of a paged D128 graph, a unit of the
-    shared tile (d128_tile, any set's scheduler, as on SM100)."""
+    (supports_dense_fp8_swap_ab, a NATURAL set), past eight packed rows of a paged D128 graph a unit of the
+    shared tile (d128_tile, any set's scheduler, as on SM100), and a paged D64 graph whose packed rows fit one unit
+    (d64_paged_max_rows, as on SM100)."""
     from .kernels.sm107.d128_fp8_multi_q.contract import Geometry as MultiQ
     from .kernels.sm107.d128_fp8_swap_ab.contract import geometry as swap_geometry, mismatch as swap_mismatch
-    from .kernels.sm100.d128_fp8_swap_ab.contract import d128_tile
+    from .kernels.sm100.d128_fp8_swap_ab.contract import d128_tile, d64_paged_max_rows
     from .kernels.sm107.fp8_flavor_contract import padded_shape
-    from .config_sm100 import supports_dense_fp8_swap_ab
+    from .config_sm100 import supports_d64_fp8_swap_ab, supports_dense_fp8_swap_ab
 
     shape = padded_shape(facts)
     # The decode tile schedules only NATURAL, so up to eight rows a non-NATURAL scheduler keeps multi-Q; past them the route takes
@@ -4860,7 +4872,24 @@ def select_sm107_small_fp8_geometry(facts, knobs):
         tile_n=knobs.tile_n,
     )
     wide_unit = one_cta and knobs.tile_n in (None, 128) and paged_wide
-    if ((knobs.swap_ab == 1 or automatic) and dense_unit) or ((knobs.swap_ab == 1 or eligible) and wide_unit):
+    d64_geometry = dict(
+        device_cc=facts.device_cc,
+        paged=facts.has_paged_kv,
+        thd=facts.thd,
+        batch_size=facts.b,
+        s_q=facts.s_q,
+        h_q=facts.h_q,
+        h_kv=facts.h_kv,
+        pack_gqa=knobs.pack_gqa,
+        cga=1 if one_cta else knobs.cga,
+    )
+    # Paged D64 decode with every live row in one unit (d64_paged_max_rows), as select_sm100_small_fp8_geometry routes it.
+    d64_unit = (
+        (facts.d_qk, facts.d_v) == (64, 64)
+        and 0 < rows == facts.s_q * (facts.h_q // facts.h_kv) <= d64_paged_max_rows(facts.device_cc, group)
+        and supports_d64_fp8_swap_ab(shape, **d64_geometry)
+    )
+    if ((knobs.swap_ab == 1 or automatic) and dense_unit) or ((knobs.swap_ab == 1 or eligible) and (wide_unit or d64_unit)):
         return swap_geometry(facts, knobs)
     return MultiQ(d_flavor=shape[0], cga=(1 if shape[0] == 64 else 2) if knobs.cga is None else knobs.cga)
 
