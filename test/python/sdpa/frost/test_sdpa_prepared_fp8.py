@@ -192,7 +192,8 @@ def _case(
     if (chosen.knobs.split_kv or 1) != split_kv:
         from dataclasses import replace
 
-        knobs = replace(chosen.knobs, split_kv=split_kv, sched_policy=0)
+        # The auto plan's in-launch reduction (CLUSTER_K_REDUCE) needs at least two KV chunks.
+        knobs = replace(chosen.knobs, split_kv=split_kv, sched_policy=0, cluster_reduce=chosen.knobs.cluster_reduce if split_kv > 1 else None)
         if split_kv > 1:
             # The auto plan copied above may run its dense unsplit leg at a CGA
             # width the split leg does not build at (the SM100 d128 and d192x128
