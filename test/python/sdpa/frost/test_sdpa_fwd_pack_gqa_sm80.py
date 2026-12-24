@@ -112,7 +112,9 @@ def test_dense_pack_bias_replay(d, dv, splits):
         capture.reset()
 
 
-@pytest.mark.parametrize("d,splits,g,m,n", [(64, 1, 3, 16, 16), (128, 3, 12, 32, 32), (128, 3, 128, 16, 16), (256, 1, 8, 16, 32), (512, 17, 3, 32, 16)])
+@pytest.mark.parametrize(
+    "d,splits,g,m,n", [(64, 1, 3, 16, 16), (64, 3, 8, 32, 64), (128, 3, 12, 32, 32), (128, 3, 128, 16, 16), (256, 1, 8, 16, 32), (512, 17, 3, 32, 16)]
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=lambda dtype: str(dtype).split(".")[-1])
 def test_pack_forward_determinism(d, splits, g, m, n, dtype):
     from test_sdpa_fwd_split_sm80_determinism import test_split_forward_determinism

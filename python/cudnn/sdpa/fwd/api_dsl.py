@@ -9039,6 +9039,18 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         )
         if wide and smem_budget is not None and _sm80_config.prefill_smem_bytes(self.flavor_d_qk, self.flavor_d_v, tile_m_default, 16) > smem_budget:
             tile_m_default = _SM80_FLAVOR_KNOBS[self.flavor][0]
+        # A100 only: the other cc 8.x parts are untimed with these tiles (study sm80_gen_wavefill).
+        packed_decode = (
+            self._device_cc == (8, 0)
+            and self.paged
+            and not self.thd
+            and self.pack_gqa
+            and self.window_size_left is None
+            and not self.has_sink
+            and not self._bias_present
+        )
+        if packed_decode:
+            tile_m_default = _sm80_config.packed_decode_tile_m(d_qk, d_v, s_qo, h_qo // h_kv) or tile_m_default
         self.kernel_tile_m = tile_m_default if self.tile_m is None else int(self.tile_m)
         self.kernel_num_warps = 4 if self.flavor in ("llama", "dsv3", "d192", "qwen") and self.kernel_tile_m == 64 else num_warps_default
         if not wide and self.kernel_tile_m in (16, 32):
