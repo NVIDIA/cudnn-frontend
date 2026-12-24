@@ -8278,7 +8278,7 @@ def test_gdp_open_chunk_pool_strides_of_an_axis_of_one_element_do_not_count(back
     graph, as a torch tensor, a DLPack object and an array interface object, with the dense pool's bytes and nothing
     written between or around its rows.  The op holds every axis to its rule, as it always did: it serves the strides
     the rule passes and refuses the others by name.  An output of another element type of the same width is refused
-    by the plan, and nothing is written."""
+    by the launch, and nothing is written."""
     recorded = recorded_graph(monkeypatch)
     slots, heads = (1, 2) if layout == "one slot" else (2, 1)
     case = step_case(seq_lens=[70] * slots, H=heads)
@@ -8334,7 +8334,7 @@ def test_gdp_open_chunk_pool_strides_of_an_axis_of_one_element_do_not_count(back
             except Exception as error:  # noqa: BLE001
                 seen[f"graph, {kind}, strides {step}"] = f"{type(error).__name__}: {str(error)[:110]}"
     assert all(outcome == "ran, the dense pool's bytes" for outcome in seen.values()), seen
-    # a float16 output under bfloat16 rows: refused by the plan by name, in a prefill and in a call of one token per sequence
+    # a float16 output under bfloat16 rows: refused by the launch, in a prefill and in a call of one token per sequence
     for route, rows_out in (("a prefill", 70 * slots), ("one token per sequence", slots)):
         if route == "one token per sequence":
             one = torch.cat(window_call(case, (dense, chunk), indices, again, [70] * slots))
@@ -8342,7 +8342,7 @@ def test_gdp_open_chunk_pool_strides_of_an_axis_of_one_element_do_not_count(back
         o = next(t for t in recorded["pack"].values() if t.dtype == torch.bfloat16 and tuple(t.shape) == (rows_out, case.HO, case.V))
         half = torch.ones(tuple(o.shape), dtype=torch.float16, device="cuda")
         held = dense.clone(), chunk.clone()
-        with pytest.raises(ValueError, match="O must have its declared element type"):
+        with pytest.raises(ValueError, match="Mismatched Tensor"):
             execute_recorded(recorded, [(o, half)])
         assert bool((half == 1).all()) and torch.equal(dense, held[0]) and torch.equal(chunk, held[1]), f"{route}: a refused output writes nothing"
 
