@@ -22,7 +22,7 @@ from sm107_half_test_utils import _rubin_only
     ],
 )
 def test_thd_batch_and_golden(
-    dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64, arch="sm107", tile_m=None, d_v=None, stats_log2=False, h=8, kh=2
+    dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64, arch="sm107", tile_m=None, d_v=None, stats_log2=False, h=8, kh=2, k_nhd=False
 ):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100, SdpaFwdDslSm120
 
@@ -37,6 +37,8 @@ def test_thd_batch_and_golden(
     rng = torch.Generator().manual_seed(93612)
     q = (torch.randn(5, h, sq, d, generator=rng) * 0.3).to(dtype).cuda()
     k = (torch.randn(89, kh, page, d, generator=rng) * 0.3).to(kv_dtype).cuda()
+    if k_nhd:  # the same values in a token-major pool
+        k = k.transpose(1, 2).contiguous().transpose(1, 2)
     v = (torch.randn(89, page, kh, d_v, generator=rng) * 0.3).to(kv_dtype).cuda().transpose(1, 2)
     kt = torch.stack([torch.randperm(89, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
     vt = torch.stack([torch.randperm(89, generator=rng)[:blocks] for _ in range(5)]).int().cuda()

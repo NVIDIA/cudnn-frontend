@@ -4911,7 +4911,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # not the kernel's: the tile has no gate seams and compiles ungated.
             epilogue_gate=self.gate_desc is not None and not self._gate_in_combine(),
             thd_batch_one=(
-                self.packed_thd_split
+                (self.packed_thd_split and self._device_cc != (10, 3))
                 or (
                     self.thd
                     and not self.thd_decode_leg
@@ -5283,8 +5283,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 lse_kind="head" if self.thd_stats_head_major else "token",
                 paged_hnd=ps is not None and ps[1] < ps[2],
                 **(
-                    {"paged_v_hnd": self.paged and self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
-                    if self.flavor == SM100_NATIVE_D576_SHAPE
+                    {"paged_v_hnd": self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
+                    if self.paged and "paged_v_hnd" in _parameter_names(self._k_mod.compile_thd_split)
                     else {}
                 ),
                 **({"has_sink": True} if self.has_sink else {}),
@@ -6051,7 +6051,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 # tiles of tokens; twice the capacity keeps the floor of 2 for any step.
                 pack_g = self.h_q // self.h_kv if self.pack_gqa and self.h_q != self.h_kv else 1
                 rule_tokens = 3 * _device_sm_count(self.q_desc.device) * (128 // pack_g) // max(1, qh // pack_g)
-                rows = max(2 * capacity, rule_tokens)
+                rows = min(DEVICE_SPLIT_MAX * capacity, max(2 * capacity, rule_tokens))
                 return thd_split_workspace(base, DEVICE_SPLIT_MAX, capacity, qh, self.head_dim_v, rows=rows)
             return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v)
         # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
