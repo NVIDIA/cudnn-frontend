@@ -460,6 +460,28 @@ zero delta. The dQ case uses independent nonzero K and dS.
 
 This checks stage reuse within a launch. It does not cover SM121, FP16, or batch invariance. No golden hashes changed.
 
+### SM120 deterministic dQ chunk loop
+
+On the RTX 5070 Laptop (cc 12.0), FP16 D192/V128 and D256/V256 match
+the reference and replay for full and partial tiles. The D256 GQA case
+also checks reordered, duplicated and changed-neighbor batches. Its
+runtime-keyed golden matches the unchanged parent byte for byte.
+
+The D128 and D256 backward refill tests each ran 3,000 warm and 3,000
+poisoned launches against independent references for the fused and dQ
+kernels. The unsafe control failed 200/200. The D256 production dQ cubin
+used 206 registers and no stack bytes, compared with 255 registers and
+152 stack bytes on the parent with CuTe DSL 4.8.1 and CUDA 13.4.
+
+From `test/python`, with FROST enabled:
+
+```bash
+pytest -m L0 sdpa/frost/test_sdpa_bwd_dsl_sm120.py \
+  -k 'det_2kernel_wide or det_2kernel_d256_batch or warm_refill' -rs
+```
+
+SM121 execution and other compiler versions remain unverified by these checks.
+
 ### SM120 per-batch dBias
 
 At B2/H4/Q257/K257, the dense FP16 D64 relay and D128 split (dense FP16,
