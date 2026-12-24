@@ -4,6 +4,23 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### FROST KDA and GDN-2 FP16 FP32-residual update (2026-12-24)
+
+FP16 paths in `python/cudnn/linear_attention/frost/common/residual.py` (`residual_operand`, `residual_pair`) now form
+`W .* V - projection` and `beta` scaling in FP32 before a single FP16 cast, matching BF16; `kda_bprop_f16.py` hoists
+the FP16 `raw_v` unpack before `mb_state_k_acc_ready.wait()` via `residual_from_fp32_and_operand` while leaving BF16
+codegen unchanged. `linear_attention/frost/test_kda_determinism.py::TestKDA::test_summary_replay_and_batch_invariance`
+now covers both BF16 and FP16 (`H` and `M` replay and batch invariance across lengths 265, 0, 129, 17 at K=128, V=64).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103, 148 SMs) | cuDNN frontend 1.36.0, cuDNN 9.10.2, PyTorch 2.9.1+cu128, CuTe DSL 4.8.1 (CUDA 13.4 compiler) | `CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest linear_attention/frost/test_kda_determinism.py -m L0 -q -rs` | 28 passed, 2 skipped (`test_golden[fprop]` and `test_golden[bprop]` passed replay and FP64 reference checks; golden lookup skipped for this runtime fingerprint) |
+| B300 (SM103, 148 SMs) | same | `CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest linear_attention/frost/test_gdn2_determinism.py -m L0 -q -rs` | 26 passed, 2 skipped (`test_golden[fprop]` and `test_golden[bprop]` passed replay and FP64 reference checks; golden lookup skipped for this runtime fingerprint) |
+
+Not covered on this revision: SM100 (B200) and SM107 (Rubin) re-execution for the updated FP16 kernels, and committed
+golden-file matching on a CI runtime with pre-recorded SM103 goldens (existing KDA/GDN-2 goldens are BF16-only and BF16
+codegen is unchanged).
+
 ### SM100 paged D128 swap-AB: whole non-dividing GQA groups (2026-12-23 PT)
 
 Paged half D128 decode whose packed rows fit the swap-AB tile's live columns (S_q x G <= 8) now packs a group that
