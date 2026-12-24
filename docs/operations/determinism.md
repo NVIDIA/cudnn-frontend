@@ -1770,6 +1770,16 @@ architecture's instructions is not an execution result.
 Backward kernels and their support statuses are unchanged. See the
 [coverage report](../../test/python/determinism_goldens/README.md).
 
+## SM120 general forward stage reuse
+
+The native half, per-tensor FP8 and MXFP8 general kernels order K/V
+shared-memory reads before the stage is released for TMA refill. On the
+RTX 5070 Laptop (cc 12.0), dense D128 split1 checks cover repeated and
+poisoned stage reuse for all three paths. Half THD and quantized dense
+tests also check the tested replay and batch-reordering cases. SM121
+execution remains unverified by these checks. See the
+[coverage report](../../test/python/determinism_goldens/README.md#sm120-general-forward-stage-reuse).
+
 ## SM120 FP8 and MXFP8 forward tails
 
 Native per-tensor FP8 and block-scaled MXFP8 forward preserve per-sequence

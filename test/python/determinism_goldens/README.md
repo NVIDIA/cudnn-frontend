@@ -13152,6 +13152,37 @@ plus `test_sdpa_d512_pack_split_sm107.py`, selected with
 Earlier runs stopped before tests on a missing interpreter target and a DSL
 package path; the final execution used the explicitly verified imports above.
 
+### SM120 general forward stage reuse
+
+The half, per-tensor FP8 and MXFP8 general kernels use a shared service
+warpgroup register release before role dispatch. Dense TMA K/V credits
+follow a proxy fence after the last shared read. Paged half copies retain
+their result-dependent stores before the credits.
+
+On the RTX 5070 Laptop (cc 12.0), CuTe DSL 4.8.1 and PyTorch 2.15.0+cu132,
+the host compilation checks passed for 11 dense, THD and paged variants.
+The three dense D128 stage-refill cases each passed 3000 warm and 3000
+poisoned launches against an independent reference with distinct K/V values
+for each tile. The
+unsafe control failed 200/200. The selected numerical tests passed 29
+cases, the quantized replay and batch tests passed 8 cases, and the half
+THD replay and batch tests passed 2 cases. The fence-removal controls
+failed for all three general kernels. Six D128 half THD and quantized
+runtime-keyed goldens matched the unchanged parent byte for byte.
+
+From `test/python`, with FROST enabled:
+
+```bash
+pytest -m L0 sdpa/frost/test_sdpa_fwd_sm120_barriers_host_only.py \
+  sdpa/frost/test_sdpa_fwd_sm120_stage_refill.py -rs
+pytest -m L0 sdpa/frost/test_sdpa_fp8_v_tail_sync_sm120.py \
+  -k v_tail_replay_and_batch -rs
+pytest -m L0 sdpa/frost/test_sdpa_fwd_thd_origins_sm120.py \
+  -k 'independent_origins_rebind_replay and 128 and token' -rs
+```
+
+SM121 execution and cross-runtime byte identity remain unverified by these checks.
+
 ### SM120 FP8/MXFP8 shared-memory synchronization — 2026-11-11
 
 `test_sdpa_fp8_v_tail_sync_sm120.py` adds eight replay/batch cases, eight
