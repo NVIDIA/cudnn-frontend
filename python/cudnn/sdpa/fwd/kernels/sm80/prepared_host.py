@@ -22,7 +22,7 @@ from cudnn.sdpa.fwd.kernels.sm100.split_combine import (
 )
 
 # Past this many lean blocks (B x H x ceil(S_q / 4)) the chain walk outruns the decode-grid kernel on A100.
-SM80_DECODE_GRID_MAX_LEAN_BLOCKS = 32
+SM80_DECODE_GRID_MAX_LEAN_BLOCKS = 64
 
 
 def combine_form(b: int, h: int, s_q: int, d_v: int, splits: int, has_sink: bool) -> int:

@@ -16926,7 +16926,7 @@ files or strict golden artifacts.
 
 A sink-free SM80 split plan past 16 splits now reduces its f16/bf16 partials
 with the shared decode-grid combine kernel when the launch's lean grid holds at
-most 32 blocks, and with the new chain walk (`_combine_chain_walk_kernel`)
+most 64 blocks, and with the new chain walk (`_combine_chain_walk_kernel`)
 otherwise. The chain walk replays the decode-grid kernel's chains on one warp
 per row and stores the same bytes at every split count, so the batch size may
 pick between them. At 16 splits or fewer, and with a sink, the plan keeps the
@@ -16934,7 +16934,7 @@ existing combine forms.
 
 Tester: NVIDIA A100-PCIE-40GB (cc 8.0, 108 SMs), driver 13050; cuDNN 9.30.0
 (`backend_version()` 93000), CUDA 13.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0.
-Source: develop `8012535861` plus this change; the import path resolved to the
+Source: develop `4911c03294` plus this change; the import path resolved to the
 branch checkout's `python/cudnn`.
 
 | Added coverage | Cases | Contract |
@@ -16943,6 +16943,7 @@ branch checkout's `python/cudnn`.
 | `test_sink_free_split_forward_determinism_across_combine_forms` (L0) | 2 GPU (f16, bf16) | the same at S_q 4: batch 1 (8 lean blocks) takes the decode-grid kernel, batch 129 (1032) the chain walk |
 | `test_decode_grid_reads_half_partials` (L0) and `..._sweep` (L1) | 2 + 30 GPU | f16/bf16 partials (L0: bf16 B1 H16 S_q4 D64 at 33 splits, f16 B2 H3 S_q5 D160 at 16), four shapes (B1 H6 S_q4 D128, B1 H16 S_q4 D64, B1 H24 S_q1 D256, B2 H3 S_q5 D160), splits 2 / 8 / 16 / 33: float64 reference of the rounded partials, two launches bitwise, the decode-grid kernel bitwise the existing forms at <= 16 splits, the AUTO entry unchanged |
 | `test_chain_walk_is_bitwise_the_decode_grid` (L0) and `..._sweep` (L1) | 3 + 81 GPU | fp32/bf16/f16 partials, four shapes (B1 H8 S_q1 D64, B3 H6 S_q4 D128, B2 H5 S_q2 D256, B1 H3 S_q5 D160), splits 2 / 16 / 17 / 33 / 128 / 129 / 300 (two and three rounds of 128), dead splits, NaN dead payloads and a whole dead chain: O and LSE bitwise the decode-grid kernel's, the float64 reference, two launches bitwise |
+| `test_chain_walk_sends_other_entries_to_the_own_forms` (L0) | 1 GPU on SM80 (sink) + 1 on SM100 (gate) | a sink or gated bf16 entry compiled with `DECODE_GRID_CHAIN_WALK` at 33 splits runs the existing forms (profiler names) and stores the `DECODE_GRID_OFF` entry's bytes; the chain walk serves the plain dense half entry only |
 
 Goldens: the four determinism cases were recorded into new directories with
 `CUDNN_DETERMINISM_RECORD` after their replay, reference and batch checks
@@ -16962,11 +16963,11 @@ existing forms fails the S_q 17 case (`batch slot 0 o: 4/17408 bytes differ`,
 forms instead of the chain walk fails the S_q 4 case (`batch slot 0 o: 2/4096
 bytes differ`, `lse: 4/128 bytes differ`). The SM80 forward split, paged,
 PackGQA, short-Q replay, half-contract and prepared-cache suites plus the
-combine suite ran at `-m "L0 or L1"`: **535 passed, 0 failed, 206 skipped**, the four goldens above compared and passed (the skips are the
+combine suite ran at `-m "L0 or L1"`: **536 passed, 0 failed, 207 skipped**, the four goldens above compared and passed (the skips are the
 combine suite's Blackwell-only cases and the earlier SM80 goldens, which are keyed to
-`a29ca37b88513cb6`). Unverified: SM86 / SM89 (these plans run
-the same host on those parts), the gate and quantized arms of the chain walk
-(no SM80 entry reaches them), and every runtime other than the one above.
+`a29ca37b88513cb6`). On an SM100 part (functional only), the chain-walk bitwise
+and decline tests ran: 86 passed. Unverified: SM86 / SM89 (these plans run
+the same host on those parts) and every runtime other than the one above.
 
 ```bash
 cd test/python

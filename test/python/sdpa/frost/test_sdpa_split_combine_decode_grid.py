@@ -103,8 +103,16 @@ def _check_reference(o, lse, ref_o, ref_lse, sq, *, stats_log2=False):
         assert torch.all(torch.isneginf(lse.cpu()[~live])), "a dead row's LSE is -inf"
 
 
+def _bytes(x):
+    return x.detach().contiguous().view(torch.uint8)
+
+
 def _same(a, b):
-    return all((x is None and y is None) or (x is not None and y is not None and torch.equal(x, y)) for x, y in zip(a, b))
+    """Raw-byte equality (torch.equal treats -0 == +0 and NaN != NaN)."""
+    return all(
+        (x is None and y is None) or (x is not None and y is not None and x.dtype == y.dtype and x.shape == y.shape and torch.equal(_bytes(x), _bytes(y)))
+        for x, y in zip(a, b)
+    )
 
 
 # The kernel names the profiler reports: the decode-grid kernel, and the module's own forms (``_combine_kernel`` -- the lean
@@ -483,6 +491,39 @@ def test_gate_in_combine_on_the_decode_grid(dtype, splits):
     assert _same(outs["auto"], outs["on"])
     if splits <= 16:
         assert _same(outs["on"], outs["off"])
+
+
+@L0
+@pytest.mark.parametrize(
+    "arm",
+    [
+        pytest.param("sink", marks=[requires_dsl, requires_sm80]),
+        pytest.param("gate", marks=_gpu),  # the gated own forms build for SM100+ only
+    ],
+)
+def test_chain_walk_sends_other_entries_to_the_own_forms(arm):
+    """The chain walk serves the plain dense half entry only: a sink or gated launch under ``DECODE_GRID_CHAIN_WALK``
+    runs the module's own forms and stores the OFF entry's bytes."""
+    from torch.profiler import ProfilerActivity, profile
+
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    b, h, sq, d, splits = 1, 8, 4, 128, 33
+    op, lp, _, _ = _partials(b, h, sq, d, splits)
+    if arm == "sink":
+        sinks = torch.linspace(-0.5, 0.5, h, dtype=torch.float32, device="cuda")
+        kw, extra = dict(has_sink=True), (sinks.data_ptr(),)
+    else:
+        gate = (torch.randn(b, sq, h, d, generator=torch.Generator().manual_seed(5)) * 3.0).to(torch.bfloat16).cuda()
+        kw, extra = dict(gate=True, dtype_gate="bf16"), (gate.data_ptr(), gate.stride())
+    walk, off = (
+        positional_entry(comb.compile_ptr(dtype_o="bf16", has_lse=True, decode_grid=g, **kw)) for g in (comb.DECODE_GRID_CHAIN_WALK, comb.DECODE_GRID_OFF)
+    )
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        got = _launch(walk, op, lp, b, h, sq, d, splits, extra=extra)
+    names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    assert any(_own_form(n) for n in names) and not any(n.startswith(_CHAIN_WALK_KERNEL) for n in names), names
+    assert _same(got, _launch(off, op, lp, b, h, sq, d, splits, extra=extra))
 
 
 # --- (4) the ragged-Q placement ------------------------------------------------------------------------------------
