@@ -16779,3 +16779,19 @@ not Racecheck or Synccheck qualification. Evidence logs and scripts are saved
 locally under the FE-CI workspace's
 `docs/triage_result/92761994/regression_sm107/`; they are not frontend source
 files or strict golden artifacts.
+
+### SM100 D512 paged decode on the swap-AB tile (2026-12-23 PT)
+
+`sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py` adds three D512 cases on the swap-AB decode tile
+(`TILE_K = 512`, two head-dim halves per KV tile): BF16 Q1 G8 split 1, FP16 Q2 G8 split 4 and BF16 Q1 G16 split 2,
+each through replay (fresh buffers, concurrent work) and batch changes (isolation, insertion, reordering, duplication,
+more than one device wave), plus the warm-refill stress at D512. Numerical checks use the suite's CPU reference.
+Backward uses other kernels and is outside this suite.
+
+| GPU | Runtime | Command | Result |
+|---|---|---|---|
+| SM100 part (148 SMs) | cuDNN 9.30.0.32, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1"` over this file and `test_sdpa_fwd_decode_d256_sm100.py -k d512` | 19 passed, 2 skipped (golden step: no golden for this runtime) |
+| SM100 part (148 SMs) | same | `CUDNN_DETERMINISM_RECORD=<new dir> pytest -m "L0 or L1" ... -k golden`, then the same with `CUDNN_DETERMINISM_GOLDENS=<that dir>` | 6 recorded (four D128, two D512), 6 passed against them in a separate process; not committed (no CI runtime) |
+
+No golden is committed for the B200 / B300 runtimes. The warm stress (592 blocks, 4 per SM; 256 warm and 256 poisoned
+launches) had no mismatches; the unsafe control failed 200/200.
