@@ -89,6 +89,9 @@ def _runner(dtype, sq, h, d, dv, split, window=73):
         torch.testing.assert_close(t["lse"].cpu().double(), lse, atol=0.0006, rtol=0)
         return {name: t[name] for name in ("o", "lse")}
 
+    if d == 512 and torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("D512 on the swap-AB tile is routed on cc 10.0 only")
+
     def prepare(t):
         b = len(t["q"])
         if b not in plans:

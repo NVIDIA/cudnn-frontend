@@ -66,6 +66,12 @@ def d512_decline(facts, group: int):
     class, without per-key or score-output stores."""
     if (facts.d_qk, facts.d_v) != (512, 512):
         return "D512 half swap-AB serves exact D512/V512"
+    from cudnn import data_type
+
+    if facts.dtype not in (data_type.HALF, data_type.BFLOAT16) or facts.is_fp8 or facts.is_mxfp8 or not facts.uniform_dtype:
+        return "D512 half swap-AB serves matching FP16/BF16 Q/K/V/O"
+    if tuple(facts.device_cc or ()) != (10, 0):
+        return "D512 half swap-AB is measured on compute capability 10.0 only"
     if not facts.has_paged_kv or facts.page_size < 8:
         return "D512 half swap-AB requires paged K/V with pages of at least 8 keys"
     if facts.batch_invariant:

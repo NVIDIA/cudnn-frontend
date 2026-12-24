@@ -662,6 +662,12 @@ def test_decode_routing_boundary():
     _run_graph(B=2, H=64, KH=1, s_q=1, lens=[300, 130], page=16, expect=PREFILL)  # 64 packed rows
 
 
+def _skip_unless_d512_part():
+    """The D512 swap-AB route is measured and routed on cc 10.0 only."""
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("D512 on the swap-AB tile is routed on cc 10.0 only")
+
+
 D512_L0 = [
     dict(B=1, H=8, KH=1, s_q=1, lens=[9000], dtype=torch.bfloat16),
     dict(B=3, H=16, KH=2, s_q=2, lens=[700, 130, 5], causal_br=True),
@@ -681,6 +687,7 @@ D512_L1 = [
 @pytest.mark.parametrize("case", D512_L0, ids=["bf16-g8-q1-deep-split", "fp16-g8-q2-mtp"])
 def test_d512_decode_graph(case):
     """Paged exact-D512 decode rides the swap-AB tile: each 128-key K/V tile fills two 256-wide ring slots."""
+    _skip_unless_d512_part()
     plan = _run_graph(d=512, expect=DECODE, **case)
     if case["lens"] == [9000]:
         assert plan.knobs.split_kv > 1, plan.knobs
@@ -689,6 +696,7 @@ def test_d512_decode_graph(case):
 @pytest.mark.L1
 @pytest.mark.parametrize("case", D512_L1, ids=["g16", "sink-empty", "window", "stats-log2", "nhd-page64", "mha", "mtp8-g2"])
 def test_d512_decode_graph_features(case):
+    _skip_unless_d512_part()
     _run_graph(d=512, expect=DECODE, **case)
 
 
@@ -731,6 +739,7 @@ def test_d512_decode_routing_boundary(B, H, KH, s_q, page, served):
     """Paged D512 decode with at most sixteen packed rows over pages of at least 8 keys is offered on the packed swap-AB
     tile; dense K/V, smaller pages and wider packed launches keep the wide-head prefill bodies (24 packed rows may
     still run unpacked, 3 rows per CTA)."""
+    _skip_unless_d512_part()
     names = _d512_plan_names(B=B, H=H, KH=KH, s_q=s_q, page=page)
     assert any("d256_swap_ab" in n and "PACK_GQA=1" in n for n in names) == served, names
 

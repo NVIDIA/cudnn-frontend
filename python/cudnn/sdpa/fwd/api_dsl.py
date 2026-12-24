@@ -4582,7 +4582,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from .kernels.sm100.d256_f16_swap_ab.contract import d512_live_columns
 
         if not (
-            self._device_cc in ((10, 0), (10, 3))
+            self._device_cc == (10, 0)
             and self.flavor == (512, 512)
             and not (self._fp8 or self._low_bit_kv or self._mixed_fp8_kv or self.thd or self.batch_invariant)
             and self.paged
