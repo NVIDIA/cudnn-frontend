@@ -54,6 +54,29 @@ def bi_cluster_fold_decline(*, device_cc, split_kv, kv_chunk_split, d_v, gathere
 D128_LIVE16_CCS = ((10, 0),)
 
 
+def d512_live_columns(s_q: int, group: int) -> int:
+    """The D512 envelope's live Q columns for ``s_q`` tokens of ``group`` packed heads (8 or 16), or 0 where it does not serve
+    them: one 16-row tile, whose three 64 KiB half-width K/V slots leave no shared memory for a wider one."""
+    rows = s_q * group
+    return 8 if 0 < rows <= 8 else 16 if rows <= 16 else 0
+
+
+def d512_decline(facts, group: int):
+    """Why the D512 envelope does not serve this graph, or None: paged K/V of whole TMA boxes, outside the batch-invariant
+    class, without per-key or score-output stores."""
+    if (facts.d_qk, facts.d_v) != (512, 512):
+        return "D512 half swap-AB serves exact D512/V512"
+    if not facts.has_paged_kv or facts.page_size < 8:
+        return "D512 half swap-AB requires paged K/V with pages of at least 8 keys"
+    if facts.batch_invariant:
+        return "D512 half swap-AB has no batch-invariant form"
+    if facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp:
+        return "D512 half swap-AB has no bias, KV-mask or score-output stores"
+    if not d512_live_columns(facts.s_q, group):
+        return "D512 half swap-AB serves at most sixteen packed query rows"
+    return None
+
+
 def d128_live_columns(s_q: int, group: int, device_cc) -> int:
     """The D128 envelope's live Q columns for ``s_q`` tokens of ``group`` packed heads, or 0 where it does not serve them: up
     to eight rows on two four-warp softmax groups; nine to sixteen on one, on ``D128_LIVE16_CCS`` and for a group that divides
@@ -110,6 +133,12 @@ def mismatch(facts, knobs):
             return "D128 half swap-AB requires paged KV, TILE_M=16 and at most eight live Q columns (sixteen on cc 10.0 for a group dividing the tile)"
         if facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp:
             return "D128 half swap-AB has no bias, KV-mask or score-output stores"
+    if padded_shape(facts) == (512, 512):
+        if tile != 16:
+            return "D512 half swap-AB requires TILE_M=16"
+        reason = d512_decline(facts, group)
+        if reason is not None:
+            return reason
     if group > tile:
         return "D256 swap-AB packs a whole KV-head group, which must fit TILE_M (N_Q)"
     if knobs is not None and knobs.pack_gqa and not pack_gqa_supported(facts.h_q, facts.h_kv, partial=True):

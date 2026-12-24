@@ -3644,6 +3644,9 @@ def _split_points(
             # Cost the same immutable geometry that becomes the public plan;
             # there is no adapter route to predict for these candidates.
             decode_q_tile = select_sm100_d256_geometry(facts, decode_pack_g > 1).query_tile
+        elif caps.sm_lo == 100 and sm100_d512_swap_ab_geometry(facts, decode_pack_g > 1) is not None:
+            # D512 streams twice the bytes per tile at the same per-CTA rate, so the D256 stream counts price it.
+            decode_q_tile = 16
         else:
             decode_q_tile = decode_d256_q_tile_for_row(
                 caps, facts.s_q, decode_pack_g, wide_launch=d256_wide_decode_launch_for_facts(facts, decode_pack_g), **_facts_decode_form_kw(facts)
@@ -4733,9 +4736,24 @@ def select_sm100_d512_geometry_for_shape(d_qk, *, paged=False, split_kv=1, pack_
     return D512Geometry(TWO_BY_TWO if two_by_two else ROLE_SPLIT, d_qk)
 
 
+def sm100_d512_swap_ab_geometry(facts, pack_gqa):
+    """The swap-AB decode geometry of a D512 half graph its envelope serves, else None. It leads the role-split body there at
+    every measured launch once the decode-tile split model sizes its split."""
+    from .kernels.sm100.d256_f16_contract import D256Geometry, SWAP_AB
+    from .kernels.sm100.d256_f16_swap_ab.contract import d512_decline, d512_live_columns
+
+    group = facts.h_q // facts.h_kv if pack_gqa and facts.h_kv else 1
+    if facts.thd or facts.has_epilogue_gate or facts.attn_scale_prefolded or d512_decline(facts, group) is not None:
+        return None
+    return D256Geometry(SWAP_AB, 16, head_dim=512, live_columns=d512_live_columns(facts.s_q, group))
+
+
 def select_sm100_d512_geometry(facts, knobs):
     from .kernels.sm100.half_flavor_contract import padded_shape
 
+    swap = sm100_d512_swap_ab_geometry(facts, knobs.pack_gqa)
+    if swap is not None:
+        return swap
     return select_sm100_d512_geometry_for_shape(
         padded_shape(facts)[0],
         paged=facts.has_paged_kv,

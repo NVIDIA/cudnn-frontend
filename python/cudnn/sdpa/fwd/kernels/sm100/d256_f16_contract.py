@@ -85,6 +85,9 @@ def explicit_geometry(implementation, knobs, *, facts=None):
     if implementation not in IMPLEMENTATIONS:
         raise ValueError(f"unknown D256 implementation: {implementation}")
     default = 16 if implementation == SWAP_AB else 128
+    if implementation == SWAP_AB and facts is not None and padded_shape(facts) == (512, 512):
+        group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa and facts.h_kv else 1
+        return D256Geometry(implementation, 16, head_dim=512, live_columns=swap_ab.d512_live_columns(facts.s_q, group) or 16)
     if implementation == SWAP_AB and facts is not None and padded_shape(facts) == (128, 128):
         group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa and facts.h_kv else 1
         tile = default if knobs is None or knobs.tile_m is None else knobs.tile_m
@@ -97,9 +100,11 @@ def mismatch(implementation, facts, knobs):
     if facts.device_cc not in ((10, 0), (10, 3)):
         return f"requires SM100/SM103; current device is {facts.device_cc}"
     from .small_half_contract import in_domain as in_small_domain
+    from .d512_f16_contract import in_domain as in_wide_half_domain
 
     small_swap = implementation == SWAP_AB and padded_shape(facts) == (128, 128) and in_small_domain(facts) and facts.uniform_dtype
-    if not (in_pilot_domain(facts) or small_swap):
+    wide_swap = implementation == SWAP_AB and in_wide_half_domain(facts) and padded_shape(facts) == (512, 512)
+    if not (in_pilot_domain(facts) or small_swap or wide_swap):
         return "this implementation serves the D256 half envelope on SM100/SM103"
     if facts.has_epilogue_gate or facts.attn_scale_prefolded:
         return "the SM100 D256 half implementations do not carry a gate or pre-folded scale"

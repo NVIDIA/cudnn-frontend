@@ -212,7 +212,7 @@ def _run_graph(
     g.create_execution_plans([cudnn.heur_mode.A])
     from cudnn.sdpa.fwd.kernels.sm100.d256_f16_contract import LOOKAHEAD, SWAP_AB
 
-    if 128 < d <= 256:
+    if 128 < d <= 256 or (d == 512 and expect == DECODE):
         selected_name = SWAP_AB if expect == DECODE else LOOKAHEAD
     elif 64 < d <= 128:
         selected_name = SWAP_AB if expect == DECODE else "sdpa_fwd_sm100_d128_single_q" if expect == "decode_d128_f16" else "sdpa_fwd_sm100_d128_multi_q"
