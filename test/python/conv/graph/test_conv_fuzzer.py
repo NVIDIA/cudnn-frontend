@@ -1181,13 +1181,9 @@ def make_test_id(param, prefix: str = "t"):
     return f"{prefix}{test_num}_N{config.batch}_C{config.in_channels}x{config.out_channels}{groups_str}_{spatial_str}_{dt}_{spatial}_{conv}_{epi}"
 
 
-# Pre-generated test parameter lists
 DEFAULT_NUM_TESTS = 1024
 DEFAULT_SEED_L0 = 42
 DEFAULT_SEED_L1 = 12345
-
-TEST_PARAMS_L0 = tlist_with_configs(num_tests=DEFAULT_NUM_TESTS, rng_seed=DEFAULT_SEED_L0, allow_unaligned=False)
-TEST_PARAMS_L1 = tlist_with_configs(num_tests=DEFAULT_NUM_TESTS, rng_seed=DEFAULT_SEED_L1, allow_unaligned=True)
 
 SKIP_TEST_NUMS_L0 = {}
 
@@ -1370,8 +1366,6 @@ def run_conv_test_with_retry(config: ConvConfig, config_seed: int, test_num: int
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("test_num,total_tests,config_seed,config", TEST_PARAMS_L0,
-                        ids=[make_test_id(p) for p in TEST_PARAMS_L0])
 def test_conv_random_L0(test_num: int, total_tests: int, config_seed: int, config: ConvConfig, cudnn_handle, num_diffs, request):
     """Random convolution tests (fprop/dgrad/wgrad) with aligned dimensions (L0)."""
     # Skip known failing tests
@@ -1391,8 +1385,6 @@ def test_conv_random_L0(test_num: int, total_tests: int, config_seed: int, confi
 
 
 @pytest.mark.L1
-@pytest.mark.parametrize("test_num,total_tests,config_seed,config", TEST_PARAMS_L1,
-                        ids=[make_test_id(p, prefix="u") for p in TEST_PARAMS_L1])
 def test_conv_random_L1(test_num: int, total_tests: int, config_seed: int, config: ConvConfig, cudnn_handle, num_diffs, request):
     """Random convolution tests (fprop/dgrad/wgrad) with unaligned dimensions (L1)."""
     run_conv_test_with_retry(
@@ -1561,29 +1553,34 @@ def _make_depthwise_channels(include_edge_cases: bool) -> list:
 DEPTHWISE_CHANNELS_L0 = _make_depthwise_channels(include_edge_cases=False)
 DEPTHWISE_CHANNELS_L1 = _make_depthwise_channels(include_edge_cases=True)
 
-# Pre-generated depthwise test parameters
 DEFAULT_SEED_DEPTHWISE_L0 = 54321
 DEFAULT_SEED_DEPTHWISE_L1 = 98765
 
-TEST_PARAMS_DEPTHWISE_L0 = tlist_with_depthwise_configs(
-    num_tests=16,
-    rng_seed=DEFAULT_SEED_DEPTHWISE_L0,
-    allow_unaligned=False,
-    depthwise_channels=DEPTHWISE_CHANNELS_L0,
-    even_conv_distribution=True
-)
 
-TEST_PARAMS_DEPTHWISE_L1 = tlist_with_depthwise_configs(
-    num_tests=32,
-    rng_seed=DEFAULT_SEED_DEPTHWISE_L1,
-    allow_unaligned=True,
-    depthwise_channels=DEPTHWISE_CHANNELS_L1,
-    even_conv_distribution=True
-)
+def pytest_generate_tests(metafunc):
+    # Fixed CPU reference tests import this module. Only the fuzzer needs GPU-specific shapes.
+    if metafunc.function is test_conv_random_L0:
+        params = tlist_with_configs(num_tests=DEFAULT_NUM_TESTS, rng_seed=DEFAULT_SEED_L0, allow_unaligned=False)
+        prefix = "t"
+    elif metafunc.function is test_conv_random_L1:
+        params = tlist_with_configs(num_tests=DEFAULT_NUM_TESTS, rng_seed=DEFAULT_SEED_L1, allow_unaligned=True)
+        prefix = "u"
+    elif metafunc.function in (test_conv_depthwise_L0, test_conv_depthwise_L1):
+        unaligned = metafunc.function is test_conv_depthwise_L1
+        params = tlist_with_depthwise_configs(
+            num_tests=32 if unaligned else 16,
+            rng_seed=DEFAULT_SEED_DEPTHWISE_L1 if unaligned else DEFAULT_SEED_DEPTHWISE_L0,
+            allow_unaligned=unaligned,
+            depthwise_channels=DEPTHWISE_CHANNELS_L1 if unaligned else DEPTHWISE_CHANNELS_L0,
+            even_conv_distribution=True,
+        )
+        prefix = "dw"
+    else:
+        return
+    metafunc.parametrize("test_num,total_tests,config_seed,config", params, ids=[make_test_id(p, prefix=prefix) for p in params])
+
 
 @pytest.mark.L0
-@pytest.mark.parametrize("test_num,total_tests,config_seed,config", TEST_PARAMS_DEPTHWISE_L0,
-                        ids=[make_test_id(p, prefix="dw") for p in TEST_PARAMS_DEPTHWISE_L0])
 def test_conv_depthwise_L0(test_num: int, total_tests: int, config_seed: int, config: ConvConfig, cudnn_handle, num_diffs, request):
     """Depthwise convolution tests (groups = in_channels = out_channels) (L0)."""
     # Verify this is a depthwise configuration
@@ -1605,8 +1602,6 @@ def test_conv_depthwise_L0(test_num: int, total_tests: int, config_seed: int, co
 
 
 @pytest.mark.L1
-@pytest.mark.parametrize("test_num,total_tests,config_seed,config", TEST_PARAMS_DEPTHWISE_L1,
-                        ids=[make_test_id(p, prefix="dw") for p in TEST_PARAMS_DEPTHWISE_L1])
 def test_conv_depthwise_L1(test_num: int, total_tests: int, config_seed: int, config: ConvConfig, cudnn_handle, num_diffs, request):
     """Depthwise convolution tests with unaligned dimensions and varied channels (L1)."""
     # Verify this is a depthwise configuration

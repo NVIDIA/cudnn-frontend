@@ -46,6 +46,8 @@ QUAD = f"{BI}_quad"
 SWAP = f"{BI}_swap"
 # Its D128 prefill placement on the 2-Q body.
 MULTI_Q = "sdpa_fwd_sm100_bi_multi_q"
+# Its D256 placement on the CTA pair.
+LOOKAHEAD = "sdpa_fwd_sm100_bi_lookahead"
 # Head dims whose class takes FP8 K/V (widened exactly into the half KV ring; the caller folds the scales).
 # SM100 / SM103 / SM107 also take per-tensor FP8 K/V at D256 (the lookahead placement; on SM100 / SM103 also the swap-AB
 # placement for paged decode).
@@ -1599,6 +1601,213 @@ def test_split_fixup_across_fold_segments(d, chunks):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 107), reason="the swap-AB cluster fold is verified on SM100 and SM107")
+@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("sink_value", [None, 2.0], ids=["no_sink", "sink"])
+def test_cluster_fold_matches_the_fixup_split(d, sink_value):
+    """The swap-AB split that folds its chunks inside one cluster launch (CLUSTER_K_REDUCE) stores the bytes of the fused
+    plan and of the two-launch split, for decode and multi-token rows, short and empty KV, with and without a sink; the
+    padded query slots of the shorter steps hold O = +0 and Stats = -inf."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, lengths=(4 * 512, 3 * 512 + 7, 600, 5))
+    sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
+    for label, segments in (
+        ("decode", [(0, 2047, 2048), (1, 1542, 1543), (2, 599, 600), (3, 4, 5)]),
+        ("multi-token", [(0, 2044, 2048), (1, 1541, 1543), (2, 599, 600)]),
+    ):
+        run = _dense(reqs, segments, d, dtype, sink=sink, page=64)
+        knobs = {p: run.g.get_engine_and_knobs_at_index(p)[1] for p in run.plans}
+        fold = [p for p, k in knobs.items() if k.get(cudnn.knob_type.CLUSTER_K_REDUCE, 0) == 1]
+        fixup = [p for p, k in knobs.items() if k.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1 and p not in fold]
+        fused = [p for p in run.plans if p not in fold and p not in fixup]
+        assert fold and fixup and fused, (label, [run.g.get_plan_name_at_index(p) for p in run.plans])
+        reference = run.launch(fused[0])
+        live = [kv_len - q_lo for _, q_lo, kv_len in segments]
+        for plan in fold + fixup:
+            name = run.g.get_plan_name_at_index(plan)
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {name}")
+            for i, n in enumerate(live):
+                for j in range(n, max(live)):
+                    o, st = run.out["row"](i, j)
+                    assert not torch.any(o.contiguous().view(torch.int16)), (label, name, i, j)
+                    assert bool(torch.all(st == float("-inf"))), (label, name, i, j)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the D256 swap-AB placement takes FP8 K/V on SM100 / SM103")
+def test_cluster_fold_leaves_fp8_kv_to_the_scaled_fixup():
+    """FP8 K/V with descale_v keep the two-launch split, whose fixup applies descale_v: no offered plan folds in the
+    cluster, a pinned fold is declined, and over unit V every plan stores O = descale_v."""
+    d, dtype, descale_v = 256, torch.bfloat16, 2.5
+    reqs = [(q, k, torch.ones(v.shape, device="cuda").to(v.dtype)) for q, k, v in _problem(dtype, d, lengths=(1024, 1024), kv_dtype=torch.float8_e4m3fn)]
+    run = _dense(reqs, [(0, 1023, 1024), (1, 1023, 1024)], d, dtype, page=64, descale=(1.0, descale_v))
+    knobs = {p: run.g.get_engine_and_knobs_at_index(p) for p in run.plans}
+    split = [p for p, (_, k) in knobs.items() if k.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1]
+    assert split, [run.g.get_plan_name_at_index(p) for p in run.plans]
+    assert not any(k.get(cudnn.knob_type.CLUSTER_K_REDUCE, 0) for _, k in knobs.values())
+    for plan in run.plans:
+        for key, (o, _) in run.launch(plan).items():
+            assert torch.all(o.float() == descale_v), (run.g.get_plan_name_at_index(plan), key)
+    engine, split_knobs = knobs[split[0]]
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, ValueError, NotImplementedError, RuntimeError), match="CLUSTER_K_REDUCE"):
+        run.g.create_execution_plan(engine, {**split_knobs, cudnn.knob_type.CLUSTER_K_REDUCE: 1})
+        run.g.select_plan(run.g.get_execution_plan_count() - 1)
+        run.g.check_support()
+        run.g.build_plans()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(256 not in NVFP4_KV_DIMS, reason="the D256 lookahead pair's chunk split: SM100 / SM103")
+@pytest.mark.parametrize("kv", ["bf16", "e4m3", "nvfp4"])
+def test_d256_lookahead_split_matches_the_fused_rows(kv):
+    """D256 decode and multi-token decode on the lookahead pair offer its chunk split (one absolute chunk per CTA pair,
+    then the ordered fixup) for half, FP8 and NVFP4 K / V, and its walk (consecutive chunks per CTA pair, each stored raw,
+    chunks a row never reaches at the init state) exactly where the one-chunk split overfills a wave of pairs on this
+    device or partition; every plan stores the dense prefill's rows."""
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead import batch_invariant as lookahead
+
+    d, dtype = 256, torch.bfloat16
+    if kv == "nvfp4":
+        reqs = _nvfp4_problem(d, lengths=LENGTHS_D256)
+
+        def make(segments, **kw):
+            return _nvfp4_dense(reqs, segments, d, **kw)
+
+    else:
+        reqs = _problem(dtype, d, lengths=LENGTHS_D256, kv_dtype=torch.float8_e4m3fn if kv == "e4m3" else None)
+
+        def make(segments, **kw):
+            return _dense(reqs, segments, d, dtype, **kw)
+
+    n = reqs[0][0].shape[0]
+    reference = make(_full(reqs)).launch()
+    for label, segments in (
+        ("decode", [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)]),
+        ("multi-token decode", [(0, n - 4, n), (1, 2096, 2100)]),
+    ):
+        run = make(segments, page=64)
+        modes = {
+            run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0)
+            for p in run.plans
+            if run.g.get_plan_name_at_index(p).startswith(LOOKAHEAD)
+        }
+        facts = run.g._facts_for(ga.analyze)
+        walks = any(lookahead.walk_domain(facts, pack) for pack in (True, False))
+        assert modes - {0} == ({1, 2} if walks else {1}), (label, facts.device_sm_count, [run.g.get_plan_name_at_index(p) for p in run.plans])
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(256 not in NVFP4_KV_DIMS, reason="the D256 lookahead pair's chunk split: SM100 / SM103")
+@pytest.mark.parametrize("s_kv", [512, 513])
+def test_d256_lookahead_chunk_split_needs_two_chunks(s_kv):
+    """A pinned KV_CHUNK_SPLIT=1 on the lookahead pair builds over two or more absolute 512-key chunks; over one chunk the
+    placement's admission declines it with its own reason (the template would otherwise refuse a split with no slots)."""
+    from cudnn.engines.manifest import family_for
+
+    d, bf16 = 256, cudnn.data_type.BFLOAT16
+    g = _graph(torch.bfloat16)
+    q = g.tensor(dim=[1, H_Q, 1, d], stride=[H_Q * d, d, H_Q * d, 1], data_type=bf16)
+    k, v = (g.tensor(dim=[1, H_KV, s_kv, d], stride=[H_KV * s_kv * d, s_kv * d, d, 1], data_type=bf16) for _ in range(2))
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5)
+    o.set_output(True).set_dim([1, H_Q, 1, d]).set_stride([H_Q * d, d, H_Q * d, 1])
+    st.set_output(True).set_dim([1, H_Q, 1, 1]).set_stride([H_Q, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plan(family_for(g).offered_ids(g)[LOOKAHEAD], {cudnn.knob_type.KV_CHUNK_SPLIT: 1})
+    g.check_support()
+    if s_kv > 512:
+        g.build_plans()
+        return
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="KV_CHUNK_SPLIT needs at least two absolute 512-key chunks"):
+        g.build_plans()
+
+
+@pytest.mark.L0
+def test_sm107_d256_lookahead_declines_a_kv_split():
+    """The SM107 D256 placement shares the SM100 lookahead pair's admission but runs the fused fold only: a pinned
+    KV_CHUNK_SPLIT (bare, without SPLIT_KV) or SPLIT_KV is declined, not dropped by the lowering. Declarations only, with
+    the graph's facts retargeted to cc 10.7, so it runs on any device."""
+    import dataclasses
+
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, SdpaFwdKnobs, mismatch
+    from cudnn.sdpa.fwd.kernels.sm107.shared_d256_f16_lookahead import batch_invariant as sm107_lookahead
+
+    d, s_kv, bf16 = 256, 513, cudnn.data_type.BFLOAT16
+    g = _graph(torch.bfloat16)
+    q = g.tensor(dim=[1, H_Q, 1, d], stride=[H_Q * d, d, H_Q * d, 1], data_type=bf16)
+    k, v = (g.tensor(dim=[1, H_KV, s_kv, d], stride=[H_KV * s_kv * d, s_kv * d, d, 1], data_type=bf16) for _ in range(2))
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5)
+    o.set_output(True).set_dim([1, H_Q, 1, d]).set_stride([H_Q * d, d, H_Q * d, 1])
+    st.set_output(True).set_dim([1, H_Q, 1, 1]).set_stride([H_Q, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    facts = dataclasses.replace(g._facts_for(ga.analyze), device_cc=(10, 7))
+    caps = next(sp for sp in ENGINE_SPECS if sp.name == sm107_lookahead.NAME).capabilities
+    assert not sm107_lookahead.split_domain(facts)
+    assert sm107_lookahead.mismatch(facts, SdpaFwdKnobs()) is None
+    for knobs in (SdpaFwdKnobs(kv_chunk_split=1), SdpaFwdKnobs(kv_chunk_split=2), SdpaFwdKnobs(split_kv=2)):
+        assert mismatch(caps, facts, knobs) is not None, knobs
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(256 not in NVFP4_KV_DIMS, reason="the D256 lookahead pair's chunk split: SM100 / SM103")
+@pytest.mark.parametrize(
+    "kv, batch, s_kv, admitted",
+    [
+        # 64 chunks per row: the one-chunk split fits gridDim.z at batch 1023 (65472), not at 1024 (65536).
+        ("bf16", 1023, 32768, {1}),
+        ("bf16", 1024, 32768, set()),
+        # 4096 chunks per row: the one-chunk split would put 65536 on gridDim.z; where the device walks (16 units on at
+        # least 32 CTA pairs), the walk puts 16 x ceil(4096 / walk).
+        ("nvfp4", 16, 1 << 21, {2}),
+    ],
+)
+def test_d256_lookahead_split_admission_reads_its_launch_grid(kv, batch, s_kv, admitted):
+    """Admission judges each KV_CHUNK_SPLIT mode on the lookahead pair by the gridDim.z its SCHED_POLICY=NATURAL launch
+    puts there: batch x chunks for the one-chunk split, batch x ceil(chunks / walk) for the walk. A declined mode inside
+    its domain names the grid, and the heuristics offer no declined mode. Declarations only: nothing is allocated or built."""
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, SdpaFwdKnobs, mismatch
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead import batch_invariant as lookahead
+
+    d, h, bf16 = 256, 1, cudnn.data_type.BFLOAT16
+    g, kw = _graph(torch.bfloat16), {}
+    q = g.tensor(dim=[batch, h, 1, d], stride=[h * d, d, h * d, 1], data_type=bf16)
+    kv_type = cudnn.data_type.FP4_E2M1 if kv == "nvfp4" else bf16
+    k, v = (g.tensor(dim=[batch, h, s_kv, d], stride=[h * s_kv * d, s_kv * d, d, 1], data_type=kv_type) for _ in range(2))
+    if kv == "nvfp4":
+        sf = dict(dim=[batch, h, s_kv, d // 16], stride=[h * s_kv * d // 16, s_kv * d // 16, d // 16, 1], data_type=cudnn.data_type.FP8_E4M3)
+        kw.update(_descales(g, {}, _DESCALE), block_descale_k=g.tensor(**sf), block_descale_v=g.tensor(**sf))
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5, **kw)
+    o.set_output(True).set_dim([batch, h, 1, d]).set_stride([h * d, d, h * d, 1])
+    st.set_output(True).set_dim([batch, h, 1, 1]).set_stride([h, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    facts = g._facts_for(ga.analyze)
+    caps = next(sp for sp in ENGINE_SPECS if sp.name == LOOKAHEAD).capabilities
+    if not lookahead.walk_domain(facts, False):
+        admitted = admitted - {2}  # this device's wave of CTA pairs leaves the walk nothing to do
+    why = {mode: mismatch(caps, facts, SdpaFwdKnobs(kv_chunk_split=mode)) for mode in (1, 2)}
+    assert {mode for mode, reason in why.items() if reason is None} == admitted, why
+    for mode in {1, 2} - admitted:
+        if mode == 1 or lookahead.walk_domain(facts, False):
+            assert "gridDim" in why[mode], why
+    g.create_execution_plans([cudnn.heur_mode.A])
+    offered = set()
+    for p in range(len(g.plans)):
+        if g.get_plan_name_at_index(p).startswith(LOOKAHEAD):
+            offered.add(g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0))
+    assert offered - {0} <= admitted, offered
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
 @pytest.mark.parametrize("chunks, overflow", [(65, 1), (97, 33)], ids=["first-buffer", "second-buffer"])
 def test_split_fixup_never_folds_a_stale_overflowed_partial(chunks, overflow):
@@ -1651,6 +1860,32 @@ def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
     assert packed >= 2, packed
 
 
+def _d256_stress_plan(run, reqs, half_reqs, dtype):
+    """For plan 0, already built, of a D256 paged prefill on the lookahead pair: ``(thread blocks, slab refills per launch, reference)``,
+    the reference being the bytes the same plan stores over the half K/V ``half_reqs`` behind the stress helper's
+    sentinel fill (padding rows included)."""
+    import warm_stress
+
+    d = 256
+    # 256-row tiles of packed rows (token x packed head; PackGQA packs the whole group here) over 128-key tiles, a grid
+    # of (row tiles x 2 CTAs, heads / packed, batch). Row tile t reads the K/V tiles up to its last token's; each read
+    # refills a K slab and a V slab per CTA.
+    packed = H_Q // H_KV if run.g.get_engine_and_knobs_at_index(0)[1].get(cudnn.knob_type.PACK_GQA, 0) else 1
+    rows = max(q.shape[0] for q, _, _ in reqs) * packed
+    thread_blocks = -(-rows // 256) * 2 * (H_Q // packed) * len(reqs)
+    refills = sum(min(-(-((256 * t + 255) // packed + 1) // 128), -(-q.shape[0] // 128)) for q, _, _ in reqs for t in range(-(-q.shape[0] * packed // 256)))
+    half = _dense(half_reqs, _full(reqs), d, dtype, page=64)
+    name = run.g.get_plan_name_at_index(0)
+    half.g.select_plan(next(i for i in half.plans if half.g.get_plan_name_at_index(i) == name))
+    half.g.build_plans()
+    half.ws = torch.empty(max(half.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    for out in ("o", "stats"):
+        half.out[out].view(torch.uint8).fill_(warm_stress.SENTINEL_BYTE)
+    half.g.execute(half.vp, half.ws)
+    torch.cuda.synchronize()
+    return thread_blocks, refills, {out: half.out[out].clone() for out in ("o", "stats")}
+
+
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
@@ -1673,24 +1908,7 @@ def test_fp8_kv_raw_slots_under_warm_stress(d):
     run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
     extra, validation = {}, None
     if d == 256:
-        # The lookahead pair: 256-row tiles of packed rows (token x packed head; PackGQA packs the whole group here) over
-        # 128-key tiles, a grid of (row tiles x 2 CTAs, heads / packed, batch). Row tile t reads the K/V tiles up to its
-        # last token's; each read refills a K slab and a V slab per CTA.
-        packed = H_Q // H_KV if run.g.get_engine_and_knobs_at_index(0)[1].get(cudnn.knob_type.PACK_GQA, 0) else 1
-        rows = max(q.shape[0] for q, _, _ in reqs) * packed
-        thread_blocks = -(-rows // 256) * 2 * (H_Q // packed) * len(reqs)
-        refills = sum(min(-(-((256 * t + 255) // packed + 1) // 128), -(-q.shape[0] // 128)) for q, _, _ in reqs for t in range(-(-q.shape[0] * packed // 256)))
-        # The half plan of the FP8 plan's knobs, launched behind the helper's sentinel fill, also writes its padding rows.
-        half = _dense([(q, k.to(dtype), v.to(dtype)) for q, k, v in reqs], _full(reqs), d, dtype, page=64)
-        name = run.g.get_plan_name_at_index(0)
-        half.g.select_plan(next(i for i in half.plans if half.g.get_plan_name_at_index(i) == name))
-        half.g.build_plans()
-        half.ws = torch.empty(max(half.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
-        for name in ("o", "stats"):
-            half.out[name].view(torch.uint8).fill_(warm_stress.SENTINEL_BYTE)
-        half.g.execute(half.vp, half.ws)
-        torch.cuda.synchronize()
-        extra["reference"] = {name: half.out[name].clone() for name in ("o", "stats")}
+        thread_blocks, refills, extra["reference"] = _d256_stress_plan(run, reqs, [(q, k.to(dtype), v.to(dtype)) for q, k, v in reqs], dtype)
         validation = warm_stress.stress_validation(cluster=2)
     else:
         # Causal prefill: query tile t of a request reads K/V tiles [0, t]; each read refills the K slot and the V slot once.
@@ -1734,6 +1952,36 @@ def test_swap_ab_walk_rows_match_fused_over_unbalanced_lengths(d, kv_dtype):
     assert {0, 2} <= set(swap), [run.g.get_plan_name_at_index(p) for p in run.plans]
     fused = run.launch(swap[0])
     _assert_rows_equal(fused, run.launch(swap[2]), f"persistent walk against {run.g.get_plan_name_at_index(swap[0])}")
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_nvfp4_kv_scale_slabs_under_warm_stress():
+    """NVFP4 K/V at D256: the load warp stages each tile's E4M3 block scales beside the packed slab it refills (AGENTS.md
+    Rule 11). A paged prefill that refills both many times per CTA stores, across warm launches and launches behind a
+    shared-memory poison, the bytes the same plan stores over half K/V holding the dequantized values (unit descales);
+    the control runs in clusters of two."""
+    import warm_stress
+
+    d, dtype = 256, torch.bfloat16
+    if d not in NVFP4_KV_DIMS:
+        pytest.skip("the class takes NVFP4 K/V at D256 on SM100 / SM103")
+    reqs = _nvfp4_problem(d, lengths=_lengths_for(d))
+    run = _nvfp4_dense(reqs, _full(reqs), d, page=64, descale=(1.0, 1.0))
+    run.g.select_plan(0)
+    run.g.build_plans()
+    run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    thread_blocks, refills, reference = _d256_stress_plan(run, reqs, [(q, k[2].to(dtype), v[2].to(dtype)) for q, k, v in reqs], dtype)
+    case = warm_stress.StressCase(
+        name="BI NVFP4 K/V packed and scale slabs (D256 paged prefill, page 64)",
+        launch=lambda: run.g.execute(run.vp, run.ws),
+        outputs={"o": run.out["o"], "stats": run.out["stats"]},
+        thread_blocks=thread_blocks,
+        refills_per_launch=refills,
+        reference=reference,
+    )
+    warm_stress.assert_warm_stress(case, validation=warm_stress.stress_validation(cluster=2))
 
 
 @pytest.mark.L0
@@ -2369,10 +2617,12 @@ def _tree_key_mask(n, r):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_mask is served by the SM100 / SM103 / SM107 class")
-@pytest.mark.parametrize("d", [128, 64])
+@pytest.mark.parametrize("d", [128, 64, 256])
 def test_key_mask_of_the_causal_pattern_keeps_the_causal_bits(d):
     """A key_mask equal to the causal pattern stores the unmasked causal graph's bits under every plan: the mask only ANDs
     into the band, and the walk stays the causal / padding bound."""
+    if d == 256 and _SM == 107:
+        pytest.skip(_SM107_D256_KEY_MASK)
     dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     n = reqs[0][0].shape[0]
@@ -2387,11 +2637,13 @@ def test_key_mask_of_the_causal_pattern_keeps_the_causal_bits(d):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_mask is served by the SM100 / SM103 / SM107 class")
-@pytest.mark.parametrize("d", [128, 64])
+@pytest.mark.parametrize("d", [128, 64, 256])
 def test_key_mask_rows_keep_their_bits(d):
     """Tree-shaped key masks (speculative verify): a row's bits depend only on its own key set, across phases, batch
     composition, page size, every plan and CUDA graph replay, within the usual tolerance of FP64; a row with no visible
     key stores O = +0 and Stats = -inf."""
+    if d == 256 and _SM == 107:
+        pytest.skip(_SM107_D256_KEY_MASK)
     dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     kw = dict(key_mask=_tree_key_mask)
@@ -2422,7 +2674,7 @@ def test_key_mask_rows_keep_their_bits(d):
         for plan in run.plans:
             names.add(run.g.get_plan_name_at_index(plan).split("[")[0])
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert {BI, SWAP} | ({QUAD} if d == 64 else set()) <= names, names
+    assert {LOOKAHEAD if d == 256 else BI, SWAP} | ({QUAD} if d == 64 else set()) <= names, names
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         base.launch()
@@ -2471,6 +2723,10 @@ def test_key_mask_with_a_sink_over_padded_queries(d):
         assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items()) < 1e-4, name
 
 
+# The SM107 class serves D256 key_mask on its swap-AB decode placement only: its lookahead pair declines it.
+_SM107_D256_KEY_MASK = "D256 key_mask prefill is the SM100 / SM103 lookahead placement"
+
+
 def _all_keys_mask(n, r):
     return torch.ones(n, n, dtype=torch.bool, device="cuda")
 
@@ -2481,10 +2737,9 @@ def _all_keys_mask(n, r):
 def test_key_mask_with_a_sliding_window(d):
     """key_mask ANDed with a left band bound: an all-keys mask stores the window-only graph's bits, and a tree mask with
     a window and a sink stores, under every plan and phase (decode and verify rows of mixed lengths, pages wholly before
-    the window filled with NaN), the dense prefill's rows, within the usual tolerance of FP64 over mask AND window. D256
-    serves key_mask on the swap-AB placement only (decode and verify rows)."""
+    the window filled with NaN), the dense prefill's rows, within the usual tolerance of FP64 over mask AND window."""
     if d == 256 and _SM == 107:
-        pytest.skip("D256 key_mask is the SM100 / SM103 swap-AB placement")
+        pytest.skip(_SM107_D256_KEY_MASK)
     dtype, window = torch.bfloat16, 200
     lengths = _lengths_for(d)
     reqs = _problem(dtype, d, lengths)
@@ -2492,16 +2747,12 @@ def test_key_mask_with_a_sliding_window(d):
     sink = torch.linspace(-0.75, 0.9375, H_Q, device="cuda")
     decode = [(0, p, p + 1) for p in (0, 199, 511, 512, n0 - 1)] + [(1, n1 - 1, n1), (2, 37, 38), (3, 0, 1)]
     verify = [(0, n0 - 5, n0), (1, n1 - 2, n1), (2, 34, 40)]  # mixed draft lengths (tree verify)
-    if d == 256:
-        # the class's D256 mask placement is swap-AB: the reference is its own decode over pages of 64
-        reference = _dense(reqs, decode + verify, d, dtype, sink=sink, window=window, page=64, key_mask=_tree_key_mask).launch()
-    else:
-        unmasked = _dense(reqs, _full(reqs), d, dtype, window=window).launch()
-        for label, segments, page in (("prefill", _full(reqs), None), ("paged decode", decode, 16), ("paged verify", verify, 16)):
-            run = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=page is not None, key_mask=_all_keys_mask)
-            for plan in run.plans:
-                _assert_rows_equal(unmasked, run.launch(plan), f"all-keys mask + window, {label}, plan {run.g.get_plan_name_at_index(plan)}")
-        reference = _dense(reqs, _full(reqs), d, dtype, sink=sink, window=window, key_mask=_tree_key_mask).launch()
+    unmasked = _dense(reqs, _full(reqs), d, dtype, window=window).launch()
+    for label, segments, page in (("prefill", _full(reqs), None), ("paged decode", decode, 16), ("paged verify", verify, 16)):
+        run = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=page is not None, key_mask=_all_keys_mask)
+        for plan in run.plans:
+            _assert_rows_equal(unmasked, run.launch(plan), f"all-keys mask + window, {label}, plan {run.g.get_plan_name_at_index(plan)}")
+    reference = _dense(reqs, _full(reqs), d, dtype, sink=sink, window=window, key_mask=_tree_key_mask).launch()
     exact = _reference(reqs, d, sink=sink, window=window, key_mask=_tree_key_mask)
     assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
     assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
@@ -2511,10 +2762,9 @@ def test_key_mask_with_a_sliding_window(d):
         "paged decode, NaN before the window": (decode, 16),
         "paged decode, reversed": (decode[::-1], 64),
         "paged verify, NaN before the window": (verify, 16),
+        "prefill over paged K/V, NaN before the window": (_full(reqs), 16),
+        "chunked prefill": ([(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n0)], None),
     }
-    if d != 256:
-        phases["prefill over paged K/V, NaN before the window"] = (_full(reqs), 16)
-        phases["chunked prefill"] = ([(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n0)], None)
     for label, (segments, page) in phases.items():
         run = _dense(reqs, segments, d, dtype, sink=sink, window=window, page=page, nan_before_window=page is not None, key_mask=_tree_key_mask)
         for plan in run.plans:
@@ -2550,8 +2800,7 @@ def test_key_set_with_a_window_under_a_wide_band(d, mask):
     wholly before the window filled with NaN, requests reversed), the reference rows' bits, which are within the usual
     tolerance of FP64 over mask AND window, a sink included. A row's set under the image span reaches keys after it, so its
     phases keep every request's full key range; the causal tree's sets do not depend on the keys after a row, so it also
-    runs chunked prefill and decode at earlier positions. D256 serves key_mask on the swap-AB placement only (decode and
-    verify rows over pages)."""
+    runs chunked prefill and decode at earlier positions. D256 checks decode and verify rows over pages."""
     dtype, window = torch.bfloat16, 200
     key_mask = {"causal_tree": _causal_tree_key_mask, "image_span": _image_span_key_mask}[mask]
     lengths = _lengths_for(d)
@@ -2613,12 +2862,14 @@ def test_band_bound_past_the_mask_arithmetic_is_declined():
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_mask is served by the SM100 / SM103 / SM107 class")
-@pytest.mark.parametrize("d", [128, 64])
+@pytest.mark.parametrize("d", [128, 64, 256])
 def test_key_mask_thd_rows_keep_the_dense_rows(d):
     """Tree-shaped key masks over THD (ragged) queries, the mask in its padded (B, 1, S_q, W) form: each row stores the
     dense padded rows' bytes across mixed query lengths (tree verify), prefill, chunked prefill, multi-token decode and
     decode with an empty request, paged and ragged K/V, independent noncompact origins, batch order, every plan, CUDA
-    graph replay and a mask rewritten in place; only the single-Q placement serves it."""
+    graph replay and a mask rewritten in place; the single-Q placement serves it at D64 / D128, the lookahead pair at D256."""
+    if d == 256 and _SM == 107:
+        pytest.skip(_SM107_D256_KEY_MASK)
     dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     kw = dict(key_mask=_tree_key_mask)
@@ -2640,7 +2891,7 @@ def test_key_mask_thd_rows_keep_the_dense_rows(d):
         for plan in run.plans:
             names.add(run.g.get_plan_name_at_index(plan).split("[")[0])
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert names == {BI}, names
+    assert names == {BI + "_lookahead" if d == 256 else BI}, names
     base = _thd(reqs, verify, d, dtype, page=16, **kw)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
@@ -2662,15 +2913,18 @@ def test_key_mask_thd_rows_keep_the_dense_rows(d):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_mask is served by the SM100 / SM103 / SM107 class")
-def test_key_mask_thd_dead_units_store_nothing(monkeypatch):
+@pytest.mark.parametrize("d", [128, 256])
+def test_key_mask_thd_dead_units_store_nothing(monkeypatch, d):
     """Rule S11 over the THD key mask (also run under compute-sanitizer memcheck / initcheck): an over-launched grid and an
     empty final request keep the live rows' bytes and write no gap row, and a CUDA graph replay with every length zero
     stores nothing."""
+    if d == 256 and _SM == 107:
+        pytest.skip(_SM107_D256_KEY_MASK)
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
     envelope = SdpaFwdDslSm100._thd_unit_envelope
     monkeypatch.setattr(SdpaFwdDslSm100, "_thd_unit_envelope", lambda self: envelope(self) + 7)
-    dtype, d = torch.bfloat16, 128
+    dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     reference = _dense(reqs, _full(reqs), d, dtype, key_mask=_tree_key_mask).launch()
     n = reqs[0][0].shape[0]
@@ -2697,10 +2951,40 @@ def test_key_mask_thd_dead_units_store_nothing(monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103, 107), reason="key_mask is served by the SM100 / SM103 / SM107 class")
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_key_mask_thd_non_causal_partial_tiles(dtype):
+    """Non-causal THD at D256 (also run under compute-sanitizer memcheck): two 65-token requests leave partial query
+    tiles, whose lanes past a request's length read inside the exact (B, 1, S_q, W) mask; the rows store the dense
+    padded rows' bytes."""
+    d = 256
+    reqs = _problem(dtype, d, (65, 65))
+    kw = dict(causal=False, key_mask=_tree_key_mask)
+    reference = _dense(reqs, _full(reqs), d, dtype, **kw).launch()
+    run = _thd(reqs, _full(reqs), d, dtype, **kw)
+    assert run.out["key_mask"].is_contiguous() and run.out["key_mask"].shape[2] == 65
+    for plan in run.plans:
+        assert run.g.get_plan_name_at_index(plan).startswith(LOOKAHEAD + "[")
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("d", [128, 256])
+def test_key_mask_declines_fp8_kv(d):
+    """key_mask serves half K/V only: an FP8 K/V graph that binds one gets no plan from the note, dense or THD."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, (300, 64), kv_dtype=torch.float8_e4m3fn)
+    for build in (_dense, _thd):
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+            build(reqs, _full(reqs), d, dtype, page=16, key_mask=_tree_key_mask)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM != 107, reason="the SM100 / SM103 class serves D256 THD key_mask on the lookahead pair")
 def test_key_mask_declines_d256_thd_queries():
-    """key_mask over THD queries is served at D64 / D128 (the single-Q placement): a D256 THD graph that binds one gets
-    no plan from the note."""
+    """The SM107 class serves key_mask over THD queries at D64 / D128 (the single-Q placement): a D256 THD graph that
+    binds one gets no plan from the note."""
     dtype, d = torch.bfloat16, 256
     reqs = _problem(dtype, d, (300, 64))
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):

@@ -25,6 +25,7 @@ def _require_pair():
         pytest.skip(f"the deterministic d128 pair requires cc in {PAIR_CCS} and public CuTeDSL >= 4.8")
 
 
+@pytest.mark.cpu_only_test
 def test_config_geometry():
     from cudnn.sdpa.bwd.kernels.sm100.d128_f16_pair.config_dq import CFG, HEAD_DIMS, make_bar_layout, make_config, validate_config
 
@@ -37,6 +38,7 @@ def test_config_geometry():
         make_config(96)
 
 
+@pytest.mark.cpu_only_test
 def test_pair_workspace_layout():
     from cudnn.sdpa.bwd.d128_contract import pair_workspace_layout, workspace_layout
 
@@ -52,6 +54,7 @@ def test_pair_workspace_layout():
             pair_workspace_layout(*args)
 
 
+@pytest.mark.cpu_only_test
 def test_pair_split_heuristic():
     from cudnn.sdpa.bwd.d128_contract import PAIR_SPLITS, pair_split
 
@@ -63,6 +66,7 @@ def test_pair_split_heuristic():
     assert pair_split(1, 1, 128, 128, 1, 148) == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("left", [None, 128])
 def test_deterministic_request_selects_the_pair(monkeypatch, d, left):
@@ -91,6 +95,7 @@ def test_deterministic_request_selects_the_pair(monkeypatch, d, left):
     assert plain.check_support() and plain._implementation == ("recompute" if (d == 128 and left is not None) else "accumulation")
 
 
+@pytest.mark.cpu_only_test
 def test_dkdv_body_is_fixed_and_width_ratio_split_remain_local():
     from cudnn.frost.template_loader import load_template
     from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum import kernel as shipped
@@ -109,6 +114,7 @@ def test_dkdv_body_is_fixed_and_width_ratio_split_remain_local():
         load_template(shipped.__file__, (128, False), tag="test_retired_dkdv")
 
 
+@pytest.mark.cpu_only_test
 def test_deterministic_request_off_the_pair_parts_keeps_recompute(monkeypatch):
     from cudnn import _pybind_module
     from cudnn.frost import buffers, device

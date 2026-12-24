@@ -214,6 +214,7 @@ def _grads_differ(got: dict, other: dict) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @_L0
 def test_the_recalibration_surface_is_appended_and_keyword_only():
     """Host: the two methods' signatures, and ``grad_scale_margin_log2`` as the LAST parameter of ``GatedAttentionBlockBwd.__init__``
@@ -776,6 +777,7 @@ def _assert_rows_bitwise(a, b, what: str) -> None:
     assert a.manifest["deterministic_algorithms"] is True and a.manifest["cublas_workspace_config"] in gbt.DETERMINISTIC_CUBLAS_CONFIGS
 
 
+@pytest.mark.cpu_only_test
 @_L0
 def test_the_training_loop_imports_only_from_the_test_tree_and_the_package():
     """Host: the harness core is a TRACKED helper of this test tree, so every module it imports is the standard library, torch, the
@@ -1166,6 +1168,7 @@ def test_a_validation_step_row_records_the_training_steps_quantization(tmp_path,
         assert r["row_digest"] == gbt.row_digest(r)
 
 
+@pytest.mark.cpu_only_test
 @_L0
 def test_validation_windows_refuse_an_out_of_vocabulary_id(tmp_path):
     """``ValidationWindows`` applies ``TokenWindows``' vocabulary check: a window file carrying an id >= ``vocab`` is refused at
@@ -1183,6 +1186,7 @@ def test_validation_windows_refuse_an_out_of_vocabulary_id(tmp_path):
     assert len(gbt.ValidationWindows(geom, str(path), n_windows=geom.batch).batches) == 1
 
 
+@pytest.mark.cpu_only_test
 @_L0
 def test_validation_windows_refuse_fewer_windows_than_a_batch(tmp_path):
     """A window count below one batch (``0``, or a negative multiple of the batch) is refused at construction: an empty window

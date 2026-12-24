@@ -133,8 +133,12 @@ def _build_frost_kernel(
     import cutlass
 
     conv_params = tuple(tuple(cutlass.Int32(value) for value in values) for values in (post_padding, pre_padding, stride, dilation))
+    workspace_bytes = int(getattr(compiled, "workspace_bytes", 0))
+    flags = torch.empty((workspace_bytes // 4,), dtype=torch.int32, device="cuda") if workspace_bytes else None
 
     def run(a, b, c, stream):
+        if flags is not None:
+            return compiled(a, b, c, stream, *conv_params, flags)
         return compiled(a, b, c, stream, *conv_params)
 
     return run
@@ -269,13 +273,14 @@ def main() -> int:
     implicit_m = shape.n * z * p * q
     implicit_k = shape.t * shape.r * shape.s * shape.c
     channel_bytes = shape.c * 2
+    allow_c96 = shape.c == 96 and shape.k in (96, 192)
     heuristic_config = _get_config(
         implicit_m,
         shape.k,
         implicit_k,
-        predicate=lambda config: _is_dense_selection_candidate(config, implicit_m, shape.k, channel_bytes),
+        predicate=lambda config: _is_dense_selection_candidate(config, implicit_m, shape.k, channel_bytes, allow_c96=allow_c96),
     ).name
-    dense_configs = tuple(config for config in CATALOG if _dense_config_violation(config, channel_bytes) is None)
+    dense_configs = tuple(config for config in CATALOG if _dense_config_violation(config, channel_bytes, allow_c96=allow_c96) is None)
     try:
         config_names = _select_tile_configs(args.configs, heuristic_config, dense_configs)
     except ValueError as exc:

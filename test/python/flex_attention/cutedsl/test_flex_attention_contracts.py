@@ -30,7 +30,7 @@ from cudnn.flex_attention.plan.validation import is_supported_head_dims, validat
 from cudnn.flex_attention.runtime.arch import SUPPORTED_ARCHES
 from cudnn.flex_attention.runtime.dsl_utils import _cute_dsl_bulk_copy_self_elects
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize(

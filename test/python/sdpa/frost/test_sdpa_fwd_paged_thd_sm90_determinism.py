@@ -23,6 +23,8 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason
         # two tiles and a dead row names the next tile's first live token; G5 packs no divisor at all.
         ("bfloat16", 128, True, 1, 16, 12, 16, None),
         ("float16", 128, True, 3, 16, 10, 16, None),
+        ("bfloat16", 128, True, 2, 16, 10, 100, None),
+        ("float16", 256, True, 1, 16, 14, 40, None),
     ],
     ids=[
         "fp16-d128-unpacked",
@@ -32,6 +34,8 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason
         "bf16-d64-packed-split16",
         "bf16-d128-whole-g6",
         "fp16-d128-whole-g5-split3",
+        "bf16-d128-whole-g5-q100-split2",
+        "fp16-d256-whole-g7-q40",
     ],
 )
 def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq, window):

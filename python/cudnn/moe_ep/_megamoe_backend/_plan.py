@@ -12,7 +12,7 @@ from typing import Optional
 import torch
 
 from .._config import ResolvedMoeEpConfig
-from .._contracts import _ForwardCall
+from .._contracts import _ForwardCall, training_preflight
 from ._comm import SymmetricMemoryProvider
 from ._runtime import RuntimeHandle, RuntimeManager, get_runtime_manager
 from ._workspace import (
@@ -90,15 +90,21 @@ class _InferenceRuntimeWorkspaceOwner:
             if not self.prepared:
                 runtime = self._runtime_manager.acquire(self.config, self.device)
                 self._runtime = runtime
+
+                def preflight(stage):
+                    return training_preflight(self.config, device=self.device, stage=stage)
+
                 try:
-                    workspace = WorkspaceOwner(
-                        self.requirements,
-                        runtime,
-                        symmetric_provider=self._symmetric_provider,
-                        local_provider=self._local_provider,
-                    )
-                    self._workspace = workspace
-                    views = workspace.views(request.token_count)
+                    with preflight("MXFP8 inference workspace layout"):
+                        self._workspace = WorkspaceOwner(
+                            self.requirements,
+                            runtime,
+                            symmetric_provider=self._symmetric_provider,
+                            local_provider=self._local_provider,
+                        )
+                    self._workspace.allocate_collectively(preflight)
+                    with preflight("MXFP8 inference workspace views"):
+                        views = self._workspace.views(request.token_count)
                 except Exception:
                     try:
                         self._cleanup_failed_prepare()

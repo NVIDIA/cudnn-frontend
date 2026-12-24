@@ -302,6 +302,7 @@ def _assert_empty_sequences_leave_no_rows(res):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_thd_lse_desc_is_head_major_with_head_stride_T():
     """The ONE definition of the packed Stats layout: ``_thd_lse_head_stride(T) == T`` and ``_thd_lse_desc`` declares the
     envelope shape ``(B, H_q, S_max)`` with strides ``(H_q*T, T, 1)`` -- the head-major packing the forward adapter

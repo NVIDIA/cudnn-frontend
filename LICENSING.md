@@ -42,6 +42,11 @@ The routed MoE kernels in `python/cudnn/moe/batch_invariant/` and the Lean model
 `test/python/moe/cutedsl/lean/` adapt FlashInfer’s Apache-2.0 batch-invariant expert FFNs.
 Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
 
+The MegaMoE snapshot in `python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/`
+includes FlashInfer arithmetic, W4A16 kernels and workspace layout code.
+The files retain their Apache-2.0 or BSD-3-Clause notices. Entry 12 in
+[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) lists the paths.
+
 The batch-invariant recurrent KDA kernels and pool orchestration in
 `python/cudnn/linear_attention/batch_invariant/kda/`, the Lean model and case
 generator in `test/python/linear_attention/batch_invariant/`, and the test suite

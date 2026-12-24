@@ -123,6 +123,7 @@ def test_grouped_native_partials_fp32_fold_cancellation(dtype, causal):
     check_case(case, workspace)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", _DTYPES, ids=["bf16"])
 def test_grouped_autograd_oracle_matches_analytic_fp64(dtype):
     # This CPU calculation is independent of CUDA implementation and storage.

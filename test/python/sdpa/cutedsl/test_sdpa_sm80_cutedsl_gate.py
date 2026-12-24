@@ -23,7 +23,7 @@ import torch
 
 from cudnn.frost import buffers
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 # The two wrapper modules and the DSL-bound module whose module-level import once reached one of them: all three
 # re-execute under ``no_experimental_primitives``, so an import cached by an earlier test cannot hide the chain.

@@ -548,7 +548,7 @@ def _bprop_kernel(
         Pointer((dK_view.data_ptr() + dk_base_b + dcol), dtype=cutlass.Int32).store(fp32_to_fp16(acc_dK[off + 2], acc_dK[off + 3], dtype=io_dtype), alignment=4)
 
 
-_bprop_kernel.set_name_prefix("cudnn")
+_bprop_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.kernel

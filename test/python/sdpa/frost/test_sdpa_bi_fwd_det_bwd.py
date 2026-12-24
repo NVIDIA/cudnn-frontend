@@ -55,6 +55,8 @@ def _gap(kind, sink, provider):
         return "packed THD on SM12x: no deterministic backward plan from the backend or the SM120 rows (GitHub #3659)"
     if provider == "backend" and kind == "thd" and sink and cudnn.backend_version() < 92600:
         return "packed THD with a sink: the backend's ragged sink backward needs cuDNN 9.26"
+    if provider == "backend" and sink and cudnn.backend_version() < 93000:
+        return "a sink: the frontend declines the backend's deterministic dSink below cuDNN 9.30 (unordered reduction)"
     return None
 
 

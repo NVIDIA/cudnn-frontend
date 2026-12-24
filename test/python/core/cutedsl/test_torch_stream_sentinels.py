@@ -15,7 +15,7 @@ from cuda.bindings import driver as cuda
 
 from cudnn._torch_stream import as_torch_stream, launch_stream, stream_context
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("stream", [2, cuda.CUstream(2)])
