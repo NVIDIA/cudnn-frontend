@@ -287,9 +287,10 @@ def _strided_copy(t, fill=None):
     return out.copy_(t if fill is None else fill(t))
 
 
-def _mla_paged_decode(dtype, splits, batch, max_kv, latent, *, h=128, page=64, seed=5760):
+def _mla_paged_decode(dtype, splits, batch, max_kv, latent, *, h=128, page=64, seed=5760, nhd=False):
     """A one-row paged D576/V512 decode plan over 64-token pages. ``latent``: V is K's first 512 columns under K's
-    table (an MLA latent cache); otherwise V has its own pool and table."""
+    table (an MLA latent cache); otherwise V has its own pool and table. ``nhd``: K's pool is token-major (one KV head
+    between the token and the feature axis)."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120
 
     d, dv = 576, 512
@@ -298,7 +299,11 @@ def _mla_paged_decode(dtype, splits, batch, max_kv, latent, *, h=128, page=64, s
     pool = batch * pages + 7
     t = dict(
         q=(torch.randn(batch, h, 1, d, generator=gen) * 0.3).to(dtype).cuda(),
-        k=(torch.randn(pool, 1, page, d, generator=gen) * 0.3).to(dtype).cuda(),
+        k=(
+            (torch.randn(pool, page, 1, d, generator=gen) * 0.3).to(dtype).cuda().transpose(1, 2)
+            if nhd
+            else (torch.randn(pool, 1, page, d, generator=gen) * 0.3).to(dtype).cuda()
+        ),
         kt=torch.randperm(pool, generator=gen)[: batch * pages].view(batch, pages).int().cuda(),
         kl=torch.randint(max_kv - 3 * page, max_kv + 1, (batch,), generator=gen).int().cuda(),
         o=torch.empty(batch, h, 1, dv, dtype=dtype, device="cuda"),
@@ -346,37 +351,24 @@ def _mla_paged_decode(dtype, splits, batch, max_kv, latent, *, h=128, page=64, s
             torch.testing.assert_close(b["o"][i, :, 0].double(), scores.softmax(-1) @ vv, atol=3e-3, rtol=2e-2)
             torch.testing.assert_close(b["lse"][i, :, 0].double(), scores.logsumexp(-1), atol=3e-4, rtol=3e-4)
 
-    return t, launch, check
-
-
-def _assert_tile_ran(launch, *, shared):
-    """The profiler's kernel names for one call: the shared-K/V tile's symbol carries its class name."""
-    from launch_records import kernel_records
-
-    names = [r.name for r in kernel_records(launch) if "sdpa_fwd_sm120_d512_paired" in r.name]
-    if not names:
-        pytest.skip("the profiler recorded no d512_paired kernel on this node")
-    assert len(names) == 1 and ("SM120SharedKVForward" in names[0]) == shared, names
+    return t, launch, check, api
 
 
 @pytest.mark.parametrize("dtype,splits", [(torch.float16, 1), (torch.bfloat16, 3)])
 def test_d576_paged_latent_cache_v_aliasing_k_and_fallback(dtype, splits):
-    """V as K's first 512 columns under K's page table runs the shared-K/V tile; a call whose V or V table differs
-    from K's runs the separate-V tile. A copy of K's pool runs the separate-V tile on the same values: it, and a
-    replay of the aliased binding, match bitwise. Each binding matches the reference."""
+    """V as K's first 512 columns under K's page table, a copy of K's pool under K's table, a different pool under K's
+    table, and a different table over K's pool. The copy runs the separate-V tile on the aliased binding's values: it,
+    and a replay of the aliased binding, match bitwise. Each binding matches the reference, so a pool guard that let a
+    different pool through K's slot would fail its check."""
     from determinism_utils import assert_bitwise
 
-    t, launch, check = _mla_paged_decode(dtype, splits, batch=9, max_kv=1024, latent=True)
+    t, launch, check, _ = _mla_paged_decode(dtype, splits, batch=9, max_kv=1024, latent=True)
     gen = torch.Generator().manual_seed(77)
     bindings = {
         "aliased": t,
         "aliased replay": t,
-        "copied pool": {**t, "v": _strided_copy(t["k"])[..., :512], "vt": _strided_copy(t["kt"])},
-        "separate pool": {
-            **t,
-            "v": _strided_copy(t["k"], lambda k: (torch.randn(k.shape, generator=gen) * 0.3).to(k.dtype).cuda())[..., :512],
-            "vt": _strided_copy(t["kt"]),
-        },
+        "copied pool": {**t, "v": _strided_copy(t["k"])[..., :512]},
+        "separate pool": {**t, "v": _strided_copy(t["k"], lambda k: (torch.randn(k.shape, generator=gen) * 0.3).to(k.dtype).cuda())[..., :512]},
         "separate table": {**t, "vt": _strided_copy(t["kt"], lambda kt: kt.flip(1))},
     }
     outputs = {}
@@ -386,31 +378,58 @@ def test_d576_paged_latent_cache_v_aliasing_k_and_fallback(dtype, splits):
         launch(binding)
         check(binding, every=1)
         outputs[name] = {"o": binding["o"].clone(), "lse": binding["lse"].clone()}
-        _assert_tile_ran(lambda: launch(binding), shared=name.startswith("aliased"))
     for name in ("aliased replay", "copied pool"):
         assert_bitwise(outputs[name], outputs["aliased"], f"V aliasing K vs {name}")
     assert not torch.equal(outputs["aliased"]["o"], outputs["separate pool"]["o"])
     assert not torch.equal(outputs["aliased"]["o"], outputs["separate table"]["o"])
 
 
+@pytest.mark.parametrize("nhd", [False, True], ids=["hnd", "nhd"])
+def test_d576_paged_latent_cache_dispatch(nhd):
+    """Which tile each binding launches, read from the profiler's kernel names (the shared-K/V tile's symbol carries its
+    class name): V aliasing K's pool and table, in either pool layout, runs the shared tile; a copied pool or another
+    table runs the separate-V tile."""
+    from launch_records import kernel_records
+
+    t, launch, check, _ = _mla_paged_decode(torch.float16, 1, batch=9, max_kv=1024, latent=True, nhd=nhd)
+    bindings = {
+        "aliased": (t, True),
+        "copied pool": ({**t, "v": _strided_copy(t["k"])[..., :512]}, False),
+        "separate table": ({**t, "vt": _strided_copy(t["kt"], lambda kt: kt.flip(1))}, False),
+    }
+    for name, (binding, shared) in bindings.items():
+        records = kernel_records(lambda: launch(binding))
+        if not records:
+            pytest.skip("the profiler recorded no kernel on this node")
+        check(binding, every=1)
+        names = [r.name for r in records if "sdpa_fwd_sm120_d512_paired" in r.name]
+        assert len(names) == 1 and ("SM120SharedKVForward" in names[0]) == shared, (name, [r.name for r in records])
+
+
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group("gpu_exclusive")
 @pytest.mark.parametrize("latent", [False, True], ids=["separate_v", "v_aliases_k"])
 @pytest.mark.parametrize("dtype,splits,batch,max_kv", [(torch.float16, 1, 192, 512), (torch.bfloat16, 4, 48, 2048)], ids=["fp16-split1", "bf16-split4"])
 def test_d576_paged_decode_refill_stress(dtype, splits, batch, max_kv, latent):
     """Warm stress of the paged K/V stages that the load warps refill after the consumed barriers."""
     from warm_stress import StressCase, assert_warm_stress
 
-    t, launch, check = _mla_paged_decode(dtype, splits, batch, max_kv, latent)
-    _assert_tile_ran(launch, shared=latent)
+    t, launch, check, api = _mla_paged_decode(dtype, splits, batch, max_kv, latent)
+    launch()
     # Toleranced correctness is separate from the stress helper's cold byte reference.
     check()
-    blocks = batch * (128 // 64) * splits
-    assert blocks >= 2 * torch.cuda.get_device_properties(0).multi_processor_count
+    # The launch is persistent: min(units, one CTA per SM) blocks, each walking its units in turn and refilling the same
+    # stages across them. The shared-K/V ring primes two slots, the separate tile one K and one V stage.
+    units = batch * (128 // 64) * splits
+    blocks = min(units, api._persistent_ctas(t["q"].device))
+    assert units >= 2 * blocks
+    unit_tiles = (max_kv - 3 * 64) // 32 // splits
     assert_warm_stress(
         StressCase(
             name=f"sm120-d576v512-paged-{dtype}-split{splits}-{'v_aliases_k' if latent else 'separate_v'}",
             launch=launch,
             outputs={"o": t["o"], "lse": t["lse"]},
             thread_blocks=blocks,
-            refills_per_launch=(max_kv - 3 * 64) // (32 * splits) - 1,
+            refills_per_launch=units // blocks * unit_tiles - (2 if latent else 1),
         ),
     )

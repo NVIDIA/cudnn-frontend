@@ -301,7 +301,7 @@ def paged_host(
             block_table_v=table_v,
             **pools,
         )
-    elif _v_aliases_k(k_ptr, v_ptr, k_strides, v_strides, block_table_ptr, block_table_v_ptr, table_strides, table_v_strides):
+    elif _v_aliases_k(k_ptr, v_ptr, k_strides, v_strides, block_table_ptr, block_table_v_ptr, table_strides, table_v_strides, kh):
         kernel_shared(
             q,
             k,
@@ -349,10 +349,13 @@ def paged_host(
         )
 
 
-def _v_aliases_k(k_ptr, v_ptr, k_strides, v_strides, block_table_ptr, block_table_v_ptr, table_strides, table_v_strides):
+def _v_aliases_k(k_ptr, v_ptr, k_strides, v_strides, block_table_ptr, block_table_v_ptr, table_strides, table_v_strides, kh):
     """Whether V is K's own storage: one base address, equal strides and one page table. The shared-K/V tile then reads
-    V as K's leading columns."""
-    same = (k_ptr.toint() == v_ptr.toint()) & (k_strides[0] == v_strides[0]) & (k_strides[1] == v_strides[1]) & (k_strides[2] == v_strides[2])
+    V as K's leading columns. One KV head never steps the head stride, and the binder canonicalizes that unused stride
+    to each operand's own width, so it is compared only for several heads."""
+    same = (k_ptr.toint() == v_ptr.toint()) & (k_strides[0] == v_strides[0]) & (k_strides[1] == v_strides[1])
+    if kh > 1:
+        same = same & (k_strides[2] == v_strides[2])
     same = same & (block_table_ptr.toint() == block_table_v_ptr.toint())
     return same & (table_strides[0] == table_v_strides[0]) & (table_strides[1] == table_v_strides[1])
 

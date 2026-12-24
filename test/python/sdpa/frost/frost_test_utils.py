@@ -721,20 +721,23 @@ def unread_matrix_loads(sass_lines) -> list:
     not all read before the next ``BAR`` (any barrier), branch or exit, in text order. Returns ``(instruction, reason)``
     pairs, empty when each load feeds its consumer in front of every release. ``HMMA.16816`` reads 4 / 2 / 4 registers
     from its A / B / C operands and a ``.64`` / ``.128`` data operand 2 / 4; an address operand reads only the registers
-    it names. A destination overwritten before it is read also counts as unread."""
+    it names. A destination overwritten before it is read also counts as unread. A read under a predicate counts only when
+    the load carries the same predicate; a predicated write still counts as an overwrite."""
     code = []
     for line in sass_lines:
         m = re.search(r"/\*[0-9a-f]{4,}\*/\s+(.*?);", line)
         if m:
-            code.append(re.sub(r"^@!?U?P[T\d]+\s+", "", m.group(1).strip()))
+            g = re.match(r"^(@!?U?P[T\d]+)\s+(.*)$", m.group(1).strip())
+            guard, body = (g.group(1), g.group(2)) if g else (None, m.group(1).strip())
+            code.append((None if guard in ("@PT", "@UPT") else guard, body))
     found = []
-    for i, ins in enumerate(code):
+    for i, (load_guard, ins) in enumerate(code):
         m = re.match(r"(LDSM\S*)\s+R(\d+),", ins)
         if not m:
             continue
         pending = {int(m.group(2)) + k for k in range(4 if m.group(1).endswith(".4") else 2 if m.group(1).endswith(".2") else 1)}
         reason = "end of text"
-        for later in code[i + 1 :]:
+        for guard, later in code[i + 1 :]:
             op, _, rest = later.partition(" ")
             if op.startswith("BAR"):
                 reason = f"R{sorted(pending)} unread at {later}"
@@ -755,7 +758,8 @@ def unread_matrix_loads(sass_lines) -> list:
                 width = 1 if "[" in ops[k] else widths[k] if k < len(widths) else 1
                 return {int(r) + w for r in re.findall(r"\bR(\d+)\b", ops[k]) for w in range(width)}
 
-            pending -= set().union(set(), *(cover(k) for k in range(nd, len(ops))))
+            if guard is None or guard == load_guard:
+                pending -= set().union(set(), *(cover(k) for k in range(nd, len(ops))))
             if not pending:
                 break
             overwritten = pending & set().union(set(), *(cover(k) for k in range(nd)))
@@ -763,7 +767,7 @@ def unread_matrix_loads(sass_lines) -> list:
                 reason = f"R{sorted(overwritten)} overwritten before a read at {later}"
                 break
         if pending:
-            found.append((ins, reason))
+            found.append(((load_guard + " " if load_guard else "") + ins, reason))
     return found
 
 
