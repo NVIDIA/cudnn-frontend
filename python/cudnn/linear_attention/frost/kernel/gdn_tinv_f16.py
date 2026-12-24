@@ -76,6 +76,7 @@ from cutlass.cute.runtime import from_dlpack
 
 from ..common.thd import (
     SEQ_PLAN_K,
+    SEQ_PLAN_SKIP,
     emit_checkpoint_seq_descs,
     emit_family_descs,
     emit_seq_descs,
@@ -443,6 +444,8 @@ def tmaldg_warp(
     heads_out,
     k_ratio,
     arr_words,
+    late_words=None,
+    mSeqPlan=None,
 ):
     """TMA-LDG warp role (warp 8): K tiles of pair p into K stage p % SMEM_K_STAGES, as far
     ahead as the ring allows, through K's (token, slot, head, dim) descriptor family."""
@@ -462,6 +465,10 @@ def tmaldg_warp(
             for b in cutlass.range(batch_first, batch_last + cutlass.Int32(1), unroll=1):
                 for s in cutlass.range_constexpr(1 if cfg.b_t % cfg.k_slots == 0 else cfg.k_slots + 1):
                     tma_tensormap_acquire((desc_k_base + b * cutlass.Int32(TENSOR_MAP_QWORDS) + s * arr_words).tospace(cutlass.AddressSpace.generic))
+                    if cutlass.const_expr(late_words is not None):
+                        tma_tensormap_acquire(
+                            (desc_k_base + b * cutlass.Int32(TENSOR_MAP_QWORDS) + s * arr_words + late_words).tospace(cutlass.AddressSpace.generic)
+                        )
     pair_rows = cutlass.Int32(2) // heads_out
     pair_heads = cutlass.Int32(2) - pair_rows * heads_out.divisor
     for p in cutlass.range(n_pairs):
@@ -478,16 +485,46 @@ def tmaldg_warp(
         desc_k1 = desc_k_base + mRows[r1, 1] * cutlass.Int32(TENSOR_MAP_QWORDS)
         head_k0 = head_o0 // k_ratio
         head_k1 = head_o1 // k_ratio
+        late_rows0 = None
+        late_rows1 = None
+        if cutlass.const_expr(late_words is not None):
+            # a late map starts at the sequence's first row of the call: its skipped tokens lie below
+            late_rows0 = cutlass.Int32(mSeqPlan[mRows[r0, 1], SEQ_PLAN_SKIP]) * cutlass.Int32(cfg.expand_num)
+            late_rows1 = cutlass.Int32(mSeqPlan[mRows[r1, 1], SEQ_PLAN_SKIP]) * cutlass.Int32(cfg.expand_num)
 
         # ---- K load ------------------------------------------------------------------
         mb_k_ready_stage = bars.mb_k_ready[k_stage]
         bars.mb_k_done[k_stage].wait(done_phase)
         if elect_one:
             mb_k_ready_stage.arrive(n_bytes=cutlass.Int32(cfg.tma_k_bytes) * (cutlass.Int32(2) if have_m1 else cutlass.Int32(1)))
-        tma_load_family(sK_tma[k_stage], desc_k0, arr_words, head_k0, mRows[r0, 0], mb_k_ready_stage.smem_ptr, zero, cfg.b_t, cfg.k_slots)
+        tma_load_family(
+            sK_tma[k_stage],
+            desc_k0,
+            arr_words,
+            head_k0,
+            mRows[r0, 0],
+            mb_k_ready_stage.smem_ptr,
+            zero,
+            cfg.b_t,
+            cfg.k_slots,
+            late_words=late_words,
+            late_chunk=cfg.expand_num,
+            late_rows=late_rows0,
+        )
         if have_m1:
             tma_load_family(
-                sK_tma[k_stage].shifted(half_elements), desc_k1, arr_words, head_k1, mRows[r1, 0], mb_k_ready_stage.smem_ptr, zero, cfg.b_t, cfg.k_slots
+                sK_tma[k_stage].shifted(half_elements),
+                desc_k1,
+                arr_words,
+                head_k1,
+                mRows[r1, 0],
+                mb_k_ready_stage.smem_ptr,
+                zero,
+                cfg.b_t,
+                cfg.k_slots,
+                late_words=late_words,
+                late_chunk=cfg.expand_num,
+                late_rows=late_rows1,
             )
         head_o0 = head_o0 + pair_heads
         r0 = r0 + pair_rows
@@ -791,6 +828,7 @@ def build_descs_body(
     k_slots: cutlass.Constexpr[int] = 1,
     seq_plan=None,
     n_emit=None,
+    place=None,
 ) -> None:
     """Per-batch descriptor-array build on one warp, the K array then the tinv array.  ``seq_plan``: the sequence plan
     (``common/thd.py``) that places each sequence's k rows.  ``n_emit``: the sequences whose descriptors are emitted
@@ -798,11 +836,17 @@ def build_descs_body(
     arr_words = n_batch * cutlass.Int32(TENSOR_MAP_QWORDS)
     if cutlass.const_expr(n_emit is not None):
         n_batch = n_emit
+    late_words = None
+    if cutlass.const_expr(seq_plan is not None):
+        late_words = cutlass.Int32(desc_workspace.shape[0]) // cutlass.Int32(2)  # the workspace's second half holds the late maps
     family_arrays = 1 if b_t % expand_num == 0 else expand_num + 1
     desc_k_arr = cute.make_tensor(desc_workspace.iterator, cute.make_layout((family_arrays * arr_words,), stride=(1,)))
     desc_tinv_arr = cute.make_tensor(desc_workspace.iterator + family_arrays * arr_words, cute.make_layout((arr_words,), stride=(1,)))
     if widx == 0:
-        emit_family_descs(base_k, desc_k_arr, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K)
+        emit_family_descs(
+            base_k, desc_k_arr, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K, late_words=late_words,
+            place=place,
+        )  # fmt: skip
         emit_tile_seq_descs(base_tinv, desc_tinv_arr, cu_seqlens, tinv, n_batch, b_t, 3, expand_num, lanes=32)
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
 
@@ -919,6 +963,7 @@ def host(
         row_count,
         tinv,
         cutlass.Int32(cu_seqlens.shape[0] - 1),
+        seq_plan,
     ).launch(
         grid=(num_ctas, 1, 1),
         block=(cfg.threads_per_cta, 1, 1),
@@ -943,9 +988,11 @@ def frost_gdn_tinv(
     mCount: cute.Tensor,
     mTinv: cute.Tensor,
     num_batches: cutlass.Int32,
+    mSeqPlan: Optional[cute.Tensor] = None,
 ):
     """Chunk-factor kernel: persistent CTAs each own a contiguous block of the row table's (chunk row, head) tiles,
-    warp-specialized pair loop over the block."""
+    warp-specialized pair loop over the block.  ``mSeqPlan``: the sequence plan; the k rows behind a sequence's first block load
+    through the maps in the workspace's second half (``common/thd.py``)."""
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
     tidx, _, _ = cute.arch.thread_idx()
@@ -954,6 +1001,9 @@ def frost_gdn_tinv(
     bidx = cutlass.Int32(cute.arch.block_idx()[0])
     arr_words = num_batches * cutlass.Int32(TENSOR_MAP_QWORDS)
     desc_k_base = mDesc.iterator.raw_ptr()
+    late_words = None
+    if cutlass.const_expr(mSeqPlan is not None):
+        late_words = cutlass.Int32(mDesc.shape[0]) // cutlass.Int32(2)
     desc_tinv_base = desc_k_base + cutlass.Int32(1 if cfg.b_t % cfg.expand_num == 0 else cfg.expand_num + 1) * arr_words
     n_items = cutlass.Int32(mCount[0]) * heads_out.divisor
     item_begin = (bidx * n_items) // num_ctas
@@ -1067,6 +1117,8 @@ def frost_gdn_tinv(
             mRows,
             desc_k_base=desc_k_base,
             arr_words=arr_words,
+            late_words=late_words,
+            mSeqPlan=mSeqPlan,
             sK_tma=sK_tma,
             bars=bars,
             heads_out=heads_out,

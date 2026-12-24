@@ -27,7 +27,7 @@ import pytest
 
 from frost_test_utils import arch_known_to_the_dsl, requires_dsl
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _kernel_source(rel):

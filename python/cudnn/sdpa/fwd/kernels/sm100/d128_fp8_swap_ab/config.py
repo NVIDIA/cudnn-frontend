@@ -62,15 +62,27 @@ def make_cfg_d128_fp8_decode(params: TemplateParams) -> Tuple[CfgD128Fp8Decode, 
         (not params.thd_varlen and not params.ragged_q, "THD queries use the prefill tile"),
         (not params.pv_bf16 and not params.softmax_f16, "FP8 P and FP32 softmax required"),
         (not params.dual_kv_stream, "dual_kv_stream selects the prefill pipeline"),
-        (params.decode_q_tile == 16, "a 16-column MMA tile is required"),
+        (params.decode_q_tile in (16, 32, 64), "a 16-, 32- or 64-column MMA tile is required"),
         (getattr(params, "decode_head_dim", 0) == 128, "a physical D128 envelope is required"),
         (getattr(params, "decode_live_columns", 0) in (8, 16), "eight or sixteen live softmax columns are required"),
+        (params.decode_q_tile == 16 or params.decode_live_columns == 16, "32- and 64-column tiles run sixteen live columns per group"),
         (not params.pack_gqa or params.qh_per_kh <= getattr(params, "decode_live_columns", 0), "the full packed head group must fit the live columns"),
     )
     for ok, message in checks:
         if not ok:
             raise ValueError(f"d128 FP8 decode: {message}")
+    # The 64-row body runs two softmax warpgroups (alternate KV tiles); the swap-AB tiles four warps per 16 columns.
+    softmax_warps = 8 if params.decode_q_tile == 64 else 4 * (params.decode_q_tile // 16)
     cfg = CfgD128Fp8Decode(
+        N_Q=params.decode_q_tile,
+        # Two CTAs per SM leave the shared memory for five K / V stages; one CTA per SM (the 64-row body, or a 32-column launch
+        # whose CTAs fit one per SM) has it for eight.
+        STAGES_KV=8 if params.decode_q_tile == 64 or getattr(params, "decode_resident_ctas", 0) == 1 else 5,
+        SOFTMAX_WARPS=softmax_warps,
+        MMA_WARP_ID=softmax_warps,
+        TMALDG_WARP_ID=softmax_warps + 1,
+        TOTAL_WARPS=softmax_warps + 2,
+        THREADS_PER_CTA=32 * (softmax_warps + 2),
         DTYPE_QKV=params.dtype_qkv,
         DTYPE_O=dtype_o,
         BPE_O=bpe(dtype_o),

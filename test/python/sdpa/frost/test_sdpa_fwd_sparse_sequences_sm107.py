@@ -51,6 +51,7 @@ def _seq_id(seq) -> str:
 
 
 # ============================================================================ host: the builder's arithmetic
+@pytest.mark.cpu_only_test
 def test_count_for_tiles_round_trips_through_the_kernel_clamp():
     for h in (0, 1):
         assert tiles_of(count_for_tiles(0, h), h) == 1, "a dead / tail-only item still runs one clamped tile"
@@ -62,6 +63,7 @@ def test_count_for_tiles_round_trips_through_the_kernel_clamp():
     assert count_for_tiles(17, 1) == 512 and count_for_tiles(3, 1) == 95 and count_for_tiles(3, 0) == 96
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("phase", _PHASES, ids=_PHASE_IDS)
 @pytest.mark.parametrize("seq", CARRIED_STATE_SEQUENCES, ids=_seq_id)
 def test_work_list_waves_land_their_tile_counts(seq, phase):
@@ -106,6 +108,7 @@ def test_work_list_waves_land_their_tile_counts(seq, phase):
     assert int(wl.block_ids[0].max()) < SKV // 4
 
 
+@pytest.mark.cpu_only_test
 def test_expected_item_bounds_matches_the_kernel_header_formula():
     pos = torch.arange(0, 2064)
     kv = torch.full_like(pos, 2050)

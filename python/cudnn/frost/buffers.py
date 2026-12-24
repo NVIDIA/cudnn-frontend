@@ -25,7 +25,7 @@ from math import prod
 import re as _re
 import struct
 import sys
-from typing import Optional, Sequence
+from typing import NamedTuple, Optional, Sequence, Tuple
 
 from cudnn import _pybind_module
 
@@ -291,6 +291,21 @@ class DeviceBuffer(DeviceView):
             pass  # Interpreter teardown may already have unloaded CUDA / logging.
 
 
+class BufferGeometry(NamedTuple):
+    """What :func:`_dlpack_geometry` reads off a buffer. ``strides`` are in elements (None: dense row-major),
+    ``dtype`` is None for a dtype ``DTYPES`` does not name, and ``device_type`` / ``device_id`` are the DLPack device
+    (``kDLCUDA`` for a ``__cuda_array_interface__``).  ``itembits`` is the protocol's own bits per element, named dtype or
+    not (0: not stated)."""
+
+    ptr: int
+    shape: Tuple[int, ...]
+    strides: Optional[Tuple[int, ...]]
+    dtype: Optional[str]
+    device_id: int
+    device_type: int
+    itembits: int = 0
+
+
 def probe(buf):
     """(ptr, shape, strides_in_elements_or_None, dtype_name, device_id) of a
     device buffer, via ``__cuda_array_interface__`` when available (torch,
@@ -303,16 +318,16 @@ def probe(buf):
     geometry = _dlpack_geometry(buf)
     if geometry is None:
         raise TypeError(f"buffer of type {type(buf).__name__} exposes neither __cuda_array_interface__ nor __dlpack__")
-    if geometry[3] is None:
+    if geometry.dtype is None:
         raise TypeError(f"unsupported buffer dtype for {type(buf).__name__}")
-    return geometry
+    return tuple(geometry[:5])
 
 
-def _dlpack_geometry(buf):
+def _dlpack_geometry(buf) -> Optional[BufferGeometry]:
     """``probe``'s reading, with its two declines made distinguishable.
 
     Returns None when the buffer exposes neither protocol — nothing but a
-    pointer will ever come out of it. Returns the 5-tuple with ``dtype_name``
+    pointer will ever come out of it. Returns the geometry with ``dtype``
     set to None when the buffer IS readable but its dtype has no name in
     ``DTYPES``; dim and stride are real in that case and worth keeping.
     """
@@ -330,7 +345,7 @@ def _dlpack_geometry(buf):
     ):
         ptr = buf.data_ptr() if buf.numel() else 0  # CAI's empty-buffer convention
         strides = None if buf.is_contiguous() else tuple(buf.stride())
-        return ptr, tuple(buf.shape), strides, "uint8", buf.device.index
+        return BufferGeometry(ptr, tuple(buf.shape), strides, "uint8", buf.device.index, _KDL_CUDA, 8)
     try:
         # torch's property RAISES for dtypes CAI can't express (bf16) instead
         # of being absent — treat any failure as "no CAI" and use DLPack
@@ -345,10 +360,10 @@ def _dlpack_geometry(buf):
             ptr, _ro = cai["data"]
             strides_b = cai.get("strides")
             itemsize = DTYPE_ITEMSIZE[dtype]
-            strides = tuple(s // itemsize for s in strides_b) if strides_b else None
+            strides = tuple(s // itemsize for s in strides_b) if strides_b is not None else None
             dev = getattr(buf, "device", None)
             device_id = getattr(dev, "index", None) or 0
-            return int(ptr), tuple(cai["shape"]), strides, dtype, int(device_id)
+            return BufferGeometry(int(ptr), tuple(cai["shape"]), strides, dtype, int(device_id), _KDL_CUDA, 8 * itemsize)
 
     dl = getattr(buf, "__dlpack__", None)
     if dl is None:
@@ -375,17 +390,21 @@ def _dlpack_geometry(buf):
             capsule = dl()
     raw = _PyCapsule_GetPointer(capsule, b"dltensor")
     mt = ctypes.cast(raw, ctypes.POINTER(_DLManagedTensor)).contents
-    t = mt.dl_tensor
-    shape = tuple(t.shape[i] for i in range(t.ndim))
-    strides = tuple(t.strides[i] for i in range(t.ndim)) if t.strides else None
-    dtype = _CODE_BITS.get((t.dtype.code, t.dtype.bits)) if t.dtype.lanes == 1 else None
-    ptr = (t.data or 0) + t.byte_offset
-    device_id = t.device.device_id
-    # release: mark the capsule consumed and run its deleter
-    _PyCapsule_SetName(capsule, b"used_dltensor")
-    if mt.deleter:
-        mt.deleter(ctypes.cast(raw, ctypes.POINTER(_DLManagedTensor)))
-    return int(ptr), shape, strides, dtype, int(device_id)
+    release = ctypes.cast(mt.deleter, ctypes.c_void_p).value
+    try:
+        t = mt.dl_tensor
+        shape = tuple(int(t.shape[i]) for i in range(t.ndim))
+        strides = tuple(int(t.strides[i]) for i in range(t.ndim)) if t.strides else None
+        dtype = _CODE_BITS.get((t.dtype.code, t.dtype.bits)) if t.dtype.lanes == 1 else None
+        itembits = int(t.dtype.bits) * int(t.dtype.lanes)
+        ptr = int(t.data or 0) + int(t.byte_offset)
+        device_id, device_type = int(t.device.device_id), int(t.device.device_type)
+    finally:
+        # the deleter may free the record: nothing is read from it past this point
+        _PyCapsule_SetName(capsule, b"used_dltensor")
+        if release:
+            _DELETER_T(release)(ctypes.cast(raw, ctypes.POINTER(_DLManagedTensor)))
+    return BufferGeometry(ptr, shape, strides, dtype, device_id, device_type, itembits)
 
 
 def is_contiguous(shape, strides) -> bool:

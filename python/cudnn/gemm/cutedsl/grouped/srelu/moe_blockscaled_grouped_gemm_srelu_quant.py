@@ -582,7 +582,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # __call__
@@ -1408,16 +1408,30 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                     )
                     tBs_gBias = thr_bias_g2s.partition_S(gBias_tile)
 
-                    # Predicate: this thread's chunk must be within valid N
-                    tBpBias[0] = mma_n_coord * self.mma_tiler[1] + cute.arch.lane_idx() * bias_elems_per_thread < bias_n_total
-
                     bias_pipeline.producer_acquire(bias_producer_state)
-                    cute.copy(
-                        bias_g2s_tiled,
-                        tBs_gBias[(None, 0)],
-                        tBs_sBias[(None, 0, bias_producer_state.index)],
-                        pred=tBpBias,
-                    )
+                    # One warp-wide copy moves 32 * bias_elems_per_thread columns (256 for 16-bit
+                    # bias, 128 for fp32); repeat it until the tile's N extent is covered.
+                    for rep in cutlass.range_constexpr(cute.size(tBs_gBias, mode=[1])):
+                        bias_col = (rep * self.threads_per_warp + cute.arch.lane_idx()) * bias_elems_per_thread
+                        tBpBias[0] = mma_n_coord * self.mma_tiler[1] + bias_col < bias_n_total
+                        if cutlass.const_expr((rep + 1) * self.threads_per_warp * bias_elems_per_thread <= self.mma_tiler[1]):
+                            cute.copy(
+                                bias_g2s_tiled,
+                                tBs_gBias[(None, rep)],
+                                tBs_sBias[(None, rep, bias_producer_state.index)],
+                                pred=tBpBias,
+                            )
+                        else:
+                            # The last copy overhangs a narrow tile. Lanes past the tile must not copy at all:
+                            # with a false predicate cp.async still writes zeros, which would land in the
+                            # other stage or past the bias buffer.
+                            if bias_col < self.mma_tiler[1]:
+                                cute.copy(
+                                    bias_g2s_tiled,
+                                    tBs_gBias[(None, rep)],
+                                    tBs_sBias[(None, rep, bias_producer_state.index)],
+                                    pred=tBpBias,
+                                )
                     bias_pipeline.producer_commit(bias_producer_state)
                     bias_producer_state.advance()
 
@@ -2127,7 +2141,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                 c_pipeline.producer_tail()
             d_pipeline.producer_tail()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # Internal: create extension based on weight_mode

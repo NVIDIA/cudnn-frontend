@@ -13,7 +13,7 @@ from .d512_mxfp8_role_split import contract as d512
 LEGACY_ROW = "sdpa_fwd_prefill_sm107_mxfp8"
 DEVICE_CCS = ((10, 7),)
 QUERY_TILE = 128
-_BY_SHAPE = {c.SHAPE: c for c in (d128, d192, d256, d512)}
+_BY_SHAPE = {shape: c for c in (d128, d192, d256, d512) for shape in getattr(c, "SHAPES", (c.SHAPE,))}
 _CONTRACTS = {c.NAME: c for c in _BY_SHAPE.values()}
 IMPLEMENTATIONS = frozenset(_CONTRACTS)
 SHAPES = frozenset(_BY_SHAPE)
@@ -85,8 +85,8 @@ def mismatch(implementation, facts, knobs):
     if facts.device_cc not in DEVICE_CCS:
         return f"requires SM107; current device is {facts.device_cc}"
     if owner(facts) != implementation:
-        (shape,) = (c.SHAPE for c in _CONTRACTS.values() if c.NAME == implementation)
-        return f"{implementation} serves exact D_QK/D_V {shape} MXFP8 graphs on SM107"
+        shapes = sorted(s for s, c in _BY_SHAPE.items() if c.NAME == implementation)
+        return f"{implementation} serves exact D_QK/D_V {' or '.join(map(str, shapes))} MXFP8 graphs on SM107"
     if knobs is not None and knobs.tile_m not in (None, QUERY_TILE):
         return f"SM107 MXFP8 requires TILE_M={QUERY_TILE}"
     return None

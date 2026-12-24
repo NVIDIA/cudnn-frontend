@@ -313,7 +313,7 @@ def compute_warp_group(
                 if chunk_start + lane_idx < batch_seqlen:
                     beta_value = mBeta[batch_start + chunk_start + lane_idx, head_idx].to(cutlass.Float32)
                     if cutlass.const_expr(cfg.beta_sigmoid):
-                        beta_value = (sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
+                        beta_value = sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)
 
         bars.mb_raw_ready[raw_stage].wait(raw_parity)
 

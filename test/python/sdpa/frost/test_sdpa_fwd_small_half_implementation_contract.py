@@ -15,7 +15,7 @@ from cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant import config as quadrant
 from cudnn.sdpa.fwd import engines, heuristics
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("dim", [32, 64, 128])

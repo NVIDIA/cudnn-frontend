@@ -18,6 +18,7 @@ from cudnn import data_type
 from ..d128_f16_single_q import batch_invariant as _class
 from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole, pack_gqa_supported
 from ..d256_f16_contract import SWAP_AB, D256Geometry
+from .contract import bi_cluster_fold_decline
 
 NAME = "sdpa_fwd_sm100_bi_swap"
 QUERY_TILE = 16
@@ -70,6 +71,12 @@ def mismatch(facts, knobs):
         return "serves only graphs that request the BATCH_INVARIANT numerical note"
     if not _class.in_domain(facts):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
+    return placement_mismatch(facts, knobs)
+
+
+def placement_mismatch(facts, knobs):
+    """The placement's rules on a graph its architecture's class serves; shared with the Rubin row, which runs this body
+    too."""
     if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128), (256, 256)):
         return "the batch-invariant swap-AB placement serves exact D64, D128 and D256"
     if facts.thd or not facts.has_paged_kv:
@@ -95,8 +102,12 @@ def mismatch(facts, knobs):
     if knobs is not None:
         if knobs.tile_m not in (None, QUERY_TILE) or knobs.tile_n not in (None, 128):
             return "the batch-invariant swap-AB placement is the 16-row tile over 128-key tiles"
-        if knobs.cga not in (None, 1) or knobs.sched_policy not in (None, 0) or knobs.cluster_reduce:
+        if knobs.cga not in (None, 1) or knobs.sched_policy not in (None, 0):
             return "the batch-invariant swap-AB placement runs one-CTA units on the direct grid"
+        if knobs.cluster_reduce:
+            reason = cluster_fold_decline(facts, knobs)
+            if reason is not None:
+                return reason
         if knobs.kv_chunk_split:
             if knobs.kv_chunk_split == 2 and not persistent_domain(facts):
                 return "KV_CHUNK_SPLIT=2 (the persistent walk) serves a split, unwindowed, unmasked graph over TMA-loaded pages on a known SM count"
@@ -105,6 +116,21 @@ def mismatch(facts, knobs):
         elif (knobs.split_kv or 1) != 1:
             return "the batch-invariant class splits KV only by absolute chunk (KV_CHUNK_SPLIT=1)"
     return None
+
+
+def cluster_fold_decline(facts, knobs):
+    """Why this plan cannot fold its chunks inside the launch (``CLUSTER_K_REDUCE=1``), or None."""
+    from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
+
+    return bi_cluster_fold_decline(
+        device_cc=facts.device_cc,
+        split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1,
+        kv_chunk_split=knobs.kv_chunk_split or 0,
+        d_v=facts.d_v,
+        gathered=bool(facts.has_paged_kv) and facts.page_size in BI_GATHER_PAGES,
+        low_bit_kv=not facts.uniform_dtype,
+        o_scale=facts.kv_descale_v_t is not None,
+    )
 
 
 @dataclass(frozen=True)
@@ -154,7 +180,7 @@ def pdl_early_release(facts, knobs) -> bool:
     return pdl_launch(facts) and bounded and ctas <= (facts.device_sm_count or 0)
 
 
-def lower(spec, facts, knobs, *, lower_impl, knob_type):
+def lower(spec, facts, knobs, *, lower_impl, knob_type, geometry_type=None):
     knobs = knobs or knob_type()
     knobs = replace(knobs, sched_policy=0, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
     head_dim = 256 if facts.d_qk == 256 else 128
@@ -162,7 +188,7 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     live_columns = 8 if _live_rows(facts, knobs) <= 8 else LIVE_COLUMNS
     # The persistent walk keeps the grid-exit release: an early fixup parks its CTAs on the walk's resident slots.
     persist_ctas = PERSIST_CTAS_PER_SM * facts.device_sm_count if knobs.kv_chunk_split == 2 else 0
-    geometry = Geometry(
+    geometry = (geometry_type or Geometry)(
         SWAP_AB,
         QUERY_TILE,
         head_dim=head_dim,

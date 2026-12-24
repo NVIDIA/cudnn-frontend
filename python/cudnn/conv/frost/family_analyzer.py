@@ -4,7 +4,8 @@
 """Private 2D convolution facts, separate from upstream dense analysis.
 
 The family hook caches this record for 2D graphs. Dense analysis retains
-upstream's independent cache and exception behavior.
+upstream's independent cache and exception behavior. The accepted suffix is
+optional channel bias, full residual, then default ReLU, in that order.
 """
 
 from __future__ import annotations
@@ -124,6 +125,76 @@ def _param(node, name, default, *, positive=True):
     return result
 
 
+def _topology(graph):
+    producers, consumers = {}, {}
+    for node in graph.nodes:
+        for tensor in node.outputs.values():
+            if tensor.uid in producers:
+                _decline("each tensor requires exactly one producer")
+            producers[tensor.uid] = node
+        for uid in {tensor.uid for tensor in node.inputs.values()}:
+            consumers.setdefault(uid, []).append(node)
+    return producers, consumers
+
+
+def _external(tensor, producers, role):
+    if tensor.is_virtual or tensor.uid in producers:
+        _decline(f"{role} must be an external non-virtual input")
+
+
+def _epilogue(graph, conv, current, shape, producers, consumers):
+    bias = residual = None
+    relu = False
+    intermediate_dtypes = []
+    visited = {conv}
+    while consumers.get(current.uid):
+        following = consumers[current.uid]
+        if len(following) != 1:
+            _decline("intermediate requires exactly one consumer")
+        if not current.is_virtual:
+            _decline("intermediate must be virtual")
+        intermediate_dtypes.append(_tensor(graph, current, "intermediate", dim=shape, storage=False).data_type)
+        node = following[0]
+        if node in visited:
+            _decline("suffix contains a cycle")
+        if node.node_type != cudnn.NodeType.POINTWISE or relu:
+            _decline("suffix requires optional bias, residual, then ReLU")
+        if set(node.outputs) != {"OUT_0"}:
+            _decline("suffix requires one pointwise output")
+        if (node.compute_data_type or graph.context.compute_data_type) != cudnn.data_type.FLOAT:
+            _decline("suffix requires FP32 compute")
+        mode = node.params.get("mode")
+        if mode in ("add", "bias"):
+            if set(node.params) != {"mode"}:
+                _decline("addition attributes are unsupported")
+            if set(node.inputs) != {"IN_0", "IN_1"} or sum(t.uid == current.uid for t in node.inputs.values()) != 1:
+                _decline("addition requires one intermediate operand and one external operand")
+            other = next(t for t in node.inputs.values() if t.uid != current.uid)
+            _external(other, producers, "suffix auxiliary")
+            if tuple(other.dim) == (1, shape[1], 1, 1) and bias is None and residual is None:
+                bias = _tensor(graph, other, "bias")
+            elif tuple(other.dim) == shape and residual is None:
+                residual = _tensor(graph, other, "residual")
+            else:
+                _decline("suffix requires channel bias before full residual, each at most once")
+        elif mode == "relu":
+            if set(node.inputs) != {"IN_0"}:
+                _decline("ReLU requires one intermediate operand")
+            defaults = {"negative_slope": 0.0, "lower_clip": 0.0, "upper_clip": float("inf")}
+            if set(node.params) - {"mode", *defaults}:
+                _decline("unsupported ReLU attributes")
+            if any(node.params.get(name) not in (None, value) for name, value in defaults.items()):
+                _decline("ReLU requires default slope and clipping")
+            relu = True
+        else:
+            _decline(f"unsupported suffix mode {mode!r}")
+        visited.add(node)
+        current = node.outputs["OUT_0"]
+    if len(visited) != len(graph.nodes):
+        _decline("disconnected nodes are unsupported")
+    return current, bias, residual, relu, tuple(intermediate_dtypes)
+
+
 def _analyze_2d(graph):
     convs = [node for node in graph.nodes if node.node_type == cudnn.NodeType.CONV_FPROP]
     if len(convs) != 1:
@@ -135,6 +206,9 @@ def _analyze_2d(graph):
     if unknown:
         _decline(f"unrecognized convolution attributes {sorted(unknown)}")
     x, w, current = node.inputs["image"], node.inputs["weight"], node.outputs["Y"]
+    producers, consumers = _topology(graph)
+    for tensor in (x, w):
+        _external(tensor, producers, "convolution input")
     image, weight = _tensor(graph, x, "image"), _tensor(graph, w, "weight")
     if image.data_type not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16) or weight.data_type != image.data_type:
         _decline("image and weight require matching fp16/bf16 dtypes")
@@ -162,18 +236,12 @@ def _analyze_2d(graph):
     )
     if min(shape) <= 0:
         _decline(f"invalid output shape {shape}")
-    if len(graph.nodes) != 1:
-        _decline("suffix and disconnected nodes are unsupported; requires plain convolution")
     if (node.compute_data_type or graph.context.compute_data_type) != cudnn.data_type.FLOAT:
         _decline("convolution requires FP32 compute")
+    current, bias, residual, relu, intermediate_dtypes = _epilogue(graph, node, current, shape, producers, consumers)
     output = _tensor(graph, current, "output", dim=shape, dtype=image.data_type)
     if current.is_virtual:
         _decline("final output must not be virtual")
-    for t in (x, w):
-        if t.is_virtual:
-            _decline(f"input {t.name!r} must not be virtual")
-        if t is current:
-            _decline("convolution operands must be external inputs")
     from cudnn.frost import device
 
     handle = graph._handle
@@ -184,9 +252,9 @@ def _analyze_2d(graph):
         image,
         weight,
         output,
-        None,
-        None,
-        False,
+        bias,
+        residual,
+        relu,
         groups,
         depthwise,
         weight.dim[0] // groups if depthwise else None,
@@ -195,7 +263,7 @@ def _analyze_2d(graph):
         stride,
         dilation,
         mode,
-        (),
+        intermediate_dtypes,
         device_cc,
     )
 

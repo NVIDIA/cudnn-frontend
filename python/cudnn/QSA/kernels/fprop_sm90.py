@@ -96,7 +96,6 @@ def _fprop_body(
     k: cute.Tensor,
     v: cute.Tensor,
     out: cute.Tensor,
-    out_fp32: cute.Tensor,
     lse: cute.Tensor,
     ids: cute.Tensor,
     counts: cute.Tensor,
@@ -430,9 +429,7 @@ def _fprop_body(
                     val_lo = acc_s[i_lo] * inv_list[h_slot]
                     val_hi = acc_s[i_hi] * inv_list[h_slot]
                     gh = head * group_size + head_col
-                    out_fp32[(I64(query), I64(gh), I64(dim_lo))] = val_lo
                     out[(I64(query), I64(gh), I64(dim_lo))] = val_lo.to(dtype)
-                    out_fp32[(I64(query), I64(gh), I64(dim_hi))] = val_hi
                     out[(I64(query), I64(gh), I64(dim_hi))] = val_hi.to(dtype)
 
 
@@ -442,7 +439,6 @@ def frost_qsa_fprop_sm90(
     k: cute.Tensor,
     v: cute.Tensor,
     out: cute.Tensor,
-    out_fp32: cute.Tensor,
     lse: cute.Tensor,
     ids: cute.Tensor,
     counts: cute.Tensor,
@@ -459,16 +455,16 @@ def frost_qsa_fprop_sm90(
     if cutlass.const_expr(mode is not None):
         active = mode[I64(cute.arch.block_idx()[0] // 128)] != 0
     if active:
-        _fprop_body(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, group_size, rz_arg)
+        _fprop_body(q, k, v, out, lse, ids, counts, lo, hi, first, last, scale, group_size, rz_arg)
 
 
-frost_qsa_fprop_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_fprop_sm90.set_name_prefix("cudnn")
 
 
 @cute.jit
-def _fprop_host(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale: F32, stream: cuda.CUstream):
+def _fprop_host(q, k, v, out, lse, ids, counts, lo, hi, first, last, mode, scale: F32, stream: cuda.CUstream):
     group_size = q.shape[1] // k.shape[1]
-    frost_qsa_fprop_sm90(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale, group_size, I32(0)).launch(
+    frost_qsa_fprop_sm90(q, k, v, out, lse, ids, counts, lo, hi, first, last, mode, scale, group_size, I32(0)).launch(
         grid=(q.shape[0], k.shape[1], 1),
         block=(THREADS, 1, 1),
         stream=stream,
@@ -490,7 +486,6 @@ def _compile_args(dtype, query_heads, kv_heads):
         kv,
         kv,
         q,
-        tensor(F32, (total, query_heads, D)),
         tensor(F32, (query_heads, total), 4),
         tensor(I32, (total, capacity), 4),
         rows,
@@ -519,5 +514,5 @@ def compile_kernel(dtype, query_heads, kv_heads, arch=90):
     )
 
 
-def launch(compiled, q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, stream):
-    compiled(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, None, scale, stream)
+def launch(compiled, q, k, v, out, lse, ids, counts, lo, hi, first, last, scale, stream):
+    compiled(q, k, v, out, lse, ids, counts, lo, hi, first, last, None, scale, stream)

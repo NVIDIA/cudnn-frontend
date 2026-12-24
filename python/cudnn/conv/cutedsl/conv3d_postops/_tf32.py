@@ -28,7 +28,7 @@ def _round_kernel(x: cute.Tensor, output: cute.Tensor, numel: cutlass.Int64):
         (output.iterator.raw_ptr() + offset).store(round_tf32(value), alignment=16)
 
 
-_round_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_round_kernel.set_name_prefix("cudnn")
 
 
 class RoundInputLaunch:

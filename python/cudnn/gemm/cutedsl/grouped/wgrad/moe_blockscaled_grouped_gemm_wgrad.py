@@ -164,10 +164,20 @@ class BlockScaledMoEGroupedGemmWgradKernel:
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         pdl_mode: str = "wait_at_start",
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        if (descriptors_only or descriptors_prebuilt) and not self.CALL_LAUNCHES_HELPER:
+            raise ValueError("descriptors_only and descriptors_prebuilt are supported only on kernels that launch a descriptor helper")
         check_pdl_mode(pdl_mode, use_pdl, launch_pdl_dependents_at_entry)
-        if pdl_mode == "trigger_then_wait_at_exit" and self.CALL_LAUNCHES_HELPER:
+        if pdl_mode == "trigger_then_wait_at_exit" and self.CALL_LAUNCHES_HELPER and not descriptors_prebuilt:
             raise ValueError("pdl_mode='trigger_then_wait_at_exit': this kernel reads what its helper kernel writes; use a global-descriptor kernel")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         self.sf_vec_size = sf_vec_size
         self.sf_dtype_override: Optional[Type[cutlass.Numeric]] = cutlass.FloatNV8E5M3FNU if sf_fp8_dtype_override == "e5m3" else None
         self.expert_cnt = expert_cnt
@@ -614,37 +624,46 @@ class BlockScaledMoEGroupedGemmWgradKernel:
             epi_smem_layout_helper = None
             epi_tile_helper = None
 
-        self.helper_kernel(
-            sfa_gemm,
-            sfb_gemm,
-            offs,
-            workspace.iterator,
-            sfa_op,
-            sfa_smem_layout,
-            sfb_op,
-            sfb_smem_layout,
-            tiled_mma,
-            tiled_mma_sfb,
-            self.cluster_layout_vmnk.shape,
-            self.cluster_layout_sfb_vmnk.shape,
-            out if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else None,
-            c_gemm if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else None,
-            c_tma_op_helper,
-            epi_smem_layout_helper,
-            epi_tile_helper,
-            a_gemm_helper,
-            b_gemm_helper,
-            a_op_helper,
-            b_op_helper,
-            a_smem_layout_helper,
-            b_smem_layout_helper,
-        ).launch(
-            grid=(expert_cnt, 1, 1),
-            block=(1, 1, 1),
-            stream=stream,
-            min_blocks_per_mp=1,
-            use_pdl=self.use_pdl,
-        )
+        needs_counter_reset = self.atomic_counter_claim and not self._caller_counter and not self.descriptors_only
+        if cutlass.const_expr(self.descriptors_prebuilt and needs_counter_reset):
+            raise ValueError(
+                "descriptors_prebuilt=True with atomic_counter_claim requires a caller-owned scheduler_counter "
+                "(otherwise helper_kernel would have to reset the workspace counter)"
+            )
+        if cutlass.const_expr(not self.descriptors_prebuilt):
+            self.helper_kernel(
+                sfa_gemm,
+                sfb_gemm,
+                offs,
+                workspace.iterator,
+                sfa_op,
+                sfa_smem_layout,
+                sfb_op,
+                sfb_smem_layout,
+                tiled_mma,
+                tiled_mma_sfb,
+                self.cluster_layout_vmnk.shape,
+                self.cluster_layout_sfb_vmnk.shape,
+                out if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else None,
+                c_gemm if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else None,
+                c_tma_op_helper,
+                epi_smem_layout_helper,
+                epi_tile_helper,
+                a_gemm_helper,
+                b_gemm_helper,
+                a_op_helper,
+                b_op_helper,
+                a_smem_layout_helper,
+                b_smem_layout_helper,
+            ).launch(
+                grid=(expert_cnt, 1, 1),
+                block=(1, 1, 1),
+                stream=stream,
+                min_blocks_per_mp=1,
+                use_pdl=self.use_pdl,
+            )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # Build A, B, SFA, SFB, C TMA atoms AFTER the helper kernel launch.
         # make_tiled_tma_atom_*() stores smem_layout on the TMA op object.
@@ -838,12 +857,12 @@ class BlockScaledMoEGroupedGemmWgradKernel:
         expert_idx = cute.arch.block_idx()[0]
         ctor.construct_and_write(expert_idx)
         # A caller's scheduler_counter is never reset here: launches sharing it split one tile list.
-        if cutlass.const_expr(self.atomic_counter_claim and not self._caller_counter):
+        if cutlass.const_expr(self.atomic_counter_claim and not self._caller_counter and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
                 counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # kernel (GPU device kernel)
@@ -1751,4 +1770,4 @@ class BlockScaledMoEGroupedGemmWgradKernel:
             epilog_sync_barrier.arrive_and_wait()
             tmem.free(acc_tmem_ptr)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")

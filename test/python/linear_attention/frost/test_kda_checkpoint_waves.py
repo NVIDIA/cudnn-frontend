@@ -15,7 +15,7 @@ from determinism_utils import assert_bitwise, snapshot
 from linear_attention.determinism import pack, sequences
 from linear_attention.test_la import frost_la_unavailable, prepared_kda_graph as _prepared
 
-pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
+pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive(own_device=True), pytest.mark.xdist_group(name="gpu_exclusive")]
 
 
 @pytest.mark.parametrize(
@@ -104,6 +104,7 @@ def test_checkpoint_waves_bitwise_and_capture(monkeypatch, dtype, safe, dim, div
         cudnn.destroy_handle(handle)
 
 
+@pytest.mark.cpu_only_test
 def test_checkpoint_wave_capacity_policy():
     gib = 1024**3
     budget = kda_engine._KDA_CHECKPOINT_WAVE_BYTES

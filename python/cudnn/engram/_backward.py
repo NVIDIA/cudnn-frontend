@@ -89,7 +89,7 @@ def engram_gate_saved_apply(
         _store(result, dv, cutlass.Int64(token) * dv_stride + col, vec)
 
 
-engram_gate_saved_apply.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+engram_gate_saved_apply.set_name_prefix("cudnn")
 
 
 @cute.jit

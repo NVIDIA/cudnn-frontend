@@ -11,8 +11,13 @@ ascending K, and a block scale is a function of its own row.  Every field of ``C
 row count runs, how many weight stages are issued ahead of the dependent-launch wait, the L2 policy of the weight stream, the cap of the
 persistent grid, the launch attribute -- or one of the part's readings, which only decline.  A host test pins that list.
 
-ONE TOKEN TILE PER CALL.  The kernel puts the token rows on the narrow N tile of the tensor-core instruction: 8, 16, 32 or 64 tokens.
-A call's rows must fit one tile (:func:`check_rows_fit`); :func:`token_tile_for` picks the narrowest that holds them, not below a floor.
+TOKEN TILES.  The kernel puts the token rows on the narrow N tile of the tensor-core instruction: 8, 16, 32 or 64 tokens.  Up to
+``ONE_TILE_ROWS`` rows a call is ONE token tile; :func:`token_tile_for` picks the narrowest that holds them, not below a floor.  A
+call of more rows, up to ``MAX_ROWS``, is a GRID OF 64-TOKEN TILES in the same launch: ``ceil(rows / 64)`` token tiles, each with
+every weight tile, dealt to the same persistent thread blocks by the kernel's work-tile scheduler (:func:`work_tiles`,
+:func:`grid`).  It runs the compiled form of the 64-token tile -- no other kernel and no other compile key -- and ONLY that tile
+(:func:`check_rows_fit`): a second token tile of a narrower tile would shift the activation scales in tensor memory by an odd
+column, which the tensor-core instruction faults on, while the 64-token tile shifts by two.
 
 THE STAGE RULE (:func:`stages`).  Two staging stages are reserved first, the operand ring takes what the capacity then holds, the
 remainder goes back to staging stages.  Its capacity input is the CONSTANT ``STAGE_RULE_CAPACITY_BYTES`` on every part -- never a
@@ -25,8 +30,9 @@ from typing import Dict, Tuple
 
 NAME = "the SwiGLU FP4 decode kernel"
 
-MAX_ROWS = 64  # the served row ceiling: one token tile per call
 TOKEN_TILES = (8, 16, 32, 64)  # token rows on the N tile of the MMA instruction
+ONE_TILE_ROWS = TOKEN_TILES[-1]  # the rows ONE token tile holds; a call of more rows is a grid of 64-token tiles
+MAX_ROWS = 8192  # the served row ceiling: the largest row count the token grid is validated at (128 token tiles)
 WEIGHT_TILE_ROWS = 128  # weight rows per CTA tile: 64 gate channels, then the same 64 up channels
 CHANNELS_PER_TILE = WEIGHT_TILE_ROWS // 2
 SF_VEC = 16  # elements per E4M3 block scale (operands and output)
@@ -129,7 +135,7 @@ class Geometry:
 
     @property
     def WEIGHT_TILES(self) -> int:
-        """Work tiles of one call: 128 weight rows each, one token tile."""
+        """Work tiles of ONE token tile: 128 weight rows each (:func:`work_tiles` for a row count)."""
         return self.WEIGHT_ROWS // WEIGHT_TILE_ROWS
 
     @property
@@ -181,24 +187,50 @@ READING_FIELDS = ("SMEM_OPTIN_BYTES", "SMEM_PER_SM_BYTES", "SM_COUNT")
 
 
 def token_tile_for(rows: int, floor: int = TOKEN_TILES[0]) -> int:
-    """The token tile of a row count: the narrowest of 8 / 16 / 32 / 64 that holds it, not below ``floor``.  ``ValueError`` for a
-    malformed row count (not an ``int``, a ``bool``, below one) or floor, ``NotImplementedError`` past the served ceiling."""
+    """The token tile of a row count: the narrowest of 8 / 16 / 32 / 64 that holds it, not below ``floor``; the 64-token tile for a
+    call of more than ``ONE_TILE_ROWS`` rows (a grid of token tiles).  ``ValueError`` for a malformed row count (not an ``int``, a
+    ``bool``, below one) or floor, ``NotImplementedError`` past the served ceiling."""
     if not _is_int(rows) or rows < 1:
         raise ValueError(f"{NAME}: rows must be a positive int, got {rows!r}")
     if rows > MAX_ROWS:
-        raise NotImplementedError(f"{NAME} serves at most {MAX_ROWS} rows per call (decode-time row counts); got {rows}")
+        raise NotImplementedError(f"{NAME} serves at most {MAX_ROWS} rows per call; got {rows}")
     if not _is_int(floor) or floor not in TOKEN_TILES:
         raise ValueError(f"{NAME}: Cfg.TOKEN_TILE must be one of {TOKEN_TILES}, got {floor!r}")
+    if rows > ONE_TILE_ROWS:
+        return ONE_TILE_ROWS
     return max(floor, next(t for t in TOKEN_TILES if rows <= t))
 
 
 def check_rows_fit(cfg: Cfg, rows: int) -> int:
-    """``rows`` when the form's token tile holds them.  The kernel runs ONE token tile per call: a second one is not a served path."""
+    """``rows`` when the form serves them: one token tile that holds them, or -- at the 64-token tile only -- a grid of token tiles up
+    to ``MAX_ROWS`` rows.  A narrower tile runs ONE token tile per call: its second tile is not a path the kernel can run (the odd
+    tensor-memory column shift of the activation scales)."""
     if not _is_int(rows) or rows < 1:
         raise ValueError(f"{NAME}: rows must be a positive int, got {rows!r}")
-    if rows > cfg.TOKEN_TILE:
-        raise ValueError(f"{NAME}: rows {rows} exceed the token tile {cfg.TOKEN_TILE}; the kernel runs one token tile per call")
+    if rows > MAX_ROWS:
+        raise NotImplementedError(f"{NAME} serves at most {MAX_ROWS} rows per call; got {rows}")
+    if rows > cfg.TOKEN_TILE and cfg.TOKEN_TILE != ONE_TILE_ROWS:
+        raise ValueError(
+            f"{NAME}: rows {rows} exceed the token tile {cfg.TOKEN_TILE}; only the {ONE_TILE_ROWS}-token tile runs more than one token tile per "
+            f"call (a narrower tile would shift the activation scales by an odd tensor-memory column)"
+        )
     return rows
+
+
+def token_tiles(cfg: Cfg, rows: int) -> int:
+    """Token tiles of a call of ``rows`` rows under a form: ``ceil(rows / TOKEN_TILE)`` (one, except in a token grid)."""
+    return -(-check_rows_fit(cfg, rows) // cfg.TOKEN_TILE)
+
+
+def work_tiles(cfg: Cfg, rows: int) -> int:
+    """Work tiles of a call of ``rows`` rows: every weight tile for every token tile."""
+    return cfg.GEOM.WEIGHT_TILES * token_tiles(cfg, rows)
+
+
+def scale_bands(rows: int) -> int:
+    """Scale-atom bands the rows of a call span: ``ceil(rows / 128)``.  The activation scales and the output scales of a call are
+    that many bands of ``128 x width / 16`` bytes each (rows padded to the band)."""
+    return -(-rows // SF_ATOM_ROWS)
 
 
 def form_of(cfg: Cfg, token_tile: int) -> Cfg:
@@ -276,9 +308,11 @@ def tmem_cols_used(cfg: Cfg) -> int:
     return cfg.TOKEN_TILE * ACC_STAGES + 2 * SF_TMEM_COLS
 
 
-def grid(cfg: Cfg) -> Tuple[int, int, int]:
-    """The launch grid: persistent CTAs along z, one per work tile up to ``MAX_CLUSTERS``."""
-    return (1, 1, min(cfg.GEOM.WEIGHT_TILES, cfg.MAX_CLUSTERS))
+def grid(cfg: Cfg, rows: int = 1) -> Tuple[int, int, int]:
+    """The launch grid of ``rows`` rows: persistent CTAs along z, one per work tile up to ``MAX_CLUSTERS``.  A call of one token tile
+    (the default) has the geometry's weight tiles as its work tiles; a token grid has them once per token tile, so it reaches the cap
+    and each CTA walks more work tiles."""
+    return (1, 1, min(work_tiles(cfg, rows), cfg.MAX_CLUSTERS))
 
 
 def barrier_ledger() -> Dict[str, Dict[str, int]]:

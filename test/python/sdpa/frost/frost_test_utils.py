@@ -300,11 +300,11 @@ def mxfp8_engine_name(arch, d_qk, d_v) -> str:
     return sm120_owner(f"sdpa_fwd_prefill_{arch}_mxfp8", d_qk, d_v) if arch == "sm120" else f"sdpa_fwd_prefill_{arch}_mxfp8"
 
 
-def sm80_owner(d_qk, d_v):
-    """The SM80 forward engine that serves these head dims (legality only, no ranking)."""
+def sm80_owner(d_qk, d_v, paged=False):
+    """The SM80 forward engine that serves these head dims over dense or paged KV (legality only, no ranking)."""
     from cudnn.sdpa.fwd.kernels.sm80 import half_flavor_contract as half
 
-    return half.implementation_for(d_qk, d_v) or half.LEGACY_ROW
+    return half.implementation_for(d_qk, d_v, bool(paged)) or half.LEGACY_ROW
 
 
 def sm120_owner(row, d_qk, d_v, tile_m=None):
@@ -375,6 +375,9 @@ def fp8_engine_names(arch="sm100") -> tuple[str, ...]:
 
 # The SM80 backward row's bodies; a pin to the pair takes whichever the graph selects.
 SM80_BWD_OWNERS = ("sdpa_bwd_sm80_f16_d64", "sdpa_bwd_sm80_f16_two_subgroup")
+# The SM80 bodies compiled for a later part: each lists after every row written for that part. The contract tests of
+# those rows set these aside; test_sdpa_fwd_thd_sm80.py and test_sdpa_bwd_wide_sm80.py pin them.
+SM80_BODY_TRAIL_ROWS = frozenset({"sdpa_fwd_prefill_sm80_later_parts", "sdpa_bwd_sm90_f16_two_subgroup", "sdpa_bwd_sm100_f16_two_subgroup"})
 
 
 def select_engine(graph, name, tiles=None, pack_gqa=None, split_kv=None, sched_policy=None):
@@ -752,6 +755,44 @@ def assert_no_new_spills(stats: dict, pins: dict, tag: str = "") -> None:
             f"{tag}{key} {stats[key]} > {pins[key]} + {SPILL_TOLERANCE}: new spills -- the pin is the count measured on the branch's own "
             f"toolchain, the tolerance the DSL / ptxas jitter (SPILL_TOLERANCE): {stats}"
         )
+
+
+def cubin_frames(path) -> dict:
+    """``{function: (stack frame bytes, local memory bytes)}`` read from a cubin's ELF, no toolkit binary needed.
+
+    The global ``.nv.info`` section carries EIATTR_FRAME_SIZE (0x11) and EIATTR_MIN_STACK_SIZE (0x12) records, each
+    ``(symbol index, bytes)``; local arrays are the ``.nv.local.<function>`` sections. These are the STACK and LOCAL columns
+    of ``cuobjdump -res-usage``."""
+    import struct
+
+    with open(path, "rb") as f:
+        blob = f.read()
+    shoff = struct.unpack_from("<Q", blob, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", blob, 0x3A)
+    heads = [struct.unpack_from("<IIQQQQIIQQ", blob, shoff + i * shentsize) for i in range(shnum)]
+
+    def cstr(base, off):
+        return blob[base + off : blob.index(b"\0", base + off)].decode()
+
+    secs = {cstr(heads[shstrndx][4], h[0]): h for h in heads}
+    symtab, strtab = secs[".symtab"], secs[".strtab"]
+    names = [cstr(strtab[4], struct.unpack_from("<I", blob, symtab[4] + 24 * k)[0]) for k in range(symtab[5] // 24)]
+    frames = {}
+    info = secs[".nv.info"]
+    data, i = blob[info[4] : info[4] + info[5]], 0
+    while i + 2 <= len(data):
+        fmt, attr = data[i], data[i + 1]
+        i += 2
+        if fmt == 4:  # EIFMT_SVAL: u16 size, then the payload
+            size = struct.unpack_from("<H", data, i)[0]
+            if attr in (0x11, 0x12) and size == 8:
+                sym, value = struct.unpack_from("<II", data, i + 2)
+                frames[names[sym]] = max(frames.get(names[sym], 0), value)
+            i += 2 + size
+        else:  # EIFMT_NVAL / BVAL / HVAL: 0 / 1 / 2 payload bytes
+            i += {1: 0, 2: 1, 3: 2}[fmt]
+    local = {name[len(".nv.local.") :]: h[5] for name, h in secs.items() if name.startswith(".nv.local.")}
+    return {fn: (frames.get(fn, 0), local.get(fn, 0)) for fn in set(frames) | set(local)}
 
 
 class SassProbe(NamedTuple):

@@ -7,7 +7,7 @@ import cudnn
 from cudnn.sdpa.bwd.sm120_fp8_contract import environment_error, validate_bounds
 import test_sdpa_bwd_fp8_sm107 as fp8
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
