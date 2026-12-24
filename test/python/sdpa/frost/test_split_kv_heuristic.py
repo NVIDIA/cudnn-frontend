@@ -1795,8 +1795,12 @@ def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
     # Inside the facts domain, an unpacked GQA candidate resolves to multi-Q and keeps the shared model.
     for f in (facts, replace(facts, h_q=6, h_kv=2, s_q=2, causal=True, bottom_right=True)):
         assert H._split_model_overrides(caps, f, 128, 1, 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
+    # cc 10.7 shares the model up to its eight-row D64 unit.
     sm107 = _row_caps("sdpa_fwd_prefill_sm107_fp8")
-    assert H._split_model_overrides(sm107, replace(facts, device_cc=(10, 7)), 16, 4, 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT
+    rubin = replace(facts, device_cc=(10, 7))
+    assert H._split_model_overrides(sm107, rubin, 16, 4, 1) == H._SM100_FP8_D64_PAGED_SWAP_SPLIT
+    wide = replace(rubin, h_q=16, h_kv=2, s_q=2, causal=True, bottom_right=True)
+    assert H._split_model_overrides(sm107, wide, 16, packed(wide), 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT
 
 
 @pytest.mark.cpu_only_test

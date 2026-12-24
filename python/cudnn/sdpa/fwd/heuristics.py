@@ -3041,6 +3041,9 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
 # Most (batch, query head) units a windowed cc 10.0 FP8 decode runs unpacked on the swap-AB route
 # (:func:`_sm100_fp8_unpacked_swap_ab_leads`).
 SM100_FP8_UNPACKED_SWAP_AB_MAX_UNITS = 64
+# Most packed query rows the cc 10.0 / 10.3 swap-AB route takes without an explicit SWAP_AB=1: past it the token units of the
+# 32-column tile run slower than the dual-KV plan.
+SM100_FP8_SWAP_AB_MAX_ROWS = 64
 
 
 def _sm100_fp8_unpacked_swap_ab_leads(caps: Capabilities, facts, cga: Optional[int]) -> bool:
@@ -3376,7 +3379,8 @@ def _sm100_fp8_swap_ab_split(caps: Capabilities, facts, cga: Optional[int], pack
         return False
     from .kernels.sm100.fp8_flavor_contract import padded_shape
 
-    return _sm100_fp8_d128_swap_ab_route(facts, padded_shape(facts), 1 if cga is None else cga, facts.s_q * pack_g)
+    rows = facts.s_q * pack_g
+    return rows <= SM100_FP8_SWAP_AB_MAX_ROWS and _sm100_fp8_d128_swap_ab_route(facts, padded_shape(facts), 1 if cga is None else cga, rows)
 
 
 def _sm100_fp8_window_split_pack(caps: Capabilities, facts, cga: Optional[int]) -> bool:
@@ -4830,7 +4834,7 @@ def select_sm100_small_fp8_geometry(facts, knobs):
     explicit_decode = knobs.swap_ab == 1 and (supports_d64_fp8_swap_ab(shape, **geometry) or supports_dense_fp8_swap_ab(shape, **geometry, tile_n=knobs.tile_n))
     automatic_decode = (
         # SWAP_AB=0 asks for the 128-row bodies: the automatic D128 route honors it.
-        (knobs.swap_ab != 0 and _sm100_fp8_d128_swap_ab_route(facts, shape, cga, rows))
+        ((knobs.swap_ab == 1 or (knobs.swap_ab is None and rows <= SM100_FP8_SWAP_AB_MAX_ROWS)) and _sm100_fp8_d128_swap_ab_route(facts, shape, cga, rows))
         or (
             facts.device_cc == (10, 0)
             and shape == (64, 64)
