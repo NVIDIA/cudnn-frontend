@@ -300,7 +300,7 @@ def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, m
     _assert_decode(loaded[-1], n_q=tile[0], cols=tile[1])
 
 
-@pytest.mark.parametrize("sq,group,cga,d", [(1, 32, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64)])
+@pytest.mark.parametrize("sq,group,cga,d", [(1, 32, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64), (10, 8, 1, 128)])
 def test_native_fp8_decode_route_boundaries(sq, group, cga, d, monkeypatch):
     loaded = _observe_loader(monkeypatch)
     paged._run_graph_fp8(2, 2 * group, 2, d, 16, 9, [129, 77], True, s_q=sq, explicit_pack=True, explicit_split=1, explicit_cga=cga)
@@ -309,12 +309,13 @@ def test_native_fp8_decode_route_boundaries(sq, group, cga, d, monkeypatch):
 
 @pytest.mark.parametrize(
     "sq,group,b,kh,n_q",
-    [(3, 8, 2, 2, 32), (3, 8, 8, 4, 32), (17, 1, 8, 4, 32), (6, 8, 8, 4, 64), (10, 8, 8, 4, 32)],
-    ids=["r24-b2", "r24", "r17-g1", "r48", "r80-token-units"],
+    [(3, 8, 2, 2, 32), (3, 8, 8, 4, 32), (17, 1, 8, 4, 32), (6, 8, 8, 4, 64)],
+    ids=["r24-b2", "r24", "r17-g1", "r48"],
 )
 def test_d128_wide_rows_take_swap_ab(sq, group, b, kh, n_q, monkeypatch):
     """Past sixteen packed rows the cc 10.0 paged D128 route takes the swap-AB tile the row count names (contract.d128_tile),
-    at any batch: 17-32 rows the 32-column unit, 33-64 the 64-row body, past 64 rows 32-column token units."""
+    at any batch: 17-32 rows the 32-column unit, 33-64 the 64-row body. Past 64 rows the automatic route keeps the 128-row
+    bodies (test_native_fp8_decode_route_boundaries)."""
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("paged D128 swap-AB past sixteen rows serves cc 10.0 and 10.3")
     loaded = _observe_loader(monkeypatch)
