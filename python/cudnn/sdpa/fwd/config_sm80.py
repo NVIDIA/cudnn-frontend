@@ -58,6 +58,30 @@ FLAVOR_CFGS = {
 }
 
 
+_INT32_MAX = 2**31 - 1
+
+
+def int32_bounds_overflow(s_q, s_kv, pack_g, tile_m, tile_n, *, masked, bottom_right, band_right, window):
+    """Why this graph's per-CTA row and key bounds would wrap the kernels' Int32 arithmetic, or None.
+
+    ``s_kv`` is the live KV maximum (``paged_max_seq_len_kv`` over paged KV). The kernels form ``q_row_base + tile_m - 1``
+    over packed rows and ``(s_kv + tile_n - 1) // tile_n``; under a causal or sliding-window mask also
+    ``q_last + 1 + br_base + band_right + tile_n - 1`` (``br_base <= s_kv`` bottom-right, else 0) and
+    ``q_first + br_base - window`` (``br_base >= -s_q`` bottom-right)."""
+    q_extent = -(-s_q * pack_g // tile_m) * tile_m
+    if q_extent - 1 > _INT32_MAX:
+        return f"SM80 SDPA: {s_q} query rows x {pack_g} packed heads at TILE_M={tile_m} pass Int32"
+    if s_kv + tile_n - 1 > _INT32_MAX:
+        return f"SM80 SDPA: live KV {s_kv} at TILE_N={tile_n} passes Int32"
+    if masked:
+        hi = -(-q_extent // pack_g) + (s_kv if bottom_right else 0) + max(band_right, 0) + tile_n - 1
+        if hi > _INT32_MAX:
+            return f"SM80 SDPA: the causal/window bound (S_q {s_q} + live KV {s_kv} + band {band_right} + tile overhang) passes Int32"
+        if bottom_right and s_q + window > _INT32_MAX + 1:
+            return f"SM80 SDPA: S_q {s_q} plus window {window} passes Int32"
+    return None
+
+
 def pick_flavor(d_qk: int, d_v: int, paged: bool = False) -> str:
     """Smallest native envelope, shared by graph admission and lowering. Paged KV in the d192 envelope runs the qwen body."""
     for name, cfg in FLAVOR_CFGS.items():

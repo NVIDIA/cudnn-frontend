@@ -9003,6 +9003,18 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         else:
             self.mask_token = "none"
             self.swa_window_runtime = 0
+        reason = _sm80_config.int32_bounds_overflow(
+            int(s_qo),
+            int(s_kv),
+            int(h_qo) // int(h_kv) if self.pack_gqa else 1,
+            self.kernel_tile_m,
+            self.kernel_tile_n,
+            masked=self.mask_token != "none",
+            bottom_right=bool(self.causal_bottom_right),
+            band_right=self.right_bound_runtime,
+            window=self.swa_window_runtime,
+        )
+        self._not_implemented_error_if(reason is not None, reason)
 
         token = self._scheduler_token
         if token is None:
