@@ -75,6 +75,25 @@ def _dprob_n_slots(n_out: int, mma_tiler_mn: Tuple[int, int], cluster_shape_mn: 
     return ceil_div(n_out, mma_tiler_mn[1] * cluster_n) * cluster_n
 
 
+def _rht_col_n_error(n_out: int, mma_tiler_mn: Tuple[int, int], cluster_shape_mn: Tuple[int, int]) -> Optional[str]:
+    """Why ``n_out`` cannot run the fused colwise RHT quantization, or ``None`` when it can.
+
+    The scheduler hands out whole clusters (see ``_dprob_n_slots``), so when ``n_out`` is not a multiple of
+    ``tile_n * cluster_n`` the CTAs of the last cluster that start at or past ``n_out`` still run the epilogue. Their BF16 stores are
+    clipped by the TMA bounds; the RHT warps store to flat buffers through raw addresses, which nothing clips, so such a CTA would write
+    the quantized data and scales of features that do not exist: into the next expert's slice, or past the end of the buffer for the
+    last expert. A partial tile (``n_out % tile_n != 0``) is the same failure with ``cluster_n == 1``.
+    """
+    step = mma_tiler_mn[1] * cluster_shape_mn[1]
+    if step > 0 and n_out % step != 0:
+        return (
+            f"the fused colwise RHT quantization needs n ({n_out}) to be a multiple of the MMA tile N times the cluster N "
+            f"({mma_tiler_mn[1]} * {cluster_shape_mn[1]} = {step}): the scheduler hands out whole clusters, and the flat RHT stores of a CTA "
+            f"that starts past n are not clipped"
+        )
+    return None
+
+
 def _cta_tile_m(mma_tiler_mn: Tuple[int, int]) -> int:
     """Rows one CTA's epilogue owns, and so the granularity of a deterministic dbias slot.
 
@@ -227,6 +246,10 @@ class GroupedGemmDsreluSm100(APIBase):
         use_dsrelu_reuse: bool = False,
         deterministic: bool = False,
         tanh_clamp_scale: Optional[float] = None,
+        sample_rht_col: Optional[torch.Tensor] = None,
+        sample_sfrht_col: Optional[torch.Tensor] = None,
+        sample_rht_norm_const: Optional[torch.Tensor] = None,
+        sample_rht_amax: Optional[torch.Tensor] = None,
     ):
         """Initialize the GroupedGemmDsreluSm100 API.
 
@@ -266,6 +289,19 @@ class GroupedGemmDsreluSm100(APIBase):
         :param tanh_clamp_scale: Optional soft-clamp scale ``s``, must match the forward pass that
             produced ``sample_c``. Must be finite and > 0. ``None`` (default) is bit-identical
             to today's unclamped DSRELU.
+        :param sample_rht_col: Optional flat per-expert NVFP4 output of the colwise 16-token RHT + quantization of the
+            recomputed activation (the FC2 wgrad operand), ``(valid_m * n // 2,)`` ``float4_e2m1fn_x2``. Fuses that
+            quantization into the epilogue so the BF16 activation never reaches gmem; needs ``sample_sfrht_col`` and
+            ``sample_rht_norm_const`` and NVFP4 A/B with BF16 D. ``n`` must be a multiple of
+            ``mma_tiler_mn[1] * cluster_shape_mn[1]``: the scheduler hands out whole clusters, and the flat stores of a CTA that starts past
+            ``n`` are not clipped. Checked in ``check_support`` and again, for the live ``n``, in ``execute``
+        :param sample_sfrht_col: Block scales of ``sample_rht_col``, flat per-expert swizzled E4M3, ``(valid_m * n // 16,)``
+        :param sample_rht_norm_const: ``(1,)`` float32 global encode scale ``2688 / post-RHT amax`` (device tensor, read in-kernel)
+        :param sample_rht_amax: Optional ``(expert_cnt, 1)`` float32 output: per-expert post-RHT amax of the dgrad output ``d_row``
+            (the global scale of dH1's own colwise quantization). Initialize to ``-inf``. Without it, ``4 * amax`` (the pre-RHT
+            amax) estimates it: that bounds the orthonormal 16-point transform of the exact values, but the kernel transforms the
+            BF16-rounded activation and rounds the result through BF16 again, so the exact maximum can exceed ``4 * amax`` by up to
+            ``(1 + 2**-8) ** 2 - 1`` (0.8 %); scale by ``(1 + 2**-8) ** 2`` where a strict bound is needed
         :param deterministic: Compute dprob and dbias run-to-run bit-exactly. dprob and dbias keep
             their shapes and dtypes; what the flag adds is the two scratch tensors above, which the
             kernel writes instead, and a reduction the caller runs after execute():
@@ -339,6 +375,15 @@ class GroupedGemmDsreluSm100(APIBase):
             "norm_const",
         )
 
+        # Fused colwise RHT + NVFP4 quantization of the recomputed activation: flat per-expert data and scale buffers
+        self.rht_col_desc = self._make_tensor_desc(sample_rht_col, name="sample_rht_col", interpret_uint8_as_fp4x2=False, canonical=True)
+        self.sfrht_col_desc = self._make_tensor_desc(sample_sfrht_col, name="sample_sfrht_col", canonical=True)
+        self.rht_norm_const_desc = self._unpad_tensor_to_ndim(
+            self._make_tensor_desc(sample_rht_norm_const, name="sample_rht_norm_const", canonical=True), 1, "rht_norm_const"
+        )
+        self.rht_amax_desc = self._make_tensor_desc(sample_rht_amax, name="sample_rht_amax", canonical=True)
+        self.generate_rht_col = self.rht_col_desc is not None
+
         # ---- Mode-specific state ----
         if self.weight_mode == MoEWeightMode.DENSE:
             self.b_desc = self._make_tensor_desc(sample_b, name="sample_b", interpret_uint8_as_fp4x2=False, canonical=True)
@@ -381,6 +426,8 @@ class GroupedGemmDsreluSm100(APIBase):
         self._interpret_uint8_as_fp4x2 = True
         self._has_dbias = self.dbias_desc is not None
         self._generate_d_srelu = self.d_srelu_desc is not None
+        # The kernel recomputes the activation whenever someone consumes it: a gmem store (d_srelu) or the RHT warps
+        self._kernel_generate_d_srelu = self._generate_d_srelu or self.generate_rht_col
         self._kernel = BlockScaledMoEGroupedGemmQuantBwdKernel
 
         self.num_cluster_overlap_margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
@@ -535,6 +582,10 @@ class GroupedGemmDsreluSm100(APIBase):
         self._check_tensor_shape(self.d_row_desc, (tensor_m, n_out, 1), "D_row")
         self._check_tensor_shape(self.d_col_desc, (tensor_m, n_out, 1), "D_col")
         self._check_tensor_shape(self.d_srelu_desc, (tensor_m, n_out, 1), "D_srelu")
+        self._check_tensor_shape(self.rht_col_desc, (tensor_m * n_out,), "RHT_col")
+        self._check_tensor_shape(self.sfrht_col_desc, (tensor_m * n_out // 16,), "SFRHT_col")
+        self._check_tensor_shape(self.rht_norm_const_desc, (1,), "RHT_norm_const")
+        self._check_tensor_shape(self.rht_amax_desc, (self.expert_cnt, 1), "RHT_amax")
 
         rest_k = ceil_div(ceil_div(k, self.sf_vec_size), 4)
         self._check_sf_shape(self.sfa_desc, ceil_div(tensor_m, 128), rest_k, 1, "SFA")
@@ -722,6 +773,57 @@ class GroupedGemmDsreluSm100(APIBase):
             extra_error_msg="D_srelu must have the same dtype as D_row",
         )
 
+        # ---- Fused colwise RHT NVFP4 quantization of the recomputed activation ----
+        rht_descs = (self.rht_col_desc, self.sfrht_col_desc, self.rht_norm_const_desc)
+        self._value_error_if(
+            any(d is not None for d in rht_descs) and not all(d is not None for d in rht_descs),
+            "sample_rht_col, sample_sfrht_col and sample_rht_norm_const must be provided together",
+        )
+        self._value_error_if(
+            self.rht_amax_desc is not None and not self.generate_rht_col,
+            "sample_rht_amax requires sample_rht_col (the RHT warps compute it)",
+        )
+        self._check_dtype(self.rht_amax_desc, dtype=cutlass.Float32, name="RHT_amax", extra_error_msg="RHT_amax must be float32")
+        if self.generate_rht_col:
+            self._value_error_if(
+                not self._is_fp4x2(self.ab_dtype) or self.sf_dtype is not cutlass.Float8E4M3FN or self.sf_vec_size != 16,
+                "the fused colwise RHT quantization is the NVFP4 recipe: needs fp4 A/B with float8_e4m3fn scales and sf_vec_size 16",
+            )
+            self._value_error_if(
+                self.d_dtype is not cutlass.BFloat16,
+                f"the fused colwise RHT quantization reads BF16 D tiles from SMEM: D_row must be bfloat16, got {self.d_dtype}",
+            )
+            self._value_error_if(
+                self._user_requested_sfd or self._has_dbias,
+                "the fused colwise RHT quantization cannot be combined with sfd outputs or dbias",
+            )
+            self._value_error_if(
+                self.d_srelu_desc is not None,
+                "the fused colwise RHT quantization replaces the BF16 activation output: do not pass sample_d_srelu with sample_rht_col",
+            )
+            rht_n_error = _rht_col_n_error(n_out, self.mma_tiler_mn, self.cluster_shape_mn)
+            self._value_error_if(rht_n_error is not None, rht_n_error)
+            self._check_dtype(
+                self.rht_col_desc,
+                dtype=cutlass.Float4E2M1FN,
+                name="RHT_col",
+                extra_error_msg="RHT_col must be float4_e2m1fn_x2",
+            )
+            self._check_dtype(
+                self.sfrht_col_desc,
+                dtype=cutlass.Float8E4M3FN,
+                name="SFRHT_col",
+                extra_error_msg="SFRHT_col must be float8_e4m3fn",
+            )
+            self._check_dtype(
+                self.rht_norm_const_desc,
+                dtype=cutlass.Float32,
+                name="RHT_norm_const",
+                extra_error_msg="RHT_norm_const must be float32",
+            )
+            _ = self._check_tensor_stride(self.rht_col_desc, stride=[(1,)], extra_error_msg="RHT_col must be flat")
+            _ = self._check_tensor_stride(self.sfrht_col_desc, stride=[(1,)], extra_error_msg="SFRHT_col must be flat per-expert swizzled scale storage")
+
         # ---- SFD generation logic ----
         kernel_generate_sfd = self._is_fp8(self.ab_dtype) and self.sf_dtype is cutlass.Float8E8M0FNU and self._is_fp8(self.d_dtype)
         self._value_error_if(
@@ -906,10 +1008,12 @@ class GroupedGemmDsreluSm100(APIBase):
             use_dynamic_sched=self.use_dynamic_sched,
             epilogue_type=EpilogueType.DSRELU.value,
             generate_dbias=self._has_dbias,
-            generate_d_srelu=self._generate_d_srelu,
+            generate_d_srelu=self._kernel_generate_d_srelu,
             use_dsrelu_reuse=self.use_dsrelu_reuse,
             deterministic=self.deterministic,
             tanh_clamp_scale=self.tanh_clamp_scale,
+            generate_rht_col=self.generate_rht_col,
+            generate_rht_amax=self.rht_amax_desc is not None,
         )
 
         hardware_info = cutlass.utils.HardwareInfo()
@@ -1144,6 +1248,7 @@ class GroupedGemmDsreluSm100(APIBase):
                     )
 
         dbias_fake = self._make_dbias_fake()
+        rht_col_fake, sfrht_col_fake, rht_norm_const_fake, rht_amax_fake = self._make_rht_col_fakes(valid_m)
 
         _compiled_kernel = cute.compile(
             gemm_dsrelu,
@@ -1172,6 +1277,10 @@ class GroupedGemmDsreluSm100(APIBase):
             sfd_col_d_srelu_tensor=sfd_col_d_srelu_fake,
             max_active_clusters=max_active_clusters,
             stream=fake_stream,
+            rht_col_tensor=rht_col_fake,
+            sfrht_col_tensor=sfrht_col_fake,
+            rht_norm_const_tensor=rht_norm_const_fake,
+            rht_amax_tensor=rht_amax_fake,
             options="--enable-tvm-ffi",
         )
 
@@ -1197,8 +1306,13 @@ class GroupedGemmDsreluSm100(APIBase):
             dprob_tensor: torch.Tensor,
             dbias_tensor: Optional[torch.Tensor],
             stream: cuda.CUstream,
+            rht_col_tensor: Optional[torch.Tensor] = None,
+            sfrht_col_tensor: Optional[torch.Tensor] = None,
+            rht_norm_const_tensor: Optional[torch.Tensor] = None,
+            rht_amax_tensor: Optional[torch.Tensor] = None,
         ) -> None:
             norm_const_tensor = self._unpad_tensor_to_ndim(norm_const_tensor, 1, "norm_const")
+            rht_norm_const_tensor = self._unpad_tensor_to_ndim(rht_norm_const_tensor, 1, "rht_norm_const")
             _compiled_kernel(
                 _reinterpret_raw_grouped_fp4_tensor(a_tensor),
                 _reinterpret_raw_grouped_fp4_tensor(b_tensor),
@@ -1223,9 +1337,24 @@ class GroupedGemmDsreluSm100(APIBase):
                 d_srelu_tensor,
                 sfd_col_d_srelu_tensor,
                 stream,
+                rht_col_tensor,
+                sfrht_col_tensor,
+                rht_norm_const_tensor,
+                rht_amax_tensor,
             )
 
         self._compiled_kernel = tensor_api
+
+    def _make_rht_col_fakes(self, valid_m):
+        """Compile-time stand-ins for the fused RHT outputs: flat per-expert data / scale buffers, (1,) global scale."""
+        if not self.generate_rht_col:
+            return None, None, None, None
+        n_out = self.d_row_desc.shape[1]
+        rht_col_fake = self._make_fake_cute_tensor(dtype=self.rht_col_desc.dtype, shape=(valid_m * n_out,), stride=(1,))
+        sfrht_col_fake = self._make_fake_cute_tensor(dtype=self.sfrht_col_desc.dtype, shape=(valid_m * (n_out // 16),), stride=(1,))
+        rht_norm_const_fake = self._make_fake_cute_tensor_from_desc(self.rht_norm_const_desc, assumed_align=16)
+        rht_amax_fake = self._make_fake_cute_tensor_from_desc(self.rht_amax_desc, assumed_align=16) if self.rht_amax_desc is not None else None
+        return rht_col_fake, sfrht_col_fake, rht_norm_const_fake, rht_amax_fake
 
     def _compile_discrete(self, gemm_dsrelu, max_active_clusters, fake_stream) -> None:
         """Compile for discrete (per-expert pointer) weight mode."""
@@ -1382,6 +1511,7 @@ class GroupedGemmDsreluSm100(APIBase):
         sfb_ptrs_cute = sfb_ptrs_placeholder.iterator
 
         workspace_ptr_cute = from_dlpack(self._workspace, assumed_align=128).iterator
+        rht_col_fake, sfrht_col_fake, rht_norm_const_fake, rht_amax_fake = self._make_rht_col_fakes(valid_m)
 
         self._logger.debug("Compiling discrete grouped GEMM dSReLU kernel")
         _compiled_kernel = cute.compile(
@@ -1411,6 +1541,10 @@ class GroupedGemmDsreluSm100(APIBase):
             sfd_col_d_srelu_tensor,
             max_active_clusters,
             fake_stream,
+            rht_col_tensor=rht_col_fake,
+            sfrht_col_tensor=sfrht_col_fake,
+            rht_norm_const_tensor=rht_norm_const_fake,
+            rht_amax_tensor=rht_amax_fake,
             options="--enable-tvm-ffi",
         )
 
@@ -1443,8 +1577,13 @@ class GroupedGemmDsreluSm100(APIBase):
             dprob_tensor: torch.Tensor,
             dbias_tensor: Optional[torch.Tensor],
             stream: cuda.CUstream,
+            rht_col_tensor: Optional[torch.Tensor] = None,
+            sfrht_col_tensor: Optional[torch.Tensor] = None,
+            rht_norm_const_tensor: Optional[torch.Tensor] = None,
+            rht_amax_tensor: Optional[torch.Tensor] = None,
         ) -> None:
             norm_const_tensor = self._unpad_tensor_to_ndim(norm_const_tensor, 1, "norm_const")
+            rht_norm_const_tensor = self._unpad_tensor_to_ndim(rht_norm_const_tensor, 1, "rht_norm_const")
             b_ptrs_addr = int(get_data_ptr(b_ptrs_device))
             sfb_ptrs_addr = int(get_data_ptr(sfb_ptrs_device))
 
@@ -1472,9 +1611,52 @@ class GroupedGemmDsreluSm100(APIBase):
                 d_srelu_tensor,
                 sfd_col_d_srelu_tensor,
                 stream,
+                rht_col_tensor,
+                sfrht_col_tensor,
+                rht_norm_const_tensor,
+                rht_amax_tensor,
             )
 
         self._compiled_kernel = tensor_api
+
+    def _check_rht_col_live_shape(
+        self,
+        a_tensor: torch.Tensor,
+        d_row_tensor: torch.Tensor,
+        rht_col_tensor: torch.Tensor,
+        sfrht_col_tensor: torch.Tensor,
+        rht_amax_tensor: Optional[torch.Tensor],
+        padded_offsets: torch.Tensor,
+    ) -> None:
+        """Validate this call's fused colwise RHT outputs against its own ``valid_m`` and ``n``, before launch.
+
+        ``check_support`` saw the sample shapes only, and the compiled kernel does not carry them: ``valid_m`` and ``n`` are symbolic, the two
+        flat outputs' extents are bound independently of them (a product of symbolic extents is a fresh symbol), and the dense wrapper's
+        compile cache is keyed without ``n``. The kernel stores through raw addresses, so an output left over from a smaller call, or an ``n``
+        the stores cannot address, is an out-of-bounds write that no later check sees. Every call is checked, hit or miss.
+
+        An output larger than needed is fine (only its prefix is written), so the sizes are lower bounds. They are compared in bytes: the
+        packed FP4 pair and the E4M3 scale are one byte each.
+        """
+        valid_m, n_out = a_tensor.shape[0], d_row_tensor.shape[1]
+        n_error = _rht_col_n_error(n_out, self.mma_tiler_mn, self.cluster_shape_mn)
+        self._value_error_if(n_error is not None, n_error)
+        for name, tensor, required in (
+            ("rht_col_tensor", rht_col_tensor, valid_m * n_out // 2),
+            ("sfrht_col_tensor", sfrht_col_tensor, valid_m * n_out // 16),
+        ):
+            have = tensor.numel() * tensor.element_size()
+            self._value_error_if(
+                have < required,
+                f"{name} holds {have} bytes but the fused colwise RHT quantization of valid_m={valid_m} x n={n_out} writes {required}: "
+                f"allocate it for this call's shape (valid_m * n // {2 if name == 'rht_col_tensor' else 16})",
+            )
+        if rht_amax_tensor is not None:
+            experts = padded_offsets.shape[0]
+            self._value_error_if(
+                rht_amax_tensor.numel() < experts,
+                f"rht_amax_tensor holds {rht_amax_tensor.numel()} entries but this call has {experts} experts",
+            )
 
     def execute(
         self,
@@ -1505,6 +1687,10 @@ class GroupedGemmDsreluSm100(APIBase):
         amax_tensor: Optional[torch.Tensor] = None,
         norm_const_tensor: Optional[torch.Tensor] = None,
         current_stream: Optional[cuda.CUstream] = None,
+        rht_col_tensor: Optional[torch.Tensor] = None,
+        sfrht_col_tensor: Optional[torch.Tensor] = None,
+        rht_norm_const_tensor: Optional[torch.Tensor] = None,
+        rht_amax_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         """Execute the compiled kernel.
 
@@ -1532,6 +1718,15 @@ class GroupedGemmDsreluSm100(APIBase):
         :param amax_tensor: Optional amax tensor
         :param norm_const_tensor: Optional normalization constant
         :param current_stream: CUDA stream
+        :param rht_col_tensor: Fused colwise-RHT NVFP4 output of the recomputed activation (iff built with sample_rht_col);
+            at least ``valid_m * n // 2`` bytes for this call's ``valid_m`` and ``n`` (only that prefix is written)
+        :param sfrht_col_tensor: Its block scales (iff built with sample_rht_col); at least ``valid_m * n // 16`` bytes
+        :param rht_norm_const_tensor: ``(1,)`` float32 global encode scale ``2688 / post-RHT amax`` (iff built with sample_rht_col)
+        :param rht_amax_tensor: ``(expert_cnt, 1)`` float32 post-RHT amax of ``d_row`` per expert, initialized to ``-inf``
+            (iff built with sample_rht_amax)
+        :raises ValueError: If the fused outputs cannot hold this call's ``valid_m`` x ``n`` result, or ``n`` is not a multiple of
+            ``mma_tiler_mn[1] * cluster_shape_mn[1]``. The compiled kernel keeps ``valid_m`` and ``n`` symbolic and stores through raw
+            addresses, so both are checked here, before launch, on every call (the wrapper reuses compiled kernels across shapes).
         """
         self._logger.debug("Entering execute")
         if current_stream is None:
@@ -1548,6 +1743,17 @@ class GroupedGemmDsreluSm100(APIBase):
         )
 
         self._logger.debug("Executing grouped GEMM dSReLU kernel")
+        rht_args = (rht_col_tensor, sfrht_col_tensor, rht_norm_const_tensor)
+        self._value_error_if(
+            self.generate_rht_col != all(t is not None for t in rht_args) or any(t is not None for t in rht_args) != self.generate_rht_col,
+            "rht_col_tensor, sfrht_col_tensor and rht_norm_const_tensor must be provided together, and exactly when the op was built with sample_rht_col",
+        )
+        self._value_error_if(
+            (self.rht_amax_desc is not None) != (rht_amax_tensor is not None),
+            "rht_amax_tensor must be provided exactly when the op was built with sample_rht_amax",
+        )
+        if self.generate_rht_col:
+            self._check_rht_col_live_shape(a_tensor, d_row_tensor, rht_col_tensor, sfrht_col_tensor, rht_amax_tensor, padded_offsets)
         if self._has_dbias:
             self._value_error_if(
                 dbias_tensor is None,
@@ -1588,6 +1794,10 @@ class GroupedGemmDsreluSm100(APIBase):
                 dprob_tensor=dprob_tensor,
                 dbias_tensor=dbias_tensor,
                 stream=current_stream,
+                rht_col_tensor=rht_col_tensor,
+                sfrht_col_tensor=sfrht_col_tensor,
+                rht_norm_const_tensor=rht_norm_const_tensor,
+                rht_amax_tensor=rht_amax_tensor,
             )
         else:
             if not is_torch_tensor(b_ptrs):
@@ -1615,6 +1825,10 @@ class GroupedGemmDsreluSm100(APIBase):
                 dprob_tensor=dprob_tensor,
                 dbias_tensor=dbias_tensor,
                 stream=current_stream,
+                rht_col_tensor=rht_col_tensor,
+                sfrht_col_tensor=sfrht_col_tensor,
+                rht_norm_const_tensor=rht_norm_const_tensor,
+                rht_amax_tensor=rht_amax_tensor,
             )
 
         self._logger.debug("Execute completed")

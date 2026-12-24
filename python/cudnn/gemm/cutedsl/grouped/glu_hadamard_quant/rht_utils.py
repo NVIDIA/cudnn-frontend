@@ -9,7 +9,7 @@ FWHT/quant compute and all stores then overlap the ACT warps' next subtile."""
 import cutlass
 import cutlass.cute as cute
 
-from .moe_kernel_helpers import fmax, fmin
+from .moe_kernel_helpers import amax_reduction_per_thread, fmax, fmin
 from .quant_utils import (
     _nvfp4_quant_row,
     get_dtype_rcp_limits,
@@ -97,6 +97,26 @@ def hadamard_rmem_colwise_fwht(rmem_bf16, d_buffer, tidx, sRht):
         for c in cutlass.range_constexpr(2):
             rmem_st[c] = tCompute[2 * i + c].to(cutlass.BFloat16)
         cute.autovec_copy(rmem_st, cute.slice_(sRht_pairs, ((None, None), (token_base + i, feat_pair))))
+
+
+@cute.jit
+def hadamard_rmem_colwise_fwht_amax(rmem_bf16):
+    """Per-thread amax of the colwise 16-token FWHT output from the load_colwise_pairs_bf16 registers.
+
+    Same arithmetic as hadamard_rmem_colwise_fwht (orthonormal scale rounded through bf16, i.e. the bf16 RHT values an
+    unfused consumer would see), reduced to max(|x|) instead of stored. This is the "post-RHT amax"
+    that sets an NVFP4 tensor's global encode scale."""
+    n_vals = 2 * HADAMARD_SIZE
+    tCompute = cute.make_rmem_tensor((n_vals,), cutlass.Float32)
+    for i in cutlass.range_constexpr(n_vals):
+        tCompute[i] = rmem_bf16[i].to(cutlass.Float32)
+
+    _colwise_fwht_inplace(tCompute)
+
+    for i in cutlass.range_constexpr(n_vals):
+        tCompute[i] = (tCompute[i] * cutlass.Float32(0.25)).to(cutlass.BFloat16).to(cutlass.Float32)
+    # side-effect-free reduction (no inline-asm max): lets the scheduler interleave this chain with the quantization's
+    return amax_reduction_per_thread(tCompute, cutlass.Float32(0.0))
 
 
 @cute.jit

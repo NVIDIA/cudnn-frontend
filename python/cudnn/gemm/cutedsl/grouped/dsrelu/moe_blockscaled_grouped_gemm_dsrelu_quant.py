@@ -12,6 +12,7 @@ Supports:
     - DSRELU backward epilogue: dA = acc·relu(C)·2·prob; dprob = Σ_n(relu(C)²·acc);
       optionally soft-clamped, see ``tanh_clamp_scale``
     - NONE epilogue for testing (identity, no SReLU gate)
+    - Optional fused colwise RHT + NVFP4 quantization of the recomputed activation (``generate_rht_col``)
 
 EpilogueType.NONE:
     out[m,n] = alpha · (SFA·A ★ SFB·B)[m,n] · prob[m]
@@ -44,7 +45,8 @@ import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
-from cutlass._mlir.dialects import llvm
+from cutlass._mlir.dialects import llvm, nvvm
+from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.typing import Float32, Int32, AddressSpace
 
 
@@ -78,6 +80,12 @@ from ..moe_sched_extension import (
     DiscreteWeightScaledGemmSchedExtension,
     ContiguousAndConsistentGroupedGemmSchedExtension,
 )
+from ..glu_hadamard_quant.rht_utils import (
+    HADAMARD_SIZE,
+    hadamard_rmem_colwise_fwht_amax,
+    hadamard_rmem_colwise_fwht_quant,
+    load_colwise_pairs_bf16,
+)
 from ..moe_kernel_helpers import (
     fmax,
     tanh_clamp_unit,
@@ -92,6 +100,19 @@ from ..moe_kernel_helpers import (
     quant_sfd_row as _quant_sfd_row,
     quant_sfd_col as _quant_sfd_col,
 )
+
+
+@dsl_user_op
+def _partial_cta_sync(barrier, *, loc=None, ip=None):
+    """Synchronize the participating warps of a named barrier without an aligned-CTA promise
+    (the RHT warps and the act warps reach the same barrier from different code paths)."""
+    nvvm.barrier_cta_sync(
+        Int32(barrier.barrier_id).ir_value(loc=loc, ip=ip),
+        thread_count=Int32(barrier.num_threads).ir_value(loc=loc, ip=ip),
+        aligned=False,
+        loc=loc,
+        ip=ip,
+    )
 
 
 class EpilogueType(Enum):
@@ -135,6 +156,13 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         one slot per N-tile so that each ``(token, tile_n)`` pair has a single writer, and the
         caller reduces over that dimension afterwards. Rationale and cost:
         docs/operations/gemm_fusions/grouped_gemm_dsrelu.md#deterministic-dprob.
+    :param generate_rht_col: Fuse the colwise 16-token RHT + NVFP4 quantization of the recomputed activation (the FC2 wgrad
+        operand) into the epilogue. Adds four warps (8-11, 384 threads in all) that read the BF16 activation tile the act warps
+        stage in ``sD_srelu`` and write the flat per-expert FP4 data and swizzled E4M3 scales directly; they also issue the dH1
+        TMA stores so the act warps never wait on them. The BF16 activation is not written. Needs ``generate_d_srelu``,
+        ``mma_tiler_mn == (256, 256)``, BF16 ``d``, no ``generate_sfd`` / ``generate_dbias``.
+    :param generate_rht_amax: With ``generate_rht_col``, four more warps (12-15, 512 threads) compute the exact per-expert
+        post-RHT amax of the dgrad output ``d`` (the global scale of its own wgrad quantization).
     """
 
     FIX_PAD_SIZE = 256
@@ -197,6 +225,8 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         use_dsrelu_reuse: bool = False,
         deterministic: bool = False,
         tanh_clamp_scale: Optional[float] = None,
+        generate_rht_col: bool = False,
+        generate_rht_amax: bool = False,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -223,6 +253,24 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         self.tma_warp_id = 5
         self.epilog_load_tma_id = 6  # new warp: TMA-loads C subtiles into sC
         self.sched_warp_id = 7  # shifted from 6 in forward kernel
+        # Fused colwise RHT + NVFP4 quantization of the recomputed activation (FC2 wgrad operand): four more
+        # epilogue warps, modeled on glu_hadamard_quant's RHT-store warps. They read the BF16 activation subtile
+        # the act warps stage in sD_srelu and write the flat per-expert FP4 data / swizzled scale buffers directly.
+        self.generate_rht_col = generate_rht_col
+        self.rht_warp_id = (8, 9, 10, 11) if generate_rht_col else ()
+        # The exact post-RHT amax of the dgrad output is a second 16-token transform per subtile: four more warps own it so
+        # it never lengthens the quantization warps' critical path.
+        self.generate_rht_amax = generate_rht_amax
+        self.amax_warp_id = (12, 13, 14, 15) if (generate_rht_col and generate_rht_amax) else ()
+        if generate_rht_amax and not generate_rht_col:
+            raise ValueError("generate_rht_amax requires generate_rht_col")
+        if generate_rht_col:
+            if tuple(mma_tiler_mn) != (256, 256):
+                raise ValueError(f"generate_rht_col requires mma_tiler_mn == (256, 256), got {tuple(mma_tiler_mn)}")
+            if not generate_d_srelu:
+                raise ValueError("generate_rht_col needs the recomputed activation: pass generate_d_srelu=True")
+            if generate_sfd or generate_dbias or discrete_col_sfd:
+                raise ValueError("generate_rht_col is not combinable with MXFP8 d quantization or dbias")
         self.threads_per_warp = 32
         all_warps = [
             *self.epilog_warp_id,
@@ -230,12 +278,16 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
             self.tma_warp_id,
             self.epilog_load_tma_id,
             self.sched_warp_id,
+            *self.rht_warp_id,
+            *self.amax_warp_id,
         ]
         warps_wo_sched = [
             *self.epilog_warp_id,
             self.mma_warp_id,
             self.tma_warp_id,
             self.epilog_load_tma_id,
+            *self.rht_warp_id,
+            *self.amax_warp_id,
         ]
         self.threads_per_cta = self.threads_per_warp * len(all_warps)
         self.threads_wo_sched = self.threads_per_warp * len(warps_wo_sched)
@@ -255,6 +307,17 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         self.sched_sync_barrier = pipeline.NamedBarrier(
             barrier_id=4,
             num_threads=self.threads_per_warp,
+        )
+        # Act <-> RHT / amax warps (only reached when generate_rht_col): the RHT and amax warps arrive once they have loaded a
+        # subtile out of sD_srelu / sD; the act warps wait for the arrivals of the previous subtile before they write the
+        # buffer of the next one (the hand-off protocol is described in front of the RHT warps' code).
+        self.epilog_lockstep_barrier = pipeline.NamedBarrier(
+            barrier_id=5,
+            num_threads=32 * (len(self.epilog_warp_id) + len(self.rht_warp_id) + len(self.amax_warp_id)),
+        )
+        self.rht_group_barrier = pipeline.NamedBarrier(
+            barrier_id=6,
+            num_threads=32 * max(len(self.rht_warp_id), 1),
         )
         self.num_smem_capacity = get_smem_capacity_in_bytes("sm_100")
         SM100_TMEM_CAPACITY_COLUMNS = 512
@@ -388,7 +451,10 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
             self.generate_sfd,
             self.generate_dbias,
             self.generate_d_srelu,
+            self.generate_rht_col,
         )
+        # One pingpong slot per epilogue subtile of a tile.
+        self.num_pingpong_stage = self.cta_tile_shape_mnk[1] // cute.size(self.epi_tile[1])
 
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
             tiled_mma,
@@ -467,11 +533,12 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         generate_sfd,
         generate_dbias=False,
         generate_d_srelu=False,
+        generate_rht_col=False,
     ):
         num_acc_stage = 1 if mma_tiler_mnk[1] == 256 else 2
         # Always 2 c stages for c_pipeline double-buffering
         num_c_stage = 2
-        num_d_stage = 2 if generate_sfd else 1
+        num_d_stage = 2 if (generate_sfd or generate_rht_col) else 1
         num_tile_stage = 2
 
         a_smem_layout_stage_one = sm100_utils.make_smem_layout_a(tiled_mma, mma_tiler_mnk, a_dtype, 1)
@@ -653,6 +720,10 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         sfd_col_d_srelu_tensor: Optional[cute.Tensor],  # OUTPUT: column SF for d_srelu when FP8-quantized
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
+        rht_col_tensor: Optional[cute.Tensor] = None,  # OUTPUT: flat per-expert NVFP4 colwise-RHT(d_srelu), (M*N,)
+        sfrht_col_tensor: Optional[cute.Tensor] = None,  # OUTPUT: flat per-expert swizzled E4M3 block scales, (M*N/16,)
+        rht_norm_const_tensor: Optional[cute.Tensor] = None,  # INPUT: (1,) f32 global encode scale 2688/post-RHT-amax
+        rht_amax_tensor: Optional[cute.Tensor] = None,  # OUTPUT: (L, 1) f32 per-expert post-RHT amax of the dgrad output d
     ):
         """Execute the backward GEMM.
 
@@ -728,6 +799,22 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
             sfd_col_tensor = cute.make_tensor(sfd_col_tensor.iterator, sfd_col_layout)
             if cutlass.const_expr(self.generate_d_srelu and sfd_col_d_srelu_tensor is not None):
                 sfd_col_d_srelu_tensor = cute.make_tensor(sfd_col_d_srelu_tensor.iterator, sfd_col_layout)
+
+        # gmem store of the recomputed activation (it may also only be staged to smem for the RHT warps)
+        self.store_d_srelu = d_srelu is not None
+        if cutlass.const_expr(self.generate_rht_col and self.store_d_srelu):
+            raise ValueError("generate_rht_col replaces the BF16 activation store: pass d_srelu=None")
+        if cutlass.const_expr(self.generate_rht_col):
+            if cutlass.const_expr(rht_col_tensor is None or sfrht_col_tensor is None or rht_norm_const_tensor is None):
+                raise ValueError("generate_rht_col needs rht_col_tensor, sfrht_col_tensor and rht_norm_const_tensor")
+            if cutlass.const_expr(rht_col_tensor.element_type != cutlass.Float4E2M1FN):
+                raise ValueError("rht_col_tensor must be Float4E2M1FN")
+            if cutlass.const_expr(sfrht_col_tensor.element_type != cutlass.Float8E4M3FN):
+                raise ValueError("sfrht_col_tensor must be Float8E4M3FN")
+        elif cutlass.const_expr(rht_col_tensor is not None or sfrht_col_tensor is not None or rht_norm_const_tensor is not None):
+            raise ValueError("rht_col_tensor / sfrht_col_tensor / rht_norm_const_tensor require generate_rht_col")
+        if cutlass.const_expr((rht_amax_tensor is not None) != self.generate_rht_amax):
+            raise ValueError("rht_amax_tensor must be passed exactly when the kernel was built with generate_rht_amax")
 
         self.generate_amax = amax_tensor is not None
         # self.generate_dbias was set in __init__ (needed at _compute_stages time);
@@ -852,7 +939,7 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         )
         tma_atom_d_srelu = None
         tma_tensor_d_srelu = None
-        if cutlass.const_expr(self.generate_d_srelu):
+        if cutlass.const_expr(self.store_d_srelu):
             tma_atom_d_srelu, tma_tensor_d_srelu = cpasync.make_tiled_tma_atom(
                 cpasync.CopyBulkTensorTileS2GOp(),
                 d_srelu,
@@ -914,6 +1001,8 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
             ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
             acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage * 2]
             c_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_c_stage * 2]
+            if cutlass.const_expr(self.generate_rht_col):
+                pingpong_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_pingpong_stage * 2]
             scheduler: SchedulerStorage
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
@@ -1007,6 +1096,10 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
             self.d_smem_layout_staged,
             self.epi_tile,
             self.sched_params,
+            rht_col_tensor,
+            sfrht_col_tensor,
+            rht_norm_const_tensor,
+            rht_amax_tensor,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1374,6 +1467,10 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         d_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
         epi_tile: cute.Tile,
         sched_params: MoESchedulerParams,
+        mRht_col: Optional[cute.Tensor] = None,
+        mSfRht_col: Optional[cute.Tensor] = None,
+        rht_norm_const_tensor: Optional[cute.Tensor] = None,
+        mAmaxRht: Optional[cute.Tensor] = None,
     ):
         """GPU device kernel for persistent MoE grouped GEMM backward with DSRELU."""
         warp_idx = cute.arch.warp_idx()
@@ -1389,7 +1486,7 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
             cpasync.prefetch_descriptor(tma_atom_d)
             if cutlass.const_expr(self.generate_sfd):
                 cpasync.prefetch_descriptor(tma_atom_d_col)
-            if cutlass.const_expr(self.generate_d_srelu):
+            if cutlass.const_expr(self.store_d_srelu):
                 cpasync.prefetch_descriptor(tma_atom_d_srelu)
 
         if warp_idx == self.epilog_load_tma_id:
@@ -1447,6 +1544,17 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
             consumer_group=c_consumer_group,
             tx_count=self.tma_c_load_bytes,
         )
+
+        if cutlass.const_expr(self.generate_rht_col):
+            # act warps (producers) -> RHT warps (consumers): "the BF16 activation subtile is in sD_srelu"
+            pingpong_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, len(self.epilog_warp_id) * self.threads_per_warp)
+            pingpong_consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, (len(self.rht_warp_id) + len(self.amax_warp_id)) * self.threads_per_warp)
+            pingpong_pipeline = pipeline.PipelineAsync.create(
+                barrier_storage=storage.pingpong_mbar_ptr.data_ptr(),
+                num_stages=self.num_pingpong_stage,
+                producer_group=pingpong_producer_group,
+                consumer_group=pingpong_consumer_group,
+            )
 
         tile_info_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, self.threads_per_warp * 1)
         tile_info_pipeline_consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, self.threads_wo_sched)
@@ -2030,6 +2138,8 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
             epi_ext = self._make_extension(workspace_ptr)
 
             acc_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_acc_stage)
+            if cutlass.const_expr(self.generate_rht_col):
+                pingpong_act_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_pingpong_stage)
             c_pipeline_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_c_stage)
             d_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(self.epilog_warp_id))
             d_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_d_stage, producer_group=d_producer_group)
@@ -2087,7 +2197,7 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
                     epi_tile,
                     sD_col,
                 )
-                if cutlass.const_expr(self.generate_d_srelu):
+                if cutlass.const_expr(self.store_d_srelu):
                     real_d_srelu, _ = epi_ext.get_gmem_tensor("d_srelu", mD_srelu_mnl, padded_offsets, epi_work_tile_info)
                     gD_srelu_mnl_loop = cute.local_tile(real_d_srelu, cute.slice_(self.mma_tiler_d, (None, None, 0)), (None, None, None))
                     tCgD_srelu_loop = thr_mma_epi_loop.partition_C(gD_srelu_mnl_loop)
@@ -2108,7 +2218,7 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
                 bSG_gD_col = bSG_gD_col_partitioned[(None, None, None, *epi_mma_tile_coord)]
                 bSG_gD = cute.group_modes(bSG_gD, 1, cute.rank(bSG_gD))
                 bSG_gD_col = cute.group_modes(bSG_gD_col, 1, cute.rank(bSG_gD_col))
-                if cutlass.const_expr(self.generate_d_srelu):
+                if cutlass.const_expr(self.store_d_srelu):
                     bSG_gD_srelu = bSG_gD_srelu_partitioned[(None, None, None, *epi_mma_tile_coord)]
                     bSG_gD_srelu = cute.group_modes(bSG_gD_srelu, 1, cute.rank(bSG_gD_srelu))
 
@@ -2474,6 +2584,10 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
                             srelu_vec = tiled_copy_r2s.retile(tComputeSrelu).load()
                             tRS_rD_srelu.store(srelu_vec.to(self.d_dtype))
 
+                    if cutlass.const_expr(self.generate_rht_col):
+                        if num_prev_subtiles > 0:
+                            # the RHT warps have loaded the previous subtile out of sD/sD_srelu
+                            _partial_cta_sync(self.epilog_lockstep_barrier)
                     d_buffer = num_prev_subtiles % self.num_d_stage
                     num_prev_subtiles = num_prev_subtiles + 1
                     cute.copy(tiled_copy_r2s, tRS_rD, tRS_sD[(None, None, None, d_buffer)])
@@ -2482,16 +2596,26 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
                     if cutlass.const_expr(self.generate_d_srelu):
                         cute.copy(tiled_copy_r2s, tRS_rD_srelu, tRS_sD_srelu[(None, None, None, d_buffer)])
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    self.epilog_sync_barrier.arrive_and_wait()
-                    if warp_idx == self.epilog_warp_id[0]:
-                        cute.copy(tma_atom_d, bSG_sD[(None, d_buffer)], bSG_gD[(None, real_subtile_idx)])
-                        if cutlass.const_expr(self.generate_sfd):
-                            cute.copy(tma_atom_d_col, bSG_sD_col[(None, d_buffer)], bSG_gD_col[(None, real_subtile_idx)])
-                        if cutlass.const_expr(self.generate_d_srelu):
-                            cute.copy(tma_atom_d_srelu, bSG_sD_srelu[(None, d_buffer)], bSG_gD_srelu[(None, real_subtile_idx)])
-                        d_pipeline.producer_commit()
-                        d_pipeline.producer_acquire()
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    if cutlass.const_expr(not self.generate_rht_col):
+                        # With RHT warps they own the dH1 TMA store: the act warps never wait on it.
+                        self.epilog_sync_barrier.arrive_and_wait()
+                        if warp_idx == self.epilog_warp_id[0]:
+                            cute.copy(tma_atom_d, bSG_sD[(None, d_buffer)], bSG_gD[(None, real_subtile_idx)])
+                            if cutlass.const_expr(self.generate_sfd):
+                                cute.copy(tma_atom_d_col, bSG_sD_col[(None, d_buffer)], bSG_gD_col[(None, real_subtile_idx)])
+                            if cutlass.const_expr(self.store_d_srelu):
+                                cute.copy(tma_atom_d_srelu, bSG_sD_srelu[(None, d_buffer)], bSG_gD_srelu[(None, real_subtile_idx)])
+                            d_pipeline.producer_commit()
+                            d_pipeline.producer_acquire()
+                        self.epilog_sync_barrier.arrive_and_wait()
+
+                    if cutlass.const_expr(self.generate_rht_col):
+                        # sD_srelu[d_buffer] holds this subtile's BF16 activation: signal the RHT warps. They arrive on the
+                        # lockstep barrier once it is in their registers; the wait for that sits in front of the NEXT subtile's
+                        # smem write (below), so it overlaps this subtile's math instead of idling the act warps.
+                        pingpong_pipeline.producer_acquire(pingpong_act_producer_state)
+                        pingpong_pipeline.producer_commit(pingpong_act_producer_state)
+                        pingpong_act_producer_state.advance()
 
                 if cutlass.const_expr(not self.overlapping_accum):
                     with cute.arch.elect_one():
@@ -2532,10 +2656,177 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
                     gAmax = mAmax_tensor[(expert_idx, None)].iterator.llvm_ptr
                     self.amax_reduction_per_warp_and_cta(thread_tile_amax, warp_idx, sAmax, gAmax)
 
+            if cutlass.const_expr(self.generate_rht_col):
+                if num_prev_subtiles > 0:
+                    _partial_cta_sync(self.epilog_lockstep_barrier)  # the RHT warps' arrival for the last subtile
             tmem.relinquish_alloc_permit()
             self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
             d_pipeline.producer_tail()
+            if cutlass.const_expr(self.generate_rht_col):
+                pingpong_pipeline.producer_tail(pingpong_act_producer_state)
+
+        # ==============================================================
+        # RHT warps: colwise 16-token RHT + NVFP4 quantization of the recomputed activation
+        # ==============================================================
+        # Hand-off of the two subtile buffers (num_d_stage = 2; subtile j lives in buffer j % 2) between the act warps and the RHT / amax warps:
+        #   act warps   math of subtile j; epilog_lockstep_barrier sync (j > 0); STS into buffer j % 2; fence.proxy.async; pingpong commit.
+        #   RHT / amax  pingpong wait; LDS out of buffer j % 2 (the RHT warps then issue the dH1 TMA store of sD and wait until the store of
+        #               subtile j - 1 has read its buffer); epilog_lockstep_barrier arrive; use the registers; pingpong release.
+        # The sync of subtile j completes with the arrivals of subtile j - 1 and frees buffer j % 2 = (j - 2) % 2: loaded and used one iteration
+        # earlier, and read by the TMA store of j - 2 (the RHT warps arrive behind that wait). An arrive never frees the buffer its own loads came
+        # from (the next one does), so it may be issued while those loads are in flight. The pingpong release only bounds how far the act warps run
+        # ahead (num_pingpong_stage subtiles): they write a buffer before they acquire its pingpong slot, so it frees no shared memory.
+        # Keep it so: everything a thread loads from a buffer must be used inside the iteration that loaded it (no loaded register live across
+        # the loop back-edge). The compiler schedules that, so re-check the disassembly of these loops after touching them (Rule 11).
+        if cutlass.const_expr(self.generate_rht_col):
+            if warp_idx >= self.rht_warp_id[0] and warp_idx <= self.rht_warp_id[-1] and total_token > 0:
+                epi_tidx = tidx % 128
+                rht_norm_const = rht_norm_const_tensor[0]
+                pingpong_rht_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_pingpong_stage)
+                rht_ext = self._make_extension(workspace_ptr)
+                # The RHT warps issue the dH1 TMA stores from sD (the act warps only stage it).
+                rht_d_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, self.threads_per_warp * len(self.rht_warp_id))
+                rht_d_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_d_stage, producer_group=rht_d_producer_group)
+
+                tile_info = cute.make_rmem_tensor((4,), cutlass.Int32)
+                tile_info_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_tile_stage)
+                tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                for idx in cutlass.range(4, unroll_full=True):
+                    tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                is_valid_tile = tile_info[0] >= cutlass.Int32(0)
+                cute.arch.fence_proxy("async.shared", space="cta")
+                tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                tile_info_consumer_state.advance()
+
+                num_prev_d_subtiles = cutlass.Int32(0)
+                # Mirror the act warps' per-tile subtile-column reversal (overlapping_accum phase): their first tile
+                # runs with acc phase 0 => reversed, then it toggles every tile.
+                rht_reverse = cutlass.Boolean(True)
+                while is_valid_tile:
+                    rht_work_tile_info = MoEWorkTileInfo(
+                        expert_idx=tile_info[0],
+                        tile_m_idx=tile_info[1],
+                        tile_n_idx=tile_info[2],
+                        k_tile_cnt=tile_info[3],
+                    )
+                    rht_tile_n_idx = rht_work_tile_info.tile_n_idx
+                    rht_ext.update_expert_info(padded_offsets, rht_work_tile_info.expert_idx)
+                    # Expert token offset / count (256-aligned, so the divisions by 16 below are exact)
+                    rht_t_off, rht_t_cnt = compute_expert_token_range(padded_offsets, rht_work_tile_info.expert_idx)
+                    # global token row of this thread within the expert, then its 16-token block index
+                    rht_sf_row = rht_work_tile_info.tile_m_idx * self.cta_tile_shape_mnk[0] + epi_tidx
+
+                    # per-expert dH1 gmem tensor and its TMA partition (mirrors the act warps' D setup)
+                    thr_mma_rht_loop = tiled_mma.get_slice(mma_tile_coord_v)
+                    real_d_rht, _ = rht_ext.get_gmem_tensor("d", mD_mnl, padded_offsets, rht_work_tile_info)
+                    gD_rht_loop = cute.local_tile(real_d_rht, cute.slice_(self.mma_tiler_d, (None, None, 0)), (None, None, None))
+                    tCgD_rht_loop = thr_mma_rht_loop.partition_C(gD_rht_loop)
+                    _, bSG_sD_rht, bSG_gD_rht_partitioned = epilog_gmem_copy_and_partition(epi_tidx, tma_atom_d, tCgD_rht_loop, epi_tile, sD)
+                    rht_mma_tile_coord = (
+                        rht_work_tile_info.tile_m_idx // cute.size(tiled_mma.thr_id.shape),
+                        rht_work_tile_info.tile_n_idx,
+                        0,
+                    )
+                    bSG_gD_rht = bSG_gD_rht_partitioned[(None, None, None, *rht_mma_tile_coord)]
+                    bSG_gD_rht = cute.group_modes(bSG_gD_rht, 1, cute.rank(bSG_gD_rht))
+
+                    subtile_cnt_rht = self.cta_tile_shape_mnk[1] // cute.size(self.epi_tile[1])
+                    for subtile_idx in cutlass.range(0, subtile_cnt_rht, 1, unroll=1):
+                        pingpong_pipeline.consumer_wait(pingpong_rht_consumer_state)
+                        d_buffer = num_prev_d_subtiles % self.num_d_stage
+                        real_subtile_idx = subtile_idx
+                        if rht_reverse:
+                            real_subtile_idx = subtile_cnt_rht - 1 - subtile_idx
+                        # Read sD_srelu into registers, then let the act warps overwrite it.
+                        rht_ld = load_colwise_pairs_bf16(sD_srelu, d_buffer, epi_tidx)
+                        # dH1 TMA store. The acquire leaves at most num_d_stage-1 stores in flight, i.e. waits for the one
+                        # that read the stage the act warps write next; every RHT thread waits for that (group barrier)
+                        # before the lockstep arrival tells them the stage is free.
+                        if warp_idx == self.rht_warp_id[0]:
+                            cute.copy(tma_atom_d, bSG_sD_rht[(None, d_buffer)], bSG_gD_rht[(None, real_subtile_idx)])
+                            rht_d_pipeline.producer_commit()
+                            rht_d_pipeline.producer_acquire()
+                        _partial_cta_sync(self.rht_group_barrier)
+                        self.epilog_lockstep_barrier.arrive_unaligned()
+                        hadamard_rmem_colwise_fwht_quant(
+                            rht_ld,
+                            d_buffer,
+                            epi_tidx,
+                            rht_norm_const,
+                            None,
+                            None,
+                            real_subtile_idx * 2 * HADAMARD_SIZE,
+                            cutlass.Float8E4M3FN,
+                            gRht=mRht_col,
+                            seg16=(mD_mnl.shape[1] // HADAMARD_SIZE) * rht_t_off,
+                            pitch16=rht_t_cnt // HADAMARD_SIZE,
+                            feat0=rht_tile_n_idx * self.cta_tile_shape_mnk_d[1],
+                            tok16=(rht_sf_row - epi_tidx) // HADAMARD_SIZE,
+                            gSf=mSfRht_col,
+                        )
+                        pingpong_pipeline.consumer_release(pingpong_rht_consumer_state)
+                        pingpong_rht_consumer_state.advance()
+                        num_prev_d_subtiles = num_prev_d_subtiles + 1
+
+                    rht_reverse = not rht_reverse
+
+                    tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                    for idx in cutlass.range(4, unroll_full=True):
+                        tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                    is_valid_tile = tile_info[0] >= cutlass.Int32(0)
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                    tile_info_consumer_state.advance()
+
+                rht_d_pipeline.producer_tail()
+
+        # ==============================================================
+        # Amax warps: exact post-RHT amax of the dgrad output d (dH1), per expert
+        # ==============================================================
+        if cutlass.const_expr(self.generate_rht_amax):
+            if warp_idx >= self.amax_warp_id[0] and warp_idx <= self.amax_warp_id[-1] and total_token > 0:
+                epi_tidx = tidx % 128
+                pingpong_amax_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_pingpong_stage)
+
+                tile_info = cute.make_rmem_tensor((4,), cutlass.Int32)
+                tile_info_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_tile_stage)
+                tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                for idx in cutlass.range(4, unroll_full=True):
+                    tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                is_valid_tile = tile_info[0] >= cutlass.Int32(0)
+                cute.arch.fence_proxy("async.shared", space="cta")
+                tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                tile_info_consumer_state.advance()
+
+                num_prev_amax_subtiles = cutlass.Int32(0)
+                while is_valid_tile:
+                    amax_expert_idx = tile_info[0]
+                    amax_thread = cutlass.Float32(0.0)
+                    for subtile_idx in cutlass.range(0, self.cta_tile_shape_mnk[1] // cute.size(self.epi_tile[1]), 1, unroll=1):
+                        pingpong_pipeline.consumer_wait(pingpong_amax_consumer_state)
+                        d_buffer = num_prev_amax_subtiles % self.num_d_stage
+                        # the dgrad output tile (dH1) the act warps staged: its post-RHT amax is the global scale of dH1's own
+                        # wgrad quantization. Subtile order does not matter for a max.
+                        dh1_ld = load_colwise_pairs_bf16(sD, d_buffer, epi_tidx)
+                        self.epilog_lockstep_barrier.arrive_unaligned()
+                        amax_thread = fmax(amax_thread, hadamard_rmem_colwise_fwht_amax(dh1_ld))
+                        pingpong_pipeline.consumer_release(pingpong_amax_consumer_state)
+                        pingpong_amax_consumer_state.advance()
+                        num_prev_amax_subtiles = num_prev_amax_subtiles + 1
+
+                    # one atomic per warp and tile: the per-expert amax only grows, so order does not matter
+                    amax_warp = warp_amax_with_nan(amax_thread)
+                    if lane_idx == 0:
+                        _ = atomic_max_float32(ptr=mAmaxRht[(amax_expert_idx, None)].iterator.llvm_ptr, value=amax_warp)
+
+                    tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                    for idx in cutlass.range(4, unroll_full=True):
+                        tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                    is_valid_tile = tile_info[0] >= cutlass.Int32(0)
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                    tile_info_consumer_state.advance()
 
     kernel.set_name_prefix("cudnn")
 
