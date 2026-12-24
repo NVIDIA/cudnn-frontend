@@ -23,7 +23,7 @@ from .helpers import (
 from .mxfp8_ref import compute_ref, compute_ref_backward
 from .random_config import mhas_random_fraction
 from .mhas_fuzz import execute_forward, with_rebind
-from .fp8 import BACKEND_AMAX_O_ISSUE, assert_amax_o, assert_close_fp8_grad, block_scaled_o_sf_dims, p_code_step
+from .fp8 import BACKEND_AMAX_O_ISSUE, assert_amax_o, assert_close_fp8_grad, assert_element_cap, assert_lp_grad, block_scaled_o_sf_dims, p_code_step
 from .fp16 import _apply_plan_pin, _first_visible_keys
 from .softmax_knobs import LN2, prefold_factor
 
@@ -145,12 +145,19 @@ def assert_close_mxfp8_grad(actual, expected, atol, rtol, tag, keys):
     it. This bounded allowance does not attribute an error to a code flip; lifting the cap would require reference
     intermediate evidence. Non-finite values on either side are never allowed.
     """
-    actual_f32, expected_f32 = actual.detach().float(), expected.detach().float()
-    diff = (actual_f32 - expected_f32).abs()
-    ordinary = diff <= atol + rtol * expected_f32.abs()
-    bounded = torch.isfinite(actual_f32) & torch.isfinite(expected_f32) & (ordinary | (diff <= 4 * atol))
-    assert bool(bounded.all()), f"{tag}: gradient error exceeds the ordinary tolerance and 4*atol budget cap ({4 * atol}); max |diff|={diff.max().item()}"
+    assert_element_cap(actual, expected, atol, rtol, 4 * atol, tag)
     assert_close_fp8_grad(actual, expected, atol, rtol, tag=tag, keys=keys)
+
+def assert_mxfp8_bwd_grads(got, emulation, exact, keys, *, atol_frac=2.0**-5, rtol=2.0**-4):
+    """``assert_lp_grad`` on (dQ, dK, dV) for callers with dense real-valued operands: ``atol = atol_frac x max |emulation|``
+    and every element capped at ``4 x atol``.  ``exact`` is ``compute_ref_backward(..., quantize_ds=False, quantize_p=False)``;
+    ``keys`` the (dQ, dK, dV) reduction lengths (s_kv, s_q, s_q).  An all-zero emulation (attn_scale = 0) leaves layer 1 alone:
+    it then requires an all-zero gradient."""
+    for name, x, e, xx, k in zip(("dQ", "dK", "dV"), got, emulation, exact, keys):
+        top = e.detach().float().abs().max().item()
+        atol = atol_frac * top if top > 0 else None
+        assert_lp_grad(x, e, xx, atol, rtol, tag=name, keys=k, element_cap=None if atol is None else 4 * atol)
+
 
 def assert_o_within_one_p_code_flip(o_cmp, o_ref, atol, rtol, *, v_absmax, torch_itype, tag):
     """Magnitude cap for the budgeted O compare (assert_close_fp8_grad): its element-count branch admits a few elements
@@ -1503,30 +1510,34 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
 
 
         if not perf:
-            dQ_ref, dK_ref, dV_ref, dSink_token_ref = compute_ref_backward(
-                q_fp8_d, q_fp8_s, k_fp8_d, k_fp8_s, v_fp8_d,
-                o_f16, dO_f16, dO_fp8_d, dO_fp8_s,
-                attn_scale_ref,
-                sf_q_d_ref, sf_q_s_ref, sf_k_d_ref, sf_k_s_ref, sf_v_d_ref,
-                sf_dO_d_ref, sf_dO_s_ref,
-                torch_itype=torch_itype, torch_otype=torch_otype,
-                left_bound=left_bound, right_bound=right_bound, diag_align=diag_align,
-                sink_token=sink_token_gpu,
-                # stats_bwd is what the backward graph is fed, so use it here too.
-                stats=stats_bwd,
-            )
+            def reference_backward(**exact):
+                return compute_ref_backward(
+                    q_fp8_d, q_fp8_s, k_fp8_d, k_fp8_s, v_fp8_d,
+                    o_f16, dO_f16, dO_fp8_d, dO_fp8_s,
+                    attn_scale_ref,
+                    sf_q_d_ref, sf_q_s_ref, sf_k_d_ref, sf_k_s_ref, sf_v_d_ref,
+                    sf_dO_d_ref, sf_dO_s_ref,
+                    torch_itype=torch_itype, torch_otype=torch_otype,
+                    left_bound=left_bound, right_bound=right_bound, diag_align=diag_align,
+                    sink_token=sink_token_gpu,
+                    # stats_bwd is what the backward graph is fed, so use it here too.
+                    stats=stats_bwd, **exact,
+                )
 
-            for actual, expected, name, keys in (
-                (dQ_gpu, dQ_ref, "dQ", s_kv),
-                (dK_gpu, dK_ref, "dK", s_qo),
-                (dV_gpu, dV_ref, "dV", s_qo),
+            dQ_ref, dK_ref, dV_ref, dSink_token_ref = reference_backward()
+            exact_refs = reference_backward(quantize_ds=False, quantize_p=False)[:3]
+
+            for actual, expected, exact, name, keys in (
+                (dQ_gpu, dQ_ref, exact_refs[0], "dQ", s_kv),
+                (dK_gpu, dK_ref, exact_refs[1], "dK", s_qo),
+                (dV_gpu, dV_ref, exact_refs[2], "dV", s_qo),
             ):
                 # dV carries the largest magnitudes, so it needs one wider step than fp8.  The kernel and
                 # the reference round P and dS to E4M3 independently; a value on a code midpoint moves the
                 # d-row it feeds by one code step times the operand (assert_close_fp8_grad), e.g. one dS
                 # flip against a constant |Q| = 16 column shifted a whole dK row by 0.25 on SM103
                 # (bprop.mxfp8.dense test236).
-                assert_close_mxfp8_grad(actual, expected, 0.125, 0.20, tag=name, keys=keys)
+                assert_lp_grad(actual, expected, exact, 0.125, 0.20, tag=name, keys=keys, element_cap=4 * 0.125)
 
             if with_sink_token and dSink_token_ref is not None:
                 dSink_err = compare_tensors(dSink_token_gpu, dSink_token_ref, 0.08, 0.20, "dSink_token")

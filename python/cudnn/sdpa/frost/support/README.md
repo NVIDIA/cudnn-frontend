@@ -13,11 +13,11 @@ features.** It means this new reference has not yet been checked for that scope.
 
 | Architecture | Current reference | Documentation coverage |
 |---|---|---|
-| SM80 (cc 8.0; cc 8.6 within the shared-memory budget; cc 8.9 forward) | [SM80 support](sm80.md) | FP16/BF16 forward and backward implementation identities and the cc 8.6 / 8.9 shared-memory budget documented; full backward feature reference pending |
-| SM89 (cc 8.9) | [SM89 support](sm89.md) | FP16/BF16 backward fixed-body identities and inherited feature scope documented; forward served by the SM80 rows |
-| SM90 (cc 9.0) | [SM90 support](sm90.md) | Forward including pinned multi-Q THD overrides and the FP16/BF16 D64/D128/D192-V128/D256 backward chain documented |
-| SM100 / SM103 (cc 10.0 / 10.3) and Thor (SM110, cc 11.0) | [SM100 / SM103 support](sm100.md) | Thor admission, forward and FP16/BF16 D64/D128 recompute/pair/accumulation, D192/V128 accumulation, D192/V128–D256 two-by-two and D264–D512 half backward documented, plus D256 per-tensor FP8 backward on SM100/SM103; other backward paths pending migration |
-| SM107 (cc 10.7) | [SM107 support](sm107.md) | Forward, shared D64/D128 recompute and D128 accumulation, native D192/V128, D256 and D264–D512 half backward, plus native per-tensor FP8 and MXFP8 backward documented; shared quantized feature reference pending |
+| SM80 (cc 8.0; cc 8.6 and cc 8.9 forward) | [SM80 support](sm80.md) | FP16/BF16 forward and backward implementation identities, the cc 8.6 / 8.9 shared-memory budget and the D264–D576 wide backward on cc 8.0 documented; full backward feature reference pending |
+| SM89 (cc 8.9; cc 8.6 backward) | [SM89 support](sm89.md) | FP16/BF16 backward fixed-body identities, inherited feature scope and the D264–D576 wide backward documented; forward served by the SM80 rows |
+| SM90 (cc 9.0) | [SM90 support](sm90.md) | Forward including pinned multi-Q THD overrides, the FP16/BF16 D64/D128/D192-V128/D256 backward chain and the two-subgroup backward through D576 documented |
+| SM100 / SM103 (cc 10.0 / 10.3) and Thor (SM110, cc 11.0) | [SM100 / SM103 support](sm100.md) | Thor admission, forward and FP16/BF16 D64/D128 recompute/pair/accumulation, D192/V128 accumulation, D192/V128–D256 two-by-two, D264–D512 and D520–D576 half backward documented, plus D256 per-tensor FP8 backward on SM100/SM103; other backward paths pending migration |
+| SM107 (cc 10.7) | [SM107 support](sm107.md) | Forward, shared D64/D128 recompute and D128 accumulation, native D192/V128, D256 and D264–D512 half backward, the shared D520–D576 row, the D256-geometry head-pair envelope, plus native per-tensor FP8 and MXFP8 backward documented; shared quantized feature reference pending |
 | SM120 / SM121 (cc 12.0, 12.1) | [SM120 support](sm120.md) | Forward and backward implementation identities documented; full backward feature reference pending |
 
 For a pending section, consult the registered [forward](../../fwd/engines.py) and
@@ -65,9 +65,10 @@ sequence, so it is not batch-isolated. The pass reads O and dO once more and add
 use their declared strides; THD ports are addressed at their bound ragged offsets, so gaps between sequences are not
 read.
 
-Rows: SM90 **20634**, SM100/SM103 **20607** and **20629**, SM107 **20629**, **20632**, **20633** and **20610** on every
-sink graph (`dsink_pass="always"`); SM80 and SM89 (all bodies) under `use_deterministic_algorithm` only
-(`"deterministic"`): without it their chain keeps its own dSink, one atomic per batch and head. The SM120 rows compute
+Rows: SM90 **20634**, SM100/SM103 **20607** and **20629**, SM107 **20629**, **20632**, **20633**, **20610** and **20638** on every
+sink graph (`dsink_pass="always"`); SM80 and SM89 (all bodies), and the SM80 two-subgroup body on SM90 (**20639**) and
+SM100 / SM103 / SM107 (**20640**), under `use_deterministic_algorithm` only (`"deterministic"`): without it their chain
+keeps its own dSink, one atomic per batch and head. The SM120 rows compute
 dSink in their own fixed-order chain. Detectors:
 [test_sdpa_bwd_dsink_repeat.py](../../../../../test/python/sdpa/frost/test_sdpa_bwd_dsink_repeat.py) (every FROST
 deterministic sink plan: FP64 dSink and bitwise replay, THD with gaps) and the sink cells of
@@ -78,10 +79,15 @@ every FROST engine its no-sink twin is offered).
 
 A pass-by-value `attn_scale` has no value at plan time, so plan selection cannot route on its sign: each architecture
 page states which rows serve a runtime value <= 0, and execute refuses it on the others with a `ValueError` naming
-`attn_scale`. Backend plans follow the same contract. From cuDNN 9.30.0, the engines that fold the scale into the softmax
+`attn_scale`. When an offered row whose plans all serve any sign admits the same graph, the error names it. No FROST
+forward row serves a runtime value <= 0 on SM80, SM120 or SM90 dense graphs (20541 serves it on THD). On SM107 below
+D512 only `sdpa_fwd_sm107_shared_d256_lookahead` / 20570 does, and only on the plans that load the SM100 D256 lookahead
+body (paged THD, or nonpaged THD with split-KV); the native `sdpa_fwd_sm107_d256_lookahead` / 20557 refuses it, and the
+error does not name 20570 ([SM107](sm107.md#runtime-attn_scale)). Bind the scale as a constant there. Backend plans
+follow the same contract. From cuDNN 9.30.0, the engines that fold the scale into the softmax
 decline a constant scale <= 0 at build, and FROST serves it; they reject a runtime one at execute ("SDPA requires a finite,
-positive attention scale"), and the frontend raises the same `ValueError` from exactly that rejection. Earlier backends,
-including early 9.30.0 builds, compute NaN or wrong values. The SM80 forward backend engines 1 and 8 serve any sign. Detector:
+positive attention scale"), and the frontend raises the same `ValueError` from exactly that rejection. Earlier backends
+compute NaN or wrong values. The SM80 forward backend engines 1 and 8 serve any sign. Detector:
 `test_sdpa_backend_runtime_scale.py`.
 
 ## Compile target on a host with different GPUs
@@ -102,6 +108,17 @@ Detectors: `test_dsl_target_error_names_a_device_zero_of_another_part` and
 `test/python/core/test_device_info.py`, and
 `test_every_row_declines_when_the_dsl_targets_another_part` in
 `test_band_capabilities.py`.
+
+On a cc 10.7 device the compiler the installed CuTe DSL is bound to must be
+CUDA 13.4 or newer; an older one has no target for that part. Every forward
+and backward FROST row then declines before compilation, with a reason that
+names both versions; backend plans are unaffected.
+`cudnn.frost.cutedsl_runtime_available((10, 7))` reads False there.
+Enforcement: `cutedsl_compiler_requirement_error` in
+[frost/buffers.py](../../../frost/buffers.py), read by the same two checks
+and by the probe.
+Detector: `test_cc_10_7_plans_need_a_dsl_compiler_with_the_target` in
+`test_sdpa_sm8x_sm110_parts.py`.
 
 ## Forward band bound limit
 

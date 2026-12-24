@@ -8,9 +8,9 @@ The functions of the file run here on recording stand-ins for the blocks.  A sta
 fresh tensors, as many as the block has results, and keeps the call with its operands.
 
 * The calls -- block, layer or pass, call site, order -- against the lists of the file (``step_calls``, ``pass_calls``,
-  ``STEP_LAYER``, ``PROMPT_LAYER``, ``DRAFT_BODY``, ``DRAFT_HEAD``) and against what the model, its prompt pass and the
-  drafter hand a plan and the kernel check (``wiring()``, ``sites()``, ``calls()``), for layer orders from one layer of
-  either kind to the published 64.
+  ``STEP_LAYER``, ``PROMPT_LAYER``, ``DRAFT_BODY``, ``DRAFT_HEAD``, ``DRAFT_WRITE``) and against what the model, its
+  prompt pass and the drafter hand a plan and the kernel check (``wiring()``, ``sites()``, ``calls()``), for layer
+  orders from one layer of either kind to the published 64.
 * The operand flow, written here from the architecture: which result feeds which call, by identity, and where a function
   takes a view, that it is a view of the result it is taken from.
 * What a function of the file does with a tensor.  Every tensor of a run is of a class that notes each torch function
@@ -19,9 +19,9 @@ fresh tensors, as many as the block has results, and keeps the call with its ope
   comparison) raise.  A view is held to stand in the memory of the tensor it is taken from: an index that is a list of
   host integers gathers a copy, and raises.  A layer's state is an object whose every attribute raises: it is handed on,
   not looked into.
-* What stays in the classes: ``QwenDense.step``, ``QwenDense.prompt_pass`` and the drafter's ``body``, ``propose`` and
-  ``draft`` make the calls of the wiring functions on the views of the state they name, refuse in front of the first
-  call, and keep the state's books behind the last one.
+* What stays in the classes: ``QwenDense.step``, ``QwenDense.prompt_pass`` and the drafter's ``body``, ``propose``,
+  ``draft`` and ``write`` make the calls of the wiring functions on the views of the state they name, refuse in front
+  of the first call, and keep the state's books behind the last one.
 
 No GPU, no weights, no checkpoint."""
 
@@ -452,6 +452,34 @@ def _hold_pass(calls, weights, cache, params, hidden, ids, position, index):
     return last.results[1]
 
 
+def _hold_write(calls, weights, cache, params, hidden, ids, position):
+    """The six calls of the drafter's cache write behind a prompt pass, read off ``calls``: what each is handed, under pass
+    0, to the preparation that writes the cache -- and no call behind it."""
+    from model_samples.providers import ROW_QUANT
+
+    def made(block):
+        call = next(calls)
+        assert (call.block, call.layer) == (block, 0)
+        return call
+
+    copies = weights.copies
+    embedding = made("draft.embedding")
+    _same(embedding.operands, (ids, weights.embedding), "the embedding of the tokens that follow the rows")
+    joint = made("draft.pre_fc_norm")
+    _same(joint.operands, (embedding.results, hidden, weights.pre_fc_norm_embedding, weights.pre_fc_norm_hidden, ROW_QUANT), "the two norms")
+    stream = made("draft.projection")
+    _same(stream.operands, (joint.results, copies["fc"], "fc"), "the first multiply")
+    first = made("draft.norm_quantize")
+    _same(first.operands, (stream.results, None, weights.input_norm, ROW_QUANT, "input"), "the first multiply's rows are the stream, no add")
+    qkv = made("draft.projection")
+    _same(qkv.operands, (first.results[0], copies["qkv"], "qkv"), "the in-projection")
+    prepare = made("draft.attention.prepare")
+    view = prepare.operands[1]
+    _same(prepare.operands, (qkv.results, view, position, params), "the preparation, which writes the cache")
+    assert view is not cache and view.k is cache.k and view.v is cache.v and view.tokens == hidden.shape[0] // cache.k.shape[0]
+    assert next(calls, None) is None, "no call behind the write of the cache: a prompt position has no proposal"
+
+
 def _hold_head(calls, weights, index):
     """The three calls of the head of draft pass ``index``, read off ``calls``.  -> the rows it was handed and the ids it chose."""
 
@@ -644,6 +672,36 @@ def test_every_pass_of_a_draft_step_is_handed_the_pass_before_it():
             assert not cache.k.any() and cache.tokens == 1, "the cache handed in keeps its own count"
 
 
+def test_the_calls_of_a_draft_write_are_the_calls_of_a_draft_pass_up_to_its_cache_write():
+    """``wiring.draft_write`` on stand-in blocks, for one and two sequences and one to five rows per sequence: its calls --
+    block, call site, order -- are ``DRAFT_WRITE``, which is ``DRAFT_BODY`` from its first call to the one that writes
+    the cache, six calls and the drafter's ``write_calls()``; each is handed what ``wiring.draft_pass`` hands the same
+    call of pass 0 -- the tokens' embedding, the rows it is handed, the two multiplies and the norm between them, the
+    cache as a view of the call's own rows per sequence at the call's position; and it hands nothing back.  A row
+    count is all it reads of a tensor."""
+    from model_samples.qwen_dense import QwenDenseDrafter, wiring
+
+    def sited(calls):
+        return tuple((call.block, call.operands[-1] if call.block in SITED else "") for call in calls)
+
+    written = wiring.DRAFT_BODY.index(("draft.attention.prepare", ""))
+    assert wiring.DRAFT_WRITE == wiring.DRAFT_BODY[: written + 1] and len(wiring.DRAFT_WRITE) == 6
+    assert wiring.DRAFT_BODY.count(("draft.attention.prepare", "")) == 1, "one call of a pass writes the cache"
+    assert QwenDenseDrafter.seeded(_tiny_model(), seed=5).write_calls() == 6
+    weights, params = _drafter_weights(), Handed("the operands of the drafter's attention layer")
+    for sequences, tokens in ((1, 1), (1, 5), (2, 3)):
+        cache, blocks = _cache(sequences), Blocks()
+        hidden, ids = _tensor(sequences * tokens, 4, dtype=torch.bfloat16), _ids(sequences * tokens)
+        returned, applied = _run(wiring.draft_write, blocks, weights, cache, params, hidden, ids, 5)
+        assert returned is None and set(applied) == {"shape.__get__"}
+        assert sited(blocks.calls) == wiring.DRAFT_WRITE
+        _hold_write(iter(blocks.calls), weights, cache, params, hidden, ids, 5)
+        whole = Blocks()
+        wiring.draft_pass(whole, weights, cache, params, hidden, ids, 5)
+        assert sited(whole.calls)[: written + 1] == sited(blocks.calls), "the calls a pass makes up to its cache write"
+        assert not cache.k.any() and cache.tokens == 1, "the cache handed in keeps its own count"
+
+
 # ---------------------------------------------------------------------- what the stand-ins catch
 def test_the_tensors_of_a_run_raise_for_a_read_back_and_a_branch():
     """The class the tensors of these runs are of.  Under the watch a row count, a view and a ``stack`` go through and are
@@ -777,6 +835,93 @@ def test_the_models_prompt_pass_hands_the_wiring_the_layers_of_token_0_and_moves
     several = DecodeState(kinds, 2, 16, model.state_shapes(), "cpu", tokens=3)
     hold(run(several, 4), several, several.decode_layers, 0, 4)
     assert all(first is not whole for first, whole in zip(several.decode_layers, several.layers))
+
+
+def test_the_models_prompt_pass_hands_back_the_final_norm_rows_of_every_row_where_asked():
+    """``QwenDense.prompt_pass(every_row=True)`` on stand-in blocks: a third result, the final-norm rows of every row of the
+    pass as ``wiring.prompt_pass`` made them -- the tensor itself, no copy and no buffer of the state --, beside the
+    two results and the books of a pass that was not asked.  The state's one row per sequence is a copy of the last
+    row of every sequence of it, so the rows of a pass stay what they were while the next pass writes the state."""
+    from model_samples.state import DecodeState
+
+    model = _tiny_model()
+    kinds = model.geometry.layer_kinds
+    weights, columns = _weights(kinds)
+    state = DecodeState(kinds, 2, 16, model.state_shapes(), "cpu")
+    kept = []
+    for position, tokens in ((0, 5), (5, 2), (7, 3)):
+        blocks, ids = Blocks(columns), _ids(2 * tokens)
+        returned = model.prompt_pass(blocks, weights, state, ids, tokens, every_row=True)
+        assert len(returned) == 3
+        chosen, logit_rows, normed = _hold_prompt(blocks.calls, weights, state.layers, state.slot_ids, position, ids, tokens)
+        assert returned[0] is chosen and returned[1] is logit_rows and returned[2] is normed, "the wiring's own three results"
+        assert tuple(normed.shape) == (2 * tokens, 4) and state.hidden is state.pass_hidden and not _is_view(state.hidden, normed)
+        assert torch.equal(state.hidden, normed.reshape(2, tokens, -1)[:, -1]) and state.position == position + tokens
+        kept.append((normed, normed.clone()))
+    assert all(torch.equal(rows, copy) for rows, copy in kept), "a later pass wrote the state's buffer, not the rows of an earlier one"
+    blocks = Blocks(columns)
+    assert len(model.prompt_pass(blocks, weights, state, _ids(4), 2)) == 2, "two results where the rows are not asked for"
+
+
+def test_the_drafters_write_refuses_in_front_of_the_first_call_and_calls_the_wiring():
+    """``QwenDenseDrafter.write`` on stand-in blocks: its calls are the six of ``wiring.draft_write``, with the same flow and
+    the attention operands of the drafter's widths and the load's two norm weights; it hands nothing back.  What it
+    cannot take is refused in front of the first call, in the sentences of ``body``: rows that are not a whole number
+    per sequence, ids that are not one per row, a call that would write past the cache, a load without its copies.
+    A pool of pages is taken at the rows of a part, which its tables hold no rows for: the call hands its last block
+    the pool at that count (``for_write``), where a pass at the same rows is refused by the cache."""
+    from model_samples.qwen_dense import QwenDenseDrafter
+    from model_samples.state import PagedKvCache
+
+    drafter = QwenDenseDrafter.seeded(_tiny_model(), seed=5)
+    g = drafter.geometry
+    weights, cache = _drafter_weights(), _cache(2, capacity=16)
+    hidden, ids = _tensor(6, 4, dtype=torch.bfloat16), _ids(6)
+    blocks = Blocks()
+    returned, _ = _run(drafter.write, blocks, weights, cache, hidden, ids, 4)
+    assert returned is None and len(blocks.calls) == drafter.write_calls() == 6
+    params = blocks.calls[-1].operands[3]
+    assert (params.heads, params.kv_heads, params.head_dim, params.rotary_dim, params.rope_theta) == (
+        g.attn_heads,
+        g.attn_kv_heads,
+        g.attn_head_dim,
+        g.rotary_dim,
+        g.rope_theta,
+    )
+    assert params.q_norm is weights.q_norm and params.k_norm is weights.k_norm
+    _hold_write(iter(blocks.calls), weights, cache, params, hidden, ids, 4)
+
+    refused = Blocks()
+    writes = {
+        "rows": ((hidden[:5], ids[:5], 4), "rows per sequence"),
+        "ids": ((hidden, ids[:5], 4), "one id per row"),
+        "a position in front of the cache": ((hidden, ids, -1), "this pass writes"),
+        "a position behind the cache": ((hidden, ids, 14), "this pass writes"),
+    }
+    for what, (arguments, sentence) in writes.items():
+        with pytest.raises(ValueError, match=sentence):
+            drafter.write(refused, weights, cache, *arguments)
+        assert refused.calls == [], what
+    without = SimpleNamespace(**{**vars(weights), "copies": None})
+    with pytest.raises(ValueError, match="copies=True") as error:
+        drafter.write(refused, without, cache, hidden, ids, 4)
+    with pytest.raises(ValueError, match="copies=True") as of_body:
+        drafter.body(refused, without, cache, hidden, ids, 4)
+    assert str(error.value) == str(of_body.value) and refused.calls == [], "a load without its copies: the body's sentence, and no block ran"
+    # a pool of pages has the tables of a step's two row counts.  The call writes through the accessors of the cache and takes
+    # the pool at the rows of a part without them: the same six calls, the last handed that pool at 3 positions per
+    # sequence.  A pass, whose blocks may read the tables, is refused at those rows by the cache, in front of its first call
+    pool = drafter.state(2, 16, "cpu", tokens=4, page=8)
+    assert isinstance(pool, PagedKvCache)
+    paged = Blocks()
+    returned, _ = _run(drafter.write, paged, weights, pool, hidden, ids, 4)
+    assert returned is None and [call.block for call in paged.calls] == [call.block for call in blocks.calls]
+    view = paged.calls[-1].operands[1]
+    assert isinstance(view, PagedKvCache) and view is not pool and (view.pool is pool.pool, view.table is pool.table) == (True, True)
+    assert (view.tokens, view.tabled, pool.tokens, pool.tabled) == (3, False, 4, True)
+    with pytest.raises(ValueError, match="of passes of 4 tokens per sequence and of 1; a pass of 3 was handed it"):
+        drafter.body(refused, weights, pool, hidden, ids, 4)
+    assert refused.calls == []
 
 
 def test_the_drafters_passes_refuse_in_front_of_the_first_call_and_call_the_wiring():
