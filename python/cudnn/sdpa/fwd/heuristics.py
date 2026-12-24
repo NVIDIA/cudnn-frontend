@@ -4821,7 +4821,7 @@ def select_sm100_small_fp8_geometry(facts, knobs):
 
 def select_sm107_small_fp8_geometry(facts, knobs):
     """Resolve the Rubin native / swap-AB choice before fixed lowering: swap-AB where every live row fits an eight-column unit
-    (supports_dense_fp8_swap_ab, a NATURAL set) or, past eight packed rows of a paged D128 graph without a window, a unit of the
+    (supports_dense_fp8_swap_ab, a NATURAL set) or, past eight packed rows of a paged D128 graph, a unit of the
     shared tile (d128_tile, any set's scheduler, as on SM100)."""
     from .kernels.sm107.d128_fp8_multi_q.contract import Geometry as MultiQ
     from .kernels.sm107.d128_fp8_swap_ab.contract import geometry as swap_geometry, mismatch as swap_mismatch
@@ -4844,7 +4844,6 @@ def select_sm107_small_fp8_geometry(facts, knobs):
         and not facts.thd
         and (knobs.pack_gqa or facts.h_q == facts.h_kv)
         and rows > 8
-        and facts.window_left is None
         and d128_tile(rows, group, facts.device_cc) is not None
     )
     dense_unit = supports_dense_fp8_swap_ab(

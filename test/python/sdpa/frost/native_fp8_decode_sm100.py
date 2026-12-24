@@ -325,6 +325,40 @@ def test_d128_wide_rows_take_swap_ab(sq, group, b, kh, n_q, monkeypatch):
     assert (mod.N_Q, mod.COLS) == (n_q, 16)
 
 
+@pytest.mark.parametrize(
+    "sq,group,window,split",
+    [(4, 8, None, 1), (8, 8, None, 4), (4, 8, 511, 1), (8, 8, 2, 4), (4, 10, 1023, 4), (8, 10, 1023, 1), (2, 8, 73, 1)],
+    ids=["r32", "r64-split4", "r32-w511", "r64-w2-split4", "r40-w1023-split4", "r80-w1023", "r16-w73"],
+)
+def test_d128_wide_rows_take_swap_ab_cc107(sq, group, window, split, monkeypatch):
+    """Past eight packed rows the cc 10.7 paged D128 graph route takes the swap-AB tile, with or without a sliding window (the
+    tile masks the window per row and skips the pages before it), against the FP64 reference."""
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("the cc 10.7 paged D128 route")
+    loaded = _observe_loader(monkeypatch)
+    lens = [2049, 700, 0, 33]
+    paged._run_graph_fp8(
+        len(lens),
+        2 * group,
+        2,
+        128,
+        16,
+        (2049 + 15) // 16,
+        lens,
+        False,
+        in_key="e4m3",
+        out_dt=torch.bfloat16,
+        s_q=sq,
+        q_lens=[sq, sq - 1, 0, sq],
+        causal="bottom_right",
+        window_left=window,
+        explicit_pack=True,
+        explicit_split=split,
+        explicit_cga=1,
+    )
+    assert loaded[-1].__file__.endswith("sm100/d128_fp8_swap_ab/kernel.py"), loaded[-1].__file__
+
+
 @pytest.mark.parametrize("split", [1, 4])
 def test_d128_body64_folds_a_sink(split, monkeypatch):
     """The 64-row body (33-64 packed rows past the small-launch bound) folds an unsplit graph's sink in its epilogue and leaves

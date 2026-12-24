@@ -604,9 +604,9 @@ def test_sm107_fp8_paged_decode_placement_structure():
 
 @pytest.mark.L0
 def test_sm107_fp8_paged_d128_q1_placement_structure():
-    """cc 10.7 per-tensor FP8 paged d128 single-row decode: a packed group up to the module's bound leads at any cache length and unit
-    count, with a window only up to eight rows (the swap-AB route's window bound); MHA and wider groups keep the backend; a sink takes
-    the verdict of the same graph without it. This pins the gate's structure, not a measured boundary."""
+    """cc 10.7 per-tensor FP8 paged d128 single-row decode: a packed group up to the module's bound leads at any cache length, unit
+    count and window; MHA and wider groups keep the backend; a sink takes the verdict of the same graph without it. This pins the
+    gate's structure, not a measured boundary."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107_fp8")
@@ -622,7 +622,7 @@ def test_sm107_fp8_paged_d128_q1_placement_structure():
     for group in (2, 5, hi):
         for units, s_kv in ((1, 1024), (sms - 1, 1024), (sms, 4096), (4 * sms, 65536)):
             assert place(units, s_kv, group=group) == L, (group, units, s_kv)
-            assert place(units, s_kv, group=group, window_left=511) == (L if group <= 8 else T), (group, units, s_kv)
+            assert place(units, s_kv, group=group, window_left=511) == L, (group, units, s_kv)
     assert [place(sms - 1, 4096, group=g) for g in (1, 2 * hi)] == [T, T]
     for units, s_kv in ((sms - 1, 1024), (1, 65536)):
         assert place(units, s_kv, has_sink=True) == place(units, s_kv), (units, s_kv)

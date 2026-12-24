@@ -490,8 +490,7 @@ and the backend has no plan for one row -> LEAD; the hold-out never fell behind 
 
 Paged d64 / d128 / d256 decode / MTP (``_fp8_paged_decode``, studies f5h_paged_fp8kv_place_20261130 and
 f5h2_rubin_fp8_mtp_units_20261201, numbers in the PRs): d256 LEADs; d64 LEADs where the row packs a GQA group whole; d128 LEADs
-packed at s_q > 1, and at S_q 1 for groups up to ``SM107_FP8_PAGED_D128_MAX_GROUP`` at any cache length and unit count, a window
-only up to eight rows, where the swap-AB route ends (study
+packed at s_q > 1, and at S_q 1 for groups up to ``SM107_FP8_PAGED_D128_MAX_GROUP`` at any cache length and unit count (study
 sm107_fp8_paged_d128_place_20261222: the swap-AB tiles by packed rows against eng18 on cuDNN 9.30, every FlashInfer cell the
 earlier unit, group and short-cache bounds kept on the backend; FROST was faster on each); the 9.24 backend builds no plan for
 these graphs, so FROST runs them either way.
@@ -2013,7 +2012,7 @@ def _fp8_paged_decode(facts, sink: bool = False, half_o: bool = False) -> bool:
 
 def _sm107_fp8_paged_decode_leads(caps: Capabilities, facts) -> bool:
     """cc 10.7 per-tensor FP8 paged decode / MTP (module docstring, "SM107 per-tensor FP8 row"): d256 leads; d64 / d128 lead
-    where the row packs a GQA group whole, d128 at s_q == 1 for groups up to SM107_FP8_PAGED_D128_MAX_GROUP (windowed up to 8), with or without a sink;
+    where the row packs a GQA group whole, d128 at s_q == 1 for groups up to SM107_FP8_PAGED_D128_MAX_GROUP, with or without a sink;
     d512 leads for GQA without a window."""
     if facts.device_cc != (10, 7) or not _fp8_paged_decode(facts, sink=True, half_o=True):
         return False
@@ -2028,8 +2027,6 @@ def _sm107_fp8_paged_decode_leads(caps: Capabilities, facts) -> bool:
         return False
     if heads == (128, 128) and facts.s_q == 1 and group > SM107_FP8_PAGED_D128_MAX_GROUP:
         return False
-    if heads == (128, 128) and facts.s_q == 1 and facts.window_left is not None and group > 8:
-        return False  # a window rides the swap-AB route only up to eight rows; multi-Q trails eng18 there
     from .heuristics import _pack_gqa_eligible, _pack_gqa_group
 
     return _pack_gqa_group(caps, facts, 128, _pack_gqa_eligible(caps, facts, 128)) == group
