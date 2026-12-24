@@ -10,7 +10,6 @@ from cuda.bindings import driver as _cuda_driver
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached
 from cudnn.sdpa.fwd.kernels.sm100.split_combine import _host_ptr_packed
-from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
 
 
 @cute.jit
@@ -172,7 +171,7 @@ def host_independent_kv(
         # the split path (the fp32 partials bypass the gated epilogue) -- the no-gate pair, as the prepared binders fill it.
         args += (None, (cutlass.Int64(0),) * 3)
     if cutlass.const_expr(paged_v_hnd is not None):
-        # Native D576 accepts independently laid-out K and V pools/tables.
+        # Single-Q and native D576 accept independently laid-out K and V pools and tables.
         args += (paged_v_hnd, table_v_strides)
     # `stream` BY KEYWORD: the kernel host's `stream` is its last, defaulted slot; the keyword keeps it there whatever a host appends
     # ahead of it.
@@ -214,11 +213,9 @@ def host_independent_kv(
         cutlass.Int32(b),
     )
     if cutlass.const_expr(device_splits):
-        if n_splits <= cutlass.Int32(0):
-            # The kernel's chosen count lives in the word after the partial Stats; the combine branches on it.
-            _combine(*combine[:5], cutlass.Int32(DEVICE_SPLIT_MAX), *combine[6:], -1, count_ptr)
-        else:
-            _combine(*combine, None)
+        # One reducer serves the entire device-split plan. Pass the launch count through.
+        # A nonpositive count asks the reducer to read the count published by attention.
+        _combine(*combine, -1, count_ptr)
     elif cutlass.const_expr(runtime_splits):
         _combine(*combine, None)
     else:
