@@ -8963,19 +8963,36 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self.flavor_d_qk, self.flavor_d_v = _SM80_FLAVOR_DIMS[self.flavor]
         _, num_warps_default, _ = _SM80_FLAVOR_KNOBS[self.flavor]
         # The shared rule (the split-KV model reads it too); explicit TILE_M requests stay intact.
-        tile_m_default = _sm80_config.default_tile_m(d_qk, d_v, s_qo, self.thd)
+        wide = self.flavor in ("wide512", "mla576")
+        smem_budget = smem_budget_bytes(self._device_cc)
+        per_wave = None
+        if wide:
+            from cudnn._device import device_info
+
+            sms, smem_per_sm = _device_sm_count(device), device_info(_thd_cache_key(device)).shared_memory_per_multiprocessor
+
+            def per_wave(tile_m, tile_n):
+                return sms * (smem_per_sm // _sm80_config.prefill_smem_bytes(self.flavor_d_qk, self.flavor_d_v, tile_m, tile_n))
+
+        tile_m_default = _sm80_config.default_tile_m(
+            d_qk, d_v, s_qo, self.thd, h_qo // h_kv if self.pack_gqa else 1, units=b * h_kv * self.split_kv, ctas_per_wave=per_wave
+        )
+        if wide and smem_budget is not None and _sm80_config.prefill_smem_bytes(self.flavor_d_qk, self.flavor_d_v, tile_m_default, 16) > smem_budget:
+            tile_m_default = _SM80_FLAVOR_KNOBS[self.flavor][0]
         self.kernel_tile_m = tile_m_default if self.tile_m is None else int(self.tile_m)
         self.kernel_num_warps = 4 if self.flavor in ("llama", "dsv3", "d192", "qwen") and self.kernel_tile_m == 64 else num_warps_default
-        if self.flavor not in ("wide512", "mla576") and self.kernel_tile_m in (16, 32):
+        if not wide and self.kernel_tile_m in (16, 32):
             self.kernel_num_warps = self.kernel_tile_m // 16
+        if wide:
+            # Two warps split each 16-row slab's V columns.
+            self.kernel_num_warps = self.kernel_tile_m // 8
         # Shared with the split-KV planner, like the Q tile.
         tile_n_default = _sm80_config.default_tile_n(d_qk, d_v, s_qo, self.thd, self.kernel_tile_m)
         self.kernel_tile_n = tile_n_default if self.tile_n is None else int(self.tile_n)
         self._value_error_if(
-            self.flavor in ("wide512", "mla576") and (self.kernel_tile_m, self.kernel_tile_n, self.kernel_num_warps) != (32, 16, 4),
-            "SM80 wide heads require TILE_M=32 and TILE_N=16 with four warps",
+            wide and (self.kernel_tile_m not in (32, 64) or self.kernel_tile_n not in (16, 32)),
+            "SM80 wide heads require TILE_M 32 or 64 and TILE_N 16 or 32",
         )
-        smem_budget = smem_budget_bytes(self._device_cc)
         if smem_budget is not None:
             from cudnn.sdpa.fwd.config_sm80 import graph_tile_domains, prefill_smem_bytes
 
