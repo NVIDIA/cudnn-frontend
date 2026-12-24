@@ -229,10 +229,7 @@ def forward_operand_refusal(ports, steps: int):
             if other not in kinds or len(shape) != 4 or tuple(shape[1:]) != state or (counted and shape[0] != sequences):
                 first = f"{sequences}" if counted else "rows"
                 per = ", one per sequence" if counted else ""
-                # the two widths disagree and nothing else: v is named beside the state
-                only_v = other in kinds and len(shape) == 4 and (shape[1], shape[3]) == (out, width) and not (counted and shape[0] != sequences)
-                lead = f"v holds {values} values per row and {name}'s rows hold {shape[2]}: " if only_v else ""
-                return ValueError, f"{lead}{name} must be [{first}, {out}, {values}, {width}] (rows of [HO, V, K]{per}), got {other} {list(shape)}"
+                return ValueError, f"{name} must be [{first}, {out}, {values}, {width}] (rows of [HO, V, K]{per}), got {other} {list(shape)}"
     slot = ("positions", "state_indices", "num_accepted_tokens")
     for name, kinds in zip(slot, (OFFSET_KINDS, OFFSET_KINDS, ("INT32",))):
         if name in ports:
