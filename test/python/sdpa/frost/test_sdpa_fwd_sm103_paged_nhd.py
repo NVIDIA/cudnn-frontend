@@ -12,6 +12,7 @@ from cudnn.engines.manifest import MANIFEST
 from cudnn.sdpa.fwd import api_dsl, engines, heuristics, placement
 from cudnn.sdpa.fwd.kernels.sm100.d128_f16_multi_q import contract as multi_q
 from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import contract as single_q
+from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead import contract as lookahead
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
 pytestmark = pytest.mark.L0
@@ -131,11 +132,15 @@ def test_sm103_paged_thd_distinct_tables(batch_stride, page_stride):
     lead = heuristics.propose("A", facts, OFFERED)[0]
     assert NAME_OF[lead.engine_id] == single_q.NAME
     assert single_q.mismatch(facts, lead.knobs) is None
-    reason = multi_q.mismatch(facts, engines.SdpaFwdKnobs(cga=2, tile_m=128, tile_n=128, pack_gqa=True, split_kv=1))
-    if (batch_stride, page_stride) == (8192, 1):
-        assert reason is None
-    else:
-        assert "page table strides" in reason
+    # Multi-Q and the D256 lookahead bind one (batch, page) table stride pair for both tables.
+    for reason in (
+        multi_q.mismatch(facts, engines.SdpaFwdKnobs(cga=2, tile_m=128, tile_n=128, pack_gqa=True, split_kv=1)),
+        lookahead.mismatch(facts, None),
+    ):
+        if (batch_stride, page_stride) == (8192, 1):
+            assert reason is None
+        else:
+            assert "page table strides" in reason
 
 
 def test_sm103_paged_thd_q1_preserves_decode_split_count():
