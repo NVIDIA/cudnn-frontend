@@ -5081,9 +5081,10 @@ def piece_kept(piece) -> bool:
     return bool((piece == PIECE_FILL).all())
 
 
-def span_call(case, spans, state, piece, *, on_device=False, **kw):
+def span_call(case, spans, state, piece, *, on_device=False, walls=None, **kw):
     """One span call over ``spans``, ``(sequence, first token, end token)`` runs of the packed case's sequences, from
-    the rows of ``state`` and ``piece``; ``on_device`` passes the positions as a CUDA tensor.  Returns ``O``."""
+    the rows of ``state`` and ``piece``; ``on_device`` passes the positions as a CUDA tensor.  ``walls`` (a list): every
+    operand lies between 64 rows of another value, and the list receives each storage and its copy.  Returns ``O``."""
     q, k, v, g, beta = thd_tensors(case)
     n, bounds = case.n, case.cu.tolist()
     rows = [(bounds[i] + a, bounds[i] + b) for i, a, b in spans]
@@ -5092,6 +5093,12 @@ def span_call(case, spans, state, piece, *, on_device=False, **kw):
     if on_device:
         positions = torch.tensor(positions, dtype=torch.int64, device="cuda")
     operands = [torch.cat([t[a * r : b * r] for a, b in rows]) for t, r in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))]
+    if walls is not None:
+        for i, t in enumerate(operands):
+            wide = torch.full((t.shape[0] + 128, *t.shape[1:]), 0.5, dtype=t.dtype, device="cuda")
+            wide[64:-64] = t
+            operands[i] = wide[64:-64]
+            walls.append((wide, wide.clone()))
     o, back = op("gdp")(*operands, cu, n, initial_state=state, positions=positions, open_piece=piece, **{"batch_invariant": True, "call_invariant": True, **kw})
     assert back is state
     return o
@@ -5785,11 +5792,32 @@ def test_gdp_span_call_sequence_without_tokens_keeps_its_carry(backend, on_devic
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_call_without_any_token_runs_nothing(backend):
+    """A span call without any token runs nothing: it returns an empty ``O`` and both carry buffers keep their bytes,
+    whatever positions held on the device say.  Positions passed on the host are still checked and raise."""
+    case = step_case(seq_lens=[130], H=2)
+    q, k, v, g, beta = (t[:0] for t in thd_tensors(case))
+    cu = torch.zeros(3, dtype=torch.int32, device="cuda")
+    for held in ([0, 64], [32, -64], [0, 2**40]):
+        state, piece = new_carry(case, 2)
+        state.normal_(generator=torch.Generator(device="cuda").manual_seed(5))
+        kept = state.clone()
+        operands = dict(initial_state=state, open_piece=piece, batch_invariant=True, call_invariant=True)
+        o, back = op("gdp")(q, k, v, g, beta, cu, case.n, positions=torch.tensor(held, dtype=torch.int64, device="cuda"), **operands)
+        assert back is state and tuple(o.shape) == (0, case.HO, case.V), held
+        if held != [0, 64]:
+            with pytest.raises(ValueError, match="multiples of 64|at most"):
+                op("gdp")(q, k, v, g, beta, cu, case.n, positions=held, **operands)
+        assert_bitwise(f"the state rows after calls without tokens at {held}", state, kept)
+        assert piece_kept(piece), f"the open_piece rows after calls without tokens at {held}"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_span_calls_under_a_plan_without_the_step(backend):
     """Span calls under a plan the one-token step does not serve (beta's sigmoid in the kernel) stay inside the first
     8192 tokens: spans of a sequence that ends on token 8192 return the one call's bytes and state, a span that would
-    pass it is refused by name on the host, and on the device it gets NaN rows while the sequence beside it and the
-    spare carry rows keep their bytes."""
+    pass it is refused by name on the host, and on the device it gets NaN rows while the sequence beside it, the
+    spare carry rows, the operands and the rows around them keep their bytes."""
     kw = dict(use_beta_sigmoid_in_kernel=True)
     case = step_case(seq_lens=[8192], H=2)
     start = random_state(case)
@@ -5815,7 +5843,10 @@ def test_gdp_span_calls_under_a_plan_without_the_step(backend):
         refused = [i for i, span in enumerate(spans) if span[0] == 0][0]
         state[2 - refused].copy_(start[1])
         spare = state.clone()
-        o = span_call(long, spans, state[1:3], piece[1:3], on_device=True, **kw)
+        walls = []
+        o = span_call(long, spans, state[1:3], piece[1:3], on_device=True, walls=walls, **kw)
+        for name, (wide, was) in zip(("q", "k", "v", "g", "beta"), walls):
+            assert_bitwise(f"{name} and the rows around it {spans}", wide, was)
         rows = spans[refused][2] - spans[refused][1]
         mine, other = (o[:rows], o[rows:]) if refused == 0 else (o[130:], o[:130])
         assert torch.isnan(mine.float()).all(), spans

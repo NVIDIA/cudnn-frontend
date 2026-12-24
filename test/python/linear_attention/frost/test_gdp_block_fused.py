@@ -708,7 +708,7 @@ def test_a_span_call_refuses_offsets_that_wrap_in_32_bits():
 def test_a_span_call_keeps_the_carry_of_a_sequence_without_tokens():
     """A sequence without tokens in a span call of several is not run: its ``state``, ``conv_state`` and ``open_piece``
     rows keep their bytes, and the sequences around it return the stateless call's bytes.  At a refused position its
-    ``state`` and ``open_piece`` rows are NaN."""
+    ``state`` and ``open_piece`` rows are NaN and its ``conv_state`` row keeps its bytes."""
     device = served_device()
     model = Model(6, 2, device)
     x = model.rows(130, 8)
@@ -724,6 +724,21 @@ def test_a_span_call_keeps_the_carry_of_a_sequence_without_tokens():
         assert bits_equal(span(model, x, [70, 0, 60], [0, bad, 0], carry), one), bad
         assert bool(torch.isnan(carry[0][1]).all()) and bool(torch.isnan(carry[2][1]).all()), f"the carry of the sequence without tokens refused at {bad}"
         assert bool((carry[2][2] == PIECE_FILL).all()), bad
+        assert bits_equal(carry[1][1], kept[1][1]), f"the conv_state row of the sequence without tokens refused at {bad}"
+
+
+def test_a_span_call_without_any_token_is_declined():
+    """A call holds at least one token: a span call without any raises on the host whatever its positions say, and the
+    three carry buffers keep their bytes."""
+    device = served_device()
+    model = Model(6, 2, device)
+    for positions in ([0, 0], [32, -64]):
+        carry = span_carry(model, 2)
+        kept = [t.clone() for t in carry]
+        with pytest.raises(ValueError, match="at least one token"):
+            span(model, model.rows(0, 8), [0, 0], positions, carry)
+        for t, was in zip(carry, kept):
+            assert bits_equal(t, was), positions
 
 
 def test_the_span_table_is_made_by_the_first_span_call():

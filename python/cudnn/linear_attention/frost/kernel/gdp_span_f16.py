@@ -15,8 +15,9 @@ position (a non-negative multiple of 64 that keeps the span inside the token ran
 plan (``common/thd.py``), its state rows (the call's own, in order), its token counts and the word that enables it.  A
 span whose position is refused runs from position 0 and ``leave`` fills its ``O`` rows, its state row and its
 ``open_piece`` row with NaN, so the span behind it returns NaN.  A sequence without tokens is not run: it keeps its
-carry rows at a position a span may start at, and they are filled with NaN at a refused one.  Offsets that do not partition the call's tokens refuse every span: the chain launches without work and
-``leave`` fills every row of ``O`` and of the carry.
+carry rows at a position a span may start at, and they are filled with NaN at a refused one.  Offsets that do not
+partition the call's tokens refuse every span: the chain launches without work and ``leave`` fills every row of ``O``
+and of the carry.
 
 Nothing here depends on the host knowing a position.
 """
