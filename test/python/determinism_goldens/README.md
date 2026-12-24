@@ -743,6 +743,22 @@ matched bytewise.
 | --- | --- | --- | --- |
 | RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_d576_sm120.py -k "latent_cache or refill_stress"` | 6 passed. Each stress case matched for 3,000 warm and 3,000 poisoned launches. The unsafe control failed 200/200. |
 
+`test_d576_paged_determinism` runs each case with V as its own pool (separate-V tile) and, under the `-latent` suffix, with
+V as K's first 512 columns under K's page table object (shared tile); replay, batch changes and CUDA Graph replay keep one
+table object. Goldens: `3e72ab63e9e2215d/sdpa-sm120-paged-d576v512-*.json`, 16 files (FP16/BF16 x packed/unpacked x split
+1/3, each separate and `-latent`), recorded with `CUDNN_DETERMINISM_RECORD` after the FP64 checks passed and checked strictly
+in a separate process. The eight separate-V files match `812f98809d9324c5` byte for byte apart from the runtime block.
+`test_d576_paged_latent_cache_dispatch` (HND and NHD latent pools) records the launched kernels and asserts the shared tile
+for the aliased binding and the separate-V tile for a copied pool or a separate table; it skips only when no kernel is
+recorded.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0, driver 13.5 | `CUDNN_DETERMINISM_RECORD=<dir> pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_d576_sm120.py -k test_d576_paged_determinism`, then `CUDNN_DETERMINISM_GOLDENS=<dir>` | 16 recorded, 16 passed strict |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | as above | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_d576_sm120.py sdpa/frost/test_sdpa_fwd_sm120_d512_paged_release_host_only.py` | 53 passed, 42 skipped (each skip a golden of another runtime) |
+
+Not covered: `-latent` goldens for runtimes `812f98809d9324c5` and `d2d1094fc872ddba` (SM121) were not recorded there.
+
 ### SM120 dense-Q paged-KV half forward, split KV (2026-12-18 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_prefill_split_determinism` runs the paged width harness
