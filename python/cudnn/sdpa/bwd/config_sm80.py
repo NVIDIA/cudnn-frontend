@@ -148,6 +148,9 @@ class TemplateParams:
     # Zero/None retain the established per-head-dimension SM80 choices.
     qo_stages: int = 0
     dq_smem_coalesce: bool | None = None
+    # One Q/dO stage: refill at B2 instead of after the dQ phase. Rule 11: set only for renderings whose SASS shows
+    # every sQ / sdO load of a Q-iteration consumed before B2.
+    qo_early_reload: bool = False
     # Independent CTAs own disjoint gradient columns; score reductions stay full.
     grad_dim_splits: int = 1
 

@@ -19,6 +19,8 @@ from .sm120_thd_contract import native_tiles
 
 
 class SdpaBwdDslSm89(SdpaBwdDslSm80):
+    _QO_EARLY_RELOAD = dict.fromkeys(((8, 6), (8, 9)), frozenset({(192, 128), (192, 192), (256, 256)}))
+
     def _check_native_device(self, capability, device):
         reason = part_mismatch(capability, "SdpaBwdDslSm89", SM89_BACKWARD_PARTS)
         self._not_implemented_error_if(reason is not None, f"{reason} on {device}")
