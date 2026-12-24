@@ -279,3 +279,71 @@ def test_d576_dense_thd_determinism(dtype, thd, splits, *, dims=(576, 512), num_
 @pytest.mark.parametrize("splits", [1, 3])
 def test_sm120_wide_subgroup_dense_determinism(dtype, dims, group, splits):
     test_d576_dense_thd_determinism(dtype, False, splits, dims=dims, num_q_heads=2 * group, num_kv_heads=2, neighbor_repeats=16)
+
+
+@pytest.mark.parametrize("dtype,splits,batch,max_kv", [(torch.float16, 1, 192, 512), (torch.bfloat16, 4, 48, 2048)], ids=["fp16-split1", "bf16-split4"])
+def test_d576_paged_decode_refill_stress(dtype, splits, batch, max_kv):
+    """Warm stress of the paged K/V stage that the load warps refill after the consumed barriers."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120
+    from warm_stress import StressCase, assert_warm_stress
+
+    d, dv, h, page = 576, 512, 128, 64
+    gen = torch.Generator().manual_seed(5760 + splits)
+    pages = max_kv // page
+    pool = batch * pages + 7
+    q = (torch.randn(batch, h, 1, d, generator=gen) * 0.3).to(dtype).cuda()
+    k = (torch.randn(pool, 1, page, d, generator=gen) * 0.3).to(dtype).cuda()
+    v = (torch.randn(pool, page, 1, dv, generator=gen) * 0.3).to(dtype).cuda().transpose(1, 2)
+    kt = torch.randperm(pool, generator=gen)[: batch * pages].view(batch, pages).int().cuda()
+    vt = torch.randperm(pool, generator=gen)[: batch * pages].view(batch, pages).int().cuda()
+    kl = torch.randint(max_kv - 3 * page, max_kv + 1, (batch,), generator=gen).int().cuda()
+    o = torch.empty(batch, h, 1, dv, dtype=dtype, device="cuda")
+    lse = torch.empty(batch, h, 1, dtype=torch.float32, device="cuda")
+    api = SdpaFwdDslSm120(
+        q,
+        k,
+        v,
+        o,
+        lse,
+        is_causal=True,
+        causal_bottom_right=True,
+        seq_kv_lens_present=True,
+        paged_page_size=page,
+        paged_max_seq_len_kv=max_kv,
+        paged_table_stride=kt.stride(),
+        paged_table_v_stride=vt.stride(),
+        tile_m=64,
+        tile_n=32,
+        split_kv=splits,
+        pack_gqa=True,
+        sched_policy=0,
+    )
+    api.check_support()
+    api.compile()
+    assert api._k_mod.__file__.replace("\\", "/").endswith("/sm120/d512_f16_paired/kernel.py")
+    assert api._k_mod.PARAMS.page_size == page and api._k_mod.PARAMS.split_kv == splits
+    workspace = torch.empty(api.scratch_workspace_bytes() + 16, dtype=torch.uint8, device="cuda")
+
+    def launch():
+        api.execute(q, k, v, o, lse, seq_kv_lens=kl, block_table=kt, block_table_v=vt, workspace=workspace)
+
+    launch()
+    # Toleranced correctness is separate from the stress helper's cold byte reference.
+    for b in range(0, batch, 7):
+        n = int(kl[b])
+        kk = k[kt[b].long()].transpose(0, 1).reshape(page * pages, d)[:n].double()
+        vv = v[vt[b].long()].transpose(0, 1).reshape(page * pages, dv)[:n].double()
+        scores = q[b, :, 0].double() @ kk.t() * d**-0.5
+        torch.testing.assert_close(o[b, :, 0].double(), scores.softmax(-1) @ vv, atol=3e-3, rtol=2e-2)
+        torch.testing.assert_close(lse[b, :, 0].double(), scores.logsumexp(-1), atol=3e-4, rtol=3e-4)
+    blocks = batch * (h // 64) * splits
+    assert blocks >= 2 * torch.cuda.get_device_properties(0).multi_processor_count
+    assert_warm_stress(
+        StressCase(
+            name=f"sm120-d576v512-paged-{dtype}-split{splits}",
+            launch=launch,
+            outputs={"o": o, "lse": lse},
+            thread_blocks=blocks,
+            refills_per_launch=(max_kv - 3 * page) // (32 * splits) - 1,
+        ),
+    )

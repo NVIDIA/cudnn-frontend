@@ -19,8 +19,9 @@ the largest K plus V tile that fits SMEM next to the staged Q fragments and the
 exchange buffer.
 
 The kernel implements key optimizations including:
-- All warps compute; warp 0 loads K/V with dense TMA or predicated paged
-  cp.async copies. Paged K/V barriers expect all 32 lane arrivals
+- All warps compute; warp 0 loads dense K/V with TMA. Paged K/V use predicated
+  cp.async copies shared by the first ``PAGED_LOAD_WARPS`` warps, published
+  through the K/V mbarriers (one arrival per load lane) rather than drained
 - Dense Q tiles arrive by one TMA copy into the K/V slab (free until the first
   K/V tile); each warp reads its A fragments with ``ldmatrix`` and a CTA
   barrier hands the slab to the K/V pipeline. PackGQA tiles use a G-heads x
@@ -166,6 +167,8 @@ fma2 = partial(prims.fma_packed_f32x2, ftz=False, rnd=prims.FPRoundingMode.RN)
 
 
 class SM120FusedMultiHeadAttentionForward:
+    PAGED_LOAD_WARPS = 8
+    PAGED_ASYNC_PUBLICATION = True
     """Configure and launch the SM120/SM121 FP16/BF16 FMHA prefill kernel."""
 
     SEQ_Q_TILES = _SEQ_Q_TILES
@@ -300,6 +303,10 @@ class SM120FusedMultiHeadAttentionForward:
         if page_size and (thd_varlen or not seq_kv_lens_present):
             raise ValueError("SM120 D512 paged KV requires dense queries and device KV lengths")
         self.page_size = page_size
+        # Paged K/V copies are a latency-bound per-vector chain (page lookup, address, cp.async), so the first
+        # PAGED_LOAD_WARPS compute warps share them, and the copies publish through the mbarrier instead of a
+        # cp.async drain: the issuing warps go back to their own MMAs while the tile lands.
+        self.num_load_warps = self.PAGED_LOAD_WARPS if page_size else 1
         self.in_dtype = in_dtype
         self.out_dtype = in_dtype
         self.is_causal = is_causal
@@ -475,6 +482,8 @@ class SM120FusedMultiHeadAttentionForward:
                 self.kv_tile,
                 self.head_tile_v if is_v else self.head_tile_qk,
                 self.v_swizzle_chunk_elems if is_v else self.k_swizzle_chunk_elems,
+                producer_warps=self.num_load_warps,
+                async_publication=self.PAGED_ASYNC_PUBLICATION,
                 first_row=first_row,
             )
         else:
@@ -1053,9 +1062,9 @@ class SM120FusedMultiHeadAttentionForward:
             pass
 
         s_regs = self.mma_qk(basic_params, mma_params, q_regs)
-        # Warp 0 waits until every warp has read sK, then issues the next K tile's
-        # TMA load while the other warps run softmax.
-        if basic_params.compute_warp_idx == 0:
+        # The load warps wait until every warp has read sK, then issue the next K
+        # tile while the other warps run softmax.
+        if basic_params.compute_warp_idx < self.num_load_warps:
             prims.barrier_cta_sync(self.bar_k_consumed, thread_count=self.threads_kv_pipeline)
             if kv_tile_idx - 1 >= basic_params.min_kv_tile:
                 self.load_one_kv_tile(
@@ -1110,7 +1119,7 @@ class SM120FusedMultiHeadAttentionForward:
                 )
             prims.barrier_cta_sync(self.bar_compute_sync, thread_count=self.threads_compute)
         self.mma_pv(basic_params, mma_params, p_regs)
-        if basic_params.compute_warp_idx == 0:
+        if basic_params.compute_warp_idx < self.num_load_warps:
             prims.barrier_cta_sync(self.bar_v_consumed, thread_count=self.threads_kv_pipeline)
             if kv_tile_idx - 1 >= basic_params.min_kv_tile:
                 self.load_one_kv_tile(
@@ -1483,9 +1492,9 @@ class SM120FusedMultiHeadAttentionForward:
                 self.negate_q_frags(basic_params, q_regs)
             prims.barrier_cta_sync(self.bar_compute_sync, thread_count=self.threads_compute)
 
-        # Warp 0 issues the first K/V tile's TMA loads; compute_one_kv_tile
+        # The load warps issue the first K/V tile's loads; compute_one_kv_tile
         # issues the rest.
-        if warp == 0 and has_kv_work:
+        if warp < self.num_load_warps and has_kv_work:
             if cutlass.const_expr(not self.tma_q):
                 kv_seq_idx = (num_kv_tiles - 1) * self.kv_tile
             self.load_one_kv_tile(
@@ -1693,8 +1702,8 @@ class SM120FusedMultiHeadAttentionForward:
                 if prims.elect_sync():
                     prims.mbarrier_inval(k_tma_mbar)
                     prims.mbarrier_inval(v_tma_mbar)
-                    prims.mbarrier_init(k_tma_mbar, 32 if self.page_size else 1)
-                    prims.mbarrier_init(v_tma_mbar, 32 if self.page_size else 1)
+                    prims.mbarrier_init(k_tma_mbar, 32 * self.num_load_warps if self.page_size else 1)
+                    prims.mbarrier_init(v_tma_mbar, 32 * self.num_load_warps if self.page_size else 1)
                 prims.fence_mbarrier_init()
         if cutlass.const_expr(self.tma_q):
             next_unit = self._next_dense_unit(unit_idx)
@@ -1874,8 +1883,8 @@ class SM120FusedMultiHeadAttentionForward:
                     prims.prefetch_tensormap(tma_v_desc.get_ptr())
                 if cutlass.const_expr(self.tma_q):
                     prims.prefetch_tensormap(tma_q_desc.get_ptr())
-                prims.mbarrier_init(k_tma_mbar, 32 if self.page_size else 1)
-                prims.mbarrier_init(v_tma_mbar, 32 if self.page_size else 1)
+                prims.mbarrier_init(k_tma_mbar, 32 * self.num_load_warps if self.page_size else 1)
+                prims.mbarrier_init(v_tma_mbar, 32 * self.num_load_warps if self.page_size else 1)
                 prims.mbarrier_init(q_tma_mbar, 1)
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync(0)
