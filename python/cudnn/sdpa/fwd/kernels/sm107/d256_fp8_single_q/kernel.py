@@ -315,7 +315,9 @@ HEADS_PER_TILE = CFG.QH_PER_KH if CFG.PACK_GQA else 1
 TOKENS_PER_TILE = CFG.TILE_M // HEADS_PER_TILE
 CGA_TILE_M = CFG.TILES_Q * CFG.TILE_M * CFG.CTA_MMA
 # A packed group that does not divide TILE_M leaves dead tail rows: the Q box
-# fills LIVE_Q_ROWS, the tail is zeroed once, and no per-row store reads it.
+# fills LIVE_Q_ROWS. The tail starts zeroed and, after a persistent CTA's first
+# tile, holds that tile's O (Q and O alias). Rows never mix, so those bytes
+# reach only dead rows, and no O, Stats, partial or amax store reads one.
 LIVE_Q_ROWS = TOKENS_PER_TILE * HEADS_PER_TILE
 CGA_TOKENS = CFG.TILES_Q * TOKENS_PER_TILE * CFG.CTA_MMA
 qTmaTransactionBytes = LIVE_Q_ROWS * CFG.TILE_K * CFG.BPE * CFG.CTA_MMA

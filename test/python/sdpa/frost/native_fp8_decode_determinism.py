@@ -275,8 +275,9 @@ def test_replay_batch(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
         ("multi_q", torch.float8_e5m2, torch.float8_e4m3fn, 8, 10, 64, 1, 1),
         ("multi_q", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 128, 4, 2),
         ("d256", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 256, 2, 1),
+        ("d256", torch.float8_e4m3fn, torch.bfloat16, 1, 6, 256, 1, 1),
     ],
-    ids=["dual_kv-g6-q4-split4", "multi_q-d64-g10-q8", "multi_q-cga2-g6-q4-split4", "d256-g6-q4-split2"],
+    ids=["dual_kv-g6-q4-split4", "multi_q-d64-g10-q8", "multi_q-cga2-g6-q4-split4", "d256-g6-q4-split2", "d256-g6-q1-single-tile"],
 )
 def test_whole_group_replay_batch(body, dtype, out_dtype, sq, h, d, split, cga):
     """Groups that do not divide the 128-row tile pack whole; the dead tail rows leave every live row's bytes unchanged."""
