@@ -2290,14 +2290,19 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
                     expert_idx = tile_info[0]
                     gBias_tile = gBias_nl[(None, mma_n_coord, expert_idx)]
                     tBs_gBias = thr_bias_g2s.partition_S(gBias_tile)
-                    tBpBias[0] = mma_n_coord * self.mma_tiler[1] + cute.arch.lane_idx() * bias_elems_per_thread < bias_n_total
                     bias_pipeline.producer_acquire(bias_producer_state)
-                    cute.copy(
-                        bias_g2s_tiled,
-                        tBs_gBias[(None, 0)],
-                        tBs_sBias[(None, 0, bias_producer_state.index)],
-                        pred=tBpBias,
-                    )
+                    # One warp-wide copy moves 32 * bias_elems_per_thread columns (256 for 16-bit
+                    # bias, 128 for fp32); repeat it until the tile's N extent is covered.
+                    for rep in cutlass.range_constexpr(cute.size(tBs_gBias, mode=[1])):
+                        tBpBias[0] = (
+                            mma_n_coord * self.mma_tiler[1] + (rep * self.threads_per_warp + cute.arch.lane_idx()) * bias_elems_per_thread < bias_n_total
+                        )
+                        cute.copy(
+                            bias_g2s_tiled,
+                            tBs_gBias[(None, rep)],
+                            tBs_sBias[(None, rep, bias_producer_state.index)],
+                            pred=tBpBias,
+                        )
                     bias_pipeline.producer_commit(bias_producer_state)
                     bias_producer_state.advance()
 

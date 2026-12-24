@@ -335,21 +335,22 @@ def test_grouped_gemm_glu_bf16_activation_parity_smoke(act_kwargs, discrete, b_m
         pytest.param(_BF16_GLU_SITU_CUSTOM, id="situ-2-8"),
     ],
 )
-def test_grouped_gemm_glu_bf16_fp32_numerics_and_tail_n(act_kwargs):
+@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32], ids=["bias_bf16", "bias_fp32"])
+def test_grouped_gemm_glu_bf16_fp32_numerics_and_tail_n(act_kwargs, bias_dtype):
     """Partial N tile (N=320) and FP32 C/D outputs with tight tolerance and deterministic clamp probes."""
     _require_bf16_glu_device()
     if act_kwargs["act_func"] == "situglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("SiTU-GLU requires SM100/SM103")
 
-    problem = make_grouped_gemm_glu_bf16_problem(n=320, enable_bias=True, scale=1.0)
+    problem = make_grouped_gemm_glu_bf16_problem(n=320, enable_bias=True, bias_dtype=bias_dtype, scale=1.0)
     if act_kwargs["act_func"] == "geglu":
         # Zero row 0 of A with prob[0]=1 so row 0 pre-activation C equals bias[:, 0] exactly.
         # With bounds [-3, 5], pairs (-6, 4), (2, -8), (8, 9) unambiguously distinguish:
         # gate upper-only vs symmetric clamp, lower up clamp, upper clamp, and pre-clamp C store.
         problem["a"][0, :, 0] = 0.0
         problem["prob"][0] = 1.0
-        problem["bias"][[0, 1, 2], 0] = torch.tensor([-6.0, 2.0, 8.0], dtype=torch.bfloat16, device="cuda")
-        problem["bias"][[32, 33, 34], 0] = torch.tensor([4.0, -8.0, 9.0], dtype=torch.bfloat16, device="cuda")
+        problem["bias"][[0, 1, 2], 0] = torch.tensor([-6.0, 2.0, 8.0], dtype=bias_dtype, device="cuda")
+        problem["bias"][[32, 33, 34], 0] = torch.tensor([4.0, -8.0, 9.0], dtype=bias_dtype, device="cuda")
 
     result = cudnn.grouped_gemm_glu_wrapper_sm100(
         a_tensor=problem["a"],
@@ -786,7 +787,8 @@ def test_grouped_gemm_glu_dense_compile_execute_with_bias_partial_n(request):
 
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
-def test_grouped_gemm_glu_dense_wrapper_with_bias_partial_n(request):
+@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32], ids=["bias_bf16", "bias_fp32"])
+def test_grouped_gemm_glu_dense_wrapper_with_bias_partial_n(request, bias_dtype):
     _test_grouped_gemm_glu_dense_wrapper(
         ab_dtype=torch.float4_e2m1fn_x2,
         c_dtype=torch.bfloat16,
@@ -802,6 +804,7 @@ def test_grouped_gemm_glu_dense_wrapper_with_bias_partial_n(request):
         request=request,
         cfg_overrides={"n": 384},
         enable_bias=True,
+        bias_dtype=bias_dtype,
     )
 
 
@@ -967,6 +970,7 @@ def _test_grouped_gemm_glu_dense_wrapper(
     cfg_overrides=None,
     input_mutator=None,
     enable_bias=False,
+    bias_dtype=torch.bfloat16,
     use_dynamic_sched=False,
     omit_prob=False,
     use_single_group_runtime_offsets=False,
@@ -1014,6 +1018,7 @@ def _test_grouped_gemm_glu_dense_wrapper(
         sf_vec_size=cfg["sf_vec_size"],
         m_aligned=cfg["m_aligned"],
         enable_bias=cfg["enable_bias"],
+        bias_dtype=bias_dtype,
     )
 
     if input_mutator is not None:
