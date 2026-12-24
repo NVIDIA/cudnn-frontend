@@ -1281,6 +1281,38 @@ def test_sm120_paged_thd_d256_split_skips_bandwidth_bound_launches():
 
 
 @pytest.mark.L0
+def test_sm120_paged_thd_d256_untimed_launches_keep_the_rules_below():
+    """Top-left and unmasked diagonals and caches under the split floor neither split nor pack below the packing floor, and their
+    one-row queries trail; a packed, unsplit one-row plan leads only from the cache floor and within one wave of KV heads."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+    d256 = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm120_d256_all_compute")
+    base = dict(has_paged_kv=True, page_size=16, device_cc=(12, 0), device_sm_count=188, thd=True, d_qk=256, d_v=256, h_q=32, h_kv=8)
+    base.update(backend_lead_engine=8, stats_t=SimpleNamespace(ragged_offset=object()))
+
+    def first(**over):
+        facts = _facts(**{**base, **over})
+        knobs = heuristics._knob_sets(d256, facts)[0]
+        with heuristics.holding_plan(facts, d256, knobs):
+            launch = heuristics.planned_launch(facts)
+            return launch, placement.place(spec, facts) == placement.LEAD
+
+    masks = (dict(causal=True, bottom_right=False), dict(causal=False, bottom_right=False))
+    short = dict(causal=True, bottom_right=True, s_kv=heuristics._SM120_PAGED_THD_D256_SPLIT_MIN_KV // 2)
+    for over, s_q, b in itertools.product((*(dict(m, s_kv=32768) for m in masks), short), (1, 4, 16), (1, 4)):
+        launch, lead = first(**over, s_q=s_q, b=b)
+        units = b * 8 * -(-s_q * 4 // 128)
+        assert launch.split_kv == 1 and (launch.pack_g > 1) == (units >= heuristics._SM120_THD_PACK_MIN_UNITS), (over, s_q, b)
+        assert not (lead and s_q == 1), (over, s_q, b)
+    floor = placement.SM120_PAGED_THD_D256_SQ1_PACK_MIN_KV
+    # 16 x 8 KV heads fit one wave; 64 x 8 run deeper than the split's waves and also stay packed and unsplit.
+    for s_kv, b, leads in ((floor // 2, 16, False), (floor, 16, True), (floor, 64, False), (4 * floor, 64, False)):
+        launch, lead = first(causal=True, bottom_right=True, s_q=1, s_kv=s_kv, b=b)
+        assert (launch.pack_g > 1, launch.split_kv, lead) == (True, 1, leads), (s_kv, b)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 def test_propose_ranks_the_sm120_fp8_row_per_its_band_without_the_flag(monkeypatch, kind):
     """The arm is wired into place(): with recommend mocked and the flag deleted, propose puts the row ahead of the backend
