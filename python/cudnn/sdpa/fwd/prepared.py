@@ -1087,6 +1087,8 @@ class DenseLaunchSpec:
         "split",
         "fp32_partial",
         "bi_split",
+        # A split whose kernel types its O port FP32 itself (no separate partial slot): the native binder sizes the partials so.
+        "fp32_o_port",
         "bi_om_bytes",
         "bi_om_lock_words",
         "fused_split",
@@ -1216,6 +1218,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
         s.expect["k"] = s.expect["v"] = "uint8"
     if s.split > 1:  # the main kernel writes the split-major partial slabs, in the partial dtype
         s.expect["o"] = str(api._partial_torch_dtype()).split(".")[-1]
+    s.fp32_o_port = s.split > 1 and not s.fp32_partial and s.expect["o"] == "float32"
     if s.quant is not None and s.quant.block_output is not None and s.quant.block_output.pack == 2:
         s.expect["o"] = "uint8"
     s.elem_bytes = {n: _buffers.DTYPE_ITEMSIZE[t] for n, t in s.expect.items()}

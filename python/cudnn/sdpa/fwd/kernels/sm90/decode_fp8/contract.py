@@ -96,5 +96,5 @@ def declaration_mismatch(facts):
     if facts.has_paged_kv and not page_served(facts.page_size):
         return f"{NAME} pages are 8, 16, 32, 64 or a multiple of 128 tokens; graph has {facts.page_size}"
     if facts.scale is not None and facts.scale < 0:
-        return f"{NAME} requires a non-negative attn_scale"
+        return f"{NAME} requires a positive attn_scale"
     return None

@@ -1956,8 +1956,11 @@ class SdpaFwdDsl(APIBase):
 
         Only the per-tensor rows have one.  Block-scaled (MXFP8) O carries its
         scaling in the SF tensors, not a scalar, so its combine casts unscaled —
-        exactly what its single-pass epilogue does.
+        exactly what its single-pass epilogue does.  The SM90 FP8 decode body
+        leaves scale_o to the combine for a half O too (its partials are FP32).
         """
+        if getattr(self, "_decode_fp8", False):
+            return self.split_kv > 1 and self._pertensor
         return self._quantized_split() and self._pertensor
 
     def _partial_torch_dtype(self) -> torch.dtype:
@@ -1967,8 +1970,8 @@ class SdpaFwdDsl(APIBase):
         on the recombined value, rather than once per split.  fp32 where the
         kernel can store its accumulator registers straight to the workspace
         (see :meth:`_fp32_partial_split`), half elsewhere."""
-        if self._fp32_partial_split() or self._bi_split():
-            # A batch-invariant split types its O port FP32 itself (no separate partial slot).
+        if self._fp32_partial_split() or self._bi_split() or (getattr(self, "_decode_fp8", False) and self.split_kv > 1):
+            # A batch-invariant split and the SM90 FP8 decode body type their O port FP32 themselves (no separate partial slot).
             return torch.float32
         # A quantized O has no half counterpart to inherit, so pick f16 -- its
         # 10-bit mantissa carries the partials more precisely than bf16's 7, and
@@ -6908,7 +6911,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # The kernel specializes on the scale's sign; a literal zero stays zero.
         scale = self.scale_softmax
         scale_mode = _SM90_SCALE_ZERO if scale == 0 else _SM90_SCALE_NEGATIVE if scale < 0 else _SM90_SCALE_POSITIVE
-        self._not_implemented_error_if(decode_fp8 and scale_mode == _SM90_SCALE_NEGATIVE, "the SM90 FP8 decode body requires a non-negative attn_scale")
+        self._not_implemented_error_if(decode_fp8 and scale_mode == _SM90_SCALE_NEGATIVE, "the SM90 FP8 decode body requires a positive attn_scale")
         if self.batch_invariant:
             # Score-scale overflow is outside the class, so it has no wide path and no sign-specific anchors.
             self._not_implemented_error_if(

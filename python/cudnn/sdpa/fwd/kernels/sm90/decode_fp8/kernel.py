@@ -13,9 +13,10 @@ One CTA serves one (KV split, KV head, batch). The query rows of the KV head (it
 - WG2: O^T += V^T P^T (M = head dim), rescaled per column; the epilogue.
 
 Contract: dense K/V ``(B, H_kv, S_kv, D)`` or paged pools ``(pages, H_kv, page, D)`` with a ``(B, max_pages)`` table;
-optional per-batch Q / KV lengths; causal, aligned bottom-right or top-left; ``SPLIT_KV`` splits write half partials normalized by their
-own sum plus natural-log LSE (O = 0, LSE = -inf when empty, padded query rows included) for the shared split combine,
-which takes Amax_O and, for an FP8 O, applies scale_o and the cast (a half O's partials carry scale_o). Unsplit, O = PV / l * descale_v * descale_s * scale_s, Amax_O over live rows, then scale_o.
+optional per-batch Q / KV lengths; causal, aligned bottom-right or top-left; ``SPLIT_KV`` splits write FP32 partials normalized by their
+own sum, before scale_o, plus natural-log LSE (O = 0, LSE = -inf when empty, padded query rows included) for the shared split
+combine, which takes Amax_O, applies scale_o and casts to O. Unsplit, O = PV / l * descale_v * descale_s * scale_s, Amax_O over
+live rows, then scale_o. Scores are centered on the running maximum before scaling, so the 2^8 P bias survives large logits.
 Key rows past a batch's KV length are zeroed in V before the transpose and masked in S, so any bytes there are inert.
 """
 
@@ -36,9 +37,12 @@ from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, D
 from cudnn.sdpa.fwd.kernels.sm90._common_hopper import LOG2_E, fp8_transpose_lane, transpose_fp8_unit_at
 from cudnn.sdpa.fwd.kernels.sm90.decode_fp8 import contract as _template_contract
 from cudnn.sdpa.fwd.kernels.sm90.decode_fp8.config import TemplateParams, from_shared
-from cudnn.sdpa.fwd.kernels.sm90.prepared_host import compile_host, host_fp8 as _host_prepared  # noqa: F401  (read by prepared.py)
+from cudnn.sdpa.fwd.kernels.sm90 import prepared_host as _prepared_host
+from cudnn.sdpa.fwd.kernels.sm90.prepared_host import compile_host
 
 TEMPLATE_NAME = _template_contract.TEMPLATE_NAME
+# prepared.py binds this template through the FP8 host entry.
+_host_prepared = _prepared_host.host_fp8
 PARAMS: TemplateParams = from_shared(globals().get("FROST_TEMPLATE_PARAMS", TemplateParams(dtype_qkv=DTYPE_E4M3)))
 PREPARED_FIXED_BATCH = True
 PREPARED_WORKSPACE_ALIGNMENT = 128
@@ -49,14 +53,27 @@ PREPARED_KV_TAIL_NATIVE = True
 _DTYPES = {DTYPE_FP16: cutlass.Float16, DTYPE_BF16: cutlass.BFloat16, DTYPE_E4M3: cutlass.Float8E4M3FN, DTYPE_E5M2: cutlass.Float8E5M2}
 STORAGE_DTYPE = _DTYPES[PARAMS.dtype_qkv]
 OUT_DTYPE = STORAGE_DTYPE if PARAMS.dtype_o == -1 else _DTYPES[PARAMS.dtype_o]
-# Split partials: the half type of the graph's O, FP16 under an FP8 O (the adapter's _partial_torch_dtype).
-PARTIAL_DTYPE = OUT_DTYPE if OUT_DTYPE in (cutlass.Float16, cutlass.BFloat16) else cutlass.Float16
+# Split partials are FP32 before scale_o for every O type (the adapter's _partial_torch_dtype): an FP8 O's pre-scale
+# values can pass FP16's range, and a half O's scaled values can underflow while Amax_O needs the pre-scale maximum.
+PARTIAL_DTYPE = cutlass.Float32
 
 KT = 128  # keys per tile
 D = 128
 P_CAST_LOG2 = 8.0  # P enters E4M3 as p * 2^8; the row sum carries the same factor
 LN_2 = 0.6931471805599453
 MAX_ROWS = 64
+FLT_MIN = 1.1754943508222875e-38
+
+
+def kv_tile_range(kv_len, split, n_split):
+    """Split ``split``'s 128-key tiles ``[t0, t1)`` of a ``kv_len``-key sequence; empty when ``t0 >= t1``.
+
+    The tile count rounds up in 64 bits: a paged capacity reaches ``2^31 - page``, past which Int32 ``kv_len + 127`` wraps."""
+    n_tiles = cutlass.Int32((cutlass.Int64(kv_len) + (KT - 1)) // KT)
+    per = (n_tiles + n_split - 1) // n_split
+    t0 = cutlass.min(split * per, n_tiles)
+    t1 = cutlass.min(n_tiles, t0 + per)
+    return t0, t1
 
 
 def rows_for(h_q: int, h_kv: int, s_q: int) -> int:
@@ -67,9 +84,7 @@ def rows_for(h_q: int, h_kv: int, s_q: int) -> int:
 class SM90DecodeFp8:
     """The decode body for one declared problem; see the module docstring."""
 
-    def __init__(
-        self, problem, *, page_size, split_kv, causal, seq_q_lens_present, seq_kv_lens_present, has_lse, stats_log2, has_amax, half_o=False, top_left=False
-    ):
+    def __init__(self, problem, *, page_size, split_kv, causal, seq_q_lens_present, seq_kv_lens_present, has_lse, stats_log2, has_amax, top_left=False):
         self.b, self.h_q, self.h_kv, self.s_q, self.s_kv = problem
         self.G = self.h_q // self.h_kv
         self.N = rows_for(self.h_q, self.h_kv, self.s_q)
@@ -86,8 +101,6 @@ class SM90DecodeFp8:
         self.user_lse = has_lse
         self.stats_log2 = stats_log2
         self.has_amax = has_amax
-        # scale_o: the unsplit epilogue applies it; under a split the combine does for an FP8 O, the partials for a half O.
-        self.partials_scaled = split_kv > 1 and half_o
         # The prepared host's frame.
         self.thd_varlen = False
         self.thd_origins = None
@@ -230,7 +243,6 @@ class SM90DecodeFp8:
         pdt = cutlass.Float8E4M3FN
         tid, _, _ = cute.arch.thread_idx()
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        lane = cute.arch.lane_idx()
         split, kh, b = cute.arch.block_idx()
         smem = SmemAllocator().allocate(Storage)
 
@@ -281,12 +293,10 @@ class SM90DecodeFp8:
         kv_len = cutlass.Int32(self.s_kv)
         if cutlass.const_expr(self.kv_lens_present):
             kv_len = cutlass.min(cutlass.Int32(seq_kv_lens[b]), kv_len)
-        n_tiles = (kv_len + KT - 1) // KT
-        per = (n_tiles + self.split_kv - 1) // self.split_kv
-        t0 = cutlass.min(split * per, n_tiles)
-        t1 = cutlass.min(n_tiles, t0 + per)
-        box = self.box
-        nsub = KT // box
+        t0, t1 = kv_tile_range(kv_len, split, self.split_kv)
+        # A runtime descale product can underflow to zero, and (-inf) * 0 would turn the empty running maximum and masked
+        # keys into NaN; the smallest normal scale gives the same weights and keeps them at zero.
+        scale_log2 = cute.arch.fmax(scale * dq[0] * dk[0] * LOG2_E, cutlass.Float32(FLT_MIN))
         if warp < 4:
             cute.arch.setmaxregister_decrease(40)
             if warp == 0:
@@ -300,7 +310,7 @@ class SM90DecodeFp8:
         elif warp < 8:
             cute.arch.setmaxregister_increase(232)
             qbar.wait(0, 0)
-            self.scores(sq, sk, sp, colmax, alpha_s, fin, qk, kpipe, ppipe, scale * dq[0] * dk[0] * LOG2_E, t0, t1, kv_len, q_len)
+            self.scores(sq, sk, sp, colmax, alpha_s, fin, qk, kpipe, ppipe, scale_log2, t0, t1, kv_len, q_len)
         else:
             cute.arch.setmaxregister_increase(232)
             self.values(
@@ -314,7 +324,7 @@ class SM90DecodeFp8:
                 vpipe,
                 ppipe,
                 dv[0] * ds[0] * ss[0],
-                scale * dq[0] * dk[0] * LOG2_E,
+                scale_log2,
                 scale_o,
                 amax_o,
                 split,
@@ -360,7 +370,10 @@ class SM90DecodeFp8:
         # Paged: lane i holds the K / V page of the tile's box i, read one tile ahead so the table loads overlap the
         # ring wait instead of serializing ahead of each box's TMA.
         lane = cute.arch.lane_idx()
-        nxt_k, nxt_v = self.tile_pages(table, table_v, b, t0, lane, kv_len)
+        nxt_k = cutlass.Int32(-1)
+        nxt_v = cutlass.Int32(-1)
+        if t0 < t1:
+            nxt_k, nxt_v = self.tile_pages(table, table_v, b, t0, lane, kv_len)
         for t in cutlass.range(t0, t1, unroll=1):
             cur_k, cur_v = nxt_k, nxt_v
             if t + 1 < t1:
@@ -494,10 +507,10 @@ class SM90DecodeFp8:
                     m_ref = 0.0
                 a = cute.math.exp2((mx[j] - m_ref) * scale_log2, fastmath=True)
                 mx[j] = m_new
-                mb = m_ref * scale_log2 - P_CAST_LOG2
                 acc = den[j] * a
                 for i in cutlass.range_constexpr(nkeys):
-                    p = cute.math.exp2(cute.math.fma(s_mn[i, j], scale_log2, -mb), fastmath=True)
+                    # Centered before scaling: m_ref * scale_log2 alone can be off by more than the bias at large logits.
+                    p = cute.math.exp2(cute.math.fma(s_mn[i, j] - m_ref, scale_log2, P_CAST_LOG2), fastmath=True)
                     s_mn[i, j] = p
                     acc += p
                 den[j] = acc
@@ -541,7 +554,7 @@ class SM90DecodeFp8:
         pv.set(cute.nvgpu.warpgroup.Field.ACCUMULATE, True)
         vst = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stages)
         pst = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.pstages)
-        for t in cutlass.range(t0, t1, unroll=1):
+        for _ in cutlass.range(t0, t1, unroll=1):
             ppipe.consumer_wait(pst)
             for j in cutlass.range_constexpr(cute.size(o_mn, mode=[1])):
                 a = alpha_s[c_mn[0, j][1], pst.index]
@@ -573,7 +586,7 @@ class SM90DecodeFp8:
                 if cutlass.const_expr(unsplit and self.has_amax):
                     if live:
                         amax = cute.arch.fmax(amax, cute.math.abs(val))
-                if cutlass.const_expr(unsplit or self.partials_scaled):
+                if cutlass.const_expr(unsplit):
                     val = val * scale_o[0]
                 o_mn[i, j] = val
         out = cute.make_rmem_tensor_like(acc, o.element_type)
@@ -650,7 +663,6 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         has_lse=PARAMS.has_lse,
         stats_log2=PARAMS.stats_log2,
         has_amax=PARAMS.has_amax,
-        half_o=OUT_DTYPE in (cutlass.Float16, cutlass.BFloat16),
     )
     return compile_host(
         kernel,

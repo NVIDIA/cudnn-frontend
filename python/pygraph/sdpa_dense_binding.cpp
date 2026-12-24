@@ -190,6 +190,7 @@ class SdpaDenseBinder {
         fp32_partial_ = flag("fp32_partial");
         // A batch-invariant split: FP32 partials on the O port itself and a Stats region of two slabs (ms, L).
         bi_split_      = py::hasattr(spec, "bi_split") && flag("bi_split");
+        fp32_o_port_   = py::hasattr(spec, "fp32_o_port") && flag("fp32_o_port");
         ragged_        = flag("ragged");
         ragged_q_lens_ = py::hasattr(spec, "ragged_q_lens") ? integer("ragged_q_lens") : 0;
         if (ragged_q_lens_ < 0 || ragged_q_lens_ > 2 || (ragged_q_lens_ && !ragged_))
@@ -266,11 +267,12 @@ class SdpaDenseBinder {
             if (combine.is_none()) invalid("native split binding requires a combine artifact");
             const auto partial_dtype = py::cast<std::string>(expect["o"]);
             const auto output_dtype  = py::cast<std::string>(combine.attr("output_dtype"));
-            if ((fp32_partial_ || bi_split_) ? partial_dtype != "float32"
-                                             : ((!quantized_ && partial_dtype != output_dtype) ||
-                                                (partial_dtype != "float16" && partial_dtype != "bfloat16")))
+            const bool fp32_partials = fp32_partial_ || bi_split_ || fp32_o_port_;
+            if (fp32_partials ? partial_dtype != "float32"
+                              : ((!quantized_ && partial_dtype != output_dtype) ||
+                                 (partial_dtype != "float16" && partial_dtype != "bfloat16")))
                 invalid("native split binding requires matching half or FP32 partials");
-            const int64_t partial_bytes = (fp32_partial_ || bi_split_) ? 4 : 2;
+            const int64_t partial_bytes = fp32_partials ? 4 : 2;
             combine_fn_                 = combine.attr("fn");
             combine_owner_              = combine.attr("owner");
             combine_gate_               = py::hasattr(combine, "gate") && !combine.attr("gate").is_none();
@@ -1102,7 +1104,7 @@ class SdpaDenseBinder {
     bool ragged_, has_total_q_ = false, ragged_lse_head_major_ = false;
     int64_t ragged_q_lens_ = 0;
     bool paged_, hnd_, v_hnd_, has_lse_, has_sink_, seq_kv_, seq_q_, shape_fixed_, lpt_fixed_, tail_native_, causal_,
-        bottom_right_, fp32_partial_, dense_flex_, bi_split_ = false, combine_gate_ = false;
+        bottom_right_, fp32_partial_, dense_flex_, bi_split_ = false, fp32_o_port_ = false, combine_gate_ = false;
     bool combine_q_lens_  = false;
     bool combine_o_scale_ = false;
     size_t o_scale_index_ = SIZE_MAX;

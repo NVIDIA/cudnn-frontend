@@ -544,6 +544,71 @@ def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads):
     _check(bufs, "bottom_right")
 
 
+def _constant_decode(*, q, k, v, split_kv=1, output_dtype=torch.bfloat16, skv=128, **scales):
+    """A one-head decode graph at attn_scale 1 whose Q / K / V are the given constants (E5M2) and whose device scales
+    are 1 unless given; returns the executed buffers."""
+    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=1, sq=1, skv=skv, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=output_dtype, attn_scale=1.0)
+    for name, value in (("q", q), ("k", k), ("v", v)):
+        bufs[name].copy_(torch.full(bufs[name].shape, value, device="cuda").to(torch.float8_e5m2))
+    for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o"):
+        bufs[name].fill_(scales.get(name, 1.0))
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    return bufs
+
+
+@pytest.mark.L0
+def test_sm90_fp8_decode_equal_large_logits_keep_the_p_bias():
+    """Q = K = 3072 makes every logit 128 * 3072^2: uniform probabilities give O = Amax_O = 1 exactly (the 2^8 P bias
+    is applied to the centered score, not lost in the rounding of a large scaled maximum)."""
+    bufs = _constant_decode(q=3072.0, k=3072.0, v=1.0)
+    assert torch.equal(bufs["o"].float(), torch.ones_like(bufs["o"].float())), bufs["o"].flatten()[:4]
+    assert bufs["amax_o"].item() == 1.0
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv", [1, 2])
+@pytest.mark.parametrize(
+    "output_dtype,v,descale_v,scale_o,want_o,want_amax",
+    [
+        # Pre-scale O = 131072 passes FP16's range; scale_o brings it to 16384 in E5M2.
+        (torch.float8_e5m2, 32768.0, 4.0, 1 / 8, 16384.0, 131072.0),
+        # A scaled O of 2^-26 rounds to 0 in FP16; Amax_O is still the pre-scale 1.
+        (torch.float16, 1.0, 1.0, 2.0**-26, 0.0, 1.0),
+    ],
+)
+def test_sm90_fp8_decode_split_keeps_the_pre_scale_range(split_kv, output_dtype, v, descale_v, scale_o, want_o, want_amax):
+    """Split partials hold O before scale_o at full range: split and unsplit write the exact O and Amax_O."""
+    bufs = _constant_decode(q=0.0, k=0.0, v=v, split_kv=split_kv, output_dtype=output_dtype, skv=256, descale_v=descale_v, scale_o=scale_o)
+    assert torch.equal(bufs["o"].float(), torch.full_like(bufs["o"].float(), want_o)), bufs["o"].flatten()[:4]
+    assert bufs["amax_o"].item() == want_amax
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv", [1, 2])
+def test_sm90_fp8_decode_underflowing_score_scale(split_kv):
+    """Descales of 2^-80 make the runtime score scale underflow to zero in FP32: the visible keys weigh equally and the
+    masked tail of the last tile stays at zero, so O = Amax_O = 1."""
+    bufs = _constant_decode(q=0.0, k=0.0, v=1.0, split_kv=split_kv, skv=200, descale_q=2.0**-80, descale_k=2.0**-80)
+    assert torch.equal(bufs["o"].float(), torch.ones_like(bufs["o"].float())), bufs["o"].flatten()[:4]
+    assert bufs["amax_o"].item() == 1.0
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("n_split", [1, 3])
+def test_sm90_fp8_decode_tile_range_at_the_int32_capacity(n_split):
+    """At the largest paged capacity (2^31 - 64 keys at page 64) the splits' tile ranges are nonnegative and tile
+    [0, 2^24) exactly; a split past the tiles is empty."""
+    import cutlass
+    from cudnn.sdpa.fwd.kernels.sm90.decode_fp8.kernel import kv_tile_range
+
+    kv_len = cutlass.Int32(2**31 - 64)
+    ranges = [tuple(int(t) for t in kv_tile_range(kv_len, cutlass.Int32(s), n_split)) for s in range(n_split + 1)]
+    assert ranges[0][0] == 0 and ranges[n_split - 1][1] == 2**24, ranges
+    assert all(t0 <= t1 and t1 == ranges[s + 1][0] for s, (t0, t1) in enumerate(ranges[:-1])), ranges
+    assert ranges[n_split][0] == ranges[n_split][1] == 2**24, ranges
+
+
 @pytest.mark.L0
 def test_sm90_fp8_decode_declines_too_many_query_rows():
     """Sixteen query heads per KV head over five tokens are 80 rows, past the body's 64-row N axis."""
