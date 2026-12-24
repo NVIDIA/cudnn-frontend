@@ -34,7 +34,7 @@ from .common import (
     summary_setup_context,
     torch_dtype_to_cudnn,
 )
-from .gdp_open_chunk import check_accepted, check_open_chunk, device_positions, open_chunk_size, window_limit
+from .gdp_open_chunk import WINDOW_LONG_ROWS, check_accepted, check_open_chunk, device_positions, open_chunk_size, window_limit
 from .gdp_train_states import OPERAND_NAMES, check_train_states, refuse_train_states_flags, train_state_rows, train_state_slots
 
 # ---------------------------------------------------------------------------
@@ -1812,12 +1812,18 @@ class EagerGdp(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 
 
-def gated_delta_product_open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None) -> int:
+def gated_delta_product_open_chunk_size(
+    num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None, long_sequences: bool = False
+) -> int:
     """Bytes of one row of the ``open_chunk`` buffer of :func:`gated_delta_product` for ``num_heads`` query heads
     (``num_v_heads`` value heads and ``num_k_heads`` key heads, each ``num_heads`` when ``None``).  Allocate the buffer
     as ``torch.uint8`` ``[N_pool, size]`` on the device, one row per row of the state pool; its first contents do not
-    matter.  The head counts are the call's (the heads of one rank under tensor parallelism)."""
-    return open_chunk_size(num_heads, num_v_heads, num_k_heads)
+    matter.  The head counts are the call's (the heads of one rank under tensor parallelism).  ``long_sequences``: the
+    row for sequences past 8192 tokens, 131072 bytes per head larger (it keeps the open piece of the schedule
+    ``call_invariant`` cuts such a sequence by); a buffer of the default size holds sequences of up to 8192 tokens, and
+    a call takes the path of the size its buffer has.  A window call (``num_accepted_tokens``) takes rows of the
+    default size."""
+    return open_chunk_size(num_heads, num_v_heads, num_k_heads, long_sequences)
 
 
 def gated_delta_product_window_limit(positions):
@@ -1976,7 +1982,9 @@ def gated_delta_product(
             the call around the token is: a prefix of a sequence returns the bytes the whole sequence returns for
             those tokens.  The bytes differ from the default's.  Served by the ``gdp_step_frost`` plan: forward only,
             ``batch_invariant=True``, ``num_householder = 3``, ``K = 128``, ``V = 64``,
-            no checkpoints, no context-parallel summaries and no context; anything else is declined.
+            no checkpoints, no context-parallel summaries and no context; anything else is declined.  A sequence
+            past 8192 tokens is cut at fixed token positions (8192, then every 2048 tokens up to 32768, then every
+            8192) and its pieces run side by side; the schedule is part of the bytes, the same alone and in any batch.
         open_chunk: with ``call_invariant``, the caller-owned uint8 buffer ``[N_pool, size]``
             (:func:`gated_delta_product_open_chunk_size`) that makes a sequence resumable at any token.  Row
             ``state_indices[i]`` of it and of the fp32 ``initial_state`` pool are sequence ``i``'s slot: the pool row is
@@ -1989,8 +1997,10 @@ def gated_delta_product(
             launches follow from its shapes alone, so it can be captured in a CUDA graph and replayed at other
             positions.  Requires ``state_indices`` and ``positions``; the pool is always written, and neither it nor
             the buffer may share bytes with another operand of the call (``ValueError``).  A call holds 1 to
-            4096 sequences and a sequence over a slot at most 8192 tokens; q and k are normalized by the caller
-            (``use_qk_l2norm_in_kernel=False``).
+            4096 sequences and a sequence over a slot at most 8192 tokens; with rows of
+            ``gated_delta_product_open_chunk_size(..., long_sequences=True)`` a sequence may pass them, cut by the
+            schedule of ``call_invariant`` with the open piece kept in the buffer row; q and k are normalized by the
+            caller (``use_qk_l2norm_in_kernel=False``).
         positions: with ``open_chunk``, the tokens each sequence has consumed before this call: ``[N]`` integers.  A
             CUDA int32 or int64 tensor is used as it is and checked on the device, with no host work; a CPU tensor or
             a sequence is checked on the host against ``cu_seqlens``, which is read back (one synchronization), and
@@ -1999,7 +2009,7 @@ def gated_delta_product(
             against the count the slot holds; on a mismatch (another sequence's slot, a skipped or repeated call,
             other head counts or dtypes) the sequence's rows of ``O`` are NaN and the slot stays invalid, every later
             call on it returning NaN, until a call at position ``0`` restarts it.  A position on the device that is
-            negative or would take the sequence past 8192 tokens, a ``state_indices`` entry outside the pool, and two
+            negative or would take the sequence past the slot's token range, a ``state_indices`` entry outside the pool, and two
             sequences of one call that name one slot (both of them) are refused the same way.  The state row of an
             invalid slot is unspecified.
         num_accepted_tokens: with ``open_chunk``, makes the call a window call of speculative decoding: an int32
@@ -2016,14 +2026,18 @@ def gated_delta_product(
             while the slot's 64-token block is open: :func:`gated_delta_product_window_limit` is the most tokens a
             window may hold for every draft to stay so.  A count that does not lead to the position, a position
             behind the tokens the slot holds or in front of its last block boundary is refused as a position
-            mismatch is (NaN rows, the slot invalid).
+            mismatch is (NaN rows, the slot invalid).  A window call runs inside a sequence's first 8192 tokens, on
+            rows of the default size: with rows of the ``long_sequences`` size it is a ``ValueError``, and a window
+            that would take the sequence past 8192 tokens is refused as a position past the slot's token range is.
         train_states: with ``call_invariant`` and no ``initial_state``, a caller-owned fp32 buffer
             ``[slots, HO, 64, 128]`` (:func:`gated_delta_product_train_state_slots` rows or more, contiguous, 16-byte
             aligned, sharing no bytes with another operand) that the forward's own launch fills with the state each
             64-token block of each sequence starts from: per sequence in call order, the zero state, then the state
             after each 64 tokens short of its end (:func:`gated_delta_product_train_state_rows`).  ``O`` keeps the bytes
             of the call without it, and a sequence's rows do not depend on the other sequences of the call; they are
-            the state-pool rows an ``open_chunk`` slot holds at the same positions.  The layout is the one the
+            the state-pool rows an ``open_chunk`` slot holds at the same positions.  A sequence of more than 10239
+            tokens is refused on the device: NaN in its rows of ``O``, its ``final_state`` row and its rows of the
+            buffer (the call stays uncut at any size, and past that length the cut schedule's bytes differ).  The layout is the one the
             ``cudnn::gated_delta_product_bwd`` op takes as ``state_checkpoints`` at
             ``checkpoint_every_n_tokens=192`` with ``call_invariant=False``.  Forward only: an operand that requires
             grad while grad is enabled is refused (``NotImplementedError``); a wrong dtype is a ``TypeError``, a wrong
@@ -2103,7 +2117,11 @@ def gated_delta_product(
         if output_context:
             raise ValueError("gated_delta_product: output_context cannot combine with overwrite_initial_state or state_indices (inference only)")
         if open_chunk is not None:
-            positions = device_positions(positions, state_indices, cu_seqlens, q.shape[0], q.device)
+            long_rows = open_chunk.dim() == 2 and open_chunk.shape[1] == open_chunk_size(q.shape[1], v.shape[-2], k.shape[-2], True)
+            if long_rows and num_accepted_tokens is not None:
+                raise ValueError(f"gated_delta_product: {WINDOW_LONG_ROWS}")
+            stepped = q.dtype == torch.bfloat16 and not safe_gate and not use_beta_sigmoid_in_kernel and q.shape[1] == v.shape[-2] == k.shape[-2]
+            positions = device_positions(positions, state_indices, cu_seqlens, q.shape[0], q.device, long_rows and stepped, long_rows)
             if q.shape[0] == 0:
                 return q.new_empty(0, max(q.shape[1], v.shape[-2]), v.shape[-1]), initial_state
         o, state_checkpoints = torch.ops.cudnn.gated_delta_product_fwd_overwrite_state(
