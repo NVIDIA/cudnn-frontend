@@ -21,7 +21,7 @@ def _cap_cpu_reference_threads():
     import torch
 
     previous = torch.get_num_threads()
-    torch.set_num_threads(min(_CPU_REFERENCE_THREADS, os.cpu_count() or 1))
+    torch.set_num_threads(min(_CPU_REFERENCE_THREADS, previous))
     yield
     torch.set_num_threads(previous)
 
