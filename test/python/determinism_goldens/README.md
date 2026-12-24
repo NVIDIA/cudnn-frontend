@@ -4,6 +4,25 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 paged D128 swap-AB: whole non-dividing GQA groups (2026-12-23 PT)
+
+Paged half D128 decode whose packed rows fit the swap-AB tile's live columns (S_q x G <= 8) now packs a group that
+shares no factor with the tile (G3, G5, G7) whole, with dead tail columns, instead of launching one unit per query
+head. Forward only; no golden changes.
+
+- `test_sdpa_fwd_decode_live_columns_determinism.py::test_whole_group_replay_batch` gains three swap-AB cases (BF16 S_q 1
+  G5 split 1, FP16 S_q 1 G7 split 4, BF16 S_q 2 G3 split 4). Each checks replays, reordered / duplicated batches by raw
+  bytes of O and FP32 Stats, a CUDA-graph capture with retained-input mutation and the independent FP64 reference; the
+  compiled module is asserted to be the swap-AB tile with `HEADS_PER_TILE == G`.
+- `test_sdpa_fwd_decode_live_columns_sm100.py::test_live_columns_pack_a_non_dividing_group_whole` runs the public graph
+  for G5, G7 and MTP-2 G3 and asserts the packed swap-AB route.
+- Run: SM100 functional part (148 SMs), cuDNN 9.30.0.32, torch 2.14.1+cu130, CuTe DSL 4.8.0:
+  `pytest -m "L0 or L1"` over both files and `test_sdpa_fwd_d256_implementation_contract.py`, `test_sdpa_graph_analyzer.py`,
+  `test_split_kv_heuristic.py`, `test_sdpa_fwd_placement.py`, `test_sdpa_fwd_small_half_implementation_contract.py`,
+  `test_sdpa_fwd_decode_d128_sm100.py`: 1787 passed, 7 skipped, 1 failed
+  (`test_multi_q_configuration_defaults_are_independent[128]`, which fails the same way on develop without this change).
+  SM103 not run.
+
 ### SM100 D64 multi-Q and D256 lookahead prefill with FP8 K/V (2026-12-23 PT)
 
 The converter warpgroup of the D128 multi-Q body (below) now also serves D64, at one or two CTAs, and the D256
@@ -135,6 +154,43 @@ the ordered form of `graph.execute` (`test_gdp_open_chunk_slot_call_declines_ove
 both are among the 46. Not covered: stored goldens (the
 tests compare bytes within one device), FP16 rows, a draft that crosses a 64-token block boundary and is dropped
 afterwards (refused), GB200 / GB300.
+
+### SM100 / SM103 / SM107 paged D128 FP8 swap-AB past sixteen rows (2026-12-21 PT)
+
+On cc 10.0, 10.3 and 10.7 the paged D128 per-tensor FP8 swap-AB tile now takes more than sixteen packed query rows (G <= 16), on a tile the
+row count names (`contract.d128_tile`), whatever the batch: the 32-column unit for 17-32 rows, the 64-row body for 33-64 rows
+and 32-column token units past 64. A 32-column launch whose CTAs fit one per SM is built for one
+CTA per SM with eight K/V stages instead of five. `test_wide_d128_swap_ab_replay_batch` (in `TestNativeFp8DecodeDeterminism`)
+runs one case per tile against the FP64 reference, each with a 393-key window, Amax and Stats: E5M2 to E4M3 at S_Q 3 x G 8
+(32-column unit, split 4), E4M3 to FP16 at S_Q 5 x G 8 with a 96-wide V (64-row body, split 4) and E5M2 to BF16 at S_Q 10 x G 8
+(32-column token units, split 1); every case poisons the query tokens past each sequence's length with NaN.
+`test_nonpositive_descale_swap_ab` runs a zero and a negative K descale on the 16-column tile, the 32-column unit and the 64-row
+body, and `test_d128_body64_folds_a_sink` a sink on the 64-row body at split 1 and 4, each against the reference. The in-launch
+reduction sweep (`TestFp8ClusterReduceSweep`) adds 16 chunks, two token units per head group, and the 32-column unit and its
+token units; each in-launch cell stores the two-launch form's O and Stats bytes.
+
+| GPU | Runtime | Result |
+|---|---|---|
+| GB200 (cc 10.0, 152 SMs, 1200 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.8.1 | 106 passed, 6 skipped; 82 passed, 10 skipped; 59 passed, 6 skipped; 1182 passed, 3 skipped |
+| GB300 (cc 10.3, 152 SMs, 1400 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.8.1 | 106 passed, 6 skipped; 82 passed, 10 skipped; 59 passed, 6 skipped; 1172 passed, 13 skipped |
+| VR200 (cc 10.7, 212 SMs, 2300 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.8.1 | `test_sdpa_fp8_sm107.py`: 21 passed, 10 skipped (`-k PagedSwapAB`); 19 passed (`-k Fp8ClusterReduce`); 75 passed, 27 skipped (`-k "WholeGroup or D128Fp8 or Decode"`); planning set 1112 passed, 73 skipped |
+
+- **Checked:** fixed-input replay (4 repeats); a sequence alone and in batches of 3 to 513 (insertion, reordering,
+  duplication) keeps its bytes; the 32-column orders cross the one- and two-CTA-per-SM builds (8 and 5 stages) with the same
+  bytes; ragged and empty lengths; retained CUDA Graph capture with poisoned V, O and workspace, then restore.
+- **Not run:** no golden is recorded for this runtime; no sanitizer run.
+
+```bash
+cd test/python
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "TestNativeFp8Decode"
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "Determinism or WholeGroup or PageChunks or SwapAB"
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "WholeGroup or Determinism or Fp8ClusterReduce"
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/frost/test_split_kv_heuristic.py \
+  sdpa/frost/test_sdpa_fwd_heuristics.py sdpa/frost/test_sdpa_fwd_placement.py \
+  sdpa/frost/test_sdpa_fwd_small_fp8_explicit_engines.py sdpa/frost/test_sdpa_fwd_small_fp8_implementation_contract.py
+# cc 10.7
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fp8_sm107.py -k "PagedSwapAB or Fp8ClusterReduce or WholeGroup or D128Fp8 or Decode"
+```
 
 ### SM107 paged D192/V128 per-tensor FP8 and MXFP8 D64 forward (2026-12-17 PT)
 
@@ -532,6 +588,29 @@ that the heuristics set the knob only on sets the row admits, within the recorde
 | --- | --- | --- | --- |
 | NVIDIA DRIVE P2021 (SM100, 68 SMs) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 4 "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduce" "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduceSweep" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py` | 12 device cells and 166 CPU cells passed |
 | B200 (SM100, 148 SMs, 1000 W) | same | graph-replay benchmark, 8/1 heads, 1 query token, page 16, 512 to 4,096 keys, batches 1, 8 and 32, splits 2, 4 and 8 | raw O bytes of the two forms equal in all 18 cells (not a pytest run) |
+
+### SM100 D128 half swap-AB in-launch reduction (2026-12-23 PT)
+
+`sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through
+`test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce`) covers the paged D128 rendering of the SM100 half swap-AB
+decode tile (`sdpa_fwd_sm100_d256_swap_ab` at a 128-wide envelope, eight or sixteen live columns) with
+`CLUSTER_K_REDUCE=1`. Forward only, through the graph API with a pinned engine and knob record. Each cell runs the
+two-launch and the in-launch form of one split count on the same inputs, checks each against the float64 reference,
+then compares O and FP32 Stats byte for byte.
+
+| Group | Cells | What varies |
+| --- | --- | --- |
+| Numerics and two-form bytes | 6 | splits 2, 3, 4 and 8; head ratios 16/2, 32/8, 16/1 (sixteen live columns) and 8/2 with 2 query tokens, causal; pages 16 and 32; a 1,536-key declaration; BF16 and FP16; live lengths 0, 1, 127, 128, 129, 513, 700, 777, 1,000 and 2,048 |
+| Element budget | 1 | 128 users x 16/2 heads, full 2,048-key caches, at 2, 4 and 8 chunks (786,432 BF16 O elements) |
+| Batch invariance and replay | 2 | at 2 and 8 chunks, one sequence alone, among 8, among 64, reversed and duplicated keeps its bytes; eight fresh-workspace launches of one batch store the same bytes |
+
+The CPU cells in `test_sdpa_fwd_decode_cluster_reduce.py` cover the contract predicate (the D128 envelope accepted, a
+32-column tile and other envelopes declined) and that the heuristics set the knob on a D128 swap-AB plan only within the
+recorded 148-SM unit bounds, at the plan's own split.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100, 148 SMs (compute capability 10.0) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 8 "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py` | 9 D128 swap-AB device cells and 4 D128 swap-AB CPU cells passed, among 259 cells of the two files (2,368 passed, 9 skipped with the related decode suites) |
 
 ### GDP `open_chunk` slots (2026-12-11)
 
@@ -16881,3 +16960,15 @@ Backward uses other kernels and is outside this suite.
 
 No golden is committed for the B200 / B300 runtimes. The warm stress (592 blocks, 4 per SM; 256 warm and 256 poisoned
 launches) had no mismatches; the unsafe control failed 200/200.
+
+## GLU+Hadamard FP32 bias replay and expert order — 2026-12-23
+
+`test_hadamard_fp32_bias_replay_and_expert_order` runs the NVFP4 GLU+Hadamard wrapper
+with an FP32 bias (three experts, 256/512/768 rows): four replays into fresh outputs are
+byte-identical and match the reference, and with the experts reordered (2, 0, 1) each
+expert's C/D, Amax and PostRhtAmax are byte-identical. B200, CUDA 13.0.2,
+PyTorch 2.14.0+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0. From `test/python`:
+
+```bash
+python3 -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py -k fp32_bias -q
+```

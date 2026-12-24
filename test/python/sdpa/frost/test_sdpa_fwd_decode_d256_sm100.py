@@ -1044,3 +1044,8 @@ class TestClusterReduce:
     test_d128_reduction_matches_reference_and_two_launch_bytes = staticmethod(_checks.test_d128_reduction_matches_reference_and_two_launch_bytes)
     test_d128_byte_identity_element_budget = staticmethod(_checks.test_d128_byte_identity_element_budget)
     test_d128_batch_invariance_and_replay = staticmethod(_checks.test_d128_batch_invariance_and_replay)
+    test_d128_swap_ab_reduction_matches_reference_and_two_launch_bytes = staticmethod(
+        _checks.test_d128_swap_ab_reduction_matches_reference_and_two_launch_bytes
+    )
+    test_d128_swap_ab_byte_identity_element_budget = staticmethod(_checks.test_d128_swap_ab_byte_identity_element_budget)
+    test_d128_swap_ab_batch_invariance_and_replay = staticmethod(_checks.test_d128_swap_ab_batch_invariance_and_replay)
