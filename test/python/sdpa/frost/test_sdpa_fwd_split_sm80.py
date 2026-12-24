@@ -39,8 +39,8 @@ def test_combine_form_keeps_the_own_forms_up_to_sixteen_splits():
     on, off, walk = comb.DECODE_GRID_ON, comb.DECODE_GRID_OFF, comb.DECODE_GRID_CHAIN_WALK
     assert combine_form(1, 8, 4, 128, 16, False) == off and combine_form(128, 8, 4, 128, 16, False) == off
     for splits in (17, 64, 128):
-        assert combine_form(1, 8, 17, 512, splits, False) == on
-        assert combine_form(128, 8, 17, 512, splits, False) == walk
+        assert combine_form(1, 8, 4, 512, splits, False) == on
+        assert combine_form(128, 8, 4, 512, splits, False) == walk
     small = SM80_DECODE_GRID_MAX_LEAN_BLOCKS
     assert combine_form(1, small, 1, 128, 32, False) == on and combine_form(1, small + 1, 1, 128, 32, False) == walk
     assert combine_form(1, 8, 4, 128, 32, True) == off and combine_form(1, 8, 4, 66, 32, False) == off

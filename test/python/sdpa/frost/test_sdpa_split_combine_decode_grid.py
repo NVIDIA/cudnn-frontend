@@ -339,6 +339,82 @@ def _check_half_partials(tag, shape, splits):
         assert _same(outs["on"], outs["off"]), f"splits {splits} <= 16: the decode-grid output must be bitwise the OFF form's"
 
 
+_CHAIN_WALK_KERNEL = "cudnn_kernel_cutlass__combine_chain_walk_kernel"
+_WALK_SHAPES = [(1, 8, 1, 64), (3, 6, 4, 128), (2, 5, 2, 256), (1, 3, 5, 160)]
+# One L0 case per partial dtype: three chains and a clamped tail (33), and two rounds (129).
+_WALK_L0 = {("bf16", (3, 6, 4, 128), 33), ("f16", (2, 5, 2, 256), 129), ("f32", (1, 3, 5, 160), 33)}
+
+
+def _walk_id(tag, shape, splits):
+    return "{}-b{}_h{}_sq{}_d{}-s{}".format(tag, *shape, splits)
+
+
+def _check_chain_walk(tag, shape, splits):
+    """The chain walk stores the decode-grid kernel's bytes: the same partials (dead splits, a dead chain, NaN dead
+    payloads) through ``DECODE_GRID_ON`` and ``DECODE_GRID_CHAIN_WALK``, O and LSE compared bitwise, plus the float64
+    reference of the rounded partials."""
+    from torch.profiler import ProfilerActivity, profile
+
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    b, h, sq, d = shape
+    out = torch.bfloat16 if tag != "f16" else torch.float16
+    otag = "f16" if tag == "f16" else "bf16"
+    op32, lp, _, _ = _partials(b, h, sq, d, splits)
+    if splits > 32:
+        # a whole chain dead on the last head
+        lp.view(splits, b, h, sq)[16:32, :, h - 1, :] = -torch.inf
+        op32.view(splits, b, sq, h, d)[16:32, :, :, h - 1, :] = torch.nan
+    op = op32 if tag == "f32" else op32.to(out)
+    ref_o, ref_lse = _reference_of(op.cpu().reshape(splits, b, sq, h, d), lp.cpu().reshape(splits, b, h, sq))
+    on = positional_entry(comb.compile_ptr(dtype_o=otag, has_lse=True, dtype_partial=tag, decode_grid=comb.DECODE_GRID_ON))
+    walk = positional_entry(comb.compile_ptr(dtype_o=otag, has_lse=True, dtype_partial=tag, decode_grid=comb.DECODE_GRID_CHAIN_WALK))
+    expect = _launch(on, op, lp, b, h, sq, d, splits, dtype=out)
+    got = _launch(walk, op, lp, b, h, sq, d, splits, dtype=out)
+    _check_reference(*got, ref_o, ref_lse, sq)
+    assert _same(got, expect), f"{tag} splits {splits}: the chain walk must store the decode-grid kernel's bytes"
+    assert _same(got, _launch(walk, op, lp, b, h, sq, d, splits, dtype=out)), "two launches differ"
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        _launch(walk, op, lp, b, h, sq, d, splits, dtype=out)
+    assert any(e.name.startswith(_CHAIN_WALK_KERNEL) for e in prof.events() if e.device_type.name == "CUDA"), "CHAIN_WALK runs the chain walk"
+
+
+def _reference_of(o, lse):
+    """float64 reference of split-major partials ``o`` [S, B, S_q, H, D] and ``lse`` [S, B, H, S_q] (dead splits: -inf)."""
+    scores = lse.double()
+    dead = torch.isneginf(scores).permute(0, 1, 3, 2).unsqueeze(-1)
+    maximum = scores.amax(0)
+    safe_maximum = torch.where(torch.isfinite(maximum), maximum, 0)
+    weights = (scores - safe_maximum).exp()
+    denominator = weights.sum(0)
+    safe_o = o.double().masked_fill(dead, 0)
+    ref_o = (weights.permute(0, 1, 3, 2).unsqueeze(-1) * safe_o).sum(0) / denominator.clamp_min(1).permute(0, 2, 1).unsqueeze(-1)
+    return ref_o, safe_maximum + denominator.log()
+
+
+@L0
+@pytest.mark.parametrize("tag,shape,splits", [pytest.param(*c, id=_walk_id(*c)) for c in sorted(_WALK_L0)])
+@pytest.mark.parametrize("_m", [pytest.param(None, marks=[requires_dsl, requires_sm80])])
+def test_chain_walk_is_bitwise_the_decode_grid(_m, tag, shape, splits):
+    _check_chain_walk(tag, shape, splits)
+
+
+@L1
+@pytest.mark.parametrize(
+    "tag,shape,splits",
+    [
+        pytest.param(t, s, n, id=_walk_id(t, s, n))
+        for t in ("bf16", "f16", "f32")
+        for s in _WALK_SHAPES
+        for n in (2, 16, 17, 33, 128, 129, 300)
+        if (t, s, n) not in _WALK_L0
+    ],
+)
+@pytest.mark.parametrize("_m", [pytest.param(None, marks=[requires_dsl, requires_sm80])])
+def test_chain_walk_is_bitwise_the_decode_grid_sweep(_m, tag, shape, splits):
+    _check_chain_walk(tag, shape, splits)
+
+
 @L0
 @pytest.mark.parametrize("_m", [pytest.param(None, marks=_gpu)])
 def test_decode_grid_strided_outputs_touch_only_their_elements(_m):

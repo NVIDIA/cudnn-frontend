@@ -17,10 +17,10 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 80, reason
 @pytest.mark.parametrize("d,splits", [(128, 3), (512, 17)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_split_forward_determinism(
-    d, splits, dtype, tile_m=None, tile_n=None, golden_suffix="", pack_gqa=False, heads=(8, 2), has_sink=True, s_kv=257, window=63
+    d, splits, dtype, tile_m=None, tile_n=None, golden_suffix="", pack_gqa=False, heads=(8, 2), has_sink=True, s_kv=257, window=63, s_q=17
 ):
     h, hk = heads
-    sq, sk = 17, s_kv
+    sq, sk = s_q, s_kv
     rng = torch.Generator().manual_seed(941)
     records = [tuple(torch.randn(shape, generator=rng).to(dtype) * 0.25 for shape in ((h, sq, d), (hk, sk, d), (hk, sk, d))) for _ in range(3)]
     sink_cpu = torch.linspace(-3, 3, h)
@@ -129,3 +129,10 @@ def test_sink_free_split_forward_determinism_past_sixteen_splits(dtype):
     """Without a sink the combine may take its decode-grid form, which past 16 splits rounds differently from the other
     forms: batch 1 and batch 129 must still take the same one.  Every split holds live keys, in both chains."""
     test_split_forward_determinism(64, 32, dtype, tile_m=16, tile_n=16, golden_suffix="-nosink-m16-n16", has_sink=False, s_kv=1024, window=None)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_sink_free_split_forward_determinism_across_combine_forms(dtype):
+    """Past 16 splits a small grid takes the decode-grid combine and a large one the chain walk: batch 1 (8 lean blocks) and
+    batch 129 (1032) take different forms here and must still store the same bytes."""
+    test_split_forward_determinism(64, 32, dtype, tile_m=16, tile_n=16, golden_suffix="-nosink-q4-m16-n16", has_sink=False, s_kv=1024, window=None, s_q=4)

@@ -16906,38 +16906,48 @@ files or strict golden artifacts.
 ## SM80 split forward with the decode-grid combine on half partials — 2026-12-24 (PT)
 
 A sink-free SM80 split plan past 16 splits now reduces its f16/bf16 partials
-with the shared decode-grid combine kernel when one batch's lean grid fits
-the 128-block bound. At 16 splits or fewer, and with a sink, the plan keeps the
-existing combine forms. Past 16 splits the two forms associate the sum
-differently, so the choice never reads the batch size.
+with the shared decode-grid combine kernel when the launch's lean grid holds at
+most 32 blocks, and with the new chain walk (`_combine_chain_walk_kernel`)
+otherwise. The chain walk replays the decode-grid kernel's chains on one warp
+per row and stores the same bytes at every split count, so the batch size may
+pick between them. At 16 splits or fewer, and with a sink, the plan keeps the
+existing combine forms.
 
 Tester: NVIDIA A100-PCIE-40GB (cc 8.0, 108 SMs), driver 13050; cuDNN 9.30.0
 (`backend_version()` 93000), CUDA 13.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0.
 Source: develop `8012535861` plus this change; the import path resolved to the
 branch checkout's `python/cudnn`.
 
-| Added L0 coverage | Cases | Contract |
+| Added coverage | Cases | Contract |
 | --- | --- | --- |
-| `test_sink_free_split_forward_determinism_past_sixteen_splits` | 2 GPU (f16, bf16) | D64, split 32, 16 x 16 tiles, causal bottom-right, no window, S_q 17, S_kv 1024 (every split live, both 16-split chains populated); fresh-buffer replay, float64 reference, batch 1 against batch 129 slots under CUDA Graph replay with reordered, duplicated and empty neighbors, and a changed neighbor |
+| `test_sink_free_split_forward_determinism_past_sixteen_splits` (L0) | 2 GPU (f16, bf16) | D64, split 32, 16 x 16 tiles, causal bottom-right, no window, S_q 17, S_kv 1024 (every split live, both 16-split chains populated); fresh-buffer replay, float64 reference, batch 1 against batch 129 slots under CUDA Graph replay with reordered, duplicated and empty neighbors, and a changed neighbor |
+| `test_sink_free_split_forward_determinism_across_combine_forms` (L0) | 2 GPU (f16, bf16) | the same at S_q 4: batch 1 (8 lean blocks) takes the decode-grid kernel, batch 129 (1032) the chain walk |
 | `test_decode_grid_reads_half_partials` (L0) and `..._sweep` (L1) | 2 + 30 GPU | f16/bf16 partials (L0: bf16 B1 H16 S_q4 D64 at 33 splits, f16 B2 H3 S_q5 D160 at 16), four shapes (B1 H6 S_q4 D128, B1 H16 S_q4 D64, B1 H24 S_q1 D256, B2 H3 S_q5 D160), splits 2 / 8 / 16 / 33: float64 reference of the rounded partials, two launches bitwise, the decode-grid kernel bitwise the existing forms at <= 16 splits, the AUTO entry unchanged |
+| `test_chain_walk_is_bitwise_the_decode_grid` (L0) and `..._sweep` (L1) | 3 + 81 GPU | fp32/bf16/f16 partials, four shapes (B1 H8 S_q1 D64, B3 H6 S_q4 D128, B2 H5 S_q2 D256, B1 H3 S_q5 D160), splits 2 / 16 / 17 / 33 / 128 / 129 / 300 (two and three rounds of 128), dead splits, NaN dead payloads and a whole dead chain: O and LSE bitwise the decode-grid kernel's, the float64 reference, two launches bitwise |
 
-Goldens: the two determinism cases were recorded into a new directory with
+Goldens: the four determinism cases were recorded into new directories with
 `CUDNN_DETERMINISM_RECORD` after their replay, reference and batch checks
-passed, compared against it with `CUDNN_DETERMINISM_GOLDENS` (2 passed), and
-added as new files under runtime key `7a6a3a13719e4329`; no existing golden
-changed. A recording with cuDNN 9.28.0 on the same part (key
+passed, compared against them with `CUDNN_DETERMINISM_GOLDENS` (all passed),
+and added as new files under runtime key `7a6a3a13719e4329`; no existing golden
+changed. The S_q 17 case was recorded twice, once with only the decode-grid
+kernel and once with the chain walk serving both batches: the files are
+identical. A recording with cuDNN 9.28.0 on the same part (key
 `09e1ee581db22f48`, not committed) has the same input and output hashes. The
 SM80 key `a29ca37b88513cb6` records driver 13020; the tester's driver is now
 13050, so that key cannot be reproduced here and holds no golden for these
 cases.
-Against the previous rule, which read the whole batch's grid, the same cases
-fail: `batch slot 0 o: 4/17408 bytes differ`, `lse: 18/544 bytes differ`.
-The SM80 forward split, paged, PackGQA, short-Q replay, half-contract and
-prepared-cache suites plus the combine suite ran at `-m "L0 or L1"`:
-**447 passed, 0 failed, 208 skipped** (the skips are the combine suite's
-Blackwell-only cases). After the level split, before the goldens were added,
-the same command gave the same counts. Unverified: SM86 / SM89 (these plans run the same host
-on those parts) and every runtime other than the one above.
+
+RED checks: a rule that read the whole batch's grid and switched to the
+existing forms fails the S_q 17 case (`batch slot 0 o: 4/17408 bytes differ`,
+`lse: 18/544 bytes differ`); a rule that sends the large grid to the existing
+forms instead of the chain walk fails the S_q 4 case (`batch slot 0 o: 2/4096
+bytes differ`, `lse: 4/128 bytes differ`). The SM80 forward split, paged,
+PackGQA, short-Q replay, half-contract and prepared-cache suites plus the
+combine suite ran at `-m "L0 or L1"`: **535 passed, 0 failed, 206 skipped**, the four goldens above compared and passed (the skips are the
+combine suite's Blackwell-only cases and the earlier SM80 goldens, which are keyed to
+`a29ca37b88513cb6`). Unverified: SM86 / SM89 (these plans run
+the same host on those parts), the gate and quantized arms of the chain walk
+(no SM80 entry reaches them), and every runtime other than the one above.
 
 ```bash
 cd test/python
