@@ -12198,18 +12198,25 @@ and repeated calls. The independent FP8 numerical oracle is checked first.
 The RTX 5070 Laptop (cc 12.0), CuTe DSL 4.8.1 and PyTorch 2.15.0+cu132
 also passed these six cases against runtime-keyed goldens. Their input and
 output hashes match the unchanged parent for the reciprocal-scale cases.
-The full SM120 FP8 backward file passed 85 cases with strict golden checks.
+At `67bb6672bac2` (cuDNN 9.26), all 85 FP8 backward cases and one FP8
+forward replay case passed with strict golden checks enabled and no skips.
 
-Four additional cases compare nonreciprocal `descale_s` values with the
+Four of the backward cases compare nonreciprocal `descale_s` values with the
 independent reference for BF16 and E4M3 gradients. A device-scale mutation
 under CUDA Graph replay checks that only dV and amax_dV double. All five
 failed on the parent and passed with the corrected scale placement.
 
-From `test/python`, with FROST enabled and recording unset:
+
+From the repository root:
 
 ```bash
-CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
-  pytest -m L0 sdpa/frost/test_sdpa_bwd_fp8_sm120.py -rs
+export CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/test/python/determinism_goldens"
+unset CUDNN_DETERMINISM_RECORD
+suite=test/python/sdpa/frost
+python -m pytest -m L0 -q $suite/test_sdpa_bwd_fp8_sm120.py --tb=short
+python -m pytest -m L0 -q $suite/test_sdpa_fp8_v_tail_sync_sm120.py \
+  -k 'v_tail_replay_and_batch and fp8 and 512 and e4m3 and not mxfp8' --tb=short
 ```
 
 Cross-runtime bit identity remains unverified.
