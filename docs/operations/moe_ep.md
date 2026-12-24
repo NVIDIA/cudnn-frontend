@@ -4,21 +4,21 @@ The MoeEP operation fuses token routing, expert SwiGLU computation, and
 expert-parallel communication. Global experts are sharded contiguously across
 the ranks of an expert-parallel process group.
 
-Inference and training share one `MoeEp` object but use separate call
-surfaces:
+Use the same `cudnn.MoeEp` API for ordinary and batch-invariant execution.
+Set `MoeEpConfig(batch_invariant=True, ...)` to enable batch invariance.
+Call `op(...)` for rollout. For training, call `op.prepare_training(...)`
+once and use `op.training_forward(...)` to also save auxiliary outputs.
+The call selects the role internally. See [batch-invariant formats](#batch-invariant-formats)
+for the supported combinations.
 
-- `MoeEp.__call__` and `warmup` for inference;
-- `prepare_training`, `training_forward`, `training_backward`, and the opt-in Rubin
-  `training_backward_with_wgrad` for training.
-
-Training is stateless with respect to caller tensors. The operator retains
+MXFP8 training is stateless with respect to caller tensors. The operator retains
 compiled kernels, runtime state, and one instance-owned NVSHMEM workspace, but it does not
 retain weights, saved forward state, or fallback weight staging. The symmetric
 input and final-output views it does own are handed to the caller explicitly
 by `training_symmetric_buffers`.
 
 MoeEP is distinct from the cuDNN graph
-[MoE Grouped Matmul](MoeGroupedMatmul.md) operation.
+[MoE Grouped Matmul](/operations/MoeGroupedMatmul) operation.
 
 ## Installation
 
@@ -58,11 +58,10 @@ When `gate_up_clamp=C`, the operation uses
 $\min(g_{t,k}, C)$ for the gate and
 $\mathrm{clip}(u_{t,k}, -C, C)$ for the up projection. Every route must name a
 global expert in `[0, E)`; negative IDs and dropped-route sentinels are not
-supported. Because the executable backend requires
-`apply_topk_in_fc1=True`, it applies $p_{t,k}$ to the SwiGLU result before
-FC2. The backend also stages plain inputs to MXFP8 and requantizes the routed
-intermediate before FC2, so the equations describe the mathematical operation
-rather than its finite-precision rounding.
+supported. With `apply_topk_in_fc1=True`, the backend applies $p_{t,k}$ to
+the SwiGLU result before FC2. Where supported, `False` applies it after FC2.
+Quantization of inputs and intermediates and the placement of this multiply
+can affect rounding.
 
 With $E$ global experts and an expert-parallel group of size $P$, each rank
 stores $E_{\mathrm{local}}=E/P$ consecutive experts. Global expert $e$ is
@@ -303,12 +302,82 @@ These fields change only how work is scheduled and transported. The forward
 output bytes match the default tuning for the same inputs.
 
 `MoeEpFc1WeightLayout.GATE_THEN_UP` denotes conventional source ordering.
-`GATE_UP_INTERLEAVED_32` denotes alternating 32-row gate/up strips. Inference
+`GATE_UP_INTERLEAVED_32` denotes alternating 32-row gate/up strips. MXFP8 inference
 supports both layouts and normalizes them to the same kernel-native layout.
-Training preparation, instance packing, native weights, and standalone pack
+MXFP8 training preparation, instance packing, native weights, and standalone pack
 functions support only `GATE_UP_INTERLEAVED_32`.
 
-### Bitwise-matched rollout and training forward
+### Batch-invariant formats
+
+`data_path.operand_format` selects the expert weight format. Activations use
+that same compute format unless you set `data_path.activation_format`.
+Passing a plain BF16 input to a quantized operator requests internal input
+quantization. Select `activation_format=MoeFormat.BF16` to keep it in BF16.
+For example, the following uses NVFP4 weights with BF16 activations (W4A16).
+
+```python
+from dataclasses import replace
+
+w4a16 = replace(
+    config,
+    batch_invariant=True,
+    data_path=MoeEpDataPathConfig(
+        operand_format=MoeFormat.NVFP4,
+        activation_format=MoeFormat.BF16,
+    ),
+)
+with MoeEp(w4a16) as op:
+    output = op(x_bf16, fc1_nvfp4, fc2_nvfp4, topk_idx, topk_weights)
+```
+
+All rows use BF16 combine and output. The size columns give the required
+multiples of `hidden_size` and `intermediate_size`. Unless indicated, these
+formats run on SM100, SM103 and SM107. Use equal contiguous expert shards,
+`1 <= top_k <= min(32, num_experts)` and `1 <= max_tokens_per_rank <= 65536`.
+The routing metadata supports at most 256 ranks.
+
+| `operand_format` | `activation_format` | Hidden | Intermediate | Supported calls |
+| --- | --- | --- | --- | --- |
+| `MXFP8` or `MXFP8_E5M2` | default | 128 | 256 | Rollout, training forward and backward |
+| `BF16` | default | 32 | 64 | Rollout and training forward |
+| `NVFP4` | default | 64 | 64 | Rollout |
+| `MXFP4` | default | 128 | 128 | Rollout on SM107 |
+| `MXFP4` | `MXFP8` | 128 | 128 | Rollout |
+| `NVFP4` | `BF16` | 32 | 64 | Rollout (W4A16) |
+| `MXFP8` or `MXFP8_E5M2` | `BF16` | 32 | 64 | Rollout (W8A16) |
+
+For BF16, FP4 and mixed formats, use `GATE_THEN_UP`, default tuning and
+padding, and `physical_recv_pool_rows=None`. W4A16 and W8A16 support up to
+32 ranks in one NVLink domain and require a CuTe DSL CUDA compiler of at
+least 13.2 and 13.0, respectively. Their route table requires
+`4 * max_tokens_per_rank * top_k * num_experts <= 2**31`.
+Matching MXFP8 and W8A16 require `apply_topk_in_fc1=True`.
+
+Use plain BF16 tensors for BF16 operands. Supply quantized weights and
+already quantized activations as `BlockScaledTensor` with `axis=1` and
+the logical shapes listed in [tensor contracts](#tensor-contracts).
+FP4 data packs two E2M1 values per `torch.uint8` along that axis, low
+nibble first. NVFP4 uses one `torch.float8_e4m3fn` scale per 16 values.
+MXFP4 and MXFP8 use one `torch.float8_e8m0fnu` scale per 32 values.
+NVFP4 block scales must include the full dequantization factor. The
+kernel uses unit global multipliers.
+
+Rollout and BF16 training forward cache packed weights separately.
+[MXFP8 training](#mxfp8-training-ownership-and-lifetime) borrows native
+weights from the caller for each call.
+Eager calls repack weights when their PyTorch versions change. Update
+the original tensors with `copy_()`. Writes through a byte view in
+`torch.inference_mode()` can leave the original version unchanged.
+If an external writer bypasses version tracking, call
+`torch.autograd.graph.increment_version` on each modified tensor.
+
+Before CUDA Graph capture, warm up with the same versioned weights
+and keep them unchanged through replay. Eager calls can use other
+weights between replays. Each distinct pack used during capture stays
+allocated until `MoeEp.close()`, even after the graph is destroyed.
+Finish all replays before closing the instance.
+
+### Bitwise-matched MXFP8 rollout and training forward
 
 Set `batch_invariant=True` on each participating `MoeEpConfig`. The mode uses
 the Blackwell MXFP8 kernel on SM100 and SM103 and the Rubin MXFP8 kernel on
@@ -344,6 +413,10 @@ Call `rollout(...)` for both decode and prefill. For training, pack the same
 logical MXFP8 weight bank with `train.pack_forward_weights(...)` and use the
 usual `prepare_training` and `training_forward` calls. Both phases stage
 ordinary BF16 or FP32 activations with the same row-wise MXFP8 quantizer.
+The batch-invariant input quantizer floors scales at the smallest normal
+FP32 value. An all-zero block now has E8M0 scale byte 1 instead of 0, and
+very small inputs can produce different payload bytes from earlier releases.
+This change applies only when staging ordinary activations in this mode.
 An axis-1 MXFP8 activation supplies its payload and scales directly. For
 E5M2, use `BlockScaledTensor(format=MoeFormat.MXFP8_E5M2, ...)` with
 `torch.float8_e5m2` data and `torch.float8_e8m0fnu` scales. This also
@@ -355,6 +428,48 @@ hold all routes at maximum capacity including expert padding. The two forward
 tunings may each select `epi_flag_batch=(1, 1)` or `(4, 2)`. Keep the other
 forward knobs at their defaults, or set `group_hint` to the resident cluster
 count. Incompatible forward configurations raise an error.
+
+### BF16 rollout and training forward
+
+Use the same BF16 weights for both calls. The main output matches bit for
+bit for fixed token inputs, routing, weights, clamp, top-k placement,
+architecture and EP topology. Save the auxiliary outputs in caller-owned
+buffers sized by `prepare_training`.
+
+```python
+from dataclasses import replace
+
+import torch
+from cudnn import MoeEpForwardWeights, MoeEpTrainingForwardOutputs
+
+bf16_config = replace(
+    config, batch_invariant=True,
+    data_path=MoeEpDataPathConfig(operand_format=MoeFormat.BF16),
+)
+with MoeEp(bf16_config) as op:
+    rollout = op(x, fc1, fc2, topk_idx, topk_weights)
+    requirements = op.prepare_training(device=x.device)
+
+    def allocate(name):
+        shape, stride, dtype, _ = requirements[name]
+        return torch.empty_strided(shape, stride, dtype=dtype, device=x.device)
+
+    out = MoeEpTrainingForwardOutputs(
+        output=op.training_symmetric_buffers()["output"],
+        fc1_preact=allocate("fc1_preact"),
+        fc1_a=allocate("fc1_a"),
+    )
+    training = op.training_forward(
+        x, topk_idx, topk_weights, weights=MoeEpForwardWeights(fc1, fc2), out=out,
+    )
+    assert torch.equal(rollout.view(torch.uint8), training.view(torch.uint8))
+```
+
+`fc1_a` stores dispatched BF16 activations. `fc1_preact` stores the raw
+FC1 outputs in alternating 16-column gate and up strips. Both use padded
+local expert segments. Leave all other auxiliary fields unset. BF16
+supports forward only. Backward, WGrad, native packing, discrete weights
+and explicit autotuning require MXFP8.
 
 ### Routing contract
 
@@ -369,7 +484,22 @@ warmup. `"trusted"` skips that device-value check and relies on the caller.
 Structural shape, dtype, device, capacity, aliasing, and output checks stay
 enabled in both modes. CUDA Graph capture and replay perform no semantic
 routing validation, so routing contents updated at captured addresses must
-continue to satisfy the same dense contract.
+continue to satisfy the same dense contract. A tensor first seen during
+capture still needs its first strict eager check.
+
+### First distributed forward
+
+For EP groups larger than one, warm up rollout and BF16 training forward
+separately. For each role, ranks exchange request validation errors before
+preparing the first launch. They also exchange packing and staging errors
+before the kernel can write to peers. If the group rejects a request or
+weight pack during this preparation, correct the inputs and retry the
+same role on every rank. The retry checks the request across ranks again.
+
+After that role is ready, calls skip these host exchanges. Keep inputs
+valid on every rank and launch in the same order. The retry guarantee
+does not cover failed collectives, cleanup failures or failures after
+distributed execution starts.
 
 ### Inference
 
@@ -390,7 +520,7 @@ output = op(
 For inference CUDA Graph capture, call `op.warmup(...)` with the exact
 bindings before capture. `MoeEp` supports `close()` and context-manager use.
 
-### Explicit sweep autotuning
+### Explicit sweep autotuning for MXFP8
 
 Explicit sweep autotuning is available before capture:
 
@@ -466,7 +596,7 @@ Both training methods and `prepare_training` use the immutable
 `config.training_weight_storage_mode`; they do not accept a per-call storage
 mode. Existing CUDA Graph executables are invalid after any winner change.
 
-### Stateless training preparation
+### Stateless MXFP8 training preparation
 
 Preparation allocates one set of private instance resources. It is collective over
 `ep_group` and must run outside CUDA Graph capture:
@@ -500,7 +630,7 @@ dtype, alignment, device, and non-aliasing before launch.
 `device=None` binds the current CUDA device. An explicit CUDA device takes
 precedence. Every later training tensor must use the bound device.
 
-### Native weight ABI
+### MXFP8 native weight ABI
 
 Forward and backward receive independent packs:
 
@@ -633,7 +763,7 @@ Set `MoeEpConfig.training_weight_storage_mode` before constructing the
 operator. Both training autotune methods and `prepare_training` consume that
 single value, and every EP rank must configure the same mode.
 
-### Forward
+### MXFP8 training forward
 
 ```python
 from cudnn import MoeEpTrainingForwardOutputs
@@ -821,7 +951,7 @@ The K tile equals the 128-row token padding, so no expert's reduction reads
 past its segment, and every M and N tile is complete, so no TMA box is
 clipped.
 
-### Ownership and lifetime
+### MXFP8 training ownership and lifetime
 
 - The caller owns all native weights, saved forward state, WGrad operands, and
   optional pack staging.
@@ -893,15 +1023,17 @@ consumed.
 
 ### CUDA Graph capture
 
-1. Collectively call `prepare_training`.
-2. Allocate every capture binding from the returned requirements.
-3. Materialize or provide native weights at stable addresses.
-4. Run ordinary forward/backward warmups for every captured specialization,
-   and one eager `training_wgrad` per captured WGrad output combination.
-5. Capture calls using every caller-owned destination returned by
-   `prepare_training()`, including primary outputs, saved forward state, and
-   forward/backward WGrad tensors, plus the `training_wgrad` destinations.
-6. Keep all captured input, output, saved-state, staging, and native-pack
+1. Collectively call `prepare_training()`. Bind `output` and, where
+   applicable, `grad_activation` and `dprob` to the corresponding views in
+   `training_symmetric_buffers()`. Allocate caller-owned destinations
+   according to the returned requirements.
+2. For [BF16 forward](#bf16-rollout-and-training-forward), provide versioned
+   logical weights and allocate `fc1_preact` and `fc1_a`. Keep the weights
+   unchanged through replay. For MXFP8, provide native weights.
+3. Warm up each captured specialization eagerly. For MXFP8, include each
+   captured backward and WGrad output combination.
+4. Capture calls with the prepared bindings on the training stream.
+5. Keep all captured input, output, saved-state, staging, and native-pack
    addresses stable until every referencing graph executable is destroyed.
 
 If one instance is used to capture multiple training graphs, capture them
@@ -922,6 +1054,10 @@ Private instance resources cannot grow during replay. Capacity changes require a
 new operator preparation; caller-address changes require recapture.
 
 ## Execution support
+
+The following limits describe MXFP8 execution. For BF16, FP4 and mixed
+formats, use the [batch-invariant formats](#batch-invariant-formats) table
+for the supported calls, dimensions and top-k placement.
 
 - NVIDIA Rubin SM107 GPUs (compute capability 10.7): inference and training,
   including `training_wgrad`, backward standalone combine, and backward rank
@@ -967,7 +1103,7 @@ graphs from one instance is unsupported and must not be used. When separate
 instances use separate streams, establish identical CUDA-event ordering on all
 EP ranks; identical host submission order does not establish device order.
 
-## Data formats
+## MXFP8 data formats
 
 `output_format` and `combine_format` take a `MoeFormat` enum value.
 `operand_format` selects `MoeFormat.MXFP8` (E4M3) or, with
@@ -981,8 +1117,7 @@ Inference activation and expert weights accept:
 - MXFP8 `BlockScaledTensor` values with logical block axis 1.
 
 The current executable output format is BF16. The expert-combine path accepts
-BF16 or MXFP8. NVFP4 types are represented by the public API but native NVFP4
-operands, combine, and output are not executable by this backend.
+BF16 or MXFP8. Batch-invariant execution requires BF16 combine.
 
 Training accepts contiguous BF16/FP32 or MXFP8 block-scaled activation and
 gradient inputs. Execution weights use the configured E4M3 or E5M2
@@ -1012,7 +1147,7 @@ Inference uses:
 All inference tensors must reside on one device, and the local token count must
 satisfy `T <= max_tokens_per_rank`.
 
-Stateless training uses:
+Stateless MXFP8 training uses:
 
 - `activation` and `grad_output`: contiguous `(T, H)`, BF16, FP32, or MXFP8;
 - `topk_idx`: contiguous `(T, K)`, Int32;

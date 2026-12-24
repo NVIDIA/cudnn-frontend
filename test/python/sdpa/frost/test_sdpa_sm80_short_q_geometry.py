@@ -97,6 +97,7 @@ def test_32_key_tile_serves_small_head_envelopes(dims, tile_m, warps):
 
 
 @pytest.mark.parametrize("dims", [(512, 512), (576, 512)])
-def test_32_key_tile_still_declines_wide_heads(dims):
+def test_wide_heads_take_16_or_32_key_tiles_only(dims):
+    validate_params(TemplateParams(d_qk=dims[0], d_v=dims[1], tile_m=32, num_warps=4, tile_n=32))
     with pytest.raises(ValueError, match="tile_n must be one of"):
-        validate_params(TemplateParams(d_qk=dims[0], d_v=dims[1], tile_m=32, num_warps=4, tile_n=32))
+        validate_params(TemplateParams(d_qk=dims[0], d_v=dims[1], tile_m=32, num_warps=4, tile_n=64))

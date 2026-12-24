@@ -24,7 +24,7 @@ import pytest
 import torch
 
 import cudnn.QSA.selection as qsa_mod
-from cudnn.frost.buffers import cutedsl_requirement_error
+from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error, cutedsl_requirement_error
 
 # the module imported ONE way: its names read off the module object
 QSA_BLOCK_SIZE, QSA_TOP_K, TOP_K_KERNEL_MAX = qsa_mod.QSA_BLOCK_SIZE, qsa_mod.QSA_TOP_K, qsa_mod.TOP_K_KERNEL_MAX
@@ -57,6 +57,8 @@ needs_sm100_family = pytest.mark.skipif(
 # instead of failing; the form checks and the count rule ahead of the gate, and the version-decline cell itself, run on any DSL.
 _CUTEDSL_REQUIREMENT = cutedsl_requirement_error("qsa_select_decode_forward")  # None at or above the floor
 needs_dsl_floor = pytest.mark.skipif(_CUTEDSL_REQUIREMENT is not None, reason=str(_CUTEDSL_REQUIREMENT))
+_TARGET_REQUIREMENT = None if _cc() is None else (cutedsl_arch_requirement_error(_cc()) or cutedsl_compiler_requirement_error(_cc()))
+needs_target = pytest.mark.skipif(_TARGET_REQUIREMENT is not None, reason=str(_TARGET_REQUIREMENT))
 
 
 def _inputs(batch, rows_per_seq, n_blocks_max, device, *, seed=0, n_heads=_H, dtype=torch.bfloat16):
@@ -492,6 +494,133 @@ def test_decode_rejects_a_mixed_cache_dtype_and_the_tile_knob_with_e4m3():
         qsa_select_decode_forward(qi, kbar.to(_E4M3), kv)
     with pytest.raises(ValueError, match="fixed 128-row tile"):
         qsa_select_decode_forward(qi.to(_E4M3), kbar.to(_E4M3), kv, m_block_size=16)
+
+
+@needs_dsl_floor
+@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 scaled FP8 decode")
+@pytest.mark.parametrize("heads, tie_break", [(32, 1), (64, 2)])
+def test_decode_sm90_scaled_fp8(heads, tie_break):
+    import cuda.bindings.driver as cuda_drv
+    from determinism_utils import assert_replays
+
+    rows, capacity, top_k, ratio = 4, 136, 7, 3
+    scale = 0.125
+    qi, kbar = _inputs(2, rows, capacity, "cuda", n_heads=heads + 1)
+    qi[0, 0].zero_()
+    qi, kbar = qi.round().to(_E4M3)[:, :, :heads], kbar.round().to(_E4M3)
+    rng = torch.Generator(device="cuda").manual_seed(37)
+    q_scale = torch.rand(qi.shape[:-1], generator=rng, device="cuda") + 0.25
+    k_scale = torch.rand(kbar.shape[:-1], generator=rng, device="cuda") + 0.5
+    kv = _kv_lens([398, 8], rows, "cuda")
+    positions = kv[:, None] - rows + torch.arange(rows, device="cuda")
+    ref = _decode_reference(qi.float() * q_scale[..., None], kbar.float() * k_scale[..., None], positions, ratio, scale)
+    kwargs = dict(top_k=top_k, block_size=ratio, q_scale=q_scale, k_scale=k_scale, tie_break=tie_break, scale=scale)
+    side = torch.cuda.Stream()
+
+    def run(shared):
+        side.wait_stream(torch.cuda.current_stream())
+        out = qsa_select_decode_forward(qi, kbar, kv, list_per_sequence=shared, stream=cuda_drv.CUstream(side.cuda_stream), **kwargs)
+        torch.cuda.current_stream().wait_stream(side)
+        return out
+
+    for shared in (True, False):
+        n = 1 if shared else rows
+        output = assert_replays(lambda: run(shared), repeats=2, allowed_inf={"scores": -torch.inf})
+        ids = output["block_ids"].view(-1, top_k)
+        _assert_rows(ids, output["scores"].view(-1, top_k), output["block_lens"].view(-1), ref[:, :n].reshape(-1, capacity), top_k)
+        first = 0 if tie_break == 1 else (398 + 1) // ratio - top_k
+        assert torch.equal(ids[0].sort().values, torch.arange(first, first + top_k, device="cuda"))
+
+
+@needs_dsl_floor
+@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 scaled FP8 decode")
+def test_decode_sm90_scaled_fp8_declines():
+    qi, kbar = _inputs(2, 4, 8, "cuda", n_heads=32)
+    qi, kbar = qi.to(_E4M3), kbar.to(_E4M3)
+    kv = _kv_lens([12, 16], 4, "cuda")
+    qs, ks = torch.ones((2, 4, 32), device="cuda"), torch.ones((2, 8), device="cuda")
+    for heads in (4, 8, 16):
+        with pytest.raises(NotImplementedError, match="n_heads"):
+            qsa_select_decode_forward(qi[:, :, :heads], kbar, kv, q_scale=qs[:, :, :heads].contiguous(), k_scale=ks)
+    with pytest.raises(NotImplementedError, match="16-byte aligned"):
+        qsa_select_decode_forward(qi.new_empty((2, 4, 32, _D + 1))[..., :_D], kbar, kv, q_scale=qs, k_scale=ks)
+    with pytest.raises(ValueError, match="float32"):
+        qsa_select_decode_forward(qi, kbar, kv, q_scale=qs.to(torch.float8_e8m0fnu), k_scale=ks)
+    with pytest.raises(ValueError, match="q_scale"):
+        qsa_select_decode_forward(qi, kbar, kv, q_scale=qs[:, :1].contiguous(), k_scale=ks)
+    with pytest.raises(ValueError, match="k_scale"):
+        qsa_select_decode_forward(qi, kbar, kv, q_scale=qs, k_scale=ks.unsqueeze(-1))
+    with pytest.raises(ValueError, match="contiguous"):
+        qsa_select_decode_forward(qi, kbar, kv, q_scale=qs, k_scale=ks.t().contiguous().t())
+
+
+@needs_cuda
+@needs_dsl_floor
+def test_decode_rejects_invalid_mxfp8_scales(monkeypatch):
+    qi, kbar = _inputs(2, 4, 136, "cuda", n_heads=64)
+    kv = _kv_lens([512, 256], 4, "cuda")
+    q8, k8 = qi.to(_E4M3), kbar.to(_E4M3)
+    sf = torch.empty((2, 256, 4), dtype=torch.float8_e8m0fnu, device="cuda")
+    with pytest.raises(ValueError, match="q_scale"):
+        qsa_select_decode_forward(q8, k8, kv, k_scale=sf)
+    with pytest.raises(ValueError, match="k_scale"):
+        qsa_select_decode_forward(qi, kbar, kv, q_scale=sf, k_scale=sf)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 1))
+    with pytest.raises(NotImplementedError, match=r"10\.1"):
+        qsa_select_decode_forward(q8, k8, kv, list_per_sequence=False, q_scale=sf, k_scale=sf)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    with pytest.raises(ValueError, match="q_scale"):
+        qsa_select_decode_forward(q8, k8, kv, list_per_sequence=True, q_scale=sf, k_scale=sf)
+    with pytest.raises(ValueError, match="k_scale"):
+        qsa_select_decode_forward(q8, k8, kv, list_per_sequence=False, q_scale=sf, k_scale=sf.float())
+
+
+@needs_cuda
+@needs_dsl_floor
+@pytest.mark.skipif(not hasattr(torch, "float4_e2m1fn_x2"), reason="packed FP4 unavailable")
+def test_decode_rejects_invalid_fp4_inputs(monkeypatch):
+    qi = torch.empty((2, 4, 64, 64), dtype=torch.float4_e2m1fn_x2, device="cuda")
+    kbar = qi.new_empty((2, 136, 64))
+    kv = _kv_lens([512, 256], 4, "cuda")
+    sf = torch.empty((2, 256, 8), dtype=_E4M3, device="cuda")
+    with pytest.raises(ValueError, match="k_scale"):
+        qsa_select_decode_forward(qi, kbar, kv, q_scale=sf)
+    with pytest.raises(ValueError, match="64"):
+        qsa_select_decode_forward(qi, kbar.new_empty((2, 136, 128)), kv, q_scale=sf, k_scale=sf)
+    with pytest.raises(ValueError, match="k_scale"):
+        qsa_select_decode_forward(qi, kbar, kv, q_scale=sf, k_scale=sf.view(torch.float8_e8m0fnu))
+    for cc in ((9, 0), (10, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cc)
+        with pytest.raises(NotImplementedError, match="SM100"):
+            qsa_select_decode_forward(qi, kbar, kv, list_per_sequence=False, q_scale=sf, k_scale=sf)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    with pytest.raises(ValueError, match="q_scale"):
+        qsa_select_decode_forward(qi, kbar, kv, list_per_sequence=True, q_scale=sf, k_scale=sf)
+
+
+@needs_dsl_floor
+@needs_target
+@pytest.mark.skipif(_cc() not in ((10, 0), (10, 3), (10, 7)), reason="Block-scaled selector requires SM100/103/107")
+@pytest.mark.parametrize("precision", ["mxfp8", "mxfp4", "nvfp4"])
+@pytest.mark.parametrize("heads", [4, 64])
+def test_decode_block_scaled_shared_and_per_row_scales(heads, precision):
+    from cudnn.deepseek_sparse_attention.utils.sm100.mxfp8_scale_utils import pack_qk_scale_bshd
+    from deepseek_sparse_attention.cutedsl.dsa_utils import _require_sm100_indexer, make_random_indexer_input
+
+    _require_sm100_indexer(precision)
+    rows, capacity, top_k = 4, 264, 128
+    qi, q_ref, q_sf = make_random_indexer_input(precision, (2, rows, heads + 1, _D), device="cuda", seed=41)
+    qi, q_ref, q_sf = qi[:, :, :heads], q_ref[:, :, :heads], q_sf[:, :, :heads]
+    kbar, k_ref, k_sf = make_random_indexer_input(precision, (2, capacity, _D), device="cuda", seed=43)
+    kv = _kv_lens([1021, 245], rows, "cuda")
+    positions = kv[:, None] - rows + torch.arange(rows, device="cuda")
+    scale = _D**-0.5 * 0.375 if precision == "nvfp4" else (0.125 if precision == "mxfp8" else None)
+    ref = _decode_reference(q_ref, k_ref, positions, QSA_BLOCK_SIZE, _D**-0.5 if scale is None else scale)
+    for shared in (True, False):
+        n = 1 if shared else rows
+        q_scale, k_scale = pack_qk_scale_bshd(q_sf[:, :n].contiguous(), k_sf.unsqueeze(2), heads)
+        ids, lens, scores = qsa_select_decode_forward(qi, kbar, kv, top_k=top_k, list_per_sequence=shared, q_scale=q_scale, k_scale=k_scale, scale=scale)
+        _assert_rows(ids.view(-1, top_k), scores.view(-1, top_k), lens.view(-1), ref[:, :n].reshape(-1, capacity), top_k)
 
 
 @needs_dsl_floor

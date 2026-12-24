@@ -277,13 +277,16 @@ class SdpaBwdKnobs:
     domain it honors, and the probe rejects the engine for any request outside
     that domain (a knob is honored or the engine is ineligible — never silently
     degraded). Publicly each field is one ``cudnn.knob_type`` of the shared
-    vocabulary (``to_public`` / ``from_public``): ``TILE_M`` / ``TILE_N``.
+    vocabulary (``to_public`` / ``from_public``): ``TILE_M`` / ``TILE_N`` / ``SPLIT_K_SLC``.
     """
 
     tile_m: Optional[int] = None  # Q sequence tile width (q_tile)
     tile_n: Optional[int] = None  # KV sequence tile width (kv_tile)
+    # CTAs sharing one (key tile, KV head) of the dK / dV reduction, each over ratio / split_k of the group's query heads;
+    # their fp32 partials are folded in a fixed order, so every value gives repeatable bytes.
+    split_k: Optional[int] = None
 
-    _PUBLIC_KNOBS = (("tile_m", "TILE_M"), ("tile_n", "TILE_N"))
+    _PUBLIC_KNOBS = (("tile_m", "TILE_M"), ("tile_n", "TILE_N"), ("split_k", "SPLIT_K_SLC"))
 
     def to_public(self) -> dict:
         """``{cudnn.knob_type: int}`` for every field that is set."""
@@ -427,6 +430,7 @@ class Capabilities:
     # Tuning-knob domains this engine's lowering honors (see SdpaBwdKnobs).
     tile_ms: frozenset[int] = frozenset()
     tile_ns: frozenset[int] = frozenset()
+    split_ks: frozenset[int] = frozenset()
     # Bottom-right causal is served only when S_q is a multiple of this (1 = any
     # S_q, the default).  A body that derives the bottom-right diagonal S_kv - S_q
     # (and the q-tile trim behind it) from its PADDED q extent is wrong by
@@ -572,6 +576,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         for value, domain, label in (
             (requested.tile_m, (capabilities.thd_tile_ms or capabilities.tile_ms) if facts.thd else capabilities.tile_ms, "tile_m"),
             (requested.tile_n, (capabilities.thd_tile_ns or capabilities.tile_ns) if facts.thd else capabilities.tile_ns, "tile_n"),
+            (requested.split_k, capabilities.split_ks, "split_k"),
         ):
             if value is not None and value not in domain:
                 return f"requested {label}={value} is outside this engine's domain {sorted(domain)}"
@@ -1068,6 +1073,23 @@ def runtime_scale_refusal(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requeste
     return mismatch(spec.capabilities, replace(facts, dynamic_scale=False, scale=-1.0), requested)
 
 
+def runtime_scale_refusal_args(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None) -> dict:
+    """PreparedBwdLaunch's refusal arguments: the reason, and the first other offered row that admits the graph and
+    serves any sign ("<id> (<name>)")."""
+    from cudnn.engines.manifest import offered_engine_id
+
+    refusal = runtime_scale_refusal(spec, facts, requested)
+    if refusal is None:
+        return {"scale_refusal": None}
+    for other in ENGINE_SPECS:
+        if other.name == spec.name or mismatch(other.capabilities, facts) is not None or runtime_scale_refusal(other, facts) is not None:
+            continue
+        engine_id = offered_engine_id(other.name)
+        if engine_id is not None:
+            return {"scale_refusal": refusal, "any_sign_engine": f"{engine_id} ({other.name})"}
+    return {"scale_refusal": refusal}
+
+
 def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None, api_type: str = _SM120):
     """Lower the selected SDPA backward engine through its DSL adapter.
 
@@ -1238,7 +1260,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         from types import SimpleNamespace
         from .prepared import PreparedBwdLaunch
 
-        prepared = PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested))
+        prepared = PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested))
         if sink_pass:
             from .dsink_pass import build_launch
 
@@ -1743,7 +1765,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested)),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested)),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -2078,6 +2100,8 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         # check_support as a THD plan and lowers onto the packed fp8 chain (`prepared_sm107.compile_plan_fp8_thd`).
         **_thd_ctor_facts(facts, stats_geom),
         **({"thd_ragged_offsets": {port: (dtype, mult) for port, (_, dtype, mult) in ragged.items()}} if ragged else {}),
+        **({"pair_split": requested.split_k} if requested is not None and requested.split_k is not None else {}),
+        **({"batch_invariant": True} if api_type == _SM100_D128_FP8 and facts.batch_invariant else {}),
     )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
     api.compile()
@@ -2128,7 +2152,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested)),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested)),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -3051,7 +3075,14 @@ def _sm100_d128_fp8_pair_spec() -> EngineSpec:
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), sm_hi=_RUBIN[1])
+    return explicit_engine(
+        _sm100_d128_fp8_spec(),
+        _sm100_q.D128_FP8_PAIR,
+        partial(lower, lower_impl=lower_impl),
+        sm_hi=_RUBIN[1],
+        split_ks=frozenset(_sm100_q.FP8_PAIR_SPLITS),
+        knob_check=_sm100_q.fp8_pair_split_mismatch,
+    )
 
 
 def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:

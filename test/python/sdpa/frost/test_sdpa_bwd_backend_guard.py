@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Legacy SM90 ragged-backward exclusion, replay protection, and version detector."""
 
+import sys
 from dataclasses import replace
 
 import cudnn
@@ -379,9 +380,19 @@ def test_nonpositive_scale_backend_plans_are_right_or_withheld(monkeypatch, scal
     excluded = guard.backend_engine_guard(graph, graph._facts_for(graph_analyzer.analyze))
     backend = [i for i, plan in enumerate(graph.plans) if not is_python_engine(plan.engine_id)]
     assert not {int(graph.plans[i].engine_id) for i in backend} & set(excluded)
+    executed = False
     for index in backend:
-        _run_backend_plan(graph, pack, tensors, index)
+        try:
+            _run_backend_plan(graph, pack, tensors, index)
+        except RuntimeError as error:
+            message = str(error)
+            if "SDPA requires a finite, positive attention scale" in message and "CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND" in message:
+                continue
+            raise
+        executed = True
         assert not _gradients_wrong(tensors, want), graph.get_plan_name_at_index(index)
+    if not executed:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no executable backend plans for this graph")
 
 
 def test_nonpositive_scale_guard_is_current(monkeypatch):
@@ -401,11 +412,17 @@ def test_nonpositive_scale_guard_is_current(monkeypatch):
         for index, plan in enumerate(graph.plans):
             engine = int(plan.engine_id)
             if engine in engines and engine not in seen:
+                try:
+                    _run_backend_plan(graph, pack, tensors, index)
+                except RuntimeError as error:
+                    message = str(error)
+                    if "SDPA requires a finite, positive attention scale" in message and "CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND" in message:
+                        continue
+                    raise
                 seen.add(engine)
-                _run_backend_plan(graph, pack, tensors, index)
                 outcomes.append((scale, engine, _gradients_wrong(tensors, want)))
     if not outcomes:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} offers none of engines {sorted(engines)} for this graph")
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no executable guarded plans from engines {sorted(engines)} for this graph")
     wrong = [outcome for outcome in outcomes if outcome[2]]
     if recorded is None:
         assert len(wrong) == len(outcomes), (
@@ -414,6 +431,81 @@ def test_nonpositive_scale_guard_is_current(monkeypatch):
         )
     elif cudnn.backend_version() >= recorded:
         assert not wrong, f"cuDNN {cudnn.backend_version()} (scale, engine, wrong) {outcomes} at or above the recorded fix {recorded}"
+
+
+@pytest.fixture
+def nonpositive_scale_plan_samples(monkeypatch):
+    from types import SimpleNamespace
+
+    cc = (10, 7)
+    monkeypatch.setattr(sys.modules[__name__], "_guarded_part", lambda: cc)
+    monkeypatch.setattr(guard, "NONPOSITIVE_SCALE_NAN_FIXED_IN", None)
+    monkeypatch.setattr(guard, "NONPOSITIVE_SCALE_NAN_NATIVE_ENGINES", {cc: (1,)})
+    monkeypatch.setattr(guard, "NONPOSITIVE_SCALE_NAN_TAIL_ENGINES", {cc: (1,)})
+    monkeypatch.setattr(guard, "backend_engine_guard", lambda *args: {})
+    graph = SimpleNamespace(
+        plans=[SimpleNamespace(engine_id=1) for _ in range(3)],
+        create_execution_plans=lambda *args: None,
+        _facts_for=lambda *args: None,
+        get_plan_name_at_index=lambda index: f"engine-1-config-{index}",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_nonpositive_scale_case", lambda *args: (graph, {}, {}, (), None))
+    return graph
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("numerically_wrong", [True, False], ids=["still-wrong", "numerically-fixed"])
+def test_nonpositive_scale_detector_samples_after_refused_config(monkeypatch, nonpositive_scale_plan_samples, numerically_wrong):
+    calls, checked = [], []
+
+    def execute(*args):
+        index = args[-1]
+        calls.append(index)
+        if index == 0:
+            raise RuntimeError("SDPA requires a finite, positive attention scale; CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND")
+
+    def wrong(*args):
+        checked.append(True)
+        return numerically_wrong
+
+    monkeypatch.setattr(sys.modules[__name__], "_run_backend_plan", execute)
+    monkeypatch.setattr(sys.modules[__name__], "_gradients_wrong", wrong)
+    try:
+        if numerically_wrong:
+            test_nonpositive_scale_guard_is_current(monkeypatch)
+        else:
+            with pytest.raises(AssertionError, match="some guarded plans return the right gradients"):
+                test_nonpositive_scale_guard_is_current(monkeypatch)
+    except pytest.skip.Exception as error:
+        pytest.fail(f"the second configuration must run: {error}")
+    assert calls == [0, 1, 0, 1]
+    assert len(checked) == 2
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("executable", [False, True], ids=["all-refused", "refused-and-executable"])
+def test_nonpositive_scale_ranked_plans_require_executable_comparison(monkeypatch, nonpositive_scale_plan_samples, executable):
+    calls, checked = [], []
+
+    def execute(*args):
+        index = args[-1]
+        calls.append(index)
+        if index == 0 or not executable:
+            raise RuntimeError("SDPA requires a finite, positive attention scale; CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND")
+
+    def wrong(*args):
+        checked.append(True)
+        return False
+
+    monkeypatch.setattr(sys.modules[__name__], "_run_backend_plan", execute)
+    monkeypatch.setattr(sys.modules[__name__], "_gradients_wrong", wrong)
+    if executable:
+        test_nonpositive_scale_backend_plans_are_right_or_withheld(monkeypatch, 0.0, False)
+    else:
+        with pytest.raises(pytest.skip.Exception, match="no executable backend plans"):
+            test_nonpositive_scale_backend_plans_are_right_or_withheld(monkeypatch, 0.0, False)
+    assert calls == [0, 1, 2]
+    assert len(checked) == (2 if executable else 0)
 
 
 # Backend engine 6 on cc 9.0 returns a wrong dQ for a deterministic dense backward at head pairs inside

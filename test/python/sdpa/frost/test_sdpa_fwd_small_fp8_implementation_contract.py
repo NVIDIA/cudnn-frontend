@@ -114,12 +114,14 @@ def _facts(**overrides):
         ({"has_paged_kv": True}, dict(cga=1, pack_gqa=True), "swap_ab"),
         ({"has_paged_kv": True, "s_q": 3}, dict(cga=1, pack_gqa=True), "swap_ab"),
         ({"has_paged_kv": True, "s_q": 4}, dict(cga=1, pack_gqa=True), "swap_ab"),
-        ({"has_paged_kv": True, "s_q": 5}, dict(cga=1, pack_gqa=True), "dual_kv"),
-        ({"has_paged_kv": True, "s_q": 4, "h_q": 6}, dict(cga=1, pack_gqa=True), "dual_kv"),
+        ({"has_paged_kv": True, "s_q": 5}, dict(cga=1, pack_gqa=True), "swap_ab"),
+        ({"has_paged_kv": True, "s_q": 5}, dict(cga=1, pack_gqa=True, swap_ab=0), "dual_kv"),
+        ({"has_paged_kv": True, "s_q": 4, "h_q": 6}, dict(cga=1, pack_gqa=True), "swap_ab"),
+        ({"has_paged_kv": True, "s_q": 17, "h_q": 8}, dict(cga=1, pack_gqa=True), "swap_ab"),
         ({"has_paged_kv": True, "h_q": 32}, dict(cga=1, pack_gqa=True), "swap_ab"),
-        ({"has_paged_kv": True, "s_q": 3, "device_cc": (10, 3)}, dict(cga=1, pack_gqa=True), "dual_kv"),
+        ({"has_paged_kv": True, "s_q": 3, "device_cc": (10, 3)}, dict(cga=1, pack_gqa=True), "swap_ab"),
         ({"has_paged_kv": True, "s_q": 3, "window_left": 255, "causal": True, "bottom_right": True}, dict(cga=1, pack_gqa=True), "dual_kv"),
-        ({"has_paged_kv": True, "device_cc": (10, 3)}, dict(cga=1, pack_gqa=True), "dual_kv"),
+        ({"has_paged_kv": True, "device_cc": (10, 3)}, dict(cga=1, pack_gqa=True), "swap_ab"),
         ({"has_paged_kv": True, "b": 65536}, dict(cga=1, pack_gqa=True), "dual_kv"),
         ({"has_paged_kv": True, "thd": True}, dict(cga=1, pack_gqa=True), "multi_q"),
         ({"has_paged_kv": True, "o_block_scale": 32}, dict(cga=1, pack_gqa=True), "dual_kv"),
@@ -137,11 +139,11 @@ def test_central_selection_preserves_body_boundaries(overrides, knobs, expected,
     assert selected.implementation == f"sdpa_fwd_sm100_d128_fp8_{expected}"
 
 
-def test_sixteen_live_rows_keep_dual_kv_across_one_short_wave(monkeypatch):
-    """Nine to sixteen packed rows ride swap-AB with sixteen live columns, except a launch of more than half and at most one wave
-    of KV units over a short cache, or a cache past the measured range, which keeps dual-KV. Bounds come from the module."""
+def test_sixteen_live_rows_take_swap_ab_at_every_unit_count(monkeypatch):
+    """Nine to sixteen packed rows ride swap-AB with sixteen live columns at every unit count and cache length; a windowed graph
+    past eight rows keeps dual-KV."""
     monkeypatch.setattr(legacy, "FP8_DUAL_KV_STREAM_ROUTED", True)
-    sms, keys = 148, heuristics.SM100_FP8_SWAP_AB_LIVE16_ONE_WAVE_MAX_KV
+    sms, keys = 148, 2048
     knobs = engines.SdpaFwdKnobs(cga=1, pack_gqa=True)
 
     def body(units, s_kv, s_q=4):
@@ -149,12 +151,26 @@ def test_sixteen_live_rows_keep_dual_kv_across_one_short_wave(monkeypatch):
         selected = heuristics.select_sm100_small_fp8_geometry(facts, knobs)
         return selected.implementation.rsplit("_fp8_", 1)[1], getattr(selected, "live_columns", None)
 
-    half = sms // 2
-    assert [body(u, keys) for u in (half, half + 1, sms, sms + 1)] == [("swap_ab", 16), ("dual_kv", None), ("dual_kv", None), ("swap_ab", 16)]
-    assert body(sms, keys + 1) == ("swap_ab", 16)
+    assert [body(u, keys) for u in (1, sms // 2 + 1, sms, sms + 1, 4 * sms)] == [("swap_ab", 16)] * 5
     assert body(sms, keys, s_q=2) == ("swap_ab", 8)
-    longest = heuristics.SM100_FP8_SWAP_AB_LIVE16_MAX_KV
-    assert [body(sms, longest), body(sms, longest + 1), body(sms, longest + 1, s_q=2)] == [("swap_ab", 16), ("dual_kv", None), ("swap_ab", 8)]
+    assert body(sms, 1 << 20) == ("swap_ab", 16)
+    windowed = _facts(has_paged_kv=True, s_q=4, b=sms, h_q=4, h_kv=1, s_kv=keys, device_sm_count=sms, window_left=128)
+    assert heuristics.select_sm100_small_fp8_geometry(windowed, knobs).implementation.endswith("_dual_kv")
+
+
+def test_d128_explicit_tile_is_honored_or_declined():
+    """Past sixteen packed rows an unset TILE_M takes the routed tile, an explicit one that serves the rows is honored (16 or 32,
+    64 for 33-64 rows), and any other is declined, never replaced."""
+    from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab import contract
+
+    knobs = engines.SdpaFwdKnobs(cga=1, pack_gqa=True, tile_n=128)
+    rows40 = _facts(has_paged_kv=True, s_q=5, b=8, h_q=32, h_kv=4, s_kv=4096, device_sm_count=148)  # 32 units: the 64-row body
+    assert contract.geometry(rows40, knobs).query_tile == 64
+    for tile in (16, 32, 64):
+        assert contract.mismatch(rows40, replace(knobs, tile_m=tile)) is None
+        assert contract.geometry(rows40, replace(knobs, tile_m=tile)).query_tile == tile
+    rows24 = _facts(has_paged_kv=True, s_q=3, b=8, h_q=32, h_kv=4, s_kv=4096, device_sm_count=148)
+    assert "TILE_M" in contract.mismatch(rows24, replace(knobs, tile_m=64))
 
 
 @pytest.mark.parametrize("variant", ["multi_q", "dual_kv", "swap_ab"])

@@ -24,7 +24,7 @@ from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 from .dglu_mxfp8_fc12_epilogue import DgluMxfp8Epilogue
 from .....schedulers.fc12_mapping import BlockPhase
 from .....schedulers.base import WorkIdAcquisitionMode
-from .dglu_mxfp8_schedule import build_dgrad_scheduler
+from .dglu_mxfp8_schedule import DFC2_PARTIAL_N_GRANULE, DFC2_READY_MASK_MAX_BITS, build_dgrad_scheduler
 from .dglu_mxfp8_fc12_extension import DgluMxFp8Fc12SchedExtension
 from ......helpers.discrete_weight import WeightStorageMode, initialize_discrete_weight_descriptors
 from ......api import KernelClass, StaticOrRuntimeIntegerType
@@ -32,7 +32,8 @@ from ..helpers.constants import SupportedMmaTileM, SupportedMmaTileN
 from ......helpers.iket_compat import iket
 from ......helpers.tmem_transpose import _TmemTranspose16x32Core
 from ......helpers.dsl_helpers import spin_wait
-from ......helpers.ptx_helpers import nanosleep
+from ......communication.nvlink_domain.sm_dispatch.ring import OperandUnitRing
+from ......helpers.ptx_helpers import nanosleep, special_register_u32
 from ......quant_def import CombineFormat, QuantKind
 from ......communication.nvlink_domain.token_comm import TokenCommArgs
 
@@ -48,6 +49,14 @@ class _EpilogueCommView:
     fc2_done_counter: Any = None
     fc2_output_workspace: Any = None
     combine_row_pool: Any = None   # token_back_mode None: the local grad_x row pool
+
+
+def _preact_load_kwargs(epilogue) -> dict:
+    """Extra ``cute.copy`` arguments of the c_load warp's preact TMA loads: the epilogue's L2 cache policy, if it sets
+    one (plain Python, evaluated while tracing; no argument keeps the default load)."""
+    if epilogue.preact_load_cache_policy is None:
+        return {}
+    return {"cache_policy": cutlass.Int64(epilogue.preact_load_cache_policy)}
 
 
 # =============================================================================
@@ -98,7 +107,6 @@ class Sm107Mxfp8DgluDfc21Kernel:
         phase_interleave_prologue_tiles: Optional[int] = None,
         phase_interleave_defer_consumers_until_full: bool = False,
         phase_interleave_fuse_ready_probe_and_producer_claim: bool = False,
-        use_scaled_cvt: bool = False,
         weight_storage_mode: WeightStorageMode = "contiguous",
         gate_up_interleaved: bool = True,
     ) -> None:
@@ -191,24 +199,6 @@ class Sm107Mxfp8DgluDfc21Kernel:
             raise ValueError(
                 "phase_interleave_prologue_tiles=0 requires full-ready consumer admission."
             )
-        if not isinstance(use_scaled_cvt, bool):
-            raise TypeError("use_scaled_cvt must be a bool.")
-        if use_scaled_cvt:
-            # scaled::n1::ue8m0 is accepted by ptxas only for the
-            # architecture-specific Rubin target, not sm_107/sm_107f.
-            from cutlass.cutlass_dsl import CuTeDSL
-
-            target = CuTeDSL._get_dsl().get_arch_enum()
-            target_tuple = (
-                int(target.major),
-                int(target.minor),
-                getattr(target, "suffix", "") or "",
-            )
-            if target_tuple != (10, 7, "a"):
-                raise ValueError(
-                    "use_scaled_cvt requires compilation for sm_107a; "
-                    f"got sm_{target_tuple[0]}{target_tuple[1]}{target_tuple[2]}"
-                )
         if weight_storage_mode not in ("contiguous", "discrete"):
             raise ValueError(
                 "weight_storage_mode must be 'contiguous' or 'discrete'; "
@@ -258,6 +248,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
         self.mma_tiler_mnk = mma_tiler_mnk
         self.cluster_shape_mn = (cluster_shape_mnk[0], cluster_shape_mnk[1])
         self.use_2cta_instrs = use_2cta_instrs
+        self._dfc1_pair_sfa1_tmem_col_offset = 16
         self.static_expert_shape = static_expert_shape
 
         # Fused fc12 sched-side knobs
@@ -284,51 +275,25 @@ class Sm107Mxfp8DgluDfc21Kernel:
         self.dfc2_c_pipe_stages = dfc2_c_pipe_stages
         self.dfc2_d_pipe_stages = dfc2_d_pipe_stages
         self.dfc2_acc_early_release = dfc2_acc_early_release
-        self.use_scaled_cvt = use_scaled_cvt
         self.weight_storage_mode = weight_storage_mode
         self.gate_up_clamp = abs(gate_up_clamp) if gate_up_clamp is not None else None
 
         self._validate_mma_tiler_and_cluster_shape()
         self.mma_tiler = mma_tiler_mnk
 
-        # Experimental dFC2 -> dFC1 streaming handoff.  One dFC2 N256 task
-        # produces gate256+up256, i.e. one contiguous K512 chunk for dFC1.
-        # Each CTA in the MMA pair publishes one bit into a packed Int32 mask;
-        # keeping the sign bit unused makes all host/DSL Int32 constants exact.
+        # dFC2 -> dFC1 streaming handoff.  One full dFC2 N256 task produces
+        # gate256+up256 (K512 total for dFC1; two split halves when gate/up are
+        # non-interleaved, or shorter on a partial last N tile).  The lean /
+        # warp-specialized epilogue publishes one bit per CTA into a packed
+        # Int32 mask (sign bit unused); the SM-specialized dual-WG epilogue
+        # uses counted ready words instead.
         self.dfc2_ready_chunk_k = 2 * mma_tiler_mnk[1]
         self.dfc2_ready_k_tiles_per_chunk = (
             self.dfc2_ready_chunk_k // mma_tiler_mnk[2]
         )
-        self.dfc2_ready_chunk_count = 0
-        self.dfc2_ready_full_mask = 0
-        if self.dfc2_subtile_publish:
-            if static_expert_shape is None:
-                raise ValueError(
-                    "dfc2_subtile_publish requires static_expert_shape so the "
-                    "packed ready mask can be specialized at compile time."
-                )
-            if self.dfc2_ready_chunk_k != 512 or mma_tiler_mnk[2] != 128:
-                raise ValueError(
-                    "dfc2_subtile_publish currently requires one K512 chunk "
-                    "per dFC2 task and K128 MMA tiles; got "
-                    f"chunk_k={self.dfc2_ready_chunk_k}, mma_k={mma_tiler_mnk[2]}."
-                )
-            dfc2_n_extent = static_expert_shape[1]
-            if dfc2_n_extent <= 0 or dfc2_n_extent % mma_tiler_mnk[1] != 0:
-                raise ValueError(
-                    "dfc2_subtile_publish requires the dFC2 N extent to be a "
-                    f"positive multiple of {mma_tiler_mnk[1]}; got {dfc2_n_extent}."
-                )
-            self.dfc2_ready_chunk_count = dfc2_n_extent // mma_tiler_mnk[1]
-            ready_bit_count = self.dfc2_ready_chunk_count * (
-                2 if use_2cta_instrs else 1
-            )
-            if ready_bit_count > 30:
-                raise ValueError(
-                    "dfc2_subtile_publish supports at most 30 ready bits in "
-                    f"one positive Int32 mask; got {ready_bit_count}."
-                )
-            self.dfc2_ready_full_mask = (1 << ready_bit_count) - 1
+        # Derived internally from the dispatch / epilogue implementation (False on the lean OR-mask epilogue;
+        # True only when the SM-specialized dual-WG counted-ready epilogue is installed).
+        self._init_dfc2_ready_config(counted=bool(getattr(self, "_use_counted_dfc2_ready", False)))
 
 
         self.cta_group = (
@@ -381,6 +346,28 @@ class Sm107Mxfp8DgluDfc21Kernel:
         self.token_back_mode: Optional[str] = "epi_warps"
         self.token_back_standalone: bool = False
         self.token_back_warp_id: Optional[Tuple[int, int, int, int]] = None
+        # MegaMoE SM-specialized dispatch (dispatch_mode "sm_specialized", no combine in the kernel): the transfer
+        # warps of dFC1-role CTAs pull the dispatch, the epilogue is the eight-warp class below, and cross-rank
+        # completion of remote dprob adds is fenced and published via EarlyTail.epilogue_dprob_done_arrive once all
+        # dFC2-role CTAs finish dFC2 (hidden behind the dFC1 tail).
+        self.sm_specialized_dispatch: bool = False
+        self.dgrad_epilogue_class = DgluMxfp8Epilogue
+        # SM-specialized dispatch, dFC1 B-reuse unit ring (``_plan_unit_ring`` of the MegaMoE kernel; False keeps the
+        # fixed AB ring). sA and sB alias one pool of ``unit_ring_units`` operand
+        # units (one per-CTA K-block tile of A or B) followed by ``unit_ring_pad_bytes``; SFA / SFB alias one SF ring.
+        # A dFC2 K block takes (A, B) units, a dFC1 pair K block (A0, A1, B) with the B operand reused from the MMA
+        # collector, a dFC1 single (A, B). dFC2-role CTAs cycle through the first ``unit_ring_dfc2_units`` (sPre / sD
+        # alias the units after them, spilling into the pad); dFC1-role CTAs lend the last ``unit_ring_lend_units`` units
+        # to the dispatch slots and grow their ring to every unit once their pull is drained (sources/communication/nvlink_domain/sm_dispatch/ring.py).
+        self.dfc1_unit_ring = False
+        self._unit_ring = OperandUnitRing()
+        self.unit_ring_units = 0
+        self.unit_ring_dfc2_units = 0
+        self.unit_ring_lend_units = 0
+        self.unit_ring_unit_bytes = 0
+        self.unit_ring_pad_bytes = 0
+        self.unit_ring_pre_offset = 0
+        self.unit_ring_d_offset = 0
 
     def _validate_mma_tiler_and_cluster_shape(self) -> None:
         """Validate user-provided geometry against v1 fused-fc12 constraints."""
@@ -557,14 +544,13 @@ class Sm107Mxfp8DgluDfc21Kernel:
             dfc2_col_output=self.dfc2_col_output,
             dfc2_subtile_publish=self.dfc2_subtile_publish,
             dfc2_acc_early_release=self.dfc2_acc_early_release,
-            use_scaled_cvt=self.use_scaled_cvt,
             combine_format=getattr(self, "combine_format", None),
             combine_hidden=getattr(self, "hidden", None),
             act_func=self.act_func,
             gate_up_clamp=self.gate_up_clamp,
             gate_up_interleaved=self.gate_up_interleaved,
         )
-        self.epilogue = DgluMxfp8Epilogue(**_epi_common)
+        self.epilogue = self.dgrad_epilogue_class(**_epi_common)
 
         # Each logical preactivation-C pipeline stage owns a gate/up pair of
         # physical SMEM slots.  Keep one logical stage as the production
@@ -688,21 +674,72 @@ class Sm107Mxfp8DgluDfc21Kernel:
             f" ({_ab_per_stage/1024:.1f}KB)"
             f" = {self.num_ab_stage * _ab_per_stage}B"
         )
-        print(
-            f"[smem] capacity={self.smem_capacity}B ({self.smem_capacity//1024}KB)"
-            f"  occupancy={self.occupancy}"
-            f"  per-CTA budget={_per_cta_budget}B ({_per_cta_budget//1024}KB)\n"
-            f"{_ab_stage_report}"
-            f"  [A={a_copy_size}B B={b_copy_size}B"
-            f" SFA={sfa_copy_size}B SFB={sfb_copy_size}B]\n"
-            f"  fixed: misc={_misc_total}B (base={self._SmemMiscBudget}B"
-            f" + subclass_extra={_extra_misc}B)"
-            f"  preact(C)={self.num_c_stage}×{self.epilogue.preact_bytes_per_stage}B"
-            f"  sD(D)={self.num_d_stage}×{self.epilogue.d_bytes_per_stage}B"
-            f" (logical_pipe={self.dfc2_d_pipe_stages})"
-            f"  used={_total_used}B ({_total_used/1024:.1f}KB)"
-            f"  free={_free}B ({_free/1024:.1f}KB)\n"
+        if not self.sm_specialized_dispatch:
+            print(
+                f"[smem] capacity={self.smem_capacity}B ({self.smem_capacity//1024}KB)"
+                f"  occupancy={self.occupancy}"
+                f"  per-CTA budget={_per_cta_budget}B ({_per_cta_budget//1024}KB)\n"
+                f"{_ab_stage_report}"
+                f"  [A={a_copy_size}B B={b_copy_size}B"
+                f" SFA={sfa_copy_size}B SFB={sfb_copy_size}B]\n"
+                f"  fixed: misc={_misc_total}B (base={self._SmemMiscBudget}B"
+                f" + subclass_extra={_extra_misc}B)"
+                f"  preact(C)={self.num_c_stage}×{self.epilogue.preact_bytes_per_stage}B"
+                f"  sD(D)={self.num_d_stage}×{self.epilogue.d_bytes_per_stage}B"
+                f" (logical_pipe={self.dfc2_d_pipe_stages})"
+                f"  used={_total_used}B ({_total_used/1024:.1f}KB)"
+                f"  free={_free}B ({_free/1024:.1f}KB)\n"
+            )
+
+    def _init_dfc2_ready_config(self, *, counted: bool) -> None:
+        """Configure dFC2 -> dFC1 ready word format (bitmask OR vs counted add) from the dispatch plan."""
+        self.dfc2_ready_count = counted
+        self.dfc2_ready_chunk_count = 0
+        self.dfc2_ready_full_mask = 0
+        self.dfc2_partial_n = 0
+        self.dfc2_ready_partial_k_tiles = 0
+        if not self.dfc2_subtile_publish:
+            return
+        if self.static_expert_shape is None:
+            raise ValueError(
+                "dfc2_subtile_publish requires static_expert_shape so the "
+                "packed ready mask can be specialized at compile time."
+            )
+        if self.dfc2_ready_chunk_k != 512 or self.mma_tiler[2] != 128:
+            raise ValueError(
+                "dfc2_subtile_publish currently requires one K512 chunk "
+                "per dFC2 task and K128 MMA tiles; got "
+                f"chunk_k={self.dfc2_ready_chunk_k}, mma_k={self.mma_tiler[2]}."
+            )
+        dfc2_n_extent = self.static_expert_shape[1]
+        self.dfc2_ready_chunk_count = (
+            dfc2_n_extent + self.mma_tiler[1] - 1
+        ) // self.mma_tiler[1]
+        ready_bit_count = self.dfc2_ready_chunk_count * (
+            2 if self.use_2cta_instrs else 1
         )
+        if counted:
+            self.dfc2_ready_full_mask = ready_bit_count
+        else:
+            if (
+                dfc2_n_extent <= 0
+                or dfc2_n_extent % DFC2_PARTIAL_N_GRANULE != 0
+                or (2 * dfc2_n_extent) % self.mma_tiler[2] != 0
+            ):
+                raise ValueError(
+                    "dfc2_subtile_publish requires the dFC2 N extent to be a "
+                    f"positive multiple of {DFC2_PARTIAL_N_GRANULE}; got {dfc2_n_extent}."
+                )
+            self.dfc2_partial_n = dfc2_n_extent % self.mma_tiler[1]
+            self.dfc2_ready_partial_k_tiles = (
+                2 * self.dfc2_partial_n // self.mma_tiler[2]
+            )
+            if ready_bit_count > DFC2_READY_MASK_MAX_BITS:
+                raise ValueError(
+                    f"dfc2_subtile_publish supports at most {DFC2_READY_MASK_MAX_BITS} ready bits in "
+                    f"one positive Int32 mask; got {ready_bit_count}."
+                )
+            self.dfc2_ready_full_mask = (1 << ready_bit_count) - 1
 
     @staticmethod
     def _compute_stages(
@@ -1721,7 +1758,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
             ),
             # Fold the 2 CTAs of a cluster onto one fc1_ready slot
             cluster_m=self.epilogue._atom_thr_size,
-            fc2_ready_is_mask=self.dfc2_subtile_publish,
+            fc2_ready_is_mask=self.dfc2_subtile_publish and not self.dfc2_ready_count,
             weight_storage_mode=self.weight_storage_mode,
             weight_descriptor_workspace=weight_descriptor_workspace,
             expert_token_sizes=_aux_expert_sizes,
@@ -1800,8 +1837,27 @@ class Sm107Mxfp8DgluDfc21Kernel:
             ]
 
 
+        # Unit ring: sPre / sD alias operand units of the unit pool (no separate allocation). The eight-warp
+        # epilogue's dprob exchange (one Float32 per tile row, within the misc SMEM budget): EWG1's partial dFC2 dprob,
+        # so EWG0 adds each row's sum to the source rank with one remote add.
+        @cute.struct
+        class RingAbSharedStorage:
+            ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
+            acc_full_mbar_ptr: cute.struct.MemRange[
+                cutlass.Int64, self.num_acc_pipeline_stages * 2
+            ]
+            c_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, num_c_pipe_stage * 2]
+            tmem_dealloc_mbar_ptr: cutlass.Int64
+            tmem_holding_buf: cutlass.Int32
+            dprob_exchange: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, self.cta_tile_shape_mnk[0]], 16]
+            # Coalesced col-quant SF staging: 2 EWGs x 3 planes (col_gate, col_up, recompute) x 32 cols x 4 token_banks = 768 B.
+            col_sf_stage: cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, 2 * 3 * 32 * 4], 16]
+
         smem = utils.SmemAllocator()
-        storage = smem.allocate(CombinedAbSharedStorage)
+        if cutlass.const_expr(self.dfc1_unit_ring):
+            storage = smem.allocate(RingAbSharedStorage)
+        else:
+            storage = smem.allocate(CombinedAbSharedStorage)
 
         # next scheduler SMEM: a self-contained workspace carved from the same
         # allocator; its transport regions resolve against ``sched_smem_base``.
@@ -1817,8 +1873,9 @@ class Sm107Mxfp8DgluDfc21Kernel:
             token_comm_storage = None
 
         # The default path retains the original combined AB pipeline exactly.
+        # Unit ring: one producer arrival per unit (TMA-A for A units, TMA-B for B units).
         ab_pipeline_producer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread, 2
+            pipeline.Agent.Thread, 1 if self.dfc1_unit_ring else 2
         )
         num_tma_producer = (
             self.num_mcast_ctas_a + self.num_mcast_ctas_b - 1
@@ -1835,6 +1892,27 @@ class Sm107Mxfp8DgluDfc21Kernel:
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         ).make_participants()
+        ring_ctl = cutlass.Int32(-1)
+        ring_mbox = cutlass.Int32(0)
+        ring_pair = use_2cta_instrs  # the MMA posts the grow into both CTAs and the dispatch raises both flags
+        unit_a_tx = cutlass.Int32(0)
+        unit_b_tx = cutlass.Int32(0)
+        if cutlass.const_expr(self.dfc1_unit_ring):
+            # dFC2-role CTAs: the first unit_ring_dfc2_units units. dFC1-role CTAs: every unit but the lent ones
+            # while their dispatch holds those, the producer one phase early (every unit first takes a grant
+            # credit), growable (ring_ctl 0).
+            ring_stages = cutlass.Int32(self.unit_ring_dfc2_units)
+            ring_producer_phase = cutlass.Int32(1)
+            if self.token_comm.is_dispatch_cta():
+                ring_stages = cutlass.Int32(self.unit_ring_units - self.unit_ring_lend_units)
+                ring_producer_phase = cutlass.Int32(0)
+                ring_ctl = cutlass.Int32(0)
+            a_producer, a_consumer = self._unit_ring.make_participants(
+                a_producer, a_consumer, ring_stages, ring_producer_phase
+            )
+            # Expected bytes of one A unit / one B unit (both CTAs, data + scales).
+            unit_a_tx = cutlass.Int32(self.num_tma_load_a_bytes)
+            unit_b_tx = cutlass.Int32(self.num_tma_load_b_bytes)
         # TMA-A and TMA-B execute in distinct warps, so these aliases keep
         # independent participant state while preserving the old barrier.
         b_producer = a_producer
@@ -1868,15 +1946,17 @@ class Sm107Mxfp8DgluDfc21Kernel:
             tx_count=2 * self.epilogue.preact_bytes_per_stage,
             defer_sync=True,
         )
-        # d pipeline
-        d_producer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            32 * len(self.epilogue_warp_id),
-        )
-        d_pipeline = pipeline.PipelineTmaStore.create(
-            num_stages=num_d_stage // self.epilogue.d_output_slots,
-            producer_group=d_producer_group,
-        )
+        # d pipeline (4-warp epilogue only; DualWG creates per-EWG pipelines inside its run())
+        d_pipeline = None
+        if cutlass.const_expr(not self.sm_specialized_dispatch):
+            d_producer_group = pipeline.CooperativeGroup(
+                pipeline.Agent.Thread,
+                32 * len(self.epilogue_warp_id),
+            )
+            d_pipeline = pipeline.PipelineTmaStore.create(
+                num_stages=num_d_stage // self.epilogue.d_output_slots,
+                producer_group=d_producer_group,
+            )
 
 
         # TMEM allocator
@@ -1929,47 +2009,102 @@ class Sm107Mxfp8DgluDfc21Kernel:
         )
         sched_consumer = scheduler.make_consumer()
 
+        if cutlass.const_expr(self.dfc1_unit_ring):
+            ring_mbox = self.tc_smem_ws.tensor(
+                self.token_comm.ab_ring_mailbox_region, token_comm_storage.buffer.data_ptr()
+            ).iterator.toint()
+            if warp_idx == self.sched_warp_id:
+                if cute.arch.lane_idx() == 0:
+                    self._unit_ring.init_mailbox(ring_mbox)
+                self._unit_ring.fence_cluster()
         pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
 
         # SMEM tensors A / B / SFA / SFB (shared by fc1 / fc2)
-        sA = smem.allocate_tensor(
-            element_type=self.a_dtype,
-            layout=a_smem_layout_staged.outer,
-            byte_alignment=128,
-            swizzle=a_smem_layout_staged.inner,
-        )
-        sB = smem.allocate_tensor(
-            element_type=self.b_dtype,
-            layout=b_smem_layout_staged.outer,
-            byte_alignment=128,
-            swizzle=b_smem_layout_staged.inner,
-        )
-        sSFA = smem.allocate_tensor(
-            element_type=self.sf_dtype,
-            layout=sfa_smem_layout_staged,
-            byte_alignment=128,
-        )
-        sSFB = smem.allocate_tensor(
-            element_type=self.sf_dtype,
-            layout=sfb_smem_layout_staged,
-            byte_alignment=128,
-        )
-
-        # preact (dswiglu C) staging tensor
         preact_smem_layout_staged = self.epilogue.preact_staged_smem_layout(
             num_c_stage
         )
-        sPre = storage.sPre.get_tensor(
-            preact_smem_layout_staged.outer,
-            swizzle=preact_smem_layout_staged.inner,
-        )
-
-        # Unified dFC2 data-output store staging tensor.
         d_smem_layout_staged = self.epilogue.d_staged_smem_layout(num_d_stage)
-        sD = storage.sD.get_tensor(
-            d_smem_layout_staged.outer,
-            swizzle=d_smem_layout_staged.inner,
-        )
+        if cutlass.const_expr(self.dfc1_unit_ring):
+            # Unit ring: sB aliases the sA unit pool (A and B units share one layout), the pad follows the pool, SFB
+            # unit u (1024 B) aliases SFA slots 2u, 2u + 1 (512 B each).
+            sA = smem.allocate_tensor(
+                element_type=self.a_dtype,
+                layout=a_smem_layout_staged.outer,
+                byte_alignment=1024,
+                swizzle=a_smem_layout_staged.inner,
+            )
+            sB = cute.make_tensor(
+                cute.recast_ptr(
+                    cute.make_ptr(self.b_dtype, sA.iterator.toint(), cute.AddressSpace.smem, assumed_align=1024),
+                    b_smem_layout_staged.inner,
+                    dtype=self.b_dtype,
+                ),
+                b_smem_layout_staged.outer,
+            )
+            if cutlass.const_expr(self.unit_ring_pad_bytes > 0):
+                # dFC2-role sPre / sD may spill into it (it directly follows the unit pool).
+                smem.allocate_array(cutlass.Uint8, self.unit_ring_pad_bytes, byte_alignment=1024)
+            sSFA = smem.allocate_tensor(
+                element_type=self.sf_dtype,
+                layout=sfa_smem_layout_staged,
+                byte_alignment=128,
+            )
+            sSFB = cute.make_tensor(
+                cute.make_ptr(self.sf_dtype, sSFA.iterator.toint(), cute.AddressSpace.smem, assumed_align=128),
+                sfb_smem_layout_staged,
+            )
+            # dFC2-role CTAs: sPre / sD alias the units after their ring (dFC1-role CTAs never touch them).
+            sPre = cute.make_tensor(
+                cute.recast_ptr(
+                    cute.make_ptr(cutlass.BFloat16, sA.iterator.toint() + cutlass.Int32(self.unit_ring_pre_offset),
+                                  cute.AddressSpace.smem, assumed_align=1024),
+                    preact_smem_layout_staged.inner,
+                    dtype=cutlass.BFloat16,
+                ),
+                preact_smem_layout_staged.outer,
+            )
+            sD = cute.make_tensor(
+                cute.recast_ptr(
+                    cute.make_ptr(self.fc1_output_dtype, sA.iterator.toint() + cutlass.Int32(self.unit_ring_d_offset),
+                                  cute.AddressSpace.smem, assumed_align=1024),
+                    d_smem_layout_staged.inner,
+                    dtype=self.fc1_output_dtype,
+                ),
+                d_smem_layout_staged.outer,
+            )
+        else:
+            sA = smem.allocate_tensor(
+                element_type=self.a_dtype,
+                layout=a_smem_layout_staged.outer,
+                byte_alignment=128,
+                swizzle=a_smem_layout_staged.inner,
+            )
+            sB = smem.allocate_tensor(
+                element_type=self.b_dtype,
+                layout=b_smem_layout_staged.outer,
+                byte_alignment=128,
+                swizzle=b_smem_layout_staged.inner,
+            )
+            sSFA = smem.allocate_tensor(
+                element_type=self.sf_dtype,
+                layout=sfa_smem_layout_staged,
+                byte_alignment=128,
+            )
+            sSFB = smem.allocate_tensor(
+                element_type=self.sf_dtype,
+                layout=sfb_smem_layout_staged,
+                byte_alignment=128,
+            )
+            sPre = storage.sPre.get_tensor(
+                preact_smem_layout_staged.outer,
+                swizzle=preact_smem_layout_staged.inner,
+            )
+
+            # Unified dFC2 data-output store staging tensor.
+            sD = storage.sD.get_tensor(
+                d_smem_layout_staged.outer,
+                swizzle=d_smem_layout_staged.inner,
+            )
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
 
         # acc_fake layout: (MMA, MMA_M, MMA_N, STAGE)
@@ -1997,15 +2132,21 @@ class Sm107Mxfp8DgluDfc21Kernel:
         # ════════════════════════════════════════════════════════════════════
         if warp_idx == self.sched_warp_id:
             cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
+            if cutlass.const_expr(self.dfc1_unit_ring):
+                # dFC1-role CTA: the first credit of the units the dispatch never holds (the producer starts one
+                # phase early).
+                if self.token_comm.is_dispatch_cta():
+                    if cute.arch.lane_idx() == 0:
+                        self._unit_ring.grant(
+                            storage.ab_full_mbar_ptr.data_ptr() + self.num_ab_stage,
+                            0,
+                            self.unit_ring_units - self.unit_ring_lend_units,
+                        )
             # MegaMoE: block until the Router has published this rank's per-expert sizes
             self.token_comm_hook_sched_warp_pre_init_wait(token_comm_args)
             work_tile = scheduler.gen_next_work()
 
-            # With external admission enabled, the loop above drains both work
-            # streams and leaves an invalid tile, so this established path is
-            # naturally skipped.  With it disabled, behavior is unchanged.
             while work_tile.is_valid_tile:
-                consumer_was_published = cutlass.Boolean(False)
                 if cutlass.const_expr(
                     self.phase_interleave_defer_consumers_until_full
                 ):
@@ -2015,94 +2156,97 @@ class Sm107Mxfp8DgluDfc21Kernel:
                         # For bundle=2 the scheduler retains the adjacent tail;
                         # both tiles map to the same cell, so the head's full
                         # readiness also covers the tail returned next.
-                        consumer_counter_slot = (
-                            ext.fc2_readiness_counter_slot(work_tile)
-                        )
-                        consumer_counter_pointer = (
-                            ext.fc2_readiness_counter_pointer_for_slot(
-                                consumer_counter_slot
-                            )
-                        )
-                        if cutlass.const_expr(
-                            self.phase_interleave_fuse_ready_probe_and_producer_claim
-                        ):
-                            # The first fused loop iteration performs this
-                            # probe and, on a miss, claims one dependency-free
-                            # producer in the same cluster transaction.
-                            consumer_ready = cutlass.Boolean(False)
-                        else:
-                            consumer_ready = (
-                                scheduler.cluster_uniform_counter_ready(
-                                    consumer_counter_pointer,
-                                    ext.fc2_spin_threshold,
-                                    ready_is_mask=True,
+                        # dFC1 pair (unit ring): hold it until the dFC2 cells of every existing half (cell + 0
+                        # / + 1) are complete; the tail pair of an odd expert has no half 1.
+                        for pair_half in cutlass.range_constexpr(2 if self.dfc1_unit_ring else 1):
+                            half_live = True  # compile-time for half 0 (and for every non-pair tile)
+                            if cutlass.const_expr(pair_half == 1):
+                                half_live = work_tile.valid_tokens_in_cluster_tile > cutlass.Int32(
+                                    self.epilogue._atom_thr_size * self.epilogue._cta_tile_m
                                 )
-                            )
-
-                        while (not consumer_ready) and (
-                            not consumer_was_published
-                        ):
-
-                            if (not consumer_ready) and (
-                                not consumer_was_published
-                            ):
-                                # The held consumer remains outside the FIFO;
-                                # publish another producer ahead of it.  The
-                                # fused path performs the readiness probe and
-                                # conditional producer claim with one cluster
-                                # broadcast instead of two serialized rounds.
+                            if half_live:
+                                consumer_counter_slot = (
+                                    ext.fc2_readiness_counter_slot(work_tile)
+                                    + cutlass.Int32(pair_half)
+                                )
+                                consumer_counter_pointer = (
+                                    ext.fc2_readiness_counter_pointer_for_slot(
+                                        consumer_counter_slot
+                                    )
+                                )
                                 if cutlass.const_expr(
                                     self.phase_interleave_fuse_ready_probe_and_producer_claim
                                 ):
-                                    consumer_ready, producer_tile = (
-                                        scheduler.gen_next_linear1_work_unless_counter_ready(
-                                            consumer_counter_pointer,
-                                            ext.fc2_spin_threshold,
-                                            ready_is_mask=True,
-                                        )
-                                    )
+                                    # The first fused loop iteration performs this
+                                    # probe and, on a miss, claims one dependency-free
+                                    # producer in the same cluster transaction.
+                                    consumer_ready = cutlass.Boolean(False)
                                 else:
-                                    producer_tile = (
-                                        scheduler.gen_next_linear1_work()
-                                    )
-                                if not consumer_ready:
-                                    if producer_tile.is_valid_tile:
-                                        scheduler.publish_work(
-                                            ext.prepare_work_tile(producer_tile)
-                                        )
-                                        if cutlass.const_expr(
-                                            self.phase_interleave_fuse_ready_probe_and_producer_claim
-                                        ):
-                                            # Match the two-stage scheduler FIFO with one
-                                            # additional dependency-producing descriptor.
-                                            # Keep this a bounded burst so the held Linear2
-                                            # consumer is probed again after at most two claims.
-                                            producer_tile = (
-                                                scheduler.gen_next_linear1_work()
-                                            )
-                                            if producer_tile.is_valid_tile:
-                                                scheduler.publish_work(
-                                                    ext.prepare_work_tile(
-                                                        producer_tile
-                                                    )
-                                                )
-                                    else:
-                                        # All Linear1 descriptors are already
-                                        # in execution FIFOs.  Yield while
-                                        # they drain.
-                                        nanosleep(500)
-                                if cutlass.const_expr(
-                                    not self.phase_interleave_fuse_ready_probe_and_producer_claim
-                                ):
                                     consumer_ready = (
                                         scheduler.cluster_uniform_counter_ready(
                                             consumer_counter_pointer,
                                             ext.fc2_spin_threshold,
-                                            ready_is_mask=True,
+                                            ready_is_mask=not self.dfc2_ready_count,
                                         )
                                     )
-                if not consumer_was_published:
-                    scheduler.publish_work(ext.prepare_work_tile(work_tile))
+
+                                while not consumer_ready:
+                                    # The held consumer remains outside the FIFO;
+                                    # publish another producer ahead of it.  The
+                                    # fused path performs the readiness probe and
+                                    # conditional producer claim with one cluster
+                                    # broadcast instead of two serialized rounds.
+                                    if cutlass.const_expr(
+                                        self.phase_interleave_fuse_ready_probe_and_producer_claim
+                                    ):
+                                        consumer_ready, producer_tile = (
+                                            scheduler.gen_next_linear1_work_unless_counter_ready(
+                                                consumer_counter_pointer,
+                                                ext.fc2_spin_threshold,
+                                                ready_is_mask=not self.dfc2_ready_count,
+                                            )
+                                        )
+                                    else:
+                                        producer_tile = (
+                                            scheduler.gen_next_linear1_work()
+                                        )
+                                    if not consumer_ready:
+                                        if producer_tile.is_valid_tile:
+                                            scheduler.publish_work(
+                                                ext.prepare_work_tile(producer_tile)
+                                            )
+                                            if cutlass.const_expr(
+                                                self.phase_interleave_fuse_ready_probe_and_producer_claim
+                                            ):
+                                                # Match the two-stage scheduler FIFO with one
+                                                # additional dependency-producing descriptor.
+                                                # Keep this a bounded burst so the held Linear2
+                                                # consumer is probed again after at most two claims.
+                                                producer_tile = (
+                                                    scheduler.gen_next_linear1_work()
+                                                )
+                                                if producer_tile.is_valid_tile:
+                                                    scheduler.publish_work(
+                                                        ext.prepare_work_tile(
+                                                            producer_tile
+                                                        )
+                                                    )
+                                        else:
+                                            # All Linear1 descriptors are already
+                                            # in execution FIFOs.  Yield while
+                                            # they drain.
+                                            nanosleep(500)
+                                    if cutlass.const_expr(
+                                        not self.phase_interleave_fuse_ready_probe_and_producer_claim
+                                    ):
+                                        consumer_ready = (
+                                            scheduler.cluster_uniform_counter_ready(
+                                                consumer_counter_pointer,
+                                                ext.fc2_spin_threshold,
+                                                ready_is_mask=not self.dfc2_ready_count,
+                                            )
+                                        )
+                scheduler.publish_work(ext.prepare_work_tile(work_tile))
                 work_tile = scheduler.gen_next_work()
             # Sentinel publish (the tile is already invalid here).
             scheduler.publish_work(work_tile)
@@ -2204,32 +2348,54 @@ class Sm107Mxfp8DgluDfc21Kernel:
                     tAgA_slice = tAgA[(None, mma_tile_m, None, 0)]
                     tAgSFA_slice = tAgSFA[(None, mma_tile_m, None, 0)]
 
-                    a_producer.reset()
-                    peek_ab_empty_status = a_producer.try_acquire()
+                    if cutlass.const_expr(self.dfc1_unit_ring):
+                        # dFC2 K block = A unit (here) + B unit (TMA-B).
+                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                            handle = a_producer.acquire_and_advance(cutlass.Boolean(False), expected_tx=unit_a_tx)
+                            cute.copy(
+                                tma_atom_fc1_activation_1,
+                                tAgA_slice[(None, k_tile)],
+                                tAsA[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_a,
+                                mcast_mask=a_full_mcast_mask,
+                            )
+                            cute.copy(
+                                tma_atom_fc1_activation_1_sf,
+                                tAgSFA_slice[(None, k_tile)],
+                                tAsSFA[(None, cutlass.Int32(2) * handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_sfa,
+                                mcast_mask=sfa_full_mcast_mask,
+                            )
+                            a_producer.advance()
+                    else:
+                        a_producer.reset()
+                        peek_ab_empty_status = a_producer.try_acquire()
 
-                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                        handle = a_producer.acquire_and_advance(
-                            peek_ab_empty_status
-                        )
-                        peek_ab_empty_status = cutlass.Boolean(1)
-                        if handle.count + 1 < k_tile_cnt:
-                            peek_ab_empty_status = a_producer.try_acquire()
-                        cute.copy(
-                            tma_atom_fc1_activation_1,
-                            tAgA_slice[(None, handle.count)],
-                            tAsA[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
-                            tma_desc_ptr=desc_ptr_a,
-                            mcast_mask=a_full_mcast_mask,
-                        )
-                        cute.copy(
-                            tma_atom_fc1_activation_1_sf,
-                            tAgSFA_slice[(None, handle.count)],
-                            tAsSFA[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
-                            tma_desc_ptr=desc_ptr_sfa,
-                            mcast_mask=sfa_full_mcast_mask,
-                        )
+                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                            handle = a_producer.acquire_and_advance(
+                                peek_ab_empty_status
+                            )
+                            peek_ab_empty_status = cutlass.Boolean(1)
+                            if handle.count + 1 < k_tile_cnt:
+                                peek_ab_empty_status = a_producer.try_acquire()
+                            cute.copy(
+                                tma_atom_fc1_activation_1,
+                                tAgA_slice[(None, handle.count)],
+                                tAsA[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_a,
+                                mcast_mask=a_full_mcast_mask,
+                            )
+                            cute.copy(
+                                tma_atom_fc1_activation_1_sf,
+                                tAgSFA_slice[(None, handle.count)],
+                                tAsSFA[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_sfa,
+                                mcast_mask=sfa_full_mcast_mask,
+                            )
                     iket.range_pop()
 
                 else:
@@ -2240,7 +2406,27 @@ class Sm107Mxfp8DgluDfc21Kernel:
                         + work_tile_info.tile_m_idx // cutlass.Int32(self.epilogue._atom_thr_size)
                     )
                     counter_ptr = fc1_done_counter.iterator + counter_slot
-                    if cutlass.const_expr(self.dfc2_subtile_publish):
+                    if cutlass.const_expr(self.dfc1_unit_ring):
+                        # dFC1 pair: acquire both halves' dFC2 cells (the scheduler warp already held the pair until
+                        # they were full; this load orders the async reads after the producers' release).
+                        for pair_half in cutlass.range_constexpr(2):
+                            half_live = True
+                            if cutlass.const_expr(pair_half == 1):
+                                half_live = work_tile_info.valid_tokens_in_cluster_tile > cutlass.Int32(
+                                    self.epilogue._atom_thr_size * self.epilogue._cta_tile_m
+                                )
+                            if half_live:
+                                half_counter = fc1_done_counter.iterator + (counter_slot + cutlass.Int32(pair_half))
+                                ready_mask = cute.arch.load(half_counter, cutlass.Int32, sem="acquire", scope="gpu")
+                                ready_mask = cutlass.Int32(cute.arch.shuffle_sync(ready_mask, cutlass.Int32(0)))
+                                # The dFC2 tasks of the block are counted (dfc2_ready_count).
+                                while ready_mask < fc2_spin_threshold:
+                                    nanosleep(20)
+                                    ready_mask = cute.arch.load(half_counter, cutlass.Int32, sem="acquire",
+                                                                scope="gpu")
+                                    ready_mask = cutlass.Int32(cute.arch.shuffle_sync(ready_mask, cutlass.Int32(0)))
+                        cute.arch.fence_proxy("async.global")
+                    elif cutlass.const_expr(self.dfc2_subtile_publish):
                         # The scheduler's peek is advisory and happens in a
                         # different warp.  TMA-A must perform its own acquire
                         # before issuing an async read of producer-written data.
@@ -2256,7 +2442,6 @@ class Sm107Mxfp8DgluDfc21Kernel:
                         full_ready = (
                             ready_mask & fc2_spin_threshold
                         ) == fc2_spin_threshold
-                        cute.arch.fence_proxy("async")
                         cute.arch.fence_proxy("async.global")
                     else:
                         iket.range_push("tma_token_fc2_a_wait")
@@ -2310,17 +2495,246 @@ class Sm107Mxfp8DgluDfc21Kernel:
                     tAgA_slice = tAgA[(None, mma_tile_m, None, 0)]
                     tAgSFA_slice = tAgSFA[(None, mma_tile_m, None, 0)]
 
-                    a_producer.reset()
-                    peek_ab_empty_status = a_producer.try_acquire()
+                    if cutlass.const_expr(self.dfc1_unit_ring):
+                        # dFC1 K block = A0 (+ A1 for a pair) units here, B unit in TMA-B; the tail pair of an odd
+                        # expert (no half 1) is a single. The ring may grow at this tile prologue.
+                        pair_has_half1 = work_tile_info.valid_tokens_in_cluster_tile > cutlass.Int32(
+                            self.epilogue._atom_thr_size * self.epilogue._cta_tile_m
+                        )
+                        tAgA_half1 = tAgA[(None, mma_tile_m + 1, None, 0)]
+                        tAgSFA_half1 = tAgSFA[(None, mma_tile_m + 1, None, 0)]
+                        a_producer, ring_ctl = self._unit_ring.advance_tile(a_producer, ring_ctl, ring_mbox)
+                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                            handle = a_producer.acquire_and_advance(cutlass.Boolean(False), expected_tx=unit_a_tx)
+                            cute.copy(
+                                tma_atom_fc2_activation,
+                                tAgA_slice[(None, k_tile)],
+                                tAsA[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_a,
+                                mcast_mask=a_full_mcast_mask,
+                            )
+                            cute.copy(
+                                tma_atom_fc2_activation_sf,
+                                tAgSFA_slice[(None, k_tile)],
+                                tAsSFA[(None, cutlass.Int32(2) * handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_sfa,
+                                mcast_mask=sfa_full_mcast_mask,
+                            )
+                            if pair_has_half1:
+                                handle1 = a_producer.acquire_and_advance(cutlass.Boolean(False), expected_tx=unit_a_tx)
+                                cute.copy(
+                                    tma_atom_fc2_activation,
+                                    tAgA_half1[(None, k_tile)],
+                                    tAsA[(None, handle1.index)],
+                                    tma_bar_ptr=handle1.barrier,
+                                    tma_desc_ptr=desc_ptr_a,
+                                    mcast_mask=a_full_mcast_mask,
+                                )
+                                cute.copy(
+                                    tma_atom_fc2_activation_sf,
+                                    tAgSFA_half1[(None, k_tile)],
+                                    tAsSFA[(None, cutlass.Int32(2) * handle1.index)],
+                                    tma_bar_ptr=handle1.barrier,
+                                    tma_desc_ptr=desc_ptr_sfa,
+                                    mcast_mask=sfa_full_mcast_mask,
+                                )
+                            a_producer.advance()
+                    else:
+                        a_producer.reset()
+                        peek_ab_empty_status = a_producer.try_acquire()
 
-                    if cutlass.const_expr(self.dfc2_subtile_publish):
-                        if full_ready:
-                            # Baseline fast path: once the whole mask is
-                            # ready, the original K128 loop contains no
-                            # readiness work.
-                            for k_tile in cutlass.range(
-                                0, k_tile_cnt, 1, unroll=1
-                            ):
+                        if cutlass.const_expr(self.dfc2_subtile_publish):
+                            if full_ready:
+                                # Baseline fast path: once the whole mask is
+                                # ready, the original K128 loop contains no
+                                # readiness work.
+                                for k_tile in cutlass.range(
+                                    0, k_tile_cnt, 1, unroll=1
+                                ):
+                                    handle = a_producer.acquire_and_advance(
+                                        peek_ab_empty_status
+                                    )
+                                    peek_ab_empty_status = cutlass.Boolean(1)
+                                    if handle.count + 1 < k_tile_cnt:
+                                        peek_ab_empty_status = a_producer.try_acquire()
+                                    cute.copy(
+                                        tma_atom_fc2_activation,
+                                        tAgA_slice[(None, handle.count)],
+                                        tAsA[(None, handle.index)],
+                                        tma_bar_ptr=handle.barrier,
+                                        tma_desc_ptr=desc_ptr_a,
+                                        mcast_mask=a_full_mcast_mask,
+                                    )
+                                    cute.copy(
+                                        tma_atom_fc2_activation_sf,
+                                        tAgSFA_slice[(None, handle.count)],
+                                        tAsSFA[(None, handle.index)],
+                                        tma_bar_ptr=handle.barrier,
+                                        tma_desc_ptr=desc_ptr_sfa,
+                                        mcast_mask=sfa_full_mcast_mask,
+                                    )
+                            elif cutlass.const_expr(self.dfc2_partial_n != 0):
+                                # Partial last dFC2 N tile: the last producer task
+                                # makes a shorter K chunk visible, so walk the K128
+                                # tiles and wait at each chunk boundary instead of
+                                # enqueueing a fixed four stages per chunk.
+                                ready_pair_bits = (
+                                    1 << self.epilogue._atom_thr_size
+                                ) - 1
+                                for k_tile in cutlass.range(
+                                    0, k_tile_cnt, 1, unroll=1
+                                ):
+                                    if cutlass.const_expr(not self.gate_up_interleaved):
+                                        # Non-interleaved gate/up: K128 tiles [0, I/128) are gate and [I/128, 2I/128)
+                                        # are up; within each half, dFC2 N256 tile p writes local K128 tiles 2p, 2p+1
+                                        # (and the partial last N128 tile writes one local K128 tile).
+                                        half_k_tiles = cutlass.Int32(self.static_expert_shape[1] // self.mma_tiler[2])
+                                        local_k = cutlass.Int32(
+                                            cutlass.select_(k_tile < half_k_tiles, k_tile, k_tile - half_k_tiles)
+                                        )
+                                        need_wait = (local_k & cutlass.Int32(1)) == cutlass.Int32(0)
+                                        chunk_mask = cutlass.Int32(ready_pair_bits) << (
+                                            (local_k >> cutlass.Int32(1))
+                                            * cutlass.Int32(self.epilogue._atom_thr_size)
+                                        )
+                                    else:
+                                        need_wait = (
+                                            k_tile % cutlass.Int32(self.dfc2_ready_k_tiles_per_chunk)
+                                            == cutlass.Int32(0)
+                                        )
+                                        chunk_mask = cutlass.Int32(ready_pair_bits) << (
+                                            k_tile
+                                            // cutlass.Int32(self.dfc2_ready_k_tiles_per_chunk)
+                                            * cutlass.Int32(self.epilogue._atom_thr_size)
+                                        )
+                                    if need_wait:
+                                        iket.range_push(
+                                            "tma_token_fc2_k512_ready_wait"
+                                        )
+                                        reloaded_frontier = cutlass.Boolean(False)
+                                        while (ready_mask & chunk_mask) != chunk_mask:
+                                            nanosleep(20)
+                                            ready_mask = cute.arch.load(
+                                                counter_ptr,
+                                                cutlass.Int32,
+                                                sem="acquire",
+                                                scope="gpu",
+                                            )
+                                            ready_mask = cutlass.Int32(
+                                                cute.arch.shuffle_sync(
+                                                    ready_mask, cutlass.Int32(0)
+                                                )
+                                            )
+                                            reloaded_frontier = cutlass.Boolean(True)
+                                        iket.range_pop()
+                                        if reloaded_frontier:
+                                            cute.arch.fence_proxy("async.global")
+                                    handle = a_producer.acquire_and_advance(
+                                        peek_ab_empty_status
+                                    )
+                                    peek_ab_empty_status = cutlass.Boolean(1)
+                                    if handle.count + 1 < k_tile_cnt:
+                                        peek_ab_empty_status = a_producer.try_acquire()
+                                    cute.copy(
+                                        tma_atom_fc2_activation,
+                                        tAgA_slice[(None, handle.count)],
+                                        tAsA[(None, handle.index)],
+                                        tma_bar_ptr=handle.barrier,
+                                        tma_desc_ptr=desc_ptr_a,
+                                        mcast_mask=a_full_mcast_mask,
+                                    )
+                                    cute.copy(
+                                        tma_atom_fc2_activation_sf,
+                                        tAgSFA_slice[(None, handle.count)],
+                                        tAsSFA[(None, handle.index)],
+                                        tma_bar_ptr=handle.barrier,
+                                        tma_desc_ptr=desc_ptr_sfa,
+                                        mcast_mask=sfa_full_mcast_mask,
+                                    )
+                            else:
+                                # Single-tile frontier path: wait once per K512
+                                # producer task, then enqueue four K128 stages.
+                                ready_pair_bits = (
+                                    1 << self.epilogue._atom_thr_size
+                                ) - 1
+                                for ready_chunk in cutlass.range(
+                                    0, self.dfc2_ready_chunk_count, 1, unroll=1
+                                ):
+                                    chunk_mask = cutlass.Int32(
+                                        ready_pair_bits
+                                    ) << (
+                                        ready_chunk
+                                        * cutlass.Int32(
+                                            self.epilogue._atom_thr_size
+                                        )
+                                    )
+                                    if cutlass.const_expr(not self.gate_up_interleaved):
+                                        # K512 chunk c is the 256-column blocks 2c and 2c+1; block b comes from dFC2 tile b % tiles.
+                                        chunk_mask = cutlass.Int32(0)
+                                        for chunk_block in cutlass.range_constexpr(2):
+                                            chunk_mask = chunk_mask | (
+                                                cutlass.Int32(ready_pair_bits)
+                                                << (
+                                                    (
+                                                        (ready_chunk * cutlass.Int32(2) + cutlass.Int32(chunk_block))
+                                                        % cutlass.Int32(self.dfc2_ready_chunk_count)
+                                                    )
+                                                    * cutlass.Int32(self.epilogue._atom_thr_size)
+                                                )
+                                            )
+                                    iket.range_push(
+                                        "tma_token_fc2_k512_ready_wait"
+                                    )
+                                    reloaded_frontier = cutlass.Boolean(False)
+                                    while (ready_mask & chunk_mask) != chunk_mask:
+                                        nanosleep(20)
+                                        ready_mask = cute.arch.load(
+                                            counter_ptr,
+                                            cutlass.Int32,
+                                            sem="acquire",
+                                            scope="gpu",
+                                        )
+                                        ready_mask = cutlass.Int32(
+                                            cute.arch.shuffle_sync(
+                                                ready_mask, cutlass.Int32(0)
+                                            )
+                                        )
+                                        reloaded_frontier = cutlass.Boolean(True)
+                                    iket.range_pop()
+                                    if reloaded_frontier:
+                                        cute.arch.fence_proxy("async.global")
+
+                                    for _ in cutlass.range_constexpr(
+                                        self.dfc2_ready_k_tiles_per_chunk
+                                    ):
+                                        handle = a_producer.acquire_and_advance(
+                                            peek_ab_empty_status
+                                        )
+                                        peek_ab_empty_status = cutlass.Boolean(1)
+                                        if handle.count + 1 < k_tile_cnt:
+                                            peek_ab_empty_status = (
+                                                a_producer.try_acquire()
+                                            )
+                                        cute.copy(
+                                            tma_atom_fc2_activation,
+                                            tAgA_slice[(None, handle.count)],
+                                            tAsA[(None, handle.index)],
+                                            tma_bar_ptr=handle.barrier,
+                                            tma_desc_ptr=desc_ptr_a,
+                                            mcast_mask=a_full_mcast_mask,
+                                        )
+                                        cute.copy(
+                                            tma_atom_fc2_activation_sf,
+                                            tAgSFA_slice[(None, handle.count)],
+                                            tAsSFA[(None, handle.index)],
+                                            tma_bar_ptr=handle.barrier,
+                                            tma_desc_ptr=desc_ptr_sfa,
+                                            mcast_mask=sfa_full_mcast_mask,
+                                        )
+                        else:
+                            for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                                 handle = a_producer.acquire_and_advance(
                                     peek_ab_empty_status
                                 )
@@ -2343,116 +2757,14 @@ class Sm107Mxfp8DgluDfc21Kernel:
                                     tma_desc_ptr=desc_ptr_sfa,
                                     mcast_mask=sfa_full_mcast_mask,
                                 )
-                        else:
-                            # Single-tile frontier path: wait once per K512
-                            # producer task, then enqueue four K128 stages.
-                            ready_pair_bits = (
-                                1 << self.epilogue._atom_thr_size
-                            ) - 1
-                            for ready_chunk in cutlass.range(
-                                0, self.dfc2_ready_chunk_count, 1, unroll=1
-                            ):
-                                chunk_mask = cutlass.Int32(
-                                    ready_pair_bits
-                                ) << (
-                                    ready_chunk
-                                    * cutlass.Int32(
-                                        self.epilogue._atom_thr_size
-                                    )
-                                )
-                                if cutlass.const_expr(not self.gate_up_interleaved):
-                                    # K512 chunk c is the 256-column blocks 2c and 2c+1; block b comes from dFC2 tile b % tiles.
-                                    chunk_mask = cutlass.Int32(0)
-                                    for chunk_block in cutlass.range_constexpr(2):
-                                        chunk_mask = chunk_mask | (
-                                            cutlass.Int32(ready_pair_bits)
-                                            << (
-                                                (
-                                                    (ready_chunk * cutlass.Int32(2) + cutlass.Int32(chunk_block))
-                                                    % cutlass.Int32(self.dfc2_ready_chunk_count)
-                                                )
-                                                * cutlass.Int32(self.epilogue._atom_thr_size)
-                                            )
-                                        )
-                                iket.range_push(
-                                    "tma_token_fc2_k512_ready_wait"
-                                )
-                                reloaded_frontier = cutlass.Boolean(False)
-                                while (ready_mask & chunk_mask) != chunk_mask:
-                                    nanosleep(20)
-                                    ready_mask = cute.arch.load(
-                                        counter_ptr,
-                                        cutlass.Int32,
-                                        sem="acquire",
-                                        scope="gpu",
-                                    )
-                                    ready_mask = cutlass.Int32(
-                                        cute.arch.shuffle_sync(
-                                            ready_mask, cutlass.Int32(0)
-                                        )
-                                    )
-                                    reloaded_frontier = cutlass.Boolean(True)
-                                iket.range_pop()
-                                if reloaded_frontier:
-                                    cute.arch.fence_proxy("async")
-                                    cute.arch.fence_proxy("async.global")
-
-                                for _ in cutlass.range_constexpr(
-                                    self.dfc2_ready_k_tiles_per_chunk
-                                ):
-                                    handle = a_producer.acquire_and_advance(
-                                        peek_ab_empty_status
-                                    )
-                                    peek_ab_empty_status = cutlass.Boolean(1)
-                                    if handle.count + 1 < k_tile_cnt:
-                                        peek_ab_empty_status = (
-                                            a_producer.try_acquire()
-                                        )
-                                    cute.copy(
-                                        tma_atom_fc2_activation,
-                                        tAgA_slice[(None, handle.count)],
-                                        tAsA[(None, handle.index)],
-                                        tma_bar_ptr=handle.barrier,
-                                        tma_desc_ptr=desc_ptr_a,
-                                        mcast_mask=a_full_mcast_mask,
-                                    )
-                                    cute.copy(
-                                        tma_atom_fc2_activation_sf,
-                                        tAgSFA_slice[(None, handle.count)],
-                                        tAsSFA[(None, handle.index)],
-                                        tma_bar_ptr=handle.barrier,
-                                        tma_desc_ptr=desc_ptr_sfa,
-                                        mcast_mask=sfa_full_mcast_mask,
-                                    )
-                    else:
-                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                            handle = a_producer.acquire_and_advance(
-                                peek_ab_empty_status
-                            )
-                            peek_ab_empty_status = cutlass.Boolean(1)
-                            if handle.count + 1 < k_tile_cnt:
-                                peek_ab_empty_status = a_producer.try_acquire()
-                            cute.copy(
-                                tma_atom_fc2_activation,
-                                tAgA_slice[(None, handle.count)],
-                                tAsA[(None, handle.index)],
-                                tma_bar_ptr=handle.barrier,
-                                tma_desc_ptr=desc_ptr_a,
-                                mcast_mask=a_full_mcast_mask,
-                            )
-                            cute.copy(
-                                tma_atom_fc2_activation_sf,
-                                tAgSFA_slice[(None, handle.count)],
-                                tAsSFA[(None, handle.index)],
-                                tma_bar_ptr=handle.barrier,
-                                tma_desc_ptr=desc_ptr_sfa,
-                                mcast_mask=sfa_full_mcast_mask,
-                            )
 
                     iket.range_pop()
                 work_tile_info = sched_consumer.consume_work()
 
-            a_producer.tail()
+            if cutlass.const_expr(self.dfc1_unit_ring):
+                self._unit_ring.producer_tail(a_producer)
+            else:
+                a_producer.tail()
 
         # ── TMA-B warp (warp 6) ─────────────────────────────────────────────
         if warp_idx == self.tma_b_warp_id:
@@ -2541,32 +2853,54 @@ class Sm107Mxfp8DgluDfc21Kernel:
                     tBgB_slice = tBgB[(None, work_tile_info.tile_n_idx, None, 0)]
                     tBgSFB_slice = tBgSFB[(None, work_tile_info.tile_n_idx, None, 0)]
 
-                    b_producer.reset()
-                    peek_ab_empty_status = b_producer.try_acquire()
+                    if cutlass.const_expr(self.dfc1_unit_ring):
+                        # dFC2 K block: skip the A unit, load the B unit.
+                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                            b_producer.advance()
+                            handle = b_producer.acquire_and_advance(cutlass.Boolean(False), expected_tx=unit_b_tx)
+                            cute.copy(
+                                tma_atom_weight,
+                                tBgB_slice[(None, k_tile)],
+                                tBsB[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_b,
+                                mcast_mask=a_full_mcast_mask,
+                            )
+                            cute.copy(
+                                tma_atom_fc1_weight_sf,
+                                tBgSFB_slice[(None, k_tile)],
+                                tBsSFB[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_sfb,
+                                mcast_mask=sfb_full_mcast_mask,
+                            )
+                    else:
+                        b_producer.reset()
+                        peek_ab_empty_status = b_producer.try_acquire()
 
-                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                        handle = b_producer.acquire_and_advance(
-                            peek_ab_empty_status
-                        )
-                        peek_ab_empty_status = cutlass.Boolean(1)
-                        if handle.count + 1 < k_tile_cnt:
-                            peek_ab_empty_status = b_producer.try_acquire()
-                        cute.copy(
-                            tma_atom_weight,
-                            tBgB_slice[(None, handle.count)],
-                            tBsB[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
-                            tma_desc_ptr=desc_ptr_b,
-                            mcast_mask=a_full_mcast_mask,  # same as A-loading for weights
-                        )
-                        cute.copy(
-                            tma_atom_fc1_weight_sf,
-                            tBgSFB_slice[(None, handle.count)],
-                            tBsSFB[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
-                            tma_desc_ptr=desc_ptr_sfb,
-                            mcast_mask=sfb_full_mcast_mask,
-                        )
+                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                            handle = b_producer.acquire_and_advance(
+                                peek_ab_empty_status
+                            )
+                            peek_ab_empty_status = cutlass.Boolean(1)
+                            if handle.count + 1 < k_tile_cnt:
+                                peek_ab_empty_status = b_producer.try_acquire()
+                            cute.copy(
+                                tma_atom_weight,
+                                tBgB_slice[(None, handle.count)],
+                                tBsB[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_b,
+                                mcast_mask=a_full_mcast_mask,  # same as A-loading for weights
+                            )
+                            cute.copy(
+                                tma_atom_fc1_weight_sf,
+                                tBgSFB_slice[(None, handle.count)],
+                                tBsSFB[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_sfb,
+                                mcast_mask=sfb_full_mcast_mask,
+                            )
                     iket.range_pop()
 
                 else:
@@ -2614,36 +2948,68 @@ class Sm107Mxfp8DgluDfc21Kernel:
                     tBgB_slice = tBgB[(None, fc2_b_hidden_tile, None, 0)]
                     tBgSFB_slice = tBgSFB[(None, fc2_b_hidden_tile, None, 0)]
 
-                    b_producer.reset()
-                    peek_ab_empty_status = b_producer.try_acquire()
+                    if cutlass.const_expr(self.dfc1_unit_ring):
+                        # dFC1 K block: skip the A0 (+ A1 for a pair) units, load the B unit. The ring may grow at this
+                        # tile prologue.
+                        pair_has_half1 = work_tile_info.valid_tokens_in_cluster_tile > cutlass.Int32(
+                            self.epilogue._atom_thr_size * self.epilogue._cta_tile_m
+                        )
+                        b_producer, ring_ctl = self._unit_ring.advance_tile(b_producer, ring_ctl, ring_mbox)
+                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                            b_producer.advance()
+                            if pair_has_half1:
+                                b_producer.advance()
+                            handle = b_producer.acquire_and_advance(cutlass.Boolean(False), expected_tx=unit_b_tx)
+                            cute.copy(
+                                tma_atom_fc2_weight,
+                                tBgB_slice[(None, k_tile)],
+                                tBsB[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_b,
+                                mcast_mask=b_full_mcast_mask,
+                            )
+                            cute.copy(
+                                tma_atom_fc2_weight_sf,
+                                tBgSFB_slice[(None, k_tile)],
+                                tBsSFB[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_sfb,
+                                mcast_mask=sfb_full_mcast_mask,
+                            )
+                    else:
+                        b_producer.reset()
+                        peek_ab_empty_status = b_producer.try_acquire()
 
-                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                        handle = b_producer.acquire_and_advance(
-                            peek_ab_empty_status
-                        )
-                        peek_ab_empty_status = cutlass.Boolean(1)
-                        if handle.count + 1 < k_tile_cnt:
-                            peek_ab_empty_status = b_producer.try_acquire()
-                        cute.copy(
-                            tma_atom_fc2_weight,
-                            tBgB_slice[(None, handle.count)],
-                            tBsB[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
-                            tma_desc_ptr=desc_ptr_b,
-                            mcast_mask=b_full_mcast_mask,
-                        )
-                        cute.copy(
-                            tma_atom_fc2_weight_sf,
-                            tBgSFB_slice[(None, handle.count)],
-                            tBsSFB[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
-                            tma_desc_ptr=desc_ptr_sfb,
-                            mcast_mask=sfb_full_mcast_mask,
-                        )
+                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                            handle = b_producer.acquire_and_advance(
+                                peek_ab_empty_status
+                            )
+                            peek_ab_empty_status = cutlass.Boolean(1)
+                            if handle.count + 1 < k_tile_cnt:
+                                peek_ab_empty_status = b_producer.try_acquire()
+                            cute.copy(
+                                tma_atom_fc2_weight,
+                                tBgB_slice[(None, handle.count)],
+                                tBsB[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_b,
+                                mcast_mask=b_full_mcast_mask,
+                            )
+                            cute.copy(
+                                tma_atom_fc2_weight_sf,
+                                tBgSFB_slice[(None, handle.count)],
+                                tBsSFB[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                                tma_desc_ptr=desc_ptr_sfb,
+                                mcast_mask=sfb_full_mcast_mask,
+                            )
                     iket.range_pop()
                 work_tile_info = sched_consumer.consume_work()
 
-            b_producer.tail()
+            if cutlass.const_expr(self.dfc1_unit_ring):
+                self._unit_ring.producer_tail(b_producer)
+            else:
+                b_producer.tail()
 
         # ════════════════════════════════════════════════════════════════════
         # MMA warp (warp 4)
@@ -2696,6 +3062,34 @@ class Sm107Mxfp8DgluDfc21Kernel:
                 tCtSFB_compact_s2t,
             ) = self.mainloop_s2t_copy_and_partition(sSFB, tCtSFB)
 
+            if cutlass.const_expr(self.dfc1_unit_ring):
+                # dFC1 pair: half 1's SFA image (TMEM SF block [SFA0 | SFB | pad][SFA1 | pad], checked on the host)
+                # and the B-reuse MMA pair: half 0 with the B collector FILL, half 1 with LASTUSE (B from the
+                # collector, not SMEM); A collector DISCARD as in the base MMA.
+                sfa1_tmem_ptr = cute.recast_ptr(
+                    acc_tmem_ptr + self.num_accumulator_tmem_cols + self._dfc1_pair_sfa1_tmem_col_offset,
+                    dtype=self.sf_dtype,
+                )
+                tCtSFA1 = cute.make_tensor(sfa1_tmem_ptr, tCtSFA_layout)
+                (
+                    _,
+                    _,
+                    tCtSFA1_compact_s2t,
+                ) = self.mainloop_s2t_copy_and_partition(sSFA, tCtSFA1)
+                tiled_mma_bkeep = sm107_utils.make_blockscaled_trivial_tiled_mma(
+                    self.a_dtype, self.b_dtype, self.a_major_mode, self.b_major_mode, self.sf_dtype,
+                    self.sf_vec_size, self.cta_group, (*self.mma_inst_shape_mn, 64),
+                    a_collector_op=CollectorOp.DISCARD,
+                    b_collector_op=CollectorOp.FILL,
+                )
+                tiled_mma_breuse = sm107_utils.make_blockscaled_trivial_tiled_mma(
+                    self.a_dtype, self.b_dtype, self.a_major_mode, self.b_major_mode, self.sf_dtype,
+                    self.sf_vec_size, self.cta_group, (*self.mma_inst_shape_mn, 64),
+                    a_collector_op=CollectorOp.DISCARD,
+                    b_collector_op=CollectorOp.LASTUSE,
+                )
+                num_mma_k_blocks = cute.size(tCrA, mode=[2])
+
             acc_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_acc_pipeline_stages
             )
@@ -2716,83 +3110,219 @@ class Sm107Mxfp8DgluDfc21Kernel:
                     iket.range_push("mma_dfc1")
 
 
-                acc_stage_index = acc_producer_state.index
-
-                if is_leader_cta:
-                    tCtAcc = acc_base[(None, None, None, acc_stage_index)]
-
-                    a_consumer.reset()
-                    peek_a_full_status = cutlass.Boolean(1)
-                    if k_tile_cnt > 0:
-                        peek_a_full_status = a_consumer.try_wait()
-                        acc_pipeline.producer_acquire(acc_producer_state)
-
-                    tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-
-                    for k_tile in cutlass.range(
-                        0, k_tile_cnt, 1, unroll=1
-                    ):
-                        iket.range_push("mma_ab_wait")
-                        handle_a = a_consumer.wait_and_advance(
-                            peek_a_full_status
+                if cutlass.const_expr(self.dfc1_unit_ring):
+                    if is_phase_linear1:
+                        if is_leader_cta:
+                            tCtAcc = acc_base[(None, None, None, acc_producer_state.index)]
+                            if k_tile_cnt > 0:
+                                acc_pipeline.producer_acquire(acc_producer_state)
+                            tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                            for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                                # dFC2 K block = A unit + B unit.
+                                iket.range_push("mma_ab_wait")
+                                handle_a = a_consumer.wait_and_advance()
+                                handle_b = a_consumer.wait_and_advance()
+                                iket.range_pop()
+                                cute.copy(
+                                    tiled_copy_s2t_sfa,
+                                    tCsSFA_compact_s2t[(None, None, None, None, cutlass.Int32(2) * handle_a.index)],
+                                    tCtSFA_compact_s2t,
+                                )
+                                cute.copy(
+                                    tiled_copy_s2t_sfb,
+                                    tCsSFB_compact_s2t[(None, None, None, None, handle_b.index)],
+                                    tCtSFB_compact_s2t,
+                                )
+                                tiled_mma.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
+                                cute.gemm(
+                                    tiled_mma,
+                                    tCtAcc,
+                                    [tCrA[(None, None, None, handle_a.index)], tCtSFA],
+                                    [tCrB[(None, None, None, handle_b.index)], tCtSFB],
+                                    tCtAcc,
+                                )
+                                handle_a.release()
+                                handle_b.release()
+                            if k_tile_cnt > 0:
+                                acc_pipeline.producer_commit(acc_producer_state)
+                        if k_tile_cnt > 0:
+                            acc_producer_state.advance()
+                    else:
+                        # dFC1 pair: (A0, A1, B units) per K block into two accumulator stages (half h into the
+                        # stage after h acquisitions), B-reuse MMA pair per MMA K block; single: (A, B units) into one
+                        # stage with the base MMA. The leader's MMA decides the ring grow at this tile prologue.
+                        pair_has_half1 = work_tile_info.valid_tokens_in_cluster_tile > cutlass.Int32(
+                            self.epilogue._atom_thr_size * self.epilogue._cta_tile_m
                         )
+                        acc_half1_state = acc_producer_state.clone()
+                        acc_half1_state.advance()
+                        if is_leader_cta:
+                            a_consumer, ring_ctl = self._unit_ring.advance_tile(
+                                a_consumer, ring_ctl, ring_mbox, decide=True
+                            )
+                            tCtAcc0 = acc_base[(None, None, None, acc_producer_state.index)]
+                            tCtAcc1 = acc_base[(None, None, None, acc_half1_state.index)]
+                            if k_tile_cnt > 0:
+                                acc_pipeline.producer_acquire(acc_producer_state)
+                                if pair_has_half1:
+                                    acc_pipeline.producer_acquire(acc_half1_state)
+                            for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                                if pair_has_half1:
+                                    iket.range_push("mma_ab_wait")
+                                    h_a0 = a_consumer.wait_and_advance()
+                                    h_a1 = a_consumer.wait_and_advance()
+                                    h_b = a_consumer.wait_and_advance()
+                                    iket.range_pop()
+                                    cute.copy(
+                                        tiled_copy_s2t_sfa,
+                                        tCsSFA_compact_s2t[(None, None, None, None, cutlass.Int32(2) * h_a0.index)],
+                                        tCtSFA_compact_s2t,
+                                    )
+                                    cute.copy(
+                                        tiled_copy_s2t_sfa,
+                                        tCsSFA_compact_s2t[(None, None, None, None, cutlass.Int32(2) * h_a1.index)],
+                                        tCtSFA1_compact_s2t,
+                                    )
+                                    cute.copy(
+                                        tiled_copy_s2t_sfb,
+                                        tCsSFB_compact_s2t[(None, None, None, None, h_b.index)],
+                                        tCtSFB_compact_s2t,
+                                    )
+                                    for k_block in cutlass.range_constexpr(num_mma_k_blocks):
+                                        if cutlass.const_expr(k_block == 0):
+                                            tiled_mma_bkeep.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
+                                            tiled_mma_breuse.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
+                                        else:
+                                            tiled_mma_bkeep.set(tcgen05.Field.ACCUMULATE, True)
+                                            tiled_mma_breuse.set(tcgen05.Field.ACCUMULATE, True)
+                                        cute.gemm(
+                                            tiled_mma_bkeep,
+                                            tCtAcc0[(None, 0, 0)],
+                                            [tCrA[(None, 0, k_block, h_a0.index)], tCtSFA[(None, 0, k_block)]],
+                                            [tCrB[(None, 0, k_block, h_b.index)], tCtSFB[(None, 0, k_block)]],
+                                            tCtAcc0[(None, 0, 0)],
+                                        )
+                                        cute.gemm(
+                                            tiled_mma_breuse,
+                                            tCtAcc1[(None, 0, 0)],
+                                            [tCrA[(None, 0, k_block, h_a1.index)], tCtSFA1[(None, 0, k_block)]],
+                                            [tCrB[(None, 0, k_block, h_b.index)], tCtSFB[(None, 0, k_block)]],
+                                            tCtAcc1[(None, 0, 0)],
+                                        )
+                                    h_a0.release()
+                                    h_a1.release()
+                                    h_b.release()
+                                else:
+                                    iket.range_push("mma_ab_wait")
+                                    h_a0 = a_consumer.wait_and_advance()
+                                    h_b = a_consumer.wait_and_advance()
+                                    iket.range_pop()
+                                    cute.copy(
+                                        tiled_copy_s2t_sfa,
+                                        tCsSFA_compact_s2t[(None, None, None, None, cutlass.Int32(2) * h_a0.index)],
+                                        tCtSFA_compact_s2t,
+                                    )
+                                    cute.copy(
+                                        tiled_copy_s2t_sfb,
+                                        tCsSFB_compact_s2t[(None, None, None, None, h_b.index)],
+                                        tCtSFB_compact_s2t,
+                                    )
+                                    tiled_mma.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
+                                    cute.gemm(
+                                        tiled_mma,
+                                        tCtAcc0,
+                                        [tCrA[(None, None, None, h_a0.index)], tCtSFA],
+                                        [tCrB[(None, None, None, h_b.index)], tCtSFB],
+                                        tCtAcc0,
+                                    )
+                                    h_a0.release()
+                                    h_b.release()
+                            if k_tile_cnt > 0:
+                                acc_pipeline.producer_commit(acc_producer_state)
+                                if pair_has_half1:
+                                    acc_pipeline.producer_commit(acc_half1_state)
+                        if k_tile_cnt > 0:
+                            acc_producer_state.advance()
+                            if pair_has_half1:
+                                acc_producer_state.advance()
+                else:
+                    acc_stage_index = acc_producer_state.index
+
+                    if is_leader_cta:
+                        tCtAcc = acc_base[(None, None, None, acc_stage_index)]
+
+                        a_consumer.reset()
                         peek_a_full_status = cutlass.Boolean(1)
-                        if handle_a.count + 1 < k_tile_cnt:
+                        if k_tile_cnt > 0:
                             peek_a_full_status = a_consumer.try_wait()
-                        handle_b = handle_a
-                        iket.range_pop()
+                            acc_pipeline.producer_acquire(acc_producer_state)
 
-                        s2t_a_stage_coord = (
-                            None,
-                            None,
-                            None,
-                            None,
-                            handle_a.index,
-                        )
-                        s2t_b_stage_coord = (
-                            None,
-                            None,
-                            None,
-                            None,
-                            handle_b.index,
-                        )
-                        cute.copy(
-                            tiled_copy_s2t_sfa,
-                            tCsSFA_compact_s2t[s2t_a_stage_coord],
-                            tCtSFA_compact_s2t,
-                        )
-                        cute.copy(
-                            tiled_copy_s2t_sfb,
-                            tCsSFB_compact_s2t[s2t_b_stage_coord],
-                            tCtSFB_compact_s2t,
-                        )
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
 
-                        tiled_mma.set(
-                            tcgen05.Field.ACCUMULATE, k_tile != 0
-                        )
-                        cute.gemm(
-                            tiled_mma,
-                            tCtAcc,
-                            [
-                                tCrA[
-                                    (None, None, None, handle_a.index)
+                        for k_tile in cutlass.range(
+                            0, k_tile_cnt, 1, unroll=1
+                        ):
+                            iket.range_push("mma_ab_wait")
+                            handle_a = a_consumer.wait_and_advance(
+                                peek_a_full_status
+                            )
+                            peek_a_full_status = cutlass.Boolean(1)
+                            if handle_a.count + 1 < k_tile_cnt:
+                                peek_a_full_status = a_consumer.try_wait()
+                            handle_b = handle_a
+                            iket.range_pop()
+
+                            s2t_a_stage_coord = (
+                                None,
+                                None,
+                                None,
+                                None,
+                                handle_a.index,
+                            )
+                            s2t_b_stage_coord = (
+                                None,
+                                None,
+                                None,
+                                None,
+                                handle_b.index,
+                            )
+                            cute.copy(
+                                tiled_copy_s2t_sfa,
+                                tCsSFA_compact_s2t[s2t_a_stage_coord],
+                                tCtSFA_compact_s2t,
+                            )
+                            cute.copy(
+                                tiled_copy_s2t_sfb,
+                                tCsSFB_compact_s2t[s2t_b_stage_coord],
+                                tCtSFB_compact_s2t,
+                            )
+
+                            tiled_mma.set(
+                                tcgen05.Field.ACCUMULATE, k_tile != 0
+                            )
+                            cute.gemm(
+                                tiled_mma,
+                                tCtAcc,
+                                [
+                                    tCrA[
+                                        (None, None, None, handle_a.index)
+                                    ],
+                                    tCtSFA,
                                 ],
-                                tCtSFA,
-                            ],
-                            [
-                                tCrB[
-                                    (None, None, None, handle_b.index)
+                                [
+                                    tCrB[
+                                        (None, None, None, handle_b.index)
+                                    ],
+                                    tCtSFB,
                                 ],
-                                tCtSFB,
-                            ],
-                            tCtAcc,
-                        )
-                        handle_a.release()
+                                tCtAcc,
+                            )
+                            handle_a.release()
 
+                        if k_tile_cnt > 0:
+                            acc_pipeline.producer_commit(acc_producer_state)
                     if k_tile_cnt > 0:
-                        acc_pipeline.producer_commit(acc_producer_state)
-                if k_tile_cnt > 0:
-                    acc_producer_state.advance()
+                        acc_producer_state.advance()
 
                 iket.range_pop()
 
@@ -2870,7 +3400,17 @@ class Sm107Mxfp8DgluDfc21Kernel:
                         c_strip_step = 1
                         c_up_strip = 0
 
-                    for i in cutlass.range(0, c_subtile_cnt, 1, unroll=1):
+                    # Partial last N tile: load only the subtiles the
+                    # epilogue consumes (same count as its dFC2 loop).
+                    c_tile_subtile_cnt = c_subtile_cnt
+                    if cutlass.const_expr(
+                        self.epilogue.dfc2_partial_subtile_cnt != 0
+                    ):
+                        c_tile_subtile_cnt = self.epilogue.dfc2_valid_subtile_cnt(
+                            work_tile_info.tile_n_idx
+                        )
+
+                    for i in cutlass.range(0, c_tile_subtile_cnt, 1, unroll=1):
                         subtile_idx = cutlass.Int32(i)
                         # gate (2*subtile) then up (2*subtile+1)
                         c_pipeline.producer_acquire(c_producer_state)
@@ -2880,13 +3420,15 @@ class Sm107Mxfp8DgluDfc21Kernel:
                             tma_atom_fc1_preact,
                             bGS_gC[(None, subtile_idx * cutlass.Int32(c_strip_step))],
                             bGS_sPre[(None, c_slot)],
-                            tma_bar_ptr=c_bar
+                            tma_bar_ptr=c_bar,
+                            **_preact_load_kwargs(self.epilogue),
                         )
                         cute.copy(
                             tma_atom_fc1_preact,
                             bGS_gC_up[(None, subtile_idx * cutlass.Int32(c_strip_step) + cutlass.Int32(c_up_strip))],
                             bGS_sPre[(None, c_slot + 1)],
                             tma_bar_ptr=c_bar,
+                            **_preact_load_kwargs(self.epilogue),
                         )
                         c_producer_state.advance()
 
@@ -2929,17 +3471,19 @@ class Sm107Mxfp8DgluDfc21Kernel:
                 c_pipeline=c_pipeline,
                 c_num_stage=num_c_pipe_stage,
                 smem_d_buffer=sD,
-                d_pipeline=d_pipeline,
-                d_num_stage=num_d_stage,
                 tma_atom_grad_y1=tma_atom_grad_y1,
                 gmem_topk_scores=topk_scores,
                 gmem_fc2_output=fc2_output_gemm,
                 gmem_fc1_done_counter=fc1_done_counter,
                 warp_idx=epi_warp_idx,
                 tidx=tidx,
-                alpha=cutlass.Float32(1.0),
                 norm_const=cutlass.Float32(1.0),
                 gmem_beta=beta,
+            )
+            _base_only_kwargs = dict(
+                d_pipeline=d_pipeline,
+                d_num_stage=num_d_stage,
+                alpha=cutlass.Float32(1.0),
                 gmem_dprob=dprob,
             )
 
@@ -2962,16 +3506,47 @@ class Sm107Mxfp8DgluDfc21Kernel:
                     fc2_output_workspace=self.token_comm.fc2_activation_tensor(self._mega_device_workspace),
                     combine_row_pool=mega_combine_row_pool,
                 )
-                self.epilogue.run(**_run_kwargs, token_comm_args=_epi_comm)
+                if cutlass.const_expr(self.sm_specialized_dispatch):
+                    self.epilogue.run(
+                        **_run_kwargs,
+                        token_comm_args=_epi_comm,
+                        dprob_exchange=storage.dprob_exchange.get_tensor(
+                            cute.make_layout(self.cta_tile_shape_mnk[0])
+                        ),
+                        col_sf_stage=storage.col_sf_stage.get_tensor(
+                            cute.make_layout(2 * 3 * 32 * 4)
+                        ),
+                        dprob_done_comm=self.token_comm,
+                    )
+                else:
+                    self.epilogue.run(**_run_kwargs, **_base_only_kwargs, token_comm_args=_epi_comm)
             elif cutlass.const_expr(token_comm_args is not None):
-                self.epilogue.run(**_run_kwargs, token_comm_args=token_comm_args)
+                self.epilogue.run(**_run_kwargs, **_base_only_kwargs, token_comm_args=token_comm_args)
             else:
-                self.epilogue.run(**_run_kwargs)
+                self.epilogue.run(**_run_kwargs, **_base_only_kwargs)
 
             tmem.relinquish_alloc_permit()
             tmem.free(acc_tmem_ptr)
-            if cutlass.const_expr(self.enable_token_comm):
+            # Releases the epilogue's peer writes before the tail's NVLink barrier. On the SM-specialized dispatch,
+            # ``epilogue_dprob_done_arrive`` fences and publishes cross-rank completion of remote dprob adds once
+            # all dFC2-role CTAs finish dFC2 (hidden behind the dFC1 tail).
+            if cutlass.const_expr(self.enable_token_comm and not self.sm_specialized_dispatch):
                 cute.arch.fence_acq_rel_sys()
+
+        if cutlass.const_expr(self.sm_specialized_dispatch):
+            # Post-epilogue roles re-read the thread / lane / CTA index (side-effecting reads, not CSE'd with the
+            # kernel-top ones), so the kernel-top values -- and the cluster role derived from them at kernel top --
+            # die early instead of staying live (or spilled) through the 200-register epilogue region; the token
+            # comm's per-thread indices bound at kernel top are rebound too.
+            tidx = special_register_u32("tid.x")
+            self.token_comm._lane_idx = special_register_u32("laneid")
+            self.token_comm._transfer_warp_idx = cute.arch.make_warp_uniform(
+                (special_register_u32("tid.x") % cutlass.Int32(self.token_comm.transfer_thread_count))
+                // cutlass.Int32(32)
+            )
+            self.token_comm._linear_cta_idx = special_register_u32("cluster_ctarank") + special_register_u32(
+                "ctaid.z"
+            ) * cutlass.Int32(self.cluster_shape_mn[0] * self.cluster_shape_mn[1])
 
         # ════════════════════════════════════════════════════════════════════
         # Dispatch / token_back warp hooks (MegaMoE-only)
@@ -2990,8 +3565,8 @@ class Sm107Mxfp8DgluDfc21Kernel:
             )
             if (warp_idx >= self.dispatch_warp_id[0]) & (warp_idx <= _last_transfer_warp):
                 cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
-                lane_idx_for_dispatch = cute.arch.lane_idx()
                 if cutlass.const_expr(self.token_back_standalone):
+                    lane_idx_for_dispatch = cute.arch.lane_idx()
                     if warp_idx < self.token_back_warp_id[0]:
                         self.token_comm_hook_dispatch_warp_body(
                             token_comm_args,
@@ -3009,21 +3584,31 @@ class Sm107Mxfp8DgluDfc21Kernel:
                             tidx=tidx,
                         )
                 else:
-                    self.token_comm_hook_dispatch_warp_body(
-                        token_comm_args,
-                        token_comm_storage,
-                        warp_idx=warp_idx,
-                        lane_idx=lane_idx_for_dispatch,
-                        tidx=tidx,
-                    )
+                    if cutlass.const_expr(self.sm_specialized_dispatch):
+                        # dFC1-role CTAs stage their pulls in the lent units of their unit ring; the transport skips
+                        # the pull on dFC2-role CTAs and ends with the early-tail arrive.
+                        lent_base = self.unit_ring_units - self.unit_ring_lend_units
+                        self.token_comm.token_in_staged(
+                            self.tc_smem_ws, token_comm_storage.buffer.data_ptr(),
+                            sA.iterator.toint() + cutlass.Int32(lent_base * self.unit_ring_unit_bytes),
+                            (storage.ab_full_mbar_ptr.data_ptr() + self.num_ab_stage, lent_base,
+                             self.unit_ring_units, ring_mbox, ring_pair),
+                        )
+                    else:
+                        self.token_comm_hook_dispatch_warp_body(
+                            token_comm_args,
+                            token_comm_storage,
+                            warp_idx=warp_idx,
+                            lane_idx=cute.arch.lane_idx(),
+                            tidx=tidx,
+                        )
 
             # ════════════════════════════════════════════════════════════════════
             # Kernel tail hook (MegaMoE-only; lean base = no-op)
             # ════════════════════════════════════════════════════════════════════
-            lane_idx = cute.arch.lane_idx()
             self.token_comm_hook_kernel_tail(
                 token_comm_args,
                 warp_idx=warp_idx,
-                lane_idx=lane_idx,
+                lane_idx=tidx if cutlass.const_expr(self.sm_specialized_dispatch) else cute.arch.lane_idx(),
                 tidx=tidx,
             )
