@@ -18,7 +18,7 @@ import torch
 import cudnn
 from cudnn.cpp_launcher import cpp_launched
 
-from ..frost.common.gdp_slot import span_checked
+from ..frost.common.gdp_slot import forward_operand_refusal, span_checked
 from ..graph_analyzer import DEFAULT_QK_L2NORM_EPS, qk_l2norm_eps_error
 from .common import (
     check_composed_state,
@@ -258,26 +258,25 @@ def check_gdp_rows(op_name, total, num_householder, k, v, beta, g, dO=None) -> N
             raise ValueError(f"{op_name}: {name} must be rank {expanded_rank} (expanded rows) or rank {expanded_rank + 1} (token-major), got rank {t.dim()}")
 
 
-def check_declared_extents(q, k, v, g, beta, cu_seqlens, a_log, dt_bias) -> None:
-    """The forward graph declares k and v in q's dtype and with q's ``K``, ``g`` as ``[q rows, HO]``, beta's last axis as
-    ``HO``, ``cu_seqlens`` as ``[N + 1]`` and ``a_log`` / ``dt_bias`` as ``[HO]`` (``HO = max(H, HV)``), and the kernels
-    index every operand by its declaration: an operand of another element type or extent is refused."""
-    name = "gated_delta_product"
-    heads = max(q.shape[1], v.shape[-2])
-    for label, t in (("k", k), ("v", v)):
-        if t.dtype != q.dtype:
-            raise TypeError(f"{name}: {label} must have q's dtype ({q.dtype}), got {t.dtype}")
-    if k.shape[-1] != q.shape[-1]:
-        raise ValueError(f"{name}: k must hold q's {q.shape[-1]} values per row, got {tuple(k.shape)}")
-    if g.dim() != 2 or g.shape[1] != heads:
-        raise ValueError(f"{name}: g must be [{q.shape[0]}, {heads}] (q rows, max(H, HV)), got {tuple(g.shape)}")
-    if beta.shape[-1] != heads:
-        raise ValueError(f"{name}: beta must hold {heads} values per row (max(H, HV)), got {tuple(beta.shape)}")
-    if cu_seqlens.dim() != 1:
-        raise ValueError(f"{name}: cu_seqlens must be [N + 1] offsets, got {tuple(cu_seqlens.shape)}")
-    for label, t in (("a_log", a_log), ("dt_bias", dt_bias)):
-        if t is not None and tuple(t.shape) != (heads,):
-            raise ValueError(f"{name}: {label} must be [{heads}] (one value per head, max(H, HV)), got {tuple(t.shape)}")
+KIND_NAMES = {
+    torch.bfloat16: "BFLOAT16",
+    torch.float16: "HALF",
+    torch.float32: "FLOAT",
+    torch.int32: "INT32",
+    torch.int64: "INT64",
+    torch.float8_e4m3fn: "FP8_E4M3",
+    torch.float8_e5m2: "FP8_E5M2",
+}
+
+
+def check_declared_extents(steps, **operands) -> None:
+    """The forward graph declares every operand by q, v and ``cu_seqlens`` and the kernels index it by that declaration:
+    the operands of a call are held to the rule a graph's declarations are held to (``forward_operand_refusal``), and
+    one of another element type or extent is refused."""
+    ports = {name: (KIND_NAMES.get(t.dtype, t.dtype), t.shape) for name, t in operands.items() if t is not None}
+    refusal = forward_operand_refusal(ports, steps)
+    if refusal:
+        raise refusal[0](f"gated_delta_product: {refusal[1]}")
 
 
 def check_tma_strides(op_name, name, t) -> None:
@@ -594,7 +593,8 @@ def run_gdp_fwd(
             raise TypeError(f"gated_delta_product: {tensor_name} must be a torch.Tensor, got {type(tensor).__name__}")
         if tensor is not None and tensor.device != device:
             raise ValueError(f"gated_delta_product: {tensor_name} must be on q's device ({device}); got {tensor.device}")
-    check_declared_extents(q, k, v, g, beta, cu_seqlens, a_log, dt_bias)
+    states = dict(initial_state=initial_state, state_indices=state_indices)
+    check_declared_extents(n, q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, a_log=a_log, dt_bias=dt_bias, **states)
     if open_piece is not None and num_accepted_tokens is not None:
         raise ValueError("gated_delta_product: open_piece cannot combine with num_accepted_tokens, the counts of a window call on open_chunk slots")
     if num_accepted_tokens is not None:

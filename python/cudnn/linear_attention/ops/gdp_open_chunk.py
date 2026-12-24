@@ -12,11 +12,9 @@ from typing import Optional
 import torch
 
 from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
-from ..frost.common.gdp_slot import BLOCK_TOKENS, DTYPE_CODES, KEY_DIM, LONG_BYTES, LONG_FROM, MAX_ROW_PITCH, MAX_SEQUENCES, MAX_TOKENS, STEPS, VALUE_DIM
+from ..frost.common.gdp_slot import BLOCK_TOKENS, DTYPE_CODES, KEY_DIM, LONG_FROM, MAX_ROW_PITCH, MAX_SEQUENCES, MAX_TOKENS, OPEN_PIECE_ROWS, STEPS, VALUE_DIM
 from ..frost.common.gdp_slot import WINDOW_LONG_ROWS, row_pitch_served, slot_tables
 from ..frost.common.gdp_slot import window_limit as slot_window_limit
-
-OPEN_PIECE_ROWS = LONG_BYTES // (4 * KEY_DIM)  # rows of K fp32 values per head in an open_piece row: x, h and m of the slot's long region
 
 
 def open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None, long_sequences: bool = False) -> int:

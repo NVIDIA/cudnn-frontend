@@ -147,10 +147,12 @@ WINDOW_LONG_ROWS = (
 def slot_operand_refusal(ports, sequences: int, heads_k: int, heads_v: int, heads_o: int):
     """Why the declared slot operands are not a slot call's of ``sequences`` sequences, or ``None``.  ``ports`` maps a
     port to its ``(dtype name, dims)``: the kernels index ``positions`` and ``num_accepted_tokens`` by sequence and write
-    a row of ``open_chunk`` through its last byte for every row of the state pool.  The row has one of the two sizes of
-    :func:`slot_tables`; a window call takes the one without the long region."""
+    a row of ``open_chunk`` through its last byte for every row of the state pool, which is fp32.  The row has one of
+    the two sizes of :func:`slot_tables`; a window call takes the one without the long region."""
     size, long_size = slot_tables(heads_k, heads_v, heads_o).size, slot_tables(heads_k, heads_v, heads_o, True).size
     pool = ports.get("initial_state")
+    if pool is None or pool[0] != "FLOAT":
+        return f"open_chunk requires an fp32 state pool (initial_state), got {pool[0] if pool else 'none'}"
     pool_rows = pool[1][0] if pool is not None and pool[1] else 0
     dtype, dims = ports.get("open_chunk", (None, ()))
     if dtype != "UINT8" or tuple(dims) not in ((pool_rows, size), (pool_rows, long_size)) or pool_rows < 1:
@@ -167,6 +169,94 @@ def slot_operand_refusal(ports, sequences: int, heads_k: int, heads_v: int, head
         if dtype not in wants or tuple(dims) != (sequences,):
             return f"{port} must be {' or '.join(w.lower() for w in wants)} [N] = [{sequences}] (one per sequence of cu_seqlens), got {dtype} {list(dims)}"
     return None
+
+
+IO_KINDS = ("BFLOAT16", "HALF")
+GATE_KINDS = ("FLOAT", "BFLOAT16", "HALF")
+OFFSET_KINDS = ("INT32", "INT64")
+STATE_KINDS = GATE_KINDS + ("FP8_E4M3", "FP8_E5M2")
+OPEN_PIECE_ROWS = LONG_BYTES // (4 * KEY_DIM)  # rows of K fp32 values per head in an open_piece row: x, h and m of the long region
+
+
+def forward_operand_refusal(ports, steps: int):
+    """Why the operands of a GDP forward are not one call's, or ``None``: ``(error class, text)``.  ``ports`` maps a
+    port to its ``(dtype name, dims)``, as a graph declares them or as the tensors of a call have them.  The kernels
+    take the tokens ``T``, the heads ``H`` and the key width ``K`` from q, the value heads ``HV`` and the value width
+    ``V`` from v, ``HO = max(H, HV)``, the rows ``T * steps`` and the sequences ``N`` from ``cu_seqlens``, and index
+    every other operand by those counts: k and v in q's dtype, k ``[rows, HK, K]`` and v ``[rows, HV, V]`` (or
+    token-major, ``[T, steps, ...]``); ``g`` ``[T, HO]``; beta ``[rows, HO]`` (or ``[T, steps, HO]``); ``a_log`` and
+    ``dt_bias`` ``[HO]``; a state ``[HO, V, K]`` per row, one row per sequence without ``state_indices``; the
+    per-sequence operands ``[N]``; ``open_piece`` ``[N, HO, OPEN_PIECE_ROWS, K]``; the slot rows as
+    :func:`slot_operand_refusal` holds them.  An operand of another extent or element type is not the call's."""
+    kind, dims = ports["q"]
+    if len(dims) != 3 or kind not in IO_KINDS:
+        return (TypeError if len(dims) == 3 else ValueError), f"q must be bfloat16 or float16 [tokens, H, K], got {kind} {list(dims)}"
+    tokens, heads, width = dims
+    rows = tokens * steps
+    for name in ("k", "v"):
+        other, shape = ports[name]
+        if other != kind:
+            return TypeError, f"{name} must have q's dtype ({kind}), got {other}"
+        if not ((len(shape) == 3 and shape[0] == rows) or (len(shape) == 4 and shape[0] == tokens and shape[1] == steps)):
+            return ValueError, f"{name} must carry {rows} rows (q rows * num_householder) of [heads, values], or be token-major, got {list(shape)}"
+    key, value = ports["k"][1], ports["v"][1]
+    if key[-1] != width:
+        return ValueError, f"k must hold q's {width} values per row, got {list(key)}"
+    heads_v, values = value[-2], value[-1]
+    out = max(heads, heads_v)
+    if key[-2] not in (heads, heads_v) or min(heads, heads_v) < 1 or out % min(heads, heads_v):
+        return ValueError, f"k must have q's {heads} heads or v's {heads_v}, one count a multiple of the other, got {list(key)}"
+    other, shape = ports["g"]
+    if other not in GATE_KINDS or tuple(shape) != (tokens, out):
+        return ValueError, f"g must be [{tokens}, {out}] (q rows, max(H, HV)) in fp32, bf16 or fp16, got {other} {list(shape)}"
+    other, shape = ports["beta"]
+    if other not in ("FLOAT", kind) or tuple(shape) not in ((rows, out), (tokens, steps, out)):
+        return ValueError, f"beta must hold {out} values per row (max(H, HV)) of {rows} rows in fp32 or q's dtype, got {other} {list(shape)}"
+    other, shape = ports["cu_seqlens"]
+    if other not in OFFSET_KINDS or len(shape) != 1 or shape[0] < 1:
+        return ValueError, f"cu_seqlens must be [N + 1] offsets in int32 or int64, got {other} {list(shape)}"
+    sequences = shape[0] - 1
+    for name in ("a_log", "dt_bias"):
+        if name in ports:
+            other, shape = ports[name]
+            if other not in GATE_KINDS or tuple(shape) != (out,):
+                return ValueError, f"{name} must be [{out}] (one value per head, max(H, HV)) in fp32, bf16 or fp16, got {other} {list(shape)}"
+    state = (out, values, width)
+    pooled = "state_indices" in ports
+    for name, kinds, counted in (("initial_state", STATE_KINDS, not pooled), ("train_states", ("FLOAT",), False)):
+        if name in ports:
+            other, shape = ports[name]
+            if other not in kinds or len(shape) != 4 or tuple(shape[1:]) != state or (counted and shape[0] != sequences):
+                first = f"{sequences}" if counted else "rows"
+                per = ", one per sequence" if counted else ""
+                return ValueError, f"{name} must be [{first}, {out}, {values}, {width}] (rows of [HO, V, K]{per}), got {other} {list(shape)}"
+    slot = ("positions", "state_indices", "num_accepted_tokens")
+    for name, kinds in zip(slot, (OFFSET_KINDS, OFFSET_KINDS, ("INT32",))):
+        if name in ports:
+            other, shape = ports[name]
+            if other not in kinds or tuple(shape) != (sequences,):
+                wants = " or ".join(k.lower() for k in kinds)
+                return ValueError, f"{name} must be {wants} [N] = [{sequences}] (one per sequence of cu_seqlens), got {other} {list(shape)}"
+    if "open_piece" in ports:
+        other, shape = ports["open_piece"]
+        if other != "FLOAT" or tuple(shape) != (sequences, out, OPEN_PIECE_ROWS, width):
+            return ValueError, f"open_piece must be fp32 [{sequences}, {out}, {OPEN_PIECE_ROWS}, {width}] (one row per sequence), got {other} {list(shape)}"
+    if "open_chunk" in ports:
+        rows = {name: ports[name] for name in ("open_chunk", "initial_state", *slot) if name in ports}
+        refusal = slot_operand_refusal(rows, sequences, key[-2], heads_v, out)
+        if refusal:
+            return ValueError, refusal
+    for name, shape in (("O", (tokens, out, values)), ("final_state", state)):  # outputs: where the graph gives them dims
+        dims = ports.get(name, (None, ()))[1]
+        if dims and tuple(dims[-len(shape) :]) != shape:
+            return ValueError, f"{name} must end in {list(shape)}, got {list(dims)}"
+    return None
+
+
+def node_ports(node):
+    """A graph node's ``{port: (dtype name, dims)}``, inputs and outputs, as :func:`forward_operand_refusal` reads them."""
+    ports = (*node.inputs.items(), *node.outputs.items())
+    return {name: (getattr(t.get_data_type(), "name", None), tuple(int(d) for d in t.dim or ())) for name, t in ports if t is not None}
 
 
 def pool_rows_nest(shape, steps, unit: int) -> bool:

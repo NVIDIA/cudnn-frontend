@@ -22,6 +22,18 @@ from .kernel.gdp_bprop_v64_config import MAX_EXPAND_NUM
 STEP_D_QK, STEP_D_V, STEP_NUM_HOUSEHOLDER = 128, 64, 3
 
 
+def operand_gate(engine: str, graph, facts) -> None:
+    """A forward graph whose declared operands are not one call's is declined (``forward_operand_refusal``)."""
+    if facts.is_bwd:
+        return
+    from .common.gdp_slot import forward_operand_refusal, node_ports
+
+    (node,) = list(graph.nodes)
+    refusal = forward_operand_refusal(node_ports(node), facts.num_householder)
+    if refusal:
+        raise NotImplementedError(f"{engine}: {refusal[1]}")
+
+
 class GdpFrostEngine(BaseEngine):
     """FROST chunked-kernel backend for single-node GDP graphs (THD layout)."""
 
@@ -49,6 +61,7 @@ class GdpFrostEngine(BaseEngine):
                 f"<= {MAX_EXPAND_NUM[facts.d_qk]} at q/k head dim {facts.d_qk}, got {facts.num_householder}"
             )
         gdn_support_gates("GdpFrostEngine", facts)
+        operand_gate("GdpFrostEngine", graph, facts)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
         return FrostLaPlan(build_gdn(graph))
@@ -116,6 +129,7 @@ class GdpStepFrostEngine(BaseEngine):
         frost_la_gate("GdpStepFrostEngine", facts, "GDP")
         step_support_gates("GdpStepFrostEngine", facts)
         gdn_support_gates("GdpStepFrostEngine", facts)
+        operand_gate("GdpStepFrostEngine", graph, facts)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
         return FrostLaPlan(build_gdn(graph))
