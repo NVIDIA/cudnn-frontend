@@ -762,6 +762,9 @@ def test_sm120_paged_sq1_mla_group_gate_structure():
     assert place(h_q=mla, d_qk=512, d_v=512, kv_dtype=cudnn.data_type.BFLOAT16) == placement.TRAIL
     assert place(h_q=wide, d_qk=512, d_v=512, kv_dtype=cudnn.data_type.BFLOAT16) == placement.LEAD
     assert place(h_q=mla, d_qk=576, d_v=512, kv_dtype=None) == placement.TRAIL
+    for fp8 in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2):
+        assert place(h_q=mla, d_qk=576, d_v=512, kv_dtype=fp8) == placement.TRAIL, fp8
+        assert place(h_q=wide, d_qk=576, d_v=512, kv_dtype=fp8) == placement.LEAD, fp8
 
 
 @pytest.mark.L0
