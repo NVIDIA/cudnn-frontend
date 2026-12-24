@@ -473,11 +473,21 @@ kernels. The unsafe control failed 200/200. The D256 production dQ cubin
 used 206 registers and no stack bytes, compared with 255 registers and
 152 stack bytes on the parent with CuTe DSL 4.8.1 and CUDA 13.4.
 
-From `test/python`, with FROST enabled:
+At `eb6b224ed4c4` (PyTorch 2.15.0+cu132, cuDNN 9.26), 12 backward cases
+and one D256 THD forward replay case passed without skips. Repeated
+wrapper launches compare snapshots of all three gradients byte for byte.
+
+From the repository root:
 
 ```bash
-pytest -m L0 sdpa/frost/test_sdpa_bwd_dsl_sm120.py \
-  -k 'det_2kernel_wide or det_2kernel_d256_batch or warm_refill' -rs
+export CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/test/python/determinism_goldens"
+unset CUDNN_DETERMINISM_RECORD
+suite=test/python/sdpa/frost
+python -m pytest -m L0 -q $suite/test_sdpa_bwd_dsl_sm120.py \
+  -k 'det_2kernel_wide or det_2kernel_d256_batch or warm_refill or deterministic_large_d or mla_deterministic_bitwise or det_2kernel_mla' --tb=short
+python -m pytest -m L0 -q $suite/test_sdpa_fwd_thd_origins_sm120.py \
+  -k 'independent_origins_rebind_replay and 256 and float16 and not bfloat16 and token' --tb=short
 ```
 
 SM121 execution and other compiler versions remain unverified by these checks.
