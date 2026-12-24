@@ -269,14 +269,25 @@ KIND_NAMES = {
 }
 
 
-def check_declared_extents(steps, **operands) -> None:
+HELD_OPERANDS = set()  # element types and extents the rule passed: a repeated call pays one lookup
+
+
+def check_declared_extents(steps, q, k, v, g, beta, cu_seqlens, a_log=None, dt_bias=None, initial_state=None, state_indices=None) -> None:
     """The forward graph declares every operand by q, v and ``cu_seqlens`` and the kernels index it by that declaration:
     the operands of a call are held to the rule a graph's declarations are held to (``forward_operand_refusal``), and
     one of another element type or extent is refused."""
-    ports = {name: (KIND_NAMES.get(t.dtype, t.dtype), t.shape) for name, t in operands.items() if t is not None}
+    operands = (q, k, v, g, beta, cu_seqlens, a_log, dt_bias, initial_state, state_indices)
+    seen = (steps, *[t is not None and (t.dtype, t.shape) for t in operands])
+    if seen in HELD_OPERANDS:
+        return
+    names = ("q", "k", "v", "g", "beta", "cu_seqlens", "a_log", "dt_bias", "initial_state", "state_indices")
+    ports = {name: (KIND_NAMES.get(t.dtype, t.dtype), t.shape) for name, t in zip(names, operands) if t is not None}
     refusal = forward_operand_refusal(ports, steps)
     if refusal:
         raise refusal[0](f"gated_delta_product: {refusal[1]}")
+    if len(HELD_OPERANDS) >= 4096:
+        HELD_OPERANDS.clear()
+    HELD_OPERANDS.add(seen)
 
 
 def check_tma_strides(op_name, name, t) -> None:
@@ -593,8 +604,7 @@ def run_gdp_fwd(
             raise TypeError(f"gated_delta_product: {tensor_name} must be a torch.Tensor, got {type(tensor).__name__}")
         if tensor is not None and tensor.device != device:
             raise ValueError(f"gated_delta_product: {tensor_name} must be on q's device ({device}); got {tensor.device}")
-    states = dict(initial_state=initial_state, state_indices=state_indices)
-    check_declared_extents(n, q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, a_log=a_log, dt_bias=dt_bias, **states)
+    check_declared_extents(n, q, k, v, g, beta, cu_seqlens, a_log, dt_bias, initial_state, state_indices)
     if open_piece is not None and num_accepted_tokens is not None:
         raise ValueError("gated_delta_product: open_piece cannot combine with num_accepted_tokens, the counts of a window call on open_chunk slots")
     if num_accepted_tokens is not None:
