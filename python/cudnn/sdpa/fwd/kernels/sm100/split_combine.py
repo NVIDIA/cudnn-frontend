@@ -2909,9 +2909,7 @@ def _launch_packed(
     ``_host_ptr_packed``'s compiled positional frame stays fixed; in-JIT callers that bound
     origin-placed final rows by the (O, Stats) token capacities pass ``origin_caps`` here."""
     extent = _device_or_explicit_extent(n_splits) if cutlass.const_expr(split_count_ptr is not None) else n_splits
-    o_partial, lse_partial, o_out, lse_out = _ptr_operands(
-        o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, extent, o_strides, lse_strides
-    )
+    o_partial, lse_partial, o_out, lse_out = _ptr_operands(o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, extent, o_strides, lse_strides)
     total_q = cute.make_tensor(total_q_ptr, cute.make_layout((1,), stride=(1,)))
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((problem_size[1],), stride=(1,))) if cutlass.const_expr(sinks_ptr is not None) else None
     args = (o_partial, lse_partial, o_out, lse_out, total_q, n_splits, stats_log2, sinks)
