@@ -17,7 +17,8 @@ candidates, CUDA-graph replay, interleaved rounds), not from the nightly. ``sour
       "cases": <path>, "records": [<glob>, ...]}, ...]
 
 ``cases`` is the harness input (``[{"id" | "cell", "facts"}]``); each record is ``{"id", "us": {signature | "backend": us},
-"maxdiff": {...}}``, failed cases carry ``"err"``. Facts without operands get the harness's: BSHD-physical Q / O and a head-major page
+"maxdiff": {...}}``, failed cases carry ``"err"``. A source may instead give ``"cells"``: cells already in the fixture's form (``facts``,
+``plans``, ``backend``, ``fe``), e.g. pairs of FROST plans that two trees ran on the same inputs; ``build`` re-checks and re-bases them. Facts without operands get the harness's: BSHD-physical Q / O and a head-major page
 pool. ``board`` names an entry of ``BOARDS``; a case whose compute capability or SM count differs from its board is skipped.
 
 ``build`` freezes against the tree it runs in: a case keeps its timed FROST plans whose output matched the backend's
@@ -96,6 +97,15 @@ def build(sources_path, out):
     seen = {}
     for src in json.load(open(sources_path)):
         board = BOARDS[src["board"]]
+        if "cells" in src:
+            for cell in json.load(open(src["cells"])):
+                _, plan = nb.first_leg(nb._facts(cell["facts"]), "fwd")
+                if list(cell["facts"]["device_cc"]) != board["cc"] or len(cell["plans"]) < 2 or plan not in cell["plans"]:
+                    counts["prebuilt cell unpriced"] += 1
+                    continue
+                cells.append(dict(cell, board=src["board"], study=cell.get("study", src["study"]), base=cell["plans"][plan]))
+                counts["kept"] += 1
+            continue
         recs = _records(src["records"])
         for case in json.load(open(src["cases"])):
             r = recs.get(case.get("id", case.get("cell")))
