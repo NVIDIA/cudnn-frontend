@@ -313,15 +313,18 @@ class FrostLaPlan(CompiledPlan):
             refusal = slot_call_refusal(facts, self.slot_bindings, self.compiled.device, size, described, "span" if span else "slot")
             if refusal:
                 raise ValueError(f"{self.compiled.plan_name}: {refusal}")
-        ok, offender = variant_pack.all_dense_layout()
+        contiguous = variant_pack.native.all_contiguous()[0]  # every operand dense in its own axis order: a dense layout
+        if not contiguous:
+            ok, offender = variant_pack.all_dense_layout()
+            if not ok:
+                raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender))
+        ok, offender = variant_pack.native.all_tma_layout(self.tma_indices)
         if not ok:
-            raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender))
-        ok, offender = variant_pack.all_tma_layout(self.tma_indices)
-        if not ok:
+            offender = int(offender) if offender else -1
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender, "needs 16-byte aligned outer strides and base (TMA)"))
+        views = variant_pack.native.operands(self.indices, launch_device)
         if self.check_producers is not None:
-            self.check_producers(variant_pack, self.indices)
-        views = variant_pack.operands(self.indices)
+            self.check_producers(variant_pack, self.indices, views, contiguous)
         workspace = Workspace.over(variant_pack, self.compiled.workspace_size, type(self.compiled).__name__)
         if not self.context_size:
             self.compiled.run(views, workspace, ctx.stream)

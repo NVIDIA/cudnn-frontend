@@ -9,7 +9,7 @@ GDP/GDP_BWD nodes run on the ``num_householder``-expanded timeline."""
 from __future__ import annotations
 
 import math
-from operator import itemgetter
+from operator import attrgetter, itemgetter
 import cudnn
 from cudnn import cpp_launcher
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
@@ -22,6 +22,7 @@ from .common.context import backward_context, forward_apply_context, forward_con
 from .common.gdp_slot import block_start_rows
 from .common.host import family_slots
 from .engine import (
+    DTYPE_NAMES,
     FrostLaPlan,
     LevelFacts,
     OutputFirstFacts,
@@ -32,6 +33,7 @@ from .engine import (
     summary_support_gates,
 )
 
+NBYTES = attrgetter("nbytes")
 TMA_PORTS = frozenset({"q", "k", "v", "O", "dO", "dQ", "dK", "dV", "state_checkpoints", "initial_state", "final_state"})
 
 
@@ -180,9 +182,9 @@ class CompiledGdn:
     ``open_chunk`` and ``positions`` operands runs as one such forward (two where the call's k or v rows are spaced apart) between the two kernels of
     ``kernel/gdp_open_chunk_f16.py``, every one placed by a sequence plan those kernels write on the device; over rows
     of the long size the tokens behind the open block run the carried chain instead.  A GDP plan is built only for
-    operands declared as one call's (``forward_operand_refusal``); on every ``call_invariant`` plan ``run`` refuses an
-    operand of another shape than the plan's (a slot or span call: ``slot_call_refusal``), and ``check_producers``
-    another element type on these plans and on the anchored ones and shape overrides that change a shape.
+    operands declared as one call's (``forward_operand_refusal``); on every ``call_invariant`` plan ``check_producers``
+    refuses an operand of another shape or element type than the plan's (a slot or span call: ``slot_call_refusal``)
+    and a shape override that changes a shape.
     A GDN plan that overwrites its initial state, without a context port and without ``batch_invariant``, carries the
     length-rule chain group only where ``chain_group_pays``, and keeps a chain, whole-batch or tail, only where ``chain_pays``
     against the scheme it would run instead; a whole-batch chain whose scheme below would carry the chain group stays."""
@@ -330,6 +332,7 @@ class CompiledGdn:
         self.apart_end = (1 << 31) - 1 if full else ANCHOR_SWITCH
         self.split_first = self.anchored and fp32_states and (full or B > 1 or self.q_rows <= ANCHOR_SWITCH)
         self.declared = {}
+        self.undeclared = set()
         if self.call_invariant:
             from cudnn.datatypes import _dlpack_code_bits
 
@@ -338,12 +341,13 @@ class CompiledGdn:
                 if shape and all(d >= 0 for d in shape):
                     self.declared[name] = (shape, tuple(_dlpack_code_bits(tensor.get_data_type())))
             self.declared.setdefault("O", ((self.q_rows, HO, V), (0, 0)))
-            # an output the graph gives no type has the width of q (O) or of the seed (a final state; fp32 without one)
+            # an output the graph gives no type has the type of q (O) or of the seed (a final state; fp32 without one)
             seed = node.inputs.get("initial_state")
             untyped = {"O": q.get_data_type(), "final_state": seed.get_data_type() if seed is not None else cudnn.data_type.FLOAT}
             for name, kind in untyped.items():
                 if name in self.declared and self.declared[name][1] == (0, 0):
-                    self.declared[name] = (self.declared[name][0], (-1, _dlpack_code_bits(kind)[1]))
+                    self.declared[name] = (self.declared[name][0], tuple(_dlpack_code_bits(kind)))
+                    self.undeclared.add(name)  # the variant pack reads no bound buffer as this port's declaration
         self.row_families = None
         self.long_slots = False
         self.rest_pieces = 0
@@ -884,12 +888,11 @@ class CompiledGdn:
         self.index_accepted = pos.get("num_accepted_tokens")
         self.shaped_ports = tuple((name, pos[name], shape, kind) for name, (shape, kind) in self.declared.items() if name in pos)
         self.checks_shapes = self.open_chunk or self.anchored or self.span
-        gdp = self.node.node_type.name == "GDP"  # a GDP plan's regions and schedule are those of the shapes it was built for
-        ports = {**self.node.inputs, "O": None} if gdp and not self.call_invariant else {}
-        self.built_shapes = tuple((name, pos[name], tuple(int(d) for d in t.dim) if t is not None else None) for name, t in ports.items() if name in pos)
-        self.holds_shapes = self.call_invariant and not (self.open_chunk or self.span)  # run holds the declared shapes
-        self.held_shapes = [list(shape) for _, _, shape, _ in self.shaped_ports]  # an operand's shape is a list
-        self.held_views = itemgetter(*(index for _, index, _, _ in self.shaped_ports), self.index_q)  # q again: always a tuple
+        self.holds_shapes = self.call_invariant and not (self.open_chunk or self.span)  # check_producers holds shapes and types
+        # a dense operand of a typed port's declared bytes is the declaration (VariantPack); the untyped ports by shape and type
+        sized = {name: math.prod(shape) * kind[1] // 8 for name, _, shape, kind in self.shaped_ports if kind[1]}
+        self.held_bytes = [sized[name] for name in names] if all(name in sized for name in names) else None
+        self.held_loose = [(index, list(shape), DTYPE_NAMES.get(kind)) for name, index, shape, kind in self.shaped_ports if name in self.undeclared]
         # a slot or span call's operands are held to their declared shapes and types on every execute (slot_call_refusal)
         typed = self.slot_geometry if self.open_chunk or self.span else {}
         self.typed_ports = tuple(port for port in self.shaped_ports if typed.get(port[0], ((), None))[1] is None)
@@ -998,15 +1001,15 @@ class CompiledGdn:
                 0,
             )
 
-    def check_producers(self, variant_pack, slots) -> None:
-        """Refuse what would make a kernel address bytes an operand does not hold.  On ``open_chunk`` and span plans
-        and on the anchored ones: an operand of another element type than declared (a slot or span call's declared
-        shapes and types are held by ``slot_call_refusal``, and only its untyped outputs, ``O`` and a ``final_state``
-        without a type, are read here) and every shape override.  On the other ``call_invariant`` plans: a shape
-        override that changes a shape, spaces an operand's rows apart, or names more bytes than the operand's producer
-        holds (the regions are sized when the plan is built); ``run`` refuses an operand of another shape than declared
-        on all of them.
-        On a GDP plan without ``call_invariant``: a shape override that changes a shape.
+    def check_producers(self, variant_pack, slots, views, contiguous) -> None:
+        """Refuse what would make a kernel address bytes an operand does not hold, before a launch.  ``views`` are the
+        pack's operands at ``slots``; ``contiguous``: every one is dense in its own axis order.  On every
+        ``call_invariant`` plan, at every execute: an operand of another shape or element type than declared (a slot or
+        span call's are held by ``slot_call_refusal``, and only its outputs without a declared type, ``O`` and
+        ``final_state``, are read here).  On ``open_chunk`` and span plans and on the anchored ones: every shape
+        override.  On the other ``call_invariant`` plans: a shape override that changes a shape, spaces an operand's
+        rows apart, or names more bytes than the operand's producer holds (the regions are sized when the plan is
+        built).  A GDP plan without ``call_invariant`` takes its operands and overrides as given.
         A ``train_states`` slot whose producer holds fewer bytes than the declared buffer or sits on another device."""
         if self.train_states:
             slot, need = slots[self.index_train_states], 4 * math.prod(self.train_shape)
@@ -1016,32 +1019,23 @@ class CompiledGdn:
             if tuple(variant_pack.observed_device(slot)) not in ((-1, -1), (2, self.device)):
                 raise ValueError(f"{self.plan_name}: train_states must be on cuda:{self.device}")
         if not self.call_invariant:
-            if variant_pack.overridden and self.built_shapes:
-                views = variant_pack.operands(slots)
-                for name, index, shape in self.built_shapes:
-                    shape = shape or (self.q_rows, self.n_heads_out, self.dim_v)
-                    if tuple(views[index].shape) != shape:
-                        raise ValueError(
-                            f"{self.plan_name}: {name} is {list(views[index].shape)} under a shape override, the plan was built for {list(shape)}; "
-                            f"a GDP plan runs the shapes it was built for"
-                        )
             return
         overridden = variant_pack.overridden
-        if not (self.checks_shapes or overridden):
+        if self.holds_shapes and not overridden:
+            if contiguous and [*map(NBYTES, views)] == self.held_bytes:  # each operand's declared byte count
+                for index, shape, name in self.held_loose:
+                    view = views[index]
+                    if view.shape != shape or view.dtype != name:
+                        break
+                else:
+                    return
+            self.refuse_operands(variant_pack, slots, views, self.shaped_ports)  # names the operand, or finds each as declared
             return
-        described, native = variant_pack.graph_described, variant_pack.native
-        for name, index, _, kind in self.typed_ports:
-            slot = slots[index]
-            if kind == (0, 0) or slot in described or name == "train_states":  # run checks the buffer
-                continue
-            bound = tuple(native.dtype(slot))
-            if bound[1] != kind[1] or (kind[0] >= 0 and bound != kind):  # an untyped output: its width alone
-                raise ValueError(f"{self.plan_name}: {name} must have its declared element type")
+        self.refuse_operands(variant_pack, slots, views, self.typed_ports, shapes=False)
         if not overridden:
             return
         if self.checks_shapes:
             raise ValueError(f"{self.plan_name}: a plan on open_chunk slots or past 8192 tokens takes no shape override; it runs the shapes it was built for")
-        views = variant_pack.operands(slots)
         for name, index, shape, kind in self.shaped_ports:
             if name == "train_states":  # its own byte count above; a producer without one is taken as given
                 continue
@@ -1057,12 +1051,22 @@ class CompiledGdn:
                 if kind[1] == 0 or holds < need:
                     raise ValueError(f"{self.plan_name}: {name} holds {holds} bytes under a shape override that names {need} (-1: its producer states none)")
 
+    def refuse_operands(self, variant_pack, slots, views, ports, shapes=True) -> None:
+        """Name the first of ``ports`` whose operand has another shape (``shapes``) or element type than declared.  An
+        operand the pack read as its declaration has the declared type; a bare address on a port without one has none,
+        and is taken where the plan reads only the address: the pool a slot or span call binds again as ``final_state``."""
+        native = variant_pack.native
+        again = self.open_chunk or self.span
+        for name, index, shape, kind in ports:
+            if shapes and tuple(views[index].shape) != shape:
+                raise ValueError(f"{self.plan_name}: {name} is {list(views[index].shape)}, the plan was built for {list(shape)}")
+            if kind == (0, 0) or name == "train_states":  # run checks the buffer
+                continue
+            bound = tuple(native.dtype(slots[index]))
+            if bound != kind and not (again and name == "final_state" and not bound[1]):
+                raise ValueError(f"{self.plan_name}: {name} must have its declared element type")
+
     def run(self, views, workspace, stream, context=None) -> None:
-        # an operand smaller than its declaration keeps its own shape (a slot or span call: slot_call_refusal)
-        if self.holds_shapes and [view.shape for view in self.held_views(views)[:-1]] != self.held_shapes:
-            for name, index, shape, _ in self.shaped_ports:
-                if tuple(views[index].shape) != shape:
-                    raise ValueError(f"{self.plan_name}: {name} is {list(views[index].shape)}, the plan was built for {list(shape)}")
         # the compiled launches read k and v by family; a slot plan reads beta, and its step call all three, by stride
         if self.checks_shapes and not (self.open_chunk and (self.step_call or self.window_step)):
             ranks = ((self.index_k, 3), (self.index_v, 3), (self.index_beta, 2))[: 2 if self.open_chunk else 3]
