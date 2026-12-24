@@ -38,8 +38,8 @@ SM100 f16/bf16 row (B200; SM103 runs the same thresholds, not re-measured there)
 - ``s_q == 1``, PAGED d512 on the swap-AB decode tile (bf16, cc 10.0, GQA group <= 16, pages >= 8 keys): LEAD.
   Pre-registered holdout (B200 1000 W, cuDNN 9.30, CUDA-graph replay of HBM-cold layers, 2026-12-23; 47 cells, heads
   8/1 16/2 32/4 16/1 8/2 8/4, b 1-160, KV 1.5k-200k off the tile, pages 16-64): FROST's first plan ran 0.39 of the
-  backend's pick at the geomean, worst 0.76; same-plan control spread <= 1.3 %. f16, cc 10.3 and wider groups were not
-  measured and keep the rules below.
+  backend's pick at the geomean, worst 0.76; same-plan control spread <= 1.3 %. A second fresh holdout (41 cells, b 4-256,
+  KV 1k-160k) ran 0.37, worst 0.49. f16, cc 10.3 and wider groups were not measured and keep the rules below.
 - ``s_q == 1``, PAGED d512 off that envelope (the d512 kernel's PAGED_KV specialization, #1093): the role-split
   prefill tile serves it and loses to the backend's paged decode engine on the FlashInfer shape (B200, public cuDNN
   9.26.0.51, CUDA-graph replay, kernel time, 2026-10-07; b = 8, 64/1 and 64/8 heads, page 16, bf16, mixed KV <= 4096:
