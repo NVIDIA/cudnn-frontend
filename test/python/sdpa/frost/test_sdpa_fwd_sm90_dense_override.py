@@ -35,7 +35,7 @@ def _bshd(b, h, s, d):
     return [s * h * d, d, h * d, 1]
 
 
-def _graph(B, hq, hk, S, d, io, mask, padded):
+def _declare(B, hq, hk, S, d, io, mask, padded):
     import cudnn
 
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT, is_override_shape_enabled=True)
@@ -55,6 +55,13 @@ def _graph(B, hq, hk, S, d, io, mask, padded):
     stats.set_uid(5).set_output(True).set_dim([B, hq, S, 1]).set_stride([hq * S, S, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
     g.validate()
     g.build_operation_graph()
+    return g
+
+
+def _graph(B, hq, hk, S, d, io, mask, padded):
+    import cudnn
+
+    g = _declare(B, hq, hk, S, d, io, mask, padded)
     g.create_execution_plans([cudnn.heur_mode.A])
     g.check_support()
     assert "sdpa_fwd_sm90_d128_multi_q" in g.get_plan_name_at_index(0), g.get_plan_name_at_index(0)
@@ -132,3 +139,21 @@ def test_dense_override_stays_inside_the_live_extent(dtype, d, mask, storage, pa
         torch.testing.assert_close(st_view[..., 0], ref_stats, atol=1e-3, rtol=1e-3, msg=lambda m: f"{where}: {m}")
         assert (bufs["o"][3]() == _SENTINEL).all(), f"{where}: O written past the live extent"
         assert (st_past() == _SENTINEL).all(), f"{where}: Stats written past the live extent"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("B", [65535, 65536])
+def test_dense_override_declared_batch_fits_the_grid_with_default_knobs(B):
+    """The bounded plan launches the live batch on gridDim.z, so a declaration past 65535 is refused, empty knob record included."""
+    import cudnn
+    from cudnn.engines.manifest import family_for
+
+    g = _declare(B, 1, 1, 2, 128, cudnn.data_type.BFLOAT16, "none", False)
+    owner = family_for(g).offered_ids()["sdpa_fwd_sm90_d128_multi_q"]
+    if B <= 65535:
+        g.create_execution_plan(owner, {})
+        g.check_support()
+    else:
+        with pytest.raises(Exception, match="65535"):
+            g.create_execution_plan(owner, {})
+            g.check_support()
