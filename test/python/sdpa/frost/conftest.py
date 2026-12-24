@@ -3,7 +3,32 @@
 
 """Test-suite conftest for the FROST DSL SDPA engines."""
 
+import os
+
 import pytest
+
+# Most host threads a test process gives torch's CPU reference math (sdpa.ci_mode.use_cpu_reference). One process per GPU on a
+# many-core host would otherwise each start one thread per core, and concurrent runs stall in the float64 reference.
+_CPU_REFERENCE_THREADS = 16
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _cap_cpu_reference_threads():
+    """Cap torch's intra-op CPU threads for each module here, restoring them after it, unless OMP_NUM_THREADS already chose a
+    count or torch is not installed."""
+    if os.environ.get("OMP_NUM_THREADS"):
+        yield
+        return
+    try:
+        import torch
+    except ImportError:
+        yield
+        return
+
+    previous = torch.get_num_threads()
+    torch.set_num_threads(min(_CPU_REFERENCE_THREADS, previous))
+    yield
+    torch.set_num_threads(previous)
 
 
 @pytest.fixture(autouse=True)
