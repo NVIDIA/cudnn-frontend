@@ -100,6 +100,7 @@ from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b  # noqa: E402
 from cudnn.sdpa.fwd.kernels.sm80.paged_load import load_kv_tile
 from cudnn.sdpa.fwd.kernels.sm80.gqa import row_offset, load_q, fold_sinks
 from cudnn.sdpa.fwd.kernels.sm80.ragged_origin import sequence_base
+from cudnn.sdpa.fwd.kernels.sm80.tile_bounds import ceil_div
 from cudnn.frost.tile_dsl.tma import load_tile_2d, cp_async_commit, cp_async_wait  # noqa: E402
 from cudnn.frost.tile_dsl.mask import (  # noqa: E402
     MASK_NONE,
@@ -546,7 +547,7 @@ def _sdpa_kernel(
     kv_left = cutlass.Int32(0)
     kv_right = n_kv_tiles
     if cutlass.const_expr(has_seq_kv_lens or THD_VARLEN):
-        padded_kv_hi = (eff_skv + cutlass.Int32(tile_n - 1)) // cutlass.Int32(tile_n)
+        padded_kv_hi = ceil_div(eff_skv, tile_n)
         cond_pad_hi = padded_kv_hi < kv_right
         kv_right = cutlass.Int32(
             arith.select(
@@ -558,7 +559,7 @@ def _sdpa_kernel(
     if cutlass.const_expr(mask_flags & MASK_CAUSAL):
         # Last absolute Q row in this CTA = q_row_base + tile_m - 1.
         # kv_right = ceil_div(q_row_base + tile_m + causal_diag, tile_n).
-        causal_kv_hi = (q_last + cutlass.Int32(1) + causal_diag + cutlass.Int32(tile_n - 1)) // cutlass.Int32(tile_n)
+        causal_kv_hi = ceil_div(q_last + cutlass.Int32(1) + causal_diag, tile_n)
         cond_caus = causal_kv_hi < kv_right
         kv_right = cutlass.Int32(
             arith.select(
@@ -687,7 +688,7 @@ def _sdpa_kernel(
         #   kv_iter * tile_n < q_row_base + tile_m - 1 - W
         #   kv_iter < (q_row_base + tile_m - 1 - W + tile_n) // tile_n
         # I.e., kv_iter < ceil((q_row_base + tile_m - W) / tile_n).
-        swa_lo_raw = (q_last + br_base + cutlass.Int32(1 - swa_window) + cutlass.Int32(tile_n - 1)) // cutlass.Int32(tile_n)
+        swa_lo_raw = ceil_div(q_last + br_base + cutlass.Int32(1 - swa_window), tile_n)
         # Clamp to >= kv_left.
         cond_lo = swa_lo_raw > unmasked_lo
         unmasked_lo = cutlass.Int32(
