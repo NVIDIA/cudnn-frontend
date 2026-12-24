@@ -303,6 +303,8 @@ _SM120_THD_PACK_MIN_UNITS = 64
 # Paged D128 MTP / verify off the decode tile (placement_table._sm120_paged_body): up to this many packed 128-row units the packed
 # KV split leads, on the smallest tile that holds the packed rows (study sm120_paged_body_split_20261223).
 _SM120_PAGED_BODY_SPLIT_MAX_UNITS = 64
+# ... and, for packed rows the decode tile holds, from this cache length (the study's shortest); a shorter cache keeps the decode tile.
+_SM120_PAGED_MTP_OFF_DECODE_MIN_KV = 1024
 # SM120 THD over paged KV, wide D_v < D_qk heads: the query length up to which the 64-row tile holds every query (_sm120_prefers_tile_m_64).
 _SM120_THD_WIDE_SHORT_TILE_M = 64
 # SM120 half dense MHA prefill (_sm120_priced_tiles): choose_split_kv prices every (tile, split) of the general tile and the
@@ -1396,8 +1398,9 @@ _SM120_DENSE_VERIFY_SHORT_KV = 2048
 
 def _sm120_paged_mtp_off_decode(facts) -> bool:
     """Dense-Q paged D64 / D128 MTP whose packed rows fit the decode tile, in a plain bottom-right launch of at most
-    ``_SM120_PAGED_BODY_SPLIT_MAX_UNITS`` KV heads: the 64-row packed KV split (:func:`_sm120_paged_body_split`) beats the decode
-    tile there, so the decode tile declines it (study sm120_paged_decode_boundary_20261223)."""
+    ``_SM120_PAGED_BODY_SPLIT_MAX_UNITS`` KV heads over at least ``_SM120_PAGED_MTP_OFF_DECODE_MIN_KV`` keys: the 64-row packed KV
+    split (:func:`_sm120_paged_body_split`) beats the decode tile there, so the decode tile declines it (study
+    sm120_paged_decode_boundary_20261223)."""
     return (
         facts.has_paged_kv
         and not (facts.thd or facts.is_fp8 or facts.is_mxfp8)
@@ -1405,6 +1408,7 @@ def _sm120_paged_mtp_off_decode(facts) -> bool:
         and facts.s_q > 1
         and facts.s_q * (facts.h_q // facts.h_kv) <= 32
         and facts.b * facts.h_kv <= _SM120_PAGED_BODY_SPLIT_MAX_UNITS
+        and facts.s_kv >= _SM120_PAGED_MTP_OFF_DECODE_MIN_KV
         and (facts.d_qk, facts.d_v) in ((64, 64), (128, 128))
         and facts.kv_dtype in (None, facts.dtype)
         and facts.causal

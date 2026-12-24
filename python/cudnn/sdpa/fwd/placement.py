@@ -208,8 +208,8 @@ backend); split, 357 small launches ran 0.016-0.67 of the backend's time and 0.1
 Larger launches keep the unsplit plan and the entries. The same split leads plain D64 / D128 launches whose packed rows fit the
 decode tile, up to the same number of KV heads (heuristics._sm120_paged_mtp_off_decode): over groups 2-16, S_q 2-8, h_kv 1-8,
 b 1-16 and KV 1k-131k, 672 such cells ran 0.69 of develop's default time (geomean, 0.48-1.00) and 0.01-0.55 of the backend's
-(study sm120_paged_decode_boundary_20261223, RTX PRO 6000 Server, cuDNN 9.30.0.32, page 16). One-row queries, sinks, windows and launches
-past that bound keep the decode tile.
+(study sm120_paged_decode_boundary_20261223, RTX PRO 6000 Server, cuDNN 9.30.0.32, page 16). One-row queries, sinks, windows, caches
+shorter than 1k and launches past that bound keep the decode tile.
 bf16 paged d128 MTP (``2 <= s_q <= 4`` under the bottom-right diagonal, packed GQA, no sink) is placed by the GQA group, ahead
 of that guard: FROST's time is flat in the group while the backend's grows with it (b 64, KV 8k, 8 KV heads: FROST 2.26-2.33 ms
 at groups 4-8, the backend 1.69 ms at group 4 and 3.17 ms at group 8). From group 4 FROST leads at any size; groups 2 / 3 lead

@@ -834,7 +834,8 @@ def test_sm120_paged_mtp_body_small_launch_leads_on_the_packed_split():
 @pytest.mark.L0
 def test_sm120_paged_mtp_decode_shaped_small_launch_takes_the_packed_split():
     """SM120 paged D64 / D128 MTP whose packed rows fit the decode tile: a small plain launch leaves it for the packed KV split on
-    the 64-row tile, which placement leads; a launch past the unit bound, one-row queries and a sink keep the decode tile."""
+    the 64-row tile, which placement leads; a launch past the unit bound, one-row queries, a sink and a short cache keep the decode
+    tile."""
     from cudnn.sdpa.fwd import placement
 
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
@@ -856,7 +857,7 @@ def test_sm120_paged_mtp_decode_shaped_small_launch_takes_the_packed_split():
                 assert knobs.tile_m == 64 and knobs.pack_gqa and knobs.split_kv > 1 and lead, (d, h_q, h_kv, s_q, b)
             else:
                 assert knobs.tile_m in (16, 32), (d, h_q, h_kv, s_q, b)
-        for over in (dict(s_q=1), dict(has_sink=True)):
+        for over in (dict(s_q=1), dict(has_sink=True), dict(s_kv=16), dict(s_kv=heur._SM120_PAGED_MTP_OFF_DECODE_MIN_KV - 1)):
             knobs, _ = first(**{"d_qk": d, "d_v": d, "h_q": h_q, "h_kv": h_kv, "s_q": s_q, "b": 1, **over})
             assert knobs.tile_m in (16, 32), (d, h_q, h_kv, s_q, over)
 
