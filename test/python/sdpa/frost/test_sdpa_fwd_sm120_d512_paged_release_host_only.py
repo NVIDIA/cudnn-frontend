@@ -106,8 +106,9 @@ def test_paged_kv_stage_loads_read_before_release(spec, tmp_path):
     assert "LDGSTS" in "\n".join(sass), "expected the paged cp.async copies in the rendering"
     if tuple(spec["d"]) == (576, 512):
         # Exact D576/V512 also compiles the shared-K/V tile, which the host picks per call: both are checked.
-        sections = sum(1 for line in sass if ".section" in line and ".text.cudnn_sdpa_fwd_sm120_d512_paired" in line)
-        assert sections == 2, f"expected the separate-V and shared-K/V renderings, found {sections}"
+        sections = [line for line in sass if ".section" in line and ".text.cudnn_sdpa_fwd_sm120_d512_paired" in line]
+        assert len(sections) == 2, f"expected the separate-V and shared-K/V renderings, found {len(sections)}"
+        assert sum("SM120SharedKVForward" in line for line in sections) == 1, "expected one shared-K/V symbol"
     unread = unread_matrix_loads(sass)
     assert not unread, f"{len(unread)} of {loads} matrix loads are not read before a release:\n" + "\n".join(f"  {i} :: {r}" for i, r in unread[:20])
 

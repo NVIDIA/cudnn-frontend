@@ -42,8 +42,9 @@ def test_d576_mixed_paged(dtype, kv_dtype, dims, packed, splits, monkeypatch):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("splits", [1, 3])
-def test_d576_paged_determinism(dtype, packed, splits):
-    paged.test_sm120_frost_paged_width_determinism(dtype, (576, 512), packed, tile_m=64, tile_n=32, split_kv=splits)
+@pytest.mark.parametrize("latent", [False, True], ids=["separate_v", "v_aliases_k"])
+def test_d576_paged_determinism(dtype, packed, splits, latent):
+    paged.test_sm120_frost_paged_width_determinism(dtype, (576, 512), packed, tile_m=64, tile_n=32, split_kv=splits, latent=latent)
 
 
 @pytest.mark.parametrize("dtype,kv_dtype", [(torch.float16, torch.float8_e4m3fn), (torch.bfloat16, torch.float8_e5m2)])
@@ -348,6 +349,16 @@ def _mla_paged_decode(dtype, splits, batch, max_kv, latent, *, h=128, page=64, s
     return t, launch, check
 
 
+def _assert_tile_ran(launch, *, shared):
+    """The profiler's kernel names for one call: the shared-K/V tile's symbol carries its class name."""
+    from launch_records import kernel_records
+
+    names = [r.name for r in kernel_records(launch) if "sdpa_fwd_sm120_d512_paired" in r.name]
+    if not names:
+        pytest.skip("the profiler recorded no d512_paired kernel on this node")
+    assert len(names) == 1 and ("SM120SharedKVForward" in names[0]) == shared, names
+
+
 @pytest.mark.parametrize("dtype,splits", [(torch.float16, 1), (torch.bfloat16, 3)])
 def test_d576_paged_latent_cache_v_aliasing_k_and_fallback(dtype, splits):
     """V as K's first 512 columns under K's page table runs the shared-K/V tile; a call whose V or V table differs
@@ -375,6 +386,7 @@ def test_d576_paged_latent_cache_v_aliasing_k_and_fallback(dtype, splits):
         launch(binding)
         check(binding, every=1)
         outputs[name] = {"o": binding["o"].clone(), "lse": binding["lse"].clone()}
+        _assert_tile_ran(lambda: launch(binding), shared=name.startswith("aliased"))
     for name in ("aliased replay", "copied pool"):
         assert_bitwise(outputs[name], outputs["aliased"], f"V aliasing K vs {name}")
     assert not torch.equal(outputs["aliased"]["o"], outputs["separate pool"]["o"])
@@ -388,7 +400,7 @@ def test_d576_paged_decode_refill_stress(dtype, splits, batch, max_kv, latent):
     from warm_stress import StressCase, assert_warm_stress
 
     t, launch, check = _mla_paged_decode(dtype, splits, batch, max_kv, latent)
-    launch()
+    _assert_tile_ran(launch, shared=latent)
     # Toleranced correctness is separate from the stress helper's cold byte reference.
     check()
     blocks = batch * (128 // 64) * splits

@@ -2419,6 +2419,14 @@ class SM120FusedMultiHeadAttentionForward:
 SM120FusedMultiHeadAttentionForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}")
 
 
+class SM120SharedKVForward(SM120FusedMultiHeadAttentionForward):
+    """The shared-K/V tile. A class of its own because the kernel symbol carries the class name, which tells the two tiles
+    apart in a profile."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs, shared_kv=True)
+
+
 @lru_cache(maxsize=None)
 def compile(  # noqa: A001
     compute_capability: tuple[int, int],
@@ -2480,7 +2488,7 @@ def compile(  # noqa: A001
     # it only when the bound V and its page table alias K.
     kernel_shared = None
     if PARAMS.page_size and (d_qk, d_v) == D576_FLAVOR and KV_STORAGE_DTYPE is STORAGE_DTYPE:
-        kernel_shared = SM120FusedMultiHeadAttentionForward(**kernel_args, shared_kv=True)
+        kernel_shared = SM120SharedKVForward(**kernel_args)
     return _compile_prepared_host(
         kernel,
         STORAGE_DTYPE,

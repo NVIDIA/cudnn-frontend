@@ -589,7 +589,9 @@ def test_sm120_frost_paged_width_determinism(
     page=16,
     blocks=5,
     kv_lengths=None,
+    latent=False,
 ):
+    """``latent``: V is K's first ``dv`` columns under K's own page table (an MLA latent cache)."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120
     from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
 
@@ -603,6 +605,9 @@ def test_sm120_frost_paged_width_determinism(
         k, v = k.to(kv_dtype), v.to(kv_dtype)
     kt = torch.stack([torch.randperm(37, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
     vt = torch.stack([torch.randperm(37, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
+    if latent:
+        assert kv_dtype is None and dv <= d
+        v, vt = k[..., :dv], kt
     ql = torch.tensor([17, 1, 0, 9, 16], device="cuda", dtype=torch.int32)
     kl = torch.tensor([67, 33, 0, 49, 1] if kv_lengths is None else kv_lengths, device="cuda", dtype=torch.int32)
     sinks = torch.linspace(-0.5, 0.5, h).cuda()
@@ -616,13 +621,14 @@ def test_sm120_frost_paged_width_determinism(
         qb = torch.full((b, sq, h, d + 8), float("nan"), device="cuda", dtype=dtype)[..., :d].transpose(1, 2)
         qb.copy_(q.index_select(0, index))
         storage = torch.full((b, sq, h, dv + 8), 123.0, device="cuda", dtype=dtype)
+        table = kt.index_select(0, index).t().contiguous().t()
         return dict(
             q=qb,
             o=storage[..., :dv].transpose(1, 2),
             storage=storage,
             lse=torch.empty(b, h, sq, device="cuda"),
-            kt=kt.index_select(0, index).t().contiguous().t(),
-            vt=vt.index_select(0, index).t().contiguous().t(),
+            kt=table,
+            vt=table if latent else vt.index_select(0, index).t().contiguous().t(),
             ql=ql.index_select(0, index),
             kl=kl.index_select(0, index),
         )
@@ -718,7 +724,8 @@ def test_sm120_frost_paged_width_determinism(
                 t["ql"][1:] = 1
                 t["kl"][1:] = 17
                 t["kt"][1:].copy_(t["kt"][1:].flip(1))
-                t["vt"][1:].copy_(t["vt"][1:].flip(1))
+                if not latent:
+                    t["vt"][1:].copy_(t["vt"][1:].flip(1))
                 t["o"].fill_(torch.nan)
                 t["lse"].fill_(torch.nan)
                 graph.replay()
@@ -748,6 +755,8 @@ def test_sm120_frost_paged_width_determinism(
         suffix += f"-h{num_q_heads}"
     if page != 16 or blocks != 5:
         suffix += f"-page{page}-blocks{blocks}"
+    if latent:
+        suffix += "-latent"
     assert_golden(f"sdpa-{arch}-paged-d{d}v{dv}-{dtype}-pack{int(packed)}{suffix}", before, actual)
 
 
