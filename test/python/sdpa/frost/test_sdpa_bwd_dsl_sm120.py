@@ -1539,10 +1539,10 @@ def test_sdpa_bwd_dsl_sm120_deterministic_bitwise_padding():
 
 
 def _run_wrapper_det_case(head_dim: int, *, s_q: int, s_kv: int, is_causal: bool, window_size_left: int | None, n_runs: int = 1, head_dim_v: int | None = None):
-    """Deterministic run(s) through the direct wrapper (D>128 has no graph
-    surface); returns (outputs per run, references)."""
+    """Check repeated wrapper launches byte for byte and return the first gradients and numerical references."""
 
     from cudnn.sdpa.bwd.api_dsl import sdpa_bwd_wrapper_dsl_sm120
+    from determinism_utils import assert_replays
 
     batch, heads, dtype = 2, 4, torch.float16
     head_dim_v = head_dim if head_dim_v is None else head_dim_v
@@ -1553,11 +1553,15 @@ def _run_wrapper_det_case(head_dim: int, *, s_q: int, s_kv: int, is_causal: bool
     do = _bhsd(batch, heads, s_q, head_dim_v, dtype)
     o, stats, dq_ref, dk_ref, dv_ref, _ = _ref_bwd(q, k, v, do, scale=scale, is_causal=is_causal, window_size_left=window_size_left)
     o = _bhsd(batch, heads, s_q, head_dim_v, dtype, empty=True).copy_(o)
-    runs = [
-        sdpa_bwd_wrapper_dsl_sm120(q, k, v, o, do, stats, is_causal=is_causal, window_size_left=window_size_left, deterministic=True, scale_softmax=scale)
-        for _ in range(n_runs)
-    ]
-    return runs, (dq_ref, dk_ref, dv_ref)
+
+    def run():
+        result = sdpa_bwd_wrapper_dsl_sm120(
+            q, k, v, o, do, stats, is_causal=is_causal, window_size_left=window_size_left, deterministic=True, scale_softmax=scale
+        )
+        return {name: result[name] for name in ("dq_tensor", "dk_tensor", "dv_tensor")}
+
+    out = assert_replays(run, repeats=n_runs, allowed_inf={}) if n_runs > 1 else run()
+    return out, (dq_ref, dk_ref, dv_ref)
 
 
 @pytest.mark.L0
@@ -1567,9 +1571,8 @@ def test_sdpa_bwd_dsl_sm120_deterministic_large_d_numeric():
     Q_STAGES == 1): causal + sliding window + non-tile-multiple tails, vs ref."""
 
     _require_dsl()
-    runs, (dq_ref, dk_ref, dv_ref) = _run_wrapper_det_case(256, s_q=1000, s_kv=1000, is_causal=True, window_size_left=127)
+    out, (dq_ref, dk_ref, dv_ref) = _run_wrapper_det_case(256, s_q=1000, s_kv=1000, is_causal=True, window_size_left=127)
     tol = _tolerances(torch.float16)
-    out = runs[0]
     torch.testing.assert_close(out["dq_tensor"].float(), dq_ref.float(), **tol)
     torch.testing.assert_close(out["dk_tensor"].float(), dk_ref.float(), **tol)
     torch.testing.assert_close(out["dv_tensor"].float(), dv_ref.float(), **tol)
@@ -1585,7 +1588,7 @@ def test_sdpa_bwd_dsl_sm120_deterministic_large_d_bitwise(head_dim: int, mask: s
     """Repeated deterministic runs are bitwise identical on the q32 large-D path."""
 
     _require_dsl()
-    runs, _ = _run_wrapper_det_case(
+    _run_wrapper_det_case(
         head_dim,
         s_q=1024,
         s_kv=1024,
@@ -1593,10 +1596,6 @@ def test_sdpa_bwd_dsl_sm120_deterministic_large_d_bitwise(head_dim: int, mask: s
         window_size_left=127 if mask == "swa" else None,
         n_runs=3,
     )
-    first = runs[0]
-    for run_i, out in enumerate(runs[1:], start=1):
-        for grad in ("dq_tensor", "dk_tensor", "dv_tensor"):
-            assert torch.equal(out[grad], first[grad]), f"run {run_i}: {grad} is not bitwise reproducible (D={head_dim}, {mask})"
 
 
 @pytest.mark.L0
@@ -1740,7 +1739,7 @@ def test_sdpa_bwd_dsl_sm120_mla_deterministic_bitwise():
     """Repeated deterministic MLA (192/128) runs are bitwise identical."""
 
     _require_dsl()
-    runs, (dq_ref, dk_ref, dv_ref) = _run_wrapper_det_case(
+    out, (dq_ref, dk_ref, dv_ref) = _run_wrapper_det_case(
         192,
         head_dim_v=128,
         s_q=1024,
@@ -1750,13 +1749,9 @@ def test_sdpa_bwd_dsl_sm120_mla_deterministic_bitwise():
         n_runs=3,
     )
     tol = _tolerances(torch.float16)
-    out = runs[0]
     torch.testing.assert_close(out["dq_tensor"].float(), dq_ref.float(), **tol)
     torch.testing.assert_close(out["dk_tensor"].float(), dk_ref.float(), **tol)
     torch.testing.assert_close(out["dv_tensor"].float(), dv_ref.float(), **tol)
-    for run_i, out in enumerate(runs[1:], start=1):
-        for grad in ("dq_tensor", "dk_tensor", "dv_tensor"):
-            assert torch.equal(out[grad], runs[0][grad]), f"run {run_i}: {grad} is not bitwise reproducible (MLA 192/128)"
 
 
 @pytest.mark.L0
@@ -1891,8 +1886,7 @@ def test_sdpa_bwd_dsl_sm120_det_2kernel_mla():
     _require_dsl()
     tol = _tolerances(torch.float16)
     for s_q, s_kv in ((512, 512), (257, 193)):
-        runs, (dq_ref, dk_ref, dv_ref) = _run_wrapper_det_case(192, head_dim_v=128, s_q=s_q, s_kv=s_kv, is_causal=True, window_size_left=None)
-        out = runs[0]
+        out, (dq_ref, dk_ref, dv_ref) = _run_wrapper_det_case(192, head_dim_v=128, s_q=s_q, s_kv=s_kv, is_causal=True, window_size_left=None)
         torch.testing.assert_close(out["dq_tensor"].float(), dq_ref.float(), **tol)
         torch.testing.assert_close(out["dk_tensor"].float(), dk_ref.float(), **tol)
         torch.testing.assert_close(out["dv_tensor"].float(), dv_ref.float(), **tol)
@@ -1904,10 +1898,7 @@ def test_sdpa_bwd_dsl_sm120_det_2kernel_mla_bitwise():
     """Repeated MLA (192/128) runs are bitwise identical."""
 
     _require_dsl()
-    runs, _ = _run_wrapper_det_case(192, head_dim_v=128, s_q=1024, s_kv=1024, is_causal=True, window_size_left=None, n_runs=3)
-    for run_i, out in enumerate(runs[1:], start=1):
-        for grad in ("dq_tensor", "dk_tensor", "dv_tensor"):
-            assert torch.equal(out[grad], runs[0][grad]), f"run {run_i}: {grad} is not bitwise reproducible (det_2kernel MLA)"
+    _run_wrapper_det_case(192, head_dim_v=128, s_q=1024, s_kv=1024, is_causal=True, window_size_left=None, n_runs=3)
 
 
 @pytest.mark.L0
@@ -1918,16 +1909,12 @@ def test_sdpa_bwd_dsl_sm120_det_2kernel_wide(head_dim, head_dim_v):
     _require_dsl()
     tol = _tolerances(torch.float16)
     for s_q, s_kv in ((512, 512), (257, 193)):
-        runs, (dq_ref, dk_ref, dv_ref) = _run_wrapper_det_case(
+        out, (dq_ref, dk_ref, dv_ref) = _run_wrapper_det_case(
             head_dim, head_dim_v=head_dim_v, s_q=s_q, s_kv=s_kv, is_causal=True, window_size_left=None, n_runs=3
         )
-        out = runs[0]
         torch.testing.assert_close(out["dq_tensor"].float(), dq_ref.float(), **tol)
         torch.testing.assert_close(out["dk_tensor"].float(), dk_ref.float(), **tol)
         torch.testing.assert_close(out["dv_tensor"].float(), dv_ref.float(), **tol)
-        for run_i, other in enumerate(runs[1:], start=1):
-            for grad in ("dq_tensor", "dk_tensor", "dv_tensor"):
-                assert torch.equal(other[grad], out[grad]), f"run {run_i}: {grad} is not bitwise reproducible"
 
 
 @pytest.mark.L0
