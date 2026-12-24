@@ -1239,7 +1239,7 @@ def test_sm120_paged_thd_d256_packed_or_split_plan_leads():
     base = dict(has_paged_kv=True, page_size=16, device_cc=(12, 0), device_sm_count=188, thd=True, d_qk=256, d_v=256, s_kv=8192)
     base.update(backend_lead_engine=8, stats_t=SimpleNamespace(ragged_offset=object()))
     seen = set()
-    for (h_q, h_kv), s_q, b in itertools.product(((40, 8), (48, 8), (12, 2), (16, 16)), (1, 8, 16, 32, 128), (1, 8, 32)):
+    for (h_q, h_kv), s_q, b in itertools.product(((40, 8), (48, 8), (12, 2), (16, 16)), (1, 8, 16, 32, 128), (1, 8, 16, 32)):
         for over in ({}, dict(bottom_right=False)):
             facts = _facts(**{**base, "h_q": h_q, "h_kv": h_kv, "s_q": s_q, "b": b, **over})
             knobs = heuristics._knob_sets(d256, facts)[0]
@@ -1254,7 +1254,8 @@ def test_sm120_paged_thd_d256_packed_or_split_plan_leads():
             else:
                 assert launch.split_kv == 1, where
                 assert not lead or s_q >= placement.SM120_PAGED_THD_WIDE_MIN_SQ, where
-    assert {(True, True), (False, True), (False, False)} <= seen, seen
+    # (True, False): a one-wave packed launch whose KV heads fill over half the SMs, e.g. 16 x 40/8 at S_q 1, leads on packing alone.
+    assert {(True, True), (True, False), (False, True), (False, False)} <= seen, seen
 
 
 @pytest.mark.L0

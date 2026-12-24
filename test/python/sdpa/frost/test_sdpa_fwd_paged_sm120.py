@@ -424,6 +424,17 @@ def test_sm120_frost_paged_scope_declines_before_compile(monkeypatch):
     grid_api(2047).check_support()
     with pytest.raises(NotImplementedError, match="gridDim.y"):
         grid_api(2048).check_support()
+
+    def thd_split_api(heads):
+        q = torch.zeros(1, 1, heads, 256, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+        pool = torch.zeros(2, 1, 64, 256, device="cuda", dtype=torch.bfloat16)
+        thd_kwargs = dict(thd=True, is_causal=True, causal_bottom_right=True, paged_page_size=64, paged_max_seq_len_kv=128)
+        return SdpaFwdDslSm120(q, pool, pool, torch.empty_like(q), split_kv=2, sched_policy=0, tile_m=64, tile_n=64, seq_kv_lens_present=True, **thd_kwargs)
+
+    # The packed THD split combine puts the query heads on gridDim.y.
+    thd_split_api(65535).check_support()
+    with pytest.raises(NotImplementedError, match="gridDim.y"):
+        thd_split_api(65536).check_support()
     with pytest.raises(NotImplementedError, match="SM120 THD queries over paged KV"):
         validate_params(TemplateParams(page_size=16, thd_varlen=True, seq_kv_lens_present=True), allow_paged=True)
 

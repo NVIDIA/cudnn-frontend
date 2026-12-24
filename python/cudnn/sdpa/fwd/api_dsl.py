@@ -7936,6 +7936,10 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                 not self.thd and self.flavor not in _SM120_WIDE_F16_FLAVORS and int(self.q_desc.shape[0]) * self.split_kv > 65535,
                 "SM120 split_kv > 1 launches batch * split_kv on gridDim.y, at most 65535",
             )
+            self._not_implemented_error_if(
+                self.thd and int(h_q) > 65535,
+                f"the packed THD split-KV combine launches H_q on gridDim.y, at most 65535; got H_q={int(h_q)}",
+            )
             self._value_error_if(
                 self.has_sink
                 and self._fp8
