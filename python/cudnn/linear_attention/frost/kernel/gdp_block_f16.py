@@ -12,7 +12,8 @@ convolution inputs of v (3 x 64 per head), k (3 x 128) and q (128), the beta inp
   row, ``beta = sigmoid(b)`` and the linear gate ``exp(-exp(A_log) softplus(a + dt_bias))``.  A thread of a long call
   walks several rows (``prep_run``), the three rows in front of each sliding along in registers.  They read the
   caller's offsets and stay inside the call's rows and the slots whatever those hold.  The restart blocks zero the
-  state pool row of every sequence at position 0 (a sequence starts from a zero state whatever its slot held), and
+  state pool row of every sequence at position 0 (a sequence starts from a zero state whatever its slot held; in a
+  span call, of every such sequence that has tokens), and
   the first of them writes ``cu_safe``, the offsets the recurrence and ``post`` read: ``cu_seqlens`` when its offsets
   partition the call's rows (they start at 0, are sorted and end at the row count), and zeros otherwise, so that such
   a call has only empty sequences, consumes no row and returns NaN rows.
@@ -256,7 +257,9 @@ def frost_gdp_block_pre(
     if I32(cute.arch.block_idx()[0]) < tiles:
         prep_rows(heads, stateless, state_rows, mX, mCu, mPos, mIdx, mConvW, mConvState, mALog, mDtBias, mQ, mK, mV, mG, mBeta, total, n_seqs, n_pool, run)
     else:
-        restart_rows(heads, stateless, window, span, state_rows, mPos, mIdx, mState, mCu, mSafe, mOpen, mAccepted, mKept, total, n_seqs, I32(mState.shape[0]), tiles)
+        restart_rows(
+            heads, stateless, window, span, state_rows, mPos, mIdx, mState, mCu, mSafe, mOpen, mAccepted, mKept, total, n_seqs, I32(mState.shape[0]), tiles
+        )
 
 
 frost_gdp_block_pre.set_name_prefix("cudnn", remove_cutlass_symbol=False)
