@@ -6906,6 +6906,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 "SM90 dense shape overrides run the half-precision multi-Q body, unsplit, unpaged, unbiased and unpacked",
             )
             self._not_implemented_error_if(self.sched_policy not in (None, SCHED_NATURAL), "SM90 dense shape overrides launch the live tiles in NATURAL order")
+            self._not_implemented_error_if(max(b, h_q) > 65535, "SM90 dense shape overrides launch heads and the live batch on grid y/z, each at most 65535")
             # The grid is sized from the live extents on every launch.
             persistent, causal_walk, sched = False, 0, SCHED_NATURAL
         if persistent_thd:

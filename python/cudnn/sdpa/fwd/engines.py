@@ -1594,6 +1594,9 @@ def effective_sched_policies(capabilities: Capabilities, facts: "ga.SdpaGraphFac
     """
     if knobs is not None and sm120_decode_tile(capabilities, knobs.tile_m):
         return frozenset({SCHED_NATURAL})
+    if capabilities.implementation == _sm90_d128_owner.NAME and facts.shape_overrides and not facts.thd:
+        # The bounded dense plan sizes its grid from the live extents on every launch.
+        return frozenset({SCHED_NATURAL})
     selected = _selected_d_shape(capabilities, facts, knobs)
     if selected is not None:
         for shape, shape_domain in capabilities.sched_policies_by_d_shape:

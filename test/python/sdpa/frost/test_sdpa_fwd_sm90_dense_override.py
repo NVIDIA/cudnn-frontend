@@ -143,16 +143,37 @@ def test_dense_override_stays_inside_the_live_extent(dtype, d, mask, storage, pa
 @pytest.mark.L0
 @pytest.mark.parametrize("B", [65535, 65536])
 def test_dense_override_declared_batch_fits_the_grid_with_default_knobs(B):
-    """The bounded plan launches the live batch on gridDim.z, so a declaration past 65535 is refused, empty knob record included."""
+    """The bounded plan launches the live batch on gridDim.z in NATURAL order, so a declaration past 65535 is refused, empty
+    knob record included, and a pinned LPT policy is outside the domain."""
     import cudnn
     from cudnn.engines.manifest import family_for
 
     g = _declare(B, 1, 1, 2, 128, cudnn.data_type.BFLOAT16, "none", False)
     owner = family_for(g).offered_ids()["sdpa_fwd_sm90_d128_multi_q"]
-    if B <= 65535:
-        g.create_execution_plan(owner, {})
-        g.check_support()
-    else:
+    if B > 65535:
         with pytest.raises(Exception, match="65535"):
             g.create_execution_plan(owner, {})
             g.check_support()
+        return
+    g.create_execution_plan(owner, {})
+    g.check_support()
+    lpt = _declare(B, 1, 1, 2, 128, cudnn.data_type.BFLOAT16, "none", False)
+    with pytest.raises(Exception, match="sched_policy=1"):
+        lpt.create_execution_plan(owner, {cudnn.knob_type.SCHED_POLICY: 1})
+        lpt.check_support()
+        lpt.build_plan_at_index(0)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("B", [65535, 65536])
+def test_bounded_adapter_declared_batch_fits_the_grid(B):
+    """The adapter's bounded option applies the same grid limit when constructed directly."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q, k, v, o = (torch.empty(B, 1, 2, 128, device="cuda", dtype=torch.bfloat16) for _ in range(4))
+    api = SdpaFwdDslSm90(q, k, v, o, scale_softmax=128**-0.5, pack_gqa=False, tile_m=128, tile_n=128, dense_bounded=True)
+    if B <= 65535:
+        api.check_support()
+    else:
+        with pytest.raises(NotImplementedError, match="65535"):
+            api.check_support()
