@@ -383,6 +383,40 @@ def test_grouped_gemm_glu_bf16_fp32_numerics_and_tail_n(act_kwargs, bias_dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("tile_n", [64, 128, 192])
+@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32], ids=["bias_bf16", "bias_fp32"])
+def test_grouped_gemm_glu_bf16_bias_narrow_tile_n(tile_n, bias_dtype):
+    """Tiles narrower than one warp-wide bias copy (256 columns for 16-bit bias, 128 for fp32).
+
+    Lanes past the tile must not write shared memory: a stray write lands in the other bias
+    stage, so three N tiles per expert let a neighbouring tile's bias be overwritten.
+    """
+    _require_bf16_glu_device()
+    # Enough tiles that each CTA processes several and reuses both bias stages.
+    problem = make_grouped_gemm_glu_bf16_problem(m=32768, n=3 * tile_n, enable_bias=True, bias_dtype=bias_dtype, scale=1.0)
+    act_kwargs = {"act_func": "swiglu"}
+    result = cudnn.grouped_gemm_glu_wrapper_sm100(
+        a_tensor=problem["a"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["b"],
+        sfb_tensor=None,
+        bias_tensor=problem["bias"],
+        prob_tensor=problem["prob"],
+        c_dtype=torch.float32,
+        d_dtype=torch.float32,
+        generate_c=True,
+        mma_tiler_mn=(256, tile_n),
+        **act_kwargs,
+    )
+    torch.cuda.synchronize()
+    expected_c, expected_d = _bf16_ref_for_act(problem, act_kwargs)
+    assert_grouped_gemm_glu_bf16_close(result["c_tensor"], expected_c, rtol=5e-3, atol=1e-3)
+    assert_grouped_gemm_glu_bf16_close(result["d_tensor"], expected_d, rtol=5e-3, atol=1e-3)
+
+
+@pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 @with_scheduler_modes
 @with_grouped_gemm_swiglu_params_fp4
