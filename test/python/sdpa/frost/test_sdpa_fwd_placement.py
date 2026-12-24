@@ -1294,6 +1294,7 @@ def _sm120_paged_thd_d256_graph_facts(mask, b=1, s_kv=8192, h=32, kh=8, d=256, p
     tk, tv = (g.tensor(dim=(b, 1, pages, 1), stride=(pages, pages, 1, 1), data_type=i32) for _ in range(2))
     slq, slk = (g.tensor(dim=(b, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i32) for _ in range(2))
     masks = {"bottom_right": dict(use_causal_mask_bottom_right=True), "top_left": dict(use_causal_mask=True), "none": {}}
+    masks["band"] = dict(diagonal_band_right_bound=8, diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT)
     o, s = g.sdpa(
         q=q,
         k=k,
@@ -1316,7 +1317,8 @@ def _sm120_paged_thd_d256_graph_facts(mask, b=1, s_kv=8192, h=32, kh=8, d=256, p
 @pytest.mark.L0
 def test_sm120_paged_thd_d256_one_row_without_a_mask_splits_and_leads_like_bottom_right():
     """One query row without a mask is the bottom-right causal row: the D256 THD split and its lead take it as the analyzer reads it,
-    and a one-row top-left diagonal, which sees only the first key, stays out."""
+    and a one-row top-left diagonal or right band, which see only the first keys, stay out (the band even on a packed launch), as do
+    a sink, bias or kv_mask."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
@@ -1331,6 +1333,20 @@ def test_sm120_paged_thd_d256_one_row_without_a_mask_splits_and_leads_like_botto
             seen[mask] = (facts.causal, launch.split_kv > 1, placement.place(spec, facts) == placement.LEAD)
     assert seen["none"][0] is False and seen["none"][1:] == seen["bottom_right"][1:] == (True, True), seen
     assert seen["top_left"][1:] == (False, False), seen
+    band = _sm120_paged_thd_d256_graph_facts("band", b=16)
+    assert band.right_band_widening and not band.causal
+    knobs = heuristics._knob_sets(d256, band)[0]
+    with heuristics.holding_plan(band, d256, knobs):
+        launch = heuristics.planned_launch(band)
+        assert (launch.pack_g > 1, launch.split_kv, placement.place(spec, band) == placement.LEAD) == (True, 1, False)
+    # An additive bias packs the same launch, which the D256 tile does not serve; the lead and split take neither.
+    plain = _sm120_paged_thd_d256_graph_facts("bottom_right", b=16)
+    for extra in (dict(has_bias=True), dict(has_kv_mask=True), dict(has_sink=True)):
+        facts = replace(plain, **extra)
+        knobs = heuristics._knob_sets(d256, facts)[0]
+        with heuristics.holding_plan(facts, d256, knobs):
+            launch = heuristics.planned_launch(facts)
+            assert launch.split_kv == 1 and placement.place(spec, facts) != placement.LEAD, extra
 
 
 @pytest.mark.L0

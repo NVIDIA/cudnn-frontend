@@ -2810,7 +2810,10 @@ def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
 
 
 def sm120_d256_split_mask(facts) -> bool:
-    """The D256 THD split's timed mask: bottom-right causal, or one query row without a mask (the same function)."""
+    """The D256 THD split's timed graphs: no window, band, sink, bias or kv_mask, under a bottom-right causal mask or on one query row
+    without a mask (the same function)."""
+    if facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask:
+        return False
     return (facts.causal and facts.bottom_right) or (facts.s_q == 1 and not facts.causal)
 
 
