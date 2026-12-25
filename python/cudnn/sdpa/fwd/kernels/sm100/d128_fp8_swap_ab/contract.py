@@ -30,11 +30,11 @@ PAGED_D128_CCS = ((10, 0), (10, 3), (10, 7))
 CLUSTER_REDUCE_WIDTH_STEP = 32
 
 
-def cluster_reduce_decline(*, device_cc, d_shape, split_kv, d_v=None, thd=False, has_sink=False, stats_log2=False, half_o=True, has_amax=False, q_tile=16):
+def cluster_reduce_decline(*, device_cc, d_shape, split_kv, d_v=None, thd=False, has_sink=False, stats_log2=False, half_o=True, has_amax=False):
     """Why ``CLUSTER_K_REDUCE=1`` is not served for this FP8 swap-AB plan, or None.
 
     The one statement of the form's domain, read by the engine row (:func:`mismatch`) and the standalone adapter's support
-    check. ``half_o`` says whether O is stored in a half type; ``q_tile`` is the plan's MMA columns (:func:`d128_tile`). Every
+    check. ``half_o`` says whether O is stored in a half type. Every tile (:func:`d128_tile`) serves it, and every
     token unit of a head group folds its own cluster, and the form keeps the plan's programmatic-dependent launch. A graph
     outside it keeps its two-launch and unsplit plans."""
     lo, hi = CLUSTER_REDUCE_SPLITS
@@ -46,8 +46,6 @@ def cluster_reduce_decline(*, device_cc, d_shape, split_kv, d_v=None, thd=False,
         return f"CLUSTER_K_REDUCE=1 needs {lo} to {hi} KV chunks (SPLIT_KV) in one thread-block cluster"
     if d_v is not None and d_v % CLUSTER_REDUCE_WIDTH_STEP:
         return f"CLUSTER_K_REDUCE=1 is implemented for head widths that are multiples of {CLUSTER_REDUCE_WIDTH_STEP}"
-    if q_tile == 64:
-        return "CLUSTER_K_REDUCE=1 is not served by the 64-row decode body; the separate reduction pass folds its splits"
     if thd or has_sink or stats_log2 or not half_o or has_amax:
         return "CLUSTER_K_REDUCE=1 does not carry a sink, base-2 Stats, ragged queries, an FP8 output or Amax; " "the separate reduction pass folds those"
     return None
@@ -267,7 +265,6 @@ def unit_mismatch(facts, knobs):
             stats_log2=facts.has_stats_log2,
             half_o=facts.dtype_o in (data_type.HALF, data_type.BFLOAT16),
             has_amax=facts.amax_o_t is not None,
-            q_tile=(_unit_columns(facts, knobs) or (16,))[0],
         )
     return None
 

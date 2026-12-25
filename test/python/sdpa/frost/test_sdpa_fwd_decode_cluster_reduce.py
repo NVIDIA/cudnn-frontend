@@ -918,7 +918,6 @@ def _fp8_request(**knobs):
         (dict(stats_log2=True), "does not carry"),
         (dict(half_o=False), "does not carry"),
         (dict(has_amax=True), "does not carry"),
-        (dict(q_tile=64), "64-row decode body"),
     ],
 )
 def test_fp8_contract_predicate_rows(kwargs, reason):
@@ -937,9 +936,8 @@ def test_fp8_contract_predicate_rows(kwargs, reason):
         (dict(dtype_o=cudnn.data_type.FP8_E4M3), {}, "does not carry"),
         (dict(has_stats_log2=True), {}, "does not carry"),
         (dict(has_sink=True), {}, "does not carry"),
-        (dict(b=64, s_q=5), dict(tile_m=64), "64-row decode body"),
     ],
-    ids=["unsplit", "split32", "amax", "fp8-out", "log2-stats", "sink", "body64"],
+    ids=["unsplit", "split32", "amax", "fp8-out", "log2-stats", "sink"],
 )
 def test_fp8_row_declines_a_request_outside_the_form(overrides, knobs, reason):
     caps = SPECS[fp8_swap_ab.NAME].capabilities
@@ -954,6 +952,8 @@ def test_fp8_row_admits_an_explicit_record_of_the_form():
     caps = SPECS[fp8_swap_ab.NAME].capabilities
     for split in range(2, 17):
         assert engines.mismatch(caps, fp8_facts(), _fp8_request(split_kv=split)) is None
+        # the 64-row body (33-64 packed rows) folds its splits in the launch too
+        assert engines.mismatch(caps, fp8_facts(b=64, s_q=5), _fp8_request(split_kv=split, tile_m=64)) is None
 
 
 FP8_GRID = [
@@ -993,21 +993,26 @@ def test_fp8_rule_marks_only_admitted_sets_and_keeps_their_split(monkeypatch):
 
 def test_fp8_rule_follows_the_recorded_rows(monkeypatch):
     """A set at a row's unit count is marked, one unit more is not; another part, an Amax output or a removed row keeps the two
-    launches."""
+    launches. The 64-row body's rows are read with 40 packed rows."""
     for (line, sm, split, cols), units in heur.FUSED_FP8_SWAP_AB_UNIT_BOUND.items():
-        if cols != 16:
+        if cols == 32:
             continue  # the 32-column rows serve 17-32 packed rows, which fp8_facts does not build
-        k = _fp8_request(split_kv=split, cluster_reduce=None)
+        s_q = 5 if cols == 64 else 1
+        k = _fp8_request(split_kv=split, cluster_reduce=None, tile_m=cols)
         name = fp8_swap_ab.NAME if line == (10, 0) else FP8_SWAP_AB_SM107
-        sel = [heur.fused_selected(fp8_facts(b=b, cc=line, device_sm_count=sm), k, name) for b in (1, units, units + 1)]
-        assert sel == [True, True, False], (line, sm, split)
-        assert not heur.fused_selected(fp8_facts(b=1, cc=line, device_sm_count=132), k, name)
-        assert not heur.fused_selected(fp8_facts(b=1, cc=(10, 9), device_sm_count=sm), k, name)
-        assert not heur.fused_selected(fp8_facts(b=1, cc=line, device_sm_count=sm, amax_o_t=object()), k, name)
+        sel = [heur.fused_selected(fp8_facts(b=b, cc=line, device_sm_count=sm, s_q=s_q), k, name) for b in (1, units, units + 1)]
+        assert sel == [True, True, False], (line, sm, split, cols)
+        for other_sm in (132, 148):
+            assert not heur.fused_selected(fp8_facts(b=1, cc=line, device_sm_count=other_sm, s_q=s_q), k, name) or (line, other_sm, split, cols) in (
+                heur.FUSED_FP8_SWAP_AB_UNIT_BOUND
+            )
+        assert not heur.fused_selected(fp8_facts(b=1, cc=(10, 9), device_sm_count=sm, s_q=s_q), k, name)
+        assert not heur.fused_selected(fp8_facts(b=1, cc=line, device_sm_count=sm, s_q=s_q, amax_o_t=object()), k, name)
         # The other line's rows do not apply at this SM count.
         other = (10, 7) if line == (10, 0) else (10, 0)
         if (other, sm, split, cols) not in heur.FUSED_FP8_SWAP_AB_UNIT_BOUND:
-            assert not heur.fused_selected(fp8_facts(b=1, cc=other, device_sm_count=sm), k, FP8_SWAP_AB_SM107 if other == (10, 7) else fp8_swap_ab.NAME)
+            other_name = FP8_SWAP_AB_SM107 if other == (10, 7) else fp8_swap_ab.NAME
+            assert not heur.fused_selected(fp8_facts(b=1, cc=other, device_sm_count=sm, s_q=s_q), k, other_name)
     monkeypatch.setattr(heur, "FUSED_FP8_SWAP_AB_UNIT_BOUND", {})
     for cell in FP8_GRID[::7]:
         assert all(not k.cluster_reduce for name, k in _plans(_fp8_grid_facts(*cell)) if name == fp8_swap_ab.NAME), cell

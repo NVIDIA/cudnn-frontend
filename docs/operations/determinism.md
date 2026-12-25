@@ -385,17 +385,20 @@ it and an explicit record is unverified. See the
 
 The D128 per-tensor FP8 swap-AB decode tile (the SM100 and SM107 engines) has
 the same in-launch form, for FP16/BF16 O without Amax, at 2 to 16 chunks on
-the 16- and 32-column tiles and their token units. The default plan takes it on
-148-, 152- and 212-SM parts up to a unit bound per split and tile width, at the
-split it chose; elsewhere it is an explicit knob record. In the tested
-configurations (2 to 16 chunks; head ratios 8/1, 8/8, 16/2 and 32/4; pages of
-16 and 64 and a dense cache; live lengths including 0 and 1) both forms store
-identical O and Stats bytes, and at a fixed split count a sequence keeps its
-bytes alone, among 8 and among 66, reordered and duplicated. Verified on
-compute capability 10.0 (68 and 152 SMs), 10.3 and 10.7; the 64-row body and
-other compute capabilities decline the form. See the
-[coverage record](../../test/python/determinism_goldens/README.md#sm100-d128-fp8-swap-ab-in-launch-reduction-2026-12-11-pt)
-and the [paged D128 record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-swap-ab-past-sixteen-rows-2026-12-21-pt).
+every tile: the 16- and 32-column units, their token units and the 64-row
+body. The default plan takes it up to a unit bound per part, split and tile
+width, at the split it chose: on 148-, 152- and 212-SM parts for the 16- and
+32-column units, on 152- and 212-SM parts for the 64-row body; elsewhere it is
+an explicit knob record. In the tested configurations (2 to 16 chunks; head
+ratios 8/1, 8/8, 16/1, 16/2, 32/4 and 48/4; pages of 16 and 64 and a dense
+cache; a bottom-right window on the 64-row body; live lengths including 0 and
+1) both forms store identical O and Stats bytes, and at a fixed split count a
+sequence keeps its bytes alone, among 8 and among 64 or 66, reordered and
+duplicated. Verified on compute capability 10.0 (68 and 152 SMs), 10.3 and
+10.7; other compute capabilities decline the form. See the
+[coverage record](../../test/python/determinism_goldens/README.md#sm100-d128-fp8-swap-ab-in-launch-reduction-2026-12-11-pt),
+the [paged D128 record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-swap-ab-past-sixteen-rows-2026-12-21-pt)
+and the [64-row body record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-64-row-in-launch-reduction-2026-12-25-pt).
 
 The paged D128 rendering of the SM100 half swap-AB decode tile has the same
 in-launch form. The default plan takes it on 148-SM parts for 2, 4 and 8

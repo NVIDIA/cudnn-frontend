@@ -4,6 +4,41 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 / SM103 / SM107 paged D128 FP8 64-row in-launch reduction (2026-12-25 PT)
+
+The paged D128 per-tensor FP8 swap-AB tile's 64-row body (33-64 packed rows) now reduces 2 to 16 KV chunks inside the launch
+(`CLUSTER_K_REDUCE=1`), through a reduce slab with its own shared memory; the default plan takes the form on 152- and 212-SM
+parts up to the part's count of co-resident one-SM clusters. The in-launch sweep (`TestFp8ClusterReduceSweep`) runs the 64-row
+body at 4, 8 and 16 chunks (40, 48 and 64 rows; groups of 8 and 12; pages of 16 and 64; a 96-wide V) and, at groups of 16 and 8, with a bottom-right
+window of 1,023 keys at 2 chunks and of 4,095 keys at 16 chunks; each cell matches the FP64 reference in both forms, and the
+in-launch form stores the two-launch form's O and Stats bytes. `test_batch_invariance_and_replay` (`TestFp8ClusterReduce`) runs
+the 64-row body in the launch at 4 and at 16 chunks, the latter with a batch of 64 whose clusters exceed one wave.
+`test_wide_d128_swap_ab_replay_batch` adds an E4M3 query, key and output on the unsplit 64-row body.
+
+| GPU | Runtime | Result |
+|---|---|---|
+| GB200 (cc 10.0, 152 SMs, 1200 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.9.0 and 4.8.1 | 86 passed, 5 skipped and 87 passed, 5 skipped (4.9.0, two shards); 173 passed, 10 skipped (4.8.1); planning set 1432 passed, 3 skipped |
+| GB300 (cc 10.3, 152 SMs, 1400 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.9.0 and 4.8.1 | 86 passed, 5 skipped and 87 passed, 5 skipped (4.9.0, two shards); 173 passed, 10 skipped (4.8.1); planning set 1422 passed, 13 skipped |
+| VR200 (cc 10.7, 212 SMs, 2300 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.9.0 and 4.8.1 | 50 passed, 33 skipped and 49 passed, 33 skipped (4.9.0, two shards); 99 passed, 66 skipped (4.8.1); planning set 1362 passed, 73 skipped |
+
+- **Checked:** fixed-input replay (8 launches over fresh workspaces); a sequence alone, among 8 and among 64, reordered and
+  duplicated, keeps its bytes; byte identity of the in-launch and two-launch forms at a fixed split; ragged and empty lengths.
+- **Not run:** no golden is recorded for this runtime; no sanitizer run.
+
+```bash
+cd test/python
+# cc 10.0 / 10.3
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "Fp8ClusterReduce or body64 or wide_d128 or NativeFp8Decode or SwapAB"
+# cc 10.7
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fp8_sm107.py sdpa/frost/test_sdpa_fwd_fp8_sm100.py \
+  -k "PagedSwapAB or DenseFp8SwapAB or Fp8ClusterReduce or wide_d128 or body64"
+# planning set
+pytest -m "L0 or L1 or cpu_only_test" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/frost/test_split_kv_heuristic.py \
+  sdpa/frost/test_sdpa_fwd_heuristics.py sdpa/frost/test_sdpa_fwd_placement.py sdpa/frost/test_placement_near_best.py \
+  sdpa/frost/test_sdpa_fwd_sm107_small_fp8_contract.py sdpa/frost/test_sdpa_fwd_small_fp8_explicit_engines.py \
+  sdpa/frost/test_sdpa_fwd_small_fp8_implementation_contract.py
+```
+
 ### FROST KDA and GDN-2 FP16 FP32-residual update (2026-12-24)
 
 FP16 paths in `python/cudnn/linear_attention/frost/common/residual.py` (`residual_operand`, `residual_pair`) now form
