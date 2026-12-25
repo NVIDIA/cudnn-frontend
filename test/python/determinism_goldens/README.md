@@ -229,6 +229,25 @@ pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/fros
 pytest -m "L0 or L1" sdpa/frost/test_sdpa_fp8_sm107.py -k "PagedSwapAB or Fp8ClusterReduce or WholeGroup or D128Fp8 or Decode"
 ```
 
+### JAX dense-weight GLU/dGLU with the dynamic tile scheduler as the default (2026-12-17 PT)
+
+`grouped_gemm_glu_jax_sm100` and `grouped_gemm_dglu_jax_sm100` now use the dynamic tile scheduler by default, for block-scaled and BF16 dense weights. Its claim
+counter is a scratch output of the same XLA custom call, zeroed by the kernel's helper before each launch.
+`gemm/jax/test_grouped_gemm_canonical_jax.py::test_canonical_jax_glu_dynamic_sched_matches_static` runs MXFP8 and BF16 SwiGLU and
+dSwiGLU with 1, 4 and 32 experts (the last is 256 output tiles, more than the persistent clusters) and compares every
+output's bytes with the static schedule's: eager with the default and with `use_dynamic_sched=True`, and twice from one
+`jax.jit` compilation with command buffers, poisoning freed device memory before each launch. The atomic dGLU dprob is
+compared numerically. The existing MXFP8 and BF16 GLU/dGLU parity tests compare the dynamic JAX path with the static Torch wrapper.
+`test_jax_schedule_reaching_the_kernel_path` checks the schedule that reaches the kernel-building function: dynamic
+when the JAX entry point's argument is omitted, static when the shared wrapper's is, and the explicit value otherwise.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| VR200 (cc 10.7) | jax 0.12.2.dev20261214, CuTe DSL 4.9.0, cuDNN 9.28.0, torch 2.14.1+cu130 | `pytest gemm/jax/test_grouped_gemm_canonical_jax.py gemm/jax/test_grouped_gemm_glu_jax.py gemm/jax/test_grouped_gemm_dglu_jax.py` | 222 passed, 55 skipped (SiTU needs SM100/SM103; one SM100-only barrier test); recorded before the 256-tile and BF16 dense cases were added |
+| GB300 (cc 10.3) | same image and runtime | same | 309 passed, 0 skipped (all 12 dynamic-vs-static cases, 24 schedule-reaching-the-kernel cases, 9 BF16 parity tests, 54 SiTU tests) |
+
+Not covered: batch invariance under a change of batch composition, concurrent GPU work during the launch, and SM100.
+
 ### SM107 paged D192/V128 per-tensor FP8 and MXFP8 D64 forward (2026-12-17 PT)
 
 Paged D192/V128 per-tensor FP8 (engine 20561, the D128-family body at its D192 flavor, two CTAs):
@@ -287,6 +306,23 @@ is offered.
 Not covered: goldens, SM120 (its rows keep their own fixed-order dSink), FP8 rows (they decline sinks), SM107 D192/V128
 (20610 serves sinks through the pass, dense and deterministic packed THD, with no replay case), and dSink batch
 invariance (not promised).
+
+### Flex Attention THD packed GQA at D48 (2026-12-18)
+
+Both BF16 and FP16 cases in `test_pack_gqa_varlen_d48_determinism` passed
+on SM100 and SM103. From `test/python`, run
+`python -m pytest -m L0 flex_attention/cutedsl/ -k d48_determinism`.
+
+| GPU | PyTorch | cuDNN | CuTe DSL | D48 replay and batch invariance |
+| --- | --- | --- | --- | --- |
+| SM100 | 2.11.0+cu130 | 9.19.0 | 4.8.0 | 2 passed |
+| B300 (SM103) | 2.12.1+cu130 | 9.20.0 | 4.9.0 | 2 passed |
+
+Both cases use a shared all-visible mask, four query heads, one KV head and
+`deterministic=True`. O, LSE, dQ, dK and dV matched the FP32 reference within
+tolerance. Their bytes matched across eight executions with fresh buffers
+and concurrent work, and when moving or duplicating a 257-token sequence
+among 37-token and empty neighbors.
 
 ### FROST KDA forward summary on GB200
 
@@ -5202,6 +5238,45 @@ For a runtime without an existing golden environment, use the standard
 parent-record/strict-compare protocol. Never record the old paths from the
 candidate merely to remove a missing-golden failure.
 
+### Packed KDA context parallelism on B200
+
+The explicit PyTorch CP API runs on equal contiguous THD slabs. The fixed-layout suite uses BF16 Q/K/V, FP32 log gates and beta, 128-wide heads and checkpoint interval 16. The impulse golden also runs with FP16 Q/K/V.
+
+| Layout / execution path | Forward evidence | Backward evidence |
+| --- | --- | --- |
+| Rank summaries, regular and compact per-piece AllGather, two-rank neighbor exchange and split neighbor interiors | An exact impulse golden carries a scalar state of 0.5 across ranks. Only the last active token reads it. | Closed-form gradients for Q/K/V, gates and beta are compared on every rank. Replaying with misaligned upstream gradient storage must also reproduce all six tensors byte-for-byte. |
+| Packed slabs, fixed document grouping, two independent neighbors and aligned local documents | Fixed-layout replay and an aligned target document alone, reordered and duplicated | Byte replay of all five gradients, with independent unsharded grouped-head checks |
+| 2,048 tokens/rank, one interior rank, Hout 16 then 128 on the same plan | Explicit and automatic interior cuts agree by bytes, and the interior rank checks its actual transition count | Two outstanding frames run backward in reverse order on a second stream and match the corresponding fixed plans by bytes |
+
+The impulse uses exactly representable inputs and closed-form expected values for both directions, so its golden is directly readable in the test. Byte replay is checked separately to catch signed-zero changes. The FP16 evidence covers the impulse and its byte replay. General batch invariance across arithmetic groupings and SM103 execution remain unverified.
+
+On B200 with PyTorch 2.11.0+cu130, CUDA 13.0 and CuTeDSL 4.8.1, revision `d2b66ed8c` (2026-12-07) passed all 36 tests on each of four CP4 ranks and each of eight CP8 ranks. On the same packed layout, the suite injects half- and quarter-slab choices and checks byte replay against independently prepared fixed plans. The unmodified selector is checked numerically against rank summaries. Grouped K/V outputs and gradients are checked against the independent FP64 recurrence. The tests also exercise odd token cuts with misaligned BF16 and FP16 beta, isolated and overlapping forward frames, a delayed producer and a consumer on a second stream, rank-local preparation failures and fragmented-checkpoint planning.
+
+The original qualification log did not capture the native compiler path or driver. A subsequent probe of the B200 regression environment on 2026-12-07 found driver 580.95.05 and PyTorch 2.11.0+cu130. The virtual environment contained `nvidia-cutlass-dsl` and its `-libs-base`, `-libs-core`, `-libs-cu12` and `-libs-cu13` distributions at 4.8.1. The system site-packages also exposed the DSL, base and cu13 distributions at 4.5.1. After importing Cutlass, the process mapped the CUDA 13 MLIR extension (CPython 3.12, x86-64 Linux) from `$VIRTUAL_ENV/lib/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/_mlir/_mlir_libs/`. The loaded `cutlass.base_dsl.version_info.CUDA_VERSION.major` and `.minor` were 13 and 4.
+
+The 1,048,576-token harness additionally checked CP4 `mixed96` and CP8 `short256` with 64 heads. For the output and all five gradients, both layouts had zero full-tensor RMS difference from two-piece AllGather and byte-identical replay against the selected fixed schedule. The largest relative RMS error against FP64 across the sampled windows on the first two heads was 0.00425 or less for both layouts.
+
+From `test/python`, run the following commands with the FROST engines enabled.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py
+torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py
+```
+
+### Packed KDA safe-gate replay on SM100
+
+On 2026-12-07, four SM100 ranks ran the grouped-KV replay tests from `45a366f00` with PyTorch `2.8.0a0+34c6371d24.nv25.08`, CUDA 13.0, NCCL 2.27.7, cuDNN 9.19.0, CuTe DSL 4.8.0 and TVM FFI 0.1.16. Each of ranks 0, 1, 2 and 3 reported **2 passed, 0 failed, 0 skipped** (55.01–55.03 s per rank).
+
+Both cases use BF16 Q/K/V, FP32 logits and beta, Hq=4, Hk=Hv=2, K=V=128 and checkpoint interval 16. The fixed crossing layout has document lengths 19 and 237. The default case omits gate parameters; the second case supplies `a_log` and a shifted `dt_bias` view and sets the lower bound to −3.5. A second stream queues independent GPU work during replay. Output, five token gradients and any supplied local parameter gradients match the fixed-pack snapshot byte-for-byte. With an aligned 16-token target alone, reordered and duplicated, output and token gradients match at every target occurrence. On eight B200 ranks, revision `27a085067` passed both cases on every rank (318.08–318.62 s per rank) using PyTorch 2.11.0+cu130, CUDA 13.0, NCCL 2.28.9, cuDNN 9.19.0, CuTe DSL 4.8.0 and TVM FFI 0.1.16. The CP8 crossing layout has document lengths 19 and 493. To reproduce, change the process count in the command below to eight. SM103 safe-gate replay is unverified.
+
+From `test/python` with the FROST engines enabled, run:
+
+```bash
+CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 torchrun --standalone --nproc-per-node=4 -m pytest --noconftest -o addopts='' -x -q -rs --disable-warnings \
+    'linear_attention/test_kimi_cp_exchange.py::test_grouped_kv_cp_backward_summary_frost[default]' \
+    'linear_attention/test_kimi_cp_exchange.py::test_grouped_kv_cp_backward_summary_frost[parameters]'
+```
+
 ### Hopper CUDA KDA optional recurrent states
 
 On H200, BF16 KDA forward and backward matched bit for bit for all four
@@ -7900,6 +7975,22 @@ compilers on the same PyTorch 2.14.1+cu130 runtime (cuDNN 9.24, TVM FFI
 three stage refills, each warm stress run saw zero mismatches in 3,000 warm
 and 3,000 poisoned launches. The four-CTA control reproduced in both runs.
 Other devices and a full CUDA 12 runtime remain unverified.
+
+## Packed CSA context-parallel selection
+
+The L0 [selection suite](../compressed_sparse_attention/cutedsl/test_selection_cp.py) checks the deterministic
+forward at Top-K 8, ratio 4 and H64/D128. Each row's document-local int32 IDs and paired FP32 logits are
+sorted by ID before raw-byte comparison because the API leaves slot order unspecified. The suite also checks
+causal visibility, raw scores and exact ties against a separate reference. The selector has no backward API.
+
+| GPU and runtime | Tested paths | Result |
+| --- | --- | --- |
+| B300, CUDA 13.0, PyTorch 2.12.1+cu130, CuTe DSL 4.8.1 | CP1 and two disjoint CP4 groups, zigzag, BF16 Q/K and BF16 or FP32 weights | One baseline and seven replays under side-stream work matched bytewise, as did repacking with inserted, replaced, duplicated and reordered documents. |
+
+From `test/python`, run `python -m pytest -q compressed_sparse_attention/cutedsl/test_selection_cp.py`
+(26 passed at CP1), or `python -m torch.distributed.run --standalone --nproc-per-node=8 -m pytest -q compressed_sparse_attention/cutedsl/test_selection_cp.py -k 'reference or rejections or deterministic_pairs'`
+(8 passed per rank). The test uses fresh plans, activation buffers and outputs on each replay.
+Strict goldens, other layouts and hardware runs on SM90 and SM100 remain unverified.
 
 ## Block-sparse attention blk64 — SM90 and SM103 validation, 2026-11-10 (UTC)
 
