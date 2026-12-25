@@ -777,10 +777,12 @@ HAND_RULE_SIDES: FrozenSet[Tuple] = frozenset(
         for heads, group in (((128, 128), "gqa_m128"), ((64, 64), "gqa_m128ps"), ((128, 128), "gqa_m128ps"))
     }
     | {("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True)}
+    | {("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "q1", "paged", "none", False, "gqa", True)}
 )
 """Class sides a placement hand rule answers while the twin keeps its table entry (sm107_d128_window_mtp_v4_20261118; the off-tile
 sides of the sm120_dense_q_plan and sm120_paged_dense_q_split studies, which timed caches on the 128-key tile only; the off-tile
-causal side of b200_d128_gqa_bwd_20261222, whose fitted entry lost on the holdout)."""
+causal side of b200_d128_gqa_bwd_20261222, whose fitted entry lost on the holdout; the off-tile side of
+sm107_d128_paged_q1_lead_20261223, where no holdout cell moved)."""
 
 
 def _answer(entry: Entry, facts) -> bool:
@@ -2646,6 +2648,13 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "q1", "paged", "none", False, "gqa", True): Entry("always", None, "sm107_decode_q1_20261112"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", False): Entry("always", None, "sm107_decode_q1_20261112"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry("always", None, "sm107_decode_q1_20261112"),
+    # study sm107_d128_paged_q1_lead_20261223 (212-SM Rubin, cuDNN 9.30.0, FE 7c9dd7e478; paged dense-Q d128 s_q == 1 over the
+    # split-KV decode model of sm107_d128_decode_split_partials_20261223; GQA 4-16, h_kv 1-8, b 1-64, KV 4k-131k on and off the tile,
+    # page 16 / 32 / 64; 360 train cells, constrained fit): one parallel tile from KV 2^15 leads (changed train 0.741, worst 1.013);
+    # a seeded holdout moved one cell, 0.977. Off the tile no holdout cell moved, so that side has no entry.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "q1", "paged", "none", False, "gqa", False): Entry(
+        "le", 0.5, "sm107_d128_paged_q1_lead_20261223", "tiles", ("ge", 15.0, "kv")
+    ),
     # study sm107_dense_chunk_20261117 (Rubin dense d256 chunks, trained at S_q >= 256): its two `always` entries are retired. The
     # class starts at S_q 5, and an edge supplement there (edge_supp_20261117) lost 1.58x off the tile on a b 8 square of 64. The
     # class was re-studied as sm107_dense_d256_v2_20261117 (also retired, below).

@@ -12,7 +12,27 @@ from cuda.bindings import driver
 from cudnn.frost.compiled_cache import compile_cached, positional_entry, template_key
 from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_NONE, MASK_SWA
 from .packed_init import FROST_SOURCE_DIGEST as _INIT_DIGEST, zero_outputs
-from cudnn.sdpa.fwd.kernels.sm100.split_combine import _launch_combine, DECODE_GRID_OFF
+from cudnn.sdpa.fwd.kernels.sm100.split_combine import (
+    _launch_combine,
+    lean_grid_blocks,
+    DECODE_GRID_CHAIN_WALK,
+    DECODE_GRID_OFF,
+    DECODE_GRID_ON,
+    DECODE_SPLITS_PER_CHAIN,
+)
+
+# Past this many lean blocks (B x H x ceil(S_q / 4)) the chain walk outruns the decode-grid kernel on A100.
+SM80_DECODE_GRID_MAX_LEAN_BLOCKS = 64
+
+
+def combine_form(b: int, h: int, s_q: int, d_v: int, splits: int, has_sink: bool) -> int:
+    """The split combine form of an SM80 plan, fixed at trace time.  Up to DECODE_SPLITS_PER_CHAIN splits the module's own
+    forms are kept.  Past it a sink-free launch takes the decode-grid kernel on a small grid and the chain walk on a larger
+    one.  The two are bitwise equal at every split count, so the batch size may pick between them without changing a row's
+    bytes."""
+    if splits <= DECODE_SPLITS_PER_CHAIN or has_sink or d_v % 4:
+        return DECODE_GRID_OFF
+    return DECODE_GRID_ON if lean_grid_blocks(b, h, s_q) <= SM80_DECODE_GRID_MAX_LEAN_BLOCKS else DECODE_GRID_CHAIN_WALK
 
 
 @cute.jit
@@ -117,6 +137,7 @@ def _host(
         if cutlass.const_expr(params.has_sink and params.cu_seq_q_lens):
             # The shared reduction already accepts adjacent prefix pairs.
             combine_q_lens = cute.make_tensor(seq_q, cute.make_layout((b, 2), stride=(1, 1)))
+        decode_grid = combine_form(b, h, sq, dv, params.split_kv, params.has_sink)
         _launch_combine(
             partial_o,
             partial_stats,
@@ -133,7 +154,7 @@ def _host(
             (1, 1, 1),
             (0, 0),
             None,
-            DECODE_GRID_OFF,
+            decode_grid,
             stream,
             _view(sink, geometry[7]),
             combine_q_lens,

@@ -99,6 +99,21 @@ def default_tile_m(d_qk: int, d_v: int, s_q: int, thd: bool, pack_g: int = 1, un
     return FLAVOR_CFGS[pick_flavor(d_qk, d_v)].TILE_M
 
 
+PACKED_DECODE_MAX_S_Q = 8
+
+
+def packed_decode_tile_m(d_qk: int, d_v: int, s_q: int, pack_g: int):
+    """The query tile of a PackGQA d64 decode (S_q <= PACKED_DECODE_MAX_S_Q) on A100, or None to keep the flavor tile.
+
+    The smallest of 32 / 64 rows that holds the packed rows (S_q x group); more rows keep the flavor's 128. Every such
+    launch is one Q tile per (batch, KV head) at any of these tiles, so the split-KV model prices it the same.
+    """
+    rows = s_q * pack_g
+    if d_qk != 64 or d_v != 64 or pack_g <= 1 or s_q > PACKED_DECODE_MAX_S_Q or rows > 64:
+        return None
+    return 32 if rows <= 32 else 64
+
+
 def default_tile_n(d_qk: int, d_v: int, s_q: int, thd: bool, tile_m: int) -> int:
     """The KV tile the adapter runs when the graph requests none; the split-KV planner reads the same rule.
 
