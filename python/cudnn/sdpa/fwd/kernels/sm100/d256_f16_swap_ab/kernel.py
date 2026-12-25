@@ -834,7 +834,7 @@ def _bi_widen_v_half(src, dst, h, part):
 
 def _nvfp4_regs():
     """The registers _mixed_kv._nvfp4_half and the scale conversion use."""
-    return ".reg .b32 h0, h1, h2, h3, sp, y0, y1, y2, y3, t, w, lo, k; .reg .b16 sd, sc, sx, a0, a1; .reg .b8 b0, b1, b2, b3; " ".reg .f32 fs, f0, f1; "
+    return ".reg .b32 h0, h1, h2, h3, sp, y0, y1, y2, y3, t, w, lo, k; .reg .b16 sd, sc, sx, a0, a1; .reg .b8 b0, b1, b2, b3; .reg .f32 fs, f0, f1; "
 
 
 def _nvfp4_scale_pair(s_reg):
