@@ -46,7 +46,7 @@ from .kernels.sm90.d128_f16_multi_q import contract_fp8 as _sm90_d128_fp8_owner
 from .kernels.sm90.d192x128_f16_multi_q import contract as _sm90_d192_128_owner
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole
-from cudnn.sdpa.fwd.config_sm80 import graph_tile_domains as _sm80_graph_tile_domains
+from cudnn.sdpa.fwd.config_sm80 import KV_FP8_D_SHAPES as _SM80_FP8_KV_D_SHAPES, graph_tile_domains as _sm80_graph_tile_domains
 from cudnn.sdpa.fwd.config_sm100 import (
     d256_mxfp8_pair_leg,
     supports_d64_fp8_swap_ab,
@@ -2319,10 +2319,13 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "this engine serves sdpa() forward graphs only"
     if capabilities.sm_hi < 90 and _device_admitted(capabilities, facts):
         fp8 = "FP8 Q/K/V" if facts.is_fp8 else "MXFP8 Q/K/V" if facts.is_mxfp8 else "FP8 K/V" if facts.kv_dtype in _FP8_DTYPES else None
-        if fp8 is not None:
+        if fp8 is not None and not _mixed_fp8_kv(capabilities, facts):
             # Ahead of the per-row envelope checks, so every SM8x row gives the same answer.
             cc = facts.device_cc
-            return f"SM{cc[0]}{cc[1]} has no FP8 attention path: the SM80 engines serve FP16/BF16 Q, K and V; this graph has {fp8}"
+            return (
+                f"SM{cc[0]}{cc[1]} has no FP8 attention path for this graph: the SM80 engines serve FP16/BF16 Q, K and V, and "
+                f"FP8 K/V under FP16/BF16 Q at head dims {sorted(_SM80_FP8_KV_D_SHAPES)}; this graph has {fp8}"
+            )
     if knobs is not None and not isinstance(knobs, SdpaFwdKnobs):
         return f"knob request is a {type(knobs).__name__}, not SdpaFwdKnobs — wrong operation's vocabulary"
     if knobs is not None and knobs.split_kv_runtime and not _device_split_admits(capabilities, facts, knobs):
@@ -3252,7 +3255,13 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         reason = _prepared_decline_reason(capabilities, facts, (knobs.split_kv or 1) if knobs is not None else 1)
         if reason is not None:
             return f"half-Q/NVFP4-KV requires native prepared bindings: {reason}"
-    if _mixed_fp8_kv(capabilities, facts):
+    if _mixed_fp8_kv(capabilities, facts) and capabilities.sm_lo == 80:
+        # The SM80 prepared launch (prepared_sm80) binds FP8 K/V through its own native binder.
+        if facts.thd or facts.has_bias:
+            return "SM80 FP8 K/V serves dense or paged BSHD Q and K/V without bias"
+        if not getattr(cudnn._pybind_module._SdpaSm80FwdBinder, "supports_fp8_kv", False):
+            return "SM80 FP8 K/V requires the matching native cuDNN Frontend extension"
+    elif _mixed_fp8_kv(capabilities, facts):
         if capabilities.sm_lo == 120 and (not facts.has_paged_kv or facts.thd):
             return "SM120 mixed FP8 KV requires paged storage with dense Q"
         # The SM100 row also serves Thor (sm_extra); its kernels widen FP8 K/V on cc 10.0 / 10.3 only.
@@ -5788,6 +5797,9 @@ def _sm80_spec() -> EngineSpec:
             stats=True,
             stats_log2=True,
             padded_stats=True,
+            # FP8 K/V under half Q, widened in shared memory by the f16_k_prefetch body (dense / paged BSHD).
+            mixed_fp8_kv_d_shapes=_SM80_FP8_KV_D_SHAPES,
+            kv_descales=frozenset({"tensor"}),
             # One live query uses the same predicated native forward body.
             # Dense, THD and paged inputs retain their own addressing contracts.
             decode=True,
@@ -5828,6 +5840,8 @@ def _sm80_later_parts_spec() -> EngineSpec:
         declaration_check=part_and_graph_mismatch,
         dynamic_scale=False,  # a runtime attn_scale stays with the rows written for the part
         dense_cu_seq_len=False,  # the dense cumulative-length read mode has run on the SM80 row's parts only
+        mixed_fp8_kv_d_shapes=frozenset(),  # FP8 K/V stays with the rows written for the part
+        kv_descales=frozenset(),
     )
     return EngineSpec(name="sdpa_fwd_prefill_sm80_later_parts", capabilities=capabilities, lower=partial(lower_dsl_prefill, api_type=_SM80_LATER_PARTS))
 
@@ -5842,6 +5856,7 @@ def _sm80_explicit_spec(implementation: str, host_lower) -> EngineSpec:
         d_shapes=_SM80_HALF_SHAPES[implementation],
         d_pad_multiple=0,
         d_envelope_floors=(),
+        mixed_fp8_kv_d_shapes=legacy.capabilities.mixed_fp8_kv_d_shapes & _SM80_HALF_SHAPES[implementation],
     )
     return EngineSpec(implementation, capabilities, partial(host_lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM80), knob_type=SdpaFwdKnobs))
 
@@ -6989,7 +7004,10 @@ def lower_dsl_prefill(
     if getattr(api, "_sm80_spec", None) is not None:
         from cudnn.sdpa.fwd.prepared_sm80 import PreparedSm80Launch
 
-        _execute.prepared = PreparedSm80Launch(api._sm80_spec, binding, runtime_scale=runtime_scale)
+        from cudnn.sdpa.fwd.prepared import KvDescale as _KvDescale
+
+        sm80_descale = _KvDescale(binding, api._sm80_spec.scale) if _has_kv_descale(facts) and not facts.kv_descale_token_head else None
+        _execute.prepared = PreparedSm80Launch(api._sm80_spec, binding, runtime_scale=runtime_scale, kv_descale=sm80_descale)
         _execute.default_stream = lambda: api._get_default_stream(None)
     if _prepared_decline_reason(spec.capabilities, facts, getattr(api, "split_kv", 1)) is None:
         # The prepared launch (cudnn.sdpa.fwd.prepared): the plan binds the normalized VariantPack itself.

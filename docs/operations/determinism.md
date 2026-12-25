@@ -1428,6 +1428,17 @@ Other architectures and dense paged cumulative lengths are
 unsupported by this addition; the backward graph API does not expose these
 cumulative-length attributes.
 
+SM80 forward over E4M3 or E5M2 K/V under FP16/BF16 Q/O (`f16_k_prefetch`, D64
+and D128, dense or paged BSHD Q, per-tensor `descale_k` / `descale_v`) is
+repeatable and batch invariant for the tested configurations on A100 (cc 8.0)
+and L40S (cc 8.9):
+O and FP32 Stats keep their bytes under replay, reordered and duplicated
+batches and changed neighbors, and equal the bytes of the same plan over K/V
+widened to the Q dtype. The warm stress of its refilled raw FP8 ring
+found no mismatch but is unverified, because its positive control does not
+build for sm_80. cc 8.6 runs the same body and is unverified by this suite
+([report](../../test/python/determinism_goldens/README.md#sm80-forward-over-fp8-kv-under-fp16--bf16-q--2026-12-24-pt)).
+
 ## SM90 batch-invariant SDPA forward
 
 `pygraph.sdpa` with the `BATCH_INVARIANT` numerical note runs engine 20571 (`sdpa_fwd_sm90_bi`). A row's O and Stats

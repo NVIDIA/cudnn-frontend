@@ -1,0 +1,66 @@
+{
+  "inputs": {
+    "k": {
+      "dtype": "torch.uint8",
+      "sha256": "f1fc22ed57903314c963679bc91379937b88130809325b25edecc815472d0705",
+      "shape": [
+        2,
+        640,
+        64
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "96995902dd4ce00e64161252087957a67db5cadac23dba70520b85a827ef6ccf",
+      "shape": [
+        8,
+        1,
+        64
+      ]
+    },
+    "v": {
+      "dtype": "torch.uint8",
+      "sha256": "ea55aecf655de96d35434849b8523669be607a2838a3c3dca2dad6844b8d25b8",
+      "shape": [
+        2,
+        640,
+        64
+      ]
+    }
+  },
+  "outputs": {
+    "o": {
+      "dtype": "torch.float16",
+      "sha256": "7c9f7e4073171b8b78b335a9d97e69392391103142c1a097b0141434e65af1b2",
+      "shape": [
+        8,
+        1,
+        64
+      ]
+    },
+    "stats": {
+      "dtype": "torch.float32",
+      "sha256": "f367735593db824394d1f8908adff6a1509d200f6d824b6cfd8304f4d47df94a",
+      "shape": [
+        8,
+        1,
+        1
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13050,
+    "cudnn": 93000,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA L40S",
+    "sm": [
+      8,
+      9
+    ],
+    "sm_count": 142,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}

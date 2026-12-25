@@ -16985,3 +16985,39 @@ PyTorch 2.14.0+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0. From `test/python`:
 ```bash
 python3 -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py -k fp32_bias -q
 ```
+
+## SM80 forward over FP8 K/V under FP16 / BF16 Q — 2026-12-24 (PT)
+
+`sdpa/frost/test_sdpa_fwd_fp8_kv_sm80_determinism.py` runs `pygraph.sdpa` with E4M3 or
+E5M2 K/V under FP16 or BF16 Q/O on the SM80 owner (`f16_k_prefetch`, which widens K/V
+to the Q dtype on load), with per-tensor `descale_k` / `descale_v`, a padding mask and
+bottom-right causal mask. Each of three records (KV lengths 640, 563, 301; 8 query
+heads over 2 KV heads) is quantized once. Cases, all L0: BF16/E4M3 D128 dense Q4,
+FP16/E5M2 D64 paged Q1, BF16/E5M2 D128 paged Q192, FP16/E4M3 D64 dense Q192; pages of
+16 keys.
+
+- Replay: eight launches into fresh O/Stats with a poisoned workspace agree byte for
+  byte, and match an FP64 reference over the dequantized K/V; inputs are unchanged.
+- Batch invariance: the record's O and FP32 Stats bytes are unchanged at batch 5,
+  reordered and duplicated (three orders, with matmul work on a side stream), and
+  with changed neighbors. Paged slots take shuffled page ranges. The batch-1 plan is
+  pinned to the batch-5 plan's knobs.
+- Goldens: the four cases per runtime, `7a6a3a13719e4329/` (A100) and
+  `92b89aa2eb68f216/` (L40S) `sdpa-sm80-fp8kv-*.json`, recorded after replay and the
+  reference passed.
+- Warm stress (`test_fp8_kv_warm_stress`, dense and paged D128 Q64, 216 CTAs, ten
+  refills of the raw FP8 K/V ring per launch): 0 wrong of 512 warm and 0 of 512
+  poisoned launches each, but the positive control ring does not compile for sm_80,
+  so both cases skip on both parts; warm-stress qualification is unverified.
+- `test_sdpa_sm80_frontend_integration.py -k fp8 -m "L0 or L1"` checks O and Stats
+  bytes against the same plan over K/V widened to the Q dtype (bitwise), for every
+  dtype pair, D64/D128, dense and paged, Q1 and Q192, and the descale semantics.
+
+| GPU | Runtime | Command | Result |
+| --- | --- | --- | --- |
+| A100 PCIe (cc 8.0, 108 SMs) | cuDNN 9.30.0, CUDA 13.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens pytest sdpa/frost/test_sdpa_fwd_fp8_kv_sm80_determinism.py -m L0 -rs` | 4 passed, 2 skipped (warm-stress control) |
+| A100 PCIe (cc 8.0, 108 SMs) | same | `pytest sdpa/frost/test_sdpa_sm80_frontend_integration.py -m "L0 or L1" -k fp8` | 42 passed |
+| L40S (cc 8.9, 142 SMs) | same | the determinism command above | 4 passed, 2 skipped (warm-stress control) |
+| L40S (cc 8.9, 142 SMs) | same | the integration command above | 40 passed, 2 skipped (cc 8.0-only no-plan message tests) |
+
+cc 8.6 runs the same SM80 forward body but was not run with this suite.

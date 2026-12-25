@@ -1442,8 +1442,8 @@ class SdpaFwdDsl(APIBase):
         if batch_invariant and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100, SdpaFwdDslSm120)):
             raise NotImplementedError("the batch-invariant SDPA forward class is served by the SM90 three-warpgroup, SM100 single-Q and SM120 general bodies")
         self.batch_invariant = bool(batch_invariant)
-        if o_scale and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100)):
-            raise NotImplementedError("the in-kernel V descale (o_scale) is served by the SM100 single-Q and SM90 batch-invariant bodies over FP8 K/V")
+        if o_scale and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100, SdpaFwdDslSm80)):
+            raise NotImplementedError("the in-kernel V descale (o_scale) is served by the SM100 single-Q, SM90 batch-invariant and SM80 bodies over FP8 K/V")
         self.o_scale = bool(o_scale)
         if nvfp4_v_sf_swizzled and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100)):
             raise NotImplementedError("NVFP4 K/V (nvfp4_v_sf_swizzled) is served by the SM100 single-Q and SM90 batch-invariant bodies")
@@ -8698,7 +8698,9 @@ def _sm80_load_kernel_module(flavor: str, params, kernel_file: Optional[str] = N
 
     from cudnn.sdpa.fwd.kernels.sm80.gqa import FROST_SOURCE_DIGEST as gqa_digest
 
-    return load_template(path, params, tag=f"sm80_{stem}", extra_key=f"{paged_load_digest}:{ragged_origin_digest}:{gqa_digest}")
+    from cudnn.sdpa.fwd.kernels.sm80.fp8_widen import FROST_SOURCE_DIGEST as fp8_widen_digest
+
+    return load_template(path, params, tag=f"sm80_{stem}", extra_key=f"{paged_load_digest}:{ragged_origin_digest}:{gqa_digest}:{fp8_widen_digest}")
 
 
 def _sm80_sched_policy_int(token: str) -> int:
@@ -8793,6 +8795,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self._thd_origin_batch_strides = (None,) * 5
         self._sm80_extended_origins = False
         self._thd_sink_stride = None
+        self._sm80_kv_fp8 = 0
 
     # ------------------------------------------------------------------
     def check_support(self) -> bool:
@@ -8911,7 +8914,18 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         )
 
         self.dtype = self._check_dtype(self.q_desc, [torch.float16, torch.bfloat16], name="Q")
-        for desc in (self.k_desc, self.v_desc, self.o_desc):
+        from cudnn.sdpa.fwd import config_sm80 as _sm80_cfg
+
+        kv_fp8 = {torch.float8_e4m3fn: _sm80_cfg.KV_FP8_E4M3, torch.float8_e5m2: _sm80_cfg.KV_FP8_E5M2}
+        self._sm80_kv_fp8 = kv_fp8.get(self.k_desc.dtype, 0)
+        if self._sm80_kv_fp8:
+            # FP8 K/V under half Q: f16_k_prefetch widens each tile in shared memory (convert-on-load).
+            self._check_dtype(self.v_desc, self.k_desc.dtype, name=self.v_desc.name, extra_error_msg=f"{self.v_desc.name} must match K dtype")
+            self._not_implemented_error_if(
+                (int(d_qk), int(d_v)) not in _sm80_cfg.KV_FP8_D_SHAPES or self.thd or self._bias_present or self._rope_max_s,
+                f"SM80 FP8 K/V serves dense or paged BSHD at head dims {sorted(_sm80_cfg.KV_FP8_D_SHAPES)}, without bias or RoPE",
+            )
+        for desc in (self.o_desc,) if self._sm80_kv_fp8 else (self.k_desc, self.v_desc, self.o_desc):
             self._check_dtype(
                 desc,
                 self.dtype,
@@ -8920,8 +8934,9 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             )
         self._not_implemented_error_if(
             self._pertensor or self.dtype_o is not None,
-            "SM80 SDPA serves f16/bf16 only (no FP8/MXFP8 and no dtype_o override)",
+            "SM80 SDPA serves f16/bf16 Q and O, with f16/bf16 or FP8 K/V (no FP8/MXFP8 Q and no dtype_o override)",
         )
+        self._not_implemented_error_if(self.o_scale and not self._sm80_kv_fp8, "o_scale (descale_v) without FP8 K/V")
         if self.lse_desc is not None:
             self._check_dtype(self.lse_desc, torch.float32, name="LSE")
             self._check_tensor_shape(self.lse_desc, (b, h_qo, s_qo), name="LSE")
@@ -9057,7 +9072,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             from cudnn.sdpa.fwd.config_sm80 import graph_tile_domains, prefill_smem_bytes
 
             def _smem(tile_n):
-                return prefill_smem_bytes(self.flavor_d_qk, self.flavor_d_v, self.kernel_tile_m, tile_n)
+                return prefill_smem_bytes(self.flavor_d_qk, self.flavor_d_v, self.kernel_tile_m, tile_n, kv_fp8=bool(self._sm80_kv_fp8))
 
             if self.tile_n is None and _smem(self.kernel_tile_n) > smem_budget:
                 narrower = sorted((n for n in graph_tile_domains(d_qk, d_v)[1] if n < self.kernel_tile_n and _smem(n) <= smem_budget), reverse=True)
@@ -9183,6 +9198,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             paged_page_size=self.paged_page_size,
             split_kv=self.split_kv,
             pack_g=self.h_q // self.h_kv if self.pack_gqa else 1,
+            kv_fp8=self._sm80_kv_fp8,
         )
         selected_kernel = getattr(self, "_selected_kernel", None)
         self._k_mod = _sm80_load_kernel_module(self.flavor, self._params, getattr(selected_kernel, "kernel_file", None))

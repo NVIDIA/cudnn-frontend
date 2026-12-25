@@ -111,6 +111,8 @@ from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16  # noqa: E402
 from cudnn.frost.tile_dsl.rope import rope_rotate_smem_tile  # noqa: E402
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b  # noqa: E402
 from cudnn.sdpa.fwd.kernels.sm80.paged_load import load_kv_tile
+from cudnn.sdpa.fwd.config_sm80 import KV_FP8_RAW_STAGES
+from cudnn.sdpa.fwd.kernels.sm80.fp8_widen import widen_tile
 from cudnn.sdpa.fwd.kernels.sm80.gqa import row_offset, load_q, fold_sinks
 from cudnn.sdpa.fwd.kernels.sm80.ragged_origin import sequence_base
 from cudnn.frost.tile_dsl.tma import load_tile_2d, cp_async_commit, cp_async_wait  # noqa: E402
@@ -148,6 +150,77 @@ SCHED_DEFAULT = SCHED_NATURAL  # the kernel's plain 3-D grid (q_tile, head, batc
 # and fold at trace time; prepared_host carries the shape axes.
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
 validate_params(PARAMS)
+
+# FP8 K/V (convert-on-load): K and V tiles land as raw bytes (16 values per cp.async, unswizzled rows) in their own
+# slabs, and all threads widen each tile into a single half stage that the ldmatrix / MMA loops read unchanged.
+KV_FP8 = PARAMS.kv_fp8 > 0
+KV_ELEM_BYTES = 1 if KV_FP8 else ELEM_BYTES
+KV_ELEMS_PER_LD = 16 if KV_FP8 else ELEMS_PER_LD
+# Raw FP8 K+V tiles in the ring: the loop issues tile i+FP8_RAW_STAGES-1 while it widens tile i.
+FP8_RAW_STAGES = KV_FP8_RAW_STAGES
+
+
+def _issue_fp8_tile(
+    tile,
+    stage,
+    *,
+    rK_buf,
+    rV_buf,
+    elems_k,
+    elems_v,
+    row_k,
+    row_v,
+    k_base,
+    v_base,
+    k_tile_stride,
+    v_tile_stride,
+    k_row_stride,
+    v_row_stride,
+    k_cols,
+    v_cols,
+    k_table,
+    v_table,
+    k_pool,
+    v_pool,
+    k_page_stride,
+    v_page_stride,
+    tile_n,
+    threads,
+    tidx,
+    kv_left,
+    valid_rows,
+    first_row,
+    batch,
+):
+    """Raw FP8 K and V of KV tile ``tile`` into ring slot ``stage`` (no commit); a tile below kv_left zero-fills without a read."""
+    live_bytes = cutlass.Int32(tile >= kv_left) * cutlass.Int32(16)
+    tile64 = tile.to(cutlass.Int64)
+    for raw, elems, row, base, tile_stride, row_stride, cols, table, pool, page_stride in (
+        (rK_buf, elems_k, row_k, k_base, k_tile_stride, k_row_stride, k_cols, k_table, k_pool, k_page_stride),
+        (rV_buf, elems_v, row_v, v_base, v_tile_stride, v_row_stride, v_cols, v_table, v_pool, v_page_stride),
+    ):
+        load_kv_tile(
+            raw.subview(stage * cutlass.Int32(elems)),
+            base + tile64 * tile_stride,
+            rows=tile_n,
+            elems_per_row=row,
+            gmem_row_stride_elems=row_stride,
+            tidx=tidx,
+            num_threads=threads,
+            elems_per_copy=KV_ELEMS_PER_LD,
+            elem_bytes=KV_ELEM_BYTES,
+            cache=nvvm.LoadCacheModifier.CG,
+            cp_size_bytes=live_bytes,
+            valid_rows=valid_rows,
+            valid_cols=cols,
+            row_base=tile * cutlass.Int32(tile_n),
+            page_table=table,
+            first_row=first_row,
+            page_size=PARAMS.paged_page_size,
+            pool_base=pool,
+            page_stride=page_stride,
+            batch=batch,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +330,7 @@ def _sdpa_kernel(
     ragged_stats: Optional[cute.Tensor] = None,
     origin_batch_strides: cutlass.Constexpr = (None, None, None, None, None),
     origin_multipliers: cutlass.Constexpr = (1, 1, 1, 1, 1),
+    o_scale: Optional[cutlass.Float32] = None,  # FP8 K/V: descale_v, multiplied into O before its rounding
 ):
     # ---- derived shape / layout constants ---------------------------------
     # Folded at trace time — one compiled fn per (tile_m, num_warps, tile_n,
@@ -330,7 +404,7 @@ def _sdpa_kernel(
             # from GMEM (full D_QK columns even when D < D_QK).
             #
             # active_groups = clamp(sched_l2_bytes / per_group, 1, num_groups).
-            BPE_K_V = 2  # fp16 K, fp16 V
+            BPE_K_V = KV_ELEM_BYTES
             SKV_i32 = skv_runtime if cutlass.const_expr(PARAMS.paged_page_size) else cutlass.Int32(K.shape[1])
             per_group = SKV_i32 * cutlass.Int32((d_qk + d_v) * BPE_K_V)
             l2_budget = cutlass.Int32(sched_l2_bytes)
@@ -399,10 +473,16 @@ def _sdpa_kernel(
     # Double-buffering V removes the need for a per-iter end-of-iter
     # barrier (V[i+2]'s write to sV[i%2] is naturally fenced by iter
     # (i+1)'s K-wait + V-wait barriers).
-    SQ_BUF_ELEMS = max(elems_q, 2 * ELEMS_KV_V, tile_m * d_v)
-    SK_BUF_ELEMS = 2 * ELEMS_KV_K
+    # FP8 K/V: one half stage each, filled from a ring of FP8_RAW_STAGES raw K+V slabs (one cp.async group per tile).
+    # The barrier before the widening fences the previous tile's ldmatrix readers and the ring slot being refilled.
+    KV_STAGES = 1 if KV_FP8 else 2
+    SQ_BUF_ELEMS = max(elems_q, KV_STAGES * ELEMS_KV_V, tile_m * d_v)
+    SK_BUF_ELEMS = KV_STAGES * ELEMS_KV_K
     sQ_buf = cutlass.Array(io_dtype, SQ_BUF_ELEMS, alignment=128, space=cutlass.AddressSpace.smem)
     sK_buf = cutlass.Array(io_dtype, SK_BUF_ELEMS, alignment=128, space=cutlass.AddressSpace.smem)
+    if cutlass.const_expr(KV_FP8):
+        rK_buf = cutlass.Array(K.element_type, FP8_RAW_STAGES * ELEMS_KV_K, alignment=128, space=cutlass.AddressSpace.smem)
+        rV_buf = cutlass.Array(V.element_type, FP8_RAW_STAGES * ELEMS_KV_V, alignment=128, space=cutlass.AddressSpace.smem)
 
     head_idx = head_idx * PARAMS.pack_g
 
@@ -823,30 +903,68 @@ def _sdpa_kernel(
     v_prologue_off64 = prologue_kv_i64 * V_TILE_STRIDE_E.to(cutlass.Int64)
     k_prologue_gmem = k_gmem_batch_head + k_prologue_off64
     kv_prologue_row_abs = prologue_kv_iter * cutlass.Int32(tile_n)
-    load_kv_tile(
-        sK_buf,
-        k_prologue_gmem,
-        rows=tile_n,
-        elems_per_row=ELEMS_PER_ROW_K,
-        gmem_row_stride_elems=K_ROW_STRIDE_E,
-        tidx=tidx,
-        num_threads=threads,
-        elems_per_copy=ELEMS_PER_LD,
-        elem_bytes=ELEM_BYTES,
-        cache=nvvm.LoadCacheModifier.CG,
-        swizzle=True,
-        valid_rows=kv_valid_rows,
-        valid_cols=valid_cols,
-        row_base=kv_prologue_row_abs,
-        page_table=paged_k_table,
-        first_row=kv_first_row,
-        page_size=PARAMS.paged_page_size,
-        pool_base=K_view.data_ptr() + K_HEAD_OFF,
-        page_stride=K.stride[0],
-        batch=batch_idx,
+    fp8_ring = (
+        dict(
+            rK_buf=rK_buf,
+            rV_buf=rV_buf,
+            elems_k=ELEMS_KV_K,
+            elems_v=ELEMS_KV_V,
+            row_k=ELEMS_PER_ROW_K,
+            row_v=ELEMS_PER_ROW_V,
+            k_base=k_gmem_batch_head,
+            v_base=v_gmem_batch_head,
+            k_tile_stride=K_TILE_STRIDE_E.to(cutlass.Int64),
+            v_tile_stride=V_TILE_STRIDE_E.to(cutlass.Int64),
+            k_row_stride=K_ROW_STRIDE_E,
+            v_row_stride=V_ROW_STRIDE_E,
+            k_cols=valid_cols,
+            v_cols=V.shape[3] if cutlass.const_expr(V.shape[3] != d_v) else None,
+            k_table=paged_k_table,
+            v_table=paged_v_table,
+            k_pool=K_view.data_ptr() + K_HEAD_OFF,
+            v_pool=V_view.data_ptr() + V_HEAD_OFF,
+            k_page_stride=K.stride[0],
+            v_page_stride=V.stride[0],
+            tile_n=tile_n,
+            threads=threads,
+            tidx=tidx,
+            kv_left=kv_left,
+            valid_rows=kv_valid_rows,
+            first_row=kv_first_row,
+            batch=batch_idx,
+        )
+        if cutlass.const_expr(KV_FP8)
+        else None
     )
-    cp_async_commit()  # group 1: K[kv_right-1]
-    cp_async_wait(1)  # leave K in flight
+    if cutlass.const_expr(KV_FP8):
+        for t in cutlass.range_constexpr(FP8_RAW_STAGES - 1):
+            _issue_fp8_tile(prologue_kv_iter - cutlass.Int32(t), cutlass.Int32(t), **fp8_ring)
+            cp_async_commit()  # groups 1..: raw K+V of tiles kv_right-1, kv_right-2, ...
+    else:
+        load_kv_tile(
+            sK_buf,
+            k_prologue_gmem,
+            rows=tile_n,
+            elems_per_row=ELEMS_PER_ROW_K,
+            gmem_row_stride_elems=K_ROW_STRIDE_E,
+            tidx=tidx,
+            num_threads=threads,
+            elems_per_copy=ELEMS_PER_LD,
+            elem_bytes=ELEM_BYTES,
+            cache=nvvm.LoadCacheModifier.CG,
+            swizzle=True,
+            valid_rows=kv_valid_rows,
+            valid_cols=valid_cols,
+            row_base=kv_prologue_row_abs,
+            page_table=paged_k_table,
+            first_row=kv_first_row,
+            page_size=PARAMS.paged_page_size,
+            pool_base=K_view.data_ptr() + K_HEAD_OFF,
+            page_stride=K.stride[0],
+            batch=batch_idx,
+        )
+        cp_async_commit()  # group 1: K[kv_right-1]
+    cp_async_wait(FP8_RAW_STAGES - 1 if cutlass.const_expr(KV_FP8) else 1)  # leave the K (FP8: raw ring) tiles in flight
     nvvm.barrier_cta_sync()
 
     # ---- RoPE: rotate Q in SMEM (before ldmatrix Q) -----------------------
@@ -954,12 +1072,17 @@ def _sdpa_kernel(
         kv_iter = prologue_kv_iter - i
         # SMEM stage alternates on the LOOP COUNTER so prologue's stage-0
         # write is the iter-0 read regardless of kv_right's parity.
-        cur_stage = i & cutlass.Int32(1)
+        cur_stage = cutlass.Int32(0) if cutlass.const_expr(KV_FP8) else i & cutlass.Int32(1)
         next_stage = cutlass.Int32(1) - cur_stage
         sK_cur = sK_buf.subview(cur_stage * cutlass.Int32(ELEMS_KV_K))
         sK_next = sK_buf.subview(next_stage * cutlass.Int32(ELEMS_KV_K))
         sV_cur = sQ_buf.subview(cur_stage * cutlass.Int32(ELEMS_KV_V))
         sV_next = sQ_buf.subview(next_stage * cutlass.Int32(ELEMS_KV_V))
+        # FP8 ring slots: this iteration's tile, and the slot refilled with tile i+FP8_RAW_STAGES-1 (taken before the
+        # unrolled loops below rebind ``i``).
+        if cutlass.const_expr(KV_FP8):
+            raw_stage = i % cutlass.Int32(FP8_RAW_STAGES)
+            issue_stage = (i + cutlass.Int32(FP8_RAW_STAGES - 1)) % cutlass.Int32(FP8_RAW_STAGES)
 
         # ---- QK mma : S[M=m_per_warp, N=TILE_N] per warp, regs accumulator
         # mma_step internally loops m_blocks m16n8k16 sub-calls per k_step,
@@ -977,29 +1100,33 @@ def _sdpa_kernel(
         # v_cur_gmem advanced at iter-end below (running-pointer form).
         # row_base = kv_iter * tile_n (V[i]'s absolute starting row).
         kv_row_base_cur = kv_iter * cutlass.Int32(tile_n)
-        load_kv_tile(
-            sV_cur,
-            v_cur_gmem,
-            rows=tile_n,
-            elems_per_row=ELEMS_PER_ROW_V,
-            gmem_row_stride_elems=V_ROW_STRIDE_E,
-            tidx=tidx,
-            num_threads=threads,
-            elems_per_copy=ELEMS_PER_LD,
-            elem_bytes=ELEM_BYTES,
-            cache=nvvm.LoadCacheModifier.CG,
-            swizzle=True,
-            valid_rows=kv_valid_rows,
-            valid_cols=V.shape[3] if cutlass.const_expr(V.shape[3] != d_v) else None,
-            row_base=kv_row_base_cur,
-            page_table=paged_v_table,
-            first_row=kv_first_row,
-            page_size=PARAMS.paged_page_size,
-            pool_base=V_view.data_ptr() + V_HEAD_OFF,
-            page_stride=V.stride[0],
-            batch=batch_idx,
-        )
-        cp_async_commit()  # group: V[i]
+        if cutlass.const_expr(KV_FP8):
+            _issue_fp8_tile(kv_iter - cutlass.Int32(FP8_RAW_STAGES - 1), issue_stage, **fp8_ring)
+            cp_async_commit()  # group: raw K+V of tile i+FP8_RAW_STAGES-1 (zero-fill past kv_left)
+        else:
+            load_kv_tile(
+                sV_cur,
+                v_cur_gmem,
+                rows=tile_n,
+                elems_per_row=ELEMS_PER_ROW_V,
+                gmem_row_stride_elems=V_ROW_STRIDE_E,
+                tidx=tidx,
+                num_threads=threads,
+                elems_per_copy=ELEMS_PER_LD,
+                elem_bytes=ELEM_BYTES,
+                cache=nvvm.LoadCacheModifier.CG,
+                swizzle=True,
+                valid_rows=kv_valid_rows,
+                valid_cols=V.shape[3] if cutlass.const_expr(V.shape[3] != d_v) else None,
+                row_base=kv_row_base_cur,
+                page_table=paged_v_table,
+                first_row=kv_first_row,
+                page_size=PARAMS.paged_page_size,
+                pool_base=V_view.data_ptr() + V_HEAD_OFF,
+                page_stride=V.stride[0],
+                batch=batch_idx,
+            )
+            cp_async_commit()  # group: V[i]
 
         # ---- Step 1.5: prefetch K[i-1] (predicated via cp_size) ----------
         # Always issue the prefetch cp.async and predicate it via
@@ -1008,48 +1135,58 @@ def _sdpa_kernel(
         # instruction a benign SMEM zero-store with NO GMEM dereference.
         # Issued before this iter's K-wait so its drain is covered by the
         # whole QK + softmax + SV pipeline of this iteration.
-        bytes_per_copy_full = ELEMS_PER_LD * ELEM_BYTES  # 16
-        # Reverse iter: prefetch K[i-1] (the PREDECESSOR, not successor).
-        # On the LAST iter (kv_iter == kv_left), K[kv_left-1] would go OOB
-        # → predicate with cp_size=0.  Row predication (when ~is_even_mn)
-        # ALSO zeroes OOB rows within the LAST valid K tile — they compose
-        # multiplicatively inside load_tile_2d.
-        not_last = cutlass.Int32(kv_iter > kv_left)
-        cp_size_bytes = not_last * cutlass.Int32(bytes_per_copy_full)
-        # k_next_gmem holds iter-i's K[i-1] base (decremented at iter-end).
-        kv_row_base_prev = (kv_iter - cutlass.Int32(1)) * cutlass.Int32(tile_n)
-        load_kv_tile(
-            sK_next,
-            k_next_gmem,
-            rows=tile_n,
-            elems_per_row=ELEMS_PER_ROW_K,
-            gmem_row_stride_elems=K_ROW_STRIDE_E,
-            tidx=tidx,
-            num_threads=threads,
-            elems_per_copy=ELEMS_PER_LD,
-            elem_bytes=ELEM_BYTES,
-            cache=nvvm.LoadCacheModifier.CG,
-            swizzle=True,
-            cp_size_bytes=cp_size_bytes,
-            valid_rows=kv_valid_rows,
-            valid_cols=valid_cols,
-            row_base=kv_row_base_prev,
-            page_table=paged_k_table,
-            first_row=kv_first_row,
-            page_size=PARAMS.paged_page_size,
-            pool_base=K_view.data_ptr() + K_HEAD_OFF,
-            page_stride=K.stride[0],
-            batch=batch_idx,
-        )
-        cp_async_commit()  # group: K[i-1] (no-op on first kv_iter == kv_left)
+        if cutlass.const_expr(not KV_FP8):
+            bytes_per_copy_full = ELEMS_PER_LD * ELEM_BYTES  # 16
+            # Reverse iter: prefetch K[i-1] (the PREDECESSOR, not successor).
+            # On the LAST iter (kv_iter == kv_left), K[kv_left-1] would go OOB
+            # → predicate with cp_size=0.  Row predication (when ~is_even_mn)
+            # ALSO zeroes OOB rows within the LAST valid K tile — they compose
+            # multiplicatively inside load_tile_2d.
+            not_last = cutlass.Int32(kv_iter > kv_left)
+            cp_size_bytes = not_last * cutlass.Int32(bytes_per_copy_full)
+            # k_next_gmem holds iter-i's K[i-1] base (decremented at iter-end).
+            kv_row_base_prev = (kv_iter - cutlass.Int32(1)) * cutlass.Int32(tile_n)
+            load_kv_tile(
+                sK_next,
+                k_next_gmem,
+                rows=tile_n,
+                elems_per_row=ELEMS_PER_ROW_K,
+                gmem_row_stride_elems=K_ROW_STRIDE_E,
+                tidx=tidx,
+                num_threads=threads,
+                elems_per_copy=ELEMS_PER_LD,
+                elem_bytes=ELEM_BYTES,
+                cache=nvvm.LoadCacheModifier.CG,
+                swizzle=True,
+                cp_size_bytes=cp_size_bytes,
+                valid_rows=kv_valid_rows,
+                valid_cols=valid_cols,
+                row_base=kv_row_base_prev,
+                page_table=paged_k_table,
+                first_row=kv_first_row,
+                page_size=PARAMS.paged_page_size,
+                pool_base=K_view.data_ptr() + K_HEAD_OFF,
+                page_stride=K.stride[0],
+                batch=batch_idx,
+            )
+            cp_async_commit()  # group: K[i-1] (no-op on first kv_iter == kv_left)
 
         # ---- Step 2: wait for K[i] ---------------------------------------
         # Pending groups (oldest first): K[i] (from the prev iter's prefetch
         # or the prologue), V[i] (Step 1), K[i-1] (the prefetch just issued).
         # wait_group(2) drains exactly K[i]; V[i] and K[i-1] keep streaming
         # through QK + softmax.
-        cp_async_wait(2)
-        nvvm.barrier_cta_sync()
+        if cutlass.const_expr(KV_FP8):
+            # Pending: raw tiles i .. i+FP8_RAW_STAGES-1, oldest first; drain tile i, widen its K and V into the half
+            # stages, and fence the stores against the ldmatrix reads.
+            cp_async_wait(FP8_RAW_STAGES - 1)
+            nvvm.barrier_cta_sync()
+            widen_tile(rK_buf.subview(raw_stage * cutlass.Int32(ELEMS_KV_K)), sK_cur, tile_n, ELEMS_PER_ROW_K, tidx, threads, K.element_type, io_dtype)
+            widen_tile(rV_buf.subview(raw_stage * cutlass.Int32(ELEMS_KV_V)), sV_cur, tile_n, ELEMS_PER_ROW_V, tidx, threads, V.element_type, io_dtype)
+            nvvm.barrier_cta_sync()
+        else:
+            cp_async_wait(2)
+            nvvm.barrier_cta_sync()
 
         # ---- RoPE: rotate K[i] in SMEM (before ldmatrix K) ----------------
         # Each K tile is loaded once and consumed once, so rotating sK_cur in
@@ -1363,8 +1500,9 @@ def _sdpa_kernel(
         # is a cp_size=0 no-op).  wait_group(1) drains V[i] (oldest) and
         # leaves K[i+1] streaming through SV mma + next iter (or harmless
         # zero-fill no-op on the last iter).
-        cp_async_wait(1)
-        nvvm.barrier_cta_sync()
+        if cutlass.const_expr(not KV_FP8):  # FP8: V[i] was widened with K[i]
+            cp_async_wait(1)
+            nvvm.barrier_cta_sync()
 
         # ---- Step 6: SV mma ---------------------------------------------
         # V[i] is now resident in sV_cur (= sV[i%2]).  Same one-ahead
@@ -1592,6 +1730,9 @@ def _sdpa_kernel(
             _row_top_abs = _row_top_abs // PARAMS.pack_g
             inv_l_top = cutlass.Float32(arith.select((_row_top_abs < eff_sq).ir_value(), inv_l_top.ir_value(), cutlass.Float32(0.0).ir_value()))
             inv_l_bot = cutlass.Float32(arith.select((_row_bot_abs < eff_sq).ir_value(), inv_l_bot.ir_value(), cutlass.Float32(0.0).ir_value()))
+        if cutlass.const_expr(KV_FP8):
+            inv_l_top = inv_l_top * o_scale
+            inv_l_bot = inv_l_bot * o_scale
         block_warp_row = warp_m_base + m_block * 16
         block_row_top = block_warp_row + g_lane
         block_row_bot = block_warp_row + g_lane + 8
@@ -1718,7 +1859,10 @@ def _sdpa_host(
     ragged_stats: Optional[cute.Tensor] = None,
     origin_batch_strides: cutlass.Constexpr = (None, None, None, None, None),
     origin_multipliers: cutlass.Constexpr = (1, 1, 1, 1, 1),
+    o_scale: Optional[cutlass.Float32] = None,
 ):
+    if cutlass.const_expr(KV_FP8 != (o_scale is not None)):
+        raise ValueError("SM80 FP8 K/V plans take o_scale (descale_v); half plans take none")
     if cutlass.const_expr((paged_k_table is not None) != bool(PARAMS.paged_page_size) or (paged_v_table is not None) != bool(PARAMS.paged_page_size)):
         raise ValueError("SM80 page tables must match the paged specialization")
     SQ = Q.shape[1]
@@ -1790,6 +1934,7 @@ def _sdpa_host(
         ragged_stats,
         origin_batch_strides,
         origin_multipliers,
+        o_scale,
     ).launch(
         grid=grid,
         block=(threads, 1, 1),

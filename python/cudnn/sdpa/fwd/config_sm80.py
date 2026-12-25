@@ -121,9 +121,12 @@ def graph_tile_domains(d_qk: int, d_v: int) -> tuple[frozenset[int], frozenset[i
     return frozenset({16, 32, 64, 128}), frozenset({16, 32, 64} if cfg == QWEN_CFG else {16, 32, 64, 128})
 
 
-def prefill_smem_bytes(d_qk: int, d_v: int, tile_m: int, tile_n: int, io_bytes: int = 2) -> int:
-    """Shared memory of one prefill CTA at the flavor envelope ``(d_qk, d_v)``: the kernels' sQ / sK (/ sV) buffers."""
+def prefill_smem_bytes(d_qk: int, d_v: int, tile_m: int, tile_n: int, io_bytes: int = 2, kv_fp8: bool = False) -> int:
+    """Shared memory of one prefill CTA at the flavor envelope ``(d_qk, d_v)``: the kernels' sQ / sK (/ sV) buffers.
+    FP8 K/V: one half stage each plus the raw FP8 ring."""
     elems_q, kv_k, kv_v = tile_m * d_qk, tile_n * d_qk, tile_n * d_v
+    if kv_fp8:
+        return (max(elems_q, kv_v, tile_m * d_v) + kv_k) * io_bytes + KV_FP8_RAW_STAGES * (kv_k + kv_v)
     if d_qk > 256 or d_v > 256:
         return (max(elems_q, tile_m * d_v) + kv_k + kv_v) * io_bytes
     return (max(elems_q, 2 * kv_v, tile_m * d_v) + 2 * kv_k) * io_bytes
@@ -204,6 +207,16 @@ class TemplateParams:
     # These flags only change device reads, never Q/K/V/O storage origins.
     cu_seq_q_lens: bool = False
     cu_seq_kv_lens: bool = False
+    # K/V storage: 0 = the I/O half type; KV_FP8_E4M3 / KV_FP8_E5M2 = FP8 widened in shared memory (f16_k_prefetch).
+    kv_fp8: int = 0
+
+
+KV_FP8_E4M3 = 1
+KV_FP8_E5M2 = 2
+# Head dims the FP8 K/V widening serves: whole 16-value copies per row, on the f16_k_prefetch flavors.
+KV_FP8_D_SHAPES = frozenset({(64, 64), (128, 128)})
+# Raw FP8 K+V tiles in the f16_k_prefetch ring (one cp.async group per KV tile).
+KV_FP8_RAW_STAGES = 2
 
 
 def score_sign(scale: float) -> int:
@@ -228,6 +241,10 @@ def validate_params(p: TemplateParams) -> None:
         raise ValueError("sm80: dense cumulative Q lengths require the dense Q-length operand")
     if p.cu_seq_kv_lens and (p.thd_varlen or not p.has_seq_kv_lens):
         raise ValueError("sm80: dense cumulative KV lengths require the dense KV-length operand")
+    if p.kv_fp8 not in (0, KV_FP8_E4M3, KV_FP8_E5M2):
+        raise ValueError(f"sm80: kv_fp8 must be 0, {KV_FP8_E4M3} (E4M3) or {KV_FP8_E5M2} (E5M2); got {p.kv_fp8}")
+    if p.kv_fp8 and ((p.d_qk, p.d_v) not in KV_FP8_D_SHAPES or p.thd_varlen or p.has_bias or p.has_rope):
+        raise ValueError("sm80: FP8 K/V serves dense or paged BSHD at D 64 / 128, without bias or RoPE")
     wide = p.d_qk > 256 or p.d_v > 256
     tile_ns = (16, 32) if wide else (16, 32, *_SM80_SEQ_TILES_N)
     if p.tile_n not in tile_ns:

@@ -135,6 +135,8 @@ SCHED_DEFAULT = SCHED_NATURAL  # the kernel's plain 3-D grid (q_tile, head, batc
 # and fold at trace time; prepared_host carries the shape axes.
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams(d_qk=256, d_v=256, tile_m=128, num_warps=8, tile_n=64))
 validate_params(PARAMS)
+if PARAMS.kv_fp8:
+    raise ValueError("sm80: FP8 K/V is widened by the f16_k_prefetch body only")
 
 
 # ---------------------------------------------------------------------------
