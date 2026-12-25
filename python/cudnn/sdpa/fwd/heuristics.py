@@ -129,6 +129,7 @@ from cudnn.sdpa.fwd.engines import (
     thd_split_domain,
     sm90_paged_thd_domain,
     sm120_thd_split_domain,
+    sm80_thd_split_domain,
     _selected_d_shape,
     _synth_kv_padding,
     _thd_decode_leg,
@@ -332,6 +333,9 @@ _SM80_SPLIT_KV_COMBINE_COST = 0.02
 # holdout cells, 1.267 -> 1.005 on the A100 nightly's 114 shapes; no changed cell past 1.030 / 1.008 / 1.017 of the previous choice.
 _SM80_PAGED_DECODE_SPLIT = dict(ctas_per_sm=2, cta_cost=1.0, combine_cost=0.0, combine_floor=0.0, min_tiles=2)
 _SM80_PAGED_DECODE_MAX_S_Q = 8
+# SM80 paged THD-Q (serving prefill / mixed batches, _sm80_paged_thd_split): the paged decode model's constants on the THD launch
+# (one CTA per tile_m packed rows of the longest sequence).
+_SM80_PAGED_THD_SPLIT = dict(_SM80_PAGED_DECODE_SPLIT)
 # SM100 / SM103 paged per-tensor FP8 D64 decode on the swap-AB tile (_sm100_fp8_paged_d64_swap_split): waves count two light CTAs
 # per SM, a CTA re-pays eight KV tiles, each partial costs a tenth of a tile in the combine, and a split keeps two KV tiles.
 # Fitted on a forced split ladder (study f12_sm100_fp8_d64_swap_split, B200 + B300, one constant set for both parts).
@@ -2760,6 +2764,8 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
             and not sm90_paged_thd
             and (facts.d_qk, facts.d_v) not in caps.thd_pack_gqa_d_shapes
             and not rubin_paged_thd_pack
+            # SM80 THD packs in its timed split domain only; elsewhere the class keys stay those of the unpacked plan.
+            and not _sm80_paged_thd_split(caps, facts)
         )
         and not (facts.has_epilogue_gate and not rubin_decode_tile)
         and facts.h_q != facts.h_kv
@@ -2855,6 +2861,23 @@ def _sm120_paged_thd_split(caps: Capabilities, facts, tile_m: Optional[int]) -> 
     return not (facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask)
 
 
+def _sm80_paged_thd_split(caps: Capabilities, facts) -> bool:
+    """A100 half THD-Q over a paged cache whose split and packing the SM80 bodies serve (engines.sm80_thd_split_domain), in the
+    timed domain: D64 / D128 / D256, bottom-right causal, no window, sink, bias or kv_mask. Other graphs keep the unsplit,
+    unpacked plan their placement entries were fitted on."""
+    return (
+        caps.sm_hi == 80
+        and facts.has_paged_kv
+        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+        and facts.d_qk == facts.d_v
+        and facts.d_qk in (64, 128, 256)
+        and facts.causal
+        and facts.bottom_right
+        and sm80_thd_split_domain(caps, facts)
+        and not (facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask)
+    )
+
+
 def _sm120_paged_dense_q_prefill_split(caps: Capabilities, facts) -> bool:
     """SM120 FP16/BF16 dense-Q graphs over paged FP16/BF16 KV whose 64/128-row general tile splits the KV walk."""
     return (
@@ -2909,6 +2932,8 @@ def _sm120_thd_packed(caps: Capabilities, facts) -> bool:
 
 def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     """The measured native-half THD causal family, separate from decode."""
+    if caps.sm_lo == 80:
+        return _sm80_paged_thd_split(caps, facts) and facts.h_kv > 0 and facts.h_q // facts.h_kv > 1
     if caps.sm_lo == 90:
         return _sm90_paged_thd_packed(caps, facts)
     if caps.sm_lo == 120:
@@ -3465,6 +3490,8 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
         return dict(min_tiles=_SM120_SPLIT_KV_MIN_TILES, combine_floor=_SM120_SPLIT_KV_COMBINE_FLOOR)
     if _sm80_chunk_split(caps, facts, tile_m):
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
+    if _sm80_paged_thd_split(caps, facts):
+        return dict(_SM80_PAGED_THD_SPLIT)
     if _sm80_paged_decode_split(caps, facts):
         return dict(_SM80_PAGED_DECODE_SPLIT)
     if _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga):
@@ -3614,6 +3641,11 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
             _ceil_div(facts.s_kv, tile_n or _sm80_config.default_tile_n(facts.d_qk, facts.d_v, facts.s_q, facts.thd, 128)),
             1,
         )
+    if _sm80_paged_thd_split(caps, facts):
+        # One CTA per tile_m packed rows of the longest sequence, per (head group, sequence).
+        tm = tile_m or _sm80_config.default_tile_m(facts.d_qk, facts.d_v, facts.s_q, facts.thd, pack_g)
+        tn = tile_n or _sm80_config.default_tile_n(facts.d_qk, facts.d_v, facts.s_q, facts.thd, tm)
+        return _SplitKvLaunch(_ceil_div(facts.s_q * pack_g, tm), facts.h_q // pack_g, _ceil_div(facts.s_kv, tn), 1)
     rows = _pack_gqa_tile_q(caps, facts, tile_m, cga, split_kv=split_kv)
     if (
         _sm100_f16(caps, facts)
@@ -3711,7 +3743,13 @@ def _split_points(
     # A windowed FP8 sink graph keeps the unsplit plan (its splits are unmeasured), except on the paged D64 swap-AB tile,
     # whose split was fitted under a window; MXFP8 keeps it too, and a gated graph's split (the gate rides its combine) carries no sink.
     if (
-        (facts.thd and not ragged_decode and not _sm90_paged_thd_split(caps, facts) and not _sm120_paged_thd_split(caps, facts, tile_m))
+        (
+            facts.thd
+            and not ragged_decode
+            and not _sm90_paged_thd_split(caps, facts)
+            and not _sm120_paged_thd_split(caps, facts, tile_m)
+            and not _sm80_paged_thd_split(caps, facts)
+        )
         or (
             facts.has_sink
             and (
@@ -4264,6 +4302,8 @@ SM107_PAGED_D64_SPLIT_MAX_B = 16
 SM107_PAGED_D64_SPLIT_Q = (16, 1024)
 SM107_PAGED_D64_SPLIT_KV = (2048, 131072)
 SM107_PAGED_D64_SPLIT_PAGES = (16, 64)
+# A one-tile D64 GQA chunk the budgets above leave unsplit splits on this many waves of SMs (study rubin_d64_one_tile_split_20261223).
+SM107_PAGED_D64_ONE_TILE_SPLIT_WAVES = 3
 
 
 def _sm100_paged_d128_max_b(facts) -> int:
@@ -4353,28 +4393,12 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         splits, pack = sm100_paged_d128_split_class(facts)
         # A group the tile does not divide splits packed, or unpacked within one Q tile (past it the unpacked split trailed).
         return (splits, pack) if pack or 128 % (facts.h_q // facts.h_kv) == 0 or facts.s_q <= 128 else (1, False)
-    # Rubin budget from the same declared packed-token capacity bound as Blackwell.
-    # Never read runtime sequence lengths here.
-    kv_tiles = _ceil_div(facts.s_kv, 128)
-    sm_count = facts.device_sm_count or 128
-    choices = []
-    for pack in (False, True):
-        group = facts.h_q // facts.h_kv if pack else 1
-        units = _d128_thd_split_units(facts, group)
-        if not units:
-            continue
-        # Keep four KV tiles per partition to amortize setup/combine. Past one Q tile the declared capacity
-        # overstates mixed-length GQA units, so those chunks get a two-wave budget; MHA / group 2 keep one wave.
-        prefill_gqa = facts.h_q // facts.h_kv >= 4 and min(facts.s_q, facts.max_total_seq_len_q or facts.s_q) > 128
-        waves = SM107_PAGED_PREFILL_SPLIT_WAVES if prefill_gqa and not first_wave else 1
-        budget = min(16, max(1, waves * sm_count // units), max(1, kv_tiles // 4))
-        loop_tiles = _ceil_div(kv_tiles, budget)
-        splits = _ceil_div(kv_tiles, loop_tiles)
-        if splits > 1:
-            work = _ceil_div(units * splits, sm_count) * loop_tiles
-            # Equal loop work prefers fewer partials, then fewer physical CTAs, then the packed grid: the declaration bounds
-            # the live tokens from above, and packed tiles shrink with them while unpacked ones keep a tile per head.
-            choices.append((work, splits, units, not pack, pack))
+    # Past one Q tile the declared capacity overstates mixed-length GQA units, so those chunks get a two-wave budget;
+    # MHA / group 2 keep one wave.
+    kv_tiles, sm_count = _ceil_div(facts.s_kv, 128), facts.device_sm_count or 128
+    one_tile = min(facts.s_q, facts.max_total_seq_len_q or facts.s_q) <= 128
+    prefill_gqa = facts.h_q // facts.h_kv >= 4 and not one_tile
+    choices = _sm107_paged_split_choices(facts, SM107_PAGED_PREFILL_SPLIT_WAVES if prefill_gqa and not first_wave else 1)
     if choices:
         work, splits, units, _, pack = min(choices)
         if (facts.d_qk, facts.d_v) == (128, 128) and facts.s_kv <= SM107_PAGED_SPLIT_WAVE_MAX_KV and units * splits > sm_count:
@@ -4386,8 +4410,38 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     if caps.sm_lo == 107 and facts.b <= 4 and facts.s_q <= 128 and 8192 <= facts.s_kv <= SM107_PAGED_ONE_TILE_EXTRA_WAVE_MAX_KV:
         # Preserve first-wave choices. One-tile queries can use more waves;
         # longer queries can already use an efficient backend prefill tile.
-        return _d128_thd_split_wave_choice(facts)
+        splits, pack = _d128_thd_split_wave_choice(facts)
+        if splits > 1:
+            return splits, pack
+    if one_tile and not first_wave and (facts.d_qk, facts.d_v) == (64, 64):
+        # Left unsplit, a one-tile D64 GQA chunk runs the multi-Q tile, which trails the split single-Q plan.
+        choices = _sm107_paged_split_choices(facts, SM107_PAGED_D64_ONE_TILE_SPLIT_WAVES)
+        if choices:
+            _, splits, _, _, pack = min(choices)
+            return splits, pack
     return 1, False
+
+
+def _sm107_paged_split_choices(facts, waves: int):
+    """Rubin (loop work, splits, units, unpacked, pack) per grid that splits within ``waves`` waves of SMs.
+
+    The budget comes from the same declared packed-token capacity bound as Blackwell; never read runtime sequence lengths
+    here. A partition keeps four KV tiles to amortize setup and combine. Equal loop work prefers fewer partials, then
+    fewer physical CTAs, then the packed grid: the declaration bounds the live tokens from above, and packed tiles shrink
+    with them while unpacked ones keep a tile per head."""
+    kv_tiles = _ceil_div(facts.s_kv, 128)
+    sm_count = facts.device_sm_count or 128
+    choices = []
+    for pack in (False, True):
+        units = _d128_thd_split_units(facts, facts.h_q // facts.h_kv if pack else 1)
+        if not units:
+            continue
+        budget = min(16, max(1, waves * sm_count // units), max(1, kv_tiles // 4))
+        loop_tiles = _ceil_div(kv_tiles, budget)
+        splits = _ceil_div(kv_tiles, loop_tiles)
+        if splits > 1:
+            choices.append((_ceil_div(units * splits, sm_count) * loop_tiles, splits, units, not pack, pack))
+    return choices
 
 
 THD_D192_SPLIT_MAX_HEADS = 64  # nonpaged THD d192 x 128 MHA splits up to this many heads,
@@ -5442,6 +5496,9 @@ def _recommend_batch_invariant(kind, facts, offered):
         if engine_id is None or not spec.capabilities.batch_invariant or mismatch(spec.capabilities, facts) is not None:
             continue
         owner, tile_m, tile_n, split_domain = owners[spec.name]
+        if spec.name == _sm100_bi_swap.NAME:
+            # FP8 K/V at D256 packs a unit past 16 rows into the 32-row tile.
+            tile_m = owner.query_tile(facts, SdpaFwdKnobs(pack_gqa=True))
         # The prefill-optimized class on the 2-Q body leads a causal prefill packed (unpaged THD included) and with the L2
         # fit, as the non-BI 2-Q plan does; a bidirectional unpaged THD prefill measured faster unpacked.
         prefill_2q = owner is _sm100_bi_multi_q and facts.bi_class == "prefill_optimized"
@@ -5563,7 +5620,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         for mode in modes:
             for pack in packs:
                 for sched in scheds:
-                    for tm in tile_ms:
+                    for tm in [owner.query_tile(facts, SdpaFwdKnobs(pack_gqa=pack))] if spec.name == _sm100_bi_swap.NAME else tile_ms:
                         for cga in cgas:
                             # The swap-AB split folds its chunks inside the launch where the cluster form serves it, ahead of
                             # the two-launch form (the same bits, without the fixup launch), except past its grid budget.

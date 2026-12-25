@@ -934,6 +934,7 @@ SM120_SQ1_MIN_KV_UNITS = 8  # s_q == 1: b * h_kv below this (b = 1) loses 1.13-1
 SM120_SQ1_D256_MIN_KV_UNITS = 12  # s_q == 1, d256: 8 units at 2k KV lost 1.55x; 12+ ran 0.74-1.04 (cuDNN 9.27)
 SM120_SQ1_MAX_GQA_GROUP = 64  # s_q == 1, d512: a wider group leads when it is a power of two (fills the packed tile), else trails
 SM120_PAGED_SQ1_D512_MIN_GROUP = 40  # s_q == 1, paged d512: <= 32 heads lose 1.06-1.75 at any batch (sm120_paged_d512_q1_v2_20261117)
+SM120_PAGED_SQ1_MLA_MIN_GROUP = 32  # ... paged D576/V512 over K/V of Q's dtype: both the shared and the separate-V tile lead (sm120_mla_split_20261224)
 SM120_PAGED_MTP_D128_MIN_GROUP = 4  # bf16 paged d128 MTP: from this group FROST leads at any size (sm120_paged_d128_mtp_v7_20261117) ...
 SM120_PAGED_MTP_D128_MAX_LOG2_TILES = 5.5  # ... and a smaller group up to 2^5.5 tiles (b * h_kv), as the retired table entries did
 _SM120_PAGED_MTP_D128_CLASS = ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa")
@@ -2477,7 +2478,8 @@ def _place_sm120_f16(caps: Capabilities, facts) -> str:
                 return TRAIL if group & (group - 1) else LEAD
             if facts.has_paged_kv:
                 # Paged: the group decides, not the batch (the class key cannot carry it). Holdout: 24 changed at 0.52, worst 1.02.
-                return LEAD if group >= SM120_PAGED_SQ1_D512_MIN_GROUP else TRAIL
+                half_mla = paged_mla and facts.kv_dtype == facts.dtype
+                return LEAD if group >= (SM120_PAGED_SQ1_MLA_MIN_GROUP if half_mla else SM120_PAGED_SQ1_D512_MIN_GROUP) else TRAIL
             # one KV head: the b = 1, >=32-query-head win (0.44-0.85) was measured at 128k KV only.
             return LEAD if units >= SM120_SQ1_MIN_KV_UNITS or (facts.h_q >= SQ1_MQA_MIN_Q_HEADS and facts.s_kv >= SQ1_MQA_MIN_KV_TOKENS) else TRAIL
         group = facts.h_q // max(facts.h_kv, 1)
