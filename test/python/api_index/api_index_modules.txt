@@ -2,3 +2,4 @@ cudnn.ops
 cudnn.ops.dsa
 cudnn.ops.mhc
 cudnn.ops.nsa
+cudnn.ops.sampling
