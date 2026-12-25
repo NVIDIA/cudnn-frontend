@@ -1953,7 +1953,7 @@ def test_paged_pool_the_binder_cannot_bind_is_declined_at_admission(cc):
         dict(device_cc=(10, 7), device_sm_count=208),
         dict(b=65),
         dict(s_kv=131073),
-        dict(page_size=32),
+        dict(page_size=8),
         dict(h_q=32, h_kv=32),
         # S_q 1-15 was studied on THD Q over S_kv >= 2048 only: dense Q (Q = 1 decode) and shorter caches keep their placement.
         dict(s_q=1, s_kv=16, thd=False, padded=False, max_total_seq_len_q=None),
@@ -1962,7 +1962,7 @@ def test_paged_pool_the_binder_cannot_bind_is_declined_at_admission(cc):
         dict(s_q=8, s_kv=8192, thd=False, padded=False, max_total_seq_len_q=None),
         dict(s_q=8, s_kv=2047),
     ],
-    ids=["square", "q2049", "rubin", "b65", "kv_past_128k", "page32", "mha", "dense_q1_kv16", "dense_q1_kv257", "dense_q1_kv8192", "dense_q8", "thd_q8_kv2047"],
+    ids=["square", "q2049", "rubin", "b65", "kv_past_128k", "page8", "mha", "dense_q1_kv16", "dense_q1_kv257", "dense_q1_kv8192", "dense_q8", "thd_q8_kv2047"],
 )
 def test_b200_paged_d128_prefix_rule_stays_inside_its_study(over):
     from cudnn.sdpa.fwd import placement
@@ -1980,6 +1980,17 @@ def test_b200_paged_d128_prefix_rule_admits_short_thd_queries(s_q, s_kv):
     from cudnn.sdpa.fwd import placement
 
     assert placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, 32, 8, b=4, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("page_size", [32, 128])
+@pytest.mark.parametrize("cc,sms", [((10, 0), 148), ((10, 3), 152)])
+def test_b200_paged_d128_prefix_rule_admits_pages_32_and_128(page_size, cc, sms):
+    from cudnn.sdpa.fwd import placement
+
+    facts = _sm100_paged_prefix(128, 32, 8, b=8, s_q=128, s_kv=32768, page_size=page_size, device_cc=cc, device_sm_count=sms)
+    assert placement._sm100_paged_d128_prefix(facts)
 
 
 @pytest.mark.cpu_only_test
@@ -2003,6 +2014,18 @@ def test_sm100_paged_d128_wide_batch_split_needs_one_packed_tile(h_kv, s_q, b, s
     spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
     got = paged_thd_split_choice(spec.capabilities, _sm100_paged_prefix(128, 32, h_kv, b=b, s_q=s_q, s_kv=8192))
     assert (got[0] > 1) == split, got
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("b,s_q,s_kv", [(4, 128, 131072), (4, 128, 65536), (16, 16, 8192), (8, 64, 32768)])
+def test_rubin_paged_d64_one_tile_gqa_chunk_that_fills_a_wave_splits(b, s_q, s_kv):
+    from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
+
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm107_shared_single_q")
+    facts = _sm100_paged_prefix(64, 32, 8, b=b, s_q=s_q, s_kv=s_kv, device_cc=(10, 7), device_sm_count=212)
+    assert paged_thd_split_choice(spec.capabilities, facts)[0] > 1
+    assert paged_thd_split_choice(spec.capabilities, facts, first_wave=True)[0] == 1, "the first-wave score keeps one wave"
 
 
 @pytest.mark.cpu_only_test

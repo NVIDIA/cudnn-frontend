@@ -248,7 +248,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert {key: providers.ENTRY_NAMES[key] for key in row_scaled} == row_scaled, "the two entries no row of the model calls"
     assert providers.factories()["fe.norm_pair_quant_decode"] is fe.NormPairQuantDecodeBlock
     assert providers.factories()["fe.attention_gate_row_quant_decode"] is fe.AttentionGateRowQuantDecodeBlock
-    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 37 and set(providers.KEYS) == set(providers.factories())
+    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 38 and set(providers.KEYS) == set(providers.factories())
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
     # ... and four entries of the package are rows of the drafter alone: the 8-bit row quantise under a scale per row, the row argmax, and the two above
@@ -266,7 +266,8 @@ def test_the_drafters_plan_its_table_and_its_keys():
         "fe.gated_attention_block_extend",
         "fe.gated_delta_net+torch_ref.gdn_chains",
         "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
-    }, "the two blocks a pass has and a step has not, the two kernel rows of the first and the kernel row of the second"
+        "fe.batch_invariant_matmul_fp8",
+    }, "the two blocks a pass has and a step has not, the two kernel rows of the first, the kernel row of the second, and the graph of the two projections"
     assert not used_by_the_model & set(row_scaled) and set(providers.KEYS) == used_by_the_model | set(new) | only | used_by_a_prompt_pass | set(
         row_scaled
     ), "no key that no table names"
@@ -408,6 +409,110 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert configs.readme_table(QwenDense().calls_text()) == configs.readme_table(
         QwenDense().calls_text(), table=configs.PROVIDERS, titles=configs.BLOCK_TITLES
     )
+
+
+@pytest.mark.cpu_only_test
+def test_the_drafters_call_behind_a_prompt_pass_its_table_and_its_plans():
+    """The drafter's call behind a prompt pass as a model of a plan (``QwenDenseDrafter.write_model()``): a view of the
+    drafter with a provider table of its own.  Its calls are the six of a pass up to its cache write, at the call
+    sites of a pass.  Every block of it has ONE row, for every stack and every GPU class, at 1 to 8,191 rows -- the
+    rows of the largest pass but the last --, with no form, no width and no band: the reference chain a pass runs
+    the block on, named as a fallback, and for the lookup PyTorch's own launch, which names none.  No provider key
+    is new.  A plan of the call resolves to those rows in every stack and on every class probed, at the reduced
+    widths and at the published ones, at one row, at the rows of a verify step, around a page and at 8,191 rows; a
+    call of more rows is declined by name, and no key of a kernel row of the drafter selects a row here.  The
+    family's page shows the table as the data renders it."""
+    from model_samples import loop, providers
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.providers import torch_ref
+    from model_samples.qwen_dense import DraftWrite, QwenDense, QwenDenseDrafter, configs, wiring
+
+    drafter = QwenDenseDrafter.seeded(QwenDense.reduced())
+    call, table = drafter.write_model(), configs.DRAFT_WRITE_PROVIDERS
+    assert isinstance(call, DraftWrite) and call.drafter is drafter and call.geometry is drafter.geometry and call.norm_eps == drafter.norm_eps
+    assert call.provider_table is table and table is not drafter.provider_table and call.regimes is configs.REGIMES
+    assert call.table_source == "model_samples/qwen_dense/configs.py" and not hasattr(call, "checked_stacks")
+    # the rows of a call at most are those of its table's rows, where a call of more is declined (below): the view has no field for them
+    assert (configs.DRAFT_WRITE_ROWS, configs.PASS_ROWS) == (8191, 8192) and not hasattr(call, "max_rows")
+
+    # the calls of the call: those of a pass up to its cache write, under pass 0, at the call sites they have in a pass
+    assert call.wiring() == drafter.wiring()[:6] == tuple((block, 0) for block, _ in wiring.DRAFT_WRITE) and len(call.wiring()) == drafter.write_calls() == 6
+    assert call.sites() == drafter.sites()[:6] == ("", "", "fc", "input", "qkv", "")
+    assert call.calls() == {"draft.embedding": 1, "draft.pre_fc_norm": 1, "draft.projection": 2, "draft.norm_quantize": 1, "draft.attention.prepare": 1}
+    assert call.calls_text() == {block: str(count) for block, count in call.calls().items()}
+    assert list(table) == list(call.calls()) == list(drafter.provider_table)[:5], "one entry per block, in the order of the call"
+    assert set(table) <= set(configs.DRAFTER_BLOCK_TITLES), "the titles of a pass name its blocks"
+
+    # every block: ONE row -- every stack, every GPU class, 1 to 8,191 rows; no form, no call site, no width, no band, no gate
+    keys = {}
+    for block, rows in table.items():
+        assert len(rows) == 1, f"{block}: no row above the chain"
+        row = rows[0]
+        assert row.stacks == configs.EVERY == ("fe-cublas", "reference", "native", "fe-entries") and row.classes == ("any",), block
+        assert (row.rows, row.serves, row.band, row.batch_invariant, row.ci) == ((1, 8191), "up to 8,191 rows", "same", (), True), block
+        assert (row.form, row.sites, row.widths, row.measured) == ((), (), (), ()), block
+        assert row.fallback == ("" if block == "draft.embedding" else "reference chain"), "a chain says that it is one; PyTorch's own launch is none"
+        assert row.serves_run(1, 1) and row.serves_run(1, 8191) and not row.serves_run(1, 8192) and not row.serves_run(2, 4096), block
+        assert all(row.serves_class(cc) for cc in ((8, 0), *DRAFT_PROBED_CLASSES)) and row.serves_model(call) and row.serves_model(None), block
+        assert row.key == drafter.provider_table[block][-1].key, "the chain a pass of the drafter runs the block on"
+        keys[block] = row.key
+    assert keys == {
+        "draft.embedding": "torch.index_select",
+        "draft.pre_fc_norm": "torch_ref.pre_fc_norm_quantize",
+        "draft.projection": "torch_ref.linear",
+        "draft.norm_quantize": "torch_ref.add_norm_quantize",
+        "draft.attention.prepare": "torch_ref.attention_prepare",
+    }
+    assert set(keys.values()) <= {rows[-1].key for rows in drafter.provider_table.values()} and len(providers.KEYS) == 38, "no key is new to the closed list"
+
+    # a plan of the call: the same rows whatever the stack, the class, the widths and the rows of the call
+    built = {
+        "draft.embedding": torch_ref.Embedding,
+        "draft.pre_fc_norm": torch_ref.PreFcNormQuantize,
+        "draft.projection": torch_ref.Linear,
+        "draft.norm_quantize": torch_ref.AddNormQuantize,
+        "draft.attention.prepare": torch_ref.AttentionPrepare,
+    }
+    wide = QwenDenseDrafter.seeded(QwenDense(), rows=65536).write_model()  # the widths at which the drafter's own table has its kernel rows
+    counts = (1, 2, 4, 6, 63, 64, 65, 1024, 8191)
+    for model in (call, wide):
+        for stack in configs.EVERY:
+            for cc in DRAFT_PROBED_CLASSES:
+                for rows in counts:
+                    resolved = plan(table, model.regimes, DeviceFacts(cc, "stated device", 148), 1, rows, stack, model=model, source=model.table_source)
+                    where = f"{stack}, cc {cc[0]}.{cc[1]}, {rows} rows"
+                    assert {block: row.key for block, row in resolved.rows.items()} == keys, where
+                    assert {block: type(block_of) for block, block_of in resolved.items()} == built, where
+                    assert loop.off_reference(resolved) == [] and (resolved.sequences, resolved.tokens) == (1, rows), where
+    text = plan(table, wide.regimes, DeviceFacts((10, 3), "stated device", 148), 1, 8191, "native", model=wide, source=wide.table_source).table().splitlines()
+    assert text[0] == (
+        "served by (decided before the load from model_samples/qwen_dense/configs.py; stack native, 1 sequence x 8191 tokens per sequence, cc 10.3)"
+    )
+    lines = {line.split()[0]: line.split() for line in text[2:7]}
+    assert list(lines) == list(table) and len(text) == 1 + 1 + 5 + 2 and text[-2] == "  by provider: fallbacks 4 (PyTorch chains 4) | PyTorch 1"
+    assert lines["draft.embedding"] == ["draft.embedding", "1", "PyTorch", "torch.index_select", "up", "to", "8,191", "rows", "none"]
+    assert lines["draft.projection"] == ["draft.projection", "2", "PyTorch", "torch_ref.linear", "up", "to", "8,191", "rows", "fallback:", "reference", "chain"]
+    assert all(lines[block][-3:] == ["fallback:", "reference", "chain"] for block in table if block != "draft.embedding")
+
+    # what the table does not serve, by name: a call of more rows than the largest pass leaves, and the key of a kernel row of a pass
+    with pytest.raises(NotImplementedError, match=r"torch.index_select serves up to 8,191 rows; this run has 1 sequences x 8192 tokens per sequence"):
+        plan(table, call.regimes, DeviceFacts((10, 0), "stated device", 148), 1, 8192, "reference", model=call)
+    for block in ("draft.pre_fc_norm", "draft.projection", "draft.norm_quantize", "draft.attention.prepare"):
+        kernel = drafter.provider_table[block][0].key
+        assert kernel.startswith("fe.") and kernel != keys[block]
+        with pytest.raises(ValueError, match=re.escape(f"--provider {block}={kernel}: not a declared row of this block; declared: {keys[block]}")):
+            plan(table, wide.regimes, DeviceFacts((10, 0), "stated device", 148), 1, 4, "fe-entries", {block: kernel}, model=wide)
+
+    # the family's page shows the table as the data renders it: one table for every stack and every class
+    rendered = configs.readme_table(call.calls_text(), "reference", (10, 0), table, configs.DRAFTER_BLOCK_TITLES, "call")
+    assert rendered.splitlines()[0] == "| block | calls per call | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 5
+    assert all(
+        rendered == configs.readme_table(call.calls_text(), stack, cc, table, configs.DRAFTER_BLOCK_TITLES, "call", tokens)
+        for stack in configs.EVERY
+        for cc in DRAFT_PROBED_CLASSES
+        for tokens in (1, 63, 8191)
+    )
+    assert rendered in (MODELS / "qwen_dense" / "README.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.cpu_only_test
@@ -1012,6 +1117,67 @@ def test_a_value_that_is_not_finite_fails_its_block():
         stats = multiply(out, ref)
         assert not stats.ok and not stats.finite and "NON-FINITE VALUES" in stats.line(), stats.line()
     assert "largest distance nan" in multiply(nan, ref).line()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("band", ["bf16_rounding", "bf16_rounding_row", "bf16_unit", "bitwise"])
+def test_a_tensor_one_side_alone_hands_over_fails_its_block(band):
+    """A call whose block hands the comparison another count of tensors than its twin leaves tensors that nothing was
+    compared with -- every tensor of the twin, where the block hands none.  Each band without a judge of its own fails
+    the block for it, and the block's line counts the elements that stood on one side alone: a distance or a share
+    over no element is not a pass.  The same count on both sides is judged as it was, and a later call that holds
+    does not pass the block."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+
+    ref = torch.arange(1, 9, dtype=torch.float32).view(2, 4).to(torch.bfloat16)
+
+    def judged(*calls):
+        stats = tie_out.BlockStats(band)
+        for out, twin_out in calls:
+            stats.calls += 1
+            tie_out.BlockTap._judge(stats, out, twin_out, [], [])
+        held, _, lines = tie_out._block_lines(SimpleNamespace(calls=len(calls), stats={"a block": stats}), "fp64")
+        return stats, held, lines
+
+    alone = "ELEMENTS OF TENSORS THAT ONE SIDE ALONE HANDED OVER"
+    stats, held, lines = judged(((ref.clone(),), (ref,)))
+    assert stats.ok and held and alone not in lines[1] and lines[1].endswith(f"[band: {band}]  PASS"), lines
+    for out, twin_out, unpaired in (((), (ref,), 8), ((ref.clone(),), (ref, ref[:1]), 4), ((ref.clone(), ref[:1].clone()), (ref,), 4)):
+        stats, held, lines = judged((out, twin_out))
+        assert not stats.ok and not held, (band, lines)
+        assert lines[0].endswith("0 of 1 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    FAIL"), lines
+        assert stats.unpaired == unpaired and lines[1].endswith(f"; {unpaired} {alone}  [band: {band}]  FAIL"), lines
+    stats, held, lines = judged(((), (ref,)), ((ref.clone(),), (ref,)))
+    assert not stats.ok and not held and lines[1].endswith(f"; 8 {alone}  [band: {band}]  FAIL"), lines
+
+
+@pytest.mark.cpu_only_test
+def test_the_line_of_a_block_names_one_element_and_a_tensor_of_none_that_one_side_alone_hands_over():
+    """The line of a block that failed because one side alone handed a tensor over says so by the count of its elements: in
+    the singular for one element, and with a count of 0 for a tensor of no element -- nothing was compared with that
+    tensor either, the block fails for it, and never without words.  In every band without a judge of its own, from
+    either side."""
+    from types import SimpleNamespace
+
+    from model_samples import tie_out
+
+    ref = torch.arange(1, 9, dtype=torch.float32).view(2, 4).to(torch.bfloat16)
+    one, none = ref[:1, :1], ref[:0]
+    for band in ("bf16_rounding", "bf16_rounding_row", "bf16_unit", "bitwise"):
+        for surplus, said in ((one, "1 ELEMENT"), (none, "0 ELEMENTS")):
+            for out, twin_out in (((ref.clone(),), (ref, surplus)), ((ref.clone(), surplus.clone()), (ref,))):
+                stats = tie_out.BlockStats(band, calls=1)
+                tie_out.BlockTap._judge(stats, out, twin_out, [], [])
+                held, _, lines = tie_out._block_lines(SimpleNamespace(calls=1, stats={"a block": stats}), "fp64")
+                assert not stats.ok and not held, (band, lines)
+                assert lines[1].endswith(f"; {said} OF TENSORS THAT ONE SIDE ALONE HANDED OVER  [band: {band}]  FAIL"), (band, lines)
+                assert (stats.unpaired_tensors, stats.unpaired) == (1, surplus.numel()), (band, lines)
+        stats = tie_out.BlockStats(band, calls=1)
+        tie_out.BlockTap._judge(stats, (ref.clone(),), (ref, one, none), [], [])  # two such tensors in one call: each is counted
+        assert not stats.ok and (stats.unpaired_tensors, stats.unpaired) == (2, 1), (band, stats.line())
+        assert stats.line().endswith("; 1 ELEMENT OF TENSORS THAT ONE SIDE ALONE HANDED OVER"), (band, stats.line())
 
 
 @pytest.mark.cpu_only_test
@@ -2924,20 +3090,23 @@ def test_a_plan_says_whether_its_step_can_be_recorded():
     adapters' own data (``Block.captures``) and before anything is built.  The adapters that say yes are the closed
     list's adapters to an entry and to a library call, the lookup, the token choice -- the model's and the one over a
     drafter's listed rows -- and a drafter's SiLU x up: launches of PyTorch's own with nothing formed on the host; every
-    reference chain and every multiply over a copy says no, and so does the adapter of a prompt pass that runs an
-    operation between reference chains (a pass is not recorded).  On compute capability 10.0 the stack ``native`` has no block that says no, at
+    reference chain and every multiply over a copy says no, and so do the two adapters of a prompt pass alone -- the one
+    that runs an operation between reference chains and the one that executes a graph the sample builds (a pass is not
+    recorded).  On compute capability 10.0 the stack ``native`` has no block that says no, at
     two layers and at the published depth; every other stack names its first block that cannot, with the reason of
     its row; and ``native`` itself names one where a block of it falls to a fallback row (a row count past its rows,
     a class its library rows do not serve).  A block whose calls several rows serve answers part by part."""
     from model_samples import blocks, providers
-    from model_samples.qwen_dense import QwenDense
+    from model_samples.qwen_dense import QwenDense, configs
 
     yes = {key for key, factory in providers.factories().items() if getattr(factory, "captures", False)}
     between_chains = {key for key in providers.KEYS if key.startswith("fe.") and "+torch_ref." in key}
     assert between_chains == {"fe.gated_delta_net+torch_ref.gdn_chains", "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"}
+    graphs = {"fe.batch_invariant_matmul_fp8"}  # a graph of the sample's own: a row of a prompt pass, never of a step
+    assert not any(row.key in graphs for table in (configs.PROVIDERS, configs.DRAFTER_PROVIDERS) for rows in table.values() for row in rows)
     own = {"torch.index_select", "torch.argmax", "torch.argmax+lookup", "torch_ref.silu_mul"}  # PyTorch's own launches, nothing formed on the host
     passes_only = {"fe.gated_attention_block_extend"}  # the block of a pass: it writes a layer's scales in front of its launches, and no pass is recorded
-    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains - passes_only | own
+    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains - graphs - passes_only | own
     assert providers.BlockBase.captures is False and blocks.BySite.captures is False, "an adapter that does not say so cannot be recorded"
     cannot = "which a recorded launch sequence cannot hold"
     for layers in (2, 64):

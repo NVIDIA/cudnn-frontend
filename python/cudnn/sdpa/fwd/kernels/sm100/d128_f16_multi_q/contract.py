@@ -12,12 +12,15 @@ TEMPLATE_NAME = "prefill_d128_f16"
 KERNEL_FILE = "sm100/d128_f16_multi_q/kernel.py"
 LEGACY_ROW = "sdpa_fwd_prefill_sm100"
 
+# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit): a plan serves any sign.
+RUNTIME_SCALE_SIGN = True
+
 
 def packs_whole_group(group: int, *, thd: bool, paged: bool, split_kv: int) -> bool:
-    """Whether D128 PackGQA packs ``group`` whole on a nonpaged unsplit THD launch although it shares no factor with the
-    128-row tile (3, 5, 7, ...): each tile holds 128 // G tokens and its last 128 % G rows stay dead. Other groups pack their
-    largest divisor of the tile."""
-    return thd and not paged and split_kv <= 1 and 1 < group < 128 and group % 2 == 1
+    """Whether D128 PackGQA packs ``group`` whole on an unsplit THD launch although the 128-row tile does not divide it: an
+    odd group (3, 5, 7, ...) nonpaged or paged, and any such group (6, 10, 12, ...) paged. Each tile holds 128 // G tokens and
+    its last 128 % G rows stay dead. Other groups pack their largest divisor of the tile."""
+    return thd and split_kv <= 1 and 1 < group < 128 and (128 % group != 0 if paged else group % 2 == 1)
 
 
 @dataclass(frozen=True)
@@ -60,13 +63,9 @@ class Geometry:
 def mismatch(facts, knobs):
     if not in_domain(facts):
         return "small-head half multi-Q requires supported dtypes and exact D32/D64/D128 on SM100/SM103"
-    if facts.has_paged_kv and facts.k_t is not None and facts.v_t is not None:
-        k_hnd = facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
-        v_hnd = facts.v_t.get_stride()[2] < facts.v_t.get_stride()[1]
-        if k_hnd != v_hnd:
-            return "half multi-Q requires matching K and V paged pool layouts (NHD or HND)"
-    if facts.has_paged_kv and facts.paged_k_table_t is not None and facts.paged_v_table_t is not None:
-        # The multi-Q host binds a single (batch, page) stride pair for both page tables.
+    tables = (facts.paged_k_table_t, facts.paged_v_table_t)
+    if facts.has_paged_kv and all(hasattr(t, "get_stride") for t in tables):
+        # The multi-Q host binds a single (batch, page) stride pair for both page tables; pure-fact probes may omit the strides.
         k_stride = tuple(facts.paged_k_table_t.get_stride())[::2]
         v_stride = tuple(facts.paged_v_table_t.get_stride())[::2]
         if k_stride != v_stride:

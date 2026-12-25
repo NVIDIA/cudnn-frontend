@@ -680,7 +680,7 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
         graph.reset()
 
 
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 @pytest.mark.xdist_group("warm_stress")
 @pytest.mark.parametrize("kernel_kind", ["decode_step", "span_commit", "prefill_bt64"])
 def test_warm_stress_stage_handback(gdn_device, kernel_kind):

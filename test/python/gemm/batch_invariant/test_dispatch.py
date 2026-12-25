@@ -56,6 +56,39 @@ def test_batch_invariant_bf16_decode_placement_spreads_the_weight(family):
                 assert (knobs.cluster_n, knobs.use_2cta_instrs, knobs.tile_n) == (1, False, want), (n, k, m, knobs)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("blocks,columns", [(1, 96), (2, 64)])
+def test_batch_invariant_bf16_sm103_single_wave(monkeypatch, blocks, columns):
+    """At the capacity boundary the whole weight fits in one wave. Outside the window the general chooser owns the placement."""
+    from cudnn.gemm.batch_invariant import _schedule as S
+
+    def hardware(device):
+        part = S.PART_TABLE["sm_103" if device == 0 else "sm_100"]
+        return part, part.sm_count, part.l2_bytes, dict(part.capacity)
+
+    monkeypatch.setattr(S, "_hardware", hardware)
+    capacity = hardware(0)[3][blocks]
+    first, last = (1, S.DECODE_M) if blocks == 1 else (S.DECODE_M + 1, S.TOKEN_BOX_ROWS)
+    lower, upper = (columns - 32) * capacity, columns * capacity
+    for m, n in ((first, lower + 8), (last, upper)):
+        plan = S.select_schedule(m, n, 4096, "k", 0)
+        assert plan.knobs.well_formed() and plan.knobs.cluster_m == blocks
+        assert plan.total_clusters == plan.resident_clusters == -(-n // columns)
+
+    def check_fallback(m, n, k=4096, major="k", device=0, batch=1):
+        plan = S.select_schedule(m, n, k, major, device, batch=batch)
+        assert plan.knobs == S._pick(m, n, k, major, "bf16", plan.chunks, *hardware(device))
+
+    check_fallback(last, lower)
+    check_fallback(last, upper + 8)
+    check_fallback(last + 1, upper)
+    check_fallback(last, upper, major="n")
+    check_fallback(last, upper, device=1)
+    check_fallback(last, upper, batch=2)
+    if blocks == 2:
+        check_fallback(last, 4096, k=131072)  # Two K chunks share the same N window.
+
+
 def _sm100_host(monkeypatch):
     """Substitute only the device probe and kernel compilation; selection uses the shipped manifest."""
     from cudnn.engines.base import CompiledPlan

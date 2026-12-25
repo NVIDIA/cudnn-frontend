@@ -3296,9 +3296,15 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     assert "epilogue_gate=EPILOGUE_GATE" in src and src.count("issue_gate_load(") == 0  # the issue sites live in the TMA-LDG group
     assert inspect.getsource(mod._tmaldg_warp_group).count("issue_gate_load(sGate, tma_gate, bars.mb_gate_full") == 2, "both arms of the tile loop"
     kparams = inspect.signature(mod._kernel).parameters
-    # the gate descriptor and the origins, then the bias / kv_mask operands and the NVFP4 scale views appended after them
-    assert list(kparams)[-8:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale", "sf_k_tensor", "sf_v_tensor"]
-    assert kparams["tma_gate_desc"].default is None
+    # the gate descriptor and the origins, then only Optional operands appended after them: the bias / kv_mask operands, the O
+    # scale, the per-row key_mask, the low-bit scale views and the scale ring's release-zero (a rendering without them keeps
+    # its signature, so nothing ahead of the gate moves)
+    names = list(kparams)
+    tail = names[names.index("tma_gate_desc") :]
+    appended = {"kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale", "key_mask", "sf_k_tensor", "sf_v_tensor", "rz_arg"}
+    assert tail[:2] == ["tma_gate_desc", "thd_origins"] and set(tail[2:]) <= appended, tail
+    assert {"kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale"} <= set(tail), tail
+    assert all(kparams[n].default is None for n in tail), [n for n in tail if kparams[n].default is not None]
     hparams = list(inspect.signature(mod._host).parameters)
     assert hparams[-10:] == [
         "gate_ptr",

@@ -92,8 +92,8 @@ class Geometry:
 
     @property
     def pack_gqa_requires_divisible(self):
-        # The D128 flavor packs the whole group when it fits the Q tile; the rows past (128 // G) * G stay dead.
-        return self.d_flavor != 128
+        # The D64 and D128 flavors pack the whole group when it fits the Q tile; the rows past (128 // G) * G stay dead.
+        return self.d_flavor not in (64, 128)
 
     def canonical_knobs(self, knobs):
         return replace(
@@ -136,25 +136,12 @@ def small_geometry(facts, knobs, *, d_flavor=None):
     split_on = knobs is not None and (knobs.split_kv or 1) > 1
     ragged_q = bool(facts.thd and facts.has_paged_kv and facts.s_q == 1)
     dsm_cluster = bool(
-        knobs is not None
-        and knobs.cluster_reduce
-        and split_on
-        and d_flavor == 128
-        and not ragged_q
-        and dsm_cluster_enabled_for_cc(facts.device_cc)
+        knobs is not None and knobs.cluster_reduce and split_on and d_flavor == 128 and not ragged_q and dsm_cluster_enabled_for_cc(facts.device_cc)
     )
-    early_q = facts.device_cc in ((10, 0), (10, 3)) and (
-        not facts.thd or dsm_cluster or (facts.device_cc == (10, 0) and d_flavor == 128 and split_on)
-    )
+    early_q = facts.device_cc in ((10, 0), (10, 3)) and (not facts.thd or dsm_cluster or (facts.device_cc == (10, 0) and d_flavor == 128 and split_on))
     # K/V side scales (NVFP4 block scales, per-key scales) keep the compile-time split count: _host_split binds no scale pointers.
     side_scales = facts.kv_block_descale_k_t is not None or facts.kv_descale_token_head
-    runtime_split = (
-        facts.device_cc in ((10, 0), (10, 3))
-        and d_flavor == 128
-        and split_on
-        and not side_scales
-        and ((facts.thd and not ragged_q) or dsm_cluster)
-    )
+    runtime_split = facts.device_cc in ((10, 0), (10, 3)) and d_flavor == 128 and split_on and not side_scales and ((facts.thd and not ragged_q) or dsm_cluster)
     device_split = runtime_split and not dsm_cluster and bool(knobs is not None and knobs.split_kv_runtime)
     return Geometry(
         d_flavor=d_flavor,

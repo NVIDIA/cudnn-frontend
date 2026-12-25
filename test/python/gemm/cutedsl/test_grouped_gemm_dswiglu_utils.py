@@ -766,15 +766,26 @@ def allocate_dglu_h_tensors(tensor_m: int, n: int, d_dtype: torch.dtype, sf_vec_
 
 
 def check_ref_dglu_h(inputs: Dict[str, Any], outputs: Dict[str, Any], cfg: Dict[str, Any], atol: float = 1e-1, rtol: float = 1e-2) -> None:
-    """Check h = prob * silu(beta * gate) * (beta * up) against the reference quantization of D_col: one scale per
-    32-row block of a column (compared exactly), each expert's scales in the scale-factor layout of an (n, expert rows)
-    operand, and the codes within FP8 rounding."""
+    """Reconstruct the selected activation and check the per-expert column scales and codes."""
     rows, n = inputs["valid_m"], cfg["n"]
     group_rows = inputs["aligned_group_m_list"]
-    beta = inputs["beta_tensor"].repeat_interleave(torch.tensor(group_rows, device=inputs["beta_tensor"].device)).view(rows, 1, 1)
     c = inputs["c_tensor"][:rows, :, 0].float().view(rows, n // 32, 2, 32)
-    gate, up = c[:, :, 0] * beta, c[:, :, 1] * beta
-    h = (gate * torch.sigmoid(gate) * up * inputs["prob_tensor"][:rows].view(rows, 1, 1)).reshape(rows, n)
+    gate, up = c.unbind(2)
+    if cfg.get("act_func") == "dgeglu":
+        gate = gate.clamp(max=cfg["glu_clamp_max"])
+        up = up.clamp(min=cfg["glu_clamp_min"], max=cfg["glu_clamp_max"])
+        activation = gate * torch.sigmoid(cfg["geglu_alpha"] * gate) * (up + cfg["linear_offset"])
+    else:
+        beta = inputs["beta_tensor"].repeat_interleave(torch.tensor(group_rows, device=inputs["beta_tensor"].device)).view(rows, 1, 1)
+        gate, up = gate * beta, up * beta
+        if cfg.get("act_func") == "dsituglu":
+            b1, b2 = cfg["situ_beta1"], cfg["situ_beta2"]
+            activation = b1 * torch.tanh(gate / b1) * torch.sigmoid(gate) * (b2 * torch.tanh(up / b2))
+        else:
+            activation = gate * torch.sigmoid(gate) * up
+    h = activation.reshape(rows, n)
+    if inputs["prob_tensor"] is not None:
+        h = h * inputs["prob_tensor"][:rows].view(rows, 1)
     norm_const = inputs["norm_const_tensor"][0].item()
     sf_ref, h_ref = compute_reference_row_quant(h.t().contiguous().unsqueeze(-1), cfg["d_dtype"], cfg["sf_dtype"], cfg["sf_vec_size"], norm_const)
     # Both scale layouts to (n, rows / 32): the reference's for the whole (n, rows) operand, the kernel's per expert.

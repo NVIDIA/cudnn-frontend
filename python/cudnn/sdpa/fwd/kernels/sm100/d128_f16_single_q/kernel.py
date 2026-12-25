@@ -335,6 +335,7 @@ PACKED_HEADS_PER_KV = CFG.QH_PER_KH // HEADS_PER_TILE if CFG.PACK_GQA else 1
 # fills LIVE_Q_ROWS, the tail is zeroed once, and no per-row store reads it.
 LIVE_Q_ROWS = TOKENS_PER_TILE * HEADS_PER_TILE
 CGA_TOKENS = CFG.TILES_Q * TOKENS_PER_TILE * CFG.CTA_MMA
+# With dead tail rows the THD launch counts units of CGA_TOKENS tokens per packed head (api_dsl._thd_unit_geometry).
 THD_UNIT_TOKENS = CGA_TOKENS if LIVE_Q_ROWS < CFG.TILE_M else 0
 qTmaTransactionBytes = LIVE_Q_ROWS * CFG.TILE_K * CFG.BPE
 
@@ -3328,30 +3329,29 @@ def _softmax_warp_group(
                     **({"th": th} if TH_KV else {}),
                 )
         else:
-            if cutlass.const_expr((CFG.MASK_FLAGS & MASK_SWA) != 0):
-                for kv_loop in cutlass.range(bounds.left, bounds.unmasked_lo, 1, unroll=1):
-                    total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
-                        True,
-                        kv_loop,
-                        tmem_ptr_i32,
-                        bars,
-                        q_abs,
-                        eff_seqlen_kv,
-                        eff_seqlen_q,
-                        scale_log2,
-                        total_max,
-                        total_max_safe,
-                        total_sum,
-                        s_idx,
-                        s_phase,
-                        stat_empty_phase,
-                        leader_cta_id,
-                        warp_w,
-                        sAlpha,
-                        kv_left=bounds.left,
-                        sBiX=sBiX,
-                        **({"th": th} if TH_KV else {}),
-                    )
+            for kv_loop in cutlass.range(bounds.left, bounds.unmasked_lo, 1, unroll=1):
+                total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
+                    True,
+                    kv_loop,
+                    tmem_ptr_i32,
+                    bars,
+                    q_abs,
+                    eff_seqlen_kv,
+                    eff_seqlen_q,
+                    scale_log2,
+                    total_max,
+                    total_max_safe,
+                    total_sum,
+                    s_idx,
+                    s_phase,
+                    stat_empty_phase,
+                    leader_cta_id,
+                    warp_w,
+                    sAlpha,
+                    kv_left=bounds.left,
+                    sBiX=sBiX,
+                    **({"th": th} if TH_KV else {}),
+                )
             for kv_loop in cutlass.range(bounds.unmasked_lo, bounds.unmasked_hi, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
                     False,
