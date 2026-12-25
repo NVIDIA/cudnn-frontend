@@ -187,46 +187,6 @@ FROST serves `sdpa` / `sdpa_backward` through python engines (`sdpa_fwd_prefill_
       - A `dropout scale` tensor to adjust remaining weights, typically $1 / (1 - \text{dropout probability})$.
 6. Stats from fprop is supported (Max, Sum). In addition QKClip required for KimiK2, Qwen are also supported optionally.
 
-## Benchmarks
-
-To run the sdpa benchmarks, refer to [benchmarks/sdpa](https://github.com/NVIDIA/cudnn-frontend/blob/main/benchmark/attention_training/README.md) folder. Current results:
-
-### GB200 - Llama 3.1 Causal (top_left)
-![Llama 3.1 Causal on GB200](../../benchmark/attention_training/results/llama3.1/gb200/llama3.1_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB200 GPU
-
-### GB200 - Llama 3.1 Non-Causal (no_mask)
-![Llama 3.1 Non-Causal on GB200](../../benchmark/attention_training/results/llama3.1/gb200/llama3.1_no_mask.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=False`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB200 GPU
-
-### GB200 - DeepSeek V3 Causal (top_left)
-![DeepSeek V3 Causal on GB200](../../benchmark/attention_training/results/dsv3/gb200/dsv3_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=128; num_kv_heads=128; head_dim_qk=192; head_dim_vo=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB200 GPU
-
-### GB300 - Llama 3.1 Causal (top_left)
-![Llama 3.1 Causal on GB300](../../benchmark/attention_training/results/llama3.1/gb300/llama3.1_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB300 GPU
-
-### GB300 - Llama 3.1 Non-Causal (no_mask)
-![Llama 3.1 Non-Causal on GB300](../../benchmark/attention_training/results/llama3.1/gb300/llama3.1_no_mask.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=False`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB300 GPU
-
-### GB300 - DeepSeek V3 Causal (top_left)
-![DeepSeek V3 Causal on GB300](../../benchmark/attention_training/results/dsv3/gb300/dsv3_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=128; num_kv_heads=128; head_dim_qk=192; head_dim_vo=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB300 GPU
-
 ## API
 ### SDPA FP16/BF16 Forward 
 
@@ -532,7 +492,7 @@ significant bits, so the widening into the 16-bit MMA is exact.
 Per-(token, KV head) scales follow FlashInfer's `e4m3kv_th` term. The score of key k is multiplied by its K scale
 before the mask and the maximum. Its probability is multiplied by its V scale before the cast to the PV operand. The
 row sum uses the unscaled probabilities. Block scales and per-key scales serve dense K / V under dense or padded Q, and
-paged K / V under dense, padded or THD Q. On SM90, SM100, SM103 and (batch-invariant class) SM107, per-key scales also serve ragged (non-paged THD) K / V under
+paged K / V under dense, padded or THD Q. On SM90, SM100, SM103 and (batch-invariant class) SM107, per-key scales at D64 and D128 also serve ragged (non-paged THD) K / V under
 THD Q: each scale tensor carries its K / V tensor's ragged offset tensor (the same tensor, addressing the same token rows),
 so a sequence's scales start at its K / V token origin. The K / V buffers must bind at their declared token stride. Block
 scales over ragged K / V are refused.
@@ -542,8 +502,8 @@ there is no separate scaling pass. Descales need a static `attn_scale` (not a te
 forward only. Every rule in the table is checked in one place, at `validate()`, and a violation is refused with an error
 that names the operand. The cuDNN backend does not take descales on this path. Today the FROST SM100 / SM103 single-Q
 row and the batch-invariant class (engine 20572; at D256 engines 20573 for decode and 20574, FP8 K/V with per-tensor
-descales, and 20574 also NVFP4 K/V with block scales; on SM107 engines 20577 and 20584 with the same limits, except
-NVFP4 K/V at D256) serve them; see the
+descales, and 20574 also per-(token, KV head) descales and NVFP4 K/V with block scales; on SM107 engines 20577 and 20584
+with the same limits, except per-(token, KV head) descales and NVFP4 K/V at D256) serve them; see the
 [SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md) and the
 [SM107 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm107.md).
 
@@ -558,9 +518,10 @@ of key ranges. A query with no visible key follows the empty-row convention (`O 
 
 The mask never narrows the KV walk: a row walks the tiles its causal and padding bounds give it, so a mask equal to the
 causal pattern stores the causal graph's bits. The cuDNN backend has no field for `key_mask`; the SM100 / SM103
-batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572, 20573 and 20578) serves it over dense or padded queries,
-engine 20572 at D64 / D128 also over THD (ragged) queries; on SM107 engine 20577 serves it at D64 / D128 over dense, padded or
-THD queries and engines 20585 and 20586 serve it as 20573 and 20578 do, and any other graph that binds it is unsupported rather than
+batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572, 20573, 20574 and 20578) serves it over dense or padded
+queries with FP16 / BF16 K/V, engines 20572 (D64 / D128) and 20574 (D256, the fused fold) also over THD (ragged) queries;
+on SM107 engine 20577 serves it at D64 / D128 over dense, padded or THD queries and engines 20585 and 20586 serve it as
+20573 and 20578 do, and any other graph that binds it is unsupported rather than
 silently unmasked. Under THD queries the mask keeps its padded $(B, 1, S_q, W)$ form, with $S_q$ the declared maximum query
 length: row $(b, s)$ is request $b$'s query token $s$, and the rows past a request's length are never read.
 
@@ -1471,6 +1432,7 @@ Returns:
 - Dropout in FP8 backward needs per-tensor scaling (`sdpa_fp8_backward`), a custom dropout mask passed as `dropout=(mask, scale, scale_inv)`, and SM100, SM103 or SM107. `scale_inv` is required although the custom-mask graph does not read it. Bottom-right causal masking does not combine with dropout. A dropout probability above 0, a custom mask on any other architecture, or any dropout in `sdpa_mxfp8_backward` declines with `GRAPH_NOT_SUPPORTED`.
 - Only causal masking is supported.
 - Requires explicit scale/descale tensors for all FP8 inputs and outputs.
+- `use_deterministic_algorithm=True` on compute capability 10.x (cuDNN 9.19 or newer, no dropout probability) admits only the backend's deterministic bprop configuration; when the backend does not serve it, the graph declines with `GRAPH_NOT_SUPPORTED`. An `(engine_id, knobs)` record replayed with `create_execution_plan` meets the same admission: any other engine or knob value, or a record that omits one of that configuration's knobs, declines. On other architectures the backend FP8 backward accumulates dQ atomically, so a deterministic request declines there. Left at `False`, the request constrains nothing: the deterministic configuration and the backend's other configurations are all candidates, ordered by measured speed, and for MXFP8 and D192/V128 the deterministic configuration is the only backend plan. On a ragged (THD) layout with an FP16/BF16 dQ the deterministic configuration is the only one admitted, because the other configurations leave dQ multiplied by `scale_dP` there (cuDNN 9.24 to 9.30). A custom dropout mask is served only by the non-deterministic configurations, so it declines with `use_deterministic_algorithm=True` or with a ragged FP16/BF16 dQ.
 
 #### Tensors
 
@@ -1607,7 +1569,7 @@ g.execute({Q: q, K: k, V: v, O: o}, workspace, **overrides)
 
 ### Boundaries
 
-Measured on an L20 (SM89), cuDNN 9.26, FP16, `B=1 H=4 D=64`, plan
+On an SM89 part with cuDNN 9.26, FP16, `B=1 H=4 D=64`, plan
 `eng8_k24=1_k27=0_k38=0_k40=3_k41=1` for prefill and
 `eng8_k24=1_k27=0_k38=0_k40=2_k41=1` for decode. Buffers cover the declared
 extent, or the larger override for the explicitly oversized probe:
@@ -1701,76 +1663,3 @@ FROST plans: fprop is bitwise repeatable on every architecture; `use_determinist
 ### cuDNN Flex Attention API
 
 SDPA forward operations accept `set_score_mod`, and SDPA backward operations accept both `set_score_mod` and `set_score_mod_bprop`, which allow modification of the attention score matrix and its backward propagation. These functions can be used to program a sub-graph of pointwise operations that can subsequently be used to program the score modifier. Note that this function usage is mutually exclusive to the usage of ready made options. Also, note that the graph argument in the score_mod function is not the same as the sdpa graph. So, any tensor to be passed as input to the score-mod sub-graph must first be registered with main graph and subsequently passed as argument to the score_mod function. The SDPA operation also now accepts the function `set_block_mask`, which applies a block mask to the score matrix. The implementation assumes a 128 x 128 block size.
-
-## cuDNN Version History for SDPA
-
-This section documents features and fixes introduced in each cuDNN version for SDPA operations.
-
-### Version 9.21.0
-- `set_unfuse_fma` / `unfuse_fma` support for Unified SDPA forward on SM100
-
-### Version 9.19.0
-- FP8 deterministic algorithm support on Blackwell
-- d_qk=192 with d_v=128 support for FP8
-
-### Version 9.18.0
-- THD/Ragged support on Ampere and Ada (SM80/SM89)
-- Deterministic algorithm on Blackwell for FP16/BF16
-
-### Version 9.15.0
-- Padding mask support for Unified SDPA
-- Paged attention inputs for Unified SDPA
-
-### Version 9.14.0
-- Block mask support for Unified SDPA
-- **Known Issue**: Non-causal + s_kv > 1024 + sliding window may have issues
-
-### Version 9.13.0
-- Unified SDPA implementation (requires 9.13.1)
-- FP8 output in FP16/BF16 format on Blackwell
-- Sink token support
-
-### Version 9.11.0
-- DeepSeek configuration (d_qk=192, d_v=128) backward on Hopper
-- Blackwell backward support with d_qk=192
-
-### Version 9.10.2
-- Paged attention with packed page tables
-
-### Version 9.10.0/9.10.1
-- **Known Issues**: General stability issues - recommend using 9.10.2+
-
-### Version 9.9.0
-- Various head dimension expansions for decode mode
-
-### Version 9.7.0
-- Bottom-right causal masking for FP8 (SM100+)
-- Paged + ragged combination support
-
-### Version 9.6.0
-- GQA with ragged offset support
-- Bottom-right causal mask seqlen flexibility
-
-### Version 9.5.0
-- Paged attention support
-- dBias with variable sequence lengths
-
-### Version 9.3.0
-- Bottom-right causal masking for FP16/BF16
-- **Minimum recommended version for new deployments**
-
-### Version 9.2.0
-- Sliding window attention
-
-### Version 9.1.0
-- FP8 SDPA support (Hopper+)
-
-### Version 9.0.0
-- Sequence length flexibility (s_q, s_kv not required to be multiples of 64)
-
-### Version 8.9.6
-- Padding mask, ALiBi mask support
-- Bias mask support
-
-### Version 8.9.3
-- Initial SDPA support (SM80+)

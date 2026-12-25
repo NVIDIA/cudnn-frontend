@@ -19,11 +19,24 @@ One call serves every shape.  Per token, with ``H = heads``::
 
 A slot is one row of three caller-owned buffers: the fp32 ``state`` pool and the ``open_chunk`` buffer of
 :func:`cudnn.linear_attention.gated_delta_product` (interchangeable with that op's), and ``conv_state``
-``[n_slots, 3, 704 H]`` bf16, the sequence's last three convolution inputs.  ``positions[i]`` is the number of tokens
+``[n_slots, 3 + num_spec_tokens, 704 H]`` bf16, the sequence's last convolution inputs (three, and the drafts' of a
+window call; ``num_spec_tokens`` is read from the buffer, 0 to 20).  ``positions[i]`` is the number of tokens
 sequence ``i`` has consumed; at 0 the sequence starts from a zero state and whatever its slot held is ignored (the
 block zeroes the slot's ``state`` row, where the op would take it as the caller's initial state).  The recurrence's guards apply: a position that
 does not match the slot, a slot outside the pool or one that two sequences of a call name gives NaN rows for that
 sequence and leaves the slot refused until a call at position 0.
+
+A call with ``num_accepted_tokens`` (int32 ``[sequences]``, as in the fused GDN verify step) is a window call of
+speculative decoding: each sequence's next token and drafts behind it.  The slot's next window call names how many of
+those tokens are kept, the first included, and starts at the window's position plus that count; behind a call without
+``num_accepted_tokens`` the count is 1.  It drops what the slot holds behind its position and runs its own tokens from
+there, so the kept tokens' bytes are those of any other cut of the sequence.  Drafts stay droppable while their
+64-token block is open (:func:`cudnn.linear_attention.gated_delta_product_window_limit`) and while ``conv_state``
+holds their inputs (``num_spec_tokens`` of them); a call that starts further back, or whose count does not lead to
+its position, is refused like a position that does not match.  A window call of few tokens steps them one by one from its
+position; a longer one replays the open block (same bytes).  A window call runs inside a sequence's first 8192 tokens,
+on ``open_chunk`` rows of the default size: rows of the ``long_sequences`` size are refused by name (``ValueError``),
+and a window that would pass token 8192 is refused like a position that does not match.
 
 A call on slots launches ``pre`` (the prep and restart thread blocks), the recurrence (the op's slot forward, which allocates
 its output and workspace through torch as it always does) and ``post`` (the norm and convolution-state thread blocks),
@@ -40,8 +53,8 @@ of a stateless call reads ``cu_seqlens``).
 No DSL import at module level: the kernels are imported inside :meth:`GdpBlockFused.compile`, behind the version and
 architecture gates.  The binding checks (:func:`check_binding`) run before every compile and every launch.
 
-Not served (typed declines): an odd head count or one outside 2 .. 80, a part outside compute capability 10.x, the
-speculative window, the output mask, a quantized output, the backward of a call on slots.
+Not served (typed declines): an odd head count or one outside 2 .. 80, a part outside compute capability 10.x, a
+``conv_state`` of more than 23 rows, the output mask, a quantized output, the backward of a call on slots.
 
 A call without the slot operands is stateless (whole sequences from a zero state, the same bytes); with grad enabled
 it carries a backward whose gradients are those of :func:`torch_block`.  ``saved=`` hands such a call a caller-owned
@@ -59,6 +72,7 @@ from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler
 NAME = "the fused GDP block"
 KEY_DIM, VALUE_DIM, STEPS, TAPS = 128, 64, 3, 4
 MIN_HEADS, MAX_HEADS = 2, 80
+MAX_SPEC_TOKENS = 20  # drafts of a window call whose inputs a slot's conv_state can hold
 SUPPORTED_CC_RANGES = ((100, 109),)
 SUPPORTED_CC_TEXT = "10.x (SM100-class)"
 DSL_FLOOR = (4, 8, 0)
@@ -79,6 +93,15 @@ def row_channels(heads: int) -> int:
 def out_channels(heads: int) -> int:
     """Columns of ``out``."""
     return heads * VALUE_DIM
+
+
+def conv_state_rows(num_spec_tokens: int = 0) -> int:
+    """Rows of a slot's ``conv_state`` that serve window calls of up to ``num_spec_tokens`` drafts (0: no window)."""
+    if isinstance(num_spec_tokens, bool) or not isinstance(num_spec_tokens, int):
+        raise ValueError(f"{NAME}: num_spec_tokens must be an int, got {num_spec_tokens!r}")
+    if not 0 <= num_spec_tokens <= MAX_SPEC_TOKENS:
+        raise NotImplementedError(f"{NAME} serves window calls of 0 to {MAX_SPEC_TOKENS} drafts, got num_spec_tokens = {num_spec_tokens}")
+    return TAPS - 1 + num_spec_tokens
 
 
 def validate_heads(heads) -> int:
@@ -129,7 +152,21 @@ def _rows_ok(t, width: int) -> bool:
 
 
 def check_binding(
-    heads, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out, device=None
+    heads,
+    x,
+    cu_seqlens,
+    conv_weight,
+    a_log,
+    dt_bias,
+    norm_weight,
+    state,
+    open_chunk,
+    conv_state,
+    state_indices,
+    positions,
+    out,
+    device=None,
+    num_accepted_tokens=None,
 ) -> Tuple[int, int]:
     """The binding checks, run before every compile and every launch: ``TypeError`` for a non-tensor or a dtype,
     ``ValueError`` for a device, shape, stride, alignment or an overlap of a written buffer, ``NotImplementedError``
@@ -147,9 +184,13 @@ def check_binding(
     stateless = all(tensors[name] is None for name in SLOT_NAMES)
     if stateless:
         tensors = {name: t for name, t in tensors.items() if name not in SLOT_NAMES}
+        if num_accepted_tokens is not None:
+            raise TypeError(f"{NAME}: num_accepted_tokens are the counts of a window call on slots; a stateless call takes none")
     elif any(tensors[name] is None for name in SLOT_NAMES):
         missing = next(name for name in SLOT_NAMES if tensors[name] is None)
         raise TypeError(f"{NAME}: a call on slots takes all of {', '.join(SLOT_NAMES)} and a stateless call none of them; {missing} is missing")
+    if num_accepted_tokens is not None:
+        tensors["num_accepted_tokens"] = num_accepted_tokens
     for name, t in tensors.items():
         if not isinstance(t, torch.Tensor):
             raise TypeError(f"{NAME}: {name} must be a torch.Tensor, got {type(t).__name__}")
@@ -164,7 +205,7 @@ def check_binding(
     bf16, fp32, ints = (torch.bfloat16,), (torch.float32,), (torch.int32, torch.int64)
     dtypes = dict(
         x=bf16, conv_weight=bf16, norm_weight=bf16, conv_state=bf16, out=bf16, A_log=fp32, dt_bias=fp32, state=fp32,
-        open_chunk=(torch.uint8,), cu_seqlens=ints, state_indices=ints, positions=ints,
+        open_chunk=(torch.uint8,), cu_seqlens=ints, state_indices=ints, positions=ints, num_accepted_tokens=(torch.int32,),
     )  # fmt: skip
     for name, allowed in dtypes.items():
         if name in tensors and tensors[name].dtype not in allowed:
@@ -173,10 +214,13 @@ def check_binding(
     if x.dim() != 2 or x.shape[0] < 1 or x.shape[1] != row:
         raise ValueError(f"{NAME}: x must be [tokens, {row}] with at least one token ({heads} heads); got {tuple(x.shape)}")
     tokens = int(x.shape[0])
+    if tokens * STEPS * heads * KEY_DIM >= 1 << 31:
+        most = ((1 << 31) - 1) // (STEPS * heads * KEY_DIM)
+        raise ValueError(f"{NAME}: a call holds at most {most} tokens at {heads} heads (its k rows are addressed by element in 31 bits); got {tokens}")
     if cu_seqlens.dim() != 1 or cu_seqlens.shape[0] < 2:
         raise ValueError(f"{NAME}: cu_seqlens must be [sequences + 1] with at least one sequence; got {tuple(cu_seqlens.shape)}")
     seqs = int(cu_seqlens.shape[0]) - 1
-    for name in ("state_indices", "positions"):
+    for name in ("state_indices", "positions", "num_accepted_tokens"):
         if name in tensors and tuple(tensors[name].shape) != (seqs,):
             raise ValueError(f"{NAME}: {name} must be [sequences] = [{seqs}]; got {tuple(tensors[name].shape)}")
     if conv_weight.numel() != conv * TAPS or conv_weight.shape[0] != conv or conv_weight.shape[-1] != TAPS:
@@ -190,15 +234,26 @@ def check_binding(
         slots = int(state.shape[0])
         if slots < 1:
             raise ValueError(f"{NAME}: the slot pool must hold at least one slot; state has {slots} rows")
-        if conv_state.dim() != 3 or tuple(conv_state.shape) != (slots, TAPS - 1, conv):
+        if conv_state.dim() != 3 or conv_state.shape[0] != slots or conv_state.shape[2] != conv or conv_state.shape[1] < TAPS - 1:
             raise ValueError(
-                f"{NAME}: conv_state must be [n_slots, {TAPS - 1}, {conv}] = [{slots}, {TAPS - 1}, {conv}] (one row per state pool row); got {tuple(conv_state.shape)}"
+                f"{NAME}: conv_state must be [n_slots, {TAPS - 1} + num_spec_tokens, {conv}] with n_slots = {slots} (one row per state pool row); "
+                f"got {tuple(conv_state.shape)}"
+            )
+        if conv_state.shape[1] > TAPS - 1 + MAX_SPEC_TOKENS:
+            raise NotImplementedError(
+                f"{NAME} serves window calls of 0 to {MAX_SPEC_TOKENS} drafts: conv_state holds at most {TAPS - 1 + MAX_SPEC_TOKENS} rows per slot, "
+                f"got {int(conv_state.shape[1])}"
             )
         if open_chunk.dim() != 2 or open_chunk.shape[0] != slots:
             raise ValueError(f"{NAME}: open_chunk must be [n_slots, open_chunk_size] with n_slots = {slots}; got {tuple(open_chunk.shape)}")
+        if num_accepted_tokens is not None:
+            from .common.gdp_slot import WINDOW_LONG_ROWS, slot_tables
+
+            if open_chunk.shape[1] == slot_tables(heads, heads, heads, True).size:
+                raise ValueError(f"{NAME}: {WINDOW_LONG_ROWS}")
     if tuple(out.shape) != (tokens, width):
         raise ValueError(f"{NAME}: out must be [tokens, {width}] = [{tokens}, {width}]; got {tuple(out.shape)}")
-    for name in ("conv_weight", "A_log", "dt_bias", "norm_weight", "out", "cu_seqlens", "state_indices", "positions"):
+    for name in ("conv_weight", "A_log", "dt_bias", "norm_weight", "out", "cu_seqlens", "state_indices", "positions", "num_accepted_tokens"):
         if name in tensors and not tensors[name].is_contiguous():
             raise ValueError(f"{NAME}: {name} must be contiguous; got strides {tuple(tensors[name].stride())}")
     if not _rows_ok(x, row):
@@ -232,12 +287,12 @@ def check_binding(
     return tokens, seqs
 
 
-def check_support(heads, *operands, device=None, device_cc=None) -> Tuple[int, int]:
+def check_support(heads, *operands, device=None, device_cc=None, num_accepted_tokens=None) -> Tuple[int, int]:
     """:func:`check_binding` plus the architecture gate (``NotImplementedError`` for operands off a CUDA device or a
     part the block does not serve).  ``device_cc`` overrides the compute-capability probe (tests)."""
     import torch
 
-    shape = check_binding(heads, *operands, device=device)
+    shape = check_binding(heads, *operands, device=device, num_accepted_tokens=num_accepted_tokens)
     dev = operands[0].device
     if device_cc is None and dev.type != "cuda":
         raise NotImplementedError(f"{NAME} serves CUDA tensors only; the operands are on {dev}")
@@ -372,10 +427,25 @@ def _bump_each(rows) -> None:
 
 @cpp_launched
 def block_call(
-    x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out, heads: int, device_index: int
+    x,
+    cu_seqlens,
+    conv_weight,
+    a_log,
+    dt_bias,
+    norm_weight,
+    state,
+    open_chunk,
+    conv_state,
+    state_indices,
+    positions,
+    out,
+    heads: int,
+    device_index: int,
+    num_accepted_tokens=None,
 ):
     """One call of the block on the current stream of device ``device_index``; returns ``out``.  Everything it does
-    follows from its arguments' metadata, so the C++ launcher replays a signature's later calls."""
+    follows from its arguments' metadata, so the C++ launcher replays a signature's later calls.  ``num_accepted_tokens``
+    makes it a window call."""
     import torch
 
     from cudnn.linear_attention.ops.gdp import run_gdp_fwd
@@ -385,19 +455,23 @@ def block_call(
         _phase.at = "checks"
     device = torch.device("cuda", device_index) if device_index >= 0 else torch.device("cpu")
     operands = (x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
-    tokens, _ = check_binding(heads, *operands, device=device)
+    window = num_accepted_tokens is not None
+    tokens, seqs = check_binding(heads, *operands, device=device, num_accepted_tokens=num_accepted_tokens)
     if (device_index, heads) not in _served:
-        check_support(heads, *operands, device=device)
+        check_support(heads, *operands, device=device, num_accepted_tokens=num_accepted_tokens)
         msg = _dsl_error(torch.cuda.get_device_capability(device))
         if msg is not None:
             raise NotImplementedError(msg)
         _served.add((device_index, heads))
     from .kernel import gdp_block_f16 as kernels
 
+    cu_safe = torch.empty(cu_seqlens.shape[0], dtype=torch.int32, device=device)
+    # the counts the recurrence checks: the caller's, or 0 where conv_state does not reach back to the position
+    kept = torch.empty(seqs, dtype=torch.int32, device=device) if window else cu_safe
     buffers = dict(
         x=x, cu_seqlens=cu_seqlens, positions=positions, state_indices=state_indices, conv_weight=conv_weight, conv_state=conv_state,
         a_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight, out=out, state=state, o=out,
-        cu_safe=torch.empty(cu_seqlens.shape[0], dtype=torch.int32, device=device),
+        cu_safe=cu_safe, open_chunk=open_chunk, accepted=num_accepted_tokens if window else cu_safe, kept=kept,
         q=torch.empty(tokens, heads, KEY_DIM, dtype=torch.bfloat16, device=device),
         k=torch.empty(tokens * STEPS, heads, KEY_DIM, dtype=torch.bfloat16, device=device),
         v=torch.empty(tokens * STEPS, heads, VALUE_DIM, dtype=torch.bfloat16, device=device),
@@ -406,9 +480,11 @@ def block_call(
     )  # fmt: skip
     rows = (buffers["q"], buffers["k"], buffers["v"], buffers["gate"], buffers["beta"])
     # the op's own checks of its slot operands, in front of the first launch: a call it would decline writes no slot
-    check_open_chunk(open_chunk, positions, *rows, state, state_indices, STEPS, False, (("cu_seqlens", cu_seqlens),))
+    check_open_chunk(
+        open_chunk, positions, *rows, state, state_indices, STEPS, False, (("cu_seqlens", cu_seqlens), ("num_accepted_tokens", num_accepted_tokens))
+    )
     stream = torch.cuda.current_stream(device).cuda_stream
-    compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream)
+    compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream, window=window)
     _phase.at = "launch"
     kernels.run_pre(compiled, buffers, heads=heads, stream=stream)  # also the offsets everything behind it reads
     # what gated_delta_product(..., call_invariant=True, state_indices=, open_chunk=, positions=) runs under its custom op
@@ -416,6 +492,7 @@ def block_call(
         q=rows[0], k=rows[1], v=rows[2], g=rows[3], beta=rows[4], cu_seqlens=buffers["cu_safe"], num_householder=STEPS, scale=KEY_DIM**-0.5,
         initial_state=state, batch_invariant=True, gate_domain="linear", output_final_state=True, final_state_out=state,
         state_indices=state_indices, call_invariant=True, open_chunk=open_chunk, positions=positions,
+        num_accepted_tokens=kept if window else None,
     )[0]  # fmt: skip
     kernels.run_post(compiled, buffers, heads=heads, stream=stream)
     return out
@@ -472,7 +549,8 @@ def stateless_buffers(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, o
         rows.update((name, torch.empty(shape, dtype=dtype, device=device)) for name, (shape, dtype) in list(saved_shapes(heads, tokens).items())[:5])
     return dict(
         x=x, cu_seqlens=cu_seqlens, conv_weight=conv_weight, a_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight, out=out, o=out,
-        positions=rows["cu_safe"], state_indices=rows["cu_safe"], conv_state=rows["q"], state=rows["gate"], **rows,
+        positions=rows["cu_safe"], state_indices=rows["cu_safe"], conv_state=rows["q"], state=rows["gate"],
+        open_chunk=rows["cu_safe"], accepted=rows["cu_safe"], kept=rows["cu_safe"], **rows,
     )  # fmt: skip
 
 
@@ -575,6 +653,12 @@ class GdpBlockFused:
         self.row_channels = row_channels(self.heads)
         self.out_channels = out_channels(self.heads)
 
+    @staticmethod
+    def conv_state_rows(num_spec_tokens: int = 0) -> int:
+        """Rows per slot of a ``conv_state`` that serves window calls of up to ``num_spec_tokens`` drafts (0 to 20): three
+        more.  With 0 the slots serve prefill and decode only."""
+        return conv_state_rows(num_spec_tokens)
+
     def _stateless_out(self, x):
         """The ``out`` a stateless call allocates for ``x``."""
         import torch
@@ -623,6 +707,7 @@ class GdpBlockFused:
         positions=None,
         out=None,
         saved=None,
+        num_accepted_tokens=None,
     ) -> None:
         """Validate (typed declines, on every call), gate the DSL and compile the block's two launches for the operands'
         dtypes.  Launches nothing and writes no operand; the recurrence compiles on the first call of a shape, as the
@@ -639,7 +724,7 @@ class GdpBlockFused:
                 raise NotImplementedError(f"{NAME}: saved is written by a stateless call only; a call on slots keeps no intermediate rows")
             check_binding(self.heads, *operands, device=self.device)
             self._saved_rows(saved, operands)
-        check_support(self.heads, *operands, device=self.device)
+        check_support(self.heads, *operands, device=self.device, num_accepted_tokens=num_accepted_tokens)
         msg = _dsl_error(torch.cuda.get_device_capability(self.device))
         if msg is not None:
             raise NotImplementedError(msg)
@@ -651,16 +736,19 @@ class GdpBlockFused:
             v=torch.empty(STEPS, h, VALUE_DIM, dtype=torch.bfloat16, device=self.device), gate=torch.empty(1, h, device=self.device), beta=torch.empty(STEPS, h, device=self.device),
             cu_safe=torch.empty(cu_seqlens.shape[0], dtype=torch.int32, device=self.device),
         )  # fmt: skip
+        window = num_accepted_tokens is not None
         buffers = dict(
             x=x, cu_seqlens=cu_seqlens, positions=positions, state_indices=state_indices, conv_weight=conv_weight, conv_state=conv_state,
-            a_log=A_log, dt_bias=dt_bias, norm_weight=norm_weight, out=out, state=state, o=out, **rows,
+            a_log=A_log, dt_bias=dt_bias, norm_weight=norm_weight, out=out, state=state, o=out, open_chunk=open_chunk,
+            accepted=num_accepted_tokens if window else rows["cu_safe"], kept=rows["cu_safe"], **rows,
         )  # fmt: skip
         stateless = state is None
         if stateless:
             read = [t.detach() for t in (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight)]
             buffers = stateless_buffers(*read, out, h, 1, self.device)
         with device_context(self.device):
-            kernels.build_block(buffers, heads=h, device=self.device_index, stream=torch.cuda.current_stream(self.device).cuda_stream, stateless=stateless)
+            stream = torch.cuda.current_stream(self.device).cuda_stream
+            kernels.build_block(buffers, heads=h, device=self.device_index, stream=stream, stateless=stateless, window=window)
 
     def __call__(
         self,
@@ -678,32 +766,37 @@ class GdpBlockFused:
         positions=None,
         out=None,
         saved=None,
+        num_accepted_tokens=None,
     ):
         """Run the block over the call's rows and return ``out``.  A call in which every sequence holds one token is a
         decode step, any other a prefill; both give a token the same bytes.  ``state``, ``open_chunk`` and
         ``conv_state`` rows of the named slots are updated in place.  Without the five slot operands the call is
         stateless: every sequence is whole and starts from a zero state, nothing is kept, and a token's bytes are those
         of the calls on slots.  ``saved`` (a stateless call only) is a caller-owned :class:`GdpBlockSaved` whose buffers
-        the same kernels write in place of their own: the call's intermediate rows, for a backward the caller runs."""
+        the same kernels write in place of their own: the call's intermediate rows, for a backward the caller runs.
+        ``num_accepted_tokens`` (a call on slots only; int32 ``[sequences]``) makes the call a window call: each sequence
+        starts that many tokens behind the first token of its slot's last window call (one behind the last token of any
+        other call), and what the slot held behind that position is dropped."""
         if state is not None:  # a call on slots
             operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
             if saved is not None:
                 raise NotImplementedError(f"{NAME}: saved is written by a stateless call only; a call on slots keeps no intermediate rows")
+            counts = () if num_accepted_tokens is None else (num_accepted_tokens,)
             _refuse_grad(operands)  # here as well: a signature's later calls skip the checks of block_call
             try:  # and the lazy negative bit, which the signature does not hold
-                lazy = any(map(self._is_neg, operands))
+                lazy = any(map(self._is_neg, operands + counts))
             except TypeError:
                 lazy = False  # an operand that is not a tensor: block_call declines it by name
             if lazy:
-                check_binding(self.heads, *operands, device=self.device)
+                check_binding(self.heads, *operands, device=self.device, num_accepted_tokens=num_accepted_tokens)
             if self.device_index < 0:  # the typed declines without the launcher, which needs a CUDA device for its key
-                check_support(self.heads, *operands, device=self.device)
+                check_support(self.heads, *operands, device=self.device, num_accepted_tokens=num_accepted_tokens)
                 raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
             written = (out, state, open_chunk, conv_state)
             _phase.at = None
             try:
                 with device_context(self.device_index):
-                    block_call(*operands, self.heads, self.device_index)
+                    block_call(*operands, self.heads, self.device_index, *counts)
             except BaseException:
                 if _wrote():  # a call its checks declined wrote nothing: graphs that saved these buffers stay valid
                     _bump_each(written)
@@ -718,8 +811,9 @@ class GdpBlockFused:
         if out is None:
             out = self._stateless_out(x)
         operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
-        if any(operand is not None for operand in operands[7:11]):
-            check_binding(self.heads, *operands, device=self.device)  # some slot operands without the others: declined by name
+        if any(operand is not None for operand in operands[7:11]) or num_accepted_tokens is not None:
+            # some slot operands without the others, or the counts of a window call without slots: declined by name
+            check_binding(self.heads, *operands, device=self.device, num_accepted_tokens=num_accepted_tokens)
         _refuse_lazy_negative((name, t) for name, t in zip(OPERAND_NAMES, operands) if isinstance(t, torch.Tensor))
         differentiated = torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in operands[:6])
         _refuse_out_grad(out)

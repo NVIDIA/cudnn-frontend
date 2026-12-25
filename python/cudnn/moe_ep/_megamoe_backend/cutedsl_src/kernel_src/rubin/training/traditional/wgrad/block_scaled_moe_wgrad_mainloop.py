@@ -27,7 +27,7 @@ from ......helpers.smem_workspace import SmemWorkspace
 from ......helpers.utils import round_up
 from ......quant_def import QuantKind
 from .....schedulers.base import SchedulerConsumer
-from ....custom_mix_cga_helpers import (
+from .....blackwell.custom_mix_cga_helpers import (
     PipelineTmaUmmaMixedCga,
     TmaAtomOrPair,
     bind_executable_tma_load_fields,

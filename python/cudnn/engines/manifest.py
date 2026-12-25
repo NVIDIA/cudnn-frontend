@@ -543,6 +543,15 @@ def graph_node_types(graph) -> frozenset:
     return frozenset(node.node_type.name for node in graph.nodes)
 
 
+def offered_engine_id(name: str) -> Optional[int]:
+    """The id engine ``name`` is offered under without a graph (an opt-in slot only when enabled), or None."""
+    for family in MANIFEST:
+        engine_id = family.offered_ids().get(name)
+        if engine_id is not None:
+            return engine_id
+    return None
+
+
 def family_for(graph) -> Optional[EngineFamily]:
     """The one family this graph belongs to, or None.
 

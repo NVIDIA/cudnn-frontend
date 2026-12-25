@@ -186,7 +186,7 @@ def _expected_workspace_bytes(
     s_kv_eff = s_kv if s_kv is not None else s_q
     skv_r = -(-s_kv_eff // 128) * 128
     delta_ws = ws_align(batch * h_q * sq_r * 4)
-    dbias_ws = ws_align(dbias_batch * h_q * s_q * s_kv_eff * 4) if dbias_batch else 0
+    dbias_ws = ws_align(dbias_batch * h_q * s_q * s_kv_eff * 4) if dbias_batch and dbias_batch != batch else 0
     # dk_ws/dv_ws GQA partials buffers in the io dtype (none carved for MHA, where the main kernel writes dk/dv directly)
     dkv_ws = 0
     if h_kv != h_q:
@@ -682,6 +682,7 @@ def test_sdpa_bwd_dsl_sm120_bias(mask: str):
 def test_sdpa_bwd_dsl_sm120_bias_features():
     """Bias composed with the other features."""
 
+    _run_case(batch=1, head_dim=64, bias=True)  # B=1: single-writer dBias, no accumulator ws or convert kernel
     _run_case(head_dim=64, bias=True, dbias=False)  # no dBias output requested
     _run_case(dtype=torch.bfloat16, head_dim=64, s_q=333, s_kv=467, bias=True)  # bf16 + partial tiles (bounds-checked red.add)
     _run_case(head_dim=64, bias=True, bias_dtype=torch.float32)  # fp32 bias/dBias: in-place accumulation, no cvt kernel or accumulator ws
@@ -707,38 +708,66 @@ def test_sdpa_bwd_dsl_sm120_bias_broadcast_det_rejected():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize(
+    ("head_dim", "dtype", "is_causal", "dbias_dtype"),
+    [
+        (64, torch.float16, False, torch.float16),
+        (128, torch.float16, False, torch.float16),
+        (128, torch.bfloat16, False, torch.bfloat16),
+        (128, torch.bfloat16, True, torch.bfloat16),
+        (128, torch.bfloat16, False, torch.float32),
+    ],
+)
 @torch_fork_set_rng(seed=68)
-def test_sdpa_bwd_dsl_sm120_bias_masked_rows(head_dim: int):
-    """All--inf bias rows (additive masking) yield zero gradients, not NaN
-    (the LSE = -inf flip): deterministic d64 pins the relay, d128 the
-    two-kernel route."""
+def test_sdpa_bwd_dsl_sm120_bias_masked_rows(head_dim: int, dtype: torch.dtype, is_causal: bool, dbias_dtype: torch.dtype):
+    """Per-batch dBias with masked rows and partial tiles on the D64 relay and D128 split."""
+    from determinism_utils import assert_replays
 
-    # B = 1: deterministic + dBias requires a per-batch bias when B > 1.
-    batch, h_q, s, dtype = 1, 4, 256, torch.float16
+    batch, h_q, s = 2, 4, 257
     scale = 1.0 / math.sqrt(head_dim)
-    q = _bhsd(batch, h_q, s, head_dim, dtype)
-    k = _bhsd(batch, h_q, s, head_dim, dtype)
-    v = _bhsd(batch, h_q, s, head_dim, dtype)
-    do = _bhsd(batch, h_q, s, head_dim, dtype)
-    bias = torch.randn(1, h_q, s, s, dtype=dtype, device="cuda")
-    bias[:, :, :3, :] = float("-inf")  # fully masked rows
-    bias[:, :, 7, 1::2] = float("-inf")  # partially masked row
-    o, stats, dq_ref, dk_ref, dv_ref, aux = _ref_bwd(q, k, v, do, scale=scale, bias=bias.float())
-    o = _bhsd(batch, h_q, s, head_dim, dtype, empty=True).copy_(o)
-    dbias = torch.empty_like(bias)
-    dq, dk, dv, _, _ = _run_bwd_graph(q, k, v, o, do, stats, scale=scale, deterministic=True, bias_gpu=bias, dbias_gpu=dbias)
-    tol = _tolerances(dtype)
-    for name, got, want in (("dq", dq, dq_ref), ("dk", dk, dk_ref), ("dv", dv, dv_ref), ("dbias", dbias, aux.dbias)):
-        assert not torch.isnan(got).any(), f"{name} has NaN"
-        torch.testing.assert_close(got.float(), want.float(), **tol)
+    q, k, v, do = (_bhsd(batch, h_q, s, head_dim, dtype) for _ in range(4))
+    bias = torch.randn(batch, h_q, s, s, dtype=dtype, device="cuda")
+    bias[:, :, :3, :] = float("-inf")
+    bias[:, :, 7, 1::2] = float("-inf")
+
+    if dtype == torch.bfloat16:
+        # Two equal logits and V = (1, 0) give dBias = +/- tiny/4, flushed by the fp32 reduction.
+        q[:, :, 4] = 0
+        bias[:, :, 4, :2] = 0
+        bias[:, :, 4, 2:] = -torch.inf
+        v[:, :, 0, 0], v[:, :, 1, 0] = 1, 0
+        do[:, :, 4] = 0
+        do[:, :, 4, 0] = torch.finfo(dtype).tiny
+
+    # The reference sums dBias over the batch. Evaluate each example independently.
+    refs = []
+    for i in range(batch):
+        row = slice(i, i + 1)
+        refs.append(_ref_bwd(q[row], k[row], v[row], do[row], scale=scale, is_causal=is_causal, bias=bias[row].float()))
+    o = _bhsd(batch, h_q, s, head_dim, dtype, empty=True).copy_(torch.cat([ref[0] for ref in refs]))
+    stats = torch.cat([ref[1] for ref in refs])
+
+    def run():
+        dbias = torch.full_like(bias, torch.nan, dtype=dbias_dtype)
+        dq, dk, dv, _, _ = _run_bwd_graph(q, k, v, o, do, stats, scale=scale, is_causal=is_causal, deterministic=True, bias_gpu=bias, dbias_gpu=dbias)
+        return {"dq": dq, "dk": dk, "dv": dv, "dbias": dbias}
+
+    actual = assert_replays(run, repeats=3)
+    for i, (_, _, dq, dk, dv, aux) in enumerate(refs):
+        for name, want in (("dq", dq), ("dk", dk), ("dv", dv), ("dbias", aux.dbias)):
+            torch.testing.assert_close(actual[name][i].float(), want[0].float(), **_tolerances(dtype))
+    assert torch.count_nonzero(actual["dbias"][:, :, :3, :]) == 0
+    if is_causal:
+        assert torch.count_nonzero(torch.triu(actual["dbias"], diagonal=1)) == 0
+    if dtype == torch.bfloat16:
+        assert torch.count_nonzero(actual["dbias"][:, :, 4]) == 0
 
 
 @pytest.mark.L0
 @torch_fork_set_rng(seed=69)
 def test_sdpa_bwd_dsl_sm120_det_2k_memory_gate(monkeypatch):
     """The two-kernel route is picked only when its FULL scratch (delta + dS
-    + dBias accumulator + GQA partials) fits in device memory."""
+    + GQA partials) fits in device memory."""
 
     import cudnn.sdpa.bwd.api_dsl as api_mod
     from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm120
@@ -1385,6 +1414,73 @@ def test_sdpa_bwd_dsl_sm120_runtime_scale_matches_static(mask: str):
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("head_dim", [128, 256])
+@torch_fork_set_rng(seed=13)
+def test_sm120_backward_warm_refill(head_dim):
+    """Stress both kernels of the deterministic split, with double and single Q/dO buffers."""
+    _require_dsl()
+    import os
+    import cutlass
+    import cutlass.cute as cute
+    import warm_stress
+    from cuda.bindings import driver
+    from cutlass.cute.runtime import from_dlpack
+    from cudnn.frost.template_loader import load_template
+    from cudnn.sdpa.bwd import api_dsl
+    from cudnn.sdpa.bwd.config_sm120 import DTYPE_BF16, TemplateParams
+    from cudnn.sdpa.bwd.kernels.sm120.bprop_chain_f16 import SM120DetDqGemmKernel
+
+    # Isolate one launch at a time, without the cross-kernel PDL dependency.
+    params = TemplateParams(dtype_qkv=DTYPE_BF16, deterministic=True, det_2kernel=True, use_pdl=False)
+    path = os.path.join(os.path.dirname(api_dsl.__file__), "kernels", api_dsl._SM120_KERNEL_FILE)
+    mod = load_template(path, params, tag="sm120_bwd_refill")
+    main = mod.SM120FusedMultiHeadAttentionFP16Backward(
+        cutlass.BFloat16, head_dim_qk=head_dim, head_dim_v=head_dim, deterministic=True, det_2kernel=True, use_pdl=False
+    )
+    b, s, h = 4, 256, 16
+    stream = driver.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    def run(kernel, tensors, scales, outputs, reference, blocks, refills):
+        args = [from_dlpack(t, assumed_align=16) if t is not None else None for t in tensors]
+        args.extend(cutlass.Float32(x) for x in scales)
+        args.append(stream)
+        fn = cute.compile(kernel, *args)
+        case = warm_stress.StressCase(f"{type(kernel).__name__}-d{head_dim}", lambda: fn(*args), outputs, blocks, refills, reference=reference)
+        warm_stress.assert_warm_stress(case)
+
+    # Zero K gives uniform probabilities. With zero delta, small integer inputs and
+    # power-of-two S, all three reference products are exact before BF16 rounding.
+    def sample(*shape):
+        return torch.randint(-1, 2, shape, device="cuda").bfloat16()
+
+    q, v, do = (sample(b, s, h, head_dim) for _ in range(3))
+    lse = torch.full((b, h, s), math.log(s), device="cuda")
+    ds = torch.empty((b, h, s, s), dtype=q.dtype, device=q.device)
+    dk, dv = torch.empty_like(q), torch.empty_like(v)
+    ref_ds = do.float().transpose(1, 2) @ v.float().transpose(1, 2).transpose(2, 3) / s
+    ref_dk = (ref_ds.transpose(2, 3) @ q.float().transpose(1, 2)).transpose(1, 2)
+    ref_dv = do.float().mean(1, keepdim=True).expand_as(do)
+    run(
+        main,
+        (q, torch.zeros_like(q), v, do, lse, torch.zeros_like(lse), None, None, ds, dk, dv, None, None, None, None),
+        (math.log2(math.e), 1.0),
+        {"ds": ds, "dk": dk, "dv": dv},
+        {"ds": ref_ds.bfloat16(), "dk": ref_dk.bfloat16().contiguous(), "dv": ref_dv.bfloat16().contiguous()},
+        b * h * (s // main.kv_tile),
+        s // main.q_tile - max(main.q_stages, main.do_stages),
+    )
+
+    # Independent nonzero K and dS make stale tiles visible in dQ.
+    k, panels, dq = sample(*q.shape), sample(*ds.shape), torch.empty_like(q)
+    ref_dq = (panels.float() @ k.float().transpose(1, 2)).transpose(1, 2).bfloat16().contiguous()
+    tile = 128 if head_dim == 128 else 64
+    gemm = SM120DetDqGemmKernel(cutlass.BFloat16, False, True, 0, head_dim, tile, 64, main.q_tile, False)
+    run(gemm, (k, panels, dq), (1.0,), {"dq": dq}, {"dq": ref_dq}, b * h * (s // tile), s // 64 - gemm.stages)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("mask", ["dense", "causal", "swa", "causal_negative_scale"])
 @torch_fork_set_rng(seed=13)
@@ -1732,7 +1828,7 @@ def test_sdpa_bwd_dsl_sm120_det_2kernel_tails():
     rows past S_q are TMA zero-fill."""
 
     _run_case(s_q=1000, s_kv=999, head_dim=128, is_causal=True, deterministic=True)
-    _run_case(s_q=193, s_kv=161, head_dim=128, is_causal=True, deterministic=True)
+    _run_bitwise_case(s_q=193, s_kv=161, head_dim=128, is_causal=True, isolation=True, check_reference=True)
 
 
 @pytest.mark.L0

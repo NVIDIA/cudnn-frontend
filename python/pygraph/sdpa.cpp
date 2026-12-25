@@ -1681,23 +1681,29 @@ init_pygraph_sdpa_submodule(PyGraphClass& m) {
                       Compute the key, query, value gradients of scaled dot product attention with mxfp8 (Microscaling FP8) datatype inputs and outputs.
 
                       Args:
-                          q (cudnn_tensor): The query data.
-                          q_T (cudnn_tensor): The transposed query data.
-                          k (cudnn_tensor): The key data.
-                          k_T (cudnn_tensor): The transposed key data.
-                          v (cudnn_tensor): The value data.
+                          Every FP8 operand is [b, h, s, d] in its natural layout (none is transposed); the
+                          rowwise copies (q, k, v, dO) carry one E8M0 scale per 32 elements along d, the
+                          columnwise copies (q_T, k_T, dO_T) one per 32 tokens along s.
+
+                          q (cudnn_tensor): The query data, quantized along d.
+                          q_T (cudnn_tensor): The query data, quantized along s.
+                          k (cudnn_tensor): The key data, quantized along d.
+                          k_T (cudnn_tensor): The key data, quantized along s.
+                          v (cudnn_tensor): The value data, quantized along d (dP = dO V^T contracts over d). This is
+                              not the forward's V, which is quantized along s.
                           o_f16 (cudnn_tensor): The output data (FP16).
                           dO_f16 (cudnn_tensor): The output gradient data (FP16).
-                          dO (cudnn_tensor): The output gradient data.
-                          dO_T (cudnn_tensor): The transposed output gradient data.
+                          dO (cudnn_tensor): The output gradient data, quantized along d.
+                          dO_T (cudnn_tensor): The output gradient data, quantized along s.
                           stats (cudnn_tensor): The softmax statistics in case the operation is in a training step.
-                          descale_q (cudnn_tensor): Descale factor for query.
-                          descale_q_T (cudnn_tensor): Descale factor for transposed query.
-                          descale_k (cudnn_tensor): Descale factor for key.
-                          descale_k_T (cudnn_tensor): Descale factor for transposed key.
-                          descale_v (cudnn_tensor): Descale factor for value.
-                          descale_dO (cudnn_tensor): Descale factor for output gradient.
-                          descale_dO_T (cudnn_tensor): Descale factor for transposed output gradient.
+                          descale_q (cudnn_tensor): E8M0 scales of q, F8_128x4, [b, h_q, round_up(s_q, 128), round_up(ceil(d_qk / 32), 4)].
+                          descale_q_T (cudnn_tensor): E8M0 scales of q_T, F8_128x4, [b, h_q, round_up(ceil(s_q / 32), 4), round_up(d_qk, 128)].
+                          descale_k (cudnn_tensor): E8M0 scales of k, F8_128x4, [b, h_k, round_up(s_kv, 128), round_up(ceil(d_qk / 32), 4)].
+                          descale_k_T (cudnn_tensor): E8M0 scales of k_T, F8_128x4, [b, h_k, round_up(ceil(s_kv / 32), 4), round_up(d_qk, 128)].
+                          descale_v (cudnn_tensor): E8M0 scales of v, F8_128x4, [b, h_v, round_up(s_kv, 128), round_up(ceil(d_v / 32), 4)]
+                              (rowwise; the forward's columnwise V scale is refused).
+                          descale_dO (cudnn_tensor): E8M0 scales of dO, F8_128x4, [b, h_q, round_up(s_q, 128), round_up(ceil(d_v / 32), 4)].
+                          descale_dO_T (cudnn_tensor): E8M0 scales of dO_T, F8_128x4, [b, h_q, round_up(ceil(s_q / 32), 4), round_up(d_v, 128)].
                           attn_scale (Optional[Union[float, cudnn_tensor]]): The scale factor for attention. Default is None.
                           use_padding_mask (bool): Whether it is an inference step or training step.
                           seq_len_q (Optional[cudnn_tensor]): The sequence length of the query. Accepts shape (b, 1, 1, 1) or 1-D (b,) (promoted automatically).

@@ -84,15 +84,27 @@ def schedule(
 
 
 def mxfp8_quantize(
-    x_bf16: torch.Tensor, return_normal: bool, return_transposed: bool
+    x_bf16: torch.Tensor,
+    return_normal: bool,
+    return_transposed: bool,
+    *,
+    out_normal: tuple[torch.Tensor, torch.Tensor] | None = None,
+    out_transposed: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """BF16 -> MXFP8 (e4m3 payload, one e8m0 scale per 32 elements along K).
 
     Returns (data, scale, transposed data, transposed scale); the pairs not asked for are ``None``.
+    Optional ``out_normal`` / ``out_transposed`` reuse pre-allocated output buffers.
     """
     from .cutedsl.mxfp8_quantize import mxfp8_quantize as impl
 
-    return impl(x_bf16, return_normal, return_transposed)
+    return impl(
+        x_bf16,
+        return_normal,
+        return_transposed,
+        out_normal=out_normal,
+        out_transposed=out_transposed,
+    )
 
 
 def copy_routed_rows(
@@ -166,6 +178,8 @@ def _storage_table(expert_tensors, *, what: str, check) -> "torch.Tensor":
             or not tensor.is_contiguous()
         ):
             raise ValueError(f"every {what} entry must be a contiguous tensor with the same dtype, shape and " f"device; entry {index} is not")
+        if tensor.is_neg():
+            raise NotImplementedError(f"{what} entry {index}: negative views are not supported; call resolve_neg() first")
         if tensor.data_ptr() % 16:
             raise ValueError(f"{what} entry {index} is not 16-byte aligned")
     return torch.tensor([tensor.data_ptr() for tensor in expert_tensors], dtype=torch.int64, device=first.device)
