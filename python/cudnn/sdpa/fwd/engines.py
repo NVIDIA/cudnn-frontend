@@ -1504,6 +1504,19 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
         ):
             # A CGA 1 THD split set lowers onto the single-Q body, which packs the whole group on its D64 and D128 flavors.
             return False
+        if (
+            100 <= capabilities.sm_lo
+            and capabilities.sm_hi < 107
+            and not (capabilities.is_fp8 or capabilities.is_mxfp8)
+            and 64 < max(facts.d_qk, facts.d_v) <= 128
+            and (knobs is None or knobs.cga in (None, 1))
+            and facts.has_paged_kv
+            and not facts.thd
+            and 1 < g
+            and _d128_live_columns(facts.s_q, g, facts.device_cc)
+        ):
+            # A paged decode set within the swap-AB tile's live columns packs the whole group (dead tail columns).
+            return False
         return not (
             100 <= capabilities.sm_lo
             and capabilities.sm_hi < 107
@@ -1516,8 +1529,8 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
             and _single_q_packs_whole(facts)
         )
     if capabilities.is_fp8 and not capabilities.is_mxfp8:
-        # The Rubin FP8 policy row answers for its d64 / d128 per-tensor bodies, which pack the whole group.
-        return not _sm107_small_fp8_domain(facts)
+        # The Rubin FP8 policy row answers for its d64 / d128 / d256 per-tensor bodies, which pack the whole group.
+        return not (_sm107_small_fp8_domain(facts) or _sm107_d256_fp8_owner.in_domain(facts))
     if capabilities.is_mxfp8 or not _sm107_shared_half.in_domain(facts):
         return True
     try:
@@ -1557,6 +1570,12 @@ def _sm100_d256_packs_whole(facts) -> bool:
             epilogue_gate=bool(facts.has_epilogue_gate),
         )
     )
+
+
+def _d128_live_columns(s_q: int, group: int, device_cc) -> int:
+    from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+
+    return d128_live_columns(s_q, group, device_cc)
 
 
 def _single_q_packs_whole(facts) -> bool:
@@ -1700,12 +1719,12 @@ def sm90_paged_thd_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
 
 
 def sm120_thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
-    """SM120 half THD queries over paged K/V on the general tile: compact per-token partials and the packed combine. The legacy
-    SM120 policy row (no implementation) delegates these shapes to the general tile, so it proposes the split too."""
+    """SM120 half THD queries over paged K/V on the general tile (D256 on its all-compute tile): compact per-token partials and the
+    packed combine. The legacy SM120 policy row (no implementation) delegates these shapes to those tiles, so it proposes the split too."""
     return (
         capabilities.sm_lo == 120
-        and capabilities.implementation in ("", _SM120_F16_GENERAL)
-        and (facts.d_qk, facts.d_v) in _SM120_HALF_EXACT_SHAPES - {_SM120_D256}
+        and (facts.d_qk, facts.d_v) in _SM120_HALF_EXACT_SHAPES
+        and capabilities.implementation in ("", _SM120_D256_ALL_COMPUTE if (facts.d_qk, facts.d_v) == _SM120_D256 else _SM120_F16_GENERAL)
         and facts.thd
         and facts.has_paged_kv
         and not (facts.is_fp8 or facts.is_mxfp8 or facts.has_epilogue_gate)
@@ -3486,9 +3505,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 and (knobs.split_kv or 1) > 1
                 and knobs.tile_m not in (16, 32)
                 and _selected_d_shape(capabilities, facts, knobs) not in WIDE_F16_FLAVORS
-                and (_mixed_fp8_kv(capabilities, facts) or _selected_d_shape(capabilities, facts, knobs) == _SM120_D256_FLAVOR)
+                and (_mixed_fp8_kv(capabilities, facts) or (_selected_d_shape(capabilities, facts, knobs) == _SM120_D256_FLAVOR and not facts.thd))
             ):
-                return "SM120 paged KV split on a prefill tile requires FP16/BF16 K/V and a head shape other than the D256 template's"
+                return "SM120 paged KV split on a prefill tile requires FP16/BF16 K/V and, for the D256 template, THD queries"
             # The D256 template pages through TMA boxes, which cannot widen FP8 pages.
             if (
                 knobs is not None
@@ -5389,7 +5408,7 @@ def _sm107_small_fp8_specs():
         implementation=_sm107_swap_fp8_owner.NAME,
         d_shapes=shapes,
         paged_kv=True,
-        paged_d_shapes=d128,
+        paged_d_shapes=shapes,
         thd=False,
         thd_padded_stats=False,
         thd_d_shapes=frozenset(),
@@ -5441,6 +5460,7 @@ def _sm107_mid_fp8_specs():
             cgas_by_d_shape=(),
             split_cgas_by_d_shape=(),
             swap_abs=frozenset(),
+            pack_gqa_requires_divisible=getattr(owner, "PACK_GQA_REQUIRES_DIVISIBLE", base.pack_gqa_requires_divisible),
             epilogue_gate=dims == (256, 256),
             epilogue_gate_d_shapes=base.epilogue_gate_d_shapes if dims == (256, 256) else None,
             epilogue_gate_dtypes=base.epilogue_gate_dtypes if dims == (256, 256) else None,
@@ -6046,6 +6066,9 @@ def build(spec: EngineSpec, graph, knobs: Optional[SdpaFwdKnobs] = None):
         raise ValueError(reason)
     from cudnn._experimental_warnings import lowering_graph_plan
 
+    limit = getattr(graph, "_workspace_limit", None)
+    if limit is not None:
+        facts = replace(facts, build_workspace_limit=limit)
     with lowering_graph_plan():
         return spec.lower(spec, facts, knobs)
 
@@ -6137,6 +6160,7 @@ def device_split_domain(capabilities, facts) -> bool:
         and facts.device_cc in SM100_PAGED_D128_WIDE_CCS
         and facts.thd
         and facts.has_paged_kv
+        and not _thd_decode_leg(capabilities, facts)
         and d128
         and facts.kv_block_descale_k_t is None
         and not facts.kv_descale_token_head
@@ -6599,6 +6623,13 @@ def lower_dsl_prefill(
         reason = _prepared_decline_reason(spec.capabilities, facts, getattr(api, "split_kv", 1))
         if reason is not None:
             raise NotImplementedError(reason)
+    # Check explicit caller workspace limit before invoking CuTe JIT compilation so tight or zero-workspace
+    # builds skip oversized plans without unnecessary compilations.
+    limit = getattr(facts, "build_workspace_limit", None)
+    if limit is not None:
+        need = api.scratch_workspace_bytes()
+        if need > limit:
+            raise NotImplementedError(f"{spec.name} needs {need} workspace bytes, over the {limit} limit")
     api.compile()
     if facts.dynamic_scale and not api.runtime_scale_sign:
         api.any_sign_engine = any_sign_runtime_scale_engine(spec, facts)

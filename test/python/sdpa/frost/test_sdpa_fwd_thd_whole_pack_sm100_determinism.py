@@ -167,3 +167,15 @@ def test_paged_whole_pack_batch_and_golden(dtype_name, d, cga, split_kv, h_q, h_
     from native_d64_paged_thd_determinism import test_thd_batch_and_golden
 
     test_thd_batch_and_golden(dtype_name, cga, True, 128, split_kv=split_kv, d=d, arch="sm100", h=h_q, kh=h_kv)
+
+
+@pytest.mark.parametrize(
+    "dtype_name,split_kv,h_q,h_kv",
+    [("bfloat16", 2, 8, 2), ("float16", 3, 16, 2)],
+    ids=["bf16-d128-g4-split2-nhd", "fp16-d128-g8-split3-nhd"],
+)
+def test_paged_nhd_split_batch_and_golden(dtype_name, split_kv, h_q, h_kv):
+    """Paged THD single-Q split over a token-major (NHD) K pool, FlashInfer's default cache layout."""
+    from native_d64_paged_thd_determinism import test_thd_batch_and_golden
+
+    test_thd_batch_and_golden(dtype_name, 1, True, 128, split_kv=split_kv, d=128, arch="sm100", h=h_q, kh=h_kv, k_nhd=True)

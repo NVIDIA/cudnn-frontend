@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The SM100 split decode tiles (D256 swap-AB; D128 single-Q and D128 FP8 swap-AB through the graph API) reducing their partials
+"""The SM100 split decode tiles (D256 swap-AB; D128 single-Q, D128 half swap-AB and D128 FP8 swap-AB through the graph API) reducing their partials
 inside the launch (``CLUSTER_K_REDUCE``).
 
 Forward only; a paged cache with per-batch lengths unless a cell says otherwise. Every cell runs the two-launch form and the
@@ -812,6 +812,78 @@ def test_d128_batch_invariance_and_replay(split):
     first, _ = _d128_run(runner, order, split, True)
     for i in range(7):
         again, _ = _d128_run(runner, order, split, True)
+        assert_bitwise(again, first, f"launch {i + 1} of a fixed batch")
+
+
+# --- the half D128 swap-AB tile (graph API) -------------------------------------------------------------------------
+
+
+def _d128_swap_run(runner, order, split, reduce):
+    """One pinned packed swap-AB plan of a D128 graph (eight or sixteen live columns) over a fresh poisoned workspace."""
+    g, pack, t = _graph(runner, order, knobs=_record(split, True, reduce))
+    _execute_graph(g, pack, t, 0)
+    name = g.get_plan_name_at_index(0)
+    assert "d256_swap_ab" in name and ("CLUSTER_K_REDUCE=1" in name) == bool(reduce), name
+    return snapshot(runner.check(t, f"split {split}, in-launch={reduce}")), name
+
+
+# name -> Runner keyword arguments; paged, packed, S_q x G within the tile's live columns.
+D128_SWAP_CELLS = {
+    "bf16-h16x2-q1-s2-ragged": dict(heads=(16, 2), s_q=1, split=2, lens=(2048, 129, 0, 1)),
+    "bf16-h32x8-q1-s4": dict(heads=(32, 8), s_q=1, split=4, lens=(2048, 1000)),
+    "f16-h16x2-q1-s8-short-live": dict(dtype=torch.float16, heads=(16, 2), s_q=1, split=8, lens=(0, 1, 127, 128, 129, 1000, 2048)),
+    "bf16-h16x1-q1-s8-live16": dict(heads=(16, 1), s_q=1, split=8, lens=(2048, 777)),
+    "bf16-h8x2-q2-s4-causal": dict(heads=(8, 2), s_q=2, split=4, causal=True, lens=(2048, 513), q_lens=(2, 1)),
+    "bf16-h16x2-q1-s3-page32": dict(heads=(16, 2), s_q=1, split=3, page=32, declared=1536, lens=(1536, 700)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(D128_SWAP_CELLS))
+def test_d128_swap_ab_reduction_matches_reference_and_two_launch_bytes(name):
+    """Both forms of a pinned D128 swap-AB split: each against the float64 reference, and the same O and Stats bytes."""
+    _device()
+    kw = dict(D128_SWAP_CELLS[name])
+    split = kw.pop("split")
+    runner = Runner(d=128, page=kw.pop("page", 16), seed=sorted(D128_SWAP_CELLS).index(name) + 401, **kw)
+    order = list(range(len(runner.lens)))
+    two, _ = _d128_swap_run(runner, order, split, None)
+    one, _ = _d128_swap_run(runner, order, split, True)
+    assert_bitwise(one, two, f"D128 swap-AB in-launch reduction against the two-launch form ({name})")
+
+
+def test_d128_swap_ab_byte_identity_element_budget():
+    """Byte identity over enough elements to see a one-ulp difference of the fold order (full caches, 2, 4 and 8 chunks)."""
+    _device()
+    compared = 0
+    for i, split in enumerate((2, 4, 8)):
+        runner = Runner(d=128, heads=(16, 2), page=16, s_q=1, lens=[2048] * 128, seed=500 + i)
+        order = list(range(128))
+        two, _ = _d128_swap_run(runner, order, split, None)
+        one, _ = _d128_swap_run(runner, order, split, True)
+        assert_bitwise(one, two, f"D128 swap-AB in-launch reduction, split {split}")
+        compared += one["o"].numel()
+    print(f"D128 swap-AB byte identity of the in-launch reduction: {compared} bfloat16 O elements compared and equal")
+    assert compared >= 750_000
+
+
+@pytest.mark.parametrize("split", [2, 8])
+def test_d128_swap_ab_batch_invariance_and_replay(split):
+    """In the in-launch form, a sequence alone, among 8 and among 64, reordered and duplicated keeps its O and Stats bytes,
+    and eight fresh-workspace launches of one batch store the same bytes."""
+    _device()
+    lens = [2048, 1000, 0, 129, 1536, 64, 2047, 1]
+    runner = Runner(d=128, heads=(16, 2), page=16, s_q=1, lens=lens, seed=553)
+    target, _ = _d128_swap_run(runner, [0], split, True)
+    orders = ([0, 1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1, 0], [3, 0, 0, 5], [1, 4] * 16 + [0] + [6, 2] * 15 + [0])
+    for order in orders:
+        actual, _ = _d128_swap_run(runner, order, split, True)
+        for row, sequence in enumerate(order):
+            if sequence == 0:
+                assert_bitwise({k: v[row : row + 1] for k, v in actual.items()}, target, f"sequence 0 at row {row} of {len(order)}")
+    order = list(range(len(lens)))
+    first, _ = _d128_swap_run(runner, order, split, True)
+    for i in range(7):
+        again, _ = _d128_swap_run(runner, order, split, True)
         assert_bitwise(again, first, f"launch {i + 1} of a fixed batch")
 
 

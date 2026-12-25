@@ -4911,7 +4911,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # not the kernel's: the tile has no gate seams and compiles ungated.
             epilogue_gate=self.gate_desc is not None and not self._gate_in_combine(),
             thd_batch_one=(
-                self.packed_thd_split
+                (self.packed_thd_split and self._device_cc != (10, 3))
                 or (
                     self.thd
                     and not self.thd_decode_leg
@@ -5283,8 +5283,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 lse_kind="head" if self.thd_stats_head_major else "token",
                 paged_hnd=ps is not None and ps[1] < ps[2],
                 **(
-                    {"paged_v_hnd": self.paged and self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
-                    if self.flavor == SM100_NATIVE_D576_SHAPE
+                    {"paged_v_hnd": self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
+                    if self.paged and "paged_v_hnd" in _parameter_names(self._k_mod.compile_thd_split)
                     else {}
                 ),
                 **({"has_sink": True} if self.has_sink else {}),
@@ -6051,7 +6051,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 # tiles of tokens; twice the capacity keeps the floor of 2 for any step.
                 pack_g = self.h_q // self.h_kv if self.pack_gqa and self.h_q != self.h_kv else 1
                 rule_tokens = 3 * _device_sm_count(self.q_desc.device) * (128 // pack_g) // max(1, qh // pack_g)
-                rows = max(2 * capacity, rule_tokens)
+                rows = min(DEVICE_SPLIT_MAX * capacity, max(2 * capacity, rule_tokens))
                 return thd_split_workspace(base, DEVICE_SPLIT_MAX, capacity, qh, self.head_dim_v, rows=rows)
             return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v)
         # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
@@ -7983,15 +7983,22 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             #
             # Half templates and qualified per-tensor FP8/MXFP8 lowering write
             # sink-free partials; only the final combine folds the sink.
-            # THD queries over paged K/V split on the half general tile: compact per-token partials, then the packed combine.
+            # THD queries over paged K/V split on the half general and D256 tiles: compact per-token partials, then the packed combine.
             self._not_implemented_error_if(
-                self.thd and (not self.paged or self._fp8 or self.flavor is not None or decode_tile or self.thd_stats_padded or self.batch_invariant),
-                "split_kv > 1 over THD queries runs on the FP16/BF16 general tile over paged K/V with ragged Stats",
+                self.thd
+                and (
+                    not self.paged or self._fp8 or self.flavor not in (None, _SM120_D256_FLAVOR) or decode_tile or self.thd_stats_padded or self.batch_invariant
+                ),
+                "split_kv > 1 over THD queries runs on the FP16/BF16 general or D256 tile over paged K/V with ragged Stats",
             )
             # Every non-THD SM120 split grid except the flat D512/D576 one puts batch * split_kv on gridDim.y.
             self._not_implemented_error_if(
                 not self.thd and self.flavor not in _SM120_WIDE_F16_FLAVORS and int(self.q_desc.shape[0]) * self.split_kv > 65535,
                 "SM120 split_kv > 1 launches batch * split_kv on gridDim.y, at most 65535",
+            )
+            self._not_implemented_error_if(
+                self.thd and int(h_q) > 65535,
+                f"the packed THD split-KV combine launches H_q on gridDim.y, at most 65535; got H_q={int(h_q)}",
             )
             self._value_error_if(
                 self.has_sink
