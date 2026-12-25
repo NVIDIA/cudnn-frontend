@@ -405,11 +405,15 @@ class _ArbitraryPlanK2QMaterializeSm90(_ArbitraryPlanK2QCompact):
         )
         if planner_tidx < Int32(self.tile_m):
             q_row = planner_tidx
-            q_local = local_q_block * Int32(self.tile_m) + q_row
+            q_global, _, q_valid = self._physical_q_info(
+                local_q_block,
+                q_row,
+                q_begin,
+                q_len,
+            )
             rCanonical = cute.make_rmem_tensor((canonical_words,), Uint32)
             rCanonical.fill(Uint32(0))
-            if valid_n_block and q_local < q_len:
-                q_global = q_begin + q_local
+            if valid_n_block and q_valid:
                 num_intervals = (nfunc + Int32(1)) // Int32(2)
                 for interval_idx in cutlass.range(num_intervals, unroll=1):
                     _, _, local_begin, local_end = self._safe_interval(

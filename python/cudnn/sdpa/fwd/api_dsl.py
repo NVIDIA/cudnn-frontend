@@ -6056,6 +6056,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 pack_g = self.h_q // self.h_kv if self.pack_gqa and self.h_q != self.h_kv else 1
                 rule_tokens = 3 * _device_sm_count(self.q_desc.device) * (128 // pack_g) // max(1, qh // pack_g)
                 rows = min(DEVICE_SPLIT_MAX * capacity, max(2 * capacity, rule_tokens))
+                if getattr(self, "_unsplit_sibling", False):
+                    # The declared capacity bounds nothing here; a launch too large for two partials runs the sibling.
+                    rows = min(rows, rule_tokens)
+                    # Only the rows bound a launch on this path; B x S_q may exceed Int32.
+                    capacity = min(capacity, rows)
                 return thd_split_workspace(base, DEVICE_SPLIT_MAX, capacity, qh, self.head_dim_v, rows=rows)
             return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v)
         # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
@@ -6068,7 +6073,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         return bool(
             self.packed_thd_split
             and self.split_kv_runtime
-            and self.paged
+            and (self.paged or getattr(self, "_unsplit_sibling", False))
             and self.flavor == (128, 128)
             and self._device_cc in ((10, 0), (10, 3))
             and not self.batch_invariant

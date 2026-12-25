@@ -73,7 +73,11 @@ def test_score_thd_replay_and_batch_invariance(dtype, d, dv):
     base = _run(data, [0, 1, 2, 3, 4], dtype)
     for name in ("o", "score_max", "score_sum_exp", "stats"):
         assert not torch.isnan(torch.cat([base[p][name].float().flatten() for p in base])).any(), name
-    for order in ([4, 3, 2, 1, 0], [1, 1, 4, 0], [0], [1], [3], [4], [2, 3], [0, 2, 4]):
+    orders = [[4, 3, 2, 1, 0], [1, 1, 4, 0], [0], [1], [3], [4], [2, 3], [0, 2, 4]]
+    if d != _D:
+        # Cross a warp of nonempty prefix entries and retain an empty sequence.
+        orders.append([0, 4] + [1, 3] * 16 + [2])
+    for order in orders:
         got = _run(data, order, dtype)
         for pos, sequence in enumerate(order):
             assert_bitwise(snapshot(got[pos]), snapshot(base[sequence]), f"order {order} position {pos} sequence {sequence}")

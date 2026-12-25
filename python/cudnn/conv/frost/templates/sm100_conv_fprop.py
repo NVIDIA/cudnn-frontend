@@ -876,22 +876,19 @@ def _check_tensor_alignment(
     k: int,
     ab_dtype: Type[Numeric],
     c_dtype: Type[Numeric],
-    channel_tile: int,
 ):
-    """Require 16-byte packed channel rows for im2col TMA descriptors."""
+    """Require 16-byte packed channel rows for im2col TMA descriptors.
+
+    C need not fill the mainloop channel tile. At each filter position both TMA
+    maps zero-fill the lanes past C, so a partial final tile adds only zero
+    products to the reduction.
+    """
 
     def aligned(dtype, elements):
         return elements % (16 * 8 // dtype.width) == 0
 
     if not aligned(ab_dtype, c) or not aligned(c_dtype, k):
         raise testing.CantImplementError(f"C={c} and K={k} must provide 16-byte channel rows")
-
-    # The C96/K192 route keeps a 64-channel tile and compact storage.
-    # Both TMA maps zero-fill its final 32 lanes at each filter position.
-    # C96/K96 uses three full 32-channel tiles.
-    c96_remainder = ab_dtype is cutlass.BFloat16 and c_dtype is cutlass.BFloat16 and c == 96 and k in (96, 192) and channel_tile == 64
-    if c % channel_tile and not c96_remainder:
-        raise testing.CantImplementError(f"C={c} must be a multiple of the {channel_tile}-element mainloop tile for {ab_dtype}")
 
 
 def _check_swizzle_size(
@@ -1197,8 +1194,7 @@ class _PersistentConvSetup:
             # Validate fallback cluster shape (base stores it as cluster_shape_mn)
             self.check_mma_tiler_and_cluster_shape()
             self._check_epilogue_tile(c_dtype)
-            channel_tile = self.tile_config.cta_tile_k(ab_dtype.width)
-            _check_tensor_alignment(ncdhw[1], k, ab_dtype, c_dtype, channel_tile)
+            _check_tensor_alignment(ncdhw[1], k, ab_dtype, c_dtype)
             _num_acc_stage, num_ab_stage, num_c_stage = self._stage_counts(
                 ab_dtype,
                 c_dtype,
@@ -1396,8 +1392,9 @@ class _FpropKernel:
         )
 
         # Filter B: KTRSC raw, tiled descriptor.
-        # box_dims is in tensor mode order (K, T, R, S, C). When C >= k_tile,
-        # the GEMM-K tile fits inside C alone and (T,R,S) box dims are 1.
+        # box_dims is in tensor mode order (K, T, R, S, C). The GEMM-K tile
+        # stays inside one filter position, so (T,R,S) box dims are 1; lanes
+        # past C, including all of a partial final tile's tail, read as zero.
         n_per_cta = p.mma_tiler[1] // 2 if p.use_2cta_instrs else p.mma_tiler[1]
         tma_b_desc = cuda.create_tensor_map_tiled_from_view(
             b,
@@ -1531,8 +1528,7 @@ def _dense_config_violation(tile_config: ConvTileConfig, channel_bytes: int, *, 
         return f"CTA K must be 128 bytes, got {tile_config.cta_tile_k_bytes}"
     if channel_bytes <= 0:
         return f"channel_bytes must be positive, got {channel_bytes}"
-    if channel_bytes % tile_config.cta_tile_k_bytes and not allow_c96:
-        return f"channel_bytes={channel_bytes} must be divisible by CTA K={tile_config.cta_tile_k_bytes} bytes"
+    # A partial final channel tile is legal; can_implement checks 16-byte rows.
     if tile_config.cta_tile_m == 64 and tile_config.cta_group == 2 and tile_config.cta_tile_n % 64:
         return f"M=64 2-CTA requires CTA N divisible by 64, got {tile_config.cta_tile_n}"
     return None
@@ -1671,9 +1667,10 @@ def _compile_cached(
         )
         cluster_size = tile_config.cluster_shape_mn[0] * tile_config.cluster_shape_mn[1]
         fake_N = cute.sym_int()
-        # C96 can have a partial C64 tile; its channels must not inherit the
-        # generic full-channel-tile divisibility promise. Spatial axes stay dynamic.
-        fake_C = 96 if c96_output_channels else cute.sym_int(divisibility=tile_config.cta_tile_k(ab_dtype.width))
+        # C need not fill the mainloop channel tile (TMA zero-fills a partial
+        # final tile), so promise only the 16-byte TMA row, matching fake_K.
+        # Spatial axes stay dynamic.
+        fake_C = 96 if c96_output_channels else cute.sym_int(divisibility=128 // ab_dtype.width)
         fake_K = c96_output_channels or cute.sym_int(divisibility=128 // c_dtype.width)
         fake_ndhwc = (fake_N, cute.sym_int(), cute.sym_int(), cute.sym_int(), fake_C)
         fake_ktrsc = (fake_K, cute.sym_int(), cute.sym_int(), cute.sym_int(), fake_C)
