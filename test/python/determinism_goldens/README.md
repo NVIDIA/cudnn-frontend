@@ -804,6 +804,25 @@ float reference lives in `test_fp8_sm120_thd_paged` and its L1 sweep.
 Not covered: SM121, goldens (no golden record for this path yet), Amax_O across batch changes (a batch-wide max by
 definition), and concurrent-load replay.
 
+### SM120 paged D576/V512 forward, shared K/V loads (2026-12-24 PT)
+
+The `sdpa_fwd_sm120_d512_paired` paged D576/V512 path copies each K/V tile with the first eight compute warps and publishes
+it through the K/V mbarriers; the copying warps refill a stage after the consumed barrier. The arithmetic is unchanged, and
+`test_sdpa_fwd_sm120_d512_paged_release_host_only.py` shows each stage load read before that barrier in the disassembly.
+`sdpa/frost/test_sdpa_fwd_d576_sm120.py::test_d576_paged_decode_refill_stress` runs a one-row decode over 64-token pages
+(128 packed query heads on one KV head, M64/N32) through the standalone API: FP16 unsplit at 192 sequences of up to 512 keys
+and BF16 split 4 at 48 sequences of up to 2048 keys. Each case has 384 work units on the shipped persistent grid of one CTA
+per SM (188 blocks on the RTX PRO 6000), so every CTA refills its stages within a unit and again across at least two units. It compares O and Stats bytes after every launch
+and checks O and Stats against FP64 on every seventh sequence. The existing `test_d576_paged_determinism` replay,
+batch-change and CUDA Graph cases cover the same body. On six decode shapes (1 to 128 sequences, 8 to 128 heads, 1 to 8
+query rows, KV splits of 4 to 128), O from this kernel and from the previous single-warp copy matched bytewise.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_d576_sm120.py -k refill_stress` | 2 passed. Each case matched for 3,000 warm and 3,000 poisoned launches. The unsafe control failed 200/200. |
+
+Not covered: SM121 and goldens; no golden hashes changed.
+
 ### SM120 dense-Q paged-KV half forward, split KV (2026-12-18 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_prefill_split_determinism` runs the paged width harness
