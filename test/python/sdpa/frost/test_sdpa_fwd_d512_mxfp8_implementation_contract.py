@@ -13,7 +13,7 @@ from cudnn.sdpa.fwd.config_sm100 import TemplateParams, d512_mxfp8_retains_p, ma
 from cudnn.sdpa.fwd.kernels.sm100 import d512_mxfp8_contract as mx
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 OFFERED = {mx.LEGACY_ROW: 20512, mx.SLICE_RECOMPUTE: 20552, mx.RETAINED_P: 20553}
 SWA = dict(causal=True, window_left=127)

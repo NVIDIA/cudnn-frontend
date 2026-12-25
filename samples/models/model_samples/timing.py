@@ -19,7 +19,7 @@ produced token, inside the loop, so with whatever the step left in the processor
 tokenizer the first call of a process pays for caches the library builds; the same call repeated is printed beside it.
 The **first token** line states the prefill route: while the prompt goes through the decode step, one step per token, its
 time is not a time to first token of record.  Of a prompt that was fed in prompt passes the line names the route and the
-parts; while every block of a pass is a reference chain that time is no time to first token of record either.
+parts and says ``not a time to first token of record``, whatever serves the blocks of a pass: the line reads no plan.
 
 The GPU side comes from one **traced pass**: the first steps of the run are replayed from a zero state under the PyTorch
 profiler with kernel activity records only (no CPU-side records, so the pass adds little to a step).  A step of this loop
@@ -314,6 +314,9 @@ class Report:
         self.mixed: Optional[tuple] = None
         #: ... and whether the decode steps of its prompt were replays of the recorded prompt step
         self.prompt_replayed = False
+        #: ... and, where the drafter's passes of a step were ONE replay of their recorded sequence too, the launches of that
+        #: sequence as the installation states it (0: not stated); ``None`` where the passes were launched from Python
+        self.drafted: Optional[int] = None
 
     def text(self) -> str:
         prefix = "reduced model: " if self.reduced else ""
@@ -341,6 +344,7 @@ class Report:
         elif self.prefill_parts:  # a prompt fed in prompt passes: the route and the parts, each of two tokens or more one pass
             lines.append(
                 f"first token           {prefix}prefill route: {self.prefill_route}, {self.prompt_tokens} tokens as {self.prefill_parts}"
+                + (", the drafter called once behind every pass and for one pass in front of every part but the first" if self.drafter else "")
                 + f"; not a time to first token of record ({self.prefill_seconds * 1e3:.1f} ms)"
             )
         else:
@@ -361,6 +365,15 @@ class Report:
             if self.replayed:  # one launch of the recorded sequence: the block calls of a step are inside it
                 made = (
                     "one replay" + (f" of {self.launches} launches" if self.launches is not None else " of the recorded step") + " and one host read per step"
+                )
+            elif self.mixed is not None and self.drafted is not None:  # both parts of the step are one launch of a recorded sequence each
+                held, calls = self.mixed
+                made = (
+                    "the drafter's passes as one replay"
+                    + (f" of {self.drafted} launches" if self.drafted else " of their recorded sequence")
+                    + ", then the verify step as one replay"
+                    + (f" of {held} launches" if held is not None else " of the recorded verify step")
+                    + f", and one host read per step ({calls} block calls launched from Python)"
                 )
             elif self.mixed is not None:  # the verify step is one launch of its recorded sequence; the drafter's passes are not
                 held, calls = self.mixed

@@ -30,7 +30,7 @@ from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
 from cudnn.sdpa.fwd.heuristics import recommend
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _ROW = "sdpa_fwd_prefill_sm107"
 _OFFERED = {"sdpa_fwd_sm107_d128_multi_q": 20559, "sdpa_fwd_sm107_small_batch_pair": 20560, "sdpa_fwd_sm107_shared_single_q": 20569}

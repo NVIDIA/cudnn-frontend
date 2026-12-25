@@ -388,6 +388,7 @@ def test_conv_fixed_expansion_L1(conv_case: FixedConvCase, cudnn_handle, num_dif
     _run_fixed_conv_test(conv_case, cudnn_handle, num_diffs)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("conv_type", tuple(conv_fuzzer.ConvType))
 @pytest.mark.parametrize("intermediate_dtype", (torch.float16, torch.bfloat16, torch.float32))
@@ -432,6 +433,7 @@ def test_fixed_reference_intermediate(conv_type, intermediate_dtype, relu):
     torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("conv_type", tuple(conv_fuzzer.ConvType))
 def test_fixed_reference_defaults(conv_type):
@@ -528,6 +530,7 @@ def test_fixed_intermediate_buffer_dtype(cudnn_handle):
         cudnn.set_stream(handle=cudnn_handle, stream=original_stream)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("epilogue", (conv_fuzzer.EpilogueType.BIAS, conv_fuzzer.EpilogueType.BIAS_RELU))
 def test_fixed_reference_bias_order(epilogue):

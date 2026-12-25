@@ -91,6 +91,7 @@ def _equal(s, facts, stream=17):
     return actual
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("paged,hnd,v_hnd", [(False, False, False), (True, False, False), (True, True, True), (True, False, True), (True, True, False)])
 @pytest.mark.parametrize("lse", [False, True])
@@ -106,6 +107,7 @@ def test_native_dense_matches_python_and_rebinds(dtype, paged, hnd, lse, lengths
     assert first[s.index["stream"]] == 17 and second[s.index["stream"]] == 23
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["q", "k", "v", "o", "lse", "seq_q_lens", "seq_kv_lens", "block_table", "block_table_v"])
 @pytest.mark.parametrize("change", ["missing", "short", "misaligned", "wrong_device", "host", "wrong_dtype"])
 @pytest.mark.parametrize("d,sq", [(128, 1), (64, 1), (256, 4)])
@@ -132,6 +134,7 @@ def test_native_dense_rechecks_current_storage_after_warmup(role, change, d, sq)
     assert frames == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "role,updates",
     [
@@ -165,6 +168,7 @@ def test_native_dense_geometry_errors_match_python(role, updates):
         _native(s, changed)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [64, 128, 256])
 def test_native_dense_wide_independent_tables_and_dynamic_geometry(d):
     s, facts, _ = _fixture(paged=True, d=d)
@@ -182,6 +186,7 @@ def test_native_dense_wide_independent_tables_and_dynamic_geometry(d):
         assert actual[s.index["problem_size"]][0] == batch
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fixed", [None, "shape_fixed", "lpt_grid_fixed"])
 def test_native_decode_query_overrides_respect_plan_specialization(fixed):
     s, facts, _ = _fixture(d=256, sq=4)
@@ -202,6 +207,7 @@ def test_native_decode_query_overrides_respect_plan_specialization(fixed):
     _equal(s, facts)
 
 
+@pytest.mark.cpu_only_test
 def test_native_standalone_scale_override_does_not_mutate_plan():
     s, facts, frames = _fixture(d=256, sq=4)
     s.template[s.index["scale_softmax_log2"]] = 0.5
@@ -213,6 +219,7 @@ def test_native_standalone_scale_override_does_not_mutate_plan():
     assert _equal(s, facts)[s.index["scale_softmax_log2"]] == 0.5
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_geometry_cache_never_caches_observations(monkeypatch):
     original = prep._dense_role_layout
     calls = []
@@ -238,6 +245,7 @@ def test_native_dense_geometry_cache_never_caches_observations(monkeypatch):
     assert _equal(s, facts)[s.index["problem_size"]][0] == 4
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_graph_hot_path_does_not_materialize_python_facts(monkeypatch):
     s, facts, frames = _fixture(paged=True)
     launch = prep.PreparedDenseLaunch.__new__(prep.PreparedDenseLaunch)
@@ -258,6 +266,7 @@ def test_native_dense_graph_hot_path_does_not_materialize_python_facts(monkeypat
     assert len(frames) == 1
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_frames_are_per_call():
     s, facts, frames = _fixture(paged=True)
     _native(s, facts)  # initialize pure geometry before concurrent entry
@@ -271,6 +280,7 @@ def test_native_dense_frames_are_per_call():
     assert {(f[s.index["q_ptr"]], f[s.index["stream"]]) for f in frames} == {(facts["q"].ptr + i * 0x100000, 17 + i) for i in range(12)}
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_optional_and_tail_contract():
     s, facts, _ = _fixture(lse=False, lengths=False)
     _equal(s, facts)
@@ -289,6 +299,7 @@ def test_native_dense_optional_and_tail_contract():
         binding_reference.bind_dense(s, changed, 17, 17)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("right", [-4, -1, 0, 1])
 def test_native_dense_signed_causal_tail_contract(right):
     s, facts, _ = _fixture(lengths=False)
@@ -299,6 +310,7 @@ def test_native_dense_signed_causal_tail_contract(right):
     _equal(s, facts)
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_empty_geometry_and_observed_bytes():
     s, facts, _ = _fixture()
     changed = dict(facts, q=facts["q"]._replace(shape=(), strides=()))
@@ -317,8 +329,19 @@ def test_native_dense_empty_geometry_and_observed_bytes():
         s.native.bind(pack, tuple(range(len(prep._NATIVE_DENSE_ROLES))), 17)
 
 
-def test_native_dense_shared_table_stride_host_contract():
+@pytest.mark.cpu_only_test
+def test_native_dense_single_q_independent_table_strides():
     s, facts, _ = _fixture(paged=True)
+    first = _equal(s, facts)
+    changed = dict(facts, block_table_v=facts["block_table_v"]._replace(strides=(16, 2), span=63))
+    second = _equal(s, changed)
+    assert first[s.index["table_v_strides"]] == second[s.index["table_strides"]] == (8, 1)
+    assert second[s.index["table_v_strides"]] == (16, 2)
+
+
+@pytest.mark.cpu_only_test
+def test_native_dense_shared_table_stride_host_contract():
+    s, facts, _ = _fixture(paged=True, d=256)
     assert "table_v_strides" not in s.index
     _equal(s, facts)
     changed = dict(facts, block_table_v=facts["block_table_v"]._replace(strides=(16, 2), span=63))
@@ -663,6 +686,7 @@ def test_native_dense_envelope_owners_rebind_and_replay(d, d_v, sq, prefill, dty
     test_native_dense_graph_fresh_bindings_and_changed_replay(False, d, sq, dtype_name, monkeypatch, request, d_v=d_v, prefill=prefill)
 
 
+@pytest.mark.cpu_only_test
 def test_native_dense_unknown_storage_contract_is_preserved():
     s, facts, _ = _fixture(paged=True)
     _equal(s, {name: f._replace(span=-1, device=(-1, -1)) for name, f in facts.items()})
@@ -826,6 +850,7 @@ def test_native_decode_new_flavors_keep_int64_table_stride(d, monkeypatch, reque
     test_native_dense_graph_fresh_bindings_and_changed_replay(True, d, 1, "bfloat16", monkeypatch, request, wide_tables=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("paged,hnd,v_hnd", [(False, False, False), (True, False, True), (True, True, False)])
 @pytest.mark.parametrize("d,d_v", [(576, 512), (576, 504), (568, 512), (520, 264)])
 def test_native_d576_dense_binding(paged, hnd, v_hnd, d, d_v):
@@ -836,7 +861,23 @@ def test_native_d576_dense_binding(paged, hnd, v_hnd, d, d_v):
     assert not frames
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d,d_v", [(576, 576), (584, 512), (576, 256), (575, 512), (576, 510)])
 def test_native_d576_binding_rejects_outside_envelope(d, d_v):
     with pytest.raises(ValueError, match="supported half attention head dimension pair"):
         _fixture(d=d, d_v=d_v)
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_bi_merged_o_scratch_overlap_rejects_before_resetting_locks(observed, monkeypatch):
+    fills = []
+    monkeypatch.setattr(prep._buffers, "fill_word_async", lambda *args: fills.append(args))
+    spec = SimpleNamespace(bi_om_bytes=4096, bi_om_lock_words=16, index={"o_partial_ptr": 0})
+    # A (2, 1, 65, 4) int32 key mask: 520 words from 0x100000; a bare address carries span -1.
+    mask = prep.BufferFacts(0x100000, "int32", (2, 0), 520 if observed else -1, (2, 1, 65, 4), (260, 260, 4, 1))
+    frame = [None]
+    with pytest.raises(ValueError, match="overlaps key_mask"):
+        prep._bind_bi_om(spec, frame, {"key_mask": mask}, 0x100400, 17)
+    assert fills == [] and frame == [None]
+    prep._bind_bi_om(spec, frame, {"key_mask": mask}, 0x100000 + 520 * 4 + 16, 17)
+    assert frame == [0x100000 + 520 * 4 + 16] and len(fills) == 1

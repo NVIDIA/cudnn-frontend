@@ -339,6 +339,7 @@ def test_frost_transpose_shared_input_and_binding_keys(monkeypatch):
         assert launches[-1][0][:3] == (160, 160, 264)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_transpose_dtype_inheritance():
     """Keep transpose outputs at the original pointwise dtype."""
@@ -349,6 +350,7 @@ def test_frost_transpose_dtype_inheritance():
     assert all(n.outputs["OUT_0"].get_data_type() == BF16 for n in nodes)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "problem,reason", [("permutation", "rank-3|last-two"), ("dtype", "dtype changes"), ("shape", "expected output shape"), ("output", "materialized")]
 )
@@ -369,6 +371,7 @@ def test_frost_transpose_rejection(problem, reason):
         analyze(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_transpose_epilogue_rejected():
     """Decline epilogue transposes rather than silently dropping their semantics."""
@@ -403,6 +406,7 @@ def _reference(buffers, side, position, scaled, dtype, epilogue=False):
     return value.to(dtype)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_transpose_epilogue_reference_rounding():
     """Keep virtual GEMM precision until the epilogue add rounds its output."""
@@ -490,6 +494,7 @@ def test_frost_transpose_gpu(side, position, scaled, swapped, dtype, prefix, bro
             captured.reset()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_transpose_identity_pure_and_mixed_rounding():
     """Preserve mixed pointwise rounding through identity and matrix transposes."""
@@ -546,6 +551,7 @@ def test_frost_transpose_scalar_and_shared_scale(monkeypatch, scalar_first):
     assert launches[-1][0][:3] == (160, 224, 264)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("problem", ["rank", "unrelated", "multi", "transpose-output"])
 @pytest.mark.L0
 def test_frost_transpose_scope_rejection(problem):
@@ -708,6 +714,7 @@ def test_frost_transpose_keeps_untransposed_epilogue_branch(monkeypatch, swapped
     torch.testing.assert_close(got, expected.view(prod(prefix), 128, 128), atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_transpose_shared_epilogue_view_rejected():
     """Reject a shared epilogue branch that still requires an observable transpose."""
@@ -795,6 +802,7 @@ def test_frost_transpose_rank_rejects_non_affine_batch(monkeypatch):
         analyze(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("prefix", [(2, 3), (1, 3)])
 @pytest.mark.L0
 def test_frost_transpose_rank_rejects_partial_batch_broadcast(prefix):
@@ -804,6 +812,7 @@ def test_frost_transpose_rank_rejects_partial_batch_broadcast(prefix):
         analyze(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_transpose_rank_rejects_batch_axis_permutation():
     """Reject batch permutations even when equal extents hide the shape change."""
@@ -831,6 +840,7 @@ def test_frost_transpose_rank_pins_batch_axes_and_rank(monkeypatch):
     assert len(launches) == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("prefix", [(), (1,), (2, 3)])
 @pytest.mark.parametrize("swapped", [False, True])
 @pytest.mark.L0
@@ -881,6 +891,7 @@ def test_frost_transpose_rank_unit_aux_axes_and_recovery(monkeypatch, prefix, bi
     assert len(launches) == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("shape,stride", [((2, 3, 4, 8), (96, 32, 8, 1)), ((2, 3, 4, 8), (120, 40, 1, 4)), ((2, 1, 3, 4, 8), (120, 999, 40, 1, 4))])
 @pytest.mark.L0
 def test_frost_matrix_batch_layout_contract(shape, stride):
@@ -890,6 +901,7 @@ def test_frost_matrix_batch_layout_contract(shape, stride):
     assert st[-2:] == stride[-2:]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_matrix_batch_int64_boundaries():
     # Validate host widths without attempting an enormous allocation.
@@ -900,6 +912,7 @@ def test_frost_matrix_batch_int64_boundaries():
         fold_batch_layout((1 << 32, 1 << 32, 1, 1), (1 << 32, 1, 1, 1))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "shape,stride",
     [
@@ -1060,6 +1073,7 @@ compiled = cute.compile(entry, fake_index_input, fake_output, cute.runtime.make_
             captured.reset()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("matrix_axis", [0, 1])
 @pytest.mark.parametrize("epilogue", [False, True])
@@ -1291,6 +1305,7 @@ def test_frost_identity_zero_batch_stride(monkeypatch, side):
     torch.testing.assert_close(got, expected, atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_identity_zero_batch_output_rejected():
     """Accept read-only broadcasting without permitting overlapping output writes."""
@@ -1302,6 +1317,7 @@ def test_frost_identity_zero_batch_output_rejected():
         analyze(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("prefix,side", [((4,), "ab"), ((2, 3), "")])
 def test_frost_matrix_view_zero_batch_stride_remains_rejected(prefix, side):
@@ -1342,6 +1358,7 @@ def test_frost_matrix_gen_index_graph_binding(monkeypatch, prefix, axis, swapped
         assert len(launches) == before and torch.all(buffers["y"] == 123)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_frost_identity_broadcast_layout_scope():
     """Zero-pitch opt-in cannot relax nonidentity folds or writable overlap checks."""

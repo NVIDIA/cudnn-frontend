@@ -39,6 +39,7 @@ def opened(monkeypatch, tmp_path):
     return names
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("sub", ["nvidia/cudnn/lib", "nvidia/cudnn_jit/lib"])
 def test_dlopen_finds_wheel_on_sys_path_outside_purelib(opened, monkeypatch, tmp_path, sub):
@@ -53,6 +54,7 @@ def test_dlopen_finds_wheel_on_sys_path_outside_purelib(opened, monkeypatch, tmp
     assert opened == [str(lib)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_dlopen_skips_non_str_sys_path_entries(opened, monkeypatch, tmp_path):
     # The import system ignores sys.path entries that are not str, so the
@@ -67,6 +69,7 @@ def test_dlopen_skips_non_str_sys_path_entries(opened, monkeypatch, tmp_path):
     assert collect_env._fe_backend_search().startswith(os.path.realpath(lib))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_dlopen_falls_back_to_soname_without_wheel(opened, monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "path", [str(tmp_path / "other")])

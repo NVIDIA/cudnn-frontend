@@ -23,6 +23,7 @@ def _require_accumulation():
         pytest.skip(f"dense d128 accumulation requires cc in {ACCUMULATION_CCS} and public CuTeDSL >= 4.8; got {torch.cuda.get_device_capability()}")
 
 
+@pytest.mark.cpu_only_test
 def test_implementation_selection_is_plan_time():
     from cudnn.sdpa.bwd.d128_contract import ACCUMULATION, RECOMPUTE, select_implementation
 
@@ -54,6 +55,7 @@ def test_implementation_selection_is_plan_time():
         assert select_implementation(**(args | changed)) == ACCUMULATION, changed
 
 
+@pytest.mark.cpu_only_test
 def test_accumulation_sequence_scalars_fit_int32():
     from cudnn.sdpa.bwd.d128_contract import ACCUMULATION, RECOMPUTE, select_implementation
 
@@ -64,6 +66,7 @@ def test_accumulation_sequence_scalars_fit_int32():
         assert select_implementation(**(args | {field: 2**31 + 128})) == RECOMPUTE
 
 
+@pytest.mark.cpu_only_test
 def test_accumulation_scheduler_divisor_fits_int32():
     from cudnn.sdpa.bwd.d128_contract import ACCUMULATION, RECOMPUTE, select_implementation
 

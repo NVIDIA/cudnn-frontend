@@ -199,6 +199,7 @@ def _wait_sites(code):
 # --- structural pins: the port is the SM100 body plus the declared Rubin deltas -------
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_decode_routes_to_the_rubin_sibling():
     """The decode record routes to sm107/d256_f16_swap_ab/kernel.py on cc 10.7 (ahead of the shared
     paged-prefill arm: the paged record too) and to the SM100 file otherwise."""
@@ -209,6 +210,7 @@ def test_sm107_decode_routes_to_the_rubin_sibling():
     assert sm100.__file__.endswith("/sm100/d256_f16_swap_ab/kernel.py") and "sm100_decode" in sm100.__name__, sm100.__name__
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "change",
     [
@@ -236,6 +238,7 @@ def test_cluster_combine_keeps_other_decode_contracts_unfused(change):
             mod.compile(cluster_combine=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kwargs", [{"use_pdl": True}, {"has_lse": False}, {"d_qk": 248}, {"d_v": 248}])
 def test_cluster_combine_rejects_incompatible_compile_contract(kwargs):
     mod = _load(dtype_qkv=2, split_kv=8, pack_gqa=True, qh_per_kh=16, decode_q_tile=16)
@@ -243,6 +246,7 @@ def test_cluster_combine_rejects_incompatible_compile_contract(kwargs):
         mod.compile(cluster_combine=True, **kwargs)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_decode_body_matches_the_sm100_body():
     """The partial producer remains the SM100 body line for line, modulo the
@@ -464,6 +468,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("n_q", [16, 32, 64])
 def test_sm107_decode_descriptor_version_matches_the_smem_budget(n_q):
     """DESC_VERSION is derived from the layout (config_sm107.d256_decode_desc_version) and is 0 at
@@ -495,6 +500,7 @@ def test_sm107_decode_descriptor_version_matches_the_smem_budget(n_q):
     assert lay["red_start"] - lay["mred_start"] >= 4 * mod.MAX_RED_WORDS and lay["tmem_ptr_start"] - lay["red_start"] >= 4 * mod.RED_WORDS, lay
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_decode_every_smem_tile_takes_the_module_desc_version():
     """Every SmemTile of the module is wired to DESC_VERSION (4 tiles: Q^T, the K/V ring as
@@ -506,6 +512,7 @@ def test_sm107_decode_every_smem_tile_takes_the_module_desc_version():
     assert not re.search(r"desc_version=[01]\b", code), "a re-literalled desc_version bypasses DESC_VERSION"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_sm107_decode_ring_waits_take_the_module_spin_constant():
     """SPIN_RING_WAITS holds the measured per-kernel value (False: the sleeping form the SM100
@@ -526,6 +533,7 @@ def test_sm107_decode_ring_waits_take_the_module_spin_constant():
     assert code.count("spin=") == 11, "a spin= outside a .wait( call"
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_decode_config_twin_backstops():
     """config_sm107.make_cfg_d256_decode: the SM100 record's predicates plus the Rubin ones --
     the gate / pre-folded scale / other-template / SM100 batch-invariant records are refused by name, the Rubin prefill
@@ -612,6 +620,7 @@ def test_sm107_decode_config_twin_backstops():
         assert (config_sm107.decode_d256_route_widths(pack, paged=paged, masked=masked) == (16, 32, 64)) is admits, (pack, paged, masked)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_decode_module_declines_below_the_dsl_floor(monkeypatch):
     """Rule 7 probe: a DSL without the sm_107a target makes the module raise the TYPED decline
     (NotImplementedError naming the installed version) before any kernel body is defined.  A
@@ -629,6 +638,7 @@ def test_sm107_decode_module_declines_below_the_dsl_floor(monkeypatch):
         load_template(path, TemplateParams(decode_q_tile=16, seq_kv_lens_present=True, stats_log2=True, window_left=77, window_right=5), tag="dsl_floor_probe")
 
 
+@pytest.mark.cpu_only_test
 def test_decode_q_tile_rule():
     """The SM100 routing rule is untouched (16 rows ride the decode tile; the 32-column tile is a
     valid config, D256_DECODE_MAX_Q_ROWS, that line does not select) and the Rubin rule
@@ -691,6 +701,7 @@ def test_decode_q_tile_rule():
     assert engines.decode_d256_q_tile_for_row(caps107, 4, 12, paged=True, masked=True) == 64
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_row_and_predicate_agree_on_the_decode_tile():
     """The facts-level twin (engines.d256_decode_tile_selected) of the adapter's _decode_q_tile on the
     Rubin row: a decode-shaped half d256 graph is selected (paged or dense, sink or not); a gated,
@@ -734,6 +745,7 @@ def test_sm107_row_and_predicate_agree_on_the_decode_tile():
     assert not engines.d256_decode_tile_selected(caps, SdpaGraphFacts(**{**causal, "s_q": 11}), 12)  # 132 rows: a third unit, past the route
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_facts_twin_rule_and_ranked_list_agree_on_the_packed_decode_tile():
     """The three readings of the Rubin d256 decode route agree over a grid of (group, S_q, paged, masked): the facts twin
     (``engines.decode_d256_q_tile_for_row`` + ``_facts_decode_form_kw``: the Rubin arguments by keyword, behind the Blackwell
@@ -790,6 +802,7 @@ def test_sm107_facts_twin_rule_and_ranked_list_agree_on_the_packed_decode_tile()
     assert plans and all(p.knobs.pack_gqa is True for p in plans), [p.knobs for p in plans]
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_row_predicate_and_heuristics_agree_on_the_gated_decode_tile():
     """The gate-in-combine contract at the facts level, on the Rubin row: a GATED decode-shaped half
     d256 graph (the ``mul(O_v, sigmoid(G))`` tail) is served on the decode tile through its SPLIT --
@@ -2794,6 +2807,7 @@ def _nvdisasm_candidates():
     return [c for c in dict.fromkeys(cands) if os.path.isfile(c) and os.access(c, os.X_OK)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(107)
 @pytest.mark.parametrize(
     ("g", "form"),

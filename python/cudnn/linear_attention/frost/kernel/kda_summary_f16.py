@@ -34,7 +34,7 @@ Algorithm overview (per chunk c, tokens [cC, (c+1)C), for each chain X in {H, M}
   KK (register MMA) : W_kk[BT,BT] = K decay @ K inv^T;  L = Beta * tril(W_kk, -1)   (shared by both chains)
   T_inv (register MMA) : T_inv = (I + L)^-1 blockwise, 4x4 diagonal blocks then the 4 -> 8 and 8 -> 16 corrections
   K*state GEMM   : KS_X[BT,DV] = K decay @ S_X
-  BF16 Y staging: keep KS_X, the residual and Beta multiplication in fp32; round only the final Y operand.
+  Y staging      : keep KS_X, the residual and Beta multiplication in fp32; round only the final Y operand.
   U GEMM         : U_X[BT,DV]  = T_inv @ Y_X,  Y_H = Beta * (V - KS_H), Y_M = Beta * (0 - KS_M)
   KV update GEMM : S_upd_X[DK,DV] = K restore^T @ U_X   (H then M per stage, so chain M trails H by one stage)
 
@@ -921,7 +921,7 @@ def compute0_warp_group(
                     if token_idx < batch_seqlen:
                         beta_value = mBeta[batch_start + token_idx, head_o].to(cutlass.Float32)
                         if cutlass.const_expr(cfg.beta_sigmoid):
-                            beta_value = (sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
+                            beta_value = sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)
                     sBeta_raw[raw_stage * cfg.b_t + lane_idx] = beta_value
                 bars.mb_beta_ready[raw_stage].arrive()
             bars.mb_raw_ready[raw_stage].wait(raw_parity)
@@ -1329,9 +1329,9 @@ def compute1_warp_group(
     key half of both, staging the Y / U inputs of both chains (H first, M second at every stage) and storing H and M.
 
     H uses beta * (V - projection), M uses beta * (0 - projection). Both BF16
-    paths retain FP32 projection/residual/beta arithmetic until Y packing;
-    FP16 preserves packed arithmetic. Initial and steady stages retain their
-    projection-completion waits and packed-operand publication protocol.
+    and FP16 retain FP32 projection/residual/beta arithmetic until Y packing.
+    Initial and steady stages retain their projection-completion waits and
+    packed-operand publication protocol.
     """
     nvvm.setmaxregister(
         cfg.num_regs_compute_group_1,
@@ -1761,9 +1761,11 @@ def compute1_warp_group(
                     packed_state[0:8],
                 )
 
+            nvvm.tcgen05_wait("store")
+            bars.mb_state_input_h_cg1_ready.arrive()
+
             # ---- fp32 decay of the right key half: state *= exp2(g last) -------------
             bars.mb_gate_exchange_ready[raw_stage].wait(raw_phase)
-            scaled_blocks = []
             for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
                 scaled = []
                 for scale_group in cutlass.range_constexpr(4):
@@ -1783,14 +1785,10 @@ def compute1_warp_group(
                             scale_frag[2 * t + 1],
                         )
                         scaled += [s0, s1]
-                scaled_blocks.append(scaled)
-            nvvm.tcgen05_wait("store")
-            bars.mb_state_input_h_cg1_ready.arrive()
-            for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
                 nvvm.tcgen05_st(
                     "32x32b",
                     nvvm.make_tmem_ptr(row_lo_addr + state_col_id_h + i * 16, cutlass.Float32),
-                    cutlass.Vector.from_elements(tuple(scaled_blocks[i - state_blocks_per_half]), cutlass.Float32),
+                    cutlass.Vector.from_elements(tuple(scaled), cutlass.Float32),
                 )
 
             # ---- state stage, right key half: pack, publish, fp32 decay --------------
@@ -1811,8 +1809,10 @@ def compute1_warp_group(
                     packed_state[0:8],
                 )
 
+            nvvm.tcgen05_wait("store")
+            bars.mb_state_input_m_cg1_ready.arrive()
+
             # ---- fp32 decay of the right key half: state *= exp2(g last) -------------
-            scaled_blocks = []
             for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
                 scaled = []
                 for scale_group in cutlass.range_constexpr(4):
@@ -1832,14 +1832,10 @@ def compute1_warp_group(
                             scale_frag[2 * t + 1],
                         )
                         scaled += [s0, s1]
-                scaled_blocks.append(scaled)
-            nvvm.tcgen05_wait("store")
-            bars.mb_state_input_m_cg1_ready.arrive()
-            for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
                 nvvm.tcgen05_st(
                     "32x32b",
                     nvvm.make_tmem_ptr(row_lo_addr + state_col_id_m + i * 16, cutlass.Float32),
-                    cutlass.Vector.from_elements(tuple(scaled_blocks[i - state_blocks_per_half]), cutlass.Float32),
+                    cutlass.Vector.from_elements(tuple(scaled), cutlass.Float32),
                 )
             state_update_index = advance(state_update_index, cfg.smem_decay_stages)
 

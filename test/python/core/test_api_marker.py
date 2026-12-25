@@ -34,6 +34,7 @@ def ranges(monkeypatch):
     return events
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("enabled", [False, True])
 def test_marker_keeps_the_function_and_records_stability(monkeypatch, enabled):
     monkeypatch.setattr(_api, "enabled", enabled)
@@ -48,11 +49,13 @@ def test_marker_keeps_the_function_and_records_stability(monkeypatch, enabled):
     assert api_info(unmarked()) is None
 
 
+@pytest.mark.cpu_only_test
 def test_unknown_stability_is_rejected():
     with pytest.raises(ValueError, match="stability"):
         cudnn_api(stability="beta")
 
 
+@pytest.mark.cpu_only_test
 def test_ranges_nest_and_close_on_error(ranges):
     @cudnn_api(stability="experimental")
     def op(fail=False):
@@ -69,6 +72,7 @@ def test_ranges_nest_and_close_on_error(ranges):
     assert ranges == expected * 2
 
 
+@pytest.mark.cpu_only_test
 def test_ranges_off_cost_no_nvtx_call(monkeypatch):
     monkeypatch.setattr(_api, "enabled", False)
     monkeypatch.setattr(_api, "push", None)
@@ -77,6 +81,7 @@ def test_ranges_off_cost_no_nvtx_call(monkeypatch):
     assert cudnn_api(stability="experimental")(sample) is sample
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("requested, attached, expected", [(None, False, False), (None, True, True), ("0", True, False), ("1", False, True)])
 def test_ranges_follow_the_attached_tool_unless_overridden(requested, attached, expected):
     env = {key: value for key, value in os.environ.items() if key not in ("CUDNN_FRONTEND_NVTX", "NVTX_INJECTION64_PATH")}
@@ -97,6 +102,7 @@ def torch_stub(has_nvtx):
     return {"torch": torch, "torch._C": binding}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "nvtx, torch, source",
     [(True, None, "nvtx"), (True, True, "nvtx"), (True, False, "nvtx"), (False, True, "torch"), (False, False, None), (False, None, None)],
@@ -120,6 +126,7 @@ def test_binding_is_nvtx_then_torch_and_its_absence_never_fails_a_call(monkeypat
     assert _api.push is expected
 
 
+@pytest.mark.cpu_only_test
 def test_jax_tracing_emits_no_api_range(ranges):
     jax = pytest.importorskip("jax")
     np = pytest.importorskip("numpy")
@@ -137,6 +144,7 @@ def test_jax_tracing_emits_no_api_range(ranges):
     assert ranges == []
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "name, framework",
     [("sdpa_forward_jax", "jax"), ("sdpa_backward_jax", "jax"), ("gqa_attention_forward", "torch"), ("gqa_attention_backward", "torch")],

@@ -14,6 +14,7 @@ def _graph():
     return cudnn.pygraph(compute_data_type=dt.FLOAT, intermediate_data_type=dt.FLOAT)
 
 
+@pytest.mark.cpu_only_test
 def test_tensor_scale_multiplication_cannot_be_reassociated():
     graph = _graph()
     a = graph.tensor([4, 32], data_type=dt.FP8_E4M3)
@@ -27,6 +28,7 @@ def test_tensor_scale_multiplication_cannot_be_reassociated():
         graph.create_execution_plans()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("batch_invariant", [False, True])
 def test_matmul_pdl_requires_batch_invariant_mixed_projection(batch_invariant):
     graph = _graph()

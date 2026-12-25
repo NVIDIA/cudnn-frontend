@@ -18,7 +18,7 @@ import pytest
 import torch
 
 import cudnn.QSA.selection as qsa_mod
-from cudnn.frost.buffers import cutedsl_requirement_error
+from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error, cutedsl_requirement_error
 
 QSA_BLOCK_SIZE, QSA_TOP_K, qsa_select_forward = qsa_mod.QSA_BLOCK_SIZE, qsa_mod.QSA_TOP_K, qsa_mod.qsa_select_forward  # the module imported ONE way
 
@@ -43,16 +43,23 @@ needs_sm100_family = pytest.mark.skipif(
 # failing; the form checks ahead of the gate and the version-decline cell itself run on any DSL.
 _CUTEDSL_REQUIREMENT = cutedsl_requirement_error("qsa_select_forward")  # None at or above the floor
 needs_dsl_floor = pytest.mark.skipif(_CUTEDSL_REQUIREMENT is not None, reason=str(_CUTEDSL_REQUIREMENT))
+_TARGET_REQUIREMENT = None if _cc() is None else (cutedsl_arch_requirement_error(_cc()) or cutedsl_compiler_requirement_error(_cc()))
+needs_target = pytest.mark.skipif(_TARGET_REQUIREMENT is not None, reason=str(_TARGET_REQUIREMENT))
+
+
+def _e4m3_tol():
+    # Hopper native FP8 WGMMA uses reduced internal accumulation precision (higher than fp16, lower than fp32).
+    return 5e-3 if _cc() == (9, 0) else 1e-4
 
 
 def _cu(lengths, device):
     return torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device=device)
 
 
-def _qsa_reference(qi, kbar, cu_seqlens_q, q_pos0, block_size, scale):
+def _qsa_reference(qi, kbar, cu_seqlens_q, q_pos0, block_size, scale, w=None):
     """fp64 dense indexer scores per token: ``[T, n_blocks_max]`` with ``-inf`` outside the visible blocks.
 
-    ``score[t, b] = scale * sum_h relu(qi[t, h] . kbar[s, b])`` for ``b < floor((pos_t + 1) / block_size)``,
+    ``score[t, b] = scale * sum_h w[t, h] * relu(qi[t, h] . kbar[s, b])`` for ``b < floor((pos_t + 1) / block_size)``,
     ``pos_t = q_pos0[s] + (t - cu_seqlens_q[s])`` -- the selector's contract, re-derived without the DSA tree.
     """
     cu = cu_seqlens_q.tolist()
@@ -63,7 +70,10 @@ def _qsa_reference(qi, kbar, cu_seqlens_q, q_pos0, block_size, scale):
         q0, q1 = cu[s], cu[s + 1]
         if q1 == q0:
             continue
-        scores = torch.relu(torch.einsum("thd,nd->thn", qi[q0:q1].double(), kbar[s].double())).sum(dim=1) * scale
+        scores = torch.relu(torch.einsum("thd,nd->thn", qi[q0:q1].double(), kbar[s].double()))
+        if w is not None:
+            scores *= w[q0:q1, :, None].double()
+        scores = scores.sum(dim=1) * scale
         pos = pos0[s] + torch.arange(q1 - q0, device=qi.device)
         limit = (pos + 1) // block_size
         visible = torch.arange(n_blocks_max, device=qi.device).view(1, -1) < limit.view(-1, 1)
@@ -116,9 +126,10 @@ def _inputs(lengths, n_blocks_max, device, seed=0, n_heads=_H, dtype=torch.bfloa
 @needs_cuda
 @needs_dsl_floor
 @pytest.mark.parametrize("n_heads", [2, 3, 12, 128])
-def test_qsa_select_declines_unsupported_head_counts(n_heads):
+def test_qsa_select_declines_unsupported_head_counts(n_heads, monkeypatch):
     device = torch.device("cuda")
     qi, kbar, cu = _inputs([8], 4, device, n_heads=n_heads)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 1))
     with pytest.raises(NotImplementedError, match=r"n_heads in \(4, 8, 16, 32, 64\)"):
         qsa_select_forward(qi, kbar, cu, top_k=2)
 
@@ -188,6 +199,10 @@ def test_qsa_select_declines_a_dsl_without_the_target(monkeypatch):
         qsa_mod, "cutedsl_arch_requirement_error", lambda cc: "SM107 requires a CuTe DSL build supporting sm_107a; found 4.7.0 without that target"
     )
     with pytest.raises(NotImplementedError, match="sm_107a"):
+        qsa_select_forward(qi, kbar, cu, top_k=2)
+    monkeypatch.setattr(qsa_mod, "cutedsl_arch_requirement_error", lambda cc: None)
+    monkeypatch.setattr(qsa_mod, "cutedsl_compiler_requirement_error", lambda cc: "SM107 requires a CuTe DSL compiler with CUDA 13.4 or newer")
+    with pytest.raises(NotImplementedError, match="CUDA 13.4"):
         qsa_select_forward(qi, kbar, cu, top_k=2)
 
 
@@ -493,6 +508,8 @@ def test_qsa_select_thd_tails_and_chunked_prefill():
     lengths, pos0 = [5, 2051, 133], [0, 0, 1024]
     n_blocks = [(p + n) // QSA_BLOCK_SIZE for p, n in zip(pos0, lengths)]
     qi, kbar, cu = _inputs(lengths, max(n_blocks), device, seed=7)
+    for s, n_done in enumerate(n_blocks):
+        kbar[s, n_done:] = float("nan")
     q_pos0 = torch.tensor(pos0, dtype=torch.int32, device=device)
 
     result = qsa_select_forward(qi, kbar, cu, q_pos0=q_pos0, n_blocks_per_seq=n_blocks, max_seqlen_q=max(lengths))
@@ -567,32 +584,76 @@ def test_qsa_select_constant_weight_matches_explicit_w_and_reads_a_strided_slab(
 
 
 @needs_dsl_floor
-@pytest.mark.skipif(_cc() != (9, 0), reason="the SM90 scorer reads kbar without TMA, so any element alignment is admitted")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, _E4M3])
-@pytest.mark.parametrize("shift", ["one_element", "four_bytes"])
-def test_qsa_select_sm90_kbar_off_a_16_byte_boundary_is_bitwise_the_aligned_selection(dtype, shift):
-    """A contiguous kbar that does not start on a 16-byte boundary selects bitwise what the aligned copy selects."""
+@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 scorer dispatch between WGMMA and warp-MMA fallback")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, _E4M3])
+def test_qsa_select_sm90_scorer_dispatch_matches_reference(dtype):
+    """SM90 unaligned kbar fallback and the max_seqlen_q 15/16 dispatch boundary match the fp64 reference."""
     device = torch.device("cuda")
+    # max_seqlen_q = 15 (aligned warp-MMA fallback) vs 16 (WGMMA) on the same leading sequence
+    qi_b, kbar_b, cu_b = _inputs([15, 16], 4, device, seed=19)
+    qi_b, kbar_b = qi_b.to(dtype), kbar_b.to(dtype)
+    short_out = qsa_select_forward(qi_b[:15], kbar_b[:1], cu_b[:2], top_k=1)
+    batched_out = qsa_select_forward(qi_b, kbar_b, cu_b, top_k=1)
+    torch.cuda.synchronize()
+    ref_short = _qsa_reference(qi_b[:15], kbar_b[:1], cu_b[:2], None, QSA_BLOCK_SIZE, _D**-0.5)
+    ref_batched = _qsa_reference(qi_b, kbar_b, cu_b, None, QSA_BLOCK_SIZE, _D**-0.5)
+    _assert_selection(short_out["block_ids"], short_out["scores"], ref_short, 1, tie_tol=1e-4)
+    _assert_selection(batched_out["block_ids"], batched_out["scores"], ref_batched, 1, tie_tol=_e4m3_tol() if dtype == _E4M3 else 1e-4)
+
+    # unaligned kbar falls back to warp-MMA even when max_seqlen_q >= 16
+    if dtype == torch.float16:
+        return
     lengths, n_blocks = [900, 333], 240
     qi, kbar, cu = _inputs(lengths, n_blocks, device, seed=17)
     qi, kbar = qi.to(dtype), kbar.to(dtype)
-    pad = 1 if shift == "one_element" else 4 // kbar.element_size()
-    storage = torch.empty(kbar.numel() + pad, dtype=dtype, device=device)
-    shifted = storage[pad:].view(kbar.shape)
-    shifted.copy_(kbar)
-    assert shifted.is_contiguous() and shifted.data_ptr() % 16 != 0
-
     aligned = qsa_select_forward(qi, kbar, cu, top_k=64)
-    unaligned = qsa_select_forward(qi, shifted, cu, top_k=64)
-    torch.cuda.synchronize()
-    # Slot order is unspecified: pair each score with its block id before comparing bytes.
-    for out in (aligned, unaligned):
-        out["block_ids"], order = torch.sort(out["block_ids"], dim=-1)
-        out["scores"] = torch.gather(out["scores"], -1, order)
-    assert torch.equal(aligned["block_ids"], unaligned["block_ids"])
-    assert torch.equal(aligned["scores"].view(torch.int32), unaligned["scores"].view(torch.int32))
     ref = _qsa_reference(qi, kbar, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(aligned["block_ids"], aligned["scores"], ref, 64, tie_tol=1e-3)
+    for shift in ("one_element", "four_bytes"):
+        pad = 1 if shift == "one_element" else 4 // kbar.element_size()
+        storage = torch.empty(kbar.numel() + pad, dtype=dtype, device=device)
+        shifted = storage[pad:].view(kbar.shape)
+        shifted.copy_(kbar)
+        assert shifted.is_contiguous() and shifted.data_ptr() % 16 != 0
+        unaligned = qsa_select_forward(qi, shifted, cu, top_k=64)
+        torch.cuda.synchronize()
+        _assert_selection(unaligned["block_ids"], unaligned["scores"], ref, 64, tie_tol=1e-4)
+    _assert_selection(aligned["block_ids"], aligned["scores"], ref, 64, tie_tol=_e4m3_tol() if dtype == _E4M3 else 1e-4)
+
+
+@needs_dsl_floor
+@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 WGMMA scorer")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, _E4M3])
+@pytest.mark.parametrize("prefix,n", [(65536, 128), (32643, 129)], ids=["64k_prefix", "one_key_tail"])
+def test_qsa_select_sm90_chunk_is_bitwise_stable_across_key_splits(dtype, prefix, n):
+    """A longer neighbor changes the number of CTAs scoring the first sequence."""
+    from cudnn import DSA
+    from determinism_utils import assert_bitwise, assert_replays
+
+    device = torch.device("cuda")
+    # In the second case only the last query sees the lone key in the final tile.
+    blocks = (prefix + n) // QSA_BLOCK_SIZE
+    qi, kbar, cu = _inputs([n, 517], blocks, device, seed=31)
+    qi, kbar = qi.to(dtype), kbar.to(dtype)
+    pos = torch.tensor([prefix, 0], dtype=torch.int32, device=device)
+    cu_k = torch.arange(3, dtype=torch.int32, device=device) * blocks
+    offsets, size = DSA.compress_topk_cand_buffer_size_thd(cu, cu_k, QSA_BLOCK_SIZE, pos)
+    first_size = int(offsets[1])
+
+    def run(batch):
+        cand = torch.full((first_size if batch == 1 else size,), torch.nan, device=device, dtype=torch.float32)
+        ids, scores = qsa_select_forward(
+            qi[:n] if batch == 1 else qi, kbar[:batch], cu[: batch + 1], q_pos0=pos[:batch], cand_buffer=cand, cand_batch_offsets=offsets[: batch + 1]
+        )
+        # Slot order is unspecified. Compare every candidate and keep each selected score paired with its id.
+        ids, order = ids[:n].sort(dim=-1)
+        return {"candidates": cand[:first_size], "ids": ids, "scores": scores[:n].gather(-1, order)}
+
+    single = assert_replays(lambda: run(1))
+    assert_bitwise(run(2), single, "packed chunk")
+    ref = _qsa_reference(qi[:n], kbar[:1], cu[:2], pos[:1], QSA_BLOCK_SIZE, _D**-0.5)
+    tol = _e4m3_tol() if dtype == _E4M3 else 1e-4
+    torch.testing.assert_close(single["candidates"].double(), ref[ref.isfinite()], atol=tol, rtol=tol)
+    _assert_selection(single["ids"], single["scores"], ref, QSA_TOP_K, tie_tol=tol)
 
 
 @needs_dsl_floor
@@ -796,6 +857,204 @@ def test_qsa_select_refuses_a_scale_prefix_on_the_bf16_arm_and_a_malformed_one()
 
 
 @needs_dsl_floor
+@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 scaled FP8 prefill")
+def test_qsa_select_sm90_scaled_fp8_graph_replay():
+    from cudnn import DSA
+    from determinism_utils import assert_bitwise
+
+    lengths, capacity, top_k = [5, 17], 137, 7
+    qi, kbar, cu = _inputs(lengths, capacity, "cuda", n_heads=64)
+    qi, kbar = qi.round().to(_E4M3), kbar.round().to(_E4M3)
+    rng = torch.Generator(device="cuda").manual_seed(41)
+    q_scale = torch.rand(qi.shape[:-1], generator=rng, device="cuda") + 0.25
+    k_scale = torch.rand(kbar.shape[:-1], generator=rng, device="cuda") + 0.5
+    w = torch.rand(q_scale.shape, generator=rng, device="cuda", dtype=torch.bfloat16)
+    pos = torch.tensor([0, 527], device="cuda", dtype=torch.int32)
+    kwargs = dict(top_k=top_k, q_pos0=pos, w=w, scale=0.125, q_scale=q_scale, k_scale=k_scale)
+    ids, scores = qsa_select_forward(qi, kbar, cu, **kwargs)
+    ref = _qsa_reference(qi.float() * q_scale[..., None], kbar.float() * k_scale[..., None], cu, pos, QSA_BLOCK_SIZE, kwargs["scale"], w)
+    _assert_selection(ids, scores, ref, top_k)
+    expected_ids, order = ids.sort()
+    expected_scores = scores.gather(1, order)
+
+    offsets, size = DSA.compress_topk_cand_buffer_size_thd(cu, _cu([capacity] * len(lengths), "cuda"), QSA_BLOCK_SIZE, pos)
+    kwargs.update(max_seqlen_q=max(lengths), block_ids_out=ids, scores_out=scores, cand_buffer=torch.empty(size, device="cuda"), cand_batch_offsets=offsets)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            qsa_select_forward(qi, kbar, cu, **kwargs)
+        for factor in (1, 1, 2):
+            q_scale.mul_(factor)
+            ids.fill_(-1)
+            scores.fill_(float("nan"))
+            graph.replay()
+            actual, order = ids.sort()
+            assert_bitwise(dict(ids=actual, scores=scores.gather(1, order)), dict(ids=expected_ids, scores=expected_scores * factor))
+    finally:
+        graph.reset()
+
+
+@needs_dsl_floor
+@pytest.mark.skipif(_cc() != (9, 0), reason="SM90 scaled FP8 prefill")
+def test_qsa_select_sm90_scaled_fp8_declines():
+    qi, kbar, cu = _inputs([8], 8, "cuda", n_heads=64)
+    qi, kbar = qi.to(_E4M3), kbar.to(_E4M3)
+    qs, ks = torch.ones((8, 64), device="cuda"), torch.ones((1, 8), device="cuda")
+    scales = dict(q_scale=qs, k_scale=ks)
+    with pytest.raises(NotImplementedError, match="n_heads"):
+        qsa_select_forward(qi[:, :32].contiguous(), kbar, cu, q_scale=qs[:, :32].contiguous(), k_scale=ks)
+    with pytest.raises(NotImplementedError, match="block_size"):
+        qsa_select_forward(qi, kbar, cu, block_size=2, **scales)
+    for prefix in ("cu_seqlens_q_scale_padded", "cu_seqlens_k_scale_padded"):
+        with pytest.raises(NotImplementedError, match="padded prefixes"):
+            qsa_select_forward(qi, kbar, cu, **scales, **{prefix: cu})
+    with pytest.raises(NotImplementedError, match="contiguous qi"):
+        qsa_select_forward(qi.new_empty((8, 65, _D))[:, :64], kbar, cu, **scales)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        qsa_select_forward(qi, kbar, cu, q_scale=qs, k_scale=ks.new_empty(9)[1:].view_as(ks))
+    with pytest.raises(ValueError, match="float32"):
+        qsa_select_forward(qi, kbar, cu, q_scale=qs.to(torch.float8_e8m0fnu), k_scale=ks)
+
+
+@needs_cuda
+@needs_dsl_floor
+def test_qsa_select_rejects_invalid_mxfp8_scales(monkeypatch):
+    qi, kbar, cu = _inputs([8, 8], 129, "cuda")
+    q8, k8 = qi.to(_E4M3), kbar.to(_E4M3)
+    sf = torch.empty((1, 512, 4), dtype=torch.float8_e8m0fnu, device="cuda")
+    with pytest.raises(ValueError, match="k_scale"):
+        qsa_select_forward(q8, k8, cu, q_scale=sf)
+    with pytest.raises(ValueError, match="q_scale"):
+        qsa_select_forward(qi, kbar, cu, q_scale=sf, k_scale=sf)
+    with pytest.raises(ValueError, match="cu_seqlens_k_scale_padded"):
+        qsa_select_forward(q8, k8, cu, cu_seqlens_k_scale_padded=cu)
+    with pytest.raises(ValueError, match="cu_seqlens_k_scale_padded"):
+        qsa_select_forward(q8, k8, cu, q_scale=sf, k_scale=sf, cu_seqlens_k_scale_padded=cu.long())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 1))
+    with pytest.raises(NotImplementedError, match=r"10\.1"):
+        qsa_select_forward(q8, k8, cu, q_scale=sf, k_scale=sf)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    for bad in (sf.view(torch.uint8), sf.cpu(), sf[:, :0], sf[:, :-1], sf.transpose(1, 2)):
+        with pytest.raises(ValueError, match="q_scale"):
+            qsa_select_forward(q8, k8, cu, q_scale=bad, k_scale=sf)
+    with pytest.raises(ValueError, match="k_scale"):
+        qsa_select_forward(q8, k8, cu, q_scale=sf, k_scale=sf[:, :384])
+
+
+@needs_cuda
+@needs_dsl_floor
+@pytest.mark.skipif(not hasattr(torch, "float4_e2m1fn_x2"), reason="packed FP4 unavailable")
+def test_qsa_select_rejects_invalid_fp4_inputs(monkeypatch):
+    qi = torch.empty((8, _H, 64), dtype=torch.float4_e2m1fn_x2, device="cuda")
+    kbar = qi.new_empty((1, 128, 64))
+    cu = _cu([8], "cuda")
+    sf = torch.empty((1, 128, 4), dtype=torch.float8_e8m0fnu, device="cuda")
+    with pytest.raises(ValueError, match="bfloat16"):
+        qsa_select_forward(qi, torch.empty((1, 128, _D), dtype=torch.bfloat16, device="cuda"), cu)
+    with pytest.raises(ValueError, match="bfloat16"):
+        qsa_select_forward(torch.empty_like(qi, dtype=torch.float32), torch.empty_like(kbar, dtype=torch.float32), cu)
+    with pytest.raises(ValueError, match="q_scale and k_scale"):
+        qsa_select_forward(qi, kbar, cu)
+    with pytest.raises(ValueError, match="64"):
+        qsa_select_forward(qi.new_empty((8, _H, 128)), kbar, cu, q_scale=sf, k_scale=sf)
+    with pytest.raises(ValueError, match="k_scale"):
+        qsa_select_forward(qi, kbar, cu, q_scale=sf, k_scale=sf.view(_E4M3))
+    with pytest.raises(ValueError, match="bfloat16 head weights"):
+        qsa_select_forward(qi, kbar, cu, q_scale=sf, k_scale=sf, w=torch.empty((8, _H), device="cuda"))
+    for cc in ((9, 0), (10, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cc)
+        with pytest.raises(NotImplementedError, match="SM100"):
+            qsa_select_forward(qi, kbar, cu, q_scale=sf, k_scale=sf)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    with pytest.raises(ValueError, match="q_scale"):
+        qsa_select_forward(qi, kbar, cu, q_scale=sf.view(_E4M3), k_scale=sf.view(_E4M3))
+    misaligned = sf.new_empty(sf.numel() + 1)[1:].view_as(sf)
+    with pytest.raises(ValueError, match="16-byte"):
+        qsa_select_forward(qi, kbar, cu, q_scale=sf, k_scale=misaligned)
+
+
+@needs_dsl_floor
+@needs_target
+@pytest.mark.skipif(_cc() not in ((10, 0), (10, 3), (10, 7)), reason="Block-scaled selector requires SM100/103/107")
+@pytest.mark.parametrize("precision", ["mxfp8", "mxfp4", "nvfp4"])
+@pytest.mark.parametrize("heads", [4, 64])
+def test_qsa_select_ragged_scale_prefixes_and_graph_replay(heads, precision):
+    from cudnn import DSA
+    from cudnn.deepseek_sparse_attention.utils.sm100.mxfp8_scale_utils import pack_k_scale_thd, pack_q_scale_thd
+    from deepseek_sparse_attention.cutedsl.dsa_utils import _require_sm100_indexer, make_random_indexer_input
+
+    _require_sm100_indexer(precision)
+    lengths, pos0, capacity, top_k = [5, 35], [245, 1021], 264, 128
+    cu = _cu(lengths, "cuda")
+    qi, q_ref, q_sf = make_random_indexer_input(precision, (sum(lengths), heads + 1, _D), device="cuda", seed=23)
+    qi, q_ref, q_sf = qi[:, :heads], q_ref[:, :heads], q_sf[:, :heads].contiguous()
+    kbar, k_ref, k_sf = make_random_indexer_input(precision, (len(lengths), capacity, _D), device="cuda", seed=27)
+    qi[-1].view(torch.uint8).zero_()
+    q_ref[-1].zero_()
+    q_pos0 = torch.tensor(pos0, dtype=torch.int32, device="cuda")
+    rng = torch.Generator(device="cuda").manual_seed(14)
+    w = torch.rand((sum(lengths), heads), generator=rng, device="cuda", dtype=torch.bfloat16) if heads == 64 else None
+    scale = _D**-0.5 * 0.25 if precision == "nvfp4" else (0.125 if precision == "mxfp8" else None)
+    ref = _qsa_reference(q_ref, k_ref, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5 if scale is None else scale, w)
+    cu_k = _cu([capacity] * len(lengths), "cuda")
+    offsets, size = DSA.compress_topk_cand_buffer_size_thd(cu, cu_k, QSA_BLOCK_SIZE, q_pos0)
+    ids = torch.empty((sum(lengths), top_k), dtype=torch.int32, device="cuda")
+    scores = torch.empty_like(ids, dtype=torch.float32)
+    kwargs = dict(
+        top_k=top_k,
+        q_pos0=q_pos0,
+        max_seqlen_q=max(lengths),
+        scale=scale,
+        w=w,
+        block_ids_out=ids,
+        scores_out=scores,
+        cand_buffer=torch.empty(size, device="cuda"),
+        cand_batch_offsets=offsets,
+    )
+
+    def pack(q_spans, k_counts, k_spans, *, explicit):
+        q_prefix, k_prefix = _cu(q_spans, "cuda"), _cu(k_spans, "cuda")
+        q_scale = pack_q_scale_thd(q_sf, cu, q_prefix, heads, out=q_sf.new_empty((1, sum(q_spans) * heads, q_sf.shape[-1])))
+        keys = torch.cat([s[:n] for s, n in zip(k_sf, k_counts)]).unsqueeze(1)
+        k_scale = pack_k_scale_thd(keys, _cu(k_counts, "cuda"), k_prefix, out=k_sf.new_empty((1, sum(k_spans), k_sf.shape[-1])))
+        scales = dict(q_scale=q_scale, k_scale=k_scale)
+        if explicit:
+            scales.update(cu_seqlens_q_scale_padded=q_prefix, cu_seqlens_k_scale_padded=k_prefix)
+        return scales
+
+    align = 128 // heads
+    q_spans = [((n + align - 1) // align) * align for n in lengths]
+    full = pack(q_spans, [capacity, capacity], [384, 384], explicit=False)
+    qsa_select_forward(qi, kbar, cu, **kwargs, **full)
+    _assert_selection(ids, scores, ref, top_k)
+    expected, order = ids.sort()
+    expected_scores = scores.gather(1, order)
+    assert torch.equal(expected[-1], torch.arange(top_k, device="cuda", dtype=torch.int32))
+    compact = pack([64, 64], [62, capacity], [128, 384], explicit=True)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            qsa_select_forward(qi, kbar, cu, **kwargs, **compact)
+            with torch.cuda.graph(graph, stream=stream):
+                qsa_select_forward(qi, kbar, cu, **kwargs, **compact)
+        torch.cuda.current_stream().wait_stream(stream)
+        for factor in (1, 1, 2):
+            if factor == 2:
+                packed = compact["q_scale"]
+                packed.copy_(packed.float() * factor)
+            ids.fill_(-1)
+            scores.fill_(float("nan"))
+            graph.replay()
+            actual, order = ids.sort()
+            assert torch.equal(actual, expected)
+            assert torch.equal(scores.gather(1, order), expected_scores * factor)
+    finally:
+        graph.reset()
+
+
+@needs_dsl_floor
 @needs_sm100_family
 def test_qsa_select_e4m3_cache_takes_a_precomputed_scale_prefix():
     """The e4m3 arm with the padded Q scale prefix handed in (the block's plan constant: ``_fp8_q_scale_prefix``, every length rounded up to
@@ -816,7 +1075,7 @@ def test_qsa_select_e4m3_cache_takes_a_precomputed_scale_prefix():
     assert torch.equal(torch.sort(given["block_ids"], dim=-1).values, torch.sort(per_call["block_ids"], dim=-1).values)
     assert torch.equal(torch.sort(given["scores"], dim=-1).values, torch.sort(per_call["scores"], dim=-1).values)
     ref = _qsa_reference(q8, k8, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(given["block_ids"], given["scores"], ref, QSA_TOP_K)
+    _assert_selection(given["block_ids"], given["scores"], ref, QSA_TOP_K, tie_tol=_e4m3_tol())
 
 
 @needs_dsl_floor
@@ -841,11 +1100,11 @@ def test_qsa_select_e4m3_cache_matches_the_fp64_reference_on_the_e4m3_values(n_b
     torch.cuda.synchronize()
 
     ref = _qsa_reference(q8, k8, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(fp8["block_ids"], fp8["scores"], ref, QSA_TOP_K)
+    tol = _e4m3_tol()
+    _assert_selection(fp8["block_ids"], fp8["scores"], ref, QSA_TOP_K, tie_tol=tol)
     _assert_selection(upcast["block_ids"], upcast["scores"], ref, QSA_TOP_K)
     visible = torch.isfinite(ref).sum(dim=-1)
     assert torch.equal((fp8["block_ids"] >= 0).sum(dim=-1), visible.clamp(max=QSA_TOP_K))
-    # the two kernels agree up to ties: an id in exactly one of the two sets lies within 1e-4 of the row's k-th reference score
     m8, m16 = _membership(fp8["block_ids"], n_blocks), _membership(upcast["block_ids"], n_blocks)
     differs = m8 ^ m16
     if bool(differs.any()):
@@ -853,7 +1112,7 @@ def test_qsa_select_e4m3_cache_matches_the_fp64_reference_on_the_e4m3_values(n_b
         topk = torch.topk(ref, k_eff, dim=-1).values
         kth = torch.where(torch.isfinite(topk), topk, torch.full_like(topk, float("inf"))).min(dim=-1).values
         assert bool(
-            ((ref - kth[:, None]).abs()[differs] <= 1e-4).all()
+            ((ref - kth[:, None]).abs()[differs] <= tol).all()
         ), f"{int(differs.sum())} ids differ between the e4m3 and the upcast-bf16 kernels beyond a tie"
 
 
@@ -869,13 +1128,15 @@ def test_qsa_select_e4m3_cache_thd_tails_and_chunked_prefill():
     n_blocks = [(p + n) // QSA_BLOCK_SIZE for p, n in zip(pos0, lengths)]
     qi, kbar, cu = _inputs(lengths, max(n_blocks), device, seed=23)
     q8, k8 = qi.to(_E4M3), kbar.to(_E4M3)
+    for s, n_done in enumerate(n_blocks):
+        k8[s, n_done:] = float("nan")
     q_pos0 = torch.tensor(pos0, dtype=torch.int32, device=device)
 
     result = qsa_select_forward(q8, k8, cu, q_pos0=q_pos0, n_blocks_per_seq=n_blocks, max_seqlen_q=max(lengths))
     torch.cuda.synchronize()
 
     ref = _qsa_reference(q8, k8, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(result["block_ids"], result["scores"], ref, QSA_TOP_K)
+    _assert_selection(result["block_ids"], result["scores"], ref, QSA_TOP_K, tie_tol=_e4m3_tol())
     ids = result["block_ids"]
     assert bool((ids[:3] == -1).all())
     assert torch.equal(ids[3:5, 0], torch.zeros(2, dtype=torch.int32, device=device)) and bool((ids[3:5, 1:] == -1).all())
@@ -914,7 +1175,7 @@ def test_qsa_select_e4m3_cache_flips_only_at_the_rank_boundary_against_the_bf16_
     ref16 = _qsa_reference(qi, kbar, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
     ref8 = _qsa_reference(q8, k8, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
     _assert_selection(bf16["block_ids"], bf16["scores"], ref16, QSA_TOP_K)
-    _assert_selection(fp8["block_ids"], fp8["scores"], ref8, QSA_TOP_K)
+    _assert_selection(fp8["block_ids"], fp8["scores"], ref8, QSA_TOP_K, tie_tol=_e4m3_tol())
     sparse = torch.isfinite(ref16).sum(dim=-1) > QSA_TOP_K
     assert int(sparse.sum()) == s_q - (QSA_BLOCK_SIZE * QSA_TOP_K + QSA_BLOCK_SIZE - 1)
     m16, m8 = _membership(bf16["block_ids"], n_blocks)[sparse], _membership(fp8["block_ids"], n_blocks)[sparse]

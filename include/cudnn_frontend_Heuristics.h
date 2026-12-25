@@ -177,7 +177,7 @@ class EngineHeuristicsBuilder_v8 {
     }
 
     //! When true, the heuristics return only engine configurations that do not need all CTAs co-resident
-    //! (CUDNN_ATTR_ENGINEHEUR_DISABLE_COOPERATIVE, cuDNN 9.31.0+).
+    //! (CUDNN_ATTR_ENGINEHEUR_DISABLE_COOPERATIVE, cuDNN 9.30.0+).
     auto
     setDisableCooperative(bool disable_cooperative_) -> EngineHeuristicsBuilder_v8 & {
         m_heuristics.disable_cooperative = disable_cooperative_;
@@ -284,12 +284,12 @@ class EngineHeuristicsBuilder_v8 {
 #endif
 
         if (m_heuristics.disable_cooperative) {
-#if (CUDNN_VERSION >= 93100)
-            NV_CUDNN_FE_DYNAMIC_CHECK_BACKEND_DESCRIPTOR(93100,
+#if (CUDNN_VERSION >= 93000)
+            NV_CUDNN_FE_DYNAMIC_CHECK_BACKEND_DESCRIPTOR(93000,
                                                          m_heuristics,
                                                          "CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR: SetAttribute "
                                                          "CUDNN_ATTR_ENGINEHEUR_DISABLE_COOPERATIVE requires cudnn "
-                                                         "version 9.31.0");
+                                                         "version 9.30.0");
             bool const disable_cooperative = true;
             status                         = detail::set_attribute(m_heuristics.pointer->get_backend_descriptor(),
                                            CUDNN_ATTR_ENGINEHEUR_DISABLE_COOPERATIVE,
@@ -307,7 +307,7 @@ class EngineHeuristicsBuilder_v8 {
             set_error_and_throw_exception(&m_heuristics,
                                           CUDNN_STATUS_NOT_SUPPORTED,
                                           "CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR: "
-                                          "CUDNN_ATTR_ENGINEHEUR_DISABLE_COOPERATIVE requires cudnn version 9.31.0");
+                                          "CUDNN_ATTR_ENGINEHEUR_DISABLE_COOPERATIVE requires cudnn version 9.30.0");
             return std::move(m_heuristics);
 #endif
         }

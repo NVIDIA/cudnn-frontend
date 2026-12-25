@@ -69,6 +69,8 @@ instruction: its leaf is the A slice, the A scale-factor slice, the B slice and 
 `mma32mx` steps `2t` and `2t + 1`): a different opaque step, hence a different class (`kfoldMX8K64_ne_kfoldMX8`). The 4-bit
 steps carry the same leaf: `mma64bs` / `mma128bs` (NVFP4, e4m3 scales per 16 elements, 64 / 128 elements per step) and
 `mma64mx` / `mma128mx4` (MXFP4, UE8M0 scales per 32, 64 / 128 per step); four more opaque steps, four more classes.
+`mma8tf32` is the tf32 K-step of 8 elements and `wgmma16` the sm_90 bf16 K-step of 16 (a warpgroup instruction, opaque
+apart from `mma16`); both carry the operand-slice leaf.
 `fma x y acc` is `fma.rn(x, y, acc)` (the block-scale class's per-block promotion), and `sfaBlk a kb` / `sfbBlk b kb`
 are the fp32 block scales of row `a` and of column `b`'s 128-column block at the 128-element K block `kb`: leaves, like
 the operand slices (`(sfa_blk m kb)` / `(sfb_blk (n / 128) kb)` in the printer). -/
@@ -84,6 +86,8 @@ inductive GTerm where
   | mma128mx4 (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
   | mma32mxw48 (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
   | mma64mxw48 (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
+  | mma8tf32 (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
+  | wgmma16 (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
   | add (acc p : GTerm)
   | mul (x y : GTerm)
   | fma (x y acc : GTerm)
@@ -443,6 +447,8 @@ structure Prims (α : Type) where
   mma128mx4 : α → RowData → Nat → ColData → α
   mma32mxw48 : α → RowData → Nat → ColData → α
   mma64mxw48 : α → RowData → Nat → ColData → α
+  mma8tf32 : α → RowData → Nat → ColData → α
+  wgmma16 : α → RowData → Nat → ColData → α
   add : α → α → α
   mul : α → α → α
   fma : α → α → α → α
@@ -466,6 +472,8 @@ def eval (P : Prims α) : GTerm → α
   | .mma128mx4 acc a t b => P.mma128mx4 (eval P acc) a t b
   | .mma32mxw48 acc a t b => P.mma32mxw48 (eval P acc) a t b
   | .mma64mxw48 acc a t b => P.mma64mxw48 (eval P acc) a t b
+  | .mma8tf32 acc a t b => P.mma8tf32 (eval P acc) a t b
+  | .wgmma16 acc a t b => P.wgmma16 (eval P acc) a t b
   | .add acc p => P.add (eval P acc) (eval P p)
   | .mul x y => P.mul (eval P x) (eval P y)
   | .fma x y acc => P.fma (eval P x) (eval P y) (eval P acc)

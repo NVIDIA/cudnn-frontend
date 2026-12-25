@@ -35,6 +35,7 @@ def _fixture(thd, d=128, stats=True):
     return spec, facts, frames, bind, execute, reference
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd,d", [(False, 64), (False, 128), (False, 256), (True, 128)])
 @pytest.mark.parametrize("change", ["missing", "dtype", "device", "host", "short", "misaligned", "size", "strides"])
 def test_sink_rejects_bad_storage_after_warmup(thd, d, change):
@@ -66,6 +67,7 @@ def test_sink_rejects_bad_storage_after_warmup(thd, d, change):
     assert frames[-1][spec.index["sinks_ptr"]] == fresh["sinks"].ptr
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd", [False, True])
 @pytest.mark.parametrize("stats", [False, True])
 @pytest.mark.parametrize("shape,strides", [((8,), (1,)), ((1, 8, 1, 1), (2**34, 1, 2**35, 2**36)), ((2, 4), (4, 1))])

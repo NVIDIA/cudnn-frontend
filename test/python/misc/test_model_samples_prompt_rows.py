@@ -104,6 +104,7 @@ def _failing(checks):
 
 
 # ---------------------------------------------------------------------- the rows of a pass
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_rows_of_a_pass_and_the_parts_of_a_long_prompt():
     """A pass has 8,192 rows at most -- sequences x tokens per sequence -- in whole pages of the attention cache: 8,192
@@ -121,8 +122,11 @@ def test_the_rows_of_a_pass_and_the_parts_of_a_long_prompt():
     assert all(n * passes.chunk(n) <= ROWS and passes.chunk(n) % PAGE == 0 for n in range(1, 200))
     row = configs.PROMPT_PROVIDERS["linear_attention.prompt"][-1]  # the chain: the last row of its block
     assert (row.key, row.rows, row.serves) == ("torch_ref.gdn_prompt", (1, ROWS), "up to 8,192 rows")
-    above = configs.PROMPT_PROVIDERS["linear_attention.prompt"][0]  # ... and the kernel row above it takes the same number
-    assert (above.key, above.rows) == ("fe.gated_delta_net+torch_ref.gdn_chains", (2, ROWS)) and above.serves.startswith("2 to 8,192 rows")
+    above = configs.PROMPT_PROVIDERS["linear_attention.prompt"][:-1]  # ... and the kernel rows above it take the same number
+    assert [row.key for row in above] == [
+        "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
+        "fe.gated_delta_net+torch_ref.gdn_chains",
+    ] and all(row.rows == (2, ROWS) and row.serves.startswith("2 to 8,192 rows") for row in above)
 
     # the parts of a long prompt: full chunks from a page border on, then what is left
     assert loop.prompt_chunks(0, 8192, 8192, PAGE) == [(0, 8192)]
@@ -163,6 +167,7 @@ def test_the_rows_of_a_pass_and_the_parts_of_a_long_prompt():
 
 
 # ---------------------------------------------------------------------- the first form at 8,192 rows
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_one_pass_of_8192_rows_leaves_what_8192_decode_steps_leave():
     """The form every pass of up to 1,024 rows is held in, once at the largest pass: a prompt of 8,192 tokens of one
@@ -196,6 +201,7 @@ MORE_CELLS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("sequences, tokens, paged, smaller_rows, fed", CELLS, ids=_cell_id)
 def test_one_pass_of_8192_rows_leaves_what_smaller_passes_leave(sequences, tokens, paged, smaller_rows, fed):
@@ -207,6 +213,7 @@ def test_one_pass_of_8192_rows_leaves_what_smaller_passes_leave(sequences, token
     _the_steps_behind_a_pass_and_smaller_passes(sequences, tokens, paged, smaller_rows, fed)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L1
 @pytest.mark.parametrize("sequences, tokens, paged, smaller_rows, fed", MORE_CELLS[:1], ids=_cell_id)
 def test_one_pass_of_one_sequence_of_8192_tokens_leaves_what_smaller_passes_leave(sequences, tokens, paged, smaller_rows, fed):
@@ -232,6 +239,7 @@ def _the_steps_behind_a_pass_and_smaller_passes(sequences, tokens, paged, smalle
     assert all(_same(x, y) for layer, other_layer in zip(larger.state.standing(), smaller.state.standing()) for x, y in zip(layer, other_layer))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L1
 @pytest.mark.parametrize("sequences, tokens, paged, smaller_rows, fed", MORE_CELLS[1:], ids=_cell_id)
 def test_a_large_pass_leaves_what_smaller_passes_leave_at_other_sizes(sequences, tokens, paged, smaller_rows, fed):
@@ -289,6 +297,7 @@ def _wrong_above(prompt_pass, rows, spoil):
     return wrong
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("defect", list(WRONG_AT_SIZE))
 def test_a_pass_that_is_wrong_at_the_larger_size_fails_the_line_that_sees_it(monkeypatch, defect):
@@ -312,6 +321,7 @@ def test_a_pass_that_is_wrong_at_the_larger_size_fails_the_line_that_sees_it(mon
     assert all(verdict == "PASS" for name, verdict in verdicts.items() if name != failing), checks.text()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "paged, smaller_more, held",
@@ -358,6 +368,7 @@ def test_a_row_written_behind_the_prompt_fails_the_cache_line_of_two_sizes_betwe
     assert tie_out.pass_size_checks(larger, smaller, prompts).ok
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_row_of_a_part_that_is_wrong_at_the_larger_size_fails_the_first_new_token(monkeypatch):
     """Two sequences of 200 tokens, one pass against four.  A larger pass that hands back the logits of another sequence, or
@@ -396,6 +407,7 @@ def test_a_row_of_a_part_that_is_wrong_at_the_larger_size_fails_the_first_new_to
     assert "the row of every part end both sides share, 3 of 3 (" in _line(checks, "first new token"), checks.text()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_record_that_does_not_end_with_the_prompt_fails_the_first_new_token(monkeypatch):
     """The row behind the prompt -- the first new token -- is the row of the last part of either side.  A larger side whose
@@ -428,6 +440,7 @@ def test_a_record_that_does_not_end_with_the_prompt_fails_the_first_new_token(mo
     assert checks.ok and "the row of every part end both sides share, 2 of 2 (" in _line(checks, "first new token"), checks.text()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_an_error_both_sizes_share_is_what_the_decode_steps_see(monkeypatch):
     """What the comparison of two sizes cannot see: a pass that is wrong in the same way at every size.  A pass that leaves
@@ -447,6 +460,7 @@ def test_an_error_both_sizes_share_is_what_the_decode_steps_see(monkeypatch):
     assert not steps.ok and _failing(steps) == ["last rows"], steps.text()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_border_of_the_larger_passes_off_by_one_fails_the_parts_line(monkeypatch):
     """A larger side that cuts a prompt of 300 tokens at 255 where its rule has 256.  On the reference stack every part
@@ -467,6 +481,7 @@ def test_a_border_of_the_larger_passes_off_by_one_fails_the_parts_line(monkeypat
 
 
 # ---------------------------------------------------------------------- where a pass runs on kernels
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_byte_lines_are_reported_where_a_pass_runs_on_a_kernel(monkeypatch):
     """The byte lines are gated where both sides ran reference chains alone, read from the rows of their pass plans.  With a
@@ -512,6 +527,7 @@ def test_the_byte_lines_are_reported_where_a_pass_runs_on_a_kernel(monkeypatch):
         assert not astray.ok and _failing(astray) == [failing] and "hold a value that is not finite" in _line(astray, failing), astray.text()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_byte_lines_are_reported_where_a_part_of_one_token_is_a_decode_step_on_kernels():
     """Every block of a pass of these sessions is a reference chain, so a session of a provider stack whose prompt goes
@@ -533,6 +549,7 @@ def test_the_byte_lines_are_reported_where_a_part_of_one_token_is_a_decode_step_
     assert all("byte-identical (not gated: a part of one token is a decode step on kernels)" in _line(mixed, name) for name in BYTE_LINES)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_byte_gate_of_a_part_of_one_token_is_read_from_its_plan_and_not_from_the_name_of_the_stack(monkeypatch):
     """What gates the byte lines where a side fed a part of one token is what that decode step ran on by its plan
@@ -566,6 +583,7 @@ def test_the_byte_gate_of_a_part_of_one_token_is_read_from_its_plan_and_not_from
 
 
 # ---------------------------------------------------------------------- the checks of a run built for smaller passes
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_checks_of_a_run_build_their_reference_session_for_the_rows_of_the_run(monkeypatch):
     """``tie_out.run_checks`` on a run of a session built for passes of 128 rows: a prompt of 200 tokens fed as 128 + 72 and
@@ -594,6 +612,7 @@ def test_the_checks_of_a_run_build_their_reference_session_for_the_rows_of_the_r
 
 
 # ---------------------------------------------------------------------- what is refused
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_what_is_refused_beyond_8192_rows():
     """Each refusal is a ``ValueError`` that names what is asked, in front of the first block call.  The pass itself
@@ -658,6 +677,7 @@ def test_what_is_refused_beyond_8192_rows():
 
 
 # ---------------------------------------------------------------------- the memory of a pass of 8,192 rows
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_memory_arithmetic_of_a_pass_of_8192_rows(monkeypatch):
     """The allowance of a pass on reference chains (``QwenDense.pass_bytes``) counts the widest reference multiply at the
@@ -730,6 +750,7 @@ def test_the_memory_arithmetic_of_a_pass_of_8192_rows(monkeypatch):
     assert asked[0] - asked[1] == records + max(passes), "not the sum of the two passes"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_memory_sentence_of_the_largest_pass_on_a_gpu_of_16_gib(monkeypatch):
     """The run of the GPU cell of the largest pass -- two layers of the published widths, one sequence of 8,192 tokens as ONE

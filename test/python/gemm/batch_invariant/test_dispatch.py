@@ -15,11 +15,13 @@ from cudnn.engines.engine_ids import BACKEND_HEURISTIC_ENGINE_ID
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_gemm_manifest_slot():
     family = next(row for row in manifest.MANIFEST if row.name == "frost_gemm")
     assert family.slots["batch_invariant_gemm"].slot == 1
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_bf16_chunk_rule_bounds_the_chain():
     """The bf16 chunk count is a power of two of whole MMA steps, grows with K, and keeps every chunk's chain within
     CHAIN_MAX_K on weights of at most CHAIN_MAX_N columns."""
@@ -35,6 +37,7 @@ def test_batch_invariant_bf16_chunk_rule_bounds_the_chain():
             previous = c
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("family", ["sm_100", "sm_103"])
 def test_batch_invariant_bf16_decode_placement_spreads_the_weight(family):
     """At decode a bf16 weight streams on 1-CTA tiles with no N cluster, at the narrowest tile whose CTAs fit one wave."""
@@ -51,6 +54,39 @@ def test_batch_invariant_bf16_decode_placement_spreads_the_weight(family):
             for m in (1, 8, 32, 64):
                 knobs = S._pick(m, n, k, "k", "bf16", 1, part, part.sm_count, part.l2_bytes, cap)
                 assert (knobs.cluster_n, knobs.use_2cta_instrs, knobs.tile_n) == (1, False, want), (n, k, m, knobs)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("blocks,columns", [(1, 96), (2, 64)])
+def test_batch_invariant_bf16_sm103_single_wave(monkeypatch, blocks, columns):
+    """At the capacity boundary the whole weight fits in one wave. Outside the window the general chooser owns the placement."""
+    from cudnn.gemm.batch_invariant import _schedule as S
+
+    def hardware(device):
+        part = S.PART_TABLE["sm_103" if device == 0 else "sm_100"]
+        return part, part.sm_count, part.l2_bytes, dict(part.capacity)
+
+    monkeypatch.setattr(S, "_hardware", hardware)
+    capacity = hardware(0)[3][blocks]
+    first, last = (1, S.DECODE_M) if blocks == 1 else (S.DECODE_M + 1, S.TOKEN_BOX_ROWS)
+    lower, upper = (columns - 32) * capacity, columns * capacity
+    for m, n in ((first, lower + 8), (last, upper)):
+        plan = S.select_schedule(m, n, 4096, "k", 0)
+        assert plan.knobs.well_formed() and plan.knobs.cluster_m == blocks
+        assert plan.total_clusters == plan.resident_clusters == -(-n // columns)
+
+    def check_fallback(m, n, k=4096, major="k", device=0, batch=1):
+        plan = S.select_schedule(m, n, k, major, device, batch=batch)
+        assert plan.knobs == S._pick(m, n, k, major, "bf16", plan.chunks, *hardware(device))
+
+    check_fallback(last, lower)
+    check_fallback(last, upper + 8)
+    check_fallback(last + 1, upper)
+    check_fallback(last, upper, major="n")
+    check_fallback(last, upper, device=1)
+    check_fallback(last, upper, batch=2)
+    if blocks == 2:
+        check_fallback(last, 4096, k=131072)  # Two K chunks share the same N window.
 
 
 def _sm100_host(monkeypatch):
@@ -126,6 +162,7 @@ def test_batch_invariant_note_declines_fp32_output_from_fp16_inputs(monkeypatch)
         graph.create_execution_plans()
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_note_declines_an_unsupported_matmul(monkeypatch):
     monkeypatch.delenv(manifest._ENABLE_ENV, raising=False)
     graph = pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
@@ -154,12 +191,14 @@ def test_batch_invariant_fp32_weight_declares_down_conversion(monkeypatch):
         graph.build_plans()
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_note_rejects_native_graph():
     graph = cudnn._pybind_module.backend_graph(handle=0)
     with pytest.raises(ValueError, match="BATCH_INVARIANT"):
         graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
 
 
+@pytest.mark.cpu_only_test
 def test_batch_invariant_note_distinguishes_the_graph_cache_key():
     graph = pygraph()
     graph._lowered_graph = SimpleNamespace(key=lambda: 721075, get_execution_plan_count=lambda: 0)

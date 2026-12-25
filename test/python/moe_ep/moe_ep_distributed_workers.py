@@ -455,7 +455,7 @@ def _distributed_inference_policy_mismatch_worker(
     init_file: str,
     mismatch: str = "drop_on_overflow",
 ) -> None:
-    """Reject a rank-mismatched overflow policy or forward tuning before entering the kernel."""
+    """Reject mismatched inference configurations before entering the kernel."""
 
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
@@ -469,14 +469,21 @@ def _distributed_inference_policy_mismatch_worker(
     )
     try:
         from cudnn import MoeEp, MoeEpTuningConfig
+        from cudnn.moe_ep._megamoe_backend._runtime import RuntimeManager
 
         if mismatch == "drop_on_overflow":
             overrides = {"drop_on_overflow": bool(rank % 2)}
         elif mismatch == "forward_tuning":
             overrides = {"inference_tuning": MoeEpTuningConfig(scheduling="atomic" if rank % 2 else "static")}
+        elif mismatch == "combine_format":
+            overrides = {"combine_format": "mxfp8" if rank else "bf16"}
+        elif mismatch == "bi_format":
+            overrides = {"batch_invariant": True, "operand_format": "bf16" if rank else "mxfp8"}
         else:
             raise ValueError(f"unknown mismatch {mismatch!r}")
         args = make_distributed_forward_inputs(rank, world_size, device)
+        if mismatch == "bi_format" and rank:
+            args = tuple(tensor.dequantize(torch.bfloat16) for tensor in args[:3]) + tuple(args[3:])
         op = MoeEp(
             _moe_ep_config(
                 **_forward_config(
@@ -487,15 +494,9 @@ def _distributed_inference_policy_mismatch_worker(
                 )
             )
         )
-        try:
-            try:
+        with op, patch.object(RuntimeManager, "acquire", side_effect=AssertionError("rank mismatch reached runtime acquisition")):
+            with pytest.raises(RuntimeError, match="must match on every expert-parallel rank"):
                 op(*args)
-            except RuntimeError as exc:
-                assert "must match on every expert-parallel rank" in str(exc)
-            else:
-                raise AssertionError(f"rank-mismatched {mismatch} reached the kernel")
-        finally:
-            op.close()
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -1703,11 +1704,9 @@ def _check_ds3_profiles(outputs, resolved, expected) -> None:
         torch.testing.assert_close(actual["dw2"], expected_dense[1], **_WGRAD_CLOSE_KWARGS)
         torch.testing.assert_close(actual["dprob"], expected_dprob, rtol=_DS3_DPROB_RTOL, atol=dprob_atol)
 
-    # The optimized profiles only reschedule work. With the same FP8 conversion as
-    # baseline they must reproduce its bits; dprob may differ only by FP32 reduction order.
+    # The architecture selects the same FP8 conversion for all three profiles.
+    # Only dprob may differ due to the FP32 reduction order.
     for profile in ("rolling", "ds3_ep4_pattern"):
-        if resolved[profile]["use_scaled_cvt"] != resolved["baseline"]["use_scaled_cvt"]:
-            continue
         actual = outputs[profile]
         for name in ("y", "dx", "valid_route_counts", "expert_offsets"):
             _assert_same_bits(f"{profile} {name}", actual[name], baseline[name])

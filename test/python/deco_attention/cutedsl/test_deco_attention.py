@@ -167,6 +167,7 @@ def test_rejects_unaligned_operands(name):
     assert torch.equal(deco_attention_forward(**p)["o"].view(torch.int16), want.view(torch.int16))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("chunk", [0, -1, 2.0, True])
 def test_rejects_heads_per_chunk(chunk):
@@ -177,6 +178,7 @@ def test_rejects_heads_per_chunk(chunk):
         deco_attention_prepare_forward(q, q, q, heads_per_chunk=chunk)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_old_dsl_declines_before_cute_import():
     script = """
