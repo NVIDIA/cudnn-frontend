@@ -550,7 +550,7 @@ cache or a 128 / 512-key window with a sink; 140 holdout cells at fresh head pai
 whole, the full cache LEADs (holdout 0.102, worst 0.284) and a window with a sink LEADs from b * h_kv * keys >= 3208 (0.332, worst
 0.698); the vr200 run-561 mimo rows move to 0.094 of the nightly default (10 rows, worst 0.316). Unpacked groups and S_q 1 keep
 the rules above (the backend builds no S_q 1 plan here, so FROST runs those anyway). FROST's O against the backend's: relative
-RMS <= 0.034, no NaN. Over E4M3 page pools (``_fp8_paged_decode``, BF16 or E4M3 O) the full-cache verdict carries over (study
+RMS <= 0.034, no NaN. Over E4M3 page pools (``_fp8_paged_decode``, E4M3 O: a half O was not timed) the full-cache verdict carries over (study
 sm107_fp8_d192_paged_mtp_20261225, Rubin GR100, cuDNN 9.30.0.32: vr200 run-710 rows 0.03-0.09 of eng18) for power-of-two
 groups from ``SM107_FP8_D192_PAGED_MIN_KV`` (fresh seeded 32-cell holdout, b 1-128, KV 2k-131k, pages 16-64, uneven lengths,
 scored once: geomean 0.235, worst 0.744). A window with a sink keeps the backend there: the dense tokens floor lost up to 1.36x
@@ -2162,15 +2162,15 @@ def _sm107_fp8_paged_decode_leads(caps: Capabilities, facts) -> bool:
 def _sm107_fp8_d192_decode_gap(caps: Capabilities, facts) -> Optional[str]:
     """Study sm107_fp8_d192_decode_20261118 (module docstring, "SM107 per-tensor FP8 row"): LEAD for the cc 10.7 dense d192 x 128
     verify / MTP graphs (S_q 2-16) whose GQA group the row packs whole, with the full cache or with a window and a sink past a
-    tokens floor, and for the full-cache graphs over E4M3 page pools (``_fp8_paged_decode``, half O allowed; study
+    tokens floor, and for the full-cache graphs over E4M3 page pools (``_fp8_paged_decode``, E4M3 O; study
     sm107_fp8_d192_paged_mtp_20261225); None for every other graph (the rules below decide those, as before). The unpacked classes did not ship (one
     vacuous holdout, one with no feasible rule); at S_q 1 the backend builds no plan, so FROST runs either way."""
     if facts.device_cc != (10, 7) or facts.thd or facts.o_block_scale or facts.has_epilogue_gate:
         return None
     paged = facts.has_paged_kv or facts.padded
-    if paged and not (facts.has_paged_kv and _fp8_paged_decode(facts, sink=True, half_o=True)):
+    if paged and not (facts.has_paged_kv and _fp8_paged_decode(facts, sink=True, half_o=False)):
         return None
-    if (facts.d_qk, facts.d_v) != (192, 128) or facts.dtype != cudnn.data_type.FP8_E4M3 or (facts.dtype_o != cudnn.data_type.FP8_E4M3 and not paged):
+    if (facts.d_qk, facts.d_v) != (192, 128) or facts.dtype != cudnn.data_type.FP8_E4M3 or facts.dtype_o != cudnn.data_type.FP8_E4M3:
         return None
     if not facts.h_kv or facts.h_q % facts.h_kv or facts.right_band_widening:
         return None
