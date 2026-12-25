@@ -1948,9 +1948,12 @@ preserves dQ/dK/dV and all four amax outputs across repeated execution, fresh
 storage, duplicated/reordered batches of 1, 3, 4 and 129 members, and changed
 input capture replay. Six runtime-keyed goldens cover D192 and D512 with
 E4M3, FP16 and BF16 gradients. Scalar scales and input payloads remain fixed
-for batch comparisons. This qualifies the tested runtime and dense BSHD
-contract; SM120 hardware, MXFP8, THD and cross-runtime bit identity remain
-unverified.
+for batch comparisons. On the RTX 5070 Laptop (cc 12.0), the same dense
+D192/D512 cases preserve dQ/dK/dV and amax bytes across those comparisons.
+The SM120 kernel also matches the numerical reference with nonreciprocal
+`scale_s` and `descale_s`; changing `descale_s` affects dV and amax_dV
+without changing dQ/dK. MXFP8, THD and cross-runtime bit identity remain
+unverified by these checks.
 
 
 ## SM120 MXFP8 backward
