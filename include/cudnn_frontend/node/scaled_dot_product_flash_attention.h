@@ -1208,6 +1208,15 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
                elem_size;
     }
 
+    // True when each token of a packed gradient holds all of its heads ([tokens, h, d]). The packed per-query-head dK /
+    // dV buffer reuses the gradient's head stride and scales its token stride and ragged offsets by h_q / h_kv, which
+    // only fits this layout. With the heads outermost ([h, tokens, d]) the query heads would overlap, so the padded
+    // buffer is used instead.
+    static bool
+    heads_are_inside_each_token(Tensor_attributes const& grad) {
+        return grad.get_dim()[1] * grad.get_stride()[1] <= grad.get_stride()[2];
+    }
+
     mutable bool has_workaround_padding_mask         = false;  // Will be edited in pre_validate_node()
     mutable int32_t s_q_for_workaround_padding_mask  = 0;      // Will be edited in pre_validate_node()
     mutable int32_t s_kv_for_workaround_padding_mask = 0;      // Will be edited in pre_validate_node()
@@ -2138,7 +2147,8 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
             dV_fullhead->set_dim({b, h_q, s_kv, d_v});
             dV_fullhead->set_data_type(attributes.inputs[input_names::Q]->get_data_type());
 
-            if (attributes.outputs[output_names::dV]->get_ragged_offset() &&
+            if (heads_are_inside_each_token(*attributes.outputs[output_names::dV]) &&
+                attributes.outputs[output_names::dV]->get_ragged_offset() &&
                 attributes.max_total_seq_len_kv.has_value()) {
                 // map dV strides to dV_fullhead strides
                 std::vector<int64_t> dV_fullhead_stride = attributes.outputs[output_names::dV]->get_stride();
@@ -2250,7 +2260,8 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
             dK_fullhead->set_dim({b, h_q, s_kv, d_qk});
             dK_fullhead->set_data_type(attributes.inputs[input_names::Q]->get_data_type());
 
-            if (attributes.outputs[output_names::dK]->get_ragged_offset() &&
+            if (heads_are_inside_each_token(*attributes.outputs[output_names::dK]) &&
+                attributes.outputs[output_names::dK]->get_ragged_offset() &&
                 attributes.max_total_seq_len_kv.has_value()) {
                 // sized THD dK_full_heads
                 // map dK strides to dK_fullhead strides
