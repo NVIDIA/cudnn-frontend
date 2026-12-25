@@ -252,7 +252,8 @@ class _ArbitraryPlanK2QCommonSm90(_ArbitraryPlanCommonSm90):
         q_end = q_begin + seqlen_q_fixed
         k_begin = batch_idx * seqlen_k_fixed
         k_end = k_begin + seqlen_k_fixed
-        compact_q_begin = batch_idx * cute.ceil_div(seqlen_q_fixed, self.tile_m)
+        physical_seqlen_q_fixed = seqlen_q_fixed * Int32(self.qhead_per_kvhead) if const_expr(self.pack_gqa) else seqlen_q_fixed
+        compact_q_begin = batch_idx * cute.ceil_div(physical_seqlen_q_fixed, self.tile_m)
         compact_n_row = upper_n_row
         if const_expr(self.is_varlen):
             q_begin = cutlass.max(Int32(0), cutlass.min(mCuSeqlensQ[batch_idx], total_q))
@@ -263,7 +264,8 @@ class _ArbitraryPlanK2QCommonSm90(_ArbitraryPlanCommonSm90):
             compact_n_row = mCuTotalKBlocks[batch_idx] + local_n_block
         q_len = q_end - q_begin
         k_len = k_end - k_begin
-        num_q_blocks = cute.ceil_div(q_len, self.tile_m)
+        physical_q_len = q_len * Int32(self.qhead_per_kvhead) if const_expr(self.pack_gqa) else q_len
+        num_q_blocks = cute.ceil_div(physical_q_len, self.tile_m)
         num_k_blocks = cute.ceil_div(k_len, self.tile_n)
         valid_n_block = (batch_idx < batch_size) & (local_n_block < num_k_blocks)
         return (
