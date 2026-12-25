@@ -22,13 +22,8 @@ def operand_facts(*fields):
     return fields
 
 
-def frost_la_gate(engine: str, facts, op: str) -> None:
-    """The FROST LA engines' shared check_support core: the analyzer record,
-    the device/DSL environment, and the gates common to every family."""
-    if facts is None or facts.op != op:
-        raise NotImplementedError(f"{engine} supports exactly one {op}/{op}_BWD node")
-    if facts.invalid:
-        raise NotImplementedError(f"{engine}: {facts.invalid}")
+def check_frost_la_runtime(engine: str) -> None:
+    """Check the device and installed CuTeDSL version before planning FROST linear attention."""
     sm = buffers.current_sm()
     if sm is None or not (100 <= sm <= 103 or sm == 107):
         raise NotImplementedError(f"{engine} requires SM100 / SM103 / SM107 (found {sm})")
@@ -38,6 +33,20 @@ def frost_la_gate(engine: str, facts, op: str) -> None:
     if buffers.cutedsl_too_old(version):
         want = ".".join(str(v) for v in buffers.CUTEDSL_MIN_VERSION)
         raise NotImplementedError(f"{engine} requires nvidia-cutlass-dsl >= {want}; found {version[1]}")
+    cc = divmod(sm, 10)
+    target_error = buffers.cutedsl_arch_requirement_error(cc) or buffers.cutedsl_compiler_requirement_error(cc)
+    if target_error:
+        raise NotImplementedError(f"{engine}: {target_error}")
+
+
+def frost_la_gate(engine: str, facts, op: str) -> None:
+    """The FROST LA engines' shared check_support core: the analyzer record,
+    the device/DSL environment, and the gates common to every family."""
+    if facts is None or facts.op != op:
+        raise NotImplementedError(f"{engine} supports exactly one {op}/{op}_BWD node")
+    if facts.invalid:
+        raise NotImplementedError(f"{engine}: {facts.invalid}")
+    check_frost_la_runtime(engine)
     if not facts.uniform_io:
         raise NotImplementedError(f"{engine}: q/k/v dtypes must match")
     if facts.io_dtype not in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF, None):
