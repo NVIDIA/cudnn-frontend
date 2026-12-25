@@ -810,7 +810,16 @@ dead tail rows in the 64-row tile), the tile the default plan's MTP split runs o
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or prefill_split_determinism or thd_split_determinism"` | GOLD2_RESULT |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or prefill_split_determinism or thd_split_determinism"` | 13 passed (every case compared against its golden) |
+
+**D64 packed M64 addition.** The same test gains D64 packed M64 at 8/2 heads (group 4), the tile small paged D64 MTP launches
+now split on. Goldens: `9e65719bf18ebccb/sdpa-sm120-paged-d64v64-*-pack1-m64-split3-h8-page16-blocks8.json` (two new files,
+recorded with `CUDNN_DETERMINISM_RECORD` and reviewed before copying). Re-recording the six existing split goldens reproduced
+their committed bytes.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_RECORD=<dir> pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k prefill_split_determinism`, then `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py sdpa/graph/test_mhas_v2.py::test_sdpa_fwd_paged_thd_short_gqa_packed_frost_sm120_L0` | 8 passed (record); 373 passed, 74 skipped |
 
 ### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
 
@@ -827,6 +836,15 @@ split 3 and BF16 D64 packed M128/N64 at split 2. A fixed split count fixes the r
 
 Not covered: SM121, and equality across split counts (the heuristic's split count follows the launch size, so a batch
 that changes the unit count may change the split and the bits; the fixed-split cases above pin it).
+
+**D256 addition.** The same test gains the D256 template (engine 20537): FP16 unpacked M64/N64 at split 3 and BF16 packed
+M128/N64 at split 2, folded by the same packed combine. `test_sm120_frost_paged_thd_split_stats_log2` gains BF16 D256 at
+split 3. Goldens: `9e65719bf18ebccb/sdpa-half-d256-thd-paged-*-split{2,3}-sm120-m{64,128}.json` (two new files, recorded
+with `CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | With `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`: `CUDNN_DETERMINISM_RECORD=<dir> pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_split_determinism and 256"`, then `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd and not (thd_split_determinism and 256)"` and `sdpa/frost/test_sdpa_prepared_thd.py -k sm120` | 2 passed (record); 23 passed; 6 passed |
 
 ### cc 8.6 half backward on the SM89 rows (2026-12-10)
 
@@ -16109,6 +16127,29 @@ run for these cases (B300 was used for timing only).
 
 ```bash
 pytest sdpa/frost/test_sdpa_fwd_fp8_sm100.py -m L0 -q -k WholeGroupPack
+```
+
+## SM107 per-tensor FP8 D256 whole-group PackGQA (2026-12-23)
+
+Suites: `sdpa/frost/test_sdpa_fp8_sm107.py::TestNativeFp8WholeGroupPack` (D256 cases) and
+`TestNativeD256Fp8Pack::test_whole_group_pack`. The Rubin D256 single-Q body packs a group that does not divide its
+128-row tile. `test_whole_group_replay_batch[d256-g6-q4-split2]` (split partials) and `[d256-g6-q1-single-tile]` (S_q 1,
+unsplit: one Q tile per request, direct O and Stats stores) check repeat replay, batch reordering, duplication and a
+513-row batch by raw bytes, plus retained capture with changed V and restored inputs. `test_whole_group_pack` (paged
+D256 G6 / G10, S_q 1 / 4 / 8 / 44, splits 1 / 2 / 4) and the dense `test_whole_group_pack` (G3 / G6 / G10, S_q 1 / 4 /
+8 / 44, splits 1 / 2 / 4) check O, Stats and amax against an FP64 reference and replay by raw bytes; 44 tokens of G6
+span three Q tiles, so a dead lane names the next tile's first token. Stats are held to 0.01, the tolerance of this
+body's own suites. No goldens are recorded for these cases.
+
+Environment: Rubin (cc 10.7, 212 SMs), cuDNN 9.30.0.32, CuTeDSL 4.9.0, on the branch over develop. Result:
+`test_sdpa_fp8_sm107.py -m "L0 or L1" -k "WholeGroupPack or D256Fp8Pack or D256Fp8Split or MidFp8 or D256Fp8HeadPadding"`:
+**415 passed, 4 skipped, 0 failed** (the skips are the D128 one-CTA multi-Q, dual-KV and small-head swap-AB cases cc 10.7
+does not serve). The single-tile case, added after that run: `-k "WholeGroupPack or D256Fp8Pack"` **85 passed, 4 skipped,
+0 failed**. It also runs on SM100 / SM103 through the shared helper and was not run there locally; SM100 / SM103 kernels
+are untouched by this change.
+
+```bash
+pytest sdpa/frost/test_sdpa_fp8_sm107.py -m "L0 or L1" -q -k "WholeGroupPack or D256Fp8Pack"
 ```
 
 ## Deterministic per-tensor FP8 D128 pair, and the SM100 FP8 / MXFP8 bodies on SM107 — 2026-12-01 (PT)
