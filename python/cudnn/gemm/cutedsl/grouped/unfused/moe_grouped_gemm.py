@@ -151,6 +151,8 @@ class MoEGroupedGemmBf16Kernel:
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         producer_is_pdl_primary: bool = False,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -219,6 +221,14 @@ class MoEGroupedGemmBf16Kernel:
             raise ValueError("streaming_signal_capacity requires use_dynamic_sched=True")
         if device_layout and not self.use_streaming_signal_sched:
             raise ValueError("device_layout requires streaming_signal_capacity")
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        if (descriptors_only or descriptors_prebuilt) and weight_mode != MoEWeightMode.DISCRETE:
+            raise ValueError("descriptors_only and descriptors_prebuilt require weight_mode=MoEWeightMode.DISCRETE")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         self.device_layout = device_layout
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
@@ -233,7 +243,10 @@ class MoEGroupedGemmBf16Kernel:
             raise ValueError("streaming_output_notify requires use_dynamic_sched=True")
         if self.use_streaming_signal_sched or self.streaming_output_notify.enabled:
             check_dynamic_sched_cluster_shape(use_2cta_instrs, cluster_shape_mn)
-        launches_helper = weight_mode == MoEWeightMode.DISCRETE or (use_dynamic_sched and not self.use_streaming_signal_sched)
+        caller_resets_counter = self.streaming_output_notify.enabled and self.streaming_output_notify.caller_reset and descriptors_prebuilt
+        launches_helper = (weight_mode == MoEWeightMode.DISCRETE and not descriptors_prebuilt) or (
+            use_dynamic_sched and not self.use_streaming_signal_sched and not caller_resets_counter
+        )
         own_n_chunk_reset = self.streaming_output_notify.enabled and not self.streaming_output_notify.caller_reset
         if use_pdl and launches_helper and not own_n_chunk_reset:
             raise ValueError(
@@ -442,7 +455,7 @@ class MoEGroupedGemmBf16Kernel:
         """
         expert_idx = cute.arch.block_idx()[0]
 
-        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt):
             b_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma_arg.thr_id)
             b_ptr_tensor = cute.make_tensor(
                 cute.make_ptr(cutlass.Int64, ptrs_b.toint(), AddressSpace.gmem, assumed_align=8), cute.make_layout((self.expert_cnt,))
@@ -476,7 +489,7 @@ class MoEGroupedGemmBf16Kernel:
             store_tma_desc(tma_atom_b, workspace.get_ptr("b", expert_idx))
 
         # The signal scheduler's counter is reset by the caller together with signal[].
-        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched):
+        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -484,7 +497,7 @@ class MoEGroupedGemmBf16Kernel:
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # __call__
@@ -611,15 +624,18 @@ class MoEGroupedGemmBf16Kernel:
         )
 
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
+        _need_desc_helper = self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt
+        _caller_resets_counter = self.streaming_output_notify.enabled and self.streaming_output_notify.caller_reset and self.descriptors_prebuilt
+        _need_counter_helper = self.use_dynamic_sched and not self.use_streaming_signal_sched and not _caller_resets_counter and not self.descriptors_only
+        _need_helper = cutlass.const_expr(_need_desc_helper or _need_counter_helper)
         if cutlass.const_expr(_need_helper):
-            _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
+            _helper_grid_x = self.expert_cnt if cutlass.const_expr(_need_desc_helper) else 1
             _helper_args = (
-                b_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                n if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                k if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                b_stride_size if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int64(0),
-                b_major_mode if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else self.b_major_mode,
+                b_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                n if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                k if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                b_stride_size if cutlass.const_expr(_need_desc_helper) else cutlass.Int64(0),
+                b_major_mode if cutlass.const_expr(_need_desc_helper) else self.b_major_mode,
                 workspace_ptr,
                 tiled_mma,
                 b_smem_layout,
@@ -631,6 +647,8 @@ class MoEGroupedGemmBf16Kernel:
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
         self.streaming_output_notify.launch_reset(workspace_ptr, self.get_workspace_bytes(), stream)
 
         # ---- Grid computation via MoE scheduler ----
@@ -638,7 +656,13 @@ class MoEGroupedGemmBf16Kernel:
             b_n, b_k, b_l = cute.shape(b)
             sched_expert_shape = (self.expert_cnt, b_n, b_k)
         else:
-            sched_expert_shape = (self.expert_cnt, n, k)
+            sched_n = cute.size(d.shape, mode=[1])
+            sched_k = cute.size(a.shape, mode=[1])
+            sched_expert_shape = (
+                self.expert_cnt,
+                sched_n if isinstance(sched_n, int) else n,
+                sched_k if isinstance(sched_k, int) else k,
+            )
         self.streaming_output_notify.check_output_cols(sched_expert_shape[1])
 
         if cutlass.const_expr(self.use_streaming_signal_sched):
@@ -1470,7 +1494,7 @@ class MoEGroupedGemmBf16Kernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # Internal: create extension based on weight_mode

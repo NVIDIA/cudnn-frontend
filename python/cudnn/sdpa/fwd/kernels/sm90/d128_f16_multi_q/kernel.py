@@ -55,12 +55,12 @@ a persistent record releases Q after the O store has read it instead of in the w
 
 Constraints:
 - FP16/BF16 in, O in the input dtype, FP32 accumulation.
-- D_QK = D_V = 128 exactly; the maps carry the extents, so a partial last Q or KV tile
+- Exact head pairs from MULTI_Q_GEOMETRY and MULTI_Q_THD_GEOMETRY. A partial last Q or KV tile
   zero-fills on load and clips on store.
 - Q/K/V/O keep their declared strides: D contiguous, the rest 16-byte multiples.
-- Dense, with optional per-batch lengths, or nonpaged THD at (128, 128) (one NATURAL tile per CTA, the D512
-  template's setup launch and maps). Paged KV, split-KV, sinks, sliding windows, widened right bands,
-  PackGQA and an FP32 bias run on the D512 template (``config_sm90.D128_NOT_SERVED``).
+- Dense, with optional per-batch lengths, or nonpaged THD on a NATURAL work queue over the live Q tiles
+  (one tile per CTA for batch invariance and FP8). Persistent THD supports sinks, sliding windows,
+  widened right bands and score outputs. Split-KV, PackGQA and FP32 bias use the D512 template.
 - ``SdpaFwdDslSm90.check_support`` owns the served set.
 
 WGMMA instructions and descriptors live in FROST ``tile_dsl/wgmma.py``, the shared tile
@@ -83,14 +83,23 @@ from cutlass.experimental import primitives as prims
 from cudnn.frost.compiled_cache import template_key as _template_key
 from cudnn.frost.tile_dsl.barrier import MBarrier, PipelineState, Producer, advance
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
-from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16, MASK_CAUSAL, MASK_NONE, MASK_PADDED
+from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16, MASK_CAUSAL, MASK_NONE, MASK_PADDED, MASK_SWA
 from cudnn.frost.tile_dsl.handles import GmemTileTmaSlice, SmemTile
 from cudnn.frost.tile_dsl.mask import compute_kv_loop_bounds
 from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fp32_to_fp16, opaque_f32_zero
 from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
 from cudnn.frost.tile_dsl.scheduler import SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_tile_coords, lpt_tile_coords
-from cudnn.frost.tile_dsl.thd import TENSOR_MAP_QWORDS, THD_MAPS_OFF, thd_port_origin
-from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
+from cudnn.frost.tile_dsl.thd import (
+    TENSOR_MAP_QWORDS,
+    THD_CTR_OFF,
+    THD_LIVE_OFF,
+    THD_MAPS_OFF,
+    exit_if_dead_thd_cluster,
+    thd_decode_unit_prefix,
+    thd_port_origin,
+)
+from cudnn.frost.tile_dsl.tma import st_shared_v4, tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
+from cudnn.sdpa.graph_analyzer import thd_stats_packing
 from cudnn.sdpa.fwd.config_sm90 import (  # noqa: F401 (the planner's names stay this module's attributes)
     CAUSAL_WALK_CUT_MAX_QH,
     CAUSAL_WALK_L2_CAP,
@@ -101,6 +110,9 @@ from cudnn.sdpa.fwd.config_sm90 import (  # noqa: F401 (the planner's names stay
     D128_FLAVOR,
     FLAVOR_TILES,
     MULTI_Q_GEOMETRY,
+    MULTI_Q_THD_GEOMETRY,
+    FP8_GEOMETRY,
+    FP8_KV_TILES,
     SCALE_POSITIVE,
     SCALE_ZERO,
     STRIDE_DEAL,
@@ -118,7 +130,13 @@ from cudnn.sdpa.fwd.config_sm90 import (  # noqa: F401 (the planner's names stay
     thd_origin_maps,
     thd_origins_off,
 )
-from cudnn.sdpa.fwd.kernels.sm90.prepared_host import compile_host, host as _host, host_bias as _host_bias, host_fp8 as _host_prepared
+from cudnn.sdpa.fwd.kernels.sm90.prepared_host import (
+    compile_host,
+    host as _host,
+    host_bias as _host_bias,
+    host_fp8 as _host_prepared,
+    host_scores as _host_scores,
+)
 from cudnn.sdpa.fwd.kernels.sm90.thd_origins import ROW_Q, ROW_STATS, build_thd_origin_setup_kernel, origin_row
 from cudnn.sdpa.fwd.kernels.thd_helpers import THD_SETUP_THREADS, build_thd_meta_o_descs_kernel
 from cudnn.sdpa.fwd.kernels.sm90._common_hopper import (
@@ -128,6 +146,8 @@ from cudnn.sdpa.fwd.kernels.sm90._common_hopper import (
     mma_pv,
     mma_qk,
     normalize_row,
+    normalize_sink_row,
+    score_row,
     owned_row,
     quad_reduce,
     rescale_output,
@@ -154,9 +174,8 @@ from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q.config import TemplateParams, 
 PARAMS: TemplateParams = from_shared(globals().get("FROST_TEMPLATE_PARAMS", TemplateParams()))
 validate_params(PARAMS, flavor=D128_FLAVOR)
 
-# As the D512 template. The first two are read only by the THD launch spec, which never
-# reaches this template.
-PREPARED_FIXED_BATCH = True
+THD_PERSISTENT = PARAMS.thd_varlen and PARAMS.persistent
+PREPARED_FIXED_BATCH = not THD_PERSISTENT
 PREPARED_WORKSPACE_ALIGNMENT = 128
 PREPARED_DENSE_FLEX = True
 PREPARED_FIXED_SHAPE = True
@@ -453,6 +472,11 @@ class SM90FusedMultiHeadAttentionForward:
         thd_varlen: bool = False,
         thd_origins: tuple | None = None,
         kv_tile: int = 0,
+        page_size: int = 0,
+        window_left: int | None = None,
+        window_right: int | None = None,
+        has_sink: bool = False,
+        runtime_scale: bool = False,
     ):
         """Initialize the SM90 D128 FMHA prefill kernel configuration.
 
@@ -482,7 +506,7 @@ class SM90FusedMultiHeadAttentionForward:
             (causal_walk_plan, which may keep the stride).
         :param seq_q_lens_present: Read device Q lengths and zero every trimmed output row.
         :param seq_kv_lens_present: Read device KV lengths, including empty sequences.
-            Per-batch lengths use one work tile per CTA, without the persistent walk.
+            Dense per-batch lengths use one work tile per CTA.
         :param causal_claim: A persistent causal record's claim counter (config_sm90.D128_CLAIM_*): 0 off, 1 every
             item after a CTA's first from the workspace counter with a group's Q tiles in NATURAL order. Requires
             causal_walk 0 and sched_policy NATURAL.
@@ -498,19 +522,22 @@ class SM90FusedMultiHeadAttentionForward:
             rows to make room. ``None`` keeps K/V in ``in_dtype``.
         :param o_scale: Multiply O by the runtime ``o_scale`` (the V descale) before its one rounding. FP8 K/V only.
         :param thd_varlen: Packed THD Q/K/V/O over dense K/V, as the D512 template serves it: ``seq_kv_lens`` is the
-            setup launch's metadata and maps, and ``s_q`` the S_q envelope. (128, 128) only, one tile per CTA, NATURAL.
+            setup launch's metadata and maps, and ``s_q`` the S_q envelope. NATURAL order within each sequence.
         :param thd_origins: THD only: ``config_sm90.TemplateParams.thd_origins``, the ports whose bound ragged offsets
             place each sequence in the caller's buffers, or None for the packed layout.
-        :param kv_tile: FP8 Q/K/V only: keys per KV tile, 128 or 256 (0 keeps the geometry's 128). V^T spans one
+        :param kv_tile: FP8 Q/K/V only: keys per KV tile, one of ``config_sm90.FP8_KV_TILES[head_dims]`` (0 keeps
+            ``FP8_GEOMETRY``'s). V^T spans one
             128-key slab per 128 keys.
         """
 
-        if head_dims not in MULTI_Q_GEOMETRY:
-            raise ValueError(f"prefill_d128_f16_sm90: no geometry for head dims {head_dims}; served: {sorted(MULTI_Q_GEOMETRY)}")
+        fp8 = in_dtype in (cutlass.Float8E4M3FN, cutlass.Float8E5M2)
+        geometry = FP8_GEOMETRY if fp8 else MULTI_Q_THD_GEOMETRY if thd_varlen else MULTI_Q_GEOMETRY
+        if head_dims not in geometry:
+            raise ValueError(f"prefill_d128_f16_sm90: no geometry for head dims {head_dims}; served: {sorted(geometry)}")
         self.HEAD_QK, self.HEAD_V = head_dims
-        self.KV_TILE, self.KV_STAGES, _ = MULTI_Q_GEOMETRY[head_dims]
+        self.KV_TILE, self.KV_STAGES, _ = geometry[head_dims]
         if kv_tile:
-            # FP8 Q/K/V only (validated below): 128 or 256 keys a tile.
+            # FP8 Q/K/V only (validated below).
             self.KV_TILE = kv_tile
         if head_dims != D128_FLAVOR and (has_bias or batch_invariant):
             raise ValueError(f"prefill_d128_f16_sm90: bias and the batch-invariant class are (128, 128) only; got head dims {head_dims}")
@@ -521,12 +548,10 @@ class SM90FusedMultiHeadAttentionForward:
         if self.fp8:
             if out_dtype not in (cutlass.Float8E4M3FN, cutlass.Float8E5M2, cutlass.BFloat16, cutlass.Float16):
                 raise ValueError(f"prefill_d128_f16_sm90: an FP8 graph's O is E4M3, E5M2, BF16 or FP16; got {out_dtype}")
-            if head_dims != D128_FLAVOR or has_bias or batch_invariant or kv_dtype is not None or persistent or thd_varlen:
-                raise ValueError("prefill_d128_f16_sm90: FP8 Q/K/V is (128, 128), dense, one tile per CTA, without bias or the batch-invariant class")
-            if seq_q_lens_present or seq_kv_lens_present:
-                raise ValueError("prefill_d128_f16_sm90: FP8 Q/K/V does not serve per-batch lengths yet")
-            if kv_tile not in (0, 128, 256):
-                raise ValueError(f"prefill_d128_f16_sm90: an FP8 kv_tile is 128 or 256; got {kv_tile}")
+            if has_bias or batch_invariant or kv_dtype is not None or persistent:
+                raise ValueError("prefill_d128_f16_sm90: FP8 Q/K/V runs one tile per CTA, without bias or the batch-invariant class")
+            if kv_tile not in (0, *FP8_KV_TILES[head_dims]):
+                raise ValueError(f"prefill_d128_f16_sm90: an FP8 kv_tile at head dims {head_dims} is one of {FP8_KV_TILES[head_dims]}; got {kv_tile}")
         elif kv_tile:
             raise ValueError("prefill_d128_f16_sm90: kv_tile is an FP8 Q/K/V setting")
         elif out_dtype != in_dtype:
@@ -538,10 +563,10 @@ class SM90FusedMultiHeadAttentionForward:
         self.out_dtype = out_dtype
         self.sched_policy = sched_policy
         self.bottom_right = bottom_right
-        self.mask_flags = MASK_CAUSAL if is_causal else MASK_NONE
-        # Without a mask, compute_kv_loop_bounds never reads the diagonal, so this flag is
-        # inert there and True is the value it keeps.
-        self.kv_loop_bottom_right = self.bottom_right if is_causal else True
+        self.window_left = window_left or 0
+        self.window_right = window_right or 0
+        self.mask_flags = (MASK_CAUSAL if is_causal or window_right is not None else MASK_NONE) | (MASK_SWA if window_left is not None else MASK_NONE)
+        self.kv_loop_bottom_right = self.bottom_right if self.mask_flags else True
         self.qh_per_kh = qh_per_kh
         self.scale_mode = scale_mode
         if bias_fp32:
@@ -551,7 +576,8 @@ class SM90FusedMultiHeadAttentionForward:
         # The softmax's numerical path. Without a bias it is the scale's sign. With one, the
         # scores reach the softmax as natural-unit logits, so the row runs the positive path at
         # unit scale (scale_mode then only says how a logit is formed).
-        self.softmax_mode = SCALE_POSITIVE if has_bias else scale_mode
+        self.runtime_scale = runtime_scale
+        self.softmax_mode = SCALE_POSITIVE if has_bias or runtime_scale else scale_mode
         # The anchor is the raw-score extremum that maximizes the scaled score: the maximum
         # for a non-negative scale, the minimum for a negative one, with the sentinel as its
         # identity.
@@ -584,10 +610,10 @@ class SM90FusedMultiHeadAttentionForward:
         self.dense_q_lengths = seq_q_lens_present
         # Under THD seq_kv_lens is the metadata, never (B,) lengths; neighbour or TMA-OOB-zero K/V rows need no V-tail clear.
         self.dense_kv_lengths = seq_kv_lens_present and not thd_varlen
-        if persistent and (seq_q_lens_present or seq_kv_lens_present):
+        if persistent and not thd_varlen and (seq_q_lens_present or seq_kv_lens_present):
             raise ValueError("prefill_d128_f16_sm90: per-batch lengths require one work tile per CTA")
-        if thd_varlen and (head_dims != D128_FLAVOR or persistent or sched_policy != SCHED_NATURAL or seq_q_lens_present or not seq_kv_lens_present):
-            raise ValueError("prefill_d128_f16_sm90: THD is (128, 128), one NATURAL tile per CTA, with the metadata as seq_kv_lens")
+        if thd_varlen and ((head_dims != D128_FLAVOR and not persistent) or sched_policy != SCHED_NATURAL or seq_q_lens_present or not seq_kv_lens_present):
+            raise ValueError("prefill_d128_f16_sm90: THD requires NATURAL with the metadata as seq_kv_lens and persistence outside D128")
         self.thd_varlen = thd_varlen
         self.thd_origins = thd_origins if thd_varlen else None
         self.persistent = persistent
@@ -595,27 +621,29 @@ class SM90FusedMultiHeadAttentionForward:
         if persistent:
             if persistent_ctas < 1:
                 raise ValueError(f"prefill_d128_f16_sm90: a persistent record needs persistent_ctas >= 1; got {persistent_ctas}")
-            # Every item must have KV work, so neither role needs a per-item liveness branch and both flip their Q
-            # phase once per item (the empty-tile trap of sm100/d128_f16_multi_q/kernel.py, where an empty tile must still
-            # consume its Q phase, cannot arise): S_kv >= 1, and S_q <= S_kv under bottom-right causal (the adapter
-            # refuses the rest, api_dsl check_support).
+            # Dense persistence assumes positive KV work. THD releases Q even on keyless tiles.
             _, _, _, s_q, s_kv = shape
-            if s_kv < 1 or (is_causal and bottom_right and s_q > s_kv):
+            if not thd_varlen and (s_kv < 1 or (is_causal and bottom_right and s_q > s_kv)):
                 raise ValueError(f"prefill_d128_f16_sm90: a persistent record needs KV work in every item; got S_q={s_q}, S_kv={s_kv}")
         self.causal_walk = causal_walk
         if causal_walk and not (persistent and is_causal):
             raise ValueError(f"prefill_d128_f16_sm90: causal_walk={causal_walk} orders a persistent causal record's walk; got persistent={persistent}")
-        self.causal_claim = causal_claim
+        self.causal_claim = causal_claim or (persistent and thd_varlen)
         if causal_claim and not (persistent and is_causal and not causal_walk and sched_policy == SCHED_NATURAL):
             raise ValueError(
                 f"prefill_d128_f16_sm90: causal_claim={causal_claim} hands out a persistent causal NATURAL record's items without "
                 f"the walk; got persistent={persistent}, causal={is_causal}, causal_walk={causal_walk}, sched_policy={sched_policy}"
             )
-        # Read by prepared_host.host; a D128 specialization never declares them (no sink,
-        # paged pool or KV split: validate_params refuses each). _compile sets thd_lse_head_stride.
-        self.has_sink = False
+        self.has_sink = has_sink
         self.thd_lse_head_stride = 0
-        self.page_size = 0
+        # Dense-Q paged K/V (FP8 only): each KV tile is KV_TILE // kv_tma_rows boxes, one per page or page part.
+        if page_size and (not self.fp8 or thd_varlen or page_size % 8 or (self.KV_TILE % page_size and page_size % self.KV_TILE)):
+            raise ValueError(
+                f"prefill_d128_f16_sm90: paged K/V is FP8 dense-Q with pages of a multiple of 8 tokens that divide the {self.KV_TILE}-key "
+                f"tile or are a multiple of it; got page_size={page_size}"
+            )
+        self.page_size = page_size
+        self.kv_tma_rows = min(page_size, self.KV_TILE) if page_size else self.KV_TILE
         self.split_kv = 1
 
         # Named-barrier ids. The init publish takes barrier_cta_sync's default id 0, so the
@@ -640,15 +668,21 @@ class SM90FusedMultiHeadAttentionForward:
         # Every launched Q row is real only when the declared Q length is whole tiles;
         # online_softmax's row-validity test and the partial-tile walk fold away.
         self.q_rows_full = self.s_q % self.Q_TILE == 0 and not (self.dense_q_lengths or self.thd_varlen)
-        # SMEM elements per tile; a compute warpgroup's O half is WG_ROWS x HEAD_V.
-        self.q_tile_elems = self.Q_TILE * self.HEAD_QK
-        self.k_tile_elems = self.KV_TILE * self.HEAD_QK
-        self.v_tile_elems = self.KV_TILE * self.HEAD_V
+        # Stored columns: every region is whole SW128 slabs of 128-byte rows, so a head narrower than one row (FP8 D64)
+        # stores a full row whose tail TMA zero-fills on load and clips on store; the MMAs read only the head's columns.
+        row_elems = 128 // self.storage_dtype.bytes
+        self.qk_store = max(self.HEAD_QK, row_elems)
+        self.v_store = max(self.HEAD_V, row_elems)
+        self.o_store = max(self.HEAD_V, 128 // self.out_dtype.bytes)
+        # SMEM elements per tile; a compute warpgroup's O half is WG_ROWS x o_store.
+        self.q_tile_elems = self.Q_TILE * self.qk_store
+        self.k_tile_elems = self.KV_TILE * self.qk_store
+        self.v_tile_elems = self.KV_TILE * self.v_store
         # The V ring's stage: V^T for FP8 (whole 128-key SW128 slabs, HEAD_V rows each), else V itself.
         self.vt_slabs = -(-self.KV_TILE // 128)
         self.v_ring_elems = self.vt_slabs * 128 * self.HEAD_V if self.storage_dtype.width == 8 else self.v_tile_elems
-        self.o_tile_elems = self.Q_TILE * self.HEAD_V
-        self.wg_tile_elems = self.WG_ROWS * self.HEAD_V
+        self.o_tile_elems = self.Q_TILE * self.o_store
+        self.wg_tile_elems = self.WG_ROWS * self.o_store
         # O in Q: compute warpgroup w stages its O rows in rows 64*w .. 64*w+63 of the Q slabs, which only its own QK
         # reads; with HEAD_QK == HEAD_V each 64-row O slab is one half of a 128-row Q slab.
         separate_o = (self.q_tile_elems + self.KV_STAGES * (self.k_tile_elems + self.v_ring_elems)) * self.storage_dtype.bytes
@@ -707,13 +741,13 @@ class SM90FusedMultiHeadAttentionForward:
         # the maps themselves, over the caller's strides.
         self.tma_swizzle = cuda.TensorMapSwizzle.s128b
         self.swizzle_chunk_elems = 128 // self.storage_dtype.bytes
-        self.qk_swizzle_chunks = self.HEAD_QK // self.swizzle_chunk_elems
-        self.vo_swizzle_chunks = self.HEAD_V // self.swizzle_chunk_elems
+        self.qk_swizzle_chunks = self.qk_store // self.swizzle_chunk_elems
+        self.vo_swizzle_chunks = self.v_store // self.swizzle_chunk_elems
         self.q_slab_elems = self.Q_TILE * self.swizzle_chunk_elems
         self.kv_slab_elems = self.KV_TILE * self.swizzle_chunk_elems
         # O's slabs follow the O dtype (an FP8 graph may write BF16 O): 128-byte rows of o_chunk_elems columns.
         self.o_chunk_elems = 128 // self.out_dtype.bytes
-        self.o_swizzle_chunks = self.HEAD_V // self.o_chunk_elems
+        self.o_swizzle_chunks = self.o_store // self.o_chunk_elems
         self.o_slab_elems = self.WG_ROWS * self.o_chunk_elems
         # Where compute warpgroup w's O half starts: past w O halves, or w 64-row halves into the first Q slab.
         self.o_half_offset = self.o_slab_elems if self.o_in_q else self.wg_tile_elems
@@ -774,7 +808,25 @@ class SM90FusedMultiHeadAttentionForward:
         :param is_v: Select the V port's map axis order over the K one.
         """
         order = self.tma_orders[2 if is_v else 1]
-        if cutlass.const_expr(self.thd_varlen):
+        if cutlass.const_expr(self.page_size > 0):
+            # One box per page part; dead parts load page -1, which TMA zero-fills, so the byte count never varies.
+            table = work.block_table_v if is_v else work.block_table
+            parts = self.KV_TILE // self.kv_tma_rows
+            mbar.arrive(n_bytes=tma_desc.global_tx_bytes() * s_dst.tma_loads_per_tile * parts, pred=prims.elect_sync())
+            for part in cutlass.range_constexpr(parts):
+                token = kv_seq_idx + part * self.kv_tma_rows
+                page = cutlass.Int32(-1)
+                if token < work.kv_len:
+                    page = table[work.batch, token // self.page_size]
+                source = self.tma_slice(tma_desc, work.kv_head, token % self.page_size, page, order)
+                chunk = SimpleNamespace(
+                    base=s_dst.base.subview(part * self.kv_tma_rows * s_dst.tma_granu_elems),
+                    tma_loads_per_tile=s_dst.tma_loads_per_tile,
+                    tma_granu_elems=s_dst.tma_granu_elems,
+                    tma_subtile_stride_elems=s_dst.tma_subtile_stride_elems,
+                )
+                tma_load_tile(chunk, source, mbar.smem_ptr)
+        elif cutlass.const_expr(self.thd_varlen):
             # The setup launch's K/V map; caller-origin maps were acquired once in tmaldg_warp_group.
             desc_ptr = work.v_desc_ptr if is_v else work.k_desc_ptr
             source = self.tma_slice(tma_desc, work.kv_head, kv_seq_idx + work.kv_offset, work.batch, order, desc_ptr=desc_ptr)
@@ -964,14 +1016,17 @@ class SM90FusedMultiHeadAttentionForward:
         if part < self.TRANSPOSE_WARPS:
             lane = cute.arch.lane_idx()
             band = self.HEAD_V // self.TRANSPOSE_WARPS
-            lane_parts = [fp8_transpose_lane(part * band + 32 * block, lane) for block in range(band // 32)]
+            lane_parts = [fp8_transpose_lane(part * band + 32 * block, lane, self.KV_TILE * 128) for block in range(band // 32)]
             raw_state = PipelineState.start(phase=0)
             ring_state = PipelineState.start(phase=1)
-            for _ in cutlass.range(work.iterations, unroll=1):
+            for step in cutlass.range(work.iterations, unroll=1):
                 bars.mb_raw_full[raw_state.idx].wait(raw_state.phase)
                 bars.mb_tma_v_empty[ring_state.idx].wait(ring_state.phase)
                 src = cutlass.Int32(sRaw[raw_state.idx].base.data_ptr().toint(cutlass.Uint32))
                 dst = cutlass.Int32(sV[ring_state.idx].base.data_ptr().toint(cutlass.Uint32))
+                if cutlass.const_expr(self.dense_kv_lengths):
+                    if step == 0:
+                        self.clear_raw_v_tail(src, work, part * band, lane, band)
                 for block in cutlass.range_constexpr(band // 32):
                     for key_block in cutlass.range_constexpr(self.KV_TILE // 16):
                         transpose_fp8_unit_at(src, dst, key_block * 16, lane_parts[block], dst_slab_bytes=self.HEAD_V * 128)
@@ -983,6 +1038,24 @@ class SM90FusedMultiHeadAttentionForward:
             for _ in cutlass.range_constexpr(self.KV_STAGES):
                 bars.mb_tma_v_empty[ring_state.idx].wait(ring_state.phase)
                 ring_state = advance(ring_state, self.KV_STAGES)
+
+    @cute.jit
+    def clear_raw_v_tail(self, src, work, col0, lane, band: cutlass.Constexpr[int]):
+        """FP8 Q/K/V with runtime KV lengths: zero the raw V rows past the sequence in head columns ``[col0, col0 + band)``
+        before this warp transposes them (P=0 cannot suppress NaN padding). Only the first reverse-walk tile can hold
+        the tail; the band lies in one SW128 slab, and the warp reads back only its own band."""
+        row_lo = work.kv_len - (work.kv_right - 1) * self.KV_TILE
+        if row_lo < self.KV_TILE:
+            chunks = band // 16
+            base = src + (col0 // 128) * (self.KV_TILE * 128)
+            chunk0 = (col0 % 128) // 16
+            zero = cutlass.Uint32(0)
+            for step in cutlass.range_constexpr(self.KV_TILE * chunks // 32):
+                row = (step * 32 + lane) // chunks
+                if row >= row_lo:
+                    chunk = chunk0 + (step * 32 + lane) % chunks
+                    st_shared_v4(base + row * 128 + ((chunk ^ (row % 8)) * 16), (zero, zero, zero, zero), cutlass.Uint32)
+            prims.bar_warp_sync(cute.arch.FULL_MASK)
 
     @cute.jit
     def widen_kv_tiles(self, sRaw, s_ring, ring_full, ring_empty, bars, work, side: cutlass.Constexpr[int]):
@@ -1076,7 +1149,9 @@ class SM90FusedMultiHeadAttentionForward:
                     if cutlass.const_expr(active_masks & MASK_PADDED):
                         column_masks[window] = score_prefix_mask_128(work.kv_len, column_base)
                     if cutlass.const_expr(active_masks & MASK_CAUSAL):
-                        column_masks[window] = column_masks[window] & score_prefix_mask_128(diagonal, column_base, inclusive=True)
+                        column_masks[window] = column_masks[window] & score_prefix_mask_128(diagonal + self.window_right, column_base, inclusive=True)
+                    if cutlass.const_expr(active_masks & MASK_SWA):
+                        column_masks[window] = column_masks[window] & ~score_prefix_mask_128(diagonal - self.window_left, column_base)
 
             # Fold query validity into the lane's bitmap once for all score/P uses.
             column_masks = [mask if row_live else cutlass.Uint32(0) for mask in column_masks]
@@ -1093,6 +1168,12 @@ class SM90FusedMultiHeadAttentionForward:
                 # immediate, which ICEs libNVVM (pointwise.opaque_f32_zero).
                 s0 = zero if cutlass.const_expr(self.softmax_mode == SCALE_ZERO) else s_regs[s_off + s_reg_idx_lo]
                 s1 = zero if cutlass.const_expr(self.softmax_mode == SCALE_ZERO) else s_regs[s_off + s_reg_idx_hi]
+                if cutlass.const_expr(self.runtime_scale):
+                    # Absorb only the sign before masking. The existing wide exponent guard still sees
+                    # the unscaled scores, and a zero scale discards even nonfinite raw scores.
+                    signed = softmax_params.qk_scale
+                    s0 = zero if signed == 0.0 else (-s0 if signed < 0.0 else s0)
+                    s1 = zero if signed == 0.0 else (-s1 if signed < 0.0 else s1)
                 if cutlass.const_expr(self.has_bias):
                     # The natural-unit logit (SDPA Rule S17): the bias joins the scaled score before masking and the
                     # extremum. A zero scale keeps the bias alone, so a nonfinite raw score cannot reach the row.
@@ -1436,6 +1517,9 @@ class SM90FusedMultiHeadAttentionForward:
         """
         work = basic_params.work
         row_lo = work.kv_len - (work.kv_right - 1) * self.KV_TILE
+        # FP8: the ring holds V^T; the transposer cleared the raw tail (clear_raw_v_tail).
+        if cutlass.const_expr(self.fp8):
+            row_lo = cutlass.Int32(self.KV_TILE)
         if row_lo < self.KV_TILE:
             region = basic_params.sV[stage].base
             tid = cute.arch.thread_idx()[0] - cute.arch.THREADS_PER_WARPGROUP
@@ -1666,8 +1750,11 @@ class SM90FusedMultiHeadAttentionForward:
                 rescale_output(output, cutlass.Vector.from_elements((work.fp8.scale_o, work.fp8.scale_o), cutlass.Float32))
         else:
             rescale_output(output, row_sum_inv)
-        if cutlass.const_expr(not persistent):
-            if work.iterations > 0:
+        if cutlass.const_expr(not persistent or (self.thd_varlen and not self.o_in_q)):
+            # The one-tile loader skips Q for empty KV. The persistent loader always issues Q,
+            # but only nonempty items release it in the KV loop.
+            release = work.iterations == 0 if cutlass.const_expr(persistent) else work.iterations > 0
+            if release:
                 prims.bar_warp_sync(cute.arch.FULL_MASK)
                 if prims.elect_sync():
                     bars.mb_tma_q_empty.arrive()
@@ -1687,7 +1774,7 @@ class SM90FusedMultiHeadAttentionForward:
             else:
                 warpgroup_barrier_sync(self.bar_o_stage_base + 1, cute.arch.THREADS_PER_WARPGROUP)
         if cutlass.const_expr(self.out_dtype.width == 8):
-            self.store_fp8_fragment(output, sO.base.subview(w * self.o_half_offset), local_tid)
+            self.store_fp8_fragment(output, sO.base.subview(w * self.o_half_offset), local_tid, sO.tma_subtile_stride_elems * self.out_dtype.bytes)
         else:
             store_fragment(words, sO.base.subview(w * self.o_half_offset), local_tid, slab_elems=sO.tma_subtile_stride_elems)
         prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
@@ -1719,15 +1806,17 @@ class SM90FusedMultiHeadAttentionForward:
                 bars.mb_tma_q_empty.arrive()
 
     @cute.jit
-    def store_fp8_fragment(self, output, region, local_tid):
-        """Stage one compute warpgroup's FP8 O fragment into its 64 x 128 SW128 half: each C pair (two adjacent
-        columns) is one 2-byte store at ``row * 128 + ((col // 16) ^ (row % 8)) * 16 + col % 16``."""
+    def store_fp8_fragment(self, output, region, local_tid, slab_bytes: cutlass.Constexpr[int]):
+        """Stage one compute warpgroup's FP8 O fragment into its 64-row SW128 slabs, one per 128 columns,
+        ``slab_bytes`` apart: each C pair (two adjacent columns) is one 2-byte store at
+        ``slab * slab_bytes + row * 128 + ((c // 16) ^ (row % 8)) * 16 + c % 16`` with ``c = col % 128``."""
         base = cutlass.Int32(region.data_ptr().toint(cutlass.Uint32))
         for i in cutlass.range_constexpr(self.o_fragment_slots // 2):
             row = owned_row(local_tid, i % 2)
             col = 2 * (local_tid % 4) + 8 * (i // 2)
             pair = fp32_to_fp8x2(output[2 * i], output[2 * i + 1], dtype=self.out_dtype)
-            address = base + row * 128 + (((col // 16) ^ (row % 8)) * 16) + col % 16
+            c = col % 128
+            address = base + (col // 128) * slab_bytes + row * 128 + (((c // 16) ^ (row % 8)) * 16) + c % 16
             cute.make_ptr(cutlass.Uint16, address, cutlass.AddressSpace.smem, assumed_align=2).store(pair)
 
     @cute.jit
@@ -2049,7 +2138,7 @@ class SM90FusedMultiHeadAttentionForward:
         )
 
     @cute.jit
-    def work_of(self, item):
+    def work_of(self, item, schedule=None):
         """Decode work item ``item`` (0 <= item < self.items) into its record, for the persistent walk.
 
         NATURAL numbers the items as the hardware rasterizes the one-tile grid ``(q_tiles, h_q, b)``, Q tile fastest,
@@ -2063,6 +2152,12 @@ class SM90FusedMultiHeadAttentionForward:
             cta, _, _ = cute.arch.block_idx()
             tile, group = walk_item(item, walk_unit(item, cta, self.walk), self.walk)
             return self.work_record(tile, group % self.heads, group // self.heads)
+        if cutlass.const_expr(self.thd_varlen):
+            meta, n_batch, _ = schedule
+            tile, batch, head = thd_decode_unit_prefix(
+                cutlass.make_array_view(meta), n_batch, item, cutlass.Int32(self.heads), cutlass.Int32(self.Q_TILE), self.mask_flags & MASK_CAUSAL != 0
+            )
+            return self.unit_work(tile, head, batch, n_batch, None, meta)
         tile = item % self.q_tiles
         if cutlass.const_expr(self.sched_policy == SCHED_NATURAL and self.q_tiles == 1 and self.mask_flags & MASK_CAUSAL):
             # One Q tile, causal: the tile is 0 for every item, written as a division by the item count (item < items)
@@ -2107,12 +2202,14 @@ class SM90FusedMultiHeadAttentionForward:
         return cute.arch.make_warp_uniform(item)
 
     @cute.jit
-    def live(self, item):
+    def live(self, item, schedule=None):
         """Whether ``item`` (first_item, next_item) names an item of this CTA: the item loop's condition in both roles.
         Under the paired walk, whether its unit exists (walk_live)."""
         if cutlass.const_expr(self.paired_walk):
             cta, _, _ = cute.arch.block_idx()
             return walk_live(item, cta, self.walk)
+        if cutlass.const_expr(self.thd_varlen):
+            return item < schedule[2]
         return item < cutlass.Int32(self.items)
 
     @cute.jit
@@ -2162,7 +2259,9 @@ class SM90FusedMultiHeadAttentionForward:
         ``n`` counts the ids this warp has published: slot n % 2, EMPTY phase the ring's from 1 (claim_ring_slot).
         Returns the item and n + 1."""
         idx, phase = self.claim_ring_slot(n, cutlass.Int32(1))
-        item = cute.arch.make_warp_uniform(cute.arch.shuffle_sync(ticket, 0) + cutlass.Int32(self.n_ctas))
+        # THD setup already seeds the counter with the actual grid size.
+        offset = 0 if cutlass.const_expr(self.thd_varlen) else self.n_ctas
+        item = cute.arch.make_warp_uniform(cute.arch.shuffle_sync(ticket, 0) + cutlass.Int32(offset))
         claim.empty[idx].wait(phase)
         # A local name for the slot: a staged branch rebinds the name it writes through (a write through an attribute of
         # the shared bundle is an IR dominance error at trace).
@@ -2225,10 +2324,14 @@ class SM90FusedMultiHeadAttentionForward:
         hi = cute.math.min(right, work.kv_len // self.KV_TILE)
         if cutlass.const_expr(self.mask_flags & MASK_CAUSAL):
             # The last key must be <= the earliest row's inclusive upper bound.
-            full_columns = cute.math.max(cutlass.Int32(0), work.q_base + diagonal + 1)
+            full_columns = cute.math.max(cutlass.Int32(0), work.q_base + diagonal + self.window_right + 1)
             hi = cute.math.min(hi, full_columns // self.KV_TILE)
         hi = cute.math.max(left, hi)
-        lo = cute.math.min(left, hi)
+        lo = left
+        if cutlass.const_expr(self.mask_flags & MASK_SWA):
+            # The first key must be visible even to the last row of the CTA.
+            lower = cute.math.max(cutlass.Int32(0), work.q_base + self.Q_TILE - 1 + diagonal - self.window_left)
+            lo = cute.math.min(hi, cute.math.max(left, (lower + self.KV_TILE - 1) // self.KV_TILE))
         if cutlass.const_expr(not self.q_rows_full):
             if work.q_base + self.Q_TILE > work.q_len:
                 lo = hi
@@ -2249,6 +2352,8 @@ class SM90FusedMultiHeadAttentionForward:
         softmax_scale = scale
         if cutlass.const_expr(self.has_bias):
             softmax_scale = cutlass.Float32(1.0)
+        if cutlass.const_expr(self.runtime_scale):
+            softmax_scale = cutlass.Float32(1.0) if scale == 0.0 else cute.math.abs(scale)
         scale_log2 = softmax_scale * cutlass.Float32(LOG2_E)
         scale_log2_wide = cutlass.Float64(softmax_scale) * cutlass.Float64(LOG2_E)
         if cutlass.const_expr(self.mask_flags & MASK_CAUSAL):
@@ -2284,7 +2389,7 @@ class SM90FusedMultiHeadAttentionForward:
             scale_log2_wide=scale_log2_wide,
             wide_uniform=wide_uniform,
             wide_limit=wide_limit,
-            **(dict(bias=bias_view, qk_scale=scale) if cutlass.const_expr(self.has_bias) else {}),
+            **(dict(bias=bias_view, qk_scale=scale) if cutlass.const_expr(self.has_bias or self.runtime_scale) else {}),
         )
 
     @cute.jit
@@ -2295,6 +2400,9 @@ class SM90FusedMultiHeadAttentionForward:
         cta.output.store((0.0,) * self.o_fragment_slots)
         sentinel = cutlass.Float32(self.anchor_sentinel)
         cta.softmax_params.anchor.store((sentinel, sentinel))
+        if cutlass.const_expr(self.thd_varlen):
+            # An item without keys has no first tile to overwrite this sum.
+            cta.softmax_params.partial_sum.store((0.0, 0.0))
 
     @cute.jit
     def item_params(self, cta, work):
@@ -2343,7 +2451,7 @@ class SM90FusedMultiHeadAttentionForward:
         return k_state, v_state
 
     @cute.jit
-    def finalize_rows(self, cta):
+    def finalize_rows(self, cta, work):
         """Finalize one item's two rows per lane into row_sum_inv and row_lse, as compute_warp_group does.
 
         :return: ``(row_sum_inv, row_lse)``, each the two rows' values.
@@ -2351,7 +2459,12 @@ class SM90FusedMultiHeadAttentionForward:
         sp = cta.softmax_params
         for row_half in cutlass.range_constexpr(2):
             total = quad_reduce(sp.partial_sum[row_half], "sum")
-            inv, value = normalize_row(sp.anchor[row_half], sp.scale, sp.scale_log2, total, self.softmax_mode)
+            if cutlass.const_expr(self.has_sink):
+                inv, value = normalize_sink_row(sp.anchor[row_half], sp.scale, total, cta.sinks[work.head], self.softmax_mode)
+            else:
+                inv, value = normalize_row(sp.anchor[row_half], sp.scale, sp.scale_log2, total, self.softmax_mode)
+            if cutlass.const_expr(cta.score_max is not None or cta.score_sum_exp is not None):
+                sp.partial_sum[row_half] = total
             cta.row_sum_inv[row_half], cta.row_lse[row_half] = inv, value
         return cta.row_sum_inv.load(0, 2), cta.row_lse.load(0, 2)
 
@@ -2359,18 +2472,33 @@ class SM90FusedMultiHeadAttentionForward:
     def store_stats(self, cta, work, row_base, row_lse_values):
         """One item's Stats rows as compute_warp_group stores them: Int64 strides with every index promoted before its
         multiply (SDPA Rule S7), one writer lane per row, rows past q_output_limit skipped."""
+        score_max, score_sum_exp = cta.score_max, cta.score_sum_exp
         lse = cta.lse
+        if cutlass.const_expr(lse is None):
+            lse = score_max if cutlass.const_expr(score_max is not None) else score_sum_exp
         if cutlass.const_expr(lse is not None):
             if cta.local_tid % 4 == 0:
                 for row_half in cutlass.range_constexpr(2):
                     token = row_base + owned_row(cta.local_tid, row_half)
-                    if token < work.q_output_limit:
-                        origin = cutlass.Int64(work.batch) * cutlass.Int64(lse.stride[0])
+                    live = token < work.q_output_limit
+                    origin = cutlass.Int64(work.batch) * cutlass.Int64(lse.stride[0])
+                    if cutlass.const_expr(self.thd_varlen):
+                        origin = cutlass.Int64(work.lse_offset) * cutlass.Int64(lse.stride[2])
+                        live = live & (cutlass.Int64(work.lse_offset) + cutlass.Int64(token) < cutlass.Int64(lse.shape[2]))
+                    if live:
                         lse_out = row_lse_values[row_half]
                         if cutlass.const_expr(self.stats_log2):
                             lse_out = lse_out * cutlass.Float32(LOG2_E)
                         offset = origin + cutlass.Int64(work.head) * cutlass.Int64(lse.stride[1]) + cutlass.Int64(token) * cutlass.Int64(lse.stride[2])
-                        lse.iterator[offset] = lse_out
+                        if cutlass.const_expr(cta.lse is not None):
+                            lse.iterator[offset] = lse_out
+                        if cutlass.const_expr(score_max is not None or score_sum_exp is not None):
+                            sp = cta.softmax_params
+                            peak, mass = score_row(sp.anchor[row_half], sp.scale, sp.partial_sum[row_half], self.softmax_mode)
+                            if cutlass.const_expr(score_max is not None):
+                                score_max.iterator[offset] = peak
+                            if cutlass.const_expr(score_sum_exp is not None):
+                                score_sum_exp.iterator[offset] = mass
 
     @cute.jit
     def tmaldg_persistent(self, sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, claim, bias=None):
@@ -2380,9 +2508,8 @@ class SM90FusedMultiHeadAttentionForward:
         Warp 0 of WG0 only. The EMPTY phases start at 1 (passes at once on a fresh barrier) and are carried across items,
         so item i+1's loads continue the rings where item i's ended: the producer runs ahead into item i+1 as far as the
         K/V rings allow, and loads Q(i+1) as soon as the compute warpgroups release Q(i), right after item i's last QK.
-        K(i, 0) goes before Q's EMPTY wait (FA3's order), so it is in flight while item i finishes. Every item has KV work
-        (the constructor's precondition), so there is no liveness branch and the Q phase flips once per item, as the
-        compute warpgroups' does. The closing waits take Q's last release, then walk the WHOLE K/V ring, from the carried
+        K(i, 0) goes before Q's EMPTY wait (FA3's order), so it is in flight while item i finishes. A keyless THD item
+        advances Q alone. Both compute warpgroups advance the same phases. The closing waits take Q's last release, then walk the WHOLE K/V ring, from the carried
         states (python/cudnn/sdpa/AGENTS.md, the whole-ring drain lesson): no TMA payload is in flight at exit.
 
         Under causal_claim the next item is claimed at the start of each item (claim_issue) and published to the compute
@@ -2400,23 +2527,32 @@ class SM90FusedMultiHeadAttentionForward:
             item = self.first_item()
             if cutlass.const_expr(self.causal_claim):
                 claim_n = cutlass.Int32(0)
-            while self.live(item):
+            schedule = claim.schedule if cutlass.const_expr(self.thd_varlen) else None
+            while self.live(item, schedule):
                 if cutlass.const_expr(self.causal_claim):
                     ticket = self.claim_issue(claim)
-                work = self.work_of(item)
-                first_seq_idx = (work.kv_right - 1) * self.KV_TILE
-                first_stage = kv_empty_state.idx
-                bars.mb_tma_k_empty[first_stage].wait(kv_empty_state.phase)
-                self.load_one_kv_tile(sK[first_stage], tma_k_desc, bars.mb_tma_k_full[first_stage], work, first_seq_idx, is_v=False)
+                work = self.work_of(item, schedule)
+                if cutlass.const_expr(self.thd_varlen):
+                    # Every live Q tile consumes a Q phase, including a keyless tile. Only issued K/V tiles advance the ring.
+                    if cutlass.const_expr(self.thd_origins is not None):
+                        for desc_ptr in (work.k_desc_ptr, work.v_desc_ptr):
+                            prims.fence_proxy_acquire(prims.MemScope.GPU, desc_ptr, 128, from_proxy=prims.Proxy.GENERIC, to_proxy=prims.Proxy.TENSORMAP)
+                            prims.prefetch_tensormap(desc_ptr)
+                else:
+                    first_seq_idx = (work.kv_right - 1) * self.KV_TILE
+                    first_stage = kv_empty_state.idx
+                    bars.mb_tma_k_empty[first_stage].wait(kv_empty_state.phase)
+                    self.load_one_kv_tile(sK[first_stage], tma_k_desc, bars.mb_tma_k_full[first_stage], work, first_seq_idx, is_v=False)
                 bars.mb_tma_q_empty.wait(q_empty_phase)
                 self.load_q_tile_tma(sQ, tma_q_desc, bars.mb_tma_q_full, work)
                 q_empty_phase = self.next_q_phase(q_empty_phase)
-                if cutlass.const_expr(self.has_bias):
-                    self.load_bias_tile(bias, bars, work, first_seq_idx, kv_empty_state)
-                bars.mb_tma_v_empty[first_stage].wait(kv_empty_state.phase)
-                self.load_one_kv_tile(sV[first_stage], tma_v_desc, bars.mb_tma_v_full[first_stage], work, first_seq_idx, is_v=True)
-                kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
-                for kv_step in cutlass.range(1, work.iterations, unroll=1):
+                if cutlass.const_expr(not self.thd_varlen):
+                    if cutlass.const_expr(self.has_bias):
+                        self.load_bias_tile(bias, bars, work, first_seq_idx, kv_empty_state)
+                    bars.mb_tma_v_empty[first_stage].wait(kv_empty_state.phase)
+                    self.load_one_kv_tile(sV[first_stage], tma_v_desc, bars.mb_tma_v_full[first_stage], work, first_seq_idx, is_v=True)
+                    kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
+                for kv_step in cutlass.range(0 if cutlass.const_expr(self.thd_varlen) else 1, work.iterations, unroll=1):
                     kv_seq_idx = (work.kv_right - 1 - kv_step) * self.KV_TILE
                     stage = kv_empty_state.idx
                     bars.mb_tma_k_empty[stage].wait(kv_empty_state.phase)
@@ -2456,8 +2592,9 @@ class SM90FusedMultiHeadAttentionForward:
             # The id ring (causal_claim): FULL waits start at phase 0, as every consumer's do (claim_ring_slot).
             claim = cta.claim
             claim_n = cutlass.Int32(0)
-        while self.live(item):
-            work = self.work_of(item)
+        schedule = cta.claim.schedule if cutlass.const_expr(self.thd_varlen) else None
+        while self.live(item, schedule):
+            work = self.work_of(item, schedule)
             basic_params, mma_params = self.item_params(cta, work)
             self.reset_item_state(cta)
             # Q's one slot completes one phase per item, so the CTA's item n (from 0) waits parity n & 1: the carried
@@ -2465,13 +2602,16 @@ class SM90FusedMultiHeadAttentionForward:
             # before its Q lands.
             bars.mb_tma_q_full.wait(q_full_phase)
             # V trails K by one tile inside an item and restarts from K at each item (the drain does not advance it).
-            v_state = kv_full_state
-            kv_full_state = self.overlap_first_tile(basic_params, mma_params, cta.softmax_params, cta.qk, cta.p_words, kv_full_state, release_q=not self.o_in_q)
-            kv_full_state, v_state = self.item_steps(basic_params, mma_params, cta.softmax_params, cta.qk, cta.p_words, kv_full_state, v_state)
-            self.overlap_drain(basic_params, mma_params, cta.softmax_params, cta.p_words, v_state)
+            if cutlass.const_expr(not self.thd_varlen) or work.iterations > 0:
+                v_state = kv_full_state
+                kv_full_state = self.overlap_first_tile(
+                    basic_params, mma_params, cta.softmax_params, cta.qk, cta.p_words, kv_full_state, release_q=not self.o_in_q
+                )
+                kv_full_state, v_state = self.item_steps(basic_params, mma_params, cta.softmax_params, cta.qk, cta.p_words, kv_full_state, v_state)
+                self.overlap_drain(basic_params, mma_params, cta.softmax_params, cta.p_words, v_state)
             q_full_phase = self.next_q_phase(q_full_phase)
             kv_full_state = self.uniform_state(kv_full_state)
-            row_sum_inv_values, row_lse_values = self.finalize_rows(cta)
+            row_sum_inv_values, row_lse_values = self.finalize_rows(cta, work)
             self.store_stats(cta, work, basic_params.row_base, row_lse_values)
             self.epilogue(bars, work, cta.tma_o_desc, cta.sO, cta.output, row_sum_inv_values, cta.local_tid, cta.w, basic_params.row_base, persistent=True)
             if cutlass.const_expr(self.causal_claim):
@@ -2480,7 +2620,7 @@ class SM90FusedMultiHeadAttentionForward:
                 item = self.next_item(item)
 
     @cute.jit
-    def compute_persistent(self, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, w, claim, bias=None):
+    def compute_persistent(self, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, w, claim, side_ports, bias=None):
         """Run compute warpgroup ``w`` (0 for WG1, 1 for WG2) over every item of this CTA (the persistent walk).
 
         Built once per CTA, as compute_warp_group builds them per tile: the register Arrays, the operand descriptors, the
@@ -2497,13 +2637,16 @@ class SM90FusedMultiHeadAttentionForward:
         # pointer is not live across their KV loops (claim_ring_slot's note: what the counter keeps live there costs).
         ring = None
         if cutlass.const_expr(self.causal_claim):
-            ring = SimpleNamespace(slot=claim.slot, full=claim.full, empty=claim.empty, rz=claim.rz)
+            ring = SimpleNamespace(slot=claim.slot, full=claim.full, empty=claim.empty, rz=claim.rz, schedule=claim.schedule)
         cta = SimpleNamespace(
             bars=bars,
             claim=ring,
             local_tid=local_tid,
             w=w,
             lse=lse,
+            sinks=side_ports[0],
+            score_max=side_ports[1],
+            score_sum_exp=side_ports[2],
             sO=sO,
             tma_o_desc=tma_o_desc,
             qk=cutlass.Array(cutlass.Float32, 2 * self.qk_row_slots, alignment=16),
@@ -2521,7 +2664,7 @@ class SM90FusedMultiHeadAttentionForward:
             tma_store_wait(0)
 
     @cute.jit
-    def _run_persistent(self, tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, claim, wg, bias=None):
+    def _run_persistent(self, tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, claim, wg, side_ports, bias=None):
         """Persistent walk: _run_unit's register split, once per CTA, then the role over every item.
 
         setmaxnreg is warpgroup-collective, so all four WG0 warps still run it before warps 1 to 3 go idle. ``claim`` is
@@ -2532,7 +2675,96 @@ class SM90FusedMultiHeadAttentionForward:
             self.tmaldg_persistent(sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, claim, bias)
         else:
             prims.setmaxregister(self.REG_BUDGETS[1], prims.SetMaxRegisterAction.INCREASE)
-            self.compute_persistent(tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, wg - 1, claim, bias)
+            self.compute_persistent(tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, wg - 1, claim, side_ports, bias)
+
+    @cute.jit
+    def unit_work(self, tile, head, batch, n_batch, seq_q_lens, seq_kv_lens, o_scale=None, fp8_scales=None, block_tables=None):
+        q_base = tile * self.Q_TILE
+        q_len, kv_len = cutlass.Int32(self.s_q), cutlass.Int32(self.s_kv)
+        # THD, as the D512 template decodes it: seq_kv_lens is the setup launch's Int32 metadata [seq_kv(B), cu_q(B+1),
+        # cu_k(B+1), remap(B), live, ctr], then the maps at THD_MAPS_OFF: per-sequence clipped O in slots 0..B-1, and
+        # the clamped K/V pair at B+1, B+2 (caller origins: per-sequence K at B+1..2B, V at 2B+1..3B, based at the
+        # sequence, so kv_offset is 0 and a tile tail is TMA-OOB zeros). Packed K/V overhang reads the next sequence's
+        # finite tokens, which the S mask zeroes (masked p is +0).
+        k_desc_ptr, v_desc_ptr, o_desc_ptr = None, None, None
+        q_offset, kv_offset, lse_offset = cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)
+        if cutlass.const_expr(self.thd_varlen):
+            meta = seq_kv_lens
+            q_end, q_offset = cutlass.Int32(meta[n_batch + batch + 1]), cutlass.Int32(meta[n_batch + batch])
+            q_len = q_end - q_offset
+            kv_len = cutlass.Int32(meta[batch])
+            kv_offset = cutlass.Int32(meta[2 * n_batch + 1 + batch])
+            base = cute.recast_ptr(seq_kv_lens.iterator + THD_MAPS_OFF(n_batch), dtype=cutlass.Int64).raw_ptr().tospace(cutlass.AddressSpace.generic)
+            o_desc_ptr = base + batch * TENSOR_MAP_QWORDS
+            k_desc_ptr = base + (n_batch + 1) * TENSOR_MAP_QWORDS
+            v_desc_ptr = base + (n_batch + 2) * TENSOR_MAP_QWORDS
+            lse_offset = q_offset
+            if cutlass.const_expr(self.thd_origins is not None):
+                k_desc_ptr = base + (n_batch + 1 + batch) * TENSOR_MAP_QWORDS
+                v_desc_ptr = base + (2 * n_batch + 1 + batch) * TENSOR_MAP_QWORDS
+                kv_offset = cutlass.Int32(0)
+                org = cute.make_tensor(
+                    cute.recast_ptr(seq_kv_lens.iterator + thd_origins_off(n_batch), dtype=cutlass.Int64), cute.make_layout((5, n_batch), stride=(n_batch, 1))
+                )
+                q_offset = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_Q), batch, q_offset))
+                lse_offset = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_STATS), batch, lse_offset))
+        # Read lengths on device for this batch, including after graph replay.
+        # Keep the same envelope clamps as the general Hopper implementation.
+        if cutlass.const_expr(self.dense_q_lengths):
+            q_len = cute.math.min(cute.math.max(cutlass.Int32(cutlass.make_array_view(seq_q_lens)[batch]), cutlass.Int32(0)), cutlass.Int32(self.s_q))
+        if cutlass.const_expr(self.dense_kv_lengths):
+            kv_len = cute.math.min(cute.math.max(cutlass.Int32(cutlass.make_array_view(seq_kv_lens)[batch]), cutlass.Int32(0)), cutlass.Int32(self.s_kv))
+        bounds = compute_kv_loop_bounds(
+            q_base,
+            q_len,
+            kv_len,
+            self.window_left,
+            self.mask_flags,
+            self.KV_TILE,
+            self.Q_TILE,
+            bottom_right=self.kv_loop_bottom_right,
+            window_right=self.window_right,
+        )
+        iterations = cute.math.max(cutlass.Int32(0), bounds.right - bounds.left)
+        if cutlass.const_expr(self.dense_q_lengths or self.thd_varlen):
+            # All roles skip the same empty work. Compute still owns the declared
+            # output rows and writes O=0 / Stats=-inf without waiting on Q or KV
+            # (a THD tile past its sequence owns none).
+            if q_base >= q_len:
+                iterations = cutlass.Int32(0)
+        fp8 = None
+        if cutlass.const_expr(self.fp8):
+            # The graph's per-tensor scales, each a one-element FP32 device tensor (scale_o and amax_o optional).
+            descale_q, descale_k, descale_v, descale_s, scale_s, scale_o_t, amax_o = fp8_scales
+            read = lambda t: cutlass.Float32(cutlass.make_array_view(t)[0])
+            fp8 = SimpleNamespace(
+                descale_q=read(descale_q),
+                descale_k=read(descale_k),
+                o_gain=read(descale_v) * read(descale_s) * read(scale_s) * cutlass.Float32(2.0**-self.P_CAST_LOG2),
+                scale_o=read(scale_o_t) if cutlass.const_expr(scale_o_t is not None) else None,
+                amax_o=amax_o,
+            )
+        return SimpleNamespace(
+            fp8=fp8,
+            batch=batch,
+            head=head,
+            kv_head=head // self.qh_per_kh,
+            q_base=q_base,
+            q_len=q_len,
+            kv_len=kv_len,
+            q_output_limit=q_len if cutlass.const_expr(self.thd_varlen) else cutlass.Int32(self.s_q),
+            iterations=iterations,
+            kv_right=bounds.right,
+            o_scale=o_scale,
+            q_offset=q_offset,
+            kv_offset=kv_offset,
+            lse_offset=lse_offset,
+            k_desc_ptr=k_desc_ptr,
+            v_desc_ptr=v_desc_ptr,
+            o_desc_ptr=o_desc_ptr,
+            block_table=block_tables[0] if cutlass.const_expr(block_tables is not None) else None,
+            block_table_v=block_tables[1] if cutlass.const_expr(block_tables is not None) else None,
+        )
 
     @cute.jit
     def _run_unit(
@@ -2558,6 +2790,7 @@ class SM90FusedMultiHeadAttentionForward:
         sRaw=None,
         o_scale=None,
         fp8_scales=None,
+        block_tables=None,
     ):
         """Resolve one (Q tile, head, batch) work tile and run this thread's role on it.
 
@@ -2565,82 +2798,7 @@ class SM90FusedMultiHeadAttentionForward:
         own register budget first. Nothing persists across units: every pipeline state
         starts from its own phase. ``bias`` is the bias bundle, None without has_bias.
         """
-        q_base = tile * self.Q_TILE
-        q_len, kv_len = cutlass.Int32(self.s_q), cutlass.Int32(self.s_kv)
-        # THD, as the D512 template decodes it: seq_kv_lens is the setup launch's Int32 metadata [seq_kv(B), cu_q(B+1),
-        # cu_k(B+1), remap(B), live, ctr], then the maps at THD_MAPS_OFF: per-sequence clipped O in slots 0..B-1, and
-        # the clamped K/V pair at B+1, B+2 (caller origins: per-sequence K at B+1..2B, V at 2B+1..3B, based at the
-        # sequence, so kv_offset is 0 and a tile tail is TMA-OOB zeros). Packed K/V overhang reads the next sequence's
-        # finite tokens, which the S mask zeroes (masked p is +0).
-        k_desc_ptr, v_desc_ptr, o_desc_ptr = None, None, None
-        q_offset, kv_offset, lse_offset = cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)
-        if cutlass.const_expr(self.thd_varlen):
-            meta = seq_kv_lens
-            q_end, q_offset = cutlass.Int32(meta[self.b + batch + 1]), cutlass.Int32(meta[self.b + batch])
-            q_len = q_end - q_offset
-            kv_len = cutlass.Int32(meta[batch])
-            kv_offset = cutlass.Int32(meta[2 * self.b + 1 + batch])
-            base = cute.recast_ptr(seq_kv_lens.iterator + THD_MAPS_OFF(self.b), dtype=cutlass.Int64).raw_ptr().tospace(cutlass.AddressSpace.generic)
-            o_desc_ptr = base + batch * TENSOR_MAP_QWORDS
-            k_desc_ptr = base + (self.b + 1) * TENSOR_MAP_QWORDS
-            v_desc_ptr = base + (self.b + 2) * TENSOR_MAP_QWORDS
-            lse_offset = q_offset
-            if cutlass.const_expr(self.thd_origins is not None):
-                k_desc_ptr = base + (self.b + 1 + batch) * TENSOR_MAP_QWORDS
-                v_desc_ptr = base + (2 * self.b + 1 + batch) * TENSOR_MAP_QWORDS
-                kv_offset = cutlass.Int32(0)
-                org = cute.make_tensor(
-                    cute.recast_ptr(seq_kv_lens.iterator + thd_origins_off(self.b), dtype=cutlass.Int64), cute.make_layout((5, self.b), stride=(self.b, 1))
-                )
-                q_offset = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_Q), batch, q_offset))
-                lse_offset = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_STATS), batch, lse_offset))
-        # Read lengths on device for this batch, including after graph replay.
-        # Keep the same envelope clamps as the general Hopper implementation.
-        if cutlass.const_expr(self.dense_q_lengths):
-            q_len = cute.math.min(cute.math.max(cutlass.Int32(cutlass.make_array_view(seq_q_lens)[batch]), cutlass.Int32(0)), cutlass.Int32(self.s_q))
-        if cutlass.const_expr(self.dense_kv_lengths):
-            kv_len = cute.math.min(cute.math.max(cutlass.Int32(cutlass.make_array_view(seq_kv_lens)[batch]), cutlass.Int32(0)), cutlass.Int32(self.s_kv))
-        # The reverse KV loop visits tiles [0, right). right is clipped by the KV length and,
-        # under causal, by the diagonal of the CTA's last row.
-        bounds = compute_kv_loop_bounds(q_base, q_len, kv_len, 0, self.mask_flags, self.KV_TILE, self.Q_TILE, bottom_right=self.kv_loop_bottom_right)
-        iterations = cute.math.max(cutlass.Int32(0), bounds.right)
-        if cutlass.const_expr(self.dense_q_lengths or self.thd_varlen):
-            # All roles skip the same empty work. Compute still owns the declared
-            # output rows and writes O=0 / Stats=-inf without waiting on Q or KV
-            # (a THD tile past its sequence owns none).
-            if q_base >= q_len:
-                iterations = cutlass.Int32(0)
-        fp8 = None
-        if cutlass.const_expr(self.fp8):
-            # The graph's per-tensor scales, each a one-element FP32 device tensor (scale_o and amax_o optional).
-            descale_q, descale_k, descale_v, descale_s, scale_s, scale_o_t, amax_o = fp8_scales
-            read = lambda t: cutlass.Float32(cutlass.make_array_view(t)[0])
-            fp8 = SimpleNamespace(
-                descale_q=read(descale_q),
-                descale_k=read(descale_k),
-                o_gain=read(descale_v) * read(descale_s) * read(scale_s) * cutlass.Float32(2.0**-self.P_CAST_LOG2),
-                scale_o=read(scale_o_t) if cutlass.const_expr(scale_o_t is not None) else None,
-                amax_o=amax_o,
-            )
-        work = SimpleNamespace(
-            fp8=fp8,
-            batch=batch,
-            head=head,
-            kv_head=head // self.qh_per_kh,
-            q_base=q_base,
-            q_len=q_len,
-            kv_len=kv_len,
-            q_output_limit=q_len if cutlass.const_expr(self.thd_varlen) else cutlass.Int32(self.s_q),
-            iterations=iterations,
-            kv_right=iterations,
-            o_scale=o_scale,
-            q_offset=q_offset,
-            kv_offset=kv_offset,
-            lse_offset=lse_offset,
-            k_desc_ptr=k_desc_ptr,
-            v_desc_ptr=v_desc_ptr,
-            o_desc_ptr=o_desc_ptr,
-        )
+        work = self.unit_work(tile, head, batch, self.b, seq_q_lens, seq_kv_lens, o_scale, fp8_scales, block_tables)
         if wg == 0:
             prims.setmaxregister(self.reg_budgets[0], prims.SetMaxRegisterAction.DECREASE)
             self.tmaldg_warp_group(sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, work, bias, sRaw)
@@ -2660,6 +2818,8 @@ class SM90FusedMultiHeadAttentionForward:
         seq_q_lens,
         seq_kv_lens,
         claim_ctr,
+        thd_batch,
+        side_ports,
         tma_bias_desc: Optional[cutlass.GridConstant[cuda.TensorMap]],
         bias_batches,
         bias_heads,
@@ -2671,6 +2831,8 @@ class SM90FusedMultiHeadAttentionForward:
         scale_s: Optional[cute.Tensor],
         scale_o: Optional[cute.Tensor],
         amax_o: Optional[cute.Tensor],
+        block_table: Optional[cute.Tensor],
+        block_table_v: Optional[cute.Tensor],
         release_zero_arg: cutlass.Int32,
     ):
         """Run one work tile per CTA, or under ``persistent`` every item of the CTA's stride (of its units, under the
@@ -2689,6 +2851,8 @@ class SM90FusedMultiHeadAttentionForward:
         mask, and the claim ring's and the bias slots' loads are unordered again without any
         error).
         """
+        if cutlass.const_expr(THD_PERSISTENT):
+            exit_if_dead_thd_cluster(seq_kv_lens, thd_batch, 1)
         rz = release_zero(release_zero_arg)
         fp8_scales = (descale_q, descale_k, descale_v, descale_s, scale_s, scale_o, amax_o) if cutlass.const_expr(self.fp8) else None
         # One typed Array per region. The tiles align to 1024 B, one SW128 swizzle atom (8
@@ -2809,9 +2973,15 @@ class SM90FusedMultiHeadAttentionForward:
         # mbarriers, and the release-zero of that arrive. None otherwise.
         claim = None
         if cutlass.const_expr(self.causal_claim):
+            ctr = Pointer(claim_ctr.iterator.raw_ptr(), dtype=cutlass.Int32)
+            schedule = None
+            if cutlass.const_expr(THD_PERSISTENT):
+                ctr = ctr + THD_CTR_OFF(thd_batch)
+                schedule = (seq_kv_lens, thd_batch, seq_kv_lens[THD_LIVE_OFF(thd_batch)])
             claim = SimpleNamespace(
                 rz=rz,
-                ctr=Pointer(claim_ctr.iterator.raw_ptr(), dtype=cutlass.Int32),
+                schedule=schedule,
+                ctr=ctr,
                 slot=cutlass.Array(cutlass.Int32, self.CLAIM_SLOTS * self.CLAIM_SLOT_WORDS, alignment=16, space=cutlass.AddressSpace.smem),
                 full=MBarrier(
                     cutlass.Array(cutlass.Int64, self.CLAIM_SLOTS, alignment=16, space=cutlass.AddressSpace.smem),
@@ -2947,7 +3117,7 @@ class SM90FusedMultiHeadAttentionForward:
         if cutlass.const_expr(self.persistent):
             # Persistent: every role walks this CTA's items (at most one CTA per SM, __call__).
             wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) // cute.arch.WARPS_PER_WARPGROUP
-            self._run_persistent(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, claim, wg, bias)
+            self._run_persistent(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, claim, wg, side_ports, bias)
         else:
             # One (Q tile, head, batch) work tile per CTA; the LPT policies unflatten the single
             # grid axis they launch.
@@ -2995,9 +3165,10 @@ class SM90FusedMultiHeadAttentionForward:
                 sRaw,
                 o_scale,
                 fp8_scales,
+                (block_table, block_table_v) if cutlass.const_expr(self.page_size > 0) else None,
             )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -3028,6 +3199,9 @@ class SM90FusedMultiHeadAttentionForward:
         sf_v: Optional[cute.Tensor] = None,
         bias: Optional[cute.Tensor] = None,
         fp8_scales: Optional[tuple] = None,
+        thd_schedule=None,
+        score_max=None,
+        score_sum_exp=None,
     ) -> None:
         """Build the port maps and launch the kernel.
 
@@ -3075,8 +3249,8 @@ class SM90FusedMultiHeadAttentionForward:
         kv_swizzle = cuda.TensorMapSwizzle.s64b if cutlass.const_expr(self.low_bit_kv) else self.tma_swizzle
         tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc = (
             port_tma_desc(q, self.Q_TILE, self.tma_orders[0]),
-            port_tma_desc(k, self.KV_TILE, self.tma_orders[1], kv_swizzle),
-            port_tma_desc(v, self.KV_TILE, self.tma_orders[2], kv_swizzle),
+            port_tma_desc(k, self.kv_tma_rows, self.tma_orders[1], kv_swizzle),
+            port_tma_desc(v, self.kv_tma_rows, self.tma_orders[2], kv_swizzle),
             port_tma_desc(o, self.WG_ROWS, self.tma_orders[3], box_cols=self.o_chunk_elems),
         )
         if cutlass.const_expr(self.fp8 != (fp8_scales is not None)):
@@ -3085,6 +3259,8 @@ class SM90FusedMultiHeadAttentionForward:
             )
         # The LPT policies launch the same tiles on one axis, which kernel unflattens; a persistent record launches at most
         # one CTA per SM and never more than the items, and each CTA walks its items.
+        n_batch = cutlass.Int32(self.b)
+        schedule = None
         grid = (self.q_tiles, self.heads, self.b)
         if cutlass.const_expr(self.sched_policy != SCHED_NATURAL):
             grid = (self.q_tiles * self.heads * self.b, 1, 1)
@@ -3095,13 +3271,21 @@ class SM90FusedMultiHeadAttentionForward:
             if cutlass.const_expr(tuple(seq_kv_lens.shape) != (meta_words,)):
                 raise ValueError(f"prefill_d128_f16_sm90: THD seq_kv_lens must be the ({meta_words},) metadata tensor")
             q_tiles = (thd_max_sq + self.Q_TILE - 1) // self.Q_TILE
-            grid = (q_tiles, cutlass.Int32(self.heads), cutlass.Int32(self.b))
+            if cutlass.const_expr(self.persistent):
+                n_batch, units = thd_schedule
+                grid = (units, 1, 1)
+                schedule = (cutlass.Int32(self.heads), cutlass.Int32(self.Q_TILE), units)
+            else:
+                grid = (q_tiles, cutlass.Int32(self.heads), n_batch)
         # The THD setup launch, as the D512 template issues it (one elected thread, one GENERIC->TENSORMAP release;
         # stream order publishes it before the attention launch, whose TMA issuers acquire).
         if cutlass.const_expr(self.thd_origins is not None):
-            capacities = (q.shape[2], k.shape[2], v.shape[2], o.shape[2], lse.shape[2] if cutlass.const_expr(lse is not None) else cutlass.Int32(0))
+            stats = lse
+            if cutlass.const_expr(stats is None):
+                stats = score_max if cutlass.const_expr(score_max is not None) else score_sum_exp
+            capacities = (q.shape[2], k.shape[2], v.shape[2], o.shape[2], stats.shape[2] if cutlass.const_expr(stats is not None) else cutlass.Int32(0))
             token_strides = tuple(cutlass.Int64(t.stride[2]) for t in (q, k, v, o)) + (
-                cutlass.Int64(lse.stride[2]) if cutlass.const_expr(lse is not None) else cutlass.Int64(1),
+                cutlass.Int64(stats.stride[2]) if cutlass.const_expr(stats is not None) else cutlass.Int64(1),
             )
             build_thd_origin_setup_kernel(
                 k,
@@ -3111,17 +3295,17 @@ class SM90FusedMultiHeadAttentionForward:
                 tma_k_desc,
                 tma_v_desc,
                 cute.make_tensor(
-                    cute.recast_ptr(seq_kv_lens.iterator + THD_MAPS_OFF(self.b), dtype=cutlass.Int64),
-                    cute.make_layout((thd_origin_maps(self.b) * TENSOR_MAP_QWORDS,), stride=(1,)),
+                    cute.recast_ptr(seq_kv_lens.iterator + THD_MAPS_OFF(n_batch), dtype=cutlass.Int64),
+                    cute.make_layout((thd_origin_maps(n_batch) * TENSOR_MAP_QWORDS,), stride=(1,)),
                 ),
                 cute.make_tensor(
-                    cute.recast_ptr(seq_kv_lens.iterator + thd_origins_off(self.b), dtype=cutlass.Int64), cute.make_layout((5, self.b), stride=(self.b, 1))
+                    cute.recast_ptr(seq_kv_lens.iterator + thd_origins_off(n_batch), dtype=cutlass.Int64), cute.make_layout((5, n_batch), stride=(n_batch, 1))
                 ),
                 seq_kv_lens,
                 thd_q_lens,
                 thd_kv_lens,
                 thd_lens_form,
-                cutlass.Int32(self.b),
+                n_batch,
                 thd_ro_q,
                 thd_ro_k,
                 thd_ro_v,
@@ -3132,6 +3316,7 @@ class SM90FusedMultiHeadAttentionForward:
                 self.thd_origins,
                 False,
                 False,
+                schedule,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         elif cutlass.const_expr(self.thd_varlen):
             build_thd_meta_o_descs_kernel(
@@ -3140,22 +3325,23 @@ class SM90FusedMultiHeadAttentionForward:
                 tma_k_desc,
                 tma_v_desc,
                 cute.make_tensor(
-                    cute.recast_ptr(seq_kv_lens.iterator + THD_MAPS_OFF(self.b), dtype=cutlass.Int64),
-                    cute.make_layout(((self.b + 3) * TENSOR_MAP_QWORDS,), stride=(1,)),
+                    cute.recast_ptr(seq_kv_lens.iterator + THD_MAPS_OFF(n_batch), dtype=cutlass.Int64),
+                    cute.make_layout(((n_batch + 3) * TENSOR_MAP_QWORDS,), stride=(1,)),
                 ),
                 seq_kv_lens,
                 thd_q_lens,
                 thd_kv_lens,
                 thd_lens_form,
                 cutlass.Int32(self.heads),
-                cutlass.Int32(self.b),
+                n_batch,
                 cutlass.Int64(o.stride[2]),
                 cutlass.Int32(self.Q_TILE),
-                q_tiles * cutlass.Int32(self.heads * self.b),
+                grid[0] if cutlass.const_expr(self.persistent) else q_tiles * cutlass.Int32(self.heads) * n_batch,
                 clamp_kv=True,
+                rank_by_kv=self.persistent,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
-        if cutlass.const_expr(sinks is not None):
-            raise ValueError("prefill_d128_f16_sm90: a D128 specialization binds no sinks")
+        if cutlass.const_expr(self.has_sink != (sinks is not None)):
+            raise ValueError("prefill_d128_f16_sm90: sink binding disagrees with has_sink")
         if cutlass.const_expr(self.has_bias != (bias is not None)):
             raise ValueError("prefill_d128_f16_sm90: bias must be provided exactly when the kernel is configured with has_bias")
         # Static bias extents must match the declared plane; the pointer host's are runtime values the binder checked.
@@ -3181,6 +3367,8 @@ class SM90FusedMultiHeadAttentionForward:
         for name, tensor, heads, tokens in ports:
             # THD ports are (1, H, T): the packed total, not the declared envelope.
             declared = (1, heads) if cutlass.const_expr(self.thd_varlen) else (self.b, heads, tokens)
+            if cutlass.const_expr(self.page_size > 0 and name in ("K", "V")):
+                declared = (tensor.shape[0], heads, self.page_size)  # the page pool: (pages, H_kv, page)
             if cutlass.const_expr(any(isinstance(extent, int) and extent != size for extent, size in zip(tensor.shape, declared))):
                 raise ValueError(f"prefill_d128_f16_sm90: {name} shape {tuple(tensor.shape)} disagrees with the declared (B, H, S) = {declared}")
         # min_blocks_per_mp=1 emits .minnctapersm 1, which keeps the setmaxnreg split live
@@ -3199,11 +3387,15 @@ class SM90FusedMultiHeadAttentionForward:
             q_lengths,
             kv_lengths,
             claim_ctr,
+            n_batch if cutlass.const_expr(THD_PERSISTENT) else None,
+            (sinks, score_max, score_sum_exp),
             tma_bias_desc,
             bias_batches,
             bias_heads,
             o_scale,
             *(fp8_scales if cutlass.const_expr(fp8_scales is not None) else (None,) * 7),
+            block_table if cutlass.const_expr(self.page_size > 0) else None,
+            block_table_v if cutlass.const_expr(self.page_size > 0) else None,
             cutlass.Int32(0),
         ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream, min_blocks_per_mp=1)
 
@@ -3231,14 +3423,15 @@ def compile(  # noqa: A001
     that sizes the grid, ``q_stride`` .. ``o_stride`` each port's element strides in
     ``(B, H, S, D)`` mode order and ``lse_stride`` the ``(B, H_q, S_q)`` Stats strides of a
     ``has_lse`` template. The result exposes the positional pointer ABI in
-    ``prepared_host.host``. ``(d_qk, d_v)`` must be a ``config_sm90.MULTI_Q_GEOMETRY`` key; this
+    ``prepared_host.host``. ``(d_qk, d_v)`` must be a ``config_sm90.MULTI_Q_GEOMETRY`` key (``FP8_GEOMETRY`` for an FP8 graph); this
     front coerces them to plain ints, because ``template_key`` refuses a non-plain argument.
     ``persistent_ctas`` caps a persistent record's grid (SdpaFwdDslSm90 sizes it to the
     SM count, as SM120 D512 does): positive exactly when ``PARAMS.persistent``, else 0, so
     a one-tile-per-CTA key never names a device.
     """
-    if (d_qk, d_v) not in MULTI_Q_GEOMETRY:
-        raise ValueError(f"prefill_d128_f16_sm90: serves (D_QK, D_V) in {sorted(MULTI_Q_GEOMETRY)}; got D_QK={d_qk}/D_V={d_v}")
+    served = FP8_GEOMETRY if PARAMS.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) else MULTI_Q_THD_GEOMETRY if PARAMS.thd_varlen else MULTI_Q_GEOMETRY
+    if (d_qk, d_v) not in served:
+        raise ValueError(f"prefill_d128_f16_sm90: serves (D_QK, D_V) in {sorted(served)}; got D_QK={d_qk}/D_V={d_v}")
     if isinstance(persistent_ctas, bool) or int(persistent_ctas) < 0 or PARAMS.persistent != (int(persistent_ctas) > 0):
         raise ValueError(
             "prefill_d128_f16_sm90: persistent_ctas must be positive exactly when the record is persistent; "
@@ -3298,6 +3491,11 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         thd_varlen=PARAMS.thd_varlen,
         thd_origins=PARAMS.thd_origins,
         kv_tile=PARAMS.kv_tile,
+        page_size=PARAMS.page_size,
+        window_left=PARAMS.window_left,
+        window_right=PARAMS.window_right,
+        has_sink=PARAMS.has_sink,
+        runtime_scale=PARAMS.runtime_scale,
     )
 
     # Axis order is plan metadata, shared by descriptor construction and kernel
@@ -3314,14 +3512,16 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         for stride, shape in ((q_stride, (b, h_q, s_q)), (k_stride, (b, h_kv, s_kv)), (v_stride, (b, h_kv, s_kv)), (o_stride, (b, h_q, s_q)))
     )
     kernel.thd_lse_head_stride = int(lse_stride[1]) if PARAMS.thd_varlen and lse_stride else 0
-    lse_head_major = bool(PARAMS.thd_varlen and lse_stride and lse_stride[2] == 1 and lse_stride[1] != 1)
+    lse_head_major = bool(PARAMS.thd_varlen and lse_stride and thd_stats_packing(lse_stride[1], lse_stride[2], h_q) == "head_major")
     fp8 = PARAMS.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2)
+    kernel.writes_lse = PARAMS.has_lse
+    scores = (PARAMS.has_score_max, PARAMS.has_score_sum_exp) if PARAMS.has_score_max or PARAMS.has_score_sum_exp else None
     return compile_host(
         kernel,
         STORAGE_DTYPE,
         d_qk,
         d_v,
-        PARAMS.has_lse,
+        PARAMS.has_lse or scores is not None,
         lse_head_major,
         _cache_key,
         target,
@@ -3329,7 +3529,8 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         kv_dtype=KV_DTYPE,
         fp8_out=OUT_DTYPE if fp8 else None,
         has_amax=PARAMS.has_amax,
+        scores=scores,
     )
 
 
-SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_d128_multi_q", remove_cutlass_symbol=True)
+SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_d128_multi_q")

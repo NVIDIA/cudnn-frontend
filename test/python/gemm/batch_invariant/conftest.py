@@ -18,3 +18,14 @@ def bf16_gemm_device():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3), (10, 7)):
         pytest.skip("batch-invariant BF16 matmul requires SM90, SM100, SM103 or SM107")
     return torch.device("cuda", torch.cuda.current_device())
+
+
+@pytest.fixture
+def quantized_device(request):
+    """Per-tensor scaled E4M3 / E5M2 (``fmt``) also runs on SM90 (wgmma); the block-scaled formats need SM100+."""
+    archs = ((10, 0), (10, 3), (10, 7))
+    if request.node.callspec.params.get("fmt") in ("e4m3", "e5m2"):
+        archs = ((9, 0),) + archs
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in archs:
+        pytest.skip(f"this batch-invariant quantized matmul requires compute capability {archs}")
+    return torch.device("cuda", torch.cuda.current_device())

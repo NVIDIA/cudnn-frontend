@@ -79,10 +79,14 @@ from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
 import cuda.bindings.driver as _cuda_driver
 
+from cudnn.sdpa.fwd.kernels.sm100.d512_f16_2x2 import contract as _sign_contract
 from cudnn.sdpa.fwd.kernels.sm100.d512_f16_2x2.contract import TEMPLATE_NAME as TEMPLATE_NAME
 from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.config_d512_2x2_common import CfgD512X2, d512_2x2_smem_bytes
 from cudnn.sdpa.fwd.kernels.sm100.d512_f16_2x2.config import make_cfg_d512_2x2
+
+# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
+RUNTIME_SCALE_SIGN = _sign_contract.RUNTIME_SCALE_SIGN
 
 # The per-graph params are injected as a module global by the loader before this body executes
 # (api_dsl._load_sm100_kernel_module routes mma_2x2=True records here); a plain import gets the
@@ -160,7 +164,7 @@ from cudnn.frost.tile_dsl.tma import (
 )
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
-from cudnn.frost.tile_dsl.mask import apply_mask_chunk, MASK_NONE, swa_first_page
+from cudnn.frost.tile_dsl.mask import apply_mask_chunk, MASK_NONE, swa_first_page, _div_up
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
     runtime_scale_log2_magnitude,
@@ -360,10 +364,6 @@ _decode_payload_split = _split_h.decode_payload_split
 _bounds_for_tile_split = _split_h.bounds_for_tile_split
 _nomask_range_split = _split_h.nomask_range_split
 _partial_batch = _split_h.partial_batch
-
-
-# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
-RUNTIME_SCALE_SIGN = True
 
 
 @cute.kernel
@@ -683,7 +683,7 @@ def _kernel(
             scheduler_warp_loop(sched, CFG.SCHEDULER_STAGES, is_cga_first_cta, CGA_SIZE)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # Only the common dense CLC path has a single scheduler publisher.
@@ -954,7 +954,7 @@ def _tmaldg_warp_group(
 
     first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
-        n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
         first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1115,7 +1115,7 @@ def _tmaldg_warp_group(
             kv_left = bounds_next.left
             kv_right = bounds_next.right
             if cutlass.const_expr(PAGED_KV):
-                n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
                 first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     # End-of-kernel drain: every ring slot's last consumer (the pair's -- and under KV_SHARE=2 the

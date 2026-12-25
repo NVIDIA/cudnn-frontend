@@ -39,7 +39,7 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cutlass_dsl import if_generate as _if_generate
 from cutlass._mlir.dialects import nvvm
 
-from .epilogue import get_epilogue_op
+from .epilogue import get_unary_epilogue_op
 from ..tile_config import ConvTileConfig, _get_config
 
 
@@ -1500,7 +1500,7 @@ class _Sm100BlockScaledPersistentDenseImplicitGemmKernel(_PersistentKernelBase):
                 K_gemm_tile,
             )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit()
     def cluster_specific_kernel(
@@ -3626,7 +3626,7 @@ def _compile_cached(
     additionally compiles an E4M3 SFD output, while bias and residual remain
     absent from the MVP ABI.
     """
-    epilogue_op = get_epilogue_op(epilogue, epilogue_attrs)
+    epilogue_op = get_unary_epilogue_op(epilogue, epilogue_attrs)
     n = cute.sym_int()
     c = cute.sym_int(divisibility=tile_config.cta_tile_k(4))
     k = cute.sym_int(divisibility=64 if d_dtype is cutlass.Float4E2M1FN else 128 // d_dtype.width)

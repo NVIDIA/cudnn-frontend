@@ -33,6 +33,7 @@ from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
 from cudnn.frost.compiled_cache import compile_cached
 
+from ..common import split_k
 from ..common.host import get_dtype
 from ..common.piece_chain import DV_SPLIT_TILES, chain_rows_per_cta, dtype_name, launch_state_chain
 from ..common.state_snapshot import snapshot_states
@@ -121,6 +122,7 @@ def uncut_forward_host(
     stream: cuda.CUstream,
     item_limit_word: Optional[cute.Tensor] = None,
     tail_enable: Optional[cute.Tensor] = None,
+    level_order: Optional[cute.Tensor] = None,
     fold_rows: cutlass.Constexpr[int] = 0,
     fold_update: Optional[cute.Tensor] = None,
     fold_transition: Optional[cute.Tensor] = None,
@@ -312,6 +314,10 @@ def uncut_forward_host(
             gate_sms=gate_sms,
             gate_chain_pieces=ragged_pieces,
             gate_tail=tail_prefill_cfg is not None,
+            level_blocks=prefill_cfg.max_active_clusters if cutlass.const_expr(prefill_cfg.level_plan) else 0,
+            level_order=level_order,
+            level_group=prefill_cfg.level_group,
+            level_pool_rows=seed_indices if cutlass.const_expr(prefill_cfg.level_plan) else None,
         )
     prefill_host = gdn2_prep_prefill_f16.host if cutlass.const_expr(prep) else gdn2_prefill_f16.host
     prefill_host(
@@ -338,6 +344,7 @@ def uncut_forward_host(
         checkpoint_every_n,
         scale,
         stream,
+        *((level_order,) if cutlass.const_expr(not prep) else ()),
     )
     if cutlass.const_expr(tail_summary_cfg is not None):
         gdn2_chain_forward_f16.chain_forward_host(
@@ -527,6 +534,7 @@ def build_uncut_forward(
     work_count,
     scheduler,
     workspace,
+    n_tiles,
     num_sm,
     b_t,
     log_gate,
@@ -565,18 +573,36 @@ def build_uncut_forward(
     ragged_chain_rows=0,
     ragged_enable=None,
     ragged_buffers=(),
+    level_plan=False,
+    level_group=1,
+    level_order=None,
     compile_host=None,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags and bound, the d_v split, state and checkpoint
     presence, device) the uncut forward launch over the buffers of one plan.  The placeholders repeat the marks of the
     standalone prefill build so every kernel compiles as it does there."""
     HQ, DK = q.shape[1], q.shape[2]
+    if level_plan and (item_limit_word is not None or tail_enable is not None):
+        raise ValueError("a level plan has no tail: its prologue takes no item-limit word and no tail-enable word")
     k.shape[1]
     HV, DV = v.shape[1], v.shape[2]
     max(HQ, HV)
     if not safe_gate:
         a_log = None
         dt_bias = None
+    facts = split_k.split_table_facts(
+        gate,
+        cu_seqlens,
+        split=False,
+        n_tiles=n_tiles,
+        ideal_chunks=None,
+        num_sms=num_sm,
+        b_t=b_t,
+        log2_threshold=None,
+        log_gate=log_gate,
+        safe_gate=safe_gate,
+        expand_num=1,
+    )
     io_dtype = get_dtype(q.dtype)
     gate_dtype = get_dtype(gate.dtype)
     state_src = state_in if state_in is not None else state_out
@@ -620,6 +646,7 @@ def build_uncut_forward(
         tuple(str(buffer.dtype) if buffer is not None else None for buffer in lead_buffers),
         fold_rows,
         (int(ragged_pieces), int(ragged_unit_chunks), int(ragged_chain_rows)),
+        (True, int(level_group)) if level_plan else False,
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in uncut_forward_cache:
@@ -646,6 +673,7 @@ def build_uncut_forward(
             d_k=DK,
             d_v=DV // tiles_per_head,
             tiles_per_head=tiles_per_head,
+            **({"level_plan": True, "level_group": level_group} if level_plan else {}),
         )
         prep_cfg = None
         if prep:
@@ -889,6 +917,7 @@ def build_uncut_forward(
             cuda.CUstream(int(stream)),
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
             from_dlpack(tail_enable, assumed_align=16).mark_layout_dynamic() if tail_enable is not None else None,
+            from_dlpack(level_order, assumed_align=4).mark_layout_dynamic() if level_plan else None,
             fold_rows,
             *fold_placeholders,
             *tail_constexprs,
@@ -900,12 +929,13 @@ def build_uncut_forward(
         )
         if compile_host is None:
             uncut_forward_cache[key] = compiled
-        return compiled
-    return uncut_forward_cache[key]
+        return compiled, facts
+    return uncut_forward_cache[key], facts
 
 
 def run_uncut_forward(
     compiled,
+    facts,
     *,
     q,
     k,
@@ -949,6 +979,7 @@ def run_uncut_forward(
     lead_buffers=(None,) * 4,
     ragged_enable=None,
     ragged_buffers=(),
+    level_order=None,
 ) -> None:
     """Replay the uncut forward: one crossing into the DSL for the prologue and prefill launches.  The plan validated the
     contract at build, so nothing here raises."""
@@ -956,7 +987,7 @@ def run_uncut_forward(
         compiled,
         int(checkpoint_every_n_tokens),
         float(scale),
-        int(work_items.shape[0]) if item_limit is None else int(item_limit),
+        facts.n_tiles if item_limit is None else int(item_limit),
         0 if item_base is None else int(item_base),
         0 if row_seq_lo is None else int(row_seq_lo),
         q,
@@ -992,6 +1023,7 @@ def run_uncut_forward(
         cuda.CUstream(int(stream)),
         item_limit_word,
         tail_enable,
+        level_order,
         *lead_buffers,
         *tail_scalars,
         *tail_buffers,

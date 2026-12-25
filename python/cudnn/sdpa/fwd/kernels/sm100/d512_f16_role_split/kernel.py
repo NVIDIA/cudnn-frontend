@@ -16,6 +16,7 @@ from cutlass._mlir.dialects import arith
 import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
+from cudnn.frost.tile_dsl.mask import _div_up
 import cuda.bindings.driver as _cuda_driver
 
 from cudnn.sdpa.fwd.kernels.sm100.d512_f16_role_split.contract import TEMPLATE_NAME as TEMPLATE_NAME
@@ -725,7 +726,7 @@ def _kernel(
             scheduler_warp_loop(sched, CFG.SCHEDULER_STAGES, is_cga_first_cta, CGA_SIZE)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # Only the common dense CLC path has a single scheduler publisher.
@@ -1935,7 +1936,7 @@ def _tmaldg_warp_group(
     n_pages_b = cutlass.Int32(0)
     first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
-        n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
         first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
@@ -2089,7 +2090,7 @@ def _tmaldg_warp_group(
             kv_left = bounds_next.left
             kv_right = bounds_next.right
             if cutlass.const_expr(PAGED_KV):
-                n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
                 first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     if cutlass.const_expr(CFG.CTA_MMA == 2):

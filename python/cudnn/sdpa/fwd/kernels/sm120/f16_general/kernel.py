@@ -120,7 +120,8 @@ _compile_prepared_host = _prepared_host.compile_host
 PREPARED_KV_TAIL_NATIVE = True
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
-validate_params(PARAMS, allow_paged=True, allow_paged_thd=True, allow_thd_split=True)
+# Mixed FP8 KV stays unsplit.
+validate_params(PARAMS, allow_paged=True, allow_paged_split=PARAMS.dtype_kv == -1, allow_paged_thd=True, allow_thd_split=True)
 _host = _paged_host if PARAMS.page_size else _dense_host
 _host_thd_split = _paged_host_thd_split if PARAMS.page_size else _dense_host_thd_split
 
@@ -1753,7 +1754,7 @@ class SM120FusedMultiHeadAttentionForward:
                 score_scale=score_scale,
             )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -1998,7 +1999,7 @@ class SM120FusedMultiHeadAttentionForward:
 
 
 # Profilers and nsys report the owning engine's name; a symbol change, not a program change.
-SM120FusedMultiHeadAttentionForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}", remove_cutlass_symbol=True)
+SM120FusedMultiHeadAttentionForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}")
 
 
 @lru_cache(maxsize=None)

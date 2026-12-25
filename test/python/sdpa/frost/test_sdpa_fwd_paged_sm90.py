@@ -34,6 +34,20 @@ def native(monkeypatch):
     ],
 )
 def test_paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads):
+    _paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads)
+
+
+@pytest.mark.parametrize("dtype,kv_dtype", [(torch.bfloat16, torch.float8_e4m3fn), (torch.float16, torch.float8_e5m2)], ids=["bf16-e4m3", "fp16-e5m2"])
+@pytest.mark.parametrize(
+    "page,dims,mask,packed,splits,sq,sched,heads",
+    [(8, (128, 128), "none", False, 1, 67, 0, 4), pytest.param(16, (64, 64), "br_swa", True, 3, 1, 0, 16, id="d64-g8-decode")],
+)
+def test_paged_replay_fp8_kv(dtype, kv_dtype, page, dims, mask, packed, splits, sq, sched, heads):
+    """FP8 K/V under half Q/O on the three-warpgroup body, outside the batch-invariant class."""
+    _paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads, kv_dtype=kv_dtype)
+
+
+def _paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads, kv_dtype=None):
     g, nodes, bufs, ws, storage, stats_storage = paging._case(
         dtype,
         2,
@@ -51,6 +65,7 @@ def test_paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads)
         stats_log2=True,
         explicit_plan=True,
         independent_tables=True,
+        kv_dtype=kv_dtype,
     )
     variant = {nodes[n]: t for n, t in bufs.items()}
 
@@ -100,6 +115,21 @@ def test_batch_replay_and_golden(dtype, dims):
     paging.test_sm120_frost_paged_width_determinism(dtype, dims, packed, split_kv=3 if packed else 1, api_type=SdpaFwdDslSm90, arch="sm90")
 
 
+@pytest.mark.parametrize(
+    "dtype,kv_dtype,dims,packed,split",
+    [
+        (torch.bfloat16, torch.float8_e4m3fn, (128, 128), True, 3),
+        (torch.float16, torch.float8_e5m2, (128, 128), False, 1),
+        (torch.bfloat16, torch.float8_e4m3fn, (64, 64), False, 1),
+    ],
+)
+def test_batch_replay_and_golden_fp8_kv(dtype, kv_dtype, dims, packed, split):
+    """FP8 K/V outside the batch-invariant class: fixed-plan replay, batch-row bits, capture and golden."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    paging.test_sm120_frost_paged_width_determinism(dtype, dims, packed, split_kv=split, kv_dtype=kv_dtype, api_type=SdpaFwdDslSm90, arch="sm90")
+
+
 def test_paged_admission_and_optional_stats():
     from dataclasses import replace
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
@@ -139,6 +169,23 @@ def test_paged_admission_and_optional_stats():
     # The graph's reference helper checks O independently; its saved Stats are
     # populated once by the graph, while the standalone call omits that output.
     paging._check(bufs, 16)
+
+
+@pytest.mark.parametrize("right", [None, 512, 513])
+def test_whole_group_pack_reads_the_declared_right_bound(right):
+    """A declared right bound keeps the divisor pack in the adapter as it does in the planner, also past Q + KV, where the
+    canonical band drops it."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+    from cudnn.sdpa.fwd.config_sm90 import packs_whole_group
+
+    b, hq, hk, sq, skv, d = 1, 12, 2, 1, 512, 256
+    q = torch.zeros(b, hq, sq, d, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(b, hk, skv, d, device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros_like(k)
+    o = torch.empty_like(q)
+    api = SdpaFwdDslSm90(q, k, v, o, pack_gqa=True, is_causal=right is not None, window_size_right=right)
+    api.check_support()
+    assert api.params.pack_whole == packs_whole_group(hq // hk, sq, d, d, bool(right))
 
 
 @pytest.mark.parametrize("dims", [(8, 8), (8, 512), (512, 8)])

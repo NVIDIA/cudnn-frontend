@@ -37,7 +37,7 @@ import cutlass.experimental.primitives as nvvm
 
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 
-from ..common.piece_chain import CHAIN_MIN_PIECES, piece_table_body
+from ..common.piece_chain import CHAIN_MIN_PIECES, piece_table_body, split_views
 from ..common.thd import expanded_view
 from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, gen_interval_items, order_body
 from . import gdn_bprop_f16, gdn_bprop_summary_f16, gdn_prefill_f16, gdn_recompute_f16, gdn_summary_f16, gdn_tinv_f16, gdp_bprop_v64_f16
@@ -118,6 +118,15 @@ def frost_gdn_chain_prologue(
     tail_enable: Optional[cute.Tensor] = None,
     m_count: Optional[cute.Tensor] = None,
     summary_skip: cutlass.Constexpr[int] = 0,
+    anchored: cutlass.Constexpr[bool] = False,
+    positions: Optional[cute.Tensor] = None,
+    seq_plan: Optional[cute.Tensor] = None,
+    place: Optional[cute.Tensor] = None,
+    split_tables: Optional[cute.Tensor] = None,
+    work_items_first: Optional[cute.Tensor] = None,
+    seed_indices: Optional[cute.Tensor] = None,
+    first_stores: cutlass.Constexpr[bool] = True,
+    apart_end: cutlass.Constexpr[int] = 0,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -131,6 +140,16 @@ def frost_gdn_chain_prologue(
     enabled = True
     if cutlass.const_expr(tail_enable is not None):
         enabled = cutlass.Int32(tail_enable[0]) != cutlass.Int32(0)
+    first_rows = None
+    rest_rows = None
+    first_x = None
+    first_count = None
+    slot_seeds = None
+    chain_seqs = None
+    if cutlass.const_expr(split_tables is not None):
+        first_rows, rest_rows, first_x, first_count, slot_seeds, chain_seqs = split_views(
+            split_tables, num_seqs, cutlass.Int32(cu_pieces.shape[0]) - cutlass.Int32(1)
+        )
     if enabled:
         # ---- piece table -----------------------------------------------------------------
         piece_table_body(
@@ -149,9 +168,24 @@ def frost_gdn_chain_prologue(
             summary_rows,
             summary_skip,
             CHAIN_MIN_PIECES if cutlass.const_expr(tail and length_rule) else 2,
+            anchored,
+            positions,
+            seq_plan,
+            place,
+            first_rows,
+            rest_rows,
+            slot_seeds,
+            first_x,
+            chain_seqs,
+            seed_indices,
+            cutlass.Int32(k.shape[0]) * cutlass.Int32(k_slots) // cutlass.Int32(expand_num) if cutlass.const_expr(anchored and place is None) else None,
         )
         if tidx == cutlass.Int32(0):
             main_count[0] = cutlass.Int32(main_rows[num_seqs]) - first_head_lo * (cutlass.Int32(main_rows[1]) // n_heads_out)
+            if cutlass.const_expr(split_tables is not None):
+                first_count[0] = cutlass.Int32(first_rows[num_seqs])
+                if cutlass.const_expr(place is None):
+                    main_count[0] = cutlass.Int32(rest_rows[num_seqs])
             summary_count[0] = cutlass.Int32(summary_rows[num_seqs]) - first_head_lo * (cutlass.Int32(summary_rows[1]) // n_heads_out)
         nvvm.barrier_cta_sync()
         if cutlass.const_expr(m_count is not None):
@@ -204,9 +238,42 @@ def frost_gdn_chain_prologue(
             num_ctas=num_ctas,
             expand_num=expand_num,
             chain=True,
-            mRowBase=main_rows,
+            mRowBase=main_rows if cutlass.const_expr(split_tables is None or place is not None) else rest_rows,
+            mSlotRows=None if cutlass.const_expr(split_tables is None or place is not None) else main_rows,
             first_head_lo=head_floor,
+            first_slot=0 if cutlass.const_expr(split_tables is None or place is not None) else 1,
+            mSeqPlan=seq_plan if cutlass.const_expr(place is not None and split_tables is not None) else None,
+            table_slot=5 if cutlass.const_expr(place is not None and split_tables is not None) else 0,
+            apart_end=apart_end,
         )
+        if cutlass.const_expr(split_tables is not None):
+            nvvm.barrier_cta_sync()
+            order_body(
+                False,
+                b_t,
+                ORDER_THREADS,
+                ORDER_ELEMENTS,
+                tidx,
+                n_heads_out,
+                n_items,
+                cu_pieces,
+                None,
+                first_count,
+                work_items_first,
+                None,
+                sKey,
+                sIdx,
+                sSpread,
+                num_ctas=num_ctas,
+                expand_num=expand_num,
+                chain=True,
+                mRowBase=first_rows,
+                mSlotRows=main_rows,
+                first_head_lo=head_floor,
+                mSeqPlan=seq_plan if cutlass.const_expr(place is not None) else None,
+                table_slot=6 if cutlass.const_expr(place is not None) else 0 if cutlass.const_expr(first_stores) else 3,
+                apart_end=apart_end,
+            )
         if cutlass.const_expr(work_items_summary is not None):
             nvvm.barrier_cta_sync()
             order_body(
@@ -231,7 +298,10 @@ def frost_gdn_chain_prologue(
                 mRowBase=summary_rows,
                 mSlotRows=main_rows,
                 first_head_lo=head_floor,
-                first_slot=int(summary_skip < 0),
+                first_slot=int(summary_skip < 0 or summary_skip == 2),
+                mSeqPlan=seq_plan if cutlass.const_expr(place is not None and split_tables is not None) else None,
+                table_slot=((4 if split_tables is not None else 2) if place is not None else 1) if anchored else 0,
+                apart_end=apart_end,
             )
         if cutlass.const_expr(series_items is not None):
             gen_interval_items(
@@ -276,7 +346,7 @@ def frost_gdn_chain_prologue(
                     checkpoint_row_base = checkpoint_row_base + (seq_len + checkpoint_every_n - cutlass.Int32(1)) // checkpoint_every_n
                 seq_b = seq_b + cutlass.Int32(1)
         if cutlass.const_expr(tinv_words is not None):
-            gdn_tinv_f16.build_descs_body(widx, base_k, base_tinv, tinv_words, cu_pieces, k, tinv, n_pieces, b_t, expand_num, k_slots=k_slots)
+            gdn_tinv_f16.build_descs_body(widx, base_k, base_tinv, tinv_words, cu_pieces, k, tinv, n_pieces, b_t, expand_num, k_slots=k_slots, place=place)
         if cutlass.const_expr(tinv_rows is not None):
             if widx == 26:
                 gdn_tinv_f16.emit_tinv_rows(b_t, expand_num, cu_pieces, tinv_rows, tinv_row_count, tidx % cutlass.Int32(32))
@@ -297,6 +367,7 @@ def frost_gdn_chain_prologue(
                 k_slots=k_slots,
                 v_slots=v_slots,
                 piece_seq=piece_seq,
+                place=place,
             )
         if cutlass.const_expr(recompute_h_words is not None):
             gdn_recompute_f16.build_descs_body(
@@ -387,6 +458,7 @@ def frost_gdn_chain_prologue(
                 v_slots=v_slots,
                 checkpoint_after_block=checkpoint_after_block,
                 checkpoint_row_base=checkpoint_row_base,
+                place=place,
             )
         if cutlass.const_expr(bprop_summary_words is not None):
             gdn_bprop_summary_f16.build_descs_body(
@@ -482,6 +554,8 @@ def frost_gdn_chain_prologue(
                 series_count[0] = cutlass.Int32(0)
             if cutlass.const_expr(tinv_rows is not None):
                 tinv_row_count[0] = cutlass.Int32(0)
+            if cutlass.const_expr(split_tables is not None):
+                first_count[0] = cutlass.Int32(0)
             si = cutlass.Int32(0)
             while si < scheduler.shape[0]:
                 scheduler[si] = cutlass.Int32(0)
@@ -548,6 +622,15 @@ def chain_prologue(
     tail_enable=None,
     m_count=None,
     summary_skip: cutlass.Constexpr[int] = 0,
+    anchored: cutlass.Constexpr[bool] = False,
+    positions=None,
+    seq_plan=None,
+    place=None,
+    split_tables=None,
+    work_items_first=None,
+    seed_indices=None,
+    first_stores: cutlass.Constexpr[bool] = True,
+    apart_end: cutlass.Constexpr[int] = 0,
 ) -> None:
     swizzle_128b = tma.TensorMapSwizzle.s128b
     head_floor = cutlass.Int32(0)
@@ -752,6 +835,15 @@ def chain_prologue(
         tail_enable,
         m_count,
         summary_skip,
+        anchored,
+        positions,
+        seq_plan,
+        place,
+        split_tables,
+        work_items_first,
+        seed_indices if cutlass.const_expr(split_tables is not None) else None,
+        first_stores,
+        apart_end,
     ).launch(grid=(1, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 

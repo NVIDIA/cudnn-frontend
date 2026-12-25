@@ -27,6 +27,14 @@ DTYPE_TO_CUTLASS: dict[Dtype, str] = {
     "int64": "cutlass.Int64",
 }
 
+
+def _tap_ptr_binding(index: int, iterator: str, dtype: Dtype) -> str:
+    """Bind a tap pointer to the element type consumed by its store expression."""
+    if dtype == "uint8":
+        iterator = f"cute.recast_ptr({iterator}, dtype=cutlass.Int8)"
+    return f"gC_tap_{index}_ptr = {iterator}.raw_ptr()"
+
+
 # internal dtype -> element size in bytes (FP4 packs 2/byte; counted as 1 here).
 DTYPE_BYTES: dict[Dtype, int] = {
     "bf16": 2,

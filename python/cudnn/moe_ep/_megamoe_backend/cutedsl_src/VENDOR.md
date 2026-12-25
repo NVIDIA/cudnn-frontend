@@ -1,240 +1,258 @@
-# Vendoring record: cutedsl_megamoe
+# Vendoring record for cutedsl_megamoe
 
-This file records provenance and synchronization state for the CuTeDSL
-MegaMoE source snapshot. Runtime behavior and integration details are
-documented in the parent backend `README.md`.
+The synchronization baseline is `f2403f61ed2ebaa7edb154408f4298d7a2ccb6e7`
+on the first-parent history of upstream `main` (2026-12-18). The previous
+FE snapshot tracked `08f5a3f52d3b0ef4fc67ba769748e3869ba8a804`.
+The exporter, entry points and source tree at the new baseline were used
+unchanged. All FE edits follow export. The first-parent check was repeated
+on 2026-12-21.
 
-## Upstream
+| Python tree | Files | `source_tree_sha256` |
+| --- | ---: | --- |
+| Previous FE snapshot | 93 | `b20973bb47cfcfccf302f6cd61edf862e628f69a5764641ba4201e4389f07f27` |
+| Raw export | 219 | `7d13fdfd867927827d73d0f2b764453b378c10c846c5ff366b455e61b23653ed` |
+| Final FE snapshot | 225 | `a4c1becffe4faedd0ce55114eb395f666b661600398cfafd292be22b20e4115f` |
 
-- **Project**: `cutedsl_megamoe` (NVIDIA-internal repository; URL omitted).
-- **Source tree**: `sources` at the repository root (formerly
-  `next/sources`).
-- **Current synchronized commit**:
-  `08f5a3f52d3b0ef4fc67ba769748e3869ba8a804`.
-- **Discrete-weight implementation ancestor**:
-  `7cc8d2eb2fb2fc9643ccd6244d6c810ed9f4341b`.
-- **Last synced**: 2026-12-08.
-- **Vendored subset**: the exact export closure produced for
-  `RubinTrainingFwdGluMegaMoE`, `RubinTrainingBwdDgluMegaMoE`,
-  `RubinTrainingWgrad`, `RubinTrainingCombineWgrad`, `BlackwellTrainingFwdGluMegaMoE`, and
-  `BlackwellTrainingBwdDgluMegaMoE`, including the materialized source copy
-  `kernel_src/rubin/custom_mix_cga_helpers.py` (from
-  `kernel_src/blackwell/custom_mix_cga_helpers.py`). Adding the Blackwell
-  kernels to the export leaves the Rubin and shared source bodies unchanged.
-- **Raw exported source files**: 71 (plus 22 generated package markers).
-- **Expected vendored Python files**: 93 after the local overlay.
-- **Expected vendored Python tree SHA256**:
-  `b20973bb47cfcfccf302f6cd61edf862e628f69a5764641ba4201e4389f07f27`.
-  This uses the same relative-path-and-content algorithm as
-  `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
+## Reproduce the snapshot
 
-The export command, run from the upstream repository root, is:
+Run these blocks in the same Bash session from the FE repository root.
+Set `UPSTREAM` to a complete local `cutedsl_megamoe` clone whose `origin`
+tracks upstream. The two FE commits pin the previous tree and the published
+post-export edits. Use a fresh private temporary directory for comparison.
+Keep the raw export and its diffs out of the public tree.
 
 ```bash
-python export_src.py \
-  --kernels RubinTrainingFwdGluMegaMoE RubinTrainingBwdDgluMegaMoE \
-    RubinTrainingWgrad RubinTrainingCombineWgrad \
+set -euo pipefail
+baseline=f2403f61ed2ebaa7edb154408f4298d7a2ccb6e7
+previous=ea730fe0b7c73f430f39b09bf3a5622120021374
+published=6a9752f73aa5d6c2f1c8c2d15d682890371ff4ac
+vendor=python/cudnn/moe_ep/_megamoe_backend/cutedsl_src
+if ! git cat-file -e "$published^{commit}"; then
+  git fetch --no-tags https://github.com/NVIDIA/cudnn-frontend.git refs/pull/3804/head
+  git cat-file -e "$published^{commit}"
+fi
+work=$(mktemp -d)
+mkdir "$work"/{upstream,prior,raw,published,rebuilt}
+(
+  cd "$UPSTREAM"
+  test "$(git rev-parse --is-shallow-repository)" = false
+  git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+  git rev-list --first-parent refs/remotes/origin/main | grep -Fx -- "$baseline"
+  git archive "$baseline" | tar -xf - -C "$work/upstream"
+)
+(
+  cd "$work/upstream"
+  python export_src.py --kernels BatchInvariantMegaMoE \
+    RubinTrainingFwdGluMegaMoE RubinTrainingBwdDgluMegaMoE RubinTrainingWgrad \
     BlackwellTrainingFwdGluMegaMoE BlackwellTrainingBwdDgluMegaMoE \
-  --dst_dir <empty-directory>
+    --dst_dir "$work/raw"
+)
 ```
 
-The WGrad closure adds `helpers/cute_py_helpers.py`,
-`kernel_src/schedulers/wgrad_mapping.py`,
-`kernel_src/schedulers/wgrad_scheduler.py`, and the four
-`kernel_src/rubin/training/traditional/wgrad/block_scaled_moe_wgrad_*.py`
-modules.
+The six entries produce 180 source files and 39 generated `__init__.py`
+files. The closure includes input quantization, shared arithmetic, BF16 and
+MXFP8 forward, block-scaled standard and GenPhase inference, and W4A16 and
+W8A16 dependencies under `_deps/pre_unification`. The exporter resolves the
+mixed-cluster helper to Blackwell and materializes Rubin's
+`inference/local_mega/tma_gather.py` under `inference/mega/`.
 
-The Combine–WGrad export adds the six Python files under
-`kernel_src/rubin/training/mega/combine_wgrad/`. The existing source bodies
-and local capacity and row-major overlays were carried over byte for byte.
+The baseline lacks the `RubinTrainingCombineWgrad` export entry and its
+`entry.py`. Restore the complete previous FE directory, including its
+[packed-layout check](https://github.com/NVIDIA/cudnn-frontend/pull/3277),
+and the historical license file. The six Python files are `__init__.py`,
+`entry.py`, `kernel.py`, `reduce_role.py`, `smem_plan.py` and `wgrad_role.py`.
 
-The forward closure also includes `helpers/training_fwd_batch_invariant.py`.
-Upstream's `batch_invariant` and `is_inference` constructor options retain
-their default `False` values in MoeEP. They are not new MoeEP public options;
-the existing forward and training configurations keep selecting their
-established arithmetic and auxiliary outputs. The routing-capacity checks
-now validate the rank and top-k fields as well as the token field.
+```bash
+fused=kernel_src/rubin/training/mega/combine_wgrad
+git archive "$previous:$vendor" | tar -xf - -C "$work/prior"
+git archive "$published:$vendor" | tar -xf - -C "$work/published"
+git archive "$previous:$vendor" "$fused" LICENSE.Apache-2.0 |
+  tar -xf - -C "$work/rebuilt"
+cmp "$work/prior/kernel_src/rubin/custom_mix_cga_helpers.py" \
+    "$work/published/kernel_src/blackwell/custom_mix_cga_helpers.py"
+```
 
-The closure also contains modules that MoeEP never executes; they are
-vendored because the exporter follows their imports:
+The previous tree and raw export share 84 paths. Of these, 26 are identical.
+The export adds 135 paths and leaves out nine. In addition to the six
+restored files, the old Rubin mixed-cluster path and both architectures'
+`training/mega/helpers/utils.py` drop out of the closure.
 
-- `communication/nvlink_domain/adaptive_route.py` and
-  `helpers/expert_operands.py` are imported at module level by
-  `communication/nvlink_domain/token_comm.py`. The deterministic
-  communication component used by MoeEP rejects adaptive routes, and the
-  operand checks run only for narrow-token inference, which MoeEP does not
-  use.
-- `communication/nvlink_domain/combine_push/` is imported lazily by the
-  backward dGLU kernel only when `token_back_mode=None`. MoeEP uses
-  `"epi_warps"` by default and also exposes `"standalone_warps"` for the
-  Rubin baseline and rolling backward profiles. The standalone path returns
-  gradients within the backward kernel.
-- `communication/nvlink_domain/cta_split.py` is shared by the token
-  communication components. MoeEP keeps its existing fused CTA placement and
-  routing defaults.
+Of the 219 raw files, 96 match FE byte for byte. For the other 123, use
+the published copies as the exact overlay, including license headers and
+wording. This comparison rebuilds the Python sources only and checks the
+working tree separately. `VENDOR.md` is maintained alongside the sources.
 
-Upstream commit `8e854936` moved token-back write completion into
-`TokenCommDeterministic.token_back`. Its issuing lanes drain pending peer
-writes before the enclosing CTA reaches its tail barrier. The downstream
-waits in Rubin forward, Rubin backward and Blackwell forward were removed.
-Blackwell backward retains the waits already present in its upstream caller.
+```bash
+python - "$work" "$vendor" <<'PY'
+import runpy
+import sys
+from pathlib import Path
 
-## Policy
+work, vendor = map(Path, sys.argv[1:])
+digest = runpy.run_path(str(vendor.parent / "mxfp8/_fingerprint.py"))["source_tree_sha256"]
 
-- Vendored Python source bodies track the corresponding upstream paths at the
-  synchronized commit.
-- Repository-required copyright and BSD-3-Clause SPDX headers may be added
-  where the upstream snapshot did not carry them.
-- Local kernel fixes should go upstream first and then be synchronized here.
-  Any unavoidable local code difference must be listed below.
-- Comments, docstrings and error-message text may be worded differently from
-  upstream, for example to keep them self-contained. Such wording-only
-  differences are not listed below.
-- Temporary exception: the MoeEP `data_token_capacity` and row-major
-  column-requantization overlays are carried in the Rubin and Blackwell
-  kernel copies. Remove the corresponding overlays and this exception once
-  upstream provides equivalent options.
-- The three PR #3277 correctness fixes below are carried locally until
-  equivalent upstream fixes are synchronized.
+def sources(root):
+    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*.py")}
 
-The synchronized Python sources use BSD-3-Clause SPDX identifiers.
-`LICENSE.Apache-2.0` is retained as historical snapshot metadata.
+prior, raw, published, rebuilt = (work / d for d in ("prior", "raw", "published", "rebuilt"))
+old, export, edits = map(sources, (prior, raw, published))
+assert len(export.keys() - old.keys()) == 135
+assert len(old.keys() - export.keys()) == 9
+assert sum(old.get(p) == data for p, data in export.items()) == 26
+assert edits.keys() - export.keys() == sources(rebuilt).keys()
+assert sum(edits[p] == data for p, data in export.items()) == 96
+for path, payload in export.items():
+    target = rebuilt / path
+    target.parent.mkdir(exist_ok=True, parents=True)
+    target.write_bytes(payload if payload == edits[path] else edits[path])
+assert sources(rebuilt) == edits == sources(vendor)
+record = (vendor / "VENDOR.md").read_text()
+for directory in (prior, raw, rebuilt, vendor):
+    count, checksum = len(sources(directory)), digest(directory)
+    print(directory, count, checksum)
+    assert f"| {count} | `{checksum}` |" in record
+PY
+```
 
-## Local differences from upstream
+## Local differences and retirement checks
 
-- The root `cutedsl_src/__init__.py` is a package marker rather than the
-  exporter's eager kernel re-export. The integration imports concrete kernel
-  implementation modules; an eager re-export would import every kernel
-  whenever any vendored module is imported. Removal: when the exporter emits
-  a plain package marker.
-- The Rubin and Blackwell forward MegaMoE column-requantization outputs keep
-  MoeEP's established row-major WGrad operand ABI with fake stride `(1, 0)`,
-  `dst_k_major=False`, and row-major fixed-matrix validation. This preserves `fc1_a` as
-  `(pool_rows, hidden)` with stride `(hidden, 1)`, which both the vendored
-  WGrad kernel and the FE grouped WGrad consume. Upstream's K-major output
-  serves its own consumers, and converting it on the FE side would add a
-  layout-copy kernel, so this stays local. Removal: when MoeEP's WGrad
-  operands move to the upstream layout, or upstream offers a row-major
-  option.
-- The Blackwell forward MegaMoE kernel does not pass
-  `previous_expert_token_sizes` to the column requantizer. The clearing path
-  supports only K-major output, and MoeEP leaves the row-major capacity tail
-  unspecified. The previous-size snapshot region is still allocated and
-  maintained. Remove this overlay when upstream supports row-major clearing
-  or MoeEP adopts the upstream K-major layout.
-- MoeEP supplies an optional `data_token_capacity` physical-row count
-  independently from the upstream `max_recv_size_per_rank` logical route
-  limit. Both architectures pass it to the deterministic communication
-  component. The component defaults the new field to
-  upstream's padded logical capacity for non-MoeEP consumers, while MoeEP
-  always supplies its exact caller-prescribed pool rows. Upstream topology
-  clamps remain intact, and the component rejects physical capacity below the
-  padded requirement for the clamped logical limit. This kernel workspace
-  extent cannot be supplied through the existing upstream descriptor without
-  changing the logical route limit. Removal: the upstream
-  physical-capacity mode, once it is synchronized and MoeEP passes only the
-  physical row count.
-- `communication/nvlink_domain/combine_push/` and
-  `kernel_src/rubin/training/mega/combine_wgrad/kernel.py` validate the shared
-  packed `src_pool` contract before either launch. The byte copies require
-  rank-2 byte tensors (Uint8 or Int8) with row width `row_bytes` and strides
-  `(row_bytes, 1)`.
-  Remove the overlay when both upstream launchers enforce the same layout
-  or account for the source strides.
-  [PR #3277 review](https://github.com/NVIDIA/cudnn-frontend/pull/3277#discussion_r4833904973)
-- `communication/nvlink_domain/token_comm.py` rejects ring configurations
-  that hold FC2 output and gate all combine warps on a positive dispatch
-  completion count. Dispatch can need a token-back retirement before any
-  dispatch warp finishes. Remove the overlay when upstream rejects this
-  configuration or can retire ring slots before the gate opens.
-  [PR #3277 review](https://github.com/NVIDIA/cudnn-frontend/pull/3277#discussion_r4833905051)
-- `helpers/utils.py` sizes block-padded receive pools for all top-k route
-  entries, including repeated expert IDs. Remove the overlay when upstream
-  sizing covers repeated IDs or its callers enforce unique IDs per token.
-  [PR #3277 review](https://github.com/NVIDIA/cudnn-frontend/pull/3277#discussion_r4833905081)
-- Repository-required copyright and BSD-3-Clause SPDX headers are added to
-  generated empty package markers, `communication/nvlink_domain/cta_split.py`
-  and the Blackwell `kernel_src/blackwell/training/mega/bwd_dglu/dgrad_config.py`.
+Paths below are relative to this directory. Of the 123 updated paths, 109
+differ only in notices, comments, docstrings or diagnostic text. Preserve
+copyright and Apache-2.0 or BSD-3-Clause notices, including the FlashInfer
+attribution in `THIRD_PARTY_LICENSES.txt`, entry 12. Add the repository's
+BSD header to generated package files and new sources lacking headers.
+Exclude restricted lines and complete restricted sections, including
+documentation, before publishing. Carry only reviewed changes across syncs.
 
-No other vendored Python code differences are expected.
+- **Source selection.** Use the previously published
+  [mixed-cluster helper](https://github.com/NVIDIA/cudnn-frontend/pull/2523)
+  from `kernel_src/rubin/custom_mix_cga_helpers.py` in the previous FE tree
+  at `kernel_src/blackwell/custom_mix_cga_helpers.py`. The files match byte
+  for byte. Under `_deps/pre_unification/moe_nvfp4_swapab/`, `moe_utils.py`
+  uses the descriptor size from `python/cudnn/gemm/cutedsl/grouped/moe_utils.py`
+  and omits an unused example. `moe_persistent_scheduler.py` omits associated
+  notes. Keep these selections until the export can be published unchanged.
+  Check both architectures' training imports and the W4A16 and W8A16 cases
+  in `test_megamoe_inference_bi.py`.
+- **Package and factory.** The root `__init__.py` avoids loading every
+  architecture when FE imports a communication helper. `api.py` raises
+  `NotImplementedError` on direct construction of the abstract factory.
+  Use the exported versions when they provide lazy imports and reject
+  direct construction. Check package imports, direct construction and
+  `test_megamoe_factory_is_private`.
+- **Peer arguments.** `communication/nvlink_domain/symmetric_buffer.py` and
+  `_deps/pre_unification/comm/sym_buffer.py` use named tuples for the base
+  address, offsets and rank. Offset count determines the static rank count.
+  Validate an explicit count at construction. CuTe DSL 4.9 with Quack 0.6.2
+  rejects dataclass fields during TVM-FFI compilation, before FE can supply
+  runtime values. Retire this change when upstream supports both converter
+  signatures. Check `test_ep32_peer_mapping_selects_version_compatible_payload`
+  and EP1 and EP2 in `test_moe_ep_bi_formats.py` with DSL 4.8 and 4.9.
+- **Relay cleanup.** `communication/internode/token_comm_internode.py`
+  removes unused locals and an unconditional branch, and leaves an unused
+  initialization index unnamed. Check that `_gather_items` advances `work`
+  once per iteration and `_scan_relay_routes` still initializes every slot.
+  Drop this cleanup when upstream removes the redundant statements.
+  Managed calls do not select the GIN relay.
+- **Receive capacity.** Both architectures' forward and backward kernels
+  now expose `data_token_capacity` upstream. Keep only the router change in
+  `communication/nvlink_domain/token_comm_deterministic.py`. Non-BI callers
+  can set a smaller logical route limit while preserving physical rows.
+  The router enforces the padded minimum and detects logical overflow even
+  when the actual routes fit. FE cannot recover that overflow from physical
+  allocation size. Remove this change when upstream admits both limits with
+  the same overflow decision. Keep both capacity tests below.
+- **MXFP8 column requantization.** In both
+  `kernel_src/{blackwell,rubin}/training/mega/fwd_glu/glu_mxfp8_mega_moe_kernel.py`
+  copies, the standalone store, fake layout and validation keep `col_quant_data`
+  row-major with shape `(pool_rows, hidden)` and stride `(hidden, 1)`. This
+  feeds both WGrad consumers without another layout copy. Blackwell omits
+  `previous_expert_token_sizes` because clearing requires K-major storage
+  and the unused tail is unspecified. The optional Rubin fused store keeps
+  its upstream layout. Retire these changes when upstream supports row-major
+  output and clearing or both consumers adopt its layout. Check
+  `test_prepared_kernels_stay_on_integrated_upstream_modes` and
+  `test_stateless_training_ep1_poisoned_capacity_matches_reference`.
+- **Fused store.** `helpers/training_fwd_batch_invariant.py` rejects
+  `fuse_routed_col_quant=True` at kernel construction. The fused store
+  requires `use_stg_fc1=True`, incompatible with the shared arithmetic.
+  FE settings alone do not guard direct factory calls. Keep
+  `test_megamoe_mxfp8_uses_training_forward_for_genphase` when upstream
+  enforces the same constraint or provides a compatible store.
+- **Combine–WGrad and byte copies.** Retain the six files above until a
+  complete export supplies the same fused entry and passes
+  `test_moe_ep_combine_wgrad.py`. The restored `kernel.py` and
+  `communication/nvlink_domain/combine_push/{kernel,role}.py` check
+  `src_pool` before linear copies. Only tracing exposes the final CuTe
+  layout. Require rank-2 Int8 or Uint8 with width `row_bytes` and strides
+  `(row_bytes, 1)`. Retire these checks only when
+  both launchers enforce this contract or honor source strides. Keep
+  `test_combine_push_requires_packed_byte_rows`.
+- **Ring progress.** `communication/nvlink_domain/token_comm.py` rejects
+  holding FC2 output in the ring while all combine warps wait for dispatch
+  completion. Dispatch may need a retirement before any warp finishes.
+  The kernel resolves the gate threshold. Retire this guard when upstream
+  rejects the cycle or can retire slots before the gate opens. Check
+  `test_token_comm_ring_requires_an_ungated_retirement_path`.
+- **Repeated expert IDs.** `helpers/utils.py` counts every top-k route,
+  including repeats, when sizing padded per-expert pools. This bound is
+  used during kernel construction before FE binds storage. Remove the
+  overlay once upstream supplies the same bound or the routing contract
+  requires unique IDs. Check `test_padded_route_pool_counts_repeated_experts`.
 
-The group-consistent overflow policy, previously a local difference, is
-upstream as of this snapshot: every rank derives the same group-wide overflow
-bit from the replicated pre-truncation destination totals, while only the
-overflowing destination truncates its local expert sizes. The export closure
-no longer reaches Blackwell swap-AB extension types, so the former `Any`
-annotation overlay is no longer needed. `kernel_src/blackwell` holds only the
-Blackwell training MegaMoE closure.
+## Direct consumers
 
-## Synchronization procedure
+Paths are relative to `_megamoe_backend/`. The public `MoeEp` owns the
+execution role, staging, peer-visible workspace and CUDA Graph lifetimes.
 
-1. Export the six kernels listed above at the target upstream commit into an
-   empty directory.
-2. Reapply the local differences that still meet the criteria above to the
-   affected files, and carry over the wording-only changes to comments,
-   docstrings and error messages from the previously vendored tree.
-3. Diff the vendored tree against the export. Verify
-   both architectures' physical token capacity and row-major forward
-   outputs, including the Blackwell clearing behavior documented above.
-   Verify that training token-back write completion comes from the current
-   upstream communication component.
-4. Run `test_vendored_mega_kernels_keep_data_token_capacity_overlay` in
-   `test/python/moe_ep/test_moe_ep_forward.py` and the layout, ring progress
-   and pool capacity checks in
-   `test/python/moe_ep/test_megamoe_vendor_contracts.py`. Update those checks
-   if an upstream fix changes the supported contract.
-5. Update the upstream commit, file counts and tree SHA256 in this file.
-
-Public `nvidia-cutlass-dsl` 4.8.0 and 4.8.1 do not provide
-`PipelineUmmaAsync.create(defer_init=...)`. Upstream's forward fused FC1/FC2
-kernel feature-detects that keyword at import: without it, the kernel keeps
-the per-create mbarrier initialization that mixed-CGA launches already use
-instead of the folded initialization. No local overlay is needed for this.
-
-The Rubin WGrad kernel builds its TMA descriptor overrides through
-`helpers/dsl_helpers.py` (`make_override_tma_atom`, `make_tma_residue_tensor`)
-from the DSL's override copy ops and traits and its residue-tensor MLIR op.
-Public `nvidia-cutlass-dsl` 4.8.0 and 4.8.1 provide all of them, so WGrad
-compiles and runs on the public wheels.
-`_cutedsl.rubin_wgrad_cutedsl_error` probes these capabilities before the WGrad
-module is imported.
+- `_bi_forward.py` selects `BatchInvariantMegaMoE` for BF16, FP4 and mixed
+  forward, invokes its input quantizer and constructs the A16 peer argument.
+  `_comm.py` builds the other peer argument. `_bi_weights.py` prepares the
+  logical weights for these calls.
+- `mxfp8/_arch.py` selects the forward and backward kernel classes.
+  `mxfp8/_compile.py` selects the shared factory for BI forward and controls
+  auxiliary stores by role. `mxfp8/_backward_compile.py` constructs dGLU.
+  `mxfp8/_formats.py` resolves `QuantKind`. `mxfp8/_training_stage_kernel.py`
+  uses the vendored arithmetic, constants and conversions for input staging.
+- `mxfp8/_wgrad_compile.py` builds Rubin WGrad.
+  `mxfp8/_combine_wgrad_compile.py` imports the retained fused entry and
+  `WorkIdExhaustedSentinel`. `mxfp8/_fingerprint.py` and
+  `mxfp8/_training_resources.py` fingerprint the Python tree.
 
 ## Integration boundary
 
-Public API validation, symmetric-workspace ownership, overflow reporting,
-input and weight staging, CUDA Graph handling, dprob materialization, and
-grouped-WGrad layout conversion live in the parent `_megamoe_backend`
-package.
+FE checks the CuTe DSL floor before importing the kernels and probes
+Rubin WGrad descriptor overrides in `mxfp8/_cutedsl.py`. The forward kernel
+detects support for `PipelineUmmaAsync.create(defer_init=...)` and uses
+per-create barrier initialization when that keyword is absent. Both
+behaviors use the upstream kernels.
 
-Discrete mode passes four caller-owned CUDA `int64[E_local]` pointer arrays
-directly to the vendored forward/backward kernels. MoeEP owns neither the
-per-expert buffers nor the pointer tables.
+FE bounds token capacity to 65,536 for the 16-bit routing field. In discrete
+mode the caller owns the four CUDA pointer tables and their expert buffers.
+For rank-deduplicated backward, FE requires room for all routes and a padded
+capacity below `2**22` rows. See the [backend guide](../README.md) for the
+phase and architecture limits.
 
-The vendored routing metadata record stores the source token index in 16 bits,
-so the communication component rejects `max_tokens_per_rank > 65536`. The
-MegaMoE capability check declines such configurations before compilation.
+## Check the next sync
 
-For backward dispatch, the frontend resolves `input_dedup_mode` before
-selecting the vendored kernel. DS3 requires rank deduplication. On Rubin,
-baseline and rolling can also enable it explicitly, with a receive pool sized
-for all routes and a required padded capacity below `2**22` rows.
+Compare the new raw closure with both the previous tree and proposed FE
+tree. Reapply only necessary overlays and keep the tests when fixes move
+upstream. Verify the upstream `TokenCommDeterministic.token_back` drains
+outstanding peer writes before the enclosing barrier. Check initialization,
+workspace lifetime and layout in forward, backward and both WGrad paths.
+Recompute counts and hashes after every source change, including wording.
+Refresh the revisions and consumers above and rebuild cached kernels.
 
-The vendored Rubin sources require a CUTLASS DSL distribution that provides
-`cutlass.utils.rubin_helpers`. The executable backend enforces
-`nvidia-cutlass-dsl>=4.8.0` before importing these kernels.
+From `test/python` run the focused contracts and the one-node suite on
+Blackwell and Rubin. Run the distributed suite with one pytest process per
+rank across the target nodes. Report unavailable coverage separately.
 
-## Consumers
-
-- `_megamoe_backend/mxfp8/_arch.py`: per-architecture selection of the Rubin
-  SM107 and Blackwell SM100 forward and backward kernel classes.
-- `_megamoe_backend/mxfp8/_compile.py`: Rubin and Blackwell MXFP8 forward
-  preparation and compilation.
-- `_megamoe_backend/mxfp8/_backward_compile.py`: Rubin and Blackwell MXFP8
-  backward dGLU preparation and compilation.
-- `_megamoe_backend/_comm.py`: symmetric-buffer peer mapping.
-- `_megamoe_backend/mxfp8/_training_stage_kernel.py`: MXFP8 staging constants
-  and PTX conversion helpers.
-- `_megamoe_backend/mxfp8/_wgrad_compile.py`: Rubin MXFP8 WGrad preparation,
-  compilation, and launch.
-- `_megamoe_backend/mxfp8/_fingerprint.py` and `_training_resources.py`:
-  vendored source-tree fingerprint.
+```bash
+pytest -m "L0 and cpu_only_test" moe_ep/test_megamoe_vendor_contracts.py \
+  moe_ep/test_moe_ep_forward.py::test_vendored_mega_kernels_support_data_token_capacity \
+  moe_ep/test_moe_ep_forward.py::test_router_uses_independent_exact_physical_data_capacity
+pytest moe_ep -m "(L0 or L1) and not moe_ep_multinode"
+CUDNN_TEST_NO_ISOLATION=1 torchrun --nnodes="$NODES" --node-rank="$NODE_RANK" \
+  --nproc-per-node="$GPUS" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  -m pytest -m "L1 and moe_ep_multinode" moe_ep/test_moe_ep_multinode.py
+```

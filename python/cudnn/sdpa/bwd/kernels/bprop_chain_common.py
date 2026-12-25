@@ -50,7 +50,7 @@ import cutlass.cute as cute
 from cutlass.experimental import primitives as prims
 
 from cudnn.frost.tile_dsl.thd import thd_port_origin
-from cudnn.frost.tile_dsl.pointwise import atomic_max_f32_bits, fmax_f32, warp_abs_max_f32_shfl
+from cudnn.frost.tile_dsl.pointwise import atomic_max_f32_bits, fmax_f32, opaque_f32_zero, warp_abs_max_f32_shfl
 from cudnn.sdpa.bwd.config_sm120 import ROW_ROUND
 from cudnn.sdpa.bwd.kernels.sm120._common import _COPY_ELEMS, _LOG2E, ceil_div, wide_index
 
@@ -309,7 +309,7 @@ def dot_do_o_kernel(
             (dq_sem_ptr + (batch * H + head) * num_q_tiles + q_block).store(cutlass.Int32(0))
 
 
-dot_do_o_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dot_do_o_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -725,7 +725,7 @@ def dkv_reduce_kernel(
                 )
 
 
-dkv_reduce_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dkv_reduce_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -925,7 +925,8 @@ def _fold_quant_set(
     dsc = descale.iterator.raw_ptr().load() if cutlass.const_expr(descale is not None) else cutlass.Float32(1.0)
     sc = scale.iterator.raw_ptr().load() if cutlass.const_expr(scale is not None) else cutlass.Float32(1.0)
     limit = _row_limit_value(row_limit) if cutlass.const_expr(row_limit is not None) else cutlass.Int32(0)
-    m = cutlass.Float32(0.0)
+    # Keep the first max.f32 operand in a register when NVVM unrolls the fold.
+    m = opaque_f32_zero()
     # Rule S7: the OUTPUT'S element offset is promoted to Int64 once its own span passes 2^31 elements (at MHA the partials'
     # span IS the output's, so ``ws_wide`` on ``b`` alone leaves ``pos`` wrapping); the Int32 form renders unchanged below it.
     # The THD row-limit guard decodes the vector's row from this same (widened) element index.
@@ -1021,7 +1022,7 @@ def fold_quant_kernel(
     _fold_quant_set(ws, out, descale, scale, amax, D, group, out_dtype, row_limit, bidx, n_ctas, n_items, out_meta, out_origins, out_origin_row)
 
 
-fold_quant_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+fold_quant_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -1080,7 +1081,7 @@ def fold_quant_pair_kernel(
         )
 
 
-fold_quant_pair_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+fold_quant_pair_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1234,7 +1235,7 @@ def dsink_kernel(
         (dsink.iterator.raw_ptr() + head).store(-acc)
 
 
-dsink_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dsink_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

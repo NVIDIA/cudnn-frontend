@@ -113,6 +113,7 @@ EDGE_SCALE_CLASSES = (C_5K2R, C_14K1R)  # the edge-scale cell and its host twin:
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the config
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.cpu_only_test
 def test_geometry_validates_and_holds_plain_ints():
     g = Geometry(True + 4607, 8192)
     assert (g.OUT_FEATURES, g.IN_FEATURES, g.K_TILES) == (4608, 8192, 64) and type(g.OUT_FEATURES) is int
@@ -122,6 +123,7 @@ def test_geometry_validates_and_holds_plain_ints():
             Geometry(*bad)
 
 
+@pytest.mark.cpu_only_test
 def test_split_k_for_is_a_function_of_the_geometry_alone():
     assert kcfg.split_k_for(G_IN) == 4 and kcfg.split_k_for(G_OUT) == 2
     assert list(inspect.signature(kcfg.split_k_for).parameters) == ["geometry"], "the default split may read nothing but the geometry"
@@ -145,6 +147,7 @@ PICK_TABLE = {
 }
 
 
+@pytest.mark.cpu_only_test
 def test_pick_is_the_measured_table_at_one_wave():
     """Every served class x rows 1 .. 32 on the cc 10.3 readings: the form, its footprint in bytes, the grid and the co-residency."""
     seen = 0
@@ -162,6 +165,7 @@ def test_pick_is_the_measured_table_at_one_wave():
     assert seen == 3 * 32
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sm_count", (148, 212))
 def test_pick_model_keeps_one_wave_on_other_sm_counts(sm_count):
     """The co-residency MODEL (slots = SMs x CTAs per SM) on the other SM100-class SM counts: the same forms, still one wave.  A slot count,
@@ -207,6 +211,7 @@ AS_WRITTEN_TABLE = {
 }
 
 
+@pytest.mark.cpu_only_test
 def test_pick_of_the_classes_run_as_written_is_the_table_row_on_every_part():
     """Every class outside ``ONE_WAVE_CLASSES`` x rows 1 .. 32: the pick is the table row on 64, 148, 152 and 212 SMs alike (the form
     does not follow the SM count), with 32 tensor-memory columns and the late tensor-memory release; its footprint, grid, co-residency
@@ -236,6 +241,7 @@ def test_pick_of_the_classes_run_as_written_is_the_table_row_on_every_part():
     assert all(not kcfg.pick(numerics, rows, **SM100_READING).HOLD_TMEM for numerics in kcfg.ONE_WAVE_CLASSES for rows in range(1, 33))
 
 
+@pytest.mark.cpu_only_test
 def test_pick_of_a_class_run_as_written_is_lowered_only_to_fit_the_part():
     """A modelled part with 100 KB per SM and a 99 KB per-CTA opt-in: a row that fits is returned as written although its grid takes
     more than one wave; a row that does not fit is lowered until the footprint fits, never further; a part whose opt-in cannot hold
@@ -256,6 +262,7 @@ def test_pick_of_a_class_run_as_written_is_lowered_only_to_fit_the_part():
         kcfg.pick(C_16K1, 1, sm_count=152, smem_per_sm=16 * 1024, smem_optin=15 * 1024)
 
 
+@pytest.mark.cpu_only_test
 def test_pick_lowers_the_stages_on_a_part_that_cannot_hold_them():
     """A modelled part with 100 KB per SM and per CTA: the pick walks the ring depth down until the grid fits one wave or one stage is
     left; a part whose opt-in cannot hold one stage is the typed decline of a part."""
@@ -274,6 +281,7 @@ def test_pick_lowers_the_stages_on_a_part_that_cannot_hold_them():
         kcfg.pick(C_IN4, 32, sm_count=152, smem_per_sm=16 * 1024, smem_optin=15 * 1024)
 
 
+@pytest.mark.cpu_only_test
 def test_pick_returns_a_form_and_a_form_holds_no_numerics():
     """The structural separation: the pick's return type has no field of the numerics, so no pick can change the split."""
     form_fields, numerics_fields = {f.name for f in fields(Form)}, {f.name for f in fields(Numerics)}
@@ -290,6 +298,7 @@ def test_pick_returns_a_form_and_a_form_holds_no_numerics():
         assert {given.cfg_for(rows).NUMERICS for rows in range(1, 33)} == {numerics}, "a form holds no scale form either"
 
 
+@pytest.mark.cpu_only_test
 def test_smem_mirror_and_barrier_constants():
     """The shared-memory mirror in the kernel's allocation order, the barrier init counts (SUM(issuing lanes) == init) and the reduction's
     byte count."""
@@ -313,6 +322,7 @@ def test_smem_mirror_and_barrier_constants():
             assert cfg.K_TILES_PER_SLICE * numerics.SPLIT_K == numerics.GEOM.K_TILES
 
 
+@pytest.mark.cpu_only_test
 def test_tensor_memory_ledger_declines_a_parked_form_by_name():
     """What the launcher places (shared memory alone) times the columns a CTA allocates must fit an SM's 512: three CTAs of 71,040 B with
     256 columns each do not, and the validator says so; 64 and 128 columns fit beside three, 256 beside two."""
@@ -342,6 +352,7 @@ def test_tensor_memory_ledger_declines_a_parked_form_by_name():
     kcfg.validate_cfg(kcfg.resolve_form(C_OUT2, 1, Form(MMA_M=64, STAGES=2), part))
 
 
+@pytest.mark.cpu_only_test
 def test_given_forms_of_the_classes_run_as_written_meet_their_bounds_by_name():
     """The bounds a given ``form`` meets at the four classes run as written, on the reference readings.  The ring holds at most the K
     tiles of ONE slice -- 12 at ``(5120, 6144)`` split 4, 24 at split 2, 40 at the two split-1 classes -- and one stage more is a
@@ -362,7 +373,7 @@ def test_given_forms_of_the_classes_run_as_written_meet_their_bounds_by_name():
         pick = entry.Fp8ProjectionDecode("cpu", geometry, split_k=split)
         given = entry.Fp8ProjectionDecode("cpu", geometry, split_k=split, form=Form(MMA_M=mma_m, STAGES=stages))
         held = entry.Fp8ProjectionDecode("cpu", geometry, split_k=split, form=Form(MMA_M=mma_m, STAGES=stages, HOLD_TMEM=True))
-        for rows in range(1, kcfg.MAX_ROWS + 1):
+        for rows in range(1, kcfg.ONE_TILE_ROWS + 1):
             assert pick.cfg_for(rows).HOLD_TMEM and not given.cfg_for(rows).HOLD_TMEM, (cid(numerics), rows)
             assert held.key(rows) == pick.key(rows) != given.key(rows), (cid(numerics), rows)
     for numerics in (C_16K1, C_14K1):
@@ -389,6 +400,7 @@ def _cfg(**kw):
     return replace(base, **kw)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "overrides, token",
     [
@@ -396,8 +408,12 @@ def _cfg(**kw):
         (dict(GEOM=Geometry(4600, 8192), MMA_M=64), "MMA_M"),
         (dict(GEOM=Geometry(4608, 8200)), "multiple of 128"),
         (dict(SPLIT_K=3), "split_k"),
-        (dict(ROWS=0), "rows"),
+        (dict(ROWS=-1), "rows"),
         (dict(ROWS=33, TOKEN_TILE=32), "rows"),
+        (dict(ROWS=kcfg.MAX_ROWS, TOKEN_TILE=32), "rows"),  # a row count above one tile is never a rendering's own: the token grid's is 0
+        (dict(ROWS=kcfg.GRID_ROWS), "token-grid rendering runs the 32-row token tile"),
+        (dict(ROWS=kcfg.GRID_ROWS, TOKEN_TILE=16, TMEM_COLS=32, HOLD_TMEM=True), "token-grid rendering runs the 32-row token tile"),
+        (dict(ROWS=kcfg.GRID_ROWS, TOKEN_TILE=32), "token-grid rendering releases the tensor memory late"),
         (dict(ROWS=9, TOKEN_TILE=8), "token tile"),
         (dict(TOKEN_TILE=12), "token tile"),
         (dict(STAGES=0), "STAGES"),
@@ -420,18 +436,164 @@ def test_cfg_knobs_validate_by_name(overrides, token):
         kcfg.validate_cfg(_cfg(**overrides))
 
 
-def test_token_tile_and_the_32_row_ceiling():
+@pytest.mark.cpu_only_test
+def test_token_tile_and_the_row_ceiling():
+    """One token tile up to 32 rows, the 32-row tile of a token grid above (whatever the floor), and the ceiling: 8,192 rows are
+    accepted, 8,193 are the typed decline."""
+    assert (kcfg.ONE_TILE_ROWS, kcfg.MAX_ROWS, kcfg.GRID_ROWS) == (32, 8192, 0)
     assert [kcfg.token_tile_for(r) for r in (1, 8, 9, 16, 17, 32)] == [8, 8, 16, 16, 32, 32]
     assert kcfg.token_tile_for(3, floor=16) == 16 and kcfg.token_tile_for(20, floor=16) == 32 and kcfg.tmem_cols_for(32) == 32
+    assert [kcfg.token_tile_for(r) for r in (33, 64, 65, 8191, 8192)] == [32] * 5 and kcfg.token_tile_for(33, floor=8) == 32
+    assert [kcfg.token_tiles_for(r) for r in (1, 32, 33, 64, 65, 8191, 8192)] == [1, 1, 2, 2, 3, 256, 256]
+    assert kcfg.token_tiles_for(3, floor=16) == 1
     for bad in (0, -1, 1.0, True):
         with pytest.raises(ValueError, match="positive int"):
             kcfg.token_tile_for(bad)
-    with pytest.raises(NotImplementedError, match="at most 32 rows"):
-        kcfg.token_tile_for(33)
+        with pytest.raises(ValueError, match="positive int"):
+            kcfg.token_tiles_for(bad)
+    for past in (8193, 16384, 1 << 20):
+        with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+            kcfg.token_tile_for(past)
+        with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+            kcfg.token_tiles_for(past)
     with pytest.raises(ValueError, match="TOKEN_TILE"):
         kcfg.token_tile_for(1, floor=12)
+    with pytest.raises(ValueError, match="TOKEN_TILE"):
+        kcfg.token_tile_for(40, floor=12)
 
 
+def _grid_arithmetic(cfg, rows):
+    """The launch of a token grid restated from the rendering's fields: one thread block per weight tile along x; along y one per K
+    slice of each of the ``ceil(rows / 32)`` token tiles; 256 threads; the reservation of the 32-row tile."""
+    grid = (cfg.GEOM.OUT_FEATURES // cfg.MMA_M, -(-rows // 32) * cfg.SPLIT_K, 1)
+    return (grid, (256, 1, 1), kcfg.smem_bytes(cfg.MMA_M, 32, cfg.SPLIT_K, cfg.STAGES))
+
+
+GRID_ROW_COUNTS = (33, 63, 64, 65, 100, 1024, 4097, 8191, 8192)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("numerics", CLASSES, ids=cid)
+def test_rows_above_one_tile_run_the_one_token_grid_rendering(numerics):
+    """Host-only, every served class.  Every row count from 33 to 8,192 runs ONE rendering (``grid_cfg``): its row count is not a
+    compile key (``ROWS`` is 0 and one key serves them all), it runs the 32-row token tile at the table row of 32 rows -- the weight
+    tile, the ring depth and the tensor-memory columns of the class's 32-row rendering -- and releases the tensor memory late at
+    EVERY class, the one-wave ones included.  Its launch is the 32-row launch once per token tile along y.  The 32 one-tile
+    renderings are what they were."""
+    k = build("cpu", numerics)
+    one_tile = k.cfg_for(32)
+    grid = k.grid_cfg
+    assert all(k.cfg_for(rows) is grid for rows in GRID_ROW_COUNTS) and len({k.key(rows) for rows in GRID_ROW_COUNTS}) == 1
+    assert sorted(k.cfgs) == list(range(1, 33)) and grid not in k.cfgs.values() and all(not c.TOKEN_GRID for c in k.cfgs.values())
+    assert len({k.key(rows) for rows in (*range(1, 33), *GRID_ROW_COUNTS)}) == 33, "32 one-tile renderings and the token grid's"
+    assert grid.TOKEN_GRID and grid.ROWS == kcfg.GRID_ROWS and grid.NUMERICS == numerics and grid.TOKEN_TILE == 32
+    assert grid.HOLD_TMEM is True and one_tile.HOLD_TMEM is (numerics not in kcfg.ONE_WAVE_CLASSES)
+    assert grid == replace(one_tile, ROWS=kcfg.GRID_ROWS, HOLD_TMEM=True), "the 32-row rendering with a run-time row count and the late release"
+    kcfg.validate_cfg(grid)
+    assert grid.SMEM_RESIDENT * grid.TMEM_COLS <= 512 and grid.SMEM_BYTES <= grid.SMEM_OPTIN_BYTES
+    for rows in GRID_ROW_COUNTS:
+        shape = k.launch_shape_for(rows)
+        assert shape == _grid_arithmetic(grid, rows) and shape.grid == kcfg.grid_for(grid, rows), (rows, shape)
+        tiles = -(-rows // 32)
+        assert shape.grid[0] * shape.grid[1] == grid.CTAS * tiles and shape.grid[1] == numerics.SPLIT_K * tiles and shape.grid[1] % numerics.SPLIT_K == 0
+        assert shape.shared_memory == k.launch_shape_for(32).shared_memory and shape.grid[1] <= 65535
+        form = k.form_for(rows)
+        assert form == asdict(grid) and form["ROWS"] == 0 and form["TOKEN_TILE"] == 32 and form["HOLD_TMEM"] is True
+        assert k.kernel_symbols_for(rows) == ()
+    assert k.launch_shape_for(32).grid == (grid.N // grid.MMA_M, numerics.SPLIT_K, 1) == kcfg.grid_for(one_tile, 32)
+    text = grid.SYMBOL_TEXT
+    if numerics in kcfg.SHAPE_SYMBOL_CLASSES:
+        assert text == ""
+    else:  # ``r0``: no one-tile rendering of the entry carries it
+        assert f"s{numerics.SPLIT_K}r0_m{grid.MMA_M}g{grid.STAGES}t32c{grid.TMEM_COLS}_" in text and text.endswith("v1") == per_channel_row(numerics)
+        assert text not in {c.SYMBOL_TEXT for c in k.cfgs.values()} and len(text) <= 43
+    assert "a grid of 32-row token tiles" in grid.describe() and "rows 32" in one_tile.describe()
+
+
+@pytest.mark.cpu_only_test
+def test_the_token_grid_rendering_holds_the_tensor_memory_under_every_given_form():
+    """Host-only.  A caller's ``form`` says how the ONE-TILE renderings run; the token-grid rendering takes its weight tile, ring
+    depth, columns and weight stream as written and ALWAYS the 32-row token tile and the late tensor-memory release -- an early
+    release or a narrower token-tile floor of the form reach the one-tile renderings only.  A form the 32-row tile cannot hold on
+    the part is declined at construction (its 32-row rendering declines too)."""
+    for numerics in (C_IN4, C_OUT2, C_5K4, C_16K1):
+        for form in (Form(MMA_M=64, STAGES=4), Form(MMA_M=64, STAGES=4, TOKEN_TILE=8), Form(MMA_M=64, STAGES=2, TOKEN_TILE=16, PREWAIT_WEIGHTS=False)):
+            k = build("cpu", numerics, form=form)
+            assert not k.cfg_for(32).HOLD_TMEM and k.cfg_for(1).TOKEN_TILE == (form.TOKEN_TILE or 8), cid(numerics)
+            for rows in (33, 8192):
+                cfg = k.cfg_for(rows)
+                assert cfg.HOLD_TMEM is True and cfg.TOKEN_TILE == 32 and cfg.TOKEN_GRID, (cid(numerics), form, rows)
+                assert (cfg.MMA_M, cfg.STAGES, cfg.TMEM_COLS, cfg.PREWAIT_WEIGHTS) == (form.MMA_M, form.STAGES, 32, form.PREWAIT_WEIGHTS)
+        held = build("cpu", numerics, form=Form(MMA_M=64, STAGES=4, HOLD_TMEM=True))
+        assert held.grid_cfg == build("cpu", numerics, form=Form(MMA_M=64, STAGES=4)).grid_cfg, "the release order of the form does not reach the token grid"
+        assert build("cpu", numerics, pdl=True).grid_cfg.PDL and build("cpu", numerics, pdl=True, pdl_release=False).grid_cfg.PDL_RELEASE is False
+    # the pick of a one-wave class is lowered to one wave for one tile only: the token grid runs the table row of 32 rows as written
+    for numerics in kcfg.ONE_WAVE_CLASSES:
+        for sm_count in (64, 148, 152, 212):
+            band = next((m, g) for lo, hi, m, g in kcfg.PICKS[numerics] if lo <= 32 <= hi)
+            form = kcfg.pick(numerics, 8192, sm_count, SM100_READING["smem_per_sm"], SM100_READING["smem_optin"])
+            assert (form.MMA_M, form.STAGES, form.HOLD_TMEM) == (*band, True) and form == kcfg.pick(numerics, 33, sm_count, 233472, 232448)
+    for past in (8193, 1 << 20):
+        with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+            kcfg.pick(C_IN4, past, **SM100_READING)
+        with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+            kcfg.resolve_form(C_IN4, past, Form(), kcfg.part_readings(233472, 232448, 152))
+
+
+# values of ``Form.HOLD_TMEM`` that are not a ``bool``: two strings (a non-empty one is truthy, ``"False"`` too), None, three numbers
+MALFORMED_HOLD_TMEM = ("False", "", None, 0, 1, 1.0)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("value", MALFORMED_HOLD_TMEM, ids=repr)
+def test_a_tensor_memory_release_that_is_not_a_bool_is_declined_at_construction(value):
+    """Host-only, through the constructor.  ``Form.HOLD_TMEM`` reaches the validator as given, never converted: a value that is not a
+    ``bool`` is a ``ValueError`` at construction that names the field and the value, at a one-wave class, at a class run as written
+    and in the per-channel-row form -- so no entry exists whose renderings hold a truth value read out of it.  Regression: the
+    resolution once converted the field, and ``Form(HOLD_TMEM="False")`` built an entry that released LATE at every row count."""
+    for numerics in (C_IN4, C_5K4, C_34K4R):
+        with pytest.raises(ValueError, match="HOLD_TMEM must be a bool, got ") as declined:
+            build("cpu", numerics, form=Form(MMA_M=64, STAGES=4, HOLD_TMEM=value))
+        text = str(declined.value)
+        assert "the form cannot be served at 1 rows" in text and text.endswith(f"got {value!r}"), text
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("value", MALFORMED_HOLD_TMEM, ids=repr)
+def test_a_tensor_memory_release_that_is_not_a_bool_is_declined_at_one_token_tile_and_in_the_token_grid(value):
+    """Host-only, the resolution of one row count and its validation (what the constructor runs per rendering).  At one token tile
+    (1 and 32 rows) AND in the token grid (33 and 8,192 rows) the rendering holds the given value itself, and the validator declines
+    it by the field's name: the grid's own late release replaces a ``bool`` only, so it never hides a malformed field."""
+    reading = kcfg.part_readings(SM100_READING["smem_per_sm"], SM100_READING["smem_optin"], SM100_READING["sm_count"])
+    for rows in (1, 32, 33, 8192):
+        cfg = kcfg.resolve_form(C_IN4, rows, Form(MMA_M=64, STAGES=4, HOLD_TMEM=value), reading)
+        assert cfg.HOLD_TMEM is value and cfg.TOKEN_GRID == (rows > 32), (rows, cfg)
+        with pytest.raises(ValueError, match="HOLD_TMEM must be a bool, got ") as declined:
+            kcfg.validate_cfg(cfg)
+        assert str(declined.value).endswith(f"got {value!r}"), (rows, str(declined.value))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("value", [True, False])
+def test_a_bool_tensor_memory_release_is_taken_as_given_at_one_token_tile_and_late_in_the_token_grid(value):
+    """Host-only, through the constructor.  A ``bool`` is accepted: every one-tile rendering holds the form's own value (the object
+    itself, 1 .. 32 rows) and the token-grid rendering holds True whichever it is -- the grid's own late release, the one thing it
+    does with the field.  The two forms therefore differ in their one-tile renderings and share the token grid's."""
+    for numerics in (C_IN4, C_OUT2, C_5K4, C_16K1):
+        k = build("cpu", numerics, form=Form(MMA_M=64, STAGES=4, HOLD_TMEM=value))
+        assert all(k.cfg_for(rows).HOLD_TMEM is value for rows in range(1, 33)), cid(numerics)
+        assert all(k.cfg_for(rows).HOLD_TMEM is True and k.cfg_for(rows).TOKEN_GRID for rows in (33, 64, 8192)), cid(numerics)
+        assert k.form_for(1)["HOLD_TMEM"] is value and k.form_for(33)["HOLD_TMEM"] is True
+        other = build("cpu", numerics, form=Form(MMA_M=64, STAGES=4, HOLD_TMEM=not value))
+        assert k.grid_cfg == other.grid_cfg and k.cfg_for(32) != other.cfg_for(32), cid(numerics)
+    # the per-channel-row form ships the late release only: its one-tile renderings decline False by name, and True builds
+    with pytest.raises(ValueError, match="HOLD_TMEM=True, got HOLD_TMEM=False"):
+        build("cpu", C_34K4R, form=Form(MMA_M=64, STAGES=4, HOLD_TMEM=False))
+    held = build("cpu", C_34K4R, form=Form(MMA_M=64, STAGES=4, HOLD_TMEM=True))
+    assert all(held.cfg_for(rows).HOLD_TMEM is True for rows in (1, 32, 33, 8192))
+
+
+@pytest.mark.cpu_only_test
 def test_served_classes_decline_every_other_pair_by_name():
     assert kcfg.check_numerics(G_IN) == C_IN4 and kcfg.check_numerics(G_IN, 2) == C_IN2 and kcfg.check_numerics(G_OUT) == C_OUT2
     for geometry, split in ((G_IN, 1), (G_OUT, 1), (G_OUT, 4)):  # legal cuts of the K tiles, never validated
@@ -445,6 +607,7 @@ def test_served_classes_decline_every_other_pair_by_name():
         kcfg.check_numerics((4608, 8192))
 
 
+@pytest.mark.cpu_only_test
 def test_classes_run_as_written_are_served_at_their_splits_and_declined_at_every_other():
     """``(5120, 6144)`` at split 4 (the geometry's default) and at split 2; ``(16384, 5120)`` and ``(14336, 5120)`` at split 1 only,
     which is NOT their default: such an entry is built with an explicit ``split_k``, and the decline of the default says so.  Every
@@ -476,6 +639,7 @@ def test_classes_run_as_written_are_served_at_their_splits_and_declined_at_every
     assert cfg.SMEM_BYTES == kcfg._align_up(128 * 128 * 8 + 8 * 128 * 8 + 2 * 8 * 8 + 2 * 8 + 4, 128)  # the rings, the barriers, the base pointer
 
 
+@pytest.mark.cpu_only_test
 def test_a_split_that_does_not_cut_the_k_tiles_evenly_is_declined_by_value(monkeypatch):
     """Every served geometry has a K tile count that 1 / 2 / 4 all divide, so the uneven-cut decline is shown on a modelled geometry of
     three K tiles admitted for this test only."""
@@ -487,6 +651,7 @@ def test_a_split_that_does_not_cut_the_k_tiles_evenly_is_declined_by_value(monke
         kcfg.check_numerics(odd)  # split 1 by the geometry rule: a legal cut, not a served class
 
 
+@pytest.mark.cpu_only_test
 def test_validator_declines_a_geometry_of_another_type_and_the_pick_an_unmeasured_class():
     with pytest.raises(TypeError, match="Cfg.GEOM must be a Geometry"):
         kcfg.validate_cfg(_cfg(GEOM=(4608, 8192)))
@@ -499,6 +664,7 @@ def test_validator_declines_a_geometry_of_another_type_and_the_pick_an_unmeasure
             kcfg.pick(C_IN4, 1, **dict(SM100_READING, **bad))
 
 
+@pytest.mark.cpu_only_test
 def test_per_channel_row_classes_are_served_in_their_form_at_their_explicit_split():
     """The five classes of the per-channel-row scale form, each served in THAT form at ONE split.  The default split (a function of
     the geometry alone) is 4 at all five geometries and a served class at ``(34816, 5120)`` only: the other four are built with an
@@ -562,6 +728,7 @@ def test_per_channel_row_classes_are_served_in_their_form_at_their_explicit_spli
             kcfg.check_geometry_form(G_IN, bad)
 
 
+@pytest.mark.cpu_only_test
 def test_per_channel_row_declines_an_early_tensor_memory_release_by_name():
     """The per-channel-row form ships the late tensor-memory release only.  A caller's own ``form`` that releases early -- ``HOLD_TMEM``
     left at its default, or spelled ``False`` -- is a ``ValueError`` at construction that names ``HOLD_TMEM`` and the scale form, at
@@ -580,13 +747,14 @@ def test_per_channel_row_declines_an_early_tensor_memory_release_by_name():
         kcfg.validate_cfg(replace(pick.cfg_for(1), HOLD_TMEM=False))
     kcfg.validate_cfg(replace(pick.cfg_for(1), HOLD_TMEM=False, SCALE_FORM=kcfg.SCALE_PER_TENSOR))  # the same rendering, per-tensor: served
     held = build("cpu", C_34K4R, form=Form(MMA_M=64, STAGES=7, HOLD_TMEM=True))
-    assert all(held.key(rows) == pick.key(rows) for rows in range(1, kcfg.MAX_ROWS + 1)), "the late form of the pick's tile and depth is the pick"
+    assert all(held.key(rows) == pick.key(rows) for rows in range(1, kcfg.ONE_TILE_ROWS + 1)), "the late form of the pick's tile and depth is the pick"
     assert C_34K4R.GEOM.K_TILES // C_34K4R.SPLIT_K == 10
     with pytest.raises(ValueError, match=r"11 stages exceed the 10 K tiles of one slice of K 5120 at split_k 4"):
         build("cpu", C_34K4R, form=Form(MMA_M=64, STAGES=11, HOLD_TMEM=True))
     build("cpu", C_34K4R, form=Form(MMA_M=64, STAGES=10, HOLD_TMEM=True))
 
 
+@pytest.mark.cpu_only_test
 def test_per_channel_row_declines_the_128_row_weight_tile_at_a_split_above_one_by_name():
     """In the per-channel-row form a class with more than one K slice takes the 64-row weight tile only.  A caller's own ``form`` of the
     128-row tile is a ``ValueError`` at construction that names ``MMA_M``, the scale form and the split, at each of the four such
@@ -602,7 +770,7 @@ def test_per_channel_row_declines_the_128_row_weight_tile_at_a_split_above_one_b
             build("cpu", numerics, form=wide)
         text = str(declined.value)
         assert "scale_form='per_channel_row'" in text and f"split_k {numerics.SPLIT_K}" in text and "the form cannot be served at 1 rows" in text, text
-        for rows in range(1, kcfg.MAX_ROWS + 1):
+        for rows in range(1, kcfg.ONE_TILE_ROWS + 1):
             with pytest.raises(ValueError, match="64-row weight tile only"):
                 kcfg.validate_cfg(kcfg.resolve_form(numerics, rows, wide, part))
             kcfg.validate_cfg(kcfg.resolve_form(numerics, rows, replace(wide, MMA_M=64), part))
@@ -617,6 +785,7 @@ def test_per_channel_row_declines_the_128_row_weight_tile_at_a_split_above_one_b
     kcfg.validate_cfg(replace(cfg, SCALE_FORM=kcfg.SCALE_PER_TENSOR))  # the same rendering, per-tensor: served
 
 
+@pytest.mark.cpu_only_test
 def test_kernel_object_declines_what_the_validator_declines():
     """The kernel object refuses, before anything is traced, a rendering the config's validator declines -- so no caller of the
     kernel module's own compile renders a form the host entry does not serve: the early tensor-memory release and the 128-row weight
@@ -629,6 +798,16 @@ def test_kernel_object_declines_what_the_validator_declines():
 
     pick = build("cpu", C_34K4R).cfg_for(9)
     assert kernel.Fp8ProjectionDecodeKernel(pick).cfg == pick
+    grid = build("cpu", C_OUT2).grid_cfg  # the token-grid rendering of a class whose one-tile renderings release early
+    assert kernel.Fp8ProjectionDecodeKernel(grid).cfg == grid and grid.HOLD_TMEM
+    for overrides, token in ((dict(HOLD_TMEM=False), "token-grid rendering releases the tensor memory late"), (dict(TOKEN_TILE=16), "32-row token tile")):
+        declined = replace(grid, **overrides)
+        with pytest.raises(ValueError, match=token):
+            kcfg.validate_cfg(declined)
+        with pytest.raises(ValueError, match=token):
+            kernel.Fp8ProjectionDecodeKernel(declined)
+        with pytest.raises(ValueError, match=token):
+            kernel.compile_kernel(declined)
     for overrides, token in ((dict(HOLD_TMEM=False), "HOLD_TMEM=True"), (dict(MMA_M=128), "64-row weight tile only"), (dict(TMEM_COLS=48), "TMEM_COLS")):
         declined = replace(pick, **overrides)
         with pytest.raises(ValueError, match=token):
@@ -639,6 +818,7 @@ def test_kernel_object_declines_what_the_validator_declines():
             kernel.compile_kernel(declined)
 
 
+@pytest.mark.cpu_only_test
 def test_association_search_finds_scales_whose_two_associations_differ_in_bf16():
     """The helper of the association cell, on the host: for a row of exact sums it finds, per column, a weight scale whose
     ``s * (ws * xs)`` and ``(s * ws) * xs`` round to different bf16 values -- on a clear majority of the columns of a bounded seeded
@@ -653,6 +833,7 @@ def test_association_search_finds_scales_whose_two_associations_differ_in_bf16()
     assert torch.equal(raw(kernel_order) != raw(other_order), found)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("numerics", EDGE_SCALE_CLASSES, ids=cid)
 def test_edge_scale_operands_hold_every_case_the_cell_names(numerics):
     """The operand set of the edge-scale cell, on the host: the builder asserts on the host's result every case the cell names, and
@@ -676,8 +857,10 @@ def call_check(ops, device_cc=(10, 3), **kw):
     return entry.check_support(ops["weight"], ops["activation"], ops["scale"], ops["out"], device_cc=device_cc, **kw)
 
 
+@pytest.mark.cpu_only_test
 def test_served_operands_pass_the_host_checks_at_both_geometries():
     assert call_check(_host_ops(G_OUT, 3)) == 3 and call_check(_host_ops(G_OUT, 32)) == 32
+    assert call_check(_host_ops(G_OUT, 33)) == 33, "one row past a token tile: a token grid"
     assert call_check(_host_ops(G_IN, 1), geometry=G_IN) == 1
     zero_dim = _host_ops()
     zero_dim["scale"] = zero_dim["scale"].reshape(())
@@ -693,6 +876,7 @@ def test_served_operands_pass_the_host_checks_at_both_geometries():
         call_check(wide, geometry=G_16K)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation, exc, token",
     [
@@ -721,6 +905,7 @@ def test_typed_declines_name_the_operand(mutation, exc, token):
         call_check(ops)
 
 
+@pytest.mark.cpu_only_test
 def test_declines_a_non_contiguous_weight_and_activation_without_a_copy():
     ops = _host_ops()
     wide = from_codes(torch.zeros(3, 2 * 2048, dtype=torch.uint8))
@@ -733,9 +918,46 @@ def test_declines_a_non_contiguous_weight_and_activation_without_a_copy():
         call_check(ops)
 
 
-def test_declines_more_than_32_rows_and_an_unserved_geometry_by_name():
-    with pytest.raises(NotImplementedError, match="at most 32 rows"):
-        call_check(_host_ops(G_OUT, 33))
+def _empty_host_ops(numerics, rows):
+    """Operands of ``rows`` rows whose bytes are never read (the binding checks read metadata only): uninitialised host storage."""
+    g = numerics.GEOM
+    ops = dict(
+        weight=torch.empty(g.OUT_FEATURES, g.IN_FEATURES, dtype=torch.uint8).view(E4M3),
+        activation=torch.empty(rows, g.IN_FEATURES, dtype=torch.uint8).view(E4M3),
+        out=torch.empty(rows, g.OUT_FEATURES, dtype=torch.bfloat16),
+    )
+    if per_channel_row(numerics):
+        return dict(ops, scale=(torch.empty(g.OUT_FEATURES, dtype=torch.float32), torch.empty(rows, dtype=torch.float32)))
+    return dict(ops, scale=torch.empty(1, dtype=torch.float32))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("numerics", (C_OUT2, C_5K4, C_16K1, C_5K2R), ids=cid)
+def test_the_row_ceiling_accepts_8192_rows_and_declines_8193_by_name(numerics):
+    """The binding checks at the ceiling, both scale forms: 8,191 and 8,192 rows pass (one sequence's rows in ONE call), 8,193 are
+    the typed decline -- at the check, at the entry's facts and at the plan-time compile; never another kernel."""
+    kw = dict(geometry=numerics.GEOM, scale_form=numerics.SCALE_FORM)
+    for rows in (8191, 8192):
+        assert call_check(_empty_host_ops(numerics, rows), **kw) == rows
+    with pytest.raises(NotImplementedError, match="at most 8192 rows per call; got 8193"):
+        call_check(_empty_host_ops(numerics, 8193), **kw)
+    k = build("cpu", numerics)
+    for fact in (k.cfg_for, k.key, k.kernel_symbols_for, k.form_for, k.launch_shape_for, k.compile):
+        with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+            fact(8193)
+    with pytest.raises(NotImplementedError, match="CUDA devices only"):
+        k.compile(8192)  # a served row count on a host entry: the device decline, not the row one
+    if per_channel_row(numerics):
+        ops = _empty_host_ops(numerics, 8192)
+        ops["scale"] = (ops["scale"][0], torch.empty(8191, dtype=torch.float32))
+        with pytest.raises(ValueError, match="activation_scale must be"):
+            call_check(ops, **kw)
+
+
+@pytest.mark.cpu_only_test
+def test_declines_more_than_the_served_rows_and_an_unserved_geometry_by_name():
+    with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+        call_check(_empty_host_ops(C_OUT2, 8193))
     ops = _host_ops()
     ops["weight"] = from_codes(torch.zeros(4096, 2048, dtype=torch.uint8))
     with pytest.raises(NotImplementedError, match="out features 4096, in features 2048"):
@@ -744,6 +966,7 @@ def test_declines_more_than_32_rows_and_an_unserved_geometry_by_name():
         call_check(_host_ops(), geometry=G_IN)
 
 
+@pytest.mark.cpu_only_test
 def test_declines_an_unserved_compute_capability_by_name():
     ops = _host_ops()
     for cc in ((9, 0), (12, 0), (8, 0), (11, 0)):
@@ -754,17 +977,20 @@ def test_declines_an_unserved_compute_capability_by_name():
     assert not entry.cc_supported(None) and entry.cc_supported((10, 3))
 
 
+@pytest.mark.cpu_only_test
 def test_declines_cpu_operands_when_no_capability_is_given():
     with pytest.raises(NotImplementedError, match="CUDA tensors only"):
         call_check(_host_ops(), device_cc=None)
 
 
+@pytest.mark.cpu_only_test
 def test_binding_check_requires_every_operand_on_the_given_device():
     ops = _host_ops()
     with pytest.raises(ValueError, match="the entry's"):
         entry.check_binding(ops["weight"], ops["activation"], ops["scale"], ops["out"], device="cuda:0" if torch.cuda.is_available() else "meta")
 
 
+@pytest.mark.cpu_only_test
 def test_binding_declines_a_flat_weight_misaligned_operands_and_operands_on_two_devices():
     """The remaining rows of the binding table: a weight that is not 2-D when no geometry is given, an activation and a scale that do
     not start at an aligned address, and -- without an entry's device -- operands that do not share the weight's device."""
@@ -796,6 +1022,13 @@ def _pair_ops(numerics=None, rows=3):
     )
 
 
+def _empty_pair_ops(rows):
+    """The per-channel-row operands of :func:`_pair_ops` at a row count whose bytes no check reads (uninitialised host storage)."""
+    ops = _empty_host_ops(C_5K2R, rows)
+    weight_scale, activation_scale = ops.pop("scale")
+    return dict(ops, weight_scale=weight_scale, activation_scale=activation_scale)
+
+
 def call_pair_check(ops, device_cc=(10, 3), **kw):
     return entry.check_support(ops["weight"], ops["activation"], scale_of(ops), ops["out"], device_cc=device_cc, scale_form=PER_CHANNEL_ROW, **kw)
 
@@ -807,6 +1040,7 @@ def _odd_fp32(elements):
     return odd
 
 
+@pytest.mark.cpu_only_test
 def test_per_channel_row_operands_pass_the_host_checks_in_every_served_shape():
     """The pair in the shapes the form serves: ``weight_scale`` as ``[N]`` and as the column ``[N, 1]``; ``activation_scale`` as
     ``[rows]``, as the column ``[rows, 1]`` and as a LONGER column ``[R, 1]``, ``R > rows`` (a row quantiser's own scale buffer: the
@@ -830,6 +1064,7 @@ def test_per_channel_row_operands_pass_the_host_checks_in_every_served_shape():
         call_pair_check(wide, geometry=G_34K)
 
 
+@pytest.mark.cpu_only_test
 def test_scale_is_what_the_scale_form_says():
     """``scale`` under ``scale_form="per_channel_row"`` is a pair -- anything else is a ``TypeError`` that names the pair; in the
     per-tensor form a pair is today's ``TypeError`` (``scale`` must be a tensor).  A geometry the given form does not serve is
@@ -853,6 +1088,7 @@ def test_scale_is_what_the_scale_form_says():
         entry.check_binding(ops["weight"], ops["activation"], (one, two), ops["out"], scale_form="per_row")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutation, exc, token",
     [
@@ -883,7 +1119,7 @@ def test_scale_is_what_the_scale_form_says():
         (lambda o: o.update(weight_scale=torch.empty(5120, device="meta")), ValueError, "weight's .*weight_scale is on meta"),
         (lambda o: o.update(activation_scale=torch.empty(3, device="meta")), ValueError, "weight's .*activation_scale is on meta"),
         (lambda o: o.update(activation=o["activation"][:0], activation_scale=o["activation_scale"][:0], out=o["out"][:0]), ValueError, "rows must be"),
-        (lambda o: o.update(**_pair_ops(rows=33)), NotImplementedError, "at most 32 rows"),
+        (lambda o: o.update(**_empty_pair_ops(rows=8193)), NotImplementedError, "at most 8192 rows"),
         (lambda o: o.update(out=o["out"][:2]), ValueError, "out must be exactly"),
         (lambda o: o.update(weight=o["weight"].view(torch.uint8)), TypeError, "weight must be"),
     ],
@@ -895,6 +1131,7 @@ def test_per_channel_row_typed_declines_name_the_operand(mutation, exc, token):
         call_pair_check(ops)
 
 
+@pytest.mark.cpu_only_test
 def test_per_channel_row_declines_a_scale_vector_that_shares_bytes_with_out():
     """The two operands the overlap check covers, against the bytes the launch writes (``out``), over the elements the kernel READS:
     all ``N`` of ``weight_scale``, the first ``rows`` of ``activation_scale``.  One store holds ``out`` and the candidates, so every
@@ -942,6 +1179,7 @@ NEG_VIEW_CELLS = [("per_tensor", name) for name in ("weight", "activation", "sca
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("scale_form, name", NEG_VIEW_CELLS, ids=[f"{scale_form}-{name}" for scale_form, name in NEG_VIEW_CELLS])
 def test_declines_a_view_whose_lazy_negative_bit_is_set(scale_form, name):
     """A launch reads and writes the bytes at an operand's address, and the values of a view with torch's lazy negative bit are the
@@ -1016,6 +1254,7 @@ def _launch_intercepted(monkeypatch):
     return s, k, ops, init_order.pending_of(k.device)
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_orders_its_launch_behind_a_pending_record_over_the_out_it_writes(monkeypatch):
     """The entry allocates nothing, but its ``out`` can be a buffer ANOTHER entry of the device allocated: it walks the
     device's records (``init_order.pending_of``).  The wiring, on stand-ins with the launch intercepted (no device): IN FRONT
@@ -1043,6 +1282,7 @@ def test_a_call_orders_its_launch_behind_a_pending_record_over_the_out_it_writes
     assert ordering_of_a_call()[0] == [("launch", 100)] and s.calls == [("launch", 100)], "without a record: the launch alone"
 
 
+@pytest.mark.cpu_only_test
 def test_a_device_without_a_record_costs_a_call_one_truth_test(monkeypatch):
     """The steady state, on stand-ins with the launch intercepted (no device): while the entry's device holds no record a
     call reads the truth of the device's records and nothing else of the ordering.  The ordering step and the range
@@ -1063,6 +1303,7 @@ def test_a_device_without_a_record_costs_a_call_one_truth_test(monkeypatch):
     assert s.calls == [("launch", 100)], "without a record of the device: the launch alone"
 
 
+@pytest.mark.cpu_only_test
 def test_a_call_hands_the_compiled_entry_the_scale_slots_of_its_form(monkeypatch):
     """Host-only, the launch intercepted (no device).  The compiled entry takes three scale slots between ``out`` and the stream.  A
     per-tensor call fills the first with the one-element view of ``scale`` and passes ``None`` in the other two; a per-channel-row
@@ -1101,6 +1342,60 @@ def test_a_call_hands_the_compiled_entry_the_scale_slots_of_its_form(monkeypatch
     assert weight_scale.data_ptr() == plain["weight_scale"].data_ptr() and tuple(activation_scale.shape) == (5,)
 
 
+@pytest.mark.cpu_only_test
+def test_a_call_of_a_token_grid_hands_the_row_extents_at_launch(monkeypatch):
+    """Host-only, the launch intercepted (no device).  A call of more than 32 rows launches the token-grid rendering through the
+    kernel module's ``token_grid_launch_args`` (the views that carry the row extents of ``out`` and ``activation_scale`` as run-time
+    values); a call of up to 32 rows keeps ``launch_args``.  Same seven slots; ``activation_scale`` is its first ``rows`` elements."""
+    stand_ins(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    k = _modelled_cuda_entry(monkeypatch, (233472, 232448, 152), **_class_kw(C_5K2R))
+    seen = []
+    k.compiled[k.grid_cfg] = lambda *args: seen.append(("grid", args))
+    k.compiled[k.cfg_for(32)] = lambda *args: seen.append(("one-tile", args))
+    k._kernel_module = types.SimpleNamespace(launch_args=lambda *args: ("launch_args", *args), token_grid_launch_args=lambda *args: ("token_grid", *args))
+    for rows, which, views in ((40, "grid", "token_grid"), (33, "grid", "token_grid"), (32, "one-tile", "launch_args")):
+        host = _empty_pair_ops(rows)
+        host["activation_scale"] = torch.arange(64, dtype=torch.float32).reshape(64, 1)  # a longer buffer: the call's rows are its first
+        ops = dict(zip(host, on_device(k.device, *host.values())))
+        seen.clear()
+        assert k(ops["weight"], ops["activation"], (ops["weight_scale"], ops["activation_scale"]), ops["out"]) is ops["out"]
+        ((rendering, args),) = seen
+        assert rendering == which and args[0] == views and len(args) == 8 and int(args[-1]) == 100, (rows, rendering, args[0])
+        assert args[3] is ops["out"] and args[4] is None and tuple(args[6].shape) == (rows,)
+        assert args[6].data_ptr() == host["activation_scale"].data_ptr() and args[6].tolist() == [float(t) for t in range(rows)]
+
+
+@pytest.mark.cpu_only_test
+def test_the_launch_views_of_both_renderings_are_six_slots():
+    """Host-only, the kernel module's own view functions over CPU tensors (nothing is compiled or launched; skipped where the DSL
+    gate declines).  ``launch_args`` (the one-tile renderings) and ``token_grid_launch_args`` (the token grid) each return SIX
+    slots in the order of their parameters: the views of the weight, the activation and ``out``, then the three scale slots --
+    a view where the scale form has the operand, ``None`` where it has not.  Every view keeps its operand's shape."""
+    msg = entry.dsl_error()
+    if msg is not None:
+        pytest.skip(msg)
+    from cudnn.gemm.frost.projection_decode.kernel import fp8_projection_decode_e4m3 as kernel
+
+    rows, out_features, in_features = 40, 128, 256  # the views read no geometry: small stand-in operands
+    operands = (
+        torch.zeros(out_features, in_features, dtype=torch.uint8),
+        torch.zeros(rows, in_features, dtype=torch.uint8),
+        torch.zeros(rows, out_features, dtype=torch.bfloat16),
+    )
+    per_tensor = (torch.ones(1), None, None)
+    per_channel_row_scales = (None, torch.ones(out_features), torch.ones(rows))
+    for scales in (per_tensor, per_channel_row_scales):
+        for views in (kernel.launch_args, kernel.token_grid_launch_args):
+            slots = views(*operands, *scales)
+            assert isinstance(slots, tuple) and len(slots) == 6, (views.__name__, len(slots))
+            assert all(slot is not None for slot in slots[:3]), views.__name__
+            assert [slot is None for slot in slots[3:]] == [scale is None for scale in scales], views.__name__
+            given = (*operands, *scales)
+            assert [tuple(slot.shape) for slot in slots if slot is not None] == [tuple(t.shape) for t in given if t is not None], views.__name__
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("numerics", (C_IN4, C_34K4R), ids=cid)
 def test_an_unserved_cuda_part_declines_at_construction_by_name(monkeypatch, numerics):
     for cc in ((12, 0), (9, 0), (8, 0)):
@@ -1110,6 +1405,7 @@ def test_an_unserved_cuda_part_declines_at_construction_by_name(monkeypatch, num
         assert _modelled_cuda_entry(monkeypatch, (233472, 232448, 152), cc=cc, **_class_kw(numerics)).device_cc == cc
 
 
+@pytest.mark.cpu_only_test
 def test_part_facts_decline_by_type_at_construction_and_the_pick_adapts_where_it_can(monkeypatch):
     """A part whose per-CTA opt-in cannot hold a one-stage CTA is the pick's ``NotImplementedError``; a GIVEN form the part cannot hold
     while the SM100-class reference part can is a ``NotImplementedError`` too (a part fact, not a knob error); on a part with 100 KB per
@@ -1124,6 +1420,7 @@ def test_part_facts_decline_by_type_at_construction_and_the_pick_adapts_where_it
     assert {c.SPLIT_K for c in k.cfgs.values()} == {4}, "a smaller part changes the form, never the split"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("numerics", (C_OUT2, C_5K2R), ids=cid)
 def test_compile_declines_by_name_before_the_kernel_module_is_imported(monkeypatch, numerics):
     """The DSL gate at the plan-time compile of a CUDA entry: not installed, below the floor, and a cc 10.7 part with a DSL that has no
@@ -1151,6 +1448,7 @@ def test_compile_declines_by_name_before_the_kernel_module_is_imported(monkeypat
     assert not k.compiled and not rubin.compiled and k._kernel_module is None and rubin._kernel_module is None
 
 
+@pytest.mark.cpu_only_test
 def test_compiler_gate_is_per_part_and_never_declines_on_a_value_it_cannot_read(monkeypatch):
     """The compiler floor belongs to the part: the CUDA 12 flavor is declined on cc 10.7 only (cc 10.0 and cc 10.3 compile with it), a
     compiler at or above the floor passes, and a DSL that does not report its compiler is not declined."""
@@ -1189,6 +1487,7 @@ def test_compile_follows_the_gate_on_this_device():
     assert str(declined.value) == msg and not k.compiled and k._kernel_module is None
 
 
+@pytest.mark.cpu_only_test
 def test_host_entry_keeps_the_reference_readings_and_a_given_form_overrides_the_pick():
     k = entry.Fp8ProjectionDecode("cpu", G_IN)
     assert k.split_k == 4 and k.numerics == C_IN4 and k.form is None and k.device_cc is None
@@ -1208,10 +1507,13 @@ def test_host_entry_keeps_the_reference_readings_and_a_given_form_overrides_the_
         entry.Fp8ProjectionDecode("cpu", G_OUT, split_k=4)
     with pytest.raises(NotImplementedError, match="CUDA devices only"):
         k.compile(1)
-    with pytest.raises(NotImplementedError, match="at most 32 rows"):
-        k.compile(33)
+    with pytest.raises(NotImplementedError, match="CUDA devices only"):
+        k.compile(33)  # a served row count (the token grid): the device decline of a host entry
+    with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+        k.compile(8193)
 
 
+@pytest.mark.cpu_only_test
 def test_pdl_launch_knobs_default_off_and_the_release_follows_pdl():
     k = entry.Fp8ProjectionDecode("cpu", G_OUT)
     assert (k.pdl, k.pdl_release, k.cfg_for(1).PDL, k.cfg_for(1).PDL_RELEASE) == (False, False, False, False)
@@ -1223,6 +1525,7 @@ def test_pdl_launch_knobs_default_off_and_the_release_follows_pdl():
     assert (k.cfg_for(8).PDL, k.cfg_for(8).PDL_RELEASE) == (False, True)
 
 
+@pytest.mark.cpu_only_test
 def test_per_channel_row_entry_follows_the_dependent_launch_opt_out(monkeypatch):
     """Under ``CUDNN_FRONTEND_DISABLE_PDL`` an entry of the per-channel-row form built with ``pdl=True`` resolves every row count
     without the attribute and without the release -- so without the epilogue's own wait, which is traced under dependent launch
@@ -1235,9 +1538,10 @@ def test_per_channel_row_entry_follows_the_dependent_launch_opt_out(monkeypatch)
     monkeypatch.setenv(pdl.ENV_DISABLE, "1")
     off = build("cpu", C_34K4R, pdl=True, pdl_release=True)
     assert not any(c.PDL or c.PDL_RELEASE for c in off.cfgs.values()) and off.cfg_for(8).SYMBOL_TEXT.endswith("_w1h1p0q0v1")
-    assert all(off.key(rows) == build("cpu", C_34K4R).key(rows) for rows in range(1, kcfg.MAX_ROWS + 1))
+    assert all(off.key(rows) == build("cpu", C_34K4R).key(rows) for rows in range(1, kcfg.ONE_TILE_ROWS + 1))
 
 
+@pytest.mark.cpu_only_test
 def test_compile_key_is_plan_time_only():
     """One key per row count (a declared shape), stable across calls, the split and the launch knobs in it; nothing of a call's data."""
     k = entry.Fp8ProjectionDecode("cpu", G_IN)
@@ -1268,6 +1572,7 @@ LAUNCH_FACT_ARMS = [
 LAUNCH_FACT_ARM_IDS = ["pick", "pick-pdl", "form-m128-s4", "form-m64-s2-tile16-pdl"]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("numerics, arm", arm_cells(LAUNCH_FACT_ARMS, LAUNCH_FACT_ARM_IDS))
 def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(numerics, arm):
     """EVERY served row count, 1 .. 32, per served class and form arm (the pick, the pick under dependent launch, two given forms -- the
@@ -1275,7 +1580,7 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(nume
     returns -- its thread blocks are the rendering's ``CTAS`` -- and the form is that rendering's fields, the geometry nested: the
     rendering is the whole compile key, so nothing is added."""
     k = build("cpu", numerics, **class_arm(numerics, arm))  # a per-channel-row class takes a given form with the late release
-    for rows in range(1, kcfg.MAX_ROWS + 1):
+    for rows in range(1, kcfg.ONE_TILE_ROWS + 1):
         cfg = k.cfg_for(rows)
         shape = k.launch_shape_for(rows)
         assert shape == _launch_arithmetic(cfg), (rows, shape)
@@ -1292,17 +1597,19 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(nume
         assert form["SCALE_FORM"] == numerics.SCALE_FORM and (form["HOLD_TMEM"] is True or not per_channel_row(numerics)), rows
 
 
+@pytest.mark.cpu_only_test
 def test_launch_facts_follow_the_part(monkeypatch):
     """The same equality on modelled part facts: a part with 100 KB per SM lowers the ring depth of the pick, and the launch shape and
     the form follow the rendering the entry resolved for THAT part (its readings are fields of the form)."""
     k = _modelled_cuda_entry(monkeypatch, (100 * 1024, 99 * 1024, 152), geometry=G_IN)
     reference = entry.Fp8ProjectionDecode("cpu", G_IN)
-    for rows in range(1, kcfg.MAX_ROWS + 1):
+    for rows in range(1, kcfg.ONE_TILE_ROWS + 1):
         assert k.launch_shape_for(rows) == _launch_arithmetic(k.cfg_for(rows)) and k.form_for(rows) == asdict(k.cfg_for(rows))
         assert k.launch_shape_for(rows).shared_memory < reference.launch_shape_for(rows).shared_memory, "a shallower ring on the smaller part"
     assert (k.form_for(1)["SMEM_PER_SM_BYTES"], k.form_for(1)["SMEM_OPTIN_BYTES"], k.form_for(1)["SM_COUNT"]) == (100 * 1024, 99 * 1024, 152)
 
 
+@pytest.mark.cpu_only_test
 def test_launch_shape_of_the_served_classes_at_the_recorded_forms():
     """The shapes a profiler recorded for launches on a cc 10.0 part, each form given explicitly on the reference readings: the three
     served classes at their stage counts (the device cell below repeats the comparison on whatever part runs it)."""
@@ -1316,6 +1623,7 @@ def test_launch_shape_of_the_served_classes_at_the_recorded_forms():
         assert k.launch_shape_for(rows) == want, (numerics, form, rows)
 
 
+@pytest.mark.cpu_only_test
 def test_launch_shape_and_form_of_the_classes_run_as_written():
     """The pick of the four classes run as written on the reference readings: the grid is one row of thread blocks per K slice, the
     shared memory is the table row's footprint at the row count's token tile, and the form states the late tensor-memory release."""
@@ -1335,6 +1643,7 @@ def test_launch_shape_and_form_of_the_classes_run_as_written():
         assert early.launch_shape_for(rows) == want and early.form_for(rows)["HOLD_TMEM"] is False, "a given form is taken as given"
 
 
+@pytest.mark.cpu_only_test
 def test_launch_shape_and_form_of_the_per_channel_row_classes():
     """The pick of the five per-channel-row classes on the reference readings: one row of thread blocks per K slice, the table row's
     footprint at the row count's token tile, and a form that states the scale form and the late tensor-memory release -- plain data."""
@@ -1354,17 +1663,18 @@ def test_launch_shape_and_form_of_the_per_channel_row_classes():
     assert build("cpu", C_5K2).form_for(9)["SCALE_FORM"] == "per_tensor"
 
 
+@pytest.mark.cpu_only_test
 def test_symbol_text_names_the_rendering_of_a_class_run_as_written():
     """``Cfg.SYMBOL_TEXT``: empty for the classes whose symbol names the weight's shape only; for every other class a text of at most 41
     characters of ``[a-z0-9_]`` (the DSL drops other characters from a symbol) that differs whenever a field the kernel depends on
     differs -- across the classes, the 32 row counts, the dependent-launch knobs and the form arms -- and does not move with the
-    part's readings.  The kernel's name is 41 characters, so the text ends inside the first 100 characters of the symbol."""
+    part's readings.  The kernel's name is 49 characters, so the text ends inside the first 100 characters of the symbol."""
     assert kcfg.SHAPE_SYMBOL_CLASSES == {C_IN4, C_IN2, C_OUT2}
     for numerics in (C_IN4, C_IN2, C_OUT2):
         for arm in (dict(), dict(pdl=True), dict(form=Form(MMA_M=128, STAGES=4))):
             k = entry.Fp8ProjectionDecode("cpu", numerics.GEOM, split_k=numerics.SPLIT_K, **arm)
             assert {k.cfg_for(rows).SYMBOL_TEXT for rows in range(1, 33)} == {""}
-    kernel_name = "cudnn_kernel_frost_fp8_projection_decode_"
+    kernel_name = "cudnn_kernel_cutlass_frost_fp8_projection_decode_"
     arms = [dict(), dict(pdl=True), dict(pdl=True, pdl_release=False), dict(pdl_release=True)]
     arms += [dict(form=Form(MMA_M=m, STAGES=g)) for m, g in ((64, 7), (64, 8), (128, 4))]
     arms += [
@@ -1390,15 +1700,16 @@ def test_symbol_text_names_the_rendering_of_a_class_run_as_written():
     assert entry.Fp8ProjectionDecode("cpu", G_5K, split_k=2, form=Form(MMA_M=64, STAGES=11)).cfg_for(8).SYMBOL_TEXT == "n5120k6144s2r8_m64g11t8c32_w1h0p0q0"
 
 
+@pytest.mark.cpu_only_test
 def test_symbol_text_of_the_per_channel_row_form_ends_in_its_token():
     """A rendering of the per-channel-row form carries the per-tensor text of the same fields with the form token ``v1`` behind the
     four switches: at most 43 characters of ``[a-z0-9_]``, one text per rendering across the five classes, the 32 row counts, the
     dependent-launch knobs and the form arms (the 128-row arm at the split-1 class, the one class of the form that takes that tile),
-    unmoved by the part's readings.  The kernel's name is 41 characters and one separator
+    unmoved by the part's readings.  The kernel's name is 49 characters and one separator
     follows the text, so the token ends inside the first 100 characters of the symbol at the widest text the fields allow
-    (41 + 43 + 1).  Classes of the two forms that share geometry and split differ in the token alone, so they never share a symbol."""
-    kernel_name = "cudnn_kernel_frost_fp8_projection_decode_"
-    assert len(kernel_name) == 41 and 41 + 43 + 1 <= 100
+    (49 + 43 + 1).  Classes of the two forms that share geometry and split differ in the token alone, so they never share a symbol."""
+    kernel_name = "cudnn_kernel_cutlass_frost_fp8_projection_decode_"
+    assert len(kernel_name) == 49 and 49 + 43 + 1 <= 100
     arms = [dict(), dict(pdl=True), dict(pdl=True, pdl_release=False), dict(pdl_release=True)]
     arms += [dict(form=Form(MMA_M=m, STAGES=g, HOLD_TMEM=True)) for m, g in ((64, 7), (64, 8), (128, 4))]
     arms += [
@@ -1432,9 +1743,10 @@ def test_symbol_text_of_the_per_channel_row_form_ends_in_its_token():
     assert build("cpu", C_10K2R).cfg_for(10).SYMBOL_TEXT == "n5120k10240s2r10_m64g11t16c32_w1h1p0q0v1"
 
 
+@pytest.mark.cpu_only_test
 def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
     """The facts are plain data, a fresh object per call (a caller's edit reaches nothing of the entry) and the entry's typed declines
-    for a row count outside 1 .. 32."""
+    for a row count outside 1 .. 8,192."""
     k = entry.Fp8ProjectionDecode("cpu", G_IN, pdl=True)
     form = k.form_for(9)
     assert json.loads(json.dumps(form)) == form and type(form) is dict and type(form["GEOM"]) is dict
@@ -1444,9 +1756,10 @@ def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
         for rows in (0, -1, 1.0, "1", None, True):
             with pytest.raises(ValueError, match="rows must be a positive int"):
                 fact(rows)
-        with pytest.raises(NotImplementedError, match="at most 32 rows"):
-            fact(33)
-        fact(32)
+        with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+            fact(8193)
+        for served in (32, 33, 8192):
+            fact(served)
 
 
 class _CompiledStandIn:
@@ -1457,13 +1770,14 @@ class _CompiledStandIn:
         self.kernel_info = {symbol: {} for symbol in symbols}
 
 
+@pytest.mark.cpu_only_test
 def test_kernel_symbol_is_that_of_the_rendering_compiled_for_the_row_count():
     """Host-only, with stand-ins in the entry's compile cache: nothing compiled -> an empty tuple; a row count names the symbol of ITS
     compiled rendering only (one rendering per row count; two renderings of one geometry share a symbol in practice, which is why the
     form, not the symbol, tells them apart); a compiled object that does not expose its kernels is the typed decline, never a guess."""
     k = entry.Fp8ProjectionDecode("cpu", G_IN)
-    assert all(k.kernel_symbols_for(rows) == () for rows in range(1, kcfg.MAX_ROWS + 1))
-    shared = "cudnn_kernel_frost_fp8_projection_decode_o460881921819210_0"
+    assert all(k.kernel_symbols_for(rows) == () for rows in range(1, kcfg.ONE_TILE_ROWS + 1))
+    shared = "cudnn_kernel_cutlass_frost_fp8_projection_decode_o460881921819210_0"
     k.compiled[k.cfg_for(3)] = _CompiledStandIn(shared)
     assert k.kernel_symbols_for(3) == (shared,) and k.kernel_symbols_for(4) == () and k.kernel_symbols_for(1) == ()
     k.compiled[k.cfg_for(9)] = _CompiledStandIn(shared)
@@ -1473,6 +1787,7 @@ def test_kernel_symbol_is_that_of_the_rendering_compiled_for_the_row_count():
         k.kernel_symbols_for(3)
 
 
+@pytest.mark.cpu_only_test
 def test_dsl_gate_names_the_version_and_the_missing_layer(monkeypatch):
     from cudnn.frost import buffers
 
@@ -1490,6 +1805,7 @@ def test_dsl_gate_names_the_version_and_the_missing_layer(monkeypatch):
     assert entry.dsl_error() is None
 
 
+@pytest.mark.cpu_only_test
 def test_installed_dsl_provides_the_layer_or_declines_by_name():
     """On the installed DSL the gate either passes (every probed name imports) or returns a message; it never raises."""
     msg = entry.dsl_error()
@@ -1498,6 +1814,7 @@ def test_installed_dsl_provides_the_layer_or_declines_by_name():
     assert len(names) == len(set(names)) and "kernel" in names and "tma_load" in names and "LayoutEnum" in names
 
 
+@pytest.mark.cpu_only_test
 def test_layer_probe_covers_the_shim_of_the_moved_dsl_names(monkeypatch):
     """The kernel module binds the DSL names that moved between releases through ``cudnn._cutlass_compat``.  The probe imports that shim,
     so a DSL on which it does not import is a decline by name before the kernel module is imported, never an ``ImportError`` out of
@@ -1517,6 +1834,7 @@ def test_layer_probe_covers_the_shim_of_the_moved_dsl_names(monkeypatch):
     assert not k.compiled and k._kernel_module is None
 
 
+@pytest.mark.cpu_only_test
 def test_layer_probe_names_the_exports_the_per_channel_row_form_binds(monkeypatch):
     """The names the per-channel-row scale step binds -- the coordinate tensor of the output tile and the clamp of a padding row's
     scale index -- are part of the layer probe: on a DSL that does not export one of them the gate declines by that name, before
@@ -1542,6 +1860,7 @@ def test_layer_probe_names_the_exports_the_per_channel_row_form_binds(monkeypatc
         assert entry.dsl_layer_error() is None
 
 
+@pytest.mark.cpu_only_test
 def test_kernel_module_reads_no_deprecated_name_off_a_dsl_module():
     """Every name the kernel module imports from a DSL module or reads off one resolves on the installed DSL without a
     ``DeprecationWarning``, unless the layer probe names it.  The DSL keeps a moved name as a warning alias for some releases and then
@@ -1575,6 +1894,7 @@ def test_kernel_module_reads_no_deprecated_name_off_a_dsl_module():
     assert not flagged, flagged
 
 
+@pytest.mark.cpu_only_test
 def test_cudnn_level_export_resolves_to_the_entry():
     assert cudnn.Fp8ProjectionDecode is entry.Fp8ProjectionDecode
     gemm, pkg = importlib.import_module("cudnn.gemm"), importlib.import_module("cudnn.gemm.frost.projection_decode")
@@ -2134,23 +2454,265 @@ def test_compile_without_rows_covers_every_served_row_count(monkeypatch):
     dev = device_or_skip()
     k = entry.Fp8ProjectionDecode(dev, G_OUT)
     k.compile()
-    assert len(k.compiled) == 32 and all(k.cfg_for(r) in k.compiled for r in range(1, 33))
+    assert len(k.compiled) == 33 and all(k.cfg_for(r) in k.compiled for r in range(1, 33)) and k.grid_cfg in k.compiled
     monkeypatch.setattr(k._kernel_module, "compile_kernel", lambda cfg: (_ for _ in ()).throw(AssertionError("compiled twice")))
     k.compile()
-    ops = _ops(dev, G_OUT, "random")
-    for rows in (1, 13, 32):
+    ops = _grid_ops(dev, C_OUT2, 100)
+    for rows in (1, 13, 32, 33, 64, 100):  # no row count of a prompt compiles anything: one rendering serves them all
         _run(k, ops, rows)
     torch.cuda.synchronize()
 
 
-def test_thirty_three_rows_is_a_typed_decline_never_a_provider_switch():
+def test_more_than_the_served_rows_is_a_typed_decline_never_a_provider_switch():
+    """The ceiling on the device: 8,192 rows launch, 8,193 are a ``NotImplementedError`` at the launch and at the plan-time compile
+    -- never another kernel or provider -- and nothing is written."""
     dev = device_or_skip()
     k = _entry(dev, C_OUT2)
-    ops = make_operands(G_OUT, 33, dev)
-    with pytest.raises(NotImplementedError, match="at most 32 rows"):
-        k(ops["weight"], ops["activation"], ops["scale"], new_out(G_OUT, 33, dev))
-    with pytest.raises(NotImplementedError, match="at most 32 rows"):
-        k.compile(33)
+    g = G_OUT
+    weight = torch.zeros(g.OUT_FEATURES, g.IN_FEATURES, dtype=torch.uint8, device=dev).view(E4M3)
+    activation = torch.zeros(8193, g.IN_FEATURES, dtype=torch.uint8, device=dev).view(E4M3)
+    scale = torch.ones(1, dtype=torch.float32, device=dev)
+    out = torch.full((8193, g.OUT_FEATURES), 7.0, dtype=torch.bfloat16, device=dev)
+    with pytest.raises(NotImplementedError, match="at most 8192 rows per call; got 8193"):
+        k(weight, activation, scale, out)
+    with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+        k.compile(8193)
+    torch.cuda.synchronize()
+    assert int((out != 7.0).sum()) == 0, "a declined call wrote"
+    assert k(weight, activation[:8192], scale, out[:8192]) is not None
+    torch.cuda.synchronize()
+    assert int((out[:8192] != 0).sum()) == 0 and int((out[8192:] != 7.0).sum()) == 0, "8,192 rows of zeros, and nothing past them"
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# device: the token grid (33 .. 8,192 rows in ONE launch)
+# ---------------------------------------------------------------------------------------------------------------------------
+_GRID_OPS = {}
+
+
+def _grid_ops(dev, numerics, rows, kind="random", seed=7, integer=False):
+    """Operands of ``rows`` rows for a class (a per-tensor class: its geometry's set), built once per key and kept for ONE class at a
+    time -- a set of 8,192 rows is hundreds of megabytes on the device."""
+    what = numerics if per_channel_row(numerics) else numerics.GEOM
+    key = (str(dev), what, rows, kind, seed, integer)
+    if key not in _GRID_OPS:
+        _GRID_OPS.clear()
+        _GRID_OPS[key] = integer_operands(what, rows, dev, seed) if integer else make_operands(what, rows, dev, seed, kind)
+    return _GRID_OPS[key]
+
+
+def _one_tile_calls(k, ops, rows):
+    """The rows of a call handed over in calls of at most 32 rows -- ONE token tile each, the form every row count up to 32 is
+    validated in: the bytes a token grid has to write."""
+    want = new_out(k.geometry, rows, ops["weight"].device)
+    for first in range(0, rows, 32):
+        last = min(first + 32, rows)
+        launch(k, take_rows(ops, slice(first, last)), want[first:last])
+    return want
+
+
+GRID_DEVICE_ROWS = (33, 64, 65, 1000, 8191, 8192)
+
+
+@pytest.mark.parametrize("numerics", CLASSES, ids=cid)
+def test_a_token_grid_writes_the_bytes_of_the_one_tile_calls(numerics):
+    """Every served class, 33 .. 8,192 rows in ONE call: a row count one past a tile, tile multiples, a count that is no multiple
+    of 32, and the ceiling with the count below it.  The call writes, byte for byte, what the same rows write in calls of at most
+    32 rows; it writes nothing past its rows (``out`` is the head of a taller buffer that keeps its sentinel); the operands hold
+    their bytes; and ONE rendering served every count."""
+    dev = device_or_skip()
+    g = numerics.GEOM
+    k = _entry(dev, numerics)
+    ops = _grid_ops(dev, numerics, 8192, "wide")
+    before = {name: raw(t).clone() for name, t in ops.items()}
+    tall = torch.empty(8192 + 40, g.OUT_FEATURES, dtype=torch.bfloat16, device=dev)
+    want = _one_tile_calls(k, ops, 8192)
+    torch.cuda.synchronize()
+    compiled = len(k.compiled)
+    for rows in GRID_DEVICE_ROWS:
+        tall.fill_(7.0)
+        got = launch(k, take_rows(ops, slice(0, rows)), tall[:rows])
+        torch.cuda.synchronize()
+        assert got.data_ptr() == tall.data_ptr() and tuple(got.shape) == (rows, g.OUT_FEATURES)
+        assert int((tall[rows:] != 7.0).sum()) == 0, f"{cid(numerics)}: rows past {rows} were written"
+        assert_same_bytes(tall[:rows], want[:rows], f"{cid(numerics)}: {rows} rows in one call against calls of at most 32 rows")
+    assert k.grid_cfg in k.compiled and len(k.compiled) <= compiled + 1, "one rendering for every row count above a tile"
+    for name, t in ops.items():
+        assert torch.equal(raw(t), before[name]), f"{name} was modified"
+
+
+@pytest.mark.parametrize("kind", ("random", "wide"))
+@pytest.mark.parametrize("numerics", CLASSES, ids=cid)
+def test_a_token_grid_matches_the_fp64_reference_within_the_bound(numerics, kind):
+    """8,191 and 8,192 rows of one call against the fp64 reference under the bound of the class's scale form -- the bar of the
+    one-tile cells, unchanged.  The CALL is one launch; the reference is evaluated in pieces of 256 rows (its fp64 terms are large)."""
+    dev = device_or_skip()
+    k = _entry(dev, numerics)
+    ops = _grid_ops(dev, numerics, 8192, kind)
+    for rows in (8192, 8191):
+        out = _run(k, ops, rows)
+        torch.cuda.synchronize()
+        assert out.shape == (rows, numerics.GEOM.OUT_FEATURES) and out.dtype == torch.bfloat16
+        worst = 0.0
+        for first in range(0, rows, 256):
+            piece = slice(first, min(first + 256, rows))
+            ratio, bad = error_over_reference(out[piece], take_rows(ops, piece), numerics.SPLIT_K)
+            assert bad == 0, f"rows {piece}: {bad} elements are non-finite where the reference is finite (or the reverse)"
+            worst = max(worst, ratio)
+        print(f"{cid(numerics)} rows {rows} {kind}: max |out - ref| / bound = {worst:.4f}")
+        assert worst <= 1.0, f"{cid(numerics)} rows {rows}: max |out - ref| / bound = {worst:.4f} > 1"
+
+
+@pytest.mark.parametrize("numerics", CLASSES, ids=cid)
+def test_a_row_writes_its_bytes_wherever_it_sits_in_a_token_grid(numerics):
+    """Batch invariance across token tiles: the rows of a 100-row call in reversed order (every row in another tile, at another
+    column, the short last tile now holding other rows) and a 37-row cut from the middle write the bytes each row writes alone."""
+    dev = device_or_skip()
+    k = _entry(dev, numerics)
+    ops = take_rows(_grid_ops(dev, numerics, 8192, "wide"), slice(0, 100))
+    alone = new_out(numerics.GEOM, 100, dev)
+    for t in range(100):
+        launch(k, take_rows(ops, slice(t, t + 1)), alone[t : t + 1])
+    torch.cuda.synchronize()
+    assert_same_bytes(_run(k, ops, 100), alone, f"{cid(numerics)}: 100 rows against each row alone")
+    perm = torch.arange(99, -1, -1, device=dev)
+    assert_same_bytes(_run(k, take_rows(ops, perm), 100), alone[perm], f"{cid(numerics)}: the reversed 100 rows")
+    cut = take_rows(ops, slice(41, 78))
+    assert_same_bytes(_run(k, cut, 37), alone[41:78], f"{cid(numerics)}: 37 rows from the middle")
+
+
+@pytest.mark.parametrize("numerics", (C_OUT2, C_5K4, C_16K1, C_14K1R, C_34K4R), ids=cid)
+def test_exact_integer_operands_of_a_token_grid_write_the_host_bytes(numerics):
+    """Operands whose sums are exact in fp32 in any order: 150 rows in one call (five token tiles, the last of 22 rows) write the
+    host's bytes -- per-channel-row with arbitrary scales, each row under its own."""
+    dev = device_or_skip()
+    ops = _grid_ops(dev, numerics, 150, integer=True)
+    want, exact = host_bytes(ops)
+    assert float(exact.abs().max()) < 2**24
+    out = _run(_entry(dev, numerics), ops, 150)
+    torch.cuda.synchronize()
+    assert_same_bytes(out, want.to(dev), f"{cid(numerics)}: 150 exact rows")
+
+
+GRID_ARMS = [
+    dict(form=Form(MMA_M=64, STAGES=2)),
+    dict(form=Form(MMA_M=64, STAGES=7, TOKEN_TILE=8)),
+    dict(form=Form(MMA_M=128, STAGES=4)),
+    dict(form=Form(MMA_M=64, STAGES=4, TMEM_COLS=64)),
+    dict(form=Form(MMA_M=64, STAGES=4, PREWAIT_WEIGHTS=False), pdl=True),
+    dict(pdl=True),
+    dict(pdl=True, pdl_release=False),
+]
+GRID_ARM_IDS = [",".join(f"{k}={v}" for k, v in arm.items()).replace("Form", "") for arm in GRID_ARMS]
+
+
+@pytest.mark.parametrize("numerics, arm", arm_cells(GRID_ARMS, GRID_ARM_IDS))
+def test_performance_arms_of_a_token_grid_write_the_default_bytes(numerics, arm):
+    """No performance knob changes a byte of a token grid: ring depths, the wider weight tile where the class takes it, more
+    tensor-memory columns, a token-tile floor (the grid runs the 32-row tile whatever it says), the weight loader waiting too, the
+    dependent-launch attribute and the release -- at 33 rows (two tiles, the second of one row) and at 300 (ten tiles)."""
+    dev = device_or_skip()
+    ops = _grid_ops(dev, numerics, 300, "wide")
+    default, other = _entry(dev, numerics), _entry(dev, numerics, **class_arm(numerics, arm))
+    assert other.grid_cfg.HOLD_TMEM and other.grid_cfg.TOKEN_TILE == 32
+    for rows in (33, 300):
+        want = _run(default, ops, rows)
+        torch.cuda.synchronize()
+        got = _run(other, ops, rows)
+        torch.cuda.synchronize()
+        assert_same_bytes(got, want, f"{cid(numerics)} rows {rows} arm {arm}")
+
+
+@pytest.mark.parametrize("rows", (70, 300))
+def test_activation_scale_longer_than_the_rows_of_a_token_grid_reads_its_first_rows(rows):
+    """Per-channel-row, a token grid: an ``[R, 1]`` scale buffer of more rows than the call (a row quantiser's own buffer) binds as
+    it is; the kernel reads its first ``rows`` elements and the bytes are those of the exact-length vector."""
+    dev = device_or_skip()
+    k = _entry(dev, C_5K2R)
+    ops = _grid_ops(dev, C_5K2R, 300, "wide")
+    want = _run(k, ops, rows)
+    torch.cuda.synchronize()
+    longer = torch.full((512, 1), float("nan"), dtype=torch.float32, device=dev)
+    longer[:rows, 0] = ops["activation_scale"][:rows]
+    out = new_out(G_5K, rows, dev)
+    k(ops["weight"], ops["activation"][:rows], (ops["weight_scale"], longer), out)
+    torch.cuda.synchronize()
+    assert_same_bytes(out, want, f"rows {rows}: a longer scale buffer")
+
+
+GRID_RECORD_CELLS = [(C_OUT2, 33, dict()), (C_5K4, 100, dict(pdl=True)), (C_16K1, 8192, dict()), (C_34K4R, 65, dict()), (C_5K2R, 8191, dict(pdl=True))]
+
+
+@pytest.mark.parametrize("numerics, rows, arm", GRID_RECORD_CELLS, ids=[f"{cid(c)}-rows{r}{'-pdl' if a else ''}" for c, r, a in GRID_RECORD_CELLS])
+def test_launch_facts_of_a_token_grid_equal_the_profilers_record(numerics, rows, arm):
+    """On the device: a call of more than 32 rows is ONE kernel launch whose profiler record -- name, grid, block, shared memory --
+    equals the entry's launch facts for that row count: ``SPLIT_K`` thread blocks along y per token tile.  The name is the token-grid
+    rendering's (``r0`` in its text where the class's symbol carries the rendering), one for every row count above a tile."""
+    dev = device_or_skip()
+    k = build(dev, numerics, **arm)
+    ops = take_rows(_grid_ops(dev, numerics, 8192, "random"), slice(0, rows))
+    out = new_out(numerics.GEOM, rows, dev)
+    assert k.kernel_symbols_for(rows) == (), "nothing is compiled yet"
+    record = assert_facts_equal_the_launch(k, lambda: launch(k, ops, out), rows, what=entry.NAME)
+    assert tuple(record.grid) == (numerics.GEOM.OUT_FEATURES // k.grid_cfg.MMA_M, numerics.SPLIT_K * -(-rows // 32), 1), record.grid
+    text = k.grid_cfg.SYMBOL_TEXT
+    if numerics in kcfg.SHAPE_SYMBOL_CLASSES:
+        assert text == "" and "Fp8ProjectionDecodeKernel" in record.name, record.name
+    else:
+        assert f"s{numerics.SPLIT_K}r0_" in text and record.name[:100].startswith(f"cudnn_kernel_cutlass_frost_fp8_projection_decode_{text}_"), (
+            record.name,
+            text,
+        )
+    assert k.kernel_symbols_for(33) == k.kernel_symbols_for(8192) == (record.name,) and k.kernel_symbols_for(32) == ()
+    assert k.form_for(rows) == asdict(k.grid_cfg) and len(k.compiled) == 1
+
+
+# (class, rows, arm).  (8192, 2048) at split 2 is absent: its K slice is as long as its operand ring, so no stage is refilled and the
+# stress has nothing to fail on.
+GRID_STRESS_CELLS = [(C_IN4, 100, dict()), (C_5K4, 100, dict()), (C_16K1, 70, dict()), (C_34K4R, 40, dict()), (C_16K1, 70, dict(form=Form(MMA_M=64, STAGES=4)))]
+
+
+def _grid_stress_id(cell):
+    numerics, rows, arm = cell
+    form = arm.get("form")
+    return f"{cid(numerics)}-rows{rows}{'' if form is None else f'-m{form.MMA_M}g{form.STAGES}'}"
+
+
+@pytest.mark.parametrize("cell", GRID_STRESS_CELLS, ids=_grid_stress_id)
+def test_warm_stress_of_a_token_grid(cell):
+    """The warm stress with byte references (``warm_stress.py``) on token grids: a one-wave class, a split-4 and a split-1 class run
+    as written, a per-channel-row class and a given form of several thread blocks per SM -- every launch takes several waves, so a
+    thread block is given tensor-memory columns and shared memory another one of the same launch released.  A cold reference that
+    equals the host's bytes (exact-integer operands), then warm launches back to back and launches behind a kernel that overwrites
+    every SM's shared memory, every output byte compared after every launch -- behind the positive control of this GPU; where the
+    control does not reproduce, the cell is skipped as not validated."""
+    from warm_stress import StressCase, assert_warm_stress
+
+    dev = device_or_skip()
+    numerics, rows, arm = cell
+    k = _entry(dev, numerics, **arm)
+    cfg = k.cfg_for(rows)
+    assert cfg.TOKEN_GRID and cfg.HOLD_TMEM
+    ops = _grid_ops(dev, numerics, rows, integer=True)
+    want, exact = host_bytes(ops)
+    assert float(exact.abs().max()) < 2**24
+    want = want.to(dev).contiguous()
+    out = new_out(numerics.GEOM, rows, dev)
+    k.compile(rows)
+    grid = k.launch_shape_for(rows).grid
+    report = assert_warm_stress(
+        StressCase(
+            f"{entry.NAME}: {cfg.describe()}, {rows} rows, tensor memory released late",
+            lambda: launch(k, ops, out),
+            {"out": out},
+            thread_blocks=grid[0] * grid[1],
+            refills_per_launch=cfg.K_TILES_PER_SLICE - cfg.STAGES,
+            reference={"out": want},
+        ),
+        warm=512,
+        poisoned=512,
+    )
+    print(report.text())
 
 
 def test_warm_entry_rejects_a_bad_binding_before_the_compiled_kernel_is_looked_up():
@@ -2348,12 +2910,12 @@ def test_launch_facts_equal_the_profilers_record_of_a_launch(numerics, rows, arm
     out = new_out(numerics.GEOM, rows, dev)
     assert k.kernel_symbols_for(rows) == (), "nothing is compiled yet"
     record = assert_facts_equal_the_launch(k, lambda: launch(k, ops, out), rows, what=entry.NAME)
-    assert record.name.startswith("cudnn_kernel_frost_fp8_projection_decode_"), record.name
+    assert record.name.startswith("cudnn_kernel_cutlass_frost_fp8_projection_decode_"), record.name
     text = k.cfg_for(rows).SYMBOL_TEXT
     if numerics in kcfg.SHAPE_SYMBOL_CLASSES:
         assert text == "" and "Fp8ProjectionDecodeKernel" in record.name, record.name
     else:  # the launched kernel's name carries the rendering's text inside its first 100 characters
-        assert text and record.name[:100].startswith(f"cudnn_kernel_frost_fp8_projection_decode_{text}_"), (record.name, text)
+        assert text and record.name[:100].startswith(f"cudnn_kernel_cutlass_frost_fp8_projection_decode_{text}_"), (record.name, text)
         assert text.endswith("v1") == per_channel_row(numerics), text
     other = 32 if rows != 32 else 1
     assert k.kernel_symbols_for(other) == (), "a row count that was not compiled names nothing"
@@ -2380,7 +2942,7 @@ def test_renderings_of_a_class_run_as_written_have_a_symbol_each():
     for numerics in (C_5K4, C_14K1):
         found = symbols(numerics, 6) + symbols(numerics, 7)[:1]
         assert len({symbol for symbol, _ in found}) == len(found) == 5, found
-        assert all(text and symbol[:100].startswith(f"cudnn_kernel_frost_fp8_projection_decode_{text}_") for symbol, text in found), found
+        assert all(text and symbol[:100].startswith(f"cudnn_kernel_cutlass_frost_fp8_projection_decode_{text}_") for symbol, text in found), found
     shared = symbols(C_OUT2, 6)
     assert len({symbol for symbol, _ in shared}) == 1 and {text for _, text in shared} == {""}, shared
 
@@ -2399,7 +2961,7 @@ def test_the_two_scale_forms_of_one_geometry_and_split_have_a_symbol_each():
                 (symbol,) = k.kernel_symbols_for(6)
                 found.append((symbol, k.cfg_for(6).SYMBOL_TEXT))
         assert len({symbol for symbol, _ in found}) == len(found) == 4, found
-        assert all(text and symbol[:100].startswith(f"cudnn_kernel_frost_fp8_projection_decode_{text}_") for symbol, text in found), found
+        assert all(text and symbol[:100].startswith(f"cudnn_kernel_cutlass_frost_fp8_projection_decode_{text}_") for symbol, text in found), found
         assert [text for _, text in found[2:]] == [text + "v1" for _, text in found[:2]], found
 
 

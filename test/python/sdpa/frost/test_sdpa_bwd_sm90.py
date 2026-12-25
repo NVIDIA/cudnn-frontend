@@ -17,6 +17,7 @@ _WIDE = (192, 128)
 requires_hopper = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="requires SM90 (cc 9.0)")
 
 
+@pytest.mark.cpu_only_test
 def test_geometry():
     from cudnn.frost.template_loader import load_template
     from cudnn.sdpa.bwd.kernels.sm90 import bprop_f16 as kernel
@@ -41,6 +42,7 @@ def test_geometry():
             load_template(kernel.__file__, bad, tag=f"test_sm90_bad_head_dim_{len(bad)}_{bad[0]}_{bad[1]}")
 
 
+@pytest.mark.cpu_only_test
 def test_engine_row_and_placement(monkeypatch):
     from cudnn.engines.manifest import MANIFEST
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS
@@ -67,6 +69,7 @@ def test_engine_row_and_placement(monkeypatch):
     assert _ENGINE in family.offered_ids()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("b,hq,hkv", [(65536, 1, 1), (1, 65536, 65536)], ids=["batch", "heads"])
 def test_declaration_declines_grid_limits(b, hq, hkv):
     import cudnn
@@ -85,6 +88,7 @@ def test_declaration_declines_grid_limits(b, hq, hkv):
     assert _sm90_declaration_mismatch(facts(b=min(b, 65535), h_q=min(hq, 65535), h_kv=min(hkv, 65535)), version) is None
 
 
+@pytest.mark.cpu_only_test
 def test_unaligned_pitch_declined_when_ranking(monkeypatch):
     """A non-overlapping Q whose head pitch is 258 bytes has no TMA tile: the row declines it from the graph's facts, before
     any plan is built. The device is faked as cc 9.0 so the pitch, not the arch gate, answers."""
@@ -351,8 +355,17 @@ def test_deterministic_request_replays_bitwise(bottom_right, d):
         (torch.bfloat16, 64, True, 2, 8, 4, 129, 2177, True),
         (torch.bfloat16, _WIDE, True, 2, 8, 8, 1536, 1536, False),
         (torch.float16, 256, True, 2, 8, 4, 1536, 2177, True),
+        # past the causal round-order limits: 65 key tiles a head, 2080 CTAs in head-major order
+        (torch.bfloat16, 64, True, 1, 32, 32, 128, 8320, True),
     ],
-    ids=["d128-dense-256cta", "d64-causal-144cta", "d64-bottom-right-gqa-144cta", "d192x128-causal-192cta", "d256-bottom-right-gqa-288cta"],
+    ids=[
+        "d128-dense-256cta",
+        "d64-causal-144cta",
+        "d64-bottom-right-gqa-144cta",
+        "d192x128-causal-192cta",
+        "d256-bottom-right-gqa-288cta",
+        "d64-bottom-right-head-major-2080cta",
+    ],
 )
 def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, sk, bottom_right):
     assert (sk + 127) // 128 * hkv * b > torch.cuda.get_device_properties(0).multi_processor_count
@@ -559,6 +572,36 @@ def test_three_launches_without_allocation_or_sync():
         assert expected in name, names[0]
 
 
+@requires_hopper
+def test_sequence_lengths_share_one_compiled_artifact(monkeypatch):
+    """Two sequence lengths build one artifact: the extents, strides and workspace offsets are runtime arguments. An extension
+    whose binder cannot frame them gets the artifact specialized on S (its own key) with the same raw bits."""
+    from cudnn import _pybind_module
+    from cudnn.sdpa.bwd.kernels.sm90 import prepared_host
+
+    keys = []
+    compile_cached = prepared_host.compile_cached
+    monkeypatch.setattr(prepared_host, "compile_cached", lambda *a, **k: keys.append(k["cache_key"]) or compile_cached(*a, **k))
+    runs = [_case(torch.bfloat16, 128, True, 2, 3, 3, s, s) for s in (500, 700)]
+    assert len(keys) == 2 and keys[0] == keys[1], "a new sequence length recompiled the chain"
+
+    binder = _pybind_module._SdpaBwdBinder
+
+    class OlderBinder:  # an extension built before runtime_ints: same binder, no capability
+        supports_zero_workspace = True
+
+        def __new__(cls, spec, declared):
+            return binder(spec, declared)
+
+    monkeypatch.setattr(_pybind_module, "_SdpaBwdBinder", OlderBinder)
+    static = _case(torch.bfloat16, 128, True, 2, 3, 3, 700, 700)
+    assert keys[2] != keys[1]
+    for name in ("dq", "dk", "dv"):
+        got, want = runs[1].tensors[name], static.tensors[name]
+        assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8)), f"{name} differs from the S-specialized artifact"
+
+
+@pytest.mark.cpu_only_test
 def test_group_split_choice():
     """The split divides the head ratio, leaves MHA alone and splits an under-filled GQA grid."""
     from cudnn.sdpa.bwd.d128_contract import relay_group_splits

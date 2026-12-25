@@ -63,7 +63,7 @@ words: ``red_m[8]``, ``red_den[8]``, then ``red_acc[8 chains][16 column
 groups][4]``) is lane-written and lane-read at the same per-thread 16-byte
 stride -- 16 threads x 16 B = two full 128-byte bank cycles per chain, no
 descriptor reads it, so it carries no swizzle.  Programmatic dependent launch
-(``compile_ptr(use_pdl=True)``, the sink-free dense half entries): every form
+(``compile_ptr(use_pdl=True)``, the sink-free dense entries, half or quantized): every form
 carries the griddepcontrol pair under one constexpr -- the wait before its
 first global read (the partial slabs are the split tile's output), the release
 right after (the pass has no prologue to overlap) -- and the launch carries the
@@ -178,6 +178,7 @@ import hashlib
 from pathlib import Path
 
 from cudnn.sdpa.fwd.kernels._quantized import _unscale_amax_kernel
+from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
 from cudnn.frost.tile_dsl.constants import DECODE_COMBINE_MAX_LEAN_BLOCKS as _DECODE_COMBINE_MAX_LEAN_BLOCKS
 from cudnn.sdpa.fwd.sparse_tile_rules import COMBINE_OUT_ROUNDING_SINGLE, COMBINE_OUT_ROUNDING_STAGED, COMBINE_OUT_ROUNDINGS
 from cudnn._cutlass_compat import SmemAllocator
@@ -1088,7 +1089,7 @@ def _combine_kernel(
                 lo[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -1486,7 +1487,7 @@ def _combine_decode_kernel(
             lo[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_decode_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_decode_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -1823,7 +1824,7 @@ def _combine_decode_grid_kernel(
                 lo_view[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_decode_grid_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_decode_grid_kernel.set_name_prefix("cudnn")
 
 
 # prefetch_group = -1: the count is known only on the device, so one kernel holds the 2 / 4 / 8 / 16 lean bodies and takes the
@@ -1920,8 +1921,9 @@ def _combine_packed_kernel(
     if cutlass.const_expr(sinks is not None):
         sink = cutlass.Float32(cutlass.make_array_view(sinks)[head])
     if cutlass.const_expr(split_count is not None):
-        # A device-chosen count: the attention launch wrote it before this launch (stream order).
-        n_splits = cutlass.make_array_view(split_count)[0].to(cutlass.Int32)
+        # The explicit count does not publish a count word. Only read it for the device choice.
+        if n_splits <= cutlass.Int32(0):
+            n_splits = cutlass.make_array_view(split_count)[0].to(cutlass.Int32)
     if cutlass.const_expr(prefetch_group != 0):
         # The existing small-split reducer prefetches one group before waiting
         # on its loads. Packed rows use the same partial slab geometry with B=1.
@@ -2031,7 +2033,7 @@ def _combine_packed_kernel(
             cutlass.make_array_view(lse_out)[0, head, stats_row] = value
 
 
-_combine_packed_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_packed_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -2364,7 +2366,7 @@ def _combine_lean_walk_kernel(
                 lo[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_lean_walk_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_lean_walk_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2850,7 +2852,7 @@ def _host_ptr_packed(
     split_count_ptr: Optional[cute.Pointer] = None,
 ) -> None:
     """Combine compact [split, packed token, head, D] partials (B must be 1). ``split_count_ptr``: a device-chosen count
-    (``n_splits`` is then its maximum and ``prefetch_group`` -1)."""
+    (a nonpositive ``n_splits`` requests that word, with ``prefetch_group`` -1)."""
     _launch_packed(
         o_partial_ptr,
         lse_partial_ptr,
@@ -2871,6 +2873,14 @@ def _host_ptr_packed(
         n_batch=n_batch,
         split_count_ptr=split_count_ptr,
     )
+
+
+@cute.jit
+def _device_or_explicit_extent(n_splits):
+    extent = n_splits
+    if n_splits <= cutlass.Int32(0):
+        extent = cutlass.Int32(DEVICE_SPLIT_MAX)
+    return extent
 
 
 def _launch_packed(
@@ -2898,9 +2908,8 @@ def _launch_packed(
 
     ``_host_ptr_packed``'s compiled positional frame stays fixed; in-JIT callers that bound
     origin-placed final rows by the (O, Stats) token capacities pass ``origin_caps`` here."""
-    o_partial, lse_partial, o_out, lse_out = _ptr_operands(
-        o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides
-    )
+    extent = _device_or_explicit_extent(n_splits) if cutlass.const_expr(split_count_ptr is not None) else n_splits
+    o_partial, lse_partial, o_out, lse_out = _ptr_operands(o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, extent, o_strides, lse_strides)
     total_q = cute.make_tensor(total_q_ptr, cute.make_layout((1,), stride=(1,)))
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((problem_size[1],), stride=(1,))) if cutlass.const_expr(sinks_ptr is not None) else None
     args = (o_partial, lse_partial, o_out, lse_out, total_q, n_splits, stats_log2, sinks)
@@ -2934,6 +2943,7 @@ def _host_ptr_quantized(
     has_scale_o: cutlass.Constexpr[bool],
     stats_log2: cutlass.Constexpr[bool],
     stream: _cuda_driver.CUstream = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Preserve the sink-free quantized entry's original positional ABI."""
     _host_ptr_quantized_sink(
@@ -2950,6 +2960,7 @@ def _host_ptr_quantized(
         has_scale_o,
         stats_log2,
         stream,
+        use_pdl=use_pdl,
     )
 
 
@@ -2970,6 +2981,7 @@ def _host_ptr_quantized_sink(
     stream: _cuda_driver.CUstream = None,
     sinks_ptr: Optional[cute.Pointer] = None,
     q_lens_ptr: Optional[cute.Pointer] = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Reduce FP8-input partials, then scale/cast and report the recombined Amax.
 
@@ -3016,6 +3028,7 @@ def _host_ptr_quantized_sink(
         stream,
         sinks,
         q_lens,
+        use_pdl,
     )
     if cutlass.const_expr(amax_o_ptr is not None and not has_scale_o and scale_o_ptr is not None):
         _unscale_amax_kernel(amax_o_ptr, scale_o_ptr).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
@@ -3411,8 +3424,8 @@ def compile_ptr(
     lean-grid-overflow plan at a split of at most ``LEAN_WALK_G_S``
     (``heuristics.decode_combine_lean_walk_selected``).
     The quantized and packed entries ignore every value (always their own kernel).
-    ``use_pdl=True`` (appended; in the key; the sink-free dense half entries
-    ``_host_ptr`` / ``_host_ptr_gated`` only) traces the programmatic-dependent-launch
+    ``use_pdl=True`` (appended; in the key; the sink-free dense entries
+    ``_host_ptr`` / ``_host_ptr_gated`` / ``_host_ptr_quantized`` only) traces the programmatic-dependent-launch
     form of the same reduction: the launch attribute plus every form's
     ``griddepcontrol`` wait before its first read and release right after -- the
     same math, bitwise.  A sink entry declines it (a typed error) until that
@@ -3488,10 +3501,10 @@ def compile_ptr(
         raise ValueError("has_q_lens serves the dense sink entry (the ragged and packed placements have no padded rows)")
     if decode_grid not in (DECODE_GRID_AUTO, DECODE_GRID_ON, DECODE_GRID_OFF, DECODE_GRID_LEAN_WALK):
         raise ValueError("decode_grid must be DECODE_GRID_AUTO, DECODE_GRID_ON, DECODE_GRID_OFF or DECODE_GRID_LEAN_WALK")
-    if use_pdl and (packed or quantized or ragged):
-        raise ValueError("use_pdl=True is served by the dense half entries only (no packed partials, no quantized O, no ragged placement)")
+    if use_pdl and (packed or ragged):
+        raise ValueError("use_pdl=True is served by the dense entries only (no packed partials, no ragged placement)")
     if use_pdl and has_sink:
-        raise ValueError("use_pdl=True is served by the sink-free dense half entries only (the sink entries' programmatic-dependent-launch form is not wired)")
+        raise ValueError("use_pdl=True is served by the sink-free dense entries only (the sink entries' programmatic-dependent-launch form is not wired)")
     _cache_key = _template_key(globals(), locals(), "compile_ptr")
     gmem = cute.AddressSpace.gmem
 

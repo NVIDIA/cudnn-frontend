@@ -17,7 +17,7 @@ from cudnn.sdpa.fwd.config_sm100 import CfgD512, cga_ctas
 from cudnn.sdpa.fwd.engines import ENGINE_SPECS, effective_cgas, mismatch, sm100_legacy_policy_spec
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 # Geometry-model tests exercise the shared union policy. Public exact-head
 # admission belongs to the explicit owners, covered by their record tests.
 SPEC = sm100_legacy_policy_spec()
@@ -794,6 +794,109 @@ def test_sm120_thd_packs_short_plain_gqa_first():
 
 
 @requires_dsl
+@pytest.mark.L0
+def test_sm120_paged_mtp_body_small_launch_leads_on_the_packed_split():
+    """SM120 paged D128 MTP whose packed rows pass the decode tile: a small plain launch leads with a packed KV split on the smallest
+    packed tile holding the rows (the 128-row tile past it) and its narrowest KV tile, and placement leads that plan; a filled launch, a window or a sink
+    keeps the unsplit first plan."""
+    from cudnn.sdpa.fwd import placement
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    general = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm120_f16_general")
+    base = dict(has_paged_kv=True, page_size=16, padded=True, causal=True, bottom_right=True, device_cc=(12, 0), device_sm_count=188)
+    base.update(s_kv=131072, b=1, d_qk=128, d_v=128)
+    max_units = heur._SM120_PAGED_BODY_SPLIT_MAX_UNITS
+
+    def first(**over):
+        facts = _facts(**{**base, **over})
+        sets = heur._knob_sets(spec, facts)
+        with heur.holding_plan(facts, general, sets[0]):
+            return sets[0], placement.place(spec, facts) == placement.LEAD, sets
+
+    for h_q, h_kv, s_q in ((10, 1, 4), (6, 1, 8), (40, 8, 8), (80, 8, 8), (80, 8, 16)):
+        rows = s_q * (h_q // h_kv)
+        assert rows > 32
+        for b in (1, 8, 64):
+            knobs, lead, sets = first(h_q=h_q, h_kv=h_kv, s_q=s_q, b=b)
+            small = b * h_kv * -(-rows // 128) <= max_units
+            assert (knobs.split_kv > 1) == small, (h_q, h_kv, s_q, b)
+            if small:
+                assert knobs.pack_gqa and lead, (h_q, h_kv, s_q, b)
+                assert knobs.tile_m >= min(rows, 128) and (knobs.tile_m == 64 or rows > 64), (h_q, h_kv, s_q, b)
+                same_tile = [k.tile_n for k in sets if k.pack_gqa and k.split_kv > 1 and k.tile_m == knobs.tile_m]
+                assert knobs.tile_n == min(same_tile), (h_q, h_kv, s_q, b)
+        for over in (dict(window_left=1023), dict(has_sink=True)):
+            facts = _facts(**{**base, "h_q": h_q, "h_kv": h_kv, "s_q": s_q, **over})
+            assert heur._sm120_paged_body_split(facts, heur._knob_sets(spec, facts)) is None, (h_q, h_kv, s_q, over)
+
+
+@requires_dsl
+@pytest.mark.L0
+def test_sm120_thd_wide_short_query_takes_the_64_row_tile():
+    """SM120 THD queries over paged K/V with a wide D_v < D_qk head take the 64-row query tile while one such tile holds every
+    query, at any launch size or mask; a longer query, equal widths and an unmeasured padded width (D256/V248) keep the 128-row tile."""
+    from cudnn.sdpa.fwd.kernels.sm120.half_exact_contract import GENERAL
+
+    spec = next(s for s in ENGINE_SPECS if s.name == GENERAL)
+    base = dict(thd=True, has_paged_kv=True, page_size=16, causal=True, bottom_right=True, device_cc=(12, 0), device_sm_count=188)
+    base.update(s_kv=4096, h_q=16, h_kv=2)
+
+    def tile_m(**over):
+        return heur._sm120_tiles(spec.capabilities, _facts(**{**base, **over}))[0]
+
+    rows = heur._SM120_THD_WIDE_SHORT_TILE_M
+    for d_qk, b, mask in product((192, 256), (1, 64), (dict(), dict(window_left=127), dict(has_sink=True))):
+        for s_q in (2, rows // 2, rows):
+            assert tile_m(d_qk=d_qk, d_v=128, b=b, s_q=s_q, **mask) == 64, (d_qk, b, s_q, mask)
+        assert tile_m(d_qk=d_qk, d_v=128, b=b, s_q=rows + 1, **mask) == 128, (d_qk, b, mask)
+        assert d_qk != 192 or tile_m(d_qk=d_qk, d_v=d_qk, b=b, s_q=rows, **mask) == 128, (b, mask)
+        assert d_qk != 256 or tile_m(d_qk=d_qk, d_v=248, b=b, s_q=8, **mask) == 128, (b, mask)
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize("device_cc,sm_count", [((12, 1), 48), ((12, 0), 188)])
+def test_sm120_dense_mha_prices_tile_and_split_together(device_cc, sm_count):
+    """A dense MHA half prefill on SM120 leads with the (tile, split) choose_split_kv prices cheapest: the tile minimizes
+    _sm120_tile_cost and the lead split is that tile's own split. Other graphs keep the tile rule."""
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    caps = spec.capabilities
+
+    def facts(**kw):
+        return _facts(**{**dict(h_kv=kw.get("h_q", 32), device_cc=device_cc, device_sm_count=sm_count), **kw})
+
+    for b, h, s_q, s_kv, d, causal in product((1, 4), (8, 32), (33, 2048), (33, 4096, 62208), (64, 128), (False, True)):
+        f = facts(b=b, h_q=h, s_q=s_q, s_kv=s_kv, d_qk=d, d_v=d, causal=causal, bottom_right=causal)
+        assert heur._sm120_priced_tiles(caps, f)
+        lead = heur._knob_sets(spec, f)[0]
+        tiles = [t for t in heur._SM120_KV_TILE_PRICE if heur._sm120_fits_smem(f, *t)]
+        assert (lead.tile_m, lead.tile_n) == min(tiles, key=lambda t: heur._sm120_tile_cost(caps, f, *t))
+        launch = heur._split_launch(caps, f, lead.tile_m, lead.tile_n, None, 1)
+        split, _ = heur.split_kv_choice(
+            q_tiles=launch.q_tiles,
+            heads_q=launch.heads_q,
+            batch=b,
+            kv_tiles=launch.kv_tiles,
+            sm_count=sm_count,
+            combine_rows=s_q * h * b,
+            serial_combine=s_q >= heur._SERIAL_COMBINE_MIN_SQ,
+            **heur._sm120_split_model(lead.tile_m, lead.tile_n),
+        )
+        assert lead.split_kv == split, (b, h, s_q, s_kv, d, causal)
+    for unpriced in (
+        dict(h_kv=4),
+        dict(thd=True),
+        dict(has_paged_kv=True, page_size=16),
+        dict(window_left=127),
+        dict(has_sink=True),
+        dict(d_qk=256, d_v=256),
+        dict(causal=True),
+    ):
+        assert not heur._sm120_priced_tiles(caps, facts(b=1, h_q=32, s_q=33, s_kv=4096, **unpriced)), unpriced
+    assert heur._sm120_priced_tiles(caps, facts(b=1, h_q=32, s_q=33, s_kv=4096, causal=True, bottom_right=True))
+
+
+@requires_dsl
 @pytest.mark.parametrize(
     "row,device_cc,sm_count,dtype",
     [
@@ -1085,3 +1188,59 @@ def test_sm100_line_parts_load_their_own_template_modules(order):
     assert mods[(10, 0)] is _load_sm100_kernel_module((128, 128), params)
     assert mods[(10, 3)] is not mods[(10, 0)] and mods[(10, 3)].compile is not mods[(10, 0)].compile
     assert all(_load_sm100_kernel_module((128, 128), params, part=cc) is mods[cc] for cc in order)
+
+
+@requires_dsl
+@pytest.mark.L0
+def test_sm120_paged_dense_q_split_runs_behind_unsplit():
+    """SM120 half dense-Q prefill over paged K/V lists the unsplit plan first and its split behind it, so placement keys on the
+    unsplit launch; THD queries, the D256 template and mixed FP8 K/V are not this rule's."""
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    base = dict(has_paged_kv=True, page_size=16, padded=True, device_cc=(12, 0), device_sm_count=188, b=1, h_q=8, h_kv=8, s_q=64, s_kv=32768)
+    for d, causal in product((64, 128), (False, True)):
+        f = _facts(**base, d_qk=d, d_v=d, causal=causal, bottom_right=causal)
+        sets = heur._knob_sets(spec, f)
+        assert (sets[0].split_kv or 1) == 1, (d, causal)
+        assert any((k.split_kv or 1) > 1 for k in sets), (d, causal)
+        assert heur._sm120_paged_dense_q_prefill_split(spec.capabilities, f)
+        for other in (dict(thd=True), dict(d_qk=256, d_v=256), dict(kv_dtype=cudnn.data_type.FP8_E4M3)):
+            assert not heur._sm120_paged_dense_q_prefill_split(spec.capabilities, replace(f, **other)), other
+
+
+@requires_dsl
+@pytest.mark.L0
+def test_sm120_paged_dense_q_split_leads_only_where_placed():
+    """The SM120 paged dense-Q lead splits only where placement holds an entry for its split class: the lead keeps its query and KV
+    tiles, CGA and packing, the unsplit lead follows it, and placement keys the split launch. Elsewhere the unsplit plan leads."""
+    from cudnn.sdpa import placement_table as pt
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    led = 0
+    for d, (h_q, h_kv), (b, s_q, s_kv), causal, sms in product(
+        (64, 128), ((32, 8), (8, 8)), ((2, 121, 1792), (1, 300, 32768), (16, 1024, 4096)), (False, True), (188, 170)
+    ):
+        f = _facts(
+            has_paged_kv=True,
+            page_size=32,
+            padded=True,
+            device_cc=(12, 0),
+            device_sm_count=sms,
+            b=b,
+            h_q=h_q,
+            h_kv=h_kv,
+            s_q=s_q,
+            s_kv=s_kv,
+            kv_dtype=cudnn.data_type.BFLOAT16,
+        )
+        f = replace(f, d_qk=d, d_v=d, causal=causal, bottom_right=causal)
+        sets = heur._knob_sets(spec, f)
+        if (sets[0].split_kv or 1) == 1:
+            continue
+        led += 1
+        unsplit = sets[1]
+        assert (unsplit.split_kv or 1) == 1 and replace(sets[0], split_kv=None, sched_policy=unsplit.sched_policy) == replace(unsplit, split_kv=None)
+        assert pt.sm120_dense_q_split_leads(f, spec, sets[0])
+        with heur.holding_plan(f, spec, sets[0]):
+            assert pt.class_key(spec.name, f)[8].endswith("s") and pt.matched_entry(spec.name, f) is not None
+        assert sms == 188 and causal, (d, h_q, b, s_q, s_kv)
+    assert led

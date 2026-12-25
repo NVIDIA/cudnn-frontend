@@ -13,7 +13,7 @@ cutlass = pytest.importorskip("cutlass", minversion="4.6.2")
 from cutlass import cute
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _KERNEL_DIR = Path(__file__).resolve().parents[4] / "python/cudnn/gemm/cutedsl/dense/proj_rope_mxfp8"
 

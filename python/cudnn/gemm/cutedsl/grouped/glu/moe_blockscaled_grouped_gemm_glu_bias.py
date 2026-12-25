@@ -287,6 +287,8 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
         producer_is_pdl_primary: bool = False,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM GLU kernel.
 
@@ -333,20 +335,30 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
             raise ValueError("use_single_group_runtime_offsets requires exactly one expert")
         if not isinstance(weight_mode, MoEWeightMode):
             raise TypeError(f"weight_mode must be a MoEWeightMode, got {type(weight_mode)}")
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        if (descriptors_only or descriptors_prebuilt) and weight_mode != MoEWeightMode.DISCRETE:
+            raise ValueError("descriptors_only and descriptors_prebuilt require weight_mode=MoEWeightMode.DISCRETE")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         self.init_streaming_input_signal(
             streaming_signal_capacity,
             use_dynamic_sched=use_dynamic_sched,
             use_2cta_instrs=use_2cta_instrs,
             cluster_shape_mn=cluster_shape_mn,
             unmet_requirement=(
-                None if weight_mode == MoEWeightMode.DENSE and not use_single_group_runtime_offsets else "dense weights and padded_offsets in global memory"
+                None
+                if not use_single_group_runtime_offsets and (weight_mode == MoEWeightMode.DENSE or descriptors_prebuilt or descriptors_only)
+                else "dense weights (or prebuilt discrete descriptors) and padded_offsets in global memory"
             ),
             device_layout=device_layout,
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
             producer_is_pdl_primary=producer_is_pdl_primary,
-            # Discrete weights always launch the helper; the dynamic counter reset also needs no scheduler_counter (__call__).
-            launches_helper=weight_mode == MoEWeightMode.DISCRETE,
+            # Discrete weights launch the helper unless descriptors were prebuilt by a descriptors_only launch.
+            launches_helper=weight_mode == MoEWeightMode.DISCRETE and not descriptors_prebuilt,
         )
         check_compact_sfa_options(compact_sfa_sf_warp, sf_vec_size, use_2cta_instrs, cluster_shape_mn)
         self.compact_sfa_sf_warp = compact_sfa_sf_warp
@@ -703,7 +715,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         """
         expert_idx = cute.arch.block_idx()[0]
 
-        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt):
             b_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma_arg.thr_id)
             sfb_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, tiled_mma_arg.thr_id)
 
@@ -714,8 +726,9 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                 cute.make_ptr(cutlass.Int64, ptrs_sfb.toint(), AddressSpace.gmem, assumed_align=8), cute.make_layout((self.expert_cnt,))
             )
 
-            c1 = cutlass.Int32(1)
-            c0 = cutlass.Int64(0)
+            _static_l = cutlass.const_expr(self.descriptors_only and self.glu_layout == "gate_then_up")
+            c1 = 1 if cutlass.const_expr(_static_l) else cutlass.Int32(1)
+            c0 = 0 if cutlass.const_expr(_static_l) else cutlass.Int64(0)
             c1_64 = 1
             if cutlass.const_expr(b_major_mode == OperandMajorMode.K):
                 stride_n = b_stride_size
@@ -762,7 +775,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
             store_tma_desc(tma_atom_sfb, workspace.get_ptr("sfb", expert_idx))
 
         # The signal scheduler's counter is reset by the caller together with signal[].
-        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched):
+        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -770,7 +783,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -882,16 +895,27 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
             c1 = cutlass.Int32(1)
             c0 = cutlass.Int64(0)
             c1_64 = 1
-            if cutlass.const_expr(b_major_mode == OperandMajorMode.K):
-                b_template_stride = (b_stride_size, c1_64, c0)
+            # With prebuilt discrete descriptors and gate_then_up layout, use static (N, K, 1)
+            # from d/a for the host TMA template so paired_glu_sfb_view / interleaved_glu_view
+            # lower with a static 4-D descriptor rank.
+            _dn = cute.size(d.shape, mode=[1]) * 2
+            _dk = cute.size(a.shape, mode=[1])
+            _use_static_tmpl = cutlass.const_expr(
+                self.descriptors_prebuilt and self.glu_layout == "gate_then_up" and isinstance(_dn, int) and isinstance(_dk, int)
+            )
+            if cutlass.const_expr(_use_static_tmpl):
+                _bn, _bk, _bl = _dn, _dk, 1
+                _bs = _bk if b_major_mode == OperandMajorMode.K else _bn
+                b_template_stride = (_bs, c1_64, 0) if cutlass.const_expr(b_major_mode == OperandMajorMode.K) else (c1_64, _bs, 0)
             else:
-                b_template_stride = (c1_64, b_stride_size, c0)
-            b_template_layout = cute.make_layout((n, k, c1), stride=b_template_stride)
+                _bn, _bk, _bl = n, k, c1
+                b_template_stride = (b_stride_size, c1_64, c0) if cutlass.const_expr(b_major_mode == OperandMajorMode.K) else (c1_64, b_stride_size, c0)
+            b_template_layout = cute.make_layout((_bn, _bk, _bl), stride=b_template_stride)
             b_ptr_typed = cute.make_ptr(self.b_dtype, b.toint(), AddressSpace.gmem, assumed_align=16)
             b = cute.make_tensor(b_ptr_typed, b_template_layout)
 
             sfb_ptr_typed = cute.make_ptr(self.sf_dtype, sfb.toint(), AddressSpace.gmem, assumed_align=16)
-            sfb_layout = blockscaled_utils.tile_atom_to_shape_SF((n, k, c1), self.sf_vec_size)
+            sfb_layout = blockscaled_utils.tile_atom_to_shape_SF((_bn, _bk, _bl), self.sf_vec_size)
             sfb = cute.make_tensor(sfb_ptr_typed, sfb_layout)
 
         if cutlass.const_expr(self.glu_layout == "gate_then_up"):
@@ -1058,19 +1082,18 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         )
 
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
-        _need_helper = cutlass.const_expr(
-            self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched and scheduler_counter is None)
-        )
+        _need_desc_helper = self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt
+        _need_helper = cutlass.const_expr(_need_desc_helper or (self.use_dynamic_sched and not self.use_streaming_signal_sched and scheduler_counter is None))
         reject_pdl_behind_helper(self.use_pdl, _need_helper, "streaming_signal_capacity, or a scheduler_counter that the caller resets")
         if cutlass.const_expr(_need_helper):
-            _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
+            _helper_grid_x = self.expert_cnt if cutlass.const_expr(_need_desc_helper) else 1
             _helper_args = (
-                b_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                sfb_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                n if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                k if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                b_stride_size if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int64(0),
-                b_major_mode if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else self.b_major_mode,
+                b_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                sfb_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                n if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                k if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                b_stride_size if cutlass.const_expr(_need_desc_helper) else cutlass.Int64(0),
+                b_major_mode if cutlass.const_expr(_need_desc_helper) else self.b_major_mode,
                 workspace_ptr,
                 tiled_mma,
                 tiled_mma_sfb,
@@ -1085,13 +1108,21 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # ---- Grid computation via MoE scheduler ----
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DENSE):
             b_n, b_k, b_l = cute.shape(b)
             sched_expert_shape = (self.expert_cnt, cute.size(b_n), cute.size(b_k))
         else:
-            sched_expert_shape = (self.expert_cnt, n, k)
+            sched_n = cute.size(d.shape, mode=[1]) * 2
+            sched_k = cute.size(a.shape, mode=[1])
+            sched_expert_shape = (
+                self.expert_cnt,
+                sched_n if isinstance(sched_n, int) else n,
+                sched_k if isinstance(sched_k, int) else k,
+            )
 
         sched_params = self.make_streaming_input_sched_params(sched_expert_shape, self.cta_tile_shape_mnk, self.cluster_shape_mn, self.use_dynamic_sched)
         self.sched_params, grid = compute_grid(
@@ -2520,11 +2551,20 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
 
                     tBs_gBias = thr_bias_g2s.partition_S(gBias_tile)
 
-                    # Predicate: check if this thread's chunk is within N
-                    tBpBias[0] = mma_n_coord * self.mma_tiler[1] + cute.arch.lane_idx() * bias_elems_per_thread < bias_n_total
-
                     bias_pipeline.producer_acquire(bias_producer_state)
-                    cute.copy(bias_g2s_tiled, tBs_gBias[(None, 0)], tBs_sBias[(None, 0, bias_producer_state.index)], pred=tBpBias)
+                    # One warp-wide copy moves 32 * bias_elems_per_thread columns (256 for 16-bit
+                    # bias, 128 for fp32); repeat it until the tile's N extent is covered.
+                    for rep in cutlass.range_constexpr(cute.size(tBs_gBias, mode=[1])):
+                        bias_col = (rep * self.threads_per_warp + cute.arch.lane_idx()) * bias_elems_per_thread
+                        tBpBias[0] = mma_n_coord * self.mma_tiler[1] + bias_col < bias_n_total
+                        if cutlass.const_expr((rep + 1) * self.threads_per_warp * bias_elems_per_thread <= self.mma_tiler[1]):
+                            cute.copy(bias_g2s_tiled, tBs_gBias[(None, rep)], tBs_sBias[(None, rep, bias_producer_state.index)], pred=tBpBias)
+                        else:
+                            # The last copy overhangs a narrow tile. Lanes past the tile must not copy at all:
+                            # with a false predicate cp.async still writes zeros, which would land in the
+                            # other stage or past the bias buffer.
+                            if bias_col < self.mma_tiler[1]:
+                                cute.copy(bias_g2s_tiled, tBs_gBias[(None, rep)], tBs_sBias[(None, rep, bias_producer_state.index)], pred=tBpBias)
                     bias_pipeline.producer_commit(bias_producer_state)
                     bias_producer_state.advance()
 
@@ -3123,7 +3163,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
 
         self.streaming_input_exit(scheduler)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,

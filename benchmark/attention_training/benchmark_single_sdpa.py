@@ -274,6 +274,13 @@ except Exception:
     HAS_CUTLASS = False
 
 
+def _reuse_workspace(workspace, size):
+    """The warm rebuild keeps the cold build's workspace: a second allocation would hold two copies at once."""
+    if workspace is not None and workspace.numel() >= size:
+        return workspace
+    return torch.empty(size, device="cuda", dtype=torch.uint8)
+
+
 def ceil_div(a: int, b: int) -> int:
     return (a + b - 1) // b
 
@@ -912,6 +919,9 @@ else:
             # SF_Q_T, SF_K_T: scale along sequence dimension [b, h, s_scale_padded, d_padded]
             sf_q_t_gpu = create_scale_factor_tensor_mxfp8(batch_size * num_q_heads, d_qk_padded, q_seqlen, block_size)
             sf_k_t_gpu = create_scale_factor_tensor_mxfp8(batch_size * num_kv_heads, d_qk_padded, kv_seqlen, block_size)
+            # SF_V (backward): rowwise, along the hidden dimension [b, h_kv, s_kv_padded, d_vo_scale_padded] -- dP = dO V^T
+            # contracts over d, so the forward's columnwise sf_v_gpu does not serve it
+            sf_v_bwd_gpu = create_scale_factor_tensor_mxfp8(batch_size * num_kv_heads, s_kv_padded, head_dim_vo, block_size)
             # SF_dO: scale along hidden dimension [b, h, s_padded, d_vo_scale_padded]
             sf_dO_gpu = create_scale_factor_tensor_mxfp8(batch_size * num_q_heads, s_q_padded, head_dim_vo, block_size)
             # SF_dO_T: scale along sequence dimension [b, h, s_scale_padded, d_vo_padded]
@@ -948,6 +958,7 @@ else:
 
         # cuDNN graph forward
         # Build twice; the second build, in a warm process, is the host build time the META line reports.
+        workspace = None
         for _build_pass in range(2):
             _t_build = time.perf_counter()
             graph_fwd = cudnn.pygraph(
@@ -1493,11 +1504,7 @@ else:
                         amax_dP_bwd: amax_dP_gpu,
                     }
 
-                    workspace = torch.empty(
-                        max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
-                        device="cuda",
-                        dtype=torch.uint8,
-                    )
+                    workspace = _reuse_workspace(workspace, max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()))
                 elif args.data_type == "mxfp8":
                     # Create additional tensors needed for MXFP8 backward
                     # Output and dOutput in output_dtype format for backward
@@ -1534,18 +1541,14 @@ else:
                         sf_q_t_bwd: sf_q_t_gpu,
                         sf_k_bwd: sf_k_gpu,
                         sf_k_t_bwd: sf_k_t_gpu,
-                        sf_v_bwd: sf_v_gpu,
+                        sf_v_bwd: sf_v_bwd_gpu,
                         sf_dO_bwd: sf_dO_gpu,
                         sf_dO_t_bwd: sf_dO_t_gpu,
                         dQ_bwd: dQuery,
                         dK_bwd: dKey,
                         dV_bwd: dValue,
                     }
-                    workspace = torch.empty(
-                        max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
-                        device="cuda",
-                        dtype=torch.uint8,
-                    )
+                    workspace = _reuse_workspace(workspace, max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()))
                 else:
                     variant_pack_fwd = {
                         q_fwd: query,
@@ -1565,11 +1568,7 @@ else:
                         dK_bwd: dKey,
                         dV_bwd: dValue,
                     }
-                    workspace = torch.empty(
-                        max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
-                        device="cuda",
-                        dtype=torch.uint8,
-                    )
+                    workspace = _reuse_workspace(workspace, max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()))
             else:
                 if args.data_type == "fp8":
                     variant_pack_fwd = {
@@ -1588,7 +1587,7 @@ else:
                     }
                     if o_block_scale:
                         variant_pack_fwd[sf_o_fwd] = sf_o_gpu
-                    workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
+                    workspace = _reuse_workspace(workspace, graph_fwd.get_workspace_size())
                 elif args.data_type == "mxfp8":
                     variant_pack_fwd = {
                         q_fwd: query,
@@ -1605,7 +1604,7 @@ else:
                         variant_pack_fwd[sf_o_fwd] = sf_o_gpu
                         if scale_o_fwd is not None:
                             variant_pack_fwd[scale_o_fwd] = scale_o_gpu
-                    workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
+                    workspace = _reuse_workspace(workspace, graph_fwd.get_workspace_size())
                 else:
                     variant_pack_fwd = {
                         q_fwd: query,
@@ -1615,7 +1614,7 @@ else:
                     }
                     if not is_infer:
                         variant_pack_fwd[stats_fwd] = stats
-                    workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
+                    workspace = _reuse_workspace(workspace, graph_fwd.get_workspace_size())
             if thd:
                 variant_pack_fwd.update({thd_fwd[name]: t for name, t in thd_buffers.items()})
                 if run_bwd:
@@ -2030,7 +2029,7 @@ else:
                         sf_q_t_bwd: sf_q_t_gpu,
                         sf_k_bwd: sf_k_gpu,
                         sf_k_t_bwd: sf_k_t_gpu,
-                        sf_v_bwd: sf_v_gpu,
+                        sf_v_bwd: sf_v_bwd_gpu,
                         sf_dO_bwd: sf_dO_gpu,
                         sf_dO_t_bwd: sf_dO_t_gpu,
                         dQ_bwd: dQuery,
@@ -2143,7 +2142,7 @@ else:
                 # Substring, as in the backward filter below: cuDNN's split-KV
                 # reduction is `void cudnn::fusion::lean_reduction_kernel<...>`, so
                 # the prefix test dropped it from the cuDNN forward time while the
-                # FROST combine (`cudnn_kernel__combine...`) was counted.
+                # FROST combine (`cudnn_kernel_cutlass__combine...`) was counted.
                 if "cudnn" in item.key
                 or item.key.startswith("kernel_cutlass")
                 or "pytorch_flash::" in item.key

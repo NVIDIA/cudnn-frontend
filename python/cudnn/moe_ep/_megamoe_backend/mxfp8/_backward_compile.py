@@ -19,7 +19,7 @@ from ._compile import (
     _pre_reduced_sf_workspace_metadata,
     _pre_reduced_workspace_metadata,
 )
-from ._arch import BLACKWELL_SM100, MegaMoeArchitecture, architecture_for
+from ._arch import MegaMoeArchitecture, architecture_for
 from ._compile_common import _compile_kernel
 from ._config import Mxfp8KernelConfig
 from ._launch import _to_cute, _to_cute_ptr, _to_discrete_ptr_table
@@ -122,17 +122,16 @@ def _blackwell_dgrad_selector_kwargs(
     }
 
 
-# Upstream fields each public profile must resolve to. The phase-interleaved
-# profiles carry upstream's tuned schedule bundle (dfc1_m_group, use_scaled_cvt).
+# FP8 conversion is selected by architecture and scale dtype, independently
+# of the schedule. Only the fields below are profile-dependent.
 _RESOLVED_DGRAD_PROFILES = {
-    "baseline": {"schedule_mode": "grouped", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 1, "use_scaled_cvt": False},
-    "rolling": {"schedule_mode": "phase_interleave", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 16, "use_scaled_cvt": True},
+    "baseline": {"schedule_mode": "grouped", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 1},
+    "rolling": {"schedule_mode": "phase_interleave", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 16},
     "ds3_ep4_pattern": {
         "schedule_mode": "phase_interleave",
         "input_dedup_mode": "rank",
         "token_in_async_flags": True,
         "dfc1_m_group": 16,
-        "use_scaled_cvt": True,
     },
 }
 # On Blackwell, ``optimized`` keeps M1 traversal and every profile keeps the
@@ -144,12 +143,10 @@ _BLACKWELL_RESOLVED_DGRAD_PROFILES = {
         "dgrad_optimization_profile": "optimized",
         **_RESOLVED_DGRAD_PROFILES["rolling"],
         "dfc1_m_group": 1,
-        "use_scaled_cvt": False,
     },
     "ds3_ep4_pattern": {
         "dgrad_optimization_profile": "ds3_ep4_v1",
         **_RESOLVED_DGRAD_PROFILES["ds3_ep4_pattern"],
-        "use_scaled_cvt": False,
     },
 }
 
@@ -161,9 +158,9 @@ def _validate_resolved_dgrad_profile(
 ) -> None:
     """Reject drift between the MoeEP profile and upstream resolution."""
 
-    profiles = _BLACKWELL_RESOLVED_DGRAD_PROFILES if kernel_architecture is BLACKWELL_SM100 else _RESOLVED_DGRAD_PROFILES
+    profiles = _BLACKWELL_RESOLVED_DGRAD_PROFILES if kernel_architecture.uses_blackwell_dgrad else _RESOLVED_DGRAD_PROFILES
     expected = profiles[config.dgrad_optimization]
-    if kernel_architecture is not BLACKWELL_SM100:
+    if not kernel_architecture.uses_blackwell_dgrad:
         expected = {**expected, "input_dedup_mode": config.input_dedup_mode}
     resolved_dgrad = kernel.resolved_dgrad_config
     actual = {name: resolved_dgrad[name] for name in expected}
@@ -184,12 +181,11 @@ def prepare_backward_kernel(
 ) -> PreparedMxfp8BackwardKernel:
     """Instantiate the fixed dGLU specialization for the device architecture."""
 
-    import cutlass
-
     from ..cutedsl_src.quant_def import CombineFormat
+    from ._formats import operand_dtype
 
-    kernel_architecture = architecture_for(architecture)
-    if kernel_architecture is BLACKWELL_SM100:
+    kernel_architecture = architecture_for(architecture, batch_invariant=resolved_config.public_config.batch_invariant)
+    if kernel_architecture.uses_blackwell_dgrad:
         selector_kwargs = _blackwell_dgrad_selector_kwargs(config)
     else:
         selector_kwargs = _dgrad_selector_kwargs(config)
@@ -208,14 +204,13 @@ def prepare_backward_kernel(
                 config.intermediate,
                 config.hidden,
             ),
-            ab_dtype=cutlass.Float8E4M3FN,
+            ab_dtype=operand_dtype(config.operand_format),
             sf_vec_size=config.sf_vec_size,
             world_size=config.world_size,
             local_rank=0,
             num_topk=config.top_k,
             max_tokens_per_rank=config.max_tokens_per_rank,
-            max_recv_size_per_rank=config.max_recv_size_per_rank,
-            data_token_capacity=config.physical_recv_pool_size,
+            **config.receive_limits(),
             hidden=config.hidden,
             launch_cluster_count=config.launch_cluster_count,
             drop_on_overflow=config.kernel_drop_on_overflow,
@@ -234,7 +229,7 @@ def prepare_backward_kernel(
     except ValueError as error:
         # Blackwell qualifies the ds3_ep4_v1 preset only for the DS3 EP4 workload,
         # while Rubin supports it more widely.
-        if kernel_architecture is not BLACKWELL_SM100 or config.dgrad_optimization != "ds3_ep4_pattern":
+        if not kernel_architecture.uses_blackwell_dgrad or config.dgrad_optimization != "ds3_ep4_pattern":
             raise
         raise NotImplementedError(
             "MoeEp training backward dgrad_optimization='ds3_ep4_pattern' is qualified on " f"{kernel_architecture.name} only for the DS3 EP4 workload: {error}"
@@ -267,7 +262,7 @@ def prepare_backward_kernel(
             math.prod(aux_shapes["fc1_col_output"]),
             math.prod(aux_shapes["grad_y2"]),
         )
-        * torch.float8_e4m3fn.itemsize
+        * config.operand_format._mxfp8_dtype.itemsize
     )
     aux_scale_bytes = (
         max(

@@ -91,19 +91,49 @@ class MoeEpParallelConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class MoeEpDataPathConfig:
-    """Formats, top-k placement, FC1 source layout, and clamp semantics."""
+    """Formats, top-k placement, FC1 source layout, and clamp semantics.
+
+    ``operand_format`` selects the expert weights and, by default, the
+    activation compute format. Set ``activation_format`` only for mixed
+    precision, e.g. BF16 activations with NVFP4 weights (W4A16). A plain
+    BF16 tensor alone does not change the configured compute format.
+    """
 
     output_format: MoeFormat = MoeFormat.BF16
     combine_format: MoeFormat = MoeFormat.BF16
     apply_topk_in_fc1: bool = True
     fc1_weight_layout: MoeEpFc1WeightLayout = MoeEpFc1WeightLayout.GATE_THEN_UP
     gate_up_clamp: float | None = None
+    operand_format: MoeFormat = MoeFormat.MXFP8
+    activation_format: MoeFormat | None = None
+
+    @property
+    def _activation_format(self) -> MoeFormat:
+        return self.operand_format if self.activation_format is None else self.activation_format
+
+    @property
+    def _uses_mxfp8_training_kernel(self) -> bool:
+        return self.operand_format._is_mxfp8 and self._activation_format is self.operand_format
 
     def __post_init__(self) -> None:
-        for name in ("output_format", "combine_format"):
+        for name in ("operand_format", "output_format", "combine_format"):
             value = getattr(self, name)
             if not isinstance(value, MoeFormat):
                 raise TypeError(f"{name} must be a MoeFormat, got {type(value).__name__}")
+        if self.activation_format is not None and not isinstance(self.activation_format, MoeFormat):
+            raise TypeError("activation_format must be a MoeFormat or None")
+        if self._activation_format is not self.operand_format:
+            mixed = (
+                (MoeFormat.NVFP4, MoeFormat.BF16),
+                (MoeFormat.MXFP4, MoeFormat.MXFP8),
+                (MoeFormat.MXFP8, MoeFormat.BF16),
+                (MoeFormat.MXFP8_E5M2, MoeFormat.BF16),
+            )
+            if (self.operand_format, self._activation_format) not in mixed:
+                raise ValueError(f"unsupported operand_format={self.operand_format.value} with activation_format={self._activation_format.value}")
+        for fmt in (MoeFormat.MXFP8_E5M2, MoeFormat.MXFP4):
+            if fmt in (self.combine_format, self.output_format):
+                raise ValueError(f"{fmt.name} is supported only as an operand_format or activation_format")
         if not isinstance(self.apply_topk_in_fc1, bool):
             raise ValueError("apply_topk_in_fc1 must be a bool")
         if not isinstance(self.fc1_weight_layout, MoeEpFc1WeightLayout):
@@ -123,7 +153,13 @@ class MoeEpDataPathConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class MoeEpConfig:
-    """Complete public semantic configuration for one :class:`MoeEp`."""
+    """Complete public semantic configuration for one :class:`MoeEp`.
+
+    Enable ``batch_invariant`` for bitwise-matched BF16 output across rollout
+    and training forward on SM100, SM103 or SM107. Both phases must use the
+    same GPU architecture, expert weights, activation and ordered routes for
+    the token being compared.
+    """
 
     model: MoeEpModelConfig
     parallel: MoeEpParallelConfig = field(default_factory=MoeEpParallelConfig)
@@ -133,6 +169,7 @@ class MoeEpConfig:
     training_backward_tuning: MoeEpTuningConfig = field(default_factory=MoeEpTuningConfig)
     training_weight_storage_mode: MoeEpNativeWeightStorageMode = MoeEpNativeWeightStorageMode.CONTIGUOUS
     validation_mode: Literal["strict", "trusted"] = "strict"
+    batch_invariant: bool = False
 
     def __post_init__(self) -> None:
         for name, expected in (
@@ -152,8 +189,17 @@ class MoeEpConfig:
                 raise TypeError(f"{name} must be a {expected.__name__}, " f"got {type(value).__name__}")
         if self.validation_mode not in ("strict", "trusted"):
             raise ValueError("validation_mode must be 'strict' or 'trusted', " f"got {self.validation_mode!r}")
+        if not isinstance(self.batch_invariant, bool):
+            raise ValueError("batch_invariant must be a bool")
         model = self.model
         data_path = self.data_path
+        if not data_path._uses_mxfp8_training_kernel or data_path.operand_format is MoeFormat.MXFP8_E5M2:
+            if not self.batch_invariant:
+                raise ValueError(
+                    f"operand_format={data_path.operand_format.name} with {data_path._activation_format.name} activations requires batch_invariant=True"
+                )
+            if data_path.combine_format is not MoeFormat.BF16 or data_path.output_format is not MoeFormat.BF16:
+                raise ValueError(f"operand_format={data_path.operand_format.name} requires BF16 combine_format and output_format")
         for name, fmt in (
             ("output_format", data_path.output_format),
             ("combine_format", data_path.combine_format),

@@ -23,6 +23,7 @@ def dynamic():
     module._compile_cached.cache_clear()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("fp4_output", [False, True])
 def test_geometry_cache_boundaries(monkeypatch, dynamic, fp4_output):

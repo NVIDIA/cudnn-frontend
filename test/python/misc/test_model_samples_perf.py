@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only tests of the performance mode of the model samples (``samples/models/model_samples/perf.py``; ``--perf`` of
-``samples/models/qwen_dense/00_decode.py``).
+``samples/models/run.py``).
 
 * every statistic on constructed time stamps: the time per output token, the rate, the nearest-rank percentiles, the run's
   value as the median over its timed requests, the time to first token, and the step and the loop's host time at the
@@ -53,14 +53,14 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("cudnn")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
-SCRIPT = MODELS / "qwen_dense" / "00_decode.py"
+SCRIPT = MODELS / "run.py"  # the sample's program
 GIB = 1024**3
 # kernel names as the profiler reports them (heads of the names of one traced default run; a name is matched by its head)
 SYMBOL = (
-    "cudnn_kernel_frost_gdn_decode_fused_CfgTHREADS256TPR4K_RESIDENTTrueWARPGROUP_SPLITTrueCTAS_PER_SM0STATE_LOAD_PATHbulkSTATE_STREAMFalse"
+    "cudnn_kernel_cutlass_frost_gdn_decode_fused_CfgTHREADS256TPR4K_RESIDENTTrueWARPGROUP_SPLITTrueCTAS_PER_SM0STATE_LOAD_PATHbulkSTATE_STREAMFalse"
     "MIN_CTAS_PER_SM1PDLFalsePDL_RELEASEFalsePIN_ENTRY_L_0"
 )
 OTHER_SYMBOL = SYMBOL.replace("PDLFalsePDL_RELEASEFalsePIN_ENTRY_L_0", "PDLTruePDL_RELEASETruePIN_ENTRY_LOA_0")  # another form of the same kernel
@@ -327,7 +327,7 @@ def test_the_report_of_a_run_whose_steps_are_replays():
     assert "all 314, and leave the same state: FAIL (first at step 61)" in _flat(" ".join(perf.screen(data)))
     python = perf.screen(_checkpoint_form())
     assert _line(python, "protocol").endswith("| launched from Python, not captured") and not any("the replayed steps are" in line for line in python)
-    assert any("launch overhead" in line for line in python) and perf.SCHEMA == "model-sample-performance/6"
+    assert any("launch overhead" in line for line in python) and perf.SCHEMA == "model-sample-performance/7"
     assert perf.REPLAYED_TRACED == 16 and "gpu_busy_replayed" in perf.DEFINITIONS
 
 
@@ -583,6 +583,152 @@ def _mode(monkeypatch, tmp_path, steps=6, requests=2, warmup=2, sequences=1, bud
 
 def _line(lines, start):
     return next(line for line in lines if line.startswith(start))
+
+
+def test_the_mode_on_route_prompt_pass_times_the_route_and_holds_its_passes(monkeypatch, capsys, tmp_path):
+    """``main()`` with ``--perf --prompt-route prompt-pass`` on the CPU, the seeded tiny model on the stand-ins.  Every request
+    of the mode feeds its prompt in prompt passes; the record of the session holds the steps behind the prompt, so the
+    judged positions are timed positions; behind the checks the run holds its passes against decode steps of the
+    reference stack; the screen and the file name the route, the parts and what serves a pass -- from the plan of the
+    pass -- and the run's class is ``orientation`` with the reason of the route.  That reason and the words ``not a
+    time to first token of record`` stay while one block of a pass is on a fallback row -- a kernel row beside
+    reference chains, a library call over a copy -- and go with the last such block.  A prompt of one token has no
+    pass: its pass check judged nothing and is written ``REPORTED``, never ``PASS``.  A pass that leaves one thing
+    wrong ends the run at the pass check: ``[00] FAIL``, nothing timed, no file."""
+    from model_samples import loop, perf
+    from model_samples.qwen_dense import QwenDense
+
+    calls, prompt_pass = [], QwenDense.prompt_pass
+
+    def counted(self, call, weights, state, ids, tokens):
+        calls.append(tokens)
+        return prompt_pass(self, call, weights, state, ids, tokens)
+
+    monkeypatch.setattr(QwenDense, "prompt_pass", counted)
+    events = []
+    sample = _sample_on_the_cpu(monkeypatch, events)
+    monkeypatch.chdir(tmp_path)
+    capsys.readouterr()
+    arguments = ["--perf", "--prompt-route", "prompt-pass", "--perf-steps", "6", "--perf-requests", "2", "--perf-warmup", "2"]
+    code = sample.main([*arguments, "--perf-report", "routed.json"])
+    out, err = capsys.readouterr()
+    lines = err.splitlines()
+    assert code == 0 and lines[-1] == "[00] PASS" and out == "", err[-4000:]
+    mode = _line(lines, "[00] performance mode: at most ")
+    assert mode.startswith("[00] performance mode: at most 32 decode steps of this stack in all: ") and 5 * 6 + 2 == 32, "a pass is no decode step"
+    assert "; a prompt of 26 tokens is fed as 26 tokens in front of each (route prompt-pass: a pass is no decode step); " in mode
+    banner = _line(lines, "[00] performance mode: the checked request (")
+    assert banner.startswith(
+        "[00] performance mode: the checked request (26 prompt tokens in prompt passes (26 tokens), the first new token, 6 forced steps), "
+    )
+    assert banner.endswith("the blocks at positions 26-31, the tokens; then the pass check: the prompt's passes against decode steps of the reference stack")
+    head = "checks (1 sequence, 6 steps replayed: 6 decode; blocks judged at steps 0-5 behind the prompt (positions 26-31); tokens on the first 6 steps; "
+    assert _line(lines, "checks (1 sequence, ") == head + "behind a prompt of 26 tokens fed as 26 tokens)"
+    at = lines.index("pass check (the whole prompt of 26 tokens; the passes of stack fe-cublas against decode steps of the reference stack)")
+    assert lines[at + 1] == "prompt passes against decode steps (1 sequence, a prompt of 26 tokens fed as 26 tokens; 2 layers)"
+    assert [line.rsplit("    ", 1)[-1] for line in lines[at + 2 : at + 9]] == ["PASS"] * 7, lines[at : at + 9]
+    # the checked request, its replay by the checks and by their reference, the pass check, the warm-up, two timed, the traced request
+    assert calls == [26] * 8, "one pass of 26 tokens per request, and per side of every check that feeds the prompt by the route"
+    report = lines.index("cuDNN Frontend model sample: decode performance report")
+    screen = lines[report:]
+    record = " ".join(line.strip() for line in screen[1:4])
+    assert (
+        record.startswith("record class          orientation, not a number of record: reduced model; ") and "blocks of a prompt pass on fallback rows" in record
+    )
+    assert "checks      blocks against the reference at positions 26-31: PASS" in screen
+    assert "            the prompt's passes against decode steps of the reference stack: PASS" in screen
+    first = screen.index(_line(screen, "time to first token   "))
+    said = " ".join(line.strip() for line in screen[first : first + 3])  # the line and what is wrapped under it
+    assert said.startswith("time to first token   reduced model: ") and said.endswith(
+        " ms for a 26-token prompt (route prompt-pass: 1 pass, 26 tokens; every block of a pass is a reference chain: no prefill kernel; "
+        "not a time to first token of record)"
+    ), said
+    assert all(len(line) <= 110 for line in screen[: first + 3])
+    data = json.loads((tmp_path / "routed.json").read_text())
+    prompt = data["protocol"]["prompt"]
+    assert (prompt["tokens"], prompt["route"], prompt["parts"]) == (26, "prompt-pass", "26 tokens")
+    chains = prompt["pass_blocks"]["chains"]  # the blocks of a pass by what serves them, from the plan of the pass: every one a reference chain
+    assert prompt["pass_blocks"] == {"kernels": [], "copies": [], "chains": chains} and len(chains) >= 3
+    assert (prompt["passes"], prompt["decode_steps"]) == (1, 0), "the tokens of the prompt and how many passes fed them: what a row of a chart reads"
+    assert data["record"]["class"] == "orientation" and data["record"]["reasons"][-1] == perf.PASS_FALLBACK_ROWS == "blocks of a prompt pass on fallback rows"
+    assert [judged["position"] for judged in data["checks"]["judged_positions"]] == [26, 27, 28, 29, 30, 31]
+    assert (data["checks"]["passes"]["verdict"], data["checks"]["passes"]["judged"]) == ("PASS", 7)
+    assert data["checks"]["passes"]["lines"][0].startswith("pass check (the whole prompt of 26 tokens; ")
+    assert (data["protocol"]["first_timed_position"], data["protocol"]["last_timed_position"], data["traced"]["first_position"]) == (26, 31, 26)
+    assert "the prompt on the run's route (decode-step: " in data["statistics"]["time_to_first_token"]["definition"]
+
+    def first_token(screen):
+        """The line of the time to first token of a screen with what is wrapped under it, as one line."""
+        at = screen.index(_line(screen, "time to first token   "))
+        more = next(index for index in range(at + 1, len(screen)) if not screen[index].startswith(" "))
+        return " ".join(line.strip() for line in screen[at:more])
+
+    # one block of a pass on a kernel row, every other on its chain: the sentence names both, and the time stays no figure of record.
+    # The block is on that row in the pass of 26 tokens that feeds the prompt, and on its chain in a full chunk -- a row for a range of
+    # row counts: the file and the screen say what served the pass that ran, where the plan of a full chunk says the chain of every block
+    one = {"kernels": chains[:1], "copies": [], "chains": chains[1:]}
+    served_by, planned = loop.served_by, {}
+
+    def of_the_part(plan):
+        return one if plan is planned.get(26) else served_by(plan)
+
+    def pass_plan(self, tokens, of_session=loop.Session.pass_plan):
+        planned[tokens] = of_session(self, tokens)
+        return planned[tokens]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(loop, "served_by", of_the_part)
+        patched.setattr(loop.Session, "pass_plan", pass_plan)
+        code = sample.main([*arguments, "--perf-report", "one_kernel.json"])
+    shown = capsys.readouterr().err.splitlines()
+    assert code == 0 and shown[-1] == "[00] PASS", "\n".join(shown[-12:])
+    mixed = json.loads((tmp_path / "one_kernel.json").read_text())
+    assert 26 in planned and mixed["protocol"]["prompt"]["parts"] == "26 tokens", "the prompt was fed in one pass of 26 tokens, on the plan of that part"
+    assert mixed["protocol"]["prompt"]["pass_blocks"] == one and mixed["record"]["reasons"][-1] == perf.PASS_FALLBACK_ROWS, mixed["record"]
+    named = f"of a pass a kernel serves {chains[0]}; a reference chain serves {', '.join(chains[1:])}"
+    caveat = "; not a time to first token of record)"
+    assert first_token(shown[shown.index("cuDNN Frontend model sample: decode performance report") :]).endswith(
+        f" ms for a 26-token prompt (route prompt-pass: 1 pass, 26 tokens; {named}{caveat}"
+    )
+    # the screen is the file's: the same file with a library call over a copy in the place of the kernel, and with a kernel row for every block
+    mixed["protocol"]["prompt"]["pass_blocks"] = {"kernels": [], "copies": chains[:1], "chains": chains[1:]}
+    named = (
+        f"of a pass no kernel serves a block; a library call over a copy of the weights serves {chains[0]}; a reference chain serves {', '.join(chains[1:])}"
+    )
+    assert first_token(perf.screen(mixed)).endswith(f"(route prompt-pass: 1 pass, 26 tokens; {named}{caveat}")
+    mixed["protocol"]["prompt"]["pass_blocks"] = {"kernels": chains, "copies": [], "chains": []}
+    assert first_token(perf.screen(mixed)).endswith(f"(route prompt-pass: 1 pass, 26 tokens; of a pass a kernel serves {', '.join(chains)})")
+    assert perf.passes_reason(mixed["protocol"]["prompt"]["pass_blocks"]) == "" and perf.passes_reason(one) == perf.PASS_FALLBACK_ROWS
+
+    # a prompt of one token: a decode step, no pass -- the pass check judged nothing, and neither the screen nor the file calls that a PASS
+    model_samples = importlib.import_module("model_samples")
+    with monkeypatch.context() as patched:
+        patched.setattr(model_samples.TextIO, "render_chat", lambda self, *arguments, **options: "7")
+        code = sample.main([*arguments, "--perf-report", "one_token.json"])
+    shown = capsys.readouterr().err.splitlines()
+    assert code == 0 and "pass check (the whole prompt of 1 token; the passes of stack fe-cublas against decode steps of the reference stack)" in shown
+    screen = shown[shown.index("cuDNN Frontend model sample: decode performance report") :]
+    reported = "REPORTED (a prompt of one token is a decode step: no pass to hold)"
+    assert _flat(" ".join(screen)).count(f"the prompt's passes against decode steps of the reference stack: {reported}") == 1
+    assert "the prompt's passes against decode steps of the reference stack: PASS" not in _flat(" ".join(screen))
+    held = json.loads((tmp_path / "one_token.json").read_text())
+    assert (held["checks"]["passes"]["verdict"], held["checks"]["passes"]["judged"]) == (reported, 0) and perf.NO_PASS == reported
+    assert (held["protocol"]["prompt"]["passes"], held["protocol"]["prompt"]["decode_steps"], held["protocol"]["prompt"]["parts"]) == (0, 1, "1 decode step")
+    assert " ms for a 1-token prompt (route prompt-pass: 1 decode step; every block of a pass is a reference chain: " in first_token(screen), "said once"
+
+    # a pass that leaves the final-norm rows of another token: the run ends at the pass check
+    def wrong(self, call, weights, state, ids, tokens):
+        result = prompt_pass(self, call, weights, state, ids, tokens)
+        state.pass_hidden.copy_(state.pass_hidden.roll(1, dims=1))
+        return result
+
+    monkeypatch.setattr(QwenDense, "prompt_pass", wrong)
+    code = sample.main([*arguments, "--perf-report", "wrong.json"])
+    failed = capsys.readouterr().err.splitlines()
+    assert code == 1 and failed[-1] == "[00] FAIL", "\n".join(failed[-14:])
+    assert [line[2:20].strip() for line in failed if line.endswith("    FAIL")] == ["last rows"], "the line of the item, and no other"
+    assert not (tmp_path / "wrong.json").exists() and "cuDNN Frontend model sample: decode performance report" not in failed, "nothing timed, no file"
+    assert not any(line.startswith("[00] performance mode: a warm-up request") for line in failed)
 
 
 def test_no_profiler_before_the_last_timed_request(monkeypatch, tmp_path):
@@ -895,6 +1041,15 @@ def _gpu_side(data, busy=80.0, term=True, host=40.0, stretch=5.0, why="", mean=4
     return data
 
 
+def _step_block(lines):
+    """The ``step`` block of a screen: the ``step`` line and the lines under it, up to the next line that has a label.
+    Where a figure must not stand under the ``step`` line, a test looks for its text here and not on the whole screen:
+    the lines above the block print the timings of the run the data was taken from, which can read as any figure."""
+    at = lines.index(_line(lines, "step  "))
+    under = next(index for index in range(at + 1, len(lines)) if not lines[index].startswith(" "))
+    return lines[at:under]
+
+
 def test_orientation_stands_in_the_rate_line():
     """While a run is orientation the class is on line 2 with every reason and inside the rate line; a reduced model prints
     no rate and prefixes every time; a controlled run -- every condition handed in as met -- prints neither."""
@@ -907,7 +1062,7 @@ def test_orientation_stands_in_the_rate_line():
     rate = _line(lines, "decode rate")
     assert rate.startswith("decode rate (orientation)   2.5  tokens/s per sequence   (") and " ms per token; 2 requests within " in rate
     assert not any(line.startswith("decode rate   ") for line in lines) and not any("reduced model:" in line for line in lines)
-    assert "with draft tokens     not run by this script (plain decode)" in lines
+    assert "with draft tokens     not timed by a plain run: --perf with --draft-tokens N times it, in a run of its own" in lines
     reduced = perf.screen(_data())
     assert "decode rate           not printed for a reduced model" in reduced and not any("tokens/s" in line for line in reduced)
     assert reduced[1] == "record class          orientation, not a number of record: reduced model; fallback rows present;"
@@ -941,7 +1096,7 @@ def test_the_step_line_says_what_was_not_measured():
     at = lines.index(_line(lines, "step  "))
     said = lines[at] + " " + lines[at + 1].strip()
     assert said == f"step                  400.000  ms at the 51 traced positions, 58 to 108; GPU busy not measured ({cut})"
-    assert _line(lines, "time to first token   ").endswith(" ms for a 58-token prompt (58 decode steps: this sample has no prefill kernel)")
+    assert _line(lines, "time to first token   ").endswith(" ms for a 58-token prompt (58 decode steps: route decode-step, no prefill kernel)")
     assert not any("launch overhead" in line or line.startswith(("note ", "per kernel, per step (")) for line in lines)
     one = perf.screen(_gpu_side(_checkpoint_form(traced={"steps": 1, "last_position": 58}), busy=None, why=cut))
     assert _line(one, "step  ").startswith("step                  400.000  ms at the traced position, 58; GPU busy not measured (the launch records ")
@@ -1046,7 +1201,7 @@ def test_file_strict_json_definitions_no_path(monkeypatch, tmp_path):
     assert data == json.loads(json.dumps(outcome.data)) and outcome.unwritten == ""
     sections = "schema kind written_utc report_file record model environment observation kernels protocol checks statistics raw traced per_kernel memory"
     sections += " startup text_path"
-    assert list(data) == sections.split() and data["schema"] == "model-sample-performance/6" and data["kind"] == "run"
+    assert list(data) == sections.split() and data["schema"] == "model-sample-performance/7" and data["kind"] == "run"
     assert "fingerprints" not in data and "report_text" not in data, "of later versions"
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", data["written_utc"]) and data["report_file"] == "report.json"
     assert str(tmp_path) not in text and os.sep + "home" + os.sep not in text and str(MODELS) not in text, "a file is named by its own name"
@@ -1099,6 +1254,20 @@ def test_file_strict_json_definitions_no_path(monkeypatch, tmp_path):
     missing = perf.write_report(str(tmp_path / "missing" / "r.json"), data)
     assert missing == "--perf-report r.json: No such file or directory"
     assert re.fullmatch(r"report-\d{8}T\d{6}Z\.json", perf.default_report_name())
+
+
+def _schema_6(data):
+    """The report file of the same run as the mode wrote it before a prompt could be fed in prompt passes, schema
+    ``model-sample-performance/6``: a ``protocol.prompt`` that names its tokens, its hash and its source and nothing of a
+    route, and ``checks`` without a pass check."""
+    import copy
+
+    older = copy.deepcopy(data)
+    older["schema"] = "model-sample-performance/6"
+    for name in ("route", "passes", "decode_steps", "parts", "pass_blocks"):
+        del older["protocol"]["prompt"][name]
+    del older["checks"]["passes"]
+    return older
 
 
 def _schema_5(data):
@@ -1187,9 +1356,9 @@ def test_a_file_of_another_schema_is_refused_in_one_sentence(monkeypatch, tmp_pa
 
     outcome, lines, events, _ = _mode(monkeypatch, tmp_path)
     data = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
-    assert list(data)[0] == "schema" and data["schema"] == perf.SCHEMA == "model-sample-performance/6"
+    assert list(data)[0] == "schema" and data["schema"] == perf.SCHEMA == "model-sample-performance/7"
     assert perf.screen(data) == perf.screen(outcome.data) and perf.screen(data)[0] in lines, "a file of this schema is rendered: the screen of its run"
-    refusal = "a report file of schema {} is not read by this version of the performance mode, which reads and writes 'model-sample-performance/6'"
+    refusal = "a report file of schema {} is not read by this version of the performance mode, which reads and writes 'model-sample-performance/7'"
 
     def refused(file):
         with pytest.raises(ValueError) as said:  # a KeyError is not one: it would pass through and fail the test
@@ -1198,12 +1367,18 @@ def test_a_file_of_another_schema_is_refused_in_one_sentence(monkeypatch, tmp_pa
 
     # the files of the versions before, each written and read back as a file: 18 sections and 16 statistics twice, and 17 and 10,
     # where the version before this one had 18 and 17 and this one has 18 and 18
-    fifth = _schema_5(data)
+    sixth = _schema_6(data)
+    fifth = _schema_5(sixth)
     third = _schema_3(fifth)
     second = _schema_2(third)
     older = _schema_1(second)
-    counts = [(len(file), len(file["statistics"])) for file in (older, second, third, fifth, data)]
-    assert counts == [(17, 10), (18, 16), (18, 16), (18, 17), (18, 18)]
+    counts = [(len(file), len(file["statistics"])) for file in (older, second, third, fifth, sixth, data)]
+    assert counts == [(17, 10), (18, 16), (18, 16), (18, 17), (18, 18), (18, 18)]
+    # the file of the version before this one: every section and every statistic of this version's, a prompt that names no route and
+    # no pass check -- this version would print it as a run on route decode-step that it cannot tell from one; refused by its name
+    assert list(sixth["protocol"]["prompt"]) == ["tokens", "sha256", "source"] and "passes" not in sixth["checks"] and list(sixth) == list(data)
+    assert perf.write_report(str(tmp_path / "schema_6.json"), sixth) == ""
+    assert refused(json.loads((tmp_path / "schema_6.json").read_text(encoding="utf-8"))) == refusal.format("'model-sample-performance/6'")
     assert perf.write_report(str(tmp_path / "schema_5.json"), fifth) == ""
     assert refused(json.loads((tmp_path / "schema_5.json").read_text(encoding="utf-8"))) == refusal.format("'model-sample-performance/5'")
     assert "gpu_busy_replayed" not in fifth["statistics"] and list(fifth) == list(data)
@@ -1218,7 +1393,7 @@ def test_a_file_of_another_schema_is_refused_in_one_sentence(monkeypatch, tmp_pa
     assert "per_kernel" not in older and "gpu_busy" not in older["statistics"], "and what it would look for"
     # the file that took launch overhead from three medians: every section, every statistic and every field name this version reads is
     # there, and the numbers behind three of them are others -- it is refused by its name, not rendered under this version's
-    as_two = _schema_2(_schema_5(data))
+    as_two = _schema_2(_schema_5(sixth))
     assert (len(as_two), len(as_two["statistics"]), list(as_two)) == (18, 17, list(data)) and perf.write_report(str(tmp_path / "as_two.json"), as_two) == ""
     was, now = as_two["statistics"]["launch_overhead"], data["statistics"]["launch_overhead"]
     assert set(now) - set(was) == {"label", "n", "median", "mean", "minimum", "maximum", "p90", "p99"} and not set(was) - set(now)
@@ -1390,7 +1565,7 @@ def _records(sites, start=0.0, us=4.3, period=0.01, also=()):
     names.update(
         {"cublaslt_fp8_gemm": NVJET_FP8, "fi_mm_fp4": FI_MM_FP4, "fi_decode_attention": FI_ATTENTION}
     )  # the exact kernels of the rows a library serves
-    names.update({kernel: pattern.pattern.lstrip("^") + "Cfg" for kernel, pattern in FAMILIES if pattern.pattern.startswith("^cudnn_kernel_frost_")})
+    names.update({kernel: pattern.pattern.lstrip("^") + "Cfg" for kernel, pattern in FAMILIES if pattern.pattern.startswith("^cudnn_kernel_cutlass_frost_")})
     records = []
 
     def launch(name, copy=False):
@@ -1603,10 +1778,13 @@ def test_step_equation_only_where_the_remainder_exceeds_gpu_busy():
         "                      (GPU busy from 51 traced steps, positions 58 to 108; median 240.000 ms;",
         "                      tracing lengthens a step by 5.0 %)",
     ]
-    assert not any(
-        line.startswith("note ") or "launch overhead 127" in line or "127.000" in line or "estimate" in line for line in bound
+    block = _step_block(bound)  # a bare figure is looked for under ``step``: the lines above print a run's own timings
+    assert not any(line.startswith("note ") or "launch overhead 127" in line or "estimate" in line for line in bound) and not any(
+        "127.000" in line for line in block
     ), "the remainder is in the file, not on the screen"
-    assert not any("remainders" in line or "125.000" in line for line in bound), "nor its median: no figure of it under a sentence that says not resolved"
+    assert not any("remainders" in line for line in bound) and not any(
+        "125.000" in line for line in block
+    ), "nor its median: no figure of it under a sentence that says not resolved"
     unresolved = _gpu_side(_checkpoint_form(), busy=240.0, term=False)["statistics"]["launch_overhead"]
     assert bound[at + 5].startswith("with draft tokens ") and (unresolved["remainder_ms"], unresolved["median"]) == (127.0, 125.0), "both are in the file"
     unformed = perf.screen(_gpu_side(_checkpoint_form(), stretch=None))
@@ -1819,9 +1997,11 @@ def test_one_stalled_step_moves_the_mean_and_not_the_median():
     for middle in (-3.5, 3.5, 125.0):  # whatever the file's median is, below zero or above: it is not printed under that sentence
         held = _gpu_side(_checkpoint_form(), busy=240.0, term=False, middle=middle)
         bound = perf.screen(held)
-        at = bound.index("                      launch overhead and host together: not resolved by this method")
-        assert bound[at + 1] == "                      (GPU busy from 51 traced steps, positions 58 to 108; median 240.000 ms;"
-        assert not any("remainders" in line or f"{abs(middle):.3f}" in line for line in bound) and held["statistics"]["launch_overhead"]["median"] == middle
+        block = _step_block(bound)  # the figure is looked for under ``step``: the lines above print a run's own timings
+        at = block.index("                      launch overhead and host together: not resolved by this method")
+        assert block[at + 1] == "                      (GPU busy from 51 traced steps, positions 58 to 108; median 240.000 ms;"
+        assert not any("remainders" in line for line in bound) and not any(f"{abs(middle):.3f}" in line for line in block)
+        assert held["statistics"]["launch_overhead"]["median"] == middle
     wide = _gpu_side(_data(), busy=123456.789, host=1234.567, mean=987654.321)  # a reduced model, six-digit values: no line wider than the screen
     assert max(len(line) for line in perf.screen(wide)) <= perf.WIDTH and sum("per-step remainders" in line for line in perf.screen(wide)) == 1
     wide = _gpu_side(_data(), busy=654321.789, term=False, host=1234.567, mean=987654.321)  # the same where the rest is not resolved: no such line
@@ -2319,10 +2499,10 @@ def test_dump_census_schema_3(monkeypatch, capsys, tmp_path):
 
 # ---------------------------------------------------------------------------------------------- the flags and main()
 def _sample_script(monkeypatch):
-    """The sample script as a module, for its own functions; what loading it changes in the process leaves with the test."""
-    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts samples/models and its own folder on the path
+    """The sample's program as a module, for its own functions; what loading it changes in the process leaves with the test."""
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    spec = importlib.util.spec_from_file_location("model_sample_qwen_dense_00_decode_perf", SCRIPT)
+    spec = importlib.util.spec_from_file_location("model_sample_run_perf", SCRIPT)
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
     return sample
@@ -2484,7 +2664,11 @@ def test_perf_main_on_cpu(monkeypatch, capsys, tmp_path):
     assert lines[named + 1] == "                      (every number, its definition, the protocol, the environment)"
     data = json.loads(written.read_text())
     assert data["checks"]["last_line"] == "[00] PASS" and data["model"]["name"] == "qwen_dense, reduced model" and data["protocol"]["stack"] == "fe-cublas"
-    assert data["protocol"]["prompt"] == {"tokens": 26, "sha256": data["protocol"]["prompt"]["sha256"], "source": "the seeded prompt"}
+    prompt = {"tokens": 26, "sha256": data["protocol"]["prompt"]["sha256"], "source": "the seeded prompt"}
+    assert (
+        data["protocol"]["prompt"] == {**prompt, "route": "decode-step", "passes": 0, "decode_steps": 26, "parts": None, "pass_blocks": None}
+        and data["checks"]["passes"] is None
+    )
     assert str(tmp_path) not in err and str(tmp_path) not in written.read_text()
     assert "[00] seeded weights: the output is not language; ids hash " in lines[-2] and lines[-3].startswith("[00] GPU memory: PyTorch peak ")
     # the same command again: a second file beside the first, or an ERROR that keeps the first (the name holds the second)

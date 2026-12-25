@@ -150,50 +150,12 @@ class IndexerTopKKernelVarlenDecode(IndexerTopKKernelVarlen):
             tie_break=tie_break,
             deterministic=deterministic,
             deterministic_ordering=deterministic_ordering,
+            large_occupancy=large_occupancy,
         )
         self.next_n = next_n
-        self.enable_multi_cta = enable_multi_cta
-        self.chunk_size_per_cta = chunk_size_per_cta
-        self.merge_blocks = merge_blocks
-        self.num_ctas_per_row = num_ctas_per_row
         self.enable_dynamic_multi_cta = enable_dynamic_multi_cta
         self.varlen_merge_input = varlen_merge_input
         self.num_sms = num_sms
-
-        if cutlass.const_expr(large_occupancy):
-            # tuned value, could be tuned further.
-            # reduce the smem usage and improve occupancy.
-            if self.max_num_cols >= 262144:
-                self.indexer_topk_smem_input_size = 4096
-            elif self.max_num_cols >= 131072:
-                self.indexer_topk_smem_input_size = 3072
-            elif self.max_num_cols >= 65536:
-                self.indexer_topk_smem_input_size = 2048
-            elif self.max_num_cols >= 32768:
-                self.indexer_topk_smem_input_size = 1024
-            elif self.max_num_cols >= 16384:
-                self.indexer_topk_smem_input_size = 1024
-            elif self.max_num_cols >= 8192:
-                self.indexer_topk_smem_input_size = 512
-            else:
-                self.indexer_topk_smem_input_size = 256
-
-            if cutlass.const_expr(self.max_num_cols > self.indexer_topk_smem_input_size):
-                self.enable_gmem_store = True
-            else:
-                self.enable_gmem_store = False
-
-            # set the number of threads per cta to 512.
-            if cutlass.const_expr(not self.merge_blocks):
-                self.num_threads_per_cta = 512
-            else:
-                # For merge_blocks, cap num_threads_per_cta so that the tile
-                # width (num_threads_per_cta * vec_size) does not exceed
-                # max_num_cols. Otherwise, out-of-bounds padding elements
-                # created by _fill_oob are counted in the radix histogram
-                # and may be selected as top-k candidates with invalid
-                # indices, causing incorrect results.
-                self.num_threads_per_cta = min(self.max_num_cols // self.vec_size, 512)
 
         # only used for debug info
         if cutlass.const_expr(debug):
@@ -549,6 +511,33 @@ class IndexerTopKKernelVarlenDecode(IndexerTopKKernelVarlen):
                     )
                 work_remaining = has_work
 
+    @cute.kernel
+    def _copy_all_columns(self, input_values, seqlen, output_indices, output_values, starts):
+        """Emit the valid interval and pad the rest when every column fits in K."""
+        row, _, _ = cute.arch.block_idx()
+        tidx, _, _ = cute.arch.thread_idx()
+        end = seqlen[row // self.next_n] - self.next_n + row % self.next_n + 1
+        start = starts[row] if cutlass.const_expr(starts is not None) else 0
+        length = end - start
+        # Large batches no longer need chunking for radix workspace indexing.
+        row64 = cutlass.Int64(row)
+        indices = output_indices[row64, None]
+        if cutlass.const_expr(self.return_val):
+            scores = input_values[row64, None]
+            values = output_values[row64, None]
+        for i in range(tidx, self.top_k, self.num_threads_per_cta):
+            if i < length:
+                col = start + i
+                indices[i] = col
+                if cutlass.const_expr(self.return_val):
+                    values[i] = scores[col]
+            else:
+                indices[i] = -1
+                if cutlass.const_expr(self.return_val):
+                    values[i] = self.dtype(-float("inf"))
+
+    _copy_all_columns.set_name_prefix("cudnn")
+
     @cute.jit
     def __call__(
         self,
@@ -570,9 +559,19 @@ class IndexerTopKKernelVarlenDecode(IndexerTopKKernelVarlen):
             self.enable_multi_cta and enable_persistent_dynamic_scheduling
         ), "enable_multi_cta and enable_persistent_dynamic_scheduling cannot both be True"
 
-        if cutlass.const_expr(starts is not None):
-            assert not (self.enable_multi_cta or self.merge_blocks or enable_persistent_dynamic_scheduling)
+        if cutlass.const_expr(starts is not None or extra_buffer is None):
+            assert not (
+                self.enable_multi_cta or self.merge_blocks or enable_persistent_dynamic_scheduling
+            ), "starts and zero-scratch Top-K require the single-CTA decode path"
         num_rows = input_values.shape[0]
+        if cutlass.const_expr(extra_buffer is None):
+            self._copy_all_columns(input_values, seqlen, output_indices, output_values, starts).launch(
+                grid=(num_rows, 1, 1),
+                block=(self.num_threads_per_cta, 1, 1),
+                stream=stream,
+            )
+            return
+
         # each cta processes one row of input.
         if cutlass.const_expr(self.enable_dynamic_multi_cta):
             blocks = (num_rows, self.num_ctas_per_row, 1)
@@ -586,7 +585,7 @@ class IndexerTopKKernelVarlenDecode(IndexerTopKKernelVarlen):
             tiled_copy,
             tiler_mn,
         ) = self._get_tiled_copy()
-        self.indexer_topk_kernel(
+        kernel_call = self.indexer_topk_kernel(
             input_values,
             indices,
             extra_buffer,
@@ -600,11 +599,11 @@ class IndexerTopKKernelVarlenDecode(IndexerTopKKernelVarlen):
             enable_persistent_dynamic_scheduling,
             min_blocks_per_mp,
             starts,
-        ).launch(
-            grid=blocks,
-            block=(tiled_copy.size, 1, 1),
-            stream=stream,
         )
+        if cutlass.const_expr(min_blocks_per_mp > 1):
+            kernel_call.launch(grid=blocks, block=(tiled_copy.size, 1, 1), min_blocks_per_mp=min_blocks_per_mp, stream=stream)
+        else:
+            kernel_call.launch(grid=blocks, block=(tiled_copy.size, 1, 1), stream=stream)
         return
 
 
@@ -695,6 +694,8 @@ def compile_topk_kernel(
     deterministic=False,
     deterministic_ordering="auto",
     has_starts=False,
+    *,
+    no_scratch=False,
 ):
     """The compiled kernel for this plan-time key, from the module cache.
 
@@ -720,6 +721,7 @@ def compile_topk_kernel(
         deterministic_ordering = "bitmap" if _sm103_deterministic_bitmap(bucketed_num_cols, top_k, large_occupancy) else "bitonic"
     deterministic_ordering = resolve_deterministic_ordering(bucketed_num_cols, deterministic, deterministic_ordering)
     assert not load_balance
+    assert not no_scratch or num_cols <= top_k
 
     key = (
         torch.cuda.current_device(),
@@ -735,18 +737,22 @@ def compile_topk_kernel(
         deterministic,
         deterministic_ordering,
         has_starts,
+        # Widths K and K+1 can share a bucket but require different scratch bindings.
+        no_scratch,
     )
     if key not in _compile_cache:
         n_rows = cute.sym_int()
         n_cols = cute.sym_int()
         n_batch = cute.sym_int()
         input_fake = cute.runtime.make_fake_compact_tensor(dtype, (n_rows, n_cols), stride_order=(1, 0), assumed_align=INPUT_ALIGN)
-        buffer_fake = cute.runtime.make_fake_compact_tensor(
-            cutlass.Int32,
-            (cute.sym_int(), cute.sym_int(), cute.sym_int()),
-            stride_order=(2, 1, 0),
-            assumed_align=32,
-        )
+        buffer_fake = None
+        if not no_scratch:
+            buffer_fake = cute.runtime.make_fake_compact_tensor(
+                cutlass.Int32,
+                (cute.sym_int(), cute.sym_int(), cute.sym_int()),
+                stride_order=(2, 1, 0),
+                assumed_align=32,
+            )
         seqlen_fake = cute.runtime.make_fake_compact_tensor(
             cute.Int32,
             (n_batch,),
@@ -781,6 +787,22 @@ def compile_topk_kernel(
             deterministic_ordering=deterministic_ordering,
         )
 
+        device_cap = tuple(torch.cuda.get_device_capability())
+        target_min_blocks = 1
+        if large_occupancy and device_cap not in _SM120_FAMILY_ARCH:
+            idx_b = indexer_topk_func.index_type.width // 8
+            est_smem = (
+                (indexer_topk_func.radix + 1) * 4
+                + indexer_topk_func.indexer_topk_max_k * idx_b
+                + indexer_topk_func.num_buffer_smem_input_idx * indexer_topk_func.indexer_topk_smem_input_size * idx_b
+                + (((bucketed_num_cols + 31) // 32) * 4 if indexer_topk_func.use_deterministic_bitmap else 0)
+                + 2048
+            )
+            if est_smem <= 57 * 1024:
+                target_min_blocks = 4
+            elif est_smem <= 76 * 1024:
+                target_min_blocks = 3
+
         # Compile the kernel
         compiled_kernel = cute.compile(
             indexer_topk_func,
@@ -793,11 +815,11 @@ def compile_topk_kernel(
             output_values_fake,
             stream=fake_stream,
             enable_persistent_dynamic_scheduling=load_balance,
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=target_min_blocks,
             starts=starts_fake,
             # Qualify standalone Top-K on SM120 / SM121 without enabling unrelated
             # DSA kernels through the shared architecture/support map.
-            options=compile_options(gpu_arch=_SM120_FAMILY_ARCH.get(tuple(torch.cuda.get_device_capability()))),
+            options=compile_options(gpu_arch=_SM120_FAMILY_ARCH.get(device_cap)),
         )
         _compile_cache[key] = compiled_kernel
     return _compile_cache[key]
@@ -815,12 +837,11 @@ def launch_topk_kernel(
 ):
     """Launch on the TVM-FFI environment stream (torch's current stream).
 
-    ``out_indices`` / ``out_values`` and the int32 radix scratch ``buffer`` of shape
-    ``(num_rows, buffer_numbers, num_cols)`` are the caller's (R2); nothing is
-    allocated here.
+    The caller owns the outputs and any int32 radix scratch (R2). ``buffer``
+    has shape ``(num_rows, buffer_numbers, num_cols)`` when scratch is required.
     """
     num_rows, num_cols = input_values.shape
-    elems_per_row = buffer.shape[1] * num_cols
+    elems_per_row = buffer.shape[1] * num_cols if buffer is not None else 0
     int32_max = (1 << 31) - 1
 
     if num_rows * elems_per_row <= int32_max:

@@ -32,6 +32,8 @@ def padded_head_dims(d_qk: int, d_v: int) -> "tuple[int, int] | None":
     d_v_pad = padded_head_dim(d_v)
     if d_qk_pad is None or d_v_pad is None:
         return None
+    # A value head wider than the query head computes on the equal geometry of the value width: Q / K zero-fill up to it.
+    d_qk_pad = max(d_qk_pad, d_v_pad)
     # Unequal dims must both be multiples of 64 (one smem swizzle).
     if d_v_pad != d_qk_pad:
         d_v_pad = max(d_v_pad, 64)
@@ -70,6 +72,8 @@ class TemplateParams:
     dbias_present: bool = False
     bias_is_fp32: bool = False
     dbias_is_fp32: bool = False
+    # attn_scale <= 0: the fused kernel selects 0 for a masked logit after exp2 instead of scaling a -inf.
+    signed_scale: bool = False
 
 
 def validate_params(params: TemplateParams) -> None:

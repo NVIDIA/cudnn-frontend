@@ -146,6 +146,7 @@ def silu_margin(x: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_constants_of_the_spellings():
     """The two constants a rendering carries: the SiLU block multiplies by fp32(-log2 e) = ``0xBFB8AA3B``; the chain by fp32(1/6)
     = ``0x3E2AAAAB`` (and the probe's four-statement reference uses the same multiplier)."""
@@ -156,6 +157,7 @@ def test_constants_of_the_spellings():
     assert E2M1_MAX_RCP_BITS == SIXTH_BITS == struct.unpack("<I", struct.pack("<f", 1.0 / 6.0))[0]
 
 
+@pytest.mark.cpu_only_test
 def test_e4m3_pair_twin_on_its_rounding_corners():
     """What ``(byte, value)`` means, pinned on the host twin the device cell compares with: zero up to ``2^-10`` (a tie that
     rounds to the even code, zero), the smallest code from the next fp32 value, ties to the even code, saturation at 448 for
@@ -183,6 +185,7 @@ def test_e4m3_pair_twin_on_its_rounding_corners():
     assert byte.tolist() == [0x80, 0x80] and _bits(value).tolist() == [-(1 << 31)] * 2  # the zero code keeps the sign: -0.0
 
 
+@pytest.mark.cpu_only_test
 def test_chain_association_is_observable():
     """``scale * (amax * fp32(1/6))`` and ``(scale * amax) * fp32(1/6)`` are two functions: at each of the scales searched some
     bf16 block maxima round to two different codes.  The pairs feed the device cell, which then proves the association."""
@@ -211,6 +214,7 @@ def _render(tmp_path, arch):
     return proc
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_107a"])
 def test_rendering_of_every_helper(tmp_path, arch):

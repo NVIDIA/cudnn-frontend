@@ -14,8 +14,8 @@ qualify:
   ``cudnn.norm.block_scale`` serves;
 - RMSNorm forward graphs that request the ``BATCH_INVARIANT`` numerical note, which only python engines serve, over
   rows the backend may not lay out, such as rows sliced from wider rows or the per-head rows of a fused QKV
-  projection, with or without a residual add into X (its sum stored, or kept in FP32 and stored by an identity), and
-  with or without a scale or quantization of Y and an identity that stores a copy of Y.
+  projection, with or without a residual add into X (its sum stored, or kept in FP32 and stored by an identity), a
+  scale of ``1 + gamma``, a scale or quantization of Y and an identity that stores a copy of Y.
 
 Every other norm graph keeps the classic validation, in which ``validate()`` raises the backend's rejection.
 """
@@ -47,14 +47,17 @@ def _validate_block_scaled(graph) -> bool:
 
 def _validate_batch_invariant_rmsnorm(graph) -> bool:
     """An RMSNorm forward that requests the ``BATCH_INVARIANT`` note, with a scale over trailing normalized axes and a
-    phase the C++ node accepts. Extended affine and block-scaled graphs follow their own rules alone."""
+    phase the C++ node accepts. Adaptive scales follow the extended affine rule alone, but a scale of ``1 + gamma``
+    the extended affine rule declines (with a residual add, a quantized Y or rows it does not lay out) qualifies here;
+    so do quantizations of Y the block-scale rule declines, since the batch-invariant engine serves them, but a
+    quantization of another tensor does not."""
     if not graph._requires_batch_invariant:
         return False
     from .norm.config_sm100 import NormVariant
-    from .norm.graph_analyzer import _norm_node, analyze, rowwise_axes_mismatch
+    from .norm.graph_analyzer import _norm_node, analyze, quantize_coverage_mismatch, rowwise_axes_mismatch
 
     facts = analyze(graph)
-    if facts is None or facts.invalid or facts.extended_affine or facts.quantize_nodes:
+    if facts is None or facts.invalid or facts.adaptive or quantize_coverage_mismatch(facts) is not None:
         return False
     if facts.variant != NormVariant.RMS_NORM or facts.phase != "fprop" or facts.scale_t is None or rowwise_axes_mismatch(facts) is not None:
         return False

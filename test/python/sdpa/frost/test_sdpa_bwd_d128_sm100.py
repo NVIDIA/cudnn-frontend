@@ -43,6 +43,7 @@ def _reason(monkeypatch, cc=(10, 0), **kw):
     return None if None in reasons else reasons[0]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw",
     [
@@ -56,24 +57,26 @@ def _reason(monkeypatch, cc=(10, 0), **kw):
         dict(dt=torch.float16, hq=4, hkv=2, use_deterministic_algorithm=True),
         dict(sq=1, skv=65),
         dict(sq=257, skv=129),
+        dict(sink=True),
+        dict(sink=True, hq=4, hkv=2, use_deterministic_algorithm=True),
+        dict(d=64, hq=4, hkv=2),
     ],
 )
 def test_dense_graph_accepts(monkeypatch, kw):
     assert _reason(monkeypatch, **kw) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,token",
     [
         (dict(d=32), "D"),
         (dict(d_v=64), "D_QK"),
         (dict(use_causal_mask_bottom_right=True), "bottom-right"),
-        (dict(d=64, hq=4, hkv=2), "dense MHA"),
         (dict(thd=True, use_causal_mask=True, diagonal_band_left_bound=64), "dense MHA"),
         (dict(diagonal_band_right_bound=8), "right-band"),
         (dict(padded=True), "padding mask"),
         (dict(bias=True), "bias"),
-        (dict(sink=True), "Sink"),
         (dict(hq=4, hkv=2, use_deterministic_algorithm=True, scale=-0.125), "positive"),
         (dict(thd=True, use_deterministic_algorithm=True), "deterministic"),
     ],
@@ -83,6 +86,7 @@ def test_dense_graph_declines(monkeypatch, kw, token):
     assert reason is not None and token.lower() in reason.lower(), reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("port", ["q", "k", "dq", "dv"])
 def test_padded_bshd_port_is_declined(monkeypatch, port):
     from cudnn.sdpa import graph_analyzer as ga
@@ -101,6 +105,7 @@ def test_padded_bshd_port_is_declined(monkeypatch, port):
     assert reason is not None and "compact BSHD" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_strided_stats_is_declined(monkeypatch):
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.bwd.engines import mismatch
@@ -111,6 +116,7 @@ def test_strided_stats_is_declined(monkeypatch):
     assert "stats" in mismatch(_spec().capabilities, ga.analyze(graph)).lower()
 
 
+@pytest.mark.cpu_only_test
 def test_older_extension_declines_before_compilation(monkeypatch):
     from cudnn import _pybind_module
     from cudnn.frost import device
@@ -123,6 +129,7 @@ def test_older_extension_declines_before_compilation(monkeypatch):
         api.check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,token",
     [

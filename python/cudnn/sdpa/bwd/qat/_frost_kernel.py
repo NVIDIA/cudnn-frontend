@@ -1373,7 +1373,7 @@ def _kernel(
         )
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # === Warp functions ========================================================
@@ -2160,6 +2160,13 @@ def _tmaldg_warp(
         for _qs in cutlass.range_constexpr(STAGES_Q_DK):
             bars.mb_qdk_empty[qdk_empty_state.idx].wait(qdk_empty_state.phase)
             qdk_empty_state = advance(qdk_empty_state, STAGES_Q_DK)
+        # The leader MMA multicasts the last tile's K/V release after mb_dk_ready,
+        # so the follower must not exit before it lands in its SMEM.
+        for _s in cutlass.range_constexpr(CFG.STAGES_KV):
+            bars.mb_k_empty[k_empty_state.idx].wait(k_empty_state.phase)
+            k_empty_state = advance(k_empty_state, CFG.STAGES_KV)
+            bars.mb_v_empty[v_empty_state.idx].wait(v_empty_state.phase)
+            v_empty_state = advance(v_empty_state, CFG.STAGES_KV)
 
 
 @cute.jit

@@ -4,6 +4,8 @@
 """Fixed half single-Q body with D64/D128 and D192 geometry variants."""
 
 from dataclasses import dataclass, replace
+
+from cudnn import data_type
 from ..d192_half_contract import in_domain as in_d192_domain
 from ..small_half_contract import in_domain as in_small_domain
 
@@ -67,8 +69,8 @@ class Geometry:
 
     @property
     def pack_gqa_requires_divisible(self):
-        # The D128 flavor packs the whole group when it fits the Q tile; the rows past (128 // G) * G stay dead.
-        return self.d_flavor != 128
+        # The D64 and D128 flavors pack the whole group when it fits the Q tile; the rows past (128 // G) * G stay dead.
+        return self.d_flavor not in (64, 128)
 
     def canonical_knobs(self, knobs):
         return replace(
@@ -100,11 +102,13 @@ class Geometry:
 def small_geometry(facts, knobs, *, d_flavor=None):
     """Local geometry of an already-selected single-Q implementation."""
     d_flavor = (64 if max(facts.d_qk, facts.d_v) <= 64 else 128) if d_flavor is None else d_flavor
-    early_q = facts.device_cc in ((10, 0), (10, 3)) and (not facts.thd or (facts.device_cc == (10, 0) and d_flavor == 128 and (knobs.split_kv or 1) > 1))
+    split_on = knobs is not None and (knobs.split_kv or 1) > 1
+    ragged_q = bool(facts.thd and facts.has_paged_kv and facts.s_q == 1)
+    early_q = facts.device_cc in ((10, 0), (10, 3)) and (not facts.thd or (facts.device_cc == (10, 0) and d_flavor == 128 and split_on))
     # K/V side scales (NVFP4 block scales, per-key scales) keep the compile-time split count: _host_split binds no scale pointers.
     side_scales = facts.kv_block_descale_k_t is not None or facts.kv_descale_token_head
-    runtime_split = facts.device_cc in ((10, 0), (10, 3)) and facts.thd and d_flavor == 128 and (knobs.split_kv or 1) > 1 and not side_scales
-    device_split = runtime_split and bool(knobs.split_kv_runtime)
+    runtime_split = facts.device_cc in ((10, 0), (10, 3)) and facts.thd and not ragged_q and d_flavor == 128 and split_on and not side_scales
+    device_split = runtime_split and bool(knobs is not None and knobs.split_kv_runtime)
     return Geometry(d_flavor=d_flavor, head_dim=128, early_q=early_q, runtime_split=runtime_split, device_split=device_split)
 
 
@@ -113,6 +117,12 @@ def mismatch(facts, knobs):
         return "half single-Q requires supported dtypes and a D32/D64/D128 or D192/V128 covering geometry on SM100/SM103"
     if facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp:
         return "half single-Q has no bias, KV-mask or score-output stores"
+    if facts.has_paged_kv and facts.page_size < 8:
+        # The gather stage writes whole 128-element FP16 / BF16 rows.
+        if (facts.d_qk, facts.d_v) != (128, 128):
+            return "half single-Q gathers pages below 8 keys on the D128 tile only"
+        if facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
+            return "half single-Q gathers pages below 8 keys for FP16 / BF16 K/V only"
     if knobs is not None:
         if knobs.cga not in (None, 1) or knobs.tile_m not in (None, 128) or knobs.tile_n not in (None, 128):
             return "half single-Q requires a 128x128 physical tile and TILE_CGA_M=1"

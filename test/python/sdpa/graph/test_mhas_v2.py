@@ -439,51 +439,65 @@ def test_sdpa_ragged_decode_stats(cudnn_handle, request, dtype, offset_dtype, us
     graph.validate()
     graph.build_operation_graph()
     graph.create_execution_plans([cudnn.heur_mode.A])
-    # Pin a backend plan: a FROST pass cannot prove this native codegen regression.
+    # Pin backend plans: a FROST pass cannot prove this native codegen regression.
     backend_plans = [i for i in range(graph.get_execution_plan_count()) if is_backend_engine(graph.get_engine_and_knobs_at_index(i)[0])]
     if not backend_plans:
         pytest.skip("no unified backend plan on this device")
-    graph.select_plan(backend_plans[0])
     graph.check_support()
-    print("Ragged Stats backend plan:", graph.get_plan_name_at_index(backend_plans[0]))
-    selected_engine, _ = graph.get_engine_and_knobs_at_index(backend_plans[0])
-    if torch.cuda.get_device_capability() == (10, 7) and s_q == 1 and selected_engine in (10, 18):
-        # NVBug 6813175 affects the native 10X/107 engines (global indices 10/18): their ragged
-        # decode codegen emits a TMEM Stats round-trip wider than the ISA allows. The heuristic
-        # may instead select the working eng8 plan; that must run without this marker. A native
-        # 10/18 plan that builds successfully remains a strict XPASS so its fix is noticed.
+    # The native 10X/107 decode emitters (global indices 10/18) fail NVRTC on ragged s_q == 1 before
+    # cuDNN 9.29 (NVBug 6813175). The heuristic usually ranks eng8 first for decode, so on fixed
+    # backends the native plans are run explicitly.
+    native = [i for i in backend_plans if graph.get_engine_and_knobs_at_index(i)[0] in (10, 18)]
+    plans = backend_plans[:1]
+    if s_q == 1 and cudnn.backend_version() >= 92900:
+        plans += [i for i in native if i not in plans]
+        if torch.cuda.get_device_capability() in ((10, 0), (10, 7)):
+            assert native, "no native 10X/107 plan offered for ragged decode"
+    elif s_q == 1 and plans[0] in native:
         request.node.add_marker(
             pytest.mark.xfail(
                 strict=True,
                 raises=cudnn.cudnnGraphNotSupportedError,
-                reason="Selected native 10X/107 ragged-decode plan fails NVRTC (NVBug 6813175)",
+                reason="cuDNN < 9.29: native 10X/107 ragged-decode plan fails NVRTC (NVBug 6813175)",
             )
         )
-    graph.build_plans()
-    workspace = torch.empty(graph.get_workspace_size(), dtype=torch.uint8, device="cuda")
-    torch.cuda.synchronize()  # Inputs were created on the torch stream; the fixture handle owns another stream.
-    graph.execute(pack, workspace, handle=cudnn_handle)
-    torch.cuda.synchronize()
 
     # Independent fp64 reference; check O as well as every q head's Stats.
     kv_start = 0
-    stats_refs = []
+    o_refs, stats_refs = [], []
     for batch, kv_len in enumerate(kv_lengths):
         q_ref = q_gpu[batch * s_q : (batch + 1) * s_q].double().transpose(0, 1)
         k_ref = k_gpu[kv_start : kv_start + kv_len].double().transpose(0, 1).repeat_interleave(h_q // h_kv, dim=0)
         v_ref = v_gpu[kv_start : kv_start + kv_len].double().transpose(0, 1).repeat_interleave(h_q // h_kv, dim=0)
         scores = (q_ref @ k_ref.transpose(-1, -2)) * d**-0.5
-        o_ref = (scores.softmax(-1) @ v_ref).transpose(0, 1).to(dtype)
-        torch.testing.assert_close(o_gpu[batch * s_q : (batch + 1) * s_q], o_ref, atol=5e-3, rtol=1e-2)
+        o_refs.append((scores.softmax(-1) @ v_ref).transpose(0, 1).to(dtype))
         stats_refs.append(scores.logsumexp(-1).float().unsqueeze(-1))
         kv_start += kv_len
+
+    stats_failures = []
+    for index in plans:
+        name = graph.get_plan_name_at_index(index)
+        print("Ragged Stats backend plan:", name)
+        o_gpu.fill_(float("nan"))
+        stats_gpu.fill_(float("nan"))
+        graph.build_plan_at_index(index)
+        workspace = torch.empty(max(graph.get_workspace_size_plan_at_index(index), 1), dtype=torch.uint8, device="cuda")
+        torch.cuda.synchronize()  # Inputs were created on the torch stream; the fixture handle owns another stream.
+        graph.execute_plan_at_index(pack, workspace, index, handle=cudnn_handle)
+        torch.cuda.synchronize()
+        for batch, o_ref in enumerate(o_refs):
+            torch.testing.assert_close(o_gpu[batch * s_q : (batch + 1) * s_q], o_ref, atol=5e-3, rtol=1e-2, msg=lambda m: f"{name}: {m}")
+        try:
+            torch.testing.assert_close(stats_gpu, torch.stack(stats_refs), atol=1e-4, rtol=1e-4)
+        except AssertionError as e:
+            stats_failures.append(f"{name}: {e}")
 
     # Known issue on older backends (NVBug 6783545). Register only AFTER all O
     # checks, so an unrelated plan/build/output failure is never an expected failure.
     # A backport to an older version is an XPASS that asks us to retire this marker.
     if cudnn.backend_version() < 92700 and s_q == 1 and h_q > h_kv and ragged_stats:
         request.node.add_marker(pytest.mark.xfail(strict=True, raises=AssertionError, reason="cuDNN < 9.27: ragged decode GQA Stats (NVBug 6783545)"))
-    torch.testing.assert_close(stats_gpu, torch.stack(stats_refs), atol=1e-4, rtol=1e-4)
+    assert not stats_failures, "\n".join(stats_failures)
 
 
 # fmt: off
@@ -1126,6 +1140,7 @@ def test_sdpa_random_fwd_ragged_L0(env_info, test_no, request, cudnn_handle):
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("side,seq_lens,minimum,default_capacity", [
     ("q", [], 256, 320),
@@ -1153,6 +1168,7 @@ def test_ragged_capacity_uses_effective_seq_lens(side, seq_lens, minimum, defaul
         cfg.fill_derived_fields()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_ragged_stride_gaps_stable_under_stride_overrides():
     """The seeded per-tensor token and head gaps must not depend on which strides
@@ -1265,6 +1281,7 @@ def test_sdpa_physical_origins_backend_L0(request, cudnn_handle):
     _exec_physical_origin_case(cfg, request, cudnn_handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_physical_origin_pack_reference_and_repro():
     """A wrong compact interpretation must disagree even in the host oracle."""
@@ -1290,6 +1307,7 @@ def test_physical_origin_pack_reference_and_repro():
         assert torch.isnan(packed[~live]).all(), port
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("port", ["q", "k", "v", "o", "stats"])
 def test_physical_origin_capacity_covers_each_port(port):
@@ -1303,6 +1321,7 @@ def test_physical_origin_capacity_covers_each_port(port):
     assert getattr(cfg, field) >= cfg.ragged_origin_rows[port][-1]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("rows", [[0, 16, 192, 224], [0, 64, 160], [0, -1, 160, 224]])
 def test_physical_origin_rejects_invalid_storage(rows):
@@ -1317,7 +1336,7 @@ def test_physical_origin_rejects_invalid_storage(rows):
 # [.., 2|3, H, D] K/V or QKV records, token-major Stats. Each case runs EVERY offered plan with the opt-in FROST rows
 # on (exec_sdpa_every_plan): a wrong row behind a non-default plan is still reachable through autotuning or a pin.
 _TE_LENS = ([33, 65, 17], [47, 147, 80])
-_TE_LAYOUT_IDS = ["sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bshd_bsh2d", "sbhd_sbh2d", "bs3hd", "sb3hd", "bsh3d", "sbh3d", "thd", "thd_t2hd", "thd_t3hd", "thd_th2d", "th3d"]
+_TE_LAYOUT_IDS = ["bshd", "sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bshd_bsh2d", "sbhd_sbh2d", "bs3hd", "sb3hd", "bsh3d", "sbh3d", "thd", "thd_t2hd", "thd_t3hd", "thd_th2d", "th3d"]
 
 
 def _te_ragged(layout):
@@ -1399,6 +1418,7 @@ def _run_te_case(cfg, request, cudnn_handle, monkeypatch):
     exec_sdpa_every_plan(cfg, request, cudnn_handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("layout", [name for name in _TE_LAYOUT_IDS if name not in ("thd",)])
 def test_te_layout_strides_are_views_of_fused_buffers(layout):
@@ -1422,6 +1442,7 @@ def test_te_layout_strides_are_views_of_fused_buffers(layout):
         assert te_natural_view(layout, declared).shape == natural.shape and te_natural_view(layout, declared).stride() == natural.stride(), name
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("seed", range(16))
 def test_padded_origin_rows_differ_from_length_prefix(seed):
@@ -1508,8 +1529,8 @@ def test_sdpa_te_thd_head_dims_L1(dtype, d_qk, d_v, h_q, h_kv, mask, train, requ
 @pytest.mark.L1
 @pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
 @pytest.mark.parametrize("scale", ["const", "runtime"])
-@pytest.mark.parametrize("layout", ["bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "bsh3d"])
-@pytest.mark.parametrize("d", [64, 256, 512])
+@pytest.mark.parametrize("layout", ["bshd", "sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "bsh3d"])
+@pytest.mark.parametrize("d", [64, 128, 256, 512])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
 def test_sdpa_te_dense_head_dims_L1(dtype, d, layout, scale, train, request, cudnn_handle, monkeypatch):
     """TE's dense graphs on interleaved records across head dims, bound as TE binds them (natural shape)."""
@@ -3438,6 +3459,7 @@ def test_sdpa_fwd_dense_mtp_decode_tile_sink_keyless_rows_frost_L0(env_info, req
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
 def test_sdpa_thd_batch_stride_int32_overflow_L0(env_info, request, cudnn_handle):
     """Packed-THD decode whose whole-buffer size exceeds INT32_MAX elements.
 
@@ -3451,8 +3473,9 @@ def test_sdpa_thd_batch_stride_int32_overflow_L0(env_info, request, cudnn_handle
     128 heads x d_qk=192 x 90,800 packed KV tokens = 2.23e9 > 2^31. K alone is
     4.4 GiB -- that size is the bug's precondition, not a knob.
     """
-    if torch.cuda.get_device_properties(0).total_memory < 16 * 2**30:
-        pytest.skip("needs a >4 GiB packed K buffer (plus V and reference)")
+    # Peak is about 8.4 GiB. Other processes on the card (CUDA contexts, other pipelines) can still hold memory.
+    if torch.cuda.mem_get_info()[0] < 10 * 2**30:
+        pytest.skip("needs 10 GiB free: a >4 GiB packed K buffer plus V and reference")
     seq_len_kv = [11400] * 4 + [11300] * 4  # 90,800 tokens; each K token is 128*192 elements
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
     test.cfg = ExecConfig(
@@ -4322,7 +4345,8 @@ def test_sdpa_fwd_paged_thd_sink_cc107_half_L0(env_info, test_no, request, cudnn
     test.showConfig(test_no, request)
     with _must_run(request):
         _exec_cc107(test, request, cudnn_handle, "half")
-    if cfg.with_sink_token and cfg.left_bound is not None and not request.config.option.dryrun:
+    # A random-plan draw (cfg.plan_pin) serves its own knobs; only the heuristic walk owes an unsplit plan here.
+    if cfg.with_sink_token and cfg.left_bound is not None and not cfg.plan_pin and not request.config.option.dryrun:
         assert frost_routing.LAST_PLAN[1].split_kv in (None, 1), frost_routing.LAST_PLAN
 
 
@@ -4919,7 +4943,7 @@ _P6A_DECLINES = {
     "d192x128_pools": (dict(d=192, d_v=128), "d128, d256 kernel flavors only"),
     "d512_pools": (dict(d=512, d_v=512), "d128, d256 kernel flavors only"),
     "sf_o_over_pools": (dict(sf_o=True), "block-scaled O"),
-    "d64": (dict(d=64), "exact native shapes"),  # control: green before and after
+    "d64": (dict(d=64), "d128, d256 kernel flavors only"),  # 20565 serves dense D64 only
     "bhsd_queries": (dict(bhsd_q=True, s_q=4), None),  # native-layout positive control
     "prefolded_scale": (dict(prefolded=True), "paged-KV kernel bodies"),  # control
 }
@@ -5960,7 +5984,7 @@ _P1_DECLINE_CASES = {  # id: (graph kwargs, expectation, the row's reason -- unr
     "paged_page64":  (dict(page=64, sq=8),                 "decline",      _P1_ROW_PAGE),  # pools page in 128-row atoms: 64 declines on the row AND the backend
     "paged_page128": (dict(page=128, sq=8),                "frost",        _P1_ROW_PAGE),  # P6a: the row serves page-128 F8_128x4 pools with dense queries
     "thd":           (dict(thd=True),                      "frost_absent", _P1_ROW_THD_LEG),  # d128 THD: the THD-shape clause (d256 only since #1488); the backend may plan it and NaNs / hangs at execute, so never executed
-    "d64":           (dict(d=64, dv=64),                   "frost_absent", _P1_ROW_EXACT),
+    "d64":           (dict(d=64, dv=64),                   "frost",        None),  # 20565's D64 flavor
     "d200":          (dict(d=200, dv=200),                 "frost_absent", _P1_ROW_EXACT),
     "sq1_bhsd":      (dict(sq=1, bshd=False, stats=False), "frost",        None),  # native layout, backend remains guarded
     "sq1_unaligned_k": (dict(sq=1, stats=False, unaligned_k=True), "guard", _P1_ROW_LAYOUT),  # both the native row and the backend (guarded or not) decline

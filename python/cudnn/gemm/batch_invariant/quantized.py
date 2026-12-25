@@ -14,6 +14,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 
+from cudnn._device import device_info
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import device_context
 
@@ -159,6 +160,14 @@ class _Compiled:
 
 def build(op, device):
     m, n, k, batch = op.m, op.n, op.k, op.batch
+    if device_info(device).compute_capability == (9, 0):
+        from ._sm90.launch import build as build_sm90
+        from ._sm90.schedule import sm90_schedule
+
+        cfg = sm90_schedule(m, n, k, device, op.in_fmt)
+        out_fmt = {"fp16": "f16"}.get(op.out_fmt, op.out_fmt)
+        steps = (op.a_batch_stride, op.b_batch_stride, op.out_batch_stride * 2)
+        return build_sm90(m, n, k, op.lda, "k", False, cfg.chunks, cfg.tile, cfg.max_active_clusters, device, out_fmt, op.in_fmt, batch, steps)
     grid = schedule_for(op, device)
     fmt, chunks = grid.fmt, grid.chunks
     out_fmt = {"fp16": "f16", "fp32": "f32"}.get(op.out_fmt, op.out_fmt)

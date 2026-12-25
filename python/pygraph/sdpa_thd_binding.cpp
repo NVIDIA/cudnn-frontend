@@ -261,10 +261,13 @@ class SdpaThdBinder {
         page_size_ = paged_ ? integer(spec, "page_size") : 0;
         if (paged_ && page_size_ <= 0) invalid("page_size must be positive for a paged plan");
         // K / V side scales, bound per call: NVFP4 (K / V bind as packed bytes, two values each, plus E4M3 block
-        // scales) or per-(token, KV head) FP32 scales over FP8 K / V. The kernel addresses them through the page table.
+        // scales) or per-(token, KV head) FP32 scales over FP8 K / V. Paged: the kernel addresses them through the page
+        // table; ragged (per-key scales only): through K's and V's token origins.
         kv_pack_     = py::hasattr(spec, "nvfp4_kv") && py::cast<bool>(spec.attr("nvfp4_kv")) ? 2 : 1;
         side_scales_ = kv_pack_ == 2 || (py::hasattr(spec, "kv_scale_th") && py::cast<bool>(spec.attr("kv_scale_th")));
-        if (side_scales_ && (quantized_ || !paged_)) invalid("THD K/V side scales bind a half plan over paged K/V");
+        if (side_scales_ && (quantized_ || (!paged_ && kv_pack_ == 2)))
+            invalid(
+                "THD K/V side scales bind a half plan: NVFP4 over paged K/V, per-key scales over paged or ragged K/V");
         // The per-row key mask (padded (B, 1, S_q_max, W) int32 words), bound per call like the side scales.
         key_mask_ = py::hasattr(spec, "has_key_mask") && py::cast<bool>(spec.attr("has_key_mask"));
         if (key_mask_ && quantized_) invalid("a THD key mask binds a half plan");
@@ -536,6 +539,14 @@ class SdpaThdBinder {
         }
         unit_rows_  = cga_tile_m_;
         unit_heads_ = qh_;
+        // A whole GQA group the tile does not divide: each unit covers fewer tokens than cga_tile_m / G.
+        if (py::hasattr(spec, "unit_geometry") && !spec.attr("unit_geometry").is_none()) {
+            const auto unit = py::cast<std::array<int64_t, 2>>(spec.attr("unit_geometry"));
+            if (unit[0] <= 0 || unit[1] <= 0 || qh_ % unit[1] || unit[1] % kh_)
+                invalid("invalid native THD unit geometry");
+            unit_rows_  = unit[0];
+            unit_heads_ = unit[1];
+        }
         if (py::hasattr(spec, "wave_geometry") && !spec.attr("wave_geometry").is_none()) {
             const auto geometry = py::cast<std::array<int64_t, 3>>(spec.attr("wave_geometry"));
             const int64_t rows = geometry[0], heads = geometry[1], limit = geometry[2];
@@ -1292,6 +1303,8 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_mixed_fp8_kv", [](py::object) { return true; })
         .def_prop_ro_static("supports_o_scale", [](py::object) { return true; })
         .def_prop_ro_static("supports_kv_side_scales", [](py::object) { return true; })
+        // Per-(token, KV head) scales over ragged (nonpaged THD) FP8 K / V.
+        .def_prop_ro_static("supports_ragged_kv_scale_th", [](py::object) { return true; })
         // The batch-invariant class's per-row key mask over THD queries, bound per call (``key_mask`` of execute).
         .def_prop_ro_static("supports_key_mask_thd", [](py::object) { return true; })
         .def_prop_ro_static("supports_native_d576_packed_split", [](py::object) { return true; })
@@ -1304,6 +1317,7 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_nonpaged_d192_split_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_initial_waves", [](py::object) { return true; })
         .def_prop_ro_static("supports_initial_wave_geometry", [](py::object) { return true; })
+        .def_prop_ro_static("supports_thd_unit_geometry", [](py::object) { return true; })
         .def_prop_ro_static("supports_stats_stride_override", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_sm90_paged_packed_split", [](py::object) { return true; })

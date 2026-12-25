@@ -72,6 +72,7 @@ KERNEL_PREFIX_ROOTS = (
     "python/cudnn/conv/",
     "python/cudnn/gemm/",
     "python/cudnn/moe/batch_invariant/",
+    "python/cudnn/linear_attention/batch_invariant/",
     "python/cudnn/norm/",
     "python/cudnn/sdpa/",
     "python/cudnn/engram/",
@@ -82,6 +83,7 @@ KERNEL_PREFIX_ROOTS = (
     "python/cudnn/linear_attention/frost/common/state_snapshot.py",
     "python/cudnn/linear_attention/frost/common/head_wave.py",
 )
+
 
 DEVICE0_ROOT = "python/cudnn/"
 DEVICE0_PRAGMA = "# allow-device-0"
@@ -596,6 +598,33 @@ def gemm_template_errors(root: Path) -> list:
     return errors + moe_swap_ab_errors(texts)
 
 
+def lean_shortcut_errors(root: Path) -> list:
+    lean_dirs = sorted(root.glob("test/python/**/lean"))
+    errors = []
+    for lean_dir in lean_dirs:
+        axioms_path = lean_dir / "Axioms.lean"
+        allow_native_decide = set()
+        if axioms_path.exists():
+            axioms_text = axioms_path.read_text(encoding="utf-8")
+            # `Axioms.lean` explicitly enumerates any named theorems allowed to use `native_decide` (`BIK.<name>`).
+            allow_native_decide = set(re.findall(r"``(?:[A-Za-z0-9_]+\.)*([A-Za-z0-9_]+)", axioms_text))
+        for path in sorted(p for p in lean_dir.rglob("*.lean") if ".lake" not in p.parts):
+            if path.name == "Axioms.lean":
+                continue
+            text = path.read_text(encoding="utf-8")
+            text = re.sub(r"/-.*?-/", " ", text, flags=re.DOTALL)
+            text = re.sub(r"--[^\n]*", " ", text)
+            for m in re.finditer(r"\b(sorry|admit)\b", text):
+                errors.append(f"{path.as_posix()}: forbidden Lean proof shortcut {m.group(1)!r}")
+            for m in re.finditer(r"\bnative_decide\b", text):
+                prefix = text[: m.start()]
+                theorems = re.findall(r"\btheorem\s+([A-Za-z0-9_']+)", prefix)
+                thm = theorems[-1] if theorems else None
+                if thm not in allow_native_decide:
+                    errors.append(f"{path.as_posix()}: forbidden Lean proof shortcut 'native_decide' (theorem {thm!r} not allowlisted in Axioms.lean)")
+    return errors
+
+
 def main(argv: list) -> int:
     errors = []
     for path in argv:
@@ -603,6 +632,8 @@ def main(argv: list) -> int:
             errors.extend(check_file(path, Path(path).read_text(encoding="utf-8")))
     if any(Path(p).as_posix().removeprefix("./").startswith(GEMM_ROOT) for p in argv):
         errors.extend(gemm_template_errors(Path(".")))
+    if any("batch_invariant" in Path(p).as_posix() for p in argv):
+        errors.extend(lean_shortcut_errors(Path(".")))
     for error in errors:
         print(error)
     return 1 if errors else 0

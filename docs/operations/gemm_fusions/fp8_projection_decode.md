@@ -7,7 +7,7 @@ activations by an FP8 E4M3 weight at decode-time row counts, as ONE CuTe DSL lau
 out[t, n] = bf16(scale * sum_k activation[t, k] * weight[n, k])
 
 weight      [OUT_FEATURES, IN_FEATURES]  torch.float8_e4m3fn, row-major
-activation  [rows, IN_FEATURES]          torch.float8_e4m3fn, rows 1 .. 32
+activation  [rows, IN_FEATURES]          torch.float8_e4m3fn, rows 1 .. 8,192
 scale       one element                  torch.float32 (the caller's product of the activation scale and the weight scale)
 out         [rows, OUT_FEATURES]         torch.bfloat16, caller-owned
 ```
@@ -49,7 +49,7 @@ from cudnn.gemm import ProjectionGeometry
 
 dev = torch.device("cuda", 0)
 entry = cudnn.Fp8ProjectionDecode(dev, ProjectionGeometry(4608, 8192))    # split_k = 4 by the geometry rule
-entry.compile(rows)                                                       # plan time; entry.compile() compiles rows 1 .. 32
+entry.compile(rows)                                                       # plan time; entry.compile() compiles every rendering
 out = entry(weight, activation, scale, out)                               # launches on torch's current stream of dev
 
 # another split is another byte class and another entry:
@@ -87,12 +87,28 @@ it writes, on whatever stream it runs: the launch stream waits for an event reco
 wait and without synchronizing a stream or the device; under a stream capture the call waits for that one event on the
 host before its captured launch. The operands the launch only reads stay the caller's to order.
 
-**The row count is a compile key.** The kernel is specialised on `rows` (its output bounds and its token tile are
-trace-time constants), so an entry holds one rendering per row count: at most 32, each a fraction of a second to compile.
-This is a stated, bounded exception to the rule that a runtime extent is not a compile key; `GdnDecodeFused` keys on its
-row count the same way. `compile(rows)` is the plan-time site -- after it a launch at that row count is a cache hit that
-compiles nothing. A launch at a row count that was never compiled compiles it on first use; a serving path should not
-rely on that. `entry.cfg_for(rows)` returns the rendering of a row count and `entry.key(rows)` its compile key.
+**The row count is a compile key up to 32 rows.** There the kernel is specialised on `rows` (its output bounds and its
+token tile are trace-time constants), so an entry holds one rendering per row count 1 .. 32, each a fraction of a second
+to compile. This is a stated, bounded exception to the rule that a runtime extent is not a compile key; `GdnDecodeFused`
+keys on its row count the same way. `compile(rows)` is the plan-time site -- after it a launch at that row count is a
+cache hit that compiles nothing. A launch at a row count that was never compiled compiles it on first use; a serving
+path should not rely on that. `entry.cfg_for(rows)` returns the rendering of a row count and `entry.key(rows)` its
+compile key.
+
+**More than 32 rows run a grid of token tiles.** A call of 33 .. 8,192 rows is still one launch. Its grid is
+`(OUT_FEATURES / weight tile, split_k x ceil(rows / 32), 1)`: one more row of thread blocks (of clusters, at a split
+above one) per 32 rows, and every thread block computes one 32-row token tile exactly as in a call of 32 rows. One
+further rendering per entry serves all of these row counts. Its output-row and `activation_scale` extents are read at
+launch, so above 32 rows the row count is not a compile key: `compile(33)` covers every one of them, and an entry holds
+at most 33 renderings. The token grid takes the class's form of 32 rows as written -- the same weight tile and ring
+depth; a pick that lowers the ring to fit one wave does not apply -- and always releases the tensor memory late,
+because a token grid can take more than one wave. By the slot count (SMs times CTAs per SM -- a model, not a placement
+measurement) every token grid does on 148, 152 and 212 SMs, with one exception: `ProjectionGeometry(4608, 8192)` at
+split 2 with 33 .. 64 rows launches `(72, 4, 1)`, 288 thread blocks at two per SM, which still fit one wave on all
+three. That grid releases late as well: the late release is one conservative order for every token grid, not a measured
+choice. It is a functional form: nothing above 32 rows was measured with this
+entry and no performance claim is made for it. 8,192 rows is the largest row count the tests run, not a limit of the
+kernel; a larger one is declined by name.
 
 ## Numerics contract
 
@@ -117,7 +133,7 @@ The output bytes are a function of `(geometry, split_k, scale_form)` on one runt
   the tensor memory (`HOLD_TMEM`). No field of a form enters a sum. Without `form=` the entry takes its pick per row
   count on the part's own readings (the two sections below); `form=ProjectionForm(...)` overrides the pick as a whole
   for every row count and cannot name a split.
-- A row's bytes are the same alone and among up to 32 rows, at any position, with any neighbours (batch invariance), and
+- A row's bytes are the same alone and among up to 8,192 rows, at any position, with any neighbours (batch invariance), and
   identical across repeated launches. See [determinism](/operations/determinism).
 
 Served byte classes of the per-tensor form -- every other `(geometry, split_k, scale_form)` is declined by name:
@@ -149,8 +165,8 @@ form. A decline of a per-tensor call names per-tensor classes only.
 On the validated cc 10.3 part, split 2 measured faster than split 4 at 17 .. 32 rows of
 `ProjectionGeometry(4608, 8192)`. The entry still never changes the split with the row count: a caller that wants
 split 2 in that band builds a second entry and owns the statement that the two bands are different byte classes; one
-entry is batch-invariant over all of 1 .. 32 rows. `ProjectionGeometry(5120, 6144)` is served at split 4 and at split 2
-in the same way: two entries, two byte classes, each batch-invariant over all of 1 .. 32 rows.
+entry is batch-invariant over every row count it serves. `ProjectionGeometry(5120, 6144)` is served at split 4 and at
+split 2 in the same way: two entries, two byte classes, each batch-invariant over every row count it serves.
 
 Against an fp64 reference of the E4M3 operands every finite element satisfies
 `|out - ref| <= half a bf16 ulp + |scale| * sum_k |activation| |weight| * (IN_FEATURES + split_k + 1) * 2^-23`; operands
@@ -176,7 +192,8 @@ is zero). With constant scale vectors `w0` and `x0` the form writes the bytes of
 
 The pick reads the row count and the part (SM count, shared memory per SM, per-CTA opt-in) and returns a form. The token
 tile is the smallest of 8 / 16 / 32 that holds the rows and a CTA allocates the 32 tensor-memory columns that tile needs,
-at every served class. At `ProjectionGeometry(4608, 8192)` (either split) and `ProjectionGeometry(8192, 2048)` the ring
+at every served class. More than 32 rows are a grid of 32-row token tiles in the form of 32 rows as written, with the
+late tensor-memory release; that is not a measured pick, and the tables below end at 32 rows. At `ProjectionGeometry(4608, 8192)` (either split) and `ProjectionGeometry(8192, 2048)` the ring
 depth comes from a table measured on a cc 10.3 part (152 SMs); it is lowered until the grid fits one wave on the part.
 On the cc 10.3 readings:
 
@@ -244,8 +261,15 @@ the same bytes.
   (the remote stores of a slice sum, the output store) before its columns are released -- the order the tensor-memory
   paragraph of Rule 11 in `python/cudnn/AGENTS.md` asks for. The two orders were not timed against each other at these
   classes; the tests compare their bytes at every row count.
-- A given `form=` is taken as given at every per-tensor class: `ProjectionForm(MMA_M=128, STAGES=8)` releases early, and
-  `ProjectionForm(MMA_M=128, STAGES=8, HOLD_TMEM=True)` is the rendering the pick of a split-1 class compiles.
+- A given `form=` is taken as given at every per-tensor class in a call of one token tile (1 .. 32 rows):
+  `ProjectionForm(MMA_M=128, STAGES=8)` releases early, and `ProjectionForm(MMA_M=128, STAGES=8, HOLD_TMEM=True)` is the
+  rendering the pick of a split-1 class compiles. `HOLD_TMEM` has to be a `bool`: any other value (a string, `None`, an
+  integer) is declined at construction, a `ValueError`, whatever row counts the entry is then called with.
+- More than 32 rows release late in every class: the token grid takes the weight tile and the ring depth of the pick or
+  of a given `form=`, and replaces a `HOLD_TMEM` of either value by the late release. A token grid can take more than
+  one wave, and the same order is kept for the one grid that the slot count still places in one wave (see "More than
+  32 rows run a grid of token tiles" above): a conservative policy, not a measured choice -- the early release is not
+  a rendering of the token grid.
 - The per-channel-row form ships the late release ONLY. Its epilogue reads the two scale vectors between the accumulator
   read and the output store, and the early order was not validated with it: a `form=` whose `HOLD_TMEM` is off (the
   default of `ProjectionForm`) is declined there by name, a `ValueError` at construction. A caller's own form in that
@@ -277,33 +301,34 @@ The entry states what a row count launches without launching it: three read-only
 | fact | answer |
 | --- | --- |
 | `kernel_symbols_for(rows)` | the symbol of the kernel compiled for `rows`, as a one-element tuple; empty until that row count is compiled |
-| `form_for(rows)` | the form as plain data: every field of the rendering `cfg_for` returns under its own name -- `GEOM` (a nested `dict`), `SPLIT_K`, `ROWS`, the resolved performance form (`MMA_M`, `STAGES`, `TOKEN_TILE`, `TMEM_COLS`, `PREWAIT_WEIGHTS`, `HOLD_TMEM`), the launch knobs `PDL` / `PDL_RELEASE`, the part's readings and `SCALE_FORM`. A fresh `dict` on every call |
-| `launch_shape_for(rows)` | `(grid, block, shared_memory)`: grid `(OUT_FEATURES / MMA_M, split_k, 1)`, block `(256, 1, 1)` and the shared memory the launch reserves per thread block (the "shared memory per CTA" column of the pick tables above) -- `((72, 4, 1), (256, 1, 1), 107904)` for one row of `ProjectionGeometry(4608, 8192)` at split 4 under the pick above. A profiler's kernel record of the launch reads the same three values |
+| `form_for(rows)` | the form as plain data: every field of the rendering `cfg_for` returns under its own name -- `GEOM` (a nested `dict`), `SPLIT_K`, `ROWS` (the row count of a rendering of one token tile; `0` in the token-grid rendering, whose row count is a launch argument), the resolved performance form (`MMA_M`, `STAGES`, `TOKEN_TILE`, `TMEM_COLS`, `PREWAIT_WEIGHTS`, `HOLD_TMEM`), the launch knobs `PDL` / `PDL_RELEASE`, the part's readings and `SCALE_FORM`. A fresh `dict` on every call |
+| `launch_shape_for(rows)` | `(grid, block, shared_memory)`: grid `(OUT_FEATURES / MMA_M, split_k x ceil(rows / token tile), 1)` -- `split_k` along y in a call of one token tile (1 .. 32 rows), `split_k x ceil(rows / 32)` in a token grid (33 .. 8,192 rows) -- block `(256, 1, 1)` and the shared memory the launch reserves per thread block (the "shared memory per CTA" column of the pick tables above; in a token grid that of the form of 32 rows). For `ProjectionGeometry(4608, 8192)` at split 4 under the pick above: `((72, 4, 1), (256, 1, 1), 107904)` for one row, `((72, 4, 1), (256, 1, 1), 110976)` for 32 rows, `((72, 8, 1), (256, 1, 1), 110976)` for 33 .. 64 rows, `((72, 12, 1), (256, 1, 1), 110976)` for 65 .. 96 rows and `((72, 1024, 1), (256, 1, 1), 110976)` for 8,161 .. 8,192 rows. A profiler's kernel record of the launch reads the same three values |
 
 At `ProjectionGeometry(4608, 8192)` and `ProjectionGeometry(8192, 2048)` the symbol names the weight's shape and
 nothing of the split, the form or the row count: every rendering of one geometry shares it. Compare the form, not the
 name. At the other served geometries the symbol carries the rendering right behind the kernel's name, inside its first
-100 characters -- `cudnn_kernel_frost_fp8_projection_decode_n16384k5120s1r6_m128g8t8c32_w1h1p1q1_...` reads out features
+100 characters -- `cudnn_kernel_cutlass_frost_fp8_projection_decode_n16384k5120s1r6_m128g8t8c32_w1h1p1q1_...` reads out features
 16384, in features 5120, split 1, 6 rows; weight tile 128, 8 stages, token tile 8, 32 tensor-memory columns; the
 weight stream ahead of the wait, the late tensor-memory release, the dependent-launch attribute and the release, each
 as 0 or 1 -- so two renderings that differ in any of these have two symbols; `form_for` still states the form. A
 rendering of the per-channel-row form carries the token `v1` behind the four switches (`..._w1h1p1q1v1_...`), so the two
-scale forms of one geometry and split never share a symbol. A row
-count outside 1 .. 32 is a typed decline (`ValueError` for one that is not a positive `int`, `NotImplementedError` past
-32), and none of the three compiles, launches or touches device memory.
+scale forms of one geometry and split never share a symbol. The token-grid rendering carries `r0` where a rendering of
+one token tile carries its row count. A row
+count outside 1 .. 8,192 is a typed decline (`ValueError` for one that is not a positive `int`, `NotImplementedError`
+past 8,192), and none of the three compiles, launches or touches device memory.
 
 ## Support matrix
 
 | question | answer |
 | --- | --- |
-| device | compute capability 10.x; every other capability is declined by name. Validated per class: `ProjectionGeometry(4608, 8192)` and `ProjectionGeometry(8192, 2048)` on cc 10.0, cc 10.3 and cc 10.7; the other three per-tensor geometries on cc 10.0 only -- they are admitted and unverified on cc 10.3 and cc 10.7. The five classes of the per-channel-row form on cc 10.0 only (148 SMs, one visible device; CuTe DSL 4.8.0 compiling with CUDA 13.4 and with its CUDA 12.9 compiler flavor) -- they are admitted and unverified on cc 10.3 and cc 10.7 |
+| device | compute capability 10.x; every other capability is declined by name. Validated per class: `ProjectionGeometry(4608, 8192)`, `ProjectionGeometry(8192, 2048)`, `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` on cc 10.0, cc 10.3 and cc 10.7; `ProjectionGeometry(5120, 6144)` on cc 10.0 only -- it is admitted and unverified on cc 10.3 and cc 10.7. The five classes of the per-channel-row form on cc 10.0 (148 SMs, one visible device; CuTe DSL 4.8.0 compiling with CUDA 13.4 and with its CUDA 12.9 compiler flavor), on cc 10.3 (a GB300, 152 SMs) and on cc 10.7 (a VR200-class part, 212 SMs), the last two with CuTe DSL 4.8.0 compiling with CUDA 13.4. The token grid (33 .. 8,192 rows) was run at all twelve classes on cc 10.0, cc 10.3 and cc 10.7: its rows byte for byte against calls of one token tile, and the fp64 bound at 8,191 and 8,192 rows |
 | geometry, split and scale form | the twelve byte classes above (seven per-tensor, five per-channel-row); any other geometry, split or scale form is declined by name, and the decline of a served geometry names the scale forms it is served in or the splits it is served at |
-| rows | 1 .. 32 per call (a compile key; `compile()` covers all 32); 33 and up declined by name, never served by another kernel |
+| rows | 1 .. 8,192 per call. 1 .. 32: one token tile, the row count a compile key (one rendering per row count). 33 .. 8,192: a grid of 32-row token tiles in one more rendering, the row count a launch argument -- a functional form, not a measured one. `compile()` covers all 33 renderings; 8,193 and up declined by name, never served by another kernel |
 | dtypes | FP8 E4M3 weight and activation; one fp32 scale (per tensor), or one fp32 scale per weight row and one per activation row (`scale_form="per_channel_row"`); bf16 out; fp32 accumulation |
 | layouts | contiguous operands, 32-byte aligned storage (4-byte for `scale` and for the two scale vectors), every operand on the entry's device; `out` exactly `[rows, OUT_FEATURES]`; `weight_scale` `[OUT_FEATURES]` or `[OUT_FEATURES, 1]`, `activation_scale` `[rows]` or `[R, 1]` with `R >= rows`, neither sharing a byte with `out` |
-| tensor-memory release | per-tensor: early or late (the pick's, or a given `form=`); per-channel-row: late only, an early given form is declined by name |
+| tensor-memory release | per-tensor: early or late (the pick's, or a given `form=`); per-channel-row: late only, an early given form is declined by name. More than 32 rows: late in every class, whatever the pick or a given `form=` says for one token tile |
 | weight tile | 64 or 128 rows per CTA (the pick's, or a given `form=`); per-channel-row at a split above one: 64 only, a given 128-row form is declined by name |
-| determinism | bitwise replay and batch invariance at every row count 1 .. 32 of every class, on the parts each class was validated on (the [status page](/operations/determinism)) |
+| determinism | bitwise replay and batch invariance at every row count 1 .. 32 of every class, on the parts each class was validated on; above 32 rows a row's bytes equal its bytes in a call of one token tile, at the row counts and on the parts the token grid was run on (the [status page](/operations/determinism)) |
 | backward | none: an inference step |
 | DSL | nvidia-cutlass-dsl >= 4.8.0 that provides the `cutlass.cute.experimental` layer the kernel is written on; the layer is probed by name before the kernel module is imported, and a DSL without it is declined by name. On cc 10.7 the DSL must compile with CUDA 13.4 or newer (its cu13 flavor); its CUDA 12 flavor has no target for that part and is declined by name before any compile |
 

@@ -235,7 +235,7 @@ class RoutePlanKernel:
                 mPosPad[r] = Int32(-1)
         pdl.trigger_one_wave()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 def route_plan_kernel_name(
@@ -276,7 +276,7 @@ def get_compiled_route_plan(
             cute.sym_int(32),
             cute.sym_int(32),
         )  # the counts have their own extent: a shard plans fewer experts than it routes
-        l_fake = cute.runtime.make_fake_tensor(in_dt, (sym_t, sym_e), (cute.sym_int64(), 1), assumed_align=4)
+        l_fake = cute.runtime.make_fake_tensor(in_dt, (sym_t, sym_e), (cute.sym_int64(), 1), assumed_align=in_dt.width // 8)
         b_fake = cute.runtime.make_fake_tensor(Float32, (sym_e,), (1,), assumed_align=4)
         s_fake = cute.runtime.make_fake_tensor(Float32, (1,), (1,), assumed_align=4)
         e_fake = cute.runtime.make_fake_tensor(Int32, (sym_t, k), (k, 1), assumed_align=4)
