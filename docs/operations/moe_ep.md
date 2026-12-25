@@ -1164,8 +1164,8 @@ requirements apply.
 - **Unsupported entry points**: `prepare_training(enable_combine_wgrad=True)`
   raises `ValueError`. Inference (`forward`, `autotune_inference`),
   `autotune_training_forward`, `autotune_training_backward`, `training_backward`,
-  and `training_wgrad` raise `NotImplementedError` in the forward-only NVFP4 backend,
-  except that `autotune_inference` with an explicit `ep_group` reports the error
+  and `training_wgrad` raise `NotImplementedError` in the forward-only NVFP4 backend.
+  With an explicit `ep_group`, all three autotuning methods report the refusal
   as a collective `RuntimeError`.
 - **EP1 / EP8 collectives**: EP1 or a single EP8 NVLink domain is supported;
   environment overrides (`CUDNN_NVFP4_FUSED_GATHER_CLUSTERS`,
