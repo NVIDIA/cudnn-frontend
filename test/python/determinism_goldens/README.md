@@ -810,7 +810,16 @@ dead tail rows in the 64-row tile), the tile the default plan's MTP split runs o
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or prefill_split_determinism or thd_split_determinism"` | GOLD2_RESULT |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or prefill_split_determinism or thd_split_determinism"` | 13 passed (every case compared against its golden) |
+
+**D64 packed M64 addition.** The same test gains D64 packed M64 at 8/2 heads (group 4), the tile small paged D64 MTP launches
+now split on. Goldens: `9e65719bf18ebccb/sdpa-sm120-paged-d64v64-*-pack1-m64-split3-h8-page16-blocks8.json` (two new files,
+recorded with `CUDNN_DETERMINISM_RECORD` and reviewed before copying). Re-recording the six existing split goldens reproduced
+their committed bytes.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_DETERMINISM_RECORD=<dir> pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k prefill_split_determinism`, then `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py sdpa/graph/test_mhas_v2.py::test_sdpa_fwd_paged_thd_short_gqa_packed_frost_sm120_L0` | 8 passed (record); 373 passed, 74 skipped |
 
 ### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
 

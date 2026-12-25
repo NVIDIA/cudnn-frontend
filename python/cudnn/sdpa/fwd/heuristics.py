@@ -309,6 +309,8 @@ _SM120_THD_PACK_MIN_UNITS = 64
 # Paged D128 MTP / verify off the decode tile (placement_table._sm120_paged_body): up to this many packed 128-row units the packed
 # KV split leads, on the smallest tile that holds the packed rows (study sm120_paged_body_split_20261223).
 _SM120_PAGED_BODY_SPLIT_MAX_UNITS = 64
+# ... and, for packed rows the decode tile holds, from this cache length (the study's shortest); a shorter cache keeps the decode tile.
+_SM120_PAGED_MTP_OFF_DECODE_MIN_KV = 1024
 # SM120 THD over paged KV, wide D_v < D_qk heads: the query length up to which the 64-row tile holds every query (_sm120_prefers_tile_m_64).
 _SM120_THD_WIDE_SHORT_TILE_M = 64
 # SM120 half dense MHA prefill (_sm120_priced_tiles): choose_split_kv prices every (tile, split) of the general tile and the
@@ -1401,6 +1403,28 @@ _SM120_DENSE_VERIFY_MAX_Q_TILES = 2
 _SM120_DENSE_VERIFY_SHORT_KV = 2048
 
 
+def _sm120_paged_mtp_off_decode(facts) -> bool:
+    """Dense-Q paged D64 / D128 MTP whose packed rows fit the decode tile, in a plain bottom-right launch of at most
+    ``_SM120_PAGED_BODY_SPLIT_MAX_UNITS`` KV heads over at least ``_SM120_PAGED_MTP_OFF_DECODE_MIN_KV`` keys: the 64-row packed KV
+    split (:func:`_sm120_paged_body_split`) beats the decode tile there, so the decode tile declines it (study
+    sm120_paged_decode_boundary_20261223)."""
+    return (
+        facts.has_paged_kv
+        and not (facts.thd or facts.is_fp8 or facts.is_mxfp8)
+        and 0 < facts.h_kv < facts.h_q
+        and facts.s_q > 1
+        and facts.s_q * (facts.h_q // facts.h_kv) <= 32
+        and facts.b * facts.h_kv <= _SM120_PAGED_BODY_SPLIT_MAX_UNITS
+        and facts.s_kv >= _SM120_PAGED_MTP_OFF_DECODE_MIN_KV
+        and (facts.d_qk, facts.d_v) in ((64, 64), (128, 128))
+        and facts.kv_dtype in (None, facts.dtype)
+        and facts.causal
+        and facts.bottom_right
+        and facts.window_left is None
+        and not (facts.has_sink or facts.right_band_widening or facts.has_bias)
+    )
+
+
 def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
     """The decode tile's Q tile (16 or 32) for a decode-shaped graph on the SM120
     half row, else 0.
@@ -1410,7 +1434,8 @@ def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
     warp still runs its MMAs, and the prefill templates single-buffer K/V; the
     decode tile puts its warps on the key axis and rings the K/V stages. Wider
     units keep the prefill rule (MQA at 64 heads: the 128-row packed tile reads
-    the shared KV head once per 128 rows).
+    the shared KV head once per 128 rows). Plain paged D64 / D128 MTP launches of
+    few KV heads take the packed KV split instead (:func:`_sm120_paged_mtp_off_decode`).
 
     Paged d256 MTP and verify rows past 32 rows (``s_q <= 8``, ``G <= 32``) take
     the 32-row tile over several Q tiles: the prefill body has no paged d256
@@ -1430,6 +1455,8 @@ def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
     if facts.is_fp8 or facts.is_mxfp8 or facts.thd:
         return 0
     if max(facts.d_qk, facts.d_v) > _SM120_GENERAL_HEAD_TILE_MAX or facts.h_kv <= 0 or facts.h_q % facts.h_kv != 0:
+        return 0
+    if _sm120_paged_mtp_off_decode(facts):
         return 0
     group = facts.h_q // facts.h_kv
     rows = facts.s_q * group
@@ -2841,11 +2868,14 @@ def _sm120_paged_dense_q_prefill_split(caps: Capabilities, facts) -> bool:
 
 
 def _sm120_paged_body_split(facts, prefill_split: List[SdpaFwdKnobs]) -> Optional[SdpaFwdKnobs]:
-    """The packed split that leads a small plain paged D128 MTP launch off the decode tile, on the smallest packed tile holding the
-    group's rows (the largest when none does) and its narrowest KV tile, else None."""
+    """The packed split that leads a small plain paged D128 MTP launch off the decode tile (D64 too when the decode tile declines it,
+    :func:`_sm120_paged_mtp_off_decode`), on the smallest packed tile holding the group's rows (the largest when none does) and its
+    narrowest KV tile, else None."""
     from cudnn.sdpa.placement_table import _sm120_paged_body
 
-    if facts.window_left is not None or facts.has_sink or not (facts.causal and facts.bottom_right) or not _sm120_paged_body("sdpa_fwd_prefill_sm120", facts):
+    if facts.window_left is not None or facts.has_sink or not (facts.causal and facts.bottom_right):
+        return None
+    if not (_sm120_paged_body("sdpa_fwd_prefill_sm120", facts) or _sm120_paged_mtp_off_decode(facts)):
         return None
     rows = facts.s_q * (facts.h_q // facts.h_kv)
     if facts.b * facts.h_kv * _ceil_div(rows, 128) > _SM120_PAGED_BODY_SPLIT_MAX_UNITS:
@@ -5749,13 +5779,13 @@ def _sm80_later_part_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
     return []
 
 
-def _sm90_thd_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
-    """The SM90 multi-Q owner on its pinned 128-row tile, for a THD graph with shape overrides: the SM90 policy row declines
-    overrides, and this owner is the one SM90 body with an override executor."""
+def _sm90_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """The SM90 multi-Q owner on its pinned 128-row tile, for a THD or dense graph with shape overrides: the SM90 policy row
+    declines overrides, and this owner is the one SM90 body with an override executor."""
     from .kernels.sm90.d128_f16_multi_q import contract as d128
 
     engine_id = offered.get(d128.NAME)
-    if engine_id is None or not (facts.shape_overrides and facts.thd and d128.in_domain(facts)):
+    if engine_id is None or not (facts.shape_overrides and d128.in_domain(facts)):
         return []
     spec = next(s for s in ENGINE_SPECS if s.name == d128.NAME)
     knobs = d128.geometry(facts).canonical_knobs(_fallback_knobs(spec, facts))
@@ -5884,7 +5914,7 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
         return _recommend_sm100_implementation(kind, facts, offered, sm120_half.select_geometry, policy=sm100_legacy_policy_spec(sm120_half.LEGACY_ROW))
     if facts.device_cc == (9, 0) and not (facts.is_fp8 or facts.is_mxfp8 or facts.is_backward):
         plans = _recommend_sm100_implementation(kind, facts, offered, select_sm90_geometry, policy=sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90"))
-        return plans or _sm90_thd_override_plan(facts, offered)
+        return plans or _sm90_override_plan(facts, offered)
     out: List[PlanConfig] = []
     for engine_id, spec in _eligible(facts, offered):
         caps = spec.capabilities

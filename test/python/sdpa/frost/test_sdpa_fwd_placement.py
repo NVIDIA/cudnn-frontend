@@ -1104,6 +1104,22 @@ def test_sm120_planned_launch_counts_the_kernel_grid():
 
 
 @pytest.mark.L0
+def test_sm120_dense_q_mtp_in_decode_rows_proposes_the_packed_split_first():
+    """SM120 paged D64 / D128 MTP whose packed rows fit the decode tile, through `propose`: a small plain launch puts FROST first
+    on the packed 64-row KV split; a cache shorter than the split's floor keeps the decode tile."""
+    for d in (64, 128):
+        mtp = dict(b=1, h_q=6, h_kv=1, s_q=4, d_qk=d, d_v=d, page_size=16, causal=True, bottom_right=True)
+        f = _sm120_dense_q(s_kv=131072, **mtp)
+        plans = heuristics.propose("A", f, _OFFERED)
+        launch = heuristics.planned_launch(f)
+        assert launch.tile_m == 64 and launch.pack_g > 1 and launch.split_kv > 1, d
+        assert not is_backend_block(plans[0]), d
+        short = _sm120_dense_q(s_kv=16, **mtp)
+        heuristics.propose("A", short, _OFFERED)
+        assert heuristics.planned_launch(short).tile_m in (16, 32), d
+
+
+@pytest.mark.L0
 def test_sm120_dense_q_placement_reads_the_proposed_plan(monkeypatch):
     """`propose` hands its own first plan to placement: the class key reads that launch rather than running `recommend` again,
     the verdict is the table entry of the plan's class, and a later proposal of another kind leaves the default lookup alone."""
@@ -1634,6 +1650,51 @@ def test_sm90_bounded_thd_lists_the_multi_q_owner_and_leads_loose_declarations_b
     assert order(lead_b - 1, 9) is False and order(lead_b, 9) is True
     assert order(4 * lead_b, 8) is False
     assert heuristics.propose("A", _facts(b=4 * lead_b, backend_lead_engine=9, **{**graph, "shape_overrides": False}), offered) == []
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("b", [1, 64, 4096])
+@pytest.mark.parametrize("engine", [8, 9])
+@pytest.mark.parametrize("causal", [False, True])
+def test_sm90_bounded_dense_d128_leads_on_the_multi_q_owner(b, engine, causal):
+    """A dense D128 graph with shape overrides runs FROST's multi-Q owner ahead of the backend whatever the declaration: the
+    backend's dense override engines read or write past the live extent. Paged K/V and fixed graphs keep their own rules."""
+    owner = "sdpa_fwd_sm90_d128_multi_q"
+
+    class _Bshd:
+        def __init__(self, h, s):
+            self.dim, self.stride = [b, h, s, 128], [s * h * 128, 128, h * 128, 1]
+
+        def get_dim(self):
+            return self.dim
+
+        def get_stride(self):
+            return self.stride
+
+        def get_data_type(self):
+            return cudnn.data_type.BFLOAT16
+
+    operands = dict(q_t=_Bshd(32, 1024), k_t=_Bshd(8, 1024), v_t=_Bshd(8, 1024), o_t=_Bshd(32, 1024))
+    graph = dict(
+        b=b,
+        h_q=32,
+        h_kv=8,
+        s_q=1024,
+        s_kv=1024,
+        causal=causal,
+        bottom_right=causal,
+        device_cc=(9, 0),
+        device_sm_count=132,
+        backend_lead_engine=engine,
+        **operands,
+    )
+    plans = heuristics.propose("A", _facts(shape_overrides=True, **graph), _OFFERED)
+    frost = [p.engine_id for p in plans if not is_backend_block(p)]
+    assert frost and frost[0] == _OFFERED[owner], plans
+    assert is_backend_block(plans[-1]) and not any(is_backend_block(p) for p in plans[:-1]), plans
+    offered = {owner: _OFFERED[owner]}
+    paged = heuristics.propose("A", _facts(shape_overrides=True, has_paged_kv=True, **graph), offered)
+    assert _OFFERED[owner] not in [p.engine_id for p in paged if not is_backend_block(p)], paged
 
 
 @pytest.mark.L0
