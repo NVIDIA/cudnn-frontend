@@ -1404,7 +1404,12 @@ The checks include padded lengths, sinks, causal windows, reordered/duplicated
 batches and changed neighbors under CUDA Graph replay. O and FP32 Stats are
 compared byte for byte. This is forward-only qualification of this fixed
 GPU/runtime; THD split-KV remains unsupported and cross-runtime identity is
-not claimed.
+not claimed. A sink-free plan past 16 splits reduces its partials with the
+decode-grid combine on a small grid and with the chain walk on a larger one.
+The two store the same bytes, so the batch size may choose between them; the
+tested sink-free D64 configurations at split 32 (16 x 16 tiles, no window,
+S_q 17 and S_q 4, the latter taking different forms at batch 1 and batch 129)
+pass the same checks.
 
 The measured dense split coverage also includes small native tiles:
 D64 at M16/N16, D128 at M16/N32 and M32/N16, and D256 at M16/N16,
@@ -1688,12 +1693,14 @@ the D256 tile included) keep the same properties. SM121 and cross-runtime
 identity remain unverified.
 
 Dense-query paged plans on the general tile also split the KV walk (FP16/BF16
-D64 unpacked M64, D120/V88 packed M128 and D128 packed M64 at group 5, all at
-split 3, sinks folded once by the combine). With the split count held fixed
-they keep O and Stats bytes across replay, reordered/duplicated/changed-neighbor
-batches and captured replay on RTX PRO 6000. The default plan leads with such a
-split for small paged D128 MTP launches and picks its count by launch size, so
-a batch change can change the reduction order. This does not claim equality
+D64 unpacked M64, D64 packed M64 at group 4, D120/V88 packed M128 and D128
+packed M64 at group 5, all at split 3, sinks folded once by the combine). With
+the split count held fixed they keep O and Stats bytes across replay,
+reordered/duplicated/changed-neighbor batches and captured replay on RTX PRO
+6000. The default plan leads with such a split for small paged D64 and D128 MTP
+launches, those whose packed rows fit the 32-row decode tile included, and
+picks its count by launch size, so a batch change can change the reduction
+order. This does not claim equality
 across split counts or with the unsplit plan. SM121 remains unverified.
 
 The SM120 paged16/32-row decode tiles additionally have eight fixed-runtime

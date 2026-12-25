@@ -1202,6 +1202,9 @@ class SdpaFwdDsl(APIBase):
         # APPENDED: the THD split count is chosen on the device at execute (the SPLIT_KV_RUNTIME knob); split_kv then only
         # marks the split path. Served by kernels compiled with TemplateParams.runtime_split.
         split_kv_runtime: bool = False,
+        # APPENDED: dense execute-time shape overrides. The kernel reads the live batch and sequence lengths from the bound
+        # operands, each at most its declaration. Served by the SM90 multi-Q owner; the lowering sets it on no other adapter.
+        dense_bounded: bool = False,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1452,6 +1455,7 @@ class SdpaFwdDsl(APIBase):
             raise NotImplementedError("per-key K / V scales (kv_scale_th) are served by the SM100 single-Q and SM90 batch-invariant bodies over FP8 K/V")
         self.kv_scale_th = bool(kv_scale_th)
         self.split_kv_runtime = bool(split_kv_runtime)
+        self.dense_bounded = bool(dense_bounded)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -6868,7 +6872,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 "SM90 SDPA: a diagonal band needs S_q + S_kv below 2**30 (Int32 band coordinates)",
             )
             causal = right == 0
-            bottom_right = self.causal_bottom_right or (unpadded and s_q == s_kv)
+            # A square declaration makes the two causal alignments one mask, unless overrides change the live lengths.
+            bottom_right = self.causal_bottom_right or (unpadded and s_q == s_kv and not self.dense_bounded)
             band = dict(causal=causal, window_left=left, window_right=right or None, bottom_right=None if bottom_right == causal else bottom_right)
         # Pending cases inspect the declared left bound, vacuous bounds included.
         pending = (
@@ -6946,6 +6951,24 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         if self.seq_q_lens_present or self.seq_kv_lens_present or self._fp8:
             # Dense runtime lengths, batch-invariant THD and FP8 keep one tile per CTA.
             persistent, causal_walk = False, 0
+        if self.dense_bounded:
+            self._not_implemented_error_if(
+                self.thd
+                or self.paged
+                or self.split_kv > 1
+                or self.bias_desc is not None
+                or self.batch_invariant
+                or self.pack_gqa
+                or self._fp8
+                or self._mixed_fp8_kv
+                or self._nvfp4_kv
+                or self.flavor not in _SM90_MULTI_Q_GEOMETRY,
+                "SM90 dense shape overrides run the half-precision multi-Q body, unsplit, unpaged, unbiased and unpacked",
+            )
+            self._not_implemented_error_if(self.sched_policy not in (None, SCHED_NATURAL), "SM90 dense shape overrides launch the live tiles in NATURAL order")
+            self._not_implemented_error_if(max(b, h_q) > 65535, "SM90 dense shape overrides launch heads and the live batch on grid y/z, each at most 65535")
+            # The grid is sized from the live extents on every launch.
+            persistent, causal_walk, sched = False, 0, SCHED_NATURAL
         if persistent_thd:
             # THD setup publishes the live tile count and reseeds the claim counter on every replay.
             persistent = True
@@ -7002,6 +7025,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             and not (self.thd and self.split_kv > 1)
             and self.k_desc.dtype == self.v_desc.dtype
             and tuple(self.k_desc.stride) == tuple(self.v_desc.stride),
+            dense_bounded=self.dense_bounded,
         )
         if self._fp8:
             # D128: contract_fp8.d128_kv_tile (128-key overlapped tiles for a causal band short of a long walk, 256-key
@@ -9048,6 +9072,18 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         )
         if wide and smem_budget is not None and _sm80_config.prefill_smem_bytes(self.flavor_d_qk, self.flavor_d_v, tile_m_default, 16) > smem_budget:
             tile_m_default = _SM80_FLAVOR_KNOBS[self.flavor][0]
+        # A100 only: the other cc 8.x parts are untimed with these tiles (study sm80_gen_wavefill).
+        packed_decode = (
+            self._device_cc == (8, 0)
+            and self.paged
+            and not self.thd
+            and self.pack_gqa
+            and self.window_size_left is None
+            and not self.has_sink
+            and not self._bias_present
+        )
+        if packed_decode:
+            tile_m_default = _sm80_config.packed_decode_tile_m(d_qk, d_v, s_qo, h_qo // h_kv) or tile_m_default
         self.kernel_tile_m = tile_m_default if self.tile_m is None else int(self.tile_m)
         self.kernel_num_warps = 4 if self.flavor in ("llama", "dsv3", "d192", "qwen") and self.kernel_tile_m == 64 else num_warps_default
         if not wide and self.kernel_tile_m in (16, 32):
