@@ -2473,7 +2473,7 @@ def test_bi_swap_fp8_d256_admission_ignores_the_cga_spelling(row, device_cc, adm
                 assert (why is None) == expected, (dtype, form, cga, why)
 
 
-@pytest.mark.cpu_only_test
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize(
     "d_qk,d_v,body",
     [(192, 128, "sdpa_fwd_sm107_d192_fp8_multi_q"), (256, 256, "sdpa_fwd_sm107_d256_fp8_single_q"), (512, 512, "sdpa_fwd_sm107_d512_fp8_role_split")],

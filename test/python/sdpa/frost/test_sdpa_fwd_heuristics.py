@@ -1993,7 +1993,7 @@ def test_b200_paged_d128_prefix_rule_admits_pages_32_and_128(page_size, cc, sms)
     assert placement._sm100_paged_d128_prefix(facts)
 
 
-@pytest.mark.cpu_only_test
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "h_kv,s_q,b,split",
