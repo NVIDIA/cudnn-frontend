@@ -34,6 +34,7 @@ from .api import (  # noqa: E402
     _CUDA_GRID_YZ_MAX,
     _as_custream,
     _check_sm100_or_newer,
+    _check_stochastic_rounding,
     _round_up,
     _torch,
     _validate_encode_scale,
@@ -260,7 +261,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
             ``rht_row`` / ``rht_col``.
         rht_sign_mask: 16-bit sign mask for the 16-point RHT (default ``0xB4D2``). Ignored and
             canonicalized in compile keys when RHT is inactive on all enabled outputs.
-        stochastic_rounding: Enable hardware stochastic rounding via Philox4x32-7 (default
+        stochastic_rounding: Enable hardware stochastic rounding on SM100, SM103 or SM107 (default
             ``False``). ``rng_seed`` and ``rng_offset`` are passed by value, so replaying an
             already-captured CUDA Graph reuses the captured draws; advancing a Python counter
             takes effect only on a new launch or graph capture.
@@ -317,6 +318,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
             raise ValueError(f"residual must match input shape {tuple(input_tensor.shape)}; got {tuple(residual.shape)}")
 
     arch = _check_fused_device_and_dsl(device, "rmsnorm_rht_nvfp4_quantize_forward")
+    _check_stochastic_rounding(arch, stochastic_rounding)
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
@@ -641,7 +643,7 @@ def swiglu_nvfp4_quantize_backward(
         encode_scale: Optional 1-element FP32 CUDA global scale; defaults to ``1.0`` when ``None``.
         clamp_limit: Optional positive finite clamp limit ``L`` matching forward; uses strict
             inequalities (``gate > L``, ``up > L``, ``up < -L``) so clamp endpoints remain active.
-        stochastic_rounding: Enable hardware stochastic rounding via Philox4x32-7 (default
+        stochastic_rounding: Enable hardware stochastic rounding on SM100, SM103 or SM107 (default
             ``False``). ``rng_seed`` and ``rng_offset`` are passed by value, so replaying an
             already-captured CUDA Graph reuses the captured draws; advancing a Python counter
             takes effect only on a new launch or graph capture.
@@ -691,6 +693,7 @@ def swiglu_nvfp4_quantize_backward(
 
     device = gate_up.device
     arch = _check_fused_device_and_dsl(device, "swiglu_nvfp4_quantize_backward")
+    _check_stochastic_rounding(arch, stochastic_rounding)
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)

@@ -18,13 +18,16 @@ pytestmark = pytest.mark.L0
 _E2M1_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
 
-def _require_sm100(device: torch.device | None = None) -> None:
+_SR_ARCHS = ((10, 0), (10, 3), (10, 7))
+
+
+def _require_sm100(device: torch.device | None = None) -> tuple[int, int]:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     try:
         from cudnn.quantize.nvfp4_training.fused_api import _check_fused_device_and_dsl
 
-        _check_fused_device_and_dsl(device or torch.device("cuda"), "NVFP4 fused training tests")
+        return _check_fused_device_and_dsl(device or torch.device("cuda"), "NVFP4 fused training tests")
     except (ImportError, NotImplementedError, RuntimeError) as exc:
         pytest.skip(str(exc))
 
@@ -244,7 +247,7 @@ def test_nvfp4_adamw_step_forward_reference_and_bitwise_wt(grad_dtype, gate_up_i
 
 
 def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
-    _require_sm100()
+    arch = _require_sm100()
     torch.manual_seed(42)
     m, k = 128, 128
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
@@ -270,7 +273,7 @@ def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
     s.wait_stream(torch.cuda.current_stream())
     cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, w_rms, return_colwise=True, stream=s)
     cudnn.ops.swiglu_nvfp4_quantize_forward(gu, return_colwise=True, stream=s)
-    cudnn.ops.swiglu_nvfp4_quantize_backward(gu, da, stochastic_rounding=True, stream=s)
+    cudnn.ops.swiglu_nvfp4_quantize_backward(gu, da, stochastic_rounding=arch in _SR_ARCHS, stream=s)
     cudnn.ops.nvfp4_adamw_step_forward(
         w_adam,
         g_adam,
@@ -727,6 +730,19 @@ def test_nvfp4_fused_ops_input_validation():
     assert torch.equal(sb_a["colwise_scale_tensor"].view(torch.uint8), sb_b["colwise_scale_tensor"].view(torch.uint8))
 
 
+def test_nvfp4_fused_ops_reject_stochastic_rounding_on_sm120(monkeypatch):
+    from cudnn.quantize.nvfp4_training import fused_api
+
+    x = torch.empty((16, 32), device="cuda")
+    monkeypatch.setattr(fused_api, "_check_sm100_or_newer", lambda device: (12, 0))
+    monkeypatch.setattr(fused_api, "_fused_kernels", lambda: pytest.fail("expected rejection before kernel import"))
+    fused_api._check_fused_device_and_dsl(x.device)  # Warm the device cache.
+    with pytest.raises(NotImplementedError, match="stochastic_rounding"):
+        cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, x[0], stochastic_rounding=True)
+    with pytest.raises(NotImplementedError, match="stochastic_rounding"):
+        cudnn.ops.swiglu_nvfp4_quantize_backward(x, x.view(32, 16)[:16], stochastic_rounding=True)
+
+
 def test_nvfp4_fused_ops_sm107_and_dsl_decline(monkeypatch):
     """Rule 7: SM107 requires CuTe DSL compiler >= CUDA 13.4 before JIT, and sub-floor DSL declines cleanly (runs independently of GPU arch)."""
     fused_api_mod = pytest.importorskip("cudnn.quantize.nvfp4_training.fused_api")
@@ -759,8 +775,8 @@ def test_nvfp4_fused_ops_sm107_and_dsl_decline(monkeypatch):
             fused_api_mod.nvfp4_adamw_step_forward(w32, w32.clone(), w32.clone(), w32.clone(), enc, step=float("nan"))
 
 
-def test_nvfp4_fused_ops_large_encode_scale_split_and_rng_offset_control():
-    """Fused AdamW (W/W^T), RMSNorm (1D/dual), and SwiGLU (fwd/bwd) match standalone split-scale packing at encode_scale=2^127, and changed rng_offset alters SR draws."""
+def test_nvfp4_fused_ops_large_encode_scale_split():
+    """Fused AdamW, RMSNorm and SwiGLU match standalone split-scale packing at encode_scale=2^127."""
     _require_sm100()
     dev = torch.device("cuda")
     m, k = 128, 128
@@ -841,7 +857,11 @@ def test_nvfp4_fused_ops_large_encode_scale_split_and_rng_offset_control():
     assert torch.equal(sb_out["packed_tensor"].view(torch.uint8), ref_sb["packed_tensor"].view(torch.uint8))
     assert torch.equal(sb_out["colwise_packed_tensor"].view(torch.uint8), ref_sb["colwise_packed_tensor"].view(torch.uint8))
 
-    # 4. Changed-offset control: distinct rng_offset changes packed SR bytes, while CUDA Graph replay keeps captured offset
+
+def test_nvfp4_fused_ops_rng_offset_control():
+    if _require_sm100() not in _SR_ARCHS:
+        pytest.skip("NVFP4 stochastic rounding requires SM100, SM103 or SM107")
+    dev = torch.device("cuda")
     torch.manual_seed(99)
     x_sr = torch.randn((128, 128), dtype=torch.bfloat16, device=dev) * 0.5
     w_sr = torch.ones((128,), dtype=torch.bfloat16, device=dev)
