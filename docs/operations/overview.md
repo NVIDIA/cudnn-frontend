@@ -75,6 +75,7 @@ The experimental API catalog includes:
 - [Simplified Sparse Attention: attention and trainable indexer](/operations/sparse_attention/simplified_sparse_attention)
 - [Query Sparse Attention (QSA): attention and indexer entry points](/operations/sparse_attention/qsa)
 - [QSA training from existing token indices](/operations/sparse_attention/qsa/qsa_indexed)
+- [Batch-invariant sparse MLA forward](/operations/sparse_attention/sparse_mla) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/sparse_attention/sparse_mla.md))
 - [DeepSeek Sparse Attention (DSA)](/operations/sparse_attention/dsa)
 - [Pooled DSA](/operations/sparse_attention/pooled_dsa): full indexer, selection from logits, cache update, and index expansion
 - [Fused DSA indexer and exact top-k (Cake)](/operations/dsa_indexer_topk)

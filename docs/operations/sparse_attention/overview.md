@@ -6,6 +6,7 @@ and related compression operations. The APIs are experimental and subject to cha
 | API | Use |
 | --- | --- |
 | [Native Sparse Attention (NSA)](/operations/sparse_attention/nsa) | Selection, compression, top-k, and sliding-window attention. |
+| [Batch-invariant sparse MLA forward](/operations/sparse_attention/sparse_mla) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/sparse_attention/sparse_mla.md)) | Prefill and decode from ordered cache rows with BF16 or FP8 E4M3 queries. |
 | [DeepSeek Sparse Attention (DSA)](/operations/sparse_attention/dsa) | Sparse attention and its indexer, score, and top-k operations. |
 | [Pooled DSA](/operations/sparse_attention/pooled_dsa) | Pooled indexer, selection from logits, cache update, and index expansion over pools of index keys. |
 | [Simplified Sparse Attention](/operations/sparse_attention/simplified_sparse_attention) | Packed attention with a trainable top-k indexer. |
