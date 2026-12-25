@@ -406,6 +406,13 @@ _SPLIT_KV_SERIAL_COMBINE_COST = 0.1
 # ~1.1 us a 128-key tile on B300 against the bf16 decode tile's 0.36), so one
 # split of serial combine is a third as many tile units.
 _SPLIT_KV_SERIAL_COMBINE_COST_QUANTIZED = 0.03
+# cc 10.7 half d128 paged decode (_sm107_half_decode_split): a split's partials cost a tenth of the shared prices, so a small launch
+# splits past 16, and no partition keeps fewer than four KV tiles, which stops a short cache from over-splitting
+# (study sm107_d128_decode_split_partials_20261223).
+_SM107_DECODE_SPLIT = dict(
+    combine_floor=0.1 * _SPLIT_KV_COMBINE_FLOOR, combine_cost=0.1 * _SPLIT_KV_COMBINE_COST, serial_combine_cost=0.1 * _SPLIT_KV_SERIAL_COMBINE_COST, min_tiles=4
+)
+_SM107_DECODE_SPLIT_MAX_S_Q = 16
 # The S_q from which sm100/split_combine launches the serial combine; mirrors
 # its ``SQ <= ROWS_PER_BLOCK // 2`` routing (pinned by test_split_kv_heuristic).
 _SERIAL_COMBINE_MIN_SQ = 3
@@ -3521,7 +3528,27 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
         )
     if _sm100_half_decode_split(caps, facts, cga):
         return dict(_SM100_DECODE_SPLIT)
+    if _sm107_half_decode_split(caps, facts):
+        return dict(_SM107_DECODE_SPLIT)
     return {}
+
+
+def _sm107_half_decode_split(caps: Capabilities, facts) -> bool:
+    """cc 10.7 half d128 paged decode with dense Q on the timed part's SM count: S_q <= 16, causal (or one row), no window or sink, not
+    THD. The domain of _SM107_DECODE_SPLIT."""
+    return (
+        caps.sm_lo == 107
+        and not (caps.is_fp8 or caps.is_mxfp8 or facts.is_fp8 or facts.is_mxfp8)
+        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.device_sm_count == _SM107_MEASURED_SMS
+        and facts.has_paged_kv
+        and not facts.thd
+        and facts.window_left is None
+        and not facts.has_sink
+        and (facts.causal or facts.s_q == 1)
+        and facts.s_q <= _SM107_DECODE_SPLIT_MAX_S_Q
+    )
 
 
 def _sm100_fp8_paged_decode_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
@@ -3901,6 +3928,9 @@ def _split_points(
     if unsplit_knobs is not None:
         unsplit_pack_g = _pack_gqa_group(caps, facts, unsplit_knobs.tile_m, unsplit_knobs.pack_gqa)
     overrides = _split_model_overrides(caps, facts, tile_m, pack_g, cga, tile_n)
+    serial_combine_cost = overrides.pop(
+        "serial_combine_cost", _SPLIT_KV_SERIAL_COMBINE_COST_QUANTIZED if (facts.is_fp8 or facts.is_mxfp8) else _SPLIT_KV_SERIAL_COMBINE_COST
+    )
     swap_tile, swap_live, swap_units = None, 0, 0
     if _sm100_fp8_swap_ab_split(caps, facts, cga, pack_g) or _sm107_fp8_swap_ab_unit(caps, facts, cga, pack_g):
         # The swap-AB decode body launches its token units. Its 16- and 32-column units take their own split model below; the
@@ -3938,7 +3968,7 @@ def _split_points(
             unsplit_launch=unsplit_launch,
             **overrides,
             serial_combine=facts.s_q >= _SERIAL_COMBINE_MIN_SQ,
-            serial_combine_cost=_SPLIT_KV_SERIAL_COMBINE_COST_QUANTIZED if (facts.is_fp8 or facts.is_mxfp8) else _SPLIT_KV_SERIAL_COMBINE_COST,
+            serial_combine_cost=serial_combine_cost,
         )
 
     if (swap_tile, swap_live) in fp8_swap_ab_split_costs(facts.device_cc).cta:
@@ -4303,6 +4333,8 @@ SM107_PAGED_D64_SPLIT_MAX_B = 16
 SM107_PAGED_D64_SPLIT_Q = (16, 1024)
 SM107_PAGED_D64_SPLIT_KV = (2048, 131072)
 SM107_PAGED_D64_SPLIT_PAGES = (16, 64)
+# A one-tile D64 GQA chunk the budgets above leave unsplit splits on this many waves of SMs (study rubin_d64_one_tile_split_20261223).
+SM107_PAGED_D64_ONE_TILE_SPLIT_WAVES = 3
 
 
 def _sm100_paged_d128_max_b(facts) -> int:
@@ -4392,28 +4424,12 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         splits, pack = sm100_paged_d128_split_class(facts)
         # A group the tile does not divide splits packed, or unpacked within one Q tile (past it the unpacked split trailed).
         return (splits, pack) if pack or 128 % (facts.h_q // facts.h_kv) == 0 or facts.s_q <= 128 else (1, False)
-    # Rubin budget from the same declared packed-token capacity bound as Blackwell.
-    # Never read runtime sequence lengths here.
-    kv_tiles = _ceil_div(facts.s_kv, 128)
-    sm_count = facts.device_sm_count or 128
-    choices = []
-    for pack in (False, True):
-        group = facts.h_q // facts.h_kv if pack else 1
-        units = _d128_thd_split_units(facts, group)
-        if not units:
-            continue
-        # Keep four KV tiles per partition to amortize setup/combine. Past one Q tile the declared capacity
-        # overstates mixed-length GQA units, so those chunks get a two-wave budget; MHA / group 2 keep one wave.
-        prefill_gqa = facts.h_q // facts.h_kv >= 4 and min(facts.s_q, facts.max_total_seq_len_q or facts.s_q) > 128
-        waves = SM107_PAGED_PREFILL_SPLIT_WAVES if prefill_gqa and not first_wave else 1
-        budget = min(16, max(1, waves * sm_count // units), max(1, kv_tiles // 4))
-        loop_tiles = _ceil_div(kv_tiles, budget)
-        splits = _ceil_div(kv_tiles, loop_tiles)
-        if splits > 1:
-            work = _ceil_div(units * splits, sm_count) * loop_tiles
-            # Equal loop work prefers fewer partials, then fewer physical CTAs, then the packed grid: the declaration bounds
-            # the live tokens from above, and packed tiles shrink with them while unpacked ones keep a tile per head.
-            choices.append((work, splits, units, not pack, pack))
+    # Past one Q tile the declared capacity overstates mixed-length GQA units, so those chunks get a two-wave budget;
+    # MHA / group 2 keep one wave.
+    kv_tiles, sm_count = _ceil_div(facts.s_kv, 128), facts.device_sm_count or 128
+    one_tile = min(facts.s_q, facts.max_total_seq_len_q or facts.s_q) <= 128
+    prefill_gqa = facts.h_q // facts.h_kv >= 4 and not one_tile
+    choices = _sm107_paged_split_choices(facts, SM107_PAGED_PREFILL_SPLIT_WAVES if prefill_gqa and not first_wave else 1)
     if choices:
         work, splits, units, _, pack = min(choices)
         if (facts.d_qk, facts.d_v) == (128, 128) and facts.s_kv <= SM107_PAGED_SPLIT_WAVE_MAX_KV and units * splits > sm_count:
@@ -4425,8 +4441,38 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     if caps.sm_lo == 107 and facts.b <= 4 and facts.s_q <= 128 and 8192 <= facts.s_kv <= SM107_PAGED_ONE_TILE_EXTRA_WAVE_MAX_KV:
         # Preserve first-wave choices. One-tile queries can use more waves;
         # longer queries can already use an efficient backend prefill tile.
-        return _d128_thd_split_wave_choice(facts)
+        splits, pack = _d128_thd_split_wave_choice(facts)
+        if splits > 1:
+            return splits, pack
+    if one_tile and not first_wave and (facts.d_qk, facts.d_v) == (64, 64):
+        # Left unsplit, a one-tile D64 GQA chunk runs the multi-Q tile, which trails the split single-Q plan.
+        choices = _sm107_paged_split_choices(facts, SM107_PAGED_D64_ONE_TILE_SPLIT_WAVES)
+        if choices:
+            _, splits, _, _, pack = min(choices)
+            return splits, pack
     return 1, False
+
+
+def _sm107_paged_split_choices(facts, waves: int):
+    """Rubin (loop work, splits, units, unpacked, pack) per grid that splits within ``waves`` waves of SMs.
+
+    The budget comes from the same declared packed-token capacity bound as Blackwell; never read runtime sequence lengths
+    here. A partition keeps four KV tiles to amortize setup and combine. Equal loop work prefers fewer partials, then
+    fewer physical CTAs, then the packed grid: the declaration bounds the live tokens from above, and packed tiles shrink
+    with them while unpacked ones keep a tile per head."""
+    kv_tiles = _ceil_div(facts.s_kv, 128)
+    sm_count = facts.device_sm_count or 128
+    choices = []
+    for pack in (False, True):
+        units = _d128_thd_split_units(facts, facts.h_q // facts.h_kv if pack else 1)
+        if not units:
+            continue
+        budget = min(16, max(1, waves * sm_count // units), max(1, kv_tiles // 4))
+        loop_tiles = _ceil_div(kv_tiles, budget)
+        splits = _ceil_div(kv_tiles, loop_tiles)
+        if splits > 1:
+            choices.append((_ceil_div(units * splits, sm_count) * loop_tiles, splits, units, not pack, pack))
+    return choices
 
 
 THD_D192_SPLIT_MAX_HEADS = 64  # nonpaged THD d192 x 128 MHA splits up to this many heads,
