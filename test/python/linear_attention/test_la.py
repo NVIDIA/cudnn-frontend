@@ -3172,41 +3172,85 @@ def test_steep_narrow_gate_ragged_tail(backend, dtype, gate_dtype, K, variant):
 # ---------------------------------------------------------------------------
 
 
-def gdn2_residual_cancellation_case(K, V, active):
-    """One active token whose fp32 projection ``beta k . S = 0.5 + 1/512`` is a bf16 midpoint: rounding it before the
-    subtraction gives ``Y = 1 - 0.5`` and a final state of ``seed + k * 0.5``; the fp32 residual gives
-    ``Y = 0.5 - 1/512`` and ``seed + k * (0.5 - 1/512)``, both exactly representable.  Every other token has a zero
-    key, so the chunk inverse is the identity and nothing else moves the state."""
+def gdn2_residual_cancellation_case(K, V, active, dtype=torch.bfloat16):
+    """One active token whose fp32 projection ``beta k . S = 0.5 + half_ulp / 2`` is an io-dtype midpoint
+    (``half_ulp = 1/256`` for BF16, ``1/2048`` for FP16): rounding it before the subtraction gives ``Y = 1 - 0.5`` and
+    a final state of ``seed + k * 0.5``; the fp32 residual gives ``Y = 0.5 - half_ulp / 2`` and
+    ``seed + k * (0.5 - half_ulp / 2)``, both exactly representable.  Every other token has a zero key, so the chunk
+    inverse is the identity and nothing else moves the state."""
+    half_ulp = 1 / 256 if dtype == torch.bfloat16 else 1 / 2048
     tokens = 33
-    q = torch.zeros(tokens, 1, K, dtype=torch.bfloat16, device="cuda")
+    q = torch.zeros(tokens, 1, K, dtype=dtype, device="cuda")
     q[..., 0] = 1
     k = torch.zeros_like(q)
-    k[active, :, 0], k[active, :, 1] = 1, 1 / 256
-    v = torch.zeros(tokens, 1, V, dtype=torch.bfloat16, device="cuda")
+    k[active, :, 0], k[active, :, 1] = 1, half_ulp
+    v = torch.zeros(tokens, 1, V, dtype=dtype, device="cuda")
     v[active] = 1
-    w = torch.ones(tokens, 1, V, dtype=torch.bfloat16, device="cuda")
+    w = torch.ones(tokens, 1, V, dtype=dtype, device="cuda")
     g = torch.zeros(tokens, 1, K, dtype=torch.float32, device="cuda")
-    beta = torch.full((tokens, 1, K), 0.5, dtype=torch.bfloat16, device="cuda")
+    beta = torch.full((tokens, 1, K), 0.5, dtype=dtype, device="cuda")
     cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
     seed = torch.zeros(1, 1, V, K, device="cuda")
     seed[..., :2] = 1
     expected = seed.double().clone()
-    expected[..., 0] += 0.5 - 1 / 512
-    expected[..., 1] += (0.5 - 1 / 512) / 256
+    y_val = 0.5 - 0.5 * half_ulp
+    expected[..., 0] += y_val
+    expected[..., 1] += y_val * half_ulp
     return (q, k, v, g, beta, w, cu), seed, expected
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("active", [0, 16], ids=["initial", "steady"])
 @pytest.mark.parametrize("dims", HEAD_DIMS)
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
-def test_gdn2_projection_residual_cancellation(backend, dims, active):
-    """The Y operand keeps the fp32 projection residual: the final state carries the exact ``-k / 512`` correction
-    that the bf16-rounded projection lost (the first chunk with an initial state, and a later chunk).  The summary is not
-    a case: its H starts from a zero state and the initial state enters through the transition, so nothing cancels there."""
-    args, seed, expected = gdn2_residual_cancellation_case(*dims, active)
-    with waive_unsupported(backend, "gdn2"):
+def test_gdn2_projection_residual_cancellation(backend, dims, active, dtype):
+    """The Y operand keeps the fp32 projection residual: the final state carries the exact ``-k * half_ulp / 2``
+    correction that the 16-bit-rounded projection lost (the first chunk with an initial state, and a later chunk).  The
+    summary is not a case: its H starts from a zero state and the initial state enters through the transition, so
+    nothing cancels there."""
+    args, seed, expected = gdn2_residual_cancellation_case(*dims, active, dtype=dtype)
+    with waive_engine_less("gdn2"):
         _, actual = pinned_op(backend, "gdn2")(*args, initial_state=seed, output_final_state=True, batch_invariant=True)
     torch.testing.assert_close(actual.double()[..., :2], expected[..., :2], rtol=0, atol=1e-7)
+    assert torch.count_nonzero(actual[..., 2:]) == 0
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("active", [0, 16], ids=["initial", "steady"])
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdn2_write_gate_residual_cancellation(backend, active, dtype):
+    """The ``W .* V - projection`` FMA stays in FP32 without rounding either ``W .* V`` or ``projection`` early.
+
+    With ``scale = 256``, ``W = 1 - half_ulp``, ``V = scale * (1 + ulp)``, and FP32 projection
+    ``P = scale * (1 + half_ulp)``, the exact FP32 residual is ``-scale * half_ulp * ulp`` (``-2^-13`` in FP16,
+    ``-2^-7`` in BF16, both normal and exact).  Rounding ``W * V`` to 16-bit first yields ``scale`` and residual
+    ``-scale * half_ulp``; rounding ``P`` to 16-bit first (even if ``mul`` + ``sub`` fuse into ``fma.f16x2``) yields
+    ``+scale * half_ulp - scale * half_ulp * ulp``.
+    """
+    ulp = 2**-7 if dtype == torch.bfloat16 else 2**-10
+    half_ulp = 0.5 * ulp
+    scale = 256.0
+    tokens, K, V = 33, 64, 64
+    q = torch.zeros(tokens, 1, K, dtype=dtype, device="cuda")
+    q[..., 0] = 1
+    k = torch.zeros_like(q)
+    k[active, :, 0], k[active, :, 1] = 1, scale * half_ulp
+    v = torch.zeros(tokens, 1, V, dtype=dtype, device="cuda")
+    v[active] = scale * (1 + ulp)
+    w = torch.ones(tokens, 1, V, dtype=dtype, device="cuda")
+    w[active] = 1 - half_ulp
+    g = torch.zeros(tokens, 1, K, dtype=torch.float32, device="cuda")
+    beta = torch.ones(tokens, 1, K, dtype=dtype, device="cuda")
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
+    seed = torch.zeros(1, 1, V, K, device="cuda")
+    seed[..., 0], seed[..., 1] = scale, 1.0
+    expected = seed.double().clone()
+    y_val = -scale * half_ulp * ulp
+    expected[..., 0] += y_val
+    expected[..., 1] += y_val * (scale * half_ulp)
+    with waive_engine_less("gdn2"):
+        _, actual = pinned_op(backend, "gdn2")(q, k, v, g, beta, w, cu, initial_state=seed, output_final_state=True, batch_invariant=True)
+    torch.testing.assert_close(actual.double()[..., :2], expected[..., :2], rtol=0, atol=0)
     assert torch.count_nonzero(actual[..., 2:]) == 0
 
 

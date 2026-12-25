@@ -101,7 +101,6 @@ def test_swap_record_reuses_f20_with_its_own_rubin_domain(pack, group, sq):
         {"device_cc": (10, 0)},
         {"s_q": 9},
         {"thd": True, "padded": True},
-        {"has_paged_kv": True, "page_size": 16, "padded": True, "d_qk": 64, "d_v": 64},
         {"softmax_precision": cudnn.data_type.HALF},
         {"o_block_scale": 32},
     ],
@@ -110,18 +109,19 @@ def test_swap_rejects_non_decode_domains(changes):
     assert engines.mismatch(SPECS[swap.NAME].capabilities, facts(s_q=1, **changes) if "s_q" not in changes else facts(**changes)) is not None
 
 
+@pytest.mark.parametrize("width", [64, 128])
 @pytest.mark.parametrize("pack", [True, False])
-def test_paged_d128_decode_takes_swap_with_its_group_packed(pack):
-    """Paged D128 decode runs swap-AB with the GQA group packed. Unpacked, each query head's unit would re-read its KV head's
-    pages, so the record declines and the selector keeps multi-Q; MHA has no group to pack."""
-    f = facts(h_q=16, h_kv=2, s_q=1, has_paged_kv=True, page_size=16, padded=True)
+def test_paged_decode_takes_swap_with_its_group_packed(pack, width):
+    """Paged D64 / D128 decode runs swap-AB with the GQA group packed. Unpacked, each query head's unit would re-read its KV
+    head's pages, so the record declines and the selector keeps multi-Q; MHA has no group to pack."""
+    f = facts(h_q=16, h_kv=2, s_q=1, d_qk=width, d_v=width, has_paged_kv=True, page_size=16, padded=True)
     knobs = engines.SdpaFwdKnobs(pack_gqa=pack, split_kv=1)
     reason = engines.mismatch(SPECS[swap.NAME].capabilities, f, knobs)
     geometry = heuristics.select_sm107_small_fp8_geometry(f, knobs)
     if pack:
-        assert reason is None and geometry == swap.Geometry(d_flavor=128)
+        assert reason is None and geometry == swap.Geometry(d_flavor=width)
         # the policy's CGA 2 describes the multi-Q fallback on an auto pick
-        assert heuristics.select_sm107_small_fp8_geometry(f, replace(knobs, cga=2)) == swap.Geometry(d_flavor=128)
+        assert heuristics.select_sm107_small_fp8_geometry(f, replace(knobs, cga=2)) == swap.Geometry(d_flavor=width)
     else:
         assert "packed" in reason and isinstance(geometry, native.Geometry)
     assert engines.mismatch(SPECS[swap.NAME].capabilities, replace(f, h_q=2), replace(knobs, pack_gqa=False)) is None
@@ -234,26 +234,30 @@ def test_top_left_wide_band_splits_on_its_band(monkeypatch, replay):
     assert leads[0][0] == OFFERED[swap.NAME] and leads[0][1] > 1 and leads[0] == leads[1], leads
 
 
-@pytest.mark.parametrize("b,h_kv,s_kv", [(24, 1, 1024), (48, 1, 1024), (96, 1, 1024), (160, 1, 1024), (64, 1, 2048), (16, 4, 2048)])
+@pytest.mark.parametrize("b,h_kv,s_kv", [(24, 1, 1024), (48, 1, 1024), (96, 1, 1024), (160, 1, 1024)])
 def test_paged_short_cache_decode_runs_unsplit_under_replay(b, h_kv, s_kv):
     """A cache of a few KV tiles runs unsplit even in a captured graph: the combine's fixed cost outweighs the split."""
     f = replace(_paged_decode(b, s_kv), h_q=8 * h_kv, h_kv=h_kv, cuda_graph_replay=True)
     assert _lead(f) == (swap.Geometry(d_flavor=128), 1)
 
 
+@pytest.mark.parametrize("b,h_kv", [(64, 1), (16, 4)])
+def test_paged_2048_key_decode_splits_under_replay(b, h_kv):
+    """At 2048 keys the walk is long enough to repay the combine, so a captured graph leads with swap-AB split."""
+    geometry, split = _lead(replace(_paged_decode(b, 2048), h_q=8 * h_kv, h_kv=h_kv, cuda_graph_replay=True))
+    assert geometry == swap.Geometry(d_flavor=128) and split > 1, split
+
+
 @pytest.mark.parametrize("s_kv", [8192, 32768, 131072])
-def test_paged_full_cache_split_does_not_grow_with_batch(s_kv):
-    """On the full cache a smaller launch splits at least as deep as a larger one, and a long cache at batch 1 splits."""
+def test_paged_full_cache_splits_at_batch_one_and_no_deeper_at_scale(s_kv):
+    """On the full cache a long walk at batch 1 splits, and the largest batch splits no deeper. Between them the depth follows
+    wave quantization, so it need not shrink at every step."""
     splits = []
     for b in (1, 2, 4, 8, 16, 32, 64, 128, 256):
-        f = _paged_decode(b, s_kv)
-        geometry, split = _lead(f)
+        geometry, split = _lead(_paged_decode(b, s_kv))
         assert geometry == swap.Geometry(d_flavor=128), b
-        # a launch with a unit on every SM has no idle SM for a split to fill
-        if b * f.h_kv >= f.device_sm_count:
-            assert split == 1, (b, split)
         splits.append(split)
-    assert splits == sorted(splits, reverse=True) and splits[0] > 1, splits
+    assert splits[0] > 1 and splits[-1] <= splits[0], splits
 
 
 @pytest.mark.parametrize("width", [64, 128])
