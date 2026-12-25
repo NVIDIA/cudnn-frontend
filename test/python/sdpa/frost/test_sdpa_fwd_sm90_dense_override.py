@@ -180,11 +180,13 @@ def test_bounded_adapter_declared_batch_fits_the_grid(B):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("padded", [False, True], ids=["dense", "lengths"])
 @torch_fork_set_rng(seed=2311)
-def test_dense_override_declarations_share_one_compile(monkeypatch, tmp_path):
+def test_dense_override_declarations_share_one_compile(monkeypatch, tmp_path, padded):
     """Two bounded declarations with different B, S and strides: the second plan builds with compiles refused, from the
-    device-keyed cache that records the entry it serializes, and both run a live problem inside either declaration. A
-    one-sequence declaration orders its TMA modes differently and builds its own kernel."""
+    device-keyed cache that records the entry it serializes, and both run a live problem inside either declaration (its
+    batch is neither declaration's nor the key's). A one-sequence declaration orders its TMA modes differently and builds
+    its own kernel."""
     import contextlib
 
     import cudnn
@@ -196,27 +198,39 @@ def test_dense_override_declarations_share_one_compile(monkeypatch, tmp_path):
     monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
     compiled_cache.clear_memo()
     hq, hk, d, io, dtype = 8, 2, 128, cudnn.data_type.BFLOAT16, torch.bfloat16
-    b, sq, skv = 2, 200, 300
+    b, sq, skv = 3, 200, 300
+    q_lengths, kv_lengths = ([sq - 37 * i for i in range(b)], [skv - 53 * i for i in range(b)]) if padded else ([sq] * b, [skv] * b)
     entries = []
     for i, (B, S) in enumerate([(4, 512), (6, 320)]):
         hits = compiled_cache.stats()["memo_hits"]
         with compiled_cache.refuse_compiles() if i else contextlib.nullcontext():
-            g = _graph(B, hq, hk, S, d, io, "br", False)
+            g = _graph(B, hq, hk, S, d, io, "br", padded)
         if i:
             assert compiled_cache.stats()["memo_hits"] > hits
         entries.append(g._plan_kernel_entries[0])
         live = {n: torch.randn(b, s, h, d, device="cuda", dtype=dtype) * 0.5 for n, s, h in (("q", sq, hq), ("k", skv, hk), ("v", skv, hk))}
+        for j, (ql, kl) in enumerate(zip(q_lengths, kv_lengths)):
+            live["q"][j, ql:] = float("nan")
+            live["k"][j, kl:] = float("nan")
+            live["v"][j, kl:] = float("nan")
         o = torch.full((b, sq, hq, d), _SENTINEL, device="cuda", dtype=dtype)
         stats = torch.full((b, hq, sq, 1), _SENTINEL, device="cuda", dtype=torch.float32)
         pack = {1: live["q"].permute(0, 2, 1, 3), 2: live["k"].permute(0, 2, 1, 3), 3: live["v"].permute(0, 2, 1, 3), 4: o.permute(0, 2, 1, 3), 5: stats}
         shapes = [[b, hq, sq, d], [b, hk, skv, d], [b, hk, skv, d], [b, hq, sq, d], [b, hq, sq, 1]]
         strides = [_bshd(b, hq, sq, d), _bshd(b, hk, skv, d), _bshd(b, hk, skv, d), _bshd(b, hq, sq, d), [hq * sq, sq, 1, 1]]
+        uids = [1, 2, 3, 4, 5]
+        if padded:
+            for uid, values in ((6, q_lengths), (7, kv_lengths)):
+                pack[uid] = torch.tensor(values, dtype=torch.int32, device="cuda").view(b, 1, 1, 1)
+                uids.append(uid)
+                shapes.append([b, 1, 1, 1])
+                strides.append([1, 1, 1, 1])
         ws = torch.empty(max(g.get_workspace_size_plan_at_index(0), 1), device="cuda", dtype=torch.uint8)
-        g.execute_plan_at_index(pack, ws, 0, override_uids=[1, 2, 3, 4, 5], override_shapes=shapes, override_strides=strides)
+        g.execute_plan_at_index(pack, ws, 0, override_uids=uids, override_shapes=shapes, override_strides=strides)
         torch.cuda.synchronize()
-        ref, ref_stats = _reference(*(live[n].transpose(1, 2) for n in ("q", "k", "v")), [sq] * b, [skv] * b, "br")
+        ref, ref_stats = _reference(*(live[n].transpose(1, 2) for n in ("q", "k", "v")), q_lengths, kv_lengths, "br")
         torch.testing.assert_close(o.transpose(1, 2).float(), ref.float(), atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(stats[..., 0], ref_stats, atol=1e-3, rtol=1e-3)
     assert entries[0] and entries[1] == entries[0]
-    one = _graph(1, hq, hk, 320, d, io, "br", False)
+    one = _graph(1, hq, hk, 320, d, io, "br", padded)
     assert one._plan_kernel_entries[0] and one._plan_kernel_entries[0] != entries[0]
