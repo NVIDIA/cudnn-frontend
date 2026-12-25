@@ -351,13 +351,15 @@ SF_ROW = TILE_K // 16
 RAW_SF_OFF = RAW_HALF_BYTES
 FP8_BOX_ROWS = min(KV_BOX_ROWS, HALF_ROWS)
 # Pages below one 8-row box: the TMA warp's lanes copy each raw half with 16-byte cp.async (lane l: granule l % 16 of keys
-# l // 16 + 2 i), every lane arriving (noinc) on raw full and the elected lane's plain arrive publishing the command word.
+# l // 16 + 2 i), every lane arriving (noinc) on raw full. Each copying warp then syncs its lanes and makes one plain arrive,
+# which releases its NVFP4 scale rows stored synchronously (the noinc arrivals order only the cp.async copies); the TMA
+# warp's also publishes the command word.
 RAW_GATHER = LOW_BIT_KV and PAGED_KV and PAGE_SIZE < 8
 RAW_GRANULES = TILE_K // (16 * KV_PACK)
 RAW_KEY_STRIDE = 32 // RAW_GRANULES if LOW_BIT_KV else 1
 # COPY_WARPS warps after the converters walk the TMA warp's fill order too and take their share of each half's copies
 # (part p of RAW_PARTS: keys RAW_KEY_STRIDE * (p + RAW_PARTS * i) + lane // RAW_GRANULES); the TMA warp keeps Q, the
-# command words and the plain arrive.
+# command words.
 COPY_WARPS = int(getattr(CFG, "COPY_WARPS", 0))
 RAW_PARTS = 1 + COPY_WARPS if RAW_GATHER else 1
 K_TMEM_OFF = 128
@@ -655,8 +657,10 @@ def _bi_fp8_fill(fp8, ld, tma, block_table_tensor, batch_idx, kv_head_idx, n_pag
                 live = (slot >= first_page_b) & (slot < n_pages_b)
                 page = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
                 _bi_stage_sf_row(sf, s_raw[r], lane + cutlass.Int32(kk * 32), page, g % cutlass.Int32(PAGE_SIZE), kv_head_idx, live)
-            # Hooked to raw full: one pending arrival per lane, completed with its copies.
+            # Hooked to raw full: one pending arrival per lane, completed with its copies. The warp sync orders the lanes'
+            # synchronous scale stores before the elected lane's release arrival below.
             nvvm.inline_ptx("cp.async.mbarrier.arrive.shared.b64 [$0];", read_only_args=[raw_full[r].smem_ptr.data_ptr()])
+            cute.arch.sync_warp()
         elect = nvvm.elect_sync()
         if elect:
             raw_cmd[r] = cutlass.Int32(2) * cmd + cutlass.Int32(h)
@@ -719,8 +723,8 @@ def _bi_fp8_gather(fp8, ld, pool, bt, batch_idx, kv_head_idx, n_pages_b, first_p
             in_range = (slot >= first_page_b) & (slot < n_pages_b)
             pages.append(_select_i32(in_range, cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)]), cutlass.Int32(-1)))
         raw_empty[r].wait(((hl // cutlass.Int32(RAW_STAGES)) & cutlass.Int32(1)) ^ cutlass.Int32(1))
-        elect = nvvm.elect_sync() & lead
-        if elect:
+        warp_elect = nvvm.elect_sync()
+        if warp_elect & lead:
             raw_cmd[r] = cutlass.Int32(2) * cmd + cutlass.Int32(h)
         for i in cutlass.range_constexpr(HALF_ROWS // (RAW_KEY_STRIDE * RAW_PARTS)):
             key = key0 + cutlass.Int32(i * RAW_KEY_STRIDE * RAW_PARTS)
@@ -735,7 +739,8 @@ def _bi_fp8_gather(fp8, ld, pool, bt, batch_idx, kv_head_idx, n_pages_b, first_p
                 if gran == cutlass.Int32(0):
                     _bi_stage_sf_row(sf, s_raw[r], key, pages[i], row, kv_head_idx, live)
         _arrive_noinc(raw_full[r].smem_ptr)
-        raw_full[r].arrive(n_bytes=0, pred=elect)
+        cute.arch.sync_warp()
+        raw_full[r].arrive(n_bytes=0, pred=warp_elect)
 
 
 @cute.jit
@@ -746,12 +751,12 @@ def _bi_fp8_stop(fp8, ld):
     hl = cutlass.Int32(2) * ld
     r = hl % cutlass.Int32(RAW_STAGES)
     raw_empty[r].wait(((hl // cutlass.Int32(RAW_STAGES)) & cutlass.Int32(1)) ^ cutlass.Int32(1))
-    elect = nvvm.elect_sync() & (_fp8_part(fp8) == cutlass.Int32(0))
-    if elect:
+    warp_elect = nvvm.elect_sync()
+    if warp_elect & (_fp8_part(fp8) == cutlass.Int32(0)):
         raw_cmd[r] = cutlass.Int32(RAW_STOP)
     if cutlass.const_expr(RAW_GATHER):
         _arrive_noinc(raw_full[r].smem_ptr)
-    raw_full[r].arrive(n_bytes=0, pred=elect)
+    raw_full[r].arrive(n_bytes=0, pred=warp_elect)
     if cutlass.const_expr(RAW_GATHER):
         gather_wait_all()
 
@@ -3314,7 +3319,7 @@ def _kernel(
         mb_raw_full = MBarrier(
             cutlass.Array(cutlass.Int64, RAW_STAGES, alignment=16, space=cutlass.AddressSpace.smem),
             stages=RAW_STAGES,
-            init_count=1 + (32 * RAW_PARTS if RAW_GATHER else 0),
+            init_count=RAW_PARTS + (32 * RAW_PARTS if RAW_GATHER else 0),
             producer=Producer.TMA_LOAD,
         )
         mb_raw_empty = MBarrier(

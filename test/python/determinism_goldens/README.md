@@ -1485,7 +1485,7 @@ E5M2 K/V (tested with E4M3). D256 NVFP4 on the swap-AB placement: next section.
 
 ### SM100 / SM103 NVFP4 K/V on the D256 swap-AB decode placement (2026-12-25 PT)
 
-Engine 20573 now takes NVFP4 K/V (FP4_E2M1 with E4M3 block scales, optional per-tensor `descale_k` / `descale_v`) at D256,
+Engine 20573 now takes NVFP4 K/V (FP4_E2M1 with E4M3 block scales and per-tensor `descale_k` / `descale_v`, both required, 1.0 when unused) at D256,
 at every page size it serves (1, 2, 4 and at least 8 keys). Each raw half slot holds the half's packed bytes (8 KiB) and,
 staged beside them by the same fill with 16 B `cp.async` copies (zero for a key on a page past the request or before the
 window), its block-scale rows in the cache's layout (V's linear or `token_swizzle_4`); the converter warps multiply each
@@ -1505,6 +1505,14 @@ subtile's block offset (36 of 36), and the small-page copy skipping the scale ro
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
 | SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1526 passed, 35 skipped |
+
+Block-scale rows that are not 16-byte aligned are stored byte by byte instead of copied; every warp that copies a half
+(the TMA warp, and the copy warps at pages below 8 keys) syncs its lanes and then arrives on the slot's full barrier
+itself, which releases those stores to the converter warps. `test_nvfp4_kv_swap_unaligned_block_scales` starts K's or
+V's scale pool one byte into its allocation, at pages 2 and 16, and every swap-AB plan stores the aligned pool's O and
+Stats bytes over three launches of a decode across every SM (4 passed). Adding 8 to each byte-stored scale fails it at
+page 2 for K and V. With the stores unreleased the test still passed on the SM100 part above (the race did not
+show), so the release rests on the PTX ordering rules, not on that test.
 
 Not covered: SM103 and SM107 hardware (SM107's row on the shared body declines low-bit K/V at D256).
 

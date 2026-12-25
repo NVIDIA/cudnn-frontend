@@ -2114,6 +2114,43 @@ def test_low_bit_kv_swap_raw_slots_under_warm_stress(kv, walk, page, rows, monke
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103) or 256 not in NVFP4_KV_DIMS, reason="the swap-AB placement takes NVFP4 K/V at D256 on SM100 / SM103")
+@pytest.mark.parametrize("side", ["k", "v"])
+@pytest.mark.parametrize("page", [2, 16])
+def test_nvfp4_kv_swap_unaligned_block_scales(page, side):
+    """NVFP4 K/V on the swap-AB decode placement with one operand's block-scale pool one byte into its allocation: every
+    scale row misses cp.async's alignment and is stored byte by byte, by each copying warp at page 2 and by the TMA warp at
+    page 16, before the converters read the slot. Over a decode of many units (repeated raw-slot refills), every swap-AB
+    plan stores, launch after launch, the O and Stats bytes it stores over the aligned pool."""
+    d = 256
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    reqs = _nvfp4_problem(d, lengths=(700,) * sms)
+    decode = [(r, 699, 700) for r in range(sms)]
+    aligned = _nvfp4_dense(reqs, decode, d, page=page, descale=(1.0, 1.0))
+    offset = _nvfp4_dense(reqs, decode, d, page=page, descale=(1.0, 1.0), sf_offset=(side,))
+    assert sum(t.dtype == torch.float8_e4m3fn and t.data_ptr() % 2 == 1 for t in offset.vp.values()) == 1
+
+    swap = [p for p in offset.plans if offset.g.get_plan_name_at_index(p).startswith(SWAP)]
+    assert swap, "no swap-AB plan"
+    by_key = {_plan_key(aligned, p): p for p in aligned.plans}
+    for p in swap:
+        outs = []
+        for run, plan in ((aligned, by_key[_plan_key(offset, p)]), (offset, p)):
+            run.g.select_plan(plan)
+            run.g.build_plans()
+            ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+            for _ in range(1 if run is aligned else 3):
+                for out in ("o", "stats"):
+                    run.out[out].view(torch.uint8).fill_(0xFF)
+                run.g.execute(run.vp, ws)
+                torch.cuda.synchronize()
+                outs.append({out: run.out[out].view(torch.uint8).clone() for out in ("o", "stats")})
+        for i, got in enumerate(outs[1:]):
+            for out in ("o", "stats"):
+                assert torch.equal(got[out], outs[0][out]), (_plan_key(offset, p), side, page, i, out)
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103) or 256 not in FP8_KV_DIMS, reason="the swap-AB placement takes FP8 K/V at D256 on SM100 / SM103")
 def test_fp8_kv_swap_declines_key_mask():
     """FP8 K/V decode with a key_mask declines with the swap-AB placement's reason instead of reading FP8 bytes as half
@@ -3406,10 +3443,13 @@ def _poisoned(shape, gen, scales):
     return torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8).cuda()
 
 
-def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False, window=None, nan_before_window=False, dtype=torch.bfloat16):
+def _nvfp4_dense(
+    reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False, window=None, nan_before_window=False, dtype=torch.bfloat16, sf_offset=()
+):
     """Dense padded Q over dense padded or paged NVFP4 K / V (``swizzle``: V scales in the 4-token in-page layout);
     ``thd``: ragged Q, O and Stats instead (paged K / V only). ``nan_before_window``: the pages wholly before the first
-    key a segment's first query row sees under ``window`` keep their poison (NaN scales), as recycled pages would."""
+    key a segment's first query row sees under ``window`` keep their poison (NaN scales), as recycled pages would.
+    ``sf_offset``: the operands (``"k"`` / ``"v"``) whose block-scale pool starts one byte into its allocation."""
     fp4, e4m3 = cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3
     g, vp = _graph(dtype), {}
     gen = torch.Generator().manual_seed(99)
@@ -3463,6 +3503,8 @@ def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, 
                 sf[i, :, (span if page is None else span[1] - span[0]) :] = 0
         if swizzle and name == "v":
             sf = _swizzle_sf(sf)
+        if name in sf_offset:
+            sf = torch.empty(sf.numel() + 16, dtype=torch.uint8, device="cuda")[1 : 1 + sf.numel()].view(sf.shape).copy_(sf)
         nodes[name] = g.tensor(dim=[rows[0], H_KV, rows[1], d], stride=[H_KV * rows[1] * d, rows[1] * d, d, 1], data_type=fp4)
         nodes[f"sf_{name}"] = g.tensor(dim=list(sf.shape), stride=list(sf.stride()), data_type=e4m3)
         vp[nodes[name]], vp[nodes[f"sf_{name}"]] = packed, sf.view(torch.float8_e4m3fn)
