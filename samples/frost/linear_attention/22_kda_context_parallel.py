@@ -12,6 +12,7 @@ on the first local sequence (a zero outgoing-state gradient) and ``torch.ops.cud
 with the following ranks' summaries folded into the one-row gradient state the last local sequence starts from.  The rank bounds come from
 the rank-bound rule on the global sequence boundaries; the slabs' outputs and gradients are checked against the unsplit op.  The backward prepare also returns its context (``output_context``), the buffer the apply takes back to skip the
 passes that would recompute its intermediates (a multi-sequence slab uses the per-token rows alone).
+See ``31_kda_packed_cp.py`` to run the public CP API on multiple GPUs with torchrun.
 """
 
 from __future__ import annotations

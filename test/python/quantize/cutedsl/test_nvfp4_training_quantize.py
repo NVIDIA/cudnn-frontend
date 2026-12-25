@@ -15,12 +15,14 @@ pytestmark = pytest.mark.L0
 _E2M1_LUT = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
 
 
-def _require_sm100():
+def _require_sm100(*, stochastic_rounding=False):
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
-    major, _ = torch.cuda.get_device_capability()
+    major, minor = torch.cuda.get_device_capability()
     if major < 10:
         pytest.skip(f"NVFP4 training quantizers require SM100+, got SM{major}")
+    if stochastic_rounding and (major, minor) not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("NVFP4 stochastic rounding requires SM100, SM103 or SM107")
 
 
 @pytest.mark.parametrize("has_target, error", [(False, "sm_107a"), (True, "CUDA 13.4")])
@@ -102,8 +104,17 @@ def test_nvfp4_training_quantize_arbitrary_shape_and_dtype(dtype, swizzle):
     assert (dq3 - x3.float()).norm() / x3.float().norm() < 0.14
 
 
+def test_nvfp4_training_quantize_rejects_stochastic_rounding_on_sm120(monkeypatch):
+    from cudnn.quantize.nvfp4_training import api
+
+    x = torch.empty((1, 16), device="cuda")
+    monkeypatch.setitem(api._DEVICE_ARCHS, x.device.index, (12, 0))
+    with pytest.raises(NotImplementedError, match="stochastic_rounding"):
+        cudnn.ops.nvfp4_training_quantize_forward(x, stochastic_rounding=True)
+
+
 def test_nvfp4_training_quantize_stochastic_rounding_unbiased():
-    _require_sm100()
+    _require_sm100(stochastic_rounding=True)
     torch.manual_seed(11)
     x = torch.full((64, 64), 1.25, dtype=torch.bfloat16, device="cuda")
     x[:, ::16] = 6.0  # pin every 16-elem block scale to 1.0 so 1.25 sits at the midpoint between 1.0 and 1.5
@@ -131,7 +142,7 @@ def test_nvfp4_training_quantize_stochastic_rounding_unbiased():
 
 @pytest.mark.parametrize("dual", [False, True])
 def test_nvfp4_training_quantize_fixed_draw_replay(dual):
-    _require_sm100()
+    _require_sm100(stochastic_rounding=True)
     from determinism_utils import assert_bitwise, snapshot
 
     x = torch.full((128, 128), 1.25, dtype=torch.bfloat16, device="cuda")

@@ -19,6 +19,16 @@ SUPPORTED_HEAD_DIM_RULE = "Dqk and Dv independently in [8, 128] and divisible by
 _INT32_MAX = 2**31 - 1
 
 
+def backward_dq_layout(q_rows: int, head_dim: int, tile_m: int, *, varlen_batch_size: int) -> tuple[int, int]:
+    """Return padded rows and row stride for one head of the FP32 dQ accumulator.
+
+    Fixed batches use a separate batch axis. THD flattens all sequences and
+    reserves an extra tile per sequence for aligned starting offsets.
+    """
+    rows = ((q_rows + tile_m - 1) // tile_m + varlen_batch_size) * tile_m
+    return rows, (head_dim + 15) // 16 * 16
+
+
 def is_supported_head_dims(head_dim: int, head_dim_v: int) -> bool:
     """Return whether a public head shape has a supported kernel family."""
 

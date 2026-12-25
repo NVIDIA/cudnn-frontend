@@ -15,7 +15,9 @@ import cudnn
 from cudnn.sdpa import placement_table as pt
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.cpu_only_test
+# Host-side and arch-independent. The owner lane is the sm100 GPU lane, which every placement change runs;
+# GPU lanes deselect cpu_only_test, so that marker would leave this to the separately gated CPU lane.
+pytestmark = pytest.mark.host_only(100)
 
 ROW = "sdpa_fwd_prefill_sm100"
 

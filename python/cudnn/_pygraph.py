@@ -1367,7 +1367,7 @@ class pygraph:
             # Say WHY, both sides, or the user is left guessing which side had nothing: the backend's own
             # rejection and every python engine's reason (a failure-path re-run of check_support; the
             # engines that accepted the graph but whose family proposed nothing are named too).
-            from .engines.heuristics import decline_reasons
+            from .engines.heuristics import decline_reasons, decline_summary
 
             why = []
             if self._backend_declined is not None:
@@ -1375,7 +1375,7 @@ class pygraph:
             with self._planning_scope():  # the device the ranking judged, not the ambient one
                 declined, accepted = decline_reasons(self._candidate_engines(), self)
             if declined:
-                why.append("python engines declined: " + "; ".join(msg if msg.startswith(name) else f"{name}: {msg}" for name, msg in declined.items()))
+                why.append("python engines declined: " + decline_summary(declined))
             if accepted:
                 why.append("python engines that accepted the graph but proposed no plan: " + ", ".join(accepted))
             raise cudnn_graph_not_supported("no engine — python or backend — proposed a plan for this graph" + (f" ({'; '.join(why)})" if why else ""))
@@ -4398,7 +4398,7 @@ _STRUCTURED_OPS = {
             "open_chunk",
             "positions",
         ),
-        keyword_inputs=("num_accepted_tokens", "train_states"),
+        keyword_inputs=("num_accepted_tokens", "open_piece", "train_states"),
         attrs=(
             "num_householder",
             "scale",

@@ -1118,9 +1118,10 @@ Inference activation and expert weights accept:
 - MXFP8 `BlockScaledTensor` values with logical block axis 1.
 
 The current executable output format is BF16. The expert-combine path accepts
-BF16 or MXFP8. Batch-invariant execution requires BF16 combine. Inference
-`MoeEp(...)` / `autotune_inference(...)` do not support
-`compute_format=MoeFormat.NVFP4` (passing it raises `NotImplementedError`).
+BF16 or MXFP8. Batch-invariant execution requires BF16 combine. For `compute_format=MoeFormat.NVFP4`,
+`MoeEp(...)` and ungrouped `autotune_inference(...)` raise `NotImplementedError`.
+With an explicit `ep_group`, `autotune_inference(...)` raises a collective
+`RuntimeError` that includes the failing rank’s `NotImplementedError`.
 
 MXFP8 training accepts contiguous BF16/FP32 or MXFP8 block-scaled activation and
 gradient inputs. Execution weights use the configured E4M3 or E5M2

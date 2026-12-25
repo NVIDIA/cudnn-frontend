@@ -72,11 +72,18 @@ accumulator footprint (sg0 holds dV, sg1 holds dK — one shared LOCAL array).
 Named-"barrier" table (all ``nvvm.barrier_cta_sync()`` — full 256-thread CTA):
   * B0  after Q/dO ``cp.async`` load          (top of each Q-iter)
   * B1  after sg0 writes ``sP``               (sg1's dS reads it; dV's P operand is in regs)
-  * B2  after sg1 writes ``sdS``/``sdSᵀ``     (dQ reads sdSᵀ; sP/sdO read done)
+  * B2  after sg1 writes ``sdS``/``sdSᵀ``     (dQ reads sdSᵀ; sP/sdO read done).  With one
+                                                Q/dO stage and ``qo_early_reload``, B2 is the
+                                                release before its ``cp.async`` refill: every
+                                                ldmatrix of sQ / sdO has its registers read by an
+                                                HMMA before B2 in the SASS of each enabled
+                                                rendering (Rule 11); warm stress in
+                                                ``test_sdpa_bwd_wide_sm80.py``
   * B2b after both sg stage ``sDQ``           (before the coalesced dQ atomicAdd)
-  * B3  after dQ atomicAdds                    (direct-atomic path only: before the
-                                                next Q-iter reloads Q/dO; the staged
-                                                path is already ordered by B2b + B0)
+  * B3  after dQ atomicAdds                    (direct-atomic path, unless the 1-stage
+                                                refill already followed B2: before the next
+                                                Q/dO load; the staged path is ordered by
+                                                B2b + B0)
 ALL barriers are at top level (never inside a divergent ``if sg0`` arm) so the
 per-thread barrier count is identical across both sub-groups.
 
@@ -1092,6 +1099,63 @@ def _bprop_kernel(
         # ---- B2: sdS / sdSᵀ ready -------------------------------------------
         nvvm.barrier_cta_sync()
 
+        # 1-stage: reload the NEXT tile into the single slot.  B2 follows every
+        # warp's last sQ / sdO read of this iteration (the dV / dK MMAs); the dQ
+        # phase reads only sdSᵀ, sK and sDQ, so the load overlaps it.  The next
+        # iteration's B0 waits for it.  Guard j+1 < n_iters so the last iter
+        # issues no OOB load.
+        if cutlass.const_expr(qo_stages == 1 and PARAMS.qo_early_reload):
+            if (j + cutlass.Int32(1)) < n_iters:
+                if cutlass.const_expr(QO_RELOAD):
+                    q_src = (
+                        Q_view.data_ptr()
+                        + thd_port_origin(ORG, rows[0], batch, cu_q_b) * QK_RS
+                        + cutlass.Int64(head) * cutlass.Int64(Q.stride[2])
+                        + nxt_qbase * QK_RS
+                    )
+                else:
+                    q_src = Q_view.data_ptr() + bhead_qk + nxt_qbase * QK_RS
+                load_tile_2d(
+                    sQ,
+                    q_src,
+                    rows=tile_q,
+                    elems_per_row=d_qk,
+                    gmem_row_stride_elems=QK_RS,
+                    valid_cols=Q.shape[3] if cutlass.const_expr(Q.shape[3] != d_qk) else None,
+                    tidx=tidx,
+                    num_threads=threads,
+                    elems_per_copy=_COPY_ELEMS,
+                    elem_bytes=_ELEM_BYTES,
+                    swizzle=True,
+                    valid_rows=SQ_rt,
+                    row_base=nxt_qbase,
+                )
+                if cutlass.const_expr(QO_RELOAD):
+                    do_src = (
+                        dO_view.data_ptr()
+                        + thd_port_origin(ORG, rows[4], batch, cu_q_b) * V_RS
+                        + cutlass.Int64(head) * cutlass.Int64(dO.stride[2])
+                        + nxt_qbase * V_RS
+                    )
+                else:
+                    do_src = dO_view.data_ptr() + bhead_v + nxt_qbase * V_RS
+                load_tile_2d(
+                    sdO,
+                    do_src,
+                    rows=tile_q,
+                    elems_per_row=d_v,
+                    gmem_row_stride_elems=V_RS,
+                    valid_cols=dO.shape[3] if cutlass.const_expr(dO.shape[3] != d_v) else None,
+                    tidx=tidx,
+                    num_threads=threads,
+                    elems_per_copy=_COPY_ELEMS,
+                    elem_bytes=_ELEM_BYTES,
+                    swizzle=True,
+                    valid_rows=SQ_rt,
+                    row_base=nxt_qbase,
+                )
+                cp_async_commit()
+
         # ---- dQ += dSᵀ · K  (both sg; sg splits the d-cols, tiled DQ_M_BLOCKS
         #      along q-rows and optionally strip-mined along d-cols).  A = dSᵀ[q,kv]
         #      (ldmatrix per m-block), B = K column slice.
@@ -1130,30 +1194,31 @@ def _bprop_kernel(
             )
 
         adst_hoisted = None
-        if cutlass.const_expr(DQ_N_STRIPS > 1 and KV_CHUNKS == 1):
-            adst_hoisted = [None] * (DQ_M_BLOCKS * 4)
-            hoist_col = a_col * 8
-            for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
-                hoist_row = cutlass.Int32(mb * M_STRIDE) + warp_local * 16 + a_row
-                hoist_v = nvvm.ldmatrix(
-                    sdST.subview(hoist_row * cutlass.Int32(tile_kv) + swizzle_xor(hoist_row, hoist_col, tile_kv, _ELEM_BYTES)).data_ptr(),
-                    4,
-                    nvvm.MMALayout.ROW,
-                )
-                adst_hoisted[mb * 4 + 0] = hoist_v[0]
-                adst_hoisted[mb * 4 + 1] = hoist_v[1]
-                adst_hoisted[mb * 4 + 2] = hoist_v[2]
-                adst_hoisted[mb * 4 + 3] = hoist_v[3]
+        # Strip-mined dQ: load the dSᵀ A fragments once, not once per strip.
+        if cutlass.const_expr(DQ_N_STRIPS > 1):
+            adst_hoisted = [[None] * (DQ_M_BLOCKS * 4) for _ in range(KV_CHUNKS)]
+            for kc in cutlass.range_constexpr(KV_CHUNKS):
+                hoist_col = kc * 16 + a_col * 8
+                for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
+                    hoist_row = cutlass.Int32(mb * M_STRIDE) + warp_local * 16 + a_row
+                    hoist_v = nvvm.ldmatrix(
+                        sdST.subview(hoist_row * cutlass.Int32(tile_kv) + swizzle_xor(hoist_row, hoist_col, tile_kv, _ELEM_BYTES)).data_ptr(),
+                        4,
+                        nvvm.MMALayout.ROW,
+                    )
+                    for i in cutlass.range_constexpr(4):
+                        adst_hoisted[kc][mb * 4 + i] = hoist_v[i]
 
         for strip_idx in cutlass.range(DQ_N_STRIPS, unroll=1):
             strip_col_base = sg_d_base + cutlass.Int32(strip_idx) * cutlass.Int32(DQ_STRIP_N)
             for i in cutlass.range_constexpr(DQ_M_BLOCKS * DQ_STRIP_FRAGS * 4):
                 dq_acc[i] = cutlass.Float32(0.0)
-            if cutlass.const_expr(DQ_N_STRIPS > 1 and KV_CHUNKS == 1):
-                bk = load_b_smem_x4(
-                    sK, k_step=0, N=DQ_STRIP_N, sB_elems_per_row=cutlass.Int32(d_qk), b_trans=True, lane=lane, swizzle=True, col_base=strip_col_base
-                )
-                mma_step(dq_acc, adst_hoisted, bk, k_step=0, M=16 * DQ_M_BLOCKS, N=DQ_STRIP_N, ab_dtype=io_dtype)
+            if cutlass.const_expr(DQ_N_STRIPS > 1):
+                for kc in cutlass.range_constexpr(KV_CHUNKS):
+                    bk = load_b_smem_x4(
+                        sK, k_step=kc, N=DQ_STRIP_N, sB_elems_per_row=cutlass.Int32(d_qk), b_trans=True, lane=lane, swizzle=True, col_base=strip_col_base
+                    )
+                    mma_step(dq_acc, adst_hoisted[kc], bk, k_step=0, M=16 * DQ_M_BLOCKS, N=DQ_STRIP_N, ab_dtype=io_dtype)
             else:
                 for kc in cutlass.range_constexpr(KV_CHUNKS):
                     adst = [None] * (DQ_M_BLOCKS * 4)
@@ -1276,18 +1341,15 @@ def _bprop_kernel(
                 nvvm.store_ext((relay_turn + cutlass.Int32(1)).ir_value(), sem_ptr, order=nvvm.MemOrder.RELEASE, scope=nvvm.MemScope.GPU)
 
         # ---- B3: before next Q-iter overwrites the ring stage ---------------
-        # Direct-atomic path only.  On the staged path B2b already follows every
-        # warp's last ring-stage read (the dQ MMA precedes the staging), and the
-        # next iteration's B0 follows every warp's last sDQ read, so the next
+        # 2-stage direct-atomic path only.  On the staged path B2b already follows
+        # every warp's last ring-stage read (the dQ MMA precedes the staging), and
+        # the next iteration's B0 follows every warp's last sDQ read, so the next
         # prefetch and the next staging are both ordered without a third barrier.
-        if cutlass.const_expr(not (dq_smem_coalesce or has_rope)):
+        # The early 1-stage reload is issued after B2, and the next B0 orders sdSᵀ reuse.
+        if cutlass.const_expr(not (dq_smem_coalesce or has_rope) and not (qo_stages == 1 and PARAMS.qo_early_reload)):
             nvvm.barrier_cta_sync()
-
-        # 1-stage: reload the NEXT tile into the single slot now that every warp
-        # has finished reading stage_cur (B3 barrier above).  2-stage already
-        # prefetched it at B0.  Guard j+1 < n_iters so the last iter issues no
-        # OOB load (the row-gate would zero-size it anyway, but skip for clarity).
-        if cutlass.const_expr(qo_stages == 1):
+        # 1-stage without the early refill: reload once every warp has passed B3.
+        if cutlass.const_expr(qo_stages == 1 and not PARAMS.qo_early_reload):
             if (j + cutlass.Int32(1)) < n_iters:
                 if cutlass.const_expr(QO_RELOAD):
                     q_src = (
@@ -1338,7 +1400,6 @@ def _bprop_kernel(
                     row_base=nxt_qbase,
                 )
                 cp_async_commit()
-
     # Drain the last iter's (clamped/predicated) trailing prefetch.
     cp_async_wait(0)
 

@@ -348,6 +348,8 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 'BI_PERSIST_CTAS = int(getattr(CFG, "BI_PERSIST_CTAS", 0))',
             )
         ): "",
+        # The class's in-launch fold bound, read only by cluster_combine_supported.
+        "BI_FOLD_MAX_SPLITS = 8": "",
         "\n".join(
             (
                 "    ms_vec = cutlass.Vector.from_elements(tuple(NEG_INF for _ in range(COLS)), cutlass.Float32)",
