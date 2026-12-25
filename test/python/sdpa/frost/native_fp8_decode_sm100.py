@@ -521,8 +521,6 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
     rubin = torch.cuda.get_device_capability() == (10, 7)
     if rubin and d == 128 and cga != 2:
         pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
-    if rubin and d == 256:
-        pytest.skip("cc 10.7 packs D256 FP8 only for dividing groups")
     loaded = _observe_loader(monkeypatch)
     b, kh, page, pages = 3, 2, 16, 33
     torch.manual_seed(918)
@@ -560,7 +558,10 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
         assert mod.N_Q == rubin_unit[0]
     else:
         body = f"sm100/d128_fp8_{'multi_q' if cga == 2 or d == 64 else 'dual_kv'}"
-        body = "sm107/d128_fp8_multi_q" if rubin else "sm100/d256_fp8_single_q" if d == 256 else body
+        if d == 256:
+            body = f"{'sm107' if rubin else 'sm100'}/d256_fp8_single_q"
+        elif rubin:
+            body = "sm107/d128_fp8_multi_q"
         assert mod.__file__.endswith(f"{body}/kernel.py"), mod.__file__
         assert mod.LIVE_Q_ROWS == (128 // group) * group
     torch.cuda.synchronize()
