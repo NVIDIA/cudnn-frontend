@@ -1271,8 +1271,8 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
             capabilities.implementation == _sm90_d128_owner.NAME
             and not facts.has_paged_kv
             and (split_kv or 1) == 1
-            # Dense overrides compile the bounded body: half precision, no additive bias.
-            and (facts.thd or not (facts.has_bias or facts.is_fp8 or facts.is_mxfp8))
+            # Dense overrides use the bounded half-precision body without additive bias or score outputs.
+            and (facts.thd or not (facts.has_bias or facts.has_score_max or facts.is_fp8 or facts.is_mxfp8))
         )
     ):
         return "SM90 prepared launch retains fixed graph geometry; shape/stride overrides are unsupported"

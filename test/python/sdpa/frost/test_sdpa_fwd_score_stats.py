@@ -161,6 +161,7 @@ def test_sm90_dense_mla_maximum_uses_row_split_geometry():
         assert (plan.engine_id, plan.knobs.tile_m, plan.knobs.tile_n) == (20541, 128, 64)
         assert engines.mismatch(_caps(NAME), facts, plan.knobs) is None
         assert engines.mismatch(_caps(NAME), replace(facts, has_score_max=False), plan.knobs) is not None
+    assert "fixed graph geometry" in (engines.mismatch(_caps(NAME), replace(facts, shape_overrides=True)) or "")
 
 
 @pytest.mark.cpu_only_test
