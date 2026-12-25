@@ -224,7 +224,7 @@ def test_fp16_midpoint_retains_packed_residual_gdn_backward(checkpoint):
     """GDN FP16 backward retains packed residual regeneration at the 1 + 1/2048 midpoint."""
     args, seed, expected = cancellation_inputs(64, 64, 16, tokens=65, dtype=torch.float16)
     leaves = [value.detach().clone().requires_grad_() for value in args[:-1]]
-    _, final_state = gated_delta_net(
+    result = gated_delta_net(
         *leaves,
         args[-1],
         initial_state=seed,
@@ -233,6 +233,7 @@ def test_fp16_midpoint_retains_packed_residual_gdn_backward(checkpoint):
         checkpoint_every_n_tokens=checkpoint,
         plan_name="gdn_frost",
     )
+    final_state = result[1]
     torch.testing.assert_close(final_state, expected.float(), rtol=0, atol=0)
     (d_beta,) = torch.autograd.grad(final_state[0, 0, 0, 0], (leaves[4],))
     assert torch.count_nonzero(d_beta) == 0
@@ -257,7 +258,7 @@ def test_fp16_midpoint_retains_packed_residual_gdp_v64_backward(checkpoint):
     """GDP FP16 V64 backward retains packed residual regeneration at the 1 + 1/2048 midpoint."""
     args, seed, expected = cancellation_inputs(64, 64, 17, tokens=32, num_householder=2, dtype=torch.float16)
     beta = args[4].requires_grad_()
-    _, final_state = gated_delta_product(
+    result = gated_delta_product(
         *args[:4],
         beta,
         args[5],
@@ -268,6 +269,7 @@ def test_fp16_midpoint_retains_packed_residual_gdp_v64_backward(checkpoint):
         checkpoint_every_n_tokens=checkpoint,
         plan_name="gdp_frost",
     )
+    final_state = result[1]
     torch.testing.assert_close(final_state, expected.float(), rtol=0, atol=0)
     (d_beta,) = torch.autograd.grad(final_state[0, 0, 0, 0], beta)
     assert torch.count_nonzero(d_beta) == 0
