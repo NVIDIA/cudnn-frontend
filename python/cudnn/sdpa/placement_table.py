@@ -392,11 +392,16 @@ def _sm80_dense_split(row: str, facts) -> bool:
     return heuristics.sm80_dense_split_choice(facts) >= SM80_DENSE_SPLIT_KEY_MIN
 
 
+SM80_SMALL_GRID_MIN_S_KV = 1024  # the q1-fill study's shortest cache; shorter ones (a one-tile cache stays unsplit) are unmeasured
+
+
 def _sm80_small_grid(row: str, facts) -> bool:
     """A100 paged single-row GQA decode that the SM80 engines split to fill two CTAs per SM (``heuristics.sm80_small_grid``): a
     launch of at most eight units, a different regime from the model-split grids beside it, so it keys apart. bf16 only: the study timed
     no f16, and f16 keeps `gqa`, whose entries it borrows through its qualified transfer."""
     if row != "sdpa_fwd_prefill_sm80" or facts.dtype != cudnn.data_type.BFLOAT16 or not facts.has_paged_kv or facts.s_q != 1 or facts.h_q == facts.h_kv:
+        return False
+    if facts.s_kv < SM80_SMALL_GRID_MIN_S_KV:
         return False
     from cudnn.sdpa.fwd import heuristics
 
