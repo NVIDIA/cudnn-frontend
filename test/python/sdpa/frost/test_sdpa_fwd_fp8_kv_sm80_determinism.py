@@ -24,7 +24,7 @@ DK, DV = 0.75, 1.5
 
 
 class _Plan:
-    """One built SM80 plan over ``batch`` slots; ``plan`` pins the knob set of another batch size's plan."""
+    """One built SM80 plan over ``batch`` slots; ``plan`` pins the (engine, knobs) of another batch size's plan."""
 
     def __init__(self, q_dtype, kv_dtype, d, s_q, paged, batch, plan=None):
         self.batch, self.s_q, self.d, self.paged = batch, s_q, d, paged
@@ -68,16 +68,19 @@ class _Plan:
         self.to, self.ts = to, ts
         g.validate()
         g.build_operation_graph()
-        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        g.check_support()
-        names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
-        owner = sm80_owner(d, d, paged)
         if plan is None:
+            g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            g.check_support()
+            names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
+            owner = sm80_owner(d, d, paged)
             self.index = next(i for i, n in enumerate(names) if n.startswith(owner))
         else:
-            assert plan in names, f"{plan} not offered at batch {batch}: {names}"
-            self.index = names.index(plan)
-        self.name = names[self.index]
+            # Pinned by engine and knobs: the heuristics' candidate list depends on the batch size.
+            g.create_execution_plan(*plan)
+            g.check_support()
+            self.index = 0
+        self.name = g.get_plan_name_at_index(self.index)
+        self.plan = g.get_engine_and_knobs_at_index(self.index)
         g.build_plan_at_index(self.index)
         self.ws = torch.empty(max(g.get_workspace_size_plan_at_index(self.index), 1), dtype=torch.uint8, device="cuda")
         self.graph = g
@@ -139,7 +142,8 @@ _CASES = [
 def test_fp8_kv_forward_determinism(q_dtype, kv_dtype, d, s_q, paged):
     records = _records(q_dtype, kv_dtype, d, s_q)
     big = _Plan(q_dtype, kv_dtype, d, s_q, paged, batch=5)
-    alone = _Plan(q_dtype, kv_dtype, d, s_q, paged, batch=1, plan=big.name)
+    alone = _Plan(q_dtype, kv_dtype, d, s_q, paged, batch=1, plan=big.plan)
+    assert alone.name == big.name, (alone.name, big.name)
     alone.bind(records, (0,))
     inputs = [x.clone() for x in (alone.q, alone.k, alone.v)]
 
@@ -194,7 +198,8 @@ def test_fp8_kv_warm_stress(paged):
     b = 2 * torch.cuda.get_device_properties(0).multi_processor_count // H
     plan = _Plan(q_dtype, kv_dtype, d, s_q, paged, batch=b)
     plan.bind(records, [0] * b)
-    alone = _Plan(q_dtype, kv_dtype, d, s_q, paged, batch=1, plan=plan.name)
+    alone = _Plan(q_dtype, kv_dtype, d, s_q, paged, batch=1, plan=plan.plan)
+    assert alone.name == plan.name, (alone.name, plan.name)
     alone.bind(records, (0,))
     alone.launch()
     torch.cuda.synchronize()
