@@ -304,7 +304,7 @@ def _lru_cache_decorator(decorator: ast.AST) -> tuple[bool, bool]:
     if name not in ("lru_cache", "functools.lru_cache"):
         return False, False
     if call is None:
-        return True, True
+        return True, False
     for kw in call.keywords:
         if kw.arg == "maxsize":
             return True, isinstance(kw.value, ast.Constant) and kw.value.value is None

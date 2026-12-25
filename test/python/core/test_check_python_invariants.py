@@ -289,7 +289,7 @@ def test_cutlass_symbol_choice_is_per_kernel():
         ("python/cudnn/sdpa/fwd/kernels/sm100/x/kernel.py", "@lru_cache(maxsize=128)\ndef compile():\n    pass\n", 1),
         ("python/cudnn/sdpa/fwd/kernels/forward_metadata.py", "@lru_cache(maxsize=128)\ndef compile_metadata():\n    pass\n", 0),
         ("python/cudnn/sdpa/fwd/kernels/sm80/prepared_host.py", "@functools.lru_cache(maxsize=128)\ndef compile_thd_host():\n    pass\n", 0),
-        ("python/cudnn/sdpa/fwd/kernels/forward_metadata.py", "@lru_cache\ndef compile_metadata():\n    pass\n", 1),
+        ("python/cudnn/sdpa/fwd/kernels/forward_metadata.py", "@lru_cache\ndef compile_metadata():\n    pass\n", 0),
         ("python/cudnn/sdpa/fwd/kernels/forward_metadata.py", "@lru_cache(None)\ndef compile_metadata():\n    pass\n", 1),
         ("python/cudnn/sdpa/fwd/kernels/packed_lse.py", "@lru_cache(maxsize=None)\ndef compile_packed_lse():\n    pass\n", 1),
         ("python/cudnn/sdpa/fwd/engines.py", "@lru_cache(maxsize=None)\ndef spec():\n    pass\n", 0),
