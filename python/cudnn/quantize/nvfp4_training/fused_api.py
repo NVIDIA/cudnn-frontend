@@ -21,6 +21,7 @@ import math
 from contextlib import nullcontext
 from typing import Any
 
+from cudnn._api import cudnn_api, kernel_range
 from cudnn._torch_stream import _raw_current_stream, device_context, record_streams, stream_context
 from cudnn._tupledict import TupleDict
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error
@@ -220,6 +221,7 @@ def _validate_out_scales(buf, *, name: str, expected_shape: tuple[int, ...], dev
     return buf.view(torch.float8_e4m3fn).view(-1)
 
 
+@cudnn_api(stability="experimental")
 def rmsnorm_rht_nvfp4_quantize_forward(
     input_tensor,
     weight,
@@ -377,7 +379,8 @@ def rmsnorm_rht_nvfp4_quantize_forward(
                 off_u32,
                 min(4096, m),
             )
-            fn(*args) if use_env else fn(*args, custream)
+            with kernel_range("rmsnorm_rht_nvfp4_quantize_fwd"):
+                fn(*args) if use_env else fn(*args, custream)
             out_fields: dict[str, Any] = {
                 "packed_tensor": _view_packed_from_i64(packed_i64, (m, k // 2)),
                 "scale_tensor": scale_flat.view(sf_shape),
@@ -448,7 +451,8 @@ def rmsnorm_rht_nvfp4_quantize_forward(
             (m + 63) // 64,
             tile_gy,
         )
-        fn(*args) if use_env else fn(*args, custream)
+        with kernel_range("rmsnorm_rht_nvfp4_dual_quantize_fwd"):
+            fn(*args) if use_env else fn(*args, custream)
 
     out_fields = {
         "packed_tensor": _view_packed_from_i64(packed_i64, (m, k // 2)),
@@ -465,6 +469,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
     return TupleDict(**out_fields)
 
 
+@cudnn_api(stability="experimental")
 def swiglu_nvfp4_quantize_forward(
     gate_up,
     encode_scale=None,
@@ -592,7 +597,8 @@ def swiglu_nvfp4_quantize_forward(
             (m + 63) // 64,
             gy,
         )
-        fn(*args) if use_env else fn(*args, custream)
+        with kernel_range("swiglu_nvfp4_quantize_fwd"):
+            fn(*args) if use_env else fn(*args, custream)
 
     out_fields: dict[str, Any] = {
         "packed_tensor": _view_packed_from_i64(row_i64, (m, inner // 2)),
@@ -606,6 +612,7 @@ def swiglu_nvfp4_quantize_forward(
     return TupleDict(**out_fields)
 
 
+@cudnn_api(stability="experimental")
 def swiglu_nvfp4_quantize_backward(
     gate_up,
     grad_act,
@@ -755,7 +762,8 @@ def swiglu_nvfp4_quantize_backward(
             (m + 63) // 64,
             gy,
         )
-        fn(*args) if use_env else fn(*args, custream)
+        with kernel_range("swiglu_nvfp4_quantize_bwd"):
+            fn(*args) if use_env else fn(*args, custream)
 
     out_fields: dict[str, Any] = {
         "packed_tensor": _view_packed_from_i64(row_i64, (m, two_i // 2)),
@@ -769,6 +777,7 @@ def swiglu_nvfp4_quantize_backward(
     return TupleDict(**out_fields)
 
 
+@cudnn_api(stability="experimental")
 def nvfp4_adamw_step_forward(
     weight,
     grad,
@@ -1137,7 +1146,8 @@ def nvfp4_adamw_step_forward(
             gy,
             e,
         )
-        fn(*args) if use_env else fn(*args, custream)
+        with kernel_range("nvfp4_adamw_step_fwd"):
+            fn(*args) if use_env else fn(*args, custream)
 
     mutated_tensors = [weight, exp_avg, exp_avg_sq, out_w_packed, out_w_scales]
     if return_transpose:
