@@ -552,8 +552,6 @@ class MoeEp:
                 raise RuntimeError("MoeEp is closed")
             if self._poisoned:
                 raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
-            if self.config.data_path.compute_format is MoeFormat.NVFP4:
-                raise NotImplementedError("NVFP4 MoeEp is supported via prepare_training() / training_forward(); inference forward is not supported for NVFP4")
             resolved = self._execution_state.resolved_config
             preflight = contextlib.nullcontext()
             # Request validation must participate again if a later local pack
@@ -564,6 +562,10 @@ class MoeEp:
                     raise RuntimeError("MoeEp must be warmed up before CUDA Graph capture")
                 preflight = training_preflight(resolved, device=getattr(activation, "device", None), stage="first inference request")
             with preflight:
+                if self.config.data_path.compute_format is MoeFormat.NVFP4:
+                    raise NotImplementedError(
+                        "NVFP4 MoeEp is supported via prepare_training() / training_forward(); inference forward is not supported for NVFP4"
+                    )
                 strict = self.validation_mode == "strict"
                 key = self._routing_key(topk_idx) if strict else None
                 cached = self._validated_topk
@@ -619,27 +621,39 @@ class MoeEp:
         )
 
         with self._lifecycle_lock:
-            if self._closed:
-                raise RuntimeError("MoeEp is closed")
-            if self._poisoned:
-                raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
-            if self._training_state is not None:
-                raise RuntimeError("autotune_inference must be called before " "prepare_training()")
-            if self.config.data_path.compute_format is MoeFormat.NVFP4:
-                raise NotImplementedError("NVFP4 MoeEp is supported via prepare_training() / training_forward(); autotune_inference is not supported for NVFP4")
-
             state = self._execution_state
             # Keep the active backend alive until a winner passes final
             # validation. Candidate failure must not invalidate its warmed
             # workspace or any CUDA Graph that still references it.
             group = state.resolved_config.public_config.parallel.ep_group
-            normalized = normalize_candidates(
-                state.resolved_config.public_config.inference_tuning,
-                candidates,
-                warmup_iters=warmup_iters,
-                timed_iters=timed_iters,
-                max_candidates=max_candidates,
-            )
+            entry_error: BaseException | None = None
+            normalized: tuple[MoeEpTuningConfig, ...] = ()
+            try:
+                if self._closed:
+                    raise RuntimeError("MoeEp is closed")
+                if self._poisoned:
+                    raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
+                if self._training_state is not None:
+                    raise RuntimeError("autotune_inference must be called before " "prepare_training()")
+                if self.config.data_path.compute_format is MoeFormat.NVFP4:
+                    raise NotImplementedError(
+                        "NVFP4 MoeEp is supported via prepare_training() / training_forward(); autotune_inference is not supported for NVFP4"
+                    )
+                normalized = normalize_candidates(
+                    state.resolved_config.public_config.inference_tuning,
+                    candidates,
+                    warmup_iters=warmup_iters,
+                    timed_iters=timed_iters,
+                    max_candidates=max_candidates,
+                )
+            except BaseException as exc:
+                entry_error = exc
+            with training_collective_device(group, getattr(activation, "device", None)):
+                raise_preflight_errors(
+                    entry_error,
+                    phase="inference entry",
+                    group=group,
+                )
             verify_candidates_across_ranks(normalized, group)
             # CUDA ordinals are rank-local; device binding is checked against
             # this rank's request during preflight below.
@@ -1604,7 +1618,10 @@ class MoeEp:
         For ``MoeFormat.NVFP4``, pass ``forward_record`` (from :meth:`training_forward`),
         ``weights`` (:class:`MoeEpNvfp4BackwardWeights`), and ``out``
         (:class:`MoeEpTrainingBackwardOutputs`); MXFP8-only positional/record kwargs
-        must be ``None``. Optional NVFP4 arguments:
+        must be ``None``. On EP2+, NVFP4 backward validates arguments and buffers
+        rank-locally before peer barriers and provides no coordinated retry guarantee;
+        callers must ensure every rank supplies valid matching buffers before entry.
+        Optional NVFP4 arguments:
 
         - ``overlap``: Overlap peer transport and WGrad repacking across streams (default ``True``).
         - ``dw1``, ``dw2``: Contiguous 16-byte-aligned non-negative-view FP32 master-layout

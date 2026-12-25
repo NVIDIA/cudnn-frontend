@@ -1195,7 +1195,10 @@ requirements apply.
   weight grads) and is required for `accumulate_wgrad=True`; reusable
   `forward_record` storage is lease-checked against overlapping unfinished
   microbatches (including shallow dataclass copies) and post-overwrite
-  retained-graph replay.
+  retained-graph replay. NVFP4 `training_backward()` validates arguments and
+  buffers rank-locally before EP8 peer barriers and provides no coordinated
+  cross-rank retry guarantee; callers must ensure every rank passes valid
+  matching buffers before entry.
 - **Deferred / scheduled WGrad (`training_wgrad`)**: accepts either
   `out=MoeEpTrainingWgradOutputs(fc1, fc2)` (returning `out`; each contiguous in
   `GEMM_ROW_MAJOR` `(E_local, H, 2I)` / `(E_local, I, H)` or zero-copy transposed
