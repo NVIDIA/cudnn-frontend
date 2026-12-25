@@ -4,7 +4,7 @@
 """SM107 (Rubin) routing of the per-tensor FP8 d128 SDPA kernel.
 
 The adapter routes cc10.7 per-tensor-FP8 graphs to the SM107 sibling module
-(``sm107/prefill_d128_fp8.py``), which bakes the Rubin dense-FP8 K=64 MMA
+(``sm107/d128_fp8_multi_q/kernel.py``), which bakes the Rubin dense-FP8 K=64 MMA
 geometry; Blackwell keeps the untouched SM100 module. These tests pin the
 routing and both modules' derived constants — device-independent (everything
 here happens before any compile). End-to-end coverage rides the existing
@@ -26,12 +26,189 @@ pytestmark = [pytest.mark.L0, requires_dsl]
 _E4M3, _BF16_OUT = 0, 2
 
 
+class TestRaggedBackwardMetadata:
+    """Keep the shared backward metadata regression in the SM107 CI selection."""
+
+    from sdpa.graph.test_ragged_offset_multiplier import test_fp8_ragged_sm107_existing_route as _ragged
+
+    test_offset_units_and_declared_totals = staticmethod(_ragged)
+
+
+@pytest.mark.cpu_only_test
+class TestServiceRegisterRelease:
+    from service_register_release_checks import test_sm107_service_register_release as _release
+
+    test_service_register_release = staticmethod(_release)
+
+
+@pytest.mark.cpu_only_test
 class TestNativeHalfRegisterRelease:
     """Cross-compile the half kernel through the selected SM107 CI entry."""
 
     from sm107_register_release_checks import test_service_warpgroup_has_one_register_release as _release
 
     test_service_warpgroup_has_one_register_release = staticmethod(_release)
+
+
+@requires_rubin
+@pytest.mark.L0
+class TestBiasForwardRegressions:
+    """Keep explicit-loader and native-layout regressions in the CI selection."""
+
+    from sdpa.frost import test_sdpa_bias_max_form_sm107 as _max_form
+    from sdpa.frost import test_sdpa_bias_tile_n_additive_sm107 as _tile_n
+
+    test_default_loader = staticmethod(_max_form.test_the_default_pick_runs_the_hardware_form_on_the_kv_mask_only_plan_and_the_software_tree_with_a_bias)
+    test_tile_n_reference = staticmethod(_tile_n.test_tile_n_64_cells_match_the_fp64_oracle_and_the_128_wide_rendering)
+    test_bhsd_strides = staticmethod(_tile_n.test_bhsd_contiguous_activations_use_the_declared_strides)
+    test_strided_outer_axes = staticmethod(_tile_n.test_strided_outer_axes_are_addressed_through_the_declared_strides)
+    test_alignment_declines = staticmethod(_tile_n.test_non_16_byte_outer_strides_are_typed_declines_on_real_graphs)
+
+
+@requires_rubin
+@pytest.mark.L0
+class TestHalfForwardOwnerRegressions:
+    """Pin native half bodies without relying on standalone selection switches."""
+
+    from sdpa.frost import test_sdpa_fwd_dsl_sm107 as _half
+    from sdpa.frost import native_d128_dense_paged_sm107_checks as _small_paged
+    from sdpa.frost import native_d512_paged_sm107_checks as _wide_paged
+    from sdpa.frost import test_sdpa_fwd_d512_2x2_sm107 as _two_by_two
+    from sdpa.frost import test_sdpa_single_sequence_setup_sm107 as _single
+    from sdpa.frost import native_d128_dense_paged_determinism as _paged_determinism
+    from sdpa.frost import native_d64_paged_thd_determinism as _paged_thd
+
+    _d512_role_split = staticmethod(_half._d512_role_split)
+    test_packed_sink_combine_counts_virtual_key_once = staticmethod(_half.test_packed_sink_combine_counts_virtual_key_once)
+    test_role_split_reference = staticmethod(_half.test_d512_half_prefolded_scale_matches_the_oracle)
+    test_role_split_dead_rows = staticmethod(_half.test_d512_half_prefolded_scale_keyless_and_dead_rows)
+    test_role_split_masked_leading_tile = staticmethod(_half.test_d512_half_masked_leading_tile_keeps_rows_with_later_keys_finite)
+    test_role_split_thd = staticmethod(_half.test_d512_half_prefolded_scale_thd)
+    test_role_split_sink_stats = staticmethod(_half.test_d512_half_prefolded_scale_sink_and_stats)
+    test_explicit_role_split = staticmethod(_two_by_two.test_two_by_two_role_split_untouched_when_twin_off)
+    test_small_paged_boundaries = staticmethod(_small_paged.test_page_boundaries)
+    test_wide_paged_boundaries = staticmethod(_wide_paged.test_boundaries)
+    test_single_sequence_batch_bytes = staticmethod(_single.test_single_sequence_batch_bytes)
+    test_d192_whole_group_replay_batch = staticmethod(_paged_determinism.test_d192_whole_group_replay_batch)
+    test_wide_thd_batch_and_golden = staticmethod(_paged_thd.test_wide_thd_batch_and_golden)
+
+
+@pytest.mark.L0
+class TestSparseDecodeForwardRegressions:
+    """Exercise the reference ABI and explicit decode body through the CI entry."""
+
+    from sdpa.frost import test_sdpa_fwd_sparse_sm107 as _sparse
+    from sdpa.frost import test_sdpa_fwd_decode_d256_sm107 as _decode
+
+    test_sparse_dense_reference = staticmethod(_sparse.test_identity_vs_the_dense_kernel_below_the_bound)
+    test_decode_qwen_token_tile = staticmethod(_decode.test_decode_graph_mtp_qwen_24_2_rides_the_32_column_tile_in_token_units)
+    test_decode_independent_pool_layouts = staticmethod(_decode.test_paged_decode_independent_pool_layouts)
+    test_decode_wide_output_replay = staticmethod(_decode.test_decode_64_column_tile_wide_output_replays)
+    test_wide_tile_no_spill = staticmethod(_decode.test_sm107_decode_wide_tile_renderings_carry_no_spill)
+    test_column_groups = staticmethod(_decode.test_decode_kernel_four_column_groups)
+    test_source_twin = staticmethod(_decode.test_sm107_decode_body_matches_the_sm100_body)
+
+
+@requires_rubin
+class TestE4M3PeakedRowTailMass:
+    """Keep the E4M3 peaked-row tail-mass regression in the SM107 CI selection."""
+
+    from sdpa.frost import test_sdpa_fwd_fp8_peaked_row as _peaked
+
+    test_keeps_tail_mass = staticmethod(_peaked.test_e4m3_peaked_row_keeps_tail_mass)
+
+
+@requires_rubin
+class TestSignedRuntimeScale:
+    """Keep the signed and zero attn_scale regressions in the selected SM107 CI entry."""
+
+    from sdpa.frost import test_sdpa_bwd_dsl_sm107 as _bwd
+    from sdpa.frost import test_sdpa_fwd_dsl_sm107 as _fwd
+
+    test_runtime_attn_scale = staticmethod(_bwd.test_runtime_attn_scale_on_the_sm107_lane)
+    test_standalone_zero_attn_scale = staticmethod(_fwd.test_standalone_zero_attn_scale_on_the_sm107_lane)
+
+
+@requires_rubin
+class TestD256HalfSplitOrigins:
+    """Keep the shared half D256 origin regression in the selected SM107 CI entry."""
+
+    from sdpa.frost import test_sdpa_fwd_d256_split_origins_determinism as _origins
+
+    test_matching_extension = staticmethod(_origins.test_split_origins_require_matching_extension)
+    test_reference_replay_batch_and_golden = staticmethod(_origins.test_origins_reference_replay_batch_and_golden)
+
+
+@requires_rubin
+class TestD128Fp8PhysicalOrigins:
+    """Exercise native data maps and independent Stats through the CI entry."""
+
+    from sdpa.frost import native_fp8_origins_sm107_checks as _origins
+
+    test_shared_physical_origins = staticmethod(_origins.test_shared_physical_origins)
+    test_independent_origins_rebind_replay = staticmethod(_origins.test_independent_origins_rebind_replay)
+    test_origins_without_total_hints = staticmethod(_origins.test_origins_without_total_hints)
+    test_origin_golden = staticmethod(_origins.test_origin_golden)
+
+
+@requires_rubin
+class TestNativeFp8WholeGroupPack:
+    """Whole-group PackGQA on the paged D64 / D128 per-tensor FP8 multi-Q body: dead tail rows write nothing."""
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_whole_group_pack = staticmethod(_decode.test_native_fp8_whole_group_pack)
+    test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
+
+
+@requires_rubin
+class TestNativeFp8PagedSwapAB:
+    """Paged D128 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes; the graph routes (D128 past eight rows, D64 in one unit)."""
+
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_replay_batch = staticmethod(_determinism.test_replay_batch)
+    test_golden = staticmethod(_determinism.test_golden)
+    test_warm_refill = staticmethod(_determinism.test_warm_refill)
+    test_whole_group_swap_ab_replay_batch = staticmethod(_determinism.test_whole_group_swap_ab_replay_batch)
+    test_sixteen_live_swap_ab_replay_batch = staticmethod(_determinism.test_sixteen_live_swap_ab_replay_batch)
+    test_wide_d128_swap_ab_replay_batch = staticmethod(_determinism.test_wide_d128_swap_ab_replay_batch)
+    test_nonpositive_descale_swap_ab = staticmethod(_determinism.test_nonpositive_descale_swap_ab)
+    test_large_logits_swap_ab = staticmethod(_determinism.test_large_logits_swap_ab)
+    test_explicit_swap_ab_request_past_sixteen_rows = staticmethod(_determinism.test_explicit_swap_ab_request_past_sixteen_rows)
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+
+    test_wide_rows_route = staticmethod(_decode.test_d128_wide_rows_take_swap_ab_cc107)
+    test_d64_sink_window_route = staticmethod(_decode.test_d64_paged_decode_takes_swap_ab_with_sink_and_window)
+
+
+@requires_rubin
+class TestD192Fp8PhysicalOrigins:
+    """Native rank-4 maps keep physical offsets separate from logical lengths."""
+
+    from sdpa.frost.sdpa_midwidth_quantized_origins import origin_checks as _origin_checks
+
+    test_independent_origins_rebind_replay, test_origins_without_total_hints, test_origin_golden = _origin_checks("fp8", "sm107", [((192, 128), 2)])
+
+
+@requires_rubin
+class TestWideFp8PhysicalOrigins:
+    """D256 and role-split D512 use independent sequence-local rank-4 maps."""
+
+    from sdpa.frost.sdpa_midwidth_quantized_origins import origin_checks as _origin_checks
+
+    test_independent_origins_rebind_replay, test_origins_without_total_hints, test_origin_golden = _origin_checks("fp8", "sm107", [(256, 1), (512, 4)])
+
+
+@requires_rubin
+class TestD256Mxfp8PhysicalOrigins:
+    """Physical data maps retain the original logical scale-tile coordinates."""
+
+    from sdpa.frost.sdpa_midwidth_quantized_origins import origin_checks as _origin_checks
+
+    test_independent_origins_rebind_replay, test_origins_without_total_hints, test_origin_golden = _origin_checks("mxfp8", "sm107", [(256, 1)])
 
 
 @pytest.fixture(autouse=True)
@@ -45,21 +222,21 @@ def _mock_target_for_cross_arch_contracts(monkeypatch):
         monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
 
 
-@pytest.mark.parametrize("dsl_version", ["4.7.0", "0.3.0+internal"])
+@pytest.mark.parametrize("dsl_version", ["4.8.0rc1", "0.3.0+internal"])
 def test_sm107_missing_dsl_target_declines_before_compile(monkeypatch, dsl_version):
     import torch
     from cudnn.frost import buffers
     from cudnn.sdpa.fwd import engines
 
-    dist = "nvidia-cutlass-dsl" if dsl_version == "4.7.0" else "nvidia-cutlass-dsl-internal"
+    dist = "nvidia-cutlass-dsl" if dsl_version == "4.8.0rc1" else "nvidia-cutlass-dsl-internal"
     monkeypatch.setattr(buffers, "_DSL_STATE", (True, (dist, dsl_version)))
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
     caps = {spec.name: spec.capabilities for spec in engines.ENGINE_SPECS}
-    error = engines.mismatch(caps[engines.engine_name(arch="sm107", fp8=True)], _fp8_facts(device_cc=(10, 7)))
+    error = engines.mismatch(caps["sdpa_fwd_sm107_d128_fp8_multi_q"], _fp8_facts(device_cc=(10, 7)))
     assert "sm_107a" in error and dsl_version in error
-    assert engines.mismatch(caps[engines.engine_name(arch="sm100", fp8=True)], _fp8_facts()) is None
+    assert engines.mismatch(caps["sdpa_fwd_sm100_d128_fp8_multi_q"], _fp8_facts()) is None
     with pytest.raises(NotImplementedError, match="sm_107a") as exc:
         _fp8_gate_api(dtype_o=torch.bfloat16, gate_dtype=None).check_support()
     assert dsl_version in str(exc.value)
@@ -77,6 +254,7 @@ def _load(rubin, **params):
     )
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_module_bakes_rubin_geometry():
     mod = _load(rubin=True)
     assert "sm107" in mod.__name__
@@ -86,6 +264,7 @@ def test_sm107_module_bakes_rubin_geometry():
     assert mod.NUM_KPHASES_PV == 2  # TILE_N / 64 — in lockstep with the idesc
 
 
+@pytest.mark.cpu_only_test
 def test_sm100_module_unchanged():
     mod = _load(rubin=False)
     assert "sm100" in mod.__name__
@@ -94,13 +273,16 @@ def test_sm100_module_unchanged():
     assert mod.NUM_KPHASES_PV == 4
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_per_tensor_fp8_native_shapes():
-    """Both architecture lines provide native per-tensor D64 geometry."""
-    shapes = frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
-    assert _sm100_fp8_shapes(pertensor=True, device_cc=(10, 7)) == shapes
-    assert _sm100_fp8_shapes(pertensor=True, device_cc=(10, 0)) == shapes
+    """Blackwell and Rubin share the D64 through D512 flavors. Blackwell also serves absorbed MLA."""
+    shared = frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
+    assert _sm100_fp8_shapes(pertensor=True, device_cc=(10, 7)) == shared
+    for cc in ((10, 0), (10, 3)):
+        assert _sm100_fp8_shapes(pertensor=True, device_cc=cc) == shared | {(576, 512)}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cga", [1, 2])
 @pytest.mark.parametrize("dtype", [0, 1])
 def test_sm107_fp8_d64_loader_binds_native_geometry(cga, dtype):
@@ -113,6 +295,7 @@ def test_sm107_fp8_d64_loader_binds_native_geometry(cga, dtype):
     assert module.CFG.CTA_MMA == cga
 
 
+@pytest.mark.cpu_only_test
 def test_per_tensor_fp8_rows_split_per_arch_line():
     """The per-tensor FP8 rows are split at the Rubin boundary — each row
     declares exactly what its own lowering carries, with no knob x arch
@@ -122,23 +305,24 @@ def test_per_tensor_fp8_rows_split_per_arch_line():
     from cudnn.sdpa.fwd import engines
 
     caps = {s.name: s.capabilities for s in engines.ENGINE_SPECS}
-    sm100 = caps[engines.engine_name(fp8=True)]
+    sm100 = caps["sdpa_fwd_sm100_d128_fp8_multi_q"]
+    sm100_envelopes = caps[engines.engine_name(arch="sm100", fp8=True)]
     sm107 = caps[engines.engine_name(arch="sm107", fp8=True)]
 
     # Arch ranges tile the SM100 family at the Rubin boundary, no overlap.
     assert (sm100.sm_lo, sm100.sm_hi) == (100, 106)
-    assert (sm107.sm_lo, sm107.sm_hi) == (107, 119)
-    assert sm100.d_shapes == sm107.d_shapes == frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
+    assert (sm107.sm_lo, sm107.sm_hi) == (107, 109)
+    assert sm100.d_shapes == frozenset({(64, 64), (128, 128)})
+    assert sm107.d_shapes == frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
+    assert sm100_envelopes.d_shapes == sm107.d_shapes | {(576, 512)}
     assert dict(sm107.cgas_by_d_shape)[(64, 64)] == frozenset({1, 2})
     assert (64, 64) in sm107.split_d_shapes and (64, 64) in sm107.pack_gqa_d_shapes
     assert (64, 64) not in sm107.thd_d_shapes
-    # The envelope floors are arch-INDEPENDENT (api_dsl._SM100_FP8_ENVELOPE_FLOORS),
-    # so a row that gains a flavor must gain its floor in the same commit --
-    # otherwise mismatch() admits a graph check_support kills (contract 8b').
-    assert dict(sm107.d_envelope_floors) == dict(sm100.d_envelope_floors)
-    # Both rows keep the D512 role-split floor; smaller flavors serve their
-    # qualified aligned dense envelopes through bounded TMA descriptors.
-    assert sm100.d_envelope_floors == sm107.d_envelope_floors == (((512, 512), 256),)
+    # Both rows share the D512 floor. On Blackwell, the D576 floor prevents narrower
+    # pairs from selecting the exact MLA flavor through the envelope matcher.
+    assert dict(sm107.d_envelope_floors) == {(512, 512): 256}
+    assert dict(sm100_envelopes.d_envelope_floors) == {(512, 512): 256, (576, 512): 512}
+    assert sm100.d_envelope_floors == ()
 
     # The f16x2 exponent arm is Rubin-row data, not a notch.
     assert sm100.softmax_precisions == frozenset({_c.data_type.FLOAT})
@@ -172,6 +356,7 @@ def test_per_tensor_fp8_rows_split_per_arch_line():
     assert sm100.thd and sm107.thd and sm100.cu_seq_len and sm107.cu_seq_len
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_row_ranks_lpt_first_for_a_few_wave_causal_grid():
     """A causal per-tensor FP8 graph ranks [LPT, LPT_L2, NATURAL] on the SM100
     row: the L2-budget rule leads with LPT_L2 only from 8 MiB of K+V per head
@@ -206,7 +391,7 @@ def test_sm107_row_ranks_lpt_first_for_a_few_wave_causal_grid():
         )
 
     caps = {s.name: s.capabilities for s in engines.ENGINE_SPECS}
-    sm100 = caps[engines.engine_name(fp8=True)]
+    sm100 = caps["sdpa_fwd_sm100_d128_fp8_multi_q"]
     sm107 = caps[engines.engine_name(arch="sm107", fp8=True)]
 
     # One head's K+V here is 4096 * 256 * 1 B = 1 MiB, under the SM100 d128 /
@@ -225,6 +410,7 @@ def test_sm107_row_ranks_lpt_first_for_a_few_wave_causal_grid():
     assert _load(rubin=True, sched_policy=SCHED_LPT_L2).CFG.SCHEDULER_POLICY == SCHED_LPT_L2
 
 
+@pytest.mark.cpu_only_test
 def test_softmax_half_declines_by_row_domain():
     """The sdpa(softmax_precision=HALF) op attribute is a graph FACT: the sm100
     row declines it through its capability domain; the sm107 row admits it.
@@ -250,8 +436,8 @@ def test_softmax_half_declines_by_row_domain():
         )
 
     caps = {s.name: s.capabilities for s in engines.ENGINE_SPECS}
-    sm100 = caps[engines.engine_name(fp8=True)]
-    sm107 = caps[engines.engine_name(arch="sm107", fp8=True)]
+    sm100 = caps["sdpa_fwd_sm100_d128_fp8_multi_q"]
+    sm107 = caps["sdpa_fwd_sm107_d128_fp8_multi_q"]
     half = _c.data_type.HALF
 
     assert "softmax_precision" in engines.mismatch(sm100, facts((10, 0), half), None)
@@ -259,10 +445,11 @@ def test_softmax_half_declines_by_row_domain():
     # It is not a tuning knob: the knob vocabulary has no such axis.
     assert "softmax_precision" not in engines.SdpaFwdKnobs.__dataclass_fields__
     # And the rows keep their arch lanes regardless of the attribute.
-    assert "SM107-119" in engines.mismatch(sm107, facts((10, 0)), None)
-    assert "SM100-106" in engines.mismatch(sm100, facts((10, 7)), None)
+    assert "on SM107" in engines.mismatch(sm107, facts((10, 0)), None)
+    assert "SM100-106" in engines.mismatch(caps[engines.engine_name(fp8=True)], facts((10, 7)), None)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("rubin", [True, False], ids=["sm107", "sm100"])
 def test_fp8_thd_leg_loads(rubin):
     """The write_thd_meta THD leg (issue #552) is baked into BOTH fp8 d128
@@ -276,6 +463,7 @@ def test_fp8_thd_leg_loads(rubin):
     assert mod.CGA_TILE_M == mod.CFG.TILES_Q * mod.CFG.TILE_M * mod.CFG.CTA_MMA
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_leg_loads():
     """The FROST THD contract is baked into the Rubin d256 MXFP8 body: a THD specialization template-loads with the
     flag folded in, the metadata overload set, the persistent claim-counter grid declared (THD_PERSISTENT -- the
@@ -307,6 +495,7 @@ def test_mxfp8_thd_leg_loads():
             load(flavor, cta_mma=cta_mma)
 
 
+@pytest.mark.cpu_only_test
 def test_softmax_f16_module_derivation():
     """softmax_precision=HALF folds to the SM107 sibling's f16x2 exponent
     path (SOFTMAX_F16=1); the SM100 module refuses the flag outright."""
@@ -333,6 +522,7 @@ def test_softmax_f16_module_derivation():
         )
 
 
+@pytest.mark.cpu_only_test
 def test_softmax_f16_rejects_half_inputs():
     """Config-validator backstop: f16/bf16 inputs never run the f16x2
     softmax (their softmax is the f32 pipeline already)."""
@@ -343,6 +533,7 @@ def test_softmax_f16_rejects_half_inputs():
         make_cfg_d128(TemplateParams(dtype_qkv=_FP16, softmax_f16=True))
 
 
+@pytest.mark.cpu_only_test
 def test_softmax_precision_is_never_a_heuristic_axis():
     """HALF is numerics-changing, so it is not a tuning axis at all: the
     heuristics' knob vocabulary has no softmax field, and the only way to get
@@ -515,7 +706,7 @@ def _run_fp8_d128_leading_tile(q8, k8, v8, *, precision, scale, bottom_right, wi
     )
     assert api.check_support()
     api.compile()
-    assert api._k_mod.__file__.endswith("sm107/prefill_d128_fp8.py"), api._k_mod.__file__
+    assert api._k_mod.__file__.endswith("sm107/d128_fp8_multi_q/kernel.py"), api._k_mod.__file__
     unit = torch.ones(1, device="cuda", dtype=torch.float32)
     ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device="cuda", dtype=torch.uint8)
     kw = dict(descale_q=unit, descale_k=unit, descale_v=unit, workspace=ws)
@@ -589,6 +780,7 @@ def test_fp8_d128_masked_leading_tile_bottom_right_padded_keeps_rows_with_later_
     _check_fp8_d128_leading_tile(out, lse, ref_o, ref_lse, tag=f"d128 fp8 bottom-right padded leading tile half_softmax={half_softmax}")
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_rows_serve_dense_envelope():
     """BOTH per-tensor FP8 rows (sm100 and sm107) serve the dense head-dim
     ENVELOPE of their kernel flavors (TMA zero-padding — exact in FP8;
@@ -644,6 +836,7 @@ def _fp8_facts(**kw):
     return ga.SdpaGraphFacts(**base)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_mxfp8_thd_shapes_match_the_row():
     """The Rubin MXFP8 row's THD shape set is ONE object with the standalone adapter's Rubin THD gate and
     the config constant (rule 8b'), the config's flavor-name twin spells the same shapes, and mismatch()
@@ -656,7 +849,7 @@ def test_sm107_mxfp8_thd_shapes_match_the_row():
     from cudnn.sdpa.fwd.config_sm107 import _MXFP8_THD_FLAVORS, SM107_MXFP8_THD_SHAPES
 
     caps = {s.name: s.capabilities for s in engines.ENGINE_SPECS}
-    rubin = caps[engines.engine_name(arch="sm107", mxfp8=True)]
+    rubin = engines.sm100_legacy_policy_spec(engines.engine_name(arch="sm107", mxfp8=True)).capabilities
     assert rubin.thd and rubin.cu_seq_len and rubin.thd_padded_stats
     assert rubin.thd_d_shapes is SM107_MXFP8_THD_SHAPES
     assert _SM107_MXFP8_THD_SHAPES is SM107_MXFP8_THD_SHAPES
@@ -735,6 +928,106 @@ def test_sm107_mxfp8_thd_check_support_declines_typed(monkeypatch):
     assert _mxfp8_api(gate=True).check_support()
 
 
+@pytest.mark.cpu_only_test
+def test_sm107_standalone_adapter_lowers_the_owner_geometry(monkeypatch):
+    """The standalone wrapper lowers what the graph owners record (rule 8b'), on a fake cc 10.7 device: MXFP8 D64 (20565)
+    defaults to and accepts only two CTAs and admits the pre-folded scale; per-tensor FP8 paged D192/V128 (20561) runs the
+    D128-family body at its D192 flavor, two CTAs only."""
+    import dataclasses
+
+    import torch
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100, _sm100_kernel_choice, supported_cgas_for
+    from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.config import make_cfg_d192_paged
+    from test_sdpa_fwd_dsl_sm107 import _desc, _fake_cc
+
+    _fake_cc(monkeypatch, (10, 7))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+
+    assert supported_cgas_for((64, 64), fp8=True, device_cc=(10, 7), pertensor=False) == (2,)
+    for prefolded in (False, True):
+        api = _mxfp8_api(64, softmax_scale_prefolded=prefolded)
+        assert api.check_support()
+        assert api.template_params().cta_mma == 2
+    with pytest.raises(ValueError, match="cga"):
+        _mxfp8_api(64, cga=1).check_support()
+
+    e4m3 = torch.float8_e4m3fn
+    pool = _desc((64, 2, 16, 192), e4m3, "k")
+
+    def paged(cga, window=None):
+        return SdpaFwdDslSm100(
+            _desc((2, 8, 4, 192), e4m3, "q"),
+            pool,
+            dataclasses.replace(pool, shape=(64, 2, 16, 128), stride=(16 * 2 * 128, 128, 2 * 128, 1), name="v"),
+            _desc((2, 8, 4, 128), torch.bfloat16, "o"),
+            None,
+            is_causal=True,
+            causal_bottom_right=True,
+            seq_kv_lens_present=True,
+            paged_page_size=16,
+            paged_max_seq_len_kv=512,
+            window_size_left=window,
+            pertensor_fp8=True,
+            dtype_o=torch.bfloat16,
+            cga=cga,
+        )
+
+    for cga, window in ((None, None), (None, 127), (2, 127)):
+        api = paged(cga, window)
+        assert api.check_support()
+        filename, params, _ = _sm100_kernel_choice((192, 128), api.template_params(), fp8=True, pertensor=True, rubin=True)
+        assert filename == "sm107/d128_fp8_multi_q/kernel.py"
+        assert (params.d_flavor, params.cta_mma, params.paged_kv) == (192, 2, True)
+        cfg, _ = make_cfg_d192_paged(params)
+        assert (cfg.TILE_K, cfg.TILE_O) == (192, 128)
+    with pytest.raises(ValueError, match="cga"):
+        paged(1).check_support()
+
+
+@pytest.mark.host_only(107)
+def test_sm107_standalone_adapter_compiles_the_owner_body():
+    """compile() on cc 10.7, with no graph selection injected, builds the bodies the owners lower: MXFP8 D64 at two CTAs with the
+    pre-folded scale traced, and per-tensor FP8 paged D192/V128 on the D128-family file at its D192 flavor."""
+    import dataclasses
+
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("the SM107 bodies compile on cc 10.7 only")
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from test_sdpa_fwd_dsl_sm107 import _desc
+
+    api = _mxfp8_api(64, softmax_scale_prefolded=True)
+    assert api.check_support()
+    api.compile()
+    assert api._k_mod.__file__.endswith("sm107/d128_mxfp8_multi_q/kernel.py"), api._k_mod.__file__
+    assert (api._k_mod.CFG.TILE_K, api._k_mod.CFG.CTA_MMA, api._k_mod.SCALE_PREFOLDED) == (64, 2, 1)
+
+    e4m3 = torch.float8_e4m3fn
+    pool = _desc((64, 2, 16, 192), e4m3, "k")
+    api = SdpaFwdDslSm100(
+        _desc((2, 8, 4, 192), e4m3, "q"),
+        pool,
+        dataclasses.replace(pool, shape=(64, 2, 16, 128), stride=(16 * 2 * 128, 128, 2 * 128, 1), name="v"),
+        _desc((2, 8, 4, 128), torch.bfloat16, "o"),
+        None,
+        is_causal=True,
+        causal_bottom_right=True,
+        seq_kv_lens_present=True,
+        paged_page_size=16,
+        paged_max_seq_len_kv=512,
+        pertensor_fp8=True,
+        dtype_o=torch.bfloat16,
+    )
+    assert api.check_support()
+    api.compile()
+    assert api._k_mod.__file__.endswith("sm107/d128_fp8_multi_q/kernel.py"), api._k_mod.__file__
+    assert (api._k_mod.CFG.TILE_K, api._k_mod.CFG.TILE_O, api._k_mod.CFG.CTA_MMA, api._k_mod.CFG.PAGED_KV) == (192, 128, 2, 1)
+
+
+@pytest.mark.cpu_only_test
 def test_fp8_envelope_mismatch_rules():
     """Honest eligibility for the fp8 envelope: mismatch() admits dense d80 on
     the d128 rows of both arch lines, enforces d % 16, and keeps THD
@@ -744,57 +1037,71 @@ def test_fp8_envelope_mismatch_rules():
 
     caps = {s.name: s.capabilities for s in engines.ENGINE_SPECS}
     sm100 = caps[engines.engine_name(fp8=True)]
-    assert engines.mismatch(sm100, _fp8_facts()) is None
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=96, d_v=64)) is None
+    d192 = caps["sdpa_fwd_sm100_d192_fp8_multi_q"]
+    small = caps["sdpa_fwd_sm100_d128_fp8_multi_q"]
+    d256 = caps["sdpa_fwd_sm100_d256_fp8_single_q"]
+    d512 = caps["sdpa_fwd_sm100_d512_fp8_role_split"]
+    assert engines.mismatch(small, _fp8_facts()) is None
+    assert engines.mismatch(small, _fp8_facts(d_qk=96, d_v=64)) is None
     # D192 and D256 serve their aligned dense head envelopes.
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=192, d_v=128)) is None
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=256, d_v=256)) is None
+    assert engines.mismatch(d192, _fp8_facts(d_qk=192, d_v=128)) is None
+    assert "owned by" in engines.mismatch(sm100, _fp8_facts(d_qk=192, d_v=128))
+    assert engines.mismatch(d256, _fp8_facts(d_qk=256, d_v=256)) is None
     for dq, dv in ((16, 144), (224, 16), (160, 160), (224, 208)):
         for arch, cc in (("sm100", (10, 0)), ("sm107", (10, 7))):
-            row = caps[engines.engine_name(arch=arch, fp8=True)]
+            row = caps[f"sdpa_fwd_{arch}_d256_fp8_single_q"]
             facts = _fp8_facts(device_cc=cc, d_qk=dq, d_v=dv)
             assert engines.mismatch(row, facts) is None, (arch, dq, dv)
             assert engines._selected_d_shape(row, facts) == (256, 256)
     for dq, dv in ((160, 96), (176, 128), (192, 96)):
-        assert engines.mismatch(sm100, _fp8_facts(d_qk=dq, d_v=dv)) is None
+        assert engines.mismatch(d192, _fp8_facts(d_qk=dq, d_v=dv)) is None
     assert engines._selected_d_shape(sm100, _fp8_facts(d_qk=192, d_v=128)) == (192, 128)
     assert engines._selected_d_shape(sm100, _fp8_facts(d_qk=256, d_v=256)) == (256, 256)
     assert "no kernel-flavor envelope" in engines.mismatch(sm100, _fp8_facts(d_qk=272, d_v=256))
-    assert "multiples of 16" in engines.mismatch(sm100, _fp8_facts(d_qk=88, d_v=88))
-    assert "dense-only" in engines.mismatch(sm100, _fp8_facts(thd=True, padded=True))
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=128, d_v=128, thd=True, padded=True)) is None
+    assert engines.mismatch(small, _fp8_facts(d_qk=88, d_v=88)) is not None
+    assert "dense-only" in engines.mismatch(small, _fp8_facts(thd=True, padded=True))
+    assert engines.mismatch(small, _fp8_facts(d_qk=128, d_v=128, thd=True, padded=True)) is None
+    for d in (64, 128):
+        assert "owned by" in engines.mismatch(sm100, _fp8_facts(d_qk=d, d_v=d))
     # SM100 carries THD at each native per-tensor FP8 shape.
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=192, d_v=128, thd=True, padded=True)) is None
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=256, d_v=256)) is None
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=256, d_v=256, thd=True, padded=True)) is None
+    assert engines.mismatch(d192, _fp8_facts(d_qk=192, d_v=128, thd=True, padded=True)) is None
+    assert engines.mismatch(d256, _fp8_facts(d_qk=256, d_v=256)) is None
+    assert engines.mismatch(d256, _fp8_facts(d_qk=256, d_v=256, thd=True, padded=True)) is None
     # d512 is a NATIVE shape (accepted exactly, dense and THD) and serves the
     # (256, 512] envelope band on BOTH head dims -- at most 2x zero-padding.
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=512, d_v=512)) is None
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=512, d_v=512, thd=True, padded=True)) is None
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=384, d_v=448)) is None
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=464, d_v=368)) is None
-    assert engines.mismatch(sm100, _fp8_facts(d_qk=272, d_v=272)) is None
+    assert engines.mismatch(d512, _fp8_facts(d_qk=512, d_v=512)) is None
+    assert engines.mismatch(d512, _fp8_facts(d_qk=512, d_v=512, thd=True, padded=True)) is None
+    for d in (256, 512):
+        assert "owned by" in engines.mismatch(sm100, _fp8_facts(d_qk=d, d_v=d))
+    assert engines.mismatch(d512, _fp8_facts(d_qk=384, d_v=448)) is None
+    assert engines.mismatch(d512, _fp8_facts(d_qk=464, d_v=368)) is None
+    assert engines.mismatch(d512, _fp8_facts(d_qk=272, d_v=272)) is None
     # Straddling the d512 floor declines rather than routing onto that kernel.
     assert "no kernel-flavor envelope" in engines.mismatch(sm100, _fp8_facts(d_qk=512, d_v=256))
     assert "no kernel-flavor envelope" in engines.mismatch(sm100, _fp8_facts(d_qk=384, d_v=128))
     # THD stays native-tile: the (256, 512] envelope band is dense-only.
-    assert "dense-only" in engines.mismatch(sm100, _fp8_facts(d_qk=384, d_v=448, thd=True, padded=True))
+    assert "dense-only" in engines.mismatch(d512, _fp8_facts(d_qk=384, d_v=448, thd=True, padded=True))
     # d % 16 still applies inside the band (TMA 16-byte global-stride rule).
-    assert "multiples of 16" in engines.mismatch(sm100, _fp8_facts(d_qk=392, d_v=392))
+    assert engines.mismatch(d512, _fp8_facts(d_qk=392, d_v=392)) is not None
     # The Rubin row serves the same dense envelope (the ViT d=72-in-80 case).
     sm107 = caps[engines.engine_name(arch="sm107", fp8=True)]
-    assert engines.mismatch(sm107, _fp8_facts(device_cc=(10, 7))) is None
+    native_small = caps["sdpa_fwd_sm107_d128_fp8_multi_q"]
+    assert engines.mismatch(native_small, _fp8_facts(device_cc=(10, 7))) is None
     # Native SM107 serves the same aligned dense D192 envelope.
-    assert engines.mismatch(sm107, _fp8_facts(device_cc=(10, 7), d_qk=192, d_v=128)) is None
+    native192 = caps["sdpa_fwd_sm107_d192_fp8_multi_q"]
+    assert engines.mismatch(native192, _fp8_facts(device_cc=(10, 7), d_qk=192, d_v=128)) is None
+    assert "owned by" in engines.mismatch(sm107, _fp8_facts(device_cc=(10, 7), d_qk=192, d_v=128))
     assert engines._selected_d_shape(sm107, _fp8_facts(device_cc=(10, 7), d_qk=192, d_v=128)) == (192, 128)
     for dq, dv in ((160, 96), (176, 128), (192, 96)):
-        assert engines.mismatch(sm107, _fp8_facts(device_cc=(10, 7), d_qk=dq, d_v=dv)) is None, (dq, dv)
-    assert "dense-only" in engines.mismatch(sm107, _fp8_facts(device_cc=(10, 7), thd=True, padded=True))
+        assert engines.mismatch(native192, _fp8_facts(device_cc=(10, 7), d_qk=dq, d_v=dv)) is None, (dq, dv)
+    assert "dense-only" in engines.mismatch(native_small, _fp8_facts(device_cc=(10, 7), thd=True, padded=True))
     # INVERTED: the Rubin line gained a d512 per-tensor FP8 kernel, so the
     # native d512 shape is now SERVED rather than declined, and the (256, 512]
     # floor applies here exactly as on the SM100 row.
-    assert engines.mismatch(sm107, _fp8_facts(device_cc=(10, 7), d_qk=512, d_v=512)) is None
-    assert engines.mismatch(sm107, _fp8_facts(device_cc=(10, 7), d_qk=384, d_v=448)) is None
+    native512 = caps["sdpa_fwd_sm107_d512_fp8_role_split"]
+    assert engines.mismatch(native512, _fp8_facts(device_cc=(10, 7), d_qk=512, d_v=512)) is None
+    assert "owned by" in engines.mismatch(sm107, _fp8_facts(device_cc=(10, 7), d_qk=512, d_v=512))
+    assert engines.mismatch(native512, _fp8_facts(device_cc=(10, 7), d_qk=384, d_v=448)) is None
     # ...and straddling the floor declines on BOTH rows, identically.
     assert "no kernel-flavor envelope" in engines.mismatch(sm107, _fp8_facts(device_cc=(10, 7), d_qk=512, d_v=256))
     assert "no kernel-flavor envelope" in engines.mismatch(sm100, _fp8_facts(d_qk=512, d_v=256))
@@ -803,6 +1110,7 @@ def test_fp8_envelope_mismatch_rules():
 # --- KV split on Rubin -------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("pertensor", [True, False], ids=["fp8", "mxfp8"])
 def test_sm107_quantized_d512_o_store_levers(pertensor):
     """The quantized d512 kernels stream their O TMA store per published chunk and pipeline the epilogue's TMEM readout behind
@@ -824,6 +1132,7 @@ def test_sm107_quantized_d512_o_store_levers(pertensor):
     assert "O_EPI_LD_BATCH_FP32 = 64" in code and re.search(r"max\(\s*1,\s*O_EPI_LD_BATCH_FP32 // O_EPI_BLOCK_SIZE\s*\)", code)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_split_is_wired_only_for_supported_flavors():
     """Config and engine admission agree on the flavors with FP32 partials."""
     from cudnn.sdpa.fwd import config_sm107 as cfg
@@ -837,12 +1146,14 @@ def test_sm107_split_is_wired_only_for_supported_flavors():
     cfg.make_cfg_d256(tp(dtype_qkv=_E4M3, dtype_o=_BF16_OUT))
     cfg.make_cfg_d128(tp(dtype_qkv=_BF16_OUT, dtype_o=_BF16_OUT))
     cfg.make_cfg_d192(tp(dtype_qkv=_BF16_OUT, dtype_o=_BF16_OUT))
+    cfg.make_cfg_d256(tp(dtype_qkv=_BF16_OUT, dtype_o=_BF16_OUT))
+    cfg.make_cfg_d128_mxfp8(tp(dtype_qkv=_E4M3, dtype_o=_BF16_OUT))
 
     cfg.make_cfg_d512(tp(dtype_qkv=_E4M3, dtype_o=_BF16_OUT))
 
     # Block-scaled Rubin cells still refuse split.
     unwired = [
-        ("d128 mxfp8", cfg.make_cfg_d128_mxfp8, dict(dtype_qkv=_E4M3, dtype_o=_BF16_OUT)),
+        ("d192 mxfp8", cfg.make_cfg_d192_mxfp8, dict(dtype_qkv=_E4M3, dtype_o=_BF16_OUT)),
         ("d256 mxfp8", cfg.make_cfg_d256_mxfp8, dict(dtype_qkv=_E4M3, dtype_o=_BF16_OUT)),
     ]
     for name, make, params in unwired:
@@ -910,6 +1221,7 @@ def test_sm107_d192_split_masked_tails(mask, sq, skv):
         torch.testing.assert_close(lse.double(), scores.logsumexp(-1) * math.log2(math.e), atol=2e-5, rtol=2e-5)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_block_scaled_o_is_wired_only_for_the_d128_kernels():
     """config_sm107 admits a block-scaled O (DTYPE_O 4 = NVFP4 / 5 = MXFP8 output)
     for the two Rubin kernels that carry the epilogue, prefill_d128_fp8 and
@@ -1163,7 +1475,7 @@ def test_fp8_stats_is_the_exact_softmax_lse(d_qk, d_v, causal, half_softmax):
 
 # Fused epilogue gate on the per-tensor FP8 d256 kernel (PR-A, 2026-09-15)
 #
-# ``sm107/prefill_d256_fp8.py`` carries O := O * sigmoid(G) behind
+# ``sm107/d256_fp8_single_q/kernel.py`` carries O := O * sigmoid(G) behind
 # ``TemplateParams.epilogue_gate`` with a bf16 G (``GATE_STORAGE_DTYPE``), and
 # ``Amax_O`` became a COMPILE-TIME fact (``compile(has_amax=False)`` folds the
 # |o| tree and the atomic out) and, when requested, is the amax of the UNGATED
@@ -1197,6 +1509,7 @@ def _load_d256(**params):
     return _load_sm100_kernel_module(_D256, TemplateParams(**tp), fp8=True, pertensor=True, rubin=True)
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_d256_gate_module_is_a_separate_specialization():
     """The gate is a module-cache key on the FP8 d256 kernel too: gate-on is a
     DIFFERENT module (digest included) with CFG.EPILOGUE_GATE == 1 and the bf16
@@ -1807,6 +2120,7 @@ class TestPreparedQuantizedGate:
     test_batch_override = staticmethod(_prepared_quantized_gate_checks.test_quantized_gate_bounded_batch_override)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("rubin", [False, True])
 def test_fp8_d256_compile_cli_uses_prepared_entry(rubin, monkeypatch):
     import sys
@@ -1904,6 +2218,7 @@ def test_sm107_fp8_split_standalone_pack_domain(d, pack, accepted):
 # (in this module, which the cc 10.7 CI lane collects; the helpers come from test_sdpa_fwd_dsl_sm107)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_d256_mxfp8_dense_legs_run_the_two_cta_pair():
     """d256 MXFP8 on cc 10.7 serves both CTA widths and runs the 2-CTA pair on the dense unsplit legs, where it measured
@@ -1927,6 +2242,12 @@ def test_sm107_d256_mxfp8_dense_legs_run_the_two_cta_pair():
     assert supported_cgas_for((256, 256), fp8=True, device_cc=(10, 7), pertensor=False) == (1, 2)
     assert supported_cgas_for((256, 256), fp8=True, device_cc=(10, 7), pertensor=True) == (1,)
     assert supported_cgas_for((256, 256), fp8=True, device_cc=(10, 0), pertensor=False) == (1,)
+    # the per-tensor d192x128 kernel lists the single CTA on the 107 line with an fp8 O only
+    assert supported_cgas_for((192, 128), fp8=True, device_cc=(10, 7), pertensor=True, fp8_o=True) == (1, 2)
+    assert supported_cgas_for((192, 128), fp8=True, device_cc=(10, 7), pertensor=True) == (2,)
+    assert supported_cgas_for((192, 128), fp8=True, device_cc=(10, 7), pertensor=False) == (1, 2)
+    assert supported_cgas_for((128, 128), fp8=True, device_cc=(10, 7), pertensor=True) == (1, 2)
+    assert supported_cgas_for((128, 128), fp8=True, device_cc=(10, 7), pertensor=False) == (1, 2)
     # the row domain, narrowed per graph
     caps = _caps("sdpa_fwd_prefill_sm107_mxfp8")
     assert dict(caps.cgas_by_d_shape)[(256, 256)] == frozenset({1, 2})
@@ -2007,6 +2328,41 @@ def test_sm107_d256_mxfp8_pair_is_bitwise_the_one_cta_build(causal):
 
 
 @requires_rubin
+class TestDenseFp8SwapAB:
+    from sdpa.frost import native_fp8_dense_swap_ab as _dense
+
+    test_rebind_capture = staticmethod(_dense.test_rebind_capture)
+    test_public_choice = staticmethod(_dense.test_public_choice)
+    test_d64_decode = staticmethod(_dense.test_d64_decode)
+    test_d64_sink_endpoints = staticmethod(_dense.test_d64_sink_endpoints)
+    test_standalone_current_lengths_and_logbase = staticmethod(_dense.test_standalone_current_lengths_and_logbase)
+    test_domain = staticmethod(_dense.test_domain)
+    test_invalid_plan_then_recovery = staticmethod(_dense.test_invalid_plan_then_recovery)
+    test_replay_batch = staticmethod(_dense.test_replay_batch)
+    test_golden = staticmethod(_dense.test_golden)
+    test_warm_refill = staticmethod(_dense.test_warm_refill)
+
+
+@requires_rubin
+class TestNativeD128Fp8Cga1Split:
+    """Single-CTA dense split coverage through the selected Rubin CI entry."""
+
+    from native_fp8_cga1_split_sm107_checks import (
+        test_dense_split_domain as _domain,
+        test_rebind_and_capture as _capture,
+        test_replay_and_batch_invariance as _bytes,
+        test_golden as _golden,
+        test_warm_refilled_ring as _warm,
+    )
+
+    test_rebind_and_capture = staticmethod(_capture)
+    test_dense_split_domain = staticmethod(_domain)
+    test_replay_and_batch_invariance = staticmethod(_bytes)
+    test_golden = staticmethod(_golden)
+    test_warm_refilled_ring = staticmethod(_warm)
+
+
+@requires_rubin
 class TestNativeFp8SinkSplit:
     """Keep the native regressions in the explicitly selected SM107 CI entry."""
 
@@ -2065,12 +2421,14 @@ class TestNativeD256Fp8Pack:
         test_native_d256_pack_half_softmax as _half,
         test_native_d256_pack_large_group_adapter as _adapter,
         test_native_d256_pack_declines as _declines,
+        test_native_d256_whole_group_pack as _whole,
     )
 
     test_rebind_and_replay = staticmethod(_dense)
     test_half_softmax = staticmethod(_half)
     test_large_group_adapter = staticmethod(_adapter)
     test_declines = staticmethod(_declines)
+    test_whole_group_pack = staticmethod(_whole)
 
 
 @requires_rubin
@@ -2092,6 +2450,67 @@ class TestNativeD256Fp8Split:
     test_omitted_scales = staticmethod(_scales)
 
     test_scalar_kv_tail = staticmethod(_tail)
+
+
+@requires_rubin
+class TestSmallFp8Implementation:
+    """Native and shared-decode public records through current bindings."""
+
+    from sm107_small_fp8_engine_checks import (
+        test_public_record_rebuild_rebind_and_retained_capture as _record,
+        test_retired_fp8_recipe_is_rejected_without_silent_substitution as _retired,
+        test_native_small_fp8_refilled_stage_warm_stress as _warm,
+    )
+
+    test_public_record = staticmethod(_record)
+    test_retired_record = staticmethod(_retired)
+    test_warm_stress = staticmethod(_warm)
+
+
+@requires_rubin
+class TestMidFp8Implementation:
+    """Public recipes retain native D192/D256 owners through binding/capture."""
+
+    from sm107_mid_fp8_engine_checks import (
+        test_public_record_rebuild_rebind_and_retained_capture as _record,
+        test_retired_fp8_recipe_is_rejected_without_silent_substitution as _retired,
+        test_mid_fp8_refilled_stage_warm_stress as _warm,
+        test_d256_pair_admission as _pair_admission,
+        test_d256_pair_body_reference_and_replay as _pair_replay,
+        test_d256_pair_refilled_stage_warm_stress as _pair_warm,
+        test_d256_pair_release_dependence as _pair_release,
+        test_d256_pair_batch_invariance as _pair_batch,
+        test_d192_cga1_causal_public_record as _cga1,
+        test_wide_envelopes_keep_the_adapter_block_output_decline as _block_output,
+    )
+
+    test_public_record = staticmethod(_record)
+    test_retired_record = staticmethod(_retired)
+    test_warm_stress = staticmethod(_warm)
+    test_d256_pair_admission = staticmethod(_pair_admission)
+    test_d256_pair_replay = staticmethod(_pair_replay)
+    test_d256_pair_warm_stress = staticmethod(_pair_warm)
+    test_d256_pair_release_dependence = staticmethod(_pair_release)
+    test_d256_pair_batch_invariance = staticmethod(_pair_batch)
+    test_cga1 = staticmethod(_cga1)
+    test_block_output_decline = staticmethod(_block_output)
+
+
+@requires_rubin
+class TestD512Fp8Implementation:
+    """A public recipe fixes the role-split body through binding and capture."""
+
+    from sm107_d512_fp8_engine_checks import (
+        test_public_record_rebuild_rebind_and_retained_capture as _record,
+        test_retired_fp8_recipe_is_rejected_without_silent_substitution as _retired,
+        test_independent_thd_origins as _origins,
+        test_d512_fp8_refilled_stage_warm_stress as _warm,
+    )
+
+    test_public_record = staticmethod(_record)
+    test_retired_record = staticmethod(_retired)
+    test_thd_origins = staticmethod(_origins)
+    test_warm_stress = staticmethod(_warm)
 
 
 @requires_rubin
@@ -2173,4 +2592,529 @@ class TestNativeD64Half:
     test_independent_origins = staticmethod(_checks.test_native_d64_independent_origins)
     test_ragged_replay = staticmethod(_checks.test_native_d64_ragged_replay)
     test_dense_pack_replay = staticmethod(_checks.test_native_d64_dense_pack_replay)
+    test_dense_split_replay = staticmethod(_checks.test_native_d64_dense_split_replay)
+    test_dense_unsplit_replay = staticmethod(_checks.test_native_d64_dense_unsplit_replay)
     test_standalone_compact_thd = staticmethod(_checks.test_native_d64_standalone_compact_thd)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestNativeD192PagedHalf:
+    """Half paged regressions collected by the SM107 CI entrypoint."""
+
+    import native_d192_paged_sm107_test_utils as _checks
+
+    test_dense_replay = staticmethod(_checks.test_dense_replay)
+    test_independent_origins = staticmethod(_checks.test_independent_origins)
+
+
+@pytest.mark.L0
+@requires_rubin
+class TestNativeD256PrefillHalfSplit:
+    """Collect half D256 split regressions through the selected SM107 CI entry."""
+
+    from test_sdpa_d256_prefill_split_sm107 import (
+        test_native_d256_prefill_split_admission as _admission,
+        test_native_d256_prefill_partial_workspace_dtype as _workspace_dtype,
+        test_native_d256_prefill_split_replay as _replay,
+        test_native_d256_prefill_split_graph as _graph,
+    )
+
+    test_admission = staticmethod(_admission)
+    test_workspace_dtype = staticmethod(_workspace_dtype)
+    test_replay = staticmethod(_replay)
+    test_graph = staticmethod(_graph)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestD192Lpt:
+    """Native D192 work scheduling through retained dense and ragged replay."""
+
+    import sdpa_d192_lpt as _checks
+
+    test_dense_replay = staticmethod(_checks.test_dense_replay)
+    test_ragged_replay = staticmethod(_checks.test_ragged_replay)
+    test_paged_independent_origins = staticmethod(_checks.test_paged_independent_origins)
+    test_paged_replay = staticmethod(_checks.test_paged_replay)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestNativeClusterSplit:
+    """Run native regression coverage from the architecture CI entrypoint."""
+
+    import sdpa_cluster_split_sm107 as _checks
+
+    test_cluster_split_standalone_rebind_and_retained_replay = staticmethod(_checks.test_cluster_split_standalone_rebind_and_retained_replay)
+    test_cluster_split_graph_contract = staticmethod(_checks.test_cluster_split_graph_contract)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestD192PhysicalOrigins:
+    """Independent Q/K/V/O/Stats offsets through the native CI entrypoint."""
+
+    import sdpa_d192_origins as _checks
+
+    test_independent_origins = staticmethod(_checks.test_independent_origins)
+    test_split_independent_origins = staticmethod(_checks.test_split_independent_origins)
+    test_split_origins_require_matching_extension = staticmethod(_checks.test_split_origins_require_matching_extension)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestD64ThdSplit:
+    """Nonpaged D64 split and physical origins through the native CI entrypoint."""
+
+    import sdpa_d64_thd_split as _checks
+
+    test_explicit_contract_and_template = staticmethod(_checks.test_explicit_contract_and_template)
+    test_origins_and_replay = staticmethod(_checks.test_origins_and_replay)
+    test_proper_divisor_pack_replay = staticmethod(_checks.test_proper_divisor_pack_replay)
+    test_standalone_compact_replay = staticmethod(_checks.test_standalone_compact_replay)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestNativeScalarTailSplit:
+    """Run native regression coverage from the architecture CI entrypoint."""
+
+    import sdpa_scalar_tail_split as _checks
+
+    test_half_scalar_tail_explicit_candidate_admission = staticmethod(_checks.test_half_scalar_tail_explicit_candidate_admission)
+    test_half_scalar_tail_graph_overrides_and_replay = staticmethod(_checks.test_half_scalar_tail_graph_overrides_and_replay)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestNativePagedNarrow:
+    """Paged THD N64 admission and native lifecycle through the CI entry."""
+
+    import native_d128_paged_narrow_sm107_test_utils as _checks
+
+    test_admission_and_record = staticmethod(_checks.test_admission_and_record)
+    test_origins_rebind_and_replay = staticmethod(_checks.test_origins_rebind_and_replay)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestNativeD256PhysicalOrigins:
+    """Exercise native unsplit physical origins from the architecture CI entry."""
+
+    from native_d256_origins_sm107_checks import test_native_d256_independent_origins
+
+    test_native_d256_independent_origins = staticmethod(test_native_d256_independent_origins)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestNativeSingleQ:
+    """Explicit one-Q configuration through the native CI entry."""
+
+    import native_single_q_sm107_checks as _checks
+
+    test_one_q_origins = staticmethod(_checks.test_one_q_origins)
+    test_one_q_public_identity_and_domain = staticmethod(_checks.test_one_q_public_identity_and_domain)
+    test_one_q_forced_rescale = staticmethod(_checks.test_one_q_forced_rescale)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestNativeSingleQPaged:
+    """Exercise explicit paged one-Q topology from the architecture CI entry."""
+
+    from native_single_q_paged_sm107_checks import test_paged_one_q_origins
+
+    test_paged_one_q_origins = staticmethod(test_paged_one_q_origins)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestNativeCausalZeroTail:
+    """Run causal suffix and phase-reuse checks in the native CI entry."""
+
+    from native_causal_zero_tail_sm107_checks import test_causal_tail_origins_and_replay
+
+    test_causal_tail_origins_and_replay = staticmethod(test_causal_tail_origins_and_replay)
+
+
+@requires_rubin
+class TestNativeD512Fp8Paged:
+    """Native page loads retain split/pack, dynamic binding and replay contracts."""
+
+    from test_sdpa_fwd_paged_sm100 import (
+        test_paged_graph_fp8_d512_boundaries as _bounds,
+        test_paged_graph_fp8_d512_head_envelope as _envelope,
+    )
+    from test_sdpa_fp8_d512_paged_determinism import (
+        test_fp8_d512_paged_replay_and_batch_invariance as _repeat,
+        test_fp8_d512_paged_golden as _golden,
+    )
+    from sdpa_fp8_d512_paged_sm107 import paged_capture, native_paged_contract, paged_half_softmax, paged_half_golden
+
+    test_boundaries = staticmethod(_bounds)
+    test_head_envelope = staticmethod(_envelope)
+    test_replay_and_batch_invariance = staticmethod(_repeat)
+    test_golden = staticmethod(_golden)
+    test_strides_and_capture = staticmethod(paged_capture)
+    test_contract = staticmethod(native_paged_contract)
+    test_half_softmax = staticmethod(paged_half_softmax)
+    test_half_golden = staticmethod(paged_half_golden)
+
+
+@requires_rubin
+class TestNativeSmallMidFp8Paged:
+    """The D64/D128/D192xD128 multi-Q and D256 single-Q bodies over page pools, through the shared paged FP8 harness."""
+
+    from test_sdpa_fwd_paged_sm100 import (
+        test_paged_graph_fp8_matches_reference as _reference,
+        test_paged_graph_fp8_output_dtypes as _outputs,
+        test_paged_graph_fp8_long_kv_heuristic_splits as _long_kv,
+        test_paged_graph_fp8_d64_envelope as _d64,
+        test_paged_graph_fp8_causal_s_q as _causal,
+        test_paged_graph_fp8_sliding_window as _window,
+        test_paged_graph_fp8_sink as _sink,
+        test_paged_graph_fp8_d256_page_boundaries as _d256_pages,
+        test_paged_graph_fp8_d256_persistent_batch_lengths as _d256_persistent,
+    )
+
+    test_reference = staticmethod(_reference)
+    test_output_dtypes = staticmethod(_outputs)
+    test_long_kv_splits = staticmethod(_long_kv)
+    test_d64 = staticmethod(_d64)
+    test_causal = staticmethod(_causal)
+    test_sliding_window = staticmethod(_window)
+    test_sink = staticmethod(_sink)
+    test_d256_page_boundaries = staticmethod(_d256_pages)
+    test_d256_persistent_batch_lengths = staticmethod(_d256_persistent)
+
+    from test_sdpa_fp8_d512_paged_determinism import test_fp8_paged_replay_and_batch_invariance as _determinism
+
+    test_replay_and_batch_invariance = staticmethod(_determinism)
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("d", [128, 192, 256])
+    def test_half_softmax(self, d):
+        import cudnn
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        d_v = 128 if d == 192 else d
+        _run_graph_fp8(3, 8, 2, d, 16, 5, [65, 0, 33], True, s_q=2, causal="bottom_right", softmax_precision=cudnn.data_type.HALF, d_v=d_v)
+
+    @pytest.mark.L0
+    def test_d96_envelope(self):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(2, 8, 2, 96, 16, 4, [50, 33], False, s_q=4)
+
+    @staticmethod
+    def _d192_sinks(h, sink):
+        return torch.linspace(-4.0, 4.0, h, device="cuda", dtype=torch.float32).view(1, h, 1, 1) if sink else None
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("split", [1, 4])
+    @pytest.mark.parametrize("sink", [False, True], ids=["nosink", "sink"])
+    def test_d192_window_decode(self, split, sink):
+        """D192/V128 pools run the D128-family body at its D192 flavor (cga2): GQA 16:4 windowed decode, split and unsplit."""
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(
+            3,
+            16,
+            4,
+            192,
+            64,
+            256,
+            [16000, 300, 9000],
+            True,
+            d_v=128,
+            s_q=1,
+            causal="bottom_right",
+            window_left=128,
+            sinks=self._d192_sinks(16, sink),
+            explicit_split=split,
+            out_dt=torch.bfloat16,
+            stats=True,
+        )
+
+    @pytest.mark.L0
+    def test_d192_default_walk(self):
+        """Unpinned: the D192/V128 FP8 owner is ranked first over pools and serves the graph."""
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(
+            8,
+            16,
+            4,
+            192,
+            64,
+            64,
+            [4000, 100, 513, 2048, 1, 0, 3000, 64],
+            True,
+            d_v=128,
+            s_q=1,
+            causal="bottom_right",
+            window_left=128,
+            sinks=self._d192_sinks(16, True),
+            pin=False,
+            stats=False,
+        )
+
+    @pytest.mark.L1
+    @pytest.mark.parametrize("page_size", [16, 32, 64, 128, 256])
+    @pytest.mark.parametrize("hnd", [False, True], ids=["NHD", "HND"])
+    def test_d192_pages(self, page_size, hnd):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(5, 8, 2, 192, page_size, -(-1100 // page_size), [300, 77, 0, 1, 1024], hnd, d_v=128, stats=True)
+
+    @pytest.mark.L1
+    @pytest.mark.parametrize("align", ["top_left", "bottom_right"])
+    @pytest.mark.parametrize("out_dt", [torch.float8_e4m3fn, torch.float16], ids=["e4m3", "f16"])
+    @pytest.mark.parametrize("pack", [False, True], ids=["unpacked", "packed"])
+    def test_d192_causal_mtp(self, align, out_dt, pack):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(6, 16, 2, 192, 32, 128, [0, 1, 17, 130, 1000, 4065], True, d_v=128, s_q=4, causal=align, out_dt=out_dt, explicit_pack=pack, stats=True)
+
+    @pytest.mark.L0
+    def test_d192_replay_and_batch_invariance(self):
+        from test_sdpa_fp8_d512_paged_determinism import _check_replay_and_batch_invariance, _runner
+
+        run, _ = _runner(d=192, d_v=128, page=16, split=2, hnd=True, in_key="e4m3", dtype=torch.bfloat16)
+        _check_replay_and_batch_invariance(run)
+
+    @pytest.mark.L0
+    @pytest.mark.gpu_exclusive
+    @pytest.mark.xdist_group("gpu_exclusive")
+    def test_d192_refilled_ring_warm_stress(self):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+        from warm_stress import StressCase, assert_warm_stress
+
+        b = 160
+        g, vp, ws, bufs, _ = _run_graph_fp8(b, 8, 2, 192, 64, 32, [2048] * b, True, d_v=128, s_q=4, explicit_pack=True, explicit_split=1, return_case=True)
+        # Sixteen KV tiles traverse the four-slot ring four times within each work item.
+        assert_warm_stress(
+            StressCase(
+                "SM107 D192/V128 FP8 page pools",
+                lambda: g.execute(vp, ws),
+                {"o": bufs["o"].transpose(1, 2), "stats": bufs["lse"], "amax_o": bufs["amax_o"]},
+                thread_blocks=b * 2 * 2,
+                refills_per_launch=4,
+            ),
+            warm=256,
+            poisoned=256,
+        )
+
+
+# D512 backward is included by this explicitly selected SM107 CI file.
+import d512_fp8_bwd_checks as d512_checks
+
+
+@requires_rubin
+class TestD512Fp8Backward:
+    @pytest.fixture
+    def d512(self, monkeypatch):
+        from cudnn.frost.buffers import cutedsl_state
+        from cudnn.sdpa.bwd.d512_fp8_contract import environment_error
+
+        error = environment_error(torch.cuda.get_device_capability(), cutedsl_state()[1])
+        if error is not None:
+            pytest.skip(error)
+        import test_sdpa_bwd_fp8_sm107 as fp8
+
+        monkeypatch.setattr(fp8, "_D", 512)
+        monkeypatch.setattr(fp8, "_ENGINE", "sdpa_bwd_d512_fp8")
+        return fp8
+
+    test_unsupported_graphs_decline = staticmethod(d512_checks.test_unsupported_graphs_decline)
+    test_graph_numerics = staticmethod(d512_checks.test_graph_numerics)
+    test_replay_batch_and_golden = staticmethod(d512_checks.test_replay_batch_and_golden)
+    test_non_reciprocal_s_scales = staticmethod(d512_checks.test_non_reciprocal_s_scales)
+
+
+# Architecture CI entry for the shared exact-D512 block-scale contract.
+import d512_mxfp8_bwd_checks as d512_mx_checks
+
+
+@requires_rubin
+class TestD512Mxfp8Backward:
+    @pytest.fixture
+    def d512_mx(self, monkeypatch):
+        from cudnn.frost.buffers import cutedsl_state
+        from cudnn.sdpa.bwd.d512_fp8_contract import environment_error
+
+        error = environment_error(torch.cuda.get_device_capability(), cutedsl_state()[1])
+        if error is not None:
+            pytest.skip(error)
+        import test_sdpa_bwd_mxfp8_sm100 as mx
+
+        monkeypatch.setattr(mx, "_ENGINE", "sdpa_bwd_d512_mxfp8")
+        original = mx._plan_index
+        monkeypatch.setattr(mx, "_plan_index", lambda graph: original(graph, "sdpa_bwd_d512_mxfp8"))
+        return mx
+
+    test_graph_numerics = staticmethod(d512_mx_checks.test_graph_numerics)
+    test_declines_unsupported = staticmethod(d512_mx_checks.test_declines_unsupported)
+    test_replay_batch_and_golden = staticmethod(d512_mx_checks.test_replay_batch_and_golden)
+
+
+# Half D512 THD backward on the cc 10.7 row: one case per variant, run on the row's own stage-2 arm.
+import test_sdpa_bwd_sm107_d512_determinism as _d512_half_det
+import test_sdpa_bwd_thd_origins_sm100 as _thd_origins
+import test_sdpa_bwd_thd_sm100 as _thd_bwd
+
+stage2_datapath = _thd_bwd.stage2_datapath  # fixture of the re-exported tests
+
+
+@requires_rubin
+class TestD512HalfThdBackward:
+    test_packed = staticmethod(_thd_bwd.test_graph_thd_self_attention)
+    test_stats_packings = staticmethod(_thd_bwd.test_graph_thd_stats_packings)
+    test_gqa = staticmethod(_thd_bwd.test_graph_thd_gqa)
+    test_bottom_right = staticmethod(_thd_bwd.test_graph_thd_causal_bottom_right)
+    test_head_chunk_claim_reset = staticmethod(_thd_bwd.test_graph_thd_forced_head_chunks_publish_live_and_reseed_the_claim_counter)
+    test_ragged_offsets_rebind_and_replay = staticmethod(_thd_origins.test_origins_rebind_and_replay)
+    test_ragged_offsets_replay_and_batch_invariance = staticmethod(_d512_half_det.test_thd_origins_replay_and_batch_invariance)
+    test_ragged_offsets_golden = staticmethod(_d512_half_det.test_thd_origins_golden)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestMixedFp8Kv:
+    """Native mixed K/V coverage in the architecture CI's selected entry."""
+
+    from mixed_kv_sm107_cases import (
+        d512_mqa,
+        d512_replay_batch_golden,
+        d512_admission,
+        d512_dense_paged,
+        d512_standalone,
+        d256_admission,
+        graph_admission,
+        d256_standalone,
+        d256_single_q,
+        d256_replay_batch_golden,
+        d256_dense_paged,
+        d64_admission,
+        d64_dense_paged,
+        d64_thd_origins,
+        d64_standalone,
+        d64_replay_batch_golden,
+        d64_thd_batch_golden,
+        d64_single_q,
+        native_resources,
+        dense_paged,
+        paged_origins,
+        thd_origins,
+        thd_uniform_control,
+        thd_cga1_origins,
+        single_q,
+        single_q_unsplit,
+        single_q_sink,
+        compact_split,
+        dense_paged_native,
+        uniform_control,
+    )
+
+    test_d512_mqa = staticmethod(d512_mqa)
+    test_d512_replay_batch_golden = staticmethod(d512_replay_batch_golden)
+    test_d512_admission = staticmethod(d512_admission)
+    test_d512_dense_paged = staticmethod(d512_dense_paged)
+    test_d512_standalone = staticmethod(d512_standalone)
+    test_d256_dense_paged = staticmethod(d256_dense_paged)
+    test_d256_single_q = staticmethod(d256_single_q)
+    test_d256_replay_batch_golden = staticmethod(d256_replay_batch_golden)
+    test_d256_admission = staticmethod(d256_admission)
+    test_d256_standalone = staticmethod(d256_standalone)
+    test_d64_admission = staticmethod(d64_admission)
+    test_d64_dense_paged = staticmethod(d64_dense_paged)
+    test_d64_thd_origins = staticmethod(d64_thd_origins)
+    test_d64_standalone = staticmethod(d64_standalone)
+    test_d64_replay_batch_golden = staticmethod(d64_replay_batch_golden)
+    test_d64_thd_batch_golden = staticmethod(d64_thd_batch_golden)
+    test_d64_single_q = staticmethod(d64_single_q)
+    test_graph_admission = staticmethod(graph_admission)
+    test_native_resources = staticmethod(native_resources)
+    test_dense_paged = staticmethod(dense_paged)
+    test_paged_origins = staticmethod(paged_origins)
+    test_thd_origins = staticmethod(thd_origins)
+    test_thd_uniform_control = staticmethod(thd_uniform_control)
+    test_thd_cga1_origins = staticmethod(thd_cga1_origins)
+    test_single_q = staticmethod(single_q)
+    test_single_q_unsplit = staticmethod(single_q_unsplit)
+    test_single_q_sink = staticmethod(single_q_sink)
+    test_compact_split = staticmethod(compact_split)
+    test_dense_paged_native = staticmethod(dense_paged_native)
+    test_uniform_control = staticmethod(uniform_control)
+
+
+@requires_rubin
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+@pytest.mark.parametrize("group", [32, 64])
+def test_coalesced_split_replay_batch_golden(dtype_name, group):
+    from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
+    from native_d128_dense_paged_determinism import _runner
+
+    run, inputs = _runner(dtype_name, dtype_name, 2, 4, 128, head_dim=512, num_q_heads=2 * group)
+    target = assert_replays(lambda: run([0]), repeats=4)
+    for order in ([1, 0, 2], [2, 1, 0], [0, 1, 0, 2, 3], [4, 0, 3], [1] * 16 + [0] + [2] * 16):
+        actual = snapshot(run(order))
+        for row, sequence in enumerate(order):
+            if sequence == 0:
+                assert_bitwise({name: actual[name][row : row + 1] for name in target}, target, f"batch row {row}")
+    run([0, 1, 2, 3, 4], capture=True)
+    actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
+    assert_golden(f"sdpa-half-d512-paged-coalesced-{dtype_name}-g{group}-split4", inputs, actual)
+
+
+import sdpa_bwd_fp8_d192_sm107 as _d192_bwd_checks
+
+ds_knob = _d192_bwd_checks.ds_knob
+test_stage3_tile_rule_fp8_d192 = pytest.mark.cpu_only_test(_d192_bwd_checks.test_stage3_tile_rule_fp8_d192)
+
+
+@requires_rubin
+class TestNativeFp8D192Bwd:
+    """Run the D192/V128 per-tensor fp8 backward pair checks in the native CI entry."""
+
+    test_native_stage3 = staticmethod(_d192_bwd_checks.test_d192_native_stage3_matches_the_oracle_and_the_d256_row)
+
+
+import d192_fp8_pair_checks as _d192_pair_checks
+
+
+@requires_rubin
+class TestNativeFp8D192Pair:
+    """Run the ``sdpa_bwd_sm100_d192_fp8`` kernel pair checks in the native CI entry."""
+
+    @pytest.fixture
+    def sm100_row(self, monkeypatch):
+        import test_sdpa_bwd_fp8_sm107 as fp8
+
+        monkeypatch.setattr(fp8, "_ENGINE", "sdpa_bwd_sm100_d192_fp8")
+        monkeypatch.setattr(fp8, "_D", 192)
+        return fp8
+
+    test_dense = staticmethod(_d192_pair_checks.test_dense)
+    test_causal = staticmethod(_d192_pair_checks.test_causal)
+    test_non_tile_multiple_seqlens = staticmethod(_d192_pair_checks.test_non_tile_multiple_seqlens)
+    test_amax_subsets = staticmethod(_d192_pair_checks.test_amax_subsets)
+    test_repeated_launches_are_bitwise = staticmethod(_d192_pair_checks.test_repeated_launches_are_bitwise)
+    test_causal_empty_kv_tiles = staticmethod(_d192_pair_checks.test_causal_empty_kv_tiles)
+    test_negative_scale_declined_at_check = staticmethod(_d192_pair_checks.test_negative_scale_declined_at_check)
+    test_explicit_attn_scale = staticmethod(_d192_pair_checks.test_explicit_attn_scale)

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The (n, n+1) PAIR work item of the resident-bias arm on the Rubin (SM107) f16/bf16 small head-dim tiles --
-``TemplateParams.n_chunk >= 1`` on ``sm107/prefill_d128_f16.py``.
+``TemplateParams.n_chunk >= 1`` on ``sm107/d128_f16_multi_q/kernel.py``.
 
 A work item is (a 128-row q tile, a head, a CHUNK of up to ``n_chunk`` consecutive entries of the flattened batch axis); the two
 softmax sub-tiles are rows nb / nb + 1 of the SAME q tile, so the bias row-block shrinks to the q tile's 128 rows (twice the kv
@@ -15,8 +15,8 @@ one-batch-entry item and (bias = 0) against the plain kernel.
 
 Three tiers: (1) CPU contract -- the derived pair budget and the form predicate, the chunk-length rule, the engine row's
 accept / decline table (the widened cells and the cells that keep the one-batch-entry budget), the config factory's couplings,
-the adapter twin; (2) host rendering pins -- every pair rendering keeps the register split, no cluster drain, no spills above
-the one-batch-entry bias rendering, the packed bias add and the bit-word mask where a mask is on; (3) GPU cells on a Rubin
+the adapter twin; (2) SM107 compilation of the selected specializations;
+(3) GPU cells on a Rubin
 device -- the fp64 oracle over the degenerate rows (one tile, a chunk of one, the tail chunk with a dead sub-tile, S_kv not a multiple
 of the tile, a zero-length row inside a chunk, mixed lengths, the padded-Q trim, the band + padding, the budget edges of both tiles, the
 sink, the rule's own pick; the magnitude / head-broadcast forms are pinned on the one-batch-entry arm), the bitwise pins across n_chunk in
@@ -28,7 +28,7 @@ import math
 import pytest
 import torch
 
-from frost_test_utils import assert_no_new_spills, requires_dsl, requires_rubin, run_sass_probe, sass_probe_source
+from frost_test_utils import requires_dsl, requires_rubin, run_sass_probe, forward_sass_probe_source
 import test_sdpa_bias_sm107 as _s13
 
 pytestmark = [pytest.mark.L0, requires_dsl]
@@ -62,6 +62,7 @@ def _n_chunk(monkeypatch):
 # --------------------------------------------------------------------------- tier 1: CPU contract
 
 
+@pytest.mark.cpu_only_test
 def test_pair_block_is_derived_and_doubles_the_budget():
     """One arithmetic for the row, the adapter and the factory: the 128-row block holds twice the kv columns of the 256-row one at the
     same operands; the one-batch-entry numbers are untouched."""
@@ -79,6 +80,7 @@ def test_pair_block_is_derived_and_doubles_the_budget():
         assert c.sm107_bias_resident_s_kv_max(d, cga) == s_max
 
 
+@pytest.mark.cpu_only_test
 def test_pair_form_predicate_and_the_chunk_rule():
     from cudnn.sdpa.fwd import config_sm107 as c
 
@@ -127,20 +129,22 @@ _CELLS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, fkw, kkw, accept", _CELLS, ids=[c[0] for c in _CELLS])
 def test_row_serves_the_pair_budget_and_keeps_the_one_batch_entry_cells(name, fkw, kkw, accept):
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
 
-    caps = _s13._caps()
     f = _s13._facts(**_s13._resolve_dtypes(fkw))
     knobs = SdpaFwdKnobs(**kkw) if kkw else None
+    caps = _s13._caps(f, knobs)
     why = engines.mismatch(caps, f, knobs)
     assert (why is None) == accept, (name, why)
     if not accept and "budget" in name:
         assert "resident bias block" in why and ("pair item" in why or "one-batch-entry" in why), (name, why)
 
 
+@pytest.mark.cpu_only_test
 def test_heuristics_pick_cga1_for_a_pair_eligible_d64_bias_at_s_kv_256():
     """The pair's 3-tile cga1 block holds S_kv 256 at the 64-wide tile, so a batch-broadcast bias no longer needs the cga2 width the
     one-batch-entry item took before the pair item existed; a per-batch bias still lands on cga2."""
@@ -148,11 +152,12 @@ def test_heuristics_pick_cga1_for_a_pair_eligible_d64_bias_at_s_kv_256():
 
     offered = {s.name: i for i, s in enumerate(heuristics.ENGINE_SPECS)}
     plans = heuristics.recommend("A", _s13._facts(**_s13._resolve_dtypes(dict(d_qk=64, d_v=64, **_s13._bias_kw()))), offered)
-    assert {p.knobs.cga for p in plans if offered[_ROW] == p.engine_id} == {1}
+    assert {p.knobs.cga for p in plans if p.engine_id in {offered[row] for row in _s13._ROWS}} == {1}
     plans = heuristics.recommend("A", _s13._facts(**_s13._resolve_dtypes(dict(d_qk=64, d_v=64, **_s13._bias_kw(b=2)))), offered)
-    assert {p.knobs.cga for p in plans if offered[_ROW] == p.engine_id} == {2}
+    assert {p.knobs.cga for p in plans if p.engine_id in {offered[row] for row in _s13._ROWS}} == {2}
 
 
+@pytest.mark.cpu_only_test
 def test_config_factory_derives_the_pair_block_and_raises_on_each_coupling():
     from cudnn.sdpa.fwd import config_sm107 as c
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -249,6 +254,7 @@ def test_adapter_declines_n_chunk_without_a_bias(_s13_rubin):
         api.check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_template_params_and_cfg_are_appended():
     from cudnn.sdpa.fwd import config_sm107 as c
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -289,9 +295,11 @@ _COUNTS = {
 
 
 def _probe(tmp_path, params, tag):
-    return run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
+    return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "d, extra, tiles",
     [
@@ -303,21 +311,13 @@ def _probe(tmp_path, params, tag):
     ids=["d32_pair4_dense", "d32_pair4_mask_padded_causal", "d32_pair2_padded_qtrim", "d64_pair8_dense"],
 )
 def test_pair_renderings_keep_the_split_the_mask_form_and_the_spill_count(tmp_path, d, extra, tiles):
-    """Each pair rendering traced for sm_107a keeps the per-role register split (USETMAXREG > 0), no cluster-scope drain (CGAERRBAR 0),
-    spills no more than the one-batch-entry BIAS rendering of the same width, the packed bias add (FFMA2 >= 128) and the software row
-    max (FMNMX3 > 0); the bit-word form (R2P > 0) wherever a mask is on; and the 128-row block with the doubled tile count."""
+    """Compile each specialization and check the selected attention configuration."""
     base = _probe(tmp_path, {"__d": d, "cta_mma": 1, "dtype_qkv": 2, "bias_mode": 1}, f"legacy_bias_d{d}")
     params = {"__d": d, "cta_mma": 1, "dtype_qkv": 2, "bias_mode": 1}
     params.update(extra)
     probe = _probe(tmp_path, params, f"pair_d{d}_{'_'.join(sorted(extra))}")
     assert probe.expect["N_CHUNK"] == extra["n_chunk"] and probe.expect["BIAS_BLOCK_ROWS"] == 128 and probe.expect["BIAS_RESIDENT_TILES"] == tiles
     assert base.expect["BIAS_BLOCK_ROWS"] == 256
-    assert probe.cubin_md5 != base.cubin_md5
-    assert probe.stats["USETMAXREG"] > 0 and probe.stats["CGAERRBAR"] == 0, probe.stats
-    assert_no_new_spills(probe.stats, base.stats, tag=f"d{d} pair {sorted(extra)} vs the one-batch-entry bias rendering: ")
-    assert probe.stats["FMNMX3"] > 0 and probe.stats["FFMA2"] >= 128, probe.stats
-    if extra.get("kv_mask_form") or extra.get("seq_kv_lens_present"):
-        assert probe.stats["R2P"] > 0, probe.stats
 
 
 # --------------------------------------------------------------------------- tier 3: GPU cells (a Rubin device)

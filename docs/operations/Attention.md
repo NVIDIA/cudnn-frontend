@@ -60,6 +60,33 @@ The support matrix is based on cuDNN backend version 9.18.1. Later sections note
 | Blackwell (Consumer) <br /> (Bprop)   |  fp16, bf16 | BHSD, BSHD, Interleaved, <br /> Padded, Ragged | NA | Yes | Yes | d &lt;= 128 |
 
 
+### FROST support matrix (python engines, FP16 / BF16)
+
+FROST serves `sdpa` / `sdpa_backward` through python engines (`sdpa_fwd_prefill_*`, `sdpa_bwd_*`) that the frontend ranks beside the cuDNN backend plans; a graph every FROST row declines runs on the backend. The table covers the FP16 / BF16 rows for dense, padded (dense inputs with `use_padding_mask`) and ragged (THD) graphs; the FP8 / MXFP8 rows are documented with their kernels under `docs/operations/attention/`. Head dims are the native tiles; smaller multiples of 8 ride the next envelope. The per-architecture eligibility record is the [FROST support index](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/README.md) and its pages.
+
+| Arch | Fprop | Bprop | Deterministic bprop⁶ | Padded | Ragged (THD) | Head dim |
+|-----------|-------------|-------------|-------------|-------------|-------------|------|
+| Ampere A100 (cc 8.0) | Yes | Yes | Yes | Fprop, bprop | Fprop, bprop | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 512 (d_qk = 576, d_vo = 512) |
+| Ampere GA10x (cc 8.6)⁷ | Yes | Yes | Yes | Fprop, bprop | Fprop, bprop | Fprop as cc 8.0; bprop as cc 8.0 (`sdpa_bwd_sm89`) |
+| Ada AD10x (cc 8.9)⁷ | Yes | Yes | Yes | Fprop, bprop | Fprop, bprop | Fprop as cc 8.0; bprop as cc 8.0 (`sdpa_bwd_sm89`) |
+| Hopper (cc 9.0) | Yes¹¹ | Yes¹⁰ | Yes | Fprop, bprop | Fprop, bprop | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 512 (d_qk = 576, d_vo = 512) |
+| Blackwell B200 / B300 (cc 10.0, 10.3)⁸ | Yes¹¹ | Yes | Yes | Fprop; bprop | Fprop; bprop | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 512 (d_qk = 192, d_vo = 128; d_qk = 576, d_vo = 512) |
+| Thor (SM110, cc 11.0)⁹ | Yes | Yes | Yes | Fprop | As cc 10.0 / 10.3 | As cc 10.0 / 10.3 |
+| SM107 (cc 10.7)⁸ | Yes¹¹ | Yes | Yes | Fprop; bprop | Fprop; bprop | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 512 (d_qk = 192, d_vo = 128; d_qk = 576, d_vo = 512) |
+| Blackwell consumer (cc 12.0) | Yes¹¹ | Yes | Yes | Fprop, bprop | Fprop, bprop | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 512 (d_qk = 576, d_vo = 512) |
+
+⁶ `use_deterministic_algorithm=True`: the rows listed produce bitwise identical gradients across runs. FROST fprop plans are bitwise repeatable; FROST bprop plans without the flag are not (atomic dQ accumulation).
+
+⁷ cc 8.6 / 8.9 run the SM80 kernels under their smaller per-CTA shared-memory budget: the d = 256 prefill runs its 32-key tile, and backward is served by the `sdpa_bwd_sm89` rows (32x32 tiles above d = 128). The rows rank after the backend plans.
+
+⁸ The FROST bprop rows written for cc 10.x take BSHD-physical Q / K / V / O / dO / dQ / dK / dV (BHSD-physical only through the d = 512 row) and do not serve `use_padding_mask` with dense inputs; `sdpa_bwd_sm100_f16_two_subgroup` lists after them on cc 10.0 / 10.3 / 10.7 and serves the other layouts, dense padding, eight-aligned head pairs (any pair with D_QK <= 576 and D_V <= 512) and deterministic requests. The ragged (192, 128) row `sdpa_bwd_sm100_d192` is opt-in (`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`); `sdpa_bwd_sm107_d192` ranks after the backend plans.
+
+⁹ Thor is served by the SM100-line rows (the kernels compile for `sm_110a`); they rank after the backend plans.
+
+¹⁰ `sdpa_bwd_sm90` ranks after the backend plans (`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1` ranks it first): exact (64, 64), (128, 128), (192, 128) and (256, 256), FP16 / BF16, dense strided storage with the head dimension contiguous, no padding mask or THD. The deterministic request orders the dQ adds and returns identical bytes; the default request's dQ may differ in its last bits between runs. `sdpa_bwd_sm90_f16_two_subgroup` lists after it and serves the other eight-aligned pairs (any pair with D_QK <= 576 and D_V <= 512), dense, padded and THD.
+
+¹¹ On cc 9.0, 10.0, 10.3, 10.7 and 12.x the SM80 forward bodies compiled for the part (`sdpa_fwd_prefill_sm80_later_parts`) list after the part's own fprop rows and serve the graphs those decline within the cc 8.0 row's domain, `attn_scale = 0` included.
+
 ### Glossary
 ¹ Interleaved q,k,v tensors. Generally they have layouts as BS3HD, B3SHD.
 
@@ -113,7 +140,7 @@ The support matrix is based on cuDNN backend version 9.18.1. Later sections note
       ```
 
   - Dimensions: $[B=2, H=1, S=8, D=64]$ (S is still max sequence length)
-  - Strides: $[512, 64, 64, 1]$ (strides unchanged, but ignored for ragged)
+  - Strides: $[512, 64, 64, 1]$ (the batch stride is ignored for ragged; head, sequence and feature strides still address storage)
   - **Ragged offset:** $[0, 2 \times H \times D, 5 \times H \times D] = [0, 128, 320]$
 
   &nbsp;&nbsp;&nbsp;&nbsp; *Partially Packed Layout:*<br />
@@ -159,46 +186,6 @@ The support matrix is based on cuDNN backend version 9.18.1. Later sections note
       - A `dropout mask` tensor matching the attention weights' dimensions. Dimensions set to 1 will broadcast.
       - A `dropout scale` tensor to adjust remaining weights, typically $1 / (1 - \text{dropout probability})$.
 6. Stats from fprop is supported (Max, Sum). In addition QKClip required for KimiK2, Qwen are also supported optionally.
-
-## Benchmarks
-
-To run the sdpa benchmarks, refer to [benchmarks/sdpa](https://github.com/NVIDIA/cudnn-frontend/blob/main/benchmark/attention_training/README.md) folder. Current results:
-
-### GB200 - Llama 3.1 Causal (top_left)
-![Llama 3.1 Causal on GB200](../../benchmark/attention_training/results/llama3.1/gb200/llama3.1_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB200 GPU
-
-### GB200 - Llama 3.1 Non-Causal (no_mask)
-![Llama 3.1 Non-Causal on GB200](../../benchmark/attention_training/results/llama3.1/gb200/llama3.1_no_mask.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=False`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB200 GPU
-
-### GB200 - DeepSeek V3 Causal (top_left)
-![DeepSeek V3 Causal on GB200](../../benchmark/attention_training/results/dsv3/gb200/dsv3_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=128; num_kv_heads=128; head_dim_qk=192; head_dim_vo=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB200 GPU
-
-### GB300 - Llama 3.1 Causal (top_left)
-![Llama 3.1 Causal on GB300](../../benchmark/attention_training/results/llama3.1/gb300/llama3.1_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB300 GPU
-
-### GB300 - Llama 3.1 Non-Causal (no_mask)
-![Llama 3.1 Non-Causal on GB300](../../benchmark/attention_training/results/llama3.1/gb300/llama3.1_no_mask.webp)
-- SDPA parameters: `batch=1; num_q_heads=64; num_kv_heads=8; head_dim=128; is_causal=False`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB300 GPU
-
-### GB300 - DeepSeek V3 Causal (top_left)
-![DeepSeek V3 Causal on GB300](../../benchmark/attention_training/results/dsv3/gb300/dsv3_top_left.webp)
-- SDPA parameters: `batch=1; num_q_heads=128; num_kv_heads=128; head_dim_qk=192; head_dim_vo=128; is_causal=True`
-- Sequence lengths shown on x-axis
-- Results obtained on NVIDIA GB300 GPU
 
 ## API
 ### SDPA FP16/BF16 Forward 
@@ -356,6 +343,7 @@ graph.sdpa(
 - `v` (cudnn_tensor): The value data. When `paged_attention_v_table` is provided, this is a container of non-contiguous value blocks.
 - `attn_scale` (Optional[Union[float, cudnn_tensor]]): Scale factor for attention scores. Typically $\frac{1}{\sqrt{d}}$. Default is None, which lowers to no scaling (1.0).
 - `bias` (Optional[cudnn_tensor]): Additive bias mask for attention scores. Supports broadcasting.
+- `sink_token` (Optional[cudnn_tensor]): Per-head attention-sink logit, fp32 with shape $(1, H_q, 1, 1)$ and broadcast over batch and query rows. It contributes one extra column to the softmax denominator: $p_j = e^{s_j} / (\sum_k e^{s_k} + e^{\text{sink}})$, so `stats`, `score_max` and `score_sum_exp` include the sink column (the sink logit participates in the max). For training, pass the same tensor as `sdpa_backward`'s `sink_token`, and a `dSink_token` tensor of the same shape to receive the sink gradient.
 - `block_mask` (Optional[cudnn_tensor]): Block-level mask for 128x128 tiles. Only supported with UNIFIED implementation. On SM10x, the native backend requires cuDNN 9.26.0 or newer: older kernels can return NaNs when the first KV tile is masked out. This restriction is checked during native validation/planning; ordinary attention and FROST admission are unaffected. Because mask contents may change between executions, the requirement applies to every graph with a block-mask tensor, including one initially containing an all-visible mask.
 - `use_alibi_mask` (Optional[bool]): Enable ALiBi (Attention with Linear Biases) positional encoding. Requires `diagonal_band_right_bound=0`.
 - `use_padding_mask` (Optional[bool]): Enable variable sequence length masking. Must also provide a Q-side and a KV-side length tensor, each in per-batch (`seq_len_q`/`seq_len_kv`) or cumulative (`cu_seq_len_q`/`cu_seq_len_kv`) form.
@@ -363,22 +351,23 @@ graph.sdpa(
 - `seq_len_kv` (Optional[cudnn_tensor]): Per-batch key/value sequence lengths with shape $(B, 1, 1, 1)$.
 - `cu_seq_len_q` (Optional[cudnn_tensor]): Cumulative query sequence lengths (prefix sums with a leading 0) with shape $(B+1, 1, 1, 1)$ or 1-D $(B+1,)$ (promoted automatically), int32 or int64. Mutually exclusive with `seq_len_q` (a side cannot use both forms); a KV-side length tensor (`seq_len_kv` or `cu_seq_len_kv`) must also be provided, and `use_padding_mask=True` is required. The two sides may use different forms (e.g. `cu_seq_len_q` with `seq_len_kv`), which requires cuDNN 9.25+. Supplying `cu_seq_len_q` requires cuDNN 9.24+ and the UNIFIED implementation.
 - `cu_seq_len_kv` (Optional[cudnn_tensor]): Cumulative key/value sequence lengths; same shape, type, and constraints as `cu_seq_len_q`.
-- `diagonal_alignment` (Optional[cudnn.diagonal_alignment]): Alignment for diagonal masking. `TOP_LEFT` for standard causal, `BOTTOM_RIGHT` for prefix-LM style.
+- `diagonal_alignment` (Optional[cudnn.diagonal_alignment]): Alignment for diagonal masking. `TOP_LEFT` for standard causal, `BOTTOM_RIGHT` for prefix-LM style. It only composes with the diagonal-band bounds (`diagonal_band_left_bound`/`diagonal_band_right_bound`); `use_causal_mask` always applies a top-left mask and ignores this alignment. For a bottom-right causal mask use `use_causal_mask_bottom_right`.
 - `diagonal_band_left_bound` (Optional[int]): Left bound for sliding window attention. Masks columns at or before `row_idx - left_bound`.
 - `diagonal_band_right_bound` (Optional[int]): Right bound for causal masking. Set to 0 for causal mask. Masks columns beyond `row_idx + right_bound`.
 - `dropout` (Optional[tuple]): Dropout configuration. Either `(probability, seed, offset)` for Philox RNG or `(mask, scale)` for custom mask.
-- `rng_dump` (Optional[cudnn_tensor]): Debug tensor to capture the Philox RNG dropout mask.
+- `rng_dump` (Optional[cudnn_tensor]): Debug tensor with shape $(B, H_q, S_q, S_{kv})$ and fp32 data that captures the Philox dropout mask. Its entries are the binary keep mask (0.0 or 1.0); the graph multiplies kept probabilities by $1/(1-p)$ before $P @ V$, so applying the mask to the softmax probabilities needs that same scale to reproduce `o`.
 - `score_max` (Optional[cudnn_tensor]): Side output, fp32 $(B, H_q, S_q, 1)$: per query row the maximum of the (scaled) attention scores the softmax normalizes against, in natural units; with an attention sink the sink logit counts as one more column. See [Score side outputs](#score-side-outputs-score_max-score_sum_exp).
 - `score_sum_exp` (Optional[cudnn_tensor]): Side output, fp32 $(B, H_q, S_q, 1)$: per query row $\sum_j e^{s_j - \max}$, the fp32 sum of exponentials normalized by `score_max` (the softmax denominator). `stats` $= $ `score_max` $+ \ln$ `score_sum_exp`.
-- `paged_attention_k_table` (Optional[cudnn_tensor]): Page table with block offsets into the K container.
-- `paged_attention_v_table` (Optional[cudnn_tensor]): Page table with block offsets into the V container.
-- `paged_attention_max_seq_len_kv` (Optional[int]): Maximum sequence length for K/V caches. Recommended when using paged attention.
+- `paged_attention_k_table` (Optional[cudnn_tensor]): Page table with block offsets into the K container. It is int32 with shape `(B, 1, ceil(S_kv / page_size), 1)`; `page_size` is the third dimension of the K container, which is laid out `[num_pages, H_kv, page_size, D]`.
+- `paged_attention_v_table` (Optional[cudnn_tensor]): Page table with block offsets into the V container. Same shape and dtype as `paged_attention_k_table`; the V container follows the K container's layout.
+- `paged_attention_max_seq_len_kv` (Optional[int]): Logical maximum KV sequence length `S_kv`, used as given. It need not be a multiple of `page_size`: it is bounded by the capacity the page table addresses (table entries per request times `page_size`), so a 61-token maximum with `page_size=16` uses four table entries and stays 61. A `bias` or `rng_dump` must use this length as its last dimension. When it is omitted and both caches are paged, it is taken from `bias` or `rng_dump` if present, and otherwise inferred as that page capacity. Recommended when using paged attention.
 - `generate_stats` (Optional[bool]): If True, output softmax statistics for backward pass. Required for training.
 - `stats_use_log2` (Optional[bool]): If True, `stats` is returned in base 2, $\log_2(e)\,[\max + \ln(\sum e^{s - \max})]$, instead of the default natural-log form $\max + \ln(\sum e^{s - \max})$. This is the convention of flash-attention-style kernels (FA2/FA3, TRT-LLM) that fold $\log_2 e$ into the softmax scale, so consumers that mix LSE tensors from several backends (cascade/split-KV merges, speculative decoding) get one convention without an extra elementwise pass. Only affects `stats`; `score_max` and `score_sum_exp` are unchanged, and `sdpa_backward` still expects natural-log stats. Served by the FROST SDPA engines and, on cuDNN 9.27.0+, by both the `UNIFIED` and `COMPOSITE` implementations (`CUDNN_ATTR_OPERATION_SOFTMAX_STATS_LOG2` on the softmax operation descriptor used by both implementations); on older backends both decline it at validation, so only a FROST engine can serve it there.
 - `implementation` (Optional[cudnn.attention_implementation]): SDPA implementation to use. `AUTO` (default), `COMPOSITE`, or `UNIFIED`.
 - `unfuse_fma` (Optional[bool]): Use unfused mul/add in the softmax computation.
 - `softmax_precision` (Optional[cudnn.data_type]): Precision of the softmax exponent and probability path. `None` (the default) is the f32 pipeline every engine runs and leaves the engine choice open. `HALF` asks for the f16x2 exponent arm of the FROST FP8 and MXFP8 forward engines on cc 10.7 (head-dim flavors 128, 192x128, 256 and 512): the exponent runs on packed f16 pairs and P is cast from f16 straight to the FP8 pair format, halving the transcendental work of the softmax warps. Numerics-changing (P moves by about one f16 ulp of the exponent), so it is an op attribute rather than a tuning knob: the cuDNN backend has no field for it, a set value keeps the graph on the python engines (`serialize()` and `key()` refuse it), and an engine without the arm declines instead of degrading. An explicit `FLOAT` is also a set value: it selects the f32 pipeline on the python engines only, so omit the attribute unless that is intended. `stats`, when requested, always come from the exact f32 row sum; on the d256 and d512 FP8 / MXFP8 kernels (which normalize O with a register row sum) a HALF forward without `stats` normalizes O with an f16 pair sum of the stored probabilities instead, so on those flavors O under HALF is not bit-identical with and without `generate_stats` (both within the family bound; d128, d192x128 and the FLOAT pipeline are unaffected). Forward only: `sdpa_backward` declines it. The f16 arm rounds the exponent argument to f16 before the FP8 cast of P, so a probability within one f16 rounding step of an FP8 code midpoint can land one code away from the f32 pipeline's (one E5M2 code is a 25 % step, one E4M3 code 12.5 %); on O that is at most one code step of that key's weight times its V -- rare, bounded, and budgeted by the FP8 test harnesses like the f32 pipeline's own midpoint flips.
 - `attn_scale_prefolded` (Optional[bool]): Declares that Q was already multiplied by `attn_scale * log2(e)` (before quantization for FP8 / MXFP8 inputs), so the engine applies no softmax scale; `attn_scale` must stay unset. Served by the FROST MXFP8 and f16/bf16 forward engines on cc 10.7 (head-dim flavors 128, 192x128, 256 and 512; not over paged KV; not on per-tensor FP8, whose kernels fold the descale factors into the softmax scale). `stats` keep their usual form. On a graph without `stats`, `attn_scale_prefolded=True` together with `softmax_precision=HALF` fuses the per-score shift and the f32-to-f16 convert into one instruction per pair (measured 6-7 % faster on the d128 MXFP8 kernel at 32k context). `False` (or `0`) is the default and counts as unset. Forward only: `sdpa_backward` declines it.
+- `causal_exclude_own_block` (Optional[int], `sdpa_mxfp8` only; `None` or `0` = plain causal): Tightens the causal mask so that query `i` reads only keys `j < B * floor(i / B)`, i.e. it also drops the query's own aligned block of `B` keys; rows `0 .. B-1` read no key (`O = 0`, `stats = -inf`). With `B = 32`, the MXFP8 V scale block, every columnwise V scale the kernel reads covers fully visible tokens only, so no later token can change how an earlier visible value is rounded ([TransformerEngine#3248](https://github.com/NVIDIA/TransformerEngine/issues/3248)). This is the completed-block half of causal MXFP8 attention whose P·V stays MXFP8: the caller computes the query's own block separately (for example with token-local V scales) and merges the two partials through their `stats`. Requires a causal mask (`use_causal_mask=True` or `diagonal_band_right_bound=0`, top-left or square bottom-right) without a sliding window. Served by the FROST SM100 MXFP8 forward engine on cc 10.0 / 10.3 at `B = 32` and D = 128, dense, unpadded and unpaged, including its split-KV and PackGQA plans; a top-left graph with `S_q > S_kv` and `S_kv` not a multiple of 128 declines it, as does every other engine. That engine is otherwise opt-in (`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`), but a graph that sets this attribute is offered it without the flag, since nothing else can serve the graph. Numerics-changing, so it is an op attribute: the cuDNN backend has no field for it and a set value keeps the graph on the python engines. Forward only: `sdpa_mxfp8_backward` declines it.
 - `compute_data_type` (Optional[cudnn.data_type]): Data type for internal computation.
 - `name` (Optional[str]): Name for the operation.
 
@@ -389,6 +378,7 @@ graph.sdpa(
 #### Configurable Options
 
 - **Attention scale** (`attn_scale`): Applies a scaling factor to attention scores before the softmax, such as $\frac{1}{\sqrt{\text{d}}}$. Default is None, which lowers to no scaling (1.0). Can be passed as a float or as a tensor.
+  - **Known issue (forward, f16/bf16, cc 9.0 / 10.0 / 10.3 / 10.7)**: the backend's native engine of these parts (engine 9 on cc 9.0, engine 10 on cc 10.x, and 18 on cc 10.7) returns a non-finite O and Stats for a float `attn_scale <= 0` wherever a score is masked (a causal band, or a sequence that ends inside a key tile). The frontend keeps these engines off graphs with a float `attn_scale <= 0` (the backend's engine 8 and FROST serve them) until a cuDNN release with the fix is recorded in `NONPOSITIVE_SCALE_NAN_FIXED_IN` (`python/cudnn/sdpa/fwd/backend_guard.py`). A tensor `attn_scale` is not covered: its value is unknown while planning.
 
 - **Bias mask**: Applies an additive bias mask to attention scores. You must pass a bias tensor as specified in the tensors section below. The dimensions that are passed as 1 will apply a broadcasted mask over attention scores.
 
@@ -406,7 +396,9 @@ graph.sdpa(
 
 - **Diagonal Band Right Bound** (`diagonal_band_right_bound`): Specifies that attention scores beyond column `row_idx + right_bound` are masked with negative infinity. Setting this to 0 enables causal masking.
 
-- **Diagonal Band Left Bound** (`diagonal_band_left_bound`): Specifies that attention scores at or before column `row_idx - left_bound` are masked with negative infinity. This enables sliding window attention.
+- **Diagonal Band Left Bound** (`diagonal_band_left_bound`): Specifies that attention scores at or before column `row_idx - left_bound` are masked with negative infinity. This enables sliding window attention. Note that `0` is not "no left bound": it masks every key at or before the diagonal, so with `diagonal_band_right_bound=0` every key is masked and the rows follow the empty-row convention (`O = 0`, see the `kv_mask` section). Omit the attribute to disable left masking.
+
+- **Band bound limit (FROST forward engines)**: the FROST forward engines add band bounds to 32-bit token coordinates, so they decline `diagonal_band_right_bound >= 2**30` and `diagonal_band_left_bound > 2**30` at admission, on every architecture ([support](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/README.md#forward-band-bound-limit)). The cuDNN backend engines and the FROST backward engines are not affected.
 
 - **Common masking patterns**:
   - Causal mask (top-left): `diagonal_alignment=TOP_LEFT`, `right_bound=0`
@@ -414,19 +406,31 @@ graph.sdpa(
   - Sliding window: Set `left_bound` to window size
   - Band attention: Set both `left_bound` and `right_bound`
 
+The legacy `use_causal_mask=True` flag selects top-left causal masking. Combining
+it with `diagonal_alignment=BOTTOM_RIGHT` raises an error in every SDPA forward
+and backward API, including FP8 and MXFP8. For bottom-right causal masking, use
+`use_causal_mask_bottom_right=True`, or set the right band bound to zero with
+`diagonal_alignment=BOTTOM_RIGHT`. The bound is named `diagonal_band_right_bound`
+on `sdpa`, `sdpa_backward`, and `sdpa_mxfp8`, and `right_bound` on `sdpa_fp8`,
+`sdpa_fp8_backward`, and `sdpa_mxfp8_backward`. An alignment alone, without a band
+or causal flag, does not enable masking.
+
 - **Paged attention**: Enables non-contiguous K/V caches to reduce memory fragmentation. See the [PagedAttention paper](https://arxiv.org/abs/2309.06180).
   - **Requirements**:
     - Pass the `paged_attention_k_table` tensor with block offsets into the K container (optional if K is not paged)
     - Pass the `paged_attention_v_table` tensor with block offsets into the V container (optional if V is not paged)
-    - Pass sequence length tensors (`seq_len_q`, `seq_len_kv`) for padding mask
+    - Enable `use_padding_mask=True` and pass sequence length tensors (`seq_len_q`, `seq_len_kv`, or the `cu_seq_len_*` forms) for both sides; paged caches are declined without them
     - Optionally pass `paged_attention_max_seq_len_kv` for the maximum KV sequence length (recommended)
   - **FROST engines** (opt-in, f16/bf16): paged decode and MTP graphs run a dedicated decode tile instead of the prefill pipeline. On the SM100 line: `S_q * pack_g <= 128` on the d128 flavor (`pack_g` = the packed head group for a PackGQA plan — `H_q/H_kv`, or its largest divisor of 128 — and 1 otherwise; `TILE_CGA_M=1`). On cc 10.7 (Rubin): the d256 flavor's swap-AB decode tile over a dense or a paged cache — PackGQA packs the whole group into the tile's Q rows (24/2 = 12 rows), the KV range splits (dense or paged) through the shared combine, which also applies the fused epilogue gate when the plan splits, and an MTP step rides it in token units (`S_q * G <= 16` packed rows in one unit of the 16-column tile, rows in (16, 32] on the 32-column tile, a packed group in up to two token units). Other shapes run the prefill pipeline. See `python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`. On cc 10.7 (SM107) the f16/bf16 row serves paged KV for packed (THD / ragged-Q) queries on the d128 and d256 flavors, with or without `sink_token` -- prefill- and decode-shaped packed batches (per-request Q of 1 / 4 / 8), GQA with PackGQA, HND and NHD pools -- through the paged prefill pipeline; dense (BSHD) paged queries are declined there except the decode-shaped d256 graphs the decode tile serves (above), and a sink graph is never split on any row.
   - **MXFP8 page pools** (`sdpa_mxfp8` with `paged_attention_*`): the descales are page pools too (`descale_k [num_pages, H_kv, page_size, ceil4(D/32)]`, `descale_v [num_pages, H_kv, page_size/32, D]`, F8_128x4, so `page_size` is a multiple of 128; for D > 128 the `descale_v` planes are D-plane-major across the whole pool); the cuDNN backend has no engine for them -- the FROST MXFP8 engines serve them on the SM100 line (every native flavor, dense queries) and on cc 10.7 (d128 / d256, dense queries, sinks compose); THD (ragged-Q) queries over MXFP8 pools decline on every arch today. See `python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`.
   - **FROST engines** (cc 10.7, f16/bf16): dense d128 graphs whose `S_q * pack_g <= 128` ride the same decode tile (`TILE_CGA_M=1`, the shared body compiled for sm_107a; issue #1472) and dense d128 GQA packs on the shared prefill body under a diagonal band (a mask-free graph whose rows fit the decode tile unpacked rides it unpacked); paged THD queries keep the prefill pipeline there. With `sink_token`, dense d128 decode / verify graphs inside the measured band (bottom-right causal `S_q <= 16` or mask-free `S_q == 1`, GQA 4 / 8 / 16, at least 32 (batch, KV-head) units, caches 1k-16k, no window) are served by these plans by default, without the opt-in flag. Paged THD queries with GQA 4 / 8 / 16 pack by default there, with or without `sink_token`, and a sink no longer changes the scheduling or tile-width choice of a paged THD plan. See `python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`.
+  - **Known issue (cuDNN 9.28.1 and later, before the applicable device fix is recorded; forward, f16/bf16, cc 10.0 / 10.3 / 10.7)**: the backend's native SM100 / SM107 engine (engine 10, and 18 on cc 10.7) returns a wrong O, without raising, for paged decode with one query token per sequence when (a) the queries are THD (ragged) at d128, or (b) the queries are dense and `H_q / H_kv >= 17` at head dim 65..128 with more than 256 KV rows declared. The frontend keeps these engines off such graphs (the backend's engine 8 and FROST serve them) until the applicable cuDNN fix is recorded in `PAGED_THD_SQ1_WRONG_O_FIXED_IN` or `PAGED_THD_SQ1_WRONG_O_FIXED_IN_BY_DEVICE` (`python/cudnn/sdpa/fwd/backend_guard.py`). The same engines also return a wrong O for dense-Q paged decode with **page size 1** at any GQA ratio (measured on cuDNN 9.26.0.51 through 9.30.0.26 and a 9.31 development build, cc 10.0 and 10.7, d64 / d128). The frontend keeps them off those graphs until `PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN` is recorded; the THD / GQA >= 17 cutoffs do not lift it.
+  - **Known issue (cuDNN 9.24.0 and 9.25.0, forward, per-tensor FP8, cc 10.0 / 10.3)**: the backend's paged decode plan (engine 3 on 9.24.0, engine 10 on 9.25.0) returns a wrong O, without raising, for E4M3 Q / K / V at d128 with one query per sequence over a paged cache when O is BF16 (FP16 and E4M3 O are right; [#3303](https://github.com/NVIDIA/cudnn-frontend/issues/3303)). The frontend keeps both engines off such graphs below cuDNN 9.25.1 (`FP8_PAGED_SQ1_BF16_O_FIXED_IN` in `python/cudnn/sdpa/fwd/backend_guard.py`), and FROST serves them.
   - **Offset calculation**:
     - $K_{cache}[b,h,s,d] = K_{container}[page\_table\_k[b,1,s / bs_k, 1], h, s \mod bs_k, d]$
     - $V_{cache}[b,h,s,d] = V_{container}[page\_table\_v[b,1,s / bs_v, 1], h, s \mod bs_v, d]$
   - **Packed page tables**: Page tables can also use ragged offsets to pack only the necessary block indices, useful for frameworks that prefer packed representations.
+  - **Pages a request cannot see**: every table entry must still name a valid page, but the contents of a whole page that no query row of the request can attend to do not affect `O` or `stats`, so they may hold anything, NaN included. Those are the slots past `ceil(seq_len_kv / page_size)` and, under a left window (`diagonal_band_left_bound`), the pages wholly before the first key the request's first query row sees: serving engines recycle both. The FROST engines (FP16/BF16, FP8 and MXFP8) zero-fill these loads. Keys inside a live page that a row masks still enter `P @ V` with weight 0 and must be finite. That includes the unwritten rows past `seq_len_kv` in the last live page, so a pool allocated uninitialized (`torch.empty`) or recycled must have those rows zeroed or written; only the batch-invariant engines zero them themselves. The cuDNN backend engines do not yet honor this for pages before the window ([#3194](https://github.com/NVIDIA/cudnn-frontend/issues/3194)) or, with FP8 caches, for the slots past the live pages ([#1416](https://github.com/NVIDIA/cudnn-frontend/issues/1416)).
 
 - **Implementation**: Select the underlying SDPA implementation:
   - `AUTO` (default): Auto-selects the best implementation. Recommended for most users.
@@ -463,14 +467,76 @@ $S_{kv}$ -- neither form stages anything in shared memory; the same tiles take t
 to the sequence lengths listed in the support matrix, and the heuristics then pick the narrowest cluster width whose block
 holds the sequence); binding it on any other configuration makes the graph unsupported rather than silently unmasked.
 
+#### Low-bit K/V storage (`descale_k`, `descale_v`, `block_descale_k`, `block_descale_v`, python engines only)
+
+**Which SDPA node.** Choose by MMA precision. `sdpa` runs a 16-bit MMA: FP16 or BF16 Q and O, with K/V in Q's dtype or
+stored in a low-bit format that the kernel widens exactly into the 16-bit MMA. `sdpa_fp8` runs an FP8 MMA (per-tensor
+FP8 Q, K and V), and `sdpa_mxfp8` an MXFP8 one. A graph whose Q is FP8 belongs on `sdpa_fp8`.
+
+On `sdpa`, the K/V dtype is read from the K and V tensors, and a scale's granularity is read from its shape. There is no
+mode flag. The two scales multiply the stored values: the graph computes attention over `K * descale_k` and
+`V * descale_v`.
+
+| K / V dtype (both the same) | `descale_k` / `descale_v` | Granularity (from the scale's shape) |
+|---|---|---|
+| Q's dtype (FP16 / BF16) | must be unset | -- |
+| FP8 E4M3 / E5M2 | optional, each independently; unset means 1 | per tensor: a (1, 1, 1, 1) pass-by-value FLOAT, positive and finite at execute. Or per (token, KV head), both set: FLOAT device tensors with the K / V dims and D replaced by 1, addressed like K / V (the same page tables when paged) |
+| FP4 E2M1 | required (1.0 allowed), plus `block_descale_k` / `block_descale_v`, both required | `descale_*`: per tensor, as above. `block_descale_*`: FP8 E4M3 block scales, one per 16 elements along D, with the K / V dims and D replaced by D / 16, addressed like K / V (the same page tables when paged) |
+
+FP4 K / V are declared with logical element dims `(..., D)` and element strides. `block_descale_v_layout` names the V
+scales' layout inside a page: `"linear"` (the default) or `"token_swizzle_4"`, the 4-token swizzle FlashInfer's NVFP4 KV
+cache uses (`v_sf_swizzled`). The scale bytes cannot tell the two apart, so the layout is declared. The swizzle is valid
+only for a paged cache whose page size is a multiple of 4. An FP4 value times its E4M3 block scale has at most 6
+significant bits, so the widening into the 16-bit MMA is exact.
+
+Per-(token, KV head) scales follow FlashInfer's `e4m3kv_th` term. The score of key k is multiplied by its K scale
+before the mask and the maximum. Its probability is multiplied by its V scale before the cast to the PV operand. The
+row sum uses the unscaled probabilities. Block scales and per-key scales serve dense K / V under dense or padded Q, and
+paged K / V under dense, padded or THD Q. On SM90, SM100, SM103 and (batch-invariant class) SM107, per-key scales at D64 and D128 also serve ragged (non-paged THD) K / V under
+THD Q: each scale tensor carries its K / V tensor's ragged offset tensor (the same tensor, addressing the same token rows),
+so a sequence's scales start at its K / V token origin. The K / V buffers must bind at their declared token stride. Block
+scales over ragged K / V are refused.
+
+`descale_k` multiplies the softmax scale. `descale_v` multiplies O inside the kernel before its one output rounding, so
+there is no separate scaling pass. Descales need a static `attn_scale` (not a tensor, not `attn_scale_prefolded`) and are
+forward only. Every rule in the table is checked in one place, at `validate()`, and a violation is refused with an error
+that names the operand. The cuDNN backend does not take descales on this path. Today the FROST SM100 / SM103 single-Q
+row and the batch-invariant class (engine 20572; at D256 engines 20573 for decode, also over pages of 1, 2 or 4 keys, and 20574, FP8 K/V with per-tensor
+descales, and 20574 also per-(token, KV head) descales and NVFP4 K/V with block scales; on SM107 engines 20577 and 20584
+with the same limits, except per-(token, KV head) descales and NVFP4 K/V at D256) serve them; see the
+[SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md) and the
+[SM107 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm107.md).
+
+#### Per-row key mask (`key_mask`, batch-invariant class only)
+
+`key_mask` is an optional int32 input of shape $(B, 1, S_q, W)$, one row of keep bits per query token shared by every head,
+contiguous along $W$: row $(b, s)$ sees key $k$ iff bit $k \bmod 32$ of word $\lfloor k / 32 \rfloor$ is set. The bits are
+ANDed with the padding mask, the diagonal band and causal masking, so a bit past `seq_len_kv` or past the causal edge is
+ignored. $W$ covers the KV walk in whole 128-key tiles: $W \ge 4 \lceil S_{kv} / 128 \rceil$, where paged K/V count the
+block table's capacity (`max_pages * page_size`). One mask expresses a speculative-decoding tree, an explicit key set or a set
+of key ranges. A query with no visible key follows the empty-row convention (`O = 0`, `stats = −inf`, or the sink logit).
+
+The mask never narrows the KV walk: a row walks the tiles its causal and padding bounds give it, so a mask equal to the
+causal pattern stores the causal graph's bits. The cuDNN backend has no field for `key_mask`; the SM100 / SM103
+batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572, 20573, 20574 and 20578) serves it over dense or padded
+queries with FP16 / BF16 K/V, engines 20572 (D64 / D128) and 20574 (D256, the fused fold) also over THD (ragged) queries;
+on SM107 engine 20577 serves it at D64 / D128 over dense, padded or THD queries and engines 20585 and 20586 serve it as
+20573 and 20578 do, and any other graph that binds it is unsupported rather than
+silently unmasked. Under THD queries the mask keeps its padded $(B, 1, S_q, W)$ form, with $S_q$ the declared maximum query
+length: row $(b, s)$ is request $b$'s query token $s$, and the rows past a request's length are never read.
+
+A key set that reaches keys after its query (no causal edge) together with a sliding window is the band with
+`diagonal_alignment=BOTTOM_RIGHT`, the window as `diagonal_band_left_bound` and a `diagonal_band_right_bound` past every key:
+the bottom-right anchor puts the window at each query's own position, a bottom-right anchor needs a right bound, and one past
+every key masks nothing; it must stay below $2^{30}$ (see the band bound limit above).
+
 #### Score side outputs (`score_max`, `score_sum_exp`)
 
 The two optional ports expose the operands the softmax statistics are built from, per query row and in natural units:
 `score_max` $= \max_j s_j$ over the row's unmasked (scaled, biased) scores and `score_sum_exp` $= \sum_j e^{s_j - \max}$ as the
 fp32 sum of exponentials, so `stats` $=$ `score_max` $+ \ln$ `score_sum_exp` to fp32 rounding. `score_max` is the raw row
 maximum of the scaled scores themselves (the value a reference computes as `scores.amax(-1)`), not the $\log_2 e$-scaled
-maximum a flash-attention-style kernel carries internally: it is the same quantity cuEquivariance's `triangle_attention`
-returns as `max`, so the two compare directly. With an attention sink the
+maximum a flash-attention-style kernel carries internally, so it compares directly with a reference's row maximum. With an attention sink the
 sink logit is one more softmax column: it enters the max and contributes $e^{\text{sink} - \max}$ to the sum. `stats_use_log2`
 scales `stats` alone; the two side outputs keep their natural units. Both tensors are fp32 $(B, H_q, S_q, 1)$ in any
 non-overlapping B/H/S stride order, and either may be requested without the other and without `generate_stats`.
@@ -479,10 +545,9 @@ non-overlapping B/H/S stride order, and either may be requested without the othe
 past `seq_len_q` — follow the same convention as `O` and `stats` on this frontend's engines (`O = 0`, `stats = −inf`):
 `score_max = −inf` and `score_sum_exp = 0`; with a sink the row holds the sink's mass alone, `score_max = sink_logit`,
 `score_sum_exp = 1` (`stats = sink_logit`). Two other conventions are in circulation and matter when results are compared
-across libraries: cuEquivariance's triangle attention zeroes such rows (`o = lse = max = 0`) when the mask is given as
-per-row key lengths, while its dense-mask route leaves them un-zeroed with the model's finite mask value
-(`lse = max = −1e9`, `o` = the uniform average of `V`); eager PyTorch with a finite additive mask likewise returns the uniform
-average. Compare rows that have at least one key, and assert the degenerate rows against the convention of the implementation
+across libraries: some kernels zero such rows (`o = lse = max = 0`) when the mask is given as per-row key lengths, while a
+dense finite mask value leaves them un-zeroed (`lse = max = −1e9`, `o` = the uniform average of `V`); eager PyTorch with a finite
+additive mask likewise returns the uniform average. Compare rows that have at least one key, and assert the degenerate rows against the convention of the implementation
 under test.
 
 Under `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1` the FROST f16/bf16 forward engines serve both ports on their d128 prefill flavor
@@ -495,10 +560,10 @@ pair alone, these engines serve any combination of the three. See
 #### Limitations
 
 - Head dimension must be a multiple of 8.
-- Q, K, V and O (and dO, dQ, dK, dV in backward) must meet the tensor's declared alignment, 16 bytes by default. If a non-unit stride is not a whole number of alignments in bytes, the native lowering declines the graph. If a device pointer is misaligned, `execute` refuses it before launching. Without these checks, the native kernels returned wrong output on SM90/SM100 and faulted on SM80/SM89 ([#1571](https://github.com/NVIDIA/cudnn-frontend/issues/1571)).
+- Q, K, V and O (and dO, dQ, dK, dV in backward) must meet the tensor's declared alignment, 16 bytes by default. If an addressed non-unit stride is not a whole number of alignments in bytes, the native lowering declines the graph. For an operand with a ragged-offset tensor, offsets replace the batch stride, so that unused stride is exempt at build time and in runtime shape overrides; its head and sequence strides remain checked. The caller must still provide aligned sequence starts through the ragged offsets. If a device pointer is misaligned, `execute` refuses it before launching. Without these checks, the native kernels returned wrong output on SM90/SM100 and faulted on SM80/SM89 ([#1571](https://github.com/NVIDIA/cudnn-frontend/issues/1571)).
 - ALiBi requires causal masking (`diagonal_band_right_bound=0`).
 - Block masking is only supported with the UNIFIED implementation.
-- Ampere/Ada architectures are limited to head dimensions up to 256 for prefill, 128 for decode and backward.
+- On Ampere/Ada architectures the backend is limited to head dimensions up to 256 for prefill, 128 for decode and backward. When the backend declines the graph, the FROST backward rows (`sdpa_bwd_sm80` on cc 8.0, `sdpa_bwd_sm89` on cc 8.6 and cc 8.9) serve FP16/BF16 head pairs with `D_QK <= 576` and `D_V <= 512`; see the [SM80](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm80.md) and [SM89](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm89.md) support pages.
 
 #### Fused epilogue gate (FROST, SM107)
 
@@ -528,7 +593,7 @@ the gated value. The per-engine claims are tracked in
 [`python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`](../../python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md).
 
 ```python
-o, stats = graph.sdpa(name="sdpa", q=q, k=k, v=v, is_inference=False, attn_scale=scale, use_causal_mask=True)
+o, stats = graph.sdpa(name="sdpa", q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True)
 o.set_dim(o_dims).set_stride(o_strides)          # the sdpa output stays VIRTUAL but declared; the mul output is the real O
 gate = graph.tensor(name="gate", dim=o_dims, stride=o_strides, data_type=cudnn.data_type.BFLOAT16)
 o_gated = graph.mul(a=o, b=graph.sigmoid(input=gate, name="sig"), name="gated")   # the tail the engine fuses
@@ -634,6 +699,45 @@ stats.set_output(True).set_data_type(cudnn.data_type.FLOAT)
 # Build and execute
 graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
 ```
+#### Batch-invariant forward (SM90)
+
+Request the `BATCH_INVARIANT` numerical note on the forward graph:
+
+```python
+o, stats = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask_bottom_right=True)
+...
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+g.build_operation_graph()
+g.create_execution_plans([cudnn.heur_mode.A])
+```
+
+On Hopper (cc 9.0) the note selects `sdpa_fwd_sm90_bi`, and the backend is not consulted. A token's O and Stats bits then
+depend only on its own Q, K, V and position: the same token computes the same bits in a training forward, a ragged or
+paged prefill, a chunked prefill and a decode step, whatever the batch around it, the plan's knobs or the SM count. The
+engine serves the three-warpgroup body's layouts (dense, THD, dense-Q and THD-Q paged K/V, sinks, windows, PackGQA) with a
+positive `attn_scale` and no additive bias. For dense queries, and THD queries over paged K/V, up to D256 the `KV_CHUNK_SPLIT` knob splits the KV range by
+absolute 512-key chunk for decode parallelism; split and fused plans store the same bits. Dense, uniform-length D128 prefill also runs
+on the dedicated D128 body's 128 x 128 tile, again with the same bits. A graph it cannot serve raises
+`cudnnGraphNotSupportedError`
+instead of running a non-invariant plan. The class and its proofs are described in
+[the SM90 support page](../../python/cudnn/sdpa/frost/support/sm90.md#batch-invariant-class) and
+[determinism](determinism.md#sm90-batch-invariant-sdpa-forward).
+
+#### Batch-invariant classes (SM100 / SM103)
+
+The `batch_invariant` attribute of `sdpa` picks the class and also requests the note:
+
+```python
+o, stats = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask_bottom_right=True,
+                  batch_invariant="prefill_optimized")  # or "decode_optimized" (the default, same as True or the note alone)
+```
+
+`decode_optimized` folds each row in absolute 512-key chunks, so a decode step can split a long cache across CTAs.
+`prefill_optimized` folds every key tile of a row in one pass with no KV split, which lets the prefill bodies keep O on
+chip; it suits prefill-only workloads (diffusion LMs, scoring). Rows of at most 512 keys store the same bits in both
+classes, longer rows do not. The classes, their engines and limits are in
+[the SM100 support page](../../python/cudnn/sdpa/frost/support/sm100.md#batch-invariant-class).
+
 ### SDPA FP16/BF16 Backward
 
 This operation computes gradient tensors for scaled dot product attention (SDPA) using the FlashAttention-2 algorithm as described in the paper [FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning](https://arxiv.org/abs/2307.08691). You are required to pass the stats tensor from the forward operation to the backward operation as input.
@@ -750,8 +854,9 @@ graph.sdpa_backward(
 - `v` (cudnn_tensor): The value data from the forward pass.
 - `o` (cudnn_tensor): The output data from the forward pass.
 - `dO` (cudnn_tensor): The gradient of the loss with respect to the output.
-- `stats` (cudnn_tensor): The softmax statistics tensor from the forward pass (`generate_stats=True`).
+- `stats` (cudnn_tensor): The softmax statistics tensor from the forward pass (`generate_stats=True`), in its natural-log form. `sdpa_backward` has no log2 flag: if the forward pass used `stats_use_log2=True`, rescale the tensor by `ln(2)` first — a log2 tensor passed as-is produces wrong gradients without any error.
 - `attn_scale` (Optional[Union[float, cudnn_tensor]]): The attention scale factor. Must match the forward pass.
+  - **Known issue (backward, f16/bf16)**: backend engines return non-finite gradients for a float `attn_scale <= 0` where a score is masked: the native engines of cc 10.0 / 10.3 (engine 5) and cc 10.7 (engine 17) on every graph, and engines 6 (cc 9.0) and 7 (cc 8.x, 9.0, 10.x, 12.x) on dense graphs without a causal mask whose `S_kv` is not a multiple of 128. The frontend keeps these engines off such graphs until a cuDNN release with the fix is recorded in `NONPOSITIVE_SCALE_NAN_FIXED_IN` (`python/cudnn/sdpa/bwd/backend_guard.py`); the remaining backend engines and FROST serve them, and a graph with neither is declined. A tensor `attn_scale` is not covered.
 - `bias` (Optional[cudnn_tensor]): The bias tensor from the forward pass.
 - `dBias` (Optional[cudnn_tensor]): Output tensor to store the bias gradient.
 - `use_alibi_mask` (Optional[bool]): Enable ALiBi. Must match the forward pass configuration.
@@ -765,6 +870,7 @@ graph.sdpa_backward(
 - `diagonal_band_right_bound` (Optional[int]): Must match the forward pass.
 - `dropout` (Optional[tuple]): Dropout configuration. Must match the forward pass to ensure the same dropout mask is applied.
 - `use_deterministic_algorithm` (Optional[bool]): If True, forces deterministic gradient computation. This ensures bitwise-identical results across multiple runs but may be slower. Default is False.
+  - **Known issue (backward, f16/bf16, cc 9.0)**: backend engine 6 returns a wrong dQ (and, with fewer KV heads than query heads, a wrong dK) for a deterministic dense graph whose head pair is inside `128 < d_qk <= 192`, `64 < d_v <= 128` other than (192, 128), unless the mask is causal on the top-left diagonal. The frontend keeps the engine off such graphs until a cuDNN release with the fix is recorded in `DETERMINISTIC_DENSE_DQ_FIXED_IN` (`python/cudnn/sdpa/bwd/backend_guard.py`); the remaining backend engines and FROST serve them. Packed graphs and graphs without the deterministic request are not affected.
 - `compute_data_type` (Optional[cudnn.data_type]): Data type for internal computation.
 - `name` (Optional[str]): Name for the operation.
 
@@ -778,6 +884,7 @@ graph.sdpa_backward(
 - All masking and dropout configurations must exactly match the forward pass to ensure correct gradients.
 - Omitting a bound is not equivalent to explicitly passing $B \times S_q$ or $B \times S_{kv}$. With no bound, the native backward path uses padded intermediate workspace layouts instead of copying ragged offsets into those intermediates. Behavior depends on the engine and backend: the native path discards explicit bounds on cuDNN older than 9.6.0, when a head dimension is not a multiple of 16, and on SM8x/SM12x GPUs with cuDNN 9.18.1 or newer, falling back to padded layouts; some FROST THD backward engines reject graphs that do not declare both totals. Where a bound is kept, it enables packed intermediate layouts and must cover their addressed span.
 - When setting `max_total_seq_len_q` and `max_total_seq_len_kv`, use an upper bound on the **physical token span**, including gaps and any nonzero starting offset. For a fully packed buffer starting at token zero, the sum of sequence lengths suffices. For a partially packed buffer, use at least `max(start_token[b] + seq_len[b])` over all sequences and all tensors on the corresponding side; convert ragged element offsets to token positions using each tensor's layout first.
+- `max_total_seq_len_q` / `max_total_seq_len_kv` bound the token count, not the allocation: for THD ports addressed at ragged offsets the caller guarantees each buffer holds at least `offsets[B]` rows, and the frontend does not read the offsets on the host, so it cannot detect a shorter buffer.
 - For example, two 128-token sequences beginning at token positions 0 and 256 need a bound of at least **384**, although their lengths sum to 256. Passing 256 can under-allocate intermediate workspace and corrupt gradients or memory. The frontend cannot infer this span while building a graph because ragged offsets reside in device memory.
 
 
@@ -888,6 +995,18 @@ aten contract cannot express:
 - **bottom-right causal alignment** — inference-style diagonals
 - **padded batches** — per-batch actual lengths via `seq_len_q` / `seq_len_kv`
 - **THD / varlen packing** — FlashAttention-style `(T, H, D)` + `cu_seqlens`
+- **paged KV caches** — `block_table` `(B, max_pages)` int32 over K/V page pools
+  `(num_pages, page_size, H_kv, D)` (FlashAttention's layout), with per-sequence
+  KV lengths in `seq_len_kv`; queries are dense BHSD (with `seq_len_q`) or THD
+  (with `cu_seqlens_q`). The declared KV extent is the table's capacity
+  (`max_pages * page_size`). Forward only.
+- **batch invariance** — `batch_invariant=True` selects plans with the
+  `BATCH_INVARIANT` numerical note (a sequence's bytes do not depend on the
+  rest of the batch); the call raises when no plan has it. On SM100 / SM103,
+  `batch_invariant="prefill_optimized"` selects the prefill-optimized class
+  (no KV split; faster prefill, slower long-cache decode) and
+  `"decode_optimized"` the default class. The two classes store different bits
+  for rows past 512 keys, so a deployment uses one of them.
 
 The ops build cuDNN pygraph `sdpa` / `sdpa_backward` nodes; the engine Router
 picks the best serving plan (FROST OSS kernels or cuDNN-backend engines) per
@@ -913,6 +1032,10 @@ o, lse = torch.ops.cudnn.sdpa_fwd(q, k, v, scale, is_causal=True,
                                   max_seqlen_q=mx, max_seqlen_kv=mx,
                                   return_lse=True)
 o.backward(grad)  # routes through cudnn::sdpa_bwd via register_autograd
+
+# Paged KV cache (decode): one query per sequence, as dense (B, H, 1, D)
+o, _ = torch.ops.cudnn.sdpa_fwd(q_bh1d, k_pages, v_pages, scale, is_causal=True, causal_bottom_right=True,
+                                seq_len_q=ones, seq_len_kv=cache_lens, block_table=block_table)
 
 # Or through the python wrapper (same op underneath). It defaults to
 # return_lse=False; autograd needs the stats, so ask for them explicitly:
@@ -1118,6 +1241,7 @@ The current FP8 support is a subset of the options supported in FP16 and BF16 su
 - Head dimension must be a multiple of 16.
 - Masking support is limited compared to FP16/BF16; FP8 supports causal, padding and bias masks.
 - Requires explicit scale/descale tensors for all FP8 inputs and outputs.
+- **Known issue (cuDNN 9.21 through 9.30 and later until a fix is recorded; dropout, cc 9.0)**: no backend plan computes per-tensor FP8 SDPA with dropout correctly on SM90, forward or backward, and none raises. In the forward, the engine 9 (or engine 2) plan at `TILE_N` 3, often the heuristics' first, writes shared memory out of bounds and the launch fails with an illegal address; the `TILE_N` 2 plan returns O without the dropout mask applied. The backward (engine 6) returns wrong dQ / dK / dV. A dropout node with probability 0 still lowers the RNG in the backward, which is equally wrong. The frontend declines these graphs, a dropout probability of 0 included, with `GRAPH_NOT_SUPPORTED` in plan creation, in explicit engine pins and in `check_support`; with a device-properties descriptor (deviceless AoT) the descriptor's target SM decides. A restored serialized plan skips these checks: discard SM90 FP8 dropout plans serialized with an earlier frontend and rebuild them. Use FP16/BF16 SDPA for dropout on SM90, or build the FP8 graph without a dropout node.
 
 #### Tensors
 
@@ -1176,6 +1300,7 @@ Where:
 A data-derived `scale_s` gains nothing over `448.f`. `Amax_S` is the maximum of $S = \text{softmax}(P)$ over the whole tensor, before `scale_s`. Without dropout, every entry of $S$ is at most 1, so deriving `scale_s` from the E4M3 maximum and an amax of 1 (`448.f`) never saturates $S$, whatever the previous step's value was. With dropout probability $p$, the graph scales kept entries by $1/(1-p)$ before `scale_s`, so `scale_s` = $448(1-p)$ is a conservative choice that keeps the same guarantee. A custom dropout mask $m$ with scale $c$ multiplies kept entries by $c \cdot m$, so $448 / (|c| \cdot \max |m|)$ keeps it. If, in addition, there is no `sink_token` and every row has at least one unmasked key, every row of $S$ sums to 1 and the value is at least $1/S_{kv}$; for example, row 0 of a top-left causal mask (one key) gives exactly 1.
 
 - E4M3 is a floating-point format, so a `scale_s` above `448.f` (from an `Amax_S` below 1) does not change the relative precision of $S$; it only moves the underflow threshold lower.
+- Every engine scales O by `scale_s * descale_s`, so a pair whose product is not 1 scales O by that product. The FROST FP8 rows quantize P with their own internal scale, so on those rows `scale_s` does not change the precision of $S$.
 - A graph that declares `Amax_S` is declined by every FROST FP8 row, so it runs only if a cuDNN backend engine supports it; otherwise the graph has no supported plan (for example the FP8 decode cases in [#1415](https://github.com/NVIDIA/cudnn-frontend/issues/1415)).
 - On SM100, the backend currently reports a value below the true maximum when $S_{q}$ is short ([#1613](https://github.com/NVIDIA/cudnn-frontend/issues/1613)).
 
@@ -1304,9 +1429,10 @@ Returns:
 #### Limitations
 
 - Requires Hopper (SM90) or newer architecture.
-- Dropout is not supported in FP8 backward pass.
+- Dropout in FP8 backward needs per-tensor scaling (`sdpa_fp8_backward`), a custom dropout mask passed as `dropout=(mask, scale, scale_inv)`, and SM100, SM103 or SM107. `scale_inv` is required although the custom-mask graph does not read it. Bottom-right causal masking does not combine with dropout. A dropout probability above 0, a custom mask on any other architecture, or any dropout in `sdpa_mxfp8_backward` declines with `GRAPH_NOT_SUPPORTED`.
 - Only causal masking is supported.
 - Requires explicit scale/descale tensors for all FP8 inputs and outputs.
+- `use_deterministic_algorithm=True` on compute capability 10.x (cuDNN 9.19 or newer, no dropout probability) admits only the backend's deterministic bprop configuration; when the backend does not serve it, the graph declines with `GRAPH_NOT_SUPPORTED`. An `(engine_id, knobs)` record replayed with `create_execution_plan` meets the same admission: any other engine or knob value, or a record that omits one of that configuration's knobs, declines. On other architectures the backend FP8 backward accumulates dQ atomically, so a deterministic request declines there. Left at `False`, the request constrains nothing: the deterministic configuration and the backend's other configurations are all candidates, ordered by measured speed, and for MXFP8 and D192/V128 the deterministic configuration is the only backend plan. On a ragged (THD) layout with an FP16/BF16 dQ the deterministic configuration is the only one admitted, because the other configurations leave dQ multiplied by `scale_dP` there (cuDNN 9.24 to 9.30). A custom dropout mask is served only by the non-deterministic configurations, so it declines with `use_deterministic_algorithm=True` or with a ragged FP16/BF16 dQ.
 
 #### Tensors
 
@@ -1401,7 +1527,7 @@ g = cudnn.pygraph(
 Q = g.tensor(name="q", dim=[B, H, 256, D], stride=[H * 256 * D, 256 * D, D, 1], data_type=cudnn.data_type.HALF)
 K = g.tensor(name="k", dim=[B, H, 256, D], stride=[H * 256 * D, 256 * D, D, 1], data_type=cudnn.data_type.HALF)
 V = g.tensor(name="v", dim=[B, H, 256, D], stride=[H * 256 * D, 256 * D, D, 1], data_type=cudnn.data_type.HALF)
-O, _ = g.sdpa(Q, K, V, is_inference=True, attn_scale=1.0 / (D ** 0.5))
+O, _ = g.sdpa(Q, K, V, generate_stats=False, attn_scale=1.0 / (D ** 0.5))
 O.set_output(True).set_data_type(cudnn.data_type.HALF)
 g.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
 
@@ -1443,7 +1569,7 @@ g.execute({Q: q, K: k, V: v, O: o}, workspace, **overrides)
 
 ### Boundaries
 
-Measured on an L20 (SM89), cuDNN 9.26, FP16, `B=1 H=4 D=64`, plan
+On an SM89 part with cuDNN 9.26, FP16, `B=1 H=4 D=64`, plan
 `eng8_k24=1_k27=0_k38=0_k40=3_k41=1` for prefill and
 `eng8_k24=1_k27=0_k38=0_k40=2_k41=1` for decode. Buffers cover the declared
 extent, or the larger override for the explicitly oversized probe:
@@ -1530,81 +1656,10 @@ SM100 - Deterministic requires cuDNN backend version 9.19.0 or later.
 SM80 and SM120 do not support deterministic algorithm with ragged input tensor.
 SM90 - Determinism is supported.
 
+FROST plans: fprop is bitwise repeatable on every architecture; `use_deterministic_algorithm=True` selects the FROST bprop rows of the FROST support matrix above.
+
 
 
 ### cuDNN Flex Attention API
 
 SDPA forward operations accept `set_score_mod`, and SDPA backward operations accept both `set_score_mod` and `set_score_mod_bprop`, which allow modification of the attention score matrix and its backward propagation. These functions can be used to program a sub-graph of pointwise operations that can subsequently be used to program the score modifier. Note that this function usage is mutually exclusive to the usage of ready made options. Also, note that the graph argument in the score_mod function is not the same as the sdpa graph. So, any tensor to be passed as input to the score-mod sub-graph must first be registered with main graph and subsequently passed as argument to the score_mod function. The SDPA operation also now accepts the function `set_block_mask`, which applies a block mask to the score matrix. The implementation assumes a 128 x 128 block size.
-
-## cuDNN Version History for SDPA
-
-This section documents features and fixes introduced in each cuDNN version for SDPA operations.
-
-### Version 9.21.0
-- `set_unfuse_fma` / `unfuse_fma` support for Unified SDPA forward on SM100
-
-### Version 9.19.0
-- FP8 deterministic algorithm support on Blackwell
-- d_qk=192 with d_v=128 support for FP8
-
-### Version 9.18.0
-- THD/Ragged support on Ampere and Ada (SM80/SM89)
-- Deterministic algorithm on Blackwell for FP16/BF16
-
-### Version 9.15.0
-- Padding mask support for Unified SDPA
-- Paged attention inputs for Unified SDPA
-
-### Version 9.14.0
-- Block mask support for Unified SDPA
-- **Known Issue**: Non-causal + s_kv > 1024 + sliding window may have issues
-
-### Version 9.13.0
-- Unified SDPA implementation (requires 9.13.1)
-- FP8 output in FP16/BF16 format on Blackwell
-- Sink token support
-
-### Version 9.11.0
-- DeepSeek configuration (d_qk=192, d_v=128) backward on Hopper
-- Blackwell backward support with d_qk=192
-
-### Version 9.10.2
-- Paged attention with packed page tables
-
-### Version 9.10.0/9.10.1
-- **Known Issues**: General stability issues - recommend using 9.10.2+
-
-### Version 9.9.0
-- Various head dimension expansions for decode mode
-
-### Version 9.7.0
-- Bottom-right causal masking for FP8 (SM100+)
-- Paged + ragged combination support
-
-### Version 9.6.0
-- GQA with ragged offset support
-- Bottom-right causal mask seqlen flexibility
-
-### Version 9.5.0
-- Paged attention support
-- dBias with variable sequence lengths
-
-### Version 9.3.0
-- Bottom-right causal masking for FP16/BF16
-- **Minimum recommended version for new deployments**
-
-### Version 9.2.0
-- Sliding window attention
-
-### Version 9.1.0
-- FP8 SDPA support (Hopper+)
-
-### Version 9.0.0
-- Sequence length flexibility (s_q, s_kv not required to be multiples of 64)
-
-### Version 8.9.6
-- Padding mask, ALiBi mask support
-- Bias mask support
-
-### Version 8.9.3
-- Initial SDPA support (SM80+)

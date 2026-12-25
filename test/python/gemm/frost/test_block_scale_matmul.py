@@ -148,6 +148,7 @@ def _build_one_sided_block_scale_graph(*, fake_a, raw_dt, scaled_dt, sf_dt, bloc
     return g, A, B, SF, C
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_matmul_rejects_virtual_quantizer_outputs():
     """The GEMM consumes explicit packed inputs; it never hides a producer."""
     m = n = k = 128
@@ -174,7 +175,7 @@ def test_block_scale_matmul_rejects_virtual_quantizer_outputs():
 
     with pytest.raises(
         NotImplementedError,
-        match=re.escape("call cudnn.ops.nvfp4_block_scale_quantize explicitly"),
+        match=re.escape("call cudnn.ops.nvfp4_block_scale_quantize_forward explicitly"),
     ):
         analyze_with_binding(g)
 
@@ -191,7 +192,7 @@ def test_explicit_nvfp4_quantizer_output_composes_with_frost_matmul(k):
     torch.manual_seed(20260901)
     x = torch.randn((1, m, k), device="cuda", dtype=torch.bfloat16)
     one = torch.ones((1, 1, 1), device="cuda", dtype=torch.float32)
-    packed, activation_scales = cudnn.ops.nvfp4_block_scale_quantize(x, one)
+    packed, activation_scales = cudnn.ops.nvfp4_block_scale_quantize_forward(x, one)
 
     # E2M1 code 2 is +1.0, so 0x22 represents two +1.0 values.
     weight_bytes = torch.full((1, n, k // 2), 0x22, device="cuda", dtype=torch.uint8)
@@ -201,7 +202,7 @@ def test_explicit_nvfp4_quantizer_output_composes_with_frost_matmul(k):
     output = torch.empty((1, m, n), device="cuda", dtype=torch.float16)
 
     compiled(_vp_bs(compiled, packed, weight, output, activation_scales, weight_scales))
-    restored = cudnn.ops.nvfp4_block_scale_dequantize(packed, activation_scales, one)
+    restored = cudnn.ops.nvfp4_block_scale_dequantize_forward(packed, activation_scales, one)
     torch.cuda.synchronize()
 
     expected_column = restored.float().sum(dim=-1, keepdim=True)
@@ -355,6 +356,7 @@ _SUPPORTED_BS_CASES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("a_dt,sf_dt,b_dt,bs", _SUPPORTED_BS_CASES)
 def test_block_scale_matmul_gate_accepts_supported(a_dt, sf_dt, b_dt, bs):
     from cudnn.gemm.frost.compiler import _check_block_scale_supported
@@ -387,6 +389,7 @@ def test_block_scale_matmul_gate_accepts_mixed_mxfp8_mxfp4(a_dt, b_dt, monkeypat
     assert assigned64["b_smem_dtype"] == C.DTYPE_TO_CUTLASS[_DTYPE_FROM_CUDNN[b_dt]]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fake_a", [True, False], ids=["raw_fp8_a", "raw_fp8_b"])
 def test_one_sided_dequant_normalizes_to_existing_block_scale_case(fake_a):
     g, A, B, SF, C_out = _build_one_sided_block_scale_graph(
@@ -411,6 +414,7 @@ def test_one_sided_dequant_normalizes_to_existing_block_scale_case(fake_a):
     C._check_block_scale_supported(chain, "sm100")
 
 
+@pytest.mark.cpu_only_test
 def test_one_sided_dequant_does_not_expand_the_registry_cases():
     # Normalizing raw FP8 x NVFP4 creates a full per-side key, but that key is
     # intentionally absent from _BLOCK_SCALE_CASES.  The fake mark must not
@@ -494,6 +498,7 @@ def test_one_sided_dequant_e2e(fake_a, scaled_kind, config_name):
     torch.testing.assert_close(out.float().view(M, N), a_ref @ b_ref.T, rtol=2e-2, atol=2e-1)
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_matmul_gate_rejects_mismatches():
     from cudnn.gemm.frost.compiler import _check_block_scale_supported
 
@@ -521,6 +526,7 @@ def test_block_scale_matmul_gate_rejects_mismatches():
         )
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_matmul_gate_rejects_wrong_arch(monkeypatch):
     """The nvfp4 COMBO is arch-free (it exists on the whole sm100 family and
     is not an MMA_GPU_ARCH_SPECIAL_CASES entry); a wrong-family GPU is
@@ -537,6 +543,7 @@ def test_block_scale_matmul_gate_rejects_wrong_arch(monkeypatch):
 # Analyzer pattern matching (no GPU)
 
 
+@pytest.mark.cpu_only_test
 def test_analyze_detects_nvfp4_block_scale_matmul():
     chain = analyze(_build_nvfp4_graph(128, 256, 256, block_size=16))
     assert chain.has_block_scale
@@ -557,6 +564,7 @@ def test_analyze_detects_nvfp4_block_scale_matmul():
     assert bs.sf_dtype_a == "fp8_e4m3" and bs.sf_dtype_b == "fp8_e4m3"
 
 
+@pytest.mark.cpu_only_test
 def test_analyze_detects_mxfp8_block_scale_matmul():
     chain = analyze(
         _build_nvfp4_graph(
@@ -576,6 +584,7 @@ def test_analyze_detects_mxfp8_block_scale_matmul():
     assert bs.sf_scale_format == 1
 
 
+@pytest.mark.cpu_only_test
 def test_analyze_detects_mxfp4_block_scale_matmul():
     chain = analyze(_build_nvfp4_graph(128, 256, 256, block_size=32, sf_dt=cudnn.data_type.FP8_E8M0))
     bs = chain.block_scale
@@ -584,6 +593,7 @@ def test_analyze_detects_mxfp4_block_scale_matmul():
     assert bs.mma_block_scale_kind == "MXF4NVF4"
 
 
+@pytest.mark.cpu_only_test
 def test_plain_matmul_has_no_block_scale_matmul():
     g = cudnn.pygraph(
         io_data_type=cudnn.data_type.BFLOAT16,
@@ -938,6 +948,7 @@ def _narrow_n_config(width, *, m_blocks=1, cluster="1x1", swap=False, mma_k=32):
     return f"CONFIG_sm100_{128 * m_blocks}x{width}x128_128x{width}x{mma_k}_cluster{cluster}_1ctamma" + ("_swapAB" if swap else "")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("width", range(8, 128, 8))
 def test_narrow_n_geometry(width):
     """Admit every supported eight-column step as a real block-scale geometry."""
@@ -1054,6 +1065,7 @@ def test_narrow_n_replay_changed_extents_and_capture(shape_flag, monkeypatch):
     torch.testing.assert_close(out[0], (ref * 2).half(), atol=2e-1, rtol=2e-2)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("width", [16, 32, 64, 96])
 def test_narrow_n_pair_mma_stays_declined(width):
     """Keep narrow scale-factor geometry restricted to supported CTA-group modes."""
@@ -1068,6 +1080,7 @@ _SPLITK_BS_CFG = "CONFIG_sm100_128x128x128_128x128x32_cluster1x1_1ctamma"
 @pytest.mark.parametrize("arch", [100, 107])
 @pytest.mark.parametrize("cta_m,cta_n", [(128, 24), (128, 128), (128, 256), (256, 128), (512, 32)])
 @pytest.mark.parametrize("kind", ["dense", "moe", "moe_swap_ab", "dual"])
+@requires_sm100
 def test_block_scale_resident_sf_tmem_budget(arch, cta_m, cta_n, kind, monkeypatch):
     """Reserve accumulators and real scale operands before choosing resident SF words."""
     import ast
@@ -1297,6 +1310,7 @@ def test_cluster_splitk_mixed_width_k_tiles_after_swap():
     assert plan._compiled.config.cluster_k_reduce and plan.workspace_bytes == 0
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_splitk_auto_select_and_quant_reject():
     from cudnn.gemm.frost.graph_analyzer import analyze_with_binding
 
@@ -1846,6 +1860,7 @@ def test_block_scale_matmul_reduction_strided_output(mode, red_dims, red_stride,
     )
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_matmul_reduction_rejects_int32():
     g = _build_block_scale_reduction_graph(
         128,
@@ -2058,7 +2073,10 @@ def _sm103_kw(config_name, cta_group=1):
 
 @pytest.fixture
 def _pretend_sm103(monkeypatch):
+    from cudnn.gemm.frost import tile_config
+
     monkeypatch.setattr(C, "_current_arch", lambda: 103)
+    monkeypatch.setattr(tile_config, "_sm_smem_budget_bytes", lambda device=None: 232448)
 
 
 # Config catalog / geometry guards
@@ -2077,6 +2095,7 @@ def test_block_scale_sf_rule_is_on_the_instruction_tile() -> None:
     assert "mma_tile_m % 128" in str(e.value)
 
 
+@pytest.mark.cpu_only_test
 def test_catalog_has_sm103_geometries():
     sm103 = [c for c in CATALOG if c.pipeline == "sm103"]
     # 2 cta_n × (15 single-CTA clusters + 10 even-M CTA-pair clusters).
@@ -2089,6 +2108,7 @@ def test_catalog_has_sm103_geometries():
     assert by_name(_CFG_128).geometry_name == "128x128x384_128x128x48_cluster1x1_1ctamma"
 
 
+@pytest.mark.cpu_only_test
 def test_config_families():
     """Validate the family-specific geometry constraints without changing requested axes."""
 
@@ -2144,6 +2164,7 @@ def test_config_families():
     assert all(isinstance(c, ConfigSm100) for c in CATALOG if c.pipeline == "sm100")
 
 
+@pytest.mark.cpu_only_test
 def test_validate_block_scale_config_arch_fork():
     """Apply the correct K-tile constraints for each block-scale pipeline."""
     validate_block_scale_config(by_name(_CFG_128), 16, 768)
@@ -2185,6 +2206,7 @@ def _bs_chain(combo="nvfp4", M=256, N=256, K=1536):
     return _build_nvfp4_graph(M, N, K, block_size=bs, sf_dt=sf_dt, a_dt=a_dt)
 
 
+@pytest.mark.cpu_only_test
 def test_select_template_dispatches_on_config_arch():
     """Select templates by the config family while preserving graph compatibility."""
     chain = analyze(_bs_chain())
@@ -2229,6 +2251,7 @@ def test_select_template_dispatches_on_config_arch():
         select_template(chain, imposter)
 
 
+@pytest.mark.cpu_only_test
 def test_sm103_template_rejects_mxfp8(_pretend_sm103):
     """mxfp8 is absent from the sm103 family's MMA_TYPE_SUPPORT existence set
     (the K=48B UTCOMMA has no fp8 variant) — expressed as data, not code."""
@@ -2238,6 +2261,7 @@ def test_sm103_template_rejects_mxfp8(_pretend_sm103):
     assert reason is not None and "sm103" in reason and "does not support" in reason
 
 
+@pytest.mark.cpu_only_test
 def test_sm103_template_accepts_fp4(_pretend_sm103):
     tmpl = next(t for t in TEMPLATES if t.pipeline == "sm103" and t.graph_type is GraphType.BLOCK_SCALE_MATMUL)
     for combo in ("nvfp4", "mxfp4"):
@@ -2246,6 +2270,7 @@ def test_sm103_template_accepts_fp4(_pretend_sm103):
         assert tmpl.accepts(chain, by_name(_CFG_256)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_mma_gpu_arch_special_cases(monkeypatch):
     """Most combos are arch-free (template family gate decides); the rare
     instruction-level exceptions live in MMA_GPU_ARCH_SPECIAL_CASES — int8
@@ -2273,12 +2298,14 @@ def test_mma_gpu_arch_special_cases(monkeypatch):
     assert kr.mma_arch_reject(bf16_chain, kr.GraphType.MATMUL, "sm100") is None
 
 
+@pytest.mark.cpu_only_test
 def test_jit_rejects_wrong_active_arch(monkeypatch):
     monkeypatch.setattr(C, "_current_arch", lambda: 100)
     with pytest.raises(NotImplementedError, match=r"103 <= SM < 110.*sm_100"):
         jit_from_cudnn_graph(_bs_chain(), **_sm103_kw(_CFG_128))
 
 
+@pytest.mark.cpu_only_test
 def test_sm103_rejects_multi_mma_m():
     """The sm103 chunk pipeline has NOT been adapted to a CTA tile spanning
     several MMA instructions along M: it miscomputes (A reads unwritten SMEM in
@@ -2307,6 +2334,7 @@ def test_sm103_multi_mma_m_is_declined_not_miscomputed():
         jit_from_cudnn_graph(_bs_chain(), **_sm103_kw("CONFIG_sm103_256x128x384_128x128x48_cluster1x1"))
 
 
+@pytest.mark.cpu_only_test
 def test_tma_alignment_unified():
     """ONE alignment rule for every pipeline: contiguous extent × elem bits
     must be a multiple of 128 (the TMA 16-byte stride encode)."""
@@ -2569,6 +2597,7 @@ def _sm107_kw(config_name, cta_group=1):
     return dict(config=dataclasses.replace(by_name(config_name), cta_group=cta_group))
 
 
+@pytest.mark.cpu_only_test
 def test_catalog_carries_both_mma_k_widths():
     """The 64-byte MMA K is a geometry AXIS of the sm100 family, crossed over the
     same M / N / cluster enumeration as the 32-byte one — not a family of its own."""
@@ -2590,6 +2619,7 @@ def test_catalog_carries_both_mma_k_widths():
     assert all(c.cta_tile_k_bytes % c.mma_tile_k_bytes == 0 for c in CATALOG)
 
 
+@pytest.mark.cpu_only_test
 def test_a_pipeline_that_fixes_its_k_width_still_does():
     """Folding sm107 in widened sm100 to {32, 64}; it did not make the axis free
     for families whose MMA instruction dictates it."""
@@ -2629,6 +2659,7 @@ def test_a_pipeline_that_fixes_its_k_width_still_does():
         cfg(ConfigSm100, "sm100", 128, 48)
 
 
+@pytest.mark.cpu_only_test
 def test_k64_geometry_pairs_with_the_sm100_template(_pretend_sm107):
     """The 64-byte MMA-inst K is a geometry axis of the sm100 family, not a
     family of its own — both widths render from the same template."""
@@ -2642,6 +2673,7 @@ def test_k64_geometry_pairs_with_the_sm100_template(_pretend_sm107):
     assert select_template(chain, sm100_cfg).file == "sm100_block_scale_matmul.py"
 
 
+@pytest.mark.cpu_only_test
 def test_k64_is_rejected_on_older_blackwell(monkeypatch):
     """The width is SILICON: the gate reads the ACTIVE arch, not the family."""
     monkeypatch.setattr(C, "_current_arch", lambda: 100)
@@ -2927,6 +2959,7 @@ def test_e5m3_quant_epilogue(config_name, scale_reorder):
     )
 
 
+@pytest.mark.cpu_only_test
 def test_e5m3_quant_rejects_off_sm107(monkeypatch):
     """...and off sm_107 it declines cleanly rather than emitting PTX ptxas
     would reject."""
@@ -2974,6 +3007,7 @@ def test_sm107_mxfp8_m_major_a_n_major_b(config_name):
     test_mxfp8_m_major_a_n_major_b(config_name, 256, 256, 512)
 
 
+@pytest.mark.cpu_only_test
 def test_auto_path_takes_the_64_byte_mma_k_on_10_7(monkeypatch):
     """The auto path picks the 64-byte block-scale MMA on the silicon that
     issues it. It is a K-WIDTH choice inside one pipeline, not a family choice:
@@ -3037,6 +3071,7 @@ def _e5m3_graph(M, N, K, block_size, **kw):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block_size", [16, 32])
 def test_e5m3_analyzer_reads_the_scale_dtype(block_size):
     bs = analyze(_e5m3_graph(256, 256, 512, block_size)).block_scale
@@ -3046,6 +3081,7 @@ def test_e5m3_analyzer_reads_the_scale_dtype(block_size):
     assert bs.sf_scale_format == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "sf_dt,sf_name", [(cudnn.data_type.FP8_E4M3, "fp8_e4m3"), (cudnn.data_type.FP8_E8M0, "fp8_e8m0"), (cudnn.data_type.FP8_E5M3, "fp8_e5m3")]
 )
@@ -3115,6 +3151,7 @@ def test_fp4_all_scale_block_corners_numerics(config_name, sf_dt, sf_name, block
     torch.testing.assert_close(c[0], (a_s @ b_s.t()).to(torch.float16), atol=2e-1, rtol=2e-2)
 
 
+@pytest.mark.cpu_only_test
 def test_gpu_gated_cases_are_narrowed_everywhere():
     """The load-bearing invariant behind putting the GPU-gated fp4 cases in the
     ordinary case sets: EVERY one of them, on EVERY pipeline that carries it,
@@ -3146,6 +3183,7 @@ def test_gpu_gated_cases_are_narrowed_everywhere():
     assert not bad, f"GPU-gated cases missing their {_GPU_GATED_RANGES} narrowing: {bad}"
 
 
+@pytest.mark.cpu_only_test
 def test_dtype_and_mma_arch_gates_are_independent():
     """A narrow DTYPE and a narrow MMA INSTRUCTION are separate facts that happen
     to share a range today. Keep both: the dtype's range can widen on a later
@@ -3163,6 +3201,7 @@ def test_dtype_and_mma_arch_gates_are_independent():
                 assert MMA_GPU_ARCH_SPECIAL_CASES.get(key) == _GPU_GATED_RANGES, f"{key} lost its independent MMA-instruction narrowing"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("sf_name,block_size", sorted(_GPU_GATED_FP4_CASES))
 @pytest.mark.parametrize("pipeline", ["sm100", "sm103"])
 def test_gpu_gated_cases_reject_off_sm107(pipeline, sf_name, block_size, monkeypatch):
@@ -3182,6 +3221,7 @@ def test_gpu_gated_cases_reject_off_sm107(pipeline, sf_name, block_size, monkeyp
         assert f"sm_{arch}" in reason and "107 <= SM < 110" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block_size", [16, 32])
 def test_dtype_gated_scales_reject_off_sm107(block_size, monkeypatch):
     """The dtype gate bites wherever the dtype is NAMED — it reads the chain, so
@@ -3304,6 +3344,7 @@ def _sm120_bs_template():
     return tmpl
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_block_scale_registry_wiring():
     """The sm120 block-scale template: registered under the dense template's
     class, own MMA-type table, routed to by the config family alone; fp4 stays
@@ -3370,6 +3411,7 @@ def test_sm120_block_scale_registry_wiring():
     assert tmpl._extra_reject(chain_mn, cfg) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fake_a", [True, False], ids=["raw-a", "raw-b"])
 def test_sm120_rejects_one_sided_mxfp8_without_identity_scale(fake_a):
     """The normalized MMA key stays generic, but sm120 cannot yet materialize
@@ -3401,6 +3443,7 @@ def test_sm120_rejects_one_sided_mxfp8_without_identity_scale(fake_a):
             jit_from_cudnn_graph(g, config=by_name(_SM120_BS_128))
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_block_scale_config_rules():
     """validate_block_scale_config_sm120: the CTA tile is a multiple or a divisor
     of the 128-row SF block, and the K row is one 128-byte span. Whether the SF
@@ -3424,6 +3467,7 @@ def test_sm120_block_scale_config_rules():
     assert "divisor of 128" in _sm120_bs_template()._config_reject(chain, by_name("CONFIG_sm120_128x192x128_16x16x32_cluster1x1_warps4x2"))
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_block_scale_k_major_tile_fits_one_tma_box():
     """A K-major operand is one [cta_k, CTA extent] TMA box per stage, and
     cuTensorMapEncodeTiled refuses a box dimension above 256 when the host stub
@@ -3705,11 +3749,10 @@ def test_sm120_fp4_rejects_non_k_major():
 
 
 _SM120_MXFP8 = dict(block_size=32, sf_dt=cudnn.data_type.FP8_E8M0, a_dt=cudnn.data_type.FP8_E4M3)
+_SM100_BS_128 = "CONFIG_sm100_128x128x128_128x128x32_cluster1x1_1ctamma"
 
 
-@requires_sm120
-@pytest.mark.parametrize("K,a_major,b_major", [(144, "k", "k"), (130, "m", "n")], ids=["k_major", "mn_major"])
-def test_sm120_mxfp8_partial_scale_block_graph_is_declined(K, a_major, b_major):
+def _check_mxfp8_partial_scale_block_graph_is_declined(config_name, K, a_major, b_major):
     """MXFP8 scales whole 32-element K blocks, yet only the 16-byte TMA rule gated K: K % 16 for
     a K-major fp8 operand, nothing for M-major A with N-major B. A K ending inside a scale block
     planned, and the kernel -- whose F8_128x4 scale-factor view holds floor(K / 32) scales per row
@@ -3717,17 +3760,39 @@ def test_sm120_mxfp8_partial_scale_block_graph_is_declined(K, a_major, b_major):
     (audit finding B01: at M = N = 256, K = 144, 54025 of 65536 outputs wrong)."""
     g = _build_nvfp4_graph(256, 256, K, a_major=a_major, b_major=b_major, **_SM120_MXFP8)
     with pytest.raises(NotImplementedError, match="not a multiple of the scale block size 32"):
-        jit_from_cudnn_graph(g, **_kw(_SM120_BS_128))
+        jit_from_cudnn_graph(g, **_kw(config_name))
 
 
 @requires_sm120
-def test_sm120_mxfp8_partial_scale_block_call_is_refused():
+@pytest.mark.parametrize("K,a_major,b_major", [(144, "k", "k"), (130, "m", "n")], ids=["k_major", "mn_major"])
+def test_sm120_mxfp8_partial_scale_block_graph_is_declined(K, a_major, b_major):
+    _check_mxfp8_partial_scale_block_graph_is_declined(_SM120_BS_128, K, a_major, b_major)
+
+
+@requires_sm100
+@pytest.mark.parametrize("K,a_major,b_major", [(144, "k", "k"), (130, "m", "n")], ids=["k_major", "mn_major"])
+def test_sm100_mxfp8_partial_scale_block_graph_is_declined(K, a_major, b_major):
+    _check_mxfp8_partial_scale_block_graph_is_declined(_SM100_BS_128, K, a_major, b_major)
+
+
+def _check_mxfp8_partial_scale_block_call_is_refused(config_name):
     """The kernel binds K per call: a plan built at a whole-block K refuses a call whose K ends
-    inside a scale block before it writes anything, and still serves a K tail of whole blocks."""
+    inside a scale block before it launches or writes anything, and still serves a K tail of whole
+    blocks. A check of the declared scale factors against the call's problem size may refuse that
+    call first, in its own words, so the refusal is checked by its effect (ValueError, no launch,
+    output untouched) and by a message naming either reason, not by which guard fired."""
     M = N = 256
     g = _build_nvfp4_graph(M, N, 160, **_SM120_MXFP8)
     _, binding = analyze_with_binding(g)
-    compiled = jit_from_cudnn_graph(g, **_kw(_SM120_BS_128))
+    compiled = jit_from_cudnn_graph(g, **_kw(config_name))
+    launches, launch = [], compiled._launchable
+
+    def recorded_launch(*args, **kwargs):
+        launches.append(args)
+        return launch(*args, **kwargs)
+
+    # The launch path captures its launchable when the plan is lowered: lower a copy around the recorder.
+    compiled = dataclasses.replace(compiled, _launchable=recorded_launch)
     torch.manual_seed(0)
 
     def call(K):
@@ -3750,16 +3815,28 @@ def test_sm120_mxfp8_partial_scale_block_call_is_refused():
     compiled(pack)
     torch.cuda.synchronize()
     torch.testing.assert_close(c[0], ref, atol=2e-1, rtol=2e-2)
+    assert len(launches) == 1
     assert dict(compiled.deferrals) == {}
 
     pack, c, _ = call(144)
-    with pytest.raises(ValueError, match="not a multiple of the scale block size 32"):
+    with pytest.raises(ValueError, match=r"not a multiple of the scale block size 32|problem size.*\b144\b"):
         compiled(pack)
     torch.cuda.synchronize()
+    assert len(launches) == 1
     assert torch.all(c == 7.0)
-    assert dict(compiled.deferrals) == {"partial scale block": 1}
 
 
+@requires_sm120
+def test_sm120_mxfp8_partial_scale_block_call_is_refused():
+    _check_mxfp8_partial_scale_block_call_is_refused(_SM120_BS_128)
+
+
+@requires_sm100
+def test_sm100_mxfp8_partial_scale_block_call_is_refused():
+    _check_mxfp8_partial_scale_block_call_is_refused(_SM100_BS_128)
+
+
+@pytest.mark.cpu_only_test
 def test_sm120_analyze_graph_declines_signed_negative_scale():
     """Host-only, so every lane runs it: the sm120 tree's ``_analyze_graph`` declines
     ``is_negative_scale=True`` on either operand's E4M3 scales before any architecture-dependent
@@ -3800,3 +3877,460 @@ def test_sm120_block_scale_declines_signed_negative_scale():
         assert "is_negative_scale=True" in str(exc)
     else:
         assert not any(g.get_plan_name_at_index(i).startswith("frost_gemm") for i in range(g.get_execution_plan_count()))
+
+
+@pytest.mark.cpu_only_test
+def test_sm100_analyze_graph_declines_signed_negative_scale():
+    """Host-only: the sm100 tree's ``_analyze_graph`` declines ``is_negative_scale=True`` on either
+    operand's E4M3 scales, as the sm120 tree does. The same graph without it, and a flagged E8M0
+    graph (no sign bit), pass the analysis."""
+    for side in ("SFA", "SFB"):
+        flagged = _build_nvfp4_graph(256, 256, 512, negative_scale=(side == "SFA", side == "SFB"))
+        with pytest.raises(NotImplementedError, match=f"is_negative_scale=True on its fp8_e4m3 scale factors '{side}'"):
+            C100._analyze_graph(flagged)
+    C100._analyze_graph(_build_nvfp4_graph(256, 256, 512))
+    C100._analyze_graph(_build_nvfp4_graph(256, 256, 512, block_size=32, sf_dt=cudnn.data_type.FP8_E8M0, negative_scale=(True, True)))
+
+
+@requires_sm100
+def test_sm100_block_scale_declines_signed_negative_scale():
+    """``is_negative_scale=True`` asks for ``x * s`` with signed E4M3 scales, but the tcgen05
+    block-scale MMA reads every scale as unsigned ``.ue4m3``: the plan ran and ignored the sign. The
+    FROST engine and the sm100 JIT decline the attribute on either operand's E4M3 scales; the same
+    graph without it, and a flagged E8M0 graph, keep their plans."""
+    from cudnn.gemm.frost.engine import FrostGemmEngine
+
+    engine = FrostGemmEngine()
+    for side in ("SFA", "SFB"):
+        flagged = _build_nvfp4_graph(256, 256, 512, negative_scale=(side == "SFA", side == "SFB"))
+        match = f"is_negative_scale=True on its fp8_e4m3 scale factors '{side}'"
+        with pytest.raises(NotImplementedError, match=match):
+            engine.check_support(flagged)
+        with pytest.raises(NotImplementedError, match=match):
+            C100.jit_from_cudnn_graph(flagged, **_kw(_SM100_BS_128))
+    engine.check_support(_build_nvfp4_graph(256, 256, 512))
+    engine.check_support(_build_nvfp4_graph(256, 256, 512, block_size=32, sf_dt=cudnn.data_type.FP8_E8M0, negative_scale=(True, True)))
+
+
+@requires_sm120
+def test_sm120_block_scale_n_past_grid_y_is_refused():
+    """The block-scale template launches one CTA per output tile like the dense one, so N tiles
+    past CUDA's 65535 grid.y are declined at plan time and refused per call, before any write."""
+    narrow = "CONFIG_sm120_128x16x128_16x16x32_cluster1x1_warps8x1"
+    M, K, n = 32, 256, 65536 * 16
+    C120.probe_chain(analyze(_build_nvfp4_graph(M, 65535 * 16, K)), by_name(narrow))
+    with pytest.raises(NotImplementedError, match=r"grid\.y = ceil\(N=1048576 / 16\) = 65536"):
+        jit_from_cudnn_graph(_build_nvfp4_graph(M, n, K), **_kw(narrow))
+    g = _build_nvfp4_graph(M, 256, K)
+    _, binding = analyze_with_binding(g)
+    plan = jit_from_cudnn_graph(g, **_kw(narrow))
+    c = torch.full((1, M, n), -123.0, dtype=torch.float16, device="cuda")
+    pack = {
+        binding.a_operands[0]: torch.zeros(1, M, K // 2, dtype=torch.uint8, device="cuda").view(torch.float4_e2m1fn_x2),
+        binding.b_operands[0]: torch.zeros(1, n, K // 2, dtype=torch.uint8, device="cuda").view(torch.float4_e2m1fn_x2),
+        binding.outputs[0]: c,
+        binding.sfa_operands[0]: torch.ones(1, 128, K // 16, device="cuda").to(torch.float8_e4m3fn),
+        binding.sfb_operands[0]: torch.ones(1, n, K // 16, device="cuda").to(torch.float8_e4m3fn),
+    }
+    with pytest.raises(ValueError, match=r"grid\.y = ceil\(N=1048576 / 16\) = 65536"):
+        plan(pack)
+    torch.cuda.synchronize()
+    assert torch.all(c == -123)
+
+
+# The dense template reads each F8_128x4 scale-factor operand as the packed blob of the call's own problem size (B29):
+# 512 B per atom of 128 rows x 4 scales, ceil((K / block) / 4) atoms per 128-row block, the row blocks of a batch plane
+# and then the planes back to back. A bound buffer supplies only pointer, bytes and alignment, so any buffer holding that
+# blob at its start is read correctly; a DECLARED layout that puts a plane or a row block elsewhere -- at the declared
+# problem size, or at the size a call runs -- is declined at check_support or refused before the launch. At another size
+# only an SF slot of exactly the run's own SF extents (an override to them, or a buffer of them) escapes the refusal,
+# and a call that reads no scale factor (no row, no column or no whole scale block along K) is not judged at all.
+# MXFP8 (block 32) with K=512 reads 4 atoms (16 scales) per row; scales vary per block, so a misread shows up in the
+# numbers.
+_SF_K = 512
+
+
+def _build_sm120_sf_graph(B, M, N, sfa_dim, sfb_dim, nvfp4=False, override=False):
+    """Batched MXFP8 (or NVFP4) matmul declaring SFA ``sfa_dim`` = [planes, rows, SF-K] and SFB ``sfb_dim`` =
+    [planes, SF-K, rows]: ``(graph, {name: tensor})``."""
+    g = cudnn.pygraph(
+        io_data_type=cudnn.data_type.HALF,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        **({"is_override_shape_enabled": True} if override else {}),
+    )
+    data_dt, block = (cudnn.data_type.FP4_E2M1, 16) if nvfp4 else (cudnn.data_type.FP8_E4M3, 32)
+    sf = dict(data_type=cudnn.data_type.FP8_E4M3 if nvfp4 else cudnn.data_type.FP8_E8M0, reordering_type=cudnn.tensor_reordering.F8_128x4)
+    t = dict(
+        A=g.tensor(name="A", dim=[B, M, _SF_K], stride=[M * _SF_K, _SF_K, 1], data_type=data_dt),
+        B=g.tensor(name="B", dim=[B, _SF_K, N], stride=[_SF_K * N, 1, _SF_K], data_type=data_dt),
+        SFA=g.tensor(name="SFA", dim=list(sfa_dim), stride=[sfa_dim[1] * sfa_dim[2], sfa_dim[2], 1], **sf),
+        SFB=g.tensor(name="SFB", dim=list(sfb_dim), stride=[sfb_dim[1] * sfb_dim[2], 1, sfb_dim[1]], **sf),
+    )
+    Ad = g.block_scale_dequantize(input=t["A"], descale=t["SFA"], block_size=[1, block])
+    Bd = g.block_scale_dequantize(input=t["B"], descale=t["SFB"], block_size=[block, 1])
+    t["O"] = g.matmul(A=Ad, B=Bd, name="mm")
+    t["O"].set_output(True).set_data_type(cudnn.data_type.HALF)
+    return g, t
+
+
+def _packed_sf_dims(B, M, N):
+    """The MXFP8 declarations of the packed blob: ``(sfa_dim, sfb_dim)`` padded to whole 128 x 4 atoms."""
+    return (B, _ceil_div(M, 128) * 128, _SF_K // 32), (B, _SF_K // 32, _ceil_div(N, 128) * 128)
+
+
+def _sm120_mxfp8_sf_case(B, M, N):
+    """(A, B, logical E8M0 SFA / SFB as uint8 [B, rows, K / 32], fp16 reference)."""
+    torch.manual_seed(29)
+    a = (torch.randn(B, M, _SF_K, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    b = (torch.randn(B, N, _SF_K, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    sfa = _rand_e8m0((B, M, _SF_K // 32), "cuda").view(torch.uint8)
+    sfb = _rand_e8m0((B, N, _SF_K // 32), "cuda").view(torch.uint8)
+
+    def deq(x, s):
+        return x.float() * s.view(torch.float8_e8m0fnu).float().repeat_interleave(32, -1)
+
+    ref = torch.stack([deq(a[i], sfa[i]) @ deq(b[i], sfb[i]).t() for i in range(B)]).to(torch.float16)
+    return a, b, sfa, sfb, ref
+
+
+def _sf_planes(scales, rows, sf_k):
+    """``(B, rows, sf_k)`` E8M0 buffer: batch plane l is the F8_128x4 blob of ``scales[l]`` padded to ``rows x sf_k``."""
+    planes = []
+    for plane in scales:
+        padded = torch.zeros(rows, sf_k, dtype=torch.uint8, device=plane.device)
+        padded[: plane.shape[0], : plane.shape[1]] = plane
+        planes.append(_to_blocked(padded))
+    return torch.stack(planes).view(len(planes), rows, sf_k).view(torch.float8_e8m0fnu)
+
+
+def _sf_prefix(scales, shape):
+    """A zeroed E8M0 buffer of ``shape`` whose first bytes are the packed blob of ``scales`` (the run's own planes)."""
+    blob = _sf_planes(scales, _ceil_div(scales.shape[1], 128) * 128, _ceil_div(scales.shape[2], 4) * 4).view(torch.uint8).flatten()
+    buf = torch.zeros(shape, dtype=torch.uint8, device=scales.device)
+    buf.view(-1)[: blob.numel()] = blob
+    return buf.view(torch.float8_e8m0fnu)
+
+
+def _sm120_sf_plan(g, python):
+    """Index of the first FROST (``python``) or cuDNN backend plan of ``g`` that passes check_support, left selected
+    and built; ``None`` when that engine offers none. That includes a graph no engine proposes a plan for, which
+    ``create_execution_plans`` reports by raising: the cuDNN 9.29 and 9.30 backends reject an F8_128x4 scale tensor
+    declared at other than the packed blob's extents at finalize, where 9.24 accepts it."""
+    from cudnn.engines import is_python_engine
+
+    g.validate()
+    g.build_operation_graph()
+    try:
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    except cudnn.cudnnGraphNotSupportedError:
+        return None
+    for i in range(g.get_execution_plan_count()):
+        if is_python_engine(g.get_engine_and_knobs_at_index(i)[0]) != python:
+            continue
+        g.select_plan(i)
+        try:
+            g.check_support()
+        except (NotImplementedError, cudnn.cudnnGraphNotSupportedError):
+            continue
+        g.build_plans()
+        return i
+    return None
+
+
+@requires_sm120
+@pytest.mark.parametrize(
+    "B, M, N, sfa_dim, sfb_dim, nvfp4, swap_ab, declined",
+    [
+        (2, 100, 128, (2, 256, 16), (2, 16, 128), False, False, "SFA [2, 256, 16] spaces its 2 planes 8 atoms apart"),
+        (2, 128, 100, (2, 128, 16), (2, 16, 256), False, False, "SFB [2, 16, 256] spaces its 2 planes 8 atoms apart"),
+        (2, 128, 100, (2, 128, 16), (2, 16, 256), False, True, "SFB [2, 16, 256] spaces its 2 planes 8 atoms apart"),
+        (1, 256, 128, (1, 256, 32), (1, 16, 128), False, False, "SFA [1, 256, 32] has 32 scales along K (8 atoms)"),
+        (2, 100, 128, (1, 256, 32), (2, 16, 128), False, False, "SFA [1, 256, 32] has 32 scales along K (8 atoms)"),
+        (2, 100, 128, (2, 256, 32), (2, 32, 128), True, False, "SFA [2, 256, 32] spaces its 2 planes 16 atoms apart"),
+    ],
+    ids=["sfa-batch-planes", "sfb-batch-planes", "sfb-batch-planes-swap-ab", "sfa-k-padding", "stacked-rows-k-padding", "nvfp4-sfa-batch-planes"],
+)
+def test_sm120_block_scale_declines_sf_declared_past_the_packed_blob(B, M, N, sfa_dim, sfb_dim, nvfp4, swap_ab, declined):
+    """B29: the dense template reads F8_128x4 scales as the packed blob of the problem size, so a declared layout that
+    pads a batch plane past it, or makes SF-K wider than its row-block pitch, would be read from the wrong rows (batch 1,
+    or rows 128..255, came out all zero on SM120). It is declined by check_support and the direct JIT; a swap-AB plan
+    names the graph's tensors and extents."""
+    from cudnn.gemm.frost.compiler import probe_supported
+
+    g, _ = _build_sm120_sf_graph(B, M, N, sfa_dim, sfb_dim, nvfp4=nvfp4)
+    config = dataclasses.replace(by_name(_SM120_BS_128), swap_ab=swap_ab)
+    declined = rf"\(M={M}, N={N}, K={_SF_K}, block {16 if nvfp4 else 32};.*" + re.escape(declined + ", but the template reads")
+    with pytest.raises(NotImplementedError, match=declined):
+        probe_supported(g)
+    with pytest.raises(NotImplementedError, match=declined):
+        C120.probe_supported(g, config)
+    with pytest.raises(NotImplementedError, match=declined):
+        jit_from_cudnn_graph(g, config=config)
+
+
+@requires_sm120
+@pytest.mark.parametrize(
+    "B, M, sfa_dim",
+    [
+        (2, 100, (2, 100, 16)),  # logical rows
+        (2, 100, (2, 128, 16)),  # padded to whole atoms
+        (1, 200, (1, 512, 16)),  # batch 1: more rows leave the row blocks the template reads where they are
+        (1, 100, (1, 128, 32)),  # one row block: the template reads its first 4 atoms
+        (2, 100, (1, 256, 16)),  # the batch planes stacked as rows, the template's own order
+    ],
+    ids=["logical", "padded", "batch1-max-m", "k-padding-one-row-block", "batches-stacked-as-rows"],
+)
+def test_sm120_block_scale_runs_sf_declared_where_the_template_reads_it(B, M, sfa_dim):
+    """The controls of the decline above (accept means run): a declared layout the template reads where it lies is
+    accepted, and a buffer laid out as declared gives the reference result."""
+    from cudnn.gemm.frost.compiler import probe_supported
+
+    N = 128
+    sfb_dim = _packed_sf_dims(B, M, N)[1]
+    g, _ = _build_sm120_sf_graph(B, M, N, sfa_dim, sfb_dim)
+    probe_supported(g)
+    a, b, sfa_log, sfb_log, ref = _sm120_mxfp8_sf_case(B, M, N)
+    rows, sf_k = _ceil_div(sfa_dim[1], 128) * 128, _ceil_div(sfa_dim[2], 4) * 4
+    sfa = _sf_planes(sfa_log, rows // B, sf_k).view(1, rows, sf_k) if sfa_dim[0] != B else _sf_planes(sfa_log, rows, sf_k)
+    plan = _plan(g, config=by_name(_SM120_BS_128))
+    out = torch.full((B, M, N), float("nan"), dtype=torch.float16, device="cuda")
+    plan(_vp_bs(plan, a, b, out, sfa, _sf_planes(sfb_log, sfb_dim[2], sfb_dim[1])))
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, ref, atol=2e-1, rtol=2e-2)
+
+
+@requires_sm120
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "packed",
+        "flat",
+        "plane-per-batch-flat",
+        "batches-stacked-as-rows",
+        "packed-prefix-in-larger-planes",
+        "packed-prefix-in-wider-rows",
+        "atom-rows-of-4",
+        "atom-planes",
+        "one-atom-row",
+    ],
+)
+def test_sm120_block_scale_reads_any_sf_binding_as_the_packed_blob(binding):
+    """A bound SF buffer supplies pointer, bytes and alignment only (the declaration is the contract), which is how every
+    cuDNN backend engine reads it: under the packed declaration, every dense view of the packed blob and a larger buffer
+    holding it at its start give the reference result. A buffer's own shape is never read as a layout: at the declared
+    problem size it is not checked, and at another size it only decides whether the call runs (see the refusal test)."""
+    wide = binding in ("packed-prefix-in-wider-rows", "atom-rows-of-4", "atom-planes", "one-atom-row")
+    B, M, N = (1, 256, 128) if wide else (2, 100, 128)
+    a, b, sfa_log, sfb_log, ref = _sm120_mxfp8_sf_case(B, M, N)
+    g, _ = _build_sm120_sf_graph(B, M, N, *_packed_sf_dims(B, M, N))
+    plan = _plan(g, config=by_name(_SM120_BS_128))
+    packed = _sf_planes(sfa_log, _ceil_div(M, 128) * 128, 16)
+    sfa = {
+        "packed": lambda: packed,
+        "flat": lambda: packed.view(1, 1, -1),
+        "plane-per-batch-flat": lambda: packed.view(B, -1, 1),
+        "batches-stacked-as-rows": lambda: packed.view(1, -1, 16),
+        "packed-prefix-in-larger-planes": lambda: _sf_prefix(sfa_log, (B, 256, 16)),  # the run's blob in a max-M buffer
+        "packed-prefix-in-wider-rows": lambda: _sf_prefix(sfa_log, (B, 256, 32)),
+        "atom-rows-of-4": lambda: packed.view(1, -1, 4),
+        "atom-planes": lambda: packed.view(-1, 32, 16),
+        "one-atom-row": lambda: packed.view(1, -1, 512),
+    }[binding]()
+    out = torch.full((B, M, N), float("nan"), dtype=torch.float16, device="cuda")
+    plan(_vp_bs(plan, a, b, out, sfa, _sf_planes(sfb_log, 128, 16)))
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, ref, atol=2e-1, rtol=2e-2)
+
+
+def _sm120_sf_override(t, B, M, N, sf_rows=None, side="SFA"):
+    """Execute-time override kwargs running M rows (``side`` SFA: A and O) or N columns (SFB: B and O), plus that side's
+    SF at ``[B, sf_rows, 16]`` (SFB: ``[B, 16, sf_rows]``) when ``sf_rows`` is given."""
+    if side == "SFA":
+        geometry = {t["A"]: ([B, M, _SF_K], [M * _SF_K, _SF_K, 1]), t["O"]: ([B, M, N], [M * N, N, 1])}
+        sf = ([B, sf_rows, 16], [sf_rows * 16, 16, 1]) if sf_rows is not None else None
+    else:
+        geometry = {t["B"]: ([B, _SF_K, N], [_SF_K * N, 1, _SF_K]), t["O"]: ([B, M, N], [M * N, N, 1])}
+        sf = ([B, 16, sf_rows], [sf_rows * 16, 1, 16]) if sf_rows is not None else None
+    if sf is not None:
+        geometry[t[side]] = sf
+    return dict(
+        override_uids=[x.get_uid() for x in geometry],
+        override_shapes=[s for s, _ in geometry.values()],
+        override_strides=[st for _, st in geometry.values()],
+    )
+
+
+@requires_sm120
+@pytest.mark.parametrize(
+    "case",
+    ["packed-prefix-in-larger-planes", "override-shape-sf-at-run-extents", "override-shape-batch1-sf-as-declared"],
+)
+def test_sm120_block_scale_sf_bindings_run_alike_on_frost_and_the_backend(case):
+    """Rule 9 for the bindings above: the same caller code gives the reference result on the FROST plan and on the cuDNN
+    backend plan. A larger buffer holding the packed blob under the packed declaration; a graph built at M=256 that runs
+    M=100 with SFA overridden to the run's extents [2, 128, 16] along with A and O (as cuDNN's dynamic-shape quantize test
+    and FlashInfer do), its buffer still the larger one; and a batch-1 graph built at M=256 that runs M=200 with SFA left
+    at its declaration, which lays out the 2 row blocks the template reads at M=200 where it reads them."""
+    B, built_m, M = {"packed-prefix-in-larger-planes": (2, 100, 100), "override-shape-sf-at-run-extents": (2, 256, 100)}.get(case, (1, 256, 200))
+    N = 128
+    a, b, sfa_log, sfb_log, ref = _sm120_mxfp8_sf_case(B, M, N)
+    sfa = _sf_planes(sfa_log, 256, 16) if B == 1 else _sf_prefix(sfa_log, (B, 256, 16))
+    outs = {}
+    for python in (True, False):
+        g, t = _build_sm120_sf_graph(B, built_m, N, *_packed_sf_dims(B, built_m, N), override=built_m != M)
+        index = _sm120_sf_plan(g, python)
+        if index is None:
+            assert not python, "the FROST engine declined this graph"
+            pytest.skip("no cuDNN backend plan for this graph on this build")
+        kw = _sm120_sf_override(t, B, M, N, 128 if case == "override-shape-sf-at-run-extents" else None) if built_m != M else {}
+        workspace = torch.empty(max(1, g.get_workspace_size()), dtype=torch.uint8, device="cuda")
+        out = torch.full((B, M, N), float("nan"), dtype=torch.float16, device="cuda")
+        pack = {t["A"]: a, t["B"]: b.transpose(1, 2), t["SFA"]: sfa, t["SFB"]: _sf_planes(sfb_log, 128, 16), t["O"]: out}
+        g.execute_plan_at_index(pack, workspace, index=index, **kw)
+        torch.cuda.synchronize()
+        outs["frost" if python else "backend"] = out
+    for engine, out in outs.items():
+        torch.testing.assert_close(out, ref, atol=2e-1, rtol=2e-2, msg=lambda m, engine=engine: f"{engine}: {m}")
+
+
+@requires_sm120
+@pytest.mark.parametrize("route", ["engine", "engine-sfb", "direct", "direct-swap-ab"])
+def test_sm120_block_scale_refuses_sf_declared_for_another_problem_size(route):
+    """B29 at a problem size the plan was not declared for: built at 256 rows (M; N on the SFB routes) with that side's
+    SF declared for them ([2, 256, 16]: batch planes 4096 B apart), a call running one 128-row block (M = 100; N = 120,
+    which keeps the fp16 output rows 16-B aligned) -- A or B and O overridden on the engine routes, smaller buffers on
+    the direct ones -- would have the template read batch 1 at 2048 B, while the declaration (which the cuDNN backend
+    engines that honour it read) keeps it at 4096 B. Scales laid out as declared are refused before the launch through
+    every view of their bytes, naming the graph's tensors and extents. An SF slot of exactly the run's extents runs: a
+    buffer of them, the same bytes with the planes stacked as rows, and on the engine routes an SF override to them over
+    the larger buffer (what FlashInfer passes)."""
+    sfb = route in ("engine-sfb", "direct-swap-ab")
+    engine = route.startswith("engine")
+    B, M, N = (2, 128, 120) if sfb else (2, 100, 128)
+    a, b, sfa_log, sfb_log, ref = _sm120_mxfp8_sf_case(B, M, N)
+    side, other, scales = ("SFB", "SFA", sfb_log) if sfb else ("SFA", "SFB", sfa_log)
+    packed = {"SFA": _sf_planes(sfa_log, 128, 16), "SFB": _sf_planes(sfb_log, 128, 16)}
+    built = (M, 256) if sfb else (256, N)
+    g, t = _build_sm120_sf_graph(B, *built, *_packed_sf_dims(B, *built), override=engine)
+    if engine:
+        index = _sm120_sf_plan(g, python=True)
+        assert index is not None, "the FROST engine declined this graph"
+        workspace = torch.empty(max(1, g.get_workspace_size()), dtype=torch.uint8, device="cuda")
+
+        def run(sf, out, sf_rows=None):  # an overridden B in kernel order: the pack writes the override in its axis order
+            pack = {t["A"]: a, t["B"]: b if sfb else b.transpose(1, 2), t[side]: sf, t[other]: packed[other], t["O"]: out}
+            g.execute_plan_at_index(pack, workspace, index=index, **_sm120_sf_override(t, B, M, N, sf_rows, side))
+
+    else:
+        plan = _plan(g, config=dataclasses.replace(by_name(_SM120_BS_128), swap_ab=route == "direct-swap-ab"))
+
+        def run(sf, out, sf_rows=None):  # B in kernel order: the call's N cannot be read off a graph-order view
+            plan({t["A"]: a, t["B"]: b, t[side]: sf, t[other]: packed[other], t["O"]: out})
+
+    declared = "SFB [2, 16, 256]" if sfb else "SFA [2, 256, 16]"
+    refused = (
+        rf"declared for \(M, N, K\) = \({built[0]}, {built[1]}, 512\) and runs \({M}, {N}, 512\), where "
+        + re.escape(f"{declared} (as declared) spaces its 2 planes 8 atoms apart, but the template reads batch l at l x 4 atoms")
+        + ".*"
+        + re.escape(f"override {side} to {[2, 16, 128] if sfb else [2, 128, 16]}")
+    )
+    as_declared = _sf_planes(scales, 256, 16)  # batch 1 at 4096 B, where the declaration puts it
+    for view in ((2, 256, 16), (1, 512, 16), (4, 128, 16), (512, 16, 1), (-1,)):
+        out = torch.full((B, M, N), float("nan"), dtype=torch.float16, device="cuda")
+        with pytest.raises(ValueError, match=refused):
+            run(as_declared.view(view), out)
+        torch.cuda.synchronize()
+        assert torch.isnan(out).all().item(), f"the call refused with the SF bound as {view} must not launch"
+    runs = [(packed[side], None), (packed[side].view(1, 256, 16), None)]
+    if engine:
+        runs.append((_sf_prefix(scales, (B, 256, 16)), 128))
+    for sf, sf_rows in runs:
+        out = torch.full((B, M, N), float("nan"), dtype=torch.float16, device="cuda")
+        run(sf, out, sf_rows)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out, ref, atol=2e-1, rtol=2e-2, msg=lambda m, s=tuple(sf.shape), r=sf_rows: f"SF {s}, SF override rows {r}: {m}")
+
+
+@pytest.mark.cpu_only_test
+def test_sm120_block_scale_sf_check_leaves_an_empty_call_to_the_launch_path():
+    """The execute-time check above judges where the template would read the declared scale factors at the call's size.
+    A call with no row, no column or no whole scale block along K (K below the block size) reads none, so the check
+    leaves it to the launch path, which owns zero extents. Judging it would compare the declaration with an empty plane:
+    at 0 rows any declaration of several batch planes, the packed one included, would look misplaced, and at 0 atoms per
+    row so would any declaration read over more than one 128-row block, batch 1 included. The exemption ends at one
+    scale block: from K = block size the call reads one atom per row block and is judged like any other call. The
+    declared packed SF (4 atoms per row block) is refused at K = 32 (one scale) and K = 128 (one full atom of 4 scales),
+    on the batched plan and on the batch-1 plan read over two row blocks, while SF slots of the run's own extents pass;
+    NVFP4 draws the same line at its block of 16. More rows than the declared planes hold are still refused.
+    Host-only: each plan declares the packed SFs at (M, N, K) = (100, 128, 512) and is built the way the JIT path builds
+    it, without compiling; both SF slots are bound with the declared extents unless noted, and only the extents of the
+    CPU buffers are read."""
+    from pathlib import Path
+
+    def plan(B, nvfp4=False):
+        """``reject(m, n, k, sf)``: the check's verdict on a call at (m, n, k), A and B in kernel order and both SF slots
+        bound with extents ``sf`` (kernel orientation; by default the declared ones)."""
+        block = 16 if nvfp4 else 32
+        declared = (B, 128, _SF_K // block)
+        g, _ = _build_sm120_sf_graph(B, 100, 128, declared, (B, _SF_K // block, 128), nvfp4=nvfp4)
+        config = by_name(_SM120_BS_128)
+        chain, binding = C120._analyze_graph(g)
+        use_tma = C120._use_tma_store_epi(chain, config)
+        compiled = C120.CompiledFusedGemm(
+            chain=chain,
+            config=config,
+            aux_names=[aux.name for aux in chain.aux_tensors],
+            generated_path=Path("unused"),
+            _launchable=lambda *args, **kwargs: pytest.fail("the scale-factor check launched the kernel"),
+            block_scale=True,
+            binding=binding,
+            store_modes=C120._store_modes(chain, config),
+            use_tma_store=use_tma,
+            vec_bytes_epi=C120._out_vec_bytes(chain, config, use_tma),
+            workspace_bytes=C120._splitk_workspace_bytes(chain, config),
+        )
+        recipe = compiled.recipe
+        assert recipe.block_size == block
+
+        def reject(m, n, k, sf=declared):
+            bufs = [None] * len(compiled.bound)
+            for op in recipe.inputs:
+                bufs[op.index] = torch.empty(op.batch, n if op.is_b else m, k // op.kpack, dtype=torch.uint8)
+            for slot in recipe.sf:
+                bufs[slot.index] = torch.empty(sf, dtype=torch.uint8)
+            for out in recipe.outputs:
+                bufs[out.index] = torch.empty(B, m, n, dtype=torch.float16)
+            return C120._dense_sf_runtime_reject(compiled, bufs)
+
+        return reject
+
+    batched, batch1, nvfp4 = plan(2), plan(1), plan(2, nvfp4=True)
+    for mnk in ((0, 128, _SF_K), (100, 0, _SF_K), (100, 128, 0), (100, 128, 16), (100, 128, 31)):
+        assert batched(*mnk) is None, f"B = 2, (M, N, K) = {mnk}"
+    assert batch1(200, 128, 16) is None, "B = 1, (M, N, K) = (200, 128, 16)"
+    assert nvfp4(100, 128, 8) is None, "NVFP4, (M, N, K) = (100, 128, 8)"
+    planes = "SFA [2, 128, 16] (as declared) spaces its 2 planes 4 atoms apart, but the template reads batch l at l x 1 atoms"
+    sf_k = "SFA [1, 128, 16] (as declared) has 16 scales along K (4 atoms), but the template reads its 2 128-row blocks 1 atoms apart"
+    for k in (32, 128):
+        reason = batched(100, 128, k)
+        assert reason is not None and planes in reason, f"B = 2, K = {k}: {reason}"
+        assert batched(100, 128, k, sf=(2, 128, 4)) is None, f"B = 2, K = {k}, SF slots of the run's extents"
+        reason = batch1(200, 128, k)
+        assert reason is not None and sf_k in reason, f"B = 1, M = 200, K = {k}: {reason}"
+    reason = nvfp4(100, 128, 16)
+    assert (
+        reason is not None and "SFA [2, 128, 32] (as declared) spaces its 2 planes 8 atoms apart, but the template reads batch l at l x 1 atoms" in reason
+    ), f"NVFP4, K = 16: {reason}"
+    reason = batched(200, 128, _SF_K)
+    assert reason is not None and "SFA [2, 128, 16] (as declared) spaces its 2 planes 4 atoms apart" in reason, f"B = 2, M = 200: {reason}"
+
+
+@requires_sm120
+def test_sm120_block_scale_engine_route_declines_sf_declared_past_the_packed_blob():
+    """B29 through the FROST engine: SFA declared [2, 256, 16] for M=100 (each batch plane laid out for 256 rows) leaves
+    the graph without a FROST plan that passes check_support, so it is routed to another engine, or to none where the
+    cuDNN backend rejects that declaration too (9.29 and 9.30 do); the packed declaration keeps its FROST plan."""
+    for sfa_dim, served in (((2, 256, 16), False), ((2, 128, 16), True)):
+        g, _ = _build_sm120_sf_graph(2, 100, 128, sfa_dim, (2, 16, 128))
+        assert (_sm120_sf_plan(g, python=True) is not None) == served, f"SFA declared {list(sfa_dim)}"

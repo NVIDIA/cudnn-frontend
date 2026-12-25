@@ -14,6 +14,7 @@ from frost_test_utils import launch_f16, requires_blackwell, requires_dsl, requi
 pytestmark = [pytest.mark.L0, requires_dsl]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "host_attr,flag", [("_host", None), ("_host_prepared", "_prepared_fp8"), ("_host_prepared", "_prepared_mxfp8"), ("_host_thd_split", "packed_thd_split")]
 )
@@ -52,6 +53,21 @@ def test_host_order_reused_but_each_compiled_wrapper_still_checked(monkeypatch, 
     assert prepared._positional_order(api) == (new_entry, new_entry, ["q", "extra", "stream"])
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "module,entry",
+    [("prepared_host", n) for n in ("host", "paged_host", "bias_host", "fp8_host", "fp8_paged_host")] + [("prepared_mxfp8_host", "host")],
+)
+def test_sm120_prepared_host_entries_end_with_stream(module, entry):
+    """The positional launcher reads the runtime slots of every SM120 prepared host and requires ``stream`` last."""
+    import importlib
+
+    from cudnn.sdpa.fwd import prepared
+
+    host = getattr(importlib.import_module(f"cudnn.sdpa.fwd.kernels.sm120.{module}"), entry)
+    assert prepared._host_parameter_order(host)[-1] == "stream"
+
+
 def _load(arch, template, d_qk, d_v, **overrides):
     from cudnn.frost.template_loader import load_template
     from cudnn.sdpa.fwd import api_dsl
@@ -61,7 +77,19 @@ def _load(arch, template, d_qk, d_v, **overrides):
     if template == "decode_d256_f16":
         values["decode_q_tile"] = 16
     values.update(overrides)
-    path = Path(api_dsl.__file__).parent / "kernels" / arch / f"{template}.py"
+    folders = {
+        "decode_d128_f16": "d128_f16_single_q",
+        "decode_d256_f16": "d256_f16_swap_ab",
+        "prefill_d128_f16": "d128_f16_multi_q",
+        "prefill_d192_d128_f16": "d192_f16_multi_q",
+        "prefill_d256_f16": "d256_f16_lookahead",
+        "prefill_d512_f16": "d512_f16_role_split",
+        "prefill_d128_mxfp8": "d128_mxfp8_multi_q",
+        "prefill_d192_d128_mxfp8": "d192_mxfp8_multi_q",
+        "prefill_d256_mxfp8": "d256_mxfp8_single_q",
+        "prefill_d512_mxfp8": "d512_mxfp8_slice_recompute" if arch == "sm100" else "d512_mxfp8_role_split",
+    }
+    path = Path(api_dsl.__file__).parent / "kernels" / arch / folders[template] / "kernel.py"
     return load_template(str(path), TemplateParams(**values), tag=f"pointer_abi_{arch}_{template}_{d_qk}_{d_v}")
 
 
@@ -80,6 +108,7 @@ _F16_HOSTS = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch,template,d_qk,d_v", _F16_HOSTS)
 def test_direct_launcher_fills_every_required_slot_of_the_host(arch, template, d_qk, d_v):
     """``launch_f16`` is the direct tests' binder for the explicit host ABI.  Its signature filter DROPS a keyword the host
@@ -188,6 +217,7 @@ def test_page_table_singleton_batch_stride_is_int64(arch, template, d_qk, d_v):
     torch.testing.assert_close(lse[0], scores.logsumexp(-1).float(), atol=2e-3, rtol=2e-3)
 
 
+@pytest.mark.cpu_only_test
 def test_gate_in_combine_binding_keeps_the_plans_device_check():
     """The d256 decode tile's gated split binds G outside the native dense binder (prepared.CombineGate), whose
     operand check therefore never sees it: the binding keeps the plan's CUDA device itself -- a gate observed on the
@@ -232,6 +262,7 @@ def _fixed_tile_host(n_q, heads_per_tile, token_units):
     return namespace["host"]
 
 
+@pytest.mark.cpu_only_test
 def test_direct_decode_row_guard_yields_to_the_token_unit_axis():
     """The direct driver's row guard is the fixed-tile contract: a body without ``Q_TOKEN_UNITS`` rejects
     ``S_q x HEADS_PER_TILE > N_Q``; a body that declares the axis covers the same shape as token units."""
@@ -339,6 +370,8 @@ def test_d256_paged_host_rebinds_table_column_stride(batch, splits):
                     torch.testing.assert_close(lse[out_index, :, 0], scores.logsumexp(-1).float(), atol=2e-3, rtol=2e-3)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("d", [256, 512])
 def test_mxfp8_v_scale_plane_stride_multiplies_in_int64(d, monkeypatch):
     """Trace the real descriptor expression; a late Int64 cast cannot repair overflow."""
@@ -386,6 +419,7 @@ def test_mxfp8_v_scale_plane_stride_multiplies_in_int64(d, monkeypatch):
     assert len(widths) >= 3 and set(widths) == {"i64"}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d,dv", [(128, 128), (192, 128), (256, 256), (512, 512)])
 @pytest.mark.parametrize("has_amax", [False, True])
 def test_mxfp8_prepared_amax_flag_reaches_compiler(d, dv, has_amax, monkeypatch):

@@ -18,7 +18,7 @@ import pytest
 from sdpa import softmax_knobs as sk
 from sdpa.random_config import ExecConfig
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 HALF = cudnn.data_type.HALF
 DEFAULT, HALF_SET, FOLD_SET, BOTH = (None, False), (HALF, False), (None, True), (HALF, True)
@@ -46,7 +46,8 @@ def test_half_row_serves_the_fold_only(flavor):
 def test_fp8_row_serves_the_half_exponent_only(flavor):
     assert sk.served_softmax_knob_sets("fp8", *flavor) == (DEFAULT, HALF_SET)
     assert sk.served_softmax_knob_sets("fp8", *flavor, thd=True) == (DEFAULT, HALF_SET), "FP8 THD is served on every cc 10.7 flavor"
-    assert sk.served_softmax_knob_sets("fp8", *flavor, paged=True) == (DEFAULT,), "no paged KV on the cc 10.7 FP8 row"
+    assert sk.served_softmax_knob_sets("fp8", *flavor, paged=True) == (DEFAULT, HALF_SET), "native FP8 paging serves dense-query D128/D192xD128/D256/D512"
+    assert sk.served_softmax_knob_sets("fp8", *flavor, thd=True, paged=True) == (DEFAULT,), "no FP8 THD over pools"
 
 
 @pytest.mark.parametrize("flavor", FLAVORS)

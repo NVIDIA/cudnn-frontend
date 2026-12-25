@@ -119,6 +119,7 @@ def test_layer_norm_supports_fp32_parameters_with_low_precision_input():
     torch.testing.assert_close(bias.grad, reference_bias.grad, atol=0.015625, rtol=0.015625)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_norm_public_apis_reject_cpu_inputs():
     input = torch.randn(2, 64)
@@ -127,6 +128,13 @@ def test_norm_public_apis_reject_cpu_inputs():
         layer_norm(input, (64,), weight)
     with pytest.raises(ValueError, match="CUDA"):
         rms_norm(input, weight)
+
+
+@pytest.mark.L0
+def test_rms_norm_rejects_missing_weight():
+    input = torch.randn(2, 64, device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match="requires a weight"):
+        rms_norm(input, None)
 
 
 @pytest.mark.L0

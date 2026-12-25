@@ -4,7 +4,7 @@
 """Compile-time flavor configs for the SM80 SDPA backward kernel.
 
 Single source of truth for the shared 2-sub-group backward pipeline
-(``kernels/sm80/bprop_f16.py``); all shape-dependent sizes are derived in the
+(``kernels/sm80/f16_two_subgroup/kernel.py``); all shape-dependent sizes are derived in the
 kernel from these fields — do NOT inline ``128`` / ``64`` literals there.
 The pipeline shape the knobs describe:
 
@@ -29,7 +29,7 @@ Flavors (d is read from the tensor shapes; the kernel runs both unchanged):
   SMEM at TILE_Q=128 is ~144 KiB < the A100 163 KiB dynamic-SMEM cap. SQ must
   be a multiple of TILE_Q=128; SKV a multiple of TILE_KV=64.
   NOTE: the shipped gptoss-sm80 (d=64) BPROP kernel is
-  ``kernels/sm80/bprop_d64_f16.py``, which uses a FIXED tile shape
+  ``kernels/sm80/f16_d64/kernel.py``, which uses a FIXED tile shape
   (m_block=64, n_block=128) and does not read this config. GPTOSS_CFG
   configures the shared path when run at d=64.
 """
@@ -48,6 +48,38 @@ class Cfg:
 
 LLAMA_CFG = Cfg(D_QK=128, D_V=128, TILE_KV=64, TILE_Q=64, WARPS_PER_SG=4)
 GPTOSS_CFG = Cfg(D_QK=64, D_V=64, TILE_KV=64, TILE_Q=128, WARPS_PER_SG=4)
+
+# The backward flavor envelopes, in pick order (exact match first, then the first that covers the heads).
+from cudnn.sdpa.fwd import config_sm80 as _fwd_config_sm80  # noqa: E402
+
+BWD_FLAVOR_DIMS = {
+    name: (cfg.D_QK, cfg.D_V)
+    for name, cfg in (
+        ("gptoss", _fwd_config_sm80.GPTOSS_CFG),
+        ("llama", _fwd_config_sm80.LLAMA_CFG),
+        ("dsv3", _fwd_config_sm80.DSV3_CFG),
+        # Backward-only envelope: D160-192 heads otherwise pay the D256 body.
+        ("d192", Cfg(D_QK=192, D_V=192, TILE_KV=64, TILE_Q=64, WARPS_PER_SG=4)),
+        ("qwen", _fwd_config_sm80.QWEN_CFG),
+    )
+}
+D64_M_BLOCK, D64_N_BLOCK = 64, 128  # bprop_d64_f16.py's fixed tile
+
+
+def d64_smem_bytes(io_bytes: int = 2) -> int:
+    """Shared memory of one CTA of the dedicated d=64 kernel (sK, sV, the two-stage sQ / sdO, sP, sdS)."""
+    return (2 * D64_N_BLOCK * 64 + 4 * D64_M_BLOCK * 64 + 2 * D64_M_BLOCK * D64_N_BLOCK) * io_bytes
+
+
+def default_levers(d_qk: int, d_v: int):
+    """The established ``(qo_stages, dq_smem_coalesce)`` pair of the shared pipeline at ``(d_qk, d_v)``.
+    Two Q/dO stages fit the A100 shared-memory cap up to ``d_qk + d_v = 320``."""
+    return (1 if d_qk + d_v > 320 else 2), d_qk <= 128
+
+
+def resolved_levers(p: "TemplateParams"):
+    qo_stages, dq_smem_coalesce = default_levers(p.d_qk, p.d_v)
+    return (p.qo_stages or qo_stages), (dq_smem_coalesce if p.dq_smem_coalesce is None else p.dq_smem_coalesce)
 
 
 # ---------------------------------------------------------------------------
@@ -112,6 +144,15 @@ class TemplateParams:
     sched_policy: int = _SCHED_NATURAL
     # L2 budget (MiB) that sizes the LPT_L2 head groups (mirrors fwd).
     sched_l2_mib: int = 16
+    # Native mma.sync reuse on devices with a smaller shared-memory budget.
+    # Zero/None retain the established per-head-dimension SM80 choices.
+    qo_stages: int = 0
+    dq_smem_coalesce: bool | None = None
+    # One Q/dO stage: refill at B2 instead of after the dQ phase. Rule 11: set only for renderings whose SASS shows
+    # every sQ / sdO load of a Q-iteration consumed before B2.
+    qo_early_reload: bool = False
+    # Independent CTAs own disjoint gradient columns; score reductions stay full.
+    grad_dim_splits: int = 1
 
 
 def validate_bwd_params(p: TemplateParams) -> None:
@@ -129,12 +170,18 @@ def validate_bwd_params(p: TemplateParams) -> None:
         raise ValueError(f"sm80 bwd: d_qk//2 ({p.d_qk // 2}) must be a multiple of 16 (ldmatrix.x4 N//8 even)")
     if p.d_v % 32 != 0:
         raise ValueError(f"sm80 bwd: d_v ({p.d_v}) must be a multiple of 32 (do_dot warp reduce)")
+    if p.grad_dim_splits not in (1, 2) or p.d_qk % (32 * p.grad_dim_splits) or p.d_v % (16 * p.grad_dim_splits):
+        raise ValueError("native mma.sync bwd: invalid gradient column partition")
+    if p.grad_dim_splits > 1 and (p.has_rope or p.dq_smem_coalesce is not False):
+        raise ValueError("native mma.sync bwd: partitioned gradients require direct dQ stores and no RoPE")
     if p.has_rope and p.d_qk > 128:
         raise ValueError("sm80 bwd: RoPE requires d_qk <= 128 (the sDQ SMEM staging exceeds the A100 budget beyond that)")
     if p.sched_policy not in (_SCHED_NATURAL, _SCHED_LPT, _SCHED_LPT_L2):
         raise ValueError(f"sm80 bwd: sched_policy must be SCHED_NATURAL, SCHED_LPT or SCHED_LPT_L2; got {p.sched_policy}")
     if p.sched_l2_mib <= 0:
         raise ValueError(f"sm80 bwd: sched_l2_mib must be > 0; got {p.sched_l2_mib}")
+    if p.qo_stages not in (0, 1, 2):
+        raise ValueError(f"native mma.sync bwd: qo_stages must be 0, 1 or 2; got {p.qo_stages}")
     if p.deterministic and p.sched_policy != _SCHED_NATURAL:
         raise ValueError("sm80 bwd: deterministic dQ requires SCHED_NATURAL (the kv-ordered semaphore relay)")
     if p.causal_bottom_right and not (p.is_causal or p.has_swa):

@@ -29,6 +29,7 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor
 from cutlass.cute.runtime import make_fake_stream
 from cuda.bindings import driver as _cuda
+from cudnn.frost.pdl import graph_pdl_default
 
 # @@INJECT_TILE_CONSTANTS@@
 
@@ -43,7 +44,7 @@ SCHED_STAGES = 2
 SCHED_SLOT_WORDS = 8
 
 # Programmatic Dependent Launch (PDL, sm_90+; supported on sm_120).
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 EPI_SYNC_BAR_ID = 1
 
@@ -298,6 +299,11 @@ def _kernel(
                         if my_group != 0:
                             my_begin = cutlass.Int32(first_token_arr[my_group])
                         my_end = cutlass.Int32(first_token_arr[my_group + 1])
+                        # The offsets are device data the host never checks: clamp the group into the N routed
+                        # tokens, so a bad table drops tokens instead of storing past the output or reading past
+                        # token_index / token_ks, and its tile count cannot go negative.
+                        my_end = cutlass.min(cutlass.max(my_end, cutlass.Int32(0)), cutlass.Int32(N))
+                        my_begin = cutlass.min(cutlass.max(my_begin, cutlass.Int32(0)), my_end)
                         my_tiles = cute.ceil_div(my_end - my_begin, cgrp_tile_mnk[1]) * tiles_along_m
                     prefix_tiles = my_tiles
                     for delta in (1, 2, 4, 8, 16):
@@ -777,7 +783,7 @@ def _kernel(
                     nvvm.griddepcontrol("launch_dependents")
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

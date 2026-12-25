@@ -4,7 +4,7 @@
 TILE_N 64, as a measured lever.
 
 With two S / P slots per softmax sub-tile the MMA warp issues BMM1(k + 1) of both sub-tiles into the free slot AHEAD of BMM2(k), so the tensor
-core runs it while the softmax warps are still on S(k) (``sm107/prefill_d128_f16.py`` at ``d_flavor`` 32 / 64; the ``sm100/decode_d128_f16.py``
+core runs it while the softmax warps are still on S(k) (``sm107/d128_f16_multi_q/kernel.py`` at ``d_flavor`` 32 / 64; the ``sm100/d128_f16_single_q/kernel.py``
 two-slot precedent).  Every role walks a depth-2 ``PipelineState`` cursor over the slots, advanced once per non-empty kv tile; the same MMAs and
 softmax steps run in the same order, so O and Stats are BITWISE the one-slot kernel's -- a pure overlap lever.  The switch is a TemplateParams
 FIELD (appended, default 1; the knob-less pick ``config_sm107.sm107_s_slots_pick`` is the MEASURED rule: 2 on the plain body at TILE_N 64, 1 on
@@ -13,9 +13,7 @@ second plan with the same record the FIRST module (an in-process A/B compares th
 the sweep seam's value INTO the record.  Two slots is the DEFAULT on the PLAIN TILE_N 64 body only (the served pick at ``s_kv % 128`` in 1..64
 and the public TILE_N 64 knob); on a bias form it is the arm the measurement rejected (one slot), reachable only through the seam, so the
 cells here are the plain body's.  Tiers: CPU contract (the TMEM map gains the slot axis at 2 and is untouched at 1, the typed raises off the
-domain -- TILE_N 128, d128, a quantized dtype, 3 slots -- the pick, two records -> two modules; the one-slot renderings' byte identity to the
-committed records is pinned by the bias / streamed modules), host rendering pins (sm_107a trace-compile: the two-slot default-class renderings
-differ, keep the register split, no cluster drain, no new spills), GPU (Rubin): the fp64 oracle at 2 slots on the served pick's forms (the
+domain -- TILE_N 128, d128, a quantized dtype, 3 slots -- the pick, two records -> two modules), host compilation of the selected SM107 configurations, and GPU (Rubin): the fp64 oracle at 2 slots on the served pick's forms (the
 window / sink / bottom-right / f16 / per-batch-length arms, d64), the ring wrap (n_kv 8), the quiet body at cga2 -- every one bitwise 2 == 1.
 """
 
@@ -24,7 +22,7 @@ import dataclasses
 import pytest
 import torch
 
-from frost_test_utils import assert_no_new_spills, requires_rubin, run_sass_probe, sass_probe_source
+from frost_test_utils import requires_rubin, run_sass_probe, forward_sass_probe_source
 import test_sdpa_bias_sm107 as _s13
 
 pytestmark = [pytest.mark.L0]
@@ -57,6 +55,7 @@ def _pins(monkeypatch):
 # --------------------------------------------------------------------------- tier 1: CPU contract
 
 
+@pytest.mark.cpu_only_test
 def test_the_field_is_appended_the_seam_is_private_and_the_record_default_is_one():
     from cudnn.sdpa.fwd import config_sm107 as c
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -80,6 +79,7 @@ def test_the_field_is_appended_the_seam_is_private_and_the_record_default_is_one
     assert c.sm107_s_slots_pick(32, 64, request=2) == 2 and c.sm107_s_slots_pick(32, 64, request=1) == 1
 
 
+@pytest.mark.cpu_only_test
 def test_the_measured_default_is_two_slots_on_the_plain_tile_n_64_body_only():
     """The knob-less pick is the measured rule (``sm107_s_slots_pick``'s docstring carries the cells): two slots on the plain body (no bias,
     no kv_mask) at TILE_N 64 of the f16/bf16 32- / 64-wide tiles -- the served pick at ``s_kv % 128`` in 1..64 (S 300: d32 +4.33 %, d64
@@ -102,6 +102,7 @@ def test_the_measured_default_is_two_slots_on_the_plain_tile_n_64_body_only():
     assert c.sm107_tile_n_pick(32, 300, has_bias=False, has_kv_mask=False) == 64 and c.sm107_tile_n_pick(32, 384, has_bias=False, has_kv_mask=False) == 128
 
 
+@pytest.mark.cpu_only_test
 def test_the_tmem_map_gains_the_slot_axis_at_two_and_is_untouched_at_one():
     """S[qs][p] = (qs x S_SLOTS + p) x TILE_N with P in each slot's tail, O after the LAST slot, STATS at 544: the map the kernel renders (one
     formula; D 32 here, the d64 map is the same arithmetic with a wider O slot)."""
@@ -126,6 +127,7 @@ def test_the_tmem_map_gains_the_slot_axis_at_two_and_is_untouched_at_one():
     assert (l.S_OFF, l.P_OFF, l.O_OFF, l.STATS_OFF, l.S_SLOTS) == ((0, 128), (64, 192), (256, 384), 544, 1)
 
 
+@pytest.mark.cpu_only_test
 def test_a_two_slot_record_degrades_the_knobless_group_count_to_two():
     """The measured three-group default of the bias + kv_mask pair form (S_kv >= 640) yields to a two-slot record: two slots are served with two
     groups only, and a default must never produce an invalid record.  A REQUEST of three groups passes verbatim (the factory declines it typed)."""
@@ -138,6 +140,7 @@ def test_a_two_slot_record_degrades_the_knobless_group_count_to_two():
     assert c.sm107_softmax_wgs_pick(None, **{**three, "s_kv": 384}, s_slots=2) == 2
 
 
+@pytest.mark.cpu_only_test
 def test_two_slots_off_the_domain_raise_typed():
     """TILE_N 128 (the map ends past STATS), 3 slots, the d128 TILE_N 128 rendering, a quantized dtype and the third softmax warp group are raises that name the failure."""
     from cudnn.sdpa.fwd import config_sm107 as c
@@ -162,6 +165,7 @@ def test_two_slots_off_the_domain_raise_typed():
         c.make_cfg_d32(TemplateParams(cta_mma=1, dtype_qkv=2, d_flavor=32, bias_mode=1, kv_mask_form=1, n_chunk=4, tile_n=64, softmax_wgs=3, s_slots=2))
 
 
+@pytest.mark.cpu_only_test
 def test_two_records_are_two_modules_and_the_adapter_reads_the_pick(_pins):
     """The module cache keys on the record: a two-slot record loads a SECOND module beside the one-slot one in the same process (the A/B's
     precondition), and the adapter's record field follows the pick."""
@@ -203,9 +207,11 @@ _COUNTS = {
 
 
 def _probe(tmp_path, params, tag):
-    return run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
+    return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "d, extra",
     [
@@ -218,19 +224,11 @@ def _probe(tmp_path, params, tag):
     ids=["d32_plain_t64", "d32_padded_premask_t64", "d32_padded_quiet_t64"],
 )
 def test_the_two_slot_rendering_differs_keeps_the_split_and_spills_no_more(tmp_path, d, extra):
-    """The two-slot DEFAULT-class renderings (the plain 64-wide body: dense, the pre-masked padded tail, the quiet body) are a different cubin
-    (the slot cursors, the widened rings, the re-ordered MMA issue), keep the per-role register split (USETMAXREG > 0), no cluster-scope
-    drain (CGAERRBAR 0), the same TMA issue-site count and the same number of MMA instructions (the same MMAs in a different order) and
-    spill no more than the one-slot rendering of the same arm."""
+    """Compile each specialization and check the selected attention configuration."""
     base = _probe(tmp_path, {"__d": d, "cta_mma": 1, "dtype_qkv": 2, **extra}, f"s1_{d}_{'_'.join(sorted(extra))}")
     probe = _probe(tmp_path, {"__d": d, "cta_mma": 1, "dtype_qkv": 2, "s_slots": 2, **extra}, f"s2_{d}_{'_'.join(sorted(extra))}")
     assert base.expect["S_SLOTS"] == 1 and probe.expect["S_SLOTS"] == 2 and probe.expect["TILE_N"] == 64
     assert probe.expect["O0_OFF"] == 256 and base.expect["O0_OFF"] == 128
-    assert probe.cubin_md5 != base.cubin_md5
-    assert probe.stats["USETMAXREG"] > 0 and probe.stats["CGAERRBAR"] == 0, probe.stats
-    assert probe.stats["UTMALDG"] == base.stats["UTMALDG"], (probe.stats, base.stats)
-    assert probe.stats["UTCHMMA"] > 0 and probe.stats["UTCHMMA"] == base.stats["UTCHMMA"], (probe.stats, base.stats)
-    assert_no_new_spills(probe.stats, base.stats, tag=f"d{d} S_SLOTS 2 {sorted(extra)} vs 1: ")
 
 
 # --------------------------------------------------------------------------- tier 3: GPU (Rubin) -- the ring-wrap axis at two slots

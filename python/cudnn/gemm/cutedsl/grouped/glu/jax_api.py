@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """JAX-native (XLA custom call) entry points for grouped GEMM GLU, built on
-:func:`cudnn.jax.call`.
+:func:`cudnn._jax.call`.
 
 ``grouped_gemm_glu_jax_sm100`` serves two modes. With ``b_tensor`` it is the
 canonical MXFP8 forward: dense A ``(m, k)``, B ``(experts, n, k)`` and already
@@ -16,6 +16,7 @@ malformed offsets are the caller's responsibility here (the eager wrapper
 validates them).
 """
 
+import math
 import os
 from typing import Any, Optional, Tuple
 
@@ -30,7 +31,7 @@ from cutlass.cute.nvgpu import OperandMajorMode
 from cudnn.api_base import TupleDict, ceil_div, get_device_type
 from cudnn.datatypes import _convert_to_cutlass_data_type
 from cudnn.tensor_adapter import framework_dtype, get_compute_capability
-from cudnn.jax import call, gemm_operand_spec, neg_inf_init
+from cudnn._jax import call, gemm_operand_spec, neg_inf_init
 from ..canonical import kernel_facing_fp4
 from ..canonical_jax import (
     check_bf16_dense_inputs,
@@ -104,7 +105,7 @@ def grouped_gemm_glu_jax_sm100(
     act_func: str = "swiglu",
     linear_offset: Optional[float] = None,
     generate_c: bool = False,
-    use_dynamic_sched: bool = False,
+    use_dynamic_sched: bool = True,
     *,
     b_tensor: Any = None,
     sfa_tensor: Any = None,
@@ -115,6 +116,8 @@ def grouped_gemm_glu_jax_sm100(
     glu_clamp_max: float = 7.0,
     glu_clamp_min: float = -7.0,
     sf_vec_size: int = 32,
+    situ_beta1: float = 4.0,
+    situ_beta2: float = 25.0,
 ) -> Any:
     """Grouped GEMM GLU forward as an XLA custom call.
 
@@ -129,11 +132,16 @@ def grouped_gemm_glu_jax_sm100(
     FP8 ``d_dtype`` and norm_const (1,) fp32, and return D, D_col and the
     physical 6-D SFD buffers; ``discrete_col_sfd=True`` packs column scales by
     expert. FP4 inputs take a BF16/FP16 ``d_dtype`` and return D and the
-    per-expert amax (experts,1). ``act_func`` is "swiglu" or "geglu"; the
+    per-expert amax (experts,1). ``act_func`` is "swiglu", "geglu", or "situglu"; the
     activation scalars are compile-time constants of the traced call. Returns
     a TupleDict with the eager wrapper's keys (C None unless ``generate_c``).
     Rows at or past padded_offsets[-1] are unspecified. Runs the Rubin GLU
     kernel on SM107 and the SM100 kernel otherwise.
+
+    For ``act_func="situglu"``, MXFP8 on SM100/SM103 is required.
+    ``situ_beta1`` (gate soft cap, default 4.0) and ``situ_beta2`` (up-branch
+    soft cap, default 25.0) must be finite and positive. Both are static
+    arguments of the traced JAX call.
 
     With a BF16 ``b_tensor`` and no scale tensors: canonical BF16 dense weights,
     A (m,k) and B (experts,n,k) bfloat16 with fp32 prob (m,). Returns a
@@ -158,7 +166,6 @@ def grouped_gemm_glu_jax_sm100(
             "n": n is not None,
             "acc_dtype": _convert_to_cutlass_data_type(acc_dtype) is not cutlass.Float32,
             "vector_f32": vector_f32,
-            "use_dynamic_sched": use_dynamic_sched,
         }
         for name, rejected in unsupported.items():
             if rejected:
@@ -179,6 +186,7 @@ def grouped_gemm_glu_jax_sm100(
                 act_func=act_func,
                 linear_offset=linear_offset,
                 generate_c=generate_c,
+                use_dynamic_sched=use_dynamic_sched,
             )
         return blockscaled_glu_jax(
             a_tensor=a_tensor,
@@ -201,6 +209,9 @@ def grouped_gemm_glu_jax_sm100(
             glu_clamp_min=glu_clamp_min,
             generate_c=generate_c,
             sf_vec_size=sf_vec_size,
+            situ_beta1=situ_beta1,
+            situ_beta2=situ_beta2,
+            use_dynamic_sched=use_dynamic_sched,
         )
     if b_ptrs is None or prob_tensor is None or any(t is not None for t in (sfa_tensor, sfb_tensor, norm_const_tensor)):
         raise ValueError("BF16 discrete weights take b_ptrs and prob_tensor and no scale tensors; pass b_tensor for canonical MXFP8")
@@ -345,11 +356,21 @@ def grouped_glu_adapter(
     geglu_alpha,
     glu_clamp_max,
     glu_clamp_min,
+    situ_beta1,
+    situ_beta2,
+    dynamic=False,
 ):
-    # rest: [norm_const], c, d, then d_col, sfd_row, sfd_col for FP8 output or amax otherwise
+    # rest: [norm_const], c, d, then d_col, sfd_row, sfd_col for FP8 output or amax otherwise, then [sched workspace]
     norm_const = rest[0] if cutlass.const_expr(low_precision) else None
     outputs = rest[int(low_precision) :]
+    # Dynamic scheduling: the last output is the XLA scratch holding the claim counter (zeroed by the kernel's helper).
+    workspace_ptr = cute.make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=128)
+    if cutlass.const_expr(dynamic):
+        workspace_ptr = outputs[-1].iterator
     d = outputs[1]
+    situ_args = {}
+    if cutlass.const_expr(kernel.act_func == "situglu"):
+        situ_args = dict(situ_beta1=cutlass.Float32(situ_beta1), situ_beta2=cutlass.Float32(situ_beta2))
     kernel(
         a=kernel_facing_fp4(a),
         b=kernel_facing_fp4(b),
@@ -358,7 +379,7 @@ def grouped_glu_adapter(
         k=cutlass.Int32(0),
         b_stride_size=cutlass.Int64(0),
         b_major_mode=OperandMajorMode.K,
-        workspace_ptr=cute.make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=128),
+        workspace_ptr=workspace_ptr,
         c=outputs[0],
         d=d,
         # Without quantization the kernel only needs a D_col descriptor and does not write through it.
@@ -378,6 +399,7 @@ def grouped_glu_adapter(
         geglu_alpha=cutlass.Float32(geglu_alpha),
         glu_clamp_max=cutlass.Float32(glu_clamp_max),
         glu_clamp_min=cutlass.Float32(glu_clamp_min),
+        **situ_args,
     )
 
 
@@ -390,10 +412,18 @@ def glu_kernel_type():
     return BlockScaledMoEGroupedGemmGluBiasKernel
 
 
-def glu_plan(inputs, outputs, mma_tiler_mn, cluster_shape_mn, discrete_col_sfd, act_func, sf_vec_size):
+def glu_plan(inputs, outputs, mma_tiler_mn, cluster_shape_mn, discrete_col_sfd, act_func, sf_vec_size, situ_beta1=4.0, situ_beta2=25.0, dynamic=False):
     ab_dtype, sf_dtype, k = check_grouped_shapes(inputs, outputs, backward=False, sf_vec_size=sf_vec_size)
-    if act_func not in ("swiglu", "geglu"):
-        raise ValueError(f"act_func must be 'swiglu' or 'geglu' for the JAX block-scaled path, got {act_func!r}")
+    if act_func not in ("swiglu", "geglu", "situglu"):
+        raise ValueError(f"act_func must be 'swiglu', 'geglu', or 'situglu' for the JAX block-scaled path, got {act_func!r}")
+    if act_func == "situglu":
+        if get_compute_capability() not in ((10, 0), (10, 3)):
+            raise ValueError("SiTU-GLU is supported only on SM100/SM103")
+        if ab_dtype not in fp8_dtypes:
+            raise ValueError("JAX SiTU-GLU requires MXFP8 inputs")
+        for name, value in (("situ_beta1", situ_beta1), ("situ_beta2", situ_beta2)):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive, got {value}")
     m = inputs["a"].shape[0]
     experts, n, _ = inputs["b"].shape
     d_dtype = _convert_to_cutlass_data_type(outputs["d"].dtype)
@@ -401,7 +431,19 @@ def glu_plan(inputs, outputs, mma_tiler_mn, cluster_shape_mn, discrete_col_sfd, 
     use_2cta_instrs = mma_tiler_mn[0] == 256
     cluster_shape_mn = tuple(cluster_shape_mn or ((2, 1) if use_2cta_instrs else (1, 1)))
     margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
-    config = (get_device_type(), experts, tuple(mma_tiler_mn), cluster_shape_mn, margin, discrete_col_sfd, act_func, sf_vec_size, low_precision)
+    config = (
+        get_device_type(),
+        experts,
+        tuple(mma_tiler_mn),
+        cluster_shape_mn,
+        margin,
+        discrete_col_sfd,
+        act_func,
+        sf_vec_size,
+        low_precision,
+        float(situ_beta1) if act_func == "situglu" else None,
+        bool(dynamic),
+    )
     validation_key = (config, tuple((name, tuple(t.shape), str(t.dtype)) for name, t in (*inputs.items(), *outputs.items())))
     if validation_key not in validated_configs:
         check_packed_sf_size(inputs, (("sfa", m, 1), ("sfb", n, experts)), ceil_div(ceil_div(k, sf_vec_size), 4))
@@ -449,6 +491,8 @@ def glu_plan(inputs, outputs, mma_tiler_mn, cluster_shape_mn, discrete_col_sfd, 
             expert_cnt=experts,
             weight_mode=MoEWeightMode.DENSE,
             act_func=act_func,
+            use_dynamic_sched=bool(dynamic),
+            **({"situ_beta1": float(situ_beta1)} if act_func == "situglu" else {}),
         )
         kernel_cache[config] = (kernel, mac)
     return kernel_cache[config]
@@ -476,7 +520,11 @@ def blockscaled_glu_jax(
     glu_clamp_min,
     generate_c,
     sf_vec_size=32,
+    situ_beta1=4.0,
+    situ_beta2=25.0,
+    use_dynamic_sched=True,
 ):
+    dynamic = bool(use_dynamic_sched)
     low_precision = _convert_to_cutlass_data_type(d_dtype) in fp8_dtypes
     inputs = dict(a=a_tensor, b=b_tensor, sfa=sfa_tensor, sfb=sfb_tensor, padded_offsets=padded_offsets, alpha=alpha_tensor, prob=prob_tensor)
     if low_precision:
@@ -495,7 +543,10 @@ def blockscaled_glu_jax(
         )
     else:
         outputs["amax"] = output_type((experts, 1), cutlass.Float32)
-    kernel, mac = glu_plan(inputs, outputs, mma_tiler_mn, cluster_shape_mn, discrete_col_sfd, act_func, sf_vec_size)
+    kernel, mac = glu_plan(inputs, outputs, mma_tiler_mn, cluster_shape_mn, discrete_col_sfd, act_func, sf_vec_size, situ_beta1, situ_beta2, dynamic)
+    if dynamic:
+        # Uninitialized XLA scratch for the claim counter; the kernel's helper zeroes it on the same stream before every launch.
+        outputs["sched_workspace"] = output_type((max(kernel.get_workspace_bytes(), 4),), cutlass.Uint8)
     if linear_offset is None:
         linear_offset = 1.0 if act_func == "geglu" else 0.0
     result = grouped_call(
@@ -510,6 +561,9 @@ def blockscaled_glu_jax(
         geglu_alpha=float(geglu_alpha),
         glu_clamp_max=float(glu_clamp_max),
         glu_clamp_min=float(glu_clamp_min),
+        situ_beta1=float(situ_beta1),
+        situ_beta2=float(situ_beta2),
+        **({"dynamic": True} if dynamic else {}),
     )(*inputs.values())
     return TupleDict(
         c_tensor=result[0] if generate_c else None,
@@ -522,7 +576,11 @@ def blockscaled_glu_jax(
 
 
 @cute.jit
-def grouped_glu_bf16_dense_adapter(stream, a, b, padded_offsets, alpha, prob, c, d, *, kernel, mac, linear_offset):
+def grouped_glu_bf16_dense_adapter(stream, a, b, padded_offsets, alpha, prob, c, d, *rest, kernel, mac, linear_offset, dynamic=False):
+    # Dynamic scheduling: rest[0] is the XLA scratch holding the claim counter (zeroed by the kernel's helper).
+    workspace_ptr = cute.make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=128)
+    if cutlass.const_expr(dynamic):
+        workspace_ptr = rest[0].iterator
     kernel(
         a=a,
         b=b,
@@ -530,7 +588,7 @@ def grouped_glu_bf16_dense_adapter(stream, a, b, padded_offsets, alpha, prob, c,
         k=cutlass.Int32(0),
         b_stride_size=cutlass.Int64(0),
         b_major_mode=OperandMajorMode.K,
-        workspace_ptr=cute.make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=128),
+        workspace_ptr=workspace_ptr,
         c=c,
         d=d,
         padded_offsets=padded_offsets,
@@ -544,8 +602,22 @@ def grouped_glu_bf16_dense_adapter(stream, a, b, padded_offsets, alpha, prob, c,
 
 
 def bf16_dense_glu_jax(
-    *, a_tensor, b_tensor, padded_offsets, alpha_tensor, prob_tensor, c_dtype, d_dtype, mma_tiler_mn, cluster_shape_mn, act_func, linear_offset, generate_c
+    *,
+    a_tensor,
+    b_tensor,
+    padded_offsets,
+    alpha_tensor,
+    prob_tensor,
+    c_dtype,
+    d_dtype,
+    mma_tiler_mn,
+    cluster_shape_mn,
+    act_func,
+    linear_offset,
+    generate_c,
+    use_dynamic_sched=True,
 ):
+    dynamic = bool(use_dynamic_sched)
     inputs = dict(a=a_tensor, b=b_tensor, padded_offsets=padded_offsets, alpha=alpha_tensor, prob=prob_tensor)
     m, k, experts, n = check_bf16_dense_inputs(inputs)
     c_dtype = _convert_to_cutlass_data_type(c_dtype)
@@ -559,7 +631,7 @@ def bf16_dense_glu_jax(
     use_2cta_instrs = mma_tiler_mn[0] == 256
     cluster_shape_mn = tuple(cluster_shape_mn or ((2, 1) if use_2cta_instrs else (1, 1)))
     margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
-    config = ("bf16_dense", experts, c_dtype, d_dtype, tuple(mma_tiler_mn), cluster_shape_mn, margin, act_func, generate_c)
+    config = ("bf16_dense", experts, c_dtype, d_dtype, tuple(mma_tiler_mn), cluster_shape_mn, margin, act_func, generate_c, dynamic)
     if (config, m, n, k) not in validated_configs:
         if n % 64 or not MoEGroupedGemmGluBiasBf16Kernel.can_implement(
             cutlass.BFloat16,
@@ -592,6 +664,7 @@ def bf16_dense_glu_jax(
             vectorized_f32=False,
             expert_cnt=experts,
             weight_mode=MoEWeightMode.DENSE,
+            use_dynamic_sched=dynamic,
             act_func=act_func,
             enable_bias=False,
             generate_c=generate_c,
@@ -603,8 +676,11 @@ def bf16_dense_glu_jax(
         kernel,
         mac,
         tuple(output_type(t.shape, t.dtype) for t in inputs.values()),
-        (output_type((m, n), c_dtype), output_type((m, n // 2), d_dtype)),
+        (output_type((m, n), c_dtype), output_type((m, n // 2), d_dtype))
+        # Uninitialized XLA scratch for the claim counter; the kernel's helper zeroes it before every launch.
+        + ((output_type((max(kernel.get_workspace_bytes(), 4),), cutlass.Uint8),) if dynamic else ()),
         linear_offset=float(linear_offset),
+        **({"dynamic": True} if dynamic else {}),
     )(*inputs.values())
     return TupleDict(
         c_tensor=result[0] if generate_c else None, d_tensor=result[1], d_col_tensor=None, amax_tensor=None, sfd_row_tensor=None, sfd_col_tensor=None

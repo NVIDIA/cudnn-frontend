@@ -9,19 +9,20 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 import pytest
 import torch
 
 from d128_grouped_test_utils import adapter_arguments, check_case, make_workspace, poison
 from d128_thd_test_utils import ROLES, SCALE
-from frost_test_utils import ptx_kernel_md5s
+from frost_test_utils import ptx_entry, ptx_kernel_md5s
 from test_sdpa_bwd_d128_accum_sm100 import _require_accumulation
 
 _ADAPTER_MODULE = "cudnn.sdpa.bwd.api_dsl_sm100_d128_2cta"
-_HOST_MODULE = "cudnn.sdpa.bwd.kernels.sm100.prepared_d128_grouped_2cta_host"
+_HOST_MODULE = "cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.prepared_host"
 _IMPLEMENTATION = "accumulation_grouped_thd_2cta"
-RECORD_ARCH = "sm_100a"  # the arch every committed rendering record is pinned on (frost_test_utils.read_kernel_record's default)
+_IMPLEMENTATIONS = {True: _IMPLEMENTATION, False: "accumulation_grouped_dense_2cta"}  # by the case's layout: packed | the dense compact-BSHD twin
 # Exit codes of the fresh-process rows (the parents read them by name): the watchdog's HANG kill and the typed decline of the pair body.
 CHILD_EXIT_HANG = 70  # frost_test_utils.process_watchdog: os._exit(70) inside the kernel stage = HANG -> the barrier AUDIT, never a bigger budget
 CHILD_EXIT_SKIP = 77  # the child's pair body DECLINED by name on this device (make_adapter_2cta -> pytest.skip): the parent SKIPS with the reason
@@ -43,7 +44,7 @@ def _adapter_class():
 
 
 def _require_2cta():
-    """The pair-body GPU rows' part gate reads the library's own cc set (``CTA_PAIR_CCS``: the SM100 line, cc 10.0 / 10.3 -- never a copy of
+    """The pair-body GPU rows' part gate reads the library's own cc set (``CTA_PAIR_CCS``: cc 10.0 / 10.3 / 10.7 -- never a copy of
     it), so the forced two-CTA rows admit exactly the devices the library admits (#1985) and skip elsewhere.  Host rows never call it."""
     from cudnn.sdpa.bwd.d128_grouped_2cta_contract import CTA_PAIR_CCS
 
@@ -69,7 +70,8 @@ def _check_support_or_skip(api):
 def make_adapter_2cta(case, *, compile_plan=True, declaration=None, **fields):
     """The suite's adapter construction (``d128_grouped_test_utils.make_adapter``) on the 2-CTA subclass (``cta_pair = "on"``: the pair body at
     any S) plus any typed field set on the instance before ``check_support()`` (``diag_2cta`` / ``mask_form`` / ``warp_roles`` / ``dkv_accum`` /
-    ``debug_clk``); ``declaration`` selects the storage declaration helper (the grouped one by default; the MHA utils' for an MHA case)."""
+    ``debug_clk`` / ``stats_form`` / ``tmem_map``); ``declaration`` selects the storage declaration helper (the grouped one by default; the MHA utils'
+    for an MHA case)."""
     from cudnn.api_base import TensorDesc
 
     if declaration is None:
@@ -106,7 +108,7 @@ def make_adapter_2cta(case, *, compile_plan=True, declaration=None, **fields):
     _check_support_or_skip(api)
     api.compile()
     assert api._prepared.native is not None
-    assert api._prepared.artifact.implementation == _IMPLEMENTATION
+    assert api._prepared.artifact.implementation == _IMPLEMENTATIONS[thd]
     return api
 
 
@@ -149,12 +151,12 @@ os.environ["CUTE_DSL_KEEP"] = "ptx"
 os.environ["CUTE_DSL_ARCH"] = {arch!r}
 os.environ["CUDNN_FRONTEND_DISABLE_COMPILED_CACHE"] = "1"
 import cutlass
-from {host} import compile_host
+from {host} import compile_host_grouped_2cta as compile_host
 ports = ("q", "k", "v", "o", "do", "dq", "dk", "dv", "stats")
 B, H, HK = 2, 8, 2
 ts = lambda p: H if p == "stats" else (HK if p in ("k", "v", "dk", "dv") else H) * 128
 specs = tuple((i, 1, ts(p), "int32") for i, p in enumerate(ports))
-compile_host((B, H, HK, True), specs, tuple("int32" for _ in ports), cutlass.BFloat16, True, {sm}, **{form_kw})  # sm = the device cc as the prepared module passes it
+compile_host({config}, {specs}, {dtypes}, cutlass.BFloat16, True, {sm}, **{form_kw})  # sm = the device cc as the prepared module passes it
 ptx_file = sorted(glob.glob(os.path.join(sys.argv[1], "*.ptx")), key=os.path.getmtime)[-1]
 ptx = open(ptx_file, "rb").read()
 import hashlib
@@ -177,57 +179,57 @@ CENSUS = {
     "dsmem_ship": r"cp\.async\.bulk\.shared::cluster\.shared::cta",
     "reduce_add": r"cp\.reduce\.async\.bulk",
     "try_cancel": r"clusterlaunchcontrol\.try_cancel",
-    "tmem_alloc_cta2": r"tcgen05\.alloc\.cta_group::2",
+    "tmem_alloc_cta2": r"tcgen05\.alloc\.cta_group::2",  # the 512-column alloc (the s_tail TMEM map of every part)
+    "tmem_alloc_exclusive_cta2": r"tcgen05\.alloc\.exclusive\.cta_group::2",  # the 576-column carve of cc 10.7 under tmem_map dq_576 (`is_exclusive`)
     "local_mem": r"\.local",
-    "entry": r"\.entry\s+cudnn_kernel_bprop_d128_accum_grouped_2cta_kernel",  # an earlier pair body's entry: absent from this chain
+    "entry": r"\.entry\s+cudnn_kernel_cutlass_bprop_d128_accum_grouped_2cta_kernel",  # an earlier pair body's entry: absent from this chain
     "nanosleep": r"nanosleep\.u32",  # the test-only DEBUG_*_DELAY_US levers: absent from the default rendering
     "mbarrier_arrive": r"mbarrier\.arrive",  # every arrive site of the body's header section 5 (a DIAGNOSTIC probe never moves one)
     "try_wait": r"mbarrier\.try_wait",  # the wait sites
-}
-# The pair chain's default counts (the body's header section 5 / 11): the base MMA count of the one-pass form plus the dQ issue at TWO
-# sites (in-tile dQ(t-1) + the tail dQ(hi-1)) = 72, the nine MMA_COMMIT rows + the S^T lookahead pair + the zero-trip dq_done + the tail's
-# dq_done commit = 13, twelve cga2 loads, one DSMEM ship, four dQ reduce-adds per tile.
-EXPECTED_BASE = {
-    "mma_cta_group_2": 56,
-    "mma_cta_group_1": 0,  # never mixed
-    "commit_multicast": 12,
-    "tma_cta_group_2": 12,  # K1 2 + V 2 + K2 2 + Q1 2 + dO1 2 + dO2 1 + Q2 1
-    "tma_plain_cta_group_2": 0,
-    "dsmem_ship": 1,
-    "reduce_add": 4,
-    "try_cancel": 1,
-    "tmem_alloc_cta2": 1,
-    "local_mem": 0,
-    "entry": 1,
-    "nanosleep": 0,
-    "mbarrier_arrive": 41,
-    "try_wait": 63,
 }
 
 
 def _setmaxnreg_of():
     """The setmaxnreg immediates the register split renders: inc x (softmax + epilogue roles = 2 sites), dec x (service roles = 5 sites)."""
-    from cudnn.sdpa.bwd.config_sm100_d128_accum_2cta import CFG
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.geometry import CFG
 
     return sorted([("inc", CFG.SOFTMAX_REGS), ("inc", CFG.EPILOGUE_REGS)] + [("dec", CFG.SERVICE_REGS)] * (CFG.SERVICE_WARPS + 1))
 
 
-def render_2cta_kernels(tmp_path, form_kw, census, arch=RECORD_ARCH):
-    """Host trace-compile of the pair chain for ``arch`` (the record arch sm_100a by default; sm_103a = the GB300 target the prepared host
-    selects on cc 10.3) in a fresh process -> (PTX md5 of the module, census, [(setmaxnreg action, immediate), ...], {kernel: md5 of its `.entry`
-    region} in entry order -- the per-kernel record form, frost_test_utils.ptx_kernel_md5s).  No device needed: the host's ``--gpu-arch sm_{sm}a``
-    option (the production mechanism, ``sm`` from the device cc) selects the target -- it wins over ``CUTE_DSL_ARCH``, which is set to agree."""
+def render_2cta_kernels(tmp_path, form_kw, census, arch="sm_100a", *, config=None, specs=None, dtypes=None, entry=None):
+    """Host trace-compile of the pair chain for ``arch`` (sm_100a by default; sm_103a / sm_107a = the GB300 / Rubin targets the
+    prepared host selects on cc 10.3 / 10.7) in a fresh process -> (PTX md5 of the module, census, [(setmaxnreg action, immediate), ...], {kernel: md5 of its `.entry`
+    region} in entry order (frost_test_utils.ptx_kernel_md5s)).  No device needed: the host's ``--gpu-arch sm_{sm}a``
+    option (the production mechanism, ``sm`` from the device cc) selects the target -- it wins over ``CUTE_DSL_ARCH``, which is set to agree.
+    ``config`` / ``specs`` / ``dtypes`` override the default geometry's ``compile_host`` declaration (the packed probe: every port with an int32
+    origin) -- the dense twin renders with ``(B, H, HK, False)``, ``DENSE_ORIGIN_SPECS``, ``DENSE_ORIGIN_DTYPES`` and ``layout="dense"`` in
+    ``form_kw``; left ``None`` the call is the default geometry's."""
     _adapter_class()  # the tree under test must be the one this venv imports
     sm = int(re.fullmatch(r"sm_(\d+)a", arch).group(1))  # the prepared module's `sm` (cc major * 10 + minor) -> the host's `--gpu-arch sm_{sm}a`
-    script = _RENDER.format(host=_HOST_MODULE, census=repr(census), form_kw=repr(form_kw), arch=arch, sm=sm)
-    proc = subprocess.run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, timeout=600, env=dict(os.environ))
+    script = _RENDER.format(
+        host=_HOST_MODULE,
+        census=repr(census),
+        form_kw=repr(form_kw),
+        arch=arch,
+        sm=sm,
+        config="(B, H, HK, True)" if config is None else repr(tuple(config)),
+        specs="specs" if specs is None else repr(tuple(specs)),
+        dtypes='tuple("int32" for _ in ports)' if dtypes is None else repr(tuple(dtypes)),
+    )
+    dump = tempfile.mkdtemp(dir=tmp_path)
+    proc = subprocess.run([sys.executable, "-c", script, dump], capture_output=True, text=True, timeout=600, env=dict(os.environ))
     assert proc.returncode == 0 and "RENDER_OK" in proc.stdout, proc.stdout[-3000:] + proc.stderr[-3000:]
     assert re.search(r"PTX_TARGET (\S+)", proc.stdout).group(1) == arch, proc.stdout[-500:]
     md5 = re.search(r"PTX_MD5 ([0-9a-f]{32})", proc.stdout).group(1)
     counts = {m.group(1): int(m.group(2)) for m in re.finditer(r"CENSUS (\S+) (\d+)", proc.stdout)}
     regs = [(m.group(1), int(m.group(2))) for m in re.finditer(r"SETMAXNREG (inc|dec) (\d+)", proc.stdout)]
     with open(re.search(r"PTX_FILE (\S+)", proc.stdout).group(1)) as f:
-        kernels = ptx_kernel_md5s(f.read())
+        text = f.read()
+    kernels = ptx_kernel_md5s(text)
+    if entry is not None:
+        _, body = ptx_entry(text, "cudnn_kernel_cutlass_" + entry)
+        counts = {key: len(re.findall(pattern, body)) for key, pattern in census.items()}
+        regs = [(action, int(value)) for action, value in re.findall(r"setmaxnreg\.(inc|dec)\.sync\.aligned\.u32\s+(\d+)", body)]
     return md5, counts, regs, kernels
 
 

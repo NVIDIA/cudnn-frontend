@@ -62,10 +62,10 @@ Backward:
   untouched (the wrapper falls back to allocating zeros).
 
 Static-capacity padding (``total_comp > cu_seqlens_comp[-1]``):
-  Forward computes the padding rows exactly like the eager code: they gather the window
-  from token 0 with first-in-segment semantics (requires ``total_tokens >= ratio``, like
-  the eager gather). Backward ignores incoming gradients on padding rows (they are tail
-  padding for CUDA-graph static shapes and are not consumed downstream).
+  Forward writes exact zeros without loading APE/KV/score or evaluating softmax.
+  Backward ignores incoming gradients on padding rows (they are tail padding for
+  CUDA-graph static shapes and are not consumed downstream). This also makes a positive
+  static output capacity safe when every segment is shorter than ``ratio``.
 
 CUDA graphs:
   The launch path is capture-compatible once the kernels for a given
@@ -83,13 +83,16 @@ import ctypes
 import os
 import threading
 
+try:  # Torch is needed only by the eager wrapper; JAX imports the pure DSL kernels.
+    import torch
+except ImportError:  # pragma: no cover - exercised by JAX-only installs
+    torch = None
 import cuda.bindings.driver as cuda_driver
 import cutlass
 import cutlass.base_dsl.typing as _cutlass_typing
 import cutlass.cute as cute
 import cutlass.cute.arch as cute_arch
 import cutlass.cute.math as cute_math
-import torch
 from cutlass._mlir.dialects import llvm as _llvm
 from cutlass.cute.runtime import make_ptr
 
@@ -97,10 +100,10 @@ from cudnn._cutlass_compat import SmemAllocator
 
 _ENV_FAST_LAUNCH = "CUDNNFE_CSA_COMPRESSOR_FAST_LAUNCH"
 
-# The kernels use no architecture-specific features beyond the SM100 baseline (plain
-# loads/stores, fp32 atomics, pinned mul/fma PTX), so admit SM100 and newer GPU
-# families. ``cute.compile`` resolves the concrete SASS target from the active device.
-MINIMUM_COMPUTE_CAPABILITY_MAJOR = 10
+# The generic ratio-2/4 kernels use only CUDA-core operations available on SM90
+# (plain loads/stores, fp32 atomics, barriers, and pinned mul/fma PTX).
+# ``cute.compile`` resolves the concrete SASS target from the active device.  The
+# ratio-128 family has a separately validated architecture envelope in ``api.py``.
 
 
 # =============================================================================
@@ -117,11 +120,13 @@ MINIMUM_COMPUTE_CAPABILITY_MAJOR = 10
 # torch's raw current-stream query (~0.5 us) vs `torch.cuda.current_stream` object
 # construction (~2-3 us). Same handle the slow path ends up passing. Private API: guard
 # the bind so module import survives torch builds that do not expose it.
-_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None) if torch is not None else None
 if _raw_stream is None:  # pragma: no cover - older/stripped torch builds
 
     def _raw_stream(device_index=None):
         """Fallback raw-stream query via the public torch API."""
+        if torch is None:
+            raise ImportError("The eager CSA compressor launcher requires torch")
         return torch.cuda.current_stream(device_index).cuda_stream
 
 
@@ -368,94 +373,98 @@ def _compressor_fwd_kernel(
     if col < ncol:
         cvec = col * vec  # first head-dim column of this thread's lane group
 
-        # Hoist APE loads: constant per (k, lane) across all rows.
-        ape_k = []
-        for k in cutlass.range_constexpr(win):
-            if cutlass.const_expr(coff == 2 and k < ratio):
-                colbase = cvec
-            else:
-                colbase = (d + cvec) if cutlass.const_expr(coff == 2) else cvec
-            fr_a = cute.make_rmem_tensor((vec,), cutlass.Float32)
-            aoff = cute.assume((k % ratio) * W + colbase, divby=vec)
-            gA = cute.make_tensor(mAPE.iterator + aoff, cute.make_layout(vec))
-            cute.autovec_copy(gA, fr_a)
-            for j in cutlass.range_constexpr(vec):
-                ape_k.append(cutlass.Float32(fr_a[j]))
-
-        # True compressed row count; rows in [nb_valid, nb_total) are static-capacity
-        # padding and gather the window from token 0 with first-in-segment semantics,
-        # like the eager code.
+        # True compressed row count. Capacity-only rows write exact zeros without
+        # loading APE/KV/score or evaluating softmax. The predicate is uniform for
+        # every thread in a CTA because one CTA owns one output row.
         nb_valid = mCuComp[n_seq]
 
         for rr in cutlass.range_constexpr(rows_per_cta):
             bb = bidx * rows_per_cta + rr
             if bb < nb_total:
-                # Per-segment boundary scan (n_seq is small).
-                seq_idx = cutlass.Int32(0)
-                bis = cutlass.Int32(0)
+                fr_o = cute.make_rmem_tensor((vec,), cutlass.BFloat16)
                 if bb < nb_valid:
-                    bis = cutlass.Int32(bb)
-                    for s in cutlass.range(n_seq):
-                        cs = mCuComp[s]
-                        ce = mCuComp[s + 1]
-                        if bb >= cs:
-                            if bb < ce:
-                                seq_idx = s
-                                bis = bb - cs
-                tok0 = mCu[seq_idx] + bis * ratio
+                    # Hoist APE loads once per valid row/lane group.
+                    ape_k = []
+                    for k in cutlass.range_constexpr(win):
+                        if cutlass.const_expr(coff == 2 and k < ratio):
+                            colbase = cvec
+                        else:
+                            colbase = (d + cvec) if cutlass.const_expr(coff == 2) else cvec
+                        fr_a = cute.make_rmem_tensor((vec,), cutlass.Float32)
+                        aoff = cute.assume((k % ratio) * W + colbase, divby=vec)
+                        gA = cute.make_tensor(mAPE.iterator + aoff, cute.make_layout(vec))
+                        cute.autovec_copy(gA, fr_a)
+                        for j in cutlass.range_constexpr(vec):
+                            ape_k.append(cutlass.Float32(fr_a[j]))
 
-                sv = []
-                kvv = []
-                for k in cutlass.range_constexpr(win):
-                    fr_s = cute.make_rmem_tensor((vec,), cutlass.BFloat16)
-                    fr_k = cute.make_rmem_tensor((vec,), cutlass.BFloat16)
-                    if cutlass.const_expr(coff == 2 and k < ratio):
-                        if bis > 0:
-                            off = cute.assume((tok0 - ratio + k) * W + cvec, divby=vec)
+                    # Owning segment: upper-bound search of the monotonic ``mCuComp``
+                    # (n_seq counts static-capacity empty segments too).
+                    lower = cutlass.Int32(0)
+                    upper = n_seq
+                    while lower + cutlass.Int32(1) < upper:
+                        middle = (lower + upper) // cutlass.Int32(2)
+                        if bb < cutlass.Int32(mCuComp[middle]):
+                            upper = middle
+                        else:
+                            lower = middle
+                    seq_idx = lower
+                    bis = bb - cutlass.Int32(mCuComp[seq_idx])
+                    tok0 = mCu[seq_idx] + bis * ratio
+
+                    sv = []
+                    kvv = []
+                    for k in cutlass.range_constexpr(win):
+                        fr_s = cute.make_rmem_tensor((vec,), cutlass.BFloat16)
+                        fr_k = cute.make_rmem_tensor((vec,), cutlass.BFloat16)
+                        if cutlass.const_expr(coff == 2 and k < ratio):
+                            if bis > 0:
+                                off = cute.assume((tok0 - ratio + k) * W + cvec, divby=vec)
+                                gS = cute.make_tensor(mScore.iterator + off, cute.make_layout(vec))
+                                gK = cute.make_tensor(mKV.iterator + off, cute.make_layout(vec))
+                                cute.autovec_copy(gS, fr_s)
+                                cute.autovec_copy(gK, fr_k)
+                            # Same value construction as the scalar kernel: the invalid
+                            # window contributes the CONSTANT -inf score (no APE add —
+                            # APE values are not required to be finite) and a zero kv.
+                            for j in cutlass.range_constexpr(vec):
+                                v = cutlass.Float32(_NEG_INF)
+                                u = cutlass.Float32(0.0)
+                                if bis > 0:
+                                    v = cutlass.Float32(fr_s[j]) + ape_k[k * vec + j]
+                                    u = cutlass.Float32(fr_k[j])
+                                sv.append(v)
+                                kvv.append(u)
+                        else:
+                            if cutlass.const_expr(coff == 2):
+                                off = cute.assume((tok0 + k - ratio) * W + d + cvec, divby=vec)
+                            else:
+                                off = cute.assume((tok0 + k) * W + cvec, divby=vec)
                             gS = cute.make_tensor(mScore.iterator + off, cute.make_layout(vec))
                             gK = cute.make_tensor(mKV.iterator + off, cute.make_layout(vec))
                             cute.autovec_copy(gS, fr_s)
                             cute.autovec_copy(gK, fr_k)
-                        # Same value construction as the scalar kernel: the invalid
-                        # window contributes the CONSTANT -inf score (no APE add — APE
-                        # values are not required to be finite) and a zero kv lane.
-                        for j in cutlass.range_constexpr(vec):
-                            v = cutlass.Float32(_NEG_INF)
-                            u = cutlass.Float32(0.0)
-                            if bis > 0:
-                                v = cutlass.Float32(fr_s[j]) + ape_k[k * vec + j]
-                                u = cutlass.Float32(fr_k[j])
-                            sv.append(v)
-                            kvv.append(u)
-                    else:
-                        if cutlass.const_expr(coff == 2):
-                            off = cute.assume((tok0 + k - ratio) * W + d + cvec, divby=vec)
-                        else:
-                            off = cute.assume((tok0 + k) * W + cvec, divby=vec)
-                        gS = cute.make_tensor(mScore.iterator + off, cute.make_layout(vec))
-                        gK = cute.make_tensor(mKV.iterator + off, cute.make_layout(vec))
-                        cute.autovec_copy(gS, fr_s)
-                        cute.autovec_copy(gK, fr_k)
-                        for j in cutlass.range_constexpr(vec):
-                            sv.append(cutlass.Float32(fr_s[j]) + ape_k[k * vec + j])
-                            kvv.append(cutlass.Float32(fr_k[j]))
+                            for j in cutlass.range_constexpr(vec):
+                                sv.append(cutlass.Float32(fr_s[j]) + ape_k[k * vec + j])
+                                kvv.append(cutlass.Float32(fr_k[j]))
 
-                fr_o = cute.make_rmem_tensor((vec,), cutlass.BFloat16)
-                for j in cutlass.range_constexpr(vec):
-                    mx = sv[j]
-                    for k in cutlass.range_constexpr(1, win):
-                        if sv[k * vec + j] > mx:
-                            mx = sv[k * vec + j]
-                    den = cutlass.Float32(0.0)
-                    ex = []
-                    for k in cutlass.range_constexpr(win):
-                        e = cute_math.exp(sv[k * vec + j] - mx)
-                        den = den + e
-                        ex.append(e)
-                    acc = cutlass.Float32(0.0)
-                    for k in cutlass.range_constexpr(win):
-                        acc = acc + _fmul_rn(kvv[k * vec + j], ex[k] / den)
-                    fr_o[j] = cutlass.BFloat16(acc)
+                    for j in cutlass.range_constexpr(vec):
+                        mx = sv[j]
+                        for k in cutlass.range_constexpr(1, win):
+                            if sv[k * vec + j] > mx:
+                                mx = sv[k * vec + j]
+                        den = cutlass.Float32(0.0)
+                        ex = []
+                        for k in cutlass.range_constexpr(win):
+                            e = cute_math.exp(sv[k * vec + j] - mx)
+                            den = den + e
+                            ex.append(e)
+                        acc = cutlass.Float32(0.0)
+                        for k in cutlass.range_constexpr(win):
+                            acc = acc + _fmul_rn(kvv[k * vec + j], ex[k] / den)
+                        fr_o[j] = cutlass.BFloat16(acc)
+                else:
+                    for j in cutlass.range_constexpr(vec):
+                        fr_o[j] = cutlass.BFloat16(0.0)
                 ooff = cute.assume(bb * d + cvec, divby=vec)
                 gO = cute.make_tensor(mOut.iterator + ooff, cute.make_layout(vec))
                 cute.autovec_copy(fr_o, gO)
@@ -494,8 +503,8 @@ def _compressor_bwd_kernel(
         tokens (no next block consumes them) — written by that last block;
       - per-segment tail tokens (``seqlen % ratio``, both halves) — written by the
         segment's last block;
-      - all tokens of segments with zero output blocks (``seqlen < ratio``) — written
-        by the CTA column ``bidx == 0``;
+      - all tokens of segments with zero output blocks (``seqlen < ratio``) — segments
+        grid-strided across the CTA columns;
       - tokens beyond ``cu_seqlens[-1]`` (static token-capacity padding of the
         gradient buffers) — grid-strided across the CTA columns.
 
@@ -525,11 +534,24 @@ def _compressor_bwd_kernel(
 
         nb_valid = mCuComp[n_seq]
 
-        # CTA column (0, bidy) zeroes both halves of every token in segments that have
-        # zero output blocks (seqlen < ratio): those tokens are never consumed by any
-        # pooling window, so no block-owning CTA would otherwise write them.
-        if bidx == 0:
-            for s in cutlass.range(n_seq):
+        # The CTA columns zero both halves of every token in segments that have zero
+        # output blocks (seqlen < ratio), segments grid-strided: those tokens are never
+        # consumed by any pooling window, so no block-owning CTA would otherwise write
+        # them.
+        gdimx, _, _ = cute.arch.grid_dim()
+        # Slots from the first one that starts at cu_seqlens[-1] on hold no tokens (static
+        # slot capacity), so the sweep stops there: lower-bound search of ``mCu``.
+        last_tok = mCu[n_seq]
+        n_live = cutlass.Int32(0)
+        upper = n_seq
+        while n_live < upper:
+            middle = (n_live + upper) // cutlass.Int32(2)
+            if cutlass.Int32(mCu[middle]) < last_tok:
+                n_live = middle + cutlass.Int32(1)
+            else:
+                upper = middle
+        if bidx < n_live:
+            for s in cutlass.range(bidx, n_live, gdimx):
                 if mCuComp[s + 1] == mCuComp[s]:
                     t0 = mCu[s]
                     t1 = mCu[s + 1]
@@ -545,7 +567,6 @@ def _compressor_bwd_kernel(
         # CTA columns zero them in a grid-strided sweep. count == 0 in the common
         # exact-size case. The quotient/remainder split keeps every intermediate within
         # int32 for any count < 2**31.
-        gdimx, _, _ = cute.arch.grid_dim()
         pad0 = mCu[n_seq]
         pad_count = total_tokens - pad0
         if bidx < pad_count:
@@ -956,12 +977,45 @@ _COMPILED = {}
 # kernel twice (the compiled-function cache itself is a plain dict guarded by the GIL).
 _COMPILE_LOCK = threading.Lock()
 _BWD_ROWS, _BWD_THREADS = 8, 128
+_BWD_ROWS_SM90_R2 = 16
 _BWD_ROWS_R4_DETERMINISTIC = 24
 _BWD_ROWS_R4_DETERMINISTIC_MIN_COMPRESSED_ROWS = 65536
+_BWD_ROWS_SM90_R2_MIN_COMPRESSED_ROWS = {
+    (False, 128): 8192,
+    (False, 512): 4096,
+    (True, 128): 4096,
+    (True, 512): 2048,
+}
+_BWD_ROWS_SM90_R2_MAX_COMPRESSED_ROWS = {
+    # Keep the d512 atomic tuning inside its measured [4096, 5121) safe bucket;
+    # larger capacities encounter unfavorable grid-wave occupancy crossovers.
+    # Deterministic reduction still benefits from rows=16 at every larger measured
+    # capacity.
+    (False, 512): 5121,
+}
+_BWD_ROWS_ALLOWED = frozenset((_BWD_ROWS, _BWD_ROWS_SM90_R2, _BWD_ROWS_R4_DETERMINISTIC))
 
 
-def _bwd_rows(ratio, deterministic, nb_total):
-    """Rows accumulated by one generic backward CTA for this plan capacity."""
+def _validate_bwd_rows(rows_per_cta):
+    """Reject schedule values outside the finite compile-artifact domain."""
+    if rows_per_cta not in _BWD_ROWS_ALLOWED:
+        raise ValueError(f"rows_per_cta must be one of {sorted(_BWD_ROWS_ALLOWED)}, got {rows_per_cta}")
+
+
+def _bwd_rows(ratio, deterministic, nb_total, d=None, coff=None, is_sm90=False):
+    """Rows accumulated by one generic backward CTA for this prepared plan.
+
+    SM90 ratio-2 plans use one additional, finite schedule bucket at the two
+    production head dimensions. All other generic configurations preserve the
+    architecture-independent schedule. Consequently ``rows_per_cta`` remains in
+    the bounded set ``{8, 16, 24}`` and runtime packed lengths never specialize an
+    artifact beyond the plan-capacity bucket.
+    """
+    if is_sm90 and ratio == 2 and coff == 2:
+        threshold = _BWD_ROWS_SM90_R2_MIN_COMPRESSED_ROWS.get((bool(deterministic), d))
+        upper = _BWD_ROWS_SM90_R2_MAX_COMPRESSED_ROWS.get((bool(deterministic), d))
+        if threshold is not None and nb_total >= threshold and (upper is None or nb_total < upper):
+            return _BWD_ROWS_SM90_R2
     if deterministic and ratio == 4 and nb_total >= _BWD_ROWS_R4_DETERMINISTIC_MIN_COMPRESSED_ROWS:
         return _BWD_ROWS_R4_DETERMINISTIC
     return _BWD_ROWS
@@ -1107,9 +1161,11 @@ def precompile_fwd(ratio, d, coff, device):
         _compile_fwd(key, args, ratio, d, coff)
 
 
-def precompile_bwd(ratio, d, coff, device, deterministic=False, nb_total=0):
+def precompile_bwd(ratio, d, coff, device, deterministic=False, nb_total=0, rows_per_cta=None):
     """Compile the backward schedule selected from the plan-time ``nb_total`` capacity."""
-    rows_per_cta = _bwd_rows(ratio, deterministic, nb_total)
+    if rows_per_cta is None:
+        rows_per_cta = _bwd_rows(ratio, deterministic, nb_total)
+    _validate_bwd_rows(rows_per_cta)
     key = ("bwd", ratio, d, coff, bool(deterministic), rows_per_cta, device.index)
     reduce_key = ("dape_reduce", ratio == 4, device.index)
     if key in _COMPILED and (not deterministic or reduce_key in _COMPILED):
@@ -1187,11 +1243,13 @@ def run_fwd(kv, score, ape, cu_i, cuc_i, out, nb_total, ratio, d, coff, stream_h
         _FAST.put(key, fn, args)
 
 
-def bwd_dape_workspace_bytes(nb_total, ratio, d, coff):
+def bwd_dape_workspace_bytes(nb_total, ratio, d, coff, rows_per_cta=None):
     """Caller-owned deterministic dAPE partial and reduction-stage bytes."""
     if nb_total <= 0:
         return 0
-    rows_per_cta = _bwd_rows(ratio, True, nb_total)
+    if rows_per_cta is None:
+        rows_per_cta = _bwd_rows(ratio, True, nb_total)
+    _validate_bwd_rows(rows_per_cta)
     npartials = (nb_total + rows_per_cta - 1) // rows_per_cta
     nelems = ratio * coff * d
     stage_elems = 0
@@ -1249,6 +1307,7 @@ def run_bwd(
     stream_handle=None,
     deterministic=False,
     workspace=None,
+    rows_per_cta=None,
 ):
     """Launch the backward kernel (cached fast path -> compiled slow path -> JIT).
 
@@ -1256,7 +1315,9 @@ def run_bwd(
     (for the kernel's padding-token zero sweep) is derived from ``kv``'s element count.
     """
     dev = kv.device.index
-    rows_per_cta = _bwd_rows(ratio, deterministic, nb_total)
+    if rows_per_cta is None:
+        rows_per_cta = _bwd_rows(ratio, deterministic, nb_total)
+    _validate_bwd_rows(rows_per_cta)
     key = ("bwd", ratio, d, coff, bool(deterministic), rows_per_cta, dev)
     total_tokens = kv.numel() // (coff * d)
     partial_buffer = workspace if deterministic else gape

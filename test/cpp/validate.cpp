@@ -2,14 +2,18 @@
  * SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_message.hpp>
 
+#include <cuda_runtime_api.h>
 #include <cudnn_frontend.h>
 
 TEST_CASE("Validate conv node", "[graph][conv][validate]") {
@@ -325,6 +329,403 @@ TEST_CASE("SDPA block-mask backend support boundary", "[graph][sdpa][validate]")
             }
         }
     }
+}
+
+TEST_CASE("SDPA THD backward dSink with a padded Stats declines at validate on affected backends",
+          "[graph][sdpa][validate]") {
+    namespace fe         = cudnn_frontend;
+    auto const version   = fe::detail::get_backend_version();
+    int64_t const h      = 4;
+    int64_t const s      = 128;
+    int64_t const d      = 64;
+    auto const fp32      = fe::DataType_t::FLOAT;
+    auto const i32       = fe::DataType_t::INT32;
+    std::string const id = "padded Stats and a dSink_token";
+
+    for (int64_t const b : {int64_t{1}, int64_t{2}}) {
+        for (bool const ragged_stats : {false, true}) {
+            CAPTURE(version, b, ragged_stats);
+            auto graph = std::make_shared<fe::graph::Graph>();
+            graph->set_io_data_type(fe::DataType_t::BFLOAT16)
+                .set_intermediate_data_type(fe::DataType_t::FLOAT)
+                .set_compute_data_type(fe::DataType_t::FLOAT);
+            auto index = [&](std::string const& name, int64_t n) {
+                return graph->tensor(fe::graph::Tensor_attributes()
+                                         .set_name(name)
+                                         .set_dim({n, 1, 1, 1})
+                                         .set_stride({1, 1, 1, 1})
+                                         .set_data_type(i32));
+            };
+            auto const offset = index("offset", b + 1);
+            auto thd          = [&](std::string const& name) {
+                return graph->tensor(fe::graph::Tensor_attributes()
+                                         .set_name(name)
+                                         .set_dim({b, h, s, d})
+                                         .set_stride({s * h * d, d, h * d, 1})
+                                         .set_ragged_offset(offset));
+            };
+            auto stats_attrs =
+                fe::graph::Tensor_attributes().set_name("Stats").set_dim({b, h, s, 1}).set_data_type(fp32);
+            if (ragged_stats) {
+                stats_attrs.set_stride({s * h, 1, h, 1}).set_ragged_offset(index("stats_offset", b + 1));
+            } else {
+                stats_attrs.set_stride({h * s, s, 1, 1});
+            }
+            auto sink = [&](std::string const& name) {
+                return graph->tensor(fe::graph::Tensor_attributes()
+                                         .set_name(name)
+                                         .set_dim({1, h, 1, 1})
+                                         .set_stride({h, 1, 1, 1})
+                                         .set_data_type(fp32));
+            };
+            auto options = fe::graph::SDPA_backward_attributes()
+                               .set_attn_scale(0.125f)
+                               .set_padding_mask(true)
+                               .set_seq_len_q(index("seq_q", b))
+                               .set_seq_len_kv(index("seq_kv", b))
+                               .set_max_total_seq_len_q(b * s)
+                               .set_max_total_seq_len_kv(b * s)
+                               .set_sink_token(sink("sink"))
+                               .set_dsink_token(sink("dsink"));
+            auto grads = graph->sdpa_backward(
+                thd("Q"), thd("K"), thd("V"), thd("O"), thd("dO"), graph->tensor(stats_attrs), options);
+            for (auto const& grad : grads) {
+                grad->set_output(true)
+                    .set_dim({b, h, s, d})
+                    .set_stride({s * h * d, d, h * d, 1})
+                    .set_ragged_offset(offset);
+            }
+
+            auto status = graph->validate();
+            INFO(status.get_message());
+            if (!ragged_stats && version >= 92600 && version < 93000) {
+                REQUIRE(status.get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED);
+                REQUIRE(status.get_message().find(id) != std::string::npos);
+            } else {
+                REQUIRE(status.get_message().find(id) == std::string::npos);
+            }
+        }
+    }
+}
+
+TEST_CASE("SDPA backward validates the same way twice and keeps the caller's determinism request",
+          "[graph][sdpa][validate]") {
+    namespace fe       = cudnn_frontend;
+    auto const version = fe::detail::get_backend_version();
+    int64_t const b = 2, h = 4, s = 256;
+    std::string const id = "Deterministic SDPA backward with a dSink_token";
+
+    for (int64_t const d : {int64_t{128}, int64_t{256}}) {
+        for (bool const deterministic : {false, true}) {
+            for (bool const dsink : {false, true}) {
+                CAPTURE(version, d, deterministic, dsink);
+                fe::graph::Graph graph;
+                graph.set_sm_version(100)
+                    .set_io_data_type(fe::DataType_t::BFLOAT16)
+                    .set_intermediate_data_type(fe::DataType_t::FLOAT)
+                    .set_compute_data_type(fe::DataType_t::FLOAT);
+                auto dense = [&](std::string const& name) {
+                    return graph.tensor(fe::graph::Tensor_attributes()
+                                            .set_name(name)
+                                            .set_dim({b, h, s, d})
+                                            .set_stride({s * h * d, d, h * d, 1}));
+                };
+                auto aux = [&](std::string const& name, int64_t n_b, int64_t n_s) {
+                    return graph.tensor(fe::graph::Tensor_attributes()
+                                            .set_name(name)
+                                            .set_dim({n_b, h, n_s, 1})
+                                            .set_stride({h * n_s, n_s, 1, 1})
+                                            .set_data_type(fe::DataType_t::FLOAT));
+                };
+                auto options = fe::graph::SDPA_backward_attributes()
+                                   .set_attn_scale(0.0625f)
+                                   .set_deterministic_algorithm(deterministic)
+                                   .set_sink_token(aux("sink", 1, 1));
+                if (dsink) {
+                    auto t = aux("dsink", 1, 1);
+                    t->set_output(true);
+                    options.set_dsink_token(t);
+                }
+                auto grads = graph.sdpa_backward(
+                    dense("Q"), dense("K"), dense("V"), dense("O"), dense("dO"), aux("Stats", b, s), options);
+                for (auto const& grad : grads) {
+                    grad->set_output(true).set_dim({b, h, s, d}).set_stride({s * h * d, d, h * d, 1});
+                }
+
+                auto first  = graph.validate();
+                auto second = graph.validate();
+                INFO(first.get_message() << " | " << second.get_message());
+                REQUIRE(first.get_code() == second.get_code());
+                bool const declined = dsink && deterministic && version < 93000;
+                REQUIRE((first.get_message().find(id) != std::string::npos) == declined);
+#ifndef CUDNN_FRONTEND_SKIP_JSON_LIB
+                if (!deterministic) {
+                    REQUIRE(json(graph).dump().find("\"is_deterministic_algorithm\":true") == std::string::npos);
+                }
+#endif
+            }
+        }
+    }
+}
+
+TEST_CASE("SDPA FP8 backward declines a custom dropout mask with bottom-right causal masking",
+          "[graph][sdpa][fp8][validate]") {
+    namespace fe         = cudnn_frontend;
+    int64_t const b      = 1;
+    int64_t const h      = 2;
+    int64_t const s      = 256;
+    int64_t const d      = 128;
+    auto const fp32      = fe::DataType_t::FLOAT;
+    std::string const id = "Bottom right causal mask is only supported with is_bias=False";
+
+    int device = 0;
+    REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+    cudaDeviceProp prop{};
+    REQUIRE(cudaGetDeviceProperties(&prop, device) == cudaSuccess);
+    auto const version = fe::detail::get_backend_version();
+    if (prop.major < 10 || version < 90700 || version == 91000) {
+        SKIP("bottom-right causal FP8 backward needs Blackwell or newer and cuDNN 9.7+ other than 9.10.0");
+    }
+    // The masked case declines at the bottom-right check. The unmasked control does not ask for the deterministic
+    // algorithm, so the cuDNN 9.19 floor of the Blackwell deterministic one does not apply to it.
+
+    for (bool const with_mask : {false, true}) {
+        CAPTURE(with_mask);
+        fe::graph::Graph graph;
+        graph.set_io_data_type(fe::DataType_t::FP8_E4M3).set_intermediate_data_type(fp32).set_compute_data_type(fp32);
+        auto bhsd = [&](std::string const& name) {
+            return graph.tensor(fe::graph::Tensor_attributes()
+                                    .set_name(name)
+                                    .set_dim({b, h, s, d})
+                                    .set_stride({s * h * d, d, h * d, 1}));
+        };
+        auto scalar = [&](std::string const& name) {
+            return graph.tensor(fe::graph::Tensor_attributes()
+                                    .set_name(name)
+                                    .set_dim({1, 1, 1, 1})
+                                    .set_stride({1, 1, 1, 1})
+                                    .set_data_type(fp32));
+        };
+        auto stats = graph.tensor(fe::graph::Tensor_attributes()
+                                      .set_name("Stats")
+                                      .set_dim({b, h, s, 1})
+                                      .set_stride({h * s, s, 1, 1})
+                                      .set_data_type(fp32));
+        auto options =
+            fe::graph::SDPA_fp8_backward_attributes().set_causal_mask_bottom_right(true).set_attn_scale(0.125f);
+        if (with_mask) {
+            auto mask = graph.tensor(fe::graph::Tensor_attributes()
+                                         .set_name("dropout_mask")
+                                         .set_dim({b, h, s, s})
+                                         .set_stride({h * s * s, s * s, s, 1})
+                                         .set_data_type(fp32));
+            options.set_dropout(mask, scalar("dropout_scale"), scalar("dropout_scale_inv"));
+        }
+        auto outputs = graph.sdpa_fp8_backward(bhsd("Q"),
+                                               bhsd("K"),
+                                               bhsd("V"),
+                                               bhsd("O"),
+                                               bhsd("dO"),
+                                               stats,
+                                               scalar("descale_q"),
+                                               scalar("descale_k"),
+                                               scalar("descale_v"),
+                                               scalar("descale_o"),
+                                               scalar("descale_dO"),
+                                               scalar("descale_s"),
+                                               scalar("descale_dP"),
+                                               scalar("scale_s"),
+                                               scalar("scale_dQ"),
+                                               scalar("scale_dK"),
+                                               scalar("scale_dV"),
+                                               scalar("scale_dP"),
+                                               options);
+        for (int i = 0; i < 3; ++i) {
+            outputs[i]->set_output(true).set_dim({b, h, s, d}).set_stride({s * h * d, d, h * d, 1});
+        }
+        for (int i = 3; i < 7; ++i) {
+            outputs[i]->set_output(true).set_dim({1, 1, 1, 1}).set_stride({1, 1, 1, 1}).set_data_type(fp32);
+        }
+
+        auto status = graph.validate();
+        INFO(status.get_message());
+        if (with_mask) {
+            REQUIRE(status.get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED);
+            REQUIRE(status.get_message().find(id) != std::string::npos);
+        } else {
+            REQUIRE(status.is_good());
+        }
+    }
+}
+
+namespace {
+namespace fe       = cudnn_frontend;
+using EngineConfig = std::pair<int64_t, std::unordered_map<fe::KnobType_t, int64_t>>;
+
+enum class Gradients {
+    DENSE_FP8,              // unragged, FP8 gradients
+    RAGGED_HALF,            // ragged, gradients typed FP16
+    RAGGED_INHERITED_HALF,  // ragged, untyped gradients under an FP16 graph IO type, FP8 inputs typed explicitly
+};
+
+// The backend FP8 SDPA backward at D128, B1, H2, S512, causal, validated twice and lowered. A ragged graph takes
+// ragged Q/K/V/O/dO/dQ/dK/dV with a padding mask.
+std::unique_ptr<fe::graph::Graph>
+fp8_sdpa_backward_graph(cudnnHandle_t handle, bool deterministic, Gradients gradients) {
+    int64_t const b = 1, h = 2, s = 512, d = 128;
+    auto const fp32                  = fe::DataType_t::FLOAT;
+    bool const ragged_half_gradients = gradients != Gradients::DENSE_FP8;
+    bool const inherited             = gradients == Gradients::RAGGED_INHERITED_HALF;
+    auto graph                       = std::make_unique<fe::graph::Graph>();
+    graph->set_io_data_type(inherited ? fe::DataType_t::HALF : fe::DataType_t::FP8_E4M3)
+        .set_intermediate_data_type(fp32)
+        .set_compute_data_type(fp32);
+    auto int32 = [&](std::string const& name, int64_t n) {
+        return graph->tensor(fe::graph::Tensor_attributes()
+                                 .set_name(name)
+                                 .set_dim({n, 1, 1, 1})
+                                 .set_stride({1, 1, 1, 1})
+                                 .set_data_type(fe::DataType_t::INT32));
+    };
+    auto const ragged_offset = ragged_half_gradients ? int32("ragged_offset", b + 1) : nullptr;
+    auto bhsd                = [&](std::string const& name) {
+        auto t = graph->tensor(
+            fe::graph::Tensor_attributes().set_name(name).set_dim({b, h, s, d}).set_stride({s * h * d, d, h * d, 1}));
+        if (ragged_offset) t->set_ragged_offset(ragged_offset);
+        if (inherited) t->set_data_type(fe::DataType_t::FP8_E4M3);
+        return t;
+    };
+    auto scalar = [&](std::string const& name) {
+        return graph->tensor(fe::graph::Tensor_attributes()
+                                 .set_name(name)
+                                 .set_dim({1, 1, 1, 1})
+                                 .set_stride({1, 1, 1, 1})
+                                 .set_data_type(fp32));
+    };
+    auto stats   = graph->tensor(fe::graph::Tensor_attributes()
+                                   .set_name("Stats")
+                                   .set_dim({b, h, s, 1})
+                                   .set_stride({h * s, s, 1, 1})
+                                   .set_data_type(fp32));
+    auto options = fe::graph::SDPA_fp8_backward_attributes()
+                       .set_causal_mask(true)
+                       .set_attn_scale(0.125f)
+                       .set_deterministic_algorithm(deterministic);
+    if (ragged_half_gradients) {
+        options.set_padding_mask(true).set_seq_len_q(int32("seq_len_q", b)).set_seq_len_kv(int32("seq_len_kv", b));
+    }
+    auto outputs = graph->sdpa_fp8_backward(bhsd("Q"),
+                                            bhsd("K"),
+                                            bhsd("V"),
+                                            bhsd("O"),
+                                            bhsd("dO"),
+                                            stats,
+                                            scalar("descale_q"),
+                                            scalar("descale_k"),
+                                            scalar("descale_v"),
+                                            scalar("descale_o"),
+                                            scalar("descale_dO"),
+                                            scalar("descale_s"),
+                                            scalar("descale_dP"),
+                                            scalar("scale_s"),
+                                            scalar("scale_dQ"),
+                                            scalar("scale_dK"),
+                                            scalar("scale_dV"),
+                                            scalar("scale_dP"),
+                                            options);
+    for (int i = 0; i < 3; ++i) {
+        outputs[i]->set_output(true).set_dim({b, h, s, d}).set_stride({s * h * d, d, h * d, 1});
+        if (ragged_half_gradients) outputs[i]->set_ragged_offset(ragged_offset);
+        if (gradients == Gradients::RAGGED_HALF) outputs[i]->set_data_type(fe::DataType_t::HALF);
+    }
+    for (int i = 3; i < 7; ++i) {
+        outputs[i]->set_output(true).set_dim({1, 1, 1, 1}).set_stride({1, 1, 1, 1}).set_data_type(fp32);
+    }
+    REQUIRE(graph->validate().is_good());
+    REQUIRE(graph->validate().is_good());
+    REQUIRE(graph->build_operation_graph(handle).is_good());
+    return graph;
+}
+
+std::vector<EngineConfig>
+listed_configs(fe::graph::Graph& graph) {
+    std::vector<EngineConfig> configs;
+    for (int64_t i = 0; i < graph.get_execution_plan_count(); ++i) {
+        EngineConfig config;
+        REQUIRE(graph.get_engine_and_knobs_at_index(i, config.first, config.second).is_good());
+        configs.push_back(config);
+    }
+    return configs;
+}
+
+// The deterministic bprop config is the only one with STAGES 2.
+bool
+is_deterministic_config(EngineConfig const& config) {
+    auto const stages = config.second.find(fe::KnobType_t::STAGES);
+    return stages != config.second.end() && stages->second == 2;
+}
+}  // namespace
+
+TEST_CASE("SDPA FP8 backward revalidation and replay keep the caller's determinism request",
+          "[graph][sdpa][fp8][validate]") {
+    int device = 0;
+    REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+    cudaDeviceProp prop{};
+    REQUIRE(cudaGetDeviceProperties(&prop, device) == cudaSuccess);
+    if (prop.major != 10 || fe::detail::get_backend_version() < 91900) {
+        SKIP("the Blackwell deterministic FP8 backward config needs compute capability 10.x and cuDNN 9.19+");
+    }
+    cudnnHandle_t handle;
+    REQUIRE(cudnnCreate(&handle) == CUDNN_STATUS_SUCCESS);
+
+    // The heuristics offer their own config for the unragged D128 graph, so it stays a candidate unless the caller
+    // asked for determinism; validating twice must not turn the unset request into a deterministic one.
+    auto unset = fp8_sdpa_backward_graph(handle, false, Gradients::DENSE_FP8);
+    REQUIRE(unset->create_execution_plans({fe::HeurMode_t::A}).is_good());
+    auto const unset_configs        = listed_configs(*unset);
+    auto const deterministic_config = std::find_if(unset_configs.begin(), unset_configs.end(), is_deterministic_config);
+    auto const other_config = std::find_if_not(unset_configs.begin(), unset_configs.end(), is_deterministic_config);
+    INFO("plans listed for an unset request: " << unset_configs.size());
+    REQUIRE(deterministic_config != unset_configs.end());
+    REQUIRE(other_config != unset_configs.end());
+
+    // The other configs return a wrong ragged FP16 dQ (also when dQ takes FP16 from the graph IO type), so even an
+    // unset request lists only the deterministic one there.
+    for (auto const& [deterministic, gradients] : {std::make_pair(true, Gradients::DENSE_FP8),
+                                                   std::make_pair(false, Gradients::RAGGED_HALF),
+                                                   std::make_pair(false, Gradients::RAGGED_INHERITED_HALF)}) {
+        CAPTURE(deterministic, static_cast<int>(gradients));
+        auto graph = fp8_sdpa_backward_graph(handle, deterministic, gradients);
+        REQUIRE(graph->create_execution_plans({fe::HeurMode_t::A}).is_good());
+        auto const configs = listed_configs(*graph);
+        REQUIRE(!configs.empty());
+        for (auto const& config : configs) {
+            CHECK(is_deterministic_config(config));
+        }
+    }
+
+    // A saved (engine ID, knobs) tuple replayed on a graph passes the same admission.
+    auto replay = [&](bool deterministic, Gradients gradients, EngineConfig const& config) {
+        auto graph  = fp8_sdpa_backward_graph(handle, deterministic, gradients);
+        auto status = graph->create_execution_plan(config.first, config.second);
+        INFO(status.get_message());
+        return std::make_pair(status.get_code(), graph->get_execution_plan_count());
+    };
+    auto partial = *deterministic_config;
+    partial.second.erase(fe::KnobType_t::STAGES);
+
+    auto const accepted = std::make_pair(fe::error_code_t::OK, int64_t{1});
+    auto const refused  = std::make_pair(fe::error_code_t::GRAPH_NOT_SUPPORTED, int64_t{0});
+    CHECK(replay(false, Gradients::DENSE_FP8, *other_config) == accepted);
+    CHECK(replay(true, Gradients::DENSE_FP8, *deterministic_config) == accepted);
+    CHECK(replay(true, Gradients::DENSE_FP8, *other_config) == refused);
+    CHECK(replay(true, Gradients::DENSE_FP8, partial) == refused);
+    for (auto const gradients : {Gradients::RAGGED_HALF, Gradients::RAGGED_INHERITED_HALF}) {
+        CAPTURE(static_cast<int>(gradients));
+        CHECK(replay(false, gradients, *deterministic_config) == accepted);
+        CHECK(replay(false, gradients, *other_config) == refused);
+    }
+    cudnnDestroy(handle);
 }
 
 TEST_CASE("Rmsnorm forward without scale", "[graph][rmsnorm][validate]") {

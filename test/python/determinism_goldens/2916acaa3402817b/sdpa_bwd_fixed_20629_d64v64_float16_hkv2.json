@@ -1,0 +1,111 @@
+{
+  "inputs": {
+    "do": {
+      "dtype": "torch.float16",
+      "sha256": "b7119abc0ba0cea7d2e5a933c80649a8671bfface7da56fa2111c6c8950cc42a",
+      "shape": [
+        1,
+        4,
+        257,
+        64
+      ]
+    },
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "9b49f7f2c5f1644e89d3be64a3f30f9a2c4d472e0cd6f1036818f2c451d6e67d",
+      "shape": [
+        1,
+        2,
+        257,
+        64
+      ]
+    },
+    "o": {
+      "dtype": "torch.float16",
+      "sha256": "e43c5b73321122fe8cd50b503e82e1a05b170c6821023fd1c03886dc277c0464",
+      "shape": [
+        1,
+        4,
+        257,
+        64
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "1a33a9b80fdbd910ea1f96abb1a1bbfe3cd56d0e4c11a078d167b9d7b298d578",
+      "shape": [
+        1,
+        4,
+        257,
+        64
+      ]
+    },
+    "stats": {
+      "dtype": "torch.float32",
+      "sha256": "406a4587632d893382f924f9bdf4355c2b22b3052d70d31afe5b8283cf6f70a0",
+      "shape": [
+        1,
+        4,
+        257,
+        1
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "60ff91463d41c2a3ba1610ffd59003364362c759eb4d0937b096147a42efefbb",
+      "shape": [
+        1,
+        2,
+        257,
+        64
+      ]
+    }
+  },
+  "outputs": {
+    "dk": {
+      "dtype": "torch.float16",
+      "sha256": "fc9a0226c55c7c9d4ed31a5e00d574d5411e4b4dbee4f41b21b6598710b99841",
+      "shape": [
+        1,
+        2,
+        257,
+        64
+      ]
+    },
+    "dq": {
+      "dtype": "torch.float16",
+      "sha256": "e470d8e28cd6d0d098148db2c3906769389b6cec43373800efa6735573ffb6a0",
+      "shape": [
+        1,
+        4,
+        257,
+        64
+      ]
+    },
+    "dv": {
+      "dtype": "torch.float16",
+      "sha256": "bc0bae1aeca44781280684d77c6b1f386c72f67d867b60a69d71628e17e570f3",
+      "shape": [
+        1,
+        2,
+        257,
+        64
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13060,
+    "cudnn": 93000,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA Graphics Device",
+    "sm": [
+      10,
+      7
+    ],
+    "sm_count": 208,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}

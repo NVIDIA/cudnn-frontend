@@ -309,7 +309,9 @@ def test_grouped_gemm_quant_discrete_wrapper_cache_dynamic_m_smoke(request, monk
 @pytest.mark.L0
 @torch_fork_set_rng(seed=8)
 def test_grouped_gemm_quant_discrete_wrapper_cache_dynamic_m_row_scale(request, monkeypatch):
-    if torch.cuda.get_device_capability()[0] < 10:
+    from cudnn.tensor_adapter import has_tcgen05
+
+    if not has_tcgen05(torch.cuda.get_device_capability()[0]):
         pytest.skip("Requires SM100+ for grouped GEMM quant kernel.")
     if torch.cuda.get_device_capability() == (10, 7):
         pytest.skip("Row-scale fusion is not supported on SM107.")
@@ -556,7 +558,9 @@ def test_grouped_gemm_quant_discrete_wrapper_fp4_row_scale(request):
 @pytest.mark.parametrize("d_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
 @pytest.mark.parametrize("enable_bias", [False, True], ids=["no_bias", "bias"])
 def test_grouped_gemm_quant_discrete_wrapper_fp4_row_scale_small_k(d_dtype, enable_bias, request):
-    if torch.cuda.get_device_capability()[0] < 10:
+    from cudnn.tensor_adapter import has_tcgen05
+
+    if not has_tcgen05(torch.cuda.get_device_capability()[0]):
         pytest.skip("Requires SM100+ for grouped GEMM quant kernel.")
     if torch.cuda.get_device_capability() == (10, 7):
         pytest.skip("Row-scale fusion is not supported on SM107.")
@@ -725,7 +729,9 @@ def test_grouped_gemm_quant_wrapper_with_bias_sm100(use_dynamic_sched, request):
     except ImportError:
         pytest.skip("Environment not supported: cudnn optional dependencies not installed")
 
-    if torch.cuda.get_device_capability()[0] < 10:
+    from cudnn.tensor_adapter import has_tcgen05
+
+    if not has_tcgen05(torch.cuda.get_device_capability()[0]):
         pytest.skip("Requires SM100+ for grouped GEMM quant kernel.")
 
     cfg = grouped_gemm_quant_init(
@@ -1481,6 +1487,57 @@ def test_grouped_gemm_quant_single_group_runtime_offsets(request):
         input_mutator=invalidate_runtime_offset,
         use_single_group_runtime_offsets=True,
     )
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+@pytest.mark.parametrize(
+    "ab_dtype,d_dtype,sf_vec_size,sf_dtype,stages",
+    [
+        pytest.param(torch.float8_e4m3fn, torch.float8_e4m3fn, 32, torch.float8_e8m0fnu, (9, 0, 2), id="mxfp8_e4m3_d"),
+        pytest.param(torch.float4_e2m1fn_x2, torch.float32, 16, torch.float8_e4m3fn, (7, 1, 2), id="nvfp4_fp32_d"),
+        pytest.param(torch.float4_e2m1fn_x2, torch.bfloat16, 16, torch.float8_e4m3fn, (8, 0, 2), id="nvfp4_bf16_d"),
+    ],
+)
+def test_grouped_gemm_quant_rubin_without_c_stages(ab_dtype, d_dtype, sf_vec_size, sf_dtype, stages, request, monkeypatch):
+    """SM107: the API's quant kernel stores no C.  The C stages' shared memory goes to the A/B stages where that adds a
+    whole one, or else, where the layout with C has a single D stage, to D stages, over 16 or more K tiles, and the
+    outputs match the reference.  Stages (A/B, C, D) at 256x256:
+    - MXFP8 with E4M3 D and SFD: (9, 0, 2) instead of (8, 2, 6).
+    - NVFP4 with FP32 D: unchanged (7, 1, 2), since dropping C adds no A/B stage and the layout has 2 D stages.
+    - NVFP4 with BF16 D: (8, 0, 2) instead of (8, 1, 1)."""
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("The SM107 (Rubin) quant kernel only")
+    from cudnn.gemm.cutedsl.grouped.quant import api as grouped_gemm_quant_api
+
+    traced = []
+    kernel_class = grouped_gemm_quant_api._get_rubin_kernel()
+
+    class RecordedKernel(kernel_class):
+        """Records the stages of each kernel the API traces (they are set while tracing)."""
+
+        def _setup_attributes(self):
+            super()._setup_attributes()
+            traced.append((self.generate_c, self.num_ab_stage, self.num_c_stage, self.num_d_stage))
+
+    monkeypatch.setattr(grouped_gemm_quant_api, "_get_rubin_kernel", lambda: RecordedKernel)
+    _test_grouped_gemm_quant_compile_execute(
+        ab_dtype=ab_dtype,
+        c_dtype=torch.bfloat16,
+        d_dtype=d_dtype,
+        cd_major="n",
+        acc_dtype=torch.float32,
+        mma_tiler_mn=(256, 256),
+        cluster_shape_mn=(2, 1),
+        sf_vec_size=sf_vec_size,
+        sf_dtype=sf_dtype,
+        vector_f32=True,
+        discrete_col_sfd=False,
+        request=request,
+        cfg_overrides={"k": 4096},
+        use_dynamic_sched=True,
+    )
+    assert traced == [(False, *stages)]
 
 
 def _test_grouped_gemm_quant_discrete_wrapper(

@@ -144,6 +144,7 @@ def test_the_switch_is_recorded_on_every_stage_resolves_by_part_and_declines_the
         _Case(16, 1, (100,), seed=1, blk_kw=dict(use_pdl=True, kv_cache_dtype=torch.float8_e4m3fn))
 
 
+@pytest.mark.cpu_only_test
 def test_auto_and_the_explicit_switch_answer_for_one_domain_on_the_measured_part(monkeypatch):
     """With the device read patched to the measured part, AUTO resolves True ONLY where an explicit True is served: the two readings of
     the knob answer for one domain.  Pools declared in the activation dtype (``kv_cache_dtype=torch.bfloat16``, the ``None`` spelling)
@@ -415,7 +416,7 @@ def test_the_decode_step_is_bitwise_with_and_without_pdl_on_cc_10_0(decl, group,
     off = _case(group, s_q, pdl=False, **kw)
     on = _case(group, s_q, pdl=True, **kw)
     assert on.route_readback() == off.route_readback() and _stage_names(on) == _stage_names(off)
-    assert on.route_readback()["template"] == DECODE_TILE and on.route_readback()["file"].endswith("/sm100/decode_d256_f16.py")
+    assert on.route_readback()["template"] == DECODE_TILE and on.route_readback()["file"].endswith("/sm100/d256_f16_swap_ab/kernel.py")
     assert on.blk.use_pdl is True and on.blk._sdpa.use_pdl is True and "sdpa" in on.blk.pdl_stages and off.blk.use_pdl is False
     a = off.run().clone()
     b = on.run().clone()

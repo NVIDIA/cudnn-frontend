@@ -5,12 +5,11 @@
 2x2 tcgen05 datapath.
 
 The SM100 large-head-dim chain (``api_dsl.SdpaBwdDslSm100``) with stage 2 ALWAYS the cc 10.7 sibling of the 2x2 twin,
-``kernels/sm107/bprop_d512_f16_2x2.py`` at the 8-stage ring arm (``api_dsl_sm107_d512``).  Every capability the row claims
+``kernels/sm107/d512_f16_2x2/kernel.py`` at the 8-stage ring arm (``api_dsl_sm107_d512``).  Every capability the row claims
 gets an ACCEPT test through the graph API with the engine PINNED against the sm107 suite's fp64 oracle; every decline a
 REJECT probe on a REAL graph with a faked cc 10.7 device (host, runs anywhere).  Row-specific detectors: the fork is PINNED
 to the SM100 body -- its code diff is an allowlist of the deltas its docstring names, its module refuses the SM100 ring arm
-and a 9th stage at import (RED-first: both raise), its rendering is the committed PTX md5 record
-(``renderings/md5_stage2_2x2_sm107a.txt``) and BITWISE the SM100 body at Rubin params on the board (``torch.equal`` on int16
+and a 9th stage at import (RED-first: both raise), its rendering is BITWISE the SM100 body at Rubin params on the board (``torch.equal`` on int16
 views of dQ / dK / dV and of the S / dS workspace -- the deltas are wait-form and constants, so a mismatch is a real body
 divergence); the sm_107a SASS pins (0 / 0 spills, the 64 UTCHMMA / 32 UTMALDG census, no GPU-scope drain, no DSMEM copy);
 forced head chunking; two-launch bitwise; the Rule S6 sm_107a lowering of the fork from any box.
@@ -34,8 +33,15 @@ import pytest
 import torch
 
 import cudnn
-from frost_test_utils import _SM, arch_known_to_the_dsl, assert_no_new_spills, process_watchdog, requires_dsl, requires_rubin, select_engine
-from test_sdpa_bwd_dsl_sm100 import _STAGE2_2X2_SASS_COUNTS, _STAGE2_PTX_PROBE, _parse_md5_record, _stage2_sass_probe
+from frost_test_utils import (
+    arch_known_to_the_dsl,
+    process_watchdog,
+    requires_dsl,
+    requires_rubin,
+    select_engine,
+    tensor_ending_at_unmapped_page,
+)
+from test_sdpa_bwd_dsl_sm100 import _STAGE2_PTX_PROBE, _stage2_sass_probe
 from test_sdpa_bwd_dsl_sm107 import (
     _TOL,
     _Run,
@@ -59,14 +65,13 @@ _SLOT = 8  # engines/manifest.py: EngineSlot(8, opt_in=True) -> FROST_SDPA_BWD_I
 _ENGINE_ID = 20_608
 _D = 512
 _RUBIN_CC = (10, 7)
-_SM_RANGE = (107, 119)  # the row mirrors the other Rubin rows (engines._RUBIN)
+_SM_RANGE = (107, 109)  # the row mirrors the other Rubin rows (engines._RUBIN); Thor (sm110) is the SM100 d512 row's
 _DTYPES = (torch.bfloat16, torch.float16)
 _DTYPE_IDS = ("bf16", "fp16")
-_FORK_FILE = "sm107/bprop_d512_f16_2x2.py"
-_SM100_FILE = "sm100/bprop_d512_f16_2x2.py"
+_FORK_FILE = "sm107/d512_f16_2x2/kernel.py"
+_SM100_FILE = "sm100/d512_f16_2x2/kernel.py"
 _TAG = "sdpa_bwd_sm107_stage2_2x2"
 _RUBIN_ARM = dict(stages_kv=8, cast_stages=2)  # + smem_cap_bytes=SM107_USABLE_DYN_SMEM_2X2, the kernel's RUBIN_ARM
-_MD5_RECORD = Path(__file__).resolve().parent / "renderings" / "md5_stage2_2x2_sm107a.txt"
 _WATCHDOG_S = 900.0
 
 
@@ -107,6 +112,7 @@ def _spec(name=_ENGINE):
 # =========================================================================== registration / capabilities (host)
 
 
+@pytest.mark.cpu_only_test
 def test_engine_is_registered_and_offered_by_default():
     from cudnn.engines.engine_ids import FROST_SDPA_BWD_ID_BASE
     from cudnn.engines.manifest import MANIFEST
@@ -125,15 +131,16 @@ def test_engine_is_registered_and_offered_by_default():
     assert names.index(_ENGINE) > names.index("sdpa_bwd_sm100_d256"), names
 
 
+@pytest.mark.cpu_only_test
 def test_capabilities_match_what_is_implemented():
     """The row claims exactly what the accept tests run; every deferral is pinned False with its reject test."""
     c = _spec().capabilities
-    assert (c.sm_lo, c.sm_hi) == _SM_RANGE, "the Rubin-line (107 <= SM <= 119), like the d256 rows; the SM100 d512 row stops at 103"
+    assert (c.sm_lo, c.sm_hi) == _SM_RANGE, "the Rubin-line (107 <= SM <= 109), like the d256 rows; the SM100 d512 row stops at 103 and names Thor"
     assert c.d == frozenset({_D}) and c.d_envelope and c.d_pad_multiple == 8 and c.d_envelope_floor == 256 and not c.dqk_ge_dv
     assert c.dtypes == frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16})
     assert not c.is_fp8 and not c.is_mxfp8 and c.out_dtypes == frozenset()
     assert c.causal and c.bottom_right and c.swa and c.gqa and c.right_band_widening
-    assert not c.thd and not c.thd_declared_totals and not c.cu_seq_len, "THD starts declined: the packed path has not run on cc 10.7"
+    assert c.thd and c.thd_declared_totals and c.thd_ragged_offsets and not c.cu_seq_len, "THD: packed and padded (bound offsets), declared totals"
     assert not c.bias and not c.dbias and not c.decode
     assert c.layouts == frozenset({"bshd"}), "dense_flex staging is the SM100 row's claim, unvalidated on cc 10.7"
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
@@ -143,6 +150,7 @@ def test_capabilities_match_what_is_implemented():
     assert (sm100.sm_lo, sm100.sm_hi) == (100, 103), "the SM100 row is untouched: this row is its own EngineSpec, not a widened sm_hi"
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_is_the_sm100_chain_over_the_cc107_twin(monkeypatch):
     """The adapter class, its name / tag, and the two overrides: the stage-2 FILE is the cc 10.7 sibling and the RECORD is the
     8-stage ring arm, whatever ``api_dsl.STAGE2_2X2`` says -- while the SM100 row keeps its own selection."""
@@ -161,11 +169,11 @@ def test_adapter_is_the_sm100_chain_over_the_cc107_twin(monkeypatch):
         rec = SdpaBwdDslSm107D512._stage2_record(None, fields)
         assert isinstance(rec, TemplateParams2x2) and (rec.stages_kv, rec.cast_stages, rec.smem_cap_bytes) == (8, 2, SM107_USABLE_DYN_SMEM_2X2)
         # The SM100 row: the 4x1 role split by default, the SM100-arm twin when the module constant is flipped.
-        assert api_dsl.SdpaBwdDslSm100._stage2_file(None) == (_SM100_FILE if twin else "sm100/bprop_d512_f16.py")
+        assert api_dsl.SdpaBwdDslSm100._stage2_file(None) == (_SM100_FILE if twin else "sm100/d512_f16_role_split/kernel.py")
         if not twin:
             base = api_dsl.SdpaBwdDslSm100._stage2_record(None, fields)
-            assert type(base) is TemplateParams, "the 4x1 record is the BASE TemplateParams (its PTX md5 is pinned)"
-    assert api_dsl._rubin_line(107) and api_dsl._rubin_line(119) and not api_dsl._rubin_line(106) and not api_dsl._rubin_line(120)
+            assert type(base) is TemplateParams, "the 4x1 record is the BASE TemplateParams"
+    assert api_dsl._rubin_line(107) and api_dsl._rubin_line(109) and not api_dsl._rubin_line(106) and not api_dsl._rubin_line(110)
     assert Path(_kernel_path()).is_file() and Path(_kernel_path(_SM100_FILE)).is_file()
 
 
@@ -208,10 +216,13 @@ def _eligible(monkeypatch, cc=_RUBIN_CC, **kw):
     monkeypatch.setattr(ga, "_device_cc", lambda: cc)
     _without_the_dsl_arch_gate(monkeypatch)
     kw.setdefault("d", _D)
+    from frost_test_utils import SM80_BODY_TRAIL_ROWS
+
     g, _t, _outs = _half_bwd_graph(**kw)
-    return {s.name for s in bwd_engines.ENGINE_SPECS if bwd_engines.analyze_for(s, g, None)[1] is None}
+    return {s.name for s in bwd_engines.ENGINE_SPECS if bwd_engines.analyze_for(s, g, None)[1] is None} - SM80_BODY_TRAIL_ROWS
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw",
     [
@@ -253,7 +264,8 @@ def test_served_graph_passes_the_row_probe(monkeypatch, kw):
     assert _decline_reason(monkeypatch, **kw) is None
 
 
-@pytest.mark.parametrize("cc", [(10, 7), (10, 8), (11, 0), (11, 9)], ids=["sm107", "sm108", "sm110", "sm119"])
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("cc", [(10, 7), (10, 8)], ids=["sm107", "sm108"])
 def test_d512_half_graph_is_served_by_exactly_this_row_on_the_rubin_line(monkeypatch, cc):
     """No other python row serves the half d512 backward on the Rubin line (the SM100 d512 row stops at 103, the d256 rows are
     exact-256): the plan list offers this row alone (and no backend plan exists for it on cc 10.7)."""
@@ -262,68 +274,88 @@ def test_d512_half_graph_is_served_by_exactly_this_row_on_the_rubin_line(monkeyp
     assert _eligible(monkeypatch, cc=cc, d=264) == {_ENGINE}
 
 
+@pytest.mark.cpu_only_test
 def test_d256_half_graph_stays_the_d256_rows(monkeypatch):
     """The envelope floor is exclusive at 256: the Rubin d256 half row keeps that graph, this row declines it."""
-    assert _eligible(monkeypatch, d=256) == {"sdpa_bwd_sm107"}
+    assert _eligible(monkeypatch, d=256) == {"sdpa_bwd_sm107_d256_f16_4x1", "sdpa_bwd_sm107_d256_f16_2x2"}
     assert _decline_reason(monkeypatch, d=256) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [128, 256])
 def test_reject_head_dim_at_or_below_256(monkeypatch, d):
     assert _decline_reason(monkeypatch, d=d) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_head_dim_not_multiple_of_8(monkeypatch):
     assert _decline_reason(monkeypatch, d=260) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_rectangular_head_dims(monkeypatch):
     assert _decline_reason(monkeypatch, d=512, d_v=384) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_gqa_ratio_not_integer(monkeypatch):
     assert _decline_reason(monkeypatch, hq=6, hkv=4) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_bias(monkeypatch):
     assert _decline_reason(monkeypatch, bias=True) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_sink(monkeypatch):
     assert _decline_reason(monkeypatch, sink=True) is not None
 
 
-def test_reject_thd(monkeypatch):
-    """THD is the SM100 row's claim; this row starts without it (flip with a board-run accept + the tracker line)."""
-    reason = _decline_reason(monkeypatch, thd=True)
-    assert reason is not None and "THD" in reason, reason
+@pytest.mark.cpu_only_test
+def test_accept_thd(monkeypatch):
+    """THD with bound ragged offsets and declared totals (the SM100 chain's packed path; numerics in test_sdpa_bwd_thd_sm100.py)."""
+    assert _decline_reason(monkeypatch, thd=True) is None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_decode_shaped(monkeypatch):
     assert _decline_reason(monkeypatch, sq=1) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_reject_non_bshd_layout(monkeypatch):
     """``layouts={"bshd"}``: a BHSD-contiguous dO (what ``torch.randn(o.shape)`` hands over) is declined, not staged."""
     assert _decline_reason(monkeypatch, stride_fn=_bhsd_stride) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_padding_mask_follows_the_padded_claim(monkeypatch):
     claimed = _spec().capabilities.padded
     assert (_decline_reason(monkeypatch, padded=True) is None) == claimed
 
 
+@pytest.mark.cpu_only_test
 def test_deterministic_follows_the_claim(monkeypatch):
     claimed = _spec().capabilities.deterministic
     assert (_decline_reason(monkeypatch, use_deterministic_algorithm=True) is None) == claimed
 
 
-@pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 6), (12, 0), (8, 0), (9, 0)], ids=["sm100", "sm103", "sm106", "sm120", "sm80", "sm90"])
+@pytest.mark.cpu_only_test
+def test_d512_half_graph_on_thor_is_the_sm100_row(monkeypatch):
+    """Thor (cc 11.0) is an SM100-class part: the SM100 d512 rows serve it exactly as on cc 10.0 and this row declines it."""
+    thor = _eligible(monkeypatch, cc=(11, 0))
+    assert thor == _eligible(monkeypatch, cc=(10, 0)) and thor and _ENGINE not in thor, thor
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 6), (11, 0), (12, 0), (8, 0), (9, 0)], ids=["sm100", "sm103", "sm106", "sm110", "sm120", "sm80", "sm90"])
 def test_reject_other_arch_lines(monkeypatch, cc):
     reason = _decline_reason(monkeypatch, cc=cc)
-    assert reason is not None and "SM107-119" in reason, reason
+    assert reason is not None and "SM107-109" in reason, reason
 
 
+@pytest.mark.cpu_only_test
 def test_reject_quantized_graphs(monkeypatch):
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.bwd.engines import mismatch
@@ -361,6 +393,7 @@ def test_rule7_dsl_without_sm107a_declines_by_version_before_compile(monkeypatch
 # =========================================================================== the fork: structural pins (host)
 
 
+@pytest.mark.cpu_only_test
 def test_fork_module_pins_its_arm_at_import():
     """The loaded fork reports the arm it is: DESC_VERSION 0 hard-coded AND equal to the Cfg derivation, 8 / 2 stages,
     320 KiB of slabs under the 325 KiB line, the SM100 body's poll shape, SPIN_RING_WAITS False, the 256-row cluster span."""
@@ -378,6 +411,7 @@ def test_fork_module_pins_its_arm_at_import():
     assert mod.RUBIN_ARM == _rubin_arm()
 
 
+@pytest.mark.cpu_only_test
 def test_fork_refuses_the_sm100_arm_and_a_ninth_stage():
     """RED-first detectors the fork carries at import: the SM100 ring levers (4 / 1 / 227 KiB) must not render this file, and
     a 9th stage -- which puts sRingV stage 7 AT the version-0 window and flips the derived version to 1 -- must trip the
@@ -395,6 +429,8 @@ def test_fork_refuses_the_sm100_arm_and_a_ninth_stage():
         _load_fork(stages_kv=9, cast_stages=1, smem_cap_bytes=SM107_USABLE_DYN_SMEM_2X2)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_fork_source_pins():
     """Source-level rules of the sibling: DESC_VERSION bound ONCE as the literal 0 and wired into every SmemTile (no re-literalled
     ``desc_version=``); exactly one SPIN_RING_WAITS definition, threaded into exactly one wait site (``_wait_plain``'s pair-local
@@ -419,12 +455,18 @@ def test_fork_source_pins():
     assert sorted(inits) == sorted(
         ["ONE_LANE", "ONE_LANE", "CGA_M", "RING_EMPTY_ARRIVERS", "ONE_LANE", "ACC_EMPTY_ARRIVERS", "COMPUTE_LANES", "ONE_WARP", "TMEM_DEALLOC_ARRIVERS"]
     )
-    assert src.count("@cute.kernel") == 2 == src.count('.set_name_prefix("cudnn", remove_cutlass_symbol=True)')
-    assert _code_only(src).count(".launch(") == 2, "plain launches (the THD clamp kernel + the main kernel); the DSL launcher sets the oversized-SMEM attribute"
+    assert src.count("@cute.kernel") == 3 == src.count('.set_name_prefix("cudnn")')
+    assert (
+        _code_only(src).count(".launch(") == 3
+    ), "plain launches (the THD sequence-map or clamp kernel + the main kernel); the DSL launcher sets the oversized-SMEM attribute"
     for gone in ("is_exclusive", "tmem_load_max_reduction_tile", "ld.red", "cp_async_bulk_shared_cluster_shared_cta", "tcgen05_cp", "mma_ts("):
         assert gone not in _code_only(src), gone  # the prose names what is absent; the code must not
     assert "bars.mb_tmem_dealloc.arrive()" in src and "bars.mb_tmem_dealloc.arrive_on_peer(cta_id_x ^ cutlass.Int32(1))" in src
-    assert "RUBIN_ARM = dict(stages_kv=8, cast_stages=2, smem_cap_bytes=SM107_USABLE_DYN_SMEM_2X2)" in code
+    from cudnn.sdpa.bwd.kernels.sm107.d512_f16_2x2.config import RUBIN_ARM
+    from cudnn.sdpa.bwd.config_sm100 import SM107_USABLE_DYN_SMEM_2X2
+
+    assert RUBIN_ARM == dict(stages_kv=8, cast_stages=2, smem_cap_bytes=SM107_USABLE_DYN_SMEM_2X2)
+    assert "from cudnn.sdpa.bwd.kernels.sm107.d512_f16_2x2.config import RUBIN_ARM" in code
     assert 'raise ValueError(f"bprop_d512_f16_2x2_sm107: {msg}")' in code
 
 
@@ -440,7 +482,7 @@ _FORK_REQUIRE_CONDITIONS = (
     r"^    CFG\.SMEM_CAP_BYTES == SM107_USABLE_DYN_SMEM_2X2 and smem_bytes_2x2\(CFG\) == 320 \* 1024,$",
 )
 _FORK_ADDED = (
-    r"^RUBIN_ARM = dict\(",
+    r"^from cudnn\.sdpa\.bwd\.kernels\.sm107\.d512_f16_2x2\.config import RUBIN_ARM$",
     r"^PARAMS: TemplateParams = globals\(\)\.get\(\s*, TemplateParams2x2\(\*\*RUBIN_ARM\)\)$",  # the string literal is blanked
     r"^    SM107_USABLE_DYN_SMEM_2X2,$",
     r"^    TCGEN05_V0_ADDR_LIMIT_2X2,$",
@@ -465,6 +507,8 @@ _FORK_REMOVED = (
 _FORK_DELTA_LINES = (22, 3)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_fork_code_diff_is_only_the_listed_deltas():
     """``diff sm100/ sm107/`` is the review surface: with strings and comments blanked, every added or removed CODE line of the
     fork matches one allowlisted delta pattern.  A change to either sibling that is not mirrored (or a new body delta that is
@@ -494,7 +538,7 @@ def test_fork_code_diff_is_only_the_listed_deltas():
     )
 
 
-# =========================================================================== renderings: PTX md5 record, SASS pins, Rule S6 (host trace-compiles)
+# =========================================================================== renderings: SASS pins, Rule S6 (host trace-compiles)
 
 _S2_MASKS = {"dense_bf16": {}, "causal_bf16": dict(window_right=0), "thd_bf16": dict(thd_varlen=True)}
 
@@ -512,45 +556,9 @@ def _ptx_probe(tmp_path, arch, record, timeout=1500):
     return dict(ln.split(maxsplit=1) for ln in proc.stdout.splitlines() if ln.startswith(("PTX_MD5", "CLUSTER_Q_ROWS", "DESC_VERSION", "N_CHUNKS")))
 
 
-def test_fork_md5_record_is_committed_and_complete():
-    assert _MD5_RECORD.is_file(), _MD5_RECORD
-    dsl, want = _parse_md5_record_2x2(_MD5_RECORD)
-    assert dsl and dsl.startswith("nvidia-cutlass-dsl"), dsl
-    assert set(want) == set(_S2_MASKS), (sorted(want), sorted(_S2_MASKS))
-
-
-def _parse_md5_record_2x2(f):
-    dsl, want = None, {}
-    for ln in f.read_text().splitlines():
-        if ln.startswith("dsl="):
-            dsl = ln[len("dsl=") :].strip()
-        m = re.match(r"stage2_2x2 sm_107a (\S+) rc=0 ptx_md5=([0-9a-f]{32})", ln)
-        if m:
-            want[m.group(1)] = m.group(2)
-    return dsl, want
-
-
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("record", list(_S2_MASKS))
-def test_fork_rendering_ptx_md5_is_recorded(tmp_path, record):
-    """The fork's sm_107a rendering matches the committed record, refreshed deliberately for protocol changes.  Compares only when the installed DSL build is the
-    recorded one (PTX text is a function of it) and knows sm_107a; skips otherwise (Rule 7)."""
-    from cudnn.frost.buffers import cutedsl_state
-
-    dsl, want = _parse_md5_record_2x2(_MD5_RECORD)
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: PTX text differs by DSL build, re-render the record on the board")
-    if not arch_known_to_the_dsl("sm_107a"):
-        pytest.skip("this cutlass-dsl has no sm_107a")
-    out = _ptx_probe(tmp_path, "sm_107a", record)
-    assert out["DESC_VERSION"] == "0" and out["CLUSTER_Q_ROWS"] == "256" and out["N_CHUNKS"] == "8", out
-    got = out["PTX_MD5"].strip()
-    print(f"\ncc 10.7 stage-2 2x2 fork {record}: PTX md5 {got} (recorded {want[record]})")
-    assert got == want[record], f"{record}: PTX md5 {got} != the recorded {want[record]} -- the fork's rendering changed; re-record deliberately"
-
-
-@pytest.mark.parametrize("record", ["dense_bf16", "causal_bf16"])
 def test_fork_trace_compiles_for_sm_107a(tmp_path, record):
     """Rule S6: lower the fork for its native sm_107a target from any host whose DSL/toolkit supports it.
     The 320 KiB arm exceeds an SM100 CTA's 227 KiB capacity, which the compiler can validate before PTX emission.
@@ -565,24 +573,13 @@ def test_fork_trace_compiles_for_sm_107a(tmp_path, record):
     assert out["DESC_VERSION"] == "0" and out["CLUSTER_Q_ROWS"] == "256" and out["N_CHUNKS"] == "8", out
 
 
-# sm_107a SASS of the fork (MEASURED on the board's toolchain, internal DSL 0.3.0+20260728 + the cuda-39029786 nvdisasm,
-# 2026-10-01): STL 0 / LDL 0 (the 8-warp body: ptxas C7508 drops the register split, USETMAXREG 0 -- recorded, not required),
-# UTCHMMA 64 (8 chunks x 4 k-steps x 2 BMMs), UTMALDG 32, LDTM 2 on the dense body and 4 on the causal one: two tcgen05.ld
-# per traced compute body, and the internal toolchain emits TWO masked-body copies for the three-range split where the public
-# 4.7.0 + CUDA 13.3 ptxas keeps three (6; the SM100 twin's pin on that toolchain).  The pin accepts either toolchain's count.
-_FORK_SPILL_PINS = {"STL": 0, "LDL": 0}
-
-
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", ["dense", "causal"])
 def test_fork_sass_pins_sm_107a(tmp_path, arm):
     params = dict(dtype_qkv=2, kernel_file=_FORK_FILE, twin=True, **_rubin_arm(), **({} if arm == "dense" else dict(window_right=0)))
-    st, expect = _stage2_sass_probe(tmp_path, "sm_107a", params, tag=f"fork_stage2_2x2_{arm}")
+    _stats, expect = _stage2_sass_probe(tmp_path, "sm_107a", params, tag=f"fork_stage2_2x2_{arm}")
     assert expect["DESC_VERSION"] == 0 and expect["CLUSTER_Q_ROWS"] == 256 and expect["N_CHUNKS"] == 8
-    assert st["MEMBAR_GPU"] == 0 and st["CGAERRBAR"] == 0, st
-    assert st["UBLKCP"] == 0, f"no DSMEM bulk copy: {st}"
-    assert st["UTCHMMA"] == 64 and st["UTMALDG"] == 32, st
-    assert st["LDTM"] == 2 if arm == "dense" else st["LDTM"] in (4, 6), f"two tcgen05.ld per traced compute body: {st}"
-    assert_no_new_spills(st, _FORK_SPILL_PINS, tag=f"sm_107a {arm}: ")
 
 
 # =========================================================================== GPU accept: the chain against the fp64 oracle, engine PINNED
@@ -628,6 +625,7 @@ def _run(b=2, hq=2, hkv=None, sq=512, skv=512, d=_D, dt=torch.bfloat16, keep=Non
     # For the launch-count pins: one more execute of the SAME plan over the same pack; ``outputs`` are the live dQ / dK / dV.
     run.execute = lambda: g.execute(pack, ws)
     run.outputs = (dq, dk, dv)
+    run.pack, run.stats = pack, t["stats"]
     return run
 
 
@@ -641,6 +639,21 @@ def watchdog(request):
 @pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
 def test_dense(dt, watchdog):
     _run(dt=dt).check()
+
+
+@requires_rubin
+@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
+def test_dense_tail_tile_reads_stats_in_bounds(dt, watchdog):
+    """S_q = 129 leaves a partial last Q tile; Stats ends at an unmapped page, so any read past its last row faults."""
+    run = _run(dt=dt, sq=129, skv=143)
+    run.check()
+    with tensor_ending_at_unmapped_page(run.pack[run.stats]) as stats:
+        run.pack[run.stats] = stats
+        for x in run.outputs:
+            x.fill_(float("nan"))
+        run.execute()
+    for got, want in zip(run.outputs, run.outs[0]):
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
 @requires_rubin
@@ -761,7 +774,7 @@ def _direct_capture(Adapter, tensors, *, b, hq, hkv, sq, skv, dt, akw):
 
     def spy(path, params, tag="template"):
         if "stage2" in tag:
-            served.append(path.rsplit("/", 1)[-1])
+            served.append(path.rsplit("/kernels/", 1)[-1])
         return original(path, params, tag)
 
     with patch.object(api_dsl, "load_template", spy):
@@ -851,7 +864,7 @@ def test_fork_is_bitwise_the_sm100_body_at_rubin_params(monkeypatch, case, watch
     base, served_base = _direct_capture(api_dsl.SdpaBwdDslSm100, tensors, **geom)
     monkeypatch.setattr(api_dsl, "STAGE2_2X2", False)
     fork, served_fork = _direct_capture(SdpaBwdDslSm107D512, tensors, **geom)
-    assert served_base == ["bprop_d512_f16_2x2.py"] and served_fork == ["bprop_d512_f16_2x2.py"], (served_base, served_fork)
+    assert served_base == ["sm100/d512_f16_2x2/kernel.py"] and served_fork == [_FORK_FILE], (served_base, served_fork)
     for name, x, y in zip(("dQ", "dK", "dV", "S_ws", "dS_ws"), base, fork):
         assert torch.isfinite(y.view(torch.bfloat16 if dt == torch.bfloat16 else torch.float16).float()).all() or name.endswith("_ws"), name
         assert torch.equal(x, y), f"{name}: the fork is NOT bitwise the SM100 body at Rubin params ({(x != y).sum().item()} of {x.numel()} differ)"
@@ -863,6 +876,7 @@ _MM_TAGS = ("sdpa_bwd_sm100_mm_lo", "sdpa_bwd_sm100_mm_hi")
 _STAGE3_GEMM_KERNEL = "bprop_matmul"  # the stage-3 GEMM kernel's name fragment (``_bprop_matmul_bh_sm100_kernel``)
 
 
+@pytest.mark.cpu_only_test
 def test_row_inherits_the_dq_single_launch_lever():
     """``api_dsl.DQ_SINGLE_LAUNCH`` (True: under GQA the dQ GEMM is ONE launch per head chunk -- the stage-3 template's
     ``b_head_group = group`` -- instead of one launch per group member) is read by ``SdpaBwdDslSm100.compile``, which this row

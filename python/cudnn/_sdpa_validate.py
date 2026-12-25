@@ -49,8 +49,8 @@ virtual O_v would surface as a bare ``ValueError`` out of planning
 (``create_execution_plans`` catches only the typed declines).  The native
 validator turns that into the typed not-supported with the fix in the message.
 Scope: the family's validator runs whenever a python SDPA engine is OFFERED
-(the SM100/SM107/SM120/SM90 f16 forward rows, the SM100 per-tensor FP8 and SM107 MXFP8 forward rows and
-the SM100 d512 backward row by default, the others with
+(the SM100/SM107/SM120/SM90 f16 forward rows, the SM100/SM107/SM120 per-tensor FP8 and SM107/SM120 MXFP8
+forward rows, and the SM100 d512 backward row by default, the others with
 ``CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1``), on EVERY arch with such an engine
 -- not only where a row serves the tail -- so the tail validates natively there
 and the backend's own verdict on it is deferred to planning, as for every
@@ -103,6 +103,13 @@ def _check_dim_stride(node, port: str, t: Any) -> None:
         raise ValueError(f"The stride for {port} is invalid")
     if t.get_stride()[3] != 1:
         raise _not_supported("The stride for the last dimension corresponding to the embedding size per head should be 1 for " + port)
+
+
+def _causal_alignment_error(params: dict) -> Optional[str]:
+    """Reject contradictory legacy and band mask spellings before normalization."""
+    if params.get("use_causal_mask") and getattr(params.get("diagonal_alignment"), "name", None) == "BOTTOM_RIGHT":
+        return "use_causal_mask=True requires diagonal_alignment=TOP_LEFT; " "use use_causal_mask_bottom_right=True for bottom-right causal masking"
+    return None
 
 
 def _diagonal(params: dict) -> tuple:
@@ -203,6 +210,9 @@ def _validate_gate_tail(tail: GateTail) -> None:
 
 def validate_node(node) -> None:
     """Validate one SDPA-family node, raising with classic error semantics."""
+    error = _causal_alignment_error(node.params)
+    if error is not None:
+        raise RuntimeError(error)
     if node.node_type in _FWD_TYPES:
         _validate_forward(node)
     elif node.node_type in _BWD_TYPES:
@@ -442,3 +452,40 @@ def _validate_backward(node) -> None:
     if node.node_type == NodeType.SDPA_BWD:
         if (d_qk % 8 != 0) or (d_v % 8 != 0):
             raise _not_supported("hidden_dim should be multiple of 8")
+    if node.node_type == NodeType.SDPA_MXFP8_BWD:
+        _validate_mxfp8_bwd_descales(node, q, k, v, s_q, s_kv)
+
+
+def _validate_mxfp8_bwd_descales(node, q, k, v, s_q, s_kv) -> None:
+    """The seven backward descales (``sdpa_fp8_bwd.h``): E8M0, F8_128x4, leading dims of their operand, and the block
+    axis.  ``descale_v`` is V's ROWWISE (along-d) scale, ``[b, h_v, >= s_kv, >= ceil(d_v / 32)]``: dP = dO V^T contracts
+    over d.  The forward's columnwise V scale has too few rows and would be read as along-d scales."""
+    cdiv32 = lambda n: (n + 31) // 32  # noqa: E731
+    b, h_q, h_k, h_v = q.get_dim()[0], q.get_dim()[1], k.get_dim()[1], v.get_dim()[1]
+    d_qk, d_v = q.get_dim()[3], v.get_dim()[3]
+    for port, cap, base, h, need, what in (
+        ("descale_q", "Descale_Q", "Q", h_q, {3: cdiv32(d_qk)}, "d_scale"),
+        ("descale_q_T", "Descale_Q_T", "Q", h_q, {2: cdiv32(s_q)}, "s_scale"),
+        ("descale_k", "Descale_K", "K", h_k, {3: cdiv32(d_qk)}, "d_scale"),
+        ("descale_k_T", "Descale_K_T", "K", h_k, {2: cdiv32(s_kv)}, "s_scale"),
+        ("descale_v", "Descale_V", "V", h_v, {2: s_kv, 3: cdiv32(d_v)}, None),
+        ("descale_dO", "Descale_dO", "dO", h_q, {3: cdiv32(d_v)}, "d_scale"),
+        ("descale_dO_T", "Descale_dO_T", "dO", h_q, {2: cdiv32(s_q)}, "s_scale"),
+    ):
+        t = node.inputs.get(port)
+        if t is None:
+            raise ValueError(f"{node.name}: MXFP8 SDPA requires {port}")
+        if _dtype_name(t) != "FP8_E8M0":
+            raise ValueError(f"MXFP8 SDPA requires {cap} to have FP8_E8M0 data type")
+        if getattr(t.get_reordering_type(), "name", None) != "F8_128x4":
+            raise ValueError(f"MXFP8 SDPA requires {cap} to have F8_128x4 reordering")
+        dim = t.get_dim()
+        if dim[0] != b or dim[1] != h:
+            raise ValueError(f"MXFP8 SDPA: {cap} batch/head dimensions must match {base}")
+        if any(dim[axis] < n for axis, n in need.items()):
+            if what is None:
+                raise ValueError(
+                    f"MXFP8 SDPA: Descale_V must be the rowwise (along-d) scale of V, dims >= [b, h_v, {s_kv}, {cdiv32(d_v)}] "
+                    "(the forward's columnwise V scale does not serve the backward)"
+                )
+            raise ValueError(f"MXFP8 SDPA: {cap} {what} dimension too small (expected >= {next(iter(need.values()))})")

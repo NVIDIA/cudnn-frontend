@@ -124,7 +124,7 @@ def compute_ref_backward(q_fp8, q_t_fp8, k_fp8, k_t_fp8, v_fp8, o_f16, dO_f16, d
                          sf_q_ref, sf_q_t_ref, sf_k_ref, sf_k_t_ref, sf_v_ref, sf_dO_ref, sf_dO_t_ref,
                          torch_itype=torch.float8_e4m3fn, torch_otype=torch.bfloat16,
                          left_bound=None, right_bound=None, diag_align=None, sink_token=None,
-                         stats=None, quantize_ds=True, padding=None, delta=None):
+                         stats=None, quantize_ds=True, padding=None, delta=None, quantize_p=True):
     """
     Compute backward pass reference for MXFP8 SDPA.
 
@@ -166,6 +166,10 @@ def compute_ref_backward(q_fp8, q_t_fp8, k_fp8, k_t_fp8, v_fp8, o_f16, dO_f16, d
 
     Anything else is refused (``ValueError``): the policy is numerics-changing and must be
     spelled, never inferred.
+
+    ``quantize_p`` (appended, default True = the E4M3 P into dV): False keeps P in fp32.  With
+    ``quantize_ds=False`` too, this is the same arithmetic with unrounded intermediates: the
+    ``exact`` anchor of ``fp8.assert_lp_grad``'s norm layer.
     """
     b, h_q, s_q, d_qk = q_fp8.shape
     _, h_k, s_kv, _ = k_fp8.shape
@@ -212,6 +216,7 @@ def compute_ref_backward(q_fp8, q_t_fp8, k_fp8, k_t_fp8, v_fp8, o_f16, dO_f16, d
 
     from .mxfp8 import quantize_to_mxfp8
     _log2e = math.log2(math.e)
+    scale_log2e = torch.tensor(attn_scale * _log2e, dtype=torch.float32, device=device)
 
     dQ = torch.zeros((b, h_q, s_q, d_qk), dtype=torch.float32, device=device)
     dK = torch.zeros((b, h_k, s_kv, d_qk), dtype=torch.float32, device=device)
@@ -232,14 +237,24 @@ def compute_ref_backward(q_fp8, q_t_fp8, k_fp8, k_t_fp8, v_fp8, o_f16, dO_f16, d
         # torch.pow(2, x) rather than torch.exp2: exp2 on fp32 CUDA tensors of ANY
         # size raises "CUDA driver error: invalid argument" on some torch nightlies
         # (seen on 2.14.0.dev20260710+cu130); exp/pow/log2 are unaffected.
+        # The kernel forms the exponent with one FFMA, i.e. one rounding to FP32; evaluating it
+        # in FP32 here rounds twice (product, then difference) and moves P by a few ulp, enough
+        # to flip P*256 ~ 248.0 (the E4M3 midpoint between 240 and 256) on rows with P near 1:
+        # bprop.mxfp8.dense test169 on SM103 lost 0.19 in one dV element that way. Evaluate the
+        # exponent in FP64 and round it once, AFTER rounding the scalar multiplier and the
+        # separately computed Stats * log2(e) term to FP32, as the kernel does.
         if stats is not None:
-            p = torch.pow(2.0, s_raw * (attn_scale * _log2e) - lse * _log2e).nan_to_num().float()
+            lse_log2e = lse * _log2e
+            x = (s_raw.double() * scale_log2e.double() - lse_log2e.double()).float()
+            p = torch.pow(2.0, x).nan_to_num().float()
         else:
             p = torch.exp(s_raw * attn_scale - lse).nan_to_num().float()
 
+        # A masked score is -inf: scaled by a negative attn_scale it would read +inf, so masked cells are zeroed on P.
+        p = p.masked_fill(torch.isneginf(s_raw), 0.0)
         if mask.q_row_mask is not None:
             p = p.masked_fill(mask.q_row_mask, 0.0)
-        p_fp8 = (p * 256.0).to(torch_itype).float() * (1.0 / 256.0)
+        p_fp8 = (p * 256.0).to(torch_itype).float() * (1.0 / 256.0) if quantize_p else p
 
         # dO @ V -> dP
         dP = _qk(dO_dq, v_dq[:, :, start:end, :], h_v)

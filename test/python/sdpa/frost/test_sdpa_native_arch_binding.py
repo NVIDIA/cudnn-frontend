@@ -20,6 +20,7 @@ _WIDTHS = [(128, 128), (192, 128), (256, 256), (512, 512)]
 _ARCH_WIDTHS = [(cc, dq, dv) for cc in ((10, 3), (10, 7)) for dq, dv in _WIDTHS] + [((10, 3), 64, 64)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dq,dv", _WIDTHS)
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 def test_sm107_native_matches_actual_host_abi_and_rebinds(dq, dv, dtype):
@@ -33,6 +34,7 @@ def test_sm107_native_matches_actual_host_abi_and_rebinds(dq, dv, dtype):
     assert len(frames) == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("hnd", [False, True])
@@ -47,6 +49,7 @@ def test_sm107_paged_d128_matches_actual_host_abi(dtype, hnd):
     assert len(frames) == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("slot", ["q_ptr", "lse_ptr", "seq_q_lens_addr", "problem_size", "stream"])
 def test_missing_required_host_argument_still_rejects(slot):
     s, _, _, _ = _prefill_fixture(256, 256, False, 1, "bfloat16", arch="sm107")
@@ -57,11 +60,18 @@ def test_missing_required_host_argument_still_rejects(slot):
         cudnn._pybind_module._SdpaDenseBinder(s)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
-def test_sm107_dense_only_host_cannot_bind_paged_plan():
+@pytest.mark.parametrize("slot", ["block_table_ptr", "table_strides"])
+def test_sm107_dense_only_host_cannot_bind_paged_plan(slot):
     s, _, _, _ = _prefill_fixture(256, 256, False, 1, "bfloat16", arch="sm107")
+    # The shared host now also serves paged D128. Model a host missing a
+    # required page-table argument instead of assuming this flavor lacks it.
+    pos = s.order.index(slot)
+    s.order.pop(pos)
+    s.template.pop(pos)
     s.paged = True
-    with pytest.raises(ValueError, match="no argument block_table_ptr"):
+    with pytest.raises(ValueError, match="no argument " + slot):
         cudnn._pybind_module._SdpaDenseBinder(s)
 
 
@@ -115,6 +125,7 @@ def test_sm103_native_decode_physical_wide_tables(d, monkeypatch, request):
     _graph(True, d, 1, "bfloat16", monkeypatch, request, splits=4, wide_tables=True, cc=(10, 3))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dq,dv", [(128, 128), (192, 128)])
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 def test_sm107_native_split_matches_new_host_abi(dq, dv, dtype):

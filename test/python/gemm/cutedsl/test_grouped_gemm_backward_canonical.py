@@ -87,10 +87,6 @@ def test_dglu_canonical_matches_legacy(request, b_major, flat_sf):
 
 @torch_fork_set_rng(seed=0)
 def test_dglu_canonical_deterministic_dprob(request):
-    from cudnn.api_base import is_sm107_device
-
-    if is_sm107_device():
-        pytest.skip("deterministic dprob is implemented only for the SM100 kernel, not Rubin")
     cfg, inputs = dswiglu_case(request)
     legacy = run_dglu(cfg, inputs, canonical=False, b_major="n", deterministic=True)
     canonical = run_dglu(cfg, inputs, canonical=True, b_major="n", flat_sf=True, deterministic=True)
@@ -203,12 +199,13 @@ def test_wgrad_flat_scale_factors(monkeypatch, recipe):
 
 
 @torch_fork_set_rng(seed=0)
-def test_wgrad_rejects_malformed_flat_scale_factors(monkeypatch):
+@pytest.mark.parametrize("recipe", [{}, NVFP4_WGRAD], ids=["mxfp8", "nvfp4"])
+def test_wgrad_rejects_malformed_flat_scale_factors(monkeypatch, recipe):
     from cudnn.gemm.cutedsl.grouped.wgrad import api
 
     monkeypatch.setattr(api, "_cache_of_GroupedGemmWgradSm100Objects", {})
     monkeypatch.setattr(api, "_wgrad_wrapper_memo", {})
-    inputs = wgrad_inputs([256, 384])
+    inputs = wgrad_inputs([256, 384], **recipe)
     sfa, sfb = inputs["sfa_tensor"].reshape(-1), inputs["sfb_tensor"].reshape(-1)
 
     def strided(sf):

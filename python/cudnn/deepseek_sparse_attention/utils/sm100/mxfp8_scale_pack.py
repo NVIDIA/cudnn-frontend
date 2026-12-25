@@ -129,7 +129,7 @@ def _pack_kernel(
                 target[dst_base + m1 * _ATOM_COLS + k0] = value
 
 
-_pack_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_pack_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -208,7 +208,7 @@ def _pack_qk_bshd_kernel(
                 k_target[dst_base + m1 * _ATOM_COLS + k0] = value
 
 
-_pack_qk_bshd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_pack_qk_bshd_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -374,7 +374,7 @@ def _launch_pack(
         return
     if layout in (_Q_THD, _K_THD):
         if cu_seqlens is None or cu_seqlens_scale_padded is None:
-            raise ValueError("THD MXFP8/MXFP4 scale packing requires logical and padded cu_seqlens")
+            raise ValueError("THD MXFP8/MXFP4/NVFP4 scale packing requires logical and padded cu_seqlens")
         num_sequences = cu_seqlens.numel() - 1
     else:
         # Non-THD specializations compile the dead pointers out.

@@ -37,13 +37,15 @@ def workspace_regions(api, *, symbolic=False):
     n_seq, max_sq = b, launch_bounds(api)[0]
     if api.thd:
         b, sq, skv = 1, (-1 if symbolic else api._t_q_cap), (-2 if symbolic else api._t_kv_cap)
-    qtile = 64  # Both shipped native pipelines use a 64-row Q tile.
+    geometry = dict(getattr(api, "_native_template_overrides", ()))
+    qtile = geometry.get("tile_q", 64)
+    grad_splits = geometry.get("grad_dim_splits", 1)
     shapes = (
         (b, h, sq, dq) if api._use_d64 else (b, sq, h, dq),
         (b, h, sq),
         (b, skv, h, dq) if h != hk or (api.thd and api.dk_desc.shape[-1] % 8) else None,
         (b, skv, h, dv) if h != hk or (api.thd and api.dv_desc.shape[-1] % 8) else None,
-        ((-3,) if api.thd and symbolic else (n_seq * h * ((max_sq + qtile - 1) // qtile),)) if api.deterministic else None,
+        ((-3,) if api.thd and symbolic else (n_seq * h * grad_splits * ((max_sq + qtile - 1) // qtile),)) if api.deterministic else None,
         (api._bias_batch, h, sq, skv) if api._has_bias else None,
         (h,) if api.sink_desc is not None else None,
         (THD_META_WORDS(n_seq),) if api.thd else None,
@@ -136,7 +138,7 @@ def _zero_packed(dq_acc: cute.Tensor, sem: Optional[cute.Tensor], dsink: Optiona
         i += cutlass.Int64(blocks) * 256
 
 
-_zero_packed.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_zero_packed.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -162,7 +164,7 @@ def _zero_regions(workspace: cute.Pointer, regions: cutlass.Constexpr, max_words
         i += cutlass.Int64(blocks) * 256
 
 
-_zero_regions.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_zero_regions.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -184,7 +186,7 @@ def _copy_aux(
             sink_out.iterator[i] = sink_acc.iterator[i]
 
 
-_copy_aux.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_copy_aux.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -263,7 +265,7 @@ def host(
     skv, hk, dim_v = k.shape[1], k.shape[2], v.shape[3]
     if cutlass.const_expr(params.thd_varlen):
         dq_acc, dot, dk_partial, dv_partial, sem, dbias_acc, dsink_acc, meta, org = _packed_workspace(
-            workspace, regions, t_q, t_kv, n_seq * h * ((max_sq + 63) // 64), dtype
+            workspace, regions, t_q, t_kv, n_seq * h * params.grad_dim_splits * ((max_sq + params.tile_q - 1) // params.tile_q), dtype
         )
         if cutlass.const_expr(dk_partial is not None):
             dk_work = dk_partial
@@ -320,6 +322,8 @@ def host(
         d64_module._unpermute_host(dq_acc, dq, d, dtype, n_q, stream)
     else:
         mask = (MASK_CAUSAL if params.is_causal else MASK_NONE) | (MASK_SWA if params.has_swa else 0) | (MASK_PADDED if params.has_seq_kv_lens else 0)
+        from cudnn.sdpa.bwd.config_sm80 import resolved_levers
+
         module._bprop_host(
             q,
             k,
@@ -344,8 +348,7 @@ def host(
             params.tile_kv,
             params.tile_q,
             params.warps_per_sg,
-            1 if params.d_qk >= 256 else 2,
-            params.d_qk <= 128,
+            *resolved_levers(params),
             dtype,
             mask,
             swa_window,
@@ -379,6 +382,7 @@ def host(
             cutlass.Int32((max_skv + params.tile_kv - 1) // params.tile_kv if params.thd_varlen else 0),
             cutlass.Int32(n_seq if params.thd_varlen else 0),
             stream,
+            params.grad_dim_splits,
         )
         if cutlass.const_expr(params.thd_varlen):
             out_dq, out_dv = dq.shape[-1], dv.shape[-1]
@@ -399,7 +403,11 @@ def host(
                             part, out, cu_k, dim_in, dim_out, h, hk, dtype, cutlass.Int32(n_seq), cutlass.Int32(skv * hk * dim_out), stream
                         )
         else:
-            module._cast_host(dq_acc, dq, dtype, cutlass.Int32(b * sq * h * d // 2), stream)
+            gate_q = params.has_seq_q_lens or sq % params.tile_q != 0
+            if cutlass.const_expr(module.dq_acc_tile_major(resolved_levers(params)[1], params.has_rope, gate_q)):
+                module._unpermute_dq_host(dq_acc, dq, dtype, params.d_qk, params.tile_q, params.warps_per_sg, params.grad_dim_splits, stream)
+            else:
+                module._cast_host(dq_acc, dq, dtype, cutlass.Int32(b * sq * h * d // 2), stream)
             if cutlass.const_expr(h != hk):
                 module._dkv_reduce_host(dk_work, dk, d, h, hk, dtype, cutlass.Int32(b * skv * hk * d), stream)
                 module._dkv_reduce_host(dv_work, dv, dim_v, h, hk, dtype, cutlass.Int32(b * skv * hk * dim_v), stream)

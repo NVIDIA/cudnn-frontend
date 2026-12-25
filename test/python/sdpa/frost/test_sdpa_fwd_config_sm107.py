@@ -63,6 +63,7 @@ def _sparse(**over):
 # ---------------------------------------------------------------------------- the accepting record, value by value
 
 
+@pytest.mark.cpu_only_test
 def test_sparse_record_pins_the_header_tables():
     """The ONE-column-group (16-warp) record at 24/2, top_k 512 -- `softmax_groups=1`, the pre-split body and the A/B base: every number the
     kernel header's tables quote for it (the DEFAULT record is the two-group one, pinned by test_sparse_split_config_is_twenty_warps_at_96_registers)."""
@@ -116,6 +117,7 @@ def test_sparse_record_pins_the_header_tables():
     assert (tma.QK_ITERS, tma.VO_ITERS, tma.QK_GRANU_ELEMS, tma.VO_GRANU_ELEMS) == (4, 4, 64, 64)
 
 
+@pytest.mark.cpu_only_test
 def test_sparse_smem_layout_is_the_header_table():
     """Declaration order = address order, descriptor-read operands first; sKV[2] at 152 KiB keeps the version-0 descriptor."""
     cfg, _ = make_cfg_d256_sparse(_sparse())
@@ -143,6 +145,7 @@ def test_sparse_smem_layout_is_the_header_table():
     assert padded == 272 and 16 + padded + 2 * 8 * 4 == 352 <= 512
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("g, q_tx", [(6, 3072), (12, 6144), (16, 8192), (1, 512)])
 def test_sparse_q_and_gate_tx_are_the_box_bytes(g, q_tx):
     """One token per item: Q_BOX_ROWS = G, and the two expect_tx values are G x 512 B -- 8192 only when G fills the 16-row tile.
@@ -154,6 +157,7 @@ def test_sparse_q_and_gate_tx_are_the_box_bytes(g, q_tx):
     assert cfg.Q_TX_BYTES <= cfg.Q_SLOT_BYTES == 8192
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "top_k, ids_tx, slot, tiles, total", [(512, 2048, 2112, 17, 226688), (256, 1024, 1088, 9, 224640), (64, 256, 320, 3, 223104), (4, 16, 80, 1, 222624)]
 )
@@ -166,6 +170,7 @@ def test_sparse_top_k_drives_every_ids_byte_count(top_k, ids_tx, slot, tiles, to
     assert cfg.SMEM_TOTAL_BYTES == total and cfg.DESC_VERSION == 0
 
 
+@pytest.mark.cpu_only_test
 def test_sparse_fallback_config_is_twelve_warps():
     """``gather_warps=4``: the named fallback -- 12 warps, 168 entry registers, every arriver count re-derived, the split balanced
     on ITS pool (2016), the same SMEM table."""
@@ -182,11 +187,13 @@ def test_sparse_fallback_config_is_twelve_warps():
             make_cfg_d256_sparse(_sparse(), gather_warps=bad)
 
 
+@pytest.mark.cpu_only_test
 def test_sparse_entry_regs_is_the_launch_pool():
     assert (sparse_entry_regs(16), sparse_entry_regs(12), sparse_entry_regs(8), sparse_entry_regs(6)) == (128, 168, 255, 255)
     assert sparse_entry_regs(20) == 96, "the 20-warp softmax-split population: floor(65536 / 640 / 8) x 8"
 
 
+@pytest.mark.cpu_only_test
 def test_sparse_split_config_is_twenty_warps_at_96_registers():
     """``softmax_groups=2`` (the softmax SPLIT): TWO 4-warp column groups of 8 columns -> 20 warps, 96 entry registers,
     every softmax-fired arrival count re-derived (256 lanes, 16 list readers, 18 scheduler creditors, the 288-thread TMEM hand-off, the
@@ -228,12 +235,14 @@ def test_sparse_split_config_is_twenty_warps_at_96_registers():
         make_cfg_d256_sparse(_sparse(qsa_softmax_groups=3))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", [BF16, FP16])
 def test_sparse_accepts_both_half_dtypes(dtype):
     cfg, _ = make_cfg_d256_sparse(_sparse(dtype_qkv=dtype))
     assert cfg.DTYPE_QKV == cfg.DTYPE_O == dtype and cfg.BPE == 2
 
 
+@pytest.mark.cpu_only_test
 def test_sparse_accepts_the_padding_and_stats_fields():
     cfg, _ = make_cfg_d256_sparse(_sparse(seq_kv_lens_present=True, seq_q_lens_present=False, stats_log2=True))
     assert (cfg.SEQ_KV_LENS_PRESENT, cfg.SEQ_Q_LENS_PRESENT, cfg.STATS_LOG2, cfg.MASK_FLAGS) == (
@@ -247,6 +256,7 @@ def test_sparse_accepts_the_padding_and_stats_fields():
 # ---------------------------------------------------------------------------- the TemplateParams-level declines (RED)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over, pattern",
     [
@@ -272,7 +282,10 @@ def test_sparse_accepts_the_padding_and_stats_fields():
         (dict(lpt_head_group=2), "other kernels' specializations"),
         (dict(sched_policy=1), "sched_policy must be NATURAL"),
         (dict(paged_kv=True, page_size=6, seq_kv_lens_present=True), "multiple of 4"),
-        (dict(thd_varlen=True, paged_kv=True, page_size=16, seq_kv_lens_present=True), "THD x paged is not served"),  # both arms wired, never together
+        (
+            dict(thd_varlen=True, paged_kv=True, page_size=16, seq_kv_lens_present=True),
+            "THD x paged is not served",
+        ),  # the TOP-LEFT composition: no serving meaning (the triple with bottom_right builds -- the GREEN cell below)
         (dict(seq_q_lens_present=True), "SEQ_Q_LENS_PRESENT requires SEQ_KV_LENS_PRESENT"),
         (dict(qsa_block_topk=2), "multiple of 4 in"),
         (dict(qsa_block_topk=516), "multiple of 4 in"),
@@ -320,6 +333,7 @@ _ACCEPT_ROW_OF = {
 }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("page_size", [16, 64, 48])
 @pytest.mark.parametrize("kv_lens_declared", [True, False], ids=["kv-lens-declared", "kv-lens-forced"])
 def test_sparse_accepts_the_paged_arm(page_size, kv_lens_declared):
@@ -336,6 +350,7 @@ def test_sparse_accepts_the_paged_arm(page_size, kv_lens_declared):
     _validate_cfg_d256_sparse(cfg)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kv_lens_declared", [True, False], ids=["kv-lens-declared", "kv-lens-forced"])
 def test_sparse_accepts_the_thd_arm(kv_lens_declared):
     """The thd_varlen arm's accept row (the wired arm; its decline row above skips): THD_VARLEN carried, SEQ_KV_LENS_PRESENT FORCED
@@ -350,6 +365,7 @@ def test_sparse_accepts_the_thd_arm(kv_lens_declared):
     _validate_cfg_d256_sparse(cfg)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("composition", ["alone", "thd", "paged"])
 def test_sparse_accepts_the_gate_arm(composition):
     """The epilogue_gate arm's accept row (the wired arm; its decline row above skips): EPILOGUE_GATE carried, GATE_TX_BYTES the
@@ -377,6 +393,7 @@ def test_sparse_accepts_the_gate_arm(composition):
     _validate_cfg_d256_sparse(cfg)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("split", [1, 2, 4, 17])
 def test_sparse_accepts_the_decode_form_arms(split):
     """The decode form's accept row (the three wired arms; their decline rows above skip): BOTTOM_RIGHT, LIST_PER_SEQUENCE and SPLIT_KV
@@ -397,6 +414,7 @@ def test_sparse_accepts_the_decode_form_arms(split):
     assert (paged.SPLIT_KV, paged.PAGED_KV, paged.PAGE_SIZE, paged.SEQ_KV_LENS_PRESENT) == (split, 1, 16, 1)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over, pattern",
     [
@@ -405,15 +423,47 @@ def test_sparse_accepts_the_decode_form_arms(split):
         (dict(split_kv=2, thd_varlen=True), "split_kv > 1 under THD"),
         (dict(qsa_list_per_sequence=True, bottom_right=True, thd_varlen=True), "list_per_sequence under THD"),
         (dict(qsa_list_per_sequence=True), "list_per_sequence requires BOTTOM_RIGHT"),
-        (dict(bottom_right=True, thd_varlen=True), "bottom_right under THD"),
+        (dict(bottom_right=True, thd_varlen=True), "bottom_right under THD"),  # on the DENSE packed form; over PAGED pools the triple builds (below)
     ],
 )
 def test_sparse_decode_form_arms_refuse_their_unserved_compositions(over, pattern):
     """The decode form's arms against each other at the factory (the adapter declines each by name first; this is the backstop):
-    a split past the item's tile count, the kernel's own gate under a split (the gate rides the combine), any of the three under
-    THD, the shared list without the bottom-right anchor."""
+    a split past the item's tile count, the kernel's own gate under a split (the gate rides the combine), the split and the shared list
+    under THD, bottom_right under THD on the DENSE packed form, the shared list without the bottom-right anchor."""
     with pytest.raises(ValueError, match=pattern):
         make_cfg_d256_sparse(_sparse(**over))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("gate", [False, True], ids=["ungated", "gated"])
+@pytest.mark.parametrize("page_size", [16, 32, 64, 128])
+def test_sparse_thd_paged_bottom_right_composition_builds(gate, page_size):
+    """THD x PAGED x BOTTOM_RIGHT (2026-10-30, the record's ``thd_paged_kv``): the packed EXTEND form over the pools -- the two pair
+    predicates admit exactly the TRIPLE (THD x paged on the top-left diagonal and bottom_right under THD on the dense packed form stay
+    refused above): the factory builds it, gated and ungated, with the per-sequence KV lengths forced, no split and no shared list, and
+    changes no other field of the record; the validator passes it, and turns RED again when either composing arm is dropped from the
+    built record."""
+    over = dict(thd_varlen=True, paged_kv=True, page_size=page_size, bottom_right=True, epilogue_gate=gate)
+    cfg, _ = make_cfg_d256_sparse(_sparse(**over))
+    assert (cfg.THD_VARLEN, cfg.PAGED_KV, cfg.PAGE_SIZE, cfg.BOTTOM_RIGHT, cfg.SEQ_KV_LENS_PRESENT, cfg.SPLIT_KV, cfg.LIST_PER_SEQUENCE, cfg.EPILOGUE_GATE) == (
+        1,
+        1,
+        page_size,
+        1,
+        1,
+        1,
+        0,
+        int(gate),
+    )
+    dense, _ = make_cfg_d256_sparse(_sparse(epilogue_gate=gate))
+    assert (
+        dataclasses.replace(cfg, THD_VARLEN=0, PAGED_KV=0, PAGE_SIZE=0, BOTTOM_RIGHT=0, SEQ_KV_LENS_PRESENT=0) == dense
+    ), "the composition changes no other field"
+    _validate_cfg_d256_sparse(cfg)
+    with pytest.raises(ValueError, match="THD x paged is not served"):
+        _validate_cfg_d256_sparse(dataclasses.replace(cfg, BOTTOM_RIGHT=0))
+    with pytest.raises(ValueError, match="bottom_right under THD is not served"):
+        _validate_cfg_d256_sparse(dataclasses.replace(cfg, PAGED_KV=0, PAGE_SIZE=0))
 
 
 # ---------------------------------------------------------------------------- the validator, predicate by predicate (RED on a replaced field)
@@ -500,12 +550,16 @@ _RED_ROWS = [
     (dict(LIST_PER_SEQUENCE=1), "list_per_sequence requires BOTTOM_RIGHT"),
     (dict(BOTTOM_RIGHT=1, THD_VARLEN=1, SEQ_KV_LENS_PRESENT=1), "bottom_right under THD is not served"),
     (dict(THD_VARLEN=1), "force SEQ_KV_LENS_PRESENT=1"),
-    (dict(THD_VARLEN=1, PAGED_KV=1, PAGE_SIZE=16, SEQ_KV_LENS_PRESENT=1), "THD x paged is not served"),  # both wired arms, never in one record
+    (
+        dict(THD_VARLEN=1, PAGED_KV=1, PAGE_SIZE=16, SEQ_KV_LENS_PRESENT=1),
+        "THD x paged is not served",
+    ),  # the TOP-LEFT composition; with BOTTOM_RIGHT=1 the record is the served triple
     (dict(SEQ_Q_LENS_PRESENT=1), "SEQ_Q_LENS_PRESENT requires SEQ_KV_LENS_PRESENT"),
     (dict(SCHEDULER_POLICY=1), "NATURAL in v1"),
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("bad, pattern", _RED_ROWS)
 def test_sparse_validator_raises_on_each_claim(bad, pattern):
     """RED side of every predicate: a config whose claim no longer holds raises with the message naming the failure's look."""
@@ -514,6 +568,7 @@ def test_sparse_validator_raises_on_each_claim(bad, pattern):
         _validate_cfg_d256_sparse(dataclasses.replace(cfg, **bad))
 
 
+@pytest.mark.cpu_only_test
 def test_sparse_validator_green_on_the_record_and_on_a_consistent_depth_4():
     """GREEN side: the factory's own records pass, and a depth-4 record whose SMEM claims were re-derived (oversized carveout,
     desc version from the layout) passes too -- the levers are expressible, just not the default."""
@@ -542,6 +597,7 @@ _TRIPWIRES = (
 )
 
 
+@pytest.mark.cpu_only_test
 def test_every_validator_predicate_is_reached_by_a_red_row_or_is_an_enumerated_tripwire(monkeypatch):
     """The "one RED row per predicate" claim, enforced in-module: for every row of _RED_ROWS the FIRST failing predicate's message
     matches the row's pattern, the first-failing predicates cover every predicate of the table except the enumerated tripwires, and
@@ -578,6 +634,7 @@ def _layout_with(moved_starts):
     return moved
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "move, pattern",
     [
@@ -595,6 +652,7 @@ def test_sparse_validator_alignment_tripwires_fire_on_a_misaligned_layout(monkey
         _validate_cfg_d256_sparse(cfg)
 
 
+@pytest.mark.cpu_only_test
 def test_sparse_validator_box_fits_the_slot_is_implied_and_live(monkeypatch):
     """The third tripwire: Q_TX / GATE_TX <= Q_SLOT can never be the FIRST failure (Q_BOX_ROWS == QH_PER_KH <= N_Q pins the box at or
     under the 8 KiB slot, and an oversized Q_TX_BYTES is reported by the box-bytes rule first).  Pinned two ways: the implication over
@@ -613,13 +671,14 @@ def test_sparse_validator_box_fits_the_slot_is_implied_and_live(monkeypatch):
 # ---------------------------------------------------------------------------- TemplateParams: appended, inert, declined by the dense factories
 
 
+@pytest.mark.cpu_only_test
 def test_index_list_fields_are_appended_with_inert_defaults():
     names = [f.name for f in dataclasses.fields(TemplateParams)]
     index_list = ["qsa_block_topk", "qsa_block_size", "qsa_include_open_block", "qsa_list_per_sequence", "qsa_softmax_groups"]
     start = names.index("qsa_block_topk")
     assert names[start : start + 5] == index_list, "append-only: the four index-list fields + the softmax-split knob stay contiguous, in landing order"
     # Later tuning and storage fields remain appended in their landing order.
-    assert names[start + 5 :] == [
+    assert names[start + 5 : names.index("dtype_kv") + 1] == [
         "bias_mode",
         "kv_mask_form",
         "tile_n",
@@ -638,6 +697,8 @@ def test_index_list_fields_are_appended_with_inert_defaults():
     )
     d = TemplateParams()
     assert d.dtype_kv == -1  # Inherit the Q dtype unless mixed KV is requested.
+    # The sdpa_mxfp8 op attribute causal_exclude_own_block is appended after dtype_kv and defaults off.
+    assert names[names.index("dtype_kv") + 1] == "causal_exclude_own_block" and d.causal_exclude_own_block == 0
     assert (d.qsa_block_topk, d.qsa_block_size, d.qsa_include_open_block, d.qsa_list_per_sequence, d.qsa_softmax_groups) == (0, 0, True, False, 0)
 
 
@@ -661,6 +722,7 @@ _DENSE_CASES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, factory, kw", _DENSE_CASES, ids=[c[0] for c in _DENSE_CASES])
 def test_every_dense_config_is_unchanged_by_the_inert_defaults(name, factory, kw):
     """Every existing forward factory renders the SAME record whether the four fields are left to their defaults or passed
@@ -671,6 +733,7 @@ def test_every_dense_config_is_unchanged_by_the_inert_defaults(name, factory, kw
     assert plain == explicit
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, factory, kw", _DENSE_CASES, ids=[c[0] for c in _DENSE_CASES])
 def test_every_dense_config_declines_an_index_list_record(name, factory, kw):
     """A dense template must never consume an index-list record -- it would read K/V densely and silently ignore the list."""
@@ -683,6 +746,8 @@ def test_every_dense_config_declines_an_index_list_record(name, factory, kw):
 # ---------------------------------------------------------------------------- the kernel file: prologue pins and the one-helper invariant
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_sparse_kernel_prologue_takes_its_geometry_from_the_config():
     """The module's CFG comes from make_cfg_d256_sparse, DESC_VERSION is the config's derived value (never a literal) and the ring
     spin constant is a module literal -- the conventions every Rubin kernel's source pins rely on."""
@@ -723,6 +788,8 @@ def _n_tiles_bindings(tree: ast.AST):
     return out
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_item_bounds_is_the_only_n_tiles_source_in_the_kernel():
     """``n_tiles`` (with ``count`` / ``has_open`` / ``dead``) comes from ONE pure helper called by every role over the same inputs; a
     second source (a count word staged through SMEM, a role-local recomputation) is a disagreement between roles = an unreachable or
@@ -749,6 +816,7 @@ def test_item_bounds_is_the_only_n_tiles_source_in_the_kernel():
     assert all(a or b for _, a, b in _n_tiles_bindings(ok))
 
 
+@pytest.mark.cpu_only_test
 def test_sparse_factory_signature_is_append_only():
     """``make_cfg_d256_sparse(params, *, gather_warps=8)``: the positional record first, the warp-population switch keyword-only."""
     sig = inspect.signature(make_cfg_d256_sparse)
@@ -758,6 +826,7 @@ def test_sparse_factory_signature_is_append_only():
     assert params[2].name == "softmax_groups" and params[2].kind is inspect.Parameter.KEYWORD_ONLY and params[2].default == 0, "appended after gather_warps"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("s_kv", [129, 192, 257, 2048])
 @pytest.mark.parametrize("dtype_name", ["FP8_E4M3", "FP8_E5M2"])
 def test_fp8_d64_narrow_tile_keeps_graph_defaults(s_kv, dtype_name, monkeypatch):
@@ -768,7 +837,7 @@ def test_fp8_d64_narrow_tile_keeps_graph_defaults(s_kv, dtype_name, monkeypatch)
     from cudnn.sdpa.fwd import engines, heuristics
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
-    name = "sdpa_fwd_prefill_sm107_fp8"
+    name = "sdpa_fwd_sm107_d128_fp8_multi_q"
     facts = SdpaGraphFacts(
         b=1,
         h_q=4,
@@ -793,6 +862,7 @@ def test_fp8_d64_narrow_tile_keeps_graph_defaults(s_kv, dtype_name, monkeypatch)
         assert all(plan.knobs.tile_n == 128 for plan in plans), (kind, plans)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", [0, 1])
 @pytest.mark.parametrize("cga", [1, 2])
 def test_fp8_narrow_tile_stays_within_per_tensor_d64(dtype, cga):

@@ -20,7 +20,7 @@ the workspace carve unchanged by the read.
 
 cc 10.0 cells (``requires_blackwell``, 2026-10-29; the SM100 line of ``DENSE_SERVING_CCS``, functional only): the same oracle matrix at
 every served group x ``S_q`` 1 .. 5 with ``fuse_gate=False`` (the sm100 row claims no gate epilogue: stage (5) its own launch) on the
-SM100 decode tile (``sm100/decode_d256_f16.py``: the 16-column tile packed, the 16-column tile UNPACKED at groups 6 / 12 past 16 rows,
+SM100 decode tile (``sm100/d256_f16_swap_ab/kernel.py``: the 16-column tile packed, the 16-column tile UNPACKED at groups 6 / 12 past 16 rows,
 the paged prefill tile packed at groups 16 / 8 / 4 -- the line's own rule, pinned on the compiled module), the 27B geometry (24 / 4 at
 ``d_model`` 5120) at ``S_q`` 1 / 4, the pool matrix, capture / replay, two launches; the Rubin-only knobs declined by name there.
 
@@ -45,6 +45,7 @@ the write-through in the right halves with every other byte untouched, two launc
 """
 
 import contextlib
+import dataclasses
 import math
 import os
 import sys
@@ -101,9 +102,10 @@ if requirement_error:
 pytestmark = pytest.mark.L0
 
 requires_rubin = pytest.mark.requires_rubin  # the suite's registered marker (conftest.py): skipped off SM107
-requires_blackwell = pytest.mark.requires_blackwell  # the registered marker: an admitted Blackwell-line part of DENSE_SERVING_CCS (cc 10.0)
+requires_blackwell = pytest.mark.requires_blackwell  # the registered marker: an admitted Blackwell-line part of DENSE_SERVING_CCS (cc 10.0, cc 10.3)
 requires_dense_part = pytest.mark.requires_dense_part  # the registered marker: EVERY served part of DENSE_SERVING_CCS (cc 10.7 and cc 10.0)
 _SM100 = (10, 0)
+_SM103 = (10, 3)  # the second SM100-line part (2026-10-31): the same kernels, the same route rule
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -311,7 +313,7 @@ _ROUTE_TABLE = _ROUTE_TABLES[DECODE_ROUTE_SINGLE_UNIT]
 # batch / no KV bound: never a wide launch) -- the SDPA adapter's own rule off cc 10.7, input for input (config_sm100.decode_d256_q_tile
 # with the wide-tile reading of config_sm100.d256_wide_decode_launch): packed rows <= 16 ride the 16-column tile in ONE unit; the
 # 32-column arm the adapter takes on a WIDE launch (>= 8 units streaming >= 4096 KV tiles: ``_SM100_WIDE`` below) is a typed decline
-# naming the lift until its cells run (``DECODE_WIDE_TILE_CCS``, EMPTY; the review follow-up of 2026-10-29); else the paged prefill tile
+# naming the lift until its cells run (``DECODE_WIDE_TILE_CCS``: cc 10.3 only, 2026-11-01; the review follow-up of 2026-10-29); else the paged prefill tile
 # packed wherever the group divides 128 (16 / 8 / 4), at EVERY batch (no two-unit arm on the line) under BOTH policies; else the
 # 16-column tile UNPACKED (``group`` streams) to 16 tokens; 17 .. 32 tokens unpacked need the 32-column width = a typed decline at every
 # launch (``--``: the rule off the wide launch, the same arm on it); 33 the EXTEND form's business as on cc 10.7.  No cap
@@ -438,6 +440,7 @@ def _make_block(group, batch, s_q, *, page=16, layout="hnd", n_pages=64, dtype=t
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_constants():
     assert (KV_SOURCE_SELF, KV_SOURCE_PAGED) == ("self", "paged")
     assert SERVING_PAGE_SIZES == (16, 32, 64, 128) and all(p % 16 == 0 for p in SERVING_PAGE_SIZES)
@@ -447,6 +450,7 @@ def test_constants():
     assert DECODE_PREFILL_ROUTE_MIN_CTAS == 64 and _fill_batch(16) == 32 and _fill_batch(8) == _fill_batch(4) == 64
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("policy", [DECODE_ROUTE_SINGLE_UNIT, DECODE_ROUTE_TOKEN_UNITS])
 @pytest.mark.parametrize("group", sorted(_GROUPS))
 def test_the_route_table_per_group_and_s_q_is_the_adapters_rule(group, policy):
@@ -504,6 +508,7 @@ def test_the_route_table_per_group_and_s_q_is_the_adapters_rule(group, policy):
     assert not decode_route(d128, 1).served and "d_head=128" in decode_route(d128, 1).reason  # no decode tile outside the d256 flavor
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("policy", [DECODE_ROUTE_SINGLE_UNIT, DECODE_ROUTE_TOKEN_UNITS])
 @pytest.mark.parametrize("group", sorted(_GROUPS))
 def test_the_sm100_route_table_is_the_adapters_rule(group, policy, monkeypatch):
@@ -545,12 +550,13 @@ def test_the_sm100_route_table_is_the_adapters_rule(group, policy, monkeypatch):
             tu.pack_gqa,
             tu.kv_streams,
         ) == want and tu.policy == DECODE_ROUTE_TOKEN_UNITS, "both policies coincide on the line"
-        # an UNSERVED part (cc 10.3 until its cells admit it; an sm80 host) reads the Rubin table, the home reading, and says so
-        # (``device_cc`` None) -- the same reading the envelope's routes / route() and the declaration take there; the Rubin reading is the
-        # Rubin table under its own part
-        for other in ((10, 3), (8, 0)):
-            unserved = decode_route(geom, s_q, policy=policy, device_cc=other)
-            assert unserved == decode_route(geom, s_q, policy=policy) and unserved.device_cc is None, (other, s_q, unserved)
+        # cc 10.3 reads the SM100 line's rule cell for cell under its own part; an UNSERVED part (an sm80 host) reads the Rubin table, the
+        # home reading, and says so (``device_cc`` None) -- the same reading the envelope's routes / route() and the declaration take
+        # there; the Rubin reading is the Rubin table under its own part
+        sib = decode_route(geom, s_q, policy=policy, device_cc=_SM103)
+        assert sib == dataclasses.replace(r, device_cc=_SM103), (s_q, sib, r)
+        unserved = decode_route(geom, s_q, policy=policy, device_cc=(8, 0))
+        assert unserved == decode_route(geom, s_q, policy=policy) and unserved.device_cc is None, (s_q, unserved)
         rubin = decode_route(geom, s_q, policy=policy, device_cc=_SM107)
         assert rubin == decode_route(geom, s_q, policy=policy) and rubin.device_cc == _SM107
     if group == 6:
@@ -581,16 +587,17 @@ def test_the_sm100_route_table_is_the_adapters_rule(group, policy, monkeypatch):
     assert "WIDE launches only" in small17.reason and "at a WIDE launch" in wide17.reason and "batch 8 x H_q 4 = 32 units" in wide17.reason
 
 
+@pytest.mark.cpu_only_test
 def test_the_32_column_sm100_decode_arm_is_declined_by_name_until_its_cells_run(monkeypatch):
     """The cc 10.0 admission's review follow-up (2026-10-29, M1): the SDPA adapter's rule off cc 10.7 takes the 32-column decode tile for
     17 .. 32 packed rows and for an unpacked step of 17 .. 32 tokens on a WIDE launch, but no cc 10.0 cell of the block has run that arm,
-    so ``decode_route`` declines it by name on every part off ``DECODE_WIDE_TILE_CCS`` (EMPTY today) with the lift in the reason -- at the
+    so ``decode_route`` declines it by name on every part off ``DECODE_WIDE_TILE_CCS`` (cc 10.3 only) with the lift in the reason -- at the
     geometries that would have hit it: W at group 6 (B 32 x kv 4K, S_q 3), group 16 (B 8 x kv 32K, S_q 2: 32 packed rows) and group 4
     (B 8 x kv 64K, S_q 8); U32 at group 6 (B 4 x kv 5.5K, S_q 17) and MHA (B 8 x kv 16K, S_q 17).  The small-launch reading of the same
     steps is unchanged, the envelope predicts the verdict at the same inputs, the Rubin reading never meets the gate, and the one-tuple
     lift restores the adapter's rule (the plumbing is intact): with ``(10, 0)`` in the tuple the same inputs read the 32-column tile,
     packed or unpacked, in one unit.  A host row: ``decode_route`` is device-free."""
-    assert DECODE_WIDE_TILE_CCS == () and _api.DECODE_WIDE_TILE_CCS == ()
+    assert DECODE_WIDE_TILE_CCS == ((10, 3),) and _api.DECODE_WIDE_TILE_CCS == ((10, 3),) and _SM100 not in DECODE_WIDE_TILE_CCS
     mha = GatedAttentionBlockGeometry(d_model=_D_MODEL, h_q=4, h_kv=4, d_head=_D, rope_dim=_ROPE, causal_bottom_right=True)
     cells = [  # (geometry, S_q, batch, max_kv_len, the arm's reading once admitted, the small-launch reading of the same step today)
         (_geom(6)[0], 3, 32, 4096, _W32, _U(6)),
@@ -625,6 +632,7 @@ def test_the_32_column_sm100_decode_arm_is_declined_by_name_until_its_cells_run(
             assert GatedAttentionBlockFwd.serving_envelope(geom, torch.bfloat16, _DEV, device_cc=_SM100).decode.route(s_q, batch=b, max_kv_len=kv) == f
 
 
+@pytest.mark.cpu_only_test
 def test_the_split_choice_is_the_decode_split_model_floored_at_two_under_the_gate():
     """The block's split is the SDPA decode split model's on the same inputs -- the launch's units, KV tiles, SM count, the
     tile's width and the COMBINE GRID (``combine_grid`` = (B, H_q, S_q): the lean combine kernel's ceil(S_q / 4) x H_q x B blocks, which
@@ -714,6 +722,7 @@ def test_the_prefill_route_needs_the_step_to_fill_the_part(monkeypatch):
         decode_route(geom, 8, batch=0)
 
 
+@pytest.mark.cpu_only_test
 def test_the_two_unit_routes_split_choice_prices_one_kv_stream_per_split():
     """The two token units of one (sequence, KV head) stream the SAME KV range, so the block hands the model the route's token
     units and the model counts one KV stream per split for the pair.  Measured on the Rubin performance class (212 SMs) at
@@ -742,6 +751,7 @@ def test_the_two_unit_routes_split_choice_prices_one_kv_stream_per_split():
         assert decode_split_choice(rt, batch=32, h_kv=2, max_kv_len=32768, sm_count=212, gated=False, h_q=h_q) == want
 
 
+@pytest.mark.cpu_only_test
 def test_the_envelope_on_a_rubin_reading_serves_the_decode_form_and_names_every_route(monkeypatch):
     from cudnn.frost import buffers
 
@@ -788,7 +798,8 @@ def test_the_envelope_on_a_rubin_reading_serves_the_decode_form_and_names_every_
     assert f16.decode.served and f16.extend.served
 
 
-@pytest.mark.parametrize("version, has_target", [("4.7.0", False), ("4.8.0", False), ("4.8.0", True)])
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("version, has_target", [("4.8.0rc1", False), ("4.8.0", False), ("4.8.0", True)])
 def test_the_envelope_requires_the_rubin_dsl_target(monkeypatch, version, has_target):
     from cudnn.frost import buffers
 
@@ -808,23 +819,22 @@ def test_the_envelope_requires_the_rubin_dsl_target(monkeypatch, version, has_ta
         assert env.extend.reason == env.decode.reason == env.cutedsl_reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     ("cc", "match"),
-    [((8, 0), "found SM80"), ((10, 3), "found SM103"), ((12, 0), "found SM120"), (None, "no CUDA device")],
-    ids=["sm80", "sm103", "sm120", "none"],
+    [((8, 0), "found SM80"), ((12, 0), "found SM120"), (None, "no CUDA device")],
+    ids=["sm80", "sm120", "none"],
 )
 def test_the_envelope_declines_every_other_part_without_raising(cc, match):
-    """Every part off ``DENSE_SERVING_CCS`` -- cc 10.3 among them: the same SM100 kernels, unproven through the block, declined BY NAME
-    until its cells run -- reads not served with the part statement on both forms; the routes stay listed (geometry facts)."""
+    """Every part off ``DENSE_SERVING_CCS`` reads not served with the part statement on both forms; the routes stay listed (geometry
+    facts)."""
     geom, _ = _geom(16)
     env = GatedAttentionBlockFwd.serving_envelope(geom, torch.bfloat16, "cpu" if cc is None else _DEV, device_cc=cc)
     assert not env.decode.served and not env.extend.served and env.forms == () and match in env.decode.reason and match in env.extend.reason
-    assert "served on cc 10.7 (Rubin, SM107: every form) and cc 10.0" in env.decode.reason and env.decode.reason == env.extend.reason
-    if cc == (10, 3):
-        assert "cc 10.3 runs the same SM100 kernels but is unproven through the block: declined by name" in env.decode.reason
+    assert "served on cc 10.7 (Rubin, SM107: every form) and cc 10.0 / 10.3" in env.decode.reason and env.decode.reason == env.extend.reason
     assert env.decode.routes  # the routes are geometry facts, listed either way
     assert env.decode.pdl_default is False  # the PDL default is the measured part's
-    assert cc not in DENSE_SERVING_CCS and DENSE_SERVING_CCS == (_SM107, _SM100)
+    assert cc not in DENSE_SERVING_CCS and DENSE_SERVING_CCS == (_SM107, _SM100, _SM103)
     # (2026-10-29, L5) an UNSERVED part reads the Rubin table on every reading -- the envelope's routes / route() and
     # decode_route(device_cc=) agree (one rule, _route_part) and both say which table they show (route_cc / device_cc None = the Rubin
     # table, the home reading)
@@ -836,6 +846,7 @@ def test_the_envelope_declines_every_other_part_without_raising(cc, match):
     assert at_launch.device_cc is None and at_launch.n_q == 32 and at_launch.pack_gqa, at_launch  # the Rubin table's 32-column single unit
 
 
+@pytest.mark.cpu_only_test
 def test_the_envelope_on_a_cc_10_0_reading_serves_the_dense_forms_and_names_the_sm100_routes():
     """The cc 10.0 reading (2026-10-29): both dense forms served for bf16 / f16, the DECODE routes the SM100 line's (the table above:
     ``_SM100_ROUTE_TABLE``), ``route(s_q, batch, max_kv_len)`` reading the wide rule, the PDL default off (``DECODE_PDL_DEFAULT_CCS`` is
@@ -883,6 +894,7 @@ def test_the_envelope_on_a_cc_10_0_reading_serves_the_dense_forms_and_names_the_
     assert sparse.decode.routes == () and sparse.decode.pdl_default is False
 
 
+@pytest.mark.cpu_only_test
 def test_every_static_decline_of_the_decode_declaration_is_predicted_by_the_envelope(monkeypatch):
     """The contract a serving stack relies on: no decline the DECODE declaration raises for a (geometry, dtype) that the
     envelope did not predict.  Each row: the envelope on a Rubin reading names the reason AND the declaration raises it."""
@@ -892,7 +904,9 @@ def test_every_static_decline_of_the_decode_declaration_is_predicted_by_the_enve
     geom16, _ = _geom(16)
     d128 = GatedAttentionBlockGeometry(d_model=_D_MODEL, h_q=8, h_kv=2, d_head=128, rope_dim=_ROPE, causal_bottom_right=True)
     # a TOP-LEFT QsaSpec geometry meets the `diagonal` row like a dense one (a ValueError); with the bottom-right diagonal it is the
-    # block-sparse DECODE mode, SERVED since 2026-10-14 (test_block_qsa_decode.py) -- the former `sparse` row is the packed form's
+    # block-sparse DECODE mode, SERVED since 2026-10-14 (test_block_qsa_decode.py), and since 2026-10-30 the packed form over the pools
+    # is the packed block-sparse EXTEND form too (test_block_qsa_packed_extend.py): BOTH forms served; the table's `sparse` row is reached
+    # through a record without the composition claim
     sparse = GatedAttentionBlockGeometry(d_model=_D_MODEL, h_q=8, h_kv=2, d_head=_D, rope_dim=_ROPE, qsa=QsaSpec())
     rows = [
         (geom16, torch.float8_e4m3fn, "bf16 / f16", NotImplementedError),
@@ -908,7 +922,8 @@ def test_every_static_decline_of_the_decode_declaration_is_predicted_by_the_enve
         _DEV,
         device_cc=_SM107,
     )
-    assert served.decode.served and served.decode.sparse_core and served.forms == ("decode",) and served.decode.routes == ()
+    assert served.decode.served and served.decode.sparse_core and served.forms == ("extend", "decode") and served.decode.routes == ()
+    assert served.extend.served and served.extend.sparse_core  # INVERTED 2026-10-30: the packed block-sparse EXTEND form with caller lists
     # ... and the declaration raises the same row (device-free), the e4m3 one through the quant halves it needs first
     for geom, dtype, match, exc in rows[1:]:
         mk = lambda *shape: torch.empty(*shape, dtype=dtype, device=_DEV)  # noqa: E731
@@ -939,6 +954,7 @@ def test_every_static_decline_of_the_decode_declaration_is_predicted_by_the_enve
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_declaration_rows_are_typed_and_name_the_feature(monkeypatch):
     _rubin_reading(monkeypatch)
     kc, vc = _pools(4, 2, 16, _D, "hnd", torch.bfloat16)
@@ -1021,6 +1037,7 @@ def test_declaration_rows_are_typed_and_name_the_feature(monkeypatch):
         _make_block(16, 2, 1, token_capacity=2)
 
 
+@pytest.mark.cpu_only_test
 def test_the_thd_product_bound_names_the_decode_form():
     """The ``S = 1`` wording of the packed envelope's product bound names the DECODE form (``S_q = 1`` with
     ``kv_source='paged'``), not a bare 'decode is out of scope'."""
@@ -1127,6 +1144,7 @@ def test_declaration_facts(group, s_q, monkeypatch):
             _make_block(group, 4, s_q, fuse_gate=False, decode_split_kv=4)
 
 
+@pytest.mark.cpu_only_test
 def test_the_small_m_lowering_follows_the_row_count_and_leaves_the_other_forms_alone():
     """C0's envelope: the dense DECODE form with ``fuse_norm_rope=True`` lowers stage (1) to the unfused chain exactly when
     ``B x S_q <= SMALL_M_MAX`` (the small-M route's bound), bf16 / f16, no indexer band, 16-bit pools; past the bound, and under
@@ -1174,6 +1192,7 @@ def test_the_small_m_lowering_follows_the_row_count_and_leaves_the_other_forms_a
         )
 
 
+@pytest.mark.cpu_only_test
 def test_a_self_block_keeps_its_contract_and_refuses_the_paged_read_inputs():
     """A ``kv_source="self"`` block (every block before this form): gate_fused == fuse_gate, no route, the paged-read
     declaration inputs refused rather than ignored."""
@@ -1248,6 +1267,7 @@ def test_execute_refusals_on_an_uncompiled_block_are_typed_and_sync_free():
             blk.execute(*inp, **good)
 
 
+@pytest.mark.cpu_only_test
 def test_the_stage_refuses_the_paged_inputs_on_a_self_declaration_and_the_q_side_length_on_a_paged_one(monkeypatch):
     _rubin_reading(monkeypatch)
     from cudnn.api_base import TensorDesc
@@ -1274,6 +1294,7 @@ def test_the_stage_refuses_the_paged_inputs_on_a_self_declaration_and_the_q_side
     assert st.paged_dense and st.decode_route.decode_tile and st.seq_lens_present and st.decode_split_kv == 2
 
 
+@pytest.mark.cpu_only_test
 def test_the_workspace_carve_is_unchanged_by_the_paged_read(monkeypatch):
     _rubin_reading(monkeypatch)
     """The read changes what stage (4) reads, not the carve: the SDPA's split scratch sits in the engine region (the max with
@@ -1624,11 +1645,11 @@ def test_decode_matches_the_oracle_at_every_group_and_s_q(group, s_q):
     assert rb["adapter_split"] == case.blk.decode_split_kv and (rb["adapter_pack"] is True) == r.pack_gqa, (rb, r)
     assert (r.tile, r.n_q, r.token_units, r.pack_gqa) == _ROUTE_TABLE[group][s_q], (r, _ROUTE_TABLE[group][s_q])
     if r.decode_tile:
-        assert rb["file"].endswith("/sm107/decode_d256_f16.py") and rb["heads_per_tile"] == (group if r.pack_gqa else 1), rb
+        assert rb["file"].endswith("/sm107/d256_f16_swap_ab/kernel.py") and rb["heads_per_tile"] == (group if r.pack_gqa else 1), rb
         assert rb["n_q"] == r.n_q and rb["split"] == case.blk.decode_split_kv, rb
         assert rb["epilogue_gate"] is False and case.blk.gate_fused and case.blk.decode_split_kv >= 2, "the gate rides the COMBINE, never the tile"
     else:
-        assert r.prefill_tile and rb["file"].endswith("/sm100/prefill_d256_f16.py") and rb["heads_per_tile"] == group and rb["n_q"] is None, rb
+        assert r.prefill_tile and rb["file"].endswith("/sm100/d256_f16_lookahead/kernel.py") and rb["heads_per_tile"] == group and rb["n_q"] is None, rb
         assert rb["epilogue_gate"] is True and case.blk.gate_fused and case.blk.decode_split_kv == 1, "the gate rides the paged body's epilogue"
     assert r.claimed is (
         s_q <= DECODE_CLAIMED_MAX_S_Q and r.pack_gqa and r.decode_tile and r.n_q <= DECODE_CLAIMED_MAX_N_Q
@@ -1683,9 +1704,10 @@ def test_s_q_five_rides_the_prefill_tile_at_sixteen_the_64_column_tile_at_twelve
     fill.check_against_oracle(what="prefill route at the fill")
     r, rb = fill.blk.decode_route, fill.route_readback()
     assert r.prefill_tile and r.tile == rb["template"] and r.batch == 32 and r.kv_streams == 1 and r.token_units == 0 and r.n_q == 0, (r, rb)
-    assert rb["heads_per_tile"] == 16 and rb["adapter_pack"] is True and rb["file"].endswith("sm100/prefill_d256_f16.py"), rb
+    assert rb["heads_per_tile"] == 16 and rb["adapter_pack"] is True and rb["file"].endswith("sm100/d256_f16_lookahead/kernel.py"), rb
 
 
+@pytest.mark.cpu_only_test
 def test_past_s_q_32_the_step_is_a_typed_decline_the_envelope_predicts():
     """A dense step past the SERVED envelope (``S_q = 33``: past the unpacked arm's 32-column tile) is the EXTEND form's packed business
     over the pools: the route says not served with the reason (the EXTEND form), the declaration raises it, the envelope predicts it --
@@ -1709,6 +1731,7 @@ _SHARDS = {"q35_397b_tp2_16_1": (16, 1, 16), "q35_397b_tp4_8_1": (8, 1, 32), "q3
 _D_MODEL_397B = 4096
 
 
+@pytest.mark.cpu_only_test
 def test_the_397b_shards_ride_their_groups_routes_and_the_envelope_serves_both_forms(monkeypatch):
     """A shard's decode route is its GROUP's (the rule reads ``h_q // h_kv`` and ``d_head`` only, never ``d_model`` or the KV head
     count): 16 / 1 = the 32 / 2 rows, 8 / 1 = group 8's, 4 / 1 = group 4's (the 16- then the 32-column tile in one unit up to
@@ -1757,7 +1780,7 @@ def test_qwen35_shards_decode_match_the_oracle(name):
     case.check_against_oracle(what=f"{name} p{page} out")
     r, rb = case.blk.decode_route, case.route_readback()
     assert r.claimed and r.pack_gqa and r.n_q == 16 and r.token_units == 1, r
-    assert rb["template"] == r.tile == DECODE_TILE and rb["file"].endswith("/sm107/decode_d256_f16.py"), rb
+    assert rb["template"] == r.tile == DECODE_TILE and rb["file"].endswith("/sm107/d256_f16_swap_ab/kernel.py"), rb
     assert rb["heads_per_tile"] == group and rb["adapter_pack"] is True and rb["n_q"] == 16, rb
     assert rb["epilogue_gate"] is False and case.blk.gate_fused and case.blk.decode_split_kv >= 2, "the gate rides the COMBINE, never the tile"
     assert case.geom.d_model == _D_MODEL_397B and case.geom.h_kv == 1 and case.k_cache.shape[1] == 1
@@ -2211,7 +2234,7 @@ def test_decode_s_q_four_on_the_64_column_tile_matches_the_oracle(group):
     case = _w64_case(group)
     r, rb = case.blk.decode_route, case.route_readback()
     assert (r.n_q, r.token_units, r.pack_gqa, r.served, r.tile) == (64, 1, True, True, DECODE_TILE), r
-    assert rb["template"] == DECODE_TILE and rb["file"].endswith("/sm107/decode_d256_f16.py"), rb
+    assert rb["template"] == DECODE_TILE and rb["file"].endswith("/sm107/d256_f16_swap_ab/kernel.py"), rb
     assert (rb["n_q"], rb["heads_per_tile"], rb["adapter_pack"]) == (64, group, True), rb
     assert rb["epilogue_gate"] is False and case.blk.gate_fused and case.blk.decode_split_kv >= 2 and rb["split"] == case.blk.decode_split_kv, rb
     case.run()
@@ -2471,6 +2494,7 @@ def test_the_write_through_in_the_norm_rope_launch_drops_the_cache_write_launch_
     assert torch.equal(_bits(cells[True].k_cache), _bits(cells[False].k_cache)) and torch.equal(_bits(cells[True].v_cache), _bits(cells[False].v_cache))
 
 
+@pytest.mark.cpu_only_test
 def test_fuse_cache_write_small_m_resolves_the_measured_rule_by_default_and_the_arm_owns_the_write(monkeypatch):
     _rubin_reading(monkeypatch)
     """``fuse_cache_write_small_m`` (appended; None = AUTO): where the paged write-through runs on the DECODE form's unfused chain.  AUTO is
@@ -2568,6 +2592,7 @@ def monkeypatch_rubin_route():
         _api._route_device_cc = prev
 
 
+@pytest.mark.cpu_only_test
 def test_fuse_cache_write_small_m_is_a_typed_decline_off_the_arm_and_auto_reads_false_there():
     """``fuse_cache_write_small_m=True`` off the arm's domain is a typed ``NotImplementedError`` naming the reason, and ``None`` reads False
     there with the separate cache-write stage built (where there is a write-through at all): the EXTEND form and the write-through on the
@@ -2679,6 +2704,7 @@ def test_fuse_cache_write_small_m_is_a_typed_decline_off_the_arm_and_auto_reads_
     assert blk._resolve_cache_write_small_m(None, None) is False
 
 
+@pytest.mark.cpu_only_test
 def test_an_explicit_fuse_cache_write_false_keeps_the_separate_launch_under_the_auto_small_m_fold():
     """``fuse_cache_write=False`` is "the separate launch always (the A/B control and the fallback)": under ``fuse_cache_write_small_m=None``
     (AUTO) the request outranks the measured small-M rule -- the norm + RoPE launch carries no page size, the separate cache-write stage is
@@ -2728,7 +2754,7 @@ def test_an_explicit_fuse_cache_write_false_keeps_the_separate_launch_under_the_
 # ---------------------------------------------------------------------------
 #
 # The block's dense bf16 / f16 serving forms are admitted on cc 10.0 through the shared SM100 d256 kernels: the SM100 decode tile
-# (sm100/decode_d256_f16.py) under the line's own route (_SM100_ROUTE_TABLE), the paged prefill tile packed, the split combine in the
+# (sm100/d256_f16_swap_ab/kernel.py) under the line's own route (_SM100_ROUTE_TABLE), the paged prefill tile packed, the split combine in the
 # combine module's own forms, the sigmoid gate as its own launch (fuse_gate=True is a typed decline: the sm100 row claims no gate
 # epilogue), PDL off by default.  Functional cells only -- nothing measured there; every Rubin-only knob a typed decline by name.
 
@@ -2739,6 +2765,7 @@ def _sm100_reading(monkeypatch):
     monkeypatch.setattr(_api, "_device_cc_of", lambda device: _SM100)
 
 
+@pytest.mark.cpu_only_test
 def test_on_a_cc_10_0_reading_the_declaration_records_the_sm100_route(monkeypatch):
     """A DECODE block declared on a cc 10.0 reading records the SM100 line's route (the adapter's rule, the table above) with the
     declared batch and KV bound, the split from the Blackwell fit (no floor: the gate is never in the combine there), the sigmoid gate
@@ -2800,6 +2827,7 @@ def test_on_a_cc_10_0_reading_the_declaration_records_the_sm100_route(monkeypatc
     assert blk.decode_route.n_q == 32 and blk.decode_route.pack_gqa and blk.decode_route.device_cc == _SM107 and blk.use_pdl is True
 
 
+@pytest.mark.cpu_only_test
 def test_on_a_cc_10_0_reading_the_rubin_only_pipelines_are_declined_by_name_before_any_stage(monkeypatch):
     """``check_support`` on a cc 10.0 reading declines the Rubin-only pipelines BEFORE any stage runs, each message naming the lift:
     ``quant`` (the FP8 / MXFP8 d256 SDPA rows + the sm_107a forks), ``save_for_backward`` (the Rubin SDPA backward), ``thd=True`` over
@@ -2920,14 +2948,14 @@ def _sm100_pin(case, want):
     """The compiled kernel against the declared SM100 route: the SM100 decode tile (its file, the width, the packing) or the shared
     paged prefill tile with the group packed; no gate epilogue anywhere, the gate its own launch; block 0 untouched."""
     r, rb = case.blk.decode_route, case.route_readback()
-    assert (r.tile, r.n_q, r.token_units, r.pack_gqa, r.kv_streams) == want and r.device_cc == _SM100 and not r.claimed, (r, want)
+    assert (r.tile, r.n_q, r.token_units, r.pack_gqa, r.kv_streams) == want and r.device_cc == _cc() and not r.claimed, (r, want)
     assert rb["template"] == r.tile and rb["adapter_split"] == case.blk.decode_split_kv and (rb["adapter_pack"] is True) == r.pack_gqa, (rb, r)
     assert not case.blk.gate_fused and isinstance(case.blk._gate, _SigmoidGate) and not case.blk._sdpa.fuse_gate
     if r.decode_tile:
-        assert rb["file"].endswith("/sm100/decode_d256_f16.py") and rb["heads_per_tile"] == (r.group if r.pack_gqa else 1), rb
+        assert rb["file"].endswith("/sm100/d256_f16_swap_ab/kernel.py") and rb["heads_per_tile"] == (r.group if r.pack_gqa else 1), rb
         assert rb["n_q"] == r.n_q and rb["split"] == case.blk.decode_split_kv and rb["epilogue_gate"] is False, rb
     else:
-        assert r.prefill_tile and rb["file"].endswith("/sm100/prefill_d256_f16.py") and rb["heads_per_tile"] == r.group and rb["n_q"] is None, rb
+        assert r.prefill_tile and rb["file"].endswith("/sm100/d256_f16_lookahead/kernel.py") and rb["heads_per_tile"] == r.group and rb["n_q"] is None, rb
         assert bool(rb["epilogue_gate"]) is False and case.blk.decode_split_kv == 1, rb
     k0, v0 = case.block0_bits
     assert torch.equal(_bits(case.k_cache[0]), k0) and torch.equal(_bits(case.v_cache[0]), v0), "block 0 (the NULL block) must never be written"
@@ -3025,31 +3053,50 @@ def test_sm100_declines_the_rubin_only_knobs_by_name():
     gated, _ = _make_block(16, 4, 1, fuse_gate=True)
     with pytest.raises(NotImplementedError, match="fuse_gate=True is not served by the f16/bf16 SM100 SDPA engine row") as e:
         gated.check_support()
-    assert "cc 10.0" in str(e.value) and "fuse_gate=False" in str(e.value)
+    assert f"cc {_cc()[0]}.{_cc()[1]}" in str(e.value) and "fuse_gate=False" in str(e.value)
     for kw in (dict(fuse_norm_rope=True, fuse_norm_rope_small_m=True), dict(fuse_norm_rope=True, fuse_cache_write=True)):
         fork, _ = _make_block(16, 4, 1, **kw)
         assert fork.fuse_norm_rope_effective and fork._norm_rope is None
-        with pytest.raises(NotImplementedError, match=r"rendered for sm_107a \(Rubin\); this device is SM100"):
+        with pytest.raises(NotImplementedError, match=rf"rendered for sm_107a \(Rubin\); this device is SM{_cc()[0]}{_cc()[1]}"):
             fork.check_support()
     with pytest.raises(NotImplementedError, match="decode_q_tile_max=32 caps the Rubin"):
         _make_block(16, 4, 1, decode_q_tile_max=32)
     with pytest.raises(NotImplementedError, match="WIDE launches only"):
         _make_block(6, 4, 17)
-    with pytest.raises(NotImplementedError, match="the 32-column SM100 decode arm: its cc 10.0 accept cells have not run"):
-        _make_block(6, 32, 3, max_kv_len=4096, n_pages=256)  # the adapter's 32-column arm at a wide launch: declined by name on the part
-    assert _cc() == _SM100 and GatedAttentionBlockFwd.serving_envelope(_geom(16)[0], torch.bfloat16, _DEV).forms == ("extend", "decode")
-    # the FP8-projection + bf16-attention mode ON the part: served iff the tuple holds cc 10.0 (its cells below run then), else the part
+    if _cc() in DECODE_WIDE_TILE_CCS:  # the adapter's 32-column arm at a wide launch: routed on a part whose cells ran
+        wide, _ = _make_block(6, 32, 3, max_kv_len=4096, n_pages=256)
+        r = wide.decode_route
+        assert (r.tile, r.n_q, r.token_units, r.pack_gqa, r.kv_streams) == _W32 and r.served and r.device_cc == _cc(), r
+    else:
+        with pytest.raises(NotImplementedError, match="the 32-column SM100 decode arm: its cc 10.0 accept cells have not run"):
+            _make_block(6, 32, 3, max_kv_len=4096, n_pages=256)  # declined by name on the part
+    assert _cc() in (_SM100, _SM103) and GatedAttentionBlockFwd.serving_envelope(_geom(16)[0], torch.bfloat16, _DEV).forms == ("extend", "decode")
+    # the FP8-projection + bf16-attention mode ON the part: served iff the tuple holds this part (its cells below run then), else the part
     # statement at check_support and no spelling in the envelope's quant_modes
     mode = _mode_declaration(16, 4, 1)
     env = GatedAttentionBlockFwd.serving_envelope(_geom(16)[0], torch.float8_e4m3fn, _DEV, quant=mode.quant)
-    if _SM100 in FP8_PROJ_BF16_ATTENTION_CCS:
+    if _cc() in FP8_PROJ_BF16_ATTENTION_CCS:
         mode._check_declaration()
         mode._check_part_support()
         assert env.forms == ("extend", "decode") and env.decode.quant_modes == (QUANT_MODE_FP8_PROJ_BF16_ATTENTION,)
     else:
-        with pytest.raises(NotImplementedError, match=r"QuantSpec\(attention_dtype=torch.bfloat16\) on cc 10.0") as e:
+        with pytest.raises(NotImplementedError, match=rf"QuantSpec\(attention_dtype=torch.bfloat16\) on cc {_cc()[0]}\.{_cc()[1]}") as e:
             mode.check_support()
         assert "FP8_PROJ_BF16_ATTENTION_CCS" in str(e.value) and env.forms == () and env.decode.quant_modes == () and env.decode.reason == str(e.value)
+
+
+@requires_blackwell
+@pytest.mark.parametrize("batch, kv, s_q", [(2, 65536, 3), (32, 4096, 3), (1, 22528, 17), (4, 5632, 17)])
+def test_sm100_wide_decode_arm_matches_the_oracle(batch, kv, s_q):
+    """The 32-column arm's accept cells (:data:`DECODE_WIDE_TILE_CCS`) on a part that routes it: the wide cells of ``_SM100_WIDE`` at the 24 / 4
+    geometry -- W (18 packed rows on the 32-column tile, one KV stream) and U32 (an unpacked step of 17 tokens, 6 KV streams) -- against the
+    per-sequence fp32 oracle under the dense suite's budget, the compiled kernel pinned to the 32-column SM100 decode tile, block 0 untouched."""
+    if _cc() not in DECODE_WIDE_TILE_CCS:
+        pytest.skip(f"cc {_cc()[0]}.{_cc()[1]} does not route the 32-column arm (DECODE_WIDE_TILE_CCS)")
+    case = _sm100_case(("wide", batch, kv, s_q), 6, s_q, (kv,) * batch, heads=(24, 4))
+    case.run()
+    case.check_against_oracle(what=f"32-column arm B {batch} x kv {kv}, S_q {s_q}")
+    _sm100_pin(case, _SM100_WIDE[(batch, kv, s_q)][1])
 
 
 # ---------------------------------------------------------------------------
@@ -3148,7 +3195,7 @@ def test_packed_kv_rows_of_a_serving_stack_bind_as_two_half_views_on_the_decode_
     r = case.blk.decode_route
     if _cc() == _SM107:
         assert (r.tile, r.n_q, r.token_units, r.pack_gqa) == _ROUTE_TABLES[DECODE_ROUTE_SINGLE_UNIT][6][s_q] and case.blk.gate_fused, r
-        assert case.route_readback()["file"].endswith("/sm107/decode_d256_f16.py")
+        assert case.route_readback()["file"].endswith("/sm107/d256_f16_swap_ab/kernel.py")
     else:
         _sm100_pin(case, _SM100_ROUTE_TABLE[6][s_q])
 
@@ -3245,7 +3292,7 @@ def _mode_pin(case):
     if _cc() == _SM107:
         assert r.device_cc == _SM107 and (blk.gate_fused == (r.prefill_tile or blk.decode_split_kv >= 2))
         if r.decode_tile:
-            assert rb["file"].endswith("/sm107/decode_d256_f16.py") and rb["n_q"] == r.n_q
+            assert rb["file"].endswith("/sm107/d256_f16_swap_ab/kernel.py") and rb["n_q"] == r.n_q
     else:
         _sm100_pin(case, _SM100_ROUTE_TABLE[r.group][r.s_q])
     k0, v0 = case.block0_bits
@@ -3472,10 +3519,12 @@ def test_fp8_proj_bf16_attention_l1_l2_l3_pools_are_bitwise_at_every_page_size(p
 # ladder pinned at decode_split_kv=4 (the decode tile + its combine on every part: the chain the docs describe; the split count sizes the grid,
 # never the kernel list) -- by (fuse_cache_write_small_m, fuse_gate).  The census cell below is the detector (EVERY kernel the profiler sees is
 # counted, a GEMM's split-K reduce included) and the docs quote these numbers; a tree that changes a stage's kernel count changes this table
-# and the prose with it.  cc 10.0 serves the gate as its own launch only (fuse_gate=True is the part's typed decline): the two write-through arms.
+# and the prose with it.  cc 10.0 and cc 10.3 serve the gate as its own launch only (fuse_gate=True is the parts' typed decline): the two
+# write-through arms.
 _MODE_DECODE_LAUNCHES = {
     _SM107: {(False, True): 7, (True, True): 6, (False, False): 8, (True, False): 7},
     _SM100: {(False, False): 8, (True, False): 7},
+    _SM103: {(False, False): 8, (True, False): 7},
 }
 
 

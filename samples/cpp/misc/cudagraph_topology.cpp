@@ -42,6 +42,7 @@ Set CUDNN186_LOG=<path> to also append every printed line to a raw log file.
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -1918,6 +1919,10 @@ TEST_CASE("186 G07: failure paths keep ownership and do not disturb the caller g
     ev("[186][G07b] update against a foreign graph code=" +
        std::to_string(static_cast<int>(foreign_update.get_code())) + " message=" + foreign_update.get_message());
     REQUIRE(foreign_update.is_bad());
+    // The refusal must not leave a CUDA runtime error pending on this thread, where a later call in the caller (or
+    // in cuDNN) would report it as its own failure.
+    REQUIRE(cudaGetLastError() == cudaSuccess);
+    REQUIRE(foreign_update.get_code() == fe::error_code_t::INVALID_VALUE);
     REQUIRE(count_nodes(foreign_graph) == 1);
     CUDA_CHECK(cudaGraphDestroy(foreign_graph));
     ev("[186][G07b] PASS foreign graph rejected and left untouched");
@@ -2013,68 +2018,117 @@ TEST_CASE("186 G08: repeated create/update/instantiate/destroy with growing loop
                             workspace_bytes,
                             __float2half(-1234.f));
 
+    // cudaMemGetInfo reports the whole device, so another process on the same GPU or a
+    // one-time pool / driver growth moves it as well, by hundreds of MB to GBs in either
+    // direction on shared CI runners. So no single window decides. Each loop count gets up
+    // to kAttempts passes, stopping at the first clean one (within the slack in both
+    // directions), and keeps the smallest loss among them. A gain beyond the slack means
+    // another process freed memory in that window, which could hide a leak, so it is not
+    // a measurement.
+    //
+    // A leak in the lifecycle loses memory on every pass, in proportion to the loop count.
+    // So the test fails only if the largest loop count loses more than the slack AND every
+    // smaller loop count loses at least its proportional share of that (less the slack).
+    // Noise from other processes does not scale with the loop count. On a shared GPU the
+    // check stays best-effort: a gain in every pass of the largest loop count hides a leak,
+    // and another process losing a little more than the slack in every one of those passes
+    // looks like a small leak.
+    int const kAttempts               = 3;
+    long long const kDeviceSlackBytes = 32LL * 1024LL * 1024LL;
+
     std::vector<int> loop_counts = {10, 50, 100, 200};
+    std::vector<long long> smallest_losses;
     for (auto loops : loop_counts) {
-        // Warm the allocator / driver caches before taking the baseline.
-        for (int i = 0; i < 5; ++i) {
-            cudaGraph_t warm = nullptr;
-            REQUIRE(cudaGraphCreate(&warm, 0) == cudaSuccess);
-            REQUIRE(populate_graph(graph, handle, first.variant_pack(), first.workspace_ptr(), warm).is_good());
-            cudaGraphExec_t warm_exec = nullptr;
-            REQUIRE(cudaGraphInstantiate(&warm_exec, warm, nullptr, nullptr, 0) == cudaSuccess);
-            REQUIRE(cudaGraphExecDestroy(warm_exec) == cudaSuccess);
-            REQUIRE(cudaGraphDestroy(warm) == cudaSuccess);
-        }
-        CUDA_CHECK(cudaDeviceSynchronize());
+        long long smallest_loss = std::numeric_limits<long long>::max();
+        bool measured           = false;
+        for (int attempt = 1; attempt <= kAttempts; ++attempt) {
+            // Warm the allocator / driver caches before taking the baseline.
+            for (int i = 0; i < 5; ++i) {
+                cudaGraph_t warm = nullptr;
+                REQUIRE(cudaGraphCreate(&warm, 0) == cudaSuccess);
+                REQUIRE(populate_graph(graph, handle, first.variant_pack(), first.workspace_ptr(), warm).is_good());
+                cudaGraphExec_t warm_exec = nullptr;
+                REQUIRE(cudaGraphInstantiate(&warm_exec, warm, nullptr, nullptr, 0) == cudaSuccess);
+                REQUIRE(cudaGraphExecDestroy(warm_exec) == cudaSuccess);
+                REQUIRE(cudaGraphDestroy(warm) == cudaSuccess);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
 
-        size_t const rss_before  = host_rss_bytes();
-        auto const memory_before = device_memory();
-        auto const start         = std::chrono::steady_clock::now();
+            size_t const rss_before  = host_rss_bytes();
+            auto const memory_before = device_memory();
+            auto const start         = std::chrono::steady_clock::now();
 
-        size_t checksum_failures = 0;
-        for (int i = 0; i < loops; ++i) {
-            cudaGraph_t round_graph = nullptr;
-            REQUIRE(cudaGraphCreate(&round_graph, 0) == cudaSuccess);
-            REQUIRE(populate_graph(graph, handle, first.variant_pack(), first.workspace_ptr(), round_graph).is_good());
+            size_t checksum_failures = 0;
+            for (int i = 0; i < loops; ++i) {
+                cudaGraph_t round_graph = nullptr;
+                REQUIRE(cudaGraphCreate(&round_graph, 0) == cudaSuccess);
+                REQUIRE(
+                    populate_graph(graph, handle, first.variant_pack(), first.workspace_ptr(), round_graph).is_good());
 
-            cudaGraphExec_t round_exec = nullptr;
-            REQUIRE(cudaGraphInstantiate(&round_exec, round_graph, nullptr, nullptr, 0) == cudaSuccess);
-            REQUIRE(cudaGraphLaunch(round_exec, 0) == cudaSuccess);
-
-            REQUIRE(update_graph(graph, handle, second.variant_pack(), second.workspace_ptr(), round_graph).is_good());
-            cudaGraphExecUpdateResultInfo update_info{};
-            if (cudaGraphExecUpdate(round_exec, round_graph, &update_info) != cudaSuccess) {
-                REQUIRE(cudaGraphExecDestroy(round_exec) == cudaSuccess);
+                cudaGraphExec_t round_exec = nullptr;
                 REQUIRE(cudaGraphInstantiate(&round_exec, round_graph, nullptr, nullptr, 0) == cudaSuccess);
-            }
-            REQUIRE(cudaGraphLaunch(round_exec, 0) == cudaSuccess);
-            REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+                REQUIRE(cudaGraphLaunch(round_exec, 0) == cudaSuccess);
 
-            if (!second.output_all_equal(second.expected())) {
-                ++checksum_failures;
+                REQUIRE(
+                    update_graph(graph, handle, second.variant_pack(), second.workspace_ptr(), round_graph).is_good());
+                cudaGraphExecUpdateResultInfo update_info{};
+                if (cudaGraphExecUpdate(round_exec, round_graph, &update_info) != cudaSuccess) {
+                    REQUIRE(cudaGraphExecDestroy(round_exec) == cudaSuccess);
+                    REQUIRE(cudaGraphInstantiate(&round_exec, round_graph, nullptr, nullptr, 0) == cudaSuccess);
+                }
+                REQUIRE(cudaGraphLaunch(round_exec, 0) == cudaSuccess);
+                REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+                if (!second.output_all_equal(second.expected())) {
+                    ++checksum_failures;
+                }
+
+                REQUIRE(cudaGraphExecDestroy(round_exec) == cudaSuccess);
+                REQUIRE(cudaGraphDestroy(round_graph) == cudaSuccess);
             }
 
-            REQUIRE(cudaGraphExecDestroy(round_exec) == cudaSuccess);
-            REQUIRE(cudaGraphDestroy(round_graph) == cudaSuccess);
+            auto const stop         = std::chrono::steady_clock::now();
+            size_t const rss_after  = host_rss_bytes();
+            auto const memory_after = device_memory();
+            double const total_ms   = std::chrono::duration<double, std::milli>(stop - start).count();
+            long long const device_free_delta =
+                static_cast<long long>(memory_after.first) - static_cast<long long>(memory_before.first);
+
+            ev("[186][G08] loops=" + std::to_string(loops) + " attempt=" + std::to_string(attempt) + "/" +
+               std::to_string(kAttempts) + " checksum_failures=" + std::to_string(checksum_failures) +
+               " total_ms=" + fmt(total_ms) + " per_loop_us=" + fmt(total_ms * 1000.0 / static_cast<double>(loops)) +
+               " host_rss_delta_bytes=" +
+               std::to_string(static_cast<long long>(rss_after) - static_cast<long long>(rss_before)) +
+               " device_free_delta_bytes=" + std::to_string(device_free_delta));
+            REQUIRE(checksum_failures == 0);
+            // A failed cudaMemGetInfo reads {0, 0}; never take that as a measurement.
+            REQUIRE(memory_before.second != 0);
+            REQUIRE(memory_after.second != 0);
+
+            if (device_free_delta <= kDeviceSlackBytes) {
+                measured      = true;
+                smallest_loss = std::min(smallest_loss, -device_free_delta);
+            }
+            if (-kDeviceSlackBytes <= device_free_delta && device_free_delta <= kDeviceSlackBytes) {
+                break;
+            }
         }
-
-        auto const stop         = std::chrono::steady_clock::now();
-        size_t const rss_after  = host_rss_bytes();
-        auto const memory_after = device_memory();
-        double const total_ms   = std::chrono::duration<double, std::milli>(stop - start).count();
-
-        ev("[186][G08] loops=" + std::to_string(loops) + " checksum_failures=" + std::to_string(checksum_failures) +
-           " total_ms=" + fmt(total_ms) + " per_loop_us=" + fmt(total_ms * 1000.0 / static_cast<double>(loops)) +
-           " host_rss_delta_bytes=" +
-           std::to_string(static_cast<long long>(rss_after) - static_cast<long long>(rss_before)) +
-           " device_free_delta_bytes=" +
-           std::to_string(static_cast<long long>(memory_after.first) - static_cast<long long>(memory_before.first)));
-        REQUIRE(checksum_failures == 0);
-        // A leak that scales with the loop count would show up as device memory
-        // that never comes back. Allow a small driver-level slack only.
-        REQUIRE(static_cast<long long>(memory_after.first) >=
-                static_cast<long long>(memory_before.first) - 32LL * 1024LL * 1024LL);
+        // Every pass gained memory: no measurement for this loop count.
+        if (!measured) {
+            smallest_loss = 0;
+        }
+        smallest_losses.push_back(smallest_loss);
+        ev("[186][G08] loops=" + std::to_string(loops) +
+           " smallest_device_loss_bytes=" + std::to_string(smallest_loss));
     }
+
+    long long const largest_loss = smallest_losses.back();
+    bool proportional_leak       = largest_loss > kDeviceSlackBytes;
+    for (size_t i = 0; i + 1 < smallest_losses.size(); ++i) {
+        long long const share = largest_loss / loop_counts.back() * loop_counts[i];
+        proportional_leak     = proportional_leak && smallest_losses[i] >= share - kDeviceSlackBytes;
+    }
+    REQUIRE_FALSE(proportional_leak);
     ev("[186][G08] PASS, see the per-loop-count deltas above (host and device)");
 #endif
 }

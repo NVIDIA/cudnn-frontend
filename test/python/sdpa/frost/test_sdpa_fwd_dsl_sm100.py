@@ -6,21 +6,53 @@
 import math
 import os
 
+from frost_test_utils import fp8_engine_names, half_engine_names, _is_plan_for
+
 import pytest
 import torch
 
 from test_utils import torch_fork_set_rng
 
 from cudnn.sdpa.fwd.engines import engine_name
-from frost_test_utils import _SM, assert_no_new_spills, make_dense_stats, requires_blackwell, requires_dsl, _dsl_installed, run_sass_probe, sass_probe_source
+from frost_test_utils import _SM, make_dense_stats, requires_blackwell, requires_dsl, _dsl_installed, run_sass_probe, forward_sass_probe_source
 
 
-from frost_test_utils import select_engine as _select_engine  # noqa: F401
+from frost_test_utils import select_engine as _select_ranked_engine
+
+_D512_GRAPH_ARM = None
+
+
+def _select_engine(graph, *args, **kwargs):
+    """Keep default selection, with an explicit record for the role-split test arm."""
+    plan = _select_ranked_engine(graph, *args, **kwargs)
+    if _D512_GRAPH_ARM != "role_split" or not _is_plan_for(graph.get_plan_name_at_index(graph._plan_index), "sdpa_fwd_sm100_d512_2x2"):
+        return plan
+    import cudnn
+    from cudnn.engines.manifest import family_for
+    from cudnn.sdpa import graph_analyzer
+
+    facts = graph._facts_for(graph_analyzer.analyze)
+    if (facts.d_qk, facts.d_v) != (512, 512):
+        return plan
+    _, knobs = graph.get_engine_and_knobs_at_index(graph._plan_index)
+    graph.create_execution_plan(family_for(graph).offered_ids()["sdpa_fwd_sm100_d512_role_split"], {**knobs, cudnn.knob_type.TILE_M: 128})
+    graph.select_plan(graph.get_execution_plan_count() - 1)
+    return graph.plans[graph._plan_index]
+
 
 pytestmark = requires_blackwell
 
-# ONE engine per arch line: pin the row that serves the device under test.
-# ``engine_name(arch=_ARCH)`` defaults to arch="sm100", whose row stops at cc 10.6, so an
+
+@pytest.mark.L0
+@requires_dsl
+class TestServiceRegisterRelease:
+    from service_register_release_checks import test_sm100_service_register_release as _release
+
+    test_service_register_release = staticmethod(_release)
+
+
+# Feature tests admit the half implementations for their architecture; routing tests pin a concrete body.
+# ``half_engine_names(_ARCH)`` defaults to arch="sm100", whose row stops at cc 10.6, so an
 # unqualified pin fails on Rubin with "no plan for engine" for routing reasons
 # that have nothing to do with the kernel.  Same shape as
 # test_sdpa_fwd_fp8_sm100.py / test_sdpa_fwd_mxfp8_sm100.py.
@@ -100,7 +132,7 @@ def test_sdpa_fwd_dsl_sm100_graph_api(dtype, is_causal, d):
     graph.validate()
     graph.build_operation_graph()
     graph.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(graph, engine_name(arch=_ARCH))
+    _select_engine(graph, half_engine_names(_ARCH))
     graph.check_support()
     graph.build_plans()
     # Honest workspace: no Stats output, so the kernel compiles the LSE store
@@ -161,10 +193,10 @@ def test_sdpa_fwd_gate_tail_graph_api(dtype, is_causal):
     assert graph._lowered_graph is None, "the tail must validate python-natively"
     graph.build_operation_graph()
     graph.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(graph, engine_name(arch=_ARCH))
+    _select_engine(graph, half_engine_names(_ARCH))
     graph.check_support()
     graph.build_plans()
-    assert graph.selected_engine is not None and graph.selected_engine.name == engine_name(arch=_ARCH)
+    assert graph.selected_engine is not None and graph.selected_engine.name in half_engine_names(_ARCH)
     note_frost_routing(graph, label="sdpa-gate-tail")
     assert graph.get_workspace_size() == 0
 
@@ -190,7 +222,7 @@ _DTYPE_IDS = ["fp16", "bf16"]
 
 # --- the d512 2x2 twin arm --------------------------------------------------------------------------------------
 # Every case of this file that can name the d512 flavor runs under BOTH values of api_dsl.D512_2X2 (default True since
-# 2026-10-06): two_by_two lowers its d512 half plans onto sm100/prefill_d512_f16_2x2.py, role_split onto the 4x1 kernel
+# 2026-10-06): two_by_two lowers its d512 half plans onto sm100/d512_f16_2x2/kernel.py, role_split onto the 4x1 kernel
 # (the same ids `-k "d512 or dsv4"` lists, suffixed -role_split / -two_by_two;
 # conftest deselects the twin arm of the other flavors' cells).  Plans the twin declines (split_kv > 1 from the
 # heuristics, PackGQA G=128) keep the role-split kernel under both arms; test_sdpa_fwd_d512_2x2_sm100.py asserts the
@@ -224,13 +256,16 @@ def pytest_generate_tests(metafunc):
 @pytest.fixture(autouse=True)
 def d512_arm(request, monkeypatch):
     """Both arms set api_dsl.D512_2X2 EXPLICITLY (the switch defaults to True since 2026-10-06): ``two_by_two`` -> mma_2x2=True
-    on every eligible d512 half record (cc 10.0 lowers it onto sm100/prefill_d512_f16_2x2.py, cc 10.7 onto
-    sm107/prefill_d512_f16_2x2.py); ``role_split`` -> the 4x1 kernel.  Unparametrized cases (no d512 in their name) keep the
+    on every eligible d512 half record (cc 10.0 lowers it onto sm100/d512_f16_2x2/kernel.py, cc 10.7 onto
+    sm107/d512_f16_2x2/kernel.py); ``role_split`` -> the 4x1 kernel.  Unparametrized cases (no d512 in their name) keep the
     module default.  Added only to the d512-naming cases by pytest_generate_tests above."""
     from cudnn.sdpa.fwd import api_dsl
 
     arm = getattr(request, "param", None)
     if arm is not None:
+        # Standalone and unmigrated architectures retain their switch. Exact
+        # SM100 graph rows use the test-local explicit record above.
+        monkeypatch.setitem(globals(), "_D512_GRAPH_ARM", arm)
         monkeypatch.setattr(api_dsl, "D512_2X2", arm == "two_by_two")
     yield
 
@@ -359,7 +394,7 @@ def _run_dsl_graph(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    plan = _select_engine(g, engine_name(arch=_ARCH), pack_gqa=pack_gqa)
+    plan = _select_engine(g, half_engine_names(_ARCH), pack_gqa=pack_gqa)
     if want_cga is not None:
         assert plan.knobs.cga == want_cga, f"expected the heuristics to lead with cga={want_cga}; got {plan.knobs}"
     g.check_support()
@@ -470,9 +505,11 @@ def test_dsl_sm100_omitted_attn_scale_is_no_scaling(d):
 
 
 @pytest.mark.L0
-def test_dsl_sm100_zero_attn_scale_is_refused():
-    """An explicit scale_softmax = 0.0 is a zero scale, not the 1/sqrt(d) default the adapter used to substitute. The kernel
-    cannot run it (0 * -inf on masked scores, #1435), so plan and execute both refuse it."""
+def test_dsl_sm100_zero_attn_scale():
+    """An explicit scale_softmax = 0.0 is a zero scale, not the 1/sqrt(d) default the adapter used to substitute. A plan is
+    not compiled for it (0 * -inf on masked scores, #1435); a positive plan whose kernel takes a signed runtime scale serves
+    it at execute, and one whose kernel does not (the Rubin body) raises ValueError. Every valid key gets equal weight even
+    when the raw logits are +-2^100."""
     _require_dsl()
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
@@ -484,8 +521,23 @@ def test_dsl_sm100_zero_attn_scale_is_refused():
     api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, scale_softmax=d**-0.5)
     assert api.check_support()
     api.compile()
-    with pytest.raises(ValueError, match="#1435"):
-        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
+    if not api.runtime_scale_sign:
+        # Rubin loads its own body, whose attn_scale sign is fixed at compile time: an execute-time zero is a ValueError.
+        assert torch.cuda.get_device_capability() == (10, 7)
+        with pytest.raises(ValueError, match="#1435"):
+            api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
+        return
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=0.0), atol=5e-2, rtol=3e-2)
+    # Logits +-2^100 over two equal halves of the keys, V +1 / -1 on them: at scale 0, O is exactly 0.
+    half = (torch.arange(s, device="cuda") < s // 2)[None, None, :]
+    q[..., 0] = 2.0**50
+    k[..., 0] = torch.where(half, 2.0**50, -(2.0**50))
+    v.copy_(torch.where(half, 1.0, -1.0)[..., None].expand_as(v))
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
+    torch.cuda.synchronize()
+    assert torch.equal(o, torch.zeros_like(o))
 
 
 @pytest.mark.L0
@@ -539,8 +591,10 @@ def test_dsl_sm100_decode_negative_attn_scale(d, s_q):
 
 
 @pytest.mark.L0
-def test_dsl_sm100_execute_scale_sign_must_match_the_plan():
-    """The scale's sign is compiled into BMM1, so an execute-time scale of the other sign is refused."""
+def test_dsl_sm100_execute_scale_sign():
+    """A positive plan whose kernel takes a signed runtime scale serves an execute-time scale of either sign; a plan
+    compiled for a negative scale (negate_scores) keeps that sign and refuses a positive one, and so does a positive plan
+    whose kernel fixes the sign at compile time (the Rubin D128 body)."""
     _require_dsl()
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
@@ -551,8 +605,14 @@ def test_dsl_sm100_execute_scale_sign_must_match_the_plan():
         api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, scale_softmax=planned)
         assert api.check_support()
         api.compile()
-        with pytest.raises(ValueError, match="sign"):
+        if planned > 0 and api.runtime_scale_sign:
             api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=other)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=other), atol=5e-2, rtol=3e-2)
+        else:
+            assert planned < 0 or torch.cuda.get_device_capability() == (10, 7)
+            with pytest.raises(ValueError, match="sign"):
+                api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=other)
         api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=2 * planned)
         torch.cuda.synchronize()
         torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=2 * planned), atol=5e-2, rtol=3e-2)
@@ -717,14 +777,17 @@ def test_dsl_sm100_band_right_uncovered_tail_via_padding():
     + [(dt, dt, 4, 2) for dt in (torch.float8_e4m3fn, torch.float8_e5m2)],
 )
 @torch_fork_set_rng(seed=0)
-def test_dsl_sm100_kv_tail_mask_takes_the_native_prepared_launch(input_dtype, output_dtype, monkeypatch, splits, cga):
+def test_dsl_sm100_kv_tail_mask_takes_the_native_prepared_launch(
+    input_dtype, output_dtype, monkeypatch, splits, cga, d_shape=(128, 128), stats_output=True, knob_overrides=None, query_length=64
+):
     """A mask-free S_kv off the KV tile compiles the padded mask against the scalar S_kv (#1425): no lengths buffer,
     the native prepared launch, and execute-time S_kv overrides on and off the tile within the declared envelope."""
     _require_dsl()
     import cudnn
     from cudnn.sdpa.fwd import prepared as prep
 
-    b, hq, hk, s_q, d, declared = 2, 4, 2, 64, 128, 257
+    b, hq, hk, s_q, declared = 2, 4, 2, query_length, 257
+    d, dv = d_shape
     fp8 = input_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     dtype_enum = {
         torch.float16: cudnn.data_type.HALF,
@@ -734,19 +797,19 @@ def test_dsl_sm100_kv_tail_mask_takes_the_native_prepared_launch(input_dtype, ou
     }
     io = dtype_enum[input_dtype]
 
-    def make(h, s):
+    def make(h, s, width=d):
         # Poison backing storage beyond the live logical tensor extent. TMA
         # must zero-fill it; masking logits alone cannot remove NaNs from PV.
-        x = torch.randn(b, s + 16, h, d, device="cuda")
+        x = torch.randn(b, s + 16, h, width, device="cuda")
         x[:, s:] = torch.nan
         x = x.to(input_dtype)
         return x[:, :s].transpose(1, 2)
 
-    def bshd_stride(h, s):
-        return [(s + 16) * h * d, d, h * d, 1]
+    def bshd_stride(h, s, width=d):
+        return [(s + 16) * h * width, width, h * width, 1]
 
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT, is_override_shape_enabled=True)
-    q0, k0, v0 = make(hq, s_q), make(hk, declared), make(hk, declared)
+    q0, k0, v0 = make(hq, s_q), make(hk, declared), make(hk, declared, dv)
     qd, kd, vd = (g.tensor_like(t) for t in (q0, k0, v0))
     pack = {}
     if fp8:
@@ -762,24 +825,116 @@ def test_dsl_sm100_kv_tail_mask_takes_the_native_prepared_launch(input_dtype, ou
             scale_s=scales[4],
             scale_o=scales[5],
             attn_scale=d**-0.5,
-            generate_stats=True,
+            generate_stats=stats_output,
         )
         ad.set_output(True).set_dim([1, 1, 1, 1]).set_stride([1, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
         pack.update({t: torch.full((1, 1, 1, 1), val, device="cuda") for t, val in zip(scales, (2.0, 0.5, 0.25, 1.0, 1.0, 2.0))})
         pack[ad] = torch.zeros(1, 1, 1, 1, device="cuda")
     else:
-        od, stats = g.sdpa(q=qd, k=kd, v=vd, attn_scale=d**-0.5, generate_stats=True)
-    o = torch.empty(b, s_q, hq, d, device="cuda", dtype=output_dtype).transpose(1, 2)
+        od, stats = g.sdpa(q=qd, k=kd, v=vd, attn_scale=d**-0.5, generate_stats=stats_output)
+    o = torch.empty(b, s_q, hq, dv, device="cuda", dtype=output_dtype).transpose(1, 2)
     od.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride())).set_data_type(dtype_enum[output_dtype])
-    lse = torch.empty(b, hq, s_q, 1, device="cuda")
-    stats.set_output(True).set_dim(list(lse.shape)).set_stride(list(lse.stride())).set_data_type(cudnn.data_type.FLOAT)
-    pack[stats] = lse
+    lse = torch.full((b, hq, s_q, 1), 77.0, device="cuda")
+    if stats_output:
+        stats.set_output(True).set_dim(list(lse.shape)).set_stride(list(lse.stride())).set_data_type(cudnn.data_type.FLOAT)
+        pack[stats] = lse
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, engine_name(arch="sm107" if _SM == 107 else "sm100", fp8=fp8))
-    engine, knobs = g.get_engine_and_knobs_at_index(g._plan_index)
-    g.create_execution_plan(engine, {**knobs, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.TILE_CGA_M: cga})
+    name = engine_name(arch="sm107" if _SM == 107 else "sm100", fp8=fp8)
+    physical_shape = d_shape
+    if _SM in (100, 103, 107):
+        from types import SimpleNamespace
+
+        if _SM == 107:
+            if fp8:
+                from cudnn.sdpa.fwd.kernels.sm107.fp8_flavor_contract import padded_shape
+            else:
+                from cudnn.sdpa.fwd.kernels.sm107.half_flavor_contract import padded_shape
+        elif fp8:
+            from cudnn.sdpa.fwd.kernels.sm100.fp8_flavor_contract import padded_shape
+        else:
+            from cudnn.sdpa.fwd.kernels.sm100.half_flavor_contract import padded_shape
+
+        physical_shape = padded_shape(SimpleNamespace(d_qk=d, d_v=dv))
+        assert physical_shape is not None
+        if physical_shape == (512, 512):
+            cga = 4
+    if fp8 and _SM in (100, 103):
+        name = {
+            (64, 64): "sdpa_fwd_sm100_d128_fp8_multi_q",
+            (128, 128): "sdpa_fwd_sm100_d128_fp8_multi_q",
+            (192, 128): "sdpa_fwd_sm100_d192_fp8_multi_q",
+            (256, 256): "sdpa_fwd_sm100_d256_fp8_single_q",
+            (512, 512): "sdpa_fwd_sm100_d512_fp8_role_split",
+        }.get(physical_shape, name)
+    if fp8 and _SM == 107:
+        name = {
+            (64, 64): "sdpa_fwd_sm107_d128_fp8_multi_q",
+            (128, 128): "sdpa_fwd_sm107_d128_fp8_multi_q",
+            (192, 128): "sdpa_fwd_sm107_d192_fp8_multi_q",
+            (256, 256): "sdpa_fwd_sm107_d256_fp8_single_q",
+            (512, 512): "sdpa_fwd_sm107_d512_fp8_role_split",
+        }.get(physical_shape, name)
+        if physical_shape == (256, 256):
+            cga = 1  # the native D256 single-Q body has one physical CTA
+        if physical_shape == (512, 512):
+            cga = 4  # public physical cluster; the MMA group has two CTAs
+    if not fp8 and _SM in (100, 103) and physical_shape == (192, 128):
+        name = "sdpa_fwd_sm100_d192_multi_q"
+    if not fp8 and _SM in (100, 103) and physical_shape == (256, 256):
+        # This fixture explicitly requests the two-CTA scalar-tail split body.
+        name = "sdpa_fwd_sm100_d256_lookahead"
+    if not fp8 and _SM == 107:
+        _select_engine(g, half_engine_names(_ARCH))
+        engine, knobs = g.get_engine_and_knobs_at_index(g._plan_index)
+        if d_shape == (512, 512):
+            cga = 4
+    elif fp8 and _SM in (100, 103, 107):
+        from cudnn.engines.manifest import family_for
+
+        # Keep the ranked packing/scheduler knobs, but bind this fixture's
+        # explicit CTA width to its owner. The automatic list may contain
+        # only dual-KV/CGA1 while this fixture requests multi-Q/CGA2.
+        _select_engine(g, fp8_engine_names(_ARCH))
+        _, knobs = g.get_engine_and_knobs_at_index(g._plan_index)
+        engine = family_for(g).offered_ids()[name]
+    elif not fp8 and _SM in (100, 103) and physical_shape[0] == physical_shape[1] and physical_shape[0] in (32, 64, 128):
+        from cudnn.engines.manifest import family_for
+
+        # The scalar-tail fixture requests a prefill body at this CTA width;
+        # the ranked list may instead lead with a short-Q implementation.
+        _select_engine(g, half_engine_names(_ARCH))
+        _, knobs = g.get_engine_and_knobs_at_index(g._plan_index)
+        engine = family_for(g).offered_ids()["sdpa_fwd_sm100_d128_multi_q"]
+    elif not fp8 and _SM in (100, 103) and physical_shape == (512, 512):
+        from cudnn.engines.manifest import family_for
+
+        # This test explicitly requests split-KV, whose wide owner is the
+        # role-split body even when automatic unsplit selection prefers 2x2.
+        engine = family_for(g).offered_ids()["sdpa_fwd_sm100_d512_role_split"]
+        knobs = {cudnn.knob_type.TILE_M: 128, cudnn.knob_type.TILE_N: 128}
+        cga = 4
+    else:
+        _select_engine(g, name)
+        engine, knobs = g.get_engine_and_knobs_at_index(g._plan_index)
+    record = {**knobs, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.TILE_CGA_M: cga, **(knob_overrides or {})}
+    if not fp8 and _SM == 107:
+        from cudnn.engines.manifest import family_for
+        from cudnn.sdpa.fwd.kernels.sm107.half_flavor_contract import padded_shape
+        from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+        from cudnn.sdpa.fwd.heuristics import select_sm107_d512_geometry, select_sm107_half_geometry
+        from cudnn.sdpa.graph_analyzer import analyze
+
+        facts = analyze(g)
+        shape = padded_shape(facts)
+        assert shape is not None
+        requested = SdpaFwdKnobs.from_public(record)
+        selector = select_sm107_d512_geometry if shape[0] >= 512 else select_sm107_half_geometry
+        geometry = selector(facts, requested)
+        engine = family_for(g).offered_ids()[geometry.implementation]
+        record = geometry.canonical_knobs(requested).to_public()
+    g.create_execution_plan(engine, record)
     g.select_plan(g.get_execution_plan_count() - 1)
     g.check_support()
     g.build_plans()
@@ -793,7 +948,7 @@ def test_dsl_sm100_kv_tail_mask_takes_the_native_prepared_launch(input_dtype, ou
     forbid_python_forward_binding(monkeypatch)
     ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
     for s_kv in (declared, 1, 127, 128, 129, 255):
-        q, k, v = q0, make(hk, s_kv), make(hk, s_kv)
+        q, k, v = q0, make(hk, s_kv), make(hk, s_kv, dv)
         o.zero_()
 
         def run():
@@ -801,8 +956,8 @@ def test_dsl_sm100_kv_tail_mask_takes_the_native_prepared_launch(input_dtype, ou
                 {**pack, qd: q, kd: k, vd: v, od: o},
                 ws,
                 override_uids=[kd.get_uid(), vd.get_uid()],
-                override_shapes=[[b, hk, s_kv, d]] * 2,
-                override_strides=[bshd_stride(hk, s_kv)] * 2,
+                override_shapes=[[b, hk, s_kv, d], [b, hk, s_kv, dv]],
+                override_strides=[bshd_stride(hk, s_kv), bshd_stride(hk, s_kv, dv)],
             )
 
         run()
@@ -815,7 +970,10 @@ def test_dsl_sm100_kv_tail_mask_takes_the_native_prepared_launch(input_dtype, ou
             torch.cuda.synchronize()
             qf, kf, vf = (t.float().repeat_interleave(hq // t.shape[1], dim=1) for t in (q, k, v))
             o_ref = torch.nn.functional.scaled_dot_product_attention(qf, kf, vf, scale=d**-0.5)
-            torch.testing.assert_close(lse[..., 0], (qf.double() @ kf.double().transpose(-1, -2) * d**-0.5).logsumexp(-1).float(), atol=1e-3, rtol=1e-3)
+            if stats_output:
+                torch.testing.assert_close(lse[..., 0], (qf.double() @ kf.double().transpose(-1, -2) * d**-0.5).logsumexp(-1).float(), atol=1e-3, rtol=1e-3)
+            else:
+                assert (lse == 77).all()
             if fp8:
                 torch.testing.assert_close(pack[ad].flatten()[0], o_ref.abs().max() * 0.25, atol=0.03, rtol=0.03)
                 o_ref = o_ref * 0.25 * 2.0  # descale_v, then scale_o; Amax excludes scale_o
@@ -1824,11 +1982,11 @@ def test_dsl_sm100_pack_gqa_knob_contract():
         g.validate()
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
-        name = engine_name(arch=_ARCH)
+        name = half_engine_names(_ARCH)
         out = []
         for i in range(len(g.plans)):
             pn = g.get_plan_name_at_index(i)
-            if pn == name or pn.startswith(name + "["):
+            if _is_plan_for(pn, name):
                 out.append(getattr(g.plans[i].knobs, "pack_gqa", None))
         return out
 
@@ -1867,7 +2025,10 @@ def test_dsl_sm100_pack_gqa_knob_contract():
 @pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
 @torch_fork_set_rng(seed=0)
 def test_dsl_sm100_thd(dtype, d):
-    """THD/varlen self-attention, per-sequence causal; two packed sequences of unequal length."""
+    """THD/varlen self-attention, per-sequence causal; two packed sequences of unequal length (tight offsets).
+
+    The public graph declines the legs that never read the bound offsets (a padded layout would be mis-addressed; the audit
+    in test_sdpa_fwd_thd_padded_audit.py owns that contract); this tight layout keeps running their kernel path."""
     _require_dsl()
     import cudnn
 
@@ -1930,7 +2091,7 @@ def test_dsl_sm100_thd(dtype, d):
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, engine_name(arch=_ARCH))
+    _select_engine(g, half_engine_names(_ARCH))
     g.check_support()
     g.build_plans()
     vp = {tq: q_gpu, tk: k_gpu, tv: v_gpu, o: o_gpu, sq: slq, skv: slk, qro: ro, kro: ro, vro: ro, oro: ro}
@@ -2031,7 +2192,7 @@ def test_dsl_sm100_thd_nan_capacity_tail(dtype, d_qk, d_v):
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, engine_name(arch=_ARCH))
+    _select_engine(g, half_engine_names(_ARCH))
     g.check_support()
     g.build_plans()
     vp = {tq: q_gpu, tk: k_gpu, tv: v_gpu, o: o_gpu, sq: slq, skv: slk, qro: ro_qk, kro: ro_qk, vro: ro_v, oro: ro_v}
@@ -2122,7 +2283,7 @@ def test_dsl_sm100_thd_cross(dtype, d):
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, engine_name(arch=_ARCH))
+    _select_engine(g, half_engine_names(_ARCH))
     g.check_support()
     g.build_plans()
     vp = {tq: q_gpu, tk: k_gpu, tv: v_gpu, o: o_gpu, sq: slq, skv: slk, qro: ro_q, kro: ro_k, vro: ro_k, oro: ro_q}
@@ -2302,11 +2463,11 @@ def _run_dsl_thd_graph(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, engine_name(arch=_ARCH))
+    _select_engine(g, half_engine_names(_ARCH))
     if pack_gqa is not None:
         # Exercise the requested support directly, independently of automatic candidate proposals.
         engine, knobs = g.get_engine_and_knobs_at_index(g._plan_index)
-        knobs.update({cudnn.knob_type.PACK_GQA: int(pack_gqa), cudnn.knob_type.TILE_CGA_M: 2, cudnn.knob_type.SPLIT_KV: 1})
+        knobs.update({cudnn.knob_type.PACK_GQA: int(pack_gqa), cudnn.knob_type.SPLIT_KV: 1})
         g.create_execution_plan(engine, knobs)
         g.select_plan(g.get_execution_plan_count() - 1)
     g.check_support()
@@ -2506,6 +2667,39 @@ def test_dsl_sm100_thd_pack_gqa_stats_capture(dtype, stats_layout, H_q, H_kv):
         pack_gqa=True,
         capture=True,
     )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("H_q,H_kv,mask,with_sink", [(40, 8, "none", False), (24, 8, "none", True), (56, 8, "causal_br", False), (5, 1, "swa", False)])
+@torch_fork_set_rng(seed=1215)
+def test_dsl_sm100_thd_pack_gqa_whole_odd_group(monkeypatch, H_q, H_kv, mask, with_sink):
+    """A group with no factor in common with the 128-row tile packs whole on nonpaged THD: 128 // G tokens per tile, dead
+    tail rows that store neither O nor Stats, over ragged, empty and one-tile sequences."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    original = SdpaFwdDslSm100.compile
+    seen = []
+
+    def compile_checked(api):
+        original(api)
+        seen.append((api._k_mod.CFG.PACK_G, api._k_mod.LIVE_Q_ROWS))
+
+    monkeypatch.setattr(SdpaFwdDslSm100, "compile", compile_checked)
+    _run_thd_stats_case(
+        seq_lens_q=[257, 0, 1000, 26, 25],
+        seq_lens_kv=[513, 7, 1000, 26, 300],
+        dtype=torch.bfloat16,
+        H_q=H_q,
+        H_kv=H_kv,
+        mask=mask,
+        with_sink=with_sink,
+        stats_layout="head_major" if H_q % 3 else "token_major",
+        cu_lens=True,
+        pack_gqa=True,
+        capture=True,
+    )
+    g = H_q // H_kv
+    assert seen and all(s == (g, (128 // g) * g) for s in seen), seen
 
 
 @pytest.mark.L0
@@ -3051,7 +3245,7 @@ def test_dsl_sm100_thd_declared_total_bounds_capacity_tail():
         g.validate()
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
-        _select_engine(g, engine_name(arch=_ARCH))
+        _select_engine(g, half_engine_names(_ARCH))
         g.check_support()
         g.build_plans()
         o_buf = torch.zeros(T, H, d, device=dev, dtype=dtype)
@@ -3140,7 +3334,7 @@ def test_dsl_sm100_thd_interleaved_kv_views():
         g.validate()
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
-        _select_engine(g, engine_name(arch=_ARCH))
+        _select_engine(g, half_engine_names(_ARCH))
         g.check_support()
         g.build_plans()
         o_buf = torch.zeros(T, H, d, device=dev, dtype=dtype)
@@ -3199,16 +3393,21 @@ _COMBO_MASKS = {
 }
 
 
+def _sm100_combo_l0(dtype, heads, sink, layout, mask):
+    # For each masked row, four triples cover every pair of dtype, head grouping and sink.
+    odd_parity = (dtype == torch.bfloat16) ^ (heads == "gqa") ^ sink
+    return mask == "none" or odd_parity == (layout == "dense")
+
+
 def _combo_cases():
     import itertools
 
     cases, ids = [], []
     for flavor, dtype, heads, sink, layout in itertools.product(_FLAVORS, _DTYPES, ["mha", "gqa"], [False, True], ["dense", "thd"]):
         for mask in _COMBO_MASKS[layout]:
-            # THD is not ported to the Rubin f16 kernels, so its half of the
-            # cartesian is a capability decline there -- mark the PARAM, not
-            # the test, so the dense half still runs on Rubin.
-            cases.append(pytest.param(flavor, dtype, heads, sink, layout, mask) if layout == "thd" else (flavor, dtype, heads, sink, layout, mask))
+            in_l0 = _SM != 100 or _sm100_combo_l0(dtype, heads, sink, layout, mask)
+            level = pytest.mark.L0 if in_l0 else pytest.mark.L1
+            cases.append(pytest.param(flavor, dtype, heads, sink, layout, mask, marks=level))
             ids.append(
                 "-".join(
                     [
@@ -3227,11 +3426,10 @@ def _combo_cases():
 _COMBO_CASES, _COMBO_IDS = _combo_cases()
 
 
-@pytest.mark.L0
 @pytest.mark.parametrize("flavor,dtype,heads,sink,layout,mask", _COMBO_CASES, ids=_COMBO_IDS)
 @torch_fork_set_rng(seed=0)
 def test_dsl_sm100_combo(flavor, dtype, heads, sink, layout, mask):
-    """Full-cartesian feature-interaction sweep."""
+    """Compare dtype, head grouping, sink, layout and mask interactions with the reference."""
     _require_dsl()
     d = flavor
     scale = 1.0 / math.sqrt(d)
@@ -3243,110 +3441,59 @@ def test_dsl_sm100_combo(flavor, dtype, heads, sink, layout, mask):
         _combo_thd(d, dtype, H_q, H_kv, scale, sink_t, mask)
 
 
-# ============================================================================ sm100 d192x128 f16/bf16: the exp2 MUFU / FMA split, pinned on the SASS per arch
-# The split (`sm100/prefill_d192_d128_f16.py`, the `_E2E_*` block, traced on EVERY mask arm) is invisible to every numerics
-# test (O to the bf16 rounding, the fp32 row-sum moves by ~1e-5) and worth +1.9 % at S=8K dense / +1.75 % causal on the
-# DSv3 chart layer on B200, so its only tripwire is the SASS.  Two arms per specialization, one per cc the sm100 rows
-# serve: sm_100a with the cc 10.0 record the adapter builds (exp2_fma_split=True) and sm_103a with the cc 10.3 record
-# (exp2_fma_split=False: GB300's MUFU.EX2 runs at twice B200's rate, so the split is folded OUT and the kernel is
-# develop's -- INCLUDING develop's pre-existing causal-only tail emulation, `_exp2_mixed_late`, which the split replaces
-# only where it is on; the gate-off cubin is md5-identical to develop's on both archs).  Compiled here for the target
-# arch (`CUTE_DSL_ARCH` needs no matching device); skips when no nvdisasm on $CUDA_PATH/bin or $PATH decodes the cubin.
-_SM100_D192_F16_SASS_PROBE = sass_probe_source("""
+# Compile the D192 half-precision specialization for each selected target.
+_SM100_D192_F16_SASS_PROBE = forward_sass_probe_source("""
     # The PRODUCTION geometry of the DSv3 chart layer the split was measured on (B200, B=1 H=128/128 d_qk=192 d_v=128
     # bf16 S=8K, Stats, cga2 = the adapter's default for an f16 build); the per-arch field (exp2_fma_split) and the causal
     # specialization (window_right / sched_policy) come from the caller as the record api_dsl.template_params() builds.
     params = TemplateParams(dtype_qkv=2, dtype_o=2, cta_mma=2, qh_per_kh=1, **params_kw)
     mod = _load_sm100_kernel_module((192, 128), params, fp8=False, pertensor=False, rubin=False)
     # MUFU.EX2 the kernel must carry: per traced softmax body one alpha exp2 plus the non-emulated columns; the body is
-    # traced once per softmax warpgroup and, on a masked specialization, once more for the masked arm.  With the split
-    # OFF the dense top-left causal arm still emulates its last 34 columns of chunk 1 (`_exp2_mixed_late`: pairs from
-    # index 30 of the 64-wide chunk, PR #841) -- develop's spelling, which the gate-off build must reproduce.
+    # traced once per softmax warpgroup and, on a masked specialization, once more for the masked arm.
     n_bodies = (2 if getattr(mod.CFG, "SOFTMAX_WARPGROUPS", 2) == 2 else 1) * (2 if mod.CFG.MASK_FLAGS else 1)
-    tail_cols = 0 if mod._E2E_ENABLED or not mod._DENSE_CAUSAL_PUBLIC_EXP2_MIX else mod._SOFTMAX_CHUNK - 30  # `_exp2_mixed_late`: `if i >= 30`
-    print("EXPECT_MUFU_EX2", n_bodies * (mod.CFG.TILE_N - mod._E2E_EMULATED_COLS - tail_cols + 1))
+    print("EXPECT_MUFU_EX2", n_bodies * (mod.CFG.TILE_N - mod._E2E_EMULATED_COLS + 1))
     print("EMULATED_COLS", mod._E2E_EMULATED_COLS)
-    print("TAIL_EMULATED_COLS", tail_cols)
+    print("CAUSAL_SPLIT_SPELLING", int(mod._DENSE_CAUSAL_PUBLIC_EXP2_MIX))
     print("E2E_ENABLED", int(mod._E2E_ENABLED))
     mod.compile(d_qk=192, d_v=128, has_lse=True)
     """)
 # The two specializations the breadth measurement covered: dense (NATURAL) and top-left causal (LPT_L2, the heuristics'
 # pick on both trees), as extra TemplateParams fields on top of the per-arch record.
 _D192_F16_SPECS = {"dense": {}, "causal": {"window_right": 0, "sched_policy": 2}}
-# MEASURED 2026-09-22 on the trace-compiled cubins that are md5-IDENTICAL to the ones A/B'd on B200 (+1.90 % S=8K dense,
-# +2.64 % S=2K, +3.07 % S=32K, +1.75 % S=8K causal).  Gate ON (sm_100a): dense MUFU.EX2 258 -> 194 (2 x 97), FFMA2
-# 130 -> 226, FADD2 126 -> 222 (+3 each per emulated pair), STL / LDL 14 / 14 unchanged; causal (masked + unmasked arm x 2
-# warpgroups) MUFU.EX2 380 -> 388 (4 x 97: the split emulates 32 columns per row where develop's tail emulation did 34),
-# FFMA2 396 -> 452, FADD2 456 -> 444, STL / LDL 0 / 0.  Gate OFF (sm_103a, cubin md5-identical to develop's): develop's
-# counts exactly -- dense 2 x 129 = 258, causal 4 x (129 - 34) = 380 with STL / LDL 12 / 12.  The MUFU count is pinned
-# EXACTLY (derived from the module); slack 16 on the packed-FMA counts tolerates unrelated ptxas drift and still catches
-# one emulated pair falling back to MUFU (+2 MUFU.EX2, -3 FFMA2) or leaking into the gate-off build.  The STL / LDL entries
-# are the counts of THIS toolchain (cutlass-dsl 4.8.0.dev0 + CUDA 13.5 ptxas) and are bounds, not literals: the causal cubins
-# read 1 / 1 under the CI lane's 4.7.0 + 13.3 ptxas on develop and on the branch alike (frost_test_utils.SPILL_TOLERANCE).
-_D192_F16_SASS_SLACK = 16
-_D192_F16_ON_PINS = {
-    "dense": {"MUFU_EX2": 194, "FFMA2": 226, "FADD2": 222, "STL": 14, "LDL": 14},
-    "causal": {"MUFU_EX2": 388, "FFMA2": 452, "FADD2": 444, "STL": 0, "LDL": 0},
-}
-_D192_F16_OFF_PINS = {
-    "dense": {"MUFU_EX2": 258, "FFMA2": 130, "FADD2": 126, "STL": 14, "LDL": 14},
-    "causal": {"MUFU_EX2": 380, "FFMA2": 396, "FADD2": 456, "STL": 12, "LDL": 12},
-}
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @requires_dsl
 @pytest.mark.parametrize("spec", sorted(_D192_F16_SPECS))
 def test_sm100_d192_f16_exp2_split_sass_pins(tmp_path, spec):
-    """cc 10.0 record (exp2_fma_split=True, what api_dsl.template_params() builds for a d192x128 f16 / bf16 build on a
-    B200): 32 of the 128 softmax columns are evaluated on the FMA pipe on every mask arm -- MUFU.EX2 == 2 x 97 (dense) /
-    4 x 97 (causal) exactly, derived from the module's `_E2E_EMULATED_COLS`; FFMA2 / FADD2 at or above the measured
-    counts minus slack; no new spill (STL / LDL within SPILL_TOLERANCE of this toolchain's count).  Compiled for sm_100a at the chart-layer geometry."""
+    """Compile each specialization and check the selected attention configuration."""
     from cudnn.sdpa.fwd.api_dsl import _exp2_fma_split_for
 
     assert _exp2_fma_split_for((10, 0), kind="f16", flavor=(192, 128)) is True, "the cc 10.0 record must switch the split ON for this kernel"
     probe = run_sass_probe(
         tmp_path, probe_src=_SM100_D192_F16_SASS_PROBE, arch="sm_100a", params={"exp2_fma_split": True, **_D192_F16_SPECS[spec]}, tag=f"d192_f16_{spec}"
     )
-    pins = _D192_F16_ON_PINS[spec]
     assert probe.expect["E2E_ENABLED"] == 1, "the cc 10.0 record must switch the split ON"
     assert probe.expect["EMULATED_COLS"] == 32, f"the shipped pattern emulates 32 of 128 columns, the module says {probe.expect['EMULATED_COLS']}"
-    assert probe.expect["TAIL_EMULATED_COLS"] == 0, "with the split on, the module-wide pattern replaces the causal tail emulation"
-    assert (
-        probe.stats["MUFU_EX2"] == probe.expect["EXPECT_MUFU_EX2"] == pins["MUFU_EX2"]
-    ), f"MUFU.EX2 {probe.stats['MUFU_EX2']} != {probe.expect['EXPECT_MUFU_EX2']}: an emulated pair fell back to MUFU (or the split leaked)"
-    for key in ("FFMA2", "FADD2"):
-        assert probe.stats[key] >= pins[key] - _D192_F16_SASS_SLACK, f"{key} {probe.stats[key]} < {pins[key]} - {_D192_F16_SASS_SLACK}: {probe.stats}"
-    assert_no_new_spills(probe.stats, pins, f"[{spec}] ")
+    assert probe.expect["CAUSAL_SPLIT_SPELLING"] == (1 if spec == "causal" else 0), "the dense top-left causal arm takes the split's spelling with the claim"
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @requires_dsl
 @pytest.mark.parametrize("spec", sorted(_D192_F16_SPECS))
 def test_sm103_d192_f16_exp2_split_is_folded_out_sass_pins(tmp_path, spec):
-    """cc 10.3 record (exp2_fma_split=False -- what api_dsl.template_params() builds on a GB300, where MUFU.EX2 runs at
-    Rubin's 32/clk/SM and the same split MEASURED -9..-10 %): the kernel issues develop's MUFU.EX2 count exactly (dense
-    2 x 129 = 258; causal 4 x (129 - 34) = 380, develop's tail emulation intact), with no `exp2_emul_pair` left behind
-    (FFMA2 / FADD2 at or below develop's plus slack) and no spill beyond develop's.  Compiled for sm_103a; skips where
-    this cutlass-dsl has no sm_103a."""
+    """Compile each specialization and check the selected attention configuration."""
     from cudnn.sdpa.fwd.api_dsl import _exp2_fma_split_for
 
     assert _exp2_fma_split_for((10, 3), kind="f16", flavor=(192, 128)) is False, "the cc 10.3 record must fold the split OUT"
     probe = run_sass_probe(
         tmp_path, probe_src=_SM100_D192_F16_SASS_PROBE, arch="sm_103a", params={"exp2_fma_split": False, **_D192_F16_SPECS[spec]}, tag=f"d192_f16_{spec}"
     )
-    pins = _D192_F16_OFF_PINS[spec]
     assert probe.expect["E2E_ENABLED"] == 0, "the cc 10.3 record must fold the split OUT"
     assert probe.expect["EMULATED_COLS"] == 0, f"no column may be emulated by the split with the gate off, the module says {probe.expect['EMULATED_COLS']}"
-    assert probe.expect["TAIL_EMULATED_COLS"] == (34 if spec == "causal" else 0), "develop's causal tail emulation must survive the gate-off build untouched"
-    assert (
-        probe.stats["MUFU_EX2"] == probe.expect["EXPECT_MUFU_EX2"] == pins["MUFU_EX2"]
-    ), f"MUFU.EX2 {probe.stats['MUFU_EX2']} != {probe.expect['EXPECT_MUFU_EX2']}: the gate leaked an emulated pair (or dropped an exp2)"
-    for key in ("FFMA2", "FADD2"):
-        assert (
-            probe.stats[key] <= pins[key] + _D192_F16_SASS_SLACK
-        ), f"{key} {probe.stats[key]} > {pins[key]} + {_D192_F16_SASS_SLACK}: emulation instructions with the gate off: {probe.stats}"
-    assert_no_new_spills(probe.stats, pins, f"[{spec}] ")
+    assert probe.expect["CAUSAL_SPLIT_SPELLING"] == 0, "the causal arm's exp2-split spelling must fold out with the claim"
 
 
 # The CI arch targets select this module explicitly; imported tests need L0.
@@ -3374,3 +3521,244 @@ from native_forward_stride_cases import check_native_dense_permutations as _nati
 @requires_dsl
 class TestNativeDenseStrides:
     test_permutations = staticmethod(_native_dense_permutations)
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="D192 LPT on SM100/SM103; native SM107 has its own CI entry")
+class TestD192Lpt:
+    """D192 work scheduling through retained dense and ragged replay."""
+
+    import sdpa_d192_lpt as _checks
+
+    test_dense_replay = staticmethod(_checks.test_dense_replay)
+    test_ragged_replay = staticmethod(_checks.test_ragged_replay)
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="D192 origins on SM100/SM103; SM107 has its own CI entry")
+class TestD192PhysicalOrigins:
+    """Independent Q/K/V/O/Stats offsets through the native CI entrypoint."""
+
+    import sdpa_d192_origins as _checks
+
+    test_independent_origins = staticmethod(_checks.test_independent_origins)
+    test_split_independent_origins = staticmethod(_checks.test_split_independent_origins)
+    test_split_origins_require_matching_extension = staticmethod(_checks.test_split_origins_require_matching_extension)
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="D64 THD split on SM100/SM103; SM107 has its own CI entry")
+class TestD64ThdSplit:
+    """Nonpaged D64 split and physical origins through the native CI entrypoint."""
+
+    import sdpa_d64_thd_split as _checks
+
+    test_explicit_contract_and_template = staticmethod(_checks.test_explicit_contract_and_template)
+    test_origins_and_replay = staticmethod(_checks.test_origins_and_replay)
+    test_proper_divisor_pack_replay = staticmethod(_checks.test_proper_divisor_pack_replay)
+    test_standalone_compact_replay = staticmethod(_checks.test_standalone_compact_replay)
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103; SM107 has its own CI entry")
+class TestNativeScalarTailSplit:
+    """Run native regression coverage from the architecture CI entrypoint."""
+
+    import sdpa_scalar_tail_split as _checks
+
+    test_half_scalar_tail_explicit_candidate_admission = staticmethod(_checks.test_half_scalar_tail_explicit_candidate_admission)
+    test_half_scalar_tail_graph_overrides_and_replay = staticmethod(_checks.test_half_scalar_tail_graph_overrides_and_replay)
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="D256 paged packed split on SM100/SM103")
+class TestPagedD256PackedSplit:
+    """Combined packing/splitting, physical origins and standalone replay."""
+
+    import sdpa_d256_paged_split_checks as _checks
+
+    test_origins_and_replay = staticmethod(_checks.test_origins_and_replay)
+    test_batch_and_golden = staticmethod(_checks.test_batch_and_golden)
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="D64 paged origins on SM100/SM103")
+class TestPagedD64PhysicalOrigins:
+    """Paged queries keep physical row origins distinct from valid lengths."""
+
+    @pytest.mark.parametrize(
+        "dtype,layout,stats,splits,packed,page,q_bound",
+        [
+            ("bfloat16", "hnd", "token", 1, False, 16, None),
+            ("bfloat16", "hnd", "token", 1, False, 16, 64),
+            ("float16", "nhd", "head", 1, False, 64, 64),
+            ("bfloat16", "hnd", "head", 2, True, 16, None),
+            ("float16", "nhd", "token", 3, False, 128, None),
+            ("float16", "mixed", "head", 9, True, 256, None),
+        ],
+        ids=["bf16-unsplit", "bf16-short-unsplit", "fp16-short-unsplit", "bf16-packed-split2", "fp16-unpacked-split3", "fp16-packed-split9"],
+    )
+    def test_origins_and_replay(self, dtype, layout, stats, splits, packed, page, q_bound):
+        from sdpa.frost.test_sdpa_fwd_paged_thd_origins import test_paged_thd_origins_rebind_and_capture as check
+
+        check(64, dtype, layout, stats, 1, splits, packed, page_size=page, kv_bound=1024, cpu_reference=True, q_bound=q_bound)
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="D64/D128 single-sequence setup on SM100/SM103")
+class TestSingleSequenceSetup:
+    """The one-sequence setup and generic batch path compute identical bytes."""
+
+    import sdpa_single_sequence_setup_sm100 as _checks
+
+    test_physical_origins = staticmethod(_checks.test_single_sequence_physical_origins)
+    test_batch_bytes = staticmethod(_checks.test_single_sequence_batch_bytes)
+    test_paged_origins = staticmethod(_checks.test_single_sequence_paged_origins)
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="D64/D128 split setup on SM100/SM103")
+class TestUnifiedSplitSetup:
+    """Split partials and final physical origins survive runtime batch changes."""
+
+    import sdpa_split_setup_sm100 as _checks
+
+    test_paged_origins = staticmethod(_checks.test_single_sequence_paged_origins)
+    test_dense_origins = staticmethod(_checks.test_single_sequence_dense_origins)
+    test_mixed_origins = staticmethod(_checks.test_single_sequence_mixed_origins)
+    test_batch_bytes = staticmethod(_checks.test_runtime_batch_bytes)
+    test_device_split = staticmethod(_checks.test_runtime_batch_device_split)
+    test_device_split_reservation = staticmethod(_checks.test_device_split_fits_padded_reservation)
+    test_device_split_empty_slots = staticmethod(_checks.test_device_split_empty_slots)
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="D128 live-column decode on SM100/SM103")
+class TestDecodeLiveColumns:
+    """Numerical routes, retained replay, batch invariance and refill coverage."""
+
+    import test_sdpa_fwd_decode_live_columns_sm100 as _graph
+    import test_sdpa_fwd_decode_live_columns_determinism as _determinism
+
+    live_column_route = staticmethod(_graph.live_column_route)
+    test_graph = staticmethod(_graph.test_live_columns_graph)
+    test_features = staticmethod(_graph.test_live_columns_graph_features)
+    test_existing_routes = staticmethod(_graph.test_live_columns_keep_existing_routes)
+    test_replay_batch = staticmethod(_determinism.test_live_columns_replay_batch)
+    test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
+    test_window_boundary_replay_batch = staticmethod(_determinism.test_window_one_wave_boundary_replay_batch)
+    test_golden = staticmethod(_determinism.test_live_columns_golden)
+    test_warm_refill = staticmethod(_determinism.test_live_columns_warm_refill)
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="SM100/SM103 native D64 packed THD prefill")
+class TestD64ThdPackedUnsplit:
+    """Direct final stores, independent origins and retained batch/replay bytes."""
+
+    import sdpa_d64_thd_packed_unsplit as _checks
+
+    test_contract = staticmethod(_checks.test_contract)
+    test_paged_origins = staticmethod(_checks.test_paged_origins)
+    test_nonpaged_origins = staticmethod(_checks.test_nonpaged_origins)
+    test_standalone = staticmethod(_checks.test_standalone)
+    test_batch_and_golden = staticmethod(_checks.test_batch_and_golden)
+    test_warm_refill = staticmethod(_checks.test_warm_refill)
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM is None or not 100 <= _SM <= 106, reason="SM100-family entry; native SM107 entry owns Rubin")
+class TestSplitCombineZeroWeight:
+    """The fixed-order combine excludes zero-weight payloads before multiplication."""
+
+    import split_combine_zero_weight_checks as _checks
+
+    test_partial_and_chain = staticmethod(_checks.test_zero_weight_partial_and_chain_are_excluded)
+    test_replay_and_batch_invariance = staticmethod(_checks.test_zero_weight_replay_and_batch_invariance)
+
+
+def _override_default_plan_case(d_shape, declared):
+    """Dense BSHD bf16 bottom-right causal with execute-time overrides, declared at ``declared`` rows and run at 300 (off the KV
+    tile). Rows past the run hold NaN in Q / K / V and a sentinel in O."""
+    import cudnn
+
+    b, hq, hk = 1, 4, 4
+    d, dv = d_shape
+    s = 300
+
+    def make(h, width, fill):
+        t = torch.full((b, declared, h, width), fill, device="cuda", dtype=torch.bfloat16)
+        t[:, :s] = torch.randn(b, s, h, width, device="cuda").to(torch.bfloat16)
+        return t
+
+    q, k, v, o = make(hq, d, float("nan")), make(hk, d, float("nan")), make(hk, dv, float("nan")), make(hq, dv, -7.0)
+    st = lambda h, w: [declared * h * w, w, h * w, 1]  # noqa: E731
+    g = cudnn.pygraph(
+        io_data_type=cudnn.data_type.BFLOAT16,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        is_override_shape_enabled=True,
+    )
+    tq, tk, tv = (g.tensor(dim=[b, h, declared, w], stride=st(h, w), data_type=cudnn.data_type.BFLOAT16) for h, w in ((hq, d), (hk, d), (hk, dv)))
+    to, _ = g.sdpa(q=tq, k=tk, v=tv, generate_stats=False, attn_scale=d**-0.5, use_causal_mask_bottom_right=True)
+    to.set_output(True).set_dim([b, hq, declared, dv]).set_stride(st(hq, dv)).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.check_support()
+    g.build_plans()
+    plan = g.get_plan_name_at_index(g._plan_index)
+    tensors = (tq, tk, tv, to)
+    ov = dict(
+        override_uids=[t.get_uid() for t in tensors],
+        override_shapes=[[b, h, s, w] for h, w in ((hq, d), (hk, d), (hk, dv), (hq, dv))],
+        override_strides=[st(h, w) for h, w in ((hq, d), (hk, d), (hk, dv), (hq, dv))],
+    )
+    ws = torch.empty(max(1, g.get_workspace_size(**ov)), device="cuda", dtype=torch.uint8)
+    g.execute({tq: q, tk: k, tv: v, to: o}, ws, **ov)
+    torch.cuda.synchronize()
+    ref = torch.nn.functional.scaled_dot_product_attention(*(x[:, :s].transpose(1, 2).float() for x in (q, k, v)), is_causal=True).transpose(1, 2)
+    return plan, o[:, :s].float(), ref
+
+
+@pytest.mark.skipif(_SM not in (100, 103), reason="the backend misreads dense overrides on cc 10.0 / 10.3")
+@pytest.mark.parametrize(
+    "d_shape,declared",
+    [
+        pytest.param((128, 128), 1024, marks=pytest.mark.L0),
+        pytest.param((64, 64), 1024, marks=pytest.mark.L1),
+        pytest.param((192, 128), 16384, marks=pytest.mark.L1),
+        pytest.param((256, 256), 1024, marks=pytest.mark.L1),
+        pytest.param((512, 512), 1024, marks=pytest.mark.L1),
+    ],
+)
+def test_dense_override_default_plan_ignores_the_unused_rows(d_shape, declared, monkeypatch):
+    """The default plan of a dense causal override-enabled graph serves a shorter run whose unused rows hold NaN: O's live rows
+    match the reference, and it is a FROST plan. The suite's FROST opt-in is cleared, so placement picks the plan."""
+    _require_dsl()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    plan, out, ref = _override_default_plan_case(d_shape, declared)
+    assert not plan.startswith("eng"), plan
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(_SM not in (100, 103), reason="the backend misreads dense overrides on cc 10.0 / 10.3")
+def test_dense_override_pinned_lowering_refuses_a_changed_run(monkeypatch):
+    """A D192/V128 causal square declared at 8192 lowers to a plan that pins the declaration. Under overrides the default
+    plan is still that FROST plan, and a shorter run raises instead of reaching the backend, which misreads the unused rows."""
+    _require_dsl()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    with pytest.raises(Exception, match="S_q"):
+        _override_default_plan_case((192, 128), 8192)

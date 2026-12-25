@@ -15,7 +15,7 @@ import ml_dtypes
 from cudnn.api_base import TupleDict, ceil_div
 from cudnn.datatypes import _convert_to_cutlass_data_type
 from cudnn.frost.buffers import cutedsl_arch_requirement_error
-from cudnn.jax import TensorSpec, call, row_major_desc
+from cudnn._jax import TensorSpec, call, row_major_desc
 from cudnn.tensor_adapter import detect_framework, framework_dtype
 
 jax.tree_util.register_pytree_node(
@@ -201,6 +201,7 @@ def check_jax_wrapper_options(
     sfb_ptrs=None,
     b_major="k",
     use_dynamic_sched=False,
+    allow_dynamic_sched=False,
     use_single_group_runtime_offsets=False,
     sf_fp8_dtype_override=None,
     scheduler_counter_tensor=None,
@@ -220,7 +221,8 @@ def check_jax_wrapper_options(
         "b_ptrs": b_ptrs is None,
         "sfb_ptrs": sfb_ptrs is None,
         "b_major": b_major == "k",
-        "use_dynamic_sched": not use_dynamic_sched,
+        # GLU/dGLU support it: an XLA scratch counter reset by the kernel's helper before each launch.
+        "use_dynamic_sched": allow_dynamic_sched or not use_dynamic_sched,
         "use_single_group_runtime_offsets": not use_single_group_runtime_offsets,
         "sf_fp8_dtype_override": sf_fp8_dtype_override is None,
         "scheduler_counter_tensor": scheduler_counter_tensor is None,

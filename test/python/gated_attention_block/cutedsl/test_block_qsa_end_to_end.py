@@ -1307,8 +1307,10 @@ def test_indexer_prefill_form_writes_the_declared_rounding_bitwise(rounding, cac
 
 @requires_rubin
 def test_indexer_e4m3_cache_execute_captured_replays_bitwise_eager():
-    """The replay pin of the fp8 indexer cache: a FRESH e4m3-indexer declaration runs ONE eager execute on a new stream (the FROST GEMM's
-    graph route creates its handle there -- the route's own capture rule), then its next execute is captured in ``torch.cuda.graph`` on
+    """The replay pin of the fp8 indexer cache: a FRESH e4m3-indexer declaration runs ONE eager execute on a new stream (where a GEMM on
+    the graph route would create its handle -- the route's own capture rule; on this geometry both projections resolve JIT tiles, the
+    band slab through the engine's baseline past 128 rows, so the warm-up is the capture contract's first execute), then its next
+    execute is captured in ``torch.cuda.graph`` on
     that stream under ``set_sync_debug_mode("error")`` (no host sync inside: the casts' scale word, the unit scale blobs and the padded
     prefixes are plan constants or sync-free device math); the capture launches nothing, the replay is bitwise the eager run of the
     same declaration on ``out`` / the LSE, the list, the counts and the e4m3 cache, and a second replay is bitwise the first."""
@@ -1330,7 +1332,7 @@ def test_indexer_e4m3_cache_execute_captured_replays_bitwise_eager():
     args = (inp["h"], inp["w_qkvg"], inp["w_q_norm"], inp["w_k_norm"], inp["cos"], inp["sin"], inp["w_o"], out, ws)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
-        blk.execute(*args, **kw)  # the one eager execute on the capture stream (the GEMM route's handle), its results checked below too
+        blk.execute(*args, **kw)  # the one eager execute on the capture stream (the warm-up the capture contract asks for), its results checked below too
     torch.cuda.synchronize()
     warm = (out.clone(), lse.clone(), ids_out.clone(), lens_out.clone(), kbar_out.clone())
     e_out, e_lse, _ = eager.runs[0]
@@ -1942,6 +1944,7 @@ def test_thd_qsa_workspace_carries_the_packed_metadata_and_execute_requires_the_
 
 
 # ============================================================================ fuse_gate under QsaSpec: the gated cells
+@pytest.mark.cpu_only_test
 def test_fuse_gate_under_qsa_declares_the_gated_sparse_stage():
     """Host: ``fuse_gate=True`` under a ``QsaSpec`` CONSTRUCTS (the sparse core's epilogue-gate arm is bound through the block):
     the sparse stage carries the gate, stage (5) is not built, and the stage's declared operands include the GATE at the slab's
@@ -2042,6 +2045,7 @@ def test_fuse_gate_under_qsa_matches_the_oracle_and_the_unfused_block(geom_kw, b
 
 
 # ============================================================================ fuse_gate x THD under QsaSpec: the gated packed cells
+@pytest.mark.cpu_only_test
 def test_fuse_gate_with_thd_under_qsa_declares_the_gated_packed_sparse_stage():
     """Host: ``thd=True`` together with ``fuse_gate=True`` under a ``QsaSpec`` CONSTRUCTS -- the sparse core's epilogue gate composes
     with its packed arm (the GATE is the packed ``[1, T, H_q, D]`` slab slice like O): the sparse stage carries both arms, stage (5)
@@ -2070,6 +2074,7 @@ def test_fuse_gate_with_thd_under_qsa_declares_the_gated_packed_sparse_stage():
     assert dblk.fuse_gate and dblk.gate_fused and dblk.thd and dblk._gate is None and not isinstance(dblk._sdpa, _SparseSdpa)
 
 
+@pytest.mark.cpu_only_test
 def test_fuse_gate_with_bottom_right_under_qsa_is_the_decode_modes_typed_decline():
     """Host: the bottom-right diagonal on the block's OWN K / V (``kv_source="self"``) has no serving meaning -- the decode step's rows
     and its speculative verify rows sit at the end of a CACHED sequence, which is the block-sparse DECODE mode over the pools

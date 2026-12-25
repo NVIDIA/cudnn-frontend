@@ -20,7 +20,12 @@ from frost_test_utils import requires_dsl
 from test_sdpa_bwd_d128_accum_sm100 import _require_accumulation
 
 pytestmark = [pytest.mark.L0, requires_dsl]
-ENGINE = "sdpa_bwd_sm100_d192"
+
+
+def _graph_engine():
+    """The graph row serving this D192/V128 THD graph: Rubin (cc 10.7-10.9) has its own row over the same body family."""
+    major, minor = torch.cuda.get_device_capability()
+    return ("sdpa_bwd_sm107_d192", 20610) if 107 <= 10 * major + minor <= 109 else ("sdpa_bwd_sm100_d192", 20612)
 
 
 def _case(q=(129, 0, 65), kv=(3, 257, 0), **options):
@@ -28,13 +33,13 @@ def _case(q=(129, 0, 65), kv=(3, 257, 0), **options):
 
 
 def _adapter(case):
-    from cudnn.sdpa.bwd.api_dsl_sm100_d192 import SdpaBwdDslSm100D192
+    from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.host import SdpaBwdDslSm100D192
 
     return make_adapter(case, SdpaBwdDslSm100D192)
 
 
 def _graph(case):
-    return make_graph(case, ENGINE, 20612)
+    return make_graph(case, *_graph_engine())
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

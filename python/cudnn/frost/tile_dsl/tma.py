@@ -97,6 +97,63 @@ def tma_load_tile(
 
 
 @cute.jit
+def tma_load_paged_tile(
+    smem_tile,
+    tma,
+    block_table,
+    batch_idx,
+    kv_head_idx,
+    n_pages_b,
+    kv_tile,
+    row_off,
+    d_coord,
+    mbar,
+    mcast_mask,
+    tile_n: cutlass.Constexpr[int],
+    page_size: cutlass.Constexpr[int],
+    box_rows: cutlass.Constexpr[int],
+    n_boxes: cutlass.Constexpr[int],
+    granu_elems: cutlass.Constexpr[int],
+    cta_group: cutlass.Constexpr[int],
+    first_page_b=None,
+):
+    """One paged K or V tile as ``n_boxes`` row boxes through a ``(B, max_pages)`` block table.
+
+    Box ``j`` covers sequence rows ``[kv_tile*tile_n + row_off + j*box_rows, +box_rows)`` and lands at that row offset
+    in SMEM. ``box_rows`` must be a multiple of 8 so stacked boxes equal one tall box under the swizzle, and must
+    not straddle a page. ``tma(d, head, row_in_page, page)`` addresses the pool. A box whose page slot is at or past
+    the batch's live page count, or before ``first_page_b`` (cudnn.frost.tile_dsl.mask.swa_first_page), gets page ``-1``:
+    TMA-OOB zero fill, bytes still credited to ``mbar``. Table reads
+    are clamped into the live range. Call with the whole warp: the table is read with one coalesced warp load.
+    """
+    bt = cutlass.make_array_view(block_table)
+    last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
+    if cutlass.const_expr(n_boxes > 1):
+        lane_box = cute.math.min(cute.arch.lane_idx(), cutlass.Int32(n_boxes - 1))
+        lane_slot = (kv_tile * cutlass.Int32(tile_n) + row_off + lane_box * cutlass.Int32(box_rows)) // cutlass.Int32(page_size)
+        lane_page = cutlass.Int32(bt[batch_idx, cute.math.min(lane_slot, last_live)])
+    for j in cutlass.range_constexpr(n_boxes):
+        g = kv_tile * cutlass.Int32(tile_n) + row_off + cutlass.Int32(j * box_rows)
+        slot = g // cutlass.Int32(page_size)
+        row_in_page = g % cutlass.Int32(page_size)
+        if cutlass.const_expr(n_boxes > 1):
+            page_live = cute.arch.shuffle_sync(lane_page, j)
+        else:
+            page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
+        in_range = slot < n_pages_b
+        if cutlass.const_expr(first_page_b is not None):
+            in_range = in_range & (slot >= first_page_b)
+        page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
+        tma_load_tile(
+            smem_tile.shifted(j * box_rows * granu_elems),
+            tma(d_coord, kv_head_idx, row_in_page, page),
+            mbar,
+            cta_group=cta_group,
+            mcast_mask=mcast_mask,
+        )
+
+
+@cute.jit
 def tma_load_tile_multicast(
     smem_tile,
     gmem_slice,
@@ -577,6 +634,15 @@ def st_global_v4(addr, values, dtype):
     )
 
 
+def ld_shared(addr, dtype):
+    """32-bit shared load: one register of ``dtype`` from the shared-window address ``addr`` (the twin of :func:`ld_global`)."""
+    return nvvm.inline_ptx(
+        f"ld.shared.{ptx_type_suffix(dtype)} $0, [$1];",
+        write_only_types=[dtype],
+        read_only_args=[addr],
+    )
+
+
 def ld_shared_v2(addr, dtype):
     """64-bit shared load: two 32-bit registers of ``dtype`` from ``addr``."""
     return nvvm.inline_ptx(
@@ -608,6 +674,37 @@ def st_shared_v4(addr, values, dtype):
     nvvm.inline_ptx(
         f"st.shared.v4.{ptx_type_suffix(dtype)} [$0], {{$1, $2, $3, $4}};",
         read_only_args=[addr, values[0], values[1], values[2], values[3]],
+    )
+
+
+# ---------------------------------------------------------------------------
+# DSMEM st.async: a register value into a PEER CTA's shared memory, completing tx bytes on the peer's mbarrier.
+# The shape of the fused GDN step kernels' private ``_mapa_u32`` / ``_st_async_f32`` (``linear_attention/frost/kernel/gdn_decode_fused_f16.py``,
+# ``gdn_verify_fused_f16.py``: the one-value norm exchange of their two-CTAs-per-head forms), here as the shared helpers for the shared-expert
+# decode pair's cluster K-reduction, which ships a lane's four fp32 accumulators as ONE 16-byte ``st.async.v4`` and a gate-logit leaf as one
+# 4-byte ``st.async.f32``.  The GDN kernels keep their own scalar copies until their next kernel change (their cubins are pinned by md5;
+# swapping an import is that PR's job, not this one's).  Both the destination and the mbarrier are 32-bit shared-window
+# addresses translated by ``mapa`` (translating only the data address fires the SENDER's barrier: ``frost-tile-dsl.md`` section 4).  The
+# sender owes no drain (a register source); the RECEIVER's mbarrier wait is the drain, and it takes the cluster-scope acquire
+# (``barrier.wait_cluster_acquire``).  Lane ledger: one store per calling lane -- nothing here elects.
+
+
+def mapa_u32(addr32, rank):
+    """``mapa.shared::cluster.u32``: this CTA's shared-window address translated to the same offset in cluster CTA ``rank``'s window."""
+    return nvvm.inline_ptx("mapa.shared::cluster.u32 $0, $1, $2;", write_only_types=[cutlass.Int32], read_only_args=[addr32, rank])
+
+
+def st_async_f32(peer_addr32, value, peer_mbar32):
+    """One fp32 (4 bytes) into a peer CTA's shared memory by ``st.async``, completing 4 tx bytes on the peer's mbarrier."""
+    nvvm.inline_ptx("st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.f32 [$0], $1, [$2];", read_only_args=[peer_addr32, value, peer_mbar32])
+
+
+def st_async_v4_f32(peer_addr32, values, peer_mbar32):
+    """Four fp32 (``values[0..3]``, 16 bytes, a 16-B-aligned peer address) into a peer CTA's shared memory by ONE ``st.async.v4``,
+    completing 16 tx bytes on the peer's mbarrier -- a quarter of the DSMEM transactions of four scalar ships."""
+    nvvm.inline_ptx(
+        "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [$0], {$1, $2, $3, $4}, [$5];",
+        read_only_args=[peer_addr32, values[0], values[1], values[2], values[3], peer_mbar32],
     )
 
 

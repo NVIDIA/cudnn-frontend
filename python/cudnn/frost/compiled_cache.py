@@ -25,6 +25,14 @@ Layout, and the rules that keep a stale artifact from ever being reused:
   compute capability, SM count and L2 size (FROST bakes the last two into
   kernels). Any change lands in a different directory; nothing is ever
   "matched approximately".
+- A **portable** entry (``compile_cached(..., portable=True)``) keys its
+  directory on the same fields minus the driver, device name, SM count and L2
+  size, plus the host architecture: an object built on one part loads on every
+  part of that compute capability (an ahead-of-time bundle). A compile site opts
+  in only when its own ``cache_key`` carries every device fact its kernel bakes.
+  An object that the running driver cannot load, or whose function cannot be
+  resolved, is a miss; an incompatibility that surfaces only when the kernel is
+  first launched is not detected here.
 - ``entry_hash`` is the content hash of the caller's key -- for the FROST GEMM
   engine the digest of the generated source, which already carries the tile
   config, dtypes, fusion chain and ``--gpu-arch`` -- plus the exported symbol
@@ -85,6 +93,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import tempfile
 import threading
 import uuid
@@ -106,6 +115,11 @@ _DIGEST_DIR = re.compile(r"[0-9a-f]{24}")  # ... and of an environment / entry d
 
 _LOG = logging.getLogger("cudnn.frost.compiled_cache")
 _LOCK = threading.Lock()
+# Serializes CuTe DSL compiles across the process: the DSL keeps its per-trace state (pending kernel launches, the
+# preprocessor session) on objects every compile shares, so two threads tracing at once corrupt each other's state
+# (``TypeError: 'NoneType' object is not iterable`` in ``_track_deferred_kernel_launches`` on 4.8.1, "Please start a
+# session before accessing session data" on 4.8.0). Reentrant: a build may compile a nested kernel.
+_DSL_COMPILE_LOCK = threading.RLock()
 _dir_override: Optional[Path] = None
 _stats = {"hits": 0, "misses": 0, "bypassed": 0, "invalid": 0, "export_failed": 0, "pruned": 0, "memo_hits": 0, "seeded": 0, "seed_rejected": 0}
 _pruned_this_process = False
@@ -123,6 +137,12 @@ _MEMO: Dict[tuple, Any] = {}
 _RECORDING = threading.local()
 # Per-thread depth of refuse_compiles() scopes; nonzero makes a cache miss raise instead of compiling.
 _REFUSING = threading.local()
+
+
+def dsl_compile_lock() -> threading.RLock:
+    """The process-wide lock a lazy ``cute.compile`` takes on a cache miss (see ``_DSL_COMPILE_LOCK``). Hold it only
+    around the compile, never around a launch: the hit path stays a dict lookup."""
+    return _DSL_COMPILE_LOCK
 
 
 # ---------------------------------------------------------------------------
@@ -250,13 +270,15 @@ def _cudnn_source_digest() -> str:
     return _SOURCE_DIGEST
 
 
-def environment_manifest(device: Optional[int] = None) -> Dict[str, str]:
+def environment_manifest(device: Optional[int] = None, portable: bool = False) -> Dict[str, str]:
     """Everything a compiled object depends on, as deterministic strings.
 
     A field that cannot be read becomes ``"unknown"``, and :func:`compile_cached`
     then persists nothing: an environment that cannot identify itself must not
     share an entry with one that happens to carry the same unknowns. Never
-    loosen a field to widen hits: a wrong hit is a wrong kernel.
+    loosen a field to widen hits: a wrong hit is a wrong kernel. ``portable``
+    keeps only what every object depends on (module docstring); its callers
+    carry their baked device facts in their own keys.
     """
     import cudnn
 
@@ -267,7 +289,16 @@ def environment_manifest(device: Optional[int] = None) -> Dict[str, str]:
         manifest["cutlass_dsl"] = str(getattr(cutlass, "__version__", _dist_version("nvidia-cutlass-dsl")))
     except Exception:  # noqa: BLE001
         manifest["cutlass_dsl"] = "unknown"
+    from cudnn.frost.buffers import cutedsl_compiler_version
+
+    compiler = cutedsl_compiler_version()
+    manifest["cutedsl_cuda_compiler"] = str(compiler) if compiler is not None else "unknown"
+    manifest["cute_dsl_arch"] = os.environ.get("CUTE_DSL_ARCH", "auto")
     manifest["tvm_ffi"] = _dist_version("apache-tvm-ffi")
+    from cudnn.frost.pdl import cache_tag
+
+    # Kernel constants read the PDL opt-out at import, so it changes the compiled object.
+    manifest["pdl"] = cache_tag()
     try:
         from cuda.bindings import driver as _cu
 
@@ -287,6 +318,13 @@ def environment_manifest(device: Optional[int] = None) -> Dict[str, str]:
     except Exception:  # noqa: BLE001 -- no device: the manifest still names that fact
         for k in ("device_name", "compute_capability", "sm_count", "l2_bytes"):
             manifest[k] = "unknown"
+    if portable:
+        import platform
+
+        for k in ("cuda_driver", "device_name", "sm_count", "l2_bytes"):
+            manifest.pop(k)
+        manifest["tier"] = "portable"
+        manifest["host_arch"] = platform.machine() or "unknown"
     return manifest
 
 
@@ -565,11 +603,57 @@ def _try_load(entry: Path, key: str, symbol: str):
         wrapper._compiled_cache_module = module  # keep the engine alive as long as the callable
         wrapper._compiled_cache_entry = str(entry)
         wrapper._compiled_cache_raw = raw  # positional-only tvm_ffi.Function, for a prepared lane
-        return wrapper
+        from cudnn.cpp_launcher import watch
+
+        return watch(wrapper)
     except Exception as exc:  # noqa: BLE001 -- a stale or foreign artifact is a miss
         _count("invalid")
         _LOG.warning("compiled-plan cache: could not reload %s (%s); recompiling", obj, exc)
         return None
+
+
+#: ``e_machine`` of a CUDA device image (ELF64), which an exported host object embeds for its kernels.
+_EM_CUDA = 190
+
+
+def device_binary(compiled: Any) -> Optional[bytes]:
+    """The device image (cubin) of a kernel :func:`compile_cached` returned, for driver queries such as its register
+    count; None when the object carries none.
+
+    A reloaded entry's host object embeds the device image of its kernels, whose first CUDA ELF this returns. An
+    in-process object (the cache disabled, or a kernel it does not persist) returns its ``CUBIN`` artifact, which the DSL
+    keeps only when compiled with ``--keep-cubin``."""
+    entry = getattr(compiled, "_compiled_cache_entry", None)
+    if entry is None:
+        artifacts = getattr(compiled, "artifacts", None)
+        return getattr(artifacts, "CUBIN", None)
+    try:
+        data = (Path(entry) / _OBJECT).read_bytes()
+    except OSError:
+        return None
+    at = 0
+    while (at := data.find(b"\x7fELF", at)) >= 0:
+        if len(data) - at >= 64 and data[at + 4] == 2 and int.from_bytes(data[at + 18 : at + 20], "little") == _EM_CUDA:
+            return _elf_image(data, at)
+        at += 4
+    return None
+
+
+def _elf_image(data: bytes, at: int) -> Optional[bytes]:
+    """The ELF64 image starting at ``data[at]``: through the end of its program headers, section headers and the
+    contents of every section that occupies file space. None if a header runs past ``data``."""
+    phoff, shoff = struct.unpack_from("<QQ", data, at + 32)
+    phentsize, phnum, shentsize, shnum = struct.unpack_from("<HHHH", data, at + 54)
+    end = max(at + phoff + phentsize * phnum, at + shoff + shentsize * shnum)
+    if end > len(data):
+        return None
+    for i in range(shnum):
+        header = at + shoff + i * shentsize
+        (kind,) = struct.unpack_from("<I", data, header + 4)
+        offset, size = struct.unpack_from("<QQ", data, header + 24)
+        if kind != 8:  # SHT_NOBITS occupies no file space
+            end = max(end, at + offset + size)
+    return data[at:end] if end <= len(data) else None
 
 
 def _export(entry: Path, compiled: Any, key: str, symbol: str, manifest: Dict[str, str], wrapper: Dict[str, Any]) -> None:
@@ -635,7 +719,21 @@ def _memo_device() -> Tuple[Optional[int], Optional[int]]:
     return ordinal(_dev.current_device), ordinal(_dev.ambient_device)
 
 
-def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: str = "kernel", **kwargs: Any) -> Any:
+def memo_device() -> Tuple[Optional[int], Optional[int]]:
+    """The device pair :func:`compile_cached` keys its in-process memo by. A cache placed in front of
+    :func:`compile_cached` adds this pair to its own key, so that it never returns one device context's object to
+    another."""
+    return _memo_device()
+
+
+def _locked_compile(cute, fn, args, kwargs):
+    """``cute.compile`` under :func:`dsl_compile_lock`. Two keys may miss at once, but their traces must not overlap in
+    one process (see ``_DSL_COMPILE_LOCK``); other processes are unaffected."""
+    with _DSL_COMPILE_LOCK:
+        return cute.compile(fn, *args, **kwargs)
+
+
+def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: str = "kernel", portable: bool = False, **kwargs: Any) -> Any:
     """``cute.compile(fn, *args, **kwargs)`` with a persistent object behind it.
 
     ``cache_key`` names the kernel exactly (for a generated kernel: the digest
@@ -650,6 +748,10 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
     whatever that was (the reloaded artifact or the in-process object) and
     whatever the on-disk cache's state -- without re-tracing and without
     touching the files (``memo_enabled()``); a key of ``None`` is never memoised.
+
+    ``portable=True`` stores the entry under the portable environment (module
+    docstring): only for a ``cache_key`` that already names every device fact
+    the kernel bakes.
     """
     import cutlass.cute as cute
 
@@ -657,40 +759,41 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
     if cache_key is None:
         _refuse_compile(symbol)
         _count("bypassed")
-        return cute.compile(fn, *args, **kwargs)
-    memo_key = (*_memo_device(), cache_key, symbol, options) if memo_enabled() else None
+        return _locked_compile(cute, fn, args, kwargs)
+    # The tier is part of the key: a kernel memoised under one tier has no entry in the other tier's directory to record.
+    memo_key = (*_memo_device(), os.environ.get("CUTE_DSL_ARCH", "auto"), cache_key, symbol, options, portable) if memo_enabled() else None
     if memo_key is not None:
         with _LOCK:
             memo = _MEMO.get(memo_key)
         if memo is not None:
             _count("memo_hits")
-            _record(cache_key, symbol, options)
+            _record(cache_key, symbol, options, portable)
             return memo
-    compiled = _compile_persistent(fn, args, kwargs, cache_key=cache_key, symbol=symbol, options=options)
+    compiled = _compile_persistent(fn, args, kwargs, cache_key=cache_key, symbol=symbol, options=options, portable=portable)
     if memo_key is not None:
         with _LOCK:
-            # Threads that raced on an empty slot each compiled once; every one of them leaves with the
+            # Threads that raced on an empty slot each compiled once (one after another); every one of them leaves with the
             # FIRST object stored, so one key means one object for the rest of the process.
             compiled = _MEMO.setdefault(memo_key, compiled)
-    _record(cache_key, symbol, options)
+    _record(cache_key, symbol, options, portable)
     return compiled
 
 
-def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, cache_key: str, symbol: str, options: str) -> Any:
+def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, cache_key: str, symbol: str, options: str, portable: bool = False) -> Any:
     """The files behind :func:`compile_cached`: reload the entry for the key, or compile, export and reload it."""
     import cutlass.cute as cute
 
     if not enabled() or "--enable-tvm-ffi" not in options:
         _refuse_compile(symbol)
         _count("bypassed")
-        return cute.compile(fn, *args, **kwargs)
-    manifest = environment_manifest()
+        return _locked_compile(cute, fn, args, kwargs)
+    manifest = environment_manifest(portable=True) if portable else environment_manifest()
     if any(v == "unknown" for v in manifest.values()):
         # An environment that cannot identify itself shares nothing: two
         # incompatible stacks with the same unknowns would otherwise hash alike.
         _refuse_compile(symbol)
         _count("bypassed")
-        return cute.compile(fn, *args, **kwargs)
+        return _locked_compile(cute, fn, args, kwargs)
     root = get_cache_dir()  # one root for the export and the prune that follows it
     entry = _entry_dir(root, manifest, f"{cache_key}|{symbol}|{options}")
     loaded = _try_load(entry, cache_key, symbol)
@@ -700,7 +803,8 @@ def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, ca
     with _entry_lock(root, entry):
         # Another process may have published this exact artifact while we
         # waited. Warm loads above need no lock, and different keys can compile
-        # concurrently. Keep the lock through export and reload.
+        # concurrently in different processes (within one, _locked_compile
+        # serializes the traces). Keep the lock through export and reload.
         loaded = _try_load(entry, cache_key, symbol)
         if loaded is not None:
             _count("hits")
@@ -747,7 +851,7 @@ def _compile_and_export(fn, args, kwargs, root, entry, cache_key, symbol, manife
     """Compile a miss and return its reloaded artifact when export is supported."""
     import cutlass.cute as cute
 
-    compiled = cute.compile(fn, *args, **kwargs)
+    compiled = _locked_compile(cute, fn, args, kwargs)
     _count("misses")
     execution_args = getattr(compiled, "execution_args", None)
     if getattr(execution_args, "has_pointer_address_arg_specs", False) or not hasattr(compiled, "export_to_c"):
@@ -810,11 +914,11 @@ def record_entries():
         stack.pop()
 
 
-def _record(cache_key: str, symbol: str, options: str) -> None:
+def _record(cache_key: str, symbol: str, options: str, portable: bool = False) -> None:
     stack = getattr(_RECORDING, "stack", None)
     if not stack or not enabled() or "--enable-tvm-ffi" not in options:
         return
-    manifest = environment_manifest()
+    manifest = environment_manifest(portable=True) if portable else environment_manifest()
     if any(v == "unknown" for v in manifest.values()):
         return
     entry = _entry_dir(get_cache_dir(), manifest, f"{cache_key}|{symbol}|{options}")
@@ -849,7 +953,9 @@ def seed_entry(description: Dict[str, Any], data: bytes, device: Optional[int] =
     """
     if not enabled():
         return False
-    manifest = environment_manifest(device)
+    environment = description.get("environment")
+    portable = isinstance(environment, dict) and environment.get("tier") == "portable"
+    manifest = environment_manifest(device, portable=True) if portable else environment_manifest(device)
     record = description.get("record")
     name = str(description.get("entry", ""))
     if (

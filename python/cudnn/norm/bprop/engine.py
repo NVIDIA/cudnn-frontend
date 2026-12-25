@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 from cudnn import behavior_note
 from cudnn.engines.base import BaseEngine, CompiledPlan, ExecutionContext, PlanConfig
+from cudnn.frost.device import current_device
 
 if TYPE_CHECKING:
     from cudnn.norm.bprop.engines import EngineSpec
@@ -28,6 +29,7 @@ class _FrostNormPlan(CompiledPlan):
     def __init__(self, name: str, run):
         self._name = name
         self._run = run
+        self._device = current_device()  # built inside the graph's device scope: the plan's GPU
         # The lowering sizes its scratch at build time; 0 means the kernels this
         # graph routes to carve nothing, which is most of them.
         self._ws_bytes = int(getattr(run, "workspace_bytes", 0) or 0)
@@ -41,8 +43,8 @@ class _FrostNormPlan(CompiledPlan):
         # Both the kernel launches and the output copies follow torch's current
         # stream, so the handle's stream has to be made current for the whole
         # call -- see on_stream().
-        ws = Workspace(getattr(ctx, "workspace", None)) if self._ws_bytes else None
-        with on_stream(getattr(ctx, "stream", None)):
+        ws = Workspace(getattr(ctx, "workspace", None), device=self._device) if self._ws_bytes else None
+        with on_stream(getattr(ctx, "stream", None), self._device):
             self._run(variant_pack, ws)
 
 
@@ -60,7 +62,7 @@ class FrostNormBwdEngine(BaseEngine):
     def _decline_reason(self, graph, knobs) -> Optional[str]:
         from cudnn.norm.bprop.engines import analyze_for, mismatch
 
-        from cudnn.frost.buffers import cutedsl_primitives_error, cutedsl_requirement_error
+        from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error, cutedsl_primitives_error, cutedsl_requirement_error
 
         # Rule 7: decline at CHECK time, not when lowering imports the kernels.
         error = cutedsl_requirement_error(self.name)
@@ -69,6 +71,8 @@ class FrostNormBwdEngine(BaseEngine):
         facts = analyze_for(graph)
         if facts is None:
             return "graph is not a single norm node this engine serves"
+        if facts.invalid:
+            return facts.invalid
         if facts.scale_t is None:
             # layernorm_backward / rmsnorm_backward take an OPTIONAL scale upstream
             # (#188); without it the node has no DScale or DBias either. These
@@ -76,7 +80,7 @@ class FrostNormBwdEngine(BaseEngine):
             # synthesising a gamma here would allocate inside execute (Rule 1), so
             # the graph goes to an engine that serves it natively.
             return "backward without a scale input is not served"
-        if not facts.uniform_dtype and not facts.extended_affine:
+        if not facts.uniform_dtype and not facts.extended_affine and not facts.quantize_nodes:
             # These kernels read scale/bias/DY at the I/O dtype; a mixed-precision
             # graph would be read wrong rather than merely be slow.
             return "scale/bias/DY must share the input dtype; mixed-precision parameters are not supported"
@@ -86,7 +90,7 @@ class FrostNormBwdEngine(BaseEngine):
             return reason
         # Last, because it imports the DSL (~1 s): only reached when the engine
         # would otherwise accept, where lowering is about to import it anyway.
-        return cutedsl_primitives_error(self.name)
+        return cutedsl_arch_requirement_error(facts.device_cc) or cutedsl_compiler_requirement_error(facts.device_cc) or cutedsl_primitives_error(self.name)
 
     def check_support(self, graph) -> None:
         reason = self._decline_reason(graph, None)

@@ -13,7 +13,7 @@ from typing import Literal
 
 import torch.distributed as dist
 
-from ._tuning import MoeEpTuningConfig
+from ._tuning import _FORWARD_KERNEL_TUNING_DEFAULTS, MoeEpTuningConfig
 from ._types import MoeEpNativeWeightStorageMode, MoeFormat
 
 _PHYSICAL_RECV_POOL_ALIGNMENT = 128
@@ -91,19 +91,49 @@ class MoeEpParallelConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class MoeEpDataPathConfig:
-    """Formats, top-k placement, FC1 source layout, and clamp semantics."""
+    """Formats, top-k placement, FC1 source layout, and clamp semantics.
+
+    ``operand_format`` selects the expert weights and, by default, the
+    activation compute format. Set ``activation_format`` only for mixed
+    precision, e.g. BF16 activations with NVFP4 weights (W4A16). A plain
+    BF16 tensor alone does not change the configured compute format.
+    """
 
     output_format: MoeFormat = MoeFormat.BF16
     combine_format: MoeFormat = MoeFormat.BF16
     apply_topk_in_fc1: bool = True
     fc1_weight_layout: MoeEpFc1WeightLayout = MoeEpFc1WeightLayout.GATE_THEN_UP
     gate_up_clamp: float | None = None
+    operand_format: MoeFormat = MoeFormat.MXFP8
+    activation_format: MoeFormat | None = None
+
+    @property
+    def _activation_format(self) -> MoeFormat:
+        return self.operand_format if self.activation_format is None else self.activation_format
+
+    @property
+    def _uses_mxfp8_training_kernel(self) -> bool:
+        return self.operand_format._is_mxfp8 and self._activation_format is self.operand_format
 
     def __post_init__(self) -> None:
-        for name in ("output_format", "combine_format"):
+        for name in ("operand_format", "output_format", "combine_format"):
             value = getattr(self, name)
             if not isinstance(value, MoeFormat):
                 raise TypeError(f"{name} must be a MoeFormat, got {type(value).__name__}")
+        if self.activation_format is not None and not isinstance(self.activation_format, MoeFormat):
+            raise TypeError("activation_format must be a MoeFormat or None")
+        if self._activation_format is not self.operand_format:
+            mixed = (
+                (MoeFormat.NVFP4, MoeFormat.BF16),
+                (MoeFormat.MXFP4, MoeFormat.MXFP8),
+                (MoeFormat.MXFP8, MoeFormat.BF16),
+                (MoeFormat.MXFP8_E5M2, MoeFormat.BF16),
+            )
+            if (self.operand_format, self._activation_format) not in mixed:
+                raise ValueError(f"unsupported operand_format={self.operand_format.value} with activation_format={self._activation_format.value}")
+        for fmt in (MoeFormat.MXFP8_E5M2, MoeFormat.MXFP4):
+            if fmt in (self.combine_format, self.output_format):
+                raise ValueError(f"{fmt.name} is supported only as an operand_format or activation_format")
         if not isinstance(self.apply_topk_in_fc1, bool):
             raise ValueError("apply_topk_in_fc1 must be a bool")
         if not isinstance(self.fc1_weight_layout, MoeEpFc1WeightLayout):
@@ -123,7 +153,13 @@ class MoeEpDataPathConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class MoeEpConfig:
-    """Complete public semantic configuration for one :class:`MoeEp`."""
+    """Complete public semantic configuration for one :class:`MoeEp`.
+
+    Enable ``batch_invariant`` for bitwise-matched BF16 output across rollout
+    and training forward on SM100, SM103 or SM107. Both phases must use the
+    same GPU architecture, expert weights, activation and ordered routes for
+    the token being compared.
+    """
 
     model: MoeEpModelConfig
     parallel: MoeEpParallelConfig = field(default_factory=MoeEpParallelConfig)
@@ -133,6 +169,7 @@ class MoeEpConfig:
     training_backward_tuning: MoeEpTuningConfig = field(default_factory=MoeEpTuningConfig)
     training_weight_storage_mode: MoeEpNativeWeightStorageMode = MoeEpNativeWeightStorageMode.CONTIGUOUS
     validation_mode: Literal["strict", "trusted"] = "strict"
+    batch_invariant: bool = False
 
     def __post_init__(self) -> None:
         for name, expected in (
@@ -152,8 +189,17 @@ class MoeEpConfig:
                 raise TypeError(f"{name} must be a {expected.__name__}, " f"got {type(value).__name__}")
         if self.validation_mode not in ("strict", "trusted"):
             raise ValueError("validation_mode must be 'strict' or 'trusted', " f"got {self.validation_mode!r}")
+        if not isinstance(self.batch_invariant, bool):
+            raise ValueError("batch_invariant must be a bool")
         model = self.model
         data_path = self.data_path
+        if not data_path._uses_mxfp8_training_kernel or data_path.operand_format is MoeFormat.MXFP8_E5M2:
+            if not self.batch_invariant:
+                raise ValueError(
+                    f"operand_format={data_path.operand_format.name} with {data_path._activation_format.name} activations requires batch_invariant=True"
+                )
+            if data_path.combine_format is not MoeFormat.BF16 or data_path.output_format is not MoeFormat.BF16:
+                raise ValueError(f"operand_format={data_path.operand_format.name} requires BF16 combine_format and output_format")
         for name, fmt in (
             ("output_format", data_path.output_format),
             ("combine_format", data_path.combine_format),
@@ -169,15 +215,17 @@ class MoeEpConfig:
                 raise ValueError(
                     f"{name}.dgrad_optimization must be 'baseline'; " "dgrad optimization profiles are supported only by " "training_backward_tuning"
                 )
-            if tuning.reduce_topk_in_kernel and (
-                data_path.combine_format is not MoeFormat.BF16 or data_path.output_format is not MoeFormat.BF16 or not data_path.apply_topk_in_fc1
-            ):
-                raise ValueError(f"{name}.reduce_topk_in_kernel requires BF16 " "combine/output and apply_topk_in_fc1=True")
+            if tuning._effective_input_dedup_mode != "off":
+                raise ValueError(f"{name}.input_dedup_mode must be 'off' or None")
         backward = self.training_backward_tuning
-        if backward.token_back_mode != "epi_warps":
-            raise ValueError("training_backward_tuning requires " "token_back_mode='epi_warps'")
-        if backward.reduce_topk_in_kernel:
-            raise ValueError("training_backward_tuning does not support " "reduce_topk_in_kernel=True")
+        if backward.token_back_mode not in ("epi_warps", "standalone_warps"):
+            raise ValueError("training_backward_tuning requires token_back_mode='epi_warps' or 'standalone_warps'")
+        for name, default in _FORWARD_KERNEL_TUNING_DEFAULTS:
+            if getattr(backward, name) != default:
+                raise ValueError(
+                    f"training_backward_tuning does not support {name}={getattr(backward, name)!r}; "
+                    "forward kernel knobs are supported only by inference_tuning and training_forward_tuning"
+                )
 
 
 @dataclass(frozen=True)
@@ -299,7 +347,7 @@ def _resolve_receive_capacity(
         padding_block=inference_padding,
     )
 
-    if config.training_backward_tuning.dgrad_optimization == "ds3_ep4_v1":
+    if config.training_backward_tuning._effective_input_dedup_mode == "rank":
         required_for_all_routes = _required_padded_rows(
             raw_route_count,
             experts_per_rank=topology.experts_per_rank,
@@ -307,7 +355,7 @@ def _resolve_receive_capacity(
         )
         if physical_rows < required_for_all_routes:
             raise ValueError(
-                "dgrad_optimization='ds3_ep4_v1' requires "
+                "training backward rank input deduplication requires "
                 "physical_recv_pool_rows >= the padded full-topology "
                 f"capacity ({required_for_all_routes}), got {physical_rows}"
             )

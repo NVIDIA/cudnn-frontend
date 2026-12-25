@@ -178,8 +178,9 @@ def grouped_gemm_srelu_init(
     :return: Configuration dictionary
     """
     major, minor = torch.cuda.get_device_capability()
-    compute_capability = major * 10 + minor
-    if compute_capability < 100:
+    from cudnn.tensor_adapter import has_tcgen05
+
+    if not has_tcgen05(major):
         pytest.skip(f"Environment not supported: requires compute capability >= 10, found {major}")
 
     # Parse CLI options
@@ -303,6 +304,7 @@ def allocate_grouped_gemm_input_tensors(
     norm_const: float = 0.01,
     b_major: str = "k",
     enable_bias: bool = False,
+    bias_dtype: torch.dtype = torch.bfloat16,
     device: str = "cuda",
 ) -> Dict[str, Any]:
     """Allocate input tensors for grouped GEMM SReLU.
@@ -384,7 +386,7 @@ def allocate_grouped_gemm_input_tensors(
         result["norm_const_tensor"] = torch.tensor([norm_const], dtype=torch.float32, device=device)
 
     if enable_bias:
-        result["bias_tensor"] = torch.empty((l, n), dtype=torch.bfloat16, device=device).uniform_(-2.0, 2.0).transpose(0, 1)
+        result["bias_tensor"] = torch.empty((l, n), dtype=bias_dtype, device=device).uniform_(-2.0, 2.0).transpose(0, 1)
 
     return result
 

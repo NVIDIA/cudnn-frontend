@@ -40,7 +40,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .base import BaseEngine, PlanConfig, decline_types
+from .base import BaseEngine, PlanConfig, check_engine_support, decline_types
 from .engine_ids import BACKEND_BLOCK_ENGINE_ID, LAST_RESORT_ENGINE_ID
 
 _LOG = logging.getLogger("cudnn.engines.heuristics")
@@ -100,7 +100,7 @@ def default_modes() -> List[Any]:
 def accepts(engine: BaseEngine, graph) -> bool:
     """Whether ``engine`` will serve ``graph``, declines being routing not error."""
     try:
-        engine.check_support(graph)
+        check_engine_support(engine, graph)
     except decline_types() as exc:
         _LOG.debug("engine %s declined the graph: %s", engine.name, exc)
         return False
@@ -114,12 +114,32 @@ def decline_reasons(engines: List[BaseEngine], graph) -> Tuple[Dict[str, str], L
     declined, accepted = {}, []
     for engine in engines:
         try:
-            engine.check_support(graph)
+            check_engine_support(engine, graph)
         except decline_types() as exc:
             declined[engine.name] = str(exc)  # "<engine>: <reason>" already on the FROST engines
         else:
             accepted.append(engine.name)
     return declined, accepted
+
+
+_WRONG_DEVICE = "; current device is "
+
+
+def decline_summary(declined: Dict[str, str]) -> str:
+    """``declined`` (from :func:`decline_reasons`) as one line: reasons that apply to the current device first, then the
+    architecture declines ("requires X; current device is Y"), each identical reason once with the engines that gave it,
+    so the reason that matters on this device is not buried among every other architecture's rows."""
+    here, elsewhere = {}, {}
+    for name, msg in declined.items():
+        reason = msg[len(name) + 2 :] if msg.startswith(name + ": ") else msg
+        requirement, sep, device = reason.partition(_WRONG_DEVICE)
+        if sep and requirement.startswith("requires "):
+            elsewhere.setdefault(f"{requirement} (current device is {device})", []).append(name)
+        elif msg.startswith(name) and reason is msg:
+            here[msg] = None  # names itself without the "<engine>: " prefix: kept verbatim
+        else:
+            here.setdefault(reason, []).append(name)
+    return "; ".join(reason if names is None else f"{', '.join(names)}: {reason}" for reason, names in [*here.items(), *elsewhere.items()])
 
 
 def _unranked(graph, engines: List[BaseEngine], backend_plans: List[PlanConfig]) -> List[PlanConfig]:
@@ -222,6 +242,14 @@ def rank(graph, engines: List[BaseEngine], backend_plans: List[PlanConfig], mode
     # as an illegal memory access when the KDA hook first ranked its 128-only
     # sm90 engines ahead of a head-dim-64 graph.
     offered = {e.name: e.engine_id for e in engines if accepts(e, graph)}
+    if "backend_lead_engine" in getattr(type(facts), "__dataclass_fields__", {}):
+        # A family whose facts carry the backend's lead engine places against the plan the backend would actually run.
+        import dataclasses
+
+        import cudnn
+
+        lead = next((c.engine_id for c in backend_plans if c.mode in (cudnn.heur_mode.A, cudnn.heur_mode.B)), None)
+        facts = dataclasses.replace(facts, backend_lead_engine=None if lead is None else int(lead))
     plans = _assemble(modes, lambda kind: list(recommend(kind, facts, offered)), backend_plans)
     own = set(offered.values())
     for cfg in plans:

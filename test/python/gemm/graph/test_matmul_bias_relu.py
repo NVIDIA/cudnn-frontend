@@ -178,7 +178,7 @@ def test_mixed_precision_matmul(A_data_type, B_data_type, MMA_data_type, cudnn_h
 
     torch.cuda.synchronize()
     # compare'em
-    torch.testing.assert_close(C_expected, C_actual, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(C_expected, C_actual, atol=1e-4, rtol=max(1e-4, torch.finfo(MMA_data_type).eps))
 
 
 problem_size_options = [(1, 128, 768), (16, 512, 1600), (1, 128, 1024)]

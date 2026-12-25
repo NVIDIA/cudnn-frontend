@@ -40,15 +40,18 @@ byte budget and only the remainder, if any, is re-read.
 
 from __future__ import annotations
 
+from cudnn.frost.device import current_device
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
-from cutlass.memory import SmemAllocator
+from cudnn._cutlass_compat import SmemAllocator
 
 from cudnn.norm.dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS
+from cudnn.norm.strided import fake_strided_vector
 from cudnn.norm.fprop.kernels.layernorm_cga_sm100 import _MAX_CGA, _pick_cga
-from cudnn.norm.utils import ws_bytes, ws_empty, ws_zeros, cur_stream, dyn, fake_stream, sm_count
+from cudnn.norm.utils import ws_bytes, ws_empty, cur_stream, fake_rows, fake_stream, ffi, sm_count, dsl_compile_lock
 
 from .layernorm_sm100 import _ln_bwd_finalize_kernel
 
@@ -284,7 +287,7 @@ def _ln_bwd_cga_kernel(
                 nvvm.store_ext(bseg, mDBp.iterator + (pbase + off + h * 4))
 
 
-_ln_bwd_cga_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_bwd_cga_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -367,7 +370,7 @@ def scratch_bytes(spec, params, shape=None, has_beta=False, knobs=None):
     cfg = cga_cfg(C, R, DTYPE_BYTES[params.io_dtype], _BT)
     if cfg is None:
         return 0
-    CGA = cfg[2] if not isinstance(cfg, int) else cfg
+    CGA = cfg[0]
     nclusters = min(R, max(1, 4 * sm_count() // CGA))
     parts = [(nclusters * C, 4)] * (2 if has_beta else 1)
     return ws_bytes(*parts)
@@ -404,25 +407,23 @@ def backward(spec, dy2d, x2d, gamma, mean, rstd, *, has_beta, params, knobs=None
         nchunk = nclusters
     CHUNK = (nclusters + nchunk - 1) // nchunk
 
-    args = (
-        dyn(dy2d.reshape(-1)),
-        dyn(x2d.reshape(-1)),
-        dyn(dx.reshape(-1)),
-        dyn(gamma),
-        dyn(mean),
-        dyn(rstd),
-        dyn(dgp),
-        dyn(dbp),
-        dyn(dgamma),
-        dyn(dbeta),
-        cutlass.Int32(R),
-        cutlass.Int32(nclusters),
-    )
     ce = (C, CS, CGA, _BT, V, VPT, KS, it_ty, et, float(C), bool(spec.has_mean), has_beta, nclusters * CGA, FB, fgrid, nchunk, CHUNK, smem_bytes)
-    key = (params.io_dtype, nclusters) + ce
+    key = (params.io_dtype, nclusters) + ce + (current_device(),)
     fn = _KCACHE.get(key)
     if fn is None:
-        fn = cute.compile(_ln_bwd_cga_host, *args, *ce, fake_stream())
-        _KCACHE[key] = fn
-    fn(*args, cur_stream())
+        with dsl_compile_lock():
+            fn = _KCACHE.get(key)
+            if fn is None:
+                io, stat, part = cute.sym_int(), cute.sym_int(), cute.sym_int()
+                f32 = cutlass.Float32
+                fakes = (fake_rows(et, rows=io), fake_rows(et, rows=io), fake_rows(et, rows=io), fake_rows(et, rows=C))
+                fakes += (fake_strided_vector(f32, rows=stat), fake_strided_vector(f32, rows=stat), fake_rows(f32, rows=part), fake_rows(f32, rows=part))
+                fakes += (fake_rows(f32, rows=C), fake_rows(f32, rows=C))
+                fn = cute.compile(_ln_bwd_cga_host, *fakes, cutlass.Int32(0), cutlass.Int32(0), *ce, fake_stream(), options="--enable-tvm-ffi")
+                _KCACHE[key] = fn
+    # RMSNorm has no mean; its compiled kernel does not read this placeholder.
+    if mean is None and not spec.has_mean:
+        mean = rstd
+    operands = (dy2d.reshape(-1), x2d.reshape(-1), dx.reshape(-1), gamma, mean, rstd, dgp, dbp, dgamma, dbeta)
+    fn(*(ffi(t) for t in operands), R, nclusters, cur_stream())
     return dx, dgamma, (dbeta if has_beta else None)

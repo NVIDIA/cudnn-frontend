@@ -16,7 +16,8 @@ def note_frost_routing(graph, label="graph"):
     this AFTER it: graph.selected_engine is the python engine that serves the
     graph, or None for the cuDNN backend. conftest.py prints the aggregate at
     the end of the run so the FROST-vs-native split stays visible while ops
-    transition to FROST.
+    transition to FROST. Also print the selected backend plan name so a failed
+    test identifies the native engine and knobs, not only the forward route.
     """
     import frost_routing
 
@@ -43,6 +44,10 @@ def note_frost_routing(graph, label="graph"):
             frost_routing.note(f"frost:{engine.name}:arms={arms}")
         frost_routing.LAST_ARMS = arms
     else:
+        index = getattr(graph, "_plan_index", None)
+        if index is not None:
+            name = graph.get_plan_name_at_index(index)
+            print(f"@@@@ {label} graph: native plan '{name}' serves this graph")
         frost_routing.note(f"native:{label}")
         frost_routing.LAST_PLAN = (None, None)
         frost_routing.LAST_ARMS = None
@@ -383,7 +388,7 @@ def prefix_sum(t):
     t = t.flatten()
     return torch.cat((torch.zeros(1, dtype=t.dtype, device=t.device), torch.cumsum(t, dim=0)))
 
-def convert_packed_to_uniform(packed_tensor, seq_len, s_max, fill_value=0):
+def convert_packed_to_uniform(packed_tensor, seq_len, s_max, fill_value=0, origins=None):
     assert packed_tensor.dim() == 3
     t, h, d = packed_tensor.size()
     seq_len = seq_len.flatten()
@@ -393,13 +398,15 @@ def convert_packed_to_uniform(packed_tensor, seq_len, s_max, fill_value=0):
 
     t_idx = 0
     for bi, s in enumerate(seq_len):
+        if origins is not None:
+            t_idx = origins[bi]
         uniform_tensor[bi, 0:s, :, :] = packed_tensor[t_idx : t_idx + s, :, :]
         t_idx += s
 
     uniform_tensor = torch.einsum("bshd->bhsd", uniform_tensor)
     return uniform_tensor
 
-def convert_uniform_to_packed(uniform_tensor, seq_len, max_t):
+def convert_uniform_to_packed(uniform_tensor, seq_len, max_t, origins=None):
     assert uniform_tensor.dim() == 4
     uniform_tensor = torch.einsum("bhsd->bshd", uniform_tensor)
     b, s, h, d = uniform_tensor.size()
@@ -409,12 +416,25 @@ def convert_uniform_to_packed(uniform_tensor, seq_len, max_t):
 
     t_idx = 0
     for bi, s_len in enumerate(seq_len):
+        if origins is not None:
+            t_idx = origins[bi]
         packed_tensor[t_idx : t_idx + s_len, :, :] = uniform_tensor[bi, 0:s_len, :, :]
         t_idx += s_len
 
     return packed_tensor
 
-def create_container_and_page_table(tensor, block_size, seq_lens=None, layout="hnd"):
+def ragged_live_rows(seq_len, capacity, origins=None, *, device=None):
+    """Rows containing logical tokens; interior storage gaps are not live tokens."""
+    live = torch.zeros(capacity, dtype=torch.bool, device=device)
+    start = 0
+    for index, length in enumerate(seq_len):
+        if origins is not None:
+            start = origins[index]
+        live[start : start + length] = True
+        start += length
+    return live
+
+def create_container_and_page_table(tensor, block_size, seq_lens=None, layout="hnd", first_keys=None, tail_lens=None):
     """Carve the dense (B, H, S, D) ``tensor`` into K/V page pools plus an INT32 block table.
 
     ``layout``: "hnd" (default) = [pages, H, page, D] contiguous; "nhd" = the same (pages, H, page, D)
@@ -425,13 +445,16 @@ def create_container_and_page_table(tensor, block_size, seq_lens=None, layout="h
     table slot poisons its O.  FROST paged kernels issue a TMA-OOB page -1 there, and the cuDNN backend
     does not read a dead slot either (cc 10.7, cuDNN 9.26 / 9.27: identical O with and without the
     poison), so the paged THD + sink block passes the lengths on both of its routes.
+    ``first_keys``: per-batch first key any query row sees under a left window; every page wholly before
+    it is NaN-filled too (the pages serving engines recycle behind a sliding window, #3194).
+    ``tail_lens``: per-batch length; the unwritten rows past it inside its last live page are NaN-filled.
     """
     B, H, S, D = tensor.shape
     blocks_per_batch = math.ceil(S/block_size)
 
     padding_seq = (blocks_per_batch * block_size) - S
     if padding_seq > 0:
-        zeros = torch.zeros(B,H,padding_seq,D, device='cuda', dtype=tensor.dtype)
+        zeros = torch.zeros(B,H,padding_seq,D, device=tensor.device, dtype=tensor.dtype)
         cat_tensor = torch.cat((tensor, zeros), axis = 2)
     else:
         cat_tensor = tensor
@@ -448,6 +471,15 @@ def create_container_and_page_table(tensor, block_size, seq_lens=None, layout="h
         dead = [p * B + b for b, length in enumerate(seq_lens) for p in range(math.ceil(int(length) / block_size), blocks_per_batch)]
         if dead:
             reshaped[torch.tensor(dead, device=reshaped.device, dtype=torch.int64)] = float("nan")
+    if tail_lens is not None:
+        for b, length in enumerate(tail_lens):
+            length = int(length)
+            if length % block_size:
+                reshaped[(length // block_size) * B + b, :, length % block_size :] = float("nan")
+    if first_keys is not None:
+        behind = [p * B + b for b, first in enumerate(first_keys) for p in range(min(int(first) // block_size, blocks_per_batch))]
+        if behind:
+            reshaped[torch.tensor(behind, device=reshaped.device, dtype=torch.int64)] = float("nan")
 
     # Page p of batch b lives at pool index p*B + b (the chunk/cat above). The
     # table is stored ROW-MAJOR — each batch's page list contiguous, strides
@@ -455,7 +487,7 @@ def create_container_and_page_table(tensor, block_size, seq_lens=None, layout="h
     # which is what every framework hands cuDNN (FlashInfer, vLLM, SGLang,
     # Megatron/TE, PyTorch all keep [B, max_pages] int32 row-major).
     table_size = math.ceil(S/block_size)
-    page_table = torch.arange(B*table_size, device='cuda', dtype=torch.int32).reshape(table_size, B).t().contiguous().reshape(B, 1, table_size, 1)
+    page_table = torch.arange(B*table_size, device=tensor.device, dtype=torch.int32).reshape(table_size, B).t().contiguous().reshape(B, 1, table_size, 1)
 
     return(reshaped, page_table)
 

@@ -197,10 +197,15 @@ def moe_group_at(visit_idx, num_groups, num_experts):
 
 @cute.jit
 def copy_tensormap_to_workspace(src_desc_ptr, dst_i64_ptr) -> None:
-    """Copy the 128-byte A tensormap into ``dst_i64_ptr`` (seeds the SMEM copy)."""
+    """Seed a mutable per-group tensor map in shared memory."""
     src_words = cute.make_ptr(cutlass.Int64, src_desc_ptr.toint(), mem_space=cute.AddressSpace.generic)
     for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
-        dst_i64_ptr.subview(i).store((src_words + i).load())
+        word = (src_words + i).load()
+        if cutlass.const_expr(i == 1):
+            # A group can start less than 128 KiB from the end of the allocation.
+            # Clear descriptor bit 85 before replacing its base or shrinking its extent.
+            word = word & cutlass.Int64(~(1 << 21))
+        dst_i64_ptr.subview(i).store(word)
 
 
 @cute.jit
@@ -466,56 +471,6 @@ def tma_gather4(dst, desc, k, r0, r1, r2, r3, mbar, mask=None, cta_group: cutlas
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
-
-
-@cute.jit
-def moe_gather_scales(
-    dst,
-    scratch,
-    load_bar,
-    ready_bar,
-    desc,
-    token_index,
-    row_begin,
-    group_end,
-    source_rows,
-    scale_k,
-    phase,
-    rows: cutlass.Constexpr,
-    scales: cutlass.Constexpr,
-    cta_group: cutlass.Constexpr = 1,
-):
-    """TMA-load linear source SF, then publish an MMA 128x4 atom per stage."""
-    lane = cute.arch.lane_idx()
-    with cute.arch.elect_one():
-        nvvm.mbarrier_arrive_expect_tx(load_bar, rows * 16)
-    for r in cutlass.range(rows // 4, unroll_full=True):
-        with cute.arch.elect_one():
-            row = row_begin + r * 4
-            r0 = moe_gather_row(token_index, row, group_end, source_rows)
-            r1 = moe_gather_row(token_index, row + 1, group_end, source_rows)
-            r2 = moe_gather_row(token_index, row + 2, group_end, source_rows)
-            r3 = moe_gather_row(token_index, row + 3, group_end, source_rows)
-            tma_gather4(scratch.subview(r * 128), desc, (scale_k // 16) * 16, r0, r1, r2, r3, load_bar)
-    while not nvvm.mbarrier_try_wait_parity(load_bar, phase, time_limit=10_000_000):
-        pass
-    src_words = cutlass.inttoptr(scratch.data_ptr().toint(), 3, cutlass.Uint32)
-    dst_words = cutlass.inttoptr(dst.data_ptr().toint(), 3, cutlass.Uint32)
-    for i in cutlass.range((rows * (scales // 4) + 31) // 32, unroll_full=True):
-        word = lane + i * 32
-        if word < rows * (scales // 4):
-            row = word // (scales // 4)
-            kw = word % (scales // 4)
-            packed = (row // 128) * (128 * (scales // 4)) + kw * 128 + (row % 32) * 4 + (row % 128) // 32
-            (dst_words + packed).store((src_words + (row // 4) * 32 + (row % 4) * 4 + (scale_k % 16) // 4 + kw).load())
-    cute.arch.fence_view_async_shared()
-    nvvm.bar_warp_sync(0xFFFFFFFF)
-    with cute.arch.elect_one():
-        if cutlass.const_expr(cta_group == 2):
-            leader = cute.arch.block_idx_in_cluster() & ~1
-            nvvm.mbarrier_arrive(nvvm.mapa(ready_bar, leader), scope=nvvm.MemScope.CLUSTER)
-        else:
-            nvvm.mbarrier_arrive(ready_bar)
 
 
 def tcgen05_alloc(tmem_ptr, num_cols, *, is_exclusive=False, group=None):

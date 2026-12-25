@@ -233,7 +233,7 @@ api.execute(
   - Optional: pass `None` when no gating is needed
 
 - **Scale factor tensors**: SFA, SFB, SFD_row, SFD_col -- block-scaled 6-D layout
-- **Group offsets**: `padded_offsets` shape `(L,)`, dtype `int32`
+- **Group offsets**: `padded_offsets` shape `(L,)`, dtype `int32` or `int64` (values fit in int32)
 - **Scaling tensors**: `alpha` shape `(L,)`, `amax` shape `(L, 1)`, `norm_const` shape `(1,)`
 
 ### Common Parameters

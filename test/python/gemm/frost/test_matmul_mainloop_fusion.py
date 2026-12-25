@@ -110,6 +110,7 @@ def _leaky_mainloop_graph(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_mainloop_op() -> None:
     chain = analyze(_mainloop_graph("abs", 256, 256, 128))
     assert chain.has_mainloop_fusion
@@ -120,6 +121,7 @@ def test_analyzer_detects_mainloop_op() -> None:
     assert (chain.matmul.M, chain.matmul.N, chain.matmul.K) == (256, 256, 128)
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_no_mainloop_for_epilogue_op() -> None:
     # relu on the matmul OUTPUT is an epilogue op, not mainloop.
     g = cudnn.pygraph(
@@ -137,6 +139,7 @@ def test_analyzer_no_mainloop_for_epilogue_op() -> None:
     assert [op.op for op in chain.ops] == ["relu"]
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_b_and_both() -> None:
     # B-only.
     cb = analyze(_mainloop_graph_ab("none", "abs", 256, 256, 128))
@@ -150,6 +153,7 @@ def test_analyzer_detects_b_and_both() -> None:
     assert cab.ops == []
 
 
+@pytest.mark.cpu_only_test
 def test_zero_preserving_registry() -> None:
     """The K-OOB-mask decision rests on ZERO_PRESERVING_OPS: an op is listed
     iff f(0)=0 for any other operand (unary f(0)=0, plus mul). Everything else
@@ -203,6 +207,7 @@ def test_zero_preserving_registry() -> None:
     assert zp([FusionOp(op="div", aux="s", aux_on_rhs=True)]) is False  # aux/0=inf
 
 
+@pytest.mark.cpu_only_test
 def test_codegen_mainloop_b_snippet() -> None:
     chain = analyze(_mainloop_graph_ab("none", "relu", 256, 256, 128))
     snip = generate_mainloop(chain, "b")
@@ -212,6 +217,7 @@ def test_codegen_mainloop_b_snippet() -> None:
     assert generate_mainloop(chain, "a") == "pass"
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_chain_of_two_unary_a_ops() -> None:
     g = cudnn.pygraph(
         io_data_type=cudnn.data_type.BFLOAT16,
@@ -228,6 +234,7 @@ def test_analyzer_chain_of_two_unary_a_ops() -> None:
     assert [op.op for op in chain.mainloop_a_ops] == ["abs", "relu"]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("side", ["a", "b", "ab"])
 @pytest.mark.parametrize("slope", [0.0, 0.1, 1.0, -0.25])
 def test_analyzer_leaky_relu_mainloop_attrs(side, slope) -> None:
@@ -248,6 +255,7 @@ def test_analyzer_leaky_relu_mainloop_attrs(side, slope) -> None:
             assert generate_mainloop(chain, operand) == "pass"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("side", ["a", "b"])
 @pytest.mark.parametrize("io_dtype, expected", [(cudnn.data_type.BFLOAT16, "bf16"), (cudnn.data_type.HALF, "fp16")])
 def test_analyzer_leaky_relu_mainloop_chain(side, io_dtype, expected) -> None:
@@ -262,6 +270,7 @@ def test_analyzer_leaky_relu_mainloop_chain(side, io_dtype, expected) -> None:
     assert f"_r_ml_{side}_0 = (" in snippet and f".to(cutlass.{dtype})" in snippet
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_leaky_relu_mainloop_mixed_unary_chain() -> None:
     chain = analyze(_leaky_mainloop_graph("ab", pre_cos=True))
     for ops in (chain.mainloop_a_ops, chain.mainloop_b_ops):
@@ -270,6 +279,7 @@ def test_analyzer_leaky_relu_mainloop_mixed_unary_chain() -> None:
         assert [op.parent_idx for op in ops] == [-1, 0]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("side", ["a", "b"])
 @pytest.mark.parametrize(
     "op, attrs, unsupported_key",
@@ -300,21 +310,23 @@ def test_analyzer_leaky_relu_mainloop_keeps_attribute_gate(side, op, attrs, unsu
     assert str(exc.value) == f"matmul {side.upper()} operand producer 'unsupported': {op}.{unsupported_key} is unsupported in mainloop fusion"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("side", ["a", "b"])
-def test_analyzer_mainloop_gen_index_diagnostic(side) -> None:
+def test_analyzer_mainloop_gen_index_axis(side) -> None:
     graph = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     M = N = K = 128
     A = graph.tensor(name="A", dim=[1, M, K], stride=[M * K, K, 1])
     B = graph.tensor(name="B", dim=[1, K, N], stride=[K * N, 1, K])
     value = graph.gen_index(input=A if side == "a" else B, axis=2, name="index")
     graph.matmul(A=value if side == "a" else A, B=value if side == "b" else B).set_output(True)
-    with pytest.raises(ValueError) as exc:
-        analyze(graph)
-    assert str(exc.value) == (
-        f"matmul {side.upper()} operand producer 'index': gen_index is unsupported " "in mainloop fusion (requires logical operand coordinates)"
-    )
+    from cudnn.gemm.frost.fusion_ir import Axis
+
+    chain = analyze(graph)
+    ops = chain.mainloop_a_ops if side == "a" else chain.mainloop_b_ops
+    assert ops[0].index_expr.axes == {Axis.K if side == "a" else Axis.N}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("slope", [float("nan"), float("inf"), -float("inf")])
 @pytest.mark.parametrize("side", ["a", "b"])
 def test_analyzer_leaky_relu_mainloop_rejects_nonfinite_slope(side, slope) -> None:
@@ -323,6 +335,7 @@ def test_analyzer_leaky_relu_mainloop_rejects_nonfinite_slope(side, slope) -> No
     assert str(exc.value) == f"matmul {side.upper()} operand producer '{side}_leaky_0': leaky_relu.negative_slope must be finite"
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_mainloop_finite_diagnostic_names_the_attribute(monkeypatch) -> None:
     """A future whitelist extension must not report a hard-coded slope name."""
     from cudnn.gemm.frost.graph_analyzer import _MAINLOOP_POINTWISE_ATTR_KEYS
@@ -344,6 +357,7 @@ def test_analyzer_mainloop_finite_diagnostic_names_the_attribute(monkeypatch) ->
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_codegen_mainloop_snippet_abs() -> None:
     chain = analyze(_mainloop_graph("abs", 256, 256, 128))
     snip = generate_mainloop(chain, "a")
@@ -352,6 +366,7 @@ def test_codegen_mainloop_snippet_abs() -> None:
     assert "ml_out_a = " in snip and ".to(cutlass.BFloat16)" in snip
 
 
+@pytest.mark.cpu_only_test
 def test_codegen_mainloop_empty_when_no_fusion() -> None:
     g = cudnn.pygraph(
         io_data_type=cudnn.data_type.BFLOAT16,
@@ -658,6 +673,7 @@ def _scaled_graph(scale_a: bool, scale_b: bool, M, N, K):
     return g
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_scalar_aux_mainloop() -> None:
     chain = analyze(_scaled_graph(True, True, 256, 256, 128))
     assert [op.op for op in chain.mainloop_a_ops] == ["mul"]
@@ -668,7 +684,8 @@ def test_analyzer_scalar_aux_mainloop() -> None:
     assert all(t.bcast_mode == "scalar" for t in chain.aux_tensors)
 
 
-def test_analyzer_rejects_per_row_mainloop_aux() -> None:
+@pytest.mark.cpu_only_test
+def test_analyzer_maps_per_row_mainloop_aux() -> None:
     g = cudnn.pygraph(
         io_data_type=cudnn.data_type.BFLOAT16,
         intermediate_data_type=cudnn.data_type.FLOAT,
@@ -677,11 +694,16 @@ def test_analyzer_rejects_per_row_mainloop_aux() -> None:
     A = g.tensor(name="A", dim=[1, 256, 128], stride=[256 * 128, 128, 1])
     B = g.tensor(name="B", dim=[1, 128, 256], stride=[128 * 256, 1, 128])
     rv = g.tensor(name="rv", dim=[1, 256, 1], stride=[256, 1, 1])  # per-row of A
-    As = g.mul(a=A, b=rv, name="rowscale")
+    As = g.mul(a=A, b=rv, name="rowscale").set_data_type(cudnn.data_type.BFLOAT16)
     C = g.matmul(A=As, B=B, name="mm")
     C.set_output(True)
-    with pytest.raises(ValueError, match="SCALAR"):
-        analyze(g)
+    chain = analyze(g)
+    op = chain.mainloop_a_ops[0]
+    assert chain.aux_by_name(op.aux).coordinate_mapped
+    assert op.operand_access is not None
+    from cudnn.gemm.frost.fusion_ir import Axis
+
+    assert op.operand_access.coordinates[1].axes == {Axis.M}
 
 
 def _run_scaled(scale_a, scale_b, cfg_name, M, N, K, av=2.0, bv=0.5):
@@ -855,6 +877,7 @@ def test_e2e_cos_a_only_oob_ok() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_fp32_matmul_rejected_no_implicit_cast() -> None:
     """fp32 matmul is rejected at JIT (no TF32 path, no implicit fp32→bf16 cast).
     analyze() succeeds; the compiler's arch-aware gate rejects fp32×fp32→fp32."""
@@ -929,6 +952,7 @@ def _mixed_input_graph(
     return g, A, B, C
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_mixed_input_records_load_dtype() -> None:
     chain = analyze(_mixed_input_graph(True, False, 256, 256, 128)[0])
     # MMA reads bf16 (the explicit dtype feeding the matmul); A is LOADED int8.
@@ -939,6 +963,7 @@ def test_analyzer_mixed_input_records_load_dtype() -> None:
     assert [op.op for op in chain.mainloop_a_ops] == ["identity"]
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_same_dtype_mainloop_is_not_a_cast() -> None:
     # abs(bf16) -> bf16: dtype-preserving, NOT a cast (regression guard).
     chain = analyze(_mainloop_graph("abs", 256, 256, 128))
@@ -1058,6 +1083,7 @@ def test_e2e_mixed_input_cast_targets(load, mma, torch_load, cu_mma) -> None:
     torch.testing.assert_close(c, ref, atol=1e-1, rtol=1e-2)
 
 
+@pytest.mark.cpu_only_test
 def test_codegen_int_to_fp8_fold_war() -> None:
     """GPU-free guard for the int->fp8 fold workaround (foot-gun #3):
     generate_mainloop inserts `+ cutlass.full_like(., 0.0)` before the fp8

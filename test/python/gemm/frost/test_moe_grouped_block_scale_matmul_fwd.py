@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from gemm_test_utils import (
+    requires_sm100_tree,
     requires_sm100,
     requires_sm107,
     requires_sm120,
@@ -34,9 +35,11 @@ from gemm_test_utils import (
     reduction_ref as _reduction_ref,
     reduction_dims as _reduction_dims,
     assert_block_scale_reduction_close as _assert_block_scale_reduction_close,
+    assert_quant_scale_blob_guard as _assert_quant_scale_blob_guard,
     with_static_segmented_capacity as _with_static_segmented_capacity,
     plan_as_sm100,
 )
+from moe_block_scale_test_utils import _COMBOS, _build_graph
 
 from cudnn.gemm.frost.dtypes import DTYPE_FROM_CUDNN as _DTYPE_FROM_CUDNN
 from cudnn.gemm.frost import compiler as C
@@ -51,6 +54,7 @@ pytestmark = pytest.mark.L0
 _WEIGHT_TEMPLATE = "sm100_moe_grouped_block_scale_matmul_fwd_swap_ab.py"
 
 
+@pytest.mark.cpu_only_test
 def test_moe_swap_ab_lowers_internal_operation():
     from cudnn.gemm.frost.fusion_ir import MoeSwapAbSpec, swap_ab
     from cudnn.gemm.frost.graph_analyzer import swap_ab_binding
@@ -75,6 +79,7 @@ def test_moe_swap_ab_lowers_internal_operation():
     assert analyze(graph) == chain
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cta_n", (32, 64))
 def test_moe_swap_ab_preserves_block_scale_tile_constraints(cta_n, monkeypatch):
     """Keep the transformed MoE scale layout within supported tile geometry."""
@@ -110,6 +115,7 @@ def test_moe_block_scale_resident_sf_multi_mma_m(combo, swap_ab, cta_m, cta_n, c
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("width", range(8, 128, 8))
 @pytest.mark.parametrize("swap_ab", [False, True])
 def test_moe_block_scale_narrow_n_support(width, swap_ab):
@@ -538,6 +544,7 @@ def test_e2e_moe_swap_ab_graph_coordinates_and_public_replay(aligned):
     assert (raw_m[: 2 * ldm * N].view(N, 2 * ldm)[:, 2 * S :] == 0xAB).all()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kwargs,message",
     [
@@ -620,13 +627,6 @@ def _block_quant_q_atol(scale_dtype) -> float:
     # smallest E4M3 output step off the torch reference.
     return 1.0 / 512.0 if scale_dtype is torch.float8_e4m3fn else 0.0
 
-
-# combo -> (block_size, data dtype, SF dtype).
-_COMBOS = {
-    "nvfp4": (16, cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3),
-    "mxfp4": (32, cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E8M0),
-    "mxfp8": (32, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E8M0),
-}
 
 _QUANT_CASES = [
     (
@@ -720,140 +720,6 @@ def _quant_scale_shape(S: int, N: int, reorder: bool) -> tuple[int, int, int]:
     if reorder:
         return (1, _ceil_div(S, 128) * 128, _ceil_div(N // 32, 4) * 4)
     return (1, S, N // 32)
-
-
-def _build_graph(
-    E,
-    S,
-    N,
-    K,
-    num_groups,
-    combo="nvfp4",
-    offset_dt=cudnn.data_type.INT32,
-    quant=False,
-    output_dt=cudnn.data_type.BFLOAT16,
-    reduction_mode=None,
-    reduction_dims=None,
-    reduction_stride=None,
-    reduction_dt=cudnn.data_type.FLOAT,
-    reduction_compute_dt=None,
-    quant_out_dt=cudnn.data_type.FP8_E4M3,
-    quant_scale_dt=cudnn.data_type.FP8_E8M0,
-    quant_scale_reorder=False,
-    quant_scale_dim=None,
-    quant_block_size=32,
-    quant_axis=None,
-    quant_group_offset=False,
-    weight_major="k",
-    a_dt_override=None,
-    b_dt_override=None,
-    dequant_a=True,
-    dequant_b=True,
-    epilogue_relu=False,
-    output_major="n",
-    offset_multiple=1,
-    scatter_top_k=None,
-    combine_top_k=None,
-    gather_rows=None,
-    scale_k=None,
-    negative_scale=(False, False),
-):
-    block_size, default_dt, sf_dt = _COMBOS[combo]
-    a_dt = default_dt if a_dt_override is None else a_dt_override
-    b_dt = default_dt if b_dt_override is None else b_dt_override
-    sf_k = K // block_size if scale_k is None else scale_k
-    g = cudnn.pygraph(
-        io_data_type=cudnn.data_type.BFLOAT16,
-        intermediate_data_type=cudnn.data_type.FLOAT,
-        compute_data_type=cudnn.data_type.FLOAT,
-    )
-    tok = g.tensor(name="token", dim=[1, S, K], stride=[S * K, K, 1], data_type=a_dt)
-    w = g.tensor(name="weight", dim=[E, K, N], stride=[K * N, 1, K] if weight_major == "k" else [K * N, N, 1], data_type=b_dt)
-    sf_pitch = _ceil_div(sf_k, 16) * 16 if gather_rows is not None else sf_k
-    SFA = g.tensor(
-        name="SFA",
-        dim=[1, S, sf_k],
-        stride=[S * sf_pitch, sf_pitch, 1],
-        data_type=sf_dt,
-        reordering_type=cudnn.tensor_reordering.NONE if gather_rows is not None else cudnn.tensor_reordering.F8_128x4,
-    )
-    SFB = g.tensor(
-        name="SFB",
-        dim=[E, sf_k, N],
-        stride=[sf_k * N, 1, sf_k],
-        data_type=sf_dt,
-        reordering_type=cudnn.tensor_reordering.F8_128x4,
-    )
-    fto = g.tensor(
-        name="first_token_offset",
-        dim=[num_groups + 1, 1, 1],
-        stride=[1, 1, 1],
-        data_type=offset_dt,
-    )
-    fto.set_alignment_value(offset_multiple)
-    # ``negative_scale`` = (token side, weight side); None leaves is_negative_scale unset.
-    tok_d = g.block_scale_dequantize(input=tok, descale=SFA, block_size=[1, block_size], is_negative_scale=negative_scale[0] or None) if dequant_a else tok
-    w_d = g.block_scale_dequantize(input=w, descale=SFB, block_size=[block_size, 1], is_negative_scale=negative_scale[1] or None) if dequant_b else w
-    routing = {}
-    mode = cudnn.moe_grouped_matmul_mode.NONE
-    if gather_rows is not None:
-        mode = cudnn.moe_grouped_matmul_mode.GATHER
-        routing["token_index"] = g.tensor(name="token_index", dim=[1, gather_rows, 1], stride=[gather_rows, 1, 1], data_type=cudnn.data_type.INT32)
-    if scatter_top_k is not None or combine_top_k is not None:
-        mode = cudnn.moe_grouped_matmul_mode.COMBINE if combine_top_k is not None else cudnn.moe_grouped_matmul_mode.SCATTER
-        routing = {
-            "token_index": g.tensor(name="token_index", dim=[1, S, 1], stride=[S, 1, 1], data_type=cudnn.data_type.INT32),
-            "token_ks": g.tensor(name="token_ks", dim=[1, S, 1], stride=[S, 1, 1], data_type=cudnn.data_type.INT32),
-            "top_k": combine_top_k if combine_top_k is not None else scatter_top_k,
-        }
-        if combine_top_k is not None:
-            count = S // combine_top_k
-            routing["top_k_scores"] = g.tensor(name="scores", dim=[1, count, combine_top_k], stride=[S, combine_top_k, 1], data_type=cudnn.data_type.FLOAT)
-    out = g.moe_grouped_matmul(
-        tok_d,
-        w_d,
-        fto,
-        mode=mode,
-        compute_data_type=cudnn.data_type.FLOAT,
-        name="moe",
-        **routing,
-    )
-    if epilogue_relu:
-        out = g.relu(input=out, name="relu")
-    if reduction_mode is not None:
-        red_kwargs = {}
-        if reduction_compute_dt is not None:
-            red_kwargs["compute_data_type"] = reduction_compute_dt
-        R = g.reduction(input=out, mode=reduction_mode, name="red", **red_kwargs)
-        assert reduction_dims is not None
-        stride = reduction_stride
-        if stride is None:
-            stride = (
-                reduction_dims[1] * reduction_dims[2],
-                reduction_dims[2],
-                1,
-            )
-        R.set_dim(list(reduction_dims)).set_stride(list(stride))
-        R.set_output(True).set_data_type(reduction_dt)
-    if quant:
-        quant_kwargs = {"input": out, "block_size": quant_block_size, "name": "q"}
-        if quant_axis is not None:
-            quant_kwargs["axis"] = quant_axis
-        if quant_group_offset:
-            quant_kwargs["group_offset"] = fto
-        q, q_scale = g.block_scale_quantize(**quant_kwargs)
-        q.set_data_type(quant_out_dt).set_output(True)
-        if quant_scale_dim is not None:
-            q_scale.set_dim(list(quant_scale_dim)).set_stride([quant_scale_dim[1] * quant_scale_dim[2], quant_scale_dim[2], 1])
-        q_scale.set_data_type(quant_scale_dt).set_output(True)
-        if quant_scale_reorder:
-            q_scale.set_reordering_type(cudnn.tensor_reordering.F8_128x4)
-        return g
-    out.set_data_type(output_dt).set_output(True)
-    if output_major == "m":
-        ldm = _ceil_div(gather_rows if gather_rows is not None else S, 8) * 8  # Align BF16 column strides independently of S.
-        out.set_stride([ldm * N, 1, ldm])
-    return g
 
 
 # --------------------------------------------------------------------------- #
@@ -1304,6 +1170,7 @@ def test_moe_weight_sf_runtime_stride(family, swap_ab, combo, public, cudnn_hand
         cudnn.set_stream(cudnn_handle, old_stream)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("swap_ab", [False, True])
 @pytest.mark.parametrize("bad,match", [("reorder", "reorder=NONE"), ("shape", "linear scale shape"), ("stride", "row stride"), ("weight", "mma type")])
 def test_gather_block_scale_rejects_sf_layout(bad, match, swap_ab):
@@ -1325,6 +1192,7 @@ def test_gather_block_scale_rejects_sf_layout(bad, match, swap_ab):
         C.probe_chain(analyze(g), replace(by_name(_CFG_1CTA), swap_ab=swap_ab))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "block_size,sf_k,match",
     [
@@ -1347,6 +1215,7 @@ def test_gather_block_scale_analyzer_rejects_bad_scale_metadata(block_size, sf_k
         analyze(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("case", ["dequant_output", "block_size", "pointwise_shape"])
 def test_gather_block_scale_native_validation(case):
     from cudnn.graph_types import NodeType
@@ -1368,6 +1237,7 @@ def test_gather_block_scale_native_validation(case):
     assert not g._is_validated
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_moe_grouped_block_scale_matmul_fwd() -> None:
     E, S, N, K = 2, 1024, 256, 512
     chain = analyze(_build_graph(E, S, N, K, num_groups=4))
@@ -1381,6 +1251,7 @@ def test_analyzer_detects_moe_grouped_block_scale_matmul_fwd() -> None:
     assert chain.output_dtype == "bf16"
 
 
+@pytest.mark.cpu_only_test
 def test_build_graph_keeps_one_sided_dtype_overrides_independent() -> None:
     """An override on one MMA operand must not change the other's combo default."""
     shape = dict(E=2, S=256, N=128, K=256, num_groups=2, combo="mxfp4")
@@ -1393,6 +1264,7 @@ def test_build_graph_keeps_one_sided_dtype_overrides_independent() -> None:
     assert (b_mixed.matmul.a_dtype, b_mixed.matmul.b_dtype) == ("fp4_e2m1", "fp8_e4m3")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("fake_a", [True, False], ids=["raw_fp8_token", "raw_fp8_weight"])
 def test_analyzer_normalizes_one_sided_moe_dequant(fake_a) -> None:
     kwargs = dict(E=2, S=256, N=128, K=256, num_groups=2, combo="mxfp4")
@@ -1412,6 +1284,7 @@ def test_analyzer_normalizes_one_sided_moe_dequant(fake_a) -> None:
     C._check_block_scale_supported(chain, "sm100")
 
 
+@pytest.mark.cpu_only_test
 def test_one_sided_moe_dequant_does_not_expand_registry_cases() -> None:
     chain = analyze(
         _build_graph(
@@ -1430,16 +1303,19 @@ def test_one_sided_moe_dequant_does_not_expand_registry_cases() -> None:
         C._check_block_scale_supported(chain, "sm100")
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_offset_dtype_int64() -> None:
     chain = analyze(_build_graph(2, 1024, 256, 512, num_groups=4, offset_dt=cudnn.data_type.INT64))
     assert chain.moe.offset_dtype == "int64"
 
 
+@pytest.mark.cpu_only_test
+@requires_sm100_tree
 @pytest.mark.L0
 def test_moe_block_scale_tma_store_uses_rank2_output_descriptor() -> None:
     """The block-scale MoE template shares the flat (S, N) TMA output surface
     with plain MoE; neither descriptor nor store coordinates carry batch=1."""
-    from cudnn.gemm.frost.compiler import _epi_n, _host_tma_c_descs, _tma_store_sequence
+    from cudnn.gemm.frost.sm100.compiler import _epi_n, _host_tma_c_descs, _tma_store_sequence
 
     chain = analyze(_build_graph(E=4, S=512, N=256, K=512, num_groups=4))
     cfg = by_name(_CFG)
@@ -1455,6 +1331,7 @@ def test_moe_block_scale_tma_store_uses_rank2_output_descriptor() -> None:
     assert chain.has_moe and chain.has_block_scale
 
 
+@pytest.mark.cpu_only_test
 def test_analyzer_detects_moe_grouped_block_scale_matmul_fwd_reduction() -> None:
     chain = analyze(
         _build_graph(
@@ -1495,6 +1372,7 @@ def _segmented_row_quant_graph(*, axis=-1, scale_dim=_SEGMENTED_SCALE_DIM_M2816_
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("axis", [-1, 2])
 def test_analyzer_accepts_explicit_segmented_row_scale_capacity(axis) -> None:
     chain = analyze(_segmented_row_quant_graph(axis=axis))
@@ -1506,6 +1384,7 @@ def test_analyzer_accepts_explicit_segmented_row_scale_capacity(axis) -> None:
     assert quant.grouped_by_moe
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "scale_dim,message",
     [
@@ -1521,6 +1400,7 @@ def test_segmented_row_quant_rejects_invalid_capacity(scale_dim, message) -> Non
         analyze(_segmented_row_quant_graph(scale_dim=scale_dim))
 
 
+@pytest.mark.cpu_only_test
 def test_segmented_row_quant_requires_f8_128x4() -> None:
     with pytest.raises(ValueError, match="requires F8_128x4"):
         analyze(_segmented_row_quant_graph(reorder=False))
@@ -2102,6 +1982,7 @@ def test_e2e_mixed_mxfp8_mxfp4_sm120(fp8_on_a, swap_ab, K, padded) -> None:
     _run_e2e_mixed(fp8_on_a, _SM120_BS_CFG, K=K, swap_ab=swap_ab, check_sm120_source=True, padded_e2m1=padded)
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_padded_e2m1_sides_rule() -> None:
     """The renderer's per-side form choice (no GPU): packed unless the chain opts
     in; opted in, a mixed pair's e2m1 side is padded at K % 128 == 0 only, never
@@ -2147,12 +2028,81 @@ def test_sm120_padded_e2m1_rejects_misaligned_operands(fp8_on_a, swap_ab) -> Non
     """PTX tensor-copy rule for ``.b4x16_p64``: the padded operand's global
     address and strides must be 32-byte aligned. A 16-byte-offset view of the fp4
     operand runs on the packed kernel (the 16-byte TMA rule) and is rejected at
-    the launch boundary by the padded one, before any descriptor is encoded."""
+    the launch boundary by the padded one, before any descriptor is encoded. The
+    rejection names the fp4 operand by its graph role in both orientations
+    (swap-AB puts the weight in kernel A)."""
     _run_e2e_mixed(fp8_on_a, _SM120_BS_CFG, swap_ab=swap_ab, fp4_offset_bytes=16)
-    with pytest.raises(ValueError, match="32-byte aligned"):
+    fp4_role = "weight" if fp8_on_a else "token"
+    with pytest.raises(ValueError, match=f"32-byte aligned strides: {fp4_role}: base address"):
         _run_e2e_mixed(fp8_on_a, _SM120_BS_CFG, swap_ab=swap_ab, padded_e2m1=True, fp4_offset_bytes=16)
 
 
+@pytest.mark.no_workspace_shim
+@pytest.mark.parametrize("family", ["sm100", "sm120"])
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("fp4_weight", "B (k-major, fp4_e2m1) requires K % 32 == 0, got K=48"),
+        ("fp4_token", "A (k-major, fp4_e2m1) requires K % 32 == 0, got K=48"),
+        ("n_major_weight", "B (n-major, fp8_e4m3) requires N % 16 == 0, got N=136"),
+    ],
+    ids=["fp4_weight", "fp4_token", "n_major_weight"],
+)
+def test_moe_tma_extent_rejection_names_graph_operands(family, case, expected) -> None:
+    """The runtime 16-byte TMA extent check names the operands in the graph's
+    frame in both orientations: A is the token and B the weight, with the graph's
+    majors and M / N, although swap-AB puts the weight in kernel A. Launch-recorder
+    plans (no kernel build) reject one bad extent with the same text, before any launch."""
+    import importlib
+    from cudnn.gemm.frost.fusion_ir import swap_ab
+    from cudnn.gemm.frost.graph_analyzer import swap_ab_binding
+
+    fp4, fp8 = cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3
+    E, S, N, K = 2, 256, 128, 256
+    if case == "n_major_weight":
+        graph = _build_graph(E, S, N, K, 2, combo="mxfp8", weight_major="n")
+        n, k, token_dt, weight_dt = 136, K, fp8, fp8
+    else:
+        token_dt, weight_dt = (fp8, fp4) if case == "fp4_weight" else (fp4, fp8)
+        graph = _build_graph(E, S, N, K, 2, combo="mxfp8", a_dt_override=token_dt, b_dt_override=weight_dt)
+        n, k = N, 48
+
+    def data(shape, dt):
+        """fp8 elements, or fp4 packed two per byte along the last (K) dim."""
+        if dt == fp4:
+            return torch.zeros((*shape[:-1], shape[-1] // 2), device="cuda", dtype=torch.uint8)
+        return torch.zeros(shape, device="cuda", dtype=torch.float8_e4m3fn)
+
+    chain, binding = analyze_with_binding(graph)
+    # Kernel order [E, N, K]; the N-major weight is a transposed view, as in _run_e2e.
+    weight = data((E, k, n), weight_dt).transpose(1, 2) if case == "n_major_weight" else data((E, n, k), weight_dt)
+    vp = {
+        binding.a_operands[0]: data((1, S, k), token_dt),
+        binding.b_operands[0]: weight,
+        binding.sfa_operands[0]: torch.zeros((1, 1, 8192), device="cuda", dtype=torch.uint8),
+        binding.sfb_operands[0]: torch.zeros((E, 1, 8192), device="cuda", dtype=torch.uint8),
+        binding.first_token_offset: torch.tensor([0, 128, S], device="cuda", dtype=torch.int32),
+        binding.outputs[0]: torch.zeros((1, S, n), device="cuda", dtype=torch.bfloat16),
+    }
+    compiler = importlib.import_module(f"cudnn.gemm.frost.{family}.compiler")
+    config = by_name(_CFG_1CTA if family == "sm100" else _SM120_BS_CFG)
+    calls = []
+    for swap in (False, True):
+        compiled = compiler.CompiledMoeBlockScaleGemm(
+            chain=swap_ab(chain) if swap else chain,
+            config=replace(config, swap_ab=swap),
+            generated_path=pathlib.Path("unused"),
+            _launchable=lambda *args, **kwargs: calls.append(args),
+            binding=swap_ab_binding(binding) if swap else binding,
+            vec_bytes_epi=32,
+        )
+        with pytest.raises(ValueError) as rejected:
+            compiled(vp, workspace=torch.empty(compiled.workspace_bytes, device="cuda", dtype=torch.uint8))
+        assert str(rejected.value) == f"TMA input contiguous dimensions must be 16-byte aligned: {expected}", f"swap_ab={swap}"
+    assert calls == []
+
+
+@pytest.mark.cpu_only_test
 def test_sm120_mixed_pair_smem_footprint_budgets_packed_rows() -> None:
     """The sm120 SMEM footprint check (multi_gemm_smem_bytes) sizes the packed e2m1
     side of a mixed pair at its real 64-byte row, as multi_gemm_ab_stages does and
@@ -2665,6 +2615,7 @@ def test_e2e_reduction_epilogue_strided_output(mode, red_dims, red_stride) -> No
     )
 
 
+@pytest.mark.cpu_only_test
 def test_moe_grouped_block_scale_matmul_fwd_reduction_rejects_int32() -> None:
     g = _build_graph(
         2,
@@ -2767,6 +2718,7 @@ _SM107_CFG = "CONFIG_sm100_128x256x128_128x256x64_cluster2x1"
 _SM107_CFG_1CTA = "CONFIG_sm100_128x256x128_128x256x64_cluster1x1"
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_template_selection_and_arch_gate(monkeypatch) -> None:
     from cudnn.gemm.frost import compiler as C
     from cudnn.gemm.frost.kernel_registry import TEMPLATES, select_template
@@ -2843,8 +2795,10 @@ _SM120_BS_CFGS = [
     "CONFIG_sm120_128x128x128_16x16x32_cluster1x1_warps2x4",
 ]
 _SM120_BS_CFG = _SM120_BS_CFGS[0]
+_SM100_BS_CFG = "CONFIG_sm100_128x128x128_128x128x32_cluster1x1_1ctamma"
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_moe_block_scale_template_is_registered_in_the_sm120_tree() -> None:
     """Registry wiring: one MoE block-scale template of the sm120 family, rendered
     by the sm120 tree only, and the auto path targets it on an SM 12.x part."""
@@ -2959,6 +2913,7 @@ _SM120_BS_512x16 = "CONFIG_sm120_512x16x128_16x16x32_cluster1x1_warps8x1"
 _SM120_BS_32x384 = "CONFIG_sm120_32x384x128_16x16x32_cluster1x1_warps1x8"
 
 
+@pytest.mark.cpu_only_test
 def test_sm120_moe_block_scale_k_major_tile_fits_one_tma_box() -> None:
     """The sm120 MoE block-scale templates load a K-major token or weight as one
     [cta_k, CTA extent] TMA box per stage, as the dense one does: above 256 rows
@@ -3099,6 +3054,28 @@ def test_sm120_moe_block_scale_declines_signed_negative_scale() -> None:
     engine.check_support(_build_graph(2, 512, 256, 512, num_groups=2, combo="mxfp4", negative_scale=(True, True)))
 
 
+@requires_sm100
+def test_sm100_moe_block_scale_declines_signed_negative_scale() -> None:
+    """The SM100 MoE block-scale templates (normal and swap-AB) read the E4M3 token and weight scales
+    as unsigned ``.ue4m3`` too, so a graph that declares signed scales is declined instead of run on
+    ``|s|``; without the attribute, or on E8M0 scales (no sign bit), the graph keeps its plan."""
+    from cudnn.gemm.frost.engine import FrostGemmEngine
+    from cudnn.gemm.frost.sm100 import compiler as C100
+
+    engine = FrostGemmEngine()
+    for side in ("SFA", "SFB"):
+        flagged = _build_graph(2, 512, 256, 512, num_groups=2, combo="nvfp4", negative_scale=(side == "SFA", side == "SFB"))
+        match = f"is_negative_scale=True on its fp8_e4m3 scale factors '{side}'"
+        with pytest.raises(NotImplementedError, match=match):
+            engine.check_support(flagged)
+        for swap_ab in (False, True):
+            with pytest.raises(NotImplementedError, match=match):
+                C100.jit_from_cudnn_graph(flagged, config=replace(by_name(_SM100_BS_CFG), swap_ab=swap_ab))
+    engine.check_support(_build_graph(2, 512, 256, 512, num_groups=2, combo="nvfp4"))
+    engine.check_support(_build_graph(2, 512, 256, 512, num_groups=2, combo="mxfp4", negative_scale=(True, True)))
+
+
+@requires_sm120
 @pytest.mark.parametrize("public", [False, True], ids=["jit", "knob_replay"])
 @pytest.mark.parametrize("swap_ab", [False, True], ids=["fwd", "swap_ab"])
 @pytest.mark.parametrize("config_name", [_SM120_BS_512x16, _SM120_BS_32x384], ids=["m512", "n384"])
@@ -3225,8 +3202,10 @@ def test_e2e_quant_scale_k_padding_is_zeroed_sm120(grouped, swap_ab) -> None:
     for the feature-axis quant: N=160 has 5 scale blocks, so every routed row's
     three padding slots must come out 0 from a 0xFF buffer, in the global blob and
     in the per-group segmented one (each group starts a fresh 128-row atom)."""
+    from gemm_test_utils import skip_unless_pipeline_active
     from test_moe_grouped_matmul_fwd import _f8_128x4_logical
 
+    skip_unless_pipeline_active(by_name(_SM120_BS_CFG))  # the sm100 tree's quant chunk check declines this config before its family check
     E, S, N, K, bs = 2, 300, 160, 256, 32
     offsets_list = [0, 100, 100, 220, S]
     num_groups, sf_k, blocks = len(offsets_list) - 1, K // bs, N // bs
@@ -3259,6 +3238,36 @@ def test_e2e_quant_scale_k_padding_is_zeroed_sm120(grouped, swap_ab) -> None:
     expected[:, :blocks] = s_ref[0].view(torch.uint8)
     torch.testing.assert_close(_f8_128x4_logical(scale, cols)[live], expected, atol=0, rtol=0)
     torch.testing.assert_close(q.float(), q_ref.float(), atol=0, rtol=0)
+
+
+@requires_sm120
+@pytest.mark.parametrize("axis,relu", [(-1, False), (1, True)], ids=["row_one_gemm", "col_epilogue_op"])
+def test_moe_block_scale_quant_scale_output_must_be_a_packed_blob_sm120(axis, relu) -> None:
+    """F8_128x4 quant scales that are not grouped by the MoE offsets (row, and col) are
+    checked like the grouped row ones: both launchers (one GEMM, and the multi-GEMM path an
+    epilogue op takes) decline a binding the blob would spill out of, before any write."""
+    E, S, N, K, bs = 2, 512, 256, 512, 32
+    offsets_list = [0, 96, 96, 288, S]
+    groups = len(offsets_list) - 1
+    dims = (1, N, S // bs) if axis == 1 else (1, S, N // bs)
+    graph = _build_graph(
+        E, S, N, K, groups, quant=True, quant_scale_reorder=True, quant_scale_dim=dims, quant_axis=axis, epilogue_relu=relu, offset_multiple=32
+    )
+    compiled = _plan(graph, config=by_name(_SM120_BS_CFG))
+    assert bool(compiled.chain.ops) == relu
+    sf_k = K // _COMBOS["nvfp4"][0]
+    token = torch.randint(0, 256, (1, S, K // 2), dtype=torch.uint8, device="cuda").view(torch.float4_e2m1fn_x2)
+    weight = torch.randint(0, 256, (E, N, K // 2), dtype=torch.uint8, device="cuda").view(torch.float4_e2m1fn_x2)
+    sfa_log = torch.randint(1, 4, (S, sf_k), device="cuda").to(torch.float8_e4m3fn)
+    sfb_log = torch.randint(1, 4, (E, N, sf_k), device="cuda").to(torch.float8_e4m3fn)
+    sfa_live = torch.cat([_to_blocked(sfa_log[b:e]) for b, e in zip(offsets_list, offsets_list[1:]) if e > b])
+    sfa = _with_static_segmented_capacity(sfa_live, S, groups, sf_k)
+    sfb = torch.cat([_to_blocked(sfb_log[e]) for e in range(E)]).view(E, N, sf_k)
+    offsets = torch.tensor(offsets_list, dtype=torch.int32, device="cuda")
+    out = torch.empty(1, S, N, dtype=torch.float8_e4m3fn, device="cuda")
+    _assert_quant_scale_blob_guard(
+        lambda view: compiled(_vp_bs(compiled, token, weight, [out, view], sfa, sfb, fto=offsets)), dims, torch.float8_e8m0fnu, others=[out.view(torch.uint8)]
+    )
 
 
 @requires_sm120
@@ -3301,10 +3310,7 @@ def test_e2e_auto_config_sm120() -> None:
     torch.testing.assert_close(output[0], ref.to(torch.bfloat16), atol=1e-1, rtol=1e-2)
 
 
-@requires_sm120
-@pytest.mark.parametrize("swap_ab", [False, True], ids=["normal", "swap_ab"])
-@pytest.mark.parametrize("mode", ["none", "gather"])
-def test_sm120_moe_mxfp8_partial_scale_block_graph_is_declined(mode, swap_ab) -> None:
+def _check_moe_mxfp8_partial_scale_block_graph_is_declined(config_name, mode, swap_ab):
     """MXFP8 scales whole 32-element K blocks, but the token's 16-byte TMA rule only needs
     K % 16. Both orientations size the F8_128x4 scale-factor views from floor(K / 32) scales per
     row, so at K = 144 the last K tile read zero-filled scales and every 128-row SF block past the
@@ -3315,17 +3321,37 @@ def test_sm120_moe_mxfp8_partial_scale_block_graph_is_declined(mode, swap_ab) ->
     else:
         g = _build_graph(2, 256, 256, 144, 2, combo="mxfp8")
     with pytest.raises(NotImplementedError, match="not a multiple of the scale block size 32"):
-        _plan(g, config=by_name(_SM120_BS_CFG), swap_ab=swap_ab)
+        _plan(g, config=by_name(config_name), swap_ab=swap_ab)
 
 
 @requires_sm120
 @pytest.mark.parametrize("swap_ab", [False, True], ids=["normal", "swap_ab"])
-def test_sm120_moe_mxfp8_partial_scale_block_call_is_refused(swap_ab) -> None:
+@pytest.mark.parametrize("mode", ["none", "gather"])
+def test_sm120_moe_mxfp8_partial_scale_block_graph_is_declined(mode, swap_ab) -> None:
+    _check_moe_mxfp8_partial_scale_block_graph_is_declined(_SM120_BS_CFG, mode, swap_ab)
+
+
+@requires_sm100
+@pytest.mark.parametrize("swap_ab", [False, True], ids=["normal", "swap_ab"])
+@pytest.mark.parametrize("mode", ["none", "gather"])
+def test_sm100_moe_mxfp8_partial_scale_block_graph_is_declined(mode, swap_ab) -> None:
+    _check_moe_mxfp8_partial_scale_block_graph_is_declined(_SM100_BS_CFG, mode, swap_ab)
+
+
+def _check_moe_mxfp8_partial_scale_block_call_is_refused(config_name, swap_ab, monkeypatch):
     """The kernel binds K per call: a plan built at a whole-block K refuses a call whose K ends
-    inside a scale block before it writes anything, and still serves a K tail of whole blocks."""
+    inside a scale block before it launches or writes anything, and still serves a K tail of whole
+    blocks."""
     E, S, N = 2, 256, 256
     offsets_list = [0, 128, S]
-    compiled = _plan(_build_graph(E, S, N, 160, 2, combo="mxfp8"), config=by_name(_SM120_BS_CFG), swap_ab=swap_ab)
+    compiled = _plan(_build_graph(E, S, N, 160, 2, combo="mxfp8"), config=by_name(config_name), swap_ab=swap_ab)
+    launches, launch = [], compiled._compiled._launchable
+
+    def recorded_launch(*args, **kwargs):
+        launches.append(args)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(compiled._compiled, "_launchable", recorded_launch)
     torch.manual_seed(0)
 
     def call(K):
@@ -3349,9 +3375,103 @@ def test_sm120_moe_mxfp8_partial_scale_block_call_is_refused(swap_ab) -> None:
     compiled(vp)
     torch.cuda.synchronize()
     torch.testing.assert_close(out[0], ref, atol=2e-1, rtol=2e-2)
+    assert len(launches) == 1
 
     vp, out, _ = call(144)
     with pytest.raises(ValueError, match="not a multiple of the scale block size 32"):
         compiled(vp)
     torch.cuda.synchronize()
+    assert len(launches) == 1
     assert torch.all(out == 7.0)
+
+
+@requires_sm120
+@pytest.mark.parametrize("swap_ab", [False, True], ids=["normal", "swap_ab"])
+def test_sm120_moe_mxfp8_partial_scale_block_call_is_refused(swap_ab, monkeypatch) -> None:
+    _check_moe_mxfp8_partial_scale_block_call_is_refused(_SM120_BS_CFG, swap_ab, monkeypatch)
+
+
+@requires_sm100
+@pytest.mark.parametrize("swap_ab", [False, True], ids=["normal", "swap_ab"])
+def test_sm100_moe_mxfp8_partial_scale_block_call_is_refused(swap_ab, monkeypatch) -> None:
+    _check_moe_mxfp8_partial_scale_block_call_is_refused(_SM100_BS_CFG, swap_ab, monkeypatch)
+
+
+@requires_sm120
+@pytest.mark.parametrize("swap_ab", [False, True], ids=["token_by_weight", "weight_by_token"])
+def test_moe_block_scale_offsets_outside_the_contract_stay_in_bounds_sm120(swap_ab) -> None:
+    """first_token_offset is device data the host never checks. A table that breaks the
+    contract (a boundary past S, or below zero) is clamped into the S routed rows: rows
+    it no longer covers keep their contents, and nothing is stored outside the output."""
+    dev = "cuda"
+    E, S, N, K, guard, sentinel = 2, 256, 256, 256, 128, 123.0
+    sf_k = K // 32
+    plan = _plan(_build_graph(E, S, N, K, 2, "mxfp8"), config=by_name(_SM120_BS_CFG), swap_ab=swap_ab)
+    torch.manual_seed(0)
+    tok = (torch.randn(1, S, K, device=dev) * 0.5).to(torch.float8_e4m3fn)
+    w = (torch.randn(E, N, K, device=dev) * 0.5).to(torch.float8_e4m3fn)
+    sfa_log = _rand_e8m0((S, sf_k), dev)
+    sfb_log = _rand_e8m0((E, N, sf_k), dev)
+    # Every clamped group below starts on a 128-row block, so one blocked SFA serves all the tables.
+    sfa = _with_static_segmented_capacity(_to_blocked(sfa_log), S, 2, sf_k)
+    sfb = torch.cat([_to_blocked(sfb_log[e]) for e in range(E)]).view(E, sf_k, N)
+    tok_s = tok.float().view(S, K) * sfa_log.float().repeat_interleave(32, 1)
+    w_s = w.float() * sfb_log.float().repeat_interleave(32, 2)
+    # The exactly shaped [1, S, N] output between two guard regions.
+    backing = torch.empty(guard + S + guard, N, dtype=torch.bfloat16, device=dev)
+    out = backing[guard : guard + S].unsqueeze(0)
+    # Each table with the rows every group computes once it is clamped into [0, S].
+    for table, rows in (
+        ([0, 128, 256], [(0, 128), (128, 256)]),
+        ([0, 128, 384], [(0, 128), (128, 256)]),
+        ([0, -64, 128], [(0, 0), (0, 128)]),
+    ):
+        backing.fill_(sentinel)
+        plan(_vp_bs(plan, tok, w, out, sfa, sfb, fto=torch.tensor(table, dtype=torch.int32, device=dev)))
+        torch.cuda.synchronize()
+        assert torch.all(backing[:guard] == sentinel) and torch.all(backing[guard + S :] == sentinel), f"offsets {table} stored outside the output"
+        expected = torch.full((S, N), sentinel, dtype=torch.float32, device=dev)
+        for group, (begin, end) in enumerate(rows):
+            expected[begin:end] = tok_s[begin:end] @ w_s[group % E].T
+        torch.testing.assert_close(out[0], expected.to(torch.bfloat16), atol=2e-1, rtol=2e-2)
+
+
+@requires_sm120
+@pytest.mark.parametrize("swap_ab", [False, True], ids=["token_by_weight", "weight_by_token"])
+def test_moe_block_scale_bad_offsets_keep_segmented_scales_in_bounds_sm120(swap_ab) -> None:
+    """A grouped row-quantized scale output addresses each group's 128-row segment through
+    the scheduler's SF block prefix, so a bad first_token_offset table must not push that
+    prefix past the segmented capacity: neither a boundary past S nor a decreasing table,
+    whose clamped groups overlap, stores past the quantized or the scale output."""
+    dev = "cuda"
+    E = G = 5
+    S, N, K, bs = 512, 256, 256, 32
+    scale_dim = (1, segmented_row_scale_capacity_rows(S, G), _ceil_div(N // bs, 4) * 4)
+    graph = _build_graph(
+        E, S, N, K, G, "mxfp8", quant=True, quant_scale_reorder=True, quant_scale_dim=scale_dim, quant_block_size=bs, quant_axis=-1, quant_group_offset=True
+    )
+    plan = _plan(graph, config=by_name(_SM120_BS_CFG), swap_ab=swap_ab)
+    torch.manual_seed(0)
+    tok = (torch.randn(1, S, K, device=dev) * 0.5).to(torch.float8_e4m3fn)
+    w = (torch.randn(E, N, K, device=dev) * 0.5).to(torch.float8_e4m3fn)
+    sfa = _with_static_segmented_capacity(_to_blocked(_rand_e8m0((S, K // 32), dev)), S, G, K // 32)
+    sfb_log = _rand_e8m0((E, N, K // 32), dev)
+    sfb = torch.cat([_to_blocked(sfb_log[e]) for e in range(E)]).view(E, K // 32, N)
+    # Exactly sized outputs, each followed by a guard as large as the stores past it that the
+    # unclamped tables below would make.
+    scale_bytes = math.prod(scale_dim)
+    q_store = torch.empty((2 * S, N), dtype=torch.uint8, device=dev)
+    scale_store = torch.empty(scale_bytes + 8192, dtype=torch.uint8, device=dev)
+    q = q_store[:S].view(torch.float8_e4m3fn).unsqueeze(0)
+    scale = scale_store[:scale_bytes].view(scale_dim).view(torch.float8_e8m0fnu)
+    for table in (
+        [0, 100, 200, 300, 400, S],  # in contract
+        [0, 1, 2, 3, 4, 2 * S],  # the last group runs S rows past the output
+        [0, S, 0, S, 0, S],  # clamped, groups 0, 2 and 4 all cover [0, S)
+    ):
+        q_store.fill_(0x5A)
+        scale_store.fill_(0x7B)
+        plan(_vp_bs(plan, tok, w, [q, scale], sfa, sfb, fto=torch.tensor(table, dtype=torch.int32, device=dev)))
+        torch.cuda.synchronize()
+        assert torch.all(q_store[S:] == 0x5A), f"offsets {table} stored past the quantized output"
+        assert torch.all(scale_store[scale_bytes:] == 0x7B), f"offsets {table} stored past the {scale_bytes}-byte segmented scale output"

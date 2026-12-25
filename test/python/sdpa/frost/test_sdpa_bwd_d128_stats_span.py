@@ -12,7 +12,7 @@ from cudnn.sdpa.bwd.d128_thd_contract import validate_stats_span
 from cudnn.sdpa.bwd.heuristics import recommend
 from test_sdpa_bwd_d128_thd_eligibility import compiler_version, reason
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("heads", [(2, 2), (4, 2)])
@@ -42,8 +42,8 @@ def test_hn_stats_span_graph_and_standalone_boundary(monkeypatch, heads, boundar
     assert value is not None and value.thd
     observed = reason(value)
     assert observed is None if accepted else "Stats span" in observed and "signed pointer" in observed
-    plans = recommend("A", value, {"sdpa_bwd_sm100_d128": 20609})
-    assert (len(plans) == 1 and plans[0].engine_id == 20609) == accepted
+    plans = recommend("A", value, {"sdpa_bwd_sm100_d128_accumulation": 20630})
+    assert (len(plans) == 1 and plans[0].engine_id == 20630) == accepted
     geometry = {name.lower(): (dim, stride) for name, dim, stride in value.port_layouts}
     geometry["stats"] = value.stats_t.get_dim(), value.stats_t.get_stride()
     samples = {

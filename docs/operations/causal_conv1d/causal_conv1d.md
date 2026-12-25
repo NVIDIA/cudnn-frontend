@@ -50,15 +50,31 @@ state to a private full-width buffer without exposing its storage or layout.
 `seq_idx` remains reserved and declines explicitly until a matching backend
 exists.
 
+The optimized route runs on compute capabilities 8.0, 8.6, 8.7, 8.9, 9.0,
+10.0, 10.3, 10.7, 11.0, 12.0, and 12.1. Compute capability 10.7 compiles for
+its own target, so there the route additionally needs a CuTe DSL build that
+names that target and binds a CUDA 13.4 or newer compiler; without one the
+route is not taken (a stateful or packed call then declines with
+`NotImplementedError`, and a plain call uses the cuDNN library's primitive).
+When the loaded cuDNN library reports that it does not support a call on the
+device (a status of its `NOT_SUPPORTED` family), `cudnn.ops.causal_conv1d`
+raises `NotImplementedError` naming the compute capability and the status;
+every other library error is raised unchanged.
+
 `final_states_out` must not share memory with `x`, `weight`, `bias`,
 `cu_seqlens`, or `initial_states`. The final state is written after the forward
 and the inputs are saved for backward, so an aliased output would corrupt them;
 overlapping storage is rejected with `ValueError`.
 
 Packed `cu_seqlens` values are validated on the device to avoid a host read.
-Malformed metadata—including a first offset other than zero, a final offset
-other than the runtime token total, non-increasing offsets, or an empty
-sequence—executes a device trap. The resulting sticky CUDA failure is not a
+Zero-length sequences (repeated offsets) are accepted, including more
+sequences than tokens: such a sequence produces no output tokens, its final
+state equals its initial state (zeros when `initial_states` is omitted), and in
+backward its final-state gradient passes to its initial-state gradient.
+The pack as a whole still needs at least one token: an all-empty pack
+(`total_T == 0`) raises `NotImplementedError`.
+Malformed metadata—a first offset other than zero, a final offset other than
+the runtime token total, or decreasing offsets—executes a device trap. The resulting sticky CUDA failure is not a
 recoverable Python exception; the process must discard that CUDA context before
 continuing GPU work.
 
@@ -68,3 +84,62 @@ When deterministic algorithms are enabled, bias-free calls select a deterministi
 dweight route (unique FP32 partials followed by a fixed-order reduction). Calls
 with `bias` have no deterministic dbias route: they raise `RuntimeError`, or warn
 and run with atomics under `warn_only=True`, mirroring PyTorch's own semantics.
+
+## Cake backend
+
+`causal_conv1d(..., backend="cake")` opts into the vendored deterministic Cake
+kernels. `backend="auto"` retains the default route. The Cake path computes
+width-four depthwise causal convolution followed by SiLU; tap 3 multiplies
+the current token. Dense batches reset history at each batch boundary. Packed
+calls use `cu_seqlens` and reset history at every sequence boundary.
+
+```python
+from cudnn.ops import causal_conv1d
+
+# x_btd is contiguous BF16 [batch, tokens, channels].
+y_bdt = causal_conv1d(x_btd.transpose(1, 2), weight, bias, "silu", backend="cake")
+```
+
+Requires CUDA toolkit 13.4+, Torch, TVM-FFI, and an available Cake route on
+SM100a/SM103a/SM107a. Weight is contiguous FP32 or BF16 `[channels, 4]`; bias
+is optional contiguous FP32 or BF16 `[channels]`. Channel count is divisible
+by eight. Input storage must be contiguous BTD, passed as its BDT transpose;
+addresses are 16-byte aligned. There are no layout copies or dtype casts.
+Tokens, channels and sequence count must fit positive signed int32 values.
+Empty inputs/sequences, `seq_idx`, initial state, and returned state are
+unsupported. A route absent from an architecture's manifest raises at preparation.
+
+Packed prefix sums are contiguous CUDA int32, start at zero, end at the total
+token count, and increase strictly. A device validator checks these values
+before every forward/backward launch. Invalid values cause an asynchronous CUDA
+error; they are never read on the host.
+
+Autograd is supported for native BTD gradients (BDT transpose at this API).
+A broadcast or other non-native gradient raises with a layout error. Parameter
+gradients have their parameter's dtype and use a fixed reduction order. The SiLU
+weight-gradient derivative uses the recomputed FP32 preactivation. Double
+backward is unsupported. The default backend's support and dispatch are unchanged.
+
+### Prepared Cake execution
+
+`cudnn.causal_conv1d_cake.api.CausalConv1dPlan(tokens, channels, sequences,
+weight_dtype=torch.float32, bias_dtype=None, device=None)` prepares the exact
+forward/backward route. Its inputs are contiguous `[tokens, channels]`, with
+an explicit packed prefix tensor even for dense batches. It exposes:
+
+- `get_workspace_size()`: bytes in a contiguous uint8 workspace.
+- `forward(x, weight, cu_seqlens, out, workspace, *, bias=None, stream=None)`.
+- `backward(dy, x, weight, cu_seqlens, dx, dweight, workspace, *, bias=None,
+  grad_bias=None, stream=None)`.
+
+Prepare once outside CUDA Graph capture. Execution writes caller outputs and
+scratch, has no device allocation or host synchronization, and supports capture
+and the selected Torch stream. Forward clears its work counters on that stream.
+Every buffer is validated before launch; output/scratch storage must not overlap
+any input or each other. Concurrent calls require separate scratch. The semantic
+wrapper allocates outputs and scratch on the current stream.
+
+The deterministic package is copied unchanged from
+[miles-ext-kernels at f55fb996](https://github.com/radixark/miles-ext-kernels/tree/f55fb99674be5edb0e1f6a0e4d6a911335da86ce/miles_ext_kernels/cake/_vendor/cake_causal_conv1d_det_train),
+with build manifests and file hashes in `_cake/_vendor/VENDORED_CAUSAL_CONV1D.json`.
+No Miles or FlashInfer installation is required.

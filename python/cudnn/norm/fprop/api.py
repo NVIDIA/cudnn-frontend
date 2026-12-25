@@ -32,6 +32,7 @@ from ..config_sm100 import (
 # kernel; GN/IN have a different affine mapping and stay on the row-reduce kernel.
 _WARP_VARIANTS = (NormVariant.LAYER_NORM, NormVariant.RMS_NORM)
 from ..dtypes import DTYPE_BYTES, torch_dtype_to_str
+from ..utils import is_aligned_contiguous_vector
 from .kernels import (
     batchnorm_nchw_sm100,
     batchnorm_nhwc_sm100,
@@ -238,6 +239,8 @@ def norm_fprop(
     """
     import torch
 
+    if x.is_cuda and x.device.index != torch.cuda.current_device():
+        raise ValueError("cudnn.norm: make the input CUDA device current before calling the direct norm API")
     variant = _as_variant(variant)
     # BN/IN/GN have dedicated channels-last kernels, so preserve NHWC inputs
     # instead of paying a transpose in ``.contiguous()``. The output keeps the
@@ -250,6 +253,12 @@ def norm_fprop(
     gamma, beta = _flat(gamma), _flat(beta)
     running_mean, running_var = _flat(running_mean), _flat(running_var)
     _require_io_dtype(x, gamma=gamma, beta=beta)
+    if x.is_cuda:
+        from ..utils import unsupported_device_reason
+
+        reason = unsupported_device_reason(x.device)
+        if reason is not None:
+            raise NotImplementedError(reason)
     io = torch_dtype_to_str(x.dtype)
 
     # Every route below views the output with the SAME expression it views x, so
@@ -315,7 +324,8 @@ def norm_fprop(
         om, orstd = _stat_out(out_mean, spec.R), _stat_out(out_rstd, spec.R)
 
         # Warp-per-row kernel for LN/RMS when the row fits the register budget.
-        if variant in _WARP_VARIANTS:
+        # Fast LN/RMS kernels use contiguous, 16-byte-aligned affine loads.
+        if variant in _WARP_VARIANTS and is_aligned_contiguous_vector(gamma) and is_aligned_contiguous_vector(beta):
             # A long row first: one CTA per row caps parallelism and has to stage the
             # whole row, so past ~16K elements splitting it across a CGA -- each CTA
             # reducing its slice, then a reduction through distributed shared memory --
@@ -394,7 +404,7 @@ def norm_fprop(
             return _deliver(y, sm, sr, out_y, out_mean, out_rstd)
 
         # --- NCHW: split-K over the (n, c) rows, each of S contiguous elements ---
-        if batchnorm_nchw_sm100.nchw_cfg(spec.C, spec.N, spec.S, eb) is not None:
+        if batchnorm_nchw_sm100.nchw_cfg(spec.C, spec.N, spec.S, eb, training=training) is not None:
             x3d = x.reshape(spec.N, spec.C, spec.S)
             o3d = w_y.reshape(spec.N, spec.C, spec.S) if w_y is not None else None
             y3, sm, sr = batchnorm_nchw_sm100.forward(

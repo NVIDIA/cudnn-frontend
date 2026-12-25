@@ -254,11 +254,13 @@ def compare_two_roundings(a: torch.Tensor, b: torch.Tensor, ref32: torch.Tensor)
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_block_scale_needs_e4m3_codes():
     with pytest.raises(ValueError, match="e4m3"):
         build_proj_gemm(m=256, k=512, n=512, dtype=torch.bfloat16, label="mx", block_scale=True, pin_frost=False)
 
 
+@pytest.mark.cpu_only_test
 @requires_fp8
 def test_block_scale_refuses_alpha_and_ragged_k():
     """The E8M0 dequant IS the descale (exact, in the MMA), so alpha has nothing to multiply;
@@ -269,6 +271,7 @@ def test_block_scale_refuses_alpha_and_ragged_k():
         build_proj_gemm(m=256, k=528, n=512, dtype=_FP8, label="mx", block_scale=True, pin_frost=False)
 
 
+@pytest.mark.cpu_only_test
 @requires_fp8
 def test_mma_tile_k_bytes_vocabulary():
     """The MMA K width is an explicit 8-bit A/B knob -- 32 or 64, nothing else, checked once up front for the
@@ -284,6 +287,7 @@ def test_mma_tile_k_bytes_vocabulary():
         build_proj_gemm(m=256, k=512, n=512, dtype=_FP8, label="dense", mma_tile_k_bytes=64, pin_frost=False)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "rows, k, expect",
     [(256, 512, 256 * 16), (1000, 4096, 1024 * 128), (4096, 4096, 4096 * 128), (17408, 4096, 17408 * 128), (100, 64, 128 * 4)],
@@ -297,6 +301,7 @@ def test_sf_blob_bytes_is_the_padded_f8_128x4_size(rows, k, expect):
         sf_blob_bytes(rows, 40)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("rows, k, expect", [(1000, 4096, (1024, 128)), (256, 544, (256, 20)), (392, 512, (512, 16)), (4096, 4096, (4096, 128))])
 def test_sf_padded_dims_are_what_the_backend_requires_for_f8_128x4(rows, k, expect):
     """The graph declares SFA / SFB at ``(1, ceil(rows/128)*128, ceil(K/32/4)*4)``.  Measured on the
@@ -310,6 +315,7 @@ def test_sf_padded_dims_are_what_the_backend_requires_for_f8_128x4(rows, k, expe
         sf_padded_dims(0, k)
 
 
+@pytest.mark.cpu_only_test
 @requires_fp8
 def test_blocked_sf_matches_the_byte_formula():
     """The blob the driver binds (``swizzle_sf_rowwise`` of the padded logical matrix) puts scale
@@ -633,7 +639,7 @@ def mx_fused_oracle(inp: dict, p: NormRopeFusionParams) -> dict:
     ROWWISE (the ``_d`` triple: blocks along D); V: the fp32 projection ``quantize_to_mxfp8`` COLUMNWISE
     (the ``_s`` triple: blocks along S, D-plane-major SF); GATE: the fp32 projection (rounded to bf16 by
     the test).  Codes come back in the fork's COMPACT ``[m, h*d]`` layout, the SF blobs flat -- byte
-    for byte what ``kernels/quantize_mxfp8.py`` writes and ``sm107/prefill_d256_mxfp8.py`` reads.
+    for byte what ``kernels/quantize_mxfp8.py`` writes and ``sm107/d256_mxfp8_single_q/kernel.py`` reads.
     """
     mq = mxfp8_quant()
     b, s = inp["batch"], inp["seq_len"]
@@ -836,6 +842,7 @@ def tail_sf_bytes(axis: str, *, batch: int, heads: int, seq_len: int, d: int) ->
 # ---- CPU: params, runner routing, the typed declines ----
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_fusion_params_are_inference_only_and_keep_every_other_key():
     """``quant_mxfp8`` and, appended after it, ``weight_fp4`` carry False defaults: every bf16 / FP8 / MXFP8 params key is
     spelled identically.  Under MXFP8 there is no rstd, no ``off`` arm, and not both quant flags; ``weight_fp4`` (the e2m1-B
@@ -873,6 +880,7 @@ def test_mxfp8_fusion_params_are_inference_only_and_keep_every_other_key():
         validate_norm_rope_params(_fused_mx_params(qk_norm=False, norm_source="const_w"))
 
 
+@pytest.mark.cpu_only_test
 def test_fused_runners_refuse_the_other_forks_before_touching_a_tensor():
     """Three plans, three ABIs; every runner refuses the other two on the plan flags alone (Rule 1)."""
     pm = _fused_mx_params()
@@ -888,6 +896,7 @@ def test_fused_runners_refuse_the_other_forks_before_touching_a_tensor():
             run_fused_proj_gemm_mxfp8(other, *([None] * 15), batch=1, seq_len=128, stream=0)
 
 
+@pytest.mark.cpu_only_test
 def test_fused_mxfp8_runner_declines_tiles_that_straddle_sequences():
     """``S % 128 != 0 and B > 1``: a 128-row GEMM tile would hold rows of two sequences and the kernel's
     once-per-tile ``(b, s_tile)`` decode would be wrong -- a typed ``NotImplementedError`` BEFORE any tensor
@@ -904,6 +913,7 @@ def test_fused_mxfp8_runner_declines_tiles_that_straddle_sequences():
             run_fused_proj_gemm_mxfp8(fake_mx, *([None] * 15), batch=b, seq_len=s, stream=0)
 
 
+@pytest.mark.cpu_only_test
 def test_unswizzle_inverts_the_oracle_swizzle():
     mq = mxfp8_quant()
     g = torch.Generator().manual_seed(4)

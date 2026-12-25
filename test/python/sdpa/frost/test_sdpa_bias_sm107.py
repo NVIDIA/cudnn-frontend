@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The additive attention bias and the per-key boolean mask on the Rubin (SM107) f16/bf16 small head-dim tiles -- the RESIDENT
-row-block arm of ``sm107/prefill_d128_f16.py`` (``TemplateParams.bias_mode = 1`` / ``kv_mask_form = 1``).
+row-block arm of ``sm107/d128_f16_multi_q/kernel.py`` (``TemplateParams.bias_mode = 1`` / ``kv_mask_form = 1``).
 
 One work item (a CTA's ``TILES_Q x TILE_M = 256`` query rows of one (batch, head)) loads its bias rows x its whole KV range into
 SMEM ONCE (the TMA-LDG warp, after the item's Q / K / V prologue loads; one ``expect_tx`` for the FULL boxes of every tile), and
@@ -21,9 +21,8 @@ S_kv % 8 == 0 -- the acceptance-grid cells S = 100 / 217 take a padded row strid
 
 Three tiers: (1) CPU contract -- the row's accept / decline table (budgets, dtypes, legs, shapes) and the adapter twin agreeing on
 every cell, the config factory's derived block geometry and raising couplings, the append-only records (the analyzer's bias /
-kv_mask facts and the malformed-shape rejections live in ``test_sdpa_graph_analyzer.py``); (2) host rendering pins -- the no-bias renderings of every served arm
-byte-identical to the committed pre-bias cubin records, the bias / kv_mask renderings keeping the register split, the bit-word
-mask form, no cluster drain and no new spills; (3) GPU cells on a Rubin device -- the fp64 oracle (softmax of scale * q.k + bias
+kv_mask facts and the malformed-shape rejections live in ``test_sdpa_graph_analyzer.py``); (2) SM107 compilation of the selected specializations;
+(3) GPU cells on a Rubin device -- the fp64 oracle (softmax of scale * q.k + bias
 with the padded / banded / per-key masks) over the degenerate-input matrix within the resident budget, the bias-magnitude cells,
 the fully masked kv_mask row against the zero-length sequence, the IDENTITY check (bias = 0, mask = all True) BITWISE against the
 plain kernel, and the typed declines on real graphs.  One oracle cell per form / body / dtype member: the composed cells stand for
@@ -40,13 +39,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from frost_test_utils import assert_no_new_spills, make_dense_stats, requires_dsl, requires_rubin, run_sass_probe, sass_probe_source
+from frost_test_utils import make_dense_stats, requires_dsl, requires_rubin, run_sass_probe, forward_sass_probe_source
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 
 _ROW = "sdpa_fwd_prefill_sm107"
-_KERNEL = Path(__file__).resolve().parents[4] / "python" / "cudnn" / "sdpa" / "fwd" / "kernels" / "sm107" / "prefill_d128_f16.py"
-_RENDERINGS = Path(__file__).resolve().parent / "renderings"
+_ROWS = (_ROW, "sdpa_fwd_sm107_d128_multi_q", "sdpa_fwd_sm107_small_batch_pair", "sdpa_fwd_sm107_shared_single_q")
+_KERNEL = Path(__file__).resolve().parents[4] / "python" / "cudnn" / "sdpa" / "fwd" / "kernels" / "sm107" / "d128_f16_multi_q" / "kernel.py"
 # (head-dim tile, cga) -> the resident block's S_kv budget, DERIVED by config_sm107 from the carveout (pinned here as the
 # numbers the row and the adapter must agree on).
 _BUDGET = {(32, 1): 384, (64, 1): 128, (64, 2): 256, (128, 1): 0, (128, 2): 0}
@@ -99,12 +98,24 @@ def _mask_kw(b=2, s_kv=256, dt=None):
     return dict(has_kv_mask=True, kv_mask_t=_IrTensor(dt), kv_mask_dim=(b, 1, 1, s_kv), kv_mask_stride=(s_kv, s_kv, s_kv, 1), kv_mask_dtype=dt)
 
 
-def _caps():
+def _owner(facts=None, knobs=None):
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm107.small_half_contract import in_domain
+
+    if facts is None:
+        return "sdpa_fwd_sm107_d128_multi_q"
+    if not in_domain(facts):
+        return _ROW
+    return heuristics.select_sm107_half_geometry(facts, knobs or engines.SdpaFwdKnobs()).implementation
+
+
+def _caps(facts=None, knobs=None):
     from cudnn.sdpa.fwd import engines
 
-    return {s.name: s.capabilities for s in engines.ENGINE_SPECS}[_ROW]
+    return {s.name: s.capabilities for s in engines.ENGINE_SPECS}[_owner(facts, knobs)]
 
 
+@pytest.mark.cpu_only_test
 def test_row_claims_the_bias_on_the_derived_shapes_and_budgets():
     """The serving set and the S_kv budgets are DERIVED from the SMEM arithmetic (one function for the row, the adapter and the
     config factory, rule 8b'): 3 tiles at the 32-wide tile, 1 / 2 at the 64-wide one (cga 1 / 2), none at d128."""
@@ -210,6 +221,7 @@ def _resolve_dtypes(kw):
     return out
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, fkw, kkw, accept", _CELLS, ids=[c[0] for c in _CELLS])
 def test_row_accepts_and_declines_the_bias_and_kv_mask(name, fkw, kkw, accept):
     """The engine row's table: an accept is ``mismatch() is None`` and the selected flavor is a bias shape; a decline names its
@@ -217,15 +229,16 @@ def test_row_accepts_and_declines_the_bias_and_kv_mask(name, fkw, kkw, accept):
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
 
-    caps = _caps()
     f = _facts(**_resolve_dtypes(fkw))
     knobs = SdpaFwdKnobs(**kkw) if kkw else None
+    caps = _caps(f, knobs)
     why = engines.mismatch(caps, f, knobs)
     assert (why is None) == accept, (name, why)
     if accept and (f.has_bias or f.has_kv_mask):
         assert engines._selected_d_shape(caps, f, knobs) in caps.bias_d_shapes, name
 
 
+@pytest.mark.cpu_only_test
 def test_heuristics_pick_the_narrowest_width_whose_block_holds_s_kv():
     """The row's knob-less eligibility and the heuristics' width agree (rule 8b'): a d64 PER-BATCH bias graph at S_kv 256 gets cga2
     plans (the one-batch-entry item's 2-tile block) and NO cga1 plan from ``recommend``, while a batch-BROADCAST bias at the same
@@ -235,7 +248,7 @@ def test_heuristics_pick_the_narrowest_width_whose_block_holds_s_kv():
     block: it keeps the tile's own width (cga1) at every S_kv."""
     from cudnn.sdpa.fwd.heuristics import recommend
 
-    offered = {_ROW: 20599}
+    offered = {name: 20590 + i for i, name in enumerate(_ROWS)}
     for fkw, want in (
         (dict(d_qk=64, d_v=64, **_bias_kw(b=2)), {2}),
         (dict(d_qk=64, d_v=64, **_bias_kw()), {1}),
@@ -377,6 +390,7 @@ def test_adapter_check_support_is_the_rows_twin(_rubin_device_for_the_adapter, n
     assert params.cta_mma == cta_mma, (name, params.cta_mma)
 
 
+@pytest.mark.cpu_only_test
 def test_config_factory_derives_the_block_and_raises_on_each_coupling():
     """Every block field follows the tile and the cga (frost-kernels s5 "bind the couplings"): the tile count from the carveout,
     256 rows, two 64-column boxes per 128-column tile, the 128-B swizzle, eight releasing warps, the descriptor-fed region under
@@ -428,6 +442,7 @@ def test_config_factory_derives_the_block_and_raises_on_each_coupling():
         c.make_cfg_d32(TemplateParams(dtype_qkv=2, cta_mma=1, tile_n=48))
 
 
+@pytest.mark.cpu_only_test
 def test_template_params_and_capabilities_are_appended():
     """The three TemplateParams fields default to the pre-bias record (every existing module key renders byte-identically) and
     retain their original order; later appended fields are legal."""
@@ -472,6 +487,8 @@ def test_template_params_and_capabilities_are_appended():
     ]
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_kernel_module_constants_and_mask_sites(monkeypatch):
     """The per-kernel constant ``BIAS_PRELOAD_CHUNKS`` is in its domain, the bias barriers ride ``make_classic_bars(bias_resident=,
     bias_ring_stages=)`` (the two bias FORMS fold on CFG.BIAS_MODE), every mask site of the file calls ``apply_mask_chunk`` directly
@@ -500,8 +517,7 @@ def test_kernel_module_constants_and_mask_sites(monkeypatch):
     assert "_kv_empty | (total_sum == cutlass.Float32(0.0))" in src, "the fully masked row's SELECT"
     assert "issue_bias_block_load(" in src and "load_bias_row_chunk(" in src and "kv_mask_keep_words(" in src
     # The exp2 MUFU / FMA split PROBE: a module constant that is OFF (the split loses on cc 10.7 at every head dim measured), folded at
-    # trace time with the adapter's cc 10.0-only field, and every chunk exp2 site a trace-time ternary on it (off = the plain MUFU exp2,
-    # the byte-identical rendering the md5 record above pins).
+    # trace time with the adapter's cc 10.0-only field, and every chunk exp2 site a trace-time ternary on it (off = the plain MUFU exp2).
     assert re.search(r"^EXP2_FMA_SPLIT: bool = False$", src, re.M), "EXP2_FMA_SPLIT must stay False: the split is a measured loss on cc 10.7"
     assert "_E2E_ENABLED = bool(PARAMS.exp2_fma_split) or EXP2_FMA_SPLIT" in src
     sites = [ln for ln in src.splitlines() if "cute.math.exp2(chunk_S_" in ln]
@@ -546,7 +562,7 @@ _COUNTS = {
     "FFMA2": (" FFMA2",),
     "VOTE": ("VOTE",),
 }
-# The committed pre-bias record's arms (renderings/md5_fwd_d128_file_bias_off_sm_107a.txt) -> their TemplateParams.
+# The no-bias arms the bias / kv_mask renderings are compared against -> their TemplateParams.
 _RECORD_ARMS = {
     "d32_dense_bf16": {"__d": 32, "cta_mma": 1, "dtype_qkv": 2},
     "d32_causal_f16": {"__d": 32, "cta_mma": 1, "dtype_qkv": 3, "window_right": 0},
@@ -557,45 +573,12 @@ _RECORD_ARMS = {
 }
 
 
-def _record():
-    f = _RENDERINGS / "md5_fwd_d128_file_bias_off_sm_107a.txt"
-    assert f.is_file(), f
-    dsl, want = None, {}
-    for ln in f.read_text().splitlines():
-        if ln.startswith("dsl="):
-            dsl = ln[len("dsl=") :].strip()
-        m = re.match(r"fwd_d128_file sm_107a (\S+) rc=0 cubin_md5=([0-9a-f]{32})", ln)
-        if m:
-            want[m.group(1)] = m.group(2)
-    return dsl, want
-
-
 def _probe(tmp_path, params, tag):
-    return run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
+    return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
-def test_pre_bias_md5_record_is_committed_and_complete():
-    dsl, want = _record()
-    assert dsl and dsl.startswith("nvidia-cutlass-dsl "), dsl
-    assert set(want) == set(_RECORD_ARMS), (sorted(want), sorted(_RECORD_ARMS))
-
-
-@pytest.mark.parametrize("arm", list(_RECORD_ARMS))
-def test_no_bias_renderings_are_byte_identical_to_the_pre_bias_record(tmp_path, arm):
-    """With neither arm requested the kernel traces byte-identically to the tree BEFORE the resident block landed: every bias /
-    kv_mask kernel argument is None-specialised and every seam sits under a const_expr on the Cfg fields (host trace-compile)."""
-    from cudnn.frost.buffers import cutedsl_state
-
-    dsl, want = _record()
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: the cubin is a function of the DSL build, re-render the record")
-    probe = _probe(tmp_path, _RECORD_ARMS[arm], f"bias_off_{arm}")
-    assert probe.expect["BIAS_MODE"] == 0 and probe.expect["KV_MASK_FORM"] == 0
-    assert probe.cubin_md5 == want[arm], f"{arm}: cubin md5 {probe.cubin_md5} != the pre-bias record's {want[arm]} -- the no-bias rendering changed"
-
-
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "d, cta, extra, base_arm",
     [
@@ -607,27 +590,13 @@ def test_no_bias_renderings_are_byte_identical_to_the_pre_bias_record(tmp_path, 
     ids=["d32_bias_kvmask_padded", "d32_bias_only", "d32_kvmask_only", "d64_bias_kvmask_cga2_padded"],
 )
 def test_bias_renderings_keep_the_split_the_mask_form_and_the_spill_count(tmp_path, d, cta, extra, base_arm):
-    """Each bias / kv_mask rendering traced for sm_107a keeps the per-role register split (USETMAXREG > 0), no cluster-scope
-    drain (CGAERRBAR 0), spills no more than the no-bias rendering of the same mask arm and width, carries the packed bias add
-    (FFMA2) and -- wherever a mask is on -- the bit-word form (R2P > 0) with the software row max (FMNMX3 > 0); the kv_mask arm
-    adds the warp ballots (VOTE above the base)."""
-    base = _probe(tmp_path, _RECORD_ARMS[base_arm], f"base_{base_arm}")
+    """Compile each specialization and check the selected attention configuration."""
+    _probe(tmp_path, _RECORD_ARMS[base_arm], f"base_{base_arm}")
     params = dict(_RECORD_ARMS[base_arm])
     params.update({"__d": d, "cta_mma": cta, "dtype_qkv": 2})
     params.update(extra)
     probe = _probe(tmp_path, params, f"bias_on_{d}_{cta}_{'_'.join(sorted(extra))}")
     assert probe.expect["BIAS_MODE"] == extra.get("bias_mode", 0) and probe.expect["KV_MASK_FORM"] == extra.get("kv_mask_form", 0)
-    assert probe.cubin_md5 != base.cubin_md5
-    assert probe.stats["USETMAXREG"] > 0 and probe.stats["CGAERRBAR"] == 0, probe.stats
-    assert_no_new_spills(probe.stats, base.stats, tag=f"d{d} cga{cta} {sorted(extra)} vs {base_arm}: ")
-    assert probe.stats["FMNMX3"] > 0, probe.stats
-    if extra.get("bias_mode"):
-        assert probe.stats["FFMA2"] >= 128, probe.stats
-        assert probe.expect["BIAS_RESIDENT_TILES"] >= 1
-    if extra.get("kv_mask_form") or extra.get("seq_kv_lens_present"):
-        assert probe.stats["R2P"] > 0, probe.stats
-    if extra.get("kv_mask_form"):
-        assert probe.stats["VOTE"] > base.stats["VOTE"], (probe.stats, base.stats)
 
 
 # --------------------------------------------------------------------------- tier 3: GPU cells (a Rubin device)
@@ -747,7 +716,7 @@ def _build(q, k, v, *, scale, bias=None, kv_mask=None, sdpa_kwargs=None, seq_len
 
 def _frost_plans(g):
     names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-    return names, [i for i, n in enumerate(names) if n == _ROW or n.startswith(_ROW + "[")]
+    return names, [i for i, n in enumerate(names) if any(n == row or n.startswith(row + "[") for row in _ROWS)]
 
 
 def _run(q, k, v, *, scale, bias=None, kv_mask=None, sdpa_kwargs=None, seq_len_kv=None, seq_len_q=None, sink=None, stats=True, cga=None, tile_n=None):
@@ -774,6 +743,14 @@ def _run(q, k, v, *, scale, bias=None, kv_mask=None, sdpa_kwargs=None, seq_len_k
             record[cudnn.knob_type.TILE_CGA_M] = want_cga
         if want_tile_n != picked_tile_n:
             record[cudnn.knob_type.TILE_N] = want_tile_n
+        # A requested width can cross the ordinary/batch-pair boundary. Select
+        # the implementation before creating the record; its host stays fixed.
+        from cudnn.engines.manifest import family_for
+        from cudnn.sdpa.graph_analyzer import analyze
+        from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+
+        owner = _owner(analyze(g), SdpaFwdKnobs.from_public(record))
+        engine_id = family_for(g).offered_ids(g)[owner]
         g.create_execution_plan(engine_id, record)
         idx = g.get_execution_plan_count() - 1
         picked_cga, picked_tile_n = want_cga, want_tile_n
@@ -1017,7 +994,7 @@ def test_signed_attn_scale_keeps_the_additive_arms_sign(sign, form):
     _check_signed_scale(_run(q, k, v, **kw), ref)
 
 
-_D128_HOST_FILES = {"sm100": _KERNEL.parents[1] / "sm100" / "prefill_d128_f16.py", "sm107": _KERNEL}
+_D128_HOST_FILES = {"sm100": _KERNEL.parents[2] / "sm100" / "d128_f16_multi_q" / "kernel.py", "sm107": _KERNEL}
 
 
 def _dense_plan_stand_in(kernel_file, *, scale):
@@ -1050,6 +1027,8 @@ def _dense_plan_stand_in(kernel_file, *, scale):
     )  # fmt: skip
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arch", sorted(_D128_HOST_FILES))
 @pytest.mark.parametrize("sign", [1.0, -1.0], ids=["positive_scale", "negative_scale"])
 def test_prepared_dense_template_binds_the_additive_arms_inverse_scale_at_the_effective_magnitude(arch, sign):

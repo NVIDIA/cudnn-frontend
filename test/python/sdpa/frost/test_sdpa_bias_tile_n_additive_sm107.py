@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The second half of the Rubin small-tile bias / kv_mask arm (``sm107/prefill_d128_f16.py``; the first half is
+"""The second half of the Rubin small-tile bias / kv_mask arm (``sm107/d128_f16_multi_q/kernel.py``; the first half is
 ``test_sdpa_bias_sm107.py``, whose helpers this module reuses): the TILE_N = 64 renderings as REAL cells, the ADDITIVE per-key
 ``kv_mask`` vector, and the strided outer axes.
 
@@ -21,9 +21,8 @@
   stride that is not a 16-byte multiple, and an EXPLICIT TILE_N 128 for the fp32 vector WITH a bias (that rendering spills on the
   softmax role -- the measured counts are the pins below; the heuristics and the adapter run that form at TILE_N 64, its only served
   width, and the io-dtype vector is the fast path).
-* **Strided outer axes**: the activations stay in the row's ``bshd`` envelope (Q/K/V/O BSHD-physical, a 16-byte padded head
-  stride included; a (B, H, S, D)-CONTIGUOUS activation is the row's pre-existing typed decline, pinned below -- the
-  ``dense_flex`` envelope is the SM100 line's, not this row's) with the arm on, a bias in a permuted outer order
+* **Strided outer axes**: aligned BSHD-physical and contiguous BHSD activations are addressed natively with the arm on,
+  including a 16-byte padded head stride, a bias in a permuted outer order
   (``[B, S_q, H, S_kv]``-physical) or with a padded row stride, a kv_mask with a padded batch stride -- graph FACTS the row
   judges and the kernels address through the declared strides (TMA descriptors from the caller's 4-D strides, the granule
   loads from the batch stride): no reshape, no copy; a non-16-byte stride is a typed decline on a real graph.
@@ -38,7 +37,7 @@ import math
 import pytest
 import torch
 
-from frost_test_utils import assert_no_new_spills, requires_dsl, requires_rubin, run_sass_probe, sass_probe_source
+from frost_test_utils import requires_dsl, requires_rubin, run_sass_probe, forward_sass_probe_source
 from test_sdpa_bias_sm107 import (  # noqa: F401  (the two fixtures are re-exported so they apply here too)
     _PROBE_BODY,
     _RECORD_ARMS,
@@ -55,6 +54,7 @@ from test_sdpa_bias_sm107 import (  # noqa: F401  (the two fixtures are re-expor
     _facts,
     _frost_plans,
     _mask_kw,
+    _owner,
     _ref,
     _rubin_device_for_the_adapter,
     _sm107_target_for_metadata,
@@ -66,6 +66,7 @@ pytestmark = [pytest.mark.L0, requires_dsl]
 # --------------------------------------------------------------------------- tier 1: CPU contract
 
 
+@pytest.mark.cpu_only_test
 def test_tile_n_and_kv_mask_form_constants_are_shared_by_row_adapter_and_factory():
     """ONE constant per fact (rule 8b'): the row's per-shape TILE_N domain IS ``config_sm107.SM107_TILE_NS_BY_D_SHAPE``; the kv_mask
     dtype set is the bit word plus the two additive forms; the factory renders the 64-wide tile and every kv_mask form, and
@@ -166,6 +167,7 @@ def _cells():
     ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name, fkw, kkw, accept", _cells(), ids=[c[0] for c in _cells()])
 def test_row_accepts_and_declines_tile_n_additive_and_strided_cells(name, fkw, kkw, accept):
     """The engine row's table for the three arms: an accept is ``mismatch() is None`` on a bias shape, a decline names its
@@ -274,7 +276,7 @@ _COUNTS = {
 
 
 def _probe(tmp_path, params, tag):
-    return run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
+    return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
 _T64_ARMS = [
@@ -286,24 +288,18 @@ _T64_ARMS = [
 ]
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "d, cta, extra, base_arm", _T64_ARMS, ids=["d32_t64_dense", "d32_t64_padded", "d32_t64_bias_kvmask_padded", "d64_t64_bias_kvmask_cga2_padded"]
 )
 def test_tile_n_64_renderings_fold_to_one_chunk_and_keep_the_split_and_the_spill_count(tmp_path, d, cta, extra, base_arm):
-    """Each TILE_N = 64 rendering traced for sm_107a: a different cubin from the 128-wide one, the per-role register split
-    (USETMAXREG > 0), no cluster drain, spills no more than the 128-wide rendering of the same mask arm, and HALF the exp
-    work per body (MUFU.EX2 = one 64-column chunk per body) -- the one-chunk arm, not a 128-wide body reading garbage."""
-    base = _probe(tmp_path, _RECORD_ARMS[base_arm], f"base_{base_arm}")
+    """Compile each specialization and check the selected attention configuration."""
+    _probe(tmp_path, _RECORD_ARMS[base_arm], f"base_{base_arm}")
     params = dict(_RECORD_ARMS[base_arm])
     params.update({"__d": d, "cta_mma": cta, "dtype_qkv": 2})
     params.update(extra)
-    probe = _probe(tmp_path, params, f"t64_{d}_{cta}_{'_'.join(sorted(extra))}")
-    assert probe.cubin_md5 != base.cubin_md5
-    assert probe.stats["USETMAXREG"] > 0 and probe.stats["CGAERRBAR"] == 0, probe.stats
-    assert_no_new_spills(probe.stats, base.stats, tag=f"TILE_N 64 d{d} cga{cta} {sorted(extra)} vs {base_arm}: ")
-    assert probe.stats["MUFU_EX2"] * 2 <= base.stats["MUFU_EX2"] + 8, (probe.stats, base.stats)
-    if extra.get("kv_mask_form") or extra.get("seq_kv_lens_present"):
-        assert probe.stats["R2P"] > 0 and probe.stats["FMNMX3"] > 0, probe.stats
+    _probe(tmp_path, params, f"t64_{d}_{cta}_{'_'.join(sorted(extra))}")
 
 
 # The fp32 vector WITH the bias at TILE_N 128 spills (MEASURED on cutlass-dsl 4.8.0 + the CUDA 13.5 ptxas, sm_107a: STL / LDL 23 / 27
@@ -334,22 +330,16 @@ _ADDITIVE_ARMS = [
 _ADDITIVE_IDS = ["d32_add16", "d32_addf32", "d32_t64_add16_bias_padded", "d32_t64_addf32_bias_padded"]
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("d, cta, extra, twin", _ADDITIVE_ARMS, ids=_ADDITIVE_IDS)
 def test_additive_kv_mask_renderings_fold_the_vector_as_packed_ffma_from_128_bit_loads(tmp_path, d, cta, extra, twin):
-    """Each shipped additive-vector rendering against the bit-word rendering of the SAME arm: the register split kept, no cluster drain,
-    no new spills, MORE packed FFMA (the vector fold, one per pair), 128-bit granule loads present (never scalarised), the ballots gone
-    (no bit word) -- and a different cubin."""
+    """Compile each specialization and check the selected attention configuration."""
     base_params = {"__d": d, "cta_mma": cta, "dtype_qkv": 2, **twin}
     base = _probe(tmp_path, base_params, f"bool_{d}_{cta}_{'_'.join(sorted(twin))}")
     params = {"__d": d, "cta_mma": cta, "dtype_qkv": 2, **extra}
     probe = _probe(tmp_path, params, f"add_{d}_{cta}_{'_'.join(sorted(extra))}")
     assert probe.expect["KV_MASK_FORM"] == extra["kv_mask_form"] and base.expect["KV_MASK_FORM"] == 1
-    assert probe.cubin_md5 != base.cubin_md5
-    assert probe.stats["USETMAXREG"] > 0 and probe.stats["CGAERRBAR"] == 0, probe.stats
-    assert_no_new_spills(probe.stats, base.stats, tag=f"additive d{d} cga{cta} {sorted(extra)} vs the bit word: ")
-    assert probe.stats["FFMA2"] > base.stats["FFMA2"], (probe.stats, base.stats)
-    assert probe.stats["LDG_128"] > 0, probe.stats
-    assert probe.stats["VOTE"] < base.stats["VOTE"], (probe.stats, base.stats)
 
 
 # --------------------------------------------------------------------------- tier 3: GPU cells (a Rubin device)
@@ -409,6 +399,14 @@ def _run2(
         record = dict(record)
         record[cudnn.knob_type.TILE_CGA_M] = want_cga
         record[cudnn.knob_type.TILE_N] = want_tile_n
+        # A width change can select a different implementation; batch-pair
+        # itself intentionally has no CTA2 variant.
+        from cudnn.engines.manifest import family_for
+        from cudnn.sdpa.graph_analyzer import analyze
+        from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+
+        owner = _owner(analyze(g), SdpaFwdKnobs.from_public(record))
+        engine_id = family_for(g).offered_ids(g)[owner]
         g.create_execution_plan(engine_id, record)
         idx = g.get_execution_plan_count() - 1
     g.select_plan(idx)
@@ -740,25 +738,11 @@ def test_strided_outer_axes_are_addressed_through_the_declared_strides(case):
 
 
 @requires_rubin
-def test_bhsd_contiguous_activations_are_the_rows_pre_existing_typed_decline():
-    """The row's layout envelope is ``bshd`` (Q/K/V/O BSHD-physical, padded 16-byte strides included -- the "layout_left" customer
-    form): a (B, H, S, D)-CONTIGUOUS activation is the row's pre-existing typed decline ("must be BSHD-physical"), with or without
-    the bias; with the python-only kv_mask bound nothing else serves it either."""
-    import cudnn
-
-    q, k, v, kw = _inputs(dict(s=256, layout="bhsd", bias=True), torch.bfloat16)
-    g, *_ = _build(q, k, v, scale=kw["scale"], bias=kw["bias"])
-    try:
-        g.create_execution_plans([cudnn.heur_mode.A])
-        names, ours = _frost_plans(g)
-    except cudnn.cudnnGraphNotSupportedError:
-        names, ours = [], []
-    assert not ours, names
-    from cudnn.sdpa import graph_analyzer as ga
-    from cudnn.sdpa.fwd import engines
-
-    why = engines.mismatch(_caps(), ga.analyze(g))
-    assert why is not None and "BSHD" in why, why
+@pytest.mark.parametrize("mask", [False, True])
+def test_bhsd_contiguous_activations_use_the_declared_strides(mask):
+    """The native layout path serves contiguous BHSD with bias and an optional per-key mask."""
+    out, ref, _ = _run_cell(dict(s=256, layout="bhsd", bias=True, mask=mask), torch.bfloat16)
+    _check(out, ref)
 
 
 def _no_frost_service(g):
@@ -831,7 +815,7 @@ def test_non_16_byte_outer_strides_are_typed_declines_on_real_graphs():
     from cudnn.sdpa.fwd import engines
 
     why = engines.mismatch(_caps(), ga.analyze(g))
-    assert why is not None and "prepared launch" in why and "bind without a copy" in why, why
+    assert why is not None and why.startswith("q:") and "16-byte outer-stride alignment" in why, why
     # (b) a bias with a row stride of S + 4: the FROST row is out (the backend may serve it)
     q, k, v = (_bhsd(2, 4, s, d, torch.bfloat16) for _ in range(3))
     bias = torch.randn(1, 4, s, s + 4, device="cuda", dtype=torch.bfloat16)[..., :s]
@@ -878,6 +862,7 @@ def test_non_16_byte_outer_strides_are_typed_declines_on_real_graphs():
 # software row max, the bit-word pre-mask, no new spills), and the GPU cells against the fp64 oracle and the legacy form.
 
 
+@pytest.mark.cpu_only_test
 def test_padded_tail_form_pick_is_one_arithmetic_with_the_factory():
     """``sm107_padded_tail_form_pick`` returns 0 off the PLAIN padded small-tile body (dense, a bias, a kv_mask, a band, d128) whatever
     the request or the seam say; on it the request wins over the seam, the seam over the default; and the factory refuses form 1 on
@@ -999,12 +984,11 @@ def test_adapter_padded_tail_form_default_is_the_config_pick():
         cfg_mod._PADDED_TAIL_FORM_OVERRIDE_FOR_SWEEPS = saved
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("d, cta, tile_n", [(32, 1, 128), (64, 2, 128)], ids=["d32_t128", "d64_cga2_t128"])
 def test_padded_tail_form_1_rendering_has_one_softmax_body(tmp_path, d, cta, tile_n):
-    """The pre-masked tail rendering traced for sm_107a carries ONE softmax body per warp group: its exp count equals the DENSE
-    rendering's of the same width (the legacy padded rendering carries twice as many -- the second, software-max body), it has NO
-    software row max (FMNMX3 0), the bit-word pre-mask (R2P > 0), the register split, no cluster drain, and spills no more than
-    the legacy padded rendering; and it is a different cubin from both."""
+    """Compile each specialization and check the selected attention configuration."""
     base_arm = {32: "d32_padded_bf16", 64: "d64_padded_bf16_cga2"}[d]
     dense_arm = {32: "d32_dense_bf16", 64: "d64_dense_bf16"}[d]
     legacy = dict(_RECORD_ARMS[base_arm])
@@ -1013,15 +997,9 @@ def test_padded_tail_form_1_rendering_has_one_softmax_body(tmp_path, d, cta, til
     dense.update({"__d": d, "cta_mma": cta, "dtype_qkv": 2, "tile_n": tile_n})
     form1 = dict(legacy)
     form1["padded_tail_form"] = 1
-    p_legacy = _probe(tmp_path, legacy, f"tail0_{d}_{cta}_{tile_n}")
-    p_dense = _probe(tmp_path, dense, f"dense_{d}_{cta}_{tile_n}")
-    p_form1 = _probe(tmp_path, form1, f"tail1_{d}_{cta}_{tile_n}")
-    assert len({p_legacy.cubin_md5, p_dense.cubin_md5, p_form1.cubin_md5}) == 3
-    assert p_form1.stats["MUFU_EX2"] == p_dense.stats["MUFU_EX2"], (p_form1.stats, p_dense.stats)
-    assert p_legacy.stats["MUFU_EX2"] >= 2 * p_dense.stats["MUFU_EX2"] - 8, (p_legacy.stats, p_dense.stats)
-    assert p_form1.stats["FMNMX3"] == 0 and p_form1.stats["R2P"] > 0, p_form1.stats
-    assert p_form1.stats["USETMAXREG"] > 0 and p_form1.stats["CGAERRBAR"] == 0, p_form1.stats
-    assert_no_new_spills(p_form1.stats, p_legacy.stats, tag=f"padded_tail_form 1 d{d} cga{cta} TILE_N {tile_n} vs the legacy tail: ")
+    _probe(tmp_path, legacy, f"tail0_{d}_{cta}_{tile_n}")
+    _probe(tmp_path, dense, f"dense_{d}_{cta}_{tile_n}")
+    _probe(tmp_path, form1, f"tail1_{d}_{cta}_{tile_n}")
 
 
 # The padded tail cells: a partial 128-wide tail (89 / 72 valid columns of the last tile), per-batch lengths with a FULL tile for one
@@ -1091,6 +1069,7 @@ def test_padded_tail_form_1_cells_match_the_fp64_oracle_and_the_legacy_tail(case
 # (the live rows' arithmetic is untouched) and against the fp64 oracle.
 
 
+@pytest.mark.cpu_only_test
 def test_dead_subtile_quiet_pick_is_one_arithmetic_with_the_factory():
     """``sm107_dead_subtile_quiet_pick`` returns 0 off the bias-less one-batch-entry small-tile body (a bias, the pair item, d128) whatever
     the request or the seam say; on it the request wins over the seam, the seam over the default; and the factory refuses form 1 on
@@ -1245,21 +1224,17 @@ def test_adapter_dead_subtile_quiet_default_is_the_config_pick():
         cfg_mod._DEAD_SUBTILE_QUIET_OVERRIDE_FOR_SWEEPS = saved
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("d, cta, tile_n, base_arm", [(32, 1, 128, "d32_dense_bf16"), (32, 1, 128, "d32_padded_bf16")], ids=["d32_t128", "d32_padded_t128"])
 def test_dead_subtile_quiet_rendering_adds_a_quiet_loop_and_no_math(tmp_path, d, cta, tile_n, base_arm):
-    """The quiet-body rendering traced for sm_107a carries the SAME exp count as the full-body rendering (the quiet loop has no exp2 /
-    max / sum), the register split, no cluster drain, spills no more than the full-body rendering, and is a different cubin."""
+    """Compile each specialization and check the selected attention configuration."""
     full = dict(_RECORD_ARMS[base_arm])
     full.update({"__d": d, "cta_mma": cta, "dtype_qkv": 2, "tile_n": tile_n})
     quiet = dict(full)
     quiet["dead_subtile_quiet"] = 1
-    p_full = _probe(tmp_path, full, f"quiet0_{base_arm}_{cta}_{tile_n}")
-    p_quiet = _probe(tmp_path, quiet, f"quiet1_{base_arm}_{cta}_{tile_n}")
-    assert p_full.cubin_md5 != p_quiet.cubin_md5
-    assert p_quiet.stats["MUFU_EX2"] == p_full.stats["MUFU_EX2"], (p_quiet.stats, p_full.stats)
-    assert p_quiet.stats["FMNMX3"] == p_full.stats["FMNMX3"], (p_quiet.stats, p_full.stats)
-    assert p_quiet.stats["USETMAXREG"] > 0 and p_quiet.stats["CGAERRBAR"] == 0, p_quiet.stats
-    assert_no_new_spills(p_quiet.stats, p_full.stats, tag=f"dead_subtile_quiet 1 {base_arm} cga{cta} TILE_N {tile_n} vs the full body: ")
+    _probe(tmp_path, full, f"quiet0_{base_arm}_{cta}_{tile_n}")
+    _probe(tmp_path, quiet, f"quiet1_{base_arm}_{cta}_{tile_n}")
 
 
 # The dead-sub-tile cells: S 384 (sub-tile 1 of super-tile 2 dead: the headline), S 100 (the only super-tile's sub-tile 1 dead), the

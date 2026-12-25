@@ -9,7 +9,7 @@ import torch
 
 import cudnn
 import test_sdpa_prepared_fp8 as dense
-from sdpa_fp8_d256_padding import _check, _clone_with_slack, _record_route
+from sdpa_fp8_d256_padding import _check, _clone_with_slack
 
 _CASES = [
     (256, 256, 2, 17, 257, False, False, None, False, 0),
@@ -51,7 +51,6 @@ def _check_half_unpacked_control(g, bufs, tensors, check):
 def _run_packed(case, dtype, output, monkeypatch, half=False, adapter=False, split=1, pack=True):
     d, dv, group, sq, skv, causal, bottom_right, window, sink, sched = case
     heads = 2 * group
-    seen = _record_route(monkeypatch)
     kwargs = dict(softmax_precision=cudnn.data_type.HALF) if half else {}
     if causal:
         kwargs.update(right_bound=0, diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT if bottom_right else cudnn.diagonal_alignment.TOP_LEFT)
@@ -81,7 +80,12 @@ def _run_packed(case, dtype, output, monkeypatch, half=False, adapter=False, spl
     g.check_support()
     g.build_plans()
     ws = torch.empty(max(1, g.get_workspace_size()), dtype=torch.uint8, device="cuda")
-    assert seen and set(seen) == {"sm107/prefill_d256_fp8.py"}, seen
+    compiled = g._compiled_plans[g._plan_index]._compiled
+    assert compiled.kernel_module.__file__.endswith("sm107/d256_fp8_single_q/kernel.py")
+    from cudnn.sdpa.fwd.kernels.sm107.d256_fp8_single_q.contract import NAME
+
+    # The explicit implementation also owns its narrower D256 envelopes.
+    assert g.selected_engine.name == NAME, g.selected_engine.name
     assert g.plans[g._plan_index].knobs.pack_gqa == pack
     for name in ("q", "k", "v"):
         value = bufs[name]
@@ -171,10 +175,16 @@ def test_native_d256_pack_large_group_adapter(group, monkeypatch):
     _run_packed(case, torch.float8_e5m2, torch.bfloat16, monkeypatch, adapter=True)
 
 
+@pytest.mark.parametrize("group,sq,split", [(6, 1, 1), (6, 44, 1), (10, 8, 2), (3, 4, 4)], ids=["g6-q1", "g6-q44", "g10-q8-split2", "g3-q4-split4"])
+def test_native_d256_whole_group_pack(group, sq, split, monkeypatch):
+    """A per-tensor FP8 group that does not divide the 128-row tile packs whole; its dead tail rows store nothing (44 tokens
+    of G6 span three Q tiles, so a dead lane names the next tile's first token)."""
+    _run_packed((256, 256, group, sq, 1025, True, True, None, True, 0), torch.float8_e4m3fn, torch.bfloat16, monkeypatch, split=split)
+
+
 @pytest.mark.parametrize(
     "overrides, message",
     [
-        ({"qh_per_kh": 3}, "whole head group"),
         ({"qh_per_kh": 256}, "whole head group"),
         ({"thd_varlen": True, "seq_kv_lens_present": True}, "dense-only"),
         ({"epilogue_gate": True}, "gate"),

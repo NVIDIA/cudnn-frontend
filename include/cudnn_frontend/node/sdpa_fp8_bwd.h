@@ -27,6 +27,11 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
 
    private:
     mutable bool is_deterministic_algorithm_supported_on_blackwell = false;  // Will be edited in pre_validate_node()
+    // The deterministic bprop config as a candidate for a graph that did not ask for it, and its rank against the
+    // heuristics' configs (see pre_validate_node()).
+    mutable bool is_deterministic_bprop_candidate_on_blackwell = false;  // Will be edited in pre_validate_node()
+    mutable bool is_deterministic_bprop_ranked_behind          = false;  // Will be edited in pre_validate_node()
+    mutable bool is_deterministic_bprop_only_correct_config    = false;  // Will be edited in pre_validate_node()
     // MXFP8 with d_qk == d_v == 256 on Blackwell and Rubin. This shape has NO cuDNN
     // backend plan; it is served only by the frontend-only FROST engines
     // (sdpa_bwd_sm100_mxfp8 on SM 10.0-10.6, sdpa_bwd_sm107_mxfp8 on SM 10.7-11.9;
@@ -87,6 +92,11 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
         auto const& descale_q = descale_q_it->second;
         return (descale_q->get_data_type() == DataType_t::FP8_E8M0 &&
                 descale_q->get_reordering_type() == TensorReordering_t::F8_128x4);
+    }
+
+    bool
+    is_fp8_dropout_sdpa() const override final {
+        return !is_mxfp8_scaling() && attributes.dropout_probability.has_value();
     }
 
     error_t
@@ -158,12 +168,16 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
         int64_t d_qk = attributes.inputs.at(input_names::Q)->get_dim()[3];
         int64_t d_v  = attributes.inputs.at(input_names::V)->get_dim()[3];
 
-        auto const& dq_tensor = attributes.outputs.at(output_names::dQ);
-        auto const& dq_data_type = dq_tensor->get_data_type();
-        auto const& dk_tensor = attributes.outputs.at(output_names::dK);
-        auto const& dk_data_type = dk_tensor->get_data_type();
-        auto const& dv_tensor = attributes.outputs.at(output_names::dV);
-        auto const& dv_data_type = dv_tensor->get_data_type();
+        // An output without an explicit type takes its type from the graph later (Tensor_attributes::fill_from_context
+        // in infer_properties_node), so the checks below read that effective type rather than NOT_SET.
+        auto const effective_data_type = [&](std::shared_ptr<Tensor_attributes> const& tensor) {
+            auto const data_type = tensor->get_data_type();
+            if (data_type != DataType_t::NOT_SET) return data_type;
+            return tensor->get_is_virtual() ? context.get_intermediate_data_type() : context.get_io_data_type();
+        };
+        auto const dq_data_type = effective_data_type(attributes.outputs.at(output_names::dQ));
+        auto const dk_data_type = effective_data_type(attributes.outputs.at(output_names::dK));
+        auto const dv_data_type = effective_data_type(attributes.outputs.at(output_names::dV));
 
         auto const& bias_mask = attributes.inputs.find(input_names::Bias);
         bool const is_bias    = (bias_mask != attributes.inputs.end() && bias_mask->second != nullptr);
@@ -203,6 +217,22 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
             error_code_t::GRAPH_NOT_SUPPORTED,
             "SDPA backward with ragged offsets and a sink token requires cuDNN 9.26.0 or newer "
             "(older versions hit an out-of-bounds read in the compute_dot_do_o pre-pass).");
+
+        // Same backend dSink defect as the 16-bit node (cuDNN 9.26.0 up to 9.30.0, any batch size): a padded Stats is
+        // read at the ragged batch offset of Q/O. Measured for per-tensor FP8; block-scale MXFP8 is not.
+        auto const& dsink_out    = attributes.outputs.find(output_names::DSINK_TOKEN);
+        bool const has_dsink     = (dsink_out != attributes.outputs.end() && dsink_out->second != nullptr);
+        bool const is_ragged_q_o = attributes.inputs.at(input_names::Q)->get_ragged_offset() ||
+                                   attributes.inputs.at(input_names::O)->get_ragged_offset() ||
+                                   attributes.inputs.at(input_names::dO)->get_ragged_offset();
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            !is_mxfp8_scaling() && has_dsink && is_ragged_q_o &&
+                !attributes.inputs.at(input_names::Stats)->get_ragged_offset() &&
+                detail::get_backend_version() >= 92600 && detail::get_backend_version() < 93000,
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "SDPA FP8 backward with ragged Q/O, a padded Stats and a dSink_token output returns a wrong dSink on cuDNN "
+            "9.26.0 to 9.29.x for every sequence whose ragged offset is nonzero. Upgrade to cuDNN 9.30.0, declare Stats ragged, or "
+            "omit dSink_token and reduce dSink = -sum(exp(sink - Stats) * rowsum(O * dO)) over the valid tokens.");
 
         // validate basic dimension requirements
         if(prop_major >= 10) {
@@ -289,7 +319,7 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
             error_code_t::GRAPH_NOT_SUPPORTED,
             "Bottom right causal mask does not support s_q > s_kv. Please virtually slice the Q tensor and pass it as s_q == s_kv");
 
-        RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.has_causal_mask_bottom_right() && (is_bias || is_dropout),
+        RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.has_causal_mask_bottom_right() && (is_bias || is_dropout || is_dropout_custom),
             error_code_t::GRAPH_NOT_SUPPORTED,
             "Bottom right causal mask is only supported with is_bias=False, is_dropout=False.");
 
@@ -307,31 +337,26 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                                        error_code_t::ATTRIBUTE_NOT_SET,
                                        "Intermediate tensor data type needs to be set as internal tensors require it.");
 
-        // Auto-route to deterministic algorithm for cases where non-deterministic is not supported on Blackwell:
-        // 1. MXFP8 backward - requires deterministic (STAGES=2)
-        // 2. FP8 backward with d_qk <= 192 and d_v <= 128 - requires deterministic
-        // NOTE: prop_major == 10 also covers the Rubin line (SM 10.7-11.9 has major 10 / 11), so every MXFP8
-        // backward graph on cc 10.7 carries this attribute too. The frontend-only FROST rows that serve the
-        // d_qk == d_v == 256 MXFP8 shape there (sdpa_bwd_sm107_mxfp8) read the graph's build-time kwargs, not
-        // this attribute, and decline use_deterministic_algorithm=True until their two-run pin lands.
+        // MXFP8, and per-tensor FP8 with d_qk <= 192 and d_v <= 128, on Blackwell are routed to the deterministic bprop
+        // config, and so is any deterministic request there. A caller that did not ask for the deterministic algorithm
+        // puts no constraint on determinism, so for it that config is one more candidate beside the heuristics'
+        // configs, ranked where it is faster (preferred_config_rank), and the only plan where the heuristics have none.
+        // is_deterministic_algorithm is never flipped here: only the caller's request narrows the plan list to it.
+        // NOTE: prop_major == 10 also covers the Rubin line (SM 10.7-11.9 has major 10 / 11). The frontend-only FROST
+        // rows that serve the d_qk == d_v == 256 MXFP8 shape there (sdpa_bwd_sm107_mxfp8) read the graph's build-time
+        // kwargs, not this attribute, and decline use_deterministic_algorithm=True until their two-run pin lands.
+        // The effective choice is derived afresh on every validate; the caller's request is only read.
+        is_deterministic_algorithm_supported_on_blackwell = false;
+        is_deterministic_bprop_candidate_on_blackwell     = false;
+        is_deterministic_bprop_ranked_behind              = false;
+        is_deterministic_bprop_only_correct_config        = false;
         bool const is_mxfp8 = is_mxfp8_scaling();
         bool const is_supported_dims = (d_qk <= 192) && (d_v <= 128);
-        if ((prop_major == 10) && !attributes.is_deterministic_algorithm) {
-            if (is_mxfp8) {
-                getLogger() << "[cudnn_frontend] INFO: MXFP8 SDPA backward detected on Blackwell - "
-                            << "auto-routing to deterministic algorithm (non-deterministic not supported for MXFP8)"
-                            << std::endl;
-                attributes.is_deterministic_algorithm = true;
-            } else if (is_supported_dims) {
-                getLogger() << "[cudnn_frontend] INFO: FP8 SDPA backward with d_qk=" << d_qk << ", d_v=" << d_v
-                            << " detected on Blackwell - auto-routing to deterministic algorithm"
-                            << std::endl;
-                attributes.is_deterministic_algorithm = true;
-            }
-        }
-
-        // validate options for deterministic algorithm
-        if (attributes.is_deterministic_algorithm && (prop_major == 10)) {
+        // On a ragged layout with an FP16 / BF16 dQ the heuristics' configs leave dQ multiplied by scale_dP (cuDNN 9.24
+        // to 9.30); dK, dV and an FP8 dQ are correct.
+        bool const heuristics_return_wrong_dq =
+            is_ragged && (dq_data_type == DataType_t::HALF || dq_data_type == DataType_t::BFLOAT16);
+        if ((prop_major == 10) && (attributes.is_deterministic_algorithm || is_mxfp8 || is_supported_dims)) {
             RETURN_CUDNN_FRONTEND_ERROR_IF((detail::get_backend_version() < 91900),
                                            error_code_t::GRAPH_NOT_SUPPORTED,
                                            "FP8 deterministic algorithm (required for MXFP8 and d_qk=192/d_v=128) is not supported on Blackwell with cuDNN version below 9.19.0");
@@ -340,8 +365,62 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                                            error_code_t::GRAPH_NOT_SUPPORTED,
                                            "FP8 deterministic algorithm (required for MXFP8 and d_qk=192/d_v=128) is not supported on Blackwell when dropout is enabled");
 
-            is_deterministic_algorithm_supported_on_blackwell = true;
+            // The deterministic config does not compile with a custom dropout mask (cuDNN 9.29, 9.30), so only the
+            // heuristics' configs serve one.
+            RETURN_CUDNN_FRONTEND_ERROR_IF(is_dropout_custom && (attributes.is_deterministic_algorithm || heuristics_return_wrong_dq),
+                                           error_code_t::GRAPH_NOT_SUPPORTED,
+                                           "FP8 SDPA backward with a custom dropout mask on Blackwell is served only by non-deterministic configs, which return a wrong FP16/BF16 dQ on a ragged layout");
+
+            if (attributes.is_deterministic_algorithm) {
+                is_deterministic_algorithm_supported_on_blackwell = true;
+            } else if (!is_dropout_custom) {
+                is_deterministic_bprop_candidate_on_blackwell = true;
+                is_deterministic_bprop_only_correct_config = heuristics_return_wrong_dq;
+                if (is_mxfp8) {
+                    getLogger() << "[cudnn_frontend] INFO: MXFP8 SDPA backward detected on Blackwell - "
+                                << "auto-routing to deterministic algorithm (non-deterministic not supported for MXFP8)"
+                                << std::endl;
+                } else {
+                    // Without a determinism request the faster config leads. The heuristics' own per-tensor configs
+                    // are faster here: D64 and causal GQA D128 on cc 10.0, causal D64 on cc 10.3, causal GQA D128 on
+                    // cc 10.7. Elsewhere the deterministic config is faster or within noise.
+                    bool const is_causal = attributes.has_causal_like_masking();
+                    bool const is_grouped = (h_q != h_k);
+                    is_deterministic_bprop_ranked_behind =
+                        !heuristics_return_wrong_dq &&
+                        (((sm_version == 100) && ((d_qk <= 64) || (is_grouped && is_causal))) ||
+                         ((sm_version == 103) && (d_qk <= 64) && is_causal) ||
+                         ((sm_version == 107) && (d_qk > 64) && is_grouped && is_causal));
+                    getLogger() << "[cudnn_frontend] INFO: FP8 SDPA backward with d_qk=" << d_qk << ", d_v=" << d_v
+                                << " detected on Blackwell - auto-routing to deterministic algorithm"
+                                << (heuristics_return_wrong_dq ? " as the only correct config for a ragged half dQ"
+                                              : (is_deterministic_bprop_ranked_behind ? " behind the heuristics' configs"
+                                                                                      : " ahead of the heuristics' configs"))
+                                << std::endl;
+                }
+            }
         }
+        // Off cc 10.x the backend FP8 backward has only the atomic dQ path, and the backend graph cannot ask for
+        // anything else, so a deterministic request is declined rather than served by it.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.is_deterministic_algorithm && (prop_major != 10),
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "FP8 SDPA backward has no deterministic algorithm on compute capability " +
+                                           std::to_string(sm_version / 10) + "." + std::to_string(sm_version % 10) +
+                                           " in the cuDNN backend.");
+
+        // No backend returns correct dQ and dK for a generated keep mask. A probability of 0 is exact.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            is_dropout && attributes.dropout_probability.value() != 0.0f,
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "sdpa fp8 backward with a dropout probability is not supported: dQ and dK would be wrong. Pass a custom "
+            "dropout mask (SM100/SM103/SM107), or use FP16/BF16 SDPA backward for dropout.");
+        // The SM90 FP8 backward kernels mishandle dropout, so a custom mask is admitted only where the backend
+        // computes it correctly. MXFP8 shares this graph but is not yet checked against a masked reference.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            is_dropout_custom && (is_mxfp8_scaling() || (sm_version != 100 && sm_version != 103 && sm_version != 107)),
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "sdpa fp8 backward with a custom dropout mask is supported only for per-tensor FP8 on SM100, SM103 and "
+            "SM107. Use FP16/BF16 SDPA backward for dropout.");
 
         // if output data type is half or bfloat16 for any of dq, dk, dv, and version is below 9.13 or is not blackwell, return NOT_SUPPORTED
         RETURN_CUDNN_FRONTEND_ERROR_IF(
@@ -471,18 +550,20 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                 error_code_t::ATTRIBUTE_NOT_SET,
                 "MXFP8 SDPA: Descale_K_T s_scale dimension too small (expected >= " + std::to_string(s_kv_scale) + ")");
 
-            // Validate dimension consistency for SF_V. NOTE: Descale_V is the ROWWISE (along-d) scale of V in the
-            // backward -- the reference math below dequantizes V exactly like K (block_size {1, 32} over the swapped
-            // dims), and both the backend and the FROST MXFP8 rows (sdpa_bwd_sm100_mxfp8, sdpa_bwd_sm107_mxfp8) bind
-            // the rowwise tensor [b, h_v, s_kv_padded(128), d_v_scale_padded(4)]; the ">=" check below passes it.
+            // Validate dimension consistency for SF_V: [b, h_v, s_kv_padded, d_v_scale_padded]. Descale_V is the
+            // ROWWISE (along-d) scale of V in the backward (dP = dO V^T contracts over d), unlike the forward's
+            // columnwise V scale. The forward tensor [b, h_v, s_kv_scale_padded, d_v_padded] has too few rows; with
+            // non-uniform scales the kernel would read its bytes as along-d scales and get dQ / dK wrong.
             auto const& sf_v_dim = descale_v->get_dim();
             RETURN_CUDNN_FRONTEND_ERROR_IF(sf_v_dim[0] != b || sf_v_dim[1] != h_v,
                                            error_code_t::ATTRIBUTE_NOT_SET,
                                            "MXFP8 SDPA: Descale_V batch/head dimensions must match V");
             RETURN_CUDNN_FRONTEND_ERROR_IF(
-                sf_v_dim[2] < s_kv_scale,
+                sf_v_dim[2] < s_kv || sf_v_dim[3] < d_v_scale,
                 error_code_t::ATTRIBUTE_NOT_SET,
-                "MXFP8 SDPA: Descale_V s_scale dimension too small (expected >= " + std::to_string(s_kv_scale) + ")");
+                "MXFP8 SDPA: Descale_V must be the rowwise (along-d) scale of V, dims >= [b, h_v, " +
+                    std::to_string(s_kv) + ", " + std::to_string(d_v_scale) +
+                    "] (the forward's columnwise V scale does not serve the backward)");
             
             // Validate dimension consistency for SF_dO: [b, h_q, s_q_padded, d_v_scale_padded]
             auto const& sf_do_dim = descale_do->get_dim();
@@ -698,6 +779,10 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
         // if dropout_mask is used, then the user passes scale and scale_inverse
         bool is_dropout_prob = (attributes.dropout_probability.has_value());
         bool is_dropout_mask = (attributes.inputs[input_names::Dropout_mask] != nullptr);
+        // dS = P * (dropout_scale * mask * dP - D). With a generated mask the backend scales the row sum D by the
+        // RNG keep probability itself, so that form keeps Dropout_scale_inv on D and Dropout_scale after the SUB.
+        // With a custom mask there is no RNG node and D must stay unscaled: the scale goes on dP instead.
+        bool const scale_on_dP = is_dropout_mask && !is_dropout_prob;
         if (is_dropout_prob) {
             float dropout_scale_value     = 1.0f / (1.0f - attributes.dropout_probability.value());
             float dropout_scale_inv_value = (1.0f - attributes.dropout_probability.value());
@@ -781,7 +866,7 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
         // can correctly distinguish between the dSink chain (MUL→REDUCE) and the softmax path (MUL→SUB).
         // Without this, the fallback at lines 3786-3796 incorrectly identifies dSink MUL as the softmax path.
         bool const has_sink_token = (sink_token_it != attributes.inputs.end() && sink_token_it->second != nullptr);
-        if (attributes.inputs[input_names::Dropout_scale_inv]) {
+        if (attributes.inputs[input_names::Dropout_scale_inv] && !scale_on_dP) {
             last_output = pointwise(last_output,
                                     attributes.inputs[input_names::Dropout_scale_inv],
                                     Pointwise_attributes().set_name("scale_dropout_inv").set_mode(PointwiseMode_t::MUL));
@@ -1020,6 +1105,17 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
             last_output = pointwise(last_output, attributes.inputs.at(input_names::Descale_V), mul_attributes);
         }
 
+        if (is_dropout_prob || is_dropout_mask) {
+            last_output = pointwise(last_output,
+                                    rng_output,
+                                    Pointwise_attributes().set_name("mul_dP_dropout_mask").set_mode(PointwiseMode_t::MUL));
+        }
+        if (scale_on_dP) {
+            last_output = pointwise(last_output,
+                                    attributes.inputs[input_names::Dropout_scale],
+                                    Pointwise_attributes().set_name("mul_dP_dropout_scale").set_mode(PointwiseMode_t::MUL));
+        }
+
         // dP = last_output - softmax_sum
         auto dP = pointwise(last_output,
                             softmax_sum,
@@ -1030,7 +1126,7 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
         dP = pointwise(dP, exp_S, mul_attributes);
 
         // (optional) dP = dP * dropout_scale
-        if (attributes.inputs[input_names::Dropout_scale]) {
+        if (attributes.inputs[input_names::Dropout_scale] && !scale_on_dP) {
             dP =
                 pointwise(dP,
                           attributes.inputs[input_names::Dropout_scale],
@@ -1180,47 +1276,26 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
     override_heuristics_query() const {
         // MXFP8 d_qk == d_v == 256 (Blackwell) and per-tensor FP8 d_qk == d_v ==
         // 256 (Rubin) have no cuDNN backend plan at all -- only the opt-in
-        // frontend FROST engines serve them. Pinning a backend engine id here
-        // would bypass the heuristics query, and the pinned config then fails to
-        // finalize with CUDNN_STATUS_NOT_SUPPORTED, which surfaces as a generic
-        // backend-API error rather than "not supported". Decline the override and
-        // let heuristics run: it returns no configs and create_execution_plans
-        // reports GRAPH_NOT_SUPPORTED, which is what a caller (and every test
-        // harness) can act on. Same reasoning as the (256, 512] band of the
-        // half-precision backward node.
+        // frontend FROST engines serve them -- so the preferred config could only
+        // fail to create; skip it and let the heuristics report GRAPH_NOT_SUPPORTED.
+        // Same reasoning as the (256, 512] band of the half-precision backward node.
         if (is_d256_mxfp8_on_blackwell || is_d256_fp8_on_rubin) {
             return {-1, {}};
         }
-        int32_t const sm_version = context.get_sm_version();
-        bool const use_new_knobs = detail::get_backend_version() >= 92300;
-        // {128,128} bprop: tileM=3, tileN=2, kernelCfg=2(bprop warp), streamK=0, cgaM=0
-        if (sm_version > 103 && is_deterministic_algorithm_supported_on_blackwell) {
-            if (use_new_knobs) {
-                return {17,
-                        {{KnobType_t::TILE_M, 3},
-                         {KnobType_t::TILE_N, 2},
-                         {KnobType_t::KERNEL_CFG, 2},
-                         {KnobType_t::STREAM_K, 0},
-                         {KnobType_t::TILE_CGA_M, 0},
-                         {KnobType_t::STAGES, 2}}};
-            } else {
-                return {17, {{KnobType_t::KERNEL_CFG, 31}, {KnobType_t::STAGES, 2}}};
-            }
-        } else if (is_deterministic_algorithm_supported_on_blackwell) {
-            if (use_new_knobs) {
-                return {5,
-                        {{KnobType_t::TILE_M, 3},
-                         {KnobType_t::TILE_N, 2},
-                         {KnobType_t::KERNEL_CFG, 2},
-                         {KnobType_t::STREAM_K, 0},
-                         {KnobType_t::TILE_CGA_M, 0},
-                         {KnobType_t::STAGES, 2}}};
-            } else {
-                return {5, {{KnobType_t::KERNEL_CFG, 31}, {KnobType_t::STAGES, 2}}};
-            }
-        } else {
-            return {-1, {}};
+        if (is_deterministic_algorithm_supported_on_blackwell || is_deterministic_bprop_candidate_on_blackwell) {
+            return blackwell_deterministic_bprop_config(context.get_sm_version(), 2);
         }
+        return {-1, {}};
+    }
+
+    // The backend graph carries no determinism attribute and no config carries a determinism note, so a deterministic
+    // request admits the one config the backend documents as deterministic (STAGES 2) and nothing else.
+    PreferredConfigRank
+    preferred_config_rank() const {
+        if (is_deterministic_algorithm_supported_on_blackwell || is_deterministic_bprop_only_correct_config) {
+            return PreferredConfigRank::ONLY;
+        }
+        return is_deterministic_bprop_ranked_behind ? PreferredConfigRank::BEHIND : PreferredConfigRank::AHEAD;
     }
 
 #ifndef CUDNN_FRONTEND_SKIP_JSON_LIB

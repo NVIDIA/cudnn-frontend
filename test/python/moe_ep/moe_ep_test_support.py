@@ -38,7 +38,9 @@ __all__ = [
     "_forward_config",
     "_moe_ep_config",
     "_grad_output",
+    "_join_spawned_with_deadline",
     "_make_forward_case",
+    "_mxfp8_test_device",
     "_naive_reference",
     "_output_as_float",
     "_poison_pre_reduced_for_test",
@@ -47,11 +49,14 @@ __all__ = [
     "_reference_forward",
     "_replay_cuda_graph",
     "_require_distributed_sm107",
+    "_require_distributed_training",
     "_run_grouped_wgrad_kernel",
+    "_run_isolated",
     "_sm107_device",
     "_stress_backend_reuse",
     "_training_abi_prepared",
     "_training_config",
+    "_training_device",
     "_training_graph_pattern",
     "_training_prepared_pair",
     "make_distributed_forward_inputs",
@@ -65,7 +70,7 @@ __all__ = [
 # Data
 
 
-def make_forward_inputs(device: torch.device):
+def make_forward_inputs(device: torch.device, *, operand_format: str = "mxfp8"):
     """Build one deterministic MXFP8 forward case."""
 
     generator = torch.Generator(device=device).manual_seed(20260811)
@@ -73,6 +78,7 @@ def make_forward_inputs(device: torch.device):
     activation = quantize_mxfp8(
         torch.randn(tokens, hidden, generator=generator, device=device),
         axis=1,
+        operand_format=operand_format,
     )
     fc1_weight = quantize_mxfp8(
         torch.randn(
@@ -84,6 +90,7 @@ def make_forward_inputs(device: torch.device):
         )
         / 8,
         axis=1,
+        operand_format=operand_format,
     )
     fc2_weight = quantize_mxfp8(
         torch.randn(
@@ -95,6 +102,7 @@ def make_forward_inputs(device: torch.device):
         )
         / 8,
         axis=1,
+        operand_format=operand_format,
     )
     topk_idx = torch.tensor(
         [[0, 1], [1, 0], [0, 1], [1, 0], [0, 1]],
@@ -119,21 +127,24 @@ def make_distributed_forward_inputs(
     rank: int,
     world_size: int,
     device: torch.device,
+    hidden: int = 128,
+    *,
+    operand_format: str = "mxfp8",
 ):
     """Build rank-local inputs with one local and one remote route per token."""
 
     generator = torch.Generator(device=device).manual_seed(20260811 + rank)
     # Vary local shapes without exceeding the distributed tests'
     # max_tokens_per_rank=8 contract at EP sizes above seven.
-    local_experts, tokens, hidden, intermediate = (
+    local_experts, tokens, intermediate = (
         2,
         rank % 7 + 2,
-        128,
         256,
     )
     activation = quantize_mxfp8(
         torch.randn(tokens, hidden, generator=generator, device=device),
         axis=1,
+        operand_format=operand_format,
     )
     fc1_weight = quantize_mxfp8(
         torch.randn(
@@ -145,6 +156,7 @@ def make_distributed_forward_inputs(
         )
         / 8,
         axis=1,
+        operand_format=operand_format,
     )
     fc2_weight = quantize_mxfp8(
         torch.randn(
@@ -156,6 +168,7 @@ def make_distributed_forward_inputs(
         )
         / 8,
         axis=1,
+        operand_format=operand_format,
     )
     remote_rank = (rank + 1) % world_size
     topk_idx = torch.tensor(
@@ -210,9 +223,25 @@ def _training_graph_pattern(
             physical_recv_pool_size=128,
             combine_format="bf16",
         )
-    if name == "ds3_ep4_v1":
+    if name == "smoke_h256":
+        # The smallest workload FC2 bulk store accepts (hidden_size % 256 == 0),
+        # valid at any EP size: rank r routes each token to ranks r .. r+top_k-1.
+        top_k = min(8, 2 * world_size)
+        max_tokens_per_rank = 128
+        return _TrainingGraphPattern(
+            name=name,
+            num_experts=2 * world_size,
+            hidden_size=256,
+            intermediate_size=256,
+            top_k=top_k,
+            max_tokens_per_rank=max_tokens_per_rank,
+            # Room for every route on one rank plus per-expert padding: never overflows.
+            physical_recv_pool_size=world_size * max_tokens_per_rank * top_k + 2 * 128,
+            combine_format="bf16",
+        )
+    if name == "ds3_ep4_pattern":
         if world_size != 4:
-            raise ValueError("ds3_ep4_v1 training graph pattern requires world_size=4, " f"got {world_size}")
+            raise ValueError("ds3_ep4_pattern training graph pattern requires world_size=4, " f"got {world_size}")
         return _TrainingGraphPattern(
             name=name,
             num_experts=32,
@@ -223,7 +252,7 @@ def _training_graph_pattern(
             physical_recv_pool_size=131968,
             combine_format="mxfp8",
         )
-    raise ValueError("training graph pattern must be 'smoke' or 'ds3_ep4_v1', " f"got {name!r}")
+    raise ValueError("training graph pattern must be 'smoke', 'smoke_h256' or 'ds3_ep4_pattern', " f"got {name!r}")
 
 
 def _constant_mxfp8(
@@ -276,9 +305,6 @@ def make_training_graph_pattern_inputs(
         return (*args[:4], args[4].float().contiguous())
 
     experts_per_rank = pattern.num_experts // world_size
-    # Keep the optimized preset on its only qualified runtime workload.
-    # max_tokens_per_rank is not merely spare capacity for ds3_ep4_v1:
-    # upstream qualified every rank with exactly T4096 inputs.
     token_count = pattern.max_tokens_per_rank
     activation = _constant_mxfp8(
         (token_count, pattern.hidden_size),
@@ -379,39 +405,12 @@ def make_training_graph_pattern_weights(
     return forward, backward
 
 
-def quantize_mxfp8(tensor: torch.Tensor, *, axis: int = -1):
-    """Return a public logical MXFP8 tensor (E4M3 payload + E8M0 scales)."""
-
+def quantize_mxfp8(tensor: torch.Tensor, *, axis: int = -1, operand_format: str = "mxfp8"):
+    """Build public MXFP8 inputs using the independent reference quantizer."""
     from cudnn import BlockScaledTensor
 
-    axis = axis % tensor.ndim
-    logical_shape = tuple(tensor.shape)
-    logical_extent = logical_shape[axis]
-    moved = tensor.float().movedim(axis, -1)
-    block_count = (logical_extent + 31) // 32
-    padded_extent = block_count * 32
-    if padded_extent != logical_extent:
-        moved = F.pad(moved, (0, padded_extent - logical_extent))
-
-    blocks = moved.reshape(*moved.shape[:-1], block_count, 32)
-    raw_scale = blocks.abs().amax(dim=-1) / 448.0
-    safe_scale = torch.where(raw_scale > 0, raw_scale, 1.0)
-    power_of_two_scale = torch.where(
-        raw_scale > 0,
-        torch.pow(2.0, torch.ceil(torch.log2(safe_scale))),
-        torch.zeros_like(raw_scale),
-    )
-    scale = power_of_two_scale.to(torch.float8_e8m0fnu)
-    reciprocal = torch.where(scale.float() > 0, scale.float().reciprocal(), 0.0)
-    payload = (blocks * reciprocal.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(*moved.shape)[..., :logical_extent]
-
-    return BlockScaledTensor(
-        data=payload.movedim(-1, axis).contiguous(),
-        scale=scale.movedim(-1, axis).contiguous(),
-        format="mxfp8",
-        logical_shape=logical_shape,
-        axis=axis,
-    )
+    encoded = quantize_blockwise(tensor, operand_format, axis=axis)
+    return BlockScaledTensor(data=encoded.data, scale=encoded.scale, format=encoded.format.value, logical_shape=encoded.logical_shape, axis=encoded.axis)
 
 
 # Training setup
@@ -619,12 +618,13 @@ def _moe_ep_config(**values):
         "sf_padding_size",
     )
     parallel_values = {name: values.pop(name) for name in parallel_names if name in values}
-    for name in ("output_format", "combine_format"):
+    for name in ("output_format", "combine_format", "operand_format"):
         if name in values and not isinstance(values[name], PublicMoeFormat):
             values[name] = PublicMoeFormat(values[name])
     if "fc1_weight_layout" in values and not isinstance(values["fc1_weight_layout"], MoeEpFc1WeightLayout):
         raise TypeError("test configs must use MoeEpFc1WeightLayout directly")
     data_path_names = (
+        "operand_format",
         "output_format",
         "combine_format",
         "apply_topk_in_fc1",
@@ -643,6 +643,7 @@ def _moe_ep_config(**values):
             if not isinstance(tuning, MoeEpTuningConfig):
                 raise TypeError(f"{name} must be a MoeEpTuningConfig")
             tuning_values[name] = tuning
+    batch_invariant = values.pop("batch_invariant", False)
     validation_mode = values.pop("validation_mode", "strict")
     training_weight_storage_mode = values.pop(
         "training_weight_storage_mode",
@@ -659,6 +660,7 @@ def _moe_ep_config(**values):
         model=model,
         parallel=MoeEpParallelConfig(**parallel_values),
         data_path=MoeEpDataPathConfig(**data_path_values),
+        batch_invariant=batch_invariant,
         training_weight_storage_mode=training_weight_storage_mode,
         validation_mode=validation_mode,
         **tuning_values,
@@ -763,26 +765,59 @@ def _reference_forward(args, **overrides):
     return MoeEpReference(**config)(*_reference_args(args))
 
 
+def _mxfp8_test_device(world_size: int, *, architectures: tuple[tuple[int, int], ...]) -> torch.device:
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"MXFP8 forward requires {world_size} CUDA device(s)")
+    capabilities = [torch.cuda.get_device_capability(index) for index in range(world_size)]
+    if capabilities[0] not in architectures or len(set(capabilities)) != 1:
+        pytest.skip(f"MXFP8 test requires a homogeneous EP group with compute capability in {architectures}, got {capabilities}")
+    if world_size > 1:
+        if not dist.is_available() or not dist.is_nccl_available():
+            pytest.skip("multi-GPU MXFP8 forward requires NCCL")
+        try:
+            import nvshmem.core  # noqa: F401
+        except (ImportError, OSError):
+            pytest.skip("multi-GPU MXFP8 forward requires NVSHMEM")
+    return torch.device("cuda", 0)
+
+
 def _sm107_device() -> torch.device:
-    if not torch.cuda.is_available():
-        pytest.skip("Rubin MXFP8 forward requires CUDA")
-    device = torch.device("cuda", 0)
-    if torch.cuda.get_device_capability(device) != (10, 7):
-        pytest.skip("Rubin MXFP8 forward requires exactly SM107 (compute capability 10.7)")
-    return device
+    return _mxfp8_test_device(1, architectures=((10, 7),))
 
 
 def _require_distributed_sm107(world_size: int) -> None:
+    _mxfp8_test_device(world_size, architectures=((10, 7),))
+
+
+def _require_training_architecture(device: torch.device) -> None:
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import architecture_for
+
+    try:
+        architecture_for(torch.cuda.get_device_capability(device))
+    except NotImplementedError as error:
+        pytest.skip(str(error))
+
+
+def _training_device() -> torch.device:
+    if not torch.cuda.is_available():
+        pytest.skip("MegaMoE MXFP8 training requires CUDA")
+    device = torch.device("cuda", 0)
+    _require_training_architecture(device)
+    return device
+
+
+def _require_distributed_training(world_size: int) -> None:
     if not dist.is_available() or not dist.is_nccl_available():
-        pytest.skip("multi-GPU Rubin MXFP8 forward requires NCCL")
+        pytest.skip("multi-GPU MegaMoE MXFP8 training requires NCCL")
     if torch.cuda.device_count() < world_size:
-        pytest.skip(f"multi-GPU Rubin MXFP8 forward requires {world_size} GPUs")
-    if any(torch.cuda.get_device_capability(index) != (10, 7) for index in range(world_size)):
-        pytest.skip("multi-GPU Rubin MXFP8 forward requires exactly SM107 " "(compute capability 10.7) on every rank")
+        pytest.skip(f"multi-GPU MegaMoE MXFP8 training requires {world_size} GPUs")
+    if len({torch.cuda.get_device_capability(index) for index in range(world_size)}) != 1:
+        pytest.skip("multi-GPU MegaMoE MXFP8 training requires one GPU architecture on every rank")
+    _require_training_architecture(torch.device("cuda", 0))
     try:
         import nvshmem.core  # noqa: F401
     except (ImportError, OSError):
-        pytest.skip("multi-GPU Rubin MXFP8 forward requires NVSHMEM")
+        pytest.skip("multi-GPU MegaMoE MXFP8 training requires NVSHMEM")
 
 
 def _make_forward_case(
@@ -909,6 +944,44 @@ def _replay_cuda_graph(
             _assert_matches_reference(graph_output, alternate_expected)
         else:
             _assert_matches_reference(graph_output, expected)
+
+
+def _terminate_processes(processes) -> None:
+    for process in processes:
+        if process.is_alive():
+            process.terminate()
+    for process in processes:
+        process.join(timeout=30)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=30)
+
+
+def _run_isolated(target, args=(), *, timeout_seconds: float = 300, what: str) -> None:
+    """Run ``target(*args)`` in a spawned process; a hang fails instead of blocking pytest."""
+
+    import torch.multiprocessing as mp
+
+    process = mp.get_context("spawn").Process(target=target, args=args)
+    process.start()
+    process.join(timeout=timeout_seconds)
+    if process.is_alive():
+        _terminate_processes((process,))
+        pytest.fail(f"{what} did not finish within {timeout_seconds} s")
+    assert process.exitcode == 0, f"{what} failed with exit code {process.exitcode}"
+
+
+def _join_spawned_with_deadline(process_context, *, timeout_seconds: float = 300, what: str) -> None:
+    """Join an ``mp.spawn(join=False)`` context; a hung rank fails instead of blocking pytest."""
+
+    import time
+
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if process_context.join(timeout=min(1.0, max(0.0, deadline - time.monotonic()))):
+            return
+    _terminate_processes(process_context.processes)
+    pytest.fail(f"{what} did not finish within {timeout_seconds} s")
 
 
 # Backward
@@ -1173,6 +1246,107 @@ def _run_grouped_wgrad_kernel(
     )["wgrad_tensor"]
 
 
+def _training_wgrad_unavailable_reason(device) -> str | None:
+    """Why ``MoeEp.training_wgrad`` cannot run on ``device`` with the installed DSL, or None."""
+
+    from cudnn.moe_ep._megamoe_backend.mxfp8._wgrad_compile import wgrad_unavailable_reason
+
+    return wgrad_unavailable_reason(torch.cuda.get_device_capability(device))
+
+
+def _require_training_wgrad(device) -> None:
+    """Skip below the MegaMoE DSL floor; above it, fail: every supported DSL (public 4.8.0 and later) runs training WGrad."""
+
+    from cudnn.moe_ep._megamoe_backend.mxfp8._cutedsl import require_megamoe_cutedsl
+
+    try:
+        require_megamoe_cutedsl()
+    except RuntimeError as error:
+        pytest.skip(str(error))
+    reason = _training_wgrad_unavailable_reason(device)
+    if reason is not None:
+        pytest.fail(f"MoeEp training WGrad is unavailable on a supported DSL: {reason}")
+
+
+def _training_wgrad_supported(device) -> bool:
+    """Whether the device architecture has a vendored WGrad kernel."""
+
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import architecture_for
+
+    return architecture_for(torch.cuda.get_device_capability(device)).supports_training_wgrad
+
+
+def _allocate_training_wgrad_outputs(expected, dtype=torch.bfloat16):
+    """Dense GEMM-oriented dW destinations; None on an architecture without a WGrad kernel.
+
+    Training tests that run on every training architecture then still check
+    forward, backward and the WGrad operands there; the WGrad helpers below
+    pass None through.
+    """
+
+    from cudnn.moe_ep import MoeEpTrainingWgradOutputs
+
+    if not _training_wgrad_supported(expected[0].device):
+        return None
+    _require_training_wgrad(expected[0].device)
+    return MoeEpTrainingWgradOutputs(
+        fc1=torch.empty_like(expected[0], dtype=dtype),
+        fc2=torch.empty_like(expected[1], dtype=dtype),
+    )
+
+
+def _run_training_wgrad(op, operands, outputs):
+    """Run MoeEp WGrad into preallocated outputs; None when ``outputs`` is None."""
+
+    if outputs is None:
+        return None
+    for tensor in (outputs.fc1, outputs.fc2):
+        tensor.fill_(float("nan"))
+    op.training_wgrad(operands, out=outputs)
+    return outputs.fc1, outputs.fc2
+
+
+def _assert_training_wgrads_match(actual, expected, *, grouped=None) -> None:
+    """MoeEp WGrad vs the reference, and byte-equal to FE grouped WGrad when given; skipped for None."""
+
+    if actual is None:
+        return
+    _assert_grouped_wgrads_match_reference(
+        actual,
+        expected,
+        reference_name="the independent PyTorch MXFP8 reference (MoeEp.training_wgrad)",
+    )
+    if grouped is not None:
+        for name, mine, theirs in zip(("fc1", "fc2"), actual, grouped):
+            assert torch.equal(mine.view(torch.int16), theirs.view(torch.int16)), f"MoeEp.training_wgrad {name} differs from FE grouped WGrad"
+
+
+def _assert_wgrad_padding_rows_contribute_zero(operands) -> None:
+    """Producer contract: in-segment padding rows have zero payload and finite scales.
+
+    Rows ``[begin + valid, end)`` of every expert segment carry a zero (or
+    negative-zero) E4M3 payload, and none of the segment's E8M0 scale bytes is
+    the NaN encoding 0xFF. The capacity tail after the last offset is not
+    checked: it stays unspecified.
+    """
+
+    ends = [int(value) for value in operands.expert_offsets.detach().cpu().tolist()]
+    valid_counts = [int(value) for value in operands.valid_route_counts.detach().cpu().tolist()]
+    for name in ("fc1_a", "fc1_b", "fc2_a", "fc2_b"):
+        data = getattr(operands, name)
+        prefix = name[:3]
+        scales = getattr(operands, f"{prefix}_sf{name[-1]}").view(torch.uint8).reshape(-1)
+        padded_non_k = _round_up(int(data.shape[1]), 128)
+        begin = 0
+        for expert, (end, valid) in enumerate(zip(ends, valid_counts)):
+            if end > begin:
+                padding = data[begin + valid : end].view(torch.uint8) & 0x7F
+                assert int(padding.count_nonzero().item()) == 0, f"{name} expert {expert} padding rows {begin + valid}:{end} are not zero"
+                part = scales.narrow(0, padded_non_k * begin // 32, padded_non_k * (end - begin) // 32)
+                assert not bool((part == 0xFF).any().item()), f"{name} expert {expert} segment holds NaN scales"
+            begin = end
+
+
 def _dense_wgrads_from_grouped_kernel(
     operands,
     *,
@@ -1229,7 +1403,7 @@ def _assert_grouped_wgrads_match_reference(
         )
 
 
-def _reference_backward(config) -> MoeEpReference:
+def _reference_backward(config, *, operand_format="mxfp8") -> MoeEpReference:
     options = dict(config)
     for production_only in (
         "drop_on_overflow",
@@ -1242,8 +1416,8 @@ def _reference_backward(config) -> MoeEpReference:
         "tuning",
     ):
         options.pop(production_only, None)
-    options["intermediate_format"] = "mxfp8"
-    options["backward_operand_format"] = "mxfp8"
+    options["intermediate_format"] = operand_format
+    options["backward_operand_format"] = operand_format
     return MoeEpReference(**options)
 
 
@@ -1267,10 +1441,12 @@ def _fixed_training_weights(args):
         w2_transpose=_quantize_plain_mxfp8(
             dense_fc2.transpose(1, 2).contiguous(),
             axis=1,
+            operand_format=forward.fc2.format,
         ),
         w1_transpose=_quantize_plain_mxfp8(
             dense_fc1.transpose(1, 2).contiguous(),
             axis=1,
+            operand_format=forward.fc1.format,
         ),
     )
     return forward, backward
@@ -1459,6 +1635,62 @@ def _allocate_stateless_training_outputs(requirements, device, symmetric_buffers
     return forward, backward
 
 
+def _run_stateless_training_step(op, args, grad_output, native_weights, outputs):
+    """Launch from fixed caller buffers so the same step can be captured."""
+    activation, _, _, topk_idx, topk_weights = args
+    native_forward, native_backward = native_weights
+    forward, backward = outputs
+    y = op.training_forward(activation, topk_idx, topk_weights, weights=native_forward, out=forward)
+    dx, dprob, operands = op.training_backward(
+        grad_output,
+        topk_idx,
+        topk_weights,
+        weights=native_backward,
+        fc1_preact=forward.fc1_preact,
+        fc1_a=forward.fc1_a,
+        fc1_sfa=forward.fc1_sfa,
+        valid_route_counts=forward.valid_route_counts,
+        expert_offsets=forward.expert_offsets,
+        out=backward,
+    )
+    return y, dx, dprob, operands
+
+
+def _training_replay_tensors(y, dx, operands, wgrads):
+    """Select initialized payload rows and logical scale bytes for replay checks."""
+    tensors = {
+        "output": y,
+        "grad_activation": dx,
+        "grad_fc1_weight": wgrads[0],
+        "grad_fc2_weight": wgrads[1],
+        **_training_operand_replay_tensors(operands, ("fc1_a", "fc1_b", "fc2_a", "fc2_b")),
+    }
+    return tensors
+
+
+def _training_operand_replay_tensors(operands, names):
+    """Exclude uninitialized rows and scale bytes outside each expert's live routes."""
+    tensors = {"valid_route_counts": operands.valid_route_counts, "expert_offsets": operands.expert_offsets}
+    ends = operands.expert_offsets.tolist()
+    counts = operands.valid_route_counts.tolist()
+    for name in names:
+        data = getattr(operands, name)
+        scale_name = f"{name[:3]}_sf{name[-1]}"
+        scale = getattr(operands, scale_name).view(torch.uint8).reshape(-1)
+        non_k = data.shape[1]
+        padded_non_k = _round_up(non_k, 128)
+        begin = 0
+        for expert, (end, count) in enumerate(zip(ends, counts)):
+            assert 0 <= count <= end - begin
+            if count:
+                packed = scale.narrow(0, padded_non_k * begin // 32, padded_non_k * (end - begin) // 32)
+                logical = _unpack_wgrad_scale_part_bytes(packed, non_k, (end - begin) // 32)
+                tensors[f"{name}.{expert}"] = data[begin : begin + count].view(torch.uint8)
+                tensors[f"{scale_name}.{expert}"] = logical[:, : (count + 31) // 32]
+            begin = end
+    return tensors
+
+
 def _fixed_training_reference(
     args,
     grad_output,
@@ -1467,6 +1699,7 @@ def _fixed_training_reference(
     gate_up_clamp,
     ep_group=None,
     num_experts=None,
+    quantized_router_grad=False,
     **config_overrides,
 ):
     """Run the standalone oracle for EP1 or a distributed EP group."""
@@ -1504,6 +1737,7 @@ def _fixed_training_reference(
         fc1_c,
         route_metadata,
         wgrad_forward_stash=forward_stash,
+        quantized_router_grad=quantized_router_grad,
     )
     return (
         output,

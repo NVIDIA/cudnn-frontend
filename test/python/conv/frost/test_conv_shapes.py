@@ -191,7 +191,7 @@ def test_frost_conv_supported_shapes_and_geometry(monkeypatch, case: ConvCase) -
         memory_format=torch.channels_last_3d,
     )
     output.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_dim(output_gpu.shape).set_stride(output_gpu.stride())
-    select_and_build_frost_plan(graph, "frost_conv")
+    select_and_build_frost_plan(graph, "frost_conv_fprop")
 
     workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
     graph.execute({image: image_gpu, weight: weight_gpu, output: output_gpu}, workspace)
@@ -201,18 +201,25 @@ def test_frost_conv_supported_shapes_and_geometry(monkeypatch, case: ConvCase) -
     torch.testing.assert_close(output_gpu.float(), expected, atol=2 * epsilon, rtol=2 * epsilon)
 
 
-def test_frost_conv_rejects_narrow_channel_rows() -> None:
-    from cudnn.conv.frost.engine import FrostConvEngine
+@pytest.mark.parametrize(
+    "dtype,channels,multiple",
+    [(cudnn.data_type.BFLOAT16, 4, 8), (cudnn.data_type.FLOAT, 2, 4), (cudnn.data_type.FP8_E4M3, 8, 16)],
+    ids=["bf16-c4", "fp32-c2", "fp8-c8"],
+)
+def test_frost_conv_rejects_narrow_channel_rows(dtype, channels: int, multiple: int) -> None:
+    """A partial mainloop channel tile is supported, but TMA still needs 16-byte channel rows."""
+    from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
 
     graph = cudnn.pygraph(
-        io_data_type=cudnn.data_type.BFLOAT16,
+        io_data_type=dtype,
         intermediate_data_type=cudnn.data_type.FLOAT,
         compute_data_type=cudnn.data_type.FLOAT,
     )
-    image = graph.tensor(dim=(1, 32, 1, 1, 1), stride=(32, 1, 32, 32, 32), data_type=cudnn.data_type.BFLOAT16)
-    weight = graph.tensor(dim=(32, 32, 1, 1, 1), stride=(32, 1, 32, 32, 32), data_type=cudnn.data_type.BFLOAT16)
+    c = channels
+    image = graph.tensor(dim=(1, c, 1, 1, 1), stride=(c, 1, c, c, c), data_type=dtype)
+    weight = graph.tensor(dim=(32, c, 1, 1, 1), stride=(c, 1, c, c, c), data_type=dtype)
     output = graph.conv_fprop(image, weight, pre_padding=(0, 0, 0), post_padding=(0, 0, 0), stride=(1, 1, 1), dilation=(1, 1, 1))
     output.set_output(True).set_dim((1, 32, 1, 1, 1)).set_stride((32, 1, 32, 32, 32))
     graph.validate()
-    with pytest.raises(NotImplementedError, match="64-element mainloop tile"):
-        FrostConvEngine().check_support(graph)
+    with pytest.raises(NotImplementedError, match=f"input channels to be a multiple of {multiple} .*got {c}"):
+        FrostConvFpropEngine().check_support(graph)

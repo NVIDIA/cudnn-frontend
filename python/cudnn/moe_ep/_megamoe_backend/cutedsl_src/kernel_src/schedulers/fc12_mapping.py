@@ -30,11 +30,13 @@ class Fc12WorkTileState(IntEnum):
 
 
 class BlockPhase(IntEnum):
-    """FC1/FC2 phase encoded in one fused work tile."""
+    """FC1/FC2 phase of one fused work tile; ``SharedLinear1/2`` are the shared expert's tiles on the same ABI."""
 
     None_ = 0
     Linear1 = 1
     Linear2 = 2
+    SharedLinear1 = 3
+    SharedLinear2 = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -319,7 +321,17 @@ class Fc12TaskMappingState:
         cursor_state: _Fc12TaskCursorState,
         num_fc1_intermediate_blocks,
         num_fc2_hidden_blocks,
+        expert_split_factor: int = 1,
+        expert_split_chunk_tokens: int = 0,
+        raster_group_n: int | Tuple[int, int] = 0,
     ) -> None:
+        # With expert_split_factor K > 1 the mapper walks K virtual experts per real
+        # expert, each covering at most expert_split_chunk_tokens rows. expert_count is
+        # then the virtual count (real * K); work tiles still report the real expert.
+        self.expert_split_factor = expert_split_factor
+        self.expert_split_chunk_tokens = expert_split_chunk_tokens
+        phase_raster_group_n(raster_group_n)
+        self.raster_group_n = tuple(raster_group_n) if isinstance(raster_group_n, list) else raster_group_n
         self.expert_count = expert_count
         self.mapping_cta_tile_shape_mnk = mapping_cta_tile_shape_mnk
         self.mapping_cluster_shape_mn = mapping_cluster_shape_mn
@@ -388,6 +400,9 @@ class Fc12TaskMappingState:
                 if isinstance(self.num_fc2_hidden_blocks, Int32)
                 else self.num_fc2_hidden_blocks
             ),
+            expert_split_factor=self.expert_split_factor,
+            expert_split_chunk_tokens=self.expert_split_chunk_tokens,
+            raster_group_n=self.raster_group_n,
         )
         if value_index != len(values):
             raise ValueError(
@@ -410,9 +425,37 @@ def create_fc12_task_mapping_state(
     is_swap_ab: bool,
     expert_token_sizes: Optional[cute.Tensor],
     expert_token_prefix_sum: Optional[cute.Tensor],
+    expert_split_factor: int = 1,
+    expert_split_chunk_tokens: int = 0,
+    raster_group_n: int | Tuple[int, int] = 0,
 ) -> Fc12TaskMappingState:
     """Create the register-resident state for one CTA's FC12 mapper."""
-    cursor_state = _Fc12TaskCursorState(
+    cursor_state = _make_initial_fc12_cursor()
+    mapping_cluster_tile_n = mapping_cluster_shape_mn[1] * mapping_cta_tile_shape_mnk[1]
+    num_fc1_intermediate_blocks = (intermediate_gateup_size + mapping_cluster_tile_n - 1) // mapping_cluster_tile_n
+    num_fc2_hidden_blocks = (hidden_size + mapping_cluster_tile_n - 1) // mapping_cluster_tile_n
+    return Fc12TaskMappingState(
+        expert_count=expert_count,
+        mapping_cta_tile_shape_mnk=mapping_cta_tile_shape_mnk,
+        mapping_cluster_shape_mn=mapping_cluster_shape_mn,
+        group_hint=group_hint,
+        token_padding_block=token_padding_block,
+        sf_padding_block=sf_padding_block,
+        is_swap_ab=is_swap_ab,
+        expert_token_sizes=expert_token_sizes,
+        expert_token_prefix_sum=expert_token_prefix_sum,
+        cursor_state=cursor_state,
+        num_fc1_intermediate_blocks=num_fc1_intermediate_blocks,
+        num_fc2_hidden_blocks=num_fc2_hidden_blocks,
+        expert_split_factor=expert_split_factor,
+        expert_split_chunk_tokens=expert_split_chunk_tokens,
+        raster_group_n=raster_group_n,
+    )
+
+
+def _make_initial_fc12_cursor() -> _Fc12TaskCursorState:
+    """Cursor positioned before the first group; the mapper seeks forward from here."""
+    return _Fc12TaskCursorState(
         current_group_first_expert=Int32(0),
         current_group_last_expert_exclusive=Int32(0),
         current_phase=Int32(BlockPhase.Linear1),
@@ -432,23 +475,13 @@ def create_fc12_task_mapping_state(
         current_token_block_count=Int32(0),
         current_expert_token_count=Int32(0),
     )
-    mapping_cluster_tile_n = mapping_cluster_shape_mn[1] * mapping_cta_tile_shape_mnk[1]
-    num_fc1_intermediate_blocks = (intermediate_gateup_size + mapping_cluster_tile_n - 1) // mapping_cluster_tile_n
-    num_fc2_hidden_blocks = (hidden_size + mapping_cluster_tile_n - 1) // mapping_cluster_tile_n
-    return Fc12TaskMappingState(
-        expert_count=expert_count,
-        mapping_cta_tile_shape_mnk=mapping_cta_tile_shape_mnk,
-        mapping_cluster_shape_mn=mapping_cluster_shape_mn,
-        group_hint=group_hint,
-        token_padding_block=token_padding_block,
-        sf_padding_block=sf_padding_block,
-        is_swap_ab=is_swap_ab,
-        expert_token_sizes=expert_token_sizes,
-        expert_token_prefix_sum=expert_token_prefix_sum,
-        cursor_state=cursor_state,
-        num_fc1_intermediate_blocks=num_fc1_intermediate_blocks,
-        num_fc2_hidden_blocks=num_fc2_hidden_blocks,
-    )
+
+
+@cute.jit
+def rewind_fc12_mapping_cursor(mapping_state: Fc12TaskMappingState) -> Fc12TaskMappingState:
+    """Restart the forward-only cursor so a lower linear ID (a non-monotonic CLC ticket) can be mapped."""
+    mapping_state.cursor_state = _make_initial_fc12_cursor()
+    return mapping_state
 
 
 @cute.jit
@@ -478,7 +511,16 @@ def _load_expert_batch_metrics(
 ) -> Tuple[Int32, Int32, Int32, Int32, Int32, Int32, Int32]:
     expert_idx = batch_base + lane_idx
     token_count = Int32(0)
-    if cutlass.const_expr(mapping_state.expert_token_sizes is not None):
+    if cutlass.const_expr(mapping_state.expert_split_factor > 1):
+        if cutlass.const_expr(mapping_state.expert_token_sizes is None):
+            raise ValueError("Expert splitting requires expert_token_sizes.")
+        if expert_idx < mapping_state.expert_count:
+            real_expert = expert_idx // Int32(mapping_state.expert_split_factor)
+            chunk_idx = expert_idx - real_expert * Int32(mapping_state.expert_split_factor)
+            chunk_tokens = Int32(mapping_state.expert_split_chunk_tokens)
+            remaining = mapping_state.expert_token_sizes[real_expert] - chunk_idx * chunk_tokens
+            token_count = cutlass.min(cutlass.max(remaining, Int32(0)), chunk_tokens)
+    elif cutlass.const_expr(mapping_state.expert_token_sizes is not None):
         if expert_idx < mapping_state.expert_count:
             token_count = mapping_state.expert_token_sizes[expert_idx]
     else:
@@ -746,6 +788,45 @@ def _seek_expert_for_work_id(linear_work_id: Int32, mapping_state: Fc12TaskMappi
     return cursor
 
 
+def phase_raster_group_n(raster_group_n) -> Tuple[int, int]:
+    """(Linear1, Linear2) output-block band widths of ``raster_group_n``: one int for both phases or a pair."""
+    pair = tuple(raster_group_n) if isinstance(raster_group_n, (tuple, list)) else (raster_group_n, raster_group_n)
+    if len(pair) != 2 or any(isinstance(group_n, bool) or not isinstance(group_n, int) for group_n in pair):
+        raise ValueError(f"raster_group_n must be an int or a (linear1, linear2) pair of ints, got {raster_group_n!r}.")
+    return pair
+
+
+def _decode_raster_group(
+    local_work_id: Int32, token_block_count: Int32, output_block_count, band_width: int
+) -> Tuple[Int32, Int32]:
+    """(token block, output block) of one tile in the raster_group_n order inside one expert's grid of a phase.
+
+    Bands of ``band_width`` output blocks (the final band is narrower when it does not divide the block count); each
+    band sweeps every token block, visiting its output blocks per token block, so a band's weight slice stays L2
+    resident while the token side streams.  Odd bands sweep the token blocks backwards, so the token rows the
+    previous band ended on are reused from L2.  ``band_width`` 1 is the output-block-major order (one output block
+    per band, token blocks in order); a band covering every output block is the token-major order.
+    """
+    if band_width == 1:  # static (plain Python helper, traced inline)
+        output_block_idx = local_work_id // token_block_count
+        token_block_idx = local_work_id - output_block_idx * token_block_count
+        return token_block_idx, output_block_idx
+    band_tiles = token_block_count * Int32(band_width)
+    band_idx = local_work_id // band_tiles
+    tile_in_band = local_work_id - band_idx * band_tiles
+    band_first_block = band_idx * Int32(band_width)
+    if isinstance(output_block_count, int) and output_block_count % band_width == 0:
+        token_block_idx = tile_in_band // Int32(band_width)
+        output_block_idx = band_first_block + tile_in_band - token_block_idx * Int32(band_width)
+    else:
+        active_width = cutlass.min(Int32(band_width), Int32(output_block_count) - band_first_block)
+        token_block_idx = tile_in_band // active_width
+        output_block_idx = band_first_block + tile_in_band - token_block_idx * active_width
+    odd_band = band_idx & Int32(1)
+    token_block_idx = token_block_idx + odd_band * (token_block_count - Int32(1) - Int32(2) * token_block_idx)
+    return token_block_idx, output_block_idx
+
+
 @cute.jit
 def _decode_inside_expert(
     linear_work_id: Int32, cta_id_in_mapping_cluster: cute.Coord, mapping_state: Fc12TaskMappingState
@@ -753,15 +834,44 @@ def _decode_inside_expert(
     cursor = mapping_state.cursor_state
     cta_tile_m = mapping_state.mapping_cta_tile_shape_mnk[0]
     local_work_id = linear_work_id - cursor.current_expert_tile_start
+    real_expert_idx = cursor.current_expert_idx
+    if cutlass.const_expr(mapping_state.expert_split_factor > 1):
+        real_expert_idx = cursor.current_expert_idx // Int32(mapping_state.expert_split_factor)
 
     cluster_token_block_idx = Int32(0)
     cluster_output_block_idx = Int32(0)
+    # Tile order inside one expert's (token blocks x output blocks) grid of a phase: token-major (token block outer,
+    # the default) or the raster_group_n bands of output blocks (_decode_raster_group; band width 1 = output-block
+    # major).  Correctness does not depend on it -- every tile waits for its own inputs and all of a group's Linear1
+    # work IDs precede its Linear2 ones -- only stalls and L2 reuse do.
+    linear1_group_n = mapping_state.raster_group_n
+    linear2_group_n = mapping_state.raster_group_n
+    if cutlass.const_expr(isinstance(mapping_state.raster_group_n, tuple)):
+        linear1_group_n, linear2_group_n = mapping_state.raster_group_n
     if cursor.current_phase == Int32(BlockPhase.Linear1):
-        cluster_token_block_idx = local_work_id // mapping_state.num_fc1_intermediate_blocks
-        cluster_output_block_idx = local_work_id - cluster_token_block_idx * mapping_state.num_fc1_intermediate_blocks
+        if cutlass.const_expr(linear1_group_n > 0):
+            cluster_token_block_idx, cluster_output_block_idx = _decode_raster_group(
+                local_work_id,
+                cursor.current_token_block_count,
+                mapping_state.num_fc1_intermediate_blocks,
+                linear1_group_n,
+            )
+        else:
+            cluster_token_block_idx = local_work_id // mapping_state.num_fc1_intermediate_blocks
+            cluster_output_block_idx = (
+                local_work_id - cluster_token_block_idx * mapping_state.num_fc1_intermediate_blocks
+            )
     else:
-        cluster_token_block_idx = local_work_id // mapping_state.num_fc2_hidden_blocks
-        cluster_output_block_idx = local_work_id - cluster_token_block_idx * mapping_state.num_fc2_hidden_blocks
+        if cutlass.const_expr(linear2_group_n > 0):
+            cluster_token_block_idx, cluster_output_block_idx = _decode_raster_group(
+                local_work_id,
+                cursor.current_token_block_count,
+                mapping_state.num_fc2_hidden_blocks,
+                linear2_group_n,
+            )
+        else:
+            cluster_token_block_idx = local_work_id // mapping_state.num_fc2_hidden_blocks
+            cluster_output_block_idx = local_work_id - cluster_token_block_idx * mapping_state.num_fc2_hidden_blocks
 
     cta_token_block_idx = (
         cluster_token_block_idx * mapping_state.mapping_cluster_shape_mn[0] + cta_id_in_mapping_cluster[0]
@@ -791,7 +901,7 @@ def _decode_inside_expert(
     valid_tokens_in_cluster_tile = cutlass.min(remaining_cluster_tokens, Int32(cluster_tile_m))
     valid_tokens_in_cta_cluster_tile = (valid_tokens_in_cta_tile << Int32(16)) | valid_tokens_in_cluster_tile
     return NonSwapAbFc12WorkTileInfo(
-        expert_idx=cursor.current_expert_idx,
+        expert_idx=real_expert_idx,
         tile_m_idx=cta_token_block_idx,
         tile_n_idx=cta_output_block_idx,
         cumulative_data_physical_row=cursor.current_data_cumulative,
@@ -854,6 +964,7 @@ class _PhaseFc12CursorState:
         sf_cumulative: Int32,
         token_block_cumulative: Int32,
         blocks_per_token_block: int,
+        odd_split: bool = False,
     ) -> None:
         self.expert_idx = expert_idx
         self.expert_tile_start = expert_tile_start
@@ -864,6 +975,7 @@ class _PhaseFc12CursorState:
         self.sf_cumulative = sf_cumulative
         self.token_block_cumulative = token_block_cumulative
         self.blocks_per_token_block = blocks_per_token_block
+        self.odd_split = odd_split
 
     def _runtime_fields(self) -> Tuple:
         return (
@@ -880,7 +992,7 @@ class _PhaseFc12CursorState:
     @cute.jit
     def clone(self) -> "_PhaseFc12CursorState":
         """Fork this cursor while sharing its immutable initial SSA values."""
-        return type(self)(*self._runtime_fields(), blocks_per_token_block=self.blocks_per_token_block)
+        return type(self)(*self._runtime_fields(), blocks_per_token_block=self.blocks_per_token_block, odd_split=self.odd_split)
 
     def __extract_mlir_values__(self) -> List[ir.Value]:
         values: List[ir.Value] = []
@@ -899,7 +1011,7 @@ class _PhaseFc12CursorState:
             raise ValueError(
                 f"_PhaseFc12CursorState MLIR value count mismatch: consumed {value_index}, got {len(values)}."
             )
-        return type(self)(*rebuilt_fields, blocks_per_token_block=self.blocks_per_token_block)
+        return type(self)(*rebuilt_fields, blocks_per_token_block=self.blocks_per_token_block, odd_split=self.odd_split)
 
 
 class PhaseInterleavedFc12MappingState:
@@ -920,10 +1032,21 @@ class PhaseInterleavedFc12MappingState:
         num_fc1_intermediate_blocks: int,
         num_fc2_hidden_blocks: int,
         dfc1_m_group: int = 1,
+        owner_index=0,
+        owner_count: int = 1,  # die-aware owners (dies)
+        expert_half: bool = False,
+        expert_remap: Optional[cute.Tensor] = None,  # slot -> expert, expert_half only
     ) -> None:
         if type(dfc1_m_group) is not int or dfc1_m_group not in (1, 16):
             raise ValueError("dfc1_m_group must be 1 or 16")
         self.dfc1_m_group = dfc1_m_group
+        # Owner: the weight-row half (n_split) or the expert half (expert_half) this state enumerates. Runtime Int32
+        # die id (loop-carried: extracted and rebuilt), flipped to 1 - die for the steal pass. The data / sf /
+        # token_block cumulatives stay global (fc1_done slot space).
+        self.owner_index = owner_index
+        self.owner_count = owner_count
+        self.expert_half = expert_half
+        self.expert_remap = expert_remap
         self.expert_count = expert_count
         self.mapping_cta_tile_shape_mnk = mapping_cta_tile_shape_mnk
         self.mapping_cluster_shape_mn = mapping_cluster_shape_mn
@@ -936,7 +1059,10 @@ class PhaseInterleavedFc12MappingState:
         self.fc2_cursor = fc2_cursor
         self.num_fc1_intermediate_blocks = num_fc1_intermediate_blocks
         self.num_fc2_hidden_blocks = num_fc2_hidden_blocks
-        self.fc2_claims_per_token_block = num_fc2_hidden_blocks
+        # Per-owner share of the FC2 blocks per token block (the cursors are built with the divided counts); an
+        # expert_half owner enumerates whole experts.
+        _share = 1 if expert_half else self.owner_count
+        self.fc2_claims_per_token_block = (num_fc2_hidden_blocks + _share - 1) // _share
         if fc2_cursor.blocks_per_token_block != self.fc2_claims_per_token_block:
             raise ValueError(
                 "FC2 cursor blocks_per_token_block does not match the selected "
@@ -949,8 +1075,12 @@ class PhaseInterleavedFc12MappingState:
 
     def __extract_mlir_values__(self) -> List[ir.Value]:
         values: List[ir.Value] = []
+        if isinstance(self.owner_index, Int32):
+            values.extend(extract_mlir_values(self.owner_index))
         token_counts = self.expert_token_sizes if self.expert_token_sizes is not None else self.expert_token_prefix_sum
         values.extend(extract_mlir_values(token_counts))
+        if self.expert_remap is not None:
+            values.extend(extract_mlir_values(self.expert_remap))
         for field in (self.fc1_cursor, self.fc2_cursor):
             values.extend(extract_mlir_values(field))
         return values
@@ -965,12 +1095,14 @@ class PhaseInterleavedFc12MappingState:
             value_index += field_value_count
             return result
 
+        owner_index = rebuild(self.owner_index) if isinstance(self.owner_index, Int32) else self.owner_index
         if self.expert_token_sizes is not None:
             expert_token_sizes = rebuild(self.expert_token_sizes)
             expert_token_prefix_sum = None
         else:
             expert_token_sizes = None
             expert_token_prefix_sum = rebuild(self.expert_token_prefix_sum)
+        expert_remap = rebuild(self.expert_remap) if self.expert_remap is not None else None
         result = type(self)(
             expert_count=self.expert_count,
             mapping_cta_tile_shape_mnk=self.mapping_cta_tile_shape_mnk,
@@ -985,6 +1117,10 @@ class PhaseInterleavedFc12MappingState:
             num_fc1_intermediate_blocks=self.num_fc1_intermediate_blocks,
             num_fc2_hidden_blocks=self.num_fc2_hidden_blocks,
             dfc1_m_group=self.dfc1_m_group,
+            owner_index=owner_index,
+            owner_count=self.owner_count,
+            expert_half=self.expert_half,
+            expert_remap=expert_remap,
         )
         if value_index != len(values):
             raise ValueError(
@@ -994,7 +1130,7 @@ class PhaseInterleavedFc12MappingState:
         return result
 
 
-def _make_phase_cursor(blocks_per_token_block: int) -> _PhaseFc12CursorState:
+def _make_phase_cursor(blocks_per_token_block: int, odd_split: bool = False) -> _PhaseFc12CursorState:
     return _PhaseFc12CursorState(
         expert_idx=Int32(-1),
         expert_tile_start=Int32(0),
@@ -1005,6 +1141,7 @@ def _make_phase_cursor(blocks_per_token_block: int) -> _PhaseFc12CursorState:
         sf_cumulative=Int32(0),
         token_block_cumulative=Int32(0),
         blocks_per_token_block=blocks_per_token_block,
+        odd_split=odd_split,
     )
 
 
@@ -1022,12 +1159,22 @@ def create_phase_interleaved_fc12_mapping_state(
     expert_token_sizes: Optional[cute.Tensor],
     expert_token_prefix_sum: Optional[cute.Tensor],
     dfc1_m_group: int = 1,
+    owner_index=0,
+    owner_count: int = 1,
+    expert_half: bool = False,
+    expert_remap: Optional[cute.Tensor] = None,
 ) -> PhaseInterleavedFc12MappingState:
     """Create independent monotonic mapping cursors for the FC1 and FC2 streams."""
     mapping_cluster_tile_n = mapping_cluster_shape_mn[1] * mapping_cta_tile_shape_mnk[1]
     num_fc1_intermediate_blocks = (intermediate_gateup_size + mapping_cluster_tile_n - 1) // mapping_cluster_tile_n
     num_fc2_hidden_blocks = (hidden_size + mapping_cluster_tile_n - 1) // mapping_cluster_tile_n
-    fc2_claims_per_token_block = num_fc2_hidden_blocks
+    # n_split: per-owner block counts (the kernel's n_split check guarantees divisibility); _decode_phase_work_id adds
+    # owner_index * that count as the block offset. expert_half owners enumerate whole experts.
+    block_share = 1 if expert_half else owner_count
+    cursor_fc1_blocks = (num_fc1_intermediate_blocks + block_share - 1) // block_share
+    cursor_fc2_blocks = (num_fc2_hidden_blocks + block_share - 1) // block_share
+    odd_fc1 = (block_share == 2 and num_fc1_intermediate_blocks % 2 != 0)
+    odd_fc2 = (block_share == 2 and num_fc2_hidden_blocks % 2 != 0)
     return PhaseInterleavedFc12MappingState(
         expert_count=expert_count,
         mapping_cta_tile_shape_mnk=mapping_cta_tile_shape_mnk,
@@ -1037,12 +1184,50 @@ def create_phase_interleaved_fc12_mapping_state(
         is_swap_ab=is_swap_ab,
         expert_token_sizes=expert_token_sizes,
         expert_token_prefix_sum=expert_token_prefix_sum,
-        fc1_cursor=_make_phase_cursor(num_fc1_intermediate_blocks),
-        fc2_cursor=_make_phase_cursor(fc2_claims_per_token_block),
+        fc1_cursor=_make_phase_cursor(cursor_fc1_blocks, odd_split=odd_fc1),
+        fc2_cursor=_make_phase_cursor(cursor_fc2_blocks, odd_split=odd_fc2),
         num_fc1_intermediate_blocks=num_fc1_intermediate_blocks,
         num_fc2_hidden_blocks=num_fc2_hidden_blocks,
         dfc1_m_group=dfc1_m_group,
+        owner_index=owner_index,
+        owner_count=owner_count,
+        expert_half=expert_half,
+        expert_remap=expert_remap,
     )
+
+
+@cute.jit
+def _owner_owns_slot(mapping_state, slot: Int32) -> Boolean:
+    """expert_half: resolve the load-sorted slot to its expert, then test the owner's half
+    ``[owner * E / 2, (owner + 1) * E / 2)`` (the half the host placed on that die)."""
+    expert = mapping_state.expert_remap[slot]
+    return (expert * Int32(mapping_state.owner_count)) // Int32(mapping_state.expert_count) == Int32(
+        mapping_state.owner_index
+    )
+
+
+@cute.jit
+def reset_phase_interleaved_cursors_for_owner(
+    mapping_state: PhaseInterleavedFc12MappingState, owner_index: Int32
+) -> PhaseInterleavedFc12MappingState:
+    """Reset the forward-only cursors when switching owners (once, before the other die's first id is mapped).
+
+    Assign the returned state (mapping = reset(...)) so a dynamic if yields the reset cursors.
+    """
+    mapping_state.fc1_cursor = _make_phase_cursor(mapping_state.fc1_cursor.blocks_per_token_block, odd_split=mapping_state.fc1_cursor.odd_split)
+    mapping_state.fc2_cursor = _make_phase_cursor(mapping_state.fc2_cursor.blocks_per_token_block, odd_split=mapping_state.fc2_cursor.odd_split)
+    mapping_state.owner_index = Int32(owner_index)
+    return mapping_state
+
+
+@cute.jit
+def cursor_owner_blocks(
+    cursor: _PhaseFc12CursorState, mapping_state: PhaseInterleavedFc12MappingState
+) -> Int32:
+    """Output cluster blocks per token block for the current owner (die 0: ceil(F/2), die 1: floor(F/2))."""
+    if cutlass.const_expr(cursor.odd_split):
+        return Int32(cursor.blocks_per_token_block) - Int32(mapping_state.owner_index)
+    return Int32(cursor.blocks_per_token_block)
 
 
 @cute.jit
@@ -1074,9 +1259,15 @@ def _advance_phase_cursor(
         mapping_state.mapping_cluster_tile_m
     )
     cursor.expert_tile_start = cursor.expert_tile_end
-    cursor.expert_tile_end = cursor.expert_tile_start + cursor.current_token_block_count * Int32(
-        cursor.blocks_per_token_block
-    )
+    tile_token_blocks = cursor.current_token_block_count
+    if cutlass.const_expr(mapping_state.expert_half):
+        # Another die's expert adds its rows and token blocks to the cumulatives but no tiles to this stream.
+        if not _owner_owns_slot(mapping_state, cursor.expert_idx):
+            tile_token_blocks = Int32(0)
+    owner_blocks = Int32(cursor.blocks_per_token_block)
+    if cutlass.const_expr(getattr(cursor, "odd_split", False)):
+        owner_blocks = owner_blocks - Int32(mapping_state.owner_index)
+    cursor.expert_tile_end = cursor.expert_tile_start + tile_token_blocks * owner_blocks
     return cursor
 
 
@@ -1116,12 +1307,11 @@ def _decode_phase_work_id(
     mapping_state: PhaseInterleavedFc12MappingState,
 ) -> SchedulerWorkTileBase:
     local_work_id = linear_work_id - cursor.expert_tile_start
-    cluster_token_block_idx = local_work_id // Int32(
-        cursor.blocks_per_token_block
-    )
-    cluster_output_block_idx = local_work_id - cluster_token_block_idx * Int32(
-        cursor.blocks_per_token_block
-    )
+    owner_blocks = Int32(cursor.blocks_per_token_block)
+    if cutlass.const_expr(getattr(cursor, "odd_split", False)):
+        owner_blocks = owner_blocks - Int32(mapping_state.owner_index)
+    cluster_token_block_idx = local_work_id // owner_blocks
+    cluster_output_block_idx = local_work_id - cluster_token_block_idx * owner_blocks
     if cutlass.const_expr(mapping_state.dfc1_m_group > 1):
         if phase == Int32(BlockPhase.Linear2):
             # Within each small M strip, visit its rows for a fixed N weight
@@ -1129,7 +1319,7 @@ def _decode_phase_work_id(
             # permuted: expert ranges, real row/ready indices, and task counts
             # remain unchanged. A short final strip uses its actual row count
             # and therefore adds neither padding work nor duplicate tiles.
-            strip_span = Int32(mapping_state.dfc1_m_group * cursor.blocks_per_token_block)
+            strip_span = Int32(mapping_state.dfc1_m_group) * owner_blocks
             strip = local_work_id // strip_span
             strip_m_begin = strip * Int32(mapping_state.dfc1_m_group)
             strip_rows = cutlass.max(Int32(1), cutlass.min(
@@ -1142,6 +1332,11 @@ def _decode_phase_work_id(
                 strip_m_begin + in_strip - cluster_output_block_idx * strip_rows
             )
 
+    if cutlass.const_expr(mapping_state.owner_count > 1 and not mapping_state.expert_half):
+        # n_split: offset into this owner's half. tile_m_idx stays global; only the weight/SF TMA views are die-major.
+        cluster_output_block_idx = cluster_output_block_idx + Int32(mapping_state.owner_index) * Int32(
+            cursor.blocks_per_token_block
+        )
     cta_token_block_idx = (
         cluster_token_block_idx * Int32(mapping_state.mapping_cluster_shape_mn[0]) + cta_id_in_mapping_cluster[0]
     )
@@ -1215,6 +1410,135 @@ def map_phase_interleaved_fc12_work_id(
     return work_tile, stream_has_work, mapping_state
 
 
+# dFC1 B-reuse pairs (SM-specialized Rubin dgrad, unit ring). A Linear2 (dFC1) work item is a pair of adjacent cluster
+# token blocks (2 x cluster tile M) of one expert for one N block; half h is exactly the M256 tile with cluster token
+# block 2 * pair + h, so operands, readiness cells and epilogue rows are addressed per half with the M256 formulas.
+# The published tile: tile_m_idx = half 0's CTA token block (half 1 is + cluster M); valid_tokens_in_cta_cluster_tile
+# = (half 0's CTA valid tokens << 16) | valid tokens of the whole pair (``dfc1_pair_half_tile`` gives one half). An
+# expert with an odd token-block count ends with a pair without half 1 (pair valid <= cluster tile M), run as a single.
+# The dfc1_m_group strip of G token blocks becomes a strip of G / 2 pairs. Linear1 (dFC2) is mapped as before.
+
+
+@cute.jit
+def _advance_pair_cursor(cursor, mapping_state):
+    """``_advance_phase_cursor`` with the expert's tile extent counted in token-block pairs."""
+    pair_halves = 2
+    cursor = _advance_phase_cursor(cursor, mapping_state)
+    pair_count = (cursor.current_token_block_count + Int32(pair_halves - 1)) // Int32(pair_halves)
+    cursor.expert_tile_end = cursor.expert_tile_start + pair_count * Int32(cursor.blocks_per_token_block)
+    return cursor
+
+
+@cute.jit
+def _seek_pair_cursor(linear_work_id: Int32, cursor, mapping_state):
+    expert_tile_end = cursor.expert_tile_end
+    next_expert_idx = cursor.expert_idx + Int32(1)
+    while linear_work_id >= expert_tile_end and next_expert_idx < Int32(mapping_state.expert_count):
+        cursor = _advance_pair_cursor(cursor, mapping_state)
+        expert_tile_end = cursor.expert_tile_end
+        next_expert_idx = cursor.expert_idx + Int32(1)
+    return cursor
+
+
+@cute.jit
+def _decode_pair_work_id(linear_work_id: Int32, phase: Int32, cta_id_in_mapping_cluster, cursor, mapping_state):
+    pair_halves = 2
+    blocks_per_token_block = Int32(cursor.blocks_per_token_block)
+    local_work_id = linear_work_id - cursor.expert_tile_start
+    pair_count = (cursor.current_token_block_count + Int32(pair_halves - 1)) // Int32(pair_halves)
+    pair_idx = local_work_id // blocks_per_token_block
+    cluster_output_block_idx = local_work_id - pair_idx * blocks_per_token_block
+    if cutlass.const_expr(mapping_state.dfc1_m_group > 1):
+        # The strip traversal of _decode_phase_work_id, in pair units.
+        group = mapping_state.dfc1_m_group // pair_halves
+        strip_span = Int32(group) * blocks_per_token_block
+        strip = local_work_id // strip_span
+        strip_pair_begin = strip * Int32(group)
+        strip_rows = cutlass.max(Int32(1), cutlass.min(Int32(group), pair_count - strip_pair_begin))
+        in_strip = local_work_id - strip * strip_span
+        cluster_output_block_idx = in_strip // strip_rows
+        pair_idx = strip_pair_begin + in_strip - cluster_output_block_idx * strip_rows
+
+    cluster_m = mapping_state.mapping_cluster_shape_mn[0]
+    cluster_n = mapping_state.mapping_cluster_shape_mn[1]
+    cta_tile_m = mapping_state.mapping_cta_tile_shape_mnk[0]
+    cluster_token_block_idx = pair_idx * Int32(pair_halves)
+    cta_token_block_idx = cluster_token_block_idx * Int32(cluster_m) + cta_id_in_mapping_cluster[0]
+    cta_output_block_idx = cluster_output_block_idx * Int32(cluster_n) + cta_id_in_mapping_cluster[1]
+
+    token_count = cursor.current_expert_token_count
+    cta_token_start = cta_token_block_idx * Int32(cta_tile_m)
+    half0_cta_valid = cutlass.min(cutlass.max(token_count - cta_token_start, Int32(0)), Int32(cta_tile_m))
+    pair_tokens = pair_halves * cluster_m * cta_tile_m
+    pair_token_start = pair_idx * Int32(pair_tokens)
+    pair_valid = cutlass.min(cutlass.max(token_count - pair_token_start, Int32(0)), Int32(pair_tokens))
+    return NonSwapAbFc12WorkTileInfo(
+        expert_idx=cursor.expert_idx,
+        tile_m_idx=cta_token_block_idx,
+        tile_n_idx=cta_output_block_idx,
+        cumulative_data_physical_row=cursor.data_cumulative,
+        cumulative_sf_physical_row=cursor.sf_cumulative,
+        cumulative_token_block_count=cursor.token_block_cumulative,
+        valid_tokens_in_cta_cluster_tile=(half0_cta_valid << Int32(16)) | pair_valid,
+        phase_and_flags=phase,
+    )
+
+
+@cute.jit
+def map_dfc1_pair_work_id(
+    linear_work_id: Int32,
+    phase: Int32,
+    cta_id_in_mapping_cluster: cute.Coord,
+    mapping_state: PhaseInterleavedFc12MappingState,
+) -> Tuple[SchedulerWorkTileBase, Boolean, PhaseInterleavedFc12MappingState]:
+    """``map_phase_interleaved_fc12_work_id`` with the Linear2 (dFC1) stream mapped in token-block pairs."""
+    work_tile = make_fc12_done_tile(mapping_state.is_swap_ab)
+    stream_has_work = Boolean(False)
+    fc1_cursor = mapping_state.fc1_cursor
+    fc2_cursor = mapping_state.fc2_cursor
+
+    if phase == Int32(BlockPhase.Linear1):
+        fc1_cursor = _seek_phase_cursor(linear_work_id, fc1_cursor, mapping_state)
+        if linear_work_id < fc1_cursor.expert_tile_end:
+            work_tile = _decode_phase_work_id(
+                linear_work_id, phase, cta_id_in_mapping_cluster, fc1_cursor, mapping_state
+            )
+            stream_has_work = Boolean(True)
+    else:
+        fc2_cursor = _seek_pair_cursor(linear_work_id, fc2_cursor, mapping_state)
+        if linear_work_id < fc2_cursor.expert_tile_end:
+            work_tile = _decode_pair_work_id(
+                linear_work_id, phase, cta_id_in_mapping_cluster, fc2_cursor, mapping_state
+            )
+            stream_has_work = Boolean(True)
+
+    mapping_state.fc1_cursor = fc1_cursor
+    mapping_state.fc2_cursor = fc2_cursor
+    return work_tile, stream_has_work, mapping_state
+
+
+@cute.jit
+def dfc1_pair_half_tile(work_tile, half: int, cluster_m: int, cta_tile_m: int):
+    """The M256 dFC1 tile of one half (``half`` a Python int) of a published pair."""
+    cluster_tile_m = cluster_m * cta_tile_m
+    pair_valid = work_tile.valid_tokens_in_cluster_tile
+    half_cluster_valid = cutlass.min(
+        cutlass.max(pair_valid - Int32(half * cluster_tile_m), Int32(0)), Int32(cluster_tile_m)
+    )
+    cta_in_cluster = work_tile.tile_m_idx % Int32(cluster_m)
+    half_cta_valid = cutlass.min(
+        cutlass.max(half_cluster_valid - cta_in_cluster * Int32(cta_tile_m), Int32(0)), Int32(cta_tile_m)
+    )
+    return NonSwapAbFc12WorkTileInfo(
+        expert_idx=work_tile.expert_idx,
+        tile_m_idx=work_tile.tile_m_idx + Int32(half * cluster_m),
+        tile_n_idx=work_tile.tile_n_idx,
+        cumulative_data_physical_row=work_tile.cumulative_data_physical_row,
+        cumulative_sf_physical_row=work_tile.cumulative_sf_physical_row,
+        cumulative_token_block_count=work_tile.cumulative_token_block_count,
+        valid_tokens_in_cta_cluster_tile=(half_cta_valid << Int32(16)) | half_cluster_valid,
+        phase_and_flags=work_tile.phase_and_flags,
+    )
 
 
 __all__ = [
@@ -1226,9 +1550,14 @@ __all__ = [
     "SwapAbFc12WorkTileInfo",
     "create_fc12_task_mapping_state",
     "create_phase_interleaved_fc12_mapping_state",
+    "dfc1_pair_half_tile",
     "make_fc12_done_tile",
+    "map_dfc1_pair_work_id",
     "map_fc12_linear_work_id",
     "map_phase_interleaved_fc12_work_id",
     "peek_ready_bit",
+    "cursor_owner_blocks",
+    "reset_phase_interleaved_cursors_for_owner",
     "resolve_phase_interleaved_fc1_claim_target",
+    "rewind_fc12_mapping_cursor",
 ]

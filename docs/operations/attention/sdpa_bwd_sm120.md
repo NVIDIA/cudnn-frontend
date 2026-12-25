@@ -13,15 +13,18 @@ schedule. Consumes the forward activations (`Q/K/V/O`), the loss gradient
 Two integration surfaces are provided:
 
 * a standalone wrapper (documented below), `cudnn.sdpa_bwd_wrapper_dsl_sm120`, and
-* a FROST engine (`sdpa_bwd_sm120`, see `cudnn.sdpa.bwd.engines`) that serves
-  single-node `sdpa_backward()` graphs built with `cudnn.pygraph`. It is a
-  default candidate ranked behind the backend, so the default dispatch uses it
-  when the backend declines a graph; select it explicitly from the ranked plan
-  list (`graph.plans` / `graph.select_plan(i)`), or set
-  `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1` to rank it first.
+* FROST engines (see `cudnn.sdpa.bwd.engines`) that serve single-node
+  `sdpa_backward()` graphs built with `cudnn.pygraph`:
+  `sdpa_bwd_sm120_f16_fused` runs dense graphs with D_QK and D_V up to 256 on the fused
+  kernel, and `sdpa_bwd_sm120_f16_two_subgroup` runs packed (THD) graphs and
+  every graph with D_QK or D_V above 256 on the SM80 two-subgroup kernel compiled for SM120. Both
+  are default candidates ranked behind the backend, so the default dispatch
+  uses them when the backend declines a graph; select one explicitly from the
+  ranked plan list (`graph.plans` / `graph.select_plan(i)`), or set
+  `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1` to rank them first.
 
 The kernels live in `python/cudnn/sdpa/bwd/kernels/sm120/`: the fused five-GEMM
-main kernel and its per-shape `compile()` in `bprop_f16.py`, the SM120-only
+main kernel and its per-shape `compile()` in `f16_fused/kernel.py`, the SM120-only
 rest of the launch chain (the det_2kernel dQ GEMM, the dQ / dBias convert
 kernels) in `bprop_chain_f16.py`, and the shared warp-level primitives in
 `_common.py`. The arch-neutral chain kernels (`dot` preprocess, the GQA
@@ -296,7 +299,13 @@ only the unused relay operand remains in the kernel ABI.
 - Dtypes: FP16 / BF16 (LSE fp32)
 - Head dims: 32/64/128/192/256 natively; any other multiple of 8 up to 256
   computes on the next supported size, in place through the TMA zero-fill
-  envelope. Rectangular `d_qk >= d_v` (MLA, e.g. 192/128) is supported.
+  envelope. Rectangular pairs are supported: `d_qk >= d_v` (MLA, e.g. 192/128) on its own geometry, and `d_v > d_qk`
+  on the equal geometry of the value width.
+  Graphs with `d_qk` or `d_v` above 256 (`d_qk <= 576`, `d_v <= 512`, in either
+  order), dense or THD, run the two-subgroup kernel on 16 x 16 tiles, without a bias, `dBias`, sink or
+  `dSink_token` operand.
+- `attn_scale`: any finite value, zero and negative included. A scale of zero or below compiles its own kernel
+  variant: a plan compiled for a positive scale raises `ValueError` for a `scale_softmax <= 0` passed to `execute()`.
 - Masks: none, causal (top-left or bottom-right), right-band-widened causal
   (`diagonal_band_right_bound` > 0, the causal diagonal shifted right by a
   compile-time R), sliding window (left-window offset, with or without
@@ -319,7 +328,11 @@ only the unused relay operand remains in the kernel ABI.
   requested. An fp32 `dBias` output is
   that accumulator itself (no extra workspace, no convert kernel); an
   io-dtype output adds the `dbias_cvt` cast.
-- No dropout / ALiBi / softcap / THD
+- THD (packed / ragged), on SM120 and SM121: eight-aligned `d_qk` and `d_v`
+  up to 256 in either order, GQA/MQA, causal in either alignment, and sliding
+  windows, with or without deterministic mode; not with an attention sink / dSink or a bias.
+  Above `d_qk` 256 a THD graph also runs with or without deterministic mode.
+- No dropout / ALiBi / softcap
 - Workspace (carved from the caller's buffer): fp32 `delta` scratch, plus
   fp32 `dq_accum` and int32 relay-counter storage (non-deterministic and
   relay-deterministic modes) or the io-dtype `B·H_q·S_q·S_kv_r128` dS buffer

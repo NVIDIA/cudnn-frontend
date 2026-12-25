@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import importlib
 import inspect
 import sys
 import time
@@ -27,6 +28,7 @@ from moe_ep.moe_ep_distributed_workers import (
 from moe_ep.moe_ep_test_support import (
     _assert_matches_reference,
     _forward_config,
+    _join_spawned_with_deadline,
     _make_forward_case,
     _moe_ep_config,
     _naive_reference,
@@ -34,6 +36,7 @@ from moe_ep.moe_ep_test_support import (
     _reference_forward,
     _replay_cuda_graph,
     _require_distributed_sm107,
+    _run_isolated,
     _sm107_device,
     _stress_backend_reuse,
     make_forward_inputs,
@@ -127,6 +130,7 @@ def _inference_overflow_error_mode_worker(graph_mode: bool = False) -> None:
 # Public API, capability, layout, and workspace contracts.
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("physical_capacity", "logical_limit"),
@@ -163,6 +167,7 @@ def test_reverse_capacity_preserves_the_prescribed_physical_pool(
     assert config.max_recv_size_per_rank == logical_limit
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_reverse_capacity_preserves_overprovisioned_physical_pool():
     from cudnn import MoeEp
@@ -185,6 +190,7 @@ def test_reverse_capacity_preserves_overprovisioned_physical_pool():
     assert config.max_recv_size_per_rank == 10
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("drop_on_overflow", [False, True])
 def test_inference_kernel_transport_always_uses_safe_drop(drop_on_overflow):
@@ -202,6 +208,7 @@ def test_inference_kernel_transport_always_uses_safe_drop(drop_on_overflow):
     assert config.kernel_drop_on_overflow is True
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_overflow_policy_honors_drop_mode(monkeypatch):
     from cudnn.moe_ep._megamoe_backend.mxfp8._overflow import (
@@ -234,6 +241,7 @@ def test_overflow_policy_honors_drop_mode(monkeypatch):
     assert assertions == [(False, "overflow")]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_receive_capacity_is_static_with_operation_scoped_logical_limits():
     from cudnn import MoeEp
@@ -264,6 +272,7 @@ def test_receive_capacity_is_static_with_operation_scoped_logical_limits():
         assert training.max_recv_size_per_rank == 10
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_explicit_pool_resolves_each_padding_domain_independently():
     from cudnn import MoeEp
@@ -292,6 +301,7 @@ def test_explicit_pool_resolves_each_padding_domain_independently():
     assert training.max_recv_size_per_rank == 10
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("physical_capacity", (127, 129))
 def test_reverse_capacity_rejects_misaligned_physical_pool(physical_capacity):
@@ -306,6 +316,7 @@ def test_reverse_capacity_rejects_misaligned_physical_pool(physical_capacity):
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_physical_pool_rejects_values_outside_kernel_index_range():
     from cudnn import MoeEpParallelConfig
@@ -314,6 +325,7 @@ def test_physical_pool_rejects_values_outside_kernel_index_range():
         MoeEpParallelConfig(physical_recv_pool_rows=1 << 31)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_legacy_public_receive_capacity_name_is_not_an_alias():
     from cudnn import MoeEpParallelConfig
@@ -322,6 +334,7 @@ def test_legacy_public_receive_capacity_name_is_not_an_alias():
         MoeEpParallelConfig(max_recv_size_per_rank=128)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_upstream_receive_capacity_applies_per_expert_padding():
     from cudnn.moe_ep._megamoe_backend.cutedsl_src.communication.nvlink_domain.token_comm_deterministic import (
@@ -342,6 +355,7 @@ def test_upstream_receive_capacity_applies_per_expert_padding():
     assert capacity.padded_route_count == 256
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("logical_limit", (1, 2, 129, 257, 512))
 def test_frontend_padding_formula_matches_vendored_upstream(logical_limit):
@@ -365,6 +379,7 @@ def test_frontend_padding_formula_matches_vendored_upstream(logical_limit):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_upstream_receive_capacity_restores_topology_clamp():
     from cudnn.moe_ep._megamoe_backend.cutedsl_src.communication.nvlink_domain.token_comm_deterministic import (
@@ -385,6 +400,7 @@ def test_upstream_receive_capacity_restores_topology_clamp():
     assert capacity.padded_route_count == 256
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_router_uses_independent_exact_physical_data_capacity():
     from cudnn.moe_ep._megamoe_backend.cutedsl_src.api import (
@@ -422,13 +438,50 @@ def test_router_uses_independent_exact_physical_data_capacity():
     assert exact_router.logical_route_capacity == 10
     assert exact_router.worst_case_token_count == 384
 
+    # A capped non-BI pool keeps the logical overflow policy even when
+    # the actual distribution of expert counts fits the physical rows.
+    capped = {**problem, "max_recv_size_per_rank": 2, "data_token_capacity": 384}
+    router = _MetadataPushRouter(ProblemDesc(capped), ImplDesc(implementation))
+    assert router.capped_receive
+    assert router.logical_route_capacity == 2
+    assert router.worst_case_token_count == 384
     with pytest.raises(ValueError, match="must cover the padded logical"):
-        _MetadataPushRouter(
-            ProblemDesc({**problem, "data_token_capacity": 128}),
-            ImplDesc(implementation),
-        )
+        _MetadataPushRouter(ProblemDesc({**capped, "data_token_capacity": 128}), ImplDesc(implementation))
+    with pytest.raises(ValueError, match="batch_invariant"):
+        _MetadataPushRouter(ProblemDesc({**capped, "batch_invariant": True}), ImplDesc(implementation))
+    with pytest.raises(ValueError, match="batch_invariant"):
+        _MetadataPushRouter(ProblemDesc({**problem, "batch_invariant": True, "data_token_capacity": 128}), ImplDesc(implementation))
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("module_name", "class_name"),
+    [
+        ("rubin.training.mega.fwd_glu.glu_mxfp8_mega_moe_kernel", "Sm107MegaMoEMxfp8GluKernel"),
+        ("rubin.training.mega.bwd_dglu.dglu_mxfp8_mega_moe_kernel", "Sm107MegaMoEMxfp8DgluKernel"),
+        ("blackwell.training.mega.fwd_glu.glu_mxfp8_mega_moe_kernel", "Sm100MegaMoEMxfp8GluKernel"),
+        ("blackwell.training.mega.bwd_dglu.dglu_mxfp8_mega_moe_kernel", "Sm100MegaMoEMxfp8DgluKernel"),
+    ],
+)
+def test_vendored_mega_kernels_support_data_token_capacity(module_name, class_name):
+    # Both architectures need the exact physical pool in forward and backward.
+    from cudnn.moe_ep._megamoe_backend.mxfp8._cutedsl import (
+        require_megamoe_cutedsl,
+    )
+
+    try:
+        require_megamoe_cutedsl()
+    except RuntimeError as error:
+        pytest.skip(str(error))
+    module = importlib.import_module(f"cudnn.moe_ep._megamoe_backend.cutedsl_src.kernel_src.{module_name}")
+    kernel_class = getattr(module, class_name)
+
+    assert "data_token_capacity" in inspect.signature(kernel_class.from_kwargs).parameters
+    assert "data_token_capacity" in kernel_class.problem_desc_require()
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("validation_mode", ["strict", "trusted"])
 def test_moe_ep_accepts_validation_modes(validation_mode):
@@ -438,6 +491,7 @@ def test_moe_ep_accepts_validation_modes(validation_mode):
         assert op.validation_mode == validation_mode
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_strict_expert_id_validation_requires_dense_routes():
     from cudnn import MoeEp
@@ -458,6 +512,7 @@ def test_strict_expert_id_validation_requires_dense_routes():
             )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("validation_mode", [None, True, "fast"])
 def test_moe_ep_rejects_invalid_validation_mode(validation_mode):
@@ -472,6 +527,7 @@ def test_moe_ep_rejects_invalid_validation_mode(validation_mode):
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_moe_ep_constructor_is_config_only():
     from cudnn import MoeEp, MoeEpDataPathConfig
@@ -485,6 +541,7 @@ def test_moe_ep_constructor_is_config_only():
         MoeEpDataPathConfig(fc1_weight_layout="gate_then_up")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_moe_ep_config_defaults_are_frozen_and_phase_independent():
     from cudnn import (
@@ -548,6 +605,7 @@ def test_moe_ep_config_defaults_are_frozen_and_phase_independent():
             assert not hasattr(op, legacy_name)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_dgrad_optimization_public_contract_and_phase_scope():
     from cudnn import MoeEpTuningConfig
@@ -556,11 +614,11 @@ def test_dgrad_optimization_public_contract_and_phase_scope():
     assert baseline.dgrad_optimization == "baseline"
 
     ds3_default = MoeEpTuningConfig(
-        dgrad_optimization="ds3_ep4_v1",
+        dgrad_optimization="ds3_ep4_pattern",
     )
     ds3_explicit = MoeEpTuningConfig(
         epi_flag_batch=(4, 2),
-        dgrad_optimization="ds3_ep4_v1",
+        dgrad_optimization="ds3_ep4_pattern",
     )
     assert ds3_default == ds3_explicit
     assert ds3_default.epi_flag_batch == (4, 2)
@@ -573,12 +631,11 @@ def test_dgrad_optimization_public_contract_and_phase_scope():
         {"epi_flag_batch": (2, 2)},
         {"token_in_flag_batch": 2},
         {"group_hint": 64},
-        {"reduce_topk_in_kernel": True},
     )
     for overrides in invalid_ds3:
-        with pytest.raises(ValueError, match="ds3_ep4_v1"):
+        with pytest.raises(ValueError, match="ds3_ep4_pattern"):
             MoeEpTuningConfig(
-                dgrad_optimization="ds3_ep4_v1",
+                dgrad_optimization="ds3_ep4_pattern",
                 **overrides,
             )
 
@@ -600,15 +657,61 @@ def test_dgrad_optimization_public_contract_and_phase_scope():
     assert config.training_backward_tuning is rolling
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
-def test_dgrad_profile_versions_kernel_fingerprint_metadata():
+def test_forward_kernel_tuning_public_contract_and_phase_scope():
+    from cudnn import MoeEpTuningConfig
+
+    baseline = MoeEpTuningConfig()
+    assert (baseline.scheduling, baseline.fc2_bulk_store, baseline.mixed_cga) == ("static", "off", False)
+
+    for scheduling in ("static", "atomic", "phase_interleave"):
+        assert MoeEpTuningConfig(scheduling=scheduling).scheduling == scheduling
+    for fc2_bulk_store in ("off", "auto", 1, 2, 4, 8):
+        assert MoeEpTuningConfig(fc2_bulk_store=fc2_bulk_store).fc2_bulk_store == fc2_bulk_store
+    assert MoeEpTuningConfig(mixed_cga=True).mixed_cga is True
+
+    with pytest.raises(ValueError, match="scheduling must be one of"):
+        MoeEpTuningConfig(scheduling="cluster_launch_control")
+    # bool is an int subclass: True must not alias a one-stage bulk store.
+    for invalid in (True, False, 0, 3, 16, "on", None, 2.0):
+        with pytest.raises(ValueError, match="fc2_bulk_store must be one of"):
+            MoeEpTuningConfig(fc2_bulk_store=invalid)
+    with pytest.raises(ValueError, match="mixed_cga must be a bool"):
+        MoeEpTuningConfig(mixed_cga=1)
+
+    # The DS3 backward preset is unaffected by the forward-kernel fields.
+    assert MoeEpTuningConfig(dgrad_optimization="ds3_ep4_pattern").epi_flag_batch == (4, 2)
+
+    forward_knobs = (
+        {"scheduling": "atomic"},
+        {"scheduling": "phase_interleave"},
+        {"fc2_bulk_store": "auto"},
+        {"fc2_bulk_store": 8},
+        {"mixed_cga": True},
+    )
+    for overrides in forward_knobs:
+        tuning = MoeEpTuningConfig(**overrides)
+        for phase in ("inference_tuning", "training_forward_tuning"):
+            config = _moe_ep_config(**_forward_config(), **{phase: tuning})
+            assert getattr(config, phase) is tuning
+        with pytest.raises(ValueError, match="training_backward_tuning does not support"):
+            _moe_ep_config(**_forward_config(), training_backward_tuning=tuning)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_kernel_fingerprint_distinguishes_blackwell_targets():
     from cudnn.moe_ep._megamoe_backend.mxfp8._fingerprint import (
         FINGERPRINT_SCHEMA_VERSION,
+        kernel_identity_sha256,
     )
 
-    assert FINGERPRINT_SCHEMA_VERSION == 3
+    assert FINGERPRINT_SCHEMA_VERSION == 4
+    assert kernel_identity_sha256({"architecture": [10, 0]}) != kernel_identity_sha256({"architecture": [10, 3]})
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_gate_up_clamp_is_canonicalized_in_public_config():
     import math
@@ -859,6 +962,11 @@ def test_nondefault_inference_tuning_reuses_runtime_workspace():
             4,
             64,
             False,
+            None,
+            "static",
+            "grouped",
+            (2, 1, 1),
+            None,
         )
 
     _assert_matches_reference(first, expected)
@@ -915,6 +1023,26 @@ def test_gate_up_clamp_matches_moe_ep_reference():
             torch.int64,
             torch.float32,
             id="topk2-h128-i256-int64-fp32",
+        ),
+        pytest.param(
+            4,
+            1,
+            128,
+            256,
+            3,
+            torch.int64,
+            torch.float32,
+            id="topk3-single-token-vector-tail-int64-fp32",
+        ),
+        pytest.param(
+            4,
+            3,
+            128,
+            256,
+            3,
+            torch.int32,
+            torch.float32,
+            id="topk3-vector-tail-int32-fp32",
         ),
         pytest.param(
             4,
@@ -1040,6 +1168,7 @@ def test_single_gpu_stress_and_cuda_graph_replay(combine_format, capacity):
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_forward_mxfp8_combine_is_direct_fp32():
     generator = torch.Generator().manual_seed(20260819)
@@ -1091,6 +1220,128 @@ def test_mxfp8_forward_multi_gpu_matches_reference(
     )
 
 
+_FORWARD_TUNING_CASES = {
+    "bulk-auto-bf16": ({"fc2_bulk_store": "auto"}, "bf16"),
+    "bulk-auto-mxfp8": ({"fc2_bulk_store": "auto"}, "mxfp8"),
+    "bulk-4-epi": ({"fc2_bulk_store": 4}, "bf16"),
+    "bulk-8-dispatch": ({"fc2_bulk_store": 8, "token_back_mode": "standalone_warps"}, "bf16"),
+    "atomic": ({"scheduling": "atomic"}, "bf16"),
+    "phase-mixed-bulk": ({"scheduling": "phase_interleave", "mixed_cga": True, "fc2_bulk_store": "auto"}, "bf16"),
+    # atomic and phase_interleave switch token-back to atomic-counter claiming; standalone warps then claim that way too.
+    "atomic-standalone": ({"scheduling": "atomic", "token_back_mode": "standalone_warps"}, "bf16"),
+    "phase-mixed-standalone": (
+        {"scheduling": "phase_interleave", "mixed_cga": True, "token_back_mode": "standalone_warps"},
+        "bf16",
+    ),
+}
+
+
+def _forward_tuning_inference_worker(case_name: str) -> None:
+    from cudnn import MoeEp, MoeEpTuningConfig
+
+    tuning_kwargs, combine_format = _FORWARD_TUNING_CASES[case_name]
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    hidden = 256  # FC2 bulk stores need whole 256-column FC2 tiles.
+    args = _make_forward_case(
+        device,
+        experts=2,
+        tokens=5,
+        hidden=hidden,
+        intermediate=256,
+        top_k=2,
+        index_dtype=torch.int32,
+        weight_dtype=torch.float32,
+    )
+    config = _forward_config(hidden_size=hidden, combine_format=combine_format)
+    expected = _reference_forward(args, **config)
+    original_topk_idx = args[3].clone()
+    alternate_topk_idx = original_topk_idx.flip(1).contiguous()
+    alternate_expected = _reference_forward((*args[:3], alternate_topk_idx, args[4]), **config)
+
+    with MoeEp(_moe_ep_config(**config)) as op:
+        default_output = op(*args).clone()
+        torch.cuda.synchronize(device)
+
+    tuning = MoeEpTuningConfig(**tuning_kwargs)
+    with MoeEp(_moe_ep_config(**config, inference_tuning=tuning)) as op:
+        outputs = [op(*args).clone() for _ in range(2)]
+        torch.cuda.synchronize(device)
+        for output in outputs:
+            _assert_matches_reference(output, expected)
+            # Tuning changes scheduling and transport only: raw bytes match the default.
+            assert torch.equal(output.view(torch.int16), default_output.view(torch.int16))
+        prepared = op._execution_state.backend._prepared_kernel
+        expected_cluster = (4, 1, 1) if tuning.mixed_cga else (2, 1, 1)
+        assert prepared.config.cluster_shape_mnk == expected_cluster
+        _replay_cuda_graph(
+            op,
+            args,
+            original_topk_idx,
+            expected,
+            device,
+            alternate_topk_idx=alternate_topk_idx,
+            alternate_expected=alternate_expected,
+        )
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("case_name", sorted(_FORWARD_TUNING_CASES))
+def test_forward_kernel_tuning_inference_matches_reference_and_replays(case_name):
+    _sm107_device()
+    _run_isolated(
+        _forward_tuning_inference_worker,
+        (case_name,),
+        what=f"inference forward tuning case {case_name}",
+    )
+
+
+_MIXED_CGA_INFERENCE_TUNINGS = {
+    "mixed": {"mixed_cga": True},
+    "mixed-phase-bulk": {"mixed_cga": True, "scheduling": "phase_interleave", "fc2_bulk_store": "auto"},
+    "mixed-phase-standalone": {"mixed_cga": True, "scheduling": "phase_interleave", "token_back_mode": "standalone_warps"},
+}
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+# EP4 covers EP2's single-node transport; the multi-node cases cover EP8 and above.
+@pytest.mark.parametrize("world_size", [4])
+@pytest.mark.parametrize("tuning_name", sorted(_MIXED_CGA_INFERENCE_TUNINGS))
+def test_mxfp8_forward_multi_gpu_mixed_cga_matches_reference(world_size, tuning_name, tmp_path):
+    """Mixed-CGA acceptance G1: upstream CI covers mixed CGA only at EP1."""
+
+    _require_distributed_sm107(world_size)
+    os.environ.setdefault("NVIDIA_IMEX_CHANNELS", "0")
+    init_file = tmp_path / f"mixed_cga_{tuning_name}_ep{world_size}.init"
+    context = mp.spawn(
+        _distributed_output_worker,
+        args=(world_size, str(init_file), "bf16", 256, _MIXED_CGA_INFERENCE_TUNINGS[tuning_name]),
+        nprocs=world_size,
+        join=False,
+    )
+    _join_spawned_with_deadline(context, what=f"EP{world_size} mixed-CGA inference {tuning_name}")
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+# EP4 covers EP2's single-node transport; the multi-node cases cover EP8 and above.
+@pytest.mark.parametrize("world_size", [4])
+@pytest.mark.parametrize("token_back_mode", ["epi_warps", "standalone_warps"])
+def test_mxfp8_forward_multi_gpu_fc2_bulk_store_matches_reference(world_size, token_back_mode, tmp_path):
+    _require_distributed_sm107(world_size)
+    os.environ.setdefault("NVIDIA_IMEX_CHANNELS", "0")
+    init_file = tmp_path / f"fc2_bulk_{token_back_mode}_ep{world_size}.init"
+    context = mp.spawn(
+        _distributed_output_worker,
+        args=(world_size, str(init_file), "bf16", 256, {"fc2_bulk_store": "auto", "token_back_mode": token_back_mode}),
+        nprocs=world_size,
+        join=False,
+    )
+    _join_spawned_with_deadline(context, what=f"EP{world_size} FC2 bulk-store inference {token_back_mode}")
+
+
 @pytest.mark.L1
 @pytest.mark.gpu_exclusive
 @pytest.mark.parametrize("world_size", [2, 4])
@@ -1127,17 +1378,19 @@ def test_inference_ep_asymmetric_overflow_policy(
 
 @pytest.mark.L1
 @pytest.mark.gpu_exclusive
-def test_inference_ep2_rejects_overflow_policy_mismatch(tmp_path):
+@pytest.mark.parametrize("mismatch", ["drop_on_overflow", "forward_tuning", "combine_format", "bi_format"])
+def test_inference_ep2_rejects_overflow_policy_mismatch(tmp_path, mismatch):
     world_size = 2
     _require_distributed_sm107(world_size)
     os.environ.setdefault("NVIDIA_IMEX_CHANNELS", "0")
     init_file = tmp_path / "overflow_policy_mismatch.init"
-    mp.spawn(
+    workers = mp.spawn(
         _distributed_inference_policy_mismatch_worker,
-        args=(world_size, str(init_file)),
+        args=(world_size, str(init_file), mismatch),
         nprocs=world_size,
-        join=True,
+        join=False,
     )
+    _join_spawned_with_deadline(workers, timeout_seconds=180, what=f"EP2 inference {mismatch} mismatch")
 
 
 @pytest.mark.L1
@@ -1185,10 +1438,11 @@ def test_plain_tensor_staging_matches_logical_mxfp8_quantization():
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
-    import cudnn.moe_ep._megamoe_backend.mxfp8._adapter as adapter_module
     from cudnn import MoeEp
+    from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
     from cudnn.moe_ep._megamoe_backend._workspace import (
         WorkspaceRequirements,
         padded_mxfp8_scale_columns,
@@ -1203,6 +1457,7 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
     assert padded_mxfp8_scale_columns(640) == 32
 
     with MoeEp(_moe_ep_config(**_forward_config())) as op:
+        config = Mxfp8KernelConfig.for_inference(op._execution_state.resolved_config, launch_cluster_count=1)
         requirements = WorkspaceRequirements.for_mxfp8(
             op._execution_state.resolved_config,
             kernel_local_workspace_bytes=128,
@@ -1221,6 +1476,7 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
         "output_data": torch.empty(capacity * hidden * 2, dtype=torch.uint8),
         "kernel_shared_workspace": torch.empty(128, dtype=torch.uint8),
     }
+    symmetric["output_data"].fill_(0xAB)
     local = {
         "topk_idx": torch.empty(capacity * top_k * 4, dtype=torch.uint8),
         "overflow_flag": torch.empty(4, dtype=torch.uint8),
@@ -1229,22 +1485,10 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
     }
     request = SimpleNamespace(
         token_count=1,
-        activation=object(),
-        topk_idx=torch.zeros((1, top_k), dtype=torch.int32),
+        activation=quantize_mxfp8(torch.zeros((1, hidden))),
+        topk_idx=torch.arange(top_k, dtype=torch.int64).view(1, top_k),
+        expert_ids_checked=False,
         topk_weights=torch.ones((1, top_k), dtype=torch.float32),
-    )
-    staged_activation = SimpleNamespace(
-        data=torch.zeros((1, hidden), dtype=torch.float8_e4m3fn),
-        scale=torch.zeros((1, hidden // 32), dtype=torch.float8_e8m0fnu),
-    )
-    config = SimpleNamespace(
-        max_tokens_per_rank=capacity,
-        hidden=hidden,
-        top_k=top_k,
-        generate_c=False,
-        enable_col_quant=False,
-        fc2_in_kernel_topk_reduce=True,
-        combine_format="bf16",
     )
     resources = SimpleNamespace(
         workspace=SimpleNamespace(symmetric=symmetric, local=local),
@@ -1253,8 +1497,9 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
     from cudnn import MoeEpFc1WeightLayout
 
     adapter = Mxfp8InputAdapter(MoeEpFc1WeightLayout.GATE_THEN_UP)
-    monkeypatch.setattr(adapter_module, "_as_mxfp8", lambda _: staged_activation)
     monkeypatch.setattr(adapter, "_prepare_weights", lambda *_: weights)
+    # Staging a trusted Int64 route must not read device values back to the host.
+    monkeypatch.setattr(torch.Tensor, "item", lambda self: pytest.fail("unexpected scalar read"))
 
     launch = adapter.stage(
         request,
@@ -1262,21 +1507,25 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
         config,
         local_workspace_zero_bytes=0,
         shared_workspace_zero_bytes=0,
-        pre_reduced_activation_offset=None,
-        pre_reduced_activation_bytes_per_token=0,
+        pre_reduced_activation_offset=0,
+        pre_reduced_activation_bytes_per_token=top_k * hidden * 2,
         pre_reduced_activation_sf_offset=None,
         pre_reduced_activation_sf_bytes_per_token=0,
         col_quant_data_rows=0,
         col_quant_sf_elements=0,
     )
 
+    assert torch.equal(launch.topk_indices[:1], request.topk_idx.int())
     assert launch.activation_sf.shape == (capacity, 16)
     assert launch.activation_sf.data_ptr() == symmetric["activation_scale"].data_ptr()
     assert launch.overflow_ok is not None
     assert launch.overflow_ok.dtype is torch.bool
     assert launch.overflow_ok.data_ptr() == local["overflow_ok"].data_ptr()
+    # The standalone top-k reduction writes the output itself: staging leaves output_data untouched.
+    assert (symmetric["output_data"] == 0xAB).all()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_column_requant_workspace_is_allocated_only_when_enabled():
     from cudnn import MoeEp
@@ -1316,6 +1565,7 @@ def test_column_requant_workspace_is_allocated_only_when_enabled():
 # Reference and quantization self-checks.
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "intermediate_format",
@@ -1362,6 +1612,119 @@ def test_reference_mxfp8_inputs_bf16_combine_matches_naive(
 # Host-side EP topology and runtime bootstrap.
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_e5m2_operand_format_contract():
+    from cudnn import MoeFormat as PublicFormat
+    from cudnn.moe_ep._config import resolve_moe_ep_config
+    from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
+
+    base = _moe_ep_config(**_forward_config())
+    e5_data_path = replace(base.data_path, operand_format=PublicFormat.MXFP8_E5M2)
+    with pytest.raises(ValueError, match="batch_invariant=True"):
+        replace(base, data_path=e5_data_path)
+    with pytest.raises(ValueError, match="BF16 combine_format"):
+        replace(base, data_path=replace(e5_data_path, combine_format=PublicFormat.MXFP8), batch_invariant=True)
+    for field in ("combine_format", "output_format"):
+        with pytest.raises(ValueError, match="only as an operand_format"):
+            replace(base.data_path, **{field: PublicFormat.MXFP8_E5M2})
+
+    e4 = resolve_moe_ep_config(replace(base, batch_invariant=True))
+    e5_public = replace(base, data_path=e5_data_path, batch_invariant=True)
+    e5 = resolve_moe_ep_config(e5_public)
+    # Rollout can select E5M2 independently of an unused training backward profile.
+    rolling = replace(e5_public, training_backward_tuning=replace(base.training_backward_tuning, dgrad_optimization="rolling"))
+    assert Mxfp8KernelConfig.for_inference(resolve_moe_ep_config(rolling), launch_cluster_count=1) == Mxfp8KernelConfig.for_inference(
+        e5, launch_cluster_count=1
+    )
+    for build in (Mxfp8KernelConfig.for_inference, Mxfp8KernelConfig.for_training_forward, Mxfp8KernelConfig.for_training_backward):
+        old = build(e4, launch_cluster_count=1)
+        new = build(e5, launch_cluster_count=1)
+        assert new.effective_config()["operand_format"] == "mxfp8_e5m2"
+        assert old.compile_key(torch.device("cuda:0"), (10, 7), ()) != new.compile_key(torch.device("cuda:0"), (10, 7), ())
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_batch_invariant_forward_kernel_selection():
+    from cudnn import MoeEp, MoeEpTuningConfig
+    from cudnn.moe_ep._config import resolve_moe_ep_config
+    from cudnn.moe_ep._megamoe_backend._capability import validate_config
+    from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
+
+    base = _moe_ep_config(**_forward_config())
+    assert base.batch_invariant is False
+    with pytest.raises(ValueError, match="batch_invariant"):
+        replace(base, batch_invariant=1)
+    exact = replace(base, batch_invariant=True, training_forward_tuning=MoeEpTuningConfig(epi_flag_batch=(4, 2)))
+    with MoeEp(exact) as op:
+        assert op.batch_invariant is True
+
+    ordinary = resolve_moe_ep_config(base)
+    resolved = resolve_moe_ep_config(exact)
+    validate_config(resolved)
+    compile_args = (torch.device("cuda:0"), (10, 7), ())
+    for make_config in (Mxfp8KernelConfig.for_inference, Mxfp8KernelConfig.for_training_forward):
+        cfg = make_config(resolved, launch_cluster_count=64)
+        assert cfg.effective_config()["batch_invariant"] is True
+        assert cfg.group_hint == cfg.launch_cluster_count
+        assert cfg.compile_key(*compile_args) != replace(cfg, batch_invariant=False).compile_key(*compile_args)
+    assert Mxfp8KernelConfig.for_training_backward(resolved, launch_cluster_count=64) == Mxfp8KernelConfig.for_training_backward(
+        ordinary, launch_cluster_count=64
+    )
+
+    hint = replace(exact, inference_tuning=MoeEpTuningConfig(group_hint=64))
+    assert Mxfp8KernelConfig.for_inference(resolve_moe_ep_config(hint), launch_cluster_count=64).group_hint == 64
+    with pytest.raises(ValueError, match="batch_invariant requires group_hint"):
+        Mxfp8KernelConfig.for_inference(resolve_moe_ep_config(hint), launch_cluster_count=32)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "overrides,field",
+    [
+        ({"combine_format": "mxfp8"}, "combine_format"),
+        ({"token_padding_size": 256}, "token_padding_size"),
+        ({"sf_padding_size": 256}, "sf_padding_size"),
+        ({"max_tokens_per_rank": 129, "physical_recv_pool_rows": 256}, "physical_recv_pool_rows"),
+    ],
+)
+def test_batch_invariant_rejects_incompatible_data_path(overrides, field):
+    from cudnn.moe_ep._config import resolve_moe_ep_config
+    from cudnn.moe_ep._megamoe_backend._capability import validate_config
+
+    public = _moe_ep_config(**_forward_config(**overrides))
+    validate_config(resolve_moe_ep_config(public))
+    with pytest.raises((ValueError, NotImplementedError), match=field):
+        validate_config(resolve_moe_ep_config(replace(public, batch_invariant=True)))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("phase", ["inference_tuning", "training_forward_tuning"])
+@pytest.mark.parametrize(
+    "knob,value",
+    [
+        ("scheduling", "atomic"),
+        ("mixed_cga", True),
+        ("token_back_mode", "standalone_warps"),
+        ("token_in_flag_batch", 2),
+        ("fc2_bulk_store", "auto"),
+        ("epi_flag_batch", (2, 2)),
+    ],
+)
+def test_batch_invariant_rejects_incompatible_forward_tuning(phase, knob, value):
+    from cudnn import MoeEpTuningConfig
+    from cudnn.moe_ep._config import resolve_moe_ep_config
+    from cudnn.moe_ep._megamoe_backend._capability import validate_config
+
+    public = _moe_ep_config(**_forward_config(**{phase: MoeEpTuningConfig(**{knob: value})}))
+    with pytest.raises(NotImplementedError, match=rf"{phase}\.{knob}"):
+        validate_config(resolve_moe_ep_config(replace(public, batch_invariant=True)))
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_megamoe_capability_and_kernel_config_accept_ep_above_16():
     from cudnn import MoeEp
@@ -1396,6 +1759,253 @@ def test_megamoe_capability_and_kernel_config_accept_ep_above_16():
     assert config.topology.ep_rank == 31
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_megamoe_capability_bounds_tokens_by_routing_metadata():
+    from cudnn import MoeEp
+    from cudnn.moe_ep._megamoe_backend._capability import (
+        _MAX_TOKENS_PER_RANK,
+        validate_config,
+    )
+    from cudnn.moe_ep._megamoe_backend.cutedsl_src.communication.token_protocol import (
+        TokenSrcMetadata,
+    )
+
+    # The capability bound mirrors the vendored record's 16-bit token field.
+    assert _MAX_TOKENS_PER_RANK == TokenSrcMetadata.MAX_TOKENS
+
+    with MoeEp(_moe_ep_config(**_forward_config())) as op:
+        resolved = op._execution_state.resolved_config
+
+    def with_max_tokens(max_tokens_per_rank):
+        public = resolved.public_config
+        parallel = replace(public.parallel, max_tokens_per_rank=max_tokens_per_rank)
+        return replace(resolved, public_config=replace(public, parallel=parallel))
+
+    validate_config(with_max_tokens(_MAX_TOKENS_PER_RANK))
+    with pytest.raises(NotImplementedError, match=f"max_tokens_per_rank must be <= {_MAX_TOKENS_PER_RANK}"):
+        validate_config(with_max_tokens(_MAX_TOKENS_PER_RANK + 1))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_megamoe_capability_bounds_ep_size_by_routing_metadata():
+    from cudnn import MoeEp
+    from cudnn.moe_ep._megamoe_backend._capability import (
+        _MAX_EP_SIZE,
+        validate_config,
+    )
+    from cudnn.moe_ep._megamoe_backend.cutedsl_src.communication.token_protocol import (
+        TokenSrcMetadata,
+    )
+
+    # The capability bound mirrors the vendored record's 8-bit rank field.
+    assert _MAX_EP_SIZE == TokenSrcMetadata.MAX_RANKS
+
+    with MoeEp(_moe_ep_config(**_forward_config())) as op:
+        resolved = op._execution_state.resolved_config
+
+    def with_ep_size(ep_size):
+        return replace(
+            resolved,
+            public_config=replace(
+                resolved.public_config,
+                model=replace(resolved.public_config.model, num_experts=ep_size),
+            ),
+            topology=replace(
+                resolved.topology,
+                experts_per_rank=1,
+                ep_size=ep_size,
+                ep_rank=ep_size - 1,
+                ep_global_ranks=tuple(range(ep_size)),
+            ),
+        )
+
+    validate_config(with_ep_size(_MAX_EP_SIZE))
+    with pytest.raises(NotImplementedError, match=f"expert-parallel size must be <= {_MAX_EP_SIZE}"):
+        validate_config(with_ep_size(_MAX_EP_SIZE + 1))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_megamoe_capability_bounds_fc2_bulk_store():
+    from cudnn import MoeEp, MoeEpTuningConfig
+    from cudnn.moe_ep._megamoe_backend._capability import validate_config
+    from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
+
+    # The bulk-store hidden multiple is the FC2 CTA tile N of the vendored kernel.
+    assert Mxfp8KernelConfig.__dataclass_fields__["mma_tiler_mnk"].default[1] == 256
+
+    with MoeEp(_moe_ep_config(**_forward_config())) as op:
+        base = op._execution_state.resolved_config
+
+    def resolved(*, phase="training_forward_tuning", hidden_size=256, combine_format="bf16", **tuning):
+        public = _moe_ep_config(
+            **_forward_config(hidden_size=hidden_size, combine_format=combine_format),
+            **{phase: MoeEpTuningConfig(**tuning)},
+        )
+        return replace(base, public_config=public)
+
+    for phase in ("inference_tuning", "training_forward_tuning"):
+        validate_config(resolved(phase=phase, fc2_bulk_store="auto"))
+        with pytest.raises(NotImplementedError, match=f"{phase}.fc2_bulk_store requires hidden_size divisible by 256"):
+            validate_config(resolved(phase=phase, hidden_size=128, fc2_bulk_store="auto"))
+
+    # Stage limits follow the store path: peer UBLKs under epi_warps, TMA under dispatch.
+    allowed = {
+        ("epi_warps", "bf16"): (1, 2, 4),
+        ("epi_warps", "mxfp8"): (1, 2),
+        ("standalone_warps", "bf16"): (1, 2, 4, 8),
+        ("reuse_dispatch_warps", "mxfp8"): (1, 2, 4, 8),
+    }
+    for (token_back_mode, combine_format), stages in allowed.items():
+        for stage in (1, 2, 4, 8):
+            config = resolved(combine_format=combine_format, token_back_mode=token_back_mode, fc2_bulk_store=stage)
+            if stage in stages:
+                validate_config(config)
+            else:
+                with pytest.raises(NotImplementedError, match=f"exceeds the {stages[-1]}-stage limit"):
+                    validate_config(config)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("capability", "name", "cute_dsl_arch", "supports_inference", "supports_forward_schedule_options", "bulk_store_requires_quantized_combine"),
+    [
+        ((10, 0), "Blackwell SM100", "sm_100a", False, False, True),
+        ((10, 7), "Rubin SM107", "sm_107a", True, True, False),
+    ],
+)
+def test_megamoe_architecture_table(
+    capability, name, cute_dsl_arch, supports_inference, supports_forward_schedule_options, bulk_store_requires_quantized_combine
+):
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import architecture_for
+
+    architecture = architecture_for(capability)
+
+    assert architecture.name == name
+    assert architecture.cute_dsl_arch == cute_dsl_arch
+    assert architecture.supports_inference is supports_inference
+    assert architecture.supports_forward_schedule_options is supports_forward_schedule_options
+    assert architecture.forward_bulk_store_requires_quantized_combine is bulk_store_requires_quantized_combine
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_megamoe_architecture_declines_unsupported_forward_tuning_on_blackwell():
+    from cudnn import MoeEpTuningConfig
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import BLACKWELL_SM100, RUBIN_SM107
+
+    name = "training_forward_tuning"
+    for tuning, combine_format in (
+        (MoeEpTuningConfig(), "bf16"),
+        (MoeEpTuningConfig(scheduling="static"), "bf16"),
+        (MoeEpTuningConfig(scheduling="atomic"), "bf16"),
+        (MoeEpTuningConfig(fc2_bulk_store="auto"), "mxfp8"),
+        (MoeEpTuningConfig(fc2_bulk_store=2), "mxfp8"),
+    ):
+        BLACKWELL_SM100.validate_forward_tuning(name, tuning, combine_format)
+    with pytest.raises(NotImplementedError, match=r"training_forward_tuning.scheduling='phase_interleave' is not supported on Blackwell SM100"):
+        BLACKWELL_SM100.validate_forward_tuning(name, MoeEpTuningConfig(scheduling="phase_interleave"), "bf16")
+    with pytest.raises(NotImplementedError, match=r"training_forward_tuning.mixed_cga=True is not supported on Blackwell SM100"):
+        BLACKWELL_SM100.validate_forward_tuning(name, MoeEpTuningConfig(mixed_cga=True), "bf16")
+    # The Blackwell forward kernel stages FC2 bulk stores only for an MXFP8 combine.
+    for fc2_bulk_store in ("auto", 1):
+        with pytest.raises(NotImplementedError, match=r"training_forward_tuning.fc2_bulk_store requires combine_format='mxfp8' on Blackwell SM100"):
+            BLACKWELL_SM100.validate_forward_tuning(name, MoeEpTuningConfig(fc2_bulk_store=fc2_bulk_store), "bf16")
+
+    for tuning in (
+        MoeEpTuningConfig(scheduling="phase_interleave"),
+        MoeEpTuningConfig(mixed_cga=True),
+        MoeEpTuningConfig(fc2_bulk_store="auto"),
+    ):
+        RUBIN_SM107.validate_forward_tuning(name, tuning, "bf16")
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("capability", [(9, 0), (10, 3), (12, 0)])
+def test_megamoe_architecture_declines_unsupported_devices(capability):
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import architecture_for
+
+    with pytest.raises(NotImplementedError, match=r"Blackwell SM100 \(compute capability 10\.0\) or Rubin SM107"):
+        architecture_for(capability)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7), (9, 0), (12, 0)])
+def test_batch_invariant_device_admission(capability):
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import architecture_for, inference_architecture_for
+
+    if capability not in ((10, 0), (10, 3), (10, 7)):
+        with pytest.raises(NotImplementedError, match="compute capability"):
+            inference_architecture_for(capability, batch_invariant=True)
+        return
+
+    training = architecture_for(capability, batch_invariant=True)
+    assert training.compute_capability == capability
+    assert training.supports_inference
+    assert inference_architecture_for(capability, batch_invariant=True) == training
+    if capability != (10, 7):
+        with pytest.raises(NotImplementedError, match="Blackwell|10.3"):
+            inference_architecture_for(capability)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("capability", "forward_class", "backward_class"),
+    [
+        ((10, 0), "Sm100MegaMoEMxfp8GluKernel", "Sm100MegaMoEMxfp8DgluKernel"),
+        ((10, 7), "Sm107MegaMoEMxfp8GluKernel", "Sm107MegaMoEMxfp8DgluKernel"),
+    ],
+)
+def test_megamoe_architecture_selects_vendored_kernels(capability, forward_class, backward_class):
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import architecture_for
+    from cudnn.moe_ep._megamoe_backend.mxfp8._cutedsl import (
+        require_megamoe_cutedsl,
+    )
+
+    try:
+        require_megamoe_cutedsl()
+    except RuntimeError as error:
+        pytest.skip(str(error))
+    architecture = architecture_for(capability)
+
+    assert architecture.forward_kernel_class().__name__ == forward_class
+    assert architecture.backward_kernel_class().__name__ == backward_class
+
+
+@pytest.mark.L0
+def test_inference_call_declines_on_blackwell_device():
+    from cudnn import MoeEp
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (10, 0):
+        pytest.skip("requires a Blackwell SM100 device")
+    args = make_forward_inputs(torch.device("cuda", 0))
+
+    with MoeEp(_moe_ep_config(**_forward_config())) as op:
+        with pytest.raises(NotImplementedError, match="inference is not supported on Blackwell SM100"):
+            op(*args)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_megamoe_inference_declines_blackwell(monkeypatch):
+    from cudnn.moe_ep._megamoe_backend import _capability
+
+    device = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    with pytest.raises(NotImplementedError, match="inference is not supported on Blackwell SM100"):
+        _capability._validate_inference_device(device)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 7))
+    _capability._validate_inference_device(device)
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_ep32_peer_mapping_selects_version_compatible_payload():
     import cutlass
@@ -1471,6 +2081,7 @@ class _FakeRuntimeProvider:
         self._state = self._runtime_module.RuntimeInitState.NOT_INITIALIZED
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_runtime_manager_shares_only_identical_subgroup(runtime_module):
     world = runtime_module.RuntimeWorld(
@@ -1497,6 +2108,7 @@ def test_runtime_manager_shares_only_identical_subgroup(runtime_module):
     assert provider.finalize_count == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_runtime_manager_keep_alive_reuses_until_explicit_shutdown(runtime_module):
     world = runtime_module.RuntimeWorld(
@@ -1528,6 +2140,7 @@ def test_runtime_manager_keep_alive_reuses_until_explicit_shutdown(runtime_modul
     assert provider.finalize_count == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_runtime_manager_rejects_different_same_geometry_subgroup(
     runtime_module,
@@ -1560,6 +2173,7 @@ def test_runtime_manager_rejects_different_same_geometry_subgroup(
     handle.close()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_runtime_manager_rejects_unverifiable_external_subgroup(
     runtime_module,
@@ -1590,6 +2204,7 @@ def test_runtime_manager_rejects_unverifiable_external_subgroup(
         manager.acquire(object(), torch.device("cuda", 0))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_nvshmem_uid_broadcast_uses_subgroup_root_global_rank(
     runtime_module,

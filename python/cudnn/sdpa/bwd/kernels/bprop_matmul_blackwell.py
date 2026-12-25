@@ -161,6 +161,7 @@ from cudnn.sdpa.bwd.config_sm100 import (
     stage3_thd_sfb_layout,
     validate_matmul_params,
 )
+from cudnn.frost.pdl import graph_pdl_default
 
 PARAMS = globals().get("FROST_TEMPLATE_PARAMS", MatmulTemplateParams())
 validate_matmul_params(PARAMS)
@@ -280,6 +281,19 @@ _TILE_ROWS = {
     # d = 256 either, half the cluster tiles of the (256, 256) row, one 512-column accumulator (no double buffering:
     # 2 x 512 exceeds the TMEM), and a 512-row cluster M tile that is NOT causal-tight.  Kept so the wave-quantization
     # question (twice the tiles vs 25 % less L2 -> SMEM traffic per FLOP) is a one-constant A/B, not a rewrite.
+    (256, 192): _TileRow(
+        config="CONFIG_sm100_128x256x128_128x256x32_cluster2x1_2ctamma",
+        cgrp_tile_mn=(256, 192),
+        cta_tile_mn=(128, 96),
+        cluster_shape_mnk=(2, 1, 1),
+        ab_stages=6,
+        multicast_a=False,
+        a_mcast_k_major=(1, False),
+        a_mcast_m_major=(1, False),
+        mma_size_m=1,
+        acc_stages=2,
+        mixed_a_pattern_pref=1,
+    ),
     (512, 256): _TileRow(
         config="CONFIG_sm100_256x256x128_128x256x32_cluster2x1_2ctamma",
         cgrp_tile_mn=(512, 256),
@@ -306,7 +320,7 @@ _ROW = _TILE_ROWS[tuple(getattr(PARAMS, "cgrp_tile_mn", (512, 512)))]
 _K_STAGE_BYTES = 128
 _K_STAGE_ELEMS = _K_STAGE_BYTES // _AB_BPE
 _NATIVE_N192 = _ROW.cgrp_tile_mn == (128, 192)
-mma_inst_shape_mnk = (128, 192, 16) if _NATIVE_N192 else ((256, 256, 64) if _IS_FP8 else (256, 256, 16))
+mma_inst_shape_mnk = (128, 192, 16) if _NATIVE_N192 else (256, _ROW.cgrp_tile_mn[1] // _ROW.cluster_shape_mnk[1], 64 if _IS_FP8 else 16)
 mma_k_dim = 1 if _IS_FP8 else 0
 cta_group = 1 if _NATIVE_N192 else 2
 cgrp_tile_mnk = (_ROW.cgrp_tile_mn[0], _ROW.cgrp_tile_mn[1], _K_STAGE_ELEMS)
@@ -430,6 +444,9 @@ _MAJOR_CONSTS = {
 }[_AB_BPE]
 a_smem_desc_leading_byte_offset, a_smem_k_step_bytes, a_tma_group_elems = _MAJOR_CONSTS[a_is_m_major]
 b_smem_desc_leading_byte_offset, b_smem_k_step_bytes, b_tma_group_elems = _MAJOR_CONSTS[b_is_n_major]
+# An N-major B stage holds whole TMA groups; TMA zero-fills the columns past the head dim.
+_B_N_GROUPS = -(-cta_tile_mnk[1] // b_tma_group_elems) if b_is_n_major else 1
+_B_SMEM_N = _B_N_GROUPS * b_tma_group_elems if b_is_n_major else cta_tile_mnk[1]
 a_smem_desc_stride_byte_offset = 1024
 b_smem_desc_stride_byte_offset = 1024
 a_smem_m_step_bytes = 16384
@@ -554,7 +571,7 @@ _cta_group_shift = cta_group.bit_length() - 1
 CLC_SCHED_STAGES = 1
 
 # Programmatic Dependent Launch (PDL, sm_90+).
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 # Double-buffer for the TMA-store epilogue path.
 EPI_SMEM_STAGES = 2
@@ -606,7 +623,7 @@ def _smem_layout_bytes() -> dict:
     for i in range(num_a_operands):
         place(f"smem_a_{i}", cta_tile_mnk[0] * cta_tile_mnk[2] * ab_bpe * ab_stages, 1024)
     for j in range(num_b_operands):
-        place(f"smem_b_{j}", cta_tile_mnk[1] * cta_tile_mnk[2] * ab_bpe * ab_stages, 1024)
+        place(f"smem_b_{j}", _B_SMEM_N * cta_tile_mnk[2] * ab_bpe * ab_stages, 1024)
     place("smem_d", epi_stage_rows * epi_row_elems * epi_slot_widen * (cd_dtype.width // 8) * EPI_SMEM_STAGES, 1024)
     out["total"] = off
     return out
@@ -1140,7 +1157,7 @@ def _bprop_matmul_bh_sm100_kernel(
     )
 
     sA_elems = cta_tile_mnk[0] * cta_tile_mnk[2]
-    sB_elems = cta_tile_mnk[1] * cta_tile_mnk[2]
+    sB_elems = _B_SMEM_N * cta_tile_mnk[2]
     if cutlass.const_expr(_BLOCK_SCALE):
         # SMEM buffer table of the arm (declaration order == `_smem_layout_bytes`; the operand rings and the epilogue staging
         # keep the fork's rows):
@@ -1289,6 +1306,8 @@ def _bprop_matmul_bh_sm100_kernel(
 
     if warp_idx == scheduler_warp_id:
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
+        if cutlass.const_expr(USE_PDL):
+            nvvm.griddepcontrol("wait")
         sched_iter = cutlass.Int32(0)
         clc_empty_phase = cutlass.Int32(1)
         clc_full_phase = cutlass.Int32(0)
@@ -1555,7 +1574,7 @@ def _bprop_matmul_bh_sm100_kernel(
                     elif cutlass.const_expr(multicast_b):
                         if pair_m_idx == 0:
                             if cutlass.const_expr(b_is_n_major):
-                                for n_group in cutlass.range_constexpr(cta_tile_mnk[1] // b_tma_group_elems):
+                                for n_group in cutlass.range_constexpr(_B_N_GROUPS):
                                     if elect_one:
                                         nvvm.cp_async_bulk_tensor_shared_cluster_global(
                                             sB_stage.subview(n_group * b_tma_group_elems * cta_tile_mnk[2]),
@@ -1584,7 +1603,7 @@ def _bprop_matmul_bh_sm100_kernel(
                                     )
                     else:
                         if cutlass.const_expr(b_is_n_major):
-                            for n_group in cutlass.range_constexpr(cta_tile_mnk[1] // b_tma_group_elems):
+                            for n_group in cutlass.range_constexpr(_B_N_GROUPS):
                                 if elect_one:
                                     nvvm.cp_async_bulk_tensor_shared_cluster_global(
                                         sB_stage.subview(n_group * b_tma_group_elems * cta_tile_mnk[2]),
@@ -1730,6 +1749,8 @@ def _bprop_matmul_bh_sm100_kernel(
         )
         nvvm.bar_warp_sync(0xFFFFFFFF)
         nvvm.barrier_cta_arrive(barrier_id=TMEM_ALLOC_BARRIER_ID, thread_count=tmem_alloc_bar_count)
+        if cutlass.const_expr(USE_PDL):
+            nvvm.griddepcontrol("wait")  # the THD tile walk below reads meta_t
         tmem_raw_addr = tmem_ptr_i32.load()
         base_col_id_root = tmem_raw_addr & 0xFFFF
         base_row_id = tmem_raw_addr >> 16
@@ -2362,7 +2383,7 @@ def _bprop_matmul_bh_sm100_kernel(
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
 
 
-_bprop_matmul_bh_sm100_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_bprop_matmul_bh_sm100_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -2394,36 +2415,38 @@ def _thd_patch_descs_kernel(
       ``max_total_seq_len`` cannot do this job: it is a maximum, while the row
       that must read zero is ``cu_*[B]``, which changes every step.
 
-    Elected warp leaders build disjoint descriptors; each writer publishes to the TMA proxy and
-    the kernel boundary orders them before the GEMM reads them.
+    Elected warp leaders build disjoint descriptors (under origins, every lane of the C and B warps); each writer publishes
+    to the TMA proxy and the kernel boundary orders them before the GEMM reads them.
     """
     tidx, _, _ = cute.arch.thread_idx()
     nthreads, _, _ = cute.arch.block_dim()
     warp = cutlass.Int32(tidx) // cutlass.Int32(32)
-    if nvvm.elect_sync():
-        meta = cutlass.make_array_view(meta_t)
-        cu_q0 = n_batch
-        cu_k0 = cutlass.Int32(2) * n_batch + cutlass.Int32(1)
-        # C rows are the side the reduction does not run over, B's tokens the side it does (`_THD_K_IS_KV`): on the q-major
-        # workspace dV/dK write kv rows and read q tokens and dQ is the mirror; the kv-major workspace flips the pairing.
-        c_cu0 = cu_q0 if cutlass.const_expr(_THD_K_IS_KV) else cu_k0
-        b_cu0 = cu_k0 if cutlass.const_expr(_THD_K_IS_KV) else cu_q0
-        emit_seq_descs(
-            base_c_desc,
-            desc_words,
-            meta,
-            c_cu0,
-            c_tensor,
-            n_batch,
-            c_row_stride,
-            seq_ord=_THD_MM_SEQ_ORD,
-            origins=thd_origins,
-            origin_row=thd_origin_rows[1],
-            first_batch=warp,
-            batch_step=cutlass.Int32(nthreads) // 32,
-        )
-        b_total = cutlass.Int32(meta[b_cu0 + n_batch])
-        if cutlass.const_expr(thd_origins is not None):
+    meta = cutlass.make_array_view(meta_t)
+    cu_q0 = n_batch
+    cu_k0 = cutlass.Int32(2) * n_batch + cutlass.Int32(1)
+    # C rows are the side the reduction does not run over, B's tokens the side it does (`_THD_K_IS_KV`): on the q-major
+    # workspace dV/dK write kv rows and read q tokens and dQ is the mirror; the kv-major workspace flips the pairing.
+    c_cu0 = cu_q0 if cutlass.const_expr(_THD_K_IS_KV) else cu_k0
+    b_cu0 = cu_k0 if cutlass.const_expr(_THD_K_IS_KV) else cu_q0
+    if cutlass.const_expr(thd_origins is not None):
+        # Per-sequence C and B arrays: one warp each, every lane a writer (the launch is on the execute's critical path).
+        lane = cutlass.Int32(tidx) & cutlass.Int32(31)
+        if warp == cutlass.Int32(0):
+            emit_seq_descs(
+                base_c_desc,
+                desc_words,
+                meta,
+                c_cu0,
+                c_tensor,
+                n_batch,
+                c_row_stride,
+                seq_ord=_THD_MM_SEQ_ORD,
+                origins=thd_origins,
+                origin_row=thd_origin_rows[1],
+                first_batch=lane,
+                batch_step=32,
+            )
+        if warp == cutlass.Int32(1):
             emit_seq_descs(
                 base_b_desc,
                 desc_words,
@@ -2434,12 +2457,27 @@ def _thd_patch_descs_kernel(
                 cutlass.Int64(b_tensor.stride[1]),
                 seq_ord=_THD_MM_SEQ_ORD,
                 slot_base=n_batch,
-                first_batch=warp,
-                batch_step=cutlass.Int32(nthreads) // 32,
+                first_batch=lane,
+                batch_step=32,
                 origins=thd_origins,
                 origin_row=thd_origin_rows[0],
             )
-        elif warp == cutlass.Int32(0):
+        nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
+    elif nvvm.elect_sync():
+        emit_seq_descs(
+            base_c_desc,
+            desc_words,
+            meta,
+            c_cu0,
+            c_tensor,
+            n_batch,
+            c_row_stride,
+            seq_ord=_THD_MM_SEQ_ORD,
+            first_batch=warp,
+            batch_step=cutlass.Int32(nthreads) // 32,
+        )
+        b_total = cutlass.Int32(meta[b_cu0 + n_batch])
+        if warp == cutlass.Int32(0):
             emit_clamped_desc(base_b_desc, desc_words, n_batch, b_total, seq_ord=_THD_MM_SEQ_ORD)
         nvvm.fence_proxy_release(
             nvvm.MemScope.GPU,
@@ -2448,7 +2486,7 @@ def _thd_patch_descs_kernel(
         )
 
 
-_thd_patch_descs_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_thd_patch_descs_kernel.set_name_prefix("cudnn")
 
 
 def _require_epi_operands(d0, d1, s_out, sfa=None, sfb=None, sf_meta=None) -> None:

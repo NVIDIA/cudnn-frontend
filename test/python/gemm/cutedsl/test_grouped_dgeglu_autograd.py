@@ -14,8 +14,8 @@ from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
 pytestmark = [
     pytest.mark.L0,
     pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)) or cutedsl_too_old(cutedsl_state()[1]),
-        reason="Grouped BF16 dGLU test requires Blackwell and CuTe DSL4.7+",
+        not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)) or cutedsl_too_old(cutedsl_state()[1]),
+        reason="Grouped BF16 dGLU test requires SM100/103/107 and CuTe DSL4.7+",
     ),
 ]
 

@@ -15,12 +15,12 @@ from dataclasses import dataclass, field
 from typing import Any, List, Tuple, Optional
 import logging
 import sys
-import threading
 import cuda.bindings.driver as cuda
 import cutlass
 
 import cutlass.cute as cute
-from cudnn._experimental_warnings import warn_experimental_api_once
+from cudnn._experimental_warnings import is_lowering_graph_plan, warn_experimental_api_once
+from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
 
 # ``TupleDict`` lives in the DSL-free ``cudnn._tupledict`` (the QSA front doors return it without importing this module, whose import
 # executes the DSL) and is re-exported here, so every ``from cudnn.api_base import TupleDict`` keeps resolving.
@@ -76,43 +76,6 @@ def is_power_of_2(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
 
-def tensor_byte_span(t) -> Tuple[int, int]:
-    """The half-open byte range ``[lo, hi)`` the elements of a framework tensor occupy: its base address (``data_ptr()``, the storage
-    offset included) plus the smallest and the largest element offset its shape and strides reach (a negative stride counted on the low
-    side, a zero stride on neither), the last element's bytes included; an empty tensor spans nothing (``lo == hi``).  Host arithmetic on
-    the metadata alone -- no device read, no synchronisation -- so it belongs on an execute path (Rule 1 / Rule 3)."""
-    base = int(t.data_ptr())
-    if t.numel() == 0:
-        return base, base
-    item = int(t.element_size())
-    lo = hi = 0
-    for size, stride in zip(t.shape, t.stride()):
-        if size > 1:
-            reach = (int(size) - 1) * int(stride)
-            if reach < 0:
-                lo += reach
-            else:
-                hi += reach
-    return base + lo * item, base + (hi + 1) * item
-
-
-def check_buffers_disjoint(writers, readers, *, what: str = "the kernels") -> None:
-    """Rule 1's aliasing check of an execute path: every buffer in ``writers`` (``(name, tensor)`` pairs; a ``None`` tensor is skipped) must
-    be disjoint, as a BYTE RANGE, from every buffer in ``readers`` and from the other writers.  Pointer equality is not that test: a caller's
-    view that starts inside an input (two views over one allocation) has a distinct ``data_ptr()``, and the kernel overwrites rows it has
-    still to read (measured on the triangle multiplicative update at N = 512: 16.7 M differing elements, max |diff| 2.56).  Inputs may
-    overlap each other (read-only).  A typed ``ValueError`` naming the two operands and their ranges, before any launch."""
-    spans = [(name, tensor_byte_span(t)) for name, t in writers if t is not None]
-    read = [(name, tensor_byte_span(t)) for name, t in readers if t is not None]
-    for i, (w_name, (w_lo, w_hi)) in enumerate(spans):
-        for r_name, (r_lo, r_hi) in read + spans[i + 1 :]:
-            if w_lo < r_hi and r_lo < w_hi:
-                raise ValueError(
-                    f"{w_name} must not alias {r_name}: their byte ranges intersect ({w_name} [{w_lo:#x}, {w_hi:#x}), {r_name} [{r_lo:#x}, {r_hi:#x})) "
-                    f"and {what} write {w_name} while {r_name} is still read or written; pass buffers that do not overlap"
-                )
-
-
 def is_sm107_device() -> bool:
     """Return True when the current CUDA device is Rubin (SM107)."""
     return cuda_is_available() and get_compute_capability() == (10, 7)
@@ -121,26 +84,6 @@ def is_sm107_device() -> bool:
 def get_device_type() -> str:
     """Return the architecture family used by SM100 grouped GEMM wrappers."""
     return "rubin" if is_sm107_device() else "blackwell"
-
-
-_experimental_api_warnings_emitted = set()
-_experimental_api_warnings_lock = threading.Lock()
-
-
-def warn_experimental_api_once(logger: logging.Logger, api_name: str) -> None:
-    """Emit the experimental API warning once per API class per process."""
-    with _experimental_api_warnings_lock:
-        if api_name in _experimental_api_warnings_emitted:
-            return
-        _experimental_api_warnings_emitted.add(api_name)
-
-    logger.warning("%s is an experimental API", api_name)
-
-
-def _reset_experimental_api_warning_registry() -> None:
-    """Reset experimental API warning state for tests."""
-    with _experimental_api_warnings_lock:
-        _experimental_api_warnings_emitted.clear()
 
 
 @dataclass(frozen=True)
@@ -486,6 +429,8 @@ class APIBase(ABC):
         self._logger = logging.getLogger(self.__class__.__name__)
 
     def _warn_experimental_api(self) -> None:
+        if is_lowering_graph_plan():
+            return
         warn_experimental_api_once(self._logger, self.__class__.__name__)
 
     @abstractmethod

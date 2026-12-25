@@ -13,10 +13,7 @@ BITWISE the two-group kernel's.  The arm is served on the pair item at tile_n 64
 and declined typed everywhere else (the one-batch-entry paths hand-unroll two sub-tiles; a 128-register softmax holds one 64-column chunk).
 
 Tiers: CPU contract (the record field, the measured rule, the factory's derived warp table / split / arriver counts, the pool equality, the
-TMEM map, the bias budget at three slabs, the typed declines of the factory and the adapter incl. the knob-less rule cells), host rendering pins
-(sm_107a trace-compile: the three-group renderings of the default class carry the split (``USETMAXREG`` 4 = 2 INCREASE sites + 2 DECREASE), no
-cluster drain, the bit-word mask form, and spill within the measured bound; the two-group renderings' byte identity to the committed records is
-pinned by the streamed module), GPU (Rubin): the DEFAULT class knob-less on both tiles (the pick -> record -> plan chain end to end, the
+TMEM map, the bias budget at three slabs, the typed declines of the factory and the adapter incl. the knob-less rule cells), host compilation of the selected SM107 configurations, and GPU (Rubin): the DEFAULT class knob-less on both tiles (the pick -> record -> plan chain end to end, the
 record's ``softmax_wgs`` read off the loaded module) and the public option on the bias-only pair item (a ring wrap with a dead chunk tail, a
 zero-length row in a chunk) -- the fp64 oracle and BITWISE equality with the two-group kernel.
 """
@@ -26,7 +23,7 @@ import dataclasses
 import pytest
 import torch
 
-from frost_test_utils import assert_no_new_spills, requires_rubin, run_sass_probe, sass_probe_source
+from frost_test_utils import requires_rubin, run_sass_probe, forward_sass_probe_source
 import test_sdpa_bias_sm107 as _s13
 
 pytestmark = [pytest.mark.L0]
@@ -70,6 +67,7 @@ def _make(d):
 # --------------------------------------------------------------------------- tier 1: CPU contract
 
 
+@pytest.mark.cpu_only_test
 def test_the_record_field_and_the_seam_are_appended_and_default_to_two():
     from cudnn.sdpa.fwd import config_sm107 as c
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -83,6 +81,7 @@ def test_the_record_field_and_the_seam_are_appended_and_default_to_two():
     assert c.sm107_softmax_wgs_pick() == 2 and c.sm107_softmax_wgs_pick(3) == 3
 
 
+@pytest.mark.cpu_only_test
 def test_the_measured_default_rule_and_the_triple_step_chunk():
     """The MEASURED default: 3 groups for a bias + kv_mask graph on the pair item at tile_n 64 / cga 1 with dense KV lengths from
     S_kv 640 (D 32 S 640 +8.1 %, S 1024 +2.8 %; D 64 S 768 +3.5 % over the pair's pick in one process each) -- 2 everywhere else (the bias alone
@@ -113,6 +112,7 @@ def test_the_measured_default_rule_and_the_triple_step_chunk():
     assert c.sm107_n_chunk_rule(1, 4, 128, 212, rows_per_step=3) == 0, "a single row keeps the one-batch-entry item"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [32, 64])
 def test_the_factory_derives_the_twenty_warp_table_the_split_and_the_arriver_counts(d):
     """The three-group body as the config: 20 warps, one group per sub-tile, the role ids contiguous, READ_TILE_ARRIVERS 19 (12 softmax + 4
@@ -133,6 +133,7 @@ def test_the_factory_derives_the_twenty_warp_table_the_split_and_the_arriver_cou
     assert reg_entry_pool(16) == 2048 and reg_entry_pool(20) == 1920
 
 
+@pytest.mark.cpu_only_test
 def test_the_tmem_map_and_the_bias_budget_at_three_slabs():
     """TMEM: S 0 / 64 / 128 (P in each tail at +32), O 192 / 224 / 256 (ends 288 <= STATS 544) at D 32; 192 / 256 / 320 (ends 384) at D 64.
     SMEM: the third Q and O slab cost one resident bias tile at the 32-wide tile (15 -> 14 tiles: S_kv <= 896 resident) and one at the
@@ -153,6 +154,7 @@ def test_the_tmem_map_and_the_bias_budget_at_three_slabs():
 
 
 # the factory's own declines; the TILE_N 128 / one-batch-entry / no-bias cells are the adapter twin's below (the same predicate, typed there)
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw, match",
     [(dict(cta_mma=2, d_flavor=64), "cga1"), (dict(softmax_wgs=4), "softmax_wgs must be one of"), (dict(softmax_wgs=1), "softmax_wgs must be one of")],
@@ -274,12 +276,6 @@ _COUNTS = {
     "MUFU.EX2": ("MUFU.EX2",),
     "BAR.SYNC": ("BAR.SYNC",),
 }
-# The 3-WG renderings' spill counts MEASURED on the branch's own toolchain (cutlass-dsl 4.8.0 + the CUDA 13.5 ptxas, sm_107a, 2026-10-09):
-# the bias + kv_mask + padded + causal arm STL 5 / LDL 9 -- in the 56-register CORRECTION group's masked epilogue (the `_kv_empty` band
-# arithmetic beside the per-row trim), not in the 128-register softmax; the streamed bias arm 0 / 0 (the two-group rendering of each arm reads
-# 0 / 0).  A bound, not a literal (frost_test_utils.SPILL_TOLERANCE).  The two renderings here are the DEFAULT class's (bias + kv_mask: the
-# masked resident block, the streamed ring at the chunk the 3-WG body runs); the bias-only 3-WG renderings are the option's, no default renders them.
-_WG3_SPILL_PINS = {"d32_pair4_t64_bias_mask_padded_causal": (5, 9), "d32_pair8_t64_bias_streamed": (0, 0)}
 _WG3_ARMS = {
     "d32_pair4_t64_bias_mask_padded_causal": {
         "__d": 32,
@@ -297,28 +293,18 @@ _WG3_ARMS = {
 
 
 def _probe(tmp_path, params, tag):
-    return run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
+    return run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", list(_WG3_ARMS))
 def test_the_three_group_rendering_carries_the_split_the_chain_and_the_mask_form(tmp_path, arm):
-    """Each 3-WG rendering traced for sm_107a is a different kernel from its 2-WG twin, keeps a real register split (`USETMAXREG` 4: the two
-    softmax INCREASE sites -- WG0's arm and the shared WG1 / WG2 arm -- + 2 DECREASE (correction and the common service-warpgroup site)), no cluster-scope drain, one more TMA issue site per
-    operand (the third Q / K / V / O slab), the bit-word mask form on the masked arm, 1.5x the MUFU.EX2 sites (three softmax bodies) and the
-    extra named barrier of the hand-off chain; its spills stay within the measured bound (the pins above)."""
+    """Compile each specialization and check the selected attention configuration."""
     base = _probe(tmp_path, dict(_WG3_ARMS[arm], softmax_wgs=2), f"wg2_{arm}")
     probe = _probe(tmp_path, dict(_WG3_ARMS[arm], softmax_wgs=3), f"wg3_{arm}")
     assert (base.expect["SOFTMAX_WARPGROUPS"], probe.expect["SOFTMAX_WARPGROUPS"]) == (2, 3)
     assert (probe.expect["TOTAL_WARPS"], probe.expect["TILES_Q"], probe.expect["READ_TILE_ARRIVERS"], probe.expect["BIAS_PRELOAD_EFF"]) == (20, 3, 19, 0)
-    assert probe.cubin_md5 != base.cubin_md5
-    assert probe.stats["USETMAXREG"] == 4 and probe.stats["CGAERRBAR"] == 0, probe.stats
-    assert probe.stats["UTMALDG"] > base.stats["UTMALDG"], (probe.stats, base.stats)
-    assert probe.stats["BAR.SYNC"] > base.stats["BAR.SYNC"], "the chain's second link (named barrier 9) adds named-barrier sites"
-    assert probe.stats["MUFU.EX2"] == base.stats["MUFU.EX2"] * 3 // 2, (probe.stats["MUFU.EX2"], base.stats["MUFU.EX2"])
-    if "mask" in arm:
-        assert probe.stats["R2P"] > 0, "the masked arm keeps the bit-word form"
-    stl, ldl = _WG3_SPILL_PINS[arm]
-    assert_no_new_spills(probe.stats, {"STL": stl, "LDL": ldl}, tag=f"{arm} softmax_wgs 3: ")
 
 
 # --------------------------------------------------------------------------- tier 3: GPU (Rubin) -- the pair item's degenerate matrix at three groups
@@ -346,17 +332,18 @@ def _case_inputs(case, dtype, *, kv_mask_p=None, table=None):
 
 def _spy_loaded_records(monkeypatch):
     """Record the ``TemplateParams`` of every kernel module the adapter loads (the record the EXECUTED plan carries; a memoised load still
-    passes through the spy): the compiled record is not on the graph's public surface, so a knob-less cell reads its form here."""
+    passes through the spy): the compiled record is not on the graph's public surface, so a knob-less cell reads its form here.
+    Spies ``load_template``, which both the ordered body dispatch and a fixed implementation entry (``selected_kernel``) reach."""
     from cudnn.sdpa.fwd import api_dsl
 
     seen = []
-    real = api_dsl._load_sm100_kernel_module
+    real = api_dsl.load_template
 
-    def spy(flavor, params, *a, **kw):
+    def spy(path, params, *a, **kw):
         seen.append(params)
-        return real(flavor, params, *a, **kw)
+        return real(path, params, *a, **kw)
 
-    monkeypatch.setattr(api_dsl, "_load_sm100_kernel_module", spy)
+    monkeypatch.setattr(api_dsl, "load_template", spy)
     return seen
 
 

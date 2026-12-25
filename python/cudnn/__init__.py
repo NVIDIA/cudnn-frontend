@@ -43,12 +43,14 @@ symbols_to_import = [
     "moe_grouped_matmul_mode",
     "scalar_type",
     "reshape_mode",
+    "custom_reduction_identity",
 ]
 
 for symbol_name in symbols_to_import:
     globals()[symbol_name] = getattr(_pybind_module, symbol_name)
 
-for _optional_symbol in [
+# Built only when the extension was compiled with them.
+_OPTIONAL_PYBIND_SYMBOLS = (
     "causal_conv1d_forward",
     "causal_conv1d_backward",
     "causal_conv1d_nwh_forward",
@@ -56,6 +58,8 @@ for _optional_symbol in [
     "b2b_causal_conv1d_forward",
     "b2b_causal_conv1d_backward",
     "gnn_agg_op",
+    "gnn_agg_hg_basis_post_forward",
+    "gnn_agg_hg_basis_post_backward",
     "gnn_agg_simple_forward",
     "gnn_agg_simple_backward",
     "gnn_activation_op",
@@ -63,12 +67,15 @@ for _optional_symbol in [
     "gnn_mha_gat_backward",
     "gnn_mha_gat_v2_forward",
     "gnn_mha_gat_v2_backward",
+    "gnn_mha_simple_forward",
+    "gnn_mha_simple_backward",
     "fft_causal_conv1d_forward",
     "fft_causal_conv1d_backward",
     "long_fft_causal_conv1d_get_buffer_sizes",
     "long_fft_causal_conv1d_forward",
     "long_fft_causal_conv1d_backward",
-]:
+)
+for _optional_symbol in _OPTIONAL_PYBIND_SYMBOLS:
     if hasattr(_pybind_module, _optional_symbol):
         globals()[_optional_symbol] = getattr(_pybind_module, _optional_symbol)
 
@@ -169,7 +176,10 @@ def destroy_handle(handle):
 
 from .datatypes import _library_type, _is_torch_tensor
 
-__version__ = "1.33.0"
+__version__ = "1.36.0"
+# Keep in sync with the JAX dependency minimum in pyproject.toml.
+CUTEDSL_MIN_JAX_VERSION = (0, 9, 1)
+CUTEDSL_MIN_JAX_VERSION_STR = ".".join(map(str, CUTEDSL_MIN_JAX_VERSION))
 
 
 def _tensor(
@@ -241,6 +251,22 @@ def load_cudnn():
     _pybind_module._set_dlhandle_cudnn(handle)
 
 
+def _cudnn_wheel_lib_on_sys_path():
+    """The nvidia-cudnn-cuXX (or nvidia-cudnn-jit) wheel's libcudnn.so.x in any
+    sys.path entry, for wheels installed outside purelib: ``pip install --user``,
+    ``pip install --target`` plus PYTHONPATH, or the base environment of a
+    ``--system-site-packages`` venv."""
+    for sub in ("nvidia/cudnn/lib", "nvidia/cudnn_jit/lib"):
+        for base in sys.path:
+            # The import system only looks at str entries, so skip the rest too.
+            if not base or not isinstance(base, str):
+                continue
+            lib_path = glob.glob(os.path.join(base, sub, "libcudnn.so.*[0-9]"))
+            if lib_path:
+                return lib_path
+    return []
+
+
 def _dlopen_cudnn():
     # Honor the dynamic linker search path before packaged cuDNN so local backend
     # builds can override the wheel dependency during development.
@@ -261,6 +287,9 @@ def _dlopen_cudnn():
 
     if not lib_path:
         lib_path = glob.glob(os.path.join(sysconfig.get_path("purelib"), "nvidia/cudnn_jit/lib/libcudnn.so.*[0-9]"))
+
+    if not lib_path:
+        lib_path = _cudnn_wheel_lib_on_sys_path()
 
     if lib_path:
         assert len(lib_path) == 1, f"Found {len(lib_path)} libcudnn.so.x in nvidia-cudnn-cuXX."
@@ -294,31 +323,13 @@ from ._pygraph import pygraph, GraphContext
 from .nodes import Node
 
 from .graph import graph, jit, graph_cache
+from . import reduction_modifiers
 
 from typing import Any
 
 _EAGER_PUBLIC_NAMES = (
     *symbols_to_import,
-    *(
-        symbol
-        for symbol in (
-            "causal_conv1d_forward",
-            "causal_conv1d_backward",
-            "causal_conv1d_nwh_forward",
-            "causal_conv1d_nwh_backward",
-            "b2b_causal_conv1d_forward",
-            "b2b_causal_conv1d_backward",
-            "gnn_agg_op",
-            "gnn_agg_simple_forward",
-            "gnn_agg_simple_backward",
-            "gnn_activation_op",
-            "gnn_mha_gat_forward",
-            "gnn_mha_gat_backward",
-            "gnn_mha_gat_v2_forward",
-            "gnn_mha_gat_v2_backward",
-        )
-        if symbol in globals()
-    ),
+    *(symbol for symbol in _OPTIONAL_PYBIND_SYMBOLS if symbol in globals()),
     "create_handle",
     "destroy_handle",
     "get_stream",
@@ -326,6 +337,8 @@ _EAGER_PUBLIC_NAMES = (
     "Handle",
     "DeviceInfo",
     "__version__",
+    "CUTEDSL_MIN_JAX_VERSION",
+    "CUTEDSL_MIN_JAX_VERSION_STR",
     "NodeType",
     "Tensor",
     "pygraph",
@@ -334,6 +347,7 @@ _EAGER_PUBLIC_NAMES = (
     "graph",
     "jit",
     "graph_cache",
+    "reduction_modifiers",
     "sdpa_capabilities",
 )
 __all__ = [*_EAGER_PUBLIC_NAMES, "Graph", "wrapper"]
@@ -364,9 +378,12 @@ _MOE_EP_OPTIONAL_IMPORTS = {
     "MoeEpNativeWeightLayout",
     "MoeEpNativeWeightStorageMode",
     "MoeEpTrainingBackwardOutputs",
+    "MoeEpTrainingDiscreteWgradOutputs",
     "MoeEpTrainingForwardOutputs",
     "MoeEpTrainingWgradOperands",
+    "MoeEpTrainingWgradOutputs",
     "MoeEpTuningConfig",
+    "MoeEpWgradLayout",
     "MoeFormat",
     "MoeTensor",
     "pack_backward_weights",
@@ -386,24 +403,85 @@ _OPTIONAL_DEPENDENCY_INSTALL_HINTS = {
     "Nvfp4AttentionQatBackward": "Install with 'pip install nvidia-cudnn-frontend[cutedsl,triton]' and install a CUDA-enabled torch build",
     "nvfp4_attention_qat_backward": "Install with 'pip install nvidia-cudnn-frontend[cutedsl,triton]' and install a CUDA-enabled torch build",
     "gated_attention_block": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "GdnDecodeFused": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "GdnVerifyFused": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "GdpBlockFused": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "SharedExpertDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "AttentionGateQuantDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "AttentionGateRowQuantDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "Fp8ProjectionDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "AddNormQuantDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "NormPairQuantDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "GatedNormQuantPrefill": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "SwigluFp4Decode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "AttentionPrepareDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "RowQuantizeFp4Decode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "RowQuantizeFp8Decode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "RowArgmaxDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
 }
 _OPTIONAL_DEPENDENCY_INSTALL_HINTS.update({name: _MOE_EP_INSTALL_HINT for name in _MOE_EP_OPTIONAL_IMPORTS})
 
 _LAZY_OPTIONAL_IMPORTS = {
-    # the triangle multiplicative update (cuEquivariance's signature); the function shares its package's name, so the package module
-    # is itself callable -- `cudnn.triangle_multiplicative_update(...)` works whichever the attribute resolved to
-    "triangle_multiplicative_update": (".triangle_multiplicative_update", "triangle_multiplicative_update"),
-    "TriangleMultiplicativeUpdateFwd": (".triangle_multiplicative_update", "TriangleMultiplicativeUpdateFwd"),
-    # triangle attention (cuEquivariance's signature; the same callable-package arrangement as the triangle multiplicative update)
-    "triangle_attention": (".triangle_attention", "triangle_attention"),
-    "mask_to_kv_lengths": (".triangle_attention", "mask_to_kv_lengths"),
-    "prefix_mask_to_kv_lengths": (".triangle_attention", "prefix_mask_to_kv_lengths"),
-    "TriangleAttentionFwd": (".triangle_attention", "TriangleAttentionFwd"),
     # the gated attention block (its package had no entry here, so `from cudnn import gated_attention_block_forward` failed)
     "gated_attention_block_forward": (".gated_attention_block", "gated_attention_block_forward"),
     "gated_attention_block_backward": (".gated_attention_block", "gated_attention_block_backward"),
     "GatedAttentionBlockFwd": (".gated_attention_block", "GatedAttentionBlockFwd"),
     "GatedAttentionBlockBwd": (".gated_attention_block", "GatedAttentionBlockBwd"),
+    # the fused GDN decode / MTP verify step entries for SM100- and SM120-class parts: direct-call kernels with the FlashInfer Qwen 3.5 GDN block's
+    # argument contract (also `cudnn.linear_attention.frost.GdnDecodeFused` / `GdnVerifyFused`); their FlashInfer backend registration is
+    # the explicit import of `cudnn.linear_attention.frost.flashinfer_gdn_backend`, never reached from here
+    "GdnDecodeFused": (".linear_attention.frost.gdn_decode_fused", "GdnDecodeFused"),
+    "GdnVerifyFused": (".linear_attention.frost.gdn_verify_fused", "GdnVerifyFused"),
+    # the fused GDP block (convolution, gates, the call-invariant recurrence, norm): one direct-call entry for prefill and decode
+    "GdpBlockFused": (".linear_attention.frost.gdp_block_fused", "GdpBlockFused"),
+    # the shared-expert decode kernel pair (bf16 shared expert next to a routed MoE, SM100-class parts): a direct-call entry like the GDN
+    # steps (also `cudnn.moe.frost.SharedExpertDecode`)
+    "SharedExpertDecode": (".moe.frost.shared_expert_decode", "SharedExpertDecode"),
+    # the attention gate + quantize decode step (the sigmoid output gate of an attention block fused with the static E4M3 quantization of
+    # the following projection's input, SM100-class parts): a direct-call entry like the steps above (also
+    # `cudnn.attention_gate.frost.AttentionGateQuantDecode`)
+    "AttentionGateQuantDecode": (".attention_gate.frost.gate_quant_decode", "AttentionGateQuantDecode"),
+    # the attention gate + row quantize decode step (the sigmoid output gate of an attention block fused with the dynamic FP8 quantization
+    # of the gated rows, each under its own scale -- E4M3 codes, one fp32 scale per row -- in one launch, SM100-class parts): a direct-call
+    # entry like the steps above (also `cudnn.attention_gate.frost.AttentionGateRowQuantDecode`)
+    "AttentionGateRowQuantDecode": (".attention_gate.frost.gate_row_quant_decode", "AttentionGateRowQuantDecode"),
+    # the FP8 split-K projection for decode rows (E4M3 x E4M3 -> bf16, 1 .. 32 rows as one token tile and up to 8,192 rows as a grid of
+    # token tiles, SM100-class parts): a direct-call entry like the GDN steps (also `cudnn.gemm.Fp8ProjectionDecode`, with its
+    # `ProjectionGeometry` / `ProjectionForm`)
+    "Fp8ProjectionDecode": (".gemm.frost.projection_decode.fp8_projection_decode", "Fp8ProjectionDecode"),
+    # the add + RMSNorm + quantize decode step (the residual add, the RMSNorm and the quantization of the following projection's input --
+    # bf16, FP8 E4M3 or NVFP4 -- in one launch, SM100-class parts): a direct-call entry like the steps above (also
+    # `cudnn.norm.frost.AddNormQuantDecode`)
+    "AddNormQuantDecode": (".norm.frost.add_norm_quant_decode", "AddNormQuantDecode"),
+    # the norm pair + quantize decode step (two RMSNorms and the dynamic FP8 quantization of their outputs side by side under ONE scale
+    # per row -- E4M3 codes of both halves, one fp32 scale per row -- in one launch, SM100-class parts): a direct-call entry like the
+    # steps above (also `cudnn.norm.frost.NormPairQuantDecode`)
+    "NormPairQuantDecode": (".norm.frost.norm_pair_quant_decode", "NormPairQuantDecode"),
+    # the gated RMSNorm + quantize prefill step (the gated norm of a linear-attention layer per head of 128 with the static FP8
+    # quantization of its output -- E4M3 codes, optionally the bf16 output beside them -- in one launch at prompt row counts, the bytes
+    # of the fused decode step, SM100-class parts): a direct-call entry like the steps above (also
+    # `cudnn.norm.frost.GatedNormQuantPrefill`)
+    "GatedNormQuantPrefill": (".norm.frost.gated_norm_quant_prefill", "GatedNormQuantPrefill"),
+    # the gate / up product of an FP4 MLP for decode rows with SiLU(gate) x up and the FP4 re-quantisation in one launch (block-scaled FP4
+    # in and out, 1 .. 64 rows as one token tile and up to 8,192 rows as several, SM100-class parts): a direct-call entry like the steps
+    # above (also `cudnn.gemm.SwigluFp4Decode`, with its `SwigluGeometry`)
+    "SwigluFp4Decode": (".gemm.frost.swiglu_decode.swiglu_fp4_decode", "SwigluFp4Decode"),
+    # the attention preparation decode step (per token the RMSNorm and the rotation of the query and key head rows, the gate rows copied
+    # and the keys and values written into paged pools, in one launch, SM100-class parts): a direct-call entry like the steps above (also
+    # `cudnn.attention_prepare.frost.AttentionPrepareDecode`, with its `AttentionPrepareGeometry`)
+    "AttentionPrepareDecode": (".attention_prepare.frost.prepare_decode", "AttentionPrepareDecode"),
+    # the FP4 row quantization decode step (the block-scaled FP4 quantization of bf16 rows under a global scale -- E2M1 codes, one E4M3
+    # block scale per sixteen elements in the 128 x 4 scale layout -- in one launch, SM100-class parts): a direct-call entry like the
+    # steps above (also `cudnn.row_quantize.frost.RowQuantizeFp4Decode`)
+    "RowQuantizeFp4Decode": (".row_quantize.frost.row_quantize_fp4_decode", "RowQuantizeFp4Decode"),
+    # the FP8 row quantization decode step (the dynamic FP8 quantization of bf16 rows, each under its own scale -- E4M3 codes, one fp32
+    # scale per row: the row maximum over 448 with a floor -- in one launch, SM100-class parts): a direct-call entry like the steps
+    # above (also `cudnn.row_quantize.frost.RowQuantizeFp8Decode`)
+    "RowQuantizeFp8Decode": (".row_quantize.frost.row_quantize_fp8_decode", "RowQuantizeFp8Decode"),
+    # the row argmax decode step (per row of a bf16 slab the lowest column of the row maximum, or the entry of an id table at that
+    # column, in one launch, SM100-class parts): a direct-call entry like the steps above (also
+    # `cudnn.row_argmax.frost.RowArgmaxDecode`)
+    "RowArgmaxDecode": (".row_argmax.frost.row_argmax_decode", "RowArgmaxDecode"),
     "CompactGqaBackward": (".sdpa.bwd", "CompactGqaBackward"),
     "compact_gqa_backward": (".sdpa.bwd", "compact_gqa_backward"),
     "TailRoPEForward": (".rope", "TailRoPEForward"),
@@ -455,12 +533,18 @@ _LAZY_OPTIONAL_IMPORTS = {
         "MoeEpNativeWeightStorageMode",
     ),
     "MoeEpTrainingBackwardOutputs": (".moe_ep", "MoeEpTrainingBackwardOutputs"),
+    "MoeEpTrainingDiscreteWgradOutputs": (
+        ".moe_ep",
+        "MoeEpTrainingDiscreteWgradOutputs",
+    ),
     "MoeEpTrainingForwardOutputs": (".moe_ep", "MoeEpTrainingForwardOutputs"),
     "MoeEpTrainingWgradOperands": (
         ".moe_ep",
         "MoeEpTrainingWgradOperands",
     ),
+    "MoeEpTrainingWgradOutputs": (".moe_ep", "MoeEpTrainingWgradOutputs"),
     "MoeEpTuningConfig": (".moe_ep", "MoeEpTuningConfig"),
+    "MoeEpWgradLayout": (".moe_ep", "MoeEpWgradLayout"),
     "MoeFormat": (".moe_ep", "MoeFormat"),
     "MoeTensor": (".moe_ep", "MoeTensor"),
     "pack_backward_weights": (".moe_ep", "pack_backward_weights"),
@@ -474,8 +558,10 @@ _LAZY_OPTIONAL_IMPORTS = {
     "block_sparse_attention_forward": (".block_sparse_attention", "block_sparse_attention_forward"),
     "block_sparse_attention_fp8_forward": (".block_sparse_attention", "block_sparse_attention_fp8_forward"),
     "block_sparse_attention_backward": (".block_sparse_attention", "block_sparse_attention_backward"),
+    "block_sparse_attention_backward_metadata": (".block_sparse_attention", "block_sparse_attention_backward_metadata"),
     "kpage_prepare_layout": (".block_sparse_attention", "kpage_prepare_layout"),
     "KPageLayout": (".block_sparse_attention", "KPageLayout"),
+    "BsaBackwardMetadata": (".block_sparse_attention", "BsaBackwardMetadata"),
     "Nvfp4AttentionQatBackward": (".sdpa.bwd", "Nvfp4AttentionQatBackward"),
     "nvfp4_attention_qat_backward": (".sdpa.bwd", "nvfp4_attention_qat_backward"),
     "DSA": (".deepseek_sparse_attention", "DSA"),
@@ -593,6 +679,8 @@ _LAZY_OPTIONAL_IMPORTS = {
         ".gemm.cutedsl.grouped",
         "grouped_gemm_wrapper_sm100",
     ),
+    "GroupedGemmSm90": (".gemm.cutedsl.grouped", "GroupedGemmSm90"),
+    "grouped_gemm_wrapper_sm90": (".gemm.cutedsl.grouped", "grouped_gemm_wrapper_sm90"),
     "grouped_gemm_jax_sm100": (".gemm.cutedsl.grouped", "grouped_gemm_jax_sm100"),
     "grouped_gemm_glu_jax_sm100": (
         ".gemm.cutedsl.grouped",
@@ -793,17 +881,9 @@ def __getattr__(name: str) -> Any:
         globals()[name] = module
         return module
 
-    if name == "jax":
-        # `import cudnn; cudnn.jax.call` works like `import cudnn.jax`.
-        # Deferred so torch-only users never pay the jax import (the submodule
-        # itself raises a descriptive ImportError when jax >= 0.5 is missing).
-        _jax = importlib.import_module(".jax", __name__)
-        globals()["jax"] = _jax
-        return _jax
-
     if name == "torch":
-        # `import cudnn; cudnn.torch.install()` works like `import cudnn.torch`,
-        # mirroring the `jax` branch above. Deferred so `import cudnn` never
+        # `import cudnn; cudnn.torch.install()` works like `import cudnn.torch`.
+        # Deferred so `import cudnn` never
         # eagerly imports torch; the submodule raises its own descriptive error
         # when torch (or the 2.13+ flash-impl registry) is unavailable — which
         # is why this is NOT a _LAZY_OPTIONAL_IMPORTS entry: that path would

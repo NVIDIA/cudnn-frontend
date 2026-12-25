@@ -9,7 +9,7 @@ import torch
 
 from test_sdpa_native_admission_sm80 import _api, _descs, declared_sm80  # noqa: F401
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("direction", ["fwd", "bwd"])

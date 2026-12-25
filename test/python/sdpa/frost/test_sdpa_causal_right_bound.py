@@ -18,7 +18,7 @@ import pytest
 import torch
 
 from cudnn.sdpa import graph_analyzer as ga
-from frost_test_utils import requires_dsl, select_engine
+from frost_test_utils import SM80_BWD_OWNERS, half_engine_names, requires_dsl, select_engine
 
 B, H, S, D = 2, 4, 256, 64
 DTYPE = cudnn.data_type.HALF
@@ -76,6 +76,7 @@ def _fp8_fwd_graph(**mask):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "mask, message",
@@ -98,6 +99,7 @@ def test_forward_rejects_what_the_binding_rejects(mask, message):
     assert message in facts.invalid
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "mask, message",
@@ -114,6 +116,7 @@ def test_fp8_forward_rejects_its_own_spellings(mask, message):
     assert message in facts.invalid
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_backward_explicit_left_bound_wins_over_the_window():
     g, _ = _bwd_graph(sliding_window_length=32, diagonal_band_left_bound=16)
@@ -122,6 +125,7 @@ def test_backward_explicit_left_bound_wins_over_the_window():
     assert facts.window_left == 15  # diagonal_band_left_bound=16, applied after the window as in the binding
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "mask, right_bound, bottom_right",
@@ -142,6 +146,7 @@ def test_backward_explicit_right_bound_wins_as_in_the_binding(mask, right_bound,
     assert facts.bottom_right == bottom_right
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("build", [_fwd_graph, _bwd_graph], ids=["fwd", "bwd"])
 @pytest.mark.parametrize(
@@ -208,7 +213,7 @@ def test_sm80_forward_serves_right_band_widening(d, right_bound):
     o = torch.empty_like(q)
     stats = torch.empty(B, H, S, 1, device="cuda", dtype=torch.float32)
     g, (qt, kt, vt, ot, st) = _fwd_graph(d=d, diagonal_band_right_bound=right_bound)
-    _run(g, "sdpa_fwd_prefill_sm80", {qt: q, kt: k, vt: v, ot: o, st: stats})
+    _run(g, half_engine_names("sm80"), {qt: q, kt: k, vt: v, ot: o, st: stats})
     ref_o, ref_lse, _ = _reference(q, k, v, right_bound)
     torch.testing.assert_close(o.double(), ref_o, atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(stats.squeeze(-1).double(), ref_lse, atol=2e-3, rtol=2e-3)
@@ -229,6 +234,31 @@ def test_sm80_backward_causal_flag_with_right_bound_uses_the_bound(d):
     stats = ref_lse.detach().float().unsqueeze(-1).contiguous()
     dq, dk, dv = (torch.empty_like(q) for _ in range(3))
     g, (qt, kt, vt, ot, dot, st, dqt, dkt, dvt) = _bwd_graph(d=d, use_causal_mask=True, diagonal_band_right_bound=right_bound)
-    _run(g, "sdpa_bwd_sm80", {qt: q, kt: k, vt: v, ot: o, dot: do, st: stats, dqt: dq, dkt: dk, dvt: dv})
+    _run(g, SM80_BWD_OWNERS, {qt: q, kt: k, vt: v, ot: o, dot: do, st: stats, dqt: dq, dkt: dk, dvt: dv})
+    for got, ref in ((dq, q64.grad), (dk, k64.grad), (dv, v64.grad)):
+        torch.testing.assert_close(got.double(), ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.L0
+@_SM80
+@requires_dsl
+def test_sm80_backward_right_band_alone_names_the_two_subgroup_body():
+    """diagonal_band_right_bound=R alone: lowering hands the adapter a causal mask with right bound R, which the D64 body
+    cannot serve, so the graph is owned by the two-subgroup body even at D64 on whole tiles (review on #2609)."""
+    from cudnn.sdpa.bwd import engines
+
+    d, right_bound = 64, 64
+    q, k, v, do = (_bshd(d, seed) for seed in (8, 9, 10, 11))
+    ref_o, ref_lse, (q64, k64, v64) = _reference(q, k, v, right_bound, need_grad=True)
+    ref_o.backward(do.double())
+    o = torch.empty_like(q).copy_(ref_o.detach())
+    stats = ref_lse.detach().float().unsqueeze(-1).contiguous()
+    dq, dk, dv = (torch.empty_like(q) for _ in range(3))
+    g, (qt, kt, vt, ot, dot, st, dqt, dkt, dvt) = _bwd_graph(d=d, diagonal_band_right_bound=right_bound)
+    _run(g, SM80_BWD_OWNERS, {qt: q, kt: k, vt: v, ot: o, dot: do, st: stats, dqt: dq, dkt: dk, dvt: dv})
+    assert g.selected_engine.name == "sdpa_bwd_sm80_f16_two_subgroup"
+    facts = g._facts_for(engines.ga.analyze)
+    d64 = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_bwd_sm80_f16_d64")
+    assert engines.mismatch(d64.capabilities, facts) is not None
     for got, ref in ((dq, q64.grad), (dk, k64.grad), (dv, v64.grad)):
         torch.testing.assert_close(got.double(), ref, atol=2e-2, rtol=2e-2)

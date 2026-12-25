@@ -266,8 +266,8 @@ def test_sm120_causal_split_requires_the_natural_scheduler():
 # --- An attention sink under a split ----------------------------------------
 #
 # The half templates write sink-free partials under a split and the combine
-# folds each head's sink once. The FP8 / MXFP8 templates fold it in their
-# epilogue, so they keep the pair declined (mismatch, config, adapter).
+# folds each head's sink once. Qualified D128 per-tensor FP8 lowering also
+# compiles sink-free partials; other FP8 and all MXFP8 sink splits decline.
 
 
 @pytest.mark.parametrize("split_kv", [1, 4], ids=["unsplit", "split4"])
@@ -315,9 +315,10 @@ def _sink_decode_facts(**over):
     return SdpaGraphFacts(**base)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [64, 128, 256, 512])
-def test_sm120_split_sink_is_eligible_on_the_half_row_only(d):
-    """mismatch() and the template backstop admit a split sink graph at f16 / bf16 and decline it at FP8."""
+def test_sm120_split_sink_is_eligible_on_half_and_exact_fp8_d128(d):
+    """The graph admits qualified D128 FP8; a direct sink-folding template still declines the pair."""
     import cudnn
     from cudnn.frost.tile_dsl.constants import DTYPE_E4M3
     from cudnn.sdpa.fwd.config_sm120 import TemplateParams, validate_params
@@ -325,33 +326,48 @@ def test_sm120_split_sink_is_eligible_on_the_half_row_only(d):
 
     rows = {s.name: s.capabilities for s in ENGINE_SPECS}
     knobs = SdpaFwdKnobs(sched_policy=0, split_kv=4)
-    assert mismatch(rows["sdpa_fwd_prefill_sm120"], _sink_decode_facts(d_qk=d, d_v=d), knobs) is None
+    from frost_test_utils import sm120_half_owner, sm120_owner
+
+    owners = sm120_half_owner(d, d)
+    assert any(mismatch(rows[o], _sink_decode_facts(d_qk=d, d_v=d), knobs) is None for o in (owners if isinstance(owners, tuple) else (owners,)))
     if d <= 256:
         fp8 = _sink_decode_facts(d_qk=d, d_v=d, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.HALF, is_fp8=True)
-        reason = mismatch(rows["sdpa_fwd_prefill_sm120_fp8"], fp8, knobs)
-        assert reason is not None, "SM120 FP8 sink/split is still unsupported"
+        reason = mismatch(rows[sm120_owner("sdpa_fwd_prefill_sm120_fp8", d, d)], fp8, knobs)
+        assert (reason is None) == (d == 128), reason
     validate_params(TemplateParams(has_sink=True, split_kv=4))
     with pytest.raises(ValueError, match="served by the FP16/BF16 templates only"):
         validate_params(TemplateParams(dtype_qkv=DTYPE_E4M3, has_sink=True, split_kv=4), allowed_dtypes=(DTYPE_E4M3,))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("over", [dict(), dict(h_q=32, h_kv=8, d_qk=128, d_v=128, s_kv=65536), dict(h_q=16, h_kv=2, d_qk=256, d_v=256, s_kv=16384)])
 def test_sm120_sink_sets_carry_the_split_choice(monkeypatch, over):
     """The half row hands a sink graph to the split chooser (mocked) and carries its answer, and every set it proposes
-    is admissible; the FP8 row keeps a sink graph unsplit whatever the chooser answers."""
+    is admissible; the FP8 row does the same on the exact D128 dense graph, whose split folds the sink once in the
+    combine (``config_sm100.supports_quantized_split_sink``), and keeps every other FP8 sink graph unsplit."""
     import cudnn
     from cudnn.sdpa.fwd import heuristics
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch
 
     monkeypatch.setattr(heuristics, "choose_split_kv", lambda **_: 4)
     rows = {s.name: s for s in ENGINE_SPECS}
-    half, facts = rows["sdpa_fwd_prefill_sm120"], _sink_decode_facts(**over)
+    # The half row's policy domain: exact D256 records are delegated to their TILE_M-named owners.
+    half, facts = heuristics.sm100_legacy_policy_spec("sdpa_fwd_prefill_sm120"), _sink_decode_facts(**over)
     sets = heuristics._knob_sets(half, facts)
     assert 4 in {knobs.split_kv for knobs in sets}, sets
     for knobs in sets:
         assert mismatch(half.capabilities, facts, knobs) is None, knobs
     fp8 = _sink_decode_facts(dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.HALF, is_fp8=True, **over)
-    assert all((knobs.split_kv or 1) == 1 for knobs in heuristics._knob_sets(rows["sdpa_fwd_prefill_sm120_fp8"], fp8))
+    fp8_sets = heuristics._knob_sets(rows["sdpa_fwd_prefill_sm120_fp8"], fp8)
+    if (fp8.d_qk, fp8.d_v) != (128, 128):
+        assert all((knobs.split_kv or 1) == 1 for knobs in fp8_sets), fp8_sets
+        return
+    from frost_test_utils import sm120_owner
+
+    assert 4 in {knobs.split_kv for knobs in fp8_sets}, fp8_sets
+    owner = rows[sm120_owner("sdpa_fwd_prefill_sm120_fp8", 128, 128)]
+    for knobs in fp8_sets:
+        assert mismatch(owner.capabilities, fp8, knobs) is None, knobs
 
 
 # --- FP8, including a QUANTIZED O ------------------------------------------
@@ -567,7 +583,10 @@ def test_sm120_direct_template_stats_base(fp8, q_tile, splits, stats_log2):
     if fp8:
         amax = torch.zeros(1, device="cuda", dtype=torch.int32)
         unit_scale = torch.ones(1, device="cuda")
-        args += [unit_scale.data_ptr()] * 4 + [amax.data_ptr(), None]
+        # descale_q/k/v, scale_o, amax_o, descale_s, scale_s, sf_o.
+        args += [unit_scale.data_ptr()] * 4 + [amax.data_ptr()] + [unit_scale.data_ptr()] * 2 + [None]
+    # Dense half and FP8 hosts retain both optional THD-origin ABI slots.
+    args += [None, None]
     raw = positional_entry(kernel)
     assert raw is not None
     raw(*args, stream)

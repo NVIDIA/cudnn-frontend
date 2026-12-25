@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 import threading
 from collections import OrderedDict
 from contextvars import ContextVar
@@ -8,6 +9,9 @@ from typing import List, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
+
+from cudnn._device import ensure_current_context
+from cudnn._torch_stream import device_context
 
 _TORCH_DTYPE_TO_CUDNN = {
     torch.float32: 0,  # CUDNN_DATA_FLOAT
@@ -95,19 +99,22 @@ def _fwd_primitive(x: Tensor, weight: Tensor, bias: Tensor, activation: str) -> 
 
     import cudnn
 
-    cudnn.causal_conv1d_forward(
-        torch.cuda.current_stream().cuda_stream,
-        x.data_ptr(),
-        weight.data_ptr(),
-        bias.data_ptr(),
-        y_contiguous.data_ptr(),
-        batch,
-        dim,
-        seq_len,
-        kernel_size,
-        _dtype_to_int(x.dtype),
-        _activation_to_int(activation),
-    )
+    with device_context(x.device):
+        stream = torch.cuda.current_stream(x.device).cuda_stream
+        ensure_current_context(stream, x.device.index)
+        cudnn.causal_conv1d_forward(
+            stream,
+            x.data_ptr(),
+            weight.data_ptr(),
+            bias.data_ptr(),
+            y_contiguous.data_ptr(),
+            batch,
+            dim,
+            seq_len,
+            kernel_size,
+            _dtype_to_int(x.dtype),
+            _activation_to_int(activation),
+        )
     return _match_causal_conv1d_output_layout(y_contiguous, public_x)
 
 
@@ -154,6 +161,7 @@ def _bwd_primitive(grad_out: Tensor, x: Tensor, weight: Tensor, bias: Tensor, ac
     if bias.shape[0] != dim:
         raise ValueError(f"Bias mismatch: x has dim={dim} but bias has shape {bias.shape} " f"(expected bias.shape[0]={dim})")
 
+    public_x = x
     x = x.contiguous()
     weight = weight.contiguous()
     bias = bias.contiguous()
@@ -168,29 +176,37 @@ def _bwd_primitive(grad_out: Tensor, x: Tensor, weight: Tensor, bias: Tensor, ac
 
     import cudnn
 
-    cudnn.causal_conv1d_backward(
-        torch.cuda.current_stream().cuda_stream,
-        x.data_ptr(),
-        weight.data_ptr(),
-        bias.data_ptr(),
-        grad_out.data_ptr(),
-        dx.data_ptr(),
-        dweight.data_ptr(),
-        dbias.data_ptr(),
-        batch,
-        dim,
-        seq_len,
-        kernel_size,
-        _dtype_to_int(x.dtype),
-        _dtype_to_int(grad_dtype),
-        _activation_to_int(activation),
-    )
-    return [dx, dweight.to(x.dtype), dbias.to(x.dtype)]
+    with device_context(x.device):
+        stream = torch.cuda.current_stream(x.device).cuda_stream
+        ensure_current_context(stream, x.device.index)
+        cudnn.causal_conv1d_backward(
+            stream,
+            x.data_ptr(),
+            weight.data_ptr(),
+            bias.data_ptr(),
+            grad_out.data_ptr(),
+            dx.data_ptr(),
+            dweight.data_ptr(),
+            dbias.data_ptr(),
+            batch,
+            dim,
+            seq_len,
+            kernel_size,
+            _dtype_to_int(x.dtype),
+            _dtype_to_int(grad_dtype),
+            _activation_to_int(activation),
+        )
+    return [_match_causal_conv1d_output_layout(dx, public_x), dweight.to(x.dtype), dbias.to(x.dtype)]
 
 
 @torch.library.register_fake("cudnn::causal_conv1d_bwd_primitive")
 def _bwd_fake(grad_out: Tensor, x: Tensor, weight: Tensor, bias: Tensor, activation: str) -> List[Tensor]:
-    return [torch.empty_like(x), torch.empty_like(weight), torch.empty_like(bias)]
+    # dx keeps x's dense layout; dweight and dbias are always contiguous.
+    return [
+        torch.empty_like(x),
+        torch.empty(weight.shape, dtype=weight.dtype, device=weight.device),
+        torch.empty(bias.shape, dtype=bias.dtype, device=bias.device),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +291,19 @@ def _tensor_plan_signature(tensor: Optional[Tensor]):
     )
 
 
+def _per_sequence_plan_signature(tensor: Optional[Tensor]):
+    """Plan signature of a packed per-sequence operand, without its runtime N extent."""
+
+    if tensor is None:
+        return None
+    return (
+        tuple(tensor.shape[1:]),
+        tuple(tensor.stride()[1:]),
+        tensor.dtype,
+        tensor.device,
+    )
+
+
 def _causal_conv1d_training_key(
     x_btd: Tensor,
     weight: Tensor,
@@ -287,23 +316,25 @@ def _causal_conv1d_training_key(
     """Key every plan-time field consumed by the exact-shape training backend.
 
     The routed backend is fixed to BF16 width-four SiLU. Tensor signatures key
-    its remaining specializations: dense versus packed presence, packed N,
-    bias and state presence, final-state output, shapes, strides, dtypes, and
-    device. Device properties key the architecture-dependent schedule, and the
-    torch deterministic-algorithms mode keys the dweight schedule. Runtime
-    ``cu_seqlens`` values are intentionally absent because the kernel consumes
-    them on device.
+    its remaining specializations: dense versus packed presence, bias and
+    state presence, final-state output, shapes, strides, dtypes, and device.
+    Device properties key the architecture-dependent schedule, and the torch
+    deterministic-algorithms mode keys the dweight schedule. Packed N
+    (``cu_seqlens`` length and the state leading extent) and ``cu_seqlens``
+    values are intentionally absent: the plan reads both at run time, so a
+    varying sequence count per microbatch reuses one plan.
     """
 
     properties = torch.cuda.get_device_properties(x_btd.device)
+    state_signature = _tensor_plan_signature if cu_seqlens is None else _per_sequence_plan_signature
     return (
         "bf16-width4-silu",
         "packed" if cu_seqlens is not None else "dense",
         _tensor_plan_signature(x_btd),
         _tensor_plan_signature(weight),
         _tensor_plan_signature(bias),
-        _tensor_plan_signature(cu_seqlens),
-        _tensor_plan_signature(initial_state),
+        _per_sequence_plan_signature(cu_seqlens),
+        state_signature(initial_state),
         bool(output_final_state),
         bool(deterministic),
         (properties.major, properties.minor),
@@ -385,6 +416,12 @@ def _run_causal_conv1d_bulk_backend(
 ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
     """Run the current backend without exporting its lifecycle or result type."""
 
+    from cudnn.causal_conv1d_bulk_sm100.autograd import row_major_view
+
+    # The route admits any contiguous [B, T, D] view; the backend checks exact row-major strides (T == 1 or D == 1 leaves one free).
+    x_btd = row_major_view(x_btd)
+    if initial_state is not None:
+        initial_state = row_major_view(initial_state)
     if _causal_conv1d_native_route(x_btd, weight, bias, initial_state) == "native-autograd":
         backend = _get_causal_conv1d_training_backend(
             x_btd,
@@ -480,14 +517,41 @@ def _can_route_causal_conv1d_bulk(
         return False
 
     try:
-        from cudnn._causal_conv1d_arch import is_functional_arch
+        from cudnn._causal_conv1d_arch import cutedsl_target_requirement_error, is_functional_arch
         from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
 
         installed, version = cutedsl_state()
         capability = torch.cuda.get_device_capability(x.device)
+        if not (installed and not cutedsl_too_old(version) and is_functional_arch(capability)):
+            return False
+        # A target the installed DSL cannot compile for stays off the route instead of failing inside kernel compilation.
+        return cutedsl_target_requirement_error(capability) is None
     except (AttributeError, ImportError, OSError, RuntimeError):
         return False
-    return installed and not cutedsl_too_old(version) and is_functional_arch(capability)
+
+
+_BACKEND_STATUS_TEXT = re.compile(r"^(cudnn\w+) failed with status (\d+)$")
+# The cuDNN backend's NOT_SUPPORTED status family: the loaded library does not serve the call on this device.
+_BACKEND_NOT_SUPPORTED_STATUS = range(3000, 4000)
+
+
+def _causal_conv1d_backend_decline(error: RuntimeError, device: torch.device) -> Optional[NotImplementedError]:
+    """Return the typed decline for a backend status of the NOT_SUPPORTED family, or None.
+
+    The binding reports ``<backend call> failed with status <code>``. A code in
+    3000 .. 3999 says the loaded cuDNN library does not serve this call on this
+    device (a target it was not built for, a sublibrary that is not installed):
+    a decline of the call, not a failure of it. Every other error is left as is.
+    """
+
+    match = _BACKEND_STATUS_TEXT.match(str(error))
+    if match is None or int(match.group(2)) not in _BACKEND_NOT_SUPPORTED_STATUS:
+        return None
+    major, minor = torch.cuda.get_device_capability(device)
+    return NotImplementedError(
+        f"the loaded cuDNN library does not support this causal_conv1d call on compute capability {major}.{minor} "
+        f"({match.group(1)} returned the not-supported status {match.group(2)})"
+    )
 
 
 def _normalize_causal_conv1d_activation(activation: Optional[str]) -> str:
@@ -684,6 +748,7 @@ def causal_conv1d(
     initial_states: Optional[Tensor] = None,
     return_final_states: bool = False,
     final_states_out: Optional[Tensor] = None,
+    backend: str = "auto",
 ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
     r"""Apply depthwise causal convolution to ``x[B, D, T]``.
 
@@ -704,16 +769,33 @@ def causal_conv1d(
     modes fail explicitly without changing the public state shape to match a
     backend cache convention.
 
-    ``final_states_out`` must not share memory with any input. The backward
+    ``backend="cake"`` opts into deterministic Cake training kernels on
+    SM100a/SM103a/SM107a with CUDA 13.4+. This route requires native channel-last
+    BF16 storage, width four, SiLU, channels divisible by eight, FP32 or BF16
+    parameters, and no initial/final states. Backward requires a native
+    channel-last gradient. See the causal-convolution API guide for details.
+
+    ``final_states_out`` must not share memory with any input. The default backend backward
     honors ``torch.use_deterministic_algorithms``: bias-free calls switch to a
     deterministic dweight schedule, while calls with ``bias`` raise (or warn
     under ``warn_only=True``) because dbias accumulates with FP32 atomics.
     """
 
+    if backend not in ("auto", "cake"):
+        raise ValueError("backend must be 'auto' or 'cake'")
     _reset_causal_conv1d_last_route()
     normalized_activation = _normalize_causal_conv1d_activation(activation)
     if seq_idx is not None and cu_seqlens is not None:
         raise ValueError("seq_idx and cu_seqlens are mutually exclusive")
+    if backend == "cake":
+        _validate_causal_conv1d_sequence_contract(x, weight, bias, seq_idx, cu_seqlens, initial_states, return_final_states, final_states_out)
+        if normalized_activation != "silu" or seq_idx is not None or initial_states is not None or return_final_states or final_states_out is not None:
+            raise NotImplementedError("Cake causal_conv1d supports SiLU with zero initial history and no returned state")
+        from cudnn.causal_conv1d_cake.autograd import causal_conv1d as cake_causal_conv1d
+
+        output = cake_causal_conv1d(x, weight, bias, cu_seqlens)
+        _record_causal_conv1d_route("cake")
+        return output
     state_or_seq_idx_call = seq_idx is not None or initial_states is not None or return_final_states or final_states_out is not None
     if state_or_seq_idx_call:
         _validate_causal_conv1d_sequence_contract(
@@ -772,7 +854,13 @@ def causal_conv1d(
         raise NotImplementedError("BF16 activation with FP32 weight requires the native channel-last " "width-four SiLU route")
     if bias is None:
         bias = torch.zeros(weight.shape[0], device=x.device, dtype=x.dtype)
-    output = torch.ops.cudnn.causal_conv1d_fwd_primitive(x, weight, bias, normalized_activation)
+    try:
+        output = torch.ops.cudnn.causal_conv1d_fwd_primitive(x, weight, bias, normalized_activation)
+    except RuntimeError as error:
+        decline = _causal_conv1d_backend_decline(error, x.device)
+        if decline is None:
+            raise
+        raise decline from error
     _record_causal_conv1d_route("generic-cudnn")
     return output
 
@@ -821,19 +909,22 @@ def _nwh_fwd_primitive(x: Tensor, weight: Tensor, bias: Tensor, activation: str)
 
     import cudnn
 
-    cudnn.causal_conv1d_nwh_forward(
-        torch.cuda.current_stream().cuda_stream,
-        x.data_ptr(),
-        weight.data_ptr(),
-        bias.data_ptr(),
-        y.data_ptr(),
-        batch,
-        dim,
-        seq_len,
-        kernel_size,
-        _dtype_to_int(x.dtype),
-        _activation_to_int(activation),
-    )
+    with device_context(x.device):
+        stream = torch.cuda.current_stream(x.device).cuda_stream
+        ensure_current_context(stream, x.device.index)
+        cudnn.causal_conv1d_nwh_forward(
+            stream,
+            x.data_ptr(),
+            weight.data_ptr(),
+            bias.data_ptr(),
+            y.data_ptr(),
+            batch,
+            dim,
+            seq_len,
+            kernel_size,
+            _dtype_to_int(x.dtype),
+            _activation_to_int(activation),
+        )
     return y
 
 
@@ -894,23 +985,26 @@ def _nwh_bwd_primitive(grad_out: Tensor, x: Tensor, weight: Tensor, bias: Tensor
 
     import cudnn
 
-    cudnn.causal_conv1d_nwh_backward(
-        torch.cuda.current_stream().cuda_stream,
-        x.data_ptr(),
-        weight.data_ptr(),
-        bias.data_ptr(),
-        grad_out.data_ptr(),
-        dx.data_ptr(),
-        dweight.data_ptr(),
-        dbias.data_ptr(),
-        batch,
-        dim,
-        seq_len,
-        kernel_size,
-        _dtype_to_int(x.dtype),
-        _dtype_to_int(grad_dtype),
-        _activation_to_int(activation),
-    )
+    with device_context(x.device):
+        stream = torch.cuda.current_stream(x.device).cuda_stream
+        ensure_current_context(stream, x.device.index)
+        cudnn.causal_conv1d_nwh_backward(
+            stream,
+            x.data_ptr(),
+            weight.data_ptr(),
+            bias.data_ptr(),
+            grad_out.data_ptr(),
+            dx.data_ptr(),
+            dweight.data_ptr(),
+            dbias.data_ptr(),
+            batch,
+            dim,
+            seq_len,
+            kernel_size,
+            _dtype_to_int(x.dtype),
+            _dtype_to_int(grad_dtype),
+            _activation_to_int(activation),
+        )
     return [dx, dweight.to(x.dtype), dbias.to(x.dtype)]
 
 
@@ -1043,21 +1137,24 @@ def _b2b_fwd_primitive(x: Tensor, weights_proj: Tensor, weights_mixer: Tensor, s
 
     import cudnn
 
-    cudnn.b2b_causal_conv1d_forward(
-        torch.cuda.current_stream().cuda_stream,
-        x.data_ptr(),
-        weights_proj.data_ptr(),
-        weights_mixer.data_ptr(),
-        skip_bias.data_ptr(),
-        y.data_ptr(),
-        y_gated.data_ptr(),
-        batch,
-        dim,
-        seq_len,
-        kernel_size_proj,
-        kernel_size_mixer,
-        _dtype_to_int(x.dtype),
-    )
+    with device_context(x.device):
+        stream = torch.cuda.current_stream(x.device).cuda_stream
+        ensure_current_context(stream, x.device.index)
+        cudnn.b2b_causal_conv1d_forward(
+            stream,
+            x.data_ptr(),
+            weights_proj.data_ptr(),
+            weights_mixer.data_ptr(),
+            skip_bias.data_ptr(),
+            y.data_ptr(),
+            y_gated.data_ptr(),
+            batch,
+            dim,
+            seq_len,
+            kernel_size_proj,
+            kernel_size_mixer,
+            _dtype_to_int(x.dtype),
+        )
     return y, y_gated
 
 
@@ -1143,26 +1240,29 @@ def _b2b_bwd_primitive(
 
     import cudnn
 
-    cudnn.b2b_causal_conv1d_backward(
-        torch.cuda.current_stream().cuda_stream,
-        x.data_ptr(),
-        weights_proj.data_ptr(),
-        weights_mixer.data_ptr(),
-        skip_bias.data_ptr(),
-        y.data_ptr(),
-        grad_y.data_ptr(),
-        dx.data_ptr(),
-        dweights_proj.data_ptr(),
-        dweights_mixer.data_ptr(),
-        dskip_bias.data_ptr(),
-        batch,
-        dim,
-        seq_len,
-        kernel_size_proj,
-        kernel_size_mixer,
-        _dtype_to_int(x.dtype),
-        _dtype_to_int(grad_dtype),
-    )
+    with device_context(x.device):
+        stream = torch.cuda.current_stream(x.device).cuda_stream
+        ensure_current_context(stream, x.device.index)
+        cudnn.b2b_causal_conv1d_backward(
+            stream,
+            x.data_ptr(),
+            weights_proj.data_ptr(),
+            weights_mixer.data_ptr(),
+            skip_bias.data_ptr(),
+            y.data_ptr(),
+            grad_y.data_ptr(),
+            dx.data_ptr(),
+            dweights_proj.data_ptr(),
+            dweights_mixer.data_ptr(),
+            dskip_bias.data_ptr(),
+            batch,
+            dim,
+            seq_len,
+            kernel_size_proj,
+            kernel_size_mixer,
+            _dtype_to_int(x.dtype),
+            _dtype_to_int(grad_dtype),
+        )
     return [
         dx,
         dweights_proj.to(x.dtype),

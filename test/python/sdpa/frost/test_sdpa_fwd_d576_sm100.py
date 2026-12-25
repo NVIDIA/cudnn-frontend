@@ -270,6 +270,7 @@ def test_native_d576_long_cache_split_replay():
         graph.reset()
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @requires_dsl
 @requires_pre_rubin_blackwell
@@ -278,11 +279,11 @@ def test_native_d576_long_cache_split_replay():
 def test_native_d576_register_split_sass(tmp_path, arch, monkeypatch, thd, splits):
     import os
     import sys
-    from frost_test_utils import assert_no_new_spills, run_sass_probe, sass_probe_source
+    from frost_test_utils import assert_no_new_spills, run_sass_probe, forward_sass_probe_source
 
     # Preserve the tested source and DSL paths in the fresh compiler process.
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(sys.path))
-    probe = sass_probe_source(
+    probe = forward_sass_probe_source(
         """
         thd = params_kw["thd"]
         params = TemplateParams(dtype_qkv=2, d_flavor=576, mma_2x2=True,
@@ -311,7 +312,9 @@ def test_native_d576_register_split_sass(tmp_path, arch, monkeypatch, thd, split
     result = run_sass_probe(tmp_path, probe_src=probe, arch=arch, params={"thd": thd, "splits": splits}, tag="native_d576", timeout=180)
     assert result.expect["SMEM_TOTAL"] == 224120
     assert result.stats["ALLOC_192"] == result.stats["ALLOC_208"] == 1
-    assert result.stats["DEALLOC_40"] == 4
+    # All four service warps release at one common instruction before role dispatch.
+    # TestServiceRegisterRelease checks the emitted PTX guard's lane participation.
+    assert result.stats["DEALLOC_40"] == 1
     assert_no_new_spills(result.stats, {"LDL": 0, "STL": 0})
 
 

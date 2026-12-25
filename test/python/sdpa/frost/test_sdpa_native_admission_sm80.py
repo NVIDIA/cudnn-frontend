@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import cudnn
+from cudnn._device import DeviceInfo
 from cudnn.api_base import TensorDesc
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.bwd import engines as backward
@@ -16,7 +17,7 @@ from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm80
 from cudnn.sdpa.fwd import engines as forward
 from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 DATA_ROLES = ("q", "k", "v", "o", "do", "dq", "dk", "dv")
 
 
@@ -25,13 +26,16 @@ def declared_sm80(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    # A100's SM count and shared memory: the wide tile's wave rule reads them, and the CPU lane has no driver.
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 108))
+    monkeypatch.setattr(DeviceInfo, "shared_memory_per_multiprocessor", property(lambda self: 164 * 1024))
 
 
-def _descs(d=96, dv=80, *, bad_role=None, thd=False, singleton=False):
+def _descs(d=96, dv=80, *, bad_role=None, thd=False, singleton=False, s_q=32):
     descs = {}
     for role in DATA_ROLES:
         width = d if role in ("q", "k", "dq", "dk") else dv
-        shape = (1 if singleton else 2, 1 if singleton else 4, 32, width)
+        shape = (1 if singleton else 2, 1 if singleton else 4, s_q, width)
         hs = width + 8
         ts = shape[1] * hs + 16
         stride = (7 if thd or singleton else shape[2] * ts + 8, 3 if singleton else hs, ts, 1)
@@ -51,7 +55,12 @@ def _api(direction, descs, **kwargs):
 
 def _facts(direction, descs, *, thd=False):
     def ref(desc):
-        return SimpleNamespace(get_dim=lambda: desc.shape, get_stride=lambda: desc.stride, get_data_type=lambda: cudnn.data_type.BFLOAT16)
+        return SimpleNamespace(
+            get_dim=lambda: desc.shape,
+            get_stride=lambda: desc.stride,
+            get_data_type=lambda: cudnn.data_type.BFLOAT16,
+            ragged_offset=SimpleNamespace() if thd else None,
+        )
 
     q, k, v = (descs[n] for n in ("q", "k", "v"))
     return ga.SdpaGraphFacts(
@@ -76,8 +85,67 @@ def _facts(direction, descs, *, thd=False):
 
 
 def _mismatch(direction, facts):
-    module = backward if direction == "bwd" else forward
-    return module.mismatch(module._sm80_spec().capabilities, facts)
+    if direction == "bwd":
+        # The row delegates every body: check the explicit engine its selector names for this graph.
+        selected = backward._sm80_spec().capabilities.select_implementation(facts)
+        owner = selected if isinstance(selected, str) else selected[0]
+        spec = next(s for s in backward.ENGINE_SPECS if s.name == owner)
+        return backward.mismatch(spec.capabilities, facts)
+    from cudnn.sdpa.fwd.kernels.sm80 import half_flavor_contract as half
+
+    owner = half.implementation_for(facts.d_qk, facts.d_v, bool(facts.has_paged_kv))
+    spec = next((s for s in forward.ENGINE_SPECS if s.name == owner), None) or forward._sm80_spec()
+    return forward.mismatch(spec.capabilities, facts)
+
+
+@pytest.mark.parametrize("d,dv", [(512, 512), (576, 512), (288, 384), (520, 504)])
+@pytest.mark.parametrize("thd", [False, True])
+def test_wide_forward_admission_keeps_backward_boundary(d, dv, thd):
+    descs, facts = _forward_thd_case(d, dv) if thd else (_descs(d, dv), _facts("fwd", _descs(d, dv)))
+    api = _api("fwd", descs, thd=thd, seq_kv_lens_present=thd, max_total_seq_len_q=64 if thd else None)
+    assert api.check_support()
+    assert (api.kernel_tile_m, api.kernel_tile_n, api.kernel_num_warps) == (32, 16, 4)
+    assert _mismatch("fwd", facts) is None
+    # The backward's wide body takes the same pairs: D_QK up to 576, D_V up to 512, in either order.
+    assert (_mismatch("bwd", _facts("bwd", descs, thd=thd)) is None) == (dv <= 512 and d <= 576)
+
+
+@pytest.mark.parametrize("s_q,tile", [(32, (32, 16, 4)), (64, (64, 32, 8))])
+def test_wide_forward_default_tile_follows_packed_rows(s_q, tile):
+    api = _api("fwd", _descs(576, 512, s_q=s_q))
+    assert api.check_support()
+    assert (api.kernel_tile_m, api.kernel_tile_n, api.kernel_num_warps) == tile
+
+
+def test_wide_forward_keeps_the_narrow_tile_when_the_wide_one_costs_a_wave():
+    """96 packed rows: the 64-row tile launches 2 CTAs per unit at one CTA per SM, the 32-row tile 3 at two per SM. Within one
+    wave of both the wide tile leads; once its CTAs spill past one wave while the narrow tile's do not, the narrow tile leads."""
+    from cudnn._device import device_info
+
+    sms = device_info(torch.cuda.current_device()).sm_count
+    split = sms // 16 + 1  # units = 8 * split lands in (sms / 2, 2 * sms / 3]
+    if not (sms < 16 * split and 24 * split <= 2 * sms):
+        pytest.skip(f"no split puts the wide tile one wave behind on {sms} SMs")
+    narrow = _api("fwd", _descs(576, 512, s_q=96))
+    spilled = _api("fwd", _descs(576, 512, s_q=96), split_kv=split)
+    assert narrow.check_support() and spilled.check_support()
+    assert (narrow.kernel_tile_m, narrow.kernel_tile_n) == (64, 32)
+    assert (spilled.kernel_tile_m, spilled.kernel_tile_n) == (32, 16)
+
+
+@pytest.mark.parametrize("tile_m,tile_n", [(16, None), (128, None), (None, 64)])
+def test_wide_forward_declines_unbounded_explicit_geometry(tile_m, tile_n):
+    api = _api("fwd", _descs(576, 512), tile_m=tile_m, tile_n=tile_n)
+    with pytest.raises(ValueError, match="wide heads require"):
+        api.check_support()
+
+
+@pytest.mark.parametrize("d,dv", [(584, 512), (512, 520)])
+def test_wide_forward_declines_outside_native_envelope(d, dv):
+    api = _api("fwd", _descs(d, dv))
+    with pytest.raises(ValueError, match="exceeds supported envelope"):
+        api.check_support()
+    assert _mismatch("fwd", _facts("fwd", _descs(d, dv))) is not None
 
 
 @pytest.mark.parametrize("direction,role", [("fwd", n) for n in DATA_ROLES[:4]] + [("bwd", n) for n in DATA_ROLES])
@@ -182,3 +250,12 @@ def test_backward_incomplete_auxiliary_declarations_decline(missing):
     kwargs = {"sample_" + n: desc for n, desc in aux.items() if n != missing}
     with pytest.raises(NotImplementedError, match=missing):
         _api("bwd", descs, has_bias=True, bias_is_fp32=True, **kwargs).check_support()
+
+
+def test_forward_thd_dense_port_keeps_batch_stride():
+    descs, facts = _forward_thd_case(128, 128)
+    facts.o_t.ragged_offset = None
+    assert "o" in _mismatch("fwd", facts)
+    dense_o = _descs(128, 128)["o"]
+    facts.o_t.get_stride = lambda: dense_o.stride
+    assert _mismatch("fwd", facts) is None

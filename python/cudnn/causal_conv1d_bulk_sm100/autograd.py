@@ -5,7 +5,7 @@
 
 This module intentionally stays separate from the inference API while the
 backward schedules are being compared.  Construction compiles the exact-shape
-backward once; calls then expose an ordinary PyTorch autograd edge. Packed
+backward once (packed N stays a runtime value); calls then expose an ordinary PyTorch autograd edge. Packed
 calls consume device ``cu_seqlens`` and optional BF16 channel bias. Bias-free
 calls may retain their width-four filter in FP32. Optional
 full-width initial/final state uses the same prefill-to-decode ABI as forward;
@@ -23,6 +23,22 @@ from .backward import (
     CausalConv1dBulkBwdPrototype,
     compile_causal_conv1d_bulk_bwd_prototype,
 )
+
+
+def row_major_view(tensor: torch.Tensor) -> torch.Tensor:
+    """A contiguous ``tensor`` with the row-major strides the backend compares exactly.
+
+    PyTorch leaves the stride of a size-1 dimension free: a ``[B, 1, D]`` tensor with strides ``(D, 1, 1)`` is contiguous, and
+    a channel-last ``[B, D, T]`` input with ``T == 1`` transposes to one.  Flattening and re-viewing gives the canonical strides
+    over the same storage, without a copy."""
+    expected = []
+    running = 1
+    for size in reversed(tensor.shape):
+        expected.append(running)
+        running *= max(size, 1)
+    if tuple(reversed(expected)) == tuple(tensor.stride()):
+        return tensor
+    return tensor.reshape(-1).view(tensor.shape)
 
 
 class _CausalConv1dBulkAutogradFunction(torch.autograd.Function):
@@ -80,11 +96,11 @@ class _CausalConv1dBulkAutogradFunction(torch.autograd.Function):
             saved_index += 1
         initial_state = saved_tensors[saved_index] if ctx.has_initial_state else None
         backend: CausalConv1dBulkBwdPrototype = ctx.backend
-        dy = dy.contiguous()
+        dy = row_major_view(dy.contiguous())
         if ctx.output_final_state:
             if d_final_state is None:
                 raise RuntimeError("autograd did not materialize the required d_final_state")
-            d_final_state = d_final_state.contiguous()
+            d_final_state = row_major_view(d_final_state.contiguous())
         elif d_final_state is not None:
             raise RuntimeError("received d_final_state for a forward without final-state output")
         dx = torch.empty_like(x, memory_format=torch.contiguous_format)
@@ -103,17 +119,18 @@ class _CausalConv1dBulkAutogradFunction(torch.autograd.Function):
         d_initial_state = None
         if initial_state is not None:
             d_initial_state = torch.empty_like(initial_state, memory_format=torch.contiguous_format)
+        num_sequences = backend.runtime_num_sequences(cu_seqlens)
         workspace = None
-        if backend.dweight_workspace_numel:
+        if backend.dweight_workspace_numel_for(num_sequences):
             workspace = torch.empty(
-                backend.dweight_workspace_numel,
+                backend.dweight_workspace_numel_for(num_sequences),
                 dtype=torch.float32,
                 device=weight.device,
             )
         packed_tile_map = None
-        if backend.packed_tile_map_numel:
+        if backend.packed_tile_map_numel_for(num_sequences):
             packed_tile_map = torch.empty(
-                backend.packed_tile_map_numel,
+                backend.packed_tile_map_numel_for(num_sequences),
                 dtype=torch.int32,
                 device=weight.device,
             )
@@ -197,9 +214,10 @@ class CausalConv1dBulkAutogradPrototype:
         self.backward_backend._validate_runtime_tensor(weight, self.backward_backend.weight_desc, "Weight")
         if (cu_seqlens is None) != (self.backward_backend.cu_seqlens_desc is None):
             raise ValueError("cu_seqlens presence must match the compiled signature")
+        num_sequences = self.backward_backend.runtime_num_sequences(cu_seqlens)
         if cu_seqlens is not None:
             assert self.backward_backend.cu_seqlens_desc is not None
-            self.backward_backend._validate_runtime_tensor(cu_seqlens, self.backward_backend.cu_seqlens_desc, "cu_seqlens")
+            self.backward_backend.validate_per_sequence_tensor(cu_seqlens, self.backward_backend.cu_seqlens_desc, num_sequences, "cu_seqlens")
         if (bias is None) != (self.backward_backend.bias_desc is None):
             raise ValueError("Bias presence must match the compiled signature")
         if bias is not None:
@@ -209,7 +227,7 @@ class CausalConv1dBulkAutogradPrototype:
             raise ValueError("Initial state presence must match the compiled signature")
         if initial_state is not None:
             assert self.backward_backend.initial_state_desc is not None
-            self.backward_backend._validate_runtime_tensor(initial_state, self.backward_backend.initial_state_desc, "Initial state")
+            self.backward_backend.validate_per_sequence_tensor(initial_state, self.backward_backend.initial_state_desc, num_sequences, "Initial state")
         if output_final_state is None:
             output_final_state = self.output_final_state
         elif not isinstance(output_final_state, bool):

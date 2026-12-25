@@ -11,7 +11,7 @@ second phase before warpgroup 1's parity wait; the wait aliased, warpgroup 1 nev
 cc 10.3 at ~80 % of launches on square bottom-right-causal split-KV graphs (#1532) and intermittently on the cc 10.0 paged-THD
 capture/replay CI case (#1525).  Fix: each warpgroup waits ITS OWN slot, whose chain runs through its own stats publish.
 
-Two pins.  (1) Source, no GPU: none of the eleven two-warpgroup forward kernels waits ``mb_o_empty[0]`` at the top of the tile any more.  (2) Device,
+Two pins.  (1) Source, no GPU: none of the two-warpgroup forward kernels below waits ``mb_o_empty[0]`` at the top of the tile any more.  (2) Device,
 in a SUBPROCESS under a wall budget so a regression can never wedge the suite: the smallest shape that hung deterministically on a
 cc 10.3 part (B=1, H=32, S_q = S_kv = 2048, D=128, bf16, bottom-right causal, TILE_CGA_M=2, SPLIT_KV=16, PACK_GQA=0) runs 20
 back-to-back synchronised executes and matches an fp32 reference.
@@ -27,28 +27,33 @@ import textwrap
 
 import pytest
 
-from frost_test_utils import requires_blackwell, requires_dsl
+from frost_test_utils import _SM, requires_blackwell, requires_dsl
 
 pytestmark = [pytest.mark.L0]
 
 _KERNELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", "python", "cudnn", "sdpa", "fwd", "kernels")
-# Every forward kernel with TWO softmax warpgroups on the classic pipeline (sub_tile_id 0 / 1).  ``sm100/decode_d128_f16.py`` is
+# Every forward kernel with TWO softmax warpgroups on the classic pipeline (sub_tile_id 0 / 1).  ``sm100/d128_f16_single_q/kernel.py`` is
 # deliberately absent: SOFTMAX_WARPGROUPS=1 there, so its single warpgroup's own publish IS slot 0's back-edge.
 _TWO_WARPGROUP_KERNELS = (
-    "sm100/prefill_d128_f16.py",
-    "sm100/prefill_d128_fp8.py",
-    "sm100/prefill_d128_mxfp8.py",
-    "sm100/prefill_d192_d128_fp8.py",
-    "sm100/prefill_d192_d128_mxfp8.py",
-    "sm107/prefill_d128_f16.py",
-    "sm107/prefill_d128_fp8.py",
-    "sm107/prefill_d128_mxfp8.py",
-    "sm107/prefill_d192_d128_f16.py",
-    "sm107/prefill_d192_d128_fp8.py",
-    "sm107/prefill_d192_d128_mxfp8.py",
+    "sm100/d128_f16_multi_q/kernel.py",
+    "sm100/d128_fp8_multi_q/kernel.py",
+    "sm100/d128_mxfp8_multi_q/kernel.py",
+    "sm100/d192_fp8_multi_q/kernel.py",
+    "sm100/d192_mxfp8_multi_q/kernel.py",
+    "sm107/d128_f16_multi_q/kernel.py",
+    "sm107/small_f16_batch_pair/kernel.py",
+    "sm107/d128_fp8_multi_q/kernel.py",
+    "sm107/d128_mxfp8_multi_q/kernel.py",
+    "sm107/d192_f16_multi_q/kernel.py",
+    "sm107/d192_fp8_multi_q/kernel.py",
+    "sm107/d192_mxfp8_multi_q/kernel.py",
 )
+# The sm107 d192x128 quantized kernels start a tile on ``mb_tile_go``: softmax warpgroup 1 and the correction group (after O
+# sub-tile 0) arrive it, and the correction group waits its own O slot, so the softmax warpgroups carry no top-of-tile mb_o_empty wait.
+_TILE_GATE_KERNELS = ("sm107/d192_fp8_multi_q/kernel.py", "sm107/d192_mxfp8_multi_q/kernel.py")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kernel", _TWO_WARPGROUP_KERNELS)
 def test_softmax_top_of_tile_wait_is_on_the_warpgroups_own_o_slot(kernel):
     src = open(os.path.join(_KERNELS, kernel)).read()
@@ -58,12 +63,18 @@ def test_softmax_top_of_tile_wait_is_on_the_warpgroups_own_o_slot(kernel):
     assert not re.search(
         r"mb_o_empty\[0\].*epilogue_state", code
     ), f"{kernel}: a softmax warpgroup waits slot 0 of mb_o_empty at the top of the tile (no back-edge from warpgroup 1)"
-    # One own-slot wait per tile body: the sm107 d128 kernel carries a second body (the resident-bias pair-step tile) whose
-    # top-of-step wait follows the same slot discipline; every other kernel has one body.
+    # Each isolated body owns one wait. The resident-bias pair-step body has
+    # its own entry above, so both sides of the split keep this regression pin.
     waits = len(re.findall(r"mb_o_empty\[sub_tile_id\].*epilogue_state", code))
-    assert waits == (
-        2 if kernel == "sm107/prefill_d128_f16.py" else 1
-    ), f"{kernel}: expected one per-warpgroup top-of-tile mb_o_empty wait per tile body, found {waits}"
+    if kernel in _TILE_GATE_KERNELS:
+        assert waits == 0 and not re.search(r"mb_o_empty\[sub_tile_id\]", code), f"{kernel}: the softmax warpgroups wait the tile gate, not mb_o_empty"
+        assert len(re.findall(r"mb_tile_go\.wait\(", code)) == 1, f"{kernel}: one top-of-tile gate wait"
+        assert re.search(r"init_count=CFG\.CORR_LANES \+ CFG\.SOFTMAX_LANES", code), f"{kernel}: the gate counts the correction lanes and one softmax warpgroup"
+        assert re.search(r"sub_tile_id == 1\):\n\s+mb_tile_go\.arrive\(\)", code), f"{kernel}: softmax warpgroup 1 arrives the gate (its back-edge)"
+        assert re.search(r"qs == 0\):\n\s+mb_tile_go\.arrive\(\)", code), f"{kernel}: the correction group arrives the gate after O sub-tile 0"
+        assert re.search(r"mb_o_empty\[qs\]\.wait\(o_empty_phase", code), f"{kernel}: the correction group waits its own O slot"
+        return
+    assert waits == 1, f"{kernel}: expected one per-warpgroup top-of-tile mb_o_empty wait per tile body, found {waits}"
 
 
 _CHILD = textwrap.dedent(r"""
@@ -84,12 +95,28 @@ _CHILD = textwrap.dedent(r"""
     ot, _ = g.sdpa(q=qt, k=kt, v=vt, attn_scale=1 / math.sqrt(d), generate_stats=False, use_causal_mask_bottom_right=True)
     ot.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride())).set_data_type(cudnn.data_type.BFLOAT16)
     g.validate(); g.build_operation_graph(); g.create_execution_plans([cudnn.heur_mode.A])
-    first = next(i for i in range(len(g.plans)) if is_python_engine(g.plans[i].engine_id))
-    engine, knobs = g.get_engine_and_knobs_at_index(first)
-    pub = dict(knobs); pub.update({K.SPLIT_KV: split, K.TILE_CGA_M: cga, K.PACK_GQA: 0, K.SCHED_POLICY: 0})
-    g.create_execution_plan(engine, pub)
-    idx = g.get_execution_plan_count() - 1
-    g.select_plan(idx); g.check_support(); g.build_plans()
+    # The first ranked python engine whose contract admits this split and cluster; an engine may decline the forced knobs.
+    # ImportError is not a decline here: a missing dependency must fail the test, not skip it.
+    idx, tried = None, set()
+    for i in [i for i in range(len(g.plans)) if is_python_engine(g.plans[i].engine_id)]:
+        engine, knobs = g.get_engine_and_knobs_at_index(i)
+        if engine in tried:
+            continue
+        tried.add(engine)
+        pub = dict(knobs); pub.update({K.SPLIT_KV: split, K.TILE_CGA_M: cga, K.PACK_GQA: 0, K.SCHED_POLICY: 0})
+        g.create_execution_plan(engine, pub)
+        j = g.get_execution_plan_count() - 1
+        g.select_plan(j)
+        try:
+            g.check_support(); g.build_plans()
+        except (NotImplementedError, cudnn.cudnnGraphNotSupportedError) as exc:
+            print("declined", g.get_plan_name_at_index(j), exc, flush=True)
+            continue
+        idx = j
+        break
+    if idx is None:
+        print("NO_SPLIT_CGA2_PLAN", flush=True)
+        sys.exit(0)
     print("plan", g.get_plan_name_at_index(idx), flush=True)
     ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
     for i in range(n_exec):
@@ -119,6 +146,11 @@ def test_square_causal_split_kv_cga2_completes_every_launch(tmp_path):
         out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         pytest.fail(f"HANG: the split-KV cga2 bottom-right-causal child did not finish within {budget_s:.0f} s (the #1532 signature).\n{out[-3000:]}")
     assert proc.returncode == 0, f"child failed rc={proc.returncode}\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
+    if "NO_SPLIT_CGA2_PLAN" in proc.stdout:
+        # The #1532 body is the SM100 single-Q one; the Rubin shared body runs at its own fixed cluster.
+        assert 107 <= _SM <= 109, proc.stdout[-2000:]
+        declines = [line for line in proc.stdout.splitlines() if line.startswith("declined ")]
+        pytest.skip("no Rubin engine admits split-KV at TILE_CGA_M=2 for this graph: " + "; ".join(declines))
     assert proc.stdout.count(" ok") == 20 and "OK" in proc.stdout, proc.stdout[-2000:]
 
 
@@ -141,7 +173,7 @@ _D512_SWA_CHILD = textwrap.dedent(r"""
 
     def delayed(path, params, tag="template", **kwargs):
         p = Path(path)
-        if p.parent.name == "sm100" and p.name == "prefill_d512_mxfp8.py":
+        if p.parent.name == "d512_mxfp8_retained_p" and p.name == "kernel.py":
             source = p.read_text()
             begin = source.index("def _softmax_warp_group(")
             end = source.index("\n@cute.jit", begin)
@@ -151,15 +183,14 @@ _D512_SWA_CHILD = textwrap.dedent(r"""
             # P is already published for BOTH Dv slices. Delay the softmax role
             # here so their two O-empty phases finish before its next tile wait.
             delay = (
-                "        if cutlass.const_expr(_SWA_REUSE_P):\n"
-                "            delayed_start = cute.arch.globaltimer()\n"
-                "            while cute.arch.globaltimer() - delayed_start < cutlass.Int64(10_000_000):\n"
-                "                pass\n"
+                "        delayed_start = cute.arch.globaltimer()\n"
+                "        while cute.arch.globaltimer() - delayed_start < cutlass.Int64(10_000_000):\n"
+                "            pass\n"
             )
             target = Path(work) / "template_d512_delayed_softmax.py"
             target.write_text(source[:begin] + section.replace(anchor, delay + anchor) + source[end:])
             module = original_load(str(target), params, tag, **kwargs)
-            assert module._SWA_REUSE_P, "the two-output-slice path was not exercised"
+            assert module.TEMPLATE_NAME == "prefill_d512_mxfp8_retained_p", "the retained-P two-output-slice path was not exercised"
             if params.thd_varlen:
                 # This kernel's THD claim loop normally gets the full envelope
                 # grid. Enable the existing test launch cap on this private
@@ -237,6 +268,8 @@ def test_d512_swa_waits_for_both_output_slices(tmp_path, layout):
     assert proc.returncode == 0 and "D512_DELAYED_SOFTMAX_PASS" in proc.stdout, f"rc={proc.returncode}\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_scheduler_and_credit_target_select_the_same_layouts():
     """A local scheduler cannot wait for credits routed only to the CLC leader.
 
@@ -289,6 +322,8 @@ def test_scheduler_and_credit_target_select_the_same_layouts():
     assert scanned, "no common CLC callers were checked"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("cga_size", [1, 2, 4])
 @pytest.mark.parametrize("predicated", [False, True])
 def test_leader_credit_honors_the_lowering_choice(cga_size, predicated):

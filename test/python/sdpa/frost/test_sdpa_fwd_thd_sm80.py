@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM80 packed-THD forward through the graph API (issue #377)."""
+"""SM80 packed-THD forward through the graph API (issue #377). The same suite runs the SM80 bodies compiled for a
+later part (cc 9.0, 10.0, 10.3, 10.7, 12.0, 12.1) through that part's ``sdpa_fwd_prefill_sm80_later_parts`` row."""
 
 from __future__ import annotations
 
@@ -13,14 +14,28 @@ import torch
 import cudnn
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.fwd import engines as fwd_engines
-from frost_test_utils import requires_dsl, select_engine
+from frost_test_utils import half_engine_names, requires_dsl, select_engine, sm80_owner
 
+from cudnn.sdpa.native_sm80 import SM80_FORWARD_LATER_PARTS
+
+_CC = tuple(torch.cuda.get_device_capability()) if torch.cuda.is_available() else None
+_LATER_PART = _CC in SM80_FORWARD_LATER_PARTS
 _SM80 = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 0),
-    reason="needs an SM80 (A100) GPU",
+    (_CC != (8, 0) and not _LATER_PART) or not cudnn.frost.cutedsl_runtime_available(_CC),
+    reason="needs an SM80 (A100) GPU or a later part that runs the SM80 bodies, and a CuTe DSL that builds for it",
 )
 pytestmark = [pytest.mark.L0, _SM80, requires_dsl]
 _ENGINE = "sdpa_fwd_prefill_sm80"
+_LATER_PARTS_ROW = "sdpa_fwd_prefill_sm80_later_parts"
+
+
+def _engines():
+    """The engines a graph of this suite is pinned to on this device."""
+    return (_LATER_PARTS_ROW,) if _LATER_PART else half_engine_names("sm80")
+
+
+def _owner(d_qk, d_v, paged=False):
+    return _LATER_PARTS_ROW if _LATER_PART else sm80_owner(d_qk, d_v, paged)
 
 
 def _make_graph(
@@ -129,7 +144,7 @@ def _build_plan(graph):
     graph.validate()
     graph.build_operation_graph()
     graph.create_execution_plans([cudnn.heur_mode.A])
-    select_engine(graph, _ENGINE)
+    select_engine(graph, _engines())
     graph.check_support()
     graph.build_plans()
 
@@ -194,7 +209,7 @@ def test_graph_thd_forward_unequal_lengths(dtype, hkv, d, dv, causal, bottom_rig
         torch.testing.assert_close(offset_buffers[f"{name}_ro"], expected)
     facts = ga.analyze(graph)
     assert facts is not None and facts.thd and facts.packed_layout
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _ENGINE)
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts.has_paged_kv))
     assert fwd_engines.mismatch(caps, facts) is None
 
     workspace = _plan(graph)
@@ -294,7 +309,7 @@ def test_graph_thd_zero_kv_and_poisoned_tail():
 def test_graph_thd_all_kv_empty():
     graph, vp, nodes, _ = _make_graph((96, 144), (0, 0), skv_max=128)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _ENGINE)
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts.has_paged_kv))
     assert fwd_engines.mismatch(caps, facts) is None
     graph.execute(vp, _plan(graph))
     torch.cuda.synchronize()
@@ -305,7 +320,7 @@ def test_graph_thd_all_kv_empty():
 def test_graph_thd_all_q_empty():
     graph, vp, nodes, _ = _make_graph((0, 0), (96, 144), sq_max=128)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _ENGINE)
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts.has_paged_kv))
     assert fwd_engines.mismatch(caps, facts) is None
     graph.execute(vp, _plan(graph))
     torch.cuda.synchronize()
@@ -324,7 +339,11 @@ def test_graph_thd_execute_does_not_allocate_or_sync(monkeypatch):
         artifact, launch = compile_thd_host(*args, **kwargs)
 
         def launch_spy(*launch_args):
-            assert launch_args[-2] == (1, 1, 1)
+            import inspect
+
+            # Physical-origin operands append after the legacy stream slot.
+            aux_index = tuple(inspect.signature(inspect.unwrap(prepared_host.thd_host)).parameters).index("aux_strides")
+            assert launch_args[aux_index] == (1, 1, 1)
             launches.append(True)
             return launch(*launch_args)
 
@@ -631,7 +650,7 @@ def test_graph_thd_respects_handle_stream_and_captures():
 def test_graph_thd_head_dim_envelope(d, accepted):
     graph, _, _, _ = _make_graph((144, 96), (160, 128), d=d)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _ENGINE)
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts.has_paged_kv))
     reason = fwd_engines.mismatch(caps, facts)
     if accepted:
         assert reason is None
@@ -643,16 +662,32 @@ def test_graph_thd_head_dim_envelope(d, accepted):
 def test_graph_thd_declines_linear_grid_schedulers(sched_policy):
     graph, _, _, _ = _make_graph((144, 96), (160, 128), causal=True)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _ENGINE)
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts.has_paged_kv))
     reason = fwd_engines.mismatch(caps, facts, fwd_engines.SdpaFwdKnobs(sched_policy=sched_policy))
     assert reason is not None and "natural scheduler" in reason
+
+
+def test_graph_thd_builds_a_record_that_names_one_cta():
+    """A record with TILE_CGA_M = 1, the only clustering of these bodies, builds on every part that runs them."""
+    from cudnn.engines.manifest import MANIFEST
+
+    graph, _, _, _ = _make_graph((144, 96), (160, 128), causal=True)
+    graph.validate()
+    graph.build_operation_graph()
+    graph.create_execution_plans([cudnn.heur_mode.A])
+    engine_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_owner(128, 128)]
+    graph.create_execution_plan(engine_id, {cudnn.knob_type.TILE_CGA_M: 1})
+    graph.select_plan(graph.get_execution_plan_count() - 1)
+    graph.check_support()
+    graph.build_plans()
+    assert graph.get_workspace_size() >= 0
 
 
 def test_graph_thd_declines_dense_padded_stats():
     graph, _, nodes, _ = _make_graph((144, 96), (160, 128))
     nodes[4].set_ragged_offset(None)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _ENGINE)
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts.has_paged_kv))
     reason = fwd_engines.mismatch(caps, facts)
     assert reason is not None and "ragged stats offsets" in reason
 
@@ -662,7 +697,7 @@ def test_graph_thd_declines_overlapping_token_stride():
     q = nodes[0]
     q.set_stride((7, 128, 248, 1))
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _ENGINE)
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts.has_paged_kv))
     reason = fwd_engines.mismatch(caps, facts)
     assert reason is not None and "Q" in reason and "non-overlapping" in reason
 
@@ -670,12 +705,12 @@ def test_graph_thd_declines_overlapping_token_stride():
 @pytest.mark.parametrize("d,dv", [(48, 32), (64, 64), (64, 96), (96, 80), (128, 128), (192, 112), (192, 128), (224, 208), (256, 256)])
 @pytest.mark.parametrize("stats_layout", ["head_major_padded", "token_major"])
 @pytest.mark.parametrize("stats_carrier", ["canonical", "th1"])
-def test_graph_thd_independent_pitches_rebind_replay(d, dv, stats_layout, stats_carrier, cudnn_handle):
+def test_graph_thd_independent_pitches_rebind_replay(d, dv, stats_layout, stats_carrier, cudnn_handle, dtype=None):
     """Declared pitches reach every address; padding and allocation tails stay untouched."""
     from test_sdpa_bwd_staged_sm80 import _assert_kernel_count
 
     lens_q, lens_kv = (33, 0, 17), (41, 3, 23)
-    dtype = torch.bfloat16 if d == 192 else torch.float16
+    dtype = dtype if dtype is not None else (torch.bfloat16 if d == 192 else torch.float16)
     graph, vp, nodes, _ = _make_graph(lens_q, lens_kv, h=4, hkv=2, d=d, dv=dv, dtype=dtype, stats_layout=stats_layout, cap_extra=5)
     q, k, v, o, stats = nodes
     stats_view = vp[stats]
@@ -686,6 +721,12 @@ def test_graph_thd_independent_pitches_rebind_replay(d, dv, stats_layout, stats_
         vp[stats] = stats_view
         if stats_carrier == "th1":
             vp[stats] = stats_view.unsqueeze(-1) if stats_layout == "token_major" else stats_view[0, :, : sum(lens_q)].T.unsqueeze(-1)
+        elif stats_carrier == "flat":
+            vp[stats] = stats_view.view(-1)
+        elif stats_carrier == "capacity":
+            # Like the nightly's BSHD allocation: its logical axes are a
+            # carrier only. The graph's descriptor owns Stats packing.
+            vp[stats] = stats_view.view(2, -1, 4, 1).transpose(1, 2)
 
     bind_stats()
     storage = {}
@@ -700,10 +741,9 @@ def test_graph_thd_independent_pitches_rebind_replay(d, dv, stats_layout, stats_
         if node is not o:
             view[:, :total].normal_()
         node.set_stride((7, head_stride, token_stride, 1))
-        for offset in vp:
-            if offset.get_name() == node.get_name() + "_ro":
-                # The graph still describes adjacent sequences; physical token pitches differ by port.
-                vp[offset].div_(node.get_dim()[1] * width, rounding_mode="floor").mul_(token_stride)
+        # Bind by declared tensor identity: an SDPA output need not be named "o".
+        offset = node.ragged_offset
+        vp[offset].div_(node.get_dim()[1] * width, rounding_mode="floor").mul_(token_stride)
         vp[node] = view
         storage[node] = backing
     output_padding = torch.ones_like(storage[o], dtype=torch.bool)
@@ -743,12 +783,9 @@ def test_graph_thd_independent_pitches_rebind_replay(d, dv, stats_layout, stats_
     check(lens_q, lens_kv)
     if stats_carrier == "th1":
         good = vp[stats]
-        token_stride, head_stride, _ = good.stride()
-        for bad in (
-            good[:-1],
-            torch.empty_strided(good.shape, (token_stride + 1, head_stride, 1), dtype=good.dtype, device=good.device),
-            torch.empty_strided(good.shape, (token_stride, head_stride + 1, 1), dtype=good.dtype, device=good.device),
-        ):
+        # Graph buffers are raw storage: carrier strides cannot override the
+        # declared layout. A short exposed span must still fail before launch.
+        for bad in (good[:-1],):
             poison()
             vp[stats] = bad
             with pytest.raises(ValueError, match="SM80 THD .*Stats"):
@@ -785,7 +822,7 @@ def test_graph_thd_independent_pitches_rebind_replay(d, dv, stats_layout, stats_
             elif name.endswith("_ro"):
                 lengths = new_kv if name in ("k_ro", "v_ro") else new_q
                 prefix = [0, lengths[0], lengths[0] + lengths[1], sum(lengths)]
-                data_node = next((n for n in (q, k, v, o) if n.get_name() + "_ro" == name), None)
+                data_node = next((n for n in (q, k, v, o) if n.ragged_offset is node), None)
                 pitch = data_node.get_stride()[2] if data_node is not None else (4 if stats_layout == "token_major" else 1)
                 vp[node].copy_(torch.tensor(prefix, dtype=torch.int64, device="cuda").view_as(vp[node]) * pitch)
         captured.replay()
@@ -795,9 +832,38 @@ def test_graph_thd_independent_pitches_rebind_replay(d, dv, stats_layout, stats_
         captured.reset()
 
 
+@pytest.mark.parametrize("d", [128, 256])
+@pytest.mark.parametrize("stats_layout", ["token_major", "head_major_padded"])
+@pytest.mark.parametrize("stats_carrier", ["flat", "capacity"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_graph_thd_stats_storage_carriers(d, stats_layout, stats_carrier, dtype, cudnn_handle):
+    test_graph_thd_independent_pitches_rebind_replay(d, d, stats_layout, stats_carrier, cudnn_handle, dtype)
+
+
 def test_graph_thd_rejects_undersized_workspace():
     graph, vp, _, _ = _make_graph((144, 96), (160, 128))
     workspace = _plan(graph)
     assert workspace.numel() > 1
     with pytest.raises(ValueError, match="workspace"):
         graph.execute(vp, torch.empty(1, dtype=torch.uint8, device="cuda"))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_graph_paged_thd_d128_lists_and_runs(dtype, cudnn_handle, monkeypatch):
+    """A paged packed D128 prefill graph: the row that runs these bodies on this part lists a plan for it, and the plan
+    matches the reference through rebinding and replay."""
+    import test_sdpa_fwd_paged_sm80 as paged
+
+    class Declared:
+        """Stands in for the cc 8.0 standalone adapter on a later part, where only the graph runs."""
+
+        def __init__(self, *descs, **options):
+            pass
+
+        def check_support(self):
+            return True
+
+    monkeypatch.setattr(paged, "half_engine_names", lambda arch: _engines())
+    if _LATER_PART:
+        monkeypatch.setattr(paged, "SdpaFwdDslSm80", Declared)
+    paged.test_native_paged_adapter_rebind_replay((128, 128, 64, "NHD", "HND", "causal"), dtype, True, True, cudnn_handle, monkeypatch)
