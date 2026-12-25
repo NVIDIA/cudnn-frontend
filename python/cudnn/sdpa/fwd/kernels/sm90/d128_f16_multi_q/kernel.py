@@ -69,7 +69,6 @@ WGMMA instructions and descriptors live in FROST ``tile_dsl/wgmma.py``, the shar
 operations and softmax arithmetic in ``sm90/_common_hopper.py``.
 """
 
-from functools import lru_cache
 from types import SimpleNamespace
 from typing import Callable, NamedTuple, Optional, Type
 
@@ -3631,6 +3630,10 @@ def compile(  # noqa: A001
             "prefill_d128_f16_sm90: persistent_ctas must be positive exactly when the record is persistent; "
             f"got {persistent_ctas!r} with persistent={PARAMS.persistent}"
         )
+    if PARAMS.thd_varlen and not PARAMS.causal_walk and not PARAMS.has_bias:
+        # THD reads every length from the setup metadata and sizes its grid at launch, so the declared S never reaches
+        # the build: a shape override's declarations share one compile.
+        s_q = s_kv = 0
     return _compile(
         b,
         h_q,
@@ -3649,7 +3652,7 @@ def compile(  # noqa: A001
     )
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, *, target, d_qk, d_v, persistent_ctas):
     """Build the compiled launcher for :func:`compile`.
 
