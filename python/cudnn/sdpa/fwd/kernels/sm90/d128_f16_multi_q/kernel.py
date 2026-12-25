@@ -2262,11 +2262,8 @@ class SM90FusedMultiHeadAttentionForward:
     @cute.jit
     def claim_issue(self, claim):
         """Take a ticket for this CTA's next item (causal_claim): lane 0 of the producer warp increments the workspace
-        counter once per item and keeps the old value; the other lanes keep 0. The producer calls it at the start of an
-        item and reads the ticket only in publish_claim, after the item's last loads, so no load waits on the atomic's
-        return (an earlier version claimed before an item's last K and V loads, and its producer waited out the round
-        trip at the shuffle that followed). Lane 0, not elect_sync: elect_sync's lane is implementation-defined, and
-        publish_claim shuffles from lane 0.
+        counter once per item and keeps the old value. The other lanes keep 0. Lane 0 must claim the ticket because
+        publish_claim shuffles from that lane and elect_sync can choose another.
 
         The increment is atom.inc, not atom.add: ptxas turns a one-lane atom.add into a warp-aggregated atomic whose
         broadcast reads the result inside this branch, so the whole warp would wait out the atomic here. atom.inc stores
@@ -2549,9 +2546,8 @@ class SM90FusedMultiHeadAttentionForward:
         advances Q alone. Both compute warpgroups advance the same phases. The closing waits take Q's last release, then walk the WHOLE K/V ring, from the carried
         states (python/cudnn/sdpa/AGENTS.md, the whole-ring drain lesson): no TMA payload is in flight at exit.
 
-        Under causal_claim the next item is claimed at the start of each item (claim_issue) and published to the compute
-        warpgroups after the item's last loads (publish_claim); the end-of-work id is published the same way, and the
-        closing waits are unchanged (an id slot holds no TMA payload).
+        Dense CTAs claim early to overlap the atomic. THD CTAs claim after the last loads so a long
+        request cannot reserve another long tile while shorter requests finish.
 
         A bias record fills both bias slots for every KV tile, after Q(i) for an item's first tile and between K and V
         for the rest (load_bias_tile); the slots' phases carry across items with the K ring's, and the closing waits take
@@ -2566,7 +2562,7 @@ class SM90FusedMultiHeadAttentionForward:
                 claim_n = cutlass.Int32(0)
             schedule = claim.schedule if cutlass.const_expr(self.thd_varlen) else None
             while self.live(item, schedule):
-                if cutlass.const_expr(self.causal_claim):
+                if cutlass.const_expr(self.causal_claim and not self.thd_varlen):
                     ticket = self.claim_issue(claim)
                 work = self.work_of(item, schedule)
                 if cutlass.const_expr(self.thd_varlen):
@@ -2601,6 +2597,8 @@ class SM90FusedMultiHeadAttentionForward:
                     kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
                 kv_empty_state = self.uniform_state(kv_empty_state)
                 if cutlass.const_expr(self.causal_claim):
+                    if cutlass.const_expr(self.thd_varlen):
+                        ticket = self.claim_issue(claim)
                     item, claim_n = self.publish_claim(claim, ticket, claim_n)
                 else:
                     item = self.next_item(item)
