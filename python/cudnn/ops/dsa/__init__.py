@@ -31,6 +31,15 @@ _LAZY_EXPORTS = {
     "pooled_expand_forward": ("cudnn.deepseek_sparse_attention.pooled.api", "pooled_expand_forward"),
     "pooled_select_forward": ("cudnn.deepseek_sparse_attention.pooled.api", "pooled_select_forward"),
     "pooled_select_workspace_size": ("cudnn.deepseek_sparse_attention.pooled.api", "pooled_select_workspace_size"),
+    "sparse_forward": ("cudnn.deepseek_sparse_attention.cake.sparse", "dsa_sparse_forward"),
+    "sparse_backward": ("cudnn.deepseek_sparse_attention.cake.sparse", "dsa_sparse_backward"),
+    "sparse_workspace_size": ("cudnn.deepseek_sparse_attention.cake.sparse", "dsa_sparse_workspace_size"),
+    "det_forward": ("cudnn.deepseek_sparse_attention.cake.deterministic", "dsa_det_forward"),
+    "det_backward": ("cudnn.deepseek_sparse_attention.cake.deterministic", "dsa_det_backward"),
+    "det_workspace_size": ("cudnn.deepseek_sparse_attention.cake.deterministic", "dsa_det_workspace_size"),
+    "det_prepare_segments": ("cudnn.deepseek_sparse_attention.cake.deterministic", "dsa_prepare_segments"),
+    "det_indexer_logits_forward": ("cudnn.deepseek_sparse_attention.cake.deterministic", "dsa_indexer_logits"),
+    "det_indexer_backward": ("cudnn.deepseek_sparse_attention.cake.deterministic", "dsa_indexer_backward"),
 }
 
 __all__ = list(_LAZY_EXPORTS)
