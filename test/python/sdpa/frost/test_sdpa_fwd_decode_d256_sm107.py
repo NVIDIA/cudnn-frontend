@@ -137,15 +137,15 @@ def _code_lines(src):
     return "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
 
 
-_BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|KEY_MASK\)|GATHER\)|GATHER_FENCE\))")
+_BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|KEY_MASK\)|GATHER\)|GATHER_FENCE\)|TH_KV\))")
 # ``not BI or ...`` holds whenever BI is false: its body is the arm both arches compile.
 _NOT_BI_BRANCH = re.compile(r"^(\s*)if cutlass\.const_expr\(not BI or ")
 
 
 def _without_bi_branches(src):
     """The SM100 body with the batch-invariant class's branches taken false: every ``if cutlass.const_expr(BI...)`` body
-    (and its ``key_mask`` input's ``KEY_MASK`` branches and its small-page gather stage's ``GATHER`` / ``GATHER_FENCE``
-    branches) dropped and its ``else:`` body kept, dedented; an ``if cutlass.const_expr(not BI or ...)`` body is kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
+    (and its ``key_mask`` input's ``KEY_MASK`` branches, its small-page gather stage's ``GATHER`` / ``GATHER_FENCE``
+    branches and its per-key FP8 scales' ``TH_KV`` branches) dropped and its ``else:`` body kept, dedented; an ``if cutlass.const_expr(not BI or ...)`` body is kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
     that are false whenever the config has no ``BI`` / ``KEY_MASK`` / ``GATHER_WARPS`` field (every SM107 config), so the
     kept text is what both arches compile and stays compared line for line."""
     lines, out, i = src.splitlines(), [], 0
@@ -257,7 +257,9 @@ def test_sm107_decode_body_matches_the_sm100_body():
     the epilogue's per-thread load guard, the knob marker), the SM100 batch-invariant class (its
     ``const_expr(BI)`` branches taken false, its ``_bi_*`` functions, and its pinned hooks), the class's ``key_mask`` input
     (its ``const_expr(KEY_MASK)`` branches taken false, its host entries and its pinned hooks), the class's small-page
-    gather stage (its ``const_expr(GATHER)`` branches taken false and its pinned hooks), and the header prose. The
+    gather stage (its ``const_expr(GATHER)`` branches taken false and its pinned hooks), the class's per-(token, KV head)
+    FP8 scales (its ``const_expr(TH_KV)`` branches taken false, its ``_th_*`` functions, its scale-pool kernel arguments and
+    its pinned hooks), and the header prose. The
     optional cluster reducer and
     its host/compiler bindings are separate implementations, exercised by the cluster
     binding/GPU suites. A change to the shared partial producer still fails here."""
@@ -271,12 +273,12 @@ def test_sm107_decode_body_matches_the_sm100_body():
         lines = src.splitlines(keepends=True)
         omitted = set()
         for node in ast.parse(src).body:
-            if isinstance(node, ast.FunctionDef) and (node.name in ("compile", "cluster_combine_supported") or node.name.startswith(("_bi_", "_host"))):
+            if isinstance(node, ast.FunctionDef) and (node.name in ("compile", "cluster_combine_supported") or node.name.startswith(("_bi_", "_host", "_th_"))):
                 start = min([node.lineno] + [d.lineno for d in node.decorator_list])
                 omitted.update(range(start, node.end_lineno + 1))
             if isinstance(node, ast.FunctionDef) and node.name == "_kernel":
                 for arg in node.args.args:
-                    if arg.arg in ("final_o_tensor", "final_lse_tensor", "n_head_groups", "o_scale"):
+                    if arg.arg in ("final_o_tensor", "final_lse_tensor", "n_head_groups", "o_scale", "sf_k_tensor", "sf_v_tensor"):
                         omitted.update(range(arg.lineno, arg.end_lineno + 1))
                 tail = node.body[-1]
                 if isinstance(tail, ast.If) and ast.unparse(tail.test) == "cutlass.const_expr(final_o_tensor is not None)":
@@ -368,7 +370,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
         ): "",
         "RED_WORDS * (2 if BI else 1)": "RED_WORDS",
         # The batch-invariant class's key_mask input outside its branches.
-        "import row_max_for_exp2, sdpa_key_mask_tensor, sdpa_operand_tensors": "import row_max_for_exp2, sdpa_operand_tensors",
+        "import _bshd as _bshd_view, row_max_for_exp2, sdpa_key_mask_tensor, sdpa_operand_tensors": "import row_max_for_exp2, sdpa_operand_tensors",
         "\n".join(
             (
                 'KEY_MASK = bool(getattr(CFG, "KEY_MASK", 0))',
@@ -407,6 +409,17 @@ def test_sm107_decode_body_matches_the_sm100_body():
             )
         ): "",
         "init_count=1 + GATHER_THREADS,": "init_count=1,",
+        # The class's per-(token, KV head) FP8 scales (TH_KV) outside its branches and its _th_* functions.
+        "\n"
+        + "\n".join(
+            (
+                'TH_KV = bool(getattr(CFG, "KV_SCALE_TH", 0))',
+                "if TH_KV and (not MIXED_FP8_KV or O_SCALE or not PAGED_KV):",
+                '    raise ValueError("swap-AB per-key K / V scales: paged FP8 K/V without o_scale")',
+            )
+        ): "",
+        "\n    th=None,": "",
+        '\n            **({"th": (sf_k_tensor, sf_v_tensor, block_table_tensor, block_table_v_tensor)} if TH_KV else {}),': "",
         # The batch-invariant class's FP8 K/V converter warps outside its branches.
         "from cudnn.frost.tile_dsl.mma import mma_ss, mma_ts": "from cudnn.frost.tile_dsl.mma import mma_ss",
         "from cudnn.frost.tile_dsl.swizzle import swizzle_xor": "",
