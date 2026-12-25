@@ -749,7 +749,7 @@ def test_bi_swap_persistent_walk_pin_needs_a_split_launch(s_kv, admitted):
 def test_bi_swap_split_leads_a_gathered_decode_past_half_the_sms(device_cc, d):
     """Over gathered pages a D64 / D128 swap-AB decode grid past half the SMs puts split first in the swap-AB row's order
     once the cache spans enough chunks and the grid is not too large; a TMA-loaded page, a short cache, a large grid or
-    D256 keeps fused first. The swap-AB row leads the step at D128 and D256 (the quad row leads at D64)."""
+    D256 keeps fused first. Over gathered pages the quad row leads the step at D64, the swap-AB row at D128 and D256."""
     from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
     from cudnn.sdpa.fwd.heuristics import BI_GATHER_SPLIT_MAX_UNITS
 
@@ -762,7 +762,8 @@ def test_bi_swap_split_leads_a_gathered_decode_past_half_the_sms(device_cc, d):
         # The fused / one-chunk-per-CTA order; the persistent walk's lead is test_bi_swap_persistent_walk_placement's.
         plans = [(name, k) for name, k in _bi_plans(**{**common, **kw}) if k.kv_chunk_split != 2]
         swap = [k for name, k in plans if name == "sdpa_fwd_sm100_bi_swap"]
-        assert swap and (plans[0][0] == "sdpa_fwd_sm100_bi_swap" or d == 64 or kw["page_size"] not in BI_GATHER_PAGES), plans[:2]
+        step_lead = "sdpa_fwd_sm100_bi_quad" if d == 64 else "sdpa_fwd_sm100_bi_swap"
+        assert swap and (plans[0][0] == step_lead or kw["page_size"] not in BI_GATHER_PAGES), plans[:2]
         return bool(swap[0].kv_chunk_split)
 
     for page in BI_GATHER_PAGES:
