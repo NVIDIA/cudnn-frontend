@@ -372,6 +372,13 @@ def test_nonpaged_thd_pack_first_follows_group_and_length(d, h_q, h_kv, s_q, pac
     assert heur._pack_gqa_points(multi_q.capabilities, facts, 128)[0] is packed_first
 
 
+def test_nonpaged_thd_pack_first_is_cc100_only():
+    """cc 10.3 keeps the previous pack order (unmeasured there)."""
+    multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
+    assert heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, _short_q_thd(b=4, h_q=64, h_kv=8, s_q=32, d_qk=64, d_v=64))
+    assert not heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, _short_q_thd(b=4, h_q=64, h_kv=8, s_q=32, d_qk=64, d_v=64, device_cc=(10, 3)))
+
+
 @requires_dsl
 @pytest.mark.parametrize("kv_past_bound", [False, True])
 def test_nonpaged_d192_split_reaches_long_caches(kv_past_bound):

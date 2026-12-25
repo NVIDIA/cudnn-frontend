@@ -2941,11 +2941,12 @@ SM100_THD_D64_PACK_MAX_S_Q = 128  # past it packed and unpacked d64 multi-Q tie
 
 
 def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
-    """Nonpaged causal half THD GQA on the SM100 half row where the packed multi-Q plan leads the unpacked one beyond the groups
+    """Nonpaged causal half THD GQA on cc 10.0 where the packed multi-Q plan leads the unpacked one beyond the groups
     _prefer_thd_pack_gqa names: every integral d128 group up to 16, and d64 up to SM100_THD_D64_PACK_MAX_S_Q query rows."""
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     return (
         _sm100_f16(caps, facts)
+        and tuple(facts.device_cc or ()) == (10, 0)
         and facts.thd
         and not facts.has_paged_kv
         and facts.causal
