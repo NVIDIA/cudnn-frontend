@@ -40,6 +40,26 @@ head. Forward only; no golden changes.
   (`test_multi_q_configuration_defaults_are_independent[128]`, which fails the same way on develop without this change).
   SM103 not run.
 
+### SM80 THD forward: PackGQA and split-KV (2026-12-23 PT)
+
+The SM80 half forward bodies (`sdpa_fwd_sm80_f16_k_prefetch`, `d256_kv_prefetch`, `wide_cooperative`) now pack GQA heads
+and split KV for THD Q; the split combine writes O and Stats at each sequence's ragged origin. Forward only.
+
+- `sdpa/frost/test_sdpa_fwd_paged_sm80.py::test_native_thd_sink_determinism` gains the `pack` and `pack-split3` cases
+  beside `unpacked`: THD Q, dense and paged (page 16) K/V, D64, GQA 8/2, a sink, causal and a 16-token bottom-right
+  window. Each case checks four replays, an FP64 reference, three reordered / duplicated batch orders with empty
+  sequences under CUDA Graph replay, a changed neighbour, and then the golden.
+- The eight `unpacked` goldens recorded on this runtime equal, output for output, those already recorded under
+  `a29ca37b88513cb6` (A100, cuDNN 9.28, driver 13020): the change leaves the unpacked plan's bytes unchanged.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| A100-PCIE-40GB (SM80, 108 SMs) | cuDNN 9.30.0, torch 2.14.1+cu130, CUDA 13.0, CuTe DSL 4.8.0 (`7a6a3a13719e4329`) | `CUDNN_DETERMINISM_RECORD=<new dir> pytest -p no:randomly -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm80.py::test_native_thd_sink_determinism` | 24 recorded (8 unpacked, 8 pack, 8 pack-split3) |
+| same | same | `pytest -n 4 -m "L0 or L1"` over the 32 SM80 forward files | 2004 passed, 67 skipped |
+| same | same | `CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens CUBLAS_WORKSPACE_CONFIG=:4096:8 pytest -p no:randomly -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm80.py::test_native_thd_sink_determinism` | 24 passed against the committed goldens |
+
+Not covered: THD pack and split goldens at D128 / D256 / D512, L40S and RTX A6000 goldens, and the backward.
+
 ### SM100 D64 multi-Q and D256 lookahead prefill with FP8 K/V (2026-12-23 PT)
 
 The converter warpgroup of the D128 multi-Q body (below) now also serves D64, at one or two CTAs, and the D256

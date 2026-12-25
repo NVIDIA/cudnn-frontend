@@ -1394,7 +1394,8 @@ is not claimed for this row.
 
 Native FP16/BF16 THD forward with FP32 attention sinks supports repeatability
 and batch invariance on SM80 for the tested D64 causal/window configurations,
-with dense and paged K/V. This qualification uses a fixed GPU and runtime;
+with dense and paged K/V, unpacked, with PackGQA, and with PackGQA at a fixed
+split3. This qualification uses a fixed GPU and runtime;
 it does not imply identical bytes across GPU or software versions. Detailed
 coverage is recorded in the determinism test report.
 
@@ -1403,8 +1404,8 @@ for the tested D128 and D512 FP16/BF16 configurations with fixed split counts.
 The checks include padded lengths, sinks, causal windows, reordered/duplicated
 batches and changed neighbors under CUDA Graph replay. O and FP32 Stats are
 compared byte for byte. This is forward-only qualification of this fixed
-GPU/runtime; THD split-KV remains unsupported and cross-runtime identity is
-not claimed. A sink-free plan past 16 splits reduces its partials with the
+GPU/runtime; THD split-KV is covered by the sink qualification above, and
+cross-runtime identity is not claimed. A sink-free plan past 16 splits reduces its partials with the
 decode-grid combine on a small grid and with the chain walk on a larger one.
 The two store the same bytes, so the batch size may choose between them; the
 tested sink-free D64 configurations at split 32 (16 x 16 tiles, no window,
@@ -1422,8 +1423,8 @@ Dense-query native PackGQA forward is repeatable and batch invariant in the
 tested FP16/BF16 D64, D128, D256 and D512 configurations, including head groups
 that cross tile boundaries, unsplit and fixed-split plans. O and FP32 Stats
 retain bytewise identity under replay, reordered/duplicated batches and changed
-neighbors on the qualified A100 runtime. THD PackGQA remains unsupported;
-this forward result does not establish a backward or cross-runtime guarantee.
+neighbors on the qualified A100 runtime. THD PackGQA is covered by the sink
+qualification above; this forward result does not establish a backward or cross-runtime guarantee.
 
 SM80 dense cumulative-length forward is repeatable and batch invariant for
 FP16/BF16 D64, D256 and D576/V512, plus D128 with fixed split3, PackGQA and

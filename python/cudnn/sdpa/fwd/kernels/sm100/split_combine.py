@@ -553,7 +553,8 @@ def _row_sink_logit(sinks, q_lens, head, batch, q_row):
     """The sink logit one row folds: its head's, or -inf (no sink at all) on a PADDED row -- a query row at or past its batch's Q length
     ``q_lens[batch]`` (the dense padded-Q trim), whose O / Stats stay 0 / -inf whatever the sink.  The partials of such a row and of a valid row whose
     every key is masked are the same (every split dead), so the reduction cannot tell them apart without the length."""
-    sink_logit = cutlass.Float32(cutlass.make_array_view(sinks)[head])
+    # Index through the layout: SM80 THD hands the graph's own head pitch.
+    sink_logit = cutlass.Float32(sinks[head])
     if cutlass.const_expr(q_lens is not None):
         padded = cutlass.Int32(q_row) >= cutlass.Int32(_query_length(q_lens, batch))
         sink_logit = cutlass.Float32(arith.select(padded.ir_value(), cutlass.Float32(NEG_INF).ir_value(), sink_logit.ir_value()))
@@ -715,6 +716,14 @@ def _combine_kernel(
         head = cute.arch.block_idx()[1]
         batch = cute.arch.block_idx()[2]
         in_bounds = q_row < s_q
+    if cutlass.const_expr(ragged_q is not None):
+        # A ragged row past its sequence has no partials to read and stores nothing.
+        live_len = cutlass.Int64(ragged_q[batch + cutlass.Int32(1)]) // cutlass.Int64(ragged_q_div) - cutlass.Int64(ragged_q[batch]) // cutlass.Int64(
+            ragged_q_div
+        )
+        if cutlass.const_expr(q_lens is not None):
+            live_len = _query_length(q_lens, batch)
+        in_bounds = in_bounds & (cutlass.Int64(q_row) < live_len)
 
     # A warp past the query/head bound has no row; there is no block-level
     # barrier below, so it simply falls through. Everything inside is
@@ -737,20 +746,21 @@ def _combine_kernel(
             # buffer's element offset can exceed 2^31) and keep the token index in 32.
             # Bounds are checked in 64 bits BEFORE narrowing: a negative or wrapped
             # offset must fail the capacity test, not alias a valid token after the cast.
-            rq = cutlass.make_array_view(ragged_q)
+            # Offsets index through their layout: SM80 THD binds strided offset vectors.
+            rq = ragged_q
             q_base = cutlass.Int64(rq[batch]) // cutlass.Int64(ragged_q_div)
             q_len64 = cutlass.Int64(rq[batch + cutlass.Int32(1)]) // cutlass.Int64(ragged_q_div) - q_base
             if cutlass.const_expr(q_lens is not None):
                 q_len64 = _query_length(q_lens, batch)
             in_seq = cutlass.Int64(q_row) < q_len64
             o_batch = cutlass.Int32(0)
-            o_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_o)[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
+            o_tok64 = cutlass.Int64(ragged_o[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
             row_live = in_seq & (o_tok64 >= cutlass.Int64(0)) & (o_tok64 < cutlass.Int64(ragged_o_cap))
             o_tok = cutlass.Int32(o_tok64)
             lse_live = row_live
             if cutlass.const_expr(ragged_lse is not None):
                 lse_batch = cutlass.Int32(0)
-                lse_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_lse)[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
+                lse_tok64 = cutlass.Int64(ragged_lse[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
                 lse_live = in_seq & (lse_tok64 >= cutlass.Int64(0)) & (lse_tok64 < cutlass.Int64(ragged_lse_cap))
                 lse_tok = cutlass.Int32(lse_tok64)
 
@@ -1237,22 +1247,25 @@ def _combine_decode_kernel(
         # buffer's element offset can exceed 2^31) and keep the token index in 32.
         # Bounds are checked in 64 bits BEFORE narrowing: a negative or wrapped
         # offset must fail the capacity test, not alias a valid token after the cast.
-        rq = cutlass.make_array_view(ragged_q)
+        # Offsets index through their layout: SM80 THD binds strided offset vectors.
+        rq = ragged_q
         q_base = cutlass.Int64(rq[batch]) // cutlass.Int64(ragged_q_div)
         q_len64 = cutlass.Int64(rq[batch + cutlass.Int32(1)]) // cutlass.Int64(ragged_q_div) - q_base
         if cutlass.const_expr(q_lens is not None):
             q_len64 = _query_length(q_lens, batch)
         in_seq = cutlass.Int64(q_row) < q_len64
         o_batch = cutlass.Int32(0)
-        o_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_o)[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
+        o_tok64 = cutlass.Int64(ragged_o[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
         row_live = active & in_seq & (o_tok64 >= cutlass.Int64(0)) & (o_tok64 < cutlass.Int64(ragged_o_cap))
         o_tok = cutlass.Int32(o_tok64)
         lse_live = row_live
         if cutlass.const_expr(ragged_lse is not None):
             lse_batch = cutlass.Int32(0)
-            lse_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_lse)[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
+            lse_tok64 = cutlass.Int64(ragged_lse[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
             lse_live = active & in_seq & (lse_tok64 >= cutlass.Int64(0)) & (lse_tok64 < cutlass.Int64(ragged_lse_cap))
             lse_tok = cutlass.Int32(lse_tok64)
+        # A row past its sequence has no partials: skip its loads (barriers stay converged).
+        active = active & in_seq
 
     # This warp's share of the split axis: s = warp_in_row + warps_per_row * i,
     # i = chunk * 32 + lane.  (All of it when the row has one warp.)
@@ -1594,18 +1607,18 @@ def _combine_decode_grid_kernel(
     row_live = cutlass.Int32(1) == cutlass.Int32(1)
     lse_live = row_live
     if cutlass.const_expr(ragged_q is not None):
-        rq = cutlass.make_array_view(ragged_q)
+        rq = ragged_q
         q_base = cutlass.Int64(rq[batch]) // cutlass.Int64(ragged_q_div)
         q_len64 = cutlass.Int64(rq[batch + cutlass.Int32(1)]) // cutlass.Int64(ragged_q_div) - q_base
         in_seq = cutlass.Int64(q_row) < q_len64
         o_batch = cutlass.Int32(0)
-        o_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_o)[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
+        o_tok64 = cutlass.Int64(ragged_o[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
         row_live = in_seq & (o_tok64 >= cutlass.Int64(0)) & (o_tok64 < cutlass.Int64(ragged_o_cap))
         o_tok = cutlass.Int32(o_tok64)
         lse_live = row_live
         if cutlass.const_expr(ragged_lse is not None):
             lse_batch = cutlass.Int32(0)
-            lse_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_lse)[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
+            lse_tok64 = cutlass.Int64(ragged_lse[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
             lse_live = in_seq & (lse_tok64 >= cutlass.Int64(0)) & (lse_tok64 < cutlass.Int64(ragged_lse_cap))
             lse_tok = cutlass.Int32(lse_tok64)
 
@@ -2164,18 +2177,18 @@ def _combine_lean_walk_kernel(
             # buffer's element offset can exceed 2^31) and keep the token index in 32.
             # Bounds are checked in 64 bits BEFORE narrowing: a negative or wrapped
             # offset must fail the capacity test, not alias a valid token after the cast.
-            rq = cutlass.make_array_view(ragged_q)
+            rq = ragged_q
             q_base = cutlass.Int64(rq[batch]) // cutlass.Int64(ragged_q_div)
             q_len64 = cutlass.Int64(rq[batch + cutlass.Int32(1)]) // cutlass.Int64(ragged_q_div) - q_base
             in_seq = cutlass.Int64(q_row) < q_len64
             o_batch = cutlass.Int32(0)
-            o_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_o)[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
+            o_tok64 = cutlass.Int64(ragged_o[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
             row_live = in_seq & (o_tok64 >= cutlass.Int64(0)) & (o_tok64 < cutlass.Int64(ragged_o_cap))
             o_tok = cutlass.Int32(o_tok64)
             lse_live = row_live
             if cutlass.const_expr(ragged_lse is not None):
                 lse_batch = cutlass.Int32(0)
-                lse_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_lse)[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
+                lse_tok64 = cutlass.Int64(ragged_lse[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
                 lse_live = in_seq & (lse_tok64 >= cutlass.Int64(0)) & (lse_tok64 < cutlass.Int64(ragged_lse_cap))
                 lse_tok = cutlass.Int32(lse_tok64)
 
