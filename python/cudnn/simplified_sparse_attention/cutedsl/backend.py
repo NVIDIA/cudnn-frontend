@@ -650,4 +650,113 @@ def reserve_indexer(max_query_len: int, max_key_len: int, topk: int) -> None:
     _kernel_module("indexer_forward_topk").reserve(max_query_len, max_key_len, topk)
 
 
-__all__ = ["RowMetadata", "reserve_indexer", "sparse_attention"]
+_SUPPORTED_CAPABILITIES = ((10, 0), (10, 3))
+
+
+_device_capability: dict[int, tuple[int, int]] = {}
+
+
+_selected_entries: dict[tuple[int, int], object] = {}
+
+
+def _capability(device: torch.device) -> tuple[int, int]:
+    capability = _device_capability.get(device.index)
+    if capability is None:
+        capability = _device_capability[device.index] = torch.cuda.get_device_capability(device)
+    return capability
+
+
+def _check_token_rows(name: str, tensor: torch.Tensor, heads: int) -> None:
+    rows = tensor.shape[0]
+    stride = tensor.stride()
+    # The kernels address each operand with 32-bit element offsets over its own token extent.
+    max_token_stride = (2**31 - 1) // (2 * max(rows - 1, 1))
+    if (
+        tensor.dtype != torch.bfloat16
+        or stride[2] != 1
+        or (heads > 1 and stride[1] != _HEAD_DIM)
+        or stride[0] < heads * _HEAD_DIM
+        or stride[0] % 8 != 0
+        or stride[0] > max_token_stride
+        or tensor.data_ptr() % 16 != 0
+    ):
+        raise NotImplementedError(
+            f"Simplified sparse attention requires BF16 {name} rows with compact heads and channels, a token stride that is a "
+            f"multiple of 8 elements and at most {max_token_stride}, and a 16-byte aligned base; got dtype={tensor.dtype}, "
+            f"shape={tuple(tensor.shape)}, stride={stride}."
+        )
+
+
+def selected_forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    lse: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sparse attention over caller-selected key rows; no indexer, no autograd.
+
+    Each query row is computed by one CTA over its own selected keys in a
+    fixed order, so a row's output and LSE do not depend on the other rows.
+    Every one of the ``topk`` index slots is read, including slots at and past
+    ``lengths[r]``; those must still name valid key rows.
+    """
+    if query.ndim != 3 or query.shape[1] not in _SUPPORTED_QUERY_HEADS or query.shape[2] != _HEAD_DIM:
+        raise NotImplementedError(f"Simplified sparse attention requires query [R,Hq,256] with Hq in {_SUPPORTED_QUERY_HEADS}; got {tuple(query.shape)}.")
+    rows, heads = query.shape[0], query.shape[1]
+    if rows <= 0:
+        raise NotImplementedError("Simplified sparse attention requires at least one query row.")
+    for name, tensor in (("key", key), ("value", value)):
+        if tensor.ndim != 3 or tensor.shape[1:] != (_KV_HEADS, _HEAD_DIM) or tensor.shape[0] <= 0:
+            raise NotImplementedError(f"Simplified sparse attention requires {name} [Tk,1,256] with Tk > 0; got {tuple(tensor.shape)}.")
+    if value.shape[0] != key.shape[0]:
+        raise ValueError(f"Simplified sparse attention key/value row counts disagree: {key.shape[0]} vs {value.shape[0]}.")
+    if indices.ndim != 2 or indices.shape[0] != rows or indices.shape[1] not in _SUPPORTED_TOPKS:
+        raise NotImplementedError(
+            f"Simplified sparse attention requires indices [R,topk] with topk in {_SUPPORTED_TOPKS} and R={rows}; got {tuple(indices.shape)}."
+        )
+    topk = indices.shape[1]
+    if indices.dtype != torch.int32 or not indices.is_contiguous():
+        raise ValueError(f"Simplified sparse attention indices must be contiguous int32; got {indices.dtype}, stride={indices.stride()}.")
+    if lengths.shape != (rows,) or lengths.dtype != torch.int32 or not lengths.is_contiguous():
+        raise ValueError(f"Simplified sparse attention lengths must be contiguous int32 [R]; got {lengths.dtype} {tuple(lengths.shape)}.")
+    device = query.device
+    if not query.is_cuda or any(tensor.device != device for tensor in (key, value, indices, lengths)):
+        raise NotImplementedError("Simplified sparse attention requires all inputs on one CUDA device.")
+    if _capability(device) not in _SUPPORTED_CAPABILITIES:
+        raise NotImplementedError(f"Simplified sparse attention kernels support SM100 and SM103 only; got capability {_capability(device)}.")
+    _check_token_rows("query", query, heads)
+    _check_token_rows("key", key, _KV_HEADS)
+    _check_token_rows("value", value, _KV_HEADS)
+    if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in (query, key, value)):
+        raise NotImplementedError("simplified_sparse_attention_selected_forward has no autograd; call it under torch.no_grad() or inference_mode().")
+    if out is None:
+        out = torch.empty((rows, heads, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+    elif out.shape != (rows, heads, _HEAD_DIM) or out.dtype != torch.bfloat16 or not out.is_contiguous() or out.device != device:
+        raise ValueError(f"Simplified sparse attention out must be contiguous BF16 [R,Hq,256] on the query device; got {out.dtype} {tuple(out.shape)}.")
+    if lse is None:
+        lse = torch.empty((rows, heads), device=device, dtype=torch.float32)
+    elif lse.shape != (rows, heads) or lse.dtype != torch.float32 or not lse.is_contiguous() or lse.device != device:
+        raise ValueError(f"Simplified sparse attention lse must be contiguous FP32 [R,Hq] on the query device; got {lse.dtype} {tuple(lse.shape)}.")
+    if _DEBUG_CHECKS:
+        if not bool(((lengths >= 1) & (lengths <= topk)).all()):
+            raise RuntimeError(f"Simplified sparse attention debug check: lengths outside [1, {topk}].")
+        if not bool(((indices >= 0) & (indices < key.shape[0])).all()):
+            raise RuntimeError(f"Simplified sparse attention debug check: indices outside [0, {key.shape[0]}).")
+
+    entry = _selected_entries.get((heads, topk))
+    if entry is None:
+        entry = _selected_entries[(heads, topk)] = _attention_forward_entry(query_heads=heads, topk=topk)
+    # The kernels also write the training teacher and softmax statistics; one scratch allocation holds all three.
+    scratch = torch.empty(rows * (topk + 2 * heads), device=device, dtype=torch.float32)
+    teacher = scratch[: rows * topk].view(rows, topk)
+    softmax_max = scratch[rows * topk : rows * (topk + heads)].view(rows, heads)
+    softmax_inv_sum = scratch[rows * (topk + heads) :].view(rows, heads)
+    entry(query, key, value, indices, lengths, out, lse, teacher, softmax_max, softmax_inv_sum)
+    return out, lse
+
+
+__all__ = ["RowMetadata", "reserve_indexer", "selected_forward", "sparse_attention"]
