@@ -43,8 +43,10 @@ def _dtype_name(dtype) -> Optional[str]:
     return None
 
 
-DETERMINISTIC_KEYED_ROWS = frozenset({"sdpa_bwd_sm120", "sdpa_bwd_sm80", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256", "sdpa_bwd_sm90"})
-SM80_DET_NARROW_WINDOW_MAX_LEFT = 383  # window_left at or below keys `window_narrow` on sdpa_bwd_sm80 prefill_det (256 measured, 512 not)
+DETERMINISTIC_KEYED_ROWS = frozenset({"sdpa_bwd_sm120", "sdpa_bwd_sm80", "sdpa_bwd_sm89", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256", "sdpa_bwd_sm90"})
+SM80_DET_NARROW_WINDOW_MAX_LEFT = 383  # window_left at or below keys `window_narrow` on SM80_DET_NARROW_WINDOW_ROWS prefill_det (256 measured, 512 not)
+SM80_DET_NARROW_WINDOW_ROWS = frozenset({"sdpa_bwd_sm80", "sdpa_bwd_sm89"})
+SM89_D64_BODY_ENVELOPE = ((1, 32), (4, 64), 8192)  # B, H_q and max S the cc 8.9 D64-body entries measured (RTX 4090 and L40S studies)
 SM120_PAGED_BODY_MAX_S_Q = 16  # sdpa_fwd_prefill_sm120 paged d128 up to this s_q, off the decode tile, keys `gqa_body`
 # sdpa_fwd_prefill_sm120 dense-query paged prefill past SM120_PAGED_BODY_MAX_S_Q (D128: from SM120_PAGED_DENSE_Q_D128_MIN_S_Q) keys on its
 # planned launch (`_sm120_dense_q_plan`) over the range the sm120_dense_q_plan studies timed: these heads, pages and caches, on parts of
@@ -486,8 +488,9 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
     if row == "sdpa_bwd_sm89_f16_d64":
         from cudnn.sdpa.bwd.kernels.sm80.half_contract import D64_TILE
 
-        # The Ada study spans square graphs in this B/H/S range, and the fixed body requires whole tiles.
-        if not (D64_TILE[1] <= facts.s_q == facts.s_kv <= 2048 and facts.s_kv % D64_TILE[1] == 0 and 1 <= facts.b <= 4 and 4 <= facts.h_q <= 16):
+        # The Ada studies span square graphs in this B/H/S range, and the fixed body requires whole tiles.
+        (b_lo, b_hi), (h_lo, h_hi), s_hi = SM89_D64_BODY_ENVELOPE
+        if not (D64_TILE[1] <= facts.s_q == facts.s_kv <= s_hi and facts.s_kv % D64_TILE[1] == 0 and b_lo <= facts.b <= b_hi and h_lo <= facts.h_q <= h_hi):
             return None
     if facts.s_q == 1:
         phase = "q1"
@@ -532,9 +535,9 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         layout += "_bounded"
     bottom_right = facts.bottom_right or facts.s_q == facts.s_kv  # a square reads the same from either corner
     if facts.window_left is not None:
-        # A100 deterministic backward: a window of up to ~384 keys wins from S ~900, a 1024-key one only from S ~3k; neither S nor
-        # S / window orders both (sm80_det_bwd_d64mha_v4_20261117), so narrow windows key apart on this row only.
-        narrow = row == "sdpa_bwd_sm80" and phase == "prefill_det" and facts.window_left <= SM80_DET_NARROW_WINDOW_MAX_LEFT
+        # SM80-family deterministic backward: a window of up to ~384 keys wins from S ~900, a 1024-key one only from S ~3k; neither S
+        # nor S / window orders both (sm80_det_bwd_d64mha_v4_20261117), so narrow windows key apart on these rows only.
+        narrow = row in SM80_DET_NARROW_WINDOW_ROWS and phase == "prefill_det" and facts.window_left <= SM80_DET_NARROW_WINDOW_MAX_LEFT
         mask = "window_narrow" if narrow else "window"
     elif facts.causal and not (facts.s_q == 1 and bottom_right):  # one bottom-right row sees every key: no mask
         mask = "causal_br" if bottom_right else "causal_tl"
@@ -3516,15 +3519,56 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "window", False, "gqa", True): Entry("always", None, "sm100_det_bwd_20261122"),
     ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", False): Entry("ge", 27.5, "sm100_det_bwd_20261122"),
     ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", True): Entry("always", None, "sm100_det_bwd_20261122"),
-    # GeForce RTX 4090, cuDNN 9.27.0: 20636 against backend engine 7, plain square full-tile MHA.
-    # Per dtype: six training cases, two frozen holdout cases, graph-replay medians.
-    # The class key restricts the entries to the measured square envelope.
-    ("sdpa_bwd_sm89_f16_d64", (8, 9), "bf16", (64, 64), "prefill", "dense", "none", False, "mha", False): Entry(
-        "always", None, "sm89_bwd_d64_4090_bf16_20261118"
+    # L40S against cuDNN 9.24 and 9.30, square dense BSHD (bwd.heuristics.SQUARE_ONLY_STUDIES). cc 8.9 keys also cover the RTX 4090,
+    # whose earlier D64-body entries these replace without a re-time there; the class key bounds the D64 body to SM89_D64_BODY_ENVELOPE.
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (128, 128), "prefill_det", "dense", "window", False, "mha", False): Entry("ge", 10.5, "sm89_bwd_grad_20261225", "kv"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (128, 128), "prefill_det", "dense", "window", False, "mha", True): Entry("never", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "gqa", False): Entry(
+        "ge", 10.5, "sm89_bwd_grad_20261225", "kv"
     ),
-    ("sdpa_bwd_sm89_f16_d64", (8, 9), "f16", (64, 64), "prefill", "dense", "none", False, "mha", False): Entry(
-        "always", None, "sm89_bwd_d64_4090_f16_20261118"
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "gqa", True): Entry(
+        "ge", 34.177, "sm89_bwd_grad_20261225", "cost"
     ),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "causal_br", False, "gqa", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "causal_br", False, "gqa", True): Entry("never", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "causal_br", False, "mha", True): Entry("le", 32.432, "sm89_bwd_grad_20261225", "cost"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", True): Entry("never", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "none", False, "mha", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "none", False, "mha", True): Entry("never", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "window", False, "gqa", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "window", False, "gqa", True): Entry("ge", 33.177, "sm89_bwd_grad_20261225", "cost"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", True): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "gqa", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "gqa", True): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (128, 128), "prefill_det", "dense", "window", False, "mha", False): Entry("ge", 10.5, "sm89_bwd_grad_20261225", "kv"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (128, 128), "prefill_det", "dense", "window", False, "mha", True): Entry("never", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (128, 128), "prefill_det", "dense", "window_narrow", False, "gqa", False): Entry(
+        "ge", 10.5, "sm89_bwd_grad_20261225", "kv"
+    ),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (128, 128), "prefill_det", "dense", "window_narrow", False, "gqa", True): Entry(
+        "ge", 34.177, "sm89_bwd_grad_20261225", "cost"
+    ),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "causal_br", False, "gqa", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "causal_br", False, "gqa", True): Entry("never", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "causal_br", False, "mha", True): Entry("le", 32.432, "sm89_bwd_grad_20261225", "cost"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "none", False, "gqa", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "none", False, "gqa", True): Entry("never", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "none", False, "mha", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "none", False, "mha", True): Entry("never", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "window", False, "mha", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "window", False, "mha", True): Entry("le", 11.953, "sm89_bwd_grad_20261225", "kv_tiles"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "window_narrow", False, "gqa", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "window_narrow", False, "gqa", True): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89_f16_d64", (8, 9), "bf16", (64, 64), "prefill", "dense", "none", False, "mha", False): Entry("always", None, "sm89_bwd_grad_20261225"),
+    ("sdpa_bwd_sm89_f16_d64", (8, 9), "f16", (64, 64), "prefill", "dense", "none", False, "mha", False): Entry("le", 35.5, "sm89_bwd_grad_20261225", "cost"),
     # studies sm80_bwd_square_{bf16,f16}_20261108 (A100, cuDNN 9.27.0; dense BSHD square backward under a bottom-right left window, d64 / d128, MHA / GQA, on and off the tile,
     # 128 train cases per dtype; gen.py --margin 0.05, keeping a class only if it and its tile twin are `always`). bwd.heuristics._measured_lead lifts only square graphs of this row.
     ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "window", False, "gqa", False): Entry("always", None, "sm80_bwd_square_bf16_20261108"),

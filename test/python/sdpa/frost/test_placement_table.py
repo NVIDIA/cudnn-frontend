@@ -93,7 +93,7 @@ def test_entries_are_well_formed_and_name_known_rows():
         )
         # A planned-launch group (`_sm120_dense_q_plan`) keys SM120 padded-Q paged prefill only.
         assert not _SM120_PLAN_GROUP.fullmatch(group) or (row, phase, layout) == ("sdpa_fwd_prefill_sm120", "prefill", "paged"), key
-        assert mask != "window_narrow" or (row, phase) == ("sdpa_bwd_sm80", "prefill_det"), key  # a row-local key
+        assert mask != "window_narrow" or (row in pt.SM80_DET_NARROW_WINDOW_ROWS and phase == "prefill_det"), key  # a row-local key
         assert group != "gqa_body" or (row, layout, phase in ("mtp", "prefill")) == ("sdpa_fwd_prefill_sm120", "paged", True), key
         sm100_window_q1 = (row, phase, layout, mask) == ("sdpa_fwd_prefill_sm100", "q1", "paged", "window")
         sm107_paged_thd = (row, phase, layout) == ("sdpa_fwd_prefill_sm107", "prefill_thd", "paged") and heads in ((512, 512), (192, 192))
