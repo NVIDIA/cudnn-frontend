@@ -1069,7 +1069,8 @@ def _sm120_dense_q(**over):
 def test_sm120_dense_q_class_follows_the_planned_launch(monkeypatch):
     """SM120 dense-query paged prefill keys on the first FROST plan's query tile and packing (`heuristics.planned_launch`), so
     a different plan re-keys the graph; outside the shipped range (heads, pages, caches, the timed part's SM count, padded Q, D128 below
-    its query floor) it keeps the shape's class. f16 runs the bf16 plan and borrows the verdict of the classes its transfer study timed."""
+    its query floor) it keeps the shape's class, as does a class another part's transfer check did not pass. f16 runs the bf16 plan
+    and borrows the verdict of the classes its transfer study timed."""
     from cudnn.sdpa import placement_table as pt
 
     for over in (dict(), dict(h_kv=32), dict(b=16, s_q=4096, s_kv=8192), dict(h_q=40, h_kv=8, b=4), dict(d_qk=128, d_v=128)):
@@ -1079,7 +1080,7 @@ def test_sm120_dense_q_class_follows_the_planned_launch(monkeypatch):
         group = ("mha" if f.h_q == f.h_kv else "gqa") + f"_m{launch.tile_m}" + ("p" if launch.pack_g > 1 else "")
         assert pt.class_key(_SM120, f)[8] == group, over
     for over in (
-        dict(device_sm_count=170),
+        dict(device_sm_count=84),
         dict(page_size=128),
         dict(s_kv=65536 + 128),
         dict(s_q=16),
@@ -1087,6 +1088,11 @@ def test_sm120_dense_q_class_follows_the_planned_launch(monkeypatch):
         dict(window_left=1023),
     ):
         assert not re.fullmatch(r"(gqa|mha)_m\d+p?", pt.class_key(_SM120, _sm120_dense_q(**over))[8] or ""), over
+    for over in (dict(), dict(h_kv=32), dict(b=16, s_q=4096, s_kv=8192), dict(d_qk=128, d_v=128)):
+        f = _sm120_dense_q(device_sm_count=170, **over)
+        group = pt.class_key(_SM120, f)[8]
+        admitted = (pt._dtype_name(f.dtype), f.d_qk, group) in pt.SM120_DENSE_Q_PLAN_PART_CLASSES[170]
+        assert admitted or not re.fullmatch(r"(gqa|mha)_m\d+p?s?", group), over
     half, borrowed = cudnn.data_type.HALF, 0
     lent = pt.DTYPE_TRANSFERS[(_SM120, "f16")][1]
     for over in (dict(), dict(h_kv=32), dict(b=16, s_q=4096, s_kv=8192), dict(d_qk=128, d_v=128, s_q=1024), dict(d_qk=128, d_v=128, b=8, s_q=512)):
