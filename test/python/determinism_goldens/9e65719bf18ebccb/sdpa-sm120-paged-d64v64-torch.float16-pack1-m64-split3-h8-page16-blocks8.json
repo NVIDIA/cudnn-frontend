@@ -1,0 +1,107 @@
+{
+  "inputs": {
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "ca4901971bb6ca879f9927bee7e72e5508a9e2ac2fc4227615ab760de29bd7ee",
+      "shape": [
+        37,
+        2,
+        16,
+        64
+      ]
+    },
+    "kl": {
+      "dtype": "torch.int32",
+      "sha256": "555aa699a93e7b5a4fb941b708cb81a421ac1a9b0060bc3a2bedc962bf0555c6",
+      "shape": [
+        5
+      ]
+    },
+    "kt": {
+      "dtype": "torch.int32",
+      "sha256": "dcc8f38b3aac3bd71ded14a499b33e2d8001d44d26df503c3838e42ade1ee45c",
+      "shape": [
+        5,
+        8
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "41676414704e04a9c03121c7983372f4ceffea7c9e320e44da1bf6edcb502e79",
+      "shape": [
+        5,
+        8,
+        17,
+        64
+      ]
+    },
+    "ql": {
+      "dtype": "torch.int32",
+      "sha256": "a974b3d9980e87cdea80a0339e1a73ac63607aa603167ae94ad97b028e8def33",
+      "shape": [
+        5
+      ]
+    },
+    "sinks": {
+      "dtype": "torch.float32",
+      "sha256": "4b3f7f735a63b0c69d84e4625e084644be609dc28209b5046f7bd99cae3acb45",
+      "shape": [
+        8
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "3eae0a8c69eb57339248a8925344b4f74abb145abab8334d8d8fce303f132370",
+      "shape": [
+        37,
+        2,
+        16,
+        64
+      ]
+    },
+    "vt": {
+      "dtype": "torch.int32",
+      "sha256": "1f344d295a7a2e4dc08c85688a505f10464a004aeef651b5e50a07bb8180a083",
+      "shape": [
+        5,
+        8
+      ]
+    }
+  },
+  "outputs": {
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "eda8fa0743fc8a262cf25b8574640c64a4772c530ac49c61e91c8cbed5b0129e",
+      "shape": [
+        3,
+        8,
+        17
+      ]
+    },
+    "o": {
+      "dtype": "torch.float16",
+      "sha256": "06e59d8edcf2543661ee4b4a7a5867db837527e77c1cc9596b512df74b91e715",
+      "shape": [
+        3,
+        8,
+        17,
+        64
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13050,
+    "cudnn": 92400,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "sm": [
+      12,
+      0
+    ],
+    "sm_count": 188,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}
