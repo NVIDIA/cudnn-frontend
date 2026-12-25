@@ -1713,7 +1713,7 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
     assert fitted >= H._split_points(caps, facts, 128, 64, 1, 8)[0] > 1
 
 
-@pytest.mark.cpu_only_test
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_rubin_half_d128_paged_decode_split_prices_partials_on_its_own_domain(monkeypatch):
     """cc 10.7 half d128 paged decode with dense Q (S_q <= 16, no window or sink, the timed part's SM count) prices partials with its
