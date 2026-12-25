@@ -230,8 +230,7 @@ if PARAMS.dtype_kv not in (-1, 0, 1):
 KV_STORAGE_DTYPE = (cutlass.Float8E4M3FN if PARAMS.dtype_kv == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE
 from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile
 
-# The converter warpgroup (warps 16-19) exists exactly for mixed FP8 K/V (config._convert_fields). CfgD64 / CfgD32
-# have no converter fields: FP8 K/V is admitted at D128 only.
+# The converter warpgroup (warps 16-19) exists exactly for mixed FP8 K/V (config._convert_fields), at D128 and D64.
 assert (getattr(CFG, "CONVERT_WARPS", 0) > 0) == MIXED_FP8_KV
 # Raw FP8 slots per side: K slot i at i * RAW_KV_ELEMS, V slot i at (RAW_STAGES + i) * RAW_KV_ELEMS; tile t uses slot t % RAW_STAGES.
 RAW_STAGES = getattr(CFG, "RAW_STAGES", 0)
@@ -4650,8 +4649,8 @@ def compile(  # noqa: A001
         if len(thd_origin_specs) != 5:
             raise ValueError("physical THD origins require five port declarations")
     _cache_key = _template_key(globals(), locals(), "compile")
-    if MIXED_FP8_KV and (d_qk, d_v) != (128, 128):
-        raise ValueError("independent FP8 KV storage requires exact D128 head dimensions")
+    if MIXED_FP8_KV and (d_qk, d_v) != (CFG.TILE_K, CFG.TILE_O):
+        raise ValueError("independent FP8 KV storage requires the native D128 / D64 head dimensions")
     if not (0 < d_qk <= CFG.TILE_K and 0 < d_v <= CFG.TILE_O):
         raise ValueError(f"d128 envelope: need 0 < d_qk <= {CFG.TILE_K} and 0 < d_v <= {CFG.TILE_O}; got ({d_qk}, {d_v})")
     if (d_qk * CFG.BPE) % 16 != 0 or (d_v * CFG.BPE_O) % 16 != 0:

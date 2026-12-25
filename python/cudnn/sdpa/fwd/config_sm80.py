@@ -42,39 +42,73 @@ class Cfg:
 GPTOSS_CFG = Cfg(D_QK=64, D_V=64, TILE_M=128, TILE_N=64, NUM_WARPS=4)
 LLAMA_CFG = Cfg(D_QK=128, D_V=128, TILE_M=128, TILE_N=64, NUM_WARPS=8)
 DSV3_CFG = Cfg(D_QK=192, D_V=128, TILE_M=128, TILE_N=64, NUM_WARPS=8)
+D192_CFG = Cfg(D_QK=192, D_V=192, TILE_M=128, TILE_N=64, NUM_WARPS=8)
 QWEN_CFG = Cfg(D_QK=256, D_V=256, TILE_M=128, TILE_N=64, NUM_WARPS=8)
 WIDE512_CFG = Cfg(D_QK=512, D_V=512, TILE_M=32, TILE_N=16, NUM_WARPS=4)
 MLA576_CFG = Cfg(D_QK=576, D_V=512, TILE_M=32, TILE_N=16, NUM_WARPS=4)
+# Wide heads run this (TILE_M, TILE_N) once a CTA's packed Q rows reach WIDE_PACKED_MIN_ROWS: two warps per 16-row slab, so
+# eight warps; fewer rows leave half the 64-row tile empty. Parts whose shared memory cannot hold it keep the 32 x 16 tile.
+WIDE_PACKED_TILE = (64, 32)
+WIDE_PACKED_MIN_ROWS = 64
+# A 32 x 16 wave costs this many WIDE_PACKED_TILE waves: the wide tile leads while its wave count stays within this factor of
+# the 32 x 16 tile's (it fits fewer CTAs per SM, so a row count off a multiple of 64 can cost it a wave).
+WIDE_PACKED_WAVE_RATIO = 1.36
 
 FLAVOR_CFGS = {
     "gptoss": GPTOSS_CFG,
     "llama": LLAMA_CFG,
     "dsv3": DSV3_CFG,
+    "d192": D192_CFG,
     "qwen": QWEN_CFG,
     "wide512": WIDE512_CFG,
     "mla576": MLA576_CFG,
 }
 
 
-def pick_flavor(d_qk: int, d_v: int) -> str:
-    """Smallest native envelope, shared by graph admission and lowering."""
+def pick_flavor(d_qk: int, d_v: int, paged: bool = False) -> str:
+    """Smallest native envelope, shared by graph admission and lowering. Paged KV in the d192 envelope runs the qwen body."""
     for name, cfg in FLAVOR_CFGS.items():
         if d_qk <= cfg.D_QK and d_v <= cfg.D_V:
-            return name
+            return "qwen" if paged and name == "d192" else name
     dims = {name: (cfg.D_QK, cfg.D_V) for name, cfg in FLAVOR_CFGS.items()}
     raise ValueError(f"SM80 SDPA: no flavor envelope covers (D_QK={d_qk}, D_V={d_v}).  Supported envelopes: {dims}.")
 
 
-def default_tile_m(d_qk: int, d_v: int, s_q: int, thd: bool) -> int:
+def default_tile_m(d_qk: int, d_v: int, s_q: int, thd: bool, pack_g: int = 1, units: int = 1, ctas_per_wave=None) -> int:
     """The query tile the adapter runs when the graph requests none; the split-KV cost model reads the same rule.
 
     Smaller CTAs expose more parallelism for short dense queries. At D192, 64 rows also shrink the Q/V shared-memory
-    region. Sixteen rows per warp either way.
+    region. Sixteen rows per warp either way. ``pack_g`` (appended) is the PackGQA group: wide heads take
+    WIDE_PACKED_TILE from WIDE_PACKED_MIN_ROWS packed rows. Given ``ctas_per_wave(tile_m, tile_n)`` (appended) and
+    ``units`` = batch x KV heads x KV split, they keep it only while its waves stay within WIDE_PACKED_WAVE_RATIO of the
+    32 x 16 tile's.
     """
+    rows = s_q * pack_g
+    if not thd and (d_qk > 256 or d_v > 256) and rows >= WIDE_PACKED_MIN_ROWS:
+        if ctas_per_wave is None:
+            return WIDE_PACKED_TILE[0]
+        waves = {m: -(-units * -(-rows // m) // max(1, ctas_per_wave(m, n))) for m, n in (WIDE_PACKED_TILE, (32, 16))}
+        if waves[WIDE_PACKED_TILE[0]] <= WIDE_PACKED_WAVE_RATIO * waves[32]:
+            return WIDE_PACKED_TILE[0]
     short_d256 = not thd and d_qk == d_v == 256 and s_q <= 128
     if short_d256 or (not thd and ((d_qk == d_v == 128 and s_q <= 128) or (d_qk == 192 and d_v == 128 and s_q <= 64))):
         return 64
     return FLAVOR_CFGS[pick_flavor(d_qk, d_v)].TILE_M
+
+
+PACKED_DECODE_MAX_S_Q = 8
+
+
+def packed_decode_tile_m(d_qk: int, d_v: int, s_q: int, pack_g: int):
+    """The query tile of a PackGQA d64 decode (S_q <= PACKED_DECODE_MAX_S_Q) on A100, or None to keep the flavor tile.
+
+    The smallest of 32 / 64 rows that holds the packed rows (S_q x group); more rows keep the flavor's 128. Every such
+    launch is one Q tile per (batch, KV head) at any of these tiles, so the split-KV model prices it the same.
+    """
+    rows = s_q * pack_g
+    if d_qk != 64 or d_v != 64 or pack_g <= 1 or s_q > PACKED_DECODE_MAX_S_Q or rows > 64:
+        return None
+    return 32 if rows <= 32 else 64
 
 
 def default_tile_n(d_qk: int, d_v: int, s_q: int, thd: bool, tile_m: int) -> int:
@@ -85,6 +119,8 @@ def default_tile_n(d_qk: int, d_v: int, s_q: int, thd: bool, tile_m: int) -> int
     """
     if not thd and d_qk == d_v == 256 and s_q <= 128 and tile_m == 64:
         return 32
+    if (d_qk > 256 or d_v > 256) and tile_m == WIDE_PACKED_TILE[0]:
+        return WIDE_PACKED_TILE[1]
     return FLAVOR_CFGS[pick_flavor(d_qk, d_v)].TILE_N
 
 
@@ -92,11 +128,11 @@ def graph_tile_domains(d_qk: int, d_v: int) -> tuple[frozenset[int], frozenset[i
     """Explicit graph tuning domain; this does not prescribe default tiles.
 
     The 256-wide double K/V buffers at N128 need 256 KiB, exceeding
-    A100's 164 KiB limit. Wide heads use the fixed column-partition tile.
+    A100's 164 KiB limit. Wide heads use the column-partition tiles: 32 or 64 queries, 16 or 32 keys.
     """
     cfg = FLAVOR_CFGS[pick_flavor(d_qk, d_v)]
     if cfg.D_QK > 256 or cfg.D_V > 256:
-        return frozenset({32}), frozenset({16})
+        return frozenset({32, 64}), frozenset({16, 32})
     return frozenset({16, 32, 64, 128}), frozenset({16, 32, 64} if cfg == QWEN_CFG else {16, 32, 64, 128})
 
 
@@ -208,7 +244,7 @@ def validate_params(p: TemplateParams) -> None:
     if p.cu_seq_kv_lens and (p.thd_varlen or not p.has_seq_kv_lens):
         raise ValueError("sm80: dense cumulative KV lengths require the dense KV-length operand")
     wide = p.d_qk > 256 or p.d_v > 256
-    tile_ns = (16,) if wide else (16, 32, *_SM80_SEQ_TILES_N)
+    tile_ns = (16, 32) if wide else (16, 32, *_SM80_SEQ_TILES_N)
     if p.tile_n not in tile_ns:
         raise ValueError(f"sm80: tile_n must be one of {tile_ns}; got {p.tile_n}")
     if p.num_warps not in (1, 2, 4, 8):
@@ -216,13 +252,13 @@ def validate_params(p: TemplateParams) -> None:
     row_warps = p.num_warps // (2 if wide else 1)
     if p.tile_m % (row_warps * 16) != 0:
         raise ValueError(f"sm80: tile_m ({p.tile_m}) must be a multiple of row_warps*16 ({row_warps * 16})")
-    if wide and (p.tile_m, p.tile_n, p.num_warps) != (32, 16, 4):
-        raise ValueError("sm80: wide heads require the 32-query, 16-key, four-warp tile")
+    if wide and (p.tile_m not in (32, 64) or p.num_warps != p.tile_m // 8):
+        raise ValueError("sm80: wide heads require a 32- or 64-query tile with two warps per 16 rows")
     if p.d_qk % 16 != 0 or p.d_qk <= 0:
         raise ValueError(f"sm80: template d_qk must be a positive multiple of 16 (m16n8k16 K); got {p.d_qk}")
     if p.d_v % 16 != 0 or p.d_v <= 0:
         raise ValueError(f"sm80: template d_v must be a positive multiple of 16 (cp.async + STG.128 epilogue); got {p.d_v}")
-    if (p.d_qk, p.d_v) not in {(cfg.D_QK, cfg.D_V) for cfg in (GPTOSS_CFG, LLAMA_CFG, DSV3_CFG, QWEN_CFG, WIDE512_CFG, MLA576_CFG)}:
+    if (p.d_qk, p.d_v) not in {(cfg.D_QK, cfg.D_V) for cfg in (GPTOSS_CFG, LLAMA_CFG, DSV3_CFG, D192_CFG, QWEN_CFG, WIDE512_CFG, MLA576_CFG)}:
         raise ValueError(f"sm80: (d_qk, d_v) = ({p.d_qk}, {p.d_v}) is not a supported flavor envelope")
     if p.sched_policy not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2):
         raise ValueError(f"sm80: sched_policy must be a tile_dsl SCHED_* value; got {p.sched_policy}")

@@ -22,4 +22,10 @@ def packs_whole_group(group: int, *, thd: bool, paged: bool, batch_invariant: bo
 def mismatch(facts, knobs):
     if knobs is not None and knobs.tile_m not in (None, QUERY_TILE):
         return "D256 lookahead TILE_M must be 128"
+    tables = (facts.paged_k_table_t, facts.paged_v_table_t)
+    if facts.has_paged_kv and all(hasattr(t, "get_stride") for t in tables):
+        # The lookahead host binds one (batch, page) stride pair for both page tables; pure-fact probes may omit the strides.
+        k_stride, v_stride = (tuple(t.get_stride())[::2] for t in tables)
+        if k_stride != v_stride:
+            return f"D256 lookahead requires matching K and V page table strides, got {k_stride} and {v_stride}"
     return None
