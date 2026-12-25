@@ -69,13 +69,15 @@ def _causal_conv1d_update_kernel(
     state_indices: Optional[cute.Tensor],
     n_slots: cutlass.Int32,
     n_channels: cutlass.Int32,
+    null_slot: cutlass.Int32,
     apply_silu: cutlass.Constexpr[bool],
 ) -> None:
     """Advance one 256-channel tile of a state row and emit its output tile.
 
-    ``state_indices`` is optional-specialized.  ``-1`` is a padding row: it
-    writes a zero output and neither reads nor writes state.  Other indexed calls trap
-    on an out-of-range or duplicate slot before that CTA writes state.
+    ``state_indices`` is optional-specialized.  ``-1`` and ``null_slot`` mark a
+    padding row: it writes a zero output and neither reads nor writes state.  Other
+    indexed calls trap on an out-of-range or duplicate slot before that CTA writes state.
+    ``null_slot`` is ``-1`` when the caller reserves no null slot.
     Rejecting duplicates makes the mutation deterministic rather than allowing
     two decode rows to race on the same mutable cache slot.
     """
@@ -96,8 +98,8 @@ def _causal_conv1d_update_kernel(
 
             # Decode batches are small.  A lane-zero scan keeps the operation
             # single-kernel while failing closed on duplicate mutable slots.
-            # Padding rows do not own state, so repeated -1 entries are valid.
-            if slot >= cutlass.Int32(0) and channel_tile == cutlass.Int32(0):
+            # Padding rows do not own state, so repeated -1 or null-slot entries are valid.
+            if slot >= cutlass.Int32(0) and slot != null_slot and channel_tile == cutlass.Int32(0):
                 # A trap in the first channel tile aborts the whole launch;
                 # repeating this O(N^2) scan in every channel tile adds no
                 # validation coverage.
@@ -113,6 +115,8 @@ def _causal_conv1d_update_kernel(
     is_padding = cutlass.Boolean(False)
     if cutlass.const_expr(state_indices is not None):
         is_padding = slot == cutlass.Int32(-1)
+        if slot == null_slot:
+            is_padding = cutlass.Boolean(True)
 
     channel = channel_tile * cutlass.Int32(THREADS) + tidx
     if channel < n_channels:
@@ -187,6 +191,7 @@ def _causal_conv1d_update_l3_kernel(
     state_indices: Optional[cute.Tensor],
     n_slots: cutlass.Int32,
     n_channels: cutlass.Int32,
+    null_slot: cutlass.Int32,
     apply_silu: cutlass.Constexpr[bool],
 ) -> None:
     """Advance a three-element ``W - 1`` state for one decode token.
@@ -205,7 +210,7 @@ def _causal_conv1d_update_l3_kernel(
         if tidx == cutlass.Int32(0):
             inline_ptx("trap;", predicate=slot < cutlass.Int32(-1))
             inline_ptx("trap;", predicate=slot >= n_slots)
-            if slot >= cutlass.Int32(0) and channel_tile == cutlass.Int32(0):
+            if slot >= cutlass.Int32(0) and slot != null_slot and channel_tile == cutlass.Int32(0):
                 # A trap in the first channel tile aborts the whole launch;
                 # repeating this O(N^2) scan in every channel tile adds no
                 # validation coverage.
@@ -221,6 +226,8 @@ def _causal_conv1d_update_l3_kernel(
     is_padding = cutlass.Boolean(False)
     if cutlass.const_expr(state_indices is not None):
         is_padding = slot == cutlass.Int32(-1)
+        if slot == null_slot:
+            is_padding = cutlass.Boolean(True)
 
     channel = channel_tile * cutlass.Int32(THREADS) + tidx
     if channel < n_channels:
@@ -320,6 +327,7 @@ class _CausalConv1dUpdateKernel:
         state_indices: Optional[cute.Tensor],
         n_slots: cutlass.Int32,
         n_channels: cutlass.Int32,
+        null_slot: cutlass.Int32,
         stream: cuda.CUstream,
     ) -> None:
         if cutlass.const_expr(self.state_len == 4):
@@ -332,6 +340,7 @@ class _CausalConv1dUpdateKernel:
                 state_indices,
                 n_slots,
                 n_channels,
+                null_slot,
                 self.apply_silu,
             ).launch(
                 grid=(x.shape[0], cute.ceil_div(x.shape[1], THREADS), 1),
@@ -348,6 +357,7 @@ class _CausalConv1dUpdateKernel:
                 state_indices,
                 n_slots,
                 n_channels,
+                null_slot,
                 self.apply_silu,
             ).launch(
                 grid=(x.shape[0], cute.ceil_div(x.shape[1], THREADS), 1),

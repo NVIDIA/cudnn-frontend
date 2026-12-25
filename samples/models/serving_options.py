@@ -413,15 +413,26 @@ def greedy_line(defaults: dict) -> str:
     return f"{rule}; the checkpoint's own generation settings ({named} in generation_config.json) are not applied"
 
 
-def first_token_line(prompts: Sequence[tuple]) -> str:
-    """What a prompt costs before the first new token, said before anything is loaded.  ``prompts``: ``(shown, prompt
-    tokens)`` per request.  The line gives what is exact, a count of decode steps; the seconds are the report's."""
+def first_token_line(prompts: Sequence[tuple], passes: str = "") -> str:
+    """What a prompt costs before the first new token, said before anything is loaded.  ``prompts``: per request ``(shown,
+    prompt tokens)`` on route ``decode-step``, and ``(shown, prompt tokens, parts)`` on route ``prompt-pass`` -- the
+    parts the prompt is fed in, as a run prints them (``64 tokens + 1 decode step``).  ``passes`` is given on route
+    ``prompt-pass`` alone: what serves the blocks of a pass, read from the plan of the pass (``every block of a pass is
+    a reference chain: no prefill kernel``), so what the line says of a prefill kernel is read off that table.  The line gives
+    what is exact -- a count of decode steps, or the parts -- and the seconds are the report's."""
     first, rest = prompts[0], prompts[1:]
+    if passes:
+        counts = f"{first[1]:,} tokens of {first[0]} as {first[2]}"
+        counts += "".join(f"; {tokens:,} of {shown} as {parts}" for shown, tokens, parts in rest)
+        return (
+            "first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: "
+            f"{counts}; {passes}. No text is written until then; the first token line of the report has the time"
+        )
     counts = f"{first[1]:,} decode steps before the first new token of {first[0]}, as long as {first[1]:,} new tokens take"
     counts += "".join(f"; {tokens:,} of {shown}" for shown, tokens in rest)
     return (
-        "first token: a prompt goes through the decode step, one step per prompt token (no stack of this sample has a prefill kernel): "
-        f"{counts}. No text is written until then; the first token line of the report has the time"
+        "first token: a prompt goes through the decode step, one step per prompt token (--prompt-route decode-step, the default: no prefill "
+        f"kernel on this route): {counts}. No text is written until then; the first token line of the report has the time"
     )
 
 
@@ -474,15 +485,26 @@ def parse_speculative_config(text: str, shown: str) -> tuple:
     return config["num_speculative_tokens"], line
 
 
-def speculative_line(prompts: Sequence[tuple], draft_tokens: int) -> str:
+def speculative_line(prompts: Sequence[tuple], draft_tokens: int, passes: str = "") -> str:
     """What a speculative run does before its first new token and in every step behind it, said before anything is loaded: a
-    rule and counts, never a time.  ``prompts``: ``(shown, prompt tokens)`` per request; a run of several names each."""
+    rule and counts, never a time.  ``prompts``: ``(shown, prompt tokens)`` per request; a run of several names each.
+    On route ``prompt-pass`` (``passes`` given, as for ``first_token_line``: what serves the blocks of a pass, read from
+    its plan): ``(shown, prompt tokens, parts)`` -- the parts the prompt is fed in, as a run prints them -- and the
+    line says what the drafter does with them: one call behind every pass, one pass in front of every part but the first."""
     named = len(prompts) > 1
-    each = "; ".join(
-        f"prompt of {tokens:,} tokens{f' ({shown})' if named else ''} = {tokens:,} decode steps and {tokens - 1:,} passes of the drafter "
-        "before the first token"
-        for shown, tokens in prompts
-    )
+    if passes:
+        each = "; ".join(
+            f"prompt of {tokens:,} tokens{f' ({shown})' if named else ''} in prompt passes (--prompt-route prompt-pass) as {parts}, the drafter called "
+            "once behind every pass and for one pass in front of every part but the first, before the first token"
+            for shown, tokens, parts in prompts
+        )
+        each += f"; {passes}"
+    else:
+        each = "; ".join(
+            f"prompt of {tokens:,} tokens{f' ({shown})' if named else ''} = {tokens:,} decode steps and {tokens - 1:,} passes of the drafter "
+            "before the first token"
+            for shown, tokens in prompts
+        )
     passes = f"{draft_tokens} draft pass{'es' if draft_tokens > 1 else ''}"
     return f"{each}; then every step is {passes} and one verify step of {draft_tokens + 1} tokens, and keeps 1 to {draft_tokens + 1} of them"
 

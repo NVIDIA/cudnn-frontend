@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import sdpa_binding_reference as binding_reference
 
+import contextlib
 import math
 import os
 from itertools import accumulate, product
 
-from frost_test_utils import half_engine_names, _is_plan_for
+from frost_test_utils import half_engine_names, _is_plan_for, _SM
 
 import pytest
 import torch
@@ -122,6 +123,7 @@ def _thd_graph(
     window_left=None,
     independent_o_offsets=False,
     explicit_engine=None,
+    max_total_seq_len_q=None,
 ):
     """A THD bf16 graph the way FlashInfer declares it: BHSD dims with ragged offsets, cu_seq_len
     lengths, token-major Stats. ``ragged_batch_stride`` mimics FlashInfer's small declared batch
@@ -163,7 +165,7 @@ def _thd_graph(
         use_padding_mask=True,
         cu_seq_len_q=t_cu_q,
         cu_seq_len_kv=t_cu_kv,
-        max_total_seq_len_q=b * ql,
+        max_total_seq_len_q=b * ql if max_total_seq_len_q is None else max_total_seq_len_q,
         max_total_seq_len_kv=b * kl,
     )
     to.set_output(True).set_dim([b, hq, ql, d]).set_stride([q_bs, d, hq * d, 1]).set_ragged_offset(off_o)
@@ -626,6 +628,7 @@ def test_empty_operands_never_launch_whatever_their_geometry():
     assert (bufs["lse"] == 7.0).all(), "nothing is written when nothing is addressable"
 
 
+@pytest.mark.cpu_only_test
 def test_padded_stats_accept_the_declared_view_or_contiguous_storage():
     """Padded Stats: the declared per-batch strides apply over the caller's storage. The declared
     (B, H, S) view, the same allocation as contiguous (B, S, H) or flat storage all bind; a strided
@@ -648,6 +651,7 @@ def test_padded_stats_accept_the_declared_view_or_contiguous_storage():
         )  # a gapped (B, H, S) view: neither the declaration nor storage
 
 
+@pytest.mark.cpu_only_test
 @requires_dsl
 @pytest.mark.parametrize("rubin", [False, True], ids=["sm100", "sm107"])
 @pytest.mark.parametrize("flavor", [(128, 128), (192, 128), (256, 256), (512, 512)], ids=["d128", "d192x128", "d256", "d512"])
@@ -890,6 +894,43 @@ def test_bounded_override_through_graph_execute():
         assert len(rec.frames) == n_before and (odd["lse"] == 7.0).all()
     finally:
         rec.restore()
+
+
+@pytest.mark.skipif(_SM != 90, reason="requires Hopper")
+@requires_dsl
+def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path):
+    """Two shape-override THD graphs that declare different S_q, S_kv and ragged strides build the second plan with
+    compiles refused, and both run a live problem smaller than either declaration correctly."""
+    from cudnn.frost import compiled_cache
+
+    # The memo hit and the recorded entry are the properties under test: a private persistent cache with the memo on.
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", raising=False)
+    monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
+    compiled_cache.clear_memo()
+    hq, hk, d, b = 8, 2, 128, 8
+    entries = []
+    for i, (ql, kl) in enumerate([(96, 320), (40, 712)]):
+        hits = compiled_cache.stats()["memo_hits"]
+        with compiled_cache.refuse_compiles() if i else contextlib.nullcontext():
+            g, t = _thd_graph(b, ql, kl, hq, hk, d, override_enabled=True, arch="sm90")
+        assert _is_plan_for(g.get_plan_name_at_index(g._plan_index), "sdpa_fwd_sm90_d128_multi_q")
+        if i:
+            # The reuse came from the device-keyed cache, which also records the entry this graph serializes.
+            assert compiled_cache.stats()["memo_hits"] > hits
+        entries.append(g._plan_kernel_entries[g._plan_index])
+        b2, ql2, kl2 = 3, 17, 129
+        live = _buffers(b2, ql2, kl2, hq, hk, d, seed=11 + i)
+        uids = [t[n].get_uid() for n in ("q", "k", "v", "o", "stats", "cu_q", "cu_kv", "off_q", "off_kv", "off_lse")]
+        shapes = [[b2, hq, ql2, d], [b2, hk, kl2, d], [b2, hk, kl2, d], [b2, hq, ql2, d], [b2, hq, ql2, 1]] + [[b2 + 1, 1, 1, 1]] * 5
+        strides = [[ql2 * hq * d, d, hq * d, 1], [kl2 * hk * d, d, hk * d, 1], [kl2 * hk * d, d, hk * d, 1], [ql2 * hq * d, d, hq * d, 1], [ql2 * hq, 1, hq, 1]]
+        ws = torch.empty(max(g.get_workspace_size(), 1), device=DEV, dtype=torch.uint8)
+        g.execute(_pack(t, live), ws, override_uids=uids, override_shapes=shapes, override_strides=strides + [[1, 1, 1, 1]] * 5)
+        torch.cuda.synchronize()
+        o_ref, lse_ref = _reference(live, b2, ql2, kl2, hq, hk, d)
+        torch.testing.assert_close(live["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(live["lse"], lse_ref, atol=1e-3, rtol=1e-3)
+    assert entries[0] and entries[1] == entries[0]
 
 
 @requires_pre_rubin_blackwell
@@ -1311,6 +1352,7 @@ def test_dense_prepared_pins_extents_a_shape_dependent_lowering_read():
     assert not _plan(g2)._prepared.spec.shape_fixed
 
 
+@pytest.mark.cpu_only_test
 def test_dense_layout_rule_covers_every_tma_global_stride_and_the_lse_aliasing():
     """Host-side: the shared dense layout rule holds the batch stride to the 16-byte TMA rule like the seq
     and head strides (the DSL floors a misaligned stride to TMA units, so admission would mis-address);
@@ -1332,6 +1374,7 @@ def test_dense_layout_rule_covers_every_tma_global_stride_and_the_lse_aliasing()
     assert not prep_mod._covering((2, 8, 128), (8 * 128, 64, 1)), "head stride 64 aliases rows 64.. of the previous head"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("k_hnd,v_hnd", [(False, False), (True, True), (False, True), (True, False)])
 def test_paged_pools_must_be_the_compiled_in_page_layout_kind(k_hnd, v_hnd):
     """Host-side: each runtime pool must retain its own declared in-page layout,
@@ -2871,7 +2914,8 @@ def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, s
         if splits > 1:
             assert spec.split_workspace.splits == splits
             assert api.packed_thd_split and api._thd_spec.split_workspace == spec.split_workspace
-            assert api.template_params().thd_batch_one == (b == 1)
+            # SM103 packed splits share one compiled artifact across batch counts.
+            assert api.template_params().thd_batch_one == (b == 1 and torch.cuda.get_device_capability() != (10, 3))
         else:
             assert spec.split_workspace is None and not api.packed_thd_split
         assert workspace_bytes == spec.scratch_bytes == api.scratch_workspace_bytes()
@@ -3043,10 +3087,13 @@ def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, s
 )
 def test_hn_stride_override_reuses_plan_and_old_capture(dtype, python_binding, d, explicit_engine):
     """Vary compact HN stride, then replay older independent captures with no compile or adaptation."""
-    b, qmax, kl, hq, hk = 2, 16, 64, 8, 2
     if torch.cuda.get_device_capability() == (10, 7):
         pytest.skip("SM107 overlaunch admission is qualified separately")
-    arch = "sm100"
+    _check_hn_capture(dtype, python_binding, d, explicit_engine, "sm100")
+
+
+def _check_hn_capture(dtype, python_binding, d, explicit_engine, arch):
+    b, qmax, kl, hq, hk = 2, 16, 64, 8, 2
     dt = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
     g, t = _thd_graph(b, qmax, kl, hq, hk, d, override_enabled=True, dtype=dt, arch=arch, stats_head_stride=b * qmax, explicit_engine=explicit_engine)
     note = cudnn.behavior_note.SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE

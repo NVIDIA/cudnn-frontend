@@ -17,7 +17,7 @@ import inspect
 import pathlib
 import sys
 import textwrap
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 import pytest
@@ -743,14 +743,15 @@ def _build_epilogue_dtype_graph(
     K: int,
     aux_dtype: str,
     out_dtype: str,
+    batch: int = 1,
 ) -> cudnn.pygraph:
     g = cudnn.pygraph(
         io_data_type=_CUDNN_DTYPE[_DEFAULT_IN_DT],
         intermediate_data_type=cudnn.data_type.FLOAT,
         compute_data_type=cudnn.data_type.FLOAT,
     )
-    A = g.tensor(name="A", dim=[1, M, K], stride=[M * K, K, 1])
-    B = g.tensor(name="B", dim=[1, K, N], stride=[K * N, 1, K])
+    A = g.tensor(name="A", dim=[batch, M, K], stride=[M * K, K, 1])
+    B = g.tensor(name="B", dim=[batch, K, N], stride=[K * N, 1, K])
     aux = g.tensor(
         name="aux0",
         dim=[1, 1, N],
@@ -1287,9 +1288,13 @@ def test_epilogue_output_dtypes(out_dtype: str) -> None:
     _run_epilogue_dtype_case("bf16", out_dtype)
 
 
-def test_epilogue_uint8_output_preserves_values_above_int8_positive_range() -> None:
-    M, N, K = 128, 128, 128
-    cfg = _resolve(_DEFAULT_CONFIG)
+@pytest.mark.parametrize("split_k_slices", [1, 2], ids=["ordinary", "workspace-splitk-2"])
+def test_epilogue_uint8_output_preserves_values_above_int8_positive_range(split_k_slices: int) -> None:
+    from cudnn.frost.workspace import Workspace
+    from determinism_utils import assert_bitwise, assert_replays
+
+    M, N, K = 128, 128, 4096 if split_k_slices > 1 else 128
+    cfg = replace(_resolve(_DEFAULT_CONFIG), split_k_slices=split_k_slices, cluster_k_reduce=False)
     g = _build_epilogue_dtype_graph(M, N, K, "fp32", "uint8")
     try:
         compiled = _plan(g, config=cfg, force_stg_epi=True)
@@ -1299,14 +1304,74 @@ def test_epilogue_uint8_output_preserves_values_above_int8_positive_range() -> N
 
     a = torch.zeros(1, M, K, dtype=_TORCH_DTYPE[_DEFAULT_IN_DT], device="cuda")
     b = torch.zeros(1, N, K, dtype=_TORCH_DTYPE[_DEFAULT_IN_DT], device="cuda")
-    c = torch.empty(1, M, N, dtype=torch.uint8, device="cuda")
     aux = torch.full((1, 1, N), 200.0, dtype=torch.float32, device="cuda")
+    assert compiled.chain.matmul.accum_dtype == "fp32"
+    if split_k_slices > 1:
+        assert compiled._compiled.config.workspace_split_k
+        assert compiled._compiled.config.split_k_slices == 2
+        assert compiled.workspace_bytes > 0
+        source = compiled.generated_path.read_text()
+        assert "_splitk_reduce_kernel(" in source
+        assert "cute.recast_ptr(taps[0].iterator, dtype=cutlass.Int8).raw_ptr()" in source
 
-    compiled(_vp(compiled, a, b, c, aux))
-    torch.cuda.synchronize()
+    def run():
+        output = torch.full((1, M, N), 255, dtype=torch.uint8, device="cuda")
+        workspace = None
+        if compiled.workspace_bytes:
+            scratch = torch.empty(compiled.workspace_bytes, dtype=torch.uint8, device="cuda")
+            workspace = Workspace(scratch, compiled.workspace_bytes, "UINT8 epilogue replay")
+        compiled(_vp(compiled, a, b, output, aux), workspace=workspace)
+        torch.cuda.synchronize()
+        return {"output": output}
 
+    actual = assert_replays(run, repeats=4)
     ref = torch.full((1, M, N), 200, dtype=torch.uint8, device="cuda")
-    torch.testing.assert_close(c, ref, atol=0, rtol=0)
+    assert_bitwise(actual, {"output": ref}, "UINT8 byte-200 reference")
+
+
+def test_epilogue_uint8_replay_and_row_batch_invariance() -> None:
+    """Uint8 taps preserve exact bytes on replay and changes to batch size, order, and neighbors."""
+    from determinism_utils import assert_bitwise, assert_replays
+
+    batches, rows, columns, reduction = 3, 129, 128, 128
+    config = _resolve(_DEFAULT_CONFIG)
+    plans = {}
+    left = torch.zeros((batches, rows, reduction), device="cuda", dtype=_TORCH_DTYPE[_DEFAULT_IN_DT])
+    left[:, :, 0] = (torch.arange(batches * rows, device="cuda") % 16).view(batches, rows)
+    right = torch.zeros((batches, columns, reduction), device="cuda", dtype=left.dtype)
+    right[:, :, 0] = 1
+    auxiliary = (128 + torch.arange(columns, device="cuda") % 96).float().view(1, 1, columns)
+    reference = (left[:, :, :1].float() + auxiliary).to(torch.uint8)
+    original = {"left": left.clone(), "right": right.clone(), "auxiliary": auxiliary.clone()}
+
+    def run(operand=left, weights=right):
+        batch = operand.shape[0]
+        count = operand.shape[1]
+        key = batch, count
+        if key not in plans:
+            graph = _build_epilogue_dtype_graph(count, columns, reduction, "fp32", "uint8", batch=batch)
+            plans[key] = _plan(graph, config=config, force_stg_epi=True)
+        output = torch.full((batch, count, columns), 255, device="cuda", dtype=torch.uint8)
+        torch.cuda.current_stream().synchronize()
+        plans[key](_vp(plans[key], operand, weights, output, auxiliary))
+        torch.cuda.synchronize()
+        return {"output": output}
+
+    replayed = assert_replays(run, repeats=4)
+    assert_bitwise(replayed, {"output": reference}, "independent integer reference")
+    pieces = [run(left[:, :64].contiguous())["output"], run(left[:, 64:].contiguous())["output"]]
+    assert_bitwise({"output": torch.cat(pieces, dim=1)}, replayed, "split rows")
+    separated = [run(left[:1], right[:1])["output"], run(left[1:], right[1:])["output"]]
+    assert_bitwise({"output": torch.cat(separated)}, replayed, "split batches")
+    order = torch.arange(batches - 1, -1, -1, device="cuda")
+    reordered = run(left[order], right[order])["output"]
+    assert_bitwise({"output": reordered[order]}, replayed, "reordered batches")
+    inserted = run(torch.cat((left[:1], left)), torch.cat((right[:1], right)))["output"]
+    assert_bitwise({"output": inserted[1:]}, replayed, "inserted neighbor")
+    changed = left.clone()
+    changed[0].zero_()
+    assert_bitwise({"output": run(changed)["output"][1:]}, {"output": replayed["output"][1:]}, "changed neighbor")
+    assert_bitwise({"left": left, "right": right, "auxiliary": auxiliary}, original, "inputs preserved")
 
 
 def test_epilogue_int32_compute_type() -> None:

@@ -9,7 +9,7 @@ arguments and outputs; other GPUs raise `RuntimeError`.
 
 ## JAX support
 
-**Canonical MXFP8 (block-scaled, dense weights):** the `jax.jit`-compatible entry point `grouped_gemm_dglu_jax_sm100` takes the canonical operands as keywords. They are `b_tensor` `(experts, n, k)`, already MMA-packed E8M0 `sfa_tensor`/`sfb_tensor` bytes (physical or flat), and an explicit `norm_const_tensor`, along with A `(m, k)`, saved C `(m, 2n)` BF16/FP16, prob `(m,)` fp32/bf16, alpha and beta `(experts,)` fp32, `d_dtype` e4m3, and `act_func` `"dswiglu"`, `"dgeglu"`, or `"dsituglu"`. It returns a `TupleDict` with the eager wrapper's keys (`dbias_tensor` and `amax_tensor` are None). It runs the Rubin dGLU kernel on SM107 and the SM100 kernel otherwise. The activation scalars are compile-time constants of the traced call, and `discrete_col_sfd=True` packs column scales by expert. Only `dprob` is zero-initialized, because the kernel accumulates into it; other outputs are not initialized, so rows at or past `padded_offsets[-1]` are unspecified, as in the Torch path. `grouped_gemm_dglu_wrapper_sm100` dispatches JAX inputs with dense `b_tensor` and `sfa_tensor` to it; set `sf_vec_size=32`, an e4m3 `d_dtype`, and `dprob_tensor=None`. dbias, discrete weights, deterministic reduction, dynamic scheduling, and `round_dgrad_to_input_dtype` raise `ValueError`.
+**Canonical MXFP8 (block-scaled, dense weights):** the `jax.jit`-compatible entry point `grouped_gemm_dglu_jax_sm100` takes the canonical operands as keywords. They are `b_tensor` `(experts, n, k)`, already MMA-packed E8M0 `sfa_tensor`/`sfb_tensor` bytes (physical or flat), and an explicit `norm_const_tensor`, along with A `(m, k)`, saved C `(m, 2n)` BF16/FP16, prob `(m,)` fp32/bf16, alpha and beta `(experts,)` fp32, `d_dtype` e4m3, and `act_func` `"dswiglu"`, `"dgeglu"`, or `"dsituglu"`. It returns a `TupleDict` with the eager wrapper's keys (`dbias_tensor` and `amax_tensor` are None). It runs the Rubin dGLU kernel on SM107 and the SM100 kernel otherwise. The activation scalars are compile-time constants of the traced call, and `discrete_col_sfd=True` packs column scales by expert. Only `dprob` is zero-initialized, because the kernel accumulates into it; other outputs are not initialized, so rows at or past `padded_offsets[-1]` are unspecified, as in the Torch path. `grouped_gemm_dglu_wrapper_sm100` dispatches JAX inputs with dense `b_tensor` and `sfa_tensor` to it; set `sf_vec_size=32`, an e4m3 `d_dtype`, and `dprob_tensor=None`. dbias, discrete weights, deterministic reduction, and `round_dgrad_to_input_dtype` raise `ValueError`. It uses the dynamic tile scheduler by default, as the GLU JAX entry does (`use_dynamic_sched=True`; pass `False` for the static schedule); the shared wrapper keeps its static default and forwards the value it is given; outputs other than the atomically accumulated `dprob` are bitwise identical to the static schedule.
 
 For `act_func="dsituglu"`, the JAX entry supports MXFP8 inputs on SM100/SM103 only. `situ_beta1` sets the gate soft cap (default `4.0`), and `situ_beta2` sets the up-branch soft cap (default `25.0`). Both must be finite and positive and are static arguments of the traced JAX call.
 
@@ -447,15 +447,16 @@ $$
                     D_row, SFD_row         D_col, SFD_col
 ```
 
-### Optional h output (MXFP8 dSwiGLU)
+### Optional h output (MXFP8 dGLU)
 
-The dSwiGLU epilogue recomputes the forward activation from the saved C to
+The dGLU epilogue recomputes the forward activation from the saved C to
 form D. On request it also writes that activation, column-quantized for the
 FC2 weight gradient, which removes a separate requantization pass before
 that GEMM:
 
 ```text
-h = prob * silu(beta * gate) * (beta * up)
+h = prob * activation(gate, up)
+h = activation(gate, up)          # prob omitted
 ```
 
 - `h`: FP8 codes in D's dtype (E4M3 for MXFP8), shape `(valid_m, N, 1)`
@@ -469,7 +470,11 @@ h = prob * silu(beta * gate) * (beta * up)
   `c` is at byte
   `N*s/32 + (c//128)*4*n + (r//128)*512 + (c%32)*16 + ((c//32)%4)*4 + (r//32)%4`.
 
-Requires SM100/SM103 or SM107, `act_func="dswiglu"`, FP8 A/B with E8M0
+The activation uses the selected parameters, including GeGLU clamping and
+SiTU scales. Multiplication by the optional routing probability occurs
+in FP32 before column quantization and independently of the dprob reduction.
+SM100/SM103 support all three activations. SM107 requires dSwiGLU.
+All paths require FP8 A/B with E8M0
 scales and an FP8 D with E8M0 scales (MXFP8), and N divisible by 128;
 anything else raises `ValueError`. h does not depend on `glu_layout`. D_row,
 D_col and both SFD planes are byte-equal with and without h. With
@@ -807,7 +812,7 @@ Providing both or neither raises `ValueError`.
 - **Optional output h**: `h_tensor` / `sample_h`, with its column scales `sfh_col_tensor` / `sample_sfh_col`
   - h: shape `(valid_m, N, 1)`, stride `(N, 1, valid_m·N)`, dtype must match D_row
   - sfh_col: shape `(valid_m·N/32,)`, contiguous, dtype `float8_e8m0fnu`
-  - See [Optional h output](#optional-h-output-mxfp8-dswiglu)
+  - See [Optional h output](#optional-h-output-mxfp8-dglu)
 
 ### Common Parameters
 
@@ -842,7 +847,7 @@ Providing both or neither raises `ValueError`.
 - `deterministic`: Makes `dprob` bit-exact run to run — see [Deterministic dprob](#deterministic-dprob).
   Default: `False`
 - `generate_h`: Also return the column-quantized activation h and its scales — see
-  [Optional h output](#optional-h-output-mxfp8-dswiglu). Default: `False`
+  [Optional h output](#optional-h-output-mxfp8-dglu). Default: `False`
 - `generate_d_col`: Write the column-quantized D and its scales; `False` returns them as None — see
   [Optional column-quantized D](#optional-column-quantized-d-mxfp8). Default: `True`
 

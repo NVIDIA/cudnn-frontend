@@ -37,7 +37,6 @@ def _launch(
     first,
     last,
     out,
-    out32,
     lse,
     scratch,
     scale: Float32,
@@ -49,7 +48,7 @@ def _launch(
     total, blocks = Int64(q.shape[0]), Int64(sel.shape[1])
     ids_offset = Int64(0)
     if cutlass.const_expr(scratch is None):
-        fprop_sm100._fprop_host(q, k, v, out, out32, lse, None, None, lo, hi, first, last, None, scale, stream, arch, selection=sel)
+        fprop_sm100._fprop_host(q, k, v, out, lse, None, None, lo, hi, first, last, None, scale, stream, arch, selection=sel)
     elif cutlass.const_expr(gated):
         tiles = cute.ceil_div(total, 128)
         words = cute.math.min(cute.ceil_div(total, 256) * 8, Int64(fprop_prepare.MASK_WORDS))
@@ -71,8 +70,8 @@ def _launch(
         flat_v = cute.make_tensor(v.iterator, cute.make_layout((cute.size(v),)))
         fprop_prepare.prepare(flat_k, flat_v, sel, lo, hi, bases, origins, first, last, partials, modes, ranges, bits, order, ids, counts, stream)
         if cutlass.const_expr(arch == 90):
-            fprop_dense_sm90._host(q, k, v, bits, ranges, modes, order, out, out32, lse, scale, q.shape[1] // k.shape[1], stream)
-            fprop_sm90._fprop_host(q, k, v, out, out32, lse, ids, counts, lo, hi, first, last, modes, scale, stream)
+            fprop_dense_sm90._host(q, k, v, bits, ranges, modes, order, out, lse, scale, q.shape[1] // k.shape[1], stream)
+            fprop_sm90._fprop_host(q, k, v, out, lse, ids, counts, lo, hi, first, last, modes, scale, stream)
         else:
             total, hq, dim = q.shape
             hkv = k.shape[1]
@@ -81,7 +80,6 @@ def _launch(
             v_view = cute.make_tensor(v.iterator, cute.make_layout((dim, total, hkv), stride=(1, hkv * dim, dim)))
             flat_bits = cute.make_tensor(bits.iterator, cute.make_layout((cute.size(bits),)))
             flat_out = cute.make_tensor(out.iterator, cute.make_layout((cute.size(out),)))
-            flat_out32 = cute.make_tensor(out32.iterator, cute.make_layout((cute.size(out32),)))
             flat_lse = cute.make_tensor(lse.iterator, cute.make_layout((cute.size(lse),)))
             fprop_dense._attn_launch(
                 q_view,
@@ -92,7 +90,6 @@ def _launch(
                 modes,
                 order,
                 flat_out,
-                flat_out32,
                 flat_lse,
                 scale,
                 Int32(bits.shape[1]),
@@ -103,22 +100,22 @@ def _launch(
             )
             # Past 16384 tokens a gathered query keeps its own CTA, which spreads a long sequence evenly over the SMs.
             if total <= 16384:
-                fprop_sm100._fprop_host(q, k, v, out, out32, lse, ids, counts, lo, hi, first, last, modes, scale, stream, arch)
+                fprop_sm100._fprop_host(q, k, v, out, lse, ids, counts, lo, hi, first, last, modes, scale, stream, arch)
             else:
-                fprop_sm100._fprop_host(q, k, v, out, out32, lse, ids, counts, lo, hi, first, last, modes, scale, stream, arch, False)
+                fprop_sm100._fprop_host(q, k, v, out, lse, ids, counts, lo, hi, first, last, modes, scale, stream, arch, False)
     else:
         ids = cute.make_tensor(scratch.iterator, cute.make_layout((total, blocks), stride=(blocks, 1)))
         counts_offset = cute.ceil_div(total * blocks, 4) * 4
         counts = cute.make_tensor(scratch.iterator + counts_offset, cute.make_layout((total,)))
         _metadata._compact_host(sel, lo, hi, first, last, ids, counts, stream)
         if cutlass.const_expr(arch == 90):
-            fprop_sm90._fprop_host(q, k, v, out, out32, lse, ids, counts, lo, hi, first, last, None, scale, stream)
+            fprop_sm90._fprop_host(q, k, v, out, lse, ids, counts, lo, hi, first, last, None, scale, stream)
         elif cutlass.const_expr(n64):
             from .kernels import fprop_n64_sm107
 
-            fprop_n64_sm107._fprop_host(q, k, v, out, out32, lse, ids, counts, lo, hi, first, last, None, scale, stream, arch)
+            fprop_n64_sm107._fprop_host(q, k, v, out, lse, ids, counts, lo, hi, first, last, None, scale, stream, arch)
         else:
-            fprop_sm100._fprop_host(q, k, v, out, out32, lse, ids, counts, lo, hi, first, last, None, scale, stream, arch, use_pdl=True)
+            fprop_sm100._fprop_host(q, k, v, out, lse, ids, counts, lo, hi, first, last, None, scale, stream, arch, use_pdl=True)
 
 
 @lru_cache(maxsize=None)
@@ -143,7 +140,6 @@ def _compile_args(dtype, hq, hkv, gated, fused_compact=False):
         spans,
         spans,
         q,
-        tensor(Float32, (total, hq, 256), 16),
         tensor(Float32, (hq, total)),
         None if fused_compact else tensor(Int32, (scratch_elements,), 16),
         Float32(1),
@@ -179,7 +175,7 @@ def compile_kernel(dtype, hq, hkv, arch, gated, n64=False, fused_compact=False):
     )
 
 
-def launch(impl, arch, q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, out, out_fp32, lse, scale, stream):
+def launch(impl, arch, q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, out, lse, scale, stream):
     total, hq, _ = q.shape
     # The 64-key Rubin forward is specialised for 12 heads per KV head.
     n64 = arch == 107 and hq == 12 * k.shape[1] and total >= 32768
@@ -195,4 +191,4 @@ def launch(impl, arch, q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_fi
         pieces = fprop_prepare.MAX_SCAN_BLOCKS
         scratch_elements += pieces + 2 * align4(tiles) + align4(2 * tiles) + total * words
     scratch = None if fused_compact else torch.empty(scratch_elements, dtype=torch.int32, device=q.device)
-    compiled(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, out, out_fp32, lse, scratch, Float32(scale), stream)
+    compiled(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, out, lse, scratch, Float32(scale), stream)

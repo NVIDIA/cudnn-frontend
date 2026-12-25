@@ -8,7 +8,7 @@ import pytest
 from cudnn.linear_attention.frost.common import context as frost_context
 from cudnn.linear_attention.frost.common import piece_chain
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _gdn2_context(total, num_seqs, h_o=16, d_k=128, d_v=128, num_sm=148, cadence_tokens=0, save_piece_states=False):

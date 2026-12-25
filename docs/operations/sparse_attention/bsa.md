@@ -174,8 +174,7 @@ with a threshold that rises as heads fall (above 1x L2 with 16+ heads, 1.5x with
 fewer), and then keeps about L2 / 2 of K/V per split while each split still holds at least 32
 blocks of a row. The BF16/FP16 MHA policy applies at one head per wave (`ceil(S_q / 64)` at least
 `3 * SMs`), at most 25% density and fixed counts, and declines (one split) otherwise. It was
-measured on H100 with independent random indices and video-generation top-k masks (for example 128 MiB K/V per head with 4-8
-heads: 4-8 splits, +27-67%; 256 MiB: 8-16 splits, up to +86%); 32 MiB per head never gained.
+tuned on measured sweeps with independent random indices and video-generation top-k masks.
 A caller-provided output also resolves to one split, and so does `"auto"` on SM90 blk128, where the
 policy has not been measured. The SM100/SM103 blk64 path also accepts `kv_splits="auto"`; CLC is
 compatible with split execution. Pass `use_clc=True` to use persistent CLC
@@ -325,8 +324,10 @@ The architecture-specific FP8 contracts are:
 - SM100/SM103 blk64 accepts any positive batch and head counts,
   and requires both sequence lengths to be multiples of 64. It uses fixed
   `block_sparse_num` with full 64-token KV blocks; `q2k_block_nums` and
-  `block_sizes` are not supported. Split-KV is selected internally, and the
-  public FP8 API does not expose `kv_splits` or `use_clc`.
+  `block_sizes` are not supported. Split-KV is selected internally using the
+  full query grid (`batch * heads * (S_q / 64)`). Changing the batch size
+  can change the reduction order and rounding. The public blk64 FP8 API
+  does not expose `kv_splits` or `use_clc`.
 - SM100/SM103 native blk128 accepts positive arbitrary Q/KV lengths, including
   physical tails, with MHA and D=128. Fixed counts may be odd; variable
   `q2k_block_nums` may be zero, producing zero output. `block_sizes` accepts

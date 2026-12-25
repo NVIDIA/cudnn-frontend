@@ -98,6 +98,7 @@ def _no_host_sync():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_qsa_spec_defaults_and_derived_numbers():
     q = QsaSpec()
     assert (q.block_size, q.top_k, q.index_source, q.index_band) == (4, 512, "caller", False)
@@ -121,6 +122,7 @@ def test_qsa_spec_defaults_and_derived_numbers():
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kwargs, match",
     [
@@ -153,6 +155,7 @@ def test_qsa_spec_validate_rejects(kwargs, match):
         GatedAttentionBlockGeometry(**_SMALL_D256, qsa=QsaSpec(**kwargs)).validate()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kwargs, match",
     [
@@ -168,11 +171,13 @@ def test_geometry_cross_field_rejects_under_qsa(kwargs, match):
     GatedAttentionBlockGeometry(**{**_SMALL_D256, **kwargs}).validate() if "window_right" not in kwargs else None  # dense: legal
 
 
+@pytest.mark.cpu_only_test
 def test_geometry_qsa_must_be_a_qsa_spec():
     with pytest.raises(TypeError, match="QsaSpec"):
         GatedAttentionBlockGeometry(**_SMALL_D256, qsa={"top_k": 512}).validate()
 
 
+@pytest.mark.cpu_only_test
 def test_flash_next_five_band_layout():
     """Every number of the five-band contract at the 24 / 2 geometry, by name."""
     g = GEOM_BAND
@@ -211,6 +216,7 @@ def test_flash_next_five_band_layout():
         assert len(tp.qkvg_tile_plan(128)) == n // 128
 
 
+@pytest.mark.cpu_only_test
 def test_a_qsa_spec_without_the_band_leaves_the_four_band_layout_untouched():
     """``qsa`` set but ``index_band=False`` (caller lists over a plain four-band W_qkvg): the layout is the dense one."""
     g = GatedAttentionBlockGeometry(**_FLASH_NEXT, qsa=QsaSpec())
@@ -228,6 +234,7 @@ def test_a_qsa_spec_without_the_band_leaves_the_four_band_layout_untouched():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_build_fused_qkvg_weight_appends_the_indexer_band():
     torch.manual_seed(0)
     g = GatedAttentionBlockGeometry(**_TINY, qsa=_TINY_QSA)
@@ -254,6 +261,7 @@ def test_build_fused_qkvg_weight_appends_the_indexer_band():
         build_fused_qkvg_weight(w_qg, w_k, w_v, GatedAttentionBlockGeometry(**_TINY), q_gate_layout="per_head", index_qk_proj_weight=w_i)
 
 
+@pytest.mark.cpu_only_test
 def test_qkvg_from_hf_carries_the_indexer_band():
     torch.manual_seed(0)
     g = GatedAttentionBlockGeometry(**_TINY, qsa=_TINY_QSA)
@@ -272,6 +280,7 @@ def test_qkvg_from_hf_carries_the_indexer_band():
     assert torch.equal(w16[g.qkvg_offsets[ProjBlock.INDEX] :], w_i.to(torch.bfloat16))
 
 
+@pytest.mark.cpu_only_test
 def test_saved_slab_views_skips_the_band_and_index_k_raw_view_reads_it():
     g = GatedAttentionBlockGeometry(**_TINY, qsa=_TINY_QSA)
     b, s = 2, 3
@@ -297,6 +306,7 @@ def test_saved_slab_views_skips_the_band_and_index_k_raw_view_reads_it():
         index_k_raw_view(slab.t(), g, b, s)
 
 
+@pytest.mark.cpu_only_test
 def test_workspace_carve_is_the_dense_one_plus_the_band_columns():
     """The carve of a geometry WITHOUT the band is unchanged (literals); with it the slab grows by exactly the band."""
     b, s = 2, 128
@@ -311,6 +321,7 @@ def test_workspace_carve_is_the_dense_one_plus_the_band_columns():
     assert lay_b.o - lay_d.o == _align_up(t * 640 * e) == t * band.qsa.index_band_cols * e
 
 
+@pytest.mark.cpu_only_test
 def test_workspace_carve_of_the_decode_indexer_is_the_caller_list_carve_plus_five_slots_at_the_end():
     """The in-block indexer's DECODE step over the pools (2026-10-21) carves FIVE slots after everything the caller-list band block's
     decode carve holds -- `ix_q [T, index_heads, index_head_dim]`, `ix_logits [T, n_blocks_max]` fp32, `ix_counts [T]` int32, `ix_ids
@@ -344,6 +355,7 @@ def test_workspace_carve_of_the_decode_indexer_is_the_caller_list_carve_plus_fiv
     assert _index_state_ring_extra_rows(q.block_size) == q.block_size - 1 == 3  # == kernels.qsa_compress.min_ring_rows(0, 4), checked at plan time
 
 
+@pytest.mark.cpu_only_test
 def test_decode_indexer_declines_are_published_row_by_row_and_the_envelope_names_the_indexer_facts(monkeypatch):
     """The decode indexer's decline rows (`_qsa_decode_decline_texts`) reach the envelope VERBATIM under a sparse geometry on every reading,
     each carrying its one shared token, and the FlashInfer-read indexer facts are published by name on a Rubin reading: `index_sources`
@@ -962,6 +974,7 @@ def test_a_legal_sparse_declaration_builds_the_sparse_stage_and_the_arch_gate_re
         assert "indexer band" not in str(e)
 
 
+@pytest.mark.cpu_only_test
 def test_index_k_raw_locates_the_slab_inside_the_workspace():
     geom = GatedAttentionBlockGeometry(**_SMALL_D256, qsa=QsaSpec(index_band=True))
     b, s = 1, 8
@@ -1075,6 +1088,7 @@ def _adapter_request(**over):
     return SparseGqaFwdDslSm107(**kw)
 
 
+@pytest.mark.cpu_only_test
 @_needs_sm107_target
 def test_adapter_accept_decline_set_equals_the_record():
     """The record-driven consistency check (Form A): for EVERY arm field of the record, a WELL-FORMED request that asks for
@@ -1336,6 +1350,7 @@ def test_execute_form_checks_on_the_index_tensors():
                 blk.execute(*args, block_ids=ids, block_lens=ln)
 
 
+@pytest.mark.cpu_only_test
 def test_backward_declines_a_qsa_geometry_at_declaration():
     """No sparse training record exists (the forward declines save_for_backward under QsaSpec), so the backward refuses
     the geometry before it reads a shape -- its four-band unpacks never meet a five-band geometry."""

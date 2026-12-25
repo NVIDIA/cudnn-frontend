@@ -421,7 +421,7 @@ def qsa_bwd_sparse_query_sm90(
                                                 )
 
 
-qsa_bwd_sparse_query_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_sparse_query_sm90.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -698,7 +698,7 @@ def qsa_bwd_sparse_key_sm90(
                                 _accumulate_sparse_quad(dk_acc_ptr, off0, off1, dim_lo, dim_hi, kk_v)
 
 
-qsa_bwd_sparse_key_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_sparse_key_sm90.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1444,7 +1444,7 @@ def qsa_bwd_dense_sm90(
                         _publish(dense_sync_ptr + (DP_SYNC + unit_idx * DP_SYNC + 4 + half), I32(1))
 
 
-qsa_bwd_dense_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_dense_sm90.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -405,9 +405,10 @@ def prepare_bwd_metadata_launch(inputs, state, *, config, stream):
 
 def fill_bwd_metadata_slots(args, schedule, alias_slots):
     """Fill the caller-owned slots of the arguments from prepare_bwd_metadata_launch: the four
-    schedule tensors (peer_rank, peer_token_idx, num_tokens, tokens_per_expert) and the num_tokens
-    aliases in the decoder metadata.  Positions follow make_bwd_metadata_args."""
-    for slot, tensor in enumerate(schedule):
+    schedule tensors (peer_rank, peer_token_idx, num_tokens, tokens_per_expert: the first four of the mega's
+    schedule tensors) and the num_tokens aliases in the decoder metadata.  Positions follow
+    make_bwd_metadata_args."""
+    for slot, tensor in enumerate(schedule[:4]):
         args[slot] = tensor if tensor.stride() == (1,) else tensor.as_strided(tensor.shape, (1,))
     for slot in alias_slots:
         args[slot] = args[2]

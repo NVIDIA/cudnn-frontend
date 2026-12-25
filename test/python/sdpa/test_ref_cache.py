@@ -82,6 +82,7 @@ def test_a_torn_file_is_recomputed_and_overwritten(monkeypatch, tmp_path):
     assert len(calls) == 2 and value["amax"] == 1.0 and path.stat().st_size > 16
 
 
+@pytest.mark.cpu_only_test
 def test_verify_is_an_on_off_switch(monkeypatch):
     for off in ("", "0", "false", "No", "OFF", " 0 "):
         monkeypatch.setenv("CUDNN_TEST_REF_CACHE_VERIFY", off)
@@ -165,6 +166,7 @@ def test_a_nested_entry_round_trips_through_the_safe_loader(monkeypatch, tmp_pat
     assert second[0].device.type == "cuda" and second[1]["l"][0].device.type == "cuda"
 
 
+@pytest.mark.cpu_only_test
 def test_a_result_the_cache_cannot_represent_is_refused_at_store_time(monkeypatch, tmp_path):
     monkeypatch.setenv("CUDNN_TEST_REF_CACHE", str(tmp_path))
     with pytest.raises(TypeError, match=r"tensors and plain Python .* value\['obj'\] is a object"):
@@ -218,6 +220,7 @@ def _import_recipe(path, template, **fields):
     return module
 
 
+@pytest.mark.cpu_only_test
 def test_the_key_covers_the_recipe_that_produced_the_operands_not_only_its_hashed_helpers(monkeypatch, tmp_path):
     """Swap Q's and dO's draws in the run helper: ``draw`` / ``quant`` and the oracle's own source are unchanged, so a key that hashed
     only those answered the changed recipe from the OLD entry -- two hits, zero misses, the old O / LSE for a different Q.  The key
@@ -235,6 +238,7 @@ def test_the_key_covers_the_recipe_that_produced_the_operands_not_only_its_hashe
     assert len(list((tmp_path / "cache").glob("recipe-*.pt"))) == 2
 
 
+@pytest.mark.cpu_only_test
 def test_the_key_is_stable_across_identical_copies_of_the_recipe(monkeypatch, tmp_path):
     """Two copies of one recipe at different paths -- a re-run, another checkout of the same tree, a sibling worker -- share the key:
     content is hashed, never a path or an mtime.  The second copy hits without a compute and gets the first one's values bitwise."""
@@ -294,6 +298,7 @@ def run(name):
 """
 
 
+@pytest.mark.cpu_only_test
 def test_the_key_covers_a_recipe_whose_oracle_a_shared_wrapper_builds_and_calls(monkeypatch, tmp_path):
     """One shared wrapper builds the oracle closure from the operands it is handed and calls the cache; two recipes call it, differing
     only in the order of Q's and dO's draws.  Seen from the callable and from the direct caller alone the two are identical (one
@@ -313,6 +318,7 @@ def test_the_key_covers_a_recipe_whose_oracle_a_shared_wrapper_builds_and_calls(
     assert len(list((tmp_path / "cache").glob("wrapped-*.pt"))) == 2
 
 
+@pytest.mark.cpu_only_test
 def test_the_recipe_files_are_the_test_trees_frames_never_the_harness():
     """What the recipe digest hashes for a call made from here: the file the oracle is defined in and this module (the caller), never a
     frame of pytest, pluggy, torch or the standard library -- the harness is skipped, not stopped at (a library frame between two
@@ -372,6 +378,7 @@ def _imported_test_tree_files(rel):
     return found
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_the_reference_sources_are_closed_under_their_own_imports():
     """Every listed reference source exists, and whatever test-tree module a listed source imports -- a quantizer, a helper, a
@@ -386,6 +393,7 @@ def test_the_reference_sources_are_closed_under_their_own_imports():
     assert _imported_test_tree_files("sdpa/fp8_ref.py") >= {"sdpa/helpers.py", "sdpa/fp16_ref.py"}, "the parser sees a relative import"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_the_fp8_suites_recipe_imports_listed_reference_sources_only():
     """The one live caller: what the stack cannot see is a helper the recipe imports and has already returned from when the oracle is

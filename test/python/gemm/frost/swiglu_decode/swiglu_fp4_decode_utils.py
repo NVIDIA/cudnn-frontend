@@ -186,10 +186,15 @@ def make_activation(geometry, rows, device="cpu", seed=0, kind="random"):
     return dict(codes=codes, scales=scales, global_scale=gs)
 
 
+def atom_bands(rows):
+    """Scale-atom bands the rows span: one up to 128 rows, ``ceil(rows / 128)`` above (stated here, not read off the config)."""
+    return (rows + ATOM_ROWS - 1) // ATOM_ROWS
+
+
 def new_outputs(geometry, rows, device, fill=0xA5):
-    """Caller-owned ``(out [rows, I / 2], out_scale [one atom band])`` prefilled with a sentinel byte."""
+    """Caller-owned ``(out [rows, I / 2], out_scale [the atom bands of the rows: one up to 128 rows])`` prefilled with a sentinel byte."""
     out = torch.full((rows, geometry.INTERMEDIATE // 2), fill, dtype=torch.uint8, device=device)
-    out_scale = torch.full((ATOM_ROWS * geometry.INTERMEDIATE // SF_VEC,), fill, dtype=torch.uint8, device=device)
+    out_scale = torch.full((atom_bands(rows) * ATOM_ROWS * geometry.INTERMEDIATE // SF_VEC,), fill, dtype=torch.uint8, device=device)
     return out, out_scale
 
 
@@ -199,8 +204,8 @@ def scalar(value, device):
 
 def launch_operands(weight, activation, out_global_scale=1.0, alpha=None, pair=None):
     """The launch arguments of the entry (without the two outputs) for a weight and an activation of the builders: the weight
-    interleaved (``pair`` = an :func:`interleaved` result to reuse), the activation's scales in one atom band, ``alpha`` = the
-    reciprocal of the two global scales."""
+    interleaved (``pair`` = an :func:`interleaved` result to reuse), the activation's scales in the atom bands of its rows (one up
+    to 128 rows), ``alpha`` = the reciprocal of the two global scales."""
     device = weight["codes"].device
     w, ws = interleaved(weight) if pair is None else pair
     if alpha is None:
@@ -238,9 +243,9 @@ def live_scales(out_scale, rows, geometry):
 
 
 def live_mask(rows, geometry, device="cpu"):
-    """Which bytes of one atom band of ``out_scale`` belong to the live rows (the entry writes exactly these)."""
+    """Which bytes of the atom bands of ``out_scale`` (one up to 128 rows) belong to the live rows (the entry writes exactly these)."""
     blocks = geometry.INTERMEDIATE // SF_VEC
-    mask = torch.zeros(ATOM_ROWS, blocks, dtype=torch.uint8, device=device)
+    mask = torch.zeros(atom_bands(rows) * ATOM_ROWS, blocks, dtype=torch.uint8, device=device)
     mask[:rows] = 1
     return to_atoms(mask).bool()
 

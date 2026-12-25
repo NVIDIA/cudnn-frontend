@@ -14,7 +14,7 @@ codes, scales = e4m3( y * (1 / s) ), s                             (quant="e4m3_
                                                                     s = max(max|y| / 448, 1 / (448 * 512)))
 ```
 
-`x` and `residual` are `[rows, hidden]` bf16 with `rows` in 1 .. 1024 (a runtime argument) and `hidden` 5120 (fixed at
+`x` and `residual` are `[rows, hidden]` bf16 with `rows` in 1 .. 8192 (a runtime argument) and `hidden` 5120 (fixed at
 construction). `weight` is the zero-centred norm weight, `[hidden]` or `[1, hidden]` bf16: the kernel applies
 `1 + weight`. `scale` is one fp32 element (0-d or `[1]`); the row form takes none and forms one scale per row from
 the row itself. Compute capability 10.x; a CuTe DSL >= 4.8.0.
@@ -88,7 +88,7 @@ The sum tree and the rounding chain are the contract, not a tolerance. Per row, 
 What changes bytes: `hidden` (the tree and the divisor), `eps`, `add` (the function that is normalized), `quant` (which
 codes exist) and the operand values; `scale` moves codes and block scales only. What never changes a byte: the row
 count, a row's position, the other rows, `bf16`, `store_residual`, `pdl`, `pdl_release`, and who owns an output.
-A row alone writes the bytes it writes inside a call of up to 1024 rows. A block scale's POSITION in the scale buffer
+A row alone writes the bytes it writes inside a call of up to 8192 rows. A block scale's POSITION in the scale buffer
 follows the row index (the layout); its value does not. A row scale sits at its row's index.
 
 Against an fp64 evaluation of the bf16 operands, every `out` element is one of the two bf16 values that bracket the
@@ -153,7 +153,7 @@ host.
 
 | operand | dtype | shape | notes |
 | --- | --- | --- | --- |
-| `x` | bf16 | `[rows, hidden]`, rows 1 .. 1024 | read only |
+| `x` | bf16 | `[rows, hidden]`, rows 1 .. 8192 | read only |
 | `residual` | bf16 | `[>= rows, hidden]` | required in the add and store modes, `None` otherwise; in / out (add), out (store) |
 | `weight` | bf16 | `[hidden]` or `[1, hidden]` | the zero-centred norm weight; read before the wait under `pdl` |
 | `scale` | fp32 | one element (0-d or `[1]`) | required with `quant="e4m3_static"` and `"nvfp4"`, `None` otherwise (the row form forms its own); read before the wait under `pdl` |
@@ -217,7 +217,7 @@ width outside the kernel's structure (a multiple of 256 in 256 .. 8192), an `eps
 `float` or `int` (the message names the type it got), `add` with `store_residual`, a `quant` outside the vocabulary, a
 form without an output, `pdl_release=True` without `pdl=True`, an operand the form requires and did not get or got and
 does not use, a shape, an alignment, a device mismatch, an overlap, or an empty call; `NotImplementedError` for a
-structurally valid width other than 5120, a row count above 1024, a non-contiguous operand, an operand whose lazy
+structurally valid width other than 5120, a row count above 8192, a non-contiguous operand, an operand whose lazy
 negative bit is set (`Tensor.is_neg()`, for example `.imag` of a conjugated complex tensor: its values are the negation
 of the bytes the kernel reads and writes), a compute capability outside 10.x, and the CuTe DSL gates (not installed,
 below 4.8.0, without the part's target, or with a compiler that cannot assemble it). The operand checks import no DSL
@@ -255,20 +255,20 @@ The entry states what a row count launches without launching it: three read-only
 | `form_for(rows)` | the form as plain data: the eight fields of the entry's config (`HIDDEN`, `EPS`, `ADD`, `STORE_RESIDUAL`, `BF16_OUT`, `QUANT`, `PDL`, `PDL_RELEASE`). The compile key is the config alone, so nothing else is part of it. A fresh `dict` on every call |
 | `launch_shape_for(rows)` | `(grid, block, shared_memory)`: one thread block per row, `hidden / 8` threads, one fp32 slot of shared memory per warp for each reduction over the row -- `((3, 1, 1), (640, 1, 1), 80)` for three rows, and 160 bytes in the row form (the row sum and the row maximum). A profiler's kernel record of the launch reads the same three values |
 
-A row count outside 1 .. 1024 is a typed decline (`ValueError` for one that is not a positive `int`,
-`NotImplementedError` past 1024), and none of the three compiles, launches or touches device memory.
+A row count outside 1 .. 8192 is a typed decline (`ValueError` for one that is not a positive `int`,
+`NotImplementedError` past 8192), and none of the three compiles, launches or touches device memory.
 
 ## Support matrix
 
 | question | answer |
 | --- | --- |
-| device | compute capability 10.x; validated on cc 10.0, the six row forms included. The kernel's rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets (one PTX body for the three; in the row forms the `sm_107a` text differs from the other two in register allocation alone -- one comparison formed again, one address product shared -- with every pinned instruction the same): cc 10.3 and cc 10.7 are admitted on that basis and have not run on a device, and any other 10.x minor is admitted by the range alone. 9.0 and 12.x are declined by type |
-| rows | 1 .. 1024 per call (runtime argument); 1025 and up declined by name. Three thread blocks of 640 threads share an SM, so one scheduling wave holds 444 rows on a 148-SM part and 636 on a 212-SM part: 1024 rows cross it |
+| device | compute capability 10.x; validated on cc 10.0, on cc 10.3 (a GB300, 152 SMs) and on cc 10.7 (a VR200-class part, 212 SMs), the six row forms included. The kernel's rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets (one PTX body for the three; in the row forms the `sm_107a` text differs from the other two in register allocation alone -- one comparison formed again, one address product shared -- with every pinned instruction the same); any other 10.x minor is admitted by the range alone. 9.0 and 12.x are declined by type |
+| rows | 1 .. 8192 per call (runtime argument); 8193 and up declined by name. The ceiling is one prompt of 8192 tokens, a row per token: the one compiled kernel serves a decode step's row counts and a prompt's. Three thread blocks of 640 threads share an SM, so one scheduling wave holds 444 rows on a 148-SM part and 636 on a 212-SM part: 1024 rows cross it, and 8192 rows are 13 to 19 waves. The suite runs every form at 8192 and at 8191 rows in one call, on random and on structured operands |
 | hidden | 5120, fixed at construction; another multiple of 256 up to 8192 is declined by name (each width is its own sum tree) |
 | forms | the twenty-one forms above; three launch arms (plain, wait, wait + release) |
 | dtypes | bf16 `x` / `residual` / `weight` / `out`; one fp32 `scale`; E4M3 or packed E2M1 `codes`; E4M3 block `scales` or fp32 row `scales`; fp32 arithmetic, rounded once to bf16 |
 | layouts | contiguous slabs; 16-byte aligned operands (`scale`: 4-byte); no written operand overlapping another |
-| determinism | bitwise replay and batch invariance (the [status page](/operations/determinism)); the row forms ran on cc 10.0 and have two goldens of that runtime, and like every other form they are unverified on cc 10.3 and cc 10.7 |
+| determinism | bitwise replay and batch invariance (the [status page](/operations/determinism)); the row forms have two goldens on one runtime each of cc 10.0, cc 10.3 and cc 10.7 and are verified there; the other forms are verified on cc 10.0 and unverified on cc 10.3 and cc 10.7, where no golden of them is committed |
 | DSL | nvidia-cutlass-dsl >= 4.8.0. On cc 10.0 / 10.3 the CUDA 12.9 and CUDA 13.4 compiler flavours of 4.8.0 render the same PTX and are both served (on cc 10.0 both ran and wrote the same bytes); on cc 10.7 the compiler must be CUDA 13.4 or later (the CUDA 12.9 flavour rejects the `sm_107a` target and is declined by name before JIT) |
 
 Tests: `test/python/norm/frost/test_add_norm_quant_decode.py` (host declines, the config's limits and tables, the

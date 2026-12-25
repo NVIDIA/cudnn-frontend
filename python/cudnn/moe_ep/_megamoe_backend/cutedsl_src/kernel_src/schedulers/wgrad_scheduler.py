@@ -13,7 +13,7 @@ from ...helpers.smem_workspace import SmemWorkspace
 from .base import SchedulerBase, SchedulerWorkTileBase
 from .clc_mixed_cga import ClcMixedCgaSchedulerWorker
 from .non_clc_mixed_cga import NonClcMixedCgaConfig
-from .work_id_claim import ClusterLaunchControlWorkIdState, claim_work_id
+from .work_id_claim import AtomicCounterWorkIdState, ClusterLaunchControlWorkIdState, claim_work_id
 from .wgrad_mapping import WgradWorkTileInfo, compute_expert_token_range, make_wgrad_done_tile, make_wgrad_work_tile
 
 GROUPED_RASTER_L2_FRACTION = 4
@@ -71,6 +71,7 @@ class BlackwellMoeWgradScheduler(SchedulerBase):
         self.mma_tiler_mnk = impl_desc["mma_tiler_mnk"]
         self.cluster_shape_mn = impl_desc["cluster_shape_mn"]
         self.use_2cta_instrs = impl_desc["use_2cta_instrs"]
+        self.shared_tickets = False
         fallback_cluster_shape_mn = impl_desc.get("fallback_cluster_shape_mn")
         self.is_mixed_cga = fallback_cluster_shape_mn is not None and fallback_cluster_shape_mn != self.cluster_shape_mn
         self.mixed_cga_config = None
@@ -232,6 +233,8 @@ class BlackwellMoeWgradScheduler(SchedulerBase):
         smem_base: cute.Pointer,
         device_workspace: Optional[DeviceWorkspace] = None,
         is_fallback_cluster: Optional[Boolean] = None,
+        ticket_counter: Optional[cute.Pointer] = None,
+        ticket_seed=None, ticket_offset=0,
     ) -> None:
         """Create CTA-lifetime transport, CLC, and bootstrap state."""
         if cutlass.const_expr(not isinstance(self.intermediate, int)):
@@ -241,20 +244,43 @@ class BlackwellMoeWgradScheduler(SchedulerBase):
         self.create_scheduler_pipelines(smem_workspace, smem_base)
         self.offs = offs
         self.current_work = make_wgrad_done_tile()
-        if cutlass.const_expr(self.is_mixed_cga):
+        if cutlass.const_expr(self.is_mixed_cga or self.shared_tickets):
             self.cluster_tile_count_m = (
                 self.hidden + Int32(self.cta_tile_shape_mnk[0] * self.cluster_shape_mn[0]) - Int32(1)
             ) // Int32(self.cta_tile_shape_mnk[0] * self.cluster_shape_mn[0])
             self.cluster_tile_count_n = (
                 self.intermediate + Int32(self.cta_tile_shape_mnk[1] * self.cluster_shape_mn[1]) - Int32(1)
             ) // Int32(self.cta_tile_shape_mnk[1] * self.cluster_shape_mn[1])
-            self._work_id_worker.assign_device_members(
-                is_fallback_cluster=is_fallback_cluster,
-                block_idx=block_idx,
-                smem_workspace=smem_workspace,
-                smem_base=smem_base,
-                device_workspace=device_workspace,
-            )
+            if cutlass.const_expr(self.shared_tickets):
+                self.ticket_cta_coord = (Int32(block_idx[0]), Int32(block_idx[1]))
+                cluster_size = self.cluster_shape_mn[0] * self.cluster_shape_mn[1]
+                channel = pipeline.PipelineAsync.create(
+                    num_stages=1,
+                    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+                    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * cluster_size),
+                    barrier_storage=smem_workspace.ptr(self.clc_mbarriers_region, smem_base),
+                    defer_sync=True,
+                )
+                self._work_id_state = AtomicCounterWorkIdState(
+                    counter_pointer=ticket_counter, counter_count=1,
+                    broadcast_pointer=smem_workspace.ptr(self.clc_response_region, smem_base),
+                    is_leader_cta=cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) == Int32(0),
+                    cluster_pipeline=channel,
+                    producer_state=pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 1),
+                    consumer_state=pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1),
+                    cluster_size=cluster_size,
+                )
+                self.ticket_offset = Int32(ticket_offset)
+                self.ticket_seed = ticket_seed
+                self.last_ticket = Int32(-1)
+            else:
+                self._work_id_worker.assign_device_members(
+                    is_fallback_cluster=is_fallback_cluster,
+                    block_idx=block_idx,
+                    smem_workspace=smem_workspace,
+                    smem_base=smem_base,
+                    device_workspace=device_workspace,
+                )
             return
 
         block_m, block_n, block_expert = block_idx
@@ -291,6 +317,34 @@ class BlackwellMoeWgradScheduler(SchedulerBase):
     @cute.jit
     def gen_next_work(self) -> SchedulerWorkTileBase:
         """Consume bootstrap once, then fetch and map the selected backend."""
+        if cutlass.const_expr(self.shared_tickets):
+            # The first dW2 ticket was already claimed at the end of dW1.
+            ticket = self.ticket_seed
+            if ticket < Int32(0):
+                ticket, self._work_id_state = claim_work_id(self._work_id_state)
+            self.ticket_seed = Int32(-1)
+            self.last_ticket = ticket
+            work_id = ticket - self.ticket_offset
+            cluster_tiles = self.cluster_tile_count_m * self.cluster_tile_count_n
+            next_work = make_wgrad_done_tile()
+            if work_id < cluster_tiles * Int32(self.expert_count):
+                tile = work_id % cluster_tiles
+                if cutlass.const_expr(self.raster_order == "along_n"):
+                    cluster_m = tile // self.cluster_tile_count_n
+                    cluster_n = tile % self.cluster_tile_count_n
+                else:
+                    cluster_m = tile % self.cluster_tile_count_m
+                    cluster_n = tile // self.cluster_tile_count_m
+                next_work = make_wgrad_work_tile(
+                    offs=self.offs,
+                    expert_idx=work_id // cluster_tiles,
+                    tile_m_idx=cluster_m * Int32(self.cluster_shape_mn[0]) + self.ticket_cta_coord[0],
+                    tile_n_idx=cluster_n * Int32(self.cluster_shape_mn[1]) + self.ticket_cta_coord[1],
+                    cta_tile_k=self.cta_tile_shape_mnk[2],
+                )
+            self.current_work = next_work
+            return self.current_work
+
         if cutlass.const_expr(self.is_mixed_cga):
             work_id = self._work_id_worker.claim_next_work()
             cluster_tile_count_mn = self.cluster_tile_count_m * self.cluster_tile_count_n
@@ -398,15 +452,18 @@ class BlackwellMoeWgradScheduler(SchedulerBase):
 
     def __extract_mlir_values__(self) -> list:
         values = super().__extract_mlir_values__()
-        states = (self.offs, self.current_work, self._work_id_worker) if self.is_mixed_cga else (
-            self.offs, self.current_work, self._work_id_state
-        )
-        for state in states:
-            values.extend(extract_mlir_values(state))
-        if self.is_mixed_cga:
-            values.extend(extract_mlir_values(self.cluster_tile_count_m))
-            values.extend(extract_mlir_values(self.cluster_tile_count_n))
+        for field in self._work_state_fields():
+            values.extend(extract_mlir_values(getattr(self, field)))
         return values
+
+    def _work_state_fields(self):
+        common = ("offs", "current_work")
+        if self.shared_tickets:
+            return common + ("ticket_cta_coord", "cluster_tile_count_m", "cluster_tile_count_n",
+                             "_work_id_state", "ticket_seed", "ticket_offset", "last_ticket")
+        if self.is_mixed_cga:
+            return common + ("_work_id_worker", "cluster_tile_count_m", "cluster_tile_count_n")
+        return common + ("_work_id_state",)
 
     def __new_from_mlir_values__(self, values: list) -> "BlackwellMoeWgradScheduler":
         base_value_count = len(super().__extract_mlir_values__())
@@ -426,14 +483,8 @@ class BlackwellMoeWgradScheduler(SchedulerBase):
             value_index += state_value_count
             return rebuilt_state
 
-        result.offs = rebuild(self.offs)
-        result.current_work = rebuild(self.current_work)
-        if self.is_mixed_cga:
-            result._work_id_worker = rebuild(self._work_id_worker)
-            result.cluster_tile_count_m = rebuild(self.cluster_tile_count_m)
-            result.cluster_tile_count_n = rebuild(self.cluster_tile_count_n)
-        else:
-            result._work_id_state = rebuild(self._work_id_state)
+        for field in self._work_state_fields():
+            setattr(result, field, rebuild(getattr(self, field)))
         if value_index != len(values):
             raise ValueError(f"BlackwellMoeWgradScheduler consumed {value_index} MLIR values, got {len(values)}.")
 
@@ -456,6 +507,7 @@ class BlackwellMoeWgradScheduler(SchedulerBase):
             "mma_cta_count",
             "cta_tile_shape_mnk",
             "is_mixed_cga",
+            "shared_tickets",
             "mixed_cga_config",
         ):
             setattr(result, field_name, getattr(self, field_name))

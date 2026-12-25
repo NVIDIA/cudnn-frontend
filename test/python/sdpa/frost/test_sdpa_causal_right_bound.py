@@ -76,6 +76,7 @@ def _fp8_fwd_graph(**mask):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "mask, message",
@@ -98,6 +99,7 @@ def test_forward_rejects_what_the_binding_rejects(mask, message):
     assert message in facts.invalid
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "mask, message",
@@ -114,6 +116,7 @@ def test_fp8_forward_rejects_its_own_spellings(mask, message):
     assert message in facts.invalid
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_backward_explicit_left_bound_wins_over_the_window():
     g, _ = _bwd_graph(sliding_window_length=32, diagonal_band_left_bound=16)
@@ -122,6 +125,7 @@ def test_backward_explicit_left_bound_wins_over_the_window():
     assert facts.window_left == 15  # diagonal_band_left_bound=16, applied after the window as in the binding
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "mask, right_bound, bottom_right",
@@ -142,6 +146,7 @@ def test_backward_explicit_right_bound_wins_as_in_the_binding(mask, right_bound,
     assert facts.bottom_right == bottom_right
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("build", [_fwd_graph, _bwd_graph], ids=["fwd", "bwd"])
 @pytest.mark.parametrize(

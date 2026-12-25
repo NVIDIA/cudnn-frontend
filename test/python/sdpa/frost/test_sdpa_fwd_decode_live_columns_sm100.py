@@ -32,11 +32,15 @@ def live_column_route(monkeypatch):
         return mod
 
     monkeypatch.setattr(api_dsl, "load_template", load)
-    route = {"cols": 8}
+    route = {"cols": 8, "heads": None}
     yield route
     assert observed, "the test did not compile a FROST kernel"
     assert any(
-        mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py") and mod.CFG.TILE_K == mod.CFG.TILE_O == 128 and mod.N_Q == 16 and mod.COLS == route["cols"]
+        mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py")
+        and mod.CFG.TILE_K == mod.CFG.TILE_O == 128
+        and mod.N_Q == 16
+        and mod.COLS == route["cols"]
+        and route["heads"] in (None, mod.HEADS_PER_TILE)
         for mod in observed
     ), "the graph did not execute the D128 live-column route"
 
@@ -60,6 +64,27 @@ def test_live_columns_graph(dtype, sq, h, kh, d, page, hnd, live_column_route):
     _run_graph(
         B=4, H=h, KH=kh, s_q=sq, lens=[513, 129, 1, 0], d=d, page=page, hnd=hnd, dtype=dtype, q_lens=[sq, max(sq - 1, 0), sq, 0], causal_br=True, expect=DECODE
     )
+
+
+@pytest.mark.parametrize("sq,h,kh,page", [(1, 10, 2, 16), (1, 14, 2, 32), (2, 6, 2, 16)], ids=["g5", "g7", "mtp2-g3"])
+def test_live_columns_pack_a_non_dividing_group_whole(sq, h, kh, page, live_column_route):
+    """A group sharing no factor with the 16-column tile packs whole within its live columns (dead tail columns), so each
+    KV head's pages are read once per launch."""
+    live_column_route["heads"] = h // kh
+    plan = _run_graph(
+        B=4,
+        H=h,
+        KH=kh,
+        s_q=sq,
+        lens=[513, 129, 1, 0],
+        d=128,
+        page=page,
+        dtype=torch.bfloat16,
+        q_lens=[sq, max(sq - 1, 0), sq, 0],
+        causal_br=True,
+        expect=DECODE,
+    )
+    assert plan.knobs.pack_gqa
 
 
 @pytest.mark.parametrize("feature", ["no_stats", "stats_log2", "sink", "window", "right_band", "deep_split"])

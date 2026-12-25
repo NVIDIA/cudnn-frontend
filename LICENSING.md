@@ -24,8 +24,9 @@ retain the upstream Apache-2.0 license and attribution. Entry 12 in
 
 The MXFP8, MXFP4 and NVFP4 quantizers in `python/cudnn/quantize/batch_invariant/` adapt FlashInfer's
 batch-invariant quantizers, the reduction engine and the floating-point interface they share. The Lean model of the
-quantizers in `test/python/quantize/batch_invariant/lean/` and its case generator adapt FlashInfer's as well, and so does
-the axiom checker (`Axioms.lean`) of the RMSNorm model in `test/python/norm/batch_invariant/lean/`. They retain the
+quantizers in `test/python/quantize/batch_invariant/lean/` and its case generator adapt FlashInfer's as well, and so do
+the axiom checkers (`Axioms.lean`) of the GEMM and RMSNorm models in `test/python/gemm/batch_invariant/lean/` and
+`test/python/norm/batch_invariant/lean/`. They retain the
 upstream Apache-2.0 license and attribution; entry 12 identifies the sources.
 
 The fused NVFP4 quantize-dequantize kernels in `python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py` adapt vectorized load,
@@ -40,6 +41,11 @@ batch-invariant swap-AB attention. It retains the upstream Apache-2.0 license an
 The routed MoE kernels in `python/cudnn/moe/batch_invariant/` and the Lean models and cases in
 `test/python/moe/cutedsl/lean/` adapt FlashInfer’s Apache-2.0 batch-invariant expert FFNs.
 Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
+
+The MegaMoE snapshot in `python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/`
+includes FlashInfer arithmetic, W4A16 kernels and workspace layout code.
+The files retain their Apache-2.0 or BSD-3-Clause notices. Entry 12 in
+[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) lists the paths.
 
 The batch-invariant recurrent KDA kernels and pool orchestration in
 `python/cudnn/linear_attention/batch_invariant/kda/`, the Lean model and case
@@ -56,6 +62,10 @@ batch-invariant GDN step kernel, Q/K L2 normalization and pool/stateless orchest
 BSD-3-Clause Blackwell/SM107 chunked GDN prefill kernel and tile scheduler (`SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause`
 on `prefill_bt64.py` and `prefill_tile_scheduler.py`). Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
 identifies the sources.
+
+The packed CSA layout, routing and selection-window helpers in `python/cudnn/csa/selection_cp/`
+and the training example in `benchmark/csa/selection_cp_training.py` adapt cuLA under Apache-2.0.
+Entry 15 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the upstream revision.
 
 ## Apache-2.0 modifications to existing licensed code
 

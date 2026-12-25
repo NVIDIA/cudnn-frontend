@@ -6,3 +6,4 @@ import RoutedMoE.MoECases
 import RoutedMoE.MoEMxfp4Cases
 import RoutedMoE.MoENvfp4Cases
 import RoutedMoE.MoEMxfp4w8aCases
+import RoutedMoE.MoEW4a16Cases

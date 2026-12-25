@@ -9,6 +9,8 @@ import pytest
 
 from sdpa.fp16 import _refuses_nonpositive_runtime_scale
 
+pytestmark = pytest.mark.cpu_only_test
+
 REFUSAL = ValueError("runtime attn_scale = -0.125: this plan needs a positive attn_scale (its kernel compiles the scale's sign); bind it as a constant")
 
 

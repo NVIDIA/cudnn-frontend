@@ -383,6 +383,7 @@ def _run_wrapper(
     sf_vec_size,
     act_func="swiglu",
     enable_bias=False,
+    bias_dtype=torch.bfloat16,
     d_dtype=torch.bfloat16,
     rht_rowwise_dtype=None,
     rht_colwise_dtype=torch.float4_e2m1fn_x2,
@@ -402,6 +403,7 @@ def _run_wrapper(
         m_aligned=cfg["m_aligned"],
         b_major=cfg["b_major"],
         enable_bias=enable_bias,
+        bias_dtype=bias_dtype,
     )
 
     # NVFP4 global encode scales, derived from the reference like production
@@ -671,13 +673,15 @@ def test_grouped_gemm_glu_hadamard_quant_wrapper_no_rht(request):
 
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
-def test_grouped_gemm_glu_hadamard_quant_wrapper_with_bias(request):
+@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32], ids=["bias_bf16", "bias_fp32"])
+def test_grouped_gemm_glu_hadamard_quant_wrapper_with_bias(request, bias_dtype):
     _run_wrapper(
         request,
         ab_dtype=torch.float4_e2m1fn_x2,
         sf_dtype=torch.float8_e8m0fnu,
         sf_vec_size=16,
         enable_bias=True,
+        bias_dtype=bias_dtype,
     )
 
 

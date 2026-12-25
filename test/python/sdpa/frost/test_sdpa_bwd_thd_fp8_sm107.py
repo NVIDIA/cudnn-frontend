@@ -1314,6 +1314,7 @@ def _thd_adapter(cls=None, b=2, h=2, s_max=256, dt=_T_E4M3, grad_dt=_T_E4M3, **k
 _TOTALS = dict(max_total_seq_len_q=400, max_total_seq_len_kv=400)
 
 
+@pytest.mark.cpu_only_test
 def test_capabilities_claim_thd_and_a_ragged_bottom_right():
     """The fp8 row claims THD with declared totals and bottom-right at ANY S_q (``bottom_right_s_q_multiple = 1``: the body threads
     the real q length now), and keeps declining the dense padding graph (it carries ``seq_len_q``, which no body threads) and the
@@ -1325,6 +1326,7 @@ def test_capabilities_claim_thd_and_a_ragged_bottom_right():
     assert not c.padded, "the dense padding graph stays declined (seq_len_q by construction; the standalone per-batch kv lengths are served)"
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_thd_plan_facts_are_in_the_constructors_own_signature():
     """The engines' lowering forwards a plan-time fact to the adapter only when it appears in the constructor's OWN signature
     (``inspect.signature(adapter_cls.__init__)``; a bare ``**kwargs`` hides the base constructor's parameters).  The fp8 ctor
@@ -1340,6 +1342,7 @@ def test_fp8_thd_plan_facts_are_in_the_constructors_own_signature():
     assert "external_delta" in own and "amax_requested" in own
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_thd_requires_declared_totals():
     """THD without ``max_total_seq_len_*`` is DECLINED, not silently mis-sized (the kv-blocked workspace, the packed delta and the
     bf16 partials are fixed at build time from the packed token capacity)."""
@@ -1348,6 +1351,7 @@ def test_fp8_thd_requires_declared_totals():
     assert _thd_adapter(**_TOTALS).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_thd_refuses_the_dense_length_flags():
     """THD carries its lengths in the metadata buffer: ``seq_kv_lens_present`` / ``seq_q_lens_present`` with THD are refused
     (two sources of truth drift apart) -- while each alone is served on this row now (per-batch kv lengths) or declined for its
@@ -1399,6 +1403,7 @@ def test_fp8_thd_serves_the_external_delta(monkeypatch):
     assert own_calls[0][1]["external_delta"] is False and ext_calls[0][1]["external_delta"] is True and own_calls[0][0][9] != ext_calls[0][0][9]
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_thd_execute_requires_both_lengths(monkeypatch):
     """A THD plan's execute needs ``seq_q_lens`` AND ``seq_kv_lens`` -- refused typed before compile, ahead of the scalar checks."""
     api = _thd_adapter(**_TOTALS)
@@ -1411,6 +1416,7 @@ def test_fp8_thd_execute_requires_both_lengths(monkeypatch):
         api.execute(*([None] * 9), seq_q_lens=lens, **scalars)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("knob", _DS_KNOBS)
 def test_fp8_thd_scratch_plan_is_the_packed_carve(knob, monkeypatch):
     """The THD workspace of the fp8 row, in carve order: the packed head-major delta, ONE head chunk of the kv-BLOCKED e4m3 (or
@@ -1456,6 +1462,7 @@ def test_fp8_thd_scratch_plan_is_the_packed_carve(knob, monkeypatch):
     assert api.scratch_workspace_bytes() - ext.scratch_workspace_bytes() == ws_align(math.prod(plan["delta"][0]) * 4)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("b", [1, 2, 3, 8])
 def test_fp8_thd_map_slot_count_agrees_between_the_body_and_the_adapter(b):
     """The THD tensor-map slot count is spelled on both sides of the metadata buffer: the body's ``THD_MAP_SLOTS(b)`` (its setup
@@ -1471,6 +1478,7 @@ def test_fp8_thd_map_slot_count_agrees_between_the_body_and_the_adapter(b):
     assert mod.THD_MAP_SLOTS(b) == api._thd_map_slots(b) == mod.THD_INPUT_SLOTS + b, (mod.THD_MAP_SLOTS(b), api._thd_map_slots(b))
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_thd_band_arithmetic_fp8_k128():
     """The THD K-trim's contract on the sibling module's ~28 per-sequence geometries with the fp8 K64 arm's K TILE (128 e4m3
     elements = 128 bytes, ``cta_tile_mnk[2]`` of the fp8 rendering; the bf16 arm's is 64): every kept cell covered, every tile read
@@ -1478,6 +1486,7 @@ def test_stage3_thd_band_arithmetic_fp8_k128():
     _band_arithmetic(128)
 
 
+@pytest.mark.cpu_only_test
 def test_stage3_fp8_thd_records_are_admitted_and_spelled():
     """The stage-3 template admits the fp8 THD renderings (``dtype_qkv=DTYPE_E4M3``, the QUANT / DESCALE epilogues, ``thd_varlen``
     with ``thd_rows_kv``) and the adapter's THD records are the dense fp8 records with the THD arm on: ``epi_modes`` kept
@@ -1534,6 +1543,7 @@ def test_stage3_fp8_thd_records_are_admitted_and_spelled():
         assert dk.dtype_qkv == dq.dtype_qkv == DTYPE_BF16 and dk.thd_varlen and dq.thd_varlen and dk.epi_mode == dq.epi_mode == EPI_NONE
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.host_only(80)
 def test_fp8_thd_stage3_host_threads_the_epilogue_operands():
     """Source pin on the fp8 THD host: its stage-3 call hands the epilogue operands (``dk_epi`` / ``dq_epi``: the descale and
