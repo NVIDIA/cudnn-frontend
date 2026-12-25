@@ -87,9 +87,9 @@ MULTI_Q_MAX_GEOMETRY = {D192_128_FLAVOR: (64, 2, True)}
 
 # Nonpaged THD is pinned separately. Dense D64 and ordinary D192/V128 keep their dedicated owners.
 MULTI_Q_THD_GEOMETRY = {
-    (64, 64): (128, 2, True),
+    (64, 64): (128, 3, True),
     D128_FLAVOR: MULTI_Q_GEOMETRY[D128_FLAVOR],
-    D192_128_FLAVOR: (FLAVOR_TILES[D192_128_FLAVOR][1], 2, True),
+    D192_128_FLAVOR: (128, 2, True),
     D256_FLAVOR: MULTI_Q_GEOMETRY[D256_FLAVOR],
 }
 
@@ -815,6 +815,9 @@ class TemplateParams:
     # the producer loads each K tile once and both PV halves read V from that slot, so the freed V region deepens the
     # K ring to two slots. The launcher runs it only when the bound V and its page table alias K's. Appended.
     shared_kv: bool = False
+    # Dense execute-time shape overrides: grid, lengths and the output bound follow the live (B, S_q, S_kv), each at most
+    # its declaration. Unsplit, unpaged, unbiased half-precision multi-Q only, one tile per CTA in NATURAL order.
+    dense_bounded: bool = False
 
 
 # The measured whole-group band: decode / MTP graphs (declared S_q 1-16, a THD envelope included), and THD queries over paged K/V
@@ -889,6 +892,24 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     persistent_thd = params.thd_varlen and params.persistent and flavor in MULTI_Q_THD_GEOMETRY and params.dtype_qkv in (DTYPE_FP16, DTYPE_BF16)
     if params.runtime_scale and not persistent_thd:
         raise ValueError("SM90 runtime attn_scale requires persistent THD")
+    if params.dense_bounded and (
+        flavor not in MULTI_Q_GEOMETRY
+        or params.thd_varlen
+        or params.persistent
+        or params.causal_walk
+        or params.causal_claim
+        or params.sched_policy != SCHED_NATURAL
+        or params.page_size
+        or params.split_kv != 1
+        or params.has_bias
+        or params.batch_invariant
+        or params.pack_gqa
+        or params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16)
+        or params.dtype_kv != -1
+    ):
+        raise ValueError(
+            "SM90 dense shape overrides run the multi-Q body unsplit, unpaged, unbiased and unpacked, FP16/BF16, one tile per CTA in NATURAL order"
+        )
     if (flavor in FLAVORS and flavor != D512_FLAVOR) or flavor == D64_FP8:
         declared = declared_features(
             thd=params.thd_varlen,
