@@ -134,6 +134,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 ### General
 
 - **CPU-only Python tests.** Mark every test that runs all its checks without a GPU or CUDA driver with `@pytest.mark.cpu_only_test` in addition to its level marker. Use a class or module marker only if every case qualifies. Run `pytest -m cpu_only_test` on a CPU runner and confirm that the new cases pass without skipping.
+  GPU lanes deselect `cpu_only_test`, and the CPU lane has its own gate. A host-side test that must gate the GPU lane a change already triggers (SDPA placement and heuristics on `python/sdpa/frost`) uses `@pytest.mark.host_only(owner_cc)` instead, so that lane runs it once. Detector: the test's module is absent from that lane's junit.
 
 - Do not pin PTX, SASS or module hashes or exact mnemonic counts. Assert a kernel-scoped ordering or register-balance property whose violation can cause wrong output or a hang. Detect pins by searching for `md5`, `hashlib` or `sha` near `ptx`, `sass` or `cubin`, and `== <integer>` on mnemonic counts.
 

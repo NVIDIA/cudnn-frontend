@@ -85,9 +85,10 @@ def _decode_pack_group(row: str, facts) -> Optional[int]:
     from the packed graphs the studies measured (paged d512 at G = 12-96 ran 5-21x slower than its packed neighbours). The
     row's own heuristics decide it, so the class follows the kernel rather than a shape proxy.
 
-    The SM80 k_prefetch / d256 engines reach the verify depth: THD Q cannot pack or split there (``config_sm80.validate_params``),
-    and paged THD-Q verify ran 1.25-3.3x behind the backend, where the padded-Q graphs sm80_decode_20261112 measured ran packed at
-    0.2-0.5. The SM80 wide engine's THD-Q verify won unpacked (sm80_d576_prefill_20261117: 0.34-0.55); SM90's is unmeasured."""
+    The SM80 k_prefetch / d256 engines reach the verify depth. Their THD Q packs and splits only inside the paged split domain
+    (``heuristics._sm80_paged_thd_split``); elsewhere it runs unpacked and unsplit, and paged THD-Q verify there ran 1.25-3.3x behind
+    the backend, where the padded-Q graphs sm80_decode_20261112 measured ran packed at 0.2-0.5. The SM80 wide engine's THD-Q verify
+    won unpacked (sm80_d576_prefill_20261117: 0.34-0.55); SM90's is unmeasured."""
     depth = 4
     if row == "sdpa_fwd_prefill_sm80":
         from cudnn.sdpa.fwd.kernels.sm80 import half_flavor_contract as sm80_half
@@ -776,10 +777,12 @@ HAND_RULE_SIDES: FrozenSet[Tuple] = frozenset(
         for heads, group in (((128, 128), "gqa_m128"), ((64, 64), "gqa_m128ps"), ((128, 128), "gqa_m128ps"))
     }
     | {("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True)}
+    | {("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "q1", "paged", "none", False, "gqa", True)}
 )
 """Class sides a placement hand rule answers while the twin keeps its table entry (sm107_d128_window_mtp_v4_20261118; the off-tile
 sides of the sm120_dense_q_plan and sm120_paged_dense_q_split studies, which timed caches on the 128-key tile only; the off-tile
-causal side of b200_d128_gqa_bwd_20261222, whose fitted entry lost on the holdout)."""
+causal side of b200_d128_gqa_bwd_20261222, whose fitted entry lost on the holdout; the off-tile side of
+sm107_d128_paged_q1_lead_20261223, where no holdout cell moved)."""
 
 
 def _answer(entry: Entry, facts) -> bool:
@@ -2134,6 +2137,18 @@ TABLE: Dict[Tuple, Entry] = {
         "ge", 30.044, "sm80_paged_d64_ontile_pcie_20261118"
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", True, "gqa", True): Entry("ge", 27.047, "sm80_prefill_gaps_20261117"),
+    # study sm80_paged_thd_splitpack_20261223 (A100-SXM4-80GB, cuDNN 9.24.0.43 and 9.30.0.32): paged GQA, bottom-right causal, after
+    # the SM80 bodies gained THD-Q split and PackGQA; THD-Q context and padded-Q generation cells of each class, 720 train cells
+    # (constrained fit on 9.24) and a 252-cell holdout at fresh head pairs, scored once per tier. Twins passed on both tiers:
+    # d128 prefill (changed cells at geomean 0.33-0.68 of the measured default, worst 0.78) and d64 mtp. The d64 mtp key holds
+    # sm80_gen_gaps_20261117's entries, which cc 8.6 / 8.9 and f16 borrow, so it stays. The other classes failed or had a side with
+    # no changed cell, and keep their entries or the hand rules.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
+        "le", 4.544, "sm80_paged_thd_splitpack_20261223", "q"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
+        "le", 6.5, "sm80_paged_thd_splitpack_20261223", "tiles"
+    ),
     # study sm80_paged_d64_swa_pcie_20261118 (A100 80GB PCIe 300 W; paged THD-Q d64 sliding-window prefill, 80 train cells per class):
     # with or without a sink, FROST leads from 256 query tokens per request (without a sink, off the tile, from 2^6.5 parallel tiles).
     # Shorter chunks keep the backend (S_q <= 128: FROST 1.03-1.20). Holdout at fresh heads, scored once: 0.607 / 0.631 without a
@@ -2633,6 +2648,13 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "q1", "paged", "none", False, "gqa", True): Entry("always", None, "sm107_decode_q1_20261112"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", False): Entry("always", None, "sm107_decode_q1_20261112"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry("always", None, "sm107_decode_q1_20261112"),
+    # study sm107_d128_paged_q1_lead_20261223 (212-SM Rubin, cuDNN 9.30.0, FE 7c9dd7e478; paged dense-Q d128 s_q == 1 over the
+    # split-KV decode model of sm107_d128_decode_split_partials_20261223; GQA 4-16, h_kv 1-8, b 1-64, KV 4k-131k on and off the tile,
+    # page 16 / 32 / 64; 360 train cells, constrained fit): one parallel tile from KV 2^15 leads (changed train 0.741, worst 1.013);
+    # a seeded holdout moved one cell, 0.977. Off the tile no holdout cell moved, so that side has no entry.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "q1", "paged", "none", False, "gqa", False): Entry(
+        "le", 0.5, "sm107_d128_paged_q1_lead_20261223", "tiles", ("ge", 15.0, "kv")
+    ),
     # study sm107_dense_chunk_20261117 (Rubin dense d256 chunks, trained at S_q >= 256): its two `always` entries are retired. The
     # class starts at S_q 5, and an edge supplement there (edge_supp_20261117) lost 1.58x off the tile on a b 8 square of 64. The
     # class was re-studied as sm107_dense_d256_v2_20261117 (also retired, below).
