@@ -47,6 +47,8 @@ def test_native_paged_adapter_rebind_replay(
     explicit_tiles=None,
     pack_gqa=False,
     heads=None,
+    max_s_q=None,
+    default_tiles=False,
 ):
     import cutlass.cute as cute
 
@@ -59,6 +61,8 @@ def test_native_paged_adapter_rebind_replay(
         h, hk = heads
     if single_q:
         max_sq = 1
+    if max_s_q is not None:
+        max_sq = max_s_q
     cap = (tq + 64 if graph_mode else tq) if thd else max_sq
     qbatch = 1 if thd else b
     npages = (max_skv + page - 1) // page
@@ -122,8 +126,8 @@ def test_native_paged_adapter_rebind_replay(
         causal_bottom_right=br,
         window_size_left=31 if swa else None,
         stats_log2=br,
-        tile_m=m,
-        tile_n=n,
+        tile_m=None if default_tiles else m,
+        tile_n=None if default_tiles else n,
         sched_policy=0 if thd else (2 if causal else 0),
         thd=thd,
         seq_kv_lens_present=not thd,
@@ -207,6 +211,8 @@ def test_native_paged_adapter_rebind_replay(
         origin_buffers = [torch.empty(b + 1, dtype=torch.int64, device="cuda") for _ in range(3)] if graph_mode and thd else []
         try:
             phases = (((1, 0, 1), (129, 33, 0)), ((0, 1, 1), (33, 129, 0))) if single_q else (((65, 8, 16), (129, 33, 0)), ((8, 33, 0), (33, 129, 0)))
+            if max_s_q is not None:
+                phases = (((max_sq, 1, max_sq - 1), (129, 33, 0)), ((1, max_sq, 0), (33, 129, 0)))
             for phase, (qs, ks) in enumerate(phases):
                 cq, ck = [0], [0]
                 for x, y in zip(qs, ks):
@@ -392,7 +398,8 @@ def test_native_thd_paged_sink_rebind_replay(dtype, graph_mode, mask, dims, cudn
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("window", [None, 16], ids=["causal", "swa"])
 @pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged"])
-def test_native_thd_sink_determinism(dtype, window, paged):
+@pytest.mark.parametrize("pack_gqa,splits", [(False, 1), (True, 1), (True, 3)], ids=["unpacked", "pack", "pack-split3"])
+def test_native_thd_sink_determinism(dtype, window, paged, pack_gqa, splits):
     from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
 
     b, h, hk, d, page, cap, sq, sk = 4, 8, 2, 64, 16, 128, 17, 65
@@ -448,6 +455,8 @@ def test_native_thd_sink_determinism(dtype, window, paged):
         tile_m=64,
         tile_n=64,
         sched_policy=0,
+        pack_gqa=pack_gqa,
+        split_kv=splits,
     )
     assert api.check_support()
     api.compile()
@@ -530,7 +539,9 @@ def test_native_thd_sink_determinism(dtype, window, paged):
     finally:
         graph.reset()
     assert_golden(
-        f"sdpa-sm80-thd-{'paged' if paged else 'dense'}-sink-{str(dtype).split('.')[-1]}-window{window}",
+        f"sdpa-sm80-thd-{'paged' if paged else 'dense'}-sink-{str(dtype).split('.')[-1]}-window{window}"
+        + ("-pack" if pack_gqa else "")
+        + (f"-split{splits}" if splits > 1 else ""),
         {"q": qq, "k": kk, "v": vv, "sink": sink_cpu},
         expected,
     )

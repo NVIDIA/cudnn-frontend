@@ -17,7 +17,7 @@ from cudnn.sdpa.fwd.config_sm100 import CfgD512, cga_ctas
 from cudnn.sdpa.fwd.engines import ENGINE_SPECS, effective_cgas, mismatch, sm100_legacy_policy_spec
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.host_only(100)]
 # Geometry-model tests exercise the shared union policy. Public exact-head
 # admission belongs to the explicit owners, covered by their record tests.
 SPEC = sm100_legacy_policy_spec()
@@ -828,6 +828,38 @@ def test_sm120_paged_mtp_body_small_launch_leads_on_the_packed_split():
         for over in (dict(window_left=1023), dict(has_sink=True)):
             facts = _facts(**{**base, "h_q": h_q, "h_kv": h_kv, "s_q": s_q, **over})
             assert heur._sm120_paged_body_split(facts, heur._knob_sets(spec, facts)) is None, (h_q, h_kv, s_q, over)
+
+
+@requires_dsl
+@pytest.mark.L0
+def test_sm120_paged_mtp_decode_shaped_small_launch_takes_the_packed_split():
+    """SM120 paged D64 / D128 MTP whose packed rows fit the decode tile: a small plain launch leaves it for the packed KV split on
+    the 64-row tile, which placement leads; a launch past the unit bound, one-row queries, a sink and a short cache keep the decode
+    tile."""
+    from cudnn.sdpa.fwd import placement
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    general = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm120_f16_general")
+    base = dict(has_paged_kv=True, page_size=16, padded=True, causal=True, bottom_right=True, device_cc=(12, 0), device_sm_count=188, s_kv=131072)
+    max_units = heur._SM120_PAGED_BODY_SPLIT_MAX_UNITS
+
+    def first(**over):
+        facts = _facts(**{**base, **over})
+        sets = heur._knob_sets(spec, facts)
+        with heur.holding_plan(facts, general, sets[0]):
+            return sets[0], placement.place(spec, facts) == placement.LEAD
+
+    for d, (h_q, h_kv, s_q) in product((64, 128), ((6, 1, 4), (8, 2, 4), (16, 8, 2), (4, 1, 8))):
+        assert 1 < s_q * (h_q // h_kv) <= 32
+        for b in (1, 4, 2 * max_units):
+            knobs, lead = first(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, s_q=s_q, b=b)
+            if b * h_kv <= max_units:
+                assert knobs.tile_m == 64 and knobs.pack_gqa and knobs.split_kv > 1 and lead, (d, h_q, h_kv, s_q, b)
+            else:
+                assert knobs.tile_m in (16, 32), (d, h_q, h_kv, s_q, b)
+        for over in (dict(s_q=1), dict(has_sink=True), dict(s_kv=16), dict(s_kv=heur._SM120_PAGED_MTP_OFF_DECODE_MIN_KV - 1)):
+            knobs, _ = first(**{"d_qk": d, "d_v": d, "h_q": h_q, "h_kv": h_kv, "s_q": s_q, "b": 1, **over})
+            assert knobs.tile_m in (16, 32), (d, h_q, h_kv, s_q, over)
 
 
 @requires_dsl

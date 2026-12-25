@@ -10,9 +10,9 @@ quantizers tailored for NVFP4 training recipes:
     plus transposed colwise `[K, ceil(M/16)*8]`).
   - Optional fused single-kernel auto-amax (`encode_scale=None`, CUDA-graph
     capturable via a self-resetting atomic arrival counter).
-  - Optional SM100 hardware stochastic rounding (`cvt.rs.satfinite.e2m1x4.f32`
-    driven by counter-based Philox4x32-7) and orthogonal 16-point Random
-    Hadamard Transform (`rht_row`, `rht_col`).
+  - Optional hardware stochastic rounding (`cvt.rs.satfinite.e2m1x4.f32`
+    driven by Philox4x32-7) on SM100, SM103 and SM107 only.
+  - Optional orthogonal 16-point Random Hadamard Transform (`rht_row`, `rht_col`).
 - **2D weight quantization (`nvfp4_weight_2d_quantize_forward`)**:
   - Single-pass `128x128` 2D `16x16` block-scaled quantization for dense
     `[N, K]` or MoE `[E, N, K]` weights (`N % 16 == 0`, `K % 16 == 0`).
