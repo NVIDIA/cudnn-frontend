@@ -2058,6 +2058,26 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", True): Entry(
         "le", 7.377, "sm80_dense_d128_split_key_v2_20261122", "tiles"
     ),
+    # study sm100_thd_short_q_lead_20261225 (B200 1000 W, cuDNN 9.30): native nonpaged THD built at its live shape, 1-4 query rows
+    # per request. The backend's first plan is its 128x128 flash prefill, which does not split the cache. FROST leads every q1 graph;
+    # at 2-4 rows, packed GQA leads from a launch cost, and MHA in a short-launch, long-cache band. Groups the first candidate runs
+    # unpacked keep the backend.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "gqa", False): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "gqa", True): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "mha", False): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "mha", True): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "ge", 24.511, "sm100_thd_short_q_lead_20261225"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "ge", 24.138, "sm100_thd_short_q_lead_20261225"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "mha", False): Entry(
+        "le", 30.002, "sm100_thd_short_q_lead_20261225", "cost", also=("ge", 11.0, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "mha", True): Entry(
+        "le", 30.551, "sm100_thd_short_q_lead_20261225", "cost", also=("ge", 10.758, "kv")
+    ),
     # study s21_thd_gqa_packed_20261215 (GB200 cuDNN 9.24 / 9.29, B200 1000 W 9.24 / 9.30, B300 SXM6 1100 W 9.30): nonpaged THD
     # mask-free GQA whose first FROST candidate packs leads at every length, exact or under a declared envelope. Graphs whose first
     # candidate runs unpacked key `gqa_unpacked` and keep the backend. A declared envelope of at most 128 query rows keys
