@@ -4295,10 +4295,11 @@ def _sm100_d256_specs():
         key_mask=True,
         # The gather stage (kernels/_load_stage.py) loads pages smaller than one TMA box.
         small_pages=frozenset({1, 2, 4}),
-        # FP8 K/V at D256 widened exactly by the converter warps, with per-tensor descales (descale_v multiplies O before its
-        # rounding) or per-(token, KV head) scales (each softmax lane loads its key's), pages of 1 / 2 / 4 keys copied by the
-        # TMA warp into the raw slots; _sm100_bi_swap_owner.mismatch declines key_mask.
+        # FP8 and NVFP4 K/V at D256 widened exactly by the converter warps, with per-tensor descales (descale_v multiplies O
+        # before its rounding) or, over FP8, per-(token, KV head) scales (each softmax lane loads its key's), pages of 1 / 2 / 4
+        # keys copied by the TMA warp into the raw slots; _sm100_bi_swap_owner.mismatch declines key_mask.
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
+        nvfp4_kv_d_shapes=frozenset({(256, 256)}),
         kv_descales=frozenset({"tensor", "token_head"}),
     )
     # The class's D256 placement on the lookahead pair over dense, THD or paged layouts: fused, or under dense queries one
@@ -4745,8 +4746,15 @@ def _sm107_bi_decode_specs():
     return (
         EngineSpec(
             _sm107_bi_swap_owner.NAME,
-            # FP8 K/V at D256 runs the lookahead placement on SM107; this body's converter warps are verified on SM100 only.
-            replace(sm100_swap, implementation=_sm107_bi_swap_owner.NAME, mixed_fp8_kv_d_shapes=frozenset(), kv_descales=frozenset(), **rubin),
+            # Low-bit K/V at D256 runs the lookahead placement on SM107; this body's converter warps are verified on SM100 only.
+            replace(
+                sm100_swap,
+                implementation=_sm107_bi_swap_owner.NAME,
+                mixed_fp8_kv_d_shapes=frozenset(),
+                nvfp4_kv_d_shapes=frozenset(),
+                kv_descales=frozenset(),
+                **rubin,
+            ),
             partial(_sm107_bi_swap_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
         ),
         EngineSpec(
