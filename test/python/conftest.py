@@ -22,6 +22,7 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 # interop tests do not need its optional JAX extension, even when JAX is installed.
 os.environ.setdefault("NVTE_FRAMEWORK", "pytorch")
 
+import contextlib
 import faulthandler
 import gc
 import importlib.util
@@ -42,6 +43,8 @@ except (ImportError, OSError):
     pass
 
 import cudnn
+
+from host_only_checks import require_host_only_markers
 
 # Caller-owned DSA plan contracts: host-sync and compile-allocation detectors.
 from rule8_detector import _execute_never_blocks_the_host, compile_allocates_nothing  # noqa: E402,F401
@@ -80,6 +83,7 @@ def _cudart_call(fn, *args):
 
 _TEST_TIMEOUT_S = float(os.environ.get("CUDNN_TEST_TIMEOUT", "1500"))
 _xdist_controller = False
+_host_only = False
 _stderr_fd = None  # dup of the real stderr, taken while pytest's capture is suspended
 
 # Per-worker journal of started/finished tests, off unless CUDNN_TEST_TRACE_DIR
@@ -203,17 +207,35 @@ def _trace(event, nodeid):
         pass  # a diagnostic must never be what breaks the run
 
 
+_GPU_LOCK_DEVICES = None
+
+
+def _gpu_lock_devices():
+    global _GPU_LOCK_DEVICES
+    if _GPU_LOCK_DEVICES is None:
+        count = _cudart_call(cudart.cudaGetDeviceCount)
+        _GPU_LOCK_DEVICES = [bytes(_cudart_call(cudart.cudaGetDeviceProperties, device).uuid.bytes).hex() for device in range(count)]
+    return _GPU_LOCK_DEVICES
+
+
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_protocol(item, nextitem):
     # Torchrun ranks must enter collectives together, each on its own GPU.
-    if os.name != "posix" or int(os.environ.get("WORLD_SIZE", "1")) > 1:
+    if os.name != "posix" or _host_only or int(os.environ.get("WORLD_SIZE", "1")) > 1:
         return (yield)
     import fcntl
 
+    marker = item.get_closest_marker("gpu_exclusive")
+    own_device = marker is not None and marker.kwargs.get("own_device", False)
+    locks = [("gpu.lock", fcntl.LOCK_EX if marker is not None and not own_device else fcntl.LOCK_SH)]
+    if own_device:
+        locks.append((f"gpu-{_gpu_lock_devices()[0]}.lock", fcntl.LOCK_EX))
+    elif marker is None:
+        locks += [(f"gpu-{device}.lock", fcntl.LOCK_SH) for device in sorted(_gpu_lock_devices())]
     os.makedirs(_FROST_ROUTING_DIR, exist_ok=True)
-    with open(os.path.join(_FROST_ROUTING_DIR, "gpu.lock"), "a") as lock:
-        mode = fcntl.LOCK_EX if item.get_closest_marker("gpu_exclusive") else fcntl.LOCK_SH
-        fcntl.flock(lock, mode)
+    with contextlib.ExitStack() as held:
+        for name, mode in locks:
+            fcntl.flock(held.enter_context(open(os.path.join(_FROST_ROUTING_DIR, name), "a")), mode)
         # Lock before logstart arms the watchdog; include fixture teardown and
         # the final CUDA synchronization before another worker gets the GPU.
         return (yield)
@@ -235,7 +257,7 @@ def pytest_runtest_logfinish(nodeid, location):
         return  # only replays worker reports; ran no CUDA work of its own
     # The probe blocks on any kernel the test left running, so it runs with the
     # watchdog still armed; disarm only once it has returned.
-    error = _dead_cuda_context()
+    error = None if _host_only else _dead_cuda_context()
     faulthandler.cancel_dump_traceback_later()
     if error is None:
         _trace("ok    ", nodeid)
@@ -472,6 +494,24 @@ def _require_level_markers(items):
         raise pytest.UsageError(f"{len(unmarked)} test(s) carry no level marker (L0..L4):\n  {shown}")
 
 
+def _select_host_only_tests(config, items):
+    # The CI runner exports its accepted compute capabilities (e.g. "120 121").
+    # Local pytest has no lane assignment and can exercise every offline compiler target.
+    lane_caps = os.environ.get("EXPECTED_COMPUTE_CAP", "").split()
+    if not lane_caps:
+        return
+    selected, deselected = [], []
+    for item in items:
+        owner = item.get_closest_marker("host_only")
+        if owner is None or str(owner.args[0]) in lane_caps:
+            selected.append(item)
+        else:
+            deselected.append(item)
+    if deselected:
+        items[:] = selected
+        config.hook.pytest_deselected(items=deselected)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     # The tier markers must be ON the items before the built-in mark plugin's impl of this hook deselects by `-m`
@@ -479,7 +519,11 @@ def pytest_collection_modifyitems(config, items):
     # called last-registered-first and that impl carries no tryfirst; tryfirst makes the order explicit on every pytest
     # (pinned by test_tiers.py).  The JAX skip markers are order-independent.
     _require_level_markers(items)
+    require_host_only_markers(items)
+    if _host_only:
+        return
     _apply_tier_markers(config, items)
+    _select_host_only_tests(config, items)
     _skip_jax_tests_when_xla_cannot_compile(items)
 
 
@@ -561,6 +605,9 @@ def _is_cuda_oom(exc):
 
 @pytest.fixture(autouse=True)
 def _gpu_memory_gate(request):
+    if _host_only:
+        yield
+        return
     if _under_xdist():
         _wait_for_free_gpu_memory(request.node.name)
     yield
@@ -585,7 +632,7 @@ def _compiled_cache_dir_unchanged():
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
     outcome = yield
-    if not _under_xdist() or outcome.excinfo is None or not _is_cuda_oom(outcome.excinfo[1]):
+    if _host_only or not _under_xdist() or outcome.excinfo is None or not _is_cuda_oom(outcome.excinfo[1]):
         return
     # OOM under xdist is usually transient sibling-worker pressure, not a
     # property of this test: release our cache, wait for the device, retry once.
@@ -602,6 +649,9 @@ def pytest_runtest_call(item):
 # =================== Fixtures =====================
 @pytest.fixture(scope="session", autouse=True)
 def cudnn_handle():
+    if _host_only:
+        yield None
+        return
     try:
         _ = cudnn.backend_version()
     except Exception:
@@ -620,13 +670,23 @@ def cudnn_handle():
 
 # =================== PyTest Hooks =====================
 
+def pytest_ignore_collect(collection_path, config):
+    # GPU modules can allocate tensors at import, before pytest applies -m.
+    if _host_only and collection_path.match("test_*.py") and b"pytest.mark.cpu_only_test" not in collection_path.read_bytes():
+        return True
+
+
 def pytest_configure(config):
-    global _xdist_controller, _stderr_fd, _FROST_RUN_ID, _FROST_ROUTING_DIR
+    global _host_only, _xdist_controller, _stderr_fd, _FROST_RUN_ID, _FROST_ROUTING_DIR
     _drop_inherited_worker_identity(config)  # idempotent: pytest_cmdline_main is firstresult, a plugin answering it first skips the call there
     _xdist_controller = not _is_xdist_worker() and bool(getattr(config.option, "tx", None))
     _stderr_fd = os.dup(sys.__stderr__.fileno())
     _FROST_RUN_ID = _frost_routing_run_id()
     _FROST_ROUTING_DIR = _frost_routing_dir(_FROST_RUN_ID)
+    _host_only = config.option.markexpr in ("cpu_only_test", "L0 and cpu_only_test")
+    if _host_only:
+        print(f"Test run id: {_FROST_RUN_ID}")
+        return
     if _shared_gpu() and not _xdist_controller:
         _log_to_real_stderr("[mem-gate] armed by CUDNN_TEST_SHARED_GPU=1: other pytest processes share this GPU")
 

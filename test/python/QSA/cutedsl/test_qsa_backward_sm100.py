@@ -22,8 +22,8 @@ def supported_device():
     from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state, cutedsl_too_old
 
     cc = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
-    if cc not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("the QSA backward engine requires SM100, SM103 or SM107")
+    if cc not in ((9, 0), (10, 0), (10, 3), (10, 7)):
+        pytest.skip("the QSA backward engine requires SM90, SM100, SM103 or SM107")
     installed, version = cutedsl_state()
     if not installed or cutedsl_too_old(version):
         pytest.skip(cutedsl_requirement_error("QSA") or "QSA backward requires nvidia-cutlass-dsl")
@@ -33,10 +33,10 @@ def supported_device():
 
 
 def _skip_cu12(h_kv):
-    # the 12Q/1KV key-major kernel crashes the CUDA 12 build of the DSL compiler, so that flavor is declined there
+    # the 12Q/1KV key-major kernel crashes the CUDA 12 build of the DSL compiler on SM100+, so that flavor is declined there
     from cudnn.QSA import _backward as engine
 
-    if h_kv == 1 and engine.dsl_cuda_major() < 13:
+    if torch.cuda.get_device_capability() != (9, 0) and h_kv == 1 and engine.dsl_cuda_major() < 13:
         pytest.skip("the 12Q/1KV sparse path requires the CUDA 13 build of CuTe DSL")
 
 
@@ -44,7 +44,7 @@ def _inputs(lengths, h_kv, seed, grad_scale=1.0, h_q=None, dtype=torch.bfloat16)
     cu = [0]
     for length in lengths:
         cu.append(cu[-1] + length)
-    return make_inputs(cu[-1], seed=seed, h_kv=h_kv, cu_seqlens=cu, width=2052, saved_output_dtype=torch.float32, grad_scale=grad_scale, h_q=h_q, dtype=dtype)
+    return make_inputs(cu[-1], seed=seed, h_kv=h_kv, cu_seqlens=cu, width=2052, grad_scale=grad_scale, h_q=h_q, dtype=dtype)
 
 
 def _miles_metadata(idx, lengths):
@@ -344,7 +344,7 @@ def test_sparse_rows_reach_keys_after_the_query(h_kv):
     rows = torch.arange(20503, 23900, 700, device=idx.device)
     future = (rows + 64) // 4 * 4
     idx[rows, -4:] = (future[:, None] + torch.arange(4, device=idx.device)[None]).to(idx.dtype)
-    inputs["out"], lse = reference_forward(inputs["q"], inputs["k"], inputs["v"], idx, torch.float32)
+    inputs["out"], lse = reference_forward(inputs["q"], inputs["k"], inputs["v"], idx, inputs["q"].dtype)
     inputs["lse"] = lse.T.contiguous()
     meta = list(_miles_metadata(idx, (seq_len,)))
     meta[2][rows] = (future + 3).to(meta[2].dtype)
@@ -392,7 +392,7 @@ def test_sparse_rows_follow_bounds_and_scale(h_kv, scale):
     # the oracle's lists keep the selected tokens within the bounds
     idx.masked_fill_((idx < lo[:, None]) | (idx > hi[:, None]), -1)
     idx[empty] = -1
-    inputs["out"], lse = reference_forward(inputs["q"], inputs["k"], inputs["v"], idx, torch.float32, scale)
+    inputs["out"], lse = reference_forward(inputs["q"], inputs["k"], inputs["v"], idx, inputs["q"].dtype, scale)
     inputs["lse"] = lse.T.contiguous()
     _check(inputs, _bitmap_backward(inputs, meta, scale), scale)
 
@@ -426,11 +426,11 @@ def test_packed_bounds_past_the_query_cover_a_shared_key_tile():
     scale = inputs["scale"]
     saved = qsa_forward(**inputs)
     dout = torch.randn(inputs["q"].shape, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7)).to(torch.bfloat16)
-    dq, dk, dv = qsa_backward(dout, out_fp32=saved["out_fp32"], lse=saved["lse"], **inputs)
+    dq, dk, dv = qsa_backward(dout, out=saved["out"], lse=saved["lse"], **inputs)
 
     q, k, v, do = (x.double() for x in (inputs["q"][:la], inputs["k"][:la, 0], inputs["v"][:la, 0], dout[:la]))
     lse = saved["lse"].double().t()[:la]
-    delta = (do * saved["out_fp32"][:la].double()).sum(-1)
+    delta = (do * saved["out"][:la].double()).sum(-1)
     a0 = la // 128 * 128
     p = torch.exp(torch.einsum("thd,jd->thj", q, k[a0:]) * scale - lse[..., None])
     ds = p * (torch.einsum("thd,jd->thj", do, v[a0:]) - delta[..., None])
@@ -479,8 +479,10 @@ def test_indexed_entry_on_a_side_stream():
 
 @pytest.mark.L0
 def test_cuda12_compiler_declines_12q1kv(monkeypatch):
-    # The 12Q/1KV key-major kernel crashes the CUDA 12 DSL compiler: both entries decline every one-KV-head flavor
-    # before compiling, the 24Q/2KV flavor runs.
+    # The SM100+ 12Q/1KV key-major kernel crashes the CUDA 12 DSL compiler: both entries decline every one-KV-head flavor
+    # before compiling on SM100+, while the 24Q/2KV flavor runs. SM90 uses its own WGMMA kernels.
+    if torch.cuda.get_device_capability() == (9, 0):
+        pytest.skip("SM90 backward does not use the SM100 key-major kernel")
     from cudnn.QSA import _backward as engine
 
     monkeypatch.setattr(engine, "dsl_cuda_major", lambda: 12)

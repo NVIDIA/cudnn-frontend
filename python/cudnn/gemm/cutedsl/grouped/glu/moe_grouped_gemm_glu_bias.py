@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """
-MoE BF16 Grouped GEMM Kernel with GLU (SwiGLU/GeGLU) Fusion.
+MoE BF16 Grouped GEMM Kernel with GLU (SwiGLU/GeGLU/SiTU-GLU) Fusion.
 
 Supports:
     - Static / Dynamic persistent tile scheduling (MoEPersistentTileScheduler)
     - Dense (contiguous 3-D B) / Discrete (per-expert pointer array B) weight layout
     - Optional bias
-    - GLU activation fusion (SwiGLU / GeGLU)
+    - GLU activation fusion (SwiGLU / GeGLU / SiTU-GLU)
 
 This module contains only the kernel class.
 MoE scheduler components live in moe_persistent_scheduler.py / moe_sched_extension.py / moe_utils.py.
@@ -45,13 +45,14 @@ from ..moe_kernel_helpers import (
     fmin,
     fmax,
     silu_f32,
-    silu_f32_geglu_scaled,
+    silu_f32_scaled,
     can_implement_bf16_grouped_gemm,
     check_dynamic_sched_cluster_shape,
     compute_grid,
     epilog_gmem_copy_and_partition,
 )
 from ..moe_streaming_input_block_tile_scheduler import (
+    pdl_release_placement,
     MoEInputBlockSignalSchedulerParams,
     MoEStreamingInputBlockSignalTileScheduler,
     streaming_signal_workspace_bytes_after_counter,
@@ -64,8 +65,9 @@ class MoEGroupedGemmGluBiasBf16Kernel:
     """Plain BF16 grouped GEMM kernel with MoE scheduling and GLU fusion.
 
     The kernel is organized as persistent scheduler, A/B TMA load, MMA, and
-    epilogue warps. The epilogue applies SwiGLU or GeGLU and optionally adds
-    bias before writing D.
+    epilogue warps. The epilogue applies SwiGLU, GeGLU (with runtime alpha,
+    clamp bounds, and linear offset), or SiTU-GLU and optionally adds bias
+    before writing D.
 
     :note: Constraints:
         - MMA tiler M must be 128 or 256 (use_2cta_instrs)
@@ -84,7 +86,12 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         buffer that the caller sets to -1 before the producer starts (``layout[0]`` is read too).
     :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream; every thread waits
         for that grid before it exits.
-    :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
+    :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry; with
+        ``streaming_signal_capacity``, after each CTA's last claim instead (``pdl_release_placement``).
+    :param producer_is_pdl_primary: With ``streaming_signal_capacity`` and ``launch_pdl_dependents_at_entry``: the producer
+        is this GEMM's programmatic primary on the same stream, so the release stays at entry (``pdl_release_placement``).
+    :param situ_beta1: Compile-time gate tanh scale for SiTU-GLU. The default ``4.0`` enables an algebraic
+        sigmoid-reuse specialization.
     """
 
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
@@ -145,6 +152,10 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         device_layout: bool = False,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        situ_beta1: float = 4.0,
+        producer_is_pdl_primary: bool = False,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -153,8 +164,9 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             raise ValueError("Expert count > 1024 is not supported.")
         if not isinstance(weight_mode, MoEWeightMode):
             raise TypeError(f"weight_mode must be a MoEWeightMode, got {type(weight_mode)}")
-        if act_func not in ["swiglu", "geglu"]:
+        if act_func not in ["swiglu", "geglu", "situglu"]:
             raise ValueError(f"Invalid activation function: {act_func}")
+        self.situ_beta1 = float(situ_beta1)
 
         self.glu_layout = validate_glu_layout(glu_layout)
         self.expert_cnt = expert_cnt
@@ -222,14 +234,24 @@ class MoEGroupedGemmGluBiasBf16Kernel:
 
         self.streaming_signal_capacity = streaming_signal_capacity
         self.use_streaming_signal_sched = streaming_signal_capacity is not None
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        if (descriptors_only or descriptors_prebuilt) and weight_mode != MoEWeightMode.DISCRETE:
+            raise ValueError("descriptors_only and descriptors_prebuilt require weight_mode=MoEWeightMode.DISCRETE")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         if self.use_streaming_signal_sched and not use_dynamic_sched:
             raise ValueError("streaming_signal_capacity requires use_dynamic_sched=True")
+        if self.use_streaming_signal_sched and weight_mode != MoEWeightMode.DENSE and not (descriptors_prebuilt or descriptors_only):
+            raise ValueError("streaming_signal_capacity requires dense weights (or prebuilt discrete descriptors)")
         if device_layout and not self.use_streaming_signal_sched:
             raise ValueError("device_layout requires streaming_signal_capacity")
         if self.use_streaming_signal_sched:
             check_dynamic_sched_cluster_shape(use_2cta_instrs, cluster_shape_mn)
         self.device_layout = device_layout
-        if use_pdl and (weight_mode == MoEWeightMode.DISCRETE or (use_dynamic_sched and not self.use_streaming_signal_sched)):
+        if use_pdl and ((weight_mode == MoEWeightMode.DISCRETE and not descriptors_prebuilt) or (use_dynamic_sched and not self.use_streaming_signal_sched)):
             raise ValueError(
                 "use_pdl=True: the host launch puts helper_kernel (discrete B descriptors, dynamic claim counter reset) "
                 "right before this kernel, so the helper would be its programmatic primary, which it waits for only at exit. "
@@ -237,6 +259,10 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             )
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
+        self.producer_is_pdl_primary = producer_is_pdl_primary
+        self.pdl_release_at_entry, self.pdl_release_after_last_claim = pdl_release_placement(
+            self.use_streaming_signal_sched, launch_pdl_dependents_at_entry, producer_is_pdl_primary
+        )
 
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs
@@ -476,7 +502,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         """
         expert_idx = cute.arch.block_idx()[0]
 
-        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt):
             # Discrete mode stores one B TMA descriptor per expert in the
             # descriptor workspace. The main kernel later reuses those
             # descriptors through the scheduler extension.
@@ -486,8 +512,9 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 cute.make_ptr(cutlass.Int64, ptrs_b.toint(), AddressSpace.gmem, assumed_align=8), cute.make_layout((self.expert_cnt,))
             )
 
-            c1 = cutlass.Int32(1)
-            c0 = cutlass.Int64(0)
+            _static_l = cutlass.const_expr(self.descriptors_only and self.glu_layout == "gate_then_up")
+            c1 = 1 if cutlass.const_expr(_static_l) else cutlass.Int32(1)
+            c0 = 0 if cutlass.const_expr(_static_l) else cutlass.Int64(0)
             c1_64 = 1
             if cutlass.const_expr(b_major_mode == OperandMajorMode.K):
                 stride_n = b_stride_size
@@ -517,7 +544,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             store_tma_desc(tma_atom_b, workspace.get_ptr("b", expert_idx))
 
         # The signal scheduler's counter is reset by the caller together with signal[].
-        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched):
+        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -525,7 +552,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -546,6 +573,11 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
         linear_offset: cutlass.Float32 = 0.0,
+        geglu_alpha: cutlass.Float32 = 1.702,
+        glu_clamp_max: cutlass.Float32 = 7.0,
+        glu_clamp_min: cutlass.Float32 = -7.0,
+        situ_beta1: cutlass.Float32 = 4.0,
+        situ_beta2: cutlass.Float32 = 25.0,
     ):
         """Execute the GEMM.
 
@@ -553,6 +585,21 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         Discrete mode: ``b`` is a cute.Pointer to a device int64[] array of
         per-expert base addresses; ``n``, ``k``, ``b_stride_size``, and
         ``b_major_mode`` describe the uniform per-expert layout.
+
+        ``linear_offset``, ``geglu_alpha``, ``glu_clamp_max``, and
+        ``glu_clamp_min`` are runtime ``cutlass.Float32`` parameters that
+        configure the GeGLU activation:
+
+            gate_clamped = min(gate, glu_clamp_max)
+            up_clamped = clamp(up, min=glu_clamp_min, max=glu_clamp_max)
+            out = (up_clamped + linear_offset) * gate_clamped * sigmoid(geglu_alpha * gate_clamped)
+
+        ``situ_beta1`` and ``situ_beta2`` configure SiTU-GLU:
+
+            out = beta1 * tanh(gate / beta1) * sigmoid(gate) * beta2 * tanh(up / beta2)
+
+        GeGLU parameters are ignored unless ``act_func == "geglu"`` and SiTU
+        parameters are ignored unless ``act_func == "situglu"``.
         """
         a = kernel_facing_mx(a)
         c = kernel_facing_mx(c)
@@ -588,11 +635,19 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             c1 = cutlass.Int32(1)
             c0 = cutlass.Int64(0)
             c1_64 = 1
-            if cutlass.const_expr(b_major_mode == OperandMajorMode.K):
-                b_template_stride = (b_stride_size, c1_64, c0)
+            _dn = cute.size(d.shape, mode=[1]) * 2
+            _dk = cute.size(a.shape, mode=[1])
+            _use_static_tmpl = cutlass.const_expr(
+                self.descriptors_prebuilt and self.glu_layout == "gate_then_up" and isinstance(_dn, int) and isinstance(_dk, int)
+            )
+            if cutlass.const_expr(_use_static_tmpl):
+                _bn, _bk, _bl = _dn, _dk, 1
+                _bs = _bk if b_major_mode == OperandMajorMode.K else _bn
+                b_template_stride = (_bs, c1_64, 0) if cutlass.const_expr(b_major_mode == OperandMajorMode.K) else (c1_64, _bs, 0)
             else:
-                b_template_stride = (c1_64, b_stride_size, c0)
-            b_template_layout = cute.make_layout((n, k, c1), stride=b_template_stride)
+                _bn, _bk, _bl = n, k, c1
+                b_template_stride = (b_stride_size, c1_64, c0) if cutlass.const_expr(b_major_mode == OperandMajorMode.K) else (c1_64, b_stride_size, c0)
+            b_template_layout = cute.make_layout((_bn, _bk, _bl), stride=b_template_stride)
             b_ptr_typed = cute.make_ptr(self.b_dtype, b.toint(), AddressSpace.gmem, assumed_align=16)
             b = cute.make_tensor(b_ptr_typed, b_template_layout)
 
@@ -659,15 +714,16 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             self.epi_tile,
         )
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
+        _need_desc_helper = self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt
+        _need_helper = cutlass.const_expr(_need_desc_helper or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
         if cutlass.const_expr(_need_helper):
-            _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
+            _helper_grid_x = self.expert_cnt if cutlass.const_expr(_need_desc_helper) else 1
             _helper_args = (
-                b_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                n if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                k if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                b_stride_size if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int64(0),
-                b_major_mode if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else self.b_major_mode,
+                b_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                n if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                k if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                b_stride_size if cutlass.const_expr(_need_desc_helper) else cutlass.Int64(0),
+                b_major_mode if cutlass.const_expr(_need_desc_helper) else self.b_major_mode,
                 workspace_ptr,
                 tiled_mma,
                 b_smem_layout,
@@ -679,13 +735,21 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # ---- Grid computation via MoE scheduler ----
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DENSE):
             b_n, b_k, b_l = cute.shape(b)
             sched_expert_shape = (self.expert_cnt, cute.size(b_n), cute.size(b_k))
         else:
-            sched_expert_shape = (self.expert_cnt, n, k)
+            sched_n = cute.size(d.shape, mode=[1]) * 2
+            sched_k = cute.size(a.shape, mode=[1])
+            sched_expert_shape = (
+                self.expert_cnt,
+                sched_n if isinstance(sched_n, int) else n,
+                sched_k if isinstance(sched_k, int) else k,
+            )
 
         if cutlass.const_expr(self.use_streaming_signal_sched):
             sched_params = MoEInputBlockSignalSchedulerParams(
@@ -778,6 +842,11 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             self.epi_tile,
             self.sched_params,
             linear_offset,
+            geglu_alpha,
+            glu_clamp_max,
+            glu_clamp_min,
+            situ_beta1,
+            situ_beta2,
             Int32(0) if self.use_streaming_signal_sched else None,
         ).launch(
             grid=grid,
@@ -850,15 +919,24 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
     @cute.jit
-    def geglu_act(self, tCompute: cute.Tensor, acc_vec_up: cute.Tensor, acc_vec_gate: cute.Tensor, mProb: cute.Tensor, linear_offset: cutlass.Float32 = 1.0):
+    def geglu_act(
+        self,
+        tCompute: cute.Tensor,
+        acc_vec_up: cute.Tensor,
+        acc_vec_gate: cute.Tensor,
+        mProb: cute.Tensor,
+        linear_offset: cutlass.Float32 = 1.0,
+        alpha: cutlass.Float32 = 1.702,
+    ):
         if cutlass.const_expr(self.vectorized_f32):
             # GeGlu Packed Version
             LOG2_E = cutlass.Float32(1.4426950408889634)
+            alpha2 = (alpha, alpha)
             for i in cutlass.range_constexpr(0, cute.size(tCompute), 2):
 
                 scaled_gate_0, scaled_gate_1 = cute.arch.mul_packed_f32x2(
                     (acc_vec_gate[i], acc_vec_gate[i + 1]),
-                    (1.702, 1.702),
+                    alpha2,
                     rnd="rn",
                     ftz=False,
                 )
@@ -922,7 +1000,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         else:
             # GeGlu Unpacked Version
             for i in cutlass.range_constexpr(cute.size(tCompute)):
-                tCompute[i] = (acc_vec_up[i] + linear_offset) * silu_f32_geglu_scaled(acc_vec_gate[i], fastmath=True)
+                tCompute[i] = (acc_vec_up[i] + linear_offset) * silu_f32_scaled(acc_vec_gate[i], alpha=alpha, fastmath=True)
                 tCompute[i] = tCompute[i] * mProb
 
     @cute.jit
@@ -982,6 +1060,32 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 tCompute[i] = acc_vec_up[i] * silu_f32(acc_vec_gate[i], fastmath=True)
                 tCompute[i] = tCompute[i] * mProb
 
+    @cute.jit
+    def situglu_act(
+        self,
+        tCompute: cute.Tensor,
+        acc_vec_up: cute.Tensor,
+        acc_vec_gate: cute.Tensor,
+        mProb: cute.Tensor,
+        beta1: cutlass.Float32,
+        beta2: cutlass.Float32,
+    ):
+        beta1_rcp = cutlass.Float32(1.0 / self.situ_beta1)
+        beta2_rcp = cute.arch.rcp_approx(beta2)
+        beta_product = beta1 * beta2
+        for i in cutlass.range_constexpr(cute.size(tCompute)):
+            gate = acc_vec_gate[i]
+            up = acc_vec_up[i]
+            gate_tanh = cute.math.tanh(gate * beta1_rcp, fastmath=True)
+            up_tanh = cute.math.tanh(up * beta2_rcp, fastmath=True)
+            if cutlass.const_expr(self.situ_beta1 == 4.0):
+                # For a = tanh(gate / 4), sigmoid(gate) = 1/2 + a / (1 + a^2).
+                sigmoid = cutlass.Float32(0.5) + gate_tanh * cute.arch.rcp_approx(cutlass.Float32(1.0) + gate_tanh * gate_tanh)
+            else:
+                sigmoid = cute.arch.rcp_approx(cutlass.Float32(1.0) + cute.math.exp(-gate, fastmath=True))
+            tCompute[i] = beta_product * gate_tanh * sigmoid * up_tanh
+            tCompute[i] = tCompute[i] * mProb
+
     # GPU device kernel
     @cute.kernel
     def kernel(
@@ -1009,6 +1113,11 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         epi_tile: cute.Tile,
         sched_params: Union[MoESchedulerParams, MoEInputBlockSignalSchedulerParams],
         linear_offset: cutlass.Float32 = 0.0,
+        geglu_alpha: cutlass.Float32 = 1.702,
+        glu_clamp_max: cutlass.Float32 = 7.0,
+        glu_clamp_min: cutlass.Float32 = -7.0,
+        situ_beta1: cutlass.Float32 = 4.0,
+        situ_beta2: cutlass.Float32 = 25.0,
         release_zero_arg: Optional[Int32] = None,
     ):
         """
@@ -1019,7 +1128,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         """
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
-        if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
+        if cutlass.const_expr(self.pdl_release_at_entry):
             cute.arch.griddepcontrol_launch_dependents()
 
         #
@@ -1107,6 +1216,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 rows_alignment=self.FIX_PAD_SIZE,
                 release_zero=release_zero(release_zero_arg),
                 device_layout=self.device_layout,
+                release_after_last_claim=self.pdl_release_after_last_claim,
             )
         else:
             scheduler = MoEPersistentTileScheduler.create(
@@ -1560,11 +1670,20 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                     gBias_tile = gBias_nl[(None, mma_n_coord, expert_idx)]
                     tBs_gBias = thr_bias_g2s.partition_S(gBias_tile)
 
-                    # Predicate: check if this thread's chunk is within N
-                    tBpBias[0] = mma_n_coord * self.mma_tiler[1] + cute.arch.lane_idx() * bias_elems_per_thread < bias_n_total
-
                     bias_pipeline.producer_acquire(bias_producer_state)
-                    cute.copy(bias_g2s_tiled, tBs_gBias[(None, 0)], tBs_sBias[(None, 0, bias_producer_state.index)], pred=tBpBias)
+                    # One warp-wide copy moves 32 * bias_elems_per_thread columns (256 for 16-bit
+                    # bias, 128 for fp32); repeat it until the tile's N extent is covered.
+                    for rep in cutlass.range_constexpr(cute.size(tBs_gBias, mode=[1])):
+                        bias_col = (rep * self.threads_per_warp + cute.arch.lane_idx()) * bias_elems_per_thread
+                        tBpBias[0] = mma_n_coord * self.mma_tiler[1] + bias_col < bias_n_total
+                        if cutlass.const_expr((rep + 1) * self.threads_per_warp * bias_elems_per_thread <= self.mma_tiler[1]):
+                            cute.copy(bias_g2s_tiled, tBs_gBias[(None, rep)], tBs_sBias[(None, rep, bias_producer_state.index)], pred=tBpBias)
+                        else:
+                            # The last copy overhangs a narrow tile. Lanes past the tile must not copy at all:
+                            # with a false predicate cp.async still writes zeros, which would land in the
+                            # other stage or past the bias buffer.
+                            if bias_col < self.mma_tiler[1]:
+                                cute.copy(bias_g2s_tiled, tBs_gBias[(None, rep)], tBs_sBias[(None, rep, bias_producer_state.index)], pred=tBpBias)
                     bias_pipeline.producer_commit(bias_producer_state)
                     bias_producer_state.advance()
 
@@ -1832,22 +1951,22 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                         )
 
                     if cutlass.const_expr(self.act_func == "geglu"):
-                        geglu_max_val = cutlass.Float32(7.0)
-                        geglu_min_val = cutlass.Float32(-7.0)
                         for i in cutlass.range_constexpr(cute.size(tTR_rAcc_up)):
-                            tTR_rAcc_gate[i] = fmin(tTR_rAcc_gate[i], geglu_max_val)
-                            tTR_rAcc_up[i] = fmin(tTR_rAcc_up[i], geglu_max_val)
-                            tTR_rAcc_up[i] = fmax(tTR_rAcc_up[i], geglu_min_val)
+                            tTR_rAcc_gate[i] = fmin(tTR_rAcc_gate[i], glu_clamp_max)
+                            tTR_rAcc_up[i] = fmin(tTR_rAcc_up[i], glu_clamp_max)
+                            tTR_rAcc_up[i] = fmax(tTR_rAcc_up[i], glu_clamp_min)
 
                     acc_vec_gate = tTR_rAcc_gate.load()
                     acc_vec_up = tTR_rAcc_up.load()
 
-                    # SwiGlu or GeGLU
+                    # SwiGlu, GeGLU, or SiTU-GLU
                     tCompute = cute.make_rmem_tensor(acc_vec_gate.shape, self.acc_dtype)
                     if cutlass.const_expr(self.act_func == "geglu"):
-                        self.geglu_act(tCompute, acc_vec_up, acc_vec_gate, mProb, linear_offset)
+                        self.geglu_act(tCompute, acc_vec_up, acc_vec_gate, mProb, linear_offset, geglu_alpha)
                     elif cutlass.const_expr(self.act_func == "swiglu"):
                         self.swiglu_act(tCompute, acc_vec_up, acc_vec_gate, mProb)
+                    elif cutlass.const_expr(self.act_func == "situglu"):
+                        self.situglu_act(tCompute, acc_vec_up, acc_vec_gate, mProb, situ_beta1, situ_beta2)
 
                     #
                     # Convert to D type
@@ -1920,7 +2039,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,

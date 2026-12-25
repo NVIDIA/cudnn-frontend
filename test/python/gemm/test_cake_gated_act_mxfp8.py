@@ -14,18 +14,21 @@ from cudnn.gemm.cake.gated_act_mxfp8 import GatedActMxfp8Plan, _geometry, _outpu
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("shape", [(0, 256), (128, 128), (127, 256), (128, 257), (128,), (2**24, 256), (True, 256)])
 def test_reject_geometry(shape):
     with pytest.raises(ValueError):
         _geometry(shape, True, False)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("orientations", [(False, False), (1, False), (True, None)])
 def test_reject_orientations(orientations):
     with pytest.raises(ValueError):
         _geometry((128, 256), *orientations)
 
 
+@pytest.mark.cpu_only_test
 def test_vendor_files_match_pin():
     root = Path(__file__).resolve().parents[3] / "python/cudnn/_cake/_vendor"
     record = json.loads((root / "VENDORED_GATED_ACT_MXFP8.json").read_text())
@@ -33,6 +36,7 @@ def test_vendor_files_match_pin():
         assert hashlib.sha256((root / "cake_gated_act_mxfp8_backend" / name).read_bytes()).hexdigest() == digest, name
 
 
+@pytest.mark.cpu_only_test
 def test_invalid_outputs_fail_before_launch():
     torch = pytest.importorskip("torch")
     pytest.importorskip("tvm_ffi")

@@ -291,7 +291,7 @@ FlashMLA head64 and small-top-k head128 Prefill kernels, pinned to commit
 b7643bd54521f563b839b98289b5cd048c062ba2:
 
 - python/cudnn/deepseek_sparse_attention/sparse_attention_forward/dsa_fwd_sm100_head64.py
-- python/cudnn/deepseek_sparse_attention/sparse_attention_forward/dsa_fwd_sm100_head128_small_topk.py
+- python/cudnn/deepseek_sparse_attention/sparse_attention_forward/dsa_fwd_sm100_head128.py
 
 The SM90 sparse-prefill CuTe DSL kernel is adapted primarily from FlashMLA's
 Hopper sparse-prefill implementation, pinned to commit
@@ -404,6 +404,44 @@ The BF16 input generator in test/python/gemm/batch_invariant/test_flashinfer_int
 adapts adv_bf16 from tests/gemm/test_batch_invariant_mm_bf16.py at the same
 revision. The fixture selects the device to which the generated inputs are copied.
 
+The BF16, per-tensor FP8 and FP4 routed expert FFNs in python/cudnn/moe/batch_invariant/
+adapt Apache-2.0 sources from FlashInfer at commit b3ebfaa02b87d09064aadbd7327ad9ce665dcf94.
+The routing, permutation, grouped GEMMs, schedules, quantized epilogues and numerical
+specifications come from flashinfer/fused_moe/batch_invariant/ and flashinfer/gemm/batch_invariant/.
+The cuDNN Frontend port uses its own kernel compilation and quantization APIs. The
+models and cases in test/python/moe/cutedsl/lean/ come from flashinfer/batch_invariant/lean/.
+
+The mxfp4_bf16 (W4A16) routed expert FFN in python/cudnn/moe/batch_invariant/
+adapts Apache-2.0 sources from FlashInfer at commit 578472bf43782d7a7fabd153d2af579192456d90.
+The packed weight preparation, grouped GEMM and numerical specification derive from
+flashinfer/fused_moe/batch_invariant/{api_w4a16.py,blocks/swap_w4a16.py,spec_w4a16.py}.
+The W4A16 Lean model and cases in test/python/moe/cutedsl/lean/RoutedMoE/ adapt
+flashinfer/batch_invariant/lean/BIKernels/{MoEW4a16.lean,MoEW4a16Cases.lean}.
+
+The MegaMoE snapshot in python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/
+includes FlashInfer contributions via cutedsl_megamoe (see VENDOR.md in that
+directory for the revision). The arithmetic in helpers/bi_arithmetic/ and
+kernel_src/blackwell/inference/w4a16/decoder_nvfp4.py retain Apache-2.0.
+The files epilogue.py, mainloop.py, megamoe_kernel.py, tmem_epilogue.py
+and token_comm.py in that W4A16 directory and the workspace layout in
+_deps/pre_unification/common/workspace.py retain BSD-3-Clause (entry 3).
+Copyright (c) 2026 FlashInfer contributors.
+
+The batch-invariant recurrent Kimi Delta Attention (class kda.bf16.c16) in
+python/cudnn/linear_attention/batch_invariant/kda/ adapts sources from FlashInfer at
+commit 2cc98cb7b: the persistent BT=16 engine prefill kernel and MMA reference in
+prefill_bt16.py derive from flashinfer/kda_kernels/kda_chunked_bt16.py (which carries
+NVIDIA's BSD-3-Clause notice, retained in the derived file), while api.py, pool.py,
+spec.py, step_kernel.py, settle_kernel.py, cute_ext.py, and ptx.py adapt Apache-2.0
+sources from flashinfer/batch_invariant/kda/. The Lean 4 model, case generator, and
+tests in test/python/linear_attention/batch_invariant/ adapt
+flashinfer/batch_invariant/lean/BIKernels/Kda.lean, KdaMain.lean,
+flashinfer/batch_invariant/kda/lean_cases.py, and tests/kda/test_batch_invariant_*.py.
+The cuDNN Frontend port compiles and caches all five CuTe-DSL kernels via
+cudnn.frost.compiled_cache, orders entry-owned device buffers via cudnn.frost.init_order,
+binds shared-memory stage-release barriers via cudnn.frost.tile_dsl.consume.consume_then_arrive,
+and routes subset named barriers through named_barrier_sync_unaligned.
+
 The FP8 split-K projection kernel for decode rows in
 python/cudnn/gemm/frost/projection_decode/kernel/fp8_projection_decode_e4m3.py
 is derived from FlashInfer's cluster split-K dense GEMM kernel
@@ -429,6 +467,32 @@ TensorRT-LLM; the derived file retains that notice. The port replaces the store 
 product by an epilogue that applies SiLU(gate) x up and writes packed FP4 codes with
 E4M3 block scales, stages the first weight tiles before the dependent-launch wait, and
 adds the host entry with its typed declines.
+
+The fused NVFP4 quantize-dequantize kernels in
+python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py adapt vectorized load, FP4
+conversion, and Four Over Six structure from FlashInfer's CuTe DSL NVFP4
+quantizer (https://github.com/flashinfer-ai/flashinfer/pull/3448), together
+with the register-resident QDQ implementation from radixark/miles
+(miles/kernels/quant/nvfp4_qdq.py, https://github.com/radixark/miles/pull/2864
+and https://github.com/radixark/miles/pull/5206, Apache-2.0). The file retains
+its upstream Apache-2.0 notice.
+
+The batch-invariant Gated Delta Net forward operator (class gdn.bf16.c64) in
+python/cudnn/linear_attention/batch_invariant/gdn/ and its Lean model and tests in
+test/python/linear_attention/batch_invariant/gdn/ adapt sources from FlashInfer at
+commit 2cc98cb7b7922e545b55287be5601da4491cea88 (plus flashinfer-ai/flashinfer#10659):
+the Apache-2.0 specification, step/span/stash kernels, inline-PTX and scalar arithmetic
+primitives, Q/K L2 normalization, pool orchestration and train-state export from
+flashinfer/batch_invariant/gdn/ and flashinfer/gdn_kernels/qk_l2norm.py, the Lean 4
+model and conformance runner from flashinfer/batch_invariant/lean/, and the BSD-3-Clause
+chunk-64 GDN prefill kernel and tile scheduler from
+flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py,
+gated_delta_net_chunked_sm107.py and gated_delta_net_tile_scheduler.py (whose BSD-3-Clause
+terms match entry 3). Each derived file retains its upstream copyright and license notice.
+The cuDNN Frontend port compiles and caches all kernels via cudnn.frost.compiled_cache
+with symbolic fake tensors, orders cross-stream pool initialization via
+cudnn.frost.init_order, fixes the divergent TMEM subset barrier and pipeline tail wait,
+and adds Rule 11 consume_then_arrive stage-release ordering.
 
 FlashInfer's NOTICE:
 
@@ -483,3 +547,43 @@ The port contains no code from Mixture-of-Kittens' ThunderKittens dependency.
 Copyright 2026 Cursor Research
 
 License: Apache License 2.0 (same text as this repository's LICENSE.txt)
+
+-------------------------------------------------------------------------------
+15. cuLA (inclusionAI/cuLA)
+    https://github.com/inclusionAI/cuLA/tree/8ceeabdedbac76700c339a80e51b7ad9eb40cc3f
+
+The host helpers _layout.py, _metadata.py, _planner.py, _routing.py and
+_windows.py under python/cudnn/csa/selection_cp/ adapt cuLA's packed THD
+layouts, row redistribution and causal selection windows. The training
+example in benchmark/csa/selection_cp_training.py adapts the upstream
+benchmarks/bench_full_csa_cp.py example.
+
+Copyright 2025-2026 Ant Group Co., Ltd.
+
+License: Apache License 2.0 (same text as this repository's LICENSE.txt)
+
+-------------------------------------------------------------------------------
+16. ASpec (inclusionAI/ASpec)
+    https://github.com/inclusionAI/ASpec
+
+The virtual-row GQA backward layout helpers and backward kernel folding paths in
+the following Flex Attention files adapt ASpec's CuTe DSL GQA backward
+implementation under aspec/kernels/cutedsl/cudnn_gqa/, pinned to commit
+80a780b6b47682abf69cbed4f23db1193ee322c9:
+
+- python/cudnn/flex_attention/kernels/common/pack_gqa.py (from helpers.py)
+- python/cudnn/flex_attention/kernels/common/backward_preprocess.py (from preprocess.py)
+- python/cudnn/flex_attention/kernels/common/backward_postprocess.py (from postprocess.py)
+- python/cudnn/flex_attention/kernels/sm100/bwd/backward.py (from backward.py)
+- python/cudnn/flex_attention/kernels/sm90/bwd/backward.py (from backward_sm90.py)
+
+Those files retain their pre-existing BSD-3-Clause notices and the upstream
+ASpec attribution ('ASpec modifications Copyright (c) 2026 Ant Group Co., Ltd.')
+in their file headers. The cuDNN Frontend port generalizes the fixed group size
+(GROUP = 4) to arbitrary power-of-two group sizes dividing tile_m and integrates
+virtual-row folding directly into MaskPlan and FlexAttentionBwd.
+
+Copyright (c) 2026 Ant Group Co., Ltd.
+
+License: Apache License 2.0 (same text as this repository's LICENSE.txt);
+pre-existing kernel code retains BSD-3-Clause terms (see entry 2).

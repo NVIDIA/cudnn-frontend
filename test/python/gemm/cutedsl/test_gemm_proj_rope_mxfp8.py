@@ -152,6 +152,7 @@ def test_mxfp8in_check_support_rejects_bf16_code(request):
         obj.check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wrapper_rejects_dtype_mismatch_and_missing_scales():
     """The dispatch wrapper's dtype-agreement and scale-presence contracts (no SM100 needed --
@@ -187,6 +188,7 @@ def test_wrapper_rejects_dtype_mismatch_and_missing_scales():
 # ======================================================================================
 # PyTorch reference oracle (no SM100 kernel required)
 # ======================================================================================
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 @pytest.mark.parametrize("tokens", [128, 256])

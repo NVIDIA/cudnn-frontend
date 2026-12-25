@@ -122,8 +122,8 @@ def _softmax(
         dstat = cutlass.Float32(delta[batch, head, q_safe])
         val = cutlass.Float32(0.0)
         if valid:
-            val = cute.math.exp2((scores[i] * s_scale - stat) * cutlass.Float32(LOG2E), fastmath=True) * p_scale
-        probs.append(val)
+            val = cute.math.exp2((scores[i] * s_scale - stat) * cutlass.Float32(LOG2E), fastmath=True)
+        probs.append(val * p_scale)
         derivs.append((dp[i] * dp_scale - dstat * delta_scale) * val)
     _store_chunks(slab, DS, row, _pack_fp8(derivs, FP8), group * 4, 4)
     if cutlass.const_expr(not dq):
@@ -201,7 +201,7 @@ def kernel(
     tmem = slot.load()
     descale_q, descale_k, descale_v, descale_s, scale_s, descale_do, descale_dp, scale_g, scale_v, scale_dp = tuple(_scalar(s) for s in scales)
     s_scale = scale * descale_q * descale_k
-    delta_scale = scale * descale_s * scale_dp
+    delta_scale = scale * scale_dp
     dp_scale = delta_scale * descale_v * descale_do
     am = opaque_f32_zero()
     phase, math_phase, live = cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)
@@ -257,7 +257,7 @@ def kernel(
         nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem, cutlass.Float32), cutlass.Int32(TMEM_COLS), group=nvvm.CTAGroup.CTA_1)
 
 
-kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

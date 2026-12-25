@@ -11,6 +11,14 @@ SM100_TEMPLATE_TAG = "sdpa_bwd_sm100_d256_main"
 SM107_TEMPLATE_TAG = "sdpa_bwd_sm107_main_2x2"
 
 
+SM107_ENVELOPE = "sdpa_bwd_sm107_d256_envelope"
+
+
 def sm100_head_pair_envelope(d_qk: int, d_v: int) -> bool:
-    """Pairs below (256, 256) that compute on the D256 geometry with real-width tensor maps."""
-    return (d_qk, d_v) != (256, 256) and d_v % 8 == 0 and 8 <= d_v <= d_qk <= 256 and d_qk % 8 == 0
+    """Pairs below (256, 256), in either order, that compute on the D256 geometry with real-width tensor maps."""
+    return (d_qk, d_v) != (256, 256) and d_v % 8 == 0 and 8 <= d_v <= 256 and 8 <= d_qk <= 256 and d_qk % 8 == 0
+
+
+def sm107_head_pair_envelope(d_qk: int, d_v: int) -> bool:
+    """The SM100 envelope pairs without (192, 128), which has its own body on the cc 10.7 line."""
+    return sm100_head_pair_envelope(d_qk, d_v) and (d_qk, d_v) != (192, 128)

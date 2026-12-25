@@ -124,7 +124,7 @@ def compute_ref_backward(q_fp8, q_t_fp8, k_fp8, k_t_fp8, v_fp8, o_f16, dO_f16, d
                          sf_q_ref, sf_q_t_ref, sf_k_ref, sf_k_t_ref, sf_v_ref, sf_dO_ref, sf_dO_t_ref,
                          torch_itype=torch.float8_e4m3fn, torch_otype=torch.bfloat16,
                          left_bound=None, right_bound=None, diag_align=None, sink_token=None,
-                         stats=None, quantize_ds=True, padding=None, delta=None):
+                         stats=None, quantize_ds=True, padding=None, delta=None, quantize_p=True):
     """
     Compute backward pass reference for MXFP8 SDPA.
 
@@ -166,6 +166,10 @@ def compute_ref_backward(q_fp8, q_t_fp8, k_fp8, k_t_fp8, v_fp8, o_f16, dO_f16, d
 
     Anything else is refused (``ValueError``): the policy is numerics-changing and must be
     spelled, never inferred.
+
+    ``quantize_p`` (appended, default True = the E4M3 P into dV): False keeps P in fp32.  With
+    ``quantize_ds=False`` too, this is the same arithmetic with unrounded intermediates: the
+    ``exact`` anchor of ``fp8.assert_lp_grad``'s norm layer.
     """
     b, h_q, s_q, d_qk = q_fp8.shape
     _, h_k, s_kv, _ = k_fp8.shape
@@ -246,9 +250,11 @@ def compute_ref_backward(q_fp8, q_t_fp8, k_fp8, k_t_fp8, v_fp8, o_f16, dO_f16, d
         else:
             p = torch.exp(s_raw * attn_scale - lse).nan_to_num().float()
 
+        # A masked score is -inf: scaled by a negative attn_scale it would read +inf, so masked cells are zeroed on P.
+        p = p.masked_fill(torch.isneginf(s_raw), 0.0)
         if mask.q_row_mask is not None:
             p = p.masked_fill(mask.q_row_mask, 0.0)
-        p_fp8 = (p * 256.0).to(torch_itype).float() * (1.0 / 256.0)
+        p_fp8 = (p * 256.0).to(torch_itype).float() * (1.0 / 256.0) if quantize_p else p
 
         # dO @ V -> dP
         dP = _qk(dO_dq, v_dq[:, :, start:end, :], h_v)

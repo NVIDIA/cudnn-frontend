@@ -130,7 +130,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
           of expert[i] in the padded A tensor.
         - Expert i processes A[padded_offsets[i-1]:padded_offsets[i], :] (with padded_offsets[-1]=0)
 
-    :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry:
+    :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry, producer_is_pdl_primary:
         a streaming input producer of A and SFA; see docs/operations/moe/streaming_signal_contract.md (section 4a).
     :param compact_sfa_sf_warp: ``sfa`` is compact rows ``[M, K / sf_vec_size]`` (MXFP8 E8M0 or NVFP4 scales, as an EP
         dispatch delivers them), not SF atoms; the same option as the SM100 kernels'.  On SM107 there is no SF warp: the
@@ -248,6 +248,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
         glu_layout: str = "interleaved_32",
+        producer_is_pdl_primary: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM GLU kernel.
 
@@ -325,6 +326,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             device_layout=device_layout,
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+            producer_is_pdl_primary=producer_is_pdl_primary,
             # Discrete weights always launch the helper; the dynamic counter reset also needs no scheduler_counter (__call__).
             launches_helper=weight_mode == MoEWeightMode.DISCRETE,
         )
@@ -783,7 +785,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -2606,11 +2608,20 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
 
                     tBs_gBias = thr_bias_g2s.partition_S(gBias_tile)
 
-                    # Predicate: check if this thread's chunk is within N
-                    tBpBias[0] = mma_n_coord * self.mma_tiler[1] + cute.arch.lane_idx() * bias_elems_per_thread < bias_n_total
-
                     bias_pipeline.producer_acquire(bias_producer_state)
-                    cute.copy(bias_g2s_tiled, tBs_gBias[(None, 0)], tBs_sBias[(None, 0, bias_producer_state.index)], pred=tBpBias)
+                    # One warp-wide copy moves 32 * bias_elems_per_thread columns (256 for 16-bit
+                    # bias, 128 for fp32); repeat it until the tile's N extent is covered.
+                    for rep in cutlass.range_constexpr(cute.size(tBs_gBias, mode=[1])):
+                        bias_col = (rep * self.threads_per_warp + cute.arch.lane_idx()) * bias_elems_per_thread
+                        tBpBias[0] = mma_n_coord * self.mma_tiler[1] + bias_col < bias_n_total
+                        if cutlass.const_expr((rep + 1) * self.threads_per_warp * bias_elems_per_thread <= self.mma_tiler[1]):
+                            cute.copy(bias_g2s_tiled, tBs_gBias[(None, rep)], tBs_sBias[(None, rep, bias_producer_state.index)], pred=tBpBias)
+                        else:
+                            # The last copy overhangs a narrow tile. Lanes past the tile must not copy at all:
+                            # with a false predicate cp.async still writes zeros, which would land in the
+                            # other stage or past the bias buffer.
+                            if bias_col < self.mma_tiler[1]:
+                                cute.copy(bias_g2s_tiled, tBs_gBias[(None, rep)], tBs_sBias[(None, rep, bias_producer_state.index)], pred=tBpBias)
                     bias_pipeline.producer_commit(bias_producer_state)
                     bias_producer_state.advance()
 
@@ -3272,7 +3283,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
 
         self.streaming_input_exit(scheduler)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,

@@ -31,6 +31,8 @@ GENERAL_HEAD_TILE_MAX = 256
 SUPPORTED_HEAD_TILE_MAX = 576
 GENERAL_HEAD_TILES = tuple(range(SUPPORTED_HEAD_TILE_MIN, GENERAL_HEAD_TILE_MAX + 1, HEAD_TILE_GRANULE))
 PAGED_D_SHAPES = frozenset((q, v) for q in GENERAL_HEAD_TILES for v in GENERAL_HEAD_TILES) | {(512, 512), (576, 512)}
+# THD queries pack GQA at these widths: the general half tile (D64, D128) and the D256 tile.
+THD_PACK_GQA_SHAPES = frozenset({(64, 64), (128, 128), (256, 256)})
 
 
 def paged_head_dims_supported(d_qk: int, d_v: int, *, d512: bool = False, d576: bool = False) -> bool:
@@ -61,9 +63,13 @@ D576_FLAVOR = (576, 512)
 WIDE_F16_FLAVORS = frozenset({D512_FLAVOR, D576_FLAVOR})
 
 
-def wide_q_smem_frags(flavor: tuple[int, int]) -> int:
-    """Q MMA fragments kept in SMEM by each of the eight wide-head warps."""
-    return 3 if flavor == D576_FLAVOR else 4
+def wide_q_smem_frags(flavor: tuple[int, int], shared_kv: bool = False) -> int:
+    """Q MMA fragments kept in SMEM by each of the eight wide-head warps.
+
+    The shared-K/V D576 tile keeps one more in registers: its second K slot needs the 4 KiB."""
+    if flavor == D576_FLAVOR:
+        return 2 if shared_kv else 3
+    return 4
 
 
 D512_TILE = (64, 32)
@@ -234,7 +240,9 @@ def register_budgets(q_tile: int) -> tuple[int, int]:
 MXFP8_D512_K_SF_STAGE_BYTES = 2 * 32 * (8 + 4)
 
 
-def smem_bytes(d_qk: int, d_v: int, q_tile: int, kv_tile: int, itemsize: int = 2, out_itemsize: Optional[int] = None, mxfp8: bool = False) -> int:
+def smem_bytes(
+    d_qk: int, d_v: int, q_tile: int, kv_tile: int, itemsize: int = 2, out_itemsize: Optional[int] = None, mxfp8: bool = False, shared_kv: bool = False
+) -> int:
     """SMEM the SM120 prefill kernel needs for one specialization.
 
     The general and D=256 kernels alias one K tile (D_QK wide) plus one V
@@ -249,7 +257,8 @@ def smem_bytes(d_qk: int, d_v: int, q_tile: int, kv_tile: int, itemsize: int = 2
     Every d512 envelope shape uses the full 512-wide storage on both sides.
     D576/V512 uses direct Q loads, three resident Q fragments per warp and
     stages O through the drained K/V slab. Both wide half flavors need 98328
-    bytes for their fixed M64/N32 tile.
+    bytes for their fixed M64/N32 tile. ``shared_kv`` sizes the paged D576/V512
+    tile whose V is read from K's slot: two K slots and two resident Q fragments.
     The FP8 D512 flavor keeps Q in registers and uses a 64-key tile, so its
     extra storage is the score exchange plus the three TMA barriers.
     MXFP8 (``mxfp8``) adds one 128-row K scale-factor tile and one V
@@ -276,13 +285,13 @@ def smem_bytes(d_qk: int, d_v: int, q_tile: int, kv_tile: int, itemsize: int = 2
     flavor = pick_flavor(d_qk, d_v, fp8=itemsize == 1)
     if flavor in WIDE_F16_FLAVORS:
         d_qk, d_v = flavor
-    kv_or_o = max(kv_tile * (d_qk + d_v) * itemsize, q_tile * d_v * (itemsize if out_itemsize is None else out_itemsize))
+    kv_or_o = max(kv_tile * (d_qk * 2 if shared_kv else d_qk + d_v) * itemsize, q_tile * d_v * (itemsize if out_itemsize is None else out_itemsize))
     q_resident = 0
     exchange = 0
     if flavor == D256_FLAVOR:
         q_resident = q_tile * (flavor[0] // 2) * itemsize
     elif flavor in WIDE_F16_FLAVORS:
-        q_resident = 8 * wide_q_smem_frags(flavor) * 32 * 4 * 4 if itemsize == 2 else 0
+        q_resident = 8 * wide_q_smem_frags(flavor, shared_kv) * 32 * 4 * 4 if itemsize == 2 else 0
         exchange = q_tile * kv_tile * 4 * 2
     barrier_bytes = 24 if flavor in WIDE_F16_FLAVORS else 16
     scale_factors = 0
@@ -350,6 +359,7 @@ def validate_params(
     allow_paged: bool = False,
     allow_paged_split: bool = False,
     allow_paged_thd: bool = False,
+    allow_thd_split: bool = False,
 ) -> None:
     """Validate the SM120 template specialization.
 
@@ -362,7 +372,8 @@ def validate_params(
     widened right band for templates that do not plumb one. ``decode_tile``
     names the decode tile (sm120/decode_f16_key_group/kernel.py), which takes the
     ``DECODE_Q_TILES`` at its stage-width KV tile; every other template is
-    built for the ``SEQ_Q_TILES``.
+    built for the ``SEQ_Q_TILES``. ``allow_thd_split`` names the half general
+    tile, whose THD split writes compact per-token partials for the packed combine.
     """
 
     if params.dtype_kv != -1:
@@ -378,8 +389,8 @@ def validate_params(
             raise ValueError("SM120 paged KV requires a positive page size divisible by 8")
         if params.thd_varlen and not allow_paged_thd:
             raise NotImplementedError("SM120 THD queries over paged KV require the half general tile")
-        if params.split_kv != 1 and not (decode_tile or allow_paged_split):
-            raise NotImplementedError("SM120 paged KV split requires a decode, D512/D576 or FP8 general tile")
+        if params.split_kv != 1 and not (decode_tile or allow_paged_split or (allow_thd_split and params.thd_varlen)):
+            raise NotImplementedError("SM120 paged KV split requires a decode, D512/D576, FP8 general or FP16/BF16 general tile")
 
     if params.dtype_qkv not in allowed_dtypes:
         raise ValueError(f"SM120 SDPA: dtype_qkv must be one of {allowed_dtypes}; got {params.dtype_qkv}")
@@ -389,8 +400,8 @@ def validate_params(
         raise ValueError(f"SM120 SDPA: split_kv must be >= 1 (1 = KV-split off); got {params.split_kv}")
     if params.split_kv > 1:
         # Each of these would need extra machinery in the combine pass.
-        if params.thd_varlen:
-            raise ValueError("SM120 SDPA: split_kv > 1 is dense-only (THD packs its own flat grid)")
+        if params.thd_varlen and not allow_thd_split:
+            raise ValueError("SM120 SDPA: split_kv > 1 over THD queries is served by the half general tile only")
         if params.has_sink and params.dtype_qkv not in (DTYPE_BF16, DTYPE_FP16):
             # The half templates write sink-free partials and the combine folds
             # the sink once; the FP8 templates fold it in their epilogue, so
@@ -428,5 +439,3 @@ def validate_params(
             raise ValueError("SM120 SDPA: thd_varlen requires seq_kv_lens_present (the THD metadata tensor)")
         if params.seq_q_lens_present:
             raise ValueError("SM120 SDPA: seq_q_lens_present is dense-only (THD carries per-sequence Q lengths via cu_seqlens)")
-    if params.pack_gqa and params.thd_varlen:
-        raise ValueError("SM120 SDPA: pack_gqa is not supported with thd_varlen")

@@ -53,6 +53,7 @@ _TWO_WARPGROUP_KERNELS = (
 _TILE_GATE_KERNELS = ("sm107/d192_fp8_multi_q/kernel.py", "sm107/d192_mxfp8_multi_q/kernel.py")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kernel", _TWO_WARPGROUP_KERNELS)
 def test_softmax_top_of_tile_wait_is_on_the_warpgroups_own_o_slot(kernel):
     src = open(os.path.join(_KERNELS, kernel)).read()
@@ -267,6 +268,8 @@ def test_d512_swa_waits_for_both_output_slices(tmp_path, layout):
     assert proc.returncode == 0 and "D512_DELAYED_SOFTMAX_PASS" in proc.stdout, f"rc={proc.returncode}\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_scheduler_and_credit_target_select_the_same_layouts():
     """A local scheduler cannot wait for credits routed only to the CLC leader.
 
@@ -319,6 +322,8 @@ def test_scheduler_and_credit_target_select_the_same_layouts():
     assert scanned, "no common CLC callers were checked"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("cga_size", [1, 2, 4])
 @pytest.mark.parametrize("predicated", [False, True])
 def test_leader_credit_honors_the_lowering_choice(cga_size, predicated):

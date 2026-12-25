@@ -371,6 +371,7 @@ def _thd_adapter(cls=None, b=2, h=2, s_max=256, dt=torch.bfloat16, **kw):
     return _adapter(SdpaBwdDslSm107 if cls is None else cls, b=b, hq=h, sq=s_max, skv=s_max, dt=dt, thd=True, **kw)
 
 
+@pytest.mark.cpu_only_test
 def test_thd_requires_declared_totals():
     """THD without ``max_total_seq_len_*`` is DECLINED, not silently mis-sized: the kv-blocked workspace's row count, delta's
     row stride and the GQA partials are fixed at build time from the packed token capacity; undeclared, that capacity
@@ -380,6 +381,7 @@ def test_thd_requires_declared_totals():
     assert _thd_adapter(max_total_seq_len_q=400, max_total_seq_len_kv=400).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_thd_refuses_the_dense_length_flags_and_the_quantized_rows(monkeypatch):
     """THD carries its lengths in the metadata buffer: ``seq_kv_lens_present`` / ``seq_q_lens_present`` with THD are refused
     (two sources of truth drift apart) -- a ValueError naming the reason, before anything compiles.  Both quantized adapters ACCEPT
@@ -404,6 +406,7 @@ def test_thd_refuses_the_dense_length_flags_and_the_quantized_rows(monkeypatch):
         _thd_mx_adapter(seq_kv_lens_present=True, **totals).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_thd_plan_facts_are_in_the_adapter_constructors_own_signature():
     """The engines' lowering forwards a plan-time fact to the adapter only when it appears in the constructor's OWN signature
     (``lower_dsl_bwd`` filters by ``inspect.signature(adapter_cls.__init__)``; a bare ``**kwargs`` hides the base constructor's
@@ -449,6 +452,7 @@ def _spec_without_compiling(monkeypatch, api, builder, entry_name, frames=None):
     return builder(api, mod, mod, mod), calls
 
 
+@pytest.mark.cpu_only_test
 def test_thd_serves_the_external_delta():
     """The externally computed delta (``SdpaBwdDslSm107(external_delta=True)``) is SERVED under THD: the plan fact passes
     ``check_support`` with the declared totals; its contract is the PACKED head-major ``[1, H_q, ceil128(T_q)]`` fp32 layout the THD
@@ -491,6 +495,7 @@ def test_thd_serves_the_external_delta():
         ext._check_external_delta(torch.zeros(2, h, 256))  # the DENSE (B, H_q, S_q_pad) shape of this envelope: not the packed contract
 
 
+@pytest.mark.cpu_only_test
 def test_thd_external_delta_host_view_is_the_carved_geometry():
     """The THD hosts view a caller's delta from two ``config`` entries -- ``prepared_host._thd_delta_geometry(h, t_q)`` with
     ``(h, t_q) = (config[1], config[4]) = (H_q, the token capacity)`` -- and that view must be EXACTLY the geometry of the region the
@@ -687,6 +692,7 @@ def test_thd_external_delta_is_the_appended_native_slot(monkeypatch):
         bind(ext, dict(facts, delta=None), ws.data_ptr(), 17)
 
 
+@pytest.mark.cpu_only_test
 def test_thd_execute_requires_both_lengths(monkeypatch):
     """A THD plan's execute needs ``seq_q_lens`` AND ``seq_kv_lens`` (the setup launch builds the metadata from them) -- refused
     typed before compile."""
@@ -1076,6 +1082,7 @@ def test_reject_thd_without_declared_totals(monkeypatch):
     assert reason is not None and "max_total_seq_len" in reason
 
 
+@pytest.mark.cpu_only_test
 def test_reject_thd_on_the_quantized_rows(monkeypatch):
     """Both quantized rows CLAIM THD now, with declared totals (``test_sdpa_bwd_thd_fp8_sm107.py`` / ``test_sdpa_bwd_thd_mxfp8_sm107.py``;
     inverted, in two waves, from the declines this pin used to hold) -- and both keep ``padded`` and ``cu_seq_len`` False: the rows
@@ -1086,6 +1093,17 @@ def test_reject_thd_on_the_quantized_rows(monkeypatch):
         c = next(s for s in ENGINE_SPECS if s.name == name).capabilities
         assert c.thd and c.thd_declared_totals, f"{name} serves THD with declared packed totals"
         assert not c.padded and not c.cu_seq_len, name
+
+
+@pytest.mark.cpu_only_test
+def test_fp8_thd_declines_a_non_positive_scale():
+    """The FP8 THD chain launches with the positive-scale validator, so the row declines a constant scale <= 0 on a THD
+    graph (and its runtime-scale plans, probed at -1, refuse such a value before launch)."""
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS
+
+    check = next(s for s in ENGINE_SPECS if s.name == "sdpa_bwd_sm107_fp8").capabilities.declaration_check
+    for scale in (0.0, -0.125, -1.0):
+        assert "positive attn_scale" in (check(SimpleNamespace(thd=True, scale=scale), None) or ""), scale
 
 
 @_requires_cuda_device
@@ -1336,6 +1354,7 @@ _THD_BAND_GEOMETRIES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("tk", (64,), ids=("bf16-k64",))
 def test_stage3_thd_band_arithmetic(tk):
     """The THD K-trim's contract on ~28 per-sequence geometries, no GPU: for EVERY cluster M tile of both GEMMs whose output rows
@@ -1411,6 +1430,8 @@ def test_stage3_thd_band_arithmetic(tk):
         assert _stage3_thd_needs_zero_fill(causal, window, gran, trim=True, cgrp_tile_m=512) == bool(causal or window is not None)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_stage3_thd_arm_is_gated_and_the_records_carry_no_constant_shift():
     """Source + rendering pins for the THD trim: the template keys every line of it on ``_THD_TRIM`` (THD with a trimmed mode), the
     dense and the untrimmed-THD renderings keep their statements, the epilogue's store select follows the per-tile K range, and
@@ -1458,6 +1479,7 @@ def test_stage3_thd_arm_is_gated_and_the_records_carry_no_constant_shift():
         validate_matmul_params(MatmulTemplateParams(a_is_m_major=False, causal_mode=CAUSAL_K_NONE, thd_causal_bottom_right=True, **common))
 
 
+@pytest.mark.cpu_only_test
 def test_thd_zero_fill_rule_follows_the_trim(monkeypatch):
     """The THD workspace is zero-filled per execute ONLY for the untrimmed twin (``STAGE3_CAUSAL_TRIM = False``) and the wide-tile
     twin; every served mask arm runs trimmed over whatever the workspace held.  The adapter's THD records flip with the constant

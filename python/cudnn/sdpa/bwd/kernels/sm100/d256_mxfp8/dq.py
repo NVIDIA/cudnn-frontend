@@ -113,10 +113,23 @@ class BlackwellFmhaBackwardDQ256:
         is_persistent: bool = False,
         online_ds_scale: bool = True,
         store_num_bits_per_copy: int | None = None,
+        pertensor: bool = False,
     ):
+        # Per-tensor FP8: see BlackwellFmhaBackwardDKDV256.
+        if pertensor and online_ds_scale:
+            raise ValueError("per-tensor FP8 quantizes dS with scale_dP, not an online block scale")
+        self.pertensor = bool(pertensor)
+        self.block_scaled = not self.pertensor
         self._setup_specialization(element_dtype, acc_dtype)
         self._setup_mma_tilers(mma_tiler)
         self._setup_warp_topology_and_barriers(varlen, mask_type, is_persistent, online_ds_scale, store_num_bits_per_copy)
+
+    def _tiled_mma(self, a_major, b_major, tiler_mn, a_source):
+        if self.block_scaled:
+            return sm100_utils.make_blockscaled_trivial_tiled_mma(
+                LOW_PRECISION_TYPE, LOW_PRECISION_TYPE, a_major, b_major, self.sf_dtype, self.sf_vec_size, self.cta_group, tiler_mn, a_source
+            )
+        return sm100_utils.make_trivial_tiled_mma(LOW_PRECISION_TYPE, LOW_PRECISION_TYPE, a_major, b_major, self.acc_dtype, self.cta_group, tiler_mn, a_source)
 
     def _setup_specialization(self, element_dtype, acc_dtype):
         """Set fixed instruction, cluster, and numeric-type policy."""
@@ -355,7 +368,12 @@ class BlackwellFmhaBackwardDQ256:
         workspace: cute.Tensor,
         stream: cuda.CUstream,
         skip_sum_odo: bool = False,
+        scales: Optional[tuple] = None,
+        amaxes: tuple = (None, None, None, None),
     ):
+        # Per-tensor mode: see BlackwellFmhaBackwardDKDV256.__call__; this kernel writes dQ.
+        if cutlass.const_expr(self.pertensor and scales is None):
+            raise ValueError("per-tensor FP8 needs its scalar scales")
         q_seq_max, k_seq_max, d, hb = problem_shape
         h, b = hb
         h_r, h_k = h
@@ -389,29 +407,9 @@ class BlackwellFmhaBackwardDQ256:
 
         self._setup_pipeline_stages_and_sf_tilers()
         # compute S - using self.cta_group for 2-CTA support
-        QK_tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            LOW_PRECISION_TYPE,
-            LOW_PRECISION_TYPE,
-            OperandMajorMode.K,
-            OperandMajorMode.K,
-            self.sf_dtype,
-            self.sf_vec_size,
-            self.cta_group,
-            self.QK_mma_tiler[:2],
-            tcgen05.OperandSource.TMEM,
-        )
+        QK_tiled_mma = self._tiled_mma(OperandMajorMode.K, OperandMajorMode.K, self.QK_mma_tiler[:2], tcgen05.OperandSource.TMEM)
         # SMEM-sourced variant for d>128 (Q operand read from SMEM directly).
-        QK_tiled_mma_smem = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            LOW_PRECISION_TYPE,
-            LOW_PRECISION_TYPE,
-            OperandMajorMode.K,
-            OperandMajorMode.K,
-            self.sf_dtype,
-            self.sf_vec_size,
-            self.cta_group,
-            self.QK_mma_tiler[:2],
-            tcgen05.OperandSource.SMEM,
-        )
+        QK_tiled_mma_smem = self._tiled_mma(OperandMajorMode.K, OperandMajorMode.K, self.QK_mma_tiler[:2], tcgen05.OperandSource.SMEM)
         QK_tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
             LOW_PRECISION_TYPE,
             LOW_PRECISION_TYPE,
@@ -439,17 +437,7 @@ class BlackwellFmhaBackwardDQ256:
 
         # compute dP - using self.cta_group for 2-CTA support
         # OperandSource.SMEM: dO is read directly from smem (no tmem needed)
-        DOV_tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            LOW_PRECISION_TYPE,
-            LOW_PRECISION_TYPE,
-            OperandMajorMode.K,
-            OperandMajorMode.K,
-            self.sf_dtype,
-            self.sf_vec_size,
-            self.cta_group,
-            self.DOV_mma_tiler[:2],
-            tcgen05.OperandSource.SMEM,
-        )
+        DOV_tiled_mma = self._tiled_mma(OperandMajorMode.K, OperandMajorMode.K, self.DOV_mma_tiler[:2], tcgen05.OperandSource.SMEM)
         DOV_tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
             LOW_PRECISION_TYPE,
             LOW_PRECISION_TYPE,
@@ -474,16 +462,7 @@ class BlackwellFmhaBackwardDQ256:
         )
 
         # compute dQ - using self.cta_group for 2-CTA support
-        dSK_tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            LOW_PRECISION_TYPE,
-            LOW_PRECISION_TYPE,
-            OperandMajorMode.K,
-            OperandMajorMode.MN,
-            self.sf_dtype,
-            self.sf_vec_size,
-            self.cta_group,
-            self.dSK_mma_tiler[:2],
-        )
+        dSK_tiled_mma = self._tiled_mma(OperandMajorMode.K, OperandMajorMode.MN, self.dSK_mma_tiler[:2], tcgen05.OperandSource.SMEM)
         dSK_tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
             LOW_PRECISION_TYPE,
             LOW_PRECISION_TYPE,
@@ -643,104 +622,116 @@ class BlackwellFmhaBackwardDQ256:
         self.tma_copy_V_bytes = cute.size_in_bytes(LOW_PRECISION_TYPE, V_smem_layout)
         self.tma_copy_dO_bytes = cute.size_in_bytes(LOW_PRECISION_TYPE, dO_smem_layout)
 
-        # Scale storage is padded to a full 128-row atom before 2-CTA routing.
-        Q_shape_sfa = (
-            cute.round_up(q_seq_max, 128) * 2,
-            Q.shape[1],
-            cute.size(Q.shape[2]) * 2,
-        )
-        sfQ_layout = blockscaled_utils.tile_atom_to_shape_SF(Q_shape_sfa, self.sf_vec_size)
-        SF_Q = cute.make_tensor(SF_Q.iterator, sfQ_layout)
+        if cutlass.const_expr(self.block_scaled):
+            # Scale storage is padded to a full 128-row atom before 2-CTA routing.
+            Q_shape_sfa = (
+                cute.round_up(q_seq_max, 128) * 2,
+                Q.shape[1],
+                cute.size(Q.shape[2]) * 2,
+            )
+            sfQ_layout = blockscaled_utils.tile_atom_to_shape_SF(Q_shape_sfa, self.sf_vec_size)
+            SF_Q = cute.make_tensor(SF_Q.iterator, sfQ_layout)
 
-        sfK_shape = (cute.round_up(k_seq_max, 128), K.shape[1], cute.size(K.shape[2]) * 2)
-        sfK_layout = blockscaled_utils.tile_atom_to_shape_SF(sfK_shape, self.sf_vec_size)
-        SF_K = cute.make_tensor(SF_K.iterator, sfK_layout)
-        sfV_shape = (cute.round_up(k_seq_max, 128), V.shape[1], cute.size(V.shape[2]) * 2)
-        sfV_layout = blockscaled_utils.tile_atom_to_shape_SF(sfV_shape, self.sf_vec_size)
-        SF_V = cute.make_tensor(SF_V.iterator, sfV_layout)
-        dO_shape_sfa = (
-            cute.round_up(q_seq_max, 128) * 2,
-            dO.shape[1],
-            cute.size(dO.shape[2]) * 2,
-        )
-        sfdO_layout = blockscaled_utils.tile_atom_to_shape_SF(dO_shape_sfa, self.sf_vec_size)
-        SF_DO = cute.make_tensor(SF_DO.iterator, sfdO_layout)
+            sfK_shape = (cute.round_up(k_seq_max, 128), K.shape[1], cute.size(K.shape[2]) * 2)
+            sfK_layout = blockscaled_utils.tile_atom_to_shape_SF(sfK_shape, self.sf_vec_size)
+            SF_K = cute.make_tensor(SF_K.iterator, sfK_layout)
+            sfV_shape = (cute.round_up(k_seq_max, 128), V.shape[1], cute.size(V.shape[2]) * 2)
+            sfV_layout = blockscaled_utils.tile_atom_to_shape_SF(sfV_shape, self.sf_vec_size)
+            SF_V = cute.make_tensor(SF_V.iterator, sfV_layout)
+            dO_shape_sfa = (
+                cute.round_up(q_seq_max, 128) * 2,
+                dO.shape[1],
+                cute.size(dO.shape[2]) * 2,
+            )
+            sfdO_layout = blockscaled_utils.tile_atom_to_shape_SF(dO_shape_sfa, self.sf_vec_size)
+            SF_DO = cute.make_tensor(SF_DO.iterator, sfdO_layout)
 
-        KT_shape = (K.shape[1], k_seq_max, cute.size(K.shape[2]) * 2)
-        sfK_mn_layout = blockscaled_utils.tile_atom_to_shape_SF(KT_shape, self.sf_vec_size)
-        SF_K_mn = cute.make_tensor(SF_KT.iterator, sfK_mn_layout)
+            KT_shape = (K.shape[1], k_seq_max, cute.size(K.shape[2]) * 2)
+            sfK_mn_layout = blockscaled_utils.tile_atom_to_shape_SF(KT_shape, self.sf_vec_size)
+            SF_K_mn = cute.make_tensor(SF_KT.iterator, sfK_mn_layout)
 
-        # Setup TMA for scale factors with correct ops for 2-CTA:
-        # Both SFA and SFB use CtaGroup.TWO completion with the real cluster
-        # layout: leader readiness must include the peer CTA's local SF loads.
+            # Setup TMA for scale factors with correct ops for 2-CTA:
+            # Both SFA and SFB use CtaGroup.TWO completion with the real cluster
+            # layout: leader readiness must include the peer CTA's local SF loads.
 
-        # SF_Q is SFA (A operand's scale factor) - CtaGroup.TWO (shared::cluster barrier)
-        sfa_op = cpasync.CopyBulkTensorTileG2SOp(self.cta_group)
-        sfQ_smem_layout = cute.slice_(sSFQ_smem_layout_staged, (None, None, None, 0, 0))
-        tma_atom_sfQ, tma_tensor_sfQ = cute.nvgpu.make_tiled_tma_atom_A(
-            sfa_op,
-            SF_Q,
-            sfQ_smem_layout,
-            self.QK_mma_tiler_sfa_load,
-            QK_tiled_mma_sfa,
-            cluster_layout_vmnk.shape,
-            internal_type=cutlass.Int16,
-        )
+            # SF_Q is SFA (A operand's scale factor) - CtaGroup.TWO (shared::cluster barrier)
+            sfa_op = cpasync.CopyBulkTensorTileG2SOp(self.cta_group)
+            sfQ_smem_layout = cute.slice_(sSFQ_smem_layout_staged, (None, None, None, 0, 0))
+            tma_atom_sfQ, tma_tensor_sfQ = cute.nvgpu.make_tiled_tma_atom_A(
+                sfa_op,
+                SF_Q,
+                sfQ_smem_layout,
+                self.QK_mma_tiler_sfa_load,
+                QK_tiled_mma_sfa,
+                cluster_layout_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
 
-        # SF_K is SFB (B operand's scale factor), with paired-CTA completion.
-        sfb_mcast_op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.TWO)
-        sfK_smem_layout = cute.slice_(sSFK_smem_layout_staged, (None, None, None, 0, 0))
-        tma_atom_sfK, tma_tensor_sfK = cute.nvgpu.make_tiled_tma_atom_B(
-            sfb_mcast_op,
-            SF_K,
-            sfK_smem_layout,
-            self.QK_mma_tiler_sfb_load,
-            QK_tiled_mma_sfb,
-            cluster_layout_vmnk.shape,
-            internal_type=cutlass.Int16,
-        )
+            # SF_K is SFB (B operand's scale factor), with paired-CTA completion.
+            sfb_mcast_op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.TWO)
+            sfK_smem_layout = cute.slice_(sSFK_smem_layout_staged, (None, None, None, 0, 0))
+            tma_atom_sfK, tma_tensor_sfK = cute.nvgpu.make_tiled_tma_atom_B(
+                sfb_mcast_op,
+                SF_K,
+                sfK_smem_layout,
+                self.QK_mma_tiler_sfb_load,
+                QK_tiled_mma_sfb,
+                cluster_layout_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
 
-        # SF_V uses the same paired-CTA completion as SF_K.
-        sfV_smem_layout = cute.slice_(SFV_smem_layout_staged, (None, None, None, 0, 0))
-        tma_atom_sfV, tma_tensor_sfV = cute.nvgpu.make_tiled_tma_atom_B(
-            sfb_mcast_op,
-            SF_V,
-            sfV_smem_layout,
-            self.DOV_mma_tiler_sfb_load,
-            DOV_tiled_mma_sfb,
-            cluster_layout_vmnk.shape,
-            internal_type=cutlass.Int16,
-        )
+            # SF_V uses the same paired-CTA completion as SF_K.
+            sfV_smem_layout = cute.slice_(SFV_smem_layout_staged, (None, None, None, 0, 0))
+            tma_atom_sfV, tma_tensor_sfV = cute.nvgpu.make_tiled_tma_atom_B(
+                sfb_mcast_op,
+                SF_V,
+                sfV_smem_layout,
+                self.DOV_mma_tiler_sfb_load,
+                DOV_tiled_mma_sfb,
+                cluster_layout_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
 
-        # SF_K_mn is SFB for dQ computation, also with paired-CTA completion.
-        sSFK_mn_smem_layout = cute.slice_(sSFK_mn_smem_layout_staged, (None, None, None, 0, 0))
-        tma_atom_sfK_mn, tma_tensor_sfK_mn = cute.nvgpu.make_tiled_tma_atom_B(
-            sfb_mcast_op,
-            SF_K_mn,
-            sSFK_mn_smem_layout,
-            self.dSK_mma_tiler_sfb,
-            dSK_tiled_mma_sfb,
-            cluster_layout_vmnk.shape,
-            internal_type=cutlass.Int16,
-        )
+            # SF_K_mn is SFB for dQ computation, also with paired-CTA completion.
+            sSFK_mn_smem_layout = cute.slice_(sSFK_mn_smem_layout_staged, (None, None, None, 0, 0))
+            tma_atom_sfK_mn, tma_tensor_sfK_mn = cute.nvgpu.make_tiled_tma_atom_B(
+                sfb_mcast_op,
+                SF_K_mn,
+                sSFK_mn_smem_layout,
+                self.dSK_mma_tiler_sfb,
+                dSK_tiled_mma_sfb,
+                cluster_layout_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
 
-        # SF_DO is SFA (A operand's scale factor) - multicast, CtaGroup.TWO
-        SFDO_smem_layout = cute.slice_(SFDO_smem_layout_staged, (None, None, None, 0, 0))
-        tma_atom_sfDO, tma_tensor_sfDO = cute.nvgpu.make_tiled_tma_atom_A(
-            sfa_op,
-            SF_DO,
-            SFDO_smem_layout,
-            self.DOV_mma_tiler_sfa_load,
-            DOV_tiled_mma_sfa,
-            cluster_layout_vmnk.shape,
-            internal_type=cutlass.Int16,
-        )
+            # SF_DO is SFA (A operand's scale factor) - multicast, CtaGroup.TWO
+            SFDO_smem_layout = cute.slice_(SFDO_smem_layout_staged, (None, None, None, 0, 0))
+            tma_atom_sfDO, tma_tensor_sfDO = cute.nvgpu.make_tiled_tma_atom_A(
+                sfa_op,
+                SF_DO,
+                SFDO_smem_layout,
+                self.DOV_mma_tiler_sfa_load,
+                DOV_tiled_mma_sfa,
+                cluster_layout_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
 
-        self.tma_copy_sfQ_bytes = cute.size_in_bytes(self.sf_dtype, sfQ_smem_layout)
-        self.tma_copy_sfK_bytes = cute.size_in_bytes(self.sf_dtype, sfK_smem_layout)
-        self.tma_copy_sfK_mn_bytes = cute.size_in_bytes(self.sf_dtype, sSFK_mn_smem_layout)
-        self.tma_copy_sfV_bytes = cute.size_in_bytes(self.sf_dtype, sfV_smem_layout)
-        self.tma_copy_sfdO_bytes = cute.size_in_bytes(self.sf_dtype, SFDO_smem_layout)
+            self.tma_copy_sfQ_bytes = cute.size_in_bytes(self.sf_dtype, sfQ_smem_layout)
+            self.tma_copy_sfK_bytes = cute.size_in_bytes(self.sf_dtype, sfK_smem_layout)
+            self.tma_copy_sfK_mn_bytes = cute.size_in_bytes(self.sf_dtype, sSFK_mn_smem_layout)
+            self.tma_copy_sfV_bytes = cute.size_in_bytes(self.sf_dtype, sfV_smem_layout)
+            self.tma_copy_sfdO_bytes = cute.size_in_bytes(self.sf_dtype, SFDO_smem_layout)
+        else:
+            tma_atom_sfQ, tma_tensor_sfQ = None, None
+            tma_atom_sfK, tma_tensor_sfK = None, None
+            tma_atom_sfV, tma_tensor_sfV = None, None
+            tma_atom_sfK_mn, tma_tensor_sfK_mn = None, None
+            tma_atom_sfDO, tma_tensor_sfDO = None, None
+            self.tma_copy_sfQ_bytes = 0
+            self.tma_copy_sfK_bytes = 0
+            self.tma_copy_sfK_mn_bytes = 0
+            self.tma_copy_sfV_bytes = 0
+            self.tma_copy_sfdO_bytes = 0
 
         @cute.struct
         class SharedStorage:
@@ -837,6 +828,9 @@ class BlackwellFmhaBackwardDQ256:
                 sum_OdO_scale,
                 LSE_scale,
                 problem_shape,
+                scales[5] if cutlass.const_expr(self.pertensor) else None,
+                scales[6] if cutlass.const_expr(self.pertensor) else None,
+                *amaxes,
             ).launch(
                 grid=sum_OdO_grid,
                 block=[self.sum_OdO_num_threads_d, self.sum_OdO_num_threads_q, 1],
@@ -920,6 +914,8 @@ class BlackwellFmhaBackwardDQ256:
             dS_smem_layout_staged,
             cluster_layout_vmnk,
             tile_sched_params if self.is_persistent else None,
+            scales,
+            amaxes[0],
         ).launch(
             grid=bwd_grid,
             block=[self.threads_per_cta, 1, 1],
@@ -983,8 +979,15 @@ class BlackwellFmhaBackwardDQ256:
         dS_smem_layout_staged: cute.ComposedLayout,
         cluster_layout_vmnk: cute.Layout,
         tile_sched_params: Union[utils.ClcDynamicPersistentTileSchedulerParams, None],
+        scales: Optional[tuple],
+        amax_dQ: Optional[cute.Tensor],
     ):
         bidx, bidy, bidz = cute.arch.block_idx()
+        # Per-tensor multipliers (see the dK/dV kernel): (S, dP, dS quantization incl. attn_scale, dQ accumulator, dQ output).
+        pt = None
+        if cutlass.const_expr(self.pertensor):
+            dsq, dsk, dsv, _dss, _ss, _dso, dsdo, dsdp, sdq, _sdk, _sdv, sdp = (t[0] for t in scales)
+            pt = (dsq * dsk, dsdo * dsv, scale_softmax * sdp, dsdp * dsk, sdq)
         # Process long causal query tiles first across heads, reducing the
         # final-wave tail. Dense/varlen callers retain their established order.
         if cutlass.const_expr(not self.is_persistent and not self.varlen and self.mask_type == fmha_masks.MaskEnum.WINDOW_MASK):
@@ -1023,11 +1026,12 @@ class BlackwellFmhaBackwardDQ256:
             cpasync.prefetch_descriptor(tma_atom_Q)
             cpasync.prefetch_descriptor(tma_atom_V)
             cpasync.prefetch_descriptor(tma_atom_dO)
-            cpasync.prefetch_descriptor(tma_atom_sfQ)
-            cpasync.prefetch_descriptor(tma_atom_sfK)
-            cpasync.prefetch_descriptor(tma_atom_sfK_mn)
-            cpasync.prefetch_descriptor(tma_atom_sfV)
-            cpasync.prefetch_descriptor(tma_atom_sfDO)
+            if cutlass.const_expr(self.block_scaled):
+                cpasync.prefetch_descriptor(tma_atom_sfQ)
+                cpasync.prefetch_descriptor(tma_atom_sfK)
+                cpasync.prefetch_descriptor(tma_atom_sfK_mn)
+                cpasync.prefetch_descriptor(tma_atom_sfV)
+                cpasync.prefetch_descriptor(tma_atom_sfDO)
 
         smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
@@ -1892,6 +1896,7 @@ class BlackwellFmhaBackwardDQ256:
                                 dS_stage_offset=0,
                                 trip_count_mask=trip_count_0,
                                 cumulative_trip_count=cumulative_trip_count_compute,
+                                pt=pt,
                             )
                             mma_compute_Q_consumer_state_0 = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.mma_compute_dQ_stage)
                             if persistent_iter % Int32(2) == Int32(1):
@@ -1905,6 +1910,8 @@ class BlackwellFmhaBackwardDQ256:
                                 tdQtdQ_0,
                                 scale_softmax,
                                 (mma_compute_dQ_pipeline_0, mma_compute_Q_consumer_state_0),
+                                pt=pt,
+                                amax_dQ=amax_dQ,
                             )
                             self.epilogue_sync_barrier.arrive_and_wait()
                         # Compute group 1 (warps 4-7)
@@ -1937,6 +1944,7 @@ class BlackwellFmhaBackwardDQ256:
                                 dS_stage_offset=self.compute_mma_dS_stage,
                                 trip_count_mask=trip_count_1,
                                 cumulative_trip_count=cumulative_trip_count_compute,
+                                pt=pt,
                             )
                             mma_compute_Q_consumer_state_1 = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.mma_compute_dQ_stage)
                             if persistent_iter % Int32(2) == Int32(1):
@@ -1950,6 +1958,8 @@ class BlackwellFmhaBackwardDQ256:
                                 tdQtdQ_1,
                                 scale_softmax,
                                 (mma_compute_dQ_pipeline_1, mma_compute_Q_consumer_state_1),
+                                pt=pt,
+                                amax_dQ=amax_dQ,
                             )
                             self.epilogue_sync_barrier_1.arrive_and_wait()
                         cumulative_trip_count_compute = cumulative_trip_count_compute + trip_count
@@ -2228,6 +2238,7 @@ class BlackwellFmhaBackwardDQ256:
                         wg_idx=0,
                         dS_stage_offset=0,
                         trip_count_mask=trip_count_0,
+                        pt=pt,
                     )
                     mma_compute_Q_consumer_state_0 = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.mma_compute_dQ_stage)
                     blk_coord_epilogue_0 = (blk_q_warp0, Int32(0), Int32(0), ((blk_coord_h_r, blk_coord_h_k), bidz))
@@ -2239,6 +2250,8 @@ class BlackwellFmhaBackwardDQ256:
                         tdQtdQ_0,
                         scale_softmax,
                         (mma_compute_dQ_pipeline_0, mma_compute_Q_consumer_state_0),
+                        pt=pt,
+                        amax_dQ=amax_dQ,
                     )
                     self.epilogue_sync_barrier.arrive_and_wait()
                 # ///////////////////////////////////////////////////////////////////////////////
@@ -2273,6 +2286,7 @@ class BlackwellFmhaBackwardDQ256:
                         wg_idx=1,
                         dS_stage_offset=self.compute_mma_dS_stage,
                         trip_count_mask=trip_count_1,
+                        pt=pt,
                     )
                     mma_compute_Q_consumer_state_1 = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.mma_compute_dQ_stage)
                     blk_coord_epilogue_1 = (blk_q_warp1, Int32(0), Int32(0), ((blk_coord_h_r, blk_coord_h_k), bidz))
@@ -2284,6 +2298,8 @@ class BlackwellFmhaBackwardDQ256:
                         tdQtdQ_1,
                         scale_softmax,
                         (mma_compute_dQ_pipeline_1, mma_compute_Q_consumer_state_1),
+                        pt=pt,
+                        amax_dQ=amax_dQ,
                     )
                     self.epilogue_sync_barrier_1.arrive_and_wait()
                 else:
@@ -2304,7 +2320,7 @@ class BlackwellFmhaBackwardDQ256:
             tmem._num_allocated_columns = self.tmem_alloc_cols
             tmem.free(tmem_ptr)
 
-    bwd.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    bwd.set_name_prefix("cudnn")
 
     @cute.jit
     def load(
@@ -2394,15 +2410,16 @@ class BlackwellFmhaBackwardDQ256:
         # (bN, bK, RestN, RestK, (H, B))
         gV = cute.local_tile(V, cute.select(self.DOV_mma_tiler, mode=[1, 2]), (None, None, None))
 
-        gSFQ = cute.local_tile(SFQ_in, cute.select(self.QK_mma_tiler_sfa_load, mode=[0, 2]), (None, None, None))
+        if cutlass.const_expr(self.block_scaled):
+            gSFQ = cute.local_tile(SFQ_in, cute.select(self.QK_mma_tiler_sfa_load, mode=[0, 2]), (None, None, None))
 
-        #  SFK_in shape: (32, 4, rest_m, 4, rest_k, l)
-        gSFK = cute.local_tile(SFK_in, cute.select(self.QK_mma_tiler_sfb_load, mode=[1, 2]), (None, None, None))
+            #  SFK_in shape: (32, 4, rest_m, 4, rest_k, l)
+            gSFK = cute.local_tile(SFK_in, cute.select(self.QK_mma_tiler_sfb_load, mode=[1, 2]), (None, None, None))
 
-        gSFK_mn = cute.local_tile(SFK_mn_in, cute.select(self.dSK_mma_tiler_sfb, mode=[1, 2]), (None, None, None))
+            gSFK_mn = cute.local_tile(SFK_mn_in, cute.select(self.dSK_mma_tiler_sfb, mode=[1, 2]), (None, None, None))
 
-        gSFDO = cute.local_tile(SFDO_in, cute.select(self.DOV_mma_tiler_sfa_load, mode=[0, 2]), (None, None, None))
-        gSFV = cute.local_tile(SFV_in, cute.select(self.DOV_mma_tiler_sfb_load, mode=[1, 2]), (None, None, None))
+            gSFDO = cute.local_tile(SFDO_in, cute.select(self.DOV_mma_tiler_sfa_load, mode=[0, 2]), (None, None, None))
+            gSFV = cute.local_tile(SFV_in, cute.select(self.DOV_mma_tiler_sfb_load, mode=[1, 2]), (None, None, None))
 
         QK_thr_mma = QK_tiled_mma.get_slice(mma_tile_coord_v)
         DOV_thr_mma = DOV_tiled_mma.get_slice(mma_tile_coord_v)
@@ -2427,13 +2444,14 @@ class BlackwellFmhaBackwardDQ256:
         QK_thr_mma_sfa = QK_tiled_mma_sfa.get_slice(mma_tile_coord_v)
         DOV_thr_mma_sfa = DOV_tiled_mma_sfa.get_slice(mma_tile_coord_v)
 
-        tSTgSFQ = QK_thr_mma_sfa.partition_A(gSFQ)
-        tSTgSFK = QK_thr_mma_sfb.partition_B(gSFK)
+        if cutlass.const_expr(self.block_scaled):
+            tSTgSFQ = QK_thr_mma_sfa.partition_A(gSFQ)
+            tSTgSFK = QK_thr_mma_sfb.partition_B(gSFK)
 
-        tDPgSFDO = DOV_thr_mma_sfa.partition_A(gSFDO)
-        tDPTgSFV = DOV_thr_mma_sfb.partition_B(gSFV)
+            tDPgSFDO = DOV_thr_mma_sfa.partition_A(gSFDO)
+            tDPTgSFV = DOV_thr_mma_sfb.partition_B(gSFV)
 
-        tSTgSFK_mn = dSK_thr_mma_sfb.partition_B(gSFK_mn)
+            tSTgSFK_mn = dSK_thr_mma_sfb.partition_B(gSFK_mn)
 
         a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
         b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape)
@@ -2485,55 +2503,56 @@ class BlackwellFmhaBackwardDQ256:
         # ((atom_v, rest_v), STAGE)
         # ((atom_v, rest_v), RestN, RestK, RestL)
 
-        tSFKsSFK, tSFKgSFK_mkl = cute.nvgpu.cpasync.tma_partition(
-            tma_atom_sfK,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sSFK, 0, 3),
-            cute.group_modes(tSTgSFK, 0, 3),
-        )
-        tSFKsSFK = cute.filter_zeros(tSFKsSFK)
-        tSFKgSFK_mkl = cute.filter_zeros(tSFKgSFK_mkl)
+        if cutlass.const_expr(self.block_scaled):
+            tSFKsSFK, tSFKgSFK_mkl = cute.nvgpu.cpasync.tma_partition(
+                tma_atom_sfK,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(sSFK, 0, 3),
+                cute.group_modes(tSTgSFK, 0, 3),
+            )
+            tSFKsSFK = cute.filter_zeros(tSFKsSFK)
+            tSFKgSFK_mkl = cute.filter_zeros(tSFKgSFK_mkl)
 
-        tSFKsSFK_mn, tSFKgSFK_mn_mkl = cute.nvgpu.cpasync.tma_partition(
-            tma_atom_sfK_mn,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sSFK_mn, 0, 3),
-            cute.group_modes(tSTgSFK_mn, 0, 3),
-        )
-        tSFKsSFK_mn = cute.filter_zeros(tSFKsSFK_mn)
-        tSFKgSFK_mn_mkl = cute.filter_zeros(tSFKgSFK_mn_mkl)
+            tSFKsSFK_mn, tSFKgSFK_mn_mkl = cute.nvgpu.cpasync.tma_partition(
+                tma_atom_sfK_mn,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(sSFK_mn, 0, 3),
+                cute.group_modes(tSTgSFK_mn, 0, 3),
+            )
+            tSFKsSFK_mn = cute.filter_zeros(tSFKsSFK_mn)
+            tSFKgSFK_mn_mkl = cute.filter_zeros(tSFKgSFK_mn_mkl)
 
-        tSFQsSFQ, tSFQgSFQ_mkl = cute.nvgpu.cpasync.tma_partition(
-            tma_atom_sfQ,
-            block_in_cluster_coord_vmnk[2],
-            a_cta_layout,
-            cute.group_modes(sSFQ, 0, 3),
-            cute.group_modes(tSTgSFQ, 0, 3),
-        )
-        tSFQsSFQ = cute.filter_zeros(tSFQsSFQ)
-        tSFQgSFQ_mkl = cute.filter_zeros(tSFQgSFQ_mkl)
+            tSFQsSFQ, tSFQgSFQ_mkl = cute.nvgpu.cpasync.tma_partition(
+                tma_atom_sfQ,
+                block_in_cluster_coord_vmnk[2],
+                a_cta_layout,
+                cute.group_modes(sSFQ, 0, 3),
+                cute.group_modes(tSTgSFQ, 0, 3),
+            )
+            tSFQsSFQ = cute.filter_zeros(tSFQsSFQ)
+            tSFQgSFQ_mkl = cute.filter_zeros(tSFQgSFQ_mkl)
 
-        tSFVsSFV, tSFVgSFV_mkl = cute.nvgpu.cpasync.tma_partition(
-            tma_atom_sfV,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sSFV, 0, 3),
-            cute.group_modes(tDPTgSFV, 0, 3),
-        )
-        tSFVsSFV = cute.filter_zeros(tSFVsSFV)
-        tSFVgSFV_mkl = cute.filter_zeros(tSFVgSFV_mkl)
+            tSFVsSFV, tSFVgSFV_mkl = cute.nvgpu.cpasync.tma_partition(
+                tma_atom_sfV,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(sSFV, 0, 3),
+                cute.group_modes(tDPTgSFV, 0, 3),
+            )
+            tSFVsSFV = cute.filter_zeros(tSFVsSFV)
+            tSFVgSFV_mkl = cute.filter_zeros(tSFVgSFV_mkl)
 
-        tSFDOsSFDO, tSFDOgSFDO_mkl = cute.nvgpu.cpasync.tma_partition(
-            tma_atom_sfDO,
-            block_in_cluster_coord_vmnk[2],
-            a_cta_layout,
-            cute.group_modes(sSFDO, 0, 3),
-            cute.group_modes(tDPgSFDO, 0, 3),
-        )
-        tSFDOsSFDO = cute.filter_zeros(tSFDOsSFDO)
-        tSFDOgSFDO_mkl = cute.filter_zeros(tSFDOgSFDO_mkl)
+            tSFDOsSFDO, tSFDOgSFDO_mkl = cute.nvgpu.cpasync.tma_partition(
+                tma_atom_sfDO,
+                block_in_cluster_coord_vmnk[2],
+                a_cta_layout,
+                cute.group_modes(sSFDO, 0, 3),
+                cute.group_modes(tDPgSFDO, 0, 3),
+            )
+            tSFDOsSFDO = cute.filter_zeros(tSFDOsSFDO)
+            tSFDOgSFDO_mkl = cute.filter_zeros(tSFDOgSFDO_mkl)
 
         load_mma_K_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.load_mma_K_stage)
         # Advance state to match mbarrier phase accumulated across D-half passes.
@@ -2613,53 +2632,56 @@ class BlackwellFmhaBackwardDQ256:
         # Load sfK (SFB) - two d halves, slot 0 + slot 1 from merged tensor.
         for sfk_k_half in cutlass.range_constexpr(self.SFK_halves):
             sfk_stage = load_mma_K_producer_state.index * self.SFK_halves + sfk_k_half
-            cute.copy(
-                tma_atom_sfK,
-                tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s0)],
-                tSFKsSFK[None, sfk_stage, 0],
-                tma_bar_ptr=tma_barrier_K,
-                mcast_mask=self.sfb_full_mcast_mask,
-            )
-            cute.copy(
-                tma_atom_sfK,
-                tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s1)],
-                tSFKsSFK[None, sfk_stage, 1],
-                tma_bar_ptr=tma_barrier_K,
-                mcast_mask=self.sfb_full_mcast_mask,
-            )
+            if cutlass.const_expr(self.block_scaled):
+                cute.copy(
+                    tma_atom_sfK,
+                    tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s0)],
+                    tSFKsSFK[None, sfk_stage, 0],
+                    tma_bar_ptr=tma_barrier_K,
+                    mcast_mask=self.sfb_full_mcast_mask,
+                )
+                cute.copy(
+                    tma_atom_sfK,
+                    tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s1)],
+                    tSFKsSFK[None, sfk_stage, 1],
+                    tma_bar_ptr=tma_barrier_K,
+                    mcast_mask=self.sfb_full_mcast_mask,
+                )
 
-        cute.copy(
-            tma_atom_sfK_mn,
-            tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s0)],
-            tSFKsSFK_mn[None, load_mma_K_producer_state.index, 0],
-            tma_bar_ptr=tma_barrier_K,
-            mcast_mask=self.sfb_full_mcast_mask,
-        )
-        cute.copy(
-            tma_atom_sfK_mn,
-            tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s1)],
-            tSFKsSFK_mn[None, load_mma_K_producer_state.index, 1],
-            tma_bar_ptr=tma_barrier_K,
-            mcast_mask=self.sfb_full_mcast_mask,
-        )
+        if cutlass.const_expr(self.block_scaled):
+            cute.copy(
+                tma_atom_sfK_mn,
+                tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s0)],
+                tSFKsSFK_mn[None, load_mma_K_producer_state.index, 0],
+                tma_bar_ptr=tma_barrier_K,
+                mcast_mask=self.sfb_full_mcast_mask,
+            )
+            cute.copy(
+                tma_atom_sfK_mn,
+                tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s1)],
+                tSFKsSFK_mn[None, load_mma_K_producer_state.index, 1],
+                tma_bar_ptr=tma_barrier_K,
+                mcast_mask=self.sfb_full_mcast_mask,
+            )
 
         # Load sfV (SFB) - slot 0 + slot 1 from merged tensor
         for sfv_k_half in cutlass.range_constexpr(self.k_halves):
             sfv_stage = load_mma_K_producer_state.index * self.k_halves + sfv_k_half
-            cute.copy(
-                tma_atom_sfV,
-                tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s0)],
-                tSFVsSFV[None, sfv_stage, 0],
-                tma_bar_ptr=tma_barrier_K,
-                mcast_mask=self.sfb_full_mcast_mask,
-            )
-            cute.copy(
-                tma_atom_sfV,
-                tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s1)],
-                tSFVsSFV[None, sfv_stage, 1],
-                tma_bar_ptr=tma_barrier_K,
-                mcast_mask=self.sfb_full_mcast_mask,
-            )
+            if cutlass.const_expr(self.block_scaled):
+                cute.copy(
+                    tma_atom_sfV,
+                    tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s0)],
+                    tSFVsSFV[None, sfv_stage, 0],
+                    tma_bar_ptr=tma_barrier_K,
+                    mcast_mask=self.sfb_full_mcast_mask,
+                )
+                cute.copy(
+                    tma_atom_sfV,
+                    tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s1)],
+                    tSFVsSFV[None, sfv_stage, 1],
+                    tma_bar_ptr=tma_barrier_K,
+                    mcast_mask=self.sfb_full_mcast_mask,
+                )
 
         # Load the two 64-row Q sub-blocks for this 2-CTA cluster.
         q_tile_base = (blk_coord_q // 2) * 2
@@ -2683,30 +2705,31 @@ class BlackwellFmhaBackwardDQ256:
         for sfq_k_half in cutlass.range_constexpr(self.k_halves):
             sfq_stage_0 = sfq_k_half
             sfq_stage_1 = self.k_halves + sfq_k_half
-            cute.copy(
-                tma_atom_sfQ,
-                tSFQgSFQ_mkl[(None, q_tile_base, sfq_k_half, SF_q_load_index_s0)],
-                tSFQsSFQ[None, sfq_stage_0, 0],
-                tma_bar_ptr=tma_barrier_K,
-            )
-            cute.copy(
-                tma_atom_sfQ,
-                tSFQgSFQ_mkl[(None, q_tile_base, sfq_k_half, SF_q_load_index_s1)],
-                tSFQsSFQ[None, sfq_stage_0, 1],
-                tma_bar_ptr=tma_barrier_K,
-            )
-            cute.copy(
-                tma_atom_sfQ,
-                tSFQgSFQ_mkl[(None, q_tile_base + 1, sfq_k_half, SF_q_load_index_s0)],
-                tSFQsSFQ[None, sfq_stage_1, 0],
-                tma_bar_ptr=tma_barrier_K,
-            )
-            cute.copy(
-                tma_atom_sfQ,
-                tSFQgSFQ_mkl[(None, q_tile_base + 1, sfq_k_half, SF_q_load_index_s1)],
-                tSFQsSFQ[None, sfq_stage_1, 1],
-                tma_bar_ptr=tma_barrier_K,
-            )
+            if cutlass.const_expr(self.block_scaled):
+                cute.copy(
+                    tma_atom_sfQ,
+                    tSFQgSFQ_mkl[(None, q_tile_base, sfq_k_half, SF_q_load_index_s0)],
+                    tSFQsSFQ[None, sfq_stage_0, 0],
+                    tma_bar_ptr=tma_barrier_K,
+                )
+                cute.copy(
+                    tma_atom_sfQ,
+                    tSFQgSFQ_mkl[(None, q_tile_base, sfq_k_half, SF_q_load_index_s1)],
+                    tSFQsSFQ[None, sfq_stage_0, 1],
+                    tma_bar_ptr=tma_barrier_K,
+                )
+                cute.copy(
+                    tma_atom_sfQ,
+                    tSFQgSFQ_mkl[(None, q_tile_base + 1, sfq_k_half, SF_q_load_index_s0)],
+                    tSFQsSFQ[None, sfq_stage_1, 0],
+                    tma_bar_ptr=tma_barrier_K,
+                )
+                cute.copy(
+                    tma_atom_sfQ,
+                    tSFQgSFQ_mkl[(None, q_tile_base + 1, sfq_k_half, SF_q_load_index_s1)],
+                    tSFQsSFQ[None, sfq_stage_1, 1],
+                    tma_bar_ptr=tma_barrier_K,
+                )
 
         # Load dO tile 0 (A operand) into sdO stage 0
         cute.copy(
@@ -2729,30 +2752,31 @@ class BlackwellFmhaBackwardDQ256:
         for sfdo_k_half in cutlass.range_constexpr(self.k_halves):
             sfdo_stage_0 = sfdo_k_half
             sfdo_stage_1 = self.k_halves + sfdo_k_half
-            cute.copy(
-                tma_atom_sfDO,
-                tSFDOgSFDO_mkl[(None, q_tile_base, sfdo_k_half, SF_q_load_index_s0)],
-                tSFDOsSFDO[None, sfdo_stage_0, 0],
-                tma_bar_ptr=tma_barrier_K,
-            )
-            cute.copy(
-                tma_atom_sfDO,
-                tSFDOgSFDO_mkl[(None, q_tile_base, sfdo_k_half, SF_q_load_index_s1)],
-                tSFDOsSFDO[None, sfdo_stage_0, 1],
-                tma_bar_ptr=tma_barrier_K,
-            )
-            cute.copy(
-                tma_atom_sfDO,
-                tSFDOgSFDO_mkl[(None, q_tile_base + 1, sfdo_k_half, SF_q_load_index_s0)],
-                tSFDOsSFDO[None, sfdo_stage_1, 0],
-                tma_bar_ptr=tma_barrier_K,
-            )
-            cute.copy(
-                tma_atom_sfDO,
-                tSFDOgSFDO_mkl[(None, q_tile_base + 1, sfdo_k_half, SF_q_load_index_s1)],
-                tSFDOsSFDO[None, sfdo_stage_1, 1],
-                tma_bar_ptr=tma_barrier_K,
-            )
+            if cutlass.const_expr(self.block_scaled):
+                cute.copy(
+                    tma_atom_sfDO,
+                    tSFDOgSFDO_mkl[(None, q_tile_base, sfdo_k_half, SF_q_load_index_s0)],
+                    tSFDOsSFDO[None, sfdo_stage_0, 0],
+                    tma_bar_ptr=tma_barrier_K,
+                )
+                cute.copy(
+                    tma_atom_sfDO,
+                    tSFDOgSFDO_mkl[(None, q_tile_base, sfdo_k_half, SF_q_load_index_s1)],
+                    tSFDOsSFDO[None, sfdo_stage_0, 1],
+                    tma_bar_ptr=tma_barrier_K,
+                )
+                cute.copy(
+                    tma_atom_sfDO,
+                    tSFDOgSFDO_mkl[(None, q_tile_base + 1, sfdo_k_half, SF_q_load_index_s0)],
+                    tSFDOsSFDO[None, sfdo_stage_1, 0],
+                    tma_bar_ptr=tma_barrier_K,
+                )
+                cute.copy(
+                    tma_atom_sfDO,
+                    tSFDOgSFDO_mkl[(None, q_tile_base + 1, sfdo_k_half, SF_q_load_index_s1)],
+                    tSFDOsSFDO[None, sfdo_stage_1, 1],
+                    tma_bar_ptr=tma_barrier_K,
+                )
 
         load_mma_K_producer_state.advance()
 
@@ -2794,53 +2818,56 @@ class BlackwellFmhaBackwardDQ256:
             # Load sfK (SFB) - two d halves, slot 0 + slot 1 from merged tensor.
             for sfk_k_half in cutlass.range_constexpr(self.SFK_halves):
                 sfk_stage = load_mma_K_producer_state.index * self.SFK_halves + sfk_k_half
-                cute.copy(
-                    tma_atom_sfK,
-                    tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s0)],
-                    tSFKsSFK[None, sfk_stage, 0],
-                    tma_bar_ptr=tma_barrier_K_inner,
-                    mcast_mask=self.sfb_full_mcast_mask,
-                )
-                cute.copy(
-                    tma_atom_sfK,
-                    tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s1)],
-                    tSFKsSFK[None, sfk_stage, 1],
-                    tma_bar_ptr=tma_barrier_K_inner,
-                    mcast_mask=self.sfb_full_mcast_mask,
-                )
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tma_atom_sfK,
+                        tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s0)],
+                        tSFKsSFK[None, sfk_stage, 0],
+                        tma_bar_ptr=tma_barrier_K_inner,
+                        mcast_mask=self.sfb_full_mcast_mask,
+                    )
+                    cute.copy(
+                        tma_atom_sfK,
+                        tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s1)],
+                        tSFKsSFK[None, sfk_stage, 1],
+                        tma_bar_ptr=tma_barrier_K_inner,
+                        mcast_mask=self.sfb_full_mcast_mask,
+                    )
 
-            cute.copy(
-                tma_atom_sfK_mn,
-                tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s0)],
-                tSFKsSFK_mn[None, load_mma_K_producer_state.index, 0],
-                tma_bar_ptr=tma_barrier_K_inner,
-                mcast_mask=self.sfb_full_mcast_mask,
-            )
-            cute.copy(
-                tma_atom_sfK_mn,
-                tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s1)],
-                tSFKsSFK_mn[None, load_mma_K_producer_state.index, 1],
-                tma_bar_ptr=tma_barrier_K_inner,
-                mcast_mask=self.sfb_full_mcast_mask,
-            )
+            if cutlass.const_expr(self.block_scaled):
+                cute.copy(
+                    tma_atom_sfK_mn,
+                    tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s0)],
+                    tSFKsSFK_mn[None, load_mma_K_producer_state.index, 0],
+                    tma_bar_ptr=tma_barrier_K_inner,
+                    mcast_mask=self.sfb_full_mcast_mask,
+                )
+                cute.copy(
+                    tma_atom_sfK_mn,
+                    tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s1)],
+                    tSFKsSFK_mn[None, load_mma_K_producer_state.index, 1],
+                    tma_bar_ptr=tma_barrier_K_inner,
+                    mcast_mask=self.sfb_full_mcast_mask,
+                )
 
             # Load sfV (SFB) - slot 0 + slot 1 from merged tensor
             for sfv_k_half in cutlass.range_constexpr(self.k_halves):
                 sfv_stage = load_mma_K_producer_state.index * self.k_halves + sfv_k_half
-                cute.copy(
-                    tma_atom_sfV,
-                    tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s0)],
-                    tSFVsSFV[None, sfv_stage, 0],
-                    tma_bar_ptr=tma_barrier_K_inner,
-                    mcast_mask=self.sfb_full_mcast_mask,
-                )
-                cute.copy(
-                    tma_atom_sfV,
-                    tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s1)],
-                    tSFVsSFV[None, sfv_stage, 1],
-                    tma_bar_ptr=tma_barrier_K_inner,
-                    mcast_mask=self.sfb_full_mcast_mask,
-                )
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tma_atom_sfV,
+                        tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s0)],
+                        tSFVsSFV[None, sfv_stage, 0],
+                        tma_bar_ptr=tma_barrier_K_inner,
+                        mcast_mask=self.sfb_full_mcast_mask,
+                    )
+                    cute.copy(
+                        tma_atom_sfV,
+                        tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s1)],
+                        tSFVsSFV[None, sfv_stage, 1],
+                        tma_bar_ptr=tma_barrier_K_inner,
+                        mcast_mask=self.sfb_full_mcast_mask,
+                    )
 
             load_mma_K_producer_state.advance()
 
@@ -2880,50 +2907,53 @@ class BlackwellFmhaBackwardDQ256:
             )
             for sfk_k_half in cutlass.range_constexpr(self.SFK_halves):
                 sfk_stage = load_mma_K_producer_state.index * self.SFK_halves + sfk_k_half
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tma_atom_sfK,
+                        tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s0)],
+                        tSFKsSFK[None, sfk_stage, 0],
+                        tma_bar_ptr=tma_barrier_K_p2,
+                        mcast_mask=self.sfb_full_mcast_mask,
+                    )
+                    cute.copy(
+                        tma_atom_sfK,
+                        tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s1)],
+                        tSFKsSFK[None, sfk_stage, 1],
+                        tma_bar_ptr=tma_barrier_K_p2,
+                        mcast_mask=self.sfb_full_mcast_mask,
+                    )
+            if cutlass.const_expr(self.block_scaled):
                 cute.copy(
-                    tma_atom_sfK,
-                    tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s0)],
-                    tSFKsSFK[None, sfk_stage, 0],
+                    tma_atom_sfK_mn,
+                    tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s0)],
+                    tSFKsSFK_mn[None, load_mma_K_producer_state.index, 0],
                     tma_bar_ptr=tma_barrier_K_p2,
                     mcast_mask=self.sfb_full_mcast_mask,
                 )
                 cute.copy(
-                    tma_atom_sfK,
-                    tSFKgSFK_mkl[(None, iter_index, sfk_k_half, SF_kv_load_index_s1)],
-                    tSFKsSFK[None, sfk_stage, 1],
+                    tma_atom_sfK_mn,
+                    tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s1)],
+                    tSFKsSFK_mn[None, load_mma_K_producer_state.index, 1],
                     tma_bar_ptr=tma_barrier_K_p2,
                     mcast_mask=self.sfb_full_mcast_mask,
                 )
-            cute.copy(
-                tma_atom_sfK_mn,
-                tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s0)],
-                tSFKsSFK_mn[None, load_mma_K_producer_state.index, 0],
-                tma_bar_ptr=tma_barrier_K_p2,
-                mcast_mask=self.sfb_full_mcast_mask,
-            )
-            cute.copy(
-                tma_atom_sfK_mn,
-                tSFKgSFK_mn_mkl[(None, 0, iter_index, SF_kv_load_index_s1)],
-                tSFKsSFK_mn[None, load_mma_K_producer_state.index, 1],
-                tma_bar_ptr=tma_barrier_K_p2,
-                mcast_mask=self.sfb_full_mcast_mask,
-            )
             for sfv_k_half in cutlass.range_constexpr(self.k_halves):
                 sfv_stage = load_mma_K_producer_state.index * self.k_halves + sfv_k_half
-                cute.copy(
-                    tma_atom_sfV,
-                    tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s0)],
-                    tSFVsSFV[None, sfv_stage, 0],
-                    tma_bar_ptr=tma_barrier_K_p2,
-                    mcast_mask=self.sfb_full_mcast_mask,
-                )
-                cute.copy(
-                    tma_atom_sfV,
-                    tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s1)],
-                    tSFVsSFV[None, sfv_stage, 1],
-                    tma_bar_ptr=tma_barrier_K_p2,
-                    mcast_mask=self.sfb_full_mcast_mask,
-                )
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tma_atom_sfV,
+                        tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s0)],
+                        tSFVsSFV[None, sfv_stage, 0],
+                        tma_bar_ptr=tma_barrier_K_p2,
+                        mcast_mask=self.sfb_full_mcast_mask,
+                    )
+                    cute.copy(
+                        tma_atom_sfV,
+                        tSFVgSFV_mkl[(None, iter_index, sfv_k_half, SF_kv_load_index_s1)],
+                        tSFVsSFV[None, sfv_stage, 1],
+                        tma_bar_ptr=tma_barrier_K_p2,
+                        mcast_mask=self.sfb_full_mcast_mask,
+                    )
             load_mma_K_producer_state.advance()
             iter_count_pass2 -= 1
             iter_index += 1
@@ -3241,51 +3271,59 @@ class BlackwellFmhaBackwardDQ256:
                 if iter_count != iter_count_origin:
                     # Issue input SF copies from the MMA warp so its TMEM
                     # fences order these copies before their consuming MMAs.
-                    cute.copy(
-                        tiled_copy_s2t_sfk,
-                        tCsSFK_compact_s2t[(None, None, None, None, load_mma_K_consumer_state.index * self.k_halves)],
-                        tCtSFK_compact_s2t,
-                    )
-                    if cutlass.const_expr(self.k_halves > 1):
+                    if cutlass.const_expr(self.block_scaled):
                         cute.copy(
-                            tiled_copy_s2t_sfk_h1,
-                            tCsSFK_compact_s2t_h1[(None, None, None, None, load_mma_K_consumer_state.index * self.k_halves + 1)],
-                            tCtSFK_compact_s2t_h1,
+                            tiled_copy_s2t_sfk,
+                            tCsSFK_compact_s2t[(None, None, None, None, load_mma_K_consumer_state.index * self.k_halves)],
+                            tCtSFK_compact_s2t,
                         )
-                cute.copy(
-                    tiled_copy_s2t_sfv,
-                    tCsSFV_compact_s2t[(None, None, None, None, load_mma_K_consumer_state.index * self.k_halves)],
-                    tCtSFV_compact_s2t,
-                )
+                    if cutlass.const_expr(self.k_halves > 1):
+                        if cutlass.const_expr(self.block_scaled):
+                            cute.copy(
+                                tiled_copy_s2t_sfk_h1,
+                                tCsSFK_compact_s2t_h1[(None, None, None, None, load_mma_K_consumer_state.index * self.k_halves + 1)],
+                                tCtSFK_compact_s2t_h1,
+                            )
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tiled_copy_s2t_sfv,
+                        tCsSFV_compact_s2t[(None, None, None, None, load_mma_K_consumer_state.index * self.k_halves)],
+                        tCtSFV_compact_s2t,
+                    )
                 if cutlass.const_expr(self.k_halves > 1):
-                    cute.copy(
-                        tiled_copy_s2t_sfv_h1,
-                        tCsSFV_compact_s2t_h1[(None, None, None, None, load_mma_K_consumer_state.index * self.k_halves + 1)],
-                        tCtSFV_compact_s2t_h1,
-                    )
+                    if cutlass.const_expr(self.block_scaled):
+                        cute.copy(
+                            tiled_copy_s2t_sfv_h1,
+                            tCsSFV_compact_s2t_h1[(None, None, None, None, load_mma_K_consumer_state.index * self.k_halves + 1)],
+                            tCtSFV_compact_s2t_h1,
+                        )
                 if iter_count == iter_count_origin:
-                    cute.copy(
-                        tiled_copy_s2t_sfdo_0,
-                        tCsSFDO_compact_s2t_0[None, None, None, None, 0],
-                        tCtSFDO_compact_s2t_0,
-                    )
-                    if cutlass.const_expr(self.k_halves > 1):
+                    if cutlass.const_expr(self.block_scaled):
                         cute.copy(
-                            tiled_copy_s2t_sfdo_h1_0,
-                            tCsSFDO_compact_s2t_h1_0[None, None, None, None, 1],
-                            tCtSFDO_compact_s2t_h1_0,
+                            tiled_copy_s2t_sfdo_0,
+                            tCsSFDO_compact_s2t_0[None, None, None, None, 0],
+                            tCtSFDO_compact_s2t_0,
                         )
-                    cute.copy(
-                        tiled_copy_s2t_sfdo_1,
-                        tCsSFDO_compact_s2t_1[None, None, None, None, self.k_halves],
-                        tCtSFDO_compact_s2t_1,
-                    )
                     if cutlass.const_expr(self.k_halves > 1):
+                        if cutlass.const_expr(self.block_scaled):
+                            cute.copy(
+                                tiled_copy_s2t_sfdo_h1_0,
+                                tCsSFDO_compact_s2t_h1_0[None, None, None, None, 1],
+                                tCtSFDO_compact_s2t_h1_0,
+                            )
+                    if cutlass.const_expr(self.block_scaled):
                         cute.copy(
-                            tiled_copy_s2t_sfdo_h1_1,
-                            tCsSFDO_compact_s2t_h1_1[None, None, None, None, self.k_halves + 1],
-                            tCtSFDO_compact_s2t_h1_1,
+                            tiled_copy_s2t_sfdo_1,
+                            tCsSFDO_compact_s2t_1[None, None, None, None, self.k_halves],
+                            tCtSFDO_compact_s2t_1,
                         )
+                    if cutlass.const_expr(self.k_halves > 1):
+                        if cutlass.const_expr(self.block_scaled):
+                            cute.copy(
+                                tiled_copy_s2t_sfdo_h1_1,
+                                tCsSFDO_compact_s2t_h1_1[None, None, None, None, self.k_halves + 1],
+                                tCtSFDO_compact_s2t_h1_1,
+                            )
                 cute.arch.fence_view_async_tmem_store()
                 cute.arch.fence_view_async_tmem_load()
             if iter_count == iter_count_origin:
@@ -3315,28 +3353,32 @@ class BlackwellFmhaBackwardDQ256:
             )
             if is_leader_cta:
                 if iter_count == iter_count_origin:
-                    cute.copy(
-                        tiled_copy_s2t_sfq_0,
-                        tCsSFQ_compact_s2t_0[None, None, None, None, 0],
-                        tCtSFQ_compact_s2t_0,
-                    )
-                    if cutlass.const_expr(self.k_halves > 1):
+                    if cutlass.const_expr(self.block_scaled):
                         cute.copy(
-                            tiled_copy_s2t_sfq_h1_0,
-                            tCsSFQ_compact_s2t_h1_0[None, None, None, None, 1],
-                            tCtSFQ_compact_s2t_h1_0,
+                            tiled_copy_s2t_sfq_0,
+                            tCsSFQ_compact_s2t_0[None, None, None, None, 0],
+                            tCtSFQ_compact_s2t_0,
                         )
-                    cute.copy(
-                        tiled_copy_s2t_sfk,
-                        tCsSFK_compact_s2t[s2t_sfk_stage_coord],
-                        tCtSFK_compact_s2t,
-                    )
                     if cutlass.const_expr(self.k_halves > 1):
+                        if cutlass.const_expr(self.block_scaled):
+                            cute.copy(
+                                tiled_copy_s2t_sfq_h1_0,
+                                tCsSFQ_compact_s2t_h1_0[None, None, None, None, 1],
+                                tCtSFQ_compact_s2t_h1_0,
+                            )
+                    if cutlass.const_expr(self.block_scaled):
                         cute.copy(
-                            tiled_copy_s2t_sfk_h1,
-                            tCsSFK_compact_s2t_h1[s2t_sfk_stage_coord_h1],
-                            tCtSFK_compact_s2t_h1,
+                            tiled_copy_s2t_sfk,
+                            tCsSFK_compact_s2t[s2t_sfk_stage_coord],
+                            tCtSFK_compact_s2t,
                         )
+                    if cutlass.const_expr(self.k_halves > 1):
+                        if cutlass.const_expr(self.block_scaled):
+                            cute.copy(
+                                tiled_copy_s2t_sfk_h1,
+                                tCsSFK_compact_s2t_h1[s2t_sfk_stage_coord_h1],
+                                tCtSFK_compact_s2t_h1,
+                            )
                     cute.arch.fence_view_async_tmem_store()
                     cute.arch.fence_view_async_tmem_load()
 
@@ -3358,8 +3400,9 @@ class BlackwellFmhaBackwardDQ256:
                     _tSTtSFQ = tSTtSFQ_h1_0 if k_half > 0 else tSTtSFQ_0
                     _tSTtSFK = tSTtSFK_h1 if k_half > 0 else tSTtSFK
                     for k_block in cutlass.range_constexpr(4):
-                        QK_tiled_mma.set(tcgen05.Field.SFA, _tSTtSFQ[(None, None, k_block)].iterator)
-                        QK_tiled_mma.set(tcgen05.Field.SFB, _tSTtSFK[(None, None, k_block)].iterator)
+                        if cutlass.const_expr(self.block_scaled):
+                            QK_tiled_mma.set(tcgen05.Field.SFA, _tSTtSFQ[(None, None, k_block)].iterator)
+                            QK_tiled_mma.set(tcgen05.Field.SFB, _tSTtSFK[(None, None, k_block)].iterator)
                         cute.gemm(
                             QK_tiled_mma,
                             tStS_0[None, None, None],
@@ -3383,8 +3426,9 @@ class BlackwellFmhaBackwardDQ256:
                     _tDPtSFV = tDPtSFV_h1 if k_half > 0 else tDPtSFV
                     for k_block in cutlass.range_constexpr(4):
                         _tDPtSFDO = tDPtSFDO_h1_0 if k_half > 0 else tDPtSFDO_0
-                        DOV_tiled_mma.set(tcgen05.Field.SFA, _tDPtSFDO[None, None, k_block].iterator)
-                        DOV_tiled_mma.set(tcgen05.Field.SFB, _tDPtSFV[None, None, k_block].iterator)
+                        if cutlass.const_expr(self.block_scaled):
+                            DOV_tiled_mma.set(tcgen05.Field.SFA, _tDPtSFDO[None, None, k_block].iterator)
+                            DOV_tiled_mma.set(tcgen05.Field.SFB, _tDPtSFV[None, None, k_block].iterator)
                         cute.gemm(
                             DOV_tiled_mma,
                             tDPtDP_0[None, None, None],
@@ -3398,17 +3442,19 @@ class BlackwellFmhaBackwardDQ256:
                 mma_compute_dP_producer_state_0.advance()
 
                 if iter_count == iter_count_origin:
-                    cute.copy(
-                        tiled_copy_s2t_sfq_1,
-                        tCsSFQ_compact_s2t_1[None, None, None, None, self.k_halves],
-                        tCtSFQ_compact_s2t_1,
-                    )
-                    if cutlass.const_expr(self.k_halves > 1):
+                    if cutlass.const_expr(self.block_scaled):
                         cute.copy(
-                            tiled_copy_s2t_sfq_h1_1,
-                            tCsSFQ_compact_s2t_h1_1[None, None, None, None, self.k_halves + 1],
-                            tCtSFQ_compact_s2t_h1_1,
+                            tiled_copy_s2t_sfq_1,
+                            tCsSFQ_compact_s2t_1[None, None, None, None, self.k_halves],
+                            tCtSFQ_compact_s2t_1,
                         )
+                    if cutlass.const_expr(self.k_halves > 1):
+                        if cutlass.const_expr(self.block_scaled):
+                            cute.copy(
+                                tiled_copy_s2t_sfq_h1_1,
+                                tCsSFQ_compact_s2t_h1_1[None, None, None, None, self.k_halves + 1],
+                                tCtSFQ_compact_s2t_h1_1,
+                            )
                     cute.arch.fence_view_async_tmem_store()
                     cute.arch.fence_view_async_tmem_load()
 
@@ -3420,8 +3466,9 @@ class BlackwellFmhaBackwardDQ256:
                     _tSTtSFQ = tSTtSFQ_h1_1 if k_half > 0 else tSTtSFQ_1
                     _tSTtSFK = tSTtSFK_h1 if k_half > 0 else tSTtSFK
                     for k_block in cutlass.range_constexpr(4):
-                        QK_tiled_mma.set(tcgen05.Field.SFA, _tSTtSFQ[(None, None, k_block)].iterator)
-                        QK_tiled_mma.set(tcgen05.Field.SFB, _tSTtSFK[(None, None, k_block)].iterator)
+                        if cutlass.const_expr(self.block_scaled):
+                            QK_tiled_mma.set(tcgen05.Field.SFA, _tSTtSFQ[(None, None, k_block)].iterator)
+                            QK_tiled_mma.set(tcgen05.Field.SFB, _tSTtSFK[(None, None, k_block)].iterator)
                         cute.gemm(
                             QK_tiled_mma,
                             tStS_1[None, None, None],
@@ -3447,8 +3494,9 @@ class BlackwellFmhaBackwardDQ256:
                     _tDPtSFV = tDPtSFV_h1 if k_half > 0 else tDPtSFV
                     for k_block in cutlass.range_constexpr(4):
                         _tDPtSFDO = tDPtSFDO_h1_1 if k_half > 0 else tDPtSFDO_1
-                        DOV_tiled_mma.set(tcgen05.Field.SFA, _tDPtSFDO[None, None, k_block].iterator)
-                        DOV_tiled_mma.set(tcgen05.Field.SFB, _tDPtSFV[None, None, k_block].iterator)
+                        if cutlass.const_expr(self.block_scaled):
+                            DOV_tiled_mma.set(tcgen05.Field.SFA, _tDPtSFDO[None, None, k_block].iterator)
+                            DOV_tiled_mma.set(tcgen05.Field.SFB, _tDPtSFV[None, None, k_block].iterator)
                         cute.gemm(
                             DOV_tiled_mma,
                             tDPtDP_1[None, None, None],
@@ -3467,11 +3515,12 @@ class BlackwellFmhaBackwardDQ256:
             if is_leader_cta:
                 # SFK_mn is only consumed by dSK. Prepare it after S1 and DOV1
                 # so it does not delay either compute WG's S/dP input.
-                cute.copy(
-                    tiled_copy_s2t_sfk_mn,
-                    tCsSFK_mn_compact_s2t_mn[None, None, None, None, kt_stage],
-                    tCtSFK_mn_compact_s2t_mn,
-                )
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tiled_copy_s2t_sfk_mn,
+                        tCsSFK_mn_compact_s2t_mn[None, None, None, None, kt_stage],
+                        tCtSFK_mn_compact_s2t_mn,
+                    )
                 cute.arch.fence_view_async_tmem_store()
                 cute.arch.fence_view_async_tmem_load()
 
@@ -3491,8 +3540,9 @@ class BlackwellFmhaBackwardDQ256:
                     dSK_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                 for k_block in cutlass.range(0, cute.size(tDQrDS, mode=[2]), unroll_full=True):
                     sf_kblock_coord = (None, None, k_block)
-                    dSK_tiled_mma.set(tcgen05.Field.SFA, tDQtSFDS_0[sf_kblock_coord].iterator)
-                    dSK_tiled_mma.set(tcgen05.Field.SFB, tdQtSFK_mn[sf_kblock_coord].iterator)
+                    if cutlass.const_expr(self.block_scaled):
+                        dSK_tiled_mma.set(tcgen05.Field.SFA, tDQtSFDS_0[sf_kblock_coord].iterator)
+                        dSK_tiled_mma.set(tcgen05.Field.SFB, tdQtSFK_mn[sf_kblock_coord].iterator)
                     cute.gemm(
                         dSK_tiled_mma,
                         tdQtdQ_0,
@@ -3518,8 +3568,9 @@ class BlackwellFmhaBackwardDQ256:
                     dSK_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                 for k_block in cutlass.range(0, cute.size(tDQrDS, mode=[2]), unroll_full=True):
                     sf_kblock_coord = (None, None, k_block)
-                    dSK_tiled_mma.set(tcgen05.Field.SFA, tDQtSFDS_1[sf_kblock_coord].iterator)
-                    dSK_tiled_mma.set(tcgen05.Field.SFB, tdQtSFK_mn[sf_kblock_coord].iterator)
+                    if cutlass.const_expr(self.block_scaled):
+                        dSK_tiled_mma.set(tcgen05.Field.SFA, tDQtSFDS_1[sf_kblock_coord].iterator)
+                        dSK_tiled_mma.set(tcgen05.Field.SFB, tdQtSFK_mn[sf_kblock_coord].iterator)
                     cute.gemm(
                         dSK_tiled_mma,
                         tdQtdQ_1,
@@ -3698,23 +3749,26 @@ class BlackwellFmhaBackwardDQ256:
 
         if is_leader_cta:
             sfq_stage_base = sQ_stage * self.k_halves
-            cute.copy(
-                tiled_copy_s2t_sfq,
-                tCsSFQ_compact_s2t[None, None, None, None, sfq_stage_base],
-                tCtSFQ_compact_s2t,
-            )
-            if cutlass.const_expr(self.k_halves > 1):
+            if cutlass.const_expr(self.block_scaled):
                 cute.copy(
-                    tiled_copy_s2t_sfq_h1,
-                    tCsSFQ_compact_s2t_h1[None, None, None, None, sfq_stage_base + 1],
-                    tCtSFQ_compact_s2t_h1,
+                    tiled_copy_s2t_sfq,
+                    tCsSFQ_compact_s2t[None, None, None, None, sfq_stage_base],
+                    tCtSFQ_compact_s2t,
                 )
+            if cutlass.const_expr(self.k_halves > 1):
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tiled_copy_s2t_sfq_h1,
+                        tCsSFQ_compact_s2t_h1[None, None, None, None, sfq_stage_base + 1],
+                        tCtSFQ_compact_s2t_h1,
+                    )
 
-            cute.copy(
-                tiled_copy_s2t_sfk,
-                tCsSFK_compact_s2t[s2t_stage_coord],
-                tCtSFK_compact_s2t,
-            )
+            if cutlass.const_expr(self.block_scaled):
+                cute.copy(
+                    tiled_copy_s2t_sfk,
+                    tCsSFK_compact_s2t[s2t_stage_coord],
+                    tCtSFK_compact_s2t,
+                )
             cute.arch.fence_view_async_tmem_store()
             cute.arch.fence_view_async_tmem_load()
             mma_compute_S_pipeline.producer_acquire(mma_compute_S_producer_state)
@@ -3726,8 +3780,9 @@ class BlackwellFmhaBackwardDQ256:
                 _tSTtSFQ = tSTtSFQ_h1 if k_half > 0 else tSTtSFQ
                 for k_block in cutlass.range_constexpr(4):
                     _sf_k = k_half * 4 + k_block
-                    QK_tiled_mma.set(tcgen05.Field.SFA, _tSTtSFQ[(None, None, k_block)].iterator)
-                    QK_tiled_mma.set(tcgen05.Field.SFB, tSTtSFK[(None, None, _sf_k)].iterator)
+                    if cutlass.const_expr(self.block_scaled):
+                        QK_tiled_mma.set(tcgen05.Field.SFA, _tSTtSFQ[(None, None, k_block)].iterator)
+                        QK_tiled_mma.set(tcgen05.Field.SFB, tSTtSFK[(None, None, _sf_k)].iterator)
                     cute.gemm(
                         QK_tiled_mma,
                         tStS[None, None, None],
@@ -3756,11 +3811,12 @@ class BlackwellFmhaBackwardDQ256:
                 None,
                 load_mma_K_consumer_state.index * self.k_halves,
             )
-            cute.copy(
-                tiled_copy_s2t_sfv,
-                tCsSFV_compact_s2t[s2t_stage_coord],
-                tCtSFV_compact_s2t,
-            )
+            if cutlass.const_expr(self.block_scaled):
+                cute.copy(
+                    tiled_copy_s2t_sfv,
+                    tCsSFV_compact_s2t[s2t_stage_coord],
+                    tCtSFV_compact_s2t,
+                )
             s2t_stage_coord_h1 = (
                 None,
                 None,
@@ -3769,16 +3825,18 @@ class BlackwellFmhaBackwardDQ256:
                 load_mma_K_consumer_state.index * self.k_halves + 1,
             )
             if cutlass.const_expr(self.k_halves > 1):
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tiled_copy_s2t_sfv_h1,
+                        tCsSFV_compact_s2t_h1[s2t_stage_coord_h1],
+                        tCtSFV_compact_s2t_h1,
+                    )
+            if cutlass.const_expr(self.block_scaled):
                 cute.copy(
-                    tiled_copy_s2t_sfv_h1,
-                    tCsSFV_compact_s2t_h1[s2t_stage_coord_h1],
-                    tCtSFV_compact_s2t_h1,
+                    tiled_copy_s2t_sfdo,
+                    tCsSFDO_compact_s2t[None, None, None, None, sDO_stage],
+                    tCtSFDO_compact_s2t,
                 )
-            cute.copy(
-                tiled_copy_s2t_sfdo,
-                tCsSFDO_compact_s2t[None, None, None, None, sDO_stage],
-                tCtSFDO_compact_s2t,
-            )
             cute.arch.fence_view_async_tmem_store()
             cute.arch.fence_view_async_tmem_load()
             DOV_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -3789,8 +3847,9 @@ class BlackwellFmhaBackwardDQ256:
                 _tDPtSFV = tDPtSFV_h1 if k_half > 0 else tDPtSFV
                 for k_block in cutlass.range_constexpr(4):
                     _sf_k = k_half * 4 + k_block
-                    DOV_tiled_mma.set(tcgen05.Field.SFA, tDPtSFDO[None, None, _sf_k].iterator)
-                    DOV_tiled_mma.set(tcgen05.Field.SFB, _tDPtSFV[None, None, k_block].iterator)
+                    if cutlass.const_expr(self.block_scaled):
+                        DOV_tiled_mma.set(tcgen05.Field.SFA, tDPtSFDO[None, None, _sf_k].iterator)
+                        DOV_tiled_mma.set(tcgen05.Field.SFB, _tDPtSFV[None, None, k_block].iterator)
                     cute.gemm(
                         DOV_tiled_mma,
                         tDPtDP[None, None, None],
@@ -3825,11 +3884,12 @@ class BlackwellFmhaBackwardDQ256:
             if is_leader_cta:
                 load_mma_K_pipeline.consumer_wait(load_mma_K_consumer_state)
                 mma_compute_S_pipeline.producer_acquire(mma_compute_S_producer_state)
-                cute.copy(
-                    tiled_copy_s2t_sfk,
-                    tCsSFK_compact_s2t[s2t_stage_coord],
-                    tCtSFK_compact_s2t,
-                )
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tiled_copy_s2t_sfk,
+                        tCsSFK_compact_s2t[s2t_stage_coord],
+                        tCtSFK_compact_s2t,
+                    )
                 cute.arch.fence_view_async_tmem_store()
                 cute.arch.fence_view_async_tmem_load()
                 QK_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -3839,8 +3899,9 @@ class BlackwellFmhaBackwardDQ256:
                     _tSTtSFQ = tSTtSFQ_h1 if k_half > 0 else tSTtSFQ
                     for k_block in cutlass.range_constexpr(4):
                         _sf_k = k_half * 4 + k_block
-                        QK_tiled_mma.set(tcgen05.Field.SFA, _tSTtSFQ[(None, None, k_block)].iterator)
-                        QK_tiled_mma.set(tcgen05.Field.SFB, tSTtSFK[(None, None, _sf_k)].iterator)
+                        if cutlass.const_expr(self.block_scaled):
+                            QK_tiled_mma.set(tcgen05.Field.SFA, _tSTtSFQ[(None, None, k_block)].iterator)
+                            QK_tiled_mma.set(tcgen05.Field.SFB, tSTtSFK[(None, None, _sf_k)].iterator)
                         cute.gemm(
                             QK_tiled_mma,
                             tStS[None, None, None],
@@ -3869,11 +3930,12 @@ class BlackwellFmhaBackwardDQ256:
                     None,
                     load_mma_K_consumer_state.index * self.k_halves,
                 )
-                cute.copy(
-                    tiled_copy_s2t_sfv,
-                    tCsSFV_compact_s2t[s2t_stage_coord],
-                    tCtSFV_compact_s2t,
-                )
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tiled_copy_s2t_sfv,
+                        tCsSFV_compact_s2t[s2t_stage_coord],
+                        tCtSFV_compact_s2t,
+                    )
                 s2t_stage_coord_h1 = (
                     None,
                     None,
@@ -3882,11 +3944,12 @@ class BlackwellFmhaBackwardDQ256:
                     load_mma_K_consumer_state.index * self.k_halves + 1,
                 )
                 if cutlass.const_expr(self.k_halves > 1):
-                    cute.copy(
-                        tiled_copy_s2t_sfv_h1,
-                        tCsSFV_compact_s2t_h1[s2t_stage_coord_h1],
-                        tCtSFV_compact_s2t_h1,
-                    )
+                    if cutlass.const_expr(self.block_scaled):
+                        cute.copy(
+                            tiled_copy_s2t_sfv_h1,
+                            tCsSFV_compact_s2t_h1[s2t_stage_coord_h1],
+                            tCtSFV_compact_s2t_h1,
+                        )
                 cute.arch.fence_view_async_tmem_store()
                 cute.arch.fence_view_async_tmem_load()
                 DOV_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -3897,8 +3960,9 @@ class BlackwellFmhaBackwardDQ256:
                     _tDPtSFV = tDPtSFV_h1 if k_half > 0 else tDPtSFV
                     for k_block in cutlass.range_constexpr(4):
                         _sf_k = k_half * 4 + k_block
-                        DOV_tiled_mma.set(tcgen05.Field.SFA, tDPtSFDO[None, None, _sf_k].iterator)
-                        DOV_tiled_mma.set(tcgen05.Field.SFB, _tDPtSFV[None, None, k_block].iterator)
+                        if cutlass.const_expr(self.block_scaled):
+                            DOV_tiled_mma.set(tcgen05.Field.SFA, tDPtSFDO[None, None, _sf_k].iterator)
+                            DOV_tiled_mma.set(tcgen05.Field.SFB, _tDPtSFV[None, None, k_block].iterator)
                         cute.gemm(
                             DOV_tiled_mma,
                             tDPtDP[None, None, None],
@@ -3931,25 +3995,27 @@ class BlackwellFmhaBackwardDQ256:
             # Start: dQ += dS * KT (TMEM accumulation across all K-tiles).
             kt_stage = load_mma_K_release_state.index
             if is_leader_cta:
-                cute.copy(
-                    tiled_copy_s2t_sfk_mn,
-                    tCsSFK_mn_compact_s2t_mn[None, None, None, None, kt_stage],
-                    tCtSFK_mn_compact_s2t_mn,
-                )
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tiled_copy_s2t_sfk_mn,
+                        tCsSFK_mn_compact_s2t_mn[None, None, None, None, kt_stage],
+                        tCtSFK_mn_compact_s2t_mn,
+                    )
                 cute.arch.fence_view_async_tmem_store()
                 cute.arch.fence_view_async_tmem_load()
             if is_leader_cta:
                 compute_mma_dS_pipeline.consumer_wait(compute_mma_dS_consumer_state)
                 for k_block in cutlass.range(0, cute.size(tDQrDS, mode=[2]), unroll_full=True):
                     sf_kblock_coord = (None, None, k_block)
-                    dSK_tiled_mma.set(
-                        tcgen05.Field.SFA,
-                        tDQtSFDS[sf_kblock_coord].iterator,
-                    )
-                    dSK_tiled_mma.set(
-                        tcgen05.Field.SFB,
-                        tdQtSFK_mn[sf_kblock_coord].iterator,
-                    )
+                    if cutlass.const_expr(self.block_scaled):
+                        dSK_tiled_mma.set(
+                            tcgen05.Field.SFA,
+                            tDQtSFDS[sf_kblock_coord].iterator,
+                        )
+                        dSK_tiled_mma.set(
+                            tcgen05.Field.SFB,
+                            tdQtSFK_mn[sf_kblock_coord].iterator,
+                        )
                     cute.gemm(
                         dSK_tiled_mma,
                         tdQtdQ,
@@ -3988,11 +4054,12 @@ class BlackwellFmhaBackwardDQ256:
             )
             if is_leader_cta:
                 mma_compute_S_pipeline.producer_acquire(mma_compute_S_producer_state, peak_mma_compute_S_status)
-                cute.copy(
-                    tiled_copy_s2t_sfk,
-                    tCsSFK_compact_s2t[s2t_stage_coord],
-                    tCtSFK_compact_s2t,
-                )
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tiled_copy_s2t_sfk,
+                        tCsSFK_compact_s2t[s2t_stage_coord],
+                        tCtSFK_compact_s2t,
+                    )
                 cute.arch.fence_view_async_tmem_store()
                 cute.arch.fence_view_async_tmem_load()
                 QK_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -4002,8 +4069,9 @@ class BlackwellFmhaBackwardDQ256:
                     _tSTtSFQ = tSTtSFQ_h1 if k_half > 0 else tSTtSFQ
                     for k_block in cutlass.range_constexpr(4):
                         _sf_k = k_half * 4 + k_block
-                        QK_tiled_mma.set(tcgen05.Field.SFA, _tSTtSFQ[(None, None, k_block)].iterator)
-                        QK_tiled_mma.set(tcgen05.Field.SFB, tSTtSFK[(None, None, _sf_k)].iterator)
+                        if cutlass.const_expr(self.block_scaled):
+                            QK_tiled_mma.set(tcgen05.Field.SFA, _tSTtSFQ[(None, None, k_block)].iterator)
+                            QK_tiled_mma.set(tcgen05.Field.SFB, tSTtSFK[(None, None, _sf_k)].iterator)
                         cute.gemm(
                             QK_tiled_mma,
                             tStS[None, None, None],
@@ -4033,11 +4101,12 @@ class BlackwellFmhaBackwardDQ256:
                     None,
                     load_mma_K_consumer_state.index * self.k_halves,
                 )
-                cute.copy(
-                    tiled_copy_s2t_sfv,
-                    tCsSFV_compact_s2t[s2t_stage_coord],
-                    tCtSFV_compact_s2t,
-                )
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tiled_copy_s2t_sfv,
+                        tCsSFV_compact_s2t[s2t_stage_coord],
+                        tCtSFV_compact_s2t,
+                    )
                 s2t_stage_coord_h1 = (
                     None,
                     None,
@@ -4046,11 +4115,12 @@ class BlackwellFmhaBackwardDQ256:
                     load_mma_K_consumer_state.index * self.k_halves + 1,
                 )
                 if cutlass.const_expr(self.k_halves > 1):
-                    cute.copy(
-                        tiled_copy_s2t_sfv_h1,
-                        tCsSFV_compact_s2t_h1[s2t_stage_coord_h1],
-                        tCtSFV_compact_s2t_h1,
-                    )
+                    if cutlass.const_expr(self.block_scaled):
+                        cute.copy(
+                            tiled_copy_s2t_sfv_h1,
+                            tCsSFV_compact_s2t_h1[s2t_stage_coord_h1],
+                            tCtSFV_compact_s2t_h1,
+                        )
                 cute.arch.fence_view_async_tmem_store()
                 cute.arch.fence_view_async_tmem_load()
                 # dP = V * dO
@@ -4061,8 +4131,9 @@ class BlackwellFmhaBackwardDQ256:
                     _tDPtSFV = tDPtSFV_h1 if k_half > 0 else tDPtSFV
                     for k_block in cutlass.range_constexpr(4):
                         _sf_k = k_half * 4 + k_block
-                        DOV_tiled_mma.set(tcgen05.Field.SFA, tDPtSFDO[None, None, _sf_k].iterator)
-                        DOV_tiled_mma.set(tcgen05.Field.SFB, _tDPtSFV[None, None, k_block].iterator)
+                        if cutlass.const_expr(self.block_scaled):
+                            DOV_tiled_mma.set(tcgen05.Field.SFA, tDPtSFDO[None, None, _sf_k].iterator)
+                            DOV_tiled_mma.set(tcgen05.Field.SFB, _tDPtSFV[None, None, k_block].iterator)
                         cute.gemm(
                             DOV_tiled_mma,
                             tDPtDP[None, None, None],
@@ -4091,25 +4162,27 @@ class BlackwellFmhaBackwardDQ256:
         for i in cutlass.range(cutlass.min(2, iter_count_origin), unroll_full=True):
             kt_stage = load_mma_K_release_state.index
             if is_leader_cta:
-                cute.copy(
-                    tiled_copy_s2t_sfk_mn,
-                    tCsSFK_mn_compact_s2t_mn[None, None, None, None, kt_stage],
-                    tCtSFK_mn_compact_s2t_mn,
-                )
+                if cutlass.const_expr(self.block_scaled):
+                    cute.copy(
+                        tiled_copy_s2t_sfk_mn,
+                        tCsSFK_mn_compact_s2t_mn[None, None, None, None, kt_stage],
+                        tCtSFK_mn_compact_s2t_mn,
+                    )
                 cute.arch.fence_view_async_tmem_store()
                 cute.arch.fence_view_async_tmem_load()
             if is_leader_cta:
                 compute_mma_dS_pipeline.consumer_wait(compute_mma_dS_consumer_state)
                 for k_block in cutlass.range(0, cute.size(tDQrDS, mode=[2]), unroll_full=True):
                     sf_kblock_coord = (None, None, k_block)
-                    dSK_tiled_mma.set(
-                        tcgen05.Field.SFA,
-                        tDQtSFDS[sf_kblock_coord].iterator,
-                    )
-                    dSK_tiled_mma.set(
-                        tcgen05.Field.SFB,
-                        tdQtSFK_mn[sf_kblock_coord].iterator,
-                    )
+                    if cutlass.const_expr(self.block_scaled):
+                        dSK_tiled_mma.set(
+                            tcgen05.Field.SFA,
+                            tDQtSFDS[sf_kblock_coord].iterator,
+                        )
+                        dSK_tiled_mma.set(
+                            tcgen05.Field.SFB,
+                            tdQtSFK_mn[sf_kblock_coord].iterator,
+                        )
                     cute.gemm(
                         dSK_tiled_mma,
                         tdQtdQ,
@@ -4166,6 +4239,7 @@ class BlackwellFmhaBackwardDQ256:
         dS_stage_offset: int,  # 0 for warp 0, 2 for warp 1
         trip_count_mask: Int32 = Int32(0),  # per-warp trip count for causal bounds
         cumulative_trip_count: Int32 = Int32(0),  # accumulated trip_count across persistent tiles
+        pt: Optional[tuple] = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         Q, K, _, _ = problem_shape
@@ -4263,10 +4337,15 @@ class BlackwellFmhaBackwardDQ256:
             window_size_right,
         )
 
-        if cutlass.const_expr(not self.online_ds_scale):
+        if cutlass.const_expr(self.block_scaled and not self.online_ds_scale):
             d256_primitives.store_identity_mxfp8_scales_to_tmem(self, tDQtSFDS, tidx)
             cute.arch.fence_view_async_tmem_store()
+        dS_mul = scale_softmax
+        if cutlass.const_expr(self.pertensor):
+            dS_mul = pt[2]
 
+        # This warp group's Q rows are fixed across the K loop; a Q tail must be masked on every K tile.
+        is_residual_q = (blk_coord_q_mask + 1) * (self.tile_shape_Q // self.use_2cta_divisor) > Q
         while iter_count > 0:
             peak_S_consumer_status = mma_compute_S_pipeline.consumer_try_wait(mma_compute_S_consumer_state)
 
@@ -4283,6 +4362,7 @@ class BlackwellFmhaBackwardDQ256:
 
             is_masked_tile = (
                 is_beyond_warp_range
+                or is_residual_q
                 or is_residual_k
                 or iter_num <= masked_leading_count
                 or (iter_num > masked_leading_count + unmasked_count and iter_num <= masked_leading_count + unmasked_count + masked_trailing_count)
@@ -4301,6 +4381,24 @@ class BlackwellFmhaBackwardDQ256:
             if cutlass.const_expr(wg_idx == 0):
                 self.dS_sync_barrier_compute0.arrive()
 
+            log2_e = Float32(math.log2(math.e))
+            softmax_scale_log2_e = scale_softmax * log2_e
+            if cutlass.const_expr(self.pertensor):
+                softmax_scale_log2_e = softmax_scale_log2_e * pt[0]
+            # attn_scale = 0: S must not enter the exponent (an overflowed block-scaled S times 0 is NaN).
+            if softmax_scale_log2_e == Float32(0.0):
+                tTR_rS.fill(0.0)
+            for i in cutlass.range(0, cute.size(tTR_rS), 2, unroll_full=True):
+                tTR_rS[i], tTR_rS[i + 1] = cute.arch.fma_packed_f32x2(
+                    (tTR_rS[i], tTR_rS[i + 1]),
+                    (softmax_scale_log2_e, softmax_scale_log2_e),
+                    (lse, lse),
+                )
+
+                tTR_rS[i] = cute.math.exp2(tTR_rS[i], fastmath=True)
+                tTR_rS[i + 1] = cute.math.exp2(tTR_rS[i + 1], fastmath=True)
+
+            # Masked cells are zeroed on P, after the exponent (see the dK/dV kernel).
             if is_masked_tile:
                 fmha_masks.FusedMask.apply_mask(
                     self.mask_type,
@@ -4314,19 +4412,8 @@ class BlackwellFmhaBackwardDQ256:
                         index_q + blk_coord_q_mask * (self.tile_shape_Q // self.use_2cta_divisor),
                         index_k + iter_index * self.tile_shape_K,
                     ),
+                    mask_value=0.0,
                 )
-
-            log2_e = Float32(math.log2(math.e))
-            softmax_scale_log2_e = scale_softmax * log2_e
-            for i in cutlass.range(0, cute.size(tTR_rS), 2, unroll_full=True):
-                tTR_rS[i], tTR_rS[i + 1] = cute.arch.fma_packed_f32x2(
-                    (tTR_rS[i], tTR_rS[i + 1]),
-                    (softmax_scale_log2_e, softmax_scale_log2_e),
-                    (lse, lse),
-                )
-
-                tTR_rS[i] = cute.math.exp2(tTR_rS[i], fastmath=True)
-                tTR_rS[i + 1] = cute.math.exp2(tTR_rS[i + 1], fastmath=True)
 
             # S is already in registers: overlap softmax with the independent
             # dO @ V MMA, then wait only when dP is actually consumed.
@@ -4340,12 +4427,19 @@ class BlackwellFmhaBackwardDQ256:
 
             # Read sum_OdO directly from global memory (q_global_idx computed earlier for LSE)
             for i in cutlass.range(0, cute.size(tTR_rDP), 2, unroll_full=True):
-                tTR_rDP[i], tTR_rDP[i + 1] = cute.arch.add_packed_f32x2(
-                    (tTR_rDP[i], tTR_rDP[i + 1]),
-                    (sum_OdO_val, sum_OdO_val),
-                )
+                if cutlass.const_expr(self.pertensor):
+                    tTR_rDP[i], tTR_rDP[i + 1] = cute.arch.fma_packed_f32x2(
+                        (tTR_rDP[i], tTR_rDP[i + 1]),
+                        (pt[1], pt[1]),
+                        (sum_OdO_val, sum_OdO_val),
+                    )
+                else:
+                    tTR_rDP[i], tTR_rDP[i + 1] = cute.arch.add_packed_f32x2(
+                        (tTR_rDP[i], tTR_rDP[i + 1]),
+                        (sum_OdO_val, sum_OdO_val),
+                    )
                 tTR_rDP[i], tTR_rDP[i + 1] = cute.arch.mul_packed_f32x2((tTR_rDP[i], tTR_rDP[i + 1]), (tTR_rS[i], tTR_rS[i + 1]))
-                tTR_rDP[i], tTR_rDP[i + 1] = cute.arch.mul_packed_f32x2((tTR_rDP[i], tTR_rDP[i + 1]), (scale_softmax, scale_softmax))
+                tTR_rDP[i], tTR_rDP[i + 1] = cute.arch.mul_packed_f32x2((tTR_rDP[i], tTR_rDP[i + 1]), (dS_mul, dS_mul))
 
             peak_dS_producer_status = compute_mma_dS_pipeline.producer_try_acquire(compute_mma_dS_producer_state)
             if cutlass.const_expr(self.online_ds_scale):
@@ -4436,6 +4530,8 @@ class BlackwellFmhaBackwardDQ256:
         scale_softmax: Float32,
         # (mma_compute_dQ_pipeline, mma_compute_dQ_consumer_state)
         pipeline_args: tuple,
+        pt: Optional[tuple] = None,
+        amax_dQ: Optional[cute.Tensor] = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         Q, _, D, HB = problem_shape
@@ -4476,6 +4572,8 @@ class BlackwellFmhaBackwardDQ256:
         cute.copy(tiled_t2r_dQ, tTR_tdQ, tTR_rdQ)
 
         cute.arch.fence_view_async_tmem_load()
+        if cutlass.const_expr(self.pertensor):
+            cute_common.scale_fp8_output(self, tTR_rdQ, pt[3], pt[4], amax_dQ)
 
         cute_common.store(self, tTR_gdQ, tTR_rdQ, tTR_cdQ, (Q, D))
 

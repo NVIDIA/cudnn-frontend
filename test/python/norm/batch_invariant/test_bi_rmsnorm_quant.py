@@ -37,6 +37,7 @@ def _inputs(rows, hidden, dtype, seed, device):
     return adversarial(rows, hidden, dtype, seed, device), weight(hidden, dtype, seed + 1, device)
 
 
+@pytest.mark.cpu_only_test
 def test_fp8_model_matches_the_exact_conversion():
     """The vectorized oracle of :func:`quantize_tensor` is the exact ``cvt.rn.satfinite`` model on midpoints, the
     saturation boundary, infinities and subnormals of both formats (host only)."""
@@ -142,6 +143,16 @@ def test_matches_rmsnorm_then_quantize(bi_device, leaf):
     unfused = build(x, w, training=True, out_dtype=leaf)[1]()
     assert_bitwise({"y": fused["y"], "rstd": fused["rstd"]}, unfused, "fused Y vs RMSNorm")
     assert_bitwise({"q": fused["q"]}, {"q": quantize_tensor(unfused["y"], "e4m3", "mul", 0.37)}, "fused Q vs quantized Y")
+
+
+def test_y_copy(bi_device):
+    """A pointwise identity of the virtual FP32 Y stores Y converted to BF16: the bytes of the RMSNorm graph that stores
+    a BF16 Y, beside the codes of the FP32 Y."""
+    x, w = _inputs(ROWS, 4096, torch.bfloat16, 35, bi_device)
+    fused = build_quant(x, w, op="div", y_copy=torch.bfloat16, training=True)[1]()
+    assert_bitwise(fused, exact_quant(x, w, op="div", y_copy=torch.bfloat16), "exact model")
+    unfused = build(x, w, training=True)[1]()
+    assert_bitwise({"y": fused["y"], "rstd": fused["rstd"]}, unfused, "the copy vs the RMSNorm graph that stores Y")
 
 
 @pytest.mark.parametrize("hidden,dtype", [pytest.param(4096, torch.bfloat16, id="bf16-h4096"), pytest.param(2049, torch.float32, id="fp32-h2049")])

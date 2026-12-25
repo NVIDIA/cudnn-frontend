@@ -66,15 +66,20 @@ def tma_producer_loop(
     b_mcast_mask,
     chunks=1,
     cc: cutlass.Constexpr = False,
+    chunk=None,
 ):
-    """``cc``: the in-CTA chunk fold (static); ``chunks`` is then its count, a runtime value (the operands' batch extent)."""
+    """``cc``: the in-CTA chunk fold (static); ``chunks`` is then its count, a runtime value (the operands' batch extent).
+    ``chunk``: the in-cluster split's rank, the one chunk of the split views this CTA streams for every tile."""
     work_tile = tile_sched.initial_work_tile_info()
     while work_tile.is_valid_tile:
         coord = work_tile.tile_idx
         if cutlass.const_expr(not cc):
             # ((atom_v, rest_v), RestK): this tile's A rows / B columns, all k-tiles
-            tAgA_slice = tAgA[(None, coord[0] // atom_thr_size, None, coord[2])]
-            tBgB_slice = tBgB[(None, coord[1], None, coord[2])]
+            l = coord[2]
+            if cutlass.const_expr(chunk is not None):
+                l = chunk
+            tAgA_slice = tAgA[(None, coord[0] // atom_thr_size, None, l)]
+            tBgB_slice = tBgB[(None, coord[1], None, l)]
             ab_producer = tma_produce_ktiles(
                 k_tile_cnt,
                 ab_producer,
@@ -106,3 +111,23 @@ def tma_producer_loop(
         tile_sched.advance_to_next_work()
         work_tile = tile_sched.get_current_work()
     ab_producer.tail()
+
+
+@cute.jit
+def stream_operand(k_tile_cnt, tile_sched, producer, atom, src, dst, dim: cutlass.Constexpr):
+    """Unicast one operand of a workspace split. B can stream while the converters prepare A."""
+    tile = tile_sched.initial_work_tile_info()
+    while tile.is_valid_tile:
+        coord = tile.tile_idx
+        tiles = src[(None, coord[dim], None, coord[2])]
+        producer.reset()
+        peek = producer.try_acquire()
+        for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+            stage = producer.acquire_and_advance(peek)
+            cute.copy(atom, tiles[(None, stage.count)], dst[(None, stage.index)], tma_bar_ptr=stage.barrier)
+            peek = cutlass.Boolean(1)
+            if stage.count + 1 < k_tile_cnt:
+                peek = producer.try_acquire()
+        tile_sched.advance_to_next_work()
+        tile = tile_sched.get_current_work()
+    producer.tail()

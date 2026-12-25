@@ -7,13 +7,10 @@
 """Device helpers shared by the forward megakernels: peer address lookup, readiness-counter arrive
 and wait, a counting block barrier, the task swizzle and an overflow-safe ceiling division."""
 
-import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
-
-from .persistent_bf16_fwd_contract import MLP_SUPERGROUP_SIZE
 
 
 @cute.jit
@@ -55,45 +52,10 @@ def _counter_arrive_gpu(
     )
 
 
-@cute.jit
-def _swizzled_mlp_tile_coord_i32(
-    row_blocks: Int32,
-    col_blocks: Int32,
-    task_idx: Int32,
-) -> tuple[Int32, Int32]:
-    """Task index -> (row block, column block) of a ``row_blocks`` x ``col_blocks`` tile grid: row-major
-    inside supergroups of MLP_SUPERGROUP_SIZE columns, the row order reversed in every other supergroup
-    (ThunderKittens' swizzle); columns past the last full supergroup form one row-major section."""
-
-    supergroup_size = Int32(MLP_SUPERGROUP_SIZE)
-    supergroup_numel = row_blocks * supergroup_size
-    supergroup_idx = task_idx // supergroup_numel
-    supersection_cols = (col_blocks // supergroup_size) * supergroup_size
-    supersection_numel = row_blocks * supersection_cols
-    finalsection_cols = col_blocks - supersection_cols
-    # With a column count that is a multiple of the supergroup size the
-    # remainder branch is unreachable for valid tasks, but CuTe still lowers
-    # both dynamic regions; keep the dead-region divisor nonzero.
-    safe_finalsection_cols = cutlass.max(Int32(1), finalsection_cols)
-    row_idx = Int32(0)
-    col_idx = Int32(0)
-    if task_idx < supersection_numel:
-        row_idx = (task_idx % supergroup_numel) // supergroup_size
-        col_idx = supergroup_idx * supergroup_size + task_idx % supergroup_size
-    else:
-        remainder_task_id = task_idx - supersection_numel
-        row_idx = remainder_task_id // safe_finalsection_cols
-        col_idx = supersection_cols + remainder_task_id % safe_finalsection_cols
-    if supergroup_idx % Int32(2) != Int32(0):
-        row_idx = row_blocks - row_idx - Int32(1)
-    return row_idx, col_idx
-
-
 __all__ = [
     "_peer_address",
     "_sync_threads_count",
     "_counter_arrive_gpu",
-    "_swizzled_mlp_tile_coord_i32",
 ]
 
 

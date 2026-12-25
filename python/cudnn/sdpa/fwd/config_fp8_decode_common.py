@@ -14,3 +14,13 @@ class TemplateParamsDecode(TemplateParams):
 
     decode_head_dim: int = 128
     decode_live_columns: int = 0
+    # Under PDL the tile releases its dependent after the prologue when its RUNTIME grid has at most this many CTAs (one wave:
+    # the device's SM count), else at grid exit; 0 = always at exit.
+    decode_pdl_release_ctas: int = 0
+    # The batch-invariant tile's PDL release: 1 = after the prologue, 0 = at grid exit (batch_invariant.lower decides).
+    decode_pdl_early_release: int = 0
+    # The batch-invariant split's persistent walk (KV_CHUNK_SPLIT=2): its fixed CTA count; 0 = one CTA per absolute chunk.
+    decode_bi_persist_ctas: int = 0
+    # CTAs per SM the 32-column swap-AB unit is built for (d128_wide_resident_ctas): 1 = the whole SM and a deeper K / V ring;
+    # 0 = the tile's default.
+    decode_resident_ctas: int = 0

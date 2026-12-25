@@ -68,11 +68,16 @@ def _run_padded_full(
     lead=None,
     slack=0,
     handles=False,
+    sink=False,
+    runtime_scale=False,
+    cu_offsets=False,
     scores=None,
     inputs=None,
     d_qk=None,
     d_v=None,
     stats_log2=False,
+    multi_q=False,
+    packed_kv=False,
 ):
     """Build and execute a padded THD forward graph on the SM90 row; returns the packed Q/K/V,
     the O (and Stats) storage and the per-port geometry. ``stats`` is None, ``"token_major"``
@@ -84,7 +89,9 @@ def _run_padded_full(
     is None, or with ``handles`` the graph, its variant pack, workspace, offset and length tensors
     and token strides, for a caller that re-executes or captures the plan. ``inputs`` gives the packed Q/K/V by port
     instead of random data. ``d_qk`` / ``d_v`` (default the module's D) set the Q/K and V/O head dims; ``stats_log2``
-    asks for base-2 Stats."""
+    asks for base-2 Stats. ``cu_offsets`` declares the lengths as ``cu_seq_len_q/kv`` and binds those same tensors as
+    every port's offsets (in tokens, so ``pads`` must be empty). A failure after the plan is built raises ``ExecuteFailed``."""
+    assert not (cu_offsets and any(any(p) for p in pads.values())), "cu_seq_len offsets are the packed prefixes"
     dev = "cuda"
     gen = torch.Generator(device=dev).manual_seed(seed)
     b = len(lens_q)
@@ -99,6 +106,9 @@ def _run_padded_full(
     tot = {port: max(geom[p][1] for p in (("q", "o") if port in ("q", "o", "stats") else ("k", "v"))) for port in geom}
     heads = {"q": h_q, "o": h_q, "k": h_kv, "v": h_kv}
     s_max_q, s_max_kv = max(lens_q), max(lens_kv)
+    if multi_q:
+        # The plan is a prefill. A live one-token sequence can still run within its envelope.
+        s_max_q = max(2, s_max_q)
 
     packed, stor = {}, {}
     for port in ("q", "k", "v"):
@@ -114,6 +124,9 @@ def _run_padded_full(
             buf[geom[port][0][i] : geom[port][0][i] + n] = packed[port][cu : cu + n]
             cu += n
         stor[port] = buf
+    if packed_kv:
+        # TE's T2HD views share backing storage and a bucketed total can exceed its capacity.
+        stor["k"], stor["v"] = torch.stack((stor["k"], stor["v"]), dim=1).unbind(1)
     stor["o"] = torch.full((tot["o"] + s_max_q + slack, h_q, dims["o"]), _SENTINEL, device=dev, dtype=dtype)
 
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
@@ -121,8 +134,20 @@ def _run_padded_full(
 
     ro_type = {torch.int32: cudnn.data_type.INT32, torch.int64: cudnn.data_type.INT64}[offset_dtype]
     ro_by_port, ts_by_port, ro_graph = {}, {}, {}
+    cu = {}
+    if cu_offsets:
+        for side, lens in (("q", lens_q), ("kv", lens_kv)):
+            vals = torch.tensor([0] + lens, dtype=torch.int32, device=dev).cumsum(0, dtype=torch.int32).view(b + 1, 1, 1, 1)
+            cu[side] = (g.tensor_like(vals), vals)
+            vp[cu[side][0]] = vals
 
     def ragged(port, x, ts):
+        if cu_offsets:
+            node, vals = cu["kv" if port in ("k", "v") else "q"]
+            x.set_ragged_offset(node)
+            x.set_ragged_offset_multiplier(ts)
+            ro_by_port[port], ts_by_port[port] = vals, ts
+            return
         vals = geom[port][0] + [geom[port][1]]
         if edit_offsets is not None:
             vals = edit_offsets(port, vals)
@@ -144,7 +169,7 @@ def _run_padded_full(
             x.set_ragged_offset_multiplier(ts)
 
     for port, s_max in (("q", s_max_q), ("k", s_max_kv), ("v", s_max_kv)):
-        ts = heads[port] * dims[port]
+        ts = stor[port].stride(0)
         t[port] = g.tensor(name=port, dim=[b, heads[port], s_max, dims[port]], stride=[s_max * ts, dims[port], ts, 1], data_type=io)
         ragged(port, t[port], ts)
         vp[t[port]] = stor[port]
@@ -165,19 +190,37 @@ def _run_padded_full(
             score_kwargs[name] = node
     slq = torch.tensor(lens_q, dtype=torch.int32, device=dev).view(b, 1, 1, 1)
     slk = torch.tensor(lens_kv, dtype=torch.int32, device=dev).view(b, 1, 1, 1)
-    sq, skv = g.tensor_like(slq), g.tensor_like(slk)
-    vp[sq], vp[skv] = slq, slk
+    if cu_offsets:
+        lens_kw = dict(cu_seq_len_q=cu["q"][0], cu_seq_len_kv=cu["kv"][0])
+    else:
+        sq, skv = g.tensor_like(slq), g.tensor_like(slk)
+        vp[sq], vp[skv] = slq, slk
+        lens_kw = dict(seq_len_q=sq, seq_len_kv=skv)
+    if packed_kv:
+        lens_kw.update(max_total_seq_len_q=1024, max_total_seq_len_kv=1024)
+    sink_kw, sink_t = {}, None
+    if sink:
+        sink_t = torch.randn(1, h_q, 1, 1, generator=torch.Generator(device=dev).manual_seed(seed + 1), device=dev, dtype=torch.float32)
+        sink_node = g.tensor_like(sink_t)
+        vp[sink_node] = sink_t
+        sink_kw["sink_token"] = sink_node
+    attn_scale = 1.0 / math.sqrt(d)
+    if runtime_scale:
+        # TE's form: a pass-by-value FP32 scalar bound at execute.
+        attn_scale = g.tensor(name="attn_scale", dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT)
+        attn_scale.set_is_pass_by_value(True)
+        vp[attn_scale] = torch.full((1, 1, 1, 1), 1.0 / math.sqrt(d), dtype=torch.float32)
     o, st = g.sdpa(
         name="sdpa",
         q=t["q"],
         k=t["k"],
         v=t["v"],
         generate_stats=stats is not None,
-        attn_scale=1.0 / math.sqrt(d),
+        attn_scale=attn_scale,
         use_padding_mask=True,
-        seq_len_q=sq,
-        seq_len_kv=skv,
+        **lens_kw,
         **_mask_graph_kwargs(mask),
+        **sink_kw,
         **score_kwargs,
         **({"stats_use_log2": True} if stats_log2 else {}),
     )
@@ -200,15 +243,37 @@ def _run_padded_full(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, "sdpa_fwd_sm90_f16_three_wg")
+    if multi_q:
+        from cudnn.engines.manifest import family_for
+
+        engine = family_for(g).offered_ids()["sdpa_fwd_sm90_d128_multi_q"]
+        g.create_execution_plan(engine, {cudnn.knob_type.TILE_M: 128})
+        g.select_plan(g.get_execution_plan_count() - 1)
+        assert g.get_engine_and_knobs_at_index(g._plan_index)[0] == engine
+    else:
+        _select_engine(g, "sdpa_fwd_sm90_f16_three_wg")
     g.check_support()
     g.build_plans()
     workspace = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
-    g.execute(vp, workspace)
-    torch.cuda.synchronize()
+    try:
+        g.execute(vp, workspace)
+        torch.cuda.synchronize()
+    except Exception as e:  # noqa: BLE001  a built plan that fails is never a decline
+        raise ExecuteFailed(f"{type(e).__name__}: {e}") from e
     if handles:
-        return packed, stor, geom, SimpleNamespace(g=g, vp=vp, workspace=workspace, ro=ro_by_port, ts=ts_by_port, slq=slq, slk=slk)
+        return (
+            packed,
+            stor,
+            geom,
+            SimpleNamespace(
+                g=g, vp=vp, workspace=workspace, ro=ro_by_port, ts=ts_by_port, slq=slq, slk=slk, sink=sink_t, scale=vp[attn_scale] if runtime_scale else None
+            ),
+        )
     return packed, stor, geom, None
+
+
+class ExecuteFailed(RuntimeError):
+    """The plan built, then executing it raised."""
 
 
 def _run_padded(*args, **kwargs):
@@ -216,11 +281,11 @@ def _run_padded(*args, **kwargs):
     return _run_padded_full(*args, **kwargs)[:3]
 
 
-def _check(lens_q, lens_kv, packed, stor, geom, mask, stats=None, skip=(), scores=None, stats_log2=False):
+def _check(lens_q, lens_kv, packed, stor, geom, mask, stats=None, skip=(), scores=None, stats_log2=False, sinks=None):
     """Every sequence's O (and Stats) rows at its origin; nothing written outside them.
     Sequences in ``skip`` (deliberately bad offsets) are not compared, but their rows still
     count as live. ``scores`` is the layout of the score outputs, checked against an fp32 reference and, with Stats,
-    for ``Stats == score_max + ln(score_sum_exp)``."""
+    for ``Stats == score_max + ln(score_sum_exp)``. ``sinks`` is the graph's (1, H_q, 1, 1) sink tensor, if any."""
     o_starts = geom["o"][0]
     cu_q, cu_k = 0, 0
     live = torch.zeros(stor["o"].shape[0], dtype=torch.bool, device=stor["o"].device)
@@ -234,7 +299,7 @@ def _check(lens_q, lens_kv, packed, stor, geom, mask, stats=None, skip=(), score
             qb = packed["q"][cu_q : cu_q + nq].permute(1, 0, 2).unsqueeze(0)
             kb = packed["k"][cu_k : cu_k + nkv].permute(1, 0, 2).unsqueeze(0)
             vb = packed["v"][cu_k : cu_k + nkv].permute(1, 0, 2).unsqueeze(0)
-            ref, lse_ref = _ref_sdpa_full(qb, kb, vb, scale=1.0 / math.sqrt(qb.shape[-1]), return_stats=True, **_mask_ref_kwargs(mask))
+            ref, lse_ref = _ref_sdpa_full(qb, kb, vb, scale=1.0 / math.sqrt(qb.shape[-1]), sinks=sinks, return_stats=True, **_mask_ref_kwargs(mask))
             got = stor["o"][o_starts[i] : o_starts[i] + nq].permute(1, 0, 2).unsqueeze(0)
             torch.testing.assert_close(got, ref, atol=5e-2, rtol=3e-2, msg=f"sequence {i}")
             if stats is not None:
@@ -364,14 +429,26 @@ def test_sm90_thd_score_outputs_masked(mask):
     _check(_LENS_Q, _LENS_KV, packed, stor, geom, mask, stats="token_major", scores="token_major")
 
 
-def test_sm90_thd_score_outputs_keyless_rows():
+@pytest.mark.parametrize("d", [_D, 128, 192])
+def test_sm90_thd_score_outputs_keyless_rows(d):
     """Rows without a visible key (bottom-right causal with more queries than keys, and a sequence with no keys)
     store score_max = -inf and score_sum_exp = 0, and Stats stays score_max + ln(score_sum_exp)."""
     lens_q, lens_kv = [130, 64, 7], [130, 20, 0]
     pads = {"q": [5, 0, 9], "o": [5, 0, 9], "k": [3, 11, 0], "v": [3, 11, 0], "stats": [2, 7, 0]}
-    packed, stor, geom = _run_padded(lens_q, lens_kv, pads, mask="causal_br", gap="nan", stats="token_major", scores="token_major")
+    packed, stor, geom = _run_padded(
+        lens_q,
+        lens_kv,
+        pads,
+        mask="causal_br",
+        gap="nan",
+        stats="token_major",
+        scores="token_major",
+        multi_q=d != _D,
+        d_qk=d,
+        d_v=128 if d == 192 else d,
+    )
     assert torch.isneginf(_score_rows(stor["score_max"], "token_major", geom["stats"][0][1], 44)).all()
-    _check_scores(lens_q, lens_kv, packed, stor, geom, "causal_br", "token_major", "token_major", ())
+    _check(lens_q, lens_kv, packed, stor, geom, "causal_br", stats="token_major", scores="token_major")
 
 
 def test_sm90_thd_score_outputs_reporter_dims_base2_stats():
@@ -462,5 +539,125 @@ def test_sm90_thd_cuda_graph_replay_reads_new_offsets():
         h.slk.copy_(torch.tensor(lens_kv, dtype=torch.int32, device="cuda").view_as(h.slk))
         replay()
         _check(lens_q, lens_kv, packed_b, stor, geom_b, "none", stats="token_major")
+    finally:
+        graph.reset()
+
+
+@pytest.mark.parametrize(
+    "d,dv,mask,sink,scores",
+    [(256, 256, "swa_br", True, None), (192, 128, "band_swa", False, None), (64, 64, "band_br", True, None), (128, 128, "causal", False, "head_major")],
+)
+def test_sm90_multi_q_thd_padded(d, dv, mask, sink, scores):
+    """Partial tiles, distinct origins, NaN gaps and an optional score-only binding."""
+    q, kv = [385, 77, 13], [421, 302, 96]
+    pads = {"q": [5, 3, 9], "k": [7, 13, 0], "v": [3, 11, 0], "o": [9, 0, 9], "stats": [2, 7, 0]}
+    stats = None if scores else "token_major"
+    packed, stor, geom, bound = _run_padded_full(
+        q, kv, pads, h_q=4, h_kv=2, d_qk=d, d_v=dv, multi_q=True, dtype=torch.bfloat16, mask=mask, stats=stats, sink=sink, scores=scores, handles=True
+    )
+    _check(q, kv, packed, stor, geom, mask, stats=stats, scores=scores, sinks=bound.sink)
+
+
+def test_sm90_multi_q_runtime_scale():
+    """Change the sign and magnitude on one compiled graph with an empty sequence."""
+    lens = [131, 0, 19]
+    packed, stor, geom, bound = _run_padded_full(lens, lens, {}, d_qk=128, multi_q=True, stats="token_major", runtime_scale=True, handles=True, packed_kv=True)
+    for scale in (0.125, -0.25, 0.0):
+        bound.scale.fill_(scale)
+        bound.g.execute(bound.vp, bound.workspace)
+        start = 0
+        for count in lens:
+            if count:
+                sl = slice(start, start + count)
+                q, k, v = (packed[p][sl].transpose(0, 1).double() for p in ("q", "k", "v"))
+                scores = (q @ k.transpose(-2, -1)) * scale
+                torch.testing.assert_close(stor["o"][sl].transpose(0, 1).double(), torch.softmax(scores, -1) @ v, atol=2e-2, rtol=2e-2)
+                torch.testing.assert_close(stor["stats"][sl].t().double(), torch.logsumexp(scores, -1), atol=1e-3, rtol=1e-4)
+            start += count
+
+
+def test_sm90_thd_cuda_graph_compact_and_gapped_kv_transition():
+    """A captured multi-Q graph with B > 8 switches in place between gapped, aligned-compact, and unaligned-NaN-neighbor K/V."""
+    from cudnn.frost.tile_dsl.thd import TENSOR_MAP_QWORDS, THD_MAPS_OFF
+
+    lens_q = [128, 128, 0] + [128] * 6 + [63]
+    lens_kv = [256, 128, 0] + [128] * 6 + [95]
+    pads = {port: [4, 7, 3] + [5] * 7 for port in ("q", "k", "v", "o", "stats")}
+    packed, stor, geom, h = _run_padded_full(
+        lens_q,
+        lens_kv,
+        pads,
+        h_q=4,
+        h_kv=2,
+        multi_q=True,
+        d_qk=128,
+        d_v=128,
+        mask="causal_br",
+        dtype=torch.bfloat16,
+        gap="nan",
+        stats="token_major",
+        slack=96,
+        handles=True,
+    )
+    _check(lens_q, lens_kv, packed, stor, geom, "causal_br", stats="token_major")
+    b = len(lens_q)
+    flag_off = THD_MAPS_OFF(b) * 4 + b * TENSOR_MAP_QWORDS * 8
+    orig_k, orig_v = stor["k"].clone(), stor["v"].clone()
+    orig_rok, orig_rov = h.ro["k"].clone(), h.ro["v"].clone()
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            h.g.execute(h.vp, h.workspace)
+
+        # 1. Switch in place to compact K/V with tile-aligned nonfinal sequences and NaN capacity tail -> compact_kv == 1.
+        total_kv = sum(lens_kv)
+        cu_kv = [0] + torch.tensor(lens_kv).cumsum(0).tolist()
+        stor["k"].fill_(float("nan"))
+        stor["v"].fill_(float("nan"))
+        stor["k"][:total_kv].copy_(packed["k"])
+        stor["v"][:total_kv].copy_(packed["v"])
+        h.ro["k"].copy_((torch.tensor(cu_kv, device="cuda") * h.ts["k"]).view_as(h.ro["k"]))
+        h.ro["v"].copy_((torch.tensor(cu_kv, device="cuda") * h.ts["v"]).view_as(h.ro["v"]))
+        stor["o"].fill_(_SENTINEL)
+        stor["stats"].fill_(_SENTINEL)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert int(h.workspace[flag_off : flag_off + 8].view(torch.int64).item()) == 1
+        geom_compact = {**geom, "k": (cu_kv[:-1], total_kv), "v": (cu_kv[:-1], total_kv)}
+        _check(lens_q, lens_kv, packed, stor, geom_compact, "causal_br", stats="token_major")
+
+        # 2. Switch in place to unaligned nonfinal KV where a queryless neighbor holds NaN V -> compact_kv == 0, no NaN leak.
+        lens_kv_unaligned = [64, 64, 64] + [128] * 6 + [95]
+        cu_kv_u = [0] + torch.tensor(lens_kv_unaligned).cumsum(0).tolist()
+        total_u = cu_kv_u[-1]
+        packed_u_k = torch.randn_like(packed["k"][:total_u])
+        packed_u_v = torch.randn_like(packed["v"][:total_u])
+        packed_u_v[cu_kv_u[2] : cu_kv_u[3]].fill_(float("nan"))  # Queryless sequence 2 holds NaN V!
+        stor["k"].fill_(float("nan"))
+        stor["v"].fill_(float("nan"))
+        stor["k"][:total_u].copy_(packed_u_k)
+        stor["v"][:total_u].copy_(packed_u_v)
+        h.slk.copy_(torch.tensor(lens_kv_unaligned, dtype=torch.int32, device="cuda").view_as(h.slk))
+        h.ro["k"].copy_((torch.tensor(cu_kv_u, device="cuda") * h.ts["k"]).view_as(h.ro["k"]))
+        h.ro["v"].copy_((torch.tensor(cu_kv_u, device="cuda") * h.ts["v"]).view_as(h.ro["v"]))
+        stor["o"].fill_(_SENTINEL)
+        stor["stats"].fill_(_SENTINEL)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert int(h.workspace[flag_off : flag_off + 8].view(torch.int64).item()) == 0
+        geom_u = {**geom, "k": (cu_kv_u[:-1], total_u), "v": (cu_kv_u[:-1], total_u)}
+        _check(lens_q, lens_kv_unaligned, {**packed, "k": packed_u_k, "v": packed_u_v}, stor, geom_u, "causal_br", stats="token_major")
+
+        # 3. Restore gapped layout in place -> exact match.
+        stor["k"].copy_(orig_k)
+        stor["v"].copy_(orig_v)
+        h.slk.copy_(torch.tensor(lens_kv, dtype=torch.int32, device="cuda").view_as(h.slk))
+        h.ro["k"].copy_(orig_rok)
+        h.ro["v"].copy_(orig_rov)
+        stor["o"].fill_(_SENTINEL)
+        stor["stats"].fill_(_SENTINEL)
+        graph.replay()
+        torch.cuda.synchronize()
+        _check(lens_q, lens_kv, packed, stor, geom, "causal_br", stats="token_major")
     finally:
         graph.reset()

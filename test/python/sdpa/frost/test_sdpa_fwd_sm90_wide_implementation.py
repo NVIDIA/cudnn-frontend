@@ -11,13 +11,13 @@ from cudnn.sdpa.fwd import engines, heuristics, placement
 from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract as d128
 from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import contract as wide
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
-from frost_test_utils import _SM, requires_dsl
+from frost_test_utils import _SM, SM80_BODY_TRAIL_ROWS, requires_dsl
 from determinism_utils import assert_bitwise, snapshot
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 FAMILY = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd")
-OFFERED = FAMILY.offered_ids()
+OFFERED = {name: engine_id for name, engine_id in FAMILY.offered_ids().items() if name not in SM80_BODY_TRAIL_ROWS}
 
 
 def _facts(**over):
@@ -26,6 +26,7 @@ def _facts(**over):
     )
 
 
+@pytest.mark.cpu_only_test
 def test_retired_sm90_id_is_not_offered_or_reused():
     assert d128.LEGACY_ROW not in SPECS and d128.LEGACY_ROW not in OFFERED
     assert 20517 not in OFFERED.values()
@@ -33,6 +34,7 @@ def test_retired_sm90_id_is_not_offered_or_reused():
     assert manifest.engine_for_id(20517) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dims", [(128, 128), (120, 72), (256, 256), (264, 512), (512, 512)])
 @pytest.mark.parametrize(
     "features", [{}, dict(causal=True), dict(causal=True, thd=True), dict(padded=True), dict(has_paged_kv=True, padded=True, page_size=16), dict(has_sink=True)]
@@ -52,10 +54,11 @@ def test_full_ownership_preserves_policy_candidates_and_placement(dims, features
         assert placement.place(SPECS[owner.NAME], f, plan.knobs) == placement.place(old, f, plan.knobs)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "over",
     [
-        dict(thd=True),
+        dict(thd=True, d_qk=192, d_v=192),
         dict(has_sink=True),
         dict(window_left=16),
         dict(has_paged_kv=True, padded=True, page_size=16),
@@ -67,6 +70,15 @@ def test_d128_declaration_declines_before_lowering(over):
     assert engines.mismatch(SPECS[d128.NAME].capabilities, _facts(**over)) is not None
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("d,dv", [(64, 64), (128, 128), (192, 128), (256, 256)])
+def test_d128_declaration_admits_nonpaged_thd(d, dv):
+    caps = SPECS[d128.NAME].capabilities
+    facts = _facts(thd=True, d_qk=d, d_v=dv, shape_overrides=True)
+    assert engines.mismatch(caps, facts) is None
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("owner,tile", [(wide, 64), (d128, 128)])
 @pytest.mark.parametrize("partial", [{}, dict(tile_m=None), dict(tile_n=None), dict(tile_m=None, tile_n=None)])
 def test_partial_geometry_is_admitted_with_the_fixed_body_default(owner, tile, partial):
@@ -80,6 +92,7 @@ def test_partial_geometry_is_admitted_with_the_fixed_body_default(owner, tile, p
     assert (fixed.tile_m, fixed.tile_n) == (tile, tile)
 
 
+@pytest.mark.cpu_only_test
 def test_three_wg_thd_omitted_scheduler_stays_natural():
     from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.host import lower
 
@@ -181,6 +194,7 @@ def test_public_body_replay_matches_parent_parameters_and_bytes(monkeypatch, dty
         capture.reset()
 
 
+@pytest.mark.cpu_only_test
 def test_d128_compiled_identity_rejects_shared_and_sibling_records():
     from cudnn.sdpa.fwd.config_sm90 import TemplateParams as Shared
     from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.config import TemplateParams as Sibling
@@ -202,8 +216,9 @@ def test_d128_compiled_identity_rejects_shared_and_sibling_records():
         ("f16_three_wg", False, 512),
         ("f16_three_wg", True, 512),
         ("d128_f16_multi_q", False, 128),
+        ("d128_f16_multi_q", True, 128),
     ],
-    ids=["native-d64", "three-wg-dense", "three-wg-thd", "dedicated-d128"],
+    ids=["native-d64", "three-wg-dense", "three-wg-thd", "dedicated-d128", "dedicated-d128-thd"],
 )
 def test_owned_artifact_reloads_without_jit_in_fresh_process(tmp_path, owner, thd, d):
     from test_sdpa_prepared_sm90 import test_prepared_artifact_reloads_in_fresh_process
@@ -211,6 +226,7 @@ def test_owned_artifact_reloads_without_jit_in_fresh_process(tmp_path, owner, th
     test_prepared_artifact_reloads_in_fresh_process(thd, tmp_path, d=d, owner=owner)
 
 
+@pytest.mark.cpu_only_test
 def test_d128_dense_lengths_are_admitted_before_lowering():
     for over in (dict(padded=True), dict(padded=True, causal=True, bottom_right=True, s_kv=128)):
         assert engines.mismatch(SPECS[d128.NAME].capabilities, _facts(**over)) is None

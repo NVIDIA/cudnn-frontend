@@ -46,10 +46,10 @@ def _zero_bias(dst: cute.Tensor, elements: cutlass.Constexpr[int]):
     bid, _, _ = cute.arch.block_idx()
     i = cutlass.Int64(bid) * 256 + tid
     if i < elements:
-        dst.iterator[i] = cutlass.Float32(0)
+        dst.iterator[i] = dst.element_type(0)
 
 
-_zero_bias.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_zero_bias.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -82,7 +82,7 @@ def host(
     dbias_elements: cutlass.Constexpr[int],
     stream: driver.CUstream,
 ):
-    det_2kernel, dbias_present, dbias_is_fp32, dsink_present = config
+    det_2kernel, dbias_present, dsink_present = config
     q = _view(q_ptr, geometry[0])
     k = _view(k_ptr, geometry[1])
     v = _view(v_ptr, geometry[2])
@@ -109,9 +109,12 @@ def host(
         dq_sem = _scratch(workspace, regions[2], cutlass.Int32)
     dbias_dst = dbias
     if cutlass.const_expr(dbias_present):
-        if cutlass.const_expr(not dbias_is_fp32):
+        if cutlass.const_expr(regions[3] is not None):
             dbias_dst = _scratch(workspace, regions[3], cutlass.Float32)
-        _zero_bias(dbias_dst, dbias_elements).launch(grid=((dbias_elements + 255) // 256, 1, 1), block=(256, 1, 1), stream=stream)
+        if cutlass.const_expr(
+            dbias.shape[0] != q.shape[0] or kernel.is_causal or kernel.window_size_left is not None or kernel.seq_q_lens_present or kernel.seq_kv_lens_present
+        ):
+            _zero_bias(dbias_dst, dbias_elements).launch(grid=((dbias_elements + 255) // 256, 1, 1), block=(256, 1, 1), stream=stream)
     dk_ws = dk
     dv_ws = dv
     if cutlass.const_expr(group != 1):
@@ -126,7 +129,7 @@ def host(
         dkv_reduce_host(dk_ws, dv_ws, dk, dv, kernel.d_qk, kernel.d_v, group, dtype, kernel.use_pdl, stream)
     if cutlass.const_expr(not det_2kernel):
         convert_dq_host(dq_accum, dq, kernel.q_tile, kernel.d_qk, kernel.chunk_elems, kernel.warps_m_dq, scale, dtype, kernel.use_pdl, stream)
-    if cutlass.const_expr(dbias_present and not dbias_is_fp32):
+    if cutlass.const_expr(regions[3] is not None):
         flat = cute.make_layout((dbias_elements,), stride=(1,))
         convert_dbias_host(cute.make_tensor(dbias_dst.iterator, flat), cute.make_tensor(dbias.iterator, flat), dtype, kernel.use_pdl, stream)
     if cutlass.const_expr(dsink_present):
@@ -169,7 +172,7 @@ def compile_host(kernel, dq_gemm, params, geometry, regions, dtype, group, cache
         cutlass.Float32(1),
         kernel,
         dq_gemm,
-        (params.det_2kernel, params.dbias_present, params.dbias_is_fp32, params.dsink_present),
+        (params.det_2kernel, params.dbias_present, params.dsink_present),
         geometry,
         regions,
         dtype,

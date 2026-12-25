@@ -51,9 +51,8 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 
 from . import _comm_stream
-from ._bwd_device_helpers import _ceil_div_i32, _load_peer_float, _peer_address, _store_peer_float
+from ._bwd_device_helpers import _ceil_div_i32, _peer_address, _store_peer_float
 from ._comm_stream import (
-    STREAM_GROUP_BLOCKS,
     STREAM_WARP_BYTES,
     STREAM_WARPS,
     _divide_u32,
@@ -362,11 +361,12 @@ class BackwardStream:
     @cute.jit
     def _stream_issue(
         self, operands: list, kind: Int32, row: Int32, column_tile: Int32, buffer: cute.Pointer, mbarrier: cute.Pointer, lane: Int32, peer: Int32, route: Int32
-    ) -> None:
+    ) -> Float32:
         """Issue hook: a block into ``buffer`` on ``mbarrier`` with the lane's schedule entries (``peer``, ``route`` of
         the block's row ``lane``) already read.  X / dY: the peer's token row ``route / topk`` (a padding row
-        zero-filled); column block 0 of dY also copies the route's router score into ring row ``row + lane`` (an exact
-        zero for a padding row).  dX: the local dX ring row ``row + lane``."""
+        zero-filled); column block 0 of dY also starts loading the route's router score (an exact zero for a padding
+        row), returned as the block's carry: ``_stream_process`` stores it once the block landed, so the peer load
+        overlaps the block's copy.  dX: the local dX ring row ``row + lane``."""
         hidden_size = operands[StreamOperand.HIDDEN_SIZE]
         # The addresses and the router score first: the peer reads overlap the previous block's stores, which may
         # still be reading the buffer (a lane past the block's rows has peer -1 and reads nothing).
@@ -382,8 +382,7 @@ class BackwardStream:
                     peer_buffer = _peer_address(operands[StreamOperand.X_PEER_TABLE], rank)
                 else:
                     peer_buffer = _peer_address(operands[StreamOperand.D_Y_PEER_TABLE], rank)
-                    if column_tile == Int32(0):
-                        score = _load_peer_float(operands[StreamOperand.ROUTER_PEER_TABLE], rank, route)
+                    score = _comm_stream.load_router_weight(column_tile, operands[StreamOperand.ROUTER_PEER_TABLE], rank, route)
         # The buffer's previous block: its stores must have read it (the wait left open by _stream_process).
         cute.arch.cp_async_bulk_wait_group(0, read=True)
         if lane < Int32(self.block_rows):
@@ -402,11 +401,9 @@ class BackwardStream:
                 )
             else:
                 _comm_stream.pull_row(buffer, mbarrier, lane, column_tile, rank, source_row, hidden_size, peer_buffer, self.has_tail, self.block_columns)
-                if kind == Int32(TASK_DY):
-                    if column_tile == Int32(0):
-                        operands[StreamOperand.ROUTER_WEIGHTS][row + lane] = score
         else:
             cute.arch.mbarrier_arrive(mbarrier)  # a lane past the block's rows: no row, the barrier counts every lane
+        return score
 
     @cute.jit
     def _stream_arrival(self, operands: list, kind: Int32, macro: Int32, row: Int32) -> Int64:
@@ -436,9 +433,12 @@ class BackwardStream:
         lane: Int32,
         schedule_peer_rank: cute.Tensor,
         schedule_peer_token_idx: cute.Tensor,
+        carry: Float32,
     ) -> None:
         """Process hook, the block's bytes landed in ``buffer``: an X / dY block's rows (a padding row zero) go to the
-        local ring row ``row + lane`` (the writes completed by ``_stream_drain`` before the arrival is released); a dX
+        local ring row ``row + lane`` (the writes completed by ``_stream_drain`` before the arrival is released), and
+        column block 0 of dY stores the router score its issue loaded (``carry``) into ``ROUTER_WEIGHTS[row + lane]``,
+        released with the block's arrival on d_y_routed_ready, which the Down dgrad epilogue waits for; a dX
         block's rows go to the source ranks' dX buffers (column block 0 also writes the row's d_router sum to the
         peer).  The stores are not waited for here: the next issue into this buffer waits for their read
         (``_stream_issue``), a pull's arrival for their writes (``_stream_drain``)."""
@@ -477,6 +477,8 @@ class BackwardStream:
                     self.has_tail,
                     self.block_columns,
                 )
+                if kind == Int32(TASK_DY):
+                    _comm_stream.store_router_weight(column, operands[StreamOperand.ROUTER_WEIGHTS], row + lane, carry)
         cute.arch.cp_async_bulk_commit_group()
 
     @cute.jit
@@ -489,26 +491,12 @@ class BackwardStream:
             cute.arch.cp_async_bulk_wait_group(0)
 
     @cute.jit
-    def run(
-        self,
-        operands: list,
-        schedule_peer_rank: cute.Tensor,
-        schedule_peer_token_idx: cute.Tensor,
-        arena: cute.Pointer,
-        mbarriers: cute.Pointer,
-        comm_cta: Int32,
-        num_comm_sms: Int32,
-    ) -> None:
+    def run(self, operands: list, schedule_peer_rank: cute.Tensor, schedule_peer_token_idx: cute.Tensor, arena: cute.Pointer, mbarriers: cute.Pointer) -> None:
         """The communication CTA's backward: the stream buffers' barriers, then the task stream over every generation
         (``_comm_stream.run_stream`` with this class's hooks).  ``operands``: the caller's tensors and runtime scalars
         by ``StreamOperand`` position up to EP_RANKS; the stream's shape and divisors (from GENERATIONS on) are filled
         here."""
-        thread = cute.arch.thread_idx()[0]
-        if thread == Int32(0):
-            for barrier in cutlass.range_constexpr(MBARRIERS):
-                cute.arch.mbarrier_init(mbarriers + Int32(barrier), _comm_stream.WARP_LANES)  # one arrival per lane
-        cute.arch.mbarrier_init_fence()
-        cute.arch.sync_threads()
+        _comm_stream.init_stream_mbarriers(mbarriers, MBARRIERS)
         num_tokens = operands[StreamOperand.NUM_TOKENS]
         minibatch_size = operands[StreamOperand.MINIBATCH_SIZE]
         mpm = operands[StreamOperand.MPM]
@@ -524,8 +512,6 @@ class BackwardStream:
             x_rows = rows_total  # every generation
         tasks = Int32(2) * rows_total + x_rows
         blocks_per_row = _ceil_div_i32(operands[StreamOperand.HIDDEN_SIZE], Int32(self.block_columns))
-        group_blocks = Int32(STREAM_GROUP_BLOCKS)
-        groups = _ceil_div_i32(blocks_per_row, group_blocks)  # the stream is numbered per group of column blocks
         reverse_dispatch_done = operands[StreamOperand.REVERSE_DISPATCH_DONE]
         head = cute.make_ptr(
             Int32, (reverse_dispatch_done.iterator + (reverse_dispatch_done.shape[0] - Int32(1))).toint(), cute.AddressSpace.gmem, assumed_align=4
@@ -545,19 +531,4 @@ class BackwardStream:
         operands[StreamOperand.RECIPROCAL_MINIBATCH] = _reciprocal_u32(minibatch_size)
         operands[StreamOperand.RECIPROCAL_TOPK] = _reciprocal_u32(operands[StreamOperand.TOPK])
         assert all(operand is not None for operand in operands)
-        self._run_stream(
-            operands,
-            schedule_peer_rank,
-            schedule_peer_token_idx,
-            head,
-            arena,
-            mbarriers,
-            tasks * groups,
-            groups,
-            _reciprocal_u32(groups),
-            _reciprocal_u32(group_blocks),
-            blocks_per_row,
-            comm_cta,
-            num_comm_sms,
-            Int32(0),
-        )
+        self._run_stream(operands, schedule_peer_rank, schedule_peer_token_idx, head, arena, mbarriers, tasks, blocks_per_row, Int32(0))

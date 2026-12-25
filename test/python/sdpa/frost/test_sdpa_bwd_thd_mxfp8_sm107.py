@@ -54,12 +54,15 @@ from test_sdpa_bwd_mxfp8_sm107 import (  # noqa: F401  (ds_policy: fixture by im
     _GRAD_TOL,
     _active_policy,
     _atom_bytes_to_scales,
+    _assert_sf_padding_byte_replays,
     _code_only,
     _def_body,
     _p_b,
     _p_c,
     _report,
     _workspace_region,
+    cuda_driver,
+    cute,
     ds_policy,
 )
 from test_sdpa_bwd_thd_fp8_sm107 import _StandaloneGraphShim, _bitwise, _cu, _finite, _graph_kw_to_direct
@@ -264,6 +267,7 @@ def _thd_mx_case(
     quantize_ds=True,
     device="cuda",
     oracle=True,
+    scale=None,
 ):
     """Packed MXFP8 Q / Q_T / K / K_T / V / dO / dO_T (one ``_SeqQuant`` per sequence, concatenated in cu_seqlens order), the seven
     PACKED per-sequence-tile-padded scale-factor tensors, the bf16 ``o_f16`` / ``dO_f16`` ports and the packed natural-log Stats from
@@ -279,7 +283,7 @@ def _thd_mx_case(
     sequence when None).  ``window_left`` is the graph's band bound = the number of keys a row keeps (the adapter takes
     ``window_size_left = window_left - 1``).  Unit-normal bf16-rounded inputs on a CPU generator (the dataset does not depend on the
     GPU's SM count).  ``oracle=False`` builds the GEOMETRY only (no forward, no reference) -- for a host probe that lowers the ragged
-    graph and never runs it."""
+    graph and never runs it.  ``scale`` replaces 1/sqrt(D) as the attn_scale of the forward, the reference and the graph."""
     from sdpa.mxfp8_ref import compute_ref_backward
 
     dev, b = device, len(lens_q)
@@ -295,7 +299,7 @@ def _thd_mx_case(
     assert all(name in _SF_ALL for name in poison_sf_pads), poison_sf_pads
     pad_seqs = set(range(b)) if poison_sf_seqs is None else set(int(i) for i in poison_sf_seqs)
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    scale = 1.0 / math.sqrt(_D)
+    scale = 1.0 / math.sqrt(_D) if scale is None else float(scale)
 
     def draw(n, nh):  # bf16-rounded fp32 [1, nh, n, D] (the dense MXFP8 suite's dataset)
         return torch.randn(1, nh, max(n, 1), _D, generator=gen)[:, :, :n].to(_BF16).float().to(dev)
@@ -1392,12 +1396,13 @@ _GRAPH_SF = {
 }
 
 
-def _build_thd_mx_graph(case, *, stats_layout="head_major", declare_totals=True, envelope_q=None, origins=None, **sdpa_kwargs):
+def _build_thd_mx_graph(case, *, stats_layout="head_major", declare_totals=True, envelope_q=None, origins=None, runtime_scale=False, **sdpa_kwargs):
     """A ragged ``sdpa_mxfp8_backward`` graph over ``case``'s packed buffers: the nine payload / half ports declared as the ENVELOPE
     (B, H, S_max, D) plus a per-tensor ragged offset -- how cuDNN spells a packed tensor -- the seven scale-factor tensors declared
     with the envelope's F8_128x4 dims (``(B, H, ceil128(S_max), 8)``: the forward's ragged convention; the PACKED buffer bound to them
     carries the packed tile count in its byte size), the Stats ragged in either packing.  ``declare_totals`` passes
-    ``max_total_seq_len_q/kv`` (the node attribute the quantized backward bindings carry)."""
+    ``max_total_seq_len_q/kv`` (the node attribute the quantized backward bindings carry); ``runtime_scale`` binds the case's scale
+    through a pass-by-value FP32 attn_scale tensor."""
     b, h, hkv, d, dev = case.b, case.h, case.hkv, case.d, case.q.device
     e4m3, bf16, f32 = cudnn.data_type.FP8_E4M3, cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT
     s_max_q, s_max_kv = envelope_q or max(max(case.lens_q), 1), max(max(case.lens_kv), 1)
@@ -1451,6 +1456,9 @@ def _build_thd_mx_graph(case, *, stats_layout="head_major", declare_totals=True,
     tk_len = g.tensor(name="seq_len_kv", dim=[b, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32)
     vp[tq_len], vp[tk_len] = slq, slk
     kw = dict(name="mb", attn_scale=case.scale, use_padding_mask=True, seq_len_q=tq_len, seq_len_kv=tk_len)
+    if runtime_scale:
+        kw["attn_scale"] = g.tensor(name="attn_scale", dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=f32, is_pass_by_value=True)
+        vp[kw["attn_scale"]] = torch.tensor([case.scale], dtype=torch.float32)
     if declare_totals:
         kw.update(max_total_seq_len_q=case.cap_q, max_total_seq_len_kv=case.cap_kv)
     kw.update(sdpa_kwargs)
@@ -1496,6 +1504,7 @@ def _run_mx_graph(
     runs=1,
     check=None,
     sf_dense_capacity=False,
+    scale=None,
     **kw,
 ):
     """Build the ragged MXFP8 graph, PIN the engine, execute, compare per sequence.  ``sf_dense_capacity`` sizes the scale-factor buffers
@@ -1512,7 +1521,7 @@ def _run_mx_graph(
     case = _thd_mx_case(
         lens_q, lens_kv, h, hkv, cap_q=sum(lens_q) + pad_cap, cap_kv=sum(lens_kv) + pad_cap, poison=poison, sf_tail_tiles=sf_tail_tiles,
         causal=bool(kw.get("use_causal_mask") or kw.get("use_causal_mask_bottom_right")), bottom_right=bool(kw.get("use_causal_mask_bottom_right")),
-        window_left=kw.get("left_bound"), quantize_ds=_block_scaled(),
+        window_left=kw.get("left_bound"), quantize_ds=_block_scaled(), scale=scale,
     )  # fmt: skip
     g, vp, t = _build_thd_mx_graph(case, stats_layout=stats_layout, **kw)
     g.validate()
@@ -1566,6 +1575,56 @@ def test_graph_thd_mxfp8_two_launches_are_bitwise():
     run = _run_mx_graph((300, 128, 200), (300, 128, 200), h=4, hkv=2, use_causal_mask=True, runs=2)
     for name, a, b in zip(("dQ", "dK", "dV"), run.outs[0], run.outs[1]):
         _bitwise(f"{name} differs between two launches", a, b)
+
+
+@requires_rubin
+@pytest.mark.parametrize("kv_side", [False, True], ids=["query", "kv"])
+@pytest.mark.parametrize("columnwise", [False, True], ids=["rowwise", "columnwise"])
+@pytest.mark.parametrize(
+    "source_dtype,destination_dtype",
+    [(torch.uint8, torch.uint8), (torch.int8, torch.int8), (torch.uint8, torch.int8), (torch.int8, torch.uint8)],
+    ids=["u8-u8", "i8-i8", "u8-i8", "i8-u8"],
+)
+def test_thd_sf_padding_signed_byte_views_replay(kv_side, columnwise, source_dtype, destination_dtype):
+    """Packed byte padding respects each sequence, empty queries, and unused capacity on replay."""
+    from cutlass.cute.runtime import from_dlpack
+    from cudnn.sdpa.bwd.kernels.thd_helpers import pad_sf_atoms_thd_host
+
+    lengths = (33, 129) if kv_side else (65, 0)
+    prefixes = (0, 1, 3) if kv_side else (0, 1, 1)
+    tiles = prefixes[-1] + 1
+    offsets = torch.arange(2 * tiles * 1024, device="cuda")
+    source = ((offsets * 17 + offsets // 512 * 67 + 129) % 256).to(torch.uint8)
+    metadata = torch.tensor([0, 0, 0, 65, 65, 0, 33, 162], device="cuda", dtype=torch.int32)
+    sf_metadata = torch.tensor([0, 1, 1, 0, 1, 3], device="cuda", dtype=torch.int32)
+    tile = (offsets // 1024) % tiles
+    inside = offsets % 512
+    row = inside // 16 + (inside % 16) // 4 * 32
+    keep = torch.zeros_like(offsets, dtype=torch.bool)
+    for sequence, length in enumerate(lengths):
+        local_tile = tile - prefixes[sequence]
+        position = (local_tile * 4 + inside % 4) * 32 if columnwise else local_tile * 128 + row
+        keep |= (tile >= prefixes[sequence]) & (tile < prefixes[sequence + 1]) & (position < length)
+    retained_rank = keep.long().cumsum(0) - 1
+    source = torch.where(keep, retained_rank.remainder(256).to(torch.uint8), source)
+    expected = torch.where(keep, source, 0)
+    assert torch.unique(source[keep]).numel() == 256
+
+    @cute.jit
+    def driver(src: cute.Tensor, dst: cute.Tensor, meta: cute.Tensor, sf_meta: cute.Tensor, stream: cuda_driver.CUstream):
+        pad_sf_atoms_thd_host(src, dst, meta, sf_meta, 2, 2, tiles, kv_side, columnwise, stream)
+
+    def launch(src, dst):
+        stream = cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream)
+        driver(
+            from_dlpack(src, assumed_align=16),
+            from_dlpack(dst, assumed_align=16),
+            from_dlpack(metadata, assumed_align=16),
+            from_dlpack(sf_metadata, assumed_align=16),
+            stream,
+        )
+
+    _assert_sf_padding_byte_replays(source.view(source_dtype), expected, destination_dtype, launch)
 
 
 @requires_rubin
@@ -1648,6 +1707,7 @@ def _thd_mx_adapter(b=2, h=2, hkv=None, s_max=256, *, tiles_q=None, tiles_kv=Non
 _TOTALS = dict(max_total_seq_len_q=400, max_total_seq_len_kv=400)
 
 
+@pytest.mark.cpu_only_test
 def test_capabilities_claim_thd_with_declared_totals():
     """The MXFP8 row claims THD with declared totals (its body carries the THD arm now: packed operands, the per-sequence
     tile-padded scale factors, the SF pad pre-pass) and bottom-right at ANY S_q, keeps declining the dense padding graph (it
@@ -1661,6 +1721,7 @@ def test_capabilities_claim_thd_with_declared_totals():
     assert not c.amax_dgrad, "no amax in the MXFP8 row, THD or dense"
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_plan_facts_are_in_the_constructors_own_signature():
     """The engines' lowering forwards a plan-time fact to the adapter only when it appears in the constructor's OWN signature; the
     MXFP8 ctor re-declares the THD facts and ``external_delta`` next to its own keyword surface."""
@@ -1676,6 +1737,7 @@ def test_mxfp8_thd_plan_facts_are_in_the_constructors_own_signature():
     assert SdpaBwdDslSm107Mxfp8._THD_SUPPORTED is True
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_requires_declared_totals():
     """THD without ``max_total_seq_len_*`` is DECLINED, not silently mis-sized (the kv-blocked workspace, the packed delta, the SF
     staging copies and the partials are fixed at build time from the packed token capacity)."""
@@ -1684,6 +1746,7 @@ def test_mxfp8_thd_requires_declared_totals():
     assert _thd_mx_adapter(**_TOTALS).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_refuses_the_dense_length_flags():
     """THD carries its lengths in the metadata buffer: ``seq_kv_lens_present`` / ``seq_q_lens_present`` with THD are refused (two
     sources of truth drift apart) -- while per-batch kv lengths alone are served on this row and per-batch Q lengths declined for
@@ -1695,6 +1758,8 @@ def test_mxfp8_thd_refuses_the_dense_length_flags():
     assert _thd_mx_adapter(**_TOTALS).check_support()
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_thd_host_helpers_keep_their_forms():
     """The THD columnwise dequant kernel (``_dequant_mxfp8_to_bf16_thd``, a ``@cute.kernel``) traces two helpers that must stay
     ``@cute.jit`` -- ``_thd_prefix_bases`` (the token / tile prefix bases of one side) and ``_thd_seq_of`` (the sequence lookup) --
@@ -1713,6 +1778,7 @@ def test_thd_host_helpers_keep_their_forms():
     assert forms["_thd_delta_geometry"] == [] and forms["_dq_launches"] == [], "plan-time int arithmetic stays plain Python"
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_serves_the_external_delta(monkeypatch):
     """A caller's delta is SERVED under THD on the MXFP8 row exactly as on the other two: the plan fact passes ``check_support``;
     its contract is the packed head-major ``[1, H_q, ceil128(T_q)]`` fp32 layout in TRUE units (bitwise the row's own ``dot_do_o``
@@ -1769,6 +1835,7 @@ def test_mxfp8_thd_serves_the_external_delta(monkeypatch):
     assert own_calls[0][1]["external_delta"] is False and ext_calls[0][1]["external_delta"] is True and own_calls[0][0][7] != ext_calls[0][0][7]
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_execute_requires_both_lengths(monkeypatch):
     """A THD plan's execute needs ``seq_q_lens`` AND ``seq_kv_lens`` -- refused typed before compile, ahead of the operand checks."""
     api = _thd_mx_adapter(**_TOTALS)
@@ -1783,6 +1850,7 @@ def test_mxfp8_thd_execute_requires_both_lengths(monkeypatch):
         api.execute(*([None] * 9), seq_q_lens=lens, **extras)
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_sf_shape_pin_and_packed_tile_count_rejects():
     """The packed scale-factor contract at plan BUILD (TensorDescs, no device): every SF desc must hold WHOLE packed tile rows
     (``H * 1024`` bytes per 128-token tile across the side's heads), and ``sf_v`` keeps its ROWWISE shape pin in the packed forms
@@ -1896,6 +1964,7 @@ def test_thd_mxfp8_execute_refuses_a_mismatched_or_oversized_packed_sf_count():
     assert not launches, "a refused packed scale-factor binding must not launch"
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_scratch_plan_is_the_packed_carve(ds_policy):
     """The THD workspace of the MXFP8 row, in carve order: the packed head-major delta, ONE head chunk of the kv-BLOCKED dS workspace
     (bf16 under P-c; the e4m3 ``ds_dk`` payload under P-b), the metadata + the main kernel's ``10 + B`` tensor maps (five clamped
@@ -1964,6 +2033,7 @@ def test_mxfp8_thd_scratch_plan_is_the_packed_carve(ds_policy):
     assert api.scratch_workspace_bytes() - ext.scratch_workspace_bytes() == ws_align(math.prod(plan["delta"][0]) * 4)
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_thd_stage3_records_are_the_thd_arm_of_each_policy(ds_policy):
     """The adapter's THD stage-3 records: under P-c the base THD arm (bf16 renderings over the bf16 dS, ``thd_varlen`` +
     ``thd_rows_kv``, EPI_NONE, ``causal_shift`` 0 with the per-sequence diagonal read from the metadata, the window KEPT, dQ's
@@ -1997,6 +2067,8 @@ def test_mxfp8_thd_stage3_records_are_the_thd_arm_of_each_policy(ds_policy):
     assert (dk.causal_mode, dq.causal_mode) == (CAUSAL_K_NONE, CAUSAL_K_NONE) and not dk.thd_causal_bottom_right and dk.thd_varlen and dq.thd_varlen
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_mxfp8_thd_host_is_a_sibling_artifact_with_the_packed_sf_pre_pass():
     """Source pins on the MXFP8 THD host: a SIBLING artifact (``host_mxfp8_thd`` / ``compile_host_mxfp8_thd``, like ``host_f16_thd``)
     that runs the chain's THD setup with the kv-blocked workspace, derives the per-sequence SF TILE prefixes (``sf_meta``), stages

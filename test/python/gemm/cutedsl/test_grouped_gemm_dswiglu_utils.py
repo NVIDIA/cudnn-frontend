@@ -382,6 +382,10 @@ def run_grouped_gemm_dswiglu_ref(
     act_func: str = "dswiglu",
     situ_beta1: float = 4.0,
     situ_beta2: float = 25.0,
+    geglu_alpha: float = 1.702,
+    glu_clamp_min: float = -7.0,
+    glu_clamp_max: float = 7.0,
+    linear_offset: float = 1.0,
 ) -> Dict[str, torch.Tensor]:
     """Run reference implementation for grouped GEMM dGLU backward.
 
@@ -414,7 +418,7 @@ def run_grouped_gemm_dswiglu_ref(
     :param d_dtype: Output D tensor dtype
     :param sf_vec_size: Scale factor vector size
     :param sf_dtype: Scale factor dtype
-    :param act_func: Activation function (``"dswiglu"`` or ``"dsituglu"``)
+    :param act_func: Activation function (``"dswiglu"``, ``"dgeglu"`` or ``"dsituglu"``)
     :param situ_beta1: Gate tanh scale for dSiTU-GLU
     :param situ_beta2: Up-branch tanh scale for dSiTU-GLU
     :return: Dictionary of reference tensors
@@ -443,7 +447,7 @@ def run_grouped_gemm_dswiglu_ref(
     start = 0
     for i, group_m in enumerate(aligned_group_m_list):
         end = start + group_m
-        c_full[start:end, :, 0] = c_ref[start:end, :, 0] * beta_tensor[i].item()
+        c_full[start:end, :, 0] = c_ref[start:end, :, 0] * (1.0 if act_func == "dgeglu" else beta_tensor[i].item())
         start = end
 
     group = 32
@@ -476,6 +480,14 @@ def run_grouped_gemm_dswiglu_ref(
         prob = prob_tensor.expand(-1, n, -1)
         ab = ref * prob * gate_value * up_grad
         dswiglu = ref * prob * up_value * gate_grad
+    elif act_func == "dgeglu":
+        gate = c_gate.clamp(max=glu_clamp_max)
+        up = c_input.clamp(min=glu_clamp_min, max=glu_clamp_max)
+        sig = torch.sigmoid(geglu_alpha * gate)
+        gated = gate * sig
+        ref_dprob = ref * gated * (up + linear_offset)
+        ab = ref * prob_tensor * gated * ((c_input >= glu_clamp_min) & (c_input <= glu_clamp_max))
+        dswiglu = ref * prob_tensor * (up + linear_offset) * sig * (1 + geglu_alpha * gate * (1 - sig)) * (c_gate <= glu_clamp_max)
     else:
         swish = c_gate * sig
         ref_dprob = swish * c_input * ref
@@ -589,6 +601,10 @@ def check_ref_grouped_gemm_dswiglu(
         act_func=cfg.get("act_func", "dswiglu"),
         situ_beta1=cfg.get("situ_beta1", 4.0),
         situ_beta2=cfg.get("situ_beta2", 25.0),
+        geglu_alpha=cfg.get("geglu_alpha", 1.702),
+        glu_clamp_min=cfg.get("glu_clamp_min", -7.0),
+        glu_clamp_max=cfg.get("glu_clamp_max", 7.0),
+        linear_offset=cfg.get("linear_offset", 1.0),
     )
 
     torch.cuda.synchronize()
@@ -750,15 +766,26 @@ def allocate_dglu_h_tensors(tensor_m: int, n: int, d_dtype: torch.dtype, sf_vec_
 
 
 def check_ref_dglu_h(inputs: Dict[str, Any], outputs: Dict[str, Any], cfg: Dict[str, Any], atol: float = 1e-1, rtol: float = 1e-2) -> None:
-    """Check h = prob * silu(beta * gate) * (beta * up) against the reference quantization of D_col: one scale per
-    32-row block of a column (compared exactly), each expert's scales in the scale-factor layout of an (n, expert rows)
-    operand, and the codes within FP8 rounding."""
+    """Reconstruct the selected activation and check the per-expert column scales and codes."""
     rows, n = inputs["valid_m"], cfg["n"]
     group_rows = inputs["aligned_group_m_list"]
-    beta = inputs["beta_tensor"].repeat_interleave(torch.tensor(group_rows, device=inputs["beta_tensor"].device)).view(rows, 1, 1)
     c = inputs["c_tensor"][:rows, :, 0].float().view(rows, n // 32, 2, 32)
-    gate, up = c[:, :, 0] * beta, c[:, :, 1] * beta
-    h = (gate * torch.sigmoid(gate) * up * inputs["prob_tensor"][:rows].view(rows, 1, 1)).reshape(rows, n)
+    gate, up = c.unbind(2)
+    if cfg.get("act_func") == "dgeglu":
+        gate = gate.clamp(max=cfg["glu_clamp_max"])
+        up = up.clamp(min=cfg["glu_clamp_min"], max=cfg["glu_clamp_max"])
+        activation = gate * torch.sigmoid(cfg["geglu_alpha"] * gate) * (up + cfg["linear_offset"])
+    else:
+        beta = inputs["beta_tensor"].repeat_interleave(torch.tensor(group_rows, device=inputs["beta_tensor"].device)).view(rows, 1, 1)
+        gate, up = gate * beta, up * beta
+        if cfg.get("act_func") == "dsituglu":
+            b1, b2 = cfg["situ_beta1"], cfg["situ_beta2"]
+            activation = b1 * torch.tanh(gate / b1) * torch.sigmoid(gate) * (b2 * torch.tanh(up / b2))
+        else:
+            activation = gate * torch.sigmoid(gate) * up
+    h = activation.reshape(rows, n)
+    if inputs["prob_tensor"] is not None:
+        h = h * inputs["prob_tensor"][:rows].view(rows, 1)
     norm_const = inputs["norm_const_tensor"][0].item()
     sf_ref, h_ref = compute_reference_row_quant(h.t().contiguous().unsqueeze(-1), cfg["d_dtype"], cfg["sf_dtype"], cfg["sf_vec_size"], norm_const)
     # Both scale layouts to (n, rows / 32): the reference's for the whole (n, rows) operand, the kernel's per expert.

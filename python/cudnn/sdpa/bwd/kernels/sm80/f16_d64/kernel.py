@@ -604,7 +604,7 @@ def _unpermute_dq_kernel(
         Pointer((out_view.data_ptr() + out_b + dcol), dtype=cutlass.Int32).store(fp32_to_fp16(v2, v3, dtype=io_dtype), alignment=4)
 
 
-_unpermute_dq_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_unpermute_dq_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

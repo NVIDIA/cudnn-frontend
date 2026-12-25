@@ -31,6 +31,8 @@ def _ids(name):
 def _collect_run(args, env=None, ok=(0,)):
     """A child pytest collect-only run for ``args`` (from test/python, addopts cleared, no cache; a fresh test run of its own)."""
     child_env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_XDIST_") and k != "CUDNN_TEST_RUN_ID"}
+    # The tier tests enumerate every listed ID, including host checks owned by other CI lanes.
+    child_env.pop("EXPECTED_COMPUTE_CAP", None)
     child_env.update(env or {})
     cmd = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-o", "addopts=", "-p", "no:cacheprovider", *args]
     done = subprocess.run(cmd, cwd=_HERE, env=child_env, capture_output=True, text=True, timeout=1800)
@@ -80,6 +82,7 @@ def test_every_listed_cell_collects(name, collected_ids):
     )
 
 
+@pytest.mark.cpu_only_test
 def test_nightly_only_rows_name_a_reason_and_a_kept_twin():
     with open(os.path.join(_TIERS, "nightly_only_reasons.tsv"), newline="") as fh:
         rows = list(csv.reader(fh, delimiter="\t"))
@@ -89,6 +92,7 @@ def test_nightly_only_rows_name_a_reason_and_a_kept_twin():
     assert all(len(row) == 3 and row[1].strip() and row[2].strip() for row in rows), "every demoted cell needs a reason and a kept twin"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", _SMOKE_ARCHES)
 def test_smoke_code_paths_cover_exactly_the_listed_cells(arch):
     with open(os.path.join(_TIERS, f"smoke_{arch}_code_paths.tsv"), newline="") as fh:
@@ -120,6 +124,7 @@ def test_an_arch_without_a_smoke_list_has_an_empty_smoke_tier_and_says_so():
     assert "[tiers]" not in _collect_run([module], env={"CUDNN_TEST_TIER_ARCH": "cc999"}).stderr
 
 
+@pytest.mark.cpu_only_test
 def test_the_tier_hook_is_pinned_ahead_of_the_mark_plugins_deselection(request):
     """`-m smoke` / `-m "not nightly_only"` see the tier markers only if the conftest's pytest_collection_modifyitems runs before
     the built-in mark plugin's (deselect_by_mark).  Plain impls run last-registered-first, which puts the conftest first today;

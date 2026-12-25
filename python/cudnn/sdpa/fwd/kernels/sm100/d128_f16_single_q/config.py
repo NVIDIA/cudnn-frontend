@@ -243,7 +243,7 @@ def _bi_fields(params: TemplateParams, d: int) -> dict:
     registers for the merged-chunk accumulator they hold (``kernel._bi_merge``)."""
     if not params.batch_invariant:
         return {}
-    from .batch_invariant import CHUNK_TILES, e2e_for
+    from .batch_invariant import BI_PREFILL_OPTIMIZED, CHUNK_TILES, e2e_for
 
     if d not in (64, 128) or params.ragged_q or params.dtype_kv not in (-1, 0, 1, DTYPE_KV_NVFP4) or (params.thd_varlen and params.split_kv > 1):
         raise ValueError("single-Q batch-invariant: D64 / D128 over half, FP8 or NVFP4 K/V; THD queries run fused")
@@ -251,7 +251,7 @@ def _bi_fields(params: TemplateParams, d: int) -> dict:
     # converter warpgroup at 40 (four warpgroups at 128): 240 + 192 + 40 + 40 = 512.
     return dict(
         BI=1,
-        BI_CHUNK_TILES=CHUNK_TILES,
+        BI_CHUNK_TILES=0 if params.batch_invariant == BI_PREFILL_OPTIMIZED else CHUNK_TILES,
         BI_E2E=int(e2e_for(d)),
         CORRECTION_REGS=192 if params.dtype_kv in (0, 1, DTYPE_KV_NVFP4) else 224,
         KEY_MASK=int(params.key_mask),
@@ -550,10 +550,9 @@ def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]
         SPLIT_KV=int(params.split_kv),
         PACK_GQA=int(params.pack_gqa),
         QH_PER_KH=int(params.qh_per_kh),
-        # The shared single-Q body addresses packed rows through PACK_G,
-        # including a proper divisor of G on the native-width SM107 split leg.
-        # SM100 graph admission retains its existing whole-group domain.
-        PACK_G=_pack_g(params, CfgD64Decode.TILE_M, partial=True),
+        # As the D128 flavor: the whole group up to the tile (dead tail rows), or with pack_g_divisor (the SM107 split leg,
+        # a windowed launch below one wave) its largest divisor of the tile.
+        PACK_G=_pack_g(params, CfgD64Decode.TILE_M, partial=True, requires_divisible=params.pack_g_divisor),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         **_bi_fields(params, 64),

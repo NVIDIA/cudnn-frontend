@@ -69,6 +69,7 @@ requires_rubin = pytest.mark.requires_rubin
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_geometry_couplings_and_views():
     upcast._validate_geometry()
     assert upcast.ROWS == upcast.UNITS_PER_ITEM * upcast.ROW_TILE == 2176
@@ -92,6 +93,7 @@ def test_geometry_couplings_and_views():
         upcast.q_items_view(torch.randn(1, 1, 5, D, dtype=torch.bfloat16), H_KV)
 
 
+@pytest.mark.cpu_only_test
 def test_declines_are_typed(monkeypatch):
     with pytest.raises(ValueError, match="top_k must be a multiple of 4"):
         upcast.validate_params(h_kv=2, top_k=502, page_size=16, zero_fill="full")
@@ -154,6 +156,7 @@ print("COMPILED")
 """
 
 
+@pytest.mark.host_only(107)
 def test_sass_pins_128_bit_row_traffic_and_no_spills():
     """The row-49 detector as a pin: every pool-row load of the hot path is ``LDG.E.128`` (the only bare ``LDG.E`` are the
     32-bit index loads: ids, table entries, lengths, scales), every slab store ``STG.E.128`` (plus the one ``kv_len_t`` word),

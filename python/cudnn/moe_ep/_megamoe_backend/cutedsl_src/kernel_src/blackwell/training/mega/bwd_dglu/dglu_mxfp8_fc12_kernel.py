@@ -100,22 +100,29 @@ class Sm100Mxfp8DgluDfc21Kernel:
         phase_interleave_defer_linear1_until_input_ready: bool = False,
         prefetch_tma_descriptors: bool = False,
         dfc1_weight_l2_prefetch_depth: int = 0,
-        use_scaled_cvt: bool = False,
         weight_storage_mode: WeightStorageMode = "contiguous",
+        gate_up_interleaved: bool = True,
     ) -> None:
+        # False: fc1 weight / preact / grad_y1 hold all gate columns first, then all up columns.
+        self.gate_up_interleaved = gate_up_interleaved
+        if not gate_up_interleaved and (static_expert_shape is None or static_expert_shape[1] % 128 != 0):
+            # The up-half grad_y1 SF starts at column `intermediate`, which must sit on a 128-column SF atom.
+            raise ValueError(
+                "gate_up_interleaved=False requires static_expert_shape with intermediate a "
+                f"multiple of 128; got {static_expert_shape!r}."
+            )
         if fc2_in_kernel_topk_reduce:
             raise ValueError(
                 "fc2_in_kernel_topk_reduce is unsupported in training GLU: "
                 "the in-kernel reduction is not deterministic."
             )
-        # Keep the SM100 geometry and conversion limits local to this constructor.
+        # Keep the SM100 geometry limits local to this constructor.
         for name, value, choices in (
             ("mma_tiler_mnk", mma_tiler_mnk, ((256, 256, 128),)),
             ("cluster_shape_mnk", cluster_shape_mnk, ((2, 1, 1),)),
             ("use_2cta_instrs", use_2cta_instrs, (True,)),
             ("token_padding_block", token_padding_block, (128,)),
             ("sf_padding_block", sf_padding_block, (128,)),
-            ("use_scaled_cvt", use_scaled_cvt, (False,)),
         ):
             if not any(type(value) is type(choice) and value == choice for choice in choices):
                 raise NotImplementedError(
@@ -219,10 +226,6 @@ class Sm100Mxfp8DgluDfc21Kernel:
             raise ValueError(
                 "phase_interleave_prologue_tiles=0 requires full-ready consumer admission."
             )
-        if not isinstance(use_scaled_cvt, bool):
-            raise TypeError("use_scaled_cvt must be a bool.")
-        # scaled::n1::ue8m0 conversion is not supported by the SM100 target;
-        # the entrypoint capability guard admits only portable conversion.
         if weight_storage_mode not in ("contiguous", "discrete"):
             raise ValueError(
                 "weight_storage_mode must be 'contiguous' or 'discrete'; "
@@ -317,7 +320,6 @@ class Sm100Mxfp8DgluDfc21Kernel:
         self.dfc2_subtile_publish = dfc2_subtile_publish
         self.dfc2_c_pipe_stages = dfc2_c_pipe_stages
         self.dfc2_d_pipe_stages = dfc2_d_pipe_stages
-        self.use_scaled_cvt = use_scaled_cvt
         self.fc2_in_kernel_topk_reduce = fc2_in_kernel_topk_reduce
         self.weight_storage_mode = weight_storage_mode
         self.gate_up_clamp = abs(gate_up_clamp) if gate_up_clamp is not None else None
@@ -588,15 +590,16 @@ class Sm100Mxfp8DgluDfc21Kernel:
             static_expert_shape=self.static_expert_shape,
             epi_flag_batch=self.epi_flag_batch,
             token_back_by_dispatch=self.token_back_by_dispatch,
+            rows_to_pool=getattr(self, "rows_to_pool", False),
             dfc2_recompute=self.dfc2_recompute,
             dfc2_col_output=self.dfc2_col_output,
             dfc2_subtile_publish=self.dfc2_subtile_publish,
-            use_scaled_cvt=self.use_scaled_cvt,
             fc2_in_kernel_topk_reduce=self.fc2_in_kernel_topk_reduce,
             combine_format=getattr(self, "combine_format", None),
             combine_hidden=getattr(self, "hidden", None),
             act_func=self.act_func,
             gate_up_clamp=self.gate_up_clamp,
+            gate_up_interleaved=self.gate_up_interleaved,
         )
         self.epilogue = DgluMxfp8Epilogue(**_epi_common)
 
@@ -2420,6 +2423,20 @@ class Sm100Mxfp8DgluDfc21Kernel:
                                         self.epilogue._atom_thr_size
                                     )
                                 )
+                                if cutlass.const_expr(not self.gate_up_interleaved):
+                                    # K512 chunk c is the 256-column blocks 2c and 2c+1; block b comes from dFC2 tile b % tiles.
+                                    chunk_mask = cutlass.Int32(0)
+                                    for chunk_block in cutlass.range_constexpr(2):
+                                        chunk_mask = chunk_mask | (
+                                            cutlass.Int32(ready_pair_bits)
+                                            << (
+                                                (
+                                                    (ready_chunk * cutlass.Int32(2) + cutlass.Int32(chunk_block))
+                                                    % cutlass.Int32(self.dfc2_ready_chunk_count)
+                                                )
+                                                * cutlass.Int32(self.epilogue._atom_thr_size)
+                                            )
+                                        )
                                 iket.range_push(
                                     "tma_token_fc2_k512_ready_wait"
                                 )
@@ -2888,8 +2905,34 @@ class Sm100Mxfp8DgluDfc21Kernel:
                     )
                     mma_m_coord = work_tile_info.tile_m_idx // cutlass.Int32(self.atom_thr_size)
                     mma_n_coord = work_tile_info.tile_n_idx * cutlass.Int32(2)
+                    if cutlass.const_expr(not self.gate_up_interleaved):
+                        mma_n_coord = work_tile_info.tile_n_idx
                     bGS_gC = bGS_gC[(None, None, None, mma_m_coord, mma_n_coord, 0)]
                     bGS_gC = cute.group_modes(bGS_gC, 1, cute.rank(bGS_gC))
+                    bGS_gC_up = bGS_gC
+                    c_strip_step = 2
+                    c_up_strip = 1
+                    if cutlass.const_expr(not self.gate_up_interleaved):
+                        real_preact_up = cute.domain_offset(
+                            (0, real_preact.shape[1] // cutlass.Int32(2), 0), real_preact
+                        )
+                        gC_up_mnl = cute.local_tile(
+                            real_preact_up, cute.slice_(self.mma_tiler, (None, None, 0)),
+                            (None, None, None),
+                        )
+                        tCgC_up = thr_mma_c.partition_C(gC_up_mnl)
+                        gC_up_epi = cute.flat_divide(
+                            tCgC_up[((None, None), 0, 0, None, None, None)], preact_epi_tile
+                        )
+                        _unused_sPre, bGS_gC_up = cpasync.tma_partition(
+                            tma_atom_fc1_preact, 0, cute.make_layout(1),
+                            cute.group_modes(sPre, 0, 2),
+                            cute.group_modes(gC_up_epi, 0, 2),
+                        )
+                        bGS_gC_up = bGS_gC_up[(None, None, None, mma_m_coord, mma_n_coord, 0)]
+                        bGS_gC_up = cute.group_modes(bGS_gC_up, 1, cute.rank(bGS_gC_up))
+                        c_strip_step = 1
+                        c_up_strip = 0
 
                     for i in cutlass.range(0, c_subtile_cnt, 1, unroll=1):
                         subtile_idx = cutlass.Int32(i)
@@ -2901,13 +2944,13 @@ class Sm100Mxfp8DgluDfc21Kernel:
                         c_slot = 2 * c_producer_state.index
                         cute.copy(
                             tma_atom_fc1_preact,
-                            bGS_gC[(None, subtile_idx * cutlass.Int32(2) + cutlass.Int32(0))],
+                            bGS_gC[(None, subtile_idx * cutlass.Int32(c_strip_step))],
                             bGS_sPre[(None, c_slot)],
                             tma_bar_ptr=c_bar
                         )
                         cute.copy(
                             tma_atom_fc1_preact,
-                            bGS_gC[(None, subtile_idx * cutlass.Int32(2) + cutlass.Int32(1))],
+                            bGS_gC_up[(None, subtile_idx * cutlass.Int32(c_strip_step) + cutlass.Int32(c_up_strip))],
                             bGS_sPre[(None, c_slot + 1)],
                             tma_bar_ptr=c_bar,
                         )

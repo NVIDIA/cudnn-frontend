@@ -15,7 +15,7 @@ from cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant import config as quadrant
 from cudnn.sdpa.fwd import engines, heuristics
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("dim", [32, 64, 128])
@@ -24,7 +24,12 @@ def test_multi_q_configuration_defaults_are_independent(dim, monkeypatch):
     original = getattr(legacy, f"CfgD{dim}")
     expected = asdict(original())
     assert record.__bases__ == (object,)
-    assert asdict(record()) == expected
+    own_fields = asdict(record())
+    # The batch-invariant class and FP8 K/V converter fields exist only on the isolated record and default to off.
+    own_only = {k: v for k, v in own_fields.items() if k not in expected}
+    assert set(own_only) <= {"BI", "BI_CHUNK_TILES", "BI_OM_SLOTS", "CONVERT_WARPS", "CONVERT_WARP_BASE", "CONVERT_REGS", "RAW_STAGES"}
+    assert not any(own_only.values())
+    assert {k: own_fields[k] for k in expected} == expected
     monkeypatch.setattr(original, "STAGES_KV", 999)
     assert record.STAGES_KV == expected["STAGES_KV"]
 

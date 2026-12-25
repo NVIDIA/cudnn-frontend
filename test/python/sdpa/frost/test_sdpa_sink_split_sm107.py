@@ -44,6 +44,7 @@ def _graph_owner(dims, cga, tile_n):
     return "sdpa_fwd_prefill_sm107"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("case", GRAPH_CASES)
 def test_sink_split_graph_admission(case, monkeypatch):
     from test_sdpa_fwd_dsl_sm107 import _caps, _f16_facts
@@ -63,6 +64,7 @@ def test_sink_split_graph_admission(case, monkeypatch):
     assert engines.mismatch(caps, dataclasses.replace(facts, has_epilogue_gate=True), knobs) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
 def test_sink_gate_split_standalone_declines_at_support(dtype_name, monkeypatch):
     import torch

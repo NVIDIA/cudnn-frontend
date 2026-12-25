@@ -825,7 +825,7 @@ def test_decode_prefill_backstop_rejects_decode_record():
         make_cfg_d256_decode(TemplateParams(decode_q_tile=16, pack_gqa=True, qh_per_kh=32))
     # A paged record with a degenerate page size is a ValueError like every other
     # rejected record, not a ZeroDivisionError out of the divisibility test.
-    for page in (0, 4, 48):
+    for page in (0, 3, 48):
         with pytest.raises(ValueError, match="page_size must be a positive multiple of 8"):
             make_cfg_d256_decode(TemplateParams(decode_q_tile=16, paged_kv=True, page_size=page, seq_kv_lens_present=True))
     cfg, _ = make_cfg_d256_decode(params)
@@ -833,6 +833,32 @@ def test_decode_prefill_backstop_rejects_decode_record():
     # The 32-column tile is a valid record (compiled, template-tested), only unrouted.
     wide, _ = make_cfg_d256_decode(TemplateParams(decode_q_tile=32, seq_kv_lens_present=True))
     assert (wide.N_Q, wide.SOFTMAX_WARPS, wide.TOTAL_WARPS, wide.P_SWZ_BYTES) == (32, 8, 10, 64)
+    # FP8 K/V storage: the batch-invariant D256 converter form only. Any other record carrying it would compile the half
+    # ring over FP8 bytes.
+    from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
+
+    bi = dict(decode_q_tile=16, seq_kv_lens_present=True, batch_invariant=1, paged_kv=True, page_size=64, decode_head_dim=256, decode_live_columns=8)
+    for bad in (
+        dict(decode_q_tile=16, seq_kv_lens_present=True, dtype_kv=0),
+        dict(bi, decode_head_dim=128, dtype_kv=0),
+        dict(bi, key_mask=1, dtype_kv=1),
+        dict(bi, dtype_kv=0, kv_scale_th=1),
+        dict(bi, dtype_kv=4),
+        dict(bi, o_scale=1),
+    ):
+        with pytest.raises(ValueError, match="FP8 K/V"):
+            make_cfg_d256_decode(TemplateParamsDecode(**bad))
+    fp8, _ = make_cfg_d256_decode(TemplateParamsDecode(**bi, dtype_kv=1, o_scale=1))
+    assert (fp8.DTYPE_KV, fp8.CONVERT_WARPS, fp8.RAW_STAGES, fp8.STAGES_KV, fp8.TOTAL_WARPS, fp8.O_SCALE) == (1, 4, 5, 2, 10, 1)
+    # Pages below 8 keys: the TMA warp's three copy warps fill the raw slots. The 32-row tile (FP8 only, 16 live columns
+    # per softmax group) keeps four raw slots.
+    small, _ = make_cfg_d256_decode(TemplateParamsDecode(**dict(bi, page_size=4), dtype_kv=0))
+    assert (small.COPY_WARPS, small.RAW_STAGES) == (3, 5)
+    wide_fp8, _ = make_cfg_d256_decode(TemplateParamsDecode(**dict(bi, decode_q_tile=32, decode_live_columns=16), dtype_kv=1))
+    assert (wide_fp8.N_Q, wide_fp8.RAW_STAGES) == (32, 4)
+    for bad in (dict(bi, decode_q_tile=32, decode_live_columns=16), dict(bi, decode_q_tile=32, dtype_kv=1)):
+        with pytest.raises(ValueError, match="32-row tile"):
+            make_cfg_d256_decode(TemplateParamsDecode(**bad))
 
 
 @pytest.mark.L0
@@ -925,3 +951,11 @@ class TestClusterReduce:
     test_explicit_record_outside_the_form_is_declined = staticmethod(_checks.test_explicit_record_outside_the_form_is_declined)
     test_standalone_request_outside_the_form_is_declined = staticmethod(_checks.test_standalone_request_outside_the_form_is_declined)
     test_python_frame_refuses_an_unaligned_workspace = staticmethod(_checks.test_python_frame_refuses_an_unaligned_workspace)
+    test_d128_reduction_matches_reference_and_two_launch_bytes = staticmethod(_checks.test_d128_reduction_matches_reference_and_two_launch_bytes)
+    test_d128_byte_identity_element_budget = staticmethod(_checks.test_d128_byte_identity_element_budget)
+    test_d128_batch_invariance_and_replay = staticmethod(_checks.test_d128_batch_invariance_and_replay)
+    test_d128_swap_ab_reduction_matches_reference_and_two_launch_bytes = staticmethod(
+        _checks.test_d128_swap_ab_reduction_matches_reference_and_two_launch_bytes
+    )
+    test_d128_swap_ab_byte_identity_element_budget = staticmethod(_checks.test_d128_swap_ab_byte_identity_element_budget)
+    test_d128_swap_ab_batch_invariance_and_replay = staticmethod(_checks.test_d128_swap_ab_batch_invariance_and_replay)

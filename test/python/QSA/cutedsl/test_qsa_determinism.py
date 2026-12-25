@@ -52,10 +52,10 @@ def run(inputs, backward, deterministic=True):
     local = {name: value.clone() if isinstance(value, torch.Tensor) else value for name, value in inputs.items()}
     do = local.pop("do")
     outputs = qsa_forward(**local)
-    assert tuple(outputs.keys()) == ("out", "out_fp32", "lse")
+    assert tuple(outputs.keys()) == ("out", "lse")
     result = dict(zip(outputs.keys(), outputs))
     if backward:
-        grads = qsa_backward(do, **local, out_fp32=outputs["out_fp32"], lse=outputs["lse"], deterministic=deterministic)
+        grads = qsa_backward(do, **local, out=outputs["out"], lse=outputs["lse"], deterministic=deterministic)
         assert tuple(grads.keys()) == ("dq", "dk", "dv")
         result.update(zip(grads.keys(), grads))
     return snapshot(result)
@@ -72,10 +72,10 @@ def split(result, samples):
 
 def check_reference(inputs, actual, backward):
     local = {name: value for name, value in inputs.items() if name != "do"}
-    for name, expected in zip(("out", "out_fp32", "lse"), reference(local)):
+    for name, expected in zip(("out", "lse"), reference(local)):
         assert_close(actual[name], expected)
     if backward:
-        expected_grads = reference(local, inputs["do"], actual["out_fp32"], actual["lse"])
+        expected_grads = reference(local, inputs["do"], actual["out"], actual["lse"])
         for name, expected in zip(("dq", "dk", "dv"), expected_grads):
             assert_close(actual[name], expected)
 
@@ -147,7 +147,7 @@ class TestQSA:
     @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
     @pytest.mark.parametrize(
         "total",
-        [512, pytest.param(513, marks=pytest.mark.skip(reason="skip until fix: QSA dispatch boundary changes saved FP32 output (PR #2266)"))],
+        [512, pytest.param(513, marks=pytest.mark.skip(reason="skip until fix: QSA dispatch boundary changes LSE (PR #2266)"))],
         ids=["total512", "total513"],
     )
     def test_dispatch_boundary(self, backward, total):
@@ -241,9 +241,11 @@ QUERIES_BEHIND_KEYS = [
     # sparse record windows, with one and with two KV heads
     pytest.param([0, 4099], 1026, 12, 1, torch.bfloat16, id="dense-q0-off-grid"),
     pytest.param([0, 4099], 1026, 6, 1, torch.bfloat16, id="q6-kv1-dense-q0-off-grid"),
+    pytest.param([0, 4099], 1026, 8, 1, torch.bfloat16, id="q8-kv1-dense-q0-off-grid"),
     pytest.param([0, 3499, 7000, 21000], 17497, 12, 1, torch.bfloat16, id="packed-dense-mid-document"),
     pytest.param([0, 3499, 7000, 21000], 17497, 12, 1, torch.float16, id="fp16-packed-dense-mid-document"),
     pytest.param([0, 3, 2054, 24583], 17500, 12, 1, torch.bfloat16, id="packed-sparse-mid-document"),
+    pytest.param([0, 3, 2054, 24583], 17500, 16, 2, torch.bfloat16, id="q16-kv2-packed-sparse-mid-document"),
     pytest.param([0, 3, 2054, 24583], 17500, 24, 2, torch.bfloat16, id="q24-kv2-packed-sparse-mid-document"),
 ]
 
@@ -252,7 +254,7 @@ QUERIES_BEHIND_KEYS = [
 class TestQSAIndexedQueriesBehindKeys:
     """Replay of ``qsa_indexed_forward`` and ``qsa_indexed_backward(deterministic=True)`` with fewer queries than K/V rows.
 
-    Every output and input gradient is compared: out, out_fp32, lse, dq, dk and dv. Batch invariance is not claimed:
+    Every output and input gradient is compared: out, lse, dq, dk and dv. Batch invariance is not claimed:
     the backward's bytes follow the packed layout, as for the other QSA backward entries, and a shard's follow its Q0.
     SM107 takes as many queries as K/V rows only.
     """
@@ -270,13 +272,13 @@ class TestQSAIndexedQueriesBehindKeys:
 
         def run():
             out = qsa_indexed_forward(q[q0:], k, v, indices[q0:])
-            grads = qsa_indexed_backward(dout[q0:], q[q0:], k, v, out["out_fp32"], out["lse"], indices[q0:], deterministic=True, **options)
-            return snapshot({**dict(zip(("out", "out_fp32", "lse"), out)), **dict(zip(("dq", "dk", "dv"), grads))})
+            grads = qsa_indexed_backward(dout[q0:], q[q0:], k, v, out["out"], out["lse"], indices[q0:], deterministic=True, **options)
+            return snapshot({**dict(zip(("out", "lse"), out)), **dict(zip(("dq", "dk", "dv"), grads))})
 
         actual = assert_replays(run, repeats=4)
         assert_bitwise(tensors, before, "inputs changed")
         expected_out, _ = reference_forward(q[q0:], k, v, indices[q0:], torch.float32)
-        assert_grads_close("out_fp32", actual["out_fp32"], expected_out)
-        expected = reference_backward(q[q0:], k, v, actual["out_fp32"], dout[q0:], actual["lse"], indices[q0:])
+        assert_grads_close("out", actual["out"], expected_out)
+        expected = reference_backward(q[q0:], k, v, actual["out"], dout[q0:], actual["lse"], indices[q0:])
         for name, reference in zip(("dq", "dk", "dv"), expected):
             assert_grads_close(name, actual[name], reference)

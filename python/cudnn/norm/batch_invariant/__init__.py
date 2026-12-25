@@ -19,6 +19,9 @@ all four and only decides which thread of which CTA holds which lane, factoring
 - ``kernel``: the CuTe DSL kernel and its compiled launcher.
 - ``engine``: the graph engine behind the ``BATCH_INVARIANT`` numerical note.
 
+The package exports what names a class without building a graph: ``class_for``, the ``RmsNormClass`` it returns (its
+``name``), and ``QuantEpilogue``, the quantization of a class with a quantized output.
+
 Example: a row of ``H = 32768`` BF16 elements has ``V = 8`` and ``L = 1024``.
 Lane ``l`` folds granules ``l, l + 1024, l + 2048, l + 3072`` (32 elements),
 group ``j`` is lanes ``32j .. 32j + 31``, and the 32 group sums form one block.
@@ -39,5 +42,6 @@ placement is a cluster (``C * T = 2048``), and the 64 group sums fold as two
 blocks.
 """
 
+from ._spec import QuantEpilogue as QuantEpilogue
 from ._spec import RmsNormClass as RmsNormClass
 from ._spec import class_for as class_for

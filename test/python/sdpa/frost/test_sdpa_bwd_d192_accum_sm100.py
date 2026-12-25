@@ -21,6 +21,7 @@ def _spec():
     return spec
 
 
+@pytest.mark.cpu_only_test
 def test_row_ranks_ahead_of_the_d256_row():
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS
 
@@ -40,6 +41,7 @@ def test_row_ranks_ahead_of_the_d256_row():
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "kw,served",
     [
@@ -62,6 +64,7 @@ def test_declaration_admission(monkeypatch, kw, served):
     assert (reason is None) == served, reason
 
 
+@pytest.mark.cpu_only_test
 def test_workspace_layout_d192():
     from cudnn.sdpa.bwd.d128_contract import workspace_layout
 

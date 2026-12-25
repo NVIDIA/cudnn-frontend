@@ -25,6 +25,7 @@ def dynamic():
     module._compile_cached.cache_clear()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_geometry_cache_boundaries(monkeypatch, dynamic):
     import cutlass
@@ -63,7 +64,7 @@ def test_geometry_cache_boundaries(monkeypatch, dynamic):
     assert fb.shape[0] is fc.shape[4]
     assert all(not isinstance(extent, int) and extent.divisibility == 1 for extent in fb.shape[1:4])
     assert dynamic.compile(**(a | dict(ktrs=(40, 1, 1, 1)))) is first
-    assert fa.shape[4].divisibility == 64
+    assert fa.shape[4].divisibility == 8
     assert fc.shape[4].divisibility == 8
     assert fa.stride[0].width == fb.stride[0].width == fc.stride[0].width == 64
     for change in (
@@ -75,6 +76,16 @@ def test_geometry_cache_boundaries(monkeypatch, dynamic):
         assert dynamic.compile(**(a | change)) is not first
     assert len(calls) == 5
     assert dynamic.compile(**a) is first
+    # Partial final channel tiles reuse the existing artifact (16-byte row promise).
+    assert dynamic.compile(**(a | dict(ncdhw=(1, 40, 3, 5, 7)))) is first
+    assert dynamic.compile(**(b | dict(ncdhw=(2, 24, 5, 7, 9)))) is first
+    assert dynamic.compile(**(a | dict(ncdhw=(1, 72, 3, 5, 7)))) is first
+    assert dynamic.compile(**(b | dict(ncdhw=(2, 128, 5, 7, 9)))) is first
+    fp32 = dynamic.compile(**(a | dict(ncdhw=(1, 36, 3, 5, 7), ab_dtype=cutlass.Float32)))
+    assert fp32 is not first
+    assert calls[-1][1].shape[4].divisibility == 4
+    assert dynamic.compile(**(a | dict(ncdhw=(1, 32, 3, 5, 7), ab_dtype=cutlass.Float32))) is fp32
+    assert len(calls) == 6
     monkeypatch.setattr(dynamic, "build_target", lambda: (1, "sm_100a"))
     assert dynamic.compile(**a) is not first
     monkeypatch.setattr(dynamic, "build_target", lambda: (0, "sm_103a"))
@@ -142,6 +153,7 @@ def test_separate_graphs_reuse_and_replay(monkeypatch, dynamic, cta_group, dtype
     cudnn.destroy_handle(handle)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("bad_role", [0, 1, 2])
 @pytest.mark.parametrize("bad_field", ["shape", "stride", "dtype", "alignment"])

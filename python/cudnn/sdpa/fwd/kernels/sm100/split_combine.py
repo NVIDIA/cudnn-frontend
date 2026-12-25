@@ -43,8 +43,9 @@ kernel runs is decided per launch in ``_launch_combine`` from the runtime
 geometry: the decode-grid kernel when the entry's ``decode_grid`` form selector
 (``compile_ptr(decode_grid=)``, ``DECODE_GRID_OFF`` unless named; the cc 10.7 adapter pins it per plan through
 ``heuristics.decode_combine_grid_selected``) is not ``DECODE_GRID_OFF``, the
-launch is a sink-free, unquantized fp32-partial one whose lean geometry holds
-(``d_v % 4 == 0``, a 16-byte aligned slab) and -- under ``DECODE_GRID_AUTO`` --
+launch is a sink-free, unquantized one with fp32 partials (or f16 / bf16 partials
+under ``DECODE_GRID_ON``) whose lean geometry holds (``d_v % 4 == 0``, a slab
+aligned to the four-column load) and -- under ``DECODE_GRID_AUTO`` --
 the lean grid holds at most ``heuristics.DECODE_COMBINE_MAX_LEAN_BLOCKS`` blocks;
 every other launch takes the three-way rule above (the decode form past G_S
 splits at S_q <= 2, the wide lean group within it, the serial form from S_q 3),
@@ -63,7 +64,7 @@ words: ``red_m[8]``, ``red_den[8]``, then ``red_acc[8 chains][16 column
 groups][4]``) is lane-written and lane-read at the same per-thread 16-byte
 stride -- 16 threads x 16 B = two full 128-byte bank cycles per chain, no
 descriptor reads it, so it carries no swizzle.  Programmatic dependent launch
-(``compile_ptr(use_pdl=True)``, the sink-free dense half entries): every form
+(``compile_ptr(use_pdl=True)``, the sink-free dense entries, half or quantized): every form
 carries the griddepcontrol pair under one constexpr -- the wait before its
 first global read (the partial slabs are the split tile's output), the release
 right after (the pass has no prologue to overlap) -- and the launch carries the
@@ -104,6 +105,14 @@ past 16 splits) and stay.  The Blackwell line's adapter never names the walk; th
 quantized entries drop every selector value (``compile_ptr``: their form is
 ``()``, their launch rule the three-way one), so the walk's amax / scale arms are
 reachable only by a direct ``_launch_combine`` call.
+
+The CHAIN WALK (``_combine_chain_walk_kernel``, ``DECODE_GRID_CHAIN_WALK``), a sixth form: the decode-grid kernel's
+arithmetic on one warp per (head, q_row, batch) row, four heads per block.  The warp walks the decode-grid kernel's eight
+16-split chains one after another with that kernel's round body and merges each into the row in chain order with the same
+``exp(m_c - m)`` factor, after a first pass that takes the row max.  So its O and LSE are BITWISE the decode-grid kernel's
+at every split count while its grid is the lean form's, and a host may choose between the two by grid size without the
+batch changing a row's bytes (the SM80 host does).  It takes the plain dense half entry only (fp32 or half partials, no gate,
+amax, output scale, ragged placement or sink; the decode-grid kernel's geometry test); any other launch takes the three-way rule.
 
 Gate in the combine (``compile_ptr(gate=True)``, the dense half entry only): a
 split launch of a kernel that has no epilogue-gate seams -- the d256 decode
@@ -178,6 +187,7 @@ import hashlib
 from pathlib import Path
 
 from cudnn.sdpa.fwd.kernels._quantized import _unscale_amax_kernel
+from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
 from cudnn.frost.tile_dsl.constants import DECODE_COMBINE_MAX_LEAN_BLOCKS as _DECODE_COMBINE_MAX_LEAN_BLOCKS
 from cudnn.sdpa.fwd.sparse_tile_rules import COMBINE_OUT_ROUNDING_SINGLE, COMBINE_OUT_ROUNDING_STAGED, COMBINE_OUT_ROUNDINGS
 from cudnn._cutlass_compat import SmemAllocator
@@ -258,12 +268,15 @@ DECODE_RED_ACC_OFF = 2 * DECODE_CHAINS
 DECODE_RED_WORDS = DECODE_RED_ACC_OFF + DECODE_CHAINS * DECODE_LANES_PER_CHAIN * 4
 # ``compile_ptr(decode_grid=...)``: which form a pointer entry launches.
 DECODE_GRID_AUTO = 0  # the grid rule (the cc 10.7 adapters' entry): the decode-grid kernel inside the lean-grid bound, else the module's own forms
-DECODE_GRID_ON = 1  # always the decode-grid kernel where its geometry holds (tests; an explicit decode flag)
+DECODE_GRID_ON = 1  # always the decode-grid kernel where its geometry holds, fp32 or half partials (tests; the SM80 host, which bounds the grid itself)
 DECODE_GRID_OFF = 2  # never the decode-grid kernel: the module's own three-way rule (compile_ptr's default; the Blackwell line's entry; tests; a kill switch)
 # Appended 2026-10-16: the LEAN GROUP WALK (the cc 10.7 adapter's entry on a lean-grid-OVERFLOW plan at a split of at most LEAN_WALK_G_S,
 # heuristics.decode_combine_lean_walk_selected): the module's former lean kernel on a sink-free fp32-partial launch whose lean geometry holds, else the
 # three-way rule; never the decode-grid kernel.
 DECODE_GRID_LEAN_WALK = 3
+# Appended: the CHAIN WALK (``_combine_chain_walk_kernel``): the decode-grid kernel's arithmetic, bitwise, on one warp per row -- the SM80
+# host's form for a deep sink-free split whose grid is too large for the decode-grid kernel; else the three-way rule.
+DECODE_GRID_CHAIN_WALK = 4
 # The lean group walk's two group widths (the former lean kernel's G_S / G_T).  LEAN_WALK_G_S splits' LSE and partial-O rows are loaded up front,
 # before any math; splits past them are walked in GROUPS of LEAN_WALK_G_T: every group's rows are loaded before any of its math, so a warp
 # pays one memory round trip per group instead of one per split (the one-split-per-step walk read 40 us for 64 splits at batch 1 where 2
@@ -293,8 +306,8 @@ def decode_grid_selected(b: int, h: int, s_q: int, d_v: int, has_sink: bool = Fa
     """The host-side twin of ``_launch_combine``'s selection under ``DECODE_GRID_AUTO``: whether a dense half launch with fp32
     partials (16-byte aligned, the lean path's own precondition) of this geometry takes the decode-grid kernel --
     ``d_v % 4 == 0``, the lean grid at most ``heuristics.DECODE_COMBINE_MAX_LEAN_BLOCKS`` blocks, and no sink (``has_sink``,
-    appended: the sink entries fold the sink in the module's own forms).  Quantized entries (an amax or an output scale) and
-    half partials always take the module's own forms; the FUSED gated e4m3 entry (``gate_e4m3``: its static scale is a divisor) follows
+    appended: the sink entries fold the sink in the module's own forms).  Quantized entries (an amax or an output scale) always
+    take the module's own forms, and so do half partials under AUTO (the SM80 host names ON from its own rule); the FUSED gated e4m3 entry (``gate_e4m3``: its static scale is a divisor) follows
     this twin like the half entries."""
     return not has_sink and int(d_v) % 4 == 0 and lean_grid_blocks(b, h, s_q) <= _DECODE_COMBINE_MAX_LEAN_BLOCKS
 
@@ -431,6 +444,22 @@ def _ld_global_f32(addr):
     return cutlass.Float32(r[0] if isinstance(r, (tuple, list)) else r)
 
 
+def _ld_global_half4_f32(addr, bf16: bool):
+    """64-bit global load of four f16 / bf16 at ``addr`` (8-byte aligned), widened EXACTLY to four fp32 in element order."""
+    if bf16:
+        body = "shl.b32 $0, cmb_lo, 16;\n\tand.b32 $1, cmb_lo, 0xFFFF0000;\n\tshl.b32 $2, cmb_hi, 16;\n\tand.b32 $3, cmb_hi, 0xFFFF0000;"
+    else:
+        body = (
+            ".reg .f16 cmb_h<4>;\n\tmov.b32 {cmb_h0, cmb_h1}, cmb_lo;\n\tmov.b32 {cmb_h2, cmb_h3}, cmb_hi;\n\t"
+            "cvt.f32.f16 $0, cmb_h0;\n\tcvt.f32.f16 $1, cmb_h1;\n\tcvt.f32.f16 $2, cmb_h2;\n\tcvt.f32.f16 $3, cmb_h3;"
+        )
+    return nvvm.inline_ptx(
+        "{\n\t.reg .b32 cmb_lo, cmb_hi;\n\tld.global.v2.b32 {cmb_lo, cmb_hi}, [$4];\n\t" + body + "\n\t}",
+        write_only_types=[cutlass.Float32] * 4,
+        read_only_args=[addr],
+    )
+
+
 def _rcp_div_rn(s):
     """``div.rn.f32(1, s)``: the IEEE round-to-nearest reciprocal of the fused e4m3 entry's static per-tensor DEQUANT scale (the serving
     stacks' ``inv = div.rn(1, scale)`` convention), spelled as the instruction so the contract is the PTX and not a fast-math choice; the
@@ -524,7 +553,8 @@ def _row_sink_logit(sinks, q_lens, head, batch, q_row):
     """The sink logit one row folds: its head's, or -inf (no sink at all) on a PADDED row -- a query row at or past its batch's Q length
     ``q_lens[batch]`` (the dense padded-Q trim), whose O / Stats stay 0 / -inf whatever the sink.  The partials of such a row and of a valid row whose
     every key is masked are the same (every split dead), so the reduction cannot tell them apart without the length."""
-    sink_logit = cutlass.Float32(cutlass.make_array_view(sinks)[head])
+    # Index through the layout: SM80 THD hands the graph's own head pitch.
+    sink_logit = cutlass.Float32(sinks[head])
     if cutlass.const_expr(q_lens is not None):
         padded = cutlass.Int32(q_row) >= cutlass.Int32(_query_length(q_lens, batch))
         sink_logit = cutlass.Float32(arith.select(padded.ir_value(), cutlass.Float32(NEG_INF).ir_value(), sink_logit.ir_value()))
@@ -686,6 +716,14 @@ def _combine_kernel(
         head = cute.arch.block_idx()[1]
         batch = cute.arch.block_idx()[2]
         in_bounds = q_row < s_q
+    if cutlass.const_expr(ragged_q is not None):
+        # A ragged row past its sequence has no partials to read and stores nothing.
+        live_len = cutlass.Int64(ragged_q[batch + cutlass.Int32(1)]) // cutlass.Int64(ragged_q_div) - cutlass.Int64(ragged_q[batch]) // cutlass.Int64(
+            ragged_q_div
+        )
+        if cutlass.const_expr(q_lens is not None):
+            live_len = _query_length(q_lens, batch)
+        in_bounds = in_bounds & (cutlass.Int64(q_row) < live_len)
 
     # A warp past the query/head bound has no row; there is no block-level
     # barrier below, so it simply falls through. Everything inside is
@@ -708,20 +746,21 @@ def _combine_kernel(
             # buffer's element offset can exceed 2^31) and keep the token index in 32.
             # Bounds are checked in 64 bits BEFORE narrowing: a negative or wrapped
             # offset must fail the capacity test, not alias a valid token after the cast.
-            rq = cutlass.make_array_view(ragged_q)
+            # Offsets index through their layout: SM80 THD binds strided offset vectors.
+            rq = ragged_q
             q_base = cutlass.Int64(rq[batch]) // cutlass.Int64(ragged_q_div)
             q_len64 = cutlass.Int64(rq[batch + cutlass.Int32(1)]) // cutlass.Int64(ragged_q_div) - q_base
             if cutlass.const_expr(q_lens is not None):
                 q_len64 = _query_length(q_lens, batch)
             in_seq = cutlass.Int64(q_row) < q_len64
             o_batch = cutlass.Int32(0)
-            o_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_o)[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
+            o_tok64 = cutlass.Int64(ragged_o[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
             row_live = in_seq & (o_tok64 >= cutlass.Int64(0)) & (o_tok64 < cutlass.Int64(ragged_o_cap))
             o_tok = cutlass.Int32(o_tok64)
             lse_live = row_live
             if cutlass.const_expr(ragged_lse is not None):
                 lse_batch = cutlass.Int32(0)
-                lse_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_lse)[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
+                lse_tok64 = cutlass.Int64(ragged_lse[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
                 lse_live = in_seq & (lse_tok64 >= cutlass.Int64(0)) & (lse_tok64 < cutlass.Int64(ragged_lse_cap))
                 lse_tok = cutlass.Int32(lse_tok64)
 
@@ -1088,7 +1127,7 @@ def _combine_kernel(
                 lo[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -1208,22 +1247,25 @@ def _combine_decode_kernel(
         # buffer's element offset can exceed 2^31) and keep the token index in 32.
         # Bounds are checked in 64 bits BEFORE narrowing: a negative or wrapped
         # offset must fail the capacity test, not alias a valid token after the cast.
-        rq = cutlass.make_array_view(ragged_q)
+        # Offsets index through their layout: SM80 THD binds strided offset vectors.
+        rq = ragged_q
         q_base = cutlass.Int64(rq[batch]) // cutlass.Int64(ragged_q_div)
         q_len64 = cutlass.Int64(rq[batch + cutlass.Int32(1)]) // cutlass.Int64(ragged_q_div) - q_base
         if cutlass.const_expr(q_lens is not None):
             q_len64 = _query_length(q_lens, batch)
         in_seq = cutlass.Int64(q_row) < q_len64
         o_batch = cutlass.Int32(0)
-        o_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_o)[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
+        o_tok64 = cutlass.Int64(ragged_o[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
         row_live = active & in_seq & (o_tok64 >= cutlass.Int64(0)) & (o_tok64 < cutlass.Int64(ragged_o_cap))
         o_tok = cutlass.Int32(o_tok64)
         lse_live = row_live
         if cutlass.const_expr(ragged_lse is not None):
             lse_batch = cutlass.Int32(0)
-            lse_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_lse)[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
+            lse_tok64 = cutlass.Int64(ragged_lse[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
             lse_live = active & in_seq & (lse_tok64 >= cutlass.Int64(0)) & (lse_tok64 < cutlass.Int64(ragged_lse_cap))
             lse_tok = cutlass.Int32(lse_tok64)
+        # A row past its sequence has no partials: skip its loads (barriers stay converged).
+        active = active & in_seq
 
     # This warp's share of the split axis: s = warp_in_row + warps_per_row * i,
     # i = chunk * 32 + lane.  (All of it when the row has one warp.)
@@ -1486,12 +1528,12 @@ def _combine_decode_kernel(
             lo[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_decode_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_decode_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
 def _combine_decode_grid_kernel(
-    o_partial: cute.Tensor,  # [S*B, S_q, H, D] fp32 split-major partial O (the lean path's precondition: fp32, 16-byte rows)
+    o_partial: cute.Tensor,  # [S*B, S_q, H, D] split-major partial O: fp32 (16-byte column quads) or f16 / bf16 (8-byte quads)
     lse_partial: cute.Tensor,  # [S*B, H, S_q] fp32 split-major partial LSE (natural log)
     o_out: cute.Tensor,  # [B, S_q, H, D]
     lse_out: Optional[cute.Tensor],  # [B, H, S_q] or None (None-specialized)
@@ -1565,18 +1607,18 @@ def _combine_decode_grid_kernel(
     row_live = cutlass.Int32(1) == cutlass.Int32(1)
     lse_live = row_live
     if cutlass.const_expr(ragged_q is not None):
-        rq = cutlass.make_array_view(ragged_q)
+        rq = ragged_q
         q_base = cutlass.Int64(rq[batch]) // cutlass.Int64(ragged_q_div)
         q_len64 = cutlass.Int64(rq[batch + cutlass.Int32(1)]) // cutlass.Int64(ragged_q_div) - q_base
         in_seq = cutlass.Int64(q_row) < q_len64
         o_batch = cutlass.Int32(0)
-        o_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_o)[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
+        o_tok64 = cutlass.Int64(ragged_o[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
         row_live = in_seq & (o_tok64 >= cutlass.Int64(0)) & (o_tok64 < cutlass.Int64(ragged_o_cap))
         o_tok = cutlass.Int32(o_tok64)
         lse_live = row_live
         if cutlass.const_expr(ragged_lse is not None):
             lse_batch = cutlass.Int32(0)
-            lse_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_lse)[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
+            lse_tok64 = cutlass.Int64(ragged_lse[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
             lse_live = in_seq & (lse_tok64 >= cutlass.Int64(0)) & (lse_tok64 < cutlass.Int64(ragged_lse_cap))
             lse_tok = cutlass.Int32(lse_tok64)
 
@@ -1592,8 +1634,10 @@ def _combine_decode_grid_kernel(
     o_base = o_partial.iterator.toint()
     lse_base = lse_partial.iterator.toint() + cutlass.Int64(cute.crd2idx((batch, head, q_row), lse_partial.layout)) * 4
     lse_step = cutlass.Int64(lse_partial.stride[0]) * cutlass.Int64(n_batch) * 4
-    o_step = cutlass.Int64(o_partial.stride[0]) * cutlass.Int64(n_batch) * 4
-    o_row_base = o_base + cutlass.Int64(cute.crd2idx((batch, q_row, head, d_ld), o_partial.layout)) * 4
+    o_half = cutlass.const_expr(o_partial.element_type != cutlass.Float32)
+    o_bytes = 2 if o_half else 4
+    o_step = cutlass.Int64(o_partial.stride[0]) * cutlass.Int64(n_batch) * o_bytes
+    o_row_base = o_base + cutlass.Int64(cute.crd2idx((batch, q_row, head, d_ld), o_partial.layout)) * o_bytes
     s_last = n_splits - cutlass.Int32(1)
     chain_base = chain * cutlass.Int32(DECODE_SPLITS_PER_CHAIN)
 
@@ -1615,7 +1659,10 @@ def _combine_decode_grid_kernel(
         for j in cutlass.range_constexpr(DECODE_SPLITS_PER_CHAIN):
             s_eff64 = cutlass.Int64(cute.math.min(s_base + cutlass.Int32(j), s_last))
             lse_v.append(_ld_global_f32(lse_base + s_eff64 * lse_step))
-            o_v.append(ld_global_v4(o_row_base + s_eff64 * o_step, cutlass.Float32))
+            if cutlass.const_expr(o_half):
+                o_v.append(_ld_global_half4_f32(o_row_base + s_eff64 * o_step, o_partial.element_type == cutlass.BFloat16))
+            else:
+                o_v.append(ld_global_v4(o_row_base + s_eff64 * o_step, cutlass.Float32))
         m_r = neg_inf
         for j in cutlass.range_constexpr(DECODE_SPLITS_PER_CHAIN):
             in_range = (s_base + cutlass.Int32(j)) < n_splits
@@ -1823,7 +1870,30 @@ def _combine_decode_grid_kernel(
                 lo_view[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_decode_grid_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_decode_grid_kernel.set_name_prefix("cudnn")
+
+
+# prefetch_group = -1: the count is known only on the device, so one kernel holds the 2 / 4 / 8 / 16 lean bodies and takes the
+# group a compile-time count would take (any group covering the count reduces in the same order).
+_LADDER_MAX = 16
+
+
+@cute.jit
+def _lean_ladder(lse_base, lse_step, o_row_base, o_step, n_splits, sink_row):
+    all_dead = cutlass.Int32(0) > cutlass.Int32(1)
+    den = cutlass.Float32(0.0)
+    a0, a1, a2, a3 = cutlass.Float32(0.0), cutlass.Float32(0.0), cutlass.Float32(0.0), cutlass.Float32(0.0)
+    m_safe = cutlass.Float32(0.0)
+    s_last = n_splits - cutlass.Int32(1)
+    if n_splits <= cutlass.Int32(2):
+        all_dead, den, a0, a1, a2, a3, m_safe = _lean_accumulate(2, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row)
+    elif n_splits <= cutlass.Int32(4):
+        all_dead, den, a0, a1, a2, a3, m_safe = _lean_accumulate(4, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row)
+    elif n_splits <= cutlass.Int32(8):
+        all_dead, den, a0, a1, a2, a3, m_safe = _lean_accumulate(8, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row)
+    else:
+        all_dead, den, a0, a1, a2, a3, m_safe = _lean_accumulate(16, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row)
+    return all_dead, den, a0, a1, a2, a3, m_safe
 
 
 @cute.kernel
@@ -1841,6 +1911,7 @@ def _combine_packed_kernel(
     origin_offsets=None,
     origin_specs: cutlass.Constexpr = None,
     origin_caps=None,
+    split_count: Optional[cute.Tensor] = None,
 ) -> None:
     """Four packed rows per CTA; each warp reuses split weights across D.
 
@@ -1861,6 +1932,10 @@ def _combine_packed_kernel(
     if cutlass.const_expr(cu_q is not None):
         prefix = cutlass.make_array_view(cu_q)
         lo, hi = cutlass.Int32(0), cutlass.Int32(cu_q.shape[0] - 1)
+        if cutlass.const_expr(split_count is not None):
+            # A device-split class graph declares rows that stay empty; the first row's tokens skip the search.
+            if row < prefix[1]:
+                hi = cutlass.Int32(0)
         while lo < hi:
             mid = (lo + hi) // 2
             if prefix[mid + 1] <= row:
@@ -1891,7 +1966,11 @@ def _combine_packed_kernel(
     sink = neg_inf
     if cutlass.const_expr(sinks is not None):
         sink = cutlass.Float32(cutlass.make_array_view(sinks)[head])
-    if cutlass.const_expr(prefetch_group > 0):
+    if cutlass.const_expr(split_count is not None):
+        # The explicit count does not publish a count word. Only read it for the device choice.
+        if n_splits <= cutlass.Int32(0):
+            n_splits = cutlass.make_array_view(split_count)[0].to(cutlass.Int32)
+    if cutlass.const_expr(prefetch_group != 0):
         # The existing small-split reducer prefetches one group before waiting
         # on its loads. Packed rows use the same partial slab geometry with B=1.
         lean = cutlass.Int32(0) > cutlass.Int32(1)
@@ -1899,7 +1978,7 @@ def _combine_packed_kernel(
             address_bits = o_partial.iterator.toint()
             for axis in cutlass.range_constexpr(3):
                 address_bits = address_bits | (cutlass.Int64(o_partial.stride[axis]) * 4)
-            lean = ((address_bits & 15) == 0) & ((o_partial.shape[3] & 3) == 0) & (n_splits <= prefetch_group)
+            lean = ((address_bits & 15) == 0) & ((o_partial.shape[3] & 3) == 0) & (n_splits <= (_LADDER_MAX if prefetch_group < 0 else prefetch_group))
         if lean:
             lse_base = lp.data_ptr((0, head, row)).toint(cutlass.Int64)
             lse_step = cutlass.Int64(lse_partial.stride[0]) * 4
@@ -1911,9 +1990,12 @@ def _combine_packed_kernel(
                 d0 = d_base + lane * 4
                 if d0 < o_partial.shape[3]:
                     o_row_base = op.data_ptr((0, row, head, d0)).toint(cutlass.Int64)
-                    all_dead, den, a0, a1, a2, a3, m_safe = _lean_accumulate(
-                        prefetch_group, lse_base, lse_step, o_row_base, o_step, n_splits - 1, n_splits, sink_row
-                    )
+                    if cutlass.const_expr(prefetch_group > 0):
+                        all_dead, den, a0, a1, a2, a3, m_safe = _lean_accumulate(
+                            prefetch_group, lse_base, lse_step, o_row_base, o_step, n_splits - 1, n_splits, sink_row
+                        )
+                    else:
+                        all_dead, den, a0, a1, a2, a3, m_safe = _lean_ladder(lse_base, lse_step, o_row_base, o_step, n_splits, sink_row)
                     inv_den = cutlass.Float32(1.0) / cute.math.max(den, cutlass.Float32(1e-30))
                     inv_den = cutlass.Float32(arith.select(all_dead.ir_value(), cutlass.Float32(0.0).ir_value(), inv_den.ir_value()))
                     values = (a0, a1, a2, a3)
@@ -1997,7 +2079,7 @@ def _combine_packed_kernel(
             cutlass.make_array_view(lse_out)[0, head, stats_row] = value
 
 
-_combine_packed_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_packed_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -2095,18 +2177,18 @@ def _combine_lean_walk_kernel(
             # buffer's element offset can exceed 2^31) and keep the token index in 32.
             # Bounds are checked in 64 bits BEFORE narrowing: a negative or wrapped
             # offset must fail the capacity test, not alias a valid token after the cast.
-            rq = cutlass.make_array_view(ragged_q)
+            rq = ragged_q
             q_base = cutlass.Int64(rq[batch]) // cutlass.Int64(ragged_q_div)
             q_len64 = cutlass.Int64(rq[batch + cutlass.Int32(1)]) // cutlass.Int64(ragged_q_div) - q_base
             in_seq = cutlass.Int64(q_row) < q_len64
             o_batch = cutlass.Int32(0)
-            o_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_o)[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
+            o_tok64 = cutlass.Int64(ragged_o[batch]) // cutlass.Int64(ragged_o_div) + cutlass.Int64(q_row)
             row_live = in_seq & (o_tok64 >= cutlass.Int64(0)) & (o_tok64 < cutlass.Int64(ragged_o_cap))
             o_tok = cutlass.Int32(o_tok64)
             lse_live = row_live
             if cutlass.const_expr(ragged_lse is not None):
                 lse_batch = cutlass.Int32(0)
-                lse_tok64 = cutlass.Int64(cutlass.make_array_view(ragged_lse)[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
+                lse_tok64 = cutlass.Int64(ragged_lse[batch]) // cutlass.Int64(ragged_lse_div) + cutlass.Int64(q_row)
                 lse_live = in_seq & (lse_tok64 >= cutlass.Int64(0)) & (lse_tok64 < cutlass.Int64(ragged_lse_cap))
                 lse_tok = cutlass.Int32(lse_tok64)
 
@@ -2330,7 +2412,187 @@ def _combine_lean_walk_kernel(
                 lo[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_lean_walk_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_lean_walk_kernel.set_name_prefix("cudnn")
+
+
+@cute.kernel
+def _combine_chain_walk_kernel(
+    o_partial: cute.Tensor,  # [S*B, S_q, H, D] split-major partial O: fp32 (16-byte column quads) or f16 / bf16 (8-byte quads)
+    lse_partial: cute.Tensor,  # [S*B, H, S_q] fp32 split-major partial LSE (natural log)
+    o_out: cute.Tensor,  # [B, S_q, H, D] f16 / bf16
+    lse_out: Optional[cute.Tensor],  # [B, H, S_q] or None (None-specialized)
+    n_batch: cutlass.Int32,
+    n_heads: cutlass.Int32,
+    n_splits: cutlass.Int32,
+    d_v: cutlass.Int32,
+    stats_log2: cutlass.Constexpr[bool],
+    use_pdl: cutlass.Constexpr[bool] = False,
+) -> None:
+    """The CHAIN WALK: the decode-grid kernel's arithmetic on one warp per (head, q_row, batch), ROWS_PER_BLOCK heads per block.
+
+    The warp replays the decode-grid kernel's eight chains one after another instead of side by side: chain ``c`` reduces splits
+    ``r * 128 + 16 c .. + 15`` of every round with the decode-grid kernel's own round body (the same loads, SELECTs, rescale and
+    accumulation order), and is folded into the row with that kernel's merge step (``f = exp(m_c - m)``, chain order) as soon as it
+    finishes, so no SMEM exchange or CTA barrier is needed.  The row max ``m`` is the max of every in-range LSE, taken first with
+    lane-strided loads and a butterfly (a max is exact in any order).  Chains holding no split (``16 c >= n_splits``, one round only)
+    are not walked; their merge steps add ``f * 0 == +0``, replayed as one add of an opaque zero (adding +0 is idempotent).  So O and
+    LSE are BITWISE the decode-grid kernel's at every split count, while the grid is the lean form's ``B x H x S_q`` rows.  The plain
+    dense half entry only (no gate, amax, output scale, ragged placement or sink: ``_launch_combine`` sends those elsewhere); the
+    decode-grid kernel's geometry precondition (``d_v % 4 == 0``, a slab aligned to the four-column load)."""
+    if cutlass.const_expr(use_pdl):
+        wait_on_dependent_grids()
+        launch_dependent_grids()
+    tidx, _, _ = cute.arch.thread_idx()
+    lane = tidx % cutlass.Int32(32)
+    # Grid X runs over (q_row, head block), head blocks fastest: S_q on grid Y would cap the rows at 65535.
+    head_blocks = (n_heads + cutlass.Int32(ROWS_PER_BLOCK - 1)) // cutlass.Int32(ROWS_PER_BLOCK)
+    head = (cute.arch.block_idx()[0] % head_blocks) * cutlass.Int32(ROWS_PER_BLOCK) + tidx // cutlass.Int32(32)
+    q_row = cute.arch.block_idx()[0] // head_blocks
+    batch = cute.arch.block_idx()[2]
+
+    # A warp past H (last block only) has no row; there is no block-level barrier below.
+    if head < n_heads:
+        oo = cutlass.make_array_view(o_out)
+        neg_inf = cutlass.Float32(NEG_INF)
+        zero = cutlass.Float32(0.0)
+        den = zero
+        o_base = o_partial.iterator.toint()
+        lse_base = lse_partial.iterator.toint() + cutlass.Int64(cute.crd2idx((batch, head, q_row), lse_partial.layout)) * 4
+        lse_step = cutlass.Int64(lse_partial.stride[0]) * cutlass.Int64(n_batch) * 4
+        o_half = cutlass.const_expr(o_partial.element_type != cutlass.Float32)
+        o_bytes = 2 if o_half else 4
+        o_step = cutlass.Int64(o_partial.stride[0]) * cutlass.Int64(n_batch) * o_bytes
+        s_last = n_splits - cutlass.Int32(1)
+        n_chains = cute.math.min(
+            (n_splits + cutlass.Int32(DECODE_SPLITS_PER_CHAIN - 1)) // cutlass.Int32(DECODE_SPLITS_PER_CHAIN), cutlass.Int32(DECODE_CHAINS)
+        )
+
+        # The row max over every in-range split, lane-strided, then a butterfly over the warp.
+        m = neg_inf
+        for s0 in cutlass.range(0, n_splits, 32, unroll=1):
+            s = s0 + lane
+            lse_s = _ld_global_f32(lse_base + cutlass.Int64(cute.math.min(s, s_last)) * lse_step)
+            m = cute.math.max(m, cutlass.Float32(arith.select((s < n_splits).ir_value(), lse_s.ir_value(), neg_inf.ir_value())))
+        for off_s in cutlass.range_constexpr(5):
+            m = cute.math.max(m, cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, m, 16 >> off_s, 31, kind=nvvm.Shfl.BFLY)))
+        all_dead = m == neg_inf
+        m_safe = cutlass.Float32(arith.select(all_dead.ir_value(), zero.ir_value(), m.ir_value()))
+
+        out_base = o_out.iterator.toint()
+        _st_strides = cutlass.Int64(o_out.stride[0]) | cutlass.Int64(o_out.stride[1]) | cutlass.Int64(o_out.stride[2])
+        st_ok = (
+            ((out_base & cutlass.Int64(7)) == cutlass.Int64(0))
+            & (cutlass.Int64(o_out.stride[3]) == cutlass.Int64(1))
+            & ((_st_strides & cutlass.Int64(3)) == cutlass.Int64(0))
+        )
+        for cbase in cutlass.range(0, d_v, 128, unroll=1):
+            d0 = cbase + lane * cutlass.Int32(4)
+            if d0 < d_v:
+                o_row_base = o_base + cutlass.Int64(cute.crd2idx((batch, q_row, head, d0), o_partial.layout)) * o_bytes
+                den = zero
+                acc0 = zero
+                acc1 = zero
+                acc2 = zero
+                acc3 = zero
+                for chain in cutlass.range(0, n_chains, 1, unroll=1):
+                    chain_base = chain * cutlass.Int32(DECODE_SPLITS_PER_CHAIN)
+                    # _combine_decode_grid_kernel's chain, verbatim from here to the merge step.
+                    m_c = neg_inf
+                    den_c = zero
+                    ca0 = zero
+                    ca1 = zero
+                    ca2 = zero
+                    ca3 = zero
+                    for r0 in cutlass.range(0, n_splits, DECODE_SPLITS_PER_ROUND, unroll=1):
+                        s_base = r0 + chain_base
+                        lse_v = []
+                        o_v = []
+                        for j in cutlass.range_constexpr(DECODE_SPLITS_PER_CHAIN):
+                            s_eff64 = cutlass.Int64(cute.math.min(s_base + cutlass.Int32(j), s_last))
+                            lse_v.append(_ld_global_f32(lse_base + s_eff64 * lse_step))
+                            if cutlass.const_expr(o_half):
+                                o_v.append(_ld_global_half4_f32(o_row_base + s_eff64 * o_step, o_partial.element_type == cutlass.BFloat16))
+                            else:
+                                o_v.append(ld_global_v4(o_row_base + s_eff64 * o_step, cutlass.Float32))
+                        m_r = neg_inf
+                        for j in cutlass.range_constexpr(DECODE_SPLITS_PER_CHAIN):
+                            in_range = (s_base + cutlass.Int32(j)) < n_splits
+                            m_r = cute.math.max(m_r, cutlass.Float32(arith.select(in_range.ir_value(), lse_v[j].ir_value(), neg_inf.ir_value())))
+                        m_new = cute.math.max(m_c, m_r)
+                        m_safe_c = cutlass.Float32(arith.select((m_new == neg_inf).ir_value(), zero.ir_value(), m_new.ir_value()))
+                        if r0 > cutlass.Int32(0):
+                            alpha = cutlass.Float32(
+                                arith.select((m_c > neg_inf).ir_value(), cute.math.exp(m_c - m_safe_c, fastmath=True).ir_value(), zero.ir_value())
+                            )
+                            den_c = den_c * alpha
+                            ca0 = cutlass.Float32(arith.select((alpha > zero).ir_value(), ca0.ir_value(), zero.ir_value())) * alpha
+                            ca1 = cutlass.Float32(arith.select((alpha > zero).ir_value(), ca1.ir_value(), zero.ir_value())) * alpha
+                            ca2 = cutlass.Float32(arith.select((alpha > zero).ir_value(), ca2.ir_value(), zero.ir_value())) * alpha
+                            ca3 = cutlass.Float32(arith.select((alpha > zero).ir_value(), ca3.ir_value(), zero.ir_value())) * alpha
+                        m_c = m_new
+                        for j in cutlass.range_constexpr(DECODE_SPLITS_PER_CHAIN):
+                            lse_s = lse_v[j]
+                            v = o_v[j]
+                            live = (lse_s > neg_inf) & ((s_base + cutlass.Int32(j)) < n_splits)
+                            e = cute.math.exp(lse_s - m_safe_c, fastmath=True)
+                            w = cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
+                            live = live & (e > zero)
+                            v0 = cutlass.Float32(arith.select(live.ir_value(), cutlass.Float32(v[0]).ir_value(), zero.ir_value()))
+                            v1 = cutlass.Float32(arith.select(live.ir_value(), cutlass.Float32(v[1]).ir_value(), zero.ir_value()))
+                            v2 = cutlass.Float32(arith.select(live.ir_value(), cutlass.Float32(v[2]).ir_value(), zero.ir_value()))
+                            v3 = cutlass.Float32(arith.select(live.ir_value(), cutlass.Float32(v[3]).ir_value(), zero.ir_value()))
+                            den_c = den_c + w
+                            ca0 = ca0 + w * v0
+                            ca1 = ca1 + w * v1
+                            ca2 = ca2 + w * v2
+                            ca3 = ca3 + w * v3
+                    # The decode-grid kernel's merge step for this chain.
+                    f = cutlass.Float32(arith.select((m_c > neg_inf).ir_value(), cute.math.exp(m_c - m_safe, fastmath=True).ir_value(), zero.ir_value()))
+                    den = den + f * den_c
+                    ca0 = cutlass.Float32(arith.select((f > zero).ir_value(), ca0.ir_value(), zero.ir_value()))
+                    acc0 = acc0 + f * ca0
+                    ca1 = cutlass.Float32(arith.select((f > zero).ir_value(), ca1.ir_value(), zero.ir_value()))
+                    acc1 = acc1 + f * ca1
+                    ca2 = cutlass.Float32(arith.select((f > zero).ir_value(), ca2.ir_value(), zero.ir_value()))
+                    acc2 = acc2 + f * ca2
+                    ca3 = cutlass.Float32(arith.select((f > zero).ir_value(), ca3.ir_value(), zero.ir_value()))
+                    acc3 = acc3 + f * ca3
+                if n_chains < cutlass.Int32(DECODE_CHAINS):
+                    # The empty chains' merge steps: each adds f * 0 == +0 (it turns a -0 sum into +0), once is enough.
+                    z = opaque_f32_zero()
+                    den = den + z
+                    acc0 = acc0 + z
+                    acc1 = acc1 + z
+                    acc2 = acc2 + z
+                    acc3 = acc3 + z
+                inv_den = cutlass.Float32(1.0) / cute.math.max(den, cutlass.Float32(1e-30))
+                inv_den = cutlass.Float32(arith.select(all_dead.ir_value(), zero.ir_value(), inv_den.ir_value()))
+                vals = (acc0 * inv_den, acc1 * inv_den, acc2 * inv_den, acc3 * inv_den)
+                if st_ok & (d0 + cutlass.Int32(3) < d_v):
+                    _cvt = "bf16x2" if cutlass.const_expr(o_out.element_type == cutlass.BFloat16) else "f16x2"
+                    p01, p23 = nvvm.inline_ptx(
+                        f"cvt.rn.{_cvt}.f32 $0, $3, $2;\ncvt.rn.{_cvt}.f32 $1, $5, $4;",
+                        write_only_types=[cutlass.Int32, cutlass.Int32],
+                        read_only_args=[vals[0], vals[1], vals[2], vals[3]],
+                    )
+                    o_idx = cute.crd2idx((batch, q_row, head, d0), o_out.layout)
+                    st_global_v2(out_base + cutlass.Int64(o_idx) * 2, (p01, p23), cutlass.Int32)
+                else:
+                    for i in cutlass.range_constexpr(4):
+                        if d0 + cutlass.Int32(i) < d_v:
+                            oo[batch, q_row, head, d0 + cutlass.Int32(i)] = vals[i].to(o_out.element_type)
+        if cutlass.const_expr(lse_out is not None):
+            # den is the last column chunk's, the same value in every chunk (the column-free weights).
+            if lane == cutlass.Int32(0):
+                lo_view = cutlass.make_array_view(lse_out)
+                lse_val = m_safe + cute.math.log(cute.math.max(den, cutlass.Float32(1e-30)), fastmath=True)
+                lse_val = cutlass.Float32(arith.select(all_dead.ir_value(), neg_inf.ir_value(), lse_val.ir_value()))
+                if cutlass.const_expr(stats_log2):
+                    lse_val = lse_val * cutlass.Float32(1.4426950408889634)
+                lo_view[batch, head, q_row] = lse_val
+
+
+_combine_chain_walk_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2486,14 +2748,75 @@ def _launch_combine(
     kernel's own arms; ``compile_ptr``'s quantized entries name no form, so only
     a direct call reaches them) -- and never the decode-grid kernel.  Every
     other launch takes the module's own three-way rule (``_launch_own_forms``):
-    under AUTO / ON / OFF a sink, an amax or an output scale, half partials, an
-    unaligned slab, a grid past the bound (AUTO) or OFF itself; under LEAN_WALK
-    a sink, half partials or an unaligned slab.  ``quant_divisor`` (appended; the fused gated e4m3 entry) reads ``scale_o`` as the
+    under AUTO / ON / OFF a sink, an amax or an output scale, half partials (but
+    not under ON), an unaligned slab, a grid past the bound (AUTO) or OFF itself; under LEAN_WALK
+    a sink, half partials or an unaligned slab.  ``DECODE_GRID_CHAIN_WALK`` (appended) launches the chain walk on the plain
+    dense half entry (no gate, amax, output scale, ragged placement or sink) where the decode-grid kernel's geometry holds,
+    else the three-way rule.  ``quant_divisor`` (appended; the fused gated e4m3 entry) reads ``scale_o`` as the
     static per-tensor DEQUANT scale (``inv = div.rn(1, s)`` on device) and stores the e4m3 row packed; it is the ONE caller whose scale the
     decode-grid kernel admits (``scale_o is None or quant_divisor``) -- the quantized entries' multiplier scale keeps the module's own
     forms as before."""
     B, H, SQ, D = problem_size
-    if cutlass.const_expr(decode_grid == DECODE_GRID_LEAN_WALK and o_partial.element_type == cutlass.Float32 and sinks is None and q_lens is None):
+    if cutlass.const_expr(
+        decode_grid == DECODE_GRID_CHAIN_WALK
+        and o_partial.element_type in (cutlass.Float32, cutlass.Float16, cutlass.BFloat16)
+        and o_out.element_type in (cutlass.Float16, cutlass.BFloat16)
+        and amax_o is None
+        and scale_o is None
+        and gate is None
+        and ragged_q is None
+        and sinks is None
+        and q_lens is None
+    ):
+        # The CHAIN WALK entry: the plain dense half entry with the decode-grid kernel's geometry, on one warp per row.
+        d32 = cutlass.Int32(D)
+        o_base = o_partial.iterator.toint()
+        align_mask = 15 if cutlass.const_expr(o_partial.element_type == cutlass.Float32) else 7
+        lean_ok = ((d32 & cutlass.Int32(3)) == cutlass.Int32(0)) & ((o_base & cutlass.Int64(align_mask)) == cutlass.Int64(0))
+        if lean_ok:
+            _combine_chain_walk_kernel(
+                o_partial,
+                lse_partial,
+                o_out,
+                lse_out,
+                cutlass.Int32(B),
+                cutlass.Int32(H),
+                n_splits,
+                cutlass.Int32(D),
+                stats_log2,
+                use_pdl,
+            ).launch(
+                grid=(((H + ROWS_PER_BLOCK - 1) // ROWS_PER_BLOCK) * SQ, 1, B),
+                block=[cute.math.min(cutlass.Int32(H), cutlass.Int32(ROWS_PER_BLOCK)) * 32, 1, 1],
+                max_number_threads=[THREADS, 1, 1],
+                stream=stream,
+                use_pdl=use_pdl,
+            )
+        else:
+            _launch_own_forms(
+                o_partial,
+                lse_partial,
+                o_out,
+                lse_out,
+                amax_o,
+                scale_o,
+                problem_size,
+                n_splits,
+                stats_log2,
+                ragged_q,
+                ragged_o,
+                ragged_lse,
+                ragged_divs,
+                ragged_caps,
+                gate,
+                stream,
+                sinks,
+                q_lens,
+                use_pdl,
+                quant_divisor,
+                quant_rounding,
+            )
+    elif cutlass.const_expr(decode_grid == DECODE_GRID_LEAN_WALK and o_partial.element_type == cutlass.Float32 and sinks is None and q_lens is None):
         # The LEAN GROUP WALK entry (the cc 10.7 adapter's on a lean-grid-overflow plan): the walk where the lean geometry holds -- the
         # same runtime test as the decode-grid kernel's and the lean path's own -- else the module's own three-way rule.  Never the
         # decode-grid kernel: a LEAN_WALK entry with fp32 sink-free partials reaches this branch only, and one with half partials or
@@ -2558,13 +2881,15 @@ def _launch_combine(
                 quant_rounding,
             )
     else:
-        # The decode-grid kernel's geometry test is the lean path's own: lane l reads columns 4l..4l+3 of the compact fp32 partial
-        # rows as one 16-byte load when d_v % 4 == 0 and the slab is 16-byte aligned; any other d_v / base (legal through this
-        # runtime-shape entry) takes the module's forms, whose bounded element loads and stores serve it.
+        # The decode-grid kernel's geometry test is the lean path's own: lane l reads columns 4l..4l+3 of the compact partial rows
+        # as one load (16 bytes fp32, 8 bytes f16 / bf16) when d_v % 4 == 0 and the slab is aligned to it; any other d_v / base
+        # (legal through this runtime-shape entry) takes the module's forms, whose bounded element loads and stores serve it.
+        # Half partials take it only under DECODE_GRID_ON: AUTO's bound was measured on fp32 partials, so the AUTO entries keep
+        # their half launches on the module's forms.
         use_decode_grid = cutlass.Int32(0) == cutlass.Int32(1)
         if cutlass.const_expr(
-            decode_grid != DECODE_GRID_OFF
-            and o_partial.element_type == cutlass.Float32
+            decode_grid in (DECODE_GRID_AUTO, DECODE_GRID_ON)
+            and (o_partial.element_type == cutlass.Float32 or (decode_grid == DECODE_GRID_ON and o_partial.element_type in (cutlass.Float16, cutlass.BFloat16)))
             and amax_o is None
             and (scale_o is None or quant_divisor)
             and sinks is None
@@ -2572,7 +2897,8 @@ def _launch_combine(
         ):
             d32 = cutlass.Int32(D)
             o_base = o_partial.iterator.toint()
-            lean_ok = ((d32 & cutlass.Int32(3)) == cutlass.Int32(0)) & ((o_base & cutlass.Int64(15)) == cutlass.Int64(0))
+            align_mask = 15 if cutlass.const_expr(o_partial.element_type == cutlass.Float32) else 7
+            lean_ok = ((d32 & cutlass.Int32(3)) == cutlass.Int32(0)) & ((o_base & cutlass.Int64(align_mask)) == cutlass.Int64(0))
             if cutlass.const_expr(decode_grid == DECODE_GRID_ON):
                 use_decode_grid = lean_ok
             else:
@@ -2813,8 +3139,10 @@ def _host_ptr_packed(
     origin_ptrs=None,
     origin_specs: cutlass.Constexpr = None,
     n_batch: cutlass.Int32 = 0,
+    split_count_ptr: Optional[cute.Pointer] = None,
 ) -> None:
-    """Combine compact [split, packed token, head, D] partials (B must be 1)."""
+    """Combine compact [split, packed token, head, D] partials (B must be 1). ``split_count_ptr``: a device-chosen count
+    (a nonpositive ``n_splits`` requests that word, with ``prefetch_group`` -1)."""
     _launch_packed(
         o_partial_ptr,
         lse_partial_ptr,
@@ -2833,7 +3161,16 @@ def _host_ptr_packed(
         origin_ptrs=origin_ptrs,
         origin_specs=origin_specs,
         n_batch=n_batch,
+        split_count_ptr=split_count_ptr,
     )
+
+
+@cute.jit
+def _device_or_explicit_extent(n_splits):
+    extent = n_splits
+    if n_splits <= cutlass.Int32(0):
+        extent = cutlass.Int32(DEVICE_SPLIT_MAX)
+    return extent
 
 
 def _launch_packed(
@@ -2855,14 +3192,14 @@ def _launch_packed(
     origin_specs=None,
     n_batch=0,
     origin_caps=None,
+    split_count_ptr=None,
 ) -> None:
     """Trace the packed combine launch inside a caller's ``cute.jit``.
 
     ``_host_ptr_packed``'s compiled positional frame stays fixed; in-JIT callers that bound
     origin-placed final rows by the (O, Stats) token capacities pass ``origin_caps`` here."""
-    o_partial, lse_partial, o_out, lse_out = _ptr_operands(
-        o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides
-    )
+    extent = _device_or_explicit_extent(n_splits) if cutlass.const_expr(split_count_ptr is not None) else n_splits
+    o_partial, lse_partial, o_out, lse_out = _ptr_operands(o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, extent, o_strides, lse_strides)
     total_q = cute.make_tensor(total_q_ptr, cute.make_layout((1,), stride=(1,)))
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((problem_size[1],), stride=(1,))) if cutlass.const_expr(sinks_ptr is not None) else None
     args = (o_partial, lse_partial, o_out, lse_out, total_q, n_splits, stats_log2, sinks)
@@ -2875,9 +3212,10 @@ def _launch_packed(
         if cutlass.const_expr(origin_ptrs is not None)
         else None
     )
-    _combine_packed_kernel(*args, prefetch_group=prefetch_group, cu_q=cu_q, origin_offsets=offsets, origin_specs=origin_specs, origin_caps=origin_caps).launch(
-        grid=grid, block=[THREADS, 1, 1], stream=stream
-    )
+    split_count = cute.make_tensor(split_count_ptr, cute.make_layout((1,), stride=(1,))) if cutlass.const_expr(split_count_ptr is not None) else None
+    _combine_packed_kernel(
+        *args, prefetch_group=prefetch_group, cu_q=cu_q, origin_offsets=offsets, origin_specs=origin_specs, origin_caps=origin_caps, split_count=split_count
+    ).launch(grid=grid, block=[THREADS, 1, 1], stream=stream)
 
 
 @cute.jit
@@ -2895,6 +3233,7 @@ def _host_ptr_quantized(
     has_scale_o: cutlass.Constexpr[bool],
     stats_log2: cutlass.Constexpr[bool],
     stream: _cuda_driver.CUstream = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Preserve the sink-free quantized entry's original positional ABI."""
     _host_ptr_quantized_sink(
@@ -2911,6 +3250,7 @@ def _host_ptr_quantized(
         has_scale_o,
         stats_log2,
         stream,
+        use_pdl=use_pdl,
     )
 
 
@@ -2931,6 +3271,7 @@ def _host_ptr_quantized_sink(
     stream: _cuda_driver.CUstream = None,
     sinks_ptr: Optional[cute.Pointer] = None,
     q_lens_ptr: Optional[cute.Pointer] = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Reduce FP8-input partials, then scale/cast and report the recombined Amax.
 
@@ -2977,6 +3318,7 @@ def _host_ptr_quantized_sink(
         stream,
         sinks,
         q_lens,
+        use_pdl,
     )
     if cutlass.const_expr(amax_o_ptr is not None and not has_scale_o and scale_o_ptr is not None):
         _unscale_amax_kernel(amax_o_ptr, scale_o_ptr).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
@@ -3370,10 +3712,11 @@ def compile_ptr(
     sink-free fp32-partial launch whose lean geometry holds, else the three-way
     rule, never the decode-grid kernel -- the cc 10.7 adapter names it on a
     lean-grid-overflow plan at a split of at most ``LEAN_WALK_G_S``
-    (``heuristics.decode_combine_lean_walk_selected``).
+    (``heuristics.decode_combine_lean_walk_selected``); ``DECODE_GRID_CHAIN_WALK`` (appended) = the chain walk
+    (``_combine_chain_walk_kernel``, bitwise the decode-grid kernel) where ON would take the decode-grid kernel.
     The quantized and packed entries ignore every value (always their own kernel).
-    ``use_pdl=True`` (appended; in the key; the sink-free dense half entries
-    ``_host_ptr`` / ``_host_ptr_gated`` only) traces the programmatic-dependent-launch
+    ``use_pdl=True`` (appended; in the key; the sink-free dense entries
+    ``_host_ptr`` / ``_host_ptr_gated`` / ``_host_ptr_quantized`` only) traces the programmatic-dependent-launch
     form of the same reduction: the launch attribute plus every form's
     ``griddepcontrol`` wait before its first read and release right after -- the
     same math, bitwise.  A sink entry declines it (a typed error) until that
@@ -3447,12 +3790,12 @@ def compile_ptr(
         raise ValueError("has_q_lens is a sink specialization: the Q lengths only decide which rows fold the sink")
     if has_q_lens and (ragged or packed):
         raise ValueError("has_q_lens serves the dense sink entry (the ragged and packed placements have no padded rows)")
-    if decode_grid not in (DECODE_GRID_AUTO, DECODE_GRID_ON, DECODE_GRID_OFF, DECODE_GRID_LEAN_WALK):
-        raise ValueError("decode_grid must be DECODE_GRID_AUTO, DECODE_GRID_ON, DECODE_GRID_OFF or DECODE_GRID_LEAN_WALK")
-    if use_pdl and (packed or quantized or ragged):
-        raise ValueError("use_pdl=True is served by the dense half entries only (no packed partials, no quantized O, no ragged placement)")
+    if decode_grid not in (DECODE_GRID_AUTO, DECODE_GRID_ON, DECODE_GRID_OFF, DECODE_GRID_LEAN_WALK, DECODE_GRID_CHAIN_WALK):
+        raise ValueError("decode_grid must be DECODE_GRID_AUTO, DECODE_GRID_ON, DECODE_GRID_OFF, DECODE_GRID_LEAN_WALK or DECODE_GRID_CHAIN_WALK")
+    if use_pdl and (packed or ragged):
+        raise ValueError("use_pdl=True is served by the dense entries only (no packed partials, no ragged placement)")
     if use_pdl and has_sink:
-        raise ValueError("use_pdl=True is served by the sink-free dense half entries only (the sink entries' programmatic-dependent-launch form is not wired)")
+        raise ValueError("use_pdl=True is served by the sink-free dense entries only (the sink entries' programmatic-dependent-launch form is not wired)")
     _cache_key = _template_key(globals(), locals(), "compile_ptr")
     gmem = cute.AddressSpace.gmem
 

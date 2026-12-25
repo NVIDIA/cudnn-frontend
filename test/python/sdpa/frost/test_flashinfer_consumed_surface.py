@@ -32,7 +32,7 @@ from cudnn import datatypes
 from cudnn.engines import manifest
 from cudnn.frost import buffers
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 # The binder flags FlashInfer reads by name today (flashinfer/cudnn/prefill.py), then the rest the build declares.
 BINDER_FLAGS_READ_BY_FLASHINFER = ("supports_stats_stride_override", "supports_nonpaged_packed_split")
@@ -176,11 +176,12 @@ def test_device_blind_probe_equals_the_version_gate_flashinfer_spells_today():
 
 @pytest.fixture
 def dsl_state(monkeypatch):
-    """Pin the DSL state where the engines read it: the metadata pair and the sm_107a target probe."""
+    """Pin the DSL state where the engines read it: the metadata pair, the sm_107a target probe and the bound compiler."""
 
-    def pin(installed, version, has_sm107):
+    def pin(installed, version, has_sm107, compiler=(13, 4)):
         monkeypatch.setattr(buffers, "_DSL_STATE", (installed, version))
         monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: has_sm107)
+        monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: compiler)
 
     return pin
 
