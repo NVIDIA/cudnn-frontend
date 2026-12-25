@@ -17,9 +17,11 @@ class SdpaBwdDslSm100D128Pair(SdpaBwdDslSm100D128):
     def check_support(self):
         if self.thd:
             raise NotImplementedError(f"{self._NAME}: the deterministic pair requires dense attention")
-        if self._uses_grouped_heads() and not self.deterministic:
-            raise NotImplementedError(f"{self._NAME}: grouped pair admission requires a deterministic request")
         return super().check_support()
+
+    def _pair_grouped(self):
+        # The pair serves grouped heads whether or not determinism was requested.
+        return self._uses_grouped_heads() and not self.thd
 
     def _choose_dense_implementation(self, cc, version):
         natural = select_implementation(

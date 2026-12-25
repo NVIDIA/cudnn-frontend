@@ -16,7 +16,7 @@ import pytest
 import cudnn
 from cudnn.sdpa.fwd import prepared as prep
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _fixture(dtype="bfloat16", layout="NH", rank=4):
@@ -788,6 +788,34 @@ def test_native_thd_rejects_invalid_initial_wave_geometry(geometry, policy):
     s.wave_policy, s.wave_geometry = policy, geometry
     with pytest.raises(ValueError, match="initial-wave geometry"):
         cudnn._pybind_module._SdpaThdBinder(s)
+
+
+def test_native_thd_single_q_packed_split_rebinds_tail():
+    """A single-Q G6 split plan counts complete 21-token tiles at each binding."""
+    s, facts, _ = _fixture(layout=None, rank=3)
+    s.b, s.s_q_max, s.total_q, s.qh, s.kh = 2, 128, None, 48, 8
+    s.cga_tile_m, s.unit_geometry = 128, (21, 8)
+    for role, heads in (("q", s.qh), ("k", s.kh), ("v", s.kh), ("o", s.qh)):
+        tokens = facts[role].shape[0]
+        s.decl[role] = (heads, 128, heads * 128, 128, 1, heads * 128)
+        facts[role] = facts[role]._replace(shape=(tokens, heads, 128), strides=(heads * 128, 128, 1), span=tokens * heads * 128)
+    s.order += ["lse_partial_ptr", "partial_o_strides", "table_v_strides"]
+    s.index = {name: i for i, name in enumerate(s.order)}
+    s.template.extend([None] * 3)
+    s.template[s.index["n_thd_units"]] = 224
+    off_lse = 8192 + 2 * 256 * s.qh * 128 * 4
+    s.split_workspace = prep.ThdSplitWorkspace(2, 256, 8192, off_lse)
+    s.scratch_bytes = off_lse + 2 * 256 * s.qh * 4
+    s.native = cudnn._pybind_module._SdpaThdBinder(s)
+    before = list(s.template)
+    for batch, tokens, expected in [(1, 126, 96), (1, 127, 112), (2, 127, 128), (1, 126, 96)]:
+        current = dict(facts)
+        for role in ("q", "o"):
+            current[role] = facts[role]._replace(shape=(tokens, s.qh, 128), span=tokens * s.qh * 128)
+        for role in ("q_lens", "kv_lens"):
+            current[role] = facts[role]._replace(shape=(batch + 1,), span=batch + 1)
+        assert _equal(s, current)[s.index["n_thd_units"]] == expected
+        assert s.template == before
 
 
 def test_native_dynamic_hn_stride_keeps_invocation_frames_independent():

@@ -21,3 +21,6 @@ class TemplateParamsDecode(TemplateParams):
     decode_pdl_early_release: int = 0
     # The batch-invariant split's persistent walk (KV_CHUNK_SPLIT=2): its fixed CTA count; 0 = one CTA per absolute chunk.
     decode_bi_persist_ctas: int = 0
+    # CTAs per SM the 32-column swap-AB unit is built for (d128_wide_resident_ctas): 1 = the whole SM and a deeper K / V ring;
+    # 0 = the tile's default.
+    decode_resident_ctas: int = 0

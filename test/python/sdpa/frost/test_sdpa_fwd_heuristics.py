@@ -85,6 +85,54 @@ def _facts(**over):
     return SdpaGraphFacts(**base)
 
 
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(9, 0), (10, 0), (10, 3), (10, 7), (12, 0), (12, 1)], ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
+def test_sm80_bodies_row_lists_last_on_later_parts(monkeypatch, cc):
+    """The SM80 forward bodies compiled for a later part list once, after every row written for that part, and alone
+    where no such row serves the graph; the SM80 parts and Thor never list the row."""
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: None)
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    offered = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    row = offered["sdpa_fwd_prefill_sm80_later_parts"]
+    for over in (dict(), dict(d_qk=64, d_v=64, s_kv=512), dict(d_qk=256, d_v=256), dict(causal=False, s_q=512, s_kv=512)):
+        for kind in ("A", "FALLBACK"):
+            ids = [p.engine_id for p in recommend(kind, _facts(device_cc=cc, **over), offered)]
+            assert len(ids) > 1 and ids[-1] == row and ids.count(row) == 1, (over, kind, ids)
+    if cc[0] != 9:  # the rows written for cc 10.x and 12.x decline a zero attn_scale
+        assert [p.engine_id for p in recommend("A", _facts(device_cc=cc, scale=0.0), offered)] == [row]
+    for other in ((8, 0), (8, 9), (11, 0)):
+        assert row not in [p.engine_id for p in recommend("A", _facts(device_cc=other), offered)]
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(8, 0), (8, 9), (9, 0), (10, 0), (10, 7), (12, 0)], ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
+def test_thd_record_without_port_tensors_gets_no_sm80_kernel_row(monkeypatch, cc):
+    """A THD facts record built without port tensors has no layout for the SM80 THD rows to check: they decline it
+    with a reason that names the tensor, and ``recommend`` returns without them."""
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: None)
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    offered = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    facts = _facts(device_cc=cc, thd=True, h_kv=2, s_q=512, s_kv=512, d_qk=320, d_v=320, dtype=cudnn.data_type.BFLOAT16, bottom_right=True)
+    sm80_thd_rows = {s.name: s for s in engines.ENGINE_SPECS if s.capabilities.sm_lo == s.capabilities.sm_hi == 80 and s.capabilities.phase == "prefill"}
+    assert "sdpa_fwd_prefill_sm80_later_parts" in sm80_thd_rows
+    reasons = {name: engines.mismatch(spec.capabilities, facts, None) for name, spec in sm80_thd_rows.items()}
+    assert all(reasons.values()), reasons
+    assert any("Q tensor" in reason for reason in reasons.values()), reasons
+    ids = {p.engine_id for p in recommend("A", facts, offered)}
+    assert not ids & {offered[name] for name in sm80_thd_rows if name in offered}
+
+
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_recommend_emits_multiple_complete_sets_per_engine():
     plans = recommend("A", _facts(), _OFFERED)
@@ -99,6 +147,7 @@ def test_recommend_emits_multiple_complete_sets_per_engine():
     assert len(f16) <= _MAX_SETS_PER_ENGINE
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_recommend_primary_reproduces_the_derived_scheduler():
     # Behavior preservation on the UNSPLIT leg: the first set carries exactly
@@ -119,6 +168,7 @@ def test_recommend_primary_reproduces_the_derived_scheduler():
     assert all(p.knobs.sched_policy == 0 for p in dense_f16), "mask-free graphs gain nothing from LPT runners"
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_split_model_sees_the_launched_pack_group(monkeypatch):
     """The split-KV wave-cost model is fed the PACKED launch. The GLM decode shape
@@ -159,6 +209,7 @@ def test_split_model_sees_the_launched_pack_group(monkeypatch):
         assert {real(**kw) for kw in packed} == {f16[0].knobs.split_kv}
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_split_and_scheduler_stay_coupled_whichever_leads():
     """A split set rides the plain scheduler — structural, so it must bind the
@@ -172,6 +223,7 @@ def test_split_and_scheduler_stay_coupled_whichever_leads():
                 assert p.knobs.sched_policy == 0, f"split set on a non-plain scheduler: {p.knobs}"
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_recommend_split_leads_and_respects_structure():
     # A split the wave-cost model asks for is what a plain build_plans() runs,
@@ -193,6 +245,7 @@ def test_recommend_split_leads_and_respects_structure():
     assert with_sink[0].knobs.split_kv > 1, "a sink graph splits like the sink-free one"
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_recommend_every_set_is_admissible():
     facts = _facts()
@@ -203,6 +256,7 @@ def test_recommend_every_set_is_admissible():
         assert engines.mismatch(spec.capabilities, facts, p.knobs) is None
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("b,h", [(65536, 1), (1, 65536)], ids=["batch", "heads"])
 def test_grid_past_65535_rides_the_flat_lpt_grid(b, h):
@@ -223,6 +277,7 @@ def test_grid_past_65535_rides_the_flat_lpt_grid(b, h):
     assert recommend("A", control, _OFFERED)[0].knobs.sched_policy == SCHED_NATURAL
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_packed_thd_split_keeps_batch_off_the_grid():
     """#1573: the packed THD combine launches ((t_q+3)//4, heads, 1), so only heads meet the 65535 cap."""
@@ -236,6 +291,7 @@ def test_packed_thd_split_keeps_batch_off_the_grid():
     assert "packed split-KV combine" in engines.launch_grid_mismatch(caps, heads, split)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "engine_name,dtype,is_fp8",
@@ -262,6 +318,7 @@ def test_sm120_d192_keeps_sm120_cga_domain(engine_name, dtype, is_fp8):
     assert all(engines.mismatch(_sm120_owner_caps(192, 128, engine_name), facts, plan.knobs) is None for plan in plans)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("d_qk,d_v", [(64, 64), (128, 128), (192, 128), (256, 256), (80, 112), (384, 320), (512, 512)], ids=lambda d: str(d))
 def test_sm120_mxfp8_proposals_are_admissible_cga1_sets(d_qk, d_v):
@@ -286,6 +343,7 @@ def test_sm120_mxfp8_proposals_are_admissible_cga1_sets(d_qk, d_v):
         assert engines.mismatch(_sm120_owner_caps(d_qk, d_v, name), facts, plan.knobs) is None
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm120_mxfp8_d256_admits_both_kv_tiles():
     """MXFP8 (256, 256) heads admit an explicit TILE_N of 64 or 128, and every proposal is a kernel-table
@@ -322,6 +380,7 @@ def test_sm120_mxfp8_d256_admits_both_kv_tiles():
                 assert engines.mismatch(caps, facts, engines.SdpaFwdKnobs(tile_m=128, tile_n=tile_n)) is None, (d_qk, d_v, tile_n)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("d_qk,d_v", [(256, 256), (224, 224), (128, 128)], ids=lambda d: str(d))
 def test_sm120_mxfp8_packed_sets_ride_the_rule_kv_tile(d_qk, d_v):
@@ -351,6 +410,7 @@ def test_sm120_mxfp8_packed_sets_ride_the_rule_kv_tile(d_qk, d_v):
     assert all(engines.mismatch(_sm120_owner_caps(d_qk, d_v, name), facts, plan.knobs) is None for plan in plans)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm120_d512_flavor_pins_its_one_cta_tile():
     """The d512 flavor is built for (64, 32) alone: the grid rule's tile_m and
@@ -433,6 +493,7 @@ def _sm120_gqa6_facts(**over):
     return _facts(**{**dict(h_q=24, h_kv=4, s_q=40, s_kv=256, device_cc=(12, 0), device_sm_count=188), **over})
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("row", sorted(_SM120_ROW_FACTS))
 def test_sm120_packs_a_gqa_ratio_the_tile_does_not_divide(row):
@@ -481,6 +542,7 @@ def test_sm120_packs_a_gqa_ratio_the_tile_does_not_divide(row):
     assert _sm120_spec("sdpa_fwd_prefill_sm80").capabilities.pack_gqa_requires_divisible is False
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("row", sorted(_SM120_ROW_FACTS))
 @pytest.mark.parametrize(
@@ -510,6 +572,7 @@ def test_sm120_pack_gqa_tile_q_not_divisible_proposals_are_admissible(row, over)
             assert heuristics._pack_gqa_group(spec.capabilities, facts, knobs.tile_m, True) == facts.h_q // facts.h_kv <= knobs.tile_m, knobs
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm120_split_model_counts_whole_tokens_per_packed_tile():
     """The split model sees ceil(S_q / (tile_m // G)) Q tiles per packed head, the kernels' grid. That equals
@@ -525,6 +588,7 @@ def test_sm120_split_model_counts_whole_tokens_per_packed_tile():
         assert launch.q_tiles == math.ceil(s_q * g / 64), (g, s_q)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over",
@@ -552,6 +616,7 @@ def test_sm120_pack_gqa_sets_split_for_their_own_launch(monkeypatch, over):
         assert (knobs.split_kv or 1) in (own, 1), (knobs, own)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm120_fp8_d512_flavor_and_tile_contract():
     """FP8 D512 has a dedicated 64x64 tile and a full-width shared-memory budget."""
@@ -581,6 +646,7 @@ def test_sm120_fp8_d512_flavor_and_tile_contract():
         assert (128, 128) in tile_domain(dim, dim, fp8=True)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm120_mxfp8_d512_flavor_and_tile_contract():
     """MXFP8 D512 runs the FP8 d512 CTA tile and adds the V scale tile plus the staged K scale words
@@ -616,6 +682,7 @@ def test_sm120_mxfp8_d512_flavor_and_tile_contract():
     assert all(engines.mismatch(_sm120_owner_caps(512, 512, name), f, plan.knobs) is None for plan in windowed)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("dim", [256, 512])
 def test_sm120_fp8_dense_layouts_and_split_output(dim):
@@ -649,6 +716,7 @@ def test_sm120_fp8_dense_layouts_and_split_output(dim):
     assert plans and any((plan.knobs.split_kv or 1) > 1 for plan in plans)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("mxfp8", "d_qk", "d_v", "expected_cga"),
@@ -706,6 +774,7 @@ def test_quantized_cga_follows_selected_native_flavor(mxfp8, d_qk, d_v, expected
         assert reason in engines.mismatch(spec.capabilities, facts, engines.SdpaFwdKnobs(cga=wrong_cga))
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)], ids=["cc100", "cc103"])
 @pytest.mark.parametrize(
@@ -738,6 +807,7 @@ def test_sm100_mxfp8_d128_causal_cga_and_scheduler_per_class(cc, b, h_q, h_kv, s
     assert (plans[0].knobs.cga, plans[0].knobs.sched_policy) == expected, plans[0].knobs
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_per_tensor_fp8_envelope_uses_d256_cga1():
     """Exact and aligned padded heads use the D256 flavor with CGA1."""
@@ -753,6 +823,7 @@ def test_per_tensor_fp8_envelope_uses_d256_cga1():
     assert not recommend("A", misaligned, {owner: 20524})
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_d256_fp8_config_requires_cga1():
     from cudnn.frost.tile_dsl.constants import DTYPE_E4M3, DTYPE_FP16
@@ -767,6 +838,7 @@ def test_d256_fp8_config_requires_cga1():
         make_cfg_d256(TemplateParams(dtype_qkv=DTYPE_E4M3, dtype_o=DTYPE_FP16, cta_mma=2))
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("mxfp8", [False, True], ids=["per_tensor", "block_scale"])
 @pytest.mark.parametrize("sched_policy", [0, 1, 2], ids=["natural", "lpt", "lpt_l2"])
@@ -785,6 +857,7 @@ def test_d256_config_honors_explicit_scheduler(mxfp8, sched_policy):
     assert make_cfg(params)[0].SCHEDULER_POLICY == sched_policy
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_rubin_mxfp8_row_names_its_thd_and_paged_gap(sm107_metadata_target):
     """The cc 10.7 MXFP8 row claims THD (at d256 only, #1488's thd_d_shapes) AND paged pools (d128 / d256 with dense
@@ -810,6 +883,7 @@ def test_rubin_mxfp8_row_names_its_thd_and_paged_gap(sm107_metadata_target):
     assert engines.mismatch(sm100, _facts(**paged)) is None
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm100_mxfp8_row_serves_a_ragged_mask_free_kv_tail():
     """The SM100 MXFP8 row admits a dense, mask-free S_kv off the 128-key tile (skv_tail_via_padding); the lowering
@@ -829,6 +903,7 @@ def test_sm100_mxfp8_row_serves_a_ragged_mask_free_kv_tail():
     assert why is not None and "split_kv" in why
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 def test_rubin_d256_mxfp8_masked_sets_stay_in_the_flavor_sched_domain(kind, sm107_metadata_target):
@@ -863,6 +938,7 @@ def test_rubin_d256_mxfp8_masked_sets_stay_in_the_flavor_sched_domain(kind, sm10
     assert (plans[0].knobs.sched_policy, plans[0].knobs.cga, plans[0].knobs.split_kv) == (SCHED_NATURAL, 2, 1)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_assemble_strips_mode_dedups_and_our_proposals_lead():
     """Placement is the SHARED layer's job (engines/heuristics._assemble): a
@@ -887,6 +963,7 @@ def test_assemble_strips_mode_dedups_and_our_proposals_lead():
     assert [p.engine_id for p in oss] == [20500, 20500, -1]
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_assemble_places_the_backend_block_where_the_marker_sits():
     """The BACKEND marker: ``[BACKEND, ours]`` puts the delegating entry and the
@@ -917,6 +994,7 @@ def test_assemble_places_the_backend_block_where_the_marker_sits():
     assert [p.engine_id for p in alone] == [20500, 20500], "no backend entries: the block is empty and ours stay"
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_fallback_kind_is_least_demanding():
     for p in recommend("FALLBACK", _facts(), _OFFERED):
@@ -948,6 +1026,7 @@ def _decode_facts(**over):
 _DENSE = dict(has_paged_kv=False, padded=False, page_size=0)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm100_d192_half_proposals_are_admissible_and_transport_the_chooser(monkeypatch):
     """Every set the SM100 f16 row proposes for a dense half-input d192x128 MHA graph passes mismatch() and sits in
@@ -978,6 +1057,7 @@ def test_sm100_d192_half_proposals_are_admissible_and_transport_the_chooser(monk
         assert (lead.knobs.sched_policy, lead.knobs.cga) == forced
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_d192_half_default_width_constructs_on_both_targets():
     """The width select_d192_auto_knobs returns for a dense causal half-input MHA graph constructs a configuration on
@@ -999,6 +1079,7 @@ def test_d192_half_default_width_constructs_on_both_targets():
                 assert cga == 2, (cc, s)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm100_d192_half_single_cta_ring_geometry():
     """The half-input single-CTA d192 tile runs K as three 16 KiB D-subtile slots over one stage and V double-buffered
@@ -1016,6 +1097,7 @@ def test_sm100_d192_half_single_cta_ring_geometry():
     assert (fp8.STAGES_KV, fp8.STAGES_K, fp8.STAGES_V, fp8.K_SUB) == (2, 2, 2, 1)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_d128_cga_request_domain():
     """The f16 row admits cga1 AND cga2 on d128, split or not (cga1 is the
@@ -1035,6 +1117,7 @@ def test_d128_cga_request_domain():
     assert "requires TILE_CGA_M=2" in engines.mismatch(spec.capabilities, d256, engines.SdpaFwdKnobs(cga=1))
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_d128_width_rule_is_one_rule_for_graph_and_adapter():
     """select_d128_auto_cga is the rule behind both the graph path
@@ -1214,6 +1297,7 @@ _RUBIN_OFFERED = {name: _SDPA_FWD_FAMILY.engine_id + _SDPA_FWD_FAMILY.slots[name
 _RUBIN_HALF_IDS = {_RUBIN_OFFERED[name] for name in _RUBIN_HALF_NAMES}
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_heuristics_never_propose_split_or_pack_for_a_gated_graph(sm107_metadata_target):
     """The fused O * sigmoid(G) epilogue lives in the UNSPLIT, UNPACKED kernel:
@@ -1288,6 +1372,7 @@ def test_heuristics_never_propose_split_or_pack_for_a_gated_graph(sm107_metadata
         assert any((p.knobs.split_kv or 1) == 1 for p in plans) == (not f.has_paged_kv), [p.knobs for p in plans]
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_rubin_gated_decode_tile_split_declines_execute_time_shape_overrides(sm107_metadata_target):
     """The gate-in-combine split binds G to the plan's declared (B, H_q, S_q, D_v) (prepared.CombineGate), while a graph
@@ -1362,6 +1447,7 @@ def _sm107_f16_plans(facts):
     return plans
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm107_d128_prefolded_graphs_keep_the_native_body(sm107_metadata_target):
     """The pre-folded scale (attn_scale_prefolded) is an arm of the Rubin prefill body only -- the shared SM100 bodies
@@ -1379,6 +1465,7 @@ def test_sm107_d128_prefolded_graphs_keep_the_native_body(sm107_metadata_target)
     assert "pre-folded" in engines.mismatch(spec.capabilities, facts, engines.SdpaFwdKnobs(pack_gqa=True))
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm107_d128_cga_and_pack_admission(sm107_metadata_target):
     """Explicit pins on the cc 10.7 half row (issue #1472): dense d128 half admits cga=1 (the shared decode tile) and
@@ -1417,6 +1504,7 @@ def test_sm107_d128_cga_and_pack_admission(sm107_metadata_target):
     assert effective_cgas(caps, _sm107_d128_facts(has_paged_kv=True, page_size=16, padded=True)) == frozenset({1, 2})  # #2375
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm107_d128_sink_free_decode_sets_are_admissible(sm107_metadata_target):
     """Sink-free small-batch long-KV decode on cc 10.7 (b=1, 64/8, S_q 1, 32k keys, no mask): the proposals ride the
@@ -1451,6 +1539,7 @@ def _decode_d256_facts(**over):
     return SdpaGraphFacts(**base)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_decode_tile_split_points_lead_with_the_eager_safe_choice():
     """A d256 graph the decode tile serves gets the decode split model
@@ -1506,6 +1595,7 @@ def test_decode_tile_split_points_lead_with_the_eager_safe_choice():
     assert all(k.split_kv == 1 for k in sets(s_q=3, cuda_graph_replay=True))
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_decode_tile_model_counts_the_whole_packed_group():
     """96/8 (G = 12) at d256: the prefill tile packs gcd(12, 128) = 4 heads per
@@ -1532,6 +1622,7 @@ def test_decode_tile_model_counts_the_whole_packed_group():
     assert _d256_decode_tile_selected(row, wide, _decode_tile_pack_g(wide, partial))
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_rubin_decode_width_is_64_exactly_when_two_32_column_units_would_be_needed():
     """The Rubin route's width pick, stated as the MEASURED rule rather than as a table lookup: a packed step rides
@@ -1576,6 +1667,7 @@ def test_rubin_decode_width_is_64_exactly_when_two_32_column_units_would_be_need
     assert [engines.decode_d256_q_tile_for_row(caps100, s, 12, paged=True, masked=True) for s in (1, 2, 3, 4)] == [16, 0, 0, 0]
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("s_q", [1, 4, 128, 512])
 def test_rubin_paged_thd_d256_keeps_its_packed_candidate(sm107_metadata_target, s_q):
@@ -1600,6 +1692,7 @@ def test_rubin_paged_thd_d256_keeps_its_packed_candidate(sm107_metadata_target, 
     assert engines.mismatch(row, f, engines.SdpaFwdKnobs(pack_gqa=True, cga=2, split_kv=1)) is None
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("d", [96, 128, 200, 256])
 @pytest.mark.parametrize("paged", [False, True])
@@ -1613,6 +1706,7 @@ def test_thd_half_admits_explicit_live_worklist_policies(d, paged):
     assert plans and all(engines.mismatch(caps, facts, p.knobs) is None for p in plans)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("quant", ["fp8", "mxfp8"])
 def test_quantized_thd_proposals_are_admissible(quant):
@@ -1649,6 +1743,7 @@ def _sm107_paged_thd_facts(**over):
     return _facts(**base)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over, cga",
@@ -1685,6 +1780,7 @@ def test_sm107_paged_thd_sink_sets_pack_and_order_like_their_sink_free_twins(sm1
     assert any(p.knobs.pack_gqa is False for p in plans), [p.knobs for p in plans]
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm107_paged_thd_rules_do_not_move_the_sm100_row():
     """The cc 10.7 paged measurements do not move the SM100 line: a sink keeps the NATURAL lead and the cga2 width (its own
@@ -1702,6 +1798,7 @@ def test_sm107_paged_thd_rules_do_not_move_the_sm100_row():
     assert plans[0].knobs.sched_policy in (None, 0) and plans[0].knobs.cga == 2, plans[0].knobs
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
 @pytest.mark.parametrize("s_q", [2, 257])
@@ -1718,6 +1815,7 @@ def test_explicit_paged_prefill_cga1_domain_and_tile_geometry(dtype, s_q, cc):
     assert _pack_gqa_tile_q(caps, facts, 128, cga=1, split_kv=2) == 128
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "b, h_q, h_kv, s_q, s_kv, causal",
@@ -1762,6 +1860,7 @@ def test_sm107_fp8_d128_proposes_admissible_pack_sets(sm107_metadata_target, b, 
     assert not _sm107_fp8_dense_d128(spec.capabilities, dataclasses.replace(facts, padded=True))
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("h_q", [2 * 66, 2 * 96, 2 * 128])
 def test_sm120_partial_pack_candidates_use_the_packed_subgroup(h_q):
@@ -1814,6 +1913,7 @@ def _sm100_paged_prefix(d, h_q, h_kv, **over):
     return _facts(**base)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("cc", [(10, 0), (10, 7)])
 def test_paged_pool_the_binder_cannot_bind_is_declined_at_admission(cc):
@@ -1843,6 +1943,7 @@ def test_paged_pool_the_binder_cannot_bind_is_declined_at_admission(cc):
     assert all(sbhd[name] is not None and "page-pool strides" in sbhd[name] for name in served), {name: sbhd[name] for name in served}
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over",
@@ -1852,7 +1953,7 @@ def test_paged_pool_the_binder_cannot_bind_is_declined_at_admission(cc):
         dict(device_cc=(10, 7), device_sm_count=208),
         dict(b=65),
         dict(s_kv=131073),
-        dict(page_size=32),
+        dict(page_size=8),
         dict(h_q=32, h_kv=32),
         # S_q 1-15 was studied on THD Q over S_kv >= 2048 only: dense Q (Q = 1 decode) and shorter caches keep their placement.
         dict(s_q=1, s_kv=16, thd=False, padded=False, max_total_seq_len_q=None),
@@ -1861,7 +1962,7 @@ def test_paged_pool_the_binder_cannot_bind_is_declined_at_admission(cc):
         dict(s_q=8, s_kv=8192, thd=False, padded=False, max_total_seq_len_q=None),
         dict(s_q=8, s_kv=2047),
     ],
-    ids=["square", "q2049", "rubin", "b65", "kv_past_128k", "page32", "mha", "dense_q1_kv16", "dense_q1_kv257", "dense_q1_kv8192", "dense_q8", "thd_q8_kv2047"],
+    ids=["square", "q2049", "rubin", "b65", "kv_past_128k", "page8", "mha", "dense_q1_kv16", "dense_q1_kv257", "dense_q1_kv8192", "dense_q8", "thd_q8_kv2047"],
 )
 def test_b200_paged_d128_prefix_rule_stays_inside_its_study(over):
     from cudnn.sdpa.fwd import placement
@@ -1872,6 +1973,7 @@ def test_b200_paged_d128_prefix_rule_stays_inside_its_study(over):
     assert not placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, h_q, h_kv, **values))
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("s_q,s_kv", [(1, 2048), (8, 2048), (15, 131072)])
 def test_b200_paged_d128_prefix_rule_admits_short_thd_queries(s_q, s_kv):
@@ -1880,6 +1982,18 @@ def test_b200_paged_d128_prefix_rule_admits_short_thd_queries(s_q, s_kv):
     assert placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, 32, 8, b=4, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None))
 
 
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize("page_size", [32, 128])
+@pytest.mark.parametrize("cc,sms", [((10, 0), 148), ((10, 3), 152)])
+def test_b200_paged_d128_prefix_rule_admits_pages_32_and_128(page_size, cc, sms):
+    from cudnn.sdpa.fwd import placement
+
+    facts = _sm100_paged_prefix(128, 32, 8, b=8, s_q=128, s_kv=32768, page_size=page_size, device_cc=cc, device_sm_count=sms)
+    assert placement._sm100_paged_d128_prefix(facts)
+
+
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "h_kv,s_q,b,split",
@@ -1902,6 +2016,19 @@ def test_sm100_paged_d128_wide_batch_split_needs_one_packed_tile(h_kv, s_q, b, s
     assert (got[0] > 1) == split, got
 
 
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize("b,s_q,s_kv", [(4, 128, 131072), (4, 128, 65536), (16, 16, 8192), (8, 64, 32768)])
+def test_rubin_paged_d64_one_tile_gqa_chunk_that_fills_a_wave_splits(b, s_q, s_kv):
+    from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
+
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm107_shared_single_q")
+    facts = _sm100_paged_prefix(64, 32, 8, b=b, s_q=s_q, s_kv=s_kv, device_cc=(10, 7), device_sm_count=212)
+    assert paged_thd_split_choice(spec.capabilities, facts)[0] > 1
+    assert paged_thd_split_choice(spec.capabilities, facts, first_wave=True)[0] == 1, "the first-wave score keeps one wave"
+
+
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over",
@@ -1925,6 +2052,7 @@ def test_sm100_paged_packed_split_stays_inside_its_domain(over):
         assert sm100_paged_packed_split_choice(spec.capabilities, _sm100_paged_prefix(d, heads["h_q"], heads["h_kv"], **over)) == 1, (d, over)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over",

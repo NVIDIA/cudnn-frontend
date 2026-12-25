@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 import torch
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _meta_inputs(
@@ -95,10 +95,11 @@ def test_public_semantic_signature():
         "activation",
         "cache_seqlens",
         "conv_state_indices",
+        "null_slot_index",
     )
     assert parameters["bias"].default is None
     assert parameters["activation"].default is None
-    for name in ("cache_seqlens", "conv_state_indices"):
+    for name in ("cache_seqlens", "conv_state_indices", "null_slot_index"):
         assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
         assert parameters[name].default is None
 
@@ -202,7 +203,7 @@ def test_public_rejects_channel_fast_legacy_four_state():
 
     x, _, weight = _meta_inputs(state_len=4)
     state = _channel_fast_state(3, x.shape[1], 4)
-    with pytest.raises(ValueError, match=r"contiguous.*or for L=3"):
+    with pytest.raises(ValueError, match=r"compact \[D, L\], or for L=3"):
         causal_conv1d_update(x, state, weight)
 
 

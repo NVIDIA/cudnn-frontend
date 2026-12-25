@@ -5,7 +5,15 @@
 
 `frost_conv_fprop` serves rank-5 SM100 dense/block-scale convolution. `conv_depthwise`
 adds plain 2D depthwise convolution in slot 1 of the same engine family.
+`conv_small_dense` adds small-spatial dense 2D convolution in opt-in slot 2.
 Enable available engines with `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`.
+
+Dense convolution needs 16-byte channel rows: C must be a multiple of 8 for
+FP16/BF16 input, 4 for FP32 and 16 for FP8, and K likewise for the output
+dtype. C need not fill the 128-byte mainloop channel tile: TMA zero-fills the
+rest of a partial final tile, and the compiled artifact reuses across aligned
+and partial-tile channel counts. BF16 C96 with K96 or K192 stays limited to
+its qualified causal geometry.
 
 ## Depthwise support
 
@@ -25,6 +33,105 @@ SM103 uses SM100 placement thresholds; current-backend SM103 correctness,
 determinism and placement requalification remain follow-ups.
 
 Depthwise serves plain convolution. Bias, residual add and ReLU decline.
+
+## Small-spatial dense support
+
+`conv_small_dense` serves forward cross-correlation with groups one and compact
+channels-last FP16 or BF16 operands. Accumulation and virtual intermediates are
+FP32; only the final output is converted to the operand dtype. The accepted
+suffix is optional channel bias, then optional full-output residual, then
+optional default ReLU. Auxiliary operands have the same dtype as the image.
+Observable intermediates, other operation orders, activation attributes and
+mixed precision decline.
+
+Direct and vectorized-direct recipes skip weights at out-of-image taps, so a
+NaN or Inf weight can leave padded-edge outputs finite where other recipes
+and the reference produce NaN. Finite inputs are unaffected.
+
+The size envelope is N=1..8, H/W=4..16, Ci=64..512, Co=4..160, square 1x1 or
+3x3 filters, equal spatial strides of 1 or 2, dilation one and symmetric
+pre/post padding of 0 or 1 per axis. Vector kernels additionally require input
+channels divisible by their vector width. All rounded launch and halo offsets
+must fit signed 32-bit indexing.
+
+The direct kernels target SM100, SM103 and SM107. The register-MMA split-K
+kernel additionally targets SM90 and requires even output channels and at
+least one reduction tile per split. Native compiler and target checks run
+before importing any kernel. On SM90 and SM103, default placement keeps cuDNN first for
+every graph; the engine remains available through explicit engine/knob selection
+or autotune. SM103 is admitted without native local runs; native compile/execute
+evidence comes from the PR's FE GPU CI SM103 convolution lane.
+
+Explicit replay supplies `KERNEL_CFG` plus every tuning axis for that module.
+Only the following eleven combinations are admitted; other combinations of
+individually in-range values decline. The tuple columns follow the listed axes.
+
+| KERNEL_CFG | Module | Public axes | Admitted tuples |
+| --- | --- | --- | --- |
+| 0 | `tree_reduction` | TILE_ROWS, BLOCK_SIZE, LOAD_SIZE, ARRAY_SIZE_PER_THREAD | (16,32,4,4), (16,32,8,4), (8,32,8,4) |
+| 1 | `direct_reduction` | TILE_ROWS, BLOCK_SIZE | (16,64), (32,128), (32,32) |
+| 2 | `vectorized_direct_reduction` | TILE_ROWS, BLOCK_SIZE, LOAD_SIZE | (32,32,8) |
+| 3 | `implicit_gemm_split_k` | WARPS_M, WARPS_N, TILE_ROWS, TILE_COLS, SPLIT_K, LOAD_SIZE, BLOCK_SIZE | (1,1,16,32,16,1,128), (1,2,16,16,8,2,128) |
+| 4 | `pointwise_prefetch` | TILE_ROWS, BLOCK_SIZE, LOAD_SIZE | (16,128,4), (4,128,8) |
+
+For reductions, TILE_ROWS is the lanes reducing one output, BLOCK_SIZE the
+CTA threads, LOAD_SIZE the input vector width and ARRAY_SIZE_PER_THREAD the
+independent accumulator count. For split-K, WARPS_M/N give the warp grid,
+TILE_ROWS/COLS each warp's output tile, SPLIT_K the partial count, LOAD_SIZE
+the epilogue vector width and BLOCK_SIZE the epilogue CTA threads. All five
+modules use the `SmallDense` entry class.
+
+Variant 1 handles scalar input-channel tails; other direct variants require
+Ci divisible by LOAD_SIZE. Variant 4 requires 1x1/stride1/padding0. Variant 3
+requires even Co and at least SPLIT_K reduction tiles of sixteen elements.
+Leading placement is restricted to the preferred complete configuration inside
+the public training envelope: the size ranges above, eight-aligned Ci and equal
+spatial padding. Other supported declarations and alternate knobs trail cuDNN.
+
+Automatic recipe choice uses per-sample geometry, independent of N throughout
+the supported batch range. Placement evaluates the former total-work limits at
+the maximum supported batch of eight: Co below 128 and at most 8192 output
+elements per sample for 1x1/stride1/padding0, or 2048 otherwise. Legal shapes
+outside these measured regions remain available explicitly and through autotune.
+
+The knobs retain the declared convolution, suffix order and FP32 compute
+precision. Like ordinary graph FROST GEMM's `SPLIT_K_SLC`, they can reassociate
+FP32 sums, so choosing a different complete knob record can change output bits.
+Fixed-recipe repeatability and batch invariance do not promise byte equality
+across autotuned recipes or backend fallback plans. A caller needing identical
+bytes across plan retuning must retain the complete engine/knob record.
+
+Direct configurations use zero workspace. Split-K configurations reserve
+`4 * splits * N * Ho * Wo * Co` bytes, rounded to 128 bytes, in caller-provided
+workspace. Every partial is overwritten before the final reduction on the
+caller stream. Build and execution allocate no device storage, perform no
+copies or synchronization, and bind current input/output addresses. Pointers
+must be 16-byte aligned, scratch 128-byte aligned; output cannot overlap any
+input or scratch. Runtime shape/stride overrides decline.
+
+The public training, hold-out and validation grids are disjoint by geometry.
+Seed 2088001 generated 32/12/16 geometries respectively, each mirrored in
+FP16/BF16. The generator reserves six N/Co boundary neighborhoods per split,
+then samples the supported ranges with long-reduction coverage for split-K;
+geometry deduplication spans all three splits. The frozen JSON files are the
+reproducible inputs, and only the 64-case training grid fits the selector.
+The benchmark measures actual automatic opt-in off/on, including fallback and
+losses, with explicit configurations reported separately. Run it from the
+repository root:
+
+```bash
+python benchmark/conv/frost/benchmark_small_dense.py \
+  --grid benchmark/conv/frost/small_dense_validation.json \
+  --mode captured --samples 11 --iterations 50 --warmup 10 \
+  --output small_dense_results.json
+```
+
+Timing uses external CUDA events in captured replay, with warm caches and
+512 MiB eviction outside the measured interval. All arms check numerical
+output and changed-input replay. `--sweep-configs` is restricted to the public
+training grid. On SM100/107, selection and placement use size rules fitted
+on that grid; only the preferred measured configuration can lead cuDNN. Other candidates
+and unqualified regions trail, retaining backend fallback.
 
 ## Placement and measurement
 
@@ -79,7 +186,9 @@ guarantee. Dense analysis keeps upstream's exception behavior. A 2D decline
 retains its reason without retaining an exception traceback. The 2D description
 accepts compact channels-last fp16/bf16 plain forward convolution and inferred
 groups (including depthwise). It records padding, stride, dilation and
-convolution mode, and declines suffix graphs. A family further limits the
+convolution mode, and the ordered optional bias/residual/ReLU suffix. Each
+intermediate must be virtual and single-use; only the final output is
+materialized. A family further limits the
 geometry and precision to what its kernels serve natively.
 
 To add a family, supply a `FamilySelector` with a `ConfigSchema`, a short rule
@@ -93,8 +202,8 @@ the engine's `selector` attribute; add its append-only manifest slot when a real
 kernel is ready. `fprop_heuristics.propose` transports offered configurations and
 one cuDNN marker. Depthwise placement follows the measured size rules above.
 A fitted configuration alone does not qualify a shape to lead cuDNN. Dense ranking builds on
-upstream's hook, keeping its BF16 C96 backend-first rule unchanged
-and its ordinary dense preference.
+upstream's hook. Channel tails, including BF16 C96, stay behind cuDNN;
+channel counts that fill whole mainloop tiles keep the ordinary dense preference.
 FE owns mode assembly, filtering and deduplication across modes.
 
 Configuration records are immutable and use the existing public

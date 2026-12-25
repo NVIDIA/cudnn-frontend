@@ -833,3 +833,55 @@ def test_gate_then_up_bf16_activations(activation, discrete, b_major, dbias, rou
 
     replay_keys = ("d_row_tensor", "dprob_tensor")
     assert_replays(lambda: {key: value for key, value in invoke(True).items() if key in replay_keys}, repeats=4)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=19)
+@pytest.mark.parametrize(
+    "activation",
+    [
+        pytest.param(dict(act_func="dgeglu", geglu_alpha=1.0, linear_offset=0.0, glu_clamp_max=10.0, glu_clamp_min=-10.0, vector_f32=False), id="clamp-scalar"),
+        pytest.param(dict(act_func="dgeglu", geglu_alpha=1.5, linear_offset=0.5, glu_clamp_max=7.0, glu_clamp_min=-7.0, vector_f32=True), id="geglu-packed"),
+        pytest.param(dict(act_func="dsituglu", situ_beta1=4.0, situ_beta2=25.0), id="situ-packed"),
+        pytest.param(dict(act_func="dsituglu", situ_beta1=3.0, situ_beta2=17.0), id="situ-scalar"),
+    ],
+)
+def test_weighted_dglu_h(activation):
+    """h depends on routing weights but not dA. dP depends on dA but not routing weights."""
+    from gemm.cutedsl.test_grouped_gemm_dswiglu_utils import check_ref_dglu_h
+
+    cfg, inputs = problem(n=384)
+    rows = inputs["valid_m"]
+    c = inputs["c_tensor"].reshape(rows, -1, 2, 32)
+    values = torch.tensor([-12, -10, -3, -0.25, 0.5, 2, 10, 13], device=c.device, dtype=c.dtype)
+    c[:, :, 0] = values.repeat(4)
+    c[:, :, 1] = values.flip(0).repeat(4)
+    p = inputs["prob_tensor"].view(-1)
+    p.copy_(torch.tensor([0.0, 0.375, 0.73, 1.0], device=c.device).repeat(rows // 4))
+    expected = run(cfg, inputs, canonical=False, **activation)
+    weighted = run(cfg, inputs, canonical=False, generate_h=True, **activation)
+    check_ref_dglu_h(inputs, weighted, {**cfg, **activation})
+    for name in ("d_row_tensor", "d_col_tensor", "sfd_row_tensor", "sfd_col_tensor"):
+        assert_bytes(weighted[name], expected[name])
+    assert torch.count_nonzero(weighted["h_tensor"][::4].float()) == 0
+    assert torch.count_nonzero(weighted["d_row_tensor"][::4].float()) == 0
+    assert torch.count_nonzero(weighted["dprob_tensor"][::4]) > 0
+    assert torch.count_nonzero(weighted["h_tensor"][1::4].float()) > 0
+    natural = {**inputs, "c_tensor": unpair(inputs["c_tensor"]).squeeze(-1).contiguous()}
+
+    def execute():
+        outputs = run(cfg, natural, canonical=True, generate_h=True, **activation)
+        return {k: v.view(torch.uint8) if v.dtype == torch.float8_e8m0fnu else v for k, v in outputs.items() if v is not None}
+
+    assert_replays(execute)
+    canonical = run(cfg, natural, canonical=True, generate_h=True, **activation)
+    for name in ("h_tensor", "sfh_col_tensor", "dprob_tensor"):
+        assert_bytes(weighted[name], canonical[name])
+    p.fill_(1)
+    unit = run(cfg, inputs, canonical=False, generate_h=True, **activation)
+    assert_bytes(unit["dprob_tensor"], weighted["dprob_tensor"])
+    inputs["a_tensor"].zero_()
+    zero = run(cfg, inputs, canonical=False, generate_h=True, **activation)
+    assert torch.count_nonzero(zero["dprob_tensor"]) == 0
+    for name in ("h_tensor", "sfh_col_tensor"):
+        assert_bytes(zero[name], unit[name])

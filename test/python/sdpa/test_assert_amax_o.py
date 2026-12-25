@@ -14,7 +14,7 @@ import torch
 
 from sdpa.fp8 import BACKEND_AMAX_O_ISSUE, assert_amax_o, p_code_step
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 E4M3, E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
 

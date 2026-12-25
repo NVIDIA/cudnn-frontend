@@ -24,7 +24,7 @@ import pytest
 
 from frost_test_utils import arch_known_to_the_dsl, ptx_kernel_md5s, requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 FLAG = "diag_delete_dq_reduce_add"
 _HOSTS = ("thd", "grouped_thd")

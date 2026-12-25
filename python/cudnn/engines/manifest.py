@@ -351,6 +351,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm90_d192x128_multi_q": EngineSlot(79),
             # Per-tensor FP8 Q/K/V on the D128 multi-Q body (dense uniform lengths).
             "sdpa_fwd_sm90_d128_fp8": EngineSlot(82),
+            # Per-tensor FP8 decode (swap-AB, up to 64 query rows per KV head; dense or paged K/V, split-KV).
+            "sdpa_fwd_sm90_decode_fp8": EngineSlot(87),
             "sdpa_fwd_prefill_sm120_mxfp8": EngineSlot(18),
             "sdpa_fwd_sm100_d256_lookahead": EngineSlot(19),
             "sdpa_fwd_sm100_d256_swap_ab": EngineSlot(20),
@@ -411,6 +413,10 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm120_bi": EngineSlot(80, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm100_bi_multi_q": EngineSlot(83, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm107_bi_lookahead": EngineSlot(84, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm107_bi_swap": EngineSlot(85, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm107_bi_quad": EngineSlot(86, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            # The SM80 half bodies compiled for a later part; it lists after the rows written for that part.
+            "sdpa_fwd_prefill_sm80_later_parts": EngineSlot(81),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         heuristics=("cudnn.sdpa.fwd.heuristics", "propose"),
@@ -463,6 +469,10 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_bwd_sm89": EngineSlot(35),
             "sdpa_bwd_sm89_f16_d64": EngineSlot(36),
             "sdpa_bwd_sm100_d128_mxfp8": EngineSlot(37, opt_in=True),
+            "sdpa_bwd_sm107_d256_envelope": EngineSlot(38),
+            "sdpa_bwd_sm90_f16_two_subgroup": EngineSlot(39),
+            "sdpa_bwd_sm100_f16_two_subgroup": EngineSlot(40),
+            "sdpa_bwd_sm100_d256_fp8": EngineSlot(41),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         # One entry per eligible row, WITH the tiles the lowering would pick
@@ -476,7 +486,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "frost_conv_fprop",
         "cudnn.conv.frost.fprop_engine",
         "FrostConvFpropEngines",
-        slots={"frost_conv_fprop": EngineSlot(0, opt_in=True), "conv_depthwise": EngineSlot(1, opt_in=True)},
+        slots={"frost_conv_fprop": EngineSlot(0, opt_in=True), "conv_depthwise": EngineSlot(1, opt_in=True), "conv_small_dense": EngineSlot(2, opt_in=True)},
         analyzer=("cudnn.conv.frost.fprop_heuristics", "analyze_facts"),
         heuristics=("cudnn.conv.frost.fprop_heuristics", "propose"),
         skip_hooks_when_disabled=True,
@@ -533,6 +543,15 @@ _INSTANCES: Dict[int, Any] = {}
 def graph_node_types(graph) -> frozenset:
     """The graph's node-type names — the classification key. Pure python IR."""
     return frozenset(node.node_type.name for node in graph.nodes)
+
+
+def offered_engine_id(name: str) -> Optional[int]:
+    """The id engine ``name`` is offered under without a graph (an opt-in slot only when enabled), or None."""
+    for family in MANIFEST:
+        engine_id = family.offered_ids().get(name)
+        if engine_id is not None:
+            return engine_id
+    return None
 
 
 def family_for(graph) -> Optional[EngineFamily]:

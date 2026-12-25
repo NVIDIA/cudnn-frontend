@@ -214,6 +214,7 @@ def _spec(name: str = _SM120_ROW):
 # --- config and eligibility (no GPU) ------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_decode_stage_widths_and_ring_fit():
     from cudnn.sdpa.fwd.config_sm120 import (
@@ -239,6 +240,7 @@ def test_decode_stage_widths_and_ring_fit():
     assert not any(m in (16, 32) for m, _ in tile_domain(288, 128, fp8=False))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_each_sm120_template_validates_its_own_q_tiles():
     """validate_params backs every SM120 template: a prefill template is built for the sequence Q tiles and the
@@ -254,6 +256,7 @@ def test_each_sm120_template_validates_its_own_q_tiles():
         validate_params(TemplateParams(q_tile=64, kv_tile=64), decode_tile=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "facts_over,knobs_over,reason",
@@ -290,6 +293,7 @@ def test_sm120_tile_requests_the_kernels_cannot_serve_are_ineligible(facts_over,
     assert mismatch(_spec(sm120_half_owner(facts.d_qk, facts.d_v, knobs.tile_m)).capabilities, facts, knobs) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_knob_admission_for_the_decode_tile():
     """The half row admits the decode tile at its stage width, packed (G = 6 included) or not, split and with a
@@ -335,6 +339,7 @@ _HEURISTIC_SHAPES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("over", _HEURISTIC_SHAPES)
 def test_heuristics_propose_admissible_sm120_plans(over):
@@ -356,6 +361,7 @@ def test_heuristics_propose_admissible_sm120_plans(over):
             assert facts.h_q // facts.h_kv <= knobs.tile_m, knobs
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over",
@@ -380,6 +386,7 @@ def test_sm120_fallback_builds_a_kernel_table_tile(over):
         assert (plan.knobs.tile_m, plan.knobs.tile_n) in tile_domain(facts.d_qk, facts.d_v, fp8=fp8), plan.knobs
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("over", [dict(), dict(h_q=64, h_kv=8, d_qk=64, d_v=64, has_sink=True), dict(s_q=3, h_q=24, h_kv=4, d_qk=256, d_v=256)])
 @pytest.mark.parametrize("chosen", [1, 4])
@@ -413,6 +420,7 @@ def test_decode_tile_plans_carry_the_split_choice(monkeypatch, over, chosen):
     assert {k.split_kv for k in decode} <= {chosen, 1}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over",
@@ -444,6 +452,7 @@ def test_each_decode_tile_set_is_split_for_its_own_launch(monkeypatch, over):
         assert k.split_kv in (by_units(units=units), 1), (k, units)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over,lead",
@@ -454,14 +463,15 @@ def test_each_decode_tile_set_is_split_for_its_own_launch(monkeypatch, over):
         (dict(h_q=24, h_kv=4, d_qk=256, d_v=256, s_q=5), (32, 16)),  # GQA 6: 30 live rows of 32
         (dict(h_q=64, h_kv=8, d_qk=64, d_v=64, has_sink=True), (16, 32)),  # 32-key stages at d64
         (dict(s_q=8), (32, 16)),  # 32 rows
-        (dict(s_q=9, s_kv=4096), (128, None)),  # 36 rows: a prefill tile, packing on the largest that admits it
+        (dict(s_q=9, s_kv=4096), (32, 16)),  # 36 rows: two 32-row Q tiles
+        (dict(s_q=24, s_kv=4096), (128, None)),  # 96 rows over a long cache: a prefill tile, packing on the largest that admits it
         (dict(h_q=64, h_kv=1), (128, None)),  # MQA: 64 rows
     ],
 )
 def test_sm120_decode_shaped_graphs_lead_on_the_decode_tile(over, lead):
     """A half graph whose packed rows per KV head (S_q x G) fit 32 leads packed on the smallest decode tile that
-    holds them, at its stage width; past 32 rows the packed lead keeps the largest prefill tile that admits the
-    ratio. FP8 and THD graphs never reach the decode tile."""
+    holds them, at its stage width. Past 32 rows a dense graph takes the 32-row tile over two Q tiles; past that, the
+    packed lead keeps the largest prefill tile that admits the ratio. FP8 and THD graphs never reach the decode tile."""
     import cudnn
     from cudnn.sdpa.fwd import heuristics
 
@@ -476,22 +486,63 @@ def test_sm120_decode_shaped_graphs_lead_on_the_decode_tile(over, lead):
     assert all(k.tile_m >= 64 for k in heuristics._knob_sets(_spec(), thd))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("h_q, h_kv, s_q", [(16, 1, 3), (32, 2, 4), (64, 4, 3), (24, 1, 2), (20, 1, 8), (32, 2, 6)])
 def test_sm120_paged_d256_mtp_past_32_rows_takes_the_decode_tile(h_q, h_kv, s_q):
     """Paged d256 MTP past 32 packed rows (Qwen3.5 at s_q 3-4) runs the 32-row decode tile over several Q tiles: the prefill body
     has no paged d256 plan, and the decode tile ran 0.04-0.87 of the backend up to s_q 8 (sm120_paged_d256_multiq_probe /
-    _verify_v2_20261117). Dense graphs, longer queries (non-dividing groups lost at s_q 13-15) and groups past 32 keep the
-    prefill rule."""
+    _verify_v2_20261117). Longer queries (non-dividing groups lost at s_q 13-15) and groups past 32 keep the prefill rule."""
     from cudnn.sdpa.fwd import heuristics
 
     paged = dict(b=8, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=32768, d_qk=256, d_v=256, has_paged_kv=True, page_size=16, padded=True)
     assert heuristics._sm120_decode_tile_m(_spec().capabilities, _facts(**paged)) == 32
-    assert heuristics._sm120_decode_tile_m(_spec().capabilities, _facts(**dict(paged, has_paged_kv=False, page_size=0, padded=False))) == 0
     assert heuristics._sm120_decode_tile_m(_spec().capabilities, _facts(**dict(paged, s_q=9))) == 0
     assert heuristics._sm120_decode_tile_m(_spec().capabilities, _facts(**dict(paged, h_q=64, h_kv=1, s_q=1))) == 0  # 64 rows: G > 32
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("h_q, h_kv, s_q", [(32, 8, 16), (64, 8, 8), (48, 8, 16), (128, 8, 8), (64, 4, 4)])
+def test_sm120_dense_verify_past_32_rows_takes_the_decode_tile_while_its_q_tiles_share_the_cache(d, h_q, h_kv, s_q):
+    """Dense verify (S_q <= 16) past 32 packed rows runs the 32-row decode tile when one KV head needs at most two Q tiles, or
+    more on a short cache while the decode launch fits one wave; otherwise each extra Q tile streams the cache again and the
+    prefill tile keeps the lead. Longer queries, paged, sink and window graphs keep their own rules."""
+    from cudnn.sdpa.fwd import heuristics
+
+    caps = _spec().capabilities
+    q_tiles = math.ceil(s_q / (32 // (h_q // h_kv)))
+    for b, s_kv in ((1, 1024), (1, 65536), (64, 1024), (64, 65536)):
+        shape = dict(b=b, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=s_kv, d_qk=d, d_v=d)
+        decode = heuristics._sm120_decode_tile_m(caps, _facts(**shape)) == 32
+        assert decode == (q_tiles <= 2 or (s_kv <= 2048 and q_tiles * b * h_kv <= 188)), (b, s_kv, q_tiles)
+        if decode:
+            assert heuristics._knob_sets(_spec(), _facts(**shape))[0].tile_m == 32
+        for other in (dict(window_left=128), dict(has_sink=True), dict(s_q=17, h_q=2 * h_kv)):
+            assert heuristics._sm120_decode_tile_m(caps, _facts(**{**shape, **other})) == 0
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_sm120_dense_decode_split_prices_each_kv_stream_once():
+    """Q tiles of one KV head read its range together, so DRAM serves it once: a multi-Q-tile dense launch never splits less
+    than the same launch priced as if every tile streamed its own copy."""
+    from cudnn.sdpa.fwd import heuristics
+    from cudnn.sdpa.fwd.config_sm120 import decode_stage_bytes
+
+    choose = heuristics.choose_sm120_decode_split_kv
+    stage = decode_stage_bytes(64, 64)
+    for streams in (8, 16, 64):
+        for kv_stages in (32, 128, 1024):
+            for q_tiles in (2, 4):
+                kw = dict(units=q_tiles * streams, kv_stages=kv_stages, stage_bytes=stage, d_v=64, sm_count=188)
+                assert choose(**kw, streams=streams) >= choose(**kw), (streams, kv_stages, q_tiles)
+    lead = heuristics._knob_sets(_spec(), _facts(h_q=64, h_kv=8, s_q=8, s_kv=32768, d_qk=64, d_v=64))[0]
+    assert (lead.tile_m, lead.pack_gqa) == (32, True) and lead.split_kv > 1, lead
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_paged_d64_verify_takes_the_decode_tile():
     """Paged d64 verify rows past 32 packed rows (muse_spark at s_q 8) run the decode tile over several Q tiles, 0.37 of the backend
@@ -506,6 +557,7 @@ def test_sm120_paged_d64_verify_takes_the_decode_tile():
     assert heuristics._sm120_decode_tile_m(caps, _facts(**dict(paged, d_qk=128, d_v=128))) == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_decode_split_model_anchors():
     """The decode tile's split model, unmocked: a launch that fills the machine stays unsplit, a lone KV stream over
@@ -532,6 +584,7 @@ def test_sm120_decode_split_model_anchors():
     assert (lead_set.tile_m, lead_set.pack_gqa, lead_set.split_kv) == (16, True, split), lead_set
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm120_decode_split_follows_the_board_and_the_tile():
     """The decode split model's device and tile terms: GB10 (cc 12.1) reaches its DRAM bound with fewer CTAs than a

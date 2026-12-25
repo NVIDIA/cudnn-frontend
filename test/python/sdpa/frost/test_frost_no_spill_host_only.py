@@ -22,7 +22,7 @@ import sys
 import pytest
 from frost_test_utils import arch_known_to_the_dsl, cubin_frames, requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 _PROBE = r"""
 import json, sys
@@ -104,6 +104,27 @@ elif body == "sm120_bwd":
     path = os.path.join(os.path.dirname(bwd_api.__file__), "kernels", bwd_api._SM120_KERNEL_FILE)
     mod = load_template(path, TemplateParams(dtype_qkv=DT, is_causal=causal, causal_top_left=causal), tag="spill_gate_sm120_bwd")
     mod.compile((12, 0), b=B, qh=HQ, sq=S, skv=S, d_qk=d, d_v=dv, kvh=HKV)
+elif body in ("sm120_bwd_wide", "sm80_bwd"):
+    import math
+    from types import SimpleNamespace
+
+    import cudnn.sdpa.bwd.api_dsl as bwd_api
+    from cudnn.sdpa.bwd.api_dsl_sm120_wide import SdpaBwdDslSm120Wide
+    from cudnn.sdpa.bwd.config_sm80 import bwd_params_for_flavor
+    from cudnn.sdpa.bwd.kernels.sm80 import prepared_host
+
+    overrides = SdpaBwdDslSm120Wide._native_template_overrides if body == "sm120_bwd_wide" else ()
+    policy = bwd_api._sm80_bwd_sched_policy(is_causal=causal, deterministic=False, thd=False)
+    params = bwd_params_for_flavor("llama", io_bf16=case["dtype"] == "bf16", d_qk=d, d_v=dv, is_causal=causal, sched_policy=policy, **dict(overrides))
+    mod = bwd_api._load_sm80_bwd_module(params)
+    api = SimpleNamespace(
+        batch_size=B, h_q=HQ, h_kv=HKV, s_q_max=S, s_k_max=S, flavor_d_qk=d, flavor_d_v=dv,
+        thd=False, _use_d64=False, deterministic=False, _has_bias=False, sink_desc=None, _native_template_overrides=overrides,
+    )
+    regions, _ = prepared_host.workspace_regions(api)
+    zeros = tuple((regions[i][0], math.prod(regions[i][1])) if regions[i] is not None else (0, 0) for i in (0, 4, 5, 6))
+    tag = f"spill_gate_{body}_{d}x{dv}_{case['dtype']}"
+    prepared_host._compile_artifact(mod, None, bwd_geometry() + (None,) * 6, regions, zeros, CDT, cutlass.Float32, 0, 0, B, False, False, None, tag, 0)
 else:
     raise SystemExit("unknown body " + body)
 print("COMPILED")
@@ -111,6 +132,9 @@ print("COMPILED")
 
 # (target, body, d_qk, d_v, Q heads per KV head). Causal, the arm the 4.9.0 regression hit; half precision only.
 _CASES = [
+    ("sm_80", "sm80_bwd", 192, 128, 8),
+    ("sm_80", "sm80_bwd", 192, 192, 8),
+    ("sm_80", "sm80_bwd", 256, 256, 8),
     ("sm_90a", "sm90_fwd", 64, 64, 8),
     ("sm_90a", "sm90_fwd", 128, 128, 8),
     ("sm_90a", "sm90_fwd", 256, 256, 8),
@@ -129,6 +153,8 @@ _CASES = [
     ("sm_120a", "sm120_fwd", 512, 512, 8),
     ("sm_120a", "sm120_bwd", 128, 128, 8),
     ("sm_120a", "sm120_bwd", 256, 256, 8),
+    ("sm_120a", "sm120_bwd_wide", 512, 512, 8),
+    ("sm_120a", "sm120_bwd_wide", 576, 512, 8),
 ]
 
 # (target, body, d_qk, d_v) -> (ceiling bytes for stack + local, reason). Ceilings are the largest frame measured on
@@ -139,7 +165,6 @@ _ALLOWED = {
     ("sm_103a", "sm100_fwd", 128, 128): (112, "pre-existing: 64-bit values of one role's item loop go to the stack on every supported DSL"),
     ("sm_100a", "sm100_fwd", 256, 256): (24, "pre-existing frame on every supported DSL"),
     ("sm_100a", "sm100_fwd_decode", 128, 128): (8, "pre-existing frame on every supported DSL"),
-    ("sm_120a", "sm120_bwd", 256, 256): (160, "pre-existing register pressure in the d256 KV loop on every supported DSL; it costs time"),
 }
 
 # Called subroutines with frames of their own that never run on the steady-state path: the IEEE-division slow path (only

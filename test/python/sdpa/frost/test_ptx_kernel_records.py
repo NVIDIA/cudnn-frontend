@@ -6,7 +6,7 @@ import pytest
 
 from frost_test_utils import ptx_entry, ptx_kernel_md5s
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _entry(name, body="ret;"):
