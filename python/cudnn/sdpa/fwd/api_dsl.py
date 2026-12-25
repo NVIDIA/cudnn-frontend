@@ -1982,6 +1982,10 @@ class SdpaFwdDsl(APIBase):
         """A batch-invariant split plan: raw FP32 O partials and an (ms, L) Stats region twice the split-major planes."""
         return bool(getattr(self, "batch_invariant", False)) and self.split_kv > 1
 
+    def _stats_planes(self) -> int:
+        """Planes of the split Stats region: 2 for the batch-invariant split's (ms, L) and the SM90 FP8 decode split's (max, log-sum), else 1."""
+        return 2 if self._bi_split() or (getattr(self, "_decode_fp8", False) and self.split_kv > 1) else 1
+
     def _fp32_partial_split(self) -> bool:
         """Whether this launch's partials are fp32.
 
@@ -2045,7 +2049,7 @@ class SdpaFwdDsl(APIBase):
 
     def _split_workspace_bytes(self):
         rows = self.split_kv * self.batch_size * self.s_q_max * self.h_q
-        return ws_align(rows * self.head_dim_v * self._o_itemsize()) + ws_align(rows * 4 * (2 if self._bi_split() else 1))
+        return ws_align(rows * self.head_dim_v * self._o_itemsize()) + ws_align(rows * 4 * self._stats_planes())
 
     def _split_partials(self, workspace, device, current_stream=None):
         """The split-major (O, LSE) partial buffers, carved from the caller's
@@ -2059,7 +2063,7 @@ class SdpaFwdDsl(APIBase):
         those launches."""
         rows = self.split_kv * self.batch_size
         o_shape = (rows, self.s_q_max, self.h_q, self.head_dim_v)
-        lse_shape = (rows * (2 if self._bi_split() else 1), self.h_q, self.s_q_max)
+        lse_shape = (rows * self._stats_planes(), self.h_q, self.s_q_max)
         # NOT o_like.dtype: a quantized O is stored narrower than its partials,
         # which stay wide (fp32 on SM100, half on SM120) so the reduction runs
         # wider than the final cast.

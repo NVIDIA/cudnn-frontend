@@ -14,8 +14,8 @@ One CTA serves one (KV split, KV head, batch). The query rows of the KV head (it
 
 Contract: dense K/V ``(B, H_kv, S_kv, D)`` or paged pools ``(pages, H_kv, page, D)`` with a ``(B, max_pages)`` table;
 optional per-batch Q / KV lengths; causal, aligned bottom-right or top-left; ``SPLIT_KV`` splits write FP32 partials normalized by their
-own sum, before scale_o, plus natural-log LSE (O = 0, LSE = -inf when empty, padded query rows included) for the shared split
-combine, which takes Amax_O, applies scale_o and casts to O. Unsplit, O = PV / l * descale_v * descale_s * scale_s, Amax_O over
+own sum, before scale_o, plus a two-plane Stats slab for the shared split combine (``lse_planes=2``): the base-2 scaled maximum,
+then the base-2 log-sum (-inf and 0 when empty, padded query rows included). The combine takes Amax_O, applies scale_o and casts to O. Unsplit, O = PV / l * descale_v * descale_s * scale_s, Amax_O over
 live rows, then scale_o. Scores are centered on the running maximum before scaling, so the 2^8 P bias survives large logits.
 Key rows past a batch's KV length are zeroed in V before the transpose and masked in S, so any bytes there are inert.
 """
@@ -98,6 +98,8 @@ class SM90DecodeFp8:
         self.kv_lens_present = seq_kv_lens_present
         # The prepared host binds the Stats view when this is set: the caller's Stats, or a split's LSE partials.
         self.writes_lse = has_lse or split_kv > 1
+        # A split's Stats slab holds (scaled max, log-sum): twice the split-major planes.
+        self.stats_planes = 2 if split_kv > 1 else 1
         self.user_lse = has_lse
         self.stats_log2 = stats_log2
         self.has_amax = has_amax
@@ -326,7 +328,8 @@ class SM90DecodeFp8:
                 pv,
                 vpipe,
                 ppipe,
-                dv[0] * ds[0] * ss[0],
+                # descale_s * scale_s first: a reciprocal pair stays 1 where descale_v * descale_s would underflow.
+                dv[0] * (ds[0] * ss[0]),
                 scale_log2,
                 scale_o,
                 amax_o,
@@ -608,15 +611,28 @@ class SM90DecodeFp8:
                     o[plane, head, tok, c_mn[i, j][0]] = out_mn[i, j]
                 if cutlass.const_expr(self.writes_lse):
                     if mtid < 4:
-                        # Natural-log LSE of this split (the combine's contract), or base-2 Stats when asked.
                         l_sum = fin[n, 0] + fin[n, 1] + fin[n, 2] + fin[n, 3]
-                        lse2 = -cutlass.Float32.inf
-                        if (l_sum != 0.0) & (tok < q_len):
-                            lse2 = fin[n, 4] * scale_log2 + cute.math.log2(l_sum, fastmath=True) - P_CAST_LOG2
-                        if cutlass.const_expr(unsplit and self.stats_log2):
-                            lse[plane, head, tok] = lse2
+                        live = (l_sum != 0.0) & (tok < q_len)
+                        if cutlass.const_expr(unsplit):
+                            # Natural-log Stats, or base-2 when asked.
+                            lse2 = -cutlass.Float32.inf
+                            if live:
+                                lse2 = fin[n, 4] * scale_log2 + cute.math.log2(l_sum, fastmath=True) - P_CAST_LOG2
+                            if cutlass.const_expr(self.stats_log2):
+                                lse[plane, head, tok] = lse2
+                            else:
+                                lse[plane, head, tok] = lse2 * LN_2
                         else:
-                            lse[plane, head, tok] = lse2 * LN_2
+                            # The combine's two-plane slab (split_combine lse_planes=2): the base-2 scaled max, then the base-2
+                            # log-sum plus the max's exact rounding residual. One absolute LSE would round log2(l_sum) away
+                            # once the scaled max passes 2^24.
+                            hi = -cutlass.Float32.inf
+                            lo = cutlass.Float32(0.0)
+                            if live:
+                                hi = fin[n, 4] * scale_log2
+                                lo = cute.math.fma(fin[n, 4], scale_log2, -hi) + (cute.math.log2(l_sum, fastmath=True) - P_CAST_LOG2)
+                            lse[plane, head, tok] = hi
+                            lse[plane + self.b * self.split_kv, head, tok] = lo
         if cutlass.const_expr(unsplit and self.has_amax):
             for off in cutlass.range_constexpr(5):
                 amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << off))

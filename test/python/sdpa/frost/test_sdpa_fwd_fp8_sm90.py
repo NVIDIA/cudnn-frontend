@@ -595,6 +595,36 @@ def test_sm90_fp8_decode_underflowing_score_scale(split_kv):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("split_kv", [1, 2])
+def test_sm90_fp8_decode_split_weights_keep_the_key_count_at_large_logits(split_kv):
+    """Q = K = 4096 makes every logit 2^31; V is 1 on keys 0..127 and -128 on key 128, so uniform attention gives O = Amax_O = 0.
+    Split 2 puts 128 keys in one split and 1 in the other: their weights must stay 128 : 1 although the scaled maximum's FP32
+    spacing (256) swallows log(128)."""
+    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=1, sq=1, skv=129, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=torch.bfloat16, attn_scale=1.0)
+    for name in ("q", "k"):
+        bufs[name].copy_(torch.full(bufs[name].shape, 4096.0, device="cuda").to(torch.float8_e5m2))
+    v = torch.ones(bufs["v"].shape, device="cuda")
+    v[:, :, 128] = -128.0
+    bufs["v"].copy_(v.to(torch.float8_e5m2))
+    for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o"):
+        bufs[name].fill_(1.0)
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    assert torch.equal(bufs["o"].float(), torch.zeros_like(bufs["o"].float())), bufs["o"].flatten()[:4]
+    assert bufs["amax_o"].item() == 0.0
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv", [1, 2])
+def test_sm90_fp8_decode_reciprocal_s_scales_cancel(split_kv):
+    """descale_s * scale_s = 1 with descale_v = descale_s = 2^-80: O = 1 and the pre-scale Amax_O is 2^-80, although
+    descale_v * descale_s alone underflows FP32."""
+    bufs = _constant_decode(q=0.0, k=0.0, v=1.0, split_kv=split_kv, skv=256, descale_v=2.0**-80, descale_s=2.0**-80, scale_s=2.0**80, scale_o=2.0**80)
+    assert torch.equal(bufs["o"].float(), torch.ones_like(bufs["o"].float())), bufs["o"].flatten()[:4]
+    assert bufs["amax_o"].item() == 2.0**-80
+
+
+@pytest.mark.L0
 def test_sm90_fp8_decode_nan_descale_reaches_o():
     """An unsplit launch propagates a NaN descale_q to O rather than clamping it into uniform weights (a split's NaN
     partials follow the shared combine's contract)."""
