@@ -49,8 +49,8 @@ region as two 64-row halves of two slabs, one per compute warpgroup, so each sto
 alone. 196,704 B in all, and 64 B more for a claim-counter record's two id slots and their
 four mbarriers. A bias record adds one 64 x 128 tile per compute warpgroup (two SW128 slabs
 each, 32,768 B) and its four mbarriers; an FP32 tile would not fit, so the bias is in the
-Q/K/V dtype. Where a separate O region would overflow shared memory (D256 with two stages),
-each compute warpgroup stages its O half in its own 64 rows of the Q slabs (``o_in_q``), and
+Q/K/V dtype. O can reuse Q storage when a separate O would not fit or D128 THD fits one wave.
+Each compute warpgroup then stages its O half in its own 64 rows of the Q slabs (``o_in_q``), and
 a persistent record releases Q after the O store has read it instead of in the walk.
 
 Constraints:
@@ -686,7 +686,7 @@ class SM90FusedMultiHeadAttentionForward:
         self.o_tile_elems = self.Q_TILE * self.o_store
         self.wg_tile_elems = self.WG_ROWS * self.o_store
         # O in Q: compute warpgroup w stages its O rows in rows 64*w .. 64*w+63 of the Q slabs, which only its own QK
-        # reads; with HEAD_QK == HEAD_V each 64-row O slab is one half of a 128-row Q slab.
+        # reads. Each O slab fits its half of the corresponding Q slab, including when Q has an extra slab.
         separate_o = (self.q_tile_elems + self.KV_STAGES * (self.k_tile_elems + self.v_ring_elems)) * self.storage_dtype.bytes
         separate_o += self.o_tile_elems * self.out_dtype.bytes
         # FP8 K/V's raw slots: RAW_STAGES per side, one byte per element. FP8 Q/K/V: RAW_STAGES raw V slots, which WG0
@@ -700,7 +700,7 @@ class SM90FusedMultiHeadAttentionForward:
             self.raw_bytes = self.RAW_STAGES * self.v_tile_elems
         self.o_in_q = separate_o + self.raw_bytes > self.SMEM_BYTES
         if self.o_in_q:
-            assert self.HEAD_QK == self.HEAD_V
+            assert self.HEAD_QK >= self.HEAD_V
             assert self.o_tile_elems * self.out_dtype.bytes <= self.q_tile_elems * self.storage_dtype.bytes, "O staged in Q must fit Q's rows"
 
         # MMA, per 128-thread warpgroup: a thread's QK C slots per row, and its O C slots.
@@ -1734,9 +1734,8 @@ class SM90FusedMultiHeadAttentionForward:
         orders that staging before warp 0's elected lane issues the TMA store. A
         warpgroup whose rows all lie past ``q_output_limit`` stores nothing.
 
-        ``persistent``: Q was released in the walk, so the epilogue releases nothing; the TMA store's ``.read``
-        wait moves to the start of the next item's staging (before ``stmatrix`` overwrites this half) and to the end of
-        the CTA (compute_persistent).
+        With separate O storage a persistent CTA defers the store wait to the next staging or CTA exit.
+        When O shares Q, the storing warp must wait before releasing its Q slot to the producer.
         """
         if cutlass.const_expr(self.bi):
             # The class's epilogue: O * inv (* o_scale, the V descale) + 0, each rounded.
@@ -1769,16 +1768,17 @@ class SM90FusedMultiHeadAttentionForward:
         if cutlass.const_expr(self.out_dtype.width != 8):
             words = output.load(0, self.o_fragment_slots).to(self.out_dtype).bitcast(cutlass.Uint32)
         if cutlass.const_expr(persistent):
-            # The previous item's O store from this half must finish READING sO before stmatrix overwrites it. Every lane
-            # of warp 0 waits: a bulk group belongs to the lane that committed it (elect_sync's lane is implementation-
-            # defined) and a lane without one returns at once. Not under the row guard below: this item may store nothing
-            # while the previous one did, and stmatrix always writes. The barrier holds warps 1 to 3 until the wait returns.
-            if local_tid < cute.arch.WARP_SIZE:
-                tma_store_wait(0)
-            if w == 0:
-                warpgroup_barrier_sync(self.bar_o_stage_base, cute.arch.THREADS_PER_WARPGROUP)
-            else:
-                warpgroup_barrier_sync(self.bar_o_stage_base + 1, cute.arch.THREADS_PER_WARPGROUP)
+            if cutlass.const_expr(not self.o_in_q):
+                # The previous item's O store from this half must finish READING sO before stmatrix overwrites it. Every lane
+                # of warp 0 waits: a bulk group belongs to the lane that committed it (elect_sync's lane is implementation-
+                # defined) and a lane without one returns at once. Not under the row guard below: this item may store nothing
+                # while the previous one did, and stmatrix always writes. The barrier holds warps 1 to 3 until the wait returns.
+                if local_tid < cute.arch.WARP_SIZE:
+                    tma_store_wait(0)
+                if w == 0:
+                    warpgroup_barrier_sync(self.bar_o_stage_base, cute.arch.THREADS_PER_WARPGROUP)
+                else:
+                    warpgroup_barrier_sync(self.bar_o_stage_base + 1, cute.arch.THREADS_PER_WARPGROUP)
         if cutlass.const_expr(self.out_dtype.width == 8):
             self.store_fp8_fragment(output, sO.base.subview(w * self.o_half_offset), local_tid, sO.tma_subtile_stride_elems * self.out_dtype.bytes)
         else:
@@ -1800,13 +1800,9 @@ class SM90FusedMultiHeadAttentionForward:
                         tma_store_wait(0)
         if cutlass.const_expr(persistent and self.o_in_q):
             # O in Q: the next item's Q load overwrites this half, so Q is released here, once the store has read it,
-            # instead of in the walk. Every lane of warp 0 waits its own bulk group; the barrier holds warps 1 to 3.
+            # instead of in the walk. The Q producer needs all eight arrivals, including the two storing warps.
             if local_tid < cute.arch.WARP_SIZE:
                 tma_store_wait(0)
-            if w == 0:
-                warpgroup_barrier_sync(self.bar_o_stage_base, cute.arch.THREADS_PER_WARPGROUP)
-            else:
-                warpgroup_barrier_sync(self.bar_o_stage_base + 1, cute.arch.THREADS_PER_WARPGROUP)
             prims.bar_warp_sync(cute.arch.FULL_MASK)
             if prims.elect_sync():
                 bars.mb_tma_q_empty.arrive()
@@ -2613,7 +2609,7 @@ class SM90FusedMultiHeadAttentionForward:
 
     @cute.jit
     def walk_items(self, cta):
-        """This CTA's items in turn, each run as compute_warp_group runs its one tile, Q released in the walk.
+        """This CTA's items in turn, each run as compute_warp_group runs its one tile.
 
         The loop body calls no method of ``cta`` itself: the DSL carries every object whose method a dynamic loop calls,
         and ``cta`` holds the O tensor map, which cannot be carried. ``bars`` (frozen barrier records) can, and so can

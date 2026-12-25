@@ -429,17 +429,26 @@ def test_sm90_thd_score_outputs_masked(mask):
     _check(_LENS_Q, _LENS_KV, packed, stor, geom, mask, stats="token_major", scores="token_major")
 
 
-@pytest.mark.parametrize("multi_q", [False, True])
-def test_sm90_thd_score_outputs_keyless_rows(multi_q):
+@pytest.mark.parametrize("d", [_D, 128, 192])
+def test_sm90_thd_score_outputs_keyless_rows(d):
     """Rows without a visible key (bottom-right causal with more queries than keys, and a sequence with no keys)
     store score_max = -inf and score_sum_exp = 0, and Stats stays score_max + ln(score_sum_exp)."""
     lens_q, lens_kv = [130, 64, 7], [130, 20, 0]
     pads = {"q": [5, 0, 9], "o": [5, 0, 9], "k": [3, 11, 0], "v": [3, 11, 0], "stats": [2, 7, 0]}
     packed, stor, geom = _run_padded(
-        lens_q, lens_kv, pads, mask="causal_br", gap="nan", stats="token_major", scores="token_major", multi_q=multi_q, d_qk=128 if multi_q else None
+        lens_q,
+        lens_kv,
+        pads,
+        mask="causal_br",
+        gap="nan",
+        stats="token_major",
+        scores="token_major",
+        multi_q=d != _D,
+        d_qk=d,
+        d_v=128 if d == 192 else d,
     )
     assert torch.isneginf(_score_rows(stor["score_max"], "token_major", geom["stats"][0][1], 44)).all()
-    _check_scores(lens_q, lens_kv, packed, stor, geom, "causal_br", "token_major", "token_major", ())
+    _check(lens_q, lens_kv, packed, stor, geom, "causal_br", stats="token_major", scores="token_major")
 
 
 def test_sm90_thd_score_outputs_reporter_dims_base2_stats():
