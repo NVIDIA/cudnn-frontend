@@ -869,6 +869,28 @@ recorded.
 
 Not covered: `-latent` goldens for runtimes `812f98809d9324c5` and `d2d1094fc872ddba` (SM121) were not recorded there.
 
+### SM120 d512_paired D512 Q-slab release (2026-12-25 PT)
+
+On the `sdpa_fwd_sm120_d512_paired` D512 path (`self.tma_q`), each compute lane now consumes its register-resident Q
+fragments via `store_consumed_result` into its disjoint slot in idle `sX` before `bar_compute_sync` hands the slab to the
+K/V pipeline (Rule 11). `test_sdpa_fwd_sm120_d512_paged_release_host_only.py` adds 11 D512 paged and dense renderings
+(FP16/BF16, split 1/3, packed/unpacked, SWA+sink, noncausal, E4M3/E5M2 KV, negative `attn_scale`): `3c8bd16` fails with
+12/208 unread `LDSM.16.M88.4` loads at `BAR.SYNC.DEFER_BLOCKING 0x1, 0x100` on paged and dense D512, while the patched
+kernel reports `unread=0` on all 21 cases with identical `cuobjdump -res-usage` on `p1, p2, p4, p7, d1`.
+`test_sdpa_fwd_sm120_d512_paired_engine.py::test_d512_slab_refill_warm_stress` checks FP64 numerical accuracy and runs
+3,000 warm and 3,000 poisoned launches for dense and paged FP16/BF16 D512 on the persistent 1-CTA/SM grid (36 blocks on
+the RTX 5070 Laptop, 96 refills/launch dense and 48 refills/launch paged). `compute-sanitizer` (`memcheck`, `synccheck`,
+`racecheck`) across D512 dense (`split=1`, `split=3`, `neg=True`) and paged (`split=1 pack=True`, `split=3 pack=False`)
+reported 0 errors and 0 hazards.
+
+| GPU | Runtime | Command (from repo root) | Result |
+| --- | --- | --- | --- |
+| RTX 5070 Laptop GPU (SM120, 36 SMs) | cuDNN 9.26, Torch 2.15.0+cu132, CuTe DSL 4.8.1 (CUDA 13.4) | `pytest -m "L0 and cpu_only_test" -q test/python/sdpa/frost/test_sdpa_fwd_sm120_d512_paged_release_host_only.py` | 21 passed (`unread=0` across all D512/D576 cases; `3c8bd16` control failed 12/208 on paged and dense D512) |
+| RTX 5070 Laptop GPU (SM120, 36 SMs) | as above | `pytest -q test/python/sdpa/frost/test_sdpa_fwd_sm120_d512_paired_engine.py -k "test_d512_slab_refill_warm_stress or dims0 or 1-dtype0-dims1"` | 10 passed. All 4 stress cases matched for 3,000 warm and 3,000 poisoned launches (unsafe ring control failed 200/200). |
+
+Not covered: SM121, general batch invariance, and goldens (no golden exists for this runtime hash); the shipped persistent
+grid is 1 CTA/SM, below the test ring control's 3 CTAs/SM geometry, so the static SASS check is the primary Rule 11 proof.
+
 ### SM120 dense-Q paged-KV half forward, split KV (2026-12-18 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_prefill_split_determinism` runs the paged width harness
