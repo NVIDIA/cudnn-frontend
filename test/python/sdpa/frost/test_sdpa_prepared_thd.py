@@ -339,6 +339,30 @@ class _Recorder:
 
 @requires_pre_rubin_blackwell
 @requires_dsl
+@pytest.mark.parametrize("ql,expected", [(126, 96), (127, 112), (128, 112)])
+def test_single_q_thd_complete_tokens(ql, expected, monkeypatch):
+    """The single-Q host and binder must count the same G6 tiles as the work prefix before the resident cap."""
+    monkeypatch.delenv("FROST_THD_CLUSTERS", raising=False)
+    b, kl, hq, hk, d = 1, 512, 48, 8, 128
+    bufs = _buffers(b, ql, kl, hq, hk, d)
+    api = _compact_thd_api(bufs, b, ql, kl, hq, hk, d, cga=1, pack_gqa=True, split_kv=2)
+    assert api._k_mod.HEADS_PER_TILE == 6
+    assert api._thd_unit_envelope() * 2 == expected
+    ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device=DEV, dtype=torch.uint8)
+    recorder = _Recorder(api._thd_spec)
+    try:
+        _execute_compact_thd(api, bufs, ws)
+        torch.cuda.synchronize()
+        assert recorder.frames[0]["n_thd_units"] == min(expected, api._thd_plan().units)
+    finally:
+        recorder.restore()
+    o_ref, lse_ref = _reference(bufs, b, ql, kl, hq, hk, d)
+    torch.testing.assert_close(bufs["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(bufs["lse"], lse_ref, atol=1e-3, rtol=1e-3)
+
+
+@requires_pre_rubin_blackwell
+@requires_dsl
 def test_thd_f16_plan_is_prepared_and_binds_the_variant_pack():
     b, ql, kl, hq, hk, d = 4, 4, 64, 8, 2, 128
     g, t = _thd_graph(b, ql, kl, hq, hk, d)

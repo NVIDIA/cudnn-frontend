@@ -1960,8 +1960,11 @@ class SdpaFwdDsl(APIBase):
 
         Only the per-tensor rows have one.  Block-scaled (MXFP8) O carries its
         scaling in the SF tensors, not a scalar, so its combine casts unscaled —
-        exactly what its single-pass epilogue does.
+        exactly what its single-pass epilogue does.  The SM90 FP8 decode body
+        leaves scale_o to the combine for a half O too (its partials are FP32).
         """
+        if getattr(self, "_decode_fp8", False):
+            return self.split_kv > 1 and self._pertensor
         return self._quantized_split() and self._pertensor
 
     def _partial_torch_dtype(self) -> torch.dtype:
@@ -1971,8 +1974,8 @@ class SdpaFwdDsl(APIBase):
         on the recombined value, rather than once per split.  fp32 where the
         kernel can store its accumulator registers straight to the workspace
         (see :meth:`_fp32_partial_split`), half elsewhere."""
-        if self._fp32_partial_split() or self._bi_split():
-            # A batch-invariant split types its O port FP32 itself (no separate partial slot).
+        if self._fp32_partial_split() or self._bi_split() or (getattr(self, "_decode_fp8", False) and self.split_kv > 1):
+            # A batch-invariant split and the SM90 FP8 decode body type their O port FP32 themselves (no separate partial slot).
             return torch.float32
         # A quantized O has no half counterpart to inherit, so pick f16 -- its
         # 10-bit mantissa carries the partials more precisely than bf16's 7, and
@@ -1982,6 +1985,10 @@ class SdpaFwdDsl(APIBase):
     def _bi_split(self) -> bool:
         """A batch-invariant split plan: raw FP32 O partials and an (ms, L) Stats region twice the split-major planes."""
         return bool(getattr(self, "batch_invariant", False)) and self.split_kv > 1
+
+    def _stats_planes(self) -> int:
+        """Planes of the split Stats region: 2 for the batch-invariant split's (ms, L) and the SM90 FP8 decode split's (max, log-sum), else 1."""
+        return 2 if self._bi_split() or (getattr(self, "_decode_fp8", False) and self.split_kv > 1) else 1
 
     def _fp32_partial_split(self) -> bool:
         """Whether this launch's partials are fp32.
@@ -2046,7 +2053,7 @@ class SdpaFwdDsl(APIBase):
 
     def _split_workspace_bytes(self):
         rows = self.split_kv * self.batch_size * self.s_q_max * self.h_q
-        return ws_align(rows * self.head_dim_v * self._o_itemsize()) + ws_align(rows * 4 * (2 if self._bi_split() else 1))
+        return ws_align(rows * self.head_dim_v * self._o_itemsize()) + ws_align(rows * 4 * self._stats_planes())
 
     def _split_partials(self, workspace, device, current_stream=None):
         """The split-major (O, LSE) partial buffers, carved from the caller's
@@ -2060,7 +2067,7 @@ class SdpaFwdDsl(APIBase):
         those launches."""
         rows = self.split_kv * self.batch_size
         o_shape = (rows, self.s_q_max, self.h_q, self.head_dim_v)
-        lse_shape = (rows * (2 if self._bi_split() else 1), self.h_q, self.s_q_max)
+        lse_shape = (rows * self._stats_planes(), self.h_q, self.s_q_max)
         # NOT o_like.dtype: a quantized O is stored narrower than its partials,
         # which stay wide (fp32 on SM100, half on SM120) so the reduction runs
         # wider than the final cast.
@@ -6649,6 +6656,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         )
         selected_kernel = getattr(self, "_selected_kernel", None)
         self.flavor = selected_kernel.flavor if selected_kernel is not None else _sm90_pick_flavor(d_qk, d_v, pool, declared)
+        # The FP8 decode body (an explicit engine only): its own refusals below replace the multi-Q FP8 row's.
+        from cudnn.sdpa.fwd.kernels.sm90.decode_fp8 import contract as _decode_fp8
+
+        decode_fp8 = getattr(selected_kernel, "implementation", None) == _decode_fp8.NAME
+        self._decode_fp8 = decode_fp8
         if self._fp8 and (d_qk, d_v) == _SM90_D64_FP8 and self.tile_m in (None, 128):
             # Per-tensor FP8 D64 runs the multi-Q body on 128-byte padded rows, never the half D64 / D512 bodies.
             self.flavor = _SM90_D64_FP8
@@ -6676,7 +6688,25 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             (self.gate_desc is not None, "epilogue gate fusion (served by the SM107 d256 SDPA engines only)"),
             (self.pv_bf16 or (self._pertensor and not self._fp8), "PV BF16 or per-tensor FP8 inputs other than E4M3 / E5M2"),
             (
+                decode_fp8
+                and (
+                    not self._fp8
+                    or (d_qk, d_v) != (128, 128)
+                    or self.thd
+                    or (h_q // h_kv) * s_q > _decode_fp8.MAX_ROWS
+                    or (self.paged and not _decode_fp8.page_served(self.paged_page_size))
+                    or self.has_sink
+                    or self.batch_invariant
+                    or self.bias_desc is not None
+                    or left is not None
+                    or right not in (None, 0)
+                ),
+                f"the FP8 decode body outside per-tensor FP8 D128 dense-Q graphs of at most {_decode_fp8.MAX_ROWS} query rows per KV "
+                "head (pages of 8, 16, 32, 64 or a multiple of 128; no sink, bias, sliding window or batch invariance)",
+            ),
+            (
                 self._fp8
+                and not decode_fp8
                 and (
                     self.flavor not in _SM90_FP8_KV_TILES
                     or (d_qk, d_v) != self.flavor
@@ -6757,7 +6787,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 "an additive bias with THD, paged KV, split-KV or PackGQA",
             ),
             (
-                self.tile_m not in (None, tile_m) or self.tile_n not in (None, tile_n, *(_SM90_FP8_KV_TILES.get(self.flavor, ()) if self._fp8 else ())),
+                not decode_fp8
+                and (self.tile_m not in (None, tile_m) or self.tile_n not in (None, tile_n, *(_SM90_FP8_KV_TILES.get(self.flavor, ()) if self._fp8 else ()))),
                 f"tiles other than {tile_m}/{tile_n}" + (f" or {tile_m}/{_SM90_FP8_KV_TILES.get(self.flavor)}" if self._fp8 else ""),
             ),
             (self.cga not in (None, 1), "CGA other than 1"),
@@ -6894,6 +6925,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # The kernel specializes on the scale's sign; a literal zero stays zero.
         scale = self.scale_softmax
         scale_mode = _SM90_SCALE_ZERO if scale == 0 else _SM90_SCALE_NEGATIVE if scale < 0 else _SM90_SCALE_POSITIVE
+        self._not_implemented_error_if(decode_fp8 and scale_mode == _SM90_SCALE_NEGATIVE, "the SM90 FP8 decode body requires a positive attn_scale")
         if self.batch_invariant:
             # Score-scale overflow is outside the class, so it has no wide path and no sign-specific anchors.
             self._not_implemented_error_if(
@@ -6917,7 +6949,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         if sched is None:
             # The shared heuristic's first candidate and the sibling adapters' rule.
             sched = SCHED_NATURAL if self.thd or not self.is_causal else _causal_sched_policy(s_kv, d_qk, d_v, elem_bytes=1 if self._fp8 else 2)
-            if self._fp8:
+            if self._fp8 and not decode_fp8:
                 from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract_fp8
 
                 sched = contract_fp8.lead_sched(self.is_causal, self.thd, d_qk, s_kv, h_q, h_kv)
@@ -6938,7 +6970,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened, paged_thd=bool(self.thd and self.paged))
         )
         self._not_implemented_error_if(
-            self.pack_gqa and not (pack_whole or pack_gqa_supported(h_q, h_kv, tile_m, partial=True)),
+            self.pack_gqa and not decode_fp8 and not (pack_whole or pack_gqa_supported(h_q, h_kv, tile_m, partial=True)),
             f"SM90 {_flavor_tag(self.flavor).upper()} PackGQA requires a head ratio sharing a factor with tile_m={tile_m}",
         )
 
@@ -7180,9 +7212,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         return self._thd_workspace_layout()[1]
 
     def _prepared_quant_offset(self):
-        # THD's setup writes its metadata and tensor maps from byte 0; the quant words follow them. Dense unsplit FP8
-        # plans carve nothing else.
-        return ws_align(self._thd_workspace_layout()[1]) if self.thd else 0
+        # THD's setup writes its metadata and tensor maps from byte 0, a dense split its partials; the quant words follow
+        # them. Dense unsplit FP8 plans carve nothing else.
+        if self.thd:
+            return ws_align(self._thd_workspace_layout()[1])
+        return self._split_workspace_bytes() if self.split_kv > 1 else 0
 
     def _prepared_softmax_scale(self, scale):
         # SM90 hosts take the scale in natural units.
