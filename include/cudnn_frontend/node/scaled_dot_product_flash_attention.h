@@ -2321,79 +2321,42 @@ class UnifiedSDPABackwardNode : public SDPABackwardNodeBase<UnifiedSDPABackwardN
         return Type::SDPA_BWD;
     }
 
-    // The deterministic algorithm (and d = 256 on SM10x) is a property of the config override_heuristics_query() pins,
-    // not of the graph: the heuristics' configs for the same graph run the non-deterministic kernels.
+    // The operation's determinism attribute makes the engines offer only deterministic plans, so nothing is pinned
+    // here, except on SM90: with a dense layout the engine's default deterministic plan spills dS to a workspace that
+    // is quadratic in the sequence. CUDNN_FRONTEND_ATTN_DP_WORKSPACE_LIMIT caps it (same opt-in as the composite node),
+    // and above the cap the kv-ordered dQ reduction (STAGES = 4, workspace linear in the sequence) is asked for.
     PreferredConfigRank
     preferred_config_rank() const override final {
         return PreferredConfigRank::ONLY;
     }
 
-    // Deterministic dQ on the unified backward engine is selected through the engine's STAGES knob (the
-    // heuristics never emit it): 2 kernels (dK/dV, then dQ) on SM10x; on SM8x / SM9x / SM12x the dS workspace with a
-    // post-kernel dQ matmul (STAGES = 2), like the composite node's dP-workspace path. On SM90 the kv-ordered dQ
-    // reduction (STAGES = 4, workspace linear in the sequence) is used instead for ragged layouts (the dS workspace
-    // path is dense only) and when CUDNN_FRONTEND_ATTN_DP_WORKSPACE_LIMIT caps the dS workspace below its requirement
-    // (same opt-in as the composite node). Pins the arch's unified backward engine with its default {128,128} (SM10x) /
-    // {64,64} (SM8x / SM9x / SM12x) bprop tiles. d = 256 on SM10x is only served by the 2-CTA
-    // split kernels (three stages), so it is pinned whether or not determinism was requested (as the composite
-    // node does).
     std::pair<int64_t, std::unordered_map<KnobType_t, int64_t>>
     override_heuristics_query() const override final {
-        int32_t const sm_version = context.get_sm_version();
-        int32_t const sm_major   = sm_version / 10;
-        auto const& Q            = attributes.inputs.find(input_names::Q);
-        int64_t const d_qk       = (Q != attributes.inputs.end() && Q->second) ? Q->second->get_dim()[3] : 0;
-        if (!attributes.is_deterministic_algorithm && !(sm_major == 10 && d_qk == 256)) {
+        if (!attributes.is_deterministic_algorithm || context.get_sm_version() / 10 != 9) return {-1, {}};
+        if (attributes.outputs.count(output_names::dBias) && attributes.outputs.at(output_names::dBias))
+            return {-1, {}};
+        auto const Q                = attributes.inputs.find(input_names::Q);
+        auto const K                = attributes.inputs.find(input_names::K);
+        const char* const env_limit = get_environment("CUDNN_FRONTEND_ATTN_DP_WORKSPACE_LIMIT");
+        if (env_limit == nullptr || Q == attributes.inputs.end() || !Q->second || K == attributes.inputs.end() ||
+            !K->second) {
             return {-1, {}};
         }
-        if (sm_major == 10) {
-            // d = 256 runs the 2-CTA split kernels: dK, dV and dQ kernels (three stages).
-            int64_t const engine_id = (sm_version >= 107) ? 19 : 14;
-            return {engine_id,
-                    {{KnobType_t::TILE_M, 3},
-                     {KnobType_t::TILE_N, 2},
-                     {KnobType_t::KERNEL_CFG, 2},
-                     {KnobType_t::STREAM_K, 0},
-                     {KnobType_t::TILE_CGA_M, 0},
-                     {KnobType_t::STAGES, d_qk == 256 ? 3 : 2}}};
-        } else if (sm_major == 9) {
-            bool use_ordered_dq = false;
-            auto const& K       = attributes.inputs.find(input_names::K);
-            if (!attributes.outputs.count(output_names::dBias) || !attributes.outputs.at(output_names::dBias)) {
-                if (Q != attributes.inputs.end() && Q->second && Q->second->get_ragged_offset()) {
-                    use_ordered_dq = true;
-                } else if (const char* env_limit = get_environment("CUDNN_FRONTEND_ATTN_DP_WORKSPACE_LIMIT")) {
-                    char* end_ptr        = nullptr;
-                    int64_t const parsed = std::strtoll(env_limit, &end_ptr, 10);
-                    if (end_ptr != nullptr && *end_ptr == '\0' && parsed >= 0 && Q != attributes.inputs.end() &&
-                        Q->second && K != attributes.inputs.end() && K->second) {
-                        auto const& q_dim               = Q->second->get_dim();
-                        int64_t const padded_s_q        = ((q_dim[2] + 64 - 1) / 64) * 64;
-                        int64_t const padded_s_kv       = ((K->second->get_dim()[2] + 128 - 1) / 128) * 128;
-                        int64_t const required_ds_bytes = q_dim[0] * q_dim[1] * padded_s_q * padded_s_kv * 2;
-                        use_ordered_dq                  = required_ds_bytes > parsed;
-                    }
-                }
-            }
-            return {13,
-                    {{KnobType_t::TILE_M, 2},
-                     {KnobType_t::TILE_N, 1},
-                     {KnobType_t::KERNEL_CFG, 2},
-                     {KnobType_t::STREAM_K, 0},
-                     {KnobType_t::TILE_CGA_M, 0},
-                     {KnobType_t::STAGES, use_ordered_dq ? 4 : 2}}};
-        } else if (sm_major == 8 || sm_major == 12) {
-            // SM8x / SM12x: the SM80 variant with the dS workspace (STAGES = 2): the kernel spills dS and dQ is
-            // computed by a post-kernel matmul, so no dQ atomics.
-            return {12,
-                    {{KnobType_t::TILE_M, 2},
-                     {KnobType_t::TILE_N, 1},
-                     {KnobType_t::KERNEL_CFG, 2},
-                     {KnobType_t::STREAM_K, 0},
-                     {KnobType_t::TILE_CGA_M, 0},
-                     {KnobType_t::STAGES, 2}}};
-        }
-        return {-1, {}};
+        char* end_ptr       = nullptr;
+        int64_t const limit = std::strtoll(env_limit, &end_ptr, 10);
+        if (end_ptr == nullptr || *end_ptr != '\0' || limit < 0) return {-1, {}};
+        auto const& q_dim               = Q->second->get_dim();
+        int64_t const padded_s_q        = ((q_dim[2] + 64 - 1) / 64) * 64;
+        int64_t const padded_s_kv       = ((K->second->get_dim()[2] + 128 - 1) / 128) * 128;
+        int64_t const required_ds_bytes = q_dim[0] * q_dim[1] * padded_s_q * padded_s_kv * 2;
+        if (required_ds_bytes <= limit) return {-1, {}};
+        return {13,
+                {{KnobType_t::TILE_M, 2},
+                 {KnobType_t::TILE_N, 1},
+                 {KnobType_t::KERNEL_CFG, 2},
+                 {KnobType_t::STREAM_K, 0},
+                 {KnobType_t::TILE_CGA_M, 0},
+                 {KnobType_t::STAGES, 4}}};
     }
 
     error_t
@@ -2546,6 +2509,14 @@ class UnifiedSDPABackwardNode : public SDPABackwardNodeBase<UnifiedSDPABackwardN
                 set_tensor_desc(attributes.inputs, input_names::Seed, CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_SEED_DESC));
             CHECK_CUDNN_FRONTEND_ERROR(set_tensor_desc(
                 attributes.inputs, input_names::Offset, CUDNN_ATTR_OPERATION_SDPA_BWD_DROPOUT_OFFSET_DESC));
+        }
+
+        if (attributes.is_deterministic_algorithm) {
+            _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(unified_sdpa_bwd_operation->get_backend_descriptor(),
+                                                           CUDNN_ATTR_OPERATION_SDPA_BWD_IS_DETERMINISTIC,
+                                                           CUDNN_TYPE_BOOLEAN,
+                                                           1,
+                                                           &attributes.is_deterministic_algorithm));
         }
 
         // dBias: gradient of the additive bias in the score-modifier subgraph.
