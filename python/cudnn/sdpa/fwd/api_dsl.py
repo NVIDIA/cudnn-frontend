@@ -4624,7 +4624,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
         if not (
             self._device_cc == (10, 0)
-            and self.flavor == (512, 512)
+            and (int(self.q_desc.shape[-1]), int(self.v_desc.shape[-1])) == (512, 512)
+            # Batch rides gridDim.y (CUDA cap 65535); past it the role-split body's flat grid serves the call.
+            and int(self.q_desc.shape[0]) <= 65535
             and not (self._fp8 or self._low_bit_kv or self._mixed_fp8_kv or self.thd or self.batch_invariant)
             and self.paged
             and self.paged_page_size >= 8

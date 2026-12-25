@@ -748,6 +748,45 @@ def test_d512_decode_batch_past_grid_y(B):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize(
+    "B,H,d,served",
+    [(65535, 1, 512, True), (65536, 1, 512, False), (2, 1, 384, False), (2, 8, 512, True)],
+    ids=["b65535", "b65536", "d384", "g8"],
+)
+def test_d512_standalone_swap_ab_scope(B, H, d, served):
+    """The standalone adapter lowers onto the D512 swap-AB tile only for exact D512/V512 and batch within gridDim.y;
+    elsewhere it keeps the role-split launch and an explicit cga=1 is declined."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    _skip_unless_d512_part()
+    P = 16
+    q = torch.empty(B, 1, H, d, device="cuda", dtype=torch.float16).transpose(1, 2)
+    pool = torch.empty(B, 1, P, d, device="cuda", dtype=torch.float16)
+
+    def api(**extra):
+        a = SdpaFwdDslSm100(
+            sample_q=q,
+            sample_k=pool,
+            sample_v=pool,
+            sample_o=torch.empty_like(q),
+            seq_kv_lens_present=True,
+            paged_page_size=P,
+            paged_max_seq_len_kv=P,
+            pack_gqa=True,
+            **extra,
+        )
+        a.check_support()
+        return a
+
+    assert bool(api()._d512_swap_ab_live_columns(H)) == served
+    if served:
+        api(cga=1)
+    else:
+        with pytest.raises(ValueError, match="cga"):
+            api(cga=1)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("H", [6, 8])
 def test_d512_pinned_pack_gqa_group(H):
     """A pinned PACK_GQA=1 swap-AB record serves a KV-head group dividing the 16-row tile and is refused at admission
