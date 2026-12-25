@@ -34,7 +34,7 @@ Algorithm overview (per chunk c, tokens [cC, (c+1)C)):
   KK (register MMA) : W_kk[BT,BT] = K decay @ K inv^T;  L = Beta * tril(W_kk, -1)
   T_inv (register MMA) : T_inv = (I + L)^-1 blockwise, 4x4 diagonal blocks then the 4 -> 8 and 8 -> 16 corrections
   K*state GEMM   : KS[BT,DV] = K decay @ S_prev    (key applied to state)
-  U GEMM         : U[BT,DV]  = T_inv @ Y,  Y = Beta * (V - KS) (BF16: fp32 residual and Beta multiply, then one Y rounding)
+  U GEMM         : U[BT,DV]  = T_inv @ Y,  Y = Beta * (V - KS) (fp32 residual and Beta multiply, then one Y rounding)
   KV update GEMM : S_upd[DK,DV] = K restore^T @ U   (state update, BT contraction, left then right key half)
 
   Epilogue:
@@ -1354,10 +1354,10 @@ def compute1_warp_group(
     """CG1 warp-group role (warps 8-11): persistent scheduler loop staging the
     value-side TMEM operands and storing the checkpoint/final states.
 
-    Rebuild Y with forward's precision rule: BF16 projection subtraction and
-    beta scaling stay FP32 until packing; FP16 retains packed arithmetic.
-    State-mode and identity-seeded M paths use the same rule without changing
-    checkpoint representation, projection waits or Y publication barriers.
+    Rebuild Y with forward's precision rule: projection subtraction and beta
+    scaling stay FP32 until packing for both BF16 and FP16. State-mode and
+    identity-seeded M paths use the same rule without changing checkpoint
+    representation, projection waits or Y publication barriers.
     """
     nvvm.setmaxregister(
         cfg.num_regs_compute_group_1,

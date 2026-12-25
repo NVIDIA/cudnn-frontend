@@ -822,7 +822,7 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
 
 
 @pytest.mark.L0
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device, settled_records):
     import init_order_schedules as sched
 

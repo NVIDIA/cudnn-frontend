@@ -23,6 +23,7 @@ from cudnn.sdpa.fwd.kernels.sm100.d256_f16_contract import LOOKAHEAD, SWAP_AB
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import contract as swap_ab
 from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import contract as single_q
 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab import contract as fp8_swap_ab
+from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_swap_ab.contract import NAME as FP8_SWAP_AB_SM107
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
 pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
@@ -107,10 +108,12 @@ def test_knob_is_a_public_zero_one_knob_that_an_unset_record_does_not_carry():
 
 
 def test_only_the_split_decode_rows_carry_the_form():
-    """The capability domain: the D256 swap-AB, D128 single-Q and D128 FP8 swap-AB rows have True, and every other row declines a
-    request with the same reason."""
+    """The capability domain: the D256 swap-AB, D128 single-Q, D128 FP8 swap-AB (SM100 and SM107) and batch-invariant swap-AB
+    rows have True, and every other row declines a request with the same reason."""
+    from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_swap_ab.contract import NAME as RUBIN_FP8_SWAP_AB
+
     with_form = {s.name for s in engines.ENGINE_SPECS if True in s.capabilities.cluster_reduces}
-    assert with_form == {SWAP_AB, single_q.NAME, fp8_swap_ab.NAME}
+    assert with_form == {SWAP_AB, single_q.NAME, fp8_swap_ab.NAME, RUBIN_FP8_SWAP_AB, "sdpa_fwd_sm100_bi_swap", "sdpa_fwd_sm107_bi_swap"}
     assert all(False in s.capabilities.cluster_reduces for s in engines.ENGINE_SPECS)
     request = SdpaFwdKnobs(split_kv=4, cluster_reduce=True)
     for spec in engines.ENGINE_SPECS:
@@ -123,7 +126,7 @@ def test_only_the_split_decode_rows_carry_the_form():
     [
         ({}, dict(split_kv=1), "needs 2 to 8 KV chunks"),
         ({}, dict(split_kv=16), "needs 2 to 8 KV chunks"),
-        ({}, dict(split_kv=2, tile_m=32), "16-column D256 swap-AB rendering"),
+        ({}, dict(split_kv=2, tile_m=32), "16-column D256 and the paged D128"),
         (dict(cc=(10, 3)), dict(split_kv=8), "verified on compute capability 10.0 only"),
         (dict(has_stats_log2=True), dict(split_kv=4), "does not carry a sink, base-2 Stats"),
     ],
@@ -146,7 +149,8 @@ def test_row_declines_a_request_outside_the_form(overrides, knobs, reason):
         (dict(gated=True), "does not carry"),
         (dict(o_matches_qkv=False), "does not carry"),
         (dict(use_pdl=True), "programmatic-dependent-launch"),
-        (dict(d_shape=(128, 128)), "16-column D256"),
+        (dict(d_shape=(192, 192)), "16-column D256"),
+        (dict(d_shape=(128, 128), tile=32), "16-column D256"),
         (dict(split_kv=9), "2 to 8"),
         (dict(q_rows=17), "one token unit per head group"),
         (dict(d_v=200), "multiples of 32"),
@@ -156,6 +160,7 @@ def test_row_declines_a_request_outside_the_form(overrides, knobs, reason):
 def test_contract_predicate_rows(kwargs, reason):
     base = dict(device_cc=(10, 0), d_shape=(256, 256), tile=16, split_kv=8)
     assert swap_ab.cluster_reduce_decline(**base) is None
+    assert swap_ab.cluster_reduce_decline(**{**base, "d_shape": (128, 128), "d_v": 128}) is None
     assert all(swap_ab.cluster_reduce_decline(**{**base, "split_kv": s}) is None for s in range(2, 9))
     assert swap_ab.cluster_reduce_decline(**{**base, "q_rows": 16}) is None
     assert all(swap_ab.cluster_reduce_decline(**{**base, "d_v": d}) is None for d in (160, 192, 224, 256))
@@ -815,6 +820,62 @@ def test_d128_rule_follows_the_recorded_rows(monkeypatch):
         assert all(not k.cluster_reduce for name, k in _plans(d128_facts(*cell[:4], heads=cell[4])) if name == single_q.NAME), cell
 
 
+# --- the half D128 swap-AB tile (paged, eight or sixteen live columns) -------------------------------------------------
+
+
+def d128_swap_facts(b=1, s_kv=4096, sm=148, cc=(10, 0), heads=(16, 2), **overrides):
+    """A paged D128 bf16 decode graph that lowers onto the swap-AB tile (S_q x G <= 16)."""
+    base = dict(
+        b=b,
+        h_q=heads[0],
+        h_kv=heads[1],
+        s_q=1,
+        s_kv=s_kv,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.BFLOAT16,
+        device_cc=cc,
+        device_sm_count=sm,
+        padded=True,
+        has_paged_kv=True,
+        page_size=16,
+    )
+    return SdpaGraphFacts(**dict(base, **overrides))
+
+
+@pytest.mark.parametrize("heads", [(16, 2), (32, 8), (16, 1)], ids=["g8", "g4", "g16-live16"])
+def test_d128_swap_ab_rule_follows_the_recorded_rows(monkeypatch, heads):
+    """A packed D128 swap-AB set at a row's unit count (batch x KV head) is marked, one unit more is not; the part's other
+    compute capability and a removed row keep the two launches."""
+    knobs = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True)
+    for (sm, split), units in heur.FUSED_D128_SWAP_AB_UNIT_BOUND.items():
+        k = dataclasses.replace(knobs, split_kv=split)
+        per_batch = heads[1]
+        sel = [heur.fused_selected(d128_swap_facts(b, sm=sm, heads=heads), k) for b in (1, units // per_batch, units // per_batch + 1)]
+        assert sel == [True, True, False], (sm, split, sel)
+        assert not heur.fused_selected(d128_swap_facts(1, sm=sm, heads=heads, cc=(10, 3)), k)
+        assert not heur.fused_selected(d128_swap_facts(1, sm=sm, heads=heads), dataclasses.replace(k, pack_gqa=False))
+    monkeypatch.setattr(heur, "FUSED_D128_SWAP_AB_UNIT_BOUND", {})
+    assert not heur.fused_selected(d128_swap_facts(1, heads=heads), dataclasses.replace(knobs, split_kv=4))
+
+
+def test_d128_swap_ab_default_plan_marks_inside_the_rows_only():
+    """The ranked list marks a D128 swap-AB set only at a split and unit count of a recorded row, and the marked set is one
+    the row admits."""
+    caps = SPECS[SWAP_AB].capabilities
+    marked = 0
+    for heads in ((16, 2), (32, 8), (16, 1)):
+        for b in (1, 2, 4, 8, 16, 32, 64, 128):
+            for s_kv in (1024, 2048, 8192, 32768):
+                f = d128_swap_facts(b, s_kv=s_kv, heads=heads)
+                for name, k in _plans(f):
+                    if name == SWAP_AB and k.cluster_reduce:
+                        assert engines.mismatch(caps, f, k) is None, (heads, b, s_kv, k)
+                        assert f.b * f.h_kv <= heur.FUSED_D128_SWAP_AB_UNIT_BOUND[(148, k.split_kv)], (heads, b, s_kv, k)
+                        marked += 1
+    assert marked
+
+
 # --- the D128 FP8 swap-AB tile ----------------------------------------------------------------------------------------
 
 
@@ -847,23 +908,22 @@ def _fp8_request(**knobs):
 @pytest.mark.parametrize(
     "kwargs,reason",
     [
-        (dict(device_cc=(10, 3)), "verified on compute capability 10.0 only"),
+        (dict(device_cc=(10, 9)), "verified on compute capability 10.0, 10.3 and 10.7 only"),
         (dict(d_shape=(64, 64)), "D128 FP8 swap-AB rendering"),
-        (dict(split_kv=1), "2 to 8"),
-        (dict(split_kv=9), "2 to 8"),
-        (dict(q_rows=9), "one token unit per head group"),
+        (dict(split_kv=1), "2 to 16"),
+        (dict(split_kv=17), "2 to 16"),
         (dict(d_v=80), "multiples of 32"),
         (dict(thd=True), "does not carry"),
         (dict(has_sink=True), "does not carry"),
         (dict(stats_log2=True), "does not carry"),
         (dict(half_o=False), "does not carry"),
         (dict(has_amax=True), "does not carry"),
-        (dict(use_pdl=True), "programmatic-dependent-launch"),
+        (dict(q_tile=64), "64-row decode body"),
     ],
 )
 def test_fp8_contract_predicate_rows(kwargs, reason):
-    base = dict(device_cc=(10, 0), d_shape=(128, 128), split_kv=2, q_rows=8, live_columns=8, d_v=128)
-    assert all(fp8_swap_ab.cluster_reduce_decline(**{**base, "split_kv": s}) is None for s in range(2, 9))
+    base = dict(device_cc=(10, 0), d_shape=(128, 128), split_kv=2, d_v=128)
+    assert all(fp8_swap_ab.cluster_reduce_decline(**{**base, "split_kv": s}) is None for s in range(2, 17))
     assert all(fp8_swap_ab.cluster_reduce_decline(**{**base, "d_v": d}) is None for d in (32, 64, 96, 128))
     assert reason in fp8_swap_ab.cluster_reduce_decline(**{**base, **kwargs})
 
@@ -871,14 +931,15 @@ def test_fp8_contract_predicate_rows(kwargs, reason):
 @pytest.mark.parametrize(
     "overrides,knobs,reason",
     [
-        ({}, dict(split_kv=1), "2 to 8"),
-        ({}, dict(split_kv=16), "2 to 8"),
+        ({}, dict(split_kv=1), "2 to 16"),
+        ({}, dict(split_kv=32), "2 to 16"),
         (dict(amax_o_t=object()), {}, "does not carry"),
         (dict(dtype_o=cudnn.data_type.FP8_E4M3), {}, "does not carry"),
         (dict(has_stats_log2=True), {}, "does not carry"),
         (dict(has_sink=True), {}, "does not carry"),
+        (dict(b=64, s_q=5), dict(tile_m=64), "64-row decode body"),
     ],
-    ids=["unsplit", "split16", "amax", "fp8-out", "log2-stats", "sink"],
+    ids=["unsplit", "split32", "amax", "fp8-out", "log2-stats", "sink", "body64"],
 )
 def test_fp8_row_declines_a_request_outside_the_form(overrides, knobs, reason):
     caps = SPECS[fp8_swap_ab.NAME].capabilities
@@ -891,7 +952,7 @@ def test_fp8_row_declines_a_request_outside_the_form(overrides, knobs, reason):
 
 def test_fp8_row_admits_an_explicit_record_of_the_form():
     caps = SPECS[fp8_swap_ab.NAME].capabilities
-    for split in range(2, 9):
+    for split in range(2, 17):
         assert engines.mismatch(caps, fp8_facts(), _fp8_request(split_kv=split)) is None
 
 
@@ -920,10 +981,10 @@ def test_fp8_rule_marks_only_admitted_sets_and_keeps_their_split(monkeypatch):
         for name, knobs in plans:
             if knobs.cluster_reduce and name == fp8_swap_ab.NAME:
                 assert engines.mismatch(caps, f, knobs) is None, cell
-                assert 0 < f.b * f.h_kv <= heur.FUSED_FP8_SWAP_AB_UNIT_BOUND[(f.device_sm_count, knobs.split_kv)], cell
+                assert 0 < f.b * f.h_kv <= heur.FUSED_FP8_SWAP_AB_UNIT_BOUND[((10, 0), f.device_sm_count, knobs.split_kv, knobs.tile_m or 16)], cell
                 seen.add((f.device_sm_count, knobs.split_kv))
                 marked[cell] = plans
-    assert seen and all(sm == 148 for sm, _ in seen), seen
+    assert {sm for sm, _ in seen} == {148, 152}, seen
     monkeypatch.setattr(heur, "fused_selected", lambda *_: False)
     for cell, plans in marked.items():
         cleared = [(name, dataclasses.replace(k, cluster_reduce=None)) for name, k in plans]
@@ -933,13 +994,20 @@ def test_fp8_rule_marks_only_admitted_sets_and_keeps_their_split(monkeypatch):
 def test_fp8_rule_follows_the_recorded_rows(monkeypatch):
     """A set at a row's unit count is marked, one unit more is not; another part, an Amax output or a removed row keeps the two
     launches."""
-    for (sm, split), units in heur.FUSED_FP8_SWAP_AB_UNIT_BOUND.items():
+    for (line, sm, split, cols), units in heur.FUSED_FP8_SWAP_AB_UNIT_BOUND.items():
+        if cols != 16:
+            continue  # the 32-column rows serve 17-32 packed rows, which fp8_facts does not build
         k = _fp8_request(split_kv=split, cluster_reduce=None)
-        sel = [heur.fused_selected(fp8_facts(b=b, device_sm_count=sm), k, fp8_swap_ab.NAME) for b in (1, units, units + 1)]
-        assert sel == [True, True, False], (sm, split)
-        assert not heur.fused_selected(fp8_facts(b=1, device_sm_count=152), k, fp8_swap_ab.NAME)
-        assert not heur.fused_selected(fp8_facts(b=1, cc=(10, 3), device_sm_count=sm), k, fp8_swap_ab.NAME)
-        assert not heur.fused_selected(fp8_facts(b=1, device_sm_count=sm, amax_o_t=object()), k, fp8_swap_ab.NAME)
+        name = fp8_swap_ab.NAME if line == (10, 0) else FP8_SWAP_AB_SM107
+        sel = [heur.fused_selected(fp8_facts(b=b, cc=line, device_sm_count=sm), k, name) for b in (1, units, units + 1)]
+        assert sel == [True, True, False], (line, sm, split)
+        assert not heur.fused_selected(fp8_facts(b=1, cc=line, device_sm_count=132), k, name)
+        assert not heur.fused_selected(fp8_facts(b=1, cc=(10, 9), device_sm_count=sm), k, name)
+        assert not heur.fused_selected(fp8_facts(b=1, cc=line, device_sm_count=sm, amax_o_t=object()), k, name)
+        # The other line's rows do not apply at this SM count.
+        other = (10, 7) if line == (10, 0) else (10, 0)
+        if (other, sm, split, cols) not in heur.FUSED_FP8_SWAP_AB_UNIT_BOUND:
+            assert not heur.fused_selected(fp8_facts(b=1, cc=other, device_sm_count=sm), k, FP8_SWAP_AB_SM107 if other == (10, 7) else fp8_swap_ab.NAME)
     monkeypatch.setattr(heur, "FUSED_FP8_SWAP_AB_UNIT_BOUND", {})
     for cell in FP8_GRID[::7]:
         assert all(not k.cluster_reduce for name, k in _plans(_fp8_grid_facts(*cell)) if name == fp8_swap_ab.NAME), cell

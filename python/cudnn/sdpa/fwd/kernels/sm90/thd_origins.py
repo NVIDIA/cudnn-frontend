@@ -19,7 +19,6 @@ from typing import Optional
 
 import cutlass
 import cutlass.cute as cute
-from cutlass._mlir.dialects import arith
 from cutlass.base_dsl.typing import Pointer
 from cutlass.experimental import primitives as nvvm
 from cutlass.experimental.cuda import tensor_map as tmap
@@ -27,10 +26,10 @@ from cutlass.experimental.cuda import tensor_map as tmap
 from cudnn.frost.tile_dsl.barrier import launch_dependent_grids
 from cudnn.frost.tile_dsl.thd import (
     TENSOR_MAP_QWORDS,
-    THD_REMAP_OFF,
     THD_SETUP_THREADS,
     set_tensor_map_bit21,
     thd_port_origin,
+    write_thd_batch_remap,
     write_thd_meta,
     write_thd_prefix_warp,
     write_thd_small_batch_meta,
@@ -59,35 +58,6 @@ def write_clamped_origins(
     for b in cutlass.range(tid, n_batch, nthreads, unroll=1):
         v = (cutlass.Int64(Pointer(ro_p + b, dtype=ro.element_type).load()) * cutlass.Int64(mult)) // ts
         Pointer(org_p + b, dtype=cutlass.Int64).store(cute.math.min(cute.math.max(v, cutlass.Int64(0)), cap))
-
-
-@cute.jit
-def write_thd_batch_remap_smem(meta, n_batch: cutlass.Int32, tid: cutlass.Int32, nthreads: cutlass.Int32, lens_smem) -> None:
-    """Rank sequences by descending KV length, caching up to ``THD_SETUP_THREADS`` lengths in shared memory."""
-    if n_batch <= cutlass.Int32(THD_SETUP_THREADS):
-        if tid < n_batch:
-            lens_smem[tid] = cutlass.Int32(meta[tid])
-        cute.arch.barrier()
-        if tid < n_batch:
-            len_i = cutlass.Int32(lens_smem[tid])
-            rank = cutlass.Int32(0)
-            for j in cutlass.range(0, n_batch, 1, unroll=1):
-                len_j = cutlass.Int32(lens_smem[j])
-                outranks = (len_j > len_i) | ((len_j == len_i) & (j < tid))
-                rank = rank + cutlass.Int32(arith.select(outranks.ir_value(), cutlass.Int32(1).ir_value(), cutlass.Int32(0).ir_value()))
-            meta[THD_REMAP_OFF(n_batch) + rank] = tid
-    else:
-        remap0 = THD_REMAP_OFF(n_batch)
-        i = tid
-        while i < n_batch:
-            len_i = cutlass.Int32(meta[i])
-            rank = cutlass.Int32(0)
-            for j in cutlass.range(0, n_batch, 1, unroll=1):
-                len_j = cutlass.Int32(meta[j])
-                outranks = (len_j > len_i) | ((len_j == len_i) & (j < i))
-                rank = rank + cutlass.Int32(arith.select(outranks.ir_value(), cutlass.Int32(1).ir_value(), cutlass.Int32(0).ir_value()))
-            meta[remap0 + rank] = i
-            i = i + nthreads
 
 
 @cute.jit
@@ -193,7 +163,6 @@ def build_thd_origin_setup_kernel(
             launch_dependent_grids()
     warp, lane = tid // 32, tid % 32
     maps_smem = cutlass.Array(cutlass.Int64, (THD_SETUP_THREADS // 32) * TENSOR_MAP_QWORDS, alignment=128, space=cutlass.AddressSpace.smem)
-    lens_smem = cutlass.Array(cutlass.Int32, THD_SETUP_THREADS, alignment=16, space=cutlass.AddressSpace.smem)
     kv_compact_smem = cutlass.Array(cutlass.Int32, THD_SETUP_THREADS // 32, alignment=16, space=cutlass.AddressSpace.smem)
     slot_smem = maps_smem.data_ptr() + warp * cutlass.Int32(TENSOR_MAP_QWORDS)
     meta = cutlass.make_array_view(meta_t)
@@ -227,7 +196,7 @@ def build_thd_origin_setup_kernel(
     if cutlass.const_expr(schedule is not None):
         heads, rows, grid = schedule
         if not small_sched:
-            write_thd_batch_remap_smem(meta, n_batch, tid, cutlass.Int32(THD_SETUP_THREADS), lens_smem)
+            write_thd_batch_remap(meta, n_batch, tid, cutlass.Int32(THD_SETUP_THREADS), rank_by_kv=True)
             cute.arch.barrier()
             write_thd_work_prefix(meta, n_batch, heads, rows, grid, tid, 1)
     if cutlass.const_expr(single_kv_tile > 0 and not paged_kv):

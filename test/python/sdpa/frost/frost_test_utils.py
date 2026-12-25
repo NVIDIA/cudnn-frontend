@@ -300,11 +300,11 @@ def mxfp8_engine_name(arch, d_qk, d_v) -> str:
     return sm120_owner(f"sdpa_fwd_prefill_{arch}_mxfp8", d_qk, d_v) if arch == "sm120" else f"sdpa_fwd_prefill_{arch}_mxfp8"
 
 
-def sm80_owner(d_qk, d_v):
-    """The SM80 forward engine that serves these head dims (legality only, no ranking)."""
+def sm80_owner(d_qk, d_v, paged=False):
+    """The SM80 forward engine that serves these head dims over dense or paged KV (legality only, no ranking)."""
     from cudnn.sdpa.fwd.kernels.sm80 import half_flavor_contract as half
 
-    return half.implementation_for(d_qk, d_v) or half.LEGACY_ROW
+    return half.implementation_for(d_qk, d_v, bool(paged)) or half.LEGACY_ROW
 
 
 def sm120_owner(row, d_qk, d_v, tile_m=None):

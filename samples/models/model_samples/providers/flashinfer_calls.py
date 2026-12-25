@@ -578,8 +578,8 @@ class MmFp4Block(LibraryBlock):
     #: library's kernel where a reference chain serves that block: the chain's block scales come row by row, and bringing
     #: them into the layout is this block's own launch -- PyTorch's (``_operand``, ``weights.tile_scales``).  So the census
     #: of a call (``kernels_in``) is the library's kernel alone behind a kernel on the stored formats -- the decode step's
-    #: pair -- and also PyTorch's launches behind a chain: the gate / up of a prompt pass above the entry's rows, the
-    #: head's quantise of a pass of several sequences
+    #: pair, at every row count of a prompt pass -- and also PyTorch's launches behind a chain: a gate / up that a
+    #: selection puts on its chain, the head's quantise of a pass of several sequences
     operand_block = "mlp.gate_up"
     layout_kernels = (Kernel("pytorch", "PyTorch"),)
 

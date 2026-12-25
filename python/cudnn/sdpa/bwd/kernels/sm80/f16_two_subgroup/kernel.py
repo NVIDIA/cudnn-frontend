@@ -30,6 +30,8 @@ for dQ's A operand).
 CTA end (the CTA owns its KV slice → no atomics).  ``dQ`` is ``atomicAdd``-ed
 into a FP32 GMEM accumulator (every KV-tile contributes to every Q-row's dQ);
 a separate cast kernel (:func:`_cast_kernel`) narrows ``dQ_acc`` → FP16/BF16.
+Without ``sDQ`` (wide heads), full dense q-tiles write ``dQ_acc`` tile-major
+(:func:`dq_acc_tile_major`) and :func:`_unpermute_dq_kernel` casts it instead.
 
 dQ atomicAdd is **COALESCED via SMEM staging** (``sDQ``): the dQ MMA C-fragment
 scatters across 8 rows per warp → 8 L2 sectors per atomic request (NCU).  Staging
@@ -122,7 +124,20 @@ from cudnn.sdpa.bwd.config_sm80 import LLAMA_CFG as _LLAMA_CFG  # noqa: E402
 _LOG2E = 1.4426950408889634
 _ELEM_BYTES = 2
 _COPY_ELEMS = 8  # 16-byte cp.async chunk (8 fp16)
-_PERSIST_KV_MAX_CHUNKS = 16  # 16 chunks (d <= 256); wider heads stream sK/sV instead of persisting a_persist
+# Head dims above 128 stream the BMM1 A operand from sK/sV: persisting it next to the dK/dV accumulator spills.
+_PERSIST_KV_MAX_CHUNKS = 8
+
+
+def dq_acc_tile_major(dq_smem_coalesce: bool, has_rope: bool, gate_q: bool) -> bool:
+    """Whether the direct-atomic dQ path writes ``dQ_acc`` tile-major.
+
+    Each (batch, head, q-tile, column split) then owns one contiguous ``tile_q * d_qk / grad_dim_splits``
+    block filled thread-major: the thread's j-th dQ fragment element goes to slot ``j * threads + tidx``,
+    so a warp's atomics cover 128 contiguous bytes. ``_unpermute_dq_kernel`` restores row-major order.
+    Gated q-tiles (partial, padded or packed) keep the row-major scatter.
+    """
+    return not (dq_smem_coalesce or has_rope or gate_q)
+
 
 # Scheduler policy (compile-time).  The bprop parallel axis is the KV-tile; under
 # causal the lowest kv-tile is the heaviest (most q-iters after the causal
@@ -632,7 +647,7 @@ def _bprop_kernel(
     # Built once and reused every Q-iter when it fits the register budget.
     # For wide head dims (A_CHUNKS > _PERSIST_KV_MAX_CHUNKS), sK/sV remain intact
     # in SMEM across the Q-loop and BMM1 streams A on demand instead of holding
-    # 128+ registers live.
+    # A_CHUNKS*4 registers live.
     A_CHUNKS = DQK_CHUNKS if cutlass.const_expr(DQK_CHUNKS >= DV_CHUNKS) else DV_CHUNKS
     PERSIST_KV = A_CHUNKS <= _PERSIST_KV_MAX_CHUNKS
     a_row = lane % 16
@@ -676,6 +691,7 @@ def _bprop_kernel(
     DQ_N_STRIPS = DQ_N // DQ_STRIP_N
     DQ_STRIP_FRAGS = DQ_STRIP_N // 8
     dq_acc = cutlass.Array(cutlass.Float32, DQ_M_BLOCKS * DQ_STRIP_FRAGS * 4, alignment=16, space=cutlass.AddressSpace.rmem)
+    DQ_TILE_MAJOR = cutlass.const_expr(dq_acc_tile_major(dq_smem_coalesce, has_rope, GATE_Q))
 
     sg_d_base = grad_col_idx * cutlass.Int32(GRAD_DQK) + sg_id * cutlass.Int32(DQ_N)  # dQ d-col base for this sub-group
     # Q/dO row-gate bound (per-seq under THD) + packed seq origin for the GMEM
@@ -1107,6 +1123,12 @@ def _bprop_kernel(
                 _dq_sem_wait(sem_ptr, relay_turn)
             nvvm.barrier_cta_sync()
 
+        if cutlass.const_expr(DQ_TILE_MAJOR):
+            dq_tile_ptr = dQ_view.data_ptr() + (
+                ((cutlass.Int64(batch) * cutlass.Int64(H) + cutlass.Int64(head)) * cutlass.Int64(SQ) + cutlass.Int64(q_base)) * cutlass.Int64(d_qk)
+                + cutlass.Int64(grad_col_idx * cutlass.Int32(tile_q * GRAD_DQK) + tidx)
+            )
+
         adst_hoisted = None
         if cutlass.const_expr(DQ_N_STRIPS > 1 and KV_CHUNKS == 1):
             adst_hoisted = [None] * (DQ_M_BLOCKS * 4)
@@ -1172,6 +1194,13 @@ def _bprop_kernel(
                         v_bot = cutlass.Vector.from_elements((dq_acc[dq_off + 2], dq_acc[dq_off + 3]), cutlass.Float32)
                         Pointer(sDQ.subview(_sdq_off(q_row_g, dq_col, d_qk)).data_ptr(), dtype=cutlass.Float32).store(v_top, alignment=8)
                         Pointer(sDQ.subview(_sdq_off(q_row_g8, dq_col, d_qk)).data_ptr(), dtype=cutlass.Float32).store(v_bot, alignment=8)
+            elif cutlass.const_expr(DQ_TILE_MAJOR):
+                # Slot j = (global n-frag * DQ_M_BLOCKS + mb) * 4 + element, independent of the strip width.
+                strip_ptr = dq_tile_ptr + strip_idx * cutlass.Int32(DQ_STRIP_FRAGS * DQ_M_BLOCKS * 4 * threads)
+                for nf in cutlass.range_constexpr(DQ_STRIP_FRAGS):
+                    for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
+                        for e in cutlass.range_constexpr(4):
+                            _atomic_add_f32(strip_ptr + cutlass.Int32(((nf * DQ_M_BLOCKS + mb) * 4 + e) * threads), dq_acc[(mb * DQ_STRIP_FRAGS + nf) * 4 + e])
             else:
                 # DIRECT scattered atomicAdd from the dq_acc C-frag (no sDQ).
                 for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
@@ -1396,7 +1425,7 @@ def _bprop_kernel(
                     Pointer((dK_view.data_ptr() + base_bot), dtype=cutlass.Int32).store(_kb, alignment=4)
 
 
-_bprop_kernel.set_name_prefix("cudnn")
+_bprop_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
@@ -1660,6 +1689,61 @@ def _cast_kernel(
 
 
 _cast_kernel.set_name_prefix("cudnn")
+
+
+@cute.kernel
+def _unpermute_dq_kernel(
+    dQ_acc: cute.Tensor,  # tile-major fp32 scratch, see dq_acc_tile_major
+    dQ_out: cute.Tensor,  # [B, SQ, H, D_QK] io_dtype
+    io_dtype: cutlass.Constexpr,
+    d_qk: cutlass.Constexpr[int],
+    tile_q: cutlass.Constexpr[int],
+    warps_per_sg: cutlass.Constexpr[int],
+    grad_dim_splits: cutlass.Constexpr[int],
+):
+    # One CTA per (q-tile, column split, head, batch), with the main kernel's thread count:
+    # thread tidx reads back exactly the slots it wrote there, coalesced.
+    GRAD_DQK = d_qk // grad_dim_splits
+    DQ_N = GRAD_DQK // 2
+    M_STRIDE = warps_per_sg * 16
+    DQ_M_BLOCKS = tile_q // M_STRIDE
+    threads = 2 * warps_per_sg * 32
+    bx, head, batch = cute.arch.block_idx()
+    tidx, _, _ = cute.arch.thread_idx()
+    q_tile = bx // grad_dim_splits
+    grad_col_idx = bx % grad_dim_splits
+    SQ = dQ_out.shape[1]
+    H = dQ_out.shape[2]
+    warp_idx = tidx // 32
+    lane = tidx % 32
+    sg_id = warp_idx // warps_per_sg
+    warp_local = warp_idx % warps_per_sg
+    src = cutlass.make_array_view(dQ_acc).data_ptr() + (
+        ((cutlass.Int64(batch) * cutlass.Int64(H) + cutlass.Int64(head)) * cutlass.Int64(SQ) + cutlass.Int64(q_tile * cutlass.Int32(tile_q)))
+        * cutlass.Int64(d_qk)
+        + cutlass.Int64(grad_col_idx * cutlass.Int32(tile_q * GRAD_DQK) + tidx)
+    )
+    dst = cutlass.make_array_view(dQ_out).data_ptr()
+    col0 = grad_col_idx * cutlass.Int32(GRAD_DQK) + sg_id * cutlass.Int32(DQ_N) + cutlass.Int32(2) * (lane % 4)
+    for mb in cutlass.range_constexpr(DQ_M_BLOCKS):
+        row = q_tile * cutlass.Int32(tile_q) + cutlass.Int32(mb * M_STRIDE) + warp_local * 16 + lane // 4
+        out_t = (
+            cutlass.Int64(batch) * cutlass.Int64(dQ_out.stride[0])
+            + cutlass.Int64(row) * cutlass.Int64(dQ_out.stride[1])
+            + cutlass.Int64(head) * cutlass.Int64(dQ_out.stride[2])
+        )
+        out_b = out_t + cutlass.Int64(8) * cutlass.Int64(dQ_out.stride[1])
+        for nf in cutlass.range_constexpr(DQ_N // 8):
+            j = (nf * DQ_M_BLOCKS + mb) * 4
+            v = [Pointer(src + cutlass.Int32((j + e) * threads), dtype=cutlass.Float32).load() for e in range(4)]
+            col = col0 + cutlass.Int32(nf * 8)
+            # d_qk is the flavor envelope; the caller's head dim may be narrower.
+            if col < cutlass.Int32(dQ_out.shape[3]):
+                Pointer(dst + out_t + col, dtype=cutlass.Int32).store(fp32_to_fp16(v[0], v[1], dtype=io_dtype), alignment=4)
+                Pointer(dst + out_b + col, dtype=cutlass.Int32).store(fp32_to_fp16(v[2], v[3], dtype=io_dtype), alignment=4)
+
+
+_unpermute_dq_kernel.set_name_prefix("cudnn")
 
 
 # THD variant: the dQ cast writes the CALLER's packed dQ directly -- only the
@@ -2047,6 +2131,23 @@ def _cast_host(
 ):
     n_blocks = (n_vecs + 255) // 256
     _cast_kernel(dQ_acc, dQ_out, io_dtype, n_vecs).launch(grid=(n_blocks, 1, 1), block=(256, 1, 1), stream=stream)
+
+
+@cute.jit
+def _unpermute_dq_host(
+    dQ_acc: cute.Tensor,
+    dQ_out: cute.Tensor,
+    io_dtype: cutlass.Constexpr,
+    d_qk: cutlass.Constexpr[int],
+    tile_q: cutlass.Constexpr[int],
+    warps_per_sg: cutlass.Constexpr[int],
+    grad_dim_splits: cutlass.Constexpr[int],
+    stream: cuda.CUstream,
+):
+    grid = ((dQ_out.shape[1] // tile_q) * grad_dim_splits, dQ_out.shape[2], dQ_out.shape[0])
+    _unpermute_dq_kernel(dQ_acc, dQ_out, io_dtype, d_qk, tile_q, warps_per_sg, grad_dim_splits).launch(
+        grid=grid, block=(2 * warps_per_sg * 32, 1, 1), stream=stream
+    )
 
 
 @cute.jit
