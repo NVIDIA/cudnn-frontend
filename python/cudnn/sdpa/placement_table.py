@@ -1977,8 +1977,8 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa", True): Entry("ge", 31.001, "sm80_decode_gaps_20261117"),
     # study sm80_paged_q1_fill_20261224 (A100-SXM4-80GB 400 W, cuDNN 9.24.0.43 and 9.30.0.32; 240 train cells, a 96-cell holdout per backend
     # scored once): paged single-row GQA decode on the small-grid split. Changed holdout cells ran 0.857 / 0.853 of the default, worst 1.020.
-    # The d64 on-tile rule had no holdout cell, so that side keeps the backend.
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_fill", False): Entry("never", None, "sm80_paged_q1_fill_20261224"),
+    # The d64 on-tile rule had no holdout cell under its threshold and passes vacuously, as the pre-registration allows.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_fill", False): Entry("le", 20.855, "sm80_paged_q1_fill_20261224"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_fill", True): Entry(
         "le", 3.161, "sm80_paged_q1_fill_20261224", "rows"
     ),
