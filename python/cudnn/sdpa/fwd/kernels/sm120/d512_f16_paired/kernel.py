@@ -91,6 +91,7 @@ import cutlass
 import cutlass.experimental.cuda as cuda
 import cutlass.cute as cute
 
+from cutlass.cute.arch.nvvm_wrappers import inline_ptx
 from cutlass.experimental import primitives as prims
 from cudnn.frost.tile_dsl.constants import MASK_SWA
 from cudnn.frost.tile_dsl.mask import swa_first_page
@@ -632,6 +633,19 @@ class SM120FusedMultiHeadAttentionForward:
                     alignment=16,
                 )
         return q_regs
+
+    @cute.jit
+    def store_consumed_result(self, values, count: cutlass.Constexpr[int], scratch):
+        """Consume every register-resident Q fragment before handing the slab to K/V (Rule 11).
+
+        Each compute lane writes one word to its disjoint slot in ``sX``, which is idle until
+        ``exchange_partial_s`` overwrites it during the first KV tile. The volatile store
+        prevents the compiler from hoisting ``bar_compute_sync`` above the Q ``ldmatrix`` reads.
+        """
+        word = cutlass.Int32(0)
+        for i in cutlass.range_constexpr(count):
+            word = word + values[i].bitcast(cutlass.Int32)
+        inline_ptx("st.volatile.shared.b32 [{$r0}], {$r1};", read_only_args=[scratch, word])
 
     @cute.jit
     def negate_q_frags(self, basic_params: SimpleNamespace, q_regs: cutlass.Array):
@@ -1605,6 +1619,11 @@ class SM120FusedMultiHeadAttentionForward:
             q_regs = self.load_q_frags_from_smem(basic_params, sKV)
             if cutlass.const_expr(PARAMS.negate_scores):  # attn_scale < 0; the host passes |attn_scale| (#1435)
                 self.negate_q_frags(basic_params, q_regs)
+            self.store_consumed_result(
+                q_regs,
+                self.q_reg_frags * 4,
+                basic_params.sX.data_ptr() + (basic_params.compute_warp_idx * 32 + basic_params.lane),
+            )
             prims.barrier_cta_sync(self.bar_compute_sync, thread_count=self.threads_compute)
 
         # The load warps issue the first K/V tile's loads; compute_one_kv_tile
