@@ -661,10 +661,13 @@ def _lean_accumulate_ref(G, lse_base, lse_step, o_row_base, o_step, s_last, n_sp
     if cutlass.const_expr(sink_logit is not None):
         all_dead, m_safe, sink_term = _fold_sink(m, sink_logit)
     t_ref = zero
+    x_v = []
     if cutlass.const_expr(lse_planes == 2):
+        # Each split's exponent once (-inf when dead); the weights reuse it against the row's largest.
         t = neg_inf
         for s in range(G):
-            t = cute.math.max(t, _live_exponent(lse_v[s], lo_v[s], m_safe, (lse_v[s] > neg_inf) & (cutlass.Int32(s) < n_splits)))
+            x_v.append(_live_exponent(lse_v[s], lo_v[s], m_safe, (lse_v[s] > neg_inf) & (cutlass.Int32(s) < n_splits)))
+            t = cute.math.max(t, x_v[s])
         t_ref = _exponent_ref(t)
     acc0 = zero
     acc1 = zero
@@ -672,11 +675,14 @@ def _lean_accumulate_ref(G, lse_base, lse_step, o_row_base, o_step, s_last, n_sp
     acc3 = zero
     den = sink_term
     for s in range(G):
-        lse_s = lse_v[s]
         v = o_v[s]
-        live = (lse_s > neg_inf) & (cutlass.Int32(s) < n_splits)
-        e = _split_weight(lse_s, lo_v[s], m_safe, lse_planes, t_ref)
-        w = cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
+        if cutlass.const_expr(lse_planes == 2):
+            w = cute.math.exp2(x_v[s] - t_ref, fastmath=True)
+        else:
+            lse_s = lse_v[s]
+            live = (lse_s > neg_inf) & (cutlass.Int32(s) < n_splits)
+            e = _split_weight(lse_s, lo_v[s], m_safe, lse_planes)
+            w = cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
         # A finite LSE can still underflow to zero weight; 0 * NaN is not zero.
         live = w > zero
         v0 = cutlass.Float32(arith.select(live.ir_value(), cutlass.Float32(v[0]).ir_value(), zero.ir_value()))
