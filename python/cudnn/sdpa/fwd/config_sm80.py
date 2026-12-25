@@ -106,7 +106,8 @@ def default_tile_m(d_qk: int, d_v: int, s_q: int, thd: bool, pack_g: int = 1, un
     region. Sixteen rows per warp either way. ``pack_g`` (appended) is the PackGQA group: wide heads take
     WIDE_PACKED_TILE from WIDE_PACKED_MIN_ROWS packed rows. Given ``ctas_per_wave(tile_m, tile_n)`` (appended) and
     ``units`` = batch x KV heads x KV split, they keep it only while its waves stay within WIDE_PACKED_WAVE_RATIO of the
-    32 x 16 tile's.
+    32 x 16 tile's. A packed THD envelope of at most 64 rows (``s_q * pack_g``) at D64 / D128 fills one 64-row tile instead
+    of half a 128-row one.
     """
     rows = s_q * pack_g
     if not thd and (d_qk > 256 or d_v > 256) and rows >= WIDE_PACKED_MIN_ROWS:
@@ -115,6 +116,8 @@ def default_tile_m(d_qk: int, d_v: int, s_q: int, thd: bool, pack_g: int = 1, un
         waves = {m: -(-units * -(-rows // m) // max(1, ctas_per_wave(m, n))) for m, n in (WIDE_PACKED_TILE, (32, 16))}
         if waves[WIDE_PACKED_TILE[0]] <= WIDE_PACKED_WAVE_RATIO * waves[32]:
             return WIDE_PACKED_TILE[0]
+    if thd and pack_g > 1 and d_qk == d_v and d_qk <= 128 and rows <= 64:
+        return 64
     short_d256 = not thd and d_qk == d_v == 256 and s_q <= 128
     if short_d256 or (not thd and ((d_qk == d_v == 128 and s_q <= 128) or (d_qk == 192 and d_v == 128 and s_q <= 64))):
         return 64
@@ -221,7 +224,7 @@ class TemplateParams:
     has_bias: bool = False
     bias_is_fp32: bool = False
     has_rope: bool = False
-    # Packed varlen (wrapper-only today; the engine row declares thd=False).
+    # Packed varlen Q/K/V/O with cumulative lengths.
     thd_varlen: bool = False
     # Tile-scheduler policy, in the SHARED frost vocabulary
     # (tile_dsl.constants.SCHED_*; the kernel's grid mapping interprets
@@ -271,12 +274,10 @@ def kernel_scale(scale: float) -> float:
 def validate_params(p: TemplateParams) -> None:
     """Raising validator — a failure here means the capability row or the
     adapter lied about what this template can serve (README Rule 2)."""
-    if p.pack_g < 1 or (p.pack_g > 1 and p.thd_varlen):
-        raise ValueError("sm80: PackGQA requires a positive head group and dense Q")
+    if p.pack_g < 1:
+        raise ValueError("sm80: PackGQA requires a positive head group")
     if not 1 <= p.split_kv <= 65535:
         raise ValueError("sm80: split_kv must be in [1, 65535]")
-    if p.split_kv > 1 and p.thd_varlen:
-        raise ValueError("sm80: split-KV currently requires dense Q")
     if p.cu_seq_q_lens and (p.thd_varlen or not p.has_seq_q_lens):
         raise ValueError("sm80: dense cumulative Q lengths require the dense Q-length operand")
     if p.cu_seq_kv_lens and (p.thd_varlen or not p.has_seq_kv_lens):

@@ -15,7 +15,9 @@ import cudnn
 from cudnn.sdpa import placement_table as pt
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.cpu_only_test
+# Host-side and arch-independent. The owner lane is the sm100 GPU lane, which every placement change runs;
+# GPU lanes deselect cpu_only_test, so that marker would leave this to the separately gated CPU lane.
+pytestmark = pytest.mark.host_only(100)
 
 ROW = "sdpa_fwd_prefill_sm100"
 
@@ -126,6 +128,31 @@ def test_unmeasured_features_never_reach_the_table(monkeypatch, feature):
     _install(monkeypatch, {pt.class_key(ROW, _facts()): pt.Entry("always", None, "synthetic")})
     assert pt.lookup(ROW, _facts()) is True
     assert pt.lookup(ROW, _facts(**feature)) is None
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("tail", [0, 1], ids=["aligned", "off-tile"])
+def test_sm103_underfilled_thd_gqa_does_not_borrow_the_prefill_entry(monkeypatch, tail):
+    """Changing just the cache can leave query tiles unchanged while taking a graph outside the transfer."""
+
+    def graph(q, kv, **over):
+        cfg = dict(b=1, h_q=12, h_kv=4, d_qk=128, d_v=128, thd=True, has_paged_kv=False, s_q=q, s_kv=kv - tail, device_cc=(10, 3), device_sm_count=148)
+        return _facts(**dict(cfg, **over))
+
+    source = graph(512, 1024, device_cc=(10, 0))
+    monkeypatch.setattr(pt, "PART_TRANSFERS", {(10, 3): ((10, 0), frozenset({"synthetic"}))})
+    _install(monkeypatch, {pt.class_key(ROW, source): pt.Entry("always", None, "synthetic")})
+    short, long = graph(512, 1024), graph(512, 32768)
+    assert pt.log2_tiles(short) == pt.log2_tiles(long)
+    assert pt.lookup(ROW, short) is True
+    assert pt.lookup(ROW, long) is None
+    assert pt.lookup(ROW, graph(5, 32768)) is None
+    assert pt.lookup(ROW, graph(512, 32768, device_cc=(10, 0))) is True
+    assert pt.lookup(ROW, graph(512, 32768, device_sm_count=152)) is True
+    # At the same query size the longer cache can justify the backend at a higher launch count.
+    assert pt.lookup(ROW, graph(768, 4608, h_q=20)) is True
+    assert pt.lookup(ROW, graph(768, 12288, h_q=20)) is None
+    assert pt.lookup(ROW, graph(824, 12288, h_q=20)) is True
 
 
 @pytest.mark.L0

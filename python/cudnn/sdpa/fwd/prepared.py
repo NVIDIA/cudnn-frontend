@@ -1087,6 +1087,10 @@ class DenseLaunchSpec:
         "split",
         "fp32_partial",
         "bi_split",
+        # A split whose kernel types its O port FP32 itself (no separate partial slot): the native binder sizes the partials so.
+        "fp32_o_port",
+        # Planes of the split Stats region (2: the batch-invariant (ms, L) or the FP8 decode (max, log-sum)): the native binder sizes it so.
+        "stats_planes",
         "bi_om_bytes",
         "bi_om_lock_words",
         "fused_split",
@@ -1216,6 +1220,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
         s.expect["k"] = s.expect["v"] = "uint8"
     if s.split > 1:  # the main kernel writes the split-major partial slabs, in the partial dtype
         s.expect["o"] = str(api._partial_torch_dtype()).split(".")[-1]
+    s.fp32_o_port = s.split > 1 and not s.fp32_partial and s.expect["o"] == "float32"
+    s.stats_planes = int(getattr(api, "_stats_planes", lambda: 1)()) if s.split > 1 else 1
     if s.quant is not None and s.quant.block_output is not None and s.quant.block_output.pack == 2:
         s.expect["o"] = "uint8"
     s.elem_bytes = {n: _buffers.DTYPE_ITEMSIZE[t] for n, t in s.expect.items()}
@@ -1351,6 +1357,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 # Every admitted split sink is folded once over sink-free partials.
                 has_sink=bool(s.has_sink),
                 has_q_lens=s.combine_q_lens,
+                **({"lse_planes": s.stats_planes} if s.stats_planes != 1 else {}),
             )
             fn = positional_entry(owner)
             if fn is None:
@@ -2083,7 +2090,7 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         lse_ptr, lse_strides = _dense_lse(spec, facts.get("lse"), batch, spec.s_q_max, required=combine.has_stats)
     if spec.quant is None:
         # A batch-invariant split reserves two FP32 Stats planes (m, l) per partial row, as the native binder does.
-        workspace_end = workspace_ptr + combine.lse_offset + combine.lse.numel * (8 if getattr(spec, "bi_split", False) else 4)
+        workspace_end = workspace_ptr + combine.lse_offset + combine.lse.numel * 4 * getattr(spec, "stats_planes", 2 if getattr(spec, "bi_split", False) else 1)
         for name, fact in facts.items():
             if _fact_overlaps(fact, workspace_ptr, workspace_end):
                 raise ValueError(f"cudnn.sdpa: split workspace overlaps {name}")

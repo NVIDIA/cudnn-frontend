@@ -591,11 +591,11 @@ def test_d128_thd_guard_includes_the_last_prefix_element(arch, role):
 
 
 @pytest.mark.cpu_only_test
-@pytest.mark.parametrize("engine", ["sm80", "sm100", "sm107_d512"])
+@pytest.mark.parametrize("engine", ["sm80", "sm100", "sm107_d512", "sm120"])
 @pytest.mark.parametrize("pair", [("dq", "dk"), ("dq", "dv"), ("dk", "dv")])
 @pytest.mark.parametrize("raw_storage", [False, True])
 def test_native_gradient_overlap_rejected_before_entry(engine, pair, raw_storage):
-    spec, _, facts, geometry, frames = _fixture("sm80" if engine == "sm80" else "sm100", features=False)
+    spec, _, facts, geometry, frames = _fixture("sm100" if engine == "sm107_d512" else engine, features=False)
     spec = replace(spec, name="sdpa_bwd_" + engine)
     spec = replace(spec, native_binding=True)
     prep.execute(spec, facts, _WORKSPACE, 17, raw_storage=raw_storage, geometry=geometry)
@@ -611,14 +611,32 @@ def test_native_gradient_overlap_rejected_before_entry(engine, pair, raw_storage
 
 
 @pytest.mark.cpu_only_test
-@pytest.mark.parametrize("engine", ["sm80", "sm100", "sm107_d512"])
+@pytest.mark.parametrize("pair", [("dq", "dsink"), ("dk", "dsink"), ("dv", "dsink"), ("dq", "dbias"), ("dk", "dbias"), ("dv", "dbias"), ("dsink", "dbias")])
+@pytest.mark.parametrize("raw_storage", [False, True])
+def test_sm120_aux_output_overlap_rejected_before_entry(pair, raw_storage):
+    spec, _, facts, geometry, frames = _fixture("sm120", features=True)
+    spec = replace(spec, native_binding=True)
+    prep.execute(spec, facts, _WORKSPACE, 17, raw_storage=raw_storage, geometry=geometry)
+    first, second = pair
+    for shift in (0, 4):
+        bad = dict(facts)
+        bad[second] = bad[second]._replace(ptr=bad[first].ptr + shift)
+        with pytest.raises(ValueError, match=first + " overlaps " + second):
+            prep.execute(spec, bad, _WORKSPACE, 17, raw_storage=raw_storage, geometry=geometry)
+    assert len(frames) == 1, "overlapping auxiliary outputs must be rejected before any launch"
+    prep.execute(spec, facts, _WORKSPACE, 29, raw_storage=raw_storage, geometry=geometry)
+    assert len(frames) == 2
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("engine", ["sm80", "sm100", "sm107_d512", "sm120"])
 @pytest.mark.parametrize("strides", [(96, 48, 16, 1), (192, 16, 64, 1), (256, 64, 16, 1), (176, 80, 24, 1), (128, 56, 24, 1), (160, 80, 24, 1)])
 @pytest.mark.parametrize("second_layout", [None, ((2, 2, 3, 8), (176, 80, 24, 1)), ((2, 2, 3, 16), (176, 80, 24, 1))])
 @pytest.mark.parametrize("pair", [("dq", "dk"), ("dq", "dv"), ("dk", "dv")])
 def test_native_shared_gradient_storage_matches_address_oracle(engine, strides, second_layout, pair):
     from itertools import product
 
-    spec, _, facts, _, frames = _fixture("sm80" if engine == "sm80" else "sm100", features=False)
+    spec, _, facts, _, frames = _fixture("sm100" if engine == "sm107_d512" else engine, features=False)
     spec = replace(spec, name="sdpa_bwd_" + engine)
     shape = (2, 2, 3, 8)
     addresses = []
@@ -649,6 +667,29 @@ def test_native_shared_gradient_storage_matches_address_oracle(engine, strides, 
             frame = prep.bind(spec, current, _WORKSPACE, 17)
             assert frame[spec.roles.index(second)] == current[second].ptr
     assert not frames
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("offset", [252, 256, 280, 284, 288])
+def test_sm120_dsink_at_padded_dq_boundary(offset):
+    # Each BF16 row uses 256 of 288 bytes. Extra batch padding reduces the stride GCD
+    # to 32 bytes, so only the exact address walk can prove separation.
+    spec, _, facts, _, frames = _fixture("sm120", features=True)
+    shape, strides = (2, 2, 128, 128), (36896, 18432, 144, 1)
+    span = 1 + sum((n - 1) * st for n, st in zip(shape, strides))
+    ops = list(spec.operands)
+    i = spec.roles.index("dq")
+    ops[i] = replace(ops[i], shape=shape, strides=strides, span=span)
+    spec = replace(spec, operands=tuple(ops), native_binding=True)
+    facts["dq"] = facts["dq"]._replace(shape=shape, strides=strides, span=span)
+    facts["dsink"] = facts["dsink"]._replace(ptr=facts["dq"].ptr + offset)
+    if 256 <= offset and offset + 8 <= 288:
+        prep.execute(spec, facts, _WORKSPACE, 17, raw_storage=True)
+        assert len(frames) == 1
+    else:
+        with pytest.raises(ValueError, match="dq overlaps dsink"):
+            prep.execute(spec, facts, _WORKSPACE, 17, raw_storage=True)
+        assert not frames
 
 
 @pytest.mark.cpu_only_test
