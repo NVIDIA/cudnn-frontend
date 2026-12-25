@@ -74,8 +74,8 @@ class TestGDP(LinearAttentionDeterminism):
     @pytest.mark.L0
     def test_call_invariant_open_chunk(self):
         """``open_chunk`` slots (BF16, K = 128, V = 64, three steps, fprop; the backward is unsupported): five sequences
-        fed in three packed calls that leave them inside chunks and blocks return, in four executions from fresh slots,
-        the bytes of the one ``call_invariant`` call over the batch."""
+        fed in four packed calls return the bytes of a single ``call_invariant`` call over the batch.
+        The second call advances every sequence by one token to exercise the step kernel between prefill calls."""
         samples = sequences(self.variant, (65, 17, 3, 192, 22), key_dim=128)
         lengths = [sample["q"].shape[0] for sample in samples]
         n = samples[0]["k"].shape[0] // lengths[0]
@@ -87,7 +87,7 @@ class TestGDP(LinearAttentionDeterminism):
             pool[indices.long()] = torch.cat([sample["initial_state"] for sample in samples])
             chunk = torch.zeros(6, size, dtype=torch.uint8, device="cuda")
             done, outs = [0] * len(samples), [[] for _ in samples]
-            for upto in ([21, 17, 1, 100, 0], [64, 17, 2, 129, 22], lengths):
+            for upto in ([20, 16, 0, 99, 0], [21, 17, 1, 100, 1], [64, 17, 2, 129, 22], lengths):
                 spans = list(zip(done, upto))
                 rows = (("q", 1), ("k", n), ("v", n), ("g", 1), ("beta", n))
                 piece = [torch.cat([s[name][a * r : b * r] for s, (a, b) in zip(samples, spans)]) for name, r in rows]

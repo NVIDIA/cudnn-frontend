@@ -4761,7 +4761,9 @@ def test_gdp_call_invariant_state_pool_matches_functional(backend):
     indices = torch.tensor([3, 0, 4], dtype=torch.int32, device="cuda")
     pool = torch.zeros(5, case.HO, case.V, case.K, device="cuda")
     pool[indices.long()] = state
-    o_pool, _ = step_fwd(case, pool, call_invariant=True, state_indices=indices)
+    version = pool._version
+    o_pool, pooled_state = step_fwd(case, pool, call_invariant=True, state_indices=indices)
+    assert pooled_state is pool and pool._version > version
     assert gdp_forward_engines() == [STEP_PLAN, STEP_PLAN]
     assert_bitwise("pool o", o_pool, o)
     assert_bitwise("pool rows", pool[indices.long()], final_state)

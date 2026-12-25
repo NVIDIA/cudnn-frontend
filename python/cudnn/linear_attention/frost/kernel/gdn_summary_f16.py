@@ -113,6 +113,7 @@ from ..common.state_io import (
 from ..common.tail import gate_body
 from ..common.piece_chain import ANCHOR_HI, fp32_row_address
 from ..common.host import get_dtype, family_slots
+from ..common.residual import gdn_residual_operand
 
 RCP_LN2 = 1.4426950408889634  # 1/ln(2): natural-log gates -> the kernel's log2 domain
 from cudnn.frost.tile_dsl.barrier import (
@@ -1081,12 +1082,16 @@ def chain_warp_group(
                         k_state_vec = k_state_vecs[half]
                         for j in cutlass.range_constexpr(16):
                             s0, s1 = fmul2(k_state_vec[2 * j], k_state_vec[2 * j + 1], cumprod_vals[2 * j], cumprod_vals[2 * j + 1])
-                            k_state_pack = fp32_to_fp16(s0, s1, dtype=cfg.io_dtype)
                             if cutlass.const_expr(is_h):
-                                v_frag[half][j] = sub_f16x2(v_frag[half][j], k_state_pack, cfg.io_dtype)
+                                if cutlass.const_expr(cfg.call_invariant_rows):
+                                    # Match the packed residual in gdn_prefill_f16 and gdp_step_f16.
+                                    k_state_word = fp32_to_fp16(s0, s1, dtype=cfg.io_dtype)
+                                    v_frag[half][j] = sub_f16x2(v_frag[half][j], k_state_word, cfg.io_dtype)
+                                else:
+                                    v_frag[half][j] = gdn_residual_operand(v_frag[half][j], s0, s1, dtype=cfg.io_dtype)
                             else:
                                 # chain M: V = 0, cumprod_vals hold -cumprod
-                                v_frag[half][j] = k_state_pack
+                                v_frag[half][j] = fp32_to_fp16(s0, s1, dtype=cfg.io_dtype)
                 for half in cutlass.range_constexpr(row_halves):
                     nvvm.tcgen05_st(
                         "16x128b",
@@ -1870,6 +1875,7 @@ class GdnSummaryCfg:
     seq_seeds: bool = False
     seq_slots: bool = False
     slot_carry: bool = False
+    call_invariant_rows: bool = False
     scheduler_stages: int = CFG.SMEM_SCHEDULER_STAGES
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
@@ -1937,6 +1943,7 @@ def build_cfg(
     seq_seeds: bool = False,
     seq_slots: bool = False,
     slot_carry: bool = False,
+    call_invariant_rows: bool = False,
 ) -> GdnSummaryCfg:
     """Build the per-compile ``GdnSummaryCfg`` (io_dtype in {Float16, BFloat16}; acc is always Float32).  ``tiles_per_head`` > 1
     runs every gate head as ``tiles_per_head`` tiles of ``d_v`` value columns of H each; with a square state every tile also
@@ -1962,6 +1969,7 @@ def build_cfg(
         seq_seeds=bool(seq_seeds),
         seq_slots=bool(seq_slots),
         slot_carry=bool(slot_carry),
+        call_invariant_rows=bool(call_invariant_rows),
         log_gate=log_gate,
         safe_gate=safe_gate,
         d_k=d_k,

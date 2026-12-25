@@ -829,8 +829,7 @@ def gdp_fwd(
     )
 
 
-@torch.library.custom_op("cudnn::gated_delta_product_fwd_overwrite_state", mutates_args=("initial_state", "open_chunk"))
-def gdp_fwd_overwrite_state(
+def _run_gdp_fwd_overwrite_state(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -899,6 +898,45 @@ def gdp_fwd_overwrite_state(
         num_accepted_tokens=num_accepted_tokens,
     )
     return o, state_checkpoints
+
+
+gdp_fwd_overwrite_state = torch.library.custom_op(
+    "cudnn::gated_delta_product_fwd_overwrite_state", _run_gdp_fwd_overwrite_state, mutates_args=("initial_state", "open_chunk")
+)
+
+
+# PyTorch drops trailing default arguments before its ADInplaceOrView handler
+# indexes each mutable input. Without slots, only the state is a mutable input.
+@torch.library.custom_op("cudnn::gated_delta_product_fwd_state_only", mutates_args=("initial_state",))
+def gdp_fwd_state_only(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    num_householder: int,
+    scale: float,
+    initial_state: torch.Tensor,
+    use_qk_l2norm_in_kernel: bool = False,
+    batch_invariant: bool = False,
+    use_beta_sigmoid_in_kernel: bool = False,
+    allow_neg_eigval: bool = False,
+    safe_gate: bool = False,
+    gate_domain: str = "log",
+    a_log: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
+    checkpoint_every_n_tokens: int = 0,
+    checkpoint_dtype: Optional[torch.dtype] = None,
+    plan_name: Optional[str] = None,
+    state_indices: Optional[torch.Tensor] = None,
+    output_final_state: bool = True,
+    context: Optional[torch.Tensor] = None,
+    checkpoint_after_block: bool = False,
+    qk_l2norm_eps: Optional[float] = None,
+    call_invariant: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    return _run_gdp_fwd_overwrite_state(**locals())
 
 
 @torch.library.custom_op("cudnn::gated_delta_product_fwd_train_states", mutates_args=("train_states",))
@@ -1060,6 +1098,7 @@ def gdp_fwd_fake(
     return o, final, state_checkpoints, composed, context_out
 
 
+@gdp_fwd_state_only.register_fake
 @gdp_fwd_overwrite_state.register_fake
 def gdp_fwd_overwrite_state_fake(
     q,
@@ -1906,6 +1945,10 @@ def gated_delta_product(
     aligned outer strides); ``dk`` / ``dv`` / ``dbeta`` come back in the
     input's shape.
 
+    For BF16, ``gdp_frost`` forms the state-update residual
+    ``V - K_decay @ S`` in FP32 before rounding it once, including when
+    backward regenerates it. FP16 retains packed residual arithmetic.
+
     ``num_householder == 1`` is exactly ``gated_delta_net``.  Dtypes are
     kernel-native and strict (callers convert).  ``g`` is float32, bfloat16
     or float16 and ``dG`` comes back in the same dtype.  ``beta`` and
@@ -2124,7 +2167,12 @@ def gated_delta_product(
             positions = device_positions(positions, state_indices, cu_seqlens, q.shape[0], q.device, long_rows and stepped, long_rows)
             if q.shape[0] == 0:
                 return q.new_empty(0, max(q.shape[1], v.shape[-2]), v.shape[-1]), initial_state
-        o, state_checkpoints = torch.ops.cudnn.gated_delta_product_fwd_overwrite_state(
+            overwrite = torch.ops.cudnn.gated_delta_product_fwd_overwrite_state
+            slot_args = dict(open_chunk=open_chunk, positions=positions, num_accepted_tokens=num_accepted_tokens)
+        else:
+            overwrite = torch.ops.cudnn.gated_delta_product_fwd_state_only
+            slot_args = {}
+        o, state_checkpoints = overwrite(
             q,
             k,
             v,
@@ -2151,9 +2199,7 @@ def gated_delta_product(
             checkpoint_after_block=bool(checkpoint_after_block),
             qk_l2norm_eps=qk_l2norm_eps,
             call_invariant=bool(call_invariant),
-            open_chunk=open_chunk,
-            positions=positions if open_chunk is not None else None,
-            num_accepted_tokens=num_accepted_tokens,
+            **slot_args,
         )
         if open_chunk is not None:
             return o, initial_state
@@ -2929,6 +2975,9 @@ def gated_delta_product_summary(
     semantics match :func:`gated_delta_product` (k ``[total_tokens * n, HK, K]``, v ``[total_tokens * n, HV, V]``, beta
     ``[total_tokens * n, HO]`` on the expanded timeline or their token-major forms ``[total_tokens, n, ...]``, ``n =
     num_householder``; g ``[total_tokens, HO]`` and cu_seqlens ``[N+1]`` at the real tokens); ``initial_state`` is float32.
+
+    For BF16, ``gdp_summary_frost`` forms the state-update residual for ``H``
+    in FP32 before rounding it once, matching ``gdp_frost``.
 
     Args:
         use_beta_sigmoid_in_kernel: apply ``sigmoid(beta)`` in the kernel; ``beta`` then holds raw logits.
