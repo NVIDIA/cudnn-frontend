@@ -4264,6 +4264,8 @@ SM107_PAGED_D64_SPLIT_MAX_B = 16
 SM107_PAGED_D64_SPLIT_Q = (16, 1024)
 SM107_PAGED_D64_SPLIT_KV = (2048, 131072)
 SM107_PAGED_D64_SPLIT_PAGES = (16, 64)
+# A one-tile D64 GQA chunk the budgets above leave unsplit splits on this many waves of SMs (study rubin_d64_one_tile_split_20261223).
+SM107_PAGED_D64_ONE_TILE_SPLIT_WAVES = 3
 
 
 def _sm100_paged_d128_max_b(facts) -> int:
@@ -4353,28 +4355,12 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         splits, pack = sm100_paged_d128_split_class(facts)
         # A group the tile does not divide splits packed, or unpacked within one Q tile (past it the unpacked split trailed).
         return (splits, pack) if pack or 128 % (facts.h_q // facts.h_kv) == 0 or facts.s_q <= 128 else (1, False)
-    # Rubin budget from the same declared packed-token capacity bound as Blackwell.
-    # Never read runtime sequence lengths here.
-    kv_tiles = _ceil_div(facts.s_kv, 128)
-    sm_count = facts.device_sm_count or 128
-    choices = []
-    for pack in (False, True):
-        group = facts.h_q // facts.h_kv if pack else 1
-        units = _d128_thd_split_units(facts, group)
-        if not units:
-            continue
-        # Keep four KV tiles per partition to amortize setup/combine. Past one Q tile the declared capacity
-        # overstates mixed-length GQA units, so those chunks get a two-wave budget; MHA / group 2 keep one wave.
-        prefill_gqa = facts.h_q // facts.h_kv >= 4 and min(facts.s_q, facts.max_total_seq_len_q or facts.s_q) > 128
-        waves = SM107_PAGED_PREFILL_SPLIT_WAVES if prefill_gqa and not first_wave else 1
-        budget = min(16, max(1, waves * sm_count // units), max(1, kv_tiles // 4))
-        loop_tiles = _ceil_div(kv_tiles, budget)
-        splits = _ceil_div(kv_tiles, loop_tiles)
-        if splits > 1:
-            work = _ceil_div(units * splits, sm_count) * loop_tiles
-            # Equal loop work prefers fewer partials, then fewer physical CTAs, then the packed grid: the declaration bounds
-            # the live tokens from above, and packed tiles shrink with them while unpacked ones keep a tile per head.
-            choices.append((work, splits, units, not pack, pack))
+    # Past one Q tile the declared capacity overstates mixed-length GQA units, so those chunks get a two-wave budget;
+    # MHA / group 2 keep one wave.
+    kv_tiles, sm_count = _ceil_div(facts.s_kv, 128), facts.device_sm_count or 128
+    one_tile = min(facts.s_q, facts.max_total_seq_len_q or facts.s_q) <= 128
+    prefill_gqa = facts.h_q // facts.h_kv >= 4 and not one_tile
+    choices = _sm107_paged_split_choices(facts, SM107_PAGED_PREFILL_SPLIT_WAVES if prefill_gqa and not first_wave else 1)
     if choices:
         work, splits, units, _, pack = min(choices)
         if (facts.d_qk, facts.d_v) == (128, 128) and facts.s_kv <= SM107_PAGED_SPLIT_WAVE_MAX_KV and units * splits > sm_count:
@@ -4386,8 +4372,38 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     if caps.sm_lo == 107 and facts.b <= 4 and facts.s_q <= 128 and 8192 <= facts.s_kv <= SM107_PAGED_ONE_TILE_EXTRA_WAVE_MAX_KV:
         # Preserve first-wave choices. One-tile queries can use more waves;
         # longer queries can already use an efficient backend prefill tile.
-        return _d128_thd_split_wave_choice(facts)
+        splits, pack = _d128_thd_split_wave_choice(facts)
+        if splits > 1:
+            return splits, pack
+    if one_tile and not first_wave and (facts.d_qk, facts.d_v) == (64, 64):
+        # Left unsplit, a one-tile D64 GQA chunk runs the multi-Q tile, which trails the split single-Q plan.
+        choices = _sm107_paged_split_choices(facts, SM107_PAGED_D64_ONE_TILE_SPLIT_WAVES)
+        if choices:
+            _, splits, _, _, pack = min(choices)
+            return splits, pack
     return 1, False
+
+
+def _sm107_paged_split_choices(facts, waves: int):
+    """Rubin (loop work, splits, units, unpacked, pack) per grid that splits within ``waves`` waves of SMs.
+
+    The budget comes from the same declared packed-token capacity bound as Blackwell; never read runtime sequence lengths
+    here. A partition keeps four KV tiles to amortize setup and combine. Equal loop work prefers fewer partials, then
+    fewer physical CTAs, then the packed grid: the declaration bounds the live tokens from above, and packed tiles shrink
+    with them while unpacked ones keep a tile per head."""
+    kv_tiles = _ceil_div(facts.s_kv, 128)
+    sm_count = facts.device_sm_count or 128
+    choices = []
+    for pack in (False, True):
+        units = _d128_thd_split_units(facts, facts.h_q // facts.h_kv if pack else 1)
+        if not units:
+            continue
+        budget = min(16, max(1, waves * sm_count // units), max(1, kv_tiles // 4))
+        loop_tiles = _ceil_div(kv_tiles, budget)
+        splits = _ceil_div(kv_tiles, loop_tiles)
+        if splits > 1:
+            choices.append((_ceil_div(units * splits, sm_count) * loop_tiles, splits, units, not pack, pack))
+    return choices
 
 
 THD_D192_SPLIT_MAX_HEADS = 64  # nonpaged THD d192 x 128 MHA splits up to this many heads,
