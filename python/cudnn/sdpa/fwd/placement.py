@@ -629,7 +629,7 @@ since been measured to lead (2026-11-17, below). FlashInfer's exact declarations
 transferred to cc 10.3 with the full squares below.
 
 SM100 paged bf16 d128 GQA prefixes (2026-11-12, ``_sm100_paged_d128_prefix``): on cc 10.0 / 10.3, FlashInfer's exact paged declaration
-(no total-Q capacity) with S_q < S_kv LEADs at b 1-64, 1 <= S_q <= 2048 (1-15 below), S_kv to 131072, page 16 / 64, GQA 4 / 8 / 16, causal
+(no total-Q capacity) with S_q < S_kv LEADs at b 1-64, 1 <= S_q <= 2048 (1-15 below), S_kv to 131072, page 16 / 32 / 64 / 128, GQA 4 / 8 / 16, causal
 bottom-right, head-major in-page K. Study sm100_paged_d128_prefill_20261112 (B200 1000 W, FlashInfer's paged wrapper, recorded
 facts) timed 250 frozen cells at cuDNN 9.30.0.4 and 9.24.0.43: FROST's first plan (packed, unsplit cga2) ran 0.04-1.08 of the
 backend's first plan on prefixes, while tiny squares (Q = KV = 16-128) trail 1.3-2.0x and keep their rules. The 150 prefix
@@ -638,6 +638,11 @@ scored once per version, came to 0.68 / 0.62 on its 39 changed cells, worst 1.04
 at both versions (223 changed cells, worst 1.09).
 S_kv 65537-131072 (study sm100_paged_d128_prefix_kv131k_20261112, 120 train + 40 holdout cells on B200 and B300 at both
 versions): the changed cells came to 0.66-0.83 of the measured default, worst 1.03.
+Pages 32 and 128 (study sm100_paged_d128_prefix_pages_20261223, pre-registered; B200 1000 W / GB300, cuDNN 9.30.0.32, recorded
+facts, THD Q with an exact total-Q declaration): of the sets (16, 64), (16, 32, 64) and (16, 32, 64, 128), 252 lattice cells (heads
+32/8 / 64/8 / 32/4 / 64/4, S_q 16-1024, b 1-64, S_kv 4K-128K) chose the widest at 1.014 of the best measured plan (geomean; 1.782
+before). A seeded holdout off the lattice (heads 40/8 / 48/8 / 24/4 / 16/2 / 64/16 / 28/4, b 2-48, S_q 24-640), scored once: its 67 changed
+cells came to 0.421 of the measured default, worst 1.056.
 A declared total-Q (2026-11-17; FlashInfer's CUDA-graph ``max_total_num_rows``, the inference harness's default) leads too.
 Token-major (NHD) pools (2026-12-23): these three cc 10.0 / 10.3 rules and the paged d128 split choice admit NHD pools as well as
 head-major ones (the full-square and GQA prefill rules need V in K's order; the prefix rule and split also take mixed pools,
@@ -1204,7 +1209,7 @@ SM100_PAGED_D128_PREFIX_MAX_B = 64  # SM100 paged bf16 d128 GQA prefix lead: mea
 SM100_PAGED_D128_PREFIX_Q = (1, 2048)  # declared S_q 1-15: study sm100_paged_short_declared_q_20261211, THD Q only
 SM100_PAGED_D128_PREFIX_SHORT_MIN_KV = 2048  # S_q 1-15: the paged split envelopes' S_kv floor
 SM100_PAGED_D128_PREFIX_MAX_KV = 131072
-SM100_PAGED_D128_PREFIX_PAGES = (16, 64)
+SM100_PAGED_D128_PREFIX_PAGES = (16, 32, 64, 128)
 SM100_PAGED_D128_PREFILL_CCS = ((10, 0), (10, 3))  # the paged bf16 d128 GQA prefill / full-square leads: measured on both parts
 # Paged full squares widened by study sm100_paged_full_prefill_20261112 (module docstring): d128 GQA 4 / 8 and d256 MHA.
 SM100_PAGED_FULL_SQUARE_S = (512, 16384)
