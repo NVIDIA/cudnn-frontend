@@ -122,6 +122,26 @@ def decline_reasons(engines: List[BaseEngine], graph) -> Tuple[Dict[str, str], L
     return declined, accepted
 
 
+_WRONG_DEVICE = "; current device is "
+
+
+def decline_summary(declined: Dict[str, str]) -> str:
+    """``declined`` (from :func:`decline_reasons`) as one line: reasons that apply to the current device first, then the
+    architecture declines ("requires X; current device is Y"), each identical reason once with the engines that gave it,
+    so the reason that matters on this device is not buried among every other architecture's rows."""
+    here, elsewhere = {}, {}
+    for name, msg in declined.items():
+        reason = msg[len(name) + 2 :] if msg.startswith(name + ": ") else msg
+        requirement, sep, device = reason.partition(_WRONG_DEVICE)
+        if sep and requirement.startswith("requires "):
+            elsewhere.setdefault(f"{requirement} (current device is {device})", []).append(name)
+        elif msg.startswith(name) and reason is msg:
+            here[msg] = None  # names itself without the "<engine>: " prefix: kept verbatim
+        else:
+            here.setdefault(reason, []).append(name)
+    return "; ".join(reason if names is None else f"{', '.join(names)}: {reason}" for reason, names in [*here.items(), *elsewhere.items()])
+
+
 def _unranked(graph, engines: List[BaseEngine], backend_plans: List[PlanConfig]) -> List[PlanConfig]:
     """The list for a family with no hook: accepting engines, then the backend."""
     return [PlanConfig(e.engine_id, None) for e in engines if accepts(e, graph)] + [_strip(c) for c in backend_plans]
