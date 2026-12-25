@@ -14,7 +14,7 @@ from frost_test_utils import requires_dsl
 import cudnn
 from cudnn.sdpa.fwd import heuristics as heur
 from cudnn.sdpa.fwd.config_sm100 import CfgD512, cga_ctas
-from cudnn.sdpa.fwd.engines import ENGINE_SPECS, effective_cgas, mismatch, sm100_legacy_policy_spec
+from cudnn.sdpa.fwd.engines import ENGINE_SPECS, device_split_domain, effective_cgas, mismatch, sm100_legacy_policy_spec, unbounded_override_split
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
 pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
@@ -354,7 +354,11 @@ def test_bounded_overrides_use_declared_geometry(batch, heads, q, kv, paged, d, 
     bounded = facts(**args, shape_overrides=True, max_total_seq_len_q=batch * q)
     assert choose(spec.capabilities, bounded) == choose(spec.capabilities, exact)
     unbounded = facts(**args, shape_overrides=True, max_total_seq_len_q=None)
-    assert choose(spec.capabilities, unbounded) == (1, False)
+    if unbounded_override_split(unbounded) and device_split_domain(spec.capabilities, unbounded):
+        # A fixed partial budget lets the declared choice stand; the device picks the count at launch.
+        assert choose(spec.capabilities, unbounded) == choose(spec.capabilities, exact)
+    else:
+        assert choose(spec.capabilities, unbounded) == (1, False)
 
 
 @requires_dsl
