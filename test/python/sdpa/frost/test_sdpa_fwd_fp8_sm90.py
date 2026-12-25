@@ -648,6 +648,17 @@ def test_sm90_fp8_decode_tile_range_at_the_int32_capacity(n_split):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("entry", [dict(quantized=False), dict(quantized=True, has_amax=True, has_scale_o=True, dtype_o="e4m3", has_sink=True)])
+def test_split_combine_takes_two_stats_planes_on_the_quantized_sink_free_entry_only(entry):
+    """The (max, log-sum) slab is read by the quantized sink-free entry, whose launch is always the module's own forms; every
+    other entry (the half ones that name the decode-grid, lean-walk or chain-walk forms, and the sink entries) refuses it."""
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine
+
+    with pytest.raises(ValueError, match="lse_planes"):
+        split_combine.compile_ptr(**entry, lse_planes=2)
+
+
+@pytest.mark.L0
 def test_sm90_fp8_decode_declines_too_many_query_rows():
     """Sixteen query heads per KV head over five tokens are 80 rows, past the body's 64-row N axis."""
     with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="64 query rows"):

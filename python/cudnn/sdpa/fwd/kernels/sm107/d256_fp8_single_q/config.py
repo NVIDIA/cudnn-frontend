@@ -157,8 +157,10 @@ def _make_cfg_d256_family(params: TemplateParams, *, flavor: str, mxfp8: bool):
     if params.pack_gqa and not mxfp8:
         if params.thd_varlen:
             raise ValueError(f"{flavor}: per-tensor FP8 PackGQA is dense-only")
-        if 128 % params.qh_per_kh:
-            raise ValueError(f"{flavor}: PackGQA requires a whole head group dividing TILE_M=128; got {params.qh_per_kh}")
+        # Per-tensor FP8 packs the whole group whenever it fits TILE_M, leaving TILE_M % QH_PER_KH dead tail rows.
+        fits = params.qh_per_kh <= 128 if params.dtype_qkv in (_DTYPE_E4M3, _DTYPE_E5M2) else 128 % params.qh_per_kh == 0
+        if not fits:
+            raise ValueError(f"{flavor}: PackGQA requires a whole head group fitting TILE_M=128; got {params.qh_per_kh}")
     cta_mma = params.cta_mma
     dtype_o = resolve_dtype_o(params)
     b, b_o = bpe(params.dtype_qkv), bpe(dtype_o)

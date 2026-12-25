@@ -36,7 +36,7 @@ Algorithm overview (per chunk c, tokens [cC, (c+1)C)):
   A (register MMA)  : A[BT,BT] = tril(Q decay @ K inv^T)
   K*state GEMM   : KS[BT,DV] = K decay @ S_prev    (key applied to state)
   Q*state GEMM   : QS[BT,DV] = Q decay @ S_prev    (inter-chunk output)
-  U GEMM         : U[BT,DV]  = T_inv @ Y,  Y = Beta * (V - KS) (BF16: fp32 residual and Beta multiply, then one Y rounding)
+  U GEMM         : U[BT,DV]  = T_inv @ Y,  Y = Beta * (V - KS) (fp32 residual and Beta multiply, then one Y rounding)
   KV update GEMM : S_upd[DK,DV] = K restore^T @ U   (state update, BT contraction, left then right key half)
   QKV GEMM       : O_acc[BT,DV] = QS + A @ U        (intra + inter output)
 
@@ -1834,9 +1834,9 @@ def compute1_warp_group(
     """CG1 warp role (warps 8-11): persistent scheduler loop for the
     value-side TMEM staging, output drain, and state stores.
 
-    BF16 keeps K-state projection residuals and beta scaling in FP32 until
-    packing Y; FP16 retains packed arithmetic. Projection-ready waits and the
-    packed-Y store-completion/publication protocol remain owned by this role.
+    Both BF16 and FP16 keep K-state projection residuals and beta scaling in
+    FP32 until packing Y. Projection-ready waits and the packed-Y
+    store-completion/publication protocol remain owned by this role.
     """
     nvvm.setmaxregister(
         cfg.num_regs_compute_group_1,
