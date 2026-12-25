@@ -371,15 +371,17 @@ def test_two_subgroup_deterministic_replay_batch_and_capture(dtype, d):
 @_ON_FAMILY
 @pytest.mark.parametrize("d", [192, 256])
 def test_two_subgroup_single_stage_reload_warm_stress(d):
-    """The single Q/dO stage is refilled after B2 while the dQ phase runs: warm stress on a dense deterministic shape
-    whose CTAs refill it every Q-tile."""
+    """The single Q/dO stage is refilled every Q-tile: after B2 while the dQ phase runs on the SM8x parts, after the dQ
+    phase on SM90. Warm stress on a dense deterministic shape, after a cold check against the fp64 oracle."""
+    from cudnn.sdpa.bwd.sm120_thd_contract import native_tiles
     from frost_test_utils import select_engine
     from warm_stress import StressCase, assert_warm_stress, stress_validation
 
-    b, hq, hkv, s, dt = 3, 16, 4, 512, torch.bfloat16  # 384 thread blocks: above 2 per SM on A100 and L40S
+    b, hq, hkv, s, dt = 3, 16, 4, 512, torch.bfloat16  # 384 (64x64) or 768 (32x32) thread blocks: above 2 per SM on A100 and L40S
+    tile_q, tile_kv = native_tiles(d, d) if _SM in (86, 89) else (64, 64)
     gen = torch.Generator(device="cpu").manual_seed(5)
     q, k, v, do = (torch.randn(b, s, h, d, generator=gen).to("cuda", dt).permute(0, 2, 1, 3) for h in (hq, hkv, hkv, hq))
-    o64, lse, *_ = _reference64(q, k, v, do, None, group=hq // hkv, scale=None)
+    o64, lse, _, *want = _reference64(q, k, v, do, None, group=hq // hkv, scale=None)
     tensors = dict(q=q, k=k, v=v, do=do, o=_bshd_empty(b, s, hq, d, dt).copy_(o64), stats=lse.float().unsqueeze(-1).contiguous())
     grads = dict(dq=_bshd_empty(b, s, hq, d, dt), dk=_bshd_empty(b, s, hkv, d, dt), dv=_bshd_empty(b, s, hkv, d, dt))
     graph, refs, outputs = _build_graph(b=b, hq=hq, hkv=hkv, sq=s, skv=s, d=d, d_v=d, dt=dt, use_deterministic_algorithm=True)
@@ -391,9 +393,15 @@ def test_two_subgroup_single_stage_reload_warm_stress(d):
     pack = {refs[n]: t for n, t in {**tensors, **grads}.items()}
     storage = {n: t.permute(0, 2, 1, 3) for n, t in grads.items()}
     assert all(t.is_contiguous() for t in storage.values())
-    tiles = s // 64
+    graph.execute(pack, workspace)
+    torch.cuda.synchronize()
+    for name, ref in zip(("dq", "dk", "dv"), want):
+        _check(name, grads[name], ref, dt)
+    refill = "late" if _SM == 90 else "early"
     assert_warm_stress(
-        StressCase(f"sm80 two-subgroup d{d} single-stage reload", lambda: graph.execute(pack, workspace), storage, tiles * hq * b, tiles - 1),
+        StressCase(
+            f"sm80 two-subgroup d{d} single-stage {refill} reload", lambda: graph.execute(pack, workspace), storage, (s // tile_kv) * hq * b, s // tile_q - 1
+        ),
         validation=stress_validation(),
     )
 
