@@ -1354,8 +1354,8 @@ serves (1, 2, 4 and at least 8 keys). Each softmax lane owns one key row, so it 
 block table before the S tile lands (zero on a page past the request's last page or before the window's first page),
 scales the score before the mask and maximum, and multiplies its probability by the V scale for the PV operand (`+0` for a masked key), the
 arithmetic engine 20574 runs. No shared-memory stage is added: the scales go from global memory to registers.
-`test_fp8_kv_d256_small_pages_keep_the_page16_rows` and `test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile` gain an
-`fp8_token_head` axis: decode and multi-token decode at pages 1, 2 and 4 store the page-16 rows byte for byte under every
+`test_fp8_kv_d256_small_pages_keep_the_page16_rows` and `test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile` (since renamed
+`test_low_bit_kv_d256_*`) gain an `fp8_token_head` axis: decode and multi-token decode at pages 1, 2 and 4 store the page-16 rows byte for byte under every
 plan and CUDA Graph replay, and the 32-row tile at pages 16 and 2 stores the dense prefill's rows under its fused, split
 and walked plans. A script over pages 1, 2, 4 and 16 (decode, four-token and eight-token steps) found every swap-AB plan
 equal to the dense prefill's rows (87 plans), with the page-16 swap-AB and lookahead plans storing the same bytes. With the
@@ -1366,7 +1366,32 @@ K-scale multiply or the V-scale operand removed from the kernel, 18 of its plans
 | SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1519 passed, 35 skipped |
 
 Not covered: SM103 and SM107 hardware (SM107's row on the shared body declines per-(token, KV head) scales at D256),
-D256 NVFP4 on the swap-AB placement (it runs on engine 20574 at pages of at least 8 keys), E5M2 K/V (tested with E4M3).
+E5M2 K/V (tested with E4M3). D256 NVFP4 on the swap-AB placement: next section.
+
+### SM100 / SM103 NVFP4 K/V on the D256 swap-AB decode placement (2026-12-25 PT)
+
+Engine 20573 now takes NVFP4 K/V (FP4_E2M1 with E4M3 block scales, optional per-tensor `descale_k` / `descale_v`) at D256,
+at every page size it serves (1, 2, 4 and at least 8 keys). Each raw half slot holds the half's packed bytes (8 KiB) and,
+staged beside them by the same fill with 16 B `cp.async` copies (zero for a key on a page past the request or before the
+window), its block-scale rows in the cache's layout (V's linear or `token_swizzle_4`); the converter warps multiply each
+value by its block's scale exactly, so the widened tiles, and the rows, are engine 20574's.
+`test_low_bit_kv_d256_small_pages_keep_the_page16_rows` (renamed from `test_fp8_kv_d256_small_pages_keep_the_page16_rows`)
+and `test_low_bit_kv_d256_packed_mtp_fills_the_32_row_tile` (renamed from `test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile`)
+gain an `nvfp4` axis: decode and multi-token decode at pages 1, 2 and 4 (V scales swizzled at page 4) store the page-16
+rows byte for byte under every plan and CUDA Graph replay, and the 32-row tile at pages 16 and 2 stores the dense
+prefill's rows under its fused, split and walked plans. `test_low_bit_kv_swap_raw_slots_under_warm_stress` (renamed from
+`test_fp8_kv_swap_raw_slots_under_warm_stress`) adds NVFP4 on the fused 16-row tile at page 64 (TMA fills) and the walked
+32-row tile at page 2 (`cp.async` fills), against the half rows over the dequantized K/V. A script over pages 1, 2, 4 and
+16 (decode, four-token and eight-token steps; both V scale layouts at pages 4 and 16) found every swap-AB plan equal to
+the dense prefill's rows (108 plans). Each of three kernel changes fails every swap-AB plan it reaches while the lookahead
+plans keep their rows: K's second block taking the first block's scale (36 of 36 at page 16), V's groups dropping their
+subtile's block offset (36 of 36), and the small-page copy skipping the scale rows (18 of 18 at page 2).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1526 passed, 35 skipped |
+
+Not covered: SM103 and SM107 hardware (SM107's row on the shared body declines low-bit K/V at D256).
 
 ### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
 
