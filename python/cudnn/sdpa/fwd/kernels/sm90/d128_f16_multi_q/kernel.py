@@ -1753,7 +1753,9 @@ class SM90FusedMultiHeadAttentionForward:
             bars.mb_tma_v_empty[stage].arrive()
 
     @cute.jit
-    def epilogue(self, bars, work, tma_o_desc, sO, output, row_sum_inv, local_tid, w, row_base, persistent: cutlass.Constexpr = False, o_slot=None):
+    def epilogue(
+        self, bars, work, tma_o_desc, sO, output, row_sum_inv, local_tid, w, row_base, persistent: cutlass.Constexpr = False, o_slot=None, o_batch_smem=None
+    ):
         """Normalize, stage and store compute warpgroup ``w``'s 64 O rows.
 
         All 128 threads of the warpgroup call this after its last PV, if any, has
@@ -1819,11 +1821,16 @@ class SM90FusedMultiHeadAttentionForward:
             warpgroup_barrier_sync(self.bar_o_stage_base, cute.arch.THREADS_PER_WARPGROUP)
         else:
             warpgroup_barrier_sync(self.bar_o_stage_base + 1, cute.arch.THREADS_PER_WARPGROUP)
+        dedup_o = self.thd_origins is not None and persistent and self.HEAD_V <= 128
         if local_tid < cute.arch.WARP_SIZE:
             if row_base < work.q_output_limit:
                 if prims.elect_sync():
+                    if cutlass.const_expr(dedup_o):
+                        if cutlass.Int32(o_batch_smem[w]) != work.batch:
+                            prims.fence_proxy_acquire(prims.MemScope.GPU, work.o_desc_ptr, 128, from_proxy=prims.Proxy.GENERIC, to_proxy=prims.Proxy.TENSORMAP)
+                            o_batch_smem[w] = work.batch
                     o_box = self.tma_slice(tma_o_desc, work.head, row_base, work.batch, self.tma_orders[3], desc_ptr=work.o_desc_ptr)
-                    tma_store_tile(sO.shifted(w * self.o_half_offset), o_box)
+                    tma_store_tile(sO.shifted(w * self.o_half_offset), o_box, acquire=not dedup_o)
                     tma_store_commit()
                     if cutlass.const_expr(not persistent):
                         tma_store_wait(0)
@@ -2595,14 +2602,18 @@ class SM90FusedMultiHeadAttentionForward:
             if cutlass.const_expr(self.causal_claim):
                 claim_n = cutlass.Int32(0)
             schedule = claim.schedule if cutlass.const_expr(self.thd_varlen) else None
+            if cutlass.const_expr(self.thd_origins is not None):
+                acquired_batch = cute.arch.make_warp_uniform(cutlass.Int32(-1))
             while self.live(item, schedule):
                 if cutlass.const_expr(self.causal_claim and not self.thd_varlen):
                     ticket = self.claim_issue(claim)
                 work = self.work_of(item, schedule)
                 if cutlass.const_expr(self.thd_origins is not None):
-                    for desc_ptr in (work.k_desc_ptr, work.v_desc_ptr):
-                        prims.fence_proxy_acquire(prims.MemScope.GPU, desc_ptr, 128, from_proxy=prims.Proxy.GENERIC, to_proxy=prims.Proxy.TENSORMAP)
-                        prims.prefetch_tensormap(desc_ptr)
+                    if work.batch != acquired_batch:
+                        for desc_ptr in (work.k_desc_ptr, work.v_desc_ptr):
+                            prims.fence_proxy_acquire(prims.MemScope.GPU, desc_ptr, 128, from_proxy=prims.Proxy.GENERIC, to_proxy=prims.Proxy.TENSORMAP)
+                            prims.prefetch_tensormap(desc_ptr)
+                        acquired_batch = cute.arch.make_warp_uniform(work.batch)
                 first_seq_idx = (work.kv_right - 1) * self.KV_TILE
                 first_stage = kv_empty_state.idx
                 if cutlass.const_expr(not self.thd_varlen) or work.iterations > 0:
@@ -2707,7 +2718,18 @@ class SM90FusedMultiHeadAttentionForward:
             self.store_stats(cta, work, basic_params.row_base, row_lse_values)
             o_slot = claim_n % cutlass.Int32(self.CLAIM_SLOTS) if cutlass.const_expr(self.o_in_v) else None
             self.epilogue(
-                bars, work, cta.tma_o_desc, cta.sO, cta.output, row_sum_inv_values, cta.local_tid, cta.w, basic_params.row_base, persistent=True, o_slot=o_slot
+                bars,
+                work,
+                cta.tma_o_desc,
+                cta.sO,
+                cta.output,
+                row_sum_inv_values,
+                cta.local_tid,
+                cta.w,
+                basic_params.row_base,
+                persistent=True,
+                o_slot=o_slot,
+                o_batch_smem=cta.o_batch_smem,
             )
             if cutlass.const_expr(self.causal_claim):
                 item, claim_n = self.read_claim(claim, claim_n)
@@ -2715,7 +2737,7 @@ class SM90FusedMultiHeadAttentionForward:
                 item = self.next_item(item)
 
     @cute.jit
-    def compute_persistent(self, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, w, claim, side_ports, bias=None):
+    def compute_persistent(self, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, w, claim, side_ports, bias=None, o_batch_smem=None):
         """Run compute warpgroup ``w`` (0 for WG1, 1 for WG2) over every item of this CTA (the persistent walk).
 
         Built once per CTA, as compute_warp_group builds them per tile: the register Arrays, the operand descriptors, the
@@ -2743,6 +2765,7 @@ class SM90FusedMultiHeadAttentionForward:
             score_max=side_ports[1],
             score_sum_exp=side_ports[2],
             sO=sO,
+            o_batch_smem=o_batch_smem,
             tma_o_desc=tma_o_desc,
             qk=cutlass.Array(cutlass.Float32, 2 * self.qk_row_slots, alignment=16),
             output=cutlass.Array(cutlass.Float32, self.o_fragment_slots, alignment=16),
@@ -2763,7 +2786,9 @@ class SM90FusedMultiHeadAttentionForward:
             tma_store_wait(0)
 
     @cute.jit
-    def _run_persistent(self, tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, claim, wg, side_ports, bias=None):
+    def _run_persistent(
+        self, tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, claim, wg, side_ports, bias=None, o_batch_smem=None
+    ):
         """Persistent walk: _run_unit's register split, once per CTA, then the role over every item.
 
         All four WG0 warps must run setmaxnreg before warp 0 starts loading. ``claim`` is
@@ -2774,7 +2799,7 @@ class SM90FusedMultiHeadAttentionForward:
             self.tmaldg_persistent(sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, claim, bias)
         else:
             prims.setmaxregister(self.reg_budgets[1], prims.SetMaxRegisterAction.INCREASE)
-            self.compute_persistent(tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, wg - 1, claim, side_ports, bias)
+            self.compute_persistent(tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, wg - 1, claim, side_ports, bias, o_batch_smem)
 
     @cute.jit
     def unit_work(self, tile, head, batch, n_batch, seq_q_lens, seq_kv_lens, o_scale=None, fp8_scales=None, block_tables=None):
@@ -3083,6 +3108,9 @@ class SM90FusedMultiHeadAttentionForward:
         # The claim counter's bundle (causal_claim): the workspace counter, the two-slot id ring and its FULL (the
         # producer warp's lane 0) and EMPTY (lane 0 of each compute warp, through tile_dsl.consume)
         # mbarriers, and the release-zero of that arrive. None otherwise.
+        o_batch_smem = None
+        if cutlass.const_expr(self.thd_origins is not None and self.persistent and self.HEAD_V <= 128):
+            o_batch_smem = cutlass.Array(cutlass.Int32, 2, alignment=8, space=cutlass.AddressSpace.smem)
         claim = None
         if cutlass.const_expr(self.causal_claim):
             ctr = Pointer(claim_ctr.iterator.raw_ptr(), dtype=cutlass.Int32)
@@ -3183,6 +3211,9 @@ class SM90FusedMultiHeadAttentionForward:
         if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == 0:
             if prims.elect_sync():
                 bars.mb_tma_q_full.init()
+                if cutlass.const_expr(self.thd_origins is not None and self.persistent and self.HEAD_V <= 128):
+                    o_batch_smem[0] = cutlass.Int32(-1)
+                    o_batch_smem[1] = cutlass.Int32(-1)
                 bars.mb_tma_q_empty.init()
                 if cutlass.const_expr(self.o_in_v):
                     for slot in cutlass.range_constexpr(self.CLAIM_SLOTS):
@@ -3238,7 +3269,7 @@ class SM90FusedMultiHeadAttentionForward:
         if cutlass.const_expr(self.persistent):
             # Persistent: every role walks this CTA's items (at most one CTA per SM, __call__).
             wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) // cute.arch.WARPS_PER_WARPGROUP
-            self._run_persistent(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, claim, wg, side_ports, bias)
+            self._run_persistent(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, claim, wg, side_ports, bias, o_batch_smem)
         else:
             # One (Q tile, head, batch) work tile per CTA; the LPT policies unflatten the single
             # grid axis they launch.
