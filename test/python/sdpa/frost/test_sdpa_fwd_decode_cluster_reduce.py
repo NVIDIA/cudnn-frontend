@@ -840,6 +840,14 @@ def test_sm103_d128_dsm_cluster_contract_and_cost_model():
     dsm_knobs, dsm_leads = heur.select_sm103_d128_dsm_plan(f_64k, base_knobs)
     assert dsm_knobs is not None and dsm_knobs.cluster_reduce and 2 <= dsm_knobs.split_kv <= 10
     assert dsm_leads
+    assert dsm_knobs.split_kv_runtime is None
+
+    # A fixed DSM cluster and a device-selected two-launch split are valid separately.
+    assert single_q.mismatch(f_64k, dsm_knobs) is None
+    assert single_q.mismatch(f_64k, base_knobs) is None
+    invalid = dataclasses.replace(dsm_knobs, split_kv_runtime=True)
+    reason = engines.mismatch(SPECS[single_q.NAME].capabilities, f_64k, invalid)
+    assert reason and "SPLIT_KV_RUNTIME=1" in reason and "CLUSTER_K_REDUCE=1" in reason
 
     # At KV=131072 (8 units), unconstrained workspace prefers 2-launch Split-KV (S=16 fits 128 CTAs in 1 wave vs C=16's 7-cluster
     # GPC cliff), whereas a tight 16 KiB workspace limit promotes DSM Cluster ahead of 2-launch Split-KV.

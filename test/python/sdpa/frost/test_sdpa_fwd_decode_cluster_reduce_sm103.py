@@ -18,8 +18,12 @@ from test_sdpa_fwd_paged_sm100 import _pools, _ref_rows
 pytestmark = [pytest.mark.L0, requires_pre_rubin_blackwell, requires_dsl]
 
 
-@pytest.mark.parametrize("thd", [True, False], ids=["uneven-thd", "dense-with-sink"])
-def test_d128_dsm_paged_log2_replay(thd):
+@pytest.mark.parametrize(
+    "thd,split_kv_runtime",
+    [(True, False), (False, False), (True, True)],
+    ids=["uneven-thd", "dense-with-sink", "uneven-thd-reject-runtime-split"],
+)
+def test_d128_dsm_paged_log2_replay(thd, split_kv_runtime):
     """Pin a 16-CTA cluster. Exercise all peers, a partial last page, idle peers and a row with no keys."""
     if torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("D128 single-Q uses DSM on SM103")
@@ -78,9 +82,16 @@ def test_d128_dsm_paged_log2_replay(thd):
 
     g.validate()
     g.build_operation_graph()
-    g.create_execution_plan(family_for(g).offered_ids(g)[D128_SINGLE_Q], _d128_record(16, reduce=True))
+    record = _d128_record(16, reduce=True)
+    if split_kv_runtime:
+        record[cudnn.knob_type.SPLIT_KV_RUNTIME] = 1
+    g.create_execution_plan(family_for(g).offered_ids(g)[D128_SINGLE_Q], record)
     g.select_plan(0)
     g.check_support()
+    if split_kv_runtime:
+        with pytest.raises(NotImplementedError, match="SPLIT_KV_RUNTIME=1.*CLUSTER_K_REDUCE=1"):
+            g.build_plans()
+        return
     g.build_plans()
     name = g.get_plan_name_at_index(0)
     assert D128_SINGLE_Q in name and "CLUSTER_K_REDUCE=1" in name and "SPLIT_KV=16" in name, name

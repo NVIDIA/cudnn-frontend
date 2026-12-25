@@ -4470,6 +4470,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 device_cc=self._device_cc,
                 d_flavor=selected.d_flavor,
                 split_kv=self.split_kv,
+                split_kv_runtime=self.split_kv_runtime,
                 sched_policy=getattr(self, "sched_policy", None),
                 thd=self.thd,
                 has_sink=self.has_sink,

@@ -41,6 +41,7 @@ def cluster_reduce_decline(
     uniform_kv=True,
     use_pdl=False,
     ragged_q=False,
+    split_kv_runtime=False,
 ):
     """Why ``CLUSTER_K_REDUCE=1`` is not served for this D128 single-Q plan, or None."""
     if ragged_q:
@@ -57,6 +58,8 @@ def cluster_reduce_decline(
     if not (use_dsm and thd) and sched_policy not in (None, 0):
         return "CLUSTER_K_REDUCE=1 runs one unit per CTA on the natural grid (SCHED_POLICY=0)"
     if use_dsm:
+        if split_kv_runtime:
+            return "SPLIT_KV_RUNTIME=1 is incompatible with CLUSTER_K_REDUCE=1 on SM103 because the DSM cluster width is fixed"
         if gated or not o_matches_qkv or not uniform_kv:
             return "DSM CLUSTER_K_REDUCE=1 requires ungated half-precision Q/K/V/O without independent low-bit K/V storage"
     elif thd or has_sink or stats_log2 or gated or not o_matches_qkv or not uniform_kv:
@@ -180,6 +183,7 @@ def mismatch(facts, knobs):
             device_cc=facts.device_cc,
             d_flavor=64 if max(facts.d_qk, facts.d_v) <= 64 else (192 if in_d192_domain(facts) else 128),
             split_kv=knobs.split_kv or 1,
+            split_kv_runtime=knobs.split_kv_runtime,
             sched_policy=knobs.sched_policy,
             thd=facts.thd,
             has_sink=facts.has_sink,
