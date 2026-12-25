@@ -242,6 +242,17 @@ def test_mla_score_max_batch_invariance(dtype):
     assert_bitwise(mixed, {name: value[order] for name, value in batch.items()}, "reordered and duplicated")
 
 
+def test_standalone_score_max_declines_fp8_kv():
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q, k, v = _inputs(torch.float16, d_qk=128)
+    k, v = (torch.empty_like(t, dtype=torch.float8_e4m3fn) for t in (k, v))
+    maximum = torch.empty(q.shape[:3], device=q.device, dtype=torch.float32)
+    plan = SdpaFwdDslSm90(q, k, v, torch.empty_like(q), sample_score_max=maximum, scale_softmax=0.125)
+    with pytest.raises(NotImplementedError, match="score outputs"):
+        plan.check_support()
+
+
 def test_standalone_score_max_rebinds_scale_and_storage(monkeypatch):
     import cutlass.cute as cute
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90

@@ -6764,9 +6764,10 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                     or self.split_kv > 1
                     or self.batch_invariant
                     or self._fp8
+                    or low_bit_kv
                     or (self.thd and (self.has_sink or self.bias_desc is not None or self.pack_gqa))
                 ),
-                "score outputs with paged KV, split-KV, batch invariance, FP8, or THD with a sink, bias or PackGQA",
+                "score outputs with paged KV, split-KV, batch invariance, FP8, low-bit KV, or THD with a sink, bias or PackGQA",
             ),
             (
                 self.bias_desc is not None and (self.thd or self.paged or self.split_kv > 1 or self.pack_gqa),
