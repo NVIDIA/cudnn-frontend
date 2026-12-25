@@ -424,6 +424,17 @@ def test_sm120_frost_paged_scope_declines_before_compile(monkeypatch):
     grid_api(2047).check_support()
     with pytest.raises(NotImplementedError, match="gridDim.y"):
         grid_api(2048).check_support()
+
+    def thd_split_api(heads):
+        q = torch.zeros(1, 1, heads, 256, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+        pool = torch.zeros(2, 1, 64, 256, device="cuda", dtype=torch.bfloat16)
+        thd_kwargs = dict(thd=True, is_causal=True, causal_bottom_right=True, paged_page_size=64, paged_max_seq_len_kv=128)
+        return SdpaFwdDslSm120(q, pool, pool, torch.empty_like(q), split_kv=2, sched_policy=0, tile_m=64, tile_n=64, seq_kv_lens_present=True, **thd_kwargs)
+
+    # The packed THD split combine puts the query heads on gridDim.y.
+    thd_split_api(65535).check_support()
+    with pytest.raises(NotImplementedError, match="gridDim.y"):
+        thd_split_api(65536).check_support()
     with pytest.raises(NotImplementedError, match="SM120 THD queries over paged KV"):
         validate_params(TemplateParams(page_size=16, thd_varlen=True, seq_kv_lens_present=True), allow_paged=True)
 
@@ -1244,16 +1255,22 @@ def test_sm120_frost_paged_thd_packed_determinism(dtype_name, d, tile_n, h, kh):
     test_thd_batch_and_golden(dtype_name, 1, True, tile_n, d=d, arch="sm120", tile_m=128, h=h, kh=kh)
 
 
-@pytest.mark.parametrize("dtype_name,d,packed,split_kv,tile_m", [("float16", 128, False, 3, 64), ("bfloat16", 64, True, 2, 128)])
+@pytest.mark.parametrize(
+    "dtype_name,d,packed,split_kv,tile_m",
+    [("float16", 128, False, 3, 64), ("bfloat16", 64, True, 2, 128), ("float16", 256, False, 3, 64), ("bfloat16", 256, True, 2, 128)],
+)
 def test_sm120_frost_paged_thd_split_determinism(dtype_name, d, packed, split_kv, tile_m):
-    """THD queries split over K/V on the half general tile (sinks folded in the packed combine): fixed split counts keep
-    replay, batch invariance and goldens."""
+    """THD queries split over K/V on the half general and D256 tiles (sinks folded in the packed combine): fixed split counts
+    keep replay, batch invariance and goldens."""
     from native_d64_paged_thd_determinism import test_thd_batch_and_golden
 
     test_thd_batch_and_golden(dtype_name, 1, packed, 64, d=d, arch="sm120", tile_m=tile_m, split_kv=split_kv)
 
 
-@pytest.mark.parametrize("dtype_name,d,packed,split_kv,tile_m", [("bfloat16", 128, False, 3, 64), ("float16", 64, True, 2, 128), ("float16", 64, True, 1, 128)])
+@pytest.mark.parametrize(
+    "dtype_name,d,packed,split_kv,tile_m",
+    [("bfloat16", 128, False, 3, 64), ("float16", 64, True, 2, 128), ("float16", 64, True, 1, 128), ("bfloat16", 256, True, 3, 64)],
+)
 def test_sm120_frost_paged_thd_split_stats_log2(dtype_name, d, packed, split_kv, tile_m):
     """A THD graph asking for base-2 Stats gets them under a KV split too: the partials stay natural-log and the packed
     combine converts once."""

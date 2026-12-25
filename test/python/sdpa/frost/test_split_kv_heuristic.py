@@ -1794,8 +1794,12 @@ def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
     # Inside the facts domain, an unpacked GQA candidate resolves to multi-Q and keeps the shared model.
     for f in (facts, replace(facts, h_q=6, h_kv=2, s_q=2, causal=True, bottom_right=True)):
         assert H._split_model_overrides(caps, f, 128, 1, 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
+    # cc 10.7 shares the model up to its eight-row D64 unit.
     sm107 = _row_caps("sdpa_fwd_prefill_sm107_fp8")
-    assert H._split_model_overrides(sm107, replace(facts, device_cc=(10, 7)), 16, 4, 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT
+    rubin = replace(facts, device_cc=(10, 7))
+    assert H._split_model_overrides(sm107, rubin, 16, 4, 1) == H._SM100_FP8_D64_PAGED_SWAP_SPLIT
+    wide = replace(rubin, h_q=16, h_kv=2, s_q=2, causal=True, bottom_right=True)
+    assert H._split_model_overrides(sm107, wide, 16, packed(wide), 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT
 
 
 @pytest.mark.host_only(100)
@@ -2467,3 +2471,55 @@ def test_bi_swap_fp8_d256_admission_ignores_the_cga_spelling(row, device_cc, adm
             for cga in (None, 1):
                 _, why = engines.analyze_for(spec, g, SdpaFwdKnobs(tile_m=16, cga=cga, **kw))
                 assert (why is None) == expected, (dtype, form, cga, why)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "d_qk,d_v,body",
+    [(192, 128, "sdpa_fwd_sm107_d192_fp8_multi_q"), (256, 256, "sdpa_fwd_sm107_d256_fp8_single_q"), (512, 512, "sdpa_fwd_sm107_d512_fp8_role_split")],
+)
+@pytest.mark.parametrize("b,s_q,h_q,window", [(1, 1, 8, 1024), (1, 8, 8, 4096), (8, 1, 32, 1024), (32, 8, 32, 256)])
+def test_sm107_fp8_window_split_counts_the_window(b, s_q, h_q, window, d_qk, d_v, body):
+    """The cc 10.7 per-tensor FP8 D192 / D256 / D512 bodies walk only the window, so their split model counts the
+    window-clipped KV tiles and the windowed decode never splits more than the same graph over the whole cache."""
+    from dataclasses import replace
+
+    import cudnn
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+
+    caps = _row_caps("sdpa_fwd_prefill_sm107_fp8")
+    full = ga.SdpaGraphFacts(
+        b=b,
+        h_q=h_q,
+        h_kv=4,
+        s_q=s_q,
+        s_kv=131072,
+        d_qk=d_qk,
+        d_v=d_v,
+        dtype=cudnn.data_type.FP8_E4M3,
+        dtype_o=cudnn.data_type.FP8_E4M3,
+        is_fp8=True,
+        causal=s_q > 1,
+        bottom_right=s_q > 1,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_cc=(10, 7),
+        device_sm_count=212,
+    )
+    windowed = replace(full, window_left=window, causal=True, bottom_right=True)
+    pack_g = h_q // 4
+    cga = 1 if d_qk == 256 else 2
+    launch = H._split_launch(caps, windowed, 128, 128, cga, pack_g)
+    assert launch.kv_tiles < H._split_launch(caps, full, 128, 128, cga, pack_g).kv_tiles == 131072 // 128
+
+    offered = next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids()
+    engine_id = offered[body]
+
+    def first_split(facts):
+        return next(p.knobs.split_kv for p in H.recommend("A", facts, offered) if p.engine_id == engine_id)
+
+    assert first_split(windowed) <= first_split(full)
+    assert first_split(windowed) <= launch.kv_tiles
