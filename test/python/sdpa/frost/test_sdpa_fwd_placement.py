@@ -744,6 +744,30 @@ def _place_sm120(name, **over):
 
 
 @pytest.mark.L0
+def test_sm120_paged_sq1_mla_group_gate_structure():
+    """Single-row paged MLA over K/V of Q's dtype leads from its own group bound; paged D512 and FP8 K/V keep the D512 bound."""
+    mla, wide = placement.SM120_PAGED_SQ1_MLA_MIN_GROUP, placement.SM120_PAGED_SQ1_D512_MIN_GROUP
+    assert mla < wide
+    graph = dict(b=8, h_kv=1, s_q=1, s_kv=16384, has_paged_kv=True, page_size=64, device_cc=(12, 0), device_sm_count=188)
+    half = dict(d_qk=576, d_v=512, kv_dtype=cudnn.data_type.BFLOAT16)
+
+    def place(**over):
+        from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+        spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+        return placement.place(spec, _facts(**{**graph, **over}))
+
+    assert place(h_q=mla, **half) == placement.LEAD
+    assert place(h_q=mla // 2, **half) == placement.TRAIL
+    assert place(h_q=mla, d_qk=512, d_v=512, kv_dtype=cudnn.data_type.BFLOAT16) == placement.TRAIL
+    assert place(h_q=wide, d_qk=512, d_v=512, kv_dtype=cudnn.data_type.BFLOAT16) == placement.LEAD
+    assert place(h_q=mla, d_qk=576, d_v=512, kv_dtype=None) == placement.TRAIL
+    for fp8 in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2):
+        assert place(h_q=mla, d_qk=576, d_v=512, kv_dtype=fp8) == placement.TRAIL, fp8
+        assert place(h_q=wide, d_qk=576, d_v=512, kv_dtype=fp8) == placement.LEAD, fp8
+
+
+@pytest.mark.L0
 def test_sm120_fp8_short_cache_d128_band_structure():
     """The band reads its bounds from the module, so this pins the gate's structure, not a measured boundary."""
     short, maskfree = placement.SM120_FP8_SHORT_KV, placement.SM120_FP8_MASKFREE_SHORT_KV
