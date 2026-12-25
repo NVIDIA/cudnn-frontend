@@ -898,11 +898,16 @@ def test_bounded_override_through_graph_execute():
 
 @pytest.mark.skipif(_SM != 90, reason="requires Hopper")
 @requires_dsl
-def test_sm90_thd_override_declarations_share_one_compile():
+def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path):
     """Two shape-override THD graphs that declare different S_q, S_kv and ragged strides build the second plan with
     compiles refused, and both run a live problem smaller than either declaration correctly."""
     from cudnn.frost import compiled_cache
 
+    # The memo hit and the recorded entry are the properties under test: a private persistent cache with the memo on.
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", raising=False)
+    monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
+    compiled_cache.clear_memo()
     hq, hk, d, b = 8, 2, 128, 8
     entries = []
     for i, (ql, kl) in enumerate([(96, 320), (40, 712)]):
@@ -925,8 +930,7 @@ def test_sm90_thd_override_declarations_share_one_compile():
         o_ref, lse_ref = _reference(live, b2, ql2, kl2, hq, hk, d)
         torch.testing.assert_close(live["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(live["lse"], lse_ref, atol=1e-3, rtol=1e-3)
-    if compiled_cache.enabled() and compiled_cache.memo_enabled():
-        assert entries[0] and entries[1] == entries[0]
+    assert entries[0] and entries[1] == entries[0]
 
 
 @requires_pre_rubin_blackwell
