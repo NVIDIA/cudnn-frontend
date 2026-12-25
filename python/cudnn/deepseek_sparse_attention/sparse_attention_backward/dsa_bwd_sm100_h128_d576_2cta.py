@@ -496,6 +496,48 @@ def _load_f32x4(source: cute.Pointer, *, loc=None, ip=None) -> Tuple[Float32, Fl
 
 
 @dsl_user_op
+def _load_f32x4_streaming(source: cute.Pointer, *, loc=None, ip=None) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Load four aligned read-once FP32 accumulator values with a cache-streaming 128-bit load."""
+    source_i64 = source.toint(loc=loc, ip=ip).ir_value()
+    result_type = llvm.StructType.get_literal([T.f32()] * 4)
+    values = llvm.inline_asm(
+        result_type,
+        [source_i64],
+        "ld.global.cs.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), values, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), values, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), values, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), values, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _load_f32x2_streaming(source: cute.Pointer, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
+    """Load two aligned read-once FP32 accumulator values with a cache-streaming 64-bit load."""
+    source_i64 = source.toint(loc=loc, ip=ip).ir_value()
+    result_type = llvm.StructType.get_literal([T.f32()] * 2)
+    values = llvm.inline_asm(
+        result_type,
+        [source_i64],
+        "ld.global.cs.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), values, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), values, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def _load_f32x2(source: cute.Pointer, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
     """Load two aligned FP32 accumulator values with one 64-bit load."""
     source_i64 = source.toint(loc=loc, ip=ip).ir_value()
@@ -693,6 +735,21 @@ def _store_bf16x4_ordinary(destination: cute.Pointer, packed01: cutlass.Uint32, 
         None,
         [destination_i64, cutlass.Uint32(packed01).ir_value(loc=loc, ip=ip), cutlass.Uint32(packed23).ir_value(loc=loc, ip=ip)],
         "st.global.v2.b32 [$0], {$1, $2};",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _store_bf16x4_streaming(destination: cute.Pointer, packed01: cutlass.Uint32, packed23: cutlass.Uint32, *, loc=None, ip=None) -> None:
+    """Store four adjacent BF16 outputs with one streaming 64-bit store."""
+    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [destination_i64, cutlass.Uint32(packed01).ir_value(loc=loc, ip=ip), cutlass.Uint32(packed23).ir_value(loc=loc, ip=ip)],
+        "st.global.cs.v2.b32 [$0], {$1, $2};",
         "l,r,r",
         has_side_effects=True,
         is_align_stack=False,
@@ -6335,14 +6392,14 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
         """Load one plane's record slice of this lane: four contiguous core float4s and the tail float2 pair (of each tail)."""
         source_base = lane * Int32(16)
         for chunk in cutlass.range_constexpr(4):
-            values = _load_f32x4(plane_base + cutlass.Int64(source_base + Int32(4 * chunk)))
+            values = _load_f32x4_streaming(plane_base + cutlass.Int64(source_base + Int32(4 * chunk)))
             for value in cutlass.range_constexpr(4):
                 core[16 * item + 4 * chunk + value] = values[value]
-        tail_0 = _load_f32x2(plane_base + cutlass.Int64(Int32(self.D_HEAD) + lane * Int32(2)))
+        tail_0 = _load_f32x2_streaming(plane_base + cutlass.Int64(Int32(self.D_HEAD) + lane * Int32(2)))
         for value in cutlass.range_constexpr(2):
             tail[4 * item + value] = tail_0[value]
         if cutlass.const_expr(not self.tail_exchange()):
-            tail_1 = _load_f32x2(plane_base + cutlass.Int64(Int32(self.D_QK) + lane * Int32(2)))
+            tail_1 = _load_f32x2_streaming(plane_base + cutlass.Int64(Int32(self.D_QK) + lane * Int32(2)))
             for value in cutlass.range_constexpr(2):
                 tail[4 * item + 2 + value] = tail_1[value]
 
@@ -6360,7 +6417,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
     def _fold_row_warp(
         self, floats: cute.Pointer, mdKV: cute.Tensor, marks: cutlass.Int64, plane_stride: cutlass.Int64, row: Int32, planes: Int32, lane: Int32
     ):
-        """Fold one row with one warp using vectorized 4-element logical stores; skip unread plane 0 when mark == 0."""
+        """Fold one row with one warp using streaming loads/stores and plane-pair overlap from plane 0; skip unread plane 0 when mark == 0."""
         row_base = floats + cutlass.Int64(row) * cutlass.Int64(self.rank_record)
         acc_core = cute.make_rmem_tensor((16,), Float32)
         acc_core.fill(0.0)
@@ -6373,16 +6430,14 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
         if used > Int32(0):
             core = cute.make_rmem_tensor((16 * self.FOLD_WARP_PLANE_BATCH,), Float32)
             tail = cute.make_rmem_tensor((4 * self.FOLD_WARP_PLANE_BATCH,), Float32)
-            self._fold_load_plane_warp(row_base, lane, core, tail, 0)
-            self._fold_add_plane_warp(acc_core, acc_tail, core, tail, 0)
-            batches = (used - Int32(1)) // Int32(self.FOLD_WARP_PLANE_BATCH)
+            batches = used // Int32(self.FOLD_WARP_PLANE_BATCH)
             for batch in cutlass.range(batches, unroll=1):
-                batch_base = row_base + cutlass.Int64(Int32(1) + batch * Int32(self.FOLD_WARP_PLANE_BATCH)) * plane_stride
+                batch_base = row_base + cutlass.Int64(batch * Int32(self.FOLD_WARP_PLANE_BATCH)) * plane_stride
                 for item in cutlass.range_constexpr(self.FOLD_WARP_PLANE_BATCH):
                     self._fold_load_plane_warp(batch_base + cutlass.Int64(item) * plane_stride, lane, core, tail, item)
                 for item in cutlass.range_constexpr(self.FOLD_WARP_PLANE_BATCH):
                     self._fold_add_plane_warp(acc_core, acc_tail, core, tail, item)
-            for plane in cutlass.range(Int32(1) + batches * Int32(self.FOLD_WARP_PLANE_BATCH), used, unroll=1):
+            for plane in cutlass.range(batches * Int32(self.FOLD_WARP_PLANE_BATCH), used, unroll=1):
                 self._fold_load_plane_warp(row_base + cutlass.Int64(plane) * plane_stride, lane, core, tail, 0)
                 self._fold_add_plane_warp(acc_core, acc_tail, core, tail, 0)
         source_base = lane * Int32(16)
@@ -6396,7 +6451,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
             else:
                 packed01 = _dq_pack_bf16x2(acc_core[b], acc_core[b + 4])
                 packed23 = _dq_pack_bf16x2(acc_core[b + 8], acc_core[b + 12])
-                _store_bf16x4_ordinary(out_row.iterator + output_base, packed01, packed23)
+                _store_bf16x4_streaming(out_row.iterator + output_base, packed01, packed23)
         tail_base = Int32(self.D_HEAD) + lane * Int32(2)
         if cutlass.const_expr(mdKV.element_type == Float32):
             rank_store_f32x2(out_row.iterator + tail_base, acc_tail[0], acc_tail[1])

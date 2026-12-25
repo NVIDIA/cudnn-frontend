@@ -271,11 +271,17 @@ RANK_TAIL_LONG = 16
 RANK_TAIL_GROUP_COLUMNS = 32
 # D576 top-k widths in [RANK_ROUNDS_MIN_TOPK, RANK_ROUNDS_MAX_TOPK] serve
 # RANK_WIDE_ROUNDS rounds of cluster pairs per wave (one setup and one main launch
-# per round group; ordinal masks widen to the larger wave). Wider top-k keeps one
-# round: the doubled overflow area costs dense planes and wave-shared rows (sink
-# prefixes) grow longer overflow chains than the setup saves.
+# per round group; ordinal masks widen to the larger wave). Medium widths up to
+# RANK_SPARSE_ROUNDS_MAX_TOPK (1024/1152) also widen to RANK_WIDE_ROUNDS once the
+# KV extent is sparse enough (``total_s_kv >= RANK_SPARSE_ROUNDS_LOAD_DEN *
+# RANK_WIDE_ROUNDS * RANK_LOAD_WAVE * max_topk``) that the wider wave keeps low
+# per-row collision load and amortizes per-wave setup/drain latency 3x. Wider
+# top-k keeps one round: the tripled overflow area costs dense planes and
+# wave-shared rows grow longer overflow chains than the setup saves.
 RANK_ROUNDS_MIN_TOPK = 512
 RANK_ROUNDS_MAX_TOPK = 512
+RANK_SPARSE_ROUNDS_MAX_TOPK = 1152
+RANK_SPARSE_ROUNDS_LOAD_DEN = 4
 RANK_WIDE_ROUNDS = 3
 # Top-k widths up to this one serve one round per wave when the one-round layout
 # keeps at least RANK_NARROW_STRIDED_PLANES dense planes, with the strided wave
@@ -309,6 +315,12 @@ def rank_d576_record(max_topk: int) -> int:
 def rank_wave_rounds(max_topk: int, total_s_kv: Optional[int] = None) -> int:
     """Return the rounds of cluster pairs one D576 wave serves for a top-k width and KV extent."""
     if RANK_ROUNDS_MIN_TOPK <= int(max_topk) <= RANK_ROUNDS_MAX_TOPK:
+        return RANK_WIDE_ROUNDS
+    if (
+        total_s_kv is not None
+        and RANK_ROUNDS_MAX_TOPK < int(max_topk) <= RANK_SPARSE_ROUNDS_MAX_TOPK
+        and int(total_s_kv) >= RANK_SPARSE_ROUNDS_LOAD_DEN * RANK_WIDE_ROUNDS * RANK_LOAD_WAVE * int(max_topk)
+    ):
         return RANK_WIDE_ROUNDS
     if int(max_topk) <= RANK_NARROW_ROUNDS_TOPK:
         if total_s_kv is not None:

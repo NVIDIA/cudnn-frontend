@@ -876,6 +876,7 @@ class FlashAttentionDSABackwardSm100DeterministicRankShard(_ConflictRankPlan, Ra
     run_dkv_prefold = False
     rank_shard = True
     rank_bits_in_main = True
+    pipelined_qk = True
 
     def __init__(self, *args, num_heads: int, rank_wave: int, rank_mode: int, **kwargs):
         """Take the plan's head count and wave settings (``rank_m64_plan_config``, which also sizes the workspace).
