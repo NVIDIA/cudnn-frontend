@@ -83,7 +83,8 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
 
 from cudnn.frost.compiled_cache import template_key as _template_key
-from cudnn.frost.tile_dsl.barrier import MBarrier, PipelineState, Producer, advance
+from cudnn.frost.pdl import graph_pdl_default
+from cudnn.frost.tile_dsl.barrier import MBarrier, PipelineState, Producer, advance, wait_on_dependent_grids
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16, MASK_CAUSAL, MASK_NONE, MASK_PADDED, MASK_SWA
 from cudnn.frost.tile_dsl.handles import GmemTileTmaSlice, SmemTile
@@ -180,6 +181,7 @@ PARAMS: TemplateParams = from_shared(globals().get("FROST_TEMPLATE_PARAMS", Temp
 validate_params(PARAMS, flavor=D128_FLAVOR)
 
 THD_PERSISTENT = PARAMS.thd_varlen and PARAMS.persistent
+THD_SETUP_PDL = THD_PERSISTENT and graph_pdl_default()
 PREPARED_FIXED_BATCH = not THD_PERSISTENT
 PREPARED_WORKSPACE_ALIGNMENT = 128
 PREPARED_DENSE_FLEX = True
@@ -610,6 +612,7 @@ class SM90FusedMultiHeadAttentionForward:
         # With multiple waves, keep the next D128 Q load independent of the O store.
         self.reuse_q = thd128 and self.b * self.h_q <= persistent_ctas
         self.alternate_mma = thd128 or thd192
+        self.thd_setup_pdl = THD_SETUP_PDL and self.HEAD_V <= 128
         self.reg_budgets = self.LOAD_REG_BUDGETS if self.fp8 or thd64 or self.reuse_q or thd192 else self.REG_BUDGETS
         self.softmax_rendezvous = self.fp8 or (thd64 and bool(self.mask_flags & MASK_CAUSAL))
         if self.low_bit_kv:
@@ -2947,7 +2950,7 @@ class SM90FusedMultiHeadAttentionForward:
         mask, and the claim ring's and the bias slots' loads are unordered again without any
         error).
         """
-        if cutlass.const_expr(THD_PERSISTENT):
+        if cutlass.const_expr(THD_PERSISTENT and not self.thd_setup_pdl):
             exit_if_dead_thd_cluster(seq_kv_lens, thd_batch, 1)
         rz = release_zero(release_zero_arg)
         fp8_scales = (descale_q, descale_k, descale_v, descale_s, scale_s, scale_o, amax_o) if cutlass.const_expr(self.fp8) else None
@@ -3084,9 +3087,11 @@ class SM90FusedMultiHeadAttentionForward:
         if cutlass.const_expr(self.causal_claim):
             ctr = Pointer(claim_ctr.iterator.raw_ptr(), dtype=cutlass.Int32)
             schedule = None
-            if cutlass.const_expr(THD_PERSISTENT):
+            if cutlass.const_expr(THD_PERSISTENT and not self.thd_setup_pdl):
                 ctr = ctr + THD_CTR_OFF(thd_batch)
                 schedule = (seq_kv_lens, thd_batch, seq_kv_lens[THD_LIVE_OFF(thd_batch)])
+            elif cutlass.const_expr(THD_PERSISTENT):
+                ctr = ctr + THD_CTR_OFF(thd_batch)
             claim = SimpleNamespace(
                 rz=rz,
                 schedule=schedule,
@@ -3205,6 +3210,10 @@ class SM90FusedMultiHeadAttentionForward:
                         bars.mb_raw_empty[slot].init()
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync()
+        if cutlass.const_expr(self.thd_setup_pdl):
+            wait_on_dependent_grids()
+            exit_if_dead_thd_cluster(seq_kv_lens, thd_batch, 1)
+            claim.schedule = (seq_kv_lens, thd_batch, seq_kv_lens[THD_LIVE_OFF(thd_batch)])
         # The bias bundle (has_bias): the slots as a two-stage SW128 tile (one stage per compute warpgroup, two 64-key
         # slabs each, as an O half), the map, the plane extents and the release-zero of the slots' EMPTY arrives.
         bias = None
@@ -3429,6 +3438,7 @@ class SM90FusedMultiHeadAttentionForward:
                 False,
                 False,
                 schedule,
+                self.thd_setup_pdl,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         elif cutlass.const_expr(self.thd_varlen):
             build_thd_meta_o_descs_kernel(
@@ -3451,6 +3461,7 @@ class SM90FusedMultiHeadAttentionForward:
                 grid[0] if cutlass.const_expr(self.persistent) else q_tiles * cutlass.Int32(self.heads) * n_batch,
                 clamp_kv=True,
                 rank_by_kv=self.persistent,
+                release_dependents=self.thd_setup_pdl,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         if cutlass.const_expr(self.has_sink != (sinks is not None)):
             raise ValueError("prefill_d128_f16_sm90: sink binding disagrees with has_sink")
@@ -3509,7 +3520,7 @@ class SM90FusedMultiHeadAttentionForward:
             block_table if cutlass.const_expr(self.page_size > 0) else None,
             block_table_v if cutlass.const_expr(self.page_size > 0) else None,
             cutlass.Int32(0),
-        ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream, min_blocks_per_mp=1)
+        ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream, min_blocks_per_mp=1, use_pdl=self.thd_setup_pdl)
 
 
 def compile(  # noqa: A001
