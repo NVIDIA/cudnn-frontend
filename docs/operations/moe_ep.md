@@ -1118,9 +1118,10 @@ Inference activation and expert weights accept:
 - MXFP8 `BlockScaledTensor` values with logical block axis 1.
 
 The current executable output format is BF16. The expert-combine path accepts
-BF16 or MXFP8. Batch-invariant execution requires BF16 combine. Inference
-`MoeEp(...)` / `autotune_inference(...)` do not support
-`compute_format=MoeFormat.NVFP4` (passing it raises `NotImplementedError`).
+BF16 or MXFP8. Batch-invariant execution requires BF16 combine. For `compute_format=MoeFormat.NVFP4`,
+`MoeEp(...)` and ungrouped `autotune_inference(...)` raise `NotImplementedError`.
+With an explicit `ep_group`, `autotune_inference(...)` raises a collective
+`RuntimeError` that includes the failing rank’s `NotImplementedError`.
 
 MXFP8 training accepts contiguous BF16/FP32 or MXFP8 block-scaled activation and
 gradient inputs. Execution weights use the configured E4M3 or E5M2
@@ -1161,10 +1162,11 @@ requirements apply.
   rejects `fc1_ring_slots > 0` or non-zero `CUDNN_NVFP4_FUSED_RING_BLOCKS`.
   `recompute_fc1=True` requires `nvfp4_fused_forward=True`.
 - **Unsupported entry points**: `prepare_training(enable_combine_wgrad=True)`
-  raises `ValueError`; inference (`forward`, `autotune_inference`),
-  `autotune_training_forward`, `autotune_training_backward`,
-  `training_backward`, and `training_wgrad` raise `NotImplementedError` in the
-  forward-only NVFP4 backend.
+  raises `ValueError`. Inference (`forward`, `autotune_inference`),
+  `autotune_training_forward`, `autotune_training_backward`, `training_backward`,
+  and `training_wgrad` raise `NotImplementedError` in the forward-only NVFP4 backend,
+  except that `autotune_inference` with an explicit `ep_group` reports the error
+  as a collective `RuntimeError`.
 - **EP1 / EP8 collectives**: EP1 or a single EP8 NVLink domain is supported;
   environment overrides (`CUDNN_NVFP4_FUSED_GATHER_CLUSTERS`,
   `CUDNN_NVFP4_FUSED_COMBINE_DEDUP`, `CUDNN_NVFP4_FUSED_HINT`,

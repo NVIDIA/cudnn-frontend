@@ -133,6 +133,7 @@ print("COMPILED")
 # (target, body, d_qk, d_v, Q heads per KV head). Causal, the arm the 4.9.0 regression hit; half precision only.
 _CASES = [
     ("sm_80", "sm80_bwd", 192, 128, 8),
+    ("sm_80", "sm80_bwd", 192, 192, 8),
     ("sm_80", "sm80_bwd", 256, 256, 8),
     ("sm_90a", "sm90_fwd", 64, 64, 8),
     ("sm_90a", "sm90_fwd", 128, 128, 8),
