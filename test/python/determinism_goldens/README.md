@@ -1328,7 +1328,7 @@ removed, its `fp8_tensor-128-1` case fails (a split plan's decode rows differ), 
 SM90's class and SM107's row on the shared body decline low-bit K/V below 8 keys (`test_low_bit_kv_small_pages_off_sm100_get_no_plan`,
 its FP8 cases run on H100 NVL: 3 passed).
 
-Not covered: E5M2 K/V (tested with E4M3), D256 per-(token, KV head) scales over pages below 8 keys (declined).
+Not covered: E5M2 K/V (tested with E4M3). D256 per-(token, KV head) scales over pages below 8 keys: see below.
 
 ### SM100 / SM103 NVFP4 K/V at D64 and D128 over pages below 8 keys (2026-12-25 PT)
 
@@ -1344,8 +1344,29 @@ phases, plans and CUDA Graph replay with the page-16 rows byte for byte. With th
 | SM100 (148 SMs) | same | `pytest -n 4 -m "L0 or L1 or L2" sdpa/frost/test_split_kv_heuristic.py` (after the split test's facts gained their K/V dtype) | 581 passed, 3 skipped |
 | H100 NVL | same | `pytest -m L0 sdpa/frost/test_sdpa_fwd_bi.py -k "small_pages_off_sm100 or low_bit_kv_small_pages_keep"` | 6 passed (FP8 and NVFP4 declined), 18 skipped |
 
-Not covered: SM103 and SM107 hardware (SM107 declines low-bit K/V over pages below 8 keys), D256 NVFP4 and per-(token,
-KV head) scales over pages below 8 keys (declined).
+Not covered: SM103 and SM107 hardware (SM107 declines low-bit K/V over pages below 8 keys), D256 NVFP4 over pages below 8 keys
+(declined).
+
+### SM100 / SM103 per-(token, KV head) FP8 scales on the D256 swap-AB decode placement (2026-12-25 PT)
+
+Engine 20573 now takes FP32 per-(token, KV head) `descale_k` / `descale_v` over FP8 K/V at D256, at every page size it
+serves (1, 2, 4 and at least 8 keys). Each softmax lane owns one key row, so it loads that key's two scales from the
+block table before the S tile lands (zero on a page past the request's last page or before the window's first page),
+scales the score before the mask and maximum, and multiplies its probability by the V scale for the PV operand (`+0` for a masked key), the
+arithmetic engine 20574 runs. No shared-memory stage is added: the scales go from global memory to registers.
+`test_fp8_kv_d256_small_pages_keep_the_page16_rows` and `test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile` gain an
+`fp8_token_head` axis: decode and multi-token decode at pages 1, 2 and 4 store the page-16 rows byte for byte under every
+plan and CUDA Graph replay, and the 32-row tile at pages 16 and 2 stores the dense prefill's rows under its fused, split
+and walked plans. A script over pages 1, 2, 4 and 16 (decode, four-token and eight-token steps) found every swap-AB plan
+equal to the dense prefill's rows (87 plans), with the page-16 swap-AB and lookahead plans storing the same bytes. With the
+K-scale multiply or the V-scale operand removed from the kernel, 18 of its plans fail each.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1519 passed, 35 skipped |
+
+Not covered: SM103 and SM107 hardware (SM107's row on the shared body declines per-(token, KV head) scales at D256),
+D256 NVFP4 on the swap-AB placement (it runs on engine 20574 at pages of at least 8 keys), E5M2 K/V (tested with E4M3).
 
 ### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
 
