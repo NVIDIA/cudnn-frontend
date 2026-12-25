@@ -24,8 +24,8 @@ def supported_gpu():
     error = cutedsl_requirement_error("simplified_sparse_attention", floor=(4, 8, 0))
     if error:
         pytest.skip(error)
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("Requires SM100 or SM103")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("Requires SM100, SM103 or SM107")
 
 
 @pytest.mark.usefixtures("supported_gpu")

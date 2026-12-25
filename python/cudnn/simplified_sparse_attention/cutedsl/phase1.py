@@ -592,8 +592,8 @@ def _validate_phase1_kf_inputs(
     tensors = (key, teacher_lse, q_idx, k_idx, starts, ends, query_valid, denominator)
     if not query.is_cuda or any(tensor.device != query.device for tensor in tensors):
         raise NotImplementedError("SSA Phase-1 KF requires all inputs on one CUDA device")
-    if torch.cuda.get_device_capability(query.device) not in ((10, 0), (10, 3)):
-        raise NotImplementedError("SSA Phase-1 KF supports SM100 and SM103 only; got capability " f"{torch.cuda.get_device_capability(query.device)}")
+    if torch.cuda.get_device_capability(query.device) not in ((10, 0), (10, 3), (10, 7)):
+        raise NotImplementedError("SSA Phase-1 KF supports SM100, SM103 and SM107 only; got capability " f"{torch.cuda.get_device_capability(query.device)}")
 
     expected_teacher_scale = 1.0 / math.sqrt(_KF_TEACHER_DIM)
     expected_student_scale = 1.0 / math.sqrt(_KF_INDEXER_DIM)
@@ -731,7 +731,7 @@ def dense_indexer_kl_forward(
         key_chunk_size: Maximum global key rows materialized at once.
         teacher_lse: Natural-log dense-teacher LSE from the paired attention
             call. Required only when ``use_kf`` is true.
-        use_kf: Select the fused SM100/SM103 CuTe kernel. Requires BF16
+        use_kf: Select the fused SM100/SM103/SM107 CuTe kernel. Requires BF16
             inputs, Hq in {16,32,96}, D=256, and indexer dimension 128.
             False selects the chunked PyTorch implementation.
 

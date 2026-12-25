@@ -12975,6 +12975,34 @@ skips, because no baseline exists for that runtime. SM103 is unverified.
 `warm_stress` is not run; the existing simplified sparse attention suite
 does not use it either, and these kernels are unchanged.
 
+### SM107 — 2026-12-25
+
+One Rubin GPU (cc 10.7, 216 SMs, 2300 W), PyTorch 2.14.1+cu130, cuDNN
+9.27.0, CuTe DSL 4.8.0, ran the whole `simplified_sparse_attention` L0
+directory without goldens for this runtime:
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest simplified_sparse_attention -m L0 -q -rfs
+```
+
+- Selected-key forward: replay, the scheduling boundary (433 rows) and every
+  batch change pass on all 9 routes, and the FP32 reference passes. The 9
+  goldens skip because this runtime has none.
+- Training forward and backward: four runs reported byte differences in the
+  classes SM103 already lists in `conftest.py` (indexer loss, `saved_dq_idx`,
+  `dk`; issues #3436 and #3524). The failing set changed from run to run, so
+  the SM107 entry lists whole classes rather than the cases one run hit: every
+  backward case, plus forward batch invariance and the scheduling boundary.
+  Forward replay and the forward goldens stay checked. The one forward-replay
+  difference seen, a 1-byte loss in `test_replay[bf16-h32-tail-fprop-cutedsl]`,
+  is the case SM103 already accepts by message, and SM107 now shares that rule.
+  These results match the SM107 column of the support page: forward replay
+  holds, batch invariance does not, and the backward is not guaranteed.
+- With that scope, two consecutive passes in one job: 223 passed, 56 skipped,
+  0 failed each.
+- The JAX suites skip (no JAX in this environment); the JAX entry points stay
+  SM100 and SM103 only.
+
 ## Simplified sparse attention JAX — 2026-11-09
 
 The JAX suite is
