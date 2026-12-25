@@ -904,10 +904,16 @@ def test_sm90_thd_override_declarations_share_one_compile():
     from cudnn.frost import compiled_cache
 
     hq, hk, d, b = 8, 2, 128, 8
+    entries = []
     for i, (ql, kl) in enumerate([(96, 320), (40, 712)]):
+        hits = compiled_cache.stats()["memo_hits"]
         with compiled_cache.refuse_compiles() if i else contextlib.nullcontext():
             g, t = _thd_graph(b, ql, kl, hq, hk, d, override_enabled=True, arch="sm90")
         assert _is_plan_for(g.get_plan_name_at_index(g._plan_index), "sdpa_fwd_sm90_d128_multi_q")
+        if i:
+            # The reuse came from the device-keyed cache, which also records the entry this graph serializes.
+            assert compiled_cache.stats()["memo_hits"] > hits
+        entries.append(g._plan_kernel_entries[g._plan_index])
         b2, ql2, kl2 = 3, 17, 129
         live = _buffers(b2, ql2, kl2, hq, hk, d, seed=11 + i)
         uids = [t[n].get_uid() for n in ("q", "k", "v", "o", "stats", "cu_q", "cu_kv", "off_q", "off_kv", "off_lse")]
@@ -919,6 +925,8 @@ def test_sm90_thd_override_declarations_share_one_compile():
         o_ref, lse_ref = _reference(live, b2, ql2, kl2, hq, hk, d)
         torch.testing.assert_close(live["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(live["lse"], lse_ref, atol=1e-3, rtol=1e-3)
+    if compiled_cache.enabled() and compiled_cache.memo_enabled():
+        assert entries[0] and entries[1] == entries[0]
 
 
 @requires_pre_rubin_blackwell
