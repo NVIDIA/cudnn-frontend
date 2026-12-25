@@ -154,3 +154,37 @@ def test_sdpa_dropout_with_sink_token(bwd_implementation, s_q_s_kv, request, cud
     if bwd_implementation is not None:
         cfg.bwd_implementation = bwd_implementation
     exec_sdpa(cfg, request, cudnn_handle)
+
+
+@pytest.mark.L0
+def test_sdpa_dbias_auto_falls_back_to_composite(cudnn_handle):
+    """AUTO serves a dBias whose shape differs from the bias, which the unified backward declines."""
+    b, h, s, d = 2, 4, 256, 64
+    graph = cudnn.pygraph(
+        io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT, handle=cudnn_handle
+    )
+
+    def tensor(dim, data_type=cudnn.data_type.HALF):
+        stride = [1] * len(dim)
+        for i in range(len(dim) - 2, -1, -1):
+            stride[i] = stride[i + 1] * dim[i + 1]
+        return graph.tensor(dim=dim, stride=stride, data_type=data_type)
+
+    q, k, v, o, dO = (tensor((b, h, s, d)) for _ in range(5))
+    grads = graph.sdpa_backward(
+        q=q,
+        k=k,
+        v=v,
+        o=o,
+        dO=dO,
+        stats=tensor((b, h, s, 1), cudnn.data_type.FLOAT),
+        attn_scale=d**-0.5,
+        bias=tensor((b, 1, s, s)),
+        dBias=tensor((1, h, s, s)),
+    )
+    for grad in grads:
+        grad.set_output(True)
+    graph.validate()
+    graph.build_operation_graph()
+    graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    graph.check_support()
