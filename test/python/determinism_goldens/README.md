@@ -1310,6 +1310,23 @@ before the slot's release.
 
 Not covered: SM107 (the FP8 D256 swap-AB rows are SM100 / SM103 placements), and the CUDA 12 DSL itself.
 
+### SM100 / SM103 FP8 K/V at D64 and D128 over pages below 8 keys (2026-12-25 PT)
+
+Engine 20572 now takes FP8 K/V at D64 and D128, with per-tensor or per-(token, KV head) `descale_k` / `descale_v`,
+over pages of 1, 2 and 4 keys: the load warp's lanes copy each raw tile into the raw slot with 16 B `cp.async` in the layout
+the TMA row boxes write, and the converter warpgroup widens it as before. `test_fp8_kv_small_pages_keep_the_page16_rows`
+compares decode, multi-token decode, verify-width steps and chunked prefill at pages 1, 2 and 4, under every offered plan
+and CUDA Graph replay, with the page-16 rows byte for byte (D64 and D128, both scale forms). With the gather's swizzle
+removed, its `tensor-128-1` case fails (a split plan's decode rows differ), so the check sees a wrong raw layout.
+`test_fp8_kv_raw_slots_under_warm_stress` adds D128 at page 2, where the slot refills come from `cp.async`. NVFP4 K/V over
+pages below 8 keys stays declined (`test_nvfp4_kv_over_small_pages_gets_no_plan`).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1511 passed, 29 skipped |
+
+Not covered: E5M2 K/V (tested with E4M3), SM103 and SM107 hardware, NVFP4 K/V and D256 per-(token, KV head) scales over pages below 8 keys (declined).
+
 ### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
 
 `sdpa/frost/test_sdpa_fwd_bi.py` runs its FP8 K/V cells on engine 20571's 64 x 64 three-warpgroup placement: E4M3 and
