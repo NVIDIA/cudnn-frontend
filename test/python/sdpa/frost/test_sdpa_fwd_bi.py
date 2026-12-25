@@ -1910,6 +1910,8 @@ def test_fp8_kv_raw_slots_under_warm_stress(d, page):
 
     if d not in FP8_KV_DIMS:
         pytest.skip(f"the class takes FP8 K/V at D{d} on SM100 / SM103 / SM107")
+    if page < 8 and _SM == 90:
+        pytest.skip("the SM90 class takes FP8 K/V over pages of at least 8 keys")
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn)
     run = _dense(reqs, _full(reqs), d, dtype, page=page)
@@ -2149,7 +2151,9 @@ def test_fp8_kv_d256_small_pages_keep_the_page16_rows(page):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103) or 128 not in FP8_KV_DIMS, reason="the single-Q body gathers FP8 K/V pages below 8 keys on SM100 / SM103")
+@pytest.mark.skipif(
+    _SM not in (100, 103, 107) or 128 not in FP8_KV_DIMS, reason="the single-Q body gathers FP8 K/V pages below 8 keys on SM100 / SM103 / SM107"
+)
 @pytest.mark.parametrize("page", [1, 2, 4])
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("scales", ["tensor", "token_head"])
@@ -2158,7 +2162,7 @@ def test_fp8_kv_small_pages_keep_the_page16_rows(scales, d, page):
     with cp.async), with per-tensor descales or per-(token, KV head) scales, store the bytes the same rows store at page 16
     under every offered plan and CUDA graph replay, for decode, multi-token decode, verify-width steps and chunked prefill."""
     if scales == "token_head" and d not in TH_KV_DIMS:
-        pytest.skip(f"the class takes per-key scales at D{d} on SM100 / SM103")
+        pytest.skip(f"the class takes per-key scales at D{d} here")
     dtype = torch.bfloat16
     if scales == "token_head":
         reqs, descale = _th_problem(d, lengths=_lengths_for(d)), {}
