@@ -27,7 +27,10 @@ def in_pilot_domain(facts):
         and not (facts.invalid or facts.is_backward)
         and facts.dtype in (data_type.HALF, data_type.BFLOAT16)
         and not (facts.is_fp8 or facts.is_mxfp8)
-        and facts.uniform_dtype
+        and (
+            facts.uniform_dtype
+            or ((facts.d_qk, facts.d_v) == (256, 256) and facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2) and facts.dtype_o == facts.dtype)
+        )
     )
 
 
