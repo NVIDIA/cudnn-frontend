@@ -1908,8 +1908,11 @@ With `use_deterministic_algorithm=True`, the dense FP16 D128 split on
 and changes to another batch member's dO, including partial causal tiles
 on SM120. Causal dQ launches `(H_q, B, num_q_tiles)` with reversed
 `q_block` (when `num_q_tiles <= 65535`); each dQ tile still accumulates
-keys in ascending order. This does not establish invariance across plans
-or SM121 hardware.
+keys in ascending order. On the RTX 5070 Laptop (cc 12.0), FP16 D192/V128
+and D256/V256 also match the reference and replay bitwise with full tiles
+and tails. D256 preserves dQ/dK/dV bytes across reordered and duplicated
+batches and changed-neighbor inputs in the tested dense causal configuration.
+This does not establish invariance across plans or SM121 hardware.
 
 ## SM120 packed backward
 
