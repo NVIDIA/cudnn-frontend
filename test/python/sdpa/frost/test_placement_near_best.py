@@ -49,7 +49,9 @@ from cudnn.engines.heuristics import is_backend_block, is_last_resort
 from cudnn.engines.manifest import MANIFEST
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.cpu_only_test
+# Host-side and arch-independent. The owner lane is the sm100 GPU lane, which every placement change runs;
+# GPU lanes deselect cpu_only_test, so that marker would leave this to the separately gated CPU lane.
+pytestmark = pytest.mark.host_only(100)
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "placement_cells.json.gz")
 PRIVATE_FIXTURES = "CUDNN_FE_PLACEMENT_CELLS"

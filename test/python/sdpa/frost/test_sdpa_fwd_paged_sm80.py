@@ -398,7 +398,8 @@ def test_native_thd_paged_sink_rebind_replay(dtype, graph_mode, mask, dims, cudn
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("window", [None, 16], ids=["causal", "swa"])
 @pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged"])
-def test_native_thd_sink_determinism(dtype, window, paged):
+@pytest.mark.parametrize("pack_gqa,splits", [(False, 1), (True, 1), (True, 3)], ids=["unpacked", "pack", "pack-split3"])
+def test_native_thd_sink_determinism(dtype, window, paged, pack_gqa, splits):
     from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
 
     b, h, hk, d, page, cap, sq, sk = 4, 8, 2, 64, 16, 128, 17, 65
@@ -454,6 +455,8 @@ def test_native_thd_sink_determinism(dtype, window, paged):
         tile_m=64,
         tile_n=64,
         sched_policy=0,
+        pack_gqa=pack_gqa,
+        split_kv=splits,
     )
     assert api.check_support()
     api.compile()
@@ -536,7 +539,9 @@ def test_native_thd_sink_determinism(dtype, window, paged):
     finally:
         graph.reset()
     assert_golden(
-        f"sdpa-sm80-thd-{'paged' if paged else 'dense'}-sink-{str(dtype).split('.')[-1]}-window{window}",
+        f"sdpa-sm80-thd-{'paged' if paged else 'dense'}-sink-{str(dtype).split('.')[-1]}-window{window}"
+        + ("-pack" if pack_gqa else "")
+        + (f"-split{splits}" if splits > 1 else ""),
         {"q": qq, "k": kk, "v": vv, "sink": sink_cpu},
         expected,
     )
