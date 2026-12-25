@@ -26,7 +26,7 @@ records; W is the per-value write gate):
   State  : S_prev[DK,DV]  (recurrent state, held in TMEM, fp32 carry; a b16 copy is the state GEMMs' A operand)
   K*state GEMM   : KS[BT,DV]  = k_decay @ S_prev
   Q*state GEMM   : QS[BT,DV]  = q_decay @ S_prev
-  Y              : Y = W .* V - KS                                (b16, the U input slot; BF16: fp32 residual, then one Y rounding)
+  Y              : Y = W .* V - KS                                (b16, the U input slot; fp32 residual, then one Y rounding)
   KV update GEMM : S_upd[DK,DV] = T^T @ Y                         (the T record in the K restore slot; left then right key half)
   QKV GEMM       : O_acc[BT,DV] = QS + A @ Y
   Epilogue:

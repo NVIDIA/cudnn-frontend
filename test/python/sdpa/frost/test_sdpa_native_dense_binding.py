@@ -330,8 +330,18 @@ def test_native_dense_empty_geometry_and_observed_bytes():
 
 
 @pytest.mark.cpu_only_test
-def test_native_dense_shared_table_stride_host_contract():
+def test_native_dense_single_q_independent_table_strides():
     s, facts, _ = _fixture(paged=True)
+    first = _equal(s, facts)
+    changed = dict(facts, block_table_v=facts["block_table_v"]._replace(strides=(16, 2), span=63))
+    second = _equal(s, changed)
+    assert first[s.index["table_v_strides"]] == second[s.index["table_strides"]] == (8, 1)
+    assert second[s.index["table_v_strides"]] == (16, 2)
+
+
+@pytest.mark.cpu_only_test
+def test_native_dense_shared_table_stride_host_contract():
+    s, facts, _ = _fixture(paged=True, d=256)
     assert "table_v_strides" not in s.index
     _equal(s, facts)
     changed = dict(facts, block_table_v=facts["block_table_v"]._replace(strides=(16, 2), span=63))
