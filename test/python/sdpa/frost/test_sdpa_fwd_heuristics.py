@@ -2028,7 +2028,7 @@ def test_rubin_paged_d64_one_tile_gqa_chunk_that_fills_a_wave_splits(b, s_q, s_k
     assert paged_thd_split_choice(spec.capabilities, facts, first_wave=True)[0] == 1, "the first-wave score keeps one wave"
 
 
-@pytest.mark.cpu_only_test
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over",
