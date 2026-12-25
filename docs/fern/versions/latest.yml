@@ -326,6 +326,12 @@ navigation:
           - page: DSv4.1 Vision RoPE Backward
             path: ../../operations/rope/vision_rope_backward.md
             slug: vision_rope_backward
+      - section: Sampling
+        slug: operations/sampling
+        contents:
+          - page: Batch-invariant softmax, log-softmax and token log-probabilities
+            path: ../../operations/sampling/batch_invariant_softmax.md
+            slug: batch_invariant_softmax
       - page: Slice
         path: ../../operations/Slice.md
         slug: operations/Slice

@@ -494,6 +494,28 @@ with symbolic fake tensors, orders cross-stream pool initialization via
 cudnn.frost.init_order, fixes the divergent TMEM subset barrier and pipeline tail wait,
 and adds Rule 11 consume_then_arrive stage-release ordering.
 
+The batch-invariant softmax, log-softmax and token log-probability operators (class
+lse.row) in python/cudnn/sampling/batch_invariant/ and their exact CPU models, Lean model,
+case generator and tests in test/python/sampling/cutedsl/ adapt Apache-2.0 sources from
+FlashInfer at commit e9d1911de3dcab2af049314068d9f2852d767bf0: the specification, term
+algebra, configuration space and dispatcher, CuTe-DSL kernel, entry points and fingerprints
+(spec.py, sterm.py, schedule.py, kernel.py, api.py and classes.py) from
+flashinfer/batch_invariant/sampling/, with the unsupported-input error and output-buffer
+checks of flashinfer/batch_invariant/support.py (as _support.py); the exact CPU models
+reference.py and mufu_device.py (as sampling_reference.py and sampling_mufu_device.py);
+the Lean 4 model, conformance runner and axiom checker from flashinfer/batch_invariant/lean/
+(lakefile.lean, Axioms.lean, SamplingMain.lean, BIKernels.lean and BIKernels/Canon.lean,
+Semantics.lean, Support.lean, Export.lean, QuantExport.lean, Sampling.lean and
+SamplingCases.lean); the case generator sampling/lean_cases.py (as sampling_lean_cases.py);
+and the tests tests/utils/test_batch_invariant_sampling.py and
+tests/batch_invariant/test_sampling_lean.py. Each adapted file keeps its upstream notice.
+The cuDNN Frontend port reuses the reduction engine, floating-point interfaces and CuteF32
+primitives already adapted in python/cudnn/quantize/batch_invariant/, compiles and caches
+the kernel through cudnn.frost.compiled_cache, compiles unused kernel operands out instead
+of binding placeholder tensors, orders each reuse of the shared-memory exchange buffers
+behind the values the thread read from them, and replaces FlashInfer's launch and
+validation layer.
+
 FlashInfer's NOTICE:
 
     FlashInfer
