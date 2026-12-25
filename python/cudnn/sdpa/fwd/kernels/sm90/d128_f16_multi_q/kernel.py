@@ -2604,12 +2604,32 @@ class SM90FusedMultiHeadAttentionForward:
             schedule = claim.schedule if cutlass.const_expr(self.thd_varlen) else None
             if cutlass.const_expr(self.thd_origins is not None):
                 acquired_batch = cute.arch.make_warp_uniform(cutlass.Int32(-1))
+                if cutlass.const_expr(self.b > 8):
+                    meta_t, n_b, _ = schedule
+                    mbase = cute.recast_ptr(meta_t.iterator + THD_MAPS_OFF(n_b), dtype=cutlass.Int64).raw_ptr().tospace(cutlass.AddressSpace.generic)
+                    single_k = mbase + (n_b + cutlass.Int32(1)) * TENSOR_MAP_QWORDS
+                    single_v = mbase + (cutlass.Int32(2) * n_b + cutlass.Int32(1)) * TENSOR_MAP_QWORDS
+                    compact_kv = cute.arch.make_warp_uniform((mbase + n_b * TENSOR_MAP_QWORDS).load() != cutlass.Int64(0))
+                    if compact_kv:
+                        for desc_ptr in (single_k, single_v):
+                            prims.fence_proxy_acquire(prims.MemScope.GPU, desc_ptr, 128, from_proxy=prims.Proxy.GENERIC, to_proxy=prims.Proxy.TENSORMAP)
+                            prims.prefetch_tensormap(desc_ptr)
             while self.live(item, schedule):
                 if cutlass.const_expr(self.causal_claim and not self.thd_varlen):
                     ticket = self.claim_issue(claim)
                 work = self.work_of(item, schedule)
                 if cutlass.const_expr(self.thd_origins is not None):
-                    if work.batch != acquired_batch:
+                    if cutlass.const_expr(self.b > 8):
+                        if compact_kv:
+                            work.k_desc_ptr = single_k
+                            work.v_desc_ptr = single_v
+                            work.kv_offset = work.kv_compact_off
+                        elif work.batch != acquired_batch:
+                            for desc_ptr in (work.k_desc_ptr, work.v_desc_ptr):
+                                prims.fence_proxy_acquire(prims.MemScope.GPU, desc_ptr, 128, from_proxy=prims.Proxy.GENERIC, to_proxy=prims.Proxy.TENSORMAP)
+                                prims.prefetch_tensormap(desc_ptr)
+                            acquired_batch = cute.arch.make_warp_uniform(work.batch)
+                    elif work.batch != acquired_batch:
                         for desc_ptr in (work.k_desc_ptr, work.v_desc_ptr):
                             prims.fence_proxy_acquire(prims.MemScope.GPU, desc_ptr, 128, from_proxy=prims.Proxy.GENERIC, to_proxy=prims.Proxy.TENSORMAP)
                             prims.prefetch_tensormap(desc_ptr)
@@ -2823,6 +2843,7 @@ class SM90FusedMultiHeadAttentionForward:
             k_desc_ptr = base + (n_batch + 1) * TENSOR_MAP_QWORDS
             v_desc_ptr = base + (n_batch + 2) * TENSOR_MAP_QWORDS
             lse_offset = q_offset
+            kv_compact_off = kv_offset
             if cutlass.const_expr(self.thd_origins is not None):
                 k_desc_ptr = base + (n_batch + 1 + batch) * TENSOR_MAP_QWORDS
                 v_desc_ptr = base + (2 * n_batch + 1 + batch) * TENSOR_MAP_QWORDS
@@ -2882,6 +2903,7 @@ class SM90FusedMultiHeadAttentionForward:
             o_scale=o_scale,
             q_offset=q_offset,
             kv_offset=kv_offset,
+            kv_compact_off=kv_compact_off if cutlass.const_expr(self.thd_varlen) else cutlass.Int32(0),
             lse_offset=lse_offset,
             k_desc_ptr=k_desc_ptr,
             v_desc_ptr=v_desc_ptr,
@@ -3470,6 +3492,7 @@ class SM90FusedMultiHeadAttentionForward:
                 False,
                 schedule,
                 self.thd_setup_pdl,
+                self.KV_TILE if self.persistent and self.b > 8 else 0,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         elif cutlass.const_expr(self.thd_varlen):
             build_thd_meta_o_descs_kernel(
