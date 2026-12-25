@@ -4294,10 +4294,10 @@ def _sm100_d256_specs():
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
         # FP8 and NVFP4 K/V widened exactly in the load and store warps, with per-tensor descales (descale_v multiplies O
-        # before its rounding).
+        # before its rounding) or, over FP8 K/V on dense or paged K/V, per-(token, KV head) ones.
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
         nvfp4_kv_d_shapes=frozenset({(256, 256)}),
-        kv_descales=frozenset({"tensor"}),
+        kv_descales=frozenset({"tensor", "token_head"}),
         # The per-row key mask over half K/V, under dense, padded or THD queries.
         key_mask=True,
         key_mask_thd=True,
@@ -4701,7 +4701,7 @@ def _sm107_bi_lookahead_spec():
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
         mixed_fp8_kv_d_shapes=sm100.mixed_fp8_kv_d_shapes,
-        kv_descales=sm100.kv_descales,
+        kv_descales=frozenset({"tensor"}),  # per-(token, KV head) scales at D256 stay SM100 / SM103
         # The SM107 row serves D256 key_mask on its swap-AB decode placement only.
         key_mask=False,
         key_mask_thd=False,

@@ -1194,6 +1194,27 @@ of zero-filled, the page-16 case stores different O bytes at (request 0, token 5
 
 Not covered: per-(token, KV head) scales at D256, ragged K/V (declined for NVFP4 at every head dim), SM90 D256.
 
+### SM100 / SM103 per-(token, KV head) FP8 scales at D256 on the lookahead pair (2026-12-16 PT)
+
+Engine 20574 takes FP32 per-(token, KV head) `descale_k` / `descale_v` over FP8 K/V at D256: the load warp stages each
+tile's K and V scales with 4-byte `cp.async` copies into a three-slot ring (K(t), V(t), K(t + 1), ...), and the softmax
+releases a slot after its last read. `sdpa/frost/test_sdpa_fwd_bi.py` runs `test_fp8_kv_token_head_scales_phases_agree[d256-e4m3]`
+(every phase and plan stores the dense prefill's rows, within tolerance of FP64 over the scaled K/V),
+`test_fp8_kv_unit_token_head_scales_keep_the_bits[256]` (unit scales store the per-tensor FP8 bits),
+`test_d256_lookahead_split_matches_the_fused_rows[e4m3_token_head]` (the chunk split and the walk store the fused rows),
+`test_low_bit_kv_skips_pages_before_the_window[fp8_per_key-256-*]` and `test_fp8_kv_token_head_scale_ring_under_warm_stress`
+(a fixed plan refilling the ring 1587 times per launch with key-by-key scales: warm and poisoned launches agree with the
+cold reference; cluster-2 control 200 of 200). With the load warp's wait for a free slot removed, the stress test fails
+(the cold launches disagree).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "token_head or d256_lookahead or skips_pages_before_the_window or warm_stress or 256"` | 71 passed, 7 skipped |
+| B200 (SM100, 148 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1 or L2 or L3 or L4" sdpa/frost/test_sdpa_fwd_bi.py -k "token_head or scale_ring or admission_reads_its_launch_grid"` | 23 passed, 2 skipped; warm and poisoned 0 of 3000, control 200 of 200 |
+| B300 (SM103, 148 SMs) | same | same | 23 passed, 2 skipped; warm and poisoned 0 of 3000, control 200 of 200 |
+
+Not covered: ragged K/V under THD Q at D256 (declined), SM107 (its class has no D256 placement).
+
 ### SM100 / SM103 batch-invariant D256 chunk split on the lookahead pair (2026-12-16 PT)
 
 Engine 20574 offers `KV_CHUNK_SPLIT=1` under dense or padded Q: one absolute 512-key chunk per CTA pair, stored
