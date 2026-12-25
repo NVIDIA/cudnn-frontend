@@ -189,7 +189,11 @@ class SdpaDenseBinder {
                                : "native dense binding requires a supported half attention head dimension pair");
         fp32_partial_ = flag("fp32_partial");
         // A batch-invariant split: FP32 partials on the O port itself and a Stats region of two slabs (ms, L).
-        bi_split_      = py::hasattr(spec, "bi_split") && flag("bi_split");
+        bi_split_    = py::hasattr(spec, "bi_split") && flag("bi_split");
+        fp32_o_port_ = py::hasattr(spec, "fp32_o_port") && flag("fp32_o_port");
+        // Planes of the split Stats region: two for the batch-invariant (ms, L) and the FP8 decode's (max, log-sum).
+        stats_planes_ = py::hasattr(spec, "stats_planes") ? integer("stats_planes") : (bi_split_ ? 2 : 1);
+        if (stats_planes_ != 1 && stats_planes_ != 2) invalid("native split binding takes one or two Stats planes");
         ragged_        = flag("ragged");
         ragged_q_lens_ = py::hasattr(spec, "ragged_q_lens") ? integer("ragged_q_lens") : 0;
         if (ragged_q_lens_ < 0 || ragged_q_lens_ > 2 || (ragged_q_lens_ && !ragged_))
@@ -266,11 +270,12 @@ class SdpaDenseBinder {
             if (combine.is_none()) invalid("native split binding requires a combine artifact");
             const auto partial_dtype = py::cast<std::string>(expect["o"]);
             const auto output_dtype  = py::cast<std::string>(combine.attr("output_dtype"));
-            if ((fp32_partial_ || bi_split_) ? partial_dtype != "float32"
-                                             : ((!quantized_ && partial_dtype != output_dtype) ||
-                                                (partial_dtype != "float16" && partial_dtype != "bfloat16")))
+            const bool fp32_partials = fp32_partial_ || bi_split_ || fp32_o_port_;
+            if (fp32_partials ? partial_dtype != "float32"
+                              : ((!quantized_ && partial_dtype != output_dtype) ||
+                                 (partial_dtype != "float16" && partial_dtype != "bfloat16")))
                 invalid("native split binding requires matching half or FP32 partials");
-            const int64_t partial_bytes = (fp32_partial_ || bi_split_) ? 4 : 2;
+            const int64_t partial_bytes = fp32_partials ? 4 : 2;
             combine_fn_                 = combine.attr("fn");
             combine_owner_              = combine.attr("owner");
             combine_gate_               = py::hasattr(combine, "gate") && !combine.attr("gate").is_none();
@@ -283,7 +288,7 @@ class SdpaDenseBinder {
             const auto rows      = multiply(multiply(split_, b_), multiply(qh_, sq_));
             if (lse_offset_ < multiply(multiply(rows, d_v_), partial_bytes) || lse_offset_ % 16)
                 invalid("invalid native split workspace layout");
-            workspace_bytes_ = add(lse_offset_, multiply(rows, bi_split_ ? 8 : 4));
+            workspace_bytes_ = add(lse_offset_, multiply(rows, 4 * stats_planes_));
         }
         // Plain sdpa may retain half Q/O while the compiled kernel reads FP8 K/V.
         // Cache each port's declared type; runtime binding still checks it exactly.
@@ -1101,8 +1106,9 @@ class SdpaDenseBinder {
     int offset_bits_ = 32;
     bool ragged_, has_total_q_ = false, ragged_lse_head_major_ = false;
     int64_t ragged_q_lens_ = 0;
+    int64_t stats_planes_  = 1;
     bool paged_, hnd_, v_hnd_, has_lse_, has_sink_, seq_kv_, seq_q_, shape_fixed_, lpt_fixed_, tail_native_, causal_,
-        bottom_right_, fp32_partial_, dense_flex_, bi_split_ = false, combine_gate_ = false;
+        bottom_right_, fp32_partial_, dense_flex_, bi_split_ = false, fp32_o_port_ = false, combine_gate_ = false;
     bool combine_q_lens_  = false;
     bool combine_o_scale_ = false;
     size_t o_scale_index_ = SIZE_MAX;
