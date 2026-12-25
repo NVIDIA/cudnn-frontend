@@ -118,6 +118,7 @@ from cudnn.sdpa.fwd.config_sm120 import (
 )
 from cudnn.sdpa.fwd.engines import (
     device_split_domain,
+    unbounded_override_split,
     select_sm107_half_geometry,
     sm100_legacy_policy_spec,
     ENGINE_SPECS,
@@ -129,6 +130,7 @@ from cudnn.sdpa.fwd.engines import (
     thd_split_domain,
     sm90_paged_thd_domain,
     sm120_thd_split_domain,
+    sm80_thd_split_domain,
     _selected_d_shape,
     _synth_kv_padding,
     _thd_decode_leg,
@@ -332,6 +334,9 @@ _SM80_SPLIT_KV_COMBINE_COST = 0.02
 # holdout cells, 1.267 -> 1.005 on the A100 nightly's 114 shapes; no changed cell past 1.030 / 1.008 / 1.017 of the previous choice.
 _SM80_PAGED_DECODE_SPLIT = dict(ctas_per_sm=2, cta_cost=1.0, combine_cost=0.0, combine_floor=0.0, min_tiles=2)
 _SM80_PAGED_DECODE_MAX_S_Q = 8
+# SM80 paged THD-Q (serving prefill / mixed batches, _sm80_paged_thd_split): the paged decode model's constants on the THD launch
+# (one CTA per tile_m packed rows of the longest sequence).
+_SM80_PAGED_THD_SPLIT = dict(_SM80_PAGED_DECODE_SPLIT)
 # SM100 / SM103 paged per-tensor FP8 D64 decode on the swap-AB tile (_sm100_fp8_paged_d64_swap_split): waves count two light CTAs
 # per SM, a CTA re-pays eight KV tiles, each partial costs a tenth of a tile in the combine, and a split keeps two KV tiles.
 # Fitted on a forced split ladder (study f12_sm100_fp8_d64_swap_split, B200 + B300, one constant set for both parts).
@@ -378,6 +383,12 @@ _SM100_DECODE_SPLIT_SM_COUNT = 148
 _SM80_D256_DECODE_SPLIT_MIN_KV_TILES = 8
 _SM80_D256_DECODE_SPLIT_MAX_WAVES = 16
 _SM80_SPLIT_PARTIAL_O_MAX_ELEMS = 1 << 31  # SM80 split-KV faults once the partial-O buffer reaches 2^31 elements
+# A100 paged half decode / MTP / verify on a small packed launch (_sm80_small_grid_split): at most this many launch units split to
+# fill two CTAs per SM, at most _SM80_SMALL_GRID_MAX_SPLIT splits and one KV tile per split, at any count. Larger launches keep the models
+# above, which win there. Partials stay under 2 x 108 Q tiles of 64 rows x d_v.
+_SM80_SMALL_GRID_MAX_UNITS = 8
+_SM80_SMALL_GRID_MAX_SPLIT = 108
+_SM80_SMALL_GRID_SM_COUNT = 108
 # What ONE split adds to the combine's LATENCY, in the same units, when the
 # combine runs its serial one-warp-per-row form -- sm100/split_combine routes
 # S_q of _SERIAL_COMBINE_MIN_SQ and up there. That kernel walks the split axis
@@ -2760,6 +2771,8 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
             and not sm90_paged_thd
             and (facts.d_qk, facts.d_v) not in caps.thd_pack_gqa_d_shapes
             and not rubin_paged_thd_pack
+            # SM80 THD packs in its timed split domain only; elsewhere the class keys stay those of the unpacked plan.
+            and not _sm80_paged_thd_split(caps, facts)
         )
         and not (facts.has_epilogue_gate and not rubin_decode_tile)
         and facts.h_q != facts.h_kv
@@ -2803,6 +2816,8 @@ def _pack_gqa_group(caps: Capabilities, facts, tile_m: Optional[int], packed: Op
     if not packed:
         return 1
     g = facts.h_q // facts.h_kv
+    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+        return g
     # The launched geometry: the owner's contract, not _requires_divisible's decode-only preference.
     p = pack_gqa_group_size(
         g, tile_m or 128, partial=pack_gqa_partial(caps, facts), requires_divisible=pack_gqa_requires_divisible(caps, facts, SdpaFwdKnobs(split_kv=split_kv))
@@ -2853,6 +2868,23 @@ def _sm120_paged_thd_split(caps: Capabilities, facts, tile_m: Optional[int]) -> 
     if _selected_d_shape(caps, facts) == _SM120_D256_FLAVOR and not (sm120_d256_split_mask(facts) and facts.s_kv >= _SM120_PAGED_THD_D256_SPLIT_MIN_KV):
         return False
     return not (facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask)
+
+
+def _sm80_paged_thd_split(caps: Capabilities, facts) -> bool:
+    """A100 half THD-Q over a paged cache whose split and packing the SM80 bodies serve (engines.sm80_thd_split_domain), in the
+    timed domain: D64 / D128 / D256, bottom-right causal, no window, sink, bias or kv_mask. Other graphs keep the unsplit,
+    unpacked plan their placement entries were fitted on."""
+    return (
+        caps.sm_hi == 80
+        and facts.has_paged_kv
+        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+        and facts.d_qk == facts.d_v
+        and facts.d_qk in (64, 128, 256)
+        and facts.causal
+        and facts.bottom_right
+        and sm80_thd_split_domain(caps, facts)
+        and not (facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask)
+    )
 
 
 def _sm120_paged_dense_q_prefill_split(caps: Capabilities, facts) -> bool:
@@ -2909,6 +2941,8 @@ def _sm120_thd_packed(caps: Capabilities, facts) -> bool:
 
 def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     """The measured native-half THD causal family, separate from decode."""
+    if caps.sm_lo == 80:
+        return _sm80_paged_thd_split(caps, facts) and facts.h_kv > 0 and facts.h_q // facts.h_kv > 1
     if caps.sm_lo == 90:
         return _sm90_paged_thd_packed(caps, facts)
     if caps.sm_lo == 120:
@@ -3038,6 +3072,9 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
     ``(False, True)`` when it is only eligible, ``(False,)`` when it is not.
     ``split_kv`` is the set's split (None = some plan): a GATED d256 graph packs
     only on the decode tile's split, whose combine applies the gate."""
+    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+        # The decode body packs the whole group into its MMA N axis, whatever the group's divisibility of tile_m.
+        return (facts.h_q != facts.h_kv,)
     if not _pack_gqa_eligible(caps, facts, tile_m, split_kv, cga) or _sm90_one_wg_graph(caps, facts):
         return (False,)
     if facts.thd and not _thd_decode_leg(caps, facts):
@@ -3234,6 +3271,48 @@ def _sm80_d256_decode_split_choice(facts, tile_m: Optional[int], tile_n: Optiona
     return split
 
 
+def _sm80_small_grid_launch(facts, tile_m: Optional[int], tile_n: Optional[int], pack_g: int) -> Tuple[int, int]:
+    """(launch units, KV tiles) of an SM80 paged PackGQA decode at the tiles the adapter runs when the graph requests none."""
+    tm = (
+        tile_m
+        or _sm80_config.packed_decode_tile_m(facts.d_qk, facts.d_v, facts.s_q, pack_g)
+        or _sm80_config.default_tile_m(facts.d_qk, facts.d_v, facts.s_q, facts.thd)
+    )
+    tn = tile_n or _sm80_config.default_tile_n(facts.d_qk, facts.d_v, facts.s_q, facts.thd, tm)
+    return facts.b * (facts.h_q // pack_g) * _ceil_div(facts.s_q * pack_g, tm), _ceil_div(facts.s_kv, tn)
+
+
+def _sm80_small_grid_split(caps: Capabilities, facts, tile_m: Optional[int], tile_n: Optional[int], pack_g: int) -> bool:
+    """A100 paged half PackGQA decode / MTP / verify (S_q <= _SM80_PAGED_DECODE_MAX_S_Q, d64 / d128 / d256, no window, sink or bias,
+    the whole cache visible) whose launch has at most _SM80_SMALL_GRID_MAX_UNITS units: the domain of _sm80_small_grid_split_choice."""
+    top_left = (facts.causal or facts.right_band_widening) and not facts.bottom_right
+    right = facts.right_bound if facts.right_band_widening else 0
+    return (
+        caps.sm_hi == 80
+        and tuple(facts.device_cc or ()) == (8, 0)
+        and facts.device_sm_count == _SM80_SMALL_GRID_SM_COUNT
+        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+        and facts.has_paged_kv
+        and not facts.thd
+        and facts.window_left is None
+        and not (facts.has_sink or facts.has_bias)
+        and not (top_left and facts.s_q + right < facts.s_kv)
+        and facts.d_qk == facts.d_v
+        and facts.d_qk in (64, 128, 256)
+        and facts.s_q <= _SM80_PAGED_DECODE_MAX_S_Q
+        and pack_g > 1
+        and pack_g * facts.h_kv == facts.h_q
+        and _sm80_small_grid_launch(facts, tile_m, tile_n, pack_g)[0] <= _SM80_SMALL_GRID_MAX_UNITS
+    )
+
+
+def _sm80_small_grid_split_choice(facts, tile_m: Optional[int], tile_n: Optional[int], pack_g: int, sm_count: int) -> int:
+    """Two CTAs per SM over the launch's units, capped at _SM80_SMALL_GRID_MAX_SPLIT and one split per KV tile. The count need not be a
+    power of two."""
+    units, kv_tiles = _sm80_small_grid_launch(facts, tile_m, tile_n, pack_g)
+    return max(1, min(2 * sm_count // units, _SM80_SMALL_GRID_MAX_SPLIT, kv_tiles))
+
+
 def _sm80_window_decode(caps: Capabilities, facts) -> bool:
     """SM80 half sliding-window decode without a sink, S_q <= 16 and not THD: the domain of _sm80_window_split_cap, the range its study timed."""
     return (
@@ -3312,7 +3391,9 @@ def _window_split(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, s
 def _sm90_decode_split(caps: Capabilities, facts) -> bool:
     """SM90 half causal decode without a window or sink, S_q <= 16, not THD, on the head dims its study timed: the domain of the SM90
     split constants (_SM90_SPLIT_KV_CTA_COST). A single-row graph counts as causal (its mask is a no-op, and the facts drop it).
-    Windowed graphs keep the shared constants."""
+    Windowed graphs keep the shared constants. The FP8 decode body takes the same constants until its own fit."""
+    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+        return True
     return (
         caps.sm_lo == 90
         and caps.sm_hi == 90
@@ -3485,6 +3566,8 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
         return dict(min_tiles=_SM120_SPLIT_KV_MIN_TILES, combine_floor=_SM120_SPLIT_KV_COMBINE_FLOOR)
     if _sm80_chunk_split(caps, facts, tile_m):
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
+    if _sm80_paged_thd_split(caps, facts):
+        return dict(_SM80_PAGED_THD_SPLIT)
     if _sm80_paged_decode_split(caps, facts):
         return dict(_SM80_PAGED_DECODE_SPLIT)
     if _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga):
@@ -3634,6 +3717,11 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
             _ceil_div(facts.s_kv, tile_n or _sm80_config.default_tile_n(facts.d_qk, facts.d_v, facts.s_q, facts.thd, 128)),
             1,
         )
+    if _sm80_paged_thd_split(caps, facts):
+        # One CTA per tile_m packed rows of the longest sequence, per (head group, sequence).
+        tm = tile_m or _sm80_config.default_tile_m(facts.d_qk, facts.d_v, facts.s_q, facts.thd, pack_g)
+        tn = tile_n or _sm80_config.default_tile_n(facts.d_qk, facts.d_v, facts.s_q, facts.thd, tm)
+        return _SplitKvLaunch(_ceil_div(facts.s_q * pack_g, tm), facts.h_q // pack_g, _ceil_div(facts.s_kv, tn), 1)
     rows = _pack_gqa_tile_q(caps, facts, tile_m, cga, split_kv=split_kv)
     if (
         _sm100_f16(caps, facts)
@@ -3731,7 +3819,13 @@ def _split_points(
     # A windowed FP8 sink graph keeps the unsplit plan (its splits are unmeasured), except on the paged D64 swap-AB tile,
     # whose split was fitted under a window; MXFP8 keeps it too, and a gated graph's split (the gate rides its combine) carries no sink.
     if (
-        (facts.thd and not ragged_decode and not _sm90_paged_thd_split(caps, facts) and not _sm120_paged_thd_split(caps, facts, tile_m))
+        (
+            facts.thd
+            and not ragged_decode
+            and not _sm90_paged_thd_split(caps, facts)
+            and not _sm120_paged_thd_split(caps, facts, tile_m)
+            and not _sm80_paged_thd_split(caps, facts)
+        )
         or (
             facts.has_sink
             and (
@@ -3945,6 +4039,16 @@ def _split_points(
 
     if (swap_tile, swap_live) in fp8_swap_ab_split_costs(facts.device_cc).cta:
         split = _fp8_swap_ab_unit_split(facts, swap_tile, swap_live, swap_units, pack_g, sm_count)
+    elif _sm80_small_grid_split(caps, facts, tile_m, tile_n, pack_g):
+        split = _sm80_small_grid_split_choice(facts, tile_m, tile_n, pack_g, sm_count)
+        if facts.b > 1:
+            # Two equal waves assume equal lengths; a batch may be ragged, where the model's deeper split balances better.
+            model = (
+                _sm80_d256_decode_split_choice(facts, tile_m, tile_n, pack_g, sm_count)
+                if _sm80_d256_decode_split(caps, facts, tile_m)
+                else _choose(physical=True)
+            )
+            split = max(split, model)
     elif _sm80_d256_decode_split(caps, facts, tile_m):
         split = _sm80_d256_decode_split_choice(facts, tile_m, tile_n, pack_g, sm_count)
     else:
@@ -4803,6 +4907,10 @@ def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> 
     if device_split_domain(caps, facts) if device_split is None else device_split:
         # The split count is not a placement axis here: the kernel picks it per launch from the live lengths.
         unique = list(dict.fromkeys(replace(knobs, split_kv=2, split_kv_runtime=True) if (knobs.split_kv or 1) > 1 else knobs for knobs in unique))
+        if unbounded_override_split(facts):
+            # The declaration says nothing about the live shape, and the plan runs its count-1 launches on its unsplit
+            # sibling (the next set), so the device split leads.
+            unique = list(dict.fromkeys([replace(unique[0], cga=1, split_kv=2, split_kv_runtime=True), *unique]))
     if caps.sm_lo == 90 and facts.has_bias:
         # The SM90 bias leg is unsplit and unpacked (mismatch's SM90 bias block): drop the split and packed sets it would
         # refuse and keep one unsplit, unpacked set, or a graph whose every set splits or packs (short-Q GQA over a long
@@ -5721,6 +5829,21 @@ def _recommend_batch_invariant(kind, facts, offered):
 
     out.sort(key=rank)
     return out if kind == "A" else out[:1]
+
+
+def unsplit_sibling(facts) -> Tuple[EngineSpec, SdpaFwdKnobs]:
+    """The plan an :func:`unbounded_override_split` device split runs its count-1 launches on: the cell's first unsplit set
+    (the plan the graph ranks first without the split), resolved to its implementation."""
+    policy = sm100_legacy_policy_spec()
+    policy_facts = replace(facts, dynamic_scale=False, scale_t=None) if facts.dynamic_scale else facts
+    by_name = {s.name: s for s in ENGINE_SPECS}
+    for knobs in _knob_sets(policy, policy_facts, device_split=False):
+        if (knobs.split_kv or 1) == 1:
+            geometry = select_sm100_small_half_geometry(facts, knobs)
+            spec, resolved = by_name[geometry.implementation], geometry.canonical_knobs(knobs)
+            if mismatch(spec.capabilities, facts, resolved) is None:
+                return spec, resolved
+    raise ValueError("no unsplit plan serves this graph's count-1 launches")
 
 
 def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, policy=None):
