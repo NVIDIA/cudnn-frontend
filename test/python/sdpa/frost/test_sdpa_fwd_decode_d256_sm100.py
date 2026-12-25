@@ -700,12 +700,12 @@ def test_d512_decode_graph_features(case):
     _run_graph(d=512, expect=DECODE, **case)
 
 
-def _d512_plan_names(*, B, H, KH, s_q, page):
-    """The ranked plan names of a D512 decode graph (built, not executed)."""
+def _d512_graph(*, B, H, KH, s_q, page, S=640):
+    """A D512 decode graph, validated and lowered, with no plans."""
     import cudnn
     import cudnn.sdpa  # noqa: F401
 
-    d, S = 512, 640
+    d = 512
     q_gpu = torch.empty(B, s_q, H, d, device="cuda", dtype=torch.float16).transpose(1, 2)
     if page:
         pool = torch.empty(B * S // page, KH, page, d, device="cuda", dtype=torch.float16)
@@ -725,8 +725,52 @@ def _d512_plan_names(*, B, H, KH, s_q, page):
     o.set_output(True).set_dim(q_gpu.shape).set_stride(q_gpu.stride())
     g.validate()
     g.build_operation_graph()
+    return g
+
+
+def _d512_plan_names(*, B, H, KH, s_q, page, S=640):
+    """The ranked plan names of a D512 decode graph (built, not executed)."""
+    import cudnn
+
+    g = _d512_graph(B=B, H=H, KH=KH, s_q=s_q, page=page, S=S)
     g.create_execution_plans([cudnn.heur_mode.A])
     return [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("B", [65535, 65536])
+def test_d512_decode_batch_past_grid_y(B):
+    """The swap-AB tile launches batch on gridDim.y; past 65535 the role-split body's flat LPT grid serves the graph."""
+    _skip_unless_d512_part()
+    names = _d512_plan_names(B=B, H=1, KH=1, s_q=1, page=16, S=16)
+    assert any("d256_swap_ab" in n for n in names) == (B <= 65535), names
+    assert B <= 65535 or any("d512_role_split" in n and "SCHED_POLICY=1" in n for n in names), names
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("H", [6, 8])
+def test_d512_pinned_pack_gqa_group(H):
+    """A pinned PACK_GQA=1 swap-AB record serves a KV-head group dividing the 16-row tile and is refused at admission
+    otherwise."""
+    import cudnn
+
+    _skip_unless_d512_part()
+    g = _d512_graph(B=2, H=H, KH=1, s_q=1, page=16)
+    g.create_execution_plans([cudnn.heur_mode.A])
+    i = next(i for i in range(g.get_execution_plan_count()) if "d256_swap_ab" in g.get_plan_name_at_index(i))
+    engine_id, knobs = g.get_engine_and_knobs_at_index(i)
+    knobs = {**knobs, cudnn.knob_type.PACK_GQA: 1}
+    pinned = _d512_graph(B=2, H=H, KH=1, s_q=1, page=16)
+    if 16 % H:
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="divides its 16-row tile"):
+            pinned.create_execution_plan(engine_id, knobs)
+            pinned.check_support()
+            pinned.build_plans()
+        return
+    pinned.create_execution_plan(engine_id, knobs)
+    pinned.check_support()
+    pinned.build_plans()
+    assert "PACK_GQA=1" in pinned.get_plan_name_at_index(0)
 
 
 @pytest.mark.L0

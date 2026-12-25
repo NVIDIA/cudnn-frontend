@@ -81,6 +81,11 @@ def d512_decline(facts, group: int):
         return "D512 half swap-AB has no bias, KV-mask or score-output stores"
     if not d512_live_columns(facts.s_q, group):
         return "D512 half swap-AB serves at most sixteen packed query rows"
+    if 16 % group:
+        return "D512 half swap-AB packs a KV-head group that divides its 16-row tile"
+    # Batch rides gridDim.y (CUDA cap 65535); past it the role-split body's flat LPT grid serves the graph.
+    if facts.b > 65535:
+        return "D512 half swap-AB launches batch on gridDim.y, at most 65535"
     return None
 
 
