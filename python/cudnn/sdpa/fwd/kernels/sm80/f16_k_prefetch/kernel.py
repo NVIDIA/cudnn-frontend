@@ -331,6 +331,7 @@ def _sdpa_kernel(
     origin_batch_strides: cutlass.Constexpr = (None, None, None, None, None),
     origin_multipliers: cutlass.Constexpr = (1, 1, 1, 1, 1),
     o_scale: Optional[cutlass.Float32] = None,  # FP8 K/V: descale_v, multiplied into O before its rounding
+    o_scale_out: Optional[cute.Tensor] = None,  # FP8 K/V split: one fp32 word the combine reads descale_v from
 ):
     # ---- derived shape / layout constants ---------------------------------
     # Folded at trace time — one compiled fn per (tile_m, num_warps, tile_n,
@@ -493,6 +494,12 @@ def _sdpa_kernel(
     O_view = cutlass.make_array_view(O)
     split_idx = cute.arch.block_idx()[2] if cutlass.const_expr(PARAMS.split_kv > 1) else cutlass.Int32(0)
     output_batch_idx = batch_idx + split_idx * Q.shape[0]
+    # A split partial stays unscaled (bounded by max|V|, so it cannot overflow the half dtype); the combine applies
+    # descale_v once to the FP32 sum, reading it from this word.
+    if cutlass.const_expr(KV_FP8 and PARAMS.split_kv > 1):
+        _bx, _by, _bz = cute.arch.block_idx()
+        if (_bx == 0) & (_by == 0) & (_bz == 0) & (tidx == 0):
+            o_scale_out[0] = o_scale
 
     # Shapes (B, S, H, D).  GQA/MQA: H_q (Q heads) may exceed H_kv (K/V
     # heads) when H_q % H_kv == 0.  ``heads_per_kv`` Q-heads share each
@@ -1549,6 +1556,26 @@ def _sdpa_kernel(
         row_sum[i] = row_sum[i] + nvvm.shfl_sync(0xFFFFFFFF, row_sum[i], 2, 0x1F, nvvm.Shfl.BFLY)
         row_sum[i] = row_sum[i] + nvvm.shfl_sync(0xFFFFFFFF, row_sum[i], 1, 0x1F, nvvm.Shfl.BFLY)
 
+    # A query with no visible key keeps the scaled mask fill as its running max, and each masked P was exp2 of the
+    # fill minus itself: 1, 0 or inf depending on how the scale rounds. Real scaled scores stay far above half the
+    # fill, so such a row is reset to the empty-row state (max -inf, sum 0, O 0) that the sink, LSE and split
+    # combine below already handle.
+    if cutlass.const_expr(mask_flags != MASK_NONE or not is_even_mn or has_seq_kv_lens or THD_VARLEN):
+        _fill = cutlass.Float32(-3.4028235e38)
+        empty_max = cutlass.Float32(cute.math.max(_fill * softmax_scale_log2, _fill, ftz=True)) * cutlass.Float32(0.5)
+        _ninf_row = cutlass.Float32(-cutlass.Float32.inf)
+        _zero_row = cutlass.Float32(0.0)
+        for m_block in cutlass.range_constexpr(m_blocks):
+            for half in cutlass.range_constexpr(2):
+                r = m_block * 2 + half
+                empty = (row_max[r] <= empty_max).ir_value()
+                row_max[r] = cutlass.Float32(arith.select(empty, _ninf_row.ir_value(), row_max[r].ir_value()))
+                row_sum[r] = cutlass.Float32(arith.select(empty, _zero_row.ir_value(), row_sum[r].ir_value()))
+                for n in cutlass.range_constexpr(SV_N_FRAGS):
+                    for e in cutlass.range_constexpr(2):
+                        j = m_block * SV_N_FRAGS * 4 + n * 4 + half * 2 + e
+                        O_acc[j] = cutlass.Float32(arith.select(empty, _zero_row.ir_value(), O_acc[j].ir_value()))
+
     # ---- Attention sink (denominator-only, finalized post-mainloop) -------
     # The per-Q-head sink logit joins the softmax DENOMINATOR (V_sink = 0 → no
     # numerator).  ``sinks[head]`` is in log2-of-scaled-logit units (host
@@ -1730,7 +1757,7 @@ def _sdpa_kernel(
             _row_top_abs = _row_top_abs // PARAMS.pack_g
             inv_l_top = cutlass.Float32(arith.select((_row_top_abs < eff_sq).ir_value(), inv_l_top.ir_value(), cutlass.Float32(0.0).ir_value()))
             inv_l_bot = cutlass.Float32(arith.select((_row_bot_abs < eff_sq).ir_value(), inv_l_bot.ir_value(), cutlass.Float32(0.0).ir_value()))
-        if cutlass.const_expr(KV_FP8):
+        if cutlass.const_expr(KV_FP8 and PARAMS.split_kv == 1):
             inv_l_top = inv_l_top * o_scale
             inv_l_bot = inv_l_bot * o_scale
         block_warp_row = warp_m_base + m_block * 16
@@ -1860,9 +1887,12 @@ def _sdpa_host(
     origin_batch_strides: cutlass.Constexpr = (None, None, None, None, None),
     origin_multipliers: cutlass.Constexpr = (1, 1, 1, 1, 1),
     o_scale: Optional[cutlass.Float32] = None,
+    o_scale_out: Optional[cute.Tensor] = None,
 ):
     if cutlass.const_expr(KV_FP8 != (o_scale is not None)):
         raise ValueError("SM80 FP8 K/V plans take o_scale (descale_v); half plans take none")
+    if cutlass.const_expr((KV_FP8 and PARAMS.split_kv > 1) != (o_scale_out is not None)):
+        raise ValueError("SM80 FP8 K/V split plans take o_scale_out, the combine's descale_v word; other plans take none")
     if cutlass.const_expr((paged_k_table is not None) != bool(PARAMS.paged_page_size) or (paged_v_table is not None) != bool(PARAMS.paged_page_size)):
         raise ValueError("SM80 page tables must match the paged specialization")
     SQ = Q.shape[1]
@@ -1935,6 +1965,7 @@ def _sdpa_host(
         origin_batch_strides,
         origin_multipliers,
         o_scale,
+        o_scale_out,
     ).launch(
         grid=grid,
         block=(threads, 1, 1),

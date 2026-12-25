@@ -201,39 +201,62 @@ _TORCH_FP8 = {cudnn.data_type.FP8_E4M3: torch.float8_e4m3fn, cudnn.data_type.FP8
 _TORCH_IO = {torch.bfloat16: cudnn.data_type.BFLOAT16, torch.float16: _HALF}
 
 
-def _run_fp8_kv(q, k, v, lk, table, s_kv, descale=None, plan=None):
-    """Run the SM80 owner's plan (or the plan named ``plan``) over BSHD Q with dense or paged K/V; returns (O, Stats, plan name)."""
+def _run_fp8_kv(q, k, v, lk, table, s_kv, descale=None, plan=None, attn_scale=None, knobs=None):
+    """Run the SM80 owner's plan (or the plan named ``plan``) over BSHD Q with dense or paged K/V; returns (O, Stats, plan name).
+    ``knobs`` ({knob name: value}) overrides the chosen plan's knobs."""
     d = q.shape[-1]
-    g = cudnn.pygraph(io_data_type=_TORCH_IO[q.dtype], intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     lq = torch.full((q.shape[0], 1, 1, 1), q.shape[2], dtype=torch.int32, device="cuda")
-    tq, tk, tv, tlq, tlk = (g.tensor_like(x) for x in (q, k, v, lq, lk))
-    for t, x in ((tk, k), (tv, v)):
-        t.set_data_type(next((c for c, td in _TORCH_FP8.items() if td == x.dtype), _TORCH_IO.get(x.dtype)))
-    kw, extra = {}, {}
-    if table is not None:
-        tt = g.tensor_like(table)
-        kw = dict(paged_attention_k_table=tt, paged_attention_v_table=tt, paged_attention_max_seq_len_kv=s_kv)
-        extra[tt] = table
-    for name, value in zip(("descale_k", "descale_v"), descale or ()):
-        node = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
-        kw[name], extra[node] = node, torch.full((1, 1, 1, 1), value, dtype=torch.float32)
-    o, stats = g.sdpa(
-        q=tq, k=tk, v=tv, generate_stats=True, attn_scale=d**-0.5, use_causal_mask_bottom_right=True, use_padding_mask=True, seq_len_q=tlq, seq_len_kv=tlk, **kw
-    )
-    o_buf = torch.full_like(q, float("nan"))
-    stats_buf = torch.full((*q.shape[:3], 1), float("nan"), dtype=torch.float32, device="cuda")
-    o.set_output(True).set_dim(list(o_buf.shape)).set_stride(list(o_buf.stride()))
-    stats.set_output(True).set_data_type(cudnn.data_type.FLOAT)
-    g.validate()
-    g.build_operation_graph()
+
+    def build():
+        g = cudnn.pygraph(io_data_type=_TORCH_IO[q.dtype], intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        tq, tk, tv, tlq, tlk = (g.tensor_like(x) for x in (q, k, v, lq, lk))
+        for t, x in ((tk, k), (tv, v)):
+            t.set_data_type(next((c for c, td in _TORCH_FP8.items() if td == x.dtype), _TORCH_IO.get(x.dtype)))
+        kw, pack = {}, {tq: q, tk: k, tv: v, tlq: lq, tlk: lk}
+        if table is not None:
+            tt = g.tensor_like(table)
+            kw = dict(paged_attention_k_table=tt, paged_attention_v_table=tt, paged_attention_max_seq_len_kv=s_kv)
+            pack[tt] = table
+        for name, value in zip(("descale_k", "descale_v"), descale or ()):
+            node = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+            kw[name], pack[node] = node, torch.full((1, 1, 1, 1), value, dtype=torch.float32)
+        o, stats = g.sdpa(
+            q=tq,
+            k=tk,
+            v=tv,
+            generate_stats=True,
+            attn_scale=d**-0.5 if attn_scale is None else attn_scale,
+            use_causal_mask_bottom_right=True,
+            use_padding_mask=True,
+            seq_len_q=tlq,
+            seq_len_kv=tlk,
+            **kw,
+        )
+        o.set_output(True).set_dim(list(q.shape)).set_stride(list(q.stride()))
+        stats.set_output(True).set_data_type(cudnn.data_type.FLOAT)
+        g.validate()
+        g.build_operation_graph()
+        return g, o, stats, pack
+
+    g, o, stats, pack = build()
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     g.check_support()
     names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
     owner = sm80_owner(d, d, table is not None)
     index = names.index(plan) if plan is not None else next(i for i, n in enumerate(names) if n.startswith(owner))
+    if knobs:
+        engine, chosen = g.get_engine_and_knobs_at_index(index)
+        chosen = {**chosen, **{getattr(cudnn.knob_type, name): value for name, value in knobs.items()}}
+        g, o, stats, pack = build()
+        g.create_execution_plan(engine, chosen)
+        g.check_support()
+        names, index = [g.get_plan_name_at_index(0)], 0
+    o_buf = torch.full_like(q, float("nan"))
+    stats_buf = torch.full((*q.shape[:3], 1), float("nan"), dtype=torch.float32, device="cuda")
+    pack.update({o: o_buf, stats: stats_buf})
     g.build_plan_at_index(index)
     ws = torch.empty(max(g.get_workspace_size_plan_at_index(index), 1), dtype=torch.uint8, device="cuda")
-    g.execute_plan_at_index({tq: q, tk: k, tv: v, tlq: lq, tlk: lk, o: o_buf, stats: stats_buf, **extra}, ws, index=index)
+    g.execute_plan_at_index(pack, ws, index=index)
     torch.cuda.synchronize()
     return o_buf, stats_buf, names[index]
 
@@ -288,6 +311,52 @@ def test_fp8_kv_descales(page):
     o_ref, stats_ref, _ = _run_fp8_kv(q, (k.float() * dk).to(q.dtype), v.to(q.dtype), lk, table, s_kv, plan=plan)
     torch.testing.assert_close(o.float(), o_ref.float() * dv, rtol=0, atol=2e-2)
     torch.testing.assert_close(stats, stats_ref, rtol=0, atol=1e-4)
+
+
+@_SM8X
+@pytest.mark.L0
+@pytest.mark.parametrize("split", [1, 2])
+def test_fp8_kv_descale_v_applies_after_split_reduction(split):
+    """Each split's partial is the softmax average over its own keys: scaling it by descale_v before the reduction overflows
+    the half dtype (2 x 49152 > 65504) although the final O, 2 x 49152 / 2, is finite."""
+    d, s_kv = 64, 1024
+    q = torch.zeros(1, 1, 1, d, dtype=torch.float16, device="cuda")
+    k = torch.zeros(1, 1, s_kv, d, device="cuda").to(torch.float8_e5m2)
+    v = torch.zeros(1, 1, s_kv, d, device="cuda")
+    v[:, :, : s_kv // 2] = 49152.0
+    v = v.to(torch.float8_e5m2)
+    lk = torch.full((1, 1, 1, 1), s_kv, dtype=torch.int32, device="cuda")
+    o, stats, plan = _run_fp8_kv(q, k, v, lk, None, s_kv, descale=(1.0, 2.0), knobs={"SPLIT_KV": split})
+    assert f"SPLIT_KV={split}" in plan, plan
+    assert torch.equal(o, torch.full_like(o, 49152.0)), (plan, o.float().unique())
+    torch.testing.assert_close(stats, torch.full_like(stats, math.log(s_kv)), rtol=0, atol=1e-4)
+
+
+@_SM8X
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "kv_dtype,attn_scale,descale",
+    [
+        pytest.param(torch.float8_e5m2, 1.0, (math.log(2) / 2, 1.0), id="e5m2-folded-scale-half"),
+        pytest.param(torch.float8_e5m2, None, None, id="e5m2"),
+        pytest.param(torch.float16, None, None, id="f16"),
+    ],
+)
+def test_query_with_no_visible_key_returns_empty_row(kv_dtype, attn_scale, descale):
+    """Bottom-right causal over Q 64 / KV 63 leaves query 0 without a visible key while its tile stays live: that row is
+    O = 0 and Stats = -inf, never the average of V over the masked columns."""
+    d, s = 64, 64
+    q = torch.zeros(1, 1, s, d, dtype=torch.float16, device="cuda")
+    k = torch.zeros(1, 1, s, d, device="cuda").to(kv_dtype)
+    v = torch.ones(1, 1, s, d, device="cuda").to(kv_dtype)
+    lk = torch.full((1, 1, 1, 1), s - 1, dtype=torch.int32, device="cuda")
+    o, stats, plan = _run_fp8_kv(q, k, v, lk, None, s, descale=descale, attn_scale=attn_scale)
+    assert torch.equal(o[0, 0, 0], torch.zeros_like(o[0, 0, 0])), (plan, o[0, 0, 0].unique())
+    assert stats[0, 0, 0, 0].item() == -math.inf, (plan, stats[0, 0, 0, 0].item())
+    # Query i > 0 sees keys 0 .. i - 1, all with score 0 and V = 1.
+    assert torch.equal(o[0, 0, 1:], torch.ones_like(o[0, 0, 1:])), plan
+    visible = torch.arange(1, s, dtype=torch.float32, device="cuda")
+    torch.testing.assert_close(stats[0, 0, 1:, 0], visible.log(), rtol=0, atol=1e-4)
 
 
 @_SM80

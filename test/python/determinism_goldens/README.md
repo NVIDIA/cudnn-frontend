@@ -17021,3 +17021,10 @@ FP16/E5M2 D64 paged Q1, BF16/E5M2 D128 paged Q192, FP16/E4M3 D64 dense Q192; pag
 | L40S (cc 8.9, 142 SMs) | same | the integration command above | 40 passed, 2 skipped (cc 8.0-only no-plan message tests) |
 
 cc 8.6 runs the same SM80 forward body but was not run with this suite.
+
+Re-recorded the same day after review: the `f16-e5m2-d64-paged-q1` case runs split-KV, and `descale_v` (1.5 in this suite)
+now multiplies the combine's FP32 sum instead of each split partial before its FP16 rounding (a scaled partial could
+overflow). Only that case's O hash changed, on both parts; its Stats and the other three cases are byte-identical. The new
+records passed replay and the FP64 reference before they replaced the old ones; the strict check then gives 4 passed, 2
+skipped on both parts. The integration command now also selects the two review regressions (`-k "fp8 or no_visible_key"`):
+47 passed on A100, 45 passed and 2 skipped on L40S.

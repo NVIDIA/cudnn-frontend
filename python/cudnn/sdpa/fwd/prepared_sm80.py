@@ -175,12 +175,14 @@ class PreparedSm80Launch:
         if self._native_indices is None:
             roles = dict(zip(self._roles, self._indices))
             self._native_indices = tuple(roles.get(role, -1) for role in PAGED_ROLES[: len(self.spec.operands)])
+        # Half plans keep the six-argument call, which a native extension built before the o_scale slot also takes.
+        args = (pack.native, self._native_indices, stream_int, scale, tuple(pack.overridden), True) + ((o_scale,) if self.spec.kv_fp8 else ())
         if self.spec.workspace_bytes:
             _check_workspace_pointer(self.spec, workspace_ptr)
-            frame = self.spec.native.bind(pack.native, self._native_indices, stream_int, scale, tuple(pack.overridden), True, o_scale)
+            frame = self.spec.native.bind(*args)
             self.spec.fn(*frame, workspace_ptr)
         else:
-            self.spec.native.execute(pack.native, self._native_indices, stream_int, scale, tuple(pack.overridden), True, o_scale)
+            self.spec.native.execute(*args)
 
 
 def execute_tensors(spec, buffers, stream_int, *, scale=None, workspace=None):

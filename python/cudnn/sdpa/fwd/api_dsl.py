@@ -9269,7 +9269,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             return ws_align(THD_META_WORDS(self.batch_size) * 4)
         if self.split_kv > 1:
             rows = self.split_kv * self.batch_size * self.h_q * self.s_q_max
-            return ws_align(rows * self.head_dim_v * 2) + ws_align(rows * 4)
+            # FP8 K/V: plus the descale_v word the combine reads.
+            return ws_align(rows * self.head_dim_v * 2) + ws_align(rows * 4) + (ws_align(4) if self._sm80_kv_fp8 else 0)
         return 0
 
     def _execute_thd(

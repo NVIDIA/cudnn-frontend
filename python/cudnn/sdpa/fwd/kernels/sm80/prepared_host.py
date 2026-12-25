@@ -66,6 +66,11 @@ def _host(
         partial_o = _view(cute.recast_ptr(workspace, dtype=dtype), ((params.split_kv * b, sq, h, dv), (sq * h * dv, h * dv, dv, 1)))
         partial_stats = _view(cute.recast_ptr(workspace + stats_offset, dtype=cutlass.Float32), ((params.split_kv * b, h, sq), (h * sq, sq, 1)))
         o_view, stats_view = partial_o, partial_stats
+        scale_word = None
+        if cutlass.const_expr(o_scale is not None):
+            # The word after the partial stats: the kernel stores descale_v there and the combine scales the FP32 sum by it.
+            scale_offset = stats_offset + ((count // dv * 4 + 127) // 128) * 128
+            scale_word = _view(cute.recast_ptr(workspace + scale_offset, dtype=cutlass.Float32), ((1,), (1,)))
     module._sdpa_host(
         _view(q, geometry[0]),
         _view(k, geometry[1]),
@@ -112,6 +117,7 @@ def _host(
         _view(paged_k, paged_geometry[0]) if cutlass.const_expr(paged_geometry is not None) else None,
         _view(paged_v, paged_geometry[1]) if cutlass.const_expr(paged_geometry is not None) else None,
         **({} if cutlass.const_expr(o_scale is None) else {"o_scale": o_scale}),
+        **({"o_scale_out": scale_word} if cutlass.const_expr(o_scale is not None and params.split_kv > 1) else {}),
     )
 
     if cutlass.const_expr(params.split_kv > 1):
@@ -125,7 +131,7 @@ def _host(
             _view(o, geometry[3]),
             _view(stats, geometry[4]),
             None,
-            None,
+            scale_word,
             (b, h, sq, dv),
             cutlass.Int32(params.split_kv),
             params.stats_log2,
