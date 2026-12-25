@@ -197,7 +197,7 @@ def forward_operand_refusal(ports, steps: int, checkpoint: int = 0, after_block:
     ``final_state`` is then the pool, of the pool's rows), ``train_states`` (:func:`block_start_rows` or more: a row per block start is
     written) and ``state_checkpoints`` (the rows of ``checkpoint`` sub-tokens, one more per sequence without
     ``after_block``, or more).  An output states its dims (``graph.gdp`` infers them); its element type is not read here (a graph
-    context may fill it in), the launch holds it; offsets for no sequence go with no token.  Any other extent or element type is not the call's."""
+    context may fill it in) except a ``final_state`` beside an ``initial_state``, which has the seed's; offsets for no sequence go with no token.  Any other extent or element type is not the call's."""
     kind, dims = ports["q"]
     if len(dims) != 3 or kind not in IO_KINDS:
         return (TypeError if len(dims) == 3 else ValueError), f"q must be bfloat16 or float16 [tokens, H, K], got {kind} {list(dims)}"
@@ -306,9 +306,11 @@ def forward_operand_refusal(ports, steps: int, checkpoint: int = 0, after_block:
 def node_ports(node):
     """A graph node's ``{port: (dtype name, dims)}``, inputs and outputs, as :func:`forward_operand_refusal` reads them."""
     ports = {name: (getattr(t.get_data_type(), "name", None), tuple(int(d) for d in t.dim or ())) for name, t in node.inputs.items() if t is not None}
-    for name, t in node.outputs.items():  # an output's type may be the graph context's: left to the launch
+    seeded = node.inputs.get("initial_state") is not None
+    for name, t in node.outputs.items():  # an output's type may be the graph context's; a seeded final_state's is the seed's
         if t is not None:
-            ports[name] = (None, tuple(int(d) for d in t.dim or ()))
+            kind = getattr(t.get_data_type(), "name", None) if seeded and name == "final_state" else None
+            ports[name] = (kind, tuple(int(d) for d in t.dim or ()))
     return ports
 
 
