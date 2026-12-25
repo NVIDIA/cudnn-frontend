@@ -285,7 +285,7 @@ def forward_operand_refusal(ports, steps: int, checkpoint: int = 0, after_block:
         ("final_state", (held, *state), whose, (seed[0],) if seed else STATE_KINDS),
         ("composed_initial_state", (1, *state), "the one row the preceding summaries fold into", ("FLOAT",)),
     )
-    for name, shape, what, kinds in outputs:  # an output the graph gives no type has the plan's
+    for name, shape, what, kinds in outputs:  # full rank and extents; a type only where node_ports reports one
         if name not in ports:
             continue
         other, dims = ports[name]
