@@ -1402,6 +1402,11 @@ class UnifiedSDPAFP8BackwardNode : public NodeCRTP<UnifiedSDPAFP8BackwardNode> {
         RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.dropout_probability.has_value() || has_input(input_names::Dropout_mask),
                                        error_code_t::GRAPH_NOT_SUPPORTED,
                                        "The unified FP8 / MXFP8 SDPA backward does not support dropout");
+        // On SM10x the engine always runs its deterministic two-kernel plan; elsewhere it has only the atomic dQ path.
+        CHECK_CUDNN_FRONTEND_ERROR(context.populate_sm_version_from_device());
+        RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.is_deterministic_algorithm && context.get_sm_version() / 10 != 10,
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "The unified FP8 SDPA backward has no deterministic algorithm outside SM10x");
         RETURN_CUDNN_FRONTEND_ERROR_IF(
             has_output(output_names::DSINK_TOKEN) && !has_input(input_names::SINK_TOKEN),
             error_code_t::ATTRIBUTE_NOT_SET,

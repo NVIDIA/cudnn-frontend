@@ -1395,7 +1395,7 @@ graph.sdpa_fp8_backward(
 )
 ```
 
-`implementation` (C++: `SDPA_fp8_backward_attributes::set_implementation`) selects the FP8 backward implementation, as for `sdpa_backward`: `UNIFIED` lowers the per-tensor FP8 or MXFP8 backward to the single cuDNN SDPA backward operation, carrying the descale, scale and amax tensors, and requires cuDNN 9.30 or newer; `COMPOSITE` builds the graph of separate operations; `AUTO` (default) prefers `UNIFIED` where it serves the graph. The unified FP8 backward accepts FP8 or FP16 / BF16 O and dQ / dK / dV; which architectures, head dimensions and layouts run is up to the backend.
+`implementation` (C++: `SDPA_fp8_backward_attributes::set_implementation`) selects the FP8 backward implementation, as for `sdpa_backward`: `UNIFIED` lowers the per-tensor FP8 or MXFP8 backward to the single cuDNN SDPA backward operation, carrying the descale, scale and amax tensors, and requires cuDNN 9.30 or newer; `COMPOSITE` builds the graph of separate operations; `AUTO` (default) currently selects `COMPOSITE`, so `UNIFIED` is opt-in. The unified FP8 backward accepts FP8 or FP16 / BF16 O and dQ / dK / dV; which architectures, head dimensions and layouts run is up to the backend.
 
 ```
 Args:
