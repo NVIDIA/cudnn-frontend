@@ -46,7 +46,7 @@ def _laid_out(x, bshd):
     return x.transpose(1, 2).contiguous().transpose(1, 2) if bshd else x.contiguous()
 
 
-def _graph(mode, b, deterministic, plan=True, d=D, d_v=None, heads=(H_Q, H_K), bshd=False, amax=True):
+def _graph(mode, b, deterministic, plan=True, d=D, d_v=None, heads=(H_Q, H_K), bshd=False, amax=True, implementation=cudnn.attention_implementation.AUTO):
     """The backward graph at batch b, head dims (d, d_v) and heads (h_q, h_kv), with its heuristics plan list when plan
     is set. bshd stores the operands and gradients (b, s, h, d); amax=False leaves the amax ports virtual. Returns
     (graph, handle, ports, dims): name -> graph tensor and its dims."""
@@ -67,7 +67,13 @@ def _graph(mode, b, deterministic, plan=True, d=D, d_v=None, heads=(H_Q, H_K), b
     scalar = lambda name: tensor(name, (1, 1, 1, 1), DT.FLOAT)
     q, k, v, dO = op("q", q_dim), op("k", k_dim), op("v", v_dim), op("dO", o_dim)
     stats = tensor("stats", (b, h_q, S, 1), DT.FLOAT)
-    common = dict(attn_scale=d**-0.5, use_deterministic_algorithm=deterministic, diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT, right_bound=0)
+    common = dict(
+        attn_scale=d**-0.5,
+        use_deterministic_algorithm=deterministic,
+        implementation=implementation,
+        diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT,
+        right_bound=0,
+    )
     if mode == "fp8":
         o = op("o", o_dim)
         names = ("dsq", "dsk", "dsv", "dso", "dsdo", "dss", "dsdp", "ss", "sdq", "sdk", "sdv", "sdp")
@@ -323,9 +329,12 @@ def test_gradients_in_host_memory_match_device_memory(engine, monkeypatch):
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9 or cudnn.backend_version() < 90100,
     reason="checked on Hopper, whose FP8 backward is the backend one alone",
 )
-def test_deterministic_request_declines_on_hopper():
+@pytest.mark.parametrize("implementation", ["COMPOSITE", "UNIFIED"])
+def test_deterministic_request_declines_on_hopper(implementation):
     """Hopper's backend FP8 backward accumulates dQ atomically, so a deterministic request has no plan."""
+    if implementation == "UNIFIED" and cudnn.backend_version() < 93000:
+        pytest.skip("the unified FP8 backward needs cuDNN 9.30+")
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="no deterministic algorithm"):
-        g = _graph("fp8", 1, deterministic=True)[0]
+        g = _graph("fp8", 1, deterministic=True, implementation=getattr(cudnn.attention_implementation, implementation))[0]
         g.check_support()
         g.build_plans()
