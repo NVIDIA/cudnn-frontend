@@ -71,6 +71,43 @@ attention reads K/V. Q, indexer Q/K, and metadata must already be ready on
 the input device's current stream. The caller must keep K/V storage alive
 on both producer and consumer streams.
 
+## Attention over selected keys
+
+`simplified_sparse_attention_selected_forward` runs the attention kernels
+alone, on key rows the caller has already selected. It has no indexer and no
+autograd, so it suits inference and any caller that owns index selection.
+
+```python
+from cudnn.ops import simplified_sparse_attention_selected_forward
+
+# Q: [R, Hq, 256]; K/V: [Tk, 1, 256]; indices: int32 [R, topk]; lengths: int32 [R].
+with torch.no_grad():
+    output, lse = simplified_sparse_attention_selected_forward(q, k, v, indices, lengths)
+```
+
+Row `r` attends to key rows `indices[r, :lengths[r]]` with scale `1/16`.
+`output` is BF16 with Q's shape; `lse` is the FP32 natural-log sum of
+exponentials, `[R, Hq]`. Pass `out=` and `lse=` to write into caller buffers.
+
+| Property | Supported values |
+| --- | --- |
+| GPU | SM100, SM103 |
+| Input dtype | BF16 |
+| Query heads / `topk` | 16, 32, 96 / 512, 1024, 2048 |
+| `lengths` | `1 <= lengths[r] <= topk` |
+| K/V storage | Any token stride that is a multiple of 8 elements, so the K and V halves of an interleaved or page-size-1 cache are passed as views without a copy |
+
+Every one of the `topk` index slots is read, including slots at and past
+`lengths[r]`; each must name a row in `[0, Tk)`. `SSA_DEBUG_CHECKS=1`
+validates lengths and indices with a host synchronization.
+
+Each row's output and LSE are bitwise independent of the other rows in the
+call: of batch size, order, duplication, and neighbor contents. The kernels
+give each row its own CTA and walk its keys in a fixed order, with no
+split-KV reduction. The call launches on the current stream and can be
+captured in a CUDA graph after a first eager call for the same Hq and `topk`
+has compiled the kernel.
+
 ## Phase 1: dense indexer warmup
 
 `dense_indexer_kl_forward` trains the indexer against the frozen dense teacher over
