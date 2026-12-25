@@ -345,7 +345,7 @@ def test_quant_divisor_constexpr_is_appended_to_every_form_and_both_launchers():
     assert "quant_rounding" not in body("_combine_packed_kernel") and "_staged_gate_quad(" not in body("_combine_packed_kernel")
     assert (
         launch[: launch.index("def _host_ptr(")].count("quant_rounding,") == 5
-    ), "the chain walk, the lean walk, the decode-grid kernel, the two own-forms calls"
+    ), "the lean walk and decode-grid kernels, and the own-forms fallbacks of the chain walk, the lean walk and the decode grid"
     assert src[src.index("def _launch_own_forms(") : src.index("def _launch_combine(")].count("quant_rounding=quant_rounding") == 3
     host = src[src.index("def _host_ptr_gated_e4m3(") : src.index("def _host_ptr_packed(")]
     assert "quant_rounding: cutlass.Constexpr[int] = QUANT_ROUNDING_SINGLE" in host and host.count("quant_rounding,") == 1
