@@ -286,7 +286,8 @@ def test_grouped_kv_cp_backward_summary_frost(mode):
     torch.cuda.set_device(device)
     own_group = not dist.is_initialized()
     if own_group:
-        if "RANK" in os.environ:
+        # Independent single-rank workers can inherit the same rendezvous port.
+        if int(os.environ.get("WORLD_SIZE", "1")) > 1:
             store, rank, size = next(dist.rendezvous("env://"))
             # Other distributed tests can reuse torchrun's store in the same process.
             store = dist.PrefixStore(f"test_grouped_kv_cp_backward_summary_{mode}", store)
