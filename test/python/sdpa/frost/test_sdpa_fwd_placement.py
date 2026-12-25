@@ -1092,11 +1092,13 @@ def test_sm120_paged_mtp_d192_placement_properties():
 @pytest.mark.L0
 def test_sm120_paged_thd_single_d128_placement_properties():
     """One unmasked D128 THD sequence over a long paged cache past the short-query rows: it leads somewhere, a longer query (more
-    tiles) or a smaller GPU never turns a trail into a lead, and a short cache trails."""
+    tiles) or a smaller GPU never turns a trail into a lead, a short cache or a right band trails, and the FALLBACK plan leads
+    only when it is the measured launch (the unpacked 128-row tile with a KV split)."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
-    paged = dict(thd=True, has_paged_kv=True, page_size=16, device_cc=(12, 0), dtype=cudnn.data_type.BFLOAT16, b=1, d_qk=128, d_v=128)
+    bf16 = cudnn.data_type.BFLOAT16
+    paged = dict(thd=True, padded=True, has_paged_kv=True, page_size=16, device_cc=(12, 0), dtype=bf16, kv_dtype=bf16, b=1, d_qk=128, d_v=128)
 
     def at(sms=188, **over):
         return placement.place(spec, _facts(**{**paged, **over, "device_sm_count": sms})) == placement.LEAD
@@ -1113,6 +1115,17 @@ def test_sm120_paged_thd_single_d128_placement_properties():
                 assert not at(**{**cell, "s_kv": placement.SM120_PAGED_THD_SINGLE_D128_MIN_KV - 1}), f"{cell}: a short cache leads"
         led += sum(row)
     assert led
+
+    cell = dict(h_q=16, h_kv=2, s_q=512, s_kv=8192)
+    assert at(**cell)
+    assert not at(**cell, right_band_widening=True, right_bound=8)
+    facts = _facts(**{**paged, **cell, "device_sm_count": 188})
+    assert not is_backend_block(heuristics.propose("A", facts, _OFFERED)[0])
+    fallback = heuristics.recommend("FALLBACK", facts, _OFFERED)[0]
+    fallback_spec = next(s for s in ENGINE_SPECS if _OFFERED.get(s.name) == fallback.engine_id)
+    launch = heuristics.planned_launch(facts, fallback_spec, fallback.knobs)
+    measured = launch.tile_m == 128 and launch.pack_g == 1 and launch.split_kv > 1
+    assert is_backend_block(heuristics.propose("FALLBACK", facts, _OFFERED)[0]) != measured
 
 
 @pytest.mark.L0
@@ -1148,6 +1161,8 @@ def test_sm120_later_parts_d512_thd_placement_properties():
         dict(has_sink=True),
         dict(page_size=128),
         dict(h_q=8, h_kv=8),
+        dict(s_q=1),
+        dict(s_q=placement.SM120_LATER_PARTS_D512_MIN_S_Q - 1),
     )
     for s, over in itertools.product(shapes, outside):
         if s["s_q"] == s["s_kv"] and over == dict(bottom_right=False):

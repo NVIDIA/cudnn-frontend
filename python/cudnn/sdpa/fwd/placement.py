@@ -148,7 +148,8 @@ more than one wave (0.97-1.15), sink plus window (0.85-1.7), D128 (1.5-2.2x belo
 windowed included); one sequence behind eng11 runs 0.91-1.16 and trails, as does D128 (0.98-1.02). A seeded 64-cell holdout
 (s_q 3-224, b 2-16, groups 1-8) led 10 cells, all faster (worst 0.89 / 0.97), and trailed none faster on both. The placed default
 measured 0.898 / 0.919 of the backend's time on the 150 cells (worst 1.007 / 1.000).
-One unmasked D128 sequence past 256 query rows leads over at least 4096 keys while its units fill at most half a wave
+One unmasked D128 sequence past 256 query rows without a right band leads over at least 4096 keys while its units fill at most
+half a wave, on the launch every changed cell ran (the unpacked 128-row tile with a KV split; another plan, such as FALLBACK's, trails)
 (study sm120_paged_thd_single_d128_20261225, b 1, groups 1-10, s_q 512-4096, KV 8k-131k, eng8 / eng11 leading): 21 of 140 train
 cells changed at 0.32 of the default's time (worst 0.57); a launch up to one wave ran up to 1.08x, and up to two 1.12x. A 64-cell
 seeded holdout changed 3 at 0.37 / 0.35 (worst 0.41 / 0.35; cuDNN 9.30.0.32 / 9.24.0.43).
@@ -788,7 +789,7 @@ provider there and leads every graph it admits.
 
 Rows with no measurement rank after the backend (``TRAIL_ONLY_ROWS``): SM80, and the SM100 MXFP8 explicit owners
 (offered by default since 2026-11-16) together with the opt-in MXFP8 row they split, outside the windowed squares above.
-On cc 12.0 the SM80 later-parts body leads causal bf16 D512 GQA THD prefill over paged K/V without a window or sink
+On cc 12.0 the SM80 later-parts body leads causal bf16 D512 GQA THD prefill of at least 128 query rows over paged K/V without a window or sink
 (``_sm120_later_parts_d512_thd_lead``; study sm120_later_parts_d512_thd_20261225, RTX PRO 6000 Server, b 1 / 4, groups 8, s_q
 128-32k, KV up to 131k, eng8 leading): all 172 train cells ran 0.63 of the backend's time (worst 0.89). A 64-cell seeded holdout
 (groups 1-8, pages 16-64) ran 0.70 / 0.70 of the default's time (worst 1.01 / 1.02; cuDNN 9.30.0.32 / 9.24.0.43).
@@ -1110,6 +1111,7 @@ def _sm120_later_parts_d512_thd_lead(facts) -> bool:
         and facts.dtype == cudnn.data_type.BFLOAT16
         and facts.kv_dtype == facts.dtype
         and facts.page_size in SM120_LATER_PARTS_D512_PAGES
+        and facts.s_q >= SM120_LATER_PARTS_D512_MIN_S_Q
         and facts.causal
         and (facts.bottom_right or facts.s_q == facts.s_kv)
         and facts.window_left is None
@@ -1169,9 +1171,14 @@ def _sm120_paged_thd_lead(facts) -> bool:
         return narrow and facts.b == 1 and not behind_fast  # windowed batches were not measured
     if facts.b > 1:
         return True
-    if (facts.d_qk, facts.d_v) == SM120_PAGED_THD_SINGLE_D128 and facts.s_kv >= SM120_PAGED_THD_SINGLE_D128_MIN_KV:
-        # One D128 sequence over a long cache leads while its tiles fill at most half a wave (the backend splits nothing there).
-        return units * SM120_PAGED_THD_SINGLE_D128_WAVE_DIV <= sms
+    if (facts.d_qk, facts.d_v) == SM120_PAGED_THD_SINGLE_D128 and facts.s_kv >= SM120_PAGED_THD_SINGLE_D128_MIN_KV and not facts.right_band_widening:
+        # One D128 sequence over a long cache leads while its tiles fill at most half a wave, on the measured launch only: the
+        # unpacked 128-row tile with a KV split (the backend splits nothing there).
+        from .heuristics import planned_launch
+
+        launch = planned_launch(facts)
+        measured = launch is not None and launch.tile_m == SM120_PAGED_THD_Q_TILE and launch.pack_g == 1 and launch.split_kv > 1
+        return measured and units * SM120_PAGED_THD_SINGLE_D128_WAVE_DIV <= sms
     return narrow and not behind_fast and units <= SM120_PAGED_THD_SINGLE_MAX_WAVES * sms
 
 
@@ -1328,7 +1335,8 @@ SM120_PAGED_DENSE_Q_D128_MIN_S_Q = 256  # d128 leads from this query length (sho
 SM120_PAGED_DENSE_Q_TILE = 64  # leads while b * h_q query tiles of this many rows fit one wave of SMs
 SM120_LATER_PARTS_D512 = (512, 512)  # the SM80 later-parts body leads cc 12.0 causal bf16 GQA THD prefill of this width ...
 SM120_LATER_PARTS_D512_CC = (12, 0)  # ... on this compute capability ...
-SM120_LATER_PARTS_D512_PAGES = (16, 32, 64)  # ... over these page sizes
+SM120_LATER_PARTS_D512_PAGES = (16, 32, 64)  # ... over these page sizes ...
+SM120_LATER_PARTS_D512_MIN_S_Q = 128  # ... from this query length (the study's shortest)
 SM120_PAGED_MTP_D192 = (192, 192)  # padded D192 MTP rows (2-16) past the decode tile lead ...
 SM120_PAGED_MTP_D192_PAGES = (16, 32, 64)  # ... on these page sizes ...
 SM120_PAGED_MTP_D192_MIN_KV = 1024  # ... over at least this many keys ...
