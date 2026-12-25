@@ -878,8 +878,9 @@ K/V pipeline (Rule 11). `test_sdpa_fwd_sm120_d512_paged_release_host_only.py` ad
 12/208 unread `LDSM.16.M88.4` loads at `BAR.SYNC.DEFER_BLOCKING 0x1, 0x100` on paged and dense D512, while the patched
 kernel reports `unread=0` on all 21 cases with identical `cuobjdump -res-usage` on `p1, p2, p4, p7, d1`.
 `test_sdpa_fwd_sm120_d512_paired_engine.py::test_d512_slab_refill_warm_stress` checks FP64 numerical accuracy and runs
-3,000 warm and 3,000 poisoned launches for dense and paged FP16/BF16 D512 on the persistent 1-CTA/SM grid (36 blocks on
-the RTX 5070 Laptop, 96 refills/launch dense and 48 refills/launch paged). `compute-sanitizer` (`memcheck`, `synccheck`,
+3,000 warm and 3,000 poisoned launches for dense and paged FP16/BF16 D512 on the persistent 1-CTA/SM grid (scaling batch
+to keep at least 2 units per persistent CTA; 128 units across 36 blocks on the RTX 5070 Laptop, at least 3 Q-slab
+handoffs per CTA for both dense and paged, with dense pinned to `split_kv=1`). `compute-sanitizer` (`memcheck`, `synccheck`,
 `racecheck`) across D512 dense (`split=1`, `split=3`, `neg=True`) and paged (`split=1 pack=True`, `split=3 pack=False`)
 reported 0 errors and 0 hazards.
 

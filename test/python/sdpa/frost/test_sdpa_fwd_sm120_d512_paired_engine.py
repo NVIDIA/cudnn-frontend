@@ -3,7 +3,9 @@
 
 """Public SM120 wide-head half records fix the body across rebuild, rebind and retained capture."""
 
+import inspect
 import math
+import os
 
 import cudnn
 import pytest
@@ -138,6 +140,30 @@ def test_padded_envelope_record_uses_the_explicit_owner():
     _check(bufs)
 
 
+def _actual_launch_grids(launch):
+    """Return CUDA launch grids for non-memset/memcpy kernels, or None when CUPTI records no CUDA activity."""
+    import json
+    import tempfile
+    from torch.profiler import ProfilerActivity, profile
+
+    prof = profile(activities=[ProfilerActivity.CUDA])
+    try:
+        prof.start()
+    except Exception:  # noqa: BLE001 -- CUPTI unavailable on this box
+        return None
+    try:
+        launch()
+        torch.cuda.synchronize()
+    finally:
+        prof.stop()
+    with tempfile.NamedTemporaryFile(suffix=".json") as f:
+        prof.export_chrome_trace(f.name)
+        with open(f.name) as trace:
+            events = json.load(trace).get("traceEvents", [])
+    kernels = [e for e in events if e.get("cat") == "kernel" and "memset" not in e["name"].lower() and "memcpy" not in e["name"].lower()]
+    return [e["args"]["grid"] for e in kernels] if kernels else None
+
+
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group("gpu_exclusive")
 @pytest.mark.parametrize("mode", ["dense", "paged"])
@@ -147,18 +173,29 @@ def test_d512_slab_refill_warm_stress(mode, dtype):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120, _device_sm_count
     from warm_stress import StressCase, assert_warm_stress
 
+    forced = int(os.environ.get("FROST_THD_CTAS", "0"))
+    per_sm = max(1, int(os.environ.get("FROST_THD_CTAS_PER_SM", "1")))
+    cap = forced if forced > 0 else max(1, _device_sm_count(torch.device("cuda")) * per_sm)
+
     if mode == "dense":
-        g, vp, ws, bufs, _ = _graph(512, 512, dtype, b=4, sq=256, skv=1024)
-        units = 4 * 8 * (256 // 64)
-        blocks = min(units, _device_sm_count(bufs["q"].device))
+        b = max(4, math.ceil(2 * cap / 32))
+        g, vp, ws, bufs, _ = _graph(512, 512, dtype, split=1, b=b, sq=256, skv=1024)
+        compiled = g._compiled_plans[g._plan_index]._compiled
+        metadata = compiled.implementation_config
+        assert (metadata["query_tile"], metadata["kv_tile"], metadata["split_kv"], metadata["pack_gqa"]) == (64, 32, 1, False)
+        api = inspect.getclosurevars(compiled.default_stream).nonlocals["api"]
+        assert api._persistent_ctas(bufs["q"].device) == cap
+        units = b * 8 * (256 // 64)
+        blocks = min(units, cap)
         assert units >= 2 * blocks
         launch = lambda: g.execute(vp, ws)
         launch()
         _check(bufs)
         outputs = {"o": bufs["o_storage"], "lse": bufs["lse"]}
-        refills = (units // blocks) * (1024 // 32)
+        # Each persistent CTA handles at least units // blocks work units, handing off the Q slab once per unit.
+        refills = units // blocks
     else:
-        b, h, kh, sq, page, seq_kv, dq, dv = 16, 8, 2, 64, 64, 512, 512, 512
+        b, h, kh, sq, page, seq_kv, dq, dv = max(16, math.ceil(2 * cap / 8)), 8, 2, 64, 64, 512, 512, 512
         max_pages = seq_kv // page
         num_pages = b * max_pages
         torch.manual_seed(5632)
@@ -191,9 +228,11 @@ def test_d512_slab_refill_warm_stress(mode, dtype):
         api.check_support()
         api.compile()
         assert api._k_mod.__file__.replace("\\", "/").endswith("/sm120/d512_f16_paired/kernel.py")
+        assert api._k_mod.PARAMS.split_kv == 1 and api._k_mod.PARAMS.pack_gqa is True
+        assert api._persistent_ctas(q.device) == cap
         ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device="cuda", dtype=torch.uint8)
         units = b * kh * ((sq * (h // kh)) // 64)
-        blocks = min(units, api._persistent_ctas(q.device))
+        blocks = min(units, cap)
         assert units >= 2 * blocks
         launch = lambda: api.execute(q, k_pool, v_pool, o, lse_tensor=lse, seq_q_lens=ql, seq_kv_lens=kl, workspace=ws, block_table=bt)
         launch()
@@ -210,7 +249,10 @@ def test_d512_slab_refill_warm_stress(mode, dtype):
             torch.testing.assert_close(o[bi].double(), ref, atol=3e-3, rtol=2e-2)
             torch.testing.assert_close(lse[bi].double(), scores.logsumexp(-1), atol=3e-4, rtol=3e-4)
         outputs = {"o": o_storage, "lse": lse}
-        refills = (units // blocks) * (seq_kv // 32)
+        refills = units // blocks
+    grids = _actual_launch_grids(launch)
+    if grids is not None:
+        assert grids == [[blocks, 1, 1]], f"expected launch grid [[{blocks}, 1, 1]], got {grids}"
     assert_warm_stress(
         StressCase(
             name=f"sm120-d512-{mode}-{dtype}",
