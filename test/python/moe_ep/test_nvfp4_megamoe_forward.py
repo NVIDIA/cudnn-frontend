@@ -693,3 +693,97 @@ def test_nvfp4_megamoe_forward_review_guards(monkeypatch):
             bad_out = MoeEpTrainingForwardOutputs(**{**{k2: getattr(out_r, k2) for k2 in out_r.__dataclass_fields__}, field_name: dummy})
             with pytest.raises(ValueError, match=f"out.{field_name} must be None"):
                 op_r.training_forward(x_tiny, topk_idx, topk_weights, weights=fw, out=bad_out)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("method", ["call", "autotune_inference"])
+def test_nvfp4_inference_refusal_participates_in_ep_preflight(monkeypatch, method):
+    """Rank-local NVFP4 inference refusal must participate in the EP preflight exchange rather than stranding peers."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch.distributed as dist
+
+    from cudnn import MoeEpTuningConfig
+    from cudnn.moe_ep import api as api_module
+    from cudnn.moe_ep._contracts import _TrainingPreflightError
+
+    fake_group = Mock(spec=dist.ProcessGroup, bound_device_id=None)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "get_global_rank", lambda group, index: index)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    gathered_payloads = []
+
+    def fake_all_gather_object(out_list, obj, group=None):
+        assert group is fake_group
+        gathered_payloads.append(obj)
+        out_list[:] = [obj, None]
+
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather_object)
+
+    cfg = MoeEpConfig(
+        model=MoeEpModelConfig(num_experts=4, hidden_size=256, intermediate_size=256, top_k=2),
+        parallel=MoeEpParallelConfig(ep_group=fake_group, max_tokens_per_rank=8, physical_recv_pool_rows=512),
+        data_path=MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=True),
+    )
+    x = torch.empty((2, 256), dtype=torch.bfloat16)
+    w1 = torch.empty((2, 256, 512), dtype=torch.bfloat16)
+    w2 = torch.empty((2, 256, 256), dtype=torch.bfloat16)
+    topk_idx = torch.zeros((2, 2), dtype=torch.int32)
+    topk_weights = torch.ones((2, 2), dtype=torch.float32)
+
+    with MoeEp(cfg) as op:
+        if method == "call":
+            with pytest.raises(NotImplementedError, match="NVFP4"):
+                op(x, w1, w2, topk_idx, topk_weights)
+            assert len(gathered_payloads) == 1
+            assert isinstance(gathered_payloads[0], _TrainingPreflightError)
+            assert gathered_payloads[0].kind == "NotImplementedError"
+            assert "NVFP4" in gathered_payloads[0].message
+        else:
+            with pytest.raises(RuntimeError, match="NotImplementedError.*NVFP4"):
+                op.autotune_inference(x, w1, w2, topk_idx, topk_weights, candidates=[MoeEpTuningConfig()])
+            assert len(gathered_payloads) == 1
+            assert gathered_payloads[0] == (
+                "NotImplementedError",
+                "NVFP4 MoeEp is supported via prepare_training() / training_forward(); autotune_inference is not supported for NVFP4",
+            )
+
+    # Also verify a peer's NVFP4 refusal surfaces cleanly on a healthy MXFP8 rank.
+    def fake_peer_error_gather(out_list, obj, group=None):
+        assert group is fake_group
+        out_list[:] = [
+            (
+                _TrainingPreflightError("NotImplementedError", "NVFP4 inference unsupported")
+                if method == "call"
+                else ("NotImplementedError", "NVFP4 inference unsupported")
+            ),
+            obj,
+        ]
+
+    monkeypatch.setattr(dist, "all_gather_object", fake_peer_error_gather)
+    mxfp8_cfg = MoeEpConfig(
+        model=MoeEpModelConfig(num_experts=4, hidden_size=256, intermediate_size=256, top_k=2),
+        parallel=MoeEpParallelConfig(ep_group=fake_group, max_tokens_per_rank=8, physical_recv_pool_rows=512),
+        data_path=MoeEpDataPathConfig(compute_format=MoeFormat.MXFP8),
+    )
+    with MoeEp(mxfp8_cfg) as mxfp8_op:
+        if method == "call":
+            monkeypatch.setattr(
+                api_module,
+                "validate_forward",
+                lambda *args, **kwargs: SimpleNamespace(expert_ids_checked=False),
+            )
+            monkeypatch.setattr(
+                mxfp8_op,
+                "_get_backend",
+                lambda request: SimpleNamespace(inference_launch_ready=True),
+            )
+            with pytest.raises(RuntimeError, match="first inference request failed.*NotImplementedError"):
+                mxfp8_op(x, w1, w2, topk_idx, topk_weights)
+        else:
+            with pytest.raises(RuntimeError, match="inference entry failed.*NotImplementedError"):
+                mxfp8_op.autotune_inference(x, w1, w2, topk_idx, topk_weights, candidates=[MoeEpTuningConfig()])
