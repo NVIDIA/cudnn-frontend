@@ -399,9 +399,29 @@ the open-chunk buffer.
 | SM100 | PyTorch 2.11.0+cu130, cuDNN 9.19.0, CuTe DSL 4.8.0 | 40 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
 | B300 (SM103) | PyTorch 2.12.1+cu130, cuDNN 9.20.0, CuTe DSL 4.8.0 | 40 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
 
-Note: the 2026-12-19 table above predates `test_gdp_call_invariant_seeded_summary_matches_prefix` and the eight FP16
-midpoint control cases (`test_fp16_midpoint_retains_packed_residual_*`) added to `test_gdn_frost_fp32_residual.py`,
-which have not yet been executed on GPU.
+#### FP16 midpoint and seeded GDP prefix checks (2026-12-25)
+
+On B300 with the same software versions as the B300 row above, `d96de184c` passed all 49 residual
+cases. The nine additions cover the FP16 midpoint `1 + 1/2048` in eight cases and compare the
+first 8,193 output tokens byte for byte between seeded BF16 GDP calls of 8,193 and 33,000 tokens.
+The GDN and GDP V64 backward checks reached the final-state and beta-gradient assertions with both
+checkpoint modes. On `cb4be608f` both saved cases raised `ValueError` while unpacking the extra
+checkpoint result, and both recompute cases passed.
+
+GDN determinism had 26 passes and GDP had 47. Each suite skipped two checks because this runtime
+has no forward or backward golden. No goldens changed. All 125 GDP step, call-invariance and
+open-chunk cases passed, including state pools and CUDA Graph replay. The nine new residual cases
+remain unverified on SM100 and SM107.
+
+Run from `test/python`, with each suite on its own GPU when running concurrently.
+
+```bash
+export CUDNN_TEST_NO_ISOLATION=1 CUDNN_TEST_TIMEOUT=0
+python -m pytest -v -rs --tb=short linear_attention/frost/test_gdn_frost_fp32_residual.py -m 'L0 or L1'
+python -m pytest -v -rs --tb=short -m L0 linear_attention/frost/test_gdn_determinism.py
+python -m pytest -v -rs --tb=short -m L0 linear_attention/frost/test_gdp_determinism.py
+python -m pytest -v -rs --tb=short -m 'L0 or L1' linear_attention/test_la.py -k 'gdp_open_chunk or gdp_call_invariant or gdp_step_engine'
+```
 
 ### Fused GDP block (2026-12-14)
 
