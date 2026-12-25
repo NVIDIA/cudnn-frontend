@@ -164,7 +164,7 @@ class TestNativeFp8WholeGroupPack:
 
 @requires_rubin
 class TestNativeFp8PagedSwapAB:
-    """Paged D128 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes."""
+    """Paged D128 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes; the graph routes (D128 past eight rows, D64 in one unit)."""
 
     from sdpa.frost import native_fp8_decode_determinism as _determinism
 
@@ -177,6 +177,11 @@ class TestNativeFp8PagedSwapAB:
     test_nonpositive_descale_swap_ab = staticmethod(_determinism.test_nonpositive_descale_swap_ab)
     test_large_logits_swap_ab = staticmethod(_determinism.test_large_logits_swap_ab)
     test_explicit_swap_ab_request_past_sixteen_rows = staticmethod(_determinism.test_explicit_swap_ab_request_past_sixteen_rows)
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+
+    test_wide_rows_route = staticmethod(_decode.test_d128_wide_rows_take_swap_ab_cc107)
+    test_d64_sink_window_route = staticmethod(_decode.test_d64_paged_decode_takes_swap_ab_with_sink_and_window)
 
 
 @requires_rubin

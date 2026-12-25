@@ -5408,7 +5408,7 @@ def _sm107_small_fp8_specs():
         implementation=_sm107_swap_fp8_owner.NAME,
         d_shapes=shapes,
         paged_kv=True,
-        paged_d_shapes=d128,
+        paged_d_shapes=shapes,
         thd=False,
         thd_padded_stats=False,
         thd_d_shapes=frozenset(),

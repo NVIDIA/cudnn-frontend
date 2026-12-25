@@ -271,8 +271,8 @@ def test_native_fp8_decode_features(feature, monkeypatch):
 @pytest.mark.parametrize("sq,group", [(1, 8), (2, 4), (2, 8), (3, 4), (4, 8)])
 def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, monkeypatch):
     """Paged D64 decode with every live row in one swap-AB unit takes the swap-AB tile without a swap-AB request, with a sink
-    and a window together (the split walks the window-clipped range): up to 8 packed rows on cc 10.0 and cc 10.3, up to 32
-    on cc 10.0 (sixteen live columns per group, two groups past 16 rows)."""
+    and a window together (the split walks the window-clipped range): up to 8 packed rows on cc 10.0, 10.3 and 10.7, up to 32
+    on cc 10.0 and 10.3 (sixteen live columns per group, two groups past 16 rows)."""
     tile = _d64_auto_tile(sq, group)
     if tile is None:
         pytest.skip("more than eight packed rows run multi-Q on this part")
@@ -300,7 +300,7 @@ def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, m
     _assert_decode(loaded[-1], n_q=tile[0], cols=tile[1])
 
 
-@pytest.mark.parametrize("sq,group,cga,d", [(1, 32, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64)])
+@pytest.mark.parametrize("sq,group,cga,d", [(1, 32, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64), (10, 8, 1, 128)])
 def test_native_fp8_decode_route_boundaries(sq, group, cga, d, monkeypatch):
     loaded = _observe_loader(monkeypatch)
     paged._run_graph_fp8(2, 2 * group, 2, d, 16, 9, [129, 77], True, s_q=sq, explicit_pack=True, explicit_split=1, explicit_cga=cga)
@@ -309,12 +309,13 @@ def test_native_fp8_decode_route_boundaries(sq, group, cga, d, monkeypatch):
 
 @pytest.mark.parametrize(
     "sq,group,b,kh,n_q",
-    [(3, 8, 2, 2, 32), (3, 8, 8, 4, 32), (17, 1, 8, 4, 32), (6, 8, 8, 4, 64), (10, 8, 8, 4, 32)],
-    ids=["r24-b2", "r24", "r17-g1", "r48", "r80-token-units"],
+    [(3, 8, 2, 2, 32), (3, 8, 8, 4, 32), (17, 1, 8, 4, 32), (6, 8, 8, 4, 64)],
+    ids=["r24-b2", "r24", "r17-g1", "r48"],
 )
 def test_d128_wide_rows_take_swap_ab(sq, group, b, kh, n_q, monkeypatch):
     """Past sixteen packed rows the cc 10.0 paged D128 route takes the swap-AB tile the row count names (contract.d128_tile),
-    at any batch: 17-32 rows the 32-column unit, 33-64 the 64-row body, past 64 rows 32-column token units."""
+    at any batch: 17-32 rows the 32-column unit, 33-64 the 64-row body. Past 64 rows the automatic route keeps the 128-row
+    bodies (test_native_fp8_decode_route_boundaries)."""
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("paged D128 swap-AB past sixteen rows serves cc 10.0 and 10.3")
     loaded = _observe_loader(monkeypatch)
@@ -323,6 +324,40 @@ def test_d128_wide_rows_take_swap_ab(sq, group, b, kh, n_q, monkeypatch):
     mod = loaded[-1]
     assert mod.__file__.endswith("sm100/d128_fp8_swap_ab/kernel.py"), mod.__file__
     assert (mod.N_Q, mod.COLS) == (n_q, 16)
+
+
+@pytest.mark.parametrize(
+    "sq,group,window,split",
+    [(4, 8, None, 1), (8, 8, None, 4), (4, 8, 511, 1), (8, 8, 2, 4), (4, 10, 1023, 4), (8, 10, 1023, 1), (2, 8, 73, 1)],
+    ids=["r32", "r64-split4", "r32-w511", "r64-w2-split4", "r40-w1023-split4", "r80-w1023", "r16-w73"],
+)
+def test_d128_wide_rows_take_swap_ab_cc107(sq, group, window, split, monkeypatch):
+    """Past eight packed rows the cc 10.7 paged D128 graph route takes the swap-AB tile, with or without a sliding window (the
+    tile masks the window per row and skips the pages before it), against the FP64 reference."""
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("the cc 10.7 paged D128 route")
+    loaded = _observe_loader(monkeypatch)
+    lens = [2049, 700, 0, 33]
+    paged._run_graph_fp8(
+        len(lens),
+        2 * group,
+        2,
+        128,
+        16,
+        (2049 + 15) // 16,
+        lens,
+        False,
+        in_key="e4m3",
+        out_dt=torch.bfloat16,
+        s_q=sq,
+        q_lens=[sq, sq - 1, 0, sq],
+        causal="bottom_right",
+        window_left=window,
+        explicit_pack=True,
+        explicit_split=split,
+        explicit_cga=1,
+    )
+    assert loaded[-1].__file__.endswith("sm100/d128_fp8_swap_ab/kernel.py"), loaded[-1].__file__
 
 
 @pytest.mark.parametrize("split", [1, 4])
