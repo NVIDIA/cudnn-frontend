@@ -2670,6 +2670,39 @@ def test_dsl_sm100_thd_pack_gqa_stats_capture(dtype, stats_layout, H_q, H_kv):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("H_q,H_kv,mask,with_sink", [(40, 8, "none", False), (24, 8, "none", True), (56, 8, "causal_br", False), (5, 1, "swa", False)])
+@torch_fork_set_rng(seed=1215)
+def test_dsl_sm100_thd_pack_gqa_whole_odd_group(monkeypatch, H_q, H_kv, mask, with_sink):
+    """A group with no factor in common with the 128-row tile packs whole on nonpaged THD: 128 // G tokens per tile, dead
+    tail rows that store neither O nor Stats, over ragged, empty and one-tile sequences."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    original = SdpaFwdDslSm100.compile
+    seen = []
+
+    def compile_checked(api):
+        original(api)
+        seen.append((api._k_mod.CFG.PACK_G, api._k_mod.LIVE_Q_ROWS))
+
+    monkeypatch.setattr(SdpaFwdDslSm100, "compile", compile_checked)
+    _run_thd_stats_case(
+        seq_lens_q=[257, 0, 1000, 26, 25],
+        seq_lens_kv=[513, 7, 1000, 26, 300],
+        dtype=torch.bfloat16,
+        H_q=H_q,
+        H_kv=H_kv,
+        mask=mask,
+        with_sink=with_sink,
+        stats_layout="head_major" if H_q % 3 else "token_major",
+        cu_lens=True,
+        pack_gqa=True,
+        capture=True,
+    )
+    g = H_q // H_kv
+    assert seen and all(s == (g, (128 // g) * g) for s in seen), seen
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("mask", ["none", "causal", "causal_br", "swa"])
 @pytest.mark.parametrize("with_sink", [False, True])
 @torch_fork_set_rng(seed=1909)
@@ -3645,7 +3678,7 @@ class TestD64ThdPackedUnsplit:
 
 @pytest.mark.L0
 @requires_dsl
-@pytest.mark.skipif(not 100 <= _SM <= 106, reason="SM100-family entry; native SM107 entry owns Rubin")
+@pytest.mark.skipif(_SM is None or not 100 <= _SM <= 106, reason="SM100-family entry; native SM107 entry owns Rubin")
 class TestSplitCombineZeroWeight:
     """The fixed-order combine excludes zero-weight payloads before multiplication."""
 
@@ -3653,3 +3686,79 @@ class TestSplitCombineZeroWeight:
 
     test_partial_and_chain = staticmethod(_checks.test_zero_weight_partial_and_chain_are_excluded)
     test_replay_and_batch_invariance = staticmethod(_checks.test_zero_weight_replay_and_batch_invariance)
+
+
+def _override_default_plan_case(d_shape, declared):
+    """Dense BSHD bf16 bottom-right causal with execute-time overrides, declared at ``declared`` rows and run at 300 (off the KV
+    tile). Rows past the run hold NaN in Q / K / V and a sentinel in O."""
+    import cudnn
+
+    b, hq, hk = 1, 4, 4
+    d, dv = d_shape
+    s = 300
+
+    def make(h, width, fill):
+        t = torch.full((b, declared, h, width), fill, device="cuda", dtype=torch.bfloat16)
+        t[:, :s] = torch.randn(b, s, h, width, device="cuda").to(torch.bfloat16)
+        return t
+
+    q, k, v, o = make(hq, d, float("nan")), make(hk, d, float("nan")), make(hk, dv, float("nan")), make(hq, dv, -7.0)
+    st = lambda h, w: [declared * h * w, w, h * w, 1]  # noqa: E731
+    g = cudnn.pygraph(
+        io_data_type=cudnn.data_type.BFLOAT16,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        is_override_shape_enabled=True,
+    )
+    tq, tk, tv = (g.tensor(dim=[b, h, declared, w], stride=st(h, w), data_type=cudnn.data_type.BFLOAT16) for h, w in ((hq, d), (hk, d), (hk, dv)))
+    to, _ = g.sdpa(q=tq, k=tk, v=tv, generate_stats=False, attn_scale=d**-0.5, use_causal_mask_bottom_right=True)
+    to.set_output(True).set_dim([b, hq, declared, dv]).set_stride(st(hq, dv)).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.check_support()
+    g.build_plans()
+    plan = g.get_plan_name_at_index(g._plan_index)
+    tensors = (tq, tk, tv, to)
+    ov = dict(
+        override_uids=[t.get_uid() for t in tensors],
+        override_shapes=[[b, h, s, w] for h, w in ((hq, d), (hk, d), (hk, dv), (hq, dv))],
+        override_strides=[st(h, w) for h, w in ((hq, d), (hk, d), (hk, dv), (hq, dv))],
+    )
+    ws = torch.empty(max(1, g.get_workspace_size(**ov)), device="cuda", dtype=torch.uint8)
+    g.execute({tq: q, tk: k, tv: v, to: o}, ws, **ov)
+    torch.cuda.synchronize()
+    ref = torch.nn.functional.scaled_dot_product_attention(*(x[:, :s].transpose(1, 2).float() for x in (q, k, v)), is_causal=True).transpose(1, 2)
+    return plan, o[:, :s].float(), ref
+
+
+@pytest.mark.skipif(_SM not in (100, 103), reason="the backend misreads dense overrides on cc 10.0 / 10.3")
+@pytest.mark.parametrize(
+    "d_shape,declared",
+    [
+        pytest.param((128, 128), 1024, marks=pytest.mark.L0),
+        pytest.param((64, 64), 1024, marks=pytest.mark.L1),
+        pytest.param((192, 128), 16384, marks=pytest.mark.L1),
+        pytest.param((256, 256), 1024, marks=pytest.mark.L1),
+        pytest.param((512, 512), 1024, marks=pytest.mark.L1),
+    ],
+)
+def test_dense_override_default_plan_ignores_the_unused_rows(d_shape, declared, monkeypatch):
+    """The default plan of a dense causal override-enabled graph serves a shorter run whose unused rows hold NaN: O's live rows
+    match the reference, and it is a FROST plan. The suite's FROST opt-in is cleared, so placement picks the plan."""
+    _require_dsl()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    plan, out, ref = _override_default_plan_case(d_shape, declared)
+    assert not plan.startswith("eng"), plan
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(_SM not in (100, 103), reason="the backend misreads dense overrides on cc 10.0 / 10.3")
+def test_dense_override_pinned_lowering_refuses_a_changed_run(monkeypatch):
+    """A D192/V128 causal square declared at 8192 lowers to a plan that pins the declaration. Under overrides the default
+    plan is still that FROST plan, and a shorter run raises instead of reaching the backend, which misreads the unused rows."""
+    _require_dsl()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    with pytest.raises(Exception, match="S_q"):
+        _override_default_plan_case((192, 128), 8192)

@@ -6,7 +6,9 @@
 #pragma once
 
 #include <algorithm>
+#include <tuple>
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 #include <stdexcept>
@@ -2617,7 +2619,7 @@ class Graph : public ICudnn, public INode {
     set_sm_count(int32_t type);
     //! When true, the graph's plans avoid configurations that need all of their CTAs resident on the GPU at once
     //! (cooperative launches, cross-CTA barriers outside a cluster). Those deadlock when other kernels hold SMs
-    //! until this graph's kernel finishes, as communication kernels do. Requires cuDNN 9.31.0 or later, whose
+    //! until this graph's kernel finishes, as communication kernels do. Requires cuDNN 9.30.0 or later, whose
     //! normalization engines and most runtime fusion convolution, matmul and attention engines honor it; other
     //! engines ignore it. The heuristics query leaves those configurations out, create_execution_plan(engine_id,
     //! knobs) refuses them, a restored plan must have been saved with the flag set, and the open-source
@@ -2939,6 +2941,82 @@ class Graph : public ICudnn, public INode {
         plans.set_decline_streamk_decode(decode && context.get_override_shape_enabled());
     }
 
+    // The first node preference (INode::override_heuristics_query) and its rank; engine ID -1 when there is none.
+    std::tuple<int64_t, std::unordered_map<KnobType_t, int64_t>, INode::PreferredConfigRank>
+    preferred_config_() const {
+        for (auto const &sub_node : sub_nodes) {
+            auto preferred = sub_node->override_heuristics_query();
+            if (preferred.first != -1) {
+                return {preferred.first, std::move(preferred.second), sub_node->preferred_config_rank()};
+            }
+        }
+        return {-1, {}, INode::PreferredConfigRank::AHEAD};
+    }
+
+    // An explicitly created config (a saved or replayed engine ID and knobs) passes the admission the heuristics
+    // query applies: where a node admits ONLY its preferred config, the engine ID and every knob of that config must
+    // match. A record without one of those knobs would let the backend choose it, so it is refused too.
+    error_t
+    check_explicit_config_admitted_(int64_t const engine_id,
+                                    std::unordered_map<KnobType_t, int64_t> const &user_knobs) const {
+        auto const preferred = preferred_config_();
+        if (std::get<0>(preferred) == -1 || std::get<2>(preferred) != INode::PreferredConfigRank::ONLY) {
+            return {error_code_t::OK, ""};
+        }
+        auto const &preferred_knobs = std::get<1>(preferred);
+        bool const admitted         = engine_id == std::get<0>(preferred) &&
+                              std::all_of(preferred_knobs.begin(), preferred_knobs.end(), [&](auto const &knob) {
+                                  auto const it = user_knobs.find(knob.first);
+                                  return it != user_knobs.end() && it->second == knob.second;
+                              });
+        RETURN_CUDNN_FRONTEND_ERROR_IF(!admitted,
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "Engine ID " + std::to_string(engine_id) +
+                                           " with these knobs is not admissible for this graph: the only admissible "
+                                           "config is engine ID " +
+                                           std::to_string(std::get<0>(preferred)) +
+                                           " with all of its knobs, as the heuristics query lists it.");
+        return {error_code_t::OK, ""};
+    }
+
+    // On SM90 no backend plan computes per-tensor FP8 SDPA with dropout correctly, and none raises: the forward faults
+    // (TILE_N 3 writes shared memory out of bounds) or returns O without the dropout mask (TILE_N 2), and the backward
+    // returns wrong dQ / dK / dV. A dropout node at probability 0 still lowers the RNG and is wrong in the backward
+    // too. Measured on cuDNN 9.21 through 9.30; no fixed version is known, so the decline has no upper bound yet.
+    error_t
+    check_sm90_fp8_dropout_() const {
+        auto const fp8_dropout = std::any_of(
+            sub_nodes.begin(), sub_nodes.end(), [](auto const &node) { return node->is_fp8_dropout_sdpa(); });
+        if (!fp8_dropout) return {error_code_t::OK, ""};
+        auto const target_sm = plan_target_sm_();
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            target_sm == 90 || (target_sm == 0 && device_properties != nullptr),
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "cuDNN " + std::to_string(detail::get_backend_version()) +
+                ": per-tensor FP8 SDPA with dropout (forward and backward) is not supported on "
+                "SM90; the backend's plans fault or return wrong results. Use FP16/BF16 "
+                "SDPA for dropout, or omit the dropout node (a probability of 0 still lowers it)." +
+                (target_sm == 0 ? " The target SM could not be read from the device properties." : ""));
+        return {error_code_t::OK, ""};
+    }
+
+    // The SM the backend plans for. A device-properties descriptor reaches the heuristics and the engine and wins over
+    // set_sm_version and the current device; its JSON carries the SM as "deviceVer" (900 for SM90). 0: unreadable.
+    int32_t
+    plan_target_sm_() const {
+        if (device_properties == nullptr) {
+            (void)context.populate_sm_version_from_device();
+            return context.get_sm_version();
+        }
+        std::vector<uint8_t> buf;
+        if (device_properties->serialize(buf).is_bad()) return 0;
+        std::string const json(buf.begin(), buf.end());
+        std::string const key = "\"deviceVer\":";
+        auto const at         = json.find(key);
+        if (at == std::string::npos) return 0;
+        return static_cast<int32_t>(std::strtol(json.c_str() + at + key.size(), nullptr, 10) / 10);
+    }
+
     // cuDNN 9.11 removed Maxwell, Pascal and Volta (compute capability below 7.5), but its heuristics still return
     // plans for them that build and only fail at execute (CUDNN_STATUS_EXECUTION_FAILED); decline them up front.
     error_t
@@ -2952,23 +3030,22 @@ class Graph : public ICudnn, public INode {
         return {error_code_t::OK, ""};
     }
 
-    // The flag maps to backend attributes that some pre-release cuDNN 9.30.0 builds lack, and CUDNN_VERSION cannot
-    // tell those builds apart, so it requires 9.31.0. Decline it, never ignore it, when either the headers this was
-    // compiled against or the loaded backend are older.
+    // The flag maps to backend attributes that ship in cuDNN 9.30.0 (pre-release 9.30.0 builds before .32 lack them).
+    // Decline it, never ignore it, when either the headers this was compiled against or the loaded backend are older.
     error_t
     check_backend_supports_disable_cooperative_() const {
         if (!context.get_disable_cooperative()) {
             return {error_code_t::OK, ""};
         }
-#if (CUDNN_VERSION >= 93100)
-        RETURN_CUDNN_FRONTEND_ERROR_IF(detail::get_backend_version() < 93100,
+#if (CUDNN_VERSION >= 93000)
+        RETURN_CUDNN_FRONTEND_ERROR_IF(detail::get_backend_version() < 93000,
                                        error_code_t::GRAPH_NOT_SUPPORTED,
-                                       "set_disable_cooperative(true) requires cuDNN 9.31.0 or later; the backend is " +
+                                       "set_disable_cooperative(true) requires cuDNN 9.30.0 or later; the backend is " +
                                            std::to_string(detail::get_backend_version()) + ".");
         return {error_code_t::OK, ""};
 #else
         return {error_code_t::GRAPH_NOT_SUPPORTED,
-                "set_disable_cooperative(true) requires cuDNN 9.31.0 or later headers; this build uses " +
+                "set_disable_cooperative(true) requires cuDNN 9.30.0 or later headers; this build uses " +
                     std::to_string(CUDNN_VERSION) + "."};
 #endif
     }
@@ -2995,6 +3072,7 @@ class Graph : public ICudnn, public INode {
         CHECK_CUDNN_FRONTEND_ERROR(context.populate_sm_version_from_device());
         auto sm_version = context.get_sm_version();
         CHECK_CUDNN_FRONTEND_ERROR(check_backend_supports_sm_(sm_version));
+        CHECK_CUDNN_FRONTEND_ERROR(check_sm90_fp8_dropout_());
 
         // Check OSS RmsNorm+SiLU engine
         if (plans.has_oss_rms_norm_silu_engine()) {
@@ -4321,40 +4399,60 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
         (void)context.populate_sm_version_from_device();
     }
     CHECK_CUDNN_FRONTEND_ERROR(check_backend_supports_sm_(context.get_sm_version()));
+    CHECK_CUDNN_FRONTEND_ERROR(check_sm90_fp8_dropout_());
     CHECK_CUDNN_FRONTEND_ERROR(check_backend_supports_disable_cooperative_());
 
-    // A node's preferred engine (INode::override_heuristics_query) goes FIRST and the heuristics' configs follow it:
-    // the deterministic SDPA backward on Blackwell needs the part's own bprop engine, which no heuristics mode proposes
-    // (they return only the SM80 bprop over a quadratic dS workspace, 5-26x slower on cc 10.7, or nothing for D192 /
-    // D256). A preference that the backend cannot create is skipped with a WARN (cuDNN 9.24.0.43 declines engine 17 on
-    // cc 10.7); one that is created but fails later leaves the heuristics' configs behind it for build_plans.
-    bool preferred_enqueued = false;
-    for (auto &sub_node : sub_nodes) {
-        if (auto [engine_id, user_knobs] = sub_node->override_heuristics_query(); engine_id != -1) {
+    // A node's preferred engine (INode::override_heuristics_query) ranks against the heuristics' configs as the node
+    // says (INode::preferred_config_rank). The deterministic SDPA backward on Blackwell needs the part's own bprop
+    // engine, which no heuristics mode proposes (they return only the SM80 bprop over a quadratic dS workspace, 5-26x
+    // slower on cc 10.7, or nothing for D192 / D256). A preference that the backend cannot create is skipped with a
+    // WARN (cuDNN 9.24.0.43 declines engine 17 on cc 10.7), unless it is the ONLY admissible config; one that is
+    // created but fails later leaves the heuristics' configs beside it for build_plans.
+    using PreferredConfigRank   = INode::PreferredConfigRank;
+    auto const preferred_config = preferred_config_();
+    std::pair<int64_t, std::unordered_map<KnobType_t, int64_t>> const preferred{std::get<0>(preferred_config),
+                                                                                std::get<1>(preferred_config)};
+    PreferredConfigRank const preferred_rank = std::get<2>(preferred_config);
+    bool preferred_enqueued                  = false;
+    auto const enqueue_preferred             = [&]() -> error_t {
+        auto const &[engine_id, user_knobs] = preferred;
+        char const *const where = preferred_rank == PreferredConfigRank::AHEAD ? " ahead of the heuristics query"
+                                              : preferred_rank == PreferredConfigRank::BEHIND ? " behind the heuristics query"
+                                                                                              : " as the only admissible config";
 #ifndef CUDNN_FRONTEND_SKIP_JSON_LIB
-            CUDNN_FE_LOG_LABEL_ENDL("INFO: Preferring engine ID " << engine_id << " with user knobs "
-                                                                  << nlohmann::json(user_knobs).dump()
-                                                                  << " ahead of the heuristics query");
+        CUDNN_FE_LOG_LABEL_ENDL("INFO: Preferring engine ID " << engine_id << " with user knobs "
+                                                              << nlohmann::json(user_knobs).dump() << where);
 #else
-            CUDNN_FE_LOG_LABEL_ENDL("INFO: Preferring engine ID " << engine_id << " with "
-                                                                  << static_cast<int>(user_knobs.size())
-                                                                  << " user knobs ahead of the heuristics query");
+        CUDNN_FE_LOG_LABEL_ENDL("INFO: Preferring engine ID " << engine_id << " with "
+                                                              << static_cast<int>(user_knobs.size()) << " user knobs"
+                                                              << where);
 #endif
-            int64_t const plan_count_before = get_execution_plan_count();
-            auto preferred_status           = create_execution_plan(engine_id, user_knobs);
-            if (preferred_status.is_good()) {
-                preferred_enqueued = true;
-            } else {
-                // Nothing enqueued yet: the graph takes the path a graph without a preference takes. A failure past
-                // the enqueue is a property query on a created config and still propagates.
-                RETURN_CUDNN_FRONTEND_ERROR_IF(get_execution_plan_count() != plan_count_before,
-                                               preferred_status.get_code(),
-                                               preferred_status.get_message());
-                CUDNN_FE_LOG_LABEL_ENDL("WARN: The backend does not serve the preferred engine ID "
-                                        << engine_id << " for this graph on this device ("
-                                        << preferred_status.get_message() << "); using the heuristics query alone.");
-            }
-            break;
+        int64_t const plan_count_before = get_execution_plan_count();
+        auto preferred_status           = create_execution_plan(engine_id, user_knobs);
+        if (preferred_status.is_good()) {
+            preferred_enqueued = true;
+            return {error_code_t::OK, ""};
+        }
+        // Nothing enqueued yet: the graph takes the path a graph without a preference takes. A failure past the
+        // enqueue is a property query on a created config and still propagates.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(get_execution_plan_count() != plan_count_before,
+                                       preferred_status.get_code(),
+                                       preferred_status.get_message());
+        RETURN_CUDNN_FRONTEND_ERROR_IF(preferred_rank == PreferredConfigRank::ONLY,
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "The backend does not serve engine ID " + std::to_string(engine_id) +
+                                           ", the only admissible config for this graph on this device (" +
+                                           preferred_status.get_message() + ").");
+        CUDNN_FE_LOG_LABEL_ENDL("WARN: The backend does not serve the preferred engine ID "
+                                << engine_id << " for this graph on this device (" << preferred_status.get_message()
+                                << "); using the heuristics query alone.");
+        return {error_code_t::OK, ""};
+    };
+    if (preferred.first != -1 && preferred_rank != PreferredConfigRank::BEHIND) {
+        CHECK_CUDNN_FRONTEND_ERROR(enqueue_preferred());
+        if (preferred_rank == PreferredConfigRank::ONLY) {
+            CUDNN_FE_LOG_BANNER("  HEURISTICS QUERY ALL OK  ");
+            return {error_code_t::OK, ""};
         }
     }
 
@@ -4402,6 +4500,9 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
                                                                      device_properties,
                                                                      plans.get_max_shared_mem_allowed(),
                                                                      context.get_disable_cooperative());
+        if (heuristics_status.is_bad() && preferred.first != -1 && preferred_rank == PreferredConfigRank::BEHIND) {
+            CHECK_CUDNN_FRONTEND_ERROR(enqueue_preferred());
+        }
         if (heuristics_status.is_bad() && preferred_enqueued) {
             // The heuristics have nothing for this graph (D192 / D256 deterministic backward), but the preferred config
             // does: the plan list is that config alone.
@@ -4427,6 +4528,10 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
         CHECK_CUDNN_FRONTEND_ERROR(plans.query_properties());
     }
 
+    if (preferred.first != -1 && preferred_rank == PreferredConfigRank::BEHIND) {
+        CHECK_CUDNN_FRONTEND_ERROR(enqueue_preferred());
+    }
+
     CUDNN_FE_LOG_BANNER("  HEURISTICS QUERY ALL OK  ");
     return {error_code_t::OK, ""};
 }
@@ -4436,7 +4541,9 @@ Graph::create_execution_plan(int64_t const engine_id, std::unordered_map<KnobTyp
     // first create the engine
     // this just uses the global engine id and operation graph
     CUDNN_FE_LOG_BANNER("  CREATE EXECUTION PLAN  for engine id " << engine_id << "  ");
+    CHECK_CUDNN_FRONTEND_ERROR(check_sm90_fp8_dropout_());
     CHECK_CUDNN_FRONTEND_ERROR(check_backend_supports_disable_cooperative_());
+    CHECK_CUDNN_FRONTEND_ERROR(check_explicit_config_admitted_(engine_id, user_knobs));
     detail::backend_descriptor engine(CUDNN_BACKEND_ENGINE_DESCRIPTOR);
     RETURN_CUDNN_FRONTEND_ERROR_IF(engine.get_status() != CUDNN_STATUS_SUCCESS,
                                    error_code_t::CUDNN_BACKEND_API_FAILED,

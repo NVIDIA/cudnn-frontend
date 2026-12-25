@@ -12,7 +12,7 @@ import pytest
 from cudnn.sdpa.bwd import engines as bwd_engines
 from cudnn.sdpa.bwd.engines import Capabilities, EngineSpec, explicit_engine, mismatch, policy_name
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _lower(*args, **kwargs):
@@ -132,8 +132,9 @@ def test_sm120_fused_inherits_the_row_default_tiles():
 def test_sm120_fused_host_refuses_other_bodies():
     from cudnn.sdpa.bwd.kernels.sm120.f16_fused.host import lower
 
-    with pytest.raises(ValueError, match="dense graphs with D_QK <= 256 only"):
-        lower(None, _sm120_facts(thd=True), None, lower_impl=_lower)
+    for other in (dict(thd=True), dict(d_qk=512, d_v=512), dict(d_qk=64, d_v=384)):  # packed, wide, wide by its value head
+        with pytest.raises(ValueError, match="sdpa_bwd_sm120_f16_fused lowers dense graphs"):
+            lower(None, _sm120_facts(**other), None, lower_impl=_lower)
 
 
 @pytest.mark.parametrize(

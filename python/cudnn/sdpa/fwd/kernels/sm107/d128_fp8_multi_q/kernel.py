@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """
-DSL prefill SDPA kernel — classic pipeline, per-tensor FP8 (E4M3 / E5M2), d=64/128, SM107 (Rubin).
+DSL prefill SDPA kernel — classic pipeline, per-tensor FP8 (E4M3 / E5M2), d=64/128 and paged D192/V128, SM107 (Rubin).
 
 Verbatim sibling of ``sm100/prefill_d128_fp8.py`` (at 923fcb1a9; now ``sm100/d128_fp8_multi_q/kernel.py``) with the
 Rubin-specific deltas baked in — the ``_rubin`` sibling-module pattern from
@@ -66,18 +66,19 @@ from cutlass._mlir.dialects import arith
 import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
+from cudnn.frost.tile_dsl.mask import _div_up
 import cuda.bindings.driver as _cuda_driver  # noqa: F401  (cute.compile pulls cuda)
 
 from dataclasses import dataclass
 
-from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.config import TemplateParams, make_cfg_d64, make_cfg_d128
+from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.config import TemplateParams, make_cfg_d64, make_cfg_d128, make_cfg_d192_paged
 
 TEMPLATE_NAME = "prefill_d128_fp8"
 
 # The template loader (api_dsl._load_kernel_module) injects FROST_TEMPLATE_PARAMS
 # as a module global before this body runs; the default keeps direct import usable.
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams(dtype_qkv=0, dtype_o=0))
-CFG, _TMA = (make_cfg_d64 if PARAMS.d_flavor == 64 else make_cfg_d128)(PARAMS)
+CFG, _TMA = {64: make_cfg_d64, 192: make_cfg_d192_paged}.get(PARAMS.d_flavor, make_cfg_d128)(PARAMS)
 if PARAMS.dual_kv_stream:
     raise ValueError("sm107/prefill_d128_fp8: dual_kv_stream (two KV streams over one Q tile) is served by sm100/d128_fp8_dual_kv/kernel.py only")
 
@@ -1086,7 +1087,7 @@ def _tmaldg_warp_group(
     n_pages_b = cutlass.Int32(0)
     first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
-        n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
         first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
@@ -1369,7 +1370,7 @@ def _tmaldg_warp_group(
             kv_left = bounds_next.left
             kv_right = bounds_next.right
         if cutlass.const_expr(PAGED_KV):
-            n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+            n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
             first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     # cga2: drain trailing empty mbar arrives before SMEM teardown.

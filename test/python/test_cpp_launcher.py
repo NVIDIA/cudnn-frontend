@@ -94,6 +94,48 @@ def test_recording_runs_the_launches():
     assert type(recording).__name__ == "_Recording"
 
 
+def test_replay_sets_and_restores_the_tensor_producers_stream():
+    """A kernel with no stream argument reads the launch stream from TVM-FFI."""
+    import tvm_ffi
+
+    from cudnn.cpp_launcher import cpp_launched, launch
+
+    device = tvm_ffi.device("cuda", torch.cuda.current_device())
+    seen = []
+
+    def observe(x):
+        seen.append(tvm_ffi.get_raw_stream(device))
+        if len(seen) == 5:
+            raise RuntimeError("replay failure")
+
+    kernel = tvm_ffi.convert(observe)
+    calls = []
+
+    @cpp_launched
+    def run(x):
+        calls.append(1)
+        launch(kernel, x)
+        return x
+
+    tensor = torch.empty(1, device="cuda")
+    outer = torch.cuda.Stream()
+    a, b = torch.cuda.Stream(), torch.cuda.Stream()
+    for stream in (a, b):
+        stream.wait_stream(torch.cuda.current_stream())
+    with tvm_ffi.use_raw_stream(device, outer.cuda_stream):
+        for stream in (a, b, a, b):  # Python call, recording, then two replays
+            with torch.cuda.stream(stream):
+                run(tensor)
+            assert tvm_ffi.get_raw_stream(device) == outer.cuda_stream
+        assert len(calls) == 2
+        assert seen == [a.cuda_stream, b.cuda_stream] * 2
+        with torch.cuda.stream(a), pytest.raises(RuntimeError, match="replay failure"):
+            run(tensor)
+        assert tvm_ffi.get_raw_stream(device) == outer.cuda_stream
+        assert seen[-1] == a.cuda_stream
+        assert len(calls) == 2
+
+
 def test_a_kernel_with_many_arguments_is_recorded():
     """A recording carries however many arguments a kernel takes; a fused FROST launch takes more than a hundred."""
     import tvm_ffi

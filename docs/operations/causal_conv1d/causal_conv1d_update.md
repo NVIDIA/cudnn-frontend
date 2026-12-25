@@ -31,9 +31,12 @@ Identity and SiLU compile as separate kernels.
 
 When `conv_state_indices` is omitted, row `n` selects slot `n`. When it is
 present, `s = conv_state_indices[n]`. A value of `-1` denotes a padding row:
-its output is zero and it does not mutate `conv_state`. Other selected slots
-must be in range and unique within the decode batch because `conv_state` is
-mutated; repeated padding rows are allowed.
+its output is zero and it does not mutate `conv_state`. `null_slot_index`
+names one more padding marker for callers that reserve a cache slot as a null
+block (vLLM's `null_block_id`): rows that select it behave exactly like `-1`
+rows and never read or write that slot. Other selected slots must be in range
+and unique within the decode batch because `conv_state` is mutated; repeated
+padding rows are allowed.
 
 `cache_seqlens` is a reserved compatibility keyword. The current operation
 accepts only `None` and raises `NotImplementedError` otherwise. A future
@@ -71,6 +74,7 @@ cudnn.ops.causal_conv1d_update(
     *,
     cache_seqlens=None,
     conv_state_indices=None,
+    null_slot_index=None,
 ) -> torch.Tensor
 ```
 
@@ -96,6 +100,8 @@ Warm the exact signature before latency measurement or CUDA Graph capture.
 - `bias`: optional `[D]` with the dtype of `x`
 - `cache_seqlens`: reserved compatibility keyword; currently must be `None`
 - `conv_state_indices`: optional int32 `[N]` state-slot selection; `-1` is padding
+- `null_slot_index`: optional slot in `[0, S)` that also marks padding; requires
+  `conv_state_indices`
 - output: `[N, D]` with the dtype of `x`
 
 A future multi-token extension can admit `x[N, D, Tstep]` without changing
@@ -114,8 +120,10 @@ the state or weight meanings. The current public implementation rejects 3D
   channel count, and padded `ld > D` requires `ld % 8 == 0`
 - `weight`: contiguous `[D, 4]` with the dtype of `x`
 - `conv_state`: `[S, D, L]` with the dtype of `x` and `L` equal to 3 or 4, updated in place;
-  compact storage is accepted for both lengths, and `L=3` additionally accepts
-  the channel-last `(3 * D, 1, D)` stride returned by full-sequence prefill
+  each slot is compact `[D, L]`, and `L=3` additionally accepts the
+  channel-last `[3, D]` slot returned by full-sequence prefill. The slot stride
+  `P` may exceed `D * L`, so a view into a larger paged cache block is accepted
+  without copying; `L=4` requires `P % 4 == 0`
 - `bias`: optional contiguous `[D]` with the dtype of `x`
 - `cache_seqlens`: must be `None` or omitted
 - `conv_state_indices`: optional contiguous CUDA int32 `[N]`
@@ -146,7 +154,7 @@ training currently raise a clear unsupported-configuration error. The indexed
 path is functional paged-state support; its duplicate-index validation is not
 performance-characterized as a fast path. For the current native path, the
 kernel checks indices on device and traps on values below `-1`, out-of-range
-slots, or duplicate non-padding slots;
+slots, or duplicate non-padding slots (rows naming `null_slot_index` are padding);
 the resulting CUDA error is asynchronous and the failed update is not
 transactional.
 

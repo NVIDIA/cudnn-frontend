@@ -225,6 +225,8 @@ constexpr std::array<HostSlot, 4> stride_slots            = {QStrides, KStrides,
 struct BoundLaunch {
     py::object frame;
     int64_t identity = 0, amax = 0, padded_lse = 0;
+    // The launch runs the plan's unsplit sibling (set_unsplit_sibling): nothing was bound here.
+    bool sibling = false;
 };
 
 class SdpaThdBinder {
@@ -539,6 +541,14 @@ class SdpaThdBinder {
         }
         unit_rows_  = cga_tile_m_;
         unit_heads_ = qh_;
+        // A whole GQA group the tile does not divide: each unit covers fewer tokens than cga_tile_m / G.
+        if (py::hasattr(spec, "unit_geometry") && !spec.attr("unit_geometry").is_none()) {
+            const auto unit = py::cast<std::array<int64_t, 2>>(spec.attr("unit_geometry"));
+            if (unit[0] <= 0 || unit[1] <= 0 || qh_ % unit[1] || unit[1] % kh_)
+                invalid("invalid native THD unit geometry");
+            unit_rows_  = unit[0];
+            unit_heads_ = unit[1];
+        }
         if (py::hasattr(spec, "wave_geometry") && !spec.attr("wave_geometry").is_none()) {
             const auto geometry = py::cast<std::array<int64_t, 3>>(spec.attr("wave_geometry"));
             const int64_t rows = geometry[0], heads = geometry[1], limit = geometry[2];
@@ -560,7 +570,9 @@ class SdpaThdBinder {
          int64_t gate_index) const {
         if (bi_om_offset_ >= 0)
             invalid("a plan with a merged-O scratch binds through execute (its slot locks are reset there)");
-        return bind_launch(pack, indices, workspace, std::move(stream), std::move(scale), gate_index).frame;
+        auto bound = bind_launch(pack, indices, workspace, std::move(stream), std::move(scale), gate_index);
+        if (bound.sibling) invalid("this launch runs the plan's unsplit sibling, which binds through execute");
+        return bound.frame;
     }
 
     py::tuple
@@ -591,8 +603,10 @@ class SdpaThdBinder {
         if (has_gate_ && !gate.filled)
             invalid("gate is required by this compiled specialization (constructed with sample_gate)");
         if (!has_gate_ && gate.filled) invalid("this specialization was compiled without an epilogue gate");
-        BoundLaunch bound{
-            bind_facts(facts, has_gate_ ? &gate : nullptr, workspace, std::move(stream), std::move(scale))};
+        BoundLaunch bound;
+        bound.frame = bind_facts(
+            facts, has_gate_ ? &gate : nullptr, workspace, std::move(stream), std::move(scale), &bound.sibling);
+        if (bound.sibling) return bound;
         if (quantized_) bind_quantized_scalars(facts, bound, workspace);
         if (has_lse_ && lse_padded_) bound.padded_lse = facts[LSE].pointer;
         return bound;
@@ -603,7 +617,8 @@ class SdpaThdBinder {
                const NativeOperandView *gate,
                int64_t workspace,
                py::object stream,
-               py::object scale) const {
+               py::object scale,
+               bool *sibling) const {
         std::array<Geometry, 4> geometry;
         for (size_t i = Q; i <= O; ++i) {
             const auto &f = required(facts, i);
@@ -727,6 +742,11 @@ class SdpaThdBinder {
         if (total_q_ >= 0) tq = std::min(tq, total_q_);
         if (lse_capacity >= 0) tq = std::min(tq, lse_capacity);
         // Spare backing storage does not enlarge the declared live-Q bound.
+        // Fewer than two partials of a fixed row budget: the unsplit sibling serves the launch.
+        if (splits_ > 1 && split_rows_ && !unsplit_sibling_.is_none() && split_rows_ / std::max<int64_t>(tq, 1) < 2) {
+            *sibling = true;
+            return py::none();
+        }
         if (splits_ > 1) tq = std::min(tq, split_rows_ ? split_rows_ : split_capacity_);
         // Head padding occupies storage, not logical tokens. Keep the full
         // observed-span check above and check logical rows against bounded Q.
@@ -853,7 +873,10 @@ class SdpaThdBinder {
                                               : "this plan takes no K/V side scales");
         if (key_mask.is_none() == key_mask_)
             invalid(key_mask.is_none() ? "this plan needs its key_mask per call" : "this plan takes no key_mask");
-        auto bound = bind_launch(pack, indices, workspace, stream, std::move(scale), gate_index);
+        auto bound = bind_launch(pack, indices, workspace, stream, scale, gate_index);
+        if (bound.sibling)
+            return py::cast<const SdpaThdBinder &>(unsplit_sibling_)
+                .execute(pack, indices, workspace, stream, scale, gate_index, o_scale, kv_block_scales, key_mask);
         if ((!o_scale.is_none() || !kv_block_scales.is_none() || !key_mask.is_none()) && !bound.frame.is_none()) {
             py::list args(bound.frame);
             if (!o_scale.is_none()) args[o_scale_index_] = o_scale;
@@ -900,6 +923,15 @@ class SdpaThdBinder {
     int64_t
     ordered_workspace_bytes() const {
         return scratch_bytes_;
+    }
+
+    void
+    set_unsplit_sibling(py::object sibling) {
+        if (!split_rows_ || !py::isinstance<SdpaThdBinder>(sibling) ||
+            py::cast<const SdpaThdBinder &>(sibling).splits_ != 1 ||
+            py::cast<const SdpaThdBinder &>(sibling).scratch_bytes_ > scratch_bytes_)
+            invalid("an unsplit sibling serves a device-chosen split within its workspace");
+        unsplit_sibling_ = std::move(sibling);
     }
 
     void
@@ -1254,7 +1286,8 @@ class SdpaThdBinder {
     int64_t wave_envelope_ = 0, resident_units_ = 0, initial_wave_limit_ = 0;
     int64_t unit_rows_, unit_heads_;
     int64_t splits_ = 1, split_capacity_ = 0, off_partial_o_ = 0, off_partial_lse_ = 0, split_rows_ = 0;
-    bool pointer_split_ = false;  // the spec's pointer_split: partials of a pointer host without tensor maps
+    py::object unsplit_sibling_ = py::none();
+    bool pointer_split_         = false;  // the spec's pointer_split: partials of a pointer host without tensor maps
     int64_t sq_max_ = 0, lse_elements_ = 0, lse_span_ = 0, live_sq_max_ = -1;
     std::array<int64_t, 3> lse_strides_{};
     bool lse_padded_    = false;
@@ -1282,6 +1315,9 @@ init_sdpa_thd_binding(py::module_ &m) {
              py::arg("indices"),
              py::arg("stream").none())
         .def_prop_ro_static("supports_physical_origins", [](py::object) { return true; })
+        // A device-chosen split whose bound Q tokens leave fewer than two partials runs set_unsplit_sibling's plan.
+        .def_prop_ro_static("supports_unsplit_sibling", [](py::object) { return true; })
+        .def("set_unsplit_sibling", &SdpaThdBinder::set_unsplit_sibling, py::arg("sibling"))
         // The batch-invariant D256 prefill's merged-O scratch (bi_om_offset spec attribute) in o_partial_ptr.
         .def_prop_ro_static("supports_bi_om_scratch", [](py::object) { return true; })
         // ... and the reset of its leading slot locks (bi_om_lock_words) before every launch.
@@ -1309,6 +1345,7 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_nonpaged_d192_split_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_initial_waves", [](py::object) { return true; })
         .def_prop_ro_static("supports_initial_wave_geometry", [](py::object) { return true; })
+        .def_prop_ro_static("supports_thd_unit_geometry", [](py::object) { return true; })
         .def_prop_ro_static("supports_stats_stride_override", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_sm90_paged_packed_split", [](py::object) { return true; })

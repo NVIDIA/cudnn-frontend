@@ -89,7 +89,13 @@ from cudnn.sdpa.fwd.config_sm120 import (
     validate_params,
 )
 
-from cudnn.sdpa.fwd.kernels.sm120.prepared_host import host as _dense_host, paged_host as _paged_host, compile_host as _compile_prepared_host
+from cudnn.sdpa.fwd.kernels.sm120.prepared_host import (
+    host as _dense_host,
+    paged_host as _paged_host,
+    thd_split_host as _dense_host_thd_split,
+    thd_split_paged_host as _paged_host_thd_split,
+    compile_host as _compile_prepared_host,
+)
 from cudnn.sdpa.fwd.kernels.sm120.d256_f16_all_compute import contract as _implementation_contract
 
 TEMPLATE_NAME = _implementation_contract.TEMPLATE_NAME
@@ -101,8 +107,9 @@ TEMPLATE_NAME = _implementation_contract.TEMPLATE_NAME
 PREPARED_KV_TAIL_NATIVE = True
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
-validate_params(PARAMS, allow_paged=True, allow_paged_thd=True)
+validate_params(PARAMS, allow_paged=True, allow_paged_thd=True, allow_thd_split=True)
 _host = _paged_host if PARAMS.page_size else _dense_host
+_host_thd_split = _paged_host_thd_split if PARAMS.page_size else _dense_host_thd_split
 
 STORAGE_DTYPE = {DTYPE_FP16: cutlass.Float16, DTYPE_BF16: cutlass.BFloat16}[PARAMS.dtype_qkv]
 
@@ -217,7 +224,7 @@ class SM120FusedMultiHeadAttentionForward:
         :param thd_varlen: THD (ragged) mode — Q/K/V/O and LSE are fully
             packed batch-1 views, ``seq_kv_lens`` is the
             ``[seq_kv(B) | cu_q(B+1) | cu_k(B+1)]`` metadata tensor, and the
-            grid covers ``ceil(thd_max_sq / q_tile)`` tiles per sequence.
+            grid covers ``ceil(thd_max_sq / tile_tokens)`` tiles per sequence.
         :param thd_batch: THD only: the real sequence count B.
         :param thd_lse_head_major: THD only: the packed LSE is head-major
             ``(H, head_stride)`` (FlashAttention's ``softmax_lse`` layout; tokens
@@ -249,8 +256,6 @@ class SM120FusedMultiHeadAttentionForward:
             raise ValueError(f"qh_per_kh ({qh_per_kh}) must be >= 1")
         if pack_gqa and qh_per_kh > q_tile:
             raise ValueError(f"qh_per_kh ({qh_per_kh}) must not exceed q_tile ({q_tile}) when pack_gqa is enabled")
-        if pack_gqa and thd_varlen:
-            raise ValueError("PackGQA is dense-only (THD keeps the unpacked path)")
         if thd_varlen and thd_batch < 1:
             raise ValueError("thd_varlen requires thd_batch >= 1")
         self.in_dtype = in_dtype
@@ -290,6 +295,7 @@ class SM120FusedMultiHeadAttentionForward:
         # KV split: SPLIT_KV CTAs per (q_tile, batch, head), each covering a
         # contiguous slice of that tile's KV-tile range.  1 = off (folds away).
         self.split_kv = split_kv
+        self.thd_split = thd_varlen and split_kv > 1
         # Paged K/V: a KV tile is a stack of page-row boxes, each a multiple of 8 rows, so the stack lands exactly as
         # one tall box under the 128B swizzle.
         self.page_size = page_size
@@ -297,8 +303,8 @@ class SM120FusedMultiHeadAttentionForward:
         self.page_boxes = kv_tile // self.page_box_rows
         if page_size and (self.page_box_rows % 8 or kv_tile % self.page_box_rows or (page_size > kv_tile and page_size % kv_tile)):
             raise ValueError(f"SM120 D256 paged KV: page_size {page_size} must be a multiple of 8 dividing {kv_tile}, or a multiple of it")
-        if page_size and split_kv != 1:
-            raise ValueError("SM120 D256 paged KV is unsplit")
+        if page_size and split_kv != 1 and not thd_varlen:
+            raise ValueError("SM120 D256 paged KV splits only under THD queries")
 
         # Warp roles
         if self.q_tile == 128:
@@ -1014,8 +1020,10 @@ class SM120FusedMultiHeadAttentionForward:
             if cutlass.const_expr(self.page_size == 0):
                 kv_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 1, batch_idx, k.stride[1], kv_row_base))
                 v_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 2, batch_idx, v.stride[1], v_row_base))
-            o_row_base = thd_row_origin(thd_origins, thd_origin_specs, 3, batch_idx, o.stride[1], o_row_base)
-            if cutlass.const_expr(lse is not None and not self.thd_lse_padded):
+            # Split partials sit at the packed prefix; the combine places the final rows at their origins.
+            if cutlass.const_expr(not self.thd_split):
+                o_row_base = thd_row_origin(thd_origins, thd_origin_specs, 3, batch_idx, o.stride[1], o_row_base)
+            if cutlass.const_expr(lse is not None and not self.thd_lse_padded and not self.thd_split):
                 stats_stride = lse.stride[1] if cutlass.const_expr(self.thd_lse_head_major) else lse.stride[0]
                 stats_row_base = thd_row_origin(thd_origins, thd_origin_specs, 4, batch_idx, stats_stride, stats_row_base)
 
@@ -1037,6 +1045,9 @@ class SM120FusedMultiHeadAttentionForward:
             # sequence-local.
             q_head_off = q_row_base * q_seq_stride + q_head_base * q_head_stride
             o_head_off = o_row_base * o_seq_stride + q_head_base * o_head_stride
+            if cutlass.const_expr(self.thd_split):
+                # Compact [split, token, head, D] partials: the split is O's batch mode.
+                o_head_off += o_batch_idx * o_batch_stride
         else:
             q_head_off = batch_idx * q_batch_stride + q_head_base * q_head_stride
             o_head_off = o_batch_idx * o_batch_stride + q_head_base * o_head_stride
@@ -1044,7 +1055,7 @@ class SM120FusedMultiHeadAttentionForward:
 
         num_kv_tiles = ceil_div(seqlen_k, self.kv_tile)
         if cutlass.const_expr(self.thd_varlen):
-            # The grid covers ceil(max_seq_q / q_tile) tiles per sequence; a
+            # The grid covers ceil(max_seq_q / tile_tokens) tiles per sequence; a
             # tile past this sequence's Q length has no rows to produce.
             # Zeroing its KV work makes the whole CTA drain through the
             # barriers without loads, compute, or stores.
@@ -1332,7 +1343,8 @@ class SM120FusedMultiHeadAttentionForward:
                     lse_q_idx = q_seq_idx + (_lse_row_in_cta if cutlass.const_expr(not self.pack_gqa) else _lse_row_in_cta // self.qh_per_kh)
                     _lse_head = q_head_base if cutlass.const_expr(not self.pack_gqa) else q_head_base + _lse_row_in_cta % self.qh_per_kh
                     lse_out = cutlass.Float32(row_lse[row_half])
-                    if cutlass.const_expr(self.stats_log2):
+                    # Split partials stay natural-log; the combine owns final base conversion.
+                    if cutlass.const_expr(self.stats_log2 and self.split_kv == 1):
                         lse_out = lse_out * cutlass.Float32(1.4426950408889634)
                     if cutlass.const_expr(self.thd_varlen):
                         # Packed ragged-Stats LSE, written directly in the
@@ -1341,8 +1353,13 @@ class SM120FusedMultiHeadAttentionForward:
                         # Rows past this sequence's Q length belong to the
                         # NEXT sequence — never written, and there is no
                         # padded region to trim.
-                        if lse_q_idx < seqlen_q:
-                            if cutlass.const_expr(self.thd_lse_padded):
+                        lse_row_live = lse_q_idx < seqlen_q
+                        if cutlass.const_expr(self.dead_rows):
+                            lse_row_live = lse_row_live and _lse_row_in_cta < self.live_rows
+                        if lse_row_live:
+                            if cutlass.const_expr(self.thd_split):
+                                lse_arr[o_batch_idx, _lse_head, stats_row_base + lse_q_idx] = lse_out
+                            elif cutlass.const_expr(self.thd_lse_padded):
                                 # per-batch padded Stats (B, H, s_max), no ragged offsets
                                 lse_arr[batch_idx, _lse_head, lse_q_idx] = lse_out
                             elif cutlass.const_expr(self.thd_lse_head_major):
@@ -1401,7 +1418,10 @@ class SM120FusedMultiHeadAttentionForward:
                 # Packed storage: rows past this sequence's Q length are
                 # the NEXT sequence's tokens — no store, and never the
                 # dense path's zero-fill.
-                if store_q_seq_idx < seqlen_q and store_col_in_cta < head_dim_v:
+                store_row_live = store_q_seq_idx < seqlen_q
+                if cutlass.const_expr(self.dead_rows):
+                    store_row_live = store_row_live and _store_row_in_cta < self.live_rows
+                if store_row_live and store_col_in_cta < head_dim_v:
                     gO_ptr = o_ptr + store_head_off + store_q_seq_idx * o_seq_stride + store_col_in_cta
                     sO_ptr = sO.data_ptr() + (compute_warp_idx * (self.pv_d_frags // 2) + d_frag_pair) * (16 * 16) + lane * 8
                     gO_ptr.store(sO_ptr.load(count=8, alignment=16), alignment=16)
@@ -1527,13 +1547,21 @@ class SM120FusedMultiHeadAttentionForward:
             # grid: the barriers are armed once above, so each unit picks the
             # phase up where the previous one left it.
             _phase = cutlass.Int32(0)
-            while _uid < _live:
+            # A split claims (unit, split) pairs, unit-major, so the splits of one
+            # unit run side by side on the same Q rows.
+            _total = _live * cutlass.Int32(self.split_kv) if cutlass.const_expr(self.split_kv > 1) else _live
+            while _uid < _total:
+                _unit = _uid
+                _split = cutlass.Int32(0)
+                if cutlass.const_expr(self.split_kv > 1):
+                    _unit = _uid // cutlass.Int32(self.split_kv)
+                    _split = _uid - _unit * cutlass.Int32(self.split_kv)
                 _qt, _b, _h = thd_decode_unit_prefix(
                     _meta,
                     cutlass.Int32(_nb),
-                    _uid,
-                    cutlass.Int32(q.shape[2]),
-                    cutlass.Int32(self.q_tile),
+                    _unit,
+                    cutlass.Int32(q.shape[2] // self.qh_per_kh if self.pack_gqa else q.shape[2]),
+                    cutlass.Int32(self.tile_tokens),
                     self.is_causal,
                 )
                 _phase = _phase + self._run_unit(
@@ -1557,8 +1585,8 @@ class SM120FusedMultiHeadAttentionForward:
                     lane,
                     warp,
                     _phase,
-                    cutlass.Int32(0),
-                    _b,
+                    _split,
+                    _split,
                     _qt,
                     _b,
                     _h,
@@ -1844,18 +1872,18 @@ class SM120FusedMultiHeadAttentionForward:
                 thd_kv_lens,
                 thd_lens_form,
                 cutlass.Int32(thd_batch),
-                cutlass.Int32(q.shape[2]),
-                cutlass.Int32(self.q_tile),
+                cutlass.Int32(q.shape[2] // self.qh_per_kh if self.pack_gqa else q.shape[2]),
+                cutlass.Int32(self.tile_tokens),
                 thd_n_ctas,
                 True,  # work_prefix: the unit decode binary-searches the prefix (THD_WORK_META_WORDS(B) metadata)
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
-        # Grid geometry. THD: ceil(max_seq_q / q_tile) tiles per sequence over the
+        # Grid geometry. THD: ceil(max_seq_q / tile_tokens) tiles per sequence over the
         # REAL batch count (the packed view's batch mode is 1); tiles past a shorter
         # sequence's length drain without work. NOTE thd_max_sq is a __call__
         # argument in this base, not a member.
         # Dense: ceil(S_q / tile_tokens) Q tiles per head; PackGQA puts H_q/G packed
-        # heads on the head axis (THD is always unpacked).
-        n_q_tiles = ceil_div(thd_max_sq, self.q_tile) if cutlass.const_expr(self.thd_varlen) else ceil_div(q.shape[1], self.tile_tokens)
+        # heads on the head axis.
+        n_q_tiles = ceil_div(thd_max_sq if cutlass.const_expr(self.thd_varlen) else q.shape[1], self.tile_tokens)
         n_batch = thd_batch if cutlass.const_expr(self.thd_varlen) else q.shape[0]
         n_head = q.shape[2] // self.qh_per_kh if self.pack_gqa else q.shape[2]
         # LPT / LPT_L2 flatten the 3-D grid so the decode can order the whole tile

@@ -36,7 +36,7 @@ Algorithm overview (per chunk c, tokens [cC, (c+1)C)):
   A (register MMA)  : A[BT,BT] = tril(Q decay @ K inv^T)
   K*state GEMM   : KS[BT,DV] = K decay @ S_prev    (key applied to state)
   Q*state GEMM   : QS[BT,DV] = Q decay @ S_prev    (inter-chunk output)
-  U GEMM         : U[BT,DV]  = T_inv @ Y,  Y = Beta * (V - KS) (BF16: fp32 residual and Beta multiply, then one Y rounding)
+  U GEMM         : U[BT,DV]  = T_inv @ Y,  Y = Beta * (V - KS) (fp32 residual and Beta multiply, then one Y rounding)
   KV update GEMM : S_upd[DK,DV] = K restore^T @ U   (state update, BT contraction, left then right key half)
   QKV GEMM       : O_acc[BT,DV] = QS + A @ U        (intra + inter output)
 
@@ -1133,7 +1133,7 @@ def tmaldg_warp(
             if beta_token < batch_seqlen:
                 beta_carry = mBeta[batch_start + beta_token, head_o].to(cutlass.Float32)
                 if cutlass.const_expr(cfg.beta_sigmoid):
-                    beta_carry = (sigmoid(beta_carry) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
+                    beta_carry = sigmoid(beta_carry) * (2.0 if cfg.allow_neg_eigval else 1.0)
 
         for chunk_idx in cutlass.range(compute_start, write_end, 1, unroll=1):
             chunk_start = chunk_idx * cfg.b_t
@@ -1149,7 +1149,7 @@ def tmaldg_warp(
                 if beta_token < batch_seqlen:
                     beta_carry = mBeta[batch_start + beta_token, head_o].to(cutlass.Float32)
                     if cutlass.const_expr(cfg.beta_sigmoid):
-                        beta_carry = (sigmoid(beta_carry) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
+                        beta_carry = sigmoid(beta_carry) * (2.0 if cfg.allow_neg_eigval else 1.0)
 
             # ---- Q / K / Gate / V loads: one transaction barrier per stage -----------
             bars.mb_raw_done[raw_index.idx].wait(raw_index.phase)
@@ -1834,9 +1834,9 @@ def compute1_warp_group(
     """CG1 warp role (warps 8-11): persistent scheduler loop for the
     value-side TMEM staging, output drain, and state stores.
 
-    BF16 keeps K-state projection residuals and beta scaling in FP32 until
-    packing Y; FP16 retains packed arithmetic. Projection-ready waits and the
-    packed-Y store-completion/publication protocol remain owned by this role.
+    Both BF16 and FP16 keep K-state projection residuals and beta scaling in
+    FP32 until packing Y. Projection-ready waits and the packed-Y
+    store-completion/publication protocol remain owned by this role.
     """
     nvvm.setmaxregister(
         cfg.num_regs_compute_group_1,

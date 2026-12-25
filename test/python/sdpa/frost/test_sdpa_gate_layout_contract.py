@@ -6,7 +6,7 @@ import pytest
 
 from cudnn.sdpa.graph_analyzer import gate_layout_ok
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 @pytest.mark.parametrize("elem_bytes", [1, 2, 4])

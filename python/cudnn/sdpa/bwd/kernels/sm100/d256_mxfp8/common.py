@@ -343,9 +343,27 @@ def sum_OdO(
     sum_OdO_scale: Float32,
     lse_scale: Float32,
     problem_shape: Tuple[Int32, Int32, Int32, Tuple[Tuple[Int32, Int32], Int32]],
+    descale_o: Optional[cute.Tensor] = None,
+    descale_do: Optional[cute.Tensor] = None,
+    amax_0: Optional[cute.Tensor] = None,
+    amax_1: Optional[cute.Tensor] = None,
+    amax_2: Optional[cute.Tensor] = None,
+    amax_3: Optional[cute.Tensor] = None,
 ):
+    """Per-tensor FP8 O / dO pass their descales (delta in true units) and the amax outputs the chain folds into, which start at zero here."""
     bidx, bidy, bidz = cute.arch.block_idx()
     tidx, tidy, tidz = cute.arch.thread_idx()
+    if cutlass.const_expr(descale_o is not None):
+        sum_OdO_scale = sum_OdO_scale * descale_o[0] * descale_do[0]
+    if bidx == 0 and bidy == 0 and bidz == 0 and tidx == 0 and tidy == 0:
+        if cutlass.const_expr(amax_0 is not None):
+            amax_0[0] = Float32(0.0)
+        if cutlass.const_expr(amax_1 is not None):
+            amax_1[0] = Float32(0.0)
+        if cutlass.const_expr(amax_2 is not None):
+            amax_2[0] = Float32(0.0)
+        if cutlass.const_expr(amax_3 is not None):
+            amax_3[0] = Float32(0.0)
 
     num_h_r = problem_shape[3][0][0]
     head_coord = ((bidy % num_h_r, bidy // num_h_r), bidz)
@@ -567,6 +585,21 @@ def store(
                     val = cute.elem_less(lhs, tensor_shape)
                     preds[v, m, n, k] = val
     cute.copy(copy_atom_r2g, tCr, tCg, pred=preds)
+
+
+@cute.jit
+def scale_fp8_output(self, regs: cute.Tensor, factor: Float32, out_scale: Float32, amax: Optional[cute.Tensor]):
+    """Per-tensor FP8 gradient epilogue: dequantize the accumulator, fold |x| into ``amax``, then apply the output scale to an FP8 store."""
+    from .._fp8_common import _fold_amax
+
+    regs.store(regs.load() * factor)
+    if cutlass.const_expr(amax is not None):
+        peak = Float32(0.0)
+        for i in cutlass.range_constexpr(cute.size(regs)):
+            peak = cute.arch.fmax(peak, cute.arch.fmax(regs[i], -regs[i]))
+        _fold_amax(peak, amax)
+    if cutlass.const_expr(self.element_dtype.width == 8):
+        regs.store(regs.load() * out_scale)
 
 
 @cute.jit

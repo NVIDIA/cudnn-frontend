@@ -211,6 +211,7 @@ class ThdLaunchSpec:
         "cga_tile_m",
         "wave_policy",
         "wave_geometry",
+        "unit_geometry",
         "total_q",
         "total_kv",
         "fixed_batch",
@@ -359,6 +360,7 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     s.cga_tile_m = int(plan.cga_tile_m)
     s.wave_policy = getattr(plan, "wave_policy", None)
     s.wave_geometry = getattr(plan, "wave_geometry", None)
+    s.unit_geometry = getattr(plan, "unit_geometry", None)
     s.total_q = None if plan.total_q is None else int(plan.total_q)
     s.total_kv = None if plan.total_kv is None else int(plan.total_kv)
     s.n_q_lens, s.n_kv_lens, s.lens_form = int(plan.n_q_lens), int(plan.n_kv_lens), int(plan.lens_form)
@@ -462,6 +464,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
         raise NotImplementedError("cudnn.sdpa: this prepared THD launch requires runtime initial-wave binding; rebuild the extension")
     if s.wave_geometry is not None and not getattr(_pybind_module._SdpaThdBinder, "supports_initial_wave_geometry", False):
         raise NotImplementedError("cudnn.sdpa: this prepared THD launch requires packed initial-wave geometry; rebuild the extension")
+    if s.unit_geometry is not None and not getattr(_pybind_module._SdpaThdBinder, "supports_thd_unit_geometry", False):
+        raise NotImplementedError("cudnn.sdpa: this prepared THD launch requires a packed unit geometry; rebuild the extension")
     if s.origin_specs is not None and not getattr(_pybind_module._SdpaThdBinder, "supports_physical_origins", False):
         raise NotImplementedError("physical THD origins require rebuilding the native extension")
     if s.origin_specs is not None and "thd_origin_caps" in s.index and not getattr(_pybind_module._SdpaThdBinder, "supports_physical_origin_caps", False):
@@ -778,9 +782,13 @@ class KvBlockScales:
         out = []
         for name, i, strides, span, ragged, kv_i in zip(self._names, self._index, self._strides, self._spans, self._ragged, self._kv_index):
             ptr = pack.native.pointer(i)
-            kind, _ = pack.observed_device(i)
+            kind, ordinal = pack.observed_device(i)
             if not ptr or kind == 1:
                 raise ValueError(f"cudnn.sdpa: {name} must be a device buffer")
+            # The native binders take these addresses raw, outside the device check of their Q / K / V roles; an address
+            # with no producer device (kind -1) stays accepted.
+            if kind == 2 and ordinal != pack.device:
+                raise ValueError(f"cudnn.sdpa: {name} must be on CUDA device {pack.device}; it is on CUDA device {ordinal}")
             have = pack.observed_bytes(i)
             if 0 <= have < span:
                 raise ValueError(f"cudnn.sdpa: {name} spans {have} bytes; its declared geometry needs {span}")
@@ -1079,6 +1087,10 @@ class DenseLaunchSpec:
         "split",
         "fp32_partial",
         "bi_split",
+        # A split whose kernel types its O port FP32 itself (no separate partial slot): the native binder sizes the partials so.
+        "fp32_o_port",
+        # Planes of the split Stats region (2: the batch-invariant (ms, L) or the FP8 decode (max, log-sum)): the native binder sizes it so.
+        "stats_planes",
         "bi_om_bytes",
         "bi_om_lock_words",
         "fused_split",
@@ -1208,6 +1220,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
         s.expect["k"] = s.expect["v"] = "uint8"
     if s.split > 1:  # the main kernel writes the split-major partial slabs, in the partial dtype
         s.expect["o"] = str(api._partial_torch_dtype()).split(".")[-1]
+    s.fp32_o_port = s.split > 1 and not s.fp32_partial and s.expect["o"] == "float32"
+    s.stats_planes = int(getattr(api, "_stats_planes", lambda: 1)()) if s.split > 1 else 1
     if s.quant is not None and s.quant.block_output is not None and s.quant.block_output.pack == 2:
         s.expect["o"] = "uint8"
     s.elem_bytes = {n: _buffers.DTYPE_ITEMSIZE[t] for n, t in s.expect.items()}
@@ -1296,8 +1310,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
             )
 
         owner = fn = None
-        if getattr(api, "batch_invariant", False):
-            # The batch-invariant class's ordered fixup, on the dense combine's positional frame.
+        if getattr(api, "batch_invariant", False) and not s.fused_split:
+            # The batch-invariant class's ordered fixup, on the dense combine's positional frame. A fused split folds in the launch.
             from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
 
             owner = bi_fixup.compile_ptr(
@@ -1312,14 +1326,13 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 has_o_scale=bool(getattr(api, "o_scale", False)),
                 # The plan's programmatic-dependent-launch form reaches the fixup as it reaches the combine.
                 use_pdl=bool(getattr(api, "use_pdl", False)),
-                fixup_ctas=s.b * s.qh * s.s_q_max,
                 max_splits=s.split,
             )
             s.combine_o_scale = True  # the fixup frame ends with o_scale (None unless compiled in)
             fn = positional_entry(owner)
             if fn is None:
                 raise NotImplementedError("the batch-invariant fixup artifact exposes no positional tvm-ffi entry")
-        elif not s.fused_split:
+        elif not s.fused_split and not getattr(api, "batch_invariant", False):
             # The combine kernel's FORM (a plan-time specialization: the declared B / H_q / S_q, the split and the plan's device,
             # never a runtime value; _split_combine_decode_grid states the rule and reads the device the adapter recorded).
             decode_grid = _split_combine_decode_grid(api, s.b, s.qh, s.s_q_max, s.split)
@@ -1344,6 +1357,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 # Every admitted split sink is folded once over sink-free partials.
                 has_sink=bool(s.has_sink),
                 has_q_lens=s.combine_q_lens,
+                **({"lse_planes": s.stats_planes} if s.stats_planes != 1 else {}),
             )
             fn = positional_entry(owner)
             if fn is None:
@@ -1431,8 +1445,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     # None / zero slots untouched), so a plan that requests them keeps ``native`` None and ``bind_dense`` fills the
     # pointer / stride slots per call.
     if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask or s.has_key_mask:
-        if s.claim_counter or s.bi_om_bytes:
-            raise NotImplementedError(f"{km.__name__}: a work-item claim counter or merged-O scratch binds through the native dense binder only")
+        if s.claim_counter:
+            raise NotImplementedError(f"{km.__name__}: a work-item claim counter binds through the native dense binder only")
         s.native = None
         return s
     from cudnn import _pybind_module
@@ -1848,10 +1862,34 @@ def _dense_lse(spec: DenseLaunchSpec, lse: Optional[BufferFacts], b: int, s_q: i
     return None, (0, 0, 0)
 
 
-def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], stream, stream_int: int) -> List[Any]:
+def _fact_overlaps(fact: Optional[BufferFacts], lo: int, hi: int) -> bool:
+    """Whether an operand's bytes meet ``[lo, hi)``; a bare address (span -1) spans its shape and strides."""
+    if fact is None or fact.numel == 0:
+        return False
+    span = fact.span if fact.span >= 0 else 1 + sum((n - 1) * st for n, st in zip(fact.shape, fact.strides, strict=True))
+    return lo < fact.ptr + span * _buffers.DTYPE_ITEMSIZE[fact.dtype] and fact.ptr < hi
+
+
+def _bind_bi_om(spec: DenseLaunchSpec, frame: List[Any], facts: Dict[str, Optional[BufferFacts]], workspace_ptr: int, stream_int: int) -> None:
+    """The merged-O scratch of a slotted batch-invariant placement, bound as the native dense binder binds it: the caller
+    workspace's leading ``bi_om_bytes`` in ``o_partial_ptr``, its slot locks zeroed on the launch stream before the launch."""
+    if not workspace_ptr or workspace_ptr % _ALIGN_TMA:
+        raise ValueError(
+            f"cudnn.sdpa: this plan's merged-O scratch lives in the caller workspace; pass a non-null 16-byte aligned workspace of {spec.bi_om_bytes} bytes"
+        )
+    end = workspace_ptr + spec.bi_om_bytes
+    for name, f in facts.items():
+        if _fact_overlaps(f, workspace_ptr, end):
+            raise ValueError(f"cudnn.sdpa: the merged-O scratch overlaps {name}")
+    frame[spec.index["o_partial_ptr"]] = workspace_ptr
+    _buffers.fill_word_async(workspace_ptr, spec.bi_om_lock_words, 0, stream_int)
+
+
+def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], stream, stream_int: int, workspace_ptr: int = 0) -> List[Any]:
     """This call's argument frame for a dense launch from the operands' facts (roles ``q k v o`` and,
     as compiled, ``lse sinks seq_kv seq_q gate`` and the paged ``block_table block_table_v``). Under a
-    split the ``o`` / ``lse`` roles are the split-major partial slabs (batch extent split * B)."""
+    split the ``o`` / ``lse`` roles are the split-major partial slabs (batch extent split * B). ``workspace_ptr``
+    (appended) holds a slotted batch-invariant placement's merged-O scratch (``spec.bi_om_bytes``)."""
     ix = spec.index
     if getattr(spec, "claim_counter", False):
         raise ValueError("cudnn.sdpa: a work-item claim-counter plan binds the caller workspace through the native dense binder")
@@ -1990,6 +2028,8 @@ def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], s
         frame[ix["key_mask_ptr"]], frame[ix["key_mask_strides"]] = _key_mask_role(spec, facts, b, s_q, s_kv)
     elif facts.get("key_mask") is not None:
         raise ValueError("cudnn.sdpa: this specialization was compiled without a key_mask; construct the API with sample_key_mask")
+    if getattr(spec, "bi_om_bytes", 0):
+        _bind_bi_om(spec, frame, facts, workspace_ptr, stream_int)
     frame[ix["stream"]] = stream
     return frame
 
@@ -2050,12 +2090,9 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         lse_ptr, lse_strides = _dense_lse(spec, facts.get("lse"), batch, spec.s_q_max, required=combine.has_stats)
     if spec.quant is None:
         # A batch-invariant split reserves two FP32 Stats planes (m, l) per partial row, as the native binder does.
-        workspace_end = workspace_ptr + combine.lse_offset + combine.lse.numel * (8 if getattr(spec, "bi_split", False) else 4)
+        workspace_end = workspace_ptr + combine.lse_offset + combine.lse.numel * 4 * getattr(spec, "stats_planes", 2 if getattr(spec, "bi_split", False) else 1)
         for name, fact in facts.items():
-            if fact is None or fact.numel == 0:
-                continue
-            span = fact.span if fact.span >= 0 else 1 + sum((n - 1) * st for n, st in zip(fact.shape, fact.strides, strict=True))
-            if workspace_ptr < fact.ptr + span * _buffers.DTYPE_ITEMSIZE[fact.dtype] and fact.ptr < workspace_end:
+            if _fact_overlaps(fact, workspace_ptr, workspace_end):
                 raise ValueError(f"cudnn.sdpa: split workspace overlaps {name}")
     lse_partial_ptr = workspace_ptr + combine.lse_offset
     partials = dict(facts, o=_split_partial(combine.o, workspace_ptr, spec, batch), lse=_split_partial(combine.lse, lse_partial_ptr, spec, batch))
@@ -2236,7 +2273,7 @@ class PreparedDenseLaunch:
             if not self.spec.fused_split:
                 self.spec.combine.fn(*combine_args)
         else:
-            self.spec.fn(*_with_scale(self.spec, bind_dense(self.spec, facts, stream, stream_int), scale, natural))
+            self.spec.fn(*_with_scale(self.spec, bind_dense(self.spec, facts, stream, stream_int, workspace_ptr), scale, natural))
 
 
 def _with_scale(spec, frame, scale, natural):

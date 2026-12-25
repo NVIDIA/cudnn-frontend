@@ -1548,7 +1548,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     On SM100/SM103, both branch orders support ``dswiglu``, ``dgeglu`` (including
     clamped SwiGLU), and Torch ``dsituglu`` (with compile-time ``situ_beta1``
     and ``situ_beta2``); on SM107, ``gate_then_up`` currently supports ``dswiglu`` only.
-    ``generate_h=True`` (block-scaled MXFP8 dSwiGLU, SM100/103/107) also returns ``h_tensor`` and
+    ``generate_h=True`` (MXFP8 dGLU on SM100/103, dSwiGLU on SM107) also returns ``h_tensor`` and
     ``sfh_col_tensor``, the forward activation h column-quantized for the FC2 weight gradient.
     ``generate_d_col=False`` (block-scaled MXFP8 D) skips the column-quantized D: ``d_col_tensor`` and
     ``sfd_col_tensor`` are None and the other outputs are unchanged.
@@ -1609,6 +1609,7 @@ def grouped_gemm_dglu_wrapper_sm100(
             sfb_ptrs=sfb_ptrs,
             b_major=b_major,
             use_dynamic_sched=use_dynamic_sched,
+            allow_dynamic_sched=True,
             use_single_group_runtime_offsets=use_single_group_runtime_offsets,
             sf_fp8_dtype_override=sf_fp8_dtype_override,
             sf_vec_sizes=(16, 32),
@@ -1649,6 +1650,7 @@ def grouped_gemm_dglu_wrapper_sm100(
             sf_vec_size=sf_vec_size,
             situ_beta1=situ_beta1,
             situ_beta2=situ_beta2,
+            use_dynamic_sched=use_dynamic_sched,
         )
     # Hot-loop memo; same shape as the unfused and GLU wrappers. Everything from here to
     # execute() is derivation -- dtype resolution, DgluCall construction, normalization and
