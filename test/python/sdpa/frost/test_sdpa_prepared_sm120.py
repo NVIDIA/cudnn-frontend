@@ -419,3 +419,42 @@ def test_sm120_thd_output_stride_int64(d_qk, d_v, binder, monkeypatch):
             torch.testing.assert_close(lse_buf, torch.full_like(lse_buf, math.log(kl)), atol=2e-6, rtol=0)
     finally:
         captured.reset()
+
+
+def test_sm120_second_plan_build_hits_compiled_cache_and_serializes(monkeypatch, tmp_path):
+    """Building the same SM120 FROST forward graph twice hits compiled_cache's device-keyed
+    memo on the second build, records the same kernel entry, and serializes a plan that
+    deserializes under enforce_precompiled=True with an empty cache."""
+    import cutlass.cute as cute
+    from cudnn.frost import compiled_cache
+
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", raising=False)
+    monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path / "producer")
+    compiled_cache.clear_memo()
+
+    misses_before = compiled_cache.stats()["misses"]
+    g0, _, _, _, _, _ = _case(128, 128, stats=False)
+    assert compiled_cache.stats()["misses"] > misses_before
+    entries0 = list(g0._plan_kernel_entries.get(g0._plan_index, ()))
+    assert entries0, "first SM120 build must record compiled_cache entries"
+
+    misses0 = compiled_cache.stats()["misses"]
+    hits0 = compiled_cache.stats()["memo_hits"]
+    monkeypatch.setattr(cute, "compile", lambda *a, **k: pytest.fail("second build and deserialize must not call cute.compile"))
+    with compiled_cache.refuse_compiles():
+        g1, _, ws1, bufs1, tensors1, _ = _case(128, 128, stats=False)
+    assert compiled_cache.stats()["misses"] == misses0
+    assert compiled_cache.stats()["memo_hits"] > hits0
+    assert list(g1._plan_kernel_entries.get(g1._plan_index, ())) == entries0
+
+    blob = g1.serialize(as_bytes=True)
+    compiled_cache.clear_memo()
+    monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path / "consumer")
+    restored = cudnn.pygraph()
+    restored.deserialize(blob, enforce_precompiled=True)
+    bufs1["o"].fill_(float("nan"))
+    vp_uid = {tensors1[name].get_uid(): bufs1[name] for name in ("q", "k", "v", "o")}
+    restored.execute(vp_uid, ws1)
+    torch.cuda.synchronize()
+    _check(bufs1)

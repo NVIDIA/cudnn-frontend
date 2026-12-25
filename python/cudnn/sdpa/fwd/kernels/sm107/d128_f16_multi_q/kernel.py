@@ -41,7 +41,6 @@ softmax issue rate. Unpacked specializations keep the original row mapping.
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
 import os
 import sys
-from functools import lru_cache
 from typing import Callable, Optional, Tuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -4568,7 +4567,7 @@ EXPLICIT_ABI = True  # pointer/int host entry; the adapter builds the argument l
 LSE_KINDS = ("dense", "token", "head", "padded")
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile(  # noqa: A001
     d_qk: int = CFG.TILE_K,
     d_v: int = CFG.TILE_O,

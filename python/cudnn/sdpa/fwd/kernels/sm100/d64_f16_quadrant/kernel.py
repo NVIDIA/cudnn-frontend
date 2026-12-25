@@ -10,7 +10,6 @@ Device functions are retained from the historical shared decode body.
 """
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
-from functools import lru_cache
 from typing import Callable, Optional, Tuple
 
 from cutlass.experimental import primitives as nvvm
@@ -2945,7 +2944,7 @@ EXPLICIT_ABI = True  # pointer/int host entry; the adapter builds the argument l
 LSE_KINDS = ("token", "head", "padded") if CFG.THD_VARLEN and SPLIT_KV == 1 else ("dense",)
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile_thd_split(*, has_lse: bool = True, lse_kind: str = "head", paged_hnd: bool = False, has_sink: bool = False, thd_origin_specs=None) -> Callable:
     """Compile only from plan facts; every token capacity and stride is dynamic."""
     supported_shape = (CFG.TILE_K == CFG.TILE_O == 64) or (
@@ -2973,7 +2972,7 @@ def compile_thd_split(*, has_lse: bool = True, lse_kind: str = "head", paged_hnd
     )
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile(  # noqa: A001
     d_qk: int = CFG.TILE_K,
     d_v: int = CFG.TILE_O,

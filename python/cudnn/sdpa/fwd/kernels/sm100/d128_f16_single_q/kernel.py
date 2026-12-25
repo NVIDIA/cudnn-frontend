@@ -93,7 +93,6 @@ paged-pool layout; shapes and strides are bound at launch.
 """
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
-from functools import lru_cache
 from typing import Callable, Optional, Tuple
 
 from cutlass.experimental import primitives as nvvm
@@ -4685,7 +4684,7 @@ EXPLICIT_ABI = True  # pointer/int host entry; the adapter builds the argument l
 LSE_KINDS = ("token", "head", "padded") if CFG.THD_VARLEN and SPLIT_KV == 1 else ("dense",)
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile_thd_split(
     *,
     has_lse: bool = True,
@@ -4766,7 +4765,7 @@ def cluster_combine_supported(d_qk: int, d_v: int) -> bool:
     )
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile(  # noqa: A001
     d_qk: int = CFG.TILE_K,
     d_v: int = CFG.TILE_O,

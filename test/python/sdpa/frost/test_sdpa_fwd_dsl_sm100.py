@@ -2844,7 +2844,7 @@ def test_dsl_sm100_thd_cu_seq_len_zero_lens():
 
 @pytest.mark.L0
 @torch_fork_set_rng(seed=37)
-def test_dsl_sm100_thd_compile_key_plan_time_only():
+def test_dsl_sm100_thd_compile_key_plan_time_only(monkeypatch):
     """Issue #552: the THD compile key carries NO packed totals.
 
     ``compile()`` builds the one artifact at plan time (the token extents
@@ -2867,7 +2867,7 @@ def test_dsl_sm100_thd_compile_key_plan_time_only():
     api.compile()
     # Plan-time compile: no deferred sentinel, the artifact already exists.
     assert api._compiled_kernel != "thd-deferred"
-    info_plan = api._k_mod.compile.cache_info()
+    monkeypatch.setattr(api._k_mod, "compile", lambda *a, **k: pytest.fail("execute must not re-enter compile()"))
 
     def _run_and_check(seq_lens):
         lens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
@@ -2889,10 +2889,6 @@ def test_dsl_sm100_thd_compile_key_plan_time_only():
 
     _run_and_check([200, 150])
     _run_and_check([64, 33])
-    info_exec = api._k_mod.compile.cache_info()
-    assert info_exec.misses == info_plan.misses, "a THD execute minted a new kernel compile (runtime data leaked into the compile key)"
-    # The plan-time artifact is launched directly: execute does not even re-key the cache.
-    assert info_exec.hits == info_plan.hits, "a THD execute re-derived its compile key per call"
 
 
 @pytest.mark.L0

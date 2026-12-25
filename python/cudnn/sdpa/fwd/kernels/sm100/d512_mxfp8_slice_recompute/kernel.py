@@ -14,7 +14,6 @@ from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax
 
 from cudnn.frost.compiled_cache import template_key as _template_key
-from functools import lru_cache
 from typing import Callable, Optional, Tuple
 
 from cutlass.base_dsl.typing import Pointer
@@ -3778,7 +3777,7 @@ def _main():
 from cudnn.sdpa.fwd.kernels._mxfp8_host import host as _host_prepared
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile_prepared(
     d_qk: int = CFG.TILE_K,
     d_v: int = FULL_DV,

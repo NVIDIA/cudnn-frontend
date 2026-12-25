@@ -216,7 +216,7 @@ def test_compile_ptr_hands_the_walk_value_to_the_half_entries_and_drops_it_for_t
 
     seen = []
     monkeypatch.setattr(comb, "_compile_cached", lambda entry, *args, **kwargs: seen.append((entry, args, kwargs)) or "stub")
-    assert comb.compile_ptr.__wrapped__(**kw, decode_grid=comb.DECODE_GRID_LEAN_WALK) == "stub"
+    assert comb.compile_ptr(**kw, decode_grid=comb.DECODE_GRID_LEAN_WALK) == "stub"
     entry, args, _ = seen[-1]
     assert (args[-1] == comb.DECODE_GRID_LEAN_WALK) is carries, (entry.__name__ if hasattr(entry, "__name__") else entry, args[-3:])
     if not carries:

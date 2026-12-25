@@ -47,7 +47,6 @@ operations and softmax arithmetic in ``sm90/_common_hopper.py``.
 """
 
 from dataclasses import replace
-from functools import lru_cache
 from types import SimpleNamespace
 from typing import Callable, NamedTuple, Optional, Type
 
@@ -2942,7 +2941,7 @@ def compile(  # noqa: A001
     return _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, target=target, d_qk=d_qk, d_v=d_v)
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, *, target, d_qk, d_v):
     """Build the compiled launcher for :func:`compile`.
 
