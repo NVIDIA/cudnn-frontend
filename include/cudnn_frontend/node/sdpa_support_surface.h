@@ -1220,6 +1220,34 @@ SDPA_backward_attributes::verify_sdpa_backward_support_surface_for_implementatio
                         "FP16 or all BF16)"};
             }
 
+            // The unified engine computes dBias after the main kernel, with the bias's shape, Q's data type and a
+            // packed row-major layout. AUTO sends other graphs with dBias to the composite node.
+            if (has_output(output_names::dBias)) {
+                auto const& dbias        = outputs.at(output_names::dBias);
+                auto const& dbias_dim    = dbias->get_dim();
+                auto const& dbias_stride = dbias->get_stride();
+                DataType_t const io_dtype =
+                    has_input(input_names::Q) ? inputs.at(input_names::Q)->get_data_type() : DataType_t::NOT_SET;
+                bool const same_dtype = dbias->get_data_type() == DataType_t::NOT_SET ||
+                                        io_dtype == DataType_t::NOT_SET || dbias->get_data_type() == io_dtype;
+                // The layout may not be configured yet when AUTO is resolved; validation re-runs this check.
+                bool const same_shape = dbias_dim.empty() || !has_input(input_names::Bias) ||
+                                        inputs.at(input_names::Bias)->get_dim() == dbias_dim;
+                bool packed = true;
+                if (dbias_stride.size() == dbias_dim.size()) {
+                    int64_t expected = 1;
+                    for (size_t i = dbias_dim.size(); i-- > 0;) {
+                        packed = packed && (dbias_dim[i] == 1 || dbias_stride[i] == expected);
+                        expected *= dbias_dim[i];
+                    }
+                }
+                if (!same_dtype || !same_shape || !packed) {
+                    return {error_code_t::GRAPH_NOT_SUPPORTED,
+                            "Unified SDPA backward node needs dBias to have the shape of the bias, the data type of Q "
+                            "and a packed row-major layout"};
+                }
+            }
+
             // Ragged (THD) layouts on the unified engine: every one of Q, K, V, O, dO, dQ, dK and dV is ragged or none
             // is, Stats is packed like Q, and the kernels that compute dQ outside the main kernel do not serve a
             // ragged dQ. Those are the deterministic plans on SM10x (and on SM9x when dBias is requested, which keeps
