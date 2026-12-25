@@ -1910,8 +1910,8 @@ def test_fp8_kv_raw_slots_under_warm_stress(d, page):
 
     if d not in FP8_KV_DIMS:
         pytest.skip(f"the class takes FP8 K/V at D{d} on SM100 / SM103 / SM107")
-    if page < 8 and _SM == 90:
-        pytest.skip("the SM90 class takes FP8 K/V over pages of at least 8 keys")
+    if page < 8 and _SM not in (100, 103):
+        pytest.skip("the class gathers FP8 K/V pages below 8 keys on SM100 / SM103")
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn)
     run = _dense(reqs, _full(reqs), d, dtype, page=page)
@@ -2151,9 +2151,7 @@ def test_fp8_kv_d256_small_pages_keep_the_page16_rows(page):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(
-    _SM not in (100, 103, 107) or 128 not in FP8_KV_DIMS, reason="the single-Q body gathers FP8 K/V pages below 8 keys on SM100 / SM103 / SM107"
-)
+@pytest.mark.skipif(_SM not in (100, 103) or 128 not in FP8_KV_DIMS, reason="the single-Q body gathers FP8 K/V pages below 8 keys on SM100 / SM103")
 @pytest.mark.parametrize("page", [1, 2, 4])
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("scales", ["tensor", "token_head"])
@@ -2191,6 +2189,17 @@ def test_fp8_kv_small_pages_keep_the_page16_rows(scales, d, page):
         cuda_graph.replay()
         torch.cuda.synchronize()
         _assert_rows_equal(reference, small.rows(), f"{phase}, page {page}, CUDA graph replay")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM in (100, 103) or 128 not in FP8_KV_DIMS, reason="the class gathers FP8 K/V pages below 8 keys on SM100 / SM103")
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_fp8_kv_small_pages_off_sm100_get_no_plan(page):
+    """Off SM100 / SM103 (SM90's class, SM107's row on the shared body) FP8 K/V over pages below 8 keys is declined while
+    plans are ranked."""
+    reqs = _problem(torch.bfloat16, 128, kv_dtype=torch.float8_e4m3fn)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        _dense(reqs, _paged_decode(reqs), 128, torch.bfloat16, page=page, descale=_DESCALE)
 
 
 @pytest.mark.L0

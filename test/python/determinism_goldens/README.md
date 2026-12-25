@@ -1325,7 +1325,10 @@ pages below 8 keys stays declined (`test_nvfp4_kv_over_small_pages_gets_no_plan`
 | --- | --- | --- | --- |
 | SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1511 passed, 29 skipped |
 
-Not covered: E5M2 K/V (tested with E4M3), SM103 and SM107 hardware, NVFP4 K/V and D256 per-(token, KV head) scales over pages below 8 keys (declined).
+SM90's class and SM107's row on the shared body decline low-bit K/V below 8 keys (`test_fp8_kv_small_pages_off_sm100_get_no_plan`,
+run on H100 NVL: 3 passed).
+
+Not covered: E5M2 K/V (tested with E4M3), SM103 hardware (pending the SM103 CI lane), NVFP4 K/V and D256 per-(token, KV head) scales over pages below 8 keys (declined).
 
 ### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
 
