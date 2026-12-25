@@ -1020,13 +1020,15 @@ def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path)
 
 @requires_pre_rubin_blackwell
 @requires_dsl
-def test_unbounded_override_split_declines_a_row_budget_below_two_rows(monkeypatch):
-    """The fixed row budget (3 x SMs x 128 rows per head) rounds to zero rows once the heads outnumber 384 per SM (here one
-    SM of the build's partition and 512 heads): the split declines and the unsplit plan serves the graph."""
-    import cudnn.sdpa.fwd.api_dsl as api_dsl
+@pytest.mark.parametrize("h", [512, 256], ids=["zero_rows", "one_row"])
+def test_unbounded_override_split_declines_a_row_budget_below_two_rows(monkeypatch, h):
+    """The fixed row budget (3 x SMs x 128 rows per head) holds fewer than two rows once the heads outnumber 192 per SM (here
+    one SM of the build's partition: 512 heads give zero rows, 256 give one): the split declines and the unsplit plan serves
+    the graph."""
+    from cudnn.sdpa.fwd import api_dsl
 
     monkeypatch.setattr(api_dsl, "_device_sm_count", lambda device: 1)
-    B, SQ, SKV, h, d = 4096, 128, 65536, 512, 128
+    B, SQ, SKV, d = 4096, 128, 65536, 128
     kw = dict(override_enabled=True, bottom_right=True, declare_totals=False)
     with pytest.raises(NotImplementedError, match="fewer than two partial rows"):
         _thd_graph(B, SQ, SKV, h, h, d, **kw, explicit_plan=lambda n: "SPLIT_KV_RUNTIME=1" in n)
