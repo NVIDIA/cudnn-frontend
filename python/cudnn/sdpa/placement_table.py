@@ -53,15 +53,18 @@ SM120_DENSE_Q_PLAN_HEADS = ((64, 64), (128, 128))
 SM120_DENSE_Q_PLAN_PAGES = (16, 32, 64)
 SM120_DENSE_Q_PLAN_KV = (1024, 131072)
 SM120_DENSE_Q_PLAN_SMS = (188,)
-# Past this cache only the (dtype, head dim, group) classes sm120_dense_q_plan_kv128k_20261226 passed key on the plan; the rest keep the
-# shape's class (bf16 D64 `gqa_m64` and `mha_m64`, bf16 and f16 D64 `mha_m128` failed its holdout; classes it did not reach are left out).
+# Past this cache a plan class keys only on a listed part, for the (dtype, head dim, group) classes its study passed; the rest keep the
+# shape's class. 188 SMs: sm120_dense_q_plan_kv128k_20261226 (bf16 D64 `gqa_m64` and `mha_m64`, bf16 and f16 D64 `mha_m128` failed its
+# holdout; classes it did not reach are left out).
 SM120_DENSE_Q_PLAN_LONG_KV = 65536
-SM120_DENSE_Q_PLAN_LONG_KV_CLASSES = frozenset(
-    {("bf16", 128, g) for g in ("gqa_m128", "gqa_m128ps")}
-    | {("bf16", 64, g) for g in ("gqa_m128", "gqa_m128p", "gqa_m128ps", "gqa_m64p")}
-    | {("f16", 128, g) for g in ("gqa_m128", "gqa_m128ps")}
-    | {("f16", 64, g) for g in ("gqa_m128", "gqa_m128ps")}
-)
+SM120_DENSE_Q_PLAN_LONG_KV_CLASSES = {
+    188: frozenset(
+        {("bf16", 128, g) for g in ("gqa_m128", "gqa_m128ps")}
+        | {("bf16", 64, g) for g in ("gqa_m128", "gqa_m128p", "gqa_m128ps", "gqa_m64p")}
+        | {("f16", 128, g) for g in ("gqa_m128", "gqa_m128ps")}
+        | {("f16", 64, g) for g in ("gqa_m128", "gqa_m128ps")}
+    )
+}
 SM100_WINDOW_PREFILL_MIN_S_Q = 256  # the smallest S_q the SM100 windowed packing studies timed (sm100_d192x128_swa_sink_pack_20261118)
 SM100_WINDOW_LONG_CACHE_MIN_S_KV = 1 << 16  # dense d192 x 128 windowed packed prefill from this KV length keys `gqa_long_cache`
 """Rows whose deterministic graphs are classes of their own (phase ``<phase>_det``): the row's deterministic body is a different kernel
@@ -318,7 +321,8 @@ def _sm120_dense_q_plan(row: str, facts) -> Optional[str]:
         return None  # shorter D128 queries trail on every unsplit plan (the hand rule's floor)
     plan = f"m{launch.tile_m}" + ("p" if launch.pack_g > 1 else "") + ("s" if launch.split_kv > 1 else "")
     group = ("mha_" if facts.h_q == facts.h_kv else "gqa_") + plan
-    if facts.s_kv > SM120_DENSE_Q_PLAN_LONG_KV and (_dtype_name(facts.dtype), facts.d_qk, group) not in SM120_DENSE_Q_PLAN_LONG_KV_CLASSES:
+    long_kv = SM120_DENSE_Q_PLAN_LONG_KV_CLASSES.get(facts.device_sm_count, frozenset())
+    if facts.s_kv > SM120_DENSE_Q_PLAN_LONG_KV and (_dtype_name(facts.dtype), facts.d_qk, group) not in long_kv:
         return None
     return plan
 
