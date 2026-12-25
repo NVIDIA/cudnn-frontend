@@ -1713,6 +1713,56 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
     assert fitted >= H._split_points(caps, facts, 128, 64, 1, 8)[0] > 1
 
 
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+def test_rubin_half_d128_paged_decode_split_prices_partials_on_its_own_domain(monkeypatch):
+    """cc 10.7 half d128 paged decode with dense Q (S_q <= 16, no window or sink, the timed part's SM count) prices partials with its
+    own constants; a window, THD, d64, a longer query block, another SM count or a sink keep the shared ones. In the domain a small
+    launch over a 16k cache splits past the shared model, and no split leaves a partition fewer than min_tiles KV tiles."""
+    import cudnn
+    from dataclasses import replace
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    caps = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm107_d128_multi_q").capabilities
+    facts = ga.SdpaGraphFacts(
+        b=1,
+        h_q=10,
+        h_kv=1,
+        s_q=4,
+        s_kv=16384,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.BFLOAT16,
+        causal=True,
+        bottom_right=True,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_sm_count=212,
+        device_cc=(10, 7),
+    )
+    for f in (facts, replace(facts, s_q=1, causal=False, bottom_right=False), replace(facts, s_q=H._SM107_DECODE_SPLIT_MAX_S_Q)):
+        assert H._split_model_overrides(caps, f, 128) == H._SM107_DECODE_SPLIT
+    outside = (
+        replace(facts, window_left=1024),
+        replace(facts, thd=True),
+        replace(facts, d_qk=64, d_v=64),
+        replace(facts, s_q=H._SM107_DECODE_SPLIT_MAX_S_Q + 1),
+        replace(facts, device_sm_count=208),
+        replace(facts, has_sink=True),
+    )
+    for f in outside:
+        assert H._split_model_overrides(caps, f, 128) != H._SM107_DECODE_SPLIT, f
+    shapes = [replace(facts, b=b, s_kv=s_kv) for b in (1, 2, 4, 8) for s_kv in (4096, 8192, 16384, 65536, 131072)]
+    fitted = {f: H._split_points(caps, f, 128, 128, 1, 10)[0] or 1 for f in shapes}
+    assert all(H._ceil_div(f.s_kv, 128) // s >= H._SM107_DECODE_SPLIT["min_tiles"] for f, s in fitted.items() if s > 1)
+    monkeypatch.setattr(H, "_split_model_overrides", lambda *a, **k: {})
+    shared = {f: H._split_points(caps, f, 128, 128, 1, 10)[0] or 1 for f in shapes}
+    assert fitted[facts] > shared[facts] > 1, "a small launch over a 16k cache splits past the shared model's choice"
+
+
 def _fp8_paged_d64_decode(device_cc=(10, 0), b=2, h_q=8, h_kv=2, s_q=1, s_kv=65536, window=None, sink=False, page=64, sm=B200_SMS, **kw):
     """Facts of a paged per-tensor FP8 D64 decode graph, spelled as the swap-AB split study (f12_sm100_fp8_d64_swap_split) timed it."""
     import cudnn
@@ -1795,8 +1845,12 @@ def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
     # Inside the facts domain, an unpacked GQA candidate resolves to multi-Q and keeps the shared model.
     for f in (facts, replace(facts, h_q=6, h_kv=2, s_q=2, causal=True, bottom_right=True)):
         assert H._split_model_overrides(caps, f, 128, 1, 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
+    # cc 10.7 shares the model up to its eight-row D64 unit.
     sm107 = _row_caps("sdpa_fwd_prefill_sm107_fp8")
-    assert H._split_model_overrides(sm107, replace(facts, device_cc=(10, 7)), 16, 4, 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT
+    rubin = replace(facts, device_cc=(10, 7))
+    assert H._split_model_overrides(sm107, rubin, 16, 4, 1) == H._SM100_FP8_D64_PAGED_SWAP_SPLIT
+    wide = replace(rubin, h_q=16, h_kv=2, s_q=2, causal=True, bottom_right=True)
+    assert H._split_model_overrides(sm107, wide, 16, packed(wide), 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT
 
 
 @pytest.mark.cpu_only_test
@@ -2471,3 +2525,55 @@ def test_bi_swap_fp8_d256_admission_ignores_the_cga_spelling(row, device_cc, adm
             for cga in (None, 1):
                 _, why = engines.analyze_for(spec, g, SdpaFwdKnobs(tile_m=16, cga=cga, **kw))
                 assert (why is None) == expected, (dtype, form, cga, why)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "d_qk,d_v,body",
+    [(192, 128, "sdpa_fwd_sm107_d192_fp8_multi_q"), (256, 256, "sdpa_fwd_sm107_d256_fp8_single_q"), (512, 512, "sdpa_fwd_sm107_d512_fp8_role_split")],
+)
+@pytest.mark.parametrize("b,s_q,h_q,window", [(1, 1, 8, 1024), (1, 8, 8, 4096), (8, 1, 32, 1024), (32, 8, 32, 256)])
+def test_sm107_fp8_window_split_counts_the_window(b, s_q, h_q, window, d_qk, d_v, body):
+    """The cc 10.7 per-tensor FP8 D192 / D256 / D512 bodies walk only the window, so their split model counts the
+    window-clipped KV tiles and the windowed decode never splits more than the same graph over the whole cache."""
+    from dataclasses import replace
+
+    import cudnn
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+
+    caps = _row_caps("sdpa_fwd_prefill_sm107_fp8")
+    full = ga.SdpaGraphFacts(
+        b=b,
+        h_q=h_q,
+        h_kv=4,
+        s_q=s_q,
+        s_kv=131072,
+        d_qk=d_qk,
+        d_v=d_v,
+        dtype=cudnn.data_type.FP8_E4M3,
+        dtype_o=cudnn.data_type.FP8_E4M3,
+        is_fp8=True,
+        causal=s_q > 1,
+        bottom_right=s_q > 1,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_cc=(10, 7),
+        device_sm_count=212,
+    )
+    windowed = replace(full, window_left=window, causal=True, bottom_right=True)
+    pack_g = h_q // 4
+    cga = 1 if d_qk == 256 else 2
+    launch = H._split_launch(caps, windowed, 128, 128, cga, pack_g)
+    assert launch.kv_tiles < H._split_launch(caps, full, 128, 128, cga, pack_g).kv_tiles == 131072 // 128
+
+    offered = next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids()
+    engine_id = offered[body]
+
+    def first_split(facts):
+        return next(p.knobs.split_kv for p in H.recommend("A", facts, offered) if p.engine_id == engine_id)
+
+    assert first_split(windowed) <= first_split(full)
+    assert first_split(windowed) <= launch.kv_tiles

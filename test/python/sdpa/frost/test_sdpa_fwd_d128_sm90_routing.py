@@ -720,9 +720,8 @@ def test_d128_template_fits_the_shared_sm90_prepared_host():
 
     def exports(tree):
         assigns = [n for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)]
-        return {
-            n.targets[0].id: ast.literal_eval(n.value) for n in assigns if n.targets[0].id.startswith("PREPARED_") and n.targets[0].id != "PREPARED_FIXED_BATCH"
-        }
+        dynamic = {"PREPARED_FIXED_BATCH", "PREPARED_FIXED_SHAPE"}
+        return {n.targets[0].id: ast.literal_eval(n.value) for n in assigns if n.targets[0].id.startswith("PREPARED_") and n.targets[0].id not in dynamic}
 
     def call_args(tree):
         return [a.arg for a in method(tree, "__call__").args.args]

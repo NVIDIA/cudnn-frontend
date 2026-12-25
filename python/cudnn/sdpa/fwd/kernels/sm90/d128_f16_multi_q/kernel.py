@@ -182,10 +182,10 @@ validate_params(PARAMS, flavor=D128_FLAVOR)
 
 THD_PERSISTENT = PARAMS.thd_varlen and PARAMS.persistent
 THD_SETUP_PDL = THD_PERSISTENT and graph_pdl_default()
-PREPARED_FIXED_BATCH = not THD_PERSISTENT
+PREPARED_FIXED_BATCH = not (THD_PERSISTENT or PARAMS.dense_bounded)
 PREPARED_WORKSPACE_ALIGNMENT = 128
 PREPARED_DENSE_FLEX = True
-PREPARED_FIXED_SHAPE = True
+PREPARED_FIXED_SHAPE = not PARAMS.dense_bounded
 PREPARED_KV_TAIL_NATIVE = True
 
 _DTYPES = {DTYPE_FP16: cutlass.Float16, DTYPE_BF16: cutlass.BFloat16, DTYPE_E4M3: cutlass.Float8E4M3FN, DTYPE_E5M2: cutlass.Float8E5M2}
@@ -488,6 +488,7 @@ class SM90FusedMultiHeadAttentionForward:
         window_right: int | None = None,
         has_sink: bool = False,
         runtime_scale: bool = False,
+        dense_bounded: bool = False,
     ):
         """Initialize the SM90 D128 FMHA prefill kernel configuration.
 
@@ -623,6 +624,9 @@ class SM90FusedMultiHeadAttentionForward:
                 raise ValueError("prefill_d128_f16_sm90: FP8 K/V runs the batch-invariant class at (128, 128)")
         self.intra_wg_overlap = intra_wg_overlap
         self.dense_q_lengths = seq_q_lens_present
+        # Dense shape overrides: ``shape`` is the declared envelope; the grid and every work tile's lengths follow the live
+        # (B, S_q, S_kv) of the bound operands.
+        self.dense_bounded = dense_bounded
         # Under THD seq_kv_lens is the metadata, never (B,) lengths; neighbour or TMA-OOB-zero K/V rows need no V-tail clear.
         self.dense_kv_lengths = seq_kv_lens_present and not thd_varlen
         if persistent and not thd_varlen and (seq_q_lens_present or seq_kv_lens_present):
@@ -683,7 +687,7 @@ class SM90FusedMultiHeadAttentionForward:
         self.heads = self.h_q
         # Every launched Q row is real only when the declared Q length is whole tiles;
         # online_softmax's row-validity test and the partial-tile walk fold away.
-        self.q_rows_full = self.s_q % self.Q_TILE == 0 and not (self.dense_q_lengths or self.thd_varlen)
+        self.q_rows_full = self.s_q % self.Q_TILE == 0 and not (self.dense_q_lengths or self.thd_varlen or self.dense_bounded)
         # Stored columns: every region is whole SW128 slabs of 128-byte rows, so a head narrower than one row (FP8 D64)
         # stores a full row whose tail TMA zero-fills on load and clips on store; the MMAs read only the head's columns.
         row_elems = 128 // self.storage_dtype.bytes
@@ -2822,9 +2826,12 @@ class SM90FusedMultiHeadAttentionForward:
             self.compute_persistent(tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, wg - 1, claim, side_ports, bias, o_batch_smem)
 
     @cute.jit
-    def unit_work(self, tile, head, batch, n_batch, seq_q_lens, seq_kv_lens, o_scale=None, fp8_scales=None, block_tables=None):
+    def unit_work(self, tile, head, batch, n_batch, seq_q_lens, seq_kv_lens, o_scale=None, fp8_scales=None, block_tables=None, live_extents=None):
         q_base = tile * self.Q_TILE
         q_len, kv_len = cutlass.Int32(self.s_q), cutlass.Int32(self.s_kv)
+        if cutlass.const_expr(self.dense_bounded):
+            q_len, kv_len = live_extents
+        q_rows = q_len
         # THD, as the D512 template decodes it: seq_kv_lens is the setup launch's Int32 metadata [seq_kv(B), cu_q(B+1),
         # cu_k(B+1), remap(B), live, ctr], then the maps at THD_MAPS_OFF: per-sequence clipped O in slots 0..B-1, and
         # the clamped K/V pair at B+1, B+2 (caller origins: per-sequence K at B+1..2B, V at 2B+1..3B, based at the
@@ -2856,9 +2863,9 @@ class SM90FusedMultiHeadAttentionForward:
         # Read lengths on device for this batch, including after graph replay.
         # Keep the same envelope clamps as the general Hopper implementation.
         if cutlass.const_expr(self.dense_q_lengths):
-            q_len = cute.math.min(cute.math.max(cutlass.Int32(cutlass.make_array_view(seq_q_lens)[batch]), cutlass.Int32(0)), cutlass.Int32(self.s_q))
+            q_len = cute.math.min(cute.math.max(cutlass.Int32(cutlass.make_array_view(seq_q_lens)[batch]), cutlass.Int32(0)), q_len)
         if cutlass.const_expr(self.dense_kv_lengths):
-            kv_len = cute.math.min(cute.math.max(cutlass.Int32(cutlass.make_array_view(seq_kv_lens)[batch]), cutlass.Int32(0)), cutlass.Int32(self.s_kv))
+            kv_len = cute.math.min(cute.math.max(cutlass.Int32(cutlass.make_array_view(seq_kv_lens)[batch]), cutlass.Int32(0)), kv_len)
         bounds = compute_kv_loop_bounds(
             q_base,
             q_len,
@@ -2871,7 +2878,7 @@ class SM90FusedMultiHeadAttentionForward:
             window_right=self.window_right,
         )
         iterations = cute.math.max(cutlass.Int32(0), bounds.right - bounds.left)
-        if cutlass.const_expr(self.dense_q_lengths or self.thd_varlen):
+        if cutlass.const_expr(self.dense_q_lengths or self.thd_varlen or self.dense_bounded):
             # All roles skip the same empty work. Compute still owns the declared
             # output rows and writes O=0 / Stats=-inf without waiting on Q or KV
             # (a THD tile past its sequence owns none).
@@ -2897,7 +2904,8 @@ class SM90FusedMultiHeadAttentionForward:
             q_base=q_base,
             q_len=q_len,
             kv_len=kv_len,
-            q_output_limit=q_len if cutlass.const_expr(self.thd_varlen) else cutlass.Int32(self.s_q),
+            # Dense O rows end at S_q, the live one under overrides: rows past it may lie outside a run-sized buffer.
+            q_output_limit=q_len if cutlass.const_expr(self.thd_varlen) else q_rows,
             iterations=iterations,
             kv_right=bounds.right,
             o_scale=o_scale,
@@ -2937,6 +2945,7 @@ class SM90FusedMultiHeadAttentionForward:
         o_scale=None,
         fp8_scales=None,
         block_tables=None,
+        live_extents=None,
     ):
         """Resolve one (Q tile, head, batch) work tile and run this thread's role on it.
 
@@ -2944,7 +2953,7 @@ class SM90FusedMultiHeadAttentionForward:
         own register budget first. Nothing persists across units: every pipeline state
         starts from its own phase. ``bias`` is the bias bundle, None without has_bias.
         """
-        work = self.unit_work(tile, head, batch, self.b, seq_q_lens, seq_kv_lens, o_scale, fp8_scales, block_tables)
+        work = self.unit_work(tile, head, batch, self.b, seq_q_lens, seq_kv_lens, o_scale, fp8_scales, block_tables, live_extents)
         if wg == 0:
             prims.setmaxregister(self.reg_budgets[0], prims.SetMaxRegisterAction.DECREASE)
             self.tmaldg_warp_group(sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, work, bias, sRaw)
@@ -2979,6 +2988,7 @@ class SM90FusedMultiHeadAttentionForward:
         amax_o: Optional[cute.Tensor],
         block_table: Optional[cute.Tensor],
         block_table_v: Optional[cute.Tensor],
+        live_extents,
         release_zero_arg: cutlass.Int32,
     ):
         """Run one work tile per CTA, or under ``persistent`` every item of the CTA's stride (of its units, under the
@@ -3340,6 +3350,7 @@ class SM90FusedMultiHeadAttentionForward:
                 o_scale,
                 fp8_scales,
                 (block_table, block_table_v) if cutlass.const_expr(self.page_size > 0) else None,
+                live_extents,
             )
 
     kernel.set_name_prefix("cudnn")
@@ -3440,6 +3451,11 @@ class SM90FusedMultiHeadAttentionForward:
             grid = (self.q_tiles * self.heads * self.b, 1, 1)
         if cutlass.const_expr(self.persistent):
             grid = (self.n_ctas, 1, 1)
+        live_extents = None
+        if cutlass.const_expr(self.dense_bounded):
+            # The bound views carry the live (B, S_q, S_kv); the binder keeps each within its declaration.
+            live_extents = (cutlass.Int32(q.shape[2]), cutlass.Int32(k.shape[2]))
+            grid = ((live_extents[0] + self.Q_TILE - 1) // self.Q_TILE, self.heads, cutlass.Int32(q.shape[0]))
         if cutlass.const_expr(self.thd_varlen):
             meta_words = thd_meta_words(self.b, self.thd_origins is not None)
             if cutlass.const_expr(tuple(seq_kv_lens.shape) != (meta_words,)):
@@ -3573,6 +3589,7 @@ class SM90FusedMultiHeadAttentionForward:
             *(fp8_scales if cutlass.const_expr(fp8_scales is not None) else (None,) * 7),
             block_table if cutlass.const_expr(self.page_size > 0) else None,
             block_table_v if cutlass.const_expr(self.page_size > 0) else None,
+            live_extents,
             cutlass.Int32(0),
         ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream, min_blocks_per_mp=1, use_pdl=self.thd_setup_pdl)
 
@@ -3673,6 +3690,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         window_right=PARAMS.window_right,
         has_sink=PARAMS.has_sink,
         runtime_scale=PARAMS.runtime_scale,
+        dense_bounded=PARAMS.dense_bounded,
     )
 
     # Axis order is plan metadata, shared by descriptor construction and kernel
