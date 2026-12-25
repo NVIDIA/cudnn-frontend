@@ -49,7 +49,9 @@ region as two 64-row halves of two slabs, one per compute warpgroup, so each sto
 alone. 196,704 B in all, and 64 B more for a claim-counter record's two id slots and their
 four mbarriers. A bias record adds one 64 x 128 tile per compute warpgroup (two SW128 slabs
 each, 32,768 B) and its four mbarriers; an FP32 tile would not fit, so the bias is in the
-Q/K/V dtype. O can reuse Q storage when a separate O would not fit or D128 THD fits one wave.
+Q/K/V dtype. When separate O does not fit, persistent half-precision THD stages O in V
+so the next Q can load before the O store completes. Other capacity-limited paths and
+single-wave D128 THD can reuse Q.
 Each compute warpgroup then stages its O half in its own 64 rows of the Q slabs (``o_in_q``), and
 a persistent record releases Q after the O store has read it instead of in the walk.
 
@@ -361,15 +363,18 @@ class Bars(NamedTuple):
 
     - ``mb_tma_q_full``: WG0's elected expect-tx arrival plus the TMA bytes of the Q tile
       -> WG1, WG2.
-    - ``mb_tma_q_empty``: the 8 warps of WG1 and WG2, at their epilogues (one tile per
-      CTA) or right after the wait that retires the item's last QK (persistent).
+    - ``mb_tma_q_empty``: the eight compute warps release each loaded Q after its last
+      QK or, when O shares Q, after the O store has read it.
     - ``mb_tma_{k,v}_full``: KV_STAGES slots; WG0's elected expect-tx arrival plus the TMA
       bytes -> WG1, WG2.
     - ``mb_tma_{k,v}_empty``: KV_STAGES slots; the 8 warps of WG1 and WG2, each after its
       QK (K) or PV (V) on that slot.
 
-    Consumers wait FULL from phase 0, producers EMPTY from phase 1, which passes at once
-    on a fresh barrier.
+    For TMA, consumers wait FULL from phase 0 and producers wait EMPTY from phase 1.
+    With O in V, all eight compute warps release ``mb_o_empty`` after the O store read,
+    including items without keys. The producer waits for the previous item before loading
+    V and again at exit for the last item. Two slots prevent a keyless item from advancing
+    the phase before the producer observes it. Each slot starts at wait phase 0.
 
     A claim-counter record (causal_claim) adds the id ring, kernel's ``claim`` bundle beside
     this record: ``full`` (CLAIM_SLOTS slots, init 1: the producer warp's lane 0 after it
@@ -405,6 +410,7 @@ class Bars(NamedTuple):
     mb_tma_k_empty: object
     mb_tma_v_full: object
     mb_tma_v_empty: object
+    mb_o_empty: object = None
     mb_bias_full: object = None
     mb_bias_empty: object = None
     mb_raw_full: object = None
@@ -627,7 +633,7 @@ class SM90FusedMultiHeadAttentionForward:
         if persistent:
             if persistent_ctas < 1:
                 raise ValueError(f"prefill_d128_f16_sm90: a persistent record needs persistent_ctas >= 1; got {persistent_ctas}")
-            # Dense persistence assumes positive KV work. THD releases Q even on keyless tiles.
+            # Dense persistence assumes positive KV work. THD also accepts keyless tiles.
             _, _, _, s_q, s_kv = shape
             if not thd_varlen and (s_kv < 1 or (is_causal and bottom_right and s_q > s_kv)):
                 raise ValueError(f"prefill_d128_f16_sm90: a persistent record needs KV work in every item; got S_q={s_q}, S_kv={s_kv}")
@@ -703,7 +709,12 @@ class SM90FusedMultiHeadAttentionForward:
             if not o_fits_q and separate_o + self.RAW_STAGES * self.v_tile_elems > self.SMEM_BYTES:
                 self.RAW_STAGES = 1
             self.raw_bytes = self.RAW_STAGES * self.v_tile_elems
-        self.o_in_q = separate_o + self.raw_bytes > self.SMEM_BYTES or self.reuse_q
+        capacity_alias = separate_o + self.raw_bytes > self.SMEM_BYTES
+        self.o_in_v = capacity_alias and self.persistent and self.thd_varlen and not self.fp8 and not self.low_bit_kv
+        self.o_in_q = (capacity_alias or self.reuse_q) and not self.o_in_v
+        if self.o_in_v:
+            assert self.causal_claim and self.CLAIM_SLOTS == 2
+            assert self.o_tile_elems * self.out_dtype.bytes <= self.KV_STAGES * self.v_ring_elems * self.storage_dtype.bytes
         if self.o_in_q:
             assert self.HEAD_QK >= self.HEAD_V
             assert self.o_tile_elems * self.out_dtype.bytes <= self.q_tile_elems * self.storage_dtype.bytes, "O staged in Q must fit Q's rows"
@@ -1739,17 +1750,17 @@ class SM90FusedMultiHeadAttentionForward:
             bars.mb_tma_v_empty[stage].arrive()
 
     @cute.jit
-    def epilogue(self, bars, work, tma_o_desc, sO, output, row_sum_inv, local_tid, w, row_base, persistent: cutlass.Constexpr = False):
+    def epilogue(self, bars, work, tma_o_desc, sO, output, row_sum_inv, local_tid, w, row_base, persistent: cutlass.Constexpr = False, o_slot=None):
         """Normalize, stage and store compute warpgroup ``w``'s 64 O rows.
 
         All 128 threads of the warpgroup call this after its last PV, if any, has
-        completed; each warpgroup first releases its share of Q EMPTY. ``stmatrix`` stages
+        completed. ``stmatrix`` stages
         the rows into the warpgroup's own O half, and named barrier ``bar_o_stage_base + w``
         orders that staging before warp 0's elected lane issues the TMA store. A
         warpgroup whose rows all lie past ``q_output_limit`` stores nothing.
 
         With separate O storage a persistent CTA defers the store wait to the next staging or CTA exit.
-        When O shares Q, the storing warp must wait before releasing its Q slot to the producer.
+        When O shares Q or V, the storing warp must wait before releasing the shared storage.
         """
         if cutlass.const_expr(self.bi):
             # The class's epilogue: O * inv (* o_scale, the V descale) + 0, each rounded.
@@ -1769,9 +1780,8 @@ class SM90FusedMultiHeadAttentionForward:
                 rescale_output(output, cutlass.Vector.from_elements((work.fp8.scale_o, work.fp8.scale_o), cutlass.Float32))
         else:
             rescale_output(output, row_sum_inv)
-        if cutlass.const_expr(not persistent or (self.thd_varlen and not self.o_in_q)):
-            # The one-tile loader skips Q for empty KV. The persistent loader always issues Q,
-            # but only nonempty items release it in the KV loop.
+        if cutlass.const_expr(not persistent or (self.thd_varlen and not self.o_in_q and not self.o_in_v)):
+            # With separate O, only nonempty persistent items release Q in the KV loop.
             release = work.iterations == 0 if cutlass.const_expr(persistent) else work.iterations > 0
             if release:
                 prims.bar_warp_sync(cute.arch.FULL_MASK)
@@ -1781,8 +1791,10 @@ class SM90FusedMultiHeadAttentionForward:
         words = None
         if cutlass.const_expr(self.out_dtype.width != 8):
             words = output.load(0, self.o_fragment_slots).to(self.out_dtype).bitcast(cutlass.Uint32)
+        if cutlass.const_expr(persistent and self.o_in_v):
+            warpgroup_barrier_sync(self.bar_v_tail, 2 * cute.arch.THREADS_PER_WARPGROUP)
         if cutlass.const_expr(persistent):
-            if cutlass.const_expr(not self.o_in_q):
+            if cutlass.const_expr(not self.o_in_q and not self.o_in_v):
                 # The previous item's O store from this half must finish READING sO before stmatrix overwrites it. Every lane
                 # of warp 0 waits: a bulk group belongs to the lane that committed it (elect_sync's lane is implementation-
                 # defined) and a lane without one returns at once. Not under the row guard below: this item may store nothing
@@ -1812,14 +1824,16 @@ class SM90FusedMultiHeadAttentionForward:
                     tma_store_commit()
                     if cutlass.const_expr(not persistent):
                         tma_store_wait(0)
-        if cutlass.const_expr(persistent and self.o_in_q):
-            # O in Q: the next item's Q load overwrites this half, so Q is released here, once the store has read it,
-            # instead of in the walk. The Q producer needs all eight arrivals, including the two storing warps.
+        if cutlass.const_expr(persistent and self.o_in_v or persistent and self.o_in_q):
+            # Shared O storage: the next item's TMA load overwrites sQ or sV, so wait for the store read before releasing.
             if local_tid < cute.arch.WARP_SIZE:
                 tma_store_wait(0)
             prims.bar_warp_sync(cute.arch.FULL_MASK)
             if prims.elect_sync():
-                bars.mb_tma_q_empty.arrive()
+                if cutlass.const_expr(self.o_in_q):
+                    bars.mb_tma_q_empty.arrive()
+                else:
+                    bars.mb_o_empty[o_slot].arrive()
 
     @cute.jit
     def store_fp8_fragment(self, output, region, local_tid, slab_bytes: cutlass.Constexpr[int]):
@@ -2467,10 +2481,10 @@ class SM90FusedMultiHeadAttentionForward:
 
     @cute.jit
     def item_steps(self, basic_params, mma_params, softmax_params, qk, p_words, k_state, v_state):
-        """One item's steps t = 1 .. iterations - 1 in compute_warp_group's three phases; the last one releases Q
-        (release_q)."""
+        """One item's steps t = 1 .. iterations - 1. Only a separate O releases Q in the last step."""
         work = basic_params.work
         masked_end, unmasked_end = self.phase_ends(work)
+        release_q = not self.o_in_q and not self.o_in_v
         for kv_step in cutlass.range(1, masked_end, unroll=1):
             k_state, v_state = self.overlap_kv_step(
                 basic_params,
@@ -2482,11 +2496,11 @@ class SM90FusedMultiHeadAttentionForward:
                 k_state,
                 v_state,
                 active_masks=self.mask_flags | MASK_PADDED,
-                release_q=not self.o_in_q,
+                release_q=release_q,
             )
         for kv_step in cutlass.range(masked_end, unmasked_end, unroll=1):
             k_state, v_state = self.overlap_kv_step(
-                basic_params, mma_params, softmax_params, qk, p_words, kv_step, k_state, v_state, active_masks=MASK_NONE, release_q=not self.o_in_q
+                basic_params, mma_params, softmax_params, qk, p_words, kv_step, k_state, v_state, active_masks=MASK_NONE, release_q=release_q
             )
         for kv_step in cutlass.range(unmasked_end, work.iterations, unroll=1):
             k_state, v_state = self.overlap_kv_step(
@@ -2499,7 +2513,7 @@ class SM90FusedMultiHeadAttentionForward:
                 k_state,
                 v_state,
                 active_masks=self.mask_flags | MASK_PADDED,
-                release_q=not self.o_in_q,
+                release_q=release_q,
             )
         return k_state, v_state
 
@@ -2560,7 +2574,7 @@ class SM90FusedMultiHeadAttentionForward:
         The EMPTY phases start at 1 (passes at once on a fresh barrier) and are carried across items,
         so item i+1's loads continue the rings where item i's ended: the producer runs ahead into item i+1 as far as the
         K/V rings allow. Q is released after the last QK, or after the O store when they share storage.
-        A keyless THD item advances Q alone. Both compute warpgroups advance the same phases.
+        A keyless THD item skips Q when O shares V. Otherwise it advances Q alone.
         The closing waits take Q's last release and drain every K/V slot from its carried phase.
 
         Dense CTAs claim early to overlap the atomic. THD CTAs claim after the last loads so a long
@@ -2591,16 +2605,21 @@ class SM90FusedMultiHeadAttentionForward:
                 if cutlass.const_expr(not self.thd_varlen) or work.iterations > 0:
                     bars.mb_tma_k_empty[first_stage].wait(kv_empty_state.phase)
                     self.load_one_kv_tile(sK[first_stage], tma_k_desc, bars.mb_tma_k_full[first_stage], work, first_seq_idx, is_v=False)
-                # A keyless item still consumes a Q phase.
-                bars.mb_tma_q_empty.wait(q_empty_phase)
-                self.load_q_tile_tma(sQ, tma_q_desc, bars.mb_tma_q_full, work)
+                if cutlass.const_expr(not self.o_in_v) or work.iterations > 0:
+                    bars.mb_tma_q_empty.wait(q_empty_phase)
+                    self.load_q_tile_tma(sQ, tma_q_desc, bars.mb_tma_q_full, work)
                 if cutlass.const_expr(not self.thd_varlen):
                     if cutlass.const_expr(self.has_bias):
                         self.load_bias_tile(bias, bars, work, first_seq_idx, kv_empty_state)
                     bars.mb_tma_v_empty[first_stage].wait(kv_empty_state.phase)
                     self.load_one_kv_tile(sV[first_stage], tma_v_desc, bars.mb_tma_v_full[first_stage], work, first_seq_idx, is_v=True)
                     kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
-                q_empty_phase = self.next_q_phase(q_empty_phase)
+                if cutlass.const_expr(not self.o_in_v) or work.iterations > 0:
+                    q_empty_phase = self.next_q_phase(q_empty_phase)
+                if cutlass.const_expr(self.o_in_v):
+                    if claim_n > 0:
+                        o_slot, o_phase = self.claim_ring_slot(claim_n - cutlass.Int32(1), cutlass.Int32(0))
+                        bars.mb_o_empty[o_slot].wait(o_phase)
                 for kv_step in cutlass.range(1, work.iterations, unroll=1):
                     kv_seq_idx = (work.kv_right - 1 - kv_step) * self.KV_TILE
                     # For THD, the cursor tracks the pending V. K is one slot ahead.
@@ -2628,6 +2647,10 @@ class SM90FusedMultiHeadAttentionForward:
                 else:
                     item = self.next_item(item)
             bars.mb_tma_q_empty.wait(q_empty_phase)
+            if cutlass.const_expr(self.o_in_v):
+                if claim_n > 0:
+                    o_slot, o_phase = self.claim_ring_slot(claim_n - cutlass.Int32(1), cutlass.Int32(0))
+                    bars.mb_o_empty[o_slot].wait(o_phase)
             if cutlass.const_expr(self.has_bias):
                 for w in cutlass.range_constexpr(2):
                     bars.mb_bias_empty[w].wait(self.bias_phase(kv_empty_state, 1))
@@ -2657,23 +2680,32 @@ class SM90FusedMultiHeadAttentionForward:
             work = self.work_of(item, schedule)
             basic_params, mma_params = self.item_params(cta, work)
             self.reset_item_state(cta)
-            # Q's one slot completes one phase per item, so the CTA's item n (from 0) waits parity n & 1: the carried
-            # phase, flipped once per item. The one-tile kernel's literal phase 0 would pass item 1's wait at once,
-            # before its Q lands.
-            bars.mb_tma_q_full.wait(q_full_phase)
+            # Only items that load Q advance its phase. A fixed parity could pass before the next Q lands.
+            if cutlass.const_expr(not self.o_in_v):
+                bars.mb_tma_q_full.wait(q_full_phase)
             # V trails K by one tile inside an item and restarts from K at each item (the drain does not advance it).
             if cutlass.const_expr(not self.thd_varlen) or work.iterations > 0:
+                if cutlass.const_expr(self.o_in_v):
+                    bars.mb_tma_q_full.wait(q_full_phase)
                 v_state = kv_full_state
                 kv_full_state = self.overlap_first_tile(
-                    basic_params, mma_params, cta.softmax_params, cta.qk, cta.p_words, kv_full_state, release_q=not self.o_in_q
+                    basic_params, mma_params, cta.softmax_params, cta.qk, cta.p_words, kv_full_state, release_q=not self.o_in_q and not self.o_in_v
                 )
                 kv_full_state, v_state = self.item_steps(basic_params, mma_params, cta.softmax_params, cta.qk, cta.p_words, kv_full_state, v_state)
+                if cutlass.const_expr(self.o_in_v):
+                    prims.bar_warp_sync(cute.arch.FULL_MASK)
+                    if prims.elect_sync():
+                        bars.mb_tma_q_empty.arrive()
                 self.overlap_drain(basic_params, mma_params, cta.softmax_params, cta.p_words, v_state)
-            q_full_phase = self.next_q_phase(q_full_phase)
+            if cutlass.const_expr(not self.o_in_v) or work.iterations > 0:
+                q_full_phase = self.next_q_phase(q_full_phase)
             kv_full_state = self.uniform_state(kv_full_state)
             row_sum_inv_values, row_lse_values = self.finalize_rows(cta, work)
             self.store_stats(cta, work, basic_params.row_base, row_lse_values)
-            self.epilogue(bars, work, cta.tma_o_desc, cta.sO, cta.output, row_sum_inv_values, cta.local_tid, cta.w, basic_params.row_base, persistent=True)
+            o_slot = claim_n % cutlass.Int32(self.CLAIM_SLOTS) if cutlass.const_expr(self.o_in_v) else None
+            self.epilogue(
+                bars, work, cta.tma_o_desc, cta.sO, cta.output, row_sum_inv_values, cta.local_tid, cta.w, basic_params.row_base, persistent=True, o_slot=o_slot
+            )
             if cutlass.const_expr(self.causal_claim):
                 item, claim_n = self.read_claim(claim, claim_n)
             else:
@@ -2926,7 +2958,9 @@ class SM90FusedMultiHeadAttentionForward:
         sK_raw = cutlass.Array(self.storage_dtype, self.KV_STAGES * self.k_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
         sV_raw = cutlass.Array(self.storage_dtype, self.KV_STAGES * self.v_ring_elems, alignment=1024, space=cutlass.AddressSpace.smem)
         sO_raw = sQ_raw
-        if cutlass.const_expr(not self.o_in_q):
+        if cutlass.const_expr(self.o_in_v):
+            sO_raw = sV_raw
+        elif cutlass.const_expr(not self.o_in_q):
             sO_raw = cutlass.Array(self.out_dtype, self.o_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
         # The bias slots (has_bias): one WG_ROWS x KV_TILE tile per compute warpgroup, written by WG0's TMA and read by
         # that warpgroup's lanes (load_bias_words). Allocated beside the other tiles, ahead of the barriers.
@@ -2976,6 +3010,16 @@ class SM90FusedMultiHeadAttentionForward:
         v_full_count, v_full_producer = kv_full_count, kv_full_producer
         if cutlass.const_expr(self.fp8):
             v_full_count, v_full_producer = self.TRANSPOSE_WARPS * cute.arch.WARP_SIZE, Producer.THREAD
+        o_bars = {}
+        if cutlass.const_expr(self.o_in_v):
+            o_bars = dict(
+                mb_o_empty=MBarrier(
+                    cutlass.Array(cutlass.Int64, self.CLAIM_SLOTS, alignment=16, space=cutlass.AddressSpace.smem),
+                    stages=self.CLAIM_SLOTS,
+                    init_count=2 * cute.arch.WARPS_PER_WARPGROUP,
+                    producer=Producer.THREAD,
+                ),
+            )
         bias_bars = {}
         if cutlass.const_expr(self.has_bias):
             bias_bars = dict(
@@ -3029,6 +3073,7 @@ class SM90FusedMultiHeadAttentionForward:
                 init_count=2 * cute.arch.WARPS_PER_WARPGROUP,
                 producer=Producer.THREAD,
             ),
+            **o_bars,
             **bias_bars,
             **raw_bars,
         )
@@ -3134,6 +3179,9 @@ class SM90FusedMultiHeadAttentionForward:
             if prims.elect_sync():
                 bars.mb_tma_q_full.init()
                 bars.mb_tma_q_empty.init()
+                if cutlass.const_expr(self.o_in_v):
+                    for slot in cutlass.range_constexpr(self.CLAIM_SLOTS):
+                        bars.mb_o_empty[slot].init()
                 for stage in cutlass.range_constexpr(self.KV_STAGES):
                     bars.mb_tma_k_full[stage].init()
                     bars.mb_tma_k_empty[stage].init()
