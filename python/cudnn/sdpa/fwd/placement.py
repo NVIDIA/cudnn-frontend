@@ -276,6 +276,15 @@ causal, BF16 and FP16, live batches of 1-256 sequences of 64-4096 tokens, declar
 23-31x slower). The worst cells are 64-129-token sequences, which half-fill the owner's 128-row tile, and batches of one
 to four sequences (2-8 us of fixed cost); no declared fact separates them, so no declared-batch floor helps.
 
+SM90 f16/bf16 nonpaged dense graphs with shape overrides lead on correctness wherever the multi-Q owner serves them
+(D128, D192, D256 on its pinned 128-row tile). Engine 9 stores past the live extent (a
+run-sized output with a guard after it had the whole 1M-word guard overwritten, then a later illegal address) and engine 8
+reads the declared tails (#3448); both return wrong rows when live b / s_q / s_kv are below the declaration (H100, cuDNN
+9.30.0.27, BF16 GQA 32/8, live 300 of 1024 causal: 88-300 wrong rows of 300). The multi-Q owner's bounded plan launches on
+the live extents with TMA bounds clipping loads and stores, and was exact on every probed cell (D128, D192, D256).
+Speed, same run, BF16 D128 graph replay: at the full declaration the owner ran 0.96-1.01 of engine 9 and 0.53-0.55 of
+engine 8; at live 2 of 8 x 512 of 2048 and 4 of 32 x 1024 of 4096 it ran 0.09 / 0.03 of engine 9 and 0.56-0.60 of engine 8.
+
 SM100 per-tensor FP8 row (B200, E4M3 Q/K/V/O, Amax_O; FROST does not produce Amax_S, so graphs
 requesting it keep the backend): prefill d256 0.47-0.58 and d512 0.34-0.49 -> LEAD; d192 0.92-0.99 and
 d128 0.98-1.03 squares -> TRAIL. ``s_q == 1``: d128 loses 1.3-2.7x; for d192-d512 the backend has no
@@ -2387,6 +2396,9 @@ def _place_sm90_f16(caps: Capabilities, facts) -> str:
     if _sm90_bias_lead(facts):
         return LEAD
     if facts.thd and facts.shape_overrides and not facts.has_paged_kv and _sm90_thd_override_leads(facts):
+        return LEAD
+    if not facts.thd and facts.shape_overrides and not facts.has_paged_kv:
+        # The backend's dense override engines read or write past the live extent (module docstring): correctness, not speed.
         return LEAD
     from .backend_guard import sm90_ragged_score_guarded
 

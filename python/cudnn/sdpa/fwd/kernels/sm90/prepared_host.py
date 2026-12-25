@@ -451,7 +451,7 @@ def _launch(
     live_b, _, _, sq, skv, _ = problem_size
     dynamic_thd = kernel.thd_varlen and getattr(kernel, "persistent", False)
     n_batch = live_b if dynamic_thd else kernel.b
-    batch = 1 if kernel.thd_varlen else kernel.b
+    batch = 1 if kernel.thd_varlen else live_b if getattr(kernel, "dense_bounded", False) else kernel.b
     caps = (sq, skv, skv, sq, sq)
     if cutlass.const_expr(kernel.thd_origins is not None):
         caps = tuple(cutlass.Int32(c) for c in thd_origin_caps)
