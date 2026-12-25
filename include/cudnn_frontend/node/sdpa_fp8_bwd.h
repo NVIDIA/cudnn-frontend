@@ -1402,8 +1402,8 @@ class UnifiedSDPAFP8BackwardNode : public NodeCRTP<UnifiedSDPAFP8BackwardNode> {
         RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.dropout_probability.has_value() || has_input(input_names::Dropout_mask),
                                        error_code_t::GRAPH_NOT_SUPPORTED,
                                        "The unified FP8 / MXFP8 SDPA backward does not support dropout");
-        // Only SM10x has the deterministic two-kernel plan (override_heuristics_query pins it); elsewhere the engine has
-        // only the atomic dQ path.
+        // Only SM10x has the deterministic two-kernel plan (the operation's determinism attribute selects it);
+        // elsewhere the engine has only the atomic dQ path.
         CHECK_CUDNN_FRONTEND_ERROR(context.populate_sm_version_from_device());
         RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.is_deterministic_algorithm && context.get_sm_version() / 10 != 10,
                                        error_code_t::GRAPH_NOT_SUPPORTED,
@@ -1413,26 +1413,6 @@ class UnifiedSDPAFP8BackwardNode : public NodeCRTP<UnifiedSDPAFP8BackwardNode> {
             error_code_t::ATTRIBUTE_NOT_SET,
             "If dsink is set, sink also needs to be set.");
         return {error_code_t::OK, ""};
-    }
-
-    // Per-tensor FP8 runs one kernel with atomic dQ where that is faster, so a deterministic request pins the unified
-    // backward engine's two-kernel plan (STAGES = 2) with its default {128,128} tile.
-    std::pair<int64_t, std::unordered_map<KnobType_t, int64_t>>
-    override_heuristics_query() const override final {
-        if (!attributes.is_deterministic_algorithm) return {-1, {}};
-        int64_t const engine_id = (context.get_sm_version() >= 107) ? 19 : 14;
-        return {engine_id,
-                {{KnobType_t::TILE_M, 3},
-                 {KnobType_t::TILE_N, 2},
-                 {KnobType_t::KERNEL_CFG, 2},
-                 {KnobType_t::STREAM_K, 0},
-                 {KnobType_t::TILE_CGA_M, 0},
-                 {KnobType_t::STAGES, 2}}};
-    }
-
-    PreferredConfigRank
-    preferred_config_rank() const override final {
-        return PreferredConfigRank::ONLY;
     }
 
     error_t
@@ -1587,6 +1567,14 @@ class UnifiedSDPAFP8BackwardNode : public NodeCRTP<UnifiedSDPAFP8BackwardNode> {
         }
         for (auto const& [tensor, attr] : ports) {
             CHECK_CUDNN_FRONTEND_ERROR(set_desc(tensor, attr));
+        }
+
+        if (attributes.is_deterministic_algorithm) {
+            _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(op->get_backend_descriptor(),
+                                                           CUDNN_ATTR_OPERATION_SDPA_BWD_IS_DETERMINISTIC,
+                                                           CUDNN_TYPE_BOOLEAN,
+                                                           1,
+                                                           &attributes.is_deterministic_algorithm));
         }
 
         for (auto [value, attr] : {std::pair{attributes.max_total_seq_len_q, CUDNN_ATTR_OPERATION_SDPA_BWD_MAX_TOTAL_SEQ_LEN_Q},
