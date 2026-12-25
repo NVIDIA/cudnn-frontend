@@ -456,9 +456,9 @@ TMA_GATHER = (
 # Low-bit K/V over pages below 8 keys: the TMA-LDG warp's lanes copy each raw tile with 16 B cp.async in the layout the
 # raw row boxes write (64-element subtiles of TILE_N keys; RAW_SUB_BYTES-byte rows under that width's swizzle), hooked to
 # the raw slot's barrier like the side-scale copies. The converters read the slot with plain loads, so no proxy fence.
-RAW_GATHER = PAGED_KV and PAGE_SIZE < 8 and MIXED_FP8_KV and CFG.TILE_N == 128 and CFG.TILE_K == CFG.TILE_O and CFG.TILE_K in (64, 128)
+RAW_GATHER = PAGED_KV and PAGE_SIZE < 8 and LOW_BIT_KV and CFG.TILE_N == 128 and CFG.TILE_K == CFG.TILE_O and CFG.TILE_K in (64, 128)
 if PAGED_KV and PAGE_SIZE < 8 and not (TMA_GATHER or RAW_GATHER):
-    raise ValueError(f"d128 single-Q: pages of {PAGE_SIZE} keys are gathered on the D64 / half D128 tile only (FP16 / BF16 or FP8 K/V)")
+    raise ValueError(f"d128 single-Q: pages of {PAGE_SIZE} keys are gathered on the D64 / half D128 tile only")
 TMA_GATHER_GRANS = CFG.TILE_K * CFG.BPE // 16
 TMA_GATHER_KEY_STEP = 32 // TMA_GATHER_GRANS
 TMA_GATHER_KEYS_PER_LANE = CFG.TILE_N // TMA_GATHER_KEY_STEP

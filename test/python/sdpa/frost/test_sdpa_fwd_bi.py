@@ -2149,21 +2149,33 @@ def test_fp8_kv_d256_small_pages_keep_the_page16_rows(page):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103) or 128 not in FP8_KV_DIMS, reason="the single-Q body gathers FP8 K/V pages below 8 keys on SM100 / SM103")
+@pytest.mark.skipif(_SM not in (100, 103) or 128 not in FP8_KV_DIMS, reason="the single-Q body gathers low-bit K/V pages below 8 keys on SM100 / SM103")
 @pytest.mark.parametrize("page", [1, 2, 4])
 @pytest.mark.parametrize("d", [64, 128])
-@pytest.mark.parametrize("scales", ["tensor", "token_head"])
-def test_fp8_kv_small_pages_keep_the_page16_rows(scales, d, page):
-    """FP8 K/V at D64 / D128 over pools of 1, 2 and 4 keys per page (the single-Q body's TMA-LDG warp copies each raw tile
-    with cp.async), with per-tensor descales or per-(token, KV head) scales, store the bytes the same rows store at page 16
-    under every offered plan and CUDA graph replay, for decode, multi-token decode, verify-width steps and chunked prefill."""
-    if scales == "token_head" and d not in TH_KV_DIMS:
+@pytest.mark.parametrize("kv", ["fp8_tensor", "fp8_token_head", "nvfp4"])
+def test_low_bit_kv_small_pages_keep_the_page16_rows(kv, d, page):
+    """Low-bit K/V at D64 / D128 over pools of 1, 2 and 4 keys per page (the single-Q body's TMA-LDG warp copies each raw
+    tile with cp.async): FP8 with per-tensor descales or per-(token, KV head) scales, and NVFP4 (V block scales in the
+    4-token in-page layout at page 4, linear below), store the bytes the same rows store at page 16 under every offered
+    plan and CUDA graph replay, for decode, multi-token decode, verify-width steps and chunked prefill."""
+    if kv == "fp8_token_head" and d not in TH_KV_DIMS:
         pytest.skip(f"the class takes per-key scales at D{d} on SM100 / SM103")
     dtype = torch.bfloat16
-    if scales == "token_head":
-        reqs, descale = _th_problem(d, lengths=_lengths_for(d)), {}
+    if kv == "nvfp4":
+        reqs = _nvfp4_problem(d)
+
+        def build(segments, pg):
+            return _nvfp4_dense(reqs, segments, d, page=pg, swizzle=page == 4)
+
     else:
-        reqs, descale = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn), {"descale": _DESCALE}
+        if kv == "fp8_token_head":
+            reqs, descale = _th_problem(d, lengths=_lengths_for(d)), {}
+        else:
+            reqs, descale = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn), {"descale": _DESCALE}
+
+        def build(segments, pg):
+            return _dense(reqs, segments, d, dtype, page=pg, **descale)
+
     n = reqs[0][0].shape[0]
     steps = {
         "decode": [(0, p, p + 1) for p in (0, 511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)],
@@ -2172,8 +2184,8 @@ def test_fp8_kv_small_pages_keep_the_page16_rows(scales, d, page):
         "chunked prefill": [(0, 300, 700), (1, 0, 517), (3, 0, 1)],
     }
     for phase, segments in steps.items():
-        reference = _dense(reqs, segments, d, dtype, page=16, **descale).launch()
-        small = _dense(reqs, segments, d, dtype, page=page, **descale)
+        reference = build(segments, 16).launch()
+        small = build(segments, page)
         assert small.plans, f"{phase}: no plan at page {page}"
         for plan in small.plans:
             _assert_rows_equal(reference, small.launch(plan), f"{phase}, page {page}, plan {small.g.get_plan_name_at_index(plan)}")
@@ -3275,17 +3287,6 @@ def test_nvfp4_kv_with_key_mask_gets_no_plan():
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
-
-
-@pytest.mark.L0
-@pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103 / SM107")
-@pytest.mark.parametrize("page", [1, 2, 4])
-def test_nvfp4_kv_over_small_pages_gets_no_plan(page):
-    """Pages below 8 keys are gathered for FP16 / BF16 or FP8 K/V only: an FP4_E2M1 K / V decode over them is declined while
-    plans are ranked."""
-    reqs = _nvfp4_problem(128)
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
-        _nvfp4_dense(reqs, _paged_decode(reqs), 128, page=page)
 
 
 @pytest.mark.L0
