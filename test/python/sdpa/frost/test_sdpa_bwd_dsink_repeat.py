@@ -432,8 +432,7 @@ def test_dsink_in_the_padding_of_dq_is_served():
 @pytest.mark.L0
 def test_backend_deterministic_dsink_repeats_or_is_declined():
     """Before cuDNN 9.30.0 the backend reduces dSink in hardware order, so the node declines a deterministic dSink and
-    only FROST plans remain; from 9.30.0.27 every backend plan that builds repeats dSink bitwise. Earlier 9.30.0 builds
-    report the same version and xfail."""
+    only FROST plans remain; from 9.30.0 every backend plan that builds repeats dSink bitwise."""
     case = _Case("dense", 128, torch.bfloat16)
     try:
         g, p, vp = case.graph()
@@ -467,9 +466,6 @@ def test_backend_deterministic_dsink_repeats_or_is_declined():
                 assert_bitwise(dsink, {"dsink": first["dsink"]}, label)
         except AssertionError as error:
             unrepeatable.append(str(error))
-    if unrepeatable:
-        # Every 9.30.0 build reports 93000, but the fixed-order dSink first ships in 9.30.0.27.
-        assert cudnn.backend_version() == 93000, unrepeatable
-        pytest.xfail(f"cuDNN 9.30.0 build older than 9.30.0.27: dSink is not fixed-order (GitHub #3649): {unrepeatable}")
+    assert not unrepeatable, unrepeatable
     if not built:
         pytest.skip(f"SM{_SM}: the backend builds no deterministic sink backward plan")

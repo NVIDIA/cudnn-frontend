@@ -32,6 +32,8 @@ Graph caching ensures cuDNN graphs are built once per unique configuration
 and reused across calls.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 from typing import Dict, Optional, Tuple
 
@@ -65,6 +67,24 @@ CHECKPOINT_CHUNK = 16
 fprop_cache: Dict[tuple, tuple] = {}
 bprop_cache: Dict[tuple, tuple] = {}
 summary_cache: Dict[tuple, tuple] = {}
+_cp_graphs = ContextVar("kda_cp_graphs", default=None)
+
+
+@contextmanager
+def _use_cp_graphs(graphs):
+    """Keep fragment graph specializations with the owning distributed plan."""
+    token = _cp_graphs.set(graphs)
+    try:
+        yield
+    finally:
+        _cp_graphs.reset(token)
+
+
+def _graph_cache(name, default):
+    graphs = _cp_graphs.get()
+    if graphs is None:
+        return default
+    return graphs.setdefault(name, {})
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +97,14 @@ def check_dtype(name, t, want) -> None:
     if t.dtype not in wants:
         names = " or ".join(str(w) for w in wants)
         raise TypeError(f"kimi_delta_attention: {name} must be {names} (kernel-native; callers convert), got {t.dtype}")
+
+
+def _output_or_empty(buffer, shape, like):
+    if buffer is None:
+        return torch.empty(shape, device=like.device, dtype=like.dtype)
+    if buffer.shape != shape or buffer.dtype != like.dtype or buffer.device != like.device or not buffer.is_contiguous():
+        raise ValueError("KDA output slice has incompatible shape, dtype, device or strides")
+    return buffer
 
 
 def make_fprop_cache_key(
@@ -392,11 +420,15 @@ def run_kda_fwd(
     preceding_transition: Optional[torch.Tensor] = None,
     checkpoint_after_block: bool = False,
     output_context: bool = False,
+    output_buffer: Optional[torch.Tensor] = None,
     enable_gate_decay_split: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal KDA forward over a cached single-node KDA pygraph in THD layout.
 
-    Returns ``(o, final_state, state_checkpoints)``; ``final_state`` / ``state_checkpoints`` are zero-size
+    When supplied, ``output_buffer`` is a disjoint, contiguous ``[total_tokens, HO, V]``
+    destination with the dtype and device of Q. The returned ``o`` aliases this buffer.
+    Returns ``(o, final_state, state_checkpoints, composed_initial_state, context)``.
+    ``final_state`` and ``state_checkpoints`` are zero-size
     tensors when ``output_final_state`` is ``False`` /
     ``checkpoint_every_n_tokens`` is ``0``.
     ``final_state_out`` binds the final_state output to a caller buffer (the in-place op passes ``initial_state``);
@@ -535,8 +567,9 @@ def run_kda_fwd(
         checkpoint_after_block=bool(checkpoint_after_block),
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
     ) + (bool(output_context), bool(enable_gate_decay_split))
-    if cache_key not in fprop_cache:
-        built = build_fprop_graph(
+    cache = _graph_cache("fprop", fprop_cache)
+    if cache_key not in cache:
+        entry = build_fprop_graph(
             total,
             N,
             H,
@@ -570,12 +603,12 @@ def run_kda_fwd(
             output_context=bool(output_context),
             enable_gate_decay_split=bool(enable_gate_decay_split),
         )
-        select_plan(built[0], plan_name)
-        fprop_cache[cache_key] = built
+        select_plan(entry[0], plan_name)
+        cache[cache_key] = entry
 
-    graph, t = fprop_cache[cache_key]
+    graph, t = cache[cache_key]
 
-    o = torch.empty(total, HO, V, dtype=q.dtype, device=device)
+    o = _output_or_empty(output_buffer, (total, HO, V), q)
     variant_pack = {
         t["q"]: q,
         t["k"]: k,
@@ -1038,6 +1071,41 @@ def run_kda_bwd(
     forward's ``checkpoint_every_n_tokens`` and ``batch_invariant``, which this call must be given); a zero-size tensor
     is none.  Returns ``(dq, dk, dv, dg, dbeta, d_initial_state, d_a_log, d_dt_bias)``.
     """
+    return _run_kda_bwd_into(None, **locals())
+
+
+def _run_kda_bwd_into(
+    destinations,
+    dO: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    scale: float,
+    initial_state: Optional[torch.Tensor] = None,
+    d_final_state: Optional[torch.Tensor] = None,
+    state_checkpoints: Optional[torch.Tensor] = None,
+    checkpoint_every_n_tokens: int = 0,
+    use_qk_l2norm_in_kernel: bool = False,
+    batch_invariant: bool = False,
+    use_beta_sigmoid_in_kernel: bool = False,
+    allow_neg_eigval: bool = False,
+    safe_gate: bool = False,
+    gate_lower_bound: Optional[float] = None,
+    gate_domain: str = "log",
+    a_log: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
+    plan_name: Optional[str] = None,
+    following_state_grad: Optional[torch.Tensor] = None,
+    following_transition: Optional[torch.Tensor] = None,
+    composed_initial_state: Optional[torch.Tensor] = None,
+    context: Optional[torch.Tensor] = None,
+    checkpoint_after_block: bool = False,
+    context_from_forward: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bind fresh outputs or the CP wrapper's disjoint, contiguous THD output slices."""
     total, H, K = q.shape
     if 0 in dO.stride():
         dO = dO.contiguous()
@@ -1147,8 +1215,9 @@ def run_kda_bwd(
         composed_state=composed_state is not None,
         checkpoint_after_block=bool(checkpoint_after_block),
     ) + (has_context, has_context and bool(context_from_forward))
-    if cache_key not in bprop_cache:
-        built = build_bprop_graph(
+    cache = _graph_cache("bprop", bprop_cache)
+    if cache_key not in cache:
+        entry = build_bprop_graph(
             total,
             N,
             H,
@@ -1181,16 +1250,16 @@ def run_kda_bwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             context_from_forward=has_context and bool(context_from_forward),
         )
-        select_plan(built[0], plan_name)
-        bprop_cache[cache_key] = built
+        select_plan(entry[0], plan_name)
+        cache[cache_key] = entry
 
-    graph, t = bprop_cache[cache_key]
+    graph, t = cache[cache_key]
 
-    dq = torch.empty(total, H, K, dtype=q.dtype, device=device)
-    dk = torch.empty(total, HK, K, dtype=q.dtype, device=device)
-    dv = torch.empty(total, HV, V, dtype=q.dtype, device=device)
-    dg = torch.empty(total, HO, K, dtype=g.dtype, device=device)
-    dbeta = torch.empty(total, HO, dtype=beta.dtype, device=device)
+    buffers = (None,) * 5 if destinations is None else destinations
+    dq, dk, dv, dg, dbeta = (
+        _output_or_empty(buffer, shape, like)
+        for buffer, shape, like in zip(buffers, ((total, H, K), (total, HK, K), (total, HV, V), (total, HO, K), (total, HO)), (q, q, q, g, beta), strict=True)
+    )
     variant_pack = {
         t["q"]: q,
         t["k"]: k,
@@ -1555,11 +1624,11 @@ def kimi_delta_attention(
     and ``final_state`` and the state gradients (``d_final_state``,
     ``d_initial_state``) follow it.
 
-    FROST BF16 paths retain FP32 projection residuals and apply beta in FP32
-    before rounding the Y operand. Prep-fed paths already fold beta into their
-    records and round only after the FP32 residual subtraction. This does not
-    upgrade the MMA operands, chunk inverse, or checkpoint storage to FP32;
-    FP16 retains the existing packed residual arithmetic.
+    FROST BF16 and FP16 paths retain FP32 projection residuals and apply beta
+    in FP32 before rounding the Y operand once. Prep-fed paths already fold
+    beta into their records and round only after the FP32 residual subtraction.
+    This does not upgrade the MMA operands, chunk inverse, or checkpoint
+    storage to FP32.
 
     The SM90 ``kda_hopper_cuda`` backward preserves ``P = Q_g^T dO`` in FP32
     through its addition into the FP32 recurrent state gradient. Its BF16
@@ -1668,7 +1737,7 @@ def kimi_delta_attention(
             context output disable pruning. An unsuccessful probe can add overhead.
 
     Returns:
-        ``(o, final_state)`` with ``o`` shaped like ``v``, or
+        ``(o, final_state)`` with ``o`` shaped ``[total_tokens, HO, V]``, or
         ``(o, final_state, state_checkpoints)`` when ``checkpoint_every_n_tokens > 0``, or
         ``(o, final_state, state_checkpoints, composed_initial_state)`` when
         ``preceding_state_update`` is given (the composed state is fp32
@@ -1947,8 +2016,9 @@ def run_kda_summary(
         gate_lower_bound=gate_lower_bound,
         gate_domain=gate_domain,
     )
-    if cache_key not in summary_cache:
-        built = build_kda_summary_graph(
+    cache = _graph_cache("summary", summary_cache)
+    if cache_key not in cache:
+        entry = build_kda_summary_graph(
             total,
             N,
             HK,
@@ -1972,10 +2042,10 @@ def run_kda_summary(
             a_log_dtype=torch_dtype_to_cudnn(a_log.dtype) if a_log is not None else None,
             dt_bias_dtype=torch_dtype_to_cudnn(dt_bias.dtype) if dt_bias is not None else None,
         )
-        select_plan(built[0], plan_name)
-        summary_cache[cache_key] = built
+        select_plan(entry[0], plan_name)
+        cache[cache_key] = entry
 
-    graph, t = summary_cache[cache_key]
+    graph, t = cache[cache_key]
 
     final_state = torch.empty(N, HO, V, K, dtype=torch.float32, device=device)
     variant_pack = {
@@ -2252,8 +2322,9 @@ def run_kda_summary_bwd(
         do_shape=tuple(dO.shape),
         q_shape=tuple(q.shape),
     ) + (bool(output_context), int(checkpoint_every_n_tokens))
-    if cache_key not in summary_cache:
-        built = build_kda_summary_bwd_graph(
+    cache = _graph_cache("summary", summary_cache)
+    if cache_key not in cache:
+        entry = build_kda_summary_bwd_graph(
             total,
             N,
             HQ,
@@ -2281,10 +2352,10 @@ def run_kda_summary_bwd(
             output_context=bool(output_context),
             checkpoint_every_n_tokens=int(checkpoint_every_n_tokens),
         )
-        select_plan(built[0], plan_name)
-        summary_cache[cache_key] = built
+        select_plan(entry[0], plan_name)
+        cache[cache_key] = entry
 
-    graph, t = summary_cache[cache_key]
+    graph, t = cache[cache_key]
 
     d_initial_state = torch.empty(N, HO, V, K, dtype=torch.float32, device=device)
     variant_pack = {
@@ -2413,9 +2484,11 @@ def kimi_delta_attention_summary(
     For composition, request H with ``initial_state=None``; a seeded H already
     includes its boundary state's contribution.
 
-    FROST BF16 H/M projection accumulators, residual subtraction and beta
-    multiplication remain FP32 until the Y operand is rounded to BF16. MMA
-    operands and the chunk inverse are not upgraded; FP16 arithmetic is unchanged.
+    FROST BF16 and FP16 H/M projection accumulators, residual subtraction and
+    beta multiplication remain FP32 until the Y operand is rounded once to the
+    io dtype. Prep-fed summary paths already fold beta into their records and
+    round only after the FP32 residual subtraction. MMA operands and the chunk
+    inverse are not upgraded.
 
     On SM90, ``kda_summary_hopper_cuda`` computes H and M directly with FP32
     state operands and accumulation; M never reads V or ``initial_state``.

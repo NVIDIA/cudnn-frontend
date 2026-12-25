@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.bwd.prepared import ROLES, BwdLaunchSpec, Operand
 from .kernels.sm100.prepared_d128_accum_fp8_host import FP8_AMAX
+from .kernels.sm100.quantized_contract import kernel_window
 from .prepared_sm100_d128_fp8 import ATTRIBUTES_FP8_D128, ROLES_FP8_D128, _GuardedEntry
 
 
@@ -56,7 +57,7 @@ def compile_plan(api):
             api.head_dim_qk,
             api.head_dim_v,
             api.h_q // api.h_kv,
-            0 if api.window_size_left is None else api.window_size_left + 1,
+            kernel_window(api.window_size_left, api.s_q_max, api.s_k_max),
             input_dtype=_convert_to_cutlass_data_type(api.q_desc.dtype),
         )
     fn = positional_entry(entry)

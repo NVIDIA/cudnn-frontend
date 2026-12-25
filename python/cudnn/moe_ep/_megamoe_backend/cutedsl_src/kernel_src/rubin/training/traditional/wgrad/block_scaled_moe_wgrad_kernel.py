@@ -22,7 +22,11 @@ from ......helpers.smem_workspace import SmemWorkspace
 from ......quant_def import QuantKind
 from .....schedulers.non_clc_mixed_cga import NonClcMixedCgaConfig
 from .....schedulers.wgrad_scheduler import BlackwellMoeWgradScheduler as MoeWgradScheduler
-from ....custom_mix_cga_helpers import TmaAtomOrPair, pipeline_init_arrive_mixed_cga, pipeline_init_wait_mixed_cga
+from .....blackwell.custom_mix_cga_helpers import (
+    TmaAtomOrPair,
+    pipeline_init_arrive_mixed_cga,
+    pipeline_init_wait_mixed_cga,
+)
 from .block_scaled_moe_wgrad_epilogue import BlockScaledMoeWgradEpilogue
 from .block_scaled_moe_wgrad_extension import BlockScaledMoeWgradExtension
 from .block_scaled_moe_wgrad_mainloop import BlockScaledMoeWgradMainloop

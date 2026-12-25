@@ -34,7 +34,7 @@ Algorithm overview (per chunk c, tokens [cC, (c+1)C), for each chain X in {H, M}
   KK (register MMA) : W_kk[BT,BT] = K decay @ K inv^T;  L = Beta * tril(W_kk, -1)   (shared by both chains)
   T_inv (register MMA) : T_inv = (I + L)^-1 blockwise, 4x4 diagonal blocks then the 4 -> 8 and 8 -> 16 corrections
   K*state GEMM   : KS_X[BT,DV] = K decay @ S_X
-  BF16 Y staging: keep KS_X, the residual and Beta multiplication in fp32; round only the final Y operand.
+  Y staging      : keep KS_X, the residual and Beta multiplication in fp32; round only the final Y operand.
   U GEMM         : U_X[BT,DV]  = T_inv @ Y_X,  Y_H = Beta * (V - KS_H), Y_M = Beta * (0 - KS_M)
   KV update GEMM : S_upd_X[DK,DV] = K restore^T @ U_X   (H then M per stage, so chain M trails H by one stage)
 
@@ -1329,9 +1329,9 @@ def compute1_warp_group(
     key half of both, staging the Y / U inputs of both chains (H first, M second at every stage) and storing H and M.
 
     H uses beta * (V - projection), M uses beta * (0 - projection). Both BF16
-    paths retain FP32 projection/residual/beta arithmetic until Y packing;
-    FP16 preserves packed arithmetic. Initial and steady stages retain their
-    projection-completion waits and packed-operand publication protocol.
+    and FP16 retain FP32 projection/residual/beta arithmetic until Y packing.
+    Initial and steady stages retain their projection-completion waits and
+    packed-operand publication protocol.
     """
     nvvm.setmaxregister(
         cfg.num_regs_compute_group_1,
