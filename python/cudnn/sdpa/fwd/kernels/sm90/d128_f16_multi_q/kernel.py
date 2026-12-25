@@ -94,6 +94,8 @@ from cudnn.frost.tile_dsl.thd import (
     THD_CTR_OFF,
     THD_LIVE_OFF,
     THD_MAPS_OFF,
+    THD_REMAP_OFF,
+    THD_WORK_PREFIX_OFF,
     exit_if_dead_thd_cluster,
     thd_decode_unit_prefix,
     thd_port_origin,
@@ -522,7 +524,7 @@ class SM90FusedMultiHeadAttentionForward:
             rows to make room. ``None`` keeps K/V in ``in_dtype``.
         :param o_scale: Multiply O by the runtime ``o_scale`` (the V descale) before its one rounding. FP8 K/V only.
         :param thd_varlen: Packed THD Q/K/V/O over dense K/V, as the D512 template serves it: ``seq_kv_lens`` is the
-            setup launch's metadata and maps, and ``s_q`` the S_q envelope. NATURAL order within each sequence.
+            setup launch's metadata and maps, and ``s_q`` the S_q envelope. Causal THD visits Q tiles in reverse order within each head.
         :param thd_origins: THD only: ``config_sm90.TemplateParams.thd_origins``, the ports whose bound ragged offsets
             place each sequence in the caller's buffers, or None for the packed layout.
         :param kv_tile: FP8 Q/K/V only: keys per KV tile, one of ``config_sm90.FP8_KV_TILES[head_dims]`` (0 keeps
@@ -2142,10 +2144,37 @@ class SM90FusedMultiHeadAttentionForward:
         )
 
     @cute.jit
+    def causal_thd_coords(self, item, meta, n_batch, live):
+        """Decode one live item shared by every lane of the warp."""
+        batch, start, end = cutlass.Int32(0), cutlass.Int32(0), live
+        if n_batch > 1:
+            # The item is live, so the last candidate ends after it even when the prefix contains empty sequences.
+            prefix = THD_WORK_PREFIX_OFF(n_batch)
+            lo, hi = cutlass.Int32(0), n_batch
+            while hi - lo > cute.arch.WARP_SIZE:
+                mid = (lo + hi) >> 1
+                if meta[prefix + mid] <= item:
+                    lo = mid
+                else:
+                    hi = mid
+            rank = cute.math.min(lo + cute.arch.lane_idx(), hi - 1)
+            left, right = meta[prefix + rank], meta[prefix + rank + 1]
+            seq = meta[THD_REMAP_OFF(n_batch) + rank]
+            lane = cutlass.Int32(cute.arch.popc(cute.arch.vote_ballot_sync(right <= item)))
+            batch = cute.arch.shuffle_sync(seq, lane)
+            start = cute.arch.shuffle_sync(left, lane)
+            end = cute.arch.shuffle_sync(right, lane)
+        tiles = (end - start) // self.heads
+        local = item - start
+        head = local // tiles
+        tile = tiles - 1 - local % tiles
+        return tile, batch, head
+
+    @cute.jit
     def work_of(self, item, schedule=None):
         """Decode work item ``item`` (0 <= item < self.items) into its record, for the persistent walk.
 
-        NATURAL numbers the items as the hardware rasterizes the one-tile grid ``(q_tiles, h_q, b)``, Q tile fastest,
+        For dense inputs, NATURAL numbers the items as the hardware rasterizes the one-tile grid ``(q_tiles, h_q, b)``, Q tile fastest,
         then head, then batch, so a persistent grid's first round is that grid's first wave; LPT and LPT_L2 decode the
         linear id kernel decodes for them. Every divisor is a compile-time constant (PREPARED_FIXED_SHAPE), so the
         divisions strength-reduce. Under the paired walk ``item`` is a walk position, decoded through its unit
@@ -2157,10 +2186,13 @@ class SM90FusedMultiHeadAttentionForward:
             tile, group = walk_item(item, walk_unit(item, cta, self.walk), self.walk)
             return self.work_record(tile, group % self.heads, group // self.heads)
         if cutlass.const_expr(self.thd_varlen):
-            meta, n_batch, _ = schedule
-            tile, batch, head = thd_decode_unit_prefix(
-                cutlass.make_array_view(meta), n_batch, item, cutlass.Int32(self.heads), cutlass.Int32(self.Q_TILE), self.mask_flags & MASK_CAUSAL != 0
-            )
+            meta, n_batch, live = schedule
+            if cutlass.const_expr(self.mask_flags & MASK_CAUSAL):
+                tile, batch, head = self.causal_thd_coords(item, meta, n_batch, live)
+            else:
+                tile, batch, head = thd_decode_unit_prefix(
+                    cutlass.make_array_view(meta), n_batch, item, cutlass.Int32(self.heads), cutlass.Int32(self.Q_TILE), False
+                )
             return self.unit_work(tile, head, batch, n_batch, None, meta)
         tile = item % self.q_tiles
         if cutlass.const_expr(self.sched_policy == SCHED_NATURAL and self.q_tiles == 1 and self.mask_flags & MASK_CAUSAL):
