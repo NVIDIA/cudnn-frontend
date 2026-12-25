@@ -1213,6 +1213,7 @@ def thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> 
         and (
             not facts.shape_overrides
             or (facts.max_total_seq_len_q is not None and 0 < facts.max_total_seq_len_q <= facts.b * facts.s_q)
+            or (unbounded_override_split(facts) and device_split_domain(capabilities, facts))
             # D576 partials retain the native binder's B*S_q capacity clamp
             # when the graph omits the optional tighter total-Q bound.
             or ((facts.d_qk, facts.d_v) == SM100_NATIVE_D576_SHAPE and facts.max_total_seq_len_q is None and facts.b * facts.s_q > 0)
@@ -2320,6 +2321,17 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return (
             "SPLIT_KV_RUNTIME=1 (the split count chosen on the device) is served by the SM100/SM103 half single-Q D128 THD split, "
             "with SPLIT_KV > 1 marking the split path"
+        )
+    if (
+        knobs is not None
+        and (knobs.split_kv or 1) > 1
+        and not knobs.split_kv_runtime
+        and unbounded_override_split(facts)
+        and device_split_domain(capabilities, facts)
+    ):
+        return (
+            "a THD split under shape overrides without max_total_seq_len_q reserves a fixed partial budget, "
+            "so it runs the device-chosen count (SPLIT_KV_RUNTIME=1)"
         )
     if knobs is not None and knobs.kv_chunk_split and not capabilities.batch_invariant:
         return "KV_CHUNK_SPLIT (an absolute KV chunk split) is a placement of the batch-invariant rows; this engine has no such form"
@@ -6160,9 +6172,25 @@ def _thd_offsets_unread(facts, api, samples_offsets):
     return not (all(origin is None for origin in graph_origin_specs(facts)) or _thd_offsets_are_cu_seq_lens(facts))
 
 
+def unbounded_override_split(facts) -> bool:
+    """A nonpaged half THD graph under shape overrides with no total-Q bound: its declared B x S_q bounds no partial workspace,
+    so a split reserves a fixed row budget, and a launch whose bound Q tokens leave fewer than two partials of it runs the
+    plan's unsplit sibling instead (one prepared call; the binder picks by the bound tokens)."""
+    return (
+        facts.thd
+        and not facts.has_paged_kv
+        and facts.shape_overrides
+        and facts.max_total_seq_len_q is None
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
+        and not (facts.is_fp8 or facts.is_mxfp8)
+        and getattr(cudnn._pybind_module._SdpaThdBinder, "supports_unsplit_sibling", False)
+    )
+
+
 def device_split_domain(capabilities, facts) -> bool:
-    """SPLIT_KV_RUNTIME's graphs (SM100 / SM103 paged D128 THD, not batch-invariant, no K/V side scales): the kernel picks the
-    split count per launch. NVFP4 and per-key-scale K/V keep a compile-time count (the runtime-count host binds no scale pointers)."""
+    """SPLIT_KV_RUNTIME's graphs (SM100 / SM103 D128 THD, paged or :func:`unbounded_override_split`, not batch-invariant, no
+    K/V side scales): the kernel picks the split count per launch. NVFP4 and per-key-scale K/V keep a compile-time count (the
+    runtime-count host binds no scale pointers)."""
     from .heuristics import SM100_PAGED_D128_WIDE_CCS
 
     d128 = (facts.d_qk, facts.d_v) == (128, 128)
@@ -6171,7 +6199,7 @@ def device_split_domain(capabilities, facts) -> bool:
         and not capabilities.batch_invariant
         and facts.device_cc in SM100_PAGED_D128_WIDE_CCS
         and facts.thd
-        and facts.has_paged_kv
+        and (facts.has_paged_kv or unbounded_override_split(facts))
         and not _thd_decode_leg(capabilities, facts)
         and d128
         and facts.kv_block_descale_k_t is None
@@ -6398,6 +6426,8 @@ def lower_dsl_prefill(
     api._selected_kernel = selected_kernel
     # Per-key K / V scales are bound by the graph's side-scale binding; the SM90 stand-alone execute() has no operand for them.
     api._graph_binds_kv_scale_th = bool(facts.kv_descale_token_head)
+    # The plan's count-1 launches run its unsplit sibling (attached below), so the partials keep a fixed row budget.
+    api._unsplit_sibling = bool(knobs is not None and knobs.split_kv_runtime and unbounded_override_split(facts))
     if facts.thd and lowering_row_name in SM80_KERNEL_ROWS:
         # Graph carriers expose raw storage; the declaration owns the sink's
         # head pitch, independently of the carrier's observed dimensions.
@@ -7013,6 +7043,17 @@ def lower_dsl_prefill(
                 kv_descale=kv_descale,
                 kv_block_scales=kv_block_scales,
             )
+            if api._unsplit_sibling:
+                # A launch whose bound Q tokens leave fewer than two partials of the row budget runs this unsplit plan in
+                # the same prepared call; it uses the workspace prefix the split plan also lays out first.
+                from .heuristics import unsplit_sibling
+
+                sibling_spec, sibling_knobs = unsplit_sibling(facts)
+                sibling = sibling_spec.lower(sibling_spec, facts, sibling_knobs)
+                if sibling.prepared is None or sibling.workspace_bytes > _execute.workspace_bytes:
+                    raise NotImplementedError("the unsplit sibling needs a prepared launch within the split plan's workspace")
+                _execute.prepared.spec.native.set_unsplit_sibling(sibling.prepared.spec.native)
+                _execute.unsplit_sibling = sibling
         elif getattr(api, "_dense_spec", None) is not None:
             # Dense plans, and the decode tile's ragged-Q leg (a dense split
             # launch whose Q / O / Stats rows come from the bound ragged offsets).

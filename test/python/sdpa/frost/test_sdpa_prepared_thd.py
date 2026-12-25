@@ -123,6 +123,8 @@ def _thd_graph(
     independent_o_offsets=False,
     explicit_engine=None,
     max_total_seq_len_q=None,
+    declare_totals=True,
+    explicit_plan=None,
 ):
     """A THD bf16 graph the way FlashInfer declares it: BHSD dims with ragged offsets, cu_seq_len
     lengths, token-major Stats. ``ragged_batch_stride`` mimics FlashInfer's small declared batch
@@ -164,8 +166,7 @@ def _thd_graph(
         use_padding_mask=True,
         cu_seq_len_q=t_cu_q,
         cu_seq_len_kv=t_cu_kv,
-        max_total_seq_len_q=b * ql if max_total_seq_len_q is None else max_total_seq_len_q,
-        max_total_seq_len_kv=b * kl,
+        **(dict(max_total_seq_len_q=b * ql if max_total_seq_len_q is None else max_total_seq_len_q, max_total_seq_len_kv=b * kl) if declare_totals else {}),
     )
     to.set_output(True).set_dim([b, hq, ql, d]).set_stride([q_bs, d, hq * d, 1]).set_ragged_offset(off_o)
     ts.set_output(True).set_dim([b, hq, ql, 1]).set_stride([ql * hq, 1, hq, 1]).set_data_type(cudnn.data_type.FLOAT)
@@ -186,7 +187,7 @@ def _thd_graph(
     else:
         names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
         want = half_engine_names(arch)
-        g.select_plan(next(i for i, n in enumerate(names) if _is_plan_for(n, want)))
+        g.select_plan(next(i for i, n in enumerate(names) if _is_plan_for(n, want) and (explicit_plan is None or explicit_plan(n))))
     g.check_support()
     g.build_plans()
     tensors = dict(q=tq, k=tk, v=tv, o=to, stats=ts, cu_q=t_cu_q, cu_kv=t_cu_kv, off_q=off_q, off_kv=off_kv, off_lse=off_lse)
@@ -237,7 +238,7 @@ def _pack(t, bufs):
     }
 
 
-def _reference(bufs, b, ql, kl, hq, hk, d, causal=True):
+def _reference(bufs, b, ql, kl, hq, hk, d, causal=True, bottom_right=False):
     """fp32 causal (or full) attention per sequence with GQA broadcast; returns O (T, H, D) and LSE (T, H)."""
     q, k, v = bufs["q"].float(), bufs["k"].float(), bufs["v"].float()
     o = torch.empty(b * ql, hq, d, device=DEV)
@@ -248,10 +249,10 @@ def _reference(bufs, b, ql, kl, hq, hk, d, causal=True):
         ki = k[i * kl : (i + 1) * kl].transpose(0, 1).repeat_interleave(g, 0)
         vi = v[i * kl : (i + 1) * kl].transpose(0, 1).repeat_interleave(g, 0)
         s = qi @ ki.transpose(1, 2) / math.sqrt(d)
-        if causal:  # use_causal_mask: top-left aligned diagonal
+        if causal:  # top-left aligned diagonal, or bottom-right (shifted by kl - ql)
             row = torch.arange(ql, device=DEV).view(-1, 1)
             col = torch.arange(kl, device=DEV).view(1, -1)
-            s = s.masked_fill(col > row, float("-inf"))
+            s = s.masked_fill(col > row + (kl - ql if bottom_right else 0), float("-inf"))
         lse[i * ql : (i + 1) * ql] = torch.logsumexp(s, dim=-1).transpose(0, 1)
         o[i * ql : (i + 1) * ql] = (torch.softmax(s, dim=-1) @ vi).transpose(0, 1)
     return o, lse
@@ -893,6 +894,49 @@ def test_bounded_override_through_graph_execute():
         assert len(rec.frames) == n_before and (odd["lse"] == 7.0).all()
     finally:
         rec.restore()
+
+
+def _override_execute(g, t, live, b, ql, kl, hq, hk, d):
+    uids = [t[n].get_uid() for n in ("q", "k", "v", "o", "stats", "cu_q", "cu_kv", "off_q", "off_kv", "off_lse")]
+    shapes = [[b, hq, ql, d], [b, hk, kl, d], [b, hk, kl, d], [b, hq, ql, d], [b, hq, ql, 1]] + [[b + 1, 1, 1, 1]] * 5
+    strides = [[ql * hq * d, d, hq * d, 1], [kl * hk * d, d, hk * d, 1], [kl * hk * d, d, hk * d, 1], [ql * hq * d, d, hq * d, 1], [ql * hq, 1, hq, 1]]
+    ws = torch.empty(max(g.get_workspace_size(), 1), device=DEV, dtype=torch.uint8)
+    g.execute(_pack(t, live), ws, override_uids=uids, override_shapes=shapes, override_strides=strides + [[1, 1, 1, 1]] * 5)
+    torch.cuda.synchronize()
+
+
+@requires_pre_rubin_blackwell
+@requires_dsl
+def test_unbounded_override_declaration_splits_short_q_and_runs_long_prefill_on_its_unsplit_sibling():
+    """FlashInfer's default override declaration (4096 sequences, no total-Q bound): the device split leads and serves a
+    short-Q batch; a live prefill too large for two partials of its fixed row budget runs the plan's unsplit sibling in the
+    same execute, bitwise equal to a graph that runs the first unsplit plan."""
+    B, SQ, SKV, hq, hk, d = 4096, 128, 65536, 32, 8, 128
+    kw = dict(override_enabled=True, bottom_right=True, declare_totals=False)
+    g, t = _thd_graph(B, SQ, SKV, hq, hk, d, **kw)
+    name = g.get_plan_name_at_index(g._plan_index)
+    assert _is_plan_for(name, "sdpa_fwd_sm100_d128_single_q") and "SPLIT_KV_RUNTIME=1" in name, name
+    b, ql, kl = 1, 16, 8192
+    short = _buffers(b, ql, kl, hq, hk, d, seed=21)
+    _override_execute(g, t, short, b, ql, kl, hq, hk, d)
+    o_ref, lse_ref = _reference(short, b, ql, kl, hq, hk, d, bottom_right=True)
+    torch.testing.assert_close(short["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(short["lse"], lse_ref, atol=1e-3, rtol=1e-3)
+    # 4096 bound Q tokens leave no two partials of the row budget (3 x SMs x 128 rows per 8 packed heads; 1776 on 148 SMs).
+    b, ql, kl = 2, 2048, 2048
+    runs = []
+    for pinned in (False, True):
+        graph, tensors = g, t
+        if pinned:
+            graph, tensors = _thd_graph(B, SQ, SKV, hq, hk, d, **kw, explicit_plan=lambda n: "SPLIT_KV_RUNTIME" not in n)
+            assert "SPLIT_KV=1," in graph.get_plan_name_at_index(graph._plan_index)
+        long = _buffers(b, ql, kl, hq, hk, d, seed=22)
+        _override_execute(graph, tensors, long, b, ql, kl, hq, hk, d)
+        runs.append(long)
+    o_ref, lse_ref = _reference(runs[0], b, ql, kl, hq, hk, d, bottom_right=True)
+    torch.testing.assert_close(runs[0]["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
+    assert torch.equal(runs[0]["o"].view(torch.int16), runs[1]["o"].view(torch.int16))
+    assert torch.equal(runs[0]["lse"].view(torch.int32), runs[1]["lse"].view(torch.int32))
 
 
 @requires_pre_rubin_blackwell
