@@ -17,7 +17,7 @@ from cudnn.sdpa.fwd.config_sm100 import CfgD512, cga_ctas
 from cudnn.sdpa.fwd.engines import ENGINE_SPECS, device_split_domain, effective_cgas, mismatch, sm100_legacy_policy_spec, unbounded_override_split
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.host_only(100)]
 # Geometry-model tests exercise the shared union policy. Public exact-head
 # admission belongs to the explicit owners, covered by their record tests.
 SPEC = sm100_legacy_policy_spec()

@@ -191,7 +191,8 @@ class LaGraphFacts:
     batch_invariant: bool = False
     call_invariant: bool = False  # a token's bytes do not depend on the call around it (GDP sets it)
     has_open_chunk: bool = False  # the open_chunk operand: the pool rows are slots (GDP)
-    has_positions: bool = False  # the positions operand of the slots
+    has_positions: bool = False  # the positions operand of the slots, or of a span call (GDP)
+    has_open_piece: bool = False  # the open_piece operand of a span call (GDP)
     has_num_accepted_tokens: bool = False  # the accepted counts of a window call on the slots (GDP)
     num_accepted_tokens_dtype: Optional[object] = None
     slot_ports: tuple = ()  # (port, dtype, dims) of open_chunk, positions, num_accepted_tokens and the state pool, as declared
@@ -559,6 +560,7 @@ def analyze(graph: "cudnn.pygraph") -> Optional[LaGraphFacts]:
         call_invariant=bool(params.get("call_invariant", False)),
         has_open_chunk="open_chunk" in ins,
         has_positions="positions" in ins,
+        has_open_piece="open_piece" in ins,
         has_num_accepted_tokens="num_accepted_tokens" in ins,
         num_accepted_tokens_dtype=in_dt.get("num_accepted_tokens"),
         slot_ports=tuple(

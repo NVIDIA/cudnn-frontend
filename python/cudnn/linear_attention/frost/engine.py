@@ -13,7 +13,7 @@ from cudnn.engines.base import CompiledPlan, bind_ports
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace
 
-from .common.gdp_slot import SLOT_OVERRIDES, slot_call_refusal
+from .common.gdp_slot import SLOT_OVERRIDES, SPAN_OVERRIDES, slot_call_refusal, span_checked
 
 DTYPE_NAMES = {code_bits: name for name, code_bits in buffers.DTYPES.items()}
 
@@ -274,7 +274,7 @@ class FrostLaPlan(CompiledPlan):
         self.tma_indices = []
         self.indices = None
         self.context_size = int(getattr(compiled, "context_size", 0))
-        self.slot_bindings = None  # (port, declared dims, declared dtype) of a plan on open_chunk slots
+        self.slot_bindings = None  # (port, declared dims, declared dtype) of a plan on open_chunk slots or of a span plan
         self.check_producers = getattr(compiled, "check_producers", None)
 
     def get_workspace_size(self) -> int:
@@ -298,17 +298,19 @@ class FrostLaPlan(CompiledPlan):
             tma_ports = getattr(self.compiled, "tma_ports", frozenset())
             self.tma_indices = [slot for direction in (slots.inputs, slots.outputs) for port, slot in direction.items() if port in tma_ports]
             self.compiled.bind(names)
-            if getattr(self.compiled, "open_chunk", False):
+            if getattr(self.compiled, "open_chunk", False) or getattr(self.compiled, "span", False):
                 self.slot_bindings = [(name, *self.compiled.slot_geometry.get(name, ((), None))) for name in names]
             self.ports = ports  # last: a concurrent execute reads the fields above once this is set
-        if self.slot_bindings is not None:
-            if variant_pack.overridden:
-                raise ValueError(f"{self.compiled.plan_name}: {SLOT_OVERRIDES}")
+        span = self.slot_bindings is not None and getattr(self.compiled, "span", False)
+        if self.slot_bindings is not None and variant_pack.overridden:
+            raise ValueError(f"{self.compiled.plan_name}: {SPAN_OVERRIDES if span else SLOT_OVERRIDES}")
+        if self.slot_bindings is not None and not (span and span_checked.on):  # the op's span call was held by check_span
             facts = variant_pack.native._facts_as(self.indices, operand_facts, DTYPE_NAMES)  # read every call, nothing kept
             described = variant_pack.graph_described  # empty unless the pack read an operand as its declaration
             if described:
                 described = [binding[0] for binding, slot in zip(self.slot_bindings, self.indices) if slot in described]
-            refusal = slot_call_refusal(facts, self.slot_bindings, self.compiled.device, self.compiled.slot_bytes, described)
+            size = 0 if span else self.compiled.slot_bytes
+            refusal = slot_call_refusal(facts, self.slot_bindings, self.compiled.device, size, described, "span" if span else "slot")
             if refusal:
                 raise ValueError(f"{self.compiled.plan_name}: {refusal}")
         ok, offender = variant_pack.all_dense_layout()

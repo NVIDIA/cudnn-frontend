@@ -18,6 +18,7 @@ import torch
 import cudnn
 from cudnn.cpp_launcher import cpp_launched
 
+from ..frost.common.gdp_slot import forward_operand_refusal, span_checked
 from ..graph_analyzer import DEFAULT_QK_L2NORM_EPS, qk_l2norm_eps_error
 from .common import (
     check_composed_state,
@@ -34,7 +35,8 @@ from .common import (
     summary_setup_context,
     torch_dtype_to_cudnn,
 )
-from .gdp_open_chunk import WINDOW_LONG_ROWS, check_accepted, check_open_chunk, device_positions, open_chunk_size, window_limit
+from .gdp_open_chunk import OPEN_PIECE_ROWS, WINDOW_LONG_ROWS, check_accepted, check_open_chunk, check_span, device_positions, open_chunk_size
+from .gdp_open_chunk import span_positions, window_limit
 from .gdp_train_states import OPERAND_NAMES, check_train_states, refuse_train_states_flags, train_state_rows, train_state_slots
 
 # ---------------------------------------------------------------------------
@@ -106,6 +108,7 @@ def make_fprop_cache_key(
     call_invariant=False,
     open_chunk_shape=None,
     positions_dtype=None,
+    open_piece=False,
     train_states_rows=None,
     window=False,
 ):
@@ -150,6 +153,7 @@ def make_fprop_cache_key(
         bool(call_invariant),
         open_chunk_shape,
         positions_dtype,
+        bool(open_piece),
         train_states_rows,
         bool(window),
     )
@@ -254,6 +258,38 @@ def check_gdp_rows(op_name, total, num_householder, k, v, beta, g, dO=None) -> N
             raise ValueError(f"{op_name}: {name} must be rank {expanded_rank} (expanded rows) or rank {expanded_rank + 1} (token-major), got rank {t.dim()}")
 
 
+KIND_NAMES = {
+    torch.bfloat16: "BFLOAT16",
+    torch.float16: "HALF",
+    torch.float32: "FLOAT",
+    torch.int32: "INT32",
+    torch.int64: "INT64",
+    torch.float8_e4m3fn: "FP8_E4M3",
+    torch.float8_e5m2: "FP8_E5M2",
+}
+
+
+HELD_OPERANDS = set()  # element types and extents the rule passed: a repeated call pays one lookup
+
+
+def check_declared_extents(steps, q, k, v, g, beta, cu_seqlens, a_log=None, dt_bias=None, initial_state=None, state_indices=None) -> None:
+    """The forward graph declares every operand by q, v and ``cu_seqlens`` and the kernels index it by that declaration:
+    the operands of a call are held to the rule a graph's declarations are held to (``forward_operand_refusal``), and
+    one of another element type or extent is refused."""
+    operands = (q, k, v, g, beta, cu_seqlens, a_log, dt_bias, initial_state, state_indices)
+    seen = (steps, *[t is not None and (t.dtype, t.shape) for t in operands])
+    if seen in HELD_OPERANDS:
+        return
+    names = ("q", "k", "v", "g", "beta", "cu_seqlens", "a_log", "dt_bias", "initial_state", "state_indices")
+    ports = {name: (KIND_NAMES.get(t.dtype, t.dtype), t.shape) for name, t in zip(names, operands) if t is not None}
+    refusal = forward_operand_refusal(ports, steps)
+    if refusal:
+        raise refusal[0](f"gated_delta_product: {refusal[1]}")
+    if len(HELD_OPERANDS) >= 4096:
+        HELD_OPERANDS.clear()
+    HELD_OPERANDS.add(seen)
+
+
 def check_tma_strides(op_name, name, t) -> None:
     """The kernels fetch k / v through TMA: a stride-1 innermost dim, every other stride a multiple of 16 bytes and a
     16-byte aligned base (a joint projection's column slice satisfies this when its offset and width are multiples of 8
@@ -311,6 +347,7 @@ def build_fprop_graph(
     call_invariant=False,
     open_chunk_shape=None,
     positions_dtype=None,
+    open_piece=False,
     train_states_rows=None,
     window=False,
 ):
@@ -336,6 +373,10 @@ def build_fprop_graph(
         pool_ports["positions"] = graph.tensor([N], data_type=positions_dtype, name="positions")
         if window:
             pool_ports["num_accepted_tokens"] = graph.tensor([N], data_type=cudnn.data_type.INT32, name="num_accepted_tokens")
+    elif positions_dtype is not None:
+        pool_ports["positions"] = graph.tensor([N], data_type=positions_dtype, name="positions")
+    if open_piece:
+        pool_ports["open_piece"] = graph.tensor([N, HO, OPEN_PIECE_ROWS, K], data_type=cudnn.data_type.FLOAT, name="open_piece")
     if train_states_rows is not None:
         pool_ports["train_states"] = graph.tensor([train_states_rows, HO, V, K], data_type=cudnn.data_type.FLOAT, name="train_states")
     composed_ports = {}
@@ -394,6 +435,7 @@ def build_fprop_graph(
         state_indices=state_indices_t,
         open_chunk=pool_ports.get("open_chunk"),
         positions=pool_ports.get("positions"),
+        open_piece=pool_ports.get("open_piece"),
         num_accepted_tokens=pool_ports.get("num_accepted_tokens"),
         train_states=pool_ports.get("train_states"),
         a_log=a_log_t,
@@ -448,6 +490,7 @@ def run_gdp_fwd(
     output: Optional[torch.Tensor] = None,
     train_states: Optional[torch.Tensor] = None,
     num_accepted_tokens: Optional[torch.Tensor] = None,
+    open_piece: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal GDP forward over a cached single-node GDP pygraph in THD layout.
 
@@ -554,17 +597,28 @@ def run_gdp_fwd(
         ("dt_bias", dt_bias),
         ("open_chunk", open_chunk),
         ("positions", positions),
+        ("open_piece", open_piece),
         ("num_accepted_tokens", num_accepted_tokens),
     ):
         if tensor is not None and not isinstance(tensor, torch.Tensor):
             raise TypeError(f"gated_delta_product: {tensor_name} must be a torch.Tensor, got {type(tensor).__name__}")
         if tensor is not None and tensor.device != device:
             raise ValueError(f"gated_delta_product: {tensor_name} must be on q's device ({device}); got {tensor.device}")
+    check_declared_extents(n, q, k, v, g, beta, cu_seqlens, a_log, dt_bias, initial_state, state_indices)
+    if open_piece is not None and num_accepted_tokens is not None:
+        raise ValueError("gated_delta_product: open_piece cannot combine with num_accepted_tokens, the counts of a window call on open_chunk slots")
     if num_accepted_tokens is not None:
         check_accepted(num_accepted_tokens, open_chunk, state_indices)
     if open_chunk is not None:
         others = (("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias), ("num_accepted_tokens", num_accepted_tokens))
-        check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, n, use_qk_l2norm_in_kernel, others)
+        check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, n, use_qk_l2norm_in_kernel, others, given)
+    elif positions is not None:
+        others = (("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias), ("output", output))
+        check_span(open_piece, positions, q, k, v, g, beta, initial_state, state_indices, N, n, use_qk_l2norm_in_kernel, others, given)
+        if not call_invariant or final_state_out is None:
+            raise ValueError("gated_delta_product: a span call (positions without open_chunk) requires call_invariant and writes initial_state in place")
+    elif open_piece is not None:
+        raise ValueError("gated_delta_product: open_piece is the carry of a span call, so positions are required")
     if train_states is not None:
         if not call_invariant or initial_state is not None:
             raise ValueError("gated_delta_product: train_states is written by a stateless call_invariant call from the zero state (no initial_state)")
@@ -637,7 +691,8 @@ def run_gdp_fwd(
         qk_l2norm_eps=eps,
         call_invariant=bool(call_invariant),
         open_chunk_shape=tuple(open_chunk.shape) if open_chunk is not None else None,
-        positions_dtype=positions.dtype if open_chunk is not None else None,
+        positions_dtype=positions.dtype if positions is not None else None,
+        open_piece=open_piece is not None,
         window=num_accepted_tokens is not None,
         train_states_rows=int(train_states.shape[0]) if train_states is not None else None,
     ) + (family_slots(k, n, 3), family_slots(v, n, 3), family_slots(beta, n, 2), has_context, bool(output_context))
@@ -681,7 +736,8 @@ def run_gdp_fwd(
             qk_l2norm_eps=eps,
             call_invariant=bool(call_invariant),
             open_chunk_shape=tuple(open_chunk.shape) if open_chunk is not None else None,
-            positions_dtype=torch_dtype_to_cudnn(positions.dtype) if open_chunk is not None else None,
+            positions_dtype=torch_dtype_to_cudnn(positions.dtype) if positions is not None else None,
+            open_piece=open_piece is not None,
             window=num_accepted_tokens is not None,
             train_states_rows=int(train_states.shape[0]) if train_states is not None else None,
         )
@@ -718,6 +774,9 @@ def run_gdp_fwd(
         variant_pack[t["positions"]] = positions
         if num_accepted_tokens is not None:
             variant_pack[t["num_accepted_tokens"]] = num_accepted_tokens
+    elif positions is not None:
+        variant_pack[t["positions"]] = positions
+        variant_pack[t["open_piece"]] = open_piece
     if train_states is not None:
         variant_pack[t["train_states"]] = train_states
     if composed_rows:
@@ -745,7 +804,11 @@ def run_gdp_fwd(
     context_out = torch.empty(graph.get_context_size() if output_context else 0, dtype=torch.uint8, device=device)
     if train_states is not None:
         _train_phase.at = "launch"
-    execute_graph(graph, variant_pack, workspace, handle, context_out if context_out.numel() else context)
+    span_checked.on = open_piece is not None  # check_span held this call's operands
+    try:
+        execute_graph(graph, variant_pack, workspace, handle, context_out if context_out.numel() else context)
+    finally:
+        span_checked.on = False
     return o, final_state, state_checkpoints, composed, context_out
 
 
@@ -829,7 +892,7 @@ def gdp_fwd(
     )
 
 
-@torch.library.custom_op("cudnn::gated_delta_product_fwd_overwrite_state", mutates_args=("initial_state", "open_chunk"))
+@torch.library.custom_op("cudnn::gated_delta_product_fwd_overwrite_state", mutates_args=("initial_state", "open_chunk", "open_piece"))
 def gdp_fwd_overwrite_state(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -860,11 +923,13 @@ def gdp_fwd_overwrite_state(
     open_chunk: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     num_accepted_tokens: Optional[torch.Tensor] = None,
+    open_piece: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """GDP forward whose final state overwrites ``initial_state``, the rows ``state_indices`` names when that int32 or int64 ``[N]``
     table addresses a state pool.  The engine runs the chain or the uncut schedule and
     never the split-K cut, so the state a sequence reads at its first chunk is the one it writes at its last.  With
-    ``open_chunk`` and ``positions`` the pool rows are slots (:func:`gated_delta_product`) and the buffer is written too.
+    ``open_chunk`` and ``positions`` the pool rows are slots (:func:`gated_delta_product`) and the buffer is written too;
+    with ``positions`` and ``open_piece`` the call is a span call and ``open_piece`` is written too.
     Inference only: a mutating op registers no autograd formula.  Returns ``(o, state_checkpoints)``."""
     o, _, state_checkpoints, _, _ = run_gdp_fwd(
         q=q,
@@ -897,6 +962,7 @@ def gdp_fwd_overwrite_state(
         open_chunk=open_chunk,
         positions=positions,
         num_accepted_tokens=num_accepted_tokens,
+        open_piece=open_piece,
     )
     return o, state_checkpoints
 
@@ -1091,6 +1157,7 @@ def gdp_fwd_overwrite_state_fake(
     open_chunk=None,
     positions=None,
     num_accepted_tokens=None,
+    open_piece=None,
 ):
     o, _, state_checkpoints, _, _ = gdp_fwd_fake(
         q=q,
@@ -1883,6 +1950,7 @@ def gated_delta_product(
     positions=None,
     train_states: Optional[torch.Tensor] = None,
     num_accepted_tokens: Optional[torch.Tensor] = None,
+    open_piece: Optional[torch.Tensor] = None,
 ):
     """Gated DeltaProduct (GDP) linear attention.
 
@@ -2011,7 +2079,8 @@ def gated_delta_product(
             call on it returning NaN, until a call at position ``0`` restarts it.  A position on the device that is
             negative or would take the sequence past the slot's token range, a ``state_indices`` entry outside the pool, and two
             sequences of one call that name one slot (both of them) are refused the same way.  The state row of an
-            invalid slot is unspecified.
+            invalid slot is unspecified.  Without ``open_chunk`` (a span call, with ``open_piece``): the token of its
+            sequence that each sequence of the call starts at, a multiple of 64.
         num_accepted_tokens: with ``open_chunk``, makes the call a window call of speculative decoding: an int32
             ``[N]`` tensor on the device, as in the fused GDN verify step.  A window call brings each sequence its
             next token and drafts behind it, and the slot's next window call names in ``num_accepted_tokens[i]`` how
@@ -2042,6 +2111,21 @@ def gated_delta_product(
             ``checkpoint_every_n_tokens=192`` with ``call_invariant=False``.  Forward only: an operand that requires
             grad while grad is enabled is refused (``NotImplementedError``); a wrong dtype is a ``TypeError``, a wrong
             shape, device, alignment, row count or an overlap a ``ValueError``.
+        open_piece: with ``call_invariant`` and ``positions`` and without ``open_chunk``, the call is a span call: each
+            of its sequences is a run of one longer sequence's tokens that starts at a 64-token block boundary of it,
+            as one rank of a context-parallel run holds it.  ``initial_state`` is then fp32 ``[N, HO, V, K]``, one row
+            per sequence of the call: the state at the span's start (the caller's initial state at position ``0``), and
+            it is written in place with the state at the span's last 64-token boundary.  ``open_piece`` is the
+            caller-owned fp32 ``[N, HO, 256, K]`` buffer beside it, read for a span that starts at or past token
+            8192 and written in place: per head the state at the start of the open piece of the schedule
+            ``call_invariant`` cuts long sequences by (64 rows) and the piece's two summaries at that boundary (64
+            and 128 rows), the bytes of the long region of an ``open_chunk`` slot.  Spans cut at multiples of 64 and
+            run in order, each from the rows the span in front of it left, return the bytes of the one call over
+            the whole sequence, and the rows a span leaves are the pool row and the long region a slot holds after
+            a prefill of the same tokens.  A position that is negative, not a multiple of 64 or past the token
+            range raises when passed on the host; on the device that sequence's rows of ``O`` are NaN and so are its
+            ``initial_state`` and ``open_piece`` rows (the span behind it then returns NaN).  Forward only; it cannot combine with
+            ``num_accepted_tokens`` or ``train_states``.  Returns ``(o, initial_state)``.
 
     ``preceding_state_update`` / ``preceding_transition`` (context parallelism) and the fourth output
     ``composed_initial_state`` they add follow :func:`gated_delta_net` as well, and so do ``context`` (the forward
@@ -2066,6 +2150,8 @@ def gated_delta_product(
             raise ValueError("gated_delta_product: train_states cannot combine with checkpoint_every_n_tokens, a context or context-parallel summaries")
         if positions is not None or checkpoint_dtype is not None or checkpoint_after_block:
             raise ValueError("gated_delta_product: train_states cannot combine with positions, checkpoint_dtype or checkpoint_after_block")
+        if open_piece is not None:
+            raise ValueError("gated_delta_product: train_states cannot combine with open_piece, the carry of a span call")
         if num_accepted_tokens is not None:
             raise ValueError("gated_delta_product: train_states cannot combine with num_accepted_tokens, the counts of a window call on open_chunk slots")
         tensors = (q, k, v, g, beta, cu_seqlens, a_log, dt_bias)
@@ -2103,13 +2189,21 @@ def gated_delta_product(
         return torch.ops.cudnn.gated_delta_product_fwd_train_states(q, k, v, g, beta, cu_seqlens, steps, scale, train_states, **options)
     if state_indices is not None and initial_state is None:
         raise ValueError("gated_delta_product: state_indices selects rows of the initial_state pool, so initial_state is required")
-    if positions is not None and open_chunk is None:
-        raise ValueError("gated_delta_product: positions are the token counts of open_chunk slots, so open_chunk is required")
+    span = positions is not None and open_chunk is None
+    if open_piece is not None and not span:
+        raise ValueError("gated_delta_product: open_piece is the carry of a span call: it requires positions and cannot combine with open_chunk")
+    if span and (open_piece is None or initial_state is None or state_indices is not None or not call_invariant):
+        raise ValueError(
+            "gated_delta_product: positions without open_chunk make a span call, which requires call_invariant, open_piece and one initial_state row per "
+            "sequence (no state_indices)"
+        )
+    if open_piece is not None and num_accepted_tokens is not None:
+        raise ValueError("gated_delta_product: open_piece cannot combine with num_accepted_tokens, the counts of a window call on open_chunk slots")
     if open_chunk is not None and state_indices is None:
         raise ValueError("gated_delta_product: open_chunk requires the state pool (initial_state with state_indices)")
     if num_accepted_tokens is not None:
         check_accepted(num_accepted_tokens, open_chunk, state_indices)
-    if overwrite_initial_state or state_indices is not None:
+    if overwrite_initial_state or state_indices is not None or span:
         if initial_state is None:
             raise ValueError("gated_delta_product: overwrite_initial_state requires initial_state")
         if preceding_state_update is not None or preceding_transition is not None:
@@ -2122,6 +2216,11 @@ def gated_delta_product(
                 raise ValueError(f"gated_delta_product: {WINDOW_LONG_ROWS}")
             stepped = q.dtype == torch.bfloat16 and not safe_gate and not use_beta_sigmoid_in_kernel and q.shape[1] == v.shape[-2] == k.shape[-2]
             positions = device_positions(positions, state_indices, cu_seqlens, q.shape[0], q.device, long_rows and stepped, long_rows)
+            if q.shape[0] == 0:
+                return q.new_empty(0, max(q.shape[1], v.shape[-2]), v.shape[-1]), initial_state
+        if span:
+            stepped = q.dtype == torch.bfloat16 and not safe_gate and not use_beta_sigmoid_in_kernel and q.shape[1] == v.shape[-2] == k.shape[-2]
+            positions = span_positions(positions, cu_seqlens, q.shape[0], q.device, stepped)
             if q.shape[0] == 0:
                 return q.new_empty(0, max(q.shape[1], v.shape[-2]), v.shape[-1]), initial_state
         o, state_checkpoints = torch.ops.cudnn.gated_delta_product_fwd_overwrite_state(
@@ -2146,16 +2245,17 @@ def gated_delta_product(
             checkpoint_dtype=checkpoint_dtype,
             plan_name=plan_name,
             state_indices=state_indices,
-            output_final_state=bool(output_final_state) or bool(overwrite_initial_state) or open_chunk is not None,
+            output_final_state=bool(output_final_state) or bool(overwrite_initial_state) or open_chunk is not None or span,
             context=context,
             checkpoint_after_block=bool(checkpoint_after_block),
             qk_l2norm_eps=qk_l2norm_eps,
             call_invariant=bool(call_invariant),
             open_chunk=open_chunk,
-            positions=positions if open_chunk is not None else None,
+            positions=positions if open_chunk is not None or span else None,
             num_accepted_tokens=num_accepted_tokens,
+            open_piece=open_piece,
         )
-        if open_chunk is not None:
+        if open_chunk is not None or span:
             return o, initial_state
         final_state = initial_state if (output_final_state or overwrite_initial_state) else initial_state.new_empty(0)
     else:
