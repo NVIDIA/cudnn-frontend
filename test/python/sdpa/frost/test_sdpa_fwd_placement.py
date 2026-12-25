@@ -1104,6 +1104,22 @@ def test_sm120_planned_launch_counts_the_kernel_grid():
 
 
 @pytest.mark.L0
+def test_sm120_dense_q_mtp_in_decode_rows_proposes_the_packed_split_first():
+    """SM120 paged D64 / D128 MTP whose packed rows fit the decode tile, through `propose`: a small plain launch puts FROST first
+    on the packed 64-row KV split; a cache shorter than the split's floor keeps the decode tile."""
+    for d in (64, 128):
+        mtp = dict(b=1, h_q=6, h_kv=1, s_q=4, d_qk=d, d_v=d, page_size=16, causal=True, bottom_right=True)
+        f = _sm120_dense_q(s_kv=131072, **mtp)
+        plans = heuristics.propose("A", f, _OFFERED)
+        launch = heuristics.planned_launch(f)
+        assert launch.tile_m == 64 and launch.pack_g > 1 and launch.split_kv > 1, d
+        assert not is_backend_block(plans[0]), d
+        short = _sm120_dense_q(s_kv=16, **mtp)
+        heuristics.propose("A", short, _OFFERED)
+        assert heuristics.planned_launch(short).tile_m in (16, 32), d
+
+
+@pytest.mark.L0
 def test_sm120_dense_q_placement_reads_the_proposed_plan(monkeypatch):
     """`propose` hands its own first plan to placement: the class key reads that launch rather than running `recommend` again,
     the verdict is the table entry of the plan's class, and a later proposal of another kind leaves the default lookup alone."""

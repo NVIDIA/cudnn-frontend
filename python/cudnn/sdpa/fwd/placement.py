@@ -210,7 +210,11 @@ entries wherever its first plan splits KV: plain bottom-right causal launches of
 CUDA-graph replay, dense Q over paged K/V as FlashInfer's generation call declares it, page 16 / 64, s_q 4-16, groups 5-16,
 h_kv 1-16, b 1-64, KV 2k-131k). Those `gqa_body` entries were fitted when the body had no KV split (b 1 then ran 1.5x behind the
 backend); split, 357 small launches ran 0.016-0.67 of the backend's time and 0.15 of develop's default (geomean, worst 0.96).
-Larger launches keep the unsplit plan and the entries.
+Larger launches keep the unsplit plan and the entries. The same split leads plain D64 / D128 launches whose packed rows fit the
+decode tile, up to the same number of KV heads (heuristics._sm120_paged_mtp_off_decode): over groups 2-16, S_q 2-8, h_kv 1-8,
+b 1-16 and KV 1k-131k, 672 such cells ran 0.69 of develop's default time (geomean, 0.48-1.00) and 0.01-0.55 of the backend's
+(study sm120_paged_decode_boundary_20261223, RTX PRO 6000 Server, cuDNN 9.30.0.32, page 16). One-row queries, sinks, windows, caches
+shorter than 1k and launches past that bound keep the decode tile.
 bf16 paged d128 MTP (``2 <= s_q <= 4`` under the bottom-right diagonal, packed GQA, no sink) is placed by the GQA group, ahead
 of that guard: FROST's time is flat in the group while the backend's grows with it (b 64, KV 8k, 8 KV heads: FROST 2.26-2.33 ms
 at groups 4-8, the backend 1.69 ms at group 4 and 3.17 ms at group 8). From group 4 FROST leads at any size; groups 2 / 3 lead
@@ -1072,12 +1076,12 @@ def _sm120_paged_dense_q_lead(facts) -> bool:
 
 
 def _sm120_paged_body_split_lead(spec, facts) -> bool:
-    """Whether SM120 paged D128 MTP off the decode tile runs a KV-split first plan, which leads ahead of its ``gqa_body`` entries
-    (module docstring)."""
+    """Whether SM120 paged D128 MTP off the decode tile, or D64 / D128 MTP the decode tile declines, runs a KV-split first plan,
+    which leads ahead of the class's entries (module docstring)."""
     from cudnn.sdpa import placement_table
-    from .heuristics import planned_launch
+    from .heuristics import _sm120_paged_mtp_off_decode, planned_launch
 
-    if spec.name != "sdpa_fwd_prefill_sm120" or not placement_table._sm120_paged_body(spec.name, facts):
+    if spec.name != "sdpa_fwd_prefill_sm120" or not (placement_table._sm120_paged_body(spec.name, facts) or _sm120_paged_mtp_off_decode(facts)):
         return False
     launch = planned_launch(facts)
     return launch is not None and launch.split_kv > 1

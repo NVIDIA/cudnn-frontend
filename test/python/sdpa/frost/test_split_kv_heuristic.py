@@ -1712,6 +1712,56 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
     assert fitted >= H._split_points(caps, facts, 128, 64, 1, 8)[0] > 1
 
 
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+def test_rubin_half_d128_paged_decode_split_prices_partials_on_its_own_domain(monkeypatch):
+    """cc 10.7 half d128 paged decode with dense Q (S_q <= 16, no window or sink, the timed part's SM count) prices partials with its
+    own constants; a window, THD, d64, a longer query block, another SM count or a sink keep the shared ones. In the domain a small
+    launch over a 16k cache splits past the shared model, and no split leaves a partition fewer than min_tiles KV tiles."""
+    import cudnn
+    from dataclasses import replace
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    caps = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm107_d128_multi_q").capabilities
+    facts = ga.SdpaGraphFacts(
+        b=1,
+        h_q=10,
+        h_kv=1,
+        s_q=4,
+        s_kv=16384,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.BFLOAT16,
+        causal=True,
+        bottom_right=True,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_sm_count=212,
+        device_cc=(10, 7),
+    )
+    for f in (facts, replace(facts, s_q=1, causal=False, bottom_right=False), replace(facts, s_q=H._SM107_DECODE_SPLIT_MAX_S_Q)):
+        assert H._split_model_overrides(caps, f, 128) == H._SM107_DECODE_SPLIT
+    outside = (
+        replace(facts, window_left=1024),
+        replace(facts, thd=True),
+        replace(facts, d_qk=64, d_v=64),
+        replace(facts, s_q=H._SM107_DECODE_SPLIT_MAX_S_Q + 1),
+        replace(facts, device_sm_count=208),
+        replace(facts, has_sink=True),
+    )
+    for f in outside:
+        assert H._split_model_overrides(caps, f, 128) != H._SM107_DECODE_SPLIT, f
+    shapes = [replace(facts, b=b, s_kv=s_kv) for b in (1, 2, 4, 8) for s_kv in (4096, 8192, 16384, 65536, 131072)]
+    fitted = {f: H._split_points(caps, f, 128, 128, 1, 10)[0] or 1 for f in shapes}
+    assert all(H._ceil_div(f.s_kv, 128) // s >= H._SM107_DECODE_SPLIT["min_tiles"] for f, s in fitted.items() if s > 1)
+    monkeypatch.setattr(H, "_split_model_overrides", lambda *a, **k: {})
+    shared = {f: H._split_points(caps, f, 128, 128, 1, 10)[0] or 1 for f in shapes}
+    assert fitted[facts] > shared[facts] > 1, "a small launch over a 16k cache splits past the shared model's choice"
+
+
 def _fp8_paged_d64_decode(device_cc=(10, 0), b=2, h_q=8, h_kv=2, s_q=1, s_kv=65536, window=None, sink=False, page=64, sm=B200_SMS, **kw):
     """Facts of a paged per-tensor FP8 D64 decode graph, spelled as the swap-AB split study (f12_sm100_fp8_d64_swap_split) timed it."""
     import cudnn
