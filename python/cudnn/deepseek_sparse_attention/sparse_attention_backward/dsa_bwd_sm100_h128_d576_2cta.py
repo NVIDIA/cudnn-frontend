@@ -2772,7 +2772,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         """Whether a separate launch computes every query's O*dO before the main waves.
 
         Two-tile top-k 128 queries would put the O read and reduction on the
-        first tile's dS, so deterministic H128 top-k 128 plans read the folded
+        first tile's dS, so deterministic H96/H128 top-k 128 plans read the folded
         value like the LSE; so do the conflict-rank plans the interface selects
         (``odo_precompute``: KV extents whose gathers stay L2-resident).
         """
@@ -6111,7 +6111,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministic(TwoCTADeterminis
 
 
 class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankShardReduction, FlashAttentionDSABackwardSm100H128D576TwoCTADeterministic):
-    """Deterministic H128 D576 two-CTA arithmetic with conflict-rank dKV records.
+    """Deterministic H96/H128 D576 two-CTA arithmetic with conflict-rank dKV records.
 
     Each record (``rank_record`` = ``rank_d576_record(K)`` FP32 values, set in
     ``__init__``) holds 512 core values and the D64 dK tail. Top-k widths above
@@ -6505,8 +6505,9 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
         Thread ``u < 128`` of a row owns core columns ``4 u + v``; thread
         ``128 + l`` owns tail columns ``2 l + v`` of both CTA-rank tails.
         Plans with fewer than ``FOLD_SPLIT_MIN_PLANES`` planes fold one row
-        per warp instead. Plane 0 is loaded together with the row's
-        high-water mark, later planes in batches; every element keeps the
+        per warp instead. The row's high-water mark is loaded first: untouched
+        rows (mark == 0) skip plane 0 and store zeros directly, while touched
+        rows load plane 0 and later planes in batches; every element keeps the
         plane order.
         """
         physical_block, _, _ = cute.arch.block_idx()

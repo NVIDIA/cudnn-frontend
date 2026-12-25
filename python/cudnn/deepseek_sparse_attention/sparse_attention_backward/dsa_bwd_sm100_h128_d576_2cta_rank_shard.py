@@ -70,19 +70,22 @@ than top-k 128 that would stride first probe one consecutive wave and take
 consecutive waves when fewer than ``RANK_PROBE_EXCESS_NUM / RANK_PROBE_EXCESS_DEN``
 of its active slots land beyond the dense planes.
 
-Sorted rows. Plans with top-k ``>= RANK_SORT_MIN_TOPK`` sort every query's
-top-k rows by KV range: the leading CTAs of setup launch ``w`` (one per query of
-wave ``w + 1``) write wave ``w + 1``'s rows, and codes, tiles and the duplicate
-tail index slots by sorted position. Plans with top-k lengths and top-k
-``>= RANK_SORT_ROTATE_MIN_TOPK`` rotate the bucket order per wave
-(``RANK_SORT_ROTATE_TILES``); narrower sorting plans alternate the walk direction
-of consecutive waves instead (the kernel's ``_walk_alternates``).
+Sorted rows. Plans with top-k ``>= RANK_SORT_MIN_TOPK`` and KV extent at most
+``RANK_SORT_MAX_KV_ROWS`` sort every query's top-k rows by KV range (beyond
+``RANK_SORT_MAX_KV_ROWS`` the workspace is sparse enough that sorting adds
+setup overhead without improving L2 locality): the leading CTAs of setup launch
+``w`` (one per query of wave ``w + 1``) write wave ``w + 1``'s rows, and codes,
+tiles and the duplicate tail index slots by sorted position. Plans with top-k
+lengths and top-k ``>= RANK_SORT_ROTATE_MIN_TOPK`` rotate the bucket order per
+wave (``RANK_SORT_ROTATE_TILES``); narrower sorting plans alternate the walk
+direction of consecutive waves instead (the kernel's ``_walk_alternates``).
 
-Multi-round waves. ``rank_wave_rounds`` widens top-k 512 waves to three rounds
-of cluster pairs, and top-k 128 waves whose one-round layout keeps fewer than
-``RANK_NARROW_STRIDED_PLANES`` planes to two. (Its three-round top-k 128 case
-needs the three-round layout to keep a round's worth of planes, which no KV
-extent long enough to leave the one-round layout below three planes reaches.)
+Multi-round waves. ``rank_wave_rounds`` widens top-k 512 waves — and sparse
+long-KV top-k 1024/1152 waves with ``S_kv >= 4 * 3 * 74 * K`` — to three
+rounds of cluster pairs, and top-k 128 waves whose one-round layout keeps fewer
+than ``RANK_NARROW_STRIDED_PLANES`` planes to two. (Its three-round top-k 128
+case needs the three-round layout to keep a round's worth of planes, which no
+KV extent long enough to leave the one-round layout below three planes reaches.)
 The ordinal bits of a wave must fit ``RANK_MAX_ORDINAL_WORDS`` words, so the
 interface clamps the pairs per round (``rank_max_round_pairs``).
 
@@ -121,7 +124,8 @@ kernel is a programmatic dependent of the launch before it.
   launches before the first setup).
 
 D576 workspace (32-bit words, ``pitch = round_up(S_kv, 8)``, ``R`` = record width,
-``S = W * K``, regions in this order, see ``rank_offsets``):
+``S = W * K``, ``Sa = rank_aligned_slots(W, K)`` rounded up to 4 words,
+``Ss = W * rank_sorted_stride(K)``, regions in this order, see ``rank_offsets``):
 
 - dense planes: ``P * pitch * R``
 - overflow records: ``S * R`` (the probe counts writers per row in its first ``pitch``
@@ -130,15 +134,16 @@ D576 workspace (32-bit words, ``pitch = round_up(S_kv, 8)``, ``R`` = record widt
 - row state, three wave parities: ``3 * pitch * rank_state_words(W)`` (``ceil(W / 32)``
   ordinal words and one duplicate flag in the last word: 4 words for waves up to
   96 pairs, 8 up to 224)
-- overflow offsets, two parities: ``2 * pitch``
-- per-slot duplicate records, two parities: ``2 * S``
-- overflow row lists, two parities: ``2 * 4 * S`` (row, first record, record count, padding)
-- duplicate row lists, four parities: ``4 * S``
-- per-slot destination codes, two parities: ``2 * S``
+- overflow offsets, two parities: ``2 * pitch`` (also holds the duplicate-row
+  first-write flag when a row has per-slot duplicate records in that wave)
+- per-slot duplicate records, two parities: ``2 * Sa``
+- overflow row lists, two parities: ``2 * 4 * Sa`` (row, first record, record count, padding)
+- duplicate row lists, four parities: ``4 * Sa``
+- per-slot destination codes, two parities: ``2 * Sa``
 - counter region: ``RANK_COUNTER_REGION_WORDS`` (four parities of overflow rows,
   overflow records, duplicate rows and long-chain rows, then the probe's
   beyond-plane and active slot counts and two padding words)
-- sorted top-k rows (sorting plans), three parities: ``3 * S``
+- sorted top-k rows (sorting plans), three parities: ``3 * Ss``
 
 Invariants (asserted by ``conflict_rank_words``): duplicate codes stay below
 ``RANK_FIRST_WRITE`` (``P * pitch + S <= RANK_FIRST_WRITE``), plane counts fit the
@@ -574,6 +579,21 @@ def _rank_store_mark(destination: cute.Pointer, low: Int32, high: Int32, *, loc=
         [destination_i64, Int32(low).ir_value(loc=loc, ip=ip), Int32(high).ir_value(loc=loc, ip=ip)],
         "{ .reg .b64 t; mov.b64 t, {$1, $2}; st.relaxed.gpu.global.b64 [$0], t; }",
         "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _rank_store_s32_relaxed(destination: cute.Pointer, value: Int32, *, loc=None, ip=None) -> None:
+    """Store one aligned 32-bit word with relaxed GPU-scope semantics."""
+    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [destination_i64, Int32(value).ir_value(loc=loc, ip=ip)],
+        "st.relaxed.gpu.global.b32 [$0], $1;",
+        "l,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1638,9 +1658,9 @@ class RankShardReduction:
                         # record that plane 0 was unwritten before this wave and will be
                         # populated by this wave's duplicate tail before the next main kernel.
                         _rank_store_mark(words + marks + Int64(row) * Int64(RANK_HWM_WORDS), Int32(1), step)
-                        cute.arch.store(cute.recast_ptr(words + cur_offsets + Int64(row), dtype=Int32), Int32(1))
+                        _rank_store_s32_relaxed(words + cur_offsets + Int64(row), Int32(1))
                     else:
-                        cute.arch.store(cute.recast_ptr(words + cur_offsets + Int64(row), dtype=Int32), Int32(0))
+                        _rank_store_s32_relaxed(words + cur_offsets + Int64(row), Int32(0))
                 else:
                     count = Int32(cute.arch.popc(state_0) + cute.arch.popc(state_1) + cute.arch.popc(state_2))
                     conflict = Int32(

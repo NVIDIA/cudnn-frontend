@@ -17,8 +17,11 @@ selected more than once by one query take per-slot records in every slot of the 
 Destination codes are computed once per wave and reused by every head block. A slot whose plane row
 holds no data yet, and every record's first writer, stores (the code carries ``RANK_M64_FRESH_FLAG``);
 later writers add. No plane is cleared: row ``r`` of plane ``k`` is first stored by the rank-``k``
-slot of the first wave in which ``r`` has more than ``k`` writers, and the next wave's ``rank_setup_b``
-raises the per-row count of initialized planes, which the fold reads.
+slot of the first wave in which ``r`` has more than ``k`` writers, and that wave's ``rank_setup_b``
+raises the row's 64-bit tagged plane-use entry (storing ``(prev_used << 16) | now_used`` paired with
+the wave step so every reader in the same setup pass sees the same pre-wave count; word 2 records
+``dup_init_step`` when a duplicated row first initializes plane 0 via ``rank_setup_a``). The fold
+reads the final plane-use count and skips untouched rows.
 
 Writer order inside a launch:
 
@@ -52,11 +55,12 @@ programmatic ones may start once every CTA of the preceding grid triggered or ex
     reads only wave ``w - 1``'s lists, counters and records (row-state and counter slot ``w - 1 mod 3``,
     list parity ``w - 1 mod 2``).
   - ``rank_setup_b`` (programmatic): triggers at entry; CTA 0 and the CTAs with segment-merge items wait
-    after their assignment work. Before that wait it touches row-state slots ``w`` and ``w - 1`` (reads),
-    ``w + 1`` (clears), wave ``w``'s lists, codes and offsets, and the initialized-plane counts, which it
-    raises for wave ``w - 1``'s rows and reads for freshness while ``rank_setup_a`` may still store 1 into
-    them for repeated rows (``rank_setup_b`` takes the larger of the stored count and the one wave
-    ``w - 1``'s row state implies). ``rank_setup_a`` touches none of the rest.
+    after their assignment work. Before that wait it touches row-state slot ``w`` (reads), slot ``w - 2``
+    (clears, which wave ``w``'s main kernel reuses for wave ``w + 1``), wave ``w``'s lists, codes and
+    offsets, and the per-row plane-use entries (which it reads and raises for wave ``w``'s touched rows
+    using the 64-bit tagged entry). ``rank_setup_a`` only reads ``dup_init_step`` for wave ``w - 1``'s
+    duplicate rows (which wave ``w - 1``'s ``rank_setup_b`` already finalized) and touches none of the
+    rest.
   - main kernel (programmatic): in-range CTAs trigger after the range check (no effect: the next launch is
     an ordinary ``rank_setup_a``); the reducer warps wait before reading destination codes, and the empty
     warp of head block 0 waits before recording wave ``w + 1``'s ordinals into the row-state slot
@@ -83,8 +87,9 @@ wave's ``W * K`` slots rounded up to 32, ``rank_offsets``): dense planes ``P * p
 ``S * R``; row state, three rotating wave slots ``3 * pitch * 8`` (five ordinal words, a duplicate flag);
 overflow offsets ``pitch``; per-slot duplicate records, two parities ``2 * S``; overflow row lists and
 segment lists, two parities ``2 * 4 * S`` each; duplicate row lists, three slots ``3 * S``; destination
-codes ``S``; counters ``12``; initialized planes per row ``pitch``; completion words
-``RANK_M64_FLAG_WORDS``; for split pairs, then the FP32 dQ partials ``W * 64 * R`` (aligned up to 4 words).
+codes ``S``; counters ``12``; plane-use entries ``4 * pitch`` (64-bit tagged count, ``dup_init_step``,
+padding); completion words ``RANK_M64_FLAG_WORDS``; for split pairs, then the FP32 dQ partials
+``W * 64 * R`` (aligned up to 4 words).
 """
 
 from typing import Optional, Tuple
@@ -281,24 +286,45 @@ def _rank_load_s32_cg(source: cute.Pointer, *, loc=None, ip=None) -> Int32:
 
 @dsl_user_op
 def _rank_load_u64_cg(source: cute.Pointer, *, loc=None, ip=None) -> Uint64:
-    """Load one aligned 64-bit plane-use entry at the L2 coherence point."""
+    """Load one aligned 64-bit plane-use entry with a single relaxed GPU-scope access."""
     source_i64 = source.toint(loc=loc, ip=ip).ir_value()
     return Uint64(
         llvm.inline_asm(
-            T.i64(), [source_i64], "ld.global.cg.u64 $0, [$1];", "=l,l", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT
+            T.i64(),
+            [source_i64],
+            "ld.relaxed.gpu.global.b64 $0, [$1];",
+            "=l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
         )
     )
 
 
 @dsl_user_op
 def _rank_store_u64(destination: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
-    """Store one aligned 64-bit plane-use entry with a single access."""
+    """Store one aligned 64-bit plane-use entry with a single relaxed GPU-scope access."""
     destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
     llvm.inline_asm(
         None,
         [destination_i64, Uint64(value).ir_value(loc=loc, ip=ip)],
-        "st.global.u64 [$0], $1;",
+        "st.relaxed.gpu.global.b64 [$0], $1;",
         "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _rank_store_s32_relaxed(destination: cute.Pointer, value: Int32, *, loc=None, ip=None) -> None:
+    """Store one aligned 32-bit word with relaxed GPU-scope semantics."""
+    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [destination_i64, Int32(value).ir_value(loc=loc, ip=ip)],
+        "st.relaxed.gpu.global.b32 [$0], $1;",
+        "l,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -888,14 +914,14 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
     ):
         """Assign the current wave while ``rank_setup_a`` finishes the previous one.
 
-        - Raises the initialized-plane counts with the previous wave's writers (its
-          duplicated rows only initialize plane 0, in ``rank_setup_a``) and clears the
-          row state of the wave before it, whose slot the next wave reuses.
-        - Allocates the current wave's records and segments and writes its destination
-          codes. A slot of rank ``k`` is fresh while plane ``k`` of its row is
-          uninitialized, counting the previous wave's writers (whose counts may be
-          raised concurrently).
-
+        - Clears the older row-state slot (wave ``w - 2``, reused by wave ``w``'s
+          main kernel for wave ``w + 1``) — either sparsely over wave ``w - 2``'s
+          touched slots or densely when the KV extent is short.
+        - Allocates the current wave's records and segments, writes its destination
+          codes, and updates each touched row's 64-bit tagged plane-use entry
+          (and ``dup_init_step`` when a duplicated row first initializes plane 0).
+          A slot of rank ``k`` is fresh while plane ``k`` of its row is
+          uninitialized before this wave.
         - After ``rank_setup_a`` (its programmatic primary) finished, adds each
           multi-segment row's segment sums to plane 0 in segment order.
 
@@ -1020,7 +1046,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
                                 if lower == Uint32(0):
                                     entry_value = (Uint64(Uint32(1)) << Uint64(32)) | Uint64(Uint32(cur_step))
                                     _rank_store_u64(use_entry, entry_value)
-                                    cute.arch.store(cute.recast_ptr(use_entry + Int64(2), dtype=Int32), cur_step)
+                                    _rank_store_s32_relaxed(use_entry + Int64(2), cur_step)
                         else:
                             count = Int32(
                                 cute.arch.popc(state_0) + cute.arch.popc(state_1) + cute.arch.popc(state_2) + cute.arch.popc(state_3) + cute.arch.popc(state_4)
@@ -1339,7 +1365,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         total_q: Int32,
         stream: cuda.CUstream,
     ):
-        """Add the last wave's records to plane 0 and raise its initialized-plane counts (``finalize_dKV``
+        """Add the last wave's records and multi-segment sums to plane 0 (``finalize_dKV``
         folds the planes while converting)."""
         last_begin = (total_q - Int32(1)) // Int32(self.q_wave_ctas) * Int32(self.q_wave_ctas)
         last_size = self.rank_wave_size(last_begin, total_q)

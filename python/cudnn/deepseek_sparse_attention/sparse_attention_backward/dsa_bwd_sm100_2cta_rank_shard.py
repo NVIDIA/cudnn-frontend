@@ -11,13 +11,16 @@ overflow record therefore has one writer per wave, so the main kernel needs no
 writer ordering. A per-wave tail adds overflow records into plane 0 in rank
 order, and a fixed-order fold combines the planes each row used.
 
-Plane 0 is zero-filled once per execution. A per-row plane-use count records
-how many dense planes a row has initialized so far; a writer whose plane is not
-yet initialized stores its record instead of adding it, so planes above 0 need
-no clearing and the fold reads only the planes a row used. The count lives in
-the first 64-bit word of the row's plane-use entry: the low half holds the step
-that last raised it and the high half ``(count before that step << 16) | count
-after it``, so every reader of one setup pass sees the same pre-wave count.
+No dense plane is cleared per execution. A per-row plane-use count records how
+many dense planes a row has initialized so far (0 initially); a writer whose
+plane is not yet initialized (including plane 0 when the count is 0) stores its
+record instead of adding it, so no dense plane needs clearing and the fold
+skips untouched rows (writing zero directly) and reads only the planes a row
+used. The count lives in the first 64-bit word of the row's plane-use entry:
+the low half holds the step that last raised it and the high half ``(count
+before that step << 16) | count after it``, so every reader of one setup pass
+sees the same pre-wave count. Word 3 records the step that first initialized
+plane 0 via a duplicate-row tail so that tail stores instead of adding.
 
 Rows selected more than once by one query use per-slot overflow records (every
 slot of the wave that selects such a row). The tail adds them in ascending
@@ -58,9 +61,11 @@ programmatic dependent of the previous one.
   wait: they read only buffers that earlier setup launches wrote, the latest of
   which completed before the preceding main kernel triggered this launch, and
   they write no buffer that main kernel reads (it reads the other parity of the
-  codes and offsets). The tail runs after the wait. CTAs other than CTA 0 skip
-  the wait and exit when wave ``w - 1`` left no tail; CTA 0 always waits, so the
-  launch completes only after the preceding main kernel.
+  codes and offsets). The tail runs after the wait. When wave ``w - 1`` has no
+  long chains, only CTA 0 and the CTAs needed for that wave's overflow and
+  duplicate tail items wait and run the tail, while excess CTAs exit early;
+  CTA 0 always waits, so the launch completes only after the preceding main
+  kernel.
 - In a main kernel, the reducer warps wait before they read destination codes
   (or run a fused tail) and then trigger the next launch; a fused plan's setup
   warp waits before its slot phases. No other role touches the conflict-rank
@@ -79,7 +84,7 @@ Workspace (32-bit words, ``pitch = round_up(S_kv, 8)``, ``R`` = record width,
 - dense planes: ``P * pitch * R``
 - overflow records: ``S * R`` (fused plans: two wave parities, ``2 * S * R``)
 - row state, three wave buffers: ``3 * pitch * 4`` (three ordinal words, one duplicate flag)
-- plane-use entries: ``4 * pitch`` (64-bit plane-use count, fused-plan mark word, padding)
+- plane-use entries: ``4 * pitch`` (64-bit plane-use count, fused-plan mark word, ``dup_init_step``)
 - overflow offsets, two parities: ``2 * pitch``
 - per-slot duplicate records, four parities: ``4 * S``
 - overflow row lists, four parities: ``4 * 4 * S`` (row, first record, record count, padding)
@@ -359,24 +364,45 @@ def _rank_load_s32_cg(source: cute.Pointer, *, loc=None, ip=None) -> Int32:
 
 @dsl_user_op
 def _rank_load_u64_cg(source: cute.Pointer, *, loc=None, ip=None) -> Uint64:
-    """Load one aligned 64-bit plane-use entry at the L2 coherence point."""
+    """Load one aligned 64-bit plane-use entry with a single relaxed GPU-scope access."""
     source_i64 = source.toint(loc=loc, ip=ip).ir_value()
     return Uint64(
         llvm.inline_asm(
-            T.i64(), [source_i64], "ld.global.cg.u64 $0, [$1];", "=l,l", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT
+            T.i64(),
+            [source_i64],
+            "ld.relaxed.gpu.global.b64 $0, [$1];",
+            "=l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
         )
     )
 
 
 @dsl_user_op
 def _rank_store_u64(destination: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
-    """Store one aligned 64-bit plane-use entry with a single access."""
+    """Store one aligned 64-bit plane-use entry with a single relaxed GPU-scope access."""
     destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
     llvm.inline_asm(
         None,
         [destination_i64, Uint64(value).ir_value(loc=loc, ip=ip)],
-        "st.global.u64 [$0], $1;",
+        "st.relaxed.gpu.global.b64 [$0], $1;",
         "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _rank_store_s32_relaxed(destination: cute.Pointer, value: Int32, *, loc=None, ip=None) -> None:
+    """Store one aligned 32-bit word with relaxed GPU-scope semantics."""
+    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [destination_i64, Int32(value).ir_value(loc=loc, ip=ip)],
+        "st.relaxed.gpu.global.b32 [$0], $1;",
+        "l,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1084,7 +1110,7 @@ class RankShardReduction:
                         if lower == Uint32(0):
                             entry_value = (Uint64(Uint32(1)) << Uint64(32)) | Uint64(Uint32(step))
                             _rank_store_u64(use_entry, entry_value)
-                            cute.arch.store(cute.recast_ptr(use_entry + Int64(3), dtype=Int32), step)
+                            _rank_store_s32_relaxed(use_entry + Int64(3), step)
                     if cutlass.const_expr(self.rank_fused):
                         cute.arch.store(cute.recast_ptr(mark_entry, dtype=Int32), (step << Int32(1)) | shift)
                 else:
@@ -1358,11 +1384,11 @@ class RankShardReduction:
             stride,
             cta_scratch,
         )
-        # Wave w - 1's tail counters were final before its main kernel started. When that wave left
-        # no overflow or duplicate records, CTAs other than CTA 0 exit here and free their SMs for the
-        # next main kernel; CTA 0 always waits, so the launch still completes after the preceding kernel.
-        # A wave with tail work keeps every CTA resident until the tail is done, so the next main
-        # kernel does not start early and compete with the tail for memory bandwidth.
+        # Wave w - 1's tail counters were final before its main kernel started. CTA 0 always waits,
+        # so the launch still completes after the preceding main kernel. When wave w - 1 has long
+        # chains, every CTA stays resident to assist; otherwise only CTAs needed for the overflow
+        # and duplicate tail items wait, letting excess CTAs exit early and free their SMs for the
+        # next main kernel.
         has_tail = bidx == Int32(0)
         if prev_size > Int32(0):
             # One thread per CTA reads the counter block at L2 and broadcasts how many CTAs the tail needs:
@@ -1617,7 +1643,7 @@ class RankShardReduction:
 
     @cute.jit
     def launch_rank_init(self, mRows: cute.Tensor, seqlen_kv: Int32, stream: cuda.CUstream):
-        """Clear plane 0 and the setup state once per execution."""
+        """Clear the setup state once per execution."""
         self.rank_init(mRows, seqlen_kv).launch(grid=[RANK_INIT_CTAS, 1, 1], block=[RANK_INIT_THREADS, 1, 1], stream=stream)
 
     @cute.jit

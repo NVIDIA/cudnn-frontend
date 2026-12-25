@@ -452,43 +452,43 @@ the caller-owned output/workspace path is CUDA Graph capturable. Replay keeps
 the declared tensor shapes and addresses fixed while allowing tensor contents,
 including `topk_idxs` and `topk_length`, to change.
 On SM100/SM103, `deterministic=True` retains the two-CTA Tensor Core kernels
-for the supported BF16 H128/D512 and H128/D576 envelopes above. Queries run in
+for the supported BF16 H128/D512 and H96/H128 D576 envelopes above. Queries run in
 same-stream waves with one two-CTA pair per query. Each wave
 accumulates dKV either in private FP32 slots or in conflict-rank storage
 (below); ordered duplicate-index writers and stream ordering between waves give
 each update a fixed accumulation order, and fixed-order reductions produce
-`dKV` and `d_sink`. With either H128 two-CTA layout, duplicate indices within a
+`dKV` and `d_sink`. With either two-CTA layout, duplicate indices within a
 query row are inside the deterministic contract, as with the generic M64
 conflict-rank layouts (below) and unlike its shard and relay layouts and the
 SM90 deterministic path. The plan option `deterministic_dkv_mode` (below)
-picks the layout of H128 two-CTA plans: under `'records'` (the default) the
-plan chooses between the two layouts from the shapes, `'shards'` keeps the
-private-plane layout for every shape, and `'chain'` is rejected. The
-private-plane layouts hold 128 FP32 dKV planes for D512 and 96 for D576; H96
-D576 two-CTA plans always use their 96-plane layout. `'shards'` restores the
-private-plane layout but, for D512, not the bits of releases without
-conflict-rank storage: D512 private-plane plans stream the dK/dV round operands
-in four 32-head stages, which sums dKV in a different fixed order (dQ and
-`d_sink` are unchanged).
+picks the layout of H128 D512 and H96/H128 D576 two-CTA plans: under `'records'`
+(the default) the plan chooses between the two layouts from the shapes,
+`'shards'` keeps the private-plane layout for every shape, and `'chain'` is
+rejected. The private-plane layouts hold 128 FP32 dKV planes for D512 and 96
+for D576. `'shards'` restores the private-plane layout but, for D512, not the
+bits of releases without conflict-rank storage: D512 private-plane plans stream
+the dK/dV round operands in four 32-head stages, which sums dKV in a different
+fixed order (dQ and `d_sink` are unchanged).
 
-**Conflict-rank dKV storage (deterministic H128 D512/D576).** Within a wave,
-the queries that select a KV row are ranked by their position in the wave. The
-query of rank `k < P` accumulates into dense FP32 plane `k` (the first write of
-a row above plane 0 stores, later ones add); higher ranks write compact
-overflow records, so every plane row and every record has a single writer per
-wave and the main kernel needs no writer ordering. A row that one query selects
-more than once takes per-slot records in every slot of that wave that selects
-it.
+**Conflict-rank dKV storage (deterministic H128 D512 and H96/H128 D576).**
+Within a wave, the queries that select a KV row are ranked by their position in
+the wave. The query of rank `k < P` accumulates into dense FP32 plane `k` (the
+first write of any plane row, including plane 0, stores; later ones add, so no
+dense plane is cleared per execution and the fold writes zero directly for
+untouched rows); higher ranks write compact overflow records, so every plane
+row and every record has a single writer per wave and the main kernel needs no
+writer ordering. A row that one query selects more than once takes per-slot
+records in every slot of that wave that selects it.
 A per-wave tail adds the overflow records to plane 0 in a fixed order (rank
 order, with long chains summed in fixed segments) and the per-slot records in
-(query, slot) order, with sorted slots for D576 top-k 1024 and wider; the final
-fold adds each row's used planes in plane order. Small setup kernels chained
-to the main kernels with programmatic dependent launch compute each wave's
-ranks and destination records before it runs. D512 plans with top-k 512 or
-less that keep at least three dense planes next to a doubled overflow area run
-these steps in a setup warp in each CTA of the preceding main kernel instead,
-and each wave's tail in the next main kernel's reducer warps, which shift a
-row's ranks off plane 0 while that tail is pending.
+(query, slot) order, with sorted slots for D576 top-k 1024 and wider up to
+131072 KV rows; the final fold adds each row's used planes in plane order. Small
+setup kernels chained to the main kernels with programmatic dependent launch
+compute each wave's ranks and destination records before it runs. D512 plans
+with top-k 512 or less that keep at least three dense planes next to a doubled
+overflow area run these steps in a setup warp in each CTA of the preceding main
+kernel instead, and each wave's tail in the next main kernel's reducer warps,
+which shift a row's ranks off plane 0 while that tail is pending.
 
 - **When it is selected** — in `'records'` plans (the default; `'shards'`
   plans keep the private-plane layout), automatically, from the KV extent and
@@ -523,8 +523,9 @@ row's ranks off plane 0 while that tail is pending.
   bitwise equal across GPUs or software versions. Conflict-rank and
   private-plane plans sum dKV and `d_sink` in different orders; their results
   agree within FP32 rounding, not bitwise. dQ is bitwise equal in both layouts
-  except for D576 conflict-rank plans with top-k 1024 and wider, which sort
-  each query's rows by ranges of the KV extent. A sequence's dKV is not batch
+  except for D576 conflict-rank plans with top-k 1024 and wider up to 131072 KV
+  rows, which sort each query's rows by ranges of the KV extent. A sequence's
+  dKV is not batch
   invariant: packing it with other sequences changes the waves, the ranks and
   the plane count that order its sums, and the sorted D576 plans also change
   its dQ. `d_sink` follows the query positions in both layouts (see
@@ -544,7 +545,7 @@ tuned H32 tail, keeps 128 FP32 dKV planes, and rejects an explicit
 **Deterministic dKV storage (`deterministic_dkv_mode`).** The option of
 `SparseAttentionBackward` and `sparse_attention_backward_wrapper` selects the
 dKV storage of deterministic SM100/SM103 plans of the generic M64 kernel as
-follows, and of the H128 two-CTA plans as described above:
+follows, and of the H128 D512 and H96/H128 D576 two-CTA plans as described above:
 
 - `'records'` (default) — conflict-rank storage. Each query wave runs 148
   query CTAs per head block (74 for 64 < H <= 128 when a full wave's records
@@ -590,14 +591,13 @@ Further properties of the option:
 - **Validation** — values other than the default require `deterministic=True`
   and unknown values are rejected. `'chain'` cannot be combined with
   `deterministic_relay_cluster_size` and is rejected on SM90 and on the
-  two-CTA backends. On the H128 two-CTA backends `'records'` chooses between
-  conflict-rank and private-plane storage from the shapes and `'shards'`
-  selects the private-plane layout; H96 D576 two-CTA plans keep their 96-plane
-  layout under both. Under `'records'` and `'shards'`, an explicit relay size
-  selects that cluster relay. The option is part of the compiled plan and of
-  the wrapper's plan cache key.
+  two-CTA backends. On the H128 D512 and H96/H128 D576 two-CTA backends
+  `'records'` chooses between conflict-rank and private-plane storage from the
+  shapes and `'shards'` selects the private-plane layout. Under `'records'` and
+  `'shards'`, an explicit relay size selects that cluster relay. The option is
+  part of the compiled plan and of the wrapper's plan cache key.
 - **Devices** — conflict-rank storage (the `'records'` and `'chain'` layouts
-  and the H128 two-CTA conflict-rank layout) is provided on SM100 and SM103
+  and the two-CTA conflict-rank layouts) is provided on SM100 and SM103
   (compute capability 10.0 and 10.3). On other SM100-family devices (compute
   capability 10.7), a `'records'` plan runs as a `'shards'` plan, with the
   same kernels, workspace and results, and `'chain'` is rejected with a

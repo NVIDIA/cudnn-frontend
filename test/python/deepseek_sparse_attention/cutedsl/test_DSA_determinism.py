@@ -291,7 +291,7 @@ def layout_sequences(layout, selection="full", seed=20261106):
 def dkv_route(inputs, dkv_mode):
     """Return ``backend/layout`` of the deterministic backward plan the wrapper builds for these inputs.
 
-    Records plans that interleave their waves append ``/strided``; H128 D576 plans that sort Top-K rows ``/sorted``.
+    Records plans that interleave their waves append ``/strided``; H96/H128 D576 plans that sort Top-K rows ``/sorted``.
     """
     from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100, _interface_sm100_d576
 

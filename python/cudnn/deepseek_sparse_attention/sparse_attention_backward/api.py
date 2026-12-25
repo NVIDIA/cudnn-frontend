@@ -108,7 +108,8 @@ class SparseAttentionBackward(APIBase):
           elsewhere.
         - ``'shards'``: the bounded-wave shard layout, or the cluster relay
           for large contexts, chosen from the query and KV extents alone; the
-          private-plane layout for every shape on the H128 two-CTA backends.
+          private-plane layout for every shape on the H128 D512 and H96/H128
+          D576 two-CTA backends.
 
         Each mode is bitwise reproducible from run to run; the modes round
         differently from one another. Values other than the default require

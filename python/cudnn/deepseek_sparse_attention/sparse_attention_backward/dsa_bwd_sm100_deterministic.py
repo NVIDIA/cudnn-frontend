@@ -933,7 +933,7 @@ class FlashAttentionDSABackwardSm100DeterministicRankShard(_ConflictRankPlan, Ra
         problem_shape: Tuple[Int32, Int32, Int32, Tuple[Int32, Int32]],
         stream: cuda.CUstream,
     ):
-        """Finish the last wave: add its records to plane 0 and raise its rows' initialized-plane counts (``finalize_dKV``
+        """Finish the last wave: add its records and multi-segment sums to plane 0 (``finalize_dKV``
         folds the planes)."""
         self.launch_rank_final(mdKV_acc, mTopkIdxs, mTopkLength, problem_shape[1], problem_shape[0], stream)
 

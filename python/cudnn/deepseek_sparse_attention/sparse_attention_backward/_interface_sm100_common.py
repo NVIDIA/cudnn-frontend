@@ -48,7 +48,7 @@ def _h128_d512_rank_few_planes_selected(total_s_kv: int, max_topk: int) -> bool:
 
 
 def _h128_d576_rank_shard_selected(total_s_kv: int, max_topk: Optional[int], dkv_mode: str = "records") -> bool:
-    """Return whether a deterministic H128 D576 two-CTA plan uses conflict-rank dKV records.
+    """Return whether a deterministic H96/H128 D576 two-CTA plan uses conflict-rank dKV records.
 
     ``dkv_mode`` is the plan's ``deterministic_dkv_mode``: ``'shards'`` plans keep the private-plane layout.
     """

@@ -114,7 +114,7 @@ _ODO_PRECOMPUTE_MULTI_ROUND_MAX_KV_BYTES = 16 << 20
 def _odo_precompute(total_s_kv: int, max_topk: int, deterministic: bool, num_heads: int, dkv_mode: str = "records") -> bool:
     """Whether a conflict-rank plan wider than top-k 128 takes O*dO from a precompute launch.
 
-    (Deterministic H128 top-k 128 plans precompute O*dO whatever this returns.)
+    (Deterministic H96/H128 top-k 128 plans precompute O*dO whatever this returns.)
 
     Without it each query reduces O.dO ahead of its first dS. One-round waves
     start all their queries together, so the reduction delays every wave by
@@ -167,7 +167,7 @@ def _compile_d576_2cta(
     odo_precompute: bool = False,
     dkv_dtype: torch.dtype = torch.bfloat16,
     logical_dkv: bool = False,
-    rank_sort: bool = True,
+    rank_sort: bool = False,
 ):
     """Compile from metadata; sequence extents and scale remain runtime inputs.
 
@@ -177,9 +177,10 @@ def _compile_d576_2cta(
     ``rank_rounds`` is the conflict-rank plan's wave round count (zero: private-plane
     or nondeterministic plan, see ``_rank_shard_rounds``);
     ``odo_precompute`` selects the O*dO precompute launch (``_odo_precompute``)
-    for top-k above 128; deterministic H128 top-k 128 plans always precompute O*dO.
-    Both follow the plan's KV extent and top-k width, so plans whose extents
-    select different values compile different artifacts.
+    for top-k above 128; deterministic H96/H128 top-k 128 plans always precompute O*dO.
+    ``rank_sort`` enables per-query top-k KV sorting for conflict-rank plans
+    (``_rank_shard_sort``). All three follow the plan's KV extent and top-k width,
+    so plans whose extents select different values compile different artifacts.
     """
     if device_capability not in _BLACKWELL_CAPABILITIES:
         raise ValueError(f"the H96/H128 D576 two-CTA backend requires an SM100-class device with compute capability in {_BLACKWELL_CAPABILITIES}")
