@@ -1540,11 +1540,11 @@ def kimi_delta_attention(
     and ``final_state`` and the state gradients (``d_final_state``,
     ``d_initial_state``) follow it.
 
-    FROST BF16 paths retain FP32 projection residuals and apply beta in FP32
-    before rounding the Y operand. Prep-fed paths already fold beta into their
-    records and round only after the FP32 residual subtraction. This does not
-    upgrade the MMA operands, chunk inverse, or checkpoint storage to FP32;
-    FP16 retains the existing packed residual arithmetic.
+    FROST BF16 and FP16 paths retain FP32 projection residuals and apply beta
+    in FP32 before rounding the Y operand once. Prep-fed paths already fold
+    beta into their records and round only after the FP32 residual subtraction.
+    This does not upgrade the MMA operands, chunk inverse, or checkpoint
+    storage to FP32.
 
     The SM90 ``kda_hopper_cuda`` backward preserves ``P = Q_g^T dO`` in FP32
     through its addition into the FP32 recurrent state gradient. Its BF16
@@ -2391,9 +2391,11 @@ def kimi_delta_attention_summary(
     For composition, request H with ``initial_state=None``; a seeded H already
     includes its boundary state's contribution.
 
-    FROST BF16 H/M projection accumulators, residual subtraction and beta
-    multiplication remain FP32 until the Y operand is rounded to BF16. MMA
-    operands and the chunk inverse are not upgraded; FP16 arithmetic is unchanged.
+    FROST BF16 and FP16 H/M projection accumulators, residual subtraction and
+    beta multiplication remain FP32 until the Y operand is rounded once to the
+    io dtype. Prep-fed summary paths already fold beta into their records and
+    round only after the FP32 residual subtraction. MMA operands and the chunk
+    inverse are not upgraded.
 
     On SM90, ``kda_summary_hopper_cuda`` computes H and M directly with FP32
     state operands and accumulation; M never reads V or ``initial_state``.

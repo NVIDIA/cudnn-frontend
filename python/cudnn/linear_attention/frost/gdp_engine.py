@@ -33,7 +33,7 @@ class GdpFrostEngine(BaseEngine):
         frost_la_gate("GdpFrostEngine", facts, "GDP")
         if facts.call_invariant:
             raise NotImplementedError("GdpFrostEngine: call_invariant is served by gdp_step_frost, not by this engine")
-        if facts.has_open_chunk:
+        if facts.has_open_chunk or facts.has_num_accepted_tokens:
             raise NotImplementedError("GdpFrostEngine: open_chunk is served by gdp_step_frost under call_invariant, not by this engine")
         if facts.has_train_states:
             raise NotImplementedError("GdpFrostEngine: train_states is served by gdp_step_frost under call_invariant, not by this engine")
@@ -76,6 +76,15 @@ def step_support_gates(engine: str, facts) -> None:
         raise NotImplementedError(f"{engine}: open_chunk requires positions and rows normalized by the caller (use_qk_l2norm off)")
     if facts.has_open_chunk and not facts.overwrite_initial_state:
         raise NotImplementedError(f"{engine}: open_chunk requires overwrite_initial_state: the state pool receives each sequence's state")
+    if facts.has_num_accepted_tokens and not (facts.has_open_chunk and facts.num_accepted_tokens_dtype == cudnn.data_type.INT32):
+        raise NotImplementedError(f"{engine}: num_accepted_tokens are the int32 counts of a window call on open_chunk slots")
+    if facts.has_open_chunk:
+        from .common.gdp_slot import slot_operand_refusal
+
+        ports = {port: (getattr(dtype, "name", None), dims) for port, dtype, dims in facts.slot_ports}
+        refusal = slot_operand_refusal(ports, facts.n_seq, facts.h_k, facts.h_v, facts.h_o)
+        if refusal:
+            raise NotImplementedError(f"{engine}: {refusal}")
     if facts.has_train_states and (facts.has_open_chunk or facts.has_state_indices or facts.state_dtype is not None):
         raise NotImplementedError(f"{engine}: train_states is written by a stateless call from the zero state: no initial_state, state pool or open_chunk")
     if facts.has_train_states and facts.train_states_dtype != cudnn.data_type.FLOAT:

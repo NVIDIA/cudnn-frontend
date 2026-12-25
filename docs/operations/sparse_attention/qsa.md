@@ -87,6 +87,59 @@ visibility and tail handling remain part of the QSA contract; this reuse does
 not make QSA and DeepSeek attention interchangeable. Numerical rounding and
 top-k tie rules must also be checked before replacing an external selector.
 
+**Scaled FP8 selection (SM90).** With `torch.float8_e4m3fn` queries and keys,
+supply both `q_scale` and `k_scale` as contiguous, 16-byte aligned FP32 tensors
+on the input device. Each descale multiplies a full 128-channel vector.
+`k_scale` has shape `[B, n_blocks_max]`. Omit both scales for plain E4M3.
+
+- **Prefill:** `qsa_select_forward` takes `q_scale[T, 64]` with `block_size=4`.
+  All inputs (`qi`, `kbar`, `cu_seqlens_q`, optional `q_pos0`, optional BF16 `w`
+  and optional `cand_batch_offsets`) must be contiguous and 16-byte aligned.
+  Caller-supplied `block_ids_out` and `scores_out` must be contiguous and
+  non-overlapping. Neither padded scale prefix is accepted.
+- **Non-paged decode:** `qsa_select_decode_forward` takes
+  `q_scale[B, rows_per_seq, n_heads]` with 32 or 64 heads and `block_size >= 1`.
+  Query and key rows must be 16-byte aligned. With `list_per_sequence=True`,
+  supply all query descales. Only the first row of each sequence is scored.
+
+**Block-scaled selection (SM100, SM103, SM107).** `qsa_select_forward` and
+`qsa_select_decode_forward` infer the format from `qi`, `kbar` and their packed
+`q_scale` and `k_scale` tensors. Both inputs have 128 logical channels.
+
+| Format | `qi` and `kbar` dtype | Last dimension | Both scale dtypes | Channels per scale | Groups `G` |
+| --- | --- | --- | --- | --- | --- |
+| MXFP8 | `torch.float8_e4m3fn` | 128 | `torch.float8_e8m0fnu` | 32 | 4 |
+| MXFP4 | `torch.float4_e2m1fn_x2` | 64 | `torch.float8_e8m0fnu` | 32 | 4 |
+| NVFP4 | `torch.float4_e2m1fn_x2` | 64 | non-negative `torch.float8_e4m3fn` | 16 | 8 |
+
+Omit both scales for plain E4M3. Packed FP4 stores two E2M1 values per byte
+and requires both scales. The default score multiplier is `128**-0.5` for
+all three formats. For NVFP4, fold the per-tensor global decode scales into
+that multiplier: `scale=q_decode_scale * k_decode_scale * 128**-0.5`. A global
+decode scale is the reciprocal of the corresponding encoding scale.
+
+Use the packers in `cudnn.deepseek_sparse_attention.utils.sm100.mxfp8_scale_utils`.
+Packed scales must be contiguous, 16-byte aligned and on the input device.
+Optional prefill weights `w` must be BF16.
+
+- **Prefill (THD):** `pack_q_scale_thd` and `pack_k_scale_thd` produce
+  `[1, M_q, G]` and `[1, M_k, G]`. The default `cu_seqlens_q_scale_padded`
+  rounds each sequence's query length up to a multiple of `128 / n_heads`
+  tokens. The default `cu_seqlens_k_scale_padded` rounds `n_blocks_max` up to
+  a multiple of 128 blocks per sequence. An explicit K prefix may instead
+  cover just the visible blocks per sequence, rounded up to 128, without
+  changing `kbar`'s batch stride. Supply the same prefixes used for packing
+  as contiguous `[B + 1]` CUDA int32 tensors on the input device. The caller
+  guarantees zero-based, monotone, aligned spans covering all scored rows.
+  Capacities must be multiples of 128 covering the final Q prefix times
+  `n_heads` and the final K prefix, respectively. Prefix values are not read
+  back to the host.
+- **Non-paged decode (BSHD):** Use `pack_qk_scale_bshd` with `n_heads` query
+  heads per key head. Pack only the first query row when `list_per_sequence=True`
+  (`rows = 1`), otherwise pack all `rows_per_seq`. Packed shapes are
+  `[B, round128(rows * n_heads), G]` and `[B, round128(n_blocks_max), G]`,
+  where `round128` rounds up to a multiple of 128.
+
 On every architecture both training entries run one backward engine
 (`cudnn.QSA._backward` launching the kernels of `cudnn.QSA.kernels.bprop_sm100`,
 with SM90 WGMMA/TMA compute kernels from `cudnn.QSA.kernels.bprop_sm90` on Hopper
