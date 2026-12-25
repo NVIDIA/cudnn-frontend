@@ -3454,6 +3454,10 @@ def compile(  # noqa: A001
             "prefill_d128_f16_sm90: persistent_ctas must be positive exactly when the record is persistent; "
             f"got {persistent_ctas!r} with persistent={PARAMS.persistent}"
         )
+    if PARAMS.thd_varlen and not PARAMS.causal_walk and not PARAMS.has_bias:
+        # THD reads every length from the setup metadata and sizes its grid at launch, so the declared S never reaches
+        # the build: a shape override's declarations share one compile.
+        s_q = s_kv = 0
     return _compile(
         b,
         h_q,
