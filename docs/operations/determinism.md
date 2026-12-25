@@ -489,7 +489,9 @@ THD origins and dense packing/splits, including the bounded D192 single-CTA
 causal case and D256 sigmoid gate. Dense-Q page pools at exact D192/V128 run
 20561's D128-family body at its D192 flavor (two CTAs): replay, batch
 isolation (page 16, split 2, whole-group packing, an fp64 reference) and a warm
-stress of the refilled K/V ring pass on cc 10.7. Reference checks and replay/batch-byte
+stress of the refilled K/V ring pass on cc 10.7. 20562 packs a GQA group that does not divide its 128-row tile
+whole (dead tail rows): dense-Q page pools at G6 pass replay and batch isolation (page 16, split 2, an fp64 reference)
+on cc 10.7. Reference checks and replay/batch-byte
 checks pass on the qualified runtime; strict historical THD goldens are
 unavailable for that runtime. These identities preserve the existing math
 and do not promise equal bytes across split counts or softmax precisions.
@@ -1682,7 +1684,8 @@ reordered/duplicated batches, a sequence alone and changed neighbors on
 RTX PRO 6000, with M64 and M128 query tiles held fixed. A float64 reference
 checks the values independently. Split THD-paged plans on the general tile
 (FP16 D128 unpacked at split 3, BF16 D64 packed at split 2, sinks folded by
-the combine) keep the same properties with the split count held fixed; this
+the combine) and on the D256 tile (FP16 unpacked at split 3, BF16 packed at
+split 2) keep the same properties with the split count held fixed; this
 does not claim equality across split counts, which the default plan picks by
 launch size. Packed THD plans that hold a GQA group the 128-row tile does not
 divide (dead tail rows: BF16 D128 and D256 at group 5, FP16 D256 at group 6,
@@ -1690,12 +1693,14 @@ the D256 tile included) keep the same properties. SM121 and cross-runtime
 identity remain unverified.
 
 Dense-query paged plans on the general tile also split the KV walk (FP16/BF16
-D64 unpacked M64, D120/V88 packed M128 and D128 packed M64 at group 5, all at
-split 3, sinks folded once by the combine). With the split count held fixed
-they keep O and Stats bytes across replay, reordered/duplicated/changed-neighbor
-batches and captured replay on RTX PRO 6000. The default plan leads with such a
-split for small paged D128 MTP launches and picks its count by launch size, so
-a batch change can change the reduction order. This does not claim equality
+D64 unpacked M64, D64 packed M64 at group 4, D120/V88 packed M128 and D128
+packed M64 at group 5, all at split 3, sinks folded once by the combine). With
+the split count held fixed they keep O and Stats bytes across replay,
+reordered/duplicated/changed-neighbor batches and captured replay on RTX PRO
+6000. The default plan leads with such a split for small paged D64 and D128 MTP
+launches, those whose packed rows fit the 32-row decode tile included, and
+picks its count by launch size, so a batch change can change the reduction
+order. This does not claim equality
 across split counts or with the unsplit plan. SM121 remains unverified.
 
 The SM120 paged16/32-row decode tiles additionally have eight fixed-runtime
