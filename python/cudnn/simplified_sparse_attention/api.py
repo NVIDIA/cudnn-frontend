@@ -22,11 +22,17 @@ __all__ = [
 ]
 
 
-def _check_runtime():
-    error = cutedsl_requirement_error("simplified_sparse_attention", floor=(4, 8, 0))
-    if error:
-        raise ImportError(error)
-    if torch.cuda.is_current_stream_capturing():
+_runtime_checked = False
+
+
+def _check_runtime(*, allow_capture=False):
+    global _runtime_checked
+    if not _runtime_checked:
+        error = cutedsl_requirement_error("simplified_sparse_attention", floor=(4, 8, 0))
+        if error:
+            raise ImportError(error)
+        _runtime_checked = True
+    if not allow_capture and torch.cuda.is_current_stream_capturing():
         raise NotImplementedError("simplified_sparse_attention_forward does not support external CUDA graph capture.")
 
 
@@ -53,9 +59,6 @@ def simplified_sparse_attention_forward(query, key, value, q_idx, k_idx, metadat
     return TupleDict(output=output, indexer_loss=loss)
 
 
-_runtime_checked = False
-
-
 def simplified_sparse_attention_selected_forward(query, key, value, indices, lengths, *, out=None, lse=None):
     """Return BF16 ``output`` and FP32 natural-log ``lse`` of attention over selected keys.
 
@@ -68,17 +71,13 @@ def simplified_sparse_attention_selected_forward(query, key, value, indices, len
 
     Each row's output and LSE are bitwise independent of the other rows in the
     call (batch composition, order, and count). There is no indexer and no
-    autograd. The call launches on the current stream and can be captured in a
-    CUDA graph after a first eager call has compiled it.
+    autograd. ``out`` and ``lse`` must not overlap any input. The call launches
+    on the current stream and can be captured in a CUDA graph after a first
+    eager call with the same Hq and topk on the same device.
     """
     from .cutedsl.backend import selected_forward
 
-    global _runtime_checked
-    if not _runtime_checked:
-        error = cutedsl_requirement_error("simplified_sparse_attention", floor=(4, 8, 0))
-        if error:
-            raise ImportError(error)
-        _runtime_checked = True
+    _check_runtime(allow_capture=True)
     if query.is_cuda and query.device.index != torch.cuda.current_device():
         with torch.cuda.device(query.device):
             output, lse = selected_forward(query, key, value, indices, lengths, out=out, lse=lse)

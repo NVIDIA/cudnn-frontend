@@ -37,7 +37,10 @@ def test_scheduling_boundary(heads, topk):
     count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count * 2 + 1
     key, value = pool(TOKENS)
     query, indices, lengths = rows(count, heads, topk, TOKENS)
-    assert_replays(lambda: checked_run(query, key, value, indices, lengths))
+    full = assert_replays(lambda: checked_run(query, key, value, indices, lengths))
+    for row in (0, count // 2, count - 1):
+        single = run(query[row : row + 1], key, value, indices[row : row + 1], lengths[row : row + 1])
+        assert_bitwise(single, {name: tensor[row : row + 1] for name, tensor in full.items()}, f"row {row} alone")
 
 
 @pytest.mark.parametrize("heads,topk", ROUTES, ids=ROUTE_IDS)

@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from cudnn.ops import simplified_sparse_attention_selected_forward
+from determinism_utils import assert_bitwise
 from selected_reference import check_reference, pool, rows, run
 from test_simplified_sparse_attention import supported_gpu
 
@@ -25,12 +26,48 @@ def test_caller_buffers_and_graph_replay():
         expected = {"output": out.clone(), "lse": lse.clone()}
         check_reference(query, key, value, indices, lengths, expected)
         graph = torch.cuda.CUDAGraph()
-        out.zero_()
         with torch.cuda.graph(graph):
             simplified_sparse_attention_selected_forward(query, key, value, indices, lengths, out=out, lse=lse)
+        out.fill_(float("nan"))
+        lse.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
-    assert torch.equal(out, expected["output"]) and torch.equal(lse, expected["lse"])
+    assert_bitwise({"output": out, "lse": lse}, expected, "graph replay")
+
+
+@pytest.mark.L0
+def test_rejects_capture_before_first_call(monkeypatch):
+    from cudnn.simplified_sparse_attention.cutedsl import backend
+
+    monkeypatch.setattr(backend, "_selected_compiled", set())
+    key, value = pool(1024)
+    query, indices, lengths = rows(2, 16, 512, 1024)
+    graph = torch.cuda.CUDAGraph()
+    with torch.no_grad(), pytest.raises(NotImplementedError, match="eagerly"):
+        with torch.cuda.graph(graph):
+            simplified_sparse_attention_selected_forward(query, key, value, indices, lengths)
+
+
+@pytest.mark.L0
+def test_rejects_output_overlapping_inputs():
+    # Paired-row route: row 0 stores its output before row 1 gathers its value row.
+    value = torch.arange(32, device="cuda", dtype=torch.float32).repeat_interleave(256).view(32, 1, 256).bfloat16()
+    key = torch.zeros_like(value)
+    query = torch.zeros(2, 16, 256, device="cuda", dtype=torch.bfloat16)
+    indices = torch.stack([torch.full((512,), 31), torch.zeros(512)]).int().cuda()
+    lengths = torch.ones(2, device="cuda", dtype=torch.int32)
+    call = simplified_sparse_attention_selected_forward
+    with torch.no_grad():
+        with pytest.raises(ValueError, match="overlaps"):
+            call(query, key, value, indices, lengths, out=value.view(2, 16, 256))
+        with pytest.raises(ValueError, match="overlaps"):
+            call(query, key, value, indices, lengths, lse=query.view(-1).view(torch.float32)[:32].view(2, 16))
+        out = torch.empty(2, 16, 256, device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="overlaps"):
+            call(query, key, value, indices, lengths, out=out, lse=out.view(-1).view(torch.float32)[:32].view(2, 16))
+        result = call(query, key, value, indices, lengths)
+    assert torch.equal(result["output"][0], torch.full_like(result["output"][0], 31))
+    assert torch.equal(result["output"][1], torch.zeros_like(result["output"][1]))
 
 
 @pytest.mark.L0
@@ -56,9 +93,11 @@ def test_rejects_unsupported_inputs():
             call(query, key, value, indices.long(), lengths)
         with pytest.raises(ValueError, match="lengths"):
             call(query, key, value, indices, lengths[:1])
-        with pytest.raises(NotImplementedError, match="token stride"):
+        with pytest.raises(NotImplementedError, match="aligned"):
             call(query, key[::1, :, :].as_strided(key.shape, (260, 256, 1)), value, indices, lengths)
         with pytest.raises(ValueError, match="out"):
             call(query, key, value, indices, lengths, out=torch.empty(2, 32, 256, device="cuda"))
     with pytest.raises(NotImplementedError, match="autograd"):
         call(query.clone().requires_grad_(), key, value, indices, lengths)
+    with pytest.raises(NotImplementedError, match="autograd"):
+        call(query, key, value, indices, lengths, out=torch.empty_like(query).requires_grad_())

@@ -242,6 +242,36 @@ def _nvtx_range(name: str):
         torch.cuda.nvtx.range_pop()
 
 
+_SUPPORTED_CAPABILITIES = ((10, 0), (10, 3))
+
+
+def _check_qkv_rows(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> None:
+    qkv_layouts = (
+        ("query", query, query.size(1) * _HEAD_DIM, query.size(0)),
+        ("key", key, _HEAD_DIM, key.size(0)),
+        ("value", value, _HEAD_DIM, value.size(0)),
+    )
+    for name, tensor, row_elements, rows in qkv_layouts:
+        # Kernels index each operand only over that operand's token extent. A single bound based
+        # on max(Tq,Tk) incorrectly rejects a compact H32 query when K is much longer than Q.
+        max_token_stride = (2**31 - 1) // (2 * max(rows - 1, 1))
+        compact_inner = tensor.stride(-1) == 1
+        if name == "query":
+            compact_inner = compact_inner and tensor.stride(-2) == _HEAD_DIM
+        if (
+            not compact_inner
+            or tensor.stride(0) < row_elements
+            or tensor.stride(0) % 8 != 0
+            or tensor.stride(0) > max_token_stride
+            or tensor.data_ptr() % 16 != 0
+        ):
+            raise NotImplementedError(
+                f"Simplified sparse attention requires compact-inner aligned {name} rows; "
+                f"shape={tuple(tensor.shape)}, stride={tensor.stride()}, "
+                f"max_token_stride={max_token_stride}."
+            )
+
+
 def _validate_inputs(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -266,37 +296,14 @@ def _validate_inputs(
         )
     if not query.is_cuda or any(tensor.device != query.device for tensor in tensors[1:]):
         raise NotImplementedError("Simplified sparse attention requires all inputs on one CUDA device.")
-    if torch.cuda.get_device_capability(query.device) not in ((10, 0), (10, 3)):
+    if torch.cuda.get_device_capability(query.device) not in _SUPPORTED_CAPABILITIES:
         raise NotImplementedError(
             "Simplified sparse attention kernels support SM100 and SM103 only; got capability " f"{torch.cuda.get_device_capability(query.device)}."
         )
     if torch.cuda.is_current_stream_capturing():
         raise NotImplementedError("Simplified sparse attention is not CUDA-graph safe.")
 
-    qkv_layouts = (
-        ("query", query, query.size(1) * _HEAD_DIM, query_length),
-        ("key", key, _HEAD_DIM, key_length),
-        ("value", value, _HEAD_DIM, key_length),
-    )
-    for name, tensor, row_elements, rows in qkv_layouts:
-        # Kernels index each operand only over that operand's token extent. A single bound based
-        # on max(Tq,Tk) incorrectly rejects a compact H32 query when K is much longer than Q.
-        max_token_stride = (2**31 - 1) // (2 * max(rows - 1, 1))
-        compact_inner = tensor.stride(-1) == 1
-        if name == "query":
-            compact_inner = compact_inner and tensor.stride(-2) == _HEAD_DIM
-        if (
-            not compact_inner
-            or tensor.stride(0) < row_elements
-            or tensor.stride(0) % 8 != 0
-            or tensor.stride(0) > max_token_stride
-            or tensor.data_ptr() % 16 != 0
-        ):
-            raise NotImplementedError(
-                f"Simplified sparse attention requires compact-inner aligned {name} rows; "
-                f"shape={tuple(tensor.shape)}, stride={tensor.stride()}, "
-                f"max_token_stride={max_token_stride}."
-            )
+    _check_qkv_rows(query, key, value)
 
 
 def _normalize_layout(
@@ -650,9 +657,6 @@ def reserve_indexer(max_query_len: int, max_key_len: int, topk: int) -> None:
     _kernel_module("indexer_forward_topk").reserve(max_query_len, max_key_len, topk)
 
 
-_SUPPORTED_CAPABILITIES = ((10, 0), (10, 3))
-
-
 _device_capability: dict[int, tuple[int, int]] = {}
 
 
@@ -666,25 +670,25 @@ def _capability(device: torch.device) -> tuple[int, int]:
     return capability
 
 
-def _check_token_rows(name: str, tensor: torch.Tensor, heads: int) -> None:
-    rows = tensor.shape[0]
-    stride = tensor.stride()
-    # The kernels address each operand with 32-bit element offsets over its own token extent.
-    max_token_stride = (2**31 - 1) // (2 * max(rows - 1, 1))
-    if (
-        tensor.dtype != torch.bfloat16
-        or stride[2] != 1
-        or (heads > 1 and stride[1] != _HEAD_DIM)
-        or stride[0] < heads * _HEAD_DIM
-        or stride[0] % 8 != 0
-        or stride[0] > max_token_stride
-        or tensor.data_ptr() % 16 != 0
-    ):
-        raise NotImplementedError(
-            f"Simplified sparse attention requires BF16 {name} rows with compact heads and channels, a token stride that is a "
-            f"multiple of 8 elements and at most {max_token_stride}, and a 16-byte aligned base; got dtype={tensor.dtype}, "
-            f"shape={tuple(tensor.shape)}, stride={stride}."
-        )
+def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    extent = 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+    start = tensor.data_ptr()
+    return start, start + extent * tensor.element_size()
+
+
+def _check_no_overlap(writes: dict, reads: dict) -> None:
+    """Destinations may not share bytes with any input or with each other; inputs may share."""
+    spans = {name: _byte_span(tensor) for name, tensor in {**reads, **writes}.items()}
+    names = list(writes)
+    for index, name in enumerate(names):
+        start, end = spans[name]
+        for other in [*names[index + 1 :], *reads]:
+            other_start, other_end = spans[other]
+            if start < other_end and other_start < end:
+                raise ValueError(f"Simplified sparse attention {name} overlaps {other} in memory; pass a separate buffer.")
+
+
+_selected_compiled: set[tuple[int, int, int]] = set()
 
 
 def selected_forward(
@@ -699,8 +703,8 @@ def selected_forward(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sparse attention over caller-selected key rows; no indexer, no autograd.
 
-    Each query row is computed by one CTA over its own selected keys in a
-    fixed order, so a row's output and LSE do not depend on the other rows.
+    Each row's reduction stays inside one CTA and walks its own selected keys
+    in a fixed order, so a row's output and LSE do not depend on the other rows.
     Every one of the ``topk`` index slots is read, including slots at and past
     ``lengths[r]``; those must still name valid key rows.
     """
@@ -728,11 +732,13 @@ def selected_forward(
         raise NotImplementedError("Simplified sparse attention requires all inputs on one CUDA device.")
     if _capability(device) not in _SUPPORTED_CAPABILITIES:
         raise NotImplementedError(f"Simplified sparse attention kernels support SM100 and SM103 only; got capability {_capability(device)}.")
-    _check_token_rows("query", query, heads)
-    _check_token_rows("key", key, _KV_HEADS)
-    _check_token_rows("value", value, _KV_HEADS)
-    if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in (query, key, value)):
+    if any(tensor.dtype != torch.bfloat16 for tensor in (query, key, value)):
+        raise NotImplementedError(f"Simplified sparse attention requires BF16 Q/K/V; got {query.dtype}, {key.dtype}, {value.dtype}.")
+    _check_qkv_rows(query, key, value)
+    if torch.is_grad_enabled() and any(tensor is not None and tensor.requires_grad for tensor in (query, key, value, out, lse)):
         raise NotImplementedError("simplified_sparse_attention_selected_forward has no autograd; call it under torch.no_grad() or inference_mode().")
+    # The kernels may store one row's output before gathering another row's keys, so caller buffers must not alias inputs.
+    writes = {name: tensor for name, tensor in (("out", out), ("lse", lse)) if tensor is not None}
     if out is None:
         out = torch.empty((rows, heads, _HEAD_DIM), device=device, dtype=torch.bfloat16)
     elif out.shape != (rows, heads, _HEAD_DIM) or out.dtype != torch.bfloat16 or not out.is_contiguous() or out.device != device:
@@ -741,6 +747,13 @@ def selected_forward(
         lse = torch.empty((rows, heads), device=device, dtype=torch.float32)
     elif lse.shape != (rows, heads) or lse.dtype != torch.float32 or not lse.is_contiguous() or lse.device != device:
         raise ValueError(f"Simplified sparse attention lse must be contiguous FP32 [R,Hq] on the query device; got {lse.dtype} {tuple(lse.shape)}.")
+    if writes:
+        _check_no_overlap(writes, {"query": query, "key": key, "value": value, "indices": indices, "lengths": lengths})
+    compiled = (device.index, heads, topk)
+    if compiled not in _selected_compiled and torch.cuda.is_current_stream_capturing():
+        raise NotImplementedError(
+            f"Simplified sparse attention compiles Hq={heads}, topk={topk} on first use; call it once eagerly on device {device.index} before CUDA graph capture."
+        )
     if _DEBUG_CHECKS:
         if not bool(((lengths >= 1) & (lengths <= topk)).all()):
             raise RuntimeError(f"Simplified sparse attention debug check: lengths outside [1, {topk}].")
@@ -756,6 +769,7 @@ def selected_forward(
     softmax_max = scratch[rows * topk : rows * (topk + heads)].view(rows, heads)
     softmax_inv_sum = scratch[rows * (topk + heads) :].view(rows, heads)
     entry(query, key, value, indices, lengths, out, lse, teacher, softmax_max, softmax_inv_sum)
+    _selected_compiled.add(compiled)
     return out, lse
 
 
