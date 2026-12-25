@@ -26,10 +26,10 @@ def operand_gate(engine: str, graph, facts) -> None:
     """A forward graph whose declared operands are not one call's is declined (``forward_operand_refusal``)."""
     if facts.is_bwd:
         return
-    from .common.gdp_slot import forward_operand_refusal, node_ports
+    from .common.gdp_slot import node_refusal
 
     (node,) = list(graph.nodes)
-    refusal = forward_operand_refusal(node_ports(node), facts.num_householder)
+    refusal = node_refusal(node)
     if refusal:
         raise NotImplementedError(f"{engine}: {refusal[1]}")
 

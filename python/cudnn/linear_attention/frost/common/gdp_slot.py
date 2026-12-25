@@ -178,16 +178,26 @@ STATE_KINDS = GATE_KINDS + ("FP8_E4M3", "FP8_E5M2")
 OPEN_PIECE_ROWS = LONG_BYTES // (4 * KEY_DIM)  # rows of K fp32 values per head in an open_piece row: x, h and m of the long region
 
 
-def forward_operand_refusal(ports, steps: int):
+UNTYPED = (None, "NOT_SET")  # an output the graph gives no element type
+
+
+def forward_operand_refusal(ports, steps: int, checkpoint: int = 0, after_block: bool = False):
     """Why the operands of a GDP forward are not one call's, or ``None``: ``(error class, text)``.  ``ports`` maps a
-    port to its ``(dtype name, dims)``, as a graph declares them or as the tensors of a call have them.  The kernels
-    take the tokens ``T``, the heads ``H`` and the key width ``K`` from q, the value heads ``HV`` and the value width
-    ``V`` from v, ``HO = max(H, HV)``, the rows ``T * steps`` and the sequences ``N`` from ``cu_seqlens``, and index
-    every other operand by those counts: k and v in q's dtype, k ``[rows, HK, K]`` and v ``[rows, HV, V]`` (or
-    token-major, ``[T, steps, ...]``); ``g`` ``[T, HO]``; beta ``[rows, HO]`` (or ``[T, steps, HO]``); ``a_log`` and
-    ``dt_bias`` ``[HO]``; a state ``[HO, V, K]`` per row, one row per sequence without ``state_indices``; the
-    per-sequence operands ``[N]``; ``open_piece`` ``[N, HO, OPEN_PIECE_ROWS, K]``; the slot rows as
-    :func:`slot_operand_refusal` holds them.  An operand of another extent or element type is not the call's."""
+    port to its ``(dtype name, dims)``, as a graph declares them (inputs and outputs) or as the tensors of a call have
+    them.  The kernels take the tokens ``T``, the heads ``H`` and the key width ``K`` from q, the value heads ``HV``
+    and the value width ``V`` from v, ``HO = max(H, HV)``, the rows ``T * steps`` and the sequences ``N`` from
+    ``cu_seqlens``, and index every other operand by those counts, so each is held to its whole shape, rank and every
+    extent: k and v in q's dtype, k ``[rows, HK, K]`` and v ``[rows, HV, V]`` (or token-major, ``[T, steps, ...]``);
+    ``g`` ``[T, HO]``; beta ``[rows, HO]`` (or ``[T, steps, HO]``); ``a_log`` and ``dt_bias`` ``[HO]``; a state
+    ``[N, HO, V, K]``; the per-sequence operands ``[N]``; ``open_piece`` ``[N, HO, OPEN_PIECE_ROWS, K]``; the slot rows
+    as :func:`slot_operand_refusal` holds them; the summaries of the preceding ranks ``[P, HO, V, K]`` and
+    ``[P, HO, K, K]``; ``O`` ``[T, HO, V]`` in q's dtype; ``final_state`` ``[N, HO, V, K]`` in the seed's dtype;
+    ``composed_initial_state`` ``[1, HO, V, K]``.  Three operands may hold more rows than the call addresses, and the
+    kernels stay inside them: a pool with ``state_indices`` (the indices name its rows, and ``final_state`` is then
+    the pool, of the pool's rows), ``train_states`` (:func:`block_start_rows` or more: a row per block start is
+    written) and ``state_checkpoints`` (the rows of ``checkpoint`` sub-tokens, one more per sequence without
+    ``after_block``, or more).  An output states its dims (``graph.gdp`` infers them) and may leave its element type
+    to the plan; offsets for no sequence go with no token.  Any other extent or element type is not the call's."""
     kind, dims = ports["q"]
     if len(dims) != 3 or kind not in IO_KINDS:
         return (TypeError if len(dims) == 3 else ValueError), f"q must be bfloat16 or float16 [tokens, H, K], got {kind} {list(dims)}"
@@ -213,8 +223,8 @@ def forward_operand_refusal(ports, steps: int):
     if other not in ("FLOAT", kind) or tuple(shape) not in ((rows, out), (tokens, steps, out)):
         return ValueError, f"beta must hold {out} values per row (max(H, HV)) of {rows} rows in fp32 or q's dtype, got {other} {list(shape)}"
     other, shape = ports["cu_seqlens"]
-    if other not in OFFSET_KINDS or len(shape) != 1 or shape[0] < 1:
-        return ValueError, f"cu_seqlens must be [N + 1] offsets in int32 or int64, got {other} {list(shape)}"
+    if other not in OFFSET_KINDS or len(shape) != 1 or shape[0] < 1 or (shape[0] == 1 and tokens):
+        return ValueError, f"cu_seqlens must be [N + 1] offsets in int32 or int64 (a sequence or more for {tokens} tokens), got {other} {list(shape)}"
     sequences = shape[0] - 1
     for name in ("a_log", "dt_bias"):
         if name in ports:
@@ -223,15 +233,25 @@ def forward_operand_refusal(ports, steps: int):
                 return ValueError, f"{name} must be [{out}] (one value per head, max(H, HV)) in fp32, bf16 or fp16, got {other} {list(shape)}"
     state = (out, values, width)
     pooled = "state_indices" in ports
-    for name, kinds, counted in (("initial_state", STATE_KINDS, not pooled), ("train_states", ("FLOAT",), False)):
+    if pooled and "initial_state" not in ports:
+        return ValueError, "state_indices names rows of an initial_state pool, and the graph declares none"
+    blocks = block_start_rows(tokens, sequences)
+    for name, kinds, counted, least in (("initial_state", STATE_KINDS, not pooled, min(sequences, 1)), ("train_states", ("FLOAT",), False, blocks)):
         if name in ports:
             other, shape = ports[name]
-            if other not in kinds or len(shape) != 4 or tuple(shape[1:]) != state or (counted and shape[0] != sequences):
+            formed = other in kinds and len(shape) == 4 and tuple(shape[1:]) == state
+            if formed and name == "train_states" and shape[0] < least:
+                return ValueError, (
+                    f"train_states must be [rows, {out}, {values}, {width}] with rows >= {least}, the block starts of {tokens} tokens in {sequences} "
+                    f"sequences; got {list(shape)}"
+                )
+            if not formed or (shape[0] != sequences if counted else shape[0] < least):
                 first = f"{sequences}" if counted else "rows"
-                per = ", one per sequence" if counted else ""
+                per = ", one per sequence" if counted else f", {least} or more" if formed else ""
                 # the two widths disagree and nothing else: v is named beside the state
-                only_v = other in kinds and len(shape) == 4 and (shape[1], shape[3]) == (out, width) and not (counted and shape[0] != sequences)
-                lead = f"v holds {values} values per row and {name}'s rows hold {shape[2]}: " if only_v else ""
+                rows_fit = not counted or shape[0] == sequences
+                only_v = other in kinds and len(shape) == 4 and (shape[1], shape[3]) == (out, width) and shape[2] != values and rows_fit
+                lead = f"v holds {values} values per row and the rows of {name} hold {shape[2]}: " if only_v else ""
                 return ValueError, f"{lead}{name} must be [{first}, {out}, {values}, {width}] (rows of [HO, V, K]{per}), got {other} {list(shape)}"
     slot = ("positions", "state_indices", "num_accepted_tokens")
     for name, kinds in zip(slot, (OFFSET_KINDS, OFFSET_KINDS, ("INT32",))):
@@ -249,10 +269,37 @@ def forward_operand_refusal(ports, steps: int):
         refusal = slot_operand_refusal(rows, sequences, key[-2], heads_v, out)
         if refusal:
             return ValueError, refusal
-    for name, shape in (("O", (tokens, out, values)), ("final_state", state)):  # outputs: where the graph gives them dims
-        dims = ports.get(name, (None, ()))[1]
-        if dims and tuple(dims[-len(shape) :]) != shape:
-            return ValueError, f"{name} must end in {list(shape)}, got {list(dims)}"
+    ranks = None
+    for name, row in (("preceding_state_update", state), ("preceding_transition", (out, width, width))):
+        if name in ports:
+            other, shape = ports[name]
+            if other != "FLOAT" or len(shape) != 4 or tuple(shape[1:]) != row or shape[0] < 1 or ranks not in (None, shape[0]):
+                wants = ", ".join(str(d) for d in row)
+                return ValueError, f"{name} must be fp32 [P, {wants}] (a row per preceding rank, P on both summaries), got {other} {list(shape)}"
+            ranks = shape[0]
+    seed = ports["initial_state"] if "initial_state" in ports else None
+    held = seed[1][0] if pooled else sequences
+    whose = "the rows of the initial_state pool, which it is written to" if pooled else "one row per sequence of cu_seqlens"
+    outputs = (
+        ("O", (tokens, out, values), "a row per token of q", (kind,)),
+        ("final_state", (held, *state), whose, (seed[0],) if seed else STATE_KINDS),
+        ("composed_initial_state", (1, *state), "the one row the preceding summaries fold into", ("FLOAT",)),
+    )
+    for name, shape, what, kinds in outputs:  # an output the graph gives no type has the plan's
+        if name not in ports:
+            continue
+        other, dims = ports[name]
+        if tuple(dims) != shape or other not in UNTYPED + kinds:
+            wants = "" if other in UNTYPED + kinds else f" in {' or '.join(kinds)}"
+            return ValueError, f"{name} must be {list(shape)} ({what}){wants}, got {other} {list(dims)}"
+    if "state_checkpoints" in ports:
+        dims = ports["state_checkpoints"][1]
+        least = max(tokens * steps // checkpoint + (0 if after_block else sequences), 1) if checkpoint else 0
+        if len(dims) != 4 or tuple(dims[1:]) != state or dims[0] < least:
+            return ValueError, (
+                f"state_checkpoints must be [rows, {out}, {values}, {width}] with rows >= {least}, the checkpoints of {tokens * steps} sub-tokens in "
+                f"{sequences} sequences; got {list(dims)}"
+            )
     return None
 
 
@@ -260,6 +307,13 @@ def node_ports(node):
     """A graph node's ``{port: (dtype name, dims)}``, inputs and outputs, as :func:`forward_operand_refusal` reads them."""
     ports = (*node.inputs.items(), *node.outputs.items())
     return {name: (getattr(t.get_data_type(), "name", None), tuple(int(d) for d in t.dim or ())) for name, t in ports if t is not None}
+
+
+def node_refusal(node):
+    """:func:`forward_operand_refusal` of the declarations of a GDP forward node."""
+    params = node.params
+    steps, checkpoint = int(params.get("num_householder", 1) or 1), int(params.get("checkpoint_every_n_tokens", 0) or 0)
+    return forward_operand_refusal(node_ports(node), steps, checkpoint, bool(params.get("checkpoint_after_block", False)))
 
 
 def pool_rows_nest(shape, steps, unit: int) -> bool:

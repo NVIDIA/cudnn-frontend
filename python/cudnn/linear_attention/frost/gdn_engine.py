@@ -232,9 +232,9 @@ class CompiledGdn:
         if self.call_invariant:
             self.plan_name = "GdpStepFrostEngine (GDP)"
         if node.node_type.name == "GDP":  # the launches index every operand by q, v and cu_seqlens
-            from .common.gdp_slot import forward_operand_refusal, node_ports
+            from .common.gdp_slot import node_refusal
 
-            refusal = forward_operand_refusal(node_ports(node), int(node.params.get("num_householder", 1) or 1))
+            refusal = node_refusal(node)
             if refusal:
                 raise ValueError(f"{self.plan_name}: {refusal[1]}")
         self.device = current_device()
@@ -1027,7 +1027,8 @@ class CompiledGdn:
         if not overridden:
             return
         if self.checks_shapes:
-            raise ValueError(f"{self.plan_name}: a plan on open_chunk slots or past 8192 tokens takes no shape override; it runs the shapes it was built for")
+            served = "a plan of a slot call, of a span call or of a call past 8192 tokens"
+            raise ValueError(f"{self.plan_name}: {served} takes no shape override; it runs the shapes it was built for")
         views = variant_pack.operands(slots)
         for name, index, shape, kind in self.shaped_ports:
             if name == "train_states":  # its own byte count above; a producer without one is taken as given

@@ -5479,7 +5479,7 @@ def test_gdp_span_call_refuses_operands_of_other_extents(backend, gate):
         ("v", v.half(), TypeError, "v must have q's dtype"),
         ("q", q.half(), TypeError, "k must have q's dtype"),
         ("k", k[..., :120], ValueError, "k must hold q's 128 values per row"),
-        ("v", v[..., :56], ValueError, "v holds 56 values per row and initial_state's rows hold 64"),
+        ("v", v[..., :56], ValueError, "v holds 56 values per row and the rows of initial_state hold 64"),
         ("cu_seqlens", views["cu_seqlens"].unsqueeze(1), ValueError, "cu_seqlens must be [N + 1] offsets"),
         ("positions", views["positions"][:1], ValueError, "positions must be [N] = [2]"),
     ]
@@ -5691,17 +5691,26 @@ GDP_NODE_ATTRIBUTES = (
 ).split()
 
 
-def redeclared_gdp_graph(held, override=False):
+def redeclared_gdp_graph(held, override=False, changes=(), out_dims=None, on_port=(), types=()):
     """The GDP graph of the op's last call declared again port by port, as a caller of the graph API builds one:
-    ``(graph, ports by name with "O" and "final_state", operands by name as the op bound them)``."""
+    ``(graph, ports by name with "O" and "final_state", operands by name as the op bound them)``.  ``changes`` gives
+    an input other ``(dims, element type)``; an output gets other dims through ``out_dims`` (the keyword of
+    ``graph.gdp``) or ``on_port`` (``set_dim`` on the returned port) and another element type through ``types``."""
     (node,) = list(held["graph"].nodes)
     uid = lambda t: getattr(t, "uid", t)  # noqa: E731
     named = {uid(t): name for name, t in (*node.inputs.items(), *node.outputs.items()) if t is not None}
     operands = {named[uid(port)]: tensor for port, tensor in held["pack"].items()}
     graph = cudnn.pygraph(is_override_shape_enabled=True) if override else cudnn.pygraph()
-    ports = {name: graph.tensor([int(d) for d in t.dim], data_type=t.get_data_type(), name=name) for name, t in node.inputs.items() if t is not None}
+    declared = {name: ([int(d) for d in t.dim], t.get_data_type()) for name, t in node.inputs.items() if t is not None}
+    declared.update(changes)
+    ports = {name: graph.tensor(list(dims), data_type=kind, name=name) for name, (dims, kind) in declared.items()}
     attributes = {name: node.params.get(name) for name in GDP_NODE_ATTRIBUTES if node.params.get(name) is not None}
-    outputs = graph.gdp(**ports, **attributes, name="gdp")
+    outputs = graph.gdp(**ports, **attributes, name="gdp", **({"out_dims": out_dims} if out_dims is not None else {}))
+    made = dict(zip(("O", "final_state"), outputs))
+    for name, dims in dict(on_port).items():
+        made[name].set_dim(list(dims)).set_stride([math.prod(dims[axis + 1 :]) for axis in range(len(dims))])
+    for name, kind in dict(types).items():
+        made[name].set_data_type(kind)
     ports["O"] = outputs[0]
     if "final_state" in operands:
         ports["final_state"] = outputs[1]
@@ -5743,6 +5752,7 @@ def test_gdp_call_invariant_graph_holds_the_bound_shapes_on_every_execute(backen
         stores[name], views[name] = (stores[shared], views[shared]) if shared else guarded(before.get(id(t), t))
     states = [name for name in ("initial_state", "final_state") if name in views]
     short = ["O", "g", states[-1]]
+    wrote = [name for name in ("O", *states, "train_states") if name in views]  # what the op's call left there is the reference
     for stage in ("the first execute", "an execute after a run"):
         kept = {name: store.clone() for name, store in stores.items()}
         for name in short:
@@ -5755,10 +5765,128 @@ def test_gdp_call_invariant_graph_holds_the_bound_shapes_on_every_execute(backen
             assert_bitwise(f"{stage}: the shorter {name} and the elements around it", store, was)
             for port, held_store in stores.items():
                 assert_bitwise(f"{stage}: {port} and the elements around it after the refusal of a shorter {name}", held_store, kept[port])
+        for name in wrote:  # the bytes in front of the op's call where it read them, another value where it only wrote
+            first = before.get(id(operands[name]))
+            views[name].copy_(first) if first is not None else views[name].fill_(9.0)
         execute_redeclared(graph, ports, views)
-        assert bool(torch.isfinite(views["O"].float()).all())
+        for name in wrote:
+            assert_bitwise(f"{stage}: {name} against the op's call", views[name], operands[name])
         for name, store in stores.items():
             assert_bitwise(f"the elements around {name} after the call", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("call", ["stateless", "pool", "span", "slot", "train_states"])
+def test_gdp_direct_graph_refuses_output_declarations_that_are_not_the_calls(backend, monkeypatch, call):
+    """``graph.gdp`` keeps the dims a caller gives an output (``out_dims``, or ``set_dim`` on the port), and a tensor
+    of those dims passes every binding check, so the operand rule holds the outputs to their whole shape as it holds
+    the inputs: ``final_state`` is a row per sequence (the pool's rows with ``state_indices``) and ``O`` a row per
+    token.  A final state declared with one row for three sequences (the forward would store the others behind it),
+    with a row fewer or more, with an axis more or two axes as one, ``O`` with a token fewer, an axis more or two axes
+    as one, ``O`` in another element type than q's, a final state in another than its seed's, a pool without rows and
+    a ``train_states`` buffer below the block starts are declined by ``gdp_step_frost`` and refused by ``build_gdn``,
+    by name; the graph executed with a tensor of the declared dims raises before a launch, and every operand and the
+    elements on both sides of it keep their bytes.  An output whose dims were removed is refused by ``build_gdn``; the
+    graph infers the call's dims for it when it validates, and the plan refuses a one-row tensor bound to it.  The graph as the call declares it returns the op's bytes."""
+    from cudnn.linear_attention.frost import gdn_engine
+    from cudnn.linear_attention.ops.common import select_plan
+
+    held = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[5, 9, 4] if call == "slot" else [64, 64, 70], H=2)
+    kw = dict(batch_invariant=True, call_invariant=True)
+    index = torch.tensor([3, 0, 1], dtype=torch.int32, device="cuda")
+    at = torch.zeros(case.N, dtype=torch.int64, device="cuda")
+    if call == "stateless":
+        kw["output_final_state"] = True
+    elif call == "pool":
+        set_seed(SEED + 7)
+        kw.update(initial_state=torch.randn(5, case.HO, case.V, case.K, device="cuda"), state_indices=index, output_final_state=True)
+    elif call == "span":
+        kw.update(initial_state=random_state(case), positions=at, open_piece=torch.full((case.N, case.HO, 256, case.K), PIECE_FILL, device="cuda"))
+    elif call == "slot":
+        pool, chunk = new_slots(case, 5)
+        kw.update(initial_state=pool, open_chunk=chunk, state_indices=index, positions=at)
+    else:
+        kw.update(output_final_state=True, train_states=train_buffer(case))
+    before = {id(t): t.clone() for t in kw.values() if isinstance(t, torch.Tensor)}
+    op("gdp")(*op_args(case), **kw)
+    graph, ports, operands = redeclared_gdp_graph(held)
+    stores, views = {}, {}
+    for name, t in operands.items():
+        shared = next((first for first in views if operands[first] is t), None)  # the state written in place
+        stores[name], views[name] = (stores[shared], views[shared]) if shared else guarded(before.get(id(t), t))
+    kept = {name: store.clone() for name, store in stores.items()}
+    launched = []
+    inner = gdn_engine.CompiledGdn.run
+    monkeypatch.setattr(gdn_engine.CompiledGdn, "run", lambda self, *args, **rest: launched.append(1) or inner(self, *args, **rest))
+    T, N, HO, V, K = operands["q"].shape[0], case.N, case.HO, case.V, case.K
+    rows = operands["initial_state"].shape[0] if "state_indices" in operands else N
+    final, out = [rows, HO, V, K], [T, HO, V]
+    whose = f"final_state must be {final}"
+    wrong = [
+        (dict(final_state=[1, HO, V, K]), whose),
+        (dict(final_state=[rows - 1, HO, V, K]), whose),
+        (dict(final_state=[rows + 1, HO, V, K]), whose),
+        (dict(final_state=[1, *final]), whose),
+        (dict(final_state=[rows * HO, V, K]), whose),
+        (dict(O=[T - 1, HO, V]), f"O must be {out}"),
+        (dict(O=[1, *out]), f"O must be {out}"),
+        (dict(O=[T, HO * V]), f"O must be {out}"),
+    ]
+    cells = [(dict(out_dims=dims), dims, message, True) for dims, message in wrong] + [(dict(on_port=dims), dims, message, True) for dims, message in wrong]
+    for how in ("out_dims", "on_port"):  # no dims: the graph infers the call's when it validates
+        cells.append(({how: dict(final_state=[])}, dict(final_state=[1, HO, V, K]), whose, None))
+        cells.append(({how: dict(O=[])}, dict(O=[1, HO, V]), f"O must be {out}", None))
+    cells.append((dict(types=dict(O=cudnn.data_type.FLOAT)), {}, f"O must be {out} (a row per token of q) in BFLOAT16", True))
+    if "initial_state" in operands:  # the support gates name the pair of state types in front of the rule
+        cells.append((dict(types=dict(final_state=cudnn.data_type.BFLOAT16)), {}, f"{whose} (", False))
+    if call == "stateless":  # offsets for no sequence beside the call's tokens
+        alone = dict(cu_seqlens=([1], cudnn.data_type.INT32))
+        cells.append((dict(changes=alone), dict(cu_seqlens=[1]), "cu_seqlens must be [N + 1] offsets in int32 or int64 (a sequence or more for", True))
+    if call == "pool":
+        none, text = dict(initial_state=([0, HO, V, K], cudnn.data_type.FLOAT)), f"initial_state must be [rows, {HO}, {V}, {K}] (rows of [HO, V, K], 1 or more)"
+        cells.append((dict(changes=none), dict(initial_state=[0, HO, V, K]), text, False))
+    if call == "train_states":
+        need = la_ops.gated_delta_product_train_state_slots(T, N)
+        few = dict(train_states=([need - 1, HO, V, K], cudnn.data_type.FLOAT))
+        cells.append((dict(changes=few), dict(train_states=[need - 1, HO, V, K]), f"train_states must be [rows, {HO}, {V}, {K}] with rows >= {need}", True))
+    for how, dims, message, named in cells:
+        if named is None:  # selected with the inferred dims, which the plan holds the one-row tensor to at execute
+            select_plan(redeclared_gdp_graph(held, **how)[0], "gdp_step_frost")
+        else:
+            with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: " + (re.escape(message) if named else "")):
+                select_plan(redeclared_gdp_graph(held, **how)[0], "gdp_step_frost")
+        with pytest.raises(ValueError, match=re.escape(message)):
+            gdn_engine.build_gdn(redeclared_gdp_graph(held, **how)[0])
+        bound, guards = dict(views), {}
+        for name, shape in dims.items():
+            guards[name], bound[name] = guarded(torch.zeros(shape, dtype=views[name].dtype, device="cuda"))
+        for name, kind in how.get("types", {}).items():
+            other = torch.float32 if kind == cudnn.data_type.FLOAT else torch.bfloat16
+            guards[name], bound[name] = guarded(torch.zeros(views[name].shape, dtype=other, device="cuda"))
+        was = {name: store.clone() for name, store in guards.items()}
+        built = redeclared_gdp_graph(held, **how)
+        with pytest.raises(ValueError if named is None else cudnn.cudnnGraphNotSupportedError):
+            execute_redeclared(built[0], built[1], bound)
+        assert named is None or not launched, f"{how}: a launch ran"
+        launched.clear()  # the plan's own refusal of a bound shape is raised inside run, in front of its launches
+        for name, store in guards.items():
+            assert_bitwise(f"the tensor bound as {name} under {how} and the elements around it", store, was[name])
+        for other, store in stores.items():
+            assert_bitwise(f"{other} and the elements around it after the refusal of {how}", store, kept[other])
+    wrote = [name for name in ("O", "initial_state", "final_state", "train_states", "open_chunk", "open_piece") if name in views]
+    for name in wrote:
+        first = before.get(id(operands[name]))
+        views[name].copy_(first) if first is not None else views[name].fill_(9.0)
+    kept = {name: store.clone() for name, store in stores.items()}
+    select_plan(redeclared_gdp_graph(held)[0], "gdp_step_frost")
+    gdn_engine.build_gdn(redeclared_gdp_graph(held)[0])
+    execute_redeclared(graph, ports, views)
+    assert launched
+    for name in wrote:
+        assert_bitwise(f"{name} of the graph as the call declares it against the op's call", views[name], operands[name])
+    for name, store in stores.items():
+        assert_bitwise(f"the elements around {name} after the call", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -8898,7 +9026,7 @@ def test_gdp_train_states_version_moves_only_for_a_call_that_wrote(backend):
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_train_states_graph_checks_its_buffer(backend, monkeypatch):
-    """A graph with the ``train_states`` port protects the buffer without the wrapper: it does not build with fewer rows
+    """A graph with the ``train_states`` port protects the buffer without the wrapper: it is not supported with fewer rows
     than the call can store, and each execute refuses a bound buffer of another dtype or extent, with spaced rows, off a
     16-byte boundary or sharing bytes with an operand, on a cold plan and behind many rebinds.  A lazily negated read
     operand is refused behind a warm launcher as on the first call, and ``train_states`` is a keyword of the builder."""
@@ -8914,7 +9042,7 @@ def test_gdp_train_states_graph_checks_its_buffer(backend, monkeypatch):
     short = torch.full((3, *shape[1:]), TRAIN_FILL, device="cuda")
     with monkeypatch.context() as patched:
         patched.setattr(gdp_ops, "check_train_states", lambda *args, **kwargs: None)
-        with pytest.raises(ValueError, match="train_states must be \\[rows, .* with rows >= 2"):
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="train_states must be \\[rows, .* with rows >= 2"):
             train_fwd(case, short[1:2], output_final_state=False)
     assert bool((short == TRAIN_FILL).all())
 
