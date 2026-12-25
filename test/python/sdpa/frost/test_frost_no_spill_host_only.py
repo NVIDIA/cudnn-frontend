@@ -104,7 +104,7 @@ elif body == "sm120_bwd":
     path = os.path.join(os.path.dirname(bwd_api.__file__), "kernels", bwd_api._SM120_KERNEL_FILE)
     mod = load_template(path, TemplateParams(dtype_qkv=DT, is_causal=causal, causal_top_left=causal), tag="spill_gate_sm120_bwd")
     mod.compile((12, 0), b=B, qh=HQ, sq=S, skv=S, d_qk=d, d_v=dv, kvh=HKV)
-elif body == "sm120_bwd_wide":
+elif body in ("sm120_bwd_wide", "sm80_bwd"):
     import math
     from types import SimpleNamespace
 
@@ -113,7 +113,7 @@ elif body == "sm120_bwd_wide":
     from cudnn.sdpa.bwd.config_sm80 import bwd_params_for_flavor
     from cudnn.sdpa.bwd.kernels.sm80 import prepared_host
 
-    overrides = SdpaBwdDslSm120Wide._native_template_overrides
+    overrides = SdpaBwdDslSm120Wide._native_template_overrides if body == "sm120_bwd_wide" else ()
     policy = bwd_api._sm80_bwd_sched_policy(is_causal=causal, deterministic=False, thd=False)
     params = bwd_params_for_flavor("llama", io_bf16=case["dtype"] == "bf16", d_qk=d, d_v=dv, is_causal=causal, sched_policy=policy, **dict(overrides))
     mod = bwd_api._load_sm80_bwd_module(params)
@@ -123,7 +123,7 @@ elif body == "sm120_bwd_wide":
     )
     regions, _ = prepared_host.workspace_regions(api)
     zeros = tuple((regions[i][0], math.prod(regions[i][1])) if regions[i] is not None else (0, 0) for i in (0, 4, 5, 6))
-    tag = f"spill_gate_sm120_bwd_wide_{d}x{dv}_{case['dtype']}"
+    tag = f"spill_gate_{body}_{d}x{dv}_{case['dtype']}"
     prepared_host._compile_artifact(mod, None, bwd_geometry() + (None,) * 6, regions, zeros, CDT, cutlass.Float32, 0, 0, B, False, False, None, tag, 0)
 else:
     raise SystemExit("unknown body " + body)
@@ -132,6 +132,9 @@ print("COMPILED")
 
 # (target, body, d_qk, d_v, Q heads per KV head). Causal, the arm the 4.9.0 regression hit; half precision only.
 _CASES = [
+    ("sm_80", "sm80_bwd", 192, 128, 8),
+    ("sm_80", "sm80_bwd", 192, 192, 8),
+    ("sm_80", "sm80_bwd", 256, 256, 8),
     ("sm_90a", "sm90_fwd", 64, 64, 8),
     ("sm_90a", "sm90_fwd", 128, 128, 8),
     ("sm_90a", "sm90_fwd", 256, 256, 8),

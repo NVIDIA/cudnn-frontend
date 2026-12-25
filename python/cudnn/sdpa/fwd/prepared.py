@@ -1304,8 +1304,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
             )
 
         owner = fn = None
-        if getattr(api, "batch_invariant", False):
-            # The batch-invariant class's ordered fixup, on the dense combine's positional frame.
+        if getattr(api, "batch_invariant", False) and not s.fused_split:
+            # The batch-invariant class's ordered fixup, on the dense combine's positional frame. A fused split folds in the launch.
             from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
 
             owner = bi_fixup.compile_ptr(
@@ -1326,7 +1326,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
             fn = positional_entry(owner)
             if fn is None:
                 raise NotImplementedError("the batch-invariant fixup artifact exposes no positional tvm-ffi entry")
-        elif not s.fused_split:
+        elif not s.fused_split and not getattr(api, "batch_invariant", False):
             # The combine kernel's FORM (a plan-time specialization: the declared B / H_q / S_q, the split and the plan's device,
             # never a runtime value; _split_combine_decode_grid states the rule and reads the device the adapter recorded).
             decode_grid = _split_combine_decode_grid(api, s.b, s.qh, s.s_q_max, s.split)

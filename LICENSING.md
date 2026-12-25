@@ -63,6 +63,10 @@ BSD-3-Clause Blackwell/SM107 chunked GDN prefill kernel and tile scheduler (`SPD
 on `prefill_bt64.py` and `prefill_tile_scheduler.py`). Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
 identifies the sources.
 
+The packed CSA layout, routing and selection-window helpers in `python/cudnn/csa/selection_cp/`
+and the training example in `benchmark/csa/selection_cp_training.py` adapt cuLA under Apache-2.0.
+Entry 15 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the upstream revision.
+
 ## Apache-2.0 modifications to existing licensed code
 
 The OSS warning cleanup licenses its NVIDIA modifications under Apache-2.0,

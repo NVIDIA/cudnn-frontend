@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fixed-payload compact THD batch checks for page loads: SM107 native D64, the D512 2x2 and shared D256-envelope bodies, and the
-SM120 half general tile (``arch="sm120"``)."""
+"""Fixed-payload compact THD batch checks for page loads: SM107 native D64, the D512 2x2 and shared D256-envelope bodies, the
+SM120 half general tile (``arch="sm120"``), and the SM100 packed split and lookahead bodies at any GQA group (``arch="sm100"``)."""
 
 import math
 
@@ -21,7 +21,9 @@ from sm107_half_test_utils import _rubin_only
         ("bfloat16", 1, True, 64),
     ],
 )
-def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64, arch="sm107", tile_m=None, d_v=None, stats_log2=False):
+def test_thd_batch_and_golden(
+    dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64, arch="sm107", tile_m=None, d_v=None, stats_log2=False, h=8, kh=2, k_nhd=False
+):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100, SdpaFwdDslSm120
 
     if arch == "sm107":
@@ -31,10 +33,12 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
     dtype = getattr(torch, dtype_name)
     d_v = d_v or d
     kv_dtype = getattr(torch, kv_name or dtype_name)
-    h, kh, sq, page, blocks = 8, 2, 17, 16, 17
+    sq, page, blocks = 17, 16, 17
     rng = torch.Generator().manual_seed(93612)
     q = (torch.randn(5, h, sq, d, generator=rng) * 0.3).to(dtype).cuda()
     k = (torch.randn(89, kh, page, d, generator=rng) * 0.3).to(kv_dtype).cuda()
+    if k_nhd:  # the same values in a token-major pool
+        k = k.transpose(1, 2).contiguous().transpose(1, 2)
     v = (torch.randn(89, page, kh, d_v, generator=rng) * 0.3).to(kv_dtype).cuda().transpose(1, 2)
     kt = torch.stack([torch.randperm(89, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
     vt = torch.stack([torch.randperm(89, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
@@ -91,13 +95,20 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
                 assert api._k_mod.__file__.endswith(expected), api._k_mod.__file__
                 assert api._k_mod.PARAMS.page_size == page and api._k_mod.PARAMS.thd_varlen
             else:
-                if d == 64:
-                    flavor, expected = (64, 64), "sm100/d128_f16_single_q/kernel.py" if split_kv > 1 else "sm107/d128_f16_multi_q/kernel.py"
+                if d in (64, 128) and split_kv > 1:
+                    flavor, expected = (d, d), "sm100/d128_f16_single_q/kernel.py"
+                elif d == 64:
+                    flavor, expected = (64, 64), "sm107/d128_f16_multi_q/kernel.py"
+                elif d == 128:
+                    flavor, expected = (128, 128), "sm100/d128_f16_multi_q/kernel.py"
                 else:
                     flavor, expected = ((512, 512), "sm107/d512_f16_2x2/kernel.py") if d == 512 else ((256, 256), "sm100/d256_f16_lookahead/kernel.py")
                 assert api.flavor == flavor
                 assert api._k_mod.__file__.endswith(expected)
                 assert api._k_mod.CFG.PAGED_KV and api._k_mod.CFG.THD_VARLEN
+                if arch == "sm100" and packed:
+                    # SM100 packs the whole group, dead tail rows when it does not divide the 128-row tile.
+                    assert (api._k_mod.HEADS_PER_TILE, api._k_mod.LIVE_Q_ROWS) == (h // kh, 128 // (h // kh) * (h // kh))
             plans[b] = api
         api = plans[b]
         ws = torch.empty(max(1, api.scratch_workspace_bytes()), dtype=torch.uint8, device="cuda")
@@ -150,7 +161,7 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
     actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
     storage = f"-{kv_name}" if kv_name is not None else ""
     split_tag = f"-split{split_kv}" if split_kv > 1 else ""
-    arch_tag = f"-{arch}-m{tile_m}" if arch != "sm107" else ""
+    arch_tag = {"sm107": "", "sm100": f"-sm100-g{h // kh}"}.get(arch, f"-{arch}-m{tile_m}" + (f"-g{h // kh}" if h // kh != 4 else ""))
     width = f"d{d}" if d_v == d else f"d{d}v{d_v}"
     if stats_log2:  # the goldens record natural-log Stats; the reference above checks the base
         return

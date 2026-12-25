@@ -1,0 +1,179 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Hopper multi-Q (D128, D192, D256) dense graphs with execute-time shape overrides: live extents below the declaration."""
+
+import itertools
+
+import pytest
+import torch
+
+from frost_test_utils import _SM, requires_dsl
+from test_sdpa_fwd_d128_sm90_lengths import _reference
+from test_utils import torch_fork_set_rng
+
+pytestmark = [requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires Hopper")]
+
+_SENTINEL = -7.0
+_GUARD = 1 << 16
+# One L0 case per dtype x (flavor, mask, storage, lengths) path; the full product is L1.
+_L0 = {(128, "tl", "run_sized", False), (128, "br", "declared", False), (192, "none", "declared", False), (256, "tl", "run_sized", True)}
+_CASES = [
+    pytest.param(
+        d,
+        mask,
+        storage,
+        padded,
+        id=f"d{d}-{mask}-{storage}-{'lengths' if padded else 'dense'}",
+        marks=pytest.mark.L0 if (d, mask, storage, padded) in _L0 else pytest.mark.L1,
+    )
+    for d, mask, storage, padded in itertools.product((128, 192, 256), ("none", "tl", "br"), ("declared", "run_sized"), (False, True))
+]
+
+
+def _bshd(b, h, s, d):
+    return [s * h * d, d, h * d, 1]
+
+
+def _declare(B, hq, hk, S, d, io, mask, padded):
+    import cudnn
+
+    g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT, is_override_shape_enabled=True)
+    q = g.tensor(dim=(B, hq, S, d), stride=_bshd(B, hq, S, d), data_type=io).set_uid(1)
+    k = g.tensor(dim=(B, hk, S, d), stride=_bshd(B, hk, S, d), data_type=io).set_uid(2)
+    v = g.tensor(dim=(B, hk, S, d), stride=_bshd(B, hk, S, d), data_type=io).set_uid(3)
+    lengths = {}
+    if padded:
+        lengths = dict(
+            use_padding_mask=True,
+            seq_len_q=g.tensor(dim=(B, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.INT32).set_uid(6),
+            seq_len_kv=g.tensor(dim=(B, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.INT32).set_uid(7),
+        )
+    masks = dict(none={}, tl=dict(use_causal_mask=True), br=dict(use_causal_mask_bottom_right=True))
+    o, stats = g.sdpa(name="sdpa", q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5, **masks[mask], **lengths)
+    o.set_uid(4).set_output(True).set_dim([B, hq, S, d]).set_stride(_bshd(B, hq, S, d)).set_data_type(io)
+    stats.set_uid(5).set_output(True).set_dim([B, hq, S, 1]).set_stride([hq * S, S, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.validate()
+    g.build_operation_graph()
+    return g
+
+
+def _graph(B, hq, hk, S, d, io, mask, padded):
+    import cudnn
+
+    g = _declare(B, hq, hk, S, d, io, mask, padded)
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.check_support()
+    assert "sdpa_fwd_sm90_d128_multi_q" in g.get_plan_name_at_index(0), g.get_plan_name_at_index(0)
+    g.build_plan_at_index(0)
+    return g
+
+
+def _storage(storage, B, b, S, s_live, h, w, fill, dtype):
+    """(whole allocation, live (b, s, h, w) view, override stride, untouched region past the live extent)."""
+    if storage == "declared":
+        full = torch.full((B, S, h, w), fill, device="cuda", dtype=dtype)
+        return full, full[:b, :s_live], _bshd(B, h, S, w), lambda: torch.cat([full[:b, s_live:].flatten(), full[b:].flatten()])
+    n = b * s_live * h * w
+    full = torch.full((n + _GUARD,), fill, device="cuda", dtype=dtype)
+    return full, full[:n].view(b, s_live, h, w), _bshd(b, h, s_live, w), lambda: full[n:]
+
+
+def _stats_storage(storage, B, b, S, s_live, h):
+    """Head-major Stats, as declared: (whole allocation, live (b, h, s, 1) view, override stride, region past the live extent)."""
+    if storage == "declared":
+        full = torch.full((B, h, S, 1), _SENTINEL, device="cuda", dtype=torch.float32)
+        return full, full[:b, :, :s_live], [h * S, S, 1, 1], lambda: torch.cat([full[:b, :, s_live:].flatten(), full[b:].flatten()])
+    n = b * h * s_live
+    full = torch.full((n + _GUARD,), _SENTINEL, device="cuda", dtype=torch.float32)
+    return full, full[:n].view(b, h, s_live, 1), [h * s_live, s_live, 1, 1], lambda: full[n:]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("d, mask, storage, padded", _CASES)
+@torch_fork_set_rng(seed=2309)
+def test_dense_override_stays_inside_the_live_extent(dtype, d, mask, storage, padded):
+    """A dense graph with shape overrides runs the multi-Q owner on the live (b, s_q, s_kv). Every live O and Stats row
+    matches an FP32 reference under the declared mask taken at the live lengths (a square declaration does not make
+    top-left and bottom-right the same mask once s_q != s_kv; under bottom-right a live s_q > s_kv leaves the first rows
+    keyless), and nothing past the live O or Stats extent is written.
+    Unused input rows, and padding inside the live extent with per-batch lengths, hold NaN and must not be read."""
+    import cudnn
+
+    B, hq, hk, S = 4, 8, 2, 512
+    io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
+    g = _graph(B, hq, hk, S, d, io, mask, padded)
+    ws = torch.empty(max(g.get_workspace_size_plan_at_index(0), 1), device="cuda", dtype=torch.uint8)
+
+    for b, sq, skv in ((B, S, S), (2, 300, 300), (3, 200, 457), (1, 1, 257), (2, 129, 300), (2, 300, 129)):
+        live = {n: torch.randn(b, s, h, d, device="cuda", dtype=dtype) * 0.5 for n, s, h in (("q", sq, hq), ("k", skv, hk), ("v", skv, hk))}
+        q_lengths = [max(sq - 37 * i, 0) if padded else sq for i in range(b)]
+        kv_lengths = [max(skv - 53 * i, 1) if padded else skv for i in range(b)]
+        for i, (ql, kl) in enumerate(zip(q_lengths, kv_lengths)):
+            live["q"][i, ql:] = float("nan")
+            live["k"][i, kl:] = float("nan")
+            live["v"][i, kl:] = float("nan")
+        bufs = {}
+        for name, s_live, h, fill in (("q", sq, hq, float("nan")), ("k", skv, hk, float("nan")), ("v", skv, hk, float("nan")), ("o", sq, hq, _SENTINEL)):
+            bufs[name] = _storage(storage, B, b, S, s_live, h, d, fill, dtype)
+            if name in live:
+                bufs[name][1].copy_(live[name])
+        st, st_view, st_stride, st_past = _stats_storage(storage, B, b, S, sq, hq)
+        pack = {i + 1: bufs[n][1].permute(0, 2, 1, 3) for i, n in enumerate(("q", "k", "v", "o"))}
+        pack[5] = st_view
+        shapes = [[b, hq, sq, d], [b, hk, skv, d], [b, hk, skv, d], [b, hq, sq, d], [b, hq, sq, 1]]
+        overrides = dict(override_uids=[1, 2, 3, 4, 5], override_shapes=shapes, override_strides=[bufs[n][2] for n in ("q", "k", "v", "o")] + [st_stride])
+        if padded:
+            for uid, values in ((6, q_lengths), (7, kv_lengths)):
+                pack[uid] = torch.tensor(values, dtype=torch.int32, device="cuda").view(b, 1, 1, 1)
+                overrides["override_uids"].append(uid)
+                overrides["override_shapes"].append([b, 1, 1, 1])
+                overrides["override_strides"].append([1, 1, 1, 1])
+        g.execute_plan_at_index(pack, ws, 0, **overrides)
+        torch.cuda.synchronize()
+
+        ref, ref_stats = _reference(*(live[n].transpose(1, 2) for n in ("q", "k", "v")), q_lengths, kv_lengths, mask)
+        where = f"b={b} s_q={sq} s_kv={skv}"
+        torch.testing.assert_close(bufs["o"][1].transpose(1, 2).float(), ref.float(), atol=2e-2, rtol=2e-2, msg=lambda m: f"{where}: {m}")
+        torch.testing.assert_close(st_view[..., 0], ref_stats, atol=1e-3, rtol=1e-3, msg=lambda m: f"{where}: {m}")
+        assert (bufs["o"][3]() == _SENTINEL).all(), f"{where}: O written past the live extent"
+        assert (st_past() == _SENTINEL).all(), f"{where}: Stats written past the live extent"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("B", [65535, 65536])
+def test_dense_override_declared_batch_fits_the_grid_with_default_knobs(B):
+    """The bounded plan launches the live batch on gridDim.z in NATURAL order, so a declaration past 65535 is refused, empty
+    knob record included, and a pinned LPT policy is outside the domain."""
+    import cudnn
+    from cudnn.engines.manifest import family_for
+
+    g = _declare(B, 1, 1, 2, 128, cudnn.data_type.BFLOAT16, "none", False)
+    owner = family_for(g).offered_ids()["sdpa_fwd_sm90_d128_multi_q"]
+    if B > 65535:
+        with pytest.raises(Exception, match="65535"):
+            g.create_execution_plan(owner, {})
+            g.check_support()
+        return
+    g.create_execution_plan(owner, {})
+    g.check_support()
+    lpt = _declare(B, 1, 1, 2, 128, cudnn.data_type.BFLOAT16, "none", False)
+    with pytest.raises(Exception, match="sched_policy=1"):
+        lpt.create_execution_plan(owner, {cudnn.knob_type.SCHED_POLICY: 1})
+        lpt.check_support()
+        lpt.build_plan_at_index(0)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("B", [65535, 65536])
+def test_bounded_adapter_declared_batch_fits_the_grid(B):
+    """The adapter's bounded option applies the same grid limit when constructed directly."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q, k, v, o = (torch.empty(B, 1, 2, 128, device="cuda", dtype=torch.bfloat16) for _ in range(4))
+    api = SdpaFwdDslSm90(q, k, v, o, scale_softmax=128**-0.5, pack_gqa=False, tile_m=128, tile_n=128, dense_bounded=True)
+    if B <= 65535:
+        api.check_support()
+    else:
+        with pytest.raises(NotImplementedError, match="65535"):
+            api.check_support()
