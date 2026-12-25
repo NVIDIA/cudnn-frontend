@@ -28,6 +28,10 @@ THE CONTRACT.
   (a difference, a negation, a checksum of other passed values): a derived term can cancel the term it was computed from and
   leave that load unread, with no error anywhere.  ``None``, an empty sequence, a Python number, a compile-time constant, a
   Boolean and the same value twice are refused at trace time.
+  ONE EXCEPTION: loaded fragments that are register operands of an ``mma`` chain may be represented by one word of the
+  chain's final result.  Each ``mma`` reads all of its operand and accumulator registers, so that word cannot be formed
+  before every fragment of the chain is read.  The exception covers ``mma`` chains only (no other arithmetic), and the
+  disassembly proof of the site stays required.
 * ``zero`` is REQUIRED: the :class:`ReleaseZero` made by :func:`release_zero` from the kernel's release-zero argument.
 * THE RELEASE-ZERO ARGUMENT HAS EXACTLY ONE USE IN THE KERNEL: ``release_zero(arg)``.  Never compare it, branch on it, assert
   or assume its value, or use it in any other expression.  A kernel that knows the value has no ordering left: an entry guard

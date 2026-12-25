@@ -1040,7 +1040,10 @@ Contract:
   term it was computed from and leave that load unread without any error.
   `None`, an empty sequence, a Python number, a constant, a Boolean, the same
   value twice and a vector together with one of its elements are refused at
-  trace time.
+  trace time. One exception: fragments that are register operands of an `mma`
+  chain may be represented by one word of the chain's final result, since each
+  `mma` reads all its operand and accumulator registers. It covers `mma`
+  chains only, and the site keeps its disassembly proof.
 - **The release-zero is a kernel argument** and the host of the same module
   passes the literal 0. Its only use in the kernel is `release_zero(arg)`,
   which rejects a Python number, a constant and a computed value; the forms
