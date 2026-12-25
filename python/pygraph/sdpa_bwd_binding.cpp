@@ -29,6 +29,8 @@ class SdpaBwdBinder : private FixedSdpaOperands {
     // Native SM80 and large-head chains write gradients directly. Their declared address sets must be
     // disjoint, including after rebinding raw graph pointers. Bounding spans
     // alone cannot distinguish legal interleaved Q/K/V gradient storage.
+    // When any gradient is bound below its declared capacity, every gradient is checked here on every
+    // row: the launch guards see only that gradient's first element.
     struct Output {
         size_t index;
         int64_t block, period = 0;
@@ -41,6 +43,7 @@ class SdpaBwdBinder : private FixedSdpaOperands {
     int64_t workspace_bytes_;
     double scale_;
     bool scale_log2_, length_form_;
+    std::vector<int64_t> runtime_ints_;  // framed before the stream (BwdLaunchSpec.runtime_ints)
 
     int64_t
     numel(const NativeOperandView &f) const {
@@ -121,13 +124,23 @@ class SdpaBwdBinder : private FixedSdpaOperands {
           workspace_bytes_(py::cast<int64_t>(spec.attr("workspace_bytes"))),
           scale_(py::cast<double>(spec.attr("scale"))),
           scale_log2_(py::cast<bool>(spec.attr("scale_log2"))),
-          length_form_(py::cast<bool>(spec.attr("length_form"))) {
+          length_form_(py::cast<bool>(spec.attr("length_form"))),
+          runtime_ints_(py::cast<std::vector<int64_t>>(py::getattr(spec, "runtime_ints", py::tuple()))) {
         if (workspace_bytes_ < 0 || device_ < 0) invalid("invalid fixed backward workspace or device");
         const auto roles = py::cast<std::vector<std::string>>(spec.attr("roles"));
         const auto ops   = py::cast<py::tuple>(spec.attr("operands"));
         if (roles.size() < ops.size() || declared.size() < ops.size()) invalid("invalid backward operand declarations");
         operands_.reserve(ops.size());
         carriers_.reserve(ops.size());
+        bool bucketed = false;
+        for (size_t i = 0; i < ops.size(); ++i) {
+            const auto value = ops[i];
+            if (!value.is_none() && (roles[i] == "dq" || roles[i] == "dk" || roles[i] == "dv") &&
+                py::hasattr(value, "min_span")) {
+                const auto min_span = py::cast<int64_t>(value.attr("min_span"));
+                bucketed |= min_span >= 0 && min_span < py::cast<int64_t>(value.attr("span"));
+            }
+        }
         for (size_t i = 0; i < ops.size(); ++i) {
             const auto value = ops[i];
             Carrier carrier;
@@ -145,8 +158,9 @@ class SdpaBwdBinder : private FixedSdpaOperands {
             add_operand(roles[i], value, declared[i]);
             if (!value.is_none() && py::cast<int64_t>(value.attr("itemsize")) != operands_.back().bits / 8)
                 invalid("operand dtype and element width disagree");
-            if ((name_ == "sdpa_bwd_sm80" || name_ == "sdpa_bwd_sm100" || name_ == "sdpa_bwd_sm107_d512") &&
-                !value.is_none() && (roles[i] == "dq" || roles[i] == "dk" || roles[i] == "dv")) {
+            if (!value.is_none() &&
+                (name_ == "sdpa_bwd_sm80" || name_ == "sdpa_bwd_sm100" || name_ == "sdpa_bwd_sm107_d512" || bucketed) &&
+                (roles[i] == "dq" || roles[i] == "dk" || roles[i] == "dv")) {
                 auto shape   = py::cast<std::vector<int64_t>>(value.attr("shape"));
                 auto strides = py::cast<std::vector<int64_t>>(value.attr("strides"));
                 if (shape.size() > 4 || shape.size() != strides.size()) invalid("invalid gradient geometry");
@@ -263,6 +277,7 @@ class SdpaBwdBinder : private FixedSdpaOperands {
         if (length_form_)
             frame.append(
                 py::int_(length_form));  // Graph declarations bind B lengths; standalone also accepts B+1 prefixes.
+        for (auto value : runtime_ints_) frame.append(py::int_(value));
         frame.append(py::int_(stream));
         return py::tuple(frame);
     }
@@ -285,6 +300,7 @@ init_sdpa_bwd_binding(py::module_ &m) {
     py::class_<SdpaBwdBinder>(m, "_SdpaBwdBinder")
         .def(py::init<const py::object &, const py::tuple &>())
         .def_prop_ro_static("supports_zero_workspace", [](py::object) { return true; })
+        .def_prop_ro_static("supports_runtime_ints", [](py::object) { return true; })
         .def("bind",
              &SdpaBwdBinder::bind,
              py::arg("pack"),

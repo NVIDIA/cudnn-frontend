@@ -274,7 +274,7 @@ class IndexerScoreUnifiedSm100(IndexerScoreSm100Base):
 
         seqlen_q_static = max_seqlen_q if const_expr(is_varlen) else seqlen_q
         batch_size = cute.size(mCuSeqlensQ.shape[0]) - 1 if const_expr(is_varlen) else cute.size(mQ.shape[3])
-        tile_sched_params, grid_dim = self._tile_scheduler(seqlen_q_static, batch_size)
+        tile_sched_params, grid_dim = self._tile_scheduler(seqlen_q_static, batch_size, seqlen_q if const_expr(is_varlen) else None)
         self.kernel(
             mQ,
             mK,
@@ -455,8 +455,10 @@ class IndexerScoreUnifiedSm100(IndexerScoreSm100Base):
             if warp_idx == self.load_warp_id:
                 lane_id = tidx % self.WARP_SIZE
                 KV_producer_state = make_pipeline_state(PipelineUserType.Producer, self.num_kv_stages)
+                seq_hint = Int32(0)
                 while work_tile.is_valid_tile:
-                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets)
+                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+                    seq_hint = batch_idx
                     if valid:
                         num_n_blocks = self._dense_compute_n_blocks(m_block, seqlen.seqlen_q, seqlen.seqlen_k, q_causal_offset)
                         head = head_producer.acquire_and_advance()
@@ -539,8 +541,10 @@ class IndexerScoreUnifiedSm100(IndexerScoreSm100Base):
                 tSrK = tiled_mma_qk.make_fragment_A(sK)
                 tSrQ = tiled_mma_qk.make_fragment_B(sQ)
                 qk_mma_op = tiled_mma_qk.op
+                seq_hint = Int32(0)
                 while work_tile.is_valid_tile:
-                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets)
+                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+                    seq_hint = batch_idx
                     if valid:
                         num_n_blocks = self._dense_compute_n_blocks(m_block, seqlen.seqlen_q, seqlen.seqlen_k, q_causal_offset)
                         handle_Q = Q_consumer.wait_and_advance()
@@ -646,8 +650,10 @@ class IndexerScoreUnifiedSm100(IndexerScoreSm100Base):
         tSrS_shape = thr_tmem_load.partition_D(cute.make_identity_tensor(tStS_ref.shape)).shape
         kv_offset = tScS[0][0]
         rW = cute.make_rmem_tensor((cols,), Float32)
+        seq_hint = Int32(0)
         while work_tile.is_valid_tile:
-            valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets)
+            valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+            seq_hint = batch_idx
             if valid:
                 num_n_blocks = self._dense_compute_n_blocks(m_block, seqlen.seqlen_q, seqlen.seqlen_k, q_causal_offset)
                 if const_expr(self.is_compressed_logits):

@@ -6,21 +6,22 @@ for block selection, bitmap training and the backward engine.
 
 `cudnn.ops.qsa_indexed_forward` and `qsa_indexed_backward` accept packed token
 indices directly. The implementation lives in `cudnn.QSA.indexed` and shares
-QSA's attention kernels. It supports BF16 or FP16
-24Q/2KV, 12Q/1KV and 6Q/1KV (each KV head shared by twelve or six query heads) with head
-dimension 256 on SM100/SM103 with CuTeDSL >= 4.8 and on SM107 with
-CuTeDSL >= 4.8 (the backward needs the CUDA 13 build of the DSL).
+QSA's attention kernels. It supports BF16 and FP16 with head dimension 256
+on Hopper SM90, Blackwell SM100/SM103, and Rubin SM107. The supported Q/KV head
+counts are 24Q/2KV, 12Q/1KV, and 6Q/1KV for Qwen3.8-Flash-Next, and 16Q/2KV and
+8Q/1KV for Qwen4-35B-A3B. CuTe DSL 4.8 or newer is required. SM100+ backward
+requires the CUDA 13 build; Hopper SM90 supports both CUDA 12 and CUDA 13 builds.
 
 ```python
 from cudnn.ops import qsa_indexed_forward, qsa_indexed_backward
 
-out, out_fp32, lse = qsa_indexed_forward(q, k, v, indices, scale=1 / 16)
-dq, dk, dv = qsa_indexed_backward(grad_out, q, k, v, out_fp32, lse, indices, scale=1 / 16)
+out, lse = qsa_indexed_forward(q, k, v, indices, scale=1 / 16)
+dq, dk, dv = qsa_indexed_backward(grad_out, q, k, v, out, lse, indices, scale=1 / 16)
 ```
 
 These explicit calls return `TupleDict` objects in the order shown. They do not
-register an autograd function. Save the original FP32 output and natural-log
-LSE; casting the BF16 or FP16 output back to FP32 is insufficient. Packed documents
+register an autograd function. Pass `out` and `lse` unchanged to backward.
+The row dot product uses the BF16 or FP16 output and accumulates in FP32. Packed documents
 reach the backward through `cu_seqlens` (int32 `[B + 1]` prefix sums) and
 `max_seq_len` with `selection_mode="causal_topk"` (below). Without `cu_seqlens`
 the rows are one sequence, which stays exact for packed documents but serves
@@ -31,17 +32,16 @@ only the first document on the dense prefix path.
 | Q, output, grad_out, dQ | `[T, Hq, 256]` | BF16 or FP16 |
 | K, V, dK, dV | `[Tk, Hkv, 256]` | Same as Q |
 | indices | `[T, W]` | int32 |
-| out_fp32 | `[T, Hq, 256]` | FP32 |
 | lse | `[Hq, T]` | FP32 |
 
-`Hq` / `Hkv` is 24 / 2, 12 / 1 or 6 / 1. All tensors are contiguous on one CUDA device. Data tensors
+`Hq` / `Hkv` is 24 / 2, 16 / 2, 12 / 1, 8 / 1 or 6 / 1. All tensors are contiguous on one CUDA device. Data tensors
 require 16-byte alignment; indices and LSE require four-byte alignment. `T > 0`,
 `Tk >= T` and `Tk * Hq * 256 <= INT32_MAX`. `Tk` equals `T` unless the queries
 sit behind longer K/V (below). Scale is a finite host scalar.
 
 ## Queries behind keys
 
-K/V may hold more rows than Q (`Tk > T`, SM100 and SM103). The queries are then
+K/V may hold more rows than Q (`Tk > T`, SM90, SM100 and SM103). The queries are then
 the last `T` rows of the K/V: query `i` sits at key position `Q0 + i`, with
 `Q0 = Tk - T`. This is the attention of a contiguous context-parallel shard
 whose documents began on earlier ranks: its queries over the K/V gathered from
@@ -95,9 +95,9 @@ same public entry point:
 
 ```python
 # cu_seqlens is a CUDA int32 tensor, for example [0, 43691, 87382, 131072].
-out, out_fp32, lse = qsa_indexed_forward(q, k, v, indices)
+out, lse = qsa_indexed_forward(q, k, v, indices)
 dq, dk, dv = qsa_indexed_backward(
-    grad_out, q, k, v, out_fp32, lse, indices,
+    grad_out, q, k, v, out, lse, indices,
     selection_mode="causal_topk", cu_seqlens=cu_seqlens,
     max_seq_len=43691,
 )
@@ -106,7 +106,7 @@ dq, dk, dv = qsa_indexed_backward(
 `selection_mode="general"` remains the default. The `causal_topk` mode declares
 the following stricter input contract; it is never inferred from tensor shapes:
 
-- Q/K/V, grad_out and saved FP32 output are finite. LSE is finite and comes
+- Q/K/V, grad_out and saved output are finite. LSE is finite and comes
   from forward with the same indices and scale.
 - `W=2052` and `scale=1/16`. For query position `p` within its document, select
   exactly `min((p + 1) // 4, 512)` distinct, complete four-token blocks from
@@ -140,8 +140,8 @@ backward engine described in QSA ([docs](/operations/sparse_attention/qsa), [Git
 which also describes `deterministic` and gives the record
 and workspace sizing.
 
-The backward (every head geometry) requires the **CUDA 13 CuTeDSL compiler** in
-addition to the CuTeDSL versions and architectures above. A CUDA 13 PyTorch
+On SM100-family GPUs, the backward (every head geometry) requires the **CUDA 13 CuTeDSL compiler** in
+addition to the CuTeDSL versions and architectures above (SM90 supports both CUDA 12 and CUDA 13 builds). A CUDA 13 PyTorch
 build alone does not establish the DSL compiler version; unsupported compiler
 builds are rejected before kernel compilation.
 

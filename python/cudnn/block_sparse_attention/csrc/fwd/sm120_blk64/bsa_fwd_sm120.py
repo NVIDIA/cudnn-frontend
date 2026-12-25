@@ -34,6 +34,7 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
         has_block_sizes: bool = True,
         has_block_nums: bool = True,
         block_sizes_mode: int = 0,
+        kv_splits: int = 1,
     ):
         self.dtype = dtype
         self.acc_dtype = acc_dtype
@@ -45,6 +46,9 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
         assert blocksparse_blocksize_q == 64, "Only block_size_m=64 is supported in this kernel."
         assert blocksparse_blocksize_k in [64], "block_size_n should be one of [64]"
         self.num_threads = 128
+        self.kv_splits = kv_splits
+        # Per-lane FP32 numerator, maximum and partial denominator for each fragment row.
+        self.partial_elements = self.tile_size * (value_dim + 2 * 4) if kv_splits > 1 else 0
         self.kv_stage = 1
         self.q_stage = 1
 
@@ -97,10 +101,15 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
         lane_idx = cute.arch.lane_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         work_desc = self.get_work_desc()
+        split_idx = 0
+        if cutlass.const_expr(self.kv_splits > 1):
+            split_idx = work_desc.qo_tile_idx % self.kv_splits
+            work_desc.qo_tile_idx = work_desc.qo_tile_idx // self.kv_splits
         seqlen = mK.shape[0]
         num_compute_tiles = cute.ceil_div(seqlen, self.tile_size)
 
-        shared_storage = SmemAllocator().allocate(self.shared_storage_t)
+        smem = SmemAllocator()
+        shared_storage = smem.allocate(self.shared_storage_t)
 
         if warp_idx == 0 and lane_idx == 0:
             cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_Q)
@@ -162,6 +171,12 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
             num_n_tiles = blocksparse_num_blocks_q2k[work_desc.qo_tile_idx, work_desc.qo_head_idx, work_desc.batch_idx]
         else:
             num_n_tiles = block_sparse_num
+        split_start = 0
+        if cutlass.const_expr(self.kv_splits > 1):
+            width = num_n_tiles // self.kv_splits
+            extra = num_n_tiles % self.kv_splits
+            split_start = split_idx * width + (split_idx if split_idx < extra else extra)
+            num_n_tiles = width + (split_idx < extra).to(cutlass.Int32)
         if cutlass.const_expr(self.has_block_sizes):
             if cutlass.const_expr(self.block_sizes_mode == 1):
                 gBSZ = blocksparse_varblk
@@ -251,7 +266,7 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
             preload_count = cutlass.Int32(0)
             if preload_count < num_n_tiles:
                 logical_idx = num_n_tiles - 1 - preload_count
-                physical_idx = gIndices[logical_idx]
+                physical_idx = gIndices[split_start + logical_idx]
                 K_pipeline.producer_acquire(K_producer_state)
                 cute.copy(
                     tma_atom_K,
@@ -274,7 +289,7 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
                 preload_count = cutlass.Int32(1)
                 if preload_count < num_n_tiles:
                     logical_idx = num_n_tiles - 1 - preload_count
-                    physical_idx = gIndices[logical_idx]
+                    physical_idx = gIndices[split_start + logical_idx]
                     K_pipeline.producer_acquire(K_producer_state)
                     cute.copy(
                         tma_atom_K,
@@ -311,7 +326,7 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
         for load_count in cutlass.range(0, num_n_tiles, 1, unroll=1):
             if cutlass.const_expr(self.need_k_mask):
                 n_tile_ind = num_n_tiles - 1 - load_count
-                n_tile_idx = gIndices[n_tile_ind]
+                n_tile_idx = gIndices[split_start + n_tile_ind]
                 if cutlass.const_expr(self.has_block_sizes):
                     varblk = gBSZ[n_tile_idx]
                 else:
@@ -340,7 +355,7 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
             preload_physical = cutlass.Int32(0)
             if warp_idx == 0 and preload_count < num_n_tiles:
                 preload_logical = num_n_tiles - 1 - preload_count
-                preload_physical = gIndices[preload_logical]
+                preload_physical = gIndices[split_start + preload_logical]
                 K_pipeline.producer_acquire(K_producer_state)
                 cute.copy(
                     tma_atom_K,
@@ -389,12 +404,16 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
                 V_pipeline.producer_commit(V_producer_state)
                 V_producer_state.advance()
 
+        if cutlass.const_expr(self.kv_splits > 1):
+            partial = smem.allocate_tensor(cutlass.Float32, cute.make_layout(self.partial_elements), byte_alignment=16)
+            self.merge_splits(tOrO, max_m, sum_m, scale_softmax_log2e, partial, tidx, split_idx)
+
         final_ratio, lse = finalize_softmax(max_m, sum_m, scale_softmax_log2e)
         rescale_o_for_next_acc(tOrO, final_ratio)
         tScS_mn = layout_utils.reshape_acc_to_mn(tScS)
         for m in cutlass.range_constexpr(cute.size(lse)):
             row_idx = work_desc.qo_tile_idx * self.tile_size + tScS_mn[m, 0][0]
-            if tScS_mn[m, 0][1] == 0:
+            if split_idx == 0 and tScS_mn[m, 0][1] == 0:
                 if row_idx < mQ.shape[0]:
                     mLSE_slice[row_idx] = lse[m]
 
@@ -424,10 +443,47 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
             cute.group_modes(sO, 0, 2),
             cute.group_modes(gO, 0, 2),
         )
-        if warp_idx == 0:
+        if split_idx == 0 and warp_idx == 0:
             cute.copy(tma_atom_O, tOsO, tOgO)
             cute.arch.cp_async_bulk_commit_group()
             cute.arch.cp_async_bulk_wait_group(0, read=True)
+
+    @cute.jit
+    def merge_splits(self, acc, row_max, row_sum, scale, partial, tidx, split_idx):
+        """Merge per-lane FP32 fragments in rank order before the usual four-lane reduction."""
+        from cutlass.experimental import primitives as nvvm
+
+        out = layout_utils.reshape_acc_to_mn(acc)
+        rows = cute.size(row_max)
+        cols = cute.size(out, mode=[1])
+        stride = self.num_threads
+        for m in cutlass.range_constexpr(rows):
+            base = tidx + m * (cols + 2) * stride
+            partial[base] = row_max[m]
+            partial[base + stride] = row_sum[m]
+            for n in cutlass.range_constexpr(cols):
+                partial[base + (n + 2) * stride] = out[m, n]
+
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+        if split_idx == 0:
+            for rank in cutlass.range(1, self.kv_splits, 1, unroll=1):
+                peer = nvvm.mapa(partial.iterator, rank)
+                for m in cutlass.range_constexpr(rows):
+                    base = tidx + m * (cols + 2) * stride
+                    other_max = peer[base]
+                    merged_max = cute.arch.fmax(row_max[m], other_max)
+                    # An empty split has maximum -inf. Avoid subtracting two infinities.
+                    safe_max = 0.0 if merged_max == -cutlass.Float32.inf else merged_max
+                    a = cute.math.exp2((row_max[m] - safe_max) * scale, fastmath=True)
+                    b = cute.math.exp2((other_max - safe_max) * scale, fastmath=True)
+                    row_max[m] = merged_max
+                    row_sum[m] = a * row_sum[m] + b * peer[base + stride]
+                    for n in cutlass.range_constexpr(cols):
+                        out[m, n] = a * out[m, n] + b * peer[base + (n + 2) * stride]
+        # Peers must stay resident until the last remote read completes.
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
 
     @cute.jit
     def __call__(
@@ -561,6 +617,7 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
         log2_e = 1.44269504088896340736
 
         grid_config = self.get_grid_config(mQ.shape[0], mQ.shape[2], mQ.shape[3])
+        grid_config = (grid_config[0] * self.kv_splits, grid_config[1], grid_config[2])
         block_config = (self.num_threads, 1, 1)
 
         self.kernel(
@@ -587,8 +644,8 @@ class BlockSparseAttnForwardSm120Blk64(BatchedStaticSchedulerMixin):
         ).launch(
             grid=grid_config,
             block=block_config,
-            cluster=(1, 1, 1),
-            smem=self.shared_storage_t.size_in_bytes(),
+            cluster=(self.kv_splits, 1, 1),
+            smem=self.shared_storage_t.size_in_bytes() + 4 * self.partial_elements,
             stream=stream,
             min_blocks_per_mp=1,
         )

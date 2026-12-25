@@ -13,15 +13,16 @@ from cudnn.sdpa.fwd.config_sm107 import SM107_EPILOGUE_GATE_SHAPES, SM107_MXFP8_
 from cudnn.sdpa.fwd.kernels.sm107 import mxfp8_contract as mx
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 OWNERS = {
+    (64, 64): "sdpa_fwd_sm107_d128_mxfp8_multi_q",
     (128, 128): "sdpa_fwd_sm107_d128_mxfp8_multi_q",
     (192, 128): "sdpa_fwd_sm107_d192_mxfp8_multi_q",
     (256, 256): "sdpa_fwd_sm107_d256_mxfp8_single_q",
     (512, 512): "sdpa_fwd_sm107_d512_mxfp8_role_split",
 }
-OFFERED = {mx.LEGACY_ROW: 20516, **{name: 20565 + i for i, name in enumerate(OWNERS.values())}}
+OFFERED = {mx.LEGACY_ROW: 20516, **{name: 20565 + i for i, name in enumerate(dict.fromkeys(OWNERS.values()))}}
 FEATURES = [{}, {"causal": True}, {"causal": True, "bottom_right": True}, {"causal": True, "window_left": 255}, {"has_sink": True}]
 
 
@@ -66,7 +67,7 @@ def test_the_head_shape_names_one_owner(shape, overrides):
 
 @pytest.mark.parametrize(
     "overrides",
-    [{"device_cc": (10, 0)}, {"device_cc": (12, 0)}, {"is_mxfp8": False, "is_fp8": True}, {"d_qk": 64, "d_v": 64}, {"d_qk": 200, "d_v": 200}],
+    [{"device_cc": (10, 0)}, {"device_cc": (12, 0)}, {"is_mxfp8": False, "is_fp8": True}, {"d_qk": 96, "d_v": 96}, {"d_qk": 200, "d_v": 200}],
 )
 def test_other_lines_and_shapes_do_not_enter_the_owners(overrides):
     f = facts(**overrides)
@@ -79,7 +80,7 @@ def test_owners_keep_the_row_claims_of_their_shape(shape):
     """Each owner claims the row's capabilities narrowed to its shape: split on D128 only, the epilogue gate on D256 only."""
     caps = SPECS[OWNERS[shape]].capabilities
     row = engines.sm100_legacy_policy_spec(mx.LEGACY_ROW).capabilities
-    assert caps.d_shapes == frozenset({shape}) and caps.d_pad_multiple == 0 and caps.d_envelope_floors == ()
+    assert caps.d_shapes == frozenset(s for s, name in OWNERS.items() if name == OWNERS[shape]) and caps.d_pad_multiple == 0 and caps.d_envelope_floors == ()
     assert (caps.dtypes, caps.out_dtypes, caps.thd_d_shapes, caps.paged_d_shapes) == (row.dtypes, row.out_dtypes, row.thd_d_shapes, row.paged_d_shapes)
     split = engines.mismatch(caps, facts(shape), engines.SdpaFwdKnobs(split_kv=2))
     assert (split is None) == (shape in SM107_MXFP8_SPLIT_SHAPES), split
@@ -110,6 +111,14 @@ def test_placement_inherits_the_legacy_row(shape, overrides):
     policy = heuristics.sm100_legacy_policy_spec(mx.LEGACY_ROW)
     knobs = engines.SdpaFwdKnobs()
     assert placement.place(SPECS[OWNERS[shape]], f, knobs) == placement.place(policy, f, knobs)
+
+
+@pytest.mark.parametrize("shape", sorted(OWNERS))
+def test_d64_trails_the_backend_unless_amax_o_is_requested(shape):
+    window = dict(causal=True, window_left=128, h_kv=8)
+    expected = placement.TRAIL if shape == (64, 64) else placement.LEAD
+    assert placement.place(SPECS[OWNERS[shape]], facts(shape, **window), engines.SdpaFwdKnobs()) == expected
+    assert placement.place(SPECS[OWNERS[shape]], facts(shape, amax_o_t=object(), **window), engines.SdpaFwdKnobs()) == placement.LEAD
 
 
 @pytest.mark.parametrize("shape", sorted(OWNERS))

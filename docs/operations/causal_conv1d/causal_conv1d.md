@@ -50,15 +50,31 @@ state to a private full-width buffer without exposing its storage or layout.
 `seq_idx` remains reserved and declines explicitly until a matching backend
 exists.
 
+The optimized route runs on compute capabilities 8.0, 8.6, 8.7, 8.9, 9.0,
+10.0, 10.3, 10.7, 11.0, 12.0, and 12.1. Compute capability 10.7 compiles for
+its own target, so there the route additionally needs a CuTe DSL build that
+names that target and binds a CUDA 13.4 or newer compiler; without one the
+route is not taken (a stateful or packed call then declines with
+`NotImplementedError`, and a plain call uses the cuDNN library's primitive).
+When the loaded cuDNN library reports that it does not support a call on the
+device (a status of its `NOT_SUPPORTED` family), `cudnn.ops.causal_conv1d`
+raises `NotImplementedError` naming the compute capability and the status;
+every other library error is raised unchanged.
+
 `final_states_out` must not share memory with `x`, `weight`, `bias`,
 `cu_seqlens`, or `initial_states`. The final state is written after the forward
 and the inputs are saved for backward, so an aliased output would corrupt them;
 overlapping storage is rejected with `ValueError`.
 
 Packed `cu_seqlens` values are validated on the device to avoid a host read.
-Malformed metadata—including a first offset other than zero, a final offset
-other than the runtime token total, non-increasing offsets, or an empty
-sequence—executes a device trap. The resulting sticky CUDA failure is not a
+Zero-length sequences (repeated offsets) are accepted, including more
+sequences than tokens: such a sequence produces no output tokens, its final
+state equals its initial state (zeros when `initial_states` is omitted), and in
+backward its final-state gradient passes to its initial-state gradient.
+The pack as a whole still needs at least one token: an all-empty pack
+(`total_T == 0`) raises `NotImplementedError`.
+Malformed metadata—a first offset other than zero, a final offset other than
+the runtime token total, or decreasing offsets—executes a device trap. The resulting sticky CUDA failure is not a
 recoverable Python exception; the process must discard that CUDA context before
 continuing GPU work.
 

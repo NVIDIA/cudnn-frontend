@@ -79,10 +79,14 @@ from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
 import cuda.bindings.driver as _cuda_driver
 
+from cudnn.sdpa.fwd.kernels.sm100.d512_f16_2x2 import contract as _sign_contract
 from cudnn.sdpa.fwd.kernels.sm100.d512_f16_2x2.contract import TEMPLATE_NAME as TEMPLATE_NAME
 from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.config_d512_2x2_common import CfgD512X2, d512_2x2_smem_bytes
 from cudnn.sdpa.fwd.kernels.sm100.d512_f16_2x2.config import make_cfg_d512_2x2
+
+# The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
+RUNTIME_SCALE_SIGN = _sign_contract.RUNTIME_SCALE_SIGN
 
 # The per-graph params are injected as a module global by the loader before this body executes
 # (api_dsl._load_sm100_kernel_module routes mma_2x2=True records here); a plain import gets the
@@ -160,7 +164,7 @@ from cudnn.frost.tile_dsl.tma import (
 )
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
-from cudnn.frost.tile_dsl.mask import apply_mask_chunk, MASK_NONE
+from cudnn.frost.tile_dsl.mask import apply_mask_chunk, MASK_NONE, swa_first_page, _div_up
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
     runtime_scale_log2_magnitude,
@@ -360,10 +364,6 @@ _decode_payload_split = _split_h.decode_payload_split
 _bounds_for_tile_split = _split_h.bounds_for_tile_split
 _nomask_range_split = _split_h.nomask_range_split
 _partial_batch = _split_h.partial_batch
-
-
-# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
-RUNTIME_SCALE_SIGN = True
 
 
 @cute.kernel
@@ -683,7 +683,7 @@ def _kernel(
             scheduler_warp_loop(sched, CFG.SCHEDULER_STAGES, is_cga_first_cta, CGA_SIZE)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # Only the common dense CLC path has a single scheduler publisher.
@@ -700,6 +700,7 @@ def _paged_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     row_off,
     d_coord,
@@ -721,7 +722,7 @@ def _paged_load_tile(
         slot = g // cutlass.Int32(PAGE_SIZE)
         row_in_page = g % cutlass.Int32(PAGE_SIZE)
         page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
+        in_range = (slot >= first_page_b) & (slot < n_pages_b)
         page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
         tma_load_tile(
             smem_tile.shifted(j * box_rows * granu_elems),
@@ -749,6 +750,7 @@ def _tma_issue_k(
     block_table_tensor,
     batch_idx,
     n_pages_b,
+    first_page_b,
 ):
     """Load each K chunk of ``kv_loop`` through the reusable two-slot ring.
 
@@ -767,6 +769,7 @@ def _tma_issue_k(
                 batch_idx,
                 kv_head_idx,
                 n_pages_b,
+                first_page_b,
                 kv_loop,
                 row_off,
                 cutlass.Int32(dh * K_SUB_COLS),
@@ -816,6 +819,7 @@ def _tma_issue_v(
     block_table_v_tensor,
     batch_idx,
     n_pages_b,
+    first_page_b,
 ):
     """Both 32 KiB 128-col sub-chunks of V tile ``kv_loop`` (128 kv rows x this CTA's d_v [256*cta_in_pair + 128c, +128))."""
     kv_row_base = kv_loop * cutlass.Int32(CFG.TILE_N)
@@ -830,6 +834,7 @@ def _tma_issue_v(
                 batch_idx,
                 kv_head_idx,
                 n_pages_b,
+                first_page_b,
                 kv_loop,
                 cutlass.Int32(0),
                 v_col_off + cutlass.Int32(c * V_SUB_COLS),
@@ -946,8 +951,11 @@ def _tmaldg_warp_group(
         kv_right = bounds_init.right
 
     n_pages_b = cutlass.Int32(0)
+
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
-        n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
 
@@ -1013,6 +1021,7 @@ def _tmaldg_warp_group(
                 block_table_tensor,
                 batch_idx,
                 n_pages_b,
+                first_page_b,
             )
 
             # O u V alias: the first V load of this tile overwrites the previous tile's O staging -- in BOTH twins
@@ -1038,6 +1047,7 @@ def _tmaldg_warp_group(
                     block_table_tensor,
                     batch_idx,
                     n_pages_b,
+                    first_page_b,
                 )
                 v_state = _tma_issue_v(
                     sV,
@@ -1056,6 +1066,7 @@ def _tmaldg_warp_group(
                     block_table_v_tensor,
                     batch_idx,
                     n_pages_b,
+                    first_page_b,
                 )
             v_state = _tma_issue_v(
                 sV,
@@ -1074,6 +1085,7 @@ def _tmaldg_warp_group(
                 block_table_v_tensor,
                 batch_idx,
                 n_pages_b,
+                first_page_b,
             )
 
         nvvm.bar_warp_sync(cute.arch.FULL_MASK)
@@ -1103,7 +1115,8 @@ def _tmaldg_warp_group(
             kv_left = bounds_next.left
             kv_right = bounds_next.right
             if cutlass.const_expr(PAGED_KV):
-                n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
+                first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     # End-of-kernel drain: every ring slot's last consumer (the pair's -- and under KV_SHARE=2 the
     # twin pair's -- MMA) must have committed before this CTA exits, so multicast targets stay alive.

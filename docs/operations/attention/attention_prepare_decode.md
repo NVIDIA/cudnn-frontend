@@ -183,9 +183,11 @@ inside a call of up to 1024 tokens.
 
 Against a PyTorch chain with the same rounding points whose mean and root are evaluated in fp64 (the suite's twin),
 every pass-through element is within one bf16 unit, the unit taken at the larger of the two magnitudes, and every
-rotated element inside `unit(out) + |cos| unit(n1) + |sin| unit(n2)` (its two normalized operands may each be one
-unit off): the root is approximate, so the kernel's normalized value differs from the twin's by a few parts in ten
-million before its rounding. The gate rows, the value rows and every pool row no live slot names are bitwise.
+rotated element inside `unit(out) + |cos| unit(a) + |sin| unit(b)`, where `a` is the normalized operand the cosine
+multiplies and `b` the one the sine multiplies: `n[r]` and `n[r + HALF]` for `out[r]`, `n[r + HALF]` and `n[r]` for
+`out[r + HALF]` (item 5; each may be one unit off). The root is approximate, so the kernel's normalized value differs
+from the twin's by a few parts in ten million before its rounding. The gate rows, the value rows and every pool row
+no live slot names are bitwise.
 
 The bytes follow the part's `div.full` and `rsqrt.approx.ftz` units. Equal bytes across GPU architectures are not
 part of the contract (see [determinism](/operations/determinism)).
@@ -217,7 +219,7 @@ argument.
 
 | fact | answer |
 | --- | --- |
-| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every token count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_frost_attention_prepare_h24_4_d256_r64_3d_11_11_10_p64_i64_i64_plain_eps358637bd_...`: the geometry, the position form with its section, the page size, the position and slot dtypes, the launch arm and the fp32 bits of `eps` -- so two forms never share a symbol |
+| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every token count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_cutlass_frost_attn_prep_h24_4_d256_r64_3d_11_11_10_p64_i64_i64_plain_eps358637bd_...`: the geometry, the position form with its section, the page size, the position and slot dtypes, the launch arm and the fp32 bits of `eps` -- so two forms never share a symbol |
 | `form_for(rows)` | the form as plain data: the nine fields of the entry's config (`GEOMETRY` as a nested `dict`, `EPS`, `POSITIONS`, `SECTION`, `PAGE_SIZE`, `POSITION_DTYPE`, `SLOT_DTYPE`, `PDL`, `PDL_RELEASE`). The compile key is the config alone. A fresh `dict` on every call |
 | `launch_shape_for(rows)` | `(grid, block, shared_memory)`: one thread block per (token, head) over the query and the key / value heads, `HEAD_DIM / 2` threads, one fp32 slot of shared memory per warp -- `((3, 28, 1), (128, 1, 1), 16)` for three tokens. A profiler's kernel record of the launch reads the same three values |
 

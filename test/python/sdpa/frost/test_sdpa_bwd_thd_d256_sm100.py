@@ -370,11 +370,12 @@ def test_origin_integer_types_separate_compiled_artifacts(monkeypatch, tmp_path,
     """Offset width changes the compiled pointer ABI even when every stride/multiplier is identical."""
     from cudnn.frost import compiled_cache
 
-    previous_cache = compiled_cache.get_cache_dir()
     monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", "0")
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
     compiled_cache.clear_memo()
-    compiled_cache.set_cache_dir(tmp_path)
+    # Patch the override itself so teardown restores "no override": set_cache_dir(get_cache_dir()) would pin the
+    # resolved root and hide every later test's $CUDNN_FRONTEND_COMPILED_CACHE.
+    monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
     second_dtype = torch.int64 if first_dtype == torch.int32 else torch.int32
     plans, payloads, entries = [], [], []
     captures = []
@@ -429,4 +430,3 @@ def test_origin_integer_types_separate_compiled_artifacts(monkeypatch, tmp_path,
         for capture in captures:
             capture.reset()
         compiled_cache.clear_memo()
-        compiled_cache.set_cache_dir(previous_cache)

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Dense per-tensor FP8 delta and amax reset for D_V = 64, 128 or 512."""
+"""Dense per-tensor FP8 delta and amax reset for D_V = 64, 128 or 512, and the dK / dV head-split fold."""
 
 from typing import Optional
 
@@ -10,7 +10,10 @@ import cutlass.cute as cute
 from cutlass._mlir.dialects import arith
 from cutlass.experimental import primitives as nvvm
 
+from cudnn.frost.tile_dsl.pointwise import abs_max_tree, fp32_to_fp16
 from cudnn.frost.tile_dsl.thd import thd_port_origin
+from cudnn.sdpa.bwd.kernels.sm100._fp8_common import _fold_amax, _pack_fp8, _scale_pairs
+from cutlass.base_dsl.typing import Pointer
 
 THREADS = 128
 ROWS_PER_CTA = 8
@@ -117,7 +120,7 @@ def dot_do_o_d192_fp8_kernel(
         (delta.iterator.raw_ptr() + delta_offset).store(dot)
 
 
-dot_do_o_d192_fp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dot_do_o_d192_fp8_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -182,3 +185,82 @@ def delta_thd_host(
         o_origin,
         do_origin,
     ).launch(grid=(blocks, origins.shape[1], o.shape[2]), block=(THREADS, 1, 1), stream=stream)
+
+
+FOLD_ELEMENTS = 16
+FOLD_THREADS = 32
+
+
+@cute.kernel
+def fold_split_fp8_kernel(
+    part: cute.Tensor,
+    out: cute.Tensor,
+    factor_a: cute.Tensor,
+    factor_b: cute.Tensor,
+    out_scale: Optional[cute.Tensor],
+    amax: Optional[cute.Tensor],
+    splits: cutlass.Constexpr[int],
+    lanes_per_row: cutlass.Constexpr[int],
+    rows_per_cta: cutlass.Constexpr[int],
+):
+    """One dK or dV row slice from the dK / dV kernel's head-split partials: the ``splits`` fp32 planes summed in plane
+    order, times ``factor_a * factor_b`` (the unsplit epilogue's descales), folded into ``amax``, then cast (times
+    ``out_scale`` for E4M3). ``part`` is ``[batch * splits, rows, H_kv, D]``; ``out`` is ``[batch, S_kv, H_kv, D]``."""
+    block, batch, head = cute.arch.block_idx()
+    tid, _, _ = cute.arch.thread_idx()
+    row = cutlass.Int64(block) * rows_per_cta + cutlass.Int64(tid // lanes_per_row)
+    column = cutlass.Int64(tid % lanes_per_row) * FOLD_ELEMENTS
+    valid = row < cutlass.Int64(out.shape[1])
+    acc = [cutlass.Float32(0.0) for _ in range(FOLD_ELEMENTS)]
+    if valid:
+        for s in cutlass.range_constexpr(splits):
+            src = (
+                (cutlass.Int64(batch) * splits + s) * cutlass.Int64(part.stride[0])
+                + row * cutlass.Int64(part.stride[1])
+                + cutlass.Int64(head) * cutlass.Int64(part.stride[2])
+                + column
+            )
+            for q in cutlass.range_constexpr(FOLD_ELEMENTS // 4):
+                x = (part.iterator.raw_ptr() + src + q * 4).load(count=4, alignment=16)
+                for j in cutlass.range_constexpr(4):
+                    acc[q * 4 + j] = cute.math.add(acc[q * 4 + j], x[j], rounding=RN, ftz=True)
+    scaled = _scale_pairs(acc, _scalar(factor_a) * _scalar(factor_b))
+    if cutlass.const_expr(amax is not None):
+        _fold_amax(abs_max_tree(scaled), amax)
+    if valid:
+        dst = (
+            cutlass.Int64(batch) * cutlass.Int64(out.stride[0])
+            + row * cutlass.Int64(out.stride[1])
+            + cutlass.Int64(head) * cutlass.Int64(out.stride[2])
+            + column
+        )
+        base = cutlass.make_array_view(out).data_ptr() + dst
+        if cutlass.const_expr(out.element_type == FP8):
+            Pointer(base, dtype=cutlass.Int32).store(_pack_fp8(_scale_pairs(scaled, _scalar(out_scale))), alignment=16)
+        else:
+            words = [fp32_to_fp16(scaled[2 * i], scaled[2 * i + 1], dtype=out.element_type) for i in range(FOLD_ELEMENTS // 2)]
+            for q in cutlass.range_constexpr(2):
+                Pointer(base + q * 8, dtype=cutlass.Int32).store(cutlass.Vector.from_elements(tuple(words[q * 4 : q * 4 + 4]), cutlass.Int32), alignment=16)
+
+
+fold_split_fp8_kernel.set_name_prefix("cudnn")
+
+
+@cute.jit
+def fold_split_fp8_host(
+    part: cute.Tensor,
+    out: cute.Tensor,
+    factor_a: cute.Tensor,
+    factor_b: cute.Tensor,
+    out_scale: Optional[cute.Tensor],
+    amax: Optional[cute.Tensor],
+    splits: cutlass.Constexpr[int],
+    stream: cuda_driver.CUstream,
+):
+    """One fold launch over the output rows; rows must be 16-byte aligned (D a multiple of 16). One warp per CTA: a
+    B = 1, H_kv = 1 fold is a few thousand rows, which larger CTAs spread over too few SMs."""
+    lanes = out.shape[3] // FOLD_ELEMENTS
+    rows = FOLD_THREADS // lanes
+    fold_split_fp8_kernel(part, out, factor_a, factor_b, out_scale, amax, splits, lanes, rows).launch(
+        grid=((out.shape[1] + rows - 1) // rows, out.shape[0], out.shape[2]), block=(FOLD_THREADS, 1, 1), stream=stream
+    )

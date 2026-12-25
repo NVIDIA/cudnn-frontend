@@ -92,7 +92,7 @@ class OverrideCase:
             self.o, self.st = g.sdpa(self.q, self.k, self.v, use_causal_mask=causal, attn_scale=_SCALE, generate_stats=True)
             self.st.set_output(True).set_data_type(cudnn.data_type.FLOAT)
         else:
-            self.o, self.st = g.sdpa(self.q, self.k, self.v, is_inference=True, use_causal_mask=causal, attn_scale=_SCALE)
+            self.o, self.st = g.sdpa(self.q, self.k, self.v, generate_stats=False, use_causal_mask=causal, attn_scale=_SCALE)
         self.o.set_output(True).set_data_type(DT)
         g.validate()
         g.build_operation_graph()
@@ -357,3 +357,127 @@ def test_override_triple_must_name_the_same_tensors():
     message = str(excinfo.value)
     assert "override_uids_count" in message or "same size" in message, message
     assert "BAD_PARAM" in message or "same size" in message, message
+
+
+# ---------------------------------------------------------------------------
+# StreamK decode (#3224)
+# ---------------------------------------------------------------------------
+
+
+def _is_streamk_decode(name):
+    """cuDNN 9.23+ names the config STREAM_K 1 (k38=1); 9.21 and 9.22 name it KERNEL_CFG 35 (k24=35)."""
+    knobs = name.split("_")[1:]
+    return name.startswith("eng8_") and ("k38=1" in knobs or "k24=35" in knobs)
+
+
+@pytest.mark.parametrize("causal_bottom_right", [False, True], ids=["unmasked", "causal_bottom_right"])
+def test_streamk_decode_config_is_declined_under_overrides(causal_bottom_right):
+    """The streamK decode config splits KV by the declared s_kv and ignores an execute-time override (#3224: max abs
+    error ~0.5 on every cuDNN from 9.21 to 9.30). It must not build; every config that builds serves the override.
+    A bottom-right causal band masks nothing on one query row and the expansion drops it (band_masks_nothing), so that
+    graph reaches the backend unmasked as well."""
+    b, h_q, h_kv, d, s_kv_max, s_kv = 2, 8, 2, 128, 4096, 1024
+    dt = cudnn.data_type.BFLOAT16
+    g = pygraph(
+        io_data_type=dt,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        is_override_shape_enabled=True,
+    )
+    kv_dim, kv_stride = [b, h_kv, s_kv_max, d], [h_kv * s_kv_max * d, s_kv_max * d, d, 1]
+    q_t = g.tensor(name="q", dim=[b, h_q, 1, d], stride=[h_q * d, d, d, 1], data_type=dt)
+    k_t = g.tensor(name="k", dim=kv_dim, stride=kv_stride, data_type=dt)
+    v_t = g.tensor(name="v", dim=kv_dim, stride=kv_stride, data_type=dt)
+    o_t, _ = g.sdpa(q_t, k_t, v_t, generate_stats=False, attn_scale=1.0 / math.sqrt(d), use_causal_mask_bottom_right=causal_bottom_right)
+    o_t.set_output(True).set_data_type(dt)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+
+    q = torch.randn(b, h_q, 1, d, dtype=torch.bfloat16, device="cuda")
+    k, v = (torch.randn(*kv_dim, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+    kr, vr = (x[:, :, :s_kv].repeat_interleave(h_q // h_kv, dim=1).double() for x in (k, v))
+    ref = (torch.softmax(q.double() @ kr.transpose(-1, -2) / math.sqrt(d), dim=-1) @ vr).float()
+    geom = [b, h_kv, s_kv, d]
+    override = dict(override_uids=[k_t.get_uid(), v_t.get_uid()], override_shapes=[geom, geom], override_strides=[kv_stride] * 2)
+
+    served, declined = {}, []
+    for index, plan in enumerate(g.plans):
+        if is_python_engine(plan.engine_id):
+            continue
+        name = g.get_plan_name_at_index(index)
+        try:
+            g.build_plan_at_index(index)
+        except Exception:
+            declined.append(name)
+            continue
+        o = torch.full((b, h_q, 1, d), float("nan"), dtype=torch.bfloat16, device="cuda")
+        ws = torch.empty(max(int(g.get_workspace_size_plan_at_index(index, **override)), 1), dtype=torch.uint8, device="cuda")
+        g.execute_plan_at_index({q_t: q, k_t: k, v_t: v, o_t: o}, ws, index, **override)
+        torch.cuda.synchronize()
+        served[name] = (o.float() - ref).abs().max().item()
+    assert served, f"no native plan served the override decode graph (declined: {declined})"
+    assert not [n for n in served if _is_streamk_decode(n)], served
+    bad = {n: err for n, err in served.items() if not err <= 1e-2}
+    assert not bad, f"wrong output under an s_kv override: {bad}"
+
+
+def _streamk_decode_plan_without_the_flag():
+    """Build the streamK decode config on a graph that omits is_override_shape_enabled, so nothing declines it."""
+    b, h_q, h_kv, d, s_kv_max, s_kv = 2, 8, 2, 128, 4096, 1024
+    dt = cudnn.data_type.BFLOAT16
+    g = pygraph(io_data_type=dt, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    kv_dim, kv_stride = [b, h_kv, s_kv_max, d], [h_kv * s_kv_max * d, s_kv_max * d, d, 1]
+    q_t = g.tensor(name="q", dim=[b, h_q, 1, d], stride=[h_q * d, d, d, 1], data_type=dt)
+    k_t = g.tensor(name="k", dim=kv_dim, stride=kv_stride, data_type=dt)
+    v_t = g.tensor(name="v", dim=kv_dim, stride=kv_stride, data_type=dt)
+    o_t, _ = g.sdpa(q_t, k_t, v_t, generate_stats=False, attn_scale=1.0 / math.sqrt(d))
+    o_t.set_output(True).set_data_type(dt)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    streamk = [i for i in range(g.get_execution_plan_count()) if _is_streamk_decode(g.get_plan_name_at_index(i))]
+    if not streamk:
+        pytest.skip("the heuristics offer no streamK decode config here")
+    g.build_plan_at_index(streamk[0])
+
+    q = torch.randn(b, h_q, 1, d, dtype=torch.bfloat16, device="cuda")
+    k, v = (torch.randn(*kv_dim, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+
+    def reference(n):
+        kr, vr = (x[:, :, :n].repeat_interleave(h_q // h_kv, dim=1).double() for x in (k, v))
+        return (torch.softmax(q.double() @ kr.transpose(-1, -2) / math.sqrt(d), dim=-1) @ vr).float()
+
+    geom = [b, h_kv, s_kv, d]
+    override = dict(override_uids=[k_t.get_uid(), v_t.get_uid()], override_shapes=[geom, geom], override_strides=[kv_stride] * 2)
+    o = torch.full((b, h_q, 1, d), float("nan"), dtype=torch.bfloat16, device="cuda")
+    pack = {q_t.get_uid(): q, k_t.get_uid(): k, v_t.get_uid(): v, o_t.get_uid(): o}
+    return g, streamk[0], pack, o, override, reference(s_kv_max)
+
+
+def _assert_declared_runs_and_override_is_refused(run, o, override, ref_declared):
+    # The inputs and the NaN fill were enqueued on Torch's stream; the handle may run on another one.
+    torch.cuda.synchronize()
+    run({})
+    torch.cuda.synchronize()
+    assert (o.float() - ref_declared).abs().max().item() <= 1e-2
+    with pytest.raises(Exception, match="#3224"):
+        run(override)
+
+
+def test_streamk_decode_plan_refuses_overrides_without_the_flag():
+    """A graph that omits is_override_shape_enabled still accepts overrides at execute, so the build-time decline
+    does not see it (H100, cuDNN 9.28.1: max abs error 0.44 at s_kv 1024 of 4096)."""
+    g, index, pack, o, override, ref = _streamk_decode_plan_without_the_flag()
+    ws = torch.empty(max(int(g.get_workspace_size_plan_at_index(index)), 1 << 24), dtype=torch.uint8, device="cuda")
+    _assert_declared_runs_and_override_is_refused(lambda kw: g.execute_plan_at_index(pack, ws, index, **kw), o, override, ref)
+
+
+def test_restored_streamk_decode_plan_refuses_overrides(cudnn_handle):
+    """A restored plan skips candidate selection; execute refuses an override on it. The backend bytes are the same
+    as a plan saved before #3224 (H100, cuDNN 9.28.1: such a plan restored here served s_kv 1024 with error 0.16)."""
+    g, index, pack, o, override, ref = _streamk_decode_plan_without_the_flag()
+    restored = pygraph(is_override_shape_enabled=True)
+    restored.deserialize(cudnn_handle, g.serialize())
+    ws = torch.empty(max(int(restored.get_workspace_size()), 1 << 24), dtype=torch.uint8, device="cuda")
+    _assert_declared_runs_and_override_is_refused(lambda kw: restored.execute(pack, ws, handle=cudnn_handle, **kw), o, override, ref)

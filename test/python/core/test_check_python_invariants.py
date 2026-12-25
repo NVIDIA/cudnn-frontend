@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "check_python_invariants.py"
 _spec = importlib.util.spec_from_file_location("check_python_invariants", _SCRIPT)
@@ -28,7 +28,7 @@ def test_experimental_layer_decorator_on_a_method():
     """A kernel on the ``cute.experimental`` layer is a method of its kernel class; the prefix call is the next statement of the class body."""
     missing = "class K:\n    @cute.experimental.kernel\n    def body(self):\n        pass\n"
     assert lint.missing_name_prefixes(ast.parse(missing)) == ["3:K.body"]
-    prefixed = missing + '    body.set_name_prefix("cudnn", remove_cutlass_symbol=True)\n'
+    prefixed = missing + '    body.set_name_prefix("cudnn")\n'
     assert lint.missing_name_prefixes(ast.parse(prefixed)) == []
 
 
@@ -274,3 +274,8 @@ def test_sm107_prefill_kernel_rules(src, errors):
 
 def test_sm107_running_max_rule_only_on_kernel_bodies():
     assert lint.check_file("python/cudnn/sdpa/fwd/kernels/sm107/d128_x/host.py", "m = 1\n") == []
+
+
+def test_cutlass_symbol_choice_is_per_kernel():
+    src = 'k.set_name_prefix(f"cudnn_{NAME}", remove_cutlass_symbol=True)\n'
+    assert lint.check_file("python/cudnn/sdpa/fwd/x.py", src) == []

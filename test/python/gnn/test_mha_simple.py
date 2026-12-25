@@ -17,6 +17,7 @@ from determinism_utils import assert_bitwise, assert_replays, snapshot
 from gnn._mha_test_utils import _reference_mha_simple, _require_gnn_mha, _tolerances
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_gnn_mha_simple_reference_uses_fp64_intermediates():
     graph = CscGraph(torch.tensor([0, 2], dtype=torch.int32), torch.tensor([0, 1], dtype=torch.int32), num_src_nodes=2)
@@ -432,6 +433,11 @@ def test_gnn_mha_simple_uses_current_stream():
 
 
 @pytest.mark.L0
+@pytest.mark.xfail(
+    "torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 0)",
+    reason="#3518: the cold-thread child intermittently aborts with 'terminate called without an active exception' on sm80",
+    strict=False,
+)
 def test_gnn_mha_simple_backward_initializes_cuda_context_on_new_thread():
     _require_gnn_mha("simple")
     # A fresh thread starts on device 0. Remap the selected physical GPU to 0

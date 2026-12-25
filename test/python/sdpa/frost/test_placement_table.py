@@ -6,11 +6,16 @@ answers (thresholds, second conditions, transfers, the verify fallback) and the 
 graphs. Entries are exercised synthetically; whether the measured entries pick near-best plans is
 ``test_placement_near_best.py``'s job, on recorded timings."""
 
+import math
+import re
+
 import pytest
 
 import cudnn
 from cudnn.sdpa import placement_table as pt
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+pytestmark = pytest.mark.cpu_only_test
 
 ROW = "sdpa_fwd_prefill_sm100"
 
@@ -46,6 +51,9 @@ def _install(monkeypatch, entries):
     monkeypatch.setattr(pt, "TABLE", dict(entries))
 
 
+_SM120_PLAN_GROUP = re.compile(r"(gqa|mha)_m(64|128)p?s?")
+
+
 @pytest.mark.L0
 def test_entries_are_well_formed_and_name_known_rows():
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS as BWD
@@ -79,8 +87,10 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert (
             mask in ("none", "window", "window_narrow", "causal_br", "causal_tl")
             and isinstance(sink, bool)
-            and group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache")
+            and (group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache") or _SM120_PLAN_GROUP.fullmatch(group))
         )
+        # A planned-launch group (`_sm120_dense_q_plan`) keys SM120 padded-Q paged prefill only.
+        assert not _SM120_PLAN_GROUP.fullmatch(group) or (row, phase, layout) == ("sdpa_fwd_prefill_sm120", "prefill", "paged"), key
         assert mask != "window_narrow" or (row, phase) == ("sdpa_bwd_sm80", "prefill_det"), key  # a row-local key
         assert group != "gqa_body" or (row, layout, phase in ("mtp", "prefill")) == ("sdpa_fwd_prefill_sm120", "paged", True), key
         sm100_window_q1 = (row, phase, layout, mask) == ("sdpa_fwd_prefill_sm100", "q1", "paged", "window")
@@ -165,6 +175,17 @@ def test_cost_proxy_is_byte_bound_for_decode_and_flop_bound_for_prefill():
     assert pt.log2_work(_facts(h_q=4, **dec)) == pytest.approx(pt.log2_work(_facts(h_q=16, **dec)), abs=0.01)
     pre = dict(d_qk=256, d_v=256, s_kv=4096, h_kv=2, b=1, h_q=32)
     assert pt.log2_work(_facts(s_q=4096, **pre)) == pytest.approx(pt.log2_work(_facts(s_q=2048, **pre)) + 1)
+
+
+@pytest.mark.L0
+def test_kv_tiles_counts_logical_key_tiles():
+    """``kv_tiles`` counts logical key tiles, b * h_kv * ceil(S_kv / 128): unchanged by the query heads sharing a KV head, and one
+    more tile per partial 128-key tile."""
+    f = lambda **o: _facts(**dict(dict(has_paged_kv=False, s_q=4096, s_kv=4096, d_qk=128, d_v=128, b=1, h_q=32, h_kv=2), **o))  # noqa: E731
+    assert pt.log2_kv_tiles(f()) == pytest.approx(6.0)
+    assert pt.log2_kv_tiles(f(h_q=16)) == pt.log2_kv_tiles(f())
+    assert pt.log2_kv_tiles(f(b=2)) == pytest.approx(7.0) and pt.log2_kv_tiles(f(h_kv=4, h_q=32)) == pytest.approx(7.0)
+    assert pt.log2_kv_tiles(f(s_kv=4097)) == pytest.approx(math.log2(66))
 
 
 @pytest.mark.L0
@@ -368,6 +389,27 @@ def test_small_part_trails_only_below_its_sm_bound(dtype):
 
 
 @pytest.mark.L0
+def test_non_bshd_trails_only_off_the_bshd_layout():
+    """Study sm90_bwd_xfer_20261212: a class in NON_BSHD_TRAILS trails on a graph whose tensors are not all BSHD-physical, and answers from
+    its entry as before on a BSHD graph."""
+    for (row, cc), classes in pt.NON_BSHD_TRAILS.items():
+        seen, led = set(), False
+        for key, entry in pt.TABLE.items():
+            if key[0] != row or key[1] != cc or key[2] != "bf16" or key[3:9] not in classes:
+                continue
+            (dims, phase, layout, mask, sink, group), s = key[3:9], 2048 + (1 if key[9] else 0)
+            assert phase.startswith("prefill") and layout == "dense" and mask in ("none", "causal_br") and not sink, key  # built below
+            f = dict(b=2, h_q=16, h_kv=16 if group == "mha" else 4, s_q=s, s_kv=s, d_qk=dims[0], d_v=dims[1], has_paged_kv=False)
+            f.update(causal=mask == "causal_br", deterministic=phase.endswith("_det"), device_cc=cc, device_sm_count=132)
+            assert pt.class_key(row, _facts(**f))[3:10] == key[3:10], key
+            assert pt.lookup(row, _facts(**f, bshd_layout=False)) is False, key
+            assert pt.lookup(row, _facts(**f)) == pt._answer(entry, _facts(**f)), key
+            seen.add(key[3:9])
+            led |= pt._answer(entry, _facts(**f))
+        assert seen == classes and led  # every gated class has an entry, and the gate flips at least one lead
+
+
+@pytest.mark.L0
 def test_lookup_builds_the_class_key_once(monkeypatch):
     """The SMALL_PART_TRAILS check and the entry match share one class key (it dominates a lookup's host cost)."""
     calls = []
@@ -425,3 +467,35 @@ def test_f16_borrows_the_transferred_studies(row):
         assert (pt._class_entry(twin) is entry) == lends, key
         borrowed |= {entry.study} if lends else set()
     assert borrowed == set(studies)  # every transferred study lends at least one class
+
+
+@pytest.mark.L0
+def test_sm90_d192x128_prefill_is_keyed_only_where_its_template_leads():
+    """SM90 dense (192, 128) prefill gets a class key only from D128_LEAD_MIN_SQ query rows, where the D192/V128 template
+    serves it; shorter graphs keep the hand-written rules."""
+    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, d192_128_graph_decline
+
+    row = "sdpa_fwd_prefill_sm90"
+    dense = dict(h_q=16, h_kv=16, s_kv=4096, d_qk=192, d_v=128, causal=True, bottom_right=True, has_paged_kv=False, device_cc=(9, 0))
+    served = _facts(**dense, s_q=D128_LEAD_MIN_SQ)
+    assert d192_128_graph_decline(served) is None and pt.class_key(row, served) is not None
+    assert pt.class_key(row, _facts(**dense, s_q=D128_LEAD_MIN_SQ - 1)) is None
+
+
+@pytest.mark.L0
+def test_square_only_backward_entry_answers_only_full_length_squares(monkeypatch):
+    """A backward entry whose study timed full-length squares only does not answer a non-square or padded graph of its class:
+    the row's hand rule decides those (dense D128 trails the backend)."""
+    import dataclasses
+
+    from cudnn.sdpa.bwd import heuristics as H
+
+    spec = next(s for s in H.ENGINE_SPECS if H.policy_name(s) == "sdpa_bwd_sm100_d128")
+    square = _facts(b=2, h_q=32, h_kv=8, s_q=16384, s_kv=16384, d_qk=128, d_v=128, has_paged_kv=False, is_backward=True)
+    key = pt.class_key(H._placement_row(spec), square)
+    _install(monkeypatch, {key: pt.Entry("always", None, H.SQUARE_ONLY_STUDIES[-1] + "synthetic")})
+    short_q = dataclasses.replace(square, s_q=4096)
+    assert pt.class_key(H._placement_row(spec), short_q) == key
+    assert H._leads(spec, square) is True
+    assert H._leads(spec, short_q) is False
+    assert H._leads(spec, dataclasses.replace(square, padded=True)) is False

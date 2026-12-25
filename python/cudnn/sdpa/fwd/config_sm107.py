@@ -1526,8 +1526,10 @@ SM107_SOFTMAX_F16_FLAVORS = frozenset(
         "sm107 d64",
         "sm107 d128",
         "sm107 d192xd128",
+        "sm107 d192xd128 paged",
         "sm107 d256",
         "sm107 d512",
+        "sm107 d64 mxfp8",
         "sm107 d128 mxfp8",
         "sm107 d192xd128 mxfp8",
         "sm107 d256 mxfp8",
@@ -1535,7 +1537,17 @@ SM107_SOFTMAX_F16_FLAVORS = frozenset(
     }
 )
 SM107_SCALE_PREFOLDED_FLAVORS = frozenset(
-    {"sm107 d128", "sm107 d192xd128", "sm107 d256", "sm107 d512", "sm107 d128 mxfp8", "sm107 d192xd128 mxfp8", "sm107 d256 mxfp8", "sm107 d512 mxfp8"}
+    {
+        "sm107 d128",
+        "sm107 d192xd128",
+        "sm107 d256",
+        "sm107 d512",
+        "sm107 d64 mxfp8",
+        "sm107 d128 mxfp8",
+        "sm107 d192xd128 mxfp8",
+        "sm107 d256 mxfp8",
+        "sm107 d512 mxfp8",
+    }
 )
 
 
@@ -1772,7 +1784,7 @@ def _validate_params(flavor: str, k: TemplateParams, *, split_wired: bool = Fals
     # pools page with K/V; a 64-row page cannot hold one).
     if k.paged_kv:
         fp8_qkv = k.dtype_qkv in (_DTYPE_E4M3, _DTYPE_E5M2)
-        if fp8_qkv and k.thd_varlen and flavor in ("sm107 d64", "sm107 d128", "sm107 d256"):
+        if fp8_qkv and k.thd_varlen and flavor in ("sm107 d64", "sm107 d128", "sm107 d192xd128 paged", "sm107 d256"):
             raise ValueError(f"{flavor}: paged per-tensor FP8 KV requires dense Q")
         if flavor not in _PAGED_KV_FLAVORS_SM107 and not (flavor == "sm107 d256" and (fp8_qkv or k.dtype_kv in (_DTYPE_E4M3, _DTYPE_E5M2))):
             raise ValueError(
@@ -1797,8 +1809,9 @@ def _validate_params(flavor: str, k: TemplateParams, *, split_wired: bool = Fals
                 raise ValueError(f"{flavor}: page_size must be a multiple of 8 dividing 128, or a multiple of 128; got {p}")
         elif flavor in ("sm107 d64", "sm107 d128", "sm107 d192xd128 paged"):
             expected_d = {"sm107 d64": 64, "sm107 d128": 128, "sm107 d192xd128 paged": 192}[flavor]
-            fp8_small = fp8_qkv and flavor != "sm107 d192xd128 paged"
-            if not fp8_small and (k.dtype_qkv not in (_DTYPE_BF16, _DTYPE_FP16) or k.d_flavor != expected_d):
+            if fp8_qkv and flavor == "sm107 d192xd128 paged" and k.d_flavor != expected_d:
+                raise ValueError(f"{flavor}: paged per-tensor FP8 requires d_flavor={expected_d}")
+            if not fp8_qkv and (k.dtype_qkv not in (_DTYPE_BF16, _DTYPE_FP16) or k.d_flavor != expected_d):
                 raise ValueError(f"{flavor}: native paged half prefill requires half inputs and d_flavor={expected_d}")
             p = k.page_size
             if p < 8 or p % 8 or (p < 128 and 128 % p) or (p > 128 and p % 128):
@@ -2398,10 +2411,9 @@ def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, t
         )
     cls = {192: CfgD192, 128: CfgD128, 64: CfgD64, 32: CfgD32}[tile_k]
     if tile_k <= 64:
-        # Per-tensor FP8 can issue one Rubin K=64 MMA at the native D64 width.
-        # Block-scaled FP8 and D32 retain their existing larger envelope.
-        if params.dtype_qkv <= _DTYPE_E5M2 and (mxfp8 or tile_k != 64):
-            raise ValueError(f"{flavor}: quantized small head-dim tiles require per-tensor FP8 D64")
+        # Per-tensor FP8 and MXFP8 run the native D64 width (MXFP8 as SM100's D64 flavor does); D32 keeps the larger envelope.
+        if params.dtype_qkv <= _DTYPE_E5M2 and tile_k != 64:
+            raise ValueError(f"{flavor}: quantized small head-dim tiles require per-tensor FP8 D64 or MXFP8 D64")
         if cta_mma not in SM107_SMALL_D_CGAS[(tile_k, tile_o)]:
             raise ValueError(
                 f"{flavor}: cta_mma={cta_mma} is outside the validated widths {sorted(SM107_SMALL_D_CGAS[(tile_k, tile_o)])} for TILE_O={tile_o}; "
@@ -2532,6 +2544,11 @@ def make_cfg_d128(params: TemplateParams) -> Tuple[CfgD128, TmaIters]:
 
 def make_cfg_d128_mxfp8(params: TemplateParams) -> Tuple[CfgD128, TmaIters]:
     return _make_cfg_d128_family(params, flavor="sm107 d128 mxfp8", tile_k=128, tile_o=128, mxfp8=True)
+
+
+def make_cfg_d64_mxfp8(params: TemplateParams) -> Tuple[CfgD128, TmaIters]:
+    """The native D64 flavor of ``sm107/d128_mxfp8_multi_q/kernel.py`` (``TemplateParams.d_flavor = 64``), as SM100's MXFP8 body has."""
+    return _make_cfg_d128_family(params, flavor="sm107 d64 mxfp8", tile_k=64, tile_o=64, mxfp8=True)
 
 
 def make_cfg_d192(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:

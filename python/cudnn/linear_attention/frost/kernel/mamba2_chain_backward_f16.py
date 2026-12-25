@@ -237,7 +237,7 @@ def chain_backward_host(
         seed_row_base=seed_row_base,
         tail_enable=tail_enable,
     )
-    if cutlass.const_expr(regenerate and not coarse):
+    if cutlass.const_expr(regenerate and not coarse and state_h is not None):
         # the forward chain's own first two steps: zero-state summaries and the scalar chain
         mamba2_recompute_f16.host(
             recompute_summary_cfg,
@@ -581,7 +581,8 @@ def build_chain_backward(
     """Compile (cached per static config) the chain backward launch over the buffers of one plan; ``pieces``,
     ``heads_out`` and ``num_seqs`` are launch arguments; ``prefill_words`` is None when the graph passes the series back
     at the chunk cadence; ``seed_checkpoints`` (io or fp32 rows ``seed_every_n_tokens`` apart) seeds the series pass per
-    piece instead of the forward summary and the scalar chain."""
+    piece instead of the forward summary and the scalar chain; ``state_h`` is None when ``transition`` and ``state_x``
+    are the forward's (its context), which skips those two as well."""
     _HQ, DK = q.shape[1], q.shape[2]
     _HV, DV = v.shape[1], v.shape[2]
     io_dtype = get_dtype(q.dtype)
@@ -589,7 +590,7 @@ def build_chain_backward(
     coarse = seed_checkpoints is not None
     has_seed = seed is not None
     has_dfs = dfs is not None
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(a.dtype),
@@ -603,7 +604,6 @@ def build_chain_backward(
         composed is not None,
         dcomposed is not None,
         str(dstate0.dtype) if dstate0 is not None else "none",
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -614,6 +614,7 @@ def build_chain_backward(
         regenerate,
         bool(coarse),
         str(seed_checkpoints.dtype) if coarse else "none",
+        state_h is not None,
         int(chain_rows),
         skip_bwd_part is not None,
         bool(tail),
@@ -622,6 +623,7 @@ def build_chain_backward(
         tuple((str(buffer.dtype), len(buffer.shape)) if buffer is not None else None for buffer in post_buffers),
         tuple(str(buffer.dtype) if buffer is not None else None for buffer in fold_buffers),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_backward_cache:
         recompute_summary_cfg, recompute_series_cfg, bprop_summary_cfg, bprop_cfg = build_configs(
             io_dtype,
@@ -718,7 +720,7 @@ def build_chain_backward(
             from_dlpack(prefill_words, assumed_align=128).mark_layout_dynamic() if regenerate else None,
             from_dlpack(bprop_words, assumed_align=128).mark_layout_dynamic(),
             from_dlpack(series, assumed_align=16).mark_layout_dynamic(leading_dim=3),
-            from_dlpack(state_h, assumed_align=16).mark_layout_dynamic(leading_dim=3) if regenerate and not coarse else None,
+            from_dlpack(state_h, assumed_align=16).mark_layout_dynamic(leading_dim=3) if regenerate and not coarse and state_h is not None else None,
             from_dlpack(transition, assumed_align=4).mark_layout_dynamic(leading_dim=1),
             from_dlpack(state_x, assumed_align=16).mark_layout_dynamic(leading_dim=3) if regenerate and not coarse else None,
             from_dlpack(seed_checkpoints, assumed_align=16).mark_layout_dynamic(leading_dim=3) if coarse else None,
@@ -742,7 +744,7 @@ def build_chain_backward(
             *fold_placeholders,
             gate_skip_channels,
             *post_placeholders,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_mamba2_chain_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -1096,7 +1098,7 @@ def build_chain_summary_backward(
     DV = do.shape[2]
     io_dtype = get_dtype(q.dtype)
     has_seed = dstate_in is not None
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(a.dtype),
@@ -1105,7 +1107,6 @@ def build_chain_summary_backward(
         str(dstate0.dtype),
         str(dstate_in.dtype) if has_seed else "none",
         str(transition.dtype) if transition is not None else "none",
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1117,6 +1118,7 @@ def build_chain_summary_backward(
         bool(tail),
         tail_enable is not None,
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_summary_backward_cache:
         bprop_summary_cfg = mamba2_bprop_summary_f16.build_cfg(
             io_dtype,
@@ -1171,7 +1173,7 @@ def build_chain_summary_backward(
             from_dlpack(transition, assumed_align=4).mark_layout_dynamic(leading_dim=1) if transition is not None else None,
             cuda.CUstream(int(stream)),
             from_dlpack(tail_enable, assumed_align=16).mark_layout_dynamic() if tail_enable is not None else None,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_mamba2_chain_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )

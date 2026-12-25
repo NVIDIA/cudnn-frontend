@@ -23,6 +23,7 @@ import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_helpers.warp_reduce import warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cutlass_dsl import T
@@ -213,7 +214,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
 
     :param deterministic: Write ``dprob`` into one slot per N-tile, ``(valid_m, n_slots, 1)``, for
         the caller to reduce in a fixed order; see docs/operations/gemm_fusions/grouped_gemm_dglu.md.
-    :param streaming_signal_capacity, use_pdl, launch_pdl_dependents_at_entry: a streaming input producer of A (the
+    :param streaming_signal_capacity, use_pdl, launch_pdl_dependents_at_entry, producer_is_pdl_primary: a streaming input producer of A (the
         dispatched output gradient) and SFA; see docs/operations/moe/streaming_signal_contract.md (section 4a).
     :param compact_sfa_sf_warp: ``sfa`` is compact E8M0 rows ``[M, K / 32]``, not SF atoms; a dedicated SF warp builds the
         atoms (MXFP8, ``K % 512 == 0``, cluster (2, 1); contract section 4a).
@@ -221,6 +222,14 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
 
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
     FIX_PAD_SIZE = 256
+
+    # compact_sfa_sf_warp: per-thread register counts (producer warpgroup, epilogue warpgroup) set with setmaxnreg.  The
+    # 9-warp CTA puts 3 warps on SM sub-partition 0, so it launches with 168 registers per thread, which caps the
+    # epilogue at the launch count.  After the prologue warps 4-7 (MMA, TMA, C load, scheduler) drop to 96
+    # and the epilogue warps 0-3 rise to 240; the SF warp 8 keeps 168.  The increase is served per sub-partition, so
+    # it must stay within what the producer warpgroup frees: epilogue + producer <= 2 * 168.  Measured on GB200:
+    # 240 + 96 runs and gives the epilogue its registers; 256 hangs; 208 and 224 leave the epilogue at the launch count.
+    COMPACT_SFA_SETMAXNREG = (96, 240)
 
     @staticmethod
     def can_implement(
@@ -281,6 +290,9 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
+        producer_is_pdl_primary: bool = False,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM dGLU kernel.
 
@@ -327,17 +339,28 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
             raise ValueError("use_single_group_runtime_offsets requires exactly one expert")
         if not isinstance(weight_mode, MoEWeightMode):
             raise TypeError(f"weight_mode must be a MoEWeightMode, got {type(weight_mode)}")
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        if (descriptors_only or descriptors_prebuilt) and weight_mode != MoEWeightMode.DISCRETE:
+            raise ValueError("descriptors_only and descriptors_prebuilt require weight_mode=MoEWeightMode.DISCRETE")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         self.init_streaming_input_signal(
             streaming_signal_capacity,
             use_dynamic_sched=use_dynamic_sched,
             use_2cta_instrs=use_2cta_instrs,
             cluster_shape_mn=cluster_shape_mn,
             unmet_requirement=(
-                None if weight_mode == MoEWeightMode.DENSE and not use_single_group_runtime_offsets else "dense weights and padded_offsets in global memory"
+                None
+                if not use_single_group_runtime_offsets and (weight_mode == MoEWeightMode.DENSE or descriptors_prebuilt or descriptors_only)
+                else "dense weights (or prebuilt discrete descriptors) and padded_offsets in global memory"
             ),
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
-            launches_helper=weight_mode == MoEWeightMode.DISCRETE or (use_dynamic_sched and streaming_signal_capacity is None),
+            producer_is_pdl_primary=producer_is_pdl_primary,
+            launches_helper=(weight_mode == MoEWeightMode.DISCRETE and not descriptors_prebuilt) or (use_dynamic_sched and streaming_signal_capacity is None),
         )
         check_compact_sfa_options(compact_sfa_sf_warp, sf_vec_size, use_2cta_instrs, cluster_shape_mn)
         self.compact_sfa_sf_warp = compact_sfa_sf_warp
@@ -417,6 +440,15 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
 
         self.act_func = act_func
         self.situ_beta1 = float(situ_beta1)
+
+    def _generates_sfd(self) -> bool:
+        """An SFD is generated for FP8 D from MXFP8 A (and the column SFD when sfd_col_tensor is given).  Plain
+        Python, not traced: the result sizes shared memory."""
+        fp8 = (cutlass.Float8E5M2, cutlass.Float8E4M3FN)
+        generate_sfd = self.a_dtype in fp8 and self.sf_dtype == cutlass.Float8E8M0FNU and self.d_dtype in fp8
+        # The column SFD computes each column's scale in its own lane: one lane per column of a 32-element vector.
+        assert not generate_sfd or self.sf_vec_size == 32, f"the column SFD needs 32-element scale vectors, got {self.sf_vec_size}"
+        return generate_sfd
 
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs
@@ -552,8 +584,8 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
             self.occupancy,
             self.store_d_directly,
             self.generate_dbias,
-            # The h output's column scale scratch: 64 FP32 per epilogue warp.
-            4 * 64 * self.num_epilog_warps if self.generate_h else 0,
+            # The column SFD's scratch (dH's, and h's, which needs an MXFP8 dH): 64 FP32 per epilogue warp.
+            4 * 64 * self.num_epilog_warps if self.generate_sfd_col or self.generate_h else 0,
         )
 
         # Compute A/B/D/Scale shared memory layout
@@ -619,10 +651,21 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         self.use_fp8_ptx_cvt = True
 
         # Compute number of TMEM columns for SFA/SFB/Accumulator
-        sf_atom_mn = 32
-        self.num_sfa_tmem_cols = (self.cta_tile_shape_mnk[0] // sf_atom_mn) * mma_inst_tile_k
-        self.num_sfb_tmem_cols = (self.cta_tile_shape_mnk_sfb[1] // sf_atom_mn) * mma_inst_tile_k
-        self.num_sf_tmem_cols = self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
+        # The footprints of the SF TMEM layouts the MMA warp builds (what tcgen05.cp writes, every SF address an MMA of the
+        # K tile reads), not mma_inst_tile_k columns per 32 rows: MXFP8 at 256 x 256 takes 4 + 8 columns, 16 with the
+        # granule, instead of 48.  The overlapping accumulator then overlaps the SF region by 16 columns and releases
+        # after the first epilogue subtile.
+        sfa_tmem_layout = blockscaled_utils.make_tmem_layout_sfa(
+            tiled_mma, self.mma_tiler, self.sf_vec_size, cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0))
+        )
+        sfb_tmem_layout = blockscaled_utils.make_tmem_layout_sfb(
+            tiled_mma, self.mma_tiler, self.sf_vec_size, cute.slice_(self.sfb_smem_layout_staged, (None, None, None, 0))
+        )
+        self.num_sfa_tmem_cols = utils.compute_tmem_cols_from_layout(sfa_tmem_layout, self.sf_dtype)
+        self.num_sfb_tmem_cols = utils.compute_tmem_cols_from_layout(sfb_tmem_layout, self.sf_dtype)
+        # tcgen05.cp writes 4-column groups: SFB starts on one.
+        assert self.num_sfa_tmem_cols % 4 == 0, f"SFA's {self.num_sfa_tmem_cols} TMEM columns misalign SFB's tcgen05.cp"
+        self.num_sf_tmem_cols = -(-(self.num_sfa_tmem_cols + self.num_sfb_tmem_cols) // 16) * 16
         self.num_accumulator_tmem_cols = (
             self.cta_tile_shape_mnk[1] * self.num_acc_stage if not self.overlapping_accum else self.cta_tile_shape_mnk[1] * 2 - self.num_sf_tmem_cols
         )
@@ -682,7 +725,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         """
         expert_idx = cute.arch.block_idx()[0]
 
-        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt):
             b_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma_arg.thr_id)
             sfb_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, tiled_mma_arg.thr_id)
 
@@ -739,7 +782,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
             store_tma_desc(tma_atom_sfb, workspace.get_ptr("sfb", expert_idx))
 
         # The signal scheduler's counter is reset by the caller together with signal[].
-        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched):
+        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -747,7 +790,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -803,8 +846,8 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         derivative. GeGLU parameters are ignored unless ``act_func == "dgeglu"``
         and SiTU parameters are ignored unless ``act_func == "dsituglu"``.
 
-        ``h_tensor`` and ``sfh_col_tensor`` (dswiglu with FP8 dH, both or neither): the epilogue also writes the
-        forward activation it recomputes, h = prob * silu(beta * gate) * (beta * up), column-quantized for the FC2
+        ``h_tensor`` and ``sfh_col_tensor`` (FP8 dH, both or neither): the epilogue also writes the
+        activation it recomputes, h = prob * GLU(gate, up), column-quantized for the FC2
         weight gradient: ``h_tensor`` row-major codes [rows, N] in D's FP8 dtype, each 32-row block of a column scaled
         by one E8M0 scale; ``sfh_col_tensor`` the scales, per expert (rows s .. s + n, n a multiple of 128) in the
         block-scaled MMA scale-factor layout of an N x n operand with K = rows: byte N * s / 32 + (c // 128) * 4 * n +
@@ -842,12 +885,21 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         self.dbias_cross_warp_reduce = self.generate_dbias  # always cross-warp reduce
         self.has_prob = prob is not None
         self.generate_dprob = dprob is not None
+        # The 9-warp compact-SFA CTA rebalances registers between its warpgroups (see COMPACT_SFA_SETMAXNREG).
+        self.compact_sfa_setmaxnreg = self.COMPACT_SFA_SETMAXNREG if self.compact_sfa_sf_warp else None
         self.generate_h = h_tensor is not None
         h_tensor = kernel_facing_mx(h_tensor)
 
         # Check if input data types are compatible with MMA instruction
         if cutlass.const_expr(self.a_dtype != self.b_dtype):
             raise TypeError(f"Type must match: {self.a_dtype} != {self.b_dtype}")
+
+        # Before _setup_attributes: they size the column SFD's scratch.
+        self.generate_sfd = self._generates_sfd()
+        # The column-quantized D and its SFD are written when sfd_col_tensor is given.
+        self.generate_sfd_col = self.generate_sfd and sfd_col_tensor is not None
+        if cutlass.const_expr(self.generate_sfd and (d_col is None) != (sfd_col_tensor is None)):
+            raise ValueError("d_col and sfd_col_tensor: give both or neither")
 
         # Setup attributes that dependent on gemm inputs
         self._setup_attributes()
@@ -884,22 +936,11 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         m, n_d, l = cute.shape(d)
 
         # Setup sfd tensor by filling D tensor to scale factor atom layout
-        self.generate_sfd = (
-            self.a_dtype in (cutlass.Float8E5M2, cutlass.Float8E4M3FN)
-            and self.sf_dtype == cutlass.Float8E8M0FNU
-            and self.d_dtype in (cutlass.Float8E5M2, cutlass.Float8E4M3FN)
-        )
-        # The column-quantized D and its SFD are written when sfd_col_tensor is given.
-        self.generate_sfd_col = self.generate_sfd and sfd_col_tensor is not None
-        if cutlass.const_expr(self.generate_sfd and (d_col is None) != (sfd_col_tensor is None)):
-            raise ValueError("d_col and sfd_col_tensor: give both or neither")
+        if cutlass.const_expr(self.generate_h != (sfh_col_tensor is not None)):
+            raise ValueError("h_tensor and sfh_col_tensor must be given together")
         if cutlass.const_expr(self.generate_h):
-            if cutlass.const_expr(sfh_col_tensor is None):
-                raise ValueError("h_tensor needs sfh_col_tensor, its column scales")
-            if cutlass.const_expr(self.act_func != "dswiglu" or not self.generate_sfd or h_tensor.element_type != self.d_dtype):
-                raise ValueError("h: dswiglu with an MXFP8 dH (FP8 D with E8M0 scales), h in D's dtype")
-            if cutlass.const_expr(self.glu_layout != "interleaved_32"):
-                raise ValueError("h: the interleaved_32 GLU layout")
+            if cutlass.const_expr(not self.generate_sfd or h_tensor.element_type != self.d_dtype):
+                raise ValueError("h requires an MXFP8 dH (FP8 D with E8M0 scales), h in D's dtype")
         # discrete_col_sfd is enabled via __init__, padded_offsets contains the same info as m_split_cumsum
         # Set per trace, so discrete_col_sfd keeps its constructor value across compiles.
         self.use_discrete_col_sfd = self.generate_sfd_col and self.discrete_col_sfd
@@ -1139,10 +1180,10 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                 ],
                 128 if self.generate_dbias else 4,
             ]
-            # The h output's column scales: per epilogue warp, 32 column maxima then 32 column scales
+            # The column SFD (dH's and h's): per epilogue warp, 32 column maxima then 32 column scales
             sColScratch: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Float32, 64 * self.num_epilog_warps if self.generate_h else 0],
-                16 if self.generate_h else 4,
+                cute.struct.MemRange[cutlass.Float32, 64 * self.num_epilog_warps if self.generate_sfd_col or self.generate_h else 0],
+                16 if self.generate_sfd_col or self.generate_h else 4,
             ]
 
         self.shared_storage = SharedStorage
@@ -1150,16 +1191,17 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         # Initialize per-expert B/SFB TMA descriptors in workspace
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
         sfb_smem_layout = cute.slice_(self.sfb_smem_layout_staged, (None, None, None, 0))
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
+        _need_desc_helper = self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt
+        _need_helper = cutlass.const_expr(_need_desc_helper or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
         if cutlass.const_expr(_need_helper):
-            _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
+            _helper_grid_x = self.expert_cnt if cutlass.const_expr(_need_desc_helper) else 1
             _helper_args = (
-                b_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                sfb_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                n if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                k if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                b_stride_size if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int64(0),
-                b_major_mode if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else self.b_major_mode,
+                b_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                sfb_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                n if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                k if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                b_stride_size if cutlass.const_expr(_need_desc_helper) else cutlass.Int64(0),
+                b_major_mode if cutlass.const_expr(_need_desc_helper) else self.b_major_mode,
                 workspace_ptr,
                 tiled_mma,
                 tiled_mma_sfb,
@@ -1174,6 +1216,8 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # Launch the main kernel
         self.kernel(
@@ -1499,7 +1543,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         norm_const,
         rcp_limit,
         tRSrD,
-        scratch=None,
+        scratch,
     ):
         # Get absolute max across a vector and Compute SFD
         tCompute = cute.make_rmem_tensor(src.shape, self.acc_dtype)
@@ -1509,122 +1553,34 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         abs_acc_frg_ir = cutlass._mlir.dialects.math.absf(acc_frg.ir_value())
         acc_frg = type(acc_frg)(abs_acc_frg_ir, acc_frg.shape, acc_frg.dtype)
 
-        tmp_fp32 = cutlass.Float32(0.0)
         fp32_max = cutlass.Float32(3.40282346638528859812e38)
-        tidx, _, _ = cute.arch.thread_idx()
 
-        if cutlass.const_expr(scratch is not None):
-            # With a warp's 64-float smem scratch (the h output): one warp redux per column (NaN-propagating max), then
-            # lane l computes only column l's scale (rn products, E8M0 round trip, rcp, fmin) and shares it through the
-            # scratch.  Without it, every lane computes every column's scale.
-            lane = cute.arch.lane_idx()
-            col_max = cute.make_rmem_tensor(cute.make_layout(self.sf_vec_size), cutlass.Float32)
-            for vi in cutlass.range_constexpr(self.sf_vec_size):
-                col_max[vi] = cutlass.Float32(warp_amax_with_nan(acc_frg[vi, 0]))
-            scratch_max = cute.make_tensor(scratch.iterator, cute.make_layout(self.sf_vec_size))
-            scratch_scale = cute.make_tensor(scratch.iterator + self.sf_vec_size, cute.make_layout(self.sf_vec_size))
-            cute.arch.sync_warp()
-            cute.autovec_copy(col_max, scratch_max)
-            cute.arch.sync_warp()
-            scale = rcp_limit * norm_const
-            max_value, _ = cute.arch.mul_packed_f32x2((scratch_max[lane], scratch_max[lane]), (scale, scale), rnd="rn", ftz=False)
-            pvscale[None, None, tile_idx][0] = max_value
-            max_value_rcp = cute.arch.rcp_approx(self.cvt_f32_to_f8_to_f32(max_value, self.sf_dtype))
-            max_value_rcp = fmin(max_value_rcp, fp32_max, nan=True)
-            acc_scale_col, _ = cute.arch.mul_packed_f32x2((norm_const, norm_const), (max_value_rcp, max_value_rcp), rnd="rn", ftz=False)
-            scratch_scale[lane] = acc_scale_col
-            cute.arch.sync_warp()
-            col_scale = cute.make_rmem_tensor(cute.make_layout(self.sf_vec_size), cutlass.Float32)
-            cute.autovec_copy(scratch_scale, col_scale)
-            for vi in cutlass.range_constexpr(0, self.sf_vec_size, 2):
-                tTR_rAcc_frg[vi], tTR_rAcc_frg[vi + 1] = cute.arch.mul_packed_f32x2(
-                    (tTR_rAcc_frg[vi], tTR_rAcc_frg[vi + 1]), (col_scale[vi], col_scale[vi + 1]), rnd="rn", ftz=False
-                )
-        else:
-            for vi in cutlass.range_constexpr(0, acc_frg.shape[0], 4):
-                max_value0 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi, 0]))
-                max_value1 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi + 1, 0]))
-                max_value2 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi + 2, 0]))
-                max_value3 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi + 3, 0]))
-
-                scale = rcp_limit * norm_const
-                max_value0, max_value1 = cute.arch.mul_packed_f32x2(
-                    (max_value0, max_value1),
-                    (scale, scale),
-                    rnd="rn",
-                    ftz=False,
-                )
-                max_value2, max_value3 = cute.arch.mul_packed_f32x2(
-                    (max_value2, max_value3),
-                    (scale, scale),
-                    rnd="rn",
-                    ftz=False,
-                )
-
-                if tidx % 32 == vi:
-                    tmp_fp32 = max_value0
-                if tidx % 32 == vi + 1:
-                    tmp_fp32 = max_value1
-                if tidx % 32 == vi + 2:
-                    tmp_fp32 = max_value2
-                if tidx % 32 == vi + 3:
-                    tmp_fp32 = max_value3
-
-                max_value_tensor = cute.make_rmem_tensor(4, cutlass.Float32)
-                max_value_tensor[0] = max_value0
-                max_value_tensor[1] = max_value1
-                max_value_tensor[2] = max_value2
-                max_value_tensor[3] = max_value3
-
-                if cutlass.const_expr(not self.use_fp8_ptx_cvt):
-                    max_value_vec_f8 = max_value_tensor.load().to(self.sf_dtype)
-                else:
-                    max_value_vec_f8 = cute.make_rmem_tensor(4, self.sf_dtype)
-                    self.cvt_f32x4_to_f8x4(max_value_tensor, max_value_vec_f8)
-                    max_value_vec_f8 = max_value_vec_f8.load()
-                max_value_vec_f32_chunked = max_value_vec_f8.to(cutlass.Float32)
-                max_value0 = max_value_vec_f32_chunked[0]
-                max_value1 = max_value_vec_f32_chunked[1]
-                max_value2 = max_value_vec_f32_chunked[2]
-                max_value3 = max_value_vec_f32_chunked[3]
-
-                max_value_rcp0 = cute.arch.rcp_approx(max_value0)
-                max_value_rcp1 = cute.arch.rcp_approx(max_value1)
-                max_value_rcp2 = cute.arch.rcp_approx(max_value2)
-                max_value_rcp3 = cute.arch.rcp_approx(max_value3)
-
-                max_value_rcp0 = fmin(max_value_rcp0, fp32_max, nan=True)
-                max_value_rcp1 = fmin(max_value_rcp1, fp32_max, nan=True)
-                max_value_rcp2 = fmin(max_value_rcp2, fp32_max, nan=True)
-                max_value_rcp3 = fmin(max_value_rcp3, fp32_max, nan=True)
-
-                acc_scale_col0, acc_scale_col1 = cute.arch.mul_packed_f32x2(
-                    (norm_const, norm_const),
-                    (max_value_rcp0, max_value_rcp1),
-                    rnd="rn",
-                    ftz=False,
-                )
-                acc_scale_col2, acc_scale_col3 = cute.arch.mul_packed_f32x2(
-                    (norm_const, norm_const),
-                    (max_value_rcp2, max_value_rcp3),
-                    rnd="rn",
-                    ftz=False,
-                )
-
-                tTR_rAcc_frg[vi], tTR_rAcc_frg[vi + 1] = cute.arch.mul_packed_f32x2(
-                    (tTR_rAcc_frg[vi], tTR_rAcc_frg[vi + 1]),
-                    (acc_scale_col0, acc_scale_col1),
-                    rnd="rn",
-                    ftz=False,
-                )
-                tTR_rAcc_frg[vi + 2], tTR_rAcc_frg[vi + 3] = cute.arch.mul_packed_f32x2(
-                    (tTR_rAcc_frg[vi + 2], tTR_rAcc_frg[vi + 3]),
-                    (acc_scale_col2, acc_scale_col3),
-                    rnd="rn",
-                    ftz=False,
-                )
-
-                pvscale[None, None, tile_idx][0] = tmp_fp32
+        # One warp amax per column (NaN-propagating max), then lane l computes only column l's scale (rn products, E8M0
+        # round trip, rcp, fmin) and shares it through the warp's scratch.  The amax goes through the shared helper:
+        # redux.sync.max.NaN.f32 on SM100/SM103/SM107, a butterfly shuffle on SM110 (no redux.f32 there, #1686).
+        lane = cute.arch.lane_idx()
+        col_max = cute.make_rmem_tensor(cute.make_layout(self.sf_vec_size), cutlass.Float32)
+        for vi in cutlass.range_constexpr(self.sf_vec_size):
+            col_max[vi] = cutlass.Float32(warp_amax_with_nan(acc_frg[vi, 0]))
+        scratch_max = cute.make_tensor(scratch.iterator, cute.make_layout(self.sf_vec_size))
+        scratch_scale = cute.make_tensor(scratch.iterator + self.sf_vec_size, cute.make_layout(self.sf_vec_size))
+        cute.arch.sync_warp()
+        cute.autovec_copy(col_max, scratch_max)
+        cute.arch.sync_warp()
+        scale = rcp_limit * norm_const
+        max_value, _ = cute.arch.mul_packed_f32x2((scratch_max[lane], scratch_max[lane]), (scale, scale), rnd="rn", ftz=False)
+        pvscale[None, None, tile_idx][0] = max_value
+        max_value_rcp = cute.arch.rcp_approx(self.cvt_f32_to_f8_to_f32(max_value, self.sf_dtype))
+        max_value_rcp = fmin(max_value_rcp, fp32_max, nan=True)
+        acc_scale_col, _ = cute.arch.mul_packed_f32x2((norm_const, norm_const), (max_value_rcp, max_value_rcp), rnd="rn", ftz=False)
+        scratch_scale[lane] = acc_scale_col
+        cute.arch.sync_warp()
+        col_scale = cute.make_rmem_tensor(cute.make_layout(self.sf_vec_size), cutlass.Float32)
+        cute.autovec_copy(scratch_scale, col_scale)
+        for vi in cutlass.range_constexpr(0, self.sf_vec_size, 2):
+            tTR_rAcc_frg[vi], tTR_rAcc_frg[vi + 1] = cute.arch.mul_packed_f32x2(
+                (tTR_rAcc_frg[vi], tTR_rAcc_frg[vi + 1]), (col_scale[vi], col_scale[vi + 1]), rnd="rn", ftz=False
+            )
 
         acc_vec = tiled_copy_r2s.retile(tCompute).load()
         if cutlass.const_expr(not self.use_fp8_ptx_cvt):
@@ -2052,6 +2008,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         beta2: cutlass.Constexpr,
         dprob_swiglu: Optional[cute.Tensor] = None,
     ):
+        h_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32) if cutlass.const_expr(self.generate_h) else None
         dgate_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32)
         dup_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32)
         beta1_f32 = cutlass.Float32(beta1)
@@ -2141,13 +2098,18 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                 dup = fmul2(fmul2(activation_grad, gate_value), up_grad)
                 dgate_vec[i], dgate_vec[i + 1] = dgate
                 dup_vec[i], dup_vec[i + 1] = dup
+                if cutlass.const_expr(self.generate_h):
+                    h = fmul2(gate_value, up_value)
+                    if cutlass.const_expr(self.has_prob):
+                        h = fmul2(h, mprob2)
+                    h_vec[i], h_vec[i + 1] = h
                 if cutlass.const_expr(self.generate_dprob):
                     dprob = fmul2(fmul2(grad, gate_value), up_value)
                     dprob_swiglu[i], dprob_swiglu[i + 1] = dprob
 
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu = dprob_swiglu.load()
-            return dgate_vec.load(), dup_vec.load(), dprob_swiglu
+            return dgate_vec.load(), dup_vec.load(), dprob_swiglu, h_vec.load() if cutlass.const_expr(self.generate_h) else None
 
         for i in cutlass.range_constexpr(cute.size(acc_vec)):
             grad = acc_vec[i] * square_alpha_f32
@@ -2166,12 +2128,17 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                 activation_grad = grad * mprob_f32
             dgate_vec[i] = activation_grad * up_value * gate_grad
             dup_vec[i] = activation_grad * gate_value * up_grad
+            if cutlass.const_expr(self.generate_h):
+                h = gate_value * up_value
+                if cutlass.const_expr(self.has_prob):
+                    h = h * mprob_f32
+                h_vec[i] = h
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu[i] = grad * gate_value * up_value
 
         if cutlass.const_expr(self.generate_dprob):
             dprob_swiglu = dprob_swiglu.load()
-        return dgate_vec.load(), dup_vec.load(), dprob_swiglu
+        return dgate_vec.load(), dup_vec.load(), dprob_swiglu, h_vec.load() if cutlass.const_expr(self.generate_h) else None
 
     @cute.jit
     def dgeglu(
@@ -2187,6 +2154,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         glu_clamp_min: Float32 = cutlass.Float32(-7.0),
         dprob_swiglu: Optional[cute.Tensor] = None,
     ):
+        h_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32) if cutlass.const_expr(self.generate_h) else None
         LOG2_E = cutlass.Float32(1.4426950408889634)
         x_dtype = x1_vec_load.element_type
         # Clamp limits as the input dtype for the bf16x2 fast path; the same
@@ -2263,6 +2231,11 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                 # y2 + linear_offset
                 y2_with_linear_offset_0, y2_with_linear_offset_1 = fadd2(y2, linear_offset2)
 
+                if cutlass.const_expr(self.generate_h):
+                    h = fmul2(fmul2(y1, (sigmoid_out_0, sigmoid_out_1)), (y2_with_linear_offset_0, y2_with_linear_offset_1))
+                    if cutlass.const_expr(self.has_prob):
+                        h = fmul2(h, mprob2)
+                    h_vec[i], h_vec[i + 1] = h
                 # dy1 = g * sigmoid_out * (y2 + linear_offset)
                 dy1_pre_0, dy1_pre_1 = fmul2(
                     (y2_with_linear_offset_0, y2_with_linear_offset_1),
@@ -2295,7 +2268,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
             dx2_vec = dx2_vec.load()
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu = dprob_swiglu.load()
-            return dx1_vec, dx2_vec, dprob_swiglu
+            return dx1_vec, dx2_vec, dprob_swiglu, h_vec.load() if cutlass.const_expr(self.generate_h) else None
         else:
             element_count = cute.size(x1_vec_load)
             acc_vec = acc_vec.load()
@@ -2316,6 +2289,11 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
 
                 sigmoid_out = sigmoid_f32(y1 * alpha, fastmath=True)
 
+                if cutlass.const_expr(self.generate_h):
+                    h = y1 * sigmoid_out * (y2 + linear_offset)
+                    if cutlass.const_expr(self.has_prob):
+                        h = h * mProb
+                    h_vec[i] = h
                 dy1 = g * sigmoid_out * (1 + alpha * y1 * (1 - sigmoid_out)) * (y2 + linear_offset)
                 dy2 = g * y1 * sigmoid_out
 
@@ -2331,7 +2309,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
 
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu = dprob_swiglu.load()
-            return dx1_vec.load(), dx2_vec.load(), dprob_swiglu
+            return dx1_vec.load(), dx2_vec.load(), dprob_swiglu, h_vec.load() if cutlass.const_expr(self.generate_h) else None
 
     # GPU device kernel
     @cute.kernel
@@ -2612,6 +2590,14 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
             cute.arch.nvvm.exit()
         k_tile_cnt = cute.ceil_div(cute.size(mB_nkl, mode=[1]), self.mma_tiler[2])
 
+        # Compact SFA: warpgroup 1 (warps 4-7) gives up registers for the epilogue warpgroup (see
+        # COMPACT_SFA_SETMAXNREG).  setmaxnreg is executed by every warp of its warpgroup.  The decrease comes here, the
+        # epilogue's increase at the top of its branch, so that ptxas compiles only the epilogue's code with the larger
+        # count.
+        if cutlass.const_expr(self.compact_sfa_setmaxnreg is not None):
+            if warp_idx >= self.mma_warp_id and warp_idx < self.mma_warp_id + 4:
+                cute.arch.setmaxregister_decrease(self.compact_sfa_setmaxnreg[0])
+
         #
         # Specialized Schedule warp (MoE Persistent Tile Scheduler)
         #
@@ -2860,7 +2846,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -3059,6 +3045,8 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         # Specialized epilogue warps
         #
         if warp_idx < self.mma_warp_id:
+            if cutlass.const_expr(self.compact_sfa_setmaxnreg is not None):
+                cute.arch.setmaxregister_increase(self.compact_sfa_setmaxnreg[1])
             #
             # Alloc tensor memory buffer
             #
@@ -3067,7 +3055,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -3107,7 +3095,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
 
                 norm_const = cutlass.Float32(norm_const_tensor[0])
                 d_rcp_limits = get_dtype_rcp_limits(self.d_dtype)
-                if cutlass.const_expr(self.generate_h):
+                if cutlass.const_expr(self.generate_sfd_col or self.generate_h):
                     sColScratch = storage.sColScratch.get_tensor(cute.make_layout((64, self.num_epilog_warps), stride=(1, 64)))
                     column_scratch = sColScratch[(None, warp_idx % self.num_epilog_warps)]
 
@@ -3379,14 +3367,8 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                     square_alpha = alpha_val * alpha_val
                     if cutlass.const_expr(self.act_func == "dswiglu"):
                         d1_vec, d2_vec, dprob_swiglu, h_vec = self.dswiglu(acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, dprob_swiglu)
-                        if cutlass.const_expr(self.generate_h):
-                            # h's column scales (one per lane's column), its codes, then both stores.
-                            self.quant_sfd_col(0, tiled_copy_r2s, h_vec, tCrSFHCol_pvscale, norm_const, d_rcp_limits, tRS_rH, column_scratch)
-                            self.store_h_subtile(
-                                mH_mnl, mSFHCol, tRS_rH, tCrSFHCol_pvscale, epi_ext, mPosition, tidx, warp_idx, epi_work_tile_info, real_subtile_idx
-                            )
                     elif cutlass.const_expr(self.act_func == "dgeglu"):
-                        d1_vec, d2_vec, dprob_swiglu = self.dgeglu(
+                        d1_vec, d2_vec, dprob_swiglu, h_vec = self.dgeglu(
                             acc_vec,
                             ab1_vec_load,
                             ab2_vec_load,
@@ -3399,7 +3381,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                             dprob_swiglu,
                         )
                     elif cutlass.const_expr(self.act_func == "dsituglu"):
-                        d1_vec, d2_vec, dprob_swiglu = self.dsituglu(
+                        d1_vec, d2_vec, dprob_swiglu, h_vec = self.dsituglu(
                             acc_vec,
                             ab1_vec_load,
                             ab2_vec_load,
@@ -3409,6 +3391,13 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                             situ_beta1,
                             situ_beta2,
                             dprob_swiglu,
+                        )
+
+                    if cutlass.const_expr(self.generate_h):
+                        # h's column scales (one per lane's column), its codes, then both stores.
+                        self.quant_sfd_col(0, tiled_copy_r2s, h_vec, tCrSFHCol_pvscale, norm_const, d_rcp_limits, tRS_rH, column_scratch)
+                        self.store_h_subtile(
+                            mH_mnl, mSFHCol, tRS_rH, tCrSFHCol_pvscale, epi_ext, mPosition, tidx, warp_idx, epi_work_tile_info, real_subtile_idx
                         )
 
                     if cutlass.const_expr(self.generate_dprob):
@@ -3489,6 +3478,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                                 norm_const,
                                 d_rcp_limits,
                                 tRS_rD1_col,
+                                column_scratch,
                             )
                         self.quant_sfd_row(
                             (real_subtile_idx * 2 + 1) % 4,
@@ -3508,6 +3498,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                                 norm_const,
                                 d_rcp_limits,
                                 tRS_rD2_col,
+                                column_scratch,
                             )
 
                         if subtile_idx % 2 == 1:
@@ -3818,7 +3809,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
 
         self.streaming_input_exit(scheduler)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,

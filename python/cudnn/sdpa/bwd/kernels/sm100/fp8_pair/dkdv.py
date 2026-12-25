@@ -29,6 +29,7 @@ from cudnn.frost.tile_dsl.scheduler import Sched, read_clc_payload
 from cudnn.frost.tile_dsl.tma import st_shared_v4, tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
 
 from cudnn.sdpa.bwd.kernels.sm100.fp8_pair.config_dkdv import make_config
+from cudnn.sdpa.bwd.kernels.sm100.fp8_pair.helpers import fold_split_fp8_host
 from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import MAP_DK_THD, MAP_DO_THD, MAP_DV_THD, MAP_K_THD, MAP_Q_THD, MAP_V_THD, _map_ptr
 from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import delta_row, seq_extents, stats_row
 from cudnn.sdpa.bwd.kernels.sm100._fp8_common import (
@@ -227,6 +228,14 @@ def _next_tile(sched, bars, state, nheads, nk, causal: cutlass.Constexpr[bool], 
         head = yz & 0xFFFF
         batch = (yz >> 16) & 0xFFFF
     return block, head, batch, valid, advance(state, CFG.SCHED_STAGES)
+
+
+@cute.jit
+def _unit_heads(unit, ratio: cutlass.Constexpr[int], split: cutlass.Constexpr[int]):
+    """(KV head, first query head) of scheduler head unit ``unit = KV head * split + part``; part owns ``ratio // split``
+    consecutive query heads of its KV head."""
+    kv = unit // split
+    return kv, kv * ratio + (unit % split) * (ratio // split)
 
 
 @cute.jit
@@ -612,6 +621,7 @@ def _softmax_loop(
     causal: cutlass.Constexpr[bool],
     ratio: cutlass.Constexpr[int] = 1,
     thd=None,
+    split: cutlass.Constexpr[int] = 1,
 ):
     nvvm.setmaxregister(CFG.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
     tid = cute.arch.thread_idx()[0]
@@ -645,8 +655,9 @@ def _softmax_loop(
         else:
             q_start, seq_q, seq_k = _seq(thd, batch)
         lo, hi = _unit_bounds(block, seq_q, seq_k, causal, thd)
-        for r in cutlass.range(0, ratio, 1, unroll=1):
-            hq = head * ratio + r
+        _, hq0 = _unit_heads(head, ratio, split)
+        for r in cutlass.range(0, ratio // split, 1, unroll=1):
+            hq = hq0 + r
             if lo < hi:
                 _stat_publish(
                     slab,
@@ -764,6 +775,31 @@ def _native_epilogue(
 
 
 @cute.jit
+def _partial_epilogue(slab, tmem_base, bars, row, live, dk: cutlass.Constexpr[bool]):
+    """Stage this head split's unscaled fp32 dV or dK rows for the partial store: 32-column 128-byte swizzle boxes, dV at
+    OUT and dK after it. The fold applies the descales, the amax and the output cast."""
+    plane = CFG.TMEM_DK if cutlass.const_expr(dk) else CFG.TMEM_DV
+    cols = CFG.DQK if cutlass.const_expr(dk) else CFG.DV
+    base = CFG.OUT + (CFG.M * CFG.DV * 4 if cutlass.const_expr(dk) else 0)
+    for half in cutlass.range_constexpr(cols // 64):
+        vals = cutlass.Vector.from_elements(tuple(cutlass.Float32(0.0) for _ in range(64)), cutlass.Float32)
+        if live:
+            vals = _tmem_load(tmem_base + plane + half * 64, 64)
+            nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
+        for box in cutlass.range_constexpr(2):
+            offset = base + (half * 2 + box) * CFG.M * CFG.SWIZZLE_BYTES
+            for chunk in cutlass.range_constexpr(8):
+                at = offset + row * CFG.SWIZZLE_BYTES + ((row % 8) ^ chunk) * 16
+                st_shared_v4(_view(slab, at, cutlass.Float32, 4).data_ptr(), tuple(vals[box * 32 + chunk * 4 + i] for i in range(4)), cutlass.Float32)
+    nvvm.fence_proxy("async.shared", space="cta")
+    nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
+    if cutlass.const_expr(dk):
+        bars.dk_full.arrive()
+    else:
+        bars.dv_full.arrive()
+
+
+@cute.jit
 def _epilogue_loop(
     slab,
     bars,
@@ -788,6 +824,7 @@ def _epilogue_loop(
     causal: cutlass.Constexpr[bool],
     grad_dtype: cutlass.Constexpr,
     thd=None,
+    split: cutlass.Constexpr[int] = 1,
 ):
     nvvm.setmaxregister(CFG.EPILOGUE_REGS, nvvm.SetMaxRegisterAction.DECREASE)
     tid = cute.arch.thread_idx()[0]
@@ -822,12 +859,16 @@ def _epilogue_loop(
         done_phase = done_phase ^ 1
         _wait(bars.dvk_empty, out_empty.phase)
         out_empty = advance(out_empty, 1)
-        amax_v = _native_epilogue(slab, tmem_base, bars, row, lo < hi, grad_dtype, False, dv_factor, dv_out, amax_v, fold_v)
-        amax_k = _native_epilogue(slab, tmem_base, bars, row, lo < hi, grad_dtype, True, dk_factor, dk_out, amax_k, fold_k)
+        if cutlass.const_expr(split > 1):
+            _partial_epilogue(slab, tmem_base, bars, row, lo < hi, False)
+            _partial_epilogue(slab, tmem_base, bars, row, lo < hi, True)
+        else:
+            amax_v = _native_epilogue(slab, tmem_base, bars, row, lo < hi, grad_dtype, False, dv_factor, dv_out, amax_v, fold_v)
+            amax_k = _native_epilogue(slab, tmem_base, bars, row, lo < hi, grad_dtype, True, dk_factor, dk_out, amax_k, fold_k)
         block, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, nheads, nk, causal, swizzle, batch_heads, thd)
-    if cutlass.const_expr(fold_v):
+    if cutlass.const_expr(fold_v and split == 1):
         _fold_amax(amax_v, amax_dv)
-    if cutlass.const_expr(fold_k):
+    if cutlass.const_expr(fold_k and split == 1):
         _fold_amax(amax_k, amax_dk)
 
 
@@ -958,6 +999,7 @@ def _mma_loop(
     causal: cutlass.Constexpr[bool],
     ratio: cutlass.Constexpr[int] = 1,
     thd=None,
+    split: cutlass.Constexpr[int] = 1,
 ):
     score = _mma_desc(CFG.M, CFG.N, CFG.DQK)
     dpdesc = _mma_desc(CFG.M, CFG.N, CFG.DV)
@@ -1019,13 +1061,13 @@ def _mma_loop(
             _wait_tcgen(bars.k_full, kv_state.phase)
             _wait_tcgen(bars.v_full, kv_state.phase)
             kv_state = advance(kv_state, 1)
-        total = ratio * (hi - lo)
+        total = (ratio // split) * (hi - lo)
         t = cutlass.Int32(0)
         prev_q = q_state
         prev_qt = qt_state
         prev_do = do_state
         prev_ring = ring
-        for _ in cutlass.range(0, ratio, 1, unroll=1):
+        for _ in cutlass.range(0, ratio // split, 1, unroll=1):
             for qtile in cutlass.range(lo, hi, 1, unroll=1):
                 q_next = advance(q_state, CFG.Q_STAGES)
                 _wait_tcgen(bars.do_full[do_state.idx], do_state.phase)
@@ -1111,6 +1153,7 @@ def _load_loop(
     causal: cutlass.Constexpr[bool],
     ratio: cutlass.Constexpr[int] = 1,
     thd=None,
+    split: cutlass.Constexpr[int] = 1,
 ):
     q_state = PipelineState.start(phase=1)
     qt_state = PipelineState.start(phase=1)
@@ -1128,6 +1171,7 @@ def _load_loop(
         else:
             q_start, seq_q, seq_k = _seq(thd, batch)
             lo, hi = _unit_bounds(block, seq_q, seq_k, causal, thd)
+        kv, hq0 = _unit_heads(head, ratio, split)
         _wait(bars.k_empty, kv_state.phase)
         kv_state = advance(kv_state, 1)
         if lo < hi:
@@ -1138,26 +1182,26 @@ def _load_loop(
             bars.k_full.arrive(n_bytes=CFG.K_TX, pred=nvvm.elect_sync())
             tma_load_tile(
                 _operand(slab, CFG.K, FP8, CFG.M, CFG.DQK, swz=CFG.QK_SWZ),
-                _src(k_desc, thd, batch, MAP_K_THD, 0, block * CFG.M, head),
+                _src(k_desc, thd, batch, MAP_K_THD, 0, block * CFG.M, kv),
                 bars.k_full.smem_ptr,
                 acquire=thd is None,
             )
             if cutlass.const_expr(MX):
-                tma_load_tile(_sf_tile(slab, CFG.SF_K, CFG.SF_QK_BYTES), GmemTileTma(sf_k_desc)(0, 0, block, head, batch), bars.k_full.smem_ptr)
+                tma_load_tile(_sf_tile(slab, CFG.SF_K, CFG.SF_QK_BYTES), GmemTileTma(sf_k_desc)(0, 0, block, kv, batch), bars.k_full.smem_ptr)
             bars.v_full.arrive(n_bytes=CFG.V_TX, pred=nvvm.elect_sync())
             tma_load_tile(
                 _operand(slab, CFG.V, FP8, CFG.M, CFG.DV, swz=CFG.V_SWZ),
-                _src(v_desc, thd, batch, MAP_V_THD, 0, block * CFG.M, head),
+                _src(v_desc, thd, batch, MAP_V_THD, 0, block * CFG.M, kv),
                 bars.v_full.smem_ptr,
                 acquire=thd is None,
             )
             if cutlass.const_expr(MX):
-                tma_load_tile(_sf_tile(slab, CFG.SF_V, CFG.SF_V_BYTES), GmemTileTma(sf_v_desc)(0, 0, block, head, batch), bars.v_full.smem_ptr)
+                tma_load_tile(_sf_tile(slab, CFG.SF_V, CFG.SF_V_BYTES), GmemTileTma(sf_v_desc)(0, 0, block, kv, batch), bars.v_full.smem_ptr)
         else:
             bars.k_full.arrive(n_bytes=0, pred=nvvm.elect_sync())
             bars.v_full.arrive(n_bytes=0, pred=nvvm.elect_sync())
-        for r in cutlass.range(0, ratio, 1, unroll=1):
-            hq = head * ratio + r
+        for r in cutlass.range(0, ratio // split, 1, unroll=1):
+            hq = hq0 + r
             for qtile in cutlass.range(lo, hi, 1, unroll=1):
                 _wait(bars.q_empty[q_state.idx], q_state.phase)
                 bars.q_full[q_state.idx].arrive(n_bytes=CFG.Q_TX, pred=nvvm.elect_sync())
@@ -1195,7 +1239,7 @@ def _load_loop(
                     pending = cutlass.Int32(1)
                     pq_idx, pq_phase, pd_idx, pd_phase = q_state.idx, q_state.phase, do_state.idx, do_state.phase
                     pqtile, phq = qtile, hq
-                    pplane = batch * (nheads * ratio) + hq
+                    pplane = batch * (nheads * (ratio // split)) + hq
                 elif cutlass.const_expr(MX):
                     tma_load_tile(
                         _operand(slab, do_base + CFG.DO_BYTES, FP8, CFG.N, CFG.DV, swz=CFG.V_SWZ),
@@ -1204,7 +1248,7 @@ def _load_loop(
                     )
                     tma_load_tile(
                         _sf_tile(slab, CFG.SF_DOT + do_state.idx * CFG.SF_V_BYTES, CFG.SF_V_BYTES),
-                        GmemTileTma(sf_dot_desc)(0, 0, qtile, batch * (nheads * ratio) + hq, 0),
+                        GmemTileTma(sf_dot_desc)(0, 0, qtile, batch * (nheads * (ratio // split)) + hq, 0),
                         bars.do_full[do_state.idx].smem_ptr,
                     )
                     _wait(bars.qt_empty[qt_state.idx], qt_state.phase)
@@ -1215,7 +1259,12 @@ def _load_loop(
                         bars.qt_full[qt_state.idx].smem_ptr,
                     )
                     _load_sf_t(
-                        slab, CFG.SF_QT + qt_state.idx * CFG.SF_QT_BYTES, sf_qt_desc, qtile, batch * (nheads * ratio) + hq, bars.qt_full[qt_state.idx].smem_ptr
+                        slab,
+                        CFG.SF_QT + qt_state.idx * CFG.SF_QT_BYTES,
+                        sf_qt_desc,
+                        qtile,
+                        batch * (nheads * (ratio // split)) + hq,
+                        bars.qt_full[qt_state.idx].smem_ptr,
                     )
                     qt_state = advance(qt_state, CFG.QT_STAGES)
                 q_state = advance(q_state, CFG.Q_STAGES)
@@ -1245,6 +1294,7 @@ def _store_loop(
     causal: cutlass.Constexpr[bool],
     grad_dtype: cutlass.Constexpr,
     thd=None,
+    split: cutlass.Constexpr[int] = 1,
 ):
     dk_swz = CFG.QK_SWZ if cutlass.const_expr(grad_dtype == FP8) else CFG.SWIZZLE_BYTES
     dv_swz = CFG.V_SWZ if cutlass.const_expr(grad_dtype == FP8) else CFG.SWIZZLE_BYTES
@@ -1254,7 +1304,11 @@ def _store_loop(
     while valid != 0:
         _credit(bars.sched_empty[sched_state.idx])
         _wait(bars.dv_full, out_state.phase)
-        if cutlass.const_expr(thd is None):
+        if cutlass.const_expr(split > 1):
+            # fp32 partial planes: plane = batch * split + part, rows over the 128-rounded S_kv
+            plane = batch * split + head % split
+            tma_store_tile(_operand(slab, CFG.OUT, cutlass.Float32, CFG.M, CFG.DV), GmemTileTma(dv_desc)(0, block * CFG.M, head // split, plane))
+        elif cutlass.const_expr(thd is None):
             tma_store_tile(_operand(slab, CFG.OUT, grad_dtype, CFG.M, CFG.DV, swz=dv_swz), GmemTileTma(dv_desc)(0, block * CFG.M, head, batch))
         else:
             # A key block past its sequence stores nothing: an empty sequence's map has extent 1, not 0.
@@ -1262,7 +1316,12 @@ def _store_loop(
             if block * CFG.M < seq_k:
                 tma_store_tile(_operand(slab, CFG.OUT, grad_dtype, CFG.M, CFG.DV, swz=dv_swz), _src(dv_desc, thd, batch, MAP_DV_THD, 0, block * CFG.M, head))
         _wait(bars.dk_full, out_state.phase)
-        if cutlass.const_expr(thd is None):
+        if cutlass.const_expr(split > 1):
+            plane = batch * split + head % split
+            tma_store_tile(
+                _operand(slab, CFG.OUT + CFG.M * CFG.DV * 4, cutlass.Float32, CFG.M, CFG.DQK), GmemTileTma(dk_desc)(0, block * CFG.M, head // split, plane)
+            )
+        elif cutlass.const_expr(thd is None):
             tma_store_tile(
                 _operand(slab, CFG.OUT + CFG.M * CFG.DV * _bpe(grad_dtype), grad_dtype, CFG.M, CFG.DQK, swz=dk_swz),
                 GmemTileTma(dk_desc)(0, block * CFG.M, head, batch),
@@ -1342,6 +1401,7 @@ def bprop_d192_dkdv_fp8_kernel(
     thd_meta: Optional[cute.Tensor] = None,
     thd_origins: Optional[cute.Tensor] = None,
     stats_origin: cutlass.Constexpr[int] = -1,
+    split: cutlass.Constexpr[int] = 1,
 ):
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     x, y, z = cute.arch.block_idx()
@@ -1406,6 +1466,7 @@ def bprop_d192_dkdv_fp8_kernel(
             causal,
             ratio,
             thd,
+            split,
         )
     elif warp < 12:
         _epilogue_loop(
@@ -1432,9 +1493,10 @@ def bprop_d192_dkdv_fp8_kernel(
             causal,
             grad_dtype,
             thd,
+            split,
         )
     elif warp == 12:
-        _mma_loop(slab, bars, sched, tmem_base, block, head, batch, sq, nk, nheads, batch_heads, swizzle, causal, ratio, thd)
+        _mma_loop(slab, bars, sched, tmem_base, block, head, batch, sq, nk, nheads, batch_heads, swizzle, causal, ratio, thd, split)
     elif warp == 13:
         _load_loop(
             slab,
@@ -1463,9 +1525,10 @@ def bprop_d192_dkdv_fp8_kernel(
             causal,
             ratio,
             thd,
+            split,
         )
     elif warp == 14:
-        _store_loop(slab, bars, sched, dk_desc, dv_desc, block, head, batch, sq, nk, nheads, batch_heads, swizzle, causal, grad_dtype, thd)
+        _store_loop(slab, bars, sched, dk_desc, dv_desc, block, head, batch, sq, nk, nheads, batch_heads, swizzle, causal, grad_dtype, thd, split)
     else:
         _scheduler_loop(bars, sched)
     nvvm.barrier_cta_sync()
@@ -1474,7 +1537,7 @@ def bprop_d192_dkdv_fp8_kernel(
         nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem_slot.load(), cutlass.Int8), cutlass.Int32(TMEM_ALLOC_COLS), group=nvvm.CTAGroup.CTA_1)
 
 
-bprop_d192_dkdv_fp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+bprop_d192_dkdv_fp8_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1512,7 +1575,13 @@ def host(
     sf_v: Optional[cute.Tensor] = None,
     sf_do: Optional[cute.Tensor] = None,
     sf_dot: Optional[cute.Tensor] = None,
+    split: cutlass.Constexpr[int] = 1,
+    dk_part: Optional[cute.Tensor] = None,
+    dv_part: Optional[cute.Tensor] = None,
 ):
+    """``split`` > 1 gives each (key block, KV head) ``split`` CTAs, each walking ``ratio // split`` of the group's query heads
+    into fp32 partial planes ``[batch * split, rows, H_kv, D]`` (``dk_part`` / ``dv_part``); a fold sums them in plane
+    order, so the bytes do not depend on the schedule."""
     if cutlass.const_expr(q.element_type != FP8 or k.element_type != FP8 or v.element_type != FP8 or do.element_type != FP8):
         raise ValueError("dense d192 fp8 dK / dV requires E4M3 Q/K/V/dO")
     grad_dtype = dk.element_type
@@ -1531,10 +1600,22 @@ def host(
         raise ValueError("dense fp8 dK / dV requires the configured D_QK / D_V with H_q = ratio * H_kv and per-KV-head dK/dV")
     if cutlass.const_expr(q.shape[1] <= 0 or k.shape[1] <= 0):
         raise ValueError("dense d192 fp8 dK / dV requires positive Sq/Skv")
+    if cutlass.const_expr(split > 1):
+        if cutlass.const_expr(MX or ratio % split != 0 or dk_part is None or dv_part is None):
+            raise ValueError("the dK / dV head split runs per-tensor FP8 with split dividing the group ratio and fp32 partial planes")
+        if cutlass.const_expr(CFG.OUT + CFG.M * (CFG.DQK + CFG.DV) * 4 > CFG.STATS):
+            raise ValueError("the dK / dV head split stages fp32 tiles that do not fit this head dimension's output region")
+        if cutlass.const_expr(
+            dk_part.element_type != cutlass.Float32
+            or tuple(dk_part.shape) != (q.shape[0] * split, (k.shape[1] + CFG.M - 1) // CFG.M * CFG.M, k.shape[2], CFG.DQK)
+            or tuple(dv_part.shape) != (q.shape[0] * split, (k.shape[1] + CFG.M - 1) // CFG.M * CFG.M, k.shape[2], CFG.DV)
+        ):
+            raise ValueError("the dK / dV head split needs fp32 partial planes [batch * split, 128-rounded S_kv, H_kv, D]")
+    units = k.shape[2] * split
     nk = (k.shape[1] + CFG.M - 1) // CFG.M
     heads_per_l2 = (L2_MIB * 1024 * 1024) // (q.shape[1] * (CFG.DQK + CFG.DV) * CFG.BPE)
     swizzle = 1 << (heads_per_l2.bit_length() - 1) if heads_per_l2 > 0 else 1
-    grid = (nk * k.shape[2] * q.shape[0], 1, 1) if causal else (nk, k.shape[2], q.shape[0])
+    grid = (nk * units * q.shape[0], 1, 1) if causal else (nk, units, q.shape[0])
     q_map = _tensor_map(q, CFG.N, CFG.QK_BOX, CFG.QK_SWZ)
     do_map = _tensor_map(do, CFG.N, CFG.V_BOX, CFG.V_SWZ)
     if cutlass.const_expr(MX):
@@ -1545,13 +1626,22 @@ def host(
         qt_map = q_map
         dot_map = do_map
         sf_maps = (q_map,) * 6
+    if cutlass.const_expr(split > 1):
+        dk_map = _tensor_map(dk_part, CFG.M, _box(cutlass.Float32))
+        dv_map = _tensor_map(dv_part, CFG.M, _box(cutlass.Float32))
+    elif cutlass.const_expr(grad_dtype == FP8):
+        dk_map = _tensor_map(dk, CFG.M, CFG.QK_BOX, CFG.QK_SWZ)
+        dv_map = _tensor_map(dv, CFG.M, CFG.V_BOX, CFG.V_SWZ)
+    else:
+        dk_map = _tensor_map(dk, CFG.M, _box(grad_dtype))
+        dv_map = _tensor_map(dv, CFG.M, _box(grad_dtype))
     bprop_d192_dkdv_fp8_kernel(
         q_map,
         _tensor_map(k, CFG.M, CFG.QK_BOX, CFG.QK_SWZ),
         _tensor_map(v, CFG.M, CFG.V_BOX, CFG.V_SWZ),
         do_map,
-        _tensor_map(dk, CFG.M, CFG.QK_BOX, CFG.QK_SWZ) if cutlass.const_expr(grad_dtype == FP8) else _tensor_map(dk, CFG.M, _box(grad_dtype)),
-        _tensor_map(dv, CFG.M, CFG.V_BOX, CFG.V_SWZ) if cutlass.const_expr(grad_dtype == FP8) else _tensor_map(dv, CFG.M, _box(grad_dtype)),
+        dk_map,
+        dv_map,
         qt_map,
         dot_map,
         sf_maps[0],
@@ -1577,14 +1667,23 @@ def host(
         amax_dp,
         q.shape[1],
         k.shape[1],
-        k.shape[2],
-        q.shape[0] * k.shape[2],
+        units,
+        q.shape[0] * units,
         scale,
         causal,
         swizzle,
         grad_dtype,
         ratio,
+        None,
+        None,
+        None,
+        -1,
+        split,
     ).launch(grid=grid, block=(CFG.THREADS, 1, 1), stream=stream, min_blocks_per_mp=1)
+    if cutlass.const_expr(split > 1):
+        fp8_out = cutlass.const_expr(grad_dtype == FP8)
+        fold_split_fp8_host(dv_part, dv, descale_s, descale_do, scale_dv if fp8_out else None, amax_dv, split, stream)
+        fold_split_fp8_host(dk_part, dk, descale_dp, descale_q, scale_dk if fp8_out else None, amax_dk, split, stream)
 
 
 @cute.jit

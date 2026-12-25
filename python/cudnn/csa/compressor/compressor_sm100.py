@@ -397,16 +397,18 @@ def _compressor_fwd_kernel(
                         for j in cutlass.range_constexpr(vec):
                             ape_k.append(cutlass.Float32(fr_a[j]))
 
-                    # Per-segment boundary scan (n_seq is small).
-                    seq_idx = cutlass.Int32(0)
-                    bis = cutlass.Int32(bb)
-                    for s in cutlass.range(n_seq):
-                        cs = mCuComp[s]
-                        ce = mCuComp[s + 1]
-                        if bb >= cs:
-                            if bb < ce:
-                                seq_idx = s
-                                bis = bb - cs
+                    # Owning segment: upper-bound search of the monotonic ``mCuComp``
+                    # (n_seq counts static-capacity empty segments too).
+                    lower = cutlass.Int32(0)
+                    upper = n_seq
+                    while lower + cutlass.Int32(1) < upper:
+                        middle = (lower + upper) // cutlass.Int32(2)
+                        if bb < cutlass.Int32(mCuComp[middle]):
+                            upper = middle
+                        else:
+                            lower = middle
+                    seq_idx = lower
+                    bis = bb - cutlass.Int32(mCuComp[seq_idx])
                     tok0 = mCu[seq_idx] + bis * ratio
 
                     sv = []
@@ -501,8 +503,8 @@ def _compressor_bwd_kernel(
         tokens (no next block consumes them) — written by that last block;
       - per-segment tail tokens (``seqlen % ratio``, both halves) — written by the
         segment's last block;
-      - all tokens of segments with zero output blocks (``seqlen < ratio``) — written
-        by the CTA column ``bidx == 0``;
+      - all tokens of segments with zero output blocks (``seqlen < ratio``) — segments
+        grid-strided across the CTA columns;
       - tokens beyond ``cu_seqlens[-1]`` (static token-capacity padding of the
         gradient buffers) — grid-strided across the CTA columns.
 
@@ -532,11 +534,24 @@ def _compressor_bwd_kernel(
 
         nb_valid = mCuComp[n_seq]
 
-        # CTA column (0, bidy) zeroes both halves of every token in segments that have
-        # zero output blocks (seqlen < ratio): those tokens are never consumed by any
-        # pooling window, so no block-owning CTA would otherwise write them.
-        if bidx == 0:
-            for s in cutlass.range(n_seq):
+        # The CTA columns zero both halves of every token in segments that have zero
+        # output blocks (seqlen < ratio), segments grid-strided: those tokens are never
+        # consumed by any pooling window, so no block-owning CTA would otherwise write
+        # them.
+        gdimx, _, _ = cute.arch.grid_dim()
+        # Slots from the first one that starts at cu_seqlens[-1] on hold no tokens (static
+        # slot capacity), so the sweep stops there: lower-bound search of ``mCu``.
+        last_tok = mCu[n_seq]
+        n_live = cutlass.Int32(0)
+        upper = n_seq
+        while n_live < upper:
+            middle = (n_live + upper) // cutlass.Int32(2)
+            if cutlass.Int32(mCu[middle]) < last_tok:
+                n_live = middle + cutlass.Int32(1)
+            else:
+                upper = middle
+        if bidx < n_live:
+            for s in cutlass.range(bidx, n_live, gdimx):
                 if mCuComp[s + 1] == mCuComp[s]:
                     t0 = mCu[s]
                     t1 = mCu[s + 1]
@@ -552,7 +567,6 @@ def _compressor_bwd_kernel(
         # CTA columns zero them in a grid-strided sweep. count == 0 in the common
         # exact-size case. The quotient/remainder split keeps every intermediate within
         # int32 for any count < 2**31.
-        gdimx, _, _ = cute.arch.grid_dim()
         pad0 = mCu[n_seq]
         pad_count = total_tokens - pad0
         if bidx < pad_count:

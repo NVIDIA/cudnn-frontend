@@ -29,8 +29,9 @@ from .helpers import (
     profile_execution,
     note_frost_routing,
 )
-from .random_config import packed_token_capacity
-from .fp16 import _apply_plan_pin, kv_packed
+from .random_config import mhas_random_fraction, packed_token_capacity
+from .mhas_fuzz import execute_forward, with_rebind
+from .fp16 import _apply_plan_pin, _first_visible_keys, kv_packed
 
 # fmt: off
 
@@ -726,6 +727,109 @@ def assert_close_fp8_grad(actual, expected, atol, rtol, tag, budget=1e-5, keys=N
     return fits
 
 
+# Layer 1 of assert_lp_grad.  Code flips leave a kernel at the emulation's own distance from the exact result; an
+# independent error adds in quadrature, so a 1 % slack admits one of at most 0.14 x the emulation's error.
+LP_NORM_SLACK = 0.01
+LP_NORM_FLOOR = 1e-5
+# A row's error is relative to max(its own norm, this fraction of the median live row norm): rows that cancel to
+# almost nothing do not turn rounding noise into a failure, and a dead row that should be zero still weighs fully.
+LP_NORM_ROW_FLOOR = 1e-3
+# With layer 2 bounding every element (``element_cap``), the live rows furthest from the emulation (this fraction of the
+# live rows) leave the norm: a single code flip in a few-term row (a window edge, the first causal rows) or a heavy row
+# is layer 2's to bound.  Without that cap layer 2 admits a few unbounded elements, so nothing is trimmed.
+LP_NORM_TRIM = 1 / 256
+
+
+def _row_sq_dist_and_norm(x, ref, chunk=1 << 24, out_code=None):
+    """Per-row (||x - ref||^2, ||ref||^2) in fp64 (an fp32 sum over 10^7+ elements drifts); a row is the last axis.
+    ``out_code=(dtype, scale)`` weighs each element by 1 / (the code spacing of ``dtype`` at ``ref * scale``)."""
+    width = x.shape[-1] if x.dim() else 1
+    x, ref = x.detach().reshape(-1, width), ref.detach().reshape(-1, width)
+    step = max(1, chunk // max(width, 1))
+    dist, norm = [], []
+    for i in range(0, x.shape[0], step):
+        r = ref[i : i + step].double()
+        d = x[i : i + step].double() - r
+        if out_code is not None:
+            dtype, scale = out_code
+            fi = torch.finfo(dtype)
+            spacing = fi.eps * torch.exp2(torch.floor(torch.log2((r * scale).abs().clamp(min=fi.smallest_normal))))
+            d, r = d * scale / spacing, r * scale / spacing
+        dist.append(d.square().sum(1))
+        norm.append(r.square().sum(1))
+    empty = torch.zeros(0, dtype=torch.float64, device=x.device)
+    return (torch.cat(dist), torch.cat(norm)) if dist else (empty, empty)
+
+
+def assert_element_cap(actual, expected, atol, rtol, cap, tag):
+    """Every element within the ordinary tolerance or ``cap``, both sides finite: the bound ``assert_close_fp8_grad``'s
+    element-count arm lacks (it admits a few elements with no bound on their size)."""
+    a, e = actual.detach().float(), expected.detach().float()
+    diff = (a - e).abs()
+    bounded = torch.isfinite(a) & torch.isfinite(e) & ((diff <= atol + rtol * e.abs()) | (diff <= cap))
+    assert bool(bounded.all()), f"{tag}: gradient error exceeds the ordinary tolerance and the cap ({cap}); max |diff|={diff.max().item()}"
+
+
+def lp_norm_errors(actual, emulation, exact, out_code=None, trim=0.0):
+    """(err(actual), err(emulation), rows trimmed): the RMS over rows (the last axis) of each row's rel-L2 against
+    ``exact``, the denominator floored at ``LP_NORM_ROW_FLOOR`` x the median live row norm, after dropping from both
+    sides the ``trim`` fraction of live rows where ``actual`` is furthest from ``emulation``.  A row is live when
+    ``exact`` is non-zero there; a row zero on all three sides (padding, a masked tail) is left out, and a non-live row
+    is never trimmed.  Both errors are 0 when ``exact`` is all zeros and the other side is too, inf when not.
+
+    Row by row, because one heavy row (a key every query attends to) can carry most of a gradient's plain norm: one dS
+    code flip there decides a plain ratio while every other row matches, and ordinary rows can be lost without moving it."""
+    dist_a, norm = _row_sq_dist_and_norm(actual, exact, out_code=out_code)
+    dist_e, _ = _row_sq_dist_and_norm(emulation, exact, out_code=out_code)
+    live = norm > 0
+    if not bool(live.any()):
+        return tuple(0.0 if float(d.sum()) == 0 else float("inf") for d in (dist_a, dist_e)) + (0,)
+    weight = norm.clamp(min=(LP_NORM_ROW_FLOOR * norm[live].sqrt().median()).square().item())
+    keep = live | (dist_a > 0) | (dist_e > 0)
+    k = int(int(live.sum()) * trim)
+    if k:
+        dev, _ = _row_sq_dist_and_norm(actual, emulation, out_code=out_code)
+        keep[torch.topk(torch.where(live, dev / weight, -1.0), k).indices] = False
+    return math.sqrt((dist_a / weight)[keep].mean().item()), math.sqrt((dist_e / weight)[keep].mean().item()), k
+
+
+def assert_lp_grad(actual, emulation, exact, atol, rtol, tag, *, keys=None, element_cap=None, slack=LP_NORM_SLACK, floor=LP_NORM_FLOOR, out_code=None, **flip):
+    """The low-precision gradient check: three layers, each catching what the others cannot.
+
+    1. Norm, no worse than the emulation: ``err(actual) <= (1 + slack) * err(emulation) + floor``, with ``err`` the
+       row-normalised rel-L2 against ``exact`` (:func:`lp_norm_errors`).
+       ``emulation`` rounds every intermediate the kernel rounds (P, dS, operands); ``exact`` is the same arithmetic with
+       those intermediates unrounded (``mxfp8_ref.compute_ref_backward(quantize_ds=False, quantize_p=False)``).  This
+       catches systematic errors no flip produces and a cosine cannot see: a wrong scale (a cosine is scale-invariant),
+       a block scale read from the wrong axis, a stale delta, a dropped tile.  A flip moves one row; a systematic error
+       moves many.  With ``element_cap`` set, the ``LP_NORM_TRIM`` live rows furthest from the emulation are left to
+       layer 2, so a flip in a heavy or a few-term row does not decide the norm.
+       ``out_code=(dtype, scale)``, for gradients stored in an FP8 dtype at ``scale``: each error is measured in codes
+       of that output instead.  Kernel and emulation then round some outputs one code apart, and in plain rel-L2 the
+       few such flips on the largest elements decide the ratio (up to 1.09 on clean backend runs).
+    2. Elementwise against the emulation with a flip budget: ``assert_close_fp8_grad``.  ``element_cap`` (optional) first
+       bounds EVERY element by the ordinary tolerance or ``element_cap``, for callers whose budget must not admit an
+       unbounded element (the MXFP8 suites, ``4 * atol``).
+    3. Flip attribution, only when layer 2's cap fails: pass ``assert_close_fp8_grad``'s ``operand`` / ``flip_unit`` /
+       ``intermediates`` / ``kind`` / ``fp8_dtype`` / ``out_dtype`` through ``flip``.
+
+    ``atol=None`` skips layers 2 and 3 (a caller with no elementwise tolerance yet).  Returns layer 3's attributions."""
+    if not bool(torch.isfinite(actual).all()):
+        raise AssertionError(f"{tag}: non-finite values")
+    err, emu, trimmed = lp_norm_errors(actual, emulation, exact, out_code, trim=LP_NORM_TRIM if atol is not None and element_cap is not None else 0.0)
+    bound = (1.0 + slack) * emu + floor
+    print(f"%%%% '{tag}': {'code-weighted ' if out_code else ''}row rel-L2 vs exact {err:.6g}, emulation {emu:.6g}, ratio {err / emu if emu else float('nan'):.6f} (bound {bound:.6g}, {trimmed} rows trimmed)")
+    assert err <= bound, (
+        f"{tag}: row rel-L2 vs the unrounded reference {err:.6g} exceeds (1 + {slack}) x the emulation's {emu:.6g} + {floor} = {bound:.6g}: "
+        f"a systematic error, not a code flip"
+    )
+    if atol is None:
+        return None
+    if element_cap is not None:
+        assert_element_cap(actual, emulation, atol, rtol, element_cap, tag)
+    return assert_close_fp8_grad(actual, emulation, atol, rtol, tag, keys=keys, **flip)
+
+
 def p_code_step(torch_itype):
     """One code of the FP8 format P is stored in, relative to the value: 2 mantissa bits (E5M2) = 25 %, 3 (E4M3) = 12.5 %."""
     return 0.25 if torch_itype == torch.float8_e5m2 else 0.125
@@ -793,7 +897,7 @@ def assert_amax_o(amax_o_gpu, o_amax_ref, *, torch_itype, torch_otype, o_gpu=Non
         pytest.xfail(f"{known_issue}: {exc}")
 
 
-def create_paged_container_and_block_table(tensor, block_size, seq_lens=None):
+def create_paged_container_and_block_table(tensor, block_size, seq_lens=None, first_keys=None):
     """Page a dense [B, H, S, D] tensor: container [B*blocks, H, block_size, D] (page p of
     batch b at pool index p*B + b) + a row-major (B, 1, blocks, 1) int32 table.
 
@@ -806,7 +910,10 @@ def create_paged_container_and_block_table(tensor, block_size, seq_lens=None):
     table and masks the scores, so it needs finite data in every table slot (its default
     ``exec_sdpa_fp8`` path passes ``seq_lens=None``; see ``ExecConfig.paged_nan_dead_pages``).
     Rows INSIDE the last live page but past the length keep their finite data either way:
-    the paged-attention contract lets a kernel load and mask them."""
+    the paged-attention contract lets a kernel load and mask them.
+
+    ``first_keys`` (per-batch first key any query row sees under a left window) NaN-fills every page wholly before it:
+    the pages serving engines recycle behind a sliding window (#3269)."""
     B, H, S, D = tensor.shape
     blocks_per_batch = math.ceil(S / block_size)
 
@@ -823,6 +930,10 @@ def create_paged_container_and_block_table(tensor, block_size, seq_lens=None):
             live_pages = math.ceil(int(length) / block_size)
             for p in range(live_pages, blocks_per_batch):
                 container[p * B + b] = float("nan")
+    if first_keys is not None:
+        for b, first in enumerate(first_keys):
+            for p in range(min(int(first) // block_size, blocks_per_batch)):
+                container[p * B + b] = float("nan")
 
     table_size = math.ceil(S / block_size)
     block_table_temp = torch.linspace(0, B * table_size - 1, B * table_size, device="cuda", dtype=torch.int32).reshape(table_size, 1, B, 1)
@@ -833,6 +944,7 @@ def create_paged_container_and_block_table(tensor, block_size, seq_lens=None):
 
     return (container, block_table)
 
+@with_rebind
 def exec_sdpa_fp8(cfg, request, cudnn_handle):
     """Build, run and validate one fp8 SDPA forward (and backward when cfg.is_train) against fp8_ref."""
     if request.config.option.dryrun:
@@ -918,8 +1030,6 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
     v_ragged_offset_gpu = None
 
     if is_ragged:
-        seq_len_q_gpu = torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda").view(-1)
-        seq_len_kv_gpu = torch.tensor(seq_len_kv_list, dtype=torch.int32, device="cuda").view(-1)
         # Guaranteed capacity tail (> total tokens); convert_uniform_to_packed
         # NaN-fills it, so engines that read past the last ragged offset fail
         # deterministically (GitHub #624). First-class total_q/total_kv widen
@@ -927,6 +1037,51 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         max_t_q = getattr(cfg, "total_q", None) or packed_token_capacity(seq_len_q_list)
         max_t_kv = getattr(cfg, "total_kv", None) or packed_token_capacity(seq_len_kv_list)
 
+    def plan_forward():
+        try:
+            graph_fwd = generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, block_size, is_ragged=is_ragged, generate_stats=generate_stats, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, is_cu_seq_len=is_cu_seq_len, with_ragged_offset_multiplier=with_ragged_offset_multiplier, implementation=cfg.implementation,
+                                           max_total_seq_len_q=max_t_q if (is_ragged and getattr(cfg, "declare_total_seq_len", False)) else None,
+                                           max_total_seq_len_kv=max_t_kv if (is_kv_packed and getattr(cfg, "declare_total_seq_len", False)) else None,
+                                           o_block_scale=o_block_scale, softmax_precision=softmax_precision)
+            graph_fwd.validate()
+            graph_fwd.build_operation_graph()
+            graph_fwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            _apply_plan_pin(graph_fwd, cfg)  # ExecConfig.plan_pin (shared with the f16 harness): an explicit backend / FROST knob-set selection, strict
+            graph_fwd.check_support()
+            graph_fwd.build_plans()
+            note_frost_routing(graph_fwd, label="fp8-fwd")
+        except cudnn.cudnnGraphNotSupportedError as e:
+            pytest.skip(f"unsupported forward graph: {e}")
+        except Exception as e:
+            pytest.fail(f"Error building forward graph: {e}")
+        return graph_fwd
+
+    def plan_backward():
+        try:
+            graph_bwd = generate_graph_bwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, deterministic, is_ragged=is_ragged, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, with_ragged_offset_multiplier=with_ragged_offset_multiplier,
+                                                 max_total_seq_len_q=max_t_q if (is_ragged and cfg.declare_total_seq_len) else None,
+                                                 max_total_seq_len_kv=max_t_kv if (is_ragged and cfg.declare_total_seq_len) else None)
+            graph_bwd.validate()
+            graph_bwd.build_operation_graph()
+            graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            graph_bwd.check_support()
+            graph_bwd.build_plans()
+            note_frost_routing(graph_bwd, label="fp8-bwd")
+        except cudnn.cudnnGraphNotSupportedError as e:
+            pytest.skip(f"unsupported backward graph: {e}")
+        except Exception as e:
+            pytest.fail(f"Error building backward graph: {e}")
+        return graph_bwd
+
+    # Full runs check the forward output even when backward will decline.
+    early = mhas_random_fraction() < 1
+    if early:
+        graph_fwd = plan_forward()
+    graph_bwd = plan_backward() if early and not cfg.is_infer else None
+
+    if is_ragged:
+        seq_len_q_gpu = torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda").view(-1)
+        seq_len_kv_gpu = torch.tensor(seq_len_kv_list, dtype=torch.int32, device="cuda").view(-1)
         # With the ragged offset multiplier, offsets are stored in coarser units
         # (divided by the per-tensor multiplier; always divides evenly) and the
         # engine scales them back to element offsets.
@@ -944,23 +1099,8 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
             cu_seq_len_q_gpu = prefix_sum(seq_len_q_gpu).to(torch.int32).view(-1)
             cu_seq_len_kv_gpu = prefix_sum(seq_len_kv_gpu).to(torch.int32).view(-1)
 
-    # Build forward graph (always needed)
-    try:
-        graph_fwd = generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, block_size, is_ragged=is_ragged, generate_stats=generate_stats, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, is_cu_seq_len=is_cu_seq_len, with_ragged_offset_multiplier=with_ragged_offset_multiplier, implementation=cfg.implementation,
-                                       max_total_seq_len_q=max_t_q if (is_ragged and getattr(cfg, "declare_total_seq_len", False)) else None,
-                                       max_total_seq_len_kv=max_t_kv if (is_kv_packed and getattr(cfg, "declare_total_seq_len", False)) else None,
-                                       o_block_scale=o_block_scale, softmax_precision=softmax_precision)
-        graph_fwd.validate()
-        graph_fwd.build_operation_graph()
-        graph_fwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        _apply_plan_pin(graph_fwd, cfg)  # ExecConfig.plan_pin (shared with the f16 harness): an explicit backend / FROST knob-set selection, strict
-        graph_fwd.check_support()
-        graph_fwd.build_plans()
-        note_frost_routing(graph_fwd, label="fp8-fwd")
-    except cudnn.cudnnGraphNotSupportedError as e:
-        pytest.skip(f"unsupported forward graph: {e}")
-    except Exception as e:
-        pytest.fail(f"Error building forward graph: {e}")
+    if not early:
+        graph_fwd = plan_forward()
 
     rng_data = torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed)
 
@@ -1057,8 +1197,9 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         # paged tests set it; the default path serves the backend engine, whose
         # contract lets it read (and mask) every page the table names.
         poison_lens = paged_seq_len_kv if getattr(cfg, "paged_nan_dead_pages", False) else None
-        container_k_gpu, k_block_table_gpu = create_paged_container_and_block_table(k_gpu_bhsd, block_size, seq_lens=poison_lens)
-        container_v_gpu, v_block_table_gpu = create_paged_container_and_block_table(v_gpu_bhsd, block_size, seq_lens=poison_lens)
+        first_keys = _first_visible_keys(cfg) if getattr(cfg, "paged_nan_before_window", False) else None
+        container_k_gpu, k_block_table_gpu = create_paged_container_and_block_table(k_gpu_bhsd, block_size, seq_lens=poison_lens, first_keys=first_keys)
+        container_v_gpu, v_block_table_gpu = create_paged_container_and_block_table(v_gpu_bhsd, block_size, seq_lens=poison_lens, first_keys=first_keys)
 
     # Allocate forward output tensors
     if is_ragged:
@@ -1134,7 +1275,7 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         times_ms = time_execution(graph_fwd.execute, variant_pack, workspace, cudnn_handle)
         print(f"@@@@ FP8 Fwd graph_fwd.execute avg_time_ms={times_ms.mean().item():.3f}")
         profile_execution(graph_fwd.execute, variant_pack, workspace, cudnn_handle)
-    graph_fwd.execute(variant_pack, workspace, handle=cudnn_handle)
+    execute_forward(graph_fwd, variant_pack, workspace, cudnn_handle)
     torch.cuda.synchronize()
     if not perf and generate_stats and origins:
         stats_ref_physical = convert_uniform_to_packed(stats_ref, seq_len_q_ref, max_t_q, origins=origins.get("stats"))
@@ -1224,7 +1365,7 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         o_descale_gpu = torch.tensor([get_fp8_descale_factor(o_amax, torch_otype)], dtype=torch.float, device="cuda")
         dO_descale_gpu = torch.tensor([get_fp8_descale_factor(dO_amax, torch_itype)], dtype=torch.float, device="cuda")
 
-        dQ_ref = dK_ref = dV_ref = dSink_token_ref = None
+        dQ_ref = dK_ref = dV_ref = dSink_token_ref = exact_refs = None
         if perf:
             dP_amax = 1.0
             dQ_amax = 1.0
@@ -1247,8 +1388,8 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
 
             padding_bwd = (seq_len_q_ref, seq_len_kv_ref) if is_ragged else None
 
-            def ref_bwd(return_intermediates=False):
-                # One closure, so a flip attribution re-runs the reference with exactly these arguments.
+            def ref_bwd(return_intermediates=False, **hooks):
+                # One closure, so a flip attribution (and the unrounded anchor) re-runs the reference with exactly these arguments.
                 return compute_ref_backward(
                     q_ref_bwd, k_ref_bwd, v_ref_bwd, o_ref_bwd, dO_ref_bwd, attn_scale=attn_scale,
                     q_descale=q_descale_gpu, k_descale=k_descale_gpu, v_descale=v_descale_gpu,
@@ -1268,8 +1409,10 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
                     # fix for the graph scalars and this mirror TOGETHER; the comparison must not move alone.
                     dP_scale_dtype=torch_otype,
                     dP_descale_dtype=torch_itype,
+                    **hooks,
                 )
             dQ_ref, dK_ref, dV_ref, dSink_token_ref, dP_amax, dQ_amax, dK_amax, dV_amax = ref_bwd()
+            exact_refs = ref_bwd(quantize_ds=False, quantize_p=False, quantize_grads=False)[:3]
 
         dP_descale_gpu = torch.tensor([get_fp8_descale_factor(dP_amax, torch_itype)], dtype=torch.float, device="cuda")
         dQ_scale_gpu = torch.tensor([get_fp8_scale_factor(dQ_amax, torch_otype)], dtype=torch.float, device="cuda")
@@ -1277,20 +1420,8 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         dV_scale_gpu = torch.tensor([get_fp8_scale_factor(dV_amax, torch_otype)], dtype=torch.float, device="cuda")
         dP_scale_gpu = torch.tensor([get_fp8_scale_factor(dP_amax, torch_otype)], dtype=torch.float, device="cuda")
 
-        try:
-            graph_bwd = generate_graph_bwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, deterministic, is_ragged=is_ragged, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, with_ragged_offset_multiplier=with_ragged_offset_multiplier,
-                                                 max_total_seq_len_q=max_t_q if (is_ragged and cfg.declare_total_seq_len) else None,
-                                                 max_total_seq_len_kv=max_t_kv if (is_ragged and cfg.declare_total_seq_len) else None)
-            graph_bwd.validate()
-            graph_bwd.build_operation_graph()
-            graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-            graph_bwd.check_support()
-            graph_bwd.build_plans()
-            note_frost_routing(graph_bwd, label="fp8-bwd")
-        except cudnn.cudnnGraphNotSupportedError as e:
-            pytest.skip(f"unsupported backward graph: {e}")
-        except Exception as e:
-            pytest.fail(f"Error building backward graph: {e}")
+        if graph_bwd is None:
+            graph_bwd = plan_backward()
 
         if is_ragged:
             dO_gpu = convert_uniform_to_packed(torch.einsum("bshd->bhsd", dO_fp8), torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda"), max_t_q, origins=origins.get("o"))
@@ -1376,6 +1507,10 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
                 dQ_ref = convert_uniform_to_packed(torch.einsum("bshd->bhsd", dQ_ref), seq_len_q_ref, max_t_q, origins=origins.get("q"))
                 dK_ref = convert_uniform_to_packed(torch.einsum("bshd->bhsd", dK_ref), seq_len_kv_ref, max_t_kv, origins=origins.get("k"))
                 dV_ref = convert_uniform_to_packed(torch.einsum("bshd->bhsd", dV_ref), seq_len_kv_ref, max_t_kv, origins=origins.get("v"))
+                exact_refs = tuple(
+                    convert_uniform_to_packed(torch.einsum("bshd->bhsd", x), lengths, capacity, origins=origins.get(port))
+                    for x, lengths, capacity, port in zip(exact_refs, (seq_len_q_ref, seq_len_kv_ref, seq_len_kv_ref), (max_t_q, max_t_kv, max_t_kv), "qkv")
+                )
 
             dQ_out = dQ_gpu.detach().float() * get_fp8_descale_factor(dQ_amax, torch_otype)
             dK_out = dK_gpu.detach().float() * get_fp8_descale_factor(dK_amax, torch_otype)
@@ -1385,17 +1520,19 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
             dK_ref_float = dK_ref.detach().float() * get_fp8_descale_factor(dK_amax, torch_otype)
             dV_ref_float = dV_ref.detach().float() * get_fp8_descale_factor(dV_amax, torch_otype)
 
+            exact_refs = tuple(x.detach().float() for x in exact_refs)
             if is_ragged:
-                for port, actual, expected, lengths, capacity in (
-                    ("q", dQ_out, dQ_ref_float, seq_len_q_list, max_t_q),
-                    ("k", dK_out, dK_ref_float, seq_len_kv_list, max_t_kv),
-                    ("v", dV_out, dV_ref_float, seq_len_kv_list, max_t_kv),
+                for port, actual, expected, exact, lengths, capacity in (
+                    ("q", dQ_out, dQ_ref_float, exact_refs[0], seq_len_q_list, max_t_q),
+                    ("k", dK_out, dK_ref_float, exact_refs[1], seq_len_kv_list, max_t_kv),
+                    ("v", dV_out, dV_ref_float, exact_refs[2], seq_len_kv_list, max_t_kv),
                 ):
                     live = ragged_live_rows(lengths, capacity, origins.get(port), device=actual.device)
                     if origins:
                         assert torch.isnan(actual[~live]).all(), f"d{port.upper()} wrote physical padding"
                     actual[~live] = 0
                     expected[~live] = 0
+                    exact[~live] = 0
 
             # E5M2 is less precise than E4M3, so its P quantization needs one wider step.
             atol, rtol = (0.125 if torch_itype == torch.float8_e5m2 else 0.08), 0.2
@@ -1403,12 +1540,17 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
             # intermediates; ragged keeps the plain cap (packed rows do not name (b, s)), and so does h_k != h_v
             # (compute_ref_backward's intermediates need one GQA group size for dK and dV; the suites draw h_k == h_v).
             bwd_intermediates = None if (is_ragged or h_k != h_v) else (lambda selection: ref_bwd(return_intermediates=selection)[8])
-            assert_close_fp8_grad(dQ_out, dQ_ref_float, atol, rtol, tag="dQ", keys=s_kv, operand=k_gen, flip_unit=dP_descale_gpu.item(),
-                                  intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
-            assert_close_fp8_grad(dK_out, dK_ref_float, atol, rtol, tag="dK", keys=s_qo, operand=q_gen, flip_unit=dP_descale_gpu.item(),
-                                  intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
-            assert_close_fp8_grad(dV_out, dV_ref_float, atol, rtol, tag="dV", keys=s_qo, operand=dO_gen, flip_unit=s_descale_gpu.item(),
-                                  intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
+            # The backend's per-tensor dS chain is not bit-identical to the emulation: its dK error sits on either side
+            # of the emulation's, so the norm layer needs a wider slack than the MXFP8 suites.
+            norm_slack = 0.05
+            fp8_out = torch_otype in (torch.float8_e4m3fn, torch.float8_e5m2)
+            out_codes = [(torch_otype, get_fp8_scale_factor(amax, torch_otype)) if fp8_out else None for amax in (dQ_amax, dK_amax, dV_amax)]
+            assert_lp_grad(dQ_out, dQ_ref_float, exact_refs[0], atol, rtol, tag="dQ", out_code=out_codes[0], slack=norm_slack, keys=s_kv, operand=k_gen, flip_unit=dP_descale_gpu.item(),
+                           intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
+            assert_lp_grad(dK_out, dK_ref_float, exact_refs[1], atol, rtol, tag="dK", out_code=out_codes[1], slack=norm_slack, keys=s_qo, operand=q_gen, flip_unit=dP_descale_gpu.item(),
+                           intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
+            assert_lp_grad(dV_out, dV_ref_float, exact_refs[2], atol, rtol, tag="dV", out_code=out_codes[2], slack=norm_slack, keys=s_qo, operand=dO_gen, flip_unit=s_descale_gpu.item(),
+                           intermediates=bwd_intermediates, fp8_dtype=torch_itype, out_dtype=torch_otype)
 
             if with_sink_token:
                 torch.testing.assert_close(dSink_token_gpu, dSink_token_ref, atol=0.02, rtol=0.2)

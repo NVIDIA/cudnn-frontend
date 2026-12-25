@@ -127,3 +127,49 @@ def test_fp16_decode_golden(state_len, channel_last, activation):
         inputs["bias"] = bias
     layout = "channel_last" if channel_last else "compact"
     assert_golden(f"causal_conv1d_update_fp16_{activation}_l{state_len}_{layout}", inputs, actual)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("state_len,channel_last", _LAYOUTS)
+def test_fp16_decode_null_slot_paged_replay_and_batch_invariance(state_len, channel_last):
+    # A paged cache whose slots sit inside larger blocks, padded by a reserved null slot.
+    rows, channels, slots, null_slot = 9, 1025, 12, 0
+    x, initial, weight, bias = _operands(rows, channels, slots, state_len, "silu")
+    indices = torch.tensor([3, null_slot, 7, null_slot, 11, -1, null_slot, 5, 9], device=x.device, dtype=torch.int32)
+    row, slot = 2, 7
+    page = channels * state_len + 8
+
+    def paged(state):
+        cache = state.new_full((state.shape[0], page), float("nan"))
+        if channel_last:
+            view = cache[:, : channels * state_len].view(-1, state_len, channels).transpose(1, 2)
+        else:
+            view = cache[:, : channels * state_len].view(-1, channels, state_len)
+        view.copy_(state)
+        return cache, view
+
+    def run_decode(values, state, routing):
+        cache, view = paged(state)
+        output = causal_conv1d_update(values, view, weight, bias, "silu", conv_state_indices=routing, null_slot_index=null_slot)
+        return {"output": output, "state": view.contiguous()}, cache
+
+    def run():
+        return run_decode(x, initial, indices)[0]
+
+    repeated = assert_replays(run)
+    as_padding = torch.where(indices == null_slot, torch.full_like(indices, -1), indices)
+    _check_reference(repeated, x, initial, weight, bias, "silu", as_padding)
+    _, cache = run_decode(x, initial, indices)
+    assert torch.isnan(cache[:, channels * state_len :]).all(), "bytes between slots were written"
+    target = {"output": repeated["output"][row], "state": repeated["state"][slot]}
+
+    def check_target(values, state, routing, output_row, state_slot, label):
+        result, _ = run_decode(values, state, routing)
+        assert_bitwise({"output": result["output"][output_row], "state": result["state"][state_slot]}, target, label)
+
+    alone_state = initial.clone()
+    alone_x = x[row : row + 1].clone()
+    check_target(alone_x, alone_state, indices.new_tensor([slot]), 0, slot, "alone")
+    more_padding = torch.cat((indices.new_tensor([null_slot] * 5), indices[row : row + 1]))
+    check_target(torch.cat((x[:5], alone_x)), initial, more_padding, 5, slot, "behind more null-slot rows")
+    check_target(x.flip((0,)), initial, indices.flip((0,)), rows - row - 1, slot, "reordered")

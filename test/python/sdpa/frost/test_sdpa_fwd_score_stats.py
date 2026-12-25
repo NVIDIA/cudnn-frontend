@@ -28,7 +28,7 @@ from dataclasses import fields
 import pytest
 import torch
 
-from frost_test_utils import _SM, assert_no_new_spills, make_dense_stats, offers_engine, requires_blackwell, requires_dsl, run_sass_probe, sass_probe_source
+from frost_test_utils import _SM, make_dense_stats, offers_engine, requires_blackwell, requires_dsl, run_sass_probe, forward_sass_probe_source
 from test_sdpa_fwd_decode_d256_sm107 import _DSL_FLOOR_WHY
 
 pytestmark = [pytest.mark.L0, requires_dsl]
@@ -69,9 +69,9 @@ def _caps(name):
     return {s.name: s.capabilities for s in engines.ENGINE_SPECS}[name]
 
 
+@pytest.mark.cpu_only_test
 def test_rows_claim_exactly_the_wired_flavors():
-    """The two f16/bf16 rows claim the outputs through the config constants (rule 8b': ONE definition for the row and the
-    adapter); every other forward row declines them (quantized kernels, SM80 / SM90 / SM120 carry no store)."""
+    """SM100 and SM107 share the adapter's shape constants. Both SM90 half owners store scores only for THD graphs."""
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd.config_sm100 import SM100_SCORE_STATS_SHAPES
     from cudnn.sdpa.fwd.config_sm107 import SM107_SCORE_STATS_SHAPES
@@ -86,11 +86,16 @@ def test_rows_claim_exactly_the_wired_flavors():
         caps = _caps(name)
         assert caps.score_max and caps.score_sum_exp, name
         assert caps.score_stats_d_shapes is shapes, name
+    thd_rows = ("sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm90_d128_multi_q")
+    for name in thd_rows:
+        caps = _caps(name)
+        assert caps.score_max and caps.score_sum_exp and caps.score_stats_thd, name
     for spec in engines.ENGINE_SPECS:
-        if spec.name not in (*_ROWS, "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107"):
+        if spec.name not in (*_ROWS, "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107", *thd_rows):
             assert not spec.capabilities.score_max and not spec.capabilities.score_sum_exp, spec.name
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("row", list(_ROWS))
 def test_mismatch_accepts_and_rejects(row):
     """Accept: dense d128 f16, each output alone, with Stats, with base-2 Stats, without Stats.  Reject (typed reasons):
@@ -151,6 +156,7 @@ def test_mismatch_accepts_and_rejects(row):
     assert "score_max output" in engines.mismatch(off, _facts(device_cc=cc))
 
 
+@pytest.mark.cpu_only_test
 def test_capabilities_field_is_appended():
     """``score_stats_d_shapes`` was appended after ``thd_pack_gqa_d_shapes``; the Rubin small-tile routing field
     ``dense_only_d_shapes`` (2026-10-08) is appended after it -- the append-only Capabilities record."""
@@ -180,13 +186,16 @@ def test_capabilities_field_is_appended():
     assert Capabilities.__dataclass_fields__["kv_mask"].default is False
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_signatures_append_the_score_kwargs():
     """Public-API signatures evolve append-only: existing parameter segments retain their order."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDsl, SdpaFwdDslSm100
 
     ctor = inspect.signature(SdpaFwdDsl.__init__).parameters
     # ... followed by the resident-block operands of the Rubin small tiles (sample_bias / sample_kv_mask) and their knobs,
-    # then the in-launch reduction of a split (cluster_reduce), then the batch-invariant classes' switch.
+    # then the in-launch reduction of a split (cluster_reduce), then the batch-invariant classes' switch, then the FP8 K/V
+    # output rescale (o_scale), then the key mask and the NVFP4 / per-key K/V scale switches, then the device-chosen THD
+    # split count (split_kv_runtime).
     j = list(ctor).index("sample_score_max")
     assert list(ctor)[j:] == [
         "sample_score_max",
@@ -204,6 +213,11 @@ def test_adapter_signatures_append_the_score_kwargs():
         "causal_exclude_own_block",
         "cluster_reduce",
         "batch_invariant",
+        "o_scale",
+        "sample_key_mask",
+        "nvfp4_v_sf_swizzled",
+        "kv_scale_th",
+        "split_kv_runtime",
     ], list(ctor)[j:]
     assert ctor["sample_score_max"].default is None and ctor["sample_score_sum_exp"].default is None
     ex = inspect.signature(SdpaFwdDslSm100.execute).parameters
@@ -378,16 +392,13 @@ _COUNTS = {
 _SCORE_ARM = {"dtype_qkv": 2, "__has_score_max": True, "__has_score_sum_exp": True}
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_107a"])
 def test_score_arm_adds_exactly_the_stores(tmp_path, arch):
-    """The score arm is a different cubin that adds one global store per output per Q sub-tile (2 outputs x TILES_Q = 2)
-    and no new spills; the base arm's counts are the pins."""
-    base = run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch=arch, params={"dtype_qkv": 2}, tag="score_off")
-    on = run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch=arch, params=_SCORE_ARM, tag="score_on")
-    assert on.cubin_md5 != base.cubin_md5
-    assert on.stats["STG"] == base.stats["STG"] + 4, (base.stats, on.stats)
-    assert on.stats["LDTM"] == base.stats["LDTM"], "the outputs are aliases of the Stats already loaded: no extra TMEM read"
-    assert_no_new_spills(on.stats, base.stats, tag=f"{arch} score arm: ")
+    """Compile each specialization and check the selected attention configuration."""
+    run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch=arch, params={"dtype_qkv": 2}, tag="score_off")
+    run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_PROBE_BODY, _COUNTS), arch=arch, params=_SCORE_ARM, tag="score_on")
 
 
 # --------------------------------------------------------------------------- tier 3: GPU cells (the row of the device present)

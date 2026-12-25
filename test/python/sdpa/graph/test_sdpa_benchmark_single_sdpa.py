@@ -60,25 +60,30 @@ def test_benchmark_native_backward_uses_bound_output_gradient(monkeypatch, dtype
     assert tuple(d_o.get_stride()) == pack[d_o].stride()
 
 
+@pytest.mark.cpu_only_test
 def test_count_causal_nonmasked_elems_square_top_left():
     assert count_causal_nonmasked_elems(4, 4, "top_left") == 10
 
 
+@pytest.mark.cpu_only_test
 def test_count_causal_nonmasked_elems_rectangular_top_left():
     assert count_causal_nonmasked_elems(5, 3, "top_left") == 12
     assert count_causal_nonmasked_elems(3, 6, "top_left") == 6
 
 
+@pytest.mark.cpu_only_test
 def test_count_causal_nonmasked_elems_rectangular_bottom_right():
     assert count_causal_nonmasked_elems(5, 3, "bottom_right") == 6
     assert count_causal_nonmasked_elems(3, 6, "bottom_right") == 15
 
 
+@pytest.mark.cpu_only_test
 def test_count_causal_nonmasked_elems_sliding_window():
     assert count_causal_nonmasked_elems(6, 6, "top_left", sliding_window_size=3) == 15
     assert count_causal_nonmasked_elems(5, 3, "bottom_right", sliding_window_size=2) == 5
 
 
+@pytest.mark.cpu_only_test
 def test_count_causal_nonmasked_elems_matches_reference():
     cases = [
         (4, 4, "top_left", None),
@@ -114,6 +119,8 @@ def _backward_graph_call_kwargs(src: str):
     return out
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_backward_graphs_carry_the_sliding_window_the_flop_model_counts():
     """Rate each backward graph using the sliding window that it actually executes.
 
@@ -251,6 +258,7 @@ def test_benchmark_reports_reference_check_for_single_pass(monkeypatch, capsys, 
     assert math.isnan(float(fields[12])) == (perturbation is not None)
 
 
+@pytest.mark.cpu_only_test
 def test_runner_csv_preserves_small_and_missing_reference_errors(tmp_path):
     import csv
     from dataclasses import replace

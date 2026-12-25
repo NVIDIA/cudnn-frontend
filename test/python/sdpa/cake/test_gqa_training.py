@@ -16,6 +16,7 @@ from cudnn.sdpa.cake import api
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 def test_workspace_layout():
     from cudnn._cake._vendor.cake_gqa_nondet_train import cake_jit
 
@@ -28,12 +29,14 @@ def test_workspace_layout():
                 assert size % 256 == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("args", [(0, 2, 1), (1, 0, 1), (1, 3, 1), (1, 2, 0), (True, 2, 1), (2**31, 2, 1)])
 def test_workspace_rejects_invalid_geometry(args):
     with pytest.raises(ValueError):
         api.gqa_attention_workspace_size(*args, backward=True)
 
 
+@pytest.mark.cpu_only_test
 def test_host_rejection_precedes_compilation(monkeypatch):
     monkeypatch.setattr(api, "_plan", lambda *_: pytest.fail("invalid input reached the compiler"))
     q = torch.empty((3, 2, 256), dtype=torch.bfloat16)
@@ -42,6 +45,8 @@ def test_host_rejection_precedes_compilation(monkeypatch):
         api.gqa_attention_forward(q, q, q, cu, cu)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_vendor_files_match_record():
     source_root = Path(__file__).resolve().parents[4] / "python" / "cudnn" / "_cake"
     wheel_root = Path(api.__file__).resolve().parents[2] / "_cake"
@@ -180,6 +185,7 @@ def test_rejects_alias_short_workspace_and_deterministic_before_launch(gpu, monk
         torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("mode", ["bf16", "fp32", "rowmap"])
 def test_native_empty_backward_outputs(monkeypatch, mode):
     from cudnn._cake._vendor.cake_gqa_nondet_train import cake_backend as backend

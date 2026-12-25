@@ -14,6 +14,8 @@
 * The token-major (token, slot, head, dim) operands of the sub-token families (GDP's k / v, n = num_householder
   slots per token, any token stride): :func:`expanded_view`, :func:`slot_view`,
   :func:`emit_family_descs`, :func:`tma_load_family`.
+* The sequence plan (``SEQ_PLAN_*``): an int64 ``[N, SEQ_PLAN_FIELDS]`` device table that places each sequence's rows
+  anywhere in its operands instead of at ``cu_seqlens[b]``; ``cu_seqlens`` then only counts the sequence's tokens.
 """
 
 import cutlass
@@ -23,6 +25,15 @@ import cutlass.experimental.primitives as nvvm
 from cutlass.base_dsl.typing import Pointer
 
 from .host import TENSOR_MAP_QWORDS
+
+SEQ_PLAN_K = 0  # k's first element of the sequence, in elements from k's base
+SEQ_PLAN_V = 1  # v's first element, likewise
+SEQ_PLAN_QO = 2  # the q / O token that the sequence's token SEQ_PLAN_SKIP reads and writes
+SEQ_PLAN_QO_TOKENS = 3  # q / O tokens of the sequence: the tokens from SEQ_PLAN_SKIP on
+SEQ_PLAN_SKIP = 4  # leading tokens of the sequence without a q / O row, fewer than one block
+SEQ_PLAN_STORE = 5  # nonzero: the state at the sequence's last block boundary is stored (none without a whole block)
+SEQ_PLAN_FIELDS = 6
+SEQ_PLAN_POSITION = SEQ_PLAN_SKIP  # the plan of a carried piece table skips nothing: the word holds the sequence's token position
 
 TENSOR_MAP_BIT21 = 1 << 21  # qword 1: encoder's "tensor >= 128 KiB" flag; tensormap.replace does not update it (issue #1013)
 
@@ -44,6 +55,12 @@ def emit_seq_descs(
     seq_ord: cutlass.Constexpr[int],
     expand_num: cutlass.Constexpr[int] = 1,
     lanes: cutlass.Constexpr[int] = 1,
+    seq_plan=None,
+    plan_field: cutlass.Constexpr[int] = 0,
+    plan_box: cutlass.Constexpr[int] = 0,
+    late_words=None,
+    late_tokens: cutlass.Constexpr[int] = 0,
+    place=None,
 ) -> None:
     """Per-BATCH TMA-descriptor array for a VARLEN (THD) tensor whose base
     descriptor carries the head axis as a real dimension (``(d, head,
@@ -57,7 +74,21 @@ def emit_seq_descs(
     not here.  ``lanes == 1``: one electing thread emits every slot (the
     caller elects and release-fences GENERIC->TENSORMAP); ``lanes == 32``:
     the whole warp calls, lane ``l`` emits slots ``l, l + 32, ...`` and every
-    lane release-fences its own."""
+    lane release-fences its own.  ``seq_plan`` (the sequence plan) places the
+    sequence instead of ``cu_seqlens[b]``: at element ``seq_plan[b, plan_field]``
+    for ``SEQ_PLAN_K`` / ``SEQ_PLAN_V``, and for ``SEQ_PLAN_QO`` at that token
+    with GLOBAL_DIM capped to ``seq_plan[b, SEQ_PLAN_QO_TOKENS]`` and the box of
+    ``plan_box`` tokens shortened by ``seq_plan[b, SEQ_PLAN_SKIP]``: the box then
+    holds the block's tokens from that one on, which the kernel loads and stores
+    behind the skipped rows of its tile.  ``late_words`` (with a plan): a second
+    descriptor per sequence, that many words behind the first, for the tokens
+    behind the sequence's first block: the operand's rows from token
+    ``seq_plan[b, SEQ_PLAN_QO]`` on (``SEQ_PLAN_QO_TOKENS`` of them) with the whole
+    box, which the kernel addresses ``SEQ_PLAN_SKIP`` tokens below the sequence's
+    own coordinate; emitted for a sequence of more than ``late_tokens`` tokens (one
+    block), the only ones that load through it.  A map never starts below its rows: a load whose box leaves the
+    sequence faults on a map based far in front of the mapped rows.  ``place`` (int32, one entry per slot): the
+    token the slot's rows start at, in place of ``cu_seqlens[b]``, which then only counts them."""
     desc_base = desc_words.iterator.raw_ptr()
     src_words = Pointer(base_desc.get_ptr(), dtype=cutlass.Int64)
     cu = cutlass.make_array_view(cu_seqlens)
@@ -75,6 +106,20 @@ def emit_seq_descs(
         for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
             (dptr + i).store((src_words + i).load())
         addr = base + cutlass.Int64(cu_b) * cutlass.Int64(base_ptr.stride[0])
+        if cutlass.const_expr(place is not None):
+            addr = base + cutlass.Int64(place[b]) * cutlass.Int64(expand_num) * cutlass.Int64(base_ptr.stride[0])
+        if cutlass.const_expr(seq_plan is not None):
+            if cutlass.const_expr(plan_field == SEQ_PLAN_QO):
+                addr = base + cutlass.Int64(seq_plan[b, SEQ_PLAN_QO]) * cutlass.Int64(base_ptr.stride[0])
+                s_b = cutlass.Int32(seq_plan[b, SEQ_PLAN_QO_TOKENS])
+                nvvm.tensormap_replace(
+                    nvvm.TensormapField.BOX_DIM, dptr, new_value=cutlass.Int32(plan_box) - cutlass.Int32(seq_plan[b, SEQ_PLAN_SKIP]), ord=seq_ord
+                )
+            else:
+                addr = base + cutlass.Int64(seq_plan[b, plan_field])
+                if cutlass.const_expr(late_words is not None):
+                    # the first map serves the first block alone: its extent stays inside the rows it is based at
+                    s_b = cutlass.min(s_b, cutlass.Int32(late_tokens * expand_num))
         nvvm.tensormap_replace(
             nvvm.TensormapField.GLOBAL_ADDRESS,
             dptr,
@@ -87,6 +132,16 @@ def emit_seq_descs(
             ord=seq_ord,
         )
         set_tensor_map_bit21(dptr, cutlass.Int64(s_b) * cutlass.Int64(base_ptr.stride[0]) * cutlass.Int64(base_ptr.element_type.width // 8))
+        if cutlass.const_expr(seq_plan is not None and late_words is not None):
+            if cutlass.Int32(cu[b + cutlass.Int32(1)]) - cutlass.Int32(cu[b]) > cutlass.Int32(late_tokens):
+                late = dptr + late_words
+                for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
+                    (late + i).store((src_words + i).load())
+                late_addr = base + cutlass.Int64(seq_plan[b, SEQ_PLAN_QO]) * cutlass.Int64(expand_num) * cutlass.Int64(base_ptr.stride[0])
+                late_s = cutlass.Int32(seq_plan[b, SEQ_PLAN_QO_TOKENS]) * cutlass.Int32(expand_num)
+                nvvm.tensormap_replace(nvvm.TensormapField.GLOBAL_ADDRESS, late, new_value=late_addr.toint(cutlass.Int64))
+                nvvm.tensormap_replace(nvvm.TensormapField.GLOBAL_DIM, late, new_value=late_s, ord=seq_ord)
+                set_tensor_map_bit21(late, cutlass.Int64(late_s) * cutlass.Int64(base_ptr.stride[0]) * cutlass.Int64(base_ptr.element_type.width // 8))
 
 
 @cute.jit
@@ -282,6 +337,10 @@ def emit_family_descs(
     slots: cutlass.Constexpr[int],
     expand_num: cutlass.Constexpr[int] = 1,
     lanes: cutlass.Constexpr[int] = 1,
+    seq_plan=None,
+    plan_field: cutlass.Constexpr[int] = 0,
+    late_words=None,
+    place=None,
 ) -> None:
     """Per-BATCH descriptor family of a sub-token operand with ``slots`` slots per token (:func:`expanded_view`).
     ``slots == 1``: the operand's rows are uniform and ``base_desc`` is the (dim, head, row) map with the
@@ -290,10 +349,25 @@ def emit_family_descs(
     ``(granule, 1, slots, full_tokens)``: ``slots + 1`` arrays of ``n_batch`` descriptors each (one when ``slots`` divides ``b_t``; slot ``s`` at word
     ``s * n_batch * TENSOR_MAP_QWORDS``), the box re-patched per slot (BOX_DIM ord 3 = tokens, ord 2 = slots) and every
     descriptor patched per sequence over the TOKEN axis (GLOBAL_ADDRESS by ``cu[b] * base_ptr.stride[0]``, GLOBAL_DIM[3] =
-    the sequence's tokens, bit 21 recomputed).  ``lanes`` as in :func:`emit_seq_descs`."""
+    the sequence's tokens, bit 21 recomputed).  ``lanes`` and ``seq_plan`` (GLOBAL_ADDRESS at element
+    ``seq_plan[b, plan_field]``) and ``late_words`` (a second family that many words behind) as in :func:`emit_seq_descs`."""
     base_ptr = expanded_view(base_ptr, slots, expand_num)
     if cutlass.const_expr(slots == 1):
-        emit_seq_descs(base_desc, desc_words, cu_seqlens, base_ptr, n_batch, 2, expand_num, lanes)
+        emit_seq_descs(
+            base_desc,
+            desc_words,
+            cu_seqlens,
+            base_ptr,
+            n_batch,
+            2,
+            expand_num,
+            lanes,
+            seq_plan,
+            plan_field,
+            late_words=late_words,
+            late_tokens=b_t,
+            place=place,
+        )
     else:
         full_tokens = b_t // slots
         n_slots = 1 if b_t % slots == 0 else slots + 1
@@ -309,27 +383,45 @@ def emit_family_descs(
             for b in cutlass.range(first, n_batch, lanes, unroll=1):
                 cu_b = cutlass.Int32(cu[b])
                 s_b = cutlass.Int32(cu[b + cutlass.Int32(1)]) - cu_b
-                dptr = desc_base + s * arr_words + b * cutlass.Int32(TENSOR_MAP_QWORDS)
-                for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
-                    (dptr + i).store((src_words + i).load())
-                if cutlass.const_expr(s == 1):
-                    nvvm.tensormap_replace(nvvm.TensormapField.BOX_DIM, dptr, new_value=cutlass.Int32(full_tokens - 1), ord=3)
-                if cutlass.const_expr(s >= 2):
-                    nvvm.tensormap_replace(nvvm.TensormapField.BOX_DIM, dptr, new_value=cutlass.Int32(1), ord=3)
-                    nvvm.tensormap_replace(nvvm.TensormapField.BOX_DIM, dptr, new_value=cutlass.Int32(s - 1), ord=2)
-                addr = base + cutlass.Int64(cu_b) * cutlass.Int64(base_ptr.stride[0])
-                nvvm.tensormap_replace(
-                    nvvm.TensormapField.GLOBAL_ADDRESS,
-                    dptr,
-                    new_value=addr.toint(cutlass.Int64),
-                )
-                nvvm.tensormap_replace(
-                    nvvm.TensormapField.GLOBAL_DIM,
-                    dptr,
-                    new_value=s_b,
-                    ord=3,
-                )
-                set_tensor_map_bit21(dptr, cutlass.Int64(s_b) * cutlass.Int64(base_ptr.stride[0]) * cutlass.Int64(base_ptr.element_type.width // 8))
+                for late in cutlass.range_constexpr(2 if (seq_plan is not None and late_words is not None) else 1):
+                    emit = cutlass.Boolean(True)
+                    if cutlass.const_expr(late == 1):
+                        emit = s_b > cutlass.Int32(b_t)  # only a sequence of more than one block loads through its late maps
+                    if emit:
+                        dptr = desc_base + s * arr_words + b * cutlass.Int32(TENSOR_MAP_QWORDS)
+                        addr = base + cutlass.Int64(cu_b) * cutlass.Int64(base_ptr.stride[0])
+                        if cutlass.const_expr(place is not None):
+                            addr = base + cutlass.Int64(place[b]) * cutlass.Int64(base_ptr.stride[0])
+                        tokens_b = s_b
+                        if cutlass.const_expr(seq_plan is not None):
+                            addr = base + cutlass.Int64(seq_plan[b, plan_field])
+                            if cutlass.const_expr(late_words is not None):
+                                tokens_b = cutlass.min(s_b, cutlass.Int32(b_t))
+                        if cutlass.const_expr(late == 1):
+                            dptr = dptr + late_words
+                            addr = base + cutlass.Int64(seq_plan[b, SEQ_PLAN_QO]) * cutlass.Int64(base_ptr.stride[0])
+                            tokens_b = cutlass.Int32(seq_plan[b, SEQ_PLAN_QO_TOKENS])
+                        for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
+                            (dptr + i).store((src_words + i).load())
+                        if cutlass.const_expr(s == 1):
+                            nvvm.tensormap_replace(nvvm.TensormapField.BOX_DIM, dptr, new_value=cutlass.Int32(full_tokens - 1), ord=3)
+                        if cutlass.const_expr(s >= 2):
+                            nvvm.tensormap_replace(nvvm.TensormapField.BOX_DIM, dptr, new_value=cutlass.Int32(1), ord=3)
+                            nvvm.tensormap_replace(nvvm.TensormapField.BOX_DIM, dptr, new_value=cutlass.Int32(s - 1), ord=2)
+                        nvvm.tensormap_replace(
+                            nvvm.TensormapField.GLOBAL_ADDRESS,
+                            dptr,
+                            new_value=addr.toint(cutlass.Int64),
+                        )
+                        nvvm.tensormap_replace(
+                            nvvm.TensormapField.GLOBAL_DIM,
+                            dptr,
+                            new_value=tokens_b,
+                            ord=3,
+                        )
+                        set_tensor_map_bit21(
+                            dptr, cutlass.Int64(tokens_b) * cutlass.Int64(base_ptr.stride[0]) * cutlass.Int64(base_ptr.element_type.width // 8)
+                        )
 
 
 @cute.jit
@@ -343,6 +435,9 @@ def tma_load_family(
     d_offset,
     b_t: cutlass.Constexpr[int],
     slots: cutlass.Constexpr[int],
+    late_words=None,
+    late_chunk: cutlass.Constexpr[int] = 0,
+    late_rows=None,
 ) -> None:
     """Load the ``b_t``-row chunk ``chunk_idx`` of a sub-token operand with ``slots`` slots per token into ``smem_tile``
     (the row-major expanded tile), one elected lane issuing per column granule.  ``slots == 1``: one box of the (dim,
@@ -351,14 +446,20 @@ def tma_load_family(
     chunk_idx * b_t`` = token ``u // n`` slot ``u % n``; a leading partial token (``n - p`` rows, when ``p > 0``), the
     full-token run (slot 0 or 1 descriptor), a trailing partial token (``(u + b_t) % n`` rows, when non-zero), each at its
     row offset of the tile.  Rows past the sequence's extent zero-fill and still count toward the barrier's expected
-    bytes, so the caller expects the whole tile.  ``d_offset`` is the first column of the tile (the d_v split's half)."""
+    bytes, so the caller expects the whole tile.  ``d_offset`` is the first column of the tile (the d_v split's half).
+    ``late_words``: chunks from ``late_chunk`` on load through the family that many words behind (:func:`emit_seq_descs`),
+    ``late_rows`` expanded rows below the chunk's own (the sequence's skipped tokens)."""
     full_tokens = b_t // slots
     n_slots = 1 if b_t % slots == 0 else slots + 1
     num_iters = smem_tile.tma_loads_per_tile
     granu = smem_tile.tma_granu_elems
     sub_stride = smem_tile.tma_subtile_stride_elems
+    below = cutlass.Int32(0)
+    if cutlass.const_expr(late_words is not None):
+        desc_family = desc_family + (late_words if chunk_idx >= cutlass.Int32(late_chunk) else cutlass.Int32(0))
+        below = late_rows if chunk_idx >= cutlass.Int32(late_chunk) else cutlass.Int32(0)
     if cutlass.const_expr(slots == 1):
-        row = chunk_idx * cutlass.Int32(b_t)
+        row = chunk_idx * cutlass.Int32(b_t) - below
         desc = desc_family.tospace(cutlass.AddressSpace.generic)
         for i in cutlass.range_constexpr(num_iters):
             if nvvm.elect_sync():
@@ -367,7 +468,7 @@ def tma_load_family(
                 )
     else:
         if cutlass.const_expr(n_slots == 1):
-            tok = chunk_idx * cutlass.Int32(b_t // slots)
+            tok = chunk_idx * cutlass.Int32(b_t // slots) - below // cutlass.Int32(slots)
             desc = desc_family.tospace(cutlass.AddressSpace.generic)
             for i in cutlass.range_constexpr(num_iters):
                 if nvvm.elect_sync():
@@ -376,7 +477,7 @@ def tma_load_family(
                     )
         else:
             n = cutlass.Int32(slots)
-            u = chunk_idx * cutlass.Int32(b_t)
+            u = chunk_idx * cutlass.Int32(b_t) - below
             t0 = u // n
             p = u - t0 * n
             lead = n - p if p > 0 else cutlass.Int32(0)

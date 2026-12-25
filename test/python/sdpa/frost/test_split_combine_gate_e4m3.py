@@ -232,6 +232,7 @@ def _check_fused(fused, twin, lse_fused, lse_twin, ref_lse, *, what, max_ulp=1.0
 # --- (1) the host contract ----------------------------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 @requires_dsl
 def test_compile_ptr_validates_the_fused_entry_by_name():
     """The fused keyword composes with the gate arm only: an e4m3 output, fp32 partials, no quantized / amax / multiplier-scale arms, no ragged /
@@ -300,6 +301,7 @@ def test_compile_ptr_validates_the_fused_entry_by_name():
     assert list(hp)[-2:] == ["use_pdl", "quant_rounding"] and hp["quant_rounding"].default == comb.QUANT_ROUNDING_SINGLE
 
 
+@pytest.mark.cpu_only_test
 @requires_dsl
 def test_quant_divisor_constexpr_is_appended_to_every_form_and_both_launchers():
     """The fused arithmetic is a trailing ``quant_divisor: cutlass.Constexpr[bool] = False`` on the FOUR kernels behind ``_launch_combine``'s
@@ -381,6 +383,7 @@ def _frame_adapter(
     )
 
 
+@pytest.mark.cpu_only_test
 @requires_dsl
 def test_adapter_declares_the_fused_store_by_operand_and_pins_the_combine_form_per_part():
     """``o`` float8_e4m3fn + ``out_scale`` + the epilogue gate on the lean route is the fused entry (an op attribute: the output operand's dtype
@@ -531,6 +534,8 @@ for key, pat in {
 """
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @requires_dsl
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_107a"])
 @pytest.mark.parametrize("form", ["auto", "off", "walk"])

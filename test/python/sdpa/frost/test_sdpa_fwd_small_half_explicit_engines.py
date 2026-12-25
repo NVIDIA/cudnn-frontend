@@ -150,7 +150,13 @@ def test_thd_origins_rebind_and_retained_capture(monkeypatch, dtype, d, split, p
     def check(graph, *args):
         if checked:
             return
-        assert seen and seen[-1].CFG.SPLIT_KV == split
+        assert seen
+        if getattr(seen[-1], "RUNTIME_SPLIT", False):
+            # The THD split count is a launch argument: the record carries the canonical 2, the binder the count.
+            spec = graph._compiled_plans[0]._prepared.spec
+            assert seen[-1].CFG.SPLIT_KV == 2 and spec.template[spec.index["n_splits"]] == split
+        else:
+            assert seen[-1].CFG.SPLIT_KV == split
         assert graph.get_engine_and_knobs_at_index(graph._plan_index)[0] == owner
         _check_retired_record(graph, owner)
         checked.append(True)

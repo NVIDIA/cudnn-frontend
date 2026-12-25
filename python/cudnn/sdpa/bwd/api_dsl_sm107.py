@@ -645,8 +645,10 @@ def _stage3_trim_window(window: Optional[int], causal: bool, bottom_right: bool,
 
 def _bshd_physical_ok(desc: TensorDesc, *, allow_batch_padding: bool = False) -> bool:
     """Compact BSHD rows, optionally separated by a nonoverlapping, 16-byte aligned batch pitch."""
+    from cudnn.sdpa.fwd.config_sm100 import canonical_bhsd_strides
+
     b, h, s, d = (int(x) for x in desc.shape)
-    bs, hs, ss, ds = (int(x) for x in desc.stride)
+    bs, hs, ss, ds = canonical_bhsd_strides((b, h, s, d), tuple(int(x) for x in desc.stride))
     if (hs, ss, ds) != (d, h * d, 1):
         return False
     return bs >= s * h * d and bs % 8 == 0 if allow_batch_padding else bs == s * h * d
@@ -655,12 +657,9 @@ def _bshd_physical_ok(desc: TensorDesc, *, allow_batch_padding: bool = False) ->
 def _dense_flex_ok(desc: TensorDesc) -> bool:
     """Dense rows in any nonoverlapping B/H/S stride order, padded pitches included: element stride 1 and 16-byte
     pitches on every extent above 1."""
-    from cudnn.sdpa.layout import dense_layout_ok
+    from cudnn.sdpa.layout import tma_dense_layout_ok
 
-    shape, stride = tuple(int(x) for x in desc.shape), tuple(int(x) for x in desc.stride)
-    if (shape[-1] != 1 and stride[-1] != 1) or not dense_layout_ok(shape, stride):
-        return False
-    return all(n == 1 or st % 8 == 0 for n, st in zip(shape[:-1], stride[:-1]))
+    return tma_dense_layout_ok(desc.shape, desc.stride)
 
 
 def _thd_packed_ok(desc: TensorDesc) -> bool:

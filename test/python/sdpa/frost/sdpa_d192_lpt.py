@@ -11,10 +11,12 @@ from types import SimpleNamespace
 import pytest
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("bounded", [False, True])
 @pytest.mark.parametrize("policy", [0, 1, 2])
 @pytest.mark.parametrize("lengths", [(1537,), (1537, 0, 513, 2049)])
-def test_thd_work_order(bounded, policy, lengths):
+@pytest.mark.parametrize("live_first", [False, True], ids=["search", "live_first"])
+def test_thd_work_order(bounded, policy, lengths, live_first):
     """Execute the production decoder source; numerics alone cannot detect ignored LPT."""
     from cudnn.sdpa.fwd.kernels._common_blackwell import make_sdpa_helpers
 
@@ -32,6 +34,7 @@ def test_thd_work_order(bounded, policy, lengths):
         _packed_heads_per_kv=1,
         THD_WORK_PREFIX_OFF=lambda b: 4 * b + 4,
         THD_REMAP_OFF=lambda b: 3 * b + 2,
+        live_first_decode=live_first,
     )
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "<production THD decoder>", "exec"), scope)
     b, heads = len(lengths), 8

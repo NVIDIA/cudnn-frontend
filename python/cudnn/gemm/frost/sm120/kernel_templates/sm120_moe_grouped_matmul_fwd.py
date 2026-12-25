@@ -30,6 +30,7 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor
 from cutlass.cute.runtime import make_fake_stream
 from cuda.bindings import driver as _cuda
+from cudnn.frost.pdl import graph_pdl_default
 
 # @@INJECT_TILE_CONSTANTS@@
 
@@ -44,7 +45,7 @@ SCHED_STAGES = 2
 SCHED_SLOT_WORDS = 8
 
 # Programmatic Dependent Launch (PDL, sm_90+; supported on sm_120).
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 EPI_SYNC_BAR_ID = 1
 
@@ -803,7 +804,7 @@ def _kernel(
                     nvvm.griddepcontrol("launch_dependents")
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

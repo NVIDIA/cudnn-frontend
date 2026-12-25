@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The attention output-gate operation family: the gate + quantize decode step (``cudnn.attention_gate.frost``).  Lazy exports: nothing
-here imports torch or the CuTe DSL at ``import cudnn`` time."""
+"""The attention output-gate operation family: the gate + quantize decode steps, one with a static scale and one with a scale per row
+(``cudnn.attention_gate.frost``).  Lazy exports: nothing here imports torch or the CuTe DSL at ``import cudnn`` time."""
 
 from typing import Any
 
 _LAZY_EXPORTS = {
     "AttentionGateQuantDecode": ("cudnn.attention_gate.frost.gate_quant_decode", "AttentionGateQuantDecode"),
+    "AttentionGateRowQuantDecode": ("cudnn.attention_gate.frost.gate_row_quant_decode", "AttentionGateRowQuantDecode"),
 }
 
 

@@ -8,19 +8,20 @@ from contextlib import nullcontext
 import torch
 
 from cudnn.sdpa.bwd.api_dsl import SdpaBwdDsl
-from .d128_contract import RELAY, relay_workspace_layout, validate_dense_bounds, validate_relay_launch
+from .d128_contract import RELAY, relay_group_splits, relay_workspace_layout, validate_dense_bounds, validate_relay_launch
 
 SM90_CC = (9, 0)
 SM90_DSL_FLOOR = (4, 8, 0)
 
 
 class SdpaBwdDslSm90(SdpaBwdDsl):
-    """Dense compact-BSHD MHA / GQA / MQA at D64 / D128 / D_QK 192 with D_V 128 on cc 9.0: unmasked or causal in either
-    alignment, BF16 / FP16.
+    """Dense MHA / GQA / MQA at D64 / D128 / D_QK 192 with D_V 128 on cc 9.0, in any non-overlapping B/H/S stride order:
+    unmasked or causal in either alignment, BF16 / FP16.
 
-    The key-owner kernel accumulates dK / dV in registers and adds its dQ partials in a fixed per-query-tile turn
-    order, so every request, deterministic or not, runs the same bitwise-repeatable chain; the workspace holds the
-    FP32 dQ accumulator, the delta rows and the turn counters.
+    The key-owner kernel accumulates dK / dV in registers and adds each step's dQ into an FP32 accumulator; a
+    deterministic request adds them in a fixed per-query-tile turn order (bitwise repeatable), the default request as
+    they are staged. The workspace holds the FP32 dQ accumulator, the delta rows and the turn counters, plus FP32 dK / dV
+    partial planes when a default request on an under-filled GQA grid splits each query-head group across CTAs.
     """
 
     _NAME = "sdpa_bwd_sm90"
@@ -97,7 +98,9 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
         from cudnn import _pybind_module
         from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_state, cutedsl_too_old
         from cudnn.frost.device import compute_capability, resolve_device
-        from .prepared import ROLES, _same_geometry
+        from cudnn.sdpa.layout import tma_dense_layout_ok
+
+        from .prepared import ROLES
 
         def require(condition, reason):
             if not condition:
@@ -129,7 +132,7 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
         bk, hk, sk, dk = self.k_desc.shape
         dv = self.v_desc.shape[3]
         require(not self.causal_bottom_right or sq <= sk, "unpadded bottom-right causal requires S_q <= S_kv")
-        require(d == dk and (d, dv) in ((64, 64), (128, 128), (192, 128)), "(D_QK, D_V) must be (64, 64), (128, 128) or (192, 128)")
+        require(d == dk and (d, dv) in ((64, 64), (128, 128), (192, 128), (256, 256)), "(D_QK, D_V) must be (64, 64), (128, 128), (192, 128) or (256, 256)")
         require(b == bk and hk > 0 and h % hk == 0, "Q and KV require equal batch counts and an integral head ratio")
         try:
             validate_dense_bounds(b, h, sq, sk, None)
@@ -150,14 +153,20 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
                 expected = (b, hk if kv else h, s, width)
                 require(tuple(desc.shape) == expected and desc.dtype == self.dtype, f"{role} must have shape {expected} and Q's dtype")
                 require(
-                    _same_geometry((desc.shape, desc.stride), (expected, (s * expected[1] * width, width, expected[1] * width, 1))),
-                    f"{role} must use compact BSHD storage",
+                    tma_dense_layout_ok(desc.shape, desc.stride),
+                    f"{role} needs non-overlapping dense strides with D stride 1 and 16-byte outer pitches; got stride {tuple(desc.stride)}",
                 )
         self.batch_size, self.h_q, self.h_kv = b, h, hk
         self.s_q_max, self.s_k_max = sq, sk
         self.head_dim_qk, self.head_dim_v = d, dv
         self.scale_softmax = d**-0.5 if self.scale_softmax is None else float(self.scale_softmax)
-        require(math.isfinite(self.scale_softmax) and self.scale_softmax > 0, "attn_scale must be finite and positive")
+        require(math.isfinite(self.scale_softmax), "attn_scale must be finite")
+        from cudnn._device import device_info
+
+        diagonal_offset = (sk - sq if self.causal_bottom_right else 0) if self.is_causal else None
+        sms = device_info(resolve_device(self.q_desc.device)).sm_count
+        # the split's dK / dV summation order follows the batch count: a deterministic request keeps one CTA per key tile
+        self.group_splits = 1 if self.deterministic else relay_group_splits(b, hk, sq, sk, d, h // hk, sms, diagonal_offset)
         self._implementation = RELAY
         self._is_supported = True
         return True
@@ -169,9 +178,13 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
         self._prepared = compile_plan(self)
         self._compiled_kernel = self._prepared.artifact
 
-    def scratch_workspace_bytes(self):
+    def relay_workspace(self):
+        """(regions, bytes) of the chain's scratch for the declared problem."""
         self._ensure_support_checked()
-        return relay_workspace_layout(self.batch_size, self.h_q, self.s_q_max, self.head_dim_qk)[1]
+        return relay_workspace_layout(self.batch_size, self.h_q, self.s_q_max, self.head_dim_qk, self.h_kv, self.s_k_max, self.head_dim_v, self.group_splits)
+
+    def scratch_workspace_bytes(self):
+        return self.relay_workspace()[1]
 
     def execute(
         self,

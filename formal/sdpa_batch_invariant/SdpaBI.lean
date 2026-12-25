@@ -2,3 +2,4 @@
 -- SPDX-License-Identifier: Apache-2.0
 import SdpaBI.Attention
 import SdpaBI.Butterfly
+import SdpaBI.Placements

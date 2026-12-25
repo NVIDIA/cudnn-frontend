@@ -10,6 +10,11 @@ validation; tuning a real workload's ranking must not change these contracts.
 
 from unittest.mock import Mock
 
+import itertools
+import re
+from dataclasses import replace
+from types import SimpleNamespace
+
 import pytest
 
 import cudnn
@@ -18,6 +23,8 @@ from cudnn.engines.base import PlanConfig
 from cudnn.engines.heuristics import BACKEND, is_backend_block
 from cudnn.sdpa.fwd import heuristics, placement
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+pytestmark = pytest.mark.cpu_only_test
 
 _FAMILY = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd")
 _SM100 = "sdpa_fwd_prefill_sm100"
@@ -68,6 +75,7 @@ def test_known_default_and_opt_in_rows_are_offered(monkeypatch):
         "sdpa_fwd_sm90_d64_one_wg",
         "sdpa_fwd_sm90_f16_three_wg",
         "sdpa_fwd_sm90_d128_multi_q",
+        "sdpa_fwd_sm90_d192x128_multi_q",
         "sdpa_fwd_prefill_sm100_fp8",
         "sdpa_fwd_prefill_sm107_fp8",
         "sdpa_fwd_prefill_sm107_mxfp8",
@@ -161,6 +169,26 @@ def test_a_trail_only_row_leads_where_a_generated_entry_says_so(monkeypatch, ent
     plans = heuristics.propose("A", facts, {name: _OFFERED[name]})
     assert plans == (ours + [BACKEND] if entry == "always" else [BACKEND, LAST_RESORT] + ours)
     assert placement.place(spec, facts) == (placement.LEAD if entry == "always" else placement.TRAIL)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)], ids=lambda d: f"d{d[0]}x{d[1]}")
+def test_dense_override_graphs_put_every_frost_plan_ahead_of_the_backend(monkeypatch, cc, dims):
+    """Correctness, not timing: on these parts every FROST plan of a dense causal override-enabled half graph, the
+    trail-only rows included, ranks ahead of the backend's block, whatever a table entry or hand rule says of the shape."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    facts = _facts(b=1, h_q=16, h_kv=16, s_q=65536, s_kv=65536, d_qk=dims[0], d_v=dims[1], device_cc=cc, shape_overrides=True, causal=True)
+    for spec in ENGINE_SPECS:
+        assert placement.place(spec, facts) == placement.LEAD, spec.name
+    monkeypatch.setattr(placement_table, "lookup", Mock(return_value=False))
+    ours = [PlanConfig(_OFFERED[_SM100], object()), PlanConfig(_OFFERED["sdpa_fwd_prefill_sm80_later_parts"], object())]
+    monkeypatch.setattr(heuristics, "recommend", Mock(return_value=ours))
+    assert heuristics.propose("A", facts, _OFFERED) == ours + [BACKEND]
+    for outside in (dict(shape_overrides=False), dict(device_cc=(9, 0)), dict(thd=True), dict(has_paged_kv=True, page_size=16), dict(causal=False)):
+        assert not placement._backend_misreads_dense_overrides(replace(facts, **outside)), outside
 
 
 @pytest.mark.L0
@@ -554,9 +582,9 @@ _FP8_PAGED_DECODE = dict(b=8, h_q=32, h_kv=8, s_q=4, s_kv=16384, causal=True, bo
 
 @pytest.mark.L0
 def test_sm107_fp8_paged_decode_placement_structure():
-    """cc 10.7 per-tensor FP8 decode / MTP over E4M3 page pools: the d128 group-2 batch bound comes from the module, a sink takes the
-    d64 / d128 verdict of the same graph without it, and every other graph feature the A/B did not cover keeps the backend first. This
-    pins the gate's structure, not a measured boundary."""
+    """cc 10.7 per-tensor FP8 decode / MTP over E4M3 page pools: a packed d128 group of 2 leads at any batch, a sink takes the d64 /
+    d128 verdict of the same graph without it, and every other graph feature the A/B did not cover keeps the backend first. This pins
+    the gate's structure, not a measured boundary."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107_fp8")
@@ -565,14 +593,128 @@ def test_sm107_fp8_paged_decode_placement_structure():
     def place(**over):
         return placement.place(spec, _facts(**{**base, **_SM107_FP8_QUANT, "dtype_o": cudnn.data_type.FP8_E4M3, **over}))
 
-    bound = placement.SM107_FP8_PAGED_D128_MAX_UNITS // 8
-    assert [place(b=b, h_q=16) for b in (bound, bound + 1)] == [placement.LEAD, placement.TRAIL]
+    assert [place(b=b, h_q=16) for b in (1, 64, 1024)] == [placement.LEAD] * 3
     for over in (dict(padded=False), dict(thd=True, max_total_seq_len_q=256), dict(causal=False, bottom_right=False)):
         assert place(b=1, **over) == placement.TRAIL, over
-    for graph in (dict(b=1), dict(b=bound + 1, h_q=16), dict(b=1, d_qk=64, d_v=64, window_left=128), dict(b=1, h_q=40)):
+    for graph in (dict(b=1), dict(b=1024, h_q=16), dict(b=1, d_qk=64, d_v=64, window_left=128), dict(b=1, h_q=40)):
         assert place(**graph, has_sink=True) == place(**graph), graph
     assert place(b=1, d_qk=256, d_v=256, h_q=40, has_sink=True) == placement.TRAIL
     assert place(b=1, s_q=placement.DECODE_SHAPED_MAX_S_Q + 1) == placement.TRAIL
+
+
+@pytest.mark.L0
+def test_sm107_fp8_paged_d128_q1_placement_structure():
+    """cc 10.7 per-tensor FP8 paged d128 single-row decode: a packed group up to the module's bound leads at any cache length, unit
+    count and window; MHA and wider groups keep the backend; a sink takes the verdict of the same graph without it. This pins the
+    gate's structure, not a measured boundary."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107_fp8")
+    sms = 208
+    base = dict(_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, d_qk=128, d_v=128, device_cc=(10, 7), s_q=1, causal=False, bottom_right=False)
+    hi = placement.SM107_FP8_PAGED_D128_MAX_GROUP
+
+    def place(units, s_kv, group=hi, **over):
+        graph = {**base, "device_sm_count": sms, "b": units, "h_kv": 1, "h_q": group, "s_kv": s_kv}
+        return placement.place(spec, _facts(**{**graph, **over}))
+
+    L, T = placement.LEAD, placement.TRAIL
+    for group in (2, 5, hi):
+        for units, s_kv in ((1, 1024), (sms - 1, 1024), (sms, 4096), (4 * sms, 65536)):
+            assert place(units, s_kv, group=group) == L, (group, units, s_kv)
+            assert place(units, s_kv, group=group, window_left=511) == L, (group, units, s_kv)
+    assert [place(sms - 1, 4096, group=g) for g in (1, 2 * hi)] == [T, T]
+    for units, s_kv in ((sms - 1, 1024), (1, 65536)):
+        assert place(units, s_kv, has_sink=True) == place(units, s_kv), (units, s_kv)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("name,cc", [("sdpa_fwd_prefill_sm100_fp8", (10, 0)), ("sdpa_fwd_prefill_sm100_fp8", (10, 3)), ("sdpa_fwd_prefill_sm107_fp8", (10, 7))])
+def test_fp8_decode_half_o_takes_the_e4m3_o_verdict(name, cc):
+    """SM10x per-tensor FP8 decode / MTP: a BF16 or FP16 O (what FlashInfer and vLLM bind) takes the verdict of the same graph
+    with E4M3 O, and some of those graphs lead."""
+    import itertools
+
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == name)
+    sms = 216 if cc == (10, 7) else 148
+    heads = [(64, 64, True, None), (64, 64, True, 128), (64, 64, False, 128), (128, 128, False, None), (128, 128, False, 128), (256, 256, False, None)]
+    if cc != (10, 7):
+        # cc 10.7 keeps its own E4M3-O rule for dense D192 x 128 (study sm107_fp8_d192_decode_20261118)
+        heads += [(192, 128, False, None), (512, 512, False, None)]
+    layouts = {"paged": dict(has_paged_kv=True, page_size=16), "dense": dict(padded=False), "dense_padded": dict(padded=True)}
+    verdicts = {}
+    for (d_qk, d_v, sink, window), layout in itertools.product(heads, layouts):
+        for s_q, b in itertools.product((1, 2, 4, 8, 16), (1, 4, 64)):
+            graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": cc, "device_sm_count": sms, "d_qk": d_qk, "d_v": d_v, "has_sink": sink}
+            graph.update({"s_q": s_q, "b": b, "window_left": window, "has_paged_kv": False, "page_size": 0, **layouts[layout]})
+            e4m3 = placement.place(spec, _facts(**{**graph, "dtype_o": cudnn.data_type.FP8_E4M3}))
+            half = [placement.place(spec, _facts(**{**graph, "dtype_o": o})) for o in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)]
+            if cc != (10, 7) and (d_qk, sink, layout, s_q) == (128, False, "paged", 1):
+                # cc 10.0 / 10.3 paged d128 s_q == 1 keeps a bound per O dtype, with or without a window
+                assert half[0] == half[1], graph
+            else:
+                assert half == [e4m3, e4m3], graph
+            verdicts.setdefault((d_qk, layout), []).append(e4m3)
+    assert placement.LEAD in verdicts[(128, "paged")]
+    if cc != (10, 7):
+        assert placement.LEAD in verdicts[(192, "dense")], "the dense unpadded D192 x 128 gap class must be exercised"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)])
+def test_sm100_fp8_windowed_d64_sink_decode_leads_at_any_batch(cc):
+    """The SM100 per-tensor FP8 row leads a windowed d64 sink decode / MTP graph at any batch: every S_q on cc 10.0 / 10.3,
+    one query row elsewhere; the full cache below the KV-unit floor keeps the backend unsplit."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100_fp8")
+    base = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": cc, "device_sm_count": 148, "d_qk": 64, "d_v": 64, "has_sink": True}
+    for b, h_kv in ((1, 2), (3, 8), (1, 8)):
+        assert b * h_kv < placement.SM100_FP8_SINK_DECODE_MIN_KV_UNITS
+        graph = {**base, "b": b, "h_q": 8 * h_kv, "h_kv": h_kv, "window_left": 255}
+        assert placement.place(spec, _facts(**{**graph, "s_q": 1, "causal": False, "bottom_right": False})) == placement.LEAD
+        for s_q in (2, 4, 16):
+            expected = placement.LEAD if cc != (10, 7) else placement.TRAIL
+            assert placement.place(spec, _facts(**{**graph, "s_q": s_q})) == expected, (b, h_kv, s_q)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_sm100_fp8_paged_d128_q1_unit_cap_per_o_dtype(cc):
+    """cc 10.0 / 10.3 paged d128 decode at s_q == 1 over a long cache: a packed graph at its O dtype's KV-unit cap leads and one more
+    request past it keeps the backend; an FP16 O takes the BF16 verdict. A row without a cap is covered below."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100_fp8")
+    h_kv = 8
+    for o, half in ((cudnn.data_type.FP8_E4M3, False), (cudnn.data_type.BFLOAT16, True)):
+        max_units = placement.SM100_FP8_PAGED_D128_Q1[(cc, o.name)]
+        if max_units is None:
+            continue
+        b = max_units // h_kv
+        graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": cc, "device_sm_count": 148, "s_q": 1, "h_kv": h_kv, "s_kv": 65536}
+        for b_, want in ((b, placement.LEAD), (b + 1, placement.TRAIL)):
+            dtypes = (o, cudnn.data_type.HALF) if half else (o,)
+            for dtype_o in dtypes:
+                assert placement.place(spec, _facts(**{**graph, "b": b_, "dtype_o": dtype_o})) == want, (cc, dtype_o, b_)
+
+
+@pytest.mark.L0
+def test_sm100_fp8_paged_d128_q1_half_o_has_no_unit_cap():
+    """A cc 10.0 / 10.3 half-O graph at s_q == 1 leads at any unit count for every packed group; an FP8 O keeps its cap."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100_fp8")
+    graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": (10, 0), "device_sm_count": 148, "s_q": 1, "h_kv": 4, "s_kv": 4096}
+    past = {**graph, "b": 1024}
+    for cc in ((10, 0), (10, 3)):
+        for dtype_o in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF):
+            for h_q in (8, 32, 64):
+                assert placement.place(spec, _facts(**{**past, "h_q": h_q, "dtype_o": dtype_o, "device_cc": cc})) == placement.LEAD
+    fp8_cap = placement.SM100_FP8_PAGED_D128_Q1[((10, 0), "FP8_E4M3")]
+    assert placement.place(spec, _facts(**{**graph, "b": fp8_cap // 4 + 1, "h_q": 64, "dtype_o": cudnn.data_type.FP8_E4M3})) == placement.TRAIL
 
 
 @pytest.mark.L0
@@ -668,10 +810,439 @@ def test_sm120_fp8_paged_decode_placement_structure():
 
 
 @pytest.mark.L0
+def test_sm120_fp8_paged_thd_placement_structure():
+    """cc 12.0 per-tensor FP8 THD queries over E4M3 page pools lead under the bottom-right diagonal at every measured head dim;
+    every mask, feature or dtype the ledger did not cover keeps the backend first."""
+    thd = dict(b=8, h_q=32, h_kv=8, s_q=1024, s_kv=2048, causal=True, bottom_right=True, has_paged_kv=True, thd=True, page_size=16)
+    thd["dtype_o"] = cudnn.data_type.FP8_E4M3
+    for d in placement.SM120_FP8_PAGED_THD_HEAD_DIMS:
+        for h_q, h_kv in ((32, 8), (32, 32), (64, 8)):
+            assert _place_sm120(_SM120_FP8, **{**thd, "d_qk": d, "d_v": d, "h_q": h_q, "h_kv": h_kv}) == placement.LEAD, (d, h_q)
+    for over in (
+        dict(causal=False, bottom_right=False),
+        dict(bottom_right=False),
+        dict(window_left=511),
+        dict(has_sink=True),
+        dict(right_band_widening=True, right_bound=16),
+        dict(d_qk=192, d_v=128),
+        dict(d_qk=96, d_v=96),
+        dict(dtype_o=cudnn.data_type.BFLOAT16),
+        dict(dtype=cudnn.data_type.FP8_E5M2),
+        dict(has_epilogue_gate=True),
+        dict(has_paged_kv=False),
+        dict(s_q=placement.SM120_FP8_PAGED_THD_MIN_S_Q - 1),
+        dict(s_kv=placement.SM120_FP8_PAGED_THD_MIN_KV - 1),
+        dict(page_size=128),
+    ):
+        assert _place_sm120(_SM120_FP8, **{**thd, **over}) == placement.TRAIL, over
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("over", [dict(), dict(d_qk=64, d_v=64, s_q=512, s_kv=512, causal=False), dict(s_q=1, causal=False), dict(device_cc=(12, 1))])
 def test_sm120_mxfp8_placement_leads_everywhere(over):
     """The backend has no MXFP8 SDPA on cc 12.x, so the row leads every graph it admits."""
     assert _place_sm120("sdpa_fwd_prefill_sm120_mxfp8", **{"is_fp8": False, "is_mxfp8": True, **over}) == placement.LEAD
+
+
+@pytest.mark.L0
+def test_sm120_paged_thd_half_placement_properties():
+    """SM120 THD queries over paged K/V on the half general tile. Decode rows lead only packed, unmasked and within the small-launch
+    bound, and a bigger batch never turns their trail into a lead; short queries lead only unmasked, and at D128
+    only packed or as a launch small enough to split KV; a bigger batch never turns their trail into a lead; a smaller GPU never
+    turns a trail into a lead; and a backend engine measured fast never makes FROST lead where a slower one trails."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+    fast = next(iter(placement.SM120_PAGED_THD_FAST_BACKEND_ENGINES))
+    short = placement.SM120_PAGED_THD_SHORT_Q
+    paged = dict(thd=True, has_paged_kv=True, page_size=16, device_cc=(12, 0), dtype=cudnn.data_type.BFLOAT16)
+    lengths = (1, 2, 4, 16, 128, 129, 256, 512, 2048, 8192)
+    batches = (1, 2, 8, 32)
+
+    def at(engine, sms=188, **over):
+        facts = _facts(**{**paged, **over, "device_sm_count": sms, "backend_lead_engine": engine})
+        return placement.place(spec, facts) == placement.LEAD
+
+    for (h_q, h_kv), s_kv, d, window, sink in itertools.product(((8, 1), (32, 4), (64, 8)), (8192, 131072), (64, 128), (None, 127), (False, True)):
+        for engine, q in itertools.product((None, 8, fast), lengths):
+            row = [at(engine, s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, window_left=window, has_sink=sink) for b in batches]
+            where = f"h{h_q}/{h_kv} kv{s_kv} d{d} window {window} sink {sink} q{q} behind {engine}"
+            if q == 1:
+                for b, lead in zip(batches, row):
+                    small = b * h_kv <= placement.SM120_PAGED_THD_SQ1_MAX_UNITS.get(d, 0)
+                    assert not lead or (h_q > h_kv and window is None and not sink and small), f"{where} b{b}: a decode row leads"
+                assert row == sorted(row, reverse=True), f"{where}: a bigger batch turns a decode trail into a lead"
+            if q <= short:
+                packed_d128 = q <= placement.SM120_PAGED_THD_PACK_WIDE_MAX_SQ and h_q // h_kv >= placement.SM120_PAGED_THD_PACK_WIDE_MIN_GROUP
+                assert not any(row) or (window is None and not sink), f"{where}: a masked short query leads"
+                for b, lead in zip(batches, row):
+                    split = b * h_q * -(-q // placement.SM120_PAGED_THD_Q_TILE) < placement.SM120_PAGED_THD_SPLIT_MAX_UNITS
+                    assert not lead or d <= placement.SM120_PAGED_THD_NARROW_HEAD or packed_d128 or split, f"{where} b{b}: leads"
+                if q > placement.SM120_PAGED_THD_PACK_MAX_SQ:
+                    assert row == sorted(row, reverse=True), f"{where}: a bigger batch turns a trail into a lead"
+            for b, lead in zip(batches, row):
+                cell = dict(s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, window_left=window, has_sink=sink)
+                assert not lead or at(engine, sms=376, **cell), f"{where} b{b}: a bigger GPU trails"
+                if engine == fast:
+                    assert not lead or at(8, **cell), f"{where} b{b}: a fast backend lead engine hands FROST the lead"
+
+
+@pytest.mark.L0
+def test_sm120_paged_thd_packed_placement_properties():
+    """SM120 short GQA THD queries over paged K/V that lead on the packed general tile: only plain D64 / D128 graphs. A launch too
+    small to fill the GPU splits KV and leads; a filled D128 launch leads only at the shorter queries and larger groups, and once
+    a filled launch leads, a bigger batch, a longer cache or a bigger GPU keeps it leading; MHA leads no filled D128 cell."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+    paged = dict(thd=True, has_paged_kv=True, page_size=16, device_cc=(12, 0), dtype=cudnn.data_type.BFLOAT16)
+    batches = (1, 2, 4, 8, 16, 32, 64)
+
+    def lead(sms=188, **over):
+        return placement.place(spec, _facts(**{**paged, **over, "device_sm_count": sms})) == placement.LEAD
+
+    for (h_q, h_kv), d, q, s_kv in itertools.product(((16, 8), (32, 8), (64, 4), (64, 16), (128, 8)), (64, 128), (2, 16, 32, 48, 64), (512, 65536)):
+        group = h_q // h_kv
+        for window, sink in ((None, False), (127, False), (None, True)):
+            row = [lead(s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, window_left=window, has_sink=sink) for b in batches]
+            where = f"h{h_q}/{h_kv} d{d} q{q} kv{s_kv} window {window} sink {sink}"
+            if window is not None or sink:
+                assert not any(row), f"{where}: a masked short query leads"
+                continue
+            units = [b * h_kv * -(-q * group // placement.SM120_PAGED_THD_Q_TILE) for b in batches]
+            filled = [led for led, u in zip(row, units) if u >= placement.SM120_PAGED_THD_SPLIT_MAX_UNITS]
+            if d == 128:
+                wide = q <= placement.SM120_PAGED_THD_PACK_WIDE_MAX_SQ and group >= placement.SM120_PAGED_THD_PACK_WIDE_MIN_GROUP
+                assert not any(filled) or wide, f"{where}: D128 leads a filled launch outside the packed band"
+            assert filled == sorted(filled), f"{where}: a bigger batch turns a filled packed lead into a trail"
+            if d == 64 or s_kv >= placement.SM120_PAGED_THD_SPLIT_WIDE_MIN_KV:
+                assert all(led for led, u in zip(row, units) if u < placement.SM120_PAGED_THD_SPLIT_MAX_UNITS), f"{where}: a split launch trails"
+            for b, led in zip(batches, row):
+                cell = dict(s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d)
+                assert not led or lead(sms=376, **cell), f"{where} b{b}: a bigger GPU trails"
+                if led and s_kv == 512:
+                    assert lead(**{**cell, "s_kv": 65536}), f"{where} b{b}: a longer cache trails"
+    for (h_q, h_kv), q, b in itertools.product(((129, 1), (192, 1), (512, 2)), (2, 16, 32), batches):
+        assert not lead(s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=2048, d_qk=128, d_v=128), f"h{h_q}/{h_kv} q{q} b{b}: leads with no packed plan"
+    big = dict(s_q=16, b=64, h_kv=8, s_kv=4096)
+    assert not lead(h_q=8, d_qk=128, d_v=128, **big), "MHA leads a packed D128 cell"
+    assert lead(h_q=32, d_qk=128, d_v=128, **big) and lead(h_q=64, d_qk=64, d_v=64, **big), "no packed lead at all"
+    # Below SM120_PAGED_THD_SHORT_MIN_KV keys no KV split leads, so a lead here could only come from the decode-tile rule.
+    mtp = dict(s_q=2, b=2, h_q=64, h_kv=8, s_kv=placement.SM120_PAGED_THD_SHORT_MIN_KV // 2, d_qk=128, d_v=128, causal=True, bottom_right=True)
+    assert not lead(**mtp), "a THD multi-token D128 graph leads on the decode-tile rule (the decode tile is dense-only)"
+    short_cache = dict(s_q=16, b=1, h_q=16, h_kv=8, d_qk=64, d_v=64)
+    assert lead(s_kv=placement.SM120_PAGED_THD_SHORT_MIN_KV, **short_cache) and not lead(s_kv=placement.SM120_PAGED_THD_SHORT_MIN_KV - 1, **short_cache)
+    # Padded (per-sequence) Stats have no THD split, so a launch that leads only on the split stays with the backend.
+    for split_only in (dict(s_q=16, b=1, h_q=16, h_kv=8), dict(s_q=8, b=8, h_q=1, h_kv=1)):  # packed GQA, unpacked MHA
+        split_only.update(s_kv=4096, d_qk=128, d_v=128)
+        assert lead(**split_only) and not lead(stats_t=SimpleNamespace(ragged_offset=None), **split_only), f"{split_only}: padded Stats lead"
+        assert lead(stats_t=SimpleNamespace(ragged_offset=object()), **split_only), f"{split_only}: ragged Stats lose the split lead"
+
+
+@pytest.mark.L0
+def test_sm100_paged_d192x128_short_prefill_trails_only_a_fast_backend_engine(monkeypatch):
+    """B200 paged d192 x 128 GQA context at the shortest query length its entries lead from: behind a backend engine in
+    SM100_PAGED_D192X128_FAST_BACKEND_ENGINES, on a backend that runs it, the d192 body trails once its 128-row query tiles
+    overflow one wave, and leads below it. Behind any other engine, on an older backend, on B300, or at a longer query, the
+    table decides as before; a bigger launch never turns a trail back into a lead."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    since = placement.SM100_PAGED_D192X128_FAST_BACKEND_SINCE
+    version = [since]
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: version[0])
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.SM100_PAGED_D192X128_FAST_BACKEND_ENGINES))
+    q = placement.SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q
+    paged = dict(has_paged_kv=True, page_size=16, thd=True, padded=True, d_qk=192, d_v=128, h_kv=8, s_kv=16384)
+
+    def lead(engine=fast, cc=(10, 0), s_q=q, **over):
+        facts = _facts(**{**paged, "device_cc": cc, "s_q": s_q, "backend_lead_engine": engine, **over})
+        return placement.place(spec, facts) == placement.LEAD
+
+    heads = (16, 32, 64, 96, 128, 256, 512)
+    row = [lead(h_q=h) for h in heads]
+    assert row == sorted(row, reverse=True), "a bigger launch turns a trail back into a lead"
+    assert row[0] and not row[-1]
+    for h in heads:
+        assert lead(h_q=h, engine=fast + 1) and lead(h_q=h, engine=None), f"{h} heads: trails behind an engine the gate does not name"
+        assert lead(h_q=h, cc=(10, 3)), f"{h} heads: B300 trails"
+        version[0] = since - 1
+        assert lead(h_q=h), f"{h} heads: trails on a backend that ranks the engine first but does not run it"
+        version[0] = since
+        assert lead(h_q=h, s_q=2 * q), f"{h} heads: a longer query trails"
+        assert lead(h_q=h, device_sm_count=2 * 148) or not lead(h_q=h), f"{h} heads: a bigger GPU trails where a smaller one leads"
+
+
+@pytest.mark.L0
+def test_sm120_paged_dense_q_placement_properties():
+    """SM120 dense (padded, non-THD) queries over paged half K/V past the decode tile. Every measured head dim leads somewhere, D128
+    short queries never lead, inputs, masks, pages, caches and widths outside the measured domain trail, more batch or a smaller GPU
+    never turns a trail into a lead, and the lead ends where the 64-row query tiles outgrow one wave."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+    bf16 = cudnn.data_type.BFLOAT16
+    paged = dict(has_paged_kv=True, padded=True, page_size=64, device_cc=(12, 0), device_sm_count=188, dtype=bf16, kv_dtype=bf16)
+
+    def at(**over):
+        return placement.place(spec, _facts(**{**paged, **over})) == placement.LEAD
+
+    shapes = [
+        dict(b=b, h_q=hq, h_kv=hk, s_q=q, s_kv=kv)
+        for b, (hq, hk), q, kv in itertools.product((1, 8), ((32, 8), (64, 8), (32, 32), (8, 1)), (64, 256, 1024, 4096), (4096, 32768))
+        if kv >= q
+    ]
+    for d in placement.SM120_PAGED_DENSE_Q_HEAD_DIMS:
+        assert any(at(d_qk=d, d_v=d, **s) for s in shapes), f"d{d} never leads"
+    short = placement.SM120_PAGED_DENSE_Q_D128_MIN_S_Q - 1
+    assert not any(at(**{**s, "s_q": min(s["s_q"], short)}) for s in shapes), "a short d128 query leads"
+    led = [s for s in shapes if at(d_qk=64, d_v=64, **s)]
+    outside = (
+        dict(kv_dtype=cudnn.data_type.FP8_E4M3),
+        dict(kv_dtype=cudnn.data_type.FP8_E5M2),
+        dict(kv_dtype=None),
+        dict(bottom_right=False),
+        dict(causal=False, bottom_right=False),
+        dict(window_left=127),
+        dict(has_sink=True),
+        dict(page_size=128),
+        dict(s_kv=placement.SM120_PAGED_DENSE_Q_MIN_KV - 1),
+        dict(s_kv=placement.SM120_PAGED_DENSE_Q_MAX_KV + 1),
+        dict(d_qk=96, d_v=96),
+        dict(d_qk=128, d_v=64),
+    )
+    for s, over in itertools.product(led, outside):
+        if over == dict(bottom_right=False) and s["s_q"] == s["s_kv"]:
+            continue  # a square causal mask is the same at either corner
+        if "s_kv" in over and over["s_kv"] < s["s_q"]:
+            continue
+        assert not at(**{"d_qk": 64, "d_v": 64, **s, **over}), (s, over)
+    for d, s in itertools.product(placement.SM120_PAGED_DENSE_Q_HEAD_DIMS, shapes):
+        if not at(d_qk=d, d_v=d, **s):
+            assert not at(d_qk=d, d_v=d, **{**s, "b": 2 * s["b"]}), f"d{d} {s}: more batch leads"
+            assert not at(d_qk=d, d_v=d, device_sm_count=94, **s), f"d{d} {s}: a smaller GPU leads"
+    # 2 * 32 query heads * two 64-row tiles = 128 tiles: one wave on 128 SMs, two on 127.
+    edge = dict(d_qk=64, d_v=64, b=2, h_q=32, h_kv=8, s_q=128, s_kv=4096, page_size=32)
+    assert at(device_sm_count=128, **edge) and not at(device_sm_count=127, **edge)
+
+
+def _sm120_dense_q(**over):
+    """SM120 padded-Q half (bf16 unless ``dtype`` says) prefill over paged K/V, with the Q / O operands the row's plan admission reads."""
+    kw = dict(b=2, h_q=32, h_kv=8, s_q=512, s_kv=4096, d_qk=64, d_v=64, has_paged_kv=True, padded=True, page_size=32)
+    kw.update(device_cc=(12, 0), device_sm_count=188, dtype=cudnn.data_type.BFLOAT16, kv_dtype=cudnn.data_type.BFLOAT16)
+    kw.update(over)
+    b, h, s = kw["b"], kw["h_q"], kw["s_q"]
+    for name, d in (("q_t", kw["d_qk"]), ("o_t", kw["d_v"])):
+        kw.setdefault(
+            name,
+            SimpleNamespace(get_dim=lambda d=d: (b, h, s, d), get_stride=lambda d=d: (s * h * d, d, h * d, 1), get_data_type=lambda t=kw["dtype"]: t),
+        )
+    return _facts(**kw)
+
+
+@pytest.mark.L0
+def test_sm120_dense_q_class_follows_the_planned_launch(monkeypatch):
+    """SM120 dense-query paged prefill keys on the first FROST plan's query tile and packing (`heuristics.planned_launch`), so
+    a different plan re-keys the graph; outside the shipped range (heads, pages, caches, the timed part's SM count, padded Q, D128 below
+    its query floor) it keeps the shape's class. f16 runs the bf16 plan and borrows the verdict of the classes its transfer study timed."""
+    from cudnn.sdpa import placement_table as pt
+
+    for over in (dict(), dict(h_kv=32), dict(b=16, s_q=4096, s_kv=8192), dict(h_q=40, h_kv=8, b=4), dict(d_qk=128, d_v=128)):
+        f = _sm120_dense_q(**over)
+        launch = heuristics.planned_launch(f)
+        assert launch is not None and launch.tile_m in (64, 128), over
+        group = ("mha" if f.h_q == f.h_kv else "gqa") + f"_m{launch.tile_m}" + ("p" if launch.pack_g > 1 else "")
+        assert pt.class_key(_SM120, f)[8] == group, over
+    for over in (
+        dict(device_sm_count=170),
+        dict(page_size=128),
+        dict(s_kv=65536 + 128),
+        dict(s_q=16),
+        dict(d_qk=128, d_v=128, s_q=placement.SM120_PAGED_DENSE_Q_D128_MIN_S_Q - 1),
+        dict(window_left=1023),
+    ):
+        assert not re.fullmatch(r"(gqa|mha)_m\d+p?", pt.class_key(_SM120, _sm120_dense_q(**over))[8] or ""), over
+    half, borrowed = cudnn.data_type.HALF, 0
+    lent = pt.DTYPE_TRANSFERS[(_SM120, "f16")][1]
+    for over in (dict(), dict(h_kv=32), dict(b=16, s_q=4096, s_kv=8192), dict(d_qk=128, d_v=128, s_q=1024), dict(d_qk=128, d_v=128, b=8, s_q=512)):
+        bf, f16 = _sm120_dense_q(**over), _sm120_dense_q(dtype=half, kv_dtype=half, **over)
+        assert heuristics.planned_launch(f16)[1:] == heuristics.planned_launch(bf)[1:], over
+        kb, kf = pt.class_key(_SM120, bf), pt.class_key(_SM120, f16)
+        assert kf[2] == "f16" and kf[:2] + kf[3:] == kb[:2] + kb[3:], over
+        entry = pt.matched_entry(_SM120, bf)
+        lends = entry is not None and entry.study in lent
+        assert pt.lookup(_SM120, f16) == (pt.lookup(_SM120, bf) if lends else None), over
+        borrowed += lends
+    assert borrowed, "no f16 case borrowed a bf16 entry"
+    first = heuristics.recommend
+    for tile_m, pack in ((64, False), (128, False), (128, True)):
+        flip = lambda kind, facts, offered, t=tile_m, p=pack: [
+            PlanConfig(x.engine_id, replace(x.knobs, tile_m=t, pack_gqa=p)) for x in first(kind, facts, offered)[:1]
+        ]
+        monkeypatch.setattr(heuristics, "recommend", flip)
+        assert pt.class_key(_SM120, _sm120_dense_q())[8] == f"gqa_m{tile_m}" + ("p" if pack else ""), (tile_m, pack)
+
+
+@pytest.mark.L0
+def test_sm120_planned_launch_counts_the_kernel_grid():
+    """`planned_launch` counts the CTAs the SM120 half body launches: ceil(S_q / query rows per tile) tiles for each batch and
+    head on the head axis (H_q / pack width when packed, which is a part of the group when the group overflows the tile), times the
+    KV split; waves divide by the part's SMs."""
+    packed = partial = 0
+    wide = dict(b=1, h_q=128, h_kv=1, s_q=1, s_kv=131072, d_qk=512, d_v=512, has_paged_kv=False, padded=False)  # G overflows the tile
+    for over in (dict(), dict(d_qk=128, d_v=128, s_q=1024), dict(h_kv=32, s_q=96), dict(b=8, h_q=64, h_kv=8, s_q=2048, s_kv=16384), dict(b=1, s_q=16), wide):
+        f = _sm120_dense_q(**over)
+        launch = heuristics.planned_launch(f)
+        rows = launch.tile_m // launch.pack_g
+        assert rows >= 1 and f.h_q % launch.pack_g == 0, over
+        assert launch.ctas == -(-f.s_q // rows) * f.b * (f.h_q // launch.pack_g) * launch.split_kv, over
+        assert launch.waves == launch.ctas / f.device_sm_count, over
+        packed += launch.pack_g > 1
+        partial += 1 < launch.pack_g < f.h_q // f.h_kv
+    assert packed and partial, "no packed or partially packed plan exercised"
+
+
+@pytest.mark.L0
+def test_sm120_dense_q_placement_reads_the_proposed_plan(monkeypatch):
+    """`propose` hands its own first plan to placement: the class key reads that launch rather than running `recommend` again,
+    the verdict is the table entry of the plan's class, and a later proposal of another kind leaves the default lookup alone."""
+    from cudnn.sdpa import placement_table as pt
+
+    calls = []
+    first = heuristics.recommend
+
+    def counted(kind, facts, offered):
+        calls.append(kind)
+        return first(kind, facts, offered)
+
+    monkeypatch.setattr(heuristics, "recommend", counted)
+    for over in (dict(), dict(h_kv=32, s_q=96), dict(b=16, s_q=4096, s_kv=8192), dict(b=1, s_q=32), dict(b=2, h_q=64, h_kv=8, s_q=1024)):
+        f = _sm120_dense_q(**over)
+        calls.clear()
+        plans = heuristics.propose("A", f, _OFFERED)
+        assert calls == ["A"], over
+        assert pt.class_key(_SM120, f)[8].split("_")[-1].startswith("m"), over
+        frost_first = not is_backend_block(plans[0])
+        measured = pt.lookup(_SM120, f)
+        assert measured is not None and frost_first == measured, over
+        # Another kind's proposal does not leave its plan behind for the default lookup of the same graph.
+        heuristics.propose("FALLBACK", f, _OFFERED)
+        assert pt.lookup(_SM120, f) == measured and pt.class_key(_SM120, f) == pt.class_key(_SM120, replace(f)), over
+
+
+@pytest.mark.L0
+def test_sm120_paged_thd_wide_placement_properties():
+    """SM120 THD queries over paged K/V past D128. Decode and 16-row queries trail, and short queries trail a band, a sink and a
+    short cache; more batch or a longer band never turns a lead into a trail, nor does a smaller GPU; D_v < D_qk under a short band
+    or with a half-empty last tile of two to eight trails; V wider than a QK past D64 trails short queries; dense queries over the
+    same pages trail; and every width leads somewhere. D_v < D_qk queries one 64-row tile holds lead plain, sink and wide-band launches within one
+    wave of units under the bottom-right diagonal instead (masked ones only over the measured caches, pages and tile counts) (other masks, unmeasured padded widths and padded Stats trail), so there more batch or a smaller GPU only turns a lead into
+    a trail."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+    paged = dict(has_paged_kv=True, page_size=16, device_cc=(12, 0), dtype=cudnn.data_type.BFLOAT16, h_q=32, h_kv=4)
+    batches = (1, 2, 8, 32)
+    bands = (127, 511, 1023, None)
+    # Masks the short D_v < D_qk study did not measure (it ran bottom-right causal only): top-left causal, mask-free, and a widened
+    # right band at either corner.
+    unmeasured = (
+        dict(bottom_right=False),
+        dict(causal=False, bottom_right=False),
+        dict(causal=False, bottom_right=True, right_band_widening=True),
+        dict(causal=False, bottom_right=False, right_band_widening=True),
+    )
+
+    def at(sms=188, thd=True, **over):
+        facts = _facts(**{**paged, **over, "thd": thd, "device_sm_count": sms, "backend_lead_engine": 8})
+        return placement.place(spec, facts) == placement.LEAD
+
+    widths = ((192, 128), (192, 192), (256, 128), (256, 256), (64, 192), (64, 256), (128, 192), (128, 256))
+    for (d_qk, d_v), s_kv in itertools.product(widths, (512, 8192, 131072)):
+        led = False
+        for q in (1, 16, placement.SM120_PAGED_THD_WIDE_MIN_SQ, 128, 129, 257, 384, 512, 777, 2048, 8192):
+            grid = [[at(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v, window_left=w) for w in bands] for b in batches]
+            where = f"d{d_qk}x{d_v} kv{s_kv} q{q}"
+            led |= any(map(any, grid))
+            m64 = (d_qk, d_v) in placement.SM120_PAGED_THD_WIDE_M64_WIDTHS and 1 < q <= placement.SM120_PAGED_THD_WIDE_M64_SQ
+            if m64:
+                one_wave = [b * paged["h_q"] <= 188 for b in batches]
+                assert [row[-1] for row in grid] == [w and s_kv >= placement.SM120_PAGED_THD_WIDE_SHORT_MIN_KV for w in one_wave], f"{where}: plain lead"
+                for mask in unmeasured:
+                    assert not any(at(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v, **mask) for b in batches), f"{where}: leads under {mask}"
+                # A sink or a band at least SM120_PAGED_THD_WIDE_MIN_WINDOW wide leads the same one wave over a long cache; narrower bands trail.
+                long_cache = placement.SM120_PAGED_THD_WIDE_M64_MASKED_MIN_KV <= s_kv <= placement.SM120_PAGED_THD_WIDE_M64_MASKED_MAX_KV
+                for i, w in enumerate(bands[:-1]):
+                    wide = w + 1 >= placement.SM120_PAGED_THD_WIDE_MIN_WINDOW
+                    assert [row[i] for row in grid] == [o and wide and long_cache for o in one_wave], f"{where}: band {w}"
+                sinks = [at(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v, has_sink=True) for b in batches]
+                assert sinks == [o and long_cache for o in one_wave], f"{where}: sink"
+                if long_cache:
+                    # Unmeasured pages and launches below the measured tile count trail under a mask; plain launches keep leading.
+                    masks = (dict(has_sink=True), dict(window_left=1023))
+                    for page in (8, 128):
+                        assert not any(at(s_q=q, b=1, s_kv=s_kv, d_qk=d_qk, d_v=d_v, page_size=page, **m) for m in masks), f"{where}: page {page}"
+                    few = placement.SM120_PAGED_THD_WIDE_M64_MASKED_MIN_UNITS - 1
+                    edge = dict(s_q=q, b=1, s_kv=s_kv, d_qk=d_qk, d_v=d_v, h_kv=1)
+                    assert not any(at(h_q=few, **edge, **m) for m in masks), f"{where}: {few} tiles lead masked"
+                    assert all(at(h_q=few + 1, **edge, **m) for m in masks), f"{where}: {few + 1} tiles trail masked"
+                    assert at(h_q=few, **edge), f"{where}: {few} tiles trail plain"
+            elif q < placement.SM120_PAGED_THD_WIDE_MIN_SQ:
+                assert not any(map(any, grid)), f"{where}: a decode-shaped query leads"
+            if q <= placement.SM120_PAGED_THD_SHORT_Q and not m64:
+                assert not any(any(row[:-1]) for row in grid), f"{where}: a short query leads under a band"
+                assert not at(s_q=q, b=batches[-1], s_kv=s_kv, d_qk=d_qk, d_v=d_v, has_sink=True), f"{where}: a short query leads with a sink"
+                assert s_kv >= placement.SM120_PAGED_THD_WIDE_SHORT_MIN_KV or not any(map(any, grid)), f"{where}: a short query leads a short cache"
+            if d_v < d_qk and q in (129, 257, 777):
+                assert not any(map(any, grid)), f"{where}: D_v < D_qk leads with a half-empty last tile"
+            if d_v > d_qk > placement.SM120_PAGED_THD_NARROW_HEAD and q < placement.SM120_PAGED_THD_WIDE_V_MIN_SQ:
+                assert not any(map(any, grid)), f"{where}: V wider than QK leads a short query"
+            for row in grid:
+                assert row == sorted(row), f"{where}: a longer band turns a lead into a trail"
+                if d_v < d_qk:
+                    assert not row[0], f"{where}: D_v < D_qk leads under a short band"
+            for col in zip(*grid):
+                assert list(col) == sorted(col, reverse=m64), f"{where}: batch moves the lead the wrong way"
+            for b in batches:
+                cell = dict(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v)
+                if_led, then_led = (at(**cell), at(sms=376, **cell)) if m64 else (at(sms=376, **cell), at(**cell))
+                assert not if_led or then_led, f"{where} b{b}: the GPU size moves the lead the wrong way"
+                assert q <= 16 or not at(thd=False, **cell), f"{where} b{b}: dense queries over paged K/V lead on the prefill body"
+        assert led, f"d{d_qk}x{d_v} kv{s_kv}: never leads"
+    # A padded D_v < D_qk width runs the all-compute body, which the short-query study did not time: it trails where V128 leads.
+    for q, b in itertools.product((8, placement.SM120_PAGED_THD_WIDE_M64_SQ), (1, 2)):
+        short = dict(s_q=q, b=b, s_kv=8192, d_qk=256, h_q=1, h_kv=1)
+        assert at(d_v=128, **short) and not at(d_v=248, **short), f"q{q} b{b}: D256/V248 leads like D256/V128"
+        assert at(d_v=128, stats_t=SimpleNamespace(ragged_offset=object()), **short), f"q{q} b{b}: ragged Stats lose the lead"
+        assert not at(d_v=128, stats_t=SimpleNamespace(ragged_offset=None), **short), f"q{q} b{b}: padded Stats (no split) lead"
+
+
+@pytest.mark.L0
+def test_sm120_paged_thd_d256_packed_plan_leads():
+    """SM120 D256 THD queries over paged K/V lead wherever the D256 tile's first plan packs the GQA group under the bottom-right
+    diagonal, short queries included; an unpacked first plan, one-row queries and a top-left diagonal keep the wide rule."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+    d256 = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm120_d256_all_compute")
+    base = dict(has_paged_kv=True, page_size=16, device_cc=(12, 0), device_sm_count=188, thd=True, d_qk=256, d_v=256, s_kv=8192)
+    base.update(backend_lead_engine=8, stats_t=SimpleNamespace(ragged_offset=object()))
+    seen = set()
+    for (h_q, h_kv), s_q, b in itertools.product(((40, 8), (48, 8), (12, 2)), (1, 8, 16, 32), (1, 8, 32)):
+        for over in ({}, dict(bottom_right=False)):
+            facts = _facts(**{**base, "h_q": h_q, "h_kv": h_kv, "s_q": s_q, "b": b, **over})
+            knobs = heuristics._knob_sets(d256, facts)[0]
+            with heuristics.holding_plan(facts, d256, knobs):
+                packed = heuristics.planned_launch(facts).pack_g > 1
+                lead = placement.place(spec, facts) == placement.LEAD
+            where = (h_q, h_kv, s_q, b, over)
+            if s_q > 1 and not over:
+                seen.add(packed)
+                assert lead == packed or (not packed and s_q >= placement.SM120_PAGED_THD_WIDE_MIN_SQ), where
+            else:
+                assert not lead, where
+    assert seen == {True, False}
 
 
 @pytest.mark.L0
@@ -915,10 +1486,84 @@ def test_sm90_d128_declined_graphs_trail(monkeypatch, over, want):
 
 
 @pytest.mark.L0
+def test_sm90_bounded_thd_lists_the_multi_q_owner_and_leads_loose_declarations_behind_engine_9(monkeypatch):
+    """A THD graph with shape overrides gets the SM90 multi-Q owner listed; it leads once the declared batch reaches the threshold
+    behind the backend engine that pays per declared batch entry, and is monotone in the declared batch."""
+    owner = "sdpa_fwd_sm90_d128_multi_q"
+    offered = {owner: _OFFERED[owner]}
+    graph = dict(h_q=32, h_kv=8, s_q=1024, s_kv=1024, thd=True, padded=True, shape_overrides=True, device_cc=(9, 0), device_sm_count=132)
+    lead_b = placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_B
+
+    def order(b, engine):
+        plans = heuristics.propose("A", _facts(b=b, backend_lead_engine=engine, **graph), offered)
+        assert [p.engine_id for p in plans if not is_backend_block(p)] == [_OFFERED[owner]], plans
+        return is_backend_block(plans[-1])
+
+    monkeypatch.setattr(cudnn, "backend_version", lambda: placement.SM90_THD_OVERRIDE_ENG8_BACKENDS[1])
+    leads = [order(b, 9) for b in (1, lead_b // 2, lead_b - 1, lead_b, 4 * lead_b)]
+    assert leads == sorted(leads) and leads[-1] and not leads[0]
+    assert order(lead_b - 1, 9) is False and order(lead_b, 9) is True
+    assert order(4 * lead_b, 8) is False
+    assert heuristics.propose("A", _facts(b=4 * lead_b, backend_lead_engine=9, **{**graph, "shape_overrides": False}), offered) == []
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("engine", [8, 9])
+def test_sm90_bounded_thd_leads_behind_engine_8_only_on_the_listed_backends(monkeypatch, engine):
+    """Behind engine 8 the multi-Q owner leads bounded THD at every declared batch, only on the backend versions the interim
+    names; elsewhere, and behind engine 9, the declared-batch rule above decides."""
+    owner = "sdpa_fwd_sm90_d128_multi_q"
+    offered = {owner: _OFFERED[owner]}
+    graph = dict(h_q=32, h_kv=8, s_q=1024, s_kv=1024, thd=True, padded=True, shape_overrides=True, device_cc=(9, 0), device_sm_count=132)
+    lo, hi = placement.SM90_THD_OVERRIDE_ENG8_BACKENDS
+    small = placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_B - 1
+
+    def leads(version, b, **over):
+        monkeypatch.setattr(cudnn, "backend_version", lambda: version)
+        plans = heuristics.propose("A", _facts(b=b, backend_lead_engine=engine, **{**graph, **over}), offered)
+        return bool(plans) and is_backend_block(plans[-1])
+
+    inside = [leads(v, b) for v in (lo, hi - 1) for b in (1, small)]
+    assert all(inside) if engine == 8 else not any(inside)
+    assert not any(leads(v, b) for v in (lo - 1, hi) for b in (1, small))
+    assert not leads(lo, 1, shape_overrides=False)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "version, fixed_in, over, want",
+    [
+        pytest.param(92801, None, {}, placement.LEAD, id="guarded-backend-leads"),
+        pytest.param(92801, None, dict(has_score_sum_exp=False), placement.LEAD, id="max-only-leads"),
+        pytest.param(93000, 92900, {}, placement.TRAIL, id="fixed-backend-flips-back"),
+        pytest.param(91900, None, {}, placement.TRAIL, id="before-the-regression"),
+        pytest.param(92801, None, dict(has_score_max=False, has_score_sum_exp=False), placement.TRAIL, id="stats-only-unchanged"),
+    ],
+)
+def test_sm90_ragged_score_graph_leads_only_while_the_backend_plan_is_guarded_off(monkeypatch, version, fixed_in, over, want):
+    """FROST's SM90 body leads a ragged score-output graph exactly while ``backend_guard`` keeps the backend's SM90 plan off it
+    (NVIDIA/cudnn-frontend#3085); the backend leads again once a fixed build is recorded."""
+    from cudnn.sdpa.fwd import backend_guard
+    from cudnn.sdpa.fwd.engines import sm100_legacy_policy_spec
+
+    monkeypatch.setattr(cudnn, "backend_version", lambda: version)
+    monkeypatch.setattr(backend_guard, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", fixed_in)
+    spec = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
+    graph = dict(
+        b=2, h_q=4, h_kv=4, s_q=8192, s_kv=8192, d_qk=192, d_v=128, thd=True, padded=True, has_score_max=True, has_score_sum_exp=True,
+        device_cc=(9, 0), device_sm_count=132,
+    )  # fmt: skip
+    facts = _facts(**{**graph, **over})
+    assert placement.place(spec, facts) == want
+
+
+@pytest.mark.L0
 def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
-    """Study sm90_paged_thd_split_20261130: SM90 paged THD causal graphs on D 64 / 128 / 256 with groups 4 / 8 / 16 pack, take the
-    SM90 split model and lead, except past 64 query rows: D64 trails, D128 leads only up to 128 query rows inside one wave of packed
-    tiles. Other groups keep the unpacked, unsplit plan."""
+    """SM90 paged THD causal graphs on D 64 / 128 / 256 with groups 4 / 8 / 16 pack and take the SM90 split model; a group of up to 16
+    that does not divide the 64-row tile packs whole and splits below 64 query rows, and past that only while the packed launch fits
+    one wave; MHA keeps the unpacked, unsplit plan. Placement properties: queries of up to 64 rows lead whatever the backend; behind a backend engine that
+    runs D256 fast, the D256 verdict is monotone in the share of that engine's launched tile capacity doing useful work (leads below
+    some share, trails above); behind any other backend lead, or none, D256 keeps the packed body."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
 
     row = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
@@ -933,23 +1578,77 @@ def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
     short = f()
     assert heuristics._sm90_paged_thd_packed(row.capabilities, short)
     assert first(short).pack_gqa is True and first(short).split_kv > 1
-    assert placement.place(row, short) == placement.LEAD
-    assert placement.place(row, f(d_qk=256, d_v=256, h_q=32, h_kv=2, s_q=128, max_total_seq_len_q=512)) == placement.LEAD
-    assert placement.place(row, f(d_qk=64, d_v=64, h_q=32, h_kv=8, s_q=128, max_total_seq_len_q=512)) == placement.TRAIL
-    assert placement.place(row, f(s_q=128, max_total_seq_len_q=512)) == placement.LEAD  # 64 packed tiles: under one wave
-    assert placement.place(row, f(h_q=64, h_kv=8, s_q=128, max_total_seq_len_q=512)) == placement.TRAIL  # 512 tiles
-    assert placement.place(row, f(s_q=256, max_total_seq_len_q=1024)) == placement.TRAIL
-    for h_q, h_kv in ((40, 8), (16, 16), (24, 8)):  # groups 5, 1, 3 past decode: outside the packed domain
+    fast = next(iter(placement.SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES))
+    lengths = (16, 32, 64, 65, 96, 128, 160, 192, 256, 512, 2048)
+    by_use = []
+    for (h_q, h_kv), b, s_kv in itertools.product(((8, 2), (16, 4), (32, 4), (32, 2)), (1, 2, 4, 16), (8192, 65536)):
+        for d in (64, 128, 256):
+            for q in lengths:
+                at = lambda engine: placement.place(
+                    row, f(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, s_q=q, max_total_seq_len_q=4 * q, backend_lead_engine=engine)
+                )
+                cell = f"D{d} {h_q}/{h_kv} b{b} {s_kv} keys {q} rows"
+                if q <= 64:
+                    assert all(at(e) == placement.LEAD for e in (None, 8, fast)), f"{cell}: a query of up to 64 rows trails"
+                if d == 256:
+                    assert at(None) == placement.LEAD and at(8) == placement.LEAD, f"{cell}: D256 trails a backend not measured fast"
+                    x = placement._sm90_backend_tile_use(f(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, s_q=q))
+                    by_use.append((x, at(fast) == placement.LEAD, cell))
+    by_use.sort()
+    first_trail = next((i for i, (_, lead, _) in enumerate(by_use) if not lead), len(by_use))
+    assert all(not lead for _, lead, _ in by_use[first_trail:]), [c for _, lead, c in by_use[first_trail:] if lead][:3]
+    # A backend grid of full tiles in (nearly) full waves leaves the packed body nothing to win back.
+    full = [(lead, c) for x, lead, c in by_use if x >= 0.9]
+    assert full and not any(lead for lead, _ in full), [c for lead, c in full if lead][:3]
+    for h_q, h_kv in ((40, 8), (24, 8)):  # groups 5, 3 past decode
         x = f(h_q=h_q, h_kv=h_kv, s_q=32, max_total_seq_len_q=128)
-        assert not heuristics._sm90_paged_thd_packed(row.capabilities, x)
-        assert first(x).pack_gqa is not True and first(x).split_kv in (None, 1)
+        assert heuristics._sm90_paged_thd_packed(row.capabilities, x)
+        assert first(x).pack_gqa is True and first(x).split_kv > 1
+    for b in (1, 2, 4, 8, 16):  # group 3 at 128 rows: 21 tokens per tile, 7 tiles x 8 packed heads x b CTAs before the split
+        x = f(h_q=24, h_kv=8, b=b, s_q=128, max_total_seq_len_q=128 * b)
+        assert heuristics._sm90_paged_thd_packed(row.capabilities, x) == (7 * 8 * b < 132), b
+    mha = f(h_q=16, h_kv=16, s_q=32, max_total_seq_len_q=128)
+    assert not heuristics._sm90_paged_thd_packed(row.capabilities, mha)
+    assert first(mha).pack_gqa is not True and first(mha).split_kv in (None, 1)
+
+
+@pytest.mark.L0
+def test_sm120_paged_thd_split_proposed_and_admitted():
+    """SM120 THD queries over paged K/V: an underfilled short-Q launch on the general tile leads with an admitted split that fills
+    one wave without spilling a tail; a launch already several waves deep, windows and sinks stay unsplit."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch
+    from cudnn.sdpa.fwd.kernels.sm120.half_exact_contract import GENERAL
+
+    row = next(s for s in ENGINE_SPECS if s.name == GENERAL)
+    f = lambda **over: _sm107_paged_facts(
+        **{**dict(b=1, h_q=16, h_kv=16, s_q=8, s_kv=8192, max_total_seq_len_q=8, device_cc=(12, 0), device_sm_count=188), **over}
+    )
+
+    def first(row, x):
+        return next(k for k in heuristics._knob_sets(row, x) if mismatch(row.capabilities, x, k) is None)
+
+    under = (
+        f(),
+        f(d_qk=64, d_v=64),
+        f(causal=False, bottom_right=False),
+        f(h_q=64, h_kv=8, s_q=2, max_total_seq_len_q=2),
+        f(b=3, h_q=24, h_kv=8, s_q=48, max_total_seq_len_q=48, s_kv=3000),  # no power of two fills the wave
+    )
+    for x in under:
+        k = first(row, x)
+        g = x.h_q // x.h_kv if k.pack_gqa else 1
+        ctas = x.b * (x.h_q // g) * -(-x.s_q * g // 128) * (k.split_kv or 1)
+        assert k.split_kv > 1 and ctas <= 188 < 2 * ctas, (x, k)
+    assert (first(row, f(b=64, max_total_seq_len_q=512)).split_kv or 1) == 1  # 1024 unsplit units: past five waves
+    for x in (f(window_left=1024), f(has_sink=True), f(stats_t=SimpleNamespace(ragged_offset=None))):
+        assert first(row, x).split_kv in (None, 1), x
 
 
 @pytest.mark.L0
 def test_sm90_paged_thd_decode_splits_and_places():
     """Study sm90_paged_thd_decode_20261201: SM90 THD-Q paged decode / MTP (S_q <= 16) of any group, causal or mask-free, takes
-    the SM90 split model (packed where the group divides the 64-row tile) and leads ahead of the padded-Q paged table, except
-    single-row graphs of an unpackable group, single-row and unpacked graphs past one wave of unsplit CTAs. One cell per class."""
+    the SM90 split model (packed where the group divides the 64-row tile or packs whole) and leads ahead of the padded-Q paged table, except
+    single-row and unpacked graphs past one wave of unsplit CTAs. One cell per class."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
 
     row = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
@@ -967,8 +1666,11 @@ def test_sm90_paged_thd_decode_splits_and_places():
     mha = f(h_q=16, h_kv=16, s_q=4, max_total_seq_len_q=4)
     assert first(mha).pack_gqa is not True and first(mha).split_kv > 1
     assert placement.place(row, mha) == placement.LEAD
-    assert placement.place(row, f(h_q=40, h_kv=8, s_q=4, max_total_seq_len_q=4)) == placement.LEAD  # group 5 MTP, unpacked
-    assert placement.place(row, f(h_q=40, h_kv=8)) == placement.TRAIL  # group 5 single row
+    g5_mtp = f(h_q=40, h_kv=8, s_q=4, max_total_seq_len_q=4)  # group 5 MTP: the three-WG body packs it whole
+    assert heuristics._sm90_paged_thd_packed(row.capabilities, g5_mtp) and first(g5_mtp).pack_gqa is True
+    assert placement.place(row, g5_mtp) == placement.LEAD
+    g5_single = f(h_q=40, h_kv=8)  # group 5 single row: packed whole as well
+    assert first(g5_single).pack_gqa is True and placement.place(row, g5_single) == placement.LEAD
     wide = f(b=64, s_kv=4096, max_total_seq_len_q=64)  # 512 unsplit CTAs
     assert placement.place(row, wide) == placement.TRAIL
     assert first(wide).split_kv in (None, 1)
@@ -983,3 +1685,124 @@ def test_sm90_paged_thd_decode_splits_and_places():
     ):
         assert first(x).pack_gqa is not True and first(x).split_kv in (None, 1)
         assert placement.place(row, x) == placement.TRAIL
+
+
+def _native_d128_split_binding() -> bool:
+    return getattr(cudnn._pybind_module._SdpaThdBinder, "supports_nonpaged_d128_packed_split", False)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc,sms,s_q", [((10, 0), 148, 768), ((10, 3), 148, 768), ((10, 3), 152, 768), ((10, 3), 152, 800)])
+def test_sm100_thd_split_keeps_its_lead_apart_from_the_packed_class(cc, sms, s_q):
+    """A nonpaged THD GQA graph the SM100 row splits over KV keys apart from the unsplit packed class and keeps the split lead."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    row = next(s for s in ENGINE_SPECS if s.name == _SM100)
+
+    def f(**over):
+        return _facts(**dict(dict(h_q=24, h_kv=3, s_q=s_q, s_kv=8192, thd=True, causal=False, bottom_right=False, device_cc=cc, device_sm_count=sms), **over))
+
+    if not _native_d128_split_binding():
+        pytest.skip("this backend binding does not offer the native nonpaged split")
+    split = f()
+    assert heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, split)[0] > 1
+    assert placement_table.class_key(_SM100, split)[8] == "gqa_split"
+    assert placement.place(row, split) == placement.LEAD
+    unsplit = f(s_kv=2048)
+    assert heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, unsplit)[0] == 1
+    assert placement_table.class_key(_SM100, unsplit)[8] == "gqa"
+    assert placement.place(row, unsplit) == placement.LEAD
+
+
+@pytest.mark.L0
+def test_sm100_thd_pack_first_leaves_split_graphs_alone():
+    """PACK_GQA-first for mask-free THD GQA applies to unsplit graphs only, at any length."""
+    caps = heuristics.sm100_legacy_policy_spec().capabilities
+    for s_q in (256, 16384):
+        assert heuristics._sm100_mask_free_thd_pack(caps, _facts(h_q=24, h_kv=3, s_q=s_q, s_kv=s_q, thd=True, causal=False, bottom_right=False))
+    if not _native_d128_split_binding():
+        pytest.skip("this backend binding does not offer the native nonpaged split")
+    split = _facts(h_q=24, h_kv=3, s_q=256, s_kv=8192, thd=True, causal=False, bottom_right=False)
+    assert heuristics.nonpaged_thd_split_choice(caps, split)[0] > 1
+    assert not heuristics._sm100_mask_free_thd_pack(caps, split)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("bounded", [False, True])
+def test_sm100_thd_mask_free_gqa_places_by_packability_not_length(cc, bounded):
+    """Mask-free nonpaged THD GQA on SM100: a group the row packs (whole or in part) leads with a packed plan first from S 512
+    up, exact or under a declared envelope; a group it cannot pack keys `gqa_unpacked` and trails."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    row = next(s for s in ENGINE_SPECS if s.name == _SM100)
+
+    def f(h_q, s):
+        return _facts(h_q=h_q, h_kv=8, s_q=s, s_kv=s, b=4, thd=True, causal=False, bottom_right=False, device_cc=cc, shape_overrides=bounded)
+
+    for s in (512, 4096, 65536):
+        for h_q in (24, 32, 40, 48, 56, 64):
+            x = f(h_q, s)
+            if heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, x)[0] > 1:
+                continue
+            assert placement_table.class_key(_SM100, x)[8] == "gqa"
+            assert placement.place(row, x) == placement.LEAD
+            assert heuristics._pack_gqa_points(heuristics.sm100_legacy_policy_spec().capabilities, x, 128)[0] is True
+        unpackable = f(8 * 129, s)
+        assert placement_table.class_key(_SM100, unpackable)[8] == "gqa_unpacked"
+        assert placement.place(row, unpackable) == placement.TRAIL
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_sm100_paged_window_prefill_keys_a_group_off_the_tile_as_unpacked(cc):
+    """Windowed paged d128 GQA prefill on SM100 / SM103: a group the 128-row tile does not divide keys `gqa_unpacked` even when
+    the row packs it whole with dead tail rows, since the packed class was fit on dividing groups only; a dividing group keys `gqa`."""
+    from cudnn.sdpa import placement_table
+
+    def f(h_q, h_kv):
+        return _facts(b=1, h_q=h_q, h_kv=h_kv, s_q=1024, s_kv=131072, has_paged_kv=True, page_size=16, padded=True, thd=True, window_left=512, device_cc=cc)
+
+    for h_q, h_kv in ((72, 8), (80, 8), (96, 8), (24, 8), (40, 8)):
+        assert placement_table.class_key(_SM100, f(h_q, h_kv))[8] == "gqa_unpacked", (h_q, h_kv)
+    for h_q, h_kv in ((32, 8), (64, 8), (128, 8)):
+        assert placement_table.class_key(_SM100, f(h_q, h_kv))[8] == "gqa", (h_q, h_kv)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("s_q", [8, 25, 26, 128, 2048])
+def test_sm100_thd_mask_free_class_follows_the_first_candidates_packing(cc, s_q):
+    """The class reads the row's first FROST candidate: a group 5 graph whose short Q fits one tile (where single-Q could pack
+    the whole group) still runs an unpacked multi-Q first, so it keys `gqa_unpacked`, and no unpacked FROST plan leads."""
+    from cudnn.sdpa import placement_table
+    from cudnn.engines.manifest import MANIFEST
+
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    x = _facts(b=32, h_q=40, h_kv=8, s_q=s_q, s_kv=2048, thd=True, causal=False, bottom_right=False, device_cc=cc)
+    plans = heuristics.propose("A", x, offered)
+    first = next(p for p in plans if not is_backend_block(p))
+    if first.knobs.pack_gqa is not True:
+        assert placement_table.class_key(_SM100, x)[8] != "gqa"
+        assert is_backend_block(plans[0])
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_sm100_thd_mask_free_bounded_short_q_keeps_its_own_phase(cc):
+    """A declared envelope of at most 128 query rows keys `prefill_short_q`, which the packed study did not time: it keeps the
+    backend, while 129 rows lead like any longer envelope."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    row = next(s for s in ENGINE_SPECS if s.name == _SM100)
+
+    def f(s):
+        return _facts(b=4, h_q=32, h_kv=8, s_q=s, s_kv=s, thd=True, causal=False, bottom_right=False, device_cc=cc, shape_overrides=True)
+
+    assert placement_table.class_key(_SM100, f(128))[4] == "prefill_short_q"
+    assert placement.place(row, f(128)) == placement.TRAIL
+    assert placement_table.class_key(_SM100, f(129))[4] == "prefill"
+    assert placement.place(row, f(129)) == placement.LEAD

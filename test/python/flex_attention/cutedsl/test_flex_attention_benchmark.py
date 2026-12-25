@@ -11,7 +11,7 @@ import sys
 import pytest
 import torch
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 _BENCHMARK_PATH = _REPOSITORY_ROOT / "benchmark/flex_attention/benchmark_flex_attention.py"

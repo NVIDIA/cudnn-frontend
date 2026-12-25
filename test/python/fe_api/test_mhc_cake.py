@@ -13,6 +13,7 @@ from cudnn.mhc import api
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 def test_vendor_files():
     repo_root = Path(__file__).resolve().parents[3]
     source_root = repo_root / "python" / "cudnn" / "_cake"
@@ -28,12 +29,14 @@ def test_vendor_files():
             assert hashlib.sha1(f"blob {len(wheel_data)}\0".encode() + wheel_data).hexdigest() == expected
 
 
+@pytest.mark.cpu_only_test
 def test_cpu_rejected_before_load(monkeypatch):
     monkeypatch.setattr(api, "_backend", lambda *_: pytest.fail("CPU input reached native loader"))
     with pytest.raises(ValueError, match="CUDA"):
         api.head_forward(torch.empty((3, 4, 4096)))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("value", [0, 65, True, 1.5])
 def test_invalid_sinkhorn_count(value):
     with pytest.raises(ValueError, match="sinkhorn_iters"):

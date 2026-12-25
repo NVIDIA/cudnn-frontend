@@ -121,6 +121,7 @@ def _native(spec, native, facts, workspace=_WORKSPACE, stream=17, overridden=())
     return native.bind(_pack(spec, facts), tuple(range(len(spec.operands))), workspace, stream, overridden)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", _ARCHES)
 @pytest.mark.parametrize("scale", [None, 0.0, -0.0, 0.375])
 def test_standalone_uses_the_native_host_contract(arch, scale, monkeypatch):
@@ -142,6 +143,7 @@ def test_standalone_uses_the_native_host_contract(arch, scale, monkeypatch):
     assert rebound[-1] == 31
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("native_binding", [False, True])
 @pytest.mark.parametrize("external_delta", [False, True])
 @pytest.mark.parametrize("scale", [None, 0.0, -0.0, 0.375])
@@ -206,6 +208,7 @@ def test_shared_standalone_adapter_uses_current_native_storage(native_binding, e
     assert len(frames) == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", ["sm100", "sm107"])
 def test_standalone_geometry_accepts_lists(arch):
     """#1631: the SM100/SM107 standalone callers pass the geometry as a list; nanobind's cast<tuple> rejected it."""
@@ -221,6 +224,7 @@ def test_standalone_geometry_accepts_lists(arch):
         native.bind(pack, indices, _WORKSPACE, 17, (), None, True, wrong)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", ["sm80", "sm100", "sm107_thd", *_D128_THD_ARCHES])
 @pytest.mark.parametrize("q_prefix,kv_prefix", [(False, False), (True, False), (False, True), (True, True)])
 def test_native_standalone_prefix_form_and_storage(arch, q_prefix, kv_prefix):
@@ -242,6 +246,7 @@ def test_native_standalone_prefix_form_and_storage(arch, q_prefix, kv_prefix):
             prep.bind(spec, dict(facts, **{role: facts[role]._replace(strides=(2,), span=6)}), _WORKSPACE, 17)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", _D128_THD_ARCHES)
 @pytest.mark.parametrize(
     "role,fault",
@@ -276,6 +281,7 @@ def test_d128_thd_metadata_revalidates_current_storage(arch, role, fault):
     assert len(frames) == 2 and frames[-1][-1] == 47
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", _ARCHES)
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("features", [False, True])
@@ -294,6 +300,7 @@ def test_actual_backward_host_frames_match_python(arch, dtype, features, wide):
     assert all(actual == expected for actual, expected in held)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", ["sm100_d128_accum", "sm100_d128_grouped_dense"])
 def test_dense_d128_accumulation_host_frame_matches_python(arch):
     # These dense variants share the nine-operand ABI. Retain a complete frame
@@ -301,6 +308,7 @@ def test_dense_d128_accumulation_host_frame_matches_python(arch):
     test_actual_backward_host_frames_match_python(arch, "bfloat16", False, 2)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", _ARCHES)
 @pytest.mark.parametrize("role", ["q", "stats", "dq", "dk", "dv"])
 @pytest.mark.parametrize("fault", ["missing", "dtype", "device", "cpu", "alignment", "short", "overlap"])
@@ -326,6 +334,7 @@ def test_backward_rejects_current_storage_after_warmup(arch, role, fault):
     assert list(_native(spec, native, facts)) == prep.bind(spec, facts, _WORKSPACE, 17, raw_storage=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", _ARCHES)
 @pytest.mark.parametrize("role", ["q", "stats", "dv"])
 def test_backward_raw_storage_and_explicit_geometry(arch, role):
@@ -347,6 +356,7 @@ def test_backward_raw_storage_and_explicit_geometry(arch, role):
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", _ARCHES)
 def test_backward_native_binder_converts_sequence_geometry(arch):
     # The standalone adapters hand ``bind`` their per-call geometry as a LIST of (shape, strides) pairs
@@ -369,6 +379,7 @@ def test_backward_native_binder_converts_sequence_geometry(arch):
         prep.bind(spec, facts, _WORKSPACE, 17, geometry=7, raw_storage=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", _ARCHES)
 def test_backward_optional_and_unknown_raw_addresses(arch):
     spec, native, facts, _, frames = _fixture(arch, features=False)
@@ -382,6 +393,7 @@ def test_backward_optional_and_unknown_raw_addresses(arch):
     assert not frames
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("workspace", [0, 1, -16, 2**63 - 16])
 def test_backward_workspace_and_pointer_ranges(workspace):
     spec, native, facts, _, frames = _fixture()
@@ -390,6 +402,7 @@ def test_backward_workspace_and_pointer_ranges(workspace):
     assert not frames
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", _ARCHES)
 @pytest.mark.parametrize("workspace_kind", ["null", "unused_overlap", "unused_unaligned"])
 def test_backward_zero_workspace_preserves_host_frame(arch, workspace_kind):
@@ -406,6 +419,7 @@ def test_backward_zero_workspace_preserves_host_frame(arch, workspace_kind):
     assert frames == [tuple(expected), tuple(expected)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("native_binding", [False, True])
 @pytest.mark.parametrize("workspace", [0, 1])
 def test_backward_positive_workspace_rejects_missing_or_unaligned_storage(native_binding, workspace):
@@ -416,6 +430,7 @@ def test_backward_positive_workspace_rejects_missing_or_unaligned_storage(native
     assert not frames
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "role,fault",
     [
@@ -439,6 +454,7 @@ def test_backward_zero_workspace_revalidates_operand_storage(role, fault):
     assert list(_native(spec, native, facts, 0)) == prep._bind_python(spec, facts, 0, 17, raw_storage=True)
 
 
+@pytest.mark.cpu_only_test
 def test_backward_zero_workspace_preserves_operand_address_range_check():
     spec, native, facts, _, frames = _fixture(workspace_bytes=0)
     changed = dict(facts, q=facts["q"]._replace(ptr=2**63 - 16))
@@ -447,6 +463,7 @@ def test_backward_zero_workspace_preserves_operand_address_range_check():
     assert not frames
 
 
+@pytest.mark.cpu_only_test
 def test_backward_frames_do_not_share_runtime_storage():
     spec, native, facts, _, _ = _fixture()
 
@@ -512,6 +529,7 @@ def test_half_backward_graph_uses_native_binding(dtype, causal, hkv, monkeypatch
         captured.reset()
 
 
+@pytest.mark.cpu_only_test
 def test_d128_accumulation_guard_is_shared_by_graph_and_standalone():
     from cudnn.sdpa.bwd.prepared_sm100_d128 import _GuardedAccumulationEntry
 
@@ -532,6 +550,7 @@ def test_d128_accumulation_guard_is_shared_by_graph_and_standalone():
         assert len(frames) == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("arch", _D128_THD_ARCHES)
 @pytest.mark.parametrize("role", ["seq_q", "ragged_stats", "ragged_dv"])
 def test_d128_thd_guard_rejects_output_metadata_aliases(arch, role):
@@ -550,6 +569,7 @@ def test_d128_thd_guard_rejects_output_metadata_aliases(arch, role):
     assert len(frames) == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("role", ["seq_q", "seq_kv"])
 @pytest.mark.parametrize("arch", _D128_THD_ARCHES)
 def test_d128_thd_guard_includes_the_last_prefix_element(arch, role):
@@ -570,6 +590,7 @@ def test_d128_thd_guard_includes_the_last_prefix_element(arch, role):
     assert len(frames) == 1
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("engine", ["sm80", "sm100", "sm107_d512"])
 @pytest.mark.parametrize("pair", [("dq", "dk"), ("dq", "dv"), ("dk", "dv")])
 @pytest.mark.parametrize("raw_storage", [False, True])
@@ -589,6 +610,7 @@ def test_native_gradient_overlap_rejected_before_entry(engine, pair, raw_storage
     assert len(frames) == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("engine", ["sm80", "sm100", "sm107_d512"])
 @pytest.mark.parametrize("strides", [(96, 48, 16, 1), (192, 16, 64, 1), (256, 64, 16, 1), (176, 80, 24, 1), (128, 56, 24, 1), (160, 80, 24, 1)])
 @pytest.mark.parametrize("second_layout", [None, ((2, 2, 3, 8), (176, 80, 24, 1)), ((2, 2, 3, 16), (176, 80, 24, 1))])
@@ -629,6 +651,7 @@ def test_native_shared_gradient_storage_matches_address_oracle(engine, strides, 
     assert not frames
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("engine", ["sm100", "sm107_d512"])
 @pytest.mark.parametrize("shift", [16, 32])
 @pytest.mark.parametrize("flat", [False, True])
@@ -658,3 +681,41 @@ def test_gradient_overlap_uses_declared_graph_addresses(engine, shift, flat):
     # host cannot accept a different layout, even if storage is sufficient.
     with pytest.raises(ValueError, match="runtime geometry"):
         spec.native.execute(_pack(spec, changed), indices, _WORKSPACE, 17, (spec.roles.index("dk"),))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("native_binding", [False, True])
+@pytest.mark.parametrize("token_stride", [16, 32])
+@pytest.mark.parametrize("pair", [("dq", "dk"), ("dk", "dv")])
+@pytest.mark.parametrize("bucketed", ["all", "first"])
+def test_bucketed_gradients_are_checked_pairwise_on_every_row(native_binding, token_stride, pair, bucketed):
+    """THD gradients bound below their declared capacity (``min_span``): pairs are compared by their bound extents and
+    declared runs, on a row outside the native list. With one bucketed gradient, its full-span peers are compared too."""
+    spec, _, facts, _, frames = _fixture("sm100", features=False)
+    shape, strides, live = (1, 8, 2, 8), (8 * token_stride, token_stride, 8, 1), 3
+    span, bound = 1 + 7 * token_stride + 15, 1 + (live - 1) * token_stride + 15
+    ops = list(spec.operands)
+    first, second = pair
+    for role in ("dq", "dk", "dv"):
+        i = spec.roles.index(role)
+        tight = bucketed == "all" or role == first
+        ops[i] = replace(ops[i], shape=shape, strides=strides, span=span, min_span=1 if tight else -1)
+        rows = live if tight else 8
+        facts[role] = facts[role]._replace(shape=(rows, 2, 8), strides=(token_stride, 8, 1), span=bound if tight else span)
+    spec = replace(spec, name="sdpa_bwd_sm100_d128", operands=tuple(ops), native_binding=native_binding)
+    itemsize = ops[spec.roles.index(first)].itemsize
+
+    def bind(offset_bytes):
+        current = dict(facts)
+        current[second] = facts[second]._replace(ptr=facts[first].ptr + offset_bytes)
+        return prep.bind(spec, current, _WORKSPACE, 17)
+
+    # Right after the first gradient's bound rows, inside its declared capacity: legal for a bucketed caller.
+    bind((bound * itemsize + 15) // 16 * 16)
+    for shift in (0, 16, (bound - 16) * itemsize // 16 * 16):
+        with pytest.raises(ValueError, match=first + " overlaps " + second):
+            bind(shift)
+    if token_stride == 32:
+        # Interleaved [T, 2, H, D] rows: disjoint although the extents overlap.
+        bind(16 * itemsize)
+    assert not frames

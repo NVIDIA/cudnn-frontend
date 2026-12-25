@@ -15,7 +15,7 @@ from typing import Protocol
 import torch
 
 from ._config import ResolvedMoeEpConfig
-from ._contracts import _ForwardCall
+from ._contracts import BackendUnavailableError, _ForwardCall
 from ._types import MoeTensor
 
 
@@ -30,6 +30,10 @@ class MoeEpBackend(Protocol):
     def device(self) -> torch.device:
         """Return the concrete CUDA device owned by this backend."""
 
+    @property
+    def inference_launch_ready(self) -> bool:
+        """Whether the first distributed inference launch has passed preparation."""
+
     def forward(self, request: _ForwardCall) -> MoeTensor:
         """Execute one already-validated forward request."""
 
@@ -37,14 +41,17 @@ class MoeEpBackend(Protocol):
         """Release backend-owned resources."""
 
 
-class BackendUnavailableError(RuntimeError):
-    """The requested supported path has no executable runtime backend yet."""
-
-
 def validate_config(config: ResolvedMoeEpConfig) -> None:
     """Run the selected backend's static capability gate lazily."""
 
     from ._megamoe_backend._capability import validate_config as validate
+
+    validate(config)
+
+
+def validate_training_config(config: ResolvedMoeEpConfig) -> None:
+    """Check training-only limits without changing inference admission."""
+    from ._megamoe_backend._capability import validate_training_config as validate
 
     validate(config)
 
@@ -66,6 +73,11 @@ def create_backend(
 ) -> MoeEpBackend:
     """Create the default backend without an allocation-only fallback."""
 
+    if not config.public_config.data_path._uses_mxfp8_training_kernel:
+        from ._megamoe_backend._bi_forward import BatchInvariantForwardBackend
+
+        return BatchInvariantForwardBackend(config, device)
+
     from ._megamoe_backend.mxfp8._backend import Mxfp8Backend
 
     return Mxfp8Backend(config, device)
@@ -77,4 +89,5 @@ __all__ = [
     "create_backend",
     "validate_config",
     "validate_request",
+    "validate_training_config",
 ]

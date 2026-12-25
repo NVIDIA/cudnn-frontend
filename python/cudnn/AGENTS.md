@@ -16,6 +16,7 @@ Numbered so reviews can cite them. Append, never renumber.
 
 **Rule 1 — `execute()` is a hot path: validate, never convert, never allocate.**
 
+- **Contiguity does not resolve PyTorch's negative bit.** Honor the logical sign when staging an input for direct storage reads, or reject negative views where staging is forbidden. Detector: `moe_ep/test_moe_ep_batch_invariance.py::test_batch_invariant_rollout_matches_training` compares a contiguous negative view with its resolved values.
 - **No implicit conversions.** Never `.to(dtype)` or a copying `reshape()` on an execute argument: each allocates, launches a kernel and breaks CUDA-graph capture; on an output, a reshape copy swallows the kernel's write. Validate dtype/shape/contiguity, bind a true view, else raise `ValueError` (`_checked_lse_view` / `_checked_sinks_1d` / `_checked_seq_lens` in `sdpa/fwd/api_dsl.py`).
 - **No per-execute allocations.** No `torch.empty`/`torch.zeros` in `execute()`. Carve scratch from the caller's workspace (`scratch_workspace_bytes()`). A dead ABI slot may use a one-time cached `_dummy` at most (grandfathered, closed for new code: Rule 8). Prefer compiling the operand out (`cutlass.const_expr` on `None`, as in the SM120 SDPA optional lse/sinks).
 - **Init-time flags are compile-time specializations; `execute()` must match them in both directions.** A required-but-missing tensor raises (never a zeros dummy: zeros sinks change the softmax denominator, zeros seq lens mask every row). A provided-but-uncompiled tensor raises too.
@@ -64,6 +65,7 @@ Numbered so reviews can cite them. Append, never renumber.
 `cute.compile` takes seconds. Every compile-cache key input (an `lru_cache`d `compile()`, a template parameter, a fake-tensor extent) must derive from the graph declaration alone: dtypes, declared strides, head counts, head dims, flags. Runtime values (THD packed totals, max sequence lengths, batch contents) change every step and turn each `execute()` into a recompile (#552). This holds even for a legally obtained host value such as `int(tensor.shape[...])`.
 
 - **Runtime extents compile dynamic.** Use `cute.sym_int()` in fake tensors (one symbol per ragged group). Launch scalars (THD `max_sq`) are `cutlass.Int32` call arguments.
+- **A single row can have strides (1, 1).** Specify the compact stride order when specializing a dynamic row count from a contiguous tensor. Detector: `test_batch_invariant_activation_staging_bytes_and_route_tail` compiles on a transposed single row and reuses that kernel for multiple rows.
 - **Derived values count.** A batch stride of `t_q * token_stride` leaks the runtime total; zero the never-stepped batch stride and rebuild it kernel-side.
 - **Cold-empty compilation cannot infer compact strides from empty samples.** Packed tensors may keep arbitrary outer strides and Torch's empty `dim_order()` can ignore them. Build symbolic token extents from logical descriptors; verify empty-to-nonempty reuse with compilation forbidden. Detector: `gemm/cutedsl/test_grouped_gemm_wgrad_empty.py`.
 - **Compile at plan time, re-bind at execute.** The execute path's cached call must be a guaranteed hit. Guard with a cache-miss test (`test_dsl_sm100_thd_compile_key_plan_time_only`).
@@ -73,6 +75,8 @@ Numbered so reviews can cite them. Append, never renumber.
 - **SM80 THD (issue #604, closed) is the pattern to copy:** symbolic packed extents; the backward host takes Int64 capacities and launch bounds at runtime (Stats head pitch, deterministic-counter size); tensor compiles key on `b = 1, sq = skv = 0` plus plan-time sequence count. Detectors: `test_sm80_bwd_thd_compile_key_plan_time_only`, `test_graph_thd_compile_key_is_plan_time_only`.
 - **Key on exactly the contract-relevant set.** Under-keying (shape only while `check_support()` validates weight/RoPE/scale descriptors) returns a wrong artifact; over-keying (`alpha`, `m`/`n`/`k` on a shape-generic kernel) recompiles spuriously (#553). The key is what `check_support()` validates plus what the kernel specializes on.
 - **Shared scratch needs an owner.** When cached plans share an allocation, invalidate cached geometry when another plan writes it. Test A→B→A with the same pointer (`test_te_workspace_plan_switch`).
+- **CUDA Graph replay can outlive a cache entry.** Keep private packed weights live across eager cache eviction while a graph can replay. Detector: capture with A, run eagerly with B, then replay A (`test_moe_ep_bi_formats`).
+- **MoeEp first launch is per role.** Until all ranks finish staging, coordinate local validation errors on every attempt, including retries after a failed pack. Keep peer-dependent kernels outside the preflight. Cache only routing checks actually performed in eager mode. Detectors are `test_moe_ep_bi_formats_ep2` and `test_bi_inference_retries_request_preflight_after_pack_failure`.
 
 **Rule 5 — every torch operation on the execute path is ordered on the LAUNCH stream.**
 
@@ -92,9 +96,10 @@ The kernel runs on `ExecutionContext.stream`; torch enqueues H2D uploads, `zero_
 - Right after every `@cute.kernel` definition, including auxiliary and generated-template kernels:
 
   ```python
-  kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+  kernel.set_name_prefix("cudnn")
   ```
 
+- The `cudnn` prefix is mandatory; a prefix such as `f"cudnn_{NAME}"` is fine. Whether "cutlass" stays in the symbol (`cudnn_kernel_cutlass_<name>`) is chosen per kernel: ptxas generates different SASS from identical PTX with and without it, faster on some kernels and slower on others. Default is keep; pass `remove_cutlass_symbol=True` only where an A/B of the symbol alone on the kernel's target measured it faster, and record that A/B in the PR that sets it.
 - Use the function's real name and keep default `keep_mangled_name=True`; no compiler flags or symbol rewriting.
 - Verify: `pre-commit run python-source-invariants --all-files` (`scripts/check_python_invariants.py`).
 - The call runs at import and may need a DSL newer than the `pyproject.toml` floor; it is legal only because Rule 7's gate runs before the kernel module is imported.
@@ -196,6 +201,7 @@ Host-overhead migrations: measure warm enqueue and captured GPU replay separatel
 - **Configuration-specific backend defects need a plan guard** that keeps the engine's valid knobs: filter enumeration records, check explicit replay after the backend resolves missing knobs, and stop delegators/custom ranking from restoring the rejected config. Check at planning/build, not execute; do not query knobs for unguarded families. Detector: `sdpa/frost/test_sdpa_fp8_backend_split_guard.py` (raw-backend controls, constant-V output oracle; correct Stats alone are insufficient).
 - **Provider support is not graph invalidity.** Keep the graph facts of a layout FROST cannot run and let the provider's matcher decline; an empty `invalid` fact record can bypass backend guards. Detector: mixed dense/ragged Q/K/V checks in `test_sdpa_bwd_backend_guard.py`.
 - **Names FlashInfer reads are pinned**: `cudnn.sdpa_capabilities()`, `cudnn.frost.cutedsl_runtime_available(device_cc=None)`, `cudnn.datatypes.torch_to_cudnn_data_type`, `pygraph.selected_engine` / `.backend_plan_entries()`, and private `_SdpaThdBinder.supports_*`, `datatypes._torch_to_cudnn_data_type`. Detector: `test/python/sdpa/frost/test_flashinfer_consumed_surface.py` (host-only, signatures, cc 10.7 + DSL without `sm_107a` → False). Renaming one requires updating FlashInfer's fallbacks first. The runtime probe is device-aware because a DSL at the version floor can still lack `sm_107a`.
+- **Names FlashInfer's batch-invariant RMSNorm reads are pinned**: `cudnn.norm.batch_invariant.class_for` (parameters `hidden, in_dtype, residual, quant, fp32_sum, zero_centered`), `QuantEpilogue` (fields `recipe, fmt, factor_op, leaf_dtype`) and `RmsNormClass.name`, which name the class of a call without building a graph. New parameters and fields go last.
 
 **Rule 10 — a kwarg that makes a graph ineligible for the python engines is read by the family's analyzer under the spelling of EVERY op that takes it.**
 
@@ -212,6 +218,7 @@ Host-overhead migrations: measure warm enqueue and captured GPU replay separatel
 - **Do this:** release through `cudnn.frost.tile_dsl.consume`: `consume_then_arrive` (local; elected via `pred=`, counted via `count=`), `consume_then_arrive_on_peer`, `consume_then_read_tile_id_arrive` (scheduler slot credit). Each sums every loaded word, masks with the kernel's release-zero argument and adds it to the barrier address. Pass every value the lanes loaded since acquiring the stage, each once, never a derived value (differences can cancel). Every loading warp releases through the helper itself. Contract and cost: [frost/README.md](frost/README.md).
 - **Where the helper does not fit** (no address operand, e.g. a CTA barrier before a refill or a peer send; or another warp/block releases): put the release behind a store of a result computed from the values and show it in the disassembly; or, for an async-proxy refill (TMA load, bulk copy, cluster launch-control response), put `fence.proxy.async.shared::cta` between the last load and the release. Name the choice in the kernel's shared-memory buffer table and keep the site under warm stress.
 - **Never let the kernel know the mask.** The release-zero argument has exactly one use, `release_zero(arg)`. Any compare/branch/assert/assume on it (even an entry guard `if arg == 0:`) lets the optimizer constant-fold it; an inline-asm zero (`opaque_i32_zero`) is folded by the assembler. The host passes literal 0; non-zero is undefined behaviour.
+- **In-place layout changes.** Compare the lane reading each physical SMEM word with the lane that overwrites it. In the FROST linear-attention FP32 gate scan, the prefix swizzle permutes words within a warp. Consume the raw gate values and rendezvous all participating lanes before the prefix stores. The group barrier after those stores publishes the prefixes to their next consumers. Run Racecheck on both 64- and 128-channel prep geometries.
 - **Tensor memory** (precaution): keep `tcgen05.ld`'s `tcgen05.wait::ld` and the first read of its registers before the release that frees the slot. No exemption for tensor memory.
 - **Scope:** new and changed release sites. Existing sites keep their release arrive, fence or named barrier until moved onto the helper.
 - **Detectors.** Proof: in the disassembly of every shipped rendering, each load of a released stage has a read of every destination register before the release on every path. `warm_stress.assert_release_dependence` pins the helper's chain in PTX; `sdpa/frost/test_tile_dsl_consume_then_arrive.py` applies it to every form against an unsafe twin. Rate bound: `warm_stress.assert_warm_stress` ([test/AGENTS.md](../../test/AGENTS.md)) on a shape that refills the stage within one launch, with at least two thread blocks per SM where possible. Cold functional tests and launch-1-equals-launch-2 checks do not test this.
@@ -255,12 +262,13 @@ Indexing and memory:
 - Resident block-scale SF words use only TMEM left after accumulator staging; account for every operand, M block and word; keep SF-ready/AB-ready waits and producer-stage release. Detectors: `test_block_scale_resident_sf_tmem_budget`, `test_block_scale_resident_sf_exact_fit`, one-sided dequant numerics in `gemm/frost/test_block_scale_matmul.py`.
 
 Barriers and synchronization:
-- **A named barrier reached from a warp-role branch is a subset barrier.** `pipeline.NamedBarrier` defaults to the aligned-CTA form; lower `barrier_cta_arrive` and `barrier_cta_sync` with `aligned=False` (split-phase protocols, TMEM alloc/dealloc gates). Do not call `TmemAllocator.wait_for_alloc()` there (it rebuilds an aligned barrier). In inline PTX, `bar.sync` is `barrier.sync.aligned`; use `barrier.sync`. Spell subset barriers via `tile_dsl.barrier.named_barrier_sync_unaligned`. Run `compute-sanitizer --tool synccheck` and inspect PTX. Detector: `test_rendering_pins_the_convention` in `test/python/gemm/frost/swiglu_decode/test_swiglu_fp4_decode.py` (five `barrier.sync`, three `bar.sync`).
+- **A named barrier whose participants reach it from different instructions is a subset barrier** (the TMEM-allocation wait of the MMA and epilogue warps). A barrier that every participant reaches at one instruction under warp-uniform control flow (one role's epilogue or scheduler barrier) may use the aligned form. Converting such a barrier to unaligned can change ptxas scheduling and cost kernel time; compare SASS and time before converting one. `pipeline.NamedBarrier` defaults to the aligned-CTA form; lower `barrier_cta_arrive` and `barrier_cta_sync` with `aligned=False` for subset barriers and split-phase protocols. Do not call `TmemAllocator.wait_for_alloc()` there (it rebuilds an aligned barrier). In inline PTX, `bar.sync` is `barrier.sync.aligned`; use `barrier.sync` for a subset barrier. Spell subset barriers via `tile_dsl.barrier.named_barrier_sync_unaligned`. Run `compute-sanitizer --tool synccheck` and inspect PTX. Detectors: `test_warp_role_barriers_are_subset_barriers` in `test/python/gemm/cutedsl/test_grouped_gemm_bf16_canonical.py` (block-scaled grouped GEMMs: TMEM wait unaligned, epilogue and scheduler barriers aligned); `test_rendering_pins_the_convention` in `test/python/gemm/frost/swiglu_decode/test_swiglu_fp4_decode.py` (that kernel keeps every role barrier unaligned: five `barrier.sync`, three `bar.sync`).
 - A nonblocking barrier arrival must complete before the same warp reuses that barrier; use a separate barrier for tile completion when consumers can outrun producers. Detector: `test_canonical_jax_glu_hadamard_quant_delayed_act`.
 - An `empty` mailbox acknowledgement must order prior reads before the producer overwrites (write-after-read, even for read-only consumers); `bar.warp.sync` is insufficient. Keep the MoE scheduler's release arrives. Detector: the `mailbox-release` rule of `scripts/check_python_invariants.py` (pre-commit hook `python-source-invariants`). Rule 11 is the general form.
 - **A singleton tiled output dimension can lose an out-of-range CTA coordinate.** For discrete fixed-N GLU, CuTe may compact `RestN=1` to stride zero: excess cluster-N CTAs then alias valid C/D TMA stores instead of receiving an out-of-bounds coordinate. Predicate output stores and amax on the logical tile bound, while all CTAs keep participating in pipelines/barriers; retain explicit SF bounds. Detector: `test_gate_then_up_interleave128_feature_matrix` with F128 and cluster-N 2/4, both branch layouts.
 - **TMA-store epilogue buffer reuse.** Every `PipelineTmaStore.producer_commit()` needs a `producer_acquire()` in the issuing thread before the buffer is rewritten (after commit before the barrier, or before the next write). `producer_tail()` waits only at exit; another store's acquire can mask a missing one, so check every configuration that drops it (#2350). Detectors: `gemm/cutedsl/test_tma_store_buffer_reuse.py` (host-only), `gemm/cutedsl/test_grouped_gemm_glu.py::test_rubin_mxfp8_glu_without_c_matches_with_c`.
 - **`griddepcontrol.launch_dependents` behind warp-role branches fires at the first role reaching it.** Name the role in "released at the end" and document the consumer's obligation to issue its own wait. Detector: `test_dependent_that_waits_reads_the_eager_bytes` (SwiGLU FP4 decode); rendering pin counts one `launch_dependents`.
+- **An outcome test of a `pdl_mode` cannot see a missing exit `griddepcontrol.wait` or a missing `griddepcontrol.launch_dependents` after the wait** (with either deleted, the BF16 wgrad dependent-copy tests still passed). Pin where the kernel issues the wait and the trigger in its PTX. Detector: `test_bf16_pdl_placement_in_ptx` in `test/python/gemm/cutedsl/test_grouped_gemm_wgrad_pdl.py`.
 
 Instruction-level traps:
 - **The assembler folds `rcp.approx.ftz.f32` of an immediate.** State such factors as bits (`tile_dsl.pointwise.opaque_fp4_max_rcp()`, `0x3E2AAAAB`). Detectors: `test_rendering_of_every_helper` (`test/python/sdpa/frost/test_tile_dsl_quant_helpers.py`), SwiGLU FP4 rendering pin (two `rcp.approx.ftz.f32` per block-scale chain).
@@ -280,6 +288,7 @@ Performance claims:
 - `gemm/frost/sm100/` and `sm120/` each own a `compiler.py`, `epilogue_codegen.py` and `kernel_templates/`. `cudnn.gemm.frost.compiler` / `.epilogue_codegen` are facades that become the active family's module on first import (`arch_family.active_family()`: once per process from the current GPU; pin with `CUDNN_FRONTEND_GEMM_ARCH_FAMILY=sm100|sm120`). Import the facade path; `monkeypatch.setattr(compiler, ...)` reaches the real module.
 - Each tree renders only its own pipelines: `_check_own_family` declines the other family's template after the semantic gates (`is served by the sm<N> arch tree, but this process runs the sm<M> tree`; the frost test conftest reports it as a skip). The sm120 pipeline on an SM 10.x GPU needs `CUDNN_FRONTEND_GEMM_ARCH_FAMILY=sm120`.
 - A fix that applies to both trees lands in both copies. A test of one tree's renderer imports that tree by name (`cudnn.gemm.frost.sm120.compiler`).
+- Tap pointer types match the emitted store casts in ordinary and workspace split-K epilogues. UINT8 stores bitcast to Int8 and use the shared typed binding in both families; test a forced workspace split-K configuration as well as the ordinary path (`test_epilogue_uint8_output_preserves_values_above_int8_positive_range`).
 - Locate a template with `kernel_registry.template_path(file)` / `KernelTemplate.path`, never `Path(compiler.__file__)`. Code both trees import stays in `gemm/frost/kernel_templates/` ([frost/README.md](frost/README.md), owner-names-the-directory rule).
 
 ## FROST GEMM planning invariants
@@ -314,6 +323,36 @@ JAX: tracers do not reveal buffer placement. A default device may supply tuning 
 Follow the `cutedsl-kernel-integration` skill (`skills/cutedsl-kernel-integration/`) for any kernel integration, including family classification.
 
 ## Other notes
+
+### Adding a convolution graph engine family
+
+Use `conv/frost/fprop_heuristics.py` entry points and upstream dense analysis; keep
+only the private 2D reader in `conv/frost/family_analyzer.py`. Dense and 2D
+analysis do not share cache identity or cross-reader exception isolation. Reuse `ConvFamilyEngine` and `FamilySelector`; register
+an append-only manifest slot with `opt_in=True` explicitly. Decline unsupported suffixes, layouts,
+precision, multiplier and padding before importing the kernel or compiling it.
+
+Use existing public knob meanings and complete replay records. Automatic
+candidate order and placement come from public synthetic measurements and an
+independent hold-out, never a customer-shape lookup or CI timing assertion.
+Test candidate legality and transport independently of the measured winner.
+
+Compile fake tensor declarations through `frost.compiled_cache`, with the full
+configuration, declaration and source identity in the key. Gate the installed
+DSL version, target and compiler flavor before kernel import. Promise alignment
+only when the current bindings enforce it, and bound rounded CTA indices and
+masked halo arithmetic as well as logical tensor sizes. A compact physical
+address view is metadata; a repack is an extra kernel and must be declined.
+Pass the caller's raw stream to the compiled entry, including zero. Reserve any
+scratch through the caller workspace contract; no graph-owned device memory.
+
+`test_depthwise_configs.py`, `test_depthwise_support.py`,
+`test_depthwise_numerics.py`, `test_depthwise_execution.py` and
+`test_depthwise_gates.py` cover explicit replay, support boundaries, NaN-prefilled
+outputs, current-pointer validation, caller streams, cache reuse and replay.
+Qualify every legal replay configuration under memcheck, racecheck and synccheck,
+even when the automatic selector does not propose it. Source-port commits stay
+separate from import-only and formatter-only commits for device-code review.
 
 - `wrapper.py` `Graph` context manager requires cuDNN backend ≥ 9.12 (`backend_version() >= 91200`) and builds plans on `__exit__`.
 - Torch custom ops live with their operation family, may be re-exported from `experimental/ops/` (pattern: `docs/utilities/adding_torch_custom_ops.md`), cache built graphs per config and use stable `_UIDs` enums.

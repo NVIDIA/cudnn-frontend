@@ -99,6 +99,7 @@ def _oracle():
 
 
 # ============================================================================ host: the claims record and the declines
+@pytest.mark.cpu_only_test
 def test_claims_record_agrees_with_the_config_wired_arms():
     """Form A: the adapter's record and the config's ``SPARSE_D256_WIRED_ARMS`` are two spellings of one fact -- an arm the
     body does not carry is False in the record AND absent from the wired set; a wired arm must be True in the record."""
@@ -160,6 +161,7 @@ def _pool_strides(KH, P, hnd):
     return (KH * P * D, P * D, D, 1) if hnd else (P * KH * D, D, KH * D, 1)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("operand", ["k", "v"])
 @pytest.mark.parametrize("KH,head_stride", [(2, 2**32 + D), (3, 2**30 + D)])
 def test_gather_column_range_checks_each_operand(operand, KH, head_stride, sm107_host_target):
@@ -172,6 +174,7 @@ def test_gather_column_range_checks_each_operand(operand, KH, head_stride, sm107
         SparseGqaFwdDslSm107(**args).check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind", ["expanded", "strided", "overlapping"])
 @pytest.mark.parametrize("thd", [False, True])
 def test_workspace_requires_contiguous_backing_storage(kind, thd, sm107_host_target):
@@ -271,6 +274,7 @@ def test_declarations_reject_non_cuda_or_mixed_devices(operand, device, sm107_ho
         plan.check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("declared_device", [None, "cuda:1"])
 def test_compilation_and_launch_preserve_the_declared_or_resolved_device(declared_device, monkeypatch, sm107_host_target):
     """Intercept context changes/compilation: no second GPU or invalid launch is needed to prove context ownership."""
@@ -321,6 +325,7 @@ def test_compilation_and_launch_preserve_the_declared_or_resolved_device(declare
     assert current[0] == 1 - expected
 
 
+@pytest.mark.cpu_only_test
 def test_compilation_bypasses_argument_only_caches_across_devices(monkeypatch, sm107_host_target):
     from contextlib import contextmanager
     from functools import lru_cache
@@ -383,6 +388,7 @@ def _paged_operands(B=1, S=64, H=24, KH=2, P=16, dtype="torch.bfloat16", top_k=5
     return o
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_accepts_the_record_and_builds_the_params(sm107_host_target):
     from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107
 
@@ -393,6 +399,7 @@ def test_adapter_accepts_the_record_and_builds_the_params(sm107_host_target):
     assert not p.seq_kv_lens_present and not p.epilogue_gate and not p.thd_varlen and not p.paged_kv and p.page_size == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("P", [16, 64, 48])
 @pytest.mark.parametrize("hnd", [True, False], ids=["HND", "NHD"])
 def test_adapter_accepts_the_paged_form_and_derives_the_pool_geometry(P, hnd, sm107_host_target):
@@ -437,6 +444,7 @@ def _decode_operands(B=1, S=1, H=24, KH=2, SKV=8192, dtype="torch.bfloat16", top
     return o
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("split_kv", [1, 2, 17])
 @pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged16"])
 def test_adapter_accepts_the_decode_form_and_builds_the_params(split_kv, paged, sm107_host_target):
@@ -482,6 +490,7 @@ def test_adapter_accepts_the_decode_form_and_builds_the_params(split_kv, paged, 
     assert (b.template_params().bottom_right, b.template_params().qsa_list_per_sequence) == (True, False)
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_accepts_a_negative_scale_and_hands_it_to_the_kernel_signed(sm107_host_target):
     """A negative attn_scale is SERVED by the sparse core, not declined: the adapter keeps the sign (``scale`` is what the kernel
     multiplies every raw score by before its column max) and never raises the dense line's ``TemplateParams.negate_scores``
@@ -494,6 +503,7 @@ def test_adapter_accepts_a_negative_scale_and_hands_it_to_the_kernel_signed(sm10
     assert a.template_params().negate_scores is False, "the sparse adapter passes the signed scale; negate_scores is the dense line's"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutate, exc, word",
     [
@@ -618,6 +628,7 @@ def test_adapter_declines_every_unserved_request_by_name(mutate, exc, word, sm10
         SparseGqaFwdDslSm107(**o).check_support()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "mutate, exc, word",
     [
@@ -692,6 +703,7 @@ def test_adapter_paged_form_checks(mutate, exc, word, sm107_host_target):
         SparseGqaFwdDslSm107(**o).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_refuses_the_table_and_the_page_size_on_a_dense_declaration(sm107_host_target):
     """The mirror image: ``block_table`` / ``page_size`` belong to the paged read; a dense declaration refuses them rather than
     ignoring them, and a dense declaration refuses a table at execute (never a silent re-specialization)."""
@@ -711,6 +723,7 @@ def test_adapter_refuses_the_table_and_the_page_size_on_a_dense_declaration(sm10
         a._bind("block_table", _T((1, 2), (2, 1), "torch.int32"), a.block_table, required=False)
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_accepts_a_packed_thd_request_and_sizes_its_workspace(sm107_host_target):
     """``thd=True`` on packed operands (batch extent 1) with the two length tensors -- per-sequence ``[B]`` or cumulative
     ``[B + 1]`` per flag -- is served: the params carry ``thd_varlen`` (and the per-batch KV lengths the arm forces), the
@@ -737,6 +750,7 @@ def test_adapter_accepts_a_packed_thd_request_and_sizes_its_workspace(sm107_host
     assert a.check_support() and a.scratch_workspace_bytes() == 0 and not a.template_params().thd_varlen
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_declines_a_padded_kv_batch_stride_at_B2_but_not_at_B1(sm107_host_target):
     """The gather map is 2-D (tokens of every batch as rows): a batch stride other than S_kv x the token stride has no row
     coordinate -- declined at B >= 2, irrelevant at B == 1."""
@@ -753,6 +767,7 @@ def test_adapter_declines_a_padded_kv_batch_stride_at_B2_but_not_at_B1(sm107_hos
     assert SparseGqaFwdDslSm107(**o1).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_refuses_a_misaligned_operand_base_by_name():
     """Every operand pointer reaches the kernel with ``assumed_align=16`` (a TMA tensor map's base, the bulk-copy source of an ids
     row), so a view that starts a few elements into its storage is refused BY NAME -- at execute for the bound tensors and at
@@ -769,6 +784,7 @@ def test_adapter_refuses_a_misaligned_operand_base_by_name():
     _require_16b_base("the epilogue gate", None)
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_dsl_gate_declines_by_name_before_the_kernel_import(monkeypatch):
     """Rule 7: on a cc 10.7 part a DSL without the ``sm_107a`` target is refused by NAME in check_support, before the kernel
     module is imported (the version state is substituted, not the wheel)."""
@@ -852,6 +868,7 @@ def _reference(q, k, v, ids, lens, kv_lens, scale, top_k, *, oracle_check=True, 
     return ref_o, ref_lse
 
 
+@pytest.mark.cpu_only_test
 def test_visible_weights_match_the_oracle_rule_on_canonical_lists():
     """Host, CPU: on contract-clean lists (full, shuffled, with per-sequence KV lengths, with and without ``block_lens``) the
     multiplicity reference is 0 / 1 and ``weights > 0`` is the oracle's mask; a duplicated id and a listed open block are the
@@ -2047,6 +2064,7 @@ def test_thd_block_lens_absent_uses_the_derived_count():
 
 
 # ============================================================================ host: the fused epilogue gate's claims and pins
+@pytest.mark.cpu_only_test
 def test_adapter_accepts_the_gate_operand_and_selects_the_gated_specialization(sm107_host_target):
     """The record claims ``epilogue_gate``: a request WITH the gate operand (O-shaped in Q's dtype at its own strides -- here
     the slab's GATE columns at a padded token stride) is served and compiles the gated specialization
@@ -2831,9 +2849,12 @@ def test_decode_form_mtp_shared_list_is_bitwise_the_replicated_per_token_list(S_
 
 # ============================================================================ the split combine's FORM pin (decode-grid / lean walk / the module's own forms)
 # The kernel names the CUDA profiler reports for the combine's forms (the shared combine module's own pins name them the same way).
-_COMBINE_DECODE_GRID_KERNEL = "cudnn_kernel__combine_decode_grid_kernel"
-_COMBINE_LEAN_WALK_KERNEL = "cudnn_kernel__combine_lean_walk_kernel"
-_COMBINE_OWN_FORM_KERNELS = ("cudnn_kernel__combine_kernel", "cudnn_kernel__combine_decode_kernel")  # the wide lean group / serial walk, the decode form
+_COMBINE_DECODE_GRID_KERNEL = "cudnn_kernel_cutlass__combine_decode_grid_kernel"
+_COMBINE_LEAN_WALK_KERNEL = "cudnn_kernel_cutlass__combine_lean_walk_kernel"
+_COMBINE_OWN_FORM_KERNELS = (
+    "cudnn_kernel_cutlass__combine_kernel",
+    "cudnn_kernel_cutlass__combine_decode_kernel",
+)  # the wide lean group / serial walk, the decode form
 _FORM_KERNEL = {"decode_grid": (_COMBINE_DECODE_GRID_KERNEL,), "lean_walk": (_COMBINE_LEAN_WALK_KERNEL,), "own": _COMBINE_OWN_FORM_KERNELS}
 # (B, S_q, split) -> the FORM the sparse adapter pins its combine entry to on cc 10.7 at 24 Q heads (the dense adapter's rule on the
 # sparse grid): the serving decode cells (B 1 / B 4 at split 8) take the decode-grid kernel, the B 32 x S_q 1 step at split <= 4 the lean
@@ -2857,6 +2878,7 @@ def _form_value(comb, form):
     ]
 
 
+@pytest.mark.cpu_only_test
 def test_sparse_combine_form_pin_follows_the_dense_rule_per_grid(sm107_host_target):
     """``_sparse_combine_decode_grid`` -- the FORM the sparse adapter compiles a split plan's combine entry with -- is the dense adapter's
     rule (``prepared._split_combine_decode_grid``) on the sparse grid ``(B, H_q, S_q)``: on cc 10.7 the decode-grid kernel on the small
@@ -2947,6 +2969,7 @@ def test_adapter_compiles_the_combine_with_the_pinned_form_and_the_pdl_switch(mo
         assert kernel_kw[-1]["use_pdl"] is pdl and kernel_kw[-1]["has_lse"] is True, kernel_kw[-1]  # the declared block_lens variant's compile
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_serves_use_pdl_and_declines_it_with_thd_by_name(sm107_host_target):
     """``use_pdl=True`` on the sparse adapter is SERVED on the dense BSHD and paged forms (the decode form split and unsplit, the prefill
     form): the flag is a recorded constructor fact that reaches the kernel's compile key and the combine's entry; ``thd=True`` with the
@@ -2993,7 +3016,7 @@ def test_adapter_serves_use_pdl_and_declines_it_with_thd_by_name(sm107_host_targ
 
 
 def _combine_kernels_of(fn):
-    """The combine kernel names (``cudnn_kernel__combine*``) the CUDA profiler sees while ``fn`` runs; ``None`` when the node recorded
+    """The combine kernel names (``cudnn_kernel_cutlass__combine*``) the CUDA profiler sees while ``fn`` runs; ``None`` when the node recorded
     no CUDA event at all (CUPTI unavailable: the caller skips the name assertion by name)."""
     from torch.profiler import ProfilerActivity, profile
 
@@ -3003,7 +3026,7 @@ def _combine_kernels_of(fn):
     events = [e for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
     if not events:
         return None
-    return {e.name for e in events if e.name.startswith("cudnn_kernel__combine")}
+    return {e.name for e in events if e.name.startswith("cudnn_kernel_cutlass__combine")}
 
 
 def _former_combine_entry(gate: bool):
@@ -3234,6 +3257,7 @@ def _thd_paged_operands(n_seq=3, T_q=600, H=24, KH=2, P=16, dtype="torch.bfloat1
     return o
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("P", [16, 32, 64, 128])
 @pytest.mark.parametrize("hnd", [True, False], ids=["HND", "NHD"])
 @pytest.mark.parametrize("n_seq", [1, 3, 8])
@@ -3274,6 +3298,7 @@ def test_adapter_accepts_the_packed_paged_bottom_right_composition_and_sizes_its
     _validate_cfg_d256_sparse(cfg)
 
 
+@pytest.mark.cpu_only_test
 def test_adapter_declines_the_packed_paged_compositions_the_body_does_not_carry_by_name(sm107_host_target, monkeypatch):
     """The reject half of ``thd_paged_kv`` (frost-engine-contract section 9): the top-left composition, a prefix-form KV length, the split, the
     shared list, PDL and the lean tile under THD x paged -- each a typed decline naming the feature; a table whose row count is Q's batch

@@ -18,14 +18,17 @@ Kernels:
   (`quant/grouped_gemm_quant.py`, FC2 forward) in the output direction (section 4b).
 - dGLU backward on SM100, input direction (section 4a): `MoEGroupedGemmDgluDbiasBf16Kernel` (BF16) and
   `BlockScaledMoEGroupedGemmDgluDbiasKernel` (MXFP8).
+- Rubin (SM107): the block-scaled GLU twin `BlockScaledMoEGroupedGemmGluKernel` and dGLU twin
+  `BlockScaledMoEGroupedGemmDgluKernel` in the input direction (section 4a), and the quant twin
+  `BlockScaledMoEGroupedGemmQuantKernel` (`quant/moe_blockscaled_grouped_gemm_quant_rubin.py`) in the output direction
+  (section 4b).
 
 The GLU-forward, dGLU-backward and quant-forward wrappers (`grouped_gemm_glu_wrapper_sm100`,
-`grouped_gemm_dglu_wrapper_sm100`, `grouped_gemm_quant_wrapper_sm100`) take the SM100 options as keyword arguments
-(section 4c).
+`grouped_gemm_dglu_wrapper_sm100`, `grouped_gemm_quant_wrapper_sm100`) take the options as keyword arguments
+(section 4c), on SM107 for the Rubin GLU, dGLU and quant twins too.
 
-The Rubin (SM107) twins of the block-scaled and dGLU kernels take the same options in a later change. Both directions need
-`use_dynamic_sched=True`. Every option is off by default; with the defaults the generated code is the same as without this
-feature.
+Both directions need `use_dynamic_sched=True`. Every option is off by default; with the defaults the generated code is the
+same as without this feature.
 
 ## 1. Input direction: producer → GEMM
 
@@ -101,7 +104,7 @@ producer does not need a proxy fence of its own.
   its claim index passes the last tile (every M tile times `ceil(N / cluster tile N)`), before it waits on anything.
 - **Two GEMM launches on one counter:** a base kernel and a second kernel launched as its PDL dependent can share one
   workspace and claim from the same counter, and each tile is still computed once. Reset that workspace **once**,
-  before the base.
+  before the base. The second kernel takes tiles only if the base releases it at entry (`producer_is_pdl_primary`, §5).
 
 ### Liveness
 
@@ -190,13 +193,15 @@ routing.
 ## 4. Block-scaled and dGLU kernels
 
 On SM100 the block-scaled GLU kernel (FC1 forward) and the BF16 and MXFP8 dGLU kernels (backward) take the input
-direction (4a), and the block-scaled quant kernel (FC2 forward) the output direction (4b). The Rubin (SM107) twins are not
-wired yet.
+direction (4a), and the block-scaled quant kernel (FC2 forward) the output direction (4b). On Rubin (SM107) the
+block-scaled GLU and dGLU twins take the input direction with stock SF atoms or compact SFA rows, and the quant twin the
+output direction.
 
 ### 4a. Input direction: GLU and dGLU kernels
 
-The MXFP8 / NVFP4 block-scaled GLU kernel `BlockScaledMoEGroupedGemmGluBiasKernel` (`glu/`, FC1 forward, SM100) takes
-the BF16 GLU kernel's input-direction options: `streaming_signal_capacity`, `device_layout`, `use_pdl` and
+The MXFP8 / NVFP4 block-scaled GLU kernel `BlockScaledMoEGroupedGemmGluBiasKernel` (`glu/`, FC1 forward, SM100) and its
+Rubin twin `BlockScaledMoEGroupedGemmGluKernel` (`glu/moe_blockscaled_grouped_gemm_glu_rubin.py`, SM107) take the BF16
+GLU kernel's input-direction options: `streaming_signal_capacity`, `device_layout`, `use_pdl` and
 `launch_pdl_dependents_at_entry`. Sections 1 and 2 hold unchanged, and `signal[t]` also covers
 M tile t's scale factors:
 
@@ -206,7 +211,7 @@ M tile t's scale factors:
 | M tile t | A rows `[256 t, 256 (t + 1))` and SFA atom rows 2t and 2t + 1: the contiguous bytes `[t * 256 * Kc, (t + 1) * 256 * Kc)`, `Kc = round_up(ceil(K / sf_vec_size), 4)`. |
 | producer | Writes both, padding rows and padding scale columns included, before the release store of `signal[t]` (section 1, memory ordering). |
 | GEMM | The per-tile `fence.proxy.async.global` after the acquire orders the SFA TMA loads as well as A's. |
-| other | Dense weights, `padded_offsets` in global memory (no `use_single_group_runtime_offsets`), no `scheduler_counter`; cluster (2, 1) with the 2-CTA MMA. |
+| other | Dense weights, `padded_offsets` in global memory (no `use_single_group_runtime_offsets`), no `scheduler_counter`; cluster (2, 1) with the 2-CTA MMA; on Rubin no B-reuse. |
 
 #### Compact SFA (`compact_sfa_sf_warp=True`)
 
@@ -215,7 +220,7 @@ GLU kernel takes `sfa` as those rows and builds the atoms itself:
 
 | Item | Contract |
 |---|---|
-| SFA | Compact E8M0 rows `[M, K / 32]` (row r = A row r's scales, K order); MXFP8 only, `K % 512 == 0`, at least 4 A/B stages, the interleaved GLU layout. |
+| SFA | Compact E8M0 rows `[M, K / 32]` (row r = A row r's scales, K order); MXFP8 only, `K % 512 == 0`, at least 4 A/B stages. |
 | M tile t | A rows and compact SFA rows `[256 t, 256 (t + 1))`: the contiguous bytes `[t * 256 * K / 32, (t + 1) * 256 * K / 32)`. |
 | producer | Writes both, padding rows included, before the release store of `signal[t]`. |
 | GEMM | A dedicated SF warp (the last warp of each CTA) reads the tile's rows with L2-only loads (`ld.global.cg`) after the tile's acquire, and stores each row's 4-scale word of a K tile into the stage's SF atom. The TMA warp loads no SFA. |
@@ -240,26 +245,47 @@ release fence still emits a hardware async-proxy fence, the handoff takes hundre
 stale copy to read, so the PTX proxy rule it enforces is guarded by review, not by tests (racecheck does not model it
 either). Moving the arrive before the stores is caught (the producer and release-order tests fail).
 
+On Rubin (SM107) the same option, `compact_sfa_sf_warp=True`, makes the GLU twin (MXFP8 and NVFP4) and the dGLU twin
+(MXFP8) read the compact rows directly. There is no SF warp and no SF atom: a CTA tile's 128 rows are already SM107's
+128-lane SFA layout in tensor memory, so callers pass the same rows on either architecture:
+
+| Item | Contract |
+|---|---|
+| SFA | Compact rows `[M, K / sf_vec_size]`, row r = A row r's scales in K order: E8M0 (MXFP8, `sf_vec_size` 32) or E4M3 / E5M3 (NVFP4, 16; GLU only). `K % 512 == 0` (checked when K is static); cluster (2, 1) with the 2-CTA MMA; no B-reuse. MXFP8 then runs a 128-deep K tile (two K = 64 MMAs). |
+| M tile t | A rows and compact SFA rows `[256 t, 256 (t + 1))`: the contiguous bytes `[t * 256 * K / sf_vec_size, (t + 1) * 256 * K / sf_vec_size)`. |
+| producer | Writes both, padding rows included, before the release store of `signal[t]`. |
+| GEMM | Each CTA's TMA warp loads its tile's 128 rows as 2-D boxes, after the tile's acquire and the per-tile `fence.proxy.async.global`: NVFP4 2 K tiles per box (128 rows x 32 bytes, 32-byte swizzled, whole L2 sectors), MXFP8 4 K tiles (128 rows x 16 bytes). The leader's MMA copies each 16-byte column of a box with one `tcgen05.cp` 128x128b into 4 tensor memory columns, lane r = row r, and issues the block-scaled `tcgen05.mma` with instruction descriptor bit 26 (the SFA layout) set: one copy per K tile for NVFP4, one per 4 K tiles for MXFP8. |
+
+A box lands on its own barrier, which only the TMA warp waits on. The TMA warp hands the box to the MMA `A/B stages - 3 -
+(K tiles per box) / 2` K tiles after loading it (the A/B stage count is rounded down to whole boxes): it waits for the box's
+barrier, then the elected lane issues `fence.release.sync_restrict::shared::cta.cluster` and
+`mbarrier.arrive.relaxed.cluster` on the leader's full barrier of each of the box's stages. The MMA leader acquires them
+as above, then copies. The lag keeps about 3 stages of the MMA's runway ahead of the handoff; an MMA that takes each
+stage as soon as its box lands is slower at short K. A tile's last boxes are therefore handed off while the TMA warp loads
+the next tile's K tiles, or after its last tile: with the signal scheduler, a tile finishes once the next M tile this CTA
+claims is ready, or once the scheduler has none left.
+
 #### Backward dGLU
 
 The dGLU kernels `MoEGroupedGemmDgluDbiasBf16Kernel` (BF16) and `BlockScaledMoEGroupedGemmDgluDbiasKernel` (MXFP8), both
-in `dglu/` on SM100, compute FC1's backward activation: dY x W2 with the dGLU epilogue over the saved pre-activation C.
+in `dglu/` on SM100, and the MXFP8 Rubin twin `BlockScaledMoEGroupedGemmDgluKernel` (SM107, stock SF atoms or compact rows) compute FC1's backward activation: dY x W2 with the dGLU epilogue over the saved pre-activation C.
 They read the dispatched output gradient dY as A, so the backward dispatch is the producer and `signal[t]` covers dY's
 rows of M tile t (and, for MXFP8, their scales) exactly as A's for the forward GLU. C, prob, alpha, beta and B are
 ordinary inputs that must be complete before the GEMM starts.
 
 | Item | Contract |
 |---|---|
-| options | `streaming_signal_capacity`, `use_pdl` and `launch_pdl_dependents_at_entry`; MXFP8 also `compact_sfa_sf_warp` (as above). No `device_layout`: the expert layout is known before the backward dispatch. |
+| options | `streaming_signal_capacity`, `use_pdl` and `launch_pdl_dependents_at_entry`; MXFP8 also `compact_sfa_sf_warp` (SM100 and SM107, as above). No `device_layout`: the expert layout is known before the backward dispatch. |
 | M tile t | dY rows `[256 t, 256 (t + 1))`; MXFP8: their SF atoms or compact scale rows, as for the GLU. |
-| outputs | D, the row and column SFD and dprob are written per tile as without a producer. With `deterministic=True` dprob has one slot per N tile, so it is bitwise independent of the release order. |
-| other | Dense weights, `padded_offsets` in global memory, cluster (2, 1) with the 2-CTA MMA. |
+| outputs | D, the row and column SFD and dprob are written per tile as without a producer. With `deterministic=True` (SM100 and SM107) dprob has one slot per N tile, so it is bitwise independent of the release order. Without it the partials are added with fp32 atomics in tile arrival order, so dprob is not deterministic (not even across replays without a producer); D is. |
+| other | Dense weights, `padded_offsets` in global memory, cluster (2, 1) with the 2-CTA MMA; on Rubin no B-reuse. |
 
 ### 4b. Output direction: quant kernel (FC2 forward)
 
 The SM100 block-scaled quant kernel `BlockScaledMoEGroupedGemmQuantKernel` takes the output direction with the same
 options as the BF16 plain kernel: `streaming_output_notify`, `use_pdl` and `launch_pdl_dependents_at_entry`. Section 3
-holds unchanged, with these limits:
+holds unchanged, with these limits. The Rubin (SM107) quant twin (`quant/moe_blockscaled_grouped_gemm_quant_rubin.py`)
+takes the same options with the same contract.
 
 | Item | Contract |
 |---|---|
@@ -270,19 +296,21 @@ holds unchanged, with these limits:
 
 ### 4c. Through the wrappers
 
-The GLU-forward, dGLU-backward and quant-forward wrappers take the SM100 options of sections 4a and 4b as keyword
-arguments appended at the end of their signatures. The defaults leave the call, its compiled kernel and its generated
-code unchanged.
+The GLU-forward, dGLU-backward and quant-forward wrappers take the options of sections 4a and 4b as keyword arguments
+appended at the end of their signatures: on SM100 every option, on SM107 (Rubin) the input-direction options of the GLU
+and dGLU twins (section 4a) and the output-direction options of the quant twin (section 4b). The defaults leave the
+call, its compiled kernel and its generated code unchanged.
 
 | Wrapper | Keywords (defaults) |
 |---|---|
-| `grouped_gemm_glu_wrapper_sm100` | `streaming_signal_capacity=None`, `streaming_signal_workspace=None`, `device_layout=False`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False`, `compact_sfa_sf_warp=False` |
-| `grouped_gemm_dglu_wrapper_sm100` | `streaming_signal_capacity=None`, `streaming_signal_workspace=None`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False`, `compact_sfa_sf_warp=False` (MXFP8 only) |
+| `grouped_gemm_glu_wrapper_sm100` | `streaming_signal_capacity=None`, `streaming_signal_workspace=None`, `device_layout=False`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False`, `compact_sfa_sf_warp=False`, `producer_is_pdl_primary=False` |
+| `grouped_gemm_dglu_wrapper_sm100` | `streaming_signal_capacity=None`, `streaming_signal_workspace=None`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False`, `compact_sfa_sf_warp=False` (MXFP8 only), `producer_is_pdl_primary=False` |
 | `grouped_gemm_quant_wrapper_sm100` | `streaming_output_notify=None`, `streaming_signal_workspace=None`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False` |
 
 | Item | Contract |
 |---|---|
-| backends | SM100 block-scaled GLU (FC1 forward), BF16 and MXFP8 dGLU (backward), block-scaled quant (FC2 forward); dense weights, `use_dynamic_sched=True`. The BF16 GLU backend, the Rubin (SM107) kernels and JAX arrays raise `NotImplementedError` when any option is set. Prepared calls (`prepare_grouped_gemm`) reject them too. |
+| backends | SM100 block-scaled GLU (FC1 forward), BF16 and MXFP8 dGLU (backward), block-scaled quant (FC2 forward); SM107 block-scaled GLU, dGLU and quant (the Rubin twins); dense weights, `use_dynamic_sched=True`. The BF16 GLU backend and JAX arrays raise `NotImplementedError` naming the options set. Prepared calls (`prepare_grouped_gemm`) reject them too. |
+| SM107 | The Rubin twins' limits of section 4a hold: `compact_sfa_sf_warp` takes MXFP8 or NVFP4 rows on the GLU and MXFP8 rows on the dGLU (otherwise `ValueError` naming the option); the MXFP8 GLU takes them only with an FP8 D, since with a 16-bit D the SFD outputs of the MXFP8 recipe leave fewer than the 6 A/B stages the rows need (`ValueError`), and the Rubin GLU writes C (`generate_c=True`; without C it raises `NotImplementedError` with or without the options). |
 | workspace | **Caller-owned.** With `streaming_signal_capacity` (or an enabled `streaming_output_notify`) pass `streaming_signal_workspace`: a contiguous CUDA `torch.uint8` tensor on the operands' device, 128-byte aligned, of at least `total_bytes` from the kernel-free `streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)` (quant: `streaming_output_notify_offsets(streaming_output_notify=)`). The wrapper never allocates, resets or keeps it; a wrong one raises `ValueError` before any launch, as does a workspace passed without its option. The caller resets it before every call (`reset_streaming_signal_workspace(..., streaming_signal_capacity=, num_experts=)`); the N_CHUNK `signal[]` resets itself unless `caller_reset` (section 3). Use one workspace per GEMM in flight. |
 | `signal[]` | A view of the workspace at the offsets above, handed to the producer (input) or the consumer (N_CHUNK) zero-copy. |
 | `device_layout` (GLU) | `padded_offsets` may be the view `layout[1:]` of the producer's `layout` buffer (4-byte aligned; section 2). |
@@ -312,8 +340,36 @@ out = grouped_gemm_glu_wrapper_sm100(
 
 | Option | Effect | Use |
 |---|---|---|
-| `use_pdl=True` | The GEMM launches as the programmatic dependent of the kernel before it on the stream, so it can start before that kernel ends; at exit every thread waits for that grid (`griddepcontrol.wait`). With `N_CHUNK` and its own reset, that kernel is the reset, and the wait moves to entry (see §3, Reset). It is rejected whenever the GEMM call enqueues its helper kernel right before the GEMM (discrete weights, or the dynamic scheduler with neither `streaming_signal_capacity` nor a caller's `scheduler_counter`), other than that own reset: the GEMM reads what the helper writes (B descriptors, the claim counter) before its exit wait. The constructor rejects what it can tell; the dependence on `scheduler_counter` is rejected at trace time. | The GEMM runs beside its producer on one stream (`streaming_signal_capacity`), or `N_CHUNK` with its own reset. |
-| `launch_pdl_dependents_at_entry=True` (plain, GLU, block-scaled quant and dGLU kernels) | The GEMM lets its own dependent launch at entry. | A second GEMM on the same counter, an `N_CHUNK` consumer, or the next GEMM of a chain takes the SMs this grid leaves. |
+| `use_pdl=True` | The GEMM launches as the programmatic dependent of the kernel before it on the stream, so it can start before that kernel ends; at exit every thread waits for that grid (`griddepcontrol.wait`). With `N_CHUNK` and its own reset, that kernel is the reset, and the wait moves to entry (see §3, Reset). It is rejected whenever the GEMM call enqueues its helper kernel right before the GEMM (discrete weights without `descriptors_prebuilt=True`, or the dynamic scheduler with neither `streaming_signal_capacity`, a caller's `scheduler_counter`, nor `N_CHUNK` `caller_reset=True` with `descriptors_prebuilt=True`), other than that own reset: the GEMM reads what the helper writes (B descriptors, the claim counter) before its exit wait. The constructor rejects what it can tell; the dependence on `scheduler_counter` is rejected at trace time. | The GEMM runs beside its producer on one stream (`streaming_signal_capacity`), or `N_CHUNK` with its own reset. |
+| `launch_pdl_dependents_at_entry=True` (plain, GLU, block-scaled quant and dGLU kernels) | The GEMM lets its own dependent launch at entry. With `streaming_signal_capacity` it does so once each CTA's claims have ended instead: a kernel that lets its dependents launch must not then wait on a grid that may still need SMs, and before its last claim the GEMM waits on the producer. `producer_is_pdl_primary=True` keeps the release at entry; set it only when the producer is the GEMM's PDL primary on the same stream, so every producer CTA is resident or done before the GEMM launches. | A second GEMM on the same counter, an `N_CHUNK` consumer, or the next GEMM of a chain takes the SMs this grid leaves. |
+| `descriptors_only=True` / `descriptors_prebuilt=True` (SM100/103 low-level `*Kernel` classes) | Splits per-expert TMA descriptor construction (`helper_kernel`) out of the GEMM call so discrete weights (and stock block-scaled wgrad) can run inside a single-stream PDL / streaming-signal chain without an inline `helper_kernel` breaking the PDL dependency. Mutually exclusive; `descriptors_only=True` runs without `use_pdl=True` and leaves dynamic scheduler counters untouched. | See §5a below. |
+
+### 5a. Prebuilt per-expert TMA descriptors (`descriptors_only` / `descriptors_prebuilt`)
+
+On SM100/103, the eight low-level grouped GEMM kernel classes (`BlockScaledMoEGroupedGemmGluBiasKernel`,
+`MoEGroupedGemmGluBiasBf16Kernel`, `BlockScaledMoEGroupedGemmDgluDbiasKernel`, `MoEGroupedGemmDgluDbiasBf16Kernel`,
+`BlockScaledMoEGroupedGemmQuantKernel`, `MoEGroupedGemmBf16Kernel`, `BlockScaledMoEGroupedGemmWgradKernel`, and
+`MoEGroupedGemmWgradBF16Kernel`) accept two mutually exclusive compile-time flags:
+
+1. **Stage 1 (`descriptors_only=True`, `use_pdl=False`)**: Launches only `helper_kernel` to build per-expert TMA
+   descriptors into the caller-owned `workspace`, publishes them with `fence.proxy.tensormap::generic.release.gpu`, and
+   returns without touching dynamic scheduler counters or launching the main GEMM.
+2. **Stage 2 (`descriptors_prebuilt=True`, optionally with `use_pdl=True`, `streaming_signal_capacity`,
+   `streaming_output_notify`, or wgrad `pdl_mode="trigger_then_wait_at_exit"`)**: Skips descriptor construction in
+   `helper_kernel` and launches the main GEMM directly, reading the prebuilt descriptors from `workspace`.
+
+Ordering and CUDA-graph contract:
+
+- **Workspace layout match:** Compile Stage 1 and Stage 2 with the same `weight_mode`, `expert_cnt`, tile/cluster shape,
+  and streaming configuration so both agree on `get_workspace_bytes()` and descriptor/signal offsets.
+- **Reset before Stage 1:** Any workspace zeroing or `reset_streaming_signal_workspace` that touches `[0, desc_bytes)`
+  must run *before* the `descriptors_only=True` launch.
+- **Complete Stage 1 before the PDL chain:** `descriptors_only=True` must complete before the PDL chain starts; never
+  make `descriptors_only=True` the immediate PDL primary of a `wait_at_exit` `descriptors_prebuilt=True` GEMM.
+- **Workspace reuse & CUDA Graph replay:** Stage 1 publishes each descriptor via `store_tma_desc(..., publish=True)` and
+  Stage 2's TMA warps acquire each expert's descriptor via `fence.proxy.tensormap::generic.acquire.gpu`
+  (`tensormap_ptr_for_copy(..., acquire=True)` / `acquire_tma_desc`). Reusing the same workspace across layers or
+  replaying a captured CUDA graph that overwrites descriptors in place is therefore coherent.
 
 ## 6. Sketches
 
@@ -375,10 +431,10 @@ Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py` (B
 - `streaming_signal_capacity` and `N_CHUNK` cannot be combined in one kernel; both need `use_dynamic_sched=True`.
 - N must be known at build time (dense B).
 - `device_layout` requires `streaming_signal_capacity`.
-- Covered today: the BF16 plain and GLU grouped GEMM forward kernels (sections 1-3); on SM100 the input direction on the
-  block-scaled GLU forward kernel and the BF16 and MXFP8 dGLU kernels (section 4a), and `N_CHUNK` on the block-scaled
-  quant forward kernel with BF16 D (section 4b), and both through the GLU, dGLU and quant wrappers (section 4c). The Rubin
-  (SM107) kernels and other recipes are not wired up yet.
+- Covered today: the BF16 plain and GLU grouped GEMM forward kernels (sections 1-3); the input direction on the
+  block-scaled GLU forward kernel and the BF16 and MXFP8 dGLU kernels, SM100 and the Rubin twins (section 4a);
+  `N_CHUNK` on the block-scaled quant forward kernel with BF16 D, SM100 and the Rubin twin (section 4b); and
+  all of them through the GLU, dGLU and quant wrappers (section 4c). Other recipes are not wired up yet.
 
 ## 7. BF16 wgrad, input direction
 
@@ -393,6 +449,7 @@ vector, not from its own workspace: `streaming_signal_rows=R` at construction an
 | wait | Per tile, the TMA warp acquires every entry covering the tile's expert rows, then issues `fence.proxy.async.global` before its loads. |
 | reset | The caller, before the producer starts. The GEMM never writes `signal[]`. |
 | options | `pdl_mode="trigger_then_wait_at_exit"` with `use_pdl` and, with `atomic_counter_claim`, a caller's `scheduler_counter`: the GEMM runs as the producer's programmatic dependent and waits for it at exit. |
+| release | `launch_pdl_dependents_at_entry=True` releases the GEMM's dependent once each CTA's TMA warp has passed its last signal wait, as in §5; `producer_is_pdl_primary=True` keeps it at entry. `pdl_mode="wait_then_trigger"` releases at that point too, not right after its wait: the predecessor's end does not make the signal ready. `pdl_mode="trigger_then_wait_at_exit"` keeps its entry trigger: the GEMM runs beside its primary, the producer. |
 
 ## Acknowledgements
 

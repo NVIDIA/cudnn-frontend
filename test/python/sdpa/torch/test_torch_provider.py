@@ -20,7 +20,12 @@ The engine Router picks the serving plan (FROST OSS kernels or cuDNN-backend
 engines) per configuration — these tests pass on either route.
 """
 
+import json
 import math
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -42,7 +47,7 @@ import torch.nn.functional as F  # noqa: E402
 
 import cudnn.torch as provider  # noqa: E402
 from cudnn.torch import sdpa_provider  # noqa: E402
-from sdpa.torch._provider_test_utils import assert_public_rejection, cudnn_rejection_reasons, provider_varlen  # noqa: E402
+from sdpa.torch._provider_test_utils import assert_public_rejection, cudnn_rejection_reasons, error_beyond_tolerance, provider_varlen  # noqa: E402
 
 # Public calls follow the installed Torch selector. The separate operator
 # parameter keeps FE numerical coverage on architectures/GQA/windows that
@@ -176,6 +181,115 @@ def test_attn_mask_without_a_python_plan_runs_the_cpp_worker(monkeypatch):
 
 
 @pytest.mark.L0
+def test_deterministic_request_never_reaches_the_cpp_worker(monkeypatch):
+    """The C++ worker has no deterministic cuDNN plan: a deterministic request alerts instead of running it."""
+    q, k, v = (torch.randn(1, 2, 128, 64, dtype=torch.bfloat16, device="cuda") for _ in range(3))
+    lse = torch.zeros(1, 2, 128, dtype=torch.float32, device="cuda")
+    seed = torch.zeros((), dtype=torch.int64, device="cuda")
+    before = dict(provider.calls)
+    was = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled())
+    torch.use_deterministic_algorithms(True)
+    try:
+        with pytest.raises(RuntimeError, match="deterministic"):
+            sdpa_provider._bwd(q, q, k, v, q, lse, seed, seed, None, None, None, 128, 128, 0.1, False)
+    finally:
+        torch.use_deterministic_algorithms(was[0], warn_only=was[1])
+    assert provider.calls == before, "a deterministic request reached the C++ worker"
+    # warn_only: the alert is a warning and the call goes on to the worker.
+    monkeypatch.setattr(torch.ops.aten, "_cudnn_attention_backward", lambda *args, **kwargs: "worker")
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        with pytest.warns(UserWarning, match="deterministic"):
+            assert sdpa_provider._bwd(q, q, k, v, q, lse, seed, seed, None, None, None, 128, 128, 0.1, False) == "worker"
+    finally:
+        torch.use_deterministic_algorithms(was[0], warn_only=was[1])
+
+
+@pytest.mark.L0
+def test_worker_build_failure_is_recorded_per_configuration_and_thread(monkeypatch):
+    """A configuration whose graph build raised is not sent again from that thread. Another configuration, another
+    thread, an execution error and an out-of-memory error reach the worker."""
+    import threading
+
+    monkeypatch.setattr(sdpa_provider, "_worker_failures", threading.local())
+    entered = []
+    build = "cuDNN Frontend error: no plan"
+
+    def failing(kind, message):
+        def call():
+            entered.append(message)
+            raise kind(message)
+
+        return call
+
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="no plan"):
+            sdpa_provider._worker("bwd", ("a",), failing(RuntimeError, build))
+    assert entered == [build]
+    for name, config in (("bwd", ("b",)), ("fwd", ("a",))):
+        with pytest.raises(RuntimeError, match="no plan"):
+            sdpa_provider._worker(name, config, failing(RuntimeError, build))
+    assert len(entered) == 3
+
+    other_thread = []
+    thread = threading.Thread(target=lambda: other_thread.append(sdpa_provider._worker("bwd", ("a",), lambda: 7)))
+    thread.start()
+    thread.join()
+    assert other_thread == [7]
+
+    for kind, message in ((RuntimeError, "cuDNN SDPA execution failed with error code 3"), (torch.OutOfMemoryError, "CUDA out of memory")):
+        entered.clear()
+        for _ in range(2):
+            with pytest.raises(kind):
+                sdpa_provider._worker("fwd", ("c",), failing(kind, message))
+        assert len(entered) == 2
+    assert sdpa_provider._worker("fwd", ("c",), lambda: 7) == 7
+
+
+_UNBUILDABLE_BIAS_CHILD = """
+import faulthandler, sys
+faulthandler.enable()
+import torch
+import cudnn
+import cudnn.torch as provider
+from cudnn.torch import sdpa_provider
+
+assert cudnn.__file__ == sys.argv[1], cudnn.__file__
+overrides = provider.install_sdpa_overrides()  # kept: the registrations live as long as the handle
+B, H, S, D = 2, 4, 64, 100  # a head dim no cuDNN plan serves, with an attention bias
+gen = torch.Generator().manual_seed(0)
+q, k, v, o = (torch.randn(B, H, S, D, generator=gen).to("cuda", torch.bfloat16) for _ in range(4))
+bias = torch.randn(B, 1, S, S, generator=gen).to("cuda", torch.bfloat16)
+lse = torch.randn(B, H, S, 1, generator=gen).to("cuda")
+zero = torch.zeros((), dtype=torch.long, device="cuda")
+calls = {
+    "fwd": lambda: torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, bias, True, 0.0, False, False),
+    "bwd": lambda: torch.ops.aten._scaled_dot_product_cudnn_attention_backward(o, q, k, v, o, lse, zero, zero, bias, None, None, S, S, 0.0, False),
+}
+for name, call in calls.items():
+    messages = []
+    for _ in range(3):
+        try:
+            call()
+        except RuntimeError as error:
+            messages.append(str(error))
+    assert len(messages) == 3 and len(set(messages)) == 1, (name, messages)
+assert sdpa_provider.calls["fwd_cpp"] == 3 and sdpa_provider.calls["bwd_cpp"] == 3, sdpa_provider.calls
+print("EVERY_CALL_RAISED")
+"""
+
+
+@pytest.mark.L0
+def test_unbuildable_bias_configuration_raises_on_every_call():
+    """An attention bias no plan serves: the second and third identical calls raise as the first did, forward and backward."""
+    import subprocess
+    import sys
+
+    result = subprocess.run([sys.executable, "-c", _UNBUILDABLE_BIAS_CHILD, cudnn.__file__], capture_output=True, text=True, timeout=600)
+    assert result.returncode == 0 and "EVERY_CALL_RAISED" in result.stdout, f"rc={result.returncode}\n{result.stdout[-1500:]}\n{result.stderr[-3000:]}"
+
+
+@pytest.mark.L0
 def test_per_key_mask_detection():
     keep = torch.ones(2, 1, 1, 64, dtype=torch.bool, device="cuda")
     for mask, batches in ((keep.expand(2, 4, 32, 64), 2), (keep[:1].expand(2, 1, 32, 64), 1), (keep.expand(2, 1, 1, 64), 2)):
@@ -186,7 +300,8 @@ def test_per_key_mask_detection():
 
 
 def ref_varlen(q, k, v, cu_q, cu_kv, is_causal, window_left=-1, window_right=-1):
-    """Per-sequence fp32 dense reference; returns (out, q_ref, k_ref, v_ref)."""
+    """Per-sequence fp32 dense reference; returns (out, q_ref, k_ref, v_ref). The diagonal of a causal or windowed
+    mask ends at the last query and the last key of each sequence, where Flash anchors it."""
     qr, kr, vr = (t.detach().float().requires_grad_(True) for t in (q, k, v))
     Hq, Hkv = q.shape[1], k.shape[1]
     outs = []
@@ -201,7 +316,7 @@ def ref_varlen(q, k, v, cu_q, cu_kv, is_causal, window_left=-1, window_right=-1)
             vi = vi.repeat_interleave(Hq // Hkv, dim=1)
         s = torch.einsum("bhqd,bhkd->bhqk", qi, ki) * q.shape[-1] ** -0.5
         Sq, Skv = qi.shape[2], ki.shape[2]
-        ii = torch.arange(Sq, device=q.device).view(-1, 1)
+        ii = torch.arange(Sq, device=q.device).view(-1, 1) + (Skv - Sq)
         jj = torch.arange(Skv, device=q.device).view(1, -1)
         mask = torch.zeros(Sq, Skv, dtype=torch.bool, device=q.device)
         if is_causal:
@@ -280,24 +395,41 @@ def test_varlen_attn(Hq, Hkv, D, lens, window, enable_gqa, kv_packed, entrypoint
     ref, qr, kr, vr = ref_varlen(q, k, v, cu, cu, is_causal, window[0], window[1])
     ref.backward(grad.float())
     if kv_packed:
-        kv_grad = torch.stack([kr.grad, vr.grad], dim=1)
-        dk_err = dv_err = (kv.grad.float() - kv_grad).abs().max().item()
+        pairs = {"dk": (kv.grad[:, 0], kr.grad), "dv": (kv.grad[:, 1], vr.grad)}
     else:
-        dk_err = (k.grad.float() - kr.grad).abs().max().item()
-        dv_err = (v.grad.float() - vr.grad).abs().max().item()
+        pairs = {"dk": (k.grad, kr.grad), "dv": (v.grad, vr.grad)}
+    pairs.update(o=(out, ref), dq=(q.grad, qr.grad))
 
     # dk/dv accumulate Hq/Hkv gradient groups in bf16 — error grows ~sqrt(group)
     # (stock flash shows the same inflation on GQA).
     group = Hq // Hkv
     tol = {"o": 2.5e-2, "dq": 2.5e-2, "dk": 2.5e-2 * group**0.5, "dv": 2.5e-2 * group**0.5}
-    errs = {
-        "o": (out.float() - ref).abs().max().item(),
-        "dq": (q.grad.float() - qr.grad).abs().max().item(),
-        "dk": dk_err,
-        "dv": dv_err,
-    }
-    for name, e in errs.items():
-        assert e < tol[name], f"{name}: err {e:.4f} tol {tol[name]:.4f}"
+    for name, (got, want) in pairs.items():
+        excess, worst = error_beyond_tolerance(got, want, tol[name])
+        assert excess < 0, f"{name}: err {worst:.4f} tol {tol[name]:.4f}"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("window", [(-1, 0), (64, 0), (32, 16)], ids=["causal", "window-64", "window-asymmetric"])
+def test_varlen_diagonal_ends_at_the_last_query_and_key(window):
+    """Sequences with fewer queries than keys: forward and gradients follow the mask anchored at each sequence's end."""
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    lens_q, lens_k = [200, 77, 129], [333, 300, 129]
+    cu_q, cu_k = (torch.nn.functional.pad(torch.tensor(n, device="cuda").cumsum(0), (1, 0)).to(torch.int32) for n in (lens_q, lens_k))
+    q = torch.randn(sum(lens_q), 8, 128, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
+    k = torch.randn(sum(lens_k), 8, 128, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
+    v = torch.randn(sum(lens_k), 8, 128, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
+    fwd0, bwd0 = provider.calls["fwd"], provider.calls["bwd"]
+    with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+        out, _ = provider_varlen(q, k, v, cu_q, cu_k, max(lens_q), max(lens_k), window)
+    grad = torch.randn(out.shape, dtype=out.dtype, device="cuda", generator=gen)
+    out.backward(grad)
+    assert provider.calls["fwd"] == fwd0 + 1 and provider.calls["bwd"] == bwd0 + 1, "provider did not intercept"
+    ref, qr, kr, vr = ref_varlen(q, k, v, cu_q, cu_k, window[1] == 0, window[0], window[1])
+    ref.backward(grad.float())
+    for name, got, want in (("o", out, ref), ("dq", q.grad, qr.grad), ("dk", k.grad, kr.grad), ("dv", v.grad, vr.grad)):
+        error = (got.float() - want).abs().max().item()
+        assert error < 2.5e-2 * max(want.abs().max().item(), 1.0), f"{name}: err {error:.4f}"
 
 
 @pytest.mark.L0
@@ -464,3 +596,47 @@ def test_varlen_attn_out_with_an_undeclarable_pitch_falls_back(strides):
     out = torch.empty(T * strides[0] + 64, dtype=torch.bfloat16, device="cuda").as_strided((T, H, D), strides)
     lse = sp._varlen_fwd_out(out, q, k, v, cu, cu, mx, mx, is_causal=True)
     assert torch.equal(out, ref_o) and torch.equal(lse, ref_lse)
+
+
+# Runs in a fresh interpreter where cutlass and tvm_ffi, the CuTe DSL runtime, cannot be imported.
+_WITHOUT_CUTEDSL = """
+import json, sys
+class _NoCuteDsl:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("cutlass", "tvm_ffi"):
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+sys.meta_path.insert(0, _NoCuteDsl())
+
+import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+import cudnn.torch as provider
+
+overrides = provider.install_sdpa_overrides()
+torch.manual_seed(0)
+q, k, v = (torch.randn(2, 4, 256, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(3))
+with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+    out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+out.backward(torch.ones_like(out))
+grads = [t.grad.float() for t in (q, k, v)]
+ref_q, ref_k, ref_v = (t.detach().float().requires_grad_(True) for t in (q, k, v))
+with sdpa_kernel([SDPBackend.MATH]):
+    ref = F.scaled_dot_product_attention(ref_q, ref_k, ref_v, is_causal=True)
+ref.backward(torch.ones_like(ref))
+overrides.remove()
+pairs = [(out.float(), ref)] + [(g, r.grad) for g, r in zip(grads, (ref_q, ref_k, ref_v))]
+errors = [((a - b).abs().max() / b.abs().max()).item() for a, b in pairs]
+print("@@" + json.dumps({"calls": dict(provider.sdpa_provider.calls), "errors": errors, "cutlass": "cutlass" in sys.modules}))
+"""
+
+
+@pytest.mark.L0
+def test_sdpa_is_served_without_the_cutedsl_runtime():
+    """Without nvidia-cutlass-dsl and apache-tvm-ffi, the cuDNN backend engines serve; FROST declines instead of failing."""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(Path(cudnn.__file__).parents[1]), os.environ.get("PYTHONPATH", "")]))
+    run = subprocess.run([sys.executable, "-c", _WITHOUT_CUTEDSL], capture_output=True, text=True, env=env)
+    assert run.returncode == 0, run.stderr[-2000:]
+    result = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("@@"))[2:])
+    assert result["calls"]["fwd"] == 1 and result["calls"]["bwd"] == 1, result
+    assert max(result["errors"]) < 2e-2, result  # relative to the largest reference value
+    assert not result["cutlass"], result

@@ -26,7 +26,7 @@ from ......helpers.ptx_helpers import (
     stg_e8m0_from_f32,
     stg_e8m0x8_from_f32,
 )
-from ..helpers.utils import swiglu_act, dswiglu_act, quant_sfd_row, quant_sfd_col
+from ......helpers.act_quant import swiglu_act, dswiglu_act, quant_sfd_row, quant_sfd_col
 from ......quant_def import CombineFormat
 from .....schedulers.fc12_mapping import BlockPhase
 from ..fwd_glu.glu_mxfp8_fc12_epilogue import Fc2OutputDest
@@ -85,17 +85,19 @@ class DgluMxfp8Epilogue:
         epilogue_warp_ids: Tuple[int, ...] = (0, 1, 2, 3),
         static_expert_shape: Optional[Tuple[int, int, int]] = None,
         token_back_by_dispatch: bool = False,
+        rows_to_pool: bool = False,
         epi_flag_batch: Optional[Tuple[int, int]] = (1, 1),
         dfc2_recompute: bool = False,
         dfc2_col_output: bool = False,
         dfc2_subtile_publish: bool = False,
-        use_scaled_cvt: bool = False,
         fc2_in_kernel_topk_reduce: bool = False,
         combine_format: Optional[CombineFormat] = None,
         combine_hidden: Optional[int] = None,
         act_func: str = "swiglu",
         gate_up_clamp: Optional[float] = None,
+        gate_up_interleaved: bool = True,
     ) -> None:
+        self._gate_up_interleaved = gate_up_interleaved
         # The memory/communication options share Rubin's epilogue ABI; the
         # overlapped SM100 accumulator geometry remains architecture-specific.
         for name, value, choices in (
@@ -156,6 +158,7 @@ class DgluMxfp8Epilogue:
         self._num_accumulator_tmem_cols = self._cta_tile_n * self._num_acc_stage - self._num_sf_tmem_cols
 
         self._token_back_by_dispatch = token_back_by_dispatch
+        self._rows_to_pool = rows_to_pool
         # In-kernel top-k reduce
         self._reduce_topk_in_epilogue = (
             fc2_in_kernel_topk_reduce and not token_back_by_dispatch
@@ -173,22 +176,6 @@ class DgluMxfp8Epilogue:
             + (1 if dfc2_recompute else 0)
         )
         self._dfc2_subtile_publish = dfc2_subtile_publish
-        if not isinstance(use_scaled_cvt, bool):
-            raise TypeError("use_scaled_cvt must be a bool")
-        if use_scaled_cvt:
-            raise NotImplementedError(
-                "Blackwell dGLU does not support use_scaled_cvt=True: "
-                "cvt.scaled::n1::ue8m0 requires a Rubin-family target. "
-                "Select use_scaled_cvt=False for the portable conversion path."
-            )
-        if use_scaled_cvt and self.sf_dtype is not cutlass.Float8E8M0FNU:
-            raise ValueError("use_scaled_cvt requires UE8M0 scale factors")
-        if use_scaled_cvt and self.fc1_output_dtype not in (
-            cutlass.Float8E4M3FN,
-            cutlass.Float8E5M2,
-        ):
-            raise ValueError("use_scaled_cvt requires an FP8 output type")
-        self._use_scaled_cvt = use_scaled_cvt
 
         # combine_format determines the dfc1 (final grad_x) combine encoding.
         if combine_format is None:
@@ -515,10 +502,24 @@ class DgluMxfp8Epilogue:
             _epilog_sync.arrive_and_wait()
 
             # Compute GMEM tile pointers for this subtile.
-            gate_col_idx = (
-                work_tile_info.tile_n_idx * cutlass.Int32(n_col_strips_per_tile)
-                + subtile_idx * cutlass.Int32(2)
-            )
+            store_valid_tokens = valid_tokens
+            if cutlass.const_expr(self._gate_up_interleaved):
+                gate_col_idx = (
+                    work_tile_info.tile_n_idx * cutlass.Int32(n_col_strips_per_tile)
+                    + subtile_idx * cutlass.Int32(2)
+                )
+                up_col_idx = gate_col_idx + cutlass.Int32(1)
+            else:
+                # Strip s of tile t is gate strip t*8+s and the up strip half the width later.
+                half_col_strips = real_fc1_output.shape[1] // cutlass.Int32(2 * EpilogueTileN)
+                gate_col_idx = (
+                    work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n // EpilogueTileN)
+                    + subtile_idx
+                )
+                up_col_idx = gate_col_idx + half_col_strips
+                # A strip past the gate half belongs to no column: it must not land in the up half.
+                if gate_col_idx >= half_col_strips:
+                    store_valid_tokens = cutlass.Int32(0)
             g_gate = cute.local_tile(
                 real_fc1_output,
                 (self._cta_tile_m, EpilogueTileN, 1),
@@ -527,7 +528,7 @@ class DgluMxfp8Epilogue:
             g_up = cute.local_tile(
                 real_fc1_output,
                 (self._cta_tile_m, EpilogueTileN, 1),
-                (base_token_tile, gate_col_idx + cutlass.Int32(1), cutlass.Int32(0)),
+                (base_token_tile, up_col_idx, cutlass.Int32(0)),
             )[(None, None, 0)]
             g_col_gate = None
             g_col_up = None
@@ -540,7 +541,7 @@ class DgluMxfp8Epilogue:
                 g_col_up = cute.local_tile(
                     real_fc1_col_output,
                     (self._cta_tile_m, EpilogueTileN, 1),
-                    (base_token_tile, gate_col_idx + cutlass.Int32(1), cutlass.Int32(0)),
+                    (base_token_tile, up_col_idx, cutlass.Int32(0)),
                 )[(None, None, 0)]
             g_recompute = None
             if cutlass.const_expr(self._dfc2_recompute):
@@ -571,7 +572,7 @@ class DgluMxfp8Epilogue:
                     g_col_up,
                     tma_atom_fc1_recompute,
                     g_recompute,
-                    valid_tokens,
+                    store_valid_tokens,
                     d_pipeline,
                     d_slot,
                 )
@@ -757,7 +758,6 @@ class DgluMxfp8Epilogue:
             qc = quant_sfd_col(
                 r_acc, c_recompute, norm_const,
                 self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             self._stg_sf_recompute_subtile(
                 qc,
@@ -781,12 +781,10 @@ class DgluMxfp8Epilogue:
             qg_col = quant_sfd_col(
                 d_gate_col, c_gate_col, norm_const,
                 self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             qu_col = quant_sfd_col(
                 d_up_col, c_up_col, norm_const,
                 self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             self._stg_sf_col_output_subtile(
                 qg_col,
@@ -803,11 +801,9 @@ class DgluMxfp8Epilogue:
         # quantize each half to MXFP8 + E8M0 row SF (per-thread, no warp reduction) ----
         qg = quant_sfd_row(
             d_gate, c_gate, norm_const, self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-            use_scaled_cvt=self._use_scaled_cvt,
         )
         qu = quant_sfd_row(
             d_up, c_up, norm_const, self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-            use_scaled_cvt=self._use_scaled_cvt,
         )
 
         # accumulate the 2 E8M0 row SFs into rmem
@@ -869,15 +865,31 @@ class DgluMxfp8Epilogue:
             region_col = (
                 work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n * 2)
             )
+            # Non-interleaved: the first half of the regions is gate, the second half is up.
+            half_regions = n_regions // 2
+            half_inter = valid_inter // cutlass.Int32(2)
+            if cutlass.const_expr(not self._gate_up_interleaved):
+                region_col = work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n)
             for r in cutlass.range_constexpr(n_regions):
+                if cutlass.const_expr(not self._gate_up_interleaved and r == half_regions):
+                    region_col = region_col - cutlass.Int32(self._cta_tile_n) + half_inter
                 sf_base = cute.local_tile(
                     real_fc1_output_sf, (1, 1, 1),
                     (token_idx, region_col, cutlass.Int32(0)),
                 )
                 r_sf4_f32 = cute.make_rmem_tensor(cute.make_layout(4).shape, self.acc_dtype)
+                region_limit = valid_inter
                 for idx in cutlass.range_constexpr(4):
-                    r_sf4_f32[idx] = rmem_sf_f32[r * 4 + idx]
-                if region_col < valid_inter:
+                    if cutlass.const_expr(self._gate_up_interleaved):
+                        r_sf4_f32[idx] = rmem_sf_f32[r * 4 + idx]
+                    else:
+                        # rmem_sf holds (gate, up) per subtile; pick this half's four subtiles.
+                        r_sf4_f32[idx] = rmem_sf_f32[
+                            2 * ((r % half_regions) * 4 + idx) + r // half_regions
+                        ]
+                if cutlass.const_expr(not self._gate_up_interleaved):
+                    region_limit = half_inter * cutlass.Int32(1 + r // half_regions)
+                if region_col < region_limit:
                     sf_ptr = cute.make_ptr(
                         self.sf_dtype,
                         sf_base.iterator.toint(),
@@ -981,7 +993,17 @@ class DgluMxfp8Epilogue:
             + subtile_idx * cutlass.Int32(2 * EN)
             + warp_lane_idx
         )
-        if gate_col < valid_inter:
+        gate_limit = valid_inter
+        up_col_offset = cutlass.Int32(EN)
+        if cutlass.const_expr(not self._gate_up_interleaved):
+            gate_limit = valid_inter // cutlass.Int32(2)
+            up_col_offset = gate_limit
+            gate_col = (
+                work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n)
+                + subtile_idx * cutlass.Int32(EN)
+                + warp_lane_idx
+            )
+        if gate_col < gate_limit:
             self._stg_col_sf_atom_value(
                 real_fc1_col_output_sf,
                 row_block,
@@ -989,7 +1011,10 @@ class DgluMxfp8Epilogue:
                 hidden_atoms,
                 qg_col,
             )
-        up_col = gate_col + cutlass.Int32(EN)
+        up_col = gate_col + up_col_offset
+        if cutlass.const_expr(not self._gate_up_interleaved):
+            if gate_col >= gate_limit:
+                up_col = valid_inter
         if up_col < valid_inter:
             self._stg_col_sf_atom_value(
                 real_fc1_col_output_sf,
@@ -1171,7 +1196,6 @@ class DgluMxfp8Epilogue:
             qpvscale = quant_sfd_row(
                 r_acc, r_fp8, 1.0, EpilogueTileN,
                 cutlass.Float8E8M0FNU, fp8_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             r_fp8_flat = cute.make_tensor(r_fp8.iterator, cute.make_layout(32))
             stg_fp8_atom = cute.make_copy_atom(
@@ -1202,7 +1226,6 @@ class DgluMxfp8Epilogue:
             qpvscale = quant_sfd_row(
                 r_acc, r_fp8, 1.0, EpilogueTileN,
                 cutlass.Float8E8M0FNU, fp8_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             fp8_byte_addr = (
                 token_comm_args.fc2_output_workspace.iterator.toint()
@@ -1233,6 +1256,7 @@ class DgluMxfp8Epilogue:
             if cutlass.const_expr(
                 token_comm_args is not None
                 and not self._token_back_by_dispatch
+                and not self._rows_to_pool
             ):
                 pool_token_global = (
                     work_tile_info.cumulative_data_physical_row
@@ -1260,6 +1284,7 @@ class DgluMxfp8Epilogue:
                 if cutlass.const_expr(
                     token_comm_args is not None
                     and not self._token_back_by_dispatch
+                    and not self._rows_to_pool
                 ):
                     # epi_warps: peer-write grad_x directly to combine_output
                     hidden_off = hidden_col_start + cutlass.Int32(stg_half * 16)
@@ -1293,8 +1318,7 @@ class DgluMxfp8Epilogue:
                                 cute.make_tensor(dest_ptr, cute.make_layout(16)),
                             )
                 else:
-                    # Lean path (token_comm_args is None) OR dispatch-push
-                    # (token_back_by_dispatch)
+                    # Lean, dispatch-push, and WGrad-combine paths store to the local pool.
                     g_fc2_output_tile = cute.local_tile(
                         real_fc2_output,
                         (self._cta_tile_m, EpilogueTileN, 1),
