@@ -16,7 +16,7 @@ registers per thread.
 The kernel implements:
 - Three warpgroups per CTA. WG0 issues the TMA loads. WG1 and WG2 run QK, the online
   softmax and PV on query rows 0-63 and 64-127 of the tile.
-- Two-stage K and V rings, so the producer loads KV tile j+1 while tile j is in use.
+- Pipelined K and V rings, so the producer loads KV tile j+1 while tile j is in use.
 - One work tile per CTA over (Q tile, head, batch), in NATURAL, LPT or LPT_L2 order;
   or, under ``TemplateParams.persistent``, a grid of at most one CTA per SM
   whose CTAs walk the work items in that order, or a causal record's in pairs of
@@ -597,10 +597,15 @@ class SM90FusedMultiHeadAttentionForward:
         self.o_scale = o_scale
         if o_scale and not self.low_bit_kv:
             raise ValueError("prefill_d128_f16_sm90: o_scale is the V descale of FP8 K/V")
-        thd192 = persistent and thd_varlen and head_dims == D192_128_FLAVOR
-        self.alternate_mma = thd192
-        self.reg_budgets = self.LOAD_REG_BUDGETS if self.fp8 or thd192 else self.REG_BUDGETS
-        self.softmax_rendezvous = self.fp8
+        thd = persistent and thd_varlen
+        thd64 = thd and self.HEAD_QK == 64
+        thd128 = thd and head_dims == D128_FLAVOR
+        thd192 = thd and head_dims == D192_128_FLAVOR
+        # With multiple waves, keep the next D128 Q load independent of the O store.
+        self.reuse_q = thd128 and self.b * self.h_q <= persistent_ctas
+        self.alternate_mma = thd128 or thd192
+        self.reg_budgets = self.LOAD_REG_BUDGETS if self.fp8 or thd64 or self.reuse_q or thd192 else self.REG_BUDGETS
+        self.softmax_rendezvous = self.fp8 or (thd64 and bool(self.mask_flags & MASK_CAUSAL))
         if self.low_bit_kv:
             if kv_dtype not in (cutlass.Float8E4M3FN, cutlass.Float8E5M2):
                 raise ValueError(f"prefill_d128_f16_sm90: low-bit K/V must be E4M3 or E5M2; got {kv_dtype}")
@@ -698,7 +703,7 @@ class SM90FusedMultiHeadAttentionForward:
             if not o_fits_q and separate_o + self.RAW_STAGES * self.v_tile_elems > self.SMEM_BYTES:
                 self.RAW_STAGES = 1
             self.raw_bytes = self.RAW_STAGES * self.v_tile_elems
-        self.o_in_q = separate_o + self.raw_bytes > self.SMEM_BYTES
+        self.o_in_q = separate_o + self.raw_bytes > self.SMEM_BYTES or self.reuse_q
         if self.o_in_q:
             assert self.HEAD_QK >= self.HEAD_V
             assert self.o_tile_elems * self.out_dtype.bytes <= self.q_tile_elems * self.storage_dtype.bytes, "O staged in Q must fit Q's rows"
@@ -1577,7 +1582,7 @@ class SM90FusedMultiHeadAttentionForward:
         so each phase of the barrier has one arrival set from each."""
         if cutlass.const_expr(self.softmax_rendezvous):
             if basic_params.w == (1 if after else 0):
-                cute.arch.barrier(barrier_id=self.bar_softmax_order, number_of_threads=2 * cute.arch.THREADS_PER_WARPGROUP)
+                warpgroup_barrier_sync(self.bar_softmax_order, 2 * cute.arch.THREADS_PER_WARPGROUP)
 
     @cute.jit
     def overlap_first_tile(self, basic_params, mma_params, softmax_params, s_regs, p_words, k_state, release_q: cutlass.Constexpr = False):

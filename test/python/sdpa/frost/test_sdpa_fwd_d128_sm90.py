@@ -2048,7 +2048,7 @@ _SASS_PROBE = inspect.getsource(kernel_sass) + inspect.getsource(ptx_entry) + te
 # 13.4 V13.4.92, CuTe DSL 4.8.0); the test holds every new compile to that, within SPILL_TOLERANCE.
 _SPILL_PIN = {"STL": 0, "LDL": 0}
 # Compile causal and dense bodies under each supported scheduler, including the one-tile stride and chunked prefill.
-_SASS_THD = {"thd64": (64, 64), "thd128": (128, 128), "thd192": (192, 128), "thd256": (256, 256)}
+_SASS_THD = {"thd64": (64, 64), "thd128": (128, 128), "thd128-many": (128, 128), "thd192": (192, 128), "thd256": (256, 256)}
 _SASS_CASES = {
     **{case: ("pa", True) for case in _SASS_THD},
     "v1": ("v1", True),
@@ -2087,6 +2087,7 @@ _SASS_CTAS = 64
 # count.
 _SASS_SHAPE = (2, 8, 2, 1024, 1024)
 _SASS_SHAPES = {
+    "thd128-many": ((16, 32, 8, 1024, 1024), 132),
     "thd192": ((4, 32, 32, 1024, 1024), 132),
     "pw-causal": ((1, 8, 2, 2048, 2048), 64),
     "pw-causal-bias": ((1, 8, 2, 2048, 2048), 64),
@@ -2198,7 +2199,7 @@ def test_d128_register_split_no_spills_and_no_wgmma_serialization(tmp_path, case
     stats = {ln.split()[1]: int(ln.split()[2]) for ln in out if ln.startswith(("SASS ", "PTX "))}
     print(f"\nD128 SASS {case}:", stats, [ln for ln in out if ln.startswith(("PTXAS", "FP64"))])
     assert stats["USETMAXREG"] > 0, "no USETMAXREG: ptxas dropped the register split (C7508)"
-    compute, producer = (232, 40) if case == "thd192" else (240, 24)
+    compute, producer = (232, 40) if case in ("thd64", "thd128", "thd192") else (240, 24)
     assert (stats["USETMAXREG_ALLOC"], stats["USETMAXREG_DEALLOC"]) == (compute, producer), stats
     assert stats["HGMMA"] > 0, stats
     # A named barrier reached from a warp-role branch is a subset barrier and lowers without the aligned-CTA promise

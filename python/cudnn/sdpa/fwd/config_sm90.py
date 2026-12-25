@@ -83,7 +83,7 @@ MULTI_Q_GEOMETRY = {
 }
 # Nonpaged THD is pinned separately. Dense D64 and D192/V128 keep their dedicated owners.
 MULTI_Q_THD_GEOMETRY = {
-    (64, 64): (128, 2, True),
+    (64, 64): (128, 3, True),
     D128_FLAVOR: MULTI_Q_GEOMETRY[D128_FLAVOR],
     D192_128_FLAVOR: (128, 2, True),
     D256_FLAVOR: MULTI_Q_GEOMETRY[D256_FLAVOR],
