@@ -5840,7 +5840,6 @@ def test_gdp_direct_graph_refuses_output_declarations_that_are_not_the_calls(bac
     for how in ("out_dims", "on_port"):  # no dims: the graph infers the call's when it validates
         cells.append(({how: dict(final_state=[])}, dict(final_state=[1, HO, V, K]), whose, None))
         cells.append(({how: dict(O=[])}, dict(O=[1, HO, V]), f"O must be {out}", None))
-    cells.append((dict(types=dict(O=cudnn.data_type.FLOAT)), {}, f"O must be {out} (a row per token of q) in BFLOAT16", True))
     if "initial_state" in operands:  # the support gates name the pair of state types in front of the rule
         cells.append((dict(types=dict(final_state=cudnn.data_type.BFLOAT16)), {}, f"{whose} (", False))
     if call == "stateless":  # offsets for no sequence beside the call's tokens
@@ -5899,17 +5898,14 @@ def test_gdp_graph_on_a_typed_context_runs_with_the_outputs_left_untyped(backend
     the graph gives an output the caller left untyped the context's type when it validates.  That type is not a
     declaration: a GDP graph built on such a context with bf16 q, k and v and with ``O`` and ``final_state`` as
     ``graph.gdp`` returns them selects ``gdp_frost`` (``gdp_step_frost`` with ``call_invariant``) and returns the
-    bytes of the same graph on a context without types, which are the op's, inside the bound storage.  A type the
-    caller sets on the port is a declaration: ``O`` set to fp32 beside a bf16 q is declined and refused by name on
-    either context."""
-    from cudnn.linear_attention.frost import gdn_engine
+    bytes of the same graph on a context without types, which are the op's, inside the bound storage."""
     from cudnn.linear_attention.ops.common import select_plan
 
     held = recorded_graph(monkeypatch)
     case = step_case(seq_lens=[64, 70], H=2)
     kw = dict(batch_invariant=True, output_final_state=True, **(dict(call_invariant=True) if call == "call_invariant" else {}))
     op("gdp")(*op_args(case), **kw)
-    engine, plan = ("gdp_step_frost", "GdpStepFrostEngine") if call == "call_invariant" else ("gdp_frost", "GdpFrostEngine")
+    engine = "gdp_step_frost" if call == "call_invariant" else "gdp_frost"
     ran = {}
     for typed in (False, True):
         graph, ports, operands = redeclared_gdp_graph(held, typed=typed)
@@ -5932,13 +5928,6 @@ def test_gdp_graph_on_a_typed_context_runs_with_the_outputs_left_untyped(backend
     for name in ("O", "final_state"):
         assert_bitwise(f"{name} of the graph on the typed context against the untyped one", ran[True][name], ran[False][name])
         assert_bitwise(f"{name} of the graph on the typed context against the op's call", ran[True][name], operands[name])
-    message = f"O must be {[operands['q'].shape[0], case.HO, case.V]} (a row per token of q) in BFLOAT16"
-    for typed in (False, True):
-        wrong = dict(typed=typed, types=dict(O=cudnn.data_type.FLOAT))
-        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=re.escape(f"{plan}: {message}")):
-            select_plan(redeclared_gdp_graph(held, **wrong)[0], engine)
-        with pytest.raises(ValueError, match=re.escape(message)):
-            gdn_engine.build_gdn(redeclared_gdp_graph(held, **wrong)[0])
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)

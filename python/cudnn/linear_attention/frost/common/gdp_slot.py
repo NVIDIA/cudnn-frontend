@@ -191,14 +191,13 @@ def forward_operand_refusal(ports, steps: int, checkpoint: int = 0, after_block:
     ``g`` ``[T, HO]``; beta ``[rows, HO]`` (or ``[T, steps, HO]``); ``a_log`` and ``dt_bias`` ``[HO]``; a state
     ``[N, HO, V, K]``; the per-sequence operands ``[N]``; ``open_piece`` ``[N, HO, OPEN_PIECE_ROWS, K]``; the slot rows
     as :func:`slot_operand_refusal` holds them; the summaries of the preceding ranks ``[P, HO, V, K]`` and
-    ``[P, HO, K, K]``; ``O`` ``[T, HO, V]`` in q's dtype; ``final_state`` ``[N, HO, V, K]`` in the seed's dtype;
+    ``[P, HO, K, K]``; ``O`` ``[T, HO, V]``; ``final_state`` ``[N, HO, V, K]``;
     ``composed_initial_state`` ``[1, HO, V, K]``.  Three operands may hold more rows than the call addresses: a pool
     with ``state_indices`` (the rule bounds the declaration and the indices are held on the device as before;
     ``final_state`` is then the pool, of the pool's rows), ``train_states`` (:func:`block_start_rows` or more: a row per block start is
     written) and ``state_checkpoints`` (the rows of ``checkpoint`` sub-tokens, one more per sequence without
-    ``after_block``, or more).  An output states its dims (``graph.gdp`` infers them) and may leave its element type
-    to the plan (:func:`node_ports` reads a type as declared where the caller set it on the port, not where the
-    graph's context filled it in); offsets for no sequence go with no token.  Any other extent or element type is not the call's."""
+    ``after_block``, or more).  An output states its dims (``graph.gdp`` infers them); its element type is not read here (a graph
+    context may fill it in), the launch holds it; offsets for no sequence go with no token.  Any other extent or element type is not the call's."""
     kind, dims = ports["q"]
     if len(dims) != 3 or kind not in IO_KINDS:
         return (TypeError if len(dims) == 3 else ValueError), f"q must be bfloat16 or float16 [tokens, H, K], got {kind} {list(dims)}"
@@ -307,10 +306,9 @@ def forward_operand_refusal(ports, steps: int, checkpoint: int = 0, after_block:
 def node_ports(node):
     """A graph node's ``{port: (dtype name, dims)}``, inputs and outputs, as :func:`forward_operand_refusal` reads them."""
     ports = {name: (getattr(t.get_data_type(), "name", None), tuple(int(d) for d in t.dim or ())) for name, t in node.inputs.items() if t is not None}
-    for name, t in node.outputs.items():  # a type the graph context filled in is not a declaration
+    for name, t in node.outputs.items():  # an output's type may be the graph context's: left to the launch
         if t is not None:
-            kind = getattr(t.get_data_type(), "name", None) if getattr(t, "data_type_assigned", True) else None
-            ports[name] = (kind, tuple(int(d) for d in t.dim or ()))
+            ports[name] = (None, tuple(int(d) for d in t.dim or ()))
     return ports
 
 

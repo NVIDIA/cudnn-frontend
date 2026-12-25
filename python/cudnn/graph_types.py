@@ -118,7 +118,6 @@ class Tensor:
     # writes the attributes directly and leaves these False.
     dim_assigned: bool = False
     stride_assigned: bool = False
-    data_type_assigned: bool = False  # set_data_type was called: a type validate() fills from the context is not the caller's
     reordering_type: Any = None
     ragged_offset: Optional["Tensor"] = None
     ragged_offset_multiplier: int = 1
@@ -143,7 +142,6 @@ class Tensor:
         """Set the data type."""
         self._guard()
         self.data_type = dtype
-        self.data_type_assigned = True
         return self
 
     def set_alignment_value(self, value: int) -> "Tensor":
@@ -272,7 +270,7 @@ def describing_tensor(uid: int, dim, stride, data_type) -> Tensor:
     ``__init__``.
 
     ``execute()`` builds one of these per operand per call; the generated
-    ``__init__`` would set eighteen attributes and run two default factories
+    ``__init__`` would set seventeen attributes and run two default factories
     where only four fields are known. Every field
     left unset resolves to the class attribute the dataclass already installed
     for its default, so the result is indistinguishable from ``Tensor(...)`` --
