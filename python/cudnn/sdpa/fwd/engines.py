@@ -4296,10 +4296,10 @@ def _sm100_d256_specs():
         # The gather stage (kernels/_load_stage.py) loads pages smaller than one TMA box.
         small_pages=frozenset({1, 2, 4}),
         # FP8 K/V at D256 widened exactly by the converter warps, with per-tensor descales (descale_v multiplies O before its
-        # rounding), pages of 1 / 2 / 4 keys copied by the TMA warp into the raw slots; _sm100_bi_swap_owner.mismatch declines
-        # key_mask.
+        # rounding) or per-(token, KV head) scales (each softmax lane loads its key's), pages of 1 / 2 / 4 keys copied by the
+        # TMA warp into the raw slots; _sm100_bi_swap_owner.mismatch declines key_mask.
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
-        kv_descales=frozenset({"tensor"}),
+        kv_descales=frozenset({"tensor", "token_head"}),
     )
     # The class's D256 placement on the lookahead pair over dense, THD or paged layouts: fused, or under dense queries one
     # absolute chunk per CTA pair (KV_CHUNK_SPLIT); _sm100_bi_lookahead_owner.mismatch holds the rest.

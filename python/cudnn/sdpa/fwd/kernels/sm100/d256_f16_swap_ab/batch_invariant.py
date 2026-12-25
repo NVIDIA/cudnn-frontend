@@ -7,8 +7,8 @@ The same class as ``d128_f16_single_q/batch_invariant.py`` (the same rows, bit f
 M axis and at most 16 live query rows on N, so a decode step exponentiates and merges only its live rows. Served for
 exact D64 and D128 over paged K/V with dense queries and at most 16 live rows per unit, both on the body's 128-wide head
 envelope (zero K-steps leave the D64 class's scores unchanged), and D256 at the body's native width; fused, or one absolute chunk per CTA (``KV_CHUNK_SPLIT``)
-with the ordered fixup, or the persistent live-chunk walk (``KV_CHUNK_SPLIT=2``). At D256 it also takes per-tensor FP8 K/V
-(E4M3 / E5M2, optional per-tensor descales), widened exactly by the body's converter warps, over TMA-loaded pages
+with the ordered fixup, or the persistent live-chunk walk (``KV_CHUNK_SPLIT=2``). At D256 it also takes FP8 K/V
+(E4M3 / E5M2, optional per-tensor descales or per-(token, KV head) scales), widened exactly by the body's converter warps,
 without a key_mask.
 """
 
