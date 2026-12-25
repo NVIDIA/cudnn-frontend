@@ -125,7 +125,7 @@ from cudnn.frost.tile_dsl.barrier import (
 )
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.mma import mma_ts
-from cudnn.frost.tile_dsl.pointwise import fadd2, fmul2, fp32_to_fp16, opaque_f32_zero, opaque_i32_zero, softplus2
+from cudnn.frost.tile_dsl.pointwise import fadd2, fmul2, fp32_to_fp16, opaque_f32_zero, opaque_i32_zero, softplus2, sub_f16x2
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b
 from cudnn.frost.tile_dsl.tma import ld_global_v4, st_global_v4, tma_load_tile, tma_tensormap_acquire
 from .gdn_summary_config import CFG
@@ -1083,7 +1083,12 @@ def chain_warp_group(
                         for j in cutlass.range_constexpr(16):
                             s0, s1 = fmul2(k_state_vec[2 * j], k_state_vec[2 * j + 1], cumprod_vals[2 * j], cumprod_vals[2 * j + 1])
                             if cutlass.const_expr(is_h):
-                                v_frag[half][j] = residual_operand(v_frag[half][j], s0, s1, dtype=cfg.io_dtype)
+                                if cutlass.const_expr(cfg.call_invariant_rows):
+                                    # Match the packed residual in gdn_prefill_f16 and gdp_step_f16.
+                                    k_state_word = fp32_to_fp16(s0, s1, dtype=cfg.io_dtype)
+                                    v_frag[half][j] = sub_f16x2(v_frag[half][j], k_state_word, cfg.io_dtype)
+                                else:
+                                    v_frag[half][j] = residual_operand(v_frag[half][j], s0, s1, dtype=cfg.io_dtype)
                             else:
                                 # chain M: V = 0, cumprod_vals hold -cumprod
                                 v_frag[half][j] = fp32_to_fp16(s0, s1, dtype=cfg.io_dtype)
@@ -1870,6 +1875,7 @@ class GdnSummaryCfg:
     seq_seeds: bool = False
     seq_slots: bool = False
     slot_carry: bool = False
+    call_invariant_rows: bool = False
     scheduler_stages: int = CFG.SMEM_SCHEDULER_STAGES
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
@@ -1937,6 +1943,7 @@ def build_cfg(
     seq_seeds: bool = False,
     seq_slots: bool = False,
     slot_carry: bool = False,
+    call_invariant_rows: bool = False,
 ) -> GdnSummaryCfg:
     """Build the per-compile ``GdnSummaryCfg`` (io_dtype in {Float16, BFloat16}; acc is always Float32).  ``tiles_per_head`` > 1
     runs every gate head as ``tiles_per_head`` tiles of ``d_v`` value columns of H each; with a square state every tile also
@@ -1962,6 +1969,7 @@ def build_cfg(
         seq_seeds=bool(seq_seeds),
         seq_slots=bool(seq_slots),
         slot_carry=bool(slot_carry),
+        call_invariant_rows=bool(call_invariant_rows),
         log_gate=log_gate,
         safe_gate=safe_gate,
         d_k=d_k,

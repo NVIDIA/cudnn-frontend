@@ -647,6 +647,7 @@ def build_configs(
         k_slots=k_slots,
         v_slots=v_slots,
         skip_first_m=skip_first_m,
+        call_invariant_rows=bool(call_invariant_rows),
     )
     prefill_cfg = gdn_prefill_f16.build_cfg(
         io_dtype,

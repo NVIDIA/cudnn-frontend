@@ -3,17 +3,17 @@
 
 """The delta-rule residual operand ``Y = beta * (W .* V - projection)`` formed in FP32 from the FP32 MMA projection.
 
-The projection ``K decay @ S`` is already FP32 in TMEM.  BF16 paths form the write-gated value, the residual and the beta
-scaling in FP32 and round once into the packed Y operand; FP16 paths retain their packed arithmetic.  KDA scales by the
-per-token ``beta`` (its ``W`` is one). GDN and GDP use the bare residual because their state-update key applies beta.
-GDN-2 scales by the per-value write gate ``W`` (its beta is folded into K decay).
+The projection ``K decay @ S`` is already FP32 in TMEM.  Both BF16 and FP16 paths form the write-gated value, the
+residual and the beta scaling in FP32 and round once into the packed Y operand.  KDA scales by the per-token ``beta``
+(its ``W`` is one).  GDN and GDP use the bare residual because their state-update key applies beta.  GDN-2 scales by
+the per-value write gate ``W`` (its beta is folded into K decay).
 Register-only: the caller still owns the projection-ready wait and the packed-Y publication.
 """
 
 import cutlass
 import cutlass.cute as cute
 
-from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fadd2, ffma2, fmul2, fp32_to_fp16, mul_f16x2, sub_f16x2
+from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fadd2, ffma2, fmul2, fp32_to_fp16
 
 
 @cute.jit
@@ -21,16 +21,13 @@ def residual_pair(value_word, projection0=None, projection1=None, *, dtype: cutl
     """Return two FP32 residuals ``V - projection`` for the backward dBeta accumulation.
 
     ``value_word`` packs two values of compile-time ``dtype`` (BF16 or FP16).  Supply both FP32 projection components, or
-    omit both for a zero-state projection.  BF16 subtracts without an intermediate cast; FP16 preserves the rounded
-    projection and packed subtraction before widening the residual.
+    omit both for a zero-state projection.  Both BF16 and FP16 widen ``value_word`` to FP32 and subtract without an
+    intermediate 16-bit cast.
     """
+    v0, v1 = f16x2_to_f32(value_word, dtype=dtype)
     if cutlass.const_expr(projection0 is None):
-        return f16x2_to_f32(value_word, dtype=dtype)
-    if cutlass.const_expr(dtype == cutlass.BFloat16):
-        v0, v1 = f16x2_to_f32(value_word, dtype=dtype)
-        return fadd2(v0, v1, -projection0, -projection1)
-    projection_word = fp32_to_fp16(projection0, projection1, dtype=dtype)
-    return f16x2_to_f32(sub_f16x2(value_word, projection_word, dtype), dtype=dtype)
+        return v0, v1
+    return fadd2(v0, v1, -projection0, -projection1)
 
 
 @cute.jit
@@ -39,30 +36,38 @@ def residual_operand(value_word, projection0=None, projection1=None, beta0=None,
 
     ``value_word`` (and ``w_word`` when given) pack two values of compile-time ``dtype``; the projection and beta
     components are FP32 registers.  Omit the projections for a zero state, the betas where beta is applied outside this
-    residual or already folded into the operands (GDN, GDP, GDN-2, prep-fed KDA), and ``w_word`` where there is no write gate
-    (GDN, GDP, KDA).  BF16 rounds once after the FP32 arithmetic. FP16 rounds the projection and beta to FP16 and keeps its
-    packed multiply and subtraction.
+    residual or already folded into the operands (GDN, GDP, GDN-2, prep-fed KDA), and ``w_word`` where there is no
+    write gate (GDN, GDP, KDA).  Both BF16 and FP16 form the result in FP32 and round once into ``dtype``.
     """
-    if cutlass.const_expr(dtype == cutlass.BFloat16):
-        v0, v1 = f16x2_to_f32(value_word, dtype=dtype)
-        if cutlass.const_expr(w_word is not None):
-            w0, w1 = f16x2_to_f32(w_word, dtype=dtype)
-            if cutlass.const_expr(projection0 is None):
-                r0, r1 = fmul2(w0, w1, v0, v1)
-            else:
-                r0, r1 = ffma2(w0, w1, v0, v1, -projection0, -projection1)
-        elif cutlass.const_expr(projection0 is None):
-            r0, r1 = v0, v1
-        else:
-            r0, r1 = fadd2(v0, v1, -projection0, -projection1)
-        if cutlass.const_expr(beta0 is not None):
-            r0, r1 = fmul2(r0, r1, beta0, beta1)
-        return fp32_to_fp16(r0, r1, dtype=dtype)
-    result = value_word
+    v0, v1 = f16x2_to_f32(value_word, dtype=dtype)
     if cutlass.const_expr(w_word is not None):
-        result = mul_f16x2(w_word, result, dtype)
-    if cutlass.const_expr(projection0 is not None):
-        result = sub_f16x2(result, fp32_to_fp16(projection0, projection1, dtype=dtype), dtype)
+        w0, w1 = f16x2_to_f32(w_word, dtype=dtype)
+        if cutlass.const_expr(projection0 is None):
+            r0, r1 = fmul2(w0, w1, v0, v1)
+        else:
+            r0, r1 = ffma2(w0, w1, v0, v1, -projection0, -projection1)
+    elif cutlass.const_expr(projection0 is None):
+        r0, r1 = v0, v1
+    else:
+        r0, r1 = fadd2(v0, v1, -projection0, -projection1)
     if cutlass.const_expr(beta0 is not None):
-        result = mul_f16x2(fp32_to_fp16(beta0, beta1, dtype=dtype), result, dtype)
-    return result
+        r0, r1 = fmul2(r0, r1, beta0, beta1)
+    return fp32_to_fp16(r0, r1, dtype=dtype)
+
+
+@cute.jit
+def residual_from_fp32_and_operand(v0, v1, projection0=None, projection1=None, beta0=None, beta1=None, *, dtype: cutlass.Constexpr):
+    """Return ``(diff0, diff1, y_word)`` from pre-unpacked FP32 values ``(v0, v1)``.
+
+    Used by backward paths that hoist FP16 ``cvt.f32.f16`` unpacking before the projection-ready wait to hide
+    conversion latency while still forming both the FP32 ``dBeta`` residual and the packed ``Y`` operand once.
+    """
+    if cutlass.const_expr(projection0 is None):
+        diff0, diff1 = v0, v1
+    else:
+        diff0, diff1 = fadd2(v0, v1, -projection0, -projection1)
+    if cutlass.const_expr(beta0 is not None):
+        r0, r1 = fmul2(diff0, diff1, beta0, beta1)
+    else:
+        r0, r1 = diff0, diff1
+    return diff0, diff1, fp32_to_fp16(r0, r1, dtype=dtype)

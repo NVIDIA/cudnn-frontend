@@ -152,3 +152,48 @@ def test_gdp_v64_backward_retains_projection_residual(checkpoint):
     expected_grad = torch.zeros_like(beta)
     expected_grad[active] = -1 / 256
     torch.testing.assert_close(d_beta, expected_grad, rtol=0, atol=0)
+
+
+@pytest.mark.L0
+def test_gdp_call_invariant_seeded_summary_matches_prefix():
+    """Call-invariant H summaries must use the same packed BF16 subtraction as prefill across anchored plan forms."""
+    short_tokens, long_tokens = 8193, 33000
+    heads, updates = 2, 3
+    (q, k, v, gate, _, _), seed, _ = cancellation_inputs(128, 64, 17, tokens=long_tokens, num_householder=updates)
+    q = q.expand(-1, heads, -1).contiguous()
+    k = k.expand(-1, heads, -1).contiguous()
+    v = v.expand(-1, heads, -1).contiguous()
+    gate = gate.expand(-1, heads).contiguous()
+    beta = torch.ones(long_tokens * updates, heads, dtype=torch.bfloat16, device="cuda")
+    seed = seed.expand(-1, heads, -1, -1).contiguous()
+    opts = dict(
+        num_householder=updates,
+        scale=1.0,
+        initial_state=seed,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=False,
+        batch_invariant=True,
+        use_beta_sigmoid_in_kernel=False,
+        call_invariant=True,
+        plan_name="gdp_step_frost",
+    )
+    o_short, _ = gated_delta_product(
+        q[:short_tokens],
+        k[: short_tokens * updates],
+        v[: short_tokens * updates],
+        gate[:short_tokens],
+        beta[: short_tokens * updates],
+        torch.tensor([0, short_tokens], dtype=torch.int32, device="cuda"),
+        **opts,
+    )
+    o_long, _ = gated_delta_product(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        torch.tensor([0, long_tokens], dtype=torch.int32, device="cuda"),
+        **opts,
+    )
+    assert torch.equal(o_long[:short_tokens].view(torch.uint16), o_short.view(torch.uint16))
+    assert torch.all(o_long[8192] == 1.0)
