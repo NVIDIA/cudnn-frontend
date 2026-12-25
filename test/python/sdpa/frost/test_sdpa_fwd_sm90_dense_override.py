@@ -177,3 +177,46 @@ def test_bounded_adapter_declared_batch_fits_the_grid(B):
     else:
         with pytest.raises(NotImplementedError, match="65535"):
             api.check_support()
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=2311)
+def test_dense_override_declarations_share_one_compile(monkeypatch, tmp_path):
+    """Two bounded declarations with different B, S and strides: the second plan builds with compiles refused, from the
+    device-keyed cache that records the entry it serializes, and both run a live problem inside either declaration. A
+    one-sequence declaration orders its TMA modes differently and builds its own kernel."""
+    import contextlib
+
+    import cudnn
+    from cudnn.frost import compiled_cache
+
+    # The memo hit and the recorded entry are the properties under test: a private persistent cache with the memo on.
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", raising=False)
+    monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
+    compiled_cache.clear_memo()
+    hq, hk, d, io, dtype = 8, 2, 128, cudnn.data_type.BFLOAT16, torch.bfloat16
+    b, sq, skv = 2, 200, 300
+    entries = []
+    for i, (B, S) in enumerate([(4, 512), (6, 320)]):
+        hits = compiled_cache.stats()["memo_hits"]
+        with compiled_cache.refuse_compiles() if i else contextlib.nullcontext():
+            g = _graph(B, hq, hk, S, d, io, "br", False)
+        if i:
+            assert compiled_cache.stats()["memo_hits"] > hits
+        entries.append(g._plan_kernel_entries[0])
+        live = {n: torch.randn(b, s, h, d, device="cuda", dtype=dtype) * 0.5 for n, s, h in (("q", sq, hq), ("k", skv, hk), ("v", skv, hk))}
+        o = torch.full((b, sq, hq, d), _SENTINEL, device="cuda", dtype=dtype)
+        stats = torch.full((b, hq, sq, 1), _SENTINEL, device="cuda", dtype=torch.float32)
+        pack = {1: live["q"].permute(0, 2, 1, 3), 2: live["k"].permute(0, 2, 1, 3), 3: live["v"].permute(0, 2, 1, 3), 4: o.permute(0, 2, 1, 3), 5: stats}
+        shapes = [[b, hq, sq, d], [b, hk, skv, d], [b, hk, skv, d], [b, hq, sq, d], [b, hq, sq, 1]]
+        strides = [_bshd(b, hq, sq, d), _bshd(b, hk, skv, d), _bshd(b, hk, skv, d), _bshd(b, hq, sq, d), [hq * sq, sq, 1, 1]]
+        ws = torch.empty(max(g.get_workspace_size_plan_at_index(0), 1), device="cuda", dtype=torch.uint8)
+        g.execute_plan_at_index(pack, ws, 0, override_uids=[1, 2, 3, 4, 5], override_shapes=shapes, override_strides=strides)
+        torch.cuda.synchronize()
+        ref, ref_stats = _reference(*(live[n].transpose(1, 2) for n in ("q", "k", "v")), [sq] * b, [skv] * b, "br")
+        torch.testing.assert_close(o.transpose(1, 2).float(), ref.float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(stats[..., 0], ref_stats, atol=1e-3, rtol=1e-3)
+    assert entries[0] and entries[1] == entries[0]
+    one = _graph(1, hq, hk, 320, d, io, "br", False)
+    assert one._plan_kernel_entries[0] and one._plan_kernel_entries[0] != entries[0]
