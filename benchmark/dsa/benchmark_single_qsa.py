@@ -21,7 +21,7 @@ Passes:
   fwd   ``qsa_forward``: the public call — output allocation, selection
         compaction and the attention kernel(s). QSA has no preallocated
         execute path, so the timed region is what a training step pays.
-  bwd   ``qsa_backward``, likewise; the ``out_fp32``/``lse`` it consumes come
+  bwd   ``qsa_backward``, likewise; the ``out``/``lse`` it consumes come
         from one untimed forward call.
 
 TFLOPS count the tokens actually gathered (selected block tokens, clipped to
@@ -148,7 +148,7 @@ def main():
     else:
         saved = unsupported_if_declined(lambda: qsa_forward(**inputs))
         grad_out = torch.randn(shape(args.num_q_heads), generator=generator, device=device).to(dtype)
-        fn = lambda: qsa_backward(grad_out, **inputs, out_fp32=saved["out_fp32"], lse=saved["lse"])
+        fn = lambda: qsa_backward(grad_out, **inputs, out=saved["out"], lse=saved["lse"])
         unsupported_if_declined(fn)
         detail = "qsa_backward public call (allocation + compaction + kernels)"
     detail += f" gathered_tokens={gathered} blocks_per_query<={args.topk}+tail"

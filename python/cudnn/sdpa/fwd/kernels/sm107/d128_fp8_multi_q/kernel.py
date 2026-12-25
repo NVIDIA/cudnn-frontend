@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """
-DSL prefill SDPA kernel — classic pipeline, per-tensor FP8 (E4M3 / E5M2), d=64/128, SM107 (Rubin).
+DSL prefill SDPA kernel — classic pipeline, per-tensor FP8 (E4M3 / E5M2), d=64/128 and paged D192/V128, SM107 (Rubin).
 
 Verbatim sibling of ``sm100/prefill_d128_fp8.py`` (at 923fcb1a9; now ``sm100/d128_fp8_multi_q/kernel.py``) with the
 Rubin-specific deltas baked in — the ``_rubin`` sibling-module pattern from
@@ -66,18 +66,19 @@ from cutlass._mlir.dialects import arith
 import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
+from cudnn.frost.tile_dsl.mask import _div_up
 import cuda.bindings.driver as _cuda_driver  # noqa: F401  (cute.compile pulls cuda)
 
 from dataclasses import dataclass
 
-from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.config import TemplateParams, make_cfg_d64, make_cfg_d128
+from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.config import TemplateParams, make_cfg_d64, make_cfg_d128, make_cfg_d192_paged
 
 TEMPLATE_NAME = "prefill_d128_fp8"
 
 # The template loader (api_dsl._load_kernel_module) injects FROST_TEMPLATE_PARAMS
 # as a module global before this body runs; the default keeps direct import usable.
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams(dtype_qkv=0, dtype_o=0))
-CFG, _TMA = (make_cfg_d64 if PARAMS.d_flavor == 64 else make_cfg_d128)(PARAMS)
+CFG, _TMA = {64: make_cfg_d64, 192: make_cfg_d192_paged}.get(PARAMS.d_flavor, make_cfg_d128)(PARAMS)
 if PARAMS.dual_kv_stream:
     raise ValueError("sm107/prefill_d128_fp8: dual_kv_stream (two KV streams over one Q tile) is served by sm100/d128_fp8_dual_kv/kernel.py only")
 
@@ -205,6 +206,7 @@ from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_load_paged_tile, tma_sto
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
+    swa_first_page,
     apply_mask_chunk,
     MASK_NONE,
     MASK_PADDED,
@@ -284,7 +286,6 @@ oBufferElems = CFG.TILE_M * CFG.TILE_O // CFG.O_PACK_DIV
 _E11 = True
 _E14B = True
 
-qTmaTransactionBytes = qBufferElems * CFG.BPE * CFG.CTA_MMA
 kTmaTransactionBytes = kBufferElems * CFG.BPE * CFG.CTA_MMA
 vTmaTransactionBytes = vBufferElems * CFG.BPE * CFG.CTA_MMA
 
@@ -360,6 +361,11 @@ _partial_batch = _split_h.partial_batch
 # === PackGQA ===
 HEADS_PER_TILE = CFG.QH_PER_KH if CFG.PACK_GQA else 1
 TOKENS_PER_TILE = CFG.TILE_M // HEADS_PER_TILE
+# A packed group that does not divide TILE_M leaves dead tail rows: the Q box
+# fills LIVE_Q_ROWS, the tail is zeroed once, and no per-row store reads it.
+LIVE_Q_ROWS = TOKENS_PER_TILE * HEADS_PER_TILE
+CGA_TOKENS = CFG.TILES_Q * TOKENS_PER_TILE * CFG.CTA_MMA
+qTmaTransactionBytes = LIVE_Q_ROWS * CFG.TILE_K * CFG.BPE * CFG.CTA_MMA
 
 
 @dataclass(frozen=True)
@@ -700,6 +706,22 @@ def _kernel(
     # init and barrier_cta_sync is a CTA barrier; neither publishes the stores
     # to the async proxy (frost-tile-dsl.md S1).  Without it the first launch
     # can feed the row-sum MMA a partially-visible tile and pass on the second.
+    if cutlass.const_expr(LIVE_Q_ROWS < CFG.TILE_M):
+        zero4 = cutlass.Vector.from_elements(tuple(cutlass.Int32(0) for _ in range(4)), cutlass.Int32)
+        _tail_chunks = (CFG.TILE_M - LIVE_Q_ROWS) * (TMA_QK_GRANU_ELEMS * CFG.BPE // 16)
+        _n_chunks = CFG.TILES_Q * TMA_QK_ITERS * _tail_chunks
+        for it in cutlass.range_constexpr((_n_chunks + CFG.THREADS_PER_CTA - 1) // CFG.THREADS_PER_CTA):
+            chunk = cutlass.Int32(it * CFG.THREADS_PER_CTA) + tidx
+            if chunk < cutlass.Int32(_n_chunks):
+                sub = chunk // cutlass.Int32(_tail_chunks)
+                within = chunk % cutlass.Int32(_tail_chunks)
+                elem_off = (
+                    (sub // cutlass.Int32(TMA_QK_ITERS)) * cutlass.Int32(qBufferElems)
+                    + (sub % cutlass.Int32(TMA_QK_ITERS)) * cutlass.Int32(CFG.TILE_M * TMA_QK_GRANU_ELEMS)
+                    + cutlass.Int32(LIVE_Q_ROWS * TMA_QK_GRANU_ELEMS)
+                    + within * cutlass.Int32(16 // CFG.BPE)
+                )
+                Pointer(sQ_raw.subview(elem_off).data_ptr(), dtype=cutlass.Int32).store(zero4, alignment=16)
     nvvm.fence_proxy("async.shared", space="cta")
     nvvm.fence_mbarrier_init()
     nvvm.barrier_cta_sync()
@@ -945,7 +967,7 @@ def _kernel(
             scheduler_warp_loop(sched, CFG.SCHEDULER_STAGES, is_cga_first_cta, CGA_SIZE)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # === TMA-LDG warp ===
@@ -1063,8 +1085,10 @@ def _tmaldg_warp_group(
 
     # Paged KV implies a padding mask (config), so eff_seqlen_kv exists here.
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
-        n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1129,6 +1153,7 @@ def _tmaldg_warp_group(
                     K_BOXES,
                     TMA_QK_GRANU_ELEMS,
                     CFG.CTA_MMA,
+                    first_page_b=first_page_b,
                 )
             else:
                 tma_load_tile(
@@ -1185,6 +1210,7 @@ def _tmaldg_warp_group(
                     V_BOXES,
                     TMA_VO_GRANU_ELEMS,
                     CFG.CTA_MMA,
+                    first_page_b=first_page_b,
                 )
             else:
                 tma_load_tile(
@@ -1224,6 +1250,7 @@ def _tmaldg_warp_group(
                         K_BOXES,
                         TMA_QK_GRANU_ELEMS,
                         CFG.CTA_MMA,
+                        first_page_b=first_page_b,
                     )
                 else:
                     tma_load_tile(
@@ -1259,6 +1286,7 @@ def _tmaldg_warp_group(
                         V_BOXES,
                         TMA_VO_GRANU_ELEMS,
                         CFG.CTA_MMA,
+                        first_page_b=first_page_b,
                     )
                 else:
                     tma_load_tile(
@@ -1342,7 +1370,8 @@ def _tmaldg_warp_group(
             kv_left = bounds_next.left
             kv_right = bounds_next.right
         if cutlass.const_expr(PAGED_KV):
-            n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+            n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
+            first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     # cga2: drain trailing empty mbar arrives before SMEM teardown.
     if cutlass.const_expr(CFG.CTA_MMA == 2):
@@ -2575,6 +2604,9 @@ def _correction_warp_group(
         qh_per_kh,
         seqlen_kv,
     )
+    # Carry the CTA's Q row base as a uniform value through the tile loop.
+    # Only the per-thread offset in the epilogue varies within the warp.
+    q_row_base = cute.arch.make_warp_uniform(q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE))
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
 
@@ -2736,9 +2768,7 @@ def _correction_warp_group(
             # 'not dead'; the branches below override it where it is meaningful.
             row_dead = cutlass.Float32(0.0) > cutlass.Float32(1.0)
             lse_val = cutlass.Float32(0.0)  # pre-declare; computed in both branches
-            q_row_global = (
-                q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE) + cutlass.Int32(qs * TOKENS_PER_TILE) + (tid_in_wg // cutlass.Int32(HEADS_PER_TILE))
-            )
+            q_row_global = q_row_base + cutlass.Int32(qs * TOKENS_PER_TILE) + (tid_in_wg // cutlass.Int32(HEADS_PER_TILE))
             row_head_idx = head_idx * cutlass.Int32(HEADS_PER_TILE) + (tid_in_wg % cutlass.Int32(HEADS_PER_TILE))
             LN2 = cutlass.Float32(0.6931471805599453)
             total_max_nat = total_max_scaled * LN2
@@ -2796,6 +2826,9 @@ def _correction_warp_group(
                 _cu_q_b = cutlass.Int32(_cu[n_batch + batch_idx])
                 _s_q_b = cutlass.Int32(_cu[n_batch + batch_idx + cutlass.Int32(1)]) - _cu_q_b
                 _row_valid = q_row_global < _s_q_b
+                if cutlass.const_expr(LIVE_Q_ROWS < CFG.TILE_M):
+                    # A dead row's row // G names the next tile's first token: it must not store anything.
+                    _row_valid = _row_valid & (tid_in_wg < cutlass.Int32(LIVE_Q_ROWS))
                 if cutlass.const_expr(lse_tensor is not None):
                     if _row_valid:
                         lse_arr = cutlass.make_array_view(lse_tensor)
@@ -2812,6 +2845,8 @@ def _correction_warp_group(
                                 lse_arr[cutlass.Int32(0), head_idx, _stats_base + q_row_global] = lse_val
             else:
                 _row_valid = q_row_global < seqlen_q
+                if cutlass.const_expr(LIVE_Q_ROWS < CFG.TILE_M):
+                    _row_valid = _row_valid & (tid_in_wg < cutlass.Int32(LIVE_Q_ROWS))
                 if _row_valid:
                     if cutlass.const_expr(lse_tensor is not None):
                         lse_arr = cutlass.make_array_view(lse_tensor)
@@ -3068,6 +3103,7 @@ def _correction_warp_group(
             qh_per_kh,
             seqlen_kv,
         )
+        q_row_base = cute.arch.make_warp_uniform(q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE))
         is_valid_tile = nxt_v & cutlass.Int32(1)
         sched_state = advance(sched_state, CFG.SCHEDULER_STAGES)
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
@@ -3203,8 +3239,7 @@ def _host(
     # Cluster-wide divisor mandatory: without it cga2 over-launches and OOB
     # clusters collide with valid clusters' GMEM slots at all but smallest SQ.
     # PackGQA: SQ*G packed rows per packed head, and QH/G packed heads.
-    rows_per_cluster = CFG.TILES_Q * CFG.TILE_M * CFG.CTA_MMA
-    q_clusters = (SQ * HEADS_PER_TILE + rows_per_cluster - 1) // rows_per_cluster
+    q_clusters = (SQ + CGA_TOKENS - 1) // CGA_TOKENS
     grid_q_supers = q_clusters * CFG.CTA_MMA
     q_supers = grid_q_supers
     if cutlass.const_expr(CFG.THD_VARLEN):
@@ -3244,7 +3279,7 @@ def _host(
                 thd_lens_form,
                 cutlass.Int32(B),
                 cutlass.Int32(QH // HEADS_PER_TILE),
-                cutlass.Int32(CGA_TILE_M // HEADS_PER_TILE),
+                cutlass.Int32(CGA_TOKENS),
                 n_thd_units,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         else:

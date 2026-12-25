@@ -51,6 +51,9 @@ def _case(
     independent_o_offsets=False,
     record=None,
     output_batch_stride=0,
+    page_size=0,
+    runtime_scale=False,
+    attn_scale=None,
 ):
     dv = d if dv is None else dv
     torch.manual_seed(827)
@@ -67,6 +70,20 @@ def _case(
         raw = (torch.randn(b, seq, h, dim + (16 if padded else 0), device="cuda") * 0.4).to(dtype)
         buf = raw.reshape(b * seq, h, dim) if thd else raw[..., :dim].transpose(1, 2)
         strides = [seq * h * dim, dim, h * dim, 1] if thd else list(buf.stride())
+        if page_size and name != "q":
+            # Pages land at random pool slots; unused slots and the tail past skv hold NaN.
+            pps = -(-seq // page_size)
+            pool = torch.full((b * pps + 3, h, page_size, dim), 0x7F, device="cuda", dtype=torch.uint8).view(dtype)
+            table = torch.randperm(b * pps + 3, device="cuda")[: b * pps].to(torch.int32).view(b, 1, pps, 1)
+            for i in range(b):
+                for p in range(pps):
+                    rows = buf[i, :, p * page_size : (p + 1) * page_size]
+                    pool[table[i, 0, p], :, : rows.shape[1]] = rows
+            t = g.tensor(dim=list(pool.shape), stride=list(pool.stride()), data_type=input_type, name=name)
+            buffers[name], buffers[name + "_pool"], tensors[name], vp[t] = buf, pool, t, pool
+            tt = g.tensor(dim=list(table.shape), stride=list(table.stride()), data_type=cudnn.data_type.INT32, name=name + "_table")
+            buffers[name + "_table"], tensors[name + "_table"], vp[tt] = table, tt, table
+            continue
         t = g.tensor(dim=[b, h, seq, dim], stride=strides, data_type=input_type, name=name)
         buffers[name], tensors[name], vp[t] = buf, t, buf
     kwargs = dict(sdpa_kwargs or {})
@@ -85,6 +102,11 @@ def _case(
                 tensors["off_v"], vp[off_v] = off_v, cu * hk * dv
             kwargs[("seq_len_" if arch == "sm120" else "cu_seq_len_") + name] = lens
         kwargs["use_padding_mask"] = True
+    if page_size and seq_lens is None:
+        seq_lens = ([sq] * b, [skv] * b)
+    if page_size:
+        assert not thd
+        kwargs.update(paged_attention_k_table=tensors["k_table"], paged_attention_v_table=tensors["v_table"], paged_attention_max_seq_len_kv=skv)
     if seq_lens is not None:
         assert not thd
         for name, values in zip(("seq_q", "seq_kv"), seq_lens):
@@ -101,7 +123,13 @@ def _case(
         t = g.tensor_like(sink)
         buffers["sinks"], tensors["sinks"], vp[t] = sink, t, sink
         kwargs["sink_token"] = t
-    o, lse, _, am = g.sdpa_fp8(q=tensors["q"], k=tensors["k"], v=tensors["v"], attn_scale=1 / math.sqrt(d), generate_stats=stats, **kwargs)
+    attn_scale = 1 / math.sqrt(d) if attn_scale is None else attn_scale
+    if runtime_scale:
+        # TransformerEngine's form: a pass-by-value FP32 scalar, read on the host at execute.
+        value = torch.full((1, 1, 1, 1), attn_scale, dtype=torch.float32)
+        attn_scale = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True, name="attn_scale")
+        tensors["attn_scale"], vp[attn_scale] = attn_scale, value
+    o, lse, _, am = g.sdpa_fp8(q=tensors["q"], k=tensors["k"], v=tensors["v"], attn_scale=attn_scale, generate_stats=stats, **kwargs)
     out_type = {
         torch.bfloat16: cudnn.data_type.BFLOAT16,
         torch.float16: cudnn.data_type.HALF,
@@ -165,7 +193,8 @@ def _case(
     if (chosen.knobs.split_kv or 1) != split_kv:
         from dataclasses import replace
 
-        knobs = replace(chosen.knobs, split_kv=split_kv, sched_policy=0)
+        # The auto plan's in-launch reduction (CLUSTER_K_REDUCE) needs at least two KV chunks.
+        knobs = replace(chosen.knobs, split_kv=split_kv, sched_policy=0, cluster_reduce=chosen.knobs.cluster_reduce if split_kv > 1 else None)
         if split_kv > 1:
             # The auto plan copied above may run its dense unsplit leg at a CGA
             # width the split leg does not build at (the SM100 d128 and d192x128
@@ -192,12 +221,13 @@ def _reference(bufs, *, thd, b=2, sq=128, skv=128):
     def dense(x, h, seq):
         return x.reshape(b, seq, h, x.shape[-1]).transpose(1, 2).float() if thd else x.float()
 
-    q = dense(bufs["q"], 4, sq) * bufs["descale_q"]
-    k = dense(bufs["k"], 2, skv).repeat_interleave(2, 1) * bufs["descale_k"]
-    v = dense(bufs["v"], 2, skv).repeat_interleave(2, 1) * bufs["descale_v"]
+    hq, hk = (4, 2) if thd else (bufs["q"].shape[1], bufs["k"].shape[1])
+    q = dense(bufs["q"], hq, sq) * bufs["descale_q"]
+    k = dense(bufs["k"], hk, skv).repeat_interleave(hq // hk, 1) * bufs["descale_k"]
+    v = dense(bufs["v"], hk, skv).repeat_interleave(hq // hk, 1) * bufs["descale_v"]
     scores = q @ k.transpose(-1, -2) / math.sqrt(bufs["q"].shape[-1])
     if "sinks" in bufs:
-        scores_with_sink = torch.cat((scores, bufs["sinks"].view(1, 4, 1, 1).expand(b, 4, sq, 1)), dim=-1)
+        scores_with_sink = torch.cat((scores, bufs["sinks"].view(1, hq, 1, 1).expand(b, hq, sq, 1)), dim=-1)
         out = scores_with_sink.softmax(-1)[..., :-1] @ v
         lse = scores_with_sink.logsumexp(-1)
     else:
@@ -208,8 +238,8 @@ def _reference(bufs, *, thd, b=2, sq=128, skv=128):
     if "gate" in bufs:
         out *= torch.sigmoid(bufs["gate"].float())
     if thd:
-        out = out.transpose(1, 2).reshape(b * sq, 4, bufs["v"].shape[-1])
-        lse = lse.transpose(1, 2).reshape(b * sq, 4)
+        out = out.transpose(1, 2).reshape(b * sq, hq, bufs["v"].shape[-1])
+        lse = lse.transpose(1, 2).reshape(b * sq, hq)
     return out, lse, am
 
 

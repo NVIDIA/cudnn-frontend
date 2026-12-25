@@ -134,6 +134,7 @@ validate_params(
     allowed_o_dtypes=(DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16, DTYPE_O_NVFP4, DTYPE_O_MXFP8),
     allow_right_band=True,
     allow_paged=True,
+    allow_paged_thd=True,
     allow_paged_split=True,
 )
 
@@ -430,6 +431,7 @@ class SM120FusedMultiHeadAttentionForward:
         envelope: cutlass.Constexpr[bool],
         block_table: Optional[cute.Tensor] = None,
         n_pages_b: Optional[cutlass.Int32] = None,
+        first_page_b: Optional[cutlass.Int32] = None,
     ) -> None:
         """Launch the TMA load(s) for a complete K/V tile into swizzled SMEM.
 
@@ -463,7 +465,8 @@ class SM120FusedMultiHeadAttentionForward:
         chunk_elems = self.v_swizzle_chunk_elems if is_v else self.k_swizzle_chunk_elems
         if cutlass.const_expr(self.page_size > 0):
             # Paged: rank-4 (c, row, head, page) descriptors over the pools, one copy per (chunk, page box). A box
-            # whose page slot is past the batch's live pages reads page -1: TMA-OOB zeros, bytes still credited.
+            # whose page slot is past the batch's live pages, or before ``first_page_b`` (wholly before the window),
+            # reads page -1: TMA-OOB zeros, bytes still credited.
             bt = cutlass.make_array_view(block_table)
             last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
             if prims.elect_sync():
@@ -473,7 +476,7 @@ class SM120FusedMultiHeadAttentionForward:
                 slot = g // cutlass.Int32(self.page_size)
                 row_in_page = g % cutlass.Int32(self.page_size)
                 page = cutlass.Int32(-1)
-                if slot < n_pages_b:
+                if (slot >= (cutlass.Int32(0) if first_page_b is None else first_page_b)) & (slot < n_pages_b):
                     page = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
                 if prims.elect_sync():
                     for i in cutlass.range_constexpr(chunks):
@@ -943,6 +946,8 @@ class SM120FusedMultiHeadAttentionForward:
             pass
 
         s_regs = self.mma_qk(basic_params, mma_params, q_regs)
+        # Order generic-proxy sK reads before bar_k_consumed releases the stage to TMA refill (Rule 11).
+        cute.arch.fence_proxy("async.shared", space="cta")
         prims.barrier_cta_arrive(self.bar_k_consumed, self.threads_kv_pipeline)
 
         while not prims.mbarrier_try_wait_parity(basic_params.v_tma_mbar, tma_phase):
@@ -974,6 +979,8 @@ class SM120FusedMultiHeadAttentionForward:
                 )
             prims.barrier_cta_sync(self.bar_compute_sync, thread_count=self.threads_compute)
         self.mma_pv(basic_params, mma_params, p_regs)
+        # Order generic-proxy sV reads before bar_v_consumed releases the stage to TMA refill (Rule 11).
+        cute.arch.fence_proxy("async.shared", space="cta")
         prims.barrier_cta_arrive(self.bar_v_consumed, self.threads_kv_pipeline)
 
     @cute.jit
@@ -1069,11 +1076,16 @@ class SM120FusedMultiHeadAttentionForward:
         o_row_base = q_row_base
         stats_row_base = q_row_base
         v_row_base = kv_row_base
+        if cutlass.const_expr(self.page_size > 0):
+            # Paged K/V rows are sequence-local: the block table addresses them.
+            kv_row_base = cutlass.Int32(0)
+            v_row_base = cutlass.Int32(0)
         if cutlass.const_expr(thd_origin_specs is not None):
             # Length prefixes schedule logical work; each port owns its physical origin.
             q_row_base = thd_row_origin(thd_origins, thd_origin_specs, 0, batch_idx, q.stride[1], q_row_base)
-            kv_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 1, batch_idx, k.stride[1], kv_row_base))
-            v_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 2, batch_idx, v.stride[1], v_row_base))
+            if cutlass.const_expr(self.page_size == 0):
+                kv_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 1, batch_idx, k.stride[1], kv_row_base))
+                v_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 2, batch_idx, v.stride[1], v_row_base))
             o_row_base = thd_row_origin(thd_origins, thd_origin_specs, 3, batch_idx, o.stride[1], o_row_base)
             if cutlass.const_expr(lse is not None and not self.thd_lse_padded):
                 stats_stride = lse.stride[1] if cutlass.const_expr(self.thd_lse_head_major) else lse.stride[0]
@@ -1120,12 +1132,16 @@ class SM120FusedMultiHeadAttentionForward:
             num_kv_tiles = cute.math.min(num_kv_tiles, num_kv_tiles_causal)
 
         min_kv_tile = cutlass.Int32(0)
+        # Pages wholly before this tile's first visible key: no row of the tile sees them.
+        first_page_b = cutlass.Int32(0)
         if cutlass.const_expr(self.window_size_left is not None):
             first_q_position = q_seq_idx
             if cutlass.const_expr(self.bottom_right):
                 first_q_position += seqlen_k - seqlen_q
             first_valid_col = cute.math.max(cutlass.Int32(0), first_q_position - self.window_size_left)
             min_kv_tile = first_valid_col // self.kv_tile
+            if cutlass.const_expr(self.page_size > 0):
+                first_page_b = first_valid_col // cutlass.Int32(self.page_size)
         if cutlass.const_expr(self.split_kv > 1):
             # Cut the ALREADY-masked [min_kv_tile, num_kv_tiles) into SPLIT_KV
             # near-equal chunks; the first `rem` splits take one extra tile so
@@ -1150,14 +1166,12 @@ class SM120FusedMultiHeadAttentionForward:
         #  LOAD K/V
         # /////////////////////////////////////////////////////////////////////////////
         if warp == self.load_warp_id:
-            prims.setmaxregister(self.load_regs, prims.SetMaxRegisterAction.DECREASE)
-
             # THD collapses the packed view's batch coordinate to 0; the
             # per-sequence token base rides the seq coordinate instead. Every
             # K/V load (including the first) must apply both, or batch >= 1
             # reads the wrong packed rows.
             tma_batch_idx = batch_idx
-            if cutlass.const_expr(self.thd_varlen):
+            if cutlass.const_expr(self.thd_varlen and self.page_size == 0):
                 tma_batch_idx = cutlass.Int32(0)
             n_pages_b = None
             if cutlass.const_expr(self.page_size > 0):
@@ -1178,6 +1192,7 @@ class SM120FusedMultiHeadAttentionForward:
                     envelope=k_envelope,
                     block_table=block_table,
                     n_pages_b=n_pages_b,
+                    first_page_b=first_page_b,
                 )
                 self.load_one_kv_tile(
                     sV,
@@ -1190,6 +1205,7 @@ class SM120FusedMultiHeadAttentionForward:
                     envelope=v_envelope,
                     block_table=block_table_v,
                     n_pages_b=n_pages_b,
+                    first_page_b=first_page_b,
                 )
 
                 kv_seq_idx -= self.kv_tile
@@ -1209,6 +1225,7 @@ class SM120FusedMultiHeadAttentionForward:
                         envelope=k_envelope,
                         block_table=block_table,
                         n_pages_b=n_pages_b,
+                        first_page_b=first_page_b,
                     )
 
                     prims.barrier_cta_sync(
@@ -1226,6 +1243,7 @@ class SM120FusedMultiHeadAttentionForward:
                         envelope=v_envelope,
                         block_table=block_table_v,
                         n_pages_b=n_pages_b,
+                        first_page_b=first_page_b,
                     )
                     kv_seq_idx -= self.kv_tile
                 # Consume the LAST tile's consumer arrivals. compute_one_kv_tile
@@ -1245,7 +1263,6 @@ class SM120FusedMultiHeadAttentionForward:
         # /////////////////////////////////////////////////////////////////////////////
         elif warp < self.load_warp_id:
             prims.setmaxregister(self.compute_regs, prims.SetMaxRegisterAction.INCREASE)
-
             compute_warp_idx = warp
             q_warp_row0 = compute_warp_idx * self.MMA_TILER[0]
 
@@ -1716,12 +1733,6 @@ class SM120FusedMultiHeadAttentionForward:
                                 )
                                 gO_ptr.store(zero_vec, alignment=16)
 
-        # /////////////////////////////////////////////////////////////////////////////
-        #  EMPTY
-        # /////////////////////////////////////////////////////////////////////////////
-        else:
-            prims.setmaxregister(self.load_regs, prims.SetMaxRegisterAction.DECREASE)
-
         return tiles_loaded
 
     @cute.kernel
@@ -1809,6 +1820,8 @@ class SM120FusedMultiHeadAttentionForward:
         # sO alias):
         #   sK: one kv_tile x head_tile_qk K tile (e4m3 bytes)
         #   sV: one kv_tile x head_tile_v V tile (e4m3 bytes)
+        # TMA refills sK/sV after bar_k/v_consumed. A proxy fence orders
+        # the compute warps' shared reads before each credit (Rule 11).
         # The epilogue later aliases sKV as the q_tile x head_tile_v sO
         # staging tile after compute warps finish consuming the final K/V tile.
         k_tile_bytes = self.k_tile_elems * self.in_dtype.bytes
@@ -1837,6 +1850,10 @@ class SM120FusedMultiHeadAttentionForward:
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync(0)
 
+        # Redistribute registers once at warpgroup scope before any persistent
+        # THD loop so all four service warps execute one release (Rule S13).
+        if warp >= self.load_warp_id:
+            prims.setmaxregister(self.load_regs, prims.SetMaxRegisterAction.DECREASE)
         if cutlass.const_expr(self.thd_varlen and THD_PERSISTENT):
             # Persistent grid: the launch is sized to the MACHINE, not to the
             # plan-time envelope, and each CTA pulls units from a device-side
@@ -1902,6 +1919,8 @@ class SM120FusedMultiHeadAttentionForward:
                     sfo_cols,
                     thd_origins=thd_origins,
                     thd_origin_specs=thd_origin_specs,
+                    block_table=block_table,
+                    block_table_v=block_table_v,
                 )
                 _uid = thd_claim_next(seq_kv_lens, cutlass.Int32(4 * _nb + 3), _slot, cutlass.Int32(tidx))
         else:
@@ -1994,7 +2013,7 @@ class SM120FusedMultiHeadAttentionForward:
                 block_table_v=block_table_v,
             )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -2274,7 +2293,7 @@ class SM120FusedMultiHeadAttentionForward:
 
 
 # Profilers and nsys report the owning engine's name; a symbol change, not a program change.
-SM120FusedMultiHeadAttentionForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}", remove_cutlass_symbol=True)
+SM120FusedMultiHeadAttentionForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}")
 
 
 @lru_cache(maxsize=None)

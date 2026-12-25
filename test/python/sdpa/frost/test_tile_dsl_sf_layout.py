@@ -51,7 +51,7 @@ if _dsl_installed():
         base.store(sf_atom_offset(r, c), alignment=4)
         (base + cutlass.Int32(1)).store(sf_atom_byte(r % cutlass.Int32(SF_ATOM_LINE_ROWS * 4), c % cutlass.Int32(SF_ATOM_COLS)), alignment=4)
 
-    _probe_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    _probe_kernel.set_name_prefix("cudnn")
 
     @cute.kernel
     def _band_probe_kernel(out_t: cute.Tensor, n_cols: cutlass.Constexpr[int]):
@@ -63,7 +63,7 @@ if _dsl_installed():
         base = Pointer(out_t.iterator.raw_ptr(), dtype=cutlass.Int32) + (row * cutlass.Int32(n_cols) + column)
         base.store(sf_band_offset(row, column, (n_cols + SF_ATOM_COLS - 1) // SF_ATOM_COLS), alignment=4)
 
-    _band_probe_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    _band_probe_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def _band_probe_host(out_t, n_cols: cutlass.Constexpr[int], rows: cutlass.Int32, stream):
@@ -74,17 +74,20 @@ if _dsl_installed():
         _probe_kernel(out_t, n_cols).launch(grid=(SF_ATOM_ROWS, 1, 1), block=(n_cols, 1, 1), stream=stream)
 
 
+@pytest.mark.cpu_only_test
 def test_atom_geometry_constants():
     assert (SF_ATOM_ROWS, SF_ATOM_COLS, SF_ATOM_BYTES) == (128, 4, 512)
     assert SF_ATOM_LINE_ROWS * SF_ATOM_LINE_BYTES == SF_ATOM_BYTES and SF_ATOM_LINE_BYTES == 16 and SF_ATOM_LINE_ROWS == 32
 
 
+@pytest.mark.cpu_only_test
 def test_atom_byte_is_a_bijection_on_one_atom():
     """Every (r, c4) of a 128 x 4 atom lands on a distinct byte in [0, 512): the rule is a permutation, not a hash."""
     seen = sorted(sf_atom_byte(r, c4) for r in range(SF_ATOM_ROWS) for c4 in range(SF_ATOM_COLS))
     assert seen == list(range(SF_ATOM_BYTES))
 
 
+@pytest.mark.cpu_only_test
 def test_atom_offset_is_atom_byte_at_the_atom_base():
     """``sf_atom_offset(r, c)`` == the atom-local byte of ``(r, c % 4)`` at base ``(c // 4) * 512``, on every (r, c) of a wide row."""
     for r in range(SF_ATOM_ROWS):
@@ -92,6 +95,7 @@ def test_atom_offset_is_atom_byte_at_the_atom_base():
             assert sf_atom_offset(r, c) == (c // SF_ATOM_COLS) * SF_ATOM_BYTES + sf_atom_byte(r, c % SF_ATOM_COLS), (r, c)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("rows, cols", [(128, 4), (128, 8), (384, 8), (256, 32), (128, 64)])
 def test_atom_offset_matches_the_oracle_swizzle(rows, cols):
     """The oracle lays atoms out row-major over ``(rows/128) x (cols/4)``; within a 128-row band the helper is the byte address."""
@@ -105,6 +109,7 @@ def test_atom_offset_matches_the_oracle_swizzle(rows, cols):
             assert int(sw[off]) == int(m[r, c]), (r, c)
 
 
+@pytest.mark.cpu_only_test
 def test_mxfp8_host_twins_reduce_to_the_shared_helper():
     """The quantizer's ``sf_byte_rowwise`` / ``sf_byte_columnwise`` are the helper plus a per-unit atom base -- pinned here so a
     future edit to either cannot fork the spelling silently."""
@@ -150,6 +155,7 @@ def _band_rule(row, column, columns):
     return ((row // 128) * atoms + column // 4) * 512 + (row % 32) * 16 + ((row // 32) % 4) * 4 + column % 4
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("columns", [4, 8, 320, 322])
 def test_band_offset_is_the_written_out_rule(columns):
     """``sf_band_offset`` on host ints for rows 0 .. 300 (three bands) x every column: the rule written out; distinct bytes; and
@@ -163,6 +169,7 @@ def test_band_offset_is_the_written_out_rule(columns):
         assert whole == list(range(256 * columns))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("rows, cols", [(128, 4), (384, 8), (256, 32)])
 def test_band_offset_matches_the_oracle_swizzle(rows, cols):
     """The oracle's swizzle of a ``rows x cols`` byte matrix holds byte ``(row, column)`` at ``sf_band_offset``."""

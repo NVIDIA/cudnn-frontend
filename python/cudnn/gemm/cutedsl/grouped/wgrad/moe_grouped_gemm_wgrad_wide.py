@@ -33,6 +33,10 @@ from ..moe_persistent_scheduler import (
     MoEWorkTileInfo,
 )
 from ..moe_utils import compute_expert_token_range
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
+
+#: ``pdl_mode`` values; the first is the default.
+PDL_MODES = ("wait_at_start", "wait_then_trigger", "trigger_then_wait_at_exit")
 
 
 class MoEGroupedGemmWgradWideBF16Kernel:
@@ -45,6 +49,14 @@ class MoEGroupedGemmWgradWideBF16Kernel:
     :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream (the counter reset
         kernel is launched the same way); every thread waits for that grid before its first global memory access.
     :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
+    :param pdl_mode: Where the kernel waits for the grid before it on the stream and where it lets its own dependent
+        launch. ``"wait_at_start"`` (default) is the ``use_pdl`` wait above, with a trigger at entry only with
+        ``launch_pdl_dependents_at_entry``. The other two need ``use_pdl`` and place the trigger themselves (no
+        ``launch_pdl_dependents_at_entry``). ``"wait_then_trigger"``: the same wait, then every thread lets the dependent
+        launch, so the dependent starts only once the grid before this one (and everything it waited for) has ended.
+        ``"trigger_then_wait_at_exit"`` lets the dependent launch at entry and waits at exit, so the GEMM runs beside
+        that grid: the caller guarantees that grid writes no input of this GEMM. The call must launch no counter reset
+        (with ``atomic_counter_claim``, pass a ``scheduler_counter``).
     """
 
     N_HALVES = 2  # 256-column MMA tiles per work tile
@@ -60,7 +72,12 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         atomic_counter_claim: bool = False,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        pdl_mode: str = "wait_at_start",
     ):
+        if pdl_mode not in PDL_MODES:
+            raise ValueError(f"pdl_mode must be one of {PDL_MODES}, got {pdl_mode!r}")
+        if pdl_mode != "wait_at_start" and (not use_pdl or launch_pdl_dependents_at_entry):
+            raise ValueError(f"pdl_mode={pdl_mode!r} requires use_pdl and sets the trigger itself (no launch_pdl_dependents_at_entry)")
         self.expert_cnt = expert_cnt
         self.acc_dtype = cutlass.Float32
         self.mma_inst_mn = (256, 256)
@@ -72,6 +89,11 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         self.atomic_counter_claim = atomic_counter_claim
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
+        self.pdl_mode = pdl_mode
+        self._trigger_at_entry = launch_pdl_dependents_at_entry or pdl_mode == "trigger_then_wait_at_exit"
+        self._wait_at_start = use_pdl and pdl_mode != "trigger_then_wait_at_exit"
+        self._wait_at_exit = pdl_mode == "trigger_then_wait_at_exit"
+        self._trigger_after_wait = pdl_mode == "wait_then_trigger"
 
         self.occupancy = 1
         self.epilogue_warp_id = tuple(range(8))
@@ -104,6 +126,27 @@ class MoEGroupedGemmWgradWideBF16Kernel:
             AddressSpace.gmem,
             assumed_align=4,
         )
+
+    def _check_scheduler_counter(self, scheduler_counter) -> bool:
+        """Trace time: whether the call claims from a caller's ``scheduler_counter``."""
+        if scheduler_counter is None:
+            return False
+        if not self.atomic_counter_claim:
+            raise ValueError("scheduler_counter requires atomic_counter_claim")
+        if scheduler_counter.element_type != cutlass.Int32:
+            raise ValueError("scheduler_counter must be int32")
+        # Every claim, the final empty one included, adds to its one element; a dynamic shape cannot be checked here.
+        elements = cute.size(scheduler_counter.shape)
+        if not cute.is_static(elements) or elements != 1:
+            raise ValueError("scheduler_counter must have one element")
+        return True
+
+    @cute.jit
+    def _claim_counter_ptr(self, workspace_ptr, scheduler_counter_ptr):
+        """The counter the clusters claim from: the caller's, else the workspace's."""
+        if cutlass.const_expr(scheduler_counter_ptr is not None):
+            return scheduler_counter_ptr
+        return self._get_sched_counter_ptr(workspace_ptr)
 
     # ------------------------------------------------------------------
 
@@ -167,7 +210,9 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
         out_single_expert: Optional[cute.Tensor] = None,  # MoEGroupedGemmWgradBF16Kernel's discrete-only argument
+        scheduler_counter: Optional[cute.Tensor] = None,  # (1,) int32 claim counter the caller resets
     ):
+        caller_counter = self._check_scheduler_counter(scheduler_counter)
         assert out_single_expert is None, "dense output only"
         c1 = cutlass.Int32(1)
         c0 = cutlass.Int32(0)
@@ -227,8 +272,14 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         fallback = make_variant(self.fallback_cluster_mn) if cutlass.const_expr(self.fallback_cluster_mn is not None) else preferred
         grid = MoESchedulerParams.get_grid_shape(preferred[4], max_active_clusters)
 
-        # No per-expert descriptors: a helper launch only resets the atomic-counter-claim counter.
-        if cutlass.const_expr(self.atomic_counter_claim):
+        # No per-expert descriptors: a helper launch only resets the atomic-counter-claim counter. A caller's
+        # scheduler_counter is never reset here: launches sharing it split one tile list.
+        if cutlass.const_expr(self.atomic_counter_claim and not caller_counter):
+            if cutlass.const_expr(self._wait_at_exit):
+                raise ValueError(
+                    "pdl_mode='trigger_then_wait_at_exit' with atomic_counter_claim needs a caller's scheduler_counter: "
+                    "the GEMM would claim before its counter reset ends"
+                )
             self.counter_reset_kernel(workspace.iterator).launch(
                 grid=(1, 1, 1),
                 block=(1, 1, 1),
@@ -252,6 +303,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
             self.b_smem_layout_staged,
             self.c_smem_layout_staged,
             self.epi_tile,
+            scheduler_counter.iterator if cutlass.const_expr(scheduler_counter is not None) else None,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -270,7 +322,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
         counter[0] = cutlass.Int32(0)
 
-    counter_reset_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    counter_reset_kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
 
@@ -311,9 +363,10 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         b_smem_layout_staged: cute.ComposedLayout,
         c_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
+        scheduler_counter_ptr=None,
     ):
         """Run the body traced for the cluster shape this CTA was launched with (preferred or fallback)."""
-        if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
+        if cutlass.const_expr(self._trigger_at_entry):
             cute.arch.griddepcontrol_launch_dependents()
         common = (
             tma_atom_c,
@@ -324,6 +377,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
             b_smem_layout_staged,
             c_smem_layout_staged,
             epi_tile,
+            scheduler_counter_ptr,
         )
         preferred = self.preferred_cluster_mn
         if cutlass.const_expr(self.fallback_cluster_mn is None):
@@ -344,8 +398,12 @@ class MoEGroupedGemmWgradWideBF16Kernel:
                     cluster_layout_vmnk_fb,
                     *common,
                 )
+        # pdl_mode='trigger_then_wait_at_exit': every thread waits for the grid before this one last, so this grid ends
+        # after it.
+        if cutlass.const_expr(self._wait_at_exit):
+            cute.arch.griddepcontrol_wait()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def _body(
@@ -366,6 +424,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         b_smem_layout_staged: cute.ComposedLayout,
         c_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
+        scheduler_counter_ptr=None,
     ):
         # TMA multicast fan-out: A is shared along N work units and B along M CTA pairs.
         num_mcast_ctas_a = cluster_shape_mn[1]
@@ -442,7 +501,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
             offs,
             cute.arch.block_idx(),
             cute.arch.grid_dim(),
-            counter_ptr=self._get_sched_counter_ptr(workspace_ptr) if cutlass.const_expr(self.atomic_counter_claim) else None,
+            counter_ptr=self._claim_counter_ptr(workspace_ptr, scheduler_counter_ptr) if cutlass.const_expr(self.atomic_counter_claim) else None,
             sched_storage=sched_storage,
         )
         scheduler.internal_init()
@@ -480,14 +539,16 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         pipeline_init_wait(cluster_shape_mn=cluster_shape_mn)
         # use_pdl: the setup above touches no global memory; the kernel before this one on the stream (the counter
         # reset, or the producer of A, B, the offsets or the output) may still be running, so every thread waits here.
-        if cutlass.const_expr(self.use_pdl):
+        # pdl_mode='trigger_then_wait_at_exit' moves this wait to the kernel's end.
+        if cutlass.const_expr(self._wait_at_start):
             cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self._trigger_after_wait):
+            cute.arch.griddepcontrol_launch_dependents()
 
-        # TMEM: epilogue warp 0 allocates, and the MMA and epilogue warps wait at this one site: the allocation
-        # barrier is aligned, so every warp must reach it at the same instruction
+        # TMEM: epilogue warp 0 allocates, and the MMA and epilogue warps wait for it on a subset barrier
         tmem.allocate(self.num_tmem_alloc_cols)
         if warp_idx <= self.mma_warp_id:
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(tmem_alloc_barrier.barrier_id, tmem_alloc_barrier.num_threads)
 
         if warp_idx == self.padding_warp_id:
             cute.arch.setmaxregister_decrease(40)
@@ -773,7 +834,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
             if lane_idx == 0:
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
             tmem.relinquish_alloc_permit()
-            epilog_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(epilog_sync_barrier.barrier_id, epilog_sync_barrier.num_threads)
             tmem.free(acc_tmem_ptr)
 
         # Cluster-exit barrier: each CTA releases the last (invalid) CLC response with a remote arrive on the leader's

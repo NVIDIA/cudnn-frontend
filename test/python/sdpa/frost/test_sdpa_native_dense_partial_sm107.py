@@ -12,6 +12,7 @@ from frost_test_utils import requires_dsl
 pytestmark = [pytest.mark.L1, requires_dsl]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("group", [6, 12, 24, 192])
 def test_native_dense_partial_admission(group, monkeypatch):
     """A partial-group pin reaches the native tile and keeps other route boundaries."""
@@ -35,6 +36,7 @@ def test_native_dense_partial_admission(group, monkeypatch):
         assert engines.mismatch(caps, dataclasses.replace(facts, **changed), knobs) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("group", [3, 5, 9, 10, 127])
 def test_whole_group_admission(group, monkeypatch):
     """The multi-Q body packs any whole group that fits its tile, and declines a group larger than the tile with no divisor."""
@@ -77,7 +79,8 @@ def test_whole_group_dense_paged(group, dims, cga, split, s_q, monkeypatch):
 
     def compile_native(api):
         original(api)
-        assert api._k_mod.__file__.endswith("sm107/d128_f16_multi_q/kernel.py")
+        owner = "sm107/d192_f16_multi_q/kernel.py" if dims == (192, 128) else "sm107/d128_f16_multi_q/kernel.py"
+        assert api._k_mod.__file__.endswith(owner), api._k_mod.__file__
         assert (api._k_mod.CFG.PACK_G, api._k_mod.CFG.CTA_MMA, api._k_mod.CFG.SPLIT_KV) == (group, cga, split)
         seen.append(True)
 

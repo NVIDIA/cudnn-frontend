@@ -24,7 +24,6 @@ import cudnn
 _ENGINE = "sdpa_bwd_sm100_d128_mxfp8"
 _D = 128
 _BLOCK = 32
-_TOL_COS = 0.9995
 
 requires_sm100_family = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
@@ -76,7 +75,7 @@ def _sf_dims(b, h, s, d):
     return row, col
 
 
-def _build_graph(b, hq, hkv, s, scale=None, stride_fn=_bhsd_stride, declare_amax=False, sq=None, stats_stride=None, **sdpa_kwargs):
+def _build_graph(b, hq, hkv, s, scale=None, stride_fn=_bhsd_stride, declare_amax=False, sq=None, stats_stride=None, runtime_scale=False, **sdpa_kwargs):
     sq = s if sq is None else sq
     fp8 = cudnn.data_type.FP8_E4M3
     g = cudnn.pygraph(io_data_type=fp8, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
@@ -98,7 +97,10 @@ def _build_graph(b, hq, hkv, s, scale=None, stride_fn=_bhsd_stride, declare_amax
             data_type=cudnn.data_type.FP8_E8M0,
             reordering_type=cudnn.tensor_reordering.F8_128x4,
         )
-    if scale is not None:
+    if runtime_scale:  # TE's form: a pass-by-value FP32 (1, 1, 1, 1) tensor, bound at every execute
+        t["attn_scale"] = g.tensor(name="attn_scale", dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+        sdpa_kwargs["attn_scale"] = t["attn_scale"]
+    elif scale is not None:
         sdpa_kwargs["attn_scale"] = scale
     outs = g.sdpa_mxfp8_backward(
         name="bwd",
@@ -164,7 +166,7 @@ def _inputs(b, hq, hkv, s, seed=0, scale=None, causal=False):
     )  # fmt: skip
 
 
-def _execute(g, t, outs, inp, b, hq, hkv, s, amax=False):
+def _execute(g, t, outs, inp, b, hq, hkv, s, amax=False, extra=None):
     dev = "cuda"
     dq_t, dk_t, dv_t, *amax_t = outs
     ws = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
@@ -200,12 +202,14 @@ def _execute(g, t, outs, inp, b, hq, hkv, s, amax=False):
         if name in wanted:
             amaxes[name] = torch.full((1, 1, 1, 1), -1.0, device=dev)
             pack[a_t] = amaxes[name]
+    pack.update(extra or {})
     g.execute(pack, ws)
     torch.cuda.synchronize()
     return (dq, dk, dv), amaxes, pack, ws
 
 
-def _reference(inp, b, hq, hkv, s):
+def _reference(inp, b, hq, hkv, s, **exact):
+    """The emulation; ``exact`` = ``quantize_ds=False, quantize_p=False`` gives ``assert_lp_grad``'s unrounded anchor."""
     from sdpa.mxfp8_ref import compute_ref_backward
 
     Q, K, V, DO = inp["Q"], inp["K"], inp["V"], inp["DO"]
@@ -213,8 +217,15 @@ def _reference(inp, b, hq, hkv, s):
         Q["row"], Q["col"], K["row"], K["col"], V["row"], inp["o"], inp["dO"], DO["row"], DO["col"], inp["scale"],
         Q["sf_row_ref"], Q["sf_col_ref"], K["sf_row_ref"], K["sf_col_ref"], V["sf_row_ref"], DO["sf_row_ref"], DO["sf_col_ref"],
         torch_otype=torch.bfloat16, stats=inp["stats"],
-        **(dict(right_bound=0, diag_align=cudnn.diagonal_alignment.TOP_LEFT) if inp.get("causal") else {}),
+        **(dict(right_bound=0, diag_align=cudnn.diagonal_alignment.TOP_LEFT) if inp.get("causal") else {}), **exact,
     )[:3]  # fmt: skip
+
+
+def _assert_matches_reference(got, inp, b, hq, hkv, s):
+    from sdpa.mxfp8 import assert_mxfp8_bwd_grads
+
+    exact = _reference(inp, b, hq, hkv, s, quantize_ds=False, quantize_p=False)
+    assert_mxfp8_bwd_grads(got, _reference(inp, b, hq, hkv, s), exact, (s, s, s))
 
 
 def _run(b=1, hq=8, hkv=2, s=256, scale=None, amax=False, seed=0, **sdpa_kwargs):
@@ -229,11 +240,7 @@ def _run(b=1, hq=8, hkv=2, s=256, scale=None, amax=False, seed=0, **sdpa_kwargs)
     g.check_support()
     g.build_plans()
     got, amaxes, pack, ws = _execute(g, t, outs, inp, b, hq, hkv, s, amax=amax)
-    ref = _reference(inp, b, hq, hkv, s)
-    for name, x, r in zip(("dQ", "dK", "dV"), got, ref):
-        assert torch.isfinite(x).all(), f"{name} has non-finite values"
-        cos = torch.nn.functional.cosine_similarity(x.float().flatten(), r.float().flatten(), dim=0).item()
-        assert cos > _TOL_COS, f"{name}: cos={cos:.6f}"
+    _assert_matches_reference(got, inp, b, hq, hkv, s)
     for name, x in zip(("dQ", "dK", "dV"), got):
         if name in amaxes:
             a, want = amaxes[name].item(), x.float().abs().max().item()  # amax is of the fp32 values before the bf16 cast
@@ -283,6 +290,66 @@ def test_batch():
 @pytest.mark.L0
 def test_attn_scale():
     _run(hq=4, hkv=2, s=256, scale=0.5)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("s", [256, 2048])
+def test_smallest_attn_scale(s):
+    """At the row's smallest attn_scale (2^-64) the gradients match the reference, through a constant and a runtime plan."""
+    from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.geometry import MIN_SCALE
+
+    b, hq, hkv = 1, 4, 2
+    inp = _inputs(b, hq, hkv, s, seed=0, scale=MIN_SCALE, causal=False)
+    g, t, outs = _build_graph(b, hq, hkv, s, scale=MIN_SCALE)
+    constant = _execute(_built_row_plan(g), t, outs, inp, b, hq, hkv, s)[0]
+    g, t, outs = _build_graph(b, hq, hkv, s, runtime_scale=True)
+    bound = torch.full((1, 1, 1, 1), MIN_SCALE, dtype=torch.float32)
+    runtime = _execute(_built_row_plan(g), t, outs, inp, b, hq, hkv, s, extra={t["attn_scale"]: bound})[0]
+    for name, x, y in zip(("dQ", "dK", "dV"), constant, runtime):
+        assert torch.equal(_bits(x), _bits(y)), f"{name}: runtime bytes differ from the constant plan's"
+    _assert_matches_reference(constant, inp, b, hq, hkv, s)
+
+
+def _built_row_plan(g):
+    g.create_execution_plans([cudnn.heur_mode.A])
+    idx = _plan_index(g)
+    assert idx is not None, f"{_ENGINE} not offered; plans = {_plan_names(g)}"
+    g.select_plan(idx)
+    g.check_support()
+    g.build_plans()
+    return g
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
+def test_runtime_attn_scale_matches_the_constant_plan(causal):
+    """A pass-by-value FP32 attn_scale, changed between executes of one plan, writes the bytes (gradients and amax) the
+    plan built for that scale as a constant writes, and the same bytes again when the scale returns; a value outside
+    [2^-64, 2^12] is refused by name."""
+    b, hq, hkv, s = 1, 8, 2, 1000  # a tail build
+    kw = dict(use_causal_mask=True) if causal else {}
+    g, t, outs = _build_graph(b, hq, hkv, s, runtime_scale=True, declare_amax=True, **kw)
+    _built_row_plan(g)
+    seen = {}
+    for scale in (1.0 / math.sqrt(_D), 0.5, 2.0**-6, 1.0 / math.sqrt(_D)):
+        inp = _inputs(b, hq, hkv, s, seed=3, scale=scale, causal=causal)
+        bound = torch.full((1, 1, 1, 1), scale, dtype=torch.float32)
+        got, amaxes, _, _ = _execute(g, t, outs, inp, b, hq, hkv, s, amax=True, extra={t["attn_scale"]: bound})
+        out_bytes = [_bits(x).clone() for x in got] + [_bits(amaxes[name]).clone() for name in ("dQ", "dK", "dV")]
+        if scale in seen:
+            assert all(torch.equal(x, y) for x, y in zip(out_bytes, seen[scale])), f"scale {scale}: a repeat changed the bytes"
+            continue
+        seen[scale] = out_bytes
+        gc, tc, oc = _build_graph(b, hq, hkv, s, scale=scale, declare_amax=True, **kw)
+        want, want_amaxes, _, _ = _execute(_built_row_plan(gc), tc, oc, inp, b, hq, hkv, s, amax=True)
+        for name, x, w in zip(("dQ", "dK", "dV"), got, want):
+            assert torch.equal(_bits(x), _bits(w)), f"scale {scale}: {name} bytes differ from the constant plan's"
+        for name in ("dQ", "dK", "dV"):
+            assert torch.equal(_bits(amaxes[name]), _bits(want_amaxes[name])), f"scale {scale}: amax_{name} differs"
+    for scale in (0.0, -0.125, 2.0**-65, 2.0**13, float("inf")):
+        bound = torch.full((1, 1, 1, 1), scale, dtype=torch.float32)
+        with pytest.raises(ValueError, match="attn_scale"):
+            _execute(g, t, outs, inp, b, hq, hkv, s, amax=True, extra={t["attn_scale"]: bound})
 
 
 @pytest.mark.L0
@@ -583,13 +650,6 @@ def _deterministic_run(inp, b, hq, hkv, s, **sdpa_kwargs):
 # --------------------------------------------------------------------------- #
 # Rules 1 / 4 / 8: plan build and execute                                     #
 # --------------------------------------------------------------------------- #
-
-
-def _assert_matches_reference(got, inp, b, hq, hkv, s):
-    for name, x, r in zip(("dQ", "dK", "dV"), got, _reference(inp, b, hq, hkv, s)):
-        assert torch.isfinite(x).all(), f"{name} has non-finite values"
-        cos = torch.nn.functional.cosine_similarity(x.float().flatten(), r.float().flatten(), dim=0).item()
-        assert cos > _TOL_COS, f"{name}: cos={cos:.6f}"
 
 
 def _fresh_build_state(monkeypatch, tmp_path):

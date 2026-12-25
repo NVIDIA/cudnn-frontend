@@ -209,14 +209,18 @@ def _compressor_fwd_r128_kernel(
         seq_idx = cutlass.Int32(0)
         bis = cutlass.Int32(0)
         if bb < nb_valid:
-            bis = cutlass.Int32(bb)
-            for sg in cutlass.range(n_seq):
-                cs = mCuComp[sg]
-                ce = mCuComp[sg + 1]
-                if bb >= cs:
-                    if bb < ce:
-                        seq_idx = sg
-                        bis = bb - cs
+            # Owning segment: upper-bound search of the monotonic ``mCuComp`` (n_seq
+            # counts static-capacity empty segments too).
+            lower = cutlass.Int32(0)
+            upper = n_seq
+            while lower + cutlass.Int32(1) < upper:
+                middle = (lower + upper) // cutlass.Int32(2)
+                if bb < cutlass.Int32(mCuComp[middle]):
+                    upper = middle
+                else:
+                    lower = middle
+            seq_idx = lower
+            bis = bb - cutlass.Int32(mCuComp[seq_idx])
         tok0 = mCu[seq_idx] + bis * ratio
 
         # This thread's window chunk [k0, k0 + C). Both coff forms share one loop
@@ -733,8 +737,8 @@ def _compressor_bwd_r128_kernel(
       - per-segment tail tokens (``seqlen % ratio``, both halves) and, for
         ``coff == 2``, the first-half columns of the segment's LAST block's own tokens
         — written by that last block's CTA, tokens strided over ``tidy``;
-      - all tokens of segments with zero output blocks (``seqlen < ratio``) — written
-        by the ``bidx == 0`` CTA column, tokens strided over ``tidy``;
+      - all tokens of segments with zero output blocks (``seqlen < ratio``) — segments
+        grid-strided across the CTA columns, tokens strided over ``tidy``;
       - tokens beyond ``cu_seqlens[-1]`` (static token-capacity padding) — strided
         over ``(bidx, tidy)`` grid rows.
 
@@ -778,9 +782,20 @@ def _compressor_bwd_r128_kernel(
     # --- zero sweeps for never-consumed slots with no owning block row ---
     if col < ncol:
         # Segments with zero output blocks (seqlen < ratio, up to 127 tokens each):
-        # owned by the bidx == 0 CTA column, tokens strided over the chunk-rows.
-        if bidx == 0:
-            for sg in cutlass.range(n_seq):
+        # grid-strided across the CTA columns, tokens strided over the chunk-rows.
+        # Slots from the first one that starts at cu_seqlens[-1] on hold no tokens (static
+        # slot capacity), so the sweep stops there: lower-bound search of ``mCu``.
+        last_tok = mCu[n_seq]
+        n_live = cutlass.Int32(0)
+        upper = n_seq
+        while n_live < upper:
+            middle = (n_live + upper) // cutlass.Int32(2)
+            if cutlass.Int32(mCu[middle]) < last_tok:
+                n_live = middle + cutlass.Int32(1)
+            else:
+                upper = middle
+        if bidx < n_live:
+            for sg in cutlass.range(bidx, n_live, gdimx):
                 if mCuComp[sg + 1] == mCuComp[sg]:
                     t0 = mCu[sg]
                     cnt = mCu[sg + 1] - t0
@@ -840,16 +855,18 @@ def _compressor_bwd_r128_kernel(
     for rr in cutlass.range(rows_per_cta):
         bb = bidx * rows_per_cta + rr
         if bb < nb_valid:
-            # Per-segment boundary scan (n_seq is small), as in the ratio=4 kernel.
-            seq_idx = cutlass.Int32(0)
-            bis = cutlass.Int32(bb)
-            for sg in cutlass.range(n_seq):
-                cs = mCuComp[sg]
-                ce = mCuComp[sg + 1]
-                if bb >= cs:
-                    if bb < ce:
-                        seq_idx = sg
-                        bis = bb - cs
+            # Owning segment: upper-bound search of the monotonic ``mCuComp``, as in
+            # the ratio=4 kernel.
+            lower = cutlass.Int32(0)
+            upper = n_seq
+            while lower + cutlass.Int32(1) < upper:
+                middle = (lower + upper) // cutlass.Int32(2)
+                if bb < cutlass.Int32(mCuComp[middle]):
+                    upper = middle
+                else:
+                    lower = middle
+            seq_idx = lower
+            bis = bb - cutlass.Int32(mCuComp[seq_idx])
             tok0 = mCu[seq_idx] + bis * ratio
             is_last = bb + 1 == mCuComp[seq_idx + 1]
 

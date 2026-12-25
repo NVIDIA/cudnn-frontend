@@ -3,10 +3,16 @@
 
 """Fixed swap-AB entry using shared graph lowering services."""
 
-from .contract import Geometry
-from ..fp8_flavor_contract import padded_shape
+from dataclasses import replace
+
+from .contract import geometry as select_geometry
+from ...sm100.d128_fp8_swap_ab.contract import pdl_fields
 
 
 def lower(spec, facts, knobs, *, lower_impl, knob_type):
-    geometry = Geometry(d_flavor=padded_shape(facts)[0])
-    return lower_impl(spec, facts, geometry.canonical_knobs(knobs or knob_type()), selected_kernel=geometry)
+    knobs = knobs or knob_type()
+    geometry = select_geometry(facts, knobs)  # reads the requested TILE_M, so it runs before canonicalization
+    knobs = geometry.canonical_knobs(knobs)
+    rows = geometry.query_tile * geometry.live_columns // 16  # live Q rows of the whole tile (two groups at TILE_M=32)
+    geometry = replace(geometry, **pdl_fields(facts, knobs, rows))
+    return lower_impl(spec, facts, knobs, selected_kernel=geometry)

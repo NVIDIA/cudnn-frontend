@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
 
-"""Owned D64/D128 per-tensor FP8 configuration and native pipeline geometry."""
+"""Owned D64/D128 and paged D192/V128 per-tensor FP8 configuration and native pipeline geometry."""
 
 from dataclasses import dataclass
 from cudnn.sdpa.fwd.config_common import TemplateParams
@@ -171,6 +171,12 @@ class CfgD64(CfgD128):
     TILE_O: int = 64
 
 
+@dataclass(frozen=True)
+class CfgD192(CfgD128):
+    TILE_K: int = 192
+    TILE_O: int = 128
+
+
 def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, tile_o: int, mxfp8: bool):
     # Per-tensor FP8 D64/D128/D192, half D64/D128/D192 and MXFP8 D128 share FP32 split partials.
     if mxfp8:
@@ -325,7 +331,7 @@ def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, t
             f"without a bias, PackGQA or the gated epilogue; THD requires non-paged, unsplit D64; got bias_mode={bias_mode}, n_chunk={n_chunk}, TILE_K={tile_k}, "
             f"dtype_qkv={params.dtype_qkv}, pack_gqa={params.pack_gqa}, thd_varlen={params.thd_varlen}, epilogue_gate={params.epilogue_gate}"
         )
-    cls = {128: CfgD128, 64: CfgD64}[tile_k]
+    cls = {128: CfgD128, 64: CfgD64, 192: CfgD192}[tile_k]
     if tile_k <= 64:
         # Per-tensor FP8 can issue one Rubin K=64 MMA at the native D64 width.
         # Block-scaled FP8 and D32 retain their existing larger envelope.
@@ -377,7 +383,7 @@ def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, t
         HAS_SINK=has_sink,
         STATS_LOG2=int(params.stats_log2),
         PACK_GQA=int(params.pack_gqa),
-        PACK_G=_pack_g(params, tile_m, partial=params.dtype_qkv > _DTYPE_E5M2),
+        PACK_G=_pack_g(params, tile_m, partial=params.dtype_qkv > _DTYPE_E5M2, requires_divisible=params.dtype_qkv > _DTYPE_E5M2),
         QH_PER_KH=params.qh_per_kh,
         SPLIT_KV=params.split_kv or 1,
         SEQ_KV_LENS_PRESENT=1 if params.thd_varlen else int(params.seq_kv_lens_present),
@@ -432,9 +438,9 @@ def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, t
 
 def _check_owned_inputs(params):
     if params.dtype_qkv not in (0, 1):
-        raise ValueError("SM107 D64/D128 per-tensor FP8 requires E4M3/E5M2 inputs")
+        raise ValueError("SM107 D64/D128/D192 per-tensor FP8 requires E4M3/E5M2 inputs")
     if params.mma_2x2:
-        raise ValueError("SM107 D64/D128 FP8 does not select a 2x2 implementation")
+        raise ValueError("SM107 D64/D128/D192 FP8 does not select a 2x2 implementation")
 
 
 def make_cfg_d64(params: TemplateParams):
@@ -447,3 +453,14 @@ def make_cfg_d64(params: TemplateParams):
 def make_cfg_d128(params: TemplateParams):
     _check_owned_inputs(params)
     return _make_cfg_d128_family(params, flavor="sm107 d128", tile_k=128, tile_o=128, mxfp8=False)
+
+
+def make_cfg_d192_paged(params: TemplateParams):
+    """Paged D192/V128: the D192 implementation's page-pool leg.
+
+    Two CTAs keep the operand buffers inside the version-0 descriptor window.
+    """
+    _check_owned_inputs(params)
+    if not params.paged_kv or params.cta_mma != 2:
+        raise ValueError("sm107 d192xd128 paged: requires paged KV and two CTAs")
+    return _make_cfg_d128_family(params, flavor="sm107 d192xd128 paged", tile_k=192, tile_o=128, mxfp8=False)

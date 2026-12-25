@@ -156,6 +156,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         tanh_clamp_scale: Optional[float] = None,
         rht_sign_mask: int = 0,
         glu_layout: str = "interleaved_32",
+        num_tmem_alloc_cols: Optional[int] = None,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -238,7 +239,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         # than SM100, and the hard-coded "sm_100" budget left A/B stages unused there.
         self.num_smem_capacity = get_smem_capacity_in_bytes("sm_107" if is_sm107_device() else "sm_100")
         SM100_TMEM_CAPACITY_COLUMNS = 512
-        self.num_tmem_alloc_cols = SM100_TMEM_CAPACITY_COLUMNS
+        self.num_tmem_alloc_cols = SM100_TMEM_CAPACITY_COLUMNS if num_tmem_alloc_cols is None else num_tmem_alloc_cols
 
         self.vectorized_f32 = vectorized_f32
 
@@ -440,6 +441,9 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         self.num_sf_tmem_cols = self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
         self.num_rht_tmem_cols = HADAMARD_SIZE if self.use_tmem_post_rht_amax else 0
         self.num_reserved_tmem_cols = self.num_sf_tmem_cols + self.num_rht_tmem_cols
+        if self.glu_layout == "gate_then_up" and 2 * self.cta_tile_shape_mnk[1] + self.num_reserved_tmem_cols <= self.num_tmem_alloc_cols:
+            self.num_acc_stage = 2
+            self.overlapping_accum = False
         self.num_accumulator_tmem_cols = (
             self.cta_tile_shape_mnk[1] * self.num_acc_stage if not self.overlapping_accum else self.cta_tile_shape_mnk[1] * 2 - self.num_reserved_tmem_cols
         )
@@ -567,7 +571,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -1545,6 +1549,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             allocator_warp_id=self.epilog_act_warp_id[0],
             is_two_cta=use_2cta_instrs,
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar_ptr.ptr,
+            arch="sm_107" if self.num_tmem_alloc_cols > 512 else "sm_100",
         )
 
         # Cluster arrive after barrier init
@@ -1958,14 +1963,30 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     expert_idx = tile_info[0]
                     gBias_tile = gBias_nl[(None, mma_n_coord, expert_idx)]
                     tBs_gBias = thr_bias_g2s.partition_S(gBias_tile)
-                    tBpBias[0] = mma_n_coord * self.mma_tiler[1] + cute.arch.lane_idx() * bias_elems_per_thread < bias_n_total
                     bias_pipeline.producer_acquire(bias_producer_state)
-                    cute.copy(
-                        bias_g2s_tiled,
-                        tBs_gBias[(None, 0)],
-                        tBs_sBias[(None, 0, bias_producer_state.index)],
-                        pred=tBpBias,
-                    )
+                    # One warp-wide copy moves 32 * bias_elems_per_thread columns (256 for 16-bit
+                    # bias, 128 for fp32); repeat it until the tile's N extent is covered.
+                    for rep in cutlass.range_constexpr(cute.size(tBs_gBias, mode=[1])):
+                        bias_col = (rep * self.threads_per_warp + cute.arch.lane_idx()) * bias_elems_per_thread
+                        tBpBias[0] = mma_n_coord * self.mma_tiler[1] + bias_col < bias_n_total
+                        if cutlass.const_expr((rep + 1) * self.threads_per_warp * bias_elems_per_thread <= self.mma_tiler[1]):
+                            cute.copy(
+                                bias_g2s_tiled,
+                                tBs_gBias[(None, rep)],
+                                tBs_sBias[(None, rep, bias_producer_state.index)],
+                                pred=tBpBias,
+                            )
+                        else:
+                            # The last copy overhangs a narrow tile. Lanes past the tile must not copy at all:
+                            # with a false predicate cp.async still writes zeros, which would land in the
+                            # other stage or past the bias buffer.
+                            if bias_col < self.mma_tiler[1]:
+                                cute.copy(
+                                    bias_g2s_tiled,
+                                    tBs_gBias[(None, rep)],
+                                    tBs_sBias[(None, rep, bias_producer_state.index)],
+                                    pred=tBpBias,
+                                )
                     bias_pipeline.producer_commit(bias_producer_state)
                     bias_producer_state.advance()
 
@@ -2656,7 +2677,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 tmem.free(tmem_ptr)
         # END OF KERNEL
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class BlockScaledMoEGroupedGemmGluHadamardCompatKernel(BlockScaledMoEGroupedGemmGluHadamardKernel):

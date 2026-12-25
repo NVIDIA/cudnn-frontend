@@ -22,6 +22,7 @@ import cutlass.experimental.cuda as cuda
 import cutlass.cute as cute
 from cutlass.experimental import primitives as prims
 
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cudnn.sdpa.bwd.config_sm120 import ROW_ROUND
 from cudnn.sdpa.bwd.kernels.sm120._common import (
     wide_index,
@@ -47,9 +48,12 @@ class SM120DetDqGemmKernel:
     """Deterministic dQ GEMM over the main kernel's dS workspace.
 
     Q-stationary: one CTA per ``q_tile`` rows (grid ``(num_q_tiles, H_q,
-    B)``), streaming (K tile, dS panel) pairs in ascending kv order through
-    a 2-stage TMA pipeline; dQ accumulates in registers and stores directly
-    in the io dtype (no atomics, no fp32 workspace, no convert kernel).
+    B)`` when dense, or ``(H_q, B, num_q_tiles)`` with reversed ``q_block``
+    when causal and ``num_q_tiles <= 65535`` so the longest tiles across
+    all heads and batches launch first), streaming (K tile, dS panel) pairs
+    in ascending kv order through a 2-stage TMA pipeline; dQ accumulates in
+    registers and stores directly in the io dtype (no atomics, no fp32
+    workspace, no convert kernel).
     """
 
     def __init__(
@@ -157,13 +161,22 @@ class SM120DetDqGemmKernel:
         DQ_COL_FRAGS = D // 8
 
         tidx, _, _ = cute.arch.thread_idx()
-        q_block, q_head, batch = cute.arch.block_idx()
+        S_Q = dq.shape[1]
+        n_q_tiles = ceil_div(S_Q, Q_TILE)
+        if cutlass.const_expr(self.is_causal):
+            if cutlass.const_expr(n_q_tiles <= 65535):
+                q_head, batch, q_block = cute.arch.block_idx()
+            else:
+                q_block, q_head, batch = cute.arch.block_idx()
+            # Later query tiles visit more keys. Start them first across all heads and batches.
+            q_block = n_q_tiles - 1 - q_block
+        else:
+            q_block, q_head, batch = cute.arch.block_idx()
         lane = cute.arch.lane_idx()
         warp = cute.arch.warp_idx()
         g_lane = lane // 4
         p_lane = lane % 4
 
-        S_Q = dq.shape[1]
         S_KV = k.shape[1]
         H_Q = dq.shape[2]
         H_KV = k.shape[2]
@@ -213,7 +226,9 @@ class SM120DetDqGemmKernel:
             ready = cutlass.Int32(1)
             done = cutlass.Int32(0)
             while done < num_kv_blocks:
-                cute.arch.barrier(barrier_id=2, number_of_threads=self.threads_pipeline)
+                # Producer and compute warps hit barrier 2 at distinct sites
+                # (subset barrier -> unaligned barrier.sync).
+                named_barrier_sync_unaligned(2, self.threads_pipeline)
                 if ready < num_kv_blocks:
                     if ready >= STAGES:
                         self.load_stage(sK, sDS, tma_mbar, tma_k_desc, tma_ds_desc, batch, kv_head, q_head, ready % STAGES, ready * KV_TILE, q_base)
@@ -237,20 +252,22 @@ class SM120DetDqGemmKernel:
             else:
                 num_kv_blocks_warp = num_kv_blocks
 
-            kv_block = cutlass.Int32(0)
-            while kv_block < num_kv_blocks:
+            for kv_block in cutlass.range(num_kv_blocks, unroll=1):
                 stage = kv_block % STAGES
                 sK_stage = sK.subview(stage * self.k_tile_elems)
                 sDS_stage = sDS.subview(stage * self.ds_tile_elems)
-                cute.arch.barrier(barrier_id=2, number_of_threads=self.threads_pipeline)
+                named_barrier_sync_unaligned(2, self.threads_pipeline)
                 if kv_block < num_kv_blocks_warp:
-                    for k_chunk in cutlass.range_constexpr(KV_CHUNKS):
+                    for k_chunk in cutlass.range(KV_CHUNKS, unroll=1):
                         a_frag = load_a_frag(sDS_stage, k_chunk, row0, lane, rows=Q_TILE, chunk_elems=DS_CHUNK_ELEMS)
+                        # 16 rows is a multiple of the 8-row swizzle period, so advancing
+                        # k_chunk translates sK by a constant offset with identical swizzle.
+                        sK_chunk = sK_stage.subview(k_chunk * (16 * CHUNK_ELEMS))
                         mma_bstream(
                             acc_dq,
                             [a_frag[0], a_frag[1], a_frag[2], a_frag[3]],
-                            sK_stage,
-                            b_k_step=k_chunk,
+                            sK_chunk,
+                            b_k_step=0,
                             M=16,
                             N=D,
                             b_trans=True,
@@ -259,7 +276,9 @@ class SM120DetDqGemmKernel:
                             lane=lane,
                             ab_dtype=io_dtype,
                         )
-                kv_block += 1
+                # Order generic-proxy sK/sDS reads before barrier 2 releases
+                # the stage to TMA refill on the next iteration (Rule 11).
+                cute.arch.fence_proxy("async.shared", space="cta")
 
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_launch_dependents()
@@ -283,7 +302,7 @@ class SM120DetDqGemmKernel:
                         alignment=4,
                     )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -299,8 +318,12 @@ class SM120DetDqGemmKernel:
         box_ds = (1, 1, self.q_tile, self.ds_chunk_elems)
         tma_ds_desc = cuda.create_tensor_map_tiled_from_view(ds_ws, box_dims=box_ds, stride_order=(3, 2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
         n_q_tiles = ceil_div(dq.shape[1], self.q_tile)
+        if cutlass.const_expr(self.is_causal and n_q_tiles <= 65535):
+            grid = (dq.shape[2], dq.shape[0], n_q_tiles)
+        else:
+            grid = (n_q_tiles, dq.shape[2], dq.shape[0])
         self.kernel(k, ds_ws, dq, tma_k_desc, tma_ds_desc, attn_scale).launch(
-            grid=(n_q_tiles, dq.shape[2], dq.shape[0]),
+            grid=grid,
             block=(self.threads, 1, 1),
             stream=stream,
             min_blocks_per_mp=self.min_blocks,
@@ -397,7 +420,7 @@ def convert_dq_kernel(
                 )
 
 
-convert_dq_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+convert_dq_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -447,7 +470,7 @@ def convert_dbias_kernel(
         (out_ptr + gidx).store((acc_ptr + gidx).load().to(out_dtype))
 
 
-convert_dbias_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+convert_dbias_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

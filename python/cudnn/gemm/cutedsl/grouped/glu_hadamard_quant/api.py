@@ -95,11 +95,13 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
     supports_gate_then_up_launch_configs_by_arch = {
         (10, 0): (((256, 256), (2, 1)), ((128, 256), (1, 1))),
         (10, 3): (((256, 256), (2, 1)), ((128, 256), (1, 1))),
+        (10, 7): (((256, 256), (2, 1)),),
     }
     supports_gate_then_up_archs = tuple(supports_gate_then_up_launch_configs_by_arch)
     preferred_gate_then_up_mma_tiler_by_arch = {arch: configs[0][0] for arch, configs in supports_gate_then_up_launch_configs_by_arch.items()}
     # Cross-architecture inventory only; admission uses the paired map above.
     supports_gate_then_up_mma_tilers = tuple(dict.fromkeys(tile for configs in supports_gate_then_up_launch_configs_by_arch.values() for tile, _ in configs))
+    supports_gate_then_up_sf_fp8_dtype_overrides = ("e5m3",)
 
     def __init__(
         self,
@@ -393,9 +395,8 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
                 or self.b_major != "k"
                 or self.ab_dtype != torch.float4_e2m1fn_x2
                 or self.sf_dtype != torch.float8_e4m3fn
-                or self.c_dtype != torch.bfloat16
-                or self.sf_fp8_dtype_override is not None,
-                "gate_then_up RHT quant requires SwiGLU, NVFP4/E4M3, BF16 saved C, K-major B and F divisible by 128",
+                or self.c_dtype != torch.bfloat16,
+                "gate_then_up RHT quant requires SwiGLU, NVFP4, BF16 saved C, K-major B and F divisible by 128",
             )
         else:
             self._value_error_if(
@@ -428,7 +429,7 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
         compute_capability = major * 10 + minor
         if self.glu_layout == "gate_then_up":
             supported_configs = self.supports_gate_then_up_launch_configs_by_arch.get((major, minor), ())
-            self._value_error_if(not supported_configs, "gate_then_up RHT quant requires SM100/103")
+            self._value_error_if(not supported_configs, "gate_then_up RHT quant requires SM100/103/107")
             self._value_error_if(
                 (self.mma_tiler_mn, self.cluster_shape_mn) not in supported_configs,
                 f"gate_then_up RHT quant on SM{compute_capability} requires tile/cluster from {supported_configs}, "
@@ -1256,11 +1257,15 @@ def grouped_gemm_glu_hadamard_quant_wrapper_sm100(
 
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_canonical_layouts = True
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_glu_layouts = GLU_LAYOUTS
-grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_precisions = ("nvfp4",)
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_archs = GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_archs
+grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_sf_fp8_dtype_overrides = (
+    GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_sf_fp8_dtype_overrides
+)
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.preferred_gate_then_up_mma_tiler_by_arch = (
     GroupedGemmGluHadamardQuantSm100.preferred_gate_then_up_mma_tiler_by_arch
 )
+grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_precisions = ("nvfp4",)
+grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_archs = GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_archs
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_launch_configs_by_arch = (
     GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_launch_configs_by_arch
 )

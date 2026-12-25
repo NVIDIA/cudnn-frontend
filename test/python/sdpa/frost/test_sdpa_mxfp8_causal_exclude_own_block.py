@@ -88,6 +88,7 @@ _MXFP8_ROW = "sdpa_fwd_sm100_d128_mxfp8_multi_q"
 _OPT_IN_ROW = "sdpa_fwd_prefill_sm100_mxfp8"  # the opt-in row the SM100 MXFP8 owners split
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_own_block_is_an_op_attribute_and_a_fact(fake_sm100):
     """Numerics-changing (the own block leaves the softmax), so a graph FACT the rows gate on -- not a knob."""
@@ -103,6 +104,7 @@ def test_own_block_is_an_op_attribute_and_a_fact(fake_sm100):
     assert ga.analyze(_mxfp8_graph(use_causal_mask=True)).causal_exclude_own_block == 0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("value", [-32, 48, True, 32.0, "32"])
 def test_malformed_block_size_is_invalid(fake_sm100, value):
@@ -111,6 +113,7 @@ def test_malformed_block_size_is_invalid(fake_sm100, value):
     assert not _eligible(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_zero_is_plain_causal(monkeypatch, fake_sm100):
     """``causal_exclude_own_block=0`` is the off value (the kernel's default): the same facts as an
@@ -125,6 +128,7 @@ def test_zero_is_plain_causal(monkeypatch, fake_sm100):
     assert _OPT_IN_ROW not in manifest.family_for(g).offered_ids(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_ragged_kv_tail_declines(fake_sm100):
     """Top-left causal with S_q > S_kv and S_kv not a KV-tile multiple needs the scalar KV-tail mask,
@@ -135,6 +139,7 @@ def test_ragged_kv_tail_declines(fake_sm100):
     assert _reason(covered, _MXFP8_ROW) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "mask",
@@ -151,6 +156,7 @@ def test_requires_plain_causal(fake_sm100, mask):
     assert not _eligible(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_forward_only():
     """The backward recomputes P from the forward's O / Stats; the attribute is refused there."""
@@ -159,18 +165,20 @@ def test_forward_only():
     assert "forward-only" in (facts.invalid or "")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_other_sdpa_ops_refuse_it(fake_sm100):
     """Only sdpa_mxfp8 declares the attribute; a half sdpa() graph carrying it is invalid, never served as causal."""
     dims, bshd = (2, 8, 256, 128), (256 * 8 * 128, 128, 8 * 128, 1)
     g = cudnn.pygraph(io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     q, k, v = (g.tensor(dim=dims, stride=bshd, data_type=cudnn.data_type.HALF, name=n) for n in "qkv")
-    o, _ = g.sdpa(q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True, causal_exclude_own_block=OWN)
+    o, _ = g.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True, causal_exclude_own_block=OWN)
     o.set_output(True).set_dim(dims).set_stride(bshd).set_data_type(cudnn.data_type.HALF)
     assert "is an sdpa_mxfp8 op attribute" in (ga.analyze(g).invalid or "")
     assert not _eligible(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wider_block_size_declines_by_name(fake_sm100):
     """64 is a well-formed request the kernel's split would honor, but only the MXFP8 V block (32) is claimed."""
@@ -179,6 +187,7 @@ def test_wider_block_size_declines_by_name(fake_sm100):
     assert "outside the wired block sizes" in (_reason(g, _MXFP8_ROW) or "")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_other_head_dims_decline_by_name(fake_sm100):
     g = _mxfp8_graph(256, use_causal_mask=True, causal_exclude_own_block=OWN)
@@ -186,6 +195,7 @@ def test_other_head_dims_decline_by_name(fake_sm100):
     assert not _eligible(g)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("knobs", [engines.SdpaFwdKnobs(split_kv=2), engines.SdpaFwdKnobs(pack_gqa=True)], ids=["split_kv", "pack_gqa"])
 def test_split_and_packed_legs_serve_it(fake_sm100, knobs):
@@ -194,6 +204,7 @@ def test_split_and_packed_legs_serve_it(fake_sm100, knobs):
     assert _reason(g, _MXFP8_ROW, knobs) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_rubin_declines(monkeypatch, fake_sm100):
     """cc 10.7 has its own MXFP8 row without the bound: declined, never served as plain causal."""
@@ -205,6 +216,7 @@ def test_rubin_declines(monkeypatch, fake_sm100):
     assert not _eligible(_mxfp8_graph(use_causal_mask=True, causal_exclude_own_block=OWN))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_band_form_of_causal_is_accepted(fake_sm100):
     """``diagonal_band_right_bound=0`` is the same causal mask (TransformerEngine builds it this way)."""
@@ -212,6 +224,7 @@ def test_band_form_of_causal_is_accepted(fake_sm100):
     assert _eligible(g) == {_PIN}
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_offered_without_the_opt_in_flag(monkeypatch, fake_sm100):
     """The attribute's server (the backend cannot lower the graph) is offered with the flag unset -- as a

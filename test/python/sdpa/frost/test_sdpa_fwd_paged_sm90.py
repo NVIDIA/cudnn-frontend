@@ -34,6 +34,20 @@ def native(monkeypatch):
     ],
 )
 def test_paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads):
+    _paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads)
+
+
+@pytest.mark.parametrize("dtype,kv_dtype", [(torch.bfloat16, torch.float8_e4m3fn), (torch.float16, torch.float8_e5m2)], ids=["bf16-e4m3", "fp16-e5m2"])
+@pytest.mark.parametrize(
+    "page,dims,mask,packed,splits,sq,sched,heads",
+    [(8, (128, 128), "none", False, 1, 67, 0, 4), pytest.param(16, (64, 64), "br_swa", True, 3, 1, 0, 16, id="d64-g8-decode")],
+)
+def test_paged_replay_fp8_kv(dtype, kv_dtype, page, dims, mask, packed, splits, sq, sched, heads):
+    """FP8 K/V under half Q/O on the three-warpgroup body, outside the batch-invariant class."""
+    _paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads, kv_dtype=kv_dtype)
+
+
+def _paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads, kv_dtype=None):
     g, nodes, bufs, ws, storage, stats_storage = paging._case(
         dtype,
         2,
@@ -51,6 +65,7 @@ def test_paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads)
         stats_log2=True,
         explicit_plan=True,
         independent_tables=True,
+        kv_dtype=kv_dtype,
     )
     variant = {nodes[n]: t for n, t in bufs.items()}
 
@@ -100,6 +115,21 @@ def test_batch_replay_and_golden(dtype, dims):
     paging.test_sm120_frost_paged_width_determinism(dtype, dims, packed, split_kv=3 if packed else 1, api_type=SdpaFwdDslSm90, arch="sm90")
 
 
+@pytest.mark.parametrize(
+    "dtype,kv_dtype,dims,packed,split",
+    [
+        (torch.bfloat16, torch.float8_e4m3fn, (128, 128), True, 3),
+        (torch.float16, torch.float8_e5m2, (128, 128), False, 1),
+        (torch.bfloat16, torch.float8_e4m3fn, (64, 64), False, 1),
+    ],
+)
+def test_batch_replay_and_golden_fp8_kv(dtype, kv_dtype, dims, packed, split):
+    """FP8 K/V outside the batch-invariant class: fixed-plan replay, batch-row bits, capture and golden."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    paging.test_sm120_frost_paged_width_determinism(dtype, dims, packed, split_kv=split, kv_dtype=kv_dtype, api_type=SdpaFwdDslSm90, arch="sm90")
+
+
 def test_paged_admission_and_optional_stats():
     from dataclasses import replace
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
@@ -139,6 +169,23 @@ def test_paged_admission_and_optional_stats():
     # The graph's reference helper checks O independently; its saved Stats are
     # populated once by the graph, while the standalone call omits that output.
     paging._check(bufs, 16)
+
+
+@pytest.mark.parametrize("right", [None, 512, 513])
+def test_whole_group_pack_reads_the_declared_right_bound(right):
+    """A declared right bound keeps the divisor pack in the adapter as it does in the planner, also past Q + KV, where the
+    canonical band drops it."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+    from cudnn.sdpa.fwd.config_sm90 import packs_whole_group
+
+    b, hq, hk, sq, skv, d = 1, 12, 2, 1, 512, 256
+    q = torch.zeros(b, hq, sq, d, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(b, hk, skv, d, device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros_like(k)
+    o = torch.empty_like(q)
+    api = SdpaFwdDslSm90(q, k, v, o, pack_gqa=True, is_causal=right is not None, window_size_right=right)
+    api.check_support()
+    assert api.params.pack_whole == packs_whole_group(hq // hk, sq, d, d, bool(right))
 
 
 @pytest.mark.parametrize("dims", [(8, 8), (8, 512), (512, 8)])
@@ -234,3 +281,45 @@ def test_paged_partial_pack_groups(h, kh):
     )
     graph.execute({nodes[name]: tensor for name, tensor in bufs.items()}, ws)
     paging._check(bufs, 16)
+
+
+@pytest.mark.parametrize(
+    "h,kh,dims,sq,split,mask",
+    [
+        pytest.param(10, 2, (128, 128), 4, 3, "br", id="g5-d128-q4-split3"),
+        pytest.param(12, 2, (128, 128), 16, 2, "br", id="g6-d128-q16-two-tiles"),
+        pytest.param(20, 2, (128, 128), 8, 1, "br", id="g10-d128-q8-two-tiles"),
+        pytest.param(12, 2, (256, 256), 4, 4, "br", id="g6-d256-q4"),
+        pytest.param(12, 2, (128, 128), 8, 2, "br_swa", id="g6-d128-q8-window-split2"),
+        pytest.param(10, 2, (64, 64), 8, 2, "br", id="g5-d64-q8-split2"),
+        pytest.param(20, 2, (64, 64), 4, 1, "br_swa", id="g10-d64-q4-window"),
+        pytest.param(10, 2, (128, 128), 2, 3, "br", id="g5-d128-q2-split3"),
+        pytest.param(12, 2, (256, 256), 2, 2, "br_swa", id="g6-d256-q2-window"),
+        pytest.param(12, 2, (192, 192), 4, 1, "br_swa", id="g6-d192-q4-window"),
+        pytest.param(12, 2, (512, 512), 8, 1, "br", id="g6-d512-q8"),
+        pytest.param(10, 2, (128, 128), 1, 3, "none", id="g5-d128-q1-split3"),
+        pytest.param(12, 2, (256, 256), 1, 2, "br_swa", id="g6-d256-q1-window"),
+        pytest.param(24, 2, (64, 64), 1, 1, "none", id="g12-d64-q1"),
+    ],
+)
+def test_paged_whole_group_pack(h, kh, dims, sq, split, mask):
+    """A decode / MTP group that does not divide the 64-row tile packs whole at equal head dims, windowed or not; its dead tail rows
+    write no O or Stats."""
+    graph, nodes, bufs, ws, _, _ = paging._case(
+        torch.bfloat16,
+        kh,
+        16,
+        False,
+        True,
+        h=h,
+        dims=dims,
+        sq=sq,
+        mask=mask,
+        packed=True,
+        split_kv=split,
+        sink=True,
+        explicit_plan=True,
+        independent_tables=True,
+    )
+    graph.execute({nodes[name]: tensor for name, tensor in bufs.items()}, ws)
+    paging._check(bufs, 16, mask=mask)

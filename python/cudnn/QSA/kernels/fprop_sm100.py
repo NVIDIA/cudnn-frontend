@@ -4,16 +4,18 @@
 """QSA forward for SM100/103: gathered four-token blocks and packed GQA.
 
 Each CTA processes one query, or up to 32 in gated tiles, for one KV head.
-Sixteen gather warps fill a three-stage K/V ring. One MMA warp overlaps scores with the
-current softmax and value product. The two softmax groups split the head
-columns; a group of at most 12 heads uses eight columns and four columns
-(a 6-head group occupies the first six; the padded Q rows stay zero).
-The compact block list is streamed from global memory; its width has no
-compile-time limit. All token addresses use the supplied block spans.
+Sixteen gather warps fill a three-stage K/V ring (or one stage when short
+bitmap compaction is fused into shared memory up to 256 blocks). One MMA warp
+overlaps scores with the current softmax and value product. The two softmax
+groups split the head columns; a group of at most 12 heads uses eight columns
+and four columns (smaller groups occupy the leading columns while padded Q rows
+stay zero). The compact block list is streamed from global memory unless fused
+in shared memory. All token addresses use the supplied block spans.
 
-Barrier counts: Q full=1 TMA issuer; KV full=16 TMA issuers; KV empty,
-score full and value done=1 MMA issuer; score empty, P full and TMEM
-release=256 softmax lanes. Empty rings start at phase 1; full rings at 0.
+Barrier counts: Q full=1 TMA issuer; KV full=16 gather warps (TMA bytes or
+plain arrive after zeroing empty fused tiles); KV empty, score full and value
+done=1 MMA issuer; score empty, P full and TMEM release=256 softmax lanes.
+Empty rings start at phase 1; full rings at 0.
 """
 
 import hashlib
@@ -30,6 +32,7 @@ from cutlass.experimental import primitives as nvvm
 from cutlass.experimental.cuda import tensor_map as tmap
 from cuda.bindings import driver as cuda
 
+from cudnn._cutlass_compat import SmemAllocator
 from cudnn.frost.compiled_cache import compile_cached, template_key
 from cudnn.frost.tile_dsl.barrier import MBarrier, PipelineState, Producer, advance
 from cudnn.frost.tile_dsl.handles import GmemTileTma, MmaDesc, SmemTile
@@ -40,8 +43,11 @@ from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 
 I32, I64, F32 = cutlass.Int32, cutlass.Int64, cutlass.Float32
 D, NQ, TILE_N = 256, 16, 128
+SHARED_BLOCK_CAPACITY = 256
 KV_STAGES, S_STAGES = 3, 2
-SOFTMAX_WARPS, GATHER_WARPS, THREADS = 8, 16, 832
+SOFTMAX_WARPS, GATHER_WARPS = 8, 16
+THREADS = (SOFTMAX_WARPS + GATHER_WARPS + 2) * 32
+SHORT_THREADS = (SOFTMAX_WARPS + GATHER_WARPS + 1) * 32
 SOFTMAX_LANES = 256
 LOG2E, LN2 = 1.4426950408889634, 0.6931471805599453
 FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
@@ -59,14 +65,14 @@ class FpropBars(NamedTuple):
     release: object
 
 
-def _fprop_bars():
+def _fprop_bars(kv_stages=KV_STAGES):
     def alloc(n):
         return cutlass.Array(cutlass.Int64, n, alignment=16, space=cutlass.AddressSpace.smem)
 
     return FpropBars(
         MBarrier(alloc(1), stages=1, init_count=1, producer=Producer.TMA_LOAD),
-        MBarrier(alloc(KV_STAGES), stages=KV_STAGES, init_count=GATHER_WARPS, producer=Producer.TMA_LOAD),
-        MBarrier(alloc(KV_STAGES), stages=KV_STAGES, init_count=1, producer=Producer.MMA_COMMIT),
+        MBarrier(alloc(kv_stages), stages=kv_stages, init_count=GATHER_WARPS, producer=Producer.TMA_LOAD),
+        MBarrier(alloc(kv_stages), stages=kv_stages, init_count=1, producer=Producer.MMA_COMMIT),
         MBarrier(alloc(S_STAGES), stages=S_STAGES, init_count=1, producer=Producer.MMA_COMMIT),
         MBarrier(alloc(S_STAGES), stages=S_STAGES, init_count=SOFTMAX_LANES, producer=Producer.THREAD),
         MBarrier(alloc(S_STAGES), stages=S_STAGES, init_count=SOFTMAX_LANES, producer=Producer.THREAD),
@@ -97,7 +103,24 @@ def _fprop_key_span(ids, first, last, query, entry, count):
 
 
 @cute.jit
-def _fprop_gather(desc, contiguous_desc, storage, bars, state, tile, query, head, ids, first, last, count, low, high, total):
+def _fprop_gather(
+    desc,
+    contiguous_desc,
+    storage,
+    bars,
+    state,
+    tile,
+    query,
+    head,
+    ids,
+    first,
+    last,
+    count,
+    low,
+    high,
+    total,
+    kv_stages: cutlass.Constexpr[int],
+):
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx()) - SOFTMAX_WARPS
     lane = cute.arch.thread_idx()[0] % 32
     begin, end = I32(-1), I32(-1)
@@ -112,58 +135,94 @@ def _fprop_gather(desc, contiguous_desc, storage, bars, state, tile, query, head
     for block in cutlass.range_constexpr(2):
         contiguous = contiguous & (starts[block] == starts[0] + block * 4) & (ends[block] >= starts[block] + 3)
     bars.kv_empty[state.idx].wait(state.phase ^ 1)
-    hint = opaque_i64(TMA_L2_EVICT_LAST)
-    if nvvm.elect_sync():
-        bars.kv_full[state.idx].arrive(n_bytes=4096)
-    if contiguous:
+    if cutlass.const_expr(kv_stages == 1) and (starts[0] < 0) & (starts[1] < 0):
+        zero4 = cutlass.Vector.from_elements((I32(0), I32(0), I32(0), I32(0)), I32)
+        base_off = state.idx * (TILE_N * D) + warp * 8 * 64
+        for box in cutlass.range_constexpr(4):
+            box_off = base_off + box * (TILE_N * 64)
+            for chunk in cutlass.range_constexpr(2):
+                off = box_off + (chunk * 32 + lane) * 8
+                Pointer(storage.subview(off).data_ptr(), dtype=I32).store(zero4, alignment=16)
+        nvvm.bar_warp_sync(cute.arch.FULL_MASK)
+        nvvm.fence_proxy("async.shared", space="cta")
         if nvvm.elect_sync():
-            for box in cutlass.range_constexpr(4):
-                nvvm.cp_async_bulk_tensor_shared_cta_global(
-                    storage.subview(state.idx * (TILE_N * D) + box * (TILE_N * 64) + warp * 8 * 64),
-                    contiguous_desc.get_ptr(),
-                    [head * D + box * 64, starts[0]],
-                    bars.kv_full[state.idx].smem_ptr,
-                    l2_cache_hint=hint,
-                )
+            nvvm.mbarrier_arrive(bars.kv_full[state.idx].smem_ptr)
     else:
-        for block in cutlass.range_constexpr(2):
+        hint = opaque_i64(TMA_L2_EVICT_LAST)
+        if nvvm.elect_sync():
+            bars.kv_full[state.idx].arrive(n_bytes=4096)
+        if contiguous:
             if nvvm.elect_sync():
-                rows = []
-                for r in cutlass.range_constexpr(4):
-                    token = starts[block] + r
-                    valid = (starts[block] >= 0) & (token <= ends[block]) & (token >= low) & (token <= high) & (token < total)
-                    rows.append(_fprop_select_i32(valid, token, -1))
-                quad_offset = (warp * 2 + block) * 4 * 64
                 for box in cutlass.range_constexpr(4):
-                    tma_gather4(
-                        desc,
-                        storage.subview(state.idx * (TILE_N * D) + box * (TILE_N * 64) + quad_offset),
+                    nvvm.cp_async_bulk_tensor_shared_cta_global(
+                        storage.subview(state.idx * (TILE_N * D) + box * (TILE_N * 64) + warp * 8 * 64),
+                        contiguous_desc.get_ptr(),
+                        [head * D + box * 64, starts[0]],
                         bars.kv_full[state.idx].smem_ptr,
-                        head * D + box * 64,
-                        rows[0],
-                        rows[1],
-                        rows[2],
-                        rows[3],
-                        l2_hint=hint,
+                        l2_cache_hint=hint,
                     )
-    return advance(state, KV_STAGES)
+        else:
+            for block in cutlass.range_constexpr(2):
+                if nvvm.elect_sync():
+                    rows = []
+                    for r in cutlass.range_constexpr(4):
+                        token = starts[block] + r
+                        valid = (starts[block] >= 0) & (token <= ends[block]) & (token >= low) & (token <= high) & (token < total)
+                        rows.append(_fprop_select_i32(valid, token, -1))
+                    quad_offset = (warp * 2 + block) * 4 * 64
+                    for box in cutlass.range_constexpr(4):
+                        tma_gather4(
+                            desc,
+                            storage.subview(state.idx * (TILE_N * D) + box * (TILE_N * 64) + quad_offset),
+                            bars.kv_full[state.idx].smem_ptr,
+                            head * D + box * 64,
+                            rows[0],
+                            rows[1],
+                            rows[2],
+                            rows[3],
+                            l2_hint=hint,
+                        )
+    return advance(state, kv_stages)
 
 
 @cute.jit
-def _fprop_gather_loop(k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, storage, bars, ids, first, last, query, head, count, low, high, total, tiles):
+def _fprop_gather_loop(
+    k_desc,
+    v_desc,
+    k_contiguous_desc,
+    v_contiguous_desc,
+    storage,
+    bars,
+    ids,
+    first,
+    last,
+    query,
+    head,
+    count,
+    low,
+    high,
+    total,
+    tiles,
+    kv_stages: cutlass.Constexpr[int],
+):
     state = PipelineState.start()
-    state = _fprop_gather(k_desc, k_contiguous_desc, storage, bars, state, 0, query, head, ids, first, last, count, low, high, total)
+    if cutlass.const_expr(kv_stages > 1):
+        state = _fprop_gather(k_desc, k_contiguous_desc, storage, bars, state, 0, query, head, ids, first, last, count, low, high, total, kv_stages)
     for tile in cutlass.range(tiles, unroll=1):
-        if tile + 1 < tiles:
-            state = _fprop_gather(k_desc, k_contiguous_desc, storage, bars, state, tile + 1, query, head, ids, first, last, count, low, high, total)
-        state = _fprop_gather(v_desc, v_contiguous_desc, storage, bars, state, tile, query, head, ids, first, last, count, low, high, total)
-    for stage in cutlass.range_constexpr(KV_STAGES):
+        if cutlass.const_expr(kv_stages == 1):
+            state = _fprop_gather(k_desc, k_contiguous_desc, storage, bars, state, tile, query, head, ids, first, last, count, low, high, total, kv_stages)
+        elif tile + 1 < tiles:
+            state = _fprop_gather(k_desc, k_contiguous_desc, storage, bars, state, tile + 1, query, head, ids, first, last, count, low, high, total, kv_stages)
+        state = _fprop_gather(v_desc, v_contiguous_desc, storage, bars, state, tile, query, head, ids, first, last, count, low, high, total, kv_stages)
+    for _ in cutlass.range_constexpr(kv_stages):
         bars.kv_empty[state.idx].wait(state.phase ^ 1)
-        state = advance(state, KV_STAGES)
+        state = advance(state, kv_stages)
 
 
 @cute.jit
-def _fprop_mma(sq, sk, sv, sp, tmem, bars, tiles, dtype: cutlass.Constexpr, retain_permit: cutlass.Constexpr = False):
+def _fprop_mma(
+    sq, sk, sv, sp, tmem, bars, tiles, dtype: cutlass.Constexpr, retain_permit: cutlass.Constexpr = False, kv_stages: cutlass.Constexpr[int] = KV_STAGES
+):
     if cutlass.const_expr(retain_permit):
         nvvm.tcgen05_alloc(tmem, I32(64), group=nvvm.CTAGroup.CTA_1)
         nvvm.bar_warp_sync(cute.arch.FULL_MASK)
@@ -197,33 +256,35 @@ def _fprop_mma(sq, sk, sv, sp, tmem, bars, tiles, dtype: cutlass.Constexpr, reta
     )
     kv, score, probability = PipelineState.start(), PipelineState.start(), PipelineState.start()
     bars.q_full.wait(0)
-    bars.kv_full[kv.idx].wait(kv.phase)
-    bars.s_empty[score.idx].wait(score.phase ^ 1)
-    nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
-    mma_ss(qk, sk[kv.idx].desc(), sq.desc(), tm.subview(score.idx * 16))
-    elected = nvvm.elect_sync()
-    bars.s_full[score.idx].arrive(cta_group=1, pred=elected)
-    bars.kv_empty[kv.idx].arrive(cta_group=1, pred=elected)
-    kv, score = advance(kv, KV_STAGES), advance(score, S_STAGES)
+    if cutlass.const_expr(kv_stages > 1):
+        bars.kv_full[kv.idx].wait(kv.phase)
+        bars.s_empty[score.idx].wait(score.phase ^ 1)
+        nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
+        mma_ss(qk, sk[kv.idx].desc(), sq.desc(), tm.subview(score.idx * 16))
+        elected = nvvm.elect_sync()
+        bars.s_full[score.idx].arrive(cta_group=1, pred=elected)
+        bars.kv_empty[kv.idx].arrive(cta_group=1, pred=elected)
+        kv, score = advance(kv, kv_stages), advance(score, S_STAGES)
     for tile in cutlass.range(tiles, unroll=1):
-        if tile + 1 < tiles:
+        issue_qk = True if cutlass.const_expr(kv_stages == 1) else (tile + 1 < tiles)
+        if issue_qk:
             bars.kv_full[kv.idx].wait(kv.phase)
             bars.s_empty[score.idx].wait(score.phase ^ 1)
             nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
             mma_ss(qk, sk[kv.idx].desc(), sq.desc(), tm.subview(score.idx * 16))
-            elected = nvvm.elect_sync()
-            bars.s_full[score.idx].arrive(cta_group=1, pred=elected)
-            bars.kv_empty[kv.idx].arrive(cta_group=1, pred=elected)
-            kv, score = advance(kv, KV_STAGES), advance(score, S_STAGES)
+            qk_elected = nvvm.elect_sync()
+            bars.s_full[score.idx].arrive(cta_group=1, pred=qk_elected)
+            bars.kv_empty[kv.idx].arrive(cta_group=1, pred=qk_elected)
+            kv, score = advance(kv, kv_stages), advance(score, S_STAGES)
         bars.kv_full[kv.idx].wait(kv.phase)
         bars.p_full[probability.idx].wait(probability.phase)
         nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
         for half in cutlass.range_constexpr(2):
             mma_ss(pv, sv[kv.idx].shifted(half * 2 * TILE_N * 64).desc(), sp[probability.idx].desc(), tm.subview(32 + half * 16), accumulate=tile > 0)
-        elected = nvvm.elect_sync()
-        bars.value_done[probability.idx].arrive(cta_group=1, pred=elected)
-        bars.kv_empty[kv.idx].arrive(cta_group=1, pred=elected)
-        kv, probability = advance(kv, KV_STAGES), advance(probability, S_STAGES)
+        pv_elected = nvvm.elect_sync()
+        bars.value_done[probability.idx].arrive(cta_group=1, pred=pv_elected)
+        bars.kv_empty[kv.idx].arrive(cta_group=1, pred=pv_elected)
+        kv, probability = advance(kv, kv_stages), advance(probability, S_STAGES)
     bars.release.wait(0)
     tmem_dealloc(tmem, 64, nvvm.CTAGroup.CTA_1)
 
@@ -249,7 +310,6 @@ def _fprop_softmax(
     scratch,
     sp,
     out: cute.Tensor,
-    out_fp32: cute.Tensor,
     lse: cute.Tensor,
     ids: cute.Tensor,
     first: cute.Tensor,
@@ -361,7 +421,6 @@ def _fprop_softmax(
             if column + col < group_size:
                 result = _fprop_select_f32(empty[col], zero, F32(raw_o[col]) * inverses[col])
                 coord = (I64(query), I64(head * group_size + column + col), I64(lane + half * 128))
-                out_fp32[coord] = result
                 out[coord] = result.to(out.element_type)
     nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
     bars.release.arrive()
@@ -375,10 +434,9 @@ def _fprop_body(
     k_contiguous_desc,
     v_contiguous_desc,
     out: cute.Tensor,
-    out_fp32: cute.Tensor,
     lse: cute.Tensor,
-    ids: cute.Tensor,
-    counts: cute.Tensor,
+    ids,
+    counts,
     lo: cute.Tensor,
     hi: cute.Tensor,
     first: cute.Tensor,
@@ -386,20 +444,32 @@ def _fprop_body(
     scale,
     group_size: cutlass.Constexpr,
     query_override=None,
+    keys=None,
+    wait_metadata: cutlass.Constexpr[bool] = False,
+    selection=None,
+    kv_stages: cutlass.Constexpr[int] = KV_STAGES,
 ):
     query, head, _ = cute.arch.block_idx()
     if cutlass.const_expr(query_override is not None):
         query = I32(query_override)
-    tid = cute.arch.thread_idx()[0]
+    tid = I32(cute.arch.thread_idx()[0])
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     dtype = out.element_type
-    count, low, high = I32(counts[query]), I32(lo[query]), I32(hi[query])
-    tiles = cute.math.max((count + 31) // 32, 1)
+    # the K/V rows; the queries may be the last rows of a longer K/V
+    key_rows = out.shape[0]
+    if cutlass.const_expr(keys is not None):
+        key_rows = keys
     sq_raw = cutlass.Array(dtype, NQ * D, alignment=1024, space=cutlass.AddressSpace.smem)
     sp_raw = cutlass.Array(I32, S_STAGES * TILE_N * NQ // 2, alignment=1024, space=cutlass.AddressSpace.smem)
-    kv_raw = cutlass.Array(dtype, KV_STAGES * TILE_N * D, alignment=1024, space=cutlass.AddressSpace.smem)
+    kv_raw = cutlass.Array(dtype, kv_stages * TILE_N * D, alignment=1024, space=cutlass.AddressSpace.smem)
     scratch = cutlass.Array(F32, 192, alignment=16, space=cutlass.AddressSpace.smem)
     tmem = cutlass.Array(I32, 1, alignment=16, space=cutlass.AddressSpace.smem)
+    if cutlass.const_expr(selection is not None):
+        from .._metadata import _compact_row
+
+        compact_smem = SmemAllocator()
+        ids = compact_smem.allocate_tensor(I32, cute.make_layout((1, SHARED_BLOCK_CAPACITY), stride=(0, 1)), byte_alignment=16)
+        counts = compact_smem.allocate_tensor(I32, cute.make_layout(1, stride=0), byte_alignment=4)
     sq = SmemTile(
         base=sq_raw,
         elems_per_stage=NQ * D,
@@ -410,15 +480,15 @@ def _fprop_body(
         tma_granu_elems=64,
         tma_subtile_stride_elems=NQ * 64,
     )
-    sk = SmemTile(base=kv_raw, elems_per_stage=TILE_N * D, stages=KV_STAGES, leading_byte_offset=0, stride_byte_offset=1024, layout=2)
-    sv = SmemTile(base=kv_raw, elems_per_stage=TILE_N * D, stages=KV_STAGES, leading_byte_offset=TILE_N * 128, stride_byte_offset=1024, layout=2)
+    sk = SmemTile(base=kv_raw, elems_per_stage=TILE_N * D, stages=kv_stages, leading_byte_offset=0, stride_byte_offset=1024, layout=2)
+    sv = SmemTile(base=kv_raw, elems_per_stage=TILE_N * D, stages=kv_stages, leading_byte_offset=TILE_N * 128, stride_byte_offset=1024, layout=2)
     sp = SmemTile(base=sp_raw, elems_per_stage=TILE_N * NQ // 2, stages=S_STAGES, leading_byte_offset=0, stride_byte_offset=256, layout=6)
-    bars = _fprop_bars()
+    bars = _fprop_bars(kv_stages)
     if warp == 0:
         if nvvm.elect_sync():
             bars.q_full.init()
             bars.release.init()
-            for stage in cutlass.range_constexpr(KV_STAGES):
+            for stage in cutlass.range_constexpr(kv_stages):
                 bars.kv_full[stage].init()
                 bars.kv_empty[stage].init()
             for stage in cutlass.range_constexpr(S_STAGES):
@@ -426,34 +496,50 @@ def _fprop_body(
                 bars.s_empty[stage].init()
                 bars.p_full[stage].init()
                 bars.value_done[stage].init()
-    if warp < SOFTMAX_WARPS:
+        if cutlass.const_expr(selection is not None):
+            _compact_row(selection, lo, hi, first, last, ids, counts, I64(query), tid)
+    if cutlass.const_expr(selection is not None):
+        if (warp >= 1) & (warp < SOFTMAX_WARPS):
+            zero = cutlass.Vector.from_elements((I32(0), I32(0), I32(0), I32(0)), I32)
+            for chunk in cutlass.range(tid - I32(32), I32(NQ * D // 8), I32(SOFTMAX_LANES - 32), unroll=1):
+                Pointer(sq_raw.subview(chunk * 8).data_ptr(), dtype=I32).store(zero, alignment=16)
+            nvvm.fence_proxy("async.shared", space="cta")
+    elif warp < SOFTMAX_WARPS:
         zero = cutlass.Vector.from_elements((I32(0), I32(0), I32(0), I32(0)), I32)
-        for chunk in cutlass.range(tid, NQ * D // 8, SOFTMAX_LANES, unroll=1):
+        for chunk in cutlass.range(tid, I32(NQ * D // 8), I32(SOFTMAX_LANES), unroll=1):
             Pointer(sq_raw.subview(chunk * 8).data_ptr(), dtype=I32).store(zero, alignment=16)
         nvvm.fence_proxy("async.shared", space="cta")
     nvvm.fence_mbarrier_init()
     nvvm.barrier_cta_sync()
     if warp < SOFTMAX_WARPS:
+        if cutlass.const_expr(wait_metadata):
+            cute.arch.griddepcontrol_wait()
+        count, low, high = I32(counts[query]), I32(lo[query]), I32(hi[query])
+        tiles = cute.math.max((count + I32(31)) // I32(32), I32(1))
         if cutlass.const_expr(group_size <= 12):
             if warp < 4:
-                _fprop_softmax(
-                    tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, out.shape[0], tiles, scale, group_size, 8
-                )
+                _fprop_softmax(tmem, bars, scratch, sp_raw, out, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 8)
             else:
-                _fprop_softmax(
-                    tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, out.shape[0], tiles, scale, group_size, 4
-                )
+                _fprop_softmax(tmem, bars, scratch, sp_raw, out, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 4)
         else:
-            _fprop_softmax(
-                tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, out.shape[0], tiles, scale, group_size, 8
-            )
+            _fprop_softmax(tmem, bars, scratch, sp_raw, out, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 8)
     elif warp < SOFTMAX_WARPS + GATHER_WARPS:
+        if cutlass.const_expr(selection is not None) and warp == SOFTMAX_WARPS:
+            bars.q_full.arrive(n_bytes=group_size * D * 2, pred=nvvm.elect_sync())
+            tma_load_tile(sq, GmemTileTma(q_desc)(I32(0), head * group_size, query), bars.q_full.smem_ptr, cta_group=1)
+        if cutlass.const_expr(wait_metadata):
+            cute.arch.griddepcontrol_wait()
+        count, low, high = I32(counts[query]), I32(lo[query]), I32(hi[query])
+        tiles = cute.math.max((count + I32(31)) // I32(32), I32(1))
         _fprop_gather_loop(
-            k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, kv_raw, bars, ids, first, last, query, head, count, low, high, out.shape[0], tiles
+            k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, kv_raw, bars, ids, first, last, query, head, count, low, high, key_rows, tiles, kv_stages
         )
     elif warp == SOFTMAX_WARPS + GATHER_WARPS:
-        _fprop_mma(sq, sk, sv, sp, tmem, bars, tiles, dtype, cutlass.const_expr(query_override is not None))
-    elif warp == SOFTMAX_WARPS + GATHER_WARPS + 1:
+        if cutlass.const_expr(wait_metadata):
+            cute.arch.griddepcontrol_wait()
+        tiles = cute.math.max((I32(counts[query]) + I32(31)) // I32(32), I32(1))
+        _fprop_mma(sq, sk, sv, sp, tmem, bars, tiles, dtype, cutlass.const_expr(query_override is not None), kv_stages)
+    elif cutlass.const_expr(selection is None) and warp == SOFTMAX_WARPS + GATHER_WARPS + 1:
         bars.q_full.arrive(n_bytes=group_size * D * 2, pred=nvvm.elect_sync())
         tma_load_tile(sq, GmemTileTma(q_desc)(I32(0), head * group_size, query), bars.q_full.smem_ptr, cta_group=1)
         bars.q_full.wait(0)
@@ -467,24 +553,65 @@ def frost_qsa_fprop_sm100(
     k_contiguous_desc: cutlass.GridConstant[tmap.TensorMap],
     v_contiguous_desc: cutlass.GridConstant[tmap.TensorMap],
     out: cute.Tensor,
-    out_fp32: cute.Tensor,
     lse: cute.Tensor,
-    ids: cute.Tensor,
-    counts: cute.Tensor,
+    ids,
+    counts,
     lo: cute.Tensor,
     hi: cute.Tensor,
     first: cute.Tensor,
     last: cute.Tensor,
+    keys: I32,
     mode,
     scale: F32,
     group_size: cutlass.Constexpr[int],
     serial: cutlass.Constexpr[bool],
+    selection=None,
+    wait_metadata: cutlass.Constexpr[bool] = False,
 ):
-    if cutlass.const_expr(mode is None):
-        _fprop_body(q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, group_size)
+    if cutlass.const_expr(selection is not None):
+        _fprop_body(
+            q_desc,
+            k_desc,
+            v_desc,
+            k_contiguous_desc,
+            v_contiguous_desc,
+            out,
+            lse,
+            None,
+            None,
+            lo,
+            hi,
+            first,
+            last,
+            scale,
+            group_size,
+            keys=keys,
+            selection=selection,
+            kv_stages=1,
+        )
+    elif cutlass.const_expr(mode is None):
+        _fprop_body(
+            q_desc,
+            k_desc,
+            v_desc,
+            k_contiguous_desc,
+            v_contiguous_desc,
+            out,
+            lse,
+            ids,
+            counts,
+            lo,
+            hi,
+            first,
+            last,
+            scale,
+            group_size,
+            keys=keys,
+            wait_metadata=wait_metadata,
+        )
     elif cutlass.const_expr(not serial):
         if mode[I64(cute.arch.block_idx()[0] // 128)] != 0:
-            _fprop_body(q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, group_size)
+            _fprop_body(q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, lse, ids, counts, lo, hi, first, last, scale, group_size, keys=keys)
     else:
         first_query = cute.arch.block_idx()[0] * 32
         if first_query < out.shape[0]:
@@ -499,7 +626,6 @@ def frost_qsa_fprop_sm100(
                             k_contiguous_desc,
                             v_contiguous_desc,
                             out,
-                            out_fp32,
                             lse,
                             ids,
                             counts,
@@ -510,18 +636,36 @@ def frost_qsa_fprop_sm100(
                             scale,
                             group_size,
                             query,
+                            keys,
                         )
                         nvvm.barrier_cta_sync()
                 if cute.arch.warp_idx() == SOFTMAX_WARPS + GATHER_WARPS:
                     nvvm.tcgen05_relinquish_alloc_permit(group=nvvm.CTAGroup.CTA_1)
 
 
-frost_qsa_fprop_sm100.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_fprop_sm100.set_name_prefix("cudnn")
 
 
 @cute.jit
 def _fprop_host(
-    q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale: F32, stream: cuda.CUstream, arch: cutlass.Constexpr[int], serial=True
+    q,
+    k,
+    v,
+    out,
+    lse,
+    ids,
+    counts,
+    lo,
+    hi,
+    first,
+    last,
+    mode,
+    scale: F32,
+    stream: cuda.CUstream,
+    arch: cutlass.Constexpr[int],
+    serial=True,
+    selection=None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ):
     group_size = cutlass.const_expr(q.shape[1] // k.shape[1])
     q_desc = tmap.create_tensor_map_tiled(
@@ -573,7 +717,7 @@ def _fprop_host(
         from .fprop_sm107 import frost_qsa_fprop_sm107
 
         frost_qsa_fprop_sm107(
-            q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale, group_size, serial
+            q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, lse, ids, counts, lo, hi, first, last, mode, scale, group_size, serial
         ).launch(
             grid=(cute.ceil_div(q.shape[0], 8) if cutlass.const_expr(mode is not None and serial) else q.shape[0], k.shape[1], 1),
             block=(THREADS, 1, 1),
@@ -582,26 +726,45 @@ def _fprop_host(
         )
     else:
         frost_qsa_fprop_sm100(
-            q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale, group_size, serial
+            q_desc,
+            k_desc,
+            v_desc,
+            k_contiguous_desc,
+            v_contiguous_desc,
+            out,
+            lse,
+            ids,
+            counts,
+            lo,
+            hi,
+            first,
+            last,
+            I32(k.shape[0]),
+            mode,
+            scale,
+            group_size,
+            serial,
+            selection,
+            cutlass.const_expr(use_pdl and selection is None and mode is None),
         ).launch(
             grid=(cute.ceil_div(q.shape[0], 32) if cutlass.const_expr(mode is not None and serial) else q.shape[0], k.shape[1], 1),
-            block=(THREADS, 1, 1),
-            min_blocks_per_mp=1,
+            block=(SHORT_THREADS if cutlass.const_expr(selection is not None) else THREADS, 1, 1),
+            min_blocks_per_mp=2 if cutlass.const_expr(selection is not None) else 1,
             stream=stream,
+            use_pdl=cutlass.const_expr(use_pdl and selection is None and mode is None),
         )
 
 
 @lru_cache(maxsize=None)
 def _compile_args(dtype, query_heads, kv_heads, gated):
     """Reuse storage-free signatures; the shared cache owns CUDA objects."""
-    total, capacity, blocks = cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
+    total, keys, capacity, blocks = cute.sym_int64(), cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
 
     def tensor(dt, shape, alignment=16):
         return make_fake_compact_tensor(dt, shape, stride_order=tuple(range(len(shape) - 1, -1, -1)), assumed_align=alignment)
 
     q = tensor(dtype, (total, query_heads, D))
-    kv = tensor(dtype, (total, kv_heads, D))
-    out_fp32 = tensor(F32, (total, query_heads, D))
+    kv = tensor(dtype, (keys, kv_heads, D))
     lse = tensor(F32, (query_heads, total), 4)
     ids = tensor(I32, (total, capacity), 4)
     rows, spans = tensor(I32, (total,), 4), tensor(I32, (blocks,), 4)
@@ -610,7 +773,6 @@ def _compile_args(dtype, query_heads, kv_heads, gated):
         kv,
         kv,
         q,
-        out_fp32,
         lse,
         ids,
         rows,
@@ -624,7 +786,7 @@ def _compile_args(dtype, query_heads, kv_heads, gated):
     )
 
 
-def compile_kernel(dtype, query_heads: int, kv_heads: int, arch: int, gated=False):
+def compile_kernel(dtype, query_heads: int, kv_heads: int, arch: int, gated=False, use_pdl=False):
     """Compile dynamic extents with the common device-aware artifact cache."""
     key = template_key(globals(), {**locals(), "sm107_source_digest": _FPROP_SM107_SOURCE_DIGEST if arch == 107 else None}, "compile_kernel")
     if arch not in (100, 103, 107):
@@ -637,12 +799,15 @@ def compile_kernel(dtype, query_heads: int, kv_heads: int, arch: int, gated=Fals
         _fprop_host,
         *_compile_args(dtype, query_heads, kv_heads, gated),
         arch,
+        True,
+        None,
+        use_pdl,
         options=f"--enable-tvm-ffi --gpu-arch=sm_{arch}a",
         cache_key=key,
         symbol="qsa_forward",
     )
 
 
-def launch(compiled, q, k, v, out, out_fp32, lse, block_ids, block_counts, lo, hi, block_first, block_last, scale, stream, mode=None):
+def launch(compiled, q, k, v, out, lse, block_ids, block_counts, lo, hi, block_first, block_last, scale, stream, mode=None):
     """Launch with caller-owned outputs and compact metadata; no allocation."""
-    compiled(q, k, v, out, out_fp32, lse, block_ids, block_counts, lo, hi, block_first, block_last, mode, F32(scale), stream)
+    compiled(q, k, v, out, lse, block_ids, block_counts, lo, hi, block_first, block_last, mode, F32(scale), stream)

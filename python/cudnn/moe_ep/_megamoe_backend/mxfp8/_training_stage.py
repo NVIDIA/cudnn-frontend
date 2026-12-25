@@ -13,8 +13,16 @@ from ..._math import round_up
 from ._launch import _to_cute
 
 
+def _stage_rows(tensor: torch.Tensor, assumed_align: int):
+    # Contiguous singleton dimensions may have arbitrary strides. Keep the same
+    # row-major ABI even when a single token is the first call to compile.
+    if 1 in tensor.shape:
+        tensor = tensor.as_strided(tensor.shape, (tensor.shape[1], 1))
+    return _to_cute(tensor, assumed_align=assumed_align, dynamic_layout=False).mark_compact_shape_dynamic(mode=0, stride_order=(0, 1))
+
+
 class Mxfp8TrainingStager:
-    """Own one compile cache; steady-state staging is allocation-free."""
+    """Reuse one staging kernel across live token counts for each input and output format."""
 
     def __init__(self, hidden: int, top_k: int) -> None:
         self.hidden = int(hidden)
@@ -47,8 +55,8 @@ class Mxfp8TrainingStager:
             raise ValueError("training staging topk_weights shape mismatch")
         if topk_weights.dtype is not torch.float32 or not topk_weights.is_contiguous():
             raise TypeError("training staging topk_weights must be contiguous FP32")
-        if output.dtype is not torch.float8_e4m3fn or output.ndim != 2 or output.shape[1] != self.hidden or not output.is_contiguous():
-            raise ValueError("training staging output must be contiguous E4M3 " f"(capacity, {self.hidden})")
+        if output.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2) or output.ndim != 2 or output.shape[1] != self.hidden or not output.is_contiguous():
+            raise ValueError("training staging output must be contiguous MXFP8 " f"(capacity, {self.hidden})")
         if token_count > output.shape[0]:
             raise ValueError(f"token count {token_count} exceeds capacity {output.shape[0]}")
         logical_sf_columns = self.hidden // 32
@@ -88,6 +96,8 @@ class Mxfp8TrainingStager:
         output_sf: torch.Tensor,
         output_topk_idx: torch.Tensor,
         output_topk_weights: torch.Tensor,
+        *,
+        batch_invariant: bool = False,
     ) -> None:
         """Enqueue the routing sentinel and fused quant-and-routing launch."""
 
@@ -100,48 +110,37 @@ class Mxfp8TrainingStager:
             output_topk_idx,
             output_topk_weights,
         )
-        routing_in_place = topk_idx.data_ptr() == output_topk_idx.data_ptr() and topk_weights.data_ptr() == output_topk_weights.data_ptr()
         routing_partially_aliased = (topk_idx.data_ptr() == output_topk_idx.data_ptr()) != (topk_weights.data_ptr() == output_topk_weights.data_ptr())
         if routing_partially_aliased:
             raise ValueError("training staging routing inputs must either both alias " "their outputs or neither alias")
-        if not routing_in_place:
-            output_topk_idx.fill_(-1)
+        # The forward and backward kernels read all capacity rows. A shorter
+        # call must invalidate its tail even when the live routes are in place.
+        output_topk_idx[token_count:].fill_(-1)
         if token_count == 0:
             return
 
-        logical_sf_columns = self.hidden // 32
         import cuda.bindings.driver as cuda
 
         stream = torch.cuda.current_stream(source.device)
+        # CuTe reads storage directly. A contiguous PyTorch view can still carry a lazy negation.
         args = (
-            _to_cute(source, dynamic_layout=False),
-            _to_cute(topk_idx, assumed_align=4, dynamic_layout=False),
-            _to_cute(topk_weights, assumed_align=4, dynamic_layout=False),
-            _to_cute(output[:token_count], dynamic_layout=False),
-            _to_cute(
-                output_sf[:token_count, :logical_sf_columns],
-                assumed_align=4,
-                dynamic_layout=False,
-            ),
-            _to_cute(
-                output_topk_idx[:token_count],
-                assumed_align=4,
-                dynamic_layout=False,
-            ),
-            _to_cute(
-                output_topk_weights[:token_count],
-                assumed_align=4,
-                dynamic_layout=False,
-            ),
+            _stage_rows(source.resolve_neg(), source.element_size()),
+            _stage_rows(topk_idx.resolve_neg(), 4),
+            _stage_rows(topk_weights.resolve_neg(), 4),
+            _stage_rows(output, 16),
+            _stage_rows(output_sf, 4),
+            _stage_rows(output_topk_idx, 4),
+            _stage_rows(output_topk_weights, 4),
             cuda.CUstream(stream.cuda_stream),
         )
         key = (
             source.device.index,
             source.dtype,
-            token_count,
+            output.dtype,
             self.hidden,
             self.top_k,
-            tuple(output_sf.stride()),
+            output_sf.shape[1],
+            batch_invariant,
         )
         with self._lock:
             compiled = self._compiled.get(key)
@@ -152,7 +151,7 @@ class Mxfp8TrainingStager:
 
                 from ._training_stage_kernel import Mxfp8TrainingStageKernel
 
-                kernel = Mxfp8TrainingStageKernel(self.hidden, self.top_k)
+                kernel = Mxfp8TrainingStageKernel(self.hidden, self.top_k, batch_invariant=batch_invariant)
                 compiled = cute.compile(kernel, *args)
                 self._compiled[key] = compiled
         compiled(*args)

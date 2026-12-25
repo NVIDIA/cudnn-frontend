@@ -229,41 +229,26 @@ def test_serialize_both_graph_and_kernel_cache(cudnn_handle):
     )
     graph.deserialize(bytes_graph)
 
-    def create_tensors(m, n, k):
-        A_gpu = torch.randn(
-            1,
-            m,
-            k,
-            device="cuda",
-            dtype=torch.float16,
-        )
-        B_gpu = torch.randn(
-            1,
-            k,
-            n,
-            device="cuda",
-            dtype=torch.float16,
-        )
-        C_expected = torch.matmul(A_gpu, B_gpu).to(torch.float16)
-        C_actual = torch.empty_like(C_expected, device="cuda", dtype=torch.float16)
-        return A_gpu, B_gpu, C_expected, C_actual
+    stream = torch.cuda.ExternalStream(cudnn.get_stream(cudnn_handle))
 
-    A_gpu, B_gpu, C_expected, C_actual = create_tensors(8, 64, 128)
-    workspace = torch.empty(graph.get_workspace_size(), device="cuda", dtype=torch.uint8)
-    graph.execute({0: A_gpu, 1: B_gpu, 2: C_actual}, workspace, handle=cudnn_handle)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(C_actual, C_expected, **global_assert_opts_defaults["default"])
+    def check_matmul(graph, m, n, k):
+        # Produce the inputs on the stream that executes the graph.
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            A_gpu = torch.randn(1, m, k, device="cuda", dtype=torch.float16)
+            B_gpu = torch.randn(1, k, n, device="cuda", dtype=torch.float16)
+            C_expected = torch.matmul(A_gpu, B_gpu)
+            C_actual = torch.empty_like(C_expected)
+            workspace = torch.empty(graph.get_workspace_size(), device="cuda", dtype=torch.uint8)
+            graph.execute({0: A_gpu, 1: B_gpu, 2: C_actual}, workspace, handle=cudnn_handle)
+            torch.testing.assert_close(C_actual, C_expected, **global_assert_opts_defaults["default"])
 
-    # try making a new one with the same kernel cache
+    check_matmul(graph, 8, 64, 128)
     del graph
-    C_actual = torch.empty_like(C_expected, device="cuda", dtype=torch.float16)
+
     graph = create_my_graph(kernel_cache, 16, 64, 256)
     graph.build([cudnn.heur_mode.FALLBACK])
-    A_gpu, B_gpu, C_expected, C_actual = create_tensors(16, 64, 256)
-    workspace = torch.empty(graph.get_workspace_size(), device="cuda", dtype=torch.uint8)
-    graph.execute({0: A_gpu, 1: B_gpu, 2: C_actual}, workspace, handle=cudnn_handle)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(C_actual, C_expected, **global_assert_opts_defaults["default"])
+    check_matmul(graph, 16, 64, 256)
 
 
 revision_shape = problem_defintion(b=1, m=32, n=32, k=32)

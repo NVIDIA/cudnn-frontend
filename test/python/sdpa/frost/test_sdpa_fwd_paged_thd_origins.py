@@ -42,6 +42,11 @@ pytestmark = [requires_dsl]
         pytest.param(128, "float16", "nhd", "head", 1, 3, True, marks=pytest.mark.L1, id="split3_nhd"),
         pytest.param(128, "bfloat16", "mixed", "token", 1, 8, True, marks=pytest.mark.L1, id="split8_mixed"),
         pytest.param(128, "bfloat16", "hnd", "head", 1, 2, False, marks=pytest.mark.L1, id="split2_unpacked"),
+        pytest.param((192, 128), "bfloat16", "hnd", "head", 2, 1, False, marks=pytest.mark.L0, id="d192x128_multi_q"),
+        pytest.param((192, 128), "float16", "nhd", "token", 2, 1, False, marks=pytest.mark.L1, id="d192x128_multi_q_fp16"),
+        pytest.param((192, 128), "bfloat16", "mixed", "token", 1, 1, False, marks=pytest.mark.L0, id="d192x128_multi_q_cga1"),
+        pytest.param((512, 512), "bfloat16", "hnd", "head", 4, 1, False, marks=pytest.mark.L0, id="d512_role_split"),
+        pytest.param((512, 512), "float16", "nhd", "token", 4, 1, False, marks=pytest.mark.L1, id="d512_role_split_fp16"),
     ],
 )
 def test_paged_thd_origins_rebind_and_capture(
@@ -107,6 +112,8 @@ def test_paged_thd_origins_rebind_and_capture(
         engine = "sdpa_fwd_sm100_d192_multi_q"
     elif not rubin and (d_qk, d_v) == (576, 512):
         engine = "sdpa_fwd_sm100_d512_2x2"
+    elif not rubin and (d_qk, d_v) == (512, 512):
+        engine = "sdpa_fwd_sm100_d512_role_split"
     elif not rubin and d_qk == d_v and d_qk in (32, 64, 128):
         engine = (
             "sdpa_fwd_sm100_d128_single_q"
@@ -267,7 +274,7 @@ def test_paged_thd_origins_rebind_and_capture(
         q=nodes["q"],
         k=nodes["k"],
         v=nodes["v"],
-        is_inference=False,
+        generate_stats=True,
         attn_scale=scale,
         **mask_options,
         diagonal_band_left_bound=window_left,
@@ -485,3 +492,39 @@ def test_native_sm107_paged_origins_window_and_sink(cga, sink):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("native SM107 paged D128")
     test_paged_thd_origins_rebind_and_capture(128, "bfloat16", "mixed", "head", cga, 1, True, window_left=32, sink=sink)
+
+
+@pytest.mark.parametrize(
+    "dim,cga,splits,heads,kv_heads,q_bound",
+    [
+        pytest.param(64, 1, 2, 20, 4, None, marks=pytest.mark.L0, id="d64_g5_split2"),
+        pytest.param(64, 1, 5, 12, 4, 15, marks=pytest.mark.L1, id="d64_g3_split5_short"),
+        pytest.param(128, 1, 2, 24, 4, None, marks=pytest.mark.L0, id="d128_g6_split2"),
+        pytest.param(128, 1, 5, 28, 4, 15, marks=pytest.mark.L1, id="d128_g7_split5_short"),
+        pytest.param(128, 2, 1, 20, 4, None, marks=pytest.mark.L0, id="d128_multi_q_g5"),
+        pytest.param(128, 2, 1, 12, 4, 15, marks=pytest.mark.L1, id="d128_multi_q_g3_short"),
+        pytest.param(128, 2, 1, 24, 4, None, marks=pytest.mark.L1, id="d128_multi_q_g6"),
+        pytest.param(256, 2, 1, 12, 4, None, marks=pytest.mark.L0, id="d256_g3"),
+        pytest.param(256, 2, 3, 20, 4, 15, marks=pytest.mark.L1, id="d256_g5_split3_short"),
+    ],
+)
+def test_sm100_paged_whole_group_pack(monkeypatch, dim, cga, splits, heads, kv_heads, q_bound):
+    """A GQA group the 128-row tile does not divide packs whole on the SM100 paged split, multi-Q and lookahead bodies:
+    physical origins, rebinding, capture and a CPU reference over dead tail rows."""
+    import torch
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("SM100/SM103 whole-group pack")
+    compiled, original = [], SdpaFwdDslSm100.compile
+
+    def compile_checked(api):
+        original(api)
+        compiled.append((api._k_mod.HEADS_PER_TILE, api._k_mod.LIVE_Q_ROWS))
+
+    monkeypatch.setattr(SdpaFwdDslSm100, "compile", compile_checked)
+    test_paged_thd_origins_rebind_and_capture(
+        dim, "bfloat16", "hnd", "token", cga, splits, True, kv_bound=1024, cpu_reference=True, heads_override=heads, kv_heads_override=kv_heads, q_bound=q_bound
+    )
+    group = heads // kv_heads
+    assert compiled and all(c == (group, 128 // group * group) for c in compiled), compiled

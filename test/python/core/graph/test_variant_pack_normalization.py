@@ -259,6 +259,95 @@ def test_the_declared_extents_under_the_callers_own_strides_are_kept():
 
 
 @pytest.mark.L0
+def test_a_strided_view_of_the_declared_elements_in_another_axis_order_is_re_described():
+    """TransformerEngine binds K and V as (B, S, H, D) slices of one interleaved buffer for a graph that declares
+    (B, H, S, D) with their strides. A view whose non-singleton (extent, stride) pairs are the declaration's, in any
+    order and rank, addresses exactly the declared elements: it is re-described AS the declaration."""
+    interleaved = torch.randn(M, 2, K, dtype=torch.bfloat16, device="cuda")
+    declared = interleaved[:, 0, :].unsqueeze(0)  # (1, M, K), strides (2MK, 2K, 1)
+    b = torch.randn(1, K, N, dtype=torch.bfloat16, device="cuda")
+    c = torch.empty(1, M, N, dtype=torch.bfloat16, device="cuda")
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, compute_data_type=cudnn.data_type.FLOAT)
+    A, B = g.tensor_like(declared), g.tensor_like(b)
+    C = g.matmul(A=A, B=B)
+    C.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.build_plans()
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    for view in (interleaved[:, 0, :], interleaved[:, 0, :].t()):  # other rank; other rank and axis order
+        pack = g._normalize(g._uid_to_data({A: view, B: b, C: c}), ws)
+        i = pack.index_of(A)
+        assert list(pack.native.shape(i)) == [1, M, K] and list(pack.native.stride(i)) == [2 * M * K, 2 * K, 1]
+        assert i in pack.graph_described
+        c.zero_()
+        g.execute({A: view, B: b, C: c}, ws)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(c.float(), declared.float() @ b.float(), atol=0.5, rtol=2e-2)
+
+
+@pytest.mark.L0
+def test_a_compact_transposed_buffer_is_re_described_by_capacity():
+    """Capacity accepts compact storage with non-permutable extents, but not a gapped view."""
+    from cudnn import _pybind_module as native_mod
+    from cudnn.datatypes import _dlpack_code_bits, _dlpack_lanes
+
+    shape, strides = [1, 24, 64], [24 * 64, 64, 1]
+    dtype = cudnn.data_type.BFLOAT16
+    code, bits = _dlpack_code_bits(dtype)
+    layout = native_mod.DeclaredLayout(1)
+    layout.set(0, shape, strides, 2, code, bits, _dlpack_lanes(dtype))
+
+    transposed = torch.empty(32, 48, dtype=torch.bfloat16, device="cuda").transpose(0, 1)
+    pack = native_mod.VariantPackNative(1)
+    assert pack.read_from({1: transposed}, [1]) == []
+    assert pack.describe_from(layout, []) == [0]
+    assert list(pack.shape(0)) == shape and list(pack.stride(0)) == strides
+
+    gapped = torch.empty(48, 64, dtype=torch.bfloat16, device="cuda")[:, ::2]
+    pack = native_mod.VariantPackNative(1)
+    assert pack.read_from({1: gapped}, [1]) == []
+    assert pack.describe_from(layout, []) == []
+    assert list(pack.shape(0)) == list(gapped.shape) and list(pack.stride(0)) == list(gapped.stride())
+
+
+@pytest.mark.L0
+def test_an_equal_shaped_storage_view_of_a_non_dense_declaration_is_read_as_declared():
+    """With S == H, TransformerEngine's (B, S, H, D) storage slice has the shape of its (B, H, S, D) declaration. When the
+    declaration spells non-dense strides and the buffer addresses exactly its elements, the declaration names the axes
+    (as on the backend); under a dense declaration an equal-shaped transposed view keeps its own strides."""
+    storage = torch.randn(1, K, M, dtype=torch.bfloat16, device="cuda")  # square: the bound shape equals the declared one
+    declared = storage.transpose(1, 2)  # (1, M, K), strides (MK, 1, M)
+    b = torch.randn(1, K, N, dtype=torch.bfloat16, device="cuda")
+    c = torch.empty(1, M, N, dtype=torch.bfloat16, device="cuda")
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, compute_data_type=cudnn.data_type.FLOAT)
+    A, B = g.tensor_like(declared), g.tensor_like(b)
+    C = g.matmul(A=A, B=B)
+    C.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.build_plans()
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    pack = g._normalize(g._uid_to_data({A: storage, B: b, C: c}), ws)
+    i = pack.index_of(A)
+    assert list(pack.native.shape(i)) == [1, M, K] and list(pack.native.stride(i)) == [M * K, 1, M]
+    assert i in pack.graph_described
+    c.zero_()
+    g.execute({A: storage, B: b, C: c}, ws)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(c.float(), declared.float() @ b.float(), atol=0.5, rtol=2e-2)
+
+    g, vp, (_, b, c) = _matmul_graph()  # dense declaration: the caller's strides carry the axes
+    A, B, C = vp.keys()
+    transposed = torch.randn(1, K, M, dtype=torch.bfloat16, device="cuda").transpose(1, 2)
+    pack = g._normalize(g._uid_to_data({A: transposed, B: b, C: c}), ws)
+    i = pack.index_of(A)
+    assert list(pack.native.stride(i)) == [M * K, 1, M] and i not in pack.graph_described
+
+
+@pytest.mark.L0
 def test_a_buffer_too_small_for_the_declaration_keeps_its_own_description():
     g, vp, (a, b, c) = _matmul_graph()
     A, B, C = vp.keys()
@@ -330,6 +419,81 @@ def test_a_buffer_of_the_declared_width_is_read_as_the_declared_dtype():
 
 
 @pytest.mark.L0
+def test_a_producer_whose_elements_are_not_whole_bytes_is_counted_packed_and_never_re_described():
+    """The native reader counts the whole bytes a producer's packed bits fill, and a producer whose element is not a
+    whole number of bytes is never read as the declaration, however many elements it has; a count that does not fit
+    holds nothing.  Metadata only: nothing is launched."""
+    from cudnn import _pybind_module as native_mod
+
+    shape, strides = [2, 2, 64, 128], [16384, 8192, 128, 1]
+    need = 4 * 2 * 2 * 64 * 128
+    layout = native_mod.DeclaredLayout(1)
+    layout.set(0, shape, strides, 4, 2, 32, 1)  # float32
+    ptr = torch.zeros(shape, device="cuda").data_ptr()
+
+    def read(count, code, bits, steps=()):
+        pack = native_mod.VariantPackNative(1)
+        assert pack.read_from({1: native_mod.make_operand_buffer(ptr, [count], code, bits, 0, list(steps))}, [1]) == []
+        return pack
+
+    for code, bits, count, held in (
+        (17, 4, need, need // 2),  # the declaration's bytes as elements: half the bytes
+        (17, 4, 2 * need, need),
+        (17, 4, need + 1, need // 2),
+        (2, 12, need // 2, 3 * need // 4),
+        (2, 12, need, 3 * need // 2),
+        (6, 1, need, need // 8),
+        (2, 6, need, 3 * need // 4),
+        (2, 0, need, 0),
+        (0, 31, need // 4, 31 * need // 32),  # as many elements as the declaration, a bit short each
+        (0, 25, need // 4, 25 * need // 32),
+    ):
+        for steps in ((), (1,)):
+            pack = read(count, code, bits, steps)
+            assert pack.observed_bytes(0) == held, (code, bits, count)
+            assert pack.describe_from(layout, []) == [] and list(pack.shape(0)) == [count] and pack.dtype(0) == (code, bits)
+            pack.override_operand(0, shape, strides, 2, 32, 1)
+            assert pack.dtype(0) == (code, bits)  # the override's extents, never its dtype
+    for code, bits, count in ((1, 8, need), (2, 32, need // 4), (1, 16, need // 2)):  # whole bytes, enough of them
+        pack = read(count, code, bits)
+        assert pack.observed_bytes(0) == need and pack.describe_from(layout, []) == [0]
+        assert list(pack.shape(0)) == shape and pack.dtype(0) == (2, 32)
+    for code, bits, count in ((1, 8, need - 1), (2, 32, need // 4 - 1)):
+        pack = read(count, code, bits)
+        assert pack.observed_bytes(0) < need and pack.describe_from(layout, []) == []
+    for bits in (25, 31):  # the declared extents at almost the declared width: never the declared dtype
+        pack = native_mod.VariantPackNative(1)
+        pack.read_from({1: native_mod.make_operand_buffer(ptr, shape, 0, bits, 0)}, [1])
+        assert pack.observed_bytes(0) == bits * need // 32 and pack.describe_from(layout, []) == [] and pack.dtype(0) == (0, bits)
+        pack.override_operand(0, shape, strides, 2, 32, 1)
+        assert pack.dtype(0) == (0, bits)
+    for extents, steps, held in (
+        ([2, need], [2 * need - 1, 0], 8 * need),  # two elements a long way apart, each expanded: not the bytes between
+        ([2, 2], [-1, 3], 16),
+        ([-1, need // 4], [need // 4, 1], 0),  # a negative extent holds nothing
+    ):
+        pack = native_mod.VariantPackNative(1)
+        pack.read_from({1: native_mod.make_operand_buffer(ptr, extents, 2, 32, 0, steps)}, [1])
+        assert pack.observed_bytes(0) == held and pack.describe_from(layout, []) == [] and list(pack.shape(0)) == extents
+    short = torch.zeros(need // 8, device="cuda")  # half the bytes
+    pack = native_mod.VariantPackNative(1)
+    pack.read_from({1: short}, [1])
+    pack.override_operand(0, shape, strides, 2, 32, 1)  # described as the declaration by an override
+    again = native_mod.VariantPackNative(1)
+    again.read_from({1: pack.operand(0, 0)}, [1])  # the pack's own view of it, bound again
+    assert list(again.shape(0)) == shape and again.observed_bytes(0) == need // 2
+    empty = native_mod.DeclaredLayout(1)
+    empty.set(0, [0, 64], [64, 1], 4, 2, 32, 1)
+    pack = native_mod.VariantPackNative(1)
+    pack.read_from({1: torch.zeros(0, device="cuda")}, [1])
+    assert pack.describe_from(empty, []) == [0] and list(pack.shape(0)) == [0, 64]  # an empty buffer for an empty declaration
+    pack = read(2**62, 2, 32)  # 2**64 bytes
+    assert pack.observed_bytes(0) == 0 and pack.describe_from(layout, []) == [] and pack.dtype(0) == (2, 32)
+    assert native_mod.read_buffer_extent(native_mod.make_operand_buffer(ptr, [need], 17, 4, 0)) == (ptr, need // 2)
+    assert native_mod.read_buffer_extent(native_mod.make_operand_buffer(ptr, [2**62], 2, 32, 0)) == (ptr, 0)
+
+
+@pytest.mark.L0
 def test_storage_geometry_packs_fp4_two_per_slot():
     from cudnn.graph_types import storage_geometry as _storage_geometry
 
@@ -352,8 +516,8 @@ def test_a_bare_address_for_an_fp4_tensor_is_lent_the_storage_geometry():
     g = cudnn.pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     a = g.tensor(name="a", dim=[1, 256, 256], stride=[65536, 256, 1], data_type=cudnn.data_type.FP4_E2M1)
     b = g.tensor(name="b", dim=[1, 256, 512], stride=[131072, 1, 256], data_type=cudnn.data_type.FP4_E2M1)
-    _, ta = g._describe(0x1000, a.get_uid())
-    _, tb = g._describe(0x2000, b.get_uid())
+    _, ta, _ = g._describe(0x1000, a.get_uid())
+    _, tb, _ = g._describe(0x2000, b.get_uid())
     assert (tuple(ta.dim), tuple(ta.stride)) == ((1, 256, 128), (32768, 128, 1))
     assert (tuple(tb.dim), tuple(tb.stride)) == ((1, 128, 512), (65536, 1, 128))
 

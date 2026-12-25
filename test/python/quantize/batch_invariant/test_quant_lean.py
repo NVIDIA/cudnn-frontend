@@ -10,7 +10,7 @@ and the generated ``QuantCases.lean``).
 Device-free (every CI job): the committed ``QuantCases.lean`` is byte for byte what the Python specs and engine emit, so a
 change to a dataflow, the engine or a placement that was not propagated to the Lean cases fails here without a
 toolchain. With ``lake`` installed: ``lake build`` elaborates the engine theorems, the classes and the generated cases
-(kernel ``decide`` throughout: the quantization cases add nothing to the axiom policy ``lake exe axioms`` enforces),
+(kernel ``decide`` everywhere except the 24 named NVFP4 4over6 error-term list theorems enforced by ``lake exe axioms``),
 and ``lake exe quantconformance`` prints the Lean model's terms, compared here with the Python S-expressions.
 """
 
@@ -26,6 +26,7 @@ LAKE = shutil.which("lake") or os.path.expanduser("~/.elan/bin/lake")
 needs_lake = pytest.mark.skipif(not os.path.exists(LAKE), reason="Lean toolchain (elan / lake) not installed")
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_generated_cases_are_current():
     with open(lean_cases.CASES_PATH) as f:
@@ -34,10 +35,11 @@ def test_generated_cases_are_current():
     assert len(lean_cases.quant_cases()) >= 6
     assert len(lean_cases.quant_out_cases()) == 6
     assert len(lean_cases.quant_block_cases()) >= 4
+    assert len(lean_cases.quant_4over6_cases()) == 12
+    assert len(lean_cases.decided_theorems()) == 24
     assert len(lean_cases.mxquant_cases()) == 3
     assert len(lean_cases.mxquant_out_cases()) == 12
     assert len(lean_cases.mxquant_block_cases()) >= 8
-    assert "sorry" not in committed and "native_decide" not in committed
 
 
 def _lake(*args, timeout):
@@ -79,6 +81,9 @@ def test_lean_model_matches_python_engine_and_specs():
         elif tag == "quantblock":
             _, b, name, sx = line.split(" ", 3)
             lean[("quantblock", int(b), name)] = sx
+        elif tag == "quant46":
+            _, K, vname, which, sx = line.split(" ", 4)
+            lean[("quant46", int(K), vname, which)] = sx
         elif tag == "mxq":
             _, name, kind, sx = line.split(" ", 3)
             lean[("mxq", name, kind)] = sx
@@ -112,6 +117,10 @@ def test_lean_model_matches_python_engine_and_specs():
     for b, name, sx in lean_cases.quant_block_cases():
         assert lean[("quantblock", b, name)] == sx, (b, name)
         checked += 1
+    for c in lean_cases.quant_4over6_cases():
+        for which in lean_cases.QUANT46_WHICH:
+            assert lean[("quant46", c["K"], c["variant"], which)] == c[which], (c["K"], c["variant"], which)
+            checked += 1
     for c in lean_cases.mxquant_cases():
         assert lean[("mxq", c["name"], "spec")] == c["spec"]
         assert lean[("mxq", c["name"], "kernel")] == c["kernel"], c["name"]

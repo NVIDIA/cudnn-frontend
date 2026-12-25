@@ -27,6 +27,45 @@ def test_origins_rebind_and_capture(dim, dtype_name, pool_layout, stats_layout, 
     _check_origins(dim, dtype_name, pool_layout, stats_layout, 1, splits, pack_gqa, page_size=page, kv_bound=1024, allow_sm90=True)
 
 
+@pytest.mark.parametrize(
+    "dim,dtype_name,kv_dtype_name,pool_layout,splits,pack_gqa",
+    [
+        pytest.param(128, "bfloat16", "float8_e4m3fn", "hnd", 5, True, marks=pytest.mark.L0, id="bf16_e4m3_d128_split5_packed"),
+        pytest.param(64, "float16", "float8_e5m2", "nhd", 1, False, marks=pytest.mark.L1, id="fp16_e5m2_d64_unsplit"),
+    ],
+)
+def test_origins_fp8_kv(dim, dtype_name, kv_dtype_name, pool_layout, splits, pack_gqa):
+    """Half Q over FP8 K/V pages outside the batch-invariant class."""
+    _check_origins(dim, dtype_name, pool_layout, "token", 1, splits, pack_gqa, page_size=16, kv_bound=1024, allow_sm90=True, kv_dtype_name=kv_dtype_name)
+
+
+@pytest.mark.parametrize(
+    "dim,heads,q_bound,splits,pack_gqa",
+    [
+        pytest.param(128, 16, 1, 8, True, marks=pytest.mark.L0, id="d128_g4_decode_split8_packed"),
+        pytest.param(128, 4, 4, 4, False, marks=pytest.mark.L1, id="d128_mha_mtp_split4"),
+        pytest.param(128, 12, 4, 4, False, marks=pytest.mark.L1, id="d128_g3_mtp_split4_unpacked"),
+        pytest.param(64, 16, 16, 4, True, marks=pytest.mark.L1, id="d64_g4_mtp_split4_packed"),
+    ],
+)
+def test_origins_decode_splits(dim, heads, q_bound, splits, pack_gqa):
+    """The decode / MTP splits the SM90 default now proposes (any group, packed or not, D64 on its N64 tile)."""
+    _check_origins(dim, "bfloat16", "hnd", "token", 1, splits, pack_gqa, kv_bound=1024, q_bound=q_bound, heads_override=heads, allow_sm90=True)
+
+
+@pytest.mark.parametrize(
+    "dim,heads,q_bound,splits,window",
+    [
+        pytest.param(128, 20, 100, 2, None, marks=pytest.mark.L0, id="d128_g5_q100_split2"),
+        pytest.param(256, 28, 40, 1, None, marks=pytest.mark.L1, id="d256_g7_q40"),
+        pytest.param(128, 12, 129, 3, 97, marks=pytest.mark.L1, id="d128_g3_q129_window_split3"),
+    ],
+)
+def test_origins_whole_group_prefill(dim, heads, q_bound, splits, window):
+    """Past the MTP band, a group that does not divide the 64-row tile still packs whole over paged K/V (dead tail rows)."""
+    _check_origins(dim, "bfloat16", "hnd", "token", 1, splits, True, kv_bound=1024, q_bound=q_bound, heads_override=heads, window_left=window, allow_sm90=True)
+
+
 @pytest.mark.L1
 @pytest.mark.parametrize("splits,sink", [(1, 2.0), (4, -3.0)])
 def test_origins_window_and_sink(splits, sink):

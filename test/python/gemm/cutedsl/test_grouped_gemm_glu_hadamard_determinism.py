@@ -8,16 +8,16 @@ import pytest
 import torch
 
 from determinism_utils import assert_bitwise, assert_replays, snapshot
-from gemm.cutedsl.test_grouped_gemm_glu_branch_layout import canonicalize_c, make_problem, snapshot_inputs
+from gemm.cutedsl.test_grouped_gemm_glu_branch_layout import canonicalize_c, make_problem, select_experts, snapshot_inputs
 from gemm.cutedsl.test_grouped_gemm_glu_hadamard_layout import invoke, prepare, reference
 
 pytestmark = pytest.mark.L0
 
 
 @pytest.fixture(autouse=True)
-def require_blackwell():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("Canonical Hadamard requires SM100/103")
+def require_supported_arch():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("Canonical Hadamard requires SM100/103/107")
 
 
 @pytest.mark.parametrize("discrete,tmem", [(False, False), (True, False), (False, True)], ids=["dense-smem", "discrete-smem", "dense-tmem"])
@@ -37,6 +37,31 @@ def test_hadamard_sfb_stage_reuse(discrete, tmem, dynamic, k):
     actual = assert_replays(lambda: invoke(args), repeats=4)
     assert_bitwise(actual, expected)
     reference(problem, actual)
+    assert_bitwise(snapshot_inputs(problem), original, "input bytes")
+
+
+def test_hadamard_fp32_bias_replay_and_expert_order():
+    # FP32 bias takes two warp-wide copies per 256-column tile. If one were skipped, half of the
+    # tile's bias would be whatever the shared memory held before, which varies between calls.
+    problem = make_problem(f=256, counts=(256, 512, 768), precision="nvfp4")
+    problem[0]["bias_tensor"] = problem[0]["bias_tensor"].t().float().t()
+    original = snapshot_inputs(problem)
+    args, owners = prepare(problem)
+    actual = assert_replays(lambda: invoke(args), repeats=4)
+    reference(problem, actual)
+    order = (2, 0, 1)
+    reordered = select_experts(problem, order)
+    reordered_args, reordered_owners = prepare(reordered)
+    result = invoke(reordered_args)
+    start = 0
+    for position, expert in enumerate(order):
+        count = problem[4][expert]
+        original_start = sum(problem[4][:expert])
+        for name in ("c_tensor", "d_tensor"):
+            assert_bitwise({name: result[name][start : start + count]}, {name: actual[name][original_start : original_start + count]}, f"order={order}")
+        for name in ("amax_tensor", "post_rht_amax_tensor"):
+            assert_bitwise({name: result[name][position]}, {name: actual[name][expert]}, f"order={order}")
+        start += count
     assert_bitwise(snapshot_inputs(problem), original, "input bytes")
 
 

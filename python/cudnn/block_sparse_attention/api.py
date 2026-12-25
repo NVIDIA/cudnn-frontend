@@ -220,6 +220,9 @@ def block_sparse_attention_forward(
     Building a layout synchronizes the host with the stream, so prefer one
     layout built per sparse pattern and passed to every call that uses it.
     See "KPage" in ``docs/operations/sparse_attention/bsa.md`` for the contract.
+
+    On SM120, BF16 blk64 accepts ``kv_splits=4`` for long KV lists and
+    small query grids. The default of one keeps a single CTA per query tile.
     """
 
     batch, num_q_heads, num_kv_heads, seqlen_q, seqlen_k, head_dim, value_dim = _canonical_shapes(q_tensor, k_tensor, v_tensor, layout)
@@ -247,6 +250,10 @@ def block_sparse_attention_forward(
     elif arch_family == 12:
         if head_dim != 128 or value_dim != 128:
             raise NotImplementedError("SM120 forward requires QK and V dimensions of 128")
+        if kv_splits != 1 and not (
+            arch == 120 and sparse_block_size == 64 and q_tensor.dtype == torch.bfloat16 and isinstance(kv_splits, int) and kv_splits == 4
+        ):
+            raise NotImplementedError("SM120 split-KV requires BF16, sparse_block_size=64 and kv_splits=4 on compute capability 12.0")
     elif sparse_block_size == 64:
         if q_tensor.dtype != torch.bfloat16 or head_dim != 128 or value_dim != 128:
             raise NotImplementedError("SM100/SM110 blk64 forward requires BF16 and QK=V=128")
@@ -336,8 +343,8 @@ def block_sparse_attention_forward(
                 kv_splits=kv_splits,
             )
         else:
-            if kv_splits != 1 and arch_family != 9:
-                raise NotImplementedError("kv_splits is currently exposed only by the SM90 and " "SM100/SM110 blk64 CuTe DSL paths")
+            if kv_splits != 1 and arch_family in (10, 11):
+                raise NotImplementedError("SM100/SM110 kv_splits requires sparse_block_size=64")
             if use_clc is not None:
                 raise NotImplementedError("use_clc is currently exposed only by the SM100/SM110 blk64 CuTe DSL path")
             out, lse = _interface.bsa_attn_fwd(

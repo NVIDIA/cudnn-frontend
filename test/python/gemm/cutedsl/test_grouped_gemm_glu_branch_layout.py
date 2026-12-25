@@ -8,12 +8,14 @@ import pytest
 import torch
 
 from determinism_utils import assert_bitwise
+from core.cutedsl.test_fe_api_utils import reencode_sf_tensor_as_ue5m3, ue5m3_bytes_to_fp32
+from gemm.cutedsl.test_grouped_gemm_wgrad_utils import _skip_unless_e5m3_supported
 
 
 @pytest.fixture(autouse=True)
-def require_blackwell():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("Canonical GLU branches require SM100/103")
+def require_canonical_glu_device():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("Canonical GLU branches require SM100/103/107")
 
 
 def pack_scales(scales):
@@ -31,11 +33,15 @@ def make_problem(f=256, k=512, counts=(256, 0, 512), precision="mxfp8"):
     # Fixed quantized payloads and independently varying per-row/K block scales.
     torch.manual_seed(401)
     e, m, n = len(counts), sum(counts), 2 * f
-    if precision == "nvfp4":
+    if precision.startswith("nvfp4"):
         a = torch.randint(0, 256, (m, k // 2), device="cuda", dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
         b = torch.randint(0, 256, (e, n, k // 2), device="cuda", dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
         sa = torch.exp2(torch.randint(-5, -2, (1, m, (k + 15) // 16), device="cuda").float()).to(torch.float8_e4m3fn)
         sb = torch.exp2(torch.randint(-5, -2, (e, n, (k + 15) // 16), device="cuda").float()).to(torch.float8_e4m3fn)
+        if precision == "nvfp4_ue5m3":
+            _skip_unless_e5m3_supported()
+            reencode_sf_tensor_as_ue5m3(sa)
+            reencode_sf_tensor_as_ue5m3(sb)
     else:
         dtype = torch.bfloat16 if precision == "bf16" else torch.float8_e4m3fn
         a = (torch.randn(m, k, device="cuda") * 0.1).to(dtype)
@@ -58,7 +64,15 @@ def make_problem(f=256, k=512, counts=(256, 0, 512), precision="mxfp8"):
         d_dtype=torch.float8_e4m3fn if precision == "mxfp8" else torch.bfloat16,
         generate_c=True,
     )
+    if precision == "nvfp4_ue5m3":
+        options["sf_fp8_dtype_override"] = "e5m3"
     return options, b, sb, sa, counts
+
+
+def decode_scales(scales, options):
+    if options.get("sf_fp8_dtype_override") == "e5m3":
+        return ue5m3_bytes_to_fp32(scales)
+    return scales.float()
 
 
 def call_problem(problem, *, layout, discrete=False, tile_m=128, cluster_n=1):
@@ -89,18 +103,28 @@ def call_problem(problem, *, layout, discrete=False, tile_m=128, cluster_n=1):
         )
     else:
         options.update(b_tensor=b, sfb_tensor=scales)
-    result = grouped_gemm_glu_wrapper_sm100(**options, glu_layout=layout, mma_tiler_mn=(tile_m, 256), cluster_shape_mn=(2 if tile_m == 256 else 1, cluster_n))
+    geometry = dict(glu_layout=layout, mma_tiler_mn=(tile_m, 256), cluster_shape_mn=(2 if tile_m == 256 else 1, cluster_n))
+    bf16_no_c = b.dtype == torch.bfloat16 and not options["generate_c"]
+    if bf16_no_c:
+        # Unlike the block-scaled no-C specialization, BF16 accepts a caller C
+        # buffer even when it won't write it. Keep it visible to check that.
+        m, n = options["a_tensor"].shape[0], b.shape[1]
+        result = {name: torch.full((m, cols), torch.nan, dtype=b.dtype, device=b.device) for name, cols in (("c_tensor", n), ("d_tensor", n // 2))}
+        c_poison = result["c_tensor"].clone()
+    else:
+        result = grouped_gemm_glu_wrapper_sm100(**options, **geometry)
     if not options["generate_c"]:
         # The block-scaled convenience wrapper always allocates C. Its class
         # API exposes the no-C specialization through sample_c=None instead.
         from cudnn import GroupedGemmGluSm100
 
-        result["c_tensor"] = None
-        for tensor in result.values():
-            if tensor is not None:
-                tensor.as_strided((tensor.numel(),), (1,)).view(torch.uint8).fill_(0xA5)
-        if result.get("amax_tensor") is not None:
-            result["amax_tensor"].fill_(float("-inf"))
+        if not bf16_no_c:
+            result["c_tensor"] = None
+            for tensor in result.values():
+                if tensor is not None:
+                    tensor.as_strided((tensor.numel(),), (1,)).view(torch.uint8).fill_(0xA5)
+            if result.get("amax_tensor") is not None:
+                result["amax_tensor"].fill_(float("-inf"))
         operands = {**options, **result}
         samples = {"sample_" + name.removesuffix("_tensor"): value for name, value in operands.items()}
         parameters = inspect.signature(GroupedGemmGluSm100).parameters
@@ -111,7 +135,7 @@ def call_problem(problem, *, layout, discrete=False, tile_m=128, cluster_n=1):
                     init[name] = samples[name]
                 elif parameter.default is inspect.Parameter.empty:
                     init[name] = None
-        init.update(glu_layout=layout, mma_tiler_mn=(tile_m, 256), cluster_shape_mn=(2 if tile_m == 256 else 1, cluster_n))
+        init.update(geometry)
         if discrete:
             init.update(num_experts=b.shape[0], b_shape=(b.shape[1], problem[0]["a_tensor"].shape[1] * (2 if b.dtype == torch.float4_e2m1fn_x2 else 1)))
         api = GroupedGemmGluSm100(**init)
@@ -119,6 +143,9 @@ def call_problem(problem, *, layout, discrete=False, tile_m=128, cluster_n=1):
         api.compile()
         arguments = {name: operands[name] for name in inspect.signature(api.execute).parameters if name in operands}
         api.execute(**arguments)
+        if bf16_no_c:
+            assert_bitwise({"c_tensor": result["c_tensor"]}, {"c_tensor": c_poison}, "generate_c=False")
+            result["c_tensor"] = None
     # The wrapper's output dict does not own discrete source buffers.
     torch.cuda.current_stream().synchronize()
     # BF16/NVFP4 have no column quantization. The legacy wrapper allocates a
@@ -177,7 +204,7 @@ def test_gate_then_up_matches_interleaved(discrete, tile_m, f, dynamic):
 
 
 @pytest.mark.parametrize("tile_m", [128, 256])
-@pytest.mark.parametrize("precision", ["bf16", "nvfp4", "mxfp8"])
+@pytest.mark.parametrize("precision", ["bf16", "nvfp4", "nvfp4_ue5m3", "mxfp8"])
 @pytest.mark.L0
 def test_gate_then_up_replay_fresh_allocations(tile_m, precision):
     problem = make_problem(f=256, counts=(256, 512, 768, 256), precision=precision)
@@ -311,7 +338,7 @@ def test_gate_then_up_graph_replay_changed_weights_and_scales(precision, tile_m)
         graph.reset()
 
 
-@pytest.mark.parametrize("option", ["layout", "e5m2", "branch_width", "major", "saved_dtype", "output_dtype", "activation"])
+@pytest.mark.parametrize("option", ["layout", "e5m2", "branch_width", "major", "saved_dtype", "output_dtype"])
 @pytest.mark.L0
 def test_gate_then_up_rejects_unsupported_contract(option):
     from cudnn import grouped_gemm_glu_wrapper_sm100
@@ -343,8 +370,6 @@ def test_gate_then_up_rejects_unsupported_contract(option):
         kwargs["c_dtype"] = torch.float16
     elif option == "output_dtype":
         kwargs["d_dtype"] = torch.bfloat16
-    elif option == "activation":
-        kwargs["act_func"] = "geglu"
     with pytest.raises(error, match=match):
         grouped_gemm_glu_wrapper_sm100(**kwargs)
 
@@ -356,7 +381,7 @@ def unpack_fp4(tensor):
     return torch.stack((table[(bits & 15).long()], table[(bits >> 4).long()]), dim=-1).flatten(-2)
 
 
-@pytest.mark.parametrize("precision", ["bf16", "nvfp4"])
+@pytest.mark.parametrize("precision", ["bf16", "nvfp4", "nvfp4_ue5m3"])
 @pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
 @pytest.mark.parametrize("tile_m", [128, 256])
 @pytest.mark.parametrize("f", [128, 1024])
@@ -371,9 +396,9 @@ def test_gate_then_up_bf16_nvfp4_reference_replay(precision, discrete, tile_m, f
     assert_bitwise({k: v for k, v in actual.items() if v is not None}, {k: v for k, v in expected.items() if v is not None}, precision)
     saved = {name: tensor.clone() for name, tensor in actual.items() if tensor is not None}
     options, b, sb, sa, counts = problem
-    if precision == "nvfp4":
-        a_deq = unpack_fp4(options["a_tensor"]) * sa[0].float().repeat_interleave(16, dim=1)
-        b_deq = unpack_fp4(b) * sb.float().repeat_interleave(16, dim=2)
+    if precision.startswith("nvfp4"):
+        a_deq = unpack_fp4(options["a_tensor"]) * decode_scales(sa[0], options).repeat_interleave(16, dim=1)
+        b_deq = unpack_fp4(b) * decode_scales(sb, options).repeat_interleave(16, dim=2)
     else:
         a_deq, b_deq = options["a_tensor"].float(), b.float()
     start = 0
@@ -447,7 +472,7 @@ def test_gate_then_up_legacy_swiglu_aliases(precision, discrete):
     assert_bitwise({name: outputs[name] for name in live}, {name: expected[name] for name in live}, "preallocated alias")
 
 
-@pytest.mark.parametrize("precision", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("precision", ["nvfp4", "nvfp4_ue5m3", "mxfp8"])
 @pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
 @pytest.mark.L0
 def test_gate_then_up_two_cta_scale_pipeline_tail(precision, discrete):
@@ -462,11 +487,11 @@ def test_gate_then_up_two_cta_scale_pipeline_tail(precision, discrete):
     assert_bitwise(saved, {name: tensor for name, tensor in expected.items() if tensor is not None}, precision)
 
     options, b, sb, sa, counts = problem
-    sf_vec = 16 if precision == "nvfp4" else 32
-    a_data = unpack_fp4(options["a_tensor"]) if precision == "nvfp4" else options["a_tensor"].float()
-    b_data = unpack_fp4(b) if precision == "nvfp4" else b.float()
-    a_deq = a_data * sa[0].float().repeat_interleave(sf_vec, dim=1)
-    b_deq = b_data * sb.float().repeat_interleave(sf_vec, dim=2)
+    sf_vec = 16 if precision.startswith("nvfp4") else 32
+    a_data = unpack_fp4(options["a_tensor"]) if precision.startswith("nvfp4") else options["a_tensor"].float()
+    b_data = unpack_fp4(b) if precision.startswith("nvfp4") else b.float()
+    a_deq = a_data * decode_scales(sa[0], options).repeat_interleave(sf_vec, dim=1)
+    b_deq = b_data * decode_scales(sb, options).repeat_interleave(sf_vec, dim=2)
     reference_d = torch.empty_like(actual["d_tensor"], dtype=torch.float32)
     start = 0
     for expert, count in enumerate(counts):
@@ -476,7 +501,7 @@ def test_gate_then_up_two_cta_scale_pipeline_tail(precision, discrete):
         reference_d[start:end] = (torch.nn.functional.silu(pre[:, :128]) * pre[:, 128:] * options["prob_tensor"][start:end, None]).float()
         torch.testing.assert_close(actual["c_tensor"][start:end].float(), pre.float(), rtol=0.01, atol=0.005)
         start = end
-    if precision == "nvfp4":
+    if precision.startswith("nvfp4"):
         torch.testing.assert_close(actual["d_tensor"].float(), reference_d, rtol=0.015, atol=0.005)
     else:
         m = reference_d.shape[0]
@@ -493,32 +518,55 @@ def test_gate_then_up_two_cta_scale_pipeline_tail(precision, discrete):
     assert_bitwise(snapshot_inputs(problem), original, "inputs preserved")
 
 
-def check_blockscaled_reference(problem, actual):
-    """Check canonical C and both live D quantization orientations independently."""
+def reference_activation(gate, up, options):
+    act_func = options.get("act_func", "swiglu")
+    if act_func == "geglu":
+        lo, hi = options.get("glu_clamp_min", -7.0), options.get("glu_clamp_max", 7.0)
+        if "glu_clamp_min" in options:
+            # Every explicit clamp probe must reach all three clipping paths.
+            assert (gate > hi).any() and (up < lo).any() and (up > hi).any()
+        gate = gate.clamp(max=hi)
+        up = up.clamp(lo, hi)
+        return gate * torch.sigmoid(options.get("geglu_alpha", 1.702) * gate) * (up + options.get("linear_offset", 1.0))
+    if act_func == "situglu":
+        beta1, beta2 = options.get("situ_beta1", 4.0), options.get("situ_beta2", 25.0)
+        return beta1 * torch.tanh(gate / beta1) * torch.sigmoid(gate) * beta2 * torch.tanh(up / beta2)
+    return torch.nn.functional.silu(gate) * up
+
+
+def check_glu_reference(problem, actual):
+    """Check canonical C and all live D outputs against independent PyTorch math."""
     options, b, sb, sa, counts = problem
     f = b.shape[1] // 2
     is_fp4 = b.dtype == torch.float4_e2m1fn_x2
     sf_vec = options["sf_vec_size"]
-    a_data = unpack_fp4(options["a_tensor"]) if is_fp4 else options["a_tensor"].float()
-    b_data = unpack_fp4(b) if is_fp4 else b.float()
-    k = a_data.shape[1]
-    a_deq = a_data * sa[0].float().repeat_interleave(sf_vec, dim=1)[:, :k]
-    b_deq = b_data * sb.float().repeat_interleave(sf_vec, dim=2)[:, :, :k]
+    a_deq = unpack_fp4(options["a_tensor"]) if is_fp4 else options["a_tensor"].float()
+    b_deq = unpack_fp4(b) if is_fp4 else b.float()
+    k = a_deq.shape[1]
+    if sa is not None:
+        a_deq = a_deq * decode_scales(sa[0], options).repeat_interleave(sf_vec, dim=1)[:, :k]
+        b_deq = b_deq * decode_scales(sb, options).repeat_interleave(sf_vec, dim=2)[:, :, :k]
     expected_d = torch.empty((a_deq.shape[0], f), dtype=torch.float32, device=b.device)
     start = 0
     for expert, count in enumerate(counts):
+        if not count:
+            continue
         end = start + count
+        # Avoid an ambient TF32 matmul mode; the GLU reference itself uses FP32.
         pre = (a_deq[start:end].double() @ b_deq[expert].double().t()) * options["alpha_tensor"][expert].double()
         if options["bias_tensor"] is not None:
             pre += options["bias_tensor"][:, expert].double()
-        out = torch.nn.functional.silu(pre[:, :f]) * pre[:, f:]
+        pre = pre.float()
+        out = reference_activation(pre[:, :f], pre[:, f:], options)
         if options["prob_tensor"] is not None:
             out *= options["prob_tensor"][start:end, None]
-        expected_d[start:end] = out.float()
+        expected_d[start:end] = out
         if actual["c_tensor"] is not None:
-            torch.testing.assert_close(actual["c_tensor"][start:end].float(), pre.float(), rtol=0.01, atol=0.005)
+            assert actual["c_tensor"].dtype == torch.bfloat16
+            torch.testing.assert_close(actual["c_tensor"][start:end].float(), pre, rtol=0.01, atol=0.005)
         start = end
-    if is_fp4:
+    if sa is None or is_fp4:
+        assert actual["d_tensor"].dtype == torch.bfloat16
         torch.testing.assert_close(actual["d_tensor"].float(), expected_d, rtol=0.015, atol=0.005)
     else:
         m = expected_d.shape[0]
@@ -532,6 +580,57 @@ def check_blockscaled_reference(problem, actual):
             torch.testing.assert_close(dequantized, expected_d, rtol=0.125, atol=0.002)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "precision,activation,discrete,generate_c,vector_f32",
+    [
+        pytest.param("bf16", "clamped", False, True, True, id="bf16-clamped-dense-packed"),
+        pytest.param("bf16", "geglu", True, False, False, id="bf16-geglu-default-discrete-no-bias-no-c"),
+        pytest.param("bf16", "situ", True, True, False, id="bf16-situ-default-discrete"),
+        pytest.param("bf16", "situ_custom", True, True, False, id="bf16-situ-custom-discrete"),
+        pytest.param("mxfp8", "clamped", False, True, True, id="mxfp8-clamped-dense"),
+        pytest.param("mxfp8", "situ", True, True, True, id="mxfp8-situ-default-discrete"),
+        pytest.param("mxfp8", "situ_custom", True, True, True, id="mxfp8-situ-custom-discrete"),
+        pytest.param("nvfp4", "clamped", True, True, True, id="nvfp4-clamped-discrete-no-prob"),
+        pytest.param("nvfp4", "situ", False, True, True, id="nvfp4-situ-default-dense"),
+        pytest.param("nvfp4", "situ_custom", False, True, True, id="nvfp4-situ-custom-dense"),
+    ],
+)
+def test_gate_then_up_parameterized_activations(precision, activation, discrete, generate_c, vector_f32):
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("gate_then_up geglu/situglu requires SM100/SM103")
+    problem = make_problem(f=128, counts=(256, 0, 256), precision=precision)
+    options = problem[0]
+    options.update(generate_c=generate_c, vector_f32=vector_f32, use_dynamic_sched=True)
+    options["act_func"] = "situglu" if activation.startswith("situ") else "geglu"
+    if activation == "situ_custom":
+        options.update(situ_beta1=2.5, situ_beta2=10.0)
+    if activation == "clamped":
+        options.update(geglu_alpha=1.0, glu_clamp_min=-3.0, glu_clamp_max=5.0, linear_offset=0.0)
+        if precision == "nvfp4":
+            options["prob_tensor"] = None
+    if not generate_c:
+        options["bias_tensor"] = None
+    else:
+        # Distinct branch probes force gate upper and both up clamps without
+        # relying on random tails. Bias and GEMM both vary by channel/expert.
+        probe = torch.tensor([[9.0, -8.0, 1.0, 3.0], [8.0, -7.0, 0.5, 2.0]], device="cuda", dtype=torch.bfloat16)
+        options["bias_tensor"].add_(probe.repeat(1, 32).flatten()[:, None])
+
+    geometry = dict(discrete=discrete, tile_m=128 if precision == "bf16" else 256)
+    actual = call_problem(problem, layout="gate_then_up", **geometry)
+    check_glu_reference(problem, actual)
+    expected = call_problem(problem, layout="interleaved_32", **geometry)
+    if generate_c:
+        expected["c_tensor"] = canonicalize_c(expected["c_tensor"])
+    else:
+        assert actual["c_tensor"] is None and expected["c_tensor"] is None
+    live = {name: tensor.clone() for name, tensor in actual.items() if tensor is not None}
+    assert_bitwise(live, {name: expected[name] for name in live}, "interleaved_32 parity")
+    replay = call_problem(problem, layout="gate_then_up", **geometry)
+    assert_bitwise({name: replay[name] for name in live}, live, "gate_then_up replay")
+
+
 def check_interleave128_case(precision, discrete, tile_m, cluster_n, f, k, generate_c=True, bias=True, prob=True):
     problem = make_problem(f=f, k=k, counts=(256, 0, 768), precision=precision)
     options = problem[0]
@@ -543,7 +642,7 @@ def check_interleave128_case(precision, discrete, tile_m, cluster_n, f, k, gener
     original = snapshot_inputs(problem)
     geometry = dict(discrete=discrete, tile_m=tile_m, cluster_n=cluster_n)
     actual = call_problem(problem, layout="gate_then_up", **geometry)
-    check_blockscaled_reference(problem, actual)
+    check_glu_reference(problem, actual)
     expected = call_problem(problem, layout="interleaved_32", **geometry)
     if generate_c:
         expected["c_tensor"] = canonicalize_c(expected["c_tensor"])
@@ -575,7 +674,78 @@ def test_gate_then_up_interleave128_boundaries(precision, discrete, tile_m, clus
 @pytest.mark.parametrize("tile_m,cluster_n,discrete", [(128, 1, False), (128, 2, True), (128, 4, False), (256, 1, True), (256, 2, False), (256, 4, True)])
 @pytest.mark.parametrize("generate_c,bias,prob", [(True, True, True), (False, False, False), (False, True, True)])
 def test_gate_then_up_interleave128_feature_matrix(precision, k, f, tile_m, cluster_n, discrete, generate_c, bias, prob):
+    if torch.cuda.get_device_capability() == (10, 7):
+        if not generate_c:
+            pytest.skip("SM107 explicitly rejects sample_c=None; the no-C specialization is SM100/103-only")
     check_interleave128_case(precision, discrete, tile_m, cluster_n, f, k, generate_c, bias, prob)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("precision,k,tile_m,cluster_n", [("mxfp8", 528, 128, 2), ("nvfp4", 544, 128, 2), ("nvfp4", 544, 256, 4), ("nvfp4_ue5m3", 544, 256, 4)])
+@pytest.mark.parametrize("layout", ["interleaved_32", "gate_then_up"])
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_discrete_single_n_tile_multicast_replay(precision, k, tile_m, cluster_n, layout, dynamic):
+    from cudnn import grouped_gemm_glu_wrapper_sm100
+
+    problem = make_problem(f=128, k=k, counts=(256, 0, 768), precision=precision)
+    options, b, sb, _, _ = problem
+    options["use_dynamic_sched"] = dynamic
+    # Static N has one output tile, but the cluster includes excess N CTAs.
+    # Keep source buffers alive across capture and all changed-input replays.
+    bias = options["bias_tensor"]
+    if layout == "interleaved_32":
+        order = torch.arange(256, device="cuda").view(2, 4, 32).permute(1, 0, 2).reshape(-1)
+        b = b.view(torch.uint8).index_select(1, order).view(b.dtype)
+        sb = sb.view(torch.uint8).index_select(1, order).view(sb.dtype)
+        bias = bias.t().index_select(1, order).t()
+    scales = pack_scales(sb)
+    kwargs = dict(
+        options,
+        bias_tensor=bias,
+        b_ptrs=torch.tensor([weight.data_ptr() for weight in b], dtype=torch.int64, device="cuda"),
+        sfb_ptrs=torch.tensor([scales.data_ptr() + i * scales.numel() // b.shape[0] for i in range(b.shape[0])], dtype=torch.int64, device="cuda"),
+        n=b.shape[1],
+        b_dtype=b.dtype,
+        glu_layout=layout,
+        mma_tiler_mn=(tile_m, 256),
+        cluster_shape_mn=(2 if tile_m == 256 else 1, cluster_n),
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        grouped_gemm_glu_wrapper_sm100(**kwargs)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph, stream=stream):
+            captured = grouped_gemm_glu_wrapper_sm100(**kwargs)
+        for iteration in range(3):
+            if iteration == 1:
+                options["a_tensor"].view(torch.uint8).zero_()
+            elif iteration == 2:
+                options["prob_tensor"].mul_(0.5)
+            reference = call_problem(problem, layout="gate_then_up", discrete=True, tile_m=tile_m, cluster_n=1)
+            check_glu_reference(problem, reference)
+            for _ in range(5):
+                graph.replay()
+                torch.cuda.synchronize()
+                actual = dict(captured)
+                if layout == "interleaved_32":
+                    actual["c_tensor"] = canonicalize_c(actual["c_tensor"])
+                check_glu_reference(problem, actual)
+                live = {name: actual[name] for name, tensor in reference.items() if tensor is not None}
+                assert_bitwise(live, {name: tensor for name, tensor in reference.items() if tensor is not None}, "excess N CTAs")
+    finally:
+        graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("precision", ["mxfp8", "nvfp4"])
+def test_rubin_no_c_is_explicitly_rejected(precision):
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("Rubin-only no-C admission contract")
+    with pytest.raises(NotImplementedError, match="sample_c=None"):
+        check_interleave128_case(precision, False, 256, 1, 128, 512, generate_c=False)
 
 
 def physical_outputs(outputs):
@@ -611,7 +781,7 @@ def test_gate_then_up_interleave128_warm_stress(monkeypatch, precision, tile_m):
     cluster_m = 2 if tile_m == 256 else 1
     kwargs = dict(options, b_tensor=b, sfb_tensor=pack_scales(sb), glu_layout="gate_then_up", mma_tiler_mn=(tile_m, 256), cluster_shape_mn=(cluster_m, 1))
     actual = call(**kwargs)
-    check_blockscaled_reference(problem, actual)
+    check_glu_reference(problem, actual)
     expected = call_problem(problem, layout="interleaved_32", tile_m=tile_m)
     expected["c_tensor"] = canonicalize_c(expected["c_tensor"])
     live_names = tuple(name for name, value in expected.items() if value is not None)

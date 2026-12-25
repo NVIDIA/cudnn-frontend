@@ -914,10 +914,13 @@ class PyGraph {
     serialize() const;
 
     void
-    deserialize(std::optional<std::intptr_t> handle_, py::object const& pyobj, bool const enforce_precompiled = false);
+    deserialize(std::optional<std::intptr_t> handle_,
+                py::object const& pyobj,
+                bool const enforce_precompiled = false,
+                bool const run_warmup          = true);
 
     void
-    deserialize(py::object const& pyobj, bool const enforce_precompiled = false);
+    deserialize(py::object const& pyobj, bool const enforce_precompiled = false, bool const run_warmup = true);
 
     int64_t
     get_execution_plan_count() const {

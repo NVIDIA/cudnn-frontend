@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -16,6 +17,7 @@ from typing import Any, Mapping, Optional
 import torch
 import torch.distributed as dist
 
+from ..._contracts import training_preflight
 from ..._config import ResolvedMoeEpConfig
 from ..._math import round_up
 from ..._types import MoeEpNativeWeightLayout
@@ -38,13 +40,13 @@ from .._workspace import (
 )
 from ._adapter import _typed_view
 from ._backward_compile import PreparedMxfp8BackwardKernel
+from ._combine_wgrad_compile import PreparedCombineWgrad, bind_combine_wgrad
 from ._compile import PreparedMxfp8Kernel
 from ._fingerprint import canonical_json_sha256, source_tree_sha256
 from ._overflow import apply_overflow_policy
 from ._training_stage import Mxfp8TrainingStager
 from ._wgrad_compile import PreparedMxfp8Wgrad
 
-_DATA_DTYPE = torch.float8_e4m3fn
 _SCALE_DTYPE = torch.float8_e8m0fnu
 
 _ROUTING_SYMMETRIC = frozenset({"topk_weights"})
@@ -112,6 +114,8 @@ def build_training_workspace_requirements(
     forward: PreparedMxfp8Kernel,
     backward: PreparedMxfp8BackwardKernel,
     wgrad: PreparedMxfp8Wgrad | None = None,
+    *,
+    combine: PreparedCombineWgrad | None = None,
 ) -> WorkspaceRequirements:
     """Build one deterministic root layout for private instance resources."""
 
@@ -251,6 +255,22 @@ def build_training_workspace_requirements(
                 alignment=128,
             )
         )
+    if combine is not None:
+        fused = combine.entry.fused
+        experts = backward_config.num_experts
+        symmetric_regions.extend(
+            (
+                BufferRegion("combine.landing", combine.landing_bytes, 128),
+                BufferRegion("combine.counter", fused.counter_words * torch.int64.itemsize, 128),
+            )
+        )
+        local_regions.extend(
+            (
+                BufferRegion("combine.aux", fused.aux_words * torch.int32.itemsize, 128),
+                BufferRegion("combine.workspace", fused.get_workspace_size(), 128),
+                BufferRegion("combine.ends2", experts * torch.int32.itemsize, 16),
+            )
+        )
     return WorkspaceRequirements(
         max_tokens_per_rank=forward_config.max_tokens_per_rank,
         symmetric_regions=tuple(symmetric_regions),
@@ -262,6 +282,8 @@ def _harmonize_symmetric_regions(
     requirements: WorkspaceRequirements,
     runtime: RuntimeHandle,
     device: torch.device,
+    *,
+    preflight=None,
 ) -> WorkspaceRequirements:
     """Make every peer-visible region size and offset identical on all ranks."""
 
@@ -269,26 +291,21 @@ def _harmonize_symmetric_regions(
         return requirements
 
     regions = requirements.symmetric_regions
-    count = torch.tensor([len(regions)], dtype=torch.int64, device=device)
-    minimum_count = count.clone()
-    maximum_count = count.clone()
+    with preflight("symmetric layout temporary buffers") if preflight is not None else nullcontext():
+        count = torch.tensor([len(regions)], dtype=torch.int64, device=device)
+        minimum_count = count.clone()
+        maximum_count = count.clone()
+        metadata = "\0".join(f"{region.name}:{region.alignment}" for region in regions).encode()
+        signature_value = int.from_bytes(hashlib.blake2b(metadata, digest_size=8).digest(), "little") & ((1 << 63) - 1)
+        signature = torch.tensor([signature_value], dtype=torch.int64, device=device)
+        minimum_signature = signature.clone()
+        maximum_signature = signature.clone()
+        maximum_sizes = torch.tensor([region.nbytes for region in regions], dtype=torch.int64, device=device)
     dist.all_reduce(minimum_count, op=dist.ReduceOp.MIN, group=runtime.group)
     dist.all_reduce(maximum_count, op=dist.ReduceOp.MAX, group=runtime.group)
     if int(minimum_count.item()) != int(maximum_count.item()):
         raise RuntimeError("symmetric workspace region counts differ across EP ranks: " f"min={int(minimum_count.item())}, max={int(maximum_count.item())}")
 
-    metadata = "\0".join(f"{region.name}:{region.alignment}" for region in regions).encode()
-    signature_value = int.from_bytes(
-        hashlib.blake2b(metadata, digest_size=8).digest(),
-        "little",
-    ) & ((1 << 63) - 1)
-    signature = torch.tensor(
-        [signature_value],
-        dtype=torch.int64,
-        device=device,
-    )
-    minimum_signature = signature.clone()
-    maximum_signature = signature.clone()
     dist.all_reduce(
         minimum_signature,
         op=dist.ReduceOp.MIN,
@@ -308,12 +325,6 @@ def _harmonize_symmetric_regions(
             f"{tuple((region.name, region.alignment) for region in regions)}"
         )
 
-    local_sizes = torch.tensor(
-        [region.nbytes for region in regions],
-        dtype=torch.int64,
-        device=device,
-    )
-    maximum_sizes = local_sizes.clone()
     dist.all_reduce(maximum_sizes, op=dist.ReduceOp.MAX, group=runtime.group)
     harmonized_sizes = tuple(int(value) for value in maximum_sizes.cpu().tolist())
     changes = tuple(
@@ -436,15 +447,19 @@ def _verify_training_abi_across_ranks(
     facts: dict[str, object],
     runtime: RuntimeHandle,
     device: torch.device,
+    *,
+    preflight=None,
 ) -> str:
     """Collectively reject rank-divergent training ABI before allocation."""
 
-    digest = canonical_json_sha256(facts)
+    with preflight("training ABI digest") if preflight is not None else nullcontext():
+        digest = canonical_json_sha256(facts)
     if runtime.world_size <= 1:
         return digest
     digest_value = int(digest[:16], 16) & ((1 << 63) - 1)
-    minimum = torch.tensor([digest_value], dtype=torch.int64, device=device)
-    maximum = minimum.clone()
+    with preflight("training ABI reduction buffers") if preflight is not None else nullcontext():
+        minimum = torch.tensor([digest_value], dtype=torch.int64, device=device)
+        maximum = minimum.clone()
     dist.all_reduce(minimum, op=dist.ReduceOp.MIN, group=runtime.group)
     dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=runtime.group)
     if int(minimum.item()) == int(maximum.item()):
@@ -496,12 +511,18 @@ class _Mxfp8TrainingState:
         local_provider: Optional[LocalMemoryProvider] = None,
         wgrad: PreparedMxfp8Wgrad | None = None,
         wgrad_unavailable_reason: str | None = None,
+        combine: PreparedCombineWgrad | None = None,
+        combine_callable: Any = None,
     ) -> None:
         self.resolved_config = config
         self.device = torch.device(device)
         self.forward_prepared = forward
         self.backward_prepared = backward
         self.wgrad_prepared = wgrad
+        self.combine_prepared = combine
+        self.combine_callable = combine_callable
+        self.combine_buffers = None
+        self._public_requirements = None
         self.wgrad_unavailable_reason = None if wgrad is not None else (wgrad_unavailable_reason or "MoeEp training WGrad was not prepared")
         if forward.config.weight_storage_mode != backward.config.weight_storage_mode:
             raise ValueError(
@@ -524,6 +545,7 @@ class _Mxfp8TrainingState:
             forward,
             backward,
             wgrad,
+            combine=combine,
         )
         self._runtime_manager = runtime_manager or get_runtime_manager()
         self._symmetric_provider = symmetric_provider
@@ -556,6 +578,11 @@ class _Mxfp8TrainingState:
                 runtime_ref_count=self._runtime_manager.ref_count,
             )
             self._runtime = runtime
+            combined = self.combine_prepared
+
+            def preflight(stage):
+                return training_preflight(self.resolved_config, device=self.device, stage=stage) if combined is not None else nullcontext()
+
             try:
                 layout_watchdog = _RuntimeWatchdog("training-state.symmetric-layout-harmonize")
                 layout_watchdog.start()
@@ -565,6 +592,7 @@ class _Mxfp8TrainingState:
                         self.requirements,
                         runtime,
                         self.device,
+                        preflight=preflight if combined is not None else None,
                     )
                 finally:
                     layout_watchdog.close()
@@ -574,17 +602,21 @@ class _Mxfp8TrainingState:
                     abi_watchdog.start()
                     _runtime_debug("training-state.abi-handshake.begin")
                     try:
-                        abi_facts = _build_training_abi_facts(
-                            self.resolved_config,
-                            self.forward_prepared,
-                            self.backward_prepared,
-                            self.requirements,
-                            wgrad=self.wgrad_prepared,
-                        )
+                        with preflight("training ABI facts"):
+                            abi_facts = _build_training_abi_facts(
+                                self.resolved_config,
+                                self.forward_prepared,
+                                self.backward_prepared,
+                                self.requirements,
+                                wgrad=self.wgrad_prepared,
+                            )
+                            if combined is not None:
+                                abi_facts["combine_wgrad"] = combined.abi()
                         abi_fingerprint = _verify_training_abi_across_ranks(
                             abi_facts,
                             runtime,
                             self.device,
+                            preflight=preflight if combined is not None else None,
                         )
                     finally:
                         abi_watchdog.close()
@@ -593,12 +625,13 @@ class _Mxfp8TrainingState:
                         fingerprint=abi_fingerprint,
                     )
                 _runtime_debug("training-state.workspace-create.begin")
-                workspace = WorkspaceOwner(
-                    self.requirements,
-                    runtime,
-                    symmetric_provider=self._symmetric_provider,
-                    local_provider=self._local_provider,
-                )
+                with preflight("training workspace layout"):
+                    workspace = WorkspaceOwner(
+                        self.requirements,
+                        runtime,
+                        symmetric_provider=self._symmetric_provider,
+                        local_provider=self._local_provider,
+                    )
                 _runtime_debug(
                     "training-state.workspace-create.end",
                     local_bytes=workspace.local_layout.total_bytes,
@@ -608,7 +641,14 @@ class _Mxfp8TrainingState:
                 allocation_watchdog = _RuntimeWatchdog("training-state.workspace-allocate")
                 allocation_watchdog.start()
                 try:
-                    workspace.ensure_allocated()
+                    if combined is None:
+                        workspace.ensure_allocated()
+                    else:
+                        workspace.allocate_collectively(preflight)
+                        with preflight("Combine–WGrad workspace bindings"):
+                            flat = workspace.views(0)
+                            backward = self._phase_workspace(flat, self.backward_prepared.workspace_requirements, phase="backward")
+                            self.combine_buffers = bind_combine_wgrad(combined, flat, backward)
                 finally:
                     allocation_watchdog.close()
                 _runtime_debug("training-state.workspace-allocate.end")
@@ -634,6 +674,7 @@ class _Mxfp8TrainingState:
                         barrier_watchdog.close()
                     _runtime_debug("training-state.rank-barrier.end")
             except Exception:
+                self.combine_buffers = None
                 if self._workspace is not None:
                     self._workspace.close()
                     self._workspace = None
@@ -776,7 +817,7 @@ class _Mxfp8TrainingState:
             return (
                 _typed_view(
                     workspace.symmetric["activation_data"],
-                    _DATA_DTYPE,
+                    public.data_path.operand_format._mxfp8_dtype,
                     (capacity, hidden),
                 ),
                 _typed_view(
@@ -808,6 +849,8 @@ class _Mxfp8TrainingState:
     ]:
         """Return exact caller-owned output contracts without buffer objects."""
 
+        if self._public_requirements is not None:
+            return self._public_requirements
         public = self.resolved_config.public_config
         model = public.model
         capacity = int(public.parallel.max_tokens_per_rank)
@@ -838,7 +881,7 @@ class _Mxfp8TrainingState:
             "fc1_a": (
                 (pool_rows, model.hidden_size),
                 (model.hidden_size, 1),
-                _DATA_DTYPE,
+                public.data_path.operand_format._mxfp8_dtype,
                 128,
             ),
             "fc1_sfa": (
@@ -874,7 +917,7 @@ class _Mxfp8TrainingState:
             "fc1_b": (
                 backward_shapes["fc1_col_output"],
                 (2 * model.intermediate_size, 1),
-                _DATA_DTYPE,
+                public.data_path.operand_format._mxfp8_dtype,
                 128,
             ),
             "fc1_sfb": (
@@ -886,7 +929,7 @@ class _Mxfp8TrainingState:
             "fc2_a": (
                 backward_shapes["fc1_recompute"],
                 (backward_shapes["fc1_recompute"][1], 1),
-                _DATA_DTYPE,
+                public.data_path.operand_format._mxfp8_dtype,
                 128,
             ),
             "fc2_sfa": (
@@ -898,7 +941,7 @@ class _Mxfp8TrainingState:
             "fc2_b": (
                 backward_shapes["grad_y2"],
                 (1, pool_rows),
-                _DATA_DTYPE,
+                public.data_path.operand_format._mxfp8_dtype,
                 128,
             ),
             "fc2_sfb": (
@@ -908,7 +951,8 @@ class _Mxfp8TrainingState:
                 128,
             ),
         }
-        return MappingProxyType(requirements)
+        self._public_requirements = MappingProxyType(requirements)
+        return self._public_requirements
 
     def views(
         self,
@@ -962,6 +1006,7 @@ class _Mxfp8TrainingState:
         with self._lock:
             if self._closed:
                 return
+            self.combine_buffers = None
             if self._workspace is not None:
                 self._workspace.close()
                 self._workspace = None
@@ -1007,7 +1052,7 @@ class _Mxfp8TrainingState:
             flag,
             drop_on_overflow=(self.resolved_config.public_config.parallel.drop_on_overflow),
             overflow_ok=overflow_ok,
-            message=(f"Rubin MegaMoE receive route-pool overflow; the {phase} " "outputs are invalid"),
+            message=(f"MegaMoE receive route-pool overflow; the {phase} " "outputs are invalid"),
         )
         _runtime_debug("training-overflow.end", phase=phase)
         return flag

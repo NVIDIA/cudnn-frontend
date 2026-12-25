@@ -536,10 +536,19 @@ def test_counter_clustered_exhaustion_stress(monkeypatch, precision, config):
 # ---------------------------------------------------------------------------
 
 
+# The wide kernel's 256 x 512 tile per CTA pair; its dW bytes are the stock 256 x 256 kernel's.
+WIDE_CONFIG = ((256, 512), (2, 1))
+
+
 def _bf16_kernel(config, *, counter=True, **options):
     from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
 
     tile, cluster = config
+    if config == WIDE_CONFIG:
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+            pytest.skip("The wide BF16 wgrad is SM100/SM103/SM107 only")
+        return MoEGroupedGemmWgradWideBF16Kernel(expert_cnt=len(BF16_GROUPS), atomic_counter_claim=counter, **options)
     return MoEGroupedGemmWgradBF16Kernel(
         use_2cta_instrs=tile[0] == 256,
         mma_tiler_mn=tile,
@@ -574,7 +583,7 @@ def _compile_bf16_kernel(kernel, problem, workspace, clusters, scheduler_counter
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("config", L0_CONFIGS, ids=_config_id)
+@pytest.mark.parametrize("config", L0_CONFIGS + [WIDE_CONFIG], ids=_config_id)
 def test_caller_scheduler_counter_bf16(config):
     """With a caller's scheduler_counter the clusters claim from it and the helper kernel never resets it: a launch
     claims the tiles from the counter's value to the end of the tile list, and each cluster takes one final empty
@@ -584,7 +593,7 @@ def test_caller_scheduler_counter_bf16(config):
     from cuda.bindings import driver as cuda
 
     problem = _problem("bf16")
-    expected = snapshot({"wgrad": _bf16_wrapper(problem, config, counter=False)})
+    expected = snapshot({"wgrad": _bf16_wrapper(problem, ((256, 256), (2, 1)) if config == WIDE_CONFIG else config, counter=False)})
     _, (cluster_m, cluster_n) = config
     clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster_m * cluster_n)
     tiles = _cluster_tiles(config, len(BF16_GROUPS), M, N)
@@ -639,6 +648,50 @@ def test_caller_scheduler_counter_bf16(config):
     assert_bitwise({"wgrad": merged}, expected, "two launches sharing a caller counter vs CLC")
     for workspace in workspaces:
         assert torch.equal(workspace, poison), "the workspace counter was written"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("use_pdl", [False, True], ids=["no_pdl", "pdl"])
+def test_wide_caller_scheduler_counter_launches_one_kernel(use_pdl):
+    """The wide kernel's helper only resets the workspace counter, so with a caller's scheduler_counter it is not
+    launched: one kernel per call. The launch still claims from the value the stream left in the counter, with or
+    without PDL."""
+    import cutlass
+    from cuda.bindings import driver as cuda
+
+    problem = _problem("bf16")
+    expected = snapshot({"wgrad": _bf16_wrapper(problem, ((256, 256), (2, 1)), counter=False)})
+    clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(2)
+    expert_tiles = _cluster_tiles(WIDE_CONFIG, 1, M, N)
+    kernel = _bf16_kernel(WIDE_CONFIG, use_pdl=use_pdl)
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+    workspace = torch.zeros(kernel.get_workspace_bytes(), dtype=torch.uint8, device="cuda")
+    compiled = _compile_bf16_kernel(kernel, problem, workspace, clusters, counter)
+    output = torch.full_like(problem["output"], float("nan"))
+
+    def launch(stream):
+        compiled(problem["a"], problem["b"], output, problem["offsets"], workspace, cuda.CUstream(stream.cuda_stream), None, counter)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph, stream=stream):
+        launch(stream)
+    raw = cuda.CUgraph(graph.raw_cuda_graph())
+    error, _, count = cuda.cuGraphGetNodes(raw, 0)
+    assert error == cuda.CUresult.CUDA_SUCCESS
+    error, nodes, count = cuda.cuGraphGetNodes(raw, count)
+    kinds = [cuda.cuGraphNodeGetType(node)[1].name for node in nodes[:count]]
+    assert kinds == ["CU_GRAPH_NODE_TYPE_KERNEL"], kinds
+    graph.reset()
+
+    # The fill runs on the launch stream just before the kernel: experts 0 and 1 stay unwritten.
+    current = torch.cuda.current_stream()
+    counter.fill_(2 * expert_tiles)
+    launch(current)
+    torch.cuda.synchronize()
+    assert torch.isnan(output[:2]).all(), "tiles in front of the caller counter's value were written"
+    assert_bitwise({"wgrad": output[2:]}, {"wgrad": expected["wgrad"][2:]}, "caller counter from expert 2 vs CLC")
 
 
 @pytest.mark.L0
@@ -738,13 +791,14 @@ def test_atomic_counter_claim_api_surface():
     wrapper = inspect.signature(cudnn.grouped_gemm_wgrad_wrapper_sm100).parameters["atomic_counter_claim"]
     assert wrapper.kind is inspect.Parameter.KEYWORD_ONLY and wrapper.default is False
     init = list(inspect.signature(cudnn.GroupedGemmWgradSm100.__init__).parameters.values())
-    # Appended after input_order, so earlier positional calls keep their meaning; only the PDL options follow it.
+    # Appended after input_order, so earlier positional calls keep their meaning; only the PDL options and the streaming
+    # signal follow it.
     names = [p.name for p in init]
     at = names.index("atomic_counter_claim")
-    after = ["use_pdl", "launch_pdl_dependents_at_entry", "pdl_mode", "sample_scheduler_counter"]
+    after = ["use_pdl", "launch_pdl_dependents_at_entry", "pdl_mode", "sample_scheduler_counter", "streaming_signal_rows", "producer_is_pdl_primary"]
     assert names[at - 1] == "input_order" and names[at + 1 :] == after
     assert all(p.default is False for p in init[at : at + 3])
-    assert init[at + 3].default == "wait_at_start" and init[at + 4].default is None
+    assert init[at + 3].default == "wait_at_start" and init[at + 4].default is None and init[at + 5].default == 0 and init[at + 6].default is False
     counter = inspect.signature(cudnn.grouped_gemm_wgrad_wrapper_sm100).parameters["scheduler_counter_tensor"]
     assert counter.kind is inspect.Parameter.KEYWORD_ONLY and counter.default is None
     size = inspect.signature(cudnn.get_grouped_gemm_wgrad_workspace_size_sm100).parameters["atomic_counter_claim"]
@@ -805,12 +859,13 @@ def test_atomic_counter_claim_rejections(precision):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("config", [((128, 128), (1, 1)), WIDE_CONFIG], ids=_config_id)
 @pytest.mark.parametrize(
     "counter, dtype, shape",
     [(False, torch.int32, (1,)), (True, torch.int64, (1,)), (True, torch.int32, (0,)), (True, torch.int32, (2,)), (True, torch.int32, None)],
     ids=["without_claim", "int64", "empty", "two_elements", "dynamic_shape"],
 )
-def test_scheduler_counter_rejections(counter, dtype, shape):
+def test_scheduler_counter_rejections(config, counter, dtype, shape):
     """A caller's scheduler_counter needs atomic_counter_claim, int32 and a static shape of one element (every claim adds
     to it); the kernel refuses it when it traces."""
     import cutlass
@@ -824,7 +879,7 @@ def test_scheduler_counter_rejections(counter, dtype, shape):
     else:
         scheduler_counter = torch.zeros(shape, dtype=dtype, device="cuda")
     with pytest.raises(ValueError, match="scheduler_counter"):
-        _compile_bf16_kernel(_bf16_kernel(((128, 128), (1, 1)), counter=counter), problem, workspace, 1, scheduler_counter)
+        _compile_bf16_kernel(_bf16_kernel(config, counter=counter), problem, workspace, 1, scheduler_counter)
 
 
 @pytest.mark.L0
@@ -1053,13 +1108,13 @@ def _counter_op(problem, counter, output_mode="dense", **options):
     kwargs = dict(
         sample_a=problem["a"],
         sample_b=problem["b"],
-        sample_sfa=problem["sfa"],
-        sample_sfb=problem["sfb"],
+        sample_sfa=problem.get("sfa"),
+        sample_sfb=problem.get("sfb"),
         sample_offsets=problem["offsets"],
         acc_dtype=torch.float32,
         mma_tiler_mn=SPLIT_TILE,
         cluster_shape_mn=SPLIT_CLUSTER,
-        sf_vec_size=32,
+        sf_vec_size=32 if "sfa" in problem else 16,
         atomic_counter_claim=True,
         sample_scheduler_counter=counter,
         **options,
@@ -1075,21 +1130,54 @@ def _counter_op(problem, counter, output_mode="dense", **options):
     return op
 
 
+COUNTER_API_CASES = [("mxfp8", "dense"), ("mxfp8", "discrete"), ("bf16", "dense"), ("bf16", "discrete"), ("bf16_wide", "dense")]
+
+
 @pytest.mark.L0
-@pytest.mark.parametrize("output_mode", ["dense", "discrete"])
-def test_scheduler_counter_class_api_and_wrapper(output_mode):
-    """The class API and the wrapper take the caller's counter. Two class-API objects (in the wait_then_trigger /
-    trigger_then_wait_at_exit pair for dense output) split one tile list, eager and from a CUDA graph; a second call on
-    the same counter without zeroing it runs no tile, so no launch resets it. The presence of the counter must match
-    construction."""
-    problem = split_problem()
+@pytest.mark.parametrize("precision,output_mode", COUNTER_API_CASES, ids=[f"{p}-{o}" for p, o in COUNTER_API_CASES])
+def test_scheduler_counter_class_api_and_wrapper(monkeypatch, precision, output_mode):
+    """The class API and the wrapper take the caller's counter, MXFP8 and BF16 (the stock kernel, and the wide one forced
+    on this shape). Two class-API objects (in the wait_then_trigger / trigger_then_wait_at_exit pair for dense output)
+    split one tile list, eager and from a CUDA graph; a second call on the same counter without zeroing it runs no tile,
+    so no launch resets it. The presence of the counter must match construction."""
+    from cudnn.gemm.cutedsl.grouped.wgrad import _bf16_api
+
+    kernels = []
+    if precision == "mxfp8":
+        problem = split_problem()
+    else:
+        from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+        from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
+
+        if precision == "bf16_wide":
+            if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+                pytest.skip("The wide BF16 wgrad is SM100/SM103/SM107 only")
+            monkeypatch.setattr(_bf16_api.GroupedGemmWgradBf16API, "_WIDE_MIN_TILES_PER_CLUSTER", 0)
+        else:
+            monkeypatch.setattr(_bf16_api.GroupedGemmWgradBf16API, "_use_wide_tiles", False)
+        monkeypatch.setattr(wgrad_api, "_wgrad_wrapper_memo", {})
+        monkeypatch.setattr(wgrad_api, "_cache_of_GroupedGemmWgradSm100Objects", {})
+        compile_kernel = _bf16_api.cute.compile
+
+        def record(kernel, *args, **kwargs):
+            owner = getattr(kernel, "__self__", kernel)  # the DSL also compiles bound methods
+            if isinstance(owner, (MoEGroupedGemmWgradBF16Kernel, MoEGroupedGemmWgradWideBF16Kernel)) and all(owner is not k for k in kernels):
+                kernels.append(owner)
+            return compile_kernel(kernel, *args, **kwargs)
+
+        monkeypatch.setattr(_bf16_api.cute, "compile", record)
+        problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=SPLIT_GROUPS, m=SPLIT_M, n=SPLIT_N)
+    sf = dict(sf_vec_size=32) if precision == "mxfp8" else {}
     discrete = output_mode == "discrete"
     expected = torch.full_like(problem["output"], float("nan"))
     plain = _counter_op(problem, None, output_mode)
     _class_execute_out = dict(wgrad_ptrs=_expert_ptrs(expected)) if discrete else dict(wgrad_tensor=expected)
-    plain.execute(problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], **_class_execute_out)
+    plain.execute(problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], **_class_execute_out)
     torch.cuda.synchronize()
-    check_ref_grouped_gemm_wgrad(expected, problem["reference"])
+    if precision == "mxfp8":
+        check_ref_grouped_gemm_wgrad(expected, problem["reference"])
+    else:
+        assert_grouped_gemm_wgrad_close(expected, grouped_gemm_wgrad_bf16_reference(problem))
 
     counter = torch.zeros(1, dtype=torch.int32, device="cuda")
     pdl = {} if discrete else dict(use_pdl=True)
@@ -1099,7 +1187,7 @@ def test_scheduler_counter_class_api_and_wrapper(output_mode):
     target = dict(wgrad_ptrs=_expert_ptrs(out)) if discrete else dict(wgrad_tensor=out)
 
     def run(op):
-        op.execute(problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], **target, scheduler_counter_tensor=counter)
+        op.execute(problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], **target, scheduler_counter_tensor=counter)
 
     def chain():
         counter.zero_()
@@ -1130,20 +1218,20 @@ def test_scheduler_counter_class_api_and_wrapper(output_mode):
     assert bool(out.isnan().all()), "a launch reset the caller's counter"
 
     with pytest.raises(ValueError, match="presence must match"):
-        first.execute(problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], **target)
+        first.execute(problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], **target)
     with pytest.raises(ValueError, match="presence must match"):
-        plain.execute(problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], **target, scheduler_counter_tensor=counter)
+        plain.execute(problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], **target, scheduler_counter_tensor=counter)
     with pytest.raises(ValueError, match="CUDA int32"):
         run_bad = counter.to(torch.int64)
-        first.execute(problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], **target, scheduler_counter_tensor=run_bad)
+        first.execute(problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], **target, scheduler_counter_tensor=run_bad)
 
     # The wrapper: the counter goes into its cache key; it is used, not reset.
     def wrapper(c):
         cudnn.grouped_gemm_wgrad_wrapper_sm100(
             a_tensor=problem["a"],
             b_tensor=problem["b"],
-            sfa_tensor=problem["sfa"],
-            sfb_tensor=problem["sfb"],
+            sfa_tensor=problem.get("sfa"),
+            sfb_tensor=problem.get("sfb"),
             offsets_tensor=problem["offsets"],
             output_mode=output_mode,
             wgrad_tensor=None if discrete else out,
@@ -1152,7 +1240,7 @@ def test_scheduler_counter_class_api_and_wrapper(output_mode):
             wgrad_dtype=out.dtype,
             mma_tiler_mn=SPLIT_TILE,
             cluster_shape_mn=SPLIT_CLUSTER,
-            sf_vec_size=32,
+            **sf,
             atomic_counter_claim=True,
             scheduler_counter_tensor=c,
         )
@@ -1168,5 +1256,11 @@ def test_scheduler_counter_class_api_and_wrapper(output_mode):
     assert bool(out.isnan().all()), "the wrapper reset the caller's counter"
     with pytest.raises(ValueError, match="requires atomic_counter_claim"):
         cudnn.grouped_gemm_wgrad_wrapper_sm100(
-            problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], wgrad_tensor=out, sf_vec_size=32, scheduler_counter_tensor=counter
+            problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], wgrad_tensor=out, **sf, scheduler_counter_tensor=counter
         )
+    if precision != "mxfp8":
+        # Every BF16 object above compiled the kernel the precision names, in the mode it was built with.
+        kernel_class = MoEGroupedGemmWgradWideBF16Kernel if precision == "bf16_wide" else MoEGroupedGemmWgradBF16Kernel
+        assert [type(k) for k in kernels] == [kernel_class] * 4
+        modes = ["wait_at_start"] * 4 if discrete else ["wait_at_start", "wait_then_trigger", "trigger_then_wait_at_exit", "wait_at_start"]
+        assert [k.pdl_mode for k in kernels] == modes

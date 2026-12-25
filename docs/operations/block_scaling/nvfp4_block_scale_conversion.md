@@ -64,7 +64,7 @@ Both kernels in this package were authored for cuDNN Frontend from the public
 NVFP4 arithmetic and `F8_128x4` layout contract; they do not embed code copied
 from another framework's quantizer.
 
-For the rows of a decode step -- 1 .. 1024 rows per call, bf16 in, inside a chain
+For the rows of a decode step or of a prompt -- 1 .. 8192 rows per call, bf16 in, inside a chain
 of dependent launches, with the block scale formed under the global scale before
 any element is multiplied -- use
 [`cudnn.RowQuantizeFp4Decode`](/operations/BlockScaling/row_quantize_fp4_decode):

@@ -30,7 +30,7 @@ from sdpa.fp16_ref import _ScoreMask, _kv_reduce, _pv, _qk, _score_blocks
 from sdpa.mxfp8_quant import e8m0_ceil, e8m0_to_float, exp2_rcp, quantize_blocks, quantize_to_mxfp8
 from sdpa.mxfp8_ref import _dequant, compute_ref, compute_ref_backward
 
-pytestmark = pytest.mark.L0
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 _E4M3 = torch.float8_e4m3fn
 _E4M3_MAX = 448.0

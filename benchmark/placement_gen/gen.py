@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import ast
 import collections
+import dataclasses
 import json
 import math
 import sys
@@ -113,6 +114,12 @@ def _facts_inference_context(c, s):
         has_paged_kv=True,
         page_size=page,
         k_t=SimpleNamespace(get_stride=lambda: (page * d_qk * c["hkv"], page * d_qk, d_qk, 1)),
+        # THD O at int64 element offsets over a (B, S, H, D) buffer: the ragged origin the SM80 split combine places rows by.
+        o_t=SimpleNamespace(
+            get_stride=lambda: (c["q"] * c["hq"] * d_v, d_v, c["hq"] * d_v, 1),
+            get_ragged_offset_multiplier=lambda: 1,
+            ragged_offset=SimpleNamespace(get_data_type=lambda: cudnn.data_type.INT64),
+        ),
         padded=True,
         thd=True,
         max_total_seq_len_q=int(q_lens.sum()) if c.get("total_q", "exact") == "exact" else None,
@@ -122,6 +129,15 @@ def _facts_inference_context(c, s):
         has_dropout=False,
         right_band_widening=False,
     )
+
+
+def _facts_inference_serving(c, s):
+    """Inference harness cells of both phases in one study: a paged context cell is THD Q (:func:`_facts_inference_context`), any
+    other the padded Q its phase builds (:func:`_facts_inference`). A paged class answers both Q layouts, so a study that fits it
+    times both."""
+    if c.get("phase") == "context" and c.get("layout", s.get("layout")) == "paged":
+        return _facts_inference_context(c, s)
+    return _facts_inference(c, s)
 
 
 def _facts_training(c, s):
@@ -165,7 +181,59 @@ def _facts_recorded(c, s):
     return SdpaGraphFacts(**kw)
 
 
-ADAPTERS = {"inference": _facts_inference, "inference_context": _facts_inference_context, "training": _facts_training, "recorded": _facts_recorded}
+ADAPTERS = {
+    "inference": _facts_inference,
+    "inference_context": _facts_inference_context,
+    "inference_serving": _facts_inference_serving,
+    "training": _facts_training,
+    "recorded": _facts_recorded,
+}
+
+
+def harness_operands(f):
+    """The Q / K / V / O operands and sequence-length tensors the harnesses declare: BSHD-physical (THD token-major) Q / O,
+    K / V likewise or, paged, the head-major page pool of ``paged_pool_counts`` pages (1 where no count was recorded). K / V
+    carry ``kv_dtype`` when it is set (FP8-KV); O carries ``dtype_o`` except on the per-tensor FP8 backward, where O is a
+    payload in Q's dtype and ``dtype_o`` names the gradients. Placement and admissibility read their geometry and dtype.
+    Captured FP8 graphs record no operands, so they get these too."""
+    from types import SimpleNamespace
+
+    def tensor(dims, strides, dtype=f.dtype):
+        return SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
+
+    kv_dtype = f.kv_dtype or f.dtype
+
+    def bshd(h, s, d, dtype=f.dtype):
+        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1), dtype)
+
+    o_dtype = f.dtype if f.is_fp8 and f.is_backward else (f.dtype_o or f.dtype)
+    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk), o_t=bshd(f.h_q, f.s_q, f.d_v, o_dtype))
+    if f.has_paged_kv:
+        page = f.page_size
+        for name, d, pages in (("k_t", f.d_qk, f.paged_pool_counts[0]), ("v_t", f.d_v, f.paged_pool_counts[1])):
+            stride = f.k_t.get_stride() if f.k_t is not None and name == "k_t" else (page * d * f.h_kv, page * d, d, 1)
+            kw[name] = tensor((pages or 1, f.h_kv, page, d), tuple(stride), kv_dtype)
+        kw.update(paged_k_table_t=SimpleNamespace(), paged_v_table_t=SimpleNamespace(), seq_kv_t=SimpleNamespace())
+    else:
+        kw.update(k_t=bshd(f.h_kv, f.s_kv, f.d_qk, kv_dtype), v_t=bshd(f.h_kv, f.s_kv, f.d_v, kv_dtype))
+    if f.thd or f.padded:
+        kw.update(seq_q_t=SimpleNamespace(), seq_kv_t=SimpleNamespace())
+    return dataclasses.replace(f, **kw)
+
+
+def study_adapter(s):
+    """The study's case -> facts adapter. ``"operands": "harness"`` adds what the harness graph declares beyond the case fields: its
+    operands (:func:`harness_operands`), the part's SM count and K / V in Q's dtype. Classes keyed on the row's own plan need them, since
+    the plan's admission reads them."""
+    adapter = ADAPTERS[s["adapter"]]
+    if s.get("operands") != "harness":
+        return adapter
+
+    def to_facts(c, st):
+        f = adapter(c, st)
+        return harness_operands(dataclasses.replace(f, device_sm_count=st.get("device_sm_count"), kv_dtype=f.kv_dtype or f.dtype))
+
+    return to_facts
 
 
 def load(paths):
@@ -221,7 +289,7 @@ def _ran_frost(plan):
 def _cells(paths, s):
     """Per class key, the cells with all three legs timed: facts, backend / FROST / measured-default ms, and whether the default
     ran FROST."""
-    to_facts = ADAPTERS[s["adapter"]]
+    to_facts = study_adapter(s)
     by = collections.defaultdict(list)
     for d in load(paths):
         if "cudnn_auto" not in d:
@@ -385,7 +453,7 @@ def main():
     s = json.load(open(args.study))
     if args.constrained or args.score:
         return constrained_main(args, s)
-    to_facts = ADAPTERS[s["adapter"]]
+    to_facts = study_adapter(s)
     train, hold = load(s["train"]), load(s["holdout"])
 
     by = collections.defaultdict(list)

@@ -55,6 +55,9 @@ from ..moe_kernel_helpers import (
     can_implement_bf16_grouped_gemm,
     compute_grid,
 )
+from ..moe_streaming_input_block_tile_scheduler import MoEInputBlockSignalSchedulerParams, StreamingInputSignalMixin
+from cudnn.frost.tile_dsl.consume import release_zero
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 
 def atomic_add_bf16x2(ptr, val_fp32_lo, val_fp32_hi, *, loc=None, ip=None):
@@ -72,12 +75,15 @@ def atomic_add_bf16x2(ptr, val_fp32_lo, val_fp32_hi, *, loc=None, ip=None):
     )
 
 
-class MoEGroupedGemmDgluDbiasBf16Kernel:
+class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
     """Plain BF16 grouped GEMM kernel with MoE scheduling and dGLU backward fusion.
 
     The kernel is organized as persistent scheduler, A/B TMA load, MMA, C-load,
     and epilogue warps. The epilogue computes dSwiGLU or dGeGLU gradients,
     reduces dprob, optionally reduces dbias, and writes D.
+
+    :param streaming_signal_capacity, use_pdl, launch_pdl_dependents_at_entry, producer_is_pdl_primary: a streaming input producer of A (the
+        dispatched output gradient); see docs/operations/moe/streaming_signal_contract.md (section 4a).
     """
 
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
@@ -121,7 +127,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             fix_pad_size=MoEGroupedGemmDgluDbiasBf16Kernel.FIX_PAD_SIZE,
             n_align=32,
             tile_n_align=32,
-        ) and act_func in ["dswiglu", "dgeglu"]
+        ) and act_func in ("dswiglu", "dgeglu", "dsituglu")
 
     def __init__(
         self,
@@ -140,6 +146,14 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         round_dgrad_to_input_dtype: bool = False,
         glu_layout: str = "interleaved_32",
         deterministic: bool = False,
+        streaming_signal_capacity: Optional[int] = None,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
+        producer_is_pdl_primary: bool = False,
+        situ_beta1: float = 4.0,
+        situ_beta2: float = 25.0,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
         # Validate FIX_PAD_SIZE compatibility with tile size
         mma_tile_m = mma_tiler_mn[0]
@@ -151,8 +165,27 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             raise ValueError("Expert count > 1024 is not supported.")
         if not isinstance(weight_mode, MoEWeightMode):
             raise TypeError(f"weight_mode must be a MoEWeightMode, got {type(weight_mode)}")
-        if act_func not in ["dswiglu", "dgeglu"]:
+        if act_func not in ("dswiglu", "dgeglu", "dsituglu"):
             raise ValueError(f"Invalid activation function: {act_func}")
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        if (descriptors_only or descriptors_prebuilt) and weight_mode != MoEWeightMode.DISCRETE:
+            raise ValueError("descriptors_only and descriptors_prebuilt require weight_mode=MoEWeightMode.DISCRETE")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
+        self.init_streaming_input_signal(
+            streaming_signal_capacity,
+            use_dynamic_sched=use_dynamic_sched,
+            use_2cta_instrs=use_2cta_instrs,
+            cluster_shape_mn=cluster_shape_mn,
+            unmet_requirement=None if (weight_mode == MoEWeightMode.DENSE or descriptors_prebuilt or descriptors_only) else "dense weights",
+            use_pdl=use_pdl,
+            launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+            producer_is_pdl_primary=producer_is_pdl_primary,
+            launches_helper=(weight_mode == MoEWeightMode.DISCRETE and not descriptors_prebuilt) or (use_dynamic_sched and streaming_signal_capacity is None),
+        )
 
         self.glu_layout = validate_glu_layout(glu_layout)
         self.expert_cnt = expert_cnt
@@ -206,7 +239,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             barrier_id=4,
             num_threads=self.threads_per_warp,
         )
-        self.num_smem_capacity = get_smem_capacity_in_bytes("sm_100")
+        # The compile target's capacity: SM107 fits more A/B stages than SM100/SM103.
+        self.num_smem_capacity = get_smem_capacity_in_bytes()
 
         self.vectorized_f32 = vectorized_f32
         self.use_dynamic_sched = use_dynamic_sched
@@ -217,6 +251,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         self.weight_mode = weight_mode
 
         self.act_func = act_func
+        self.situ_beta1 = float(situ_beta1)
+        self.situ_beta2 = float(situ_beta2)
         self.geglu_alpha = geglu_alpha
         self.glu_clamp_max = glu_clamp_max
         self.glu_clamp_min = glu_clamp_min
@@ -350,7 +386,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         """Return descriptor workspace plus optional dynamic scheduler state."""
         desc_workspace_bytes = self.get_desc_workspace_bytes()
         dynamic_sched_bytes = 4 if self.use_dynamic_sched else 0
-        return desc_workspace_bytes + dynamic_sched_bytes
+        return desc_workspace_bytes + dynamic_sched_bytes + self.streaming_input_workspace_bytes()
 
     @cute.jit
     def _get_sched_counter_ptr(self, workspace_ptr):
@@ -385,7 +421,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         """
         expert_idx = cute.arch.block_idx()[0]
 
-        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt):
             b_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma_arg.thr_id)
 
             b_ptr_tensor = cute.make_tensor(
@@ -420,7 +456,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             workspace = TensormapWorkspace(workspace_ptr, ["b"])
             store_tma_desc(tma_atom_b, workspace.get_ptr("b", expert_idx))
 
-        if cutlass.const_expr(self.use_dynamic_sched):
+        # The signal scheduler's counter is reset by the caller together with signal[].
+        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -428,7 +465,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -586,12 +623,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         # dGLU output has shape (m, 2*N_half, 1), but scheduling is over (m, N_half)
         # expert_shape = (expert_cnt, N_half, K)
         n_half = n_d // 2
-        sched_params = MoESchedulerParams(
-            scenario="2Dx3D",
-            expert_shape=(self.expert_cnt, n_half, cute.size(a.shape, mode=[1])),
-            cta_tile_shape_mnk=self.cta_tile_shape_mnk_d,
-            cluster_shape_mn=self.cluster_shape_mn,
-            use_dynamic_sched=self.use_dynamic_sched,
+        sched_params = self.make_streaming_input_sched_params(
+            (self.expert_cnt, n_half, cute.size(a.shape, mode=[1])), self.cta_tile_shape_mnk_d, self.cluster_shape_mn, self.use_dynamic_sched
         )
         self.sched_params, grid = compute_grid(sched_params, max_active_clusters, self.use_2cta_instrs)
 
@@ -649,15 +682,16 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
 
         # Initialize per-expert B TMA descriptors in workspace
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or self.use_dynamic_sched)
+        _need_desc_helper = self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt
+        _need_helper = cutlass.const_expr(_need_desc_helper or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
         if cutlass.const_expr(_need_helper):
-            _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
+            _helper_grid_x = self.expert_cnt if cutlass.const_expr(_need_desc_helper) else 1
             _helper_args = (
-                b_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                n if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                k if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                b_stride_size if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int64(0),
-                b_major_mode if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else self.b_major_mode,
+                b_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                n if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                k if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                b_stride_size if cutlass.const_expr(_need_desc_helper) else cutlass.Int64(0),
+                b_major_mode if cutlass.const_expr(_need_desc_helper) else self.b_major_mode,
                 workspace_ptr,
                 tiled_mma,
                 b_smem_layout,
@@ -669,6 +703,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # Launch the main kernel
         self.kernel(
@@ -697,6 +733,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             self.epi_tile,
             self.sched_params,
             activation,
+            Int32(0) if self.use_streaming_signal_sched else None,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -705,6 +742,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             smem=self.shared_storage.size_in_bytes(),
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=self.use_pdl,
         )
         return
 
@@ -742,7 +780,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             sDbias[(n, lane_idx, warp_local)] = d1_vec[n]
             sDbias[(epi_n + n, lane_idx, warp_local)] = d2_vec[n]
 
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
         col_a = 2 * lane_idx if lane_idx < 16 else epi_n + 2 * (lane_idx - 16)
         col_b = col_a + 1
@@ -779,13 +817,13 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             reduce_base = sDbias.iterator
             copy_64bit_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32, num_bits_per_copy=64)
 
-            self.epilog_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
             rSrc_partial = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
             rSrc_partial[0] = sum_a
             rSrc_partial[1] = sum_b
             sDst_partial = cute.make_tensor(reduce_base + warp_local * 64 + lane_idx * 2, cute.make_layout((2,)))
             cute.copy_atom_call(copy_64bit_atom, rSrc_partial, sDst_partial)
-            self.epilog_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
             if warp_idx == self.epilog_warp_id[0]:
                 cta_sum_a = cutlass.Float32(0.0)
@@ -993,6 +1031,149 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             d2_vec = acc_vec * mProb * swish
             primal = ab2_vec_load * swish * mProb if cutlass.const_expr(activation_vec is not None) else None
             return d1_vec, d2_vec, dprob_swiglu, primal
+
+    @cute.jit
+    def dsituglu(
+        self,
+        acc_vec: cute.Tensor,
+        gate_vec: cute.Tensor,
+        up_vec: cute.Tensor,
+        mProb: Float32,
+        beta_val: Float32,
+        square_alpha: Float32,
+        dprob_vec: cute.Tensor,
+        activation_vec: Optional[cute.Tensor],
+    ):
+        dgate_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32)
+        dup_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32)
+        beta1_f32 = cutlass.Float32(self.situ_beta1)
+        beta2_f32 = cutlass.Float32(self.situ_beta2)
+        beta1_rcp = cutlass.Float32(1.0 / self.situ_beta1)
+        beta2_rcp = cutlass.Float32(1.0 / self.situ_beta2)
+        square_alpha_f32 = cutlass.Float32(square_alpha)
+        beta_val_f32 = cutlass.Float32(beta_val)
+        mprob_f32 = cutlass.Float32(mProb)
+
+        # Match the block-scaled K3 specialization regardless of vector_f32;
+        # that knob still controls the common dprob reduction.
+        if cutlass.const_expr(self.situ_beta1 == 4.0):
+            fmul2 = partial(cute.arch.mul_packed_f32x2, rnd="rn", ftz=False)
+            fadd2 = partial(cute.arch.add_packed_f32x2, rnd="rn", ftz=False)
+            square_alpha2 = (square_alpha_f32, square_alpha_f32)
+            beta_val2 = (beta_val_f32, beta_val_f32)
+            beta1_2 = (beta1_f32, beta1_f32)
+            beta2_2 = (beta2_f32, beta2_f32)
+            beta1_rcp2 = (beta1_rcp, beta1_rcp)
+            beta2_rcp2 = (beta2_rcp, beta2_rcp)
+            mprob2 = (mprob_f32, mprob_f32)
+            ones2 = (cutlass.Float32(1.0), cutlass.Float32(1.0))
+            halves2 = (cutlass.Float32(0.5), cutlass.Float32(0.5))
+            twos2 = (cutlass.Float32(2.0), cutlass.Float32(2.0))
+
+            for i in cutlass.range(0, cute.size(acc_vec), 2, unroll_full=True):
+                grad = fmul2((acc_vec[i], acc_vec[i + 1]), square_alpha2)
+                if cutlass.const_expr(self.round_dgrad_to_input_dtype):
+                    grad = (
+                        grad[0].to(self.a_dtype).to(self.acc_dtype),
+                        grad[1].to(self.a_dtype).to(self.acc_dtype),
+                    )
+                gate = fmul2(
+                    (
+                        gate_vec[i].to(cutlass.Float32),
+                        gate_vec[i + 1].to(cutlass.Float32),
+                    ),
+                    beta_val2,
+                )
+                up = fmul2(
+                    (
+                        up_vec[i].to(cutlass.Float32),
+                        up_vec[i + 1].to(cutlass.Float32),
+                    ),
+                    beta_val2,
+                )
+                gate_scaled = fmul2(gate, beta1_rcp2)
+                up_scaled = fmul2(up, beta2_rcp2)
+                gate_tanh = (
+                    cute.math.tanh(gate_scaled[0], fastmath=True),
+                    cute.math.tanh(gate_scaled[1], fastmath=True),
+                )
+                up_tanh = (
+                    cute.math.tanh(up_scaled[0], fastmath=True),
+                    cute.math.tanh(up_scaled[1], fastmath=True),
+                )
+                gate_tanh_sq = fmul2(gate_tanh, gate_tanh)
+                gate_tanh_denom = fadd2(ones2, gate_tanh_sq)
+                gate_tanh_denom_rcp = (
+                    cute.arch.rcp_approx(gate_tanh_denom[0]),
+                    cute.arch.rcp_approx(gate_tanh_denom[1]),
+                )
+                sigmoid = fadd2(
+                    halves2,
+                    fmul2(gate_tanh, gate_tanh_denom_rcp),
+                )
+                gate_value = fmul2(fmul2(beta1_2, gate_tanh), sigmoid)
+                up_value = fmul2(beta2_2, up_tanh)
+                gate_tanh_denom_rcp_sq = fmul2(
+                    gate_tanh_denom_rcp,
+                    gate_tanh_denom_rcp,
+                )
+                gate_grad_inner = fadd2(
+                    halves2,
+                    fmul2(
+                        twos2,
+                        fmul2(gate_tanh, gate_tanh_denom_rcp_sq),
+                    ),
+                )
+                one_minus_gate_tanh_sq = fadd2(
+                    ones2,
+                    (-gate_tanh_sq[0], -gate_tanh_sq[1]),
+                )
+                gate_grad = fmul2(one_minus_gate_tanh_sq, gate_grad_inner)
+                up_tanh_sq = fmul2(up_tanh, up_tanh)
+                up_grad = fadd2(ones2, (-up_tanh_sq[0], -up_tanh_sq[1]))
+                activation_grad = fmul2(grad, mprob2)
+                dgate = fmul2(fmul2(activation_grad, up_value), gate_grad)
+                dup = fmul2(fmul2(activation_grad, gate_value), up_grad)
+                dgate_vec[i], dgate_vec[i + 1] = dgate
+                dup_vec[i], dup_vec[i + 1] = dup
+                if cutlass.const_expr(self.generate_dprob):
+                    dprob = fmul2(fmul2(grad, gate_value), up_value)
+                    dprob_vec[i], dprob_vec[i + 1] = dprob
+                if cutlass.const_expr(activation_vec is not None):
+                    primal_pair = fmul2(fmul2(gate_value, up_value), mprob2)
+                    activation_vec[i], activation_vec[i + 1] = primal_pair
+
+            if cutlass.const_expr(self.generate_dprob):
+                dprob_vec = dprob_vec.load()
+            primal = activation_vec.load() if cutlass.const_expr(activation_vec is not None) else None
+            return dgate_vec.load(), dup_vec.load(), dprob_vec, primal
+
+        for i in cutlass.range_constexpr(cute.size(acc_vec)):
+            grad = acc_vec[i] * square_alpha_f32
+            if cutlass.const_expr(self.round_dgrad_to_input_dtype):
+                grad = grad.to(self.a_dtype).to(self.acc_dtype)
+            gate = gate_vec[i].to(cutlass.Float32) * beta_val_f32
+            up = up_vec[i].to(cutlass.Float32) * beta_val_f32
+            gate_tanh = cute.math.tanh(gate * beta1_rcp, fastmath=True)
+            up_tanh = cute.math.tanh(up * beta2_rcp, fastmath=True)
+            sigmoid = cute.arch.rcp_approx(cutlass.Float32(1.0) + cute.math.exp(-gate, fastmath=True))
+            gate_value = beta1_f32 * gate_tanh * sigmoid
+            up_value = beta2_f32 * up_tanh
+            gate_grad = (cutlass.Float32(1.0) - gate_tanh * gate_tanh) * sigmoid
+            gate_grad = gate_grad + beta1_f32 * gate_tanh * sigmoid * (cutlass.Float32(1.0) - sigmoid)
+            up_grad = cutlass.Float32(1.0) - up_tanh * up_tanh
+            activation_grad = grad * mprob_f32
+            dgate_vec[i] = activation_grad * up_value * gate_grad
+            dup_vec[i] = activation_grad * gate_value * up_grad
+            if cutlass.const_expr(self.generate_dprob):
+                dprob_vec[i] = grad * gate_value * up_value
+            if cutlass.const_expr(activation_vec is not None):
+                activation_vec[i] = (gate_value * up_value) * mprob_f32
+
+        if cutlass.const_expr(self.generate_dprob):
+            dprob_vec = dprob_vec.load()
+        primal = activation_vec.load() if cutlass.const_expr(activation_vec is not None) else None
+        return dgate_vec.load(), dup_vec.load(), dprob_vec, primal
 
     @cute.jit
     def dgeglu(
@@ -1218,15 +1399,20 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
         d_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
         epi_tile: cute.Tile,
-        sched_params: MoESchedulerParams,
+        sched_params: Union[MoESchedulerParams, MoEInputBlockSignalSchedulerParams],
         mActivation: Optional[cute.Tensor] = None,
+        release_zero_arg: Optional[Int32] = None,
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
+
+        ``release_zero_arg``: with the signal scheduler, the release-zero (consume-then-arrive slot release): the host passes
+        the literal 0 and its only use is ``release_zero()``; None otherwise.
         """
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = tidx // 32
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
+        self.streaming_input_entry()
 
         total_tokens = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
@@ -1319,14 +1505,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             consumer_group=tile_info_pipeline_consumer_group,
         )
 
-        scheduler = MoEPersistentTileScheduler.create(
-            sched_params,
-            padded_offsets,
-            cute.arch.block_idx(),
-            cute.arch.grid_dim(),
-            counter_ptr=self._get_sched_counter_ptr(workspace_ptr),
-            sched_storage=sched_storage,
-        )
+        zero = release_zero(release_zero_arg) if cutlass.const_expr(release_zero_arg is not None) else None
+        scheduler = self.create_streaming_input_scheduler(sched_params, padded_offsets, self._get_sched_counter_ptr(workspace_ptr), sched_storage, zero)
         scheduler.internal_init()
 
         # dBias SMEM setup
@@ -1419,7 +1599,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
 
-                self.sched_sync_barrier.arrive_and_wait()
+                named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
 
@@ -1433,7 +1613,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            self.sched_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -1505,6 +1685,9 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                 tAgA_slice = tAgA[(None, mma_tile_coord_m, None, 0)]
                 tBgB_slice = tBgB[(None, mma_tile_coord_n, None, 0)]
 
+                # The producer wrote A through the generic proxy: order it before this tile's TMA loads.
+                self.streaming_input_tile_fence()
+
                 # Peek (try_wait) AB buffer empty
                 peek_ab_empty_status = cutlass.Boolean(1)
                 if k_tile_cnt > 0:
@@ -1571,7 +1754,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1680,7 +1863,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1885,6 +2068,10 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                         d1_vec, d2_vec, dprob_swiglu, primal = self.dgeglu(
                             acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, linear_offset, dprob_swiglu, activation_vec
                         )
+                    elif cutlass.const_expr(self.act_func == "dsituglu"):
+                        d1_vec, d2_vec, dprob_swiglu, primal = self.dsituglu(
+                            acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, dprob_swiglu, activation_vec
+                        )
 
                     if cutlass.const_expr(self.generate_dprob):
                         # dprob sum reduction
@@ -1948,7 +2135,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                     # Store D
                     #
                     if cutlass.const_expr(self.store_d_directly):
-                        self.epilog_sync_barrier.arrive_and_wait()
+                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                         d_idx_mn = (
                             epi_work_tile_info.tile_m_idx,
                             epi_work_tile_info.tile_n_idx,
@@ -1989,7 +2176,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                     else:
                         if warp_idx == self.epilog_warp_id[0]:
                             d_pipeline.producer_acquire()
-                        self.epilog_sync_barrier.arrive_and_wait()
+                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                         d1_buffer = num_prev_subtiles % self.num_d_stage
                         num_prev_subtiles = num_prev_subtiles + 1
                         cute.copy(
@@ -2005,7 +2192,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                             tRS_sD[(None, None, None, d2_buffer)],
                         )
                         cute.arch.fence_proxy("async.shared", space="cta")
-                        self.epilog_sync_barrier.arrive_and_wait()
+                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                         if warp_idx == self.epilog_warp_id[0]:
                             cute.copy(
                                 tma_atom_d,
@@ -2018,7 +2205,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                                 bSG_gD[(None, 2 * real_subtile_idx + 1)],
                             )
                             d_pipeline.producer_commit()
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
                 #
                 # Async arrive accumulator buffer empty
@@ -2054,7 +2241,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             # Dealloc the tensor memory buffer
             #
             tmem.relinquish_alloc_permit()
-            self.epilog_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
             tmem.free(tmem_ptr)
             #
             # Wait for D store complete
@@ -2136,7 +2323,9 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             #
             c_pipeline.producer_tail(c_pipeline_producer_state)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+        self.streaming_input_exit(scheduler)
+
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,

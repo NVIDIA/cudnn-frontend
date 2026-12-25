@@ -26,6 +26,7 @@ from ._config import (
     ResolvedMoeEpConfig,
     resolve_moe_ep_config,
 )
+from ._contracts import gather_training_preflight, training_collective_device, training_preflight, validate_training_device
 from ._tuning import (
     MoeEpAutotuneCandidateResult,
     MoeEpAutotuneResult,
@@ -122,6 +123,32 @@ def _resolve_training_device(
     return resolved
 
 
+def _training_tuning_key(tuning: MoeEpTuningConfig) -> MoeEpTuningConfig:
+    mode = tuning._effective_input_dedup_mode
+    return tuning if tuning.input_dedup_mode == mode else replace(tuning, input_dedup_mode=mode)
+
+
+def _training_prepare_signature(resolved: ResolvedMoeEpConfig) -> tuple[object, ...]:
+    """Rank-independent request facts needed before preparing either kernel."""
+    config = resolved.public_config
+    parallel = config.parallel
+    return (
+        config.model,
+        config.data_path,
+        config.batch_invariant,
+        config.validation_mode,
+        config.training_weight_storage_mode,
+        _training_tuning_key(config.training_forward_tuning),
+        _training_tuning_key(config.training_backward_tuning),
+        resolved.receive_capacity,
+        resolved.topology.ep_global_ranks,
+        parallel.max_tokens_per_rank,
+        parallel.drop_on_overflow,
+        parallel.token_padding_size,
+        parallel.sf_padding_size,
+    )
+
+
 def _named_moe_tensors(
     name: str,
     value: MoeTensor,
@@ -139,7 +166,7 @@ def pack_forward_weights(
     *,
     out: MoeEpForwardWeightStaging,
 ) -> MoeEpNativeForwardWeights:
-    """Standalone allocation-free forward weight materialization."""
+    """Materialize MXFP8 forward weights into caller-owned native storage."""
 
     from ._megamoe_backend.mxfp8._training_weights import materialize_forward
 
@@ -155,7 +182,7 @@ def pack_backward_weights(
     *,
     out: MoeEpBackwardWeightStaging,
 ) -> MoeEpNativeBackwardWeights:
-    """Standalone allocation-free backward weight materialization."""
+    """Materialize MXFP8 backward weights into caller-owned native storage."""
 
     from ._megamoe_backend.mxfp8._training_weights import materialize_backward
 
@@ -178,19 +205,30 @@ class MoeEp:
     exposed through read-only properties. There is no scalar-kwargs
     constructor or post-construction general reconfiguration surface.
 
-    The Rubin training-Mega backend accepts plain BF16/FP32 operands
-    (staged to MXFP8 E4M3) or MXFP8 ``BlockScaledTensor`` operands. Final
+    For matching MXFP8 activations and weights, the backend stages plain
+    BF16/FP32 operands to the selected MXFP8 format. Prequantized
+    ``BlockScaledTensor`` operands must use that same format. The default
+    is E4M3. Select E5M2 with
+    ``MoeEpDataPathConfig(operand_format=MoeFormat.MXFP8_E5M2)`` and
+    ``batch_invariant=True``. Both use one E8M0 scale per 32 values. Final
     output is BF16. ``combine_format`` may be BF16 or MXFP8; forward MXFP8
     combine quantizes each FP32 route accumulator directly before top-k
-    reduction. The Rubin training backend requires
-    ``apply_topk_in_fc1=True``.
-    Native NVFP4 operands and NVFP4 combine/output are not executable.
+    reduction. Matching MXFP8 operands require ``apply_topk_in_fc1=True``.
+    FP4 weights and mixed activation and weight formats support batch-invariant
+    inference only. Set ``activation_format`` to select a different activation
+    format from the weights' ``operand_format``.
+
+    Set ``MoeEpConfig.batch_invariant=True`` on both rollout and training
+    instances to obtain bitwise-identical BF16 output for the same token,
+    ordered routes, routing weights and expert weights across batch sizes.
+    SM100, SM103 and SM107 support matching MXFP8 or BF16 forward calls
+    with BF16 combine and a full receive pool. Select
+    ``operand_format=MoeFormat.BF16`` for plain BF16 activations and weights.
 
     ``__call__`` is the inference-only forward surface. Training uses
-    :meth:`prepare_training`, :meth:`training_forward`, and
-    :meth:`training_backward`. Caller-owned output bundles carry all explicit
-    cross-phase state; the operator retains only private runtime and instance
-    scratch.
+    :meth:`prepare_training` and :meth:`training_forward`. Matching MXFP8
+    activation and weight formats also support :meth:`training_backward`.
+    Caller-owned output bundles carry all explicit cross-phase state.
 
     The backend is created lazily on the first supported forward call. Valid
     combinations outside the current backend capability matrix fail explicitly
@@ -210,7 +248,8 @@ class MoeEp:
     receive-pool rows. An explicit value ``P`` must satisfy ``P % 128 == 0``;
     the backend derives an operation-scoped logical route limit without
     shrinking the requested backing pool. ``None`` selects a static canonical
-    pool that covers both inference and training padding policies.
+    pool that covers both inference and training padding policies. BF16,
+    FP4 and mixed-format calls require this automatic pool.
     """
 
     def __init__(self, config: MoeEpConfig) -> None:
@@ -220,8 +259,7 @@ class MoeEp:
             resolved_config=resolved,
             backend=None,
         )
-        self._validated_topk_idx = None
-        self._validated_topk_version = None
+        self._validated_topk = None
         self._training_state = None
         self._training_requirements: (
             Mapping[
@@ -334,6 +372,10 @@ class MoeEp:
         return self.config.training_weight_storage_mode
 
     @property
+    def batch_invariant(self) -> bool:
+        return self.config.batch_invariant
+
+    @property
     def validation_mode(self) -> Literal["strict", "trusted"]:
         """Return the immutable expert-ID validation policy."""
 
@@ -347,6 +389,14 @@ class MoeEp:
             return tensor._version
         except RuntimeError:
             return None
+
+    @staticmethod
+    def _routing_key(ids: torch.Tensor) -> tuple | None:
+        version = MoeEp._tensor_version(ids)
+        if version is None or ids.layout != torch.strided:
+            return None
+        # Storage and view changes can preserve both object identity and version.
+        return version, ids.data_ptr(), ids.shape, ids.stride(), ids.dtype, ids.device, ids.is_neg()
 
     @staticmethod
     def _discrete_pointer_tables(
@@ -446,7 +496,7 @@ class MoeEp:
         raise TypeError(f"unsupported native weight bundle {type(weights).__name__}")
 
     def _get_backend(self, request):
-        """Create and cache the private backend on first supported use."""
+        """Validate the request and return a backend for the caller to publish."""
 
         with self._lifecycle_lock:
             if self._closed:
@@ -469,7 +519,6 @@ class MoeEp:
                     resolved,
                     request.device,
                 )
-                self._execution_state = replace(state, backend=backend)
             return backend
 
     def __call__(
@@ -486,8 +535,8 @@ class MoeEp:
         ``fc1_weight=(E_local,H,2I)``, ``fc2_weight=(E_local,I,H)``, and
         ``topk_idx=topk_weights=(T,K)``.
 
-        Training callers must use :meth:`prepare_training` followed by the
-        stateless training methods.
+        For training outputs, use :meth:`prepare_training` followed by
+        :meth:`training_forward`.
         """
 
         with self._lifecycle_lock:
@@ -495,29 +544,38 @@ class MoeEp:
                 raise RuntimeError("MoeEp is closed")
             if self._poisoned:
                 raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
-            strict_validation = self.validation_mode == "strict"
-            topk_version = self._tensor_version(topk_idx) if strict_validation else None
-            validate_expert_ids = strict_validation and not (
-                self._validated_topk_idx is topk_idx and topk_version is not None and topk_version == self._validated_topk_version
-            )
             resolved = self._execution_state.resolved_config
-            request = validate_forward(
-                resolved,
-                activation,
-                fc1_weight,
-                fc2_weight,
-                topk_idx,
-                topk_weights,
-                validate_expert_ids=validate_expert_ids,
-            )
-            version_after_validation = self._tensor_version(topk_idx)
-            if strict_validation and topk_version is not None and topk_version == version_after_validation:
-                self._validated_topk_idx = topk_idx
-                self._validated_topk_version = topk_version
-            else:
-                self._validated_topk_idx = None
-                self._validated_topk_version = None
-            return self._get_backend(request).forward(request)
+            preflight = contextlib.nullcontext()
+            # Request validation must participate again if a later local pack
+            # failed. Only the backend knows when every rank passed staging.
+            backend = self._execution_state.backend
+            if resolved.topology.ep_size > 1 and (backend is None or not backend.inference_launch_ready):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("MoeEp must be warmed up before CUDA Graph capture")
+                preflight = training_preflight(resolved, device=getattr(activation, "device", None), stage="first inference request")
+            with preflight:
+                strict = self.validation_mode == "strict"
+                key = self._routing_key(topk_idx) if strict else None
+                cached = self._validated_topk
+                validate_expert_ids = strict and not (cached is not None and cached[0] is topk_idx and cached[1] == key)
+                request = validate_forward(
+                    resolved,
+                    activation,
+                    fc1_weight,
+                    fc2_weight,
+                    topk_idx,
+                    topk_weights,
+                    validate_expert_ids=validate_expert_ids,
+                )
+                backend = self._get_backend(request)
+            if self._execution_state.backend is None:
+                self._execution_state = replace(self._execution_state, backend=backend)
+            result = backend.forward(request)
+            # Capture can validate metadata without checking routing values.
+            if validate_expert_ids:
+                stable = request.expert_ids_checked and key is not None and key == self._routing_key(topk_idx)
+                self._validated_topk = (topk_idx, key) if stable else None
+            return result
 
     def autotune_inference(
         self,
@@ -532,7 +590,7 @@ class MoeEp:
         timed_iters: int = 10,
         max_candidates: int = 32,
     ) -> MoeEpAutotuneResult:
-        """Collectively sweep inference configurations and apply the winner.
+        """Collectively sweep matching MXFP8 inference configurations and apply the winner.
 
         Candidate compilation, allocation, and warmup are excluded from CUDA
         Event timing. The measured region includes input/weight staging, the
@@ -584,6 +642,7 @@ class MoeEp:
             candidate_requests: list[tuple[ResolvedMoeEpConfig, object]] = []
             preflight_error: BaseException | None = None
             try:
+                self._require_matching_mxfp8("autotune_inference")
                 for index, tuning in enumerate(normalized):
                     try:
                         public_config = replace(
@@ -706,8 +765,7 @@ class MoeEp:
                 resolved_config=winner_config,
                 backend=winner_backend,
             )
-            self._validated_topk_idx = None
-            self._validated_topk_version = None
+            self._validated_topk = None
             return MoeEpAutotuneResult(
                 mode="inference",
                 winner=winner.tuning,
@@ -742,59 +800,63 @@ class MoeEp:
             verify_candidates_across_ranks,
             verify_state_across_ranks,
         )
-        from ._megamoe_backend.mxfp8._training_execute import (
-            launch_training_backward,
-            launch_training_forward,
-        )
 
         with self._lifecycle_lock:
-            if self._closed:
-                raise RuntimeError("MoeEp is closed")
-            if self._poisoned:
-                raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
-            if self._training_state is not None:
-                raise RuntimeError(f"autotune_{phase_name} must be called before " "prepare_training()")
             execution_state = self._execution_state
-            weight_storage_mode = execution_state.resolved_config.public_config.training_weight_storage_mode
+            resolved = execution_state.resolved_config
+            weight_storage_mode = resolved.public_config.training_weight_storage_mode
             # Training candidates coexist with the active inference backend;
             # only a successful winner commit retires that backend.
-            group = execution_state.resolved_config.public_config.parallel.ep_group
-            if phase_name == "training_backward":
-                if grad_output is None or backward_weights is None:
-                    raise TypeError("training backward autotune requires grad_output and " "backward_weights")
-
-            baseline_tuning = (
-                execution_state.resolved_config.public_config.training_forward_tuning
-                if phase_name == "training_forward"
-                else execution_state.resolved_config.public_config.training_backward_tuning
-            )
-            normalized = normalize_candidates(
-                baseline_tuning,
-                candidates,
-                warmup_iters=warmup_iters,
-                timed_iters=timed_iters,
-                max_candidates=max_candidates,
-            )
-            verify_candidates_across_ranks(normalized, group)
-            # CUDA ordinals are rank-local; device binding is checked against
-            # this rank's activation during preflight below.
-            verify_state_across_ranks(
-                (
-                    execution_state.backend is not None,
-                    self._training_state is not None,
-                    weight_storage_mode.value,
-                ),
-                group,
-            )
-
+            group = resolved.public_config.parallel.ep_group
             device: torch.device | None = None
+            entry_error: BaseException | None = None
+            normalized: tuple[MoeEpTuningConfig, ...] = ()
+            tuning_key = _training_tuning_key if phase_name == "training_backward" else None
+            try:
+                if self._closed:
+                    raise RuntimeError("MoeEp is closed")
+                if self._poisoned:
+                    raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
+                if self._training_state is not None:
+                    raise RuntimeError(f"autotune_{phase_name} must be called before " "prepare_training()")
+                self._require_matching_mxfp8(f"autotune_{phase_name}")
+                if phase_name == "training_backward" and (grad_output is None or backward_weights is None):
+                    raise TypeError("training backward autotune requires grad_output and " "backward_weights")
+                activation_device = torch.device(activation.device)
+                if activation_device.type != "cuda":
+                    raise ValueError(f"autotune_{phase_name} requires CUDA inputs, got {activation_device}")
+                device = activation_device
+                validate_training_device(resolved, device)
+                baseline_tuning = (
+                    resolved.public_config.training_forward_tuning if phase_name == "training_forward" else resolved.public_config.training_backward_tuning
+                )
+                normalized = normalize_candidates(
+                    baseline_tuning,
+                    candidates,
+                    warmup_iters=warmup_iters,
+                    timed_iters=timed_iters,
+                    max_candidates=max_candidates,
+                    key=tuning_key,
+                )
+            except BaseException as exc:
+                entry_error = exc
+            with training_collective_device(group, device):
+                raise_preflight_errors(entry_error, phase=f"{phase_name} entry", group=group)
+                verify_candidates_across_ranks(tuple(map(tuning_key, normalized)) if tuning_key is not None else normalized, group)
+                verify_state_across_ranks(
+                    (execution_state.backend is not None, self._training_state is not None, weight_storage_mode.value),
+                    group,
+                )
+            assert device is not None
             preflight_error: BaseException | None = None
             candidate_configs: list[ResolvedMoeEpConfig] = []
             token_count = -1
             try:
-                device = torch.device(activation.device)
-                if device.type != "cuda":
-                    raise ValueError(f"autotune_{phase_name} requires CUDA inputs, " f"got {device}")
+                from ._megamoe_backend.mxfp8._training_execute import (
+                    launch_training_backward,
+                    launch_training_forward,
+                )
+
                 if execution_state.backend is not None and execution_state.backend.device != device:
                     raise ValueError("MoeEp backend is bound to " f"{execution_state.backend.device}; cannot autotune " f"on {device}")
                 with torch.cuda.device(device):
@@ -819,6 +881,7 @@ class MoeEp:
                         )
                         _validate_training_assert_capability(config)
                         _backend.validate_config(config)
+                        _backend.validate_training_config(config)
                         activation_tokens = validate_training_input(
                             config,
                             "activation",
@@ -873,19 +936,20 @@ class MoeEp:
                         raise RuntimeError(f"MoeEp autotune_{phase_name} candidate {index} " f"{tuning!r} failed during preflight: {exc}") from exc
             except BaseException as exc:
                 preflight_error = exc
-            raise_preflight_errors(
-                preflight_error,
-                phase=f"{phase_name} preflight",
-                group=group,
-            )
-            assert device is not None and candidate_configs and token_count >= 0
+            with training_collective_device(group, device):
+                raise_preflight_errors(preflight_error, phase=f"{phase_name} preflight", group=group)
+            assert candidate_configs and token_count >= 0
+            signature = (phase_name, warmup_iters, timed_iters, tuple(map(_training_prepare_signature, candidate_configs)))
+            if any(value != signature for value in gather_training_preflight(resolved, signature, device=device, stage=f"{phase_name} candidate config")):
+                raise RuntimeError("MoeEp autotune training config and timing options must match on every EP rank")
 
             results: list[MoeEpAutotuneCandidateResult] = []
             for index, (tuning, config) in enumerate(zip(normalized, candidate_configs)):
                 backend = None
                 phase = "backend creation"
                 try:
-                    backend = _backend.create_backend(config, device)
+                    with training_preflight(config, device=device, stage=f"{phase_name} candidate {index} backend creation"):
+                        backend = _backend.create_backend(config, device)
                     phase = "training preparation"
                     with torch.cuda.device(device):
                         training_state = backend.prepare_training()
@@ -1031,8 +1095,7 @@ class MoeEp:
                 resolved_config=winner_config,
                 backend=None,
             )
-            self._validated_topk_idx = None
-            self._validated_topk_version = None
+            self._validated_topk = None
             return MoeEpAutotuneResult(
                 mode=phase_name,
                 winner=winner.tuning,
@@ -1139,7 +1202,8 @@ class MoeEp:
     ) -> Mapping[str, torch.Tensor]:
         """Return stable instance-owned symmetric input/output buffers.
 
-        Later training calls on this instance may overwrite their contents.
+        BF16 exposes only ``output``. Later training calls on this instance
+        may overwrite these buffers.
         """
 
         with self._lifecycle_lock:
@@ -1147,69 +1211,106 @@ class MoeEp:
             assert self._training_state is not None
             return self._training_state.public_symmetric_buffers()
 
+    def _require_matching_mxfp8(self, operation: str) -> None:
+        if not self.config.data_path._uses_mxfp8_training_kernel:
+            raise NotImplementedError(f"{operation} requires matching MXFP8 activation and weight formats")
+
     def prepare_training(
         self,
         *,
         device: torch.device | str | int | None = None,
+        enable_combine_wgrad: bool = False,
     ) -> Mapping[
         str,
         tuple[tuple[int, ...], tuple[int, ...], torch.dtype, int],
     ]:
         """Collectively prepare private training runtime and return contracts.
 
-        ``device`` defaults to the current CUDA device. No weights are retained.
+        ``device`` defaults to the current CUDA device. MXFP8 training retains
+        no weights. BF16 training caches the latest versioned weight pair
+        and its kernel-ready representations for reuse.
         Stable symmetric input and final-output buffers are available through
         :meth:`training_symmetric_buffers`.
+
+        BF16 supports forward only. Use the default ``GATE_THEN_UP`` layout
+        and contiguous weight storage. The returned contracts describe the
+        instance's ``output`` and caller-owned ``fc1_preact`` and ``fc1_a``.
+
+        Set ``enable_combine_wgrad=True`` on every EP rank to prepare the
+        fused backward entry on Rubin with E4M3 operands. The mode is fixed for the
+        lifetime of the training instance.
 
         All training work for this instance must execute sequentially on one
         CUDA stream. This contract is documented but not checked at runtime.
         """
+        from . import _backend
 
         with self._lifecycle_lock:
-            if self._closed:
-                raise RuntimeError("MoeEp is closed")
-            if self._poisoned:
-                raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
-            if self._training_state is not None:
-                raise RuntimeError("MoeEp training is already prepared")
-            if self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
-                raise ValueError("prepare_training requires " "fc1_weight_layout=GATE_UP_INTERLEAVED_32")
             execution_state = self._execution_state
-            weight_storage_mode = execution_state.resolved_config.public_config.training_weight_storage_mode
-            resolved_device = _resolve_training_device(device)
             resolved = execution_state.resolved_config
-            group = resolved.public_config.parallel.ep_group
-            if group is not None:
-                modes: list[str | None] = [None] * resolved.topology.ep_size
-                with torch.cuda.device(resolved_device):
-                    dist.all_gather_object(
-                        modes,
-                        weight_storage_mode.value,
-                        group=group,
-                    )
-                if any(mode != modes[0] for mode in modes[1:]):
-                    raise RuntimeError("MoeEpConfig.training_weight_storage_mode must match " "on every expert-parallel rank; modes by rank: " f"{modes}")
-            _validate_training_assert_capability(resolved)
-            from . import _backend
+            weight_storage_mode = resolved.public_config.training_weight_storage_mode.value
+            resolved_device = None
+            entry_error = None
+            try:
+                if self._closed:
+                    raise RuntimeError("MoeEp is closed")
+                if self._poisoned:
+                    raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
+                if self._training_state is not None:
+                    raise RuntimeError("MoeEp training is already prepared")
+                if not isinstance(enable_combine_wgrad, bool):
+                    raise TypeError("enable_combine_wgrad must be a bool")
+                if self.config.data_path.operand_format is MoeFormat.BF16:
+                    if self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_THEN_UP:
+                        raise ValueError("BF16 prepare_training requires fc1_weight_layout=GATE_THEN_UP")
+                    if self.training_weight_storage_mode is not MoeEpNativeWeightStorageMode.CONTIGUOUS:
+                        raise NotImplementedError("BF16 prepare_training requires training_weight_storage_mode=CONTIGUOUS")
+                    if enable_combine_wgrad:
+                        raise NotImplementedError("BF16 supports training forward only and requires enable_combine_wgrad=False")
+                else:
+                    self._require_matching_mxfp8("prepare_training")
+                    if self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
+                        raise ValueError("prepare_training requires fc1_weight_layout=GATE_UP_INTERLEAVED_32")
+                resolved_device = _resolve_training_device(device)
+                validate_training_device(resolved, resolved_device)
+            except BaseException as exc:
+                entry_error = exc
+            mode = (weight_storage_mode, enable_combine_wgrad)
+            modes = gather_training_preflight(resolved, mode, device=resolved_device, stage="prepare_training entry", error=entry_error)
+            if any(value[0] != weight_storage_mode for value in modes):
+                raise RuntimeError("MoeEpConfig.training_weight_storage_mode must match " "on every expert-parallel rank; modes by rank: " f"{modes}")
+            if any(value != mode for value in modes):
+                raise RuntimeError("enable_combine_wgrad must match on every expert-parallel rank")
+            assert resolved_device is not None
+            signature = _training_prepare_signature(resolved)
+            if any(value != signature for value in gather_training_preflight(resolved, signature, device=resolved_device, stage="prepare_training config")):
+                raise RuntimeError("MoeEp prepare_training config must match on every expert-parallel rank")
 
-            _backend.validate_config(resolved)
             backend = execution_state.backend
-            if backend is not None and resolved_device != backend.device:
-                raise ValueError(f"MoeEp backend is bound to {backend.device}; " f"got {resolved_device}")
-            if backend is None:
-                backend = _backend.create_backend(
-                    resolved,
-                    resolved_device,
-                )
-                self._execution_state = replace(
-                    execution_state,
-                    backend=backend,
-                )
-            with torch.cuda.device(resolved_device):
-                training_state = backend.prepare_training()
+            next_execution_state = execution_state
+            try:
+                with training_preflight(resolved, device=resolved_device, stage="prepare_training backend creation"):
+                    _validate_training_assert_capability(resolved)
+                    _backend.validate_config(resolved)
+                    _backend.validate_training_config(resolved)
+                    if backend is None:
+                        backend = _backend.create_backend(resolved, resolved_device)
+                        next_execution_state = replace(execution_state, backend=backend)
+                    elif resolved_device != backend.device:
+                        raise ValueError(f"MoeEp backend is bound to {backend.device}; got {resolved_device}")
+                assert backend is not None
+                with torch.cuda.device(resolved_device):
+                    training_state = backend.prepare_training(enable_combine_wgrad=True) if enable_combine_wgrad else backend.prepare_training()
+                requirements = training_state.public_requirements()
+            except BaseException:
+                if backend is not None and backend is not execution_state.backend:
+                    with contextlib.suppress(Exception):
+                        backend.close()
+                raise
+            self._execution_state = next_execution_state
             self._training_state = training_state
-            self._training_requirements = training_state.public_requirements()
-            return self._training_requirements
+            self._training_requirements = requirements
+            return requirements
 
     def _require_training_prepared(self) -> None:
         if self._closed:
@@ -1232,8 +1333,9 @@ class MoeEp:
         *,
         out: MoeEpForwardWeightStaging,
     ) -> MoeEpNativeForwardWeights:
-        """Materialize source weights into caller-owned native storage."""
+        """Materialize MXFP8 source weights into caller-owned native storage."""
 
+        self._require_matching_mxfp8("pack_forward_weights")
         resolved = self._execution_state.resolved_config
         validate_forward_source_weights(resolved, weights)
         from ._megamoe_backend.mxfp8._training_weights import materialize_forward
@@ -1250,8 +1352,9 @@ class MoeEp:
         *,
         out: MoeEpBackwardWeightStaging,
     ) -> MoeEpNativeBackwardWeights:
-        """Materialize source transpose weights into caller-owned storage."""
+        """Materialize MXFP8 source transpose weights into caller-owned storage."""
 
+        self._require_matching_mxfp8("pack_backward_weights")
         resolved = self._execution_state.resolved_config
         validate_backward_source_weights(resolved, weights)
         from ._megamoe_backend.mxfp8._training_weights import materialize_backward
@@ -1268,10 +1371,21 @@ class MoeEp:
         topk_idx: torch.Tensor,
         topk_weights: torch.Tensor,
         *,
-        weights: MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights,
+        weights: MoeEpForwardWeights | MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights,
         out: MoeEpTrainingForwardOutputs,
     ) -> torch.Tensor:
-        """Run forward sequentially on this instance's training CUDA stream."""
+        """Run forward sequentially on this instance's training CUDA stream.
+
+        For BF16, pass the same plain tensors as in :meth:`__call__`, wrapping
+        the gate-then-up FC1 and FC2 weights in ``MoeEpForwardWeights``.
+        Use ``training_symmetric_buffers()["output"]`` as ``out.output``.
+        Supply ``out.fc1_preact`` for raw gate/up values and ``out.fc1_a``
+        for routed activations. Leave the remaining fields unset. Run once
+        eagerly with the same versioned weights before CUDA Graph capture.
+        Keep those weights unchanged for replay.
+
+        MXFP8 requires kernel-native weights and the full forward output bundle.
+        """
 
         with self._lifecycle_lock:
             self._require_training_prepared()
@@ -1280,6 +1394,50 @@ class MoeEp:
             execution_state = self._execution_state
             assert execution_state.backend is not None
             device = execution_state.backend.device
+            if self.config.data_path.operand_format is MoeFormat.BF16:
+                preflight = contextlib.nullcontext()
+                if not self._training_state.ep_launch_ready:
+                    with torch.cuda.device(device):
+                        if torch.cuda.is_current_stream_capturing():
+                            raise RuntimeError("MoeEp must be warmed up before CUDA Graph capture")
+                    preflight = training_preflight(execution_state.resolved_config, device=device, stage="first BF16 training request")
+                with preflight:
+                    if not isinstance(weights, MoeEpForwardWeights):
+                        raise TypeError("BF16 training weights must be a MoeEpForwardWeights")
+                    request = validate_forward(
+                        execution_state.resolved_config,
+                        activation,
+                        weights.fc1,
+                        weights.fc2,
+                        topk_idx,
+                        topk_weights,
+                        validate_expert_ids=self.validation_mode == "strict",
+                    )
+                    self._get_backend(request)
+                    validate_training_forward_outputs(out, self._training_requirements, device=device)
+                    for name in ("fc1_sfa", "valid_route_counts", "expert_offsets"):
+                        if getattr(out, name) is not None:
+                            raise ValueError(f"BF16 training requires out.{name} to be None")
+                    for name in self._training_requirements:
+                        if getattr(out, name).is_neg():
+                            raise ValueError(f"out.{name} must not be a negative view")
+                    if out.output.data_ptr() != self._training_state.public_symmetric_buffers()["output"].data_ptr():
+                        raise ValueError("out.output must be the instance's symmetric output buffer from training_symmetric_buffers()")
+                    validate_training_non_aliasing(
+                        {
+                            "activation": activation,
+                            "topk_idx": topk_idx,
+                            "topk_weights": topk_weights,
+                            "weights.fc1": weights.fc1,
+                            "weights.fc2": weights.fc2,
+                            "out.output": out.output,
+                            "out.fc1_preact": out.fc1_preact,
+                            "out.fc1_a": out.fc1_a,
+                        }
+                    )
+                with torch.cuda.device(device):
+                    return self._training_state.training_forward(request, out)
+
             token_count = validate_training_input(
                 execution_state.resolved_config,
                 "activation",
@@ -1367,9 +1525,81 @@ class MoeEp:
     ]:
         """Run backward sequentially using explicit caller-owned forward state."""
 
+        return self._training_backward_impl(
+            grad_output,
+            topk_idx,
+            topk_weights,
+            weights=weights,
+            fc1_preact=fc1_preact,
+            fc1_a=fc1_a,
+            fc1_sfa=fc1_sfa,
+            valid_route_counts=valid_route_counts,
+            expert_offsets=expert_offsets,
+            out=out,
+        )
+
+    def training_backward_with_wgrad(
+        self,
+        grad_output: MoeTensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        weights: MoeEpNativeBackwardWeights,
+        fc1_preact: torch.Tensor,
+        fc1_a: torch.Tensor,
+        fc1_sfa: torch.Tensor,
+        valid_route_counts: torch.Tensor,
+        expert_offsets: torch.Tensor,
+        out: MoeEpTrainingBackwardOutputs,
+        wgrad_out: MoeEpTrainingWgradOutputs,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run fused backward and overwrite caller-owned dense BF16 weight gradients.
+
+        Prepare with ``enable_combine_wgrad=True``. Keep forward state and weights
+        alive on the launch stream until its backward completes. The returned
+        grad-activation and dprob views share instance storage.
+        """
+
+        return self._training_backward_impl(
+            grad_output,
+            topk_idx,
+            topk_weights,
+            weights=weights,
+            fc1_preact=fc1_preact,
+            fc1_a=fc1_a,
+            fc1_sfa=fc1_sfa,
+            valid_route_counts=valid_route_counts,
+            expert_offsets=expert_offsets,
+            out=out,
+            combined=True,
+            wgrad_out=wgrad_out,
+        )
+
+    def _training_backward_impl(
+        self,
+        grad_output,
+        topk_idx,
+        topk_weights,
+        *,
+        weights,
+        fc1_preact,
+        fc1_a,
+        fc1_sfa,
+        valid_route_counts,
+        expert_offsets,
+        out,
+        combined=False,
+        wgrad_out=None,
+    ):
         with self._lifecycle_lock:
             self._require_training_prepared()
+            self._require_matching_mxfp8("training_backward_with_wgrad" if combined else "training_backward")
             assert self._training_state is not None
+            prepared_for_combine = getattr(self._training_state, "combine_prepared", None) is not None
+            if combined and not prepared_for_combine:
+                raise RuntimeError("training_backward_with_wgrad requires prepare_training(enable_combine_wgrad=True)")
+            if not combined and prepared_for_combine:
+                raise RuntimeError("a fused training instance requires training_backward_with_wgrad")
             execution_state = self._execution_state
             assert execution_state.backend is not None
             device = execution_state.backend.device
@@ -1432,27 +1662,31 @@ class MoeEp:
                 ),
                 device=device,
             )
-            validate_training_non_aliasing(
-                {
-                    **_named_moe_tensors("grad_output", grad_output),
-                    "topk_idx": topk_idx,
-                    "topk_weights": topk_weights,
-                    **self._native_weight_tensors(weights),
-                    "fc1_preact": fc1_preact,
-                    "fc1_a": fc1_a,
-                    "fc1_sfa": fc1_sfa,
-                    "valid_route_counts": valid_route_counts,
-                    "expert_offsets": expert_offsets,
-                    "out.grad_activation": backward_output.grad_activation,
-                    "out.dprob": backward_output.dprob,
-                    "out.fc1_b": backward_output.fc1_b,
-                    "out.fc1_sfb": backward_output.fc1_sfb,
-                    "out.fc2_a": backward_output.fc2_a,
-                    "out.fc2_sfa": backward_output.fc2_sfa,
-                    "out.fc2_b": backward_output.fc2_b,
-                    "out.fc2_sfb": backward_output.fc2_sfb,
-                }
-            )
+            aliases = {
+                **_named_moe_tensors("grad_output", grad_output),
+                "topk_idx": topk_idx,
+                "topk_weights": topk_weights,
+                **self._native_weight_tensors(weights),
+                "fc1_preact": fc1_preact,
+                "fc1_a": fc1_a,
+                "fc1_sfa": fc1_sfa,
+                "valid_route_counts": valid_route_counts,
+                "expert_offsets": expert_offsets,
+                "out.grad_activation": backward_output.grad_activation,
+                "out.dprob": backward_output.dprob,
+                "out.fc1_b": backward_output.fc1_b,
+                "out.fc1_sfb": backward_output.fc1_sfb,
+                "out.fc2_a": backward_output.fc2_a,
+                "out.fc2_sfa": backward_output.fc2_sfa,
+                "out.fc2_b": backward_output.fc2_b,
+                "out.fc2_sfb": backward_output.fc2_sfb,
+            }
+            if combined:
+                layouts = validate_training_wgrad_outputs(execution_state.resolved_config, wgrad_out, device=device)
+                if any(contract != (torch.bfloat16, MoeEpWgradLayout.GEMM_ROW_MAJOR) for contract in layouts.values()):
+                    raise ValueError("wgrad_out must use dense BF16 GEMM_ROW_MAJOR buffers")
+                aliases.update({"wgrad_out.fc1": wgrad_out.fc1, "wgrad_out.fc2": wgrad_out.fc2})
+            validate_training_non_aliasing(aliases)
             from ._megamoe_backend.mxfp8._training_execute import (
                 launch_training_backward,
             )
@@ -1474,6 +1708,7 @@ class MoeEp:
                     valid_route_counts=valid_route_counts,
                     expert_offsets=expert_offsets,
                     out=backward_output,
+                    **({"wgrad_out": wgrad_out} if combined else {}),
                 )
 
     def training_wgrad(
@@ -1491,12 +1726,16 @@ class MoeEp:
         padding rows contribute zero. ``accumulate=False`` overwrites ``out``;
         ``accumulate=True`` adds to it. Runs on the current CUDA stream after
         the backward that produced ``operands``. Requires a CUTLASS DSL with
-        Rubin TMA descriptor overrides; other DSL builds raise ``RuntimeError``.
+        Rubin TMA descriptor overrides and MXFP8 E4M3 operands. Other DSL
+        builds, E5M2 operands and Blackwell devices raise ``RuntimeError``.
         """
 
         with self._lifecycle_lock:
             self._require_training_prepared()
+            self._require_matching_mxfp8("training_wgrad")
             assert self._training_state is not None
+            if getattr(self._training_state, "combine_prepared", None) is not None:
+                raise RuntimeError("a fused training instance requires training_backward_with_wgrad")
             execution_state = self._execution_state
             assert execution_state.backend is not None
             device = execution_state.backend.device
@@ -1571,8 +1810,7 @@ class MoeEp:
                 if close_backend is not None:
                     close_backend()
                 self._execution_state = replace(state, backend=None)
-            self._validated_topk_idx = None
-            self._validated_topk_version = None
+            self._validated_topk = None
             self._validated_discrete_pointer_tables.clear()
             self._training_state = None
             self._training_requirements = None

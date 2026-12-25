@@ -16,7 +16,7 @@ import pytest
 import cudnn
 from cudnn.sdpa.fwd import prepared as prep
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 
 def _fixture(dtype="bfloat16", layout="NH", rank=4):
@@ -220,6 +220,23 @@ def test_native_matches_python_contract(dtype, layout, rank):
     assert first[s.index["stream"]] == 17 and second[s.index["stream"]] == 23
 
 
+def test_one_batch_token_view_binds_like_the_packed_buffer():
+    """A (1, H, T, D) view of the token-packed buffer, as the backend plan accepts, binds the same frame as (T, H, D)."""
+    s, facts, _ = _fixture(rank=3)
+    packed = _equal(s, facts)
+    views = {}
+    for name in ("q", "k", "v", "o"):
+        f = facts[name]
+        tokens, h, d = f.shape
+        views[name] = f._replace(shape=(1, h, tokens, d), strides=(tokens * h * d, d, h * d, 1))
+    assert _equal(s, dict(facts, **views)) == packed
+    other_batch = dict(facts, q=views["q"]._replace(shape=(2,) + views["q"].shape[1:]))
+    with pytest.raises(ValueError):
+        _reference(s, other_batch)
+    with pytest.raises(ValueError):
+        _native(s, other_batch)
+
+
 @pytest.mark.parametrize(
     "role,updates",
     [
@@ -284,6 +301,69 @@ def test_native_stats_and_workspace_contracts():
         _native(s0, dict(facts0, lse=facts["lse"]))
     with pytest.raises(ValueError, match="without a sink"):
         _native(s, dict(facts, sinks=facts["lse"]))
+
+
+def _score_fixture(layout="NH", outputs=("score_max", "score_sum_exp")):
+    """``_fixture`` with score outputs in Stats' layout (separate storage for each)."""
+    s, facts, frames = _fixture(layout=layout)
+    s.has_score_max, s.has_score_sum_exp = "score_max" in outputs, "score_sum_exp" in outputs
+    s.native = cudnn._pybind_module._SdpaThdBinder(s)
+    for i, role in enumerate(outputs):
+        facts[role] = facts["lse"]._replace(ptr=0x60000 + i * 0x1000)
+    return s, facts, frames
+
+
+@pytest.mark.parametrize("outputs", [("score_max", "score_sum_exp"), ("score_max",), ("score_sum_exp",)], ids=["both", "max", "sum_exp"])
+@pytest.mark.parametrize("layout", ["NH", "HN"])
+def test_native_score_outputs_match_python_contract(layout, outputs):
+    s, facts, _ = _score_fixture(layout, outputs)
+    frame = _equal(s, facts)
+    for i, role in enumerate(outputs):
+        assert frame[s.index[role + "_ptr"]] == 0x60000 + i * 0x1000
+    for role in {"score_max", "score_sum_exp"} - set(outputs):
+        assert frame[s.index[role + "_ptr"]] is None
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"dtype": "bfloat16"},
+        {"ptr": 0x60002},
+        {"device": (2, 1)},
+        {"shape": (1, 8, 15)},
+        {"strides": (128, 17, 1)},
+        {"span": 127},
+        "missing",
+    ],
+)
+def test_native_rejects_invalid_score_outputs(updates):
+    s, facts, frames = _score_fixture("HN")
+    _equal(s, facts)
+    changed = dict(facts)
+    if updates == "missing":
+        del changed["score_sum_exp"]
+    else:
+        changed["score_sum_exp"] = facts["score_sum_exp"]._replace(**updates)
+    with pytest.raises(ValueError):
+        _reference(s, changed)
+    with pytest.raises(ValueError):
+        _native(s, changed)
+
+
+def test_native_rejects_score_outputs_on_a_plan_without_them():
+    s, facts, _ = _fixture(layout="NH")
+    unexpected = dict(facts, score_max=facts["lse"]._replace(ptr=0x60000))
+    with pytest.raises(ValueError, match="without score_max"):
+        _native(s, unexpected)
+    with pytest.raises(ValueError, match="without score_max"):
+        _reference(s, unexpected)
+
+
+def test_native_score_outputs_need_an_unpadded_stats_reference():
+    s, _, _ = _fixture(layout="NH")
+    s.has_score_max, s.lse_padded = True, True
+    with pytest.raises(ValueError, match="unpadded Stats-layout reference"):
+        cudnn._pybind_module._SdpaThdBinder(s)
 
 
 @pytest.mark.parametrize("bind", [_native, _reference], ids=["native", "python"])
@@ -654,6 +734,38 @@ def test_native_thd_initial_wave_geometry_rebinds(hq, hk, pack, bindings):
             current[role] = facts[role]._replace(shape=(batch + 1,), span=batch + 1)
         assert _equal(s, current)[s.index["n_thd_units"]] == expected
         assert s.template == before and s.wave_policy == policy and s.wave_geometry == geometry
+
+
+@pytest.mark.parametrize(
+    "hq,hk,tokens_per_unit,bindings", [(24, 8, 168, [(1, 505, 32), (1, 504, 24), (2, 505, 40)]), (40, 8, 100, [(1, 501, 48)])], ids=["g3", "g5"]
+)
+def test_native_thd_whole_group_unit_geometry_bounds_the_packed_units(hq, hk, tokens_per_unit, bindings):
+    """A whole group the tile does not divide packs fewer tokens per unit than the unpacked bound assumes: the binder counts
+    the packed token clusters (G 3 at 505 tokens: 32 units, where the unpacked bound gives 24)."""
+    s, facts, _ = _fixture(layout=None, rank=3)
+    s.b, s.s_q_max, s.total_q, s.qh, s.kh = 4096, 65536, None, hq, hk
+    for role, heads in (("q", hq), ("k", hk), ("v", hk), ("o", hq)):
+        tokens = facts[role].shape[0]
+        s.decl[role] = (heads, 128, heads * 128, 128, 1, heads * 128)
+        facts[role] = facts[role]._replace(shape=(tokens, heads, 128), strides=(heads * 128, 128, 1), span=tokens * heads * 128)
+    s.template[s.index["n_thd_units"]] = 4096 * 65536
+    s.unit_geometry = (tokens_per_unit, hk)
+    s.native = cudnn._pybind_module._SdpaThdBinder(s)
+    for batch, tokens, expected in bindings:
+        current = dict(facts)
+        for role in ("q", "o"):
+            current[role] = facts[role]._replace(ptr=facts[role].ptr + tokens * 4096, shape=(tokens, hq, 128), span=tokens * hq * 128)
+        for role in ("q_lens", "kv_lens"):
+            current[role] = facts[role]._replace(shape=(batch + 1,), span=batch + 1)
+        assert _equal(s, current)[s.index["n_thd_units"]] == expected
+
+
+@pytest.mark.parametrize("geometry", [(0, 2), (168, 0), (168, 3), (168, 1), (168, 16)])
+def test_native_thd_rejects_invalid_unit_geometry(geometry):
+    s, _, _ = _fixture(layout=None)
+    s.unit_geometry = geometry
+    with pytest.raises(ValueError, match="unit geometry"):
+        cudnn._pybind_module._SdpaThdBinder(s)
 
 
 @pytest.mark.parametrize(

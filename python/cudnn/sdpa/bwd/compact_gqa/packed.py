@@ -64,7 +64,7 @@ class PackedReduce:
                     offset = cute.assume((cutlass.Int64(token) * 8 + head) * 256 + dim, divby=8)
                     cute.autovec_copy(outk, cute.make_tensor(dq.iterator + offset, cute.make_layout(8)))
 
-    run.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    run.set_name_prefix("cudnn")
 
 
 class PackedPre:
@@ -140,4 +140,4 @@ class PackedPre:
                     delta[head, dst] = cutlass.Float32(0.0)
                     lse2[head, dst] = cutlass.Float32(0.0)
 
-    run.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    run.set_name_prefix("cudnn")

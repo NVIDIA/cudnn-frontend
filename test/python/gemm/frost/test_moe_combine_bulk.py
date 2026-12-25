@@ -39,6 +39,7 @@ _SWAPPED = "CONFIG_sm100_256x256x128_128x256x64_cluster2x1_2ctamma"
 _DTYPES = [(cudnn.data_type.BFLOAT16, torch.bfloat16), (cudnn.data_type.HALF, torch.float16), (cudnn.data_type.FLOAT, torch.float32)]
 
 
+@pytest.mark.cpu_only_test
 @requires_sm100_tree
 @pytest.mark.parametrize("output_dt,_torch_dt", _DTYPES)
 def test_normal_two_cta_combine_uses_atomics(monkeypatch, output_dt, _torch_dt):

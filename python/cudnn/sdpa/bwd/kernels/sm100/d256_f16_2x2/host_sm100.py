@@ -23,8 +23,8 @@ chunking, the workspace carve, the standalone ``execute`` and every decline.  Th
 EXPLICITLY here -- ``api_dsl_sm107._stage3_cgrp_tile_mn`` keys on the Rubin line by design and is not widened -- and the
 stage-3 granularity comes from the 2x2 config's ``kv_pad_rows_2x2`` (the pair, NOT the 128-row block). D192 uses a
 single-CTA (128, 192) tile; D256 retains the (256, 256) pair. Both M tiles fit within one workspace write pair.
-Dense pairs with D_V in {192, 256} and D_V <= D_QK <= 256 compute on the D256 geometry; their tensor maps keep
-the real widths, so TMA zero-fills the loads past them and clips the stores.
+Every other pair with D_QK and D_V up to 256, dense or THD, computes on the D256 geometry; its tensor maps keep the
+real widths, so TMA zero-fills the loads past them and clips the stores.
 
 Native D192 folds dK into the main kernel, alongside dV; only dQ uses stage 3.
 The main kernel reuses dS in shared memory for dK and loads Q through its
@@ -46,7 +46,7 @@ from cudnn.sdpa.bwd import config_sm107 as _cfg
 from cudnn.sdpa.bwd import prepared_sm107 as _prepared
 from cudnn.sdpa.bwd.api_dsl_sm107 import _STAGE3_TILE_D256, SdpaBwdDslSm107
 
-from .contract import KERNEL_FILE as _2X2_KERNEL_FILE, SM100_TEMPLATE_TAG, sm100_head_pair_envelope
+from .contract import KERNEL_FILE as _2X2_KERNEL_FILE, SM100_TEMPLATE_TAG, SM107_ENVELOPE, sm100_head_pair_envelope, sm107_head_pair_envelope
 
 _SM100_D256_TEMPLATE_TAG = SM100_TEMPLATE_TAG
 _STAGE3_TILE_D192 = (128, 192)
@@ -59,6 +59,8 @@ class SdpaBwdDslSm100D256(SdpaBwdDslSm107):
     _NAME = "sdpa_bwd_sm100_d256"
     _BATCH_CHUNKING = True
     _BATCH_PADDED_BSHD = True
+    _DENSE_FLEX_IO = True
+    _BIAS_ARM = True
     _THD_SUPPORTED = True
     _THD_ORIGINS_SUPPORTED = True
     # dV owns each KV tile; dQ/dK GEMMs and the GQA fold reduce in fixed order.
@@ -114,8 +116,8 @@ class SdpaBwdDslSm100D256(SdpaBwdDslSm107):
         return super().check_support()
 
     def _check_head_dims(self) -> None:
-        """Native (256, 256) and (192, 128), plus the dense envelope pairs that compute on the (256, 256) geometry with
-        the tensor maps at their real widths (``contract.sm100_head_pair_envelope``)."""
+        """Native (256, 256) and (192, 128), plus the envelope pairs that compute on the (256, 256) geometry with the
+        tensor maps at their real widths (``contract.sm100_head_pair_envelope``)."""
         if self._native_half_d192():
             return
         dq, dv = self.head_dim_qk, self.head_dim_v
@@ -123,9 +125,8 @@ class SdpaBwdDslSm100D256(SdpaBwdDslSm107):
             return
         self._value_error_if(
             not sm100_head_pair_envelope(dq, dv),
-            f"{self._NAME}: head dims must be (256, 256), (192, 128), or d_v in {{192, 256}} with d_v <= d_qk <= 256 and d_qk a multiple of 8; got {dq} / {dv}",
+            f"{self._NAME}: head dims must be multiples of 8 up to 256; got {dq} / {dv}",
         )
-        self._value_error_if(self.thd, f"{self._NAME}: the head-pair envelope ({dq} / {dv}) is dense BSHD only")
 
     def _datapath_2x2_profile(self) -> int:
         """Profile 1 (one 64-row sub-block per CTA, 128-row kv block, 227 KiB, descriptor version 0) -- NOT the Rubin twin
@@ -145,4 +146,22 @@ class SdpaBwdDslSm100D256(SdpaBwdDslSm107):
         return _STAGE3_TILE_D256
 
 
-__all__ = ["SdpaBwdDslSm100D256"]
+class SdpaBwdDslSm107D256Envelope(SdpaBwdDslSm100D256):
+    """cc 10.7 half backward for the head pairs below (256, 256) that have no body of their own on that line.
+
+    The SM100 row's chain unchanged: the 2x2 main kernel at profile 1 on the (256, 256) geometry, tensor maps at the
+    real widths, both stage-3 GEMMs at the (256, 256) tile. (192, 128) and (256, 256) stay with their own rows.
+    """
+
+    _NAME = SM107_ENVELOPE
+    _BINDING_NAME = SdpaBwdDslSm100D256._NAME  # the SM100 row's host frame
+
+    def _check_head_dims(self) -> None:
+        dq, dv = self.head_dim_qk, self.head_dim_v
+        self._value_error_if(
+            not sm107_head_pair_envelope(dq, dv),
+            f"{self._NAME}: head dims must be multiples of 8 up to 256, other than (256, 256) and (192, 128); got {dq} / {dv}",
+        )
+
+
+__all__ = ["SdpaBwdDslSm100D256", "SdpaBwdDslSm107D256Envelope"]

@@ -55,6 +55,8 @@ from moe_ep.moe_ep_test_support import (
     _sm107_device,
     _training_abi_prepared,
     _training_config,
+    _training_device,
+    _training_wgrad_supported,
     _training_prepared_pair,
     _unpack_wgrad_scale_part_bytes,
 )
@@ -77,6 +79,7 @@ _OPERAND_NAMES = (
 # Host-only contract
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("m", "n", "tile", "cluster"),
@@ -95,12 +98,14 @@ def test_wgrad_tile_divides_problem_and_pins_k_to_padding(m, n, tile, cluster):
     assert tile[2] == _wgrad_compile.WGRAD_TILE_K == 128
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_tile_selection_declines_partial_tiles():
     assert select_wgrad_tile(64, 512) is None
     assert select_wgrad_tile(128, 64) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_input_order_routes_global_pitch_k_major_to_tensor2d():
     assert wgrad_input_order(False, False) == "tensor_ragged"
@@ -108,6 +113,7 @@ def test_wgrad_input_order_routes_global_pitch_k_major_to_tensor2d():
     assert wgrad_input_order(True, False) == "tensor2d"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_scale_view_is_zero_copy():
     exact = torch.zeros((256, 8), dtype=torch.uint8).view(torch.float8_e8m0fnu)
@@ -126,6 +132,7 @@ def test_wgrad_scale_view_is_zero_copy():
         scale_view(torch.zeros((16, 256), dtype=torch.uint8).view(torch.float8_e8m0fnu).T, 256, 256)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_discrete_output_view_aliases_pointer_table():
     table = torch.arange(4, dtype=torch.int64)
@@ -137,6 +144,7 @@ def test_wgrad_discrete_output_view_aliases_pointer_table():
         assert view.data_ptr() == table.data_ptr()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_dense_wgrad_outputs_resolve_both_layouts():
     config = _training_config()
@@ -154,6 +162,7 @@ def test_dense_wgrad_outputs_resolve_both_layouts():
     }
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize(
     ("fc1", "message"),
@@ -174,6 +183,7 @@ def test_dense_wgrad_outputs_reject_unbindable_tensors(fc1, message):
         validate_training_wgrad_outputs(config, out, device=torch.device("cpu"))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_discrete_wgrad_outputs_validate_tables_and_layout():
     config = _training_config()
@@ -196,6 +206,7 @@ def test_discrete_wgrad_outputs_validate_tables_and_layout():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_operand_validation_names_the_operand():
     requirement = ((4,), (1,), torch.int32, 1)
@@ -209,11 +220,47 @@ def test_wgrad_operand_validation_names_the_operand():
         validate_training_wgrad_operands(object(), requirements, device=torch.device("cpu"))
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_wgrad_declines_architectures_without_a_wgrad_kernel():
+    from cudnn.moe_ep._megamoe_backend.mxfp8._wgrad_compile import wgrad_unavailable_reason
+
+    # Decided before any DSL probe, so the reason holds on every installation.
+    reason = wgrad_unavailable_reason((10, 0))
+    assert reason is not None and "not supported on Blackwell SM100" in reason
+    with pytest.raises(NotImplementedError, match="compute capability 10.3"):
+        wgrad_unavailable_reason((10, 3))
+
+
+@pytest.mark.L0
+def test_training_wgrad_declines_on_device_without_a_wgrad_kernel():
+    device = _training_device()
+    if _training_wgrad_supported(device):
+        pytest.skip("this training architecture has a WGrad kernel")
+    capacity = 256
+    with MoeEp(
+        _training_config(
+            num_experts=_EXPERTS,
+            hidden_size=_HIDDEN,
+            intermediate_size=_INTERMEDIATE,
+            top_k=2,
+            max_tokens_per_rank=capacity,
+            physical_recv_pool_rows=_round_up(capacity * 2 + 128 * _EXPERTS, 128),
+            combine_format="bf16",
+        ).public_config
+    ) as op:
+        # Forward and backward still prepare; only WGrad is declined, before any operand check.
+        op.prepare_training(device=device)
+        with pytest.raises(RuntimeError, match="WGrad is not supported on Blackwell SM100"):
+            op.training_wgrad(None, out=None)
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_gate_probes_the_tma_residue_op(monkeypatch):
     pytest.importorskip("cutlass")
     try:
-        _cutedsl.require_rubin_cutedsl()
+        _cutedsl.require_megamoe_cutedsl()
     except RuntimeError as error:
         pytest.skip(str(error))
     import cutlass._mlir.dialects.cute_nvgpu as cute_nvgpu_ir
@@ -228,6 +275,7 @@ def test_wgrad_gate_probes_the_tma_residue_op(monkeypatch):
     assert _cutedsl.rubin_wgrad_cutedsl_error() is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_gate_names_the_required_dsl_when_none_is_installed(monkeypatch):
     monkeypatch.setattr(_cutedsl, "_public_cutedsl_version", lambda: None)
@@ -236,6 +284,7 @@ def test_wgrad_gate_names_the_required_dsl_when_none_is_installed(monkeypatch):
     assert reason is not None and "nvidia-cutlass-dsl>=4.8.0" in reason and "no CUTLASS DSL is installed" in reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_gate_reports_an_old_public_dsl(monkeypatch):
     monkeypatch.setattr(_cutedsl, "_public_cutedsl_version", lambda: "4.7.1")
@@ -243,6 +292,7 @@ def test_wgrad_gate_reports_an_old_public_dsl(monkeypatch):
     assert reason is not None and "4.7.1" in reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_preparation_requires_128_padding(monkeypatch):
     monkeypatch.setattr(_wgrad_compile, "require_rubin_wgrad_cutedsl", lambda: None)
@@ -267,6 +317,7 @@ def test_wgrad_preparation_requires_128_padding(monkeypatch):
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_wgrad_reports_why_it_is_unavailable():
     op = MoeEp(_training_config().public_config)
@@ -298,6 +349,7 @@ def _fake_wgrad(pool_rows: int) -> PreparedMxfp8Wgrad:
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_workspace_reserves_the_wgrad_region_only_when_prepared():
     config = _training_config()
@@ -335,6 +387,7 @@ def test_training_workspace_reserves_the_wgrad_region_only_when_prepared():
         )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_abi_fingerprint_covers_the_wgrad_plan():
     config = _training_config(ep_size=2, ep_global_ranks=(0, 1))
@@ -450,7 +503,7 @@ _EXPERTS = 4
 @pytest.fixture(scope="module")
 def wgrad_op():
     device = _sm107_device()
-    _require_training_wgrad()
+    _require_training_wgrad(device)
     capacity = 512
     top_k = 2
     with MoeEp(
@@ -753,7 +806,7 @@ _LARGE_COUNTS = (2048, 1500, 1024, 0, 1, 1793, 640, 2047)
 @pytest.fixture(scope="module")
 def wgrad_op_large():
     device = _sm107_device()
-    _require_training_wgrad()
+    _require_training_wgrad(device)
     capacity = 8192
     top_k = 2
     with MoeEp(

@@ -33,6 +33,10 @@ from a warp-uniform GMEM load (:func:`additive_vec_granules`): nothing is staged
 address, so the LSU broadcasts one sector per instruction.  A granule past the vector's end is CLAMPED to the last
 in-bounds one (the band / padding mask masks those columns anyway), which is why the vector's extent must be
 whole granules (``S_kv % 8 == 0``) and its base / batch stride 16-byte aligned -- typed declines on the row.
+
+The PER-CELL bias takes the same granule loads and the same FFMA where the tile's operands leave the block no SMEM
+(``CFG.BIAS_MODE == 4``): each softmax lane reads its own query row (:func:`additive_row_offset`), nothing is staged
+and no barrier row is added.
 """
 
 from typing import NamedTuple
@@ -263,10 +267,18 @@ def additive_granule_elems(dtype) -> int:
     raise TypeError(f"additive_granule_elems: dtype must be BFloat16, Float16 or Float32, got {dtype}")
 
 
-def additive_vec_granules(vec_tensor, batch_idx, kv_col, seq_kv_len, n: int, *, dtype):
+def additive_row_offset(bias_tensor, batch_idx, head_idx, q_row):
+    """Trace-time helper: the element offset of query row ``q_row`` of a per-cell additive bias (a ``(B_b, H_b, S_q, S_kv)``
+    tensor whose key dim is contiguous; a broadcast dim is bound with stride 0), the ``row`` of :func:`additive_vec_granules`."""
+    sb, sh, sq = (cutlass.Int64(bias_tensor.stride[i]) for i in range(3))
+    return batch_idx.to(cutlass.Int64) * sb + head_idx.to(cutlass.Int64) * sh + q_row.to(cutlass.Int64) * sq
+
+
+def additive_vec_granules(vec_tensor, batch_idx, kv_col, seq_kv_len, n: int, *, dtype, row=None):
     """Trace-time helper: the ``n`` consecutive values of a per-key additive vector (a ``(B, S_kv)`` tensor in ``dtype``
     whose key dim is contiguous; a batch stride of 0 broadcasts one row) starting at key ``kv_col`` of batch ``batch_idx``,
     as a Python list of ``n / G`` 16-byte granule loads (``Vector[dtype, G]``, ``G`` = :func:`additive_granule_elems`).
+    ``row`` (an element offset, :func:`additive_row_offset`) reads the calling lane's row of a per-cell bias instead.
 
     Every lane of the warp loads the SAME addresses (the vector has no query-row axis), so one instruction per granule
     costs one LSU sector; the 16-byte form (``alignment=16``) is what keeps ptxas on ``LDG.E.128`` (frost-tile-dsl s11
@@ -279,7 +291,8 @@ def additive_vec_granules(vec_tensor, batch_idx, kv_col, seq_kv_len, n: int, *, 
     if n % G:
         raise ValueError(f"additive_vec_granules: n={n} must be whole {G}-element granules")
     shift = G.bit_length() - 1
-    row = batch_idx.to(cutlass.Int64) * cutlass.Int64(vec_tensor.stride[0])
+    if row is None:
+        row = batch_idx.to(cutlass.Int64) * cutlass.Int64(vec_tensor.stride[0])
     base = Pointer(vec_tensor.iterator.raw_ptr(), dtype=dtype)
     # the last granule-aligned column below the live length (0 when the length is 0: the body never runs on an empty item)
     last = cute.math.max(((seq_kv_len - cutlass.Int32(1)) >> cutlass.Int32(shift)) << cutlass.Int32(shift), cutlass.Int32(0))

@@ -18,11 +18,14 @@ from cudnn.cpp_launcher import cpp_launched
 from cudnn.gemm.cutedsl.grouped.unfused._bf16_api import _validate_pointer_tensor
 from cudnn.tensor_adapter import (
     canonicalize_unit_dim_strides,
+    cuda_is_available,
     detect_framework,
     framework_dtype,
+    get_compute_capability,
     get_device,
     get_shape,
     get_strides,
+    has_tcgen05,
 )
 
 from ..backend_utils import (
@@ -99,8 +102,8 @@ _BLOCK_SCALED_JAX_ERROR = (
 class GroupedGemmWgradSm100(APIBase):
     """Stable public facade that selects the WGrad backend during support checking.
 
-    ``pdl_mode`` and ``sample_scheduler_counter`` (with ``scheduler_counter_tensor`` in ``execute``) run one MXFP8 wgrad
-    as several launches that share a caller-owned claim counter; they are block-scaled only. See
+    ``pdl_mode`` and ``sample_scheduler_counter`` (with ``scheduler_counter_tensor`` in ``execute``) run one wgrad as
+    several launches that share a caller-owned claim counter, on both backends. See
     ``GroupedGemmWgradBlockScaledAPI`` for their contract, in short: a non-default ``pdl_mode`` requires ``use_pdl`` and
     excludes ``launch_pdl_dependents_at_entry``, and with ``pdl_mode="trigger_then_wait_at_exit"`` the caller guarantees
     that no input of this GEMM is written by the grid right before it on the stream.
@@ -158,6 +161,8 @@ class GroupedGemmWgradSm100(APIBase):
         launch_pdl_dependents_at_entry: bool = False,
         pdl_mode: str = "wait_at_start",
         sample_scheduler_counter: Optional[torch.Tensor] = None,
+        streaming_signal_rows: int = 0,
+        producer_is_pdl_primary: bool = False,
     ) -> None:
         super().__init__()
         check_pdl_mode(pdl_mode, use_pdl, launch_pdl_dependents_at_entry)
@@ -189,14 +194,15 @@ class GroupedGemmWgradSm100(APIBase):
             )
             self.backend = backend
             if backend is GroupedGemmBackend.BF16:
-                kwargs = dict(kwargs)
-                if kwargs.pop("pdl_mode") != "wait_at_start" or kwargs.pop("sample_scheduler_counter") is not None:
-                    raise ValueError("pdl_mode and sample_scheduler_counter require the block-scaled WGrad backend")
                 self._implementation = GroupedGemmWgradBf16API(**kwargs)
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
                     raise ValueError(_BLOCK_SCALED_JAX_ERROR)
-                self._implementation = GroupedGemmWgradBlockScaledAPI(**kwargs)
+                bf16_only = ("streaming_signal_rows", "producer_is_pdl_primary")
+                for name in bf16_only:
+                    if kwargs[name]:
+                        raise ValueError(f"{name} requires the BF16 WGrad backend")
+                self._implementation = GroupedGemmWgradBlockScaledAPI(**{k: v for k, v in kwargs.items() if k not in bf16_only})
             self._kernel = self._implementation._kernel
             self.weight_mode = self._implementation.weight_mode
         supported = self._implementation.check_support()
@@ -230,6 +236,8 @@ class GroupedGemmWgradSm100(APIBase):
         global_scale_b: None = None,
         current_stream: Optional[cuda.CUstream] = None,
         descriptor_workspace: None = None,
+        scheduler_counter_tensor: Optional[torch.Tensor] = None,
+        streaming_signal: Optional[torch.Tensor] = None,
     ) -> None: ...
 
     # Block-scaled implementation
@@ -267,11 +275,10 @@ class GroupedGemmWgradSm100(APIBase):
         descriptor_workspace: Optional[torch.Tensor] = None,
         scheduler_counter_tensor: Optional[torch.Tensor] = None,
         _workspace=None,
+        streaming_signal: Optional[torch.Tensor] = None,
     ) -> None:
         if self._implementation is None:
             raise RuntimeError("Kernel not compiled; call compile() first")
-        if scheduler_counter_tensor is not None and not isinstance(self._implementation, GroupedGemmWgradBlockScaledAPI):
-            raise ValueError("scheduler_counter_tensor requires the block-scaled WGrad backend")
         if descriptor_workspace is not None and not isinstance(
             self._implementation,
             GroupedGemmWgradBlockScaledAPI,
@@ -295,6 +302,10 @@ class GroupedGemmWgradSm100(APIBase):
             execute_kwargs["_workspace"] = _workspace
         if scheduler_counter_tensor is not None:
             execute_kwargs["scheduler_counter_tensor"] = scheduler_counter_tensor
+        if streaming_signal is not None:
+            if not isinstance(self._implementation, GroupedGemmWgradBf16API):
+                raise ValueError("streaming_signal requires the BF16 WGrad backend")
+            execute_kwargs["streaming_signal"] = streaming_signal
         self._implementation.execute(**execute_kwargs)
 
 
@@ -355,11 +366,13 @@ def grouped_gemm_wgrad_wrapper_sm100(
     descriptor_workspace: Optional[torch.Tensor] = None,
     atomic_counter_claim: bool = False,
     scheduler_counter_tensor: Optional[torch.Tensor] = None,
+    streaming_signal: Optional[torch.Tensor] = None,
+    streaming_signal_rows: int = 0,
 ) -> TupleDict:
     """Compile and execute grouped GEMM wgrad through the selected backend API.
 
-    ``scheduler_counter_tensor`` (torch block-scaled, with ``atomic_counter_claim``): a caller-owned contiguous 1-D CUDA
-    int32 claim counter in place of the per-call one. No launch resets it; the caller zeroes it on the stream before the
+    ``scheduler_counter_tensor`` (torch, with ``atomic_counter_claim``): a caller-owned contiguous 1-D CUDA
+    int32 claim counter (one element for BF16) in place of the per-call one. No launch resets it; the caller zeroes it on the stream before the
     first of the calls that share it, and those calls split one tile list.
     """
     if sfa_tensor is not None and detect_framework(a_tensor) == "jax":
@@ -375,6 +388,7 @@ def grouped_gemm_wgrad_wrapper_sm100(
             ("descriptor_workspace", descriptor_workspace is not None),
             ("atomic_counter_claim", atomic_counter_claim is not False),
             ("scheduler_counter_tensor", scheduler_counter_tensor is not None),
+            ("streaming_signal", streaming_signal is not None or streaming_signal_rows != 0),
         ):
             if rejected:
                 raise ValueError(f"{name} is unsupported for the JAX MXFP8 path")
@@ -418,6 +432,8 @@ def grouped_gemm_wgrad_wrapper_sm100(
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         atomic_counter_claim,
         wrapper_operand_meta(scheduler_counter_tensor),
+        streaming_signal is not None,
+        streaming_signal_rows,
     )
     memo = _wgrad_wrapper_memo.get(memo_key)
     if memo is not None:
@@ -439,6 +455,7 @@ def grouped_gemm_wgrad_wrapper_sm100(
             global_scale_b=global_scale_b,
             current_stream=current_stream,
             scheduler_counter_tensor=scheduler_counter_tensor,
+            streaming_signal=streaming_signal,
         )
         return TupleDict(wgrad_tensor=wgrad_tensor)
 
@@ -482,8 +499,8 @@ def grouped_gemm_wgrad_wrapper_sm100(
         raise ValueError(_BLOCK_SCALED_JAX_ERROR)
     if descriptor_workspace is not None and (backend is not GroupedGemmBackend.BLOCK_SCALED or framework != "torch"):
         raise ValueError("descriptor_workspace is supported only for torch block-scaled WGrad")
-    if scheduler_counter_tensor is not None and (backend is not GroupedGemmBackend.BLOCK_SCALED or framework != "torch"):
-        raise ValueError("scheduler_counter_tensor is supported only for torch block-scaled WGrad")
+    if scheduler_counter_tensor is not None and framework != "torch":
+        raise ValueError("scheduler_counter_tensor is supported only for torch WGrad")
     wgrad_shape = (expert_cnt, hidden, intermediate)
     if wgrad_tensor is None and wgrad_ptrs is None:
         wgrad_tensor = wgrad_allocate_output(framework, wgrad_shape, wgrad_dtype, accumulate_on_output, a_tensor, current_stream)
@@ -517,6 +534,7 @@ def grouped_gemm_wgrad_wrapper_sm100(
         backend is GroupedGemmBackend.BLOCK_SCALED
         and output_mode == "dense"
         and dense_output_token_class(tokens_sum, expert_cnt, get_device_type() == "rubin"),
+        streaming_signal_rows,
     )
     op = _cache_of_GroupedGemmWgradSm100Objects.get(cache_key)
     if op is None:
@@ -550,6 +568,7 @@ def grouped_gemm_wgrad_wrapper_sm100(
             input_order=input_order,
             atomic_counter_claim=atomic_counter_claim,
             sample_scheduler_counter=scheduler_counter_tensor,
+            streaming_signal_rows=streaming_signal_rows,
         )
         if output_mode == "dense":
             common["sample_wgrad"] = wgrad_tensor
@@ -581,9 +600,70 @@ def grouped_gemm_wgrad_wrapper_sm100(
         global_scale_b=global_scale_b,
         current_stream=current_stream,
         scheduler_counter_tensor=scheduler_counter_tensor,
+        streaming_signal=streaming_signal,
     )
     return TupleDict(wgrad_tensor=wgrad_tensor)
 
 
 grouped_gemm_wgrad_wrapper_sm100.supports_canonical_layouts = True
 grouped_gemm_wgrad_wrapper_sm100.supports_bf16_canonical_layouts = True
+
+
+def _check_backward_gpu(a_tensor) -> None:
+    """Raise unless the operands' GPU (the current GPU for traced or multi-device JAX arrays) is SM100+ with tcgen05."""
+    if not cuda_is_available():
+        raise RuntimeError("CUDA is not available")
+    framework = detect_framework(a_tensor)
+    device = get_device(a_tensor) if framework == "torch" else None
+    device_index = device.index if device is not None and device.type == "cuda" else None
+    if framework == "jax":
+        import jax
+
+        # A traced operand has no placement under jax.jit; check the current GPU for it.
+        devices = () if isinstance(a_tensor, jax.core.Tracer) else a_tensor.devices()
+        if len(devices) == 1 and next(iter(devices)).platform == "gpu":
+            device_index = next(iter(devices)).local_hardware_id
+    major, minor = get_compute_capability(device_index)
+    if not has_tcgen05(major):
+        raise RuntimeError(f"grouped_gemm_wgrad_backward requires SM100+ with tcgen05 (not cc 12.x), found SM{major * 10 + minor}")
+
+
+def grouped_gemm_wgrad_backward(
+    a_tensor: torch.Tensor,
+    b_tensor: torch.Tensor,
+    sfa_tensor: torch.Tensor,
+    sfb_tensor: torch.Tensor,
+    offsets_tensor: torch.Tensor,
+    output_mode: str = "dense",
+    wgrad_tensor: Optional[torch.Tensor] = None,
+    wgrad_ptrs: Optional[torch.Tensor] = None,
+    global_scale_a: Optional[torch.Tensor] = None,
+    global_scale_b: Optional[torch.Tensor] = None,
+    acc_dtype: Optional[torch.dtype] = None,
+    wgrad_dtype: Optional[torch.dtype] = None,
+    mma_tiler_mn: Tuple[int, int] = (256, 256),
+    cluster_shape_mn: Optional[Tuple[int, int]] = None,
+    sf_vec_size: int = 16,
+    sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
+    accumulate_on_output: bool = False,
+    input_order: WGradInputOrder | str = WGradInputOrder.Tensor2D,
+    current_stream: Optional[cuda.CUstream] = None,
+    *,
+    descriptor_workspace: Optional[torch.Tensor] = None,
+    atomic_counter_claim: bool = False,
+    scheduler_counter_tensor: Optional[torch.Tensor] = None,
+    streaming_signal: Optional[torch.Tensor] = None,
+    streaming_signal_rows: int = 0,
+) -> TupleDict:
+    """Grouped GEMM wgrad backward: the public entry, selected by the operands' GPU.
+
+    Takes the arguments of :func:`grouped_gemm_wgrad_wrapper_sm100` and returns the same ``TupleDict``. SM100-family
+    GPUs with tcgen05 run :func:`grouped_gemm_wgrad_wrapper_sm100`; other GPUs raise ``RuntimeError``. See
+    docs/operations/gemm_fusions/grouped_gemm_wgrad.md.
+    """
+    _check_backward_gpu(a_tensor)
+    return grouped_gemm_wgrad_wrapper_sm100(**locals())
+
+
+grouped_gemm_wgrad_backward.supports_canonical_layouts = True
+grouped_gemm_wgrad_backward.supports_bf16_canonical_layouts = True

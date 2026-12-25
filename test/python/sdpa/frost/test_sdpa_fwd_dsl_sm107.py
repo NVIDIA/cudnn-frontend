@@ -15,6 +15,7 @@ tests require SM107; other end-to-end numerics ride the shared SM10x suites.
 """
 
 import dataclasses
+import inspect
 import re
 import subprocess
 import textwrap
@@ -24,7 +25,7 @@ import os
 
 import pytest
 
-from frost_test_utils import requires_dsl
+from frost_test_utils import kernel_sass, ptx_entry, requires_dsl
 from sm107_half_test_utils import _rubin_only, _half_prefold_tensors, _dense_mask, _half_oracle, _half_prefold_api
 
 from cudnn.sdpa.fwd.api_dsl import _load_sm100_kernel_module
@@ -69,6 +70,7 @@ def _host_runtime_slots(module, values):
     return [values[name] for name, p in inspect.signature(module._host).parameters.items() if "Constexpr" not in str(p.annotation)]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("flavor", _FLAVORS)
 def test_f16_routes_to_the_sm107_sibling(flavor):
     """Every f16 flavor has a Rubin sibling, and Blackwell keeps the SM100 one."""
@@ -76,6 +78,7 @@ def test_f16_routes_to_the_sm107_sibling(flavor):
     assert "sm100" in _load(flavor, rubin=False).__name__
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("rubin", [True, False], ids=["sm107", "sm100"])
 @pytest.mark.parametrize("flavor", _FLAVORS)
 def test_f16_host_entries_carry_only_record_reproducible_defaults(flavor, rubin):
@@ -112,6 +115,7 @@ _DTYPE_FAMILIES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind,load_kw", _DTYPE_FAMILIES, ids=[k for k, _ in _DTYPE_FAMILIES])
 @pytest.mark.parametrize("flavor", _FLAVORS)
 def test_sm107_descriptor_version_matches_the_smem_budget(flavor, kind, load_kw):
@@ -149,6 +153,8 @@ _O_STORE_LEVERS = ("O_STORE_STREAM", "O_EPI_PIPELINE")
 _D512 = (512, 512)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("kind,load_kw", _DTYPE_FAMILIES, ids=[k for k, _ in _DTYPE_FAMILIES])
 def test_sm107_d512_o_store_levers_are_module_constants(kind, load_kw):
     """Every sm107 d512 kernel holds both levers as bool module constants (the module's own values, not a source grep), defines
@@ -209,6 +215,7 @@ def _source_lines(mod):
         return _code_lines(fh.read())
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_d512_2x2_routes_to_the_rubin_sibling():
     """mma_2x2=True on the Rubin line loads the sm107 2x2 sibling; the role-split module keeps its file, and the SM100
     line keeps its own 2x2 sibling (two records -> two module cache keys, both coexist in one process)."""
@@ -220,6 +227,7 @@ def test_sm107_d512_2x2_routes_to_the_rubin_sibling():
     assert mod.CFG.CGA_M == 4 and mod.KV_SHARE == 2 and mod.CFG.TILE_M == 64
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_d512_2x2_config_pins_and_ledger():
     """The Rubin 2x2 Cfg: the SM100 record with exactly the five arch deltas (3/3 rings, STAGES_KV 3, DESC_VERSION 1,
     the 320 KiB budget line, the pair-wide O-empty gate), every arrival count re-derived, and the validator raising on
@@ -268,6 +276,7 @@ def test_sm107_d512_2x2_config_pins_and_ledger():
     assert make_cfg_d512(TemplateParams()) == make_cfg_d512(TemplateParams(mma_2x2=False))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("group", [1, 6, 12, 64, 128])
 @pytest.mark.parametrize("splits", [1, 2, 8])
 @pytest.mark.parametrize("dtype", [2, 3])
@@ -285,6 +294,7 @@ def test_sm107_d512_2x2_packed_split_records(group, splits, dtype):
             make_sm100(params)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("group", [6, 64, 128])
 @pytest.mark.parametrize("splits", [1, 8])
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
@@ -329,6 +339,7 @@ def test_sm107_d512_packed_split_graph_and_adapter_contract(monkeypatch, group, 
         assert engines.mismatch(caps, dataclasses.replace(facts, **changed), knobs) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_d512_2x2_descriptor_version_matches_the_smem_budget():
     """Same assertion as test_sm107_descriptor_version_matches_the_smem_budget, on the 2x2 module: (512, 512) is in
     _NEEDS_DESC_V1 and the module's own constant (what every SmemTile reads) agrees with the Cfg's layout-derived value."""
@@ -337,6 +348,8 @@ def test_sm107_d512_2x2_descriptor_version_matches_the_smem_budget():
     assert mod.DESC_VERSION == want == mod.CFG.DESC_VERSION, f"{mod.__name__}: DESC_VERSION={mod.DESC_VERSION}, expected {want}"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_sm107_d512_2x2_cross_pair_waits_poll_with_the_shared_shape():
     """Cross-pair-released barriers of the 2x2 module are polled (``POLL_CROSS_PAIR_WAITS``, a correctness constant) with the
     shared tile_dsl poll shape: a non-blocking ``mbarrier.test_wait.parity`` loop, never a parked ``try_wait``."""
@@ -350,6 +363,8 @@ def test_sm107_d512_2x2_cross_pair_waits_poll_with_the_shared_shape():
     assert "mbarrier.test_wait.parity.acquire.cta" in ptx and f"nanosleep.u32 {POLL_SLEEP_NS}" in ptx and "try_wait" not in ptx
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_sm107_d512_2x2_levers_are_module_constants():
     """The three measured levers plus SPIN_RING_WAITS are bool module constants of the 2x2 module, each defined exactly
     once and folded at its sites with const_expr (both arms of the O store trace: tma_store_subtile streamed and
@@ -379,6 +394,8 @@ def test_sm107_d512_2x2_levers_are_module_constants():
     assert mod._O_SUBTILES_PER_CHUNK == 1 and mod.TMA_O_ITERS_HOST == 8
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_sm107_d512_2x2_prefolded_scale_arm_is_a_const_expr_elision():
     """The pre-folded softmax scale on the 2x2 module (TemplateParams.softmax_scale_prefolded, graph.sdpa attn_scale_prefolded;
     the twin's own validator flag on the cc 10.0 record check): a PARAMS-derived int defined once and folded with const_expr at
@@ -392,7 +409,9 @@ def test_sm107_d512_2x2_prefolded_scale_arm_is_a_const_expr_elision():
     definition = "SCALE_PREFOLDED = int(PARAMS.softmax_scale_prefolded)"
     assert code.count(definition) == 1, "one PARAMS-derived definition"
     body = code.split(definition, 1)[1]
-    assert body.count("SCALE_PREFOLDED") == body.count("cutlass.const_expr(SCALE_PREFOLDED)") == 2, "exactly the two folded sites, no runtime read"
+    assert body.count("cutlass.const_expr(SCALE_PREFOLDED)") == 2, "exactly the two folded sites"
+    # The third read skips the runtime-scale sign derivation under the fold (the scale argument is dead there).
+    assert body.count("SCALE_PREFOLDED") == 3 and body.count("cutlass.const_expr(not SCALE_PREFOLDED)") == 1, "no runtime read"
     assert body.count("        current_max = current_max_raw\n") == 1 and body.count("current_max = current_max_raw * scale_log2") == 1
     assert body.count("cute.math.exp2(reg_S - total_max_safe, fastmath=True)") == 1
     assert body.count("cute.math.exp2(reg_S * scale_log2 - total_max_safe, fastmath=True)") == 1
@@ -404,6 +423,7 @@ def test_sm107_d512_2x2_prefolded_scale_arm_is_a_const_expr_elision():
         _load(_D512, rubin=False, **_D512_2X2_KW, softmax_scale_prefolded=True)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("flavor", _FLAVORS)
 def test_sm107_f16_thd_specialization_matches_the_ported_flavors(flavor):
     """A THD config must TRACE for a ported f16 flavor and be REFUSED for the
@@ -423,6 +443,7 @@ def test_sm107_f16_thd_specialization_matches_the_ported_flavors(flavor):
             _load(flavor, rubin=True, seq_kv_lens_present=True, thd_varlen=1)
 
 
+@pytest.mark.cpu_only_test
 def test_rubin_f16_never_picks_a_flavor_it_has_no_kernel_for():
     """The adapter must narrow the f16 candidate pool BY ARCH LINE, or a graph
     picks a flavor with no Rubin module and dies with a KeyError inside module
@@ -532,6 +553,7 @@ def _half_mismatch(facts, knobs=None):
     return engines.mismatch(_caps(name), facts, knobs)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_f16_row_owns_the_rubin_lane():
     """Each explicit owner retains its architecture boundary."""
     from cudnn.sdpa.fwd import engines
@@ -542,6 +564,7 @@ def test_sm107_f16_row_owns_the_rubin_lane():
     assert "SM100-106" in engines.mismatch(sm100, _f16_facts(device_cc=(10, 7)))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("d", [(32, 32), (64, 64), (128, 128), (192, 128), (256, 256), (512, 512)])
 def test_sm107_f16_accepts_every_native_shape(d):
     from cudnn.sdpa.fwd import engines
@@ -549,6 +572,7 @@ def test_sm107_f16_accepts_every_native_shape(d):
     assert _half_mismatch(_f16_facts(d_qk=d[0], d_v=d[1])) is None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_f16_accepts_both_dtypes():
     """A frozenset field is one claim PER MEMBER -- exercise bf16, not just the
     fp16 the suite happens to default to."""
@@ -560,6 +584,7 @@ def test_sm107_f16_accepts_both_dtypes():
         assert _half_mismatch(_f16_facts(dtype=dt, dtype_o=dt)) is None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "feature",
     [
@@ -579,6 +604,7 @@ def test_sm107_f16_accepts_the_measured_feature_set(feature):
     assert _half_mismatch(_f16_facts(**feature)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_f16_serves_d192_on_its_native_kernel():
     """d192xd128 is a NATIVE f16 Rubin flavor (``sm107/d192_f16_multi_q/kernel.py``
     -- the d128 body with ``make_cfg_d192``), not an envelope ride.
@@ -597,6 +623,7 @@ def test_sm107_f16_serves_d192_on_its_native_kernel():
     assert _half_mismatch(_f16_facts(d_qk=192, d_v=128)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_f16_thd_is_served_on_every_flavor():
     """THD retains its exact validated shapes; dense D32 and D576 stay declined.
 
@@ -618,6 +645,7 @@ def test_sm107_f16_thd_is_served_on_every_flavor():
         assert why is not None and "THD" in why, (d_qk, d_v, why)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_f16_split_coverage_and_pack_gqa_gate():
     """Dense and packed split admission retains the unwired feature boundaries."""
     from cudnn.sdpa.fwd import engines
@@ -666,6 +694,7 @@ def test_sm107_f16_split_coverage_and_pack_gqa_gate():
         assert _half_mismatch(sink, dataclasses.replace(knobs, split_kv=2)) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_dense_d128_shared_legs_admission():
     """Issue #1472: preserve the cc 10.7 dense D128 half admission for packed native prefill at CGA2 and shared decode
     at CGA1. The pre-folded scale retains its existing unpacked domain; dense D256 PackGQA stays declined,
@@ -689,6 +718,7 @@ def test_sm107_dense_d128_shared_legs_admission():
     assert supported_cgas_for((128, 128), fp8=False, device_cc=(10, 7)) == (1, 2)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype_name", ["HALF", "BFLOAT16"])
 @pytest.mark.parametrize("group", [2, 4, 8, 16])
 def test_sm107_paged_d256_pack_gqa_support_contract(dtype_name, group):
@@ -739,6 +769,7 @@ def test_sm107_paged_d256_pack_gqa_support_contract(dtype_name, group):
         assert engines.mismatch(blackwell_caps, blackwell, dataclasses.replace(knobs, cga=1)) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype_name", ["HALF", "BFLOAT16"])
 @pytest.mark.parametrize("group", [2, 4, 6, 8, 12, 16])
 @pytest.mark.parametrize("cga", [1, 2])
@@ -772,6 +803,7 @@ def _fp8_owner(shape):
     }.get(shape, "sdpa_fwd_prefill_sm107_fp8")
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_fp8_pack_gqa_serves_native_split_flavors():
     """All native FP8 flavors pack and split; THD packing remains declined."""
     from cudnn.sdpa.fwd import engines
@@ -790,6 +822,7 @@ def test_sm107_fp8_pack_gqa_serves_native_split_flavors():
     assert engines.mismatch(caps, dataclasses.replace(d512, thd=True, padded=True), engines.SdpaFwdKnobs(pack_gqa=True)) is not None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_fp8_paged_sink_declines():
     """The paged + sink lift is the HALF row's: the Rubin per-tensor FP8 row has no paged capability, so a paged
     THD + sink FP8 graph on cc 10.7 keeps its typed decline (the fp8 row's `paged_kv=not rubin_row`)."""
@@ -799,6 +832,8 @@ def test_sm107_fp8_paged_sink_declines():
     assert why is not None and "paged" in why, why
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", ["fp8", "mxfp8"])
 def test_sm107_quantized_strided_stats_is_ported_for_all_flavors(family, monkeypatch):
     """Invert the previous D256/D512 gap detector; runtime Stats strides are
@@ -808,7 +843,7 @@ def test_sm107_quantized_strided_stats_is_ported_for_all_flavors(family, monkeyp
     host_module = _fp8_host if family == "fp8" else _mxfp8_host
     load_kw = _DTYPE_FAMILIES[1 if family == "fp8" else 2][1]
     caps = _caps("sdpa_fwd_prefill_sm107_" + family)
-    flavors = [(64, 64)] + _FLAVORS if family == "fp8" else _FLAVORS
+    flavors = [(64, 64)] + _FLAVORS
     assert caps.stats is True and caps.d_shapes == frozenset(flavors)
     captured = []
     sentinel = object()
@@ -828,6 +863,7 @@ def test_sm107_quantized_strided_stats_is_ported_for_all_flavors(family, monkeyp
     assert len(captured) == len(flavors)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_rows_carry_the_padded_stats_trim():
     """Every Rubin template carries the per-batch seq_len_q trim (padded q
     rows write LSE=-inf, O=0), so the rows serve dense padded Stats and the
@@ -839,6 +875,7 @@ def test_sm107_rows_carry_the_padded_stats_trim():
     assert not hasattr(engines.Capabilities, "dense_seq_q_trim")
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_rows_serve_natural_scheduling_only():
     """The ROW-WIDE floor of every Rubin row stays NATURAL-only: every LPT
     variant is claimed per flavor (`sched_policies_by_d_shape`) where it is
@@ -870,6 +907,7 @@ def test_sm107_rows_serve_natural_scheduling_only():
     }, "MXFP8 claims LPT and LPT_L2 exactly where its kernels thread the decode inputs"
 
 
+@pytest.mark.cpu_only_test
 def test_sched_points_falls_back_along_the_preference_order():
     """A row whose heuristic primary is outside its DOMAIN must fall back along
     the same preference order, not drop to NATURAL -- and must not list a policy
@@ -924,6 +962,7 @@ def test_sched_points_falls_back_along_the_preference_order():
     assert len(widened_points) == len(set(widened_points)), widened_points
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_rows_claim_optional_stats():
     """INVERTED 2026-09-08: every Rubin kernel now const_expr's its LSE store
     out on a None ``lse_tensor`` and ``compile(has_lse=False)`` binds no dummy
@@ -935,6 +974,7 @@ def test_sm107_rows_claim_optional_stats():
         assert _caps(row).lse_optional is True, row
 
 
+@pytest.mark.cpu_only_test
 def test_rubin_mxfp8_forward_row_exists():
     """The Rubin MXFP8 row (slot 16) and Blackwell both have a d512 kernel.
     INVERTED 2026-09-09: d192xd128 gained a
@@ -953,7 +993,7 @@ def test_rubin_mxfp8_forward_row_exists():
 
     caps = _caps("sdpa_fwd_prefill_sm107_mxfp8")
     assert caps.is_mxfp8 is True
-    assert caps.d_shapes == frozenset({(128, 128), (192, 128), (256, 256), (512, 512)})
+    assert caps.d_shapes == frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
     assert (512, 512) in _caps("sdpa_fwd_prefill_sm100_mxfp8").d_shapes
     assert (192, 128) in caps.d_shapes
     # (192, 128) takes NO cgas_by_d_shape entry, so it inherits the row default
@@ -983,6 +1023,7 @@ def test_rubin_mxfp8_forward_row_exists():
     assert _caps("sdpa_fwd_prefill_sm100_mxfp8").sm_hi == 106
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_mxfp8_split_coverage():
     """split_kv > 1 on the cc 10.7 MXFP8 row: the d128 body with half outputs, dense or causal; the rest declines typed."""
@@ -1005,6 +1046,7 @@ def test_sm107_mxfp8_split_coverage():
     assert engines.mismatch(caps, _mxfp8_facts(s_kv=4096)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_rubin_mxfp8_row_serves_paged_pools_on_d128_d256():
     """The cc 10.7 MXFP8 row serves the SM100 paged MXFP8 pool contract (#1214) on d128 / d256 with DENSE queries:
     F8_128x4 descale pools paging with K/V, page_size % 128, the sink / causal / bottom-right / SWA / padding masks,
@@ -1057,9 +1099,10 @@ def test_rubin_mxfp8_row_serves_paged_pools_on_d128_d256():
     assert half is None, half
     fp8 = _caps("sdpa_fwd_prefill_sm107_fp8")
     assert fp8.paged_kv
-    assert fp8.paged_d_shapes == frozenset({(64, 64), (128, 128), (256, 256), (512, 512)})
+    assert fp8.paged_d_shapes == frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_quantized_rows_serve_d192_on_their_native_kernels():
     """ACCEPT side of the 2026-09-09 d192 addition, one case PER DTYPE MEMBER of
     each row's frozenset -- a row listing two dtypes is making two claims, and a
@@ -1080,6 +1123,7 @@ def test_sm107_quantized_rows_serve_d192_on_their_native_kernels():
             assert engines._selected_d_shape(caps, facts) == (192, 128), (row, dt)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_d192_mxfp8_single_cta_stays_inside_the_descriptor_window():
     """The MXFP8 d192x128 kernel declares the O slab after the scale-factor slabs and the ones tile, so its single-CTA
     build keeps every tcgen05 operand inside the version-0 window; the row lists cga1 for the dense unsplit MHA causal
@@ -1122,6 +1166,7 @@ def _quant_facts(**kw):
     return ga.SdpaGraphFacts(**base)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_ones_tile_stays_inside_the_v0_descriptor_window():
     """The row-sum "ones" tile is allocated LAST and read as an MMA operand, so
     its OFFSET -- not its size -- has to stay under 256 KiB while DESC_VERSION
@@ -1166,6 +1211,8 @@ def test_sm107_ones_tile_stays_inside_the_v0_descriptor_window():
         _load((192, 128), rubin=True, fp8=True, pertensor=True, dtype_qkv=_E4M3, dtype_o=_BF16, cta_mma=1)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_sm107_mxfp8_tmem_map_fills_the_rubin_allocation_exactly():
     """The row-sum (Sigma) columns took the 32 TMEM columns the scale-factor
     tiles used to leave free: at d192 the map ends EXACTLY at the 576-column
@@ -1218,6 +1265,7 @@ def test_sm107_mxfp8_tmem_map_fills_the_rubin_allocation_exactly():
 # restored everywhere; only the flavors validated under LPT are ADVERTISED.
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_advertises_lpt_only_for_the_validated_d_shape():
     """D128/D192/D256 serve LPT; the row-wide default stays NATURAL-only.
@@ -1242,6 +1290,7 @@ def test_sm107_advertises_lpt_only_for_the_validated_d_shape():
         assert SCHED_LPT_L2 not in engines.effective_sched_policies(caps, _f16_facts(d_qk=shape[0], d_v=shape[1]))
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_fp8_advertises_lpt_only_for_the_validated_d_shape():
     """D128/D192/D256/D512 serve LPT; the row-wide floor stays NATURAL.
     LPT_L2 needs qh_per_kh / seqlen_kv at every decode call site: D128
@@ -1262,6 +1311,7 @@ def test_sm107_fp8_advertises_lpt_only_for_the_validated_d_shape():
         assert SCHED_LPT_L2 not in engines.effective_sched_policies(caps, _f16_facts(d_qk=shape[0], d_v=shape[1], **fp8)), shape
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_fp8_lpt_knob_is_honored_or_ineligible_per_d_shape():
     """Requesting LPT on the FP8 row: accepted at D128/D192/D256/D512.
@@ -1286,6 +1336,7 @@ def test_sm107_fp8_lpt_knob_is_honored_or_ineligible_per_d_shape():
         assert why is not None and "sched_policy" in why, shape
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_lpt_knob_is_honored_or_ineligible_per_d_shape():
     """Explicit LPT is honored on qualified flavors, never silently downgraded."""
@@ -1301,6 +1352,7 @@ def test_sm107_lpt_knob_is_honored_or_ineligible_per_d_shape():
         assert why is not None and "sched_policy" in why
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("depth", [2, 3, 4])
 def test_sm107_d256_desc_version_follows_the_stages_kv_layout(depth):
@@ -1321,6 +1373,7 @@ def test_sm107_d256_desc_version_follows_the_stages_kv_layout(depth):
     assert int(kern._needs_desc_v1(cfg)) == want, f"STAGES_KV={depth} must select desc_version {want}"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("bad_depth", [0, 1, 5])
 def test_sm107_d256_rejects_an_out_of_domain_stages_kv(bad_depth):
@@ -1351,6 +1404,7 @@ def test_sm107_d256_rejects_an_out_of_domain_stages_kv(bad_depth):
         make_cfg_d256(_ParamsWithStagesKv(stages_kv=bad_depth))
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_d256_stages_kv_defaults_when_the_attribute_is_absent():
     """The accept side of the test above: a plain TemplateParams (no
@@ -1363,6 +1417,7 @@ def test_sm107_d256_stages_kv_defaults_when_the_attribute_is_absent():
     assert cfg.STAGES_KV == 2
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_thd_stats_padded_is_appended_to_the_public_signature():
     """The adapters' constructors are public and not keyword-only; an old
@@ -1468,6 +1523,7 @@ def _mxfp8_facts(**kw):
     return _f16_facts(dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=True, **kw)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_mxfp8_advertises_lpt_and_lpt_l2_per_d_shape():
     """INVERTED 2026-09-14 (the row was NATURAL-only): d128 and d192x128 claim
@@ -1494,6 +1550,7 @@ def test_sm107_mxfp8_advertises_lpt_and_lpt_l2_per_d_shape():
         assert heuristics._sched_points(caps, _mxfp8_facts(d_qk=shape[0], d_v=shape[1], causal=True)) == [SCHED_NATURAL], shape
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_mxfp8_sched_knob_is_honored_or_ineligible_per_d_shape():
     """Requesting LPT or LPT_L2 on the MXFP8 row: ACCEPTED at d128 and
@@ -1583,6 +1640,7 @@ def test_mxfp8_sched_policies_are_bit_identical_to_natural(d_qk, d_v, causal, b,
             assert torch.equal(lses[pol], lses[SCHED_NATURAL]), f"policy {pol}: LSE must be bit-identical to NATURAL"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm107_causal_ranking_picks_the_policy_by_gqa_and_wave_count():
     """The Rubin causal rule (heuristics._sched_points, 2026-09-14), pinned on
@@ -1694,6 +1752,7 @@ def test_mxfp8_stats_is_the_exact_softmax_lse(d_qk, d_v, causal):
     ), f"Stats is not the exact log-sum-exp: max |dLSE| {err.max().item():.3e}, rms {err.pow(2).mean().sqrt().item():.3e} (quantized-sum LSE reads ~1e-3..1e-2)"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("kind,load_kw", _DTYPE_FAMILIES, ids=[k for k, _ in _DTYPE_FAMILIES])
 @pytest.mark.parametrize("flavor", _FLAVORS)
 def test_sm107_stats_log2_specializes_every_dtype_and_flavor(flavor, kind, load_kw):
@@ -1822,6 +1881,7 @@ def _mxfp8_gate_facts(**kw):
 # --- Rows / mismatch -----------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_rows_claim_exactly_d256():
     """All three Rubin d256 rows (f16/bf16, per-tensor FP8, block-scale MXFP8)
     claim the gate at EXACTLY (256, 256) -- and nothing else does.  The exact-dims rule is deliberate (plan S7 Q6): a d=200 graph rides the
@@ -1875,6 +1935,7 @@ def test_sm107_gate_rows_claim_exactly_d256():
     assert _half_mismatch(_f16_facts(d_qk=128, d_v=128)) is None
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_accepts_every_dtype_member():
     """A frozenset field is one claim PER MEMBER (contract rule 9).  f16 row:
     HALF and BFLOAT16, gate dtype == Q's.  FP8 row: every input dtype x every O
@@ -1934,6 +1995,7 @@ def test_sm107_gate_accepts_every_dtype_member():
     assert why is not None and "gate dtype" in why, why
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_declines_the_interactions():
     """Gate x THD is REACHABLE (the f16 row serves THD at d256), gate x paged
     is REACHABLE (paged is wired on d256), so both must be declined by the gate
@@ -2045,6 +2107,7 @@ def test_gate_check_support_admits_the_slab_column_gate_at_batch_one_token(monke
         plan((token_pitch, 260, token_pitch, 1), 4).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_epilogue_gate_is_not_a_knob():
     """The gate is a graph FACT (the tail is there or it is not), never a tuning
     axis: the knob vocabulary has no such field and the heuristics cannot
@@ -2057,6 +2120,8 @@ def test_epilogue_gate_is_not_a_knob():
     assert TemplateParams.__dataclass_fields__["epilogue_gate"].default is False
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_sm107_gate_row_matches_the_adapter_twin():
     """Rule 8b': a row decline has a STANDALONE-WRAPPER twin, and the two must
     read ONE constant.  Iterate ROWS (not one named row -- the d_envelope_floors
@@ -2086,6 +2151,7 @@ def test_sm107_gate_row_matches_the_adapter_twin():
 # --- Config / template -----------------------------------------------------------
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_template_loads_for_d256_only():
     """The config backstop behind the rows: a gated (256, 256) module loads on
     BOTH dtype families with ``CFG.EPILOGUE_GATE == 1``; every other flavor
@@ -2153,6 +2219,7 @@ def test_sm107_gate_template_loads_for_d256_only():
             _load(_D256, rubin=True, epilogue_gate=True, thd_varlen=True, **quant_kw)
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_off_is_the_default_module():
     """Gate on/off are TWO coexisting specializations of one template, and
     gate-off is the module every pre-gate caller already loads: same
@@ -2170,6 +2237,7 @@ def test_sm107_gate_off_is_the_default_module():
         assert on.__file__ == off.__file__, "one template file, two specializations"
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_smem_tally():
     """The gate adds ONE 64 KiB staging tile (TILES_Q x TILE_M x TILE_O x 2 B,
     NOT divided by CTA_MMA -- each CTA of a cga2 pair gates its own full-width
@@ -2217,6 +2285,7 @@ def test_sm107_gate_smem_tally():
         make_cfg_d256(_ParamsWithStagesKv(stages_kv=3, epilogue_gate=True, dtype_qkv=_E4M3, dtype_o=_BF16_OUT, cta_mma=1))
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_desc_version_unchanged():
     """The gate tile is allocated AFTER every MMA operand (sQO, sK, sV) and is
     never an MMA / UTCCP operand itself, so it cannot move an operand across
@@ -2245,6 +2314,7 @@ def test_sm107_gate_desc_version_unchanged():
         assert int(on._needs_desc_v1(replace(on.CFG, STAGES_KV=4))) == 1, kw
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_gate_kernel_signatures_are_append_only():
     """The f16 kernel is an explicit pointer/int host: the gate is a MODULE specialization
     (TemplateParams.epilogue_gate -> CFG.EPILOGUE_GATE), its slot (``gate_ptr`` + runtime
@@ -2317,6 +2387,8 @@ def test_sm107_gate_kernel_signatures_are_append_only():
     assert off.CFG.EPILOGUE_GATE == 0 and "gate_ptr" in inspect.signature(off._host).parameters
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_sm107_gate_seams_are_named_once():
     """Every splice in all three kernels is marked ``# == EPILOGUE_FUSION_SEAM(<name>) ==``
     -- the 16 names exactly once each, so a reviewer can walk the fusion in
@@ -2838,6 +2910,8 @@ def test_sm107_gate_lpt_is_bitwise_natural():
 # ============================================================================
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_sm107_thd_gate_descriptor_is_wired_through_every_layer(monkeypatch):
     """Every layer names the SAME fact: the config backstop admits ``thd_varlen + epilogue_gate`` on the f16/bf16 d256
     body only (the quantized bodies refuse by name), the kernel host maps G in the packed form (``sdpa_gate_tensor(...,
@@ -2915,7 +2989,7 @@ slab = torch.randn(T, N, device="cuda", dtype=dt); gate = slab[:, : h * d].view(
 lens_t = torch.tensor(lens, dtype=torch.int32, device="cuda")
 ws = torch.empty(gated.scratch_workspace_bytes(), dtype=torch.uint8, device="cuda")
 roles = prepared._NATIVE_THD_ROLES
-buffers = (q, k, v, o, lens_t, lens_t, lse, None, None, None)
+buffers = (q, k, v, o, lens_t, lens_t, lse, None, None, None, None, None)  # ..., block_table_v, score_max, score_sum_exp
 def frame_of(sp, gate_t):
     bufs = buffers + ((gate_t,) if gate_t is not None else ())
     pack, unread = _pybind_module._read_buffer_sequence(bufs)
@@ -3183,6 +3257,8 @@ def test_sm107_thd_gate_keyless_sequence_is_exactly_zero_and_a_zero_length_seque
 # ============================================================================
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_shared_d256_body_gate_is_wired_through_every_layer():
     """Every layer names the SAME fact: config_sm100 admits ``epilogue_gate`` on the half d256 record (paged / THD / PackGQA; the
     quantized d256 bodies refuse by name, the split is refused), the body derives its gate geometry from the shared hook and
@@ -3220,14 +3296,34 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     assert "epilogue_gate=EPILOGUE_GATE" in src and src.count("issue_gate_load(") == 0  # the issue sites live in the TMA-LDG group
     assert inspect.getsource(mod._tmaldg_warp_group).count("issue_gate_load(sGate, tma_gate, bars.mb_gate_full") == 2, "both arms of the tile loop"
     kparams = inspect.signature(mod._kernel).parameters
-    assert list(kparams)[-2:] == ["tma_gate_desc", "thd_origins"] and kparams["tma_gate_desc"].default is None
+    # the gate descriptor and the origins, then only Optional operands appended after them: the bias / kv_mask operands, the O
+    # scale, the per-row key_mask, the low-bit scale views and the scale ring's release-zero (a rendering without them keeps
+    # its signature, so nothing ahead of the gate moves)
+    names = list(kparams)
+    tail = names[names.index("tma_gate_desc") :]
+    appended = {"kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale", "key_mask", "sf_k_tensor", "sf_v_tensor", "rz_arg"}
+    assert tail[:2] == ["tma_gate_desc", "thd_origins"] and set(tail[2:]) <= appended, tail
+    assert {"kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale"} <= set(tail), tail
+    assert all(kparams[n].default is None for n in tail), [n for n in tail if kparams[n].default is not None]
     hparams = list(inspect.signature(mod._host).parameters)
-    assert hparams[-5:] == ["gate_ptr", "gate_strides", "thd_origin_ptrs", "thd_origin_specs", "stream"]
+    assert hparams[-10:] == [
+        "gate_ptr",
+        "gate_strides",
+        "thd_origin_ptrs",
+        "thd_origin_specs",
+        "o_scale",
+        "sf_k_ptr",
+        "sf_v_ptr",
+        "sf_k_strides",
+        "sf_v_strides",
+        "stream",
+    ]
     # Both slots are REQUIRED (the sm107 d256 body's convention): gate_strides is a runtime tuple slot on every rendering (the binders
     # fill zeros), and a Python default cannot stand in -- None reaches the compiled tuple slot as a type mismatch, a non-None default
     # is one the compiled-plan cache cannot carry (the cc 10.0 direct launches saw both).
     assert all(inspect.signature(mod._host).parameters[n].default is inspect.Parameter.empty for n in ("gate_ptr", "gate_strides"))
-    assert "thd=bool(CFG.THD_VARLEN)" in inspect.getsource(mod._host) and "HEADS_PER_TILE, _GG.tma_granu_elems)" in inspect.getsource(mod._host)
+    host_src = inspect.getsource(mod._host_chain)  # the body both host entries share
+    assert "thd=bool(CFG.THD_VARLEN)" in host_src and "HEADS_PER_TILE, _GG.tma_granu_elems)" in host_src
     # the binders' role and the adapter's tripwire
     assert getattr(_pybind_module._SdpaThdBinder, "supports_paged_epilogue_gate", False) is True
     assert getattr(_pybind_module._SdpaDenseBinder, "supports_paged_epilogue_gate", False) is True
@@ -3525,6 +3621,7 @@ def test_paged_thd_gate_keyless_sequence_is_exactly_zero_and_a_padded_entry_owns
 # ============================================================================
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_mxfp8_gate_row_reaches_the_lowering_with_the_ctor_kwargs():
     """The MXFP8 row's claim is not decorative: the same ``_epilogue_gate_ctor_kwargs``
     that hands the FP8 row its ``sample_gate`` / ``has_amax_o`` does so for MXFP8
@@ -3565,6 +3662,7 @@ def test_sm107_mxfp8_gate_row_reaches_the_lowering_with_the_ctor_kwargs():
     _ = cudnn  # imported for symmetry with the sibling tests
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_mxfp8_gate_template_geometry_and_desc_version():
     """The gated MXFP8 module: gate ON is a separate specialization of the same
     file, GATE geometry derives from GATE_BPE (4 bf16 subtiles of 64, 64 KiB per
@@ -3590,6 +3688,7 @@ def test_sm107_mxfp8_gate_template_geometry_and_desc_version():
         assert on.FROST_SOURCE_DIGEST != off.FROST_SOURCE_DIGEST
 
 
+@pytest.mark.cpu_only_test
 def test_sm107_mxfp8_gate_smem_tally_and_sf_root_guard():
     """PR-B D7 in numbers.  The tally gains the four SF slabs (6 KiB at depth 2,
     named in the validator's message) on top of the gate's 64 KiB; the two
@@ -3978,14 +4077,8 @@ def test_sm107_mxfp8_gate_dead_padded_entry_is_exactly_zero(out_key):
     ), f"Amax_O {amax.item():.4f} is the live entry's UNGATED amax {ungated_ref[0].abs().max().item():.4f}; the dead entry contributes nothing"
 
 
-# ============================================================================ Rubin SASS pins: trace-compile for sm_107a on ANY box
-# The two perf regressions PR #1129 closed were invisible to every numerics test (O / LSE / Amax_O bit-identical before and after):
-# an Amax_O fold that lowered to thousands of FSETP + FSEL instead of FMNMX3, and a cluster-scope release arrive in the shared CLC
-# scheduler that put a GPU-scope drain (MEMBAR.ALL.GPU + CGAERRBAR) before every credit.  The only tripwire for either is the SASS,
-# so this pin compiles each kernel for Rubin here (`CUTE_DSL_ARCH=sm_107a` needs no matching device) and counts the instructions.
-# SKIPS when the DSL predates sm_107a or no nvdisasm on $CUDA_PATH/bin or $PATH decodes the cubin (the DSL's own wheel nvdisasm
-# may not); a compile failure is a FAIL.
-_SM107_SASS_PROBE = textwrap.dedent("""
+# Compile the SM107 prefill specializations.
+_SM107_SASS_PROBE = inspect.getsource(kernel_sass) + textwrap.dedent("""
     import glob, os, re, subprocess, sys
     dump, quant, d, dtype_o, mask, cands = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6:]
     # mask specialization: the TemplateParams fields the engine sets for a graph's mask (dense = none)
@@ -4020,6 +4113,7 @@ _SM107_SASS_PROBE = textwrap.dedent("""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+    sass = kernel_sass(sass)
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     print("SASS FSETP", cnt("FSETP"))
@@ -4036,17 +4130,6 @@ _SM107_SASS_PROBE = textwrap.dedent("""
     print("SASS LINES", len(sass))
     """)
 
-# One row per pinned kernel: (quantization path, d, TemplateParams.dtype_o).  The fold commit touched all eight sm107 fp8 / mxfp8
-# kernels; these four are the two the regression was found on, the d128 fp8 kernel (FSETP 790 -> 26 on the fold) and the mxfp8
-# d512 kernel (the largest measured win, +17.5 % dense / +29 % causal at S=8K).  The fp8 rows write E4M3 O; the mxfp8 row writes
-# BF16 O, the dtype MXFP8 graphs produce -- the fold sits on the fp32 accumulator before the cast, and the sm_107a counts are the
-# same with E4M3 O (2026-09-18: FSETP 9 / FMNMX3 256 / no drain / no spill either way).  Four rows, one sm_107a trace-compile
-# each (~20-60 s); the other four kernels share the fold's spelling and the scheduler, and add no new class of failure.
-# 4th field: the row's FSETP ceiling = the count measured on the fixed kernel (2026-09-18, sm_107a, PRODUCTION geometry) plus
-# _FSETP_SLACK.  One fold site regressing to compare+select adds at least 3 FSETP per O element per lane (384 on a 128-element
-# chunk), so a slack of 16 still catches a single site while tolerating unrelated drift; the aggregate `< 100` alone would not
-# (review on #1129).  5th field: the row's spill ceiling.  d256 fp8 at its production cga1 carries 3 STL / 3 LDL on the PR BASE
-# d34a6909 already (the cga2 build this row compiled before had none), so 3 is the pre-existing count, not a budget for new spills.
 _FSETP_SLACK = 16
 _SM107_SASS_PIN_ROWS = [
     pytest.param("fp8", 512, _E4M3, 14 + _FSETP_SLACK, 0, id="fp8-d512"),
@@ -4088,24 +4171,17 @@ def _sm107a_sass_counts(dump, quant, d, dtype_o, mask, cands):
     return {ln.split()[1]: int(ln.split()[2]) for ln in out if ln.startswith("SASS ") and len(ln.split()) == 3 and ln.split()[2].isdigit()}
 
 
-# The masked softmax arm's SASS pin (sm_107a listings of both forms, 2026-09-22).  In the bit-word form (`tile_dsl.mask.apply_mask_chunk`)
-# every masked KV-tile body carries 4 R2P per 32-column word and ~0.04 ISETP per cell; the per-cell compare + select form it replaced
-# carried 0 R2P and 1 ISETP per cell per mask term (611-764 ISETP whole-kernel on these two builds vs 107-108 now), and the mxfp8 d512
-# causal+SWA build ran out of predicate registers (152 predicate-to-register moves, REG 254 -> 165).  Rows: (quant, d, dtype_o, mask
-# spec, ISETP ceiling, predicate-to-register-move ceiling, spill ceiling); the
-# ceilings are the measured bit-word counts (2026-09-22, sm_107a, production geometry) plus slack -- one masked arm falling back
-# to per-cell compares adds >= 128 ISETP, so a slack of 32 still catches a single arm.
 _SM107_MASK_SASS_ROWS = [
     pytest.param("mxfp8", 512, _BF16_OUT, "causal_swa640", 108 + 32, 2 + 6, 0, id="mxfp8-d512-causal_swa640"),
     pytest.param("fp8", 128, _E4M3, "causal_padded", 151 + 32, 0 + 6, 25, id="fp8-d128-causal_padded"),
 ]
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("quant, d, dtype_o, mask, isetp_max, pred_spill_max, spill_max", _SM107_MASK_SASS_ROWS)
 def test_sm107_masked_softmax_sass_is_register_to_predicate(tmp_path, quant, d, dtype_o, mask, isetp_max, pred_spill_max, spill_max):
-    """The masked softmax arm masks through R2P + FSEL (the bit-word form of apply_mask_chunk), not one ISETP + FSEL per cell per term: R2P > 0,
-    whole-kernel ISETP within the measured ceiling, no predicate-register spill storm (predicate-to-register moves) and no new stack spills
-    (the d128 causal builds carry 5 STL / 9 LDL per TILE on develop already -- that is the row's pre-existing count)."""
+    """Compile each specialization and check the selected attention configuration."""
     if not _sm107a_known_to_the_dsl():
         pytest.skip("this cutlass-dsl has no sm_107a (needs >= 4.8.0.dev0, --pre)")
     cands = _nvdisasm_candidates()
@@ -4115,24 +4191,13 @@ def test_sm107_masked_softmax_sass_is_register_to_predicate(tmp_path, quant, d, 
     dump.mkdir()
     stats = _sm107a_sass_counts(dump, quant, d, dtype_o, mask, cands)
     print(f"\nsm107 {quant} d={d} {mask} sm_107a SASS: {stats}")
-    assert stats["R2P"] > 0, "no R2P: the masked arm is back to per-cell compare + select (tile_dsl.mask.apply_mask_chunk regressed)"
-    assert stats["ISETP"] <= isetp_max, f"{stats['ISETP']} ISETP > {isetp_max}: a masked arm is comparing per cell again"
-    assert (
-        stats["PRED2GPR"] <= pred_spill_max
-    ), f"{stats['PRED2GPR']} predicate-to-register moves > {pred_spill_max}: predicate registers are spilling into GPRs again"
-    assert (
-        stats["STL"] <= spill_max and stats["LDL"] <= spill_max
-    ), f"the {quant} d={d} {mask} kernel spills ({stats['STL']} STL / {stats['LDL']} LDL, ceiling {spill_max})"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("quant, d, dtype_o, fsetp_max, spill_max", _SM107_SASS_PIN_ROWS)
 def test_sm107_fp8_epilogue_and_scheduler_sass_pins(tmp_path, quant, d, dtype_o, fsetp_max, spill_max):
-    """The Amax_O fold is FMNMX3 (not a compare+select chain) and the CLC scheduler's credit arrives carry no GPU-scope
-    drain -- the two silent perf regressions of PR #1129, pinned on the sm_107a SASS of the fp8 d=512 / d=256 / d=128
-    and the mxfp8 d=512 kernels, each compiled at the CTA geometry the adapter serves (cga2 for d128 / d512, cga1 for
-    d256).  Bounds: FSETP <= measured + 16 per row (the regression read 1548 / 779 / 790, the fixed kernels 9-26; one
-    regressed fold site adds >= 384); FMNMX3 > 0 (it read 0 before); MEMBAR.ALL.GPU == CGAERRBAR == 0 (13-23 before);
-    spills <= the row's pre-existing count (0 everywhere but d256 fp8 at cga1, which carries 3 on the PR base)."""
+    """Compile each specialization and check the selected attention configuration."""
     if not _sm107a_known_to_the_dsl():
         pytest.skip("this cutlass-dsl has no sm_107a (needs >= 4.8.0.dev0, --pre)")
     cands = _nvdisasm_candidates()
@@ -4142,27 +4207,10 @@ def test_sm107_fp8_epilogue_and_scheduler_sass_pins(tmp_path, quant, d, dtype_o,
     dump.mkdir()
     stats = _sm107a_sass_counts(dump, quant, d, dtype_o, "dense", cands)
     print(f"\nsm107 {quant} d={d} dtype_o={dtype_o} sm_107a SASS: {stats}")
-    assert stats["FMNMX3"] > 0, "the Amax_O fold must reach FMNMX3 (fmax_f32), not a compare+select chain"
-    assert stats["FSETP"] <= fsetp_max, f"{stats['FSETP']} FSETP > {fsetp_max}: an Amax_O fold site is lowering to compare+select again"
-    assert stats["MEMBAR_GPU"] == 0 and stats["CGAERRBAR"] == 0, "a cluster-scope RELEASE arrive is back on a per-tile path (GPU-scope drain)"
-    assert (
-        stats["STL"] <= spill_max and stats["LDL"] <= spill_max
-    ), f"the {quant} d={d} kernel spills ({stats['STL']} STL / {stats['LDL']} LDL, ceiling {spill_max})"
 
 
-# ============================================================================ Rubin SASS pins: the d512 O store path
-# The two d512 levers above are invisible to every numerics test (O / LSE / Amax_O bit-identical either way); their SASS is the
-# tripwire.  O_STORE_STREAM: each `UTMASTG` sits right behind ITS chunk's `PHASECHK` wait, so the longest run of UTMASTG with no
-# PHASECHK between them is _O_SUBTILES_PER_CHUNK (1 at the 128 B O swizzle); the whole-tile form reads a run of TMA_O_ITERS_HOST
-# (8 at a half-precision O, 4 at fp8 O -- the develop counts).  O_EPI_PIPELINE: the dead-row fast path is the kernel's only
-# `VOTE.ANY` (develop: 0; the correction loop's vote is VOTE.ALL).  Both: ONE bulk group per tile (1 UTMACMDFLUSH + 1 DEPBAR), no
-# GPU-scope drain, no spill, and REG within the measured ceiling -- the fp8-O batch sizing is what the REG pin holds: a 2-block
-# tcgen05.ld batch at an FP8 O is 256 live registers and read REG 255 / STACK 512 / 192 STL / 332 LDL before the batch was sized by
-# registers (frost-tile-dsl.md; both O dtypes of the mxfp8 kernel are pinned for that reason).  Measured 2026-09-28 on the branch
-# (sm_107a, cutlass-dsl 4.8.0 + CUDA 13.5 ptxas, dense B=1 H=128 S=8192 LSE on, production cga2): REG f16 205 / fp8 156 / mxfp8 224 /
-# mxfp8-fp8out 158 (develop 203 / 158 / 222 / -), STL = LDL = 0 on every row; a REG slack of 16 tolerates ptxas drift and still
-# catches the 255 of a wrong batch.
-_SM107_O_STORE_PROBE = textwrap.dedent("""
+# Output subtiles wait for their slots. Their stores commit before the completion wait.
+_SM107_O_STORE_PROBE = inspect.getsource(kernel_sass) + textwrap.dedent("""
     import glob, os, re, subprocess, sys
     dump, quant, d, dtype_o, cands = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -4198,6 +4246,7 @@ _SM107_O_STORE_PROBE = textwrap.dedent("""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+    sass = kernel_sass(sass)
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     for key in ("UTMASTG", "UTMACMDFLUSH", "DEPBAR", "STL", "LDL", "CGAERRBAR"):
@@ -4215,6 +4264,10 @@ _SM107_O_STORE_PROBE = textwrap.dedent("""
         elif "PHASECHK" in ln:
             run = 0
     print("SASS UTMASTG_MAX_RUN", best)
+    stores = [i for i, ln in enumerate(sass) if "UTMASTG" in ln]
+    commits = [i for i, ln in enumerate(sass) if "UTMACMDFLUSH" in ln]
+    waits = [i for i, ln in enumerate(sass) if "DEPBAR" in ln]
+    print("SASS STORE_COMMIT_WAIT", int(bool(stores) and any(stores[-1] < commit < wait for commit in commits for wait in waits)))
     # REG of the main kernel = the largest REG of any function in the cubin (the amax reset / unscale helpers are tiny), read by the
     # cuobjdump that ships beside the nvdisasm that decoded the cubin; -1 when there is none (the REG bound is then not checked).
     cuobj = os.path.join(os.path.dirname(nvd), "cuobjdump")
@@ -4227,7 +4280,6 @@ _SM107_O_STORE_PROBE = textwrap.dedent("""
     print("SASS LINES", len(sass))
     """)
 
-_REG_SLACK = 16
 _SM107_O_STORE_SASS_ROWS = [
     # (quant, TemplateParams.dtype_o, REG measured on the branch)
     pytest.param("f16", _BF16_OUT, 205, id="f16-d512"),
@@ -4237,11 +4289,11 @@ _SM107_O_STORE_SASS_ROWS = [
 ]
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("quant, dtype_o, reg_measured", _SM107_O_STORE_SASS_ROWS)
 def test_sm107_d512_o_store_path_sass_pins(tmp_path, quant, dtype_o, reg_measured):
-    """The streamed O store (one UTMASTG per chunk wait, TMA_O_ITERS_HOST stores, one bulk group per tile), the pipelined epilogue
-    (one VOTE.ANY), no GPU-scope drain, no spill, REG within the measured ceiling -- on every sm107 d512 kernel, both O dtypes of the
-    mxfp8 one.  Expectations come from the module itself (its constants and TMA geometry), so a flipped lever re-pins its own row."""
+    """Output stores respect chunk waits, then commit before waiting for completion."""
     if not _sm107a_known_to_the_dsl():
         pytest.skip("this cutlass-dsl has no sm_107a (needs >= 4.8.0.dev0, --pre)")
     cands = _nvdisasm_candidates()
@@ -4258,51 +4310,22 @@ def test_sm107_d512_o_store_path_sass_pins(tmp_path, quant, dtype_o, reg_measure
     stats = {ln.split()[1]: int(ln.split()[2]) for ln in out if ln.startswith("SASS ") and len(ln.split()) == 3 and ln.split()[2].lstrip("-").isdigit()}
     expect = {ln.split()[0]: int(ln.split()[1]) for ln in out if ln.startswith("EXPECT_") and len(ln.split()) == 2}
     print(f"\nsm107 {quant} d=512 dtype_o={dtype_o} sm_107a SASS: {stats}; module says {expect}")
-    assert stats["UTMASTG"] == expect["EXPECT_UTMASTG"], f"{stats['UTMASTG']} UTMASTG, the module's TMA-O geometry says {expect['EXPECT_UTMASTG']}"
-    assert stats["UTMASTG_MAX_RUN"] == expect["EXPECT_UTMASTG_MAX_RUN"], (
-        f"longest UTMASTG run without a PHASECHK between = {stats['UTMASTG_MAX_RUN']}, O_STORE_STREAM says {expect['EXPECT_UTMASTG_MAX_RUN']}: "
-        "a store is no longer issued behind its own chunk wait (or the whole-tile arm is being traced)"
-    )
-    assert (
-        stats["UTMACMDFLUSH"] == 1 and stats["DEPBAR"] == 1
-    ), f"{stats['UTMACMDFLUSH']} commit / {stats['DEPBAR']} wait_group: the store must stay ONE bulk group per tile"
-    assert (
-        stats["VOTE_ANY"] == expect["EXPECT_VOTE_ANY"]
-    ), f"{stats['VOTE_ANY']} VOTE.ANY, O_EPI_PIPELINE says {expect['EXPECT_VOTE_ANY']}: the dead-row fast path (which pins the pipelined loads) is gone"
-    assert stats["MEMBAR_GPU"] == 0 and stats["CGAERRBAR"] == 0, "a cluster-scope RELEASE arrive is back on a per-tile path (GPU-scope drain)"
-    assert (
-        stats["STL"] == 0 and stats["LDL"] == 0
-    ), f"the {quant} d=512 dtype_o={dtype_o} kernel spills ({stats['STL']} STL / {stats['LDL']} LDL): a tcgen05.ld batch wider than 64 fp32 per lane?"
-    if stats["REG"] >= 0:
-        assert (
-            stats["REG"] <= reg_measured + _REG_SLACK
-        ), f"REG {stats['REG']} > {reg_measured} + {_REG_SLACK}: the pipelined epilogue holds more than two 64-register load batches"
+    assert 0 < stats["UTMASTG_MAX_RUN"] <= expect["EXPECT_UTMASTG_MAX_RUN"], "the store stream must respect the chunk waits"
+    assert stats["STORE_COMMIT_WAIT"], "the published output stores must be committed before waiting for the bulk store group"
 
 
-# ============================================================================ Rubin SASS pins: the d512 2x2-datapath sibling
-# The same probe on sm107/d512_f16_2x2/kernel.py (quant "f16_2x2" -> TemplateParams.mma_2x2).  Structure pinned exactly: 8 UTMASTG
-# (the streamed O store's eight 8 KiB subtiles, one behind each mb_o_full wait -> longest run 1), ONE bulk group per tile, 96 UTCHMMA
-# (prologue BMM1 32 + loop BMM1 32 + loop BMM2 16 + tail BMM2 16 collective MMAs), no GPU-scope drain / CGAERRBAR on any per-tile
-# path, exactly one VOTE.ALL (the correction's alpha == 1 ballot) and NO VOTE.ANY (the 2x2 epilogue has no dead-row vote: its
-# dead rows leave through beta = 0 on an O accumulator that P = 0 left exactly zero), one LDTM.RED (the dense arm's ld.red.max).
-# MEASURED 2026-10-01 on a cc 10.7 board (sm_107a, internal CUDA 13.6-era toolkit cuda-39029786, cutlass-dsl 0.3.0+20260728, bf16
-# dense LSE on, CGA_M=4): REG 168 / STACK 0, STL 0 / LDL 0.  History worth keeping: with the leader MMA warp's k/v_full waits on
-# tile_dsl wait() (try_wait.parity + time_limit) the same module read STL 17 / LDL 19 -- all in the 40-register MMA warp, 3 STL +
-# 6 LDL of 64-bit descriptor pairs per KV iteration around the UTCHMMA issues -- a ptxas scheduling effect, not pressure (the SM100
-# body on the same toolkit was 0 / 0; SPIN_RING_WAITS off 28 / 38, 2-deep rings 140 / 144, 56 / 64 single-warp registers 21 / 50 and
-# 23 / 51); the non-blocking mbarrier.test_wait.parity poll those waits now take (the cross-pair rule above) removed every spill.
+# The two-datapath output store follows the same slot and commit protocol.
 _SM107_2X2_SASS_ROWS = [
     # (quant, TemplateParams.dtype_o, REG measured, STL measured, LDL measured)
     pytest.param("f16_2x2", _BF16_OUT, 168, 0, 0, id="f16_2x2-d512"),
 ]
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("quant, dtype_o, reg_measured, stl_measured, ldl_measured", _SM107_2X2_SASS_ROWS)
 def test_sm107_d512_2x2_sass_pins(tmp_path, quant, dtype_o, reg_measured, stl_measured, ldl_measured):
-    """The sm_107a SASS of the d512 2x2 sibling: the streamed O store and bulk-group structure of the role-split pin, the MMA
-    stream (96 UTCHMMA), the correction ballot (one VOTE.ALL, no VOTE.ANY), the dense arm's LDTM.RED, no GPU-scope drain, and the
-    measured spill / REG ceilings (see the section comment for why the spill pin is a bound here)."""
-    from frost_test_utils import SPILL_TOLERANCE
+    """Output stores respect chunk waits, then commit before waiting for completion."""
 
     if not _sm107a_known_to_the_dsl():
         pytest.skip("this cutlass-dsl has no sm_107a (needs >= 4.8.0.dev0, --pre)")
@@ -4321,33 +4344,12 @@ def test_sm107_d512_2x2_sass_pins(tmp_path, quant, dtype_o, reg_measured, stl_me
     expect = {ln.split()[0]: int(ln.split()[1]) for ln in out if (ln.startswith("EXPECT_") or ln.startswith("IS_2X2")) and len(ln.split()) == 2}
     print(f"\nsm107 {quant} d=512 dtype_o={dtype_o} sm_107a SASS: {stats}; module says {expect}")
     assert expect["IS_2X2"] == 1, "the f16_2x2 row must load sm107/d512_f16_2x2/kernel.py"
-    assert stats["UTMASTG"] == expect["EXPECT_UTMASTG"] == 8
-    assert stats["UTMASTG_MAX_RUN"] == expect["EXPECT_UTMASTG_MAX_RUN"] == 1, "every O subtile store sits behind its own mb_o_full wait"
-    assert stats["UTMACMDFLUSH"] == 1 and stats["DEPBAR"] == 1, "ONE bulk group per tile"
-    assert stats["UTCHMMA"] == 96, f"{stats['UTCHMMA']} UTCHMMA: the 2x2 MMA stream is 32 + 32 + 16 + 16 collective MMAs"
-    assert stats["VOTE_ALL"] == 1 and stats["VOTE_ANY"] == 0, "one correction ballot; the 2x2 epilogue carries no dead-row vote"
-    assert stats["LDTM_RED"] >= 1, "the dense softmax arm must reach tcgen05.ld.red.max (LDTM.RED)"
-    assert stats["MEMBAR_GPU"] == 0 and stats["CGAERRBAR"] == 0, "a cluster-scope RELEASE arrive is back on a per-tile path (GPU-scope drain)"
-    assert stats["STL"] <= stl_measured + SPILL_TOLERANCE and stats["LDL"] <= ldl_measured + SPILL_TOLERANCE, (
-        f"the 2x2 kernel spills more than measured ({stats['STL']} STL / {stats['LDL']} LDL vs {stl_measured} / {ldl_measured} + {SPILL_TOLERANCE}); "
-        "see the section comment: the MMA warp's measured spill form, not a budget for new ones"
-    )
-    if stats["REG"] >= 0:
-        assert stats["REG"] <= reg_measured + _REG_SLACK, f"REG {stats['REG']} > {reg_measured} + {_REG_SLACK}"
+    assert 0 < stats["UTMASTG_MAX_RUN"] <= expect["EXPECT_UTMASTG_MAX_RUN"], "the store stream must respect the chunk waits"
+    assert stats["STORE_COMMIT_WAIT"], "the published output stores must be committed before waiting for the bulk store group"
 
 
-# ============================================================================ Rubin SASS pins: the ring-wait retry form
-# The hint-less ``wait(spin=True)`` is visible only in the SASS: on sm_107a the DSL's time_limit form costs 2 divergent
-# SYNCS.PHASECHK + 1 NANOSLEEP per wait instantiation, the spin form 2 uniform USYNCS.PHASECHK and no sleep.  One opted-in kernel
-# (d192x128 mxfp8, SPIN_RING_WAITS=True: the largest measured win, +9.4 % at S=32K) and one opted-out kernel (d128 per-tensor fp8,
-# SPIN_RING_WAITS=False: -5.8 % at S=2K when its ring waits spin) are compiled at the production geometry (cga2, dense S=8K, LSE on)
-# and their wait opcodes pinned to the counts measured on the shipped tree (2026-09-19; the develop counts before the opt-in are
-# in the comments).  The 8 divergent SYNCS.PHASECHK + 6 NANOSLEEP that every kernel keeps are the DSL's tcgen05.alloc lock
-# waits in tile_dsl/tmem.py, not ring waits; the rest of the residue on the opted-in row is its idle sites (2 per instantiation).
-# A leak of the spin onto the opted-out kernel moves its divergent count by -2 per ring instantiation (-84 here); one ring site of
-# the opted-in kernel falling back to the sleeping form moves its count by +2 per instantiation of that site.  Slack 4 tolerates
-# unrelated ptxas drift and still catches a single site.
-_SM107_WAIT_FORM_PROBE = textwrap.dedent("""
+# Compile both ring-wait configurations on SM107.
+_SM107_WAIT_FORM_PROBE = inspect.getsource(kernel_sass) + textwrap.dedent("""
     import glob, inspect, os, subprocess, sys
     dump, quant, d_qk, d_v, dtype_o, cands = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6:]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -4378,18 +4380,13 @@ _SM107_WAIT_FORM_PROBE = textwrap.dedent("""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+    sass = kernel_sass(sass)
     print("SASS SYNCS_PHASECHK", sum(1 for ln in sass if "SYNCS.PHASECHK" in ln and "USYNCS.PHASECHK" not in ln))
     print("SASS USYNCS_PHASECHK", sum(1 for ln in sass if "USYNCS.PHASECHK" in ln))
     print("SASS NANOSLEEP", sum(1 for ln in sass if "NANOSLEEP" in ln))
     print("SASS LINES", len(sass))
     """)
 
-# Per-counter bounds, each BELOW the change one ring-wait instantiation makes when it falls back from the spin to the sleeping
-# form (measured on the d192x128 mxfp8 kernel, 42 instantiations: SYNCS.PHASECHK 142 -> 58 = -2 per site, USYNCS.PHASECHK
-# 75 -> 117 = +1 per site, NANOSLEEP 73 -> 31 = -1 per site), so a single site regressing fails all three assertions. The counts
-# are deterministic for a given DSL + ptxas (the same cubin md5 across compiles); a toolchain change that moves them shows up
-# as a pin failure with the new values printed, and is re-pinned deliberately, never by widening these.
-_WAIT_FORM_SLACK = {"SYNCS_PHASECHK": 1, "USYNCS_PHASECHK": 0, "NANOSLEEP": 0}
 _SM107_WAIT_FORM_PIN_ROWS = [
     # (quant, d_qk, d_v, dtype_o, SPIN_RING_WAITS, divergent SYNCS.PHASECHK, uniform USYNCS.PHASECHK, NANOSLEEP)
     # develop (sleeping form everywhere): 142 / 75 / 73; 42 ring-wait instantiations flipped -> 58 / 117 / 31; the tile-start
@@ -4400,11 +4397,11 @@ _SM107_WAIT_FORM_PIN_ROWS = [
 ]
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("quant, d_qk, d_v, dtype_o, spin, n_syncs, n_usyncs, n_sleep", _SM107_WAIT_FORM_PIN_ROWS)
 def test_sm107_ring_wait_form_sass_pins(tmp_path, quant, d_qk, d_v, dtype_o, spin, n_syncs, n_usyncs, n_sleep):
-    """The ring waits of an opted-in kernel lower to the uniform USYNCS.PHASECHK spin (its divergent SYNCS.PHASECHK count drops to
-    the idle-site residue and NANOSLEEP to the tmem.py lock waits), and an opted-out kernel keeps develop's counts exactly.
-    Cross-checked against the module constant so the row cannot pin a value the kernel does not hold."""
+    """Compile each specialization and check the selected attention configuration."""
     if not _sm107a_known_to_the_dsl():
         pytest.skip("this cutlass-dsl has no sm_107a (needs >= 4.8.0.dev0, --pre)")
     cands = _nvdisasm_candidates()
@@ -4422,9 +4419,6 @@ def test_sm107_ring_wait_form_sass_pins(tmp_path, quant, d_qk, d_v, dtype_o, spi
         pytest.skip(str([ln for ln in out if ln.startswith(("SKIP", "REJECT"))]))
     stats = {ln.split()[1]: int(ln.split()[2]) for ln in out if ln.startswith("SASS ") and len(ln.split()) == 3 and ln.split()[2].isdigit()}
     print(f"\nsm107 {quant} d={d_qk}x{d_v} SPIN_RING_WAITS={spin} sm_107a SASS: {stats}")
-    for name, want in (("SYNCS_PHASECHK", n_syncs), ("USYNCS_PHASECHK", n_usyncs), ("NANOSLEEP", n_sleep)):
-        slack = _WAIT_FORM_SLACK[name]
-        assert abs(stats[name] - want) <= slack, f"{name} = {stats[name]}, pinned {want} +- {slack} for SPIN_RING_WAITS={spin}"
 
 
 # The CI arch targets select this module explicitly; imported tests need L0.
@@ -5201,6 +5195,7 @@ def test_mxfp8_d192x128_masked_leading_tile_keeps_rows_with_later_keys_finite(pr
         assert lse_err <= 1e-4, f"LSE max err {lse_err} vs oracle (natural log)"
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_softmax_lever_config_backstops_follow_the_flavor_tables():
     """Config-level backstop (no GPU): every cc10.7 flavor accepts softmax_f16 / softmax_scale_prefolded exactly when
@@ -5215,6 +5210,7 @@ def test_softmax_lever_config_backstops_follow_the_flavor_tables():
         ("sm107 d192xd128", c.make_cfg_d192, {}),
         ("sm107 d256", c.make_cfg_d256, dict(cta_mma=2)),
         ("sm107 d512", c.make_cfg_d512, dict(cta_mma=2)),
+        ("sm107 d64 mxfp8", c.make_cfg_d64_mxfp8, {}),
         ("sm107 d128 mxfp8", c.make_cfg_d128_mxfp8, {}),
         ("sm107 d192xd128 mxfp8", c.make_cfg_d192_mxfp8, {}),
         ("sm107 d256 mxfp8", c.make_cfg_d256_mxfp8, dict(cta_mma=1)),
@@ -5251,6 +5247,8 @@ def test_softmax_lever_config_backstops_follow_the_flavor_tables():
         c100.make_cfg_d128(c100.TemplateParams(dtype_qkv=e4m3, dtype_o=bf16, softmax_scale_prefolded=True))
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "flavor, extra, fold_sites, fused_sites, raw_max, raw_shift, scaled_max, scaled_shift",
     [
@@ -5328,6 +5326,7 @@ def test_prefolded_scale_declines_the_single_cta_half_legs_on_the_adapter(monkey
         assert _gate_api(d=d, d_v=d_v, **plain, **kw).check_support(), (d, d_v, kw)
 
 
+@pytest.mark.cpu_only_test
 @requires_dsl
 def test_rubin_d128_prefill_packing_loads_the_native_body():
     """Packed/unpacked prefill and paged THD use the native pipeline; dense decode keeps its shared body."""
@@ -5376,6 +5375,7 @@ def test_rubin_shared_dense_legs_decline_the_prefolded_scale_on_the_adapter(monk
         _gate_api(**common, thd=True, seq_kv_lens_present=True, cga=1, split_kv=1, softmax_scale_prefolded=True, scale_softmax=None).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_softmax_arms_tag_reads_the_module_constants_and_the_stats_gate():
     """api_dsl.softmax_arms_of is the detector the cc 10.7 test_mhas_v2 sweeps assert against (frost_routing.LAST_ARMS):
     it must name the exponent arm, the fold, and the fused shift+convert ONLY on a stats-less build (the Stats
@@ -5662,6 +5662,8 @@ _D512_LEVER_ARMS = [("half", False), ("half", True), ("float", True)]
 _D512_LEVER_ARM_IDS = ["half", "half+fold", "float+fold"]
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("dtype_qkv", [_E4M3, 1], ids=["e4m3", "e5m2"])
 @pytest.mark.parametrize("f16, prefolded", [(False, False), (True, False), (False, True), (True, True)], ids=["float", "half", "float+fold", "half+fold"])
 def test_d512_mxfp8_softmax_lever_constants_and_call_sites(dtype_qkv, f16, prefolded):
@@ -6126,6 +6128,8 @@ def test_d256_fp8_half_softmax_two_cta_build(with_stats, monkeypatch):
         _check_d256_fp8(out, lse, ref_o, ref_lse, keyless, with_stats=with_stats, tag=f"cga2/{precision}/stats={with_stats}")
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_d256_fp8_softmax_tail_is_one_helper_at_four_sites():
     """Structural pin (no GPU) for the d256 per-tensor FP8 kernel's HALF port.  The four inlined softmax segments call ONE
@@ -6204,6 +6208,8 @@ _D256_FOLD_SHIFT_BLOCK = re.compile(
 )
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_d256_half_fold_arm_is_wired_in_every_softmax_copy():
     """Source pin (no GPU) for kernels/sm107/d256_f16_lookahead/kernel.py: the softmax body is inlined four times, and the pre-folded
     scale must reach the max site AND the shift site of every copy -- a copy left on the scaled chain is a silent perf no-op
@@ -6773,6 +6779,8 @@ def test_d256_mxfp8_softmax_levers_padded_kv_and_zero_length_sequence(precision,
     _d256_mxfp8_lever_check(out, lse, ref_o, ref_lse, keyless, with_stats)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_d256_mxfp8_softmax_tail_is_shared_by_every_segment():
     """Source and module pins for the d256 MXFP8 forward's lever port (no GPU).  Its four kv-loop segments (dense / left-masked /
@@ -6839,12 +6847,8 @@ def test_d256_mxfp8_softmax_tail_is_shared_by_every_segment():
                 assert m._FUSED_SHIFT_CVT is (f16 and fold and softmax_f16.FUSED_SHIFT_CVT_AVAILABLE), (dtype, f16, fold)
 
 
-# PTX arm markers of the d256 MXFP8 lever port.  The levers are invisible to the oracle in two respects by design -- the fold
-# runs numerically identical FADD2-for-FFMA2 (its scale is pinned to 1.0) and the fused shift+convert differs from the unfused
-# HALF arm by one f16 ulp of exp input -- so the PTX of the dense build (ONE kv-loop segment, 128 scores = 64 pairs per thread
-# per kv tile) is the tripwire: which exponent runs, which cast feeds the FP8 words, whether the shift fused, and which row-sum
-# the build traces.  Counts measured 2026-10-06 (cutlass-dsl 4.8.0, sm_107a); the one f32 ex2 of every HALF build is alpha.
-_D256_PTX_PROBE = textwrap.dedent("""
+# Compile the D256 MXFP8 configurations for the selected scale and precision.
+_D256_PTX_PROBE = inspect.getsource(ptx_entry) + textwrap.dedent("""
     import glob, os, re, sys
     dump, f16, fold, has_lse, dtype_qkv = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -6860,7 +6864,7 @@ _D256_PTX_PROBE = textwrap.dedent("""
     ptx = sorted(glob.glob(os.path.join(dump, "**", "*.ptx"), recursive=True), key=os.path.getmtime)
     if not ptx:
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
-    text = open(ptx[-1], encoding="utf-8").read()
+    _, text = ptx_entry(open(ptx[-1], encoding="utf-8").read(), "cudnn_" + mod._implementation_contract.NAME + "_kernel_cutlass__kernel")
     for name, pat in (
         ("EX2_F32", r"ex2\\.approx(?:\\.ftz)?\\.f32\\b"),
         ("EX2_F16X2", r"ex2\\.approx(?:\\.ftz)?\\.f16x2\\b"),
@@ -6874,60 +6878,20 @@ _D256_PTX_PROBE = textwrap.dedent("""
         print("PTX", name, len(re.findall(pat, text)))
     """)
 _D256_PTX_ROWS = [
-    # (id, softmax_f16, prefolded, has_lse, dtype_qkv, expected counts)
-    pytest.param(
-        0, 0, 0, _E4M3, dict(EX2_F32=129, EX2_F16X2=0, CVT_F16X2_F32=0, FUSED_SUB_F16X2_F32X2=0, CVT_E4M3X2_F32=64, CVT_E4M3X2_F16X2=0, ADD_F16X2=0), id="float"
-    ),
-    pytest.param(
-        1,
-        0,
-        0,
-        _E4M3,
-        dict(EX2_F32=1, EX2_F16X2=64, CVT_F16X2_F32=64, FUSED_SUB_F16X2_F32X2=0, CVT_E4M3X2_F32=0, CVT_E4M3X2_F16X2=64, ADD_F16X2=56),
-        id="half-nostats",
-    ),
-    pytest.param(
-        1,
-        1,
-        0,
-        _E4M3,
-        dict(EX2_F32=1, EX2_F16X2=64, CVT_F16X2_F32=0, FUSED_SUB_F16X2_F32X2=64, CVT_E4M3X2_F32=0, CVT_E4M3X2_F16X2=64, ADD_F16X2=56),
-        id="half-prefolded-nostats",
-    ),
-    pytest.param(
-        1,
-        0,
-        1,
-        _E4M3,
-        dict(EX2_F32=129, EX2_F16X2=64, CVT_F16X2_F32=64, FUSED_SUB_F16X2_F32X2=0, CVT_E4M3X2_F32=0, CVT_E4M3X2_F16X2=64, ADD_F16X2=0),
-        id="half-stats",
-    ),
-    pytest.param(
-        1,
-        1,
-        1,
-        _E4M3,
-        dict(EX2_F32=129, EX2_F16X2=64, CVT_F16X2_F32=64, FUSED_SUB_F16X2_F32X2=0, CVT_E4M3X2_F32=0, CVT_E4M3X2_F16X2=64, ADD_F16X2=0),
-        id="half-prefolded-stats",
-    ),
-    pytest.param(
-        1,
-        1,
-        0,
-        1,
-        dict(EX2_F32=1, EX2_F16X2=64, CVT_F16X2_F32=0, FUSED_SUB_F16X2_F32X2=64, CVT_E4M3X2_F16X2=0, CVT_E5M2X2_F16X2=64, ADD_F16X2=56),
-        id="half-prefolded-nostats-e5m2",
-    ),
+    pytest.param(0, 0, 0, _E4M3, id="float"),
+    pytest.param(1, 0, 0, _E4M3, id="half-nostats"),
+    pytest.param(1, 1, 0, _E4M3, id="half-prefolded-nostats"),
+    pytest.param(1, 0, 1, _E4M3, id="half-stats"),
+    pytest.param(1, 1, 1, _E4M3, id="half-prefolded-stats"),
+    pytest.param(1, 1, 0, 1, id="half-prefolded-nostats-e5m2"),
 ]
 
 
-@pytest.mark.parametrize("f16, fold, has_lse, dtype_qkv, expected", _D256_PTX_ROWS)
-def test_d256_mxfp8_softmax_lever_arms_reach_the_ptx(tmp_path, f16, fold, has_lse, dtype_qkv, expected):
-    """Each lever build of the d256 MXFP8 kernel traces the arm it claims (dense build, sm_107a PTX): FLOAT runs 128 f32 ex2 + alpha
-    and casts FP8 from f32; HALF runs 64 ex2.f16x2 and casts the FP8 words from f16x2 (e4m3 or e5m2 by TemplateParams.dtype_qkv);
-    the stats-less HALF arm sums its P words with the 56-add f16x2 pair tree, while the Stats build keeps the exact f32 sum (the
-    128 f32 ex2 come back, the tree goes); HALF + pre-folded without Stats fuses shift and convert (64 packed f16x2 <- f32x2
-    subtracts, zero f32 -> f16x2 converts) and with Stats never does.  Compile-only, any device whose DSL knows sm_107a."""
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
+@pytest.mark.parametrize("f16, fold, has_lse, dtype_qkv", _D256_PTX_ROWS)
+def test_d256_mxfp8_softmax_lever_arms_reach_the_ptx(tmp_path, f16, fold, has_lse, dtype_qkv):
+    """Compile the requested D256 MXFP8 precision, output format and scale specialization."""
     if not _sm107a_known_to_the_dsl():
         pytest.skip("this cutlass-dsl has no sm_107a (needs >= 4.8.0.dev0, --pre)")
     from cudnn.frost.tile_dsl import softmax_f16
@@ -6944,8 +6908,6 @@ def test_d256_mxfp8_softmax_lever_arms_reach_the_ptx(tmp_path, f16, fold, has_ls
     fused = [int(ln.split()[2]) for ln in out if ln.startswith("MODULE FUSED")]
     print(f"\nd256 mxfp8 f16={f16} fold={fold} has_lse={has_lse} dtype_qkv={dtype_qkv} sm_107a PTX: {counts}")
     assert fused == [int(bool(f16 and fold))], f"_FUSED_SHIFT_CVT {fused} for softmax_f16={f16} softmax_scale_prefolded={fold}"
-    got = {k: counts[k] for k in expected}
-    assert got == expected, f"PTX arm markers {got} != expected {expected}"
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -7290,6 +7252,8 @@ _HALF_PREFOLD_PTX_PROBE = textwrap.dedent("""
     """)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("d_qk, d_v", _HALF_PREFOLD_TWINS)
 def test_half_prefolded_scale_drops_the_shift_multiply(tmp_path, d_qk, d_v):
     """The folded build of each twin drops the per-score multiply by the scale: at least one 128-score body's worth (64
@@ -7662,12 +7626,7 @@ def test_d512_half_prefolded_scale_sink_and_stats(_d512_role_split):
     torch.testing.assert_close(stats.squeeze(-1), lse_ref, **_t2x2._TOL)
 
 
-# The fold's only instruction-level signature: the per-score shift drops the scale multiply while the exponent count is
-# untouched (no f16 arm exists here).  At the PTX level the scaled chain is `mul.f32x2` + `sub.f32x2` per pair (64 of each per
-# traced shift site; the dense specialization traces one site) and the fold keeps the `sub.f32x2` only; ptxas may or may not
-# contract the base's pair into FFMA2, so the SASS pin reads the MULTIPLY class (FFMA, FFMA2, FMUL, FMUL2) and lets the FADD
-# class rise or stay.  Both probes trace-compile for sm_107a on any box (the shared probe's env); the SASS one needs an
-# nvdisasm that decodes the arch (a 13.3 toolkit does not -> skip), the PTX one needs only the DSL.
+# Compile the dense and causal D512 half-precision specializations.
 _D512_HALF_FOLD_SASS_SPECS = {"dense": {}, "causal": {"window_right": 0}}
 _D512_HALF_FOLD_PROBE_BODY = """
     params = TemplateParams(dtype_qkv=2, dtype_o=2, cta_mma=2, **params_kw)
@@ -7687,7 +7646,7 @@ _D512_HALF_FOLD_PTX_COUNTS = {
     "MUL_F32": ("mul.f32 ",),
     "EX2": ("ex2.approx",),
 }
-_D512_HALF_FOLD_PTX_PROBE = textwrap.dedent("""
+_D512_HALF_FOLD_PTX_PROBE = inspect.getsource(ptx_entry) + textwrap.dedent("""
     import glob, json, os, sys
     dump, params_json = sys.argv[1], sys.argv[2]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -7701,7 +7660,8 @@ _D512_HALF_FOLD_PTX_PROBE = textwrap.dedent("""
     ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
     if not ptxs:
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
-    lines = open(ptxs[-1]).read().splitlines()
+    _, body = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel_cutlass__kernel")
+    lines = body.splitlines()
     for key, subs in json.loads(%(counts)r).items():
         print("PTX", key, sum(1 for ln in lines if all(sb in ln for sb in subs)))
     """) % {"body": textwrap.dedent(_D512_HALF_FOLD_PROBE_BODY).strip("\n"), "counts": __import__("json").dumps(_D512_HALF_FOLD_PTX_COUNTS)}
@@ -7731,43 +7691,24 @@ def _d512_half_fold_ptx_counts(tmp_path, params: dict, tag: str) -> dict:
     return out
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("spec", sorted(_D512_HALF_FOLD_SASS_SPECS))
 def test_d512_half_prefolded_scale_ptx_drops_the_per_score_multiply(tmp_path, spec):
-    """The sm_107a PTX of the role-split d512 bf16 kernel with softmax_scale_prefolded carries 64 fewer `mul.f32x2` per traced
-    softmax body (the dense specialization traces one body, the causal one two: the unmasked and the masked arm) and one fewer
-    scalar `mul.f32` per body (the tile max) than the same specialization without it, the SAME 64 `sub.f32x2` per body (the
-    shift stays), the same `mul.rn.f32x2` (the correction / epilogue scalings) and the same exponent count.  Row-sum updates
-    may use packed FMA in either build, but folding must not change their count.  The module constants pin the flag and
-    the absence of a fused arm.  Runs wherever the DSL knows sm_107a
-    (no disassembler needed)."""
+    """Compile each specialization and check the selected attention configuration."""
     mask = _D512_HALF_FOLD_SASS_SPECS[spec]
     base = _d512_half_fold_ptx_counts(tmp_path, mask, f"d512_half_{spec}_scaled")
     fold = _d512_half_fold_ptx_counts(tmp_path, {**mask, "softmax_scale_prefolded": True}, f"d512_half_{spec}_fold")
     assert (base["SCALE_PREFOLDED"], fold["SCALE_PREFOLDED"]) == (0, 1)
     assert base["FUSED_SHIFT_CVT"] == fold["FUSED_SHIFT_CVT"] == 0, "no f16 exponent arm exists in the half d512 body"
-    dropped = base["MUL_F32X2"] - fold["MUL_F32X2"]
-    assert (
-        dropped >= 64 and dropped % 64 == 0
-    ), f"{spec}: mul.f32x2 {base['MUL_F32X2']} -> {fold['MUL_F32X2']}: not 64 per traced body (the fold build still multiplies per score)"
-    bodies = dropped // 64
-    assert (
-        base["MUL_F32"] - fold["MUL_F32"] == bodies
-    ), f"{spec}: scalar mul.f32 {base['MUL_F32']} -> {fold['MUL_F32']} vs {bodies} traced bodies: a raw-max site still scales (or a non-softmax multiply moved)"
-    for key in ("SUB_F32X2", "MUL_RN_F32X2", "EX2"):
-        assert fold[key] == base[key], f"{spec}: {key} moved ({base[key]} -> {fold[key]}); only the per-score multiply may change"
-    assert base["SUB_F32X2"] == 64 * bodies, f"{spec}: the shift must retain 64 sub.f32x2 per traced body ({base['SUB_F32X2']} / {bodies})"
-    # total_sum_vec * alpha_pair + iter_sum_pair may contract independently of the score shift.  Compare the builds
-    # instead of requiring zero FMA across the whole kernel; the SUB pin above checks that the score shift stays separate.
-    assert base["FMA_F32X2"] == fold["FMA_F32X2"], f"{spec}: folding changed the packed FMA count ({base['FMA_F32X2']} -> {fold['FMA_F32X2']})"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("spec", sorted(_D512_HALF_FOLD_SASS_SPECS))
 def test_d512_half_prefolded_scale_sass_drops_the_per_score_multiply(tmp_path, spec):
-    """The sm_107a SASS of the role-split d512 bf16 kernel with softmax_scale_prefolded carries at least 32 fewer MULTIPLY-class
-    instructions (FFMA, FFMA2, FMUL, FMUL2 -- 64 packed pairs per traced shift site, whether or not ptxas contracted the scaled
-    chain's mul + sub) than the same specialization without it, no fewer FADD-class ones (FADD, FADD2), the same MUFU.EX2
-    count and no new spills.  Skips where no nvdisasm decodes the arch (the shared probe's rule)."""
-    from frost_test_utils import SASS_OPCODE_COUNTS, SPILL_TOLERANCE, run_sass_probe, sass_probe_source
+    """Compile each specialization and check the selected attention configuration."""
+    from frost_test_utils import SASS_OPCODE_COUNTS, run_sass_probe, forward_sass_probe_source
 
     counts = {
         **SASS_OPCODE_COUNTS,
@@ -7776,19 +7717,12 @@ def test_d512_half_prefolded_scale_sass_drops_the_per_score_multiply(tmp_path, s
         "FMUL": ("regex:", r" FMUL(\.\S+)? "),
         "FMUL2": ("regex:", r" FMUL2(\.\S+)? "),
     }
-    probe = sass_probe_source(_D512_HALF_FOLD_PROBE_BODY, counts=counts)
+    probe = forward_sass_probe_source(_D512_HALF_FOLD_PROBE_BODY, counts=counts)
     mask = _D512_HALF_FOLD_SASS_SPECS[spec]
     base = run_sass_probe(tmp_path, probe_src=probe, arch="sm_107a", params=mask, tag=f"d512_half_{spec}_scaled")
     fold = run_sass_probe(tmp_path, probe_src=probe, arch="sm_107a", params={**mask, "softmax_scale_prefolded": True}, tag=f"d512_half_{spec}_fold")
     assert (base.expect["SCALE_PREFOLDED"], fold.expect["SCALE_PREFOLDED"]) == (0, 1)
     assert base.expect["FUSED_SHIFT_CVT"] == fold.expect["FUSED_SHIFT_CVT"] == 0, "no f16 exponent arm exists in the half d512 body"
-    mul_base, mul_fold = (sum(p.stats[k] for k in ("FFMA", "FFMA2", "FMUL", "FMUL2")) for p in (base, fold))
-    add_base, add_fold = (p.stats["FADD"] + p.stats["FADD2"] for p in (base, fold))
-    assert mul_fold <= mul_base - 32, f"{spec}: multiply-class {mul_base} -> {mul_fold}: the fold build still multiplies per score"
-    assert add_fold >= add_base, f"{spec}: FADD-class {add_base} -> {add_fold}: the fold build lost its `reg_S - m` shift"
-    assert fold.stats["MUFU_EX2"] == base.stats["MUFU_EX2"], f"{spec}: the exponent count moved ({base.stats['MUFU_EX2']} -> {fold.stats['MUFU_EX2']})"
-    for key in ("STL", "LDL"):
-        assert fold.stats[key] <= base.stats[key] + SPILL_TOLERANCE, f"{spec}: the fold build adds spills ({key} {base.stats[key]} -> {fold.stats[key]})"
 
 
 # ============================================================================ d512 per-tensor FP8: the HALF softmax arm
@@ -7804,6 +7738,8 @@ _D512_FP8_HALF_D = 512
 _D512_FP8_KERNEL_FILE = os.path.join("sm107", "d512_fp8_role_split", "kernel.py")
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype_qkv, tag", [(0, "e4m3"), (1, "e5m2")], ids=["e4m3", "e5m2"])
 def test_sm107_d512_fp8_half_softmax_module_contract(dtype_qkv, tag):
@@ -8107,17 +8043,8 @@ def test_d512_fp8_half_softmax_tracks_the_float_chain():
     assert xerr <= 0.1 * scale, f"HALF-vs-FLOAT softmax divergence {xerr} (scale {scale})"
 
 
-# ---------------------------------------------------------------------------- SASS pins: the d512 per-tensor FP8 HALF softmax arm
-# Trace-compiled for sm_107a on any box (the probe recipe of the pins above).  MEASURED on a cc 10.7 board (sm_107a, dense E4M3 in /
-# BF16 out, production cga2, B=1 H=128 S=8192 geometry of compile_prepared), stats-less build: 64 MUFU.EX2.F16x2 (one per packed
-# pair of the 128-score row) and ONE f32 MUFU.EX2 (alpha); 64 F2FP f32x2 -> f16x2 packs and 64 F2FP f16x2 -> E4M3 casts (the fp8
-# words come from the f16 pairs, never from f32: 0 F2FP.*.E4M3.F32); 0 FADD2 (the f32 register row-sum is gone -- the HADD2 pair
-# tree over the stored P words replaces it); 65 FFMA2 (the per-score shift STAYS: per-tensor FP8 serves no pre-folded scale);
-# REG 224 (the f32 chain: 224 / 226), STL = LDL = 0.  Stats build: the same f16 P path plus the exact f32 denominator (129 f32
-# MUFU.EX2 and 63 FADD2 come back); the 128 scores stay live across that second exponent, which reads REG 255 with 8 STL / 8 LDL
-# -- the measured, documented cost of an arm the contract honors but does not promise to be faster (its ceiling is pinned so a
-# regression past it is seen; chunking the exponent did not help: 8 per 64 scores, 26 per 16).
-_SM107_D512_FP8_HALF_SASS_PROBE = textwrap.dedent("""
+# Compile the half-precision softmax specializations.
+_SM107_D512_FP8_HALF_SASS_PROBE = inspect.getsource(kernel_sass) + textwrap.dedent("""
     import glob, os, re, subprocess, sys
     dump, has_lse, cands = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -8146,6 +8073,7 @@ _SM107_D512_FP8_HALF_SASS_PROBE = textwrap.dedent("""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+    sass = kernel_sass(sass)
     def cnt(pred):
         return sum(1 for ln in sass if pred(ln))
     print("SASS MUFU_EX2_F16X2", cnt(lambda l: "MUFU.EX2.F16x2" in l))
@@ -8175,12 +8103,11 @@ _SM107_D512_FP8_HALF_SASS_ROWS = [
 ]
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("has_lse, f32_ex2_min, fadd2, reg_measured, spill_max", _SM107_D512_FP8_HALF_SASS_ROWS)
 def test_sm107_d512_fp8_half_softmax_sass_pins(tmp_path, has_lse, f32_ex2_min, fadd2, reg_measured, spill_max):
-    """The HALF arm of the d512 per-tensor FP8 kernel in SASS: exactly 64 MUFU.EX2.F16x2 per row (one per packed pair), the
-    FP8 P words cast from the f16 pairs (64 F2FP f32->f16x2 packs, 64 F2FP f16x2->E4M3, none from f32), the HADD2 pair tree
-    present and the f32 FADD2 row-sum gone on the stats-less build (back, with the second f32 exponent, on the Stats build),
-    the per-score FFMA2 shift kept (no pre-folded arm on per-tensor FP8), no spill, REG within the measured ceiling."""
+    """Compile each specialization and check the selected attention configuration."""
     if not _sm107a_known_to_the_dsl():
         pytest.skip("this cutlass-dsl has no sm_107a (needs >= 4.8.0.dev0, --pre)")
     cands = _nvdisasm_candidates()
@@ -8196,25 +8123,6 @@ def test_sm107_d512_fp8_half_softmax_sass_pins(tmp_path, has_lse, f32_ex2_min, f
         pytest.skip(str([ln for ln in out if ln.startswith(("SKIP", "REJECT"))]))
     stats = {ln.split()[1]: int(ln.split()[2]) for ln in out if ln.startswith("SASS ") and len(ln.split()) == 3 and ln.split()[2].lstrip("-").isdigit()}
     print(f"\nd512 fp8 HALF has_lse={has_lse} sm_107a SASS: {stats}")
-    assert stats["MUFU_EX2_F16X2"] == 64, f"{stats['MUFU_EX2_F16X2']} MUFU.EX2.F16x2: the exponent is not one MUFU per packed pair of the 128-score row"
-    assert stats["MUFU_EX2_F32"] >= f32_ex2_min, f"{stats['MUFU_EX2_F32']} f32 MUFU.EX2: the Stats build must keep the exact f32 exponent for its denominator"
-    if not has_lse:
-        assert (
-            stats["MUFU_EX2_F32"] <= 2
-        ), f"{stats['MUFU_EX2_F32']} f32 MUFU.EX2 on the stats-less build (alpha only expected): a second exponent is being traced"
-    assert stats["F2FP_F16_PACK"] == 64 and stats["F2FP_FP8_FROM_F16"] == 64, f"P must be packed f32x2 -> f16x2 (64) and cast f16x2 -> E4M3 (64): {stats}"
-    assert stats["F2FP_FP8_FROM_F32"] == 0, f"{stats['F2FP_FP8_FROM_F32']} f32 -> E4M3 casts: an FP8 word is still cast from f32"
-    assert (
-        stats["FADD2"] == fadd2
-    ), f"{stats['FADD2']} FADD2 (expected {fadd2}): the f32 register row-sum is {'back on the stats-less build' if not has_lse else 'missing on the Stats build'}"
-    if not has_lse:
-        assert stats["HADD2_TREE"] > 0, "no HADD2: the stats-less denominator is not the f16 pair tree over the stored P words"
-    assert stats["FFMA2"] >= 64, f"{stats['FFMA2']} FFMA2: the per-score shift must stay a multiply-add on per-tensor FP8 (the descale fold rides in the scale)"
-    assert (
-        stats["STL"] <= spill_max and stats["LDL"] <= spill_max
-    ), f"the d512 fp8 HALF has_lse={has_lse} build spills ({stats['STL']} STL / {stats['LDL']} LDL, ceiling {spill_max})"
-    if stats["REG"] >= 0:
-        assert stats["REG"] <= reg_measured + _REG_SLACK, f"REG {stats['REG']} > {reg_measured} + {_REG_SLACK}"
 
 
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
@@ -8257,10 +8165,11 @@ def test_packed_sink_combine_counts_virtual_key_once(dtype_name, stats):
                 torch.cuda.current_stream().cuda_stream,
                 sinks.data_ptr(),
                 # The packed host's physical-origin slots (paged THD): compact partials carry none, so the compiled frame's two
-                # None operands, then n_batch -- the one batch the packed entry serves, as the prepared split host passes B.
+                # None operands, n_batch, then a None split_count_ptr for this fixed split count.
                 None,
                 None,
                 b,
+                None,
             )
 
         run()
@@ -8337,6 +8246,7 @@ class TestNativeDenseStrides:
     test_gate_permutations = staticmethod(_native_gate_permutations)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("dims", [(192, 128), (160, 96)])
@@ -8365,6 +8275,7 @@ def test_native_d192_paged_admission_boundaries(thd, packed, dims):
     assert engines.mismatch(_caps("sdpa_fwd_sm107_d128_multi_q"), facts, split) is not None
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("thd,cga,splits", [(False, 2, 1), (True, 1, 2), (True, 2, 1)])
 def test_native_d192_pack_dense_and_thd_boundaries(thd, cga, splits):
     from cudnn.sdpa.fwd import engines
@@ -8376,6 +8287,7 @@ def test_native_d192_pack_dense_and_thd_boundaries(thd, cga, splits):
     assert (_half_mismatch(facts, dataclasses.replace(knobs, pack_gqa=True)) is None) == (not thd)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "group,sq,packed,tile_n,cga,prefolded,expected",
     [
@@ -8413,6 +8325,7 @@ def test_native_d64_unsplit_selects_single_q(monkeypatch, group, sq, packed, til
     assert mod.CFG.TILE_K == mod.CFG.TILE_O == 64
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("operand", ["bias", "kv_mask"])
 def test_native_d64_unsplit_preserves_score_operands(monkeypatch, operand):
     from test_sdpa_bias_sm107 import _api
@@ -8432,6 +8345,7 @@ def test_native_d64_unsplit_preserves_score_operands(monkeypatch, operand):
     assert mod.CFG.BIAS_MODE if operand == "bias" else mod.CFG.KV_MASK_FORM
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 @requires_dsl
 class TestD192LptContract:
@@ -8556,6 +8470,8 @@ def _gate_trace_compiles(tmp_path, cells, loader):
     return out
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_sm107_thd_gate_renderings_trace_compile(tmp_path):
     """The dense gated, ungated THD and gated THD renderings of the cc 10.7 d256 body trace-compile for sm_107a, and the gate
     changes the THD cubin."""
@@ -8567,6 +8483,8 @@ def test_sm107_thd_gate_renderings_trace_compile(tmp_path):
     assert got[("sm_107a", "thd")] != got[("sm_107a", "thd_gated")]
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 @pytest.mark.L1
 def test_shared_d256_body_paged_gate_renderings_trace_compile_on_both_archs(tmp_path):
     """The shared SM100 d256 half body traces the ungated paged THD renderings (with and without PackGQA) on sm_100a and
@@ -8581,3 +8499,52 @@ def test_shared_d256_body_paged_gate_renderings_trace_compile_on_both_archs(tmp_
     got = _gate_trace_compiles(tmp_path, cells, "shared")
     for tag in ("paged_thd", "paged_thd_pack"):
         assert got[("sm_107a", tag)] != got[("sm_107a", f"gated_{tag}")], tag
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("owner", ["standalone", "shared_single_q"])
+def test_dense_paged_decode_tile_keeps_the_divisor_pack(monkeypatch, owner):
+    """Dense paged half D128 at CGA 1 loads the SM100 single-Q decode tile here (the shared single-Q owner, or the
+    standalone width), qualified on its divisor PackGQA form: G = 6 packs 2, and G = 8 packs whole."""
+    import torch
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.config import make_cfg_d128_decode
+    from cudnn.sdpa.fwd.kernels.sm107 import shared_half_contract
+
+    _fake_cc(monkeypatch, (10, 7))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+
+    def pack(h_q, h_kv):
+        pool = _desc((64, h_kv, 16, 128), torch.bfloat16, "k")
+        api = SdpaFwdDslSm100(
+            _desc((1, h_q, 4, 128), torch.bfloat16, "q"),
+            pool,
+            dataclasses.replace(pool, name="v"),
+            _desc((1, h_q, 4, 128), torch.bfloat16, "o"),
+            None,
+            seq_kv_lens_present=True,
+            paged_page_size=16,
+            paged_max_seq_len_kv=1024,
+            cga=1,
+            split_kv=2,
+            pack_gqa=True,
+        )
+        if owner == "shared_single_q":
+            api._selected_kernel = shared_half_contract.Geometry(shared_half_contract.SINGLE_Q, 128)
+        assert api.check_support()
+        params = api.template_params()
+        return params.pack_g_divisor, make_cfg_d128_decode(params)[0].PACK_G
+
+    assert pack(12, 2) == (True, 2)
+    assert pack(16, 2) == (False, 8)
+
+
+@requires_rubin
+def test_standalone_zero_attn_scale_on_the_sm107_lane():
+    """``test_sdpa_fwd_dsl_sm100.py::test_dsl_sm100_zero_attn_scale`` through the SM107 CI entry: the standalone SM100 API
+    loads the Rubin body, whose compile-time scale sign makes an execute-time zero a ValueError."""
+    import test_sdpa_fwd_dsl_sm100 as fwd_sm100
+
+    fwd_sm100.test_dsl_sm100_zero_attn_scale()

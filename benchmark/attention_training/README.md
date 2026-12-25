@@ -21,7 +21,7 @@ This directory contains benchmarking tools for Scaled Dot Product Attention (SDP
   - `auto_regressive_dit.py` - Autoregressive video DiT (short Q, long cached KV, bf16/mxfp8, no_mask)
   - `kimi_k3.py` - Kimi K3 MLA benchmarks (96 heads, unabsorbed 192/128, NoPE)
   - `deepseek_v4.py` - DeepSeek-V4 shared-K=V MQA benchmarks (head_dim=512, SWA=128)
-  - `context_parallel_a2a.py` - Per-rank THD attention of CP4 all-to-all context parallelism (64 x 8192-token causal batch, 8/2 heads per rank, d128/d256)
+  - `context_parallel_a2a.py` - Per-rank THD attention of CP4 all-to-all context parallelism (64 x 8192-token causal batch, 8/2 heads per rank, d128/d256, bf16 and fp8)
   - `context_parallel_allgather.py` - Per-rank THD attention calls of load-balanced AllGather context parallelism (Q chunk vs gathered KV, bottom-right causal, d256)
 - `runner.py` - Configuration-based benchmark runner
 - `config_types.py` - Data types for benchmark configuration
@@ -136,7 +136,7 @@ python -m benchmark.attention_training.runner --config llama --dtype bfloat16
 | `num_iterations` | Iterations per benchmark (the median drops the first 5) | `20` |
 | `deterministic_bwd` | Deterministic modes for backward | `[False]` |
 | `sliding_window_size` | Sliding window attention size (requires `top_left` mask) | `None` |
-| `layout` | `bshd`, or `thd` for packed variable-length sequences (cuDNN legs, bf16/fp16; `batch_size` counts sequences, each `seqlens` entry is the longest) | `"bshd"` |
+| `layout` | `bshd`, or `thd` for packed variable-length sequences (cuDNN legs, bf16/fp16/fp8; `batch_size` counts sequences, each `seqlens` entry is the longest) | `"bshd"` |
 | `thd_min_fills` | THD only: shortest sequence as a fraction of the longest, one case per entry (`1.0` = equal lengths) | `[1.0]` |
 
 ### Model Presets

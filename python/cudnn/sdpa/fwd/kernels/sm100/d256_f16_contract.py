@@ -27,7 +27,10 @@ def in_pilot_domain(facts):
         and not (facts.invalid or facts.is_backward)
         and facts.dtype in (data_type.HALF, data_type.BFLOAT16)
         and not (facts.is_fp8 or facts.is_mxfp8)
-        and facts.uniform_dtype
+        and (
+            facts.uniform_dtype
+            or ((facts.d_qk, facts.d_v) == (256, 256) and facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2) and facts.dtype_o == facts.dtype)
+        )
     )
 
 
@@ -83,7 +86,9 @@ def explicit_geometry(implementation, knobs, *, facts=None):
         raise ValueError(f"unknown D256 implementation: {implementation}")
     default = 16 if implementation == SWAP_AB else 128
     if implementation == SWAP_AB and facts is not None and padded_shape(facts) == (128, 128):
-        return D256Geometry(implementation, default if knobs is None or knobs.tile_m is None else knobs.tile_m, head_dim=128, live_columns=8, early_q=True)
+        group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa and facts.h_kv else 1
+        tile = default if knobs is None or knobs.tile_m is None else knobs.tile_m
+        return D256Geometry(implementation, tile, head_dim=128, live_columns=swap_ab.d128_live_columns(facts.s_q, group, facts.device_cc) or 8, early_q=True)
     return D256Geometry(implementation, default if knobs is None or knobs.tile_m is None else knobs.tile_m)
 
 

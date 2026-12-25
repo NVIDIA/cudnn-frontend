@@ -7,14 +7,14 @@
 """Host side of the MXFP8 backward megakernel: input validation, per-call state, executor cache, launch.
 
 ``backward_mxfp8`` takes the workspace, the schedule, the forward context and the weights and returns
-eighteen outputs (``_OUTPUTS``).  The shared expert stays BF16; the routed weights arrive as MXFP8 tuples
+eighteen outputs (``_OUTPUTS``).  The shared expert uses BF16 or MXFP8. The routed weights arrive as MXFP8 tuples
 (Gate / Up with their transposes, the transposed Down) and the forward context is the MXFP8 forward's
 (macrobatch-sized: a ring of minibatch slots, into which every minibatch past the first macrobatch is
 replayed).  Its routed Gate / Up are e4m3 / scale pairs (``CONTEXT_NAMES_E4M3_CONTEXT``, a forward with the
 default ``gate_up_context="mxfp8"``) or one BF16 tensor each (``CONTEXT_NAMES``, a ``"bf16"`` forward); the
 kernel variant follows the context's names.
-``recompute_forward_context=True`` replays macrobatch 0 as well: the caller passes the shared expert's context only and
-the routed context is this call's uninitialized scratch (``prepare_persistent_mxfp8_bwd_routed_context``).
+``recompute_forward_context=True`` replays macrobatch 0 as well. The kernel rebuilds the routed context in
+per-call scratch and, with ``recompute_shared_context=True``, also recomputes shared FC1.
 
 Geometry is runtime: the executor is keyed on the compile-time variant (``_executor_key``: clamp mode,
 task-decode variant chosen from the local expert count, Gate / Up context precision, weight and main_grad
@@ -68,26 +68,29 @@ from ._arch import TARGET_ARCH, TARGET_CAPABILITY, check_device
 # mega's producer warps read them there (``_persistent_mxfp8_bwd_mega.ROUTED_TMA_POSITIONS``, which asserts this
 # count against its atom positions).
 TENSORMAP_BYTES: Final = 128
-# 2 x (7 + 7): the seven e4m3 A operands (x, dY, d_gate, d_up and the transposed dY, d_gate, d_up), the seven B
-# operands (gate, up, down^T, gate^T, up^T, hidden^T, x^T) and one scale tensor for each of the fourteen.
-ROUTED_TENSORMAPS: Final = 28
+# 38 routed descriptors + 30 shared descriptors (38 with fused shared FC1 recompute) when SHARED_MXFP8 is True.
+ROUTED_TENSORMAPS: Final = 38
+SHARED_TENSORMAPS: Final = 30
+SHARED_TENSORMAPS_RECOMPUTE: Final = 38
 
 
 _CODEGEN_EPOCH: Final = (
     "mxfp8-bwd-ab6-acc1-sf6-tmem-slots-dsl48"
     "-v7-stream-all-macrobatches-32x256-warps7-buffers2-groups4-dy-warpquant"
     "-tma-desc-gmem-wgrad-valid-end-swiglu-split-quant-bf16gateup-wgrad-segment-order"
-    "-ring-slots-one-stream-segment-wgrad-commoneloop"
+    "-ring-slots-one-stream-segment-wgrad-commoneloop-dswiglu-epilogue-stream-interleave"
+    "-deadprune-s2-wgrad3to1-replay2to1-episkip3-fusedsharedswiglu-coalescedsct-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-claimrole2-recompsh1"
 )
-_ABI_EPOCH: Final = "persistent-mxfp8-bwd-eighteen-output-twelve-counter-four-metadata-one-stream-head" "-tensormaps-bf16-gate-up-context-v9"
+_ABI_EPOCH: Final = "persistent-mxfp8-bwd-eighteen-output-twelve-counter-four-metadata-one-stream-head" "-tensormaps38-bf16-gate-up-context-v11"
 # The backward of a gate_up_context="mxfp8" forward (the e4m3 / scale Gate / Up context).
 _CODEGEN_EPOCH_E4M3_CONTEXT: Final = (
     "mxfp8-bwd-ab6-acc1-sf6-tmem-slots-dsl48"
     "-v7-stream-all-macrobatches-32x256-warps7-buffers2-groups4-dy-warpquant"
     "-tma-desc-gmem-wgrad-valid-end-swiglu-split-quant-wgrad-segment-order"
-    "-ring-slots-one-stream-segment-wgrad-commoneloop"
+    "-ring-slots-one-stream-segment-wgrad-commoneloop-fuseddswiglu"
+    "-stream-interleave-deadprune-s2-wgrad3to1-episkip3-coalescedsct-bf16replay-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-claimrole2-recompsh1"
 )
-_ABI_EPOCH_E4M3_CONTEXT: Final = "persistent-mxfp8-bwd-eighteen-output-twelve-counter-four-metadata" "-one-stream-head-tensormaps-v8"
+_ABI_EPOCH_E4M3_CONTEXT: Final = "persistent-mxfp8-bwd-eighteen-output-twelve-counter-four-metadata" "-one-stream-head-tensormaps38-v10"
 
 _EXECUTOR_CACHE: dict[tuple[object, ...], object] = {}
 _EXECUTOR_CACHE_DEVICES: set[int] = set()
@@ -181,8 +184,7 @@ CONTEXT_NAMES_E4M3_CONTEXT: Final = (
     "hidden_fp8_t_routed",
     "hidden_sc_t_routed",
 )
-# The shared expert's context, which the caller always supplies; every other context name is routed, and with
-# ``recompute_forward_context`` this call's scratch.
+# Shared and routed entries are supplied by the caller or allocated as scratch for the selected replay mode.
 SHARED_CONTEXT_NAMES: Final = ("gate_shared", "up_shared", "hidden_shared")
 ROUTED_CONTEXT_NAMES: Final = tuple(dict.fromkeys(name for name in (*CONTEXT_NAMES, *CONTEXT_NAMES_E4M3_CONTEXT) if name not in SHARED_CONTEXT_NAMES))
 
@@ -229,9 +231,8 @@ def mxfp8_bwd_buffer_specs(
     Gate / Up replay ring (the BF16 context is its own replay target).  The routed chain's buffers (the
     replayed x, dY, d_x_routed, the routed weight gradients) are in ``routed_hidden_size`` (the latent MoE;
     ``None`` = ``hidden_size``), the shared chain's (``d_x_shared``, the shared weight gradients) in
-    ``hidden_size``.  ``router_weights`` has one entry per schedule row (``schedule_capacity``, at least a
-    macrobatch; the kernel preloads every routed row's weight once), the other routed buffers one per macrobatch
-    row."""
+    ``hidden_size``.  ``router_weights`` (``schedule_capacity`` entries, at least a macrobatch): the CuTe DSL kernel
+    uses one per ring row (macrobatch row), copied by its dY pulls, like the other routed buffers."""
 
     t, h, i, e, m = num_local_tokens, hidden_size, intermediate_size, num_local_experts, macrobatch_size
     hr = h if routed_hidden_size is None else routed_hidden_size
@@ -286,11 +287,12 @@ def mxfp8_bwd_counter_lengths(
     routed_hidden_size: int,
 ) -> tuple[int, ...]:
     """The lengths of the twelve readiness counters, in ``_COUNTERS`` order.  ``d_y_routed_ready``'s minibatch
-    entries are followed by one word per macrobatch, zeroed with the counters, of which the last is the one
-    communication stream's head.  ``wgrad_segment_done`` has one word per routed dW tile (3 matrices x E x I tiles x
-    routed H tiles); the ring-slot retirement counters ``routed_buffers_done``, ``wgrad_read_consumed`` and
-    ``reverse_dispatch_done`` one per minibatch.  ``router_weights_ready``: word 0 is the communication CTAs' barrier
-    after the router-weight preload."""
+    entries are followed by one word per macrobatch, zeroed with the counters: the stream head is the last word.
+    ``wgrad_segment_done`` has one word per routed dW tile (3 matrices x E x I tiles x routed H tiles); the
+    ring-slot retirement counters ``routed_buffers_done``, ``wgrad_read_consumed`` and ``reverse_dispatch_done``
+    one per minibatch; ``wgrad_read_consumed``'s entries are followed by one more word per minibatch, zeroed with
+    the counters and unused (the routed SwiGLU backward that advanced them is fused into the Down dgrad epilogue).  ``router_weights_ready`` is unused by the CuTe DSL kernel (its dY pulls copy
+    the router weights per ring row, no preload)."""
 
     minibatches = -(-schedule_capacity // minibatch_size)
     macrobatches = -(-schedule_capacity // macrobatch_size)
@@ -299,7 +301,7 @@ def mxfp8_bwd_counter_lengths(
     column_blocks = -(-intermediate_size // 256)  # an I % 256 != 0 tail is one more tile
     return (
         macrobatches,
-        minibatches + macrobatches,  # + one word per macrobatch, the last of which is the stream's head
+        minibatches + macrobatches + 2,  # + role (-3), task (-2), and comm stream head (-1)
         (shared_row_blocks + routed_row_blocks) * column_blocks,
         shared_row_blocks + routed_row_blocks,
         minibatches,
@@ -308,7 +310,7 @@ def mxfp8_bwd_counter_lengths(
         routed_row_blocks,
         minibatches,
         3 * num_local_experts * column_blocks * -(-routed_hidden_size // 256),
-        minibatches,
+        2 * minibatches,  # + the CuTe DSL kernel's SwiGLU-backward minibatch words
         minibatches,
     )
 
@@ -374,11 +376,12 @@ def _metadata_launch(
     return prepare_bwd_metadata_launch(inputs, SimpleNamespace(metadata=tuple(state.counters[name] for name in _METADATA)), config=config, stream=stream)
 
 
-def _build_metadata(schedule, state, stream, **sizes) -> None:
+def _build_metadata(schedule, state, stream, *, recompute_forward_context: bool, **sizes) -> None:
     """Launch the decoder-metadata builder on ``stream`` (after the counters' zeroing, before the mega), unless the
-    schedule's capacity fits one macrobatch: the kernel reads no metadata with one macrobatch (every expert is one
-    segment), so neither the launch nor its host-side argument packing is needed."""
-    if schedule.peer_rank.shape[0] <= sizes["macrobatch_size"]:
+    schedule's capacity fits one macrobatch without replay: the task stream reads no metadata then
+    (``_task_stream.stream_reads_metadata``: every expert is one segment), so neither the launch nor its host-side
+    argument packing is needed.  The BF16 backward's condition (``build_o1_decode``)."""
+    if schedule.peer_rank.shape[0] <= sizes["macrobatch_size"] and not recompute_forward_context:
         return
     executor, args = _metadata_launch(schedule, state, stream=stream, **sizes)
     executor(*args, stream)
@@ -577,7 +580,20 @@ def prepare_persistent_mxfp8_bwd_state(
     def buffer(name, shape, kind):
         if caller_buffers is None:
             return torch.empty(shape, dtype=_dtype(kind), device=device)
-        return leading_view(scratch.get(name), shape, _dtype(kind), device, f"the backward scratch {name}")
+        align = (
+            32
+            if name
+            in (
+                "d_gate_fp8_routed",
+                "d_up_fp8_routed",
+                "d_gate_fp8_t_routed",
+                "d_up_fp8_t_routed",
+                "d_y_fp8_t_routed",
+                "hidden_fp8_t_routed",
+            )
+            else 16
+        )
+        return leading_view(scratch.get(name), shape, _dtype(kind), device, f"the backward scratch {name}", align=align)
 
     buffers = {name: buffer(name, shape, kind) for name, shape, kind in specs if name not in supplied}
     if buffers["tensormaps"].data_ptr() % TENSORMAP_BYTES:
@@ -616,10 +632,13 @@ def prepare_persistent_mxfp8_bwd_routed_context(
     }
 
 
-def _recomputed_routed_context(workspace, routed_gate, macrobatch_size, up_row_offset, gate_up_context: str) -> dict:
-    """``backward_mxfp8``'s routed context with ``recompute_forward_context``, allocated from the geometry the call
-    reads from its workspace and routed Gate weight.  Empty for a geometry that cannot size a buffer: the entries then
-    stay None and ``validate_persistent_mxfp8_bwd_call`` reports the geometry, which it checks before the context."""
+def _recomputed_routed_context(workspace, routed_gate, macrobatch_size, up_row_offset, gate_up_context: str, *, recompute_shared: bool = False) -> dict:
+    """``backward_mxfp8``'s routed context with ``recompute_forward_context`` (plus BF16 shared scratch when
+    ``recompute_shared=True``), allocated from the geometry the call reads from its workspace and routed Gate weight.
+    Empty for a geometry that cannot size a buffer: the entries then stay None and ``validate_persistent_mxfp8_bwd_call``
+    reports the geometry, which it checks before the context."""
+
+    import torch
 
     routed_hidden_size = getattr(workspace, "routed_hidden_size", None)
     if routed_hidden_size is None:
@@ -627,13 +646,21 @@ def _recomputed_routed_context(workspace, routed_gate, macrobatch_size, up_row_o
     intermediate_size = getattr(routed_gate, "shape", (-1, -1))[-2] - up_row_offset
     if any(type(extent) is not int or extent <= 0 or extent % 128 for extent in (intermediate_size, macrobatch_size, routed_hidden_size)):
         return {}
-    return prepare_persistent_mxfp8_bwd_routed_context(
+    allocated = prepare_persistent_mxfp8_bwd_routed_context(
         intermediate_size=intermediate_size,
         macrobatch_size=macrobatch_size,
         routed_hidden_size=routed_hidden_size,
         device=workspace.device,
         gate_up_context=gate_up_context,
     )
+    if recompute_shared:
+        num_local_tokens = getattr(workspace, "num_local_tokens", -1)
+        if type(num_local_tokens) is int and num_local_tokens > 0 and num_local_tokens % 256 == 0:
+            shape = (num_local_tokens, intermediate_size)
+            allocated["gate_shared"] = torch.empty(shape, dtype=torch.bfloat16, device=workspace.device)
+            allocated["up_shared"] = torch.empty(shape, dtype=torch.bfloat16, device=workspace.device)
+            allocated["hidden_shared"] = torch.empty(shape, dtype=torch.bfloat16, device=workspace.device)
+    return allocated
 
 
 def validate_persistent_mxfp8_bwd_call(
@@ -752,7 +779,7 @@ def validate_persistent_mxfp8_bwd_call(
             raise ValueError(f"workspace.{name}_ptrs must contain ep_size aligned addresses")
         if pointers[workspace.ep_rank] != buffer.data_ptr():
             raise ValueError(f"workspace.{name}_ptrs does not own the local buffer")
-    if (x_shared is None or d_y_shared is None) and hr != h:
+    if (x_shared is None or d_y_shared is None) and hr != h and has_shared:
         raise ValueError("x_shared and d_y_shared are required when the routed hidden differs from the shared " "hidden")
     for name, tensor in (("x_shared", x_shared), ("d_y_shared", d_y_shared)):
         if tensor is not None:
@@ -825,8 +852,21 @@ def validate_persistent_mxfp8_bwd_call(
         ("schedule.peer_token_idx", schedule.peer_token_idx, (cap,)),
         ("schedule.num_tokens", schedule.num_tokens, (1,)),
         ("schedule.tokens_per_expert", schedule.tokens_per_expert, (e,)),
+        ("schedule.valid_tokens_per_expert", _valid_counts(schedule), (e,)),
     ):
         _validate_tensor(name, tensor, shape=shape, dtype=torch.int32, device=device)
+
+
+def _valid_counts(schedule):
+    """The schedule's valid (unpadded) rows per expert: the routed Wgrad K ranges and the expert cursors read them
+    (the forward's requirement, persistent_bf16_fwd)."""
+    valid = getattr(schedule, "valid_tokens_per_expert", None)
+    if valid is None:
+        raise ValueError(
+            "schedule.valid_tokens_per_expert is missing: the CuTe DSL backward needs a schedule built by "
+            "the CuTe DSL scheduler (build_schedule with CuteMoKConfig)"
+        )
+    return valid
 
 
 def _executor_key(
@@ -845,13 +885,14 @@ def _executor_key(
     has_shared: bool = True,
     has_tail: bool = False,
     recompute_forward_context: bool = False,
+    recompute_shared_context: bool = False,
+    shared_mxfp8: bool = False,
 ) -> tuple[object, ...]:
-    """The executor cache key.  Only what selects code is in it: the codegen / ABI epochs, the compile-time
-    variant flags (clamp, SiTU, shared presence, tail tiles, replay of macrobatch 0, task decode,
-    Gate / Up context precision, routed weight and main_grad layouts, columnwise layout of the transposed
-    weights), the target, the runtime version and the CUDA context.  Sizes, the two hiddens and a combined
-    FC1's Up row offset included, are runtime arguments."""
+    """The executor cache key."""
     epochs = (_CODEGEN_EPOCH_E4M3_CONTEXT, _ABI_EPOCH_E4M3_CONTEXT) if gate_up_context == "mxfp8" else (_CODEGEN_EPOCH, _ABI_EPOCH)
+    tensor_abi = (
+        "e4m3-e8m0-sf32-routed-mxfp8-shared-i32-schedule-dynamic-layout" if shared_mxfp8 else "e4m3-e8m0-sf32-routed-bf16-shared-i32-schedule-dynamic-layout"
+    )
     return (
         "mok-mxfp8-bwd-runtime",
         *epochs,
@@ -861,21 +902,16 @@ def _executor_key(
         ("arch", TARGET_ARCH, TARGET_CAPABILITY),
         ("runtime", runtime_environment),
         ("peer_pointer_abi", "int64-address-table-runtime-length"),
-        ("tensor_abi", "e4m3-e8m0-sf32-routed-bf16-shared-i32-schedule-dynamic-layout"),
+        ("tensor_abi", tensor_abi),
         ("is_clamped", bool(is_clamped)),
         ("is_situ", bool(is_situ)),
         ("has_shared", bool(has_shared)),
-        # Compile-time as well: a 128-wide H / I tail tile.
         ("has_tail", bool(has_tail)),
-        # Compile-time: macrobatch 0 is replayed instead of read from the forward's routed context.
         ("recompute_forward_context", bool(recompute_forward_context)),
+        ("recompute_shared_context", bool(recompute_shared_context)),
         ("task_decode", TaskDecode(task_decode).name),
         ("native_columnwise", bool(native_columnwise)),
-        # The routed operands' rank differs between the two layouts, and the flag is what selects
-        # the code, so key it directly.
         ("routed_weights", "split" if split_weights else "grouped"),
-        # Fused wgrad accumulation, its destination dtype and whether those buffers are split:
-        # all compile-time.
         ("main_grad", "none" if main_grad_dtype is None else str(main_grad_dtype), "split" if split_main_grads else "grouped"),
     )
 
@@ -893,6 +929,7 @@ def clear_persistent_mxfp8_bwd_executor_cache(*, synchronize: bool = True) -> No
         _EXECUTOR_CACHE_DEVICES.clear()
         _VALIDATED_CALLS.clear()
         _FAST_PLANS.clear()
+        _FULL_BWD_PLANS.clear()
 
 
 #: Launch plans of backward_mxfp8's repeated calls (see _MxBwdPlan).
@@ -985,8 +1022,11 @@ def backward_mxfp8(
     main_grad_up_row_offset: int = 0,
     situ_beta=None,
     recompute_forward_context: bool = False,
+    recompute_shared_context: bool = False,
     gate_up_context: str | None = None,
     caller_buffers=None,
+    x_shared_quantized=None,
+    d_y_shared_quantized=None,
 ) -> tuple[object, ...]:
     """Run the MXFP8 backward and return its eighteen outputs (``_OUTPUTS`` order).
 
@@ -1005,8 +1045,8 @@ def backward_mxfp8(
     ``(e4m3, scale, e4m3_t, scale_t)``, Down ``(e4m3_t, scale_t)``.
 
     ``recompute_forward_context``: macrobatch 0 is replayed like every later macrobatch (a compile-time variant, part of
-    the executor key), so no routed context is read: ``forward_context`` holds the shared expert's entries
-    (``SHARED_CONTEXT_NAMES``) and its routed entries (``ROUTED_CONTEXT_NAMES``) are absent or None -- passing
+    the executor key). ``forward_context`` holds the shared expert's entries unless ``recompute_shared_context``
+    also replays shared FC1. The routed entries (``ROUTED_CONTEXT_NAMES``) are absent or None -- passing
     one is a ``ValueError`` -- and this call allocates them uninitialized, in the forward's shapes and dtypes
     (``prepare_persistent_mxfp8_bwd_routed_context``).  ``gate_up_context`` (``"mxfp8"``, the default, or
     ``"bf16"``) then names the routed Gate / Up representation the replay keeps.  Without ``recompute_forward_context``
@@ -1044,7 +1084,49 @@ def backward_mxfp8(
     up, up_sc, up_t, up_t_sc = routed_up_weights
     down_t, down_t_sc = routed_down_weights
     has_shared = shared_presence(shared_gate_weights, shared_up_weights, shared_down_weights)
+    shared_mxfp8 = has_shared and isinstance(shared_gate_weights, tuple)
+    if has_shared:
+        shared_tuples = tuple(isinstance(w, tuple) for w in (shared_gate_weights, shared_up_weights, shared_down_weights))
+        if any(shared_tuples) and not all(shared_tuples):
+            raise TypeError("shared weights must all be BF16 tensors or all be MXFP8 tuples")
+    if shared_mxfp8:
+        if caller_buffers is not None:
+            raise NotImplementedError("backward_mxfp8 with caller_buffers does not yet support MXFP8 shared weights")
+        return _backward_mxfp8_full(
+            workspace,
+            schedule,
+            forward_context,
+            shared_gate_weights,
+            routed_gate_weights,
+            shared_up_weights,
+            routed_up_weights,
+            shared_down_weights,
+            routed_down_weights,
+            macrobatch_size=macrobatch_size,
+            minibatch_size=minibatch_size,
+            num_comm_sms=num_comm_sms,
+            swiglu_limit=swiglu_limit,
+            x_shared=x_shared,
+            d_y_shared=d_y_shared,
+            native_columnwise=native_columnwise,
+            up_row_offset=up_row_offset,
+            routed_storage_tables=routed_storage_tables,
+            main_grads=main_grads,
+            main_grad_storage_tables=main_grad_storage_tables,
+            main_grad_up_row_offset=main_grad_up_row_offset,
+            situ_beta=situ_beta,
+            recompute_forward_context=recompute_forward_context,
+            recompute_shared_context=recompute_shared_context,
+            gate_up_context=gate_up_context,
+            x_shared_quantized=x_shared_quantized,
+            d_y_shared_quantized=d_y_shared_quantized,
+        )
+    if x_shared_quantized is not None or d_y_shared_quantized is not None:
+        raise ValueError("x_shared_quantized and d_y_shared_quantized are only accepted when shared weights are MXFP8")
     recompute_forward_context = bool(recompute_forward_context)
+    recompute_shared_context = bool(recompute_shared_context)
+    if recompute_shared_context and not (has_shared and recompute_forward_context):
+        raise ValueError("recompute_shared_context requires has_shared=True and recompute_forward_context=True")
     if recompute_forward_context and caller_buffers is not None:
         raise NotImplementedError("the execute step of a plan needs the forward context's routed activations")
     if recompute_forward_context:
@@ -1052,12 +1134,17 @@ def backward_mxfp8(
             gate_up_context = "mxfp8"
         elif gate_up_context not in ("bf16", "mxfp8"):
             raise ValueError("gate_up_context must be 'bf16' or 'mxfp8'")
-        supplied = tuple(name for name in ROUTED_CONTEXT_NAMES if forward_context.get(name) is not None)
+        fwd_ctx = {} if forward_context is None else forward_context
+        supplied = tuple(name for name in ROUTED_CONTEXT_NAMES if fwd_ctx.get(name) is not None)
         if supplied:
             raise ValueError("recompute_forward_context=True replays the routed context: forward_context must not " f"hold {supplied}")
-        # The routed entries are allocated below, once the shared ones are in place.
+        if recompute_shared_context:
+            supplied_shared = tuple(name for name in SHARED_CONTEXT_NAMES if fwd_ctx.get(name) is not None)
+            if supplied_shared:
+                raise ValueError("recompute_shared_context=True replays the shared context: forward_context must not " f"hold {supplied_shared}")
+        # The routed (and, with recompute_shared_context, shared) entries are allocated below.
         context = {
-            name: forward_context[name] if name in SHARED_CONTEXT_NAMES else None
+            name: (None if recompute_shared_context else fwd_ctx[name]) if name in SHARED_CONTEXT_NAMES else None
             for name in (CONTEXT_NAMES_E4M3_CONTEXT if gate_up_context == "mxfp8" else CONTEXT_NAMES)
         }
     else:
@@ -1066,7 +1153,7 @@ def backward_mxfp8(
             raise ValueError(f"gate_up_context={gate_up_context!r} does not match the forward context's routed " f"Gate / Up ({context_precision!r})")
         gate_up_context = context_precision
         context = {name: forward_context[name] for name in (CONTEXT_NAMES_E4M3_CONTEXT if gate_up_context == "mxfp8" else CONTEXT_NAMES)}
-    if shared_presence(context["gate_shared"], context["up_shared"], context["hidden_shared"]) != has_shared:
+    if not recompute_shared_context and shared_presence(context["gate_shared"], context["up_shared"], context["hidden_shared"]) != has_shared:
         raise ValueError("shared weight presence must match the forward context")
     if not has_shared:
         placeholder = shared_placeholder(workspace.device)
@@ -1075,7 +1162,7 @@ def backward_mxfp8(
         if main_grads is not None and len(main_grads) == 6:
             main_grads = (None, main_grads[1], None, main_grads[3], None, main_grads[5])
     if recompute_forward_context:
-        context.update(_recomputed_routed_context(workspace, gate, macrobatch_size, up_row_offset, gate_up_context))
+        context.update(_recomputed_routed_context(workspace, gate, macrobatch_size, up_row_offset, gate_up_context, recompute_shared=recompute_shared_context))
     weights = dict(
         shared_gate=shared_gate_weights,
         shared_up=shared_up_weights,
@@ -1104,40 +1191,49 @@ def backward_mxfp8(
             *(main_grad_storage_tables or ()),
         )
         fast_views = (*weights.values(), *(() if main_grads is None else (grad for grad in main_grads if grad is not None)))
-        fast_extra = typed_key(
-            macrobatch_size,
-            minibatch_size,
-            num_comm_sms,
-            swiglu_limit,
-            native_columnwise,
-            up_row_offset,
-            main_grad_up_row_offset,
-            situ_beta,
-            has_shared,
-            d_y_shared is None,
-            routed_storage_tables is None,
-            main_grad_storage_tables is None,
-            gate_up_context,
-            recompute_forward_context,
-            getattr(workspace, "routed_hidden_size", None),
-            None if main_grads is None else tuple(grad is None for grad in main_grads),
-            workspace.ep_size,
-            workspace.ep_rank,
-            workspace.num_local_tokens,
-            workspace.hidden_size,
-            workspace.topk,
-            workspace.schedule_capacity,
-            workspace.x_buffer_ptrs,
-            workspace.d_y_buffer_ptrs,
-            workspace.d_x_routed_buffer_ptrs,
-            workspace.router_weight_buffer_ptrs,
-            workspace.d_router_weight_buffer_ptrs,
-        ) + (
-            _current_device_index(),
-            _current_cuda_context_key(),
-            workspace.device,
-            # The decode variant joins the key as in the BF16 plans: a plan is one executor's.
-            select_task_decode(int(routed_expert_count(routed_storage_tables, gate))).name,
+        from ._task_claim import _resolve_stream_and_context
+
+        fast_device = _current_device_index()
+        _, fast_partition = _resolve_stream_and_context(fast_device, None)
+        fast_extra = (
+            (fast_partition,)
+            + typed_key(
+                macrobatch_size,
+                minibatch_size,
+                num_comm_sms,
+                swiglu_limit,
+                native_columnwise,
+                up_row_offset,
+                main_grad_up_row_offset,
+                situ_beta,
+                has_shared,
+                d_y_shared is None,
+                routed_storage_tables is None,
+                main_grad_storage_tables is None,
+                gate_up_context,
+                recompute_forward_context,
+                recompute_shared_context,
+                getattr(workspace, "routed_hidden_size", None),
+                None if main_grads is None else tuple(grad is None for grad in main_grads),
+                workspace.ep_size,
+                workspace.ep_rank,
+                workspace.num_local_tokens,
+                workspace.hidden_size,
+                workspace.topk,
+                workspace.schedule_capacity,
+                workspace.x_buffer_ptrs,
+                workspace.d_y_buffer_ptrs,
+                workspace.d_x_routed_buffer_ptrs,
+                workspace.router_weight_buffer_ptrs,
+                workspace.d_router_weight_buffer_ptrs,
+            )
+            + (
+                fast_device,
+                _current_cuda_context_key(),
+                workspace.device,
+                # The decode variant joins the key as in the BF16 plans: a plan is one executor's.
+                select_task_decode(int(routed_expert_count(routed_storage_tables, gate))).name,
+            )
         )
         fast_schedule = _fast_bwd_schedule_tensors(schedule)
         fast_per_call = (*fast_schedule, *context.values(), *(() if d_y_shared is None else (d_y_shared,)))
@@ -1146,6 +1242,10 @@ def backward_mxfp8(
     except (AttributeError, TypeError, ValueError):
         fast_sources = fast_extra = fast = None
     if fast is not None and layouts_match(fast_per_call, fast.layouts, 16):
+        for ctx_name in ("hidden_fp8_t_routed", "x_fp8_t_routed"):
+            ctx_t = context.get(ctx_name)
+            if ctx_t is not None and ctx_t.data_ptr() % 32:
+                raise ValueError(f"{ctx_name} must be 32-byte aligned")
         state = prepare_persistent_mxfp8_bwd_state(
             num_local_tokens=workspace.num_local_tokens,
             hidden_size=workspace.hidden_size,
@@ -1166,6 +1266,7 @@ def backward_mxfp8(
             schedule,
             state,
             stream,
+            recompute_forward_context=recompute_forward_context,
             num_local_tokens=workspace.num_local_tokens,
             topk=workspace.topk,
             macrobatch_size=macrobatch_size,
@@ -1218,6 +1319,7 @@ def backward_mxfp8(
             schedule.peer_token_idx,
             schedule.num_tokens,
             schedule.tokens_per_expert,
+            _valid_counts(schedule),
             *weights.values(),
             *context.values(),
         )
@@ -1273,6 +1375,11 @@ def backward_mxfp8(
     ):
         # Addresses are not part of the signature: the ownership and alignment checks stay per call.
         raise ValueError("the workspace pointer lists must own the local buffers and every input " "must be 16-byte aligned")
+    for ctx_name in ("hidden_fp8_t_routed", "x_fp8_t_routed"):
+        ctx_t = context.get(ctx_name)
+        if ctx_t is not None and ctx_t.data_ptr() % 32:
+            # Transposed FP8 context buffers are written with 32-byte stores (st.global.v8).
+            raise ValueError(f"{ctx_name} must be 32-byte aligned")
     device_index = workspace.device.index if workspace.device.index is not None else _current_device_index()
     if _current_device_index() != device_index:
         raise RuntimeError("the workspace CUDA device must be current")
@@ -1292,6 +1399,7 @@ def backward_mxfp8(
             main_grad_up_row_offset=main_grad_up_row_offset,
             device=workspace.device,
             has_shared=has_shared,
+            routed_hidden_size=routed_hidden_size,
         )
     state = prepare_persistent_mxfp8_bwd_state(
         num_local_tokens=workspace.num_local_tokens,
@@ -1331,6 +1439,7 @@ def backward_mxfp8(
         has_shared=has_shared,
         has_tail=has_tail,
         recompute_forward_context=recompute_forward_context,
+        recompute_shared_context=recompute_shared_context,
     )
     # The ten operands the dgrad reads, then -- when the buffers are split too -- the three
     # main_grad ones the Wgrad writes, in the Down, Gate, Up order the kernel expects.  Built once
@@ -1394,6 +1503,7 @@ def backward_mxfp8(
         has_shared=has_shared,
         has_tail=has_tail,
         recompute_forward_context=recompute_forward_context,
+        recompute_shared_context=recompute_shared_context,
     )
 
     from ._persistent_mxfp8_bwd_mega import make_mega_args_mxfp8_bwd
@@ -1408,6 +1518,7 @@ def backward_mxfp8(
         schedule,
         state,
         call_kwargs["stream"],
+        recompute_forward_context=recompute_forward_context,
         num_local_tokens=workspace.num_local_tokens,
         topk=workspace.topk,
         macrobatch_size=macrobatch_size,
@@ -1440,6 +1551,650 @@ def backward_mxfp8(
             )
     routed.mark_built()
     return _bwd_outputs(state, has_shared)
+
+
+def _backward_mxfp8_full(
+    workspace,
+    schedule,
+    forward_context: dict,
+    shared_gate_weights,
+    routed_gate_weights,
+    shared_up_weights,
+    routed_up_weights,
+    shared_down_weights,
+    routed_down_weights,
+    *,
+    macrobatch_size: int,
+    minibatch_size: int,
+    num_comm_sms: int,
+    swiglu_limit: float | None,
+    x_shared,
+    d_y_shared,
+    native_columnwise: bool,
+    up_row_offset: int,
+    routed_storage_tables,
+    main_grads,
+    main_grad_storage_tables,
+    main_grad_up_row_offset: int,
+    situ_beta,
+    recompute_forward_context: bool,
+    recompute_shared_context: bool,
+    gate_up_context: str | None,
+    x_shared_quantized,
+    d_y_shared_quantized,
+) -> tuple[object, ...]:
+    """Full MXFP8 backward (both routed and shared experts run block-scaled MXFP8)."""
+    import torch
+    from .mxfp8_quantize import mxfp8_quantize
+    from ._persistent_mxfp8_bwd_mega import make_mega_args_mxfp8_bwd, prepare_mega_mxfp8_bwd
+
+    # Unpack routed weights (same format as backward_mxfp8).
+    gate, gate_sc, gate_t, gate_t_sc = routed_gate_weights
+    up, up_sc, up_t, up_t_sc = routed_up_weights
+    down_t, down_t_sc = routed_down_weights
+
+    # Unpack shared MXFP8 weights: allow 4-tuple (e4m3, sc, e4m3_t, sc_t) or 2-tuple (e4m3_t, sc_t) for gate/up/down;
+    # recompute_shared_context requires the 4-tuple (forward + transposed) for shared gate and up.
+    def _unpack_shared_t(w, name):
+        if not isinstance(w, tuple) or len(w) not in (2, 4):
+            raise TypeError(f"{name} must be a 2-tuple (e4m3_t, sc_t) or 4-tuple (e4m3, sc, e4m3_t, sc_t)")
+        return (w[2], w[3]) if len(w) == 4 else (w[0], w[1])
+
+    recompute_forward_context = bool(recompute_forward_context)
+    recompute_shared_context = bool(recompute_shared_context)
+    if recompute_shared_context and not recompute_forward_context:
+        raise ValueError("recompute_shared_context requires recompute_forward_context=True")
+    sh_gate_t, sh_gate_t_sc = _unpack_shared_t(shared_gate_weights, "shared_gate_weights")
+    sh_up_t, sh_up_t_sc = _unpack_shared_t(shared_up_weights, "shared_up_weights")
+    sh_down_t, sh_down_t_sc = _unpack_shared_t(shared_down_weights, "shared_down_weights")
+    sh_gate = sh_gate_sc = sh_up = sh_up_sc = None
+    if recompute_shared_context:
+        if len(shared_gate_weights) != 4 or len(shared_up_weights) != 4:
+            raise ValueError("recompute_shared_context=True requires 4-tuple (e4m3, sc, e4m3_t, sc_t) shared gate and up weights")
+        sh_gate, sh_gate_sc = shared_gate_weights[0], shared_gate_weights[1]
+        sh_up, sh_up_sc = shared_up_weights[0], shared_up_weights[1]
+
+    fwd_ctx = {} if forward_context is None else forward_context
+    if recompute_forward_context:
+        gate_up_context = "mxfp8" if gate_up_context is None else gate_up_context
+        if gate_up_context not in ("bf16", "mxfp8"):
+            raise ValueError("gate_up_context must be 'bf16' or 'mxfp8'")
+        supplied = tuple(name for name in ROUTED_CONTEXT_NAMES if fwd_ctx.get(name) is not None)
+        if supplied:
+            raise ValueError("recompute_forward_context=True replays the routed context: forward_context must not " f"hold {supplied}")
+        if recompute_shared_context:
+            supplied_shared = tuple(name for name in SHARED_CONTEXT_NAMES if fwd_ctx.get(name) is not None)
+            if supplied_shared:
+                raise ValueError("recompute_shared_context=True replays the shared context: forward_context must not " f"hold {supplied_shared}")
+    else:
+        context_precision = "mxfp8" if "gate_fp8_routed" in fwd_ctx else "bf16"
+        if gate_up_context is not None and gate_up_context != context_precision:
+            raise ValueError(f"gate_up_context={gate_up_context!r} does not match context ({context_precision!r})")
+        gate_up_context = context_precision
+
+    device = workspace.device
+    device_index = device.index if device.index is not None else _current_device_index()
+    if _current_device_index() != device_index:
+        raise RuntimeError("the workspace CUDA device must be current")
+    runtime_environment = _prepare_public_runtime_environment()
+
+    num_local_experts = routed_expert_count(routed_storage_tables, gate)
+    intermediate_size = getattr(gate, "shape", (-1, -1))[-2] - up_row_offset
+    swiglu_limit_value, is_clamped = _normalize_swiglu_limit(swiglu_limit)
+    situ = normalize_situ_beta(situ_beta, swiglu_limit)
+    t = workspace.num_local_tokens
+    h = workspace.hidden_size
+    hr = getattr(workspace, "routed_hidden_size", None)
+    hr = h if hr is None else hr
+
+    for name, tensor, shape in (
+        ("shared_gate_t", sh_gate_t, (h, intermediate_size)),
+        ("shared_up_t", sh_up_t, (h, intermediate_size)),
+        ("shared_down_t", sh_down_t, (intermediate_size, h)),
+        *((("shared_gate", sh_gate, (intermediate_size, h)), ("shared_up", sh_up, (intermediate_size, h))) if recompute_shared_context else ()),
+    ):
+        _validate_tensor(name, tensor, shape=shape, dtype=torch.float8_e4m3fn, device=device)
+    for name, scale, shape in (
+        ("shared_gate_t_sc", sh_gate_t_sc, (h // 128, intermediate_size // 128, 32, 16)),
+        ("shared_up_t_sc", sh_up_t_sc, (h // 128, intermediate_size // 128, 32, 16)),
+        ("shared_down_t_sc", sh_down_t_sc, (intermediate_size // 128, h // 128, 32, 16)),
+        *(
+            (
+                ("shared_gate_sc", sh_gate_sc, (intermediate_size // 128, h // 128, 32, 16)),
+                ("shared_up_sc", sh_up_sc, (intermediate_size // 128, h // 128, 32, 16)),
+            )
+            if recompute_shared_context
+            else ()
+        ),
+    ):
+        _validate_tensor(name, scale, shape=shape, dtype=torch.uint8, device=device)
+
+    # Allocate packed MXFP8 shared scratch buffers (one allocation per dtype, 256B-aligned slices).
+    def _packed_views(specs_list, dtype):
+        aligned_offsets = []
+        total = 0
+        for shape in specs_list:
+            numel = 1
+            for s in shape:
+                numel *= s
+            aligned_offsets.append((shape, total, numel))
+            total += ((numel + 255) // 256) * 256
+        buf = torch.empty((total,), dtype=dtype, device=device)
+        return [buf[off : off + numel].view(shape) for shape, off, numel in aligned_offsets]
+
+    need_dy_q = d_y_shared_quantized is None
+    saved_x_mxfp8 = fwd_ctx.get("x_shared_mxfp8")
+    have_x_normal = (
+        isinstance(x_shared_quantized, tuple) and len(x_shared_quantized) == 4 and x_shared_quantized[0] is not None and x_shared_quantized[1] is not None
+    ) or (
+        x_shared_quantized is None
+        and isinstance(saved_x_mxfp8, tuple)
+        and len(saved_x_mxfp8) == 4
+        and saved_x_mxfp8[0] is not None
+        and saved_x_mxfp8[1] is not None
+    )
+    need_x_q = recompute_shared_context and not have_x_normal
+    need_xt_q = x_shared_quantized is None and saved_x_mxfp8 is None
+    need_ht = (gate_up_context != "mxfp8") or recompute_shared_context
+    need_sh_gu_fp8 = recompute_shared_context and gate_up_context == "mxfp8"
+
+    e4m3_specs = [
+        (t, intermediate_size),
+        (intermediate_size, t),  # d_gate, d_gate_t
+        (t, intermediate_size),
+        (intermediate_size, t),  # d_up, d_up_t
+    ]
+    sc_specs = [
+        (t // 128, intermediate_size // 128, 32, 16),
+        (intermediate_size // 128, t // 128, 32, 16),
+        (t // 128, intermediate_size // 128, 32, 16),
+        (intermediate_size // 128, t // 128, 32, 16),
+    ]
+    if need_dy_q:
+        e4m3_specs.extend([(t, h), (h, t)])
+        sc_specs.extend([(t // 128, h // 128, 32, 16), (h // 128, t // 128, 32, 16)])
+    if need_x_q:
+        e4m3_specs.append((t, h))
+        sc_specs.append((t // 128, h // 128, 32, 16))
+    if need_xt_q:
+        e4m3_specs.append((h, t))
+        sc_specs.append((h // 128, t // 128, 32, 16))
+    if need_ht:
+        e4m3_specs.append((intermediate_size, t))
+        sc_specs.append((intermediate_size // 128, t // 128, 32, 16))
+    if need_sh_gu_fp8:
+        e4m3_specs.extend([(t, intermediate_size), (t, intermediate_size)])
+        sc_specs.extend([(t // 128, intermediate_size // 128, 32, 16), (t // 128, intermediate_size // 128, 32, 16)])
+
+    e4m3_views = _packed_views(e4m3_specs, torch.float8_e4m3fn)
+    sc_views = _packed_views(sc_specs, torch.uint8)
+    d_gate_fp8_sh, d_gate_fp8_t_sh, d_up_fp8_sh, d_up_fp8_t_sh = e4m3_views[:4]
+    d_gate_sc_sh, d_gate_sc_t_sh, d_up_sc_sh, d_up_sc_t_sh = sc_views[:4]
+    idx = 4
+
+    # Quantize d_y_shared into packed pre-allocated workspace slices (zero extra allocations).
+    if d_y_shared_quantized is not None:
+        if not isinstance(d_y_shared_quantized, tuple) or len(d_y_shared_quantized) != 4:
+            raise TypeError("d_y_shared_quantized must be a 4-tuple (d_y_fp8, d_y_sc, d_y_fp8_t, d_y_sc_t)")
+        d_y_fp8_sh, d_y_sc_sh, d_y_fp8_t_sh, d_y_sc_t_sh = d_y_shared_quantized
+        _validate_tensor("d_y_shared_quantized[0]", d_y_fp8_sh, shape=(t, h), dtype=torch.float8_e4m3fn, device=device)
+        _validate_tensor("d_y_shared_quantized[1]", d_y_sc_sh, shape=(t // 128, h // 128, 32, 16), dtype=torch.uint8, device=device)
+        _validate_tensor("d_y_shared_quantized[2]", d_y_fp8_t_sh, shape=(h, t), dtype=torch.float8_e4m3fn, device=device)
+        _validate_tensor("d_y_shared_quantized[3]", d_y_sc_t_sh, shape=(h // 128, t // 128, 32, 16), dtype=torch.uint8, device=device)
+    else:
+        d_y_bf16 = workspace.d_y_buffer if d_y_shared is None else d_y_shared
+        _validate_tensor("d_y_shared", d_y_bf16, shape=(t, h), dtype=torch.bfloat16, device=device)
+        d_y_fp8_sh, d_y_fp8_t_sh = e4m3_views[idx], e4m3_views[idx + 1]
+        d_y_sc_sh, d_y_sc_t_sh = sc_views[idx], sc_views[idx + 1]
+        idx += 2
+        mxfp8_quantize(
+            d_y_bf16,
+            True,
+            True,
+            out_normal=(d_y_fp8_sh, d_y_sc_sh),
+            out_transposed=(d_y_fp8_t_sh, d_y_sc_t_sh),
+        )
+
+    # Obtain x_fp8_t_shared (and x_fp8_shared when recompute_shared_context=True).
+    x_fp8_sh = x_sc_sh = x_fp8_t_sh = x_sc_t_sh = None
+    if x_shared_quantized is not None:
+        if not isinstance(x_shared_quantized, tuple) or len(x_shared_quantized) != 4:
+            raise ValueError(
+                "backward x_shared_quantized must be the 4-tuple (x_fp8, x_sc, x_fp8_t, x_sc_t) from "
+                "mxfp8_quantize(x, True, True); 2-tuples are rejected because normal "
+                "and transposed layouts have identical shapes when T == H."
+            )
+        x_fp8_t_sh, x_sc_t_sh = x_shared_quantized[2], x_shared_quantized[3]
+        if x_fp8_t_sh is None or x_sc_t_sh is None:
+            raise ValueError("backward requires the transposed layout in x_shared_quantized (pass return_transposed=True)")
+        _validate_tensor("x_fp8_t_shared", x_fp8_t_sh, shape=(h, t), dtype=torch.float8_e4m3fn, device=device)
+        _validate_tensor("x_sc_t_shared", x_sc_t_sh, shape=(h // 128, t // 128, 32, 16), dtype=torch.uint8, device=device)
+        if recompute_shared_context and not need_x_q:
+            x_fp8_sh, x_sc_sh = x_shared_quantized[0], x_shared_quantized[1]
+            _validate_tensor("x_fp8_shared", x_fp8_sh, shape=(t, h), dtype=torch.float8_e4m3fn, device=device)
+            _validate_tensor("x_sc_shared", x_sc_sh, shape=(t // 128, h // 128, 32, 16), dtype=torch.uint8, device=device)
+    elif saved_x_mxfp8 is not None:
+        x_t_pair = saved_x_mxfp8
+        if not isinstance(x_t_pair, tuple) or len(x_t_pair) not in (2, 4):
+            raise TypeError("forward_context['x_shared_mxfp8'] must be a (x_fp8_t, x_sc_t) pair or 4-tuple")
+        x_fp8_t_sh, x_sc_t_sh = (x_t_pair[2], x_t_pair[3]) if len(x_t_pair) == 4 else x_t_pair
+        _validate_tensor("x_fp8_t_shared", x_fp8_t_sh, shape=(h, t), dtype=torch.float8_e4m3fn, device=device)
+        _validate_tensor("x_sc_t_shared", x_sc_t_sh, shape=(h // 128, t // 128, 32, 16), dtype=torch.uint8, device=device)
+        if recompute_shared_context and not need_x_q:
+            x_fp8_sh, x_sc_sh = x_t_pair[0], x_t_pair[1]
+            _validate_tensor("x_fp8_shared", x_fp8_sh, shape=(t, h), dtype=torch.float8_e4m3fn, device=device)
+            _validate_tensor("x_sc_shared", x_sc_sh, shape=(t // 128, h // 128, 32, 16), dtype=torch.uint8, device=device)
+    if need_x_q or need_xt_q:
+        x_bf16 = workspace.x_buffer if x_shared is None else x_shared
+        _validate_tensor("x_shared", x_bf16, shape=(t, h), dtype=torch.bfloat16, device=device)
+        if need_x_q:
+            x_fp8_sh, x_sc_sh = e4m3_views[idx], sc_views[idx]
+            idx += 1
+        if need_xt_q:
+            x_fp8_t_sh, x_sc_t_sh = e4m3_views[idx], sc_views[idx]
+            idx += 1
+        mxfp8_quantize(
+            x_bf16,
+            need_x_q,
+            need_xt_q,
+            out_normal=(x_fp8_sh, x_sc_sh) if need_x_q else None,
+            out_transposed=(x_fp8_t_sh, x_sc_t_sh) if need_xt_q else None,
+        )
+
+    # Unpack and validate shared forward context (or allocate scratch when recompute_shared_context=True).
+    replay_gate_sh_bf16 = replay_up_sh_bf16 = None
+    if recompute_shared_context:
+        hidden_fp8_t_sh, hidden_sc_t_sh = e4m3_views[idx], sc_views[idx]
+        idx += 1
+        if gate_up_context == "mxfp8":
+            gate_sh_ctx, up_sh_ctx = e4m3_views[idx], e4m3_views[idx + 1]
+            gate_sh_sc, up_sh_sc = sc_views[idx], sc_views[idx + 1]
+            idx += 2
+            replay_gate_sh_bf16, replay_up_sh_bf16 = _packed_views([(t, intermediate_size), (t, intermediate_size)], torch.bfloat16)
+        else:
+            gate_sh_ctx, up_sh_ctx = _packed_views([(t, intermediate_size), (t, intermediate_size)], torch.bfloat16)
+            gate_sh_sc = up_sh_sc = None
+    elif gate_up_context == "mxfp8":
+        for ctx_name in ("gate_shared", "up_shared"):
+            pair = fwd_ctx.get(ctx_name)
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise TypeError(f"forward_context[{ctx_name!r}] must be a (fp8, scale) pair for gate_up_context='mxfp8'")
+            _validate_tensor(f"{ctx_name}[0]", pair[0], shape=(t, intermediate_size), dtype=torch.float8_e4m3fn, device=device)
+            _validate_tensor(f"{ctx_name}[1]", pair[1], shape=(t // 128, intermediate_size // 128, 32, 16), dtype=torch.uint8, device=device)
+        hid_pair = fwd_ctx.get("hidden_shared")
+        if not isinstance(hid_pair, tuple) or len(hid_pair) != 2:
+            raise TypeError("forward_context['hidden_shared'] must be a (fp8_t, scale_t) pair for gate_up_context='mxfp8'")
+        _validate_tensor("hidden_shared[0]", hid_pair[0], shape=(intermediate_size, t), dtype=torch.float8_e4m3fn, device=device)
+        _validate_tensor("hidden_shared[1]", hid_pair[1], shape=(intermediate_size // 128, t // 128, 32, 16), dtype=torch.uint8, device=device)
+        gate_sh_fp8, gate_sh_sc = fwd_ctx["gate_shared"]
+        up_sh_fp8, up_sh_sc = fwd_ctx["up_shared"]
+        hidden_fp8_t_sh, hidden_sc_t_sh = hid_pair
+        gate_sh_ctx, up_sh_ctx = gate_sh_fp8, up_sh_fp8
+    else:
+        gate_sh_ctx = fwd_ctx.get("gate_shared")
+        up_sh_ctx = fwd_ctx.get("up_shared")
+        _validate_tensor("gate_shared", gate_sh_ctx, shape=(t, intermediate_size), dtype=torch.bfloat16, device=device)
+        _validate_tensor("up_shared", up_sh_ctx, shape=(t, intermediate_size), dtype=torch.bfloat16, device=device)
+        gate_sh_sc = up_sh_sc = None
+        hidden_fp8_t_sh, hidden_sc_t_sh = e4m3_views[idx], sc_views[idx]
+
+    shared_mxfp8_inputs = dict(
+        d_y_fp8_shared=d_y_fp8_sh,
+        d_y_sc_shared=d_y_sc_sh,
+        d_y_fp8_t_shared=d_y_fp8_t_sh,
+        d_y_sc_t_shared=d_y_sc_t_sh,
+        x_fp8_t_shared=x_fp8_t_sh,
+        x_sc_t_shared=x_sc_t_sh,
+        hidden_fp8_t_shared=hidden_fp8_t_sh,
+        hidden_sc_t_shared=hidden_sc_t_sh,
+        d_gate_fp8_shared=d_gate_fp8_sh,
+        d_gate_sc_shared=d_gate_sc_sh,
+        d_gate_fp8_t_shared=d_gate_fp8_t_sh,
+        d_gate_sc_t_shared=d_gate_sc_t_sh,
+        d_up_fp8_shared=d_up_fp8_sh,
+        d_up_sc_shared=d_up_sc_sh,
+        d_up_fp8_t_shared=d_up_fp8_t_sh,
+        d_up_sc_t_shared=d_up_sc_t_sh,
+    )
+    if gate_up_context == "mxfp8":
+        shared_mxfp8_inputs["gate_sc_shared"] = gate_sh_sc
+        shared_mxfp8_inputs["up_sc_shared"] = up_sh_sc
+    if recompute_shared_context:
+        shared_mxfp8_inputs["x_fp8_shared"] = x_fp8_sh
+        shared_mxfp8_inputs["x_sc_shared"] = x_sc_sh
+        if gate_up_context == "mxfp8":
+            shared_mxfp8_inputs["replay_gate_shared"] = replay_gate_sh_bf16
+            shared_mxfp8_inputs["replay_up_shared"] = replay_up_sh_bf16
+
+    if recompute_forward_context:
+        context = prepare_persistent_mxfp8_bwd_routed_context(
+            intermediate_size=intermediate_size, macrobatch_size=macrobatch_size, routed_hidden_size=hr, device=device, gate_up_context=gate_up_context
+        )
+    else:
+        context = {
+            name: fwd_ctx[name] for name in (CONTEXT_NAMES_E4M3_CONTEXT if gate_up_context == "mxfp8" else CONTEXT_NAMES) if name not in SHARED_CONTEXT_NAMES
+        }
+    context["gate_shared"] = gate_sh_ctx
+    context["up_shared"] = up_sh_ctx
+    context["hidden_shared"] = hidden_fp8_t_sh
+
+    weights = {
+        "shared_gate_t": sh_gate_t,
+        "shared_gate_t_sc": sh_gate_t_sc,
+        "shared_up_t": sh_up_t,
+        "shared_up_t_sc": sh_up_t_sc,
+        "shared_down_t": sh_down_t,
+        "shared_down_t_sc": sh_down_t_sc,
+        "routed_gate": gate,
+        "routed_gate_sc": gate_sc,
+        "routed_up": up,
+        "routed_up_sc": up_sc,
+        "routed_gate_t": gate_t,
+        "routed_gate_t_sc": gate_t_sc,
+        "routed_up_t": up_t,
+        "routed_up_t_sc": up_t_sc,
+        "routed_down_t": down_t,
+        "routed_down_t_sc": down_t_sc,
+    }
+    if recompute_shared_context:
+        weights["shared_gate"] = sh_gate
+        weights["shared_gate_sc"] = sh_gate_sc
+        weights["shared_up"] = sh_up
+        weights["shared_up_sc"] = sh_up_sc
+    # Validate workspace, schedule, routed context, routed weights & scales via the shared routed validator.
+    ph = shared_placeholder(device)
+    routed_val_context = dict(context)
+    routed_val_context["gate_shared"] = ph
+    routed_val_context["up_shared"] = ph
+    routed_val_context["hidden_shared"] = ph
+    routed_val_weights = dict(weights)
+    routed_val_weights["shared_gate"] = ph
+    routed_val_weights["shared_up"] = ph
+    routed_val_weights["shared_down"] = ph
+    validate_persistent_mxfp8_bwd_call(
+        workspace,
+        schedule,
+        routed_val_context,
+        routed_val_weights,
+        num_local_experts=num_local_experts,
+        intermediate_size=intermediate_size,
+        macrobatch_size=macrobatch_size,
+        minibatch_size=minibatch_size,
+        num_comm_sms=num_comm_sms,
+        x_shared=x_shared,
+        d_y_shared=d_y_shared,
+        native_columnwise=native_columnwise,
+        up_row_offset=up_row_offset,
+        routed_storage_tables=routed_storage_tables,
+        has_shared=False,
+    )
+    for ctx_name in ("hidden_fp8_t_routed", "x_fp8_t_routed"):
+        ctx_t = context.get(ctx_name)
+        if ctx_t is not None and ctx_t.data_ptr() % 32:
+            raise ValueError(f"{ctx_name} must be 32-byte aligned")
+
+    main_grad_dtype = _main_grad_dtype(main_grads)
+    if main_grad_storage_tables is not None and routed_storage_tables is None:
+        raise ValueError("split main_grad buffers need split routed weights")
+    if main_grad_storage_tables is not None and main_grad_dtype is None:
+        raise ValueError("split main_grad buffers require fused accumulation")
+    if main_grad_storage_tables is not None:
+        if not isinstance(main_grad_storage_tables, (list, tuple)) or len(main_grad_storage_tables) != 3:
+            raise ValueError("main_grad_storage_tables must be a sequence of 3 int64 CUDA tensors (gate, up, down)")
+        for idx, table in enumerate(main_grad_storage_tables):
+            if (
+                not isinstance(table, torch.Tensor)
+                or not table.is_cuda
+                or table.device != device
+                or table.dtype != torch.int64
+                or tuple(table.shape) != (int(num_local_experts),)
+                or not table.is_contiguous()
+                or table.data_ptr() % 16
+            ):
+                raise ValueError(
+                    f"main_grad_storage_tables[{idx}] must be a contiguous 16-byte aligned CUDA " f"int64[{int(num_local_experts)}] tensor on {device}"
+                )
+    if main_grads is not None:
+        validate_main_grads(
+            main_grads,
+            num_local_experts=num_local_experts,
+            hidden_size=h,
+            intermediate_size=intermediate_size,
+            split=main_grad_storage_tables is not None,
+            main_grad_up_row_offset=main_grad_up_row_offset,
+            device=device,
+            has_shared=True,
+            routed_hidden_size=hr,
+        )
+    state = prepare_persistent_mxfp8_bwd_state(
+        num_local_tokens=t,
+        hidden_size=h,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_local_experts,
+        schedule_capacity=workspace.schedule_capacity,
+        macrobatch_size=macrobatch_size,
+        minibatch_size=minibatch_size,
+        device=device,
+        gate_up_context=gate_up_context,
+        routed_hidden_size=hr,
+        main_grads=main_grads,
+        combined_fc1=bool(up_row_offset),
+        has_shared=True,
+        caller_buffers=None,
+    )
+    # Full MXFP8 backward stores 38 routed + 30 (or 38 with shared recompute) shared TMA descriptors in tensormaps.
+    sh_tm_count = SHARED_TENSORMAPS_RECOMPUTE if recompute_shared_context else SHARED_TENSORMAPS
+    full_tensormaps = torch.empty(((ROUTED_TENSORMAPS + sh_tm_count) * TENSORMAP_BYTES,), dtype=torch.uint8, device=device)
+    from dataclasses import replace as _dc_replace
+
+    state = _dc_replace(state, tensormaps=full_tensormaps)
+    wgrad_up_row_offset = main_grad_up_row_offset if main_grads is not None else up_row_offset
+    task_decode = select_task_decode(int(num_local_experts))
+    has_tail = _has_tail(h, hr, intermediate_size)
+    key = _executor_key(
+        is_clamped=is_clamped,
+        task_decode=task_decode,
+        runtime_environment=runtime_environment,
+        device_index=device_index,
+        context_key=_current_cuda_context_key(),
+        gate_up_context=gate_up_context,
+        native_columnwise=native_columnwise,
+        split_weights=routed_storage_tables is not None,
+        main_grad_dtype=main_grad_dtype,
+        split_main_grads=main_grad_storage_tables is not None,
+        is_situ=situ is not None,
+        has_shared=True,
+        has_tail=has_tail,
+        recompute_forward_context=recompute_forward_context,
+        recompute_shared_context=recompute_shared_context,
+        shared_mxfp8=True,
+    )
+    routed_rows = None if routed_storage_tables is None else tuple(routed_storage_tables)
+    if main_grad_storage_tables is not None:
+        routed_rows = (*routed_rows, main_grad_storage_tables[2], main_grad_storage_tables[0], main_grad_storage_tables[1])
+    routed = routed_launch_tensors(
+        routed_rows,
+        int(num_local_experts),
+        device,
+        schema=(
+            key,
+            tensor_layout_signature(
+                (
+                    *(tensor for name, tensor in weights.items() if name.startswith("routed")),
+                    *(() if main_grads is None else (buffer for buffer in main_grads[1::2] if buffer is not None)),
+                )
+            ),
+        ),
+    )
+    stream = current_stream_handle(device_index)
+    call_kwargs = dict(
+        workspace=workspace,
+        schedule=schedule,
+        context=context,
+        weights=weights,
+        state=state,
+        peer_tables=workspace_peer_tables(workspace),
+        num_local_tokens=t,
+        schedule_capacity=workspace.schedule_capacity,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_local_experts,
+        topk=workspace.topk,
+        macrobatch_size=macrobatch_size,
+        minibatch_size=minibatch_size,
+        num_comm_sms=num_comm_sms,
+        swiglu_limit=swiglu_limit_value,
+        stream=stream,
+        x_shared=x_shared,
+        d_y_shared=d_y_shared,
+        up_row_offset=up_row_offset,
+        routed_storage_tables=routed.addresses,
+        routed_descriptors=routed.descriptors,
+        build_descriptors=routed.build,
+        main_grad_up_row_offset=wgrad_up_row_offset,
+        situ_beta=(0.0, 0.0) if situ is None else situ,
+        shared_mxfp8_inputs=shared_mxfp8_inputs,
+    )
+    with _EXECUTOR_CACHE_LOCK:
+        executor = _EXECUTOR_CACHE.get(key)
+        if executor is None:
+            executor = persistent_executor(
+                process_independent(key),
+                lambda: prepare_mega_mxfp8_bwd(
+                    is_clamped=is_clamped,
+                    task_decode=task_decode,
+                    native_columnwise=native_columnwise,
+                    split_weights=routed_storage_tables is not None,
+                    accumulate_wgrad=main_grad_dtype is not None,
+                    bf16_main_grad=main_grad_dtype == torch.bfloat16,
+                    split_main_grads=main_grad_storage_tables is not None,
+                    is_situ=situ is not None,
+                    has_shared=True,
+                    has_tail=has_tail,
+                    recompute_forward_context=recompute_forward_context,
+                    recompute_shared_context=recompute_shared_context,
+                    shared_mxfp8=True,
+                    **call_kwargs,
+                ),
+            )
+            _EXECUTOR_CACHE[key] = executor
+            _EXECUTOR_CACHE_DEVICES.add(device_index)
+    _build_metadata(
+        schedule,
+        state,
+        stream,
+        recompute_forward_context=recompute_forward_context,
+        num_local_tokens=t,
+        topk=workspace.topk,
+        macrobatch_size=macrobatch_size,
+        minibatch_size=minibatch_size,
+        routed_hidden_size=hr,
+        intermediate_size=intermediate_size,
+    )
+    # Use LaunchPlanCache (weakref-guarded on workspace + peer tables) for repeated calls;
+    # bypass template when x_shared or d_y_shared is caller-supplied (e.g. shared_output_gate / split_hidden).
+    use_fast_template = x_shared is None and d_y_shared is None
+    plan_sources = (
+        workspace.x_buffer,
+        workspace.d_y_buffer,
+        workspace.d_x_routed_buffer,
+        workspace.router_weight_buffer,
+        workspace.d_router_weight_buffer,
+        *(routed_storage_tables or ()),
+        *(main_grad_storage_tables or ()),
+    )
+    plan_views = (
+        *(weights[k] for k in sorted(weights)),
+        *(() if main_grads is None else (g for g in main_grads if g is not None)),
+    )
+    from ._task_claim import _resolve_stream_and_context
+
+    _, plan_partition = _resolve_stream_and_context(device_index, stream)
+    plan_extra = (
+        plan_partition,
+        key,
+        typed_key(
+            t,
+            h,
+            hr,
+            workspace.schedule_capacity,
+            macrobatch_size,
+            minibatch_size,
+            num_comm_sms,
+            swiglu_limit_value,
+            up_row_offset,
+            wgrad_up_row_offset,
+            gate_up_context,
+            situ,
+            routed_storage_tables is None,
+            main_grad_storage_tables is None,
+            None if main_grads is None else tuple(g is None for g in main_grads),
+            workspace.ep_size,
+            workspace.ep_rank,
+            workspace.topk,
+            workspace.x_buffer_ptrs,
+            workspace.d_y_buffer_ptrs,
+            workspace.d_x_routed_buffer_ptrs,
+            workspace.router_weight_buffer_ptrs,
+            workspace.d_router_weight_buffer_ptrs,
+        ),
+        device_index,
+        _current_cuda_context_key(),
+        device,
+    )
+    fast_sources = (
+        workspace.x_buffer,
+        workspace.d_y_buffer,
+        workspace.d_x_routed_buffer,
+        workspace.router_weight_buffer,
+        workspace.d_router_weight_buffer,
+        schedule.peer_rank,
+        schedule.peer_token_idx,
+        schedule.num_tokens,
+        schedule.tokens_per_expert,
+        schedule.valid_tokens_per_expert,
+        routed.addresses,
+        routed.descriptors,
+        *(weights[k] for k in sorted(weights)),
+        *(context[k] for k in sorted(context)),
+        *(shared_mxfp8_inputs[k] for k in sorted(shared_mxfp8_inputs)),
+        *(getattr(state, name) for name in _BWD_STATE_FIELD_NAMES[type(state)]),
+        *(state.counters[name] for name in _COUNTERS + _METADATA),
+        stream,
+    )
+    tmpl = _FULL_BWD_PLANS.get(plan_sources, plan_extra, plan_views) if use_fast_template else None
+    if tmpl is not None:
+        executor(*tmpl.fill(fast_sources, _TRANSFORMS, build_descriptors=routed.build))
+    else:
+        runtime_args = make_mega_args_mxfp8_bwd(launch=True, native_columnwise=native_columnwise, **call_kwargs)
+        executor(*runtime_args.values())
+        if use_fast_template:
+            # Skip template caching if any two tensors in fast_sources share a data_ptr beyond the exact
+            # known structural aliases (context['hidden_shared'] == hidden_fp8_t_sh, combined FC1 weights/grads).
+            src_ptrs = [s.data_ptr() for s in fast_sources if isinstance(s, torch.Tensor)]
+            allowed_dups = (
+                int(context["hidden_shared"].data_ptr() == hidden_fp8_t_sh.data_ptr())
+                + int(up_row_offset > 0 and weights["routed_gate"].data_ptr() == weights["routed_up"].data_ptr())
+                + int(up_row_offset > 0 and weights["routed_gate_sc"].data_ptr() == weights["routed_up_sc"].data_ptr())
+                + int(up_row_offset > 0 and weights["routed_gate_t"].data_ptr() == weights["routed_up_t"].data_ptr())
+                + int(up_row_offset > 0 and weights["routed_gate_t_sc"].data_ptr() == weights["routed_up_t_sc"].data_ptr())
+                + int(wgrad_up_row_offset > 0 and state.d_w_routed_gate.data_ptr() == state.d_w_routed_up.data_ptr())
+            )
+            no_input_alias = len(src_ptrs) - len(set(src_ptrs)) == allowed_dups
+            if no_input_alias:
+                built = SlotTemplate.build(
+                    runtime_args.values(), fast_sources, _TRANSFORMS, named={"build_descriptors": list(runtime_args).index("build_descriptors")}
+                )
+                if built is not None:
+                    _FULL_BWD_PLANS.put(plan_sources, plan_extra, built, plan_views)
+    routed.mark_built()
+    return _bwd_outputs(state, True)
+
+
+_BWD_STATE_FIELD_NAMES = {
+    state_class: tuple(field.name for field in __import__("dataclasses").fields(state_class) if field.name != "counters")
+    for state_class in (PersistentMxfp8BwdState, PersistentMxfp8BwdStateE4m3Context)
+}
+_FULL_BWD_PLANS = LaunchPlanCache()
 
 
 def _executor(key, device_index, call_kwargs, *, main_grad_dtype, **variant):
@@ -1522,6 +2277,9 @@ def compile_backward_mxfp8(
     main_grad_dtype=None,
     native_columnwise: bool = False,
     gate_up_context: str = "mxfp8",
+    shared_mxfp8: bool = False,
+    recompute_forward_context: bool = False,
+    recompute_shared_context: bool = False,
 ) -> None:
     """The plan step: compile the backward megakernel variant a layer runs (with its tensormap prologue and the
     other launches of the same compiled call), without launching, and build the workspace's peer address tables.
@@ -1529,14 +2287,18 @@ def compile_backward_mxfp8(
     The variant is what the executor key holds: the SwiGLU clamp, SiTU-GLU, the shared expert, grouped or split
     routed weights, fused accumulation and its dtype (``main_grad_dtype``: None, FP32 or BF16; split with split
     weights), the columnwise layout of the transposed weights, the Gate / Up context precision, the task decode
-    (from ``num_local_experts``) and the H / I tail.  Sizes are runtime values, so every tensor argument is a
-    stand-in of the right rank and dtype over a small geometry (512 tokens, one expert, 256-wide H and I, one
-    256-row macrobatch), allocated here and dropped.  A later ``backward_mxfp8`` over real tensors computes the
-    same key and finds the executor.  The variant that replays the first macrobatch is not compiled here.
+    (from ``num_local_experts``), the H / I tail and the recompute flags.  Sizes are runtime values, so every tensor
+    argument is a stand-in of the right rank and dtype over a small geometry (512 tokens, one expert, 256-wide H and I,
+    one 256-row macrobatch), allocated here and dropped.  A later ``backward_mxfp8`` over real tensors computes the
+    same key and finds the executor.
     """
     import torch
     from types import SimpleNamespace
 
+    recompute_forward_context = bool(recompute_forward_context)
+    recompute_shared_context = bool(recompute_shared_context)
+    if recompute_shared_context and not (has_shared and recompute_forward_context):
+        raise ValueError("recompute_shared_context requires has_shared=True and recompute_forward_context=True")
     device = workspace.device
     check_device(device, "the MXFP8 backward")
     device_index = _current_device_index()
@@ -1552,30 +2314,96 @@ def compile_backward_mxfp8(
 
     scale = torch.empty((size // 128, size // 128, 32, 16), dtype=torch.uint8, device=device)
     placeholder = shared_placeholder(device)
-    weights = dict(
-        shared_gate=placeholder,
-        shared_up=placeholder,
-        shared_down=placeholder,
-        routed_gate=routed(),
-        routed_gate_sc=scale,
-        routed_up=routed(),
-        routed_up_sc=scale,
-        routed_gate_t=routed(),
-        routed_gate_t_sc=scale,
-        routed_up_t=routed(),
-        routed_up_t_sc=scale,
-        routed_down_t=routed(),
-        routed_down_t_sc=scale,
-    )
-    context = dict(
-        gate_shared=placeholder,
-        up_shared=placeholder,
-        hidden_shared=placeholder,
-        **prepare_persistent_mxfp8_bwd_routed_context(
-            intermediate_size=size, macrobatch_size=size, routed_hidden_size=size, device=device, gate_up_context=gate_up_context
-        ),
-    )
-    main_grads = None if main_grad_dtype is None else (None, routed(main_grad_dtype), None, routed(main_grad_dtype), None, routed(main_grad_dtype))
+    shared_mxfp8_inputs = None
+    if shared_mxfp8:
+        fp8_2d = torch.empty((size, size), dtype=torch.float8_e4m3fn, device=device)
+        fp8_t_tok = torch.empty((size, tokens), dtype=torch.float8_e4m3fn, device=device)
+        fp8_tok = torch.empty((tokens, size), dtype=torch.float8_e4m3fn, device=device)
+        bf16_tok = torch.empty((tokens, size), dtype=torch.bfloat16, device=device)
+        sc_tok = torch.empty((tokens // 128, size // 128, 32, 16), dtype=torch.uint8, device=device)
+        sc_t_tok = torch.empty((size // 128, tokens // 128, 32, 16), dtype=torch.uint8, device=device)
+        weights = dict(
+            shared_gate_t=fp8_2d,
+            shared_gate_t_sc=scale,
+            shared_up_t=fp8_2d,
+            shared_up_t_sc=scale,
+            shared_down_t=fp8_2d,
+            shared_down_t_sc=scale,
+            routed_gate=routed(),
+            routed_gate_sc=scale,
+            routed_up=routed(),
+            routed_up_sc=scale,
+            routed_gate_t=routed(),
+            routed_gate_t_sc=scale,
+            routed_up_t=routed(),
+            routed_up_t_sc=scale,
+            routed_down_t=routed(),
+            routed_down_t_sc=scale,
+        )
+        if recompute_shared_context:
+            weights.update(shared_gate=fp8_2d, shared_gate_sc=scale, shared_up=fp8_2d, shared_up_sc=scale)
+        gate_sh_standin = fp8_tok if gate_up_context == "mxfp8" else bf16_tok
+        context = dict(
+            gate_shared=gate_sh_standin,
+            up_shared=gate_sh_standin,
+            hidden_shared=fp8_t_tok,
+            **prepare_persistent_mxfp8_bwd_routed_context(
+                intermediate_size=size, macrobatch_size=size, routed_hidden_size=size, device=device, gate_up_context=gate_up_context
+            ),
+        )
+        shared_mxfp8_inputs = dict(
+            d_y_fp8_shared=fp8_tok,
+            d_y_sc_shared=sc_tok,
+            d_y_fp8_t_shared=fp8_t_tok,
+            d_y_sc_t_shared=sc_t_tok,
+            x_fp8_t_shared=fp8_t_tok,
+            x_sc_t_shared=sc_t_tok,
+            hidden_fp8_t_shared=fp8_t_tok,
+            hidden_sc_t_shared=sc_t_tok,
+            d_gate_fp8_shared=fp8_tok,
+            d_gate_sc_shared=sc_tok,
+            d_gate_fp8_t_shared=fp8_t_tok,
+            d_gate_sc_t_shared=sc_t_tok,
+            d_up_fp8_shared=fp8_tok,
+            d_up_sc_shared=sc_tok,
+            d_up_fp8_t_shared=fp8_t_tok,
+            d_up_sc_t_shared=sc_t_tok,
+        )
+        if gate_up_context == "mxfp8":
+            shared_mxfp8_inputs["gate_sc_shared"] = sc_tok
+            shared_mxfp8_inputs["up_sc_shared"] = sc_tok
+        if recompute_shared_context:
+            shared_mxfp8_inputs["x_fp8_shared"] = fp8_tok
+            shared_mxfp8_inputs["x_sc_shared"] = sc_tok
+            if gate_up_context == "mxfp8":
+                shared_mxfp8_inputs["replay_gate_shared"] = bf16_tok
+                shared_mxfp8_inputs["replay_up_shared"] = bf16_tok
+    else:
+        weights = dict(
+            shared_gate=placeholder,
+            shared_up=placeholder,
+            shared_down=placeholder,
+            routed_gate=routed(),
+            routed_gate_sc=scale,
+            routed_up=routed(),
+            routed_up_sc=scale,
+            routed_gate_t=routed(),
+            routed_gate_t_sc=scale,
+            routed_up_t=routed(),
+            routed_up_t_sc=scale,
+            routed_down_t=routed(),
+            routed_down_t_sc=scale,
+        )
+        context = dict(
+            gate_shared=placeholder,
+            up_shared=placeholder,
+            hidden_shared=placeholder,
+            **prepare_persistent_mxfp8_bwd_routed_context(
+                intermediate_size=size, macrobatch_size=size, routed_hidden_size=size, device=device, gate_up_context=gate_up_context
+            ),
+        )
+    sh_mg = (None if main_grad_dtype is None else torch.empty((size, size), dtype=main_grad_dtype, device=device)) if shared_mxfp8 else None
+    main_grads = None if main_grad_dtype is None else (sh_mg, routed(main_grad_dtype), sh_mg, routed(main_grad_dtype), sh_mg, routed(main_grad_dtype))
     state = prepare_persistent_mxfp8_bwd_state(
         num_local_tokens=tokens,
         hidden_size=size,
@@ -1587,10 +2415,15 @@ def compile_backward_mxfp8(
         device=device,
         gate_up_context=gate_up_context,
         main_grads=main_grads,
-        has_shared=False,
+        has_shared=shared_mxfp8,
     )
+    if shared_mxfp8:
+        from dataclasses import replace as _dc_replace
+
+        sh_tm_count = SHARED_TENSORMAPS_RECOMPUTE if recompute_shared_context else SHARED_TENSORMAPS
+        state = _dc_replace(state, tensormaps=torch.empty(((ROUTED_TENSORMAPS + sh_tm_count) * TENSORMAP_BYTES,), dtype=torch.uint8, device=device))
     zero = torch.zeros(4, dtype=torch.int32, device=device)[:1]
-    schedule = SimpleNamespace(peer_rank=zero, peer_token_idx=zero, num_tokens=zero, tokens_per_expert=zero)
+    schedule = SimpleNamespace(peer_rank=zero, peer_token_idx=zero, num_tokens=zero, tokens_per_expert=zero, valid_tokens_per_expert=zero)
     stand_ins = routed_launch_tensors(None, 1, device)
     hidden_size = workspace.hidden_size
     routed_hidden_size = getattr(workspace, "routed_hidden_size", None) or hidden_size
@@ -1611,7 +2444,9 @@ def compile_backward_mxfp8(
         is_situ=bool(is_situ),
         has_shared=has_shared,
         has_tail=has_tail,
-        recompute_forward_context=False,
+        recompute_forward_context=recompute_forward_context,
+        recompute_shared_context=recompute_shared_context,
+        shared_mxfp8=shared_mxfp8,
     )
     call_kwargs = dict(
         workspace=workspace,
@@ -1639,6 +2474,7 @@ def compile_backward_mxfp8(
         build_descriptors=stand_ins.build,
         main_grad_up_row_offset=0,
         situ_beta=(1.0, 1.0) if is_situ else (0.0, 0.0),
+        shared_mxfp8_inputs=shared_mxfp8_inputs,
     )
     _executor(
         key,
@@ -1652,7 +2488,9 @@ def compile_backward_mxfp8(
         is_situ=bool(is_situ),
         has_shared=has_shared,
         has_tail=has_tail,
-        recompute_forward_context=False,
+        recompute_forward_context=recompute_forward_context,
+        recompute_shared_context=recompute_shared_context,
+        shared_mxfp8=shared_mxfp8,
     )
     # The decoder-metadata builder the mega's launches are preceded by (compiled, not launched).
     _metadata_launch(

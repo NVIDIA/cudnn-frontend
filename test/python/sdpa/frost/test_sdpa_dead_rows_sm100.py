@@ -69,6 +69,7 @@ def _dead_rows(c):
 # --------------------------------------------------------------------------- tier 1: the host contract
 
 
+@pytest.mark.cpu_only_test
 def test_quiet_pick_admits_the_detector_geometries_and_keeps_the_full_body_off_them():
     """The pick on the cells' geometries: the quiet body on the 64-wide padded kv_mask body when S_q % (256 x cga) is in 1..128 (S_q 640 at
     cga1 and cga2), the full body on the knob-less 128-wide padded tile (the measured loss) and at S_q 512 (no dead sub-tile by the rows
@@ -134,6 +135,8 @@ def test_adapter_renders_the_quiet_body_with_the_trim_on_the_detector_geometries
         assert _adapter(dict(c, request=None)).template_params().dead_subtile_quiet == 0, "without the request the rows rule keeps the full body at S_q 512"
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_the_epilogue_selects_the_trimmed_rows_after_the_scale():
     """Static detector (sdpa-invariants s 2): the SM100 d128 file's O store multiplies ``o_chunk * inv_sum`` exactly once, and the
     per-batch-Q-length arm SELECTS ``row_trim | row_dead`` to zero right after it (``vec_select_zero``), before the cast -- never a

@@ -8,7 +8,7 @@ import pytest
 import cudnn
 from frost_test_utils import requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.cpu_only_test]
 
 
 @pytest.fixture(autouse=True)
@@ -47,8 +47,12 @@ def test_legacy_record_delegates_and_only_native_serves_packed(thd, dtype):
 
     facts = _facts(d_qk=256, d_v=256, dtype=dtype, device_cc=(10, 7), thd=thd, max_total_seq_len_q=512, max_total_seq_len_kv=512)
     by_name = {s.name: s for s in ENGINE_SPECS}
-    assert "owned by the explicit implementation" in mismatch(by_name["sdpa_bwd_sm107"].capabilities, facts)
-    assert mismatch(by_name["sdpa_bwd_sm107_d256_f16_4x1"].capabilities, facts) is None
+    legacy = mismatch(by_name["sdpa_bwd_sm107"].capabilities, facts)
+    # Dense and THD graphs alike are delegated to the explicit rows.
+    assert "owned by the explicit implementation" in legacy, legacy
+    native = mismatch(by_name["sdpa_bwd_sm107_d256_f16_4x1"].capabilities, facts)
+    # The native 4x1 row reads every port's bound ragged offsets, so it serves dense and THD graphs.
+    assert native is None, native
     assert (mismatch(by_name["sdpa_bwd_sm107_d256_f16_2x2"].capabilities, facts) is None) == (not thd)
 
 
@@ -69,7 +73,7 @@ def test_fixed_ids_and_default_placement(monkeypatch):
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     ordinary = {name: eid for name, eid in offered.items() if not family.slots[name].opt_in}
     plans = heuristics.propose("A", facts, ordinary)
-    assert [p.engine_id for p in plans if not is_backend_block(p) and not is_last_resort(p)] == [20632]
+    assert [p.engine_id for p in plans if not is_backend_block(p) and not is_last_resort(p)] == [20632, 20640]  # the SM80 body's row trails the backend
     # bf16 dense causal is a class study sm107_d256_bwd_causal_v2_20261122 measured: the 4x1 body leads, and f16 follows it
     # (DTYPE_TRANSFERS). Mask-free f16, whose bf16 class another study answers, keeps the trail-only row behind the backend.
     assert plans[0].engine_id == 20632
@@ -78,4 +82,4 @@ def test_fixed_ids_and_default_placement(monkeypatch):
     f16_mask_free = _facts(d_qk=256, d_v=256, dtype=cudnn.data_type.HALF, device_cc=(10, 7), causal=False)
     assert is_backend_block(heuristics.propose("A", f16_mask_free, ordinary)[0])
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
-    assert [p.engine_id for p in heuristics.recommend("A", facts, offered)] == [20632, 20633]
+    assert [p.engine_id for p in heuristics.recommend("A", facts, offered)] == [20632, 20633, 20640]

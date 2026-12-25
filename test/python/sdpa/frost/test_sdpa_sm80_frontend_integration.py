@@ -29,7 +29,7 @@ _BWD_SPEC = next(sp for sp in engines_bwd_sm80.ENGINE_SPECS if sp.name == _BWD)
 
 
 def _fwd_caps(facts):
-    return next(sp for sp in engines_fwd.ENGINE_SPECS if sp.name == sm80_owner(facts.d_qk, facts.d_v)).capabilities
+    return next(sp for sp in engines_fwd.ENGINE_SPECS if sp.name == sm80_owner(facts.d_qk, facts.d_v, facts.has_paged_kv)).capabilities
 
 
 def _is_sm80() -> bool:
@@ -93,6 +93,7 @@ def _native_then_pin(g, engine):
     g.build_plans()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_sm80_engines_registered():
     from cudnn.sdpa.bwd.engine import FrostSdpaBwdEngines
@@ -110,6 +111,7 @@ def test_sm80_engines_registered():
     assert is_python_engine(fwd[_FWD].engine_id) and is_python_engine(bwd[_BWD].engine_id)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_probe_rejects_unsupported_features():
     """A dropout graph must leave the SM80 forward engine ineligible for a
@@ -132,6 +134,7 @@ def test_probe_rejects_unsupported_features():
     assert reason is not None and "dropout" in reason
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_direction_cross_rejection():
     """The fwd engine must reject sdpa_backward graphs and vice versa."""
@@ -139,6 +142,47 @@ def test_direction_cross_rejection():
     facts = dataclasses.replace(ga.analyze(g), device_cc=(8, 0))
     assert engines_fwd.mismatch(_fwd_caps(facts), facts) is None
     assert "sdpa_backward" in engines_bwd_sm80.mismatch(_BWD_SPEC.capabilities, facts)
+
+
+_FP8_KV = [cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2]
+
+
+def _fp8_kv_decode_graph(kv_dtype, b=2, h_q=8, h_kv=2, s_kv=1024, d=D):
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    q = g.tensor(name="q", dim=(b, h_q, 1, d), stride=(h_q * d, d, h_q * d, 1), data_type=cudnn.data_type.BFLOAT16)
+    k = g.tensor(name="k", dim=(b, h_kv, s_kv, d), stride=_bshd_stride(b, h_kv, s_kv, d), data_type=kv_dtype)
+    v = g.tensor(name="v", dim=(b, h_kv, s_kv, d), stride=_bshd_stride(b, h_kv, s_kv, d), data_type=kv_dtype)
+    o, _ = g.sdpa(q=q, k=k, v=v, attn_scale=1.0 / math.sqrt(d), generate_stats=False)
+    o.set_output(True).set_dim((b, h_q, 1, d)).set_stride((h_q * d, d, h_q * d, 1)).set_data_type(cudnn.data_type.BFLOAT16)
+    return g
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("kv_dtype", _FP8_KV, ids=["e4m3", "e5m2"])
+def test_fp8_kv_sm8x_rows_decline_alike(kv_dtype):
+    """Every SM8x forward row declines half Q with FP8 K/V for the missing FP8 path, not for its head-dim envelope."""
+    facts = dataclasses.replace(ga.analyze(_fp8_kv_decode_graph(kv_dtype)), device_cc=(8, 0))
+    rows = [sp for sp in engines_fwd.ENGINE_SPECS if sp.capabilities.sm_hi < 90]
+    assert rows
+    for sp in rows:
+        assert "has no FP8 attention path" in engines_fwd.mismatch(sp.capabilities, facts), sp.name
+
+
+@_SM80
+@pytest.mark.L0
+@pytest.mark.parametrize("kv_dtype", _FP8_KV, ids=["e4m3", "e5m2"])
+def test_fp8_kv_no_plan_names_sm80_first(kv_dtype):
+    g = _fp8_kv_decode_graph(kv_dtype)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="has no FP8 attention path") as info:
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        g.check_support()
+        g.build_plans()
+    message = str(info.value)
+    # Other architectures' rows are listed after this device's reasons.
+    assert message.index("has no FP8 attention path") < message.index("current device is")
 
 
 @_SM80

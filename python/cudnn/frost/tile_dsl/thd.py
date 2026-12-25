@@ -37,7 +37,7 @@ from cutlass._mlir.dialects import arith
 
 # The backward layout's word count is defined DSL-free in ``constants`` (host sizing imports it before the DSL version
 # gate has run -- see there) and re-exported here with the offsets it closes.
-from cudnn.frost.tile_dsl.constants import THD_BWD_META_WORDS
+from cudnn.frost.tile_dsl.constants import THD_BWD_META_WORDS, THD_WORK_META_WORDS
 
 # int64 words per 128-byte TMA descriptor.
 TENSOR_MAP_QWORDS = 128 // 8
@@ -49,7 +49,6 @@ THD_META_WORDS = lambda b: 4 * b + 4  # noqa: E731
 # Optional forward extension: tile-work prefixes in batch-remap order.
 # Existing metadata offsets, including the live count and counter, stay fixed.
 THD_WORK_PREFIX_OFF = lambda b: 4 * b + 4  # noqa: E731
-THD_WORK_META_WORDS = lambda b: 5 * b + 5  # noqa: E731
 THD_BATCH_OF_WORK_META_WORDS = lambda n: (n - 5) // 5  # noqa: E731   B from a THD_WORK_META_WORDS(B)-word metadata tensor (never from 4B+4)
 THD_CU_K_TOTAL_OFF = lambda b: 3 * b + 1  # noqa: E731   cu_k[B]: the live packed kv total (cu_q occupies [B, 2B], cu_k [2B+1, 3B+1])
 THD_CU_Q_TOTAL_OFF = lambda b: 2 * b  # noqa: E731   cu_q[B]: the live packed q total (the last word of cu_q; a packed dQ fold's row limit)
@@ -97,17 +96,22 @@ THD_SETUP_THREADS = 256
 
 
 @cute.jit
-def exit_if_dead_thd_cluster(meta_t, n_batch: cutlass.Int32, cga_m: int) -> None:
+def exit_if_dead_thd_cluster(meta_t, n_batch: cutlass.Int32, cga_m: int, n_splits=None) -> None:
     """All threads of a dead cluster exit before TMEM allocation or barriers.
 
     The setup launch publishes the live work count. Every CTA in a cluster
     has the same unit id, including role-split clusters, so this predicate is
     cluster-uniform. Call at kernel entry, before acquiring any shared resource.
     Empty initial units must not enter the producer/consumer barrier pipeline.
+    ``n_splits`` (a runtime KV split count) scales a total the setup published
+    with ``splits=1``.
     """
     meta = cutlass.make_array_view(meta_t)
     uid = cute.arch.block_idx()[0] // cutlass.Int32(cga_m)
-    if uid >= cutlass.Int32(meta[THD_LIVE_OFF(n_batch)]):
+    live = cutlass.Int32(meta[THD_LIVE_OFF(n_batch)])
+    if cutlass.const_expr(n_splits is not None):
+        live = live * n_splits
+    if uid >= live:
         nvvm.exit()
 
 
@@ -363,29 +367,42 @@ def write_thd_batch_remap(meta, n_batch: cutlass.Int32, tid: cutlass.Int32, nthr
     counts how many sequences outrank it, which is O(B^2) comparisons but fully
     parallel, branch-free and trivially deterministic.  Ties break on the
     original index, so the permutation is stable and reproducible run to run.
+    Each lane loads one candidate per 32 and the warp compares by shuffle, so
+    the inner loop does not wait on a global load per comparison.
 
-    WHOLE-BLOCK (not elected).  Must be called AFTER :func:`write_thd_meta`
-    (it reads the Q prefixes or KV lengths it wrote) with a barrier in between.
+    WHOLE-BLOCK (not elected), with ``nthreads`` a multiple of 32: every lane
+    takes part in the shuffles, including lanes past the batch.  Must be called
+    AFTER :func:`write_thd_meta` (it reads the Q prefixes or KV lengths it
+    wrote) with a barrier in between.
     """
     cuq0 = n_batch
     remap0 = cutlass.Int32(3) * n_batch + cutlass.Int32(2)
-    i = tid
-    while i < n_batch:
-        if cutlass.const_expr(rank_by_kv):
-            len_i = cutlass.Int32(meta[i])
-        else:
-            len_i = cutlass.Int32(meta[cuq0 + i + cutlass.Int32(1)]) - cutlass.Int32(meta[cuq0 + i])
-        rank = cutlass.Int32(0)
-        for j in cutlass.range(0, n_batch, 1, unroll=1):
+    lane = tid % cutlass.Int32(32)
+    for i0 in cutlass.range(0, n_batch, nthreads, unroll=1):
+        i = i0 + tid
+        len_i = cutlass.Int32(0)
+        if i < n_batch:
             if cutlass.const_expr(rank_by_kv):
-                len_j = cutlass.Int32(meta[j])
+                len_i = cutlass.Int32(meta[i])
             else:
-                len_j = cutlass.Int32(meta[cuq0 + j + cutlass.Int32(1)]) - cutlass.Int32(meta[cuq0 + j])
-            # Descending by length; ties resolved by the lower original index.
-            outranks = (len_j > len_i) | ((len_j == len_i) & (j < i))
-            rank = rank + cutlass.Int32(arith.select(outranks.ir_value(), cutlass.Int32(1).ir_value(), cutlass.Int32(0).ir_value()))
-        meta[remap0 + rank] = i
-        i = i + nthreads
+                len_i = cutlass.Int32(meta[cuq0 + i + cutlass.Int32(1)]) - cutlass.Int32(meta[cuq0 + i])
+        rank = cutlass.Int32(0)
+        for j0 in cutlass.range(0, n_batch, 32, unroll=1):
+            jl = j0 + lane
+            len_l = cutlass.Int32(0)
+            if jl < n_batch:
+                if cutlass.const_expr(rank_by_kv):
+                    len_l = cutlass.Int32(meta[jl])
+                else:
+                    len_l = cutlass.Int32(meta[cuq0 + jl + cutlass.Int32(1)]) - cutlass.Int32(meta[cuq0 + jl])
+            for k in cutlass.range_constexpr(32):
+                j = j0 + cutlass.Int32(k)
+                len_j = cute.arch.shuffle_sync(len_l, k)
+                # Descending by length; ties resolved by the lower original index.
+                outranks = (j < n_batch) & ((len_j > len_i) | ((len_j == len_i) & (j < i)))
+                rank = rank + cutlass.Int32(arith.select(outranks.ir_value(), cutlass.Int32(1).ir_value(), cutlass.Int32(0).ir_value()))
+        if i < n_batch:
+            meta[remap0 + rank] = i
 
 
 @cute.jit
@@ -537,6 +554,20 @@ def thd_decode_unit(
 
 
 @cute.jit
+def thd_token_batch(meta, cu0, n_batch, token):
+    """The sequence holding packed token ``token`` of the prefix at ``cu0`` (``B + 1`` words): a binary search, ``n_batch`` past the
+    live total. Zero-length sequences are never returned."""
+    lo, hi = cutlass.Int32(0), n_batch
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if cutlass.Int32(meta[cu0 + mid + 1]) <= token:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@cute.jit
 def thd_decode_unit_prefix(
     meta,
     n_batch: cutlass.Int32,
@@ -625,6 +656,55 @@ def set_tensor_map_bit21(dptr, new_bytes: cutlass.Int64) -> None:
 
 
 @cute.jit
+def _emit_seq_desc(
+    desc_base,
+    src_words,
+    base,
+    base_ptr,
+    b,
+    cu_b,
+    s_b,
+    row_stride,
+    seq_ord: cutlass.Constexpr[int],
+    slot_base,
+    origins,
+    origin_row: cutlass.Constexpr[int],
+    compact_origin,
+) -> None:
+    """One sequence's descriptor for :func:`emit_seq_descs`."""
+    dptr = desc_base + (b + cutlass.Int32(slot_base)) * cutlass.Int32(TENSOR_MAP_QWORDS)
+    for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
+        (dptr + i).store((src_words + i).load())
+    # Int64 fold: the product is in ELEMENTS, and a packed tensor can carry
+    # more than 2^31 of them (128k tokens x 128 heads x 128 lanes already
+    # does), so the Int32 form the inlined SDPA-forward version used was a
+    # latent overflow. Matches the linear-attention sibling.
+    origin = thd_port_origin(origins, origin_row, b, cu_b - compact_origin)
+    row_base = base + origin * cutlass.Int64(row_stride)
+    nvvm.tensormap_replace(
+        nvvm.TensormapField.GLOBAL_ADDRESS,
+        dptr,
+        new_value=row_base.toint(cutlass.Int64),
+    )
+    # Clamped to >= 1: a tensor map with a ZERO extent is not merely empty,
+    # it is INVALID, and any access through it raises
+    # cudaErrorIllegalInstruction -- so a zero-length sequence cannot be
+    # left to the hardware clip.  The extent-1 descriptor is structurally
+    # valid and never dereferenced: a consumer that can reach an empty
+    # sequence's tiles must skip the access itself (stage 3's epilogue
+    # does; the forward's scheduler hands out no unit for one).
+    nvvm.tensormap_replace(
+        nvvm.TensormapField.GLOBAL_DIM,
+        dptr,
+        new_value=cute.math.max(s_b, cutlass.Int32(1)),
+        ord=seq_ord,
+    )
+    set_tensor_map_bit21(
+        dptr, cutlass.Int64(cute.math.max(s_b, cutlass.Int32(1))) * cutlass.Int64(row_stride) * cutlass.Int64(base_ptr.element_type.width // 8)
+    )
+
+
+@cute.jit
 def emit_seq_descs(
     base_desc,
     desc_words,
@@ -640,6 +720,7 @@ def emit_seq_descs(
     origins=None,
     origin_row: cutlass.Constexpr[int] = -1,
     compact_origin=0,
+    skip_empty: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Build a per-BATCH descriptor array over a packed ``[T, H, D]`` tensor.
 
@@ -669,6 +750,7 @@ def emit_seq_descs(
     ``compact_origin`` normalizes a sliced cumulative input without first
     copying its prefix to metadata. It affects only the compact-prefix path;
     independent caller-port origins retain their absolute meaning.
+    ``skip_empty`` leaves a zero-length sequence's slot unwritten; only for consumers that never acquire it.
     """
     desc_base = desc_words.iterator.raw_ptr()
     src_words = Pointer(base_desc.get_ptr(), dtype=cutlass.Int64)
@@ -676,36 +758,12 @@ def emit_seq_descs(
     for b in cutlass.range(first_batch, n_batch, batch_step, unroll=1):
         cu_b = cutlass.Int32(cu[cu0 + b])
         s_b = cutlass.Int32(cu[cu0 + b + cutlass.Int32(1)]) - cu_b
-        dptr = desc_base + (b + cutlass.Int32(slot_base)) * cutlass.Int32(TENSOR_MAP_QWORDS)
-        for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
-            (dptr + i).store((src_words + i).load())
-        # Int64 fold: the product is in ELEMENTS, and a packed tensor can carry
-        # more than 2^31 of them (128k tokens x 128 heads x 128 lanes already
-        # does), so the Int32 form the inlined SDPA-forward version used was a
-        # latent overflow. Matches the linear-attention sibling.
-        origin = thd_port_origin(origins, origin_row, b, cu_b - compact_origin)
-        row_base = base + origin * cutlass.Int64(row_stride)
-        nvvm.tensormap_replace(
-            nvvm.TensormapField.GLOBAL_ADDRESS,
-            dptr,
-            new_value=row_base.toint(cutlass.Int64),
-        )
-        # Clamped to >= 1: a tensor map with a ZERO extent is not merely empty,
-        # it is INVALID, and any access through it raises
-        # cudaErrorIllegalInstruction -- so a zero-length sequence cannot be
-        # left to the hardware clip.  The extent-1 descriptor is structurally
-        # valid and never dereferenced: a consumer that can reach an empty
-        # sequence's tiles must skip the access itself (stage 3's epilogue
-        # does; the forward's scheduler hands out no unit for one).
-        nvvm.tensormap_replace(
-            nvvm.TensormapField.GLOBAL_DIM,
-            dptr,
-            new_value=cute.math.max(s_b, cutlass.Int32(1)),
-            ord=seq_ord,
-        )
-        set_tensor_map_bit21(
-            dptr, cutlass.Int64(cute.math.max(s_b, cutlass.Int32(1))) * cutlass.Int64(row_stride) * cutlass.Int64(base_ptr.element_type.width // 8)
-        )
+        args = (desc_base, src_words, base, base_ptr, b, cu_b, s_b, row_stride, seq_ord, slot_base, origins, origin_row, compact_origin)
+        if cutlass.const_expr(skip_empty):
+            if s_b > cutlass.Int32(0):
+                _emit_seq_desc(*args)
+        else:
+            _emit_seq_desc(*args)
 
 
 @cute.jit

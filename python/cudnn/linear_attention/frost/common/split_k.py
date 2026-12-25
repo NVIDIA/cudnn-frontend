@@ -80,15 +80,19 @@ import cutlass.experimental.primitives as nvvm
 from cutlass.cute.runtime import from_dlpack
 
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
+from cudnn.frost.tile_dsl.handover import acquired_zero, poll_then_acquire, release_add
 from cudnn.frost.tile_dsl.pointwise import opaque_f32_zero, softplus
 
 from .host import get_dtype
+from .thd import SEQ_PLAN_POSITION, SEQ_PLAN_QO_TOKENS, SEQ_PLAN_STORE
 from .tail import gate_body
 from cudnn.frost.device import current_device
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 WORK_ITEM_FIELDS = 10
+FIRST_PIECE_TOKENS = 8192  # piece_chain.ANCHOR_HI
 WORK_ITEM_FINAL_DST = 8
 WORK_ITEM_DSTATE_DST = 9
 WALK_WINDOW_CHUNKS = 1088  # chunk window the walk prefix-sums per boundary; the cap is what the snap search leaves of it
@@ -115,44 +119,50 @@ RCP_LN2 = 1.4426950408889634  # 1/ln(2): natural-log gates -> the scan's log2 do
 LEVEL_WORD_BASE = 2  # a levelled plan's scheduler region: the two ticket words, then one level word per CTA (word w at BASE + w)
 
 
-def level_scheduler_words(num_sms: int) -> int:
-    """int32 words of the scheduler region of a levelled plan on ``num_sms`` CTAs: the ticket words and ``num_sms`` level
-    words (the word of sibling ``s`` of the group cut at share border ``b`` is ``group * b + s``, below
-    ``group * (num_sms // group)``; border 0 cuts nothing, so its words keep the entry 0 free)."""
-    return LEVEL_WORD_BASE + int(num_sms)
+def level_scheduler_words(num_sms: int, banks: int = 1) -> int:
+    """int32 words of the scheduler region of a levelled plan on ``num_sms`` CTAs: the ticket words and ``banks`` banks of
+    ``num_sms`` level words (the word of sibling ``s`` of the group cut at share border ``b`` is ``group * b + s``, below
+    ``group * (num_sms // group)``; border 0 cuts nothing, so its words keep the entry 0 free).  A kernel whose host
+    launches it twice over one prologue (the steep-decay pair) takes a bank per launch: the words are zeroed once."""
+    return LEVEL_WORD_BASE + int(banks) * int(num_sms)
 
 
-def level_plan_shape(n_tiles: int, chunks: int, num_sms: int, heads: int, group: int) -> bool:
+def level_plan_shape(n_tiles: int, chunks: int, num_sms: int, heads: int, group: int, unit: int = 1) -> bool:
     """Whether ``n_tiles`` chains of ``chunks`` chunks each, ``heads`` per sequence in groups of ``group`` adjacent chains,
     can take the levelled table on ``num_sms`` CTAs.  The table shares the ``n_tiles // group`` groups out to
     ``num_sms // group`` shares, so: a group never straddles two sequences (``heads`` a multiple of ``group``); a prologue
     thread per share border and a table the uncut writer could sort (the device falls back to it); chains of at least two
-    chunks (a border that would leave a first part of an odd number of chunks moves up one slot, which a one-chunk chain
-    has no room for); a share longer than a chain (no chain is then cut twice, also behind a border's move; it implies
-    more groups than shares); a partial last round to level; and the order table's invariants on the host form of the
-    table (:func:`level_table_gate`)."""
-    n_tiles, chunks, num_sms, heads, group = int(n_tiles), int(chunks), int(num_sms), int(heads), int(group)
+    units -- ``unit`` chunks form one block the kernel never splits between two items (GDP's sub-token expansion: the
+    output of a token block is formed on its last chunk; 1 for every other family), and a border that would leave a first
+    part of an odd number of chunks moves up one block, which a one-block chain has no room for; a share longer than a
+    chain by the move's reach, ``2 * unit - 2`` slots (no chain is then cut twice, also behind a border's move; it
+    implies more groups than shares); a partial last round to level; and the order table's invariants on the host form
+    of the table (:func:`level_table_gate`)."""
+    n_tiles, chunks, num_sms, heads, group, unit = int(n_tiles), int(chunks), int(num_sms), int(heads), int(group), int(unit)
     if group < 1 or heads < 1 or heads % group != 0 or n_tiles % heads != 0:
         return False
-    if num_sms > ORDER_THREADS or n_tiles > ORDER_CAPACITY or chunks < 2:
+    if num_sms > ORDER_THREADS or n_tiles > ORDER_CAPACITY or unit < 1 or chunks % unit != 0 or chunks < 2 * unit:
         return False
     groups, shares = n_tiles // group, num_sms // group
-    if shares < 1 or groups % shares == 0 or (groups * chunks) // shares <= chunks:
+    if shares < 1 or groups % shares == 0 or (groups * chunks) // shares <= chunks + 2 * (unit - 1):
         return False
-    return level_table_gate(*level_table(n_tiles, chunks, num_sms, group), n_tiles, chunks, num_sms)
+    return level_table_gate(*level_table(n_tiles, chunks, num_sms, group, unit), n_tiles, chunks, num_sms)
 
 
-def level_table(n_tiles: int, chunks: int, num_sms: int, group: int):
+def level_table(n_tiles: int, chunks: int, num_sms: int, group: int, unit: int = 1):
     """The levelled table on the host, ``(parts, order)``: ``parts[row]`` is ``(chain, chunk_start, chunk_end)`` and
     ``order[row]`` the row's order entry, as :func:`level_order_body` and :func:`level_closing_body` write them on the
-    device for a shape :func:`level_plan_shape`'s layout conditions hold for."""
+    device for a shape :func:`level_plan_shape`'s layout conditions hold for (``unit``: the block of chunks a border
+    stands at the end of)."""
     groups, shares = n_tiles // group, num_sms // group
     q, rem = divmod(groups * chunks, shares)
     cuts = []
     for b in range(shares):
         border = b * q + min(b, rem)
         off = border % chunks
-        border += 1 if off != 0 and (chunks - off) % 2 != 0 else 0
+        border += (unit - off % unit) if off % unit != 0 else 0
+        off = border % chunks
+        border += unit if off != 0 and (chunks - off) % 2 != 0 else 0
         cuts.append(divmod(border, chunks))
     parts, order = [], []
 
@@ -198,6 +208,27 @@ def level_table_gate(parts, order, n_tiles: int, chunks: int, num_sms: int) -> b
         if not (0 < word < num_sms and row < held and chain == held_chain and start == 0 < end == held_start < held_end == chunks):
             return False
     return True
+
+
+LEVEL_OVERHEAD_CHUNKS = 5.65  # chunk-times the levelled table costs a CTA beside its share of the chunks
+LEVEL_MARGIN_PCT = 2  # percent the levelled table must cost below the plan it replaces
+
+
+def level_plan_pays(n_tiles: int, chunks: int, num_sms: int, group: int, b_t: int, tail_pieces: int = 0) -> bool:
+    """Whether the levelled table is taken: in chunk-times of one CTA, it costs at least ``LEVEL_MARGIN_PCT`` less than the
+    plan the engine would run in its place.  The levelled table costs a CTA its share of the chunks plus
+    ``LEVEL_OVERHEAD_CHUNKS``; the uncut table ``ceil(n_tiles / num_sms)`` rounds of one tile; a chain tail of
+    ``tail_pieces`` pieces, where the engine's plan carries one, its full waves as uncut rounds plus ``CHAIN_PASSES_PCT``
+    of the chunks over the pieces plus ``CHAIN_TAIL_FIXED_TOKENS`` of fixed cost, the chain rule's own constants
+    (piece_chain.py).  A value-width tail saves a part of one round and pays a second prologue and launch, so it is
+    priced as the uncut table (``tail_pieces`` 0)."""
+    from .piece_chain import CHAIN_PASSES_PCT, CHAIN_TAIL_FIXED_TOKENS
+
+    levelled = n_tiles * chunks / (num_sms // group * group) + LEVEL_OVERHEAD_CHUNKS
+    rival = -(-n_tiles // num_sms) * chunks
+    if tail_pieces:
+        rival = min(rival, (n_tiles // num_sms) * chunks + chunks * CHAIN_PASSES_PCT / 100 / tail_pieces + CHAIN_TAIL_FIXED_TOKENS / b_t)
+    return (rival - levelled) * 100 > LEVEL_MARGIN_PCT * rival
 
 
 def compute_ideal_chunks(total_tokens: int, n_heads_out: int, num_sms: int, b_t: int) -> int:
@@ -1019,6 +1050,29 @@ def piece_item_bounds(
 
 
 @cute.jit
+def runs_apart(mSeqPlan, seq, apart_end: cutlass.Constexpr[int]):
+    """Whether the first slot of sequence ``seq`` of a carried piece table runs as an item of its own (the split form): the
+    sequence stands inside the schedule's first piece and ends at or below token ``apart_end``."""
+    position = cutlass.Int32(mSeqPlan[seq, SEQ_PLAN_POSITION])
+    end = position + cutlass.Int32(mSeqPlan[seq, SEQ_PLAN_QO_TOKENS])
+    return (position < cutlass.Int32(FIRST_PIECE_TOKENS)) and (end <= cutlass.Int32(apart_end))
+
+
+@cute.jit
+def item_sequence(mRowBase, item):
+    """The sequence that owns row ``item`` of a piece table with the row bases ``mRowBase``."""
+    lo = cutlass.Int32(0)
+    hi = cutlass.Int32(mRowBase.shape[0]) - cutlass.Int32(2)
+    while lo < hi:
+        mid = (lo + hi + cutlass.Int32(1)) >> cutlass.Int32(1)
+        if mRowBase[mid] <= item:
+            lo = mid
+        else:
+            hi = mid - cutlass.Int32(1)
+    return lo
+
+
+@cute.jit
 def write_item(
     gen: cutlass.Constexpr[bool],
     b_t: cutlass.Constexpr[int],
@@ -1035,14 +1089,46 @@ def write_item(
     first_head_lo=None,
     item_base=None,
     first_slot: cutlass.Constexpr[int] = 0,
+    mSeqPlan=None,
+    table_slot: cutlass.Constexpr[int] = 0,
+    apart_end: cutlass.Constexpr[int] = 0,
 ):
     """Final-table row ``dst`` from source item ``src``: the walk's staged row, (``gen``) the
     synthesized uncut item ``(0, nc, 0, nc)``, or (``chain``) the piece item regenerated from
-    ``mCuSeqlens`` (then the piece-wise ``cu_pieces``), ``mRowBase`` and ``mSlotRows``."""
+    ``mCuSeqlens`` (then the piece-wise ``cu_pieces``), ``mRowBase`` and ``mSlotRows``.  ``mSeqPlan`` (the sequence plan of
+    ``common/thd.py``): an uncut item stores its final state only where the plan's ``SEQ_PLAN_STORE`` word is nonzero and
+    the sequence ends on a block boundary.  ``table_slot`` (a summary table over the anchored slots): a piece item's
+    ``final_dst`` word is ``slot - sequence``, its index among the slots that are not their sequence's last (1: the
+    table holds no last slot).  2: the table holds the last slots too; such an item's word is ``-(sequence + 1)`` and it
+    runs the slot's whole 64-token blocks only.  3 (a table of first slots): an item stores only where its sequence has a
+    second slot.  4, 5, 6 (the split carried form, :func:`runs_apart` by ``mSeqPlan`` and ``apart_end``): a first slot
+    that runs apart is empty in the summary table (4, otherwise as 2) and in the main table (5), where it stores nothing,
+    and every other first slot is empty in the table of first slots (6)."""
     if cutlass.const_expr(chain):
         slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst = piece_item_bounds(
             b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, src, expand_num, first_head_lo, first_slot
         )
+        if cutlass.const_expr(table_slot == 3):
+            owner = item_sequence(mRowBase, src)
+            final_dst = final_dst if cutlass.Int32(mSlotRows[owner + 1]) - cutlass.Int32(mSlotRows[owner]) > n_heads_out else cutlass.Int32(-1)
+        if cutlass.const_expr(table_slot >= 4):
+            apart = runs_apart(mSeqPlan, item_sequence(mRowBase, src), apart_end)
+            empty = (dstate_dst >= cutlass.Int32(0)) and apart
+            if cutlass.const_expr(table_slot == 6):
+                empty = not apart
+            row_end = row_start if empty else row_end
+            num_chunks = cutlass.Int32(0) if empty else num_chunks
+            if cutlass.const_expr(table_slot != 4):
+                final_dst = cutlass.Int32(-1) if empty else final_dst
+        if cutlass.const_expr(table_slot == 1 or table_slot == 2 or table_slot == 4):
+            inner = slot - (item_sequence(mRowBase, src))
+            if cutlass.const_expr(table_slot == 2 or table_slot == 4):
+                block_rows = cutlass.Int32(b_t * expand_num)
+                whole = ((row_end - row_start) // block_rows) * block_rows
+                row_end = row_end if final_dst < cutlass.Int32(0) else row_start + whole
+                num_chunks = num_chunks if final_dst < cutlass.Int32(0) else whole // cutlass.Int32(b_t)
+                inner = inner if final_dst < cutlass.Int32(0) else -(final_dst + cutlass.Int32(1))
+            final_dst = inner
         mWorkItems[dst, 0] = slot
         mWorkItems[dst, 1] = head_idx
         mWorkItems[dst, 2] = cutlass.Int32(0)
@@ -1066,7 +1152,13 @@ def write_item(
         mWorkItems[dst, 5] = batch_num_chunks
         mWorkItems[dst, 6] = batch_start
         mWorkItems[dst, 7] = batch_end
-        mWorkItems[dst, WORK_ITEM_FINAL_DST] = batch_idx
+        final_dst = batch_idx
+        if cutlass.const_expr(mSeqPlan is not None):
+            # a sequence that ends inside a block stores at its last block boundary, in the prefill's chunk loop
+            ends_block = (batch_end > batch_start) and ((batch_end - batch_start) % cutlass.Int32(b_t * expand_num) == cutlass.Int32(0))
+            stored = (cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_STORE]) != cutlass.Int32(0)) and ends_block
+            final_dst = batch_idx if stored else cutlass.Int32(-1)
+        mWorkItems[dst, WORK_ITEM_FINAL_DST] = final_dst
         mWorkItems[dst, WORK_ITEM_DSTATE_DST] = batch_idx
     else:
         for f in cutlass.range_constexpr(WORK_ITEM_FIELDS):
@@ -1143,6 +1235,9 @@ def order_body(
     first_head_lo=None,
     item_base=None,
     first_slot: cutlass.Constexpr[int] = 0,
+    mSeqPlan: cute.Tensor | None = None,
+    table_slot: cutlass.Constexpr[int] = 0,
+    apart_end: cutlass.Constexpr[int] = 0,
 ):
     """Bitonic-sort the staged items by ``compute_end - compute_start``,
     longest first, into ``work_items``; with ``gen`` synthesize the uncut item
@@ -1150,7 +1245,7 @@ def order_body(
     items from the piece-wise ``cu_seqlens``, the row bases ``mRowBase`` of this
     table and the main table's row bases ``mSlotRows`` that number the flat slots
     (``mCount`` holds their number).  Thread 0 also zeroes the
-    scheduler ticket ring when one is passed.  Caller owns ``sKey``/``sIdx`` (``n_threads *
+    scheduler ticket ring when one is passed.  ``mSeqPlan`` as in :func:`write_item`.  Caller owns ``sKey``/``sIdx`` (``n_threads *
     order_elements`` Int32 each) and a 2-cell ``sSpread``.  CTA-wide barriers
     inside: every thread of the calling CTA must reach it."""
     capacity = cutlass.const_expr(n_threads * order_elements)
@@ -1175,7 +1270,24 @@ def order_body(
         i = tidx
         while i < n:
             write_item(
-                gen, b_t, n_heads_out, mCuSeqlens, mStaging, mWorkItems, i, i, expand_num, chain, mRowBase, mSlotRows, first_head_lo, item_base, first_slot
+                gen,
+                b_t,
+                n_heads_out,
+                mCuSeqlens,
+                mStaging,
+                mWorkItems,
+                i,
+                i,
+                expand_num,
+                chain,
+                mRowBase,
+                mSlotRows,
+                first_head_lo,
+                item_base,
+                first_slot,
+                mSeqPlan,
+                table_slot,
+                apart_end,
             )
             i = i + cutlass.Int32(n_threads)
     else:
@@ -1235,6 +1347,9 @@ def order_body(
                     first_head_lo,
                     item_base,
                     first_slot,
+                    mSeqPlan,
+                    table_slot,
+                    apart_end,
                 )
                 i2 = i2 + cutlass.Int32(n_threads)
         else:
@@ -1284,6 +1399,9 @@ def order_body(
                         first_head_lo,
                         item_base,
                         first_slot,
+                        mSeqPlan,
+                        table_slot,
+                        apart_end,
                     )
 
 
@@ -1315,13 +1433,18 @@ def level_borders_below(x, q, rem, shares: cutlass.Constexpr[int]):
 
 
 @cute.jit
-def level_border_cut(b, q, rem, chunks):
+def level_border_cut(b, q, rem, chunks, unit: cutlass.Constexpr[int] = 1):
     """``(group, off)`` of share border ``b`` of the levelled table: the group of chains the border falls into and the
-    line slots of that group below it (0: the border cuts nothing).  A border that would leave a first part of an odd
-    number of chunks stands one slot higher (the chunks of a chain run in pairs).  ``chunks`` must not be 0."""
+    line slots of that group below it (0: the border cuts nothing).  A border inside a block of ``unit`` chunks stands at
+    the block's end (GDP's sub-token expansion; 1 elsewhere), and a border that would leave a first part of an odd
+    number of chunks stands one block higher (the chunks of a chain run in pairs).  ``chunks`` must not be 0."""
     border = b * q + (b if b < rem else rem)
     off = border - (border // chunks) * chunks
-    border = border + (cutlass.Int32(1) if (off != cutlass.Int32(0)) and (((chunks - off) & cutlass.Int32(1)) != cutlass.Int32(0)) else cutlass.Int32(0))
+    if cutlass.const_expr(unit > 1):
+        into = off - (off // cutlass.Int32(unit)) * cutlass.Int32(unit)
+        border = border + (cutlass.Int32(unit) - into if into != cutlass.Int32(0) else cutlass.Int32(0))
+        off = border - (border // chunks) * chunks
+    border = border + (cutlass.Int32(unit) if (off != cutlass.Int32(0)) and (((chunks - off) & cutlass.Int32(1)) != cutlass.Int32(0)) else cutlass.Int32(0))
     cut_group = border // chunks
     return cut_group, border - cut_group * chunks
 
@@ -1335,11 +1458,15 @@ def level_planned_chunks(b_t: cutlass.Constexpr[int], n_rows, n_batch):
 
 
 @cute.jit
-def level_chunks_fit(shares: cutlass.Constexpr[int], groups, chunks):
-    """:func:`level_plan_shape`'s conditions on the chunk count, on the device: chains of at least two chunks and a share
-    longer than a chain.  Where they hold, every row index of the levelled table of ``groups`` groups of ``chunks`` chunks
-    on ``shares`` shares lies inside the table, whatever the sequences' own lengths are."""
-    return (chunks >= cutlass.Int32(2)) and ((groups * chunks) // cutlass.Int32(shares) > chunks)
+def level_chunks_fit(shares: cutlass.Constexpr[int], groups, chunks, unit: cutlass.Constexpr[int] = 1):
+    """:func:`level_plan_shape`'s conditions on the chunk count, on the device: chains of at least two blocks of ``unit``
+    chunks, whole blocks, and a share longer than a chain by the move's reach.  Where they hold, every row index of the levelled table of
+    ``groups`` groups of ``chunks`` chunks on ``shares`` shares lies inside the table, whatever the sequences' own lengths
+    are."""
+    whole = cutlass.Boolean(True)
+    if cutlass.const_expr(unit > 1):
+        whole = chunks - (chunks // cutlass.Int32(unit)) * cutlass.Int32(unit) == cutlass.Int32(0)
+    return whole and (chunks >= cutlass.Int32(2 * unit)) and ((groups * chunks) // cutlass.Int32(shares) > chunks + cutlass.Int32(2 * (unit - 1)))
 
 
 @cute.jit
@@ -1389,7 +1516,7 @@ def level_vote(
             first = first + cutlass.Int32(WARP_SIZE)
         warp_agrees = cutlass.Boolean(nvvm.vote_sync(0xFFFFFFFF, agrees, "all"))
         if lane == cutlass.Int32(0):
-            sVerdict[0] = cutlass.Int32(1) if (warp_agrees and level_chunks_fit(shares, groups, chunks)) else cutlass.Int32(0)
+            sVerdict[0] = cutlass.Int32(1) if (warp_agrees and level_chunks_fit(shares, groups, chunks, expand_num)) else cutlass.Int32(0)
 
 
 @cute.jit
@@ -1397,6 +1524,53 @@ def level_takes(sVerdict):
     """Whether the batch takes the levelled table: the CTA's verdict (:func:`level_vote`), one value for every thread of
     the CTA, read behind the barrier that follows the vote."""
     return sVerdict[0] != cutlass.Int32(0)
+
+
+@cute.jit
+def level_word(mScheduler, border, bank: cutlass.Constexpr[int] = 0):
+    """The level word of share border ``border`` in the scheduler region of a level plan (behind the ticket words), in the
+    bank of words that starts ``bank`` words behind them (:func:`level_scheduler_words`)."""
+    return mScheduler.iterator + (cutlass.Int32(LEVEL_WORD_BASE + bank) + border)
+
+
+@cute.jit
+def level_order_entry(row, mLevelOrder):
+    """The order entry of work-item ``row`` of a level plan (a row below the item count), one value across the calling
+    warp -- nobody writes the table during the launch: ``+b`` the row is the first part of the tile cut at share border
+    ``b`` and sets level word ``b`` behind its state store, ``-b`` it continues that tile and is held until the word is
+    set, 0 neither."""
+    return cute.arch.make_warp_uniform(cutlass.Int32(mLevelOrder[row]))
+
+
+@cute.jit
+def level_set(order, mScheduler, async_reader: cutlass.Constexpr[bool], bank: cutlass.Constexpr[int] = 0):
+    """Level plan: every calling lane has stored the state of an item whose order entry ``order`` is ``+b``.  Each lane
+    adds 1 to level word ``b`` with release -- behind a proxy fence where the second part's seed is read through the async
+    proxy (``async_reader``: a TMA or bulk copy) -- so the lanes' stores are ordered in front of whoever acquires the full
+    count.  The callers are every lane of the kernel's compute group 1."""
+    release_add(level_word(mScheduler, order, bank), 1, async_reader)
+
+
+@cute.jit
+def level_hold(lanes: cutlass.Constexpr[int], row, mLevelOrder, mScheduler, bank: cutlass.Constexpr[int] = 0):
+    """Level plan: the calling warp holds work-item ``row`` (a row below the item count) until the item in front of it in
+    its tile has stored its state.  A row whose order entry is ``-b`` continues the tile cut at share border ``b``: the
+    lanes poll level word ``b``, as one warp, until it reads the count of the lanes that add to it (``level_set``, the
+    ``lanes`` of the CTA that ran the first part) and take one acquire load.  Returns 0, computed from that load on a held
+    row (``tile_dsl.handover.acquired_zero``): the caller adds it to the row it goes on with and to the word it
+    publishes, so nothing of the item can be addressed in front of the acquire.  The caller is a whole warp in converged
+    control flow with one ``row``.
+
+    The zero is the acquired count minus ``lanes`` and not the count masked by the release-zero: the load warp must not
+    read that argument (a level plan).  The warp leaves the poll only when every lane has read that count, exactly one
+    row of the table adds to a word and adds exactly that many, the word is cleared in front of the launch and nothing
+    else stores it, so the acquire load behind the poll returns exactly that count in every lane."""
+    hold = cutlass.Int32(0)
+    order = level_order_entry(row, mLevelOrder)
+    if order < cutlass.Int32(0):
+        count = poll_then_acquire(level_word(mScheduler, cutlass.Int32(0) - order, bank), cutlass.Int32(lanes), True)
+        hold = acquired_zero(count, lanes)
+    return hold
 
 
 @cute.jit
@@ -1471,19 +1645,19 @@ def level_order_body(
                 si = si + cutlass.Int32(1)
 
     shares = cutlass.Int32(num_ctas // group)
-    chunks = level_planned_chunks(b_t, n_rows, n_batch)
+    chunks = level_planned_chunks(b_t, n_rows * cutlass.Int32(expand_num), n_batch)
     groups = n_tiles // cutlass.Int32(group)
     level_vote(b_t, n_threads, num_ctas // group, tidx, n_batch, groups, chunks, mCuSeqlens, sVerdict, expand_num=expand_num, mPoolRows=mPoolRows)
 
     # ---- the levelled rows, in front of the verdict: the threads that own rows do not wait for the warp that checks the batch ----
-    if level_chunks_fit(num_ctas // group, groups, chunks):
+    if level_chunks_fit(num_ctas // group, groups, chunks, expand_num):
         slots = groups * chunks
         q = slots // shares
         rem = slots - q * shares
 
         # ---- thread b owns border b: share b's opening group -------------------------------------------------
         if tidx < shares:
-            cut_group, cut_off = level_border_cut(tidx, q, rem, chunks)
+            cut_group, cut_off = level_border_cut(tidx, q, rem, chunks, expand_num)
             for sibling in cutlass.range_constexpr(group):
                 dst = tidx * cutlass.Int32(group) + cutlass.Int32(sibling)
                 write_level_item(
@@ -1499,14 +1673,22 @@ def level_order_body(
                 if cutlass.const_expr(mLevelOrder is not None):
                     mLevelOrder[dst] = dst if cut_off != cutlass.Int32(0) else cutlass.Int32(0)
 
-        # ---- the whole groups that open no share: a border on a group's last slot stands on the next group's first ----
+        # ---- the whole groups that open no share ----
         item = tidx
         while item < groups:
-            below = level_borders_below(item * chunks - cutlass.Int32(1), q, rem, num_ctas // group)
-            through = level_borders_below((item + cutlass.Int32(1)) * chunks - cutlass.Int32(1), q, rem, num_ctas // group)
-            if through == below:
+            first_raw = level_borders_below(item * chunks - cutlass.Int32(2 * expand_num - 1), q, rem, num_ctas // group)
+            past_raw = level_borders_below((item + cutlass.Int32(1)) * chunks, q, rem, num_ctas // group)
+            before = first_raw
+            opened = cutlass.Boolean(False)
+            b = first_raw
+            while b < past_raw:
+                opened_group, _ = level_border_cut(b, q, rem, chunks, expand_num)
+                opened = opened or (opened_group == item)
+                before = before + (cutlass.Int32(1) if opened_group < item else cutlass.Int32(0))
+                b = b + cutlass.Int32(1)
+            if not opened:
                 for sibling in cutlass.range_constexpr(group):
-                    dst = (shares + item - below) * cutlass.Int32(group) + cutlass.Int32(sibling)
+                    dst = (shares + item - before) * cutlass.Int32(group) + cutlass.Int32(sibling)
                     write_level_item(
                         n_heads_out, mCuSeqlens, mWorkItems, dst, item * cutlass.Int32(group) + cutlass.Int32(sibling), cutlass.Int32(0), chunks, expand_num
                     )
@@ -1576,7 +1758,7 @@ def level_closing_body(
     Behind ONE CTA-wide barrier it reads the verdict (``sVerdict``, the caller's) and counts the borders with a larger
     key, one load and one compare each.  Every thread of the calling CTA must reach that barrier."""
     shares = cutlass.Int32(num_ctas // group)
-    chunks = level_planned_chunks(b_t, n_rows, n_batch)
+    chunks = level_planned_chunks(b_t, n_rows * cutlass.Int32(expand_num), n_batch)
     groups = n_tiles // cutlass.Int32(group)
     slots = groups * chunks
     q = slots // shares
@@ -1587,7 +1769,7 @@ def level_closing_body(
     key = cutlass.Int32(0)
     if tidx < shares:
         # a chunk count the table cannot be laid out for takes no levelled table: its keys are formed, never used
-        cut_group, cut_off = level_border_cut(tidx, q, rem, chunks if chunks > cutlass.Int32(0) else cutlass.Int32(1))
+        cut_group, cut_off = level_border_cut(tidx, q, rem, chunks if chunks > cutlass.Int32(0) else cutlass.Int32(1), expand_num)
         key = cut_off * shares + (shares - tidx)
         sRank[tidx] = key
     level_vote(b_t, n_threads, num_ctas // group, tidx, n_batch, groups, chunks, mCuSeqlens, sVerdict, expand_num=expand_num, mPoolRows=mPoolRows)

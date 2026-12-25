@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only tests of a checkpoint's drafter (``samples/models/model_samples/qwen_dense/drafter.py``): its loader with the
-8-bit quantisation it applies when it loads (``weights.quantize_fp8_per_channel``), and its draft pass on reference blocks.
+8-bit quantisation it applies when it loads (``weights.quantize_fp8_per_channel``), and its draft pass on its reference chains.
 
 * The quantisation, against the format definition: a quantiser written here from the E4M3 layout (a sign bit, four exponent
   bits with bias 7, three mantissa bits, subnormals, no infinity; nearest value, a tie to the even code, saturating), with
@@ -14,7 +14,8 @@
   head against the bytes of the shard file, read here by the header's offsets and not through the reader under test; the
   8-bit weights and the order of the parts of the merged ones; every drafter the loader declines, by name.
 
-* The draft pass.  Every block of it is a reference chain in every stack, so no tie-out judges it: each new function is
+* The draft pass on its reference chains, the rows every stack has for every block (the blocks an entry of the package
+  serves on a checked stack are in ``test_model_samples_drafter_kernels.py``).  No tie-out judges a chain: each new function is
   held here to a version written from its definition -- the quantiser of a row of a step (a scale per row, a
   multiplication by the reciprocal of the scale), the joint quantiser of the two normed halves in front of the first
   multiply, the gate with one rounding and SiLU x up with two, the token choice over listed rows.  A pass over several
@@ -41,7 +42,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 MODEL, DRAFTER = "model.language_model.", "mtp."  # the two prefixes of the generated checkpoint, as a published one has them
@@ -407,25 +408,28 @@ while len(new) < limit:
 """
 
 
-def _scripts(monkeypatch) -> tuple:
-    """The two scripts of the family as modules, ``(00_decode, 02_speculative_decode)``, for their own functions; what loading
-    them changes in the process leaves with the test."""
-    monkeypatch.setattr(sys, "path", list(sys.path))  # a script puts samples/models and its own folder on the path
+def _program(monkeypatch):
+    """The sample's program (``samples/models/run.py``) as a module, for its own functions; what loading it changes in the
+    process leaves with the test."""
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    loaded = []
-    for script in ("00_decode.py", "02_speculative_decode.py"):
-        spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_for_the_recipe", MODELS / "qwen_dense" / script)
-        loaded.append(importlib.util.module_from_spec(spec))
-        spec.loader.exec_module(loaded[-1])
-    return tuple(loaded)
+    spec = importlib.util.spec_from_file_location("model_sample_run_for_the_recipe", MODELS / "run.py")
+    sample = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sample)
+    return sample
 
 
-def _takes(script, flag: str) -> bool:
-    """Whether a script takes ``flag`` on a run with a checkpoint: it parses the flag with a value and does not end in its
-    usage error.  A flag that is declared to be refused by a sentence is not taken; neither is one the script does not have."""
+#: the flag that makes a run one with draft tokens, as these tests select that kind of run
+DRAFT = ("--draft-tokens", "5")
+
+
+def _takes(sample, flag: str, *kind) -> bool:
+    """Whether a run of the program takes ``flag`` on a checkpoint -- a plain run, or with ``kind`` (``DRAFT``) a run with
+    draft tokens: it parses the flag with a value and does not end in its usage error.  A flag that kind of run refuses
+    by a sentence is not taken by it; neither is one the program does not have."""
     with contextlib.redirect_stderr(io.StringIO()):
         try:
-            script._arguments(["--model", "d", flag, "value"])
+            sample._arguments(["--model", "d", *kind, flag, "value"])
         except SystemExit:
             return False
     return True
@@ -438,13 +442,13 @@ def test_the_recipe_makes_a_draft_vocabulary_the_loader_reads(tmp_path, monkeypa
     from model_samples.qwen_dense.drafter import RECIPE, DraftVocab
 
     assert "README.md" in RECIPE
-    sample, speculative = _scripts(monkeypatch)
-    # a script that declares a flag to refuse it holds the flag's string as well: each script is asked, with the flag and a
-    # value, whether it ends in its usage error
-    assert all(_takes(sample, flag) or _takes(speculative, flag) for flag in ("--model", "--dump-tokens", "--draft-vocab", "--speculative-config"))
-    assert (_takes(sample, "--draft-vocab"), _takes(speculative, "--draft-vocab")) == (False, True), "declared by both, taken by one"
-    assert (_takes(sample, "--speculative-config"), _takes(speculative, "--speculative-config")) == (False, True)
-    assert (_takes(sample, "--dump-census"), _takes(speculative, "--dump-census")) == (True, False) and not _takes(sample, "--no-such-flag")
+    sample = _program(monkeypatch)
+    # one parser holds every flag, so a flag one kind of run refuses is still a string of the program: each kind of run is
+    # asked, with the flag and a value, whether it ends in its usage error
+    assert all(_takes(sample, flag) or _takes(sample, flag, *DRAFT) for flag in ("--model", "--dump-tokens", "--draft-vocab", "--speculative-config"))
+    assert (_takes(sample, "--draft-vocab"), _takes(sample, "--draft-vocab", *DRAFT)) == (False, True), "read beside draft tokens only: it selects nothing"
+    assert _takes(sample, "--speculative-config") and _takes(sample, "--speculative-config", *DRAFT), "the flag selects the run with draft tokens itself"
+    assert (_takes(sample, "--dump-census"), _takes(sample, "--dump-census", *DRAFT)) == (True, False) and not _takes(sample, "--no-such-flag")
     monkeypatch.chdir(tmp_path)
     one = [{"sequences": 1, "prompt": 0, "prompt_ids": [[248045, 846, 198, 70000]], "ids": [[70000, 70000, 12, 90000, 248046]]}]
     two = [
@@ -470,19 +474,20 @@ def test_the_recipe_makes_a_draft_vocabulary_the_loader_reads(tmp_path, monkeypa
     assert json.loads((tmp_path / "draft_vocab.json").read_text()) == [846, 70000, 248045], "the three ids the dumps hold most often: 3, 5 and 4 times"
 
 
-def test_the_recipe_reads_the_ids_of_both_scripts(tmp_path, monkeypatch):
-    """The recipe, on one file the plain script's ``--dump-tokens`` writer wrote and one the speculative
-    script's wrote: the second holds the kept count of every step beside the same ``prompt_ids`` and ``ids``, and the
-    recipe lists what both runs read and wrote."""
-    sample, speculative = _scripts(monkeypatch)
+def test_the_recipe_reads_the_ids_of_both_kinds_of_run(tmp_path, monkeypatch):
+    """The recipe, on one file the ``--dump-tokens`` writer wrote for a plain run and one it wrote for a run with draft
+    tokens: the second holds the kept count of every step beside the same ``prompt_ids`` and ``ids``, and carries that
+    run's own ``"sample"`` value and its count of drafted tokens; the recipe lists what both runs read and wrote."""
+    sample = _program(monkeypatch)
     monkeypatch.chdir(tmp_path)
     plain = [{"sequences": 1, "prompt": 0, "prompt_ids": [[248045, 846, 198]], "ids": [[70000, 12, 248046]]}]
     drafted = [{"sequences": 1, "prompt": 0, "prompt_ids": [[248045, 9, 198]], "ids": [[70000, 3, 90000, 5, 248046]], "kept": [2, 0]}]
-    assert (sample._dump("ids_1.json", "native", plain), speculative._dump("ids_2.json", "native", drafted, draft_tokens=5)) == ("", "")
+    with_draft_tokens = sample._dump("ids_2.json", "native", drafted, sample=sample.DRAFT_SAMPLE, draft_tokens=5)  # as such a run calls the writer
+    assert (sample._dump("ids_1.json", "native", plain), with_draft_tokens) == ("", "")
     written = json.loads((tmp_path / "ids_2.json").read_text())
     assert (written["sample"], written["draft_tokens"], written["greedy"]) == ("qwen_dense/02_speculative_decode", 5, True)
     assert written["runs"] == drafted and json.loads((tmp_path / "ids_1.json").read_text())["sample"] == "qwen_dense/00_decode"
-    exec(compile(_RECIPE.replace("rows = 65536", "rows = 12"), "the recipe on the files of both scripts", "exec"), {})
+    exec(compile(_RECIPE.replace("rows = 65536", "rows = 12"), "the recipe on the files of both kinds of run", "exec"), {})
     listed = json.loads((tmp_path / "draft_vocab.json").read_text())
     seen = {248045, 846, 198, 70000, 12, 248046, 9, 3, 90000, 5}
     assert set(listed) == seen | {0, 1} and listed == sorted(listed), "the ids both runs read and wrote, then the lowest ids not among them"
@@ -1266,11 +1271,13 @@ def test_the_drafters_token_choice_takes_the_first_of_equal_columns_and_returns_
         4,
     ], "the column itself is not the token: the id of the column is"
     assert torch_ref.listed_argmax(logits.flip(1), ids).tolist() == [11, 11, 33, 22, 11], "the first of equal columns of the flipped rows"
-    # the block of the drafter's table: the same function, a reference chain, not the sample's host path
+    # the block of the drafter's table behind the entry's row: the same function -- PyTorch's own two launches on the device with
+    # nothing formed on the host, so the row names no fallback and a recorded step holds the block
     drafter = QwenDenseDrafter.seeded(_tiny_model(), seed=5)
-    row = configs.DRAFTER_PROVIDERS["draft.token_choice"][0]
+    row = configs.DRAFTER_PROVIDERS["draft.token_choice"][-1]
     block = providers.factories()[row.key](row, drafter, DeviceFacts((10, 0)), {})
-    assert (row.key, row.fallback, block.entry) == ("torch.argmax+lookup", "reference chain", "torch.argmax + the token id of the chosen row")
+    assert (row.key, row.fallback, block.entry) == ("torch.argmax+lookup", "", "torch.argmax + the token id of the chosen row")
+    assert (block.provider, block.captures, row.stacks, row.serves) == ("PyTorch", True, configs.EVERY, "any")
     assert block(logits, ids).tolist() == [22, 11, 11, 22, 55] and [kernel.relation for kernel in block.kernels] == ["fallback"]
 
 
@@ -1548,6 +1555,96 @@ def test_a_pass_over_several_rows_is_that_many_passes_of_one_row():
     assert not fresh.k.any(), "nor did that one"
     fits = drafter.draft(call, weights, fresh, hidden, ids, 6, 2, 4)  # the last of the four passes writes position 11
     assert tuple(fits.shape) == (2, 4) and bool(fresh.k[:, :, 6:].any(dim=-1).all()) and not fresh.k[:, :, :6].any()
+
+
+#: the rows of the drafter's call behind a prompt pass the two cache layouts are held to one another at -- a count the
+#: tables of a pool have no rows for, four around a page of 64 positions, and the calls behind the largest pass of 8,192
+#: rows and behind a part of one row less -- each with the positions the call starts at: 0, and behind a prefix that
+#: passes of one row wrote.  Both readings of a size are here: the rows of the call (2, 63, 64, 65, 8,191) and the
+#: tokens of its part, whose call has one row less (62, 63, 64 and 8,190 beside the call of one row of a part of two)
+WRITE_ROWS = {2: (0, 63), 62: (0, 1), 63: (0, 1), 64: (0, 3), 65: (0, 63), 8190: (0, 1), 8191: (0, 1)}
+
+
+@pytest.mark.parametrize("rows", list(WRITE_ROWS))
+def test_the_drafters_call_behind_a_prompt_pass_writes_a_pool_of_pages_as_it_writes_the_plain_cache(rows):
+    """``QwenDenseDrafter.write`` at the rows of a part of a prompt, on the plain cache and on a pool of pages of 64
+    positions whose tables hold the rows of passes of 4 tokens per sequence and of 1.  The pool takes the call at any
+    row count (``PagedKvCache.for_write``): behind the call the two layouts hold the same bytes, read through their
+    accessors -- the positions passes of one row wrote in front, the positions of the call, and the zeros behind
+    them.  The call makes the six block calls of a pass up to its cache write on both, and leaves in the pool what
+    one call per position leaves there.  At two sequences every sequence has its rows in its own pages."""
+    from model_samples.qwen_dense import wiring
+    from model_samples.state import KvCache, PagedKvCache
+
+    drafter, weights, call, log = _drafter_on_the_cpu()
+    bf16, page = torch.bfloat16, 64
+    for sequences in (1, 2) if rows <= 65 else (1,):
+        for prefix in WRITE_ROWS[rows]:
+            capacity = prefix + rows + 5
+            plain, pool = drafter.state(sequences, capacity, "cpu"), drafter.state(sequences, capacity, "cpu", tokens=4, page=page)
+            singly = drafter.state(sequences, capacity, "cpu", tokens=4, page=page)
+            assert isinstance(plain, KvCache) and isinstance(pool, PagedKvCache) and (pool.page, pool.tokens, pool.table.tokens) == (page, 4, 4)
+            for position in range(prefix):  # what stands in front: passes of one row, as a session makes them in front of a part
+                hidden, ids = _step_rows(drafter, sequences, 1, seed=100 + position)
+                for cache in (plain, pool, singly):
+                    drafter.body(call, weights, cache, hidden, ids, position)
+            hidden, ids = _step_rows(drafter, sequences, rows, seed=7)
+            for cache in (plain, pool):
+                log.clear()
+                result = drafter.write(call, weights, cache, hidden, ids, prefix)
+                assert result is None
+                assert log == [(block, 0) for block, _ in wiring.DRAFT_WRITE] and len(log) == 6
+            where = (rows, sequences, prefix)
+            for count in (prefix, prefix + 1, prefix + rows, capacity):  # in front of the call, its first position, its positions, everything
+                if count:
+                    assert _bytes(pool.keys(count, bf16)) == _bytes(plain.keys(count, bf16)), where
+                    assert _bytes(pool.values(count, bf16)) == _bytes(plain.values(count, bf16)), where
+            written = slice(prefix, prefix + rows)
+            assert bool(plain.k[:, :, written].any(dim=-1).all()) and bool(plain.v[:, :, written].any(dim=-1).all()), "every position of the call was written"
+            assert not plain.k[:, :, prefix + rows :].any() and not pool.keys(capacity, bf16)[:, :, prefix + rows :].any(), "and none behind it"
+            if rows <= 65:  # ... and what one call per position leaves in a pool: the token-0 form, with its rows of the tables
+                by_token = hidden.unflatten(0, (sequences, rows)), ids.unflatten(0, (sequences, rows))
+                for token in range(rows):
+                    drafter.write(call, weights, singly, by_token[0][:, token], by_token[1][:, token], prefix + token)
+                assert _bytes(pool.pool) == _bytes(singly.pool), where
+
+    # how the pool is taken: at the two counts of its tables as a pass takes it, at any other without rows of the tables
+    view = pool.for_write(rows)
+    assert pool.for_write(4) is pool and pool.for_write(1).table is pool.table.first_token() and pool.for_write(1).tabled
+    assert (view.tokens, view.tabled, view.pool is pool.pool, view.table is pool.table) == (rows, False, True, True)
+    assert (view.sequences, view.capacity, view.page, view.pages) == (pool.sequences, pool.capacity, pool.page, pool.pages)
+    assert (view.rows(0, rows).tabled, view.rows(0, rows).sequences, view.first_token().tabled) == (False, 1, True)
+    assert view.for_pass(4).tabled and view.for_pass(4).tokens == 4 and view.for_write(rows).tabled is False
+    no_rows = (
+        f"^this attention cache is taken at {rows} positions per sequence by a call that writes it through its accessors; its tables hold the position "
+        "and slot rows of passes of 4 tokens per sequence and of 1, and none of this count$"
+    )
+    for asks in (view.at, view.attended):  # what a kernel that reads a position or a slot row would be handed: refused by name
+        with pytest.raises(ValueError, match=no_rows):
+            asks(0)
+    with pytest.raises(
+        ValueError, match=f"^this attention cache has the position and slot tables of passes of 4 tokens per sequence and of 1; a pass of {rows}"
+    ):
+        pool.for_pass(rows)  # a pass of the drafter still takes the pool at the two counts of its tables alone
+    # the token-0 form of the pool has the table of ONE count: both refusals name that count once, not as two counts that are the same
+    one = pool.first_token()
+    assert (one.tokens, one.table.tokens, one.tabled) == (1, 1, True) and one.for_write(1) is one and one.for_write(rows).tabled is False
+    no_rows_of_one = (
+        f"^this attention cache is taken at {rows} positions per sequence by a call that writes it through its accessors; its tables hold the position "
+        "and slot rows of passes of 1 token per sequence, and none of this count$"
+    )
+    for asks in (one.for_write(rows).at, one.for_write(rows).attended):
+        with pytest.raises(ValueError, match=no_rows_of_one):
+            asks(0)
+    with pytest.raises(
+        ValueError, match=f"^this attention cache has the position and slot tables of passes of 1 token per sequence; a pass of {rows} was handed it$"
+    ):
+        one.for_pass(rows)
+    for count in (0, -1, True, 2.0):
+        with pytest.raises(ValueError, match="^a call inserts a whole number of positions per sequence, from 1; got "):
+            pool.for_write(count)
+    taken = plain.for_write(rows)
+    assert taken.k is plain.k and taken.v is plain.v and taken.tokens == rows
 
 
 def test_the_passes_of_a_step_read_what_the_step_says():
@@ -1885,17 +1982,73 @@ def test_a_session_loads_the_drafter_of_the_checkpoint_its_weights_were_read_fro
 
 
 def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
-    """The draft pass from the code: the calls of a pass and its call sites, every block a reference chain but the lookup,
-    the drafter knows no session, the constants of the row quantiser, and what a load and its cache hold at the published
-    widths."""
+    """The draft pass from the code: the calls of a pass and its call sites; the last row of every block serves every stack
+    -- a reference chain, or PyTorch's own launches for the lookup, SiLU x up and the token choice --; nine blocks have an
+    entry of the package in front of it and two a library call of ``native``, each of those the row of the model's
+    block; the drafter knows no session; the constants of the row quantiser; and what a load and its cache hold at the
+    published widths, with the head's layout where a provider multiplies on it."""
     from model_samples import providers, weights
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
     from model_samples.qwen_dense.drafter import BODY, HEAD
 
     assert all(callable(getattr(QwenDenseDrafter, name)) for name in ("body", "propose", "draft", "state", "memory_bytes", "sites"))
-    # from the table: every block a reference chain in every stack, but the lookup, which is the gather
-    rows = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items()}
-    assert all(row.fallback.startswith("reference chain") and row.stacks == configs.EVERY for block, row in rows.items() if block != "draft.embedding")
+    # from the table: the last row of every block serves every stack at any row count -- a reference chain, or for three blocks
+    # PyTorch's own launches with nothing formed on the host (the lookup, SiLU x up, the token choice), which name no fallback
+    rows = {block: rows[-1] for block, rows in configs.DRAFTER_PROVIDERS.items()}
+    own = {"draft.embedding": "torch.index_select", "draft.silu_mul": "torch_ref.silu_mul", "draft.token_choice": "torch.argmax+lookup"}
+    assert {block: row.key for block, row in rows.items() if not row.fallback} == own
+    assert all(row.serves == "any" and sorted(row.stacks) == sorted(configs.EVERY) for row in rows.values())
+    assert all(row.fallback.startswith("reference chain") for block, row in rows.items() if block not in own)
+    # a block has at most one row in front of that one: a kernel
+    assert all(len(rows) <= 2 for rows in configs.DRAFTER_PROVIDERS.values())
+    front = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items() if len(rows) == 2}
+    assert not any(row.fallback for row in front.values())
+    # nine blocks an entry of the package, on the checked stacks and its GPU classes, at the published width
+    entries = {block: row for block, row in front.items() if row.key.startswith("fe.")}
+    attention = (("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64), ("rotary_section", (11, 11, 10)))
+    scaled = (("hidden", 5120), ("mlp", 17408), ("attn_heads", 24), ("attn_head_dim", 256), ("attn_kv_heads", 4))  # the widths of the row-scaled entries' rows
+    assert {block: (row.key, row.band, row.widths) for block, row in entries.items()} == {
+        "draft.pre_fc_norm": ("fe.norm_pair_quant_decode", "norm_row_fp8", scaled),
+        "draft.projection": ("fe.fp8_projection_decode", "bf16_rounding_row", scaled),
+        "draft.norm_quantize": ("fe.add_norm_quant_decode", "norm_row_fp8", scaled),
+        "draft.gate_quantize": ("fe.attention_gate_row_quant_decode", "gate_row_fp8", scaled),
+        "draft.attention.prepare": ("fe.attention_prepare_decode", "attention_prepare", attention),
+        "draft.activation_quantize": ("fe.row_quantize_fp8_decode", "bitwise", (("mlp", 17408),)),
+        "draft.final_norm": ("fe.add_norm_quant_decode", "add_norm_quant", (("hidden", 5120),)),
+        "draft.head.quantize": ("fe.row_quantize_fp4_decode", "row_quantize_fp4", (("hidden", 5120),)),
+        "draft.token_choice": ("fe.row_argmax_decode", "bitwise", (("listed_ids", 65536),)),
+    }
+    assert all(row.stacks == configs.CHECKED_STACKS and not row.fallback for row in entries.values())
+    # the four entries that take or form one scale per row: one list of classes for the four, each class by its name, and the rows each serves
+    # (which classes the list names is held by the plan's module, against a list of its own)
+    scaled_rows = {"draft.pre_fc_norm": (1, 1024), "draft.projection": (1, 32), "draft.norm_quantize": (1, 1024), "draft.gate_quantize": (1, 160)}
+    assert all((entries[block].classes, entries[block].rows) == (configs.DRAFT_ROW_SCALED_CLASSES, rows) for block, rows in scaled_rows.items())
+    assert configs.DRAFT_ROW_SCALED_CLASSES and all(re.fullmatch(r"cc10\.[0-9]", name) for name in configs.DRAFT_ROW_SCALED_CLASSES)
+    assert all((row.classes, row.rows) == (("cc10.x",), (1, 1024)) for block, row in entries.items() if block not in scaled_rows)
+    # ... and two a library call on ``native``, each the row of the model's block: its key, its form, its band, its widths
+    library = {block: row for block, row in front.items() if row.key.startswith("flashinfer.")}
+    assert set(front) == set(entries) | set(library) and set(library) == {"draft.attention.core", "draft.head"}
+    # (the head's row names one width more, the drafter's own: a list whose count of ids is a multiple of 8, the rows the multiply takes)
+    of_the_list = ((("listed_ids_modulo_8", 0),), ", a draft vocabulary of a multiple of 8 ids")
+    for block, of_model, rows_served, own in (
+        ("draft.attention.core", "attention.core", (1, 1024), ((), "")),
+        ("draft.head", "output_head", (1, None), of_the_list),
+    ):
+        row = library[block]
+        model_row = next(each for each in configs.PROVIDERS[of_model] if each.key == row.key and each.tokens[0] <= 1)  # the model's row of the decode step
+        assert (row.key, row.form, row.band) == (model_row.key, model_row.form, model_row.band)
+        assert (row.widths, row.serves) == (model_row.widths + own[0], model_row.serves + own[1]), block
+        assert (tuple(row.stacks), row.classes, row.rows, row.ci) == (("native",), ("cc10.x",), rows_served, False), block
+    assert library["draft.attention.core"].band == "attention_bf16_weights" and library["draft.head"].band == "bf16_rounding"
+    # the token choice's entry row: the entry's whole config is its width, the ids a drafter's head is cut to -- the drafter's own width
+    assert entries["draft.token_choice"].form == configs.DRAFT_TOKEN_CHOICE_FORM == (("WIDTH", 65536),) and configs.DRAFT_LISTED_IDS == 65536
+    assert QwenDenseDrafter.seeded(QwenDense(), rows=65536).listed_ids == 65536 and not hasattr(QwenDense().geometry, "listed_ids")
+    # the final norm is called in the form of the model's own, field for field: one kernel serves both
+    model_norm = configs.PROVIDERS["add_norm_quantize"][0]
+    assert entries["draft.final_norm"].form == model_norm.site_form("output_head") == configs.DRAFT_FINAL_NORM_FORM
+    assert entries["draft.head.quantize"].form == configs.PROVIDERS["output_head.quantize"][0].form == configs.HEAD_QUANTIZE_FORM
+    assert entries["draft.attention.prepare"].form == configs.PROVIDERS["attention.prepare"][0].form == configs.PREPARE_FORM
+    assert entries["draft.activation_quantize"].form == (("WIDTH", 17408), ("PDL", False), ("PDL_RELEASE", False))
     assert (rows["draft.embedding"].key, rows["draft.embedding"].fallback) == ("torch.index_select", "") and not hasattr(QwenDenseDrafter, "checked_stacks")
     # a session takes the drafter and hands its passes the rows of its own state; the drafter knows no session
     assert not any("Session" in name for name in dir(QwenDenseDrafter))
@@ -1912,5 +2065,11 @@ def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
     assert f"{sum(drafter.copy_bytes().values()) / 2.0**30:.2f}" == "1.42"
     assert f"{drafter.memory_bytes(1, 2051) / 2.0**30:.2f}" == "2.00"
     assert drafter.memory_bytes(1, 194) == 2135219200
-    for key in ("torch_ref.pre_fc_norm_quantize", "torch_ref.gate_row_quantize", "torch_ref.silu_mul", "torch_ref.quantize", "torch.argmax+lookup"):
+    # ... and beside the listed head rows where a provider multiplies on them in its own layout: their block scales a second time
+    assert drafter.laid_out == {"head": "draft.head"} and drafter.layout_bytes("head") == 65536 * (5120 // 16)
+    assert drafter.memory_bytes(1, 194, layouts=("head",)) == 2135219200 + 65536 * 320
+    with pytest.raises(ValueError, match="no provider multiplies on the drafter's weight 'fc' in a layout of its own"):
+        drafter.layout_bytes("fc")
+    keys = ("torch_ref.pre_fc_norm_quantize", "torch_ref.gate_row_quantize", "torch_ref.silu_mul", "torch_ref.quantize", "torch.argmax+lookup")
+    for key in (*keys, "fe.row_argmax_decode"):
         assert key in providers.KEYS, key

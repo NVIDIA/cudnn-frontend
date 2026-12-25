@@ -161,11 +161,7 @@ row still chunks); the artifact's host loops over the chunks with `head_base` /
 `batch_base`, so one compiled artifact serves every launch of a plan.  The budget is
 a chunking constant: `get_workspace_size()` reports the chunk's whole carve and the
 caller allocates it -- a caller that cannot hold it bounds the plan with
-`deselect_workspace_greater_than(...)`, a typed decline before any launch.  Measured on
-Rubin (cc 10.7, 212 SMs, SM clock 2376 MHz) at that shape, whole row: 8 GiB over 4 GiB
-is +3.7 % causal / +0.8 % dense on the bf16 row (4 -> 2 launches), +0.9 % dense on the
-fp8 row (2 -> 1), and +9.3 % causal / +1.4 % dense on the MXFP8 row (8 -> 4; the control
-twin's value -- the arm read +11.6 % against a slot whose control pair spread 2 %); every
+`deselect_workspace_greater_than(...)`, a typed decline before any launch. Every
 extra chunk launch ends in a scheduler tail the next launch cannot fill.
 
 On the SM100 / SM103 dense BF16 d = 256 row, a chunk may also divide one GQA
@@ -285,9 +281,10 @@ on this line.  Served: d in (256, 512] in multiples of 8 (envelope-served on
 512-wide tiles: d = 264 pays d = 512's MMA; the floor is exclusive at 256, which the
 d256 rows above own), any S_q / S_kv (padded to 256 / 128 and masked), dense,
 top-left and bottom-right causal, right-band widening, sliding window (left),
-MHA / GQA / MQA, BSHD-physical io, contiguous fp32 Stats, bf16 / fp16.  Declined
-on day one (each asserted by `test_sdpa_bwd_d512_sm107.py` and flipped only with
-a board-run accept + tracker line): THD / ragged, `dense_flex` layouts, dense
+MHA / GQA / MQA, BSHD-physical io, contiguous fp32 Stats, bf16 / fp16, and THD /
+ragged with declared totals, packed or at independent per-port ragged offsets (the
+SM100 row's THD path).  Declined (each asserted by `test_sdpa_bwd_d512_sm107.py` and
+flipped only with a board-run accept + tracker line): `dense_flex` layouts, dense
 padding masks, sink / dSink, bias / dBias, deterministic, decode shapes.  Pin it by
 `startswith("sdpa_bwd_sm107_d512")`; there is no backend d > 256 backward plan on
 cc 10.7 to fall back to.

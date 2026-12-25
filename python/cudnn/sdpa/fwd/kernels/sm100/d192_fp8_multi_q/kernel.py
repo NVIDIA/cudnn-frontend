@@ -47,6 +47,7 @@ from cutlass._mlir.dialects import arith
 import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
+from cudnn.frost.tile_dsl.mask import _div_up
 from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one, _s_gain
 import cuda.bindings.driver as _cuda_driver  # noqa: F401  (cute.compile pulls cuda)
@@ -114,6 +115,7 @@ from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_tile, tma_store_co
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
+    swa_first_page,
     apply_mask_chunk,
     MASK_NONE,
     MASK_PADDED,
@@ -1168,7 +1170,7 @@ def _kernel(
         )
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # === TMA-LDG warp ===
@@ -1182,6 +1184,7 @@ def _paged_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     row_off,
     d_coord,
@@ -1197,8 +1200,9 @@ def _paged_load_tile(
     and lands at that row offset in SMEM (``shifted`` keeps the D-subtile
     iteration of ``tma_load_tile`` intact; 128 B swizzle repeats every 8 rows
     and box_rows is a multiple of 8, so stacked boxes equal one tall box).  A
-    box whose page slot is at or past this batch's live page count gets page
-    ``-1``: TMA-OOB, zero-filled, bytes still credited to ``mbar``.  The block
+    box whose page slot is at or past this batch's live page count, or before
+    ``first_page_b`` (wholly before the window), gets page ``-1``: TMA-OOB,
+    zero-filled, bytes still credited to ``mbar``.  The block
     table read itself is clamped into the live range so it never leaves the
     row, whatever the caller left in the padding slots.  Same body as the f16
     kernel's (a @cute.jit helper, per python/cudnn/AGENTS.md "CuTeDSL kernel
@@ -1221,7 +1225,7 @@ def _paged_load_tile(
             page_live = cute.arch.shuffle_sync(lane_page, j)
         else:
             page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
+        in_range = (slot >= first_page_b) & (slot < n_pages_b)
         page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
         tma_load_tile(
             smem_tile.shifted(j * box_rows * granu_elems),
@@ -1336,7 +1340,9 @@ def _tmaldg_warp_group(
                 tma_tensormap_acquire(origin_map_ptr(o_desc_words, kind, n_batch, batch_idx))
         if cutlass.const_expr(PAGED_KV):
             live_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
-            n_pages_b = (live_kv + PAGE_SIZE - 1) // PAGE_SIZE
+            n_pages_b = _div_up(live_kv, PAGE_SIZE)
+            live_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
+            first_page_b = swa_first_page(live_q, live_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
         read_tile_id_arrive(sched.mb_read_tile_id.subview(sched_state.idx), CGA_SIZE)
 
         if cutlass.const_expr(MAY_BE_EMPTY) and (kv_right <= kv_left):
@@ -1371,6 +1377,7 @@ def _tmaldg_warp_group(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_left,
                     K_ROW_OFFSET_PEER,
                     cutlass.Int32(0),
@@ -1429,6 +1436,7 @@ def _tmaldg_warp_group(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_left,
                     cutlass.Int32(0),
                     V_COL_OFFSET_PEER,
@@ -1466,6 +1474,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         K_ROW_OFFSET_PEER,
                         cutlass.Int32(0),
@@ -1505,6 +1514,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         cutlass.Int32(0),
                         V_COL_OFFSET_PEER,

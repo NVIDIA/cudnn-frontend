@@ -17,6 +17,7 @@ from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
 pytestmark = pytest.mark.L0
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 4), (10, 7)])
 @pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
 @pytest.mark.parametrize("d", [256, 264, 384, 504, 512, 520])
@@ -50,6 +51,7 @@ def test_d512_owners_preserve_admission_and_default_order(cc, dtype, d, profile)
         assert not plans
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name,slot", [(contract.ROLE_SPLIT, 26), (contract.TWO_BY_TWO, 27)])
 def test_d512_explicit_identity_and_no_tile_knobs(name, slot):
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd")
@@ -61,6 +63,7 @@ def test_d512_explicit_identity_and_no_tile_knobs(name, slot):
     assert not spec.capabilities.delegated
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("enabled", [False, True])
 def test_d512_discovery_keeps_additional_body_opt_in(monkeypatch, enabled):
     if enabled:
@@ -72,7 +75,9 @@ def test_d512_discovery_keeps_additional_body_opt_in(monkeypatch, enabled):
     assert contract.ROLE_SPLIT in offered
     assert (contract.TWO_BY_TWO in offered) == enabled
     facts = SdpaGraphFacts(is_backward=True, b=2, h_q=4, h_kv=4, s_q=256, s_kv=256, d_qk=512, d_v=512, dtype=cudnn.data_type.BFLOAT16, device_cc=(10, 0))
-    assert [p.engine_id for p in heuristics.recommend("A", facts, offered)] == ([20626, 20627] if enabled else [20626])
+    from test_sdpa_bwd_heuristics import _own
+
+    assert [p.engine_id for p in _own(heuristics.recommend("A", facts, offered), (10, 0))] == ([20626, 20627] if enabled else [20626])
 
 
 @requires_dsl
@@ -130,3 +135,24 @@ def test_public_d512_record_rebuild_ignores_legacy_switch(monkeypatch, twin, dty
 
     with pytest.raises((ValueError, RuntimeError), match="20602|owned by|not supported|No execution plans"):
         build((20602, {}))
+
+
+@requires_dsl
+@pytest.mark.parametrize("dtype_name,causal,stats_layout", [("bfloat16", False, "TH1"), ("float16", True, "HN")])
+def test_d512_thd_graph_runs_from_a_16_byte_aligned_workspace(dtype_name, causal, stats_layout):
+    """The prepared D512 chain keeps its THD tensor maps in the caller's workspace; ``make_workspace`` hands it a base that
+    is 16 mod 256, which the chain must round before carving."""
+    import torch
+    from d128_thd_test_utils import check_case, make_case, make_graph, make_workspace, poison, variant_pack
+
+    major, minor = torch.cuda.get_device_capability()
+    cc = 10 * major + minor
+    if not (cc in (100, 103) or 107 <= cc <= 109):
+        pytest.skip("the D512 backward rows serve cc 10.0, 10.3 and 10.7-10.9")
+    engine = ("sdpa_bwd_sm107_d512", 20608) if cc >= 107 else (contract.ROLE_SPLIT, 20626)
+    case = make_case((129, 0, 65), (3, 257, 0), d_qk=512, d_v=512, dtype=getattr(torch, dtype_name), causal=causal, stats_layout=stats_layout, units="elements")
+    graph, refs = make_graph(case, *engine)
+    workspace = make_workspace(graph.get_workspace_size())
+    poison(case, workspace)
+    graph.execute(variant_pack(case, refs), workspace.tensor)
+    check_case(case, workspace)

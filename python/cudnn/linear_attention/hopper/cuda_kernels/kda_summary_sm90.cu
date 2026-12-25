@@ -23,12 +23,19 @@ warp_sum(float x) {
     return x;
 }
 
-template <bool Backward>
+template <bool Backward, bool PackedUnseeded = false>
 __device__ void
 summary(PORTS) {
+    if constexpr (PackedUnseeded) {
+        q1 = k1 = v1 = g1 = 128LL * heads;
+        q2 = k2 = v2 = g2 = 128;
+        beta2             = heads;
+        beta3             = 1;
+        seed              = nullptr;
+    }
     constexpr int Threads = 512;
     constexpr int Warps   = Threads / 32;
-    const int groups      = (transition ? 256 : 128) / Warps;
+    const int groups      = ((PackedUnseeded || transition) ? 256 : 128) / Warps;
     const int lane = threadIdx.x % 32, row = blockIdx.x % groups * Warps + threadIdx.x / 32;
     const int head = blockIdx.x / groups % heads, seq = blockIdx.x / (groups * heads);
     // A CTA covers 16 rows and never straddles the H/M boundary at row 128.
@@ -108,4 +115,12 @@ cudnn_kda_summary_fwd(PORTS) {
 extern "C" __global__ void
 cudnn_kda_summary_bwd(PORTS) {
     summary<true>(ARGS);
+}
+extern "C" __global__ void
+cudnn_kda_summary_fwd_packed(PORTS) {
+    summary<false, true>(ARGS);
+}
+extern "C" __global__ void
+cudnn_kda_summary_bwd_packed(PORTS) {
+    summary<true, true>(ARGS);
 }

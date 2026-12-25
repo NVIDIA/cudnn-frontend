@@ -11,7 +11,7 @@ import pytest
 import torch
 import cudnn
 
-from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
+from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell, tensor_ending_at_unmapped_page
 from sdpa.frost.test_sdpa_bwd_dsl_sm100 import _reference, _causal_keep, _check_prepared, _io_dtype, _plan_index
 
 pytestmark = [pytest.mark.L0, requires_dsl, requires_pre_rubin_blackwell]
@@ -151,6 +151,21 @@ def test_native_rebind_stream_capture(dtype, d, hkv, causal, roles, monkeypatch)
         finally:
             capture.reset()
             cudnn.destroy_handle(handle)
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+def test_dense_tail_tile_reads_stats_in_bounds(dtype):
+    """S_q = 129 leaves a partial last Q tile; Stats ends at an unmapped page, so any read past its last row faults."""
+    case = _case(dtype=dtype, d=264, hkv=4, causal=False, roles=())
+    case.graph.execute(case.pack, case.workspace)
+    _check_prepared(case)
+    with tensor_ending_at_unmapped_page(case.tensors["stats"]) as stats:
+        case.tensors["stats"] = stats
+        case.pack[case.refs["stats"]] = stats
+        for name in ("dq", "dk", "dv"):
+            case.tensors[name].fill_(float("nan"))
+        case.graph.execute(case.pack, case.workspace)
+        _check_prepared(case)
 
 
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))

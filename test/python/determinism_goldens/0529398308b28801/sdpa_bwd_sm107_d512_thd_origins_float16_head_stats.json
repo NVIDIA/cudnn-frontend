@@ -1,0 +1,101 @@
+{
+  "inputs": {
+    "do": {
+      "dtype": "torch.float16",
+      "sha256": "af803761a46fcdabb8d3d569ebb492ad3f4be7848d7bf87492993ecf8faee435",
+      "shape": [
+        257,
+        4,
+        512
+      ]
+    },
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "1f8156bb059e2dea434e6f6cf1822d41db5d61fcf72133b10647d07751a8bd43",
+      "shape": [
+        383,
+        2,
+        512
+      ]
+    },
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "43efd4dbc3a3d42862997dea8710b8ae350a2830ae8e3201d6b73eb1002828a1",
+      "shape": [
+        4,
+        257
+      ]
+    },
+    "o": {
+      "dtype": "torch.float16",
+      "sha256": "ac33c4d4d5a41e3db2c519ec5cc1119465537e2080400dbd7ee99f90f1497148",
+      "shape": [
+        257,
+        4,
+        512
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "a51a8b2f01be88250cf5c1fa15a22bdf5115c74646d6a00ef06b2da9398de805",
+      "shape": [
+        257,
+        4,
+        512
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "0fc341415c86e3a1fda32c6defe1d53525dcf70ba185e5a1a2865371f475c39c",
+      "shape": [
+        383,
+        2,
+        512
+      ]
+    }
+  },
+  "outputs": {
+    "dk": {
+      "dtype": "torch.float16",
+      "sha256": "73a81e8bf094f208a7ad83fcc04cd57035e0acacaba93c579c3ded52ad8d17ca",
+      "shape": [
+        383,
+        2,
+        512
+      ]
+    },
+    "dq": {
+      "dtype": "torch.float16",
+      "sha256": "52368b81802064b467369cf6a208388077f0c6c617638e7cf6d3f61ca06b9006",
+      "shape": [
+        257,
+        4,
+        512
+      ]
+    },
+    "dv": {
+      "dtype": "torch.float16",
+      "sha256": "f09f04dc156d0940edeee1c8000794f09fb5673dcf96655168bed7f4be9fd634",
+      "shape": [
+        383,
+        2,
+        512
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.5",
+    "cuda_driver": 13050,
+    "cudnn": 93000,
+    "cutlass": "4.8.0a0+20260922110000.6df00d3",
+    "gpu": "NVIDIA Graphics Device",
+    "sm": [
+      10,
+      7
+    ],
+    "sm_count": 212,
+    "torch": "2.15.0a0+875d815502.nvinternal.rubin.1.0dev",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}

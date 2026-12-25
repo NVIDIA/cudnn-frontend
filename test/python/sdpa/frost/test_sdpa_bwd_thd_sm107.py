@@ -29,11 +29,12 @@ import pytest
 import torch
 
 from frost_test_utils import cuda_launch_counts, requires_dsl, requires_rubin, requires_sm80
+from frost_test_utils import packed_offsets_rows  # noqa: F401
 from test_sdpa_bwd_dsl_sm107 import _TOL, _TOL_COS, _adapter
 
 import cudnn
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.usefixtures("packed_offsets_rows")]
 
 _ENGINE = "sdpa_bwd_sm107_d256_f16_4x1"
 _D = 256
@@ -370,6 +371,7 @@ def _thd_adapter(cls=None, b=2, h=2, s_max=256, dt=torch.bfloat16, **kw):
     return _adapter(SdpaBwdDslSm107 if cls is None else cls, b=b, hq=h, sq=s_max, skv=s_max, dt=dt, thd=True, **kw)
 
 
+@pytest.mark.cpu_only_test
 def test_thd_requires_declared_totals():
     """THD without ``max_total_seq_len_*`` is DECLINED, not silently mis-sized: the kv-blocked workspace's row count, delta's
     row stride and the GQA partials are fixed at build time from the packed token capacity; undeclared, that capacity
@@ -379,6 +381,7 @@ def test_thd_requires_declared_totals():
     assert _thd_adapter(max_total_seq_len_q=400, max_total_seq_len_kv=400).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_thd_refuses_the_dense_length_flags_and_the_quantized_rows(monkeypatch):
     """THD carries its lengths in the metadata buffer: ``seq_kv_lens_present`` / ``seq_q_lens_present`` with THD are refused
     (two sources of truth drift apart) -- a ValueError naming the reason, before anything compiles.  Both quantized adapters ACCEPT
@@ -403,6 +406,7 @@ def test_thd_refuses_the_dense_length_flags_and_the_quantized_rows(monkeypatch):
         _thd_mx_adapter(seq_kv_lens_present=True, **totals).check_support()
 
 
+@pytest.mark.cpu_only_test
 def test_thd_plan_facts_are_in_the_adapter_constructors_own_signature():
     """The engines' lowering forwards a plan-time fact to the adapter only when it appears in the constructor's OWN signature
     (``lower_dsl_bwd`` filters by ``inspect.signature(adapter_cls.__init__)``; a bare ``**kwargs`` hides the base constructor's
@@ -448,6 +452,7 @@ def _spec_without_compiling(monkeypatch, api, builder, entry_name, frames=None):
     return builder(api, mod, mod, mod), calls
 
 
+@pytest.mark.cpu_only_test
 def test_thd_serves_the_external_delta():
     """The externally computed delta (``SdpaBwdDslSm107(external_delta=True)``) is SERVED under THD: the plan fact passes
     ``check_support`` with the declared totals; its contract is the PACKED head-major ``[1, H_q, ceil128(T_q)]`` fp32 layout the THD
@@ -490,6 +495,7 @@ def test_thd_serves_the_external_delta():
         ext._check_external_delta(torch.zeros(2, h, 256))  # the DENSE (B, H_q, S_q_pad) shape of this envelope: not the packed contract
 
 
+@pytest.mark.cpu_only_test
 def test_thd_external_delta_host_view_is_the_carved_geometry():
     """The THD hosts view a caller's delta from two ``config`` entries -- ``prepared_host._thd_delta_geometry(h, t_q)`` with
     ``(h, t_q) = (config[1], config[4]) = (H_q, the token capacity)`` -- and that view must be EXACTLY the geometry of the region the
@@ -686,6 +692,7 @@ def test_thd_external_delta_is_the_appended_native_slot(monkeypatch):
         bind(ext, dict(facts, delta=None), ws.data_ptr(), 17)
 
 
+@pytest.mark.cpu_only_test
 def test_thd_execute_requires_both_lengths(monkeypatch):
     """A THD plan's execute needs ``seq_q_lens`` AND ``seq_kv_lens`` (the setup launch builds the metadata from them) -- refused
     typed before compile."""
@@ -1075,6 +1082,7 @@ def test_reject_thd_without_declared_totals(monkeypatch):
     assert reason is not None and "max_total_seq_len" in reason
 
 
+@pytest.mark.cpu_only_test
 def test_reject_thd_on_the_quantized_rows(monkeypatch):
     """Both quantized rows CLAIM THD now, with declared totals (``test_sdpa_bwd_thd_fp8_sm107.py`` / ``test_sdpa_bwd_thd_mxfp8_sm107.py``;
     inverted, in two waves, from the declines this pin used to hold) -- and both keep ``padded`` and ``cu_seq_len`` False: the rows
@@ -1085,6 +1093,17 @@ def test_reject_thd_on_the_quantized_rows(monkeypatch):
         c = next(s for s in ENGINE_SPECS if s.name == name).capabilities
         assert c.thd and c.thd_declared_totals, f"{name} serves THD with declared packed totals"
         assert not c.padded and not c.cu_seq_len, name
+
+
+@pytest.mark.cpu_only_test
+def test_fp8_thd_declines_a_non_positive_scale():
+    """The FP8 THD chain launches with the positive-scale validator, so the row declines a constant scale <= 0 on a THD
+    graph (and its runtime-scale plans, probed at -1, refuse such a value before launch)."""
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS
+
+    check = next(s for s in ENGINE_SPECS if s.name == "sdpa_bwd_sm107_fp8").capabilities.declaration_check
+    for scale in (0.0, -0.125, -1.0):
+        assert "positive attn_scale" in (check(SimpleNamespace(thd=True, scale=scale), None) or ""), scale
 
 
 @_requires_cuda_device
@@ -1335,6 +1354,7 @@ _THD_BAND_GEOMETRIES = [
 ]
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("tk", (64,), ids=("bf16-k64",))
 def test_stage3_thd_band_arithmetic(tk):
     """The THD K-trim's contract on ~28 per-sequence geometries, no GPU: for EVERY cluster M tile of both GEMMs whose output rows
@@ -1410,6 +1430,8 @@ def test_stage3_thd_band_arithmetic(tk):
         assert _stage3_thd_needs_zero_fill(causal, window, gran, trim=True, cgrp_tile_m=512) == bool(causal or window is not None)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(80)
 def test_stage3_thd_arm_is_gated_and_the_records_carry_no_constant_shift():
     """Source + rendering pins for the THD trim: the template keys every line of it on ``_THD_TRIM`` (THD with a trimmed mode), the
     dense and the untrimmed-THD renderings keep their statements, the epilogue's store select follows the per-tile K range, and
@@ -1457,6 +1479,7 @@ def test_stage3_thd_arm_is_gated_and_the_records_carry_no_constant_shift():
         validate_matmul_params(MatmulTemplateParams(a_is_m_major=False, causal_mode=CAUSAL_K_NONE, thd_causal_bottom_right=True, **common))
 
 
+@pytest.mark.cpu_only_test
 def test_thd_zero_fill_rule_follows_the_trim(monkeypatch):
     """The THD workspace is zero-filled per execute ONLY for the untrimmed twin (``STAGE3_CAUSAL_TRIM = False``) and the wide-tile
     twin; every served mask arm runs trimmed over whatever the workspace held.  The adapter's THD records flip with the constant
@@ -1696,3 +1719,81 @@ def test_graph_thd_batched_descriptors(batch):
     lens_q = [[0, 17, 65, 129][i % 4] for i in range(batch)]
     lens_kv = [[33, 0, 127, 257][i % 4] for i in range(batch)]
     _run_graph(lens_q, lens_kv, poison=True, pad_cap=256)
+
+
+# --- independent physical origins (padded THD: cu_seqlens_padded, gaps poisoned) ----------------------------------------------
+
+
+@requires_rubin
+@pytest.mark.parametrize("dt,token_major", [(torch.bfloat16, True), (torch.float16, False)], ids=["bf16-token-stats", "fp16-head-stats"])
+@pytest.mark.parametrize("hq,hkv", [(2, 2), (8, 2)], ids=["mha", "gqa"])
+@pytest.mark.parametrize(
+    "causal,bottom_right,window_left",
+    [(False, False, None), (True, False, None), (True, True, None), (True, True, 129)],
+    ids=["unmasked", "top-left", "bottom-right", "window"],
+)
+def test_graph_independent_origins(dt, token_major, hq, hkv, causal, bottom_right, window_left):
+    """Every port at its own physical origin with poisoned gaps: a read or write at the length prefixes instead fails."""
+    import test_sdpa_bwd_thd_d256_sm100 as origins
+
+    p = origins.make_payload(
+        dt, token_major, (257, 93, 128), (383, 129, 267), 0, False, hq=hq, hkv=hkv, causal=causal, bottom_right=bottom_right, window_left=window_left
+    )
+    g, execute = origins.make_graph(p, token_major, engine=_ENGINE)
+    p["ws"] = torch.empty(g.get_workspace_size(), dtype=torch.uint8, device="cuda")
+    p["snapshots"] = origins.snapshots(p)
+    origins.poison(p)
+    execute(p)
+    torch.cuda.synchronize()
+    origins.check(p)
+
+
+@requires_rubin
+@pytest.mark.parametrize("dt,token_major", [(torch.bfloat16, True), (torch.float16, False)], ids=["bf16-token-stats", "fp16-head-stats"])
+@pytest.mark.parametrize("surface", ["standalone", "graph"])
+def test_origins_rebind_and_replay(monkeypatch, cudnn_handle, dt, token_major, surface):
+    """New origins on a prepared plan take effect without a recompile, across reused head-chunk scratch."""
+    import test_sdpa_bwd_thd_d256_sm100 as origins
+    from cudnn.sdpa.bwd.kernels.sm107.d256_f16_4x1.host import SdpaBwdDslSm107D256FourByOne
+
+    saved_stream = cudnn.get_stream(cudnn_handle)
+    try:
+        origins.check_origins_rebind_and_replay(
+            monkeypatch, dt, token_major, surface, cudnn_handle=cudnn_handle, api_type=SdpaBwdDslSm107D256FourByOne, engine=_ENGINE
+        )
+    finally:
+        cudnn.set_stream(cudnn_handle, saved_stream)
+
+
+@requires_rubin
+@pytest.mark.parametrize("dt,token_major", [(torch.bfloat16, True), (torch.float16, False)], ids=["bf16-token-stats", "fp16-head-stats"])
+@pytest.mark.parametrize("hq,hkv", [(2, 2), (8, 2)], ids=["mha", "gqa"])
+def test_graph_origins_change_addresses_only(monkeypatch, dt, token_major, hq, hkv):
+    """The same sequences at other physical origins give the same gradient bytes, and a neighbour's changed dO leaves them
+    untouched: the origins move addresses, never the arithmetic or the work split."""
+    import test_sdpa_bwd_thd_d256_sm100 as origins
+
+    real_case = _thd_case
+    monkeypatch.setattr(origins.checks, "_thd_case", lambda *a, seed=None, **kw: real_case(*a, seed=19, **kw))
+    lq, lk = (257, 93, 128), (383, 129, 267)
+
+    def run(phase, scale_neighbour):
+        p = origins.make_payload(dt, token_major, lq, lk, phase, False, hq=hq, hkv=hkv)
+        if scale_neighbour:
+            start, n = p["starts"]["do"][1], lq[1]
+            p["data"]["do"][0, start : start + n] *= 2
+        g, execute = origins.make_graph(p, token_major, engine=_ENGINE)
+        p["ws"] = torch.empty(g.get_workspace_size(), dtype=torch.uint8, device="cuda")
+        origins.poison(p)
+        execute(p)
+        torch.cuda.synchronize()
+        lens = {"dq": lq, "dk": lk, "dv": lk}
+        return {port: [p["data"][port][0, s : s + n].clone() for s, n in zip(p["starts"][port], lens[port])] for port in lens}
+
+    base, moved, neighbour = run(0, False), run(1, False), run(1, True)
+    for port in base:
+        for i, want in enumerate(base[port]):
+            assert torch.equal(moved[port][i].view(torch.int16), want.view(torch.int16)), f"{port}[{i}] changed with its origin"
+            if i != 1:
+                assert torch.equal(neighbour[port][i].view(torch.int16), want.view(torch.int16)), f"{port}[{i}] changed with its neighbour"
+        assert not torch.equal(neighbour[port][1], base[port][1]), f"{port}[1] ignored its own dO"

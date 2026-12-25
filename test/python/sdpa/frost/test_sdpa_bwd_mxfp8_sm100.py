@@ -35,19 +35,15 @@ pytestmark = [requires_bwd_engine_row("sdpa_bwd_sm100_mxfp8"), requires_dsl]
 _ENGINE = "sdpa_bwd_sm100_mxfp8"
 
 
-def _skip_d256_on_rubin(d=None):
-    """On cc 10.7 the row serves the kernel pair heads; ``sdpa_bwd_sm107_mxfp8`` serves D256 there."""
-    if (_D if d is None else d) == 256 and torch.cuda.get_device_capability() == (10, 7):
+def _skip_d256_on_rubin(d=None, rubin=False):
+    """On cc 10.7 the row serves the kernel pair heads; ``sdpa_bwd_sm107_mxfp8`` serves D256 there (``rubin``: the caller
+    pins that row, see ``_plan_index``)."""
+    if not rubin and (_D if d is None else d) == 256 and torch.cuda.get_device_capability() == (10, 7):
         pytest.skip("cc 10.7: D256 MXFP8 backward is sdpa_bwd_sm107_mxfp8's")
 
 
 _D = 256
 _BLOCK = 32
-# dQ/dK carry the online-quantized dS (one E4M3 rounding the reference models
-# too); dV rides a fixed 2^-8 P scale that matches the reference bit-for-bit
-# in practice. The gate is on the whole tensor, so it is deliberately looser
-# than the half-precision d512 row's.
-_TOL_COS = 0.9995
 _OUT = {"bf16": torch.bfloat16, "fp16": torch.float16}
 _OUT_CUDNN = {torch.bfloat16: cudnn.data_type.BFLOAT16, torch.float16: cudnn.data_type.HALF}
 
@@ -109,10 +105,13 @@ def _build_graph(
     with_sink=False,
     seq_len_dims=None,
     dv=None,
+    runtime_scale=False,
+    sf_v_dims=None,
     **sdpa_kwargs,
 ):
-    """An ``sdpa_mxfp8_backward`` graph over BSHD-physical tensors (``dv`` = D_V, default D_QK). Returns the
-    graph, its named tensors, and the (dQ, dK, dV, amax...) outputs."""
+    """An ``sdpa_mxfp8_backward`` graph over BSHD-physical tensors (``dv`` = D_V, default D_QK). ``runtime_scale`` declares
+    attn_scale as a pass-by-value FP32 tensor (returned as ``t["attn_scale"]``). Returns the graph, its named tensors, and
+    the (dQ, dK, dV, amax...) outputs."""
     dv = d if dv is None else dv
     io_half = _OUT_CUDNN[out_dt]
     grad_half = _OUT_CUDNN[grad_dt] if grad_dt is not None else io_half
@@ -126,7 +125,7 @@ def _build_graph(
     t["stats"] = g.tensor(name="stats", dim=[b, hq, sq, 1], stride=[hq * sq, sq, 1, 1], data_type=cudnn.data_type.FLOAT)
     q_row, q_col = _sf_dims(b, hq, sq, d)
     k_row, k_col = _sf_dims(b, hkv, skv, d)
-    v_row, _v_col = _sf_dims(b, hkv, skv, dv)
+    v_row = _sf_dims(b, hkv, skv, dv)[0] if sf_v_dims is None else sf_v_dims
     do_row, do_col = _sf_dims(b, hq, sq, dv)
     for name, dims in (
         ("sf_q", q_row),
@@ -154,7 +153,10 @@ def _build_graph(
         t["seq_len_kv"] = g.tensor(name="seq_len_kv", dim=list(seq_len_dims), stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32)
         sdpa_kwargs["seq_len_q"] = t["seq_len_q"]
         sdpa_kwargs["seq_len_kv"] = t["seq_len_kv"]
-    if scale is not None:
+    if runtime_scale:
+        t["attn_scale"] = g.tensor(name="attn_scale", dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+        sdpa_kwargs["attn_scale"] = t["attn_scale"]
+    elif scale is not None:
         sdpa_kwargs["attn_scale"] = scale
     outs = g.sdpa_mxfp8_backward(
         name="bwd",
@@ -200,12 +202,23 @@ def _plan_index(g, name=_ENGINE):
         # The row delegates both bodies: the graph is offered under the explicit engine its declaration selects.
         from cudnn.sdpa import graph_analyzer as ga
 
-        name = quantized_contract.select_mxfp8(ga.analyze(g))
+        facts = ga.analyze(g)
+        name = quantized_contract.select_mxfp8(facts)
+        if tuple(facts.device_cc) == (10, 7) and facts.d_qk == 256:
+            name = "sdpa_bwd_sm107_mxfp8"
     for i in range(g.get_execution_plan_count()):
         pn = g.get_plan_name_at_index(i)
         if pn == name or pn.startswith(name + "["):
             return i
     return None
+
+
+def _spread_block_scales(x, k):
+    """``x`` [b, h, s, d] times 2^e, e drawn from [-k, k] per (token, 32-wide D block): the along-D block scales follow e and
+    the along-S ones the maximum over 32 tokens, so both orientations vary and differ from each other."""
+    b, h, s, d = x.shape
+    e = torch.randint(-k, k + 1, (b, h, s, _cdiv(d, _BLOCK)), device=x.device).float()
+    return x * torch.pow(2.0, e).repeat_interleave(_BLOCK, 3)[..., :d]
 
 
 def _run(
@@ -217,29 +230,40 @@ def _run(
     out_dt=torch.bfloat16,
     causal=False,
     omit_scale=False,
-    tol_cos=_TOL_COS,
     seed=0,
     repeat_outputs=0,
     d=None,
     dv=None,
     pin=True,
     first=None,
+    scale_value=None,
+    runtime_scale=False,
+    stats_scale=None,
+    scale_spread=0,
     **sdpa_kwargs,
 ):
-    """Quantize random operands, build the graph, pin the engine (``pin=False``: take the default walk), execute,
-    and compare dQ/dK/dV against the MXFP8 backward reference (``dv`` = D_V, default D_QK)."""
+    """Quantize random operands, build the graph, pin the engine (``pin=False``: take the default walk; ``"backend"``: the
+    cuDNN backend's first plan), execute,
+    and check dQ/dK/dV against the MXFP8 backward reference with ``assert_mxfp8_bwd_grads`` (``dv`` = D_V, default D_QK). ``scale_value`` replaces
+    1/sqrt(d) as the graph's attn_scale, declared as a pass-by-value tensor under ``runtime_scale``; ``stats_scale`` is the
+    scale of the forward that produced O and Stats (default: the graph's). ``scale_spread`` = k multiplies Q, K, V and dO
+    by ``_spread_block_scales``, so their E8M0 block scales differ across blocks in both orientations (randn data alone
+    gives nearly one scale per tensor)."""
+    from sdpa.mxfp8 import assert_mxfp8_bwd_grads
     from sdpa.mxfp8_ref import compute_ref, compute_ref_backward
 
-    _skip_d256_on_rubin(d)
+    _skip_d256_on_rubin(d, rubin=runtime_scale or scale_value is not None)
     torch.manual_seed(seed)
     hkv = hq if hkv is None else hkv
     d, dev = (_D if d is None else d), "cuda"
     dv = d if dv is None else dv
-    scale = 1.0 / math.sqrt(d)
+    scale = 1.0 / math.sqrt(d) if scale_value is None else float(scale_value)
     q, dO = torch.randn(b, hq, sq, d, device=dev), torch.randn(b, hq, sq, dv, device=dev)
     if omit_scale:  # attn_scale off the graph = no scaling (1.0); pre-scaled Q keeps the logits in their usual range
         q, scale = q * scale, 1.0
     k, v = torch.randn(b, hkv, skv, d, device=dev), torch.randn(b, hkv, skv, dv, device=dev)
+    if scale_spread:
+        q, k, v, dO = (_spread_block_scales(x, scale_spread) for x in (q, k, v, dO))
     Q, K, V, DO = (_quantize(x, b, h, s, dd) for x, h, s, dd in ((q, hq, sq, d), (k, hkv, skv, d), (v, hkv, skv, dv), (dO, hq, sq, dv)))
 
     right = 0 if causal else None
@@ -252,7 +276,7 @@ def _run(
         Q["sf_row_ref"],
         K["sf_row_ref"],
         V["sf_col_ref"],
-        scale,
+        scale if stats_scale is None else stats_scale,
         output_type=out_dt,
         left_bound=left,
         right_bound=right,
@@ -260,7 +284,7 @@ def _run(
     )
     o_f16 = _to_bshd(o_ref.to(out_dt))
     dO_f16 = _to_bshd(dO.to(out_dt))
-    dq_r, dk_r, dv_r = compute_ref_backward(
+    reference_backward = lambda **hooks: compute_ref_backward(  # noqa: E731
         Q["row"],
         Q["col"],
         K["row"],
@@ -283,15 +307,25 @@ def _run(
         right_bound=right,
         diag_align=align,
         stats=stats,
+        **hooks,
     )[:3]
+    dq_r, dk_r, dv_r = reference_backward()
+    exact = reference_backward(quantize_ds=False, quantize_p=False)
 
     if causal:
         sdpa_kwargs["use_causal_mask"] = True
-    g, t, (dq_t, dk_t, dv_t, *_amax) = _build_graph(b, hq, hkv, sq, skv, d, dv=dv, out_dt=out_dt, scale=None if omit_scale else scale, **sdpa_kwargs)
+    g, t, (dq_t, dk_t, dv_t, *_amax) = _build_graph(
+        b, hq, hkv, sq, skv, d, dv=dv, out_dt=out_dt, scale=None if omit_scale else scale, runtime_scale=runtime_scale, **sdpa_kwargs
+    )
     g.create_execution_plans([cudnn.heur_mode.A])
     if first is not None:
         assert _plan_index(g, first) == 0, g.get_plan_name_at_index(0)
-    if pin:
+    if pin == "backend":
+        idx = next((i for i in range(g.get_execution_plan_count()) if g.get_plan_name_at_index(i).startswith("eng")), None)
+        if idx is None:
+            pytest.skip("the cuDNN backend offers no plan for this graph")
+        g.select_plan(idx)
+    elif pin:
         idx = _plan_index(g)
         assert idx is not None, f"{_ENGINE} not offered; plans = {[g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]}"
         g.select_plan(idx)
@@ -323,12 +357,11 @@ def _run(
         dk_t: dk,
         dv_t: dv,
     }
+    if runtime_scale:
+        pack[t["attn_scale"]] = torch.tensor([scale], dtype=torch.float32)
     g.execute(pack, ws)
     torch.cuda.synchronize()
-    for name, got, ref in (("dQ", dq, dq_r), ("dK", dk, dk_r), ("dV", dv, dv_r)):
-        assert not torch.isnan(got).any(), f"{name} has NaN"
-        cos = torch.nn.functional.cosine_similarity(got.float().flatten(), ref.flatten(), dim=0).item()
-        assert cos > tol_cos, f"{name}: cos={cos:.6f}"
+    assert_mxfp8_bwd_grads((dq, dk, dv), (dq_r, dk_r, dv_r), exact, (skv, sq, sq))
 
     if repeat_outputs:
         grads = (dq, dk, dv)
@@ -375,6 +408,15 @@ def _run(
 @pytest.mark.parametrize("out", list(_OUT), ids=list(_OUT))
 def test_dense(out):
     _run(out_dt=_OUT[out])
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("pin", [True, "backend"], ids=["row", "backend"])
+@pytest.mark.parametrize("d", [256, 128])
+def test_nonuniform_block_scales(d, pin):
+    """Q / K / V / dO block scales spread over 2^[-4, 4] (``_spread_block_scales``).  A kernel that reads V's along-S (forward)
+    scales for dP, or any scale from the wrong axis, is exact under one scale per tensor and fails here."""
+    _run(d=d, hq=4, hkv=2, sq=512, skv=512, causal=True, scale_spread=4, pin=pin)
 
 
 @pytest.mark.L0

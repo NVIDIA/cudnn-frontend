@@ -1,0 +1,83 @@
+{
+  "inputs": {
+    "d_final": {
+      "dtype": "torch.bfloat16",
+      "sha256": "800cf2d074e00f1c8988837f15b2eb71d97b93a31109506ad9fb92cefa03b733",
+      "shape": [
+        4,
+        16,
+        3
+      ]
+    },
+    "dy": {
+      "dtype": "torch.bfloat16",
+      "sha256": "2c1a85da25ff6ac0bc8a0499a71b3b0c1636efe9ff5dfbd8251c3086e7fdb1ba",
+      "shape": [
+        1,
+        5,
+        16
+      ]
+    },
+    "initial": {
+      "dtype": "torch.bfloat16",
+      "sha256": "e4638d28365be6105111ca87be233ae620fc89a9047904d3cd513cf46b7fb578",
+      "shape": [
+        4,
+        16,
+        3
+      ]
+    },
+    "weight": {
+      "dtype": "torch.bfloat16",
+      "sha256": "13a9de5ef9b8516b5423dd7590863580ed9edf28acca5f2c4a6dce211002b8f4",
+      "shape": [
+        16,
+        4
+      ]
+    },
+    "x": {
+      "dtype": "torch.bfloat16",
+      "sha256": "d0e903f760beb25b93c2036cdfea6e8c87a806638312bc3e47b78f8172051371",
+      "shape": [
+        1,
+        5,
+        16
+      ]
+    }
+  },
+  "outputs": {
+    "final": {
+      "dtype": "torch.bfloat16",
+      "sha256": "61671a99c4c655dea6cf756822e88984da4c31fb426c20138064405ae4d33e7f",
+      "shape": [
+        4,
+        16,
+        3
+      ]
+    },
+    "output": {
+      "dtype": "torch.bfloat16",
+      "sha256": "be5451235f9f1d0026bfe048b054abc53093782ee87fecd304d11a4b357dbf21",
+      "shape": [
+        1,
+        5,
+        16
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13050,
+    "cudnn": 93000,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA H100 NVL",
+    "sm": [
+      9,
+      0
+    ],
+    "sm_count": 132,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}

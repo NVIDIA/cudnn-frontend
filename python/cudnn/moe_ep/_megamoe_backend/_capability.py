@@ -13,17 +13,19 @@ from __future__ import annotations
 
 import torch
 
-from .._config import ResolvedMoeEpConfig
+from .._config import MoeEpFc1WeightLayout, ResolvedMoeEpConfig
+from .._tuning import MoeEpTuningConfig
 from .._contracts import _ForwardCall
 from .._types import BlockScaledTensor, MoeFormat
+from .mxfp8._arch import inference_architecture_for
 
 # The vendored routing metadata record (``TokenSrcMetadata``) stores the
 # source token index in 16 bits; its communication component rejects larger
 # per-rank token capacities when the kernel is constructed.
 _MAX_TOKENS_PER_RANK = 1 << 16
 # The same record packs the source rank into 8 bits without masking, so a
-# larger expert-parallel group would silently misroute; nothing in the vendored
-# training path checks this bound.
+# larger expert-parallel group would silently misroute. Repeat the vendored
+# router's bound here before workspace allocation and runtime collectives.
 _MAX_EP_SIZE = 1 << 8
 # The vendored FC2 bulk-store epilogue checks these only when the kernel is
 # compiled (after workspace allocation): bulk stores need whole FC2 CTA tiles
@@ -35,11 +37,11 @@ _FC2_BULK_EPI_WARPS_MAX_STAGES = {MoeFormat.BF16: 4, MoeFormat.MXFP8: 2}
 _FC2_BULK_DISPATCH_MAX_STAGES = 8
 
 
-def _validate_operand(name, tensor) -> None:
+def _validate_operand(name, tensor, operand_format: MoeFormat) -> None:
     if isinstance(tensor, BlockScaledTensor):
-        if tensor.format is MoeFormat.MXFP8:
+        if tensor.format is operand_format:
             return
-        raise NotImplementedError("MoeEp training MegaMoE supports only MXFP8 BlockScaledTensor " f"inputs; {name} has format={tensor.format.value!r}")
+        raise NotImplementedError(f"MoeEp MegaMoE requires {name}.format={operand_format.value!r}, got {tensor.format.value!r}")
     if tensor.dtype not in {
         torch.bfloat16,
         torch.float16,
@@ -48,13 +50,11 @@ def _validate_operand(name, tensor) -> None:
         raise NotImplementedError(f"MoeEp MegaMoE {name} staging supports BF16, FP16, " f"or FP32 plain tensors, got {tensor.dtype}")
 
 
-def _validate_device(device: torch.device) -> None:
+def _validate_inference_device(device: torch.device, *, batch_invariant: bool = False) -> None:
     if device.type != "cuda":
         raise NotImplementedError(f"MoeEp MegaMoE backend requires a CUDA device, got {device}")
 
-    major, minor = torch.cuda.get_device_capability(device)
-    if (major, minor) != (10, 7):
-        raise NotImplementedError("MoeEp MegaMoE backend requires Rubin SM107 " "(compute capability 10.7); " f"found compute capability {major}.{minor}")
+    inference_architecture_for(torch.cuda.get_device_capability(device), batch_invariant=batch_invariant)
 
 
 def _is_cuda_stream_capturing(device: torch.device) -> bool:
@@ -62,6 +62,31 @@ def _is_cuda_stream_capturing(device: torch.device) -> bool:
 
     with torch.cuda.device(device):
         return torch.cuda.is_current_stream_capturing()
+
+
+def _validate_bi_forward(config: ResolvedMoeEpConfig) -> None:
+    public = config.public_config
+    model, data = public.model, public.data_path
+    if data.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_THEN_UP:
+        raise ValueError("BF16 and FP4-weight or A16 forward require logical GATE_THEN_UP weights")
+    if public.parallel.physical_recv_pool_rows is not None:
+        raise NotImplementedError("This batch-invariant forward requires the automatic full receive pool")
+    if (public.parallel.token_padding_size, public.parallel.sf_padding_size) != (128, 128):
+        raise NotImplementedError("This batch-invariant forward requires default padding")
+    if public.inference_tuning != MoeEpTuningConfig() or public.training_forward_tuning != MoeEpTuningConfig():
+        raise NotImplementedError("This batch-invariant forward supports only the default forward tuning")
+    if data._activation_format is MoeFormat.BF16:
+        h, i = 32, 64
+        if data.operand_format is not MoeFormat.BF16 and config.topology.ep_size > 32:
+            raise NotImplementedError("W4A16 and W8A16 require at most 32 ranks")
+        if data.operand_format._is_mxfp8 and not data.apply_topk_in_fc1:
+            raise ValueError("W8A16 requires apply_topk_in_fc1=True")
+    elif data.operand_format is MoeFormat.NVFP4:
+        h = i = 64
+    else:
+        h = i = 128
+    if model.hidden_size % h or model.intermediate_size % i:
+        raise ValueError(f"hidden_size and intermediate_size must be divisible by {h} and {i}, respectively")
 
 
 def validate_config(config: ResolvedMoeEpConfig) -> None:
@@ -72,7 +97,7 @@ def validate_config(config: ResolvedMoeEpConfig) -> None:
     data_path = config.public_config.data_path
     if config.topology.ep_size > _MAX_EP_SIZE:
         raise NotImplementedError(
-            "MoeEp SM107 MXFP8 routing metadata stores the source rank in 8 bits; "
+            "MoeEp MegaMoE routing metadata stores the source rank in 8 bits; "
             f"the expert-parallel size must be <= {_MAX_EP_SIZE}, got {config.topology.ep_size}"
         )
     if data_path.output_format is not MoeFormat.BF16:
@@ -86,24 +111,49 @@ def validate_config(config: ResolvedMoeEpConfig) -> None:
     if parallel.max_tokens_per_rank is None:
         raise NotImplementedError("MoeEp MegaMoE backend requires an explicit max_tokens_per_rank")
     if parallel.max_tokens_per_rank == 0:
-        raise NotImplementedError("MoeEp SM107 MXFP8 execution requires " "max_tokens_per_rank to be positive")
+        raise NotImplementedError("MoeEp MegaMoE requires max_tokens_per_rank to be positive")
     if parallel.max_tokens_per_rank > _MAX_TOKENS_PER_RANK:
         raise NotImplementedError(
-            "MoeEp SM107 MXFP8 routing metadata stores the source token index in 16 bits; "
+            "MoeEp MegaMoE routing metadata stores the source token index in 16 bits; "
             f"max_tokens_per_rank must be <= {_MAX_TOKENS_PER_RANK}, got {parallel.max_tokens_per_rank}"
         )
+    if not data_path._uses_mxfp8_training_kernel:
+        if model.top_k > 32:
+            raise NotImplementedError("MoeEp MegaMoE requires top_k <= 32")
+        _validate_bi_forward(config)
+        return
     if model.hidden_size % 128:
-        raise NotImplementedError("MoeEp SM107 MXFP8 kernel currently requires hidden_size " f"to be divisible by 128, got {model.hidden_size}")
+        raise NotImplementedError("MoeEp MegaMoE MXFP8 kernel currently requires hidden_size " f"to be divisible by 128, got {model.hidden_size}")
     if model.intermediate_size % 256:
-        raise NotImplementedError("MoeEp SM107 MXFP8 kernel currently requires intermediate_size " f"to be divisible by 256, got {model.intermediate_size}")
+        raise NotImplementedError("MoeEp MegaMoE MXFP8 kernel currently requires intermediate_size " f"to be divisible by 256, got {model.intermediate_size}")
     if model.top_k > 32:
-        raise NotImplementedError("MoeEp SM107 MXFP8 dispatch currently requires top_k <= 32")
+        raise NotImplementedError("MoeEp MegaMoE MXFP8 dispatch currently requires top_k <= 32")
     if not data_path.apply_topk_in_fc1:
-        raise NotImplementedError("MoeEp Rubin training MegaMoE requires apply_topk_in_fc1=True")
+        raise NotImplementedError("MoeEp MegaMoE requires apply_topk_in_fc1=True")
+    if config.public_config.batch_invariant:
+        if data_path.combine_format is not MoeFormat.BF16:
+            raise NotImplementedError("batch_invariant requires combine_format='bf16'")
+        if (parallel.token_padding_size, parallel.sf_padding_size) != (128, 128):
+            raise NotImplementedError("batch_invariant requires token_padding_size=128 and sf_padding_size=128")
+        capacity = config.receive_capacity
+        if min(capacity.inference_logical_route_capacity, capacity.training_logical_route_capacity) < capacity.raw_route_count:
+            raise ValueError("batch_invariant requires physical_recv_pool_rows sufficient for every route; use None for the full receive pool")
     for name, tuning in (
         ("inference_tuning", config.public_config.inference_tuning),
         ("training_forward_tuning", config.public_config.training_forward_tuning),
     ):
+        if config.public_config.batch_invariant:
+            for knob, expected in (
+                ("scheduling", "static"),
+                ("mixed_cga", False),
+                ("fc2_bulk_store", "off"),
+                ("token_back_mode", "epi_warps"),
+                ("token_in_flag_batch", 1),
+            ):
+                if getattr(tuning, knob) != expected:
+                    raise NotImplementedError(f"batch_invariant requires {name}.{knob}={expected!r}")
+            if tuning.epi_flag_batch not in ((1, 1), (4, 2)):
+                raise NotImplementedError(f"batch_invariant requires {name}.epi_flag_batch=(1, 1) or (4, 2)")
         if tuning.fc2_bulk_store == "off":
             continue
         if model.hidden_size % _FC2_BULK_HIDDEN_MULTIPLE:
@@ -121,21 +171,48 @@ def validate_config(config: ResolvedMoeEpConfig) -> None:
             )
 
 
+def validate_training_config(config: ResolvedMoeEpConfig) -> None:
+    """Reject rank-deduplication capacities outside the packed route format."""
+    padded_rows = config.receive_capacity.training_required_padded_rows
+    if config.public_config.training_backward_tuning._effective_input_dedup_mode == "rank" and padded_rows >= 1 << 22:
+        raise NotImplementedError(f"MoeEp training backward rank input deduplication requires padded receive capacity < 2**22 rows, got {padded_rows}")
+
+
 def validate_request(
     config: ResolvedMoeEpConfig,
     request: _ForwardCall,
 ) -> None:
     """Reject valid requests outside the current MegaMoE input/device family."""
 
-    del config
+    data = config.public_config.data_path
+    if not data._uses_mxfp8_training_kernel:
+        for tensor in (request.activation, request.fc1_weight, request.fc2_weight):
+            if isinstance(tensor, BlockScaledTensor) and (tensor.data.is_neg() or tensor.scale.is_neg()):
+                raise ValueError("block-scaled payloads and scales must not be negative views")
+        for name, weight in (("fc1_weight", request.fc1_weight), ("fc2_weight", request.fc2_weight)):
+            if data.operand_format is MoeFormat.BF16:
+                if not isinstance(weight, torch.Tensor) or weight.dtype is not torch.bfloat16:
+                    raise TypeError(f"{name} must be a BF16 tensor")
+            elif not isinstance(weight, BlockScaledTensor) or weight.format is not data.operand_format:
+                raise TypeError(f"{name} must be a {data.operand_format.value} BlockScaledTensor")
+        if isinstance(request.activation, BlockScaledTensor):
+            if request.activation.format is not data._activation_format:
+                raise ValueError("activation format must match the configured activation_format")
+        elif request.activation.dtype is not torch.bfloat16:
+            raise TypeError("plain activation must be a BF16 tensor for this batch-invariant forward")
+        _validate_inference_device(request.device, batch_invariant=True)
+        if data._activation_format is MoeFormat.MXFP4 and torch.cuda.get_device_capability(request.device) != (10, 7):
+            raise NotImplementedError("MXFP4 activations require SM107")
+        return
+
     for name, tensor in (
         ("activation", request.activation),
         ("fc1_weight", request.fc1_weight),
         ("fc2_weight", request.fc2_weight),
     ):
-        _validate_operand(name, tensor)
+        _validate_operand(name, tensor, config.public_config.data_path.operand_format)
 
-    _validate_device(request.device)
+    _validate_inference_device(request.device, batch_invariant=config.public_config.batch_invariant)
 
 
 __all__ = [
