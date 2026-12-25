@@ -7,7 +7,13 @@ import importlib
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .api import SimplifiedSparseAttentionMetadata, dense_indexer_kl_forward, simplified_sparse_attention_forward, simplified_sparse_attention_reserve
+    from .api import (
+        SimplifiedSparseAttentionMetadata,
+        dense_indexer_kl_forward,
+        simplified_sparse_attention_forward,
+        simplified_sparse_attention_reserve,
+        simplified_sparse_attention_selected_forward,
+    )
     from .jax_api import simplified_sparse_attention_forward_jax
 
 __all__ = [
@@ -15,6 +21,7 @@ __all__ = [
     "dense_indexer_kl_forward",
     "simplified_sparse_attention_forward",
     "simplified_sparse_attention_reserve",
+    "simplified_sparse_attention_selected_forward",
     "simplified_sparse_attention_forward_jax",
 ]
 
