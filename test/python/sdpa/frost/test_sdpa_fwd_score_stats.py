@@ -195,7 +195,7 @@ def test_adapter_signatures_append_the_score_kwargs():
     # ... followed by the resident-block operands of the Rubin small tiles (sample_bias / sample_kv_mask) and their knobs,
     # then the in-launch reduction of a split (cluster_reduce), then the batch-invariant classes' switch, then the FP8 K/V
     # output rescale (o_scale), then the key mask and the NVFP4 / per-key K/V scale switches, then the device-chosen THD
-    # split count (split_kv_runtime).
+    # split count (split_kv_runtime), then the SM90 dense override bound (dense_bounded).
     j = list(ctor).index("sample_score_max")
     assert list(ctor)[j:] == [
         "sample_score_max",
@@ -218,6 +218,7 @@ def test_adapter_signatures_append_the_score_kwargs():
         "nvfp4_v_sf_swizzled",
         "kv_scale_th",
         "split_kv_runtime",
+        "dense_bounded",
     ], list(ctor)[j:]
     assert ctor["sample_score_max"].default is None and ctor["sample_score_sum_exp"].default is None
     ex = inspect.signature(SdpaFwdDslSm100.execute).parameters
