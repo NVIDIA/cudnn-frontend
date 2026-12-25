@@ -7,6 +7,7 @@ import itertools
 import pytest
 
 from cudnn.sdpa.fwd.config_sm80 import int32_bounds_overflow
+from cudnn.sdpa.native_sm80 import SM80_ROW_PARTS
 from frost_test_utils import _SM, requires_dsl
 
 _I32_MIN, _I32_MAX = -(2**31), 2**31 - 1
@@ -16,7 +17,7 @@ def _kernel_terms(s_q, s_kv, g, tile_m, tile_n, *, causal, swa, bottom_right, ba
     """Every Int32 intermediate the SM80 forward kernels form at the first and last query tiles, over the extreme per-batch lengths."""
     q_row_base = (-(-s_q * g // tile_m) - 1) * tile_m
     q_last = (q_row_base + tile_m - 1) // g
-    terms = [q_row_base + tile_m - 1, s_kv + tile_n - 1]
+    terms = [q_row_base + tile_m - 1, s_q * g, s_q * g + tile_m - 1, s_kv + tile_n - 1]
     for br_base in (s_kv, -s_q) if bottom_right else (0,):
         if causal:
             terms += [br_base + band_right, q_last + 1 + br_base + band_right + tile_n - 1]
@@ -36,7 +37,7 @@ def _declines(s_q, s_kv, g, tile_m, tile_n, *, causal, swa, bottom_right, band_r
 def test_admitted_graphs_keep_every_kernel_bound_in_int32():
     near_max = (_I32_MAX - 200, _I32_MAX - 191, _I32_MAX - 190, _I32_MAX - 64, _I32_MAX - 63, _I32_MAX - 47, _I32_MAX)
     grid = itertools.product(
-        (1, 65, 128, 129, 2**20, 2**30, _I32_MAX),
+        (1, 65, 128, 129, 2**20, 2**28 - 16, 2**28 - 15, 2**28 - 1, 2**28, 2**28 + 1, 2**30, _I32_MAX),
         (1, 4096, 2**30, *near_max),
         (1, 8),
         ((128, 64), (64, 32), (32, 16), (128, 128)),
@@ -66,8 +67,18 @@ def test_bottom_right_causal_declines_exactly_where_its_bound_wraps():
 
 
 @pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_packed_rows_decline_exactly_where_the_store_bound_wraps():
+    kw = dict(causal=False, swa=False, bottom_right=False, band_right=0, window=0)
+    last_ok = next(s for s in range(2**28, 0, -1) if not _declines(s, 1, 8, 128, 64, **kw))
+    assert max(_kernel_terms(last_ok, 1, 8, 128, 64, **kw)) <= _I32_MAX
+    assert max(_kernel_terms(last_ok + 1, 1, 8, 128, 64, **kw)) > _I32_MAX
+    assert _declines(2**28, 1, 8, 128, 64, **kw)
+
+
+@pytest.mark.L0
 @requires_dsl
-@pytest.mark.skipif(_SM not in (80, 86, 87, 89), reason="requires the SM80 forward adapter's parts")
+@pytest.mark.skipif(_SM not in {10 * a + b for a, b in SM80_ROW_PARTS}, reason="requires the SM80 forward adapter's parts")
 @pytest.mark.parametrize("bottom_right", [False, True])
 def test_paged_live_kv_near_int32_declines_bottom_right_causal(bottom_right):
     import torch
