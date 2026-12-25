@@ -22,16 +22,10 @@ __all__ = [
 ]
 
 
-_runtime_checked = False
-
-
 def _check_runtime(*, allow_capture=False):
-    global _runtime_checked
-    if not _runtime_checked:
-        error = cutedsl_requirement_error("simplified_sparse_attention", floor=(4, 8, 0))
-        if error:
-            raise ImportError(error)
-        _runtime_checked = True
+    error = cutedsl_requirement_error("simplified_sparse_attention", floor=(4, 8, 0))
+    if error:
+        raise ImportError(error)
     if not allow_capture and torch.cuda.is_current_stream_capturing():
         raise NotImplementedError("simplified_sparse_attention_forward does not support external CUDA graph capture.")
 
@@ -59,6 +53,9 @@ def simplified_sparse_attention_forward(query, key, value, q_idx, k_idx, metadat
     return TupleDict(output=output, indexer_loss=loss)
 
 
+_selected_runtime_checked = False
+
+
 def simplified_sparse_attention_selected_forward(query, key, value, indices, lengths, *, out=None, lse=None):
     """Return BF16 ``output`` and FP32 natural-log ``lse`` of attention over selected keys.
 
@@ -77,7 +74,10 @@ def simplified_sparse_attention_selected_forward(query, key, value, indices, len
     """
     from .cutedsl.backend import selected_forward
 
-    _check_runtime(allow_capture=True)
+    global _selected_runtime_checked
+    if not _selected_runtime_checked:
+        _check_runtime(allow_capture=True)
+        _selected_runtime_checked = True
     if query.is_cuda and query.device.index != torch.cuda.current_device():
         with torch.cuda.device(query.device):
             output, lse = selected_forward(query, key, value, indices, lengths, out=out, lse=lse)

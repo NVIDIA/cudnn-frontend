@@ -12778,7 +12778,7 @@ independent FP32 reference.
 | Check | Shapes / variation | Result |
 | --- | --- | --- |
 | Replay | 19 rows, 4,096-token interleaved K/V cache, ragged lengths including 1, top-k−1 and top-k; fresh allocations and concurrent GPU work; input mutation check | Pass, all 9 routes |
-| Scheduling boundary | 2 × SMs + 1 rows (297 on B200); Hq16/top-k2048, Hq32/top-k512, Hq96/top-k2048 | Pass |
+| Scheduling boundary | 2 × SMs + 1 rows (297 on B200); Hq16/top-k2048, Hq32/top-k512, Hq96/top-k2048; first, middle and last rows also match their single-row runs | Pass |
 | Batch changes | 23-row target with 9-row neighbors; insertion, reordering, duplication, changed neighbor, each of four rows alone, and the selected keys relocated inside a larger cache with shifted indices | Pass, all 9 routes |
 | Golden | 5 rows, 1,024-token cache | Recorded after replay and reference passed; strict check passes |
 
@@ -12796,7 +12796,9 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_gold
 ```
 
 The strict B200 run passed **33 of 33** cases (24 suite cases plus 9 goldens),
-with 0 failed and 0 skipped. In the same strict mode, the whole
+with 0 failed and 0 skipped. After the review fixes (output-overlap,
+capture-order and NaN-poisoned graph checks, isolated rows at the scheduling
+boundary), the same strict run at `37fb30e186` passed **35 of 35**. In the same strict mode, the whole
 `simplified_sparse_attention/cutedsl` L0 directory reported 7 failures at this
 revision and the same 7 at its develop base `7c0247316b`. Those are
 golden-missing failures for this runtime: four dense-indexer goldens and the
