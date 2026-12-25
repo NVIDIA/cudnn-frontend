@@ -392,7 +392,10 @@ envelope, random hold-out); develop led none of them (mean regret 116%):
   mixed (up to 1.98x) -> TRAIL. Over the 386-case 2026-10-09 d64/d128 set the mean regret is 1.8%
   (develop placement 179.5%), with no lead slower than 1.03x warm or cold.
 - ``s_q == 1`` keeps the backend on DENSE caches (d64/d128/d256/d512 1.6-25x; d192 mixed; the d256 cells ran the
-  prefill body, before the Rubin decode tile) -- the PAGED d256 decode-tile band below is the exception.
+  prefill body, before the Rubin decode tile) -- the PAGED d256 decode-tile band below is the exception, and so is
+  d512 / MLA-absorbed D576 x 512 GQA / MQA now that the row packs the group (study sm107_d512_dense_q1_20261225, Rubin GR100,
+  cuDNN 9.30.0.32, attention_inference generation graph: nightly MQA rows 0.10-0.44 of eng8; seeded 40-cell holdout over fresh
+  head pairs, b 1-128, KV 1k-131k, 20% f16, scored once: geomean 0.428, worst 1.199, 95% at or below the backend).
 New mean regret 3.2%, no lead slower than 1.03x warm or cold. The board's timing is noisy for the
 first arm measured (FROST), which biases these ratios against FROST. The per-tensor FP8
 Rubin row has its own arm ("SM107 per-tensor FP8 row" below).
@@ -546,7 +549,10 @@ cache or a 128 / 512-key window with a sink; 140 holdout cells at fresh head pai
 whole, the full cache LEADs (holdout 0.102, worst 0.284) and a window with a sink LEADs from b * h_kv * keys >= 3208 (0.332, worst
 0.698); the vr200 run-561 mimo rows move to 0.094 of the nightly default (10 rows, worst 0.316). Unpacked groups and S_q 1 keep
 the rules above (the backend builds no S_q 1 plan here, so FROST runs those anyway). FROST's O against the backend's: relative
-RMS <= 0.034, no NaN.
+RMS <= 0.034, no NaN. Over E4M3 page pools (``_fp8_paged_decode``, BF16 or E4M3 O) the full-cache verdict carries over (study
+sm107_fp8_d192_paged_mtp_20261225, Rubin GR100, cuDNN 9.30.0.32: vr200 run-710 mimo rows 0.03-0.09 of eng18; seeded 36-cell
+holdout, b 1-128, KV 1k-131k, pages 16-64, uneven lengths, scored once: 33 changed, geomean 0.195, worst 1.240). A window
+with a sink keeps the backend there: the dense tokens floor lost up to 1.36x on a 48-cell holdout (~20 us launches).
 
 Dense d64 decode / MTP with a sink and no window (gpt-oss): s_q 2-4 LEAD; s_q == 1 LEAD from 32 KV units (b * h_kv). 2026-11-12,
 208-SM, cuDNN 9.30.0.4, the attention_inference generation graph, back-to-back GPU time; 180 train cells (b 1-128, 64/8, 32/4,
@@ -1799,6 +1805,8 @@ def _place_sm107_f16(caps: Capabilities, facts, key=None) -> str:
         flavor = _selected_d_shape(caps, facts)
         if 2 <= facts.s_q <= DECODE_SHAPED_MAX_S_Q:
             return LEAD  # d192-d512 0.04-0.75 of the backend; d64/d128 on the decode tile 0.02-0.93 (144 cases)
+        elif facts.s_q == 1 and _sm107_d512_dense_q1(facts):
+            return LEAD
         elif facts.s_q > DECODE_SHAPED_MAX_S_Q:
             if flavor == (512, 512):
                 return LEAD  # d512 and its d320-d448 envelope: 0.08-0.67
@@ -1841,6 +1849,21 @@ def _place_sm107_f16(caps: Capabilities, facts, key=None) -> str:
     if _sm107_paged_gqa_prefill(facts):
         return LEAD
     return TRAIL
+
+
+def _sm107_d512_dense_q1(facts) -> bool:
+    """Study sm107_d512_dense_q1_20261225 (module docstring): one dense half query row at d512 or MLA-absorbed D576 x 512 packs
+    the GQA group into the decode tile; MHA, the d320-d448 envelope and a top-left diagonal were not measured."""
+    return (
+        (facts.d_qk, facts.d_v) in ((512, 512), (576, 512))
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
+        and facts.window_left is None
+        and not facts.right_band_widening
+        and (facts.bottom_right or not facts.causal)
+        and bool(facts.h_kv)
+        and facts.h_q % facts.h_kv == 0
+        and facts.h_q > facts.h_kv
+    )
 
 
 def _place_sm107_mxfp8(caps: Capabilities, facts) -> str:
@@ -2132,11 +2155,15 @@ def _sm107_fp8_paged_decode_leads(caps: Capabilities, facts) -> bool:
 def _sm107_fp8_d192_decode_gap(caps: Capabilities, facts) -> Optional[str]:
     """Study sm107_fp8_d192_decode_20261118 (module docstring, "SM107 per-tensor FP8 row"): LEAD for the cc 10.7 dense d192 x 128
     verify / MTP graphs (S_q 2-16) whose GQA group the row packs whole, with the full cache or with a window and a sink past a
-    tokens floor; None for every other graph (the rules below decide those, as before). The unpacked classes did not ship (one
+    tokens floor, and for the full-cache graphs over E4M3 page pools (``_fp8_paged_decode``, half O allowed; study
+    sm107_fp8_d192_paged_mtp_20261225); None for every other graph (the rules below decide those, as before). The unpacked classes did not ship (one
     vacuous holdout, one with no feasible rule); at S_q 1 the backend builds no plan, so FROST runs either way."""
-    if facts.device_cc != (10, 7) or facts.thd or facts.has_paged_kv or facts.padded or facts.o_block_scale or facts.has_epilogue_gate:
+    if facts.device_cc != (10, 7) or facts.thd or facts.o_block_scale or facts.has_epilogue_gate:
         return None
-    if (facts.d_qk, facts.d_v) != (192, 128) or facts.dtype != cudnn.data_type.FP8_E4M3 or facts.dtype_o != cudnn.data_type.FP8_E4M3:
+    paged = facts.has_paged_kv or facts.padded
+    if paged and not (facts.has_paged_kv and _fp8_paged_decode(facts, sink=True, half_o=True)):
+        return None
+    if (facts.d_qk, facts.d_v) != (192, 128) or facts.dtype != cudnn.data_type.FP8_E4M3 or (facts.dtype_o != cudnn.data_type.FP8_E4M3 and not paged):
         return None
     if not facts.h_kv or facts.h_q % facts.h_kv or facts.right_band_widening:
         return None
@@ -2150,6 +2177,8 @@ def _sm107_fp8_d192_decode_gap(caps: Capabilities, facts) -> Optional[str]:
     if _pack_gqa_group(caps, facts, 128, _pack_gqa_eligible(caps, facts, 128)) != group:
         return None
     window = facts.window_left is not None
+    if paged and (window or facts.has_sink):
+        return None  # the dense tokens floor did not transfer: window + sink lost up to 1.36x at 16k-33k tokens
     if not window and not facts.has_sink:
         return LEAD  # holdout 0.102 (worst 0.284); vr200 run-561 mimo full rows 0.03-0.14
     if window and facts.has_sink:
