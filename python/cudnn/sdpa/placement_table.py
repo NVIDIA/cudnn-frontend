@@ -393,8 +393,9 @@ def _sm80_dense_split(row: str, facts) -> bool:
 
 def _sm80_small_grid(row: str, facts) -> bool:
     """A100 paged single-row GQA decode that the SM80 engines split to fill two CTAs per SM (``heuristics.sm80_small_grid``): a
-    launch of at most eight units, a different regime from the model-split grids beside it, so it keys apart."""
-    if row != "sdpa_fwd_prefill_sm80" or not facts.has_paged_kv or facts.s_q != 1 or facts.h_q == facts.h_kv:
+    launch of at most eight units, a different regime from the model-split grids beside it, so it keys apart. bf16 only: the study timed
+    no f16, and f16 keeps `gqa`, whose entries it borrows through its qualified transfer."""
+    if row != "sdpa_fwd_prefill_sm80" or facts.dtype != cudnn.data_type.BFLOAT16 or not facts.has_paged_kv or facts.s_q != 1 or facts.h_q == facts.h_kv:
         return False
     from cudnn.sdpa.fwd import heuristics
 
