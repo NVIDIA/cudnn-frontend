@@ -113,7 +113,7 @@ from ..common.state_io import (
 from ..common.tail import gate_body
 from ..common.piece_chain import ANCHOR_HI, fp32_row_address
 from ..common.host import get_dtype, family_slots
-from ..common.residual import residual_operand
+from ..common.residual import gdn_residual_operand
 
 RCP_LN2 = 1.4426950408889634  # 1/ln(2): natural-log gates -> the kernel's log2 domain
 from cudnn.frost.tile_dsl.barrier import (
@@ -1088,7 +1088,7 @@ def chain_warp_group(
                                     k_state_word = fp32_to_fp16(s0, s1, dtype=cfg.io_dtype)
                                     v_frag[half][j] = sub_f16x2(v_frag[half][j], k_state_word, cfg.io_dtype)
                                 else:
-                                    v_frag[half][j] = residual_operand(v_frag[half][j], s0, s1, dtype=cfg.io_dtype)
+                                    v_frag[half][j] = gdn_residual_operand(v_frag[half][j], s0, s1, dtype=cfg.io_dtype)
                             else:
                                 # chain M: V = 0, cumprod_vals hold -cumprod
                                 v_frag[half][j] = fp32_to_fp16(s0, s1, dtype=cfg.io_dtype)

@@ -17,51 +17,57 @@ if requirement_error:
 pytestmark = [pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 
 
-def cancellation_inputs(dim_k, dim_v, active, *, tokens=33, num_householder=1):
-    """Exactly representable inputs whose FP32 state projection is a BF16 midpoint.
+def cancellation_inputs(dim_k, dim_v, active, *, tokens=33, num_householder=1, dtype=torch.bfloat16):
+    """Exactly representable inputs whose FP32 state projection is a 16-bit midpoint.
 
-    With unit decay, ``P = k @ state = 1 + 1/256`` rounds to BF16 1.  Subtracting
-    that rounded projection from ``V = 1`` loses the residual; subtracting in FP32
-    retains ``V - P = -1/256``.  At ``beta = 1/2`` the state correction is
-    ``-1/512`` in the first key row and ``-1/131072`` in the second.
+    With unit decay, ``P = k @ state = 1 + half_ulp`` (``1/256`` for BF16,
+    ``1/2048`` for FP16) rounds to 1 in ``dtype``.  Subtracting that rounded
+    projection from ``V = 1`` gives 0; subtracting in FP32 retains
+    ``V - P = -half_ulp``.  At ``beta = 1/2`` the FP32-residual state correction
+    is ``-half_ulp / 2`` in the first key row and ``-half_ulp**2 / 2`` in the
+    second.
     """
-    q = torch.zeros(tokens, 1, dim_k, dtype=torch.bfloat16, device="cuda")
+    half_ulp = 1 / 256 if dtype == torch.bfloat16 else 1 / 2048
+    q = torch.zeros(tokens, 1, dim_k, dtype=dtype, device="cuda")
     q[..., 0] = 1
     updates = tokens * num_householder
-    k = torch.zeros(updates, 1, dim_k, dtype=torch.bfloat16, device="cuda")
-    k[active, :, 0], k[active, :, 1] = 1, 1 / 256
-    v = torch.zeros(updates, 1, dim_v, dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros(updates, 1, dim_k, dtype=dtype, device="cuda")
+    k[active, :, 0], k[active, :, 1] = 1, half_ulp
+    v = torch.zeros(updates, 1, dim_v, dtype=dtype, device="cuda")
     v[active] = 1
     gate = torch.zeros(tokens, 1, dtype=torch.float32, device="cuda")
-    beta = torch.full((updates, 1), 0.5, dtype=torch.bfloat16, device="cuda")
+    beta = torch.full((updates, 1), 0.5, dtype=dtype, device="cuda")
     cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
     seed = torch.zeros(1, 1, dim_v, dim_k, device="cuda")
     seed[..., :2] = 1
     expected = seed.double().clone()
-    expected[..., 0] -= 1 / 512
-    expected[..., 1] -= 1 / 131072
+    if dtype == torch.bfloat16:
+        expected[..., 0] -= half_ulp / 2
+        expected[..., 1] -= (half_ulp * half_ulp) / 2
     return (q, k, v, gate, beta, cu), seed, expected
 
 
-def summary_cancellation_inputs(dim_k, dim_v, active, *, tokens=97, num_householder=1):
+def summary_cancellation_inputs(dim_k, dim_v, active, *, tokens=97, num_householder=1, dtype=torch.bfloat16):
     """Build the midpoint projection in one chunk and consume it in the next."""
+    half_ulp = 1 / 256 if dtype == torch.bfloat16 else 1 / 2048
     projected = active + 64
-    q = torch.zeros(tokens, 1, dim_k, dtype=torch.bfloat16, device="cuda")
+    q = torch.zeros(tokens, 1, dim_k, dtype=dtype, device="cuda")
     updates = tokens * num_householder
-    k = torch.zeros(updates, 1, dim_k, dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros(updates, 1, dim_k, dtype=dtype, device="cuda")
     k[active, :, :2] = 1
-    k[projected, :, 0], k[projected, :, 1] = 1, 1 / 256
-    v = torch.zeros(updates, 1, dim_v, dtype=torch.bfloat16, device="cuda")
+    k[projected, :, 0], k[projected, :, 1] = 1, half_ulp
+    v = torch.zeros(updates, 1, dim_v, dtype=dtype, device="cuda")
     v[active], v[projected] = 1, 1
     gate = torch.zeros(tokens, 1, dtype=torch.float32, device="cuda")
-    beta = torch.zeros(updates, 1, dtype=torch.bfloat16, device="cuda")
+    beta = torch.zeros(updates, 1, dtype=dtype, device="cuda")
     beta[active], beta[projected] = 1, 0.5
     cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
     seed = torch.zeros(1, 1, dim_v, dim_k, device="cuda")
     expected = seed.double().clone()
     expected[..., :2] = 1
-    expected[..., 0] -= 1 / 512
-    expected[..., 1] -= 1 / 131072
+    if dtype == torch.bfloat16:
+        expected[..., 0] -= half_ulp / 2
+        expected[..., 1] -= (half_ulp * half_ulp) / 2
     return (q, k, v, gate, beta, cu), seed, expected
 
 
@@ -197,3 +203,71 @@ def test_gdp_call_invariant_seeded_summary_matches_prefix():
     )
     assert torch.equal(o_long[:short_tokens].view(torch.uint16), o_short.view(torch.uint16))
     assert torch.all(o_long[8192] == 1.0)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("path", ["forward", "summary"])
+def test_fp16_midpoint_retains_packed_residual_gdn(path):
+    """GDN FP16 forward and summary retain packed subtraction at the 1 + 1/2048 midpoint."""
+    inputs = summary_cancellation_inputs if path == "summary" else cancellation_inputs
+    args, seed, expected = inputs(64, 64, 0, dtype=torch.float16)
+    if path == "forward":
+        _, actual = gated_delta_net(*args, initial_state=seed, output_final_state=True, batch_invariant=True, plan_name="gdn_frost")
+    else:
+        actual, _ = gated_delta_net_summary(*args[1:], initial_state=seed, batch_invariant=True, plan_name="gdn_summary_frost")
+    torch.testing.assert_close(actual, expected.float(), rtol=0, atol=0)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("checkpoint", [0, 64], ids=["recompute", "saved"])
+def test_fp16_midpoint_retains_packed_residual_gdn_backward(checkpoint):
+    """GDN FP16 backward retains packed residual regeneration at the 1 + 1/2048 midpoint."""
+    args, seed, expected = cancellation_inputs(64, 64, 16, tokens=65, dtype=torch.float16)
+    leaves = [value.detach().clone().requires_grad_() for value in args[:-1]]
+    _, final_state = gated_delta_net(
+        *leaves,
+        args[-1],
+        initial_state=seed,
+        output_final_state=True,
+        batch_invariant=True,
+        checkpoint_every_n_tokens=checkpoint,
+        plan_name="gdn_frost",
+    )
+    torch.testing.assert_close(final_state, expected.float(), rtol=0, atol=0)
+    (d_beta,) = torch.autograd.grad(final_state[0, 0, 0, 0], (leaves[4],))
+    assert torch.count_nonzero(d_beta) == 0
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("transition", [False, True], ids=["state-only", "transition"])
+def test_fp16_midpoint_retains_packed_residual_gdp_summary(transition):
+    """GDP FP16 summary retains packed subtraction on both state-only and transition paths."""
+    args, seed, expected = summary_cancellation_inputs(64, 64, 17, tokens=64, num_householder=2, dtype=torch.float16)
+    options = dict(num_householder=2, initial_state=seed, batch_invariant=True, plan_name="gdp_summary_frost")
+    if transition:
+        state, _ = gated_delta_product_summary(*args[1:], **options)
+    else:
+        state, _, _ = torch.ops.cudnn.gated_delta_product_summary(*args[1:], output_transition=False, **options)
+    torch.testing.assert_close(state, expected.float(), rtol=0, atol=0)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("checkpoint", [0, 64], ids=["recompute", "saved"])
+def test_fp16_midpoint_retains_packed_residual_gdp_v64_backward(checkpoint):
+    """GDP FP16 V64 backward retains packed residual regeneration at the 1 + 1/2048 midpoint."""
+    args, seed, expected = cancellation_inputs(64, 64, 17, tokens=32, num_householder=2, dtype=torch.float16)
+    beta = args[4].requires_grad_()
+    _, final_state = gated_delta_product(
+        *args[:4],
+        beta,
+        args[5],
+        num_householder=2,
+        initial_state=seed,
+        output_final_state=True,
+        batch_invariant=True,
+        checkpoint_every_n_tokens=checkpoint,
+        plan_name="gdp_frost",
+    )
+    torch.testing.assert_close(final_state, expected.float(), rtol=0, atol=0)
+    (d_beta,) = torch.autograd.grad(final_state[0, 0, 0, 0], beta)
+    assert torch.count_nonzero(d_beta) == 0

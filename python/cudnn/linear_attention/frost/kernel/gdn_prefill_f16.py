@@ -145,7 +145,7 @@ from ..common.split_k import (
     order_body,
 )
 from ..common.tail import gate_body
-from ..common.residual import residual_operand
+from ..common.residual import gdn_residual_operand
 from ..common.blockwise_inverse import (
     blockwise_diagonal_8x8_to_16x16,
     blockwise_diagonal_16x16_to_32x32,
@@ -2973,7 +2973,7 @@ def compute1_warp_group(
                                     k_state_word = fp32_to_fp16(s0, s1, dtype=cfg.io_dtype)
                                     v_frag[half][j] = sub_f16x2(v_frag[half][j], k_state_word, cfg.io_dtype)
                                 else:
-                                    v_frag[half][j] = residual_operand(v_frag[half][j], s0, s1, dtype=cfg.io_dtype)
+                                    v_frag[half][j] = gdn_residual_operand(v_frag[half][j], s0, s1, dtype=cfg.io_dtype)
                     for half in cutlass.range_constexpr(dv_halves):
                         nvvm.tcgen05_st(
                             "16x128b",

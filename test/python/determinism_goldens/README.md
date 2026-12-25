@@ -399,7 +399,9 @@ the open-chunk buffer.
 | SM100 | PyTorch 2.11.0+cu130, cuDNN 9.19.0, CuTe DSL 4.8.0 | 40 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
 | B300 (SM103) | PyTorch 2.12.1+cu130, cuDNN 9.20.0, CuTe DSL 4.8.0 | 40 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
 
-Note: the 2026-12-19 table above predates `test_gdp_call_invariant_seeded_summary_matches_prefix` (the 41st case in `test_gdn_frost_fp32_residual.py`), which has not yet been executed on GPU.
+Note: the 2026-12-19 table above predates `test_gdp_call_invariant_seeded_summary_matches_prefix` and the eight FP16
+midpoint control cases (`test_fp16_midpoint_retains_packed_residual_*`) added to `test_gdn_frost_fp32_residual.py`,
+which have not yet been executed on GPU.
 
 ### Fused GDP block (2026-12-14)
 
