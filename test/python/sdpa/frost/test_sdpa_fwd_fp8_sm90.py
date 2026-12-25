@@ -575,6 +575,8 @@ def test_sm90_fp8_decode_equal_large_logits_keep_the_p_bias():
         (torch.float8_e5m2, 32768.0, 4.0, 1 / 8, 16384.0, 131072.0),
         # A scaled O of 2^-26 rounds to 0 in FP16; Amax_O is still the pre-scale 1.
         (torch.float16, 1.0, 1.0, 2.0**-26, 0.0, 1.0),
+        # Pre-scale O = 2^124: a split's combine weight times its partial must not pass FP32's range.
+        (torch.bfloat16, 1.0, 2.0**124, 2.0**-124, 1.0, 2.0**124),
     ],
 )
 def test_sm90_fp8_decode_split_keeps_the_pre_scale_range(split_kv, output_dtype, v, descale_v, scale_o, want_o, want_amax):
@@ -612,6 +614,33 @@ def test_sm90_fp8_decode_split_weights_keep_the_key_count_at_large_logits(split_
     torch.cuda.synchronize()
     assert torch.equal(bufs["o"].float(), torch.zeros_like(bufs["o"].float())), bufs["o"].flatten()[:4]
     assert bufs["amax_o"].item() == 0.0
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("k", [6144.0, -6144.0])
+@pytest.mark.parametrize("split_kv,skv,sq", [(1, 256, 1), (2, 256, 1), (32, 4096, 1), (32, 4096, 3)])
+def test_sm90_fp8_decode_split_weights_centre_on_the_heaviest_split(split_kv, skv, sq, k):
+    """Q = 6144 and K = +-6144 put every logit near +-2^32, where a split's log-sum carries the scaled maximum's FP32 rounding
+    residual (up to the spacing, 512): uncentred weights would overflow or vanish.  V is 1 on even 128-key tiles and 2 on odd
+    ones, so uniform attention gives O = 1.5 and Stats = logit + log(skv) to FP32 spacing.  The splits reach the combine's
+    lean (2 splits), decode (32, one query row) and serial (32, three rows) forms."""
+    g, vp, ws, bufs, _ = _decode_case(
+        split_kv=split_kv, b=1, sq=sq, skv=skv, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=torch.bfloat16, attn_scale=1.0
+    )
+    bufs["q"].copy_(torch.full(bufs["q"].shape, 6144.0, device="cuda").to(torch.float8_e5m2))
+    bufs["k"].copy_(torch.full(bufs["k"].shape, k, device="cuda").to(torch.float8_e5m2))
+    v = torch.ones(bufs["v"].shape, device="cuda")
+    v[:, :, (torch.arange(skv, device="cuda") // 128) % 2 == 1] = 2.0
+    bufs["v"].copy_(v.to(torch.float8_e5m2))
+    for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o"):
+        bufs[name].fill_(1.0)
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    assert torch.equal(bufs["o"].float(), torch.full_like(bufs["o"].float(), 1.5)), bufs["o"].flatten()[:4]
+    assert bufs["amax_o"].item() == 1.5
+    want = bufs["q"].shape[-1] * 6144.0 * k + math.log(skv)
+    spacing = 2.0 ** (math.floor(math.log2(abs(want))) - 23)
+    assert (bufs["lse"].double() - want).abs().max().item() <= 2 * spacing, (bufs["lse"].flatten()[:4], want)
 
 
 @pytest.mark.L0

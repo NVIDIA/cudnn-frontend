@@ -349,10 +349,11 @@ def _accumulate_splits(
     acc3,
     n_splits=None,
     lse_planes: cutlass.Constexpr[int] = 1,
+    t_ref=None,
 ):
     """One leg of the serial combine's O accumulation over splits ``[lo, hi)``
     for this lane's four columns ``d0..d0+3``; returns the four accumulators.
-    ``n_splits`` locates the log-sum plane of a two-plane slab (``lse_planes=2``)."""
+    ``n_splits`` locates the log-sum plane of a two-plane slab (``lse_planes=2``), ``t_ref`` its centring reference."""
     op = cutlass.make_array_view(o_partial)
     lp = cutlass.make_array_view(lse_partial)
     for s in cutlass.range(lo, hi, 1, unroll=unroll):
@@ -362,7 +363,7 @@ def _accumulate_splits(
         lo_s = zero
         if cutlass.const_expr(lse_planes == 2):
             lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
-        e = _split_weight(lse_s, lo_s, m_safe, lse_planes)
+        e = _split_weight(lse_s, lo_s, m_safe, lse_planes, t_ref)
         w = cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
         # Finite LSE can still underflow against a dominant split or sink.
         # Its payload is dead too: never multiply zero by a NaN/Inf partial.
@@ -579,29 +580,55 @@ def _fold_sink(m, sink_logit):
     return all_dead, m_safe, sink_term
 
 
-def _split_weight(lse_s, lo_s, m_safe, lse_planes):
-    """A split's weight against the row reference ``m_safe``.  One plane: ``exp(lse_s - M)`` on natural-log LSEs.  Two planes
-    (``lse_planes=2``): ``lse_s`` is the split's base-2 scaled maximum and ``lo_s`` its base-2 log-sum, so the weight is
-    ``exp2((max - M) + log-sum)``: the difference of two large maxima is taken before the small term joins it."""
+def _split_exponent(lse_s, lo_s, m_safe):
+    """A two-plane split's base-2 log-weight against the row's maximum ``m_safe``: the difference of the two large maxima is
+    taken before the log-sum joins it."""
+    return (lse_s - m_safe) + lo_s
+
+
+def _split_weight(lse_s, lo_s, m_safe, lse_planes, t_ref=None):
+    """A split's weight against the row reference.  One plane: ``exp(lse_s - M)`` on natural-log LSEs.  Two planes
+    (``lse_planes=2``): ``lse_s`` is the split's base-2 scaled maximum and ``lo_s`` its base-2 log-sum, which may be far from 0
+    (it carries the max's rounding residual); ``t_ref`` is the row's largest :func:`_split_exponent`, so the heaviest split
+    weighs exactly 1 and no weight overflows."""
     if cutlass.const_expr(lse_planes == 2):
-        return cute.math.exp2((lse_s - m_safe) + lo_s, fastmath=True)
+        return cute.math.exp2(_split_exponent(lse_s, lo_s, m_safe) - t_ref, fastmath=True)
     return cute.math.exp(lse_s - m_safe, fastmath=True)
 
 
-def _row_lse(m_safe, den, lse_planes):
-    """The recombined natural-log LSE of a row from its reference and denominator (``m_safe`` is base-2 on the two-plane slab)."""
+def _exponent_ref(t):
+    """The two-plane row's centring reference from the max of its live exponents (0 on a row with none, which stays dead)."""
+    return cutlass.Float32(arith.select((t == cutlass.Float32(NEG_INF)).ir_value(), cutlass.Float32(0.0).ir_value(), t.ir_value()))
+
+
+def _live_exponent(lse_s, lo_s, m_safe, live):
+    """:func:`_split_exponent` of a live split, -inf otherwise (a dead split's planes may hold anything)."""
+    return cutlass.Float32(arith.select(live.ir_value(), _split_exponent(lse_s, lo_s, m_safe).ir_value(), cutlass.Float32(NEG_INF).ir_value()))
+
+
+def _row_lse(m_safe, den, lse_planes, t_ref=None):
+    """The recombined natural-log LSE of a row from its reference and denominator (base-2 ``m_safe`` and ``t_ref`` on the two-plane slab)."""
     log_den = cute.math.log(cute.math.max(den, cutlass.Float32(1e-30)), fastmath=True)
     if cutlass.const_expr(lse_planes == 2):
-        return m_safe * cutlass.Float32(0.6931471805599453) + log_den
+        ln2 = cutlass.Float32(0.6931471805599453)
+        return m_safe * ln2 + (t_ref * ln2 + log_den)
     return m_safe + log_den
 
 
 def _lean_accumulate(G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_logit, lse_planes=1):
+    """:func:`_lean_accumulate_ref` without the two-plane centring reference (the one-plane callers)."""
+    all_dead, den, acc0, acc1, acc2, acc3, m_safe, t_ref = _lean_accumulate_ref(
+        G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_logit, lse_planes
+    )
+    return all_dead, den, acc0, acc1, acc2, acc3, m_safe
+
+
+def _lean_accumulate_ref(G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_logit, lse_planes=1):
     """The lean combine's load + weighted accumulate for ONE lane (columns 4l..4l+3) over the first ``G`` splits, as a trace-time function so the kernel
     can instantiate two group widths and pick one per row: the first group (``G`` = G_LEAN_SMALL) is the cheap one-round-trip form for the common few
     splits; the wide group (``G`` = G_S) keeps one round trip up to G_S splits at the price of the extra clamped loads.  Returns the dead-row flag, the
-    denominator, the four weighted O sums and the (0-substituted) max the LSE is built from.  ``sink_logit`` is the row's sink logit (:func:`_row_sink_logit`)
-    or None without a sink."""
+    denominator, the four weighted O sums, the (0-substituted) max the LSE is built from and the two-plane centring reference
+    (:func:`_split_weight`; 0 on one plane).  ``sink_logit`` is the row's sink logit (:func:`_row_sink_logit`) or None without a sink."""
     neg_inf = cutlass.Float32(NEG_INF)
     zero = cutlass.Float32(0.0)
     # Every load of the row goes out first -- the LSE of the first G splits and their partial-O
@@ -633,6 +660,12 @@ def _lean_accumulate(G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits
     sink_term = zero
     if cutlass.const_expr(sink_logit is not None):
         all_dead, m_safe, sink_term = _fold_sink(m, sink_logit)
+    t_ref = zero
+    if cutlass.const_expr(lse_planes == 2):
+        t = neg_inf
+        for s in range(G):
+            t = cute.math.max(t, _live_exponent(lse_v[s], lo_v[s], m_safe, (lse_v[s] > neg_inf) & (cutlass.Int32(s) < n_splits)))
+        t_ref = _exponent_ref(t)
     acc0 = zero
     acc1 = zero
     acc2 = zero
@@ -642,7 +675,7 @@ def _lean_accumulate(G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits
         lse_s = lse_v[s]
         v = o_v[s]
         live = (lse_s > neg_inf) & (cutlass.Int32(s) < n_splits)
-        e = _split_weight(lse_s, lo_v[s], m_safe, lse_planes)
+        e = _split_weight(lse_s, lo_v[s], m_safe, lse_planes, t_ref)
         w = cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
         # A finite LSE can still underflow to zero weight; 0 * NaN is not zero.
         live = w > zero
@@ -655,7 +688,7 @@ def _lean_accumulate(G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits
         acc1 = acc1 + w * v1
         acc2 = acc2 + w * v2
         acc3 = acc3 + w * v3
-    return all_dead, den, acc0, acc1, acc2, acc3, m_safe
+    return all_dead, den, acc0, acc1, acc2, acc3, m_safe, t_ref
 
 
 @cute.kernel
@@ -790,6 +823,7 @@ def _combine_kernel(
         # Pre-declared: both paths assign them and the tail below reads them after the join.
         amax_local = cutlass.Float32(0.0)
         m_safe = zero
+        t_ref = zero
         den = zero
         all_dead = zero > zero
         o_base = o_partial.iterator.toint()
@@ -843,15 +877,15 @@ def _combine_kernel(
                     # splits, the wide one covers up to G_S.  The plain specialization has the narrow group only.
                     if cutlass.const_expr(lean_wide):
                         if n_splits <= cutlass.Int32(G_LEAN_SMALL):
-                            all_dead, den, acc0, acc1, acc2, acc3, m_safe = _lean_accumulate(
+                            all_dead, den, acc0, acc1, acc2, acc3, m_safe, t_ref = _lean_accumulate_ref(
                                 G_LEAN_SMALL, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row, lse_planes
                             )
                         else:
-                            all_dead, den, acc0, acc1, acc2, acc3, m_safe = _lean_accumulate(
+                            all_dead, den, acc0, acc1, acc2, acc3, m_safe, t_ref = _lean_accumulate_ref(
                                 G_S, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row, lse_planes
                             )
                     else:
-                        all_dead, den, acc0, acc1, acc2, acc3, m_safe = _lean_accumulate(
+                        all_dead, den, acc0, acc1, acc2, acc3, m_safe, t_ref = _lean_accumulate_ref(
                             G_LEAN_SMALL, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row, lse_planes
                         )
                     inv_den = cutlass.Float32(1.0) / cute.math.max(den, cutlass.Float32(1e-30))
@@ -961,6 +995,13 @@ def _combine_kernel(
             den = cutlass.Float32(0.0)
             if cutlass.const_expr(sinks is not None):
                 all_dead, m_safe, den = _fold_sink(m, _row_sink_logit(sinks, q_lens, head, batch, q_row))
+            if cutlass.const_expr(lse_planes == 2):
+                t = neg_inf
+                for s in cutlass.range(0, n_all, 1, unroll=_SERIAL_TAIL_UNROLL):
+                    lse_s = cutlass.Float32(lp[_split_row(batch, s, n_batch), head, q_row])
+                    lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
+                    t = cute.math.max(t, _live_exponent(lse_s, lo_s, m_safe, lse_s > neg_inf))
+                t_ref = _exponent_ref(t)
 
             # A dead split (empty KV range) carries lse_s = -inf and must contribute
             # nothing.  Its weight is dropped with a SELECT, not by trusting the
@@ -974,7 +1015,7 @@ def _combine_kernel(
                 lo_s = zero
                 if cutlass.const_expr(lse_planes == 2):
                     lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
-                e = _split_weight(lse_s, lo_s, m_safe, lse_planes)
+                e = _split_weight(lse_s, lo_s, m_safe, lse_planes, t_ref)
                 den = den + cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
             for s in cutlass.range(n_main, n_all, 1, unroll=_SERIAL_TAIL_UNROLL):
                 lse_row = lp[_split_row(batch, s, n_batch), head, :]
@@ -983,7 +1024,7 @@ def _combine_kernel(
                 lo_s = zero
                 if cutlass.const_expr(lse_planes == 2):
                     lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
-                e = _split_weight(lse_s, lo_s, m_safe, lse_planes)
+                e = _split_weight(lse_s, lo_s, m_safe, lse_planes, t_ref)
                 den = den + cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
 
             inv_den = cutlass.Float32(1.0) / cute.math.max(den, cutlass.Float32(1e-30))
@@ -1047,6 +1088,7 @@ def _combine_kernel(
                         acc3,
                         n_splits,
                         lse_planes,
+                        t_ref,
                     )
                     acc0, acc1, acc2, acc3 = _accumulate_splits(
                         n_main,
@@ -1071,6 +1113,7 @@ def _combine_kernel(
                         acc3,
                         n_splits,
                         lse_planes,
+                        t_ref,
                     )
                     outs = (acc0 * inv_den, acc1 * inv_den, acc2 * inv_den, acc3 * inv_den)
                     if cutlass.const_expr(gate is not None):
@@ -1149,7 +1192,7 @@ def _combine_kernel(
         if cutlass.const_expr(lse_out is not None):
             if (lane == cutlass.Int32(0)) & lse_live:
                 lo = cutlass.make_array_view(lse_out)
-                lse_val = _row_lse(m_safe, den, lse_planes)
+                lse_val = _row_lse(m_safe, den, lse_planes, t_ref)
                 lse_val = cutlass.Float32(arith.select(all_dead.ir_value(), cutlass.Float32(NEG_INF).ir_value(), lse_val.ir_value()))
                 # Base-2 Stats (stats_use_log2): _row_lse is natural-log on either
                 # slab form; only the final value converts.
@@ -1332,6 +1375,29 @@ def _combine_decode_kernel(
     if cutlass.const_expr(sinks is not None):
         all_dead, m_safe, sink_term = _fold_sink(m, _row_sink_logit(sinks, q_lens, head, batch, q_row))
 
+    # --- pass 1b (two planes): the row's largest split exponent, the weights' centring reference ---
+    t_ref = zero
+    if cutlass.const_expr(lse_planes == 2):
+        t = neg_inf
+        for c in cutlass.range(0, n_sub, 32, unroll=1):
+            i = c + lane
+            if active & (i < n_sub):
+                s = warp_in_row + warps_per_row * i
+                lse_s = cutlass.Float32(lp[_split_row(batch, s, n_batch), head, q_row])
+                lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
+                t = cute.math.max(t, _live_exponent(lse_s, lo_s, m_safe, lse_s > neg_inf))
+        for bit in cutlass.range_constexpr(5):
+            t = cute.math.max(t, cute.arch.shuffle_sync_bfly(t, 1 << bit))
+        if shared_row:
+            if lane == cutlass.Int32(0):
+                s_red[warp] = t
+            cute.arch.barrier()
+            t = neg_inf
+            for k in cutlass.range(0, warps_per_row, 1, unroll=1):
+                t = cute.math.max(t, cutlass.Float32(s_red[row_in_blk * warps_per_row + k]))
+            cute.arch.barrier()  # s_red is reused for the sums below
+        t_ref = _exponent_ref(t)
+
     # --- pass 2: den = sum_s exp(lse_s - M) (lane-strided, warp sum, row sum) ---
     # A dead split (empty KV range) carries lse_s = -inf and must contribute
     # nothing.  Its weight is dropped with a SELECT, not by trusting the
@@ -1347,7 +1413,7 @@ def _combine_decode_kernel(
             lo_s = zero
             if cutlass.const_expr(lse_planes == 2):
                 lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
-            e = _split_weight(lse_s, lo_s, m_safe, lse_planes)
+            e = _split_weight(lse_s, lo_s, m_safe, lse_planes, t_ref)
             den_lane = den_lane + cutlass.Float32(arith.select((lse_s > neg_inf).ir_value(), e.ir_value(), zero.ir_value()))
     den = den_lane
     for bit in cutlass.range_constexpr(5):
@@ -1401,7 +1467,7 @@ def _combine_decode_kernel(
                 lo_l = zero
                 if cutlass.const_expr(lse_planes == 2):
                     lo_l = cutlass.Float32(lp[_split_row(batch, s_l + n_splits, n_batch), head, q_row])
-                e_l = _split_weight(lse_l, lo_l, m_safe, lse_planes)
+                e_l = _split_weight(lse_l, lo_l, m_safe, lse_planes, t_ref)
                 w_lane = cutlass.Float32(arith.select((lse_l > neg_inf).ir_value(), e_l.ir_value(), zero.ir_value()))
             n_here = _min_i32(cutlass.Int32(32), n_sub - c)
             for j in cutlass.range(0, n_here, 1, unroll=_DECODE_UNROLL):
@@ -1555,7 +1621,7 @@ def _combine_decode_kernel(
     if cutlass.const_expr(lse_out is not None):
         if (lane == cutlass.Int32(0)) & (warp_in_row == cutlass.Int32(0)) & lse_live:
             lo = cutlass.make_array_view(lse_out)
-            lse_val = _row_lse(m_safe, den, lse_planes)
+            lse_val = _row_lse(m_safe, den, lse_planes, t_ref)
             lse_val = cutlass.Float32(arith.select(all_dead.ir_value(), cutlass.Float32(NEG_INF).ir_value(), lse_val.ir_value()))
             # Base-2 Stats (stats_use_log2): _row_lse is natural-log on either
             # slab form; only the final value converts.
@@ -3785,7 +3851,8 @@ def compile_ptr(
     no convention), ``"staged"`` with an f16 gate (the convention is a bf16 chain's; the f16 analogue is not wired).
     ``lse_planes`` (appended; 1 by default; in the key) is the Stats slab's form: 1 = one natural-log LSE per split; 2 = the quantized
     sink-free entry's (max, log-sum) pair, the split-major base-2 scaled maxima followed by as many base-2 log-sums, so a split's weight
-    is ``exp2((max - M) + log-sum)`` and its count survives a scaled maximum past 2^24, where one FP32 LSE rounds the log-sum away.
+    is ``exp2((max - M) + log-sum - T)``, ``T`` the row's largest ``(max - M) + log-sum``: its count survives a scaled maximum past
+    2^24, where one FP32 LSE rounds the log-sum away, and the heaviest split weighs 1 however far the log-sums sit from 0.
     """
     if dtype_o not in ("f16", "bf16", "e4m3", "e5m2") or dtype_partial not in ("f16", "bf16", "f32"):
         raise ValueError("prepared split combine requires half/FP8 O and f16/bf16/f32 partials")
