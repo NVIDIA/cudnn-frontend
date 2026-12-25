@@ -544,10 +544,10 @@ def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads):
     _check(bufs, "bottom_right")
 
 
-def _constant_decode(*, q, k, v, split_kv=1, output_dtype=torch.bfloat16, skv=128, **scales):
+def _constant_decode(*, q, k, v, split_kv=1, output_dtype=torch.bfloat16, skv=128, sq=1, **scales):
     """A one-head decode graph at attn_scale 1 whose Q / K / V are the given constants (E5M2) and whose device scales
     are 1 unless given; returns the executed buffers."""
-    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=1, sq=1, skv=skv, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=output_dtype, attn_scale=1.0)
+    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=1, sq=sq, skv=skv, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=output_dtype, attn_scale=1.0)
     for name, value in (("q", q), ("k", k), ("v", v)):
         bufs[name].copy_(torch.full(bufs[name].shape, value, device="cuda").to(torch.float8_e5m2))
     for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o"):
@@ -645,11 +645,12 @@ def test_sm90_fp8_decode_split_weights_centre_on_the_heaviest_split(split_kv, sk
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("split_kv", [1, 16])
-def test_sm90_fp8_decode_split_gain_follows_the_fold(split_kv):
-    """descale_v = 2^124 with scale_o = 2^-124 over 16 equal splits: O = 1 and Amax_O = 2^124, although the 16 gained partials
-    would sum to 2^128 before the divide."""
-    bufs = _constant_decode(q=0.0, k=0.0, v=1.0, split_kv=split_kv, skv=2048, descale_v=2.0**124, scale_o=2.0**-124)
+@pytest.mark.parametrize("split_kv,skv,sq", [(1, 2048, 1), (16, 2048, 1), (32, 4096, 1), (32, 4096, 3)])
+def test_sm90_fp8_decode_split_gain_follows_the_fold(split_kv, skv, sq):
+    """descale_v = 2^124 with scale_o = 2^-124 over equal splits: O = 1 and Amax_O = 2^124, although 16 gained partials
+    would sum to 2^128 before the divide.  The splits reach the combine's lean (16), decode (32, one query row) and
+    serial (32, three rows) forms."""
+    bufs = _constant_decode(q=0.0, k=0.0, v=1.0, split_kv=split_kv, skv=skv, sq=sq, descale_v=2.0**124, scale_o=2.0**-124)
     assert torch.equal(bufs["o"].float(), torch.ones_like(bufs["o"].float())), bufs["o"].flatten()[:4]
     assert bufs["amax_o"].item() == 2.0**124
 
