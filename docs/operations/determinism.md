@@ -130,10 +130,11 @@ arbitrary user callbacks.
 | FROST `instancenorm` with `adaptive=True` | fprop; bprop DX, DScale, DBias | FP16, BF16, FP32 I/O; FP32 statistics and parameter gradients | Unverified | SM100: Supported (tested row-kernel configurations); SM103: Unverified | Unverified |
 | FROST adaptive LN/RMSNorm parameter gradients | bprop DScale, DBias | FP32 | Not guaranteed | Not guaranteed | Not guaranteed |
 | FROST adaptive LN/RMSNorm followed by `block_scale_quantize` | MXFP8 fprop/bprop; NVFP4 fprop inference | BF16 input; FP32 staging; E4M3/E5M2 + E8M0, or E2M1 + E4M3 | Unsupported | SM100: Supported (tested configurations); SM103: Unverified | Unverified |
-| `kimi_delta_attention` (KDA) | fprop, bprop | FP16 | Unverified | Supported | Supported |
+| `kimi_delta_attention` (KDA) | fprop, bprop | FP16 | Unverified | SM103: Supported (re-verified after FP16 FP32-residual update); SM100: Unverified on updated FP16 residual path (retained from earlier run) | Unverified on updated FP16 residual path (retained from earlier run) |
 | `kimi_delta_attention` (KDA) | fprop, bprop | BF16 | Supported for the CUDA K=V=128 path below | Supported | Supported |
 | `kimi_delta_attention`, `plan_name="kda_hopper_cuda"` | fprop, bprop | BF16 Q/K/V; FP32 gates and state | Supported for the qualified configurations below | Unsupported | Unsupported |
-| `kimi_delta_attention_summary` | state / transition summary | BF16 inputs, FP32 outputs | Supported | H and M repeatability and batch invariance verified on SM100 with `batch_invariant=True`, K=128, V=64. SM103 unverified | Unverified |
+| `kimi_delta_attention_summary` | state / transition summary | BF16 inputs, FP32 outputs | Supported | H and M repeatability and batch invariance verified on SM100 and SM103 with `batch_invariant=True`, K=128, V=64 | Unverified |
+| `kimi_delta_attention_summary` | state / transition summary | FP16 inputs, FP32 outputs | Unsupported | SM103: H and M repeatability and batch invariance verified with `batch_invariant=True`, K=128, V=64. SM100 unverified | Unverified |
 | `kimi_delta_attention_summary_bwd` | state-gradient / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
 | KDA reverse summary, G-only request on SM90 | reverse state G only | BF16 ordinary-backward scan, FP32 output | Supported | Unsupported | Unsupported |
 | `conv_depthwise` graph engine | fprop | FP16, BF16 | Unsupported | SM100: Supported; SM103: qualified on an earlier backend only, current-backend requalification pending | Supported |
@@ -146,7 +147,7 @@ arbitrary user callbacks.
 | `gated_delta_product` (GDP) with `call_invariant=True` and `open_chunk` slots (`gdp_step_frost`, fp32 state pool) | fprop; bprop is declined | BF16 | Unsupported | Supported; a sequence cut into calls at any tokens, one token per call included, also returns the one call's bytes, and so do the kept tokens of window calls (`num_accepted_tokens`, on rows of the default size), whatever drafts were dropped. Past 8192 tokens (rows of the long size) the same holds across the schedule's boundaries | Unverified |
 | `gated_delta_product` (GDP) with `call_invariant=True` and `train_states` (`gdp_step_frost`, stateless call from the zero state) | fprop; bprop is declined | BF16; FP32 state rows | Unsupported | Supported for sequences of at most 10239 tokens (a longer one is refused on the device: NaN in its `O`, final state and rows); `O` keeps the bytes of the call without the buffer, a sequence's stored rows are the same for any packing and are the state-pool rows of the `open_chunk` form at the same positions | Unverified |
 | `gated_delta_net` (GDN) | fprop, bprop | FP16, BF16 | BF16 (`gdn_hopper_cuda`): Supported; FP16: Unverified | Supported | Supported |
-| `gated_delta_net_v2` (GDN-2) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
+| `gated_delta_net_v2` (GDN-2) | fprop, bprop | FP16, BF16 | Unverified | Supported for BF16; FP16 re-verified on SM103, SM100 unverified on updated FP16 residual path (retained from earlier run) | Supported for BF16; FP16 unverified on updated FP16 residual path (retained from earlier run) |
 | `gated_delta_net_forward_jax`, `gated_delta_net_backward_jax` | fprop, bprop | FP16, BF16 | Unsupported | Replay only | Unverified |
 | `gated_delta_net_v2_forward_jax`, `gated_delta_net_v2_backward_jax` | fprop, bprop | FP16, BF16 | Unsupported | Replay only | Unverified |
 | `gated_delta_product_forward_jax`, `gated_delta_product_backward_jax` | fprop, bprop | FP16, BF16 | Unsupported | Replay only | Unverified |
@@ -489,7 +490,9 @@ THD origins and dense packing/splits, including the bounded D192 single-CTA
 causal case and D256 sigmoid gate. Dense-Q page pools at exact D192/V128 run
 20561's D128-family body at its D192 flavor (two CTAs): replay, batch
 isolation (page 16, split 2, whole-group packing, an fp64 reference) and a warm
-stress of the refilled K/V ring pass on cc 10.7. Reference checks and replay/batch-byte
+stress of the refilled K/V ring pass on cc 10.7. 20562 packs a GQA group that does not divide its 128-row tile
+whole (dead tail rows): dense-Q page pools at G6 pass replay and batch isolation (page 16, split 2, an fp64 reference)
+on cc 10.7. Reference checks and replay/batch-byte
 checks pass on the qualified runtime; strict historical THD goldens are
 unavailable for that runtime. These identities preserve the existing math
 and do not promise equal bytes across split counts or softmax precisions.
@@ -1677,7 +1680,8 @@ reordered/duplicated batches, a sequence alone and changed neighbors on
 RTX PRO 6000, with M64 and M128 query tiles held fixed. A float64 reference
 checks the values independently. Split THD-paged plans on the general tile
 (FP16 D128 unpacked at split 3, BF16 D64 packed at split 2, sinks folded by
-the combine) keep the same properties with the split count held fixed; this
+the combine) and on the D256 tile (FP16 unpacked at split 3, BF16 packed at
+split 2) keep the same properties with the split count held fixed; this
 does not claim equality across split counts, which the default plan picks by
 launch size. Packed THD plans that hold a GQA group the 128-row tile does not
 divide (dead tail rows: BF16 D128 and D256 at group 5, FP16 D256 at group 6,
