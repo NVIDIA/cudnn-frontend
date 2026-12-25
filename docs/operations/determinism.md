@@ -187,6 +187,7 @@ arbitrary user callbacks.
 | `simplified_sparse_attention_forward` | bprop | BF16 Q/K/V and indexer gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
 | `simplified_sparse_attention_forward_jax` | fprop | BF16 output; FP32 indexer loss | Unsupported | SM100: Replay only; SM103: Replay only | Unsupported |
 | `simplified_sparse_attention_forward_jax` | bprop | BF16 Q/K/V and indexer gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
+| `simplified_sparse_attention_selected_forward` | fprop | BF16 output; FP32 LSE | Unsupported | SM100: Supported; SM103: Unverified | Unsupported |
 | `dense_indexer_kl_forward`, `use_kf=False` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unverified | SM100: Replay only; SM103: Replay only | Unverified |
 | `dense_indexer_kl_forward`, `use_kf=True` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
 | `qsa_select_forward` with `deterministic=True` | fprop only | BF16, FP16, E4M3, MXFP8, MXFP4, NVFP4 | Not guaranteed for slot order. Selected (block ID, score) pairs matched bitwise on the tested WGMMA chunks and on E4M3 graph replay with FP32 descales. | BF16 and plain E4M3 unverified. FP16 unsupported. MXFP8, MXFP4 and NVFP4 selected (block ID, score) pairs matched bitwise on tested graph replay on SM100 and SM103. | BF16 and plain E4M3 unverified. FP16 unsupported. MXFP8, MXFP4 and NVFP4 selected (block ID, score) pairs matched bitwise on tested graph replay. |
@@ -259,6 +260,7 @@ arbitrary user callbacks.
 | FROST SM100 D128 half swap-AB paged decode with 2 to 8 KV chunks reduced inside the launch (`CLUSTER_K_REDUCE=1`, default on 148-SM parts within a unit bound, else an explicit knob record; fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this engine | Supported (SM100 148 SMs, tested configurations); other SM counts unverified; SM103 declined | Unsupported for this engine |
 | FROST SM100 / SM103 / SM107 D128 per-tensor FP8 swap-AB paged decode with 2 to 16 KV chunks reduced inside the launch (`CLUSTER_K_REDUCE=1`, default on 148-, 152- and 212-SM parts within a unit bound, else an explicit knob record; fixed packing and split count) | fprop | E4M3 or E5M2 Q/K/V; FP16/BF16 O; FP32 Stats; no Amax | Unsupported for this engine | Supported (SM100 68 and 152 SMs, SM103 152 SMs, tested configurations); other SM counts unverified | Supported (SM107 212 SMs, tested configurations); other SM counts unverified |
 | `pygraph.sdpa_fp8`, FROST SM90 forward (`sdpa_fwd_sm90_d128_fp8`, D64, D128 and D256; KV tile 64 or 128 at D256; THD, per-sequence lengths and dense-Q paged K/V at D128) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Supported (tested configurations: replay of O, Stats and Amax_O bytes, including D64 and D256 replays over 4173 keys at every D256 KV tile, paged replays at pages of 8 to 512 tokens, and batch invariance at D256) | Unsupported for this engine | Unsupported for this engine |
+| `pygraph.sdpa_fp8`, FROST SM90 decode body (`sdpa_fwd_sm90_decode_fp8`, engine 20587; D128, at most 64 query rows per KV head, dense or paged K/V) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Supported (tested H100 NVL configurations: replay of O, Stats and Amax_O bytes unsplit and split, and batch invariance at a fixed split count, dense and paged; [coverage](../../test/python/determinism_goldens/README.md#sm90-fp8-decode-body-engine-20587-2026-12-23-pt)) | Unsupported for this engine | Unsupported for this engine |
 | `pygraph.sdpa_fp8`, FROST D512 paged KV with dense Q | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Supported (tested configurations) |
 | `pygraph.sdpa_fp8`, FROST D128 paged decode with at most eight live query rows per packed unit, or sixteen of any group on SM100, SM103 and SM107 (cc 10.0, 10.3, 10.7) (fixed packing and split count) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported for this lowering | SM100: Supported (tested configurations; sixteen-column units: [report](../../test/python/determinism_goldens/README.md#sm100-paged-d128-fp8-swap-ab-with-sixteen-live-columns-2026-12-09-pt)); SM103: Supported (tested configurations; sixteen-column units: [report](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-swap-ab-past-sixteen-rows-2026-12-21-pt)) | Supported (tested configurations; sixteen-column units: [report](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-swap-ab-past-sixteen-rows-2026-12-21-pt)) |
 | `pygraph.sdpa_fp8`, FROST SM100 / SM103 / SM107 (cc 10.0, 10.3, 10.7) D128 paged swap-AB decode past sixteen packed rows (G <= 16; the tile follows the packed row count, `d128_tile`; fixed packing and split count) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported for this lowering | Supported on SM100 and SM103 (tested configurations, including the 32-column unit's one- and two-CTA-per-SM builds; [report](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-swap-ab-past-sixteen-rows-2026-12-21-pt)) | Supported (tested configurations, including the 32-column unit's one- and two-CTA-per-SM builds; [report](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-swap-ab-past-sixteen-rows-2026-12-21-pt)) |
@@ -1802,6 +1804,16 @@ architecture's instructions is not an execution result.
 Backward kernels and their support statuses are unchanged. See the
 [coverage report](../../test/python/determinism_goldens/README.md).
 
+## SM120 general forward stage reuse
+
+The native half, per-tensor FP8 and MXFP8 general kernels order K/V
+shared-memory reads before the stage is released for TMA refill. On the
+RTX 5070 Laptop (cc 12.0), dense D128 split1 checks cover repeated and
+poisoned stage reuse for all three paths. Half THD and quantized dense
+tests also check the tested replay and batch-reordering cases. SM121
+execution remains unverified by these checks. See the
+[coverage report](../../test/python/determinism_goldens/README.md#sm120-general-forward-stage-reuse).
+
 ## SM120 FP8 and MXFP8 forward tails
 
 Native per-tensor FP8 and block-scaled MXFP8 forward preserve per-sequence
@@ -1909,8 +1921,11 @@ With `use_deterministic_algorithm=True`, the dense FP16 D128 split on
 and changes to another batch member's dO, including partial causal tiles
 on SM120. Causal dQ launches `(H_q, B, num_q_tiles)` with reversed
 `q_block` (when `num_q_tiles <= 65535`); each dQ tile still accumulates
-keys in ascending order. This does not establish invariance across plans
-or SM121 hardware.
+keys in ascending order. On the RTX 5070 Laptop (cc 12.0), FP16 D192/V128
+and D256/V256 also match the reference and replay bitwise with full tiles
+and tails. D256 preserves dQ/dK/dV bytes across reordered and duplicated
+batches and changed-neighbor inputs in the tested dense causal configuration.
+This does not establish invariance across plans or SM121 hardware.
 
 ## SM120 packed backward
 
@@ -1936,9 +1951,12 @@ preserves dQ/dK/dV and all four amax outputs across repeated execution, fresh
 storage, duplicated/reordered batches of 1, 3, 4 and 129 members, and changed
 input capture replay. Six runtime-keyed goldens cover D192 and D512 with
 E4M3, FP16 and BF16 gradients. Scalar scales and input payloads remain fixed
-for batch comparisons. This qualifies the tested runtime and dense BSHD
-contract; SM120 hardware, MXFP8, THD and cross-runtime bit identity remain
-unverified.
+for batch comparisons. On the RTX 5070 Laptop (cc 12.0), the same dense
+D192/D512 cases preserve dQ/dK/dV and amax bytes across those comparisons.
+The SM120 kernel also matches the numerical reference with nonreciprocal
+`scale_s` and `descale_s`; changing `descale_s` affects dV and amax_dV
+without changing dQ/dK. MXFP8, THD and cross-runtime bit identity remain
+unverified by these checks.
 
 
 ## SM120 MXFP8 backward

@@ -502,8 +502,8 @@ def _launch(
         if cutlass.const_expr(kernel.thd_varlen and not split_partials):
             pitch = lse_ext if dynamic_thd else cutlass.Int64(kernel.thd_lse_head_stride)
             strides = (0, pitch, 1) if lse_head_major else (0, 1, kernel.h_q)
-        # A batch-invariant split's Stats slab holds (ms, L): twice the split-major planes.
-        planes = batch * kernel.split_kv * (2 if cutlass.const_expr(getattr(kernel, "bi_split", False)) else 1)
+        # A batch-invariant split's Stats slab holds (ms, L), the FP8 decode split's (max, log-sum): twice the split-major planes.
+        planes = batch * kernel.split_kv * getattr(kernel, "stats_planes", 2 if getattr(kernel, "bi_split", False) else 1)
         return cute.make_tensor(stats_ptr, cute.make_layout((planes, kernel.h_q, caps[4]), stride=strides))
 
     lse = None
