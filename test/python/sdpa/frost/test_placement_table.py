@@ -312,6 +312,37 @@ def test_sm80_dense_split_class_reads_the_planner():
 
 
 @pytest.mark.L0
+def test_sm120_dense_q_long_cache_keys_only_the_classes_its_study_passed(monkeypatch):
+    """Past SM120_DENSE_Q_PLAN_LONG_KV a dense-query plan class keys only when its (dtype, head dim, group) is in
+    SM120_DENSE_Q_PLAN_LONG_KV_CLASSES; the rest keep the shape's class. Up to it every plan class keys."""
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    row = "sdpa_fwd_prefill_sm120"
+    assert pt.SM120_DENSE_Q_PLAN_KV[0] < pt.SM120_DENSE_Q_PLAN_LONG_KV < pt.SM120_DENSE_Q_PLAN_KV[1]
+    for dtype, d, group in pt.SM120_DENSE_Q_PLAN_LONG_KV_CLASSES:
+        assert dtype in ("bf16", "f16") and (d, d) in pt.SM120_DENSE_Q_PLAN_HEADS and _SM120_PLAN_GROUP.fullmatch(group), (dtype, d, group)
+
+    monkeypatch.setattr(heuristics, "planned_launch", lambda facts: SimpleNamespace(tile_m=128, pack_g=8, split_kv=4))
+    monkeypatch.setattr(pt, "SM120_DENSE_Q_PLAN_LONG_KV_CLASSES", frozenset({("bf16", 64, "gqa_m128ps")}))
+    long_kv = pt.SM120_DENSE_Q_PLAN_LONG_KV * 2
+
+    def f(**over):
+        base = dict(b=2, h_q=8, h_kv=1, s_q=64, s_kv=long_kv, d_qk=64, d_v=64, causal=True, bottom_right=True, page_size=64)
+        base.update(device_cc=(12, 0), device_sm_count=188)
+        base.update(over)
+        return _facts(**base, kv_dtype=base.get("dtype", cudnn.data_type.BFLOAT16))
+
+    assert pt._sm120_dense_q_plan(row, f()) == "m128ps"
+    assert pt._sm120_dense_q_plan(row, f(h_q=8, h_kv=8)) is None  # mha_m128ps is not listed
+    assert pt._sm120_dense_q_plan(row, f(dtype=cudnn.data_type.HALF)) is None
+    assert pt._sm120_dense_q_plan(row, f(d_qk=128, d_v=128)) is None
+    assert pt._sm120_dense_q_plan(row, f(h_q=8, h_kv=8, s_kv=pt.SM120_DENSE_Q_PLAN_LONG_KV)) == "m128ps"
+    assert pt._sm120_dense_q_plan(row, f(s_kv=pt.SM120_DENSE_Q_PLAN_KV[1] + 64)) is None  # past the timed range
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("cc, sm", [((10, 0), 152), ((10, 7), 224)], ids=["b200", "rubin"])
 def test_sm100_dense_split_class_reads_the_planner(cc, sm):
     """B200 and Rubin dense d128 GQA causal prefill that the row's planner splits over KV keys `gqa_split`, read from the planner
