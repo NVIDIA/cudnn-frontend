@@ -122,6 +122,8 @@ def class_mismatch(facts, knobs):
     if warp_gathered(facts):
         if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128)):
             return "pages below 8 keys are gathered on the D64 and D128 tiles only"
+        if facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16, data_type.FP8_E4M3, data_type.FP8_E5M2, data_type.FP4_E2M1):
+            return "pages below 8 keys are gathered for FP16 / BF16, FP8 or NVFP4 K/V only"
     if facts.softmax_precision is not None and facts.softmax_precision != data_type.FLOAT:
         return "the batch-invariant class computes the softmax in FP32"
     # An omitted scale is 1/sqrt(d_qk).
