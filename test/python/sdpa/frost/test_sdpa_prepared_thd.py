@@ -190,7 +190,8 @@ def _thd_graph(
     g.create_execution_plans([cudnn.heur_mode.A])
     if not select:
         return g, None
-    if select == "ranked":  # keep the heuristic order: a plan that declines at build yields to the next
+    if select == "ranked":  # FROST's plans in heuristic order: a plan that declines at build yields to the next
+        g.deselect_engines(["eng"])
         g.check_support()
         g.build_plans()
         return g, dict(q=tq, k=tk, v=tv, o=to, stats=ts, cu_q=t_cu_q, cu_kv=t_cu_kv, off_q=off_q, off_kv=off_kv, off_lse=off_lse)
