@@ -37,6 +37,8 @@ def mismatch(facts, knobs):
         return "serves only graphs that request the BATCH_INVARIANT numerical note"
     if not in_domain(facts):
         return "requires an SM107 FP16/BF16 forward graph"
+    if _sm100_bi.warp_gathered(facts) and facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
+        return "pages below 8 keys with low-bit K/V are gathered on SM100 / SM103 only"
     return _sm100_bi.class_mismatch(facts, knobs)
 
 
