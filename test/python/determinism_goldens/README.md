@@ -4,6 +4,51 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 / SM103 / SM107 paged D128 FP8 64-row in-launch reduction (2026-12-26 PT)
+
+The paged D128 per-tensor FP8 swap-AB tile's 64-row body (33-64 packed rows) reduces 2 to 16 KV chunks inside the launch
+(`CLUSTER_K_REDUCE=1`) through a reduce slab with its own shared memory. Each chunk stores the block of its own d slice straight
+into its slab, stages the blocks of the other slices in its idle K/V ring and sends them to their owners by bulk DSMEM copies
+(one per warp and owner, or one per owner from one thread when the slice does not divide a softmax group's 64 d columns); each
+CTA folds its slice's partials in a fixed order, and no CTA of the cluster exits before every owner has received its slice. The
+default plan takes the form for packed plans up to one wave of co-resident one-SM clusters. The in-launch sweep
+(`TestFp8ClusterReduceSweep`) runs the 64-row body at 4, 8 and 16 chunks (40, 48 and 64 rows; groups of 8 and 12; pages of 16
+and 64; a 96-wide V), with E5M2 and an FP16 O without Stats over a 12-wide slice at 8 chunks, and, at groups of 16 and 8, with a
+bottom-right window of 1,024 keys at 2 chunks and of 4,096 keys at 16 chunks; each cell matches the FP64 reference in both
+forms, and the in-launch form stores the two-launch form's O and Stats bytes. `test_batch_invariance_and_replay`
+(`TestFp8ClusterReduce` on cc 10.0 / 10.3, `TestFp8ClusterReduceSm107` on cc 10.7) runs the 64-row body in the launch with a
+96-wide V at 4 chunks (one thread sends whole blocks) and at 16 chunks, the latter with a batch of 64 whose clusters exceed one
+wave; its first sequence of 12,000 keys makes every chunk wrap the K/V ring, the fixed-batch replays run beside side-stream
+kernels, and each fixed batch is compared with its two-launch form. `test_body64_cluster_bound_fits_the_device` checks the
+default plan's cluster bound against the clusters the device runs at once. `test_wide_d128_swap_ab_replay_batch` adds an E4M3
+query, key and output on the unsplit 64-row body.
+
+| GPU | Runtime | Result |
+|---|---|---|
+| GB200 (cc 10.0, 152 SMs, 1200 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CUDA 13.0 (cu13 DSL libraries), CuTeDSL 4.9.0 and 4.8.1 | 87 passed, 5 skipped and 88 passed, 5 skipped (4.9.0, two shards); 175 passed, 10 skipped (4.8.1); planning set 1465 passed, 3 skipped |
+| GB300 (cc 10.3, 152 SMs, 1400 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CUDA 13.0 (cu13 DSL libraries), CuTeDSL 4.9.0 and 4.8.1 | 87 passed, 5 skipped and 88 passed, 5 skipped (4.9.0, two shards); 175 passed, 10 skipped (4.8.1); planning set 1453 passed, 13 skipped |
+| VR200 (cc 10.7, 212 SMs, 2300 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CUDA 13.0 (cu13 DSL libraries), CuTeDSL 4.9.0 and 4.8.1 | 51 passed, 36 skipped and 50 passed, 36 skipped (4.9.0, two shards); 101 passed, 72 skipped (4.8.1); planning set 1393 passed, 73 skipped |
+
+- **Checked:** fixed-input replay (8 launches over fresh workspaces); a sequence alone, among 8 and among 64, reordered and
+  duplicated, keeps its bytes; byte identity of the in-launch and two-launch forms at a fixed split, in L0 on a fixed batch;
+  ragged and empty lengths.
+- **Not run:** no golden is recorded for this runtime; no sanitizer or warm-stress run; the CuTeDSL 4.8.0 floor and the cu12
+  libraries.
+
+```bash
+cd test/python
+# cc 10.0 / 10.3
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "Fp8ClusterReduce or body64 or wide_d128 or NativeFp8Decode or SwapAB"
+# cc 10.7
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fp8_sm107.py sdpa/frost/test_sdpa_fwd_fp8_sm100.py \
+  -k "PagedSwapAB or DenseFp8SwapAB or Fp8ClusterReduce or wide_d128 or body64"
+# planning set
+pytest -m "L0 or L1 or cpu_only_test" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/frost/test_split_kv_heuristic.py \
+  sdpa/frost/test_sdpa_fwd_heuristics.py sdpa/frost/test_sdpa_fwd_placement.py sdpa/frost/test_placement_near_best.py \
+  sdpa/frost/test_sdpa_fwd_sm107_small_fp8_contract.py sdpa/frost/test_sdpa_fwd_small_fp8_explicit_engines.py \
+  sdpa/frost/test_sdpa_fwd_small_fp8_implementation_contract.py
+```
+
 ### FP8 / MXFP8 backward: persistent rows' gradients in host memory (2026-12-27 PT)
 
 `sdpa/test_sdpa_fp8_bwd_determinism.py::test_gradients_in_host_memory_match_device_memory` (L1) runs each persistent

@@ -265,7 +265,7 @@ arbitrary user callbacks.
 | FROST SM100 D512 paged decode on the swap-AB tile (at most 16 packed query rows, pages of at least 8 keys; fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this lowering | SM100: Supported (tested configurations; no golden for the B200 runtime, see the [report](../../test/python/determinism_goldens/README.md#sm100-d512-paged-decode-on-the-swap-ab-tile-2026-12-23-pt)); SM103 not routed | Unsupported for this lowering |
 | FROST SM100 D128 single-Q paged decode with 2 to 8 KV chunks reduced inside the launch (`CLUSTER_K_REDUCE=1`, graph API; fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this engine | Supported (SM100 148 SMs, tested configurations); other SM counts unverified; SM103 declined | Unsupported for this engine |
 | FROST SM100 D128 half swap-AB paged decode with 2 to 16 KV chunks reduced inside the launch (`CLUSTER_K_REDUCE=1`, default on 148-SM parts within a unit bound, else an explicit knob record; fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this engine | Supported (SM100 148 SMs, tested configurations); other SM counts unverified; SM103 declined | Unsupported for this engine |
-| FROST SM100 / SM103 / SM107 D128 per-tensor FP8 swap-AB paged decode with 2 to 16 KV chunks reduced inside the launch (`CLUSTER_K_REDUCE=1`, default on 148-, 152- and 212-SM parts within a unit bound, else an explicit knob record; fixed packing and split count) | fprop | E4M3 or E5M2 Q/K/V; FP16/BF16 O; FP32 Stats; no Amax | Unsupported for this engine | Supported (SM100 68 and 152 SMs, SM103 152 SMs, tested configurations); other SM counts unverified | Supported (SM107 212 SMs, tested configurations); other SM counts unverified |
+| FROST SM100 / SM103 / SM107 D128 per-tensor FP8 swap-AB paged decode with 2 to 16 KV chunks reduced inside the launch (`CLUSTER_K_REDUCE=1`; default for packed plans: 16- and 32-column units within a unit bound on 148-, 152- and 212-SM parts, the 64-row body up to one wave of its clusters on any part; else an explicit knob record; fixed packing and split count) | fprop | E4M3 or E5M2 Q/K/V; FP16/BF16 O; FP32 Stats; no Amax | Unsupported for this engine | Supported (SM100 68 and 152 SMs, the 64-row body on 152 SMs; SM103 152 SMs; tested configurations); other SM counts unverified | Supported (SM107 212 SMs, tested configurations); other SM counts unverified |
 | `pygraph.sdpa_fp8`, FROST SM90 forward (`sdpa_fwd_sm90_d128_fp8`, D64, D128 and D256; KV tile 64 or 128 at D256; THD, per-sequence lengths and dense-Q paged K/V at D128) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Supported (tested configurations: replay of O, Stats and Amax_O bytes, including D64 and D256 replays over 4173 keys at every D256 KV tile, paged replays at pages of 8 to 512 tokens, and batch invariance at D256) | Unsupported for this engine | Unsupported for this engine |
 | `pygraph.sdpa_fp8`, FROST SM90 decode body (`sdpa_fwd_sm90_decode_fp8`, engine 20587; D128, at most 128 query rows per KV head, dense or paged K/V) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Supported (tested H100 NVL configurations: replay of O, Stats and Amax_O bytes unsplit and split, and batch invariance at a fixed split count, dense and paged, a sliding window on the causal diagonal and the two-consumer body at 32 or more rows per CTA included; [coverage](../../test/python/determinism_goldens/README.md#sm90-fp8-decode-body-engine-20587-2026-12-23-pt)) | Unsupported for this engine | Unsupported for this engine |
 | `pygraph.sdpa_fp8`, FROST D512 paged KV with dense Q | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Supported (tested configurations) |
@@ -393,17 +393,22 @@ it and an explicit record is unverified. See the
 
 The D128 per-tensor FP8 swap-AB decode tile (the SM100 and SM107 engines) has
 the same in-launch form, for FP16/BF16 O without Amax, at 2 to 16 chunks on
-the 16- and 32-column tiles and their token units. The default plan takes it on
-148-, 152- and 212-SM parts up to a unit bound per split and tile width, at the
-split it chose; elsewhere it is an explicit knob record. In the tested
-configurations (2 to 16 chunks; head ratios 8/1, 8/8, 16/2 and 32/4; pages of
-16 and 64 and a dense cache; live lengths including 0 and 1) both forms store
-identical O and Stats bytes, and at a fixed split count a sequence keeps its
-bytes alone, among 8 and among 66, reordered and duplicated. Verified on
-compute capability 10.0 (68 and 152 SMs), 10.3 and 10.7; the 64-row body and
-other compute capabilities decline the form. See the
-[coverage record](../../test/python/determinism_goldens/README.md#sm100-d128-fp8-swap-ab-in-launch-reduction-2026-12-11-pt)
-and the [paged D128 record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-swap-ab-past-sixteen-rows-2026-12-21-pt).
+every tile: the 16- and 32-column units, their token units and the 64-row body.
+The default plan takes it for packed plans at the split it chose: for the 16-
+and 32-column units up to a unit bound per part, split and tile width on 148-,
+152- and 212-SM parts, for the 64-row body up to one wave of its clusters;
+elsewhere it is an explicit knob record. In the tested configurations (2, 4, 8
+and 16 chunks; head ratios
+8/1, 8/8, 16/1, 16/2, 32/4 and 48/4; pages of 16 and 64 and a dense cache; a
+bottom-right window on the 64-row body; live lengths including 0 and 1) both
+forms store identical O and Stats bytes, and at a fixed split count a sequence
+keeps its bytes alone, among 8 and among 64, reordered and duplicated.
+Verified on compute capability 10.0 (68 and 152 SMs), 10.3 and 10.7, the 64-row
+body on the 152- and 212-SM parts; other compute capabilities decline the form.
+See the
+[coverage record](../../test/python/determinism_goldens/README.md#sm100-d128-fp8-swap-ab-in-launch-reduction-2026-12-11-pt),
+the [paged D128 record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-swap-ab-past-sixteen-rows-2026-12-21-pt)
+and the [64-row body record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-64-row-in-launch-reduction-2026-12-26-pt).
 
 The paged D128 rendering of the SM100 half swap-AB decode tile has the same
 in-launch form. The default plan takes it on 148-SM parts for 2, 4, 8 and 16

@@ -939,7 +939,6 @@ def _fp8_request(**knobs):
         (dict(stats_log2=True), "does not carry"),
         (dict(half_o=False), "does not carry"),
         (dict(has_amax=True), "does not carry"),
-        (dict(q_tile=64), "64-row decode body"),
     ],
 )
 def test_fp8_contract_predicate_rows(kwargs, reason):
@@ -958,9 +957,8 @@ def test_fp8_contract_predicate_rows(kwargs, reason):
         (dict(dtype_o=cudnn.data_type.FP8_E4M3), {}, "does not carry"),
         (dict(has_stats_log2=True), {}, "does not carry"),
         (dict(has_sink=True), {}, "does not carry"),
-        (dict(b=64, s_q=5), dict(tile_m=64), "64-row decode body"),
     ],
-    ids=["unsplit", "split32", "amax", "fp8-out", "log2-stats", "sink", "body64"],
+    ids=["unsplit", "split32", "amax", "fp8-out", "log2-stats", "sink"],
 )
 def test_fp8_row_declines_a_request_outside_the_form(overrides, knobs, reason):
     caps = SPECS[fp8_swap_ab.NAME].capabilities
@@ -975,6 +973,8 @@ def test_fp8_row_admits_an_explicit_record_of_the_form():
     caps = SPECS[fp8_swap_ab.NAME].capabilities
     for split in range(2, 17):
         assert engines.mismatch(caps, fp8_facts(), _fp8_request(split_kv=split)) is None
+        # the 64-row body (33-64 packed rows) folds its splits in the launch too
+        assert engines.mismatch(caps, fp8_facts(b=64, s_q=5), _fp8_request(split_kv=split, tile_m=64)) is None
 
 
 FP8_GRID = [
@@ -1028,7 +1028,22 @@ def test_fp8_rule_follows_the_recorded_rows(monkeypatch):
         # The other line's rows do not apply at this SM count.
         other = (10, 7) if line == (10, 0) else (10, 0)
         if (other, sm, split, cols) not in heur.FUSED_FP8_SWAP_AB_UNIT_BOUND:
-            assert not heur.fused_selected(fp8_facts(b=1, cc=other, device_sm_count=sm), k, FP8_SWAP_AB_SM107 if other == (10, 7) else fp8_swap_ab.NAME)
+            other_name = FP8_SWAP_AB_SM107 if other == (10, 7) else fp8_swap_ab.NAME
+            assert not heur.fused_selected(fp8_facts(b=1, cc=other, device_sm_count=sm), k, other_name)
     monkeypatch.setattr(heur, "FUSED_FP8_SWAP_AB_UNIT_BOUND", {})
     for cell in FP8_GRID[::7]:
         assert all(not k.cluster_reduce for name, k in _plans(_fp8_grid_facts(*cell)) if name == fp8_swap_ab.NAME), cell
+
+
+@pytest.mark.parametrize("cc, sm", [((10, 0), 148), ((10, 0), 152), ((10, 3), 152), ((10, 7), 212)])
+def test_fp8_body64_rule_takes_one_wave_of_clusters(cc, sm):
+    """The 64-row body (40 packed rows here) reduces in the launch up to the part's co-resident one-SM clusters of its split,
+    the capability's cluster fill of the SM count, and keeps the two launches one unit past them or with an Amax output."""
+    name = fp8_swap_ab.NAME if cc != (10, 7) else FP8_SWAP_AB_SM107
+    for split in (2, 4, 8, 16):
+        k = _fp8_request(split_kv=split, cluster_reduce=None, tile_m=64)
+        units = heur.one_sm_clusters(fp8_facts(cc=cc, device_sm_count=sm, s_q=5), split)
+        assert 0 < units * split <= sm, (cc, sm, split, units)
+        sel = [heur.fused_selected(fp8_facts(b=b, cc=cc, device_sm_count=sm, s_q=5), k, name) for b in (1, units, units + 1)]
+        assert sel == [True, True, False], (cc, sm, split, units)
+        assert not heur.fused_selected(fp8_facts(b=1, cc=cc, device_sm_count=sm, s_q=5, amax_o_t=object()), k, name)
