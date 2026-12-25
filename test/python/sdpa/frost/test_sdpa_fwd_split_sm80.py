@@ -190,3 +190,27 @@ def test_split_workspace_128_byte_alignment(dtype, graph_mode, pack_gqa, cudnn_h
         pack_gqa=pack_gqa,
         heads=(3, 1),
     )
+
+
+@pytest.mark.parametrize("sq", [65535, 65536])
+def test_chain_walk_long_query_launch(sq):
+    """A deep sink-free split over a long dense query takes the chain walk; its rows past grid Y's 65535 still launch."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
+    from cudnn.sdpa.fwd.kernels.sm80 import prepared_host
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    b, h, d, sk, splits = 1, 1, 64, 4096, 32
+    assert prepared_host.combine_form(b, h, sq, d, splits, False) == comb.DECODE_GRID_CHAIN_WALK
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    q = torch.randn((b, sq, h, d), generator=gen, device="cuda", dtype=torch.float16).transpose(1, 2)
+    k = torch.randn((b, h, sk, d), generator=gen, device="cuda", dtype=torch.float16)
+    v = torch.randn((b, sk, h, d), generator=gen, device="cuda", dtype=torch.float16).transpose(1, 2)
+    o = torch.full((b, sq, h, d), float("nan"), device="cuda", dtype=torch.float16).transpose(1, 2)
+    api = SdpaFwdDslSm80(q, k, v, o, split_kv=splits)
+    assert api.check_support()
+    api.compile()
+    ws = torch.empty(api.scratch_workspace_bytes(), dtype=torch.uint8, device="cuda")
+    api.execute(q, k, v, o, None, workspace=ws)
+    torch.cuda.synchronize()
+    ref = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float())
+    torch.testing.assert_close(o.float(), ref, atol=4e-3, rtol=1e-2)
