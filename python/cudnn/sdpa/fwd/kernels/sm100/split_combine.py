@@ -2431,8 +2431,10 @@ def _combine_chain_walk_kernel(
         launch_dependent_grids()
     tidx, _, _ = cute.arch.thread_idx()
     lane = tidx % cutlass.Int32(32)
-    head = cute.arch.block_idx()[0] * cutlass.Int32(ROWS_PER_BLOCK) + tidx // cutlass.Int32(32)
-    q_row = cute.arch.block_idx()[1]
+    # Grid X runs over (q_row, head block), head blocks fastest: S_q on grid Y would cap the rows at 65535.
+    head_blocks = (n_heads + cutlass.Int32(ROWS_PER_BLOCK - 1)) // cutlass.Int32(ROWS_PER_BLOCK)
+    head = (cute.arch.block_idx()[0] % head_blocks) * cutlass.Int32(ROWS_PER_BLOCK) + tidx // cutlass.Int32(32)
+    q_row = cute.arch.block_idx()[0] // head_blocks
     batch = cute.arch.block_idx()[2]
 
     # A warp past H (last block only) has no row; there is no block-level barrier below.
@@ -2771,7 +2773,7 @@ def _launch_combine(
                 stats_log2,
                 use_pdl,
             ).launch(
-                grid=((H + ROWS_PER_BLOCK - 1) // ROWS_PER_BLOCK, SQ, B),
+                grid=(((H + ROWS_PER_BLOCK - 1) // ROWS_PER_BLOCK) * SQ, 1, B),
                 block=[cute.math.min(cutlass.Int32(H), cutlass.Int32(ROWS_PER_BLOCK)) * 32, 1, 1],
                 max_number_threads=[THREADS, 1, 1],
                 stream=stream,
