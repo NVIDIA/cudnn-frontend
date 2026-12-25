@@ -2333,6 +2333,19 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             "a THD split under shape overrides without max_total_seq_len_q reserves a fixed partial budget, "
             "so it runs the device-chosen count (SPLIT_KV_RUNTIME=1)"
         )
+    if (
+        knobs is not None
+        and (knobs.split_kv or 1) > 1
+        and knobs.split_kv_runtime
+        and unbounded_override_split(facts)
+        and device_split_domain(capabilities, facts)
+    ):
+        from .heuristics import unsplit_sibling
+
+        try:
+            unsplit_sibling(facts)
+        except ValueError:
+            return "an unbounded-override THD split runs launches too large for two partials on an unsplit plan, and no unsplit plan serves this graph"
     if knobs is not None and knobs.kv_chunk_split and not capabilities.batch_invariant:
         return "KV_CHUNK_SPLIT (an absolute KV chunk split) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:

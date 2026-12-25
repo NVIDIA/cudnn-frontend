@@ -6059,6 +6059,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 if getattr(self, "_unsplit_sibling", False):
                     # The declared capacity bounds nothing here; a launch too large for two partials runs the sibling.
                     rows = min(rows, rule_tokens)
+                    # Only the rows bound a launch on this path; B x S_q may exceed Int32.
+                    capacity = min(capacity, rows)
                 return thd_split_workspace(base, DEVICE_SPLIT_MAX, capacity, qh, self.head_dim_v, rows=rows)
             return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v)
         # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
