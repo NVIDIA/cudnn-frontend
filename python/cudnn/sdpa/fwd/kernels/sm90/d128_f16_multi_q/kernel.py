@@ -598,6 +598,7 @@ class SM90FusedMultiHeadAttentionForward:
         if o_scale and not self.low_bit_kv:
             raise ValueError("prefill_d128_f16_sm90: o_scale is the V descale of FP8 K/V")
         thd192 = persistent and thd_varlen and head_dims == D192_128_FLAVOR
+        self.alternate_mma = thd192
         self.reg_budgets = self.LOAD_REG_BUDGETS if self.fp8 or thd192 else self.REG_BUDGETS
         self.softmax_rendezvous = self.fp8
         if self.low_bit_kv:
@@ -655,6 +656,7 @@ class SM90FusedMultiHeadAttentionForward:
         self.bar_v_tail = 3
         # softmax_rendezvous: both compute warpgroups, once a KV tile.
         self.bar_softmax_order = 4
+        self.bar_mma_base = 5
 
         self.threads_per_cta = len(self.REG_BUDGETS) * cute.arch.THREADS_PER_WARPGROUP
 
@@ -1594,6 +1596,8 @@ class SM90FusedMultiHeadAttentionForward:
         kv_seq_idx = (work.kv_right - 1) * self.KV_TILE
         qk_tile = SimpleNamespace(q_desc=mma_params.q_desc, k_desc=mma_params.k_desc + stage * self.k_stage_units)
         bars.mb_tma_k_full[stage].wait(k_state.phase)
+        if cutlass.const_expr(self.alternate_mma):
+            prims.barrier_cta_sync(self.bar_mma_base + basic_params.w, thread_count=2 * cute.arch.THREADS_PER_WARPGROUP)
         mma_qk(
             qk_tile,
             s_regs,
@@ -1602,7 +1606,11 @@ class SM90FusedMultiHeadAttentionForward:
             k_steps=self.qk_k_steps,
             q_slab_rows=self.Q_TILE,
             k_slab_rows=self.KV_TILE,
+            wg_wait=-1 if cutlass.const_expr(self.alternate_mma) else 0,
         )
+        if cutlass.const_expr(self.alternate_mma):
+            prims.barrier_cta_arrive(self.bar_mma_base + 1 - basic_params.w, 2 * cute.arch.THREADS_PER_WARPGROUP)
+            prims.wgmma_wait_group_sync_aligned(0)
         prims.bar_warp_sync(cute.arch.FULL_MASK)
         if prims.elect_sync():
             bars.mb_tma_k_empty[stage].arrive()
@@ -1663,6 +1671,8 @@ class SM90FusedMultiHeadAttentionForward:
         # P(t-1) in RS word order (word 2*k_frag+row_half), read before anything is issued.
         probability_words = p_words.load(0, self.p_words).bitcast(cutlass.Uint32)
         bars.mb_tma_k_full[k_stage].wait(k_state.phase)
+        if cutlass.const_expr(self.alternate_mma):
+            prims.barrier_cta_sync(self.bar_mma_base + basic_params.w, thread_count=2 * cute.arch.THREADS_PER_WARPGROUP)
         mma_qk(
             qk_tile,
             s_regs,
@@ -1683,6 +1693,8 @@ class SM90FusedMultiHeadAttentionForward:
         # Every PV accumulates: O starts at zero (compute_warp_group), so PV(0) needs no first form.
         mma_pv(pv_tile, probability_words, False, ab_dtype=self.storage_dtype, k_steps=self.pv_k_steps, v_slab_units=self.HEAD_V * 8, wg_wait=-1)
         # QK(t) has retired (groups complete in commit order); PV(t-1) may still run.
+        if cutlass.const_expr(self.alternate_mma):
+            prims.barrier_cta_arrive(self.bar_mma_base + 1 - basic_params.w, 2 * cute.arch.THREADS_PER_WARPGROUP)
         prims.wgmma_wait_group_sync_aligned(1)
         prims.bar_warp_sync(cute.arch.FULL_MASK)
         if prims.elect_sync():
@@ -2435,7 +2447,7 @@ class SM90FusedMultiHeadAttentionForward:
     def item_params(self, cta, work):
         """One item's basic_params and mma_params, as compute_warp_group builds them."""
         row_base = work.q_base + cta.w * self.WG_ROWS
-        basic_params = SimpleNamespace(bars=cta.bars, local_tid=cta.local_tid, work=work, row_base=row_base)
+        basic_params = SimpleNamespace(bars=cta.bars, local_tid=cta.local_tid, work=work, row_base=row_base, w=cta.w)
         mma_params = SimpleNamespace(o_regs=cta.output, q_desc=cta.q_desc, k_desc=cta.k_desc, v_desc=cta.v_desc)
         return basic_params, mma_params
 
@@ -2693,6 +2705,10 @@ class SM90FusedMultiHeadAttentionForward:
             v_desc=wgmma_descriptor(sV.base, mn_major=True, slab_rows=self.KV_TILE),
             softmax_params=self.softmax_setup(scale, anchor, partial_sum, alpha, self.bias_view(bias, bars, w) if cutlass.const_expr(self.has_bias) else None),
         )
+        if cutlass.const_expr(self.alternate_mma):
+            if w == 1:
+                # Group 0 issues first. Each group then hands off after issue, before waiting on the result.
+                prims.barrier_cta_arrive(self.bar_mma_base, 2 * cute.arch.THREADS_PER_WARPGROUP)
         self.walk_items(cta)
         if local_tid < cute.arch.WARP_SIZE:
             tma_store_wait(0)
