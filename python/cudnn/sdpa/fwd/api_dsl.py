@@ -1987,8 +1987,13 @@ class SdpaFwdDsl(APIBase):
         return bool(getattr(self, "batch_invariant", False)) and self.split_kv > 1
 
     def _stats_planes(self) -> int:
-        """Planes of the split Stats region: 2 for the batch-invariant split's (ms, L) and the SM90 FP8 decode split's (max, log-sum), else 1."""
-        return 2 if self._bi_split() or (getattr(self, "_decode_fp8", False) and self.split_kv > 1) else 1
+        """Planes of the split Stats region: 2 for the batch-invariant split's (ms, L), 4 for the SM90 FP8 decode split's raw-max slab
+        (split_combine.RAW_STATS_PLANES), else 1."""
+        if getattr(self, "_decode_fp8", False) and self.split_kv > 1:
+            from cudnn.sdpa.fwd.kernels.sm100.split_combine import RAW_STATS_PLANES
+
+            return RAW_STATS_PLANES
+        return 2 if self._bi_split() else 1
 
     def _fp32_partial_split(self) -> bool:
         """Whether this launch's partials are fp32.

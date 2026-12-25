@@ -191,9 +191,11 @@ class SdpaDenseBinder {
         // A batch-invariant split: FP32 partials on the O port itself and a Stats region of two slabs (ms, L).
         bi_split_    = py::hasattr(spec, "bi_split") && flag("bi_split");
         fp32_o_port_ = py::hasattr(spec, "fp32_o_port") && flag("fp32_o_port");
-        // Planes of the split Stats region: two for the batch-invariant (ms, L) and the FP8 decode's (max, log-sum).
+        // Planes of the split Stats region: two for the batch-invariant (ms, L), four for the FP8 decode's raw-max
+        // slab.
         stats_planes_ = py::hasattr(spec, "stats_planes") ? integer("stats_planes") : (bi_split_ ? 2 : 1);
-        if (stats_planes_ != 1 && stats_planes_ != 2) invalid("native split binding takes one or two Stats planes");
+        if (stats_planes_ != 1 && stats_planes_ != 2 && stats_planes_ != 4)
+            invalid("native split binding takes one, two or four Stats planes");
         ragged_        = flag("ragged");
         ragged_q_lens_ = py::hasattr(spec, "ragged_q_lens") ? integer("ragged_q_lens") : 0;
         if (ragged_q_lens_ < 0 || ragged_q_lens_ > 2 || (ragged_q_lens_ && !ragged_))
