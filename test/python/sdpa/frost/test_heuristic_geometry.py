@@ -300,6 +300,78 @@ def test_nonpaged_split_choice_obeys_physical_launch_bounds(batch, heads, q, kv,
         assert (splits, packed) == (1, False)
 
 
+def _short_q_thd(**kw):
+    base = dict(b=2, h_q=32, h_kv=8, s_q=1, s_kv=8192, thd=True, padded=True, has_cu_seq_len=True, causal=True, bottom_right=True)
+    base.update(kw)
+    return _facts(**base)
+
+
+@requires_dsl
+@pytest.mark.parametrize("d,h_q,h_kv", [(128, 32, 8), (128, 56, 8), (128, 32, 32), (64, 64, 8), (64, 16, 2)])
+@pytest.mark.parametrize("b,s_q,s_kv", [(1, 1, 8192), (2, 4, 4096), (64, 7, 32768), (8, 2, 1024), (2, 1, 300)])
+def test_short_q_nonpaged_thd_split_obeys_launch_budget(d, h_q, h_kv, b, s_q, s_kv):
+    """Native nonpaged THD at 1-7 query rows splits within the shared budget (two waves of CTAs, four KV tiles per split), and
+    the split set leads the row's sets on a plan the single-Q engine admits."""
+    facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=s_kv, d_qk=d, d_v=d)
+    splits, packed = heur.nonpaged_thd_split_choice(SPEC.capabilities, facts)
+    if splits == 1:
+        return
+    g = h_q // h_kv if packed else 1
+    assert facts.b * -(-s_q // (128 // g)) * (h_q // g) * splits <= 2 * facts.device_sm_count
+    assert -(-s_kv // 128) // splits >= 4
+    lead = heur._knob_sets(SPEC, facts)[0]
+    assert (lead.cga, lead.split_kv, lead.pack_gqa) == (1, splits, packed)
+    single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+    assert mismatch(single_q.capabilities, facts, lead) is None
+
+
+@requires_dsl
+@pytest.mark.parametrize("d", [64, 128])
+def test_short_q_nonpaged_thd_split_serves_underfilled_long_cache(d):
+    """One query row per request over a long cache on a launch far below one wave splits the cache."""
+    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, _short_q_thd(d_qk=d, d_v=d))[0] > 1
+
+
+@requires_dsl
+@pytest.mark.parametrize(
+    "other",
+    [
+        dict(device_cc=(10, 3)),
+        dict(shape_overrides=True),
+        dict(s_q=8),
+        dict(h_q=34, h_kv=2),
+        dict(window_left=127),
+        dict(has_sink=True),
+        dict(bottom_right=False),
+        dict(d_qk=64, d_v=64, dtype=cudnn.data_type.HALF),
+        dict(d_qk=192, d_v=128),
+    ],
+)
+def test_short_q_nonpaged_thd_split_stays_in_measured_domain(other):
+    """Outside the measured short-Q domain the row keeps its previous split policy."""
+    assert heur._sm100_short_q_thd_split(SPEC.capabilities, _short_q_thd())
+    assert not heur._sm100_short_q_thd_split(SPEC.capabilities, _short_q_thd(**other))
+
+
+@requires_dsl
+@pytest.mark.parametrize(
+    "d,h_q,h_kv,s_q,packed_first",
+    [
+        (64, 64, 8, 32, True),
+        (64, 64, 8, heur.SM100_THD_D64_PACK_MAX_S_Q, True),
+        (64, 64, 8, 2 * heur.SM100_THD_D64_PACK_MAX_S_Q, False),
+        (128, 40, 8, 12, True),
+        (128, 48, 4, 64, True),
+    ],
+)
+def test_nonpaged_thd_pack_first_follows_group_and_length(d, h_q, h_kv, s_q, packed_first):
+    """Where the multi-Q row can pack the group, nonpaged causal THD lists packing first: every integral d128 group, d64 up to its
+    query-length bound."""
+    multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
+    facts = _short_q_thd(b=4, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=4096, d_qk=d, d_v=d)
+    assert heur._pack_gqa_points(multi_q.capabilities, facts, 128)[0] is packed_first
+
+
 @requires_dsl
 @pytest.mark.parametrize("kv_past_bound", [False, True])
 def test_nonpaged_d192_split_reaches_long_caches(kv_past_bound):
