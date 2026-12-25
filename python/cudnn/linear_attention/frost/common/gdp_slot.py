@@ -194,10 +194,11 @@ def forward_operand_refusal(ports, steps: int, checkpoint: int = 0, after_block:
     ``[P, HO, K, K]``; ``O`` ``[T, HO, V]``; ``final_state`` ``[N, HO, V, K]``;
     ``composed_initial_state`` ``[1, HO, V, K]``.  Three operands may hold more rows than the call addresses: a pool
     with ``state_indices`` (the rule bounds the declaration and the indices are held on the device as before;
-    ``final_state`` is then the pool, of the pool's rows), ``train_states`` (:func:`block_start_rows` or more: a row per block start is
-    written) and ``state_checkpoints`` (the rows of ``checkpoint`` sub-tokens, one more per sequence without
-    ``after_block``, or more).  An output states its dims (``graph.gdp`` infers them); its element type is not read here (a graph
-    context may fill it in) except a ``final_state`` beside an ``initial_state``, which has the seed's; offsets for no sequence go with no token.  Any other extent or element type is not the call's."""
+    ``final_state`` is then the pool, of the pool's rows), ``train_states`` (:func:`block_start_rows` or more: a row
+    per block start is written) and ``state_checkpoints`` (the rows of ``checkpoint`` sub-tokens, one more per sequence without
+    ``after_block``, or more).  An output states its dims (``graph.gdp`` infers them); its element type is not read
+    here (a graph context may fill it in) except a ``final_state`` beside an ``initial_state``, which has the seed's;
+    offsets for no sequence go with no token.  Any other extent or element type is not the call's."""
     kind, dims = ports["q"]
     if len(dims) != 3 or kind not in IO_KINDS:
         return (TypeError if len(dims) == 3 else ValueError), f"q must be bfloat16 or float16 [tokens, H, K], got {kind} {list(dims)}"
