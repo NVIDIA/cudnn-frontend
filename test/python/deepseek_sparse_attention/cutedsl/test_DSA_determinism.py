@@ -216,6 +216,8 @@ DKV_LAYOUTS = {
     "shards-h64-d512-k64-bf16": (64, 512, 64, torch.bfloat16, (17, 300), (1000, 1000), "shards", "generic_m64/shards"),
     "rank-fused-h128-d512-k128-bf16": (128, 512, 128, torch.bfloat16, (40, 60), (8192, 16384), "records", "h128_2cta_m64/rank-fused"),
     "rank-setup-h128-d512-k1024-bf16": (128, 512, 1024, torch.bfloat16, (40, 60), (8192, 16384), "records", "h128_2cta_m64/rank-setup"),
+    "rank-h96-d576-k128-bf16": (96, 576, 128, torch.bfloat16, (17, 60), (8192, 16384), "records", "h96_d576_2cta_m64/rank-1-round"),
+    "rank-sorted-h96-d576-k1024-bf16": (96, 576, 1024, torch.bfloat16, (17, 60), (2200, 2201), "records", "h96_d576_2cta_m64/rank-1-round/sorted"),
     "rank-h128-d576-k128-bf16": (128, 576, 128, torch.bfloat16, (17, 60), (8192, 16384), "records", "h128_d576_2cta_m64/rank-1-round"),
     "rank-sorted-h128-d576-k1024-bf16": (128, 576, 1024, torch.bfloat16, (17, 60), (2200, 2201), "records", "h128_d576_2cta_m64/rank-1-round/sorted"),
 }
@@ -226,6 +228,7 @@ DKV_SELECTION_LAYOUTS = (
     "chain-h64-d512-k128-bf16",
     "rank-fused-h128-d512-k128-bf16",
     "rank-setup-h128-d512-k1024-bf16",
+    "rank-h96-d576-k128-bf16",
     "rank-h128-d576-k128-bf16",
 )
 DKV_REPLAY_CASES = (
@@ -247,6 +250,7 @@ DKV_MODE_PAIRS = {
     "chain-vs-shards-h64-d512-k128-bf16": ("chain-h64-d512-k128-bf16", "chain", "shards", ("out", "max_logits", "lse", "d_sink")),
     "rank-vs-private-planes-h128-d512-k128-bf16": ("rank-fused-h128-d512-k128-bf16", "records", "shards", BATCH_INVARIANT_RESULTS),
     "rank-vs-private-planes-h128-d512-k1024-bf16": ("rank-setup-h128-d512-k1024-bf16", "records", "shards", BATCH_INVARIANT_RESULTS),
+    "rank-vs-private-planes-h96-d576-k128-bf16": ("rank-h96-d576-k128-bf16", "records", "shards", BATCH_INVARIANT_RESULTS),
     "rank-vs-private-planes-h128-d576-k128-bf16": ("rank-h128-d576-k128-bf16", "records", "shards", BATCH_INVARIANT_RESULTS),
 }
 
@@ -290,7 +294,6 @@ def dkv_route(inputs, dkv_mode):
     Records plans that interleave their waves append ``/strided``; H128 D576 plans that sort Top-K rows ``/sorted``.
     """
     from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100, _interface_sm100_d576
-    from cudnn.deepseek_sparse_attention.sparse_attention_backward.dsa_bwd_sm100_h128_d576_2cta_rank_shard import RANK_SORT_MIN_TOPK
 
     q, kv, idx = inputs["q"], inputs["kv"], inputs["topk_idxs"]
     total_q, heads, dim = q.shape
@@ -317,7 +320,7 @@ def dkv_route(inputs, dkv_mode):
     else:
         rounds = _interface_sm100_d576._rank_shard_rounds(kv.shape[0], idx.shape[1], True, heads, plan._dkv_mode)
         layout = f"rank-{rounds}-round" if rounds else "private-planes"
-        layout += "/sorted" if rounds and idx.shape[1] >= RANK_SORT_MIN_TOPK else ""
+        layout += "/sorted" if _interface_sm100_d576._rank_shard_sort(kv.shape[0], idx.shape[1], True, heads, plan._dkv_mode) else ""
     return f"{backend}/{layout}"
 
 

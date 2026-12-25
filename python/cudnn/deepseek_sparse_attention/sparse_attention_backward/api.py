@@ -88,8 +88,8 @@ class SparseAttentionBackward(APIBase):
         neither choice can change during CUDA Graph replay.
 
         ``deterministic_dkv_mode`` selects the dKV storage of deterministic
-        SM90 plans and SM100 plans of the generic M64 kernel and H128 D512/D576
-        two-CTA kernels, and is compiled into the plan:
+        SM90 plans and SM100 plans of the generic M64 kernel and H128 D512 or
+        H96/H128 D576 two-CTA kernels, and is compiled into the plan:
 
         - ``'records'`` (default): conflict-rank storage. SM90 uses four dense
           planes: the queries that select each KV row, ranked in query
@@ -98,9 +98,10 @@ class SparseAttentionBackward(APIBase):
           plans put rank ``k`` in dense plane ``k`` while it fits and use
           slot-private overflow records otherwise; records and planes are
           combined in a fixed order. Shapes whose conflict-rank workspace would
-          exceed the ``'shards'`` layout use that layout instead. H128 two-CTA plans use
-          their own conflict-rank storage where its workspace fits their
-          private-plane layout, and that layout elsewhere.
+          exceed the ``'shards'`` layout use that layout instead. H128 D512 and
+          H96/H128 D576 two-CTA plans use their own conflict-rank storage where
+          its workspace fits their private-plane layout, and that layout
+          elsewhere.
         - ``'chain'``: the chain relay (every head block of a wave in one
           launch; the CTAs sharing a plane row add along a per-row chain in a
           fixed order) where its workspace fits, and the ``'records'`` rule
@@ -485,6 +486,7 @@ class SparseAttentionBackward(APIBase):
                     _iface_d576._logical_dkv(
                         self.q_desc.shape[0], self.kv_desc.shape[0], self.q_desc.shape[1], self.topk_idxs_desc.shape[1], self.deterministic, self._dkv_dtype
                     ),
+                    _iface_d576._rank_shard_sort(*rank_args),
                 )
             return
         if self.deterministic and self._device_major == 10:
@@ -564,11 +566,10 @@ class SparseAttentionBackward(APIBase):
         exact specialization even when it exceeds the automatic budget. Without
         one, generic deterministic plans use conflict-rank storage when it is
         not larger than the shard or relay layout.
-        Deterministic H128 D512 and D576 two-CTA plans use conflict-rank dKV
-        storage when it fits their private-plane layout (128 D512 or 96 D576
-        FP32 planes) and that layout otherwise and under
-        ``deterministic_dkv_mode='shards'``; H96 D576 two-CTA plans use the
-        96-plane layout. The D576 conflict-rank size depends on the SM count of the plan
+        Deterministic H128 D512 and H96/H128 D576 two-CTA plans use
+        conflict-rank dKV storage when it fits their private-plane layout (128
+        D512 or 96 D576 FP32 planes) and that layout otherwise and under
+        ``deterministic_dkv_mode='shards'``. The D576 conflict-rank size depends on the SM count of the plan
         device (the cluster pairs each wave round launches), so query it for
         the device that executes the plan: a size from a device with fewer SMs
         can be too small, and ``execute()`` then rejects the workspace. On

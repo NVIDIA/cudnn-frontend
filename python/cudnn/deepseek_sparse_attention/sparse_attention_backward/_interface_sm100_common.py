@@ -130,9 +130,9 @@ def _workspace_shapes_sm100(
 
     Generic deterministic M64 launches use the adaptive shard specialization,
     including the row-aware cluster relay for large KV extents. Deterministic
-    H128 D512 and D576 two-CTA plans use conflict-rank dKV storage when it fits
-    their private-plane layout (128 D512 planes, 96 D576 planes), which they use
-    otherwise and under ``dkv_mode='shards'``, as do H96 D576 two-CTA plans. An
+    H128 D512 and H96/H128 D576 two-CTA plans use conflict-rank dKV storage
+    when it fits their private-plane layout (128 D512 planes, 96 D576 planes),
+    which they use otherwise and under ``dkv_mode='shards'``. An
     unspecified backend retains the conservative 128-plane capacity.
     Conflict-rank D576 plans size their per-slot regions for ``launch_pairs``
     cluster pairs per round (the device's launched wave) when given, else for
@@ -166,7 +166,12 @@ def _workspace_shapes_sm100(
         words = rank_merged_workspace_words(total_s_kv, max_topk, _H128_D512_TWO_CTA_RECORD, _H128_D512_TWO_CTA_WAVE)
         rows = -(-words // _H128_D512_TWO_CTA_RECORD)
         return workspace_lse_odo_shape, (1, 1, rows, _H128_D512_TWO_CTA_RECORD * (acc_dtype.width // 8))
-    if deterministic and backend == "h128_d576_2cta_m64" and num_heads == 128 and _h128_d576_rank_shard_selected(total_s_kv, max_topk, dkv_mode):
+    if (
+        deterministic
+        and backend in ("h96_d576_2cta_m64", "h128_d576_2cta_m64")
+        and num_heads in (96, 128)
+        and _h128_d576_rank_shard_selected(total_s_kv, max_topk, dkv_mode)
+    ):
         record = rank_d576_record(max_topk)
         rows = conflict_rank_rows(total_s_kv, max_topk, record, _H128_D576_TWO_CTA_MAX_WAVE, launch_pairs)
         return workspace_lse_odo_shape, (1, 1, rows, record * (acc_dtype.width // 8))
@@ -283,18 +288,18 @@ def flash_attn_bwd_sm100_workspace_size(
     or 64-CTA logical relay and reports that specialization's complete
     workspace. The 32-/64-CTA options use two/four ordered 16-CTA physical
     launches.
-    Deterministic H128 D512 (``h128_2cta_m64``) and H128 D576
-    (``h128_d576_2cta_m64``) plans size conflict-rank dKV storage when
-    ``max_topk`` is given and the extents select it; it never exceeds their
-    private-plane layout (128 D512 or 96 D576 FP32 planes), which they use
-    otherwise and with ``dkv_mode='shards'``, and which ``max_topk=None``
-    reports as an upper bound for every top-k width. The D576 conflict-rank
-    size also depends on the cluster pairs each wave round launches, which
-    follow the device's SM count:
-    ``launch_pairs`` (``_deterministic_compact_slots`` of that SM count) gives
-    one device's size, and ``None`` sizes for the maximum of 76 pairs, an
-    upper bound for every device. H96 D576 two-CTA backends use the 96-plane
-    layout; unspecified backends use the conservative fixed 128-plane layout.
+    Deterministic H128 D512 (``h128_2cta_m64``) and H96/H128 D576
+    (``h96_d576_2cta_m64``, ``h128_d576_2cta_m64``) plans size conflict-rank
+    dKV storage when ``max_topk`` is given and the extents select it; it never
+    exceeds their private-plane layout (128 D512 or 96 D576 FP32 planes), which
+    they use otherwise and with ``dkv_mode='shards'``, and which
+    ``max_topk=None`` reports as an upper bound for every top-k width. The D576
+    conflict-rank size also depends on the cluster pairs each wave round
+    launches, which follow the device's SM count: ``launch_pairs``
+    (``_deterministic_compact_slots`` of that SM count) gives one device's
+    size, and ``None`` sizes for the maximum of 76 pairs, an upper bound for
+    every device. Unspecified backends use the conservative fixed 128-plane
+    layout.
     The result includes alignment padding and is the minimum byte count for a
     contiguous ``torch.uint8`` workspace with the default output dtype.
     For H128 D512, pass ``fp32_dkv=True`` to size for an FP32 output.
