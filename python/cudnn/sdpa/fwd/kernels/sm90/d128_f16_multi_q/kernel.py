@@ -1146,7 +1146,11 @@ class SM90FusedMultiHeadAttentionForward:
                 diagonal = q_token + work.kv_len - work.q_len if cutlass.const_expr(self.bottom_right) else q_token
                 for window in cutlass.range_constexpr(windows):
                     column_base = kv_seq_idx + 2 * (local_tid % 4) + 128 * window
-                    if cutlass.const_expr(active_masks & MASK_PADDED):
+                    # A bottom-right causal diagonal already ends within KV for every live row.
+                    if cutlass.const_expr(
+                        active_masks & MASK_PADDED
+                        and not (self.persistent and self.thd_varlen and active_masks & MASK_CAUSAL and self.bottom_right and self.window_right == 0)
+                    ):
                         column_masks[window] = score_prefix_mask_128(work.kv_len, column_base)
                     if cutlass.const_expr(active_masks & MASK_CAUSAL):
                         column_masks[window] = column_masks[window] & score_prefix_mask_128(diagonal + self.window_right, column_base, inclusive=True)
@@ -2332,7 +2336,8 @@ class SM90FusedMultiHeadAttentionForward:
             # The first key must be visible even to the last row of the CTA.
             lower = cute.math.max(cutlass.Int32(0), work.q_base + self.Q_TILE - 1 + diagonal - self.window_left)
             lo = cute.math.min(hi, cute.math.max(left, (lower + self.KV_TILE - 1) // self.KV_TILE))
-        if cutlass.const_expr(not self.q_rows_full):
+        # THD stores clip rows beyond the sequence. Those rows need no mask on interior KV tiles.
+        if cutlass.const_expr(not self.q_rows_full and not self.thd_varlen):
             if work.q_base + self.Q_TILE > work.q_len:
                 lo = hi
         masked_end = cute.math.min(work.iterations, cute.math.max(cutlass.Int32(1), right - hi))
