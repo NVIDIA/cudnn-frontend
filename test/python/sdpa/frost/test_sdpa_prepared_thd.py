@@ -2876,7 +2876,8 @@ def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, s
         if splits > 1:
             assert spec.split_workspace.splits == splits
             assert api.packed_thd_split and api._thd_spec.split_workspace == spec.split_workspace
-            assert api.template_params().thd_batch_one == (b == 1)
+            # SM103 packed splits share one compiled artifact across batch counts.
+            assert api.template_params().thd_batch_one == (b == 1 and torch.cuda.get_device_capability() != (10, 3))
         else:
             assert spec.split_workspace is None and not api.packed_thd_split
         assert workspace_bytes == spec.scratch_bytes == api.scratch_workspace_bytes()

@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import cudnn
+from cudnn._device import DeviceInfo
 from cudnn.api_base import TensorDesc
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.bwd import engines as backward
@@ -25,6 +26,9 @@ def declared_sm80(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    # A100's SM count and shared memory: the wide tile's wave rule reads them, and the CPU lane has no driver.
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 108))
+    monkeypatch.setattr(DeviceInfo, "shared_memory_per_multiprocessor", property(lambda self: 164 * 1024))
 
 
 def _descs(d=96, dv=80, *, bad_role=None, thd=False, singleton=False, s_q=32):

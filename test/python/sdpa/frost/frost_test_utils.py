@@ -722,7 +722,8 @@ def unread_matrix_loads(sass_lines) -> list:
     pairs, empty when each load feeds its consumer in front of every release. ``HMMA.16816`` reads 4 / 2 / 4 registers
     from its A / B / C operands and a ``.64`` / ``.128`` data operand 2 / 4; an address operand reads only the registers
     it names. A destination overwritten before it is read also counts as unread. A read under a predicate counts only when
-    the load carries the same predicate; a predicated write still counts as an overwrite."""
+    the load carries the same predicate and that predicate register has not been written since the load (a predicate
+    in the first three operands, or ``R2P``, counts as a write); a predicated write still counts as an overwrite."""
     code = []
     for line in sass_lines:
         m = re.search(r"/\*[0-9a-f]{4,}\*/\s+(.*?);", line)
@@ -736,6 +737,8 @@ def unread_matrix_loads(sass_lines) -> list:
         if not m:
             continue
         pending = {int(m.group(2)) + k for k in range(4 if m.group(1).endswith(".4") else 2 if m.group(1).endswith(".2") else 1)}
+        pred = re.search(r"U?P\d+", load_guard).group(0) if load_guard else None
+        same_guard = load_guard
         reason = "end of text"
         for guard, later in code[i + 1 :]:
             op, _, rest = later.partition(" ")
@@ -758,8 +761,11 @@ def unread_matrix_loads(sass_lines) -> list:
                 width = 1 if "[" in ops[k] else widths[k] if k < len(widths) else 1
                 return {int(r) + w for r in re.findall(r"\bR(\d+)\b", ops[k]) for w in range(width)}
 
-            if guard is None or guard == load_guard:
+            if guard is None or guard == same_guard:
                 pending -= set().union(set(), *(cover(k) for k in range(nd, len(ops))))
+            if pred and (pred in ops[:3] or op.startswith("R2P")):
+                # The guard no longer names the lanes that loaded, so later reads under it prove nothing.
+                same_guard = None
             if not pending:
                 break
             overwritten = pending & set().union(set(), *(cover(k) for k in range(nd)))
