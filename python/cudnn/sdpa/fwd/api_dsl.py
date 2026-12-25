@@ -1202,6 +1202,9 @@ class SdpaFwdDsl(APIBase):
         # APPENDED: the THD split count is chosen on the device at execute (the SPLIT_KV_RUNTIME knob); split_kv then only
         # marks the split path. Served by kernels compiled with TemplateParams.runtime_split.
         split_kv_runtime: bool = False,
+        # APPENDED: dense execute-time shape overrides. The kernel reads the live batch and sequence lengths from the bound
+        # operands, each at most its declaration. Served by the SM90 multi-Q owner; the lowering sets it on no other adapter.
+        dense_bounded: bool = False,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1452,6 +1455,7 @@ class SdpaFwdDsl(APIBase):
             raise NotImplementedError("per-key K / V scales (kv_scale_th) are served by the SM100 single-Q and SM90 batch-invariant bodies over FP8 K/V")
         self.kv_scale_th = bool(kv_scale_th)
         self.split_kv_runtime = bool(split_kv_runtime)
+        self.dense_bounded = bool(dense_bounded)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -4911,7 +4915,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # not the kernel's: the tile has no gate seams and compiles ungated.
             epilogue_gate=self.gate_desc is not None and not self._gate_in_combine(),
             thd_batch_one=(
-                self.packed_thd_split
+                (self.packed_thd_split and self._device_cc != (10, 3))
                 or (
                     self.thd
                     and not self.thd_decode_leg
@@ -5283,8 +5287,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 lse_kind="head" if self.thd_stats_head_major else "token",
                 paged_hnd=ps is not None and ps[1] < ps[2],
                 **(
-                    {"paged_v_hnd": self.paged and self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
-                    if self.flavor == SM100_NATIVE_D576_SHAPE
+                    {"paged_v_hnd": self._paged_pool_stride(self.v_desc)[1] < self._paged_pool_stride(self.v_desc)[2]}
+                    if self.paged and "paged_v_hnd" in _parameter_names(self._k_mod.compile_thd_split)
                     else {}
                 ),
                 **({"has_sink": True} if self.has_sink else {}),
@@ -6051,7 +6055,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 # tiles of tokens; twice the capacity keeps the floor of 2 for any step.
                 pack_g = self.h_q // self.h_kv if self.pack_gqa and self.h_q != self.h_kv else 1
                 rule_tokens = 3 * _device_sm_count(self.q_desc.device) * (128 // pack_g) // max(1, qh // pack_g)
-                rows = max(2 * capacity, rule_tokens)
+                rows = min(DEVICE_SPLIT_MAX * capacity, max(2 * capacity, rule_tokens))
+                if getattr(self, "_unsplit_sibling", False):
+                    # The declared capacity bounds nothing here; a launch too large for two partials runs the sibling.
+                    rows = min(rows, rule_tokens)
+                    # Only the rows bound a launch on this path; B x S_q may exceed Int32.
+                    capacity = min(capacity, rows)
                 return thd_split_workspace(base, DEVICE_SPLIT_MAX, capacity, qh, self.head_dim_v, rows=rows)
             return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v)
         # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
@@ -6064,7 +6073,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         return bool(
             self.packed_thd_split
             and self.split_kv_runtime
-            and self.paged
+            and (self.paged or getattr(self, "_unsplit_sibling", False))
             and self.flavor == (128, 128)
             and self._device_cc in ((10, 0), (10, 3))
             and not self.batch_invariant
@@ -6868,7 +6877,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 "SM90 SDPA: a diagonal band needs S_q + S_kv below 2**30 (Int32 band coordinates)",
             )
             causal = right == 0
-            bottom_right = self.causal_bottom_right or (unpadded and s_q == s_kv)
+            # A square declaration makes the two causal alignments one mask, unless overrides change the live lengths.
+            bottom_right = self.causal_bottom_right or (unpadded and s_q == s_kv and not self.dense_bounded)
             band = dict(causal=causal, window_left=left, window_right=right or None, bottom_right=None if bottom_right == causal else bottom_right)
         # Pending cases inspect the declared left bound, vacuous bounds included.
         pending = (
@@ -6946,6 +6956,24 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         if self.seq_q_lens_present or self.seq_kv_lens_present or self._fp8:
             # Dense runtime lengths, batch-invariant THD and FP8 keep one tile per CTA.
             persistent, causal_walk = False, 0
+        if self.dense_bounded:
+            self._not_implemented_error_if(
+                self.thd
+                or self.paged
+                or self.split_kv > 1
+                or self.bias_desc is not None
+                or self.batch_invariant
+                or self.pack_gqa
+                or self._fp8
+                or self._mixed_fp8_kv
+                or self._nvfp4_kv
+                or self.flavor not in _SM90_MULTI_Q_GEOMETRY,
+                "SM90 dense shape overrides run the half-precision multi-Q body, unsplit, unpaged, unbiased and unpacked",
+            )
+            self._not_implemented_error_if(self.sched_policy not in (None, SCHED_NATURAL), "SM90 dense shape overrides launch the live tiles in NATURAL order")
+            self._not_implemented_error_if(max(b, h_q) > 65535, "SM90 dense shape overrides launch heads and the live batch on grid y/z, each at most 65535")
+            # The grid is sized from the live extents on every launch.
+            persistent, causal_walk, sched = False, 0, SCHED_NATURAL
         if persistent_thd:
             # THD setup publishes the live tile count and reseeds the claim counter on every replay.
             persistent = True
@@ -7002,6 +7030,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             and not (self.thd and self.split_kv > 1)
             and self.k_desc.dtype == self.v_desc.dtype
             and tuple(self.k_desc.stride) == tuple(self.v_desc.stride),
+            dense_bounded=self.dense_bounded,
         )
         if self._fp8:
             # D128: contract_fp8.d128_kv_tile (128-key overlapped tiles for a causal band short of a long walk, 256-key
@@ -7983,15 +8012,22 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             #
             # Half templates and qualified per-tensor FP8/MXFP8 lowering write
             # sink-free partials; only the final combine folds the sink.
-            # THD queries over paged K/V split on the half general tile: compact per-token partials, then the packed combine.
+            # THD queries over paged K/V split on the half general and D256 tiles: compact per-token partials, then the packed combine.
             self._not_implemented_error_if(
-                self.thd and (not self.paged or self._fp8 or self.flavor is not None or decode_tile or self.thd_stats_padded or self.batch_invariant),
-                "split_kv > 1 over THD queries runs on the FP16/BF16 general tile over paged K/V with ragged Stats",
+                self.thd
+                and (
+                    not self.paged or self._fp8 or self.flavor not in (None, _SM120_D256_FLAVOR) or decode_tile or self.thd_stats_padded or self.batch_invariant
+                ),
+                "split_kv > 1 over THD queries runs on the FP16/BF16 general or D256 tile over paged K/V with ragged Stats",
             )
             # Every non-THD SM120 split grid except the flat D512/D576 one puts batch * split_kv on gridDim.y.
             self._not_implemented_error_if(
                 not self.thd and self.flavor not in _SM120_WIDE_F16_FLAVORS and int(self.q_desc.shape[0]) * self.split_kv > 65535,
                 "SM120 split_kv > 1 launches batch * split_kv on gridDim.y, at most 65535",
+            )
+            self._not_implemented_error_if(
+                self.thd and int(h_q) > 65535,
+                f"the packed THD split-KV combine launches H_q on gridDim.y, at most 65535; got H_q={int(h_q)}",
             )
             self._value_error_if(
                 self.has_sink
@@ -8994,13 +9030,32 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             self._rope_max_s and (self.seq_kv_lens_present or self.seq_q_lens_present),
             "SM80 SDPA: RoPE fusion is dense-unpadded-only",
         )
-        self._not_implemented_error_if(self.pack_gqa and self.thd, "SM80 PackGQA requires dense Q")
         self._value_error_if(not 1 <= self.split_kv <= 65535, "SM80 split_kv must be in [1, 65535]")
         self._not_implemented_error_if(self.split_kv > 1 and max(b, h_qo) > 65535, "SM80 split-KV requires batch and heads each at most 65535")
-        self._not_implemented_error_if(
-            self.split_kv > 1 and self.thd,
-            "SM80 split-KV requires dense Q (dense or paged K/V)",
-        )
+        self._thd_combine_divs = (1, 1)
+        if self.split_kv > 1 and self.thd:
+            self._not_implemented_error_if(b * self.split_kv > 65535, "SM80 THD split-KV requires batch * split_kv at most 65535")
+            # The combine places each final row at its port's origin in whole tokens: ragged offsets divided by the
+            # elements per token, or the cumulative Q lengths. A dense batch pitch has no such form.
+            self._not_implemented_error_if(
+                any(stride is not None for stride in self._thd_origin_batch_strides[3:]),
+                "SM80 THD split-KV places O and Stats rows by ragged offsets or Q lengths, not a dense batch pitch",
+            )
+            divs = []
+            for index, row_elems in (
+                (3, int(self.o_desc.stride[2])),
+                (4, None if self.lse_desc is None else int(self._lse_stride[2] if self._lse_stride else 1)),
+            ):
+                multiplier = self._sm80_origin_multipliers[index]
+                if self._sm80_origin_descs[index] is None or row_elems is None:
+                    divs.append(1)
+                    continue
+                self._not_implemented_error_if(
+                    row_elems % multiplier != 0,
+                    f"SM80 THD split-KV needs the {('O', 'Stats')[index - 3]} ragged-offset multiplier {multiplier} to divide its token stride {row_elems}",
+                )
+                divs.append(row_elems // multiplier)
+            self._thd_combine_divs = tuple(divs)
         self._value_error_if(
             self.softmax_precision is not None,
             "SM80 SDPA has no softmax-precision arm yet (softmax_precision must be unset)",
@@ -9039,6 +9094,18 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         )
         if wide and smem_budget is not None and _sm80_config.prefill_smem_bytes(self.flavor_d_qk, self.flavor_d_v, tile_m_default, 16) > smem_budget:
             tile_m_default = _SM80_FLAVOR_KNOBS[self.flavor][0]
+        # A100 only: the other cc 8.x parts are untimed with these tiles (study sm80_gen_wavefill).
+        packed_decode = (
+            self._device_cc == (8, 0)
+            and self.paged
+            and not self.thd
+            and self.pack_gqa
+            and self.window_size_left is None
+            and not self.has_sink
+            and not self._bias_present
+        )
+        if packed_decode:
+            tile_m_default = _sm80_config.packed_decode_tile_m(d_qk, d_v, s_qo, h_qo // h_kv) or tile_m_default
         self.kernel_tile_m = tile_m_default if self.tile_m is None else int(self.tile_m)
         self.kernel_num_warps = 4 if self.flavor in ("llama", "dsv3", "d192", "qwen") and self.kernel_tile_m == 64 else num_warps_default
         if not wide and self.kernel_tile_m in (16, 32):
@@ -9090,6 +9157,18 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         else:
             self.mask_token = "none"
             self.swa_window_runtime = 0
+        reason = _sm80_config.int32_bounds_overflow(
+            int(s_qo),
+            int(s_kv),
+            int(h_qo) // int(h_kv) if self.pack_gqa else 1,
+            self.kernel_tile_m,
+            self.kernel_tile_n,
+            masked=self.mask_token != "none",
+            bottom_right=bool(self.causal_bottom_right),
+            band_right=self.right_bound_runtime,
+            window=self.swa_window_runtime,
+        )
+        self._not_implemented_error_if(reason is not None, reason)
 
         token = self._scheduler_token
         if token is None:
@@ -9191,7 +9270,9 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             from cudnn.frost.compiled_cache import memo_device
             from cudnn.sdpa.fwd.kernels.sm80.prepared_host import compile_thd_host
 
-            self._sm80_extended_origins = self.paged or self._sm80_origin_geometry is not None or any(s is not None for s in self._thd_origin_batch_strides)
+            self._sm80_extended_origins = (
+                self.paged or self.split_kv > 1 or self._sm80_origin_geometry is not None or any(s is not None for s in self._thd_origin_batch_strides)
+            )
             self._compiled_kernel, self._thd_launch = compile_thd_host(
                 self._k_mod,
                 self.h_q,
@@ -9215,6 +9296,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 max_skv=self.s_k_max if self.paged else 0,
                 ragged_geometry=self._sm80_origin_geometry,
                 origin_batch_strides=self._thd_origin_batch_strides,
+                split_rows=self.s_q_max if self.split_kv > 1 else 0,
+                combine_divs=self._thd_combine_divs,
             )
             self._compile_thd_meta()
             self._logger.debug("compile completed")
@@ -9247,14 +9330,15 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
     def scratch_workspace_bytes(self) -> int:
         """Split partials and packed length metadata use caller-owned scratch."""
         self._ensure_support_checked()
+        partials = 0
+        if self.split_kv > 1:
+            rows = self.split_kv * self.batch_size * self.h_q * self.s_q_max
+            partials = ws_align(rows * self.head_dim_v * 2) + ws_align(rows * 4)
         if self.thd:
             from cudnn.frost.tile_dsl.thd import THD_META_WORDS
 
-            return ws_align(THD_META_WORDS(self.batch_size) * 4)
-        if self.split_kv > 1:
-            rows = self.split_kv * self.batch_size * self.h_q * self.s_q_max
-            return ws_align(rows * self.head_dim_v * 2) + ws_align(rows * 4)
-        return 0
+            return ws_align(THD_META_WORDS(self.batch_size) * 4) + partials
+        return partials
 
     def _execute_thd(
         self,
@@ -9314,7 +9398,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             row_span = (int(desc.shape[1]) - 1) * int(desc.stride[1]) + int(desc.shape[3])
             return max(0, 1 + (span - row_span) // int(desc.stride[2]))
 
-        t_q = min(capacity(q_tensor, self.q_desc), capacity(o_tensor, self.o_desc))
+        o_cap = capacity(o_tensor, self.o_desc)
+        t_q = min(capacity(q_tensor, self.q_desc), o_cap)
         if self.max_total_seq_len_q is not None:
             t_q = min(t_q, self.max_total_seq_len_q)
         if self.max_total_seq_len_q is None and self.lse_desc is not None and not self._thd_lse_token_major:
@@ -9335,11 +9420,13 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         t_kv = min(t_kv, self._t_kv_cap)
 
         lse = None
+        stats_cap = 0
         if lse_tensor is not None:
             self._value_error_if(
                 lse_tensor.dtype != torch.float32 or lse_tensor.device != device,
                 f"SM80 THD Stats must be fp32 on {device}",
             )
+            lse_span = 0 if lse_tensor.numel() == 0 else 1 + sum((n - 1) * st for n, st in zip(lse_tensor.shape, lse_tensor.stride()))
             if self._thd_lse_raw_storage:
                 # Graph variant packs bind storage, not a packed carrier shape.
                 # Bound the view by the exposed carrier span, not unused bytes
@@ -9393,11 +9480,17 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                     lse_tensor.storage_offset(),
                 )
 
+            # Tokens the bound Stats storage holds; the split combine bounds independently placed rows by it.
+            head_pitch, token_pitch = int(lse.stride(1)), int(lse.stride(2))
+            if token_pitch > 0 and lse_span > (self.h_q - 1) * head_pitch:
+                stats_cap = 1 + (lse_span - 1 - (self.h_q - 1) * head_pitch) // token_pitch
+
         self._value_error_if(workspace is not None and workspace.device != device, f"SM80 THD workspace must be on {device}")
         carver = WorkspaceCarver(workspace, self.scratch_workspace_bytes(), "SdpaFwdDslSm80 THD")
         from cudnn.frost.tile_dsl.thd import THD_META_WORDS
 
         meta = carver.take(THD_META_WORDS(self.batch_size), torch.int32)
+        partials = carver.remaining() if self.split_kv > 1 else None
         b = self.batch_size
         cu_q = meta[b : 2 * b + 1]
         cu_kv = meta[2 * b + 1 : 3 * b + 2]
@@ -9441,6 +9534,11 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 *((block_table.data_ptr(), block_table_v.data_ptr()) if self.paged else (None, None) if self._sm80_extended_origins else ()),
                 *(
                     (tuple(t.data_ptr() if t is not None else None for t in (ragged_q, ragged_k, ragged_v, ragged_o, ragged_lse)))
+                    if self._sm80_extended_origins
+                    else ()
+                ),
+                *(
+                    (partials.data_ptr() if partials is not None else None, (min(o_cap, 0x7FFFFFFF), min(stats_cap, 0x7FFFFFFF)))
                     if self._sm80_extended_origins
                     else ()
                 ),

@@ -501,6 +501,8 @@ class SdpaGraphFacts:
     key_mask_t: Any = None
     key_mask_dim: tuple = ()
     key_mask_stride: tuple = ()
+    # Build-local copy only. The caller may change the hard limit after ranking.
+    build_workspace_limit: Optional[int] = None
 
     def __post_init__(self):
         # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
