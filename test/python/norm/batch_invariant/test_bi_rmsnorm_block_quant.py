@@ -780,6 +780,7 @@ def _quantize(graph, source, fp4, output=True):
     sf.set_output(True).set_data_type(scales).set_dim([8, 256 // block]).set_stride([256 // block, 1])
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("form", ["quantize", "copy", "both-layouts", "copy-and-both-layouts", "fp8-and-copy"])
 def test_the_frost_norm_engines_decline_the_epilogue(form, monkeypatch):
     """The forward norm analyzer describes a copy of Y and a pair of quantizes in Y's epilogue, and on an SM100 device

@@ -34,6 +34,7 @@ def arguments():
     )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "name,value,match",
     [
@@ -51,6 +52,7 @@ def test_invalid_arguments(name, value, match):
         dense_indexer_kl_forward(*tensors, **kwargs)
 
 
+@pytest.mark.cpu_only_test
 def test_cpu_reference_and_sbhd_layout():
     tensors, kwargs = arguments()
     tensors = [x.requires_grad_() for x in tensors]
@@ -61,6 +63,7 @@ def test_cpu_reference_and_sbhd_layout():
     torch.testing.assert_close(dense_indexer_kl_forward(*sbhd, **kwargs), loss)
 
 
+@pytest.mark.cpu_only_test
 def test_old_dsl_declines_before_kernel_import(monkeypatch):
     from cudnn.simplified_sparse_attention.cutedsl import phase1
 

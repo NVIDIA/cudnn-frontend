@@ -150,7 +150,6 @@ def frost_qsa_fprop_n64_sm107(
     k_contiguous: cutlass.GridConstant[tmap.TensorMap],
     v_contiguous: cutlass.GridConstant[tmap.TensorMap],
     out: cute.Tensor,
-    out_fp32: cute.Tensor,
     lse: cute.Tensor,
     ids: cute.Tensor,
     counts: cute.Tensor,
@@ -345,7 +344,6 @@ def frost_qsa_fprop_n64_sm107(
                         )
                         result = choose_f(dead != 0, F32(0), F32(values[j]) * inverse)
                         coord = (I64(query), I64(head * 12 + h), I64(tid + half * 128))
-                        out_fp32[coord] = result
                         out[coord] = result.to(out.element_type)
                         if cutlass.const_expr(half == 0):
                             stat = F32(
@@ -470,11 +468,11 @@ def frost_qsa_fprop_n64_sm107(
         )
 
 
-frost_qsa_fprop_n64_sm107.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_fprop_n64_sm107.set_name_prefix("cudnn")
 
 
 @cute.jit
-def _fprop_host(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale: F32, stream: cuda.CUstream, arch: cutlass.Constexpr[int]):
+def _fprop_host(q, k, v, out, lse, ids, counts, lo, hi, first, last, mode, scale: F32, stream: cuda.CUstream, arch: cutlass.Constexpr[int]):
     group_size = cutlass.const_expr(q.shape[1] // k.shape[1])
     q_desc = tmap.create_tensor_map_tiled(
         global_address=q.iterator.toint(),
@@ -528,7 +526,6 @@ def _fprop_host(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, m
         k_contiguous_desc,
         v_contiguous_desc,
         out,
-        out_fp32,
         lse,
         ids,
         counts,
@@ -561,7 +558,7 @@ def compile_kernel(dtype, query_heads, kv_heads, arch, gated=False):
     )
 
 
-def launch(compiled, q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, stream, mode=None):
+def launch(compiled, q, k, v, out, lse, ids, counts, lo, hi, first, last, scale, stream, mode=None):
     if mode is not None:
         raise ValueError("64-key QSA forward does not accept gated tiles")
-    compiled(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, None, F32(scale), stream)
+    compiled(q, k, v, out, lse, ids, counts, lo, hi, first, last, None, F32(scale), stream)

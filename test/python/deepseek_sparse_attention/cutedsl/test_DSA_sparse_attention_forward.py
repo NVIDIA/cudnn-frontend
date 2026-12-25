@@ -3,7 +3,7 @@
 
 """Focused contract and numerical tests for SM100 DSA sparse Prefill forward.
 
-These tests are GPU-exclusive because the H128 specialization is a 2-CTA
+These tests are GPU-exclusive because the H96/H128 specialization is a 2-CTA
 cluster kernel using Blackwell TMEM. Running it concurrently with kernels from
 another pytest-xdist CUDA context can produce nondeterministic NaNs.
 """
@@ -47,6 +47,7 @@ _SUPPORTED_FORWARD_INSTANCES = (
 )
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_sparse_attention_forward_check_support_rejects_cpu_inputs():
     try:
@@ -113,7 +114,6 @@ def test_DSA_sparse_attention_forward_rejects_invalid_public_contracts():
         DSA.SparseAttentionForward(q64, kv, torch.zeros((1, 256), dtype=torch.int32, device=device), indexer_topk=256).check_support()
     with pytest.raises(ValueError, match="must not exceed logical K"):
         DSA.SparseAttentionForward(q64, kv, topk64, indexer_topk=512).check_support()
-    # H128 D512 serves indexer_topk=2048 on two H64 head windows.
     assert DSA.SparseAttentionForward(
         q128,
         kv,
@@ -146,6 +146,7 @@ def test_DSA_sparse_attention_forward_rejects_stream_from_another_device(monkeyp
         interface_sm100.sparse_attention_forward_sm100(q, kv, topk_idxs, current_stream=stream)
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_sparse_attention_forward_reference_preserves_duplicate_slots_and_sentinels():
     q = torch.tensor([[[1.0, 0.0], [0.5, -0.25]]], dtype=torch.float32)
@@ -184,6 +185,7 @@ def test_DSA_sparse_attention_forward_reference_preserves_duplicate_slots_and_se
     assert torch.isposinf(empty_lse).all()
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_sparse_attention_forward_reference_sink_changes_only_out():
     torch.manual_seed(7)
@@ -236,6 +238,34 @@ def test_DSA_sparse_attention_forward_empty_wrapper_and_support_contract():
     bad_kv = torch.empty((1, 576), dtype=torch.bfloat16, device=device)
     with pytest.raises(ValueError, match="supports only"):
         DSA.SparseAttentionForward(bad_q, bad_kv, topk_idxs).check_support()
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("heads", [64, 96, 128])
+def test_DSA_sparse_attention_forward_singleton_output(heads, monkeypatch):
+    """A contiguous one-query output may have a zero outer stride even on the first launch."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-family GPU required")
+    from cudnn import DSA
+    from cudnn.deepseek_sparse_attention.sparse_attention_forward import _interface_sm100
+
+    q = torch.zeros((1, heads, 576), device="cuda", dtype=torch.bfloat16)
+    kv = torch.ones((512, 576), device=q.device, dtype=q.dtype)
+    indices = torch.arange(512, device=q.device, dtype=torch.int32).unsqueeze(0)
+    plan = DSA.SparseAttentionForward(q, kv, indices)
+    assert plan.check_support()
+    plan.compile()
+
+    singleton = torch.empty_strided((1, heads, 512), (0, 512, 1), device=q.device, dtype=q.dtype)
+    compact = torch.empty(singleton.shape, device=q.device, dtype=q.dtype)
+    for outputs in ((singleton, compact), (compact, singleton)):
+        monkeypatch.setattr(_interface_sm100, "_compile_cache", {})
+        for out in outputs:
+            out.fill_(float("nan"))
+            result = plan.execute(q, kv, indices, out=out)
+            assert result[0] is out
+            assert torch.all(out == 1)
+        assert len(_interface_sm100._compile_cache) == 1
 
 
 @pytest.mark.L0
@@ -476,6 +506,36 @@ def test_DSA_sparse_attention_forward_head64_persistent_queries_match_isolated_l
         torch.testing.assert_close(batched["lse_indexer"][full_prefix], ref_lse_indexer[full_prefix], atol=1e-6, rtol=2.01 / 65536)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("heads", [96, 128], ids=["h96", "h128"])
+def test_DSA_sparse_attention_forward_d576_refill(heads):
+    """Exercise both the K tail ring and the Q tail reused across persistent queries."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-family GPU required")
+    from cudnn import DSA
+    from warm_stress import StressCase, assert_warm_stress, stress_validation
+
+    rows = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count + 7
+    topk = 512
+    rng = torch.Generator(device="cuda").manual_seed(137)
+    q = torch.randn(rows, heads, 576, device="cuda", generator=rng, dtype=torch.bfloat16)
+    kv = torch.randn(topk, 576, device="cuda", generator=rng, dtype=q.dtype)
+    indices = torch.arange(topk, device="cuda", dtype=torch.int32).expand(rows, topk).contiguous()
+    plan = DSA.SparseAttentionForward(q, kv, indices, indexer_topk=topk)
+    assert plan.check_support()
+    plan.compile()
+    outputs = dict(zip(("out", "max_logits", "lse", "lse_indexer"), plan.execute(q, kv, indices)))
+
+    case = StressCase(
+        name=f"H{heads} D576 forward Q/K tail refill",
+        launch=lambda: plan.execute(q, kv, indices, **outputs),
+        outputs=outputs,
+        thread_blocks=2 * rows,
+        refills_per_launch=topk // 64 - 3,
+    )
+    assert_warm_stress(case, validation=stress_validation(cluster=2))
+
+
 @pytest.mark.L2
 def test_DSA_sparse_attention_forward_head128_persistent_clc_reuse_and_drain():
     """Carry CLC jobs and O-completion phases across queries before the final drain."""
@@ -699,25 +759,6 @@ def test_DSA_sparse_attention_forward_matches_gather_reference(num_heads, head_d
     assert torch.isposinf(result["lse"][2]).all()
     assert result["lse_indexer"] is None
 
-    window_starts = {(96, 512): (0, 32), (96, 576): (0, 32), (128, 576): (0, 64)}.get((num_heads, head_dim), ())
-    if window_starts:
-        # H96 runs the H64 kernel on heads [0, 64) and [32, 96), and H128 D576
-        # on [0, 64) and [64, 128). Both H96 launches must write the same bytes
-        # to the overlap, so each window equals an H64 run on a contiguous copy
-        # of its heads.
-        for start in window_starts:
-            heads = slice(start, start + 64)
-            window = DSA.sparse_attention_forward_wrapper(
-                q[:, heads].contiguous(),
-                kv,
-                topk_idxs,
-                attn_sink=attn_sink[heads].contiguous(),
-                topk_length=topk_length,
-                softmax_scale=softmax_scale,
-            )
-            for name in ("out", "max_logits", "lse"):
-                assert torch.equal(result[name][:, heads], window[name]), f"{name}, heads [{start}, {start + 64})"
-
     no_sink_result = DSA.sparse_attention_forward_wrapper(
         q,
         kv,
@@ -867,9 +908,11 @@ def test_DSA_sparse_attention_forward_compile_cache_separates_structural_special
         pytest.skip("Environment not supported: cudnn[cutedsl] not installed")
 
     compiled_callables = []
+    launched_heads = []
 
     def fake_compile_kernel(*_args, **_kwargs):
         def launch(*args):
+            launched_heads.append(args[0].shape[1])
             args[3].zero_()
             args[4].fill_(float("-inf"))
             args[5].fill_(float("inf"))
@@ -883,12 +926,12 @@ def test_DSA_sparse_attention_forward_compile_cache_separates_structural_special
     monkeypatch.setattr(forward_api, "_cache_of_sparse_attention_forward_objects", {})
     monkeypatch.setattr(interface_sm100, "_compile_kernel", fake_compile_kernel)
 
-    def run(head_dim, *, dtype=torch.bfloat16, has_sink=False, has_length=False, indexer_topk=0):
+    def run(head_dim, *, heads=64, dtype=torch.bfloat16, has_sink=False, has_length=False, indexer_topk=0):
         logical_topk = max(indexer_topk, 1)
-        q = torch.zeros((1, 64, head_dim), dtype=dtype, device="cuda")
+        q = torch.zeros((1, heads, head_dim), dtype=dtype, device="cuda")
         kv = torch.zeros((1, head_dim), dtype=dtype, device="cuda")
         topk_idxs = torch.zeros((1, logical_topk), dtype=torch.int32, device="cuda")
-        attn_sink = torch.zeros(64, dtype=torch.float32, device="cuda") if has_sink else None
+        attn_sink = torch.zeros(heads, dtype=torch.float32, device="cuda") if has_sink else None
         topk_length = torch.full((1,), logical_topk, dtype=torch.int32, device="cuda") if has_length else None
         return DSA.sparse_attention_forward_wrapper(
             q,
@@ -917,6 +960,15 @@ def test_DSA_sparse_attention_forward_compile_cache_separates_structural_special
     run(512)
     assert len(compiled_callables) == len(interface_sm100._compile_cache) == len(specializations)
     assert next(iter(interface_sm100._compile_cache.values())) is first_compiled
+
+    for dim in (512, 576):
+        for prefix in (0, 512, 1024, 2048):
+            before = len(compiled_callables)
+            launched_heads.clear()
+            for heads in (96, 128):
+                run(dim, heads=heads, indexer_topk=prefix)
+            assert len(compiled_callables) == before + 1
+            assert launched_heads == [96, 128]
 
 
 @pytest.mark.L0
@@ -1343,29 +1395,11 @@ def test_DSA_sparse_attention_forward_indexer_lse(num_heads, indexer_topk, logic
     torch.testing.assert_close(result["lse_indexer"], ref_lse_indexer, atol=1e-6, rtol=2.01 / 65536)
 
 
-@pytest.mark.L0
-def test_DSA_sparse_attention_forward_head128_routing():
-    """H128 keeps its dedicated D512 kernel up to indexer_topk=1024; other H128 shapes run H64 windows."""
-    try:
-        from cudnn.deepseek_sparse_attention.sparse_attention_forward import _interface_sm100 as interface_sm100
-    except ImportError:
-        pytest.skip("Environment not supported: cudnn[cutedsl] not installed")
-
-    for indexer_topk in (0, 512, 1024):
-        assert interface_sm100._kernel_variant(128, 512, indexer_topk) == "head128_small_topk_prefill"
-    assert interface_sm100._kernel_variant(128, 512, 2048) == "head64_regular"
-    for indexer_topk in (0, 512, 1024, 2048):
-        assert interface_sm100._kernel_variant(128, 576, indexer_topk) == "head64_regular"
-    assert interface_sm100._HEAD64_WINDOW_STARTS[128] == (0, 64)
-    with pytest.raises(ValueError, match="Unsupported SparseAttentionForward variant"):
-        interface_sm100._kernel_variant(48, 576)
-
-
 @pytest.mark.L1
 @pytest.mark.parametrize("head_dim,indexer_topk", [(576, 0), (576, 2048), (512, 2048)], ids=["D576", "D576-indexer2048", "D512-indexer2048"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-def test_DSA_sparse_attention_forward_head128_windows_match_head64(head_dim, indexer_topk, dtype):
-    """Windowed H128 writes, for each 64-head half, the bytes an H64 run on that half writes."""
+def test_DSA_sparse_attention_forward_head128_long_prefix(head_dim, indexer_topk, dtype):
+    """H96 must match the first 96 heads of H128, including ragged rows and indexer LSE."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("SM100-family GPU required")
     try:
@@ -1378,6 +1412,9 @@ def test_DSA_sparse_attention_forward_head128_windows_match_head64(head_dim, ind
     total_s_q, logical_topk = 5, max(indexer_topk, 64) + 65
     total_s_kv = logical_topk + 128
     q = (torch.randn(total_s_q, 128, head_dim, device=device) / math.sqrt(head_dim)).to(dtype)
+    if head_dim == 576:
+        # Isolate the RoPE contribution to scores on one nonempty row.
+        q[0, :, :512].zero_()
     kv = (torch.randn(total_s_kv, head_dim, device=device) / math.sqrt(head_dim)).to(dtype)
     topk_idxs = torch.stack([torch.randperm(total_s_kv, device=device)[:logical_topk] for _ in range(total_s_q)]).to(torch.int32)
     topk_idxs[0, -2:] = -1
@@ -1387,15 +1424,14 @@ def test_DSA_sparse_attention_forward_head128_windows_match_head64(head_dim, ind
 
     result = DSA.sparse_attention_forward_wrapper(q, kv, topk_idxs, attn_sink=attn_sink, **kwargs)
     names = ("out", "max_logits", "lse") + (("lse_indexer",) if indexer_topk else ())
-    for start in (0, 64):
-        heads = slice(start, start + 64)
-        window = DSA.sparse_attention_forward_wrapper(q[:, heads].contiguous(), kv, topk_idxs, attn_sink=attn_sink[heads].contiguous(), **kwargs)
-        for name in names:
-            assert torch.equal(result[name][:, heads], window[name]), f"{name}, heads [{start}, {start + 64})"
+    cropped = DSA.sparse_attention_forward_wrapper(q[:, :96].contiguous(), kv, topk_idxs, attn_sink=attn_sink[:96], **kwargs)
+    for name in names:
+        assert torch.equal(cropped[name].view(torch.uint8), result[name][:, :96].view(torch.uint8)), name
     ref_out, ref_max, ref_lse, ref_lse_indexer = ref_sparse_attention_forward(
         q, kv, attn_sink, topk_idxs, topk_length=topk_length, softmax_scale=kwargs["softmax_scale"], indexer_topk=indexer_topk, return_full=True
     )
     torch.testing.assert_close(result["out"].float(), ref_out.float(), atol=8e-4, rtol=3.01 / 128)
+    torch.testing.assert_close(result["max_logits"], ref_max, atol=1e-6, rtol=2.01 / 65536)
     torch.testing.assert_close(result["lse"], ref_lse, atol=1e-6, rtol=2.01 / 65536)
     if indexer_topk:
         live = topk_length >= indexer_topk

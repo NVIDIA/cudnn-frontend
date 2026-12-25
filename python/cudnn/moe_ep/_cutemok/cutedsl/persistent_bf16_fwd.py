@@ -4,8 +4,7 @@
 # Derived from Mixture-of-Kittens (https://github.com/cursor/mixture-of-kittens, commit 22fc95ae);
 # ported to CuTe DSL and modified by NVIDIA.
 
-"""Host entry points of the BF16 forward megakernel: ``forward_bf16``, and ``shared_fc1_bf16`` for its shared
-FC1 tasks alone.
+"""Host entry point of the BF16 forward megakernel: ``forward_bf16``.
 
 A ``forward_bf16`` call validates its workspace, schedule, weights and geometry, allocates the per-call state (nine
 outputs and five readiness counters), gets the compiled kernel variant and launches it once.
@@ -36,6 +35,7 @@ from .persistent_bf16_fwd_contract import (
     INTERMEDIATE_SIZE,
     MACROBATCH_ROWS,
     MINIBATCH_ROWS,
+    MLP_SUPERGROUP_SIZE,
     NUM_LOCAL_EXPERTS,
     TOPK,
     EXPERT_TABLE_CAP,
@@ -68,7 +68,7 @@ CLUSTER_SHAPE: Final = (CLUSTER_SIZE, 1, 1)
 # The default comm-SM count and fixed row granularities, not code-generation constants. Geometry is
 # runtime data.
 NUM_COMM_SMS: Final = 40
-CLC_DEPTH: Final = 1
+CLAIM_DEPTH: Final = 1
 ROW_ALIGNMENT: Final = 256
 HIDDEN_ROW_BLOCK: Final = 256
 Y_DONE_ROW_BLOCK: Final = 128
@@ -77,7 +77,9 @@ Y_DONE_ROW_BLOCK: Final = 128
 # plans below hold the loop-invariant arguments, and state buffers and streams
 # are fresh per call.
 _CODEGEN_EPOCH: Final = (
-    "runtime-geometry-linear-expert-dsl48-v2-epsize-runtime-clc-drain-lane0-geomparams-backoff-taskdecode-commworkerinterleave-swapab-stm2-epicombine-tail-clip-role-elif-pfentry-commtileshape-commwarpslot-commoneloop"
+    "runtime-geometry-linear-expert-dsl48-v2-epsize-runtime-clc-drain-lane0-geomparams-backoff-taskdecode"
+    "-commworkerinterleave-swapab-stm2-epicombine-tail-clip-role-elif-pfentry-commtileshape-commwarpslot"
+    "-commoneloop-deadprune-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s-claimrole2"
 )
 _ABI_EPOCH: Final = "persistent-bf16-nine-output-five-counter-v1"
 
@@ -89,7 +91,7 @@ _EXECUTOR_CACHE_LOCK = threading.Lock()
 @dataclass(frozen=True)
 class PersistentBf16Plan:
     """Runtime geometry of one call (ep_size from the workspace) plus the fixed structure: target
-    architecture (SM100 / SM103) and CLC depth 1."""
+    architecture (SM100 / SM103) and claim depth 1."""
 
     arch: str = TARGET_ARCH
     ep_size: int = 8  # runtime peer count from the workspace, not a device constant
@@ -101,7 +103,7 @@ class PersistentBf16Plan:
     macrobatch_size: int = MACROBATCH_ROWS
     minibatch_size: int = MINIBATCH_ROWS
     num_comm_sms: int = NUM_COMM_SMS
-    clc_depth: int = CLC_DEPTH
+    claim_depth: int = CLAIM_DEPTH
     # Whether the layer has a shared expert; routed-only otherwise.
     has_shared: bool = True
     # The communication tile shape (contract CommTileShape); selects the kernel variant.
@@ -112,7 +114,7 @@ class PersistentBf16Plan:
         return self.hidden_size if self.routed_hidden_size is None else self.routed_hidden_size
 
     def validate(self) -> None:
-        if (self.arch, self.clc_depth) != (TARGET_ARCH, CLC_DEPTH):
+        if (self.arch, self.claim_depth) != (TARGET_ARCH, CLAIM_DEPTH):
             raise NotImplementedError(f"persistent BF16 requires {TARGET_ARCH} CLC1 G1D1")
         if type(self.ep_size) is not int or not 0 < self.ep_size < 2**31:
             raise ValueError(f"ep_size must be a positive Int32; got {self.ep_size!r}")
@@ -156,9 +158,8 @@ class PersistentBf16CounterLengths:
 
 @dataclass(frozen=True)
 class PersistentBf16State:
-    """The nine output tensors and five counter arrays of one forward; ``y_routed_done`` carries two extra
-    words, the claim-first role / task counter (_claim) and, last, the communication task stream's head
-    (_fwd_dynamic_task_stream)."""
+    """The nine output tensors and five counter arrays of one forward; ``y_routed_done`` carries one extra
+    word, the communication task stream's head (_fwd_dynamic_task_stream)."""
 
     x_routed: object
     gate_shared: object
@@ -280,10 +281,11 @@ def _persistent_executor_key(
     split_weights: bool = False,
     is_situ: bool = False,
     has_shared: bool = True,
-    shared_fc1_only: bool = False,
+    fwd_fc1_supergroup_size: int = MLP_SUPERGROUP_SIZE,
 ) -> tuple[object, ...]:
     """Key only code/ABI structure; runtime values and addresses are excluded."""
 
+    valid_counts = schedule.tokens_per_expert if getattr(schedule, "valid_tokens_per_expert", None) is None else schedule.valid_tokens_per_expert
     named_tensors = (
         ("workspace.x_buffer", workspace.x_buffer),
         ("workspace.combine_buffer", workspace.combine_buffer),
@@ -291,7 +293,7 @@ def _persistent_executor_key(
         ("schedule.peer_token_idx", schedule.peer_token_idx),
         ("schedule.num_tokens", schedule.num_tokens),
         ("schedule.tokens_per_expert", schedule.tokens_per_expert),
-        ("schedule.valid_tokens_per_expert", schedule.valid_tokens_per_expert),
+        ("schedule.valid_tokens_per_expert", valid_counts),
         ("shared_gate_weights", weights[0]),
         ("routed_gate_weights", weights[1]),
         ("shared_up_weights", weights[2]),
@@ -312,15 +314,15 @@ def _persistent_executor_key(
         ("swiglu", bool(is_clamped)),
         ("situ", bool(is_situ)),
         ("has_shared", bool(has_shared)),
-        ("shared_fc1_only", bool(shared_fc1_only)),
         # Compile-time: the routed hidden has a 128-wide tail, one more Down tile for the communication CTAs to
-        # wait for.  The shared-FC1-only launch has neither, so every size runs its one executor.
-        ("has_tail", not shared_fc1_only and _has_tail(plan.routed_hidden)),
+        # wait for.
+        ("has_tail", _has_tail(plan.routed_hidden)),
         ("task_decode", TaskDecode(task_decode).name),
         ("epilogue_combine", bool(epilogue_combine)),
+        ("fwd_fc1_supergroup_size", fwd_fc1_supergroup_size),
         # Compile-time: the rows and columns of one communication tile.
         ("comm_tile_shape", (plan.comm_tile_shape.rows, plan.comm_tile_shape.columns)),
-        ("structure", plan.clc_depth, CLUSTER_SHAPE, "bf16"),
+        ("structure", plan.claim_depth, CLUSTER_SHAPE, "bf16"),
         # The routed operands' rank differs between the two layouts and _tensor_abi_descriptor
         # keeps the rank, but the flag is what selects the code, so key it directly.
         ("routed_weights", "split" if split_weights else "grouped"),
@@ -330,8 +332,8 @@ def _persistent_executor_key(
 
 
 def select_task_decode(num_local_experts: int, requested: TaskDecode | None = None) -> TaskDecode:
-    """Task->expert decode variant for a model structure (see TaskDecode in the contract):
-    SMEM_BINARY when every local expert fits the shared-memory prefix, SMEM_GROUP otherwise.
+    """Task->expert decode variant for a model structure (see TaskDecode in the contract): SMEM_BINARY when every
+    local expert fits the shared-memory expert table the cursors read, SMEM_GROUP (the global counts) otherwise.
     Internal: ``requested`` forces a variant (SMEM_BINARY needs E <= EXPERT_TABLE_CAP); tests force
     one by patching this function, the only selection point of forward_bf16."""
 
@@ -395,10 +397,9 @@ def persistent_bf16_counter_lengths(
     *,
     plan: PersistentBf16Plan = PersistentBf16Plan(),
 ) -> PersistentBf16CounterLengths:
-    """Lengths of the five counter arrays.  ``y_routed_done`` has two words after its 128-row blocks: the
-    claim-first role / task counter (``_claim``) and the head of the communication task stream
-    (``_fwd_dynamic_task_stream``, the last word), which must not alias the last block the compute waits for when
-    the routed rows reach ``schedule_capacity``."""
+    """Lengths of the five counter arrays.  ``y_routed_done`` has one word after its 128-row blocks:
+    the head of the communication task stream (``_fwd_dynamic_task_stream``), which must not alias
+    the last block the compute waits for when the routed rows reach ``schedule_capacity``."""
 
     persistent_bf16_output_shapes(num_local_tokens, plan=plan)
     if type(schedule_capacity) is not int or not ROW_ALIGNMENT <= schedule_capacity < 2**31 or schedule_capacity % ROW_ALIGNMENT:
@@ -419,8 +420,7 @@ def persistent_bf16_counter_lengths(
         hidden_row_block_ready=shared_row_blocks + routed_row_blocks,
         x_routed_ready=capacity_minis,
         y_routed_ready=capacity_minis,
-        # + the claim-first task counter (_claim) and the communication task stream's head (the last word)
-        y_routed_done=schedule_capacity // Y_DONE_ROW_BLOCK + 2,
+        y_routed_done=schedule_capacity // Y_DONE_ROW_BLOCK + 3,  # + role (-3), task (-2), comm stream head (-1)
     )
 
 
@@ -822,11 +822,7 @@ def validate_persistent_bf16_call(
             sliced=name.startswith("routed_"),
         )
 
-    if getattr(schedule, "valid_tokens_per_expert", None) is None:
-        raise ValueError(
-            "schedule.valid_tokens_per_expert is missing: the CuTe DSL forward needs a schedule built by "
-            "the CuTe DSL scheduler (build_schedule with CuteMoKConfig)"
-        )
+    valid_counts = schedule.tokens_per_expert if getattr(schedule, "valid_tokens_per_expert", None) is None else schedule.valid_tokens_per_expert
     schedule_specs = (
         ("schedule.peer_rank", schedule.peer_rank, (workspace.schedule_capacity,)),
         (
@@ -842,7 +838,7 @@ def validate_persistent_bf16_call(
         ),
         (
             "schedule.valid_tokens_per_expert",
-            schedule.valid_tokens_per_expert,
+            valid_counts,
             (num_local_experts,),
         ),
     )
@@ -922,6 +918,11 @@ def _mega_call_arguments(
     situ_beta=None,
     build_descriptors: int = 1,
 ) -> tuple[tuple[object, ...], dict[str, object]]:
+    from ._task_claim import check_resident_clusters, resident_clusters
+
+    max_clusters = resident_clusters(workspace.device, CLUSTER_SIZE, stream=stream)
+    check_resident_clusters(max_clusters, plan.num_comm_sms, CLUSTER_SIZE)
+    valid_counts = schedule.tokens_per_expert if getattr(schedule, "valid_tokens_per_expert", None) is None else schedule.valid_tokens_per_expert
     return (
         (
             workspace.x_buffer_ptrs,
@@ -930,7 +931,7 @@ def _mega_call_arguments(
             schedule.peer_token_idx,
             schedule.num_tokens,
             schedule.tokens_per_expert,
-            schedule.valid_tokens_per_expert,
+            valid_counts,
             workspace.x_buffer if x_shared is None else x_shared,
             *weights,
             state,
@@ -950,6 +951,7 @@ def _mega_call_arguments(
             "build_descriptors": build_descriptors,
             "up_row_offset": up_row_offset,
             "situ_beta": (0.0, 0.0) if situ_beta is None else situ_beta,
+            "max_clusters": max_clusters,
         },
     )
 
@@ -966,9 +968,9 @@ def _prepare_cached_mega_launch(
     split_weights: bool = False,
     is_situ: bool = False,
     has_shared: bool = True,
-    shared_fc1_only: bool = False,
     has_tail: bool = False,
     comm_tile_shape: CommTileShape = DEFAULT_COMM_TILE_SHAPE,
+    fwd_fc1_supergroup_size: int = MLP_SUPERGROUP_SIZE,
 ) -> tuple[object, tuple[object, ...]]:
     """Get code by static signature and bind only this call's addresses."""
 
@@ -984,10 +986,10 @@ def _prepare_cached_mega_launch(
                     is_clamped=is_clamped,
                     task_decode=task_decode,
                     epilogue_combine=epilogue_combine,
+                    fwd_fc1_supergroup_size=fwd_fc1_supergroup_size,
                     split_weights=split_weights,
                     is_situ=is_situ,
                     has_shared=has_shared,
-                    shared_fc1_only=shared_fc1_only,
                     has_tail=has_tail,
                     comm_tile_shape=comm_tile_shape,
                     **keyword_args,
@@ -1049,6 +1051,7 @@ def _build_launch_plan(
     outputs=None,
     counters=None,
     comm_tile_shape=None,
+    fwd_fc1_supergroup_size: int = MLP_SUPERGROUP_SIZE,
 ) -> tuple[_FwdLaunchPlan, tuple[object, ...], tuple[object, ...]]:
     """Validate one set of inputs and geometry, get its executor and build its launch plan.
     Returns the plan and the validated state (outputs, counters), which the first call uses."""
@@ -1094,6 +1097,7 @@ def _build_launch_plan(
         device_index=device_index,
         context_key=context_key,
         epilogue_combine=epilogue_combine,
+        fwd_fc1_supergroup_size=fwd_fc1_supergroup_size,
         split_weights=routed_storage_tables is not None,
         is_situ=situ_beta is not None,
         has_shared=has_shared,
@@ -1127,6 +1131,7 @@ def _build_launch_plan(
         is_clamped=is_clamped,
         task_decode=task_decode,
         epilogue_combine=epilogue_combine,
+        fwd_fc1_supergroup_size=fwd_fc1_supergroup_size,
         split_weights=routed_storage_tables is not None,
         is_situ=situ_beta is not None,
         has_shared=has_shared,
@@ -1159,9 +1164,10 @@ def _build_launch_plan(
 
 
 def _schedule_tensors(schedule) -> tuple[object, ...]:
-    """The schedule tensors of the launch, in slot order (a schedule without
-    valid_tokens_per_expert fails the full validation)."""
-    return (schedule.peer_rank, schedule.peer_token_idx, schedule.num_tokens, schedule.tokens_per_expert, schedule.valid_tokens_per_expert)
+    """The schedule tensors of the launch, in slot order (legacy schedules without
+    valid_tokens_per_expert fall back to tokens_per_expert)."""
+    valid_counts = schedule.tokens_per_expert if getattr(schedule, "valid_tokens_per_expert", None) is None else schedule.valid_tokens_per_expert
+    return (schedule.peer_rank, schedule.peer_token_idx, schedule.num_tokens, schedule.tokens_per_expert, valid_counts)
 
 
 def forward_bf16(
@@ -1186,6 +1192,7 @@ def forward_bf16(
     situ_beta=None,
     outputs=None,
     counters=None,
+    fwd_fc1_supergroup_size: int = MLP_SUPERGROUP_SIZE,
 ) -> tuple[object, ...]:
     """Run the BF16 forward megakernel with runtime geometry.  Returns the nine outputs in the order of
     ``PersistentBf16State.abi_outputs``.
@@ -1197,6 +1204,8 @@ def forward_bf16(
 
     ``macrobatch_size`` / ``minibatch_size`` (rows) and ``num_comm_sms`` are runtime launch values;
     ``swiglu_limit`` is the clamp value, or None for the unclamped variant.
+
+    ``fwd_fc1_supergroup_size`` selects the compiled routed Gate/Up tile order (see ``CuteMoKConfig``).
 
     ``epilogue_combine`` (a compiled variant): the routed Down epilogue stores the combine rows into the source
     ranks' combine buffers and the communication CTAs only pull X; with ``False`` the communication CTAs read the
@@ -1229,8 +1238,6 @@ def forward_bf16(
     and the state (outputs and counters) and the current stream are fresh for every invocation.
     """
 
-    import torch
-
     situ_beta = normalize_situ_beta(situ_beta, swiglu_limit)
     has_shared = shared_presence(shared_gate_weights, shared_up_weights, shared_down_weights)
     if not has_shared:
@@ -1245,6 +1252,9 @@ def forward_bf16(
     )
     device_index = _current_device_index()
     context_key = _current_cuda_context_key()
+    from ._task_claim import _resolve_stream_and_context
+
+    _, stream_partition = _resolve_stream_and_context(device_index, None)
     tables = routed_storage_tables
     try:
         if tables is not None:
@@ -1252,38 +1262,47 @@ def forward_bf16(
         # The address tables are plan sources: the plan keeps the (3, E) table derived from them.
         # The weights are matched by address and layout (LaunchPlanCache views): the template refills
         # them on every call, and a caller may pass new Gate / Up row views of one FC1 on every call.
-        sources = (workspace.x_buffer, workspace.combine_buffer, *(tables or ()))
+        sources = (
+            workspace.x_buffer,
+            workspace.combine_buffer,
+            *(tables or ()),
+        )
         schedule_tensors = _schedule_tensors(schedule)
         shared_input = workspace.x_buffer if x_shared is None else x_shared
         # Everything else the validation and the arguments read: geometry, the workspace scalars
-        # and peer addresses (typed), whether the shared input is separate, device and context,
-        # and the task->expert decode variant selected for this expert count.
-        extra = typed_key(
-            macrobatch_size,
-            minibatch_size,
-            num_comm_sms,
-            swiglu_limit,
-            workspace.ep_size,
-            workspace.ep_rank,
-            workspace.hidden_size,
-            getattr(workspace, "routed_hidden_size", None),
-            workspace.topk,
-            workspace.num_local_tokens,
-            workspace.schedule_capacity,
-            workspace.x_buffer_ptrs,
-            workspace.combine_buffer_ptrs,
-            x_shared is None,
-            bool(epilogue_combine),
-            tables is None,
-            up_row_offset,
-            situ_beta,
-            has_shared,
-        ) + (
-            device_index,
-            context_key,
-            workspace.device,
-            select_task_decode(routed_expert_count(tables, routed_gate_weights)).name,
-            _host_common.comm_tile_shape(getattr(workspace, "routed_hidden_size", None) or workspace.hidden_size, comm_tile_shape),
+        # and peer addresses (typed), whether the shared input is separate, device and context
+        # (including the launch stream's SM partition for green contexts), and the task->expert decode variant.
+        extra = (
+            (stream_partition,)
+            + typed_key(
+                macrobatch_size,
+                minibatch_size,
+                num_comm_sms,
+                swiglu_limit,
+                workspace.ep_size,
+                workspace.ep_rank,
+                workspace.hidden_size,
+                getattr(workspace, "routed_hidden_size", None),
+                workspace.topk,
+                workspace.num_local_tokens,
+                workspace.schedule_capacity,
+                workspace.x_buffer_ptrs,
+                workspace.combine_buffer_ptrs,
+                x_shared is None,
+                bool(epilogue_combine),
+                fwd_fc1_supergroup_size,
+                tables is None,
+                up_row_offset,
+                situ_beta,
+                has_shared,
+            )
+            + (
+                device_index,
+                context_key,
+                workspace.device,
+                select_task_decode(routed_expert_count(tables, routed_gate_weights)).name,
+                _host_common.comm_tile_shape(getattr(workspace, "routed_hidden_size", None) or workspace.hidden_size, comm_tile_shape),
+            )
         )
         launch_plan = _LAUNCH_PLANS.get(sources, extra, weights)
     except (AttributeError, TypeError, ValueError) as error:
@@ -1316,6 +1335,7 @@ def forward_bf16(
             context_key=context_key,
             x_shared=x_shared,
             epilogue_combine=bool(epilogue_combine),
+            fwd_fc1_supergroup_size=fwd_fc1_supergroup_size,
             routed_storage_tables=tables,
             up_row_offset=up_row_offset,
             situ_beta=situ_beta,
@@ -1381,11 +1401,12 @@ def compile_forward_bf16(
     split_weights: bool = False,
     epilogue_combine: bool = False,
     comm_tile_shape=None,
+    fwd_fc1_supergroup_size: int = MLP_SUPERGROUP_SIZE,
 ) -> None:
     """The plan step: compile the megakernel variant a layer runs, without launching.
 
     The variant is what the executor key holds besides the tensor ranks and dtypes: the SwiGLU clamp, SiTU-GLU,
-    the shared expert, grouped or split routed weights, the combine placement, the communication tile shape
+    the shared expert, grouped or split routed weights, the FC1 tile order, the combine placement, the communication tile shape
     (``comm_tile_shape`` as in ``forward_bf16``), the task decode (from ``num_local_experts``) and the routed
     hidden's tail (from the workspace).  Sizes are runtime values of the kernel, so every tensor argument of the
     compile is a stand-in of the right rank and dtype: the device's 256 x 256 BF16 tile for the weights and
@@ -1419,8 +1440,9 @@ def compile_forward_bf16(
     routed_weight = placeholder if split_weights else placeholder.unsqueeze(0)  # [N, K] or [E, N, K]
     weights = (placeholder, routed_weight, placeholder, routed_weight, placeholder, routed_weight)
     zero = torch.zeros(4, dtype=torch.int32, device=device)[:1]
+    zero3 = torch.zeros(4, dtype=torch.int32, device=device)[:3]
     schedule = SimpleNamespace(peer_rank=zero, peer_token_idx=zero, num_tokens=zero, tokens_per_expert=zero, valid_tokens_per_expert=zero)
-    state = PersistentBf16State(*(placeholder,) * 9, *(zero,) * 5)
+    state = PersistentBf16State(*(placeholder,) * 9, *(zero,) * 4, zero3)
     task_decode = select_task_decode(num_local_experts)
     is_clamped, is_situ = bool(is_clamped), bool(is_situ)
     key = _persistent_executor_key(
@@ -1436,6 +1458,7 @@ def compile_forward_bf16(
         device_index=device_index,
         context_key=_current_cuda_context_key(),
         epilogue_combine=bool(epilogue_combine),
+        fwd_fc1_supergroup_size=fwd_fc1_supergroup_size,
         split_weights=bool(split_weights),
         is_situ=is_situ,
         has_shared=has_shared,
@@ -1463,6 +1486,7 @@ def compile_forward_bf16(
         is_clamped=is_clamped,
         task_decode=task_decode,
         epilogue_combine=bool(epilogue_combine),
+        fwd_fc1_supergroup_size=fwd_fc1_supergroup_size,
         split_weights=bool(split_weights),
         is_situ=is_situ,
         has_shared=has_shared,
@@ -1471,115 +1495,8 @@ def compile_forward_bf16(
     )
 
 
-def shared_fc1_bf16(workspace, x_shared, shared_gate_weights, shared_up_weights, *, swiglu_limit, situ_beta=None):
-    """Run the forward megakernel's shared FC1 tasks alone and return ``(gate_shared, up_shared, hidden_shared)``,
-    three fresh ``[num_local_tokens, intermediate_size]`` tensors: what ``forward_bf16`` keeps in its context for
-    the same input and weights, bit for bit (the same task code over the same tiles).
-
-    The launch is the megakernel's ``shared_fc1_only`` variant: no communication cluster, no routed task and no
-    shared Down.  It takes no schedule, reads no symmetric buffer and waits for no other rank.  The kernel's other
-    arguments are placeholders it builds descriptors over: the device's 256 x 256 tile for every routed tensor,
-    the Down weights and ``y_shared``, and one zero word for every schedule tensor and unused routed counter.  The
-    launch's own counters (``hidden_row_block_ready`` and ``y_routed_done``, the claim-first counter) are zeroed
-    per call.
-
-    ``x_shared``: the shared expert's input, ``[num_local_tokens, hidden_size]``.  ``swiglu_limit`` and
-    ``situ_beta`` as in ``forward_bf16``.  One executor per clamp mode and activation serves every size.  A call
-    validates its arguments and builds its launch arguments; no launch plan is kept.
-    """
-
-    import torch
-    from types import SimpleNamespace
-
-    situ_beta = normalize_situ_beta(situ_beta, swiglu_limit)
-    swiglu_limit_value, is_clamped = _normalize_swiglu_limit(swiglu_limit)
-    device, tokens = workspace.device, workspace.num_local_tokens
-    # The shared expert's sizes; the routed fields describe the placeholders (one expert, 256-row batches).
-    plan = PersistentBf16Plan(
-        ep_size=workspace.ep_size,
-        num_local_experts=1,
-        hidden_size=workspace.hidden_size,
-        intermediate_size=shared_gate_weights.shape[0] if getattr(shared_gate_weights, "ndim", 0) == 2 else -1,
-        topk=workspace.topk,
-        macrobatch_size=ROW_ALIGNMENT,
-        minibatch_size=ROW_ALIGNMENT,
-        num_comm_sms=CLUSTER_SIZE,
-    )
-    shared_shape = persistent_bf16_output_shapes(tokens, plan=plan)[1]  # validates the plan and the token count
-    check_device(device, "persistent BF16 forward")
-    device_index = _current_device_index()
-    if (device.index if device.index is not None else device_index) != device_index:
-        raise RuntimeError("the workspace CUDA device must be current")
-    _validate_tensor("x_shared", x_shared, shape=(tokens, plan.hidden_size), dtype=torch.bfloat16, device=device)
-    for name, weight in (("shared_gate_weights", shared_gate_weights), ("shared_up_weights", shared_up_weights)):
-        _validate_tensor(name, weight, shape=(plan.intermediate_size, plan.hidden_size), dtype=torch.bfloat16, device=device)
-    runtime_environment = _prepare_public_runtime_environment()
-    placeholder = shared_placeholder(device)
-    routed_weight = placeholder.unsqueeze(0)  # [E, N, K] with one expert
-    weights = (shared_gate_weights, routed_weight, shared_up_weights, routed_weight, placeholder, routed_weight)
-    outputs = tuple(torch.empty(shared_shape, dtype=torch.bfloat16, device=device) for _ in range(3))
-    # One zeroed allocation on the current stream, each part 16-byte aligned as the ABI assumes: a word that stands
-    # in for every schedule tensor and unused routed counter; this launch's y_routed_done, whose two words are the
-    # claim-first role / task counter (_claim: every launch claims from zero, so the counter is per call and never
-    # the zero word above) and the unused stream head; then hidden_row_block_ready -- the one counter a shared FC1
-    # epilogue arrives on.
-    words = torch.zeros(8 + tokens // HIDDEN_ROW_BLOCK, dtype=torch.int32, device=device)
-    zero = words[:1]
-    schedule = SimpleNamespace(peer_rank=zero, peer_token_idx=zero, num_tokens=zero, tokens_per_expert=zero, valid_tokens_per_expert=zero)
-    state = PersistentBf16State(
-        placeholder,
-        outputs[0],
-        placeholder,
-        outputs[1],
-        placeholder,
-        outputs[2],
-        placeholder,
-        placeholder,
-        placeholder,
-        zero,
-        words[8:],
-        zero,
-        zero,
-        words[4:6],
-    )
-    task_decode = select_task_decode(plan.num_local_experts)
-    key = _persistent_executor_key(
-        workspace,
-        schedule,
-        weights,
-        state,
-        plan=plan,
-        swiglu_limit_value=swiglu_limit_value,
-        is_clamped=is_clamped,
-        task_decode=task_decode,
-        runtime_environment=runtime_environment,
-        device_index=device_index,
-        context_key=_current_cuda_context_key(),
-        is_situ=situ_beta is not None,
-        shared_fc1_only=True,
-    )
-    positional_args, keyword_args = _mega_call_arguments(
-        workspace,
-        schedule,
-        weights,
-        state,
-        plan=plan,
-        swiglu_limit_value=swiglu_limit_value,
-        is_clamped=is_clamped,
-        stream=current_stream_handle(device_index),
-        x_shared=x_shared,
-        situ_beta=situ_beta,
-        build_descriptors=0,
-    )
-    executor, runtime_args = _prepare_cached_mega_launch(
-        key, device_index, positional_args, keyword_args, is_clamped=is_clamped, task_decode=task_decode, is_situ=situ_beta is not None, shared_fc1_only=True
-    )
-    executor(*runtime_args.values())
-    return outputs
-
-
 __all__ = [
-    "CLC_DEPTH",
+    "CLAIM_DEPTH",
     "CLUSTER_SHAPE",
     "FC1_LOGICAL_N",
     "FC1_TILE_M",
@@ -1598,6 +1515,5 @@ __all__ = [
     "clear_routed_descriptors",
     "routed_launch_tensors",
     "select_task_decode",
-    "shared_fc1_bf16",
     "validate_persistent_bf16_call",
 ]

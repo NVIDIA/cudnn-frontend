@@ -533,7 +533,7 @@ def run_kda_fwd(
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
     ) + (bool(output_context),)
     if cache_key not in fprop_cache:
-        fprop_cache[cache_key] = build_fprop_graph(
+        built = build_fprop_graph(
             total,
             N,
             H,
@@ -566,7 +566,8 @@ def run_kda_fwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             output_context=bool(output_context),
         )
-        select_plan(fprop_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        fprop_cache[cache_key] = built
 
     graph, t = fprop_cache[cache_key]
 
@@ -1136,7 +1137,7 @@ def run_kda_bwd(
         checkpoint_after_block=bool(checkpoint_after_block),
     ) + (has_context, has_context and bool(context_from_forward))
     if cache_key not in bprop_cache:
-        bprop_cache[cache_key] = build_bprop_graph(
+        built = build_bprop_graph(
             total,
             N,
             H,
@@ -1169,7 +1170,8 @@ def run_kda_bwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             context_from_forward=has_context and bool(context_from_forward),
         )
-        select_plan(bprop_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        bprop_cache[cache_key] = built
 
     graph, t = bprop_cache[cache_key]
 
@@ -1538,11 +1540,11 @@ def kimi_delta_attention(
     and ``final_state`` and the state gradients (``d_final_state``,
     ``d_initial_state``) follow it.
 
-    FROST BF16 paths retain FP32 projection residuals and apply beta in FP32
-    before rounding the Y operand. Prep-fed paths already fold beta into their
-    records and round only after the FP32 residual subtraction. This does not
-    upgrade the MMA operands, chunk inverse, or checkpoint storage to FP32;
-    FP16 retains the existing packed residual arithmetic.
+    FROST BF16 and FP16 paths retain FP32 projection residuals and apply beta
+    in FP32 before rounding the Y operand once. Prep-fed paths already fold
+    beta into their records and round only after the FP32 residual subtraction.
+    This does not upgrade the MMA operands, chunk inverse, or checkpoint
+    storage to FP32.
 
     The SM90 ``kda_hopper_cuda`` backward preserves ``P = Q_g^T dO`` in FP32
     through its addition into the FP32 recurrent state gradient. Its BF16
@@ -1924,7 +1926,7 @@ def run_kda_summary(
         gate_domain=gate_domain,
     )
     if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_kda_summary_graph(
+        built = build_kda_summary_graph(
             total,
             N,
             HK,
@@ -1948,7 +1950,8 @@ def run_kda_summary(
             a_log_dtype=torch_dtype_to_cudnn(a_log.dtype) if a_log is not None else None,
             dt_bias_dtype=torch_dtype_to_cudnn(dt_bias.dtype) if dt_bias is not None else None,
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        summary_cache[cache_key] = built
 
     graph, t = summary_cache[cache_key]
 
@@ -2228,7 +2231,7 @@ def run_kda_summary_bwd(
         q_shape=tuple(q.shape),
     ) + (bool(output_context), int(checkpoint_every_n_tokens))
     if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_kda_summary_bwd_graph(
+        built = build_kda_summary_bwd_graph(
             total,
             N,
             HQ,
@@ -2256,7 +2259,8 @@ def run_kda_summary_bwd(
             output_context=bool(output_context),
             checkpoint_every_n_tokens=int(checkpoint_every_n_tokens),
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(built[0], plan_name)
+        summary_cache[cache_key] = built
 
     graph, t = summary_cache[cache_key]
 
@@ -2387,9 +2391,11 @@ def kimi_delta_attention_summary(
     For composition, request H with ``initial_state=None``; a seeded H already
     includes its boundary state's contribution.
 
-    FROST BF16 H/M projection accumulators, residual subtraction and beta
-    multiplication remain FP32 until the Y operand is rounded to BF16. MMA
-    operands and the chunk inverse are not upgraded; FP16 arithmetic is unchanged.
+    FROST BF16 and FP16 H/M projection accumulators, residual subtraction and
+    beta multiplication remain FP32 until the Y operand is rounded once to the
+    io dtype. Prep-fed summary paths already fold beta into their records and
+    round only after the FP32 residual subtraction. MMA operands and the chunk
+    inverse are not upgraded.
 
     On SM90, ``kda_summary_hopper_cuda`` computes H and M directly with FP32
     state operands and accumulation; M never reads V or ``initial_state``.

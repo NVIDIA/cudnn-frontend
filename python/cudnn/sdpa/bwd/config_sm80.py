@@ -58,18 +58,12 @@ BWD_FLAVOR_DIMS = {
         ("gptoss", _fwd_config_sm80.GPTOSS_CFG),
         ("llama", _fwd_config_sm80.LLAMA_CFG),
         ("dsv3", _fwd_config_sm80.DSV3_CFG),
+        # Backward-only envelope: D160-192 heads otherwise pay the D256 body.
+        ("d192", Cfg(D_QK=192, D_V=192, TILE_KV=64, TILE_Q=64, WARPS_PER_SG=4)),
         ("qwen", _fwd_config_sm80.QWEN_CFG),
     )
 }
 D64_M_BLOCK, D64_N_BLOCK = 64, 128  # bprop_d64_f16.py's fixed tile
-
-
-def envelope_dims(d_qk: int, d_v: int):
-    """The flavor envelope the shared pipeline compiles for ``(d_qk, d_v)``; None when no flavor covers them."""
-    for dims in BWD_FLAVOR_DIMS.values():
-        if (d_qk, d_v) == dims:
-            return dims
-    return next((dims for dims in BWD_FLAVOR_DIMS.values() if d_qk <= dims[0] and d_v <= dims[1]), None)
 
 
 def d64_smem_bytes(io_bytes: int = 2) -> int:
@@ -77,51 +71,15 @@ def d64_smem_bytes(io_bytes: int = 2) -> int:
     return (2 * D64_N_BLOCK * 64 + 4 * D64_M_BLOCK * 64 + 2 * D64_M_BLOCK * D64_N_BLOCK) * io_bytes
 
 
-def pipeline_smem_bytes(
-    d_qk: int,
-    d_v: int,
-    qo_stages: int,
-    dq_smem_coalesce: bool,
-    *,
-    has_rope: bool = False,
-    tile_kv: int = LLAMA_CFG.TILE_KV,
-    tile_q: int = LLAMA_CFG.TILE_Q,
-    io_bytes: int = 2,
-) -> int:
-    """Shared memory of one CTA of the shared pipeline (``bprop_f16.py``): sK, sV, the Q / dO rings, sP (fp32), sdS^T and the
-    optional fp32 dQ staging tile."""
-    total = (tile_kv * (d_qk + d_v) + qo_stages * tile_q * (d_qk + d_v) + tile_q * tile_kv) * io_bytes + tile_kv * tile_q * 4
-    if dq_smem_coalesce or has_rope:
-        total += tile_q * d_qk * 4
-    return total
-
-
-def default_levers(d_qk: int):
-    """The established ``(qo_stages, dq_smem_coalesce)`` pair of the shared pipeline at ``d_qk``."""
-    return (1 if d_qk >= 256 else 2), d_qk <= 128
+def default_levers(d_qk: int, d_v: int):
+    """The established ``(qo_stages, dq_smem_coalesce)`` pair of the shared pipeline at ``(d_qk, d_v)``.
+    Two Q/dO stages fit the A100 shared-memory cap up to ``d_qk + d_v = 320``."""
+    return (1 if d_qk + d_v > 320 else 2), d_qk <= 128
 
 
 def resolved_levers(p: "TemplateParams"):
-    qo_stages, dq_smem_coalesce = default_levers(p.d_qk)
+    qo_stages, dq_smem_coalesce = default_levers(p.d_qk, p.d_v)
     return (p.qo_stages or qo_stages), (dq_smem_coalesce if p.dq_smem_coalesce is None else p.dq_smem_coalesce)
-
-
-def levers_within_budget(d_qk: int, d_v: int, budget: int, *, has_rope: bool = False):
-    """The lever pair to run the shared pipeline at the envelope ``(d_qk, d_v)`` under ``budget`` bytes: the established pair
-    when it fits, else the first shallower variant that does; None when none fits."""
-    qo_stages, dq_smem_coalesce = default_levers(d_qk)
-    for levers in ((qo_stages, dq_smem_coalesce), (1, dq_smem_coalesce), (qo_stages, False), (1, False)):
-        if pipeline_smem_bytes(d_qk, d_v, *levers, has_rope=has_rope) <= budget:
-            return levers
-    return None
-
-
-def backward_smem_mismatch(d_qk: int, d_v: int, budget: int):
-    """Decline text when no lever pair fits the flavor envelope covering ``(d_qk, d_v)`` into ``budget`` bytes."""
-    dims = envelope_dims(d_qk, d_v)
-    if dims is None or levers_within_budget(*dims, budget) is not None:
-        return None
-    return f"SM80 backward at D_QK={dims[0]}/D_V={dims[1]} needs {pipeline_smem_bytes(*dims, 1, False)} bytes of shared memory per CTA; the device provides {budget}"
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +148,9 @@ class TemplateParams:
     # Zero/None retain the established per-head-dimension SM80 choices.
     qo_stages: int = 0
     dq_smem_coalesce: bool | None = None
+    # One Q/dO stage: refill at B2 instead of after the dQ phase. Rule 11: set only for renderings whose SASS shows
+    # every sQ / sdO load of a Q-iteration consumed before B2.
+    qo_early_reload: bool = False
     # Independent CTAs own disjoint gradient columns; score reductions stay full.
     grad_dim_splits: int = 1
 

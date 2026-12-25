@@ -60,7 +60,9 @@ from cudnn.row_quantize.frost.kernel import row_quantize_fp4_decode_config as kc
 pytestmark = [pytest.mark.L0]
 
 MAX_ROWS = kcfg.MAX_ROWS
-#: the row counts a batch-invariance cell runs as ONE call besides the row ceiling: 31 .. 33, 63 .. 65 and 95 .. 97 are the lines of
+#: the row count of the replay and batch-invariance cells whose every row also runs alone
+WAVE_ROWS = 1024
+#: the row counts a batch-invariance cell runs as ONE call besides its 1024 rows: 31 .. 33, 63 .. 65 and 95 .. 97 are the lines of
 #: one scale atom's quarters, 127 .. 129 the edge of a scale band
 INSIDE = (2, 3, 8, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129, 160)
 QUARTER_SCALE_BITS = 0x3E800000  # 0.25: the power-of-two scale of the golden cases
@@ -110,7 +112,7 @@ def check_reference(got, x, scale, label):
     assert_reference(got["codes"], got["scales"], x, scale, label=label)
 
 
-@pytest.mark.parametrize("rows", (1, 17, 160, MAX_ROWS), ids=lambda rows: f"rows{rows}")
+@pytest.mark.parametrize("rows", (1, 17, 160, WAVE_ROWS), ids=lambda rows: f"rows{rows}")
 def test_replay(rows):
     """Eight executions into fresh buffers under side-stream contention: every byte of the codes and of the WHOLE scale buffer
     matches the first execution; then the independent references."""
@@ -159,18 +161,18 @@ def test_batch_invariance(bits):
     grid, the row's thread block, the scheduling wave it runs in and the position of its scale bytes."""
     dev = _device_or_skip()
     k = make_entry(dev)
-    x = make_operands(MAX_ROWS, dev, seed=300, kind="structured")
+    x = make_operands(WAVE_ROWS, dev, seed=300, kind="structured")
     scale = scale_tensor(bits, dev)
     replayed = assert_replays(lambda: run(k, x, scale), repeats=3)
-    check_reference(replayed, x, scale, f"batch invariance: the {MAX_ROWS}-row call")
+    check_reference(replayed, x, scale, f"batch invariance: the {WAVE_ROWS}-row call")
     full = logical(replayed)
-    singles = [rows_of(k, x[r : r + 1], scale) for r in range(MAX_ROWS)]
+    singles = [rows_of(k, x[r : r + 1], scale) for r in range(WAVE_ROWS)]
     alone = {name: torch.cat([one[name] for one in singles]) for name in full}
-    assert_bitwise(alone, full, f"every row alone vs inside {MAX_ROWS} rows")
+    assert_bitwise(alone, full, f"every row alone vs inside {WAVE_ROWS} rows")
     for inside in INSIDE:
         batch = rows_of(k, x[:inside], scale)
         assert_bitwise(batch, {name: t[:inside] for name, t in alone.items()}, f"the first {inside} rows as one call vs each row alone")
-    reverse = list(range(MAX_ROWS - 1, -1, -1))
+    reverse = list(range(WAVE_ROWS - 1, -1, -1))
     flipped = rows_of(k, take(x, reverse), scale)
     assert_bitwise({name: t.flip(0) for name, t in flipped.items()}, alone, "the reversed batch")
 
@@ -221,13 +223,13 @@ def test_inputs_are_unmodified():
     """``x`` and ``scale`` hold the bytes they held before the launches -- every launch arm, caller-owned and entry-owned outputs,
     at 1, 17 and 1024 rows.  ``scale`` is read in front of the dependent-launch wait and ``x`` behind it: both are inputs only."""
     dev = _device_or_skip()
-    x = make_operands(MAX_ROWS, dev, seed=88, kind="structured")
+    x = make_operands(WAVE_ROWS, dev, seed=88, kind="structured")
     scale = scale_tensor(ODD_SCALE_BITS, dev)
     before = snapshot(dict(x=x, scale=scale))
     launches = 0
     for arm in LAUNCH_ARMS:
         k = make_entry(dev, arm)
-        for rows in (1, 17, MAX_ROWS):
+        for rows in (1, 17, WAVE_ROWS):
             run(k, x[:rows], scale)
             k(x[:rows], scale)
             launches += 2
@@ -267,29 +269,37 @@ def test_one_element_moves_one_block():
                 assert bool(scales_differ[row, block]) and bool(own_codes.any()), f"{where}: the block's own bytes did not move"
 
 
-def test_the_row_ceiling_call():
-    """The 1024-row call, eight executions under side-stream contention, and rows alone against the same rows inside it: the rows on
-    both sides of every scheduling-wave edge below the ceiling where this part has one (one wave holds ``CTAS_PER_SM`` thread
-    blocks per SM: 888 rows on a 148-SM part, 912 on 152 SMs, 1,272 on 212 SMs -- there no served call crosses a wave), and rows 0,
-    511, 512 and 1023 on every part.  Whether the call crossed a wave on this part is one line of the run's "measured" section,
-    never an assertion: the kernel holds no state between thread blocks, so nothing depends on it."""
+@pytest.mark.parametrize("ceiling", (WAVE_ROWS, MAX_ROWS - 1, MAX_ROWS), ids=lambda rows: f"rows{rows}")
+def test_the_row_ceiling_call(ceiling):
+    """The 1024-row call, the call at the row ceiling (8192 rows) and the call one row below it, eight executions each under
+    side-stream contention, and rows alone against the same rows inside the call: the rows on both sides of every scheduling-wave
+    edge inside the call (one wave holds ``CTAS_PER_SM`` thread blocks per SM: 888 rows on a 148-SM part, 912 on 152 SMs, 1,272 on
+    212 SMs -- there the 1024-row call crosses none, the ceiling crosses six), and rows 0, 511, 512 and the last row on every part.
+    At the ceiling and below it each run of 1024 rows as a call of its own writes the bytes of the same rows inside the one call
+    too: with the batch-invariance cell (every row alone against every row inside 1024 rows) that is every row of the one call
+    against the row alone.  Whether the call crossed a wave on this part is one line of the run's "measured" section, never an
+    assertion: the kernel holds no state between thread blocks, so nothing depends on it."""
     dev = _device_or_skip()
     import frost_routing
 
     k = make_entry(dev)
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     wave = k.cfg.CTAS_PER_SM * sms
-    x = make_operands(MAX_ROWS, dev, seed=900)
+    x = make_operands(ceiling, dev, seed=900 + ceiling - WAVE_ROWS)
     scale = scale_tensor(ODD_SCALE_BITS, dev)
     full = logical(assert_replays(lambda: run(k, x, scale), repeats=8))
-    edges = {r for edge in range(wave, MAX_ROWS, wave) for r in (edge - 1, edge, edge + 1) if 0 <= r < MAX_ROWS}
-    rows = sorted(edges | {0, 511, 512, MAX_ROWS - 1})
+    edges = {r for edge in range(wave, ceiling, wave) for r in (edge - 1, edge, edge + 1) if 0 <= r < ceiling}
+    rows = sorted(edges | {0, 511, 512, ceiling - 1})
     singles = [rows_of(k, x[r : r + 1], scale) for r in rows]
     alone = {name: torch.cat([one[name] for one in singles]) for name in full}
-    assert_bitwise(alone, pick(full, rows), f"rows {rows} alone vs inside {MAX_ROWS} rows ({wave} thread blocks per wave)")
-    crossed = "yes" if MAX_ROWS > wave else "no"
+    assert_bitwise(alone, pick(full, rows), f"rows {rows} alone vs inside {ceiling} rows ({wave} thread blocks per wave)")
+    if ceiling > WAVE_ROWS:
+        runs = [rows_of(k, x[b : b + WAVE_ROWS], scale) for b in range(0, ceiling, WAVE_ROWS)]
+        chunked = {name: torch.cat([one[name] for one in runs]) for name in full}
+        assert_bitwise(chunked, full, f"calls of at most {WAVE_ROWS} rows vs ONE call of {ceiling} rows")
+    crossed = "yes" if ceiling > wave else "no"
     frost_routing.measured(
-        "FP4 row quantization, the row ceiling call",
+        f"FP4 row quantization, the call of {ceiling} rows",
         f"crossed a scheduling wave: {crossed} (wave = {wave} thread blocks on {sms} SMs; rows compared alone: {len(rows)})",
     )
 
@@ -302,7 +312,8 @@ def test_row_ceiling_is_the_typed_decline():
     scale = scale_tensor(ODD_SCALE_BITS, dev)
     snapshot(run(k, x[:MAX_ROWS], scale))
     sentinel = dict(
-        codes=torch.full((MAX_ROWS + 1, WIDTH // 2), 0x77, dtype=U8, device=dev), scales=torch.full((1152, BLOCKS), 0x77, dtype=U8, device=dev).view(E4M3)
+        codes=torch.full((MAX_ROWS + 1, WIDTH // 2), 0x77, dtype=U8, device=dev),
+        scales=torch.full((scale_rows(MAX_ROWS + 1), BLOCKS), 0x77, dtype=U8, device=dev).view(E4M3),
     )
     with pytest.raises(NotImplementedError, match=f"at most {MAX_ROWS} rows per call; got {MAX_ROWS + 1}"):
         k(x, scale, **sentinel)

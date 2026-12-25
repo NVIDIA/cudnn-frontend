@@ -37,7 +37,7 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("cudnn")
 
-pytestmark = [pytest.mark.L0]
+pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 VERIFY_SYMBOL = (
@@ -107,13 +107,15 @@ def _a_block_asks_for_a_page(page=PAGE, key="torch_ref.attention_prepare"):
         providers.factories = registry
 
 
-def _pair(sequences, tokens, steps=32, page=None):
+def _pair(sequences, tokens, steps=32, page=None, layers=None):
     """A decode session that has run ``steps`` decode steps, and a verify session of ``tokens`` tokens per sequence on its
     weights: the reference stack on the CPU.  ``page``: the verify session's attention cache is paged (a block of its
-    plan asks for pages of that many positions); the decode session's stays plain."""
+    plan asks for pages of that many positions); the decode session's stays plain.  ``layers``: the tiny widths with
+    that many layers, the last ones of the published order."""
     from model_samples import Session, TextIO
+    from model_samples.qwen_dense import Geometry
 
-    model = _tiny_model()
+    model = _tiny_model() if layers is None else _tiny_model(Geometry().layer_kinds[-layers:])
     text = TextIO.synthetic(model.geometry.vocab)
     decode = Session(model, text, sequences=sequences, stack="reference", device="cpu", capacity=steps + tokens)
     verify = Session(model, text, sequences=sequences, stack="reference", device="cpu", capacity=steps + tokens, share=decode, tokens=tokens)
@@ -643,6 +645,8 @@ def test_the_rows_of_the_verify_entry_and_what_every_other_block_does_at_its_row
     plan, _ = _plan(1, 6, cc=(12, 0), sms=170)
     assert plan.rows["linear_attention.step"].key == "fe.gdn_verify_fused" and plan.rows["attention.gate_quantize"].fallback == "reference chain"
     plan, _ = _plan(1, 6, cc=(10, 3), sms=152)
+    assert plan.rows["linear_attention.step"].key == "fe.gdn_verify_fused" and plan.rows["projection.fp8.in"].key == "fe.fp8_projection_decode"
+    plan, _ = _plan(1, 6, cc=(10, 1), sms=148)  # a 10.x class the in-projection's row does not name: 10.1 stands for one
     assert plan.rows["linear_attention.step"].key == "fe.gdn_verify_fused" and plan.rows["projection.fp8.in"].fallback == "bf16 copy of 8-bit weights"
     with pytest.raises(NotImplementedError, match="cudnn.GdnVerifyFused serves compute capability 10.x or 12.x; this device is 8.0"):
         _plan(1, 6, cc=(8, 0), sms=108)
@@ -1045,8 +1049,17 @@ def test_the_memory_and_the_plans_of_a_state_of_several_tokens(monkeypatch):
     # the out-projection of a verify step: two lines of the plan's table
     full_plan, _ = _plan(1, 6, model=QwenDense())
     assert len([line for line in full_plan.table().splitlines() if line.startswith("  projection.fp8.out")]) == 2
-    # the by-provider line of a verify plan on compute capability 10.0 and on another 10.x class
-    for cc, sms, tokens, frontend in (((10, 0), 148, 6, 7), ((10, 0), 148, 1, 7), ((10, 3), 152, 6, 7), ((10, 3), 152, 1, 6), ((10, 7), 212, 6, 7)):
+    # the by-provider line of a verify plan on the classes the in-projection's row names and on a 10.x class it does not name (10.1 stands for one)
+    stated = (
+        ((10, 0), 148, 6, 7),
+        ((10, 0), 148, 1, 7),
+        ((10, 3), 152, 6, 7),
+        ((10, 3), 152, 1, 7),
+        ((10, 7), 212, 6, 7),
+        ((10, 1), 148, 6, 6),
+        ((10, 1), 148, 1, 6),
+    )
+    for cc, sms, tokens, frontend in stated:
         line = _plan(1, tokens, "fe-entries", cc=cc, sms=sms, model=QwenDense())[0].by_provider()
         assert line == f"by provider: cuDNN FE {frontend} | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2", (cc, tokens)
         assert " | FlashInfer 4 | " in _plan(1, tokens, cc=cc, sms=sms, model=QwenDense())[0].by_provider(), "native: the library's four rows beside them"
@@ -1235,12 +1248,15 @@ def test_the_rows_of_the_out_projection_of_a_verify_step():
         FA_OUT: f"{FA_OUT} 1 FlashInfer flashinfer.gemm.bmm_fp8 any row count, weight 5120 x 6144 none; unverified in CI",
     }
     assert plan.by_provider() == "by provider: cuDNN FE 7 | FlashInfer 4 | PyTorch 2 | unverified in CI: 4"
-    other_class = "by provider: cuDNN FE {} | FlashInfer 4 | fallbacks 1 (cuBLAS over copies 1) | PyTorch 2 | unverified in CI: 4"
-    assert _plan(1, 6, cc=(10, 3), sms=152)[0].by_provider() == other_class.format(7)
-    assert _plan(1, 1, cc=(10, 3), sms=152)[0].by_provider() == other_class.format(6)
+    # compute capability 10.3 and 10.7, which the in-projection's row names too: the line of 10.0 at either step shape
+    for cc, sms in (((10, 3), 152), ((10, 7), 212)):
+        assert _plan(1, 6, cc=cc, sms=sms)[0].by_provider() == _plan(1, 1, cc=cc, sms=sms)[0].by_provider() == plan.by_provider(), cc
+    # a 10.x class no row of the projection entry names (10.1 stands for one): the in-projection on its multiply over a copy at either step shape
+    other_class = "by provider: cuDNN FE 6 | FlashInfer 4 | fallbacks 1 (cuBLAS over copies 1) | PyTorch 2 | unverified in CI: 4"
+    assert _plan(1, 6, cc=(10, 1), sms=148)[0].by_provider() == _plan(1, 1, cc=(10, 1), sms=148)[0].by_provider() == other_class
     entries = "by provider: cuDNN FE {} | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2"
     assert _plan(1, 6, "fe-entries")[0].by_provider() == _plan(1, 6, "fe-entries", cc=(10, 3), sms=152)[0].by_provider() == entries.format(7)
-    assert _plan(1, 1, "fe-entries", cc=(10, 3), sms=152)[0].by_provider() == entries.format(
+    assert _plan(1, 1, "fe-entries", cc=(10, 1), sms=148)[0].by_provider() == entries.format(
         6
     ), "the cuDNN Frontend rows alone: the entry of the head's quantise among them"
     full = _plan(1, 6, model=QwenDense())[0]
@@ -1661,16 +1677,18 @@ def test_a_row_that_hands_a_call_site_on_and_the_parts_of_its_block():
 
 
 # ---------------------------------------------------------------- one session for the prompt's decode steps and the verify steps
-def _speculative(sequences, drafted, new=24, prompt=5, drafter=None, page=None, **more):
+def _speculative(sequences, drafted, new=24, prompt=5, drafter=None, page=None, layers=None, **more):
     """A plain session and a session built with ``draft_tokens=drafted`` on its weights -- the reference stack on the CPU,
     the tiny geometry -- both loaded; the prompts; and the plain run's new tokens of every sequence (``new`` and the
     ``drafted - 1`` more the last window reads): ``(plain, session, prompts, stream)``.  ``drafter``: what makes the
     session's drafter from the model (``QwenDenseDrafter.seeded``, or a wrong one's); left out, the session has none.
     ``page``: the session's attention cache is paged -- a block of both of its plans asks for pages of that many
-    positions -- while the plain session's stays plain."""
+    positions -- while the plain session's stays plain.  ``layers``: the tiny widths with that many layers, the last
+    ones of the published order."""
     from model_samples import Session, TextIO
+    from model_samples.qwen_dense import Geometry
 
-    model = _tiny_model()
+    model = _tiny_model() if layers is None else _tiny_model(Geometry().layer_kinds[-layers:])
     if drafter is not None:
         more["drafter"] = drafter(model)
     text = TextIO.synthetic(model.geometry.vocab)
@@ -1877,6 +1895,41 @@ def test_a_session_with_draft_tokens_feeds_its_prompt_through_decode_steps_and_v
     assert _line(bare, "recorded").endswith("(0 of its prompt, 1 verify steps) are this replay's bytes    PASS")
 
 
+@pytest.mark.parametrize(
+    "near_tie, shift, new, held, verdict",
+    [
+        (1, 0, 24, "0 of 0", "REPORTED"),  # no step was held to its schedule: no pass ...
+        (1, 1, 24, "0 of 0", "REPORTED"),  # ... and the same line for a schedule that no step kept
+        (1, 0, 6, "0 of 0", "FAIL"),  # a count that was never kept fails there as everywhere
+        (2, 0, 24, "1 of 1", "PASS"),  # one step in front of the near-tie was held: a gate
+        (2, 1, 24, "0 of 1", "FAIL"),
+        (None, 0, 24, "10 of 10", "PASS"),  # no near-tie: every step is held
+        (None, 1, 24, "0 of 10", "FAIL"),
+    ],
+)
+def test_a_schedule_that_no_step_was_held_to_is_reported_and_never_passes(monkeypatch, near_tie, shift, new, held, verdict):
+    """The line ``acceptance`` holds the steps in front of the first near-tie among the compared rows to their schedule.
+    With that near-tie in the first step it holds none: the line then ends in REPORTED where every count was kept -- for
+    the schedule the run kept and for one that no step kept alike, which is why it is no pass -- and in FAIL where a count
+    was never kept; the near-tie alone never fails it.  With a step in front of the near-tie, and with no near-tie, the
+    line is a gate: ``shift`` moves every count of the schedule the comparison is handed, so that no step kept it."""
+    from model_samples import tie_out
+
+    plain, session, prompts, stream = _speculative(1, 3)
+    _, scheduled = _scheduled_loop(session, prompts, stream, new=new)
+    assert scheduled == ([0, 1, 2, 3, 0, 1, 2, 3, 0, 1] if new == 24 else [0, 1, 2])
+    if near_tie is not None:  # a band so wide that no margin decides a token; the steps in front of the near-tie are read as decided
+        decided, margin = iter([float("inf")] * (near_tie - 1)), tie_out.margin
+        monkeypatch.setattr(tie_out, "LOGITS_FACTOR", 1e30)
+        monkeypatch.setattr(tie_out, "margin", lambda logits: margin(logits) + next(decided, 0.0))  # read once per step, in the steps' order
+    checks = tie_out.speculative_checks(session, plain, [(count + shift) % 4 for count in scheduled])
+    ends = f" (the comparison ends at step {near_tie}: a near-tie among its compared rows)" if near_tie else ""
+    counts = "never kept: 3" if new == 6 else "every count from 0 to 3 was kept at least once"
+    assert _line(checks, "acceptance") == f"  acceptance        {held} steps kept the count they were scheduled to keep{ends}; {counts}    {verdict}"
+    # a reported line gates nothing: the comparison holds without it, and fails by the line that ends in FAIL alone
+    assert checks.ok == (verdict != "FAIL") and [line.split()[0] for line in checks.lines if line.endswith("    FAIL")] == ["acceptance"] * (verdict == "FAIL")
+
+
 def test_a_run_longer_than_its_record_is_compared_on_what_it_recorded(monkeypatch):
     """A session that records fewer steps than it runs (``record_steps=``): the comparison replays the recorded steps, holds
     them against the run byte for byte, and says of the position that where the run ended is not held -- the counts of
@@ -1941,6 +1994,59 @@ def test_the_first_kept_token_that_differs_is_named_by_its_number_and_its_sequen
     line = _line(checks, "tokens")
     assert line.endswith("    FAIL") and f"{rows - len(wrong)} of {rows} kept tokens equal to those of the decode steps of the same tokens" in line
     assert f"(the first that differs is {named});" in line, line
+
+
+def test_the_token_lines_of_both_comparisons_report_the_distance_above_the_validated_depth(monkeypatch):
+    """The ``tokens`` line of a verify comparison and of a speculative one stand on the token check of a run, so they hold the
+    family's logits band as deep as it is validated (``configs.LOGITS_BAND_VALIDATED_LAYERS``).  With one layer more
+    both print the distance beside the band as REPORTED and hold; a token that is not the decode step's fails the line
+    of either there, as it does below that depth."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    reason = f"declared; a gate up to {depth} layers: at {depth + 1} layers the distance is reported and the greedy tokens stay gated]"
+    endings = ((depth, "declared]    PASS"), (depth + 1, f"{reason}    REPORTED"))
+
+    def another_token(session, behind=-1):
+        run = type(session)._run
+
+        def other(self, plan, tokens, ids):
+            next_ids, logits = run(self, plan, tokens, ids)
+            if self is session and self.state.position > behind:
+                next_ids = (next_ids + 1) % 272
+            return next_ids, logits
+
+        return other
+
+    # a verify comparison: the same arithmetic at the same shapes on the reference stack, so the distance is 0 at any depth
+    for layers, ending in endings:
+        decode, verify = _pair(1, 3, steps=12, layers=layers)
+        checks = tie_out.verify_checks(verify, decode)
+        line = _line(checks, "tokens")
+        assert checks.ok and line.endswith(ending) and "largest logit distance 0 = 0.00 bf16 units" in line, checks.text()
+    decode, verify = _pair(1, 3, steps=12, layers=depth + 1)
+    monkeypatch.setattr(type(verify), "_run", another_token(verify))  # every token of the verify steps one id further
+    checks = tie_out.verify_checks(verify, decode)
+    monkeypatch.undo()
+    line = _line(checks, "tokens")
+    assert not checks.ok and line.endswith(f"{reason}    FAIL"), checks.text()
+    assert "  tokens            0 of " in line and "; 0 of " in line and "largest logit distance 0 = 0.00 bf16 units" in line, line
+
+    # a speculative comparison
+    for layers, ending in endings:
+        plain, session, prompts, stream = _speculative(1, 2, new=12, layers=layers)
+        _, scheduled = _scheduled_loop(session, prompts, stream, new=12)
+        checks = tie_out.speculative_checks(session, plain, scheduled)
+        assert checks.ok and _line(checks, "tokens").endswith(ending), checks.text()
+    plain, session, prompts, stream = _speculative(1, 2, new=12, layers=depth + 1)
+    _, scheduled = _scheduled_loop(session, prompts, stream, new=12)
+    monkeypatch.setattr(type(plain), "_run", another_token(plain, behind=5))  # the decode session, behind the prompt: another token at every step
+    checks = tie_out.speculative_checks(session, plain, scheduled)
+    monkeypatch.undo()
+    line = _line(checks, "tokens")
+    assert not checks.ok and line.endswith(f"{reason}    FAIL"), checks.text()
+    assert "  tokens            0 of " in line and "(the first that differs is kept token 1);" in line, line
 
 
 WRONG_LOOPS = {
@@ -2106,6 +2212,29 @@ def test_a_wrong_loop_fails_the_line_that_sees_it(monkeypatch, defect):
     elif failing in ("position", "prompt", "rejected rows"):  # integers and bytes: the lines beside the token comparison, each for one thing
         others = {"position", "prompt", "rejected rows"} - {failing}
         assert all(_line(checks, name).endswith("    PASS") for name in others), f"{defect}: only its own line of the three fails\n{checks.text()}"
+
+
+def test_a_token_its_step_did_not_choose_fails_the_tokens_line_above_the_validated_depth():
+    """The greedy rule of a speculative run stands on no distance: a loop that keeps a drafted token its own step did not
+    choose is no rounding at any depth.  With one layer more than the logits band is validated at
+    (``configs.LOGITS_BAND_VALIDATED_LAYERS``) the ``tokens`` line of the speculative comparison fails on such a loop as
+    it does at that depth, where the token check itself has nothing to hold against it: every kept token is the one the
+    decode steps of the same tokens give, and the logits are their bytes."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import configs
+
+    depth = configs.LOGITS_BAND_VALIDATED_LAYERS
+    reason = f"declared; a gate up to {depth} layers: at {depth + 1} layers the distance is reported and the greedy tokens stay gated]"
+    for layers, band in ((depth, "declared]"), (depth + 1, reason)):
+        plain, session, prompts, stream = _speculative(1, 2, new=12, layers=layers)
+        _, scheduled = _scheduled_loop(session, prompts, stream, new=12, keep=_keep_what_the_schedule_says)  # every step keeps one drafted token too many
+        checks = tie_out.speculative_checks(session, plain, scheduled)
+        line = _line(checks, "tokens")
+        assert not checks.ok and line.endswith(f"{band}    FAIL"), f"{layers} layers:\n{checks.text()}"
+        equal, kept = (int(count) for count in line.split("  tokens  ", 1)[1].split(" kept tokens equal to those of the decode steps", 1)[0].split(" of "))
+        greedy, of = (int(count) for count in line.split("(none differs); ", 1)[1].split(" are the greedy token of the session's own step", 1)[0].split(" of "))
+        assert equal == kept == of and greedy < kept, f"every kept token the decode steps', and not every one its own step's greedy token: {line}"
+        assert f"{kept} of {kept} decidable greedy tokens equal; 0 near-ties" in line and "largest logit distance 0 = 0.00 bf16 units" in line, line
 
 
 def test_what_a_session_with_draft_tokens_refuses():
@@ -2448,11 +2577,16 @@ def test_a_speculative_step_drafts_verifies_and_keeps_what_the_comparison_says()
     assert (calls, session.draft_plan.sequences, session.draft_plan.tokens, session.draft_plan.stack) == (18, 1, 1, "reference")
     # the tables: the verify steps', the prompt's, and under one line the drafter's -- one plan of it, at one row per sequence
     line = "the drafter: 18 block calls a pass; the first pass of a step behind a verify step runs at S x T rows, every other pass "
-    line += "and every pass over the prompt at S rows; every row of this table serves any row count"
+    line += "and every pass over the prompt at S rows; every row of this table serves both row counts of this run"
     assert loop.DRAFTER_ROWS.format(calls=calls) == line
     above, said, below = session._tables().partition(f"\n{line}\n")
     assert said and below == session.draft_plan.table() and above == f"{session.plan.table()}\n{loop.PROMPT_ROWS}\n{session.prefill_plan.table()}"
     assert session.draft_plan not in session._plans() and session._first_used()[-1] is session.draft_plan and session.draft_plan.first_used
+    # ... and the same table resolved at the rows of a verify step, for the body of the first pass behind one: first-used with it
+    first_plan = session.draft_first_plan
+    assert (first_plan.sequences, first_plan.tokens, first_plan.stack) == (1, tokens, "reference")
+    assert session._first_used()[-2] is first_plan and first_plan.first_used and first_plan not in session._plans()
+    assert [row.key for row in first_plan.rows.values()] == [row.key for row in session.draft_plan.rows.values()]
     # the load: the drafter with the model's table, no second copy; a warm-up step that is a whole step
     assert session.draft_weights.embedding is session.weights.embedding and session.draft_weights.copies is not None
     assert session.report().calls_per_step == 28 + drafted * calls, "the block calls of a step: the model's and the drafter's passes"
@@ -2489,10 +2623,10 @@ def test_a_speculative_step_drafts_verifies_and_keeps_what_the_comparison_says()
     steps = len(scheduled)
     assert _line(checks, "drafter cache") == (
         f"  drafter cache     after the passes of {steps} of {steps} steps the drafter's cache up to the last kept position is the "
-        "bytes of the passes written out at one row per position    PASS"
+        "bytes of the passes written out a second time at the session's row counts    PASS"
     )
     assert _line(checks, "draft proposals") == (
-        f"  draft proposals   the 5 proposals the run recorded are those of the passes written out at one row, in {steps} of {steps} steps    PASS"
+        f"  draft proposals   the 5 proposals the run recorded are those of the passes written out a second time, in {steps} of {steps} steps    PASS"
     )
     assert [line.split()[0] for line in checks.lines[1:]].count("drafter") == 1 and all("FAIL" not in line for line in checks.lines)
     assert session.record.count == steps and torch.equal(session.record.proposals[:steps], recorded), "the comparison leaves the run's record"
@@ -2695,6 +2829,61 @@ def test_a_wrong_draft_pass_fails_the_line_that_sees_it(monkeypatch, wrong):
         assert "after the passes of 1 of 8 steps" in _line(checks, failing) and scheduled[0] == 0
     failed = [line.split("  ")[1].strip() for line in checks.lines[1:] if line.endswith("    FAIL")]
     assert set(failed) <= {"drafter cache", "draft proposals"}, "no line of the model's step fails: the passes write the drafter's cache alone"
+
+
+def _row_counted_pass(monkeypatch, calls, shadowing):
+    """The body of a draft pass, as the family's wiring calls it, made to give other bytes in a call of several rows a
+    sequence than in a call of one -- what a kernel that states no equality between its row counts may do -- and to write
+    down the rows of every call, with whether the call was made while ``shadowing`` held something."""
+    from model_samples.qwen_dense import wiring
+
+    draft_pass = wiring.draft_pass
+
+    def counted(call, d, cache, params, hidden, ids, position, index=0):
+        rows = hidden.shape[0] // cache.sequences
+        calls.append((bool(shadowing), rows))
+        return draft_pass(call, d, cache, params, hidden.flip(-1) if rows > 1 else hidden, ids, position, index)
+
+    monkeypatch.setattr(wiring, "draft_pass", counted)
+
+
+@pytest.mark.parametrize("written_out", ["at the session's row counts", "at one row a call"])
+def test_the_passes_are_written_out_a_second_time_at_the_sessions_row_counts(monkeypatch, written_out):
+    """The two lines of the drafter's passes hold bytes, and a kernel of the drafter's plan may be another at another row
+    count.  With a pass whose body depends on the rows of its call, the lines pass because the second run launches
+    the first pass behind a verify step as the session does: one call of that step's rows.  The wrong loop -- the second
+    run at one row a call, which drops the rows a step did not keep -- FAILS ``drafter cache``, and its calls show it."""
+    from model_samples import tie_out
+
+    calls, shadowing = [], []
+    _row_counted_pass(monkeypatch, calls, shadowing)
+    plain, session, prompts, stream = _speculative(1, 5, drafter=_seeded_drafter)
+    out, scheduled, _ = _speculative_loop(session, prompts, stream)
+    assert out[:24] == stream[0][:24] and session.record.accepted == scheduled, "the drafts are scheduled: the ids are the plain session's"
+    step, keep = tie_out._Shadow.step, tie_out._Shadow.keep
+
+    def stepping(self, first):
+        shadowing.append(True)
+        try:
+            return step(self, first)
+        finally:
+            shadowing.pop()
+
+    monkeypatch.setattr(tie_out._Shadow, "step", stepping)
+    if written_out == "at one row a call":
+        monkeypatch.setattr(tie_out._Shadow, "keep", lambda self, tokens, hidden, rest=None: keep(self, tokens, hidden))
+    calls.clear()
+    checks = tie_out.speculative_checks(session, plain, scheduled)
+    own, second = ([rows for shadow, rows in calls if shadow is which and rows > 1] for which in (False, True))
+    assert own and set(own) == {6}, "the session's first pass behind a verify step: one call of the step's six rows"
+    if written_out == "at one row a call":
+        assert not second and not checks.ok and _line(checks, "drafter cache").endswith("    FAIL"), checks.text()
+        failed = [line.split("  ")[1].strip() for line in checks.lines[1:] if line.endswith("    FAIL")]
+        assert set(failed) <= {"drafter cache", "draft proposals"}, "no line of the model's step fails"
+    else:
+        assert second == own, "the second run's calls of several rows are the session's, one for one"
+        assert all(_line(checks, name).endswith("    PASS") for name in ("drafter cache", "draft proposals")), checks.text()
+        assert "written out a second time at the session's row counts" in _line(checks, "drafter cache")
 
 
 def test_a_drafted_token_the_caller_emits_reaches_no_line_of_the_comparison():
@@ -2968,7 +3157,7 @@ def test_a_drafter_on_its_sessions_seed_or_one_share_behind_it_is_drawn_as_it_wa
 def test_the_report_of_a_speculative_session():
     """The report of a session with a drafter: the first-token line names the drafter's passes over the prompt; the
     acceptance lines are the measured ones for a run on the drafter's own proposals and say "scheduled, not measured" for
-    a run whose steps were handed drafted tokens; no rate while the drafter runs on reference blocks; the bytes of a step
+    a run whose steps were handed drafted tokens; no rate while block calls of the drafter's passes run on reference blocks; the bytes of a step
     are the verify step's arithmetic at its tokens per sequence and a draft pass's, once per drafted token."""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
@@ -2986,7 +3175,7 @@ def test_the_report_of_a_speculative_session():
     first = "first token           reduced model: prefill route: decode step, 5 tokens x one step, each but the first behind one pass of the drafter "
     assert any(line.startswith(first + "over the position in front of it; not a time to first token of record (") for line in lines)
     assert "acceptance            scheduled, not measured (reduction): 8 steps; kept 1: 2, 2: 2, 3: 1, 4: 1, 5: 1, 6: 1" in lines
-    assert "rate                  not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)" in lines
+    assert "rate                  not printed while blocks of the drafter run on reference chains (kept tokens per step: the acceptance line)" in lines
     assert [line for line in lines if line.startswith("steps (8) ")][0].endswith("| 118 block calls per step"), "the model's 28 and five passes of 18"
     assert not any("their caller's" in line or "not stated for a verify step" in line for line in lines), "the sentences of a session without a drafter"
     # behind the comparison, which leaves the session reset with the record of its run, the acceptance lines are still the run's; the bytes
@@ -3041,6 +3230,18 @@ def test_the_report_of_a_speculative_session():
         and alone["copies"] - alone["weights"] == 849346560 + 671088640 - 424931328 - 189005824
     )
     assert behind["weights"] - alone["weights"] == behind["copies"] - alone["copies"] == 2051 * position
+    # ... and where a block of the pass multiplies on the stored format, its weight is read there: the five multiplies on their 8-bit codes
+    # and fp32 row scales (half the bytes of their copies), the head still on the copy of its listed rows
+    assert drafter.bytes_per_pass(stored=()) == alone and drafter.bytes_per_pass(2051, stored=()) == behind
+    on_codes = drafter.bytes_per_pass(stored=("draft.projection",))
+    assert on_codes["weights"] == alone["weights"] and alone["copies"] - on_codes["copies"] == 849346560 - 424931328 == 424415232
+    assert on_codes["copies"] == 424931328 + 671088640 + drafter.load_bytes()["norms"] + 2 * g.hidden == 1096082432
+    every = drafter.bytes_per_pass(2051, stored=("draft.projection", "draft.head"))
+    assert every["copies"] == every["weights"] == behind["weights"], "every weight on its stored format: what the load holds"
+    with pytest.raises(
+        ValueError, match=r"^draft\.silu_mul multiplies on no weight of the drafter's load; the blocks that do: draft\.projection, draft\.head$"
+    ):
+        drafter.bytes_per_pass(stored=("draft.projection", "draft.silu_mul"))
     # the steps of the acceptance lines are the run's, not the record's: a session that records three steps and runs eight reports eight
     _, short, prompts, stream = _speculative(1, 5, drafter=_seeded_drafter, record_steps=3)
     _, scheduled, _ = _speculative_loop(short, prompts, stream)
@@ -3051,8 +3252,9 @@ def test_the_report_of_a_speculative_session():
 def test_the_memory_sentence_with_the_drafter(monkeypatch):
     """The one memory sentence of a run counts the drafter of a session that has one, at the published widths on stated
     facts: what its load holds besides the model's table, the bf16 copies its reference blocks multiply on, its cache,
-    and the working memory of a pass -- on ``native``, whose library rows keep three more weights without a copy, on
-    ``fe-entries`` and on ``fe-cublas``; the sentence names the drafter."""
+    and the working memory of a pass -- on ``native``, whose library rows keep three more weights without a copy and
+    whose drafter has the tables of the library's attention in its cache and the head's block scales a second time in
+    the layout the library multiplies on, on ``fe-entries`` and on ``fe-cublas``; the sentence names the drafter."""
     import inspect
 
     from model_samples import Session, TextIO, blocks
@@ -3085,7 +3287,21 @@ def test_the_memory_sentence_with_the_drafter(monkeypatch):
             return session, plain.plan_table([session]).splitlines()[-1].strip()
 
         session, said = sentence(drafter=drafter)
-        assert session._drafter_bytes() == drafter.memory_bytes(1, 2051) + drafter.working_bytes() == 3568888832
+        # the drafter's cache is a pool of pages where the attention preparation of its passes is the entry's: whole pages, and its own tables;
+        # where the library's attention reads that pool (native) it holds the page table and the lengths of the run's maximum length too
+        paged = {} if stack == "fe-cublas" else {"tokens": 6, "page": 64, **({"max_model_len": 2051} if stack == "native" else {})}
+        # ... and where the library multiplies on the listed head rows (native) the load keeps their block scales a second time, in its layout
+        laid_out = {"layouts": ("head",)} if stack == "native" else {}
+        tables = (2 * 36 * 4 + (2051 + 2046) * 4 * 4) if stack == "native" else 0  # 33 pages in whole fours for two rows; a length per start, in fours
+        # (65,536 rows x 320 blocks of 16 = 20,971,520 scale bytes)
+        assert tables in (0, 65840) and drafter.layout_bytes("head") == 20971520, "the page table and the lengths; a scale byte per block of 16"
+        added = (970848 if paged else 0) + tables + (20971520 if laid_out else 0)
+        assert session._drafter_bytes() == drafter.memory_bytes(1, 2051, **paged, **laid_out) + drafter.working_bytes() == 3568888832 + added
+        assert drafter.cache_bytes(1, 2051, **paged) == (33 * 4 * 64 * 2 * 256 * 2 + 2051 * 64 * 2 + (2051 + 2046 * 6) * 32 + tables if paged else cache)
+        assert (tuple(session._draft_layouts()), session._paged(drafter=True)) == (
+            tuple(laid_out.get("layouts", ())),
+            {k: v for k, v in paged.items() if k != "tokens"},
+        )
         kinds = "a plain session of 1 sequence and a session of 1 sequence x 6 tokens behind its prompt"
         assert said.startswith(f"this stack needs about {with_drafter} GiB on this GPU for {kinds} with its drafter, one after the other")
         _, bare = sentence()
@@ -3211,8 +3427,117 @@ def test_the_kernel_check_of_a_speculative_step_on_constructed_records():
     assert isinstance(_speculative_step()[2], Launch) and _speculative_step()[2].kind == "copy"
 
 
+#: the kernel cuBLAS launched for a reference multiply of a drafter's first pass at the six rows of a verify step, as a run
+#: with draft tokens on compute capability 12.1 reported it (the head of its name, as the check prints it): the library's
+#: name is not in it
+DGEMM_LARGE_K = "void dgemm_largek<true, false, 6, 3, 4, 5, 2, 66>(double*, double const*, double const*, int, ...)"
+#: a kernel cuBLAS launches for the same multiplies at one row, as runs reported it: a parameter type carries the library's name
+GEMV = "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, double, double, double, double, false, true, cublasGemvParamsEx<int, ...> >(...)"
+
+
+@pytest.mark.parametrize("cc", [(12, 0), (12, 1)], ids=["cc12.0", "cc12.1"])
+def test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply(cc):
+    """The route a run with draft tokens takes on a GPU class that no entry row of the drafter's table claims -- compute
+    capability 12.x --, on a checked stack.  The drafter's table names no kernel for its blocks there: every block of a
+    pass but the lookup is its reference chain or -- SiLU x up and the token choice over the listed rows -- PyTorch's
+    own launches, the kernel check holds the five lookups one by one, and everything else a pass launches belongs to
+    the families those rows declare, ``pytorch`` and ``cublas``.
+
+    Which kernel a reference multiply launches is cuBLAS's choice by shape, row count and GPU.  Behind a verify step
+    the body of the first pass multiplies at that step's six rows, and on compute capability 12.1 cuBLAS launched
+    ``dgemm_largek`` for one of those multiplies -- a kernel whose name does not carry the library's.  The window is the
+    run's: ten steps, the first behind the prompt, nine behind a verify step.  The check attributes the launch to the
+    rows of the pass that launched it, the drafter's chains, and prints it among the kernels a library chose.  Nothing
+    else of the check moves: the same kernel between two exact rows with no fallback row between them fails as a
+    kernel of the family no row there declares, and a kernel that no pattern names still fails by name, at the same
+    place."""
+    from model_samples import blocks, census
+    from model_samples.census import Call, Launch
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+
+    drafter = QwenDenseDrafter.seeded(QwenDense.reduced(2))
+    stated = blocks.DeviceFacts(cc, "stated device", 148)
+    one, first = (blocks.plan(drafter.provider_table, drafter.regimes, stated, 1, tokens, "fe-entries", model=drafter) for tokens in (1, 6))
+    assert one.provider_parts() == first.provider_parts() == [], "no entry row of the drafter's table claims this class"
+    assert [row.key for row in one.rows.values()] == [row.key for row in first.rows.values()], "one row for a block at both row counts"
+    chains = tuple(dict.fromkeys(block for block, _ in drafter.wiring() if block != "draft.embedding"))
+    # ten of the twelve are reference chains; the other two are PyTorch's own launches and name no fallback.  The kernel
+    # check holds all twelve by family, so the rows between two lookups are these twelve, and they are called chains below
+    own = [block for block in chains if not one.rows[block].fallback]
+    assert len(chains) == 12 and own == ["draft.silu_mul", "draft.token_choice"] and not one.rows["draft.embedding"].fallback
+    assert {kernel.relation for site in census.expected(one, drafter) for kernel in site.kernels if site.block in own} == {"fallback"}
+    passes = census.passes(one, drafter, 5, first=first)
+    assert len(passes) == 90 and not any(site.at_rows or site.facts for site in passes), "no entry states a launch for a call of these passes"
+    exact = [(site.block, site.layer) for site in passes for kernel in site.kernels if kernel.relation == "exact"]
+    assert exact == [("draft.embedding", index) for index in range(5)], "the lookups are the only launches held one by one"
+    declared = {kernel.id for site in passes[1:18] for kernel in site.kernels}
+    assert declared == {"pytorch", "cublas"}, "what the chains between two lookups declare"
+    multiplies = [site.site for site in passes[:18] if "cublas" in {kernel.id for kernel in site.kernels} and site.block == "draft.projection"]
+    assert multiplies == ["fc", "qkv", "o", "gate_up", "down"], "the five multiplies of a pass's body declare the cuBLAS family"
+    model_sites = _verify_sites()
+    sites = passes + model_sites
+    plain = ((1, 1, 1), (128, 1, 1), 0)
+
+    def step(first_pass=(), model_chain=((ELEMENTWISE, plain),)):
+        """The launch records of one step: per pass the lookup and what its chains launch -- ``first_pass`` among the first
+        pass's --, the window, the model's lookup, ``model_chain`` (what stands between it and the fused verify step),
+        that step, the token choice, the host read."""
+        names = []
+        for index in range(5):
+            names += [(GATHER, plain), (ELEMENTWISE, plain), *(first_pass if index == 0 else ()), (GEMV, plain), (ELEMENTWISE, plain)]
+        names += [(ELEMENTWISE, plain), (GATHER, ((40, 1, 1), (128, 1, 1), 0)), *model_chain, (VERIFY_SYMBOL, VERIFY_SHAPE), (ELEMENTWISE, plain)]
+        records = [Launch(name, "kernel", float(at), at + 0.5, *shape, 32) for at, (name, shape) in enumerate(names)]
+        return records + [Launch(HOST_READ, "copy", float(len(names)), len(names) + 0.5, bytes=48)]
+
+    def log(rows, at=sites):
+        """The call log of a step whose first pass's body ran at ``rows`` rows: every other call of a pass at one row."""
+        body = drafter.body_calls()
+        counts = [rows if place < body else 1 for place in range(len(passes))] + [6] * (len(at) - len(passes))
+        return [Call(site.block, site.layer, count, "cudnn.GdnVerifyFused #1" if site.form else "", tuple(site.form)) for site, count in zip(at, counts)]
+
+    def judged(records, calls, at=sites):
+        traced = census.Traced.of(at, calls, records, len(calls), "", 6)
+        status, lines = traced.judge()
+        return traced, status, lines
+
+    # a step behind the prompt (the first pass at one row), then nine behind a verify step: the multiply of six rows
+    behind_prompt, behind_verify = step(), step(first_pass=[(DGEMM_LARGE_K, plain)])
+    traced, status, lines = judged(behind_prompt + 9 * behind_verify, [log(1), *(log(6) for _ in range(9))])
+    assert (status, lines) == (census.PASS, []), lines
+    result = traced.result
+    assert result.exact == 7 and result.families["cublas"] == [5, *[6] * 9] and result.families["pytorch"] == [13] * 10
+    assert result.picks["cublas"] == {GEMV: 5, DGEMM_LARGE_K: 1}, "the kernels cuBLAS chose, each with the most launches of one step"
+    # the row of the launch: the chains of the drafter's passes, found by their place in the wiring
+    at = next(n for n, record in enumerate(behind_verify) if record.name == DGEMM_LARGE_K)
+    row = result.table[result.attributed[1][at]]
+    assert (row.blocks, row.relation) == (chains, "fallback") and all(index >= 0 for index in result.attributed[1])
+    chosen = [line for line in traced.details() if line.startswith("chosen by a library inside the fallback rows (printed, not gated): cublas: ")]
+    assert len(chosen) == 1 and "void dgemm_largek<true, false, 6, 3, 4, 5, 2, 66>(double*, double con... x 1" in chosen[0], chosen
+    assert "attributed by family to fallback rows and the host path (cublas 5 to 6, pytorch 13)" in traced.summary(), traced.summary()
+
+    # the same kernel where no fallback row stands: between the model's lookup and its fused step, two exact rows
+    bare = passes + [model_sites[0], *model_sites[2:]]
+    assert census.Traced.of(bare, [log(1, bare)], step(model_chain=()), 1, "", 6).judge() == (census.PASS, [])
+    _, status, lines = judged(step(model_chain=[(DGEMM_LARGE_K, plain)]), [log(1, bare)], bare)
+    shown = "'void dgemm_largek<true, false, 6, 3, 4, 5, 2, 66>(double*, double const*, double const*, int,...'"
+    assert (status, lines) == (
+        census.FAIL,
+        [
+            f"step 0: launched {shown} between embedding and linear_attention.step (layer 0): a kernel of the fallback family cublas, "
+            "which no row there declares; nothing may sit between two exact rows"
+        ],
+    ), lines
+    # a kernel that no pattern names, where the multiply's kernel stood: named, as before
+    other = "void some_other_library_kernel<double>(double*, double const*, int)"
+    _, status, lines = judged(behind_prompt + step(first_pass=[(other, plain)]), [log(1), log(6)])
+    assert (status, lines) == (
+        census.FAIL,
+        [f"step 1: launched '{other}' between draft.embedding (layer 0) and draft.embedding (layer 1); no block of the plan launches it"],
+    ), lines
+
+
 def test_the_report_of_a_session_with_a_drafter_prints_no_rate_and_its_acceptance_line():
-    """The report of a session with a drafter: no rate while the drafter runs on reference blocks, and the acceptance
+    """The report of a session with a drafter: no rate while block calls of its passes run on reference blocks, and the acceptance
     line in its place; the count of a step that accepted the first drafted token."""
     from model_samples import sampling
     from model_samples.timing import Report
@@ -3220,7 +3545,7 @@ def test_the_report_of_a_session_with_a_drafter_prints_no_rate_and_its_acceptanc
     stated = Report("qwen_dense", reduced=False, tokens=6, draft_tokens=5, drafter=True)
     stated.accepted = [0]
     lines = stated.text().splitlines()
-    assert "rate                  not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)" in lines
+    assert "rate                  not printed while blocks of the drafter run on reference chains (kept tokens per step: the acceptance line)" in lines
     assert any(
         line.startswith("acceptance            kept tokens per step 1.00 of 6 (1 + accepted drafted tokens / steps), 1 steps; kept 1: 1, ") for line in lines
     )
@@ -3288,6 +3613,92 @@ def test_the_traced_pass_of_a_session_with_a_drafter_runs_whole_steps(monkeypatc
     assert session.state is state and session.record is record and torch.equal(state.draft.k, cache) and record.accepted_all == scheduled
     own = tie_out.run_checks(session, prompt_tokens=5)
     assert own.ok and own.kernels == census.NOT_OBSERVED, "a stand-in ran the steps: every other check of the run holds, the kernels were not observed"
+
+
+def test_a_block_of_the_drafter_that_no_check_judged_is_not_said_to_be_compared(monkeypatch):
+    """What a run says of its drafter's blocks follows what its checks judged, never the plan alone.  A drafter with ONE
+    block on a kernel row -- the gate, over a stand-in for its entry that computes the entry's function -- in a session
+    on the CPU: the checks judge every call of the block under the line of the drafter's passes and hand its name back
+    (``Checks.drafter_judged``), which is what a run's last line reads.  With the passes run untapped the plan still
+    says that a provider serves the block; the checks then fail by a line that names it, and hand back no name.  Where
+    the check holds no step that a pass runs in front of, there was nothing to judge: reported, and no failure."""
+    from dataclasses import replace
+
+    import cudnn
+
+    from model_samples import Session, blocks, tie_out
+    from model_samples.providers import fe
+    from model_samples.weights import quantize_fp8_per_row
+
+    class Gate:
+        """The entry's function on the CPU, with the entry's own argument names."""
+
+        def __init__(self, device, width, *, pdl=None, pdl_release=None):
+            self.width = width
+
+        def compile(self, rows=None):
+            pass
+
+        def __call__(self, attn, gate, codes=None, scales=None):
+            q = quantize_fp8_per_row((attn.double() * torch.sigmoid(gate.double())).float().to(torch.bfloat16))
+            codes.view(torch.uint8).copy_(q.codes)
+            scales.view(-1).copy_(q.scale)
+            return codes, scales
+
+    monkeypatch.setattr(cudnn, "AttentionGateRowQuantDecode", Gate, raising=False)
+    monkeypatch.setattr(fe, "_ENTRIES", {})
+    monkeypatch.setattr(fe.EntryBlock, "first_use_devices", ("cpu",))
+
+    resolve = Session._resolve
+
+    def one_kernel_row(self, tokens, model=None, overrides=None, stack=None, **more):
+        """The drafter's plans -- at one row per sequence, at the rows of a verify step, and the reference's -- with the gate's
+        kernel row at this model's widths, on the stated facts of the class the row names; every other plan as it is."""
+        if model is None or model is not self.drafter:
+            return resolve(self, tokens, model, overrides, stack, **more)
+        table = dict(self.drafter.provider_table)
+        kernel, *chains = table["draft.gate_quantize"]
+        table["draft.gate_quantize"] = [replace(kernel, widths=()), *chains]
+        options = {"device": "cpu", "reference_precision": self.reference_precision}
+        facts = blocks.DeviceFacts((10, 0), "stated device", 148)
+        return blocks.plan(table, self.drafter.regimes, facts, self.sequences, tokens, stack or "fe-entries", overrides, model=self.drafter, options=options)
+
+    monkeypatch.setattr(Session, "_resolve", one_kernel_row)
+    plain, session, prompts, stream = _speculative(1, 5, drafter=_seeded_drafter)
+    served = {name for name, block in session.draft_plan.items() if block.provider != "PyTorch"}
+    assert served == {"draft.gate_quantize"} and session.draft_plan.rows["draft.gate_quantize"].band == "gate_row_fp8"
+    of_the_passes = "  blocks            the drafter's passes: "
+
+    def checked(**more):
+        _speculative_loop(session, prompts, stream)
+        checks = tie_out.run_checks(session, prompt_tokens=5, **more)
+        return checks, [line[len(of_the_passes) :] for line in checks.lines if line.startswith(of_the_passes)]
+
+    # every call of the block is judged, in a line of the drafter's passes; the checks hand the block's name back
+    own, said = checked()
+    assert own.ok and own.drafter_judged == ("draft.gate_quantize",), own.text()
+    assert said == ["1 of 1 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"]
+    (gate,) = [line for line in own.lines if line.split()[:1] == ["draft.gate_quantize"]]
+    assert gate.endswith("[band: gate_row_fp8]  PASS") and int(gate.split()[1]) > 0, gate
+    # no step under the block check that a pass runs in front of: nothing to judge, reported; no name, and no failure
+    none, said = checked(max_steps=0, max_prompt_steps=1)
+    assert none.ok and none.drafter_judged == () and said == ["no step of this kind was judged    REPORTED"], none.text()
+
+    # the passes run untapped: a provider serves the block in the drafter's plan, and no call of it was judged
+    class Untapped(tie_out.BlockTap):
+        def __call__(self, name, layer, block, operands):
+            if self.plan is session.draft_plan:
+                return block(*operands)
+            return super().__call__(name, layer, block, operands)
+
+    monkeypatch.setattr(tie_out, "BlockTap", Untapped)
+    untapped, said = checked()
+    assert not untapped.ok and untapped.drafter_judged == (), untapped.text()
+    assert said == [
+        "no step of this kind was judged    REPORTED",
+        "no call of draft.gate_quantize was judged against its reference block, and the drafter's plan serves it on a provider    FAIL",
+    ]
+    assert [line for line in untapped.lines if line.endswith("    FAIL")] == [of_the_passes + said[1]], "that line fails, and no other"
 
 
 # ---------------------------------------------------------------- what a session refuses of a drafter that is not its own; a snapshot behind a keep

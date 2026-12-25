@@ -23,6 +23,7 @@ def _write(name, result):
         (folder / f"{name}.json").write_text(json.dumps(result, indent=2) + "\n")
 
 
+@pytest.mark.cpu_only_test
 def test_representation_comparison():
     """Reject signed-zero mismatches and nonfinite values in exact data comparisons."""
     assert not bitwise_difference(torch.tensor([-0.0]), torch.tensor([0.0]))["equal"]
@@ -30,6 +31,7 @@ def test_representation_comparison():
     assert bitwise_difference(torch.tensor([1.0]), torch.tensor([1.0]))["equal"]
 
 
+@pytest.mark.cpu_only_test
 def test_parameter_tolerance_contract():
     """Check both accepted rounding differences and rejected parameter-gradient errors."""
     reference = torch.tensor([0.0, 1.0], dtype=torch.float32)

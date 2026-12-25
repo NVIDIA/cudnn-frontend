@@ -55,8 +55,12 @@ def host(
     lse_head_major: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
     split_partials: cutlass.Constexpr[bool] = False,
+    kernel_shared: cutlass.Constexpr = None,
 ):
     """Construct DSL views from validated pointer facts and launch the fixed SM90 tile.
+
+    ``kernel_shared`` (appended) is the shared-K/V MLA tile compiled beside ``kernel``: this call launches it when V is
+    K's own storage (same address and strides and, paged, the same page table), else ``kernel``.
 
     ``o_scale`` is the V descale of a three-warpgroup FP8 K/V plan compiled with it (the binders find it by name), None
     in every other plan. ``sf_k_ptr`` .. ``sf_v_strides`` are a ``kv_scale_th`` plan's FP32 per-key K / V scales (K / V's
@@ -71,7 +75,7 @@ def host(
     another's, and the binder's packed tq / tkv are live-token bounds, not the physical spans of gapped
     buffers. The setup launch clamps every origin into its port's capacity, so a bad offset never
     addresses memory outside the bound buffers."""
-    _launch(
+    args = (
         q_ptr,
         k_ptr,
         v_ptr,
@@ -101,16 +105,25 @@ def host(
         table_strides,
         table_v_strides,
         n_pages,
-        kernel,
-        d_qk,
-        d_v,
-        lse_head_major,
-        stream,
-        None,
-        split_partials,
-        o_scale=o_scale,
-        sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides),
     )
+    tail = (d_qk, d_v, lse_head_major, stream, None, split_partials)
+    if cutlass.const_expr(kernel_shared is None):
+        _launch(*args, kernel, *tail, o_scale=o_scale, sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides))
+    else:
+        if _v_aliases_k(k_ptr, v_ptr, k_strides, v_strides, block_table_ptr, block_table_v_ptr, table_strides, table_v_strides):
+            _launch(*args, kernel_shared, *tail, o_scale=o_scale, sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides))
+        else:
+            _launch(*args, kernel, *tail, o_scale=o_scale, sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides))
+
+
+def _v_aliases_k(k_ptr, v_ptr, k_strides, v_strides, block_table_ptr, block_table_v_ptr, table_strides, table_v_strides):
+    """Whether V is K's own storage: one base address, equal strides and, paged, one page table. The shared-K/V tile then
+    reads V as K's leading columns."""
+    same = (k_ptr.toint() == v_ptr.toint()) & (k_strides[0] == v_strides[0]) & (k_strides[1] == v_strides[1]) & (k_strides[2] == v_strides[2])
+    if cutlass.const_expr(block_table_ptr is not None):
+        same = same & (block_table_ptr.toint() == block_table_v_ptr.toint())
+        same = same & (table_strides[0] == table_v_strides[0]) & (table_strides[1] == table_v_strides[1])
+    return same
 
 
 @cute.jit
@@ -434,10 +447,11 @@ def _launch(
 ):
     """Build the kernel's views and launch it; traced inside :func:`host`, :func:`host_bias`, :func:`host_scores` or
     :func:`host_fp8` (``fp8``: the kernel's per-tensor scale tensors)."""
-    # Dense extents and the THD batch are fixed by this tile's scheduler. Packed
-    # capacities, strides, addresses, lengths and the unit envelope remain per-call.
-    _, _, _, sq, skv, _ = problem_size
-    batch = 1 if kernel.thd_varlen else kernel.b
+    # A persistent THD launch indexes metadata with the bound batch. Packed tensors still have a single plane.
+    live_b, _, _, sq, skv, _ = problem_size
+    dynamic_thd = kernel.thd_varlen and getattr(kernel, "persistent", False)
+    n_batch = live_b if dynamic_thd else kernel.b
+    batch = 1 if kernel.thd_varlen else live_b if getattr(kernel, "dense_bounded", False) else kernel.b
     caps = (sq, skv, skv, sq, sq)
     if cutlass.const_expr(kernel.thd_origins is not None):
         caps = tuple(cutlass.Int32(c) for c in thd_origin_caps)
@@ -477,7 +491,8 @@ def _launch(
     def stats_view(stats_ptr):
         strides = lse_strides
         if cutlass.const_expr(kernel.thd_varlen and not split_partials):
-            strides = (0, cutlass.Int64(kernel.thd_lse_head_stride), 1) if lse_head_major else (0, 1, kernel.h_q)
+            pitch = lse_ext if dynamic_thd else cutlass.Int64(kernel.thd_lse_head_stride)
+            strides = (0, pitch, 1) if lse_head_major else (0, 1, kernel.h_q)
         # A batch-invariant split's Stats slab holds (ms, L): twice the split-major planes.
         planes = batch * kernel.split_kv * (2 if cutlass.const_expr(getattr(kernel, "bi_split", False)) else 1)
         return cute.make_tensor(stats_ptr, cute.make_layout((planes, kernel.h_q, caps[4]), stride=strides))
@@ -501,14 +516,16 @@ def _launch(
     )
     thd_q_lens = thd_kv_lens = None
     if cutlass.const_expr(kernel.thd_varlen):
-        thd_q_lens = cute.make_tensor(thd_q_lens_ptr, cute.make_layout((kernel.b + (thd_lens_form & 1),), stride=(1,)))
-        thd_kv_lens = cute.make_tensor(thd_kv_lens_ptr, cute.make_layout((kernel.b + ((thd_lens_form >> 1) & 1),), stride=(1,)))
+        thd_q_lens = cute.make_tensor(thd_q_lens_ptr, cute.make_layout((n_batch + (thd_lens_form & 1),), stride=(1,)))
+        thd_kv_lens = cute.make_tensor(thd_kv_lens_ptr, cute.make_layout((n_batch + ((thd_lens_form >> 1) & 1),), stride=(1,)))
     offsets = [None] * 5
     if cutlass.const_expr(kernel.thd_origins is not None):
         # A plain range: this helper is traced inside the host, outside the DSL preprocessor.
         for port in range(5):
             if cutlass.const_expr(kernel.thd_origins[port] is not None):
-                offsets[port] = cute.make_tensor(thd_origin_ptrs[port], cute.make_layout((kernel.b + 1,), stride=(1,)))
+                offsets[port] = cute.make_tensor(thd_origin_ptrs[port], cute.make_layout((n_batch + 1,), stride=(1,)))
+    if dynamic_thd:
+        th["thd_schedule"] = (live_b, n_thd_units)
     if cutlass.const_expr(kernel.page_size > 0):
         table_shape = (kernel.b, (kernel.s_kv + kernel.page_size - 1) // kernel.page_size)
         table = cute.make_tensor(block_table_ptr, cute.make_layout(table_shape, stride=table_strides))
@@ -557,6 +574,7 @@ def _launch(
                 stream,
                 score_max=score_max,
                 score_sum_exp=score_sum_exp,
+                **th,
             )
         else:
             kernel(
@@ -596,6 +614,7 @@ def compile_host(
     kv_dtype=None,
     fp8_out=None,
     has_amax=False,
+    kernel_shared=None,
 ):
     """Compile/cache the pointer ABI with Int64 strides and an explicit CUDA stream.
 
@@ -605,7 +624,8 @@ def compile_host(
     is ``(has_score_max, has_score_sum_exp)`` of a THD tile that stores them, which compiles :func:`host_scores`; ``has_lse``
     then names the Stats-layout reference slot. ``kv_dtype`` (appended) types the K/V pointers of an FP8 K/V tile, whose
     :func:`host` slot ``o_scale`` is live exactly when the kernel applies it. ``fp8_out`` (appended) is O's element type
-    on a per-tensor FP8 tile (``dtype`` then types Q / K / V), which compiles :func:`host_fp8` with ``has_amax``."""
+    on a per-tensor FP8 tile (``dtype`` then types Q / K / V), which compiles :func:`host_fp8` with ``has_amax``.
+    ``kernel_shared`` (appended) is :func:`host`'s shared-K/V tile, dispatched per call."""
 
     def ptr(dtype, align=16):
         """Describe a pointer argument for tracing; no device allocation is made."""
@@ -629,6 +649,8 @@ def compile_host(
     fp8 = fp8_out is not None
     if fp8 and (thd_split or bias_dtype is not None or scores is not None):
         raise ValueError("SM90 per-tensor FP8: a dense tile without bias, split or score outputs")
+    if kernel_shared is not None and (fp8 or thd_split or bias_dtype is not None or scores is not None):
+        raise ValueError("SM90 shared K/V: the plain pointer host only")
     if fp8:
         entry = host_fp8
     else:
@@ -692,6 +714,7 @@ def compile_host(
         d_v,
         lse_head_major,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+        *((False, kernel_shared) if kernel_shared is not None else ()),
         options=f"--enable-tvm-ffi --gpu-arch={target}",
         cache_key=cache_key,
         symbol="frost_sdpa_fwd_prepared_thd_split" if thd_split else "frost_sdpa_fwd_prepared",
