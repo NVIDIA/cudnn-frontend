@@ -2175,9 +2175,18 @@ class SM90FusedMultiHeadAttentionForward:
             start = cute.arch.shuffle_sync(left, lane)
             end = cute.arch.shuffle_sync(right, lane)
         tiles = (end - start) // self.heads
-        local = item - start
-        head = local // tiles
-        tile = tiles - 1 - local % tiles
+        grid, _, _ = cute.arch.grid_dim()
+        rev = end - 1 - item
+        width = cutlass.Int32(0)
+        # Only the queue tail can run out of work to hide a long causal tile.
+        if (end == live) & (live > grid) & (rev < grid) & (tiles > 1):
+            width = cute.math.min(cutlass.Int32(self.heads), grid // tiles)
+        tail = (width > 1) & (rev < width * tiles)
+        divisor = _pick(tail, width, tiles)
+        outer = rev // divisor
+        inner = rev - outer * divisor
+        head = self.heads - 1 - _pick(tail, inner, outer)
+        tile = _pick(tail, outer, inner)
         return tile, batch, head
 
     @cute.jit
