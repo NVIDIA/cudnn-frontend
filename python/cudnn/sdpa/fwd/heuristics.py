@@ -295,6 +295,12 @@ _SM120_SPLIT_KV_COMBINE_FLOOR = 0.1
 # (study sm120_paged_thd_split_20261210) ran splits up to 16 on launches up to 1.4 waves deep; deeper launches keep the constants above.
 _SM120_PAGED_THD_SPLIT_MAX_WAVES = 1.5
 _SM120_PAGED_THD_SPLIT = dict(min_tiles=1, cta_cost=1.0, combine_cost=0.02, combine_floor=0.02, candidates=[1, 2, 3, 4, 6, 8, 16])
+# The D256 template splits bottom-right causal launches from this many keys (the timed envelope; study
+# sm120_paged_thd_d256_split_20261223) ...
+_SM120_PAGED_THD_D256_SPLIT_MIN_KV = 4096
+# ... and not one of at most one wave whose KV heads (b * h_kv) alone occupy more than this share of the SMs: that launch is bound by
+# K/V bandwidth, and the split ran up to 1.09x slower.
+_SM120_PAGED_THD_D256_UNSPLIT_KV_SHARE = 0.5
 # SM120 THD prefill packs GQA by default up to this many query tokens (packing shares each K/V tile across the group) ...
 _SM120_THD_PACK_MAX_SQ = 64
 # ... once the packed launch has this many 128-row units. A smaller launch packs only over paged K/V, where the KV split
@@ -2797,10 +2803,20 @@ def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
     return facts.s_q < 64 or launch.q_tiles * launch.heads_q * facts.b < (facts.device_sm_count or 0)
 
 
+def sm120_d256_split_mask(facts) -> bool:
+    """The D256 THD split's timed graphs: no window, band, sink, bias or kv_mask, under a bottom-right causal mask or on one query row
+    without a mask (the same function)."""
+    if facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask:
+        return False
+    return (facts.causal and facts.bottom_right) or (facts.s_q == 1 and not facts.causal)
+
+
 def _sm120_paged_thd_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
     """SM120 paged THD graphs whose general-tile launch takes the split model: plain or causal masks without a sink, window, bias
-    or kv_mask (the timed domain)."""
+    or kv_mask (the timed domain); on the D256 tile, sm120_d256_split_mask launches over at least _SM120_PAGED_THD_D256_SPLIT_MIN_KV keys."""
     if not (facts.has_paged_kv and sm120_thd_split_domain(caps, facts) and not sm120_decode_tile(caps, tile_m)):
+        return False
+    if _selected_d_shape(caps, facts) == _SM120_D256_FLAVOR and not (sm120_d256_split_mask(facts) and facts.s_kv >= _SM120_PAGED_THD_D256_SPLIT_MIN_KV):
         return False
     return not (facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask)
 
@@ -3403,8 +3419,12 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
         return _sm120_split_model(tile_m, tile_n)
     if caps.sm_lo == 120 and not (caps.is_fp8 or caps.is_mxfp8):
         units = facts.b * (facts.h_q // pack_g) * _ceil_div(facts.s_q * pack_g, tile_m or 128)
-        if _sm120_paged_thd_split(caps, facts, tile_m) and units <= _SM120_PAGED_THD_SPLIT_MAX_WAVES * (facts.device_sm_count or 0):
-            return dict(_SM120_PAGED_THD_SPLIT)
+        if _sm120_paged_thd_split(caps, facts, tile_m):
+            sms = facts.device_sm_count or 0
+            if _selected_d_shape(caps, facts) == _SM120_D256_FLAVOR and units <= sms and facts.b * facts.h_kv > _SM120_PAGED_THD_D256_UNSPLIT_KV_SHARE * sms:
+                return dict(_SM120_PAGED_THD_SPLIT, candidates=[1])
+            if units <= _SM120_PAGED_THD_SPLIT_MAX_WAVES * sms:
+                return dict(_SM120_PAGED_THD_SPLIT)
         return dict(min_tiles=_SM120_SPLIT_KV_MIN_TILES, combine_floor=_SM120_SPLIT_KV_COMBINE_FLOOR)
     if _sm80_chunk_split(caps, facts, tile_m):
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)

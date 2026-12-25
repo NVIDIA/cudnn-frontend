@@ -7983,15 +7983,22 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             #
             # Half templates and qualified per-tensor FP8/MXFP8 lowering write
             # sink-free partials; only the final combine folds the sink.
-            # THD queries over paged K/V split on the half general tile: compact per-token partials, then the packed combine.
+            # THD queries over paged K/V split on the half general and D256 tiles: compact per-token partials, then the packed combine.
             self._not_implemented_error_if(
-                self.thd and (not self.paged or self._fp8 or self.flavor is not None or decode_tile or self.thd_stats_padded or self.batch_invariant),
-                "split_kv > 1 over THD queries runs on the FP16/BF16 general tile over paged K/V with ragged Stats",
+                self.thd
+                and (
+                    not self.paged or self._fp8 or self.flavor not in (None, _SM120_D256_FLAVOR) or decode_tile or self.thd_stats_padded or self.batch_invariant
+                ),
+                "split_kv > 1 over THD queries runs on the FP16/BF16 general or D256 tile over paged K/V with ragged Stats",
             )
             # Every non-THD SM120 split grid except the flat D512/D576 one puts batch * split_kv on gridDim.y.
             self._not_implemented_error_if(
                 not self.thd and self.flavor not in _SM120_WIDE_F16_FLAVORS and int(self.q_desc.shape[0]) * self.split_kv > 65535,
                 "SM120 split_kv > 1 launches batch * split_kv on gridDim.y, at most 65535",
+            )
+            self._not_implemented_error_if(
+                self.thd and int(h_q) > 65535,
+                f"the packed THD split-KV combine launches H_q on gridDim.y, at most 65535; got H_q={int(h_q)}",
             )
             self._value_error_if(
                 self.has_sink
