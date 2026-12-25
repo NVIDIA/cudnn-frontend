@@ -12931,6 +12931,50 @@ compute-sanitizer --tool synccheck --error-exitcode 86 python -m pytest \
   -k 'public_forward_backward_reference and ((k512 and bf16-h16) or (k1024 and bf16-h32) or (k2048 and bf16-h96))'
 ```
 
+## Simplified sparse attention, selected-key forward — 2026-12-25
+
+The suite is
+`simplified_sparse_attention/cutedsl/test_simplified_sparse_attention_selected_determinism.py`.
+It tests the public `cudnn.ops.simplified_sparse_attention_selected_forward`
+call, which has no deterministic mode and needs none. All cases are L0 with
+BF16 input, BF16 output and FP32 LSE, and every Hq/top-k route is covered
+(Hq 16, 32, 96 × top-k 512, 1024, 2048). Every run also passes an
+independent FP32 reference.
+
+| Check | Shapes / variation | Result |
+| --- | --- | --- |
+| Replay | 19 rows, 4,096-token interleaved K/V cache, ragged lengths including 1, top-k−1 and top-k; fresh allocations and concurrent GPU work; input mutation check | Pass, all 9 routes |
+| Scheduling boundary | 2 × SMs + 1 rows (297 on B200); Hq16/top-k2048, Hq32/top-k512, Hq96/top-k2048; first, middle and last rows also match their single-row runs | Pass |
+| Batch changes | 23-row target with 9-row neighbors; insertion, reordering, duplication, changed neighbor, each of four rows alone, and the selected keys relocated inside a larger cache with shifted indices | Pass, all 9 routes |
+| Golden | 5 rows, 1,024-token cache | Recorded after replay and reference passed; strict check passes |
+
+Runtime: NVIDIA B200 (1000 W, 148 SMs), PyTorch 2.14.1+cu130, cuDNN 9.30.0,
+CuTe DSL 4.8.0 with the CUDA 13.4 native compiler, Frontend revision
+`de29cafd49`. The goldens were recorded in a fresh directory, with distinct
+output and LSE hashes per route, and then copied into the repository:
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_RECORD=/path/new-goldens \
+  python -m pytest simplified_sparse_attention/cutedsl/test_simplified_sparse_attention_selected_determinism.py -m L0 -q -k golden
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest simplified_sparse_attention/cutedsl/test_simplified_sparse_attention_selected.py \
+  simplified_sparse_attention/cutedsl/test_simplified_sparse_attention_selected_determinism.py -m L0 -q -rs
+```
+
+The strict B200 run passed **33 of 33** cases (24 suite cases plus 9 goldens),
+with 0 failed and 0 skipped. After the review fixes (output-overlap,
+capture-order and NaN-poisoned graph checks, isolated rows at the scheduling
+boundary), the same strict run at `37fb30e186` passed **35 of 35**. In the same strict mode, the whole
+`simplified_sparse_attention/cutedsl` L0 directory reported 7 failures at this
+revision and the same 7 at its develop base `7c0247316b`. Those are
+golden-missing failures for this runtime: four dense-indexer goldens and the
+three older fprop goldens.
+
+An SM100 functional part (148 SMs, cuDNN 9.27.0) gave 24 passed and 9 golden
+skips, because no baseline exists for that runtime. SM103 is unverified.
+`warm_stress` is not run; the existing simplified sparse attention suite
+does not use it either, and these kernels are unchanged.
+
 ## Simplified sparse attention JAX — 2026-11-09
 
 The JAX suite is
