@@ -452,27 +452,33 @@ def setup_cudnn(args, dtype, oss=False, auto=False):
 
 def _collect_oss_plans(args, graph, variant_pack, handle):
     """Queue the first ``args.oss_plans`` FROST plans of the heuristic list, the built default included, for timing after
-    the leg (so the first of them runs warm). A plan that does not build is recorded by name in ``oss_plan_errors``."""
+    the leg (so the first of them runs warm). A plan that declines to build is recorded by name in ``oss_plan_errors``.
+    The default plan stays selected: the leg's ``graph.execute()`` runs whatever plan was built last."""
     if args.oss_plans <= 1:
         return
-    import cudnn
+    from cudnn.engines.base import decline_types
 
-    for index in range(min(args.oss_plans, graph.get_execution_plan_count())):
-        key = graph.get_plan_name_at_index(index)  # engine[every public knob]
-        if key == "backend_heuristics":  # the backend's own OSS candidate space, not a FROST plan
-            continue
-        try:
-            if index != graph._plan_index:
-                graph.build_plan_at_index(index)
-            workspace = torch.empty(graph.get_workspace_size_plan_at_index(index), device="cuda", dtype=torch.uint8)
-        except cudnn.cudnnGraphNotSupportedError as e:
-            HOST.setdefault("oss_plan_errors", {})[key] = str(e).splitlines()[0][:200]
-            continue
+    selected = graph._plan_index
+    try:
+        for index in range(min(args.oss_plans, graph.get_execution_plan_count())):
+            key = graph.get_plan_name_at_index(index)  # engine[every public knob]
+            if key == "backend_heuristics":  # the backend's own OSS candidate space, not a FROST plan
+                continue
+            try:
+                if index != selected:
+                    graph.build_plan_at_index(index)
+                workspace = torch.empty(graph.get_workspace_size_plan_at_index(index), device="cuda", dtype=torch.uint8)
+            except decline_types() as e:
+                HOST.setdefault("oss_plan_errors", {})[key] = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
+                continue
 
-        def run(index=index, workspace=workspace):
-            graph.execute_plan_at_index(variant_pack, workspace, index, handle=handle)
+            def run(index=index, workspace=workspace):
+                graph.execute_plan_at_index(variant_pack, workspace, index, handle=handle)
 
-        OSS_PLANS.append((key, run))
+            OSS_PLANS.append((key, run))
+    finally:
+        if graph._plan_index != selected:
+            graph.build_plan_at_index(selected)
 
 
 def _deselect_frost_sdpa(graph):
