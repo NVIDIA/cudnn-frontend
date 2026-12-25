@@ -65,6 +65,31 @@ FLAVOR_CFGS = {
 }
 
 
+_INT32_MAX = 2**31 - 1
+
+
+def int32_bounds_overflow(s_q, s_kv, pack_g, tile_m, tile_n, *, masked, bottom_right, band_right, window):
+    """Why this graph's per-CTA row and key bounds would wrap the kernels' Int32 arithmetic, or None.
+
+    ``s_kv`` is the live KV maximum (``paged_max_seq_len_kv`` over paged KV). The kernels form ``s_q * pack_g`` (the
+    epilogue's exclusive store bound), ``s_q * pack_g + tile_m - 1`` and ``(s_kv + tile_n - 1) // tile_n``; under a causal or
+    sliding-window mask also ``q_last + 1 + br_base + band_right + tile_n - 1`` (``br_base <= s_kv`` bottom-right, else 0)
+    and ``q_first + br_base - window`` (``br_base >= -s_q`` bottom-right). The check runs at lowering, where the tiles and
+    packing are resolved."""
+    q_extent = -(-s_q * pack_g // tile_m) * tile_m
+    if s_q * pack_g + tile_m - 1 > _INT32_MAX:
+        return f"SM80 SDPA: {s_q} query rows x {pack_g} packed heads at TILE_M={tile_m} pass Int32"
+    if s_kv + tile_n - 1 > _INT32_MAX:
+        return f"SM80 SDPA: live KV {s_kv} at TILE_N={tile_n} passes Int32"
+    if masked:
+        hi = -(-q_extent // pack_g) + (s_kv if bottom_right else 0) + max(band_right, 0) + tile_n - 1
+        if hi > _INT32_MAX:
+            return f"SM80 SDPA: the causal/window bound (S_q {s_q} + live KV {s_kv} + band {band_right} + tile overhang) passes Int32"
+        if bottom_right and s_q + window > _INT32_MAX + 1:
+            return f"SM80 SDPA: S_q {s_q} plus window {window} passes Int32"
+    return None
+
+
 def pick_flavor(d_qk: int, d_v: int, paged: bool = False) -> str:
     """Smallest native envelope, shared by graph admission and lowering. Paged KV in the d192 envelope runs the qwen body."""
     for name, cfg in FLAVOR_CFGS.items():
@@ -81,7 +106,8 @@ def default_tile_m(d_qk: int, d_v: int, s_q: int, thd: bool, pack_g: int = 1, un
     region. Sixteen rows per warp either way. ``pack_g`` (appended) is the PackGQA group: wide heads take
     WIDE_PACKED_TILE from WIDE_PACKED_MIN_ROWS packed rows. Given ``ctas_per_wave(tile_m, tile_n)`` (appended) and
     ``units`` = batch x KV heads x KV split, they keep it only while its waves stay within WIDE_PACKED_WAVE_RATIO of the
-    32 x 16 tile's.
+    32 x 16 tile's. A packed THD envelope of at most 64 rows (``s_q * pack_g``) at D64 / D128 fills one 64-row tile instead
+    of half a 128-row one.
     """
     rows = s_q * pack_g
     if not thd and (d_qk > 256 or d_v > 256) and rows >= WIDE_PACKED_MIN_ROWS:
@@ -90,10 +116,27 @@ def default_tile_m(d_qk: int, d_v: int, s_q: int, thd: bool, pack_g: int = 1, un
         waves = {m: -(-units * -(-rows // m) // max(1, ctas_per_wave(m, n))) for m, n in (WIDE_PACKED_TILE, (32, 16))}
         if waves[WIDE_PACKED_TILE[0]] <= WIDE_PACKED_WAVE_RATIO * waves[32]:
             return WIDE_PACKED_TILE[0]
+    if thd and pack_g > 1 and d_qk == d_v and d_qk <= 128 and rows <= 64:
+        return 64
     short_d256 = not thd and d_qk == d_v == 256 and s_q <= 128
     if short_d256 or (not thd and ((d_qk == d_v == 128 and s_q <= 128) or (d_qk == 192 and d_v == 128 and s_q <= 64))):
         return 64
     return FLAVOR_CFGS[pick_flavor(d_qk, d_v)].TILE_M
+
+
+PACKED_DECODE_MAX_S_Q = 8
+
+
+def packed_decode_tile_m(d_qk: int, d_v: int, s_q: int, pack_g: int):
+    """The query tile of a PackGQA d64 decode (S_q <= PACKED_DECODE_MAX_S_Q) on A100, or None to keep the flavor tile.
+
+    The smallest of 32 / 64 rows that holds the packed rows (S_q x group); more rows keep the flavor's 128. Every such
+    launch is one Q tile per (batch, KV head) at any of these tiles, so the split-KV model prices it the same.
+    """
+    rows = s_q * pack_g
+    if d_qk != 64 or d_v != 64 or pack_g <= 1 or s_q > PACKED_DECODE_MAX_S_Q or rows > 64:
+        return None
+    return 32 if rows <= 32 else 64
 
 
 def default_tile_n(d_qk: int, d_v: int, s_q: int, thd: bool, tile_m: int) -> int:
@@ -178,7 +221,7 @@ class TemplateParams:
     has_bias: bool = False
     bias_is_fp32: bool = False
     has_rope: bool = False
-    # Packed varlen (wrapper-only today; the engine row declares thd=False).
+    # Packed varlen Q/K/V/O with cumulative lengths.
     thd_varlen: bool = False
     # Tile-scheduler policy, in the SHARED frost vocabulary
     # (tile_dsl.constants.SCHED_*; the kernel's grid mapping interprets
@@ -218,12 +261,10 @@ def kernel_scale(scale: float) -> float:
 def validate_params(p: TemplateParams) -> None:
     """Raising validator — a failure here means the capability row or the
     adapter lied about what this template can serve (README Rule 2)."""
-    if p.pack_g < 1 or (p.pack_g > 1 and p.thd_varlen):
-        raise ValueError("sm80: PackGQA requires a positive head group and dense Q")
+    if p.pack_g < 1:
+        raise ValueError("sm80: PackGQA requires a positive head group")
     if not 1 <= p.split_kv <= 65535:
         raise ValueError("sm80: split_kv must be in [1, 65535]")
-    if p.split_kv > 1 and p.thd_varlen:
-        raise ValueError("sm80: split-KV currently requires dense Q")
     if p.cu_seq_q_lens and (p.thd_varlen or not p.has_seq_q_lens):
         raise ValueError("sm80: dense cumulative Q lengths require the dense Q-length operand")
     if p.cu_seq_kv_lens and (p.thd_varlen or not p.has_seq_kv_lens):

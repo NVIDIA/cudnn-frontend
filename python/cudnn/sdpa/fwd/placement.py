@@ -214,7 +214,11 @@ entries wherever its first plan splits KV: plain bottom-right causal launches of
 CUDA-graph replay, dense Q over paged K/V as FlashInfer's generation call declares it, page 16 / 64, s_q 4-16, groups 5-16,
 h_kv 1-16, b 1-64, KV 2k-131k). Those `gqa_body` entries were fitted when the body had no KV split (b 1 then ran 1.5x behind the
 backend); split, 357 small launches ran 0.016-0.67 of the backend's time and 0.15 of develop's default (geomean, worst 0.96).
-Larger launches keep the unsplit plan and the entries.
+Larger launches keep the unsplit plan and the entries. The same split leads plain D64 / D128 launches whose packed rows fit the
+decode tile, up to the same number of KV heads (heuristics._sm120_paged_mtp_off_decode): over groups 2-16, S_q 2-8, h_kv 1-8,
+b 1-16 and KV 1k-131k, 672 such cells ran 0.69 of develop's default time (geomean, 0.48-1.00) and 0.01-0.55 of the backend's
+(study sm120_paged_decode_boundary_20261223, RTX PRO 6000 Server, cuDNN 9.30.0.32, page 16). One-row queries, sinks, windows, caches
+shorter than 1k and launches past that bound keep the decode tile.
 bf16 paged d128 MTP (``2 <= s_q <= 4`` under the bottom-right diagonal, packed GQA, no sink) is placed by the GQA group, ahead
 of that guard: FROST's time is flat in the group while the backend's grows with it (b 64, KV 8k, 8 KV heads: FROST 2.26-2.33 ms
 at groups 4-8, the backend 1.69 ms at group 4 and 3.17 ms at group 8). From group 4 FROST leads at any size; groups 2 / 3 lead
@@ -279,6 +283,15 @@ causal, BF16 and FP16, live batches of 1-256 sequences of 64-4096 tokens, declar
 1.024 / 1.029 and worst 1.67 / 1.77, against engine 8's 2.84 / 2.83 and 31.2 / 30.2 (it runs mixed 64-4096-token batches
 23-31x slower). The worst cells are 64-129-token sequences, which half-fill the owner's 128-row tile, and batches of one
 to four sequences (2-8 us of fixed cost); no declared fact separates them, so no declared-batch floor helps.
+
+SM90 f16/bf16 nonpaged dense graphs with shape overrides lead on correctness wherever the multi-Q owner serves them
+(D128, D192, D256 on its pinned 128-row tile). Engine 9 stores past the live extent (a
+run-sized output with a guard after it had the whole 1M-word guard overwritten, then a later illegal address) and engine 8
+reads the declared tails (#3448); both return wrong rows when live b / s_q / s_kv are below the declaration (H100, cuDNN
+9.30.0.27, BF16 GQA 32/8, live 300 of 1024 causal: 88-300 wrong rows of 300). The multi-Q owner's bounded plan launches on
+the live extents with TMA bounds clipping loads and stores, and was exact on every probed cell (D128, D192, D256).
+Speed, same run, BF16 D128 graph replay: at the full declaration the owner ran 0.96-1.01 of engine 9 and 0.53-0.55 of
+engine 8; at live 2 of 8 x 512 of 2048 and 4 of 32 x 1024 of 4096 it ran 0.09 / 0.03 of engine 9 and 0.56-0.60 of engine 8.
 
 SM100 per-tensor FP8 row (B200, E4M3 Q/K/V/O, Amax_O; FROST does not produce Amax_S, so graphs
 requesting it keep the backend): prefill d256 0.47-0.58 and d512 0.34-0.49 -> LEAD; d192 0.92-0.99 and
@@ -925,6 +938,7 @@ SM120_SQ1_MIN_KV_UNITS = 8  # s_q == 1: b * h_kv below this (b = 1) loses 1.13-1
 SM120_SQ1_D256_MIN_KV_UNITS = 12  # s_q == 1, d256: 8 units at 2k KV lost 1.55x; 12+ ran 0.74-1.04 (cuDNN 9.27)
 SM120_SQ1_MAX_GQA_GROUP = 64  # s_q == 1, d512: a wider group leads when it is a power of two (fills the packed tile), else trails
 SM120_PAGED_SQ1_D512_MIN_GROUP = 40  # s_q == 1, paged d512: <= 32 heads lose 1.06-1.75 at any batch (sm120_paged_d512_q1_v2_20261117)
+SM120_PAGED_SQ1_MLA_MIN_GROUP = 32  # ... paged D576/V512 over K/V of Q's dtype: both the shared and the separate-V tile lead (sm120_mla_split_20261224)
 SM120_PAGED_MTP_D128_MIN_GROUP = 4  # bf16 paged d128 MTP: from this group FROST leads at any size (sm120_paged_d128_mtp_v7_20261117) ...
 SM120_PAGED_MTP_D128_MAX_LOG2_TILES = 5.5  # ... and a smaller group up to 2^5.5 tiles (b * h_kv), as the retired table entries did
 _SM120_PAGED_MTP_D128_CLASS = ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa")
@@ -1067,12 +1081,12 @@ def _sm120_paged_dense_q_lead(facts) -> bool:
 
 
 def _sm120_paged_body_split_lead(spec, facts) -> bool:
-    """Whether SM120 paged D128 MTP off the decode tile runs a KV-split first plan, which leads ahead of its ``gqa_body`` entries
-    (module docstring)."""
+    """Whether SM120 paged D128 MTP off the decode tile, or D64 / D128 MTP the decode tile declines, runs a KV-split first plan,
+    which leads ahead of the class's entries (module docstring)."""
     from cudnn.sdpa import placement_table
-    from .heuristics import planned_launch
+    from .heuristics import _sm120_paged_mtp_off_decode, planned_launch
 
-    if spec.name != "sdpa_fwd_prefill_sm120" or not placement_table._sm120_paged_body(spec.name, facts):
+    if spec.name != "sdpa_fwd_prefill_sm120" or not (placement_table._sm120_paged_body(spec.name, facts) or _sm120_paged_mtp_off_decode(facts)):
         return False
     launch = planned_launch(facts)
     return launch is not None and launch.split_kv > 1
@@ -2394,6 +2408,9 @@ def _place_sm90_f16(caps: Capabilities, facts) -> str:
         return LEAD
     if facts.thd and facts.shape_overrides and not facts.has_paged_kv and _sm90_thd_override_leads(facts):
         return LEAD
+    if not facts.thd and facts.shape_overrides and not facts.has_paged_kv:
+        # The backend's dense override engines read or write past the live extent (module docstring): correctness, not speed.
+        return LEAD
     from .backend_guard import sm90_ragged_score_guarded
 
     if sm90_ragged_score_guarded(facts):
@@ -2467,7 +2484,8 @@ def _place_sm120_f16(caps: Capabilities, facts) -> str:
                 return TRAIL if group & (group - 1) else LEAD
             if facts.has_paged_kv:
                 # Paged: the group decides, not the batch (the class key cannot carry it). Holdout: 24 changed at 0.52, worst 1.02.
-                return LEAD if group >= SM120_PAGED_SQ1_D512_MIN_GROUP else TRAIL
+                half_mla = paged_mla and facts.kv_dtype == facts.dtype
+                return LEAD if group >= (SM120_PAGED_SQ1_MLA_MIN_GROUP if half_mla else SM120_PAGED_SQ1_D512_MIN_GROUP) else TRAIL
             # one KV head: the b = 1, >=32-query-head win (0.44-0.85) was measured at 128k KV only.
             return LEAD if units >= SM120_SQ1_MIN_KV_UNITS or (facts.h_q >= SQ1_MQA_MIN_Q_HEADS and facts.s_kv >= SQ1_MQA_MIN_KV_TOKENS) else TRAIL
         group = facts.h_q // max(facts.h_kv, 1)
