@@ -5458,6 +5458,9 @@ def _recommend_batch_invariant(kind, facts, offered):
         if engine_id is None or not spec.capabilities.batch_invariant or mismatch(spec.capabilities, facts) is not None:
             continue
         owner, tile_m, tile_n, split_domain = owners[spec.name]
+        if spec.name == _sm100_bi_swap.NAME:
+            # FP8 K/V at D256 packs a unit past 16 rows into the 32-row tile.
+            tile_m = owner.query_tile(facts, SdpaFwdKnobs(pack_gqa=True))
         # The prefill-optimized class on the 2-Q body leads a causal prefill packed (unpaged THD included) and with the L2
         # fit, as the non-BI 2-Q plan does; a bidirectional unpaged THD prefill measured faster unpacked.
         prefill_2q = owner is _sm100_bi_multi_q and facts.bi_class == "prefill_optimized"
@@ -5579,7 +5582,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         for mode in modes:
             for pack in packs:
                 for sched in scheds:
-                    for tm in tile_ms:
+                    for tm in [owner.query_tile(facts, SdpaFwdKnobs(pack_gqa=pack))] if spec.name == _sm100_bi_swap.NAME else tile_ms:
                         for cga in cgas:
                             # The swap-AB split folds its chunks inside the launch where the cluster form serves it, ahead of
                             # the two-launch form (the same bits, without the fixup launch), except past its grid budget.
