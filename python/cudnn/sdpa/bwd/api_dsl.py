@@ -1484,7 +1484,15 @@ class SdpaBwdDslSm80(SdpaBwdDsl):
         self._value_error_if(reason is not None, f"{reason} on {device}")
 
     _native_flavor_dims = _SM80_BWD_FLAVOR_DIMS
+    # Renderings with the Rule 11 SASS check behind ``qo_early_reload``, as part -> physical (D_QK, D_V): the body
+    # specializes on the physical widths, so a padded head is its own rendering. Read from the class's own namespace: a
+    # subclass renders differently and declares its own. Bias, sinks and THD are not covered.
+    _QO_EARLY_RELOAD = {(8, 0): frozenset({(160, 160), (192, 192), (224, 224), (256, 256)})}
     _d64_body = True  # False on a row that owns the two-subgroup body alone
+
+    def _qo_early_reload(self):
+        proven = type(self).__dict__.get("_QO_EARLY_RELOAD", {}).get(self._device_cc, ())
+        return (self.head_dim_qk, self.head_dim_v) in proven and not (self._has_bias or self.sink_desc is not None or self.thd)
 
     def _check_native_tiles(self):
         self._value_error_if(self.tile_m is not None or self.tile_n is not None, "SM80 BPROP wires no tile knobs; tile_m/tile_n must be unset")
@@ -1526,6 +1534,7 @@ class SdpaBwdDslSm80(SdpaBwdDsl):
             deterministic=self.deterministic,
             thd_varlen=self.thd,
             sched_policy=sched,
+            qo_early_reload=self._qo_early_reload(),
             **dict(getattr(self, "_native_template_overrides", ())),
         )
         # RoPE preconditions the old backward() asserted (the params validator
