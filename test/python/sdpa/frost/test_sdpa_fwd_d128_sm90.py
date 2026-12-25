@@ -2087,6 +2087,7 @@ _SASS_CTAS = 64
 # count.
 _SASS_SHAPE = (2, 8, 2, 1024, 1024)
 _SASS_SHAPES = {
+    "thd192": ((4, 32, 32, 1024, 1024), 132),
     "pw-causal": ((1, 8, 2, 2048, 2048), 64),
     "pw-causal-bias": ((1, 8, 2, 2048, 2048), 64),
     "pa-causal-t1": ((2, 8, 2, 100, 300), 3),
@@ -2197,14 +2198,15 @@ def test_d128_register_split_no_spills_and_no_wgmma_serialization(tmp_path, case
     stats = {ln.split()[1]: int(ln.split()[2]) for ln in out if ln.startswith(("SASS ", "PTX "))}
     print(f"\nD128 SASS {case}:", stats, [ln for ln in out if ln.startswith(("PTXAS", "FP64"))])
     assert stats["USETMAXREG"] > 0, "no USETMAXREG: ptxas dropped the register split (C7508)"
-    assert (stats["USETMAXREG_ALLOC"], stats["USETMAXREG_DEALLOC"]) == (240, 24), stats
+    compute, producer = (232, 40) if case == "thd192" else (240, 24)
+    assert (stats["USETMAXREG_ALLOC"], stats["USETMAXREG_DEALLOC"]) == (compute, producer), stats
     assert stats["HGMMA"] > 0, stats
     # A named barrier reached from a warp-role branch is a subset barrier and lowers without the aligned-CTA promise
     # (python/cudnn/AGENTS.md): the O staging barriers of each compute warpgroup go through warpgroup_barrier_sync, so
     # the only aligned barrier left in the PTX is the whole-CTA publish after the barrier init.
     assert stats["LEGACY_BAR"] <= 1, f"{case}: {stats['LEGACY_BAR']} aligned bar.sync / barrier.sync.aligned in the PTX"
     assert_no_new_spills(stats, _SPILL_PIN, tag=f"D128 sm_90a {case}: ")
-    assert stats["MAXREG"] < 240, f"{case}: register R{stats['MAXREG']} is past the 240-register budget"
+    assert stats["MAXREG"] < compute, f"{case}: register R{stats['MAXREG']} is past the {compute}-register budget"
     assert (stats["DEPBAR_1"] > 0) == switches["intra_wg_overlap"], f"{case}: wait_group(1) count {stats['DEPBAR_1']}"
     ptxas = {ln.split()[1]: ln.split()[2] for ln in out if ln.startswith("PTXAS ") and len(ln.split()) == 3}
     if "serialized" in ptxas:

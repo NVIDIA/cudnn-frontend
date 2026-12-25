@@ -110,6 +110,7 @@ from cudnn.sdpa.fwd.config_sm90 import (  # noqa: F401 (the planner's names stay
     CAUSAL_WALK_PHI,
     CAUSAL_WALK_SNAKE,
     D128_FLAVOR,
+    D192_128_FLAVOR,
     FLAVOR_TILES,
     MULTI_Q_GEOMETRY,
     MULTI_Q_THD_GEOMETRY,
@@ -428,8 +429,8 @@ class SM90FusedMultiHeadAttentionForward:
     WG_ROWS = 64
     # setmaxnreg budgets per warpgroup: 128 * (24 + 240 + 240) fits the SM's 65,536.
     REG_BUDGETS = (24, 240, 240)
-    # FP8 Q/K/V: WG0's three transposer warps need more than 24 registers; 40 + 232 + 232 keeps the launch's 168 a thread.
-    FP8_REG_BUDGETS = (40, 232, 232)
+    # TMA work and FP8 transposes need more producer registers. Keep 504 registers across the three warpgroups.
+    LOAD_REG_BUDGETS = (40, 232, 232)
     # FP8 Q/K/V: P is cast with a 2^8 bias so small probabilities stay above E4M3's subnormal floor; O and the row sum
     # take it back exactly (a power of two).
     P_CAST_LOG2 = 8.0
@@ -596,11 +597,8 @@ class SM90FusedMultiHeadAttentionForward:
         self.o_scale = o_scale
         if o_scale and not self.low_bit_kv:
             raise ValueError("prefill_d128_f16_sm90: o_scale is the V descale of FP8 K/V")
-        # FP8 K/V keeps REG_BUDGETS: the launch holds 168 registers a thread, so a larger producer budget would leave a
-        # compute warpgroup's setmaxnreg increase waiting forever.
-        self.reg_budgets = self.FP8_REG_BUDGETS if self.fp8 else self.REG_BUDGETS
-        # FP8 Q/K/V: MUFU, not the tensor pipe, bounds the softmax, so the two compute warpgroups offset their softmax
-        # phases (softmax_rendezvous).
+        thd192 = persistent and thd_varlen and head_dims == D192_128_FLAVOR
+        self.reg_budgets = self.LOAD_REG_BUDGETS if self.fp8 or thd192 else self.REG_BUDGETS
         self.softmax_rendezvous = self.fp8
         if self.low_bit_kv:
             if kv_dtype not in (cutlass.Float8E4M3FN, cutlass.Float8E5M2):
@@ -1678,7 +1676,6 @@ class SM90FusedMultiHeadAttentionForward:
         # O *= alpha(t-1) while QK(t) runs. O is not in flight here (PV(t-2) retired at the previous
         # step's wait_group(0)), and mma_pv's fence orders these writes before PV(t-1) reads them.
         rescale_output(output, softmax_params.alpha.load(0, 2))
-        # V(t-1) was issued before K(t), so this wait almost always passes at once.
         bars.mb_tma_v_full[v_stage].wait(v_state.phase)
         if cutlass.const_expr(self.dense_kv_lengths):
             if kv_step == 1:
@@ -2532,15 +2529,13 @@ class SM90FusedMultiHeadAttentionForward:
 
     @cute.jit
     def tmaldg_persistent(self, sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, claim, bias=None):
-        """Persistent producer: this CTA's items in turn, each K(i, 0), Q(i), V(i, 0), then the rest of its
-        reverse walk as tmaldg_warp_group's.
+        """Persistent producer. K starts before the Q wait. Warp 0 loads both K and V. For THD, K leads V by one tile.
 
-        Warp 0 of WG0 only. The EMPTY phases start at 1 (passes at once on a fresh barrier) and are carried across items,
+        The EMPTY phases start at 1 (passes at once on a fresh barrier) and are carried across items,
         so item i+1's loads continue the rings where item i's ended: the producer runs ahead into item i+1 as far as the
-        K/V rings allow, and loads Q(i+1) as soon as the compute warpgroups release Q(i), right after item i's last QK.
-        K(i, 0) goes before Q's EMPTY wait (FA3's order), so it is in flight while item i finishes. A keyless THD item
-        advances Q alone. Both compute warpgroups advance the same phases. The closing waits take Q's last release, then walk the WHOLE K/V ring, from the carried
-        states (python/cudnn/sdpa/AGENTS.md, the whole-ring drain lesson): no TMA payload is in flight at exit.
+        K/V rings allow. Q is released after the last QK, or after the O store when they share storage.
+        A keyless THD item advances Q alone. Both compute warpgroups advance the same phases.
+        The closing waits take Q's last release and drain every K/V slot from its carried phase.
 
         Dense CTAs claim early to overlap the atomic. THD CTAs claim after the last loads so a long
         request cannot reserve another long tile while shorter requests finish.
@@ -2561,35 +2556,43 @@ class SM90FusedMultiHeadAttentionForward:
                 if cutlass.const_expr(self.causal_claim and not self.thd_varlen):
                     ticket = self.claim_issue(claim)
                 work = self.work_of(item, schedule)
-                if cutlass.const_expr(self.thd_varlen):
-                    # Every live Q tile consumes a Q phase, including a keyless tile. Only issued K/V tiles advance the ring.
-                    if cutlass.const_expr(self.thd_origins is not None):
-                        for desc_ptr in (work.k_desc_ptr, work.v_desc_ptr):
-                            prims.fence_proxy_acquire(prims.MemScope.GPU, desc_ptr, 128, from_proxy=prims.Proxy.GENERIC, to_proxy=prims.Proxy.TENSORMAP)
-                            prims.prefetch_tensormap(desc_ptr)
-                else:
-                    first_seq_idx = (work.kv_right - 1) * self.KV_TILE
-                    first_stage = kv_empty_state.idx
+                if cutlass.const_expr(self.thd_origins is not None):
+                    for desc_ptr in (work.k_desc_ptr, work.v_desc_ptr):
+                        prims.fence_proxy_acquire(prims.MemScope.GPU, desc_ptr, 128, from_proxy=prims.Proxy.GENERIC, to_proxy=prims.Proxy.TENSORMAP)
+                        prims.prefetch_tensormap(desc_ptr)
+                first_seq_idx = (work.kv_right - 1) * self.KV_TILE
+                first_stage = kv_empty_state.idx
+                if cutlass.const_expr(not self.thd_varlen) or work.iterations > 0:
                     bars.mb_tma_k_empty[first_stage].wait(kv_empty_state.phase)
                     self.load_one_kv_tile(sK[first_stage], tma_k_desc, bars.mb_tma_k_full[first_stage], work, first_seq_idx, is_v=False)
+                # A keyless item still consumes a Q phase.
                 bars.mb_tma_q_empty.wait(q_empty_phase)
                 self.load_q_tile_tma(sQ, tma_q_desc, bars.mb_tma_q_full, work)
-                q_empty_phase = self.next_q_phase(q_empty_phase)
                 if cutlass.const_expr(not self.thd_varlen):
                     if cutlass.const_expr(self.has_bias):
                         self.load_bias_tile(bias, bars, work, first_seq_idx, kv_empty_state)
                     bars.mb_tma_v_empty[first_stage].wait(kv_empty_state.phase)
                     self.load_one_kv_tile(sV[first_stage], tma_v_desc, bars.mb_tma_v_full[first_stage], work, first_seq_idx, is_v=True)
                     kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
-                for kv_step in cutlass.range(0 if cutlass.const_expr(self.thd_varlen) else 1, work.iterations, unroll=1):
+                q_empty_phase = self.next_q_phase(q_empty_phase)
+                for kv_step in cutlass.range(1, work.iterations, unroll=1):
                     kv_seq_idx = (work.kv_right - 1 - kv_step) * self.KV_TILE
-                    stage = kv_empty_state.idx
-                    bars.mb_tma_k_empty[stage].wait(kv_empty_state.phase)
-                    self.load_one_kv_tile(sK[stage], tma_k_desc, bars.mb_tma_k_full[stage], work, kv_seq_idx, is_v=False)
+                    # For THD, the cursor tracks the pending V. K is one slot ahead.
+                    k_state = advance(kv_empty_state, self.KV_STAGES) if cutlass.const_expr(self.thd_varlen) else kv_empty_state
+                    bars.mb_tma_k_empty[k_state.idx].wait(k_state.phase)
+                    self.load_one_kv_tile(sK[k_state.idx], tma_k_desc, bars.mb_tma_k_full[k_state.idx], work, kv_seq_idx, is_v=False)
                     if cutlass.const_expr(self.has_bias):
                         self.load_bias_tile(bias, bars, work, kv_seq_idx, kv_empty_state)
+                    stage = kv_empty_state.idx
+                    v_seq_idx = kv_seq_idx + self.KV_TILE if cutlass.const_expr(self.thd_varlen) else kv_seq_idx
                     bars.mb_tma_v_empty[stage].wait(kv_empty_state.phase)
-                    self.load_one_kv_tile(sV[stage], tma_v_desc, bars.mb_tma_v_full[stage], work, kv_seq_idx, is_v=True)
+                    self.load_one_kv_tile(sV[stage], tma_v_desc, bars.mb_tma_v_full[stage], work, v_seq_idx, is_v=True)
+                    kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
+                if cutlass.const_expr(self.thd_varlen) and work.iterations > 0:
+                    stage = kv_empty_state.idx
+                    last_seq_idx = (work.kv_right - work.iterations) * self.KV_TILE
+                    bars.mb_tma_v_empty[stage].wait(kv_empty_state.phase)
+                    self.load_one_kv_tile(sV[stage], tma_v_desc, bars.mb_tma_v_full[stage], work, last_seq_idx, is_v=True)
                     kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
                 kv_empty_state = self.uniform_state(kv_empty_state)
                 if cutlass.const_expr(self.causal_claim):
@@ -2698,14 +2701,14 @@ class SM90FusedMultiHeadAttentionForward:
     def _run_persistent(self, tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, claim, wg, side_ports, bias=None):
         """Persistent walk: _run_unit's register split, once per CTA, then the role over every item.
 
-        setmaxnreg is warpgroup-collective, so all four WG0 warps still run it before warps 1 to 3 go idle. ``claim`` is
+        All four WG0 warps must run setmaxnreg before warp 0 starts loading. ``claim`` is
         the claim counter's bundle (kernel), None without causal_claim; ``bias`` the bias bundle, None without has_bias.
         """
         if wg == 0:
-            prims.setmaxregister(self.REG_BUDGETS[0], prims.SetMaxRegisterAction.DECREASE)
+            prims.setmaxregister(self.reg_budgets[0], prims.SetMaxRegisterAction.DECREASE)
             self.tmaldg_persistent(sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, claim, bias)
         else:
-            prims.setmaxregister(self.REG_BUDGETS[1], prims.SetMaxRegisterAction.INCREASE)
+            prims.setmaxregister(self.reg_budgets[1], prims.SetMaxRegisterAction.INCREASE)
             self.compute_persistent(tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, wg - 1, claim, side_ports, bias)
 
     @cute.jit
@@ -3000,7 +3003,7 @@ class SM90FusedMultiHeadAttentionForward:
             **raw_bars,
         )
         # The claim counter's bundle (causal_claim): the workspace counter, the two-slot id ring and its FULL (the
-        # producer warp's lane 0) and EMPTY (lane 0 of each of the eight compute warps, through tile_dsl.consume)
+        # producer warp's lane 0) and EMPTY (lane 0 of each compute warp, through tile_dsl.consume)
         # mbarriers, and the release-zero of that arrive. None otherwise.
         claim = None
         if cutlass.const_expr(self.causal_claim):
