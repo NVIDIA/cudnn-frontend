@@ -5787,7 +5787,8 @@ def test_gdp_direct_graph_refuses_output_declarations_that_are_not_the_calls(bac
     a ``train_states`` buffer below the block starts are declined by ``gdp_step_frost`` and refused by ``build_gdn``,
     by name; the graph executed with a tensor of the declared dims raises before a launch, and every operand and the
     elements on both sides of it keep their bytes.  An output whose dims were removed is refused by ``build_gdn``; the
-    graph infers the call's dims for it when it validates, and the plan refuses a one-row tensor bound to it.  The graph as the call declares it returns the op's bytes."""
+    graph infers the call's dims for it when it validates, and the plan refuses a one-row tensor bound to it.  The graph
+    as the call declares it returns the op's bytes."""
     from cudnn.linear_attention.frost import gdn_engine
     from cudnn.linear_attention.ops.common import select_plan
 
