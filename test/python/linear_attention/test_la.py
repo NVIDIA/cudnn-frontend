@@ -5691,16 +5691,18 @@ GDP_NODE_ATTRIBUTES = (
 ).split()
 
 
-def redeclared_gdp_graph(held, override=False, changes=(), out_dims=None, on_port=(), types=()):
+def redeclared_gdp_graph(held, override=False, changes=(), out_dims=None, on_port=(), types=(), typed=False):
     """The GDP graph of the op's last call declared again port by port, as a caller of the graph API builds one:
     ``(graph, ports by name with "O" and "final_state", operands by name as the op bound them)``.  ``changes`` gives
     an input other ``(dims, element type)``; an output gets other dims through ``out_dims`` (the keyword of
-    ``graph.gdp``) or ``on_port`` (``set_dim`` on the returned port) and another element type through ``types``."""
+    ``graph.gdp``) or ``on_port`` (``set_dim`` on the returned port) and another element type through ``types``.
+    ``typed``: on a graph context that carries element types (fp16 for a graph tensor, fp32 for a virtual one)."""
     (node,) = list(held["graph"].nodes)
     uid = lambda t: getattr(t, "uid", t)  # noqa: E731
     named = {uid(t): name for name, t in (*node.inputs.items(), *node.outputs.items()) if t is not None}
     operands = {named[uid(port)]: tensor for port, tensor in held["pack"].items()}
-    graph = cudnn.pygraph(is_override_shape_enabled=True) if override else cudnn.pygraph()
+    kinds = dict(io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT) if typed else {}
+    graph = cudnn.pygraph(is_override_shape_enabled=True) if override else cudnn.pygraph(**kinds)
     declared = {name: ([int(d) for d in t.dim], t.get_data_type()) for name, t in node.inputs.items() if t is not None}
     declared.update(changes)
     ports = {name: graph.tensor(list(dims), data_type=kind, name=name) for name, (dims, kind) in declared.items()}
@@ -5888,6 +5890,55 @@ def test_gdp_direct_graph_refuses_output_declarations_that_are_not_the_calls(bac
         assert_bitwise(f"{name} of the graph as the call declares it against the op's call", views[name], operands[name])
     for name, store in stores.items():
         assert_bitwise(f"the elements around {name} after the call", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("call", ["plain", "call_invariant"])
+def test_gdp_graph_on_a_typed_context_runs_with_the_outputs_left_untyped(backend, monkeypatch, call):
+    """A graph context may carry element types (``cudnn.pygraph(io_data_type=..., intermediate_data_type=...)``), and
+    the graph gives an output the caller left untyped the context's type when it validates.  That type is not a
+    declaration: a GDP graph built on such a context with bf16 q, k and v and with ``O`` and ``final_state`` as
+    ``graph.gdp`` returns them selects ``gdp_frost`` (``gdp_step_frost`` with ``call_invariant``) and returns the
+    bytes of the same graph on a context without types, which are the op's, inside the bound storage.  A type the
+    caller sets on the port is a declaration: ``O`` set to fp32 beside a bf16 q is declined and refused by name on
+    either context."""
+    from cudnn.linear_attention.frost import gdn_engine
+    from cudnn.linear_attention.ops.common import select_plan
+
+    held = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[64, 70], H=2)
+    kw = dict(batch_invariant=True, output_final_state=True, **(dict(call_invariant=True) if call == "call_invariant" else {}))
+    op("gdp")(*op_args(case), **kw)
+    engine, plan = ("gdp_step_frost", "GdpStepFrostEngine") if call == "call_invariant" else ("gdp_frost", "GdpFrostEngine")
+    ran = {}
+    for typed in (False, True):
+        graph, ports, operands = redeclared_gdp_graph(held, typed=typed)
+        stores, views = {}, {}
+        for name, t in operands.items():
+            stores[name], views[name] = guarded(t)
+        for name in ("O", "final_state"):
+            views[name].fill_(9.0)
+        kept = {name: store.clone() for name, store in stores.items()}
+        select_plan(graph, engine)
+        if typed:  # a virtual tensor's type on this context, filled in when the graph validated
+            assert [ports[name].get_data_type() for name in ("O", "final_state")] == [cudnn.data_type.FLOAT] * 2
+        execute_redeclared(graph, ports, views)
+        ran[typed] = {name: views[name].clone() for name in ("O", "final_state")}
+        for name, store in stores.items():
+            around = torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]])
+            assert_bitwise(f"the elements around {name}, typed context {typed}", *around)
+            if name not in ("O", "final_state"):
+                assert_bitwise(f"{name} after the call, typed context {typed}", store, kept[name])
+    for name in ("O", "final_state"):
+        assert_bitwise(f"{name} of the graph on the typed context against the untyped one", ran[True][name], ran[False][name])
+        assert_bitwise(f"{name} of the graph on the typed context against the op's call", ran[True][name], operands[name])
+    message = f"O must be {[operands['q'].shape[0], case.HO, case.V]} (a row per token of q) in BFLOAT16"
+    for typed in (False, True):
+        wrong = dict(typed=typed, types=dict(O=cudnn.data_type.FLOAT))
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=re.escape(f"{plan}: {message}")):
+            select_plan(redeclared_gdp_graph(held, **wrong)[0], engine)
+        with pytest.raises(ValueError, match=re.escape(message)):
+            gdn_engine.build_gdn(redeclared_gdp_graph(held, **wrong)[0])
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
