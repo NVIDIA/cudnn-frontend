@@ -1,0 +1,111 @@
+{
+  "inputs": {
+    "do": {
+      "dtype": "torch.float16",
+      "sha256": "99c27d412d52495262b99d411881d6bb737fa7d7b070a7de5de6bf9f580e5883",
+      "shape": [
+        3,
+        4,
+        129,
+        256
+      ]
+    },
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "93508325de922e191b349e4f4ab2b0805ebafa6708e68f865e9fee0bb5057a8c",
+      "shape": [
+        3,
+        2,
+        193,
+        256
+      ]
+    },
+    "o": {
+      "dtype": "torch.float16",
+      "sha256": "134604cce77f2488262dbc63f9048d4a82888e9cb1643f921c0540e3b9e10cad",
+      "shape": [
+        3,
+        4,
+        129,
+        256
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "9becbd2ef4d41f28b6ec05d8faf2298f32422ce31fadd284eb6b0804b4b9661a",
+      "shape": [
+        3,
+        4,
+        129,
+        256
+      ]
+    },
+    "stats": {
+      "dtype": "torch.float32",
+      "sha256": "d11e89114e7571fbe9269a6ac74b60c453caa425e9de69ddd7cb7e1005800e5b",
+      "shape": [
+        3,
+        4,
+        129,
+        1
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "67eb3eee1e73e2d016c45ec3faaf281b84b7552f4a44f7c085cff2d6a51c1b63",
+      "shape": [
+        3,
+        2,
+        193,
+        256
+      ]
+    }
+  },
+  "outputs": {
+    "dk": {
+      "dtype": "torch.float16",
+      "sha256": "716fd69437036d4c486889f797cd178f5412ec7aa06c3a58bbaee6662aaa4cf5",
+      "shape": [
+        3,
+        2,
+        193,
+        256
+      ]
+    },
+    "dq": {
+      "dtype": "torch.float16",
+      "sha256": "1f4cb367ee6bdeba5b8e18a4ff34d07e18361ad08cde7dc9c732f2a7a828847c",
+      "shape": [
+        3,
+        4,
+        129,
+        256
+      ]
+    },
+    "dv": {
+      "dtype": "torch.float16",
+      "sha256": "858fac2084e5ecdf38392581adda3f666664ba01e9b5195ae4a8f5be6d78564f",
+      "shape": [
+        3,
+        2,
+        193,
+        256
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.2",
+    "cuda_driver": 13050,
+    "cudnn": 92600,
+    "cutlass": "4.8.1",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "sm": [
+      12,
+      0
+    ],
+    "sm_count": 36,
+    "torch": "2.15.0+cu132",
+    "tvm_ffi": "0.1.16"
+  },
+  "schema": 1
+}
