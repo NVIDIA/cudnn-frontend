@@ -1234,7 +1234,15 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", False): Entry(
         "ge", 25.503, "sm100_d576_decode_v3_924_20261116"
     ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry("ge", 26.131, "sm100_d576_decode_v2_20261028"),
+    # study sm100_d576_decode_v4_20261226 (off the tile; v2 + v3 grids re-timed at cuDNN 9.24 and 9.30). Its GB300 holdout failed, so
+    # cc 10.3 keeps v3 / v2 through its own entries: an off-the-tile entry needs its on-the-tile twin under the same cc.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry(
+        "ge", 5.055, "sm100_d576_decode_v4_20261226", "kv_tiles"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", False): Entry(
+        "ge", 25.503, "sm100_d576_decode_v3_924_20261116"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry("ge", 26.131, "sm100_d576_decode_v2_20261028"),
     # study sm100_d512_paged_decode_b100_20261030 (cc 10.0 B100 850 W, cuDNN 9.29.0.17; 120 on-tile + 27 off-tile cells, one KV head,
     # h_q 8-128, b 1-128, S_kv 4k-128k, page 16/64, fill 0.25/1; the same threshold on the B200 grid: regret 1.002)
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (512, 512), "q1", "paged", "none", False, "gqa", False): Entry(
