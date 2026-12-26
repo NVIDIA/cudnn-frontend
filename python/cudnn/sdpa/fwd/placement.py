@@ -133,6 +133,11 @@ tile).
 168-cell lattice (b 1 / 8, heads 32/8, 64/8, 32/32, 8/1, s_q 16-4096, KV 1k-32k): 36 led at geomean 0.58, worst 0.67 / 0.71;
 56-cell seeded holdout (bf16 / f16, groups 1-16, b 1-16, pages 16-64, ragged caches, KV 2k-64k): 10 led at geomean 0.56, worst
 0.71 / 0.82 (9.24 / 9.30).
+Padded D192 MTP rows (2-16) the decode tile declines (s_q * G past 32) take ``_sm120_paged_mtp_d192_lead`` instead (study
+sm120_paged_mtp_d192_20261225, groups 8 / 16, b 1-128, KV 2k-131k, pages of 16, no band or a 511-key band, eng8 leading): they lead
+once b * h_kv reaches 16. 250 of 640 train cells changed at 0.26 of the default's time (worst 1.02); at b * h_kv 8-15 they ran up
+to 1.31x. A 192-cell seeded holdout (pages 16-64, windows none to 511, KV 1k-131k) changed 101 at 0.23 / 0.22 (worst 0.63 / 0.64;
+cuDNN 9.30.0.32 / 9.24.0.43).
 THD queries over paged K/V (D <= 256) are placed by ``_sm120_paged_thd_lead`` (study
 sm120_paged_thd_prefill_20261207, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN 9.24.0.43 / 9.30.0.22, both
 leading eng8 here). The unpacked 128-row tile reads the cache once per query head, so it wins only when the backend leaves SMs
@@ -143,6 +148,11 @@ more than one wave (0.97-1.15), sink plus window (0.85-1.7), D128 (1.5-2.2x belo
 windowed included); one sequence behind eng11 runs 0.91-1.16 and trails, as does D128 (0.98-1.02). A seeded 64-cell holdout
 (s_q 3-224, b 2-16, groups 1-8) led 10 cells, all faster (worst 0.89 / 0.97), and trailed none faster on both. The placed default
 measured 0.898 / 0.919 of the backend's time on the 150 cells (worst 1.007 / 1.000).
+One unmasked D128 sequence past 256 query rows without a right band leads over at least 4096 keys while its units fill at most
+half a wave, on the launch every changed cell ran (the unpacked 128-row tile with a KV split; another plan, such as FALLBACK's, trails)
+(study sm120_paged_thd_single_d128_20261225, b 1, groups 1-10, s_q 512-4096, KV 8k-131k, eng8 / eng11 leading): 21 of 140 train
+cells changed at 0.32 of the default's time (worst 0.57); a launch up to one wave ran up to 1.08x, and up to two 1.12x. A 64-cell
+seeded holdout changed 3 at 0.37 / 0.35 (worst 0.41 / 0.35; cuDNN 9.30.0.32 / 9.24.0.43).
 Short GQA queries pack the group into each 128-row tile (``_sm120_paged_thd_packed_lead``; study sm120_paged_thd_pack_20261208,
 same GPU, eng8 on every cell on both backends). Over 89 GQA cells (s_q 16-256, D64 / D128, groups 4 / 8 / 16, pages 16 / 64)
 packing ran 0.17-1.06 of the unpacked tile's time up to 64 query rows and 0.99-1.06 from 128. Plain D64 up to 64 query rows
@@ -744,6 +754,11 @@ SM120 per-tensor FP8 row, paged decode / MTP (``_fp8_paged_decode``: E4M3 page p
 s_q 2-16 under the bottom-right diagonal, a left window allowed, no sink): LEAD at d64 / d128 and every group (study
 f5h_paged_fp8kv_place_20261130, numbers in the PR). The backend plans no s_q == 1 or d > 128 graph here.
 
+SM120 per-tensor FP8 row, d64 paged decode / MTP with a sink, window or not (``SM120_FP8_PAGED_SINK_HEADS``; study
+sm120_fp8_paged_sink_d64_20261225, RTX PRO 6000 Server, h 8-64 / 1-8, b 1-128, s_q 1-8, KV 4k-131k, windows none / 127, eng11
+leading): all 384 train cells ran 0.30 of the backend's time (worst 0.86). A 96-cell seeded holdout (windows none to 255) changed
+96 / 65 cells at 0.30 / 0.29 of the default's time (worst 0.87 / 0.84; cuDNN 9.30.0.32 / 9.24.0.43).
+
 SM120 per-tensor FP8 row, THD queries over E4M3 pages (``_sm120_fp8_paged_thd``: E4M3 Q/K/V/O, longest query >= 16 rows,
 longest cache >= 1024 keys, pages of 16 / 32 / 64 tokens,
 bottom-right causal, equal head dims 64 / 128 / 256, no window, sink, right band or gate): LEAD. Measured 2026-12-12 on an RTX PRO 6000 Server Edition,
@@ -782,6 +797,10 @@ provider there and leads every graph it admits.
 
 Rows with no measurement rank after the backend (``TRAIL_ONLY_ROWS``): SM80, and the SM100 MXFP8 explicit owners
 (offered by default since 2026-11-16) together with the opt-in MXFP8 row they split, outside the windowed squares above.
+On cc 12.0 the SM80 later-parts body leads causal bf16 D512 GQA THD prefill of at least 128 query rows over paged K/V without a window or sink
+(``_sm120_later_parts_d512_thd_lead``; study sm120_later_parts_d512_thd_20261225, RTX PRO 6000 Server, b 1 / 4, groups 8, s_q
+128-32k, KV up to 131k, eng8 leading): all 172 train cells ran 0.63 of the backend's time (worst 0.89). A 64-cell seeded holdout
+(groups 1-8, pages 16-64) ran 0.70 / 0.70 of the default's time (worst 1.01 / 1.02; cuDNN 9.30.0.32 / 9.24.0.43).
 
 Rubin bf16 dense d256 GQA causal chunks past the 128-tile cap lead from a 32k cache (``SM107_D256_LONG_CHUNK_*``; study
 sm107_dense_d256_longkv_20261117, cuDNN 9.30.0.4: FROST 0.49-0.60 of the backend from 32k, 0.68-0.72 below with worst cells up to
@@ -952,6 +971,9 @@ SM120_PAGED_THD_NARROW_HEAD = 64  # THD over paged KV: only heads up to this wid
 SM120_PAGED_THD_SHORT_Q = 256  # ... and only while one wave holds the units: the unpacked tile reads the cache once per query head
 SM120_PAGED_THD_Q_TILE = 128  # query rows per unit (the tile heuristics pick for THD over paged KV)
 SM120_PAGED_THD_SINGLE_MAX_WAVES = 3  # a single longer D64 sequence leads up to this many waves of units
+SM120_PAGED_THD_SINGLE_D128 = (128, 128)  # a single longer D128 sequence leads ...
+SM120_PAGED_THD_SINGLE_D128_MIN_KV = 4096  # ... over at least this many keys ...
+SM120_PAGED_THD_SINGLE_D128_WAVE_DIV = 2  # ... while its units fill at most 1 / this of a wave (wider launches ran up to 1.12x)
 # Backend engines that run single-sequence SM120 paged THD prefill at least as fast as the half general tile (eng11, which cuDNN
 # 9.30 leads with; 9.24 leads eng8).
 SM120_PAGED_THD_FAST_BACKEND_ENGINES = frozenset({11})
@@ -1065,6 +1087,8 @@ def _sm120_paged_thd_wide_lead(facts) -> bool:
 
 def _sm120_paged_dense_q_lead(facts) -> bool:
     """Whether FROST leads a dense-query (padded, non-THD) paged-KV half graph on the SM120 prefill body (module docstring)."""
+    if (facts.d_qk, facts.d_v) == SM120_PAGED_MTP_D192 and 1 < facts.s_q <= DECODE_SHAPED_MAX_S_Q:
+        return _sm120_paged_mtp_d192_lead(facts)
     if not (
         facts.kv_dtype == facts.dtype
         and facts.d_qk == facts.d_v
@@ -1082,6 +1106,41 @@ def _sm120_paged_dense_q_lead(facts) -> bool:
     # Counted on the 64-row tile whatever plan runs: the tile and packing the plan picks are not visible here.
     tiles = facts.b * facts.h_q * -(-facts.s_q // SM120_PAGED_DENSE_Q_TILE)
     return 0 < tiles <= (facts.device_sm_count or 0)
+
+
+def _sm120_later_parts_d512_thd_lead(facts) -> bool:
+    """Whether the SM80 later-parts body leads causal D512 GQA THD prefill over paged half K/V on cc 12.0 (module docstring).
+    A hand rule because the class key does not tell THD from padded-Q paged graphs (Rule S12)."""
+    return (
+        facts.device_cc == SM120_LATER_PARTS_D512_CC
+        and facts.thd
+        and facts.has_paged_kv
+        and (facts.d_qk, facts.d_v) == SM120_LATER_PARTS_D512
+        and facts.dtype == cudnn.data_type.BFLOAT16
+        and facts.kv_dtype == facts.dtype
+        and facts.page_size in SM120_LATER_PARTS_D512_PAGES
+        and facts.s_q >= SM120_LATER_PARTS_D512_MIN_S_Q
+        and facts.causal
+        and (facts.bottom_right or facts.s_q == facts.s_kv)
+        and facts.window_left is None
+        and not (facts.has_sink or facts.right_band_widening)
+        and bool(facts.h_kv)
+        and facts.h_q > facts.h_kv
+        and facts.h_q % facts.h_kv == 0
+    )
+
+
+def _sm120_paged_mtp_d192_lead(facts) -> bool:
+    """Whether FROST leads padded D192 MTP rows over paged half K/V past the decode tile (module docstring)."""
+    return (
+        facts.kv_dtype == facts.dtype
+        and facts.page_size in SM120_PAGED_MTP_D192_PAGES
+        and facts.s_kv >= SM120_PAGED_MTP_D192_MIN_KV
+        and facts.causal
+        and facts.bottom_right
+        and not (facts.has_sink or facts.right_band_widening)
+        and facts.b * facts.h_kv >= SM120_PAGED_MTP_D192_MIN_UNITS
+    )
 
 
 def _sm120_paged_body_split_lead(spec, facts) -> bool:
@@ -1120,6 +1179,14 @@ def _sm120_paged_thd_lead(facts) -> bool:
         return narrow and facts.b == 1 and not behind_fast  # windowed batches were not measured
     if facts.b > 1:
         return True
+    if (facts.d_qk, facts.d_v) == SM120_PAGED_THD_SINGLE_D128 and facts.s_kv >= SM120_PAGED_THD_SINGLE_D128_MIN_KV and not facts.right_band_widening:
+        # One D128 sequence over a long cache leads while its tiles fill at most half a wave, on the measured launch only: the
+        # unpacked 128-row tile with a KV split (the backend splits nothing there).
+        from .heuristics import planned_launch
+
+        launch = planned_launch(facts)
+        measured = launch is not None and launch.tile_m == SM120_PAGED_THD_Q_TILE and launch.pack_g == 1 and launch.split_kv > 1
+        return measured and units * SM120_PAGED_THD_SINGLE_D128_WAVE_DIV <= sms
     return narrow and not behind_fast and units <= SM120_PAGED_THD_SINGLE_MAX_WAVES * sms
 
 
@@ -1276,6 +1343,15 @@ SM120_PAGED_DENSE_Q_MIN_KV = 1024  # ... over declared caches from this ...
 SM120_PAGED_DENSE_Q_MAX_KV = 65536  # ... up to this
 SM120_PAGED_DENSE_Q_D128_MIN_S_Q = 256  # d128 leads from this query length (shorter ran up to 1.65x)
 SM120_PAGED_DENSE_Q_TILE = 64  # leads while b * h_q query tiles of this many rows fit one wave of SMs
+SM120_LATER_PARTS_D512 = (512, 512)  # the SM80 later-parts body leads cc 12.0 causal bf16 GQA THD prefill of this width ...
+SM120_LATER_PARTS_D512_CC = (12, 0)  # ... on this compute capability ...
+SM120_LATER_PARTS_D512_PAGES = (16, 32, 64)  # ... over these page sizes ...
+SM120_LATER_PARTS_D512_MIN_S_Q = 128  # ... from this query length (the study's shortest)
+SM120_PAGED_MTP_D192 = (192, 192)  # padded D192 MTP rows (2-16) past the decode tile lead ...
+SM120_PAGED_MTP_D192_PAGES = (16, 32, 64)  # ... on these page sizes ...
+SM120_PAGED_MTP_D192_MIN_KV = 1024  # ... over at least this many keys ...
+SM120_PAGED_MTP_D192_MIN_UNITS = 16  # ... once b * h_kv reaches this (fewer ran up to 1.31x)
+SM120_FP8_PAGED_SINK_HEADS = (64, 64)  # paged per-tensor FP8 decode / MTP with a sink leads at this width
 SM120_FP8_SINK_SHORT_WINDOW = 383  # cc 12.x FP8 d64 with a sink: a left window of at most this many keys (cuDNN length) ...
 SM120_FP8_SINK_SHORT_WINDOW_MAX_S_Q = 4  # ... past the MTP rows trails: 96-128 ran up to 1.33x, 384 is the first measured win
 
@@ -1611,6 +1687,8 @@ def place(spec, facts, knobs=None) -> str:
         if spec.name == "sdpa_fwd_prefill_sm120_mxfp8":
             return LEAD  # the backend declines MXFP8 SDPA on cc 12.x ("only supported on Blackwell Data Center")
         if spec.name == MXFP8_LEGACY_ROW and _sm100_quant_window_square_leads(spec.capabilities, facts, mxfp8=True):
+            return LEAD
+        if spec.name == "sdpa_fwd_prefill_sm80_later_parts" and _sm120_later_parts_d512_thd_lead(facts):
             return LEAD
         if spec.name in TRAIL_ONLY_ROWS or spec.name == MXFP8_LEGACY_ROW:
             return TRAIL
@@ -2317,6 +2395,8 @@ def _place_sm120_fp8(facts) -> str:
     # Measured: cc 12.0, dense per-tensor E4M3, causal (TL / BR), mask-free or a left window; and paged decode / MTP.
     if _fp8_paged_decode(facts) or _sm120_fp8_paged_thd(facts):
         return LEAD
+    if facts.has_sink and (facts.d_qk, facts.d_v) == SM120_FP8_PAGED_SINK_HEADS and _fp8_paged_decode(facts, sink=True):
+        return LEAD  # d64 paged decode / MTP with a sink, window or not (module docstring)
     if facts.thd or facts.padded or facts.right_band_widening or facts.o_block_scale or facts.has_epilogue_gate or facts.dtype != cudnn.data_type.FP8_E4M3:
         return TRAIL
     if facts.has_sink:

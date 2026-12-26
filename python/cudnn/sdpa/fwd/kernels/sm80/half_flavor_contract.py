@@ -6,7 +6,9 @@
 SM80 admits eight-aligned head dims and runs the smallest flavor envelope that
 covers them (config_sm80.pick_flavor). Each engine owns the envelopes its body
 serves, so the head dims name the body; the adapter keeps choosing the tile
-from the shape. No performance policy or DSL imports live here.
+from the shape. No DSL imports live here. The one measured input is
+PAGED_D192_MAX_Q_ROWS: over paged KV it splits the d192 envelope between the
+two bodies by query rows.
 """
 
 from dataclasses import dataclass
@@ -34,23 +36,38 @@ IMPLEMENTATIONS = frozenset(_CONTRACTS)
 _OWNER_OF_FLAVOR = {flavor: c.NAME for c in _CONTRACTS.values() for flavor in c.FLAVORS}
 
 
-def pick_flavor(d_qk, d_v, paged=False):
+# Study sm80_paged_d192_body_20261223 (A100): b * h_q * s_q at or below this runs the d192 flavor over paged KV.
+PAGED_D192_MAX_Q_ROWS = 2172
+
+
+def paged_q_rows(b, h_q, s_q, paged):
+    """The query rows the paged d192 split reads, or None for dense and THD KV."""
+    return b * h_q * s_q if paged else None
+
+
+def pick_flavor(d_qk, d_v, paged_q_rows=None):
     flavor = next((name for name, (q, v) in FLAVOR_DIMS if d_qk <= q and d_v <= v), None)
-    return "qwen" if paged and flavor == "d192" else flavor
+    return "qwen" if flavor == "d192" and paged_q_rows is not None and paged_q_rows > PAGED_D192_MAX_Q_ROWS else flavor
 
 
-def implementation_for(d_qk, d_v, paged=False):
-    """The engine whose envelope serves these head dims over dense or paged KV, or None outside SM80's eight-aligned domain."""
+def implementation_for(d_qk, d_v, paged_q_rows=None):
+    """The engine whose envelope serves these head dims, or None outside SM80's eight-aligned domain.
+
+    ``paged_q_rows`` is :func:`paged_q_rows` of the graph: None for dense or THD KV."""
     if d_qk <= 0 or d_v <= 0 or d_qk % 8 or d_v % 8:
         return None
-    flavor = pick_flavor(d_qk, d_v, paged)
+    flavor = pick_flavor(d_qk, d_v, paged_q_rows)
     return None if flavor is None else _OWNER_OF_FLAVOR[flavor]
 
 
 _D_QK_MAX, _D_V_MAX = max(q for _, (q, _) in FLAVOR_DIMS), max(v for _, (_, v) in FLAVOR_DIMS)
 SHAPES = {
     name: frozenset(
-        (q, v) for q in range(8, _D_QK_MAX + 1, 8) for v in range(8, _D_V_MAX + 1, 8) for paged in (False, True) if implementation_for(q, v, paged) == name
+        (q, v)
+        for q in range(8, _D_QK_MAX + 1, 8)
+        for v in range(8, _D_V_MAX + 1, 8)
+        for rows in (None, PAGED_D192_MAX_Q_ROWS + 1)
+        if implementation_for(q, v, rows) == name
     )
     for name in IMPLEMENTATIONS
 }
@@ -62,7 +79,7 @@ def owner(facts):
         return None
     if facts.dtype not in (data_type.HALF, data_type.BFLOAT16):
         return None
-    return implementation_for(facts.d_qk, facts.d_v, bool(facts.has_paged_kv))
+    return implementation_for(facts.d_qk, facts.d_v, paged_q_rows(facts.b, facts.h_q, facts.s_q, facts.has_paged_kv))
 
 
 def in_domain(facts):

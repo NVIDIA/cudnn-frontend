@@ -506,6 +506,9 @@ descales, and 20574 also per-(token, KV head) descales and NVFP4 K/V with block 
 with the same limits, except per-(token, KV head) descales and NVFP4 K/V at D256) serve them; see the
 [SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md) and the
 [SM107 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm107.md).
+On cc 8.0, 8.6 and 8.9 the SM80 forward row serves FP8 K/V with per-tensor descales at D64 and D128, dense or paged
+K/V under dense Q; see the
+[SM80 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm80.md).
 
 #### Per-row key mask (`key_mask`, batch-invariant class only)
 
