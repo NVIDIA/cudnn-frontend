@@ -17769,3 +17769,18 @@ overflow). Only that case's O hash changed, on both parts; its Stats and the oth
 records passed replay and the FP64 reference before they replaced the old ones; the strict check then gives 4 passed, 2
 skipped on both parts. The integration command now also selects the two review regressions (`-k "fp8 or no_visible_key"`):
 47 passed on A100, 45 passed and 2 skipped on L40S.
+
+## SM100 BI D256 lookahead: warm stress over the cp.async page refill — 2026-12-26 (PT)
+
+`test_fp8_kv_raw_slots_under_warm_stress[d256-page1]` and `test_nvfp4_kv_scale_slabs_under_warm_stress[2]` run the D256
+paged prefill on the lookahead pair (`sdpa_fwd_sm100_bi_lookahead`, plan 0) at pages narrow enough that the load warp's
+lanes refill the raw K and V slabs with 16-byte `cp.async` (FP8 at page 1, NVFP4 at page 2 with linear block scales,
+whose copies arrive on the same barrier). 1136 thread blocks (7.68 per SM), 1587 slab refills per launch. Two cold
+launches agree and equal the half-K/V reference, and 0 of 3000 warm launches differ, for both cases and for their page-64
+siblings. The cluster-2 control's unsafe twin failed 200 of 200 launches.
+
+| GPU | Runtime | Command | Result |
+| --- | --- | --- | --- |
+| B200-class SM100 (cc 10.0, 148 SMs) | cuDNN 9.30.0, CUDA 13.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest sdpa/frost/test_sdpa_fwd_bi.py -m L0 -p no:xdist -k "test_fp8_kv_raw_slots_under_warm_stress and d256 or test_nvfp4_kv_scale_slabs_under_warm_stress"` | 4 passed |
+
+SM103 is admitted on the same kernel and unverified.
