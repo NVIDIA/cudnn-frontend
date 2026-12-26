@@ -4139,6 +4139,17 @@ def sm80_dense_split_choice(facts) -> int:
     return (sets[0].split_kv or 1) if sets else 1
 
 
+def sm80_small_grid(facts) -> bool:
+    """Whether the SM80 engines plan ``facts`` with the small-grid split (``_sm80_small_grid_split``, whole-group PackGQA at the
+    engines' default tiles): the regime placement keys A100 small-grid decode on, read from the planner."""
+    from .kernels.sm80.f16_k_prefetch.contract import NAME
+
+    spec = next((s for s in ENGINE_SPECS if s.name == NAME), None)
+    if spec is None or not facts.h_kv or facts.h_q % facts.h_kv:
+        return False
+    return _sm80_small_grid_split(spec.capabilities, facts, 0, 0, facts.h_q // facts.h_kv)
+
+
 def sm100_dense_split_choice(row: str, facts) -> int:
     """The KV split the SM100 / SM107 bf16 forward ``row`` leads with on ``facts`` (its first knob set; 1 = unsplit), read from
     the planner as :func:`sm80_dense_split_choice` is. The SM107 row plans through its legacy policy spec."""
