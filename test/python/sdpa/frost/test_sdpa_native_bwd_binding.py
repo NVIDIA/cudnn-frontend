@@ -48,7 +48,7 @@ def _fixture(arch="sm100", dtype="bfloat16", features=True, wide=0, workspace_by
     path = Path(prep.__file__).parent / "kernels" / family / filename
     entry = d128_entry or ("host_f16_thd" if arch == "sm107_thd" else "host_f16" if family == "sm107" else "host")
     host = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == entry)
-    names = [arg.arg for arg in host.args.args if "Constexpr" not in ast.unparse(arg.annotation)]
+    names = [arg.arg for arg in host.args.args if arg.annotation is None or "Constexpr" not in ast.unparse(arg.annotation)]
     # SM80 binds these four immutable launch bounds through functools.partial.
     if family == "sm80":
         assert names[:4] == ["t_q", "t_kv", "max_sq", "max_skv"]
