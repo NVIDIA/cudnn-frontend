@@ -44,6 +44,19 @@ def test_scheduling_boundary(heads, topk):
         assert_bitwise(single, {name: tensor[row : row + 1] for name, tensor in full.items()}, f"row {row} alone")
 
 
+# A full batch and a single row cover both Hq32 grids; lengths past top-k must read no index slot past top-k.
+@pytest.mark.parametrize("heads,topk", [(32, 512), (32, 2048)], ids=["h32-k512", "h32-k2048"])
+def test_lengths_past_topk(heads, topk):
+    count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count * 2 + 1
+    key, value = pool(TOKENS)
+    query, indices, _ = rows(count, heads, topk, TOKENS)
+    full = torch.full((count,), topk, dtype=torch.int32, device="cuda")
+    over = full + torch.tensor([1, 7, 1 << 20], dtype=torch.int32, device="cuda").repeat(count)[:count]
+    assert_bitwise(run(query, key, value, indices, over), run(query, key, value, indices, full), "lengths past top-k, full batch")
+    single = run(query[:1], key, value, indices[:1], over[:1])
+    assert_bitwise(single, run(query[:1], key, value, indices[:1], full[:1]), "lengths past top-k, one row")
+
+
 @pytest.mark.parametrize("heads,topk", ROUTES, ids=ROUTE_IDS)
 def test_batch_invariance(heads, topk):
     key, value = pool(TOKENS)

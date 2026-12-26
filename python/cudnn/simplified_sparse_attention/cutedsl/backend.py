@@ -693,6 +693,8 @@ _selected_compiled: set[tuple[int, int, int]] = set()
 # Query-head counts whose selected forward runs the fixed-chunk kernel (sparse_attention_bi_selected): a row's bits are
 # fixed by its own chunks, whatever the grid, so the walk / split choice below is a speed choice only.
 _BI_SELECTED_HEADS = (32,)
+# Other devices keep the per-head kernel until the fixed-chunk kernel is tested there.
+_BI_SELECTED_CAPABILITIES = ((10, 0), (10, 3))
 
 
 def _bi_selected_mode(rows: int, topk: int, device: torch.device) -> str:
@@ -785,7 +787,7 @@ def selected_forward(
         if not bool(((indices >= 0) & (indices < key.shape[0])).all()):
             raise RuntimeError(f"Simplified sparse attention debug check: indices outside [0, {key.shape[0]}).")
 
-    if heads in _BI_SELECTED_HEADS:
+    if heads in _BI_SELECTED_HEADS and _capability(device) in _BI_SELECTED_CAPABILITIES:
         _bi_selected_forward(query, key, value, indices, lengths, out, lse, compiled)
         _selected_compiled.add(compiled)
         return out, lse

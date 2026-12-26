@@ -81,6 +81,15 @@ def _finish(M, L):
 
 
 @cute.jit
+def _imin(a, limit: cutlass.Constexpr):
+    # Caps a row length at top-k, so a longer ``lengths`` entry reads no index slot past top-k.
+    r = a
+    if a > limit:
+        r = I32(limit)
+    return r
+
+
+@cute.jit
 def _load_indices(mIdx, t, c, rIdx, tidx, CT: cutlass.Constexpr):
     """The key rows this thread copies in each of the chunk's tiles: rIdx[kt * 4 + i] is slot c*C + kt*MT + r_i."""
     for kt in cutlass.range_constexpr(CT):
@@ -159,7 +168,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     if cutlass.const_expr(MODE == SPLIT):
         t = blk // NCH
         c = blk % NCH
-        vl = mVlen[t]
+        vl = _imin(mVlen[t], NCH * CHUNK)
         nch_t = (vl + (CHUNK - 1)) // CHUNK
         if nch_t < 1:
             nch_t = 1
@@ -170,7 +179,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
         t = (blk * TQ) // NBLK
         q_end = ((blk + 1) * TQ) // NBLK
         for r in cutlass.range(t, q_end):
-            vl = mVlen[r]
+            vl = _imin(mVlen[r], NCH * CHUNK)
             nr = (vl + (CHUNK - 1)) // CHUNK
             if nr < 1:
                 nr = 1
@@ -271,7 +280,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
             _issue(cpa, mK8, mV8, mQ8, rCur, t, u, sK8, sV8, sQ8, u, tidx, u == 0, CT, HG)
         cute.arch.cp_async_commit_group()
 
-    vlen = mVlen[t]
+    vlen = _imin(mVlen[t], NCH * CHUNK)
     nch = (vlen + (CHUNK - 1)) // CHUNK
     if nch < 1:
         nch = 1
@@ -547,7 +556,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
 
         if tn != t:
             t = tn
-            vlen = mVlen[t]
+            vlen = _imin(mVlen[t], NCH * CHUNK)
             nch = (vlen + (CHUNK - 1)) // CHUNK
             if nch < 1:
                 nch = 1
@@ -570,7 +579,7 @@ def _fixup_kernel(mVlen, mO, mLse, mPm, mPl, mPO, NCH: cutlass.Constexpr, HQ: cu
     bid, _, _ = cute.arch.block_idx()
     t = bid // HG
     h = bid % HG
-    vlen = mVlen[t]
+    vlen = _imin(mVlen[t], NCH * CHUNK)
     nch = (vlen + (CHUNK - 1)) // CHUNK
     if nch < 1:
         nch = 1
