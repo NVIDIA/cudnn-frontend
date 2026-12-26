@@ -405,6 +405,7 @@ def _sm80_dense_split(row: str, facts) -> bool:
 
 
 SM80_SMALL_GRID_MIN_S_KV = 1024  # the q1-fill study's shortest cache; shorter ones (a one-tile cache stays unsplit) are unmeasured
+SM80_SMALL_GRID_MAX_S_KV = 131073  # the longest cache timed (2^17 + 1); fill entries that do not fall with length stop here
 
 
 def _sm80_small_grid(row: str, facts) -> bool:
@@ -413,7 +414,7 @@ def _sm80_small_grid(row: str, facts) -> bool:
     no f16, and f16 keeps `gqa`, whose entries it borrows through its qualified transfer."""
     if row != "sdpa_fwd_prefill_sm80" or facts.dtype != cudnn.data_type.BFLOAT16 or not facts.has_paged_kv or facts.s_q != 1 or facts.h_q == facts.h_kv:
         return False
-    if facts.s_kv < SM80_SMALL_GRID_MIN_S_KV:
+    if not SM80_SMALL_GRID_MIN_S_KV <= facts.s_kv <= SM80_SMALL_GRID_MAX_S_KV:
         return False
     from cudnn.sdpa.fwd import heuristics
 
