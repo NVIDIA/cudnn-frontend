@@ -775,8 +775,15 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
         _refuse_compile(symbol)
         _count("bypassed")
         return _locked_compile(cute, fn, args, kwargs)
-    # The tier is part of the key: a kernel memoised under one tier has no entry in the other tier's directory to record.
-    memo_key = (*_memo_device(), os.environ.get("CUTE_DSL_ARCH", "auto"), cache_key, symbol, options, portable) if memo_enabled() else None
+    # The tier and scoped SM budget are part of the key: a kernel memoised under one tier or carve-out
+    # must not shadow another's on-disk entry directory.
+    if memo_enabled():
+        from cudnn.frost import device as _dev
+
+        memo_budget = None if portable else _dev.build_scope_sm_budget()
+        memo_key = (*_memo_device(), os.environ.get("CUTE_DSL_ARCH", "auto"), cache_key, symbol, options, portable, memo_budget)
+    else:
+        memo_key = None
     if memo_key is not None:
         with _LOCK:
             memo = _MEMO.get(memo_key)

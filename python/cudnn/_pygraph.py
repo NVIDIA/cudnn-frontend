@@ -75,10 +75,26 @@ def _default_backend_handle() -> int:
 _IN_DEVICE_SCOPE: contextvars.ContextVar = contextvars.ContextVar("cudnn_pygraph_in_device_scope", default=False)
 
 
+def _effective_sm_budget(sm_count: Any, ordinal: Optional[int]) -> Optional[int]:
+    """Return ``sm_count`` only when it strictly carves below ``ordinal``'s SM count."""
+    if sm_count is None or int(sm_count) <= 0:
+        return None
+    budget = int(sm_count)
+    if ordinal is not None:
+        from ._device import device_info
+
+        try:
+            if budget >= device_info(ordinal).sm_count:
+                return None
+        except (NotImplementedError, RuntimeError):
+            pass
+    return budget
+
+
 def _device_scope(handle: Any, stream: Any = None, sm_count: Any = None):
     """Scope device facts and JIT builds to ``handle``'s GPU (no device scope without a handle),
     to the green-context partition of ``stream`` (default: the handle's, else the caller's), and
-    to any positive graph ``sm_count`` budget."""
+    to any graph ``sm_count`` budget below the device's SM count."""
     from ._device import execution_partition
     from .frost.device import build_device, build_partition, build_sm_budget, current_device
 
@@ -97,7 +113,7 @@ def _device_scope(handle: Any, stream: Any = None, sm_count: Any = None):
             if stream is None:
                 stream = _current_stream(ordinal)
             scope.enter_context(build_partition(execution_partition(stream, ordinal)))
-        scope.enter_context(build_sm_budget(sm_count))
+        scope.enter_context(build_sm_budget(_effective_sm_budget(sm_count, ordinal)))
         scope.callback(_IN_DEVICE_SCOPE.reset, _IN_DEVICE_SCOPE.set(True))
     except BaseException:
         scope.close()
@@ -1388,11 +1404,15 @@ class pygraph:
     def _planning_scope(self):
         """The graph handle's device scope for planning, unless a caller already scoped one
         (an execute-supplied handle)."""
-        from .frost.device import build_scope_device
+        from .frost.device import build_scope_device, build_sm_budget
 
-        if build_scope_device() is not None or _IN_DEVICE_SCOPE.get():
+        if _IN_DEVICE_SCOPE.get():
             return nullcontext()
-        return _device_scope(self._handle, sm_count=self._cpp_graph_kwargs.get("sm_count"))
+        sm_count = self._cpp_graph_kwargs.get("sm_count")
+        scoped_device = build_scope_device()
+        if scoped_device is not None:
+            return build_sm_budget(_effective_sm_budget(sm_count, scoped_device))
+        return _device_scope(self._handle, sm_count=sm_count)
 
     def _candidate_engines(self) -> List["BaseEngine"]:
         """The python engines this graph may dispatch to: the in-tree manifest

@@ -102,11 +102,9 @@ _build_sm_budget: contextvars.ContextVar = contextvars.ContextVar("cudnn_frost_b
 
 @contextlib.contextmanager
 def build_sm_budget(sm_count):
-    """Scope a frost build to at most ``sm_count`` SMs; ``None`` or non-positive is no scope."""
-    if sm_count is None or int(sm_count) <= 0:
-        yield
-        return
-    token = _build_sm_budget.set(int(sm_count))
+    """Scope a frost build to at most ``sm_count`` SMs; ``None`` or non-positive clears any outer budget."""
+    budget = int(sm_count) if sm_count is not None and int(sm_count) > 0 else None
+    token = _build_sm_budget.set(budget)
     try:
         yield
     finally:
