@@ -9,6 +9,8 @@ uniform-length graphs at exact D64, D128 or D256, unmasked or causal from either
 
 import math
 
+from itertools import product
+
 import pytest
 import torch
 
@@ -796,6 +798,43 @@ def test_sm90_fp8_decode_window_tile_range_at_the_int32_capacity(n_split, tokens
     ranges = [tuple(int(t) for t in kv_tile_range(kv_len, cutlass.Int32(s), n_split, first, end)) for s in range(n_split)]
     walked = sorted(t for t0, t1 in ranges for t in range(t0, t1))
     assert walked == [2**24 - 1], ranges
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("heads,sq", [((24, 2), 6), ((12, 1), 10), ((36, 4), 13), ((20, 2), 8), ((16, 1), 8), ((8, 1), 1)])
+@pytest.mark.parametrize("bottom_right", [True, False])
+def test_sm90_fp8_decode_split_prices_the_longest_chunk_walk(heads, sq, bottom_right):
+    """Under a window the split model's KV tiles equal the longest walk the kernel's row chunks take (window_tiles), a second
+    chunk that starts inside a token's group included; with device KV lengths the declared count bounds every shorter one."""
+    import cutlass
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.decode_fp8 import contract
+    from cudnn.sdpa.fwd.kernels.sm90.decode_fp8.kernel import window_tiles
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    caps = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm90_decode_fp8").capabilities
+    h_q, h_kv = heads
+    g = h_q // h_kv
+    chunks, rows = contract.row_chunks(h_q, h_kv, sq)
+
+    def walk(kv_len, left):
+        spans = []
+        for c in range(chunks):
+            last = (min((c + 1) * rows, g * sq) - 1) // g
+            _, first, end = window_tiles(cutlass.Int32(kv_len), cutlass.Int32(sq), c * rows // g, last, left, not bottom_right)
+            spans.append(max(0, min(int(end), -(-kv_len // 128)) - int(first)))
+        return max(spans)
+
+    for skv, left, padded in product((130, 258, 261, 387, 513, 700), (1, 16, 100, 127, 128, 300), (False, True)):
+        facts = SdpaGraphFacts(
+            b=1, h_q=h_q, h_kv=h_kv, s_q=sq, s_kv=skv, d_qk=128, d_v=128, dtype=cudnn.data_type.FP8_E4M3, device_cc=(9, 0),
+            device_sm_count=132, causal=True, bottom_right=bottom_right, window_left=left, padded=padded,
+        )  # fmt: skip
+        priced = heuristics._split_launch(caps, facts, 64, 128, 1, g).kv_tiles
+        if padded and bottom_right:
+            assert all(walk(kv, left) <= priced for kv in range(sq, skv + 1)), (skv, left)
+        else:
+            assert priced == walk(skv, left), (skv, left, priced, walk(skv, left))
 
 
 @pytest.mark.L0

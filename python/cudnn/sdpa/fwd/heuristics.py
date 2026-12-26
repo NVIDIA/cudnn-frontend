@@ -3225,6 +3225,30 @@ def _swa_kv_tiles(facts, *, token_span: int, tile_n: int) -> int:
     return longest
 
 
+def _sm90_decode_fp8_kv_tiles(facts, tile_n: int) -> int:
+    """KV tiles of the longest row-chunk walk on the SM90 FP8 decode body. A window clips a chunk's walk from its first
+    token's window start to its last token's diagonal; the second chunk can start inside a token's group, so each chunk is
+    priced over its own tokens rather than as disjoint equal spans."""
+    kv_tiles = _ceil_div(facts.s_kv, tile_n)
+    if facts.window_left is None or not facts.causal:
+        return kv_tiles
+    g = facts.h_q // facts.h_kv
+    chunks, rows = _sm90_decode_fp8.row_chunks(facts.h_q, facts.h_kv, facts.s_q)
+    longest = 0
+    for c in range(chunks):
+        first_tok = c * rows // g
+        last_tok = (min((c + 1) * rows, g * facts.s_q) - 1) // g
+        if facts.padded and facts.bottom_right:
+            # Device KV lengths move the diagonal's tile residue: bound every alignment.
+            span = _ceil_div(last_tok - first_tok + 1 + facts.window_left + tile_n - 1, tile_n)
+        else:
+            diagonal = facts.s_kv - facts.s_q if facts.bottom_right else 0
+            lo = max(0, first_tok + diagonal - facts.window_left) // tile_n
+            span = min(kv_tiles, _ceil_div(max(0, last_tok + diagonal + 1), tile_n)) - lo
+        longest = max(longest, min(kv_tiles, span))
+    return max(0, longest)
+
+
 def _sm80_d256_decode_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
     """SM80 half d256 decode on the short-d256 tile, the domain of _sm80_d256_decode_split_choice: paged at S_q <= 16, dense at S_q 1,
     no window. A window caps the keys each row reads, but the rule counts the whole cache, so windowed and longer padded graphs keep the
@@ -3696,11 +3720,9 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
     width per cluster (the count the model's constants were fitted with);
     ``physical=True`` counts every CTA the cluster launches (D512: 4 for 2)."""
     if caps.implementation == _sm90_decode_fp8.NAME:
-        # One CTA per (row chunk, KV head, batch), split or not; a chunk's rows span at most this many tokens, and a window
-        # clips its walk from the first token's window start to the last token's diagonal.
-        chunks, rows = _sm90_decode_fp8.row_chunks(facts.h_q, facts.h_kv, facts.s_q)
-        tokens = min(facts.s_q, (rows - 1) // (facts.h_q // facts.h_kv) + 1)
-        return _SplitKvLaunch(chunks, facts.h_kv, _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128), 1)
+        # One CTA per (row chunk, KV head, batch), split or not; the split prices the longest chunk walk.
+        chunks, _ = _sm90_decode_fp8.row_chunks(facts.h_q, facts.h_kv, facts.s_q)
+        return _SplitKvLaunch(chunks, facts.h_kv, _sm90_decode_fp8_kv_tiles(facts, tile_n or 128), 1)
     if _sm80_chunk_split(caps, facts, tile_m):
         # One CTA per 128-row tile of packed rows (groups may straddle tiles), walking 64-key tiles.
         return _SplitKvLaunch(
