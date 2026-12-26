@@ -93,7 +93,7 @@ def _ref(q, k, v, lens, q_lens, scale, *, causal_br=False, window_left=None, win
 
 
 def _pools(k_dense, v_dense, P, hnd, seed=0):
-    """Scatter dense [B, S, KH, d] K/V into page pools (scattered block table).
+    """Scatter dense [B, S, KH, d] K and [B, S, KH, d_v] V into page pools (scattered block table).
     Returns the containers the graph declares ([num_pages, KH, P, d] dims; HND
     compact or NHD storage through the strides) and the (B, 1, max_pages, 1) table."""
     B, S, KH, d = k_dense.shape
@@ -103,19 +103,20 @@ def _pools(k_dense, v_dense, P, hnd, seed=0):
     g = torch.Generator(device="cpu").manual_seed(seed)
     bt = torch.randperm(num_pages, generator=g)[: B * max_pages].to(torch.int32).view(B, max_pages).to(dev)
     pad = max_pages * P - S
+    dv = v_dense.shape[3]
     kp = torch.nn.functional.pad(k_dense, (0, 0, 0, 0, 0, pad)).view(B, max_pages, P, KH, d)
-    vp = torch.nn.functional.pad(v_dense, (0, 0, 0, 0, 0, pad)).view(B, max_pages, P, KH, d)
+    vp = torch.nn.functional.pad(v_dense, (0, 0, 0, 0, 0, pad)).view(B, max_pages, P, KH, dv)
     if hnd:
         k_pool = torch.zeros(num_pages, KH, P, d, device=dev, dtype=dtype)
-        v_pool = torch.zeros(num_pages, KH, P, d, device=dev, dtype=dtype)
+        v_pool = torch.zeros(num_pages, KH, P, dv, device=dev, dtype=dtype)
         k_pool[bt.view(-1).long()] = kp.view(-1, P, KH, d).permute(0, 2, 1, 3)
-        v_pool[bt.view(-1).long()] = vp.view(-1, P, KH, d).permute(0, 2, 1, 3)
+        v_pool[bt.view(-1).long()] = vp.view(-1, P, KH, dv).permute(0, 2, 1, 3)
         k_c, v_c = k_pool, v_pool
     else:
         k_pool = torch.zeros(num_pages, P, KH, d, device=dev, dtype=dtype)
-        v_pool = torch.zeros(num_pages, P, KH, d, device=dev, dtype=dtype)
+        v_pool = torch.zeros(num_pages, P, KH, dv, device=dev, dtype=dtype)
         k_pool[bt.view(-1).long()] = kp.view(-1, P, KH, d)
-        v_pool[bt.view(-1).long()] = vp.view(-1, P, KH, d)
+        v_pool[bt.view(-1).long()] = vp.view(-1, P, KH, dv)
         k_c, v_c = k_pool.permute(0, 2, 1, 3), v_pool.permute(0, 2, 1, 3)
     return k_c, v_c, bt.view(B, 1, max_pages, 1).contiguous()
 
