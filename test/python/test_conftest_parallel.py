@@ -529,3 +529,18 @@ def test_gpu_exclusive_protocol_keeps_torchrun_ranks_concurrent(top_conftest, mo
     with pytest.raises(StopIteration):
         protocol.send(None)
     assert not (tmp_path / "gpu.lock").exists()
+
+
+def test_loadgroup_delays_shared_members_of_the_gpu_exclusive_group(top_conftest, request, monkeypatch):
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    exclusive, grouped, shared = [
+        pytest.Function.from_parent(request.node.parent, name=name, callobj=lambda: None) for name in ("exclusive", "grouped", "shared")
+    ]
+    exclusive.add_marker(pytest.mark.gpu_exclusive)
+    exclusive.add_marker(pytest.mark.xdist_group("gpu_exclusive"))
+    grouped.add_marker(pytest.mark.xdist_group(name="gpu_exclusive"))
+    items = [exclusive, grouped, shared]
+    top_conftest._schedule_gpu_exclusive_tests_last(items)
+    assert items == [grouped, shared, exclusive]
+    top_conftest._schedule_gpu_exclusive_tests_last(items, loadgroup=True)
+    assert items == [shared, grouped, exclusive]

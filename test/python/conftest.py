@@ -512,6 +512,24 @@ def _select_host_only_tests(config, items):
         config.hook.pytest_deselected(items=deselected)
 
 
+def _schedule_gpu_exclusive_tests_last(items, *, loadgroup=False):
+    # A waiting exclusive flock does not stop new shared holders, so a worker that reaches a gpu_exclusive test idles until
+    # every other worker is between tests. At the end of the run that wait is short; pytest_configure keeps loadgroup from
+    # moving the gpu_exclusive group to the front.
+    if not _is_xdist_worker():
+        return
+
+    def priority(item):
+        if item.get_closest_marker("gpu_exclusive") is not None:
+            return 2
+        # loadgroup queues the entire group at its first member, even if that member takes a shared lock.
+        if loadgroup and any("gpu_exclusive" in mark.args or mark.kwargs.get("name") == "gpu_exclusive" for mark in item.iter_markers("xdist_group")):
+            return 1
+        return 0
+
+    items.sort(key=priority)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     # The tier markers must be ON the items before the built-in mark plugin's impl of this hook deselects by `-m`
@@ -524,6 +542,7 @@ def pytest_collection_modifyitems(config, items):
         return
     _apply_tier_markers(config, items)
     _select_host_only_tests(config, items)
+    _schedule_gpu_exclusive_tests_last(items, loadgroup=getattr(config.option, "loadgroup", False))
     _skip_jax_tests_when_xla_cannot_compile(items)
 
 
@@ -687,6 +706,8 @@ def pytest_configure(config):
     if _host_only:
         print(f"Test run id: {_FROST_RUN_ID}")
         return
+    if getattr(config.option, "dist", None) == "loadgroup":
+        config.option.loadscopereorder = False
     if _shared_gpu() and not _xdist_controller:
         _log_to_real_stderr("[mem-gate] armed by CUDNN_TEST_SHARED_GPU=1: other pytest processes share this GPU")
 
