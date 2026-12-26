@@ -11024,6 +11024,15 @@ with both the CUDA 12.9 and CUDA 13.4 DSL compiler flavors. SM103 is unverified 
 See the [API-by-dtype results](#api-and-datatype-results) and
 [SM100 indexer failures](#indexer-failures-sm100) below.
 
+### SM100 sparse indexer backward across producer rows
+
+With 96 planes, query counts of 96 and 97 exercise the last fresh row and the
+first reused row at top-k 1024. The 193-row cases reuse a plane twice at top-k
+896 and 2048. On SM100 with CuTe DSL 4.8.0, the reference and fixed-layout
+bitwise checks passed, as did graph replay at 97 rows and top-k 896.
+`test_sm100_indexer_backward_barrier_protocol` also checks the separate top-k
+512 schedule. The existing batch-reorder skips remain in place.
+
 ### SM90 dense indexer backward with a partial K tile
 
 With PyTorch 2.12.1+cu130 and CuTe DSL 4.8.0 on SM90, all three cases passed

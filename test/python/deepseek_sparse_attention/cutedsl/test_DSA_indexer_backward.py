@@ -1054,6 +1054,9 @@ def test_sm90_indexer_backward_dk_destination_rows_warm_refill():
         # 96-plane wave boundary.
         pytest.param(64, 1, 2, 512, 384, 96, torch.float32, False, marks=pytest.mark.L1, id="dw-private-fold-topk384"),
         pytest.param(64, 1, 97, 512, 512, 96, torch.float32, False, marks=pytest.mark.L1, id="dw-quad-fold-topk512-multi-wave"),
+        # Exercise the last fresh CTA and the first reused CTA on the serial schedule.
+        pytest.param(64, 1, 96, 1024, 1024, 96, torch.float32, False, marks=pytest.mark.L1, id="serial-fresh-topk1024"),
+        pytest.param(64, 1, 97, 1024, 1024, 96, torch.float32, False, marks=pytest.mark.L0, id="serial-reuse-topk1024"),
         # Large top-k and repeated producer-row handoffs (193 rows over 96 planes).
         pytest.param(64, 1, 2, 1024, 1024, 96, torch.float32, False, marks=pytest.mark.L1, id="short-topk1024"),
         pytest.param(64, 1, 2, 2048, 2048, 96, torch.float32, False, marks=pytest.mark.L1, id="short-topk2048"),
@@ -1301,9 +1304,60 @@ def test_DSA_indexer_backward_deterministic_rejects_invalid_policy_early(monkeyp
 
 
 @pytest.mark.L1
-@pytest.mark.parametrize("s_q", [7, 17, 97], ids=["short-grid", "uneven-grid", "multi-wave-grid"])
+@pytest.mark.host_only(100)
+@pytest.mark.parametrize("topk", [512, 896], ids=["cross-row", "serial"])
+def test_sm100_indexer_backward_barrier_protocol(topk, tmp_path):
+    """Check the actual sparse GEMM, including the allocator's named barrier."""
+    import re
+
+    import cutlass
+    import cutlass.cute as cute
+    from cudnn.deepseek_sparse_attention.indexer_backward.indexer_backward_sm100 import IndexerBackwardSm100
+    from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
+    from cudnn.deepseek_sparse_attention.utils.tensor_conversion import fake_cute_tensor
+
+    kernel = IndexerBackwardSm100(head_dim=128, topk=topk, total_rows=193, persistent_grid_size=96, deterministic=True)
+    bf16 = cutlass.BFloat16
+    compiled = cute.compile(
+        kernel,
+        fake_cute_tensor(bf16, 4),
+        fake_cute_tensor(bf16, 3),
+        fake_cute_tensor(bf16, 3),
+        fake_cute_tensor(bf16, 4),
+        fake_cute_tensor(bf16, 3),
+        fake_cute_tensor(cutlass.Float32, 3),
+        fake_cute_tensor(cutlass.Float32, 3),
+        fake_cute_tensor(cutlass.Int32, 3),
+        cutlass.Float32(1.0),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+        options=compile_options(f'--opt-level 2 --keep-ptx --dump-dir="{tmp_path}"', gpu_arch="sm_100a"),
+    )
+    ptx = compiled.__ptx__.split(".visible .entry", 1)[1]
+    if topk == 896:
+        # A reused row must retire the old phase after the drain and before reinitialization.
+        initial, retired, reused = ptx.partition("mbarrier.inval")
+        assert retired and "mbarrier.init" in initial
+        assert re.search(r"bar\.sync\s+0\s*;", initial.rsplit("mbarrier.init", 1)[1])
+        # The CTA must finish invalidating both arrays before any lane
+        # starts reinitializing the next row.
+        retirements, init, remainder = reused.partition("mbarrier.init")
+        assert init and re.search(r"bar\.sync\s+0\s*;", retirements.rsplit("mbarrier.inval", 1)[-1])
+        assert "mbarrier.inval" not in remainder
+    else:
+        assert "mbarrier.inval" not in ptx
+
+    # Only one warp subset executes each counted barrier. The aligned alias
+    # would require all live warps in the CTA to execute the same instruction.
+    for barrier in (kernel.compute_sync_barrier, kernel.tmem_alloc_barrier, kernel.dk_row_barrier):
+        args = rf"\s+{barrier.barrier_id},\s*{barrier.num_threads}\s*;"
+        assert re.search(r"barrier(?:\.cta)?\.sync" + args, ptx)
+        assert not re.search(r"(?:bar\.sync|barrier(?:\.cta)?\.sync\.aligned)" + args, ptx)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("s_q,topk", [(7, 128), (17, 128), (97, 128), (97, 896)], ids=["short-grid", "uneven-grid", "multi-wave-grid", "serial-reuse"])
 @torch_fork_set_rng(seed=1703)
-def test_DSA_indexer_backward_deterministic_cuda_graph(s_q):
+def test_DSA_indexer_backward_deterministic_cuda_graph(s_q, topk):
     """Short, uneven, and multi-wave warmed plans with fixed scratch are replay-safe."""
     try:
         from cudnn import DSA
@@ -1311,7 +1365,7 @@ def test_DSA_indexer_backward_deterministic_cuda_graph(s_q):
         pytest.skip("Environment not supported: cudnn[cutedsl] not installed")
     _require_indexer_backward_gpu()
 
-    cfg = dict(b=1, s_q=s_q, s_kv=128, head_dim=128, qhead_per_kv_head=64, topk=128)
+    cfg = dict(b=1, s_q=s_q, s_kv=topk, head_dim=128, qhead_per_kv_head=64, topk=topk)
     index_q, weights, index_k, attn_source, index_score, topk_indices = _allocate(cfg, sm_scale=1.0)
     attn = attn_source.clone()
     d_index_q = torch.empty_like(index_q)
