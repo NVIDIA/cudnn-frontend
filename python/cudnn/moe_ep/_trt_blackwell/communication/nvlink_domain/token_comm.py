@@ -1789,7 +1789,7 @@ class TokenCommNonDeterministic(KernelComponent):
                 # This component's existing rule for FC2 completion per token tile (_validate_configuration:
                 # "token_tile return-ready requires ... atomic_counter"), applied under the ring's name because
                 # the ring asked for that count, not its caller. A static token-back schedule with the local FC2
-                # output in the ring is untested, not shown broken: the wait per token tile and the retire count
+                # output in the ring is untested, with no known failure: the wait per token tile and the retire count
                 # are in the loop both schedules share.
                 raise ValueError(
                     "The ring workspace with standalone_warps requires token_back_schedule_mode atomic_counter: "

@@ -1441,6 +1441,119 @@ before the slot's release.
 
 Not covered: SM107 (the FP8 D256 swap-AB rows are SM100 / SM103 placements), and the CUDA 12 DSL itself.
 
+### SM100 / SM103 FP8 K/V at D64 and D128 over pages below 8 keys (2026-12-25 PT)
+
+Engine 20572 now takes FP8 K/V at D64 and D128, with per-tensor or per-(token, KV head) `descale_k` / `descale_v`,
+over pages of 1, 2 and 4 keys: the load warp's lanes copy each raw tile into the raw slot with 16 B `cp.async` in the layout
+the TMA row boxes write, and the converter warpgroup widens it as before. `test_low_bit_kv_small_pages_keep_the_page16_rows`
+compares decode, multi-token decode, verify-width steps and chunked prefill at pages 1, 2 and 4, under every offered plan
+and CUDA Graph replay, with the page-16 rows byte for byte (D64 and D128, both scale forms). With the gather's swizzle
+removed, its `fp8_tensor-128-1` case fails (a split plan's decode rows differ), so the check sees a wrong raw layout.
+`test_fp8_kv_raw_slots_under_warm_stress` adds D128 at page 2, where the slot refills come from `cp.async`.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1511 passed, 29 skipped |
+| SM103 (GB300, 152 SMs) | cuDNN 9.29 (CI), CuTe DSL 4.9.0 | CI `python/sdpa/frost` L0 lane | `test_fp8_kv_small_pages_keep_the_page16_rows` (since renamed `test_low_bit_kv_small_pages_keep_the_page16_rows`): 12 passed; `test_fp8_kv_raw_slots_under_warm_stress[d128-page2]` passed; lane 9850 passed, 0 failed |
+
+SM90's class and SM107's row on the shared body decline low-bit K/V below 8 keys (`test_low_bit_kv_small_pages_off_sm100_get_no_plan`,
+its FP8 cases run on H100 NVL: 3 passed).
+
+Not covered: E5M2 K/V (tested with E4M3). D256 per-(token, KV head) scales over pages below 8 keys: see below.
+
+### SM100 / SM103 NVFP4 K/V at D64 and D128 over pages below 8 keys (2026-12-25 PT)
+
+Engine 20572 extends the raw-slot gather above to NVFP4 K/V at D64 and D128 over pages of 1, 2 and 4 keys; the E4M3
+block scales stage per key from the block table, and V's scales take the 4-token swizzled layout at page 4.
+`test_low_bit_kv_small_pages_keep_the_page16_rows` (the FP8 test above, now with an `nvfp4` K/V axis) compares the same
+phases, plans and CUDA Graph replay with the page-16 rows byte for byte. With the gather's swizzle removed, its
+`nvfp4-128-1` case fails, so the check sees a wrong raw layout.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1514 passed, 35 skipped |
+| SM100 (148 SMs) | same | `pytest -n 4 -m "L0 or L1 or L2" sdpa/frost/test_split_kv_heuristic.py` (after the split test's facts gained their K/V dtype) | 581 passed, 3 skipped |
+| H100 NVL | same | `pytest -m L0 sdpa/frost/test_sdpa_fwd_bi.py -k "small_pages_off_sm100 or low_bit_kv_small_pages_keep"` | 6 passed (FP8 and NVFP4 declined), 18 skipped |
+
+Not covered: SM103 and SM107 hardware (SM107 declines low-bit K/V over pages below 8 keys), D256 NVFP4 over pages below 8 keys
+(declined).
+
+### SM100 / SM103 per-(token, KV head) FP8 scales on the D256 swap-AB decode placement (2026-12-25 PT)
+
+Engine 20573 now takes FP32 per-(token, KV head) `descale_k` / `descale_v` over FP8 K/V at D256, at every page size it
+serves (1, 2, 4 and at least 8 keys). Each softmax lane owns one key row, so it loads that key's two scales from the
+block table before the S tile lands (zero on a page past the request's last page or before the window's first page),
+scales the score before the mask and maximum, and multiplies its probability by the V scale for the PV operand (`+0` for a masked key), the
+arithmetic engine 20574 runs. No shared-memory stage is added: the scales go from global memory to registers.
+`test_fp8_kv_d256_small_pages_keep_the_page16_rows` and `test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile` (since renamed
+`test_low_bit_kv_d256_*`) gain an `fp8_token_head` axis: decode and multi-token decode at pages 1, 2 and 4 store the page-16 rows byte for byte under every
+plan and CUDA Graph replay, and the 32-row tile at pages 16 and 2 stores the dense prefill's rows under its fused, split
+and walked plans. A script over pages 1, 2, 4 and 16 (decode, four-token and eight-token steps) found every swap-AB plan
+equal to the dense prefill's rows (87 plans), with the page-16 swap-AB and lookahead plans storing the same bytes. With the
+K-scale multiply or the V-scale operand removed from the kernel, 18 of its plans fail each.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1519 passed, 35 skipped |
+
+Not covered: SM103 and SM107 hardware (SM107's row on the shared body declines per-(token, KV head) scales at D256),
+E5M2 K/V (tested with E4M3). D256 NVFP4 on the swap-AB placement: next section.
+
+### SM100 / SM103 NVFP4 K/V on the D256 swap-AB decode placement (2026-12-25 PT)
+
+Engine 20573 now takes NVFP4 K/V (FP4_E2M1 with E4M3 block scales and per-tensor `descale_k` / `descale_v`, both required, 1.0 when unused) at D256,
+at every page size it serves (1, 2, 4 and at least 8 keys). Each raw half slot holds the half's packed bytes (8 KiB) and,
+staged beside them by the same fill with 16 B `cp.async` copies (zero for a key on a page past the request or before the
+window), its block-scale rows in the cache's layout (V's linear or `token_swizzle_4`); the converter warps multiply each
+value by its block's scale exactly, so the widened tiles, and the rows, are engine 20574's.
+`test_low_bit_kv_d256_small_pages_keep_the_page16_rows` (renamed from `test_fp8_kv_d256_small_pages_keep_the_page16_rows`)
+and `test_low_bit_kv_d256_packed_mtp_fills_the_32_row_tile` (renamed from `test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile`)
+gain an `nvfp4` axis: decode and multi-token decode at pages 1, 2 and 4 (V scales swizzled at page 4) store the page-16
+rows byte for byte under every plan and CUDA Graph replay, and the 32-row tile at pages 16 and 2 stores the dense
+prefill's rows under its fused, split and walked plans. `test_low_bit_kv_swap_raw_slots_under_warm_stress` (renamed from
+`test_fp8_kv_swap_raw_slots_under_warm_stress`) adds NVFP4 on the fused 16-row tile at page 64 (TMA fills) and the walked
+32-row tile at page 2 (`cp.async` fills), against the half rows over the dequantized K/V. A script over pages 1, 2, 4 and
+16 (decode, four-token and eight-token steps; both V scale layouts at pages 4 and 16) found every swap-AB plan equal to
+the dense prefill's rows (108 plans). Each of three kernel changes fails every swap-AB plan it reaches while the lookahead
+plans keep their rows: K's second block taking the first block's scale (36 of 36 at page 16), V's groups dropping their
+subtile's block offset (36 of 36), and the small-page copy skipping the scale rows (18 of 18 at page 2).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1526 passed, 35 skipped |
+
+Block-scale rows that are not 16-byte aligned are stored byte by byte instead of copied; every warp that copies a half
+(the TMA warp, and the copy warps at pages below 8 keys) syncs its lanes and then arrives on the slot's full barrier
+itself, which releases those stores to the converter warps. `test_nvfp4_kv_swap_unaligned_block_scales` starts K's or
+V's scale pool one byte into its allocation, at pages 2 and 16, and every swap-AB plan stores the aligned pool's O and
+Stats bytes over three launches of a decode across every SM (4 passed). Adding 8 to each byte-stored scale fails it at
+page 2 for K and V. With the stores unreleased the test still passed on the SM100 part above (the race did not
+show), so the release rests on the PTX ordering rules, not on that test.
+
+Not covered: SM103 and SM107 hardware (SM107's row on the shared body declines low-bit K/V at D256).
+
+### SM100 / SM103 D256 pages of 1, 2 and 4 keys on the lookahead pair (2026-12-25 PT)
+
+Engine 20574 now takes paged K/V over pages of 1, 2 and 4 keys at D256: each page loads as its own TMA box, so prefill,
+chunked prefill and verify-width steps over such pools run the class at D256 (before, only decode and multi-token
+decode did, on engine 20573). FP16 / BF16 K/V take every such page. Low-bit K/V land in the raw tile at 64 (FP8) or 32
+(NVFP4) bytes per key and box column, and a box's shared-memory destination must be 128-byte aligned, so FP8 takes
+pages of 2 and 4 keys and NVFP4 pages of 4; the placement declines FP8 at page 1 and NVFP4 at pages 1 and 2 by name.
+`test_small_pages_keep_the_page16_rows` adds verify-width and chunked-prefill phases at D256 (page-16 bytes under
+every plan and CUDA Graph replay); `test_small_pages_skip_pages_before_the_window_sweep` adds a D256 verify-width phase
+over NaN pages before a 200-key window; `test_low_bit_kv_d256_small_pages_keep_the_page16_rows` adds chunked prefill on
+the lookahead pair where its boxes fit and checks the declined cells get no plan. Two mutations, live only below 8-key
+pages, fail them: reading each box's page from the next key's slot (page 1), and loading the page before the window
+(pages 1, 2 and 4).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py sdpa/frost/test_sdpa_fwd_decode_d256_sm107.py sdpa/frost/test_sdpa_fp8_sm107.py` | 1816 passed, 2827 skipped |
+| SM100 (148 SMs) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "(test_small_pages_keep_the_page16_rows and 256) or test_small_pages_skip_pages_before_the_window_sweep or test_low_bit_kv_d256_small_pages_keep_the_page16_rows or test_nvfp4_kv_swap_unaligned_block_scales"` | 21 passed, 1 skipped |
+
+Not covered: SM103 hardware (the same kernel, cc 10.3), SM107 (its row on the shared body keeps pages of at least 8
+keys), and FP8 K/V at page 1 and NVFP4 K/V at pages 1 and 2 on the lookahead pair (declined).
+
 ### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
 
 `sdpa/frost/test_sdpa_fwd_bi.py` runs its FP8 K/V cells on engine 20571's 64 x 64 three-warpgroup placement: E4M3 and
@@ -13013,6 +13126,81 @@ An SM100 functional part (148 SMs, cuDNN 9.27.0) gave 24 passed and 9 golden
 skips, because no baseline exists for that runtime. SM103 is unverified.
 `warm_stress` is not run; the existing simplified sparse attention suite
 does not use it either, and these kernels are unchanged.
+
+### Hq32 on the fixed-chunk kernel — 2026-12-26
+
+On SM100 and SM103, Hq32 now runs `sparse_attention_bi_selected` (other
+devices, SM107 included, keep the previous kernel): each row is reduced in fixed
+512-key chunks folded in chunk order, on one CTA per row range (walk) or
+one CTA per chunk plus a fixup kernel (split), chosen by batch size. The
+summation order differs from the previous one-CTA kernel, so the three Hq32
+goldens changed; Hq16 and Hq96 are untouched.
+
+- The new Hq32 records were taken on the same runtime as the committed set
+  (directory `6be875a1049be7e8`: B200 1000 W, 148 SMs, driver 580.178.04,
+  PyTorch 2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0) in a fresh directory,
+  in a run where all 35 selected-forward cases passed, the FP32 reference
+  included.
+- Against the committed files: inputs identical for all nine routes; output
+  and LSE byte-identical for the six Hq16 and Hq96 routes; output and LSE
+  differ for the three Hq32 routes, which were replaced.
+- The scheduling-boundary test gains `h32-k2048`: its 2 × SMs + 1 rows run
+  walk and each single row runs split, and the rows match byte for byte.
+- SM100 functional part (148 SMs, cuDNN 9.27.0): 27 passed, 9 golden skips
+  (no baseline for that runtime). SM103 is unverified.
+- The exponent then changed from ex2(fma(S, c, -rn(max S * c))) to
+  ex2(rn(rn(S - max S) * c)), so the max slot weighs exactly 1. With one live
+  key and scaled logits near 7e9, the old form returned LSE -inf. Re-recorded
+  on the same runtime in a fresh directory, in a run where all 46
+  selected-forward cases passed, the FP32 reference included: inputs and
+  outputs identical for all nine routes; the LSE differs for Hq32 top-k 512
+  and 2048, which were replaced. Hq32 top-k 1024 is byte-identical.
+- The fold then kept chunk maxes unscaled and scales only their difference,
+  ex2(rn(rn(m_c - top) * c)): two chunk maxes 64 apart near 2^30 had weighed
+  0.5 instead of 0.982. Re-recorded the same way (52 of 52 selected-forward
+  cases passed): inputs identical for all nine routes; output and LSE differ
+  for Hq32 top-k 1024 and 2048 (more than one chunk), which were replaced.
+  Hq32 top-k 512 (one chunk) is byte-identical.
+
+### SM107 — 2026-12-25
+
+One Rubin GPU (cc 10.7, 216 SMs, 2300 W), PyTorch 2.14.1+cu130, cuDNN
+9.27.0, CuTe DSL 4.8.0, ran the whole `simplified_sparse_attention` L0
+directory without goldens for this runtime:
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest simplified_sparse_attention -m L0 -q -rfs
+```
+
+- Selected-key forward: replay and every batch change pass on all 9 routes,
+  the scheduling boundary (433 rows) passes on its 3 routes (Hq16/top-k 2048,
+  Hq32/top-k 512, Hq96/top-k 2048), and the FP32 reference passes. The 9
+  goldens skip because this runtime has none.
+- Training forward and backward: the first runs reported byte differences in
+  the classes SM103 already lists in `conftest.py` (indexer loss,
+  `saved_dq_idx`, `dk`; issues #3436 and #3524), and the failing set changed
+  from run to run. `conftest.py` lists the union of the names that failed
+  across the runs. Those tests still run: a byte-difference assertion becomes
+  an expected failure, while a reference mismatch, a non-finite result or a
+  launch failure still fails. Every other training case is checked, including
+  the PyTorch (`use_kf=False`) replay. The one forward-replay difference seen,
+  a 1-byte loss in `test_replay[bf16-h32-tail-fprop-cutedsl]`, is the case
+  SM103 already accepts by message, and SM107 shares that rule. No goldens
+  exist for this runtime, so only replay and batch invariance are checked.
+  These results match the SM107 column of the support page: forward replay
+  holds, batch invariance does not, and the backward is not guaranteed.
+- With that list, three consecutive passes in one job: 236, 237 and 236
+  passed, 21 skipped, 22, 21 and 22 expected failures, 0 failed. Every
+  expected failure was a byte difference on a listed name.
+- The CI lane for cc 10.7 (VR NVL72, cuDNN 9.29, CuTe DSL 4.9.0) reported
+  four more 1-byte loss differences on training forward cases that SM100 or
+  SM103 already list: `test_replay[bf16-h96-split-fprop-cutedsl]`,
+  `test_batch_invariance[bf16-h16-tiny-fprop-torch]`,
+  `test_batch_invariance[bf16-h32-tail-fprop-torch]` and
+  `test_batch_invariance[h16-k512-bf16-fprop]`. They join the list, which is
+  now 28 names.
+- The JAX entry points stay SM100 and SM103 only, so the JAX suites skip on
+  cc 10.7 (`supported_jax_gpu`).
 
 ## Simplified sparse attention JAX — 2026-11-09
 
