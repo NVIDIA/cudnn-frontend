@@ -84,7 +84,14 @@ def read_fixture(path):
     A shard whose cell count is not its head's ``cells`` (truncated or hand-edited) is refused."""
     if not os.path.isdir(path):
         with gzip.open(path, "rt") as fh:
-            return json.load(fh)
+            data = json.load(fh)
+        rows = defaultdict(int)
+        for cell in data["cells"]:
+            rows[cell.get("study")] += 1
+        off = {k: (v.get("cells"), rows[k]) for k, v in data["meta"].get("studies", {}).items() if v.get("cells") != rows[k]}
+        if off:
+            raise ValueError(f"{path}: study heads that do not count their cells: {off}")
+        return data
     meta, cells = {"studies": {}}, []
     for name in sorted(n for n in os.listdir(path) if n.endswith(".jsonl")):
         with open(os.path.join(path, name)) as fh:
@@ -380,7 +387,15 @@ def test_shard_writer_touches_only_its_own_shards(tmp_path):
     assert (tmp_path / "old_study.jsonl").exists()
     builder.write_shards(small, str(tmp_path))
     assert sorted(os.listdir(tmp_path)) == ["a100.jsonl"], "a stale shard of the writer's own stays"
-    for name, text in (("cap_x.jsonl", '{"key": 1, "facts": {}}\n'), ("holdout.json", "{}"), ("gb200.jsonl", '{"key": 2}\n')):
+    cell_line = json.dumps(dict(small["cells"][0], board="gb200")) + "\n"
+    foreign = (
+        ("cap_x.jsonl", '{"key": 1, "facts": {}}\n'),
+        ("holdout.json", "{}"),
+        ("gb200.jsonl", '{"key": 2}\n'),
+        ("gb200.jsonl", cell_line),  # a capture whose first line is a cell, not a head
+        ("study_replay.jsonl", '{"key": 3}\n'),
+    )
+    for name, text in foreign:
         (tmp_path / name).write_text(text)
         before = {p.name: p.read_text() for p in tmp_path.iterdir()}
         with pytest.raises(SystemExit, match="not fixture shards"):
@@ -391,6 +406,12 @@ def test_shard_writer_touches_only_its_own_shards(tmp_path):
     empty.mkdir()
     with pytest.raises(SystemExit, match="no fixture cells"):
         builder.shard(str(empty), str(tmp_path))
+    miscounted = tmp_path / "private.json.gz"
+    with gzip.open(miscounted, "wt") as fh:
+        json.dump({"meta": {"studies": {"old_study": {"sm": 108, "cells": 2}}}, "cells": [dict(small["cells"][0], board="study", study="old_study")]}, fh)
+    with pytest.raises(ValueError, match="do not count their cells"):
+        read_fixture(str(miscounted))
+    miscounted.unlink()
     assert sorted(os.listdir(tmp_path)) == ["a100.jsonl", "empty"] and (tmp_path / "a100.jsonl").read_text() == builder.shard_files(small)["a100.jsonl"]
 
 

@@ -666,23 +666,27 @@ def shard_files(data) -> dict:
     return files
 
 
+_HEAD_KEYS = {"board", "study", "cc", "sm", "cells"}
+
+
+def _is_shard(path, name) -> bool:
+    """Whether ``path`` is a shard this writer wrote: the replay shard holds only commit strings; any other is
+    ``<name>.jsonl`` whose first line is a head (only head keys, one of ``board`` / ``study`` naming ``name``), not a cell."""
+    try:
+        with open(path) as fh:
+            if name == REPLAY_SHARD:
+                return all(isinstance(json.loads(line), str) for line in fh if line.strip())
+            head = json.loads(fh.readline())
+    except (OSError, ValueError):
+        return False
+    if not (name.endswith(".jsonl") and isinstance(head, dict) and set(head) <= _HEAD_KEYS and "cells" in head):
+        return False
+    return ("board" in head) != ("study" in head) and f"{head.get('board') or head.get('study')}.jsonl" == name
+
+
 def _owned(out_dir) -> list:
-    """Entries of ``out_dir`` that are not shards this writer wrote (a shard: ``<name>.jsonl`` whose first line is the head
-    of board or study ``name``, or the replay shard)."""
-    foreign = []
-    for name in sorted(os.listdir(out_dir)):
-        path = os.path.join(out_dir, name)
-        if name == REPLAY_SHARD and os.path.isfile(path):
-            continue
-        try:
-            with open(path) as fh:
-                head = json.loads(fh.readline())
-            ok = name.endswith(".jsonl") and isinstance(head, dict) and f"{head.get('board') or head.get('study')}.jsonl" == name
-        except (OSError, ValueError):
-            ok = False
-        if not ok:
-            foreign.append(name)
-    return foreign
+    """Entries of ``out_dir`` that are not shards this writer wrote (``_is_shard``)."""
+    return [name for name in sorted(os.listdir(out_dir)) if not _is_shard(os.path.join(out_dir, name), name)]
 
 
 def write_shards(data, out_dir):
