@@ -17726,8 +17726,9 @@ FP16/E5M2 D64 paged Q1, BF16/E5M2 D128 paged Q192, FP16/E4M3 D64 dense Q192; pag
   reference passed.
 - Warm stress (`test_fp8_kv_warm_stress`, dense and paged D128 Q64, 216 CTAs, ten
   refills of the raw FP8 K/V ring per launch): 0 wrong of 512 warm and 0 of 512
-  poisoned launches each, but the positive control ring does not compile for sm_80,
-  so both cases skip on both parts; warm-stress qualification is unverified.
+  poisoned launches each, but the positive control ring needs SM90 or newer (it refills
+  with a bulk copy), so both cases skip on both parts; warm-stress qualification is
+  unverified.
 - `test_sdpa_sm80_frontend_integration.py -k fp8 -m "L0 or L1"` checks O and Stats
   bytes against the same plan over K/V widened to the Q dtype (bitwise), for every
   dtype pair, D64/D128, dense and paged, Q1 and Q192, and the descale semantics.
