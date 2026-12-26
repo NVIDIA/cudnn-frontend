@@ -338,7 +338,8 @@ def _bi_plans(**kw):
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
     offered = {name: family.engine_id + slot.slot for name, slot in family.slots.items()}
     names = {engine_id: name for name, engine_id in offered.items()}
-    facts = dict(s_q=1, s_kv=9600, h_kv=4, dtype=data_type.BFLOAT16, causal=True, bottom_right=True, has_paged_kv=True, page_size=128)
+    facts = dict(s_q=1, s_kv=9600, h_kv=4, dtype=data_type.BFLOAT16, kv_dtype=data_type.BFLOAT16, causal=True, bottom_right=True)
+    facts.update(has_paged_kv=True, page_size=128)
     facts.update(padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS)
     facts.update(kw)
     return [(names[p.engine_id], p.knobs) for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)]
@@ -746,8 +747,9 @@ def test_bi_swap_persistent_walk_pin_needs_a_split_launch(s_kv, admitted):
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("d", [64, 128, 256])
 def test_bi_swap_split_leads_a_gathered_decode_past_half_the_sms(device_cc, d):
-    """Over gathered pages a D64 / D128 swap-AB decode grid past half the SMs leads split once the cache spans enough
-    chunks and the grid is not too large; a TMA-loaded page, a short cache, a large grid or D256 keeps the fused lead."""
+    """Over gathered pages a D64 / D128 swap-AB decode grid past half the SMs puts split first in the swap-AB row's order
+    once the cache spans enough chunks and the grid is not too large; a TMA-loaded page, a short cache, a large grid or
+    D256 keeps fused first. Over gathered pages the quad row leads the step at D64, the swap-AB row at D128 and D256."""
     from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
     from cudnn.sdpa.fwd.heuristics import BI_GATHER_SPLIT_MAX_UNITS
 
@@ -759,8 +761,10 @@ def test_bi_swap_split_leads_a_gathered_decode_past_half_the_sms(device_cc, d):
     def lead(**kw):
         # The fused / one-chunk-per-CTA order; the persistent walk's lead is test_bi_swap_persistent_walk_placement's.
         plans = [(name, k) for name, k in _bi_plans(**{**common, **kw}) if k.kv_chunk_split != 2]
-        assert plans and (plans[0][0] == "sdpa_fwd_sm100_bi_swap" or kw["page_size"] not in BI_GATHER_PAGES), plans[:2]
-        return bool(plans[0][1].kv_chunk_split)
+        swap = [k for name, k in plans if name == "sdpa_fwd_sm100_bi_swap"]
+        step_lead = "sdpa_fwd_sm100_bi_quad" if d == 64 else "sdpa_fwd_sm100_bi_swap"
+        assert swap and (plans[0][0] == step_lead or kw["page_size"] not in BI_GATHER_PAGES), plans[:2]
+        return bool(swap[0].kv_chunk_split)
 
     for page in BI_GATHER_PAGES:
         assert lead(b=b, s_kv=32768, page_size=page) == (d <= 128), page
@@ -2385,7 +2389,7 @@ def _bf16_facts(cc, sm, b, hq, hkv, s_q, s_kv, dqk, dv, window=None, sink=False,
 
     band = s_q > 1 or window is not None
     return SdpaGraphFacts(
-        b=b, h_q=hq, h_kv=hkv, s_q=s_q, s_kv=s_kv, d_qk=dqk, d_v=dv, dtype=cudnn.data_type.BFLOAT16, causal=band, bottom_right=band,
+        b=b, h_q=hq, h_kv=hkv, s_q=s_q, s_kv=s_kv, d_qk=dqk, d_v=dv, dtype=cudnn.data_type.BFLOAT16, kv_dtype=cudnn.data_type.BFLOAT16, causal=band, bottom_right=band,
         window_left=window, has_sink=sink, has_paged_kv=paged, page_size=64 if paged else 0, padded=paged, device_cc=cc, device_sm_count=sm,
         q_t=tensor((b, hq, s_q, dqk)), o_t=tensor((b, hq, s_q, dv)),
         k_t=tensor((1, hkv, 64, dqk) if paged else (b, hkv, s_kv, dqk)), v_t=tensor((1, hkv, 64, dv) if paged else (b, hkv, s_kv, dv)),

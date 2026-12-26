@@ -460,7 +460,7 @@ def test_sm90_fp8_adapter_declines_outside_its_class(kw):
         _adapter(**kw).check_support()
 
 
-# The FP8 decode body (sdpa_fwd_sm90_decode_fp8): dense Q of at most 64 rows per KV head, dense or paged K/V, split-KV.
+# The FP8 decode body (sdpa_fwd_sm90_decode_fp8): dense Q of at most 128 rows per KV head, dense or paged K/V, split-KV.
 _DECODE = "sdpa_fwd_sm90_decode_fp8"
 
 
@@ -492,11 +492,22 @@ def _check_sequences(bufs, mask, lens_q, lens_kv, output_dtype):
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize(
     "sq,heads,mask,split_kv",
-    [(1, (32, 8), "none", 1), (4, (16, 16), "bottom_right", 1), (1, (8, 1), "none", 4), (2, (32, 8), "bottom_right", 3), (3, (40, 8), "top_left", 2)],
+    [
+        (1, (32, 8), "none", 1),
+        (4, (16, 16), "bottom_right", 1),
+        (1, (8, 1), "none", 4),
+        (2, (32, 8), "bottom_right", 3),
+        (3, (40, 8), "top_left", 2),
+        (8, (20, 2), "bottom_right", 1),
+        (8, (32, 2), "top_left", 3),
+        (6, (24, 2), "bottom_right", 2),
+    ],
 )
 def test_sm90_fp8_decode_matches_reference(sq, heads, mask, split_kv, dtype, output_dtype):
-    """FP8 Q/K/V on the decode body, unsplit and split, MHA, MQA and groups of 4, 5 and 8, multi-token causal (top-left
-    leaves the last split empty): O, Stats and Amax_O match the FP32 reference over a KV length off the 128-key tile."""
+    """FP8 Q/K/V on the decode body, unsplit and split, MHA, MQA and groups of 4, 5, 8, 10 and 16, multi-token causal
+    (top-left leaves the last split empty), and 72, 80 and 128 rows per KV head in two row chunks (at 72, 40-row chunks split
+    a token's heads and leave dead rows in the second): O, Stats and Amax_O match the FP32 reference over a KV length off the
+    128-key tile."""
     g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=2, sq=sq, skv=1000, heads=heads, dtype=dtype, output_dtype=output_dtype, sdpa_kwargs=_CAUSAL[mask])
     g.execute(vp, ws)
     torch.cuda.synchronize()
@@ -533,21 +544,22 @@ def test_sm90_fp8_decode_paged_matches_reference(page_size, split_kv, output_dty
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("sq,heads", [(1, (8, 8)), (1, (24, 8)), (3, (40, 8))])
-def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads):
-    """The default heuristic plans include the decode body for MHA and for groups that do not divide its 64-row N axis
-    (the body packs the whole group), and the plan they lead with matches the reference."""
-    g, vp, ws, bufs, _ = harness._case(arch="sm90", b=2, sq=sq, skv=700, heads=heads, sdpa_kwargs=_CAUSAL["bottom_right"])
+@pytest.mark.parametrize("sq,heads,skv", [(1, (8, 8), 700), (1, (24, 8), 700), (3, (40, 8), 700), (1, (96, 1), 4096)])
+def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads, skv):
+    """The default heuristic plans include the decode body for MHA, for groups that do not divide its 64-row N axis (the
+    body packs the whole group) and for a group wider than one 64-row chunk, and the plan they lead with matches the
+    reference."""
+    g, vp, ws, bufs, _ = harness._case(arch="sm90", b=2, sq=sq, skv=skv, heads=heads, sdpa_kwargs=_CAUSAL["bottom_right"])
     assert any(g.get_plan_name_at_index(i).startswith(_DECODE) for i in range(len(g.plans)))
     g.execute(vp, ws)
     torch.cuda.synchronize()
     _check(bufs, "bottom_right")
 
 
-def _constant_decode(*, q, k, v, split_kv=1, output_dtype=torch.bfloat16, skv=128, **scales):
+def _constant_decode(*, q, k, v, split_kv=1, output_dtype=torch.bfloat16, skv=128, sq=1, **scales):
     """A one-head decode graph at attn_scale 1 whose Q / K / V are the given constants (E5M2) and whose device scales
     are 1 unless given; returns the executed buffers."""
-    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=1, sq=1, skv=skv, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=output_dtype, attn_scale=1.0)
+    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=1, sq=sq, skv=skv, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=output_dtype, attn_scale=1.0)
     for name, value in (("q", q), ("k", k), ("v", v)):
         bufs[name].copy_(torch.full(bufs[name].shape, value, device="cuda").to(torch.float8_e5m2))
     for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o"):
@@ -598,18 +610,19 @@ def test_sm90_fp8_decode_underflowing_score_scale(split_kv):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("split_kv", [1, 2])
-def test_sm90_fp8_decode_split_weights_keep_the_key_count_at_large_logits(split_kv):
-    """Q = K = 4096 makes every logit 2^31; V is 1 on keys 0..127 and -128 on key 128, so uniform attention gives O = Amax_O = 0.
-    Split 2 puts 128 keys in one split and 1 in the other: their weights must stay 128 : 1 although the scaled maximum's FP32
-    spacing (256) swallows log(128)."""
+@pytest.mark.parametrize("qk,descale_qk", [(4096.0, 1.0), (6144.0, 1024.0)])
+def test_sm90_fp8_decode_split_weights_keep_the_key_count_at_large_logits(split_kv, qk, descale_qk):
+    """Q = K = 4096 makes every logit 2^31 (and 6144 with descales of 1024 about 2^52); V is 1 on keys 0..127 and -128 on key 128,
+    so uniform attention gives O = Amax_O = 0. Split 2 puts 128 keys in one split and 1 in the other: their weights must stay
+    128 : 1 although the scaled maximum's FP32 spacing (256, and 2^29) swallows log(128)."""
     g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=1, sq=1, skv=129, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=torch.bfloat16, attn_scale=1.0)
     for name in ("q", "k"):
-        bufs[name].copy_(torch.full(bufs[name].shape, 4096.0, device="cuda").to(torch.float8_e5m2))
+        bufs[name].copy_(torch.full(bufs[name].shape, qk, device="cuda").to(torch.float8_e5m2))
     v = torch.ones(bufs["v"].shape, device="cuda")
     v[:, :, 128] = -128.0
     bufs["v"].copy_(v.to(torch.float8_e5m2))
     for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o"):
-        bufs[name].fill_(1.0)
+        bufs[name].fill_(descale_qk if name in ("descale_q", "descale_k") else 1.0)
     g.execute(vp, ws)
     torch.cuda.synchronize()
     assert torch.equal(bufs["o"].float(), torch.zeros_like(bufs["o"].float())), bufs["o"].flatten()[:4]
@@ -641,6 +654,43 @@ def test_sm90_fp8_decode_split_weights_centre_on_the_heaviest_split(split_kv, sk
     want = bufs["q"].shape[-1] * 6144.0 * k + math.log(skv)
     spacing = 2.0 ** (math.floor(math.log2(abs(want))) - 23)
     assert (bufs["lse"].double() - want).abs().max().item() <= 2 * spacing, (bufs["lse"].flatten()[:4], want)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv,skv,sq", [(1, 2048, 1), (16, 2048, 1), (32, 4096, 1), (32, 4096, 3)])
+def test_sm90_fp8_decode_split_gain_follows_the_fold(split_kv, skv, sq):
+    """descale_v = 2^124 with scale_o = 2^-124 over equal splits: O = 1 and Amax_O = 2^124, although 16 gained partials
+    would sum to 2^128 before the divide.  The splits reach the combine's lean (16), decode (32, one query row) and
+    serial (32, three rows) forms."""
+    bufs = _constant_decode(q=0.0, k=0.0, v=1.0, split_kv=split_kv, skv=skv, sq=sq, descale_v=2.0**124, scale_o=2.0**-124)
+    assert torch.equal(bufs["o"].float(), torch.ones_like(bufs["o"].float())), bufs["o"].flatten()[:4]
+    assert bufs["amax_o"].item() == 2.0**124
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv,sq", [(1, 1), (2, 1), (32, 1), (32, 3)])
+def test_sm90_fp8_decode_light_split_survives_a_large_gain(split_kv, sq):
+    """Logits of -125 ln 2 on the first 4096 of 8192 keys and 0 on the rest, V = 2^-14 on key 0 only, descale_v = 2^124 and
+    scale_o = 2^27: O = 1 and Amax_O = 2^-27 as unsplit, although the first split's weight (2^-125) times its partial
+    (2^-26 at two splits) underflows FP32 before the gain.  The splits reach the combine's lean (2), decode (32, one
+    query row) and serial (32, three rows) forms."""
+    g, vp, ws, bufs, _ = _decode_case(
+        split_kv=split_kv, b=1, sq=sq, skv=8192, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=torch.bfloat16, attn_scale=125 * math.log(2)
+    )
+    q = torch.zeros(bufs["q"].shape, device="cuda")
+    q[..., 0] = 1.0
+    k = torch.zeros(bufs["k"].shape, device="cuda")
+    k[:, :, :4096, 0] = -1.0
+    v = torch.zeros(bufs["v"].shape, device="cuda")
+    v[:, :, 0] = 2.0**-14
+    for name, value in (("q", q), ("k", k), ("v", v)):
+        bufs[name].copy_(value.to(torch.float8_e5m2))
+    for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o"):
+        bufs[name].fill_({"descale_v": 2.0**124, "scale_o": 2.0**27}.get(name, 1.0))
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    assert torch.equal(bufs["o"].float(), torch.ones_like(bufs["o"].float())), bufs["o"].flatten()[:4]
+    assert bufs["amax_o"].item() == pytest.approx(2.0**-27, rel=1e-3)
 
 
 @pytest.mark.L0
@@ -678,28 +728,37 @@ def test_sm90_fp8_decode_tile_range_at_the_int32_capacity(n_split):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("entry", [dict(quantized=False), dict(quantized=True, has_amax=True, has_scale_o=True, dtype_o="e4m3", has_sink=True)])
-def test_split_combine_takes_two_stats_planes_on_the_quantized_sink_free_entry_only(entry):
-    """The (max, log-sum) slab is read by the quantized sink-free entry, whose launch is always the module's own forms; every
+def test_split_combine_takes_the_raw_max_slab_on_the_quantized_sink_free_entry_only(entry):
+    """The raw-max Stats slab is read by the quantized sink-free entry, whose launch is always the module's own forms; every
     other entry (the half ones that name the decode-grid, lean-walk or chain-walk forms, and the sink entries) refuses it."""
     from cudnn.sdpa.fwd.kernels.sm100 import split_combine
 
     with pytest.raises(ValueError, match="lse_planes"):
-        split_combine.compile_ptr(**entry, lse_planes=2)
+        split_combine.compile_ptr(**entry, lse_planes=split_combine.RAW_STATS_PLANES)
 
 
 @pytest.mark.L0
 def test_sm90_fp8_decode_declines_too_many_query_rows():
-    """Sixteen query heads per KV head over five tokens are 80 rows, past the body's 64-row N axis."""
-    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="64 query rows"):
-        _decode_case(b=1, sq=5, skv=256, heads=(16, 1))
+    """Sixteen query heads per KV head over nine tokens are 144 rows, past the body's two 64-row chunks."""
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="128 query rows"):
+        _decode_case(b=1, sq=9, skv=256, heads=(16, 1))
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("split_kv,output_dtype", [(1, torch.float8_e4m3fn), (3, torch.bfloat16)])
-def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype):
-    """Two executes over fresh outputs write the same O, Stats and Amax_O bytes, split partials included."""
+def test_sm90_fp8_decode_declines_a_grid_past_65535_head_chunks():
+    """32768 MHA heads over 65 tokens are two row chunks per head: 65536 CTAs on grid y, one past CUDA's limit."""
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="grid y"):
+        _decode_case(b=1, sq=65, skv=8, heads=(32768, 32768))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "split_kv,output_dtype,heads,sq", [(1, torch.float8_e4m3fn, (32, 8), 2), (3, torch.bfloat16, (32, 8), 2), (2, torch.float8_e4m3fn, (20, 2), 8)]
+)
+def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype, heads, sq):
+    """Two executes over fresh outputs write the same O, Stats and Amax_O bytes, split partials and two row chunks included."""
     g, vp, ws, bufs, tensors = _decode_case(
-        split_kv=split_kv, b=3, sq=2, skv=2000, heads=(32, 8), output_dtype=output_dtype, sdpa_kwargs=_CAUSAL["bottom_right"]
+        split_kv=split_kv, b=3, sq=sq, skv=2000, heads=heads, output_dtype=output_dtype, sdpa_kwargs=_CAUSAL["bottom_right"]
     )
     g.execute(vp, ws)
     torch.cuda.synchronize()
@@ -715,11 +774,11 @@ def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("split_kv,page_size", [(1, 0), (4, 32)])
-def test_sm90_fp8_decode_batch_invariance(split_kv, page_size):
+@pytest.mark.parametrize("split_kv,page_size,heads,sq", [(1, 0, (16, 2), 3), (4, 32, (16, 2), 3), (2, 16, (20, 2), 8)])
+def test_sm90_fp8_decode_batch_invariance(split_kv, page_size, heads, sq):
     """At a fixed split, a sequence's O and Stats bytes are the same planned alone and placed first, middle and last in a
-    larger batch (each CTA reads one sequence; the split count is the plan's, not the batch's)."""
-    shape = dict(heads=(16, 2), sq=3, skv=1500, output_dtype=torch.float8_e4m3fn, sdpa_kwargs=_CAUSAL["bottom_right"], page_size=page_size)
+    larger batch (each CTA reads one sequence; the split count is the plan's, not the batch's), in one or two row chunks."""
+    shape = dict(heads=heads, sq=sq, skv=1500, output_dtype=torch.float8_e4m3fn, sdpa_kwargs=_CAUSAL["bottom_right"], page_size=page_size)
     g, vp, ws, alone, _ = _decode_case(split_kv=split_kv, b=1, **shape)
     g.execute(vp, ws)
     torch.cuda.synchronize()

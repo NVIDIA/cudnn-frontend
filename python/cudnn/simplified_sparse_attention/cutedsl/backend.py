@@ -242,7 +242,15 @@ def _nvtx_range(name: str):
         torch.cuda.nvtx.range_pop()
 
 
-_SUPPORTED_CAPABILITIES = ((10, 0), (10, 3))
+_SUPPORTED_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
+
+
+def _check_dsl_target(capability: tuple[int, int]) -> None:
+    from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error
+
+    error = cutedsl_arch_requirement_error(capability) or cutedsl_compiler_requirement_error(capability)
+    if error:
+        raise NotImplementedError(error)
 
 
 def _check_qkv_rows(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> None:
@@ -298,8 +306,9 @@ def _validate_inputs(
         raise NotImplementedError("Simplified sparse attention requires all inputs on one CUDA device.")
     if torch.cuda.get_device_capability(query.device) not in _SUPPORTED_CAPABILITIES:
         raise NotImplementedError(
-            "Simplified sparse attention kernels support SM100 and SM103 only; got capability " f"{torch.cuda.get_device_capability(query.device)}."
+            "Simplified sparse attention kernels support SM100, SM103 and SM107 only; got capability " f"{torch.cuda.get_device_capability(query.device)}."
         )
+    _check_dsl_target(torch.cuda.get_device_capability(query.device))
     if torch.cuda.is_current_stream_capturing():
         raise NotImplementedError("Simplified sparse attention is not CUDA-graph safe.")
 
@@ -654,6 +663,7 @@ def reserve_indexer(max_query_len: int, max_key_len: int, topk: int) -> None:
         raise ValueError(f"reserve_indexer requires positive extents, got {max_query_len}, {max_key_len}.")
     if torch.cuda.is_current_stream_capturing():
         raise NotImplementedError("Simplified sparse attention is not CUDA-graph safe.")
+    _check_dsl_target(_capability(torch.device("cuda", torch.cuda.current_device())))
     _kernel_module("indexer_forward_topk").reserve(max_query_len, max_key_len, topk)
 
 
@@ -690,6 +700,32 @@ def _check_no_overlap(writes: dict, reads: dict) -> None:
 
 _selected_compiled: set[tuple[int, int, int]] = set()
 
+# Query-head counts whose selected forward runs the fixed-chunk kernel (sparse_attention_bi_selected): a row's bits are
+# fixed by its own chunks, whatever the grid, so the walk / split choice below is a speed choice only.
+_BI_SELECTED_HEADS = (32,)
+# Other devices keep the per-head kernel until the fixed-chunk kernel is tested there.
+_BI_SELECTED_CAPABILITIES = ((10, 0), (10, 3))
+
+
+def _bi_selected_mode(rows: int, topk: int, device: torch.device) -> str:
+    from cudnn._device import device_info
+
+    module = _kernel_module("sparse_attention_bi_selected")
+    chunks = topk // (module.MT * module._GEOM[32][1])
+    sms = device_info(device.index).sm_count
+    # split pays off only while walk leaves SMs idle and the split grid stays within a few waves
+    return "split" if chunks > 1 and rows < sms and rows * chunks <= 3 * sms else "walk"
+
+
+def _bi_selected_forward(query, key, value, indices, lengths, out, lse, compiled) -> None:
+    module = _kernel_module("sparse_attention_bi_selected")
+    mode = _bi_selected_mode(query.shape[0], indices.shape[1], query.device)
+    if compiled not in _selected_compiled:
+        # compile the other mode too, so a capture at another batch size finds both
+        other = "walk" if mode == "split" else "split"
+        module.run(query[:1], key, value, indices[:1], lengths[:1], torch.empty_like(out[:1]), torch.empty_like(lse[:1]), mode=other)
+    module.run(query, key, value, indices, lengths, out, lse, mode=mode)
+
 
 def selected_forward(
     query: torch.Tensor,
@@ -703,8 +739,9 @@ def selected_forward(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sparse attention over caller-selected key rows; no indexer, no autograd.
 
-    Each row's reduction stays inside one CTA and walks its own selected keys
-    in a fixed order, so a row's output and LSE do not depend on the other rows.
+    Each row's reduction walks its own selected keys in a fixed order (at
+    Hq=32, fixed 512-key chunks folded in chunk order, on one CTA or one CTA
+    per chunk), so a row's output and LSE do not depend on the other rows.
     Every one of the ``topk`` index slots is read, including slots at and past
     ``lengths[r]``; those must still name valid key rows.
     """
@@ -731,7 +768,8 @@ def selected_forward(
     if not query.is_cuda or any(tensor.device != device for tensor in (key, value, indices, lengths)):
         raise NotImplementedError("Simplified sparse attention requires all inputs on one CUDA device.")
     if _capability(device) not in _SUPPORTED_CAPABILITIES:
-        raise NotImplementedError(f"Simplified sparse attention kernels support SM100 and SM103 only; got capability {_capability(device)}.")
+        raise NotImplementedError(f"Simplified sparse attention kernels support SM100, SM103 and SM107 only; got capability {_capability(device)}.")
+    _check_dsl_target(_capability(device))
     if any(tensor.dtype != torch.bfloat16 for tensor in (query, key, value)):
         raise NotImplementedError(f"Simplified sparse attention requires BF16 Q/K/V; got {query.dtype}, {key.dtype}, {value.dtype}.")
     _check_qkv_rows(query, key, value)
@@ -760,6 +798,10 @@ def selected_forward(
         if not bool(((indices >= 0) & (indices < key.shape[0])).all()):
             raise RuntimeError(f"Simplified sparse attention debug check: indices outside [0, {key.shape[0]}).")
 
+    if heads in _BI_SELECTED_HEADS and _capability(device) in _BI_SELECTED_CAPABILITIES:
+        _bi_selected_forward(query, key, value, indices, lengths, out, lse, compiled)
+        _selected_compiled.add(compiled)
+        return out, lse
     entry = _selected_entries.get((heads, topk))
     if entry is None:
         entry = _selected_entries[(heads, topk)] = _attention_forward_entry(query_heads=heads, topk=topk)

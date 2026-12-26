@@ -1988,8 +1988,13 @@ class SdpaFwdDsl(APIBase):
         return bool(getattr(self, "batch_invariant", False)) and self.split_kv > 1
 
     def _stats_planes(self) -> int:
-        """Planes of the split Stats region: 2 for the batch-invariant split's (ms, L) and the SM90 FP8 decode split's (max, log-sum), else 1."""
-        return 2 if self._bi_split() or (getattr(self, "_decode_fp8", False) and self.split_kv > 1) else 1
+        """Planes of the split Stats region: 2 for the batch-invariant split's (ms, L), 4 for the SM90 FP8 decode split's raw-max slab
+        (split_combine.RAW_STATS_PLANES), else 1."""
+        if getattr(self, "_decode_fp8", False) and self.split_kv > 1:
+            from cudnn.sdpa.fwd.kernels.sm100.split_combine import RAW_STATS_PLANES
+
+            return RAW_STATS_PLANES
+        return 2 if self._bi_split() else 1
 
     def _fp32_partial_split(self) -> bool:
         """Whether this launch's partials are fp32.
@@ -6703,7 +6708,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                     not self._fp8
                     or (d_qk, d_v) != (128, 128)
                     or self.thd
-                    or (h_q // h_kv) * s_q > _decode_fp8.MAX_ROWS
+                    or (h_q // h_kv) * s_q > _decode_fp8.MAX_QUERY_ROWS
+                    or _decode_fp8.grid_mismatch(b, h_q, h_kv, s_q) is not None
                     or (self.paged and not _decode_fp8.page_served(self.paged_page_size))
                     or self.has_sink
                     or self.batch_invariant
@@ -6711,8 +6717,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                     or left is not None
                     or right not in (None, 0)
                 ),
-                f"the FP8 decode body outside per-tensor FP8 D128 dense-Q graphs of at most {_decode_fp8.MAX_ROWS} query rows per KV "
-                "head (pages of 8, 16, 32, 64 or a multiple of 128; no sink, bias, sliding window or batch invariance)",
+                f"the FP8 decode body outside per-tensor FP8 D128 dense-Q graphs of at most {_decode_fp8.MAX_QUERY_ROWS} query rows per KV "
+                f"head and at most {_decode_fp8.MAX_GRID_YZ} KV-head row chunks and sequences (pages of 8, 16, 32, 64 or a multiple of "
+                "128; no sink, bias, sliding window or batch invariance)",
             ),
             (
                 self._fp8
