@@ -66,6 +66,7 @@ from cudnn.frost.tile_dsl.constants import (
 from cudnn.sdpa.fwd import config_sm80 as _sm80_config
 from cudnn.sdpa.fwd.config_sm90 import d128_causal_route as _sm90_d128_causal_route, pack_group as sm90_pack_group
 from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
+from cudnn.sdpa.fwd.kernels.sm90.decode_fp8 import contract as _sm90_decode_fp8
 from cudnn.sdpa.fwd.config_sm100 import (
     d256_mxfp8_pair_leg,
     FP8_DUAL_KV_STREAM_MAX_ROWS,
@@ -2820,7 +2821,7 @@ def _pack_gqa_group(caps: Capabilities, facts, tile_m: Optional[int], packed: Op
     if not packed:
         return 1
     g = facts.h_q // facts.h_kv
-    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+    if caps.implementation == _sm90_decode_fp8.NAME:
         return g
     # The launched geometry: the owner's contract, not _requires_divisible's decode-only preference.
     p = pack_gqa_group_size(
@@ -3057,7 +3058,7 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
     ``(False, True)`` when it is only eligible, ``(False,)`` when it is not.
     ``split_kv`` is the set's split (None = some plan): a GATED d256 graph packs
     only on the decode tile's split, whose combine applies the gate."""
-    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+    if caps.implementation == _sm90_decode_fp8.NAME:
         # The decode body packs the whole group into its MMA N axis, whatever the group's divisibility of tile_m.
         return (facts.h_q != facts.h_kv,)
     if not _pack_gqa_eligible(caps, facts, tile_m, split_kv, cga) or _sm90_one_wg_graph(caps, facts):
@@ -3377,7 +3378,7 @@ def _sm90_decode_split(caps: Capabilities, facts) -> bool:
     """SM90 half causal decode without a window or sink, S_q <= 16, not THD, on the head dims its study timed: the domain of the SM90
     split constants (_SM90_SPLIT_KV_CTA_COST). A single-row graph counts as causal (its mask is a no-op, and the facts drop it).
     Windowed graphs keep the shared constants. The FP8 decode body takes the same constants until its own fit."""
-    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+    if caps.implementation == _sm90_decode_fp8.NAME:
         return True
     return (
         caps.sm_lo == 90
@@ -3694,6 +3695,11 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
     """The launch the wave-cost model sees. ``physical=False`` counts the MMA
     width per cluster (the count the model's constants were fitted with);
     ``physical=True`` counts every CTA the cluster launches (D512: 4 for 2)."""
+    if caps.implementation == _sm90_decode_fp8.NAME:
+        # One CTA per (row chunk, KV head, batch), split or not; a chunk's rows span at most this many tokens.
+        chunks, rows = _sm90_decode_fp8.row_chunks(facts.h_q, facts.h_kv, facts.s_q)
+        tokens = min(facts.s_q, (rows - 1) // (facts.h_q // facts.h_kv) + 1)
+        return _SplitKvLaunch(chunks, facts.h_kv, _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128), 1)
     if _sm80_chunk_split(caps, facts, tile_m):
         # One CTA per 128-row tile of packed rows (groups may straddle tiles), walking 64-key tiles.
         return _SplitKvLaunch(

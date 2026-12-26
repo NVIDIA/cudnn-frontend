@@ -65,7 +65,6 @@ KT = 128  # keys per tile
 D = 128
 P_CAST_LOG2 = 8.0  # P enters E4M3 as p * 2^8; the row sum carries the same factor
 LN_2 = 0.6931471805599453
-MAX_ROWS = 64
 FLT_MIN = 1.1754943508222875e-38
 
 
@@ -84,13 +83,6 @@ def kv_tile_range(kv_len, split, n_split, first=None, end=None):
     return t0, t1
 
 
-def row_chunks(h_q: int, h_kv: int, s_q: int) -> tuple[int, int]:
-    """(chunks, N): the KV head's query rows in the fewest chunks of at most MAX_ROWS, each padded to whole 8-row groups."""
-    rows = (h_q // h_kv) * s_q
-    chunks = -(-rows // MAX_ROWS)
-    return chunks, -(-(-(-rows // chunks)) // 8) * 8
-
-
 class SM90DecodeFp8:
     """The decode body for one declared problem; see the module docstring."""
 
@@ -101,7 +93,7 @@ class SM90DecodeFp8:
         self.G = self.h_q // self.h_kv
         if self.G * self.s_q > _template_contract.MAX_QUERY_ROWS:
             raise ValueError(f"sdpa_fwd_sm90_decode_fp8: {self.G * self.s_q} query rows per KV head exceed {_template_contract.MAX_QUERY_ROWS}")
-        self.chunks, self.N = row_chunks(self.h_q, self.h_kv, self.s_q)
+        self.chunks, self.N = _template_contract.row_chunks(self.h_q, self.h_kv, self.s_q)
         self.page_size = page_size
         self.split_kv = split_kv
         self.causal = causal
