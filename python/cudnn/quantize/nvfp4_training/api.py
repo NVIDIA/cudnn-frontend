@@ -74,6 +74,11 @@ def _check_sm100_or_newer(device) -> tuple[int, int]:
     return arch
 
 
+def _check_stochastic_rounding(arch: tuple[int, int], stochastic_rounding: bool) -> None:
+    if stochastic_rounding and arch not in ((10, 0), (10, 3), (10, 7)):
+        raise NotImplementedError("stochastic_rounding=True requires SM100, SM103 or SM107")
+
+
 def _round_up(x: int, align: int) -> int:
     return ((x + align - 1) // align) * align
 
@@ -180,8 +185,7 @@ def nvfp4_training_quantize_forward(
 
     device = input_tensor.device
     arch = _check_sm100_or_newer(device)
-    if stochastic_rounding and arch not in ((10, 0), (10, 3), (10, 7)):
-        raise NotImplementedError("stochastic_rounding=True requires SM100, SM103 or SM107")
+    _check_stochastic_rounding(arch, stochastic_rounding)
     enc_in = None if encode_scale is None else _validate_encode_scale(encode_scale, device)
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
