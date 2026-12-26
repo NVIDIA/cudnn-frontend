@@ -231,7 +231,8 @@ arbitrary user callbacks.
 | FROST SM90 three-WG THD-Q paged forward (D64/D128/D256; standalone qualification, fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Supported (tested configurations) | Unsupported for this owner | Unsupported for this owner |
 | `pygraph.sdpa`, FROST SM90 three-WG paged forward with FP8 K/V outside the batch-invariant class (engine 20540; D64/D128, dense or THD Q; fixed split count and packing) | fprop | FP16/BF16 Q/O over E4M3/E5M2 K/V, per-tensor `descale_k` / `descale_v`; FP32 Stats | Supported (tested H100 NVL configurations; [coverage](../../test/python/determinism_goldens/README.md#sm90-paged-forward-with-fp8-kv-under-fp16--bf16-q-2026-12-23-pt)) | Unsupported for this owner | Unsupported for this owner |
 | FROST native D128/D256 dense-Q forward on the D512 body (64 x 64 tile; standalone qualification, fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unverified | Unverified |
-| FROST SM90 three-WG THD forward with `score_max` / `score_sum_exp` outputs (engine 20540, D512 body; nonpaged, unsplit, unpacked) | fprop only | matching FP16/BF16 Q/K/V/O; FP32 Stats, `score_max`, `score_sum_exp` | Supported (tested configurations) | Unsupported for this owner | Unsupported for this owner |
+| FROST SM90 dense D192/V128 forward with `score_max` (20540) | fprop only | matching FP16/BF16 Q/K/V/O and FP32 maximum | Replay and batch invariance for tested inputs. | Unsupported for this owner | Unsupported for this owner |
+| FROST SM90 three-WG THD forward with `score_max` / `score_sum_exp` outputs (engine 20540, nonpaged, unsplit, unpacked) | fprop only | matching FP16/BF16 Q/K/V/O and FP32 row outputs | Replay and batch invariance at D512. D192/V128 covers replay with independent offsets and NATURAL/LPT parity for tested score outputs. | Unsupported for this owner | Unsupported for this owner |
 | `pygraph.sdpa`, SM90 nonpaged THD multi-Q forward with `score_max` and `score_sum_exp` (20541, D64, D128, D192/V128 and D256) | fprop only | matching FP16/BF16 Q/K/V/O and FP32 Stats and scores | Replay and batch invariance supported for tested causal configurations, including D192/V128 with 128 keys per tile | Unsupported for this owner | Unsupported for this owner |
 | FROST SM90 D512 body with additive bias (engine 20540; dense, unsplit, unpacked; 64 x 64 tile) | fprop | matching FP16/BF16 Q/K/V/O; bias in FP32 or the Q/K/V dtype; FP32 Stats | Supported (tested D128 and D256 configurations; D512 unverified) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM107 D256 swap-AB decode, 64-column tile (fixed packing and split count) | fprop only | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this tile | Unsupported for this tile | Unverified after output-store register fix; replay and batch checks added |
@@ -1445,6 +1446,17 @@ and cumulative length forms produce identical bytes for the same plan settings.
 Other architectures and dense paged cumulative lengths are
 unsupported by this addition; the backward graph API does not expose these
 cumulative-length attributes.
+
+SM80 forward over E4M3 or E5M2 K/V under FP16/BF16 Q/O (`f16_k_prefetch`, D64
+and D128, dense or paged BSHD Q, per-tensor `descale_k` / `descale_v`) is
+repeatable and batch invariant for the tested configurations on A100 (cc 8.0)
+and L40S (cc 8.9):
+O and FP32 Stats keep their bytes under replay, reordered and duplicated
+batches and changed neighbors, and equal the bytes of the same plan over K/V
+widened to the Q dtype. The warm stress of its refilled raw FP8 ring
+found no mismatch but is unverified, because its positive control does not
+build for sm_80. cc 8.6 runs the same body and is unverified by this suite
+([report](../../test/python/determinism_goldens/README.md#sm80-forward-over-fp8-kv-under-fp16--bf16-q--2026-12-24-pt)).
 
 ## SM90 batch-invariant SDPA forward
 
