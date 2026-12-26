@@ -144,6 +144,7 @@ from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi_owne
 from .kernels.sm107.shared_d256_f16_lookahead import batch_invariant as _sm107_bi_lookahead_owner
 from .kernels.sm107.shared_f16_single_q import batch_invariant_quad as _sm107_bi_quad_owner
 from .kernels.sm107.shared_f16_swap_ab import batch_invariant as _sm107_bi_swap_owner
+from .kernels.sm107.shared_f16_swap_ab import contract as _sm107_shared_swap_owner
 from .kernels.sm120.f16_general import batch_invariant as _sm120_bi_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
 from .kernels.sm100.d256_f16_lookahead import contract as _sm100_lookahead_owner
@@ -1115,6 +1116,17 @@ def _facts_decode_form_kw(facts: "ga.SdpaGraphFacts") -> dict:
     return dict(paged=paged, masked=masked)
 
 
+def _decode_tile_d_shapes(capabilities: Capabilities, s_q: int) -> frozenset:
+    """The flavors the d256 decode tile serves: (256, 256), and on cc 10.7 single-token (192, 128), which rides the D256
+    envelope at its real widths (``sm107/d256_f16_swap_ab/contract.ENVELOPES``). Multi-token D192 / V128 stays on the
+    multi-Q bodies: the swap-AB tile is slower there once GQA groups pack past one tile."""
+    return _SM107_DECODE_TILE_D_SHAPES if capabilities.sm_lo == 107 and s_q == 1 else _D256_DECODE_TILE_D_SHAPES
+
+
+_D256_DECODE_TILE_D_SHAPES = frozenset({(256, 256)})
+_SM107_DECODE_TILE_D_SHAPES = frozenset({(256, 256), (192, 128)})
+
+
 def d256_decode_tile_selected(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", pack_g: int = 1, split_kv: Optional[int] = None) -> bool:
     """Whether the f16/bf16 row lowers this graph onto the d256 DECODE tile -- the
     swap-AB tile, ``sm100/d256_f16_swap_ab/kernel.py`` on the Blackwell row and
@@ -1149,6 +1161,12 @@ def d256_decode_tile_selected(capabilities: Capabilities, facts: "ga.SdpaGraphFa
         from .heuristics import select_sm100_d256_geometry
 
         return select_sm100_d256_geometry(facts, pack_g=pack_g).implementation == _D256_SWAP_AB
+    if capabilities.implementation in _D512_IMPLEMENTATIONS:
+        return False
+    if not capabilities.implementation and capabilities.sm_lo == 100 and facts.device_cc in ((10, 0), (10, 3)) and (facts.d_qk, facts.d_v) == (512, 512):
+        from .heuristics import sm100_d512_swap_ab_geometry
+
+        return sm100_d512_swap_ab_geometry(facts, pack_g > 1) is not None
     gate_ok = not facts.has_epilogue_gate or (
         capabilities.sm_lo == 107 and capabilities.epilogue_gate and (split_kv is None or split_kv > 1) and not facts.shape_overrides
     )
@@ -1160,7 +1178,7 @@ def d256_decode_tile_selected(capabilities: Capabilities, facts: "ga.SdpaGraphFa
         and not facts.thd
         and gate_ok
         and not facts.attn_scale_prefolded
-        and _selected_d_shape(capabilities, facts) == (256, 256)
+        and _selected_d_shape(capabilities, facts) in _decode_tile_d_shapes(capabilities, facts.s_q)
         and decode_d256_q_tile_for_row(
             capabilities, facts.s_q, pack_g, wide_launch=d256_wide_decode_launch_for_facts(facts, pack_g), **_facts_decode_form_kw(facts)
         )
@@ -3161,6 +3179,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         _sm107_bi_quad_owner,
         _sm107_bi_swap_owner,
         _sm120_bi_owner,
+        _sm107_shared_swap_owner,
     ):
         if capabilities.implementation == owner.NAME:
             reason = owner.mismatch(facts, knobs)
@@ -4347,8 +4366,8 @@ def _sm100_d256_specs():
     swap_ab = replace(
         base,
         implementation=_D256_SWAP_AB,
-        d_shapes=frozenset({(128, 128), (256, 256)}),
-        paged_d_shapes=frozenset({(128, 128), (256, 256)}),
+        d_shapes=frozenset({(128, 128), (256, 256), (512, 512)}),
+        paged_d_shapes=frozenset({(128, 128), (256, 256), (512, 512)}),
         thd=False,
         thd_padded_stats=False,
         cgas=frozenset({1}),
@@ -4822,6 +4841,27 @@ def _sm107_bi_lookahead_spec():
     )
 
 
+def _sm107_shared_swap_spec():
+    """Rubin half D64/D128 decode on the SM100 swap-AB body's 128-wide rendering (the body the Rubin batch-invariant class's
+    swap-AB placement runs), dense or paged K/V; the owner's mismatch holds the rest."""
+    rubin = dict(sm_lo=107, sm_hi=107, sm_extra=frozenset())
+    sm100_swap = next(spec.capabilities for spec in _sm100_d256_specs() if spec.name == _D256_SWAP_AB)
+    shapes = frozenset(_sm107_shared_swap_owner.D_SHAPES)
+    caps = replace(
+        sm100_swap,
+        implementation=_sm107_shared_swap_owner.NAME,
+        d_shapes=shapes,
+        paged_d_shapes=shapes,
+        tile_ms=frozenset({_sm107_shared_swap_owner.QUERY_TILE}),
+        cluster_reduces=frozenset({False}),
+        small_pages=frozenset(),
+        mixed_fp8_kv_d_shapes=frozenset(),
+        kv_descales=frozenset(),
+        **rubin,
+    )
+    return EngineSpec(_sm107_shared_swap_owner.NAME, caps, partial(_sm107_shared_swap_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
+
+
 def _sm107_bi_decode_specs():
     """The Rubin class's decode placements: SM100's swap-AB and quadrant placements on the same bodies, with SM100's
     admission; the owners' mismatch holds the rest."""
@@ -5279,7 +5319,7 @@ def select_sm107_half_geometry(facts, knobs):
         raise ValueError("SM107 half selection has no supported width envelope")
     group = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
     decode_tile = 0
-    if flavor[0] == 256 and d256_decode_tile_selected(caps, facts, group, knobs.split_kv or 1):
+    if flavor in _decode_tile_d_shapes(caps, facts.s_q) and d256_decode_tile_selected(caps, facts, group, knobs.split_kv or 1):
         decode_tile = decode_d256_q_tile_for_row(caps, facts.s_q, group, **_facts_decode_form_kw(facts))
     return select(
         facts,
@@ -6540,10 +6580,11 @@ def lower_dsl_prefill(
     api._graph_binds_kv_scale_th = bool(facts.kv_descale_token_head)
     # The plan's count-1 launches run its unsplit sibling (attached below), so the partials keep a fixed row budget.
     api._unsplit_sibling = bool(knobs is not None and knobs.split_kv_runtime and unbounded_override_split(facts))
-    if facts.thd and lowering_row_name in SM80_KERNEL_ROWS:
+    if lowering_row_name in SM80_KERNEL_ROWS:
         # Graph carriers expose raw storage; the declaration owns the sink's
         # head pitch, independently of the carrier's observed dimensions.
-        api._thd_sink_stride = int(facts.sink_t.get_stride()[1]) if facts.has_sink else None
+        api._sm80_sink_stride = int(facts.sink_t.get_stride()[1]) if facts.has_sink else None
+    if facts.thd and lowering_row_name in SM80_KERNEL_ROWS:
         # No ragged declaration means the port keeps its dense batch pitch.
         api._thd_origin_batch_strides = tuple(
             int(t.get_stride()[0]) if t is not None and getattr(t, "ragged_offset", None) is None and not (facts.has_paged_kv and i in (1, 2)) else None
@@ -7640,6 +7681,7 @@ ENGINE_SPECS = (
     _sm107_bi_spec(),
     _sm107_bi_lookahead_spec(),
     *_sm107_bi_decode_specs(),
+    _sm107_shared_swap_spec(),
     *_sm107_wide_half_specs(),
     _sm107_mxfp8_spec(),
     *_sm107_mxfp8_owner_specs(),

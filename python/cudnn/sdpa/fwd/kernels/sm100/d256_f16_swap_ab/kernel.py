@@ -219,8 +219,14 @@ VO_ITERS = _TMA.VO_ITERS
 if _TMA.VO_GRANU_ELEMS != GRANU_ELEMS:
     raise ValueError("decode_d256_f16: Q/K and V/O must share the 128 B swizzle granule")
 
+# A K / V ring slot holds TILE_N keys x SLOT_K of the head dim; a wider head (D512) is D_PARTS consecutive slots per tile,
+# part h holding the head-dim range [h * SLOT_K, (h + 1) * SLOT_K).
+SLOT_K = min(TILE_K, 256)
+D_PARTS = TILE_K // SLOT_K
+SLOT_ITERS = QK_ITERS // D_PARTS
+O_BLOCKS_PER_PART = (TILE_O // 128) // D_PARTS
 qBufferElems = N_Q * TILE_K
-kvBufferElems = TILE_N * TILE_K
+kvBufferElems = TILE_N * SLOT_K
 # P^T is stored as packed half pairs: N_Q / 2 words per key row.
 pBufferWords = TILE_N * N_Q // 2
 
@@ -247,11 +253,11 @@ STRIDE_BYTE_OFFSET_P = 8 * CFG.P_SWZ_BYTES
 
 # TMEM: two S^T slots then the two O^T d-blocks, N_Q fp32 columns each.
 S_ACC_OFF = (0, N_Q)
-O_OFF = (2 * N_Q, 3 * N_Q)
-TMEM_COLS = 32
-while TMEM_COLS < 4 * N_Q:
-    TMEM_COLS *= 2
 O_BLOCKS = TILE_O // 128
+O_OFF = tuple((2 + b) * N_Q for b in range(O_BLOCKS))
+TMEM_COLS = 32
+while TMEM_COLS < (2 + max(O_BLOCKS, 2)) * N_Q:
+    TMEM_COLS *= 2
 
 # Softmax column groups: a 4-warp group owns up to 16 S^T / O^T columns (the
 # f16 UMMA N granule), so N_Q = 32 runs two groups that read the same 128 TMEM
@@ -578,6 +584,7 @@ def _paged_load_tile(
     box_rows: cutlass.Constexpr[int],
     n_boxes: cutlass.Constexpr[int],
     granu_elems: cutlass.Constexpr[int],
+    d0: cutlass.Constexpr[int] = 0,
 ):
     """One paged K or V tile as ``n_boxes`` row boxes through the block table
     (same contract as prefill_d256_f16._paged_load_tile: boxes past the batch's
@@ -593,20 +600,22 @@ def _paged_load_tile(
         page = _select_i32(in_range, page_live, cutlass.Int32(-1))
         tma_load_tile(
             smem_tile.shifted(j * box_rows * granu_elems),
-            tma(cutlass.Int32(0), kv_head_idx, row_in_page, page),
+            tma(cutlass.Int32(d0), kv_head_idx, row_in_page, page),
             mbar,
             cta_group=1,
         )
 
 
 @cute.jit
-def _load_kv(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar):
-    """One K or V tile (TILE_N keys x TILE_K) into ``smem_tile``: dense TMA box or
+def _load_kv(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar, d0: cutlass.Constexpr[int] = 0):
+    """One K or V slot (TILE_N keys x SLOT_K from head-dim element ``d0``) into ``smem_tile``: dense TMA box or
     the paged block-table walk."""
     if cutlass.const_expr(PAGED_KV):
-        _paged_load_tile(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar, KV_BOX_ROWS, KV_BOXES, GRANU_ELEMS)
+        _paged_load_tile(
+            smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar, KV_BOX_ROWS, KV_BOXES, GRANU_ELEMS, d0
+        )
     else:
-        tma_load_tile(smem_tile, tma(cutlass.Int32(0), kv_head_idx, kv_tile * cutlass.Int32(TILE_N), batch_idx), mbar, cta_group=1)
+        tma_load_tile(smem_tile, tma(cutlass.Int32(d0), kv_head_idx, kv_tile * cutlass.Int32(TILE_N), batch_idx), mbar, cta_group=1)
 
 
 @cute.jit
@@ -1052,52 +1061,69 @@ def _tmaldg_warp_group(
         # K(t+1)'s slot frees (start of iteration t).  The MMA warp consumes in the
         # same order, so one 3-slot ring serves both operands (see _kv_slot).
         kv_state = PipelineState.start(phase=1)
-        bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
-        if cutlass.const_expr(GATHER):
-            # The gather warps copy the whole K slot: no bytes to expect here.
-            bars.mb_kv_full[kv_state.idx].arrive(n_bytes=0, pred=nvvm.elect_sync())
-        else:
-            bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
-            _load_kv(sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr)
-        kv_state = advance(kv_state, STAGES)
-        for i in cutlass.range(0, n_tiles, 1, unroll=1):
-            kv_tile = lo + i
-            if i + cutlass.Int32(1) < n_tiles:
-                bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
-                if cutlass.const_expr(GATHER):
-                    bars.mb_kv_full[kv_state.idx].arrive(n_bytes=0, pred=nvvm.elect_sync())
-                else:
-                    bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
-                    _load_kv(
-                        sKV[kv_state.idx],
-                        tma_k,
-                        block_table_tensor,
-                        batch_idx,
-                        kv_head_idx,
-                        n_pages_b,
-                        first_page_b,
-                        kv_tile + cutlass.Int32(1),
-                        bars.mb_kv_full[kv_state.idx].smem_ptr,
-                    )
-                kv_state = advance(kv_state, STAGES)
+        # Every K / V tile is D_PARTS consecutive slots (head-dim parts in order).
+        for h in cutlass.range_constexpr(D_PARTS):
             bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
             if cutlass.const_expr(GATHER):
-                # The gather warps copy the whole V slot: no bytes to expect here.
+                # The gather warps copy the whole K slot: no bytes to expect here.
                 bars.mb_kv_full[kv_state.idx].arrive(n_bytes=0, pred=nvvm.elect_sync())
             else:
                 bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
                 _load_kv(
                     sKV[kv_state.idx],
-                    tma_v,
-                    block_table_v_tensor,
+                    tma_k,
+                    block_table_tensor,
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
                     first_page_b,
-                    kv_tile,
+                    lo,
                     bars.mb_kv_full[kv_state.idx].smem_ptr,
+                    h * SLOT_K,
                 )
             kv_state = advance(kv_state, STAGES)
+        for i in cutlass.range(0, n_tiles, 1, unroll=1):
+            kv_tile = lo + i
+            if i + cutlass.Int32(1) < n_tiles:
+                for h in cutlass.range_constexpr(D_PARTS):
+                    bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+                    if cutlass.const_expr(GATHER):
+                        bars.mb_kv_full[kv_state.idx].arrive(n_bytes=0, pred=nvvm.elect_sync())
+                    else:
+                        bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
+                        _load_kv(
+                            sKV[kv_state.idx],
+                            tma_k,
+                            block_table_tensor,
+                            batch_idx,
+                            kv_head_idx,
+                            n_pages_b,
+                            first_page_b,
+                            kv_tile + cutlass.Int32(1),
+                            bars.mb_kv_full[kv_state.idx].smem_ptr,
+                            h * SLOT_K,
+                        )
+                    kv_state = advance(kv_state, STAGES)
+            for h in cutlass.range_constexpr(D_PARTS):
+                bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+                if cutlass.const_expr(GATHER):
+                    # The gather warps copy the whole V slot: no bytes to expect here.
+                    bars.mb_kv_full[kv_state.idx].arrive(n_bytes=0, pred=nvvm.elect_sync())
+                else:
+                    bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
+                    _load_kv(
+                        sKV[kv_state.idx],
+                        tma_v,
+                        block_table_v_tensor,
+                        batch_idx,
+                        kv_head_idx,
+                        n_pages_b,
+                        first_page_b,
+                        kv_tile,
+                        bars.mb_kv_full[kv_state.idx].smem_ptr,
+                        h * SLOT_K,
+                    )
+                kv_state = advance(kv_state, STAGES)
 
 
 @cute.jit
@@ -1439,7 +1465,7 @@ def _mma_warp_group(
     bmm1_desc = MmaDesc(
         M=TILE_N,
         N=N_Q,
-        K=TILE_K,
+        K=SLOT_K,
         bpe_a=BPE,
         bpe_b=BPE,
         tile_k_hw=CFG.TILE_K_HW,
@@ -1479,71 +1505,82 @@ def _mma_warp_group(
     #   p_full[t % 2] / bmm2_done[t % 2]: parity (t // 2) & 1.
     if n_tiles > cutlass.Int32(0):
         bars.mb_q_full.wait(cutlass.Int32(0))
-        desc_Q = sQ[0].desc()
+        # Q^T of head-dim part h: its SLOT_ITERS granules of the granule-major Q buffer.
+        desc_Q = [sQ[0].shifted(h * SLOT_ITERS * N_Q * GRANU_ELEMS).desc() for h in range(D_PARTS)]
 
-        # Prologue: BMM1(0).
-        slot0, phase0 = _kv_slot(cutlass.Int32(0), n_tiles)
-        bars.mb_kv_full[slot0].wait(phase0)
-        if cutlass.const_expr(GATHER_FENCE):
-            # The gather stage's cp.async writes are generic-proxy: make them visible to the MMA's async-proxy reads.
-            nvvm.fence_proxy("async.shared", space="cta")
-        bars.mb_s_empty[0].wait(cutlass.Int32(1))
-        nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
-        mma_ss(bmm1_desc, sK[slot0].desc(), desc_Q, tmem_raw.subview(cutlass.Int32(S_ACC_OFF[0])))
-        elect_p = nvvm.elect_sync()
-        bars.mb_s_full[0].arrive(cta_group=1, pred=elect_p)
-        bars.mb_kv_empty[slot0].arrive(cta_group=1, pred=elect_p)
+        # Prologue: BMM1(0), one MMA per head-dim part (ring entries 0 .. D_PARTS - 1).
+        for h in cutlass.range_constexpr(D_PARTS):
+            slot0, phase0 = _kv_slot(cutlass.Int32(h), n_tiles)
+            bars.mb_kv_full[slot0].wait(phase0)
+            if cutlass.const_expr(GATHER_FENCE):
+                # The gather stage's cp.async writes are generic-proxy: make them visible to the MMA's async-proxy reads.
+                nvvm.fence_proxy("async.shared", space="cta")
+            if cutlass.const_expr(h == 0):
+                bars.mb_s_empty[0].wait(cutlass.Int32(1))
+            nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
+            mma_ss(bmm1_desc, sK[slot0].desc(), desc_Q[h], tmem_raw.subview(cutlass.Int32(S_ACC_OFF[0])), accumulate=h > 0)
+            elect_p = nvvm.elect_sync()
+            if cutlass.const_expr(h == D_PARTS - 1):
+                bars.mb_s_full[0].arrive(cta_group=1, pred=elect_p)
+            bars.mb_kv_empty[slot0].arrive(cta_group=1, pred=elect_p)
 
         for i in cutlass.range(0, n_tiles, 1, unroll=1):
             # BMM1(i + 1) ahead of BMM2(i): the softmax of tile i overlaps the next
             # score tile, and the K slot is released as early as possible.
             if i + cutlass.Int32(1) < n_tiles:
                 t_next = i + cutlass.Int32(1)
-                slot_k, phase_k = _kv_slot(cutlass.Int32(2) * t_next - cutlass.Int32(1), n_tiles)
                 par_next = t_next & cutlass.Int32(1)
                 phase_s_empty = ((t_next // cutlass.Int32(2)) - cutlass.Int32(1)) & cutlass.Int32(1)
-                bars.mb_kv_full[slot_k].wait(phase_k)
-                if cutlass.const_expr(GATHER_FENCE):
-                    nvvm.fence_proxy("async.shared", space="cta")
-                bars.mb_s_empty[par_next].wait(phase_s_empty)
-                nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
                 s_off_next = _select_i32(par_next == cutlass.Int32(0), S_ACC_OFF[0], S_ACC_OFF[1])
-                mma_ss(bmm1_desc, sK[slot_k].desc(), desc_Q, tmem_raw.subview(s_off_next))
-                elect_p1 = nvvm.elect_sync()
-                bars.mb_s_full[par_next].arrive(cta_group=1, pred=elect_p1)
-                bars.mb_kv_empty[slot_k].arrive(cta_group=1, pred=elect_p1)
+                for h in cutlass.range_constexpr(D_PARTS):
+                    slot_k, phase_k = _kv_slot(cutlass.Int32(D_PARTS) * (cutlass.Int32(2) * t_next - cutlass.Int32(1)) + cutlass.Int32(h), n_tiles)
+                    bars.mb_kv_full[slot_k].wait(phase_k)
+                    if cutlass.const_expr(GATHER_FENCE):
+                        nvvm.fence_proxy("async.shared", space="cta")
+                    if cutlass.const_expr(h == 0):
+                        bars.mb_s_empty[par_next].wait(phase_s_empty)
+                    nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
+                    mma_ss(bmm1_desc, sK[slot_k].desc(), desc_Q[h], tmem_raw.subview(s_off_next), accumulate=h > 0)
+                    elect_p1 = nvvm.elect_sync()
+                    if cutlass.const_expr(h == D_PARTS - 1):
+                        bars.mb_s_full[par_next].arrive(cta_group=1, pred=elect_p1)
+                    bars.mb_kv_empty[slot_k].arrive(cta_group=1, pred=elect_p1)
 
             seq_v = _select_i32(i + cutlass.Int32(1) < n_tiles, cutlass.Int32(2) * i + cutlass.Int32(2), cutlass.Int32(2) * n_tiles - cutlass.Int32(1))
-            slot_v, phase_v = _kv_slot(seq_v, n_tiles)
             par_cur = i & cutlass.Int32(1)
             phase_p = (i // cutlass.Int32(2)) & cutlass.Int32(1)
-            bars.mb_kv_full[slot_v].wait(phase_v)
-            if cutlass.const_expr(GATHER_FENCE):
-                nvvm.fence_proxy("async.shared", space="cta")
-            if cutlass.const_expr(BI and (PAGED_KV or CFG.SEQ_KV_LENS_PRESENT)):
-                # Stale pool or padding rows past the KV length in the last tile: P is +0 there, but 0 * NaN reaches O.
-                if i == n_tiles - cutlass.Int32(1):
-                    v_row_lo = _ek - (lo + i) * cutlass.Int32(TILE_N)
-                    if v_row_lo < cutlass.Int32(TILE_N):
-                        _bi_zero_v_tail(sVt[slot_v].base, v_row_lo)
-            bars.mb_p_full[par_cur].wait(phase_p)
-            nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
-            desc_P = sP[par_cur].desc()
             accum = cutlass.Boolean(i > cutlass.Int32(0))
             if cutlass.const_expr(BI):
                 # Each absolute chunk folds from +0: its first PV overwrites the accumulator.
                 accum = accum & (((lo + i) % cutlass.Int32(BI_CT)) != cutlass.Int32(0))
-            for blk in cutlass.range_constexpr(O_BLOCKS):
-                mma_ss(
-                    bmm2_desc,
-                    sVt[slot_v].shifted(blk * 2 * TILE_N * GRANU_ELEMS).desc(),
-                    desc_P,
-                    tmem_raw.subview(cutlass.Int32(O_OFF[blk])),
-                    accumulate=accum,
-                )
-            elect_p2 = nvvm.elect_sync()
-            bars.mb_bmm2_done[par_cur].arrive(cta_group=1, pred=elect_p2)
-            bars.mb_kv_empty[slot_v].arrive(cta_group=1, pred=elect_p2)
+            # BMM2(i), one slot per head-dim part: part h's V^T rows feed O^T blocks h * O_BLOCKS_PER_PART + b.
+            for h in cutlass.range_constexpr(D_PARTS):
+                slot_v, phase_v = _kv_slot(cutlass.Int32(D_PARTS) * seq_v + cutlass.Int32(h), n_tiles)
+                bars.mb_kv_full[slot_v].wait(phase_v)
+                if cutlass.const_expr(GATHER_FENCE):
+                    nvvm.fence_proxy("async.shared", space="cta")
+                if cutlass.const_expr(h == 0):
+                    if cutlass.const_expr(BI and (PAGED_KV or CFG.SEQ_KV_LENS_PRESENT)):
+                        # Stale pool or padding rows past the KV length in the last tile: P is +0 there, but 0 * NaN reaches O.
+                        if i == n_tiles - cutlass.Int32(1):
+                            v_row_lo = _ek - (lo + i) * cutlass.Int32(TILE_N)
+                            if v_row_lo < cutlass.Int32(TILE_N):
+                                _bi_zero_v_tail(sVt[slot_v].base, v_row_lo)
+                    bars.mb_p_full[par_cur].wait(phase_p)
+                nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
+                desc_P = sP[par_cur].desc()
+                for b in cutlass.range_constexpr(O_BLOCKS_PER_PART):
+                    mma_ss(
+                        bmm2_desc,
+                        sVt[slot_v].shifted(b * 2 * TILE_N * GRANU_ELEMS).desc(),
+                        desc_P,
+                        tmem_raw.subview(cutlass.Int32(O_OFF[h * O_BLOCKS_PER_PART + b])),
+                        accumulate=accum,
+                    )
+                elect_p2 = nvvm.elect_sync()
+                if cutlass.const_expr(h == D_PARTS - 1):
+                    bars.mb_bmm2_done[par_cur].arrive(cta_group=1, pred=elect_p2)
+                bars.mb_kv_empty[slot_v].arrive(cta_group=1, pred=elect_p2)
 
     bars.mb_tmem_dealloc.wait(cutlass.Int32(0))
     tmem_dealloc(tmem_ptr_i32, TMEM_COLS, CTA_GROUP_KIND)
@@ -3283,7 +3320,7 @@ def _kernel(
         leading_byte_offset=0,
         stride_byte_offset=STRIDE_BYTE_OFFSET_QK,
         layout=SMEM_LAYOUT_QK,
-        tma_loads_per_tile=QK_ITERS,
+        tma_loads_per_tile=SLOT_ITERS,
         tma_granu_elems=GRANU_ELEMS,
         tma_subtile_stride_elems=TILE_N * GRANU_ELEMS,
     )
@@ -3296,7 +3333,7 @@ def _kernel(
         leading_byte_offset=LEADING_BYTE_OFFSET_VT,
         stride_byte_offset=STRIDE_BYTE_OFFSET_VT,
         layout=SMEM_LAYOUT_QK,
-        tma_loads_per_tile=VO_ITERS,
+        tma_loads_per_tile=VO_ITERS // D_PARTS,
         tma_granu_elems=GRANU_ELEMS,
         tma_subtile_stride_elems=TILE_N * GRANU_ELEMS,
     )

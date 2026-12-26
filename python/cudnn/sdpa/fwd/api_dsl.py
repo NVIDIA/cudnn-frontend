@@ -379,6 +379,7 @@ _EARLY_Q_CC: frozenset[tuple[int, int]] = frozenset({(10, 0), (10, 3)})
 # above, (256, 256) this record -- so _load_sm100_kernel_module tests both.
 _SM100_DECODE_KERNEL_FILES = {
     (256, 256): "sm100/d256_f16_swap_ab/kernel.py",
+    (512, 512): "sm100/d256_f16_swap_ab/kernel.py",
 }
 # The Rubin (cc 10.7) sibling of the d256 decode tile: the same swap-AB body under
 # config_sm107.make_cfg_d256_decode (the Rubin SMEM-carveout and descriptor-window
@@ -3244,6 +3245,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         if (not self._fp8 or (self._pertensor and self._device_cc in ((10, 0), (10, 3)))) and (int(d_qk), int(d_v)) == SM100_NATIVE_D576_SHAPE:
             _flavor_pool += (SM100_NATIVE_D576_SHAPE,)
         self.flavor = _pick_flavor(d_qk, d_v, _flavor_pool)
+        if self._device_cc == (10, 7) and not self._fp8:
+            from .kernels.sm107.d256_f16_swap_ab.contract import NAME as _SM107_SWAP_AB
+
+            if getattr(getattr(self, "_selected_kernel", None), "implementation", None) == _SM107_SWAP_AB:
+                # The Rubin swap-AB tile is one D256 envelope; a narrower graph (D192/V128) rides it at its real widths.
+                self.flavor = (256, 256)
         if self.flavor == SM100_NATIVE_D576_SHAPE:
             from cudnn import _pybind_module
 
@@ -3547,6 +3554,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             supported_cgas = (getattr(selected_kernel, "cta_group", selected_kernel.cga),)
         elif self._d256_fp8_pair_leg():
             supported_cgas = (1, 2)
+        elif self.cga == 1 and self._d512_swap_ab_live_columns(int(self.q_desc.shape[1]) // int(self.k_desc.shape[1])):
+            supported_cgas = (1,)
         self._value_error_if(
             self.cga is not None and self.cga not in supported_cgas,
             f"SM100 DSL SDPA only supports cga in {supported_cgas}",
@@ -4628,6 +4637,31 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         (its ``split_kv`` argument) is the facts-level twin; keep the two in lockstep."""
         return self._gate_in_combine_for(self.s_q_max, self.h_q, self.h_kv)
 
+    def _d512_swap_ab_live_columns(self, qh_per_kh: int) -> int:
+        """The swap-AB tile's live columns when this standalone D512 plan lowers onto it (the graph's
+        heuristics.sm100_d512_swap_ab_geometry on the adapter's declaration), else 0."""
+        from .kernels.sm100.d256_f16_swap_ab.contract import d512_live_columns
+
+        if not (
+            self._device_cc == (10, 0)
+            and (int(self.q_desc.shape[-1]), int(self.v_desc.shape[-1])) == (512, 512)
+            # Batch rides gridDim.y (CUDA cap 65535); past it the role-split body's flat grid serves the call.
+            and int(self.q_desc.shape[0]) <= 65535
+            and not (self._fp8 or self._low_bit_kv or self._mixed_fp8_kv or self.thd or self.batch_invariant)
+            and self.paged
+            and self.paged_page_size >= 8
+            and self.cga in (None, 1)
+            and self.gate_desc is None
+            and self.bias_desc is None
+            and self.kv_mask_desc is None
+            and not self.softmax_scale_prefolded
+            and self.score_max_desc is None
+            and self.score_sum_exp_desc is None
+        ):
+            return 0
+        s_q = self.s_q_max if self.s_q_max is not None else int(self.q_desc.shape[2])
+        return d512_live_columns(s_q, int(qh_per_kh) if self.pack_gqa else 1)
+
     def _decode_q_tile(self) -> int:
         """N extent of the decode tile (config_sm100.decode_d256_q_tile) when this
         plan lowers onto the d256 decode tile -- sm100/d256_f16_swap_ab/kernel.py on the
@@ -5073,6 +5107,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             two_by_two = two_by_two or self._mixed_fp8_kv or (self._rubin_native_d512_leg() and (self.paged or self.pack_gqa or self.split_kv > 1))
             if two_by_two:
                 params = replace(params, mma_2x2=True)
+            d512_live = self._d512_swap_ab_live_columns(params.qh_per_kh)
+            if d512_live:
+                params = Sm100DecodeTemplateParams(
+                    **vars(replace(params, decode_q_tile=16, dual_kv_stream=False, mma_2x2=False)), decode_head_dim=512, decode_live_columns=d512_live
+                )
+                return params
         # A half-width softmax group can cover every declared query row of
         # this paged D128 unit. The MMA keeps its minimum 16-column tile;
         # unused P columns are initialized once by the swap-AB body. Keep the
@@ -6073,6 +6113,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 if getattr(self, "_unsplit_sibling", False):
                     # The declared capacity bounds nothing here; a launch too large for two partials runs the sibling.
                     rows = min(rows, rule_tokens)
+                    self._not_implemented_error_if(
+                        rows < 2, "an unbounded-override THD split whose row budget holds fewer than two partial rows runs the unsplit plan"
+                    )
                     # Only the rows bound a launch on this path; B x S_q may exceed Int32.
                     capacity = min(capacity, rows)
                 return thd_split_workspace(base, DEVICE_SPLIT_MAX, capacity, qh, self.head_dim_v, rows=rows)
@@ -8897,7 +8940,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self._sm80_origin_geometry = None
         self._thd_origin_batch_strides = (None,) * 5
         self._sm80_extended_origins = False
-        self._thd_sink_stride = None
+        self._sm80_sink_stride = None
         self._sm80_kv_fp8 = 0
 
     # ------------------------------------------------------------------
@@ -8936,6 +8979,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 "SM80 paged KV requires per-request KV lengths",
             )
         self._not_implemented_error_if(self.gate_desc is not None, "epilogue gate fusion is served by the SM107 d256 SDPA engines only")
+        declared_sink_stride = getattr(self, "_sm80_sink_stride", None)
+        self._value_error_if(declared_sink_stride is not None and declared_sink_stride < 0, "SM80 sink head stride must be nonnegative")
         for desc in (self.q_desc, self.k_desc, self.v_desc, self.o_desc):
             self._value_error_if(
                 desc.ndim != 4,
@@ -9457,7 +9502,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         if sinks is not None:
             self._value_error_if(sinks.dtype != torch.float32 or sinks.device != device, "SM80 THD sinks must be float32 on Q's device")
             self._value_error_if(sinks.data_ptr() % 4 != 0, "SM80 THD sinks must be float32-aligned")
-            declared_stride = getattr(self, "_thd_sink_stride", None)
+            declared_stride = getattr(self, "_sm80_sink_stride", None)
             if declared_stride is not None:
                 sink_stride = declared_stride
             elif sinks.ndim == 1 and sinks.shape[0] == self.h_q:

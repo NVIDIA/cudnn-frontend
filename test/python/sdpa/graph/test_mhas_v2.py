@@ -645,7 +645,8 @@ def _exec_sdpa_on_frost(
         (256, 256): {"prefill_d256_f16": "sdpa_fwd_sm100_d256_lookahead",
                      "decode_d256_f16": "sdpa_fwd_sm100_d256_swap_ab"},
         (512, 512): {"prefill_d512_f16": "sdpa_fwd_sm100_d512_role_split",
-                     "prefill_d512_f16_2x2": "sdpa_fwd_sm100_d512_2x2"},
+                     "prefill_d512_f16_2x2": "sdpa_fwd_sm100_d512_2x2",
+                     "decode_d256_f16": "sdpa_fwd_sm100_d256_swap_ab"},
         (576, 512): {"prefill_d512_f16_2x2": "sdpa_fwd_sm100_d512_2x2"},
     }.get(owner_shape)
     if engine == "sdpa_fwd_prefill_sm100" and owners is not None:
@@ -661,12 +662,19 @@ def _exec_sdpa_on_frost(
         ordinary = ("sdpa_fwd_sm107_d128_multi_q",)
         shared_single = ("sdpa_fwd_sm107_shared_single_q",)
         lookahead = ("sdpa_fwd_sm107_d256_lookahead",)
-        small = {"prefill_d128_f16": ordinary + ("sdpa_fwd_sm107_small_batch_pair",), "decode_d128_f16": shared_single}
+        # D64 / D128 single-token decode may ride the shared swap-AB row.
+        swap = ("sdpa_fwd_sm107_shared_swap_ab",)
+        small = {"prefill_d128_f16": ordinary + ("sdpa_fwd_sm107_small_batch_pair",), "decode_d128_f16": shared_single, "decode_d256_f16": swap}
         rubin_owners = {
             (32, 32): small,
             (64, 64): small,
-            (128, 128): {"prefill_d128_f16": ordinary, "decode_d128_f16": shared_single, "prefill_d256_f16": lookahead},
-            (192, 128): {"prefill_d192_d128_f16": ordinary + ("sdpa_fwd_sm107_d192_multi_q",), "decode_d128_f16": shared_single},
+            (128, 128): {"prefill_d128_f16": ordinary, "decode_d128_f16": shared_single, "prefill_d256_f16": lookahead, "decode_d256_f16": swap},
+            # D192/V128 decode rides the D256 swap-AB tile at its envelope.
+            (192, 128): {
+                "prefill_d192_d128_f16": ordinary + ("sdpa_fwd_sm107_d192_multi_q",),
+                "decode_d128_f16": shared_single,
+                "decode_d256_f16": ("sdpa_fwd_sm107_d256_swap_ab",),
+            },
             (256, 256): {"prefill_d256_f16": lookahead + ("sdpa_fwd_sm107_shared_d256_lookahead",), "decode_d256_f16": ("sdpa_fwd_sm107_d256_swap_ab",)},
             (512, 512): {"prefill_d512_f16": ("sdpa_fwd_sm107_d512_role_split",), "prefill_d512_f16_2x2": ("sdpa_fwd_sm107_d512_2x2",)},
             (576, 512): {"prefill_d512_f16_2x2": ("sdpa_fwd_sm107_d512_2x2",)},
@@ -2092,10 +2100,10 @@ def test_sdpa_fwd_paged_d192x128_prefill_frost_L0(env_info, request, cudnn_handl
 # 512/512 and the (256, 512] envelope zero-padded. Every config below runs
 # unpinned and must land on FROST -- the routing gate and the served-engine
 # assertion are the shared _require_frost_sm100() / _exec_sdpa_on_frost() above
-# (which opts FROST in for the call, so the default placement -- backend-first
-# for paged d512 at s_q == 1 until the d512 decode tile lands -- is not what is
-# under test here; the kernel is). The measured gap on the FlashInfer shape is
-# a tracker row (SUPPORT_MATRIX_TRACKER.md, "Gaps at a glance").
+# (which opts FROST in for the call, so the default placement is not what is
+# under test here; the kernels are: paged decode within 16 packed rows lowers
+# onto the swap-AB decode tile on cc 10.0, the rest onto the d512 prefill
+# tiles).
 
 def _require_paged_d512_env():
     """Environment gates for the d512 paged configs below, checked BEFORE the
@@ -2211,10 +2219,8 @@ def test_sdpa_fwd_paged_d512_decode_frost_pinned_L0(env_info, h_kv, request, cud
     """DSv4-class d512 paged decode, pinned: b=8, 64 q heads over 1 (MQA) or 8
     (GQA) KV heads, d_qk = d_v = 512, s_q=1, mixed KV lengths up to 4096 incl. 0
     and 1, page 16, bf16 -- the FlashInfer decode-wrapper shape. Must run (a
-    WAIVED skip fails) and be served by FROST under the opt-in. This is the shape
-    the d512 prefill tile was measured on against the backend's paged decode
-    engine (tracker gap row; placement keeps the backend first there by default
-    until the d512 decode tile lands); a bisect of that number lands here."""
+    WAIVED skip fails) and be served by FROST under the opt-in; a bisect of the
+    measured decode gap on this shape lands here."""
     _require_paged_d512_env()
 
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)

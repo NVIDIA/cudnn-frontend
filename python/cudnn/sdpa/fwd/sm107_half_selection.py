@@ -82,6 +82,8 @@ def select_sm107_half_geometry(facts, knobs, *, flavor, packed_split, thd_decode
     def single_q():
         return shared.Geometry(shared.SINGLE_Q, d)
 
+    if decode_tile:
+        return mid.explicit_geometry(mid.SWAP_AB, facts, replace(resolved, tile_m=decode_tile))
     if d == 192 and facts.has_paged_kv and split == 1:
         return small.explicit_geometry(small.MULTI_Q, facts, resolved, d_flavor=d)
     # Uniform D64 uses the shared body for either THD split cache, dense
@@ -114,8 +116,6 @@ def select_sm107_half_geometry(facts, knobs, *, flavor, packed_split, thd_decode
         )
     ):
         return single_q()
-    if d == 256 and decode_tile:
-        return mid.explicit_geometry(mid.SWAP_AB, facts, replace(resolved, tile_m=decode_tile))
     if cga == 1 and facts.thd and ((d == 192 and not facts.has_paged_kv) or (d == 128 and split > 1)):
         return single_q()
     if d == 256:
