@@ -1208,6 +1208,17 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
                elem_size;
     }
 
+    // True when each token of a packed gradient holds all of its heads ([tokens, h, d]). The packed per-query-head dK /
+    // dV buffer reuses the gradient's head stride and scales its token stride and ragged offsets by h_q / h_kv, which
+    // only fits this layout. With the heads outermost ([h, tokens, d]) the query heads would overlap, so the padded
+    // buffer is used instead. The same goes for a head stride narrower than a row, which a single KV head may have
+    // because its own stride is never used.
+    static bool
+    heads_are_inside_each_token(Tensor_attributes const& grad) {
+        return grad.get_stride()[1] >= grad.get_dim()[3] &&
+               grad.get_dim()[1] * grad.get_stride()[1] <= grad.get_stride()[2];
+    }
+
     mutable bool has_workaround_padding_mask         = false;  // Will be edited in pre_validate_node()
     mutable int32_t s_q_for_workaround_padding_mask  = 0;      // Will be edited in pre_validate_node()
     mutable int32_t s_kv_for_workaround_padding_mask = 0;      // Will be edited in pre_validate_node()
@@ -2139,7 +2150,8 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
             dV_fullhead->set_data_type(attributes.inputs[input_names::Q]->get_data_type());
 
             if (attributes.outputs[output_names::dV]->get_ragged_offset() &&
-                attributes.max_total_seq_len_kv.has_value()) {
+                attributes.max_total_seq_len_kv.has_value() &&
+                heads_are_inside_each_token(*attributes.outputs[output_names::dV])) {
                 // map dV strides to dV_fullhead strides
                 std::vector<int64_t> dV_fullhead_stride = attributes.outputs[output_names::dV]->get_stride();
                 dV_fullhead_stride[2]                   = dV_fullhead_stride[2] * (h_q / h_v);  // sequence stride
@@ -2251,7 +2263,8 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
             dK_fullhead->set_data_type(attributes.inputs[input_names::Q]->get_data_type());
 
             if (attributes.outputs[output_names::dK]->get_ragged_offset() &&
-                attributes.max_total_seq_len_kv.has_value()) {
+                attributes.max_total_seq_len_kv.has_value() &&
+                heads_are_inside_each_token(*attributes.outputs[output_names::dK])) {
                 // sized THD dK_full_heads
                 // map dK strides to dK_fullhead strides
                 std::vector<int64_t> dK_fullhead_stride = attributes.outputs[output_names::dK]->get_stride();
