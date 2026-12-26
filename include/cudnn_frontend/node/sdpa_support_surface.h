@@ -1192,9 +1192,7 @@ SDPA_backward_attributes::verify_sdpa_backward_support_surface_for_implementatio
                         "(score_mod_bprop); use the composite implementation"};
             }
             // Dropout: the backward regenerates the forward's Philox mask from the seed / offset.
-            // Deterministic dQ: via the engine's STAGES knob pinned by the node (kv-ordered workspace reduction on
-            // SM90, split dK/dV and dQ kernels on SM10x, the dS workspace with a post-kernel dQ matmul on SM8x /
-            // SM12x).
+            // Deterministic dQ: the node sets the operation's determinism attribute and the engine picks the plan.
             if (!unified_layouts_ok && (max_total_seq_len_q.has_value() || max_total_seq_len_kv.has_value())) {
                 return {error_code_t::GRAPH_NOT_SUPPORTED,
                         "Unified SDPA backward node doesn't yet support max_total_seq_len_q/kv on this device"};
