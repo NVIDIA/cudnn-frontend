@@ -1258,8 +1258,9 @@ class SdpaFwdDsl(APIBase):
         LSE is built from, so ``Stats == score_max + ln(score_sum_exp)`` to fp32 rounding; a keyless
         row reads ``-inf`` / ``0`` (with a sink ``sink_logit`` / ``1``), like its LSE.  Plan-time state
         exactly like ``sample_lse``: None compiles the store out of the kernel.  Served by the f16/bf16
-        d128 prefill kernels (SM100 / SM107) on dense, unsplit, unpaged plans of the 2-CTA tile; every
-        other selection declines at ``check_support``.
+        d128 prefill kernels (SM100 / SM107) on dense, unsplit, unpaged plans of the 2-CTA tile.
+        On SM90, unsplit, unpaged FP16/BF16 plans support a dense maximum with optional Stats,
+        or packed score outputs sharing the packed Stats layout without sinks, bias or PackGQA.
 
         ``ragged_divisors`` (THD only): the (Q, O, Stats) elements-per-token
         divisors of the graph's ragged-offset tensors -- ``row_elems /
@@ -1987,8 +1988,13 @@ class SdpaFwdDsl(APIBase):
         return bool(getattr(self, "batch_invariant", False)) and self.split_kv > 1
 
     def _stats_planes(self) -> int:
-        """Planes of the split Stats region: 2 for the batch-invariant split's (ms, L) and the SM90 FP8 decode split's (max, log-sum), else 1."""
-        return 2 if self._bi_split() or (getattr(self, "_decode_fp8", False) and self.split_kv > 1) else 1
+        """Planes of the split Stats region: 2 for the batch-invariant split's (ms, L), 4 for the SM90 FP8 decode split's raw-max slab
+        (split_combine.RAW_STATS_PLANES), else 1."""
+        if getattr(self, "_decode_fp8", False) and self.split_kv > 1:
+            from cudnn.sdpa.fwd.kernels.sm100.split_combine import RAW_STATS_PLANES
+
+            return RAW_STATS_PLANES
+        return 2 if self._bi_split() else 1
 
     def _fp32_partial_split(self) -> bool:
         """Whether this launch's partials are fp32.
@@ -6506,9 +6512,13 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
     serves exact (128, 128) dense declarations outside ``config_sm90.NOT_SERVED`` and refuses
     the rest; a 64 x 64 tile the D512 body, which serves every head dim up to 512 and every
     declared feature. The 64 x 64 tile also serves exact (576, 512) MLA decode as
-    specified by config_sm90.head_dims_mismatch. With no tile pinned, an exact (128, 128) declaration D128 serves runs on
-    it and every other declaration on the D512 body. The choice is made once, in
-    ``check_support``.
+    specified by config_sm90.head_dims_mismatch. A standalone dense ``sample_score_max`` uses
+    the three-warpgroup body, including at D64 and D128. The graph API can also select
+    the 128 x 64 multi-Q tile for dense D192/V128 maxima. Packed score outputs share
+    the Stats layout and offsets, with separate storage for each requested output.
+    The three-warpgroup body uses native D192/V128 widths for either packed score output
+    and supports NATURAL and LPT scheduling on causal plans of that shape.
+    The choice is made once in ``check_support``.
 
     Q, K, V and O keep their declared strides: the kernel binds native TMA
     views over caller storage, with no BSHD gather. Dtype, shape, band,
@@ -6626,6 +6636,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         left = None if self.window_left is None or self.window_left >= envelope else int(self.window_left)
         right = None if self.window_right is None or self.window_right >= envelope else int(self.window_right)
 
+        dense_max = self.score_max_desc is not None and not self.thd
+        native_mla = (d_qk, d_v) == _SM90_D192_128_FLAVOR and (self.score_max_desc is not None or self.score_sum_exp_desc is not None)
         # The template this declaration lowers onto, decided once. A candidate has a template
         # (_SM90_KERNEL_FILES) and owns any pinned tile; pick_flavor takes the smallest candidate
         # that covers the head dims and serves every declared feature, else the D512 body. A pinned
@@ -6647,6 +6659,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             flavor
             for flavor in _SM90_FLAVORS
             if flavor in _SM90_KERNEL_FILES
+            and (not dense_max or flavor == _SM90_D512_FLAVOR)
             and self.tile_m in (None, _SM90_FLAVOR_TILES[flavor][0])
             and (self.tile_n in (None, _SM90_FLAVOR_TILES[flavor][1]) or (self._fp8 and self.tile_n in _SM90_FP8_KV_TILES.get(flavor, ())))
             # FP8 Q/K/V runs only the multi-Q body, at its exact head pairs, pinned or not.
@@ -6670,6 +6683,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._not_implemented_error_if(True, f"SM90 SDPA: {_sm90_d128_decline(d_qk, d_v, declared)}")
         tile_m, tile_n = _sm90_flavor_tiles(self.flavor)
         persistent_thd = self.thd and self.flavor in _SM90_MULTI_Q_THD_GEOMETRY and not (self.batch_invariant or self._fp8)
+        if dense_max and self.flavor == _SM90_D192_128_FLAVOR:
+            tile_n = selected_kernel.kv_tile
         if persistent_thd:
             tile_n = _SM90_MULTI_Q_THD_GEOMETRY[self.flavor][0]
 
@@ -6774,13 +6789,20 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             ),
             (self.kv_mask_desc is not None, "a per-key kv_mask"),
             (
-                (self.score_max_desc is not None or self.score_sum_exp_desc is not None) and not self.thd,
-                "score side outputs on dense graphs",
+                self.score_sum_exp_desc is not None and not self.thd,
+                "score_sum_exp on dense graphs",
             ),
             (
                 (self.score_max_desc is not None or self.score_sum_exp_desc is not None)
-                and (self.paged or self.has_sink or self.bias_desc is not None or self.pack_gqa or self.split_kv > 1 or self.batch_invariant),
-                "score side outputs with paged KV, a sink, a bias, PackGQA, split-KV or batch invariance",
+                and (
+                    self.paged
+                    or self.split_kv > 1
+                    or self.batch_invariant
+                    or self._fp8
+                    or low_bit_kv
+                    or (self.thd and (self.has_sink or self.bias_desc is not None or self.pack_gqa))
+                ),
+                "score outputs with paged KV, split-KV, batch invariance, FP8, low-bit KV, or THD with a sink, bias or PackGQA",
             ),
             (
                 self.bias_desc is not None and (self.thd or self.paged or self.split_kv > 1 or self.pack_gqa),
@@ -6871,16 +6893,20 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 strides.append((*pinned, 1))
             strides = tuple(strides)
         lse_stride = None
-        # The Stats-layout reference: Stats, else the first score output. The score outputs share Stats' declared layout, so
-        # the one packing classification below serves all of them.
+        # Packed scores share the Stats layout. Dense maxima bind their own strides at execution.
         stats_ref = next((d for d in (self.lse_desc, self.score_max_desc, self.score_sum_exp_desc) if d is not None), None)
         for desc in (self.score_max_desc, self.score_sum_exp_desc):
             if desc is not None:
                 self._check_dtype(desc, torch.float32, name=desc.name)
+                if dense_max:
+                    self._not_implemented_error_if(not dense_layout_ok((*desc.shape, 1), (*desc.stride, 1)), "score_max requires non-overlapping dense strides")
+                    continue
                 self._not_implemented_error_if(
                     tuple(desc.shape) != tuple(stats_ref.shape) or tuple(desc.stride) != tuple(stats_ref.stride),
                     f"{desc.name} must share the declared shape and strides of the Stats operand",
                 )
+        if dense_max:
+            stats_ref = self.lse_desc
         if stats_ref is not None:
             hs, ss = stats_ref.stride[1:]
             if self.thd:
@@ -6957,8 +6983,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             sched not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2), "SM90 SDPA supports only NATURAL/LPT/LPT_L2 single-tile scheduling"
         )
         self._not_implemented_error_if(
-            self.thd and sched != SCHED_NATURAL,
-            "SM90 SDPA: THD walks its live units with the natural single-tile work decoder; SCHED_LPT and SCHED_LPT_L2 are dense-only",
+            self.thd and sched != SCHED_NATURAL and not (native_mla and self.flavor == _SM90_D512_FLAVOR and band["causal"] and sched == SCHED_LPT),
+            "SM90 SDPA: THD requires NATURAL except for causal three-WG MLA with score outputs, which also serves LPT",
         )
         # The declared bound, as the planner's right_band_widening fact reads it; the canonical band drops one past Q + KV.
         right_widened = bool(self.window_right)
@@ -7020,7 +7046,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         self.params = Sm90TemplateParams(
             runtime_scale=getattr(selected_kernel, "runtime_scale", False),
             dtype_qkv=_SM100_DTYPE_QKV_CODE[self.q_desc.dtype] if self._fp8 else DTYPE_BF16 if self.q_desc.dtype == torch.bfloat16 else DTYPE_FP16,
-            head_tile=next(width for width in (128, 256, 512, 576) if max(d_qk, d_v) <= width),
+            head_tile=192 if native_mla and not persistent_thd else next(width for width in (128, 256, 512, 576) if max(d_qk, d_v) <= width),
             **band,
             thd_varlen=self.thd,
             has_lse=self.lse_desc is not None or self.split_kv > 1,
@@ -7114,7 +7140,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             # The standalone adapter already serves these richer declarations
             # on the D512 envelope; only select D64 inside its native subset. The batch-invariant class keeps the
             # three-warpgroup body, and per-tensor FP8 the multi-Q body.
-            self._native_d64 = why is None and not self.batch_invariant and not self._fp8
+            self._native_d64 = why is None and not self.batch_invariant and not self._fp8 and not dense_max
         if causal_walk and D128_CAUSAL_WALK_ROUTE:
             # A plan of at most one item per CTA, or of L at least _D128_ROUTE_MAX_L, takes the one-tile record
             # (D128_CAUSAL_WALK_ROUTE) under the alignment the template reads and the CTA count compile() gives the
@@ -7284,7 +7310,10 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
 
         ``bias_tensor`` (appended) is the ``sample_bias`` plan's additive bias; the prepared binder checks its
         dtype, shape, strides, alignment and device against the declaration. ``score_max_tensor`` / ``score_sum_exp_tensor``
-        (appended) are the THD plan's ``sample_score_max`` / ``sample_score_sum_exp`` outputs, laid out like Stats.
+        are the THD plan's packed FP32 outputs, laid out like Stats. A dense plan with ``sample_score_max``
+        requires a writable FP32 ``score_max_tensor`` on the plan device with shape (B, H_q, S_q[, 1])
+        or extra capacity on the batch and sequence axes. Only the active region is written.
+        Its address and non-overlapping strides may change on every call, independently of Stats.
 
         ``descale_q`` .. ``scale_s`` (appended, per-tensor FP8 only): one-element FP32 device scalars, as on the SM100
         adapter. descale_q / descale_k / descale_v are required; an omitted scale_o / descale_s / scale_s is 1; amax_o
@@ -7381,17 +7410,18 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             lse_geometry = None if stats_desc is None else (tuple(stats_desc.shape), tuple(stats_desc.stride))
             # SM90's host consumes natural scale units, including literal zero.
             execute_native_thd_tensors(spec, buffers, ws_ptr, stream, scale, lse_bhs_geometry=lse_geometry, scores=(score_max_tensor, score_sum_exp_tensor))
-        elif self.bias_desc is not None:
-            # A bias plan binds through the python dense frame (the native binder has no bias slots); the bias leg is
-            # unsplit and unpaged, so the frame carries no workspace.
+        elif self.bias_desc is not None or score_max_tensor is not None:
+            # Standalone bias and maximum plans use the Python frame. Both are unsplit and unpaged.
             from cudnn._torch_stream import device_context
             from .prepared import bind_dense, facts_of_tensor
 
-            names = ("q", "k", "v", "o", "lse", "sinks", "seq_kv_lens", "seq_q_lens", "bias")
+            names = ("q", "k", "v", "o", "lse", "sinks", "seq_kv_lens", "seq_q_lens", "bias", "score_max")
             with device_context(q_tensor.device):
                 facts = {
                     name: facts_of_tensor(t)
-                    for name, t in zip(names, (q_tensor, k_tensor, v_tensor, o_tensor, lse_tensor, sinks, seq_kv_lens, seq_q_lens, bias_tensor))
+                    for name, t in zip(
+                        names, (q_tensor, k_tensor, v_tensor, o_tensor, lse_tensor, sinks, seq_kv_lens, seq_q_lens, bias_tensor, score_max_tensor)
+                    )
                 }
                 frame = bind_dense(spec, facts, stream, int(stream))
                 # SM90's host consumes natural scale units, including literal zero.

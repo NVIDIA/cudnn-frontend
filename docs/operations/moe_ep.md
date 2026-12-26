@@ -1062,8 +1062,9 @@ for the supported calls, dimensions and top-k placement.
 - NVIDIA Rubin SM107 GPUs (compute capability 10.7): inference and training,
   including `training_wgrad`, backward standalone combine, and backward rank
   deduplication with `"baseline"` and `"rolling"`.
-- Blackwell SM100 supports ordinary training. Set `batch_invariant=True`
-  for inference on SM100 and for both inference and training on SM103.
+- For MXFP8, Blackwell SM100 supports ordinary training. Set
+  `batch_invariant=True` for MXFP8 inference on SM100 and for both MXFP8
+  inference and training on SM103.
   Both targets use the Blackwell training kernels. Backward requires
   epilogue combine and defaults to no rank deduplication. Enabling rank
   deduplication on Blackwell requires the DS3 preset on SM100 with the
@@ -1117,13 +1118,61 @@ Inference activation and expert weights accept:
 - MXFP8 `BlockScaledTensor` values with logical block axis 1.
 
 The current executable output format is BF16. The expert-combine path accepts
-BF16 or MXFP8. Batch-invariant execution requires BF16 combine.
+BF16 or MXFP8. Batch-invariant execution requires BF16 combine. For `compute_format=MoeFormat.NVFP4`,
+`MoeEp(...)` and ungrouped `autotune_inference(...)` raise `NotImplementedError`.
+With an explicit `ep_group`, `autotune_inference(...)` raises a collective
+`RuntimeError` that includes the failing rank’s `NotImplementedError`.
 
-Training accepts contiguous BF16/FP32 or MXFP8 block-scaled activation and
+MXFP8 training accepts contiguous BF16/FP32 or MXFP8 block-scaled activation and
 gradient inputs. Execution weights use the configured E4M3 or E5M2
 payload and blocked E8M0 scale layouts. The Rubin `training_wgrad` and
 `training_backward_with_wgrad` operations require E4M3. With E5M2, use
 `training_backward` to produce the gradients and WGrad operands.
+
+### NVFP4 MegaMoE training contract (SM100 family)
+
+When `MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=True, fc1_weight_layout=MoeEpFc1WeightLayout.GATE_THEN_UP, ...)`
+is prepared via `prepare_training(device=...)` on an SM100-family GPU (compute
+capability `10.x`, with CuTe DSL compiler ≥ CUDA 13.4 on SM107), the following
+requirements apply.
+
+- Keep `MoeEpConfig.batch_invariant=False` (the default), including on SM103.
+  NVFP4 training rejects `batch_invariant=True` during setup.
+
+- **Inputs**: `activation` must be a BF16 `torch.Tensor` of shape `(T, H)` with
+  `H` and `I` divisible by 128, `top_k <= 16`, and `experts_per_rank <= 256`
+  (misaligned contiguous views are safely staged); `topk_idx` is contiguous
+  `int32` `(T, K)` and `topk_weights` is contiguous `float32` `(T, K)`.
+- **Forward weight packs**: accepts either `MoeEpNvfp4FusedForwardWeights`
+  (TRT-native 16-row gate/up interleaved payload with SM100 `F8_128x4` swizzled
+  scales, constructed via `from_master_2d`, `from_logical`, or `from_trtllm`) or
+  logical K-packed (`axis=2`) `MoeEpNvfp4ForwardWeights` (`fc1` `[E_local, 2I, H]`,
+  `fc2` `[E_local, H, I]`, `MoeFormat.NVFP4`), colocated on the prepared device.
+- **Forward output bundle**: `prepare_training()` returns contracts for
+  `output`, `fc1_a`, `fc1_sfa`, `route_slots`, `valid_route_counts`,
+  `expert_offsets`, and `activation_norms`, plus `fc1_preact`, `saved_a`, and
+  `saved_sfa` when `recompute_fc1=False`. When `recompute_fc1=True`, those three
+  buffers are omitted from requirements and must be `None` in `out`.
+- **FC1 ring & recomputation**: `fc1_ring_slots=None` (the default) automatically
+  enables the bounded FC1 ring (`max(32, min_ring + 8)` token blocks) whenever
+  `nvfp4_fused_forward=True`, `fc1_ring_overlap=True`, and the ring shrinks the
+  worst-case intermediate pools; pass `fc1_ring_slots=0` to explicitly disable
+  the ring or a positive integer to request a minimum ring size. Setting
+  `fc1_ring_overlap=False` disables the ring when `fc1_ring_slots=None` and
+  rejects `fc1_ring_slots > 0` or non-zero `CUDNN_NVFP4_FUSED_RING_BLOCKS`.
+  `recompute_fc1=True` requires `nvfp4_fused_forward=True`.
+- **Unsupported entry points**: `prepare_training(enable_combine_wgrad=True)`
+  raises `ValueError`. Inference (`forward`, `autotune_inference`),
+  `autotune_training_forward`, `autotune_training_backward`, `training_backward`,
+  and `training_wgrad` raise `NotImplementedError` in the forward-only NVFP4 backend.
+  With an explicit `ep_group`, all three autotuning methods report the refusal
+  as a collective `RuntimeError`.
+- **EP1 / EP8 collectives**: EP1 or a single EP8 NVLink domain is supported;
+  environment overrides (`CUDNN_NVFP4_FUSED_GATHER_CLUSTERS`,
+  `CUDNN_NVFP4_FUSED_COMBINE_DEDUP`, `CUDNN_NVFP4_FUSED_HINT`,
+  `CUDNN_NVFP4_FUSED_RING_BLOCKS`) are validated and exchanged during
+  `prepare_training()` preflight so mismatched or malformed overrides fail
+  symmetrically across ranks.
 
 ## Tensor contracts
 

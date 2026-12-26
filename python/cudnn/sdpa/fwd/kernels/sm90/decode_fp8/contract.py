@@ -9,8 +9,6 @@ from dataclasses import dataclass, replace
 from cudnn import data_type
 from cudnn.frost.tile_dsl.constants import SCHED_NATURAL
 
-from .config import page_served
-
 NAME = "sdpa_fwd_sm90_decode_fp8"
 TEMPLATE_NAME = "decode_fp8"
 KERNEL_FILE = "sm90/decode_fp8/kernel.py"
@@ -18,6 +16,11 @@ LEGACY_ROW = "sdpa_fwd_prefill_sm90"
 # The MMA N axis: the KV head's query rows (H_q / H_kv heads x S_q tokens).
 MAX_ROWS = 64
 KV_TILE = 128
+
+
+def page_served(page_size: int) -> bool:
+    """Dense K/V (0), a page that divides the 128-key tile (at least the 8-row swizzle atom), or whole tiles per page."""
+    return page_size == 0 or (8 <= page_size <= 128 and 128 % page_size == 0) or (page_size > 128 and page_size % 128 == 0)
 
 
 def query_rows(facts) -> int:
