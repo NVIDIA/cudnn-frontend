@@ -3753,7 +3753,8 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
     width per cluster (the count the model's constants were fitted with);
     ``physical=True`` counts every CTA the cluster launches (D512: 4 for 2)."""
     if caps.implementation == _sm90_decode_fp8.NAME:
-        # One CTA per (row chunk, KV head, batch), split or not; a chunk's rows span at most this many tokens.
+        # One CTA per (row chunk, KV head, batch), split or not; a chunk's rows span at most this many tokens, and a window
+        # clips its walk from the first token's window start to the last token's diagonal.
         chunks, rows = _sm90_decode_fp8.row_chunks(facts.h_q, facts.h_kv, facts.s_q)
         tokens = min(facts.s_q, (rows - 1) // (facts.h_q // facts.h_kv) + 1)
         return _SplitKvLaunch(chunks, facts.h_kv, _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128), 1)
@@ -5522,6 +5523,7 @@ FUSED_D128_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 2): 256,
     (148, 4): 128,
     (148, 8): 64,
+    (148, 16): 8,
 }
 
 

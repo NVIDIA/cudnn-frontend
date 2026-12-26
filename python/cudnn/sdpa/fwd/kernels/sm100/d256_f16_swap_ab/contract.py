@@ -13,8 +13,9 @@ QUERY_TILES = (16, 32)
 CGA = 1
 
 # The in-launch reduction of the split partials (the engine's CLUSTER_K_REDUCE knob; kernel.py compile(cluster_combine=True)).
-# One unit's chunks form one thread-block cluster and reduce with the separate pass's lean group, which holds 8 splits.
-CLUSTER_REDUCE_SPLITS = (2, 8)
+# One unit's chunks form one thread-block cluster (non-portable past 8) and reduce with the separate pass's lean group
+# (G_LEAN_SMALL up to 8 splits, G_S up to 16).
+CLUSTER_REDUCE_SPLITS = (2, 16)
 CLUSTER_REDUCE_QUERY_TILE = 16
 CLUSTER_REDUCE_D_SHAPES = ((256, 256), (128, 128))
 # The form's head widths: whole warps of the epilogue (its range guard sits in front of a warp-collective load).

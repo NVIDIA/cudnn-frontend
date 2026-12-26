@@ -330,6 +330,15 @@ def test_sm107_decode_body_matches_the_sm100_body():
         ): "                if n_tiles > cutlass.Int32(0):",
         "            reduce_follows=final_o_tensor is not None,": "",
         "CLUSTER_COMBINE_BY_KNOB = True": "",
+        # The 16-column tile's one redux.sync max per column exists on the SM100 tile only; SM107 keeps the butterfly.
+        "from cudnn.frost.tile_dsl.rowwise import _target_has_redux_f32": "",
+        "\n".join(
+            (
+                "    if cutlass.const_expr(COLS == 16 and _target_has_redux_f32()):",
+                '        m = cute.arch.warp_redux_sync(x, "fmax")',
+                "        return cute.math.max(m, m, ftz=True)",
+            )
+        ): "",
         # The batch-invariant class's hooks outside its branches (taken false above) and its _bi_* functions: imports,
         # the BI constants, its register state, the raw-score reduction, the second row-sum parity slot.
         "from cudnn.frost.tile_dsl import fp_rn": "",
