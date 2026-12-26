@@ -259,7 +259,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
     (its ``const_expr(KEY_MASK)`` branches taken false, its host entries and its pinned hooks), the class's small-page
     gather stage (its ``const_expr(GATHER)`` branches taken false and its pinned hooks), the class's per-(token, KV head)
     FP8 scales (its ``const_expr(TH_KV)`` branches taken false, its ``_th_*`` functions, its scale-pool kernel arguments and
-    its pinned hooks), and the header prose. The
+    its pinned hooks), the class's NVFP4 K/V helpers (its ``_nvfp4_*`` functions), and the header prose. The
     optional cluster reducer and
     its host/compiler bindings are separate implementations, exercised by the cluster
     binding/GPU suites. A change to the shared partial producer still fails here."""
@@ -273,7 +273,9 @@ def test_sm107_decode_body_matches_the_sm100_body():
         lines = src.splitlines(keepends=True)
         omitted = set()
         for node in ast.parse(src).body:
-            if isinstance(node, ast.FunctionDef) and (node.name in ("compile", "cluster_combine_supported") or node.name.startswith(("_bi_", "_host", "_th_"))):
+            if isinstance(node, ast.FunctionDef) and (
+                node.name in ("compile", "cluster_combine_supported") or node.name.startswith(("_bi_", "_host", "_th_", "_nvfp4_"))
+            ):
                 start = min([node.lineno] + [d.lineno for d in node.decorator_list])
                 omitted.update(range(start, node.end_lineno + 1))
             if isinstance(node, ast.FunctionDef) and node.name == "_kernel":
@@ -337,8 +339,8 @@ def test_sm107_decode_body_matches_the_sm100_body():
             (
                 'BI = bool(getattr(CFG, "BI", 0))',
                 'BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))',
-                'if BI and (TILE_O not in (128, 256) or not (N_Q == 16 or (N_Q == 32 and TILE_O == 256 and int(getattr(CFG, "DTYPE_KV", -1)) in (0, 1)))):',
-                '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256, or the 32-row tile for FP8 K/V at D256")',
+                'if BI and (TILE_O not in (128, 256) or not (N_Q == 16 or (N_Q == 32 and TILE_O == 256 and int(getattr(CFG, "DTYPE_KV", -1)) in (0, 1, 4)))):',
+                '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256, or the 32-row tile for low-bit K/V at D256")',
             )
         ): "",
         # The class's split walk (multi-chunk and persistent split CTAs), whose code is its _bi_* functions.
@@ -420,7 +422,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
         ): "",
         "\n    th=None,": "",
         '\n            **({"th": (sf_k_tensor, sf_v_tensor, block_table_tensor, block_table_v_tensor)} if TH_KV else {}),': "",
-        # The batch-invariant class's FP8 K/V converter warps outside its branches.
+        # The batch-invariant class's low-bit (FP8 / NVFP4) K/V converter warps outside its branches and its _nvfp4_* helpers.
         "from cudnn.frost.tile_dsl.mma import mma_ss, mma_ts": "from cudnn.frost.tile_dsl.mma import mma_ss",
         "from cudnn.frost.tile_dsl.swizzle import swizzle_xor": "",
         "from cutlass.cute.arch.nvvm_wrappers import inline_ptx": "",
@@ -428,7 +430,13 @@ def test_sm107_decode_body_matches_the_sm100_body():
         "\n".join(
             (
                 'MIXED_FP8_KV = int(getattr(CFG, "DTYPE_KV", -1)) in (0, 1)',
-                "KV_STORAGE_DTYPE = (cutlass.Float8E4M3FN if CFG.DTYPE_KV == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE",
+                'NVFP4_KV = int(getattr(CFG, "DTYPE_KV", -1)) == 4',
+                "LOW_BIT_KV = MIXED_FP8_KV or NVFP4_KV",
+                "KV_PACK = 2 if NVFP4_KV else 1",
+                'V_SF_SWIZZLED = bool(getattr(CFG, "V_SF_SWIZZLED", 0))',
+                "if V_SF_SWIZZLED and not NVFP4_KV:",
+                '    raise ValueError("swap-AB: the swizzled V scale layout is NVFP4 K/V\'s")',
+                "KV_STORAGE_DTYPE = cutlass.Uint8 if NVFP4_KV else (cutlass.Float8E4M3FN if CFG.DTYPE_KV == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE",
                 'O_SCALE = bool(getattr(CFG, "O_SCALE", 0))',
                 'CONVERT_WARPS = int(getattr(CFG, "CONVERT_WARPS", 0))',
                 "CONVERT_WARP0 = CFG.TMALDG_WARP_ID + 1",
@@ -437,21 +445,25 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 "CVT_VIA_F16 = (CUDA_VERSION.major, CUDA_VERSION.minor) < (13, 2)",
                 "HALF_ROWS = TILE_N // 2",
                 "RAW_HALF_ELEMS = kvBufferElems // 2",
+                "RAW_ROW_BYTES = GRANU_ELEMS // KV_PACK",
+                "RAW_HALF_BYTES = RAW_HALF_ELEMS // KV_PACK",
+                "SF_ROW = TILE_K // 16",
+                "RAW_SF_OFF = RAW_HALF_BYTES",
                 "FP8_BOX_ROWS = min(KV_BOX_ROWS, HALF_ROWS)",
-                "RAW_GATHER = MIXED_FP8_KV and PAGED_KV and PAGE_SIZE < 8",
-                "RAW_GRANULES = TILE_K // 16",
-                "RAW_KEY_STRIDE = 32 // RAW_GRANULES if MIXED_FP8_KV else 1",
+                "RAW_GATHER = LOW_BIT_KV and PAGED_KV and PAGE_SIZE < 8",
+                "RAW_GRANULES = TILE_K // (16 * KV_PACK)",
+                "RAW_KEY_STRIDE = 32 // RAW_GRANULES if LOW_BIT_KV else 1",
                 'COPY_WARPS = int(getattr(CFG, "COPY_WARPS", 0))',
                 "RAW_PARTS = 1 + COPY_WARPS if RAW_GATHER else 1",
                 "K_TMEM_OFF = 128",
                 "COPY_WARP0 = CONVERT_WARP0 + CONVERT_WARPS",
                 "if COPY_WARPS and not RAW_GATHER:",
                 '    raise ValueError("swap-AB copy warps serve FP8 K/V over pages below one TMA box only")',
-                "if MIXED_FP8_KV:",
+                "if LOW_BIT_KV:",
                 "    TMEM_COLS = 512",
-                "TMEM_BAR_THREADS = 32 * (SOFTMAX_WARPS + 1) + (32 * CONVERT_WARPS if MIXED_FP8_KV else 0)",
-                "if (MIXED_FP8_KV or O_SCALE) and not (",
-                "    BI and MIXED_FP8_KV and CONVERT_WARPS == 4 and RAW_STAGES == (5 if N_Q == 16 else 4) and STAGES == 2 and TILE_K == 256 and not GATHER and not KEY_MASK",
+                "TMEM_BAR_THREADS = 32 * (SOFTMAX_WARPS + 1) + (32 * CONVERT_WARPS if LOW_BIT_KV else 0)",
+                "if (LOW_BIT_KV or O_SCALE) and not (",
+                "    BI and LOW_BIT_KV and CONVERT_WARPS == 4 and RAW_STAGES == (5 if N_Q == 16 else 4) and STAGES == 2 and TILE_K == 256 and not GATHER and not KEY_MASK",
                 "):",
                 '    raise ValueError("swap-AB FP8 K/V (o_scale is its descale_v): the batch-invariant D256 tile with its converter warps, no gather or key mask")',
             )

@@ -8,8 +8,8 @@ M axis and at most 16 live query rows on N, so a decode step exponentiates and m
 exact D64 and D128 over paged K/V with dense queries and at most 16 live rows per unit, both on the body's 128-wide head
 envelope (zero K-steps leave the D64 class's scores unchanged), and D256 at the body's native width; fused, or one absolute chunk per CTA (``KV_CHUNK_SPLIT``)
 with the ordered fixup, or the persistent live-chunk walk (``KV_CHUNK_SPLIT=2``). At D256 it also takes FP8 K/V
-(E4M3 / E5M2, optional per-tensor descales or per-(token, KV head) scales), widened exactly by the body's converter warps,
-without a key_mask.
+(E4M3 / E5M2, optional per-tensor descales or per-(token, KV head) scales) and NVFP4 K/V (E4M3 block scales, optional
+per-tensor descales), widened exactly by the body's converter warps, without a key_mask.
 """
 
 from dataclasses import dataclass, replace
@@ -23,7 +23,7 @@ from .contract import bi_cluster_fold_decline
 NAME = "sdpa_fwd_sm100_bi_swap"
 QUERY_TILE = 16
 LIVE_COLUMNS = 16
-# FP8 K/V at D256 also runs a 32-row tile (two 16-column softmax groups), so a packed MTP unit of 17 to 32 live rows
+# Low-bit K/V at D256 also runs a 32-row tile (two 16-column softmax groups), so a packed MTP unit of 17 to 32 live rows
 # (4 tokens x a group of 8) reads each K/V tile once.
 WIDE_QUERY_TILE = 32
 
@@ -41,9 +41,9 @@ PERSIST_CTAS_PER_SM = 4
 
 
 def gather_warps(facts) -> bool:
-    """Whether gather warps copy this graph's K / V pages (pages below 8 keys, FP16 / BF16 K/V). FP8 K/V's small pages are
+    """Whether gather warps copy this graph's K / V pages (pages below 8 keys, FP16 / BF16 K/V). Low-bit K/V's small pages are
     copied by the TMA warp into its raw slots, so every walk keeps its form."""
-    return _class.warp_gathered(facts) and facts.kv_dtype not in (data_type.FP8_E4M3, data_type.FP8_E5M2)
+    return _class.warp_gathered(facts) and facts.kv_dtype not in _LOW_BIT_KV
 
 
 def persistent_domain(facts) -> bool:
@@ -66,12 +66,17 @@ def _live_rows(facts, knobs) -> int:
     return facts.s_q * group
 
 
+# The K/V dtypes the D256 tile's converter warps widen.
+_LOW_BIT_KV = (data_type.FP8_E4M3, data_type.FP8_E5M2, data_type.FP4_E2M1)
+
+
 def _fp8_d256(facts) -> bool:
-    return facts.d_qk == 256 and facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2)
+    """Low-bit (FP8 or NVFP4) K/V at D256."""
+    return facts.d_qk == 256 and facts.kv_dtype in _LOW_BIT_KV
 
 
 def query_tile(facts, knobs) -> int:
-    """The tile width a unit's live rows need: 16, or 32 for FP8 K/V at D256 past 16 rows."""
+    """The tile width a unit's live rows need: 16, or 32 for low-bit K/V at D256 past 16 rows."""
     return WIDE_QUERY_TILE if _fp8_d256(facts) and _live_rows(facts, knobs) > LIVE_COLUMNS else QUERY_TILE
 
 
@@ -99,7 +104,7 @@ def placement_mismatch(facts, knobs):
         return "the batch-invariant swap-AB placement serves exact D64, D128 and D256"
     if facts.thd or not facts.has_paged_kv:
         return "the batch-invariant swap-AB placement serves dense queries over paged K/V"
-    if facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2):
+    if facts.kv_dtype in _LOW_BIT_KV:
         # The key_mask plans bind without the descales.
         if facts.has_key_mask:
             return "key_mask on the batch-invariant swap-AB placement serves FP16 / BF16 K/V"
@@ -111,12 +116,12 @@ def placement_mismatch(facts, knobs):
     if facts.h_kv <= 0 or facts.h_q % facts.h_kv:
         return "the batch-invariant swap-AB placement needs an integral Q/KV head ratio"
     if not 0 < _live_rows(facts, knobs) <= (WIDE_QUERY_TILE if _fp8_d256(facts) else LIVE_COLUMNS):
-        return "the batch-invariant swap-AB placement serves at most 16 live query rows per unit (32 with FP8 K/V at D256)"
+        return "the batch-invariant swap-AB placement serves at most 16 live query rows per unit (32 with low-bit K/V at D256)"
     if knobs is not None and knobs.pack_gqa and not _packs(facts):
         return "PackGQA on the batch-invariant swap-AB placement needs a group the adapter packs at this head dim"
     if knobs is not None:
         if knobs.tile_m not in (None, query_tile(facts, knobs)) or knobs.tile_n not in (None, 128):
-            return "the batch-invariant swap-AB placement is the 16-row tile (32-row for FP8 K/V at D256 past 16 rows) over 128-key tiles"
+            return "the batch-invariant swap-AB placement is the 16-row tile (32-row for low-bit K/V at D256 past 16 rows) over 128-key tiles"
         if knobs.cga not in (None, 1) or knobs.sched_policy not in (None, 0):
             return "the batch-invariant swap-AB placement runs one-CTA units on the direct grid"
         if knobs.cluster_reduce:

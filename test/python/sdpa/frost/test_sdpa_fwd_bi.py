@@ -2028,30 +2028,42 @@ def test_nvfp4_kv_scale_slabs_under_warm_stress():
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-@pytest.mark.parametrize("page", [64, 2])
-@pytest.mark.parametrize("walk", ["fused", "persistent"])
-@pytest.mark.parametrize("rows", [16, 32], ids=["tile16", "tile32-mtp"])
-def test_fp8_kv_swap_raw_slots_under_warm_stress(walk, page, rows, monkeypatch):
-    """FP8 K/V on the swap-AB decode placement: its converter warps hand each raw slot back to the TMA warp's refill right
-    after widening it (AGENTS.md Rule 11): a TMA refill at page 64, a cp.async refill at page 2. A paged decode over many
-    units stores the same O and Stats bytes across warm launches and behind a shared-memory poison, on the fused plan and
-    on the persistent walk (whose raw ring runs across segments); the reference is the half rows over the widened K/V on
+@pytest.mark.parametrize(
+    "kv, walk, page, rows",
+    [
+        pytest.param("e4m3", walk, page, rows, id=f"{'tile16' if rows == 16 else 'tile32-mtp'}-{walk}-{page}")
+        for page in (64, 2)
+        for walk in ("fused", "persistent")
+        for rows in (16, 32)
+    ]
+    + [pytest.param("nvfp4", "fused", 64, 16, id="nvfp4-tile16-fused-64"), pytest.param("nvfp4", "persistent", 2, 32, id="nvfp4-tile32-mtp-persistent-2")],
+)
+def test_low_bit_kv_swap_raw_slots_under_warm_stress(kv, walk, page, rows, monkeypatch):
+    """Low-bit K/V on the swap-AB decode placement: its converter warps hand each raw slot (NVFP4: its packed bytes and the
+    block-scale rows staged beside them) back to the TMA warp's refill right after widening it (AGENTS.md Rule 11): a TMA
+    refill at page 64, a cp.async refill at page 2. A paged decode over many units stores the same O and Stats bytes across
+    warm launches and behind a shared-memory poison, on the fused plan and on the persistent walk (whose raw ring runs
+    across segments); the reference is the half rows over the widened K/V (NVFP4: the dequantized values, unit descales) on
     the plan of the same knobs. ``tile32-mtp``: four-token steps at a group of 8 on the 32-row tile, whose ring has four raw
     slots."""
     import warm_stress
     from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.batch_invariant import PERSIST_CTAS_PER_SM
 
     if _SM not in (100, 103) or 256 not in FP8_KV_DIMS:
-        pytest.skip("the swap-AB placement takes FP8 K/V at D256 on SM100 / SM103")
+        pytest.skip("the swap-AB placement takes low-bit K/V at D256 on SM100 / SM103")
     dtype, d = torch.bfloat16, 256
     sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-    reqs = _problem(dtype, d, lengths=(700,) * sms, kv_dtype=torch.float8_e4m3fn)
-    decode = [(r, 699, 700) for r in range(len(reqs))]
     if rows == 32:
         monkeypatch.setitem(globals(), "H_Q", 16)
+    last = 696 if rows == 32 else 699
+    decode = [(r, last, 700) for r in range(sms)]
+    if kv == "nvfp4":
+        packed = _nvfp4_problem(d, lengths=(700,) * sms)
+        run = _nvfp4_dense(packed, decode, d, page=page, descale=(1.0, 1.0))
+        reqs = [(q, k[2], v[2]) for q, k, v in packed]
+    else:
         reqs = _problem(dtype, d, lengths=(700,) * sms, kv_dtype=torch.float8_e4m3fn)
-        decode = [(r, 696, 700) for r in range(len(reqs))]
-    run = _dense(reqs, decode, d, dtype, page=page)
+        run = _dense(reqs, decode, d, dtype, page=page)
     split = 0 if walk == "fused" else 2
     plan = next(
         (
@@ -2091,7 +2103,7 @@ def test_fp8_kv_swap_raw_slots_under_warm_stress(walk, page, rows, monkeypatch):
     # walk's a fixed grid of PERSIST_CTAS_PER_SM CTAs per SM.
     refills = sum(4 * groups * -(-q.shape[0] // 128) for q, _, _ in reqs)
     case = warm_stress.StressCase(
-        name=f"BI FP8 K/V swap-AB raw slots (D256 paged decode, {rows}-row tile, page {page}, {walk})",
+        name=f"BI {'NVFP4' if kv == 'nvfp4' else 'FP8'} K/V swap-AB raw slots (D256 paged decode, {rows}-row tile, page {page}, {walk})",
         launch=lambda: run.g.execute(run.vp, run.ws),
         outputs={"o": run.out["o"], "stats": run.out["stats"]},
         thread_blocks=groups * len(reqs) if walk == "fused" else PERSIST_CTAS_PER_SM * sms,
@@ -2099,6 +2111,43 @@ def test_fp8_kv_swap_raw_slots_under_warm_stress(walk, page, rows, monkeypatch):
         reference={out: half.out[out].clone() for out in ("o", "stats")},
     )
     warm_stress.assert_warm_stress(case)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103) or 256 not in NVFP4_KV_DIMS, reason="the swap-AB placement takes NVFP4 K/V at D256 on SM100 / SM103")
+@pytest.mark.parametrize("side", ["k", "v"])
+@pytest.mark.parametrize("page", [2, 16])
+def test_nvfp4_kv_swap_unaligned_block_scales(page, side):
+    """NVFP4 K/V on the swap-AB decode placement with one operand's block-scale pool one byte into its allocation: every
+    scale row misses cp.async's alignment and is stored byte by byte, by each copying warp at page 2 and by the TMA warp at
+    page 16, before the converters read the slot. Over a decode of many units (repeated raw-slot refills), every swap-AB
+    plan stores, launch after launch, the O and Stats bytes it stores over the aligned pool."""
+    d = 256
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    reqs = _nvfp4_problem(d, lengths=(700,) * sms)
+    decode = [(r, 699, 700) for r in range(sms)]
+    aligned = _nvfp4_dense(reqs, decode, d, page=page, descale=(1.0, 1.0))
+    offset = _nvfp4_dense(reqs, decode, d, page=page, descale=(1.0, 1.0), sf_offset=(side,))
+    assert sum(t.dtype == torch.float8_e4m3fn and t.data_ptr() % 2 == 1 for t in offset.vp.values()) == 1
+
+    swap = [p for p in offset.plans if offset.g.get_plan_name_at_index(p).startswith(SWAP)]
+    assert swap, "no swap-AB plan"
+    by_key = {_plan_key(aligned, p): p for p in aligned.plans}
+    for p in swap:
+        outs = []
+        for run, plan in ((aligned, by_key[_plan_key(offset, p)]), (offset, p)):
+            run.g.select_plan(plan)
+            run.g.build_plans()
+            ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+            for _ in range(1 if run is aligned else 3):
+                for out in ("o", "stats"):
+                    run.out[out].view(torch.uint8).fill_(0xFF)
+                run.g.execute(run.vp, ws)
+                torch.cuda.synchronize()
+                outs.append({out: run.out[out].view(torch.uint8).clone() for out in ("o", "stats")})
+        for i, got in enumerate(outs[1:]):
+            for out in ("o", "stats"):
+                assert torch.equal(got[out], outs[0][out]), (_plan_key(offset, p), side, page, i, out)
 
 
 @pytest.mark.L0
@@ -2116,17 +2165,29 @@ def test_fp8_kv_swap_declines_key_mask():
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103) or 256 not in FP8_KV_DIMS, reason="the swap-AB placement takes FP8 K/V at D256 on SM100 / SM103")
 @pytest.mark.parametrize("page", [1, 2, 4])
-@pytest.mark.parametrize("kv", ["fp8_tensor", "fp8_token_head"])
-def test_fp8_kv_d256_small_pages_keep_the_page16_rows(kv, page):
-    """FP8 K/V at D256 with per-tensor descales or per-(token, KV head) scales over pools of 1, 2 and 4 keys per page (the
-    swap-AB TMA warp copies each raw half slot with cp.async) store the bytes the same rows store at page 16 under every
+@pytest.mark.parametrize("kv", ["fp8_tensor", "fp8_token_head", "nvfp4"])
+def test_low_bit_kv_d256_small_pages_keep_the_page16_rows(kv, page):
+    """Low-bit K/V at D256 over pools of 1, 2 and 4 keys per page (the swap-AB TMA warp copies each raw half slot, and NVFP4's
+    block-scale rows, with cp.async): FP8 with per-tensor descales or per-(token, KV head) scales, and NVFP4 (V block scales
+    in the 4-token in-page layout at page 4, linear below), store the bytes the same rows store at page 16 under every
     offered plan (fused, one chunk per CTA and the persistent walk) and CUDA graph replay, for decode and multi-token
     decode."""
     dtype, d = torch.bfloat16, 256
-    if kv == "fp8_token_head":
-        reqs, descale = _th_problem(d, lengths=_lengths_for(d)), {}
+    if kv == "nvfp4":
+        reqs = _nvfp4_problem(d, lengths=_lengths_for(d))
+
+        def build(segments, pg):
+            return _nvfp4_dense(reqs, segments, d, page=pg, swizzle=page == 4)
+
     else:
-        reqs, descale = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn), {"descale": _DESCALE}
+        if kv == "fp8_token_head":
+            reqs, descale = _th_problem(d, lengths=_lengths_for(d)), {}
+        else:
+            reqs, descale = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn), {"descale": _DESCALE}
+
+        def build(segments, pg):
+            return _dense(reqs, segments, d, dtype, page=pg, **descale)
+
     n = reqs[0][0].shape[0]
     steps = {
         "decode": [(0, p, p + 1) for p in (0, 511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)],
@@ -2134,8 +2195,8 @@ def test_fp8_kv_d256_small_pages_keep_the_page16_rows(kv, page):
     }
     splits = set()
     for phase, segments in steps.items():
-        reference = _dense(reqs, segments, d, dtype, page=16, **descale).launch()
-        small = _dense(reqs, segments, d, dtype, page=page, **descale)
+        reference = build(segments, 16).launch()
+        small = build(segments, page)
         assert small.plans, f"{phase}: no plan at page {page}"
         for plan in small.plans:
             name = small.g.get_plan_name_at_index(plan)
@@ -2227,21 +2288,32 @@ def test_low_bit_kv_small_pages_off_sm100_get_no_plan(kv, page):
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103) or 256 not in FP8_KV_DIMS, reason="the swap-AB placement takes FP8 K/V at D256 on SM100 / SM103")
 @pytest.mark.parametrize("page", [16, 2])
-@pytest.mark.parametrize("kv", ["fp8_tensor", "fp8_token_head"])
-def test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile(kv, page, monkeypatch):
-    """Four-token steps at a group of 8 (32 live rows per KV head) pack into the swap-AB placement's 32-row tile with FP8
-    K/V at D256 (per-tensor descales or per-(token, KV head) scales), over TMA-loaded pages and pages the TMA warp copies;
-    every offered plan (fused, one chunk per CTA and the persistent walk, packed or not) stores the dense prefill's rows
-    bit for bit."""
+@pytest.mark.parametrize("kv", ["fp8_tensor", "fp8_token_head", "nvfp4"])
+def test_low_bit_kv_d256_packed_mtp_fills_the_32_row_tile(kv, page, monkeypatch):
+    """Four-token steps at a group of 8 (32 live rows per KV head) pack into the swap-AB placement's 32-row tile with
+    low-bit K/V at D256 (FP8 with per-tensor descales or per-(token, KV head) scales, or NVFP4), over TMA-loaded pages and
+    pages the TMA warp copies; every offered plan (fused, one chunk per CTA and the persistent walk, packed or not) stores
+    the dense prefill's rows bit for bit."""
     monkeypatch.setitem(globals(), "H_Q", 16)
     dtype, d = torch.bfloat16, 256
-    if kv == "fp8_token_head":
-        reqs, descale = _th_problem(d, lengths=_lengths_for(d)), {}
+    if kv == "nvfp4":
+        reqs = _nvfp4_problem(d, lengths=_lengths_for(d))
+
+        def build(segments, pg):
+            return _nvfp4_dense(reqs, segments, d, page=pg)
+
     else:
-        reqs, descale = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn), {"descale": _DESCALE}
+        if kv == "fp8_token_head":
+            reqs, descale = _th_problem(d, lengths=_lengths_for(d)), {}
+        else:
+            reqs, descale = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn), {"descale": _DESCALE}
+
+        def build(segments, pg):
+            return _dense(reqs, segments, d, dtype, page=pg, **descale)
+
     n = reqs[0][0].shape[0]
-    reference = _dense(reqs, _full(reqs), d, dtype, page=64, **descale).launch()
-    run = _dense(reqs, [(0, n - 4, n), (1, 513, 517), (2, 60, 64)], d, dtype, page=page, **descale)
+    reference = build(_full(reqs), 64).launch()
+    run = build([(0, n - 4, n), (1, 513, 517), (2, 60, 64)], page)
     wide = set()
     for plan in run.plans:
         name = run.g.get_plan_name_at_index(plan)
@@ -3371,10 +3443,13 @@ def _poisoned(shape, gen, scales):
     return torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8).cuda()
 
 
-def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False, window=None, nan_before_window=False, dtype=torch.bfloat16):
+def _nvfp4_dense(
+    reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False, window=None, nan_before_window=False, dtype=torch.bfloat16, sf_offset=()
+):
     """Dense padded Q over dense padded or paged NVFP4 K / V (``swizzle``: V scales in the 4-token in-page layout);
     ``thd``: ragged Q, O and Stats instead (paged K / V only). ``nan_before_window``: the pages wholly before the first
-    key a segment's first query row sees under ``window`` keep their poison (NaN scales), as recycled pages would."""
+    key a segment's first query row sees under ``window`` keep their poison (NaN scales), as recycled pages would.
+    ``sf_offset``: the operands (``"k"`` / ``"v"``) whose block-scale pool starts one byte into its allocation."""
     fp4, e4m3 = cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3
     g, vp = _graph(dtype), {}
     gen = torch.Generator().manual_seed(99)
@@ -3428,6 +3503,8 @@ def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, 
                 sf[i, :, (span if page is None else span[1] - span[0]) :] = 0
         if swizzle and name == "v":
             sf = _swizzle_sf(sf)
+        if name in sf_offset:
+            sf = torch.empty(sf.numel() + 16, dtype=torch.uint8, device="cuda")[1 : 1 + sf.numel()].view(sf.shape).copy_(sf)
         nodes[name] = g.tensor(dim=[rows[0], H_KV, rows[1], d], stride=[H_KV * rows[1] * d, rows[1] * d, d, 1], data_type=fp4)
         nodes[f"sf_{name}"] = g.tensor(dim=list(sf.shape), stride=list(sf.stride()), data_type=e4m3)
         vp[nodes[name]], vp[nodes[f"sf_{name}"]] = packed, sf.view(torch.float8_e4m3fn)
