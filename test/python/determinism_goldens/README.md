@@ -17465,3 +17465,18 @@ PyTorch 2.14.0+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0. From `test/python`:
 ```bash
 python3 -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py -k fp32_bias -q
 ```
+
+## HSTU forward, empty query sequence with func_tensor — 2026-12-24
+
+`test_qlen1_forward_empty_sequence_writes_no_rows` runs the `HSTUFwdSm100` forward with
+`func_tensor` and `max_seqlen_q == 1` (299 one-row query sequences plus one empty one, placed
+first, in the middle or last; full and partial custom masks; FP16/BF16; D32/64/128/256). Two
+runs into fresh outputs are byte-identical, and the whole output is byte-identical to a run of
+the same batch with the empty sequence removed (it owns no output rows). The output also matches
+an FP32 reference, and NaN guard rows before and after `o` stay untouched. 48 passed on B200 (SM100), CUDA 13.0.2,
+PyTorch 2.14.0+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0. Other batch changes, the backward, and
+SM103/SM107 are unverified. From `test/python`:
+
+```bash
+python3 -m pytest hstu/cutedsl/hstu_attention/test_hstu_block_sparse.py -k qlen1_forward_empty_sequence -q
+```
