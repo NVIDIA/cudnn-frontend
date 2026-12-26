@@ -83,6 +83,21 @@ def kv_tile_range(kv_len, split, n_split, first=None, end=None):
     return t0, t1
 
 
+def window_tiles(kv_len, q_len, first_tok, last_tok, window_left, top_left):
+    """A windowed chunk's first visible key and its tiles ``[first, end)``: from token ``first_tok``'s window start to token
+    ``last_tok``'s diagonal, clamped to ``kv_len``.
+
+    The bounds are computed in 64 bits and narrowed after the clamp: near the paged capacity ``2^31 - page`` a diagonal plus
+    127 wraps in Int32."""
+    shift = cutlass.Int64(0)
+    if cutlass.const_expr(not top_left):
+        shift = cutlass.Int64(kv_len) - cutlass.Int64(q_len)
+    kv = cutlass.Int64(kv_len)
+    lo_key = cutlass.min(cutlass.max(cutlass.Int64(first_tok) + shift - window_left, 0), kv)
+    hi_key = cutlass.min(cutlass.max(cutlass.Int64(last_tok) + shift + 1, 0), kv)
+    return cutlass.Int32(lo_key), cutlass.Int32(lo_key // KT), cutlass.Int32((hi_key + (KT - 1)) // KT)
+
+
 class SM90DecodeFp8:
     """The decode body for one declared problem; see the module docstring."""
 
@@ -312,13 +327,8 @@ class SM90DecodeFp8:
         lo_key = cutlass.Int32(0)
         if cutlass.const_expr(self.window_left is not None):
             # Only the tiles from the chunk's first token's window start to its last token's diagonal hold a visible key.
-            shift = cutlass.Int32(0)
-            if cutlass.const_expr(not self.top_left):
-                shift = kv_len - q_len
             last_tok = (cutlass.min(row0 + N, G * self.s_q) - 1) // G
-            lo_key = cutlass.max(row0 // G + shift - self.window_left, 0)
-            first = lo_key // KT
-            end = (cutlass.max(last_tok + shift + 1, 0) + (KT - 1)) // KT
+            lo_key, first, end = window_tiles(kv_len, q_len, row0 // G, last_tok, self.window_left, self.top_left)
         t0, t1 = kv_tile_range(kv_len, split, self.split_kv, first, end)
         # A runtime descale product can underflow to zero, and (-inf) * 0 would turn the empty running maximum and masked
         # keys into NaN; the smallest normal scale gives the same weights and keeps them at zero. A NaN descale fails the

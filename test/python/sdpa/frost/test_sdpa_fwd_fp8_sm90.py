@@ -781,6 +781,24 @@ def test_sm90_fp8_decode_tile_range_at_the_int32_capacity(n_split):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("n_split", [1, 3])
+@pytest.mark.parametrize("tokens", [(0, 0, 1), (0, 7, 8)], ids=["sq1", "sq8"])
+def test_sm90_fp8_decode_window_tile_range_at_the_int32_capacity(n_split, tokens):
+    """At the largest paged capacity (2^31 - 64 keys at page 64), a 31-key bottom-right window walks the last tile alone:
+    the window end rounds up past Int32 without wrapping, and the splits tile [2^24 - 1, 2^24) between them."""
+    import cutlass
+    from cudnn.sdpa.fwd.kernels.sm90.decode_fp8.kernel import kv_tile_range, window_tiles
+
+    first_tok, last_tok, q_len = tokens
+    kv_len = cutlass.Int32(2**31 - 64)
+    lo_key, first, end = (int(t) for t in window_tiles(kv_len, cutlass.Int32(q_len), first_tok, last_tok, 31, False))
+    assert lo_key == 2**31 - 64 - q_len - 31 and (first, end) == (2**24 - 1, 2**24), (lo_key, first, end)
+    ranges = [tuple(int(t) for t in kv_tile_range(kv_len, cutlass.Int32(s), n_split, first, end)) for s in range(n_split)]
+    walked = sorted(t for t0, t1 in ranges for t in range(t0, t1))
+    assert walked == [2**24 - 1], ranges
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("entry", [dict(quantized=False), dict(quantized=True, has_amax=True, has_scale_o=True, dtype_o="e4m3", has_sink=True)])
 def test_split_combine_takes_the_raw_max_slab_on_the_quantized_sink_free_entry_only(entry):
     """The raw-max Stats slab is read by the quantized sink-free entry, whose launch is always the module's own forms; every
