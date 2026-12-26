@@ -827,7 +827,7 @@ class Capabilities:
     # and the max, its PV operand times its V scale before the operand's rounding). A graph without them keeps the
     # pre-folded contract. APPENDED after small_pages (append-only contract above).
     kv_descales: frozenset = frozenset()
-    # The row stores score_max / score_sum_exp on THD (ragged) graphs, and on those only: they share Stats' packed layout and
+    # The row stores score_max / score_sum_exp on THD (ragged) graphs: they share Stats' packed layout and
     # ragged offsets (the owner's mismatch holds the conditions). APPENDED after kv_descales (append-only contract above).
     score_stats_thd: bool = False
     # The per-row key mask (python-only input ``key_mask``, SdpaGraphFacts.has_key_mask). APPENDED after score_stats_thd
@@ -867,16 +867,15 @@ def _sm90_d128_tile_mismatch(facts: "ga.SdpaGraphFacts", knobs: "SdpaFwdKnobs") 
         D128_FLAVOR,
         D192_128_FLAVOR,
         FLAVOR_TILES,
-        MULTI_Q_GEOMETRY,
-        MULTI_Q_THD_GEOMETRY,
+        multi_q_geometry,
         d128_graph_decline,
         d192_128_graph_decline,
         multi_q_graph_decline,
     )
 
     shape = (facts.d_qk, facts.d_v)
-    d192 = shape == D192_128_FLAVOR and not facts.thd
-    geometry = MULTI_Q_THD_GEOMETRY if facts.thd else MULTI_Q_GEOMETRY
+    d192 = shape == D192_128_FLAVOR and not facts.thd and not facts.has_score_max
+    geometry = multi_q_geometry(facts.thd, facts.has_score_max)
     wide = shape in geometry and (facts.thd or shape != D128_FLAVOR)
     tile_m, tile_n = (128, geometry[shape][0]) if wide else FLAVOR_TILES[shape if d192 else D128_FLAVOR]
     if knobs.tile_m not in (None, tile_m) or knobs.tile_n not in (None, tile_n):
@@ -1273,8 +1272,8 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
             capabilities.implementation == _sm90_d128_owner.NAME
             and not facts.has_paged_kv
             and (split_kv or 1) == 1
-            # Dense overrides compile the bounded body: half precision, no additive bias.
-            and (facts.thd or not (facts.has_bias or facts.is_fp8 or facts.is_mxfp8))
+            # Dense overrides use the bounded half-precision body without additive bias or score outputs.
+            and (facts.thd or not (facts.has_bias or facts.has_score_max or facts.is_fp8 or facts.is_mxfp8))
         )
     ):
         return "SM90 prepared launch retains fixed graph geometry; shape/stride overrides are unsupported"
@@ -1628,6 +1627,17 @@ def effective_sched_policies(capabilities: Capabilities, facts: "ga.SdpaGraphFac
     that carries them (``_selected_d_shape``), and name the SM120 decode tile,
     which walks its units in launch order (SCHED_NATURAL only).
     """
+    if capabilities.sm_lo == 90 and facts.thd and capabilities.score_stats_thd:
+        from .config_sm90 import D192_128_FLAVOR
+
+        if (
+            capabilities.implementation != _sm90_d128_owner.NAME
+            and facts.causal
+            and (facts.has_score_max or facts.has_score_sum_exp)
+            and (facts.d_qk, facts.d_v) == D192_128_FLAVOR
+        ):
+            return frozenset({SCHED_NATURAL, SCHED_LPT})
+        return frozenset({SCHED_NATURAL})
     if knobs is not None and sm120_decode_tile(capabilities, knobs.tile_m):
         return frozenset({SCHED_NATURAL})
     if capabilities.implementation == _sm90_d128_owner.NAME and facts.shape_overrides and not facts.thd:
@@ -1697,6 +1707,8 @@ def effective_tile_ns(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
     sm80_domains = _sm80_explicit_tile_domains(capabilities, facts, knobs)
     if sm80_domains is not None:
         return sm80_domains[1]
+    if capabilities.implementation == _sm90_d128_owner.NAME and not facts.thd and facts.has_score_max:
+        return frozenset({_sm90_d128_owner.geometry(facts).kv_tile})
     selected = _selected_d_shape(capabilities, facts, knobs)
     if (
         selected == (64, 64)
@@ -3487,16 +3499,13 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             return reason
 
     if facts.has_score_max or facts.has_score_sum_exp:
-        # The score side outputs are a dense-row store of the prefill epilogue (the row-level flags
-        # above admitted the ports): no THD slot, the paged specialization is not validated with
-        # them, and only the flavors in score_stats_d_shapes carry the store -- on the SELECTED
-        # flavor, like paged_d_shapes, so an envelope-served graph lands on the kernel the set names.
-        if facts.thd != capabilities.score_stats_thd:
-            return (
-                "score_max / score_sum_exp are served on THD (ragged) graphs only by this row"
-                if capabilities.score_stats_thd
-                else "score_max / score_sum_exp are served on dense graphs only (no THD / ragged)"
-            )
+        if facts.thd and not capabilities.score_stats_thd:
+            return "score_max / score_sum_exp are served on dense graphs only (no THD / ragged)"
+        if not facts.thd and capabilities.sm_lo == 90:
+            if facts.has_score_sum_exp:
+                return "score_sum_exp requires THD on SM90"
+            if any(getattr(port, "ragged_offset", None) is not None for port in (facts.score_max_t, facts.stats_t)):
+                return "dense SM90 score_max and Stats cannot use ragged offsets"
         if facts.has_paged_kv:
             return "score_max / score_sum_exp are not wired on the paged-KV flavors"
         if capabilities.score_stats_d_shapes is not None:
@@ -7378,7 +7387,7 @@ def _sm90_spec() -> EngineSpec:
             # Additive bias: mismatch's SM90 bias block keeps it dense, nonpaged, unsplit and unpacked; the D64 row
             # below clears it and the D128 row keeps it in the Q/K/V dtype.
             bias=True,
-            # score_max / score_sum_exp on THD graphs: the D512 body stores them (the D64 / D128 rows below clear them).
+            # The three-WG and multi-Q owners store packed scores and the dense maximum.
             score_max=True,
             score_sum_exp=True,
             score_stats_thd=True,
@@ -7417,7 +7426,7 @@ def _sm90_specs():
             tile_ns_by_d_shape=(),
         )
         if owner is _sm90_three_wg_owner:
-            # The policy row lists D192/V128 so it generates the dedicated engine's 128 x 96 set; this body pads it to D256.
+            # The policy row names D192/V128 separately for the 128-row sets. This body admits it through the D256 envelope.
             shapes = legacy.d_shapes - {D192_128_FLAVOR}
             capabilities = replace(
                 capabilities,
