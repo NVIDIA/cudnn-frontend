@@ -1255,9 +1255,9 @@ def test_decode_graph_d192_v128_rides_the_d256_envelope(H, KH, page, dtype):
     _assert_decode_tile_plan(plan, G=H // KH)
 
 
-def _d192_execute(q, k, v, lens, *, page, split_kv, seed=0):
-    """Execute one padded D192/V128 decode graph on the given BSHD tensors with the swap-AB plan pinned at ``split_kv``; returns
-    {"o", "lse"}."""
+def _d192_execute(q, k, v, lens, *, page, split_kv, seed=0, padded=True):
+    """Execute one D192/V128 decode graph on the given BSHD tensors with the swap-AB plan pinned at ``split_kv``; returns
+    {"o", "lse"}. ``padded=False`` declares no per-batch lengths (a dense cache of uniform ``lens``)."""
     import cudnn
     from cudnn.engines.manifest import family_for
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
@@ -1272,8 +1272,11 @@ def _d192_execute(q, k, v, lens, *, page, split_kv, seed=0):
     seq_q = torch.full((B, 1, 1, 1), s_q, dtype=torch.int32, device=dev)
     seq_kv = torch.tensor(lens, dtype=torch.int32, device=dev).view(B, 1, 1, 1)
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
-    qt, sq_t, sk_t = g.tensor_like(q_gpu), g.tensor_like(seq_q), g.tensor_like(seq_kv)
-    kw = dict(name="sdpa", q=qt, generate_stats=True, attn_scale=1.0 / math.sqrt(q.shape[3]), use_padding_mask=True, seq_len_q=sq_t, seq_len_kv=sk_t)
+    qt = g.tensor_like(q_gpu)
+    kw = dict(name="sdpa", q=qt, generate_stats=True, attn_scale=1.0 / math.sqrt(q.shape[3]), use_padding_mask=padded)
+    if padded:
+        sq_t, sk_t = g.tensor_like(seq_q), g.tensor_like(seq_kv)
+        kw.update(seq_len_q=sq_t, seq_len_kv=sk_t)
     if page:
         k_c, v_c, bt = _pools(k, v, page, True, seed)
         tk, tv = g.tensor_like(bt), g.tensor_like(bt)
@@ -1293,7 +1296,9 @@ def _d192_execute(q, k, v, lens, *, page, split_kv, seed=0):
     g.check_support()
     g.build_plans()
     assert _served_by(g, g._plan_index) == DECODE
-    vp = {qt: q_gpu, kt: k_c, vt: v_c, o: o_gpu, st: lse, sq_t: seq_q, sk_t: seq_kv}
+    vp = {qt: q_gpu, kt: k_c, vt: v_c, o: o_gpu, st: lse}
+    if padded:
+        vp.update({sq_t: seq_q, sk_t: seq_kv})
     if page:
         vp.update({tk: bt, tv: bt})
     g.execute(vp, torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8))
@@ -1302,16 +1307,21 @@ def _d192_execute(q, k, v, lens, *, page, split_kv, seed=0):
 
 
 @_gpu
-@pytest.mark.parametrize(("page", "split_kv"), [(0, 1), (64, 1), (64, 4)], ids=["dense", "paged64", "paged64_split4"])
-def test_decode_graph_d192_v128_determinism(page, split_kv):
+@pytest.mark.parametrize(
+    ("page", "split_kv", "padded"),
+    [(0, 1, True), (0, 4, False), (64, 1, True), (64, 4, True)],
+    ids=["dense", "dense_unpadded_split4", "paged64", "paged64_split4"],
+)
+def test_decode_graph_d192_v128_determinism(page, split_kv, padded):
     """The D192/V128 swap-AB plan at a pinned split: bitwise replays with fresh outputs under concurrent work, each sequence's
-    bytes unchanged alone, reordered, duplicated and beside changed neighbors, inputs preserved; the fp32 reference checks the values. A padded dense cache stays unsplit on this row (the shared no-split rule), so only the paged form splits.
+    bytes unchanged alone, reordered, duplicated and beside changed neighbors, inputs preserved; the fp32 reference checks the values. A padded dense cache stays unsplit on this row (the shared no-split rule); the dense split runs over a cache of uniform lengths
+    declared without them.
     """
     from determinism_utils import assert_bitwise, assert_replays, snapshot
 
     torch.manual_seed(11)
-    B, H, KH, S, dtype = 4, 24, 8, 1100, torch.bfloat16
-    lens = [1100, 0, 129, 640]
+    B, H, KH, S, dtype = 4, 24, 8, 1100 if padded else 1024, torch.bfloat16
+    lens = [1100, 0, 129, 640] if padded else [S] * B
     q = torch.randn(B, 1, H, 192, device="cuda", dtype=dtype)
     k = torch.randn(B, S, KH, 192, device="cuda", dtype=dtype)
     v = torch.randn(B, S, KH, 128, device="cuda", dtype=dtype)
@@ -1320,14 +1330,15 @@ def test_decode_graph_d192_v128_determinism(page, split_kv):
     def run(order, source_q=q):
         index = torch.tensor(order, device="cuda")
         pick = lambda t: t.index_select(0, index)  # noqa: E731
-        return _d192_execute(pick(source_q), pick(k), pick(v), [lens[i] for i in order], page=page, split_kv=split_kv)
+        return _d192_execute(pick(source_q), pick(k), pick(v), [lens[i] for i in order], page=page, split_kv=split_kv, padded=padded)
 
     expected = assert_replays(lambda: run(list(range(B))), repeats=3)
     ref_o, ref_lse = _ref(q, k, v, lens, None, 1.0 / math.sqrt(192))
     torch.testing.assert_close(expected["o"].float(), ref_o, atol=5e-2, rtol=0)
     live = ~torch.isinf(ref_lse)
     torch.testing.assert_close(expected["lse"][live], ref_lse[live], atol=5e-3, rtol=0)
-    assert (expected["o"][1] == 0).all() and torch.isneginf(expected["lse"][1]).all(), "the keyless sequence: O := 0, LSE := -inf"
+    if padded:
+        assert (expected["o"][1] == 0).all() and torch.isneginf(expected["lse"][1]).all(), "the keyless sequence: O := 0, LSE := -inf"
     for order in ([2], [3, 0, 2, 1], [2, 2]):
         index = torch.tensor(order, device="cuda")
         assert_bitwise(snapshot(run(order)), {name: value.index_select(0, index) for name, value in expected.items()}, f"batch order {order}")
