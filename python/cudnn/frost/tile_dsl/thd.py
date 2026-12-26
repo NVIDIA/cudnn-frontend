@@ -577,6 +577,7 @@ def thd_decode_unit_prefix(
     reverse_rows: bool,
     cu0=None,
     prefix0=None,
+    interleave_heads=False,
 ) -> tuple:
     """:func:`thd_decode_unit`'s ``(q_tile_idx, batch, head)`` through the remap-ordered work prefix
     :func:`write_thd_work_prefix` published at ``THD_WORK_PREFIX_OFF`` -- a binary search over ``B + 1``
@@ -584,7 +585,7 @@ def thd_decode_unit_prefix(
 
     Same contract as the walk: the prefix was built from the Q prefix with THIS ``q_tile`` and ``n_qh``
     (the setup launch's ``cga_tile_m`` / ``n_qh``), a uid past the live total keeps ``batch == n_batch``,
-    the head is the major axis within a sequence (consecutive units sweep one head's tiles) and
+    the head is the major axis within a sequence unless interleave_heads makes the tile index major, and
     ``reverse_rows`` walks a sequence's tiles from the diagonal back.  ``n_batch == 1`` reads no prefix
     (the setup launch publishes only the live total there).  ``cu0`` / ``prefix0`` (defaults = the forward
     layout) select the prefix the units run along (``2B + 1`` for kv-block units) and the table's word --
@@ -612,8 +613,12 @@ def thd_decode_unit_prefix(
         s_b = cutlass.Int32(meta[cuq0 + b + cutlass.Int32(1)]) - cutlass.Int32(meta[cuq0 + b])
         tb = (s_b + q_tile - cutlass.Int32(1)) // q_tile
         if local < tb * n_qh:
-            head = local // tb
-            qt = local % tb
+            if cutlass.const_expr(interleave_heads):
+                qt = local // n_qh
+                head = local % n_qh
+            else:
+                head = local // tb
+                qt = local % tb
             if cutlass.const_expr(reverse_rows):
                 qt = tb - cutlass.Int32(1) - qt
             f_batch, f_head, f_qt = b, head, qt

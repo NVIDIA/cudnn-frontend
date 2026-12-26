@@ -2837,6 +2837,32 @@ def test_stage3_single_launch_dq_is_bitwise_the_per_member_launches(monkeypatch,
         )
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("sq,total,hc", [(45056, 67584, 4), (45056, 69632, 2), (27648, 55296, 8), (24576, 49152, 4), (65536, 67584, 1)])
+def test_thd_gqa_head_chunks(monkeypatch, sq, total, hc):
+    from cudnn.sdpa.bwd import api_dsl_sm107 as sm107
+    from cudnn.sdpa.bwd.config_sm100 import validate_matmul_params
+
+    monkeypatch.setattr(sm107._prepared, "_sm", lambda api: 107)
+    kwargs = dict(b=4, hq=16, hkv=1, sq=sq, skv=sq, thd=True, is_causal=True, max_total_seq_len_q=total, max_total_seq_len_kv=total)
+    api = _adapter(sm107.SdpaBwdDslSm107, **kwargs)
+    assert api.check_support()
+    assert api._qh_chunk == hc
+    assert api._template_params().thd_head_subgroups == (hc > 1)
+    assert api.scratch_workspace_bytes() < (25 if (sq, total) in ((27648, 55296), (45056, 67584)) else 14) << 30
+    plan = {k: shape for k, shape, _ in api._scratch_shapes()}
+    assert plan["ds_ws"] == (1, hc, total + 4 * 256, sq)
+    assert plan["dv_part"] == plan["dk_part"] == (1, total, 16, 256)
+    mod = types.SimpleNamespace(CFG=types.SimpleNamespace(TILE_M=128, CTA_MMA=2))
+    dk, dq = api._stage3_records(mod, (256, 256))
+    for record in (dk, dq):
+        validate_matmul_params(record)
+        assert record.thd_causal_order
+    assert dq.b_head_group == 16
+    monkeypatch.setattr(sm107, "DQ_SINGLE_LAUNCH", False)
+    assert _adapter(sm107.SdpaBwdDslSm107, **kwargs)._qh_chunk == 16
+
+
 # --------------------------------------------------------------------------- the prepared launch (Rubin): the graph binds its pack into ONE artifact
 
 
