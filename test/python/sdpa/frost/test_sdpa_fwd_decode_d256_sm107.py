@@ -318,7 +318,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
         ): "",
         # The in-launch reduction of a split (CLUSTER_K_REDUCE) exists on the SM100 tile only. Each hook is
         # pinned as exact text, so an edit to one fails here; the partial producer around them stays shared.
-        "from cudnn.sdpa.fwd.kernels.sm100.split_combine import G_LEAN_SMALL as _FOLD_MAX_SPLITS, lean_fold_quad, lean_fold_stats": "",
+        "from cudnn.sdpa.fwd.kernels.sm100.split_combine import G_S as _FOLD_MAX_SPLITS, lean_fold_quad, lean_fold_stats": "",
         "    reduce_follows: cutlass.Constexpr[bool] = False,": "",
         "\n".join(
             (
