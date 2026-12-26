@@ -146,6 +146,32 @@ def test_decay_split_preserves_moving_history(opt_in):
 
 
 @requires_hopper
+def test_decay_split_truncated_history_replay():
+    from determinism_utils import assert_replays
+    from linear_attention.determinism import check_reference, pack, run, sequences
+
+    inputs = pack(sequences("kda", (129,), heads=1, key_dim=128, value_dim=128))
+    inputs["g"].zero_()
+    inputs["beta"].zero_()
+    options = dict(
+        plan_name=ENGINE,
+        batch_invariant=False,
+        enable_gate_decay_split=True,
+        use_qk_l2norm_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        safe_gate=True,
+        a_log=torch.zeros(1, device="cuda"),
+        dt_bias=torch.zeros(1, 128, device="cuda"),
+    )
+    result = assert_replays(lambda: run("kda", inputs, backward=False, **options))
+    # Zero logits give log decay -2.5. Six 16-token chunks cross -300 in log2
+    # space, so the last two pieces start without the incoming state.
+    inputs["g"].fill_(-2.5)
+    inputs["beta"].fill_(0.5)
+    check_reference("kda", inputs, result, backward=False, l2norm_eps=1e-6)
+
+
+@requires_hopper
 def test_decay_split_requires_opt_in_and_bounded_inputs(monkeypatch):
     from cudnn.linear_attention.hopper import cuda_host
 
