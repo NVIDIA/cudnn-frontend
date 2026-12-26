@@ -932,12 +932,13 @@ def _paged_load_tile(
     """One paged K or V tile as ``n_boxes`` row boxes through the block table
     (same contract as prefill_d128_f16_sm100._paged_load_tile: boxes past the
     batch's live pages take page -1 = TMA-OOB zeros, bytes still credited).
-    Call with the whole warp: lane l reads the page ids of boxes l, l + 32, ... up front, so the table reads overlap
-    instead of each waiting behind the previous box's TMA issue."""
+    Pages below 8 keys (one box per page, up to 128 boxes): call with the whole warp; lane l reads the page ids of boxes
+    l, l + 32, ... up front, so the table reads overlap instead of each waiting behind the previous box's TMA issue."""
     bt = cutlass.make_array_view(block_table_tensor)
     last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
+    gather_ids = PAGE_SIZE < 8 and n_boxes > 1
     lane_pages = []
-    if cutlass.const_expr(n_boxes > 1):
+    if cutlass.const_expr(gather_ids):
         lane = cute.arch.lane_idx()
         for c in cutlass.range_constexpr((n_boxes + 31) // 32):
             lane_box = cute.math.min(lane + cutlass.Int32(c * 32), cutlass.Int32(n_boxes - 1))
@@ -947,7 +948,7 @@ def _paged_load_tile(
         g = kv_tile * cutlass.Int32(CFG.TILE_N) + row_off + cutlass.Int32(j * box_rows)
         slot = g // cutlass.Int32(PAGE_SIZE)
         row_in_page = g % cutlass.Int32(PAGE_SIZE)
-        if cutlass.const_expr(n_boxes > 1):
+        if cutlass.const_expr(gather_ids):
             page_live = cute.arch.shuffle_sync(lane_pages[j // 32], j % 32)
         else:
             page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
