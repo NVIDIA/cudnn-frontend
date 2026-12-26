@@ -382,8 +382,36 @@ out = cudnn.ops.grouped_gemm_glu_forward(
 
 | Option | Effect | Use |
 |---|---|---|
-| `use_pdl=True` | The GEMM launches as the programmatic dependent of the kernel before it on the stream, so it can start before that kernel ends; at exit every thread waits for that grid (`griddepcontrol.wait`). With `N_CHUNK` and its own reset, that kernel is the reset, and the wait moves to entry (see §3, Reset). It is rejected whenever the GEMM call enqueues its helper kernel right before the GEMM (discrete weights, or the dynamic scheduler with neither `streaming_signal_capacity` nor a caller's `scheduler_counter`), other than that own reset: the GEMM reads what the helper writes (B descriptors, the claim counter) before its exit wait. The constructor rejects what it can tell; the dependence on `scheduler_counter` is rejected at trace time. | The GEMM runs beside its producer on one stream (`streaming_signal_capacity`), or `N_CHUNK` with its own reset. |
+| `use_pdl=True` | The GEMM launches as the programmatic dependent of the kernel before it on the stream, so it can start before that kernel ends; at exit every thread waits for that grid (`griddepcontrol.wait`). With `N_CHUNK` and its own reset, that kernel is the reset, and the wait moves to entry (see §3, Reset). It is rejected whenever the GEMM call enqueues its helper kernel right before the GEMM (discrete weights without `descriptors_prebuilt=True`, or the dynamic scheduler with neither `streaming_signal_capacity`, a caller's `scheduler_counter`, nor `N_CHUNK` `caller_reset=True` with `descriptors_prebuilt=True`), other than that own reset: the GEMM reads what the helper writes (B descriptors, the claim counter) before its exit wait. The constructor rejects what it can tell; the dependence on `scheduler_counter` is rejected at trace time. | The GEMM runs beside its producer on one stream (`streaming_signal_capacity`), or `N_CHUNK` with its own reset. |
 | `launch_pdl_dependents_at_entry=True` (plain, GLU, block-scaled quant and dGLU kernels) | The GEMM lets its own dependent launch at entry. With `streaming_signal_capacity` it does so once each CTA's claims have ended instead: a kernel that lets its dependents launch must not then wait on a grid that may still need SMs, and before its last claim the GEMM waits on the producer. `producer_is_pdl_primary=True` keeps the release at entry; set it only when the producer is the GEMM's PDL primary on the same stream, so every producer CTA is resident or done before the GEMM launches. | A second GEMM on the same counter, an `N_CHUNK` consumer, or the next GEMM of a chain takes the SMs this grid leaves. |
+| `descriptors_only=True` / `descriptors_prebuilt=True` (SM100/103 low-level `*Kernel` classes) | Splits per-expert TMA descriptor construction (`helper_kernel`) out of the GEMM call so discrete weights (and stock block-scaled wgrad) can run inside a single-stream PDL / streaming-signal chain without an inline `helper_kernel` breaking the PDL dependency. Mutually exclusive; `descriptors_only=True` runs without `use_pdl=True` and leaves dynamic scheduler counters untouched. | See §5a below. |
+
+### 5a. Prebuilt per-expert TMA descriptors (`descriptors_only` / `descriptors_prebuilt`)
+
+On SM100/103, the eight low-level grouped GEMM kernel classes (`BlockScaledMoEGroupedGemmGluBiasKernel`,
+`MoEGroupedGemmGluBiasBf16Kernel`, `BlockScaledMoEGroupedGemmDgluDbiasKernel`, `MoEGroupedGemmDgluDbiasBf16Kernel`,
+`BlockScaledMoEGroupedGemmQuantKernel`, `MoEGroupedGemmBf16Kernel`, `BlockScaledMoEGroupedGemmWgradKernel`, and
+`MoEGroupedGemmWgradBF16Kernel`) accept two mutually exclusive compile-time flags:
+
+1. **Stage 1 (`descriptors_only=True`, `use_pdl=False`)**: Launches only `helper_kernel` to build per-expert TMA
+   descriptors into the caller-owned `workspace`, publishes them with `fence.proxy.tensormap::generic.release.gpu`, and
+   returns without touching dynamic scheduler counters or launching the main GEMM.
+2. **Stage 2 (`descriptors_prebuilt=True`, optionally with `use_pdl=True`, `streaming_signal_capacity`,
+   `streaming_output_notify`, or wgrad `pdl_mode="trigger_then_wait_at_exit"`)**: Skips descriptor construction in
+   `helper_kernel` and launches the main GEMM directly, reading the prebuilt descriptors from `workspace`.
+
+Ordering and CUDA-graph contract:
+
+- **Workspace layout match:** Compile Stage 1 and Stage 2 with the same `weight_mode`, `expert_cnt`, tile/cluster shape,
+  and streaming configuration so both agree on `get_workspace_bytes()` and descriptor/signal offsets.
+- **Reset before Stage 1:** Any workspace zeroing or `reset_streaming_signal_workspace` that touches `[0, desc_bytes)`
+  must run *before* the `descriptors_only=True` launch.
+- **Complete Stage 1 before the PDL chain:** `descriptors_only=True` must complete before the PDL chain starts; never
+  make `descriptors_only=True` the immediate PDL primary of a `wait_at_exit` `descriptors_prebuilt=True` GEMM.
+- **Workspace reuse & CUDA Graph replay:** Stage 1 publishes each descriptor via `store_tma_desc(..., publish=True)` and
+  Stage 2's TMA warps acquire each expert's descriptor via `fence.proxy.tensormap::generic.acquire.gpu`
+  (`tensormap_ptr_for_copy(..., acquire=True)` / `acquire_tma_desc`). Reusing the same workspace across layers or
+  replaying a captured CUDA graph that overwrites descriptors in place is therefore coherent.
 
 ## 6. Sketches
 

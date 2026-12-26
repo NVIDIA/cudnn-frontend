@@ -532,7 +532,7 @@ def record_class(
     checks: str,
     others: str = "other processes not observed",
     clocks: Sequence[str] = ("clocks not observed",),
-    passes: str = "",
+    passes: Sequence[str] = "",
 ) -> Tuple[str, List[str]]:
     """``(class, reasons)`` of a run, the reasons in the order of the conditions.  A run is ``controlled`` only when every
     condition was observed by the run itself; each argument is a condition, or the reason it is not met (``""``: met):
@@ -541,7 +541,7 @@ def record_class(
     all hold; ``others`` -- why the run cannot say it had the GPU alone; ``clocks`` -- every reason for which its clocks
     are not a controlled run's (one reason, or several); ``passes`` -- of a run whose prompt is fed in prompt passes,
     why its time to first token is no figure of record (``PASS_FALLBACK_ROWS``: a block of a pass is on a fallback
-    row)."""
+    row; one reason, or several)."""
     reasons = [
         "reduced model" if reduced else "",
         "fallback rows present" if fallback_rows else "",
@@ -549,7 +549,7 @@ def record_class(
         checks,
         others,
         *([clocks] if isinstance(clocks, str) else clocks),
-        passes,
+        *([passes] if isinstance(passes, str) else passes),
     ]
     reasons = [reason for reason in reasons if reason]
     return (ORIENTATION if reasons else CONTROLLED), reasons

@@ -4,9 +4,14 @@
 """Host-only tests of two kernel rows of a prompt pass of the model sample (``samples/models``): the two projections of a
 linear-attention layer, each on the decode step's own row at the rows of a pass.
 
-* ``projection.fp8.out`` on the library's 8-bit multiply (``flashinfer.bmm_fp8``), stack ``native``, 2 to 8,192 rows;
+* ``projection.fp8.out`` on the library's 8-bit multiply (``flashinfer.bmm_fp8``), stack ``native``, from 2 rows to
+  the row in front of the first of the graph's row (``configs.GRAPH_OUT_FIRST``);
 * ``projection.fp8.in`` on ``cudnn.Fp8ProjectionDecode`` (``fe.fp8_projection_decode``), stacks ``native`` and
-  ``fe-entries``, 2 to 32 rows -- a pass of more rows keeps the block on its reference chain.
+  ``fe-entries``, 2 to 32 rows.
+
+A pass of more rows runs both on a graph the sample builds (``fe.batch_invariant_matmul_fp8``), whose rows stand between
+these and the chains: ``test_model_samples_prompt_graph_block.py`` holds those rows; here they are named where a
+selection or a plan reaches them.
 
 Stand-ins for the two adapters run here: the reference multiply under the row's key, on the bf16 copy of the weight.
 With them a pass leaves the bytes of the reference chain, so these tests hold everything of the rows but the kernels'
@@ -51,9 +56,13 @@ ROUTE = "prompt-pass"
 IN, OUT, RECURRENCE = "projection.fp8.in", "projection.fp8.out", "linear_attention.prompt"
 ATTENTION = "attention.prompt"  # the attention layer of a pass: on the gated attention block where a row of that block serves (one sequence and four)
 ENTRY_KEY, LIBRARY_KEY, CHAIN_KEY = "fe.fp8_projection_decode", "flashinfer.bmm_fp8", "torch_ref.linear"
+GRAPH_KEY = "fe.batch_invariant_matmul_fp8"  # the row behind each of the two: a graph the sample builds, to the rows of a pass
 BAND = "bf16_rounding"
 BYTE_LINES = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
 LAST_ROWS = 32  # the last row count of the in-projection's row
+#: the blocks of the MLP and of the head, which have kernel rows of a pass of their own (``test_model_samples_prompt_mlp_head.py``):
+#: where a test of this module states the whole list of what serves a pass, they are held to their chains
+BEHIND = ("mlp.gate_up", "mlp.down", "output_head.quantize", "output_head")
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -165,23 +174,27 @@ def _judged(checks, block):
 
 
 # ---------------------------------------------------------------------- the rows
+@pytest.mark.cpu_only_test
 def test_the_rows_of_the_projections_and_where_they_serve():
     """The first row of each projection of a pass is the decode step's own row -- key, band, form, call sites, widths,
-    stacks -- on compute capability 10.0 alone, the class it has run on at the rows of a pass, from two rows up to the
-    step's own ceiling: 32 rows for the entry of the in-projection, the rows of a pass for the library's multiply.  No
-    ceiling is lifted and no row of a verify step is a row of a pass.  The chain below serves everywhere else: the
-    other stacks, the other GPU classes, the other 10.x classes included, a pass of more rows than the row, a model of
-    other widths.  What counts is the rows of a pass, never its tokens."""
+    stacks -- on compute capability 10.0 alone, the class it has run on at the rows of a pass, from two rows: to the
+    step's own ceiling of 32 rows for the entry of the in-projection, and to the row in front of the graph's first for
+    the library's multiply, whose step row names no ceiling.  No ceiling is lifted and no row of a verify step is a row
+    of a pass.  Behind it stands the row of the graph, and the chain below serves everywhere else: the other stacks,
+    the other GPU classes, the other 10.x classes included, a model of other widths.  What counts is the rows of a
+    pass, never its tokens."""
     from model_samples import blocks, providers, tie_out
     from model_samples.blocks import DeviceFacts
     from model_samples.providers import fe, flashinfer_calls
     from model_samples.qwen_dense import QwenDense, configs
 
     step, table = configs.PROVIDERS, configs.PROMPT_PROVIDERS
-    declared = ((IN, ENTRY_KEY, ("native", "fe-entries"), (2, LAST_ROWS)), (OUT, LIBRARY_KEY, ("native",), (2, configs.PASS_ROWS)))
+    first_out = configs.GRAPH_OUT_FIRST["native"]  # the first row count of the graph's row of the out-projection on the library's stack
+    declared = ((IN, ENTRY_KEY, ("native", "fe-entries"), (2, LAST_ROWS)), (OUT, LIBRARY_KEY, ("native",), (2, first_out - 1)))
     for block, key, stacks, rows in declared:
-        assert [row.key for row in table[block]] == [key, CHAIN_KEY], "one kernel row, above the chain"
-        row, chain = table[block]
+        keys = [row.key for row in table[block]]
+        assert (keys[0], keys[-1]) == (key, CHAIN_KEY) and set(keys[1:-1]) == {GRAPH_KEY}, "the step's row, the graph's behind it, above the chain"
+        row, chain = table[block][0], table[block][-1]
         assert chain.band == "same" and chain.stacks == configs.EVERY and chain.classes == ("any",) and chain.fallback == "reference chain"
         of_step = next(r for r in step[block] if r.key == key and r.stacks == stacks and r.tokens[0] == 1)
         same = ("key", "band", "form", "sites", "widths", "stacks", "fallback", "ci")
@@ -190,9 +203,10 @@ def test_the_rows_of_the_projections_and_where_they_serve():
         assert row.batch_invariant == (), "no class on which the row of a pass is stated batch-invariant"
         assert row.classes == ("cc10.0",) and of_step.serves_class((10, 0)), "the class the row has run on at the rows of a pass, no more"
         assert not any(row.serves_class(cc) for cc in ((10, 3), (10, 7), (8, 0), (12, 0)))
-        # the range: two tokens per sequence or more, from two rows to the step's own ceiling -- the rows of a pass where the step names none
+        # the range: two tokens per sequence or more, from two rows; never past the step's own ceiling -- the rows of a pass where the step names none
         ceiling = configs.PASS_ROWS if of_step.rows[1] is None else of_step.rows[1]
-        assert (row.sequences, row.tokens, row.rows) == ((1, None), (2, None), rows) and rows == (2, ceiling) and ceiling <= configs.PASS_ROWS
+        assert (row.sequences, row.tokens, row.rows) == ((1, None), (2, None), rows) and rows[1] <= ceiling <= configs.PASS_ROWS
+        assert rows[1] == (ceiling if block == IN else first_out - 1), "the entry to its ceiling; the library to the row in front of the graph's first"
         assert row.serves == f"rows 2-{rows[1]:,}" and row.measured == ()
     assert providers.factories()[ENTRY_KEY] is fe.Fp8ProjectionDecodeBlock and providers.factories()[LIBRARY_KEY] is flashinfer_calls.BmmFp8Block
     assert any(row.key == ENTRY_KEY for row in step[OUT]), "the step has rows of the entry for the out-projection of a verify step ..."
@@ -205,54 +219,70 @@ def test_the_rows_of_the_projections_and_where_they_serve():
 
     for stack in configs.EVERY:
         for cc in ((10, 0), (10, 3), (10, 7), (8, 0), (12, 0)):
-            for tokens in (2, 32, 33, 64, 65, 1024, 8192):
-                on_entry = cc == (10, 0) and stack in ("native", "fe-entries") and tokens <= LAST_ROWS
-                assert selected(IN, cc, 1, tokens, stack) == (ENTRY_KEY if on_entry else CHAIN_KEY), (stack, cc, tokens)
-                assert selected(OUT, cc, 1, tokens, stack) == (LIBRARY_KEY if cc == (10, 0) and stack == "native" else CHAIN_KEY), (stack, cc, tokens)
-    # rows, not tokens: the same tokens per sequence on and off the in-projection's row; the longest pass of every sequence count on the library
-    for sequences, tokens, key in ((4, 8, ENTRY_KEY), (4, 9, CHAIN_KEY), (16, 2, ENTRY_KEY), (17, 2, CHAIN_KEY), (2, 16, ENTRY_KEY), (2, 17, CHAIN_KEY)):
+            for tokens in (2, 32, 33, first_out - 1, first_out, 65, 1024, 8192):
+                run = cc == (10, 0) and stack in ("native", "fe-entries")  # where a row above the chain has run
+                of_in = CHAIN_KEY if not run else ENTRY_KEY if tokens <= LAST_ROWS else GRAPH_KEY
+                assert selected(IN, cc, 1, tokens, stack) == of_in, (stack, cc, tokens)
+                below = LIBRARY_KEY if stack == "native" else CHAIN_KEY  # in front of the graph's first row count: the library where it is a row
+                of_out = CHAIN_KEY if not run else below if tokens < configs.GRAPH_OUT_FIRST[stack] else GRAPH_KEY
+                assert selected(OUT, cc, 1, tokens, stack) == of_out, (stack, cc, tokens)
+    # rows, not tokens: the same tokens per sequence on and off the in-projection's row; the longest pass of every sequence count behind both rows
+    for sequences, tokens, key in ((4, 8, ENTRY_KEY), (4, 9, GRAPH_KEY), (16, 2, ENTRY_KEY), (17, 2, GRAPH_KEY), (2, 16, ENTRY_KEY), (2, 17, GRAPH_KEY)):
         assert selected(IN, (10, 0), sequences, tokens, "fe-entries") == selected(IN, (10, 0), sequences, tokens, "native") == key, (sequences, tokens)
+    for sequences, tokens, key in (
+        (1, first_out - 1, LIBRARY_KEY),
+        (first_out // 2, 2, GRAPH_KEY),
+        (2, first_out // 2 - 1, LIBRARY_KEY),
+        (2, first_out // 2, GRAPH_KEY),
+    ):
+        assert selected(OUT, (10, 0), sequences, tokens, "native") == key, (sequences, tokens)
     for sequences in (1, 4, 16, 128):
-        assert selected(OUT, (10, 0), sequences, published.chunk(sequences), "native") == LIBRARY_KEY
-        assert selected(OUT, (10, 0), sequences, published.chunk(sequences), "fe-entries") == CHAIN_KEY
+        assert selected(OUT, (10, 0), sequences, published.chunk(sequences), "native") == GRAPH_KEY
+        assert selected(OUT, (10, 0), sequences, published.chunk(sequences), "fe-entries") == GRAPH_KEY
     # a model of other widths than the weight shapes the rows name: the chains
     assert selected(IN, (10, 0), 1, 2, "native", model=tiny) == selected(OUT, (10, 0), 1, 2, "native", model=tiny) == CHAIN_KEY
 
 
+@pytest.mark.cpu_only_test
 def test_the_plan_of_a_pass_with_the_rows_on_stated_device_facts(monkeypatch):
     """A dry plan of a pass of the published model on compute capability 10.0.  On the stack ``native`` a pass of 32 rows
-    has both projections on their adapters and a pass of 8,192 rows the out-projection alone; what a run says of its
-    prefill kernels follows (``loop.served_by``), and a time on the route stays no figure of record while a block is on
-    a fallback row.  The kernel check of a traced pass expects the entry's kernel at every call of the in-projection --
-    its launch facts asked once, at the rows of the pass and at the one call site a pass has -- and the library's at
-    every call of the out-projection.  On a device, the library that is not installed is a decline by its name: the
-    plan does not fall to the chain, and the stack of the entries alone is the one that runs without it."""
+    has both projections on the adapters of the step's rows and a pass of 8,192 rows has both on the graph's; what a
+    run says of its prefill kernels follows (``loop.served_by``), and a time on the route stays no figure of record
+    while a block is on a fallback row.  The kernel check of a traced pass expects the entry's kernel at every call of
+    the in-projection -- its launch facts asked once, at the rows of the pass and at the one call site a pass has --
+    and the library's at every call of the out-projection; in the longest pass it expects a kernel of the graph's
+    engine at every call of both, and asks no entry for a launch.  On a device, the library that is not installed is
+    a decline by its name where its row serves: the plan does not fall to the chain, and the stack of the entries
+    alone is the one that runs without it."""
     from model_samples import blocks, census, loop
     from model_samples.blocks import DeviceFacts
-    from model_samples.providers import fe, flashinfer_calls
+    from model_samples.providers import fe, fe_graph, flashinfer_calls
     from model_samples.qwen_dense import QwenDense, configs
 
     passes = QwenDense().pass_model()
     table = configs.PROMPT_PROVIDERS
-    # the linear-attention block and the attention layer on their chains: their rows are not this module's
-    on_chain = {RECURRENCE: "torch_ref.gdn_prompt", ATTENTION: "torch_ref.attention_prompt"}
+    # the linear-attention block, the attention layer, the MLP and the head on their chains: their rows are not this module's
+    on_chain = {RECURRENCE: "torch_ref.gdn_prompt", ATTENTION: "torch_ref.attention_prompt", **{block: table[block][-1].key for block in BEHIND}}
+    on_chain["add_norm_quantize"] = "torch_ref.add_norm_quantize"  # nor is the row of the norm of a pass: on its chain too
 
     def planned(sequences, tokens, stack="native", facts=DeviceFacts((10, 0)), **options):
         return blocks.plan(table, passes.regimes, facts, sequences, tokens, stack, on_chain, model=passes, options=options or None, source=passes.table_source)
 
     short, longest = planned(1, LAST_ROWS), planned(1, passes.chunk(1))
     assert (type(short[IN]), type(short[OUT])) == (fe.Fp8ProjectionDecodeBlock, flashinfer_calls.BmmFp8Block)
-    assert (short.rows[IN].key, longest.rows[IN].key, longest.rows[OUT].key) == (ENTRY_KEY, CHAIN_KEY, LIBRARY_KEY) and passes.chunk(1) == 8192
-    assert short[IN].stored_weights and short[OUT].stored_weights and not getattr(longest[IN], "stored_weights", False)
+    assert (short.rows[IN].key, longest.rows[IN].key, longest.rows[OUT].key) == (ENTRY_KEY, GRAPH_KEY, GRAPH_KEY) and passes.chunk(1) == 8192
+    assert (type(longest[IN]), type(longest[OUT])) == (fe_graph.MatmulFp8GraphBlock, fe_graph.MatmulFp8GraphBlock)
+    assert short[IN].stored_weights and short[OUT].stored_weights and longest[IN].stored_weights and longest[OUT].stored_weights
     served = {tokens: loop.served_by(plan) for tokens, plan in ((LAST_ROWS, short), (8192, longest))}
-    assert served[LAST_ROWS]["kernels"] == [IN, OUT] and served[8192]["kernels"] == [OUT] and IN in served[8192]["chains"]
+    assert served[LAST_ROWS]["kernels"] == [IN, OUT] and served[8192]["kernels"] == [IN, OUT] and IN not in served[8192]["chains"]
     assert not served[8192]["copies"] and RECURRENCE in served[8192]["chains"]
     said = loop.pass_blocks_text(served[8192])
-    assert said.startswith(f"of a pass a kernel serves {OUT}; a reference chain serves ") and f"{IN}, " in said
+    assert said.startswith(f"of a pass a kernel serves {IN}, {OUT}; a reference chain serves ")
     assert loop.pass_fallbacks(served[LAST_ROWS]) and loop.pass_fallbacks(served[8192]), "blocks on a fallback row remain: no figure of record"
     lines = {line.split()[0]: line for line in short.table().splitlines()[2:13]}
+    last_out = configs.GRAPH_OUT_FIRST["native"] - 1
     assert lines[IN].split()[1:5] == ["48", "cuDNN", "FE", "cudnn.Fp8ProjectionDecode"] and "  rows 2-32  " in lines[IN]
-    assert lines[OUT].split()[1:4] == ["48", "FlashInfer", "flashinfer.gemm.bmm_fp8"] and "  rows 2-8,192  " in lines[OUT]
+    assert lines[OUT].split()[1:4] == ["48", "FlashInfer", "flashinfer.gemm.bmm_fp8"] and f"  rows 2-{last_out}  " in lines[OUT]
 
     # the kernels a traced pass is held to, call by call.  (The entry states its launch from a kernel it has built: a stand-in answers here.)
     asked = []
@@ -271,21 +301,23 @@ def test_the_plan_of_a_pass_with_the_rows_on_stated_device_facts(monkeypatch):
     assert all(site.site == "linear_attention.out" and not site.wrong and site.facts is None for site in of_out)
     assert all([kernel.id for kernel in site.kernels] == ["cublaslt_fp8_gemm", "cublas"] for site in of_out)
     asked.clear()
-    on_chain_sites = [site for site in census.expected(longest, passes) if site.block == IN]
-    assert len(on_chain_sites) == 48 and all(site.facts is None and {kernel.relation for kernel in site.kernels} == {"fallback"} for site in on_chain_sites)
-    assert asked == [], "on its chain the in-projection states no launch of an entry"
+    on_the_graph = [site for site in census.expected(longest, passes) if site.block in (IN, OUT)]
+    assert len(on_the_graph) == 96 and all(site.facts is None and not site.wrong for site in on_the_graph)
+    assert all([(kernel.id, kernel.relation) for kernel in site.kernels] == [("batch_invariant_gemm", "engine")] for site in on_the_graph)
+    assert asked == [], "on the graph a projection states no launch of an entry: its engine plans the call"
 
     # on a device: the library is asked for where its row serves, and its absence is a decline by name -- never the chain
     device = DeviceFacts((10, 0), "stated device", 152, 200 << 30, 200 << 30)  # with its memory stated: a device a plan launches on
     monkeypatch.setattr(flashinfer_calls, "installed", lambda: None)
     with pytest.raises(NotImplementedError, match=rf"needs {flashinfer_calls.DISTRIBUTION} .*which is not installed") as declined:
-        planned(1, 64, facts=device, device="cuda:0")
+        planned(1, last_out, facts=device, device="cuda:0")
     assert isinstance(declined.value, flashinfer_calls.MissingPackage)
-    without = planned(1, 64, "fe-entries", facts=device, device="cuda:0")
-    assert (without.rows[IN].key, without.rows[OUT].key) == (CHAIN_KEY, CHAIN_KEY), "the stack that runs without the library: the chain, by its table"
+    without = planned(1, last_out, "fe-entries", facts=device, device="cuda:0")
+    assert (without.rows[IN].key, without.rows[OUT].key) == (GRAPH_KEY, CHAIN_KEY), "the stack that runs without the library: the chain there, by its table"
 
 
 # ---------------------------------------------------------------------- the checks of a pass
+@pytest.mark.cpu_only_test
 def test_the_checks_of_a_pass_with_the_rows():
     """``tie_out.prompt_checks`` on a session whose passes run the rows.  The seven lines are of a held pass: each row is
     called at every linear-attention layer and judged against its twin -- the chain -- on the same operands, the
@@ -293,7 +325,8 @@ def test_the_checks_of_a_pass_with_the_rows():
     ``blocks of a pass`` each row has one line: the band's words, and behind them the bars of a row-wise block -- the
     smallest cosine of a row, the largest distance of an element.  The row of the linear-attention block is in a band
     that is not row-wise and carries no such bars.  A pass of more rows than the in-projection's row has the
-    out-projection's line alone: the in-projection ran its chain."""
+    out-projection's line alone: the in-projection ran its chain -- the graph's row names the widths of the published
+    model and is no row of this small one."""
     from model_samples import tie_out
 
     calls = []
@@ -322,12 +355,13 @@ def test_the_checks_of_a_pass_with_the_rows():
         assert f"    band {BAND}: {tie_out.BANDS[BAND]}" in checks.lines
         assert "the ids behind 1 of 1 parts equal; " in _line(checks, "hand-over")
         assert (passes.state.position, decode.state.position, passes.pass_tap) == (0, 0, None), "both sessions reset, the hook taken off"
-        # 2 sequences x 64 tokens: 128 rows -- the in-projection on its chain, the out-projection on its row
+        # 2 sequences x 24 tokens: 48 rows, behind the in-projection's row and inside the library's -- the in-projection on its
+        # chain, the out-projection on its row
         calls.clear()
-        longer = tie_out.prompt_checks(passes, decode, _prompts(2, 64, seed=6))
-        plan = passes.pass_plans[64]
+        longer = tie_out.prompt_checks(passes, decode, _prompts(2, 24, seed=6))
+        plan = passes.pass_plans[24]
         assert (plan.rows[IN].key, plan.rows[OUT].key) == (CHAIN_KEY, LIBRARY_KEY)
-        assert {call: calls.count(call) for call in set(calls)} == {(LIBRARY_KEY, "linear_attention.out", 128): 4}
+        assert {call: calls.count(call) for call in set(calls)} == {(LIBRARY_KEY, "linear_attention.out", 48): 4}
         assert longer.ok and longer.judged == 7 and set(_verdicts(longer).values()) == {"PASS"}, longer.text()
         assert _line(longer, "blocks of a pass").startswith("  blocks of a pass  1 of 1 kernel row of the passes inside their bands against ")
         assert len(_judged(longer, OUT)) == 1 and not _judged(longer, IN), "no call of the in-projection's entry: nothing of it is judged"
@@ -347,6 +381,7 @@ def _a_row_half_larger(key, out):
     return out
 
 
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("block, key", [(IN, ENTRY_KEY), (OUT, LIBRARY_KEY)], ids=["in-projection", "out-projection"])
 def test_a_distance_inside_the_band_passes_and_one_beyond_it_fails_the_line_of_the_row(block, key):
     """A row whose results are one bf16 value off the twin's in one element of every row is inside its band: its line
@@ -375,6 +410,7 @@ def test_a_distance_inside_the_band_passes_and_one_beyond_it_fails_the_line_of_t
     assert _judged(beyond, block)[0].endswith(f"[band: {BAND}]  FAIL") and _judged(beyond, other)[0].endswith(f"[band: {BAND}]  PASS")
 
 
+@pytest.mark.cpu_only_test
 def test_the_bars_of_a_row_wise_block_of_a_pass():
     """The bars on their own (``tie_out._judge_rows``): every row of every bf16 output of a call against the same row of
     the twin's, in fp64.  The smallest cosine of a row is gated above 0.999: where it holds it leaves the verdict of
@@ -451,22 +487,29 @@ def test_the_bars_of_a_row_wise_block_of_a_pass():
 
 
 # ---------------------------------------------------------------------- a part behind a step's override
+@pytest.mark.cpu_only_test
 def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_the_full_chunk(monkeypatch):
     """A step's override of the in-projection (``--provider projection.fp8.in=torch_ref.linear``) selects no row of a
-    pass, and it takes the block's 8-bit codes out of what the load keeps: no plan the load is planned with multiplies
-    on them -- the step's is the chain now, the full chunk's is the chain by its rows.  A part of 2 to 32 rows, planned
-    at its first pass, then runs its in-projection on the row of the full chunk's plan, as it did before the block had
-    a row of a pass, and not on a row whose form of the weight the load does not hold; the out-projection, whose row
-    serves every part, stays on it.  Without the override, with one of another block, at a part the row does not
-    serve, and for a part planned before the load, the rows of the part are the table's.  Stated device facts, no load."""
+    pass.  With the table as it is, the full chunk's plan multiplies on the stored 8-bit codes of both projections --
+    its rows are the graph's --, so the load keeps them whatever the step's row is, and every part runs on the row
+    the table names for its rows.
+
+    Where the full chunk is on the chain by its rows -- a table with the step's rows alone above the chains, which a
+    class the graph has not run on would have --, the override takes the block's 8-bit codes out of what the load
+    keeps: no plan the load is planned with multiplies on them.  A part of 2 to 32 rows, planned at its first pass,
+    then runs its in-projection on the row of the full chunk's plan and not on a row whose form of the weight the
+    load does not hold; the out-projection, whose row serves every part there, stays on it.  Without the override,
+    with one of another block, at a part the row does not serve, and for a part planned before the load, the rows of
+    the part are the table's.  Stated device facts, no load."""
     import types
 
     from model_samples import Session, TextIO, blocks
-    from model_samples.qwen_dense import QwenDense
+    from model_samples.qwen_dense import QwenDense, configs
 
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
 
@@ -483,6 +526,19 @@ def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_
     def keys(plan):
         return plan.rows[IN].key, plan.rows[OUT].key
 
+    # the table as it is: the full chunk on the graph's rows, the stored codes of both projections kept, every part on its own row
+    for stack, out in (("native", LIBRARY_KEY), ("fe-entries", CHAIN_KEY)):
+        moved = loaded(stack, {IN: CHAIN_KEY})
+        assert moved.plan.rows[IN].key == CHAIN_KEY and keys(moved.pass_plans[moved.pass_chunk]) == (GRAPH_KEY, GRAPH_KEY), stack
+        assert IN in moved.weights.stored and OUT in moved.weights.stored, "the full chunk's plan multiplies on the stored codes of both"
+        assert keys(moved.pass_plan(26)) == (ENTRY_KEY, out) and keys(moved.pass_plan(33)) == (GRAPH_KEY, out), stack
+        assert moved.pass_plan(26).overridden == ()
+
+    # a table with the step's rows alone above the chains: the full chunk of the in-projection on its chain, by its rows
+    table = configs.PROMPT_PROVIDERS
+    monkeypatch.setitem(table, IN, [*configs._step_rows(IN), table[IN][-1]])
+    monkeypatch.setitem(table, OUT, [*configs._step_rows(OUT, keep=lambda row: row.key == LIBRARY_KEY), table[OUT][-1]])
+    assert [[row.key for row in table[block]] for block in (IN, OUT)] == [[ENTRY_KEY, CHAIN_KEY], [LIBRARY_KEY, CHAIN_KEY]]
     for stack, out in (("native", LIBRARY_KEY), ("fe-entries", CHAIN_KEY)):
         plain = loaded(stack, {})
         assert IN in plain.weights.stored and keys(plain.pass_plan(26)) == (ENTRY_KEY, out), stack
@@ -504,14 +560,17 @@ def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_
     assert keys(other.pass_plan(26)) == (ENTRY_KEY, LIBRARY_KEY), "an override of the step's out-projection moves no row of a part"
 
 
+@pytest.mark.cpu_only_test
 def test_a_part_selects_the_row_of_the_full_chunk_before_an_entry_the_load_holds_no_codes_for_is_asked(monkeypatch):
     """The merge rule ``own_scale`` keeps one scale per weight row, which ``cudnn.Fp8ProjectionDecode`` does not take: a
     session with it names another row for the step's in-projection (``projection.fp8.in=cublas.bf16_dequantized``).
-    The full chunk is on the chain by its rows, so the load keeps no 8-bit codes of that weight, and a part of 2 to 32
-    rows runs the row of the full chunk's plan -- selected from the table before the entry is built: built, the entry
-    is asked for its support and declines the merge rule on behalf of a call the part never makes.  The entry's
-    decline stays where the entry is the row that was asked for: a part planned before the load, a load that holds
-    the 8-bit codes, and a step without the override.  Stated device facts, no load."""
+    Its full chunk is on the chain -- the graph's row above the chain names the weight it takes with one scale and is no row of
+    such a run --, the load keeps no 8-bit codes of that weight, and a part of 2 to 32 rows runs the row of the full
+    chunk's plan -- selected from the table before the entry is built: built, the entry is asked for its support and
+    declines the merge rule on behalf of a call the part never makes.  The entry's decline stays where the entry is
+    the row that was asked for: a part planned before the load, a load that holds the 8-bit codes, and a step without
+    the override.  Under the default rule the graph's row serves the full chunk on the stored codes: the load keeps
+    them and a short part runs its entry.  The table is the one the sample ships.  Stated device facts, no load."""
     import types
 
     from model_samples import Session, TextIO, blocks
@@ -520,6 +579,7 @@ def test_a_part_selects_the_row_of_the_full_chunk_before_an_entry_the_load_holds
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    monkeypatch.setattr(blocks.Plan, "make_scale_elements", lambda self, scales: None)  # ... and nothing is made on the stated device
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
     other_row = "cublas.bf16_dequantized"
@@ -534,7 +594,13 @@ def test_a_part_selects_the_row_of_the_full_chunk_before_an_entry_the_load_holds
         session.weights = types.SimpleNamespace(stored=(*session.stored_weights(), *stored), uncopied=session.uncopied_weights())  # what its load keeps
         return session
 
-    for merge_rule in ("largest_scale", "own_scale"):
+    # the default rule: the graph's row serves the full chunk on the stored codes, so the load keeps them and a part runs its own row
+    kept = loaded("largest_scale")
+    assert kept.plan.rows[IN].key == other_row and kept.pass_plans[kept.pass_chunk].rows[IN].key == GRAPH_KEY and IN in kept.weights.stored
+    assert (kept.pass_plan(33).rows[IN].key, kept.pass_plan(26).rows[IN].key) == (GRAPH_KEY, ENTRY_KEY) and kept.pass_plan(26).overridden == ()
+
+    # the rule that keeps one scale per weight row: the graph's row is not the run's, the full chunk of the in-projection is on its chain
+    for merge_rule in ("own_scale",):
         session = loaded(merge_rule)
         assert session.plan.rows[IN].key == other_row and IN not in session.weights.stored, merge_rule
         assert session.pass_plan(33).rows[IN].key == CHAIN_KEY, f"{merge_rule}: more rows than the row's, the chain by its rows"
@@ -552,8 +618,11 @@ def test_a_part_selects_the_row_of_the_full_chunk_before_an_entry_the_load_holds
 
 
 # ---------------------------------------------------------------------- what served the passes of a prompt
+@pytest.mark.cpu_only_test
 def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in(monkeypatch):
-    """The in-projection has a row for 2 to 32 rows of a pass and its chain above them.  The full chunk's plan -- the table
+    """On a table with the step's rows alone above the chains -- the graph's rows behind them, and what a run says with
+    them, are held in ``test_model_samples_prompt_graph_block.py`` -- the in-projection has a row for 2 to 32 rows of a
+    pass and its chain above them.  The full chunk's plan -- the table
     of a pass a run prints before the load, ``Session.pass_blocks`` -- therefore names the chain, and a prompt of 26
     tokens of one sequence runs the entry.  What a run says served the passes of a prompt it fed
     (``Session.fed_blocks``, the list of a performance report and of its first-token line) is read from the plan of
@@ -565,13 +634,21 @@ def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in
     import types
 
     from model_samples import Session, TextIO, blocks, loop
-    from model_samples.qwen_dense import QwenDense
+    from model_samples.qwen_dense import QwenDense, configs
 
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
     monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    # the norm of a pass on its chain for this test: its row is not this module's, and a session takes no override of a block of the step for its passes
+    monkeypatch.setitem(configs.PROMPT_PROVIDERS, "add_norm_quantize", configs.PROMPT_PROVIDERS["add_norm_quantize"][-1:])
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
+    for block in BEHIND:  # the MLP and the head on their chains: their rows are not this module's, and its lists are whole
+        monkeypatch.setitem(configs.PROMPT_PROVIDERS, block, configs.PROMPT_PROVIDERS[block][-1:])
+    # the step's rows alone above the chains: the full chunk of the in-projection on its chain, by its rows
+    table = configs.PROMPT_PROVIDERS
+    monkeypatch.setitem(table, IN, [*configs._step_rows(IN), table[IN][-1]])
+    monkeypatch.setitem(table, OUT, [*configs._step_rows(OUT, keep=lambda row: row.key == LIBRARY_KEY), table[OUT][-1]])
 
     def loaded(stack, sequences=1, **more):
         session = Session(full, text, sequences=sequences, stack=stack, device="cuda:0", capacity=600, **{"prefill": ROUTE, **more})
@@ -629,10 +706,11 @@ def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in
 
 
 # ---------------------------------------------------------------------- the lines of the rows as the table renders them
+@pytest.mark.cpu_only_test
 def test_the_table_renders_the_row_of_that_pass_for_each_projection():
     """The lines of the two rows as the table renders them for a README (``configs.readme_table``): a pass of 32 rows on
-    the stack ``native`` and compute capability 10.0 shows both, a pass of 64 rows the out-projection's alone -- a
-    block with a row for a range of row counts shows the row of that pass -- and the stack ``reference`` the chains."""
+    the stack ``native`` and compute capability 10.0 shows both, a pass of 64 rows the graph's row of each -- a block
+    with a row for a range of row counts shows the row of that pass -- and the stack ``reference`` the chains."""
     from model_samples.qwen_dense import QwenDense, configs
 
     calls = QwenDense().pass_model().calls_text()
@@ -647,10 +725,11 @@ def test_the_table_renders_the_row_of_that_pass_for_each_projection():
     assert short[IN].startswith(f"| {titles[IN]} | 48 | `{ENTRY_KEY}` | cudnn.Fp8ProjectionDecode [") and short[IN].endswith(
         " + one of 2 forms, by call site |"
     )
-    assert short[OUT] == longer[OUT] == f"| {titles[OUT]} | 48 | `{LIBRARY_KEY}` | flashinfer.gemm.bmm_fp8 [BACKEND auto] |"
-    assert longer[IN] == f"| {titles[IN]} | 48 | `{CHAIN_KEY}` | torch_ref.linear, fallback: reference chain |"
-    assert lines("fe-entries", (10, 0), LAST_ROWS)[IN] == short[IN] and lines("fe-entries", (10, 0), LAST_ROWS)[OUT] == longer[IN].replace(
-        titles[IN], titles[OUT]
-    )
+    assert short[OUT] == f"| {titles[OUT]} | 48 | `{LIBRARY_KEY}` | flashinfer.gemm.bmm_fp8 [BACKEND auto] |"
+    graph = f"`{GRAPH_KEY}` | cudnn.pygraph matmul x two scalar scales, numerical note BATCH_INVARIANT"
+    assert longer[IN] == f"| {titles[IN]} | 48 | {graph} [OUT_FEATURES 16384, IN_FEATURES 5120] |"
+    assert longer[OUT] == f"| {titles[OUT]} | 48 | {graph} [OUT_FEATURES 5120, IN_FEATURES 6144] |"
+    on_chain = f"| {titles[OUT]} | 48 | `{CHAIN_KEY}` | torch_ref.linear, fallback: reference chain |"
+    assert lines("fe-entries", (10, 0), LAST_ROWS)[IN] == short[IN] and lines("fe-entries", (10, 0), LAST_ROWS)[OUT] == on_chain
     for stack, cc in (("reference", (10, 0)), ("native", (10, 3)), ("native", (10, 7)), ("fe-cublas", (10, 0))):
         assert f"`{CHAIN_KEY}`" in lines(stack, cc, LAST_ROWS)[IN] and f"`{CHAIN_KEY}`" in lines(stack, cc, LAST_ROWS)[OUT], (stack, cc)

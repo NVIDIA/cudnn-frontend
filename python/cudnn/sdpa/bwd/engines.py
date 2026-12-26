@@ -27,10 +27,11 @@ from functools import partial
 from typing import Any, Callable, Optional
 
 import cudnn
-from cudnn.frost.buffers import CUTEDSL_MIN_VERSION, cutedsl_arch_requirement_error, cutedsl_state, cutedsl_too_old
+from cudnn.frost.buffers import CUTEDSL_MIN_VERSION, cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error, cutedsl_state, cutedsl_too_old
 from cudnn.sdpa import band
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.bwd.kernels.sm100.d256_f16_2x2.contract import sm100_head_pair_envelope as _sm100_d256_envelope
+from cudnn.sdpa.bwd.kernels.sm100.d256_f16_2x2.contract import sm107_head_pair_envelope as _sm107_d256_envelope
 
 # Lowering dependencies, resolved at build time — see the note in fwd/engines.py:
 # importing them here would drag the CuTe DSL into every support check.
@@ -49,6 +50,7 @@ _SM107_D192_2X2 = "SdpaBwdDslSm107D192TwoByTwo"
 _SM107_FP8 = "SdpaBwdDslSm107Fp8"
 _SM107_MXFP8 = "SdpaBwdDslSm107Mxfp8"
 _SM100_D256 = "SdpaBwdDslSm100D256"
+_SM107_D256_ENVELOPE = "SdpaBwdDslSm107D256Envelope"
 _SM107_D512 = "SdpaBwdDslSm107D512"
 _SM100_D128 = "SdpaBwdDslSm100D128"
 _SM100_D128_RECOMPUTE = "SdpaBwdDslSm100D128Recompute"
@@ -56,9 +58,16 @@ _SM100_D128_PAIR = "SdpaBwdDslSm100D128Pair"
 _SM100_D128_ACCUMULATION = "SdpaBwdDslSm100D128Accumulation"
 _SM100_D128_ACCUMULATION_TWO_CTA = "SdpaBwdDslSm100D128AccumulationTwoCTA"
 _SM90 = "SdpaBwdDslSm90"
+_SM90_WIDE = "SdpaBwdDslSm90Wide"
+_SM90_TWO_SUBGROUP = "SdpaBwdDslSm90TwoSubgroup"
+_SM100_TWO_SUBGROUP = "SdpaBwdDslSm100TwoSubgroup"
+_SM100_WIDE576 = "SdpaBwdDslSm100Wide576"
+# A part running the SM80 two-subgroup body: its wide adapter when D_QK or D_V is above 256, this one otherwise.
+_SM80_BODY_UP_TO_D256 = {_SM90_WIDE: _SM90_TWO_SUBGROUP, _SM100_WIDE576: _SM100_TWO_SUBGROUP}
 _SM100_D128_FP8 = "SdpaBwdDslSm100D128Fp8"
 _SM100_D192 = "SdpaBwdDslSm100D192"
 _SM100_D192_FP8 = "SdpaBwdDslSm100D192Fp8"
+_SM100_D256_FP8 = "SdpaBwdDslSm100D256Fp8"
 _D512_FP8 = "SdpaBwdDslD512Fp8"
 _D512_MXFP8 = "SdpaBwdDslD512Mxfp8"
 _SM120_FP8 = "SdpaBwdDslSm120Fp8"
@@ -118,6 +127,22 @@ def _adapter(name: str):
         from cudnn.sdpa.bwd.api_dsl_sm90 import SdpaBwdDslSm90
 
         return SdpaBwdDslSm90
+    if name == _SM90_WIDE:
+        from cudnn.sdpa.bwd.api_dsl_sm90_wide import SdpaBwdDslSm90Wide
+
+        return SdpaBwdDslSm90Wide
+    if name == _SM90_TWO_SUBGROUP:
+        from cudnn.sdpa.bwd.api_dsl_sm90_wide import SdpaBwdDslSm90TwoSubgroup
+
+        return SdpaBwdDslSm90TwoSubgroup
+    if name == _SM100_TWO_SUBGROUP:
+        from cudnn.sdpa.bwd.api_dsl_sm100_wide import SdpaBwdDslSm100TwoSubgroup
+
+        return SdpaBwdDslSm100TwoSubgroup
+    if name == _SM100_WIDE576:
+        from cudnn.sdpa.bwd.api_dsl_sm100_wide import SdpaBwdDslSm100Wide576
+
+        return SdpaBwdDslSm100Wide576
     if name == _SM100_D128_FP8:
         from cudnn.sdpa.bwd.api_dsl_sm100_d128_fp8 import SdpaBwdDslSm100D128Fp8
 
@@ -146,6 +171,10 @@ def _adapter(name: str):
         from .kernels.sm100.d256_f16_2x2.host_sm100 import SdpaBwdDslSm100D256
 
         return SdpaBwdDslSm100D256
+    if name == _SM107_D256_ENVELOPE:
+        from .kernels.sm100.d256_f16_2x2.host_sm100 import SdpaBwdDslSm107D256Envelope
+
+        return SdpaBwdDslSm107D256Envelope
     if name == _SM107_D512:
         # The cc 10.7 d512 half row: the SM100 large-head-dim chain's adapter over the cc 10.7 2x2-datapath stage 2.
         from .kernels.sm107.d512_f16_2x2.host import SdpaBwdDslSm107D512
@@ -167,6 +196,10 @@ def _fp8_adapter(name: str):
         from cudnn.sdpa.bwd.api_dsl_d512_fp8 import SdpaBwdDslD512Fp8
 
         return SdpaBwdDslD512Fp8
+    if name == _SM100_D256_FP8:
+        from cudnn.sdpa.bwd.api_dsl_sm100_d256_fp8 import SdpaBwdDslSm100D256Fp8
+
+        return SdpaBwdDslSm100D256Fp8
     if name == _SM100_D128_FP8:
         from cudnn.sdpa.bwd.api_dsl_sm100_d128_fp8 import SdpaBwdDslSm100D128Fp8
 
@@ -244,13 +277,16 @@ class SdpaBwdKnobs:
     domain it honors, and the probe rejects the engine for any request outside
     that domain (a knob is honored or the engine is ineligible — never silently
     degraded). Publicly each field is one ``cudnn.knob_type`` of the shared
-    vocabulary (``to_public`` / ``from_public``): ``TILE_M`` / ``TILE_N``.
+    vocabulary (``to_public`` / ``from_public``): ``TILE_M`` / ``TILE_N`` / ``SPLIT_K_SLC``.
     """
 
     tile_m: Optional[int] = None  # Q sequence tile width (q_tile)
     tile_n: Optional[int] = None  # KV sequence tile width (kv_tile)
+    # CTAs sharing one (key tile, KV head) of the dK / dV reduction, each over ratio / split_k of the group's query heads;
+    # their fp32 partials are folded in a fixed order, so every value gives repeatable bytes.
+    split_k: Optional[int] = None
 
-    _PUBLIC_KNOBS = (("tile_m", "TILE_M"), ("tile_n", "TILE_N"))
+    _PUBLIC_KNOBS = (("tile_m", "TILE_M"), ("tile_n", "TILE_N"), ("split_k", "SPLIT_K_SLC"))
 
     def to_public(self) -> dict:
         """``{cudnn.knob_type: int}`` for every field that is set."""
@@ -394,6 +430,7 @@ class Capabilities:
     # Tuning-knob domains this engine's lowering honors (see SdpaBwdKnobs).
     tile_ms: frozenset[int] = frozenset()
     tile_ns: frozenset[int] = frozenset()
+    split_ks: frozenset[int] = frozenset()
     # Bottom-right causal is served only when S_q is a multiple of this (1 = any
     # S_q, the default).  A body that derives the bottom-right diagonal S_kv - S_q
     # (and the q-tile trim behind it) from its PADDED q extent is wrong by
@@ -449,7 +486,7 @@ class Capabilities:
     # Bodies a row has handed to explicit engines (:func:`explicit_engine`). A graph selecting one is
     # declined here, so neither an automatic route nor an old record reaches the row for it.
     delegated: frozenset[str] = frozenset()
-    # cc codes outside [sm_lo, sm_hi] the row also serves (Thor on the SM100-line rows, cc 8.6 / 8.9 on the SM80 row).
+    # cc codes outside [sm_lo, sm_hi] the row also serves (Thor on the SM100-line rows, cc 8.6 on the SM89 rows).
     sm_extra: frozenset[int] = frozenset()
     # A ``bias`` row that reads the bias through its declared strides: ``(1|B, 1|H_q, S_q, S_kv)``, a stride-0 batch /
     # head / query axis broadcasting.  False = the compact ``(1|B, H_q, S_q, S_kv)`` bias.
@@ -539,6 +576,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         for value, domain, label in (
             (requested.tile_m, (capabilities.thd_tile_ms or capabilities.tile_ms) if facts.thd else capabilities.tile_ms, "tile_m"),
             (requested.tile_n, (capabilities.thd_tile_ns or capabilities.tile_ns) if facts.thd else capabilities.tile_ns, "tile_n"),
+            (requested.split_k, capabilities.split_ks, "split_k"),
         ):
             if value is not None and value not in domain:
                 return f"requested {label}={value} is outside this engine's domain {sorted(domain)}"
@@ -564,7 +602,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
     # (a DSL that knows sm_107a, >= 4.8.0).  Said HERE so a cc 10.7 box on a 4.7.x DSL gets a typed decline at eligibility
     # instead of `KeyError: 'sm_107a'` out of Arch.from_string inside the template compile, after the plan is already ranked --
     # and, for the MXFP8 row (the graph's sole provider on Rubin), cudnnGraphNotSupportedError instead of a crash.
-    arch_error = cutedsl_arch_requirement_error(cc)
+    arch_error = cutedsl_arch_requirement_error(cc) or cutedsl_compiler_requirement_error(cc)
     if arch_error is not None:
         return arch_error
     if (facts.is_mxfp8, facts.is_fp8) != (capabilities.is_mxfp8, capabilities.is_fp8):
@@ -861,13 +899,14 @@ def _sm120_spec() -> EngineSpec:
     return EngineSpec(
         name="sdpa_bwd_sm120",
         capabilities=Capabilities(
+            zero_scale=True,
             sm_lo=_BLACKWELL_GEFORCE[0],
             sm_hi=_BLACKWELL_GEFORCE[1],
             # Any head size multipled of 8
-            d=frozenset((*_SM120_HEAD_DIMS, 512)),
+            d=frozenset((*_SM120_HEAD_DIMS, 512, 576)),
             d_envelope=True,  # any multiple of 8 computes on the next native size (TMA zero-fill)
             d_pad_multiple=8,
-            dqk_ge_dv=True,
+            independent_head_dims=True,  # up to D256 a value head may be wider; the wide body's declaration check bounds D_V
             dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
             gqa=True,
             causal=True,
@@ -900,7 +939,7 @@ def _sm120_spec() -> EngineSpec:
 
 
 def _sm120_f16_fused_spec() -> EngineSpec:
-    """The row's dense body for D_QK <= 256."""
+    """The row's dense body for D_QK and D_V up to 256."""
     from .kernels.sm120.f16_fused.host import lower
 
     return explicit_engine(
@@ -920,10 +959,10 @@ def _sm120_f16_fused_spec() -> EngineSpec:
 
 
 def _sm120_f16_two_subgroup_spec() -> EngineSpec:
-    """The SM80 two-subgroup body compiled for SM120: THD graphs and every D_QK > 256."""
+    """The SM80 two-subgroup body compiled for SM120: THD graphs and every graph with D_QK or D_V above 256."""
     from .kernels.sm120.f16_two_subgroup.host import lower
 
-    # A dense graph reaches it only above D_QK 256, where the tile is 16 x 16.
+    # A dense graph reaches it only with a head dim above 256, where the tile is 16 x 16.
     return explicit_engine(
         _sm120_spec(),
         _sm120_half.TWO_SUBGROUP,
@@ -1034,6 +1073,23 @@ def runtime_scale_refusal(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requeste
     return mismatch(spec.capabilities, replace(facts, dynamic_scale=False, scale=-1.0), requested)
 
 
+def runtime_scale_refusal_args(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None) -> dict:
+    """PreparedBwdLaunch's refusal arguments: the reason, and the first other offered row that admits the graph and
+    serves any sign ("<id> (<name>)")."""
+    from cudnn.engines.manifest import offered_engine_id
+
+    refusal = runtime_scale_refusal(spec, facts, requested)
+    if refusal is None:
+        return {"scale_refusal": None}
+    for other in ENGINE_SPECS:
+        if other.name == spec.name or mismatch(other.capabilities, facts) is not None or runtime_scale_refusal(other, facts) is not None:
+            continue
+        engine_id = offered_engine_id(other.name)
+        if engine_id is not None:
+            return {"scale_refusal": refusal, "any_sign_engine": f"{engine_id} ({other.name})"}
+    return {"scale_refusal": refusal}
+
+
 def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None, api_type: str = _SM120):
     """Lower the selected SDPA backward engine through its DSL adapter.
 
@@ -1107,7 +1163,10 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
 
     legal = legal_implementations(spec.capabilities, facts)
     selected = spec.capabilities.implementation if spec.capabilities.implementation in legal else legal[0] if legal else None
-    if selected == _sm120_half.TWO_SUBGROUP and facts.d_qk > 256:
+    from .sm120_wide_contract import is_wide
+
+    wide = is_wide(facts.d_qk, facts.d_v)
+    if selected == _sm120_half.TWO_SUBGROUP and wide:
         from .api_dsl_sm120_wide import SdpaBwdDslSm120Wide
 
         adapter_cls = SdpaBwdDslSm120Wide
@@ -1115,6 +1174,12 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         from .api_dsl_sm120_thd import SdpaBwdDslSm120Thd
 
         adapter_cls = SdpaBwdDslSm120Thd
+    elif api_type in (_SM80, _SM89) and wide:
+        from .api_dsl_sm80_wide import SdpaBwdDslSm80Wide
+
+        adapter_cls = SdpaBwdDslSm80Wide
+    elif api_type in _SM80_BODY_UP_TO_D256 and not wide:
+        adapter_cls = _adapter(_SM80_BODY_UP_TO_D256[api_type])
     else:
         adapter_cls = _adapter(api_type)
     # Bound ragged offsets, read on device by rows that declare it.
@@ -1195,7 +1260,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         from types import SimpleNamespace
         from .prepared import PreparedBwdLaunch
 
-        prepared = PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested))
+        prepared = PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested))
         if sink_pass:
             from .dsink_pass import build_launch
 
@@ -1334,9 +1399,8 @@ def _sm80_spec() -> EngineSpec:
     native eight-aligned head-dim envelopes, declared data strides, per-shape
     kernel caching, and the dedicated plain-dense d=64 fast path. The whole
     chain is compiled at plan time. Knob domains are empty
-    (no tunables wired).  cc 8.6 / 8.9 run the same sm_80 kernels: the adapter
-    fits the shared pipeline into their 99 KiB per-CTA budget (the Q / dO ring
-    depth and the dQ staging tile) and declines the envelopes that cannot fit.
+    (no tunables wired).  cc 8.6 and cc 8.9 have their own rows (``_sm89_spec``),
+    which fit the same body into a 99 KiB per-CTA budget.
 
     THD / ragged: served on the packed ``[1, T, H, D]`` path (BSHD ports each
     at its own token and head stride -- a K/V slice of an interleaved record
@@ -1359,8 +1423,7 @@ def _sm80_spec() -> EngineSpec:
             zero_scale=True,
             sm_lo=80,
             sm_hi=80,
-            sm_extra=frozenset({86}),  # cc 8.9 backward has its own rows (_sm89_spec)
-            d=frozenset({256}),
+            d=frozenset({256, 576}),  # above 256 the wide body (api_dsl_sm80_wide), with its own bounds in the declaration check
             d_envelope=True,  # flavor envelopes; masked native loads
             d_pad_multiple=8,
             declaration_check=graph_mismatch,
@@ -1387,7 +1450,6 @@ def _sm80_spec() -> EngineSpec:
             thd_declared_totals=True,
             thd_head_stride=True,
             thd_ragged_offsets=True,
-            decode=False,  # prefill kernels only
             layouts=frozenset({"bshd", "dense_flex"}),
             # The kernels READ the declared stats strides natively (the
             # #712 analogue for the backward's loads), same as sm120 — no
@@ -1406,7 +1468,7 @@ def _sm89_implementation(facts):
 
 
 def _sm89_spec(*, d64=False) -> EngineSpec:
-    """Fixed Ada owner of one existing SM80 mma.sync body under the 99 KiB tile rule.
+    """Fixed owner, on cc 8.6 and cc 8.9, of one existing SM80 mma.sync body under the 99 KiB tile rule.
 
     The two-subgroup chain serves the original masks, head envelopes and packed
     features. Plain whole-tile MHA D64 keeps its dedicated body under a separate
@@ -1422,7 +1484,7 @@ def _sm89_spec(*, d64=False) -> EngineSpec:
             implementation=name,
             select_implementation=_sm89_implementation,
             delegated=frozenset(),
-            sm_extra=frozenset(),
+            sm_extra=frozenset({86}),  # the same per-CTA budget as cc 8.9 (native_sm80.SM89_BACKWARD_PARTS)
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM89),
         policy="sdpa_bwd_sm89",
@@ -1703,7 +1765,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested)),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested)),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -2038,6 +2100,8 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         # check_support as a THD plan and lowers onto the packed fp8 chain (`prepared_sm107.compile_plan_fp8_thd`).
         **_thd_ctor_facts(facts, stats_geom),
         **({"thd_ragged_offsets": {port: (dtype, mult) for port, (_, dtype, mult) in ragged.items()}} if ragged else {}),
+        **({"pair_split": requested.split_k} if requested is not None and requested.split_k is not None else {}),
+        **({"batch_invariant": True} if api_type == _SM100_D128_FP8 and facts.batch_invariant else {}),
     )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
     api.compile()
@@ -2088,7 +2152,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested)),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested)),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -2373,12 +2437,24 @@ def _sm100_d256_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
     if _native_d256_head_mismatch(facts, version) is None:
         return None
     if not _sm100_d256_envelope(facts.d_qk, facts.d_v):
-        return "D256 backward serves D_V <= D_QK <= 256 in multiples of 8"
+        return "D256 backward serves D_QK and D_V up to 256 in multiples of 8"
+    return None
+
+
+def _dense_flex_pitch_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
+    """The dense-flex adapters' TMA rule on each dense data port: every extent above one at a multiple of 8 elements."""
+    if facts.thd:
+        return None
+    from cudnn.sdpa.layout import tma_dense_layout_ok
+
+    for name, dim, stride in facts.port_layouts:
+        if name.lower() in ("q", "k", "v", "o", "do", "dq", "dk", "dv") and not tma_dense_layout_ok(tuple(dim), tuple(stride)):
+            return f"{name} needs non-overlapping dense strides with D stride 1 and 16-byte outer pitches; got stride {tuple(stride)}"
     return None
 
 
 def _sm100_d256_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
-    return _sm100_d256_head_mismatch(facts, version) or _sm107_chunk_launch_mismatch(facts, version)
+    return _sm100_d256_head_mismatch(facts, version) or _dense_flex_pitch_mismatch(facts) or _sm107_chunk_launch_mismatch(facts, version)
 
 
 def _sm100_d192_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2413,7 +2489,7 @@ def _sm100_d256_spec() -> EngineSpec:
 
     Packed THD accepts independent per-port physical origins and both packed Stats layouts, with declared token capacities.
     Exact ``d_qk == d_v == 256``, plus dense and THD ``(d_qk, d_v) == (192, 128)`` through native 192/128 stage-2 geometry,
-    plus every other dense or THD pair with ``d_v <= d_qk <= 256`` (both multiples of 8) on the (256, 256) geometry
+    plus every other dense or THD pair with ``d_qk`` and ``d_v`` up to 256 (both multiples of 8, in either order) on the (256, 256) geometry
     (``_sm100_d256_envelope``); such a pair lists after the rows native to it (``heuristics._lists_last``).
     Tensor maps retain each operand's actual width; delta and GQA fold use the value width. Any S_q / S_kv (padded to 128 / 256 and masked), dense, top-left and bottom-right causal,
     sliding window (left), MHA / GQA / MQA, contiguous fp32 Stats, bf16 / fp16.  Dense io takes any nonoverlapping B/H/S
@@ -2435,7 +2511,7 @@ def _sm100_d256_spec() -> EngineSpec:
             sm_hi=106,
             sm_extra=frozenset({_THOR}),
             d=frozenset(range(8, 257, 8)),
-            dqk_ge_dv=True,
+            independent_head_dims=True,
             declaration_check=_sm100_d256_launch_mismatch,
             d_envelope=False,
             dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
@@ -2492,6 +2568,54 @@ def _sm107_d192_spec() -> EngineSpec:
             dsink_pass="always",
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM107_D192_2X2),
+    )
+
+
+def _sm107_d256_envelope_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    if not _sm107_d256_envelope(facts.d_qk, facts.d_v):
+        return "the cc 10.7 D256-geometry backward serves D_QK and D_V up to 256 in multiples of 8, other than (256, 256) and (192, 128)"
+    return _dense_flex_pitch_mismatch(facts) or _sm107_chunk_launch_mismatch(facts, version)
+
+
+def _sm107_d256_envelope_spec() -> EngineSpec:
+    """cc 10.7-10.9 bf16 / fp16 backward for the head pairs below (256, 256) without a body of their own on that line.
+
+    The ``sdpa_bwd_sm100_d256`` chain and capabilities on these parts (``SdpaBwdDslSm107D256Envelope``): the 2x2 main
+    kernel at profile 1 on the (256, 256) geometry with tensor maps at the real widths, both stage-3 GEMMs at the
+    (256, 256) tile. Every pair with ``d_qk`` and ``d_v`` up to 256 in multiples of 8 except (256, 256) (``sdpa_bwd_sm107``) and
+    (192, 128) (``sdpa_bwd_sm107_d192``). Sink / dSink: the shared dSink pass (``dsink_pass``). Listed after the rows
+    native to a pair and after the backend's plans.
+    """
+    return EngineSpec(
+        name="sdpa_bwd_sm107_d256_envelope",
+        capabilities=Capabilities(
+            implementation="sdpa_bwd_sm107_d256_envelope",
+            zero_scale=True,
+            dynamic_scale=False,  # a runtime attn_scale stays with the rows native to a pair
+            sm_lo=_RUBIN[0],
+            sm_hi=_RUBIN[1],
+            d=frozenset(range(8, 257, 8)),
+            independent_head_dims=True,
+            declaration_check=_sm107_d256_envelope_mismatch,
+            d_envelope=False,
+            dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
+            gqa=True,
+            deterministic=True,
+            causal=True,
+            bottom_right=True,
+            swa=True,
+            thd=True,
+            thd_declared_totals=True,
+            thd_ragged_offsets=True,
+            decode=False,  # prefill body: a 128-row q tile per iteration
+            layouts=frozenset({"bshd", "dense_flex"}),
+            bias=True,
+            bias_strided=True,
+            sink=True,
+            dsink=True,
+            dsink_pass="always",
+        ),
+        lower=partial(lower_dsl_bwd, api_type=_SM107_D256_ENVELOPE),
     )
 
 
@@ -2848,6 +2972,45 @@ def _positive_scale_mismatch(facts: "ga.SdpaGraphFacts", row: str) -> Optional[s
     return None
 
 
+def _sm80_body_spec(name: str, sm_lo: int, sm_hi: int, parts: tuple, api_type: str) -> EngineSpec:
+    """The SM80 two-subgroup body compiled for a later part, under that part's identity: the SM80 row's contract, up to
+    D256 on its flavor tiles and above on the wide 16x16 geometry. It lists after the part's own rows."""
+    from cudnn.sdpa.native_sm80 import graph_mismatch
+
+    def part_and_graph_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+        if facts.device_cc is None or tuple(facts.device_cc) not in parts:
+            return f"{name} requires " + " or ".join(f"cc {major}.{minor}" for major, minor in parts)
+        return graph_mismatch(facts, version)
+
+    return EngineSpec(
+        name=name,
+        capabilities=replace(
+            _sm80_spec().capabilities,
+            sm_lo=sm_lo,
+            sm_hi=sm_hi,
+            sm_extra=frozenset(),
+            implementation=name,
+            select_implementation=None,
+            delegated=frozenset(),
+            declaration_check=part_and_graph_mismatch,
+            dynamic_scale=False,  # a runtime attn_scale stays with the rows written for the part
+        ),
+        lower=partial(lower_dsl_bwd, api_type=api_type),
+    )
+
+
+def _sm90_two_subgroup_spec() -> EngineSpec:
+    from .sm120_wide_contract import SM90_WIDE_PARTS
+
+    return _sm80_body_spec("sdpa_bwd_sm90_f16_two_subgroup", 90, 90, SM90_WIDE_PARTS, _SM90_WIDE)
+
+
+def _sm100_two_subgroup_spec() -> EngineSpec:
+    from .sm120_wide_contract import SM100_WIDE_PARTS
+
+    return _sm80_body_spec("sdpa_bwd_sm100_f16_two_subgroup", 100, _RUBIN[1], SM100_WIDE_PARTS, _SM100_WIDE576)
+
+
 def _sm100_d128_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     reason = _positive_scale_mismatch(facts, "sdpa_bwd_sm100_d128_fp8")
     if reason is not None:
@@ -2912,7 +3075,14 @@ def _sm100_d128_fp8_pair_spec() -> EngineSpec:
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), sm_hi=_RUBIN[1])
+    return explicit_engine(
+        _sm100_d128_fp8_spec(),
+        _sm100_q.D128_FP8_PAIR,
+        partial(lower, lower_impl=lower_impl),
+        sm_hi=_RUBIN[1],
+        split_ks=frozenset(_sm100_q.FP8_PAIR_SPLITS),
+        knob_check=_sm100_q.fp8_pair_split_mismatch,
+    )
 
 
 def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:
@@ -3016,6 +3186,53 @@ def _sm100_d192_fp8_spec() -> EngineSpec:
             layouts=frozenset({"bshd"}),
         ),
         lower=partial(lower, lower_impl=partial(lower_dsl_bwd_fp8, api_type=_SM100_D192_FP8)),
+    )
+
+
+def _sm100_d256_fp8_mismatch(facts, version):
+    from .d128_contract import validate_accumulation_scale, validate_dense_bounds
+    from .d512_fp8_contract import launch_error
+
+    if tuple(facts.device_cc) not in ((10, 0), (10, 3)):
+        return f"D256 per-tensor FP8 on the D256 chain requires SM100 or SM103; got {facts.device_cc}"
+    if facts.d_qk != facts.d_v:
+        return "D256 per-tensor FP8 on the D256 chain requires D_QK == D_V"
+    try:
+        validate_dense_bounds(facts.b, facts.h_q, facts.s_q, facts.s_kv)
+        validate_accumulation_scale(facts.d_qk**-0.5 if facts.scale is None else facts.scale)
+    except ValueError as error:
+        return str(error)
+    return launch_error(facts.b, facts.h_q, facts.h_kv, facts.s_q, facts.s_kv, facts.d_qk)
+
+
+def _sm100_d256_fp8_spec() -> EngineSpec:
+    """D256 per-tensor FP8 on the warp-specialized D256 MXFP8 chain (dQ; fused dK/dV) in per-tensor mode.
+
+    Served: E4M3 payloads, E4M3 / FP16 / BF16 gradients, optional amax outputs, MHA / GQA / MQA, any S_q / S_kv, dense and
+    top-left causal, compact BSHD, deterministic (each kernel owns its output tiles). Declined: E5M2, windows, bottom-right /
+    band-widened masks, padding, THD, bias, sink; ``sdpa_bwd_d512_fp8`` serves those D256 graphs.
+    """
+    from .kernels.sm100.d256_mxfp8.host import lower
+
+    return EngineSpec(
+        name=_sm100_q.D256_FP8,
+        capabilities=Capabilities(
+            implementation=_sm100_q.D256_FP8,
+            sm_lo=100,
+            sm_hi=103,
+            d=frozenset({256}),
+            declaration_check=_sm100_d256_fp8_mismatch,
+            dtypes=frozenset({cudnn.data_type.FP8_E4M3}),
+            is_fp8=True,
+            out_dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
+            amax_dgrad=True,
+            causal=True,
+            gqa=True,
+            deterministic=True,
+            compact_bshd=True,
+            layouts=frozenset({"bshd"}),
+        ),
+        lower=partial(lower, lower_impl=partial(lower_dsl_bwd_fp8, api_type=_SM100_D256_FP8)),
     )
 
 
@@ -3211,10 +3428,14 @@ ENGINE_SPECS = (
     _sm100_d128_accumulation_spec(),
     _sm100_d128_accumulation_two_cta_spec(),
     _sm90_spec(),
+    _sm90_two_subgroup_spec(),
+    _sm100_two_subgroup_spec(),
     _sm107_d192_spec(),
+    _sm107_d256_envelope_spec(),
     _sm100_d128_fp8_spec(),
     _sm100_d128_fp8_pair_spec(),
     _sm100_d128_fp8_accumulation_spec(),
+    _sm100_d256_fp8_spec(),  # ahead of the D256/D512 row where both admit; that row keeps windows and E5M2
     _d512_fp8_spec(),
     _d512_mxfp8_spec(),
     _sm120_fp8_spec(),

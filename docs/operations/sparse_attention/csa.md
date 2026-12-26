@@ -167,50 +167,6 @@ The deterministic 16-row bucket halves the partial workspace. The selected row
 count is bound by the prepared plan, so `execute()` does not query device
 capability or specialize on device-side sequence metadata.
 
-#### Deterministic dAPE performance
-
-CUDA-event medians over 100 iterations after 30 warmups on one GB200
-(capability `(10, 0)`, CUDA 12.9, PyTorch 2.9.1, CUTLASS DSL 4.7) are below. Atomic and
-deterministic variants share all operand addresses, measurement order alternates AB/BA,
-and the whole run is repeated with plan construction order reversed. `operation`
-includes the atomic path's required dAPE zero-fill; deterministic dAPE overwrites its
-output and therefore needs no fill. JIT and allocations are outside the measurement.
-
-| configuration | workspace | atomic kernel | deterministic kernel | operation ratio, deterministic / atomic (both construction orders) |
-|---|---:|---:|---:|---:|
-| r4, c2, d128, 1x8192 | 1.031 MiB | 32.5–34.0 us | 39.8–42.9 us | 0.96–0.98x |
-| r4, c2, d128, 3x8192 | 3.094 MiB | 40.6–41.1 us | 45.7–47.1 us | 0.94–0.95x |
-| r4, c2, d512, 1x8192 | 4.125 MiB | 42.5–42.8 us | 50.8–51.2 us | 0.97–0.99x |
-| r4, c2, d512, 3x8192 | 12.375 MiB | 90.7–91.5 us | 89.6–91.0 us | 0.92–0.93x |
-| r128, c1, d128, 1x8192 | 4 MiB | 31.1–32.6 us | 38.2–41.8 us | 0.91–0.93x |
-| r128, c2, d128, 3x8192 | 8 MiB | 47.5–48.0 us | 53.1–54.5 us | 0.93–0.94x |
-| r128, c1, d512, 1x8192 | 16 MiB | 40.8–41.0 us | 42.2–44.0 us | 0.84–0.86x |
-| r128, c2, d512, 3x8192 | 16 MiB | 111.7–112.1 us | 115.9–116.9 us | 0.95–0.96x |
-
-For the production `coff=1`, `head_dim=128`, ratio-4 long-context path with local
-pooling disabled, the compressor runs after the raw CP shards are gathered and therefore
-still sees the global packed token count. CP32 and CP64 therefore present the same 256K
-compressor shape. On one L20D (capability `(10, 3)`, CUDA 13.0, PyTorch 2.12.1,
-CUTLASS DSL 4.8.1), the current unequal-document shapes measured as follows; each range
-covers both plan-construction orders:
-
-| configuration | workspace | atomic operation | deterministic operation | deterministic / atomic |
-|---|---:|---:|---:|---:|
-| r4, c1, d128, packed 256K, CP32/64 | 5.502 MiB | 116.6–118.0 us | 100.6–101.1 us | 0.85–0.86x |
-| r4, c1, d128, packed 1M, CP64 | 22.002 MiB | 372.0–373.9 us | 308.5–309.2 us | 0.83x |
-
-Compared with the 8-row deterministic producer on the same source and host, the
-24-row schedule reduces workspace from 16.5 to 5.502 MiB at 256K and from 66 to
-22.002 MiB at 1M. Deterministic operation time also falls from 105.0 to about 100.9 us
-and from 328.5 to about 309.0 us, respectively. dAPE remains within the benchmark's
-fp64 error gate (maximum absolute errors `1.80e-5` and `4.52e-5`).
-
-Reproduce the long-context rows with
-`benchmark/csa/bench_csa_dape_deterministic.py --long-context`. For the compact
-matrix above, omit that option; use
-`--construct-order deterministic-first` for the reversed build and `--atomic-only`
-against an unchanged-source checkout for the independent control.
-
 ### Support surface (`check_support`)
 
 | architecture | ratio | coff | head dimension | forward | backward | deterministic backward |
@@ -397,105 +353,6 @@ python benchmark/csa/bench_csa_dape_deterministic.py --sm90-primary --construct-
 The first command reports eager/fused forward, backward and CUDA Graph replay timing;
 the latter two compare atomic and deterministic dAPE with JIT and allocation excluded.
 
-Measured on one SM90 GPU (CC 9.0, driver 570.148.08, CUDA 13.0, cuDNN 9.20, PyTorch
-2.12.1, CUTLASS DSL 4.8.1); BF16 `kv`/`score`, FP32 `ape`; `ratio = 4`,
-`coff = 1`, `head_dim = 128`; median of 50 iterations after 20 warmup:
-
-| THD pack | eager fwd | fused fwd | fwd | eager bwd | fused bwd | bwd | eager graph total | fused graph total | graph total |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 x 8192 | 205.7 us | 40.9 us | **5.0x** | 270.0 us | 54.4 us | **5.0x** | 202.2 us | 17.9 us | **11.3x** |
-| 3 x 8192 | 222.9 us | 39.8 us | **5.6x** | 261.6 us | 57.2 us | **4.6x** | 306.4 us | 28.4 us | **10.8x** |
-
-The opt-in deterministic backward used 0.52 MiB and 1.55 MiB of caller workspace for
-the two packs. Its operation time was 35.87 us and 35.49 us, respectively, versus
-29.84 us and 35.04 us for atomic dAPE (1.20x and 1.01x). The deterministic dAPE maximum
-absolute error versus the fp64 oracle was `3.41e-6` and `5.46e-6`.
-
-Measured on 1x B200 (CC 10.0, driver 590.48.01); BF16 `kv`/`score`, FP32 `ape`; `ratio = 4`, `coff = 2`;
-THD packs of 8192-token sequences; eager baseline = the exact replaced region of
-Megatron-LM `Compressor._forward_thd` on identical inputs.
-
-*Isolated GPU kernel time* (nsys, sum of kernel durations per iteration, 50 iterations
-after 20 warmup; no launch/host overhead; backward includes its `dAPE` zero-fill):
-
-| THD pack | head_dim | eager fwd | fused fwd | fwd | eager bwd | fused bwd | bwd |
-|---|---|---|---|---|---|---|---|
-| 1 x 8192 | 128 | 117.8 us | 4.5 us | **26.5x** | 187.2 us | 12.8 us | **14.6x** |
-| 3 x 8192 | 128 | 229.8 us | 10.0 us | **23.0x** | 352.7 us | 22.2 us | **15.9x** |
-| 1 x 8192 | 512 | 263.3 us | 12.4 us | **21.2x** | 425.0 us | 22.8 us | **18.6x** |
-| 3 x 8192 | 512 | 664.3 us | 35.0 us | **19.0x** | 1155.8 us | 66.0 us | **17.5x** |
-
-*End-to-end wall clock of the same region* (CUDA events, median of 100 after 30 warmup;
-includes launch overhead; eager backward goes through torch autograd with the forward
-outside the timed region, fused backward is the explicit backward wrapper call — not
-comparable to the kernel-time numbers above):
-
-| THD pack | head_dim | eager fwd | fused fwd | fwd | eager bwd | fused bwd | bwd |
-|---|---|---|---|---|---|---|---|
-| 1 x 8192 | 128 | 343.7 us | 37.4 us | **9.2x** | 558.7 us | 51.9 us | **10.8x** |
-| 3 x 8192 | 128 | 389.3 us | 38.2 us | **10.2x** | 585.8 us | 62.4 us | **9.4x** |
-| 1 x 8192 | 512 | 423.3 us | 39.9 us | **10.6x** | 666.5 us | 62.8 us | **10.6x** |
-| 3 x 8192 | 512 | 831.7 us | 62.7 us | **13.3x** | 1503.6 us | 108.3 us | **13.9x** |
-
-The previously published per-call wall clock (commit `b3ceb7c`) was `333.7 / 37.8 / 506.7
-/ 47.2 us` at `1 x 8192 / 128` (and analogously for the other packs). The re-run above
-reproduces the forward columns within ~±4% and the fused/backward columns within +2-14%:
-the fused per-call wall clock carries the cached-launcher host optimization, whose
-snapshot replay jitters run-to-run (the published fused-forward is even non-monotonic in
-pack size, `37.8 -> 35.1 us`), and eager backward drifts with GPU boost-clock state. The
-CUDA-graph replay numbers below collapse that host jitter into a single replay.
-
-*CUDA-graph replay of the same region, both implementations captured symmetrically as a
-forward-only graph and a forward+backward graph* (median of 100 after 30 warmup, replay
-timing via `benchmark/csa/bench_csa_compressor.py`; capturing each side into a graph
-collapses its per-operation launches into a single replay, so this is the fairest
-wall-clock basis for launch-bound shapes):
-
-| THD pack | head_dim | eager fwd | fused fwd | fwd | eager total | fused total | total |
-|---|---|---|---|---|---|---|---|
-| 1 x 8192 | 128 | 119.2 us | 10.8 us | **11.0x** | 364.6 us | 22.8 us | **15.9x** |
-| 3 x 8192 | 128 | 235.3 us | 14.8 us | **15.8x** | 668.4 us | 38.6 us | **17.3x** |
-| 1 x 8192 | 512 | 269.8 us | 17.1 us | **15.7x** | 802.5 us | 40.0 us | **20.0x** |
-| 3 x 8192 | 512 | 673.1 us | 39.2 us | **17.1x** | 2057.6 us | 107.8 us | **19.0x** |
-
-`eager total` / `fused total` capture forward + backward together. The eager total graph
-captures the autograd backward of the captured forward against stable, pre-allocated zero
-`.grad` buffers (the captured region zeros them in place, then runs forward + backward, so
-every replay accumulates into a zeroed buffer — numerically identical to a single fresh
-backward, verified per shape in the harness); the fused total graph captures the forward
-wrapper immediately followed by the backward wrapper. The backward replay alone is not a
-separately captured quantity — it is approximately `total - fwd` and is reported only as
-that reference, never as a measured column. Graph speedups are `eager / fused` of the
-displayed µs, truncated to one decimal.
-
-Capturing each side into a graph narrows the absolute eager-vs-fused forward gap most on
-the smallest, launch-bound shape (about 2.8x at `1 x 8192 / 128` forward) and barely on
-the largest, less launch-bound shape (1.2x at `3 x 8192 / 512`); the speedup ratio is
-similar to or larger than per-call because a graph replay collapses each side's
-per-operation launches into one.
-
-Environment: driver 590.48.01, PyTorch 2.13.0 (CUDA 13.3), `nvidia-cutlass-dsl` 4.6.1.
-Measurement basis: identical inputs over exactly the replaced region for both
-implementations; per-call eager backward = the torch autograd backward with the forward
-outside the timed region; graph eager backward = the autograd backward of the captured
-forward, captured together with it against stable zero `.grad` buffers; fused backward =
-the backward wrapper (kernel + the fp32 `dAPE` zero-fill + host validation, no autograd
-engine). Both wall-clock tables above (per-call and graph) are from a single run of
-`benchmark/csa/bench_csa_compressor.py`; the kernel-time table is from nsys.
-
-An ncu hardware-ceiling audit of the **ported kernels (prior to the two optimization
-commits)** — cache-flushed, `--set full`, all four benchmark shapes — showed measured
-DRAM read volume matching the algorithmically necessary bytes within 1% (the THD gather
-adds no over-read; stores fully coalesced at 32/32 bytes per sector, loads 29-30/32),
-with neither L2 (&lt;27% of peak) nor DRAM (&lt;33%) close to saturation at these
-microsecond-scale sizes: the gap to a pure DRAM-floor time was a mix of sub-wave grid
-width / occupancy, memory latency, and (at the largest shape) issue pressure — not
-wasted traffic. The two optimizations that audit identified are folded in here: 32-bit
-vectorized forward accesses and backward kernel-side zero-writes replacing the two bf16
-grad-buffer fills. They do not change the bytes the kernels must read, so the
-traffic-optimality conclusion carries over; the utilization percentages above predate
-them.
-
 ## ratio=128
 
 `ratio = 128` is served by dedicated kernels (`compressor_sm100_r128.py`): the generic
@@ -524,59 +381,10 @@ fp64-oracle parity (worst observed deviations in [Numerics](#numerics)). Everyth
 stays bitwise run-to-run: fixed chunk boundaries and merge orders, no atomics in
 forward/`dKV`/`dScore`.
 
-Both kernels are register-flat in the window length (ptxas sm_100a: forward 32-51
-registers, backward 64-128 registers, 0 spill / 0 stack across every shipped
-(config, schedule) kernel — 16 kernels total; reproduce the per-kernel table with
-`benchmark/csa/reg_probe_csa_compressor_r128.py`) and JIT in ~0.4-1.0 s per
-configuration.
 The backward picks its `rows_per_cta` at launch time (a runtime argument — no
 recompile) so the grid fits one resident wave; the static row capacity fixes it under
 CUDA-graph capture. Small packs (`nb_total <= 192`, d=128) switch the backward to a
-vec=1 schedule bucket (also precompiled) for grid-fill. Every backward bucket except
-the c1d128 default additionally loads `grad_out` once per row and keeps the register
-vec live across the phase barriers (the `goreuse` schedule field): adopted per bucket
-on measured pure-kernel wins — up to ~26% on the vec=1 small buckets, whose small
-grids underfill the machine, so the +16/+1 register cost is not the binding
-constraint — while the c1d128 default measured ~1.3% slower with it at 131k tokens
-and keeps the phase-4 reload. `dKV`/`dScore` are bitwise-identical with and without
-the field (the same read-only values move into registers).
-
-Measured on 1x B200 (CC 10.0, driver 590.48.01), torch 2.13.0 / CUDA 13.3 /
-`nvidia-cutlass-dsl` 4.6.1; eager baseline = the fp32-intermediate reference region of
-the test suite on identical inputs (the numerics-contract reference; the upstream eager
-region differs only by a bf16 weight-rounding cast at ~equal cost). Packs are
-single-sequence THD unless noted.
-
-*Isolated GPU kernel time* (nsys, sum of kernel durations inside a
-`cudaProfilerApi`-gated 100-iteration unsynced loop / 100; forward and backward each
-measured in their own loop; the fwd+bwd total is one combined loop per training step —
-forward + backward + the ~1 us fp32 `dAPE` zero-fill — and is not the sum of the
-standalone columns, because the interleaved backward changes L2 residency for the
-forward at long context):
-
-| config | tokens | eager fwd | fused fwd | fwd | eager bwd | fused bwd | bwd | fused fwd+bwd total |
-|---|---|---|---|---|---|---|---|---|
-| coff 1, d 128 | 8192 | 84.7 us | 5.7 us | **15.0x** | 127.3 us | 6.3 us | **20.2x** | 13.0 us |
-| coff 1, d 128 | 131072 | 451.8 us | 14.9 us | **30.2x** | 471.9 us | 63.7 us | **7.4x** | 82.5 us |
-| coff 2, d 128 | 8192 | 187.1 us | 6.4 us | **29.1x** | 246.2 us | 10.5 us | **23.4x** | 18.1 us |
-| coff 2, d 128 | 65536 | 726.3 us | 16.4 us | **44.4x** | 960.0 us | 61.2 us | **15.7x** | 76.7 us |
-| coff 1, d 512 | 65536 | 641.1 us | 48.4 us | **13.2x** | 795.0 us | 104.2 us | **7.6x** | 150.0 us |
-| coff 2, d 512 | 65536 | 2315.2 us | 78.8 us | **29.4x** | 3261.9 us | 205.8 us | **15.9x** | 287.7 us |
-| coff 2, d 512 | 131072 | 4526.5 us | 117.6 us | **38.5x** | 6304.3 us | 457.6 us | **13.8x** | 580.7 us |
-
-*End-to-end wall clock per call* (CUDA events, median of 100 after 30 warmup; fused
-backward includes a `grad_ape.zero_()` per call; not comparable to the kernel-time
-numbers above — at small packs the ~9 us python launch path dominates the 5.7-11 us
-kernels):
-
-| config | tokens | fused fwd | fused bwd |
-|---|---|---|---|
-| coff 1, d 128 | 8192 | 14.1 us | 20.8 us |
-| coff 1, d 128 | 131072 | 24.4 us | 82.1 us |
-| coff 2, d 128 | 8192 | 15.2 us | 25.3 us |
-| coff 2, d 128 | 65536 | 25.5 us | 75.6 us |
-| coff 1, d 512 | 65536 | 56.3 us | 118.9 us |
-| coff 2, d 512 | 65536 | 88.1 us | 220.8 us |
+vec=1 schedule bucket (also precompiled) for grid-fill.
 
 The ratio=128 numerics contract (21-case gate: 15 union + 1 scaled-input + 4 padding
 cases, each running the determinism, tolerance and fp64-parity gates, plus 1
@@ -604,3 +412,99 @@ dispatch envelope (schedule selection at every `nb_total` bucket boundary at L0,
 one execution of every shipped (config, schedule) kernel against the full contract —
 tolerance, fp64-oracle parity, determinism — at L1; run
 `pytest -m "L0 or L1"`), CUDA-graph capture/replay, and `check_support` boundaries.
+
+## Context-parallel selection for packed training
+
+`cudnn.ops.dsa.prepare_selection_cp` prepares routing and bounded selection windows for a packed microbatch.
+Each native window reads consecutive pooled-key rows directly from the caller's tensor. A window that batches disjoint or repeated key ranges gathers them into reusable scratch sized for the largest such window.
+`cudnn.ops.dsa.selection_cp_forward` accepts fresh index queries, pooled index keys, and weights at every layer.
+This eager PyTorch interface uses an explicit NCCL subgroup and the native BF16 compressed indexer (H64, D128, ratio 4).
+All ranks supply identical host document boundaries and options, set their CUDA device before preparation,
+and enter the same calls in order, including ranks assigned zero selection rows.
+
+```python
+from cudnn.ops import dsa
+
+plan = dsa.prepare_selection_cp(cu_cpu, group=cp_group, top_k_blocks=512,
+                                weight_dtype=torch.bfloat16, policy="auto",
+                                candidate_budget_bytes=512 << 20)
+scratch = torch.empty(plan.workspace_bytes, device=device, dtype=torch.uint8)
+selected = dsa.selection_cp_forward(qi, global_pooled_k, weights, plan=plan, workspace=scratch)
+ids, logits = selected
+```
+
+Each document length must be a positive multiple of four, packed tokens must fit signed int32, and each source rank
+must own at least one complete block. Source rank `r` owns tokens in `plan.source_offsets[r:r+2]` (half-open);
+partitioning the block count this way permits unequal source lengths. The caller supplies contiguous BF16
+`qi[T_source,64,128]`, BF16 `global_pooled_k[T_global/4,1,128]` in original document order, and
+`weights[T_source,64]` in the declared BF16 or FP32 dtype. The caller owns pooling and gathers.
+
+The result contains local source rows in input order. `block_ids` is int32, `scores` is FP32, both
+`[T_source,top_k_blocks]` with 1–2048 slots. For zero-based document token position `p`, eligible IDs
+are below `(p+1)//4`. Invalid pairs are `(-1,-inf)`. Raw logits are paired with IDs and slot order is unspecified.
+`deterministic=True` selects the smaller document-local ID at an exact boundary tie. The discrete selector
+runs without autograd. Use the explicit indexer backward for the auxiliary loss.
+
+The default policy is contiguous. Zigzag pairs early and late document fragments.
+The [planner study](../../../benchmark/csa/selection_cp_planner.md) gives the decision rule, profiling methodology and measured results.
+With `policy="auto"`, the profile-free planner counts causal query/block pairs, balances light and heavy
+source ranks by exchanging parts of long documents, and considers per-document zigzag for compact packs.
+For mixed packs, it also considers moving just the suffixes of long documents from ranks above the mean
+workload to ranks below it. Short documents stay on their source ranks. Each transfer fits the receiver's
+row capacity and moves at most the work needed by both ranks to reach the mean. The plan reports
+`long-tail` for this group-wide assignment or `domain-long-tail` for balancing within each fast domain.
+With a declared fast domain, auto also considers `long-zigzag` when dominant documents can be
+striped into early/late pieces above the fragment floor. Shorter spans retain their source owners.
+Auto checks actual destination row capacity and peak work even when retained rows span several
+source shards. A small premium over the cheapest layout is allowed to distribute early and late
+queries more evenly.
+Optional `rank_domain_ids` is a host sequence of nonnegative integers in CP-group rank order. Give ranks on the
+same fast interconnect the same ID. Distinct IDs can be interleaved. Without a hint, every rank is treated
+as a separate domain. All ranks must supply the same map. The heuristic accounts for critical-rank compute,
+outgoing and incoming bytes, cross-domain payload per rank in each declared domain, staging and peer
+count. Before searching across domains, auto compares even perfect compute balance plus one shard's
+copy allowance against the source layout. Single-document pairing uses an external allowance
+when domain means are skewed. This keeps low-work packs local. The routing estimate accounts
+for shared external traffic and the busiest individual external sender or receiver. Auto requires more than
+10% estimated savings to migrate. Cross-domain candidates must also improve on the best admitted
+local layout. The extra margin increases with the fraction of rows that cross domains and reaches
+its full value when half the pack moves externally. The maximum margin is 5% for skewed domain
+loads and 10% when domain-average work is already balanced.
+
+Selection can exchange Q and weights in one batch of peer operations, followed by a batch that
+returns IDs and scores. It uses contiguous tensor slices when every rank has a peer, at least half
+the rows stay on their source rank across the group, and each rank has a bounded number of ranges.
+Other layouts use split-size all-to-all. Ranks with a few contiguous ranges can omit their local
+split and copy retained rows directly. Both routes restore results to the original query order.
+
+For a single document, auto can settle on the fixed zigzag assignment as length grows.
+It compares the extra half-shard of traffic and peer startup with the mean causal work per rank.
+Once that premium fits 5% of the work, a feasible zigzag within 5% of the chosen score can take precedence.
+The same migration and domain guards apply. The crossover depends on group size, topology and payload.
+
+`plan.policy` reports the selected layout. With auto, `plan.cost_source` is `heuristic` and
+`plan.candidate_costs` contains (layout name, relative cost) pairs for evaluated candidates.
+Contiguous has cost 1.0. A cost of 0.8 means the heuristic scores that layout 20% below contiguous
+for this pack and topology. The score is dimensionless. Fixed layouts report `fixed` and an empty tuple.
+
+`max_tokens_per_rank` caps destination rows and defaults to twice the largest source. `min_chunk_tokens`
+constrains newly created adaptive fragments. `candidate_budget_bytes` limits compact FP32 logits per window.
+Preparation records the maximum query and key lengths for each window and caps it at 65,535 packed spans
+to fit the native SM90 launch grid.
+`plan.workspace_bytes` additionally accounts for live communication buffers, used row permutations and repacked key
+values. The plan holds immutable device metadata. Allocate separate disjoint workspace for concurrent executions,
+order cross-stream use explicitly, and keep the group, metadata and operands alive until work completes.
+An unchanged packed layout can reuse its plan and scratch across layers. Changed document cuts require fresh preparation.
+Explicit outputs `out_block_ids` and `out_scores` support writing into a layer's saved storage.
+Default outputs survive subsequent workspace reuse. Distributed CUDA Graph replay is unverified.
+
+The [training example](../../../benchmark/csa/selection_cp_training.py) gathers pooled indexer keys and uncompressed main attention KV across
+unequal source lengths. Sparse attention reads four original KV rows per selected block plus the incomplete causal
+tail. The example computes the detached teacher and globally normalized KL. On SM90 its teacher accepts up to
+2,176 token slots, so the largest supported `--top-k` in the example’s 128-block increments is 512. Its backward reduces main attention
+KV gradients to their owners and applies the indexer compressor
+backward separately to each loss rank's BF16 gradient before FP32 accumulation. It uses nonoverlapping pooling
+(`coff=1`). Overlapping pooling at a document-internal rank seam needs the preceding block.
+
+**TODO** Extend CP training to gather compressed main attention KV, use selected block IDs to address its rows,
+and propagate attention gradients through the main KV compressor. Validate this path across rank boundaries.

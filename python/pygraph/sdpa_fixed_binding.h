@@ -81,6 +81,9 @@ class FixedSdpaOperands {
             } else if (op.dtype == "float16" || op.dtype == "float32") {
                 op.code = kDLFloat;
                 op.bits = op.dtype == "float16" ? 16 : 32;
+            } else if (op.dtype == "float8_e4m3fn" || op.dtype == "float8_e5m2") {
+                op.code = op.dtype == "float8_e4m3fn" ? kDLFloat8_e4m3fn : kDLFloat8_e5m2;
+                op.bits = 8;
             } else if (op.dtype == "int32" || op.dtype == "int64") {
                 // int64: bound ragged offsets (graph THD ports read on device).
                 op.code = kDLInt;

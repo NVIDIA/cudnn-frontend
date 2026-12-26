@@ -12,7 +12,27 @@ from cuda.bindings import driver
 from cudnn.frost.compiled_cache import compile_cached, positional_entry, template_key
 from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_NONE, MASK_SWA
 from .packed_init import FROST_SOURCE_DIGEST as _INIT_DIGEST, zero_outputs
-from cudnn.sdpa.fwd.kernels.sm100.split_combine import _launch_combine, DECODE_GRID_OFF
+from cudnn.sdpa.fwd.kernels.sm100.split_combine import (
+    _launch_combine,
+    lean_grid_blocks,
+    DECODE_GRID_CHAIN_WALK,
+    DECODE_GRID_OFF,
+    DECODE_GRID_ON,
+    DECODE_SPLITS_PER_CHAIN,
+)
+
+# Past this many lean blocks (B x H x ceil(S_q / 4)) the chain walk outruns the decode-grid kernel on A100.
+SM80_DECODE_GRID_MAX_LEAN_BLOCKS = 64
+
+
+def combine_form(b: int, h: int, s_q: int, d_v: int, splits: int, has_sink: bool) -> int:
+    """The split combine form of an SM80 plan, fixed at trace time.  Up to DECODE_SPLITS_PER_CHAIN splits the module's own
+    forms are kept.  Past it a sink-free launch takes the decode-grid kernel on a small grid and the chain walk on a larger
+    one.  The two are bitwise equal at every split count, so the batch size may pick between them without changing a row's
+    bytes."""
+    if splits <= DECODE_SPLITS_PER_CHAIN or has_sink or d_v % 4:
+        return DECODE_GRID_OFF
+    return DECODE_GRID_ON if lean_grid_blocks(b, h, s_q) <= SM80_DECODE_GRID_MAX_LEAN_BLOCKS else DECODE_GRID_CHAIN_WALK
 
 
 @cute.jit
@@ -48,6 +68,7 @@ def _host(
     paged_geometry: cutlass.Constexpr = None,
     max_skv: cutlass.Constexpr = 0,
     workspace: Optional[cute.Pointer] = None,
+    o_scale: Optional[cutlass.Float32] = None,
 ):
     # Reuse the template configuration without a redundant dataclass argument;
     # compiled_cache can then export and reload the pointer-only call ABI.
@@ -65,6 +86,11 @@ def _host(
         partial_o = _view(cute.recast_ptr(workspace, dtype=dtype), ((params.split_kv * b, sq, h, dv), (sq * h * dv, h * dv, dv, 1)))
         partial_stats = _view(cute.recast_ptr(workspace + stats_offset, dtype=cutlass.Float32), ((params.split_kv * b, h, sq), (h * sq, sq, 1)))
         o_view, stats_view = partial_o, partial_stats
+        scale_word = None
+        if cutlass.const_expr(o_scale is not None):
+            # The word after the partial stats: the kernel stores descale_v there and the combine scales the FP32 sum by it.
+            scale_offset = stats_offset + ((count // dv * 4 + 127) // 128) * 128
+            scale_word = _view(cute.recast_ptr(workspace + scale_offset, dtype=cutlass.Float32), ((1,), (1,)))
     module._sdpa_host(
         _view(q, geometry[0]),
         _view(k, geometry[1]),
@@ -110,6 +136,8 @@ def _host(
         stream,
         _view(paged_k, paged_geometry[0]) if cutlass.const_expr(paged_geometry is not None) else None,
         _view(paged_v, paged_geometry[1]) if cutlass.const_expr(paged_geometry is not None) else None,
+        **({} if cutlass.const_expr(o_scale is None) else {"o_scale": o_scale}),
+        **({"o_scale_out": scale_word} if cutlass.const_expr(o_scale is not None and params.split_kv > 1) else {}),
     )
 
     if cutlass.const_expr(params.split_kv > 1):
@@ -117,13 +145,14 @@ def _host(
         if cutlass.const_expr(params.has_sink and params.cu_seq_q_lens):
             # The shared reduction already accepts adjacent prefix pairs.
             combine_q_lens = cute.make_tensor(seq_q, cute.make_layout((b, 2), stride=(1, 1)))
+        decode_grid = combine_form(b, h, sq, dv, params.split_kv, params.has_sink)
         _launch_combine(
             partial_o,
             partial_stats,
             _view(o, geometry[3]),
             _view(stats, geometry[4]),
             None,
-            None,
+            scale_word,
             (b, h, sq, dv),
             cutlass.Int32(params.split_kv),
             params.stats_log2,
@@ -133,7 +162,7 @@ def _host(
             (1, 1, 1),
             (0, 0),
             None,
-            DECODE_GRID_OFF,
+            decode_grid,
             stream,
             _view(sink, geometry[7]),
             combine_q_lens,
@@ -285,9 +314,191 @@ def split_paged_host(
     )
 
 
+@cute.jit
+def fp8_host(
+    q: cute.Pointer,
+    k: cute.Pointer,
+    v: cute.Pointer,
+    o: cute.Pointer,
+    stats: Optional[cute.Pointer],
+    seq_kv: Optional[cute.Pointer],
+    seq_q: Optional[cute.Pointer],
+    sink: Optional[cute.Pointer],
+    bias: Optional[cute.Pointer],
+    scale_log2: cutlass.Float32,
+    inv_scale: cutlass.Float32,
+    o_scale: cutlass.Float32,
+    module: cutlass.Constexpr,
+    geometry: cutlass.Constexpr,
+    dtype: cutlass.Constexpr,
+    swa_window: cutlass.Constexpr[int],
+    right_bound: cutlass.Constexpr[int],
+    stream: driver.CUstream,
+):
+    _host(q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, inv_scale, module, geometry, dtype, swa_window, right_bound, stream, o_scale=o_scale)
+
+
+@cute.jit
+def fp8_split_host(
+    q: cute.Pointer,
+    k: cute.Pointer,
+    v: cute.Pointer,
+    o: cute.Pointer,
+    stats: Optional[cute.Pointer],
+    seq_kv: Optional[cute.Pointer],
+    seq_q: Optional[cute.Pointer],
+    sink: Optional[cute.Pointer],
+    bias: Optional[cute.Pointer],
+    scale_log2: cutlass.Float32,
+    inv_scale: cutlass.Float32,
+    o_scale: cutlass.Float32,
+    module: cutlass.Constexpr,
+    geometry: cutlass.Constexpr,
+    dtype: cutlass.Constexpr,
+    swa_window: cutlass.Constexpr[int],
+    right_bound: cutlass.Constexpr[int],
+    stream: driver.CUstream,
+    workspace: Optional[cute.Pointer] = None,
+):
+    _host(
+        q,
+        k,
+        v,
+        o,
+        stats,
+        seq_kv,
+        seq_q,
+        sink,
+        bias,
+        scale_log2,
+        inv_scale,
+        module,
+        geometry,
+        dtype,
+        swa_window,
+        right_bound,
+        stream,
+        workspace=workspace,
+        o_scale=o_scale,
+    )
+
+
+@cute.jit
+def fp8_paged_host(
+    q: cute.Pointer,
+    k: cute.Pointer,
+    v: cute.Pointer,
+    o: cute.Pointer,
+    stats: Optional[cute.Pointer],
+    seq_kv: Optional[cute.Pointer],
+    seq_q: Optional[cute.Pointer],
+    sink: Optional[cute.Pointer],
+    bias: Optional[cute.Pointer],
+    paged_k: cute.Pointer,
+    paged_v: cute.Pointer,
+    scale_log2: cutlass.Float32,
+    inv_scale: cutlass.Float32,
+    o_scale: cutlass.Float32,
+    module: cutlass.Constexpr,
+    geometry: cutlass.Constexpr,
+    dtype: cutlass.Constexpr,
+    swa_window: cutlass.Constexpr,
+    right_bound: cutlass.Constexpr,
+    max_skv: cutlass.Constexpr,
+    stream: driver.CUstream,
+):
+    _host(
+        q,
+        k,
+        v,
+        o,
+        stats,
+        seq_kv,
+        seq_q,
+        sink,
+        bias,
+        scale_log2,
+        inv_scale,
+        module,
+        geometry[:9],
+        dtype,
+        swa_window,
+        right_bound,
+        stream,
+        paged_k,
+        paged_v,
+        geometry[9:],
+        max_skv,
+        None,
+        o_scale,
+    )
+
+
+@cute.jit
+def fp8_split_paged_host(
+    q: cute.Pointer,
+    k: cute.Pointer,
+    v: cute.Pointer,
+    o: cute.Pointer,
+    stats: Optional[cute.Pointer],
+    seq_kv: Optional[cute.Pointer],
+    seq_q: Optional[cute.Pointer],
+    sink: Optional[cute.Pointer],
+    bias: Optional[cute.Pointer],
+    paged_k: cute.Pointer,
+    paged_v: cute.Pointer,
+    scale_log2: cutlass.Float32,
+    inv_scale: cutlass.Float32,
+    o_scale: cutlass.Float32,
+    module: cutlass.Constexpr,
+    geometry: cutlass.Constexpr,
+    dtype: cutlass.Constexpr,
+    swa_window: cutlass.Constexpr,
+    right_bound: cutlass.Constexpr,
+    max_skv: cutlass.Constexpr,
+    stream: driver.CUstream,
+    workspace: Optional[cute.Pointer] = None,
+):
+    _host(
+        q,
+        k,
+        v,
+        o,
+        stats,
+        seq_kv,
+        seq_q,
+        sink,
+        bias,
+        scale_log2,
+        inv_scale,
+        module,
+        geometry[:9],
+        dtype,
+        swa_window,
+        right_bound,
+        stream,
+        paged_k,
+        paged_v,
+        geometry[9:],
+        max_skv,
+        workspace,
+        o_scale,
+    )
+
+
+_FP8_TYPES = {1: cutlass.Float8E4M3FN, 2: cutlass.Float8E5M2}
+
+
 def _compile_pointer_host(entry, module, params, geometry, swa_window, right_bound, cache_key, max_skv=None):
     dtype = cutlass.BFloat16 if params.io_bf16 else cutlass.Float16
-    types = [dtype] * 4 + [cutlass.Float32, cutlass.Int32, cutlass.Int32, cutlass.Float32, cutlass.Float32 if params.bias_is_fp32 else dtype]
+    kv_dtype = _FP8_TYPES[params.kv_fp8] if params.kv_fp8 else dtype
+    types = [dtype, kv_dtype, kv_dtype, dtype] + [
+        cutlass.Float32,
+        cutlass.Int32,
+        cutlass.Int32,
+        cutlass.Float32,
+        cutlass.Float32 if params.bias_is_fp32 else dtype,
+    ]
     if params.paged_page_size:
         types.extend((cutlass.Int32, cutlass.Int32))
     args = [
@@ -303,6 +514,7 @@ def _compile_pointer_host(entry, module, params, geometry, swa_window, right_bou
         *args,
         cutlass.Float32(0),
         cutlass.Float32(0),
+        *((cutlass.Float32(1),) if params.kv_fp8 else ()),
         module,
         geometry,
         dtype,
@@ -318,6 +530,11 @@ def _compile_pointer_host(entry, module, params, geometry, swa_window, right_bou
 
 
 def compile_host(module, params, geometry, swa_window, right_bound, cache_key, max_skv=None):
+    """FP8 K/V plans take ``o_scale`` (descale_v) after ``inv_scale``; half plans keep the pointer ABI without it."""
+    if params.kv_fp8:
+        split = params.split_kv > 1
+        entry = (fp8_split_paged_host if split else fp8_paged_host) if params.paged_page_size else (fp8_split_host if split else fp8_host)
+        return _compile_pointer_host(entry, module, params, geometry, swa_window, right_bound, cache_key, max_skv)
     entry = (split_paged_host if params.paged_page_size else split_host) if params.split_kv > 1 else (paged_host if params.paged_page_size else host)
     return _compile_pointer_host(entry, module, params, geometry, swa_window, right_bound, cache_key, max_skv)
 
@@ -366,6 +583,10 @@ def _thd_host(
     ragged_stats: Optional[cute.Pointer] = None,
     ragged_geometry: cutlass.Constexpr = (None, None, None, None, None),
     origin_batch_strides: cutlass.Constexpr = (None, None, None, None, None),
+    workspace: Optional[cute.Pointer] = None,
+    split_rows: cutlass.Constexpr = 0,
+    combine_divs: cutlass.Constexpr = (1, 1),
+    combine_caps: tuple = (0, 0),
 ):
     p = module.PARAMS
     d_qk, d_v = dimensions
@@ -385,14 +606,23 @@ def _thd_host(
         k_view = _view(k, ((1, t_kv, h_kv, d_qk), (0, k_s, k_h, 1)))
         v_view = _view(v, ((1, t_kv, h_kv, d_v), (0, v_s, v_h, 1)))
         skv = t_kv
+    o_view = _view(o, ((1, t_q, h, d_v), output_stride))
+    stats_view = _view(stats, ((1, h, t_q), (0, t_q, 1) if lse_stride is None else lse_stride))
+    kernel_o, kernel_stats = o_view, stats_view
+    if cutlass.const_expr(p.split_kv > 1):
+        # Dense (split * B, split_rows, H, D_v) partials, laid out like the dense split host's.
+        rows = p.split_kv * n_seq
+        stats_offset = ((rows * split_rows * h * d_v * 2 + 127) // 128) * 128
+        kernel_o = _view(cute.recast_ptr(workspace, dtype=dtype), ((rows, split_rows, h, d_v), (split_rows * h * d_v, h * d_v, d_v, 1)))
+        kernel_stats = _view(cute.recast_ptr(workspace + stats_offset, dtype=cutlass.Float32), ((rows, h, split_rows), (h * split_rows, split_rows, 1)))
     # Packed capacity and Stats head pitch remain dynamic Int64 values. The
     # never-stepped batch stride is zero, so it cannot specialize on capacity.
     module._sdpa_host(
         _view(q, ((1, t_q, h, d_qk), (0, q_s, q_h, 1))),
         k_view,
         v_view,
-        _view(o, ((1, t_q, h, d_v), output_stride)),
-        _view(stats, ((1, h, t_q), (0, t_q, 1) if lse_stride is None else lse_stride)),
+        kernel_o,
+        kernel_stats,
         None,
         None,
         _view(sink, ((h,), (aux_strides[2],))),
@@ -427,7 +657,7 @@ def _thd_host(
         cutlass.Int32(d_qk),
         right_bound,
         inv_scale,
-        cutlass.Int32((max_sq + p.tile_m - 1) // p.tile_m),
+        cutlass.Int32((max_sq * p.pack_g + p.tile_m - 1) // p.tile_m),
         cutlass.Int32(n_seq),
         stream,
         _view(paged_k, paged_geometry[2]) if cutlass.const_expr(p.paged_page_size > 0) else None,
@@ -440,6 +670,40 @@ def _thd_host(
         origin_batch_strides,
         tuple(g[2] if g is not None else 1 for g in ragged_geometry),
     )
+    if cutlass.const_expr(p.split_kv > 1):
+        # Final rows land at each port's own origin: its ragged offsets divided by the elements per token
+        # (combine_divs, checked at plan time), or the cumulative Q lengths when the port has none.
+        cu_view = _view(cu_q, ((n_seq + 1,), (aux_strides[0],)))
+        o_offsets = _view(ragged_o, ((n_seq + 1,), (ragged_geometry[3][1],))) if cutlass.const_expr(ragged_o is not None) else cu_view
+        stats_offsets = None
+        if cutlass.const_expr(stats is not None):
+            stats_offsets = _view(ragged_stats, ((n_seq + 1,), (ragged_geometry[4][1],))) if cutlass.const_expr(ragged_stats is not None) else cu_view
+        _launch_combine(
+            kernel_o,
+            kernel_stats,
+            o_view,
+            stats_view,
+            None,
+            None,
+            (n_seq, h, split_rows, d_v),
+            cutlass.Int32(p.split_kv),
+            p.stats_log2,
+            cu_view,
+            o_offsets,
+            stats_offsets,
+            (
+                cutlass.Int64(1),
+                cutlass.Int64(combine_divs[0] if ragged_o is not None else 1),
+                cutlass.Int64(combine_divs[1] if ragged_stats is not None else 1),
+            ),
+            # Physical O / Stats token capacities: an independent origin may sit past the logical Q extent.
+            (cutlass.Int32(combine_caps[0]), cutlass.Int32(combine_caps[1])),
+            None,
+            DECODE_GRID_OFF,
+            stream,
+            _view(sink, ((h,), (aux_strides[2],))),
+            None,
+        )
 
 
 @cute.jit
@@ -528,8 +792,14 @@ def compile_thd_host(
     max_skv=0,
     ragged_geometry=None,
     origin_batch_strides=(None, None, None, None, None),
+    gpu_arch="sm_80",
+    device_key=None,
+    split_rows=0,
+    combine_divs=(1, 1),
 ):
-    """One pointer artifact per immutable flavor/head/mask contract."""
+    """One pointer artifact per immutable flavor/head/mask contract, compile target and device context. ``gpu_arch``
+    None compiles for the device's own target. ``device_key`` is the device pair ``compile_cached`` keys its memo by
+    (``compiled_cache.memo_device()``): an artifact built in one device context is not handed to another."""
     p = module.PARAMS
     dimensions = (p.d_qk, p.d_v) if dimensions is None else tuple(dimensions)
     dtype = cutlass.BFloat16 if p.io_bf16 else cutlass.Float16
@@ -567,10 +837,12 @@ def compile_thd_host(
             max_skv=max_skv,
             ragged_geometry=ragged_geometry,
             origin_batch_strides=origin_batch_strides,
+            split_rows=split_rows,
+            combine_divs=combine_divs,
         ),
         "prepared_thd",
     )
-    extended = bool(p.paged_page_size) or ragged_geometry is not None or any(s is not None for s in origin_batch_strides)
+    extended = bool(p.paged_page_size) or ragged_geometry is not None or any(s is not None for s in origin_batch_strides) or p.split_kv > 1
     extra = ()
     if p.paged_page_size or extended:
         table_ptr = lambda: cute.runtime.make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
@@ -581,6 +853,8 @@ def compile_thd_host(
             cute.runtime.make_ptr(aux_types[g[0]], 16, cute.AddressSpace.gmem, assumed_align=aux_types[g[0]].width // 8) if g is not None else None
             for g in ragged_geometry
         ) + (ragged_geometry, origin_batch_strides)
+        workspace = cute.runtime.make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16) if p.split_kv > 1 else None
+        extra += (workspace, split_rows, tuple(combine_divs), (cutlass.Int32(0), cutlass.Int32(0)))
     artifact = compile_cached(
         _thd_host if p.paged_page_size or extended else thd_host,
         *pointers,
@@ -600,7 +874,7 @@ def compile_thd_host(
         dimensions,
         driver.CUstream(0),
         *extra,
-        options="--enable-tvm-ffi --gpu-arch=sm_80",
+        options="--enable-tvm-ffi" + (f" --gpu-arch={gpu_arch}" if gpu_arch else ""),
         cache_key=key,
         symbol="frost_sdpa_fwd_thd",
     )

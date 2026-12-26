@@ -160,7 +160,11 @@ recurrence of every token of every sequence of the pass in ONE call a layer, on 
 is the recurrence alone, so the block is that call between the reference chain's own functions: the causal conv with
 its history and the beta / alpha projection in front of it, token by token at the decode step's shapes
 (``torch_ref.gdn_conv``, ``torch_ref.gdn_gates``), and the gated RMSNorm with the 8-bit quantisation behind it
-(``torch_ref.gdn_norm_quantize``).  The adapter decides nothing about the operation's launches: it imports nothing
+(``torch_ref.gdn_norm_quantize``).  The last rounding to bf16 of those two functions alone is not made token by token:
+it is elementwise, so a pass collects the values of its tokens in front of it, in the accumulation precision, and
+rounds them in one call for every ``ROUNDING_GROUP_ROWS`` rows of the pass (``_RoundedByGroup``) -- the bytes of the
+rounding token by token, at one call of it a group in place of one a token.  The adapter decides nothing about the
+operation's launches: it imports nothing
 below the public function, passes no plan and no batch-invariance switch, and hands over the whole call -- the conv's
 rows as contiguous queries, keys and values, the alpha and beta logits, one ``cu_seqlens`` row of the pass's tokens
 per sequence, the session's pool in the decode slot layout (slot 0 the null slot, sequence ``i`` at slot ``i + 1``)
@@ -186,10 +190,18 @@ slice of the in-projection's rows -- with the history of every sequence as the i
 rows and the history the pass leaves, which the adapter writes into the slots.  The norm reads the operation's rows and
 the gate rows where they stand (the rows of the wider in-projection row bind as they are), the layer's norm weight and
 static scale on the device, and writes the bf16 rows and the codes into buffers of the call's own.  The beta / alpha
-projection has no entry and stays the chain's function, token by token (``torch_ref.gdn_gates``).  The conv sums its
+projection has no entry and stays the chain's function (``torch_ref.gdn_gates``), in ONE call for every row of the
+pass where the chain calls it once a token: the function is row-wise and keeps no state, so the adapter hands it the
+rows of the pass as they stand.  That a row's value is the same bf16 value at both row counts is the multiply's
+doing and no statement of the function, so a checked pass holds the values of that one call to the chain's, byte for
+byte, on a line of its own (``tie_out``: ``gate values``).  It holds where the run accumulates in fp64, the default:
+there the two sums of a row are far closer than a bf16 step.  Under fp32 accumulation (``reference_precision``
+``ieee-fp32``) they are not -- a few values in ten thousand come out on the other side of a rounding -- so there the
+adapter keeps the chain's calls, one a token, with their rounding once a group of tokens as in the block above.  The
+conv sums its
 four products in fp32 without a rounding in between, where the chain rounds every product to bf16, and the norm
 normalises in fp32 and rounds once: the adapter names its twin, the chain of a pass that also keeps each part at the
-entry's rounding points (``torch_ref.GdnPromptEntries``; band ``gdn_prompt_entries``).
+entry's rounding points and the gate values token by token (``torch_ref.GdnPromptEntries``; band ``gdn_prompt_entries``).
 
 A provider row says in which form its entry is called (``row.form``: fields of the entry's own form, under the entry's names).
 An adapter passes exactly those to the entry and nothing else that fixes the kernel, so the row is the whole statement;
@@ -222,6 +234,7 @@ estimate, and nothing was allocated for it.
 from __future__ import annotations
 
 import re
+import struct
 
 from ..census import Facts, Kernel, RecordingOnly
 from ..state import PagedKvCache, RecurrentSlots, TokenSlots
@@ -744,6 +757,48 @@ class GdnDecodeFusedBlock(EntryBlock):
         return ScaledTensor(qout.view(torch.uint8).view(x.shape[0], -1), params.out_scale_value)
 
 
+#: the rows of a pass (sequences x tokens) one call of the chain's last rounding takes at most, where a pass rounds the
+#: values of its tokens together (``_RoundedByGroup``): what a pass holds in the accumulation precision in front of that
+#: rounding is bounded by it, however long the prompt
+ROUNDING_GROUP_ROWS = 1024
+
+
+class _RoundedByGroup:
+    """The values of one function of the reference chain for the tokens of a pass, rounded to bf16 where the function
+    rounds them last -- by the function's own rounding (``torch_ref.round_bf16``), in one call for a group of tokens in
+    place of one call a token.  The rounding is elementwise, and so are the two casts behind it -- to the accumulation
+    precision, in which the function returns its rounded values, and to bf16, in which a pass hands them on: an element
+    of a group goes through what it went through token by token, and has those bytes.  ``take`` is handed the values of
+    the next token as the function leaves them in front of that rounding, ``[sequences, width]`` in the accumulation
+    precision (``rounded=False``); a group is the tokens whose rows are ``ROUNDING_GROUP_ROWS`` at most, and one token
+    at least.  ``rows`` -> ``[rows, width]`` bf16, sequence by sequence."""
+
+    def __init__(self, sequences: int):
+        self.tokens = max(1, ROUNDING_GROUP_ROWS // sequences)  # of a group
+        self.group, self.rounded = [], []
+
+    def take(self, values) -> None:
+        self.group.append(values)
+        if len(self.group) == self.tokens:
+            self._round()
+
+    def _round(self) -> None:
+        import torch
+
+        from .torch_ref import round_bf16
+
+        values = torch.stack(self.group, dim=1)  # [sequences, tokens of the group, width]
+        self.group = []  # the tokens' own tensors go before the rounding makes its temporaries
+        self.rounded.append(round_bf16(values).to(values.dtype).to(torch.bfloat16))  # the function's cast of its rounded values, then the pass's
+
+    def rows(self):
+        import torch
+
+        if self.group:  # the last group of a pass, where it is a part of one
+            self._round()
+        return torch.cat(self.rounded, dim=1).flatten(0, 1)
+
+
 class GatedDeltaNetPromptBlock(BlockBase):
     """The linear-attention layer of a prompt pass with its recurrence on ``cudnn.linear_attention.gated_delta_net``, the
     public operation in its default form: one call a layer for every token of every sequence of the pass, in place on
@@ -948,12 +1003,12 @@ class GatedDeltaNetPromptBlock(BlockBase):
         p, sequences = params, int(slot_ids.shape[0])
         K0, V0 = p.key_heads * p.head_dim, 2 * p.key_heads * p.head_dim
         xs, hs = x.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
-        conv, gates = [], []
+        conv, gates = _RoundedByGroup(sequences), _RoundedByGroup(sequences)
         for t in range(tokens):  # the chains in front of the operation, at the decode step's shapes: the history moves on with every token
-            conv.append(gdn_conv(xs[:, t], slot_ids, p, slots, self.acc).to(torch.bfloat16))
-            gates.append(gdn_gates(hs[:, t], p, self.acc).to(torch.bfloat16))
-        c = torch.stack(conv, dim=1).flatten(0, 1)  # [rows, channels], sequence by sequence: every value the chain's bf16 value
-        ba = torch.stack(gates, dim=1).flatten(0, 1)  # [rows, 2 V]: the beta logits first, then the alpha logits
+            conv.take(gdn_conv(xs[:, t], slot_ids, p, slots, self.acc, rounded=False))
+            gates.take(gdn_gates(hs[:, t], p, self.acc, rounded=False))
+        c = conv.rows()  # [rows, channels], sequence by sequence: every value the chain's bf16 value, rounded once a group of tokens
+        ba = gates.rows()  # [rows, 2 V]: the beta logits first, then the alpha logits
         q = c[:, :K0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
         k = c[:, K0:V0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
         v = c[:, V0:].unflatten(1, (p.value_heads, p.head_dim)).contiguous()
@@ -971,7 +1026,9 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
     a layer for every token of every sequence of the pass: the causal conv (``cudnn.ops.causal_conv1d``, the history of
     every sequence in and out), the recurrence (``cudnn.linear_attention.gated_delta_net``, in place on the layer's state
     pool, as the block above calls it) and the gated RMSNorm with the static 8-bit quantisation
-    (``cudnn.GatedNormQuantPrefill``).  The beta / alpha projection has no entry: the chain's function, token by token."""
+    (``cudnn.GatedNormQuantPrefill``).  The beta / alpha projection has no entry: the chain's function, ONE call a layer
+    for every row of the pass as well where the run accumulates in fp64 (``_gate_values``), and the chain's calls
+    token by token where it accumulates in fp32 (``_gate_values_by_token``)."""
 
     #: the conv's kernels are the operation's route for the call and the recurrence's its engine's plan; the norm's entry is
     #: one launch a call; around them the chains' families (the beta / alpha projection, the copies and gathers of this adapter)
@@ -981,12 +1038,24 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         Kernel("gated_norm_quant_prefill", "cuDNN FE", "exact", 1),
         *PYTORCH_CHAIN_WITH_MULTIPLY,
     )
-    conv = None  # of the last call: the conv's rows ``[rows, channels]`` bf16, as the entry returned them
-    normed = None  # of the last call: the gated norm's rows ``[rows, V * D]`` bf16, as the entry wrote them
+    #: set around a call a check of the pass compares (``tie_out.PassTap``); every other call keeps none of the three below
+    #: (``conv``, ``normed``, ``gate_values``), so a plan a session caches for a pass size holds none of these comparison
+    #: tensors of the pass it last ran.  ``rows`` is none of the three: what the recurrence last returned stays with the
+    #: block, compared or not, until a later call replaces it
+    comparing = False
+    conv = None  # of a compared call: the conv's rows ``[rows, channels]`` bf16, as the entry returned them
+    normed = None  # of a compared call: the gated norm's rows ``[rows, V * D]`` bf16, as the entry wrote them
+    gate_values = None  # of a compared call: the beta / alpha logits ``[rows, 2 V]`` bf16, as the one call of the chain's function made them
     _asked = "cudnn.linear_attention.gated_delta_net"  # the entry the last call reached last: whose answer a decline is
 
     def _declining(self) -> str:
         return self._asked
+
+    def release(self) -> None:
+        """Drops the three tensors a compared call kept for the comparison alone: ``conv``, ``normed`` and
+        ``gate_values``.  Behind the comparison the block holds none of these.  It still holds ``rows``, what the
+        recurrence last returned, until a later call replaces it."""
+        self.conv = self.normed = self.gate_values = None
 
     def _causal_conv(self):
         """The public conv, or ``None`` where the installed package has none that takes and returns a history."""
@@ -1053,14 +1122,41 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         self._norm(o.device, p.value_heads)(o if o.is_contiguous() else o.contiguous(), z, p.norm_weight, p.out_scale, codes, normed)
         return normed, codes.view(torch.uint8)
 
+    def _gate_values(self, hidden, p):
+        """The beta / alpha logits of every row of the pass -> ``[rows, 2 V]`` bf16, the beta logits first: ONE call of
+        the chain's function over the rows of the pass, in the run's accumulation precision.  The chain calls that
+        function once a token, with one row a sequence; a checked pass holds these values to the chain's byte for
+        byte (``compared``, ``tie_out``: the line ``gate values``)."""
+        import torch
+
+        from .torch_ref import gdn_gates
+
+        return gdn_gates(hidden, p, self.acc).to(torch.bfloat16)
+
+    def _gate_values_by_token(self, hidden, p, sequences: int, tokens: int):
+        """The same logits as the chain makes them -> ``[rows, 2 V]`` bf16: the chain's function once a token, one row a
+        sequence, in the pass's row order, with its rounding once a group of tokens (``_RoundedByGroup``: the bytes of
+        the rounding token by token).  The way of a run that accumulates in fp32: there the multiply does not sum a
+        row's products to the same bf16 value at both row counts, and one call over the rows of the pass gives other
+        bytes than the chain's calls."""
+        from .torch_ref import gdn_gates
+
+        hs, gates = hidden.unflatten(0, (sequences, tokens)), _RoundedByGroup(sequences)
+        for t in range(tokens):  # the chain's function, at the decode step's shapes
+            gates.take(gdn_gates(hs[:, t], p, self.acc, rounded=False))
+        return gates.rows()  # every value the chain's bf16 value, rounded once a group of tokens
+
     def compared(self, out):
         """What the block check compares with the twin: the rows the operation returned and the codes of the call, as the
-        block above hands them, then the conv's rows and the gated norm's rows -- each as its entry wrote it."""
-        return (self.rows, out.codes, self.conv, self.normed)
+        block above hands them, then the conv's rows and the gated norm's rows -- each as its entry wrote it -- and the
+        gate values the one call of the chain's function made.  The last three are those of a call made while
+        ``comparing`` was set; of any other call they are ``None``."""
+        return (self.rows, out.codes, self.conv, self.normed, self.gate_values)
 
     def twin(self, reference):
-        """The reference chain of a pass, which also keeps each part at its entry's rounding points; it is handed this
-        block, whose conv rows of the same call its recurrence is fed for the band of the operation."""
+        """The reference chain of a pass, which also keeps each part at its entry's rounding points and its own gate
+        values, token by token; it is handed this block, whose conv rows of the same call its recurrence is fed for
+        the band of the operation."""
         from .torch_ref import GdnPromptEntries
 
         return GdnPromptEntries(reference.row, reference.model, reference.facts, reference.options, block=self)
@@ -1068,17 +1164,18 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
     def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
         import torch
 
-        from .torch_ref import gdn_gates
-
         p, sequences = params, int(slot_ids.shape[0])
         K0, V0 = p.key_heads * p.head_dim, 2 * p.key_heads * p.head_dim
         declines = self._declines()
         try:
             self._asked = "cudnn.ops.causal_conv1d"
-            self.conv = c = self._conv_rows(x, slot_ids, p, slots, sequences, tokens)
-            hs = hidden.unflatten(0, (sequences, tokens))
-            # the beta / alpha projection has no entry: the chain's function, at the decode step's shapes
-            ba = torch.stack([gdn_gates(hs[:, t], p, self.acc).to(torch.bfloat16) for t in range(tokens)], dim=1).flatten(0, 1)
+            c = self._conv_rows(x, slot_ids, p, slots, sequences, tokens)
+            # the beta / alpha projection has no entry: the chain's function -- one call for the rows of the pass where the
+            # run accumulates in fp64, the chain's calls token by token, rounded once a group of tokens, where it accumulates in fp32
+            if self.acc == torch.float64:
+                ba = self._gate_values(hidden, p)
+            else:
+                ba = self._gate_values_by_token(hidden, p, sequences, tokens)
             q = c[:, :K0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
             k = c[:, K0:V0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
             v = c[:, V0:].unflatten(1, (p.value_heads, p.head_dim)).contiguous()
@@ -1087,9 +1184,11 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
             self._asked = "cudnn.linear_attention.gated_delta_net"
             self.rows = self._recurrence(q, k, v, g, beta, cu_seqlens, slots.state, slot_ids, p.a_log, p.dt_bias)
             self._asked = "cudnn.GatedNormQuantPrefill"
-            self.normed, codes = self._gated_norm(self.rows, z, p)
+            normed, codes = self._gated_norm(self.rows, z, p)
         except declines as error:
             raise RuntimeError(f"{self._asked} declined the operands of this pass: {error}") from error
+        if self.comparing:  # the twin of this call reads the conv's rows, the comparison all three
+            self.conv, self.normed, self.gate_values = c, normed, ba
         return ScaledTensor(codes, p.out_scale_value)
 
 
@@ -2976,6 +3075,14 @@ class Fp8ProjectionDecodeBlock(EntryBlock):
         return out.row_major() if isinstance(out, BandOrderRows) else out
 
 
+_FP32 = struct.Struct("<f")
+
+
+def _fp32(value: float) -> float:
+    """``value`` rounded once to fp32 (to nearest, ties to even), as the Python number that fp32 value is: no tensor."""
+    return _FP32.unpack(_FP32.pack(value))[0]
+
+
 class SwigluFp4DecodeBlock(EntryBlock):
     """``cudnn.SwigluFp4Decode``: ``gate`` and ``up`` = ``bf16(alpha * sum_k activation[t, k] * weight[row, k])`` on the packed
     4-bit codes of both operands, ``v = bf16(silu(gate) * up)``, and per block of 16 channels the block scale and the
@@ -2985,8 +3092,13 @@ class SwigluFp4DecodeBlock(EntryBlock):
     what = "the fused 4-bit gate / up decode step"
     kernels = (Kernel("swiglu_fp4", "cuDNN FE", "exact", launches=1, shape="entry"),)  # one launch per call of the block
     stored_weights = True  # the weight is multiplied on its stored 4-bit codes: the loader keeps them for this block, in ``stored_layout``
+    # the operand is the quantised row of the norm in front of the MLP: from that block's kernel in the layout (the decode
+    # step's pair: one launch), from its reference chain row by row -- a prompt pass today -- and then ``_operand`` brings
+    # the block scales into the layout by launches of PyTorch's, which the census of such a plan names (``kernels_in``)
+    operand_block = "add_norm_quantize"
+    layout_kernels = (Kernel("pytorch", "PyTorch"),)
+    scale_elements = True  # the two scalars of a call are fp32 elements formed from its static scales: made before the first call, never in one
     _twin = None
-    _scalars = None  # (kind, values, device) -> the one-element fp32 tensor the kernel reads: built once per value, never inside a later step
 
     def _geometry(self):
         from cudnn.gemm import SwigluGeometry
@@ -3068,24 +3180,29 @@ class SwigluFp4DecodeBlock(EntryBlock):
             self._twin = torch_ref.GateUpFp4Bound(reference.row, self.model, self.facts, self.options)
         return self._twin
 
-    def _scalar(self, device, product=None, reciprocal=None):
-        """One fp32 element the kernel reads, formed on the host once per value: the fp32 product of two static scales
-        (``product``: the pair), or the fp32 reciprocal of one, correctly rounded (``reciprocal``: the global scale of 4-bit
-        codes whose consumer reads ``code * block scale * scale``)."""
-        import torch
+    @staticmethod
+    def _alpha(operand: float, weight: float) -> float:
+        """The value the kernel reads as ``alpha`` for an operand and a weight of these static scales: their fp32 product,
+        as a Python number.  Both scales are rounded to fp32; the fp64 product of two fp32 values is exact, so its one
+        rounding to fp32 is the fp32 multiplication's."""
+        return _fp32(_fp32(operand) * _fp32(weight))
 
-        from .torch_ref import fp32_product
+    @staticmethod
+    def _global_scale(written: float) -> float:
+        """The value the kernel reads as the global scale of 4-bit codes whose consumer reads ``code * block scale *
+        written``: the fp32 reciprocal of that static scale, correctly rounded, as a Python number.  The fp64 quotient of
+        1 by the fp32 value, rounded to fp32, is the fp32 quotient."""
+        return _fp32(1.0 / _fp32(written))
 
-        if self._scalars is None:
-            self._scalars = {}
-        key = ("product", *(float(v) for v in product), str(device)) if product is not None else ("reciprocal", float(reciprocal), str(device))
-        if key not in self._scalars:
-            if product is not None:
-                value = fp32_product(*product)
-            else:
-                value = torch.ones(1, dtype=torch.float32) / torch.tensor([float(reciprocal)], dtype=torch.float32)
-            self._scalars[key] = value.to(device)
-        return self._scalars[key]
+    def make_scale_elements(self, block: str, calls) -> None:
+        """Before the first call: the two elements the kernel reads in every call of ``calls`` -- per call ``(the scale of
+        the 4-bit operand, the scale of the weight, the scale of the codes the call writes)``, as the family states them
+        for this block (``static_scales``).  The elements are not the scales themselves: ``alpha`` is the fp32 product of
+        the first two and the global scale the fp32 reciprocal of the third, each formed on the host in fp32 -- one
+        rounding, the kernel's operand bit for bit -- and kept under that value (``weights.ScaleElements``).  A call
+        forms the same two values from the scales of its operands, with no tensor, and looks their elements up."""
+        values = [value for operand, weight, written in calls for value in (self._alpha(operand, weight), self._global_scale(written))]
+        super().make_scale_elements(block, [values])
 
     def _outputs(self, rows: int, device):
         """This call's own buffers: the packed codes of the rows, and whole bands and tiles of the 128 x 4 layout for their
@@ -3124,7 +3241,7 @@ class SwigluFp4DecodeBlock(EntryBlock):
         weight_scale = torch.zeros((2 * g.mlp, g.hidden // BLOCK), dtype=torch.uint8, device=device)
         activation = torch.zeros((rows, g.hidden // 2), dtype=torch.uint8, device=device)
         activation_scale = torch.zeros((-(-rows // TILE_ROWS) * TILE_ROWS, g.hidden // BLOCK), dtype=torch.uint8, device=device)
-        one = self._scalar(device, product=(1.0, 1.0))
+        one = torch.ones(1, dtype=torch.float32, device=device)  # of this launch alone: no element of a call's scales
         try:
             entry.compile(rows)  # built while the run was planned (``first_use``): the entry finds its kernel
             entry(weight, weight_scale, activation, activation_scale, one, one, *self._outputs(rows, device))  # the first launch, before the first step
@@ -3157,9 +3274,18 @@ class SwigluFp4DecodeBlock(EntryBlock):
         codes, scales = self._operand(qx)
         device, rows = codes.device, int(codes.shape[0])
         entry = self._build(device)
+        # the two elements were made before the call, from the scales the family states for it: a call makes none.  One that is
+        # missing is an error of the hand-over: the lookup names the value, this the scales of the call the value is formed from
+        product, reciprocal = self._alpha(qx.scale, stored.scale), self._global_scale(quant.scale)
+        try:
+            alpha, scale = self.scale_element(product, device), self.scale_element(reciprocal, device)
+        except ValueError as error:
+            raise ValueError(
+                f"{error}. The values of this call: alpha = fp32({qx.scale!r} x {stored.scale!r}) = {product!r}, the operand's scale times the "
+                f"weight's; the global scale = fp32(1 / {quant.scale!r}) = {reciprocal!r}, of the codes it writes"
+            ) from None
         self._served = (entry, rows)  # what the call log of a traced step reads back (``serving``)
         out, out_scales = self._outputs(rows, device)
-        alpha, scale = self._scalar(device, product=(qx.scale, stored.scale)), self._scalar(device, reciprocal=quant.scale)
         try:
             entry(stored.codes, stored.tiled_scales, codes, scales, alpha, scale, out, out_scales)
         except NotImplementedError as error:

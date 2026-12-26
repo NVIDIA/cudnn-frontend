@@ -79,7 +79,7 @@ and the early release; all default off. Under `pdl=True` the launch's immediate 
 satisfy it. `pdl_release=True` creates an obligation for the consumer, not for the pair: a kernel launched after
 launch 2 with the programmatic-stream-serialization attribute (e.g. a fused add of `y` into the routed output) may
 start while launch 2 runs and must issue its own `griddepcontrol.wait` before it reads `y`; a consumer launched
-without the attribute (the stock add) is unaffected. Measured on a GB300 (cc 10.3), the early release is a loss in every
+without the attribute (the stock add) is unaffected. The early release is a loss in every
 form and stays off.
 
 ## Support matrix

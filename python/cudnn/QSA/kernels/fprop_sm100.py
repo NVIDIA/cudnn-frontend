@@ -310,7 +310,6 @@ def _fprop_softmax(
     scratch,
     sp,
     out: cute.Tensor,
-    out_fp32: cute.Tensor,
     lse: cute.Tensor,
     ids: cute.Tensor,
     first: cute.Tensor,
@@ -422,7 +421,6 @@ def _fprop_softmax(
             if column + col < group_size:
                 result = _fprop_select_f32(empty[col], zero, F32(raw_o[col]) * inverses[col])
                 coord = (I64(query), I64(head * group_size + column + col), I64(lane + half * 128))
-                out_fp32[coord] = result
                 out[coord] = result.to(out.element_type)
     nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
     bars.release.arrive()
@@ -436,7 +434,6 @@ def _fprop_body(
     k_contiguous_desc,
     v_contiguous_desc,
     out: cute.Tensor,
-    out_fp32: cute.Tensor,
     lse: cute.Tensor,
     ids,
     counts,
@@ -521,17 +518,11 @@ def _fprop_body(
         tiles = cute.math.max((count + I32(31)) // I32(32), I32(1))
         if cutlass.const_expr(group_size <= 12):
             if warp < 4:
-                _fprop_softmax(
-                    tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 8
-                )
+                _fprop_softmax(tmem, bars, scratch, sp_raw, out, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 8)
             else:
-                _fprop_softmax(
-                    tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 4
-                )
+                _fprop_softmax(tmem, bars, scratch, sp_raw, out, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 4)
         else:
-            _fprop_softmax(
-                tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 8
-            )
+            _fprop_softmax(tmem, bars, scratch, sp_raw, out, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 8)
     elif warp < SOFTMAX_WARPS + GATHER_WARPS:
         if cutlass.const_expr(selection is not None) and warp == SOFTMAX_WARPS:
             bars.q_full.arrive(n_bytes=group_size * D * 2, pred=nvvm.elect_sync())
@@ -562,7 +553,6 @@ def frost_qsa_fprop_sm100(
     k_contiguous_desc: cutlass.GridConstant[tmap.TensorMap],
     v_contiguous_desc: cutlass.GridConstant[tmap.TensorMap],
     out: cute.Tensor,
-    out_fp32: cute.Tensor,
     lse: cute.Tensor,
     ids,
     counts,
@@ -586,7 +576,6 @@ def frost_qsa_fprop_sm100(
             k_contiguous_desc,
             v_contiguous_desc,
             out,
-            out_fp32,
             lse,
             None,
             None,
@@ -608,7 +597,6 @@ def frost_qsa_fprop_sm100(
             k_contiguous_desc,
             v_contiguous_desc,
             out,
-            out_fp32,
             lse,
             ids,
             counts,
@@ -623,9 +611,7 @@ def frost_qsa_fprop_sm100(
         )
     elif cutlass.const_expr(not serial):
         if mode[I64(cute.arch.block_idx()[0] // 128)] != 0:
-            _fprop_body(
-                q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, group_size, keys=keys
-            )
+            _fprop_body(q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, lse, ids, counts, lo, hi, first, last, scale, group_size, keys=keys)
     else:
         first_query = cute.arch.block_idx()[0] * 32
         if first_query < out.shape[0]:
@@ -640,7 +626,6 @@ def frost_qsa_fprop_sm100(
                             k_contiguous_desc,
                             v_contiguous_desc,
                             out,
-                            out_fp32,
                             lse,
                             ids,
                             counts,
@@ -667,7 +652,6 @@ def _fprop_host(
     k,
     v,
     out,
-    out_fp32,
     lse,
     ids,
     counts,
@@ -733,7 +717,7 @@ def _fprop_host(
         from .fprop_sm107 import frost_qsa_fprop_sm107
 
         frost_qsa_fprop_sm107(
-            q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale, group_size, serial
+            q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, lse, ids, counts, lo, hi, first, last, mode, scale, group_size, serial
         ).launch(
             grid=(cute.ceil_div(q.shape[0], 8) if cutlass.const_expr(mode is not None and serial) else q.shape[0], k.shape[1], 1),
             block=(THREADS, 1, 1),
@@ -748,7 +732,6 @@ def _fprop_host(
             k_contiguous_desc,
             v_contiguous_desc,
             out,
-            out_fp32,
             lse,
             ids,
             counts,
@@ -782,7 +765,6 @@ def _compile_args(dtype, query_heads, kv_heads, gated):
 
     q = tensor(dtype, (total, query_heads, D))
     kv = tensor(dtype, (keys, kv_heads, D))
-    out_fp32 = tensor(F32, (total, query_heads, D))
     lse = tensor(F32, (query_heads, total), 4)
     ids = tensor(I32, (total, capacity), 4)
     rows, spans = tensor(I32, (total,), 4), tensor(I32, (blocks,), 4)
@@ -791,7 +773,6 @@ def _compile_args(dtype, query_heads, kv_heads, gated):
         kv,
         kv,
         q,
-        out_fp32,
         lse,
         ids,
         rows,
@@ -827,6 +808,6 @@ def compile_kernel(dtype, query_heads: int, kv_heads: int, arch: int, gated=Fals
     )
 
 
-def launch(compiled, q, k, v, out, out_fp32, lse, block_ids, block_counts, lo, hi, block_first, block_last, scale, stream, mode=None):
+def launch(compiled, q, k, v, out, lse, block_ids, block_counts, lo, hi, block_first, block_last, scale, stream, mode=None):
     """Launch with caller-owned outputs and compact metadata; no allocation."""
-    compiled(q, k, v, out, out_fp32, lse, block_ids, block_counts, lo, hi, block_first, block_last, mode, F32(scale), stream)
+    compiled(q, k, v, out, lse, block_ids, block_counts, lo, hi, block_first, block_last, mode, F32(scale), stream)

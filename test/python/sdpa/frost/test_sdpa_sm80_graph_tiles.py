@@ -22,21 +22,24 @@ _POINTS = [
         (128, 128, (64, 128), (64, 128)),
         (192, 128, (64, 128), (64, 128)),
         (256, 256, (64, 128), (32, 64)),
-        (512, 512, (32,), (16,)),
-        (576, 512, (32,), (16,)),
+        (512, 512, (32, 64), (16, 32)),
+        (576, 512, (32, 64), (16, 32)),
     )
     for m in ms
     for n in ns
 ]
 
 
-def _facts(d=192, dv=128, mode="dense", causal=False):
+def _facts(d=192, dv=128, mode="dense", causal=False, multiplier=1):
+    offset = SimpleNamespace(get_data_type=lambda: cudnn.data_type.INT32) if mode == "thd" else None
+
     def port(heads, seq, width):
         return SimpleNamespace(
             get_dim=lambda: (1, heads, seq, width),
             get_stride=lambda: (seq * heads * width, width, heads * width, 1),
             get_data_type=lambda: cudnn.data_type.BFLOAT16,
-            ragged_offset=object() if mode == "thd" else None,
+            get_ragged_offset_multiplier=lambda: multiplier,
+            ragged_offset=offset,
         )
 
     return ga.SdpaGraphFacts(
@@ -97,7 +100,7 @@ def test_explicit_graph_geometry(d, dv, m, n, mode):
         (192, 128, {"tile_n": 8}, "tile_n"),
         (256, 256, {"tile_n": 128}, "tile_n"),
         (248, 200, {"tile_n": 128}, "tile_n"),
-        (512, 512, {"tile_m": 64}, "tile_m"),
+        (512, 512, {"tile_m": 128}, "tile_m"),
         (576, 512, {"tile_n": 64}, "tile_n"),
         (192, 128, {"cga": 2}, "cga"),
     ],
@@ -109,13 +112,13 @@ def test_unsupported_geometry_declines(d, dv, kw, label):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize("mode", ["dense", "paged", "thd"])
-def test_split_geometry_requires_dense_queries(mode):
+def test_split_geometry_query_layouts(mode):
     knobs = engines.SdpaFwdKnobs(tile_m=64, tile_n=64, cga=1, sched_policy=0, split_kv=2)
-    reason = engines.mismatch(_CAPS, _facts(mode=mode), knobs)
+    assert engines.mismatch(_CAPS, _facts(mode=mode), knobs) is None
     if mode == "thd":
+        # The combine places THD rows by O's ragged offsets, so the multiplier must divide O's token stride.
+        reason = engines.mismatch(_CAPS, _facts(mode=mode, multiplier=7), knobs)
         assert reason is not None and "split" in reason
-    else:
-        assert reason is None
 
 
 @pytest.mark.cpu_only_test
@@ -124,13 +127,9 @@ def test_split_geometry_requires_dense_queries(mode):
 def test_pack_geometry_crosses_tile_boundaries(group, mode):
     knobs = engines.SdpaFwdKnobs(tile_m=16, tile_n=32, cga=1, sched_policy=0, pack_gqa=True)
     facts = replace(_facts(mode=mode), h_q=group * 8)
-    reason = engines.mismatch(_CAPS, facts, knobs)
-    if mode == "thd":
-        assert reason is not None and "PackGQA" in reason
-    else:
-        assert reason is None
-        # Unspecified tile geometry must not read max() of an empty domain.
-        assert engines.mismatch(_CAPS, facts, replace(knobs, tile_m=None, tile_n=None)) is None
+    assert engines.mismatch(_CAPS, facts, knobs) is None
+    # Unspecified tile geometry must not read max() of an empty domain.
+    assert engines.mismatch(_CAPS, facts, replace(knobs, tile_m=None, tile_n=None)) is None
 
 
 @pytest.mark.cpu_only_test
@@ -195,7 +194,7 @@ def test_public_graph_geometry_rebind_replay(d, dv, m, n, cudnn_handle, monkeypa
     case = _case(d, dv, sq=192, layout="gapped", stats=m != 128, causal=scheduler == 2, graph_knobs=public)
     g = case.graph
     assert g.get_engine_and_knobs_at_index(g._plan_index)[1] == public
-    warps = m // 16 if m in (16, 32) and d <= 256 else 4 if m == 64 or d == 64 or d > 256 else 8
+    warps = m // 8 if d > 256 else m // 16 if m in (16, 32) else 4 if m == 64 or d == 64 else 8
     assert observed and observed[-1] == (m, n, warps)
     execution_stream = torch.cuda.ExternalStream(cudnn.get_stream(cudnn_handle))
     for binding in range(2):

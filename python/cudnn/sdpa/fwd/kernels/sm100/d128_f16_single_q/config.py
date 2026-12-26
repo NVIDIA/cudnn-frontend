@@ -550,10 +550,9 @@ def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]
         SPLIT_KV=int(params.split_kv),
         PACK_GQA=int(params.pack_gqa),
         QH_PER_KH=int(params.qh_per_kh),
-        # The shared single-Q body addresses packed rows through PACK_G,
-        # including a proper divisor of G on the native-width SM107 split leg.
-        # SM100 graph admission retains its existing whole-group domain.
-        PACK_G=_pack_g(params, CfgD64Decode.TILE_M, partial=True),
+        # As the D128 flavor: the whole group up to the tile (dead tail rows), or with pack_g_divisor (the SM107 split leg,
+        # a windowed launch below one wave) its largest divisor of the tile.
+        PACK_G=_pack_g(params, CfgD64Decode.TILE_M, partial=True, requires_divisible=params.pack_g_divisor),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         **_bi_fields(params, 64),

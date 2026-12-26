@@ -120,7 +120,8 @@ _compile_prepared_host = _prepared_host.compile_host
 PREPARED_KV_TAIL_NATIVE = True
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
-validate_params(PARAMS, allow_paged=True, allow_paged_thd=True, allow_thd_split=True)
+# Mixed FP8 KV stays unsplit.
+validate_params(PARAMS, allow_paged=True, allow_paged_split=PARAMS.dtype_kv == -1, allow_paged_thd=True, allow_thd_split=True)
 _host = _paged_host if PARAMS.page_size else _dense_host
 _host_thd_split = _paged_host_thd_split if PARAMS.page_size else _dense_host_thd_split
 
@@ -883,6 +884,9 @@ class SM120FusedMultiHeadAttentionForward:
         s_regs = self.mma_qk(basic_params, mma_params, q_regs)
         if cutlass.const_expr(mma_params.consume_scratch is not None):
             self.store_consumed_result(s_regs, self.qk_k_frags * 4, mma_params.consume_scratch)
+        if cutlass.const_expr(self.page_size == 0):
+            # Order generic-proxy sK reads before bar_k_consumed releases the stage to TMA refill (Rule 11).
+            cute.arch.fence_proxy("async.shared", space="cta")
         prims.barrier_cta_arrive(self.bar_k_consumed, self.threads_kv_pipeline)
 
         while not prims.mbarrier_try_wait_parity(basic_params.v_tma_mbar, tma_phase):
@@ -918,6 +922,9 @@ class SM120FusedMultiHeadAttentionForward:
         self.mma_pv(basic_params, mma_params, p_regs)
         if cutlass.const_expr(mma_params.consume_scratch is not None):
             self.store_consumed_result(mma_params.o_regs, self.pv_d_frags * 4, mma_params.consume_scratch)
+        if cutlass.const_expr(self.page_size == 0):
+            # Order generic-proxy sV reads before bar_v_consumed releases the stage to TMA refill (Rule 11).
+            cute.arch.fence_proxy("async.shared", space="cta")
         prims.barrier_cta_arrive(self.bar_v_consumed, self.threads_kv_pipeline)
 
     @cute.jit
@@ -1090,8 +1097,6 @@ class SM120FusedMultiHeadAttentionForward:
         #  LOAD K/V
         # /////////////////////////////////////////////////////////////////////////////
         if warp >= self.load_warp_id and warp < self.load_warp_id + self.num_load_warps:
-            prims.setmaxregister(self.load_regs, prims.SetMaxRegisterAction.DECREASE)
-
             # THD collapses the packed view's batch coordinate to 0; the
             # per-sequence token base rides the seq coordinate instead. Every
             # K/V load (including the first) must apply both, or batch >= 1
@@ -1190,7 +1195,6 @@ class SM120FusedMultiHeadAttentionForward:
         # /////////////////////////////////////////////////////////////////////////////
         elif warp < self.load_warp_id:
             prims.setmaxregister(self.compute_regs, prims.SetMaxRegisterAction.INCREASE)
-
             compute_warp_idx = warp
             q_warp_row0 = compute_warp_idx * self.MMA_TILER[0]
 
@@ -1515,12 +1519,6 @@ class SM120FusedMultiHeadAttentionForward:
                             )
                             gO_ptr.store(zero_vec, alignment=16)
 
-        # /////////////////////////////////////////////////////////////////////////////
-        #  EMPTY
-        # /////////////////////////////////////////////////////////////////////////////
-        else:
-            prims.setmaxregister(self.load_regs, prims.SetMaxRegisterAction.DECREASE)
-
         return tiles_loaded
 
     @cute.kernel
@@ -1570,6 +1568,9 @@ class SM120FusedMultiHeadAttentionForward:
         # Shared-memory layout:
         #   sK: one kv_tile x head_tile_qk K tile
         #   sV: one kv_tile x head_tile_v V tile
+        # TMA refills sK/sV after bar_k/v_consumed. A proxy fence orders
+        # the compute warps' shared reads before each credit (Rule 11).
+        # Paged copies use result-dependent stores before the credits.
         # The epilogue later aliases this storage as the q_tile x head_tile_v
         # sO staging tile after compute warps finish consuming the final K/V
         # tile.
@@ -1606,6 +1607,10 @@ class SM120FusedMultiHeadAttentionForward:
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync(0)
 
+        # Redistribute registers once at warpgroup scope before any persistent
+        # THD loop so all four service warps execute one release (Rule S13).
+        if warp >= self.load_warp_id:
+            prims.setmaxregister(self.load_regs, prims.SetMaxRegisterAction.DECREASE)
         if cutlass.const_expr(self.thd_varlen and THD_PERSISTENT):
             # Persistent grid: the launch is sized to the MACHINE, not to the
             # plan-time envelope, and each CTA pulls units from a device-side

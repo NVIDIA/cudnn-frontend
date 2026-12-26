@@ -246,11 +246,26 @@ def source_tree_digest(root: Path) -> str:
     wheel; it does not cover a checkout someone is editing, and a stale hit
     there is a wrong kernel with no error. So the manifest carries the digest
     of the whole package instead of a commit hash: an uncommitted edit counts
-    too, and an installed wheel hashes the same every time. Computed once per
-    process (a few tens of milliseconds for the tree).
+    too, and an installed wheel hashes the same every time. A subpackage linked
+    in from a checkout is source like any other and hashes the same as a real
+    copy. Computed once per process (a few tens of milliseconds for the tree).
     """
+    ancestors = {os.fspath(root): frozenset({os.path.realpath(root)})}  # paths from root down to each directory
+    paths = []
+    for dirpath, dirs, files in os.walk(root, followlinks=True):  # Path.rglob does not descend into a linked directory
+        chain = ancestors.pop(dirpath)
+        kept = []
+        for name in dirs:
+            child = os.path.join(dirpath, name)
+            real = os.path.realpath(child)
+            if name == "__pycache__" or real in chain:
+                continue  # a link back to an ancestor would be walked forever
+            ancestors[child] = chain | {real}
+            kept.append(name)
+        dirs[:] = kept
+        paths.extend(Path(dirpath, name) for name in files if Path(name).match("*.py"))  # case-insensitive on Windows, as rglob was
     h = hashlib.sha256()
-    for path in sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts):
+    for path in sorted(paths):
         h.update(str(path.relative_to(root)).encode("utf-8"))
         h.update(b"\0")
         h.update(path.read_bytes())
@@ -717,6 +732,13 @@ def _memo_device() -> Tuple[Optional[int], Optional[int]]:
             return None
 
     return ordinal(_dev.current_device), ordinal(_dev.ambient_device)
+
+
+def memo_device() -> Tuple[Optional[int], Optional[int]]:
+    """The device pair :func:`compile_cached` keys its in-process memo by. A cache placed in front of
+    :func:`compile_cached` adds this pair to its own key, so that it never returns one device context's object to
+    another."""
+    return _memo_device()
 
 
 def _locked_compile(cute, fn, args, kwargs):
