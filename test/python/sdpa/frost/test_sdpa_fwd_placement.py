@@ -1215,7 +1215,7 @@ def test_sm120_dense_q_class_follows_the_planned_launch(monkeypatch):
     for over in (
         dict(device_sm_count=84),
         dict(page_size=128),
-        dict(s_kv=65536 + 128),
+        dict(s_kv=pt.SM120_DENSE_Q_PLAN_KV[1] + 128),
         dict(s_q=16),
         dict(d_qk=128, d_v=128, s_q=placement.SM120_PAGED_DENSE_Q_D128_MIN_S_Q - 1),
         dict(window_left=1023),

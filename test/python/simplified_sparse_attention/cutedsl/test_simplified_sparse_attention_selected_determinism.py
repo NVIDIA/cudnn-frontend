@@ -32,7 +32,8 @@ def test_replay(heads, topk):
         assert torch.equal(tensor, original), "input mutated"
 
 
-@pytest.mark.parametrize("heads,topk", [(16, 2048), (32, 512), (96, 2048)], ids=["h16-k2048", "h32-k512", "h96-k2048"])
+# h32-k2048: the full batch runs one CTA per row range and a single row one CTA per chunk.
+@pytest.mark.parametrize("heads,topk", [(16, 2048), (32, 512), (32, 2048), (96, 2048)], ids=["h16-k2048", "h32-k512", "h32-k2048", "h96-k2048"])
 def test_scheduling_boundary(heads, topk):
     count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count * 2 + 1
     key, value = pool(TOKENS)
@@ -41,6 +42,34 @@ def test_scheduling_boundary(heads, topk):
     for row in (0, count // 2, count - 1):
         single = run(query[row : row + 1], key, value, indices[row : row + 1], lengths[row : row + 1])
         assert_bitwise(single, {name: tensor[row : row + 1] for name, tensor in full.items()}, f"row {row} alone")
+
+
+# A full batch and a single row cover both Hq32 grids; lengths past top-k must read no index slot past top-k.
+@pytest.mark.parametrize("heads,topk", [(32, 512), (32, 2048)], ids=["h32-k512", "h32-k2048"])
+def test_lengths_past_topk(heads, topk):
+    count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count * 2 + 1
+    key, value = pool(TOKENS)
+    query, indices, _ = rows(count, heads, topk, TOKENS)
+    full = torch.full((count,), topk, dtype=torch.int32, device="cuda")
+    over = full + torch.tensor([1, 7, 1 << 20], dtype=torch.int32, device="cuda").repeat(count)[:count]
+    assert_bitwise(run(query, key, value, indices, over), run(query, key, value, indices, full), "lengths past top-k, full batch")
+    single = run(query[:1], key, value, indices[:1], over[:1])
+    assert_bitwise(single, run(query[:1], key, value, indices[:1], full[:1]), "lengths past top-k, one row")
+
+
+# The CTA that owns the last row must not read the length one past it.
+@pytest.mark.parametrize("heads,topk", [(32, 512), (32, 2048)], ids=["h32-k512", "h32-k2048"])
+def test_length_past_last_row(heads, topk):
+    count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count * 2 + 1
+    key, value = pool(TOKENS)
+    for batch in (count, 1):
+        query, indices, lengths = rows(batch, heads, topk, TOKENS)
+        results = []
+        for trailing in (0, -1, 1 << 30):
+            backing = torch.cat([lengths, torch.tensor([trailing], dtype=torch.int32, device="cuda")])
+            results.append(run(query, key, value, indices, backing[:batch]))
+        assert_bitwise(results[1], results[0], f"{batch} rows, trailing -1")
+        assert_bitwise(results[2], results[0], f"{batch} rows, trailing 2^30")
 
 
 @pytest.mark.parametrize("heads,topk", ROUTES, ids=ROUTE_IDS)
