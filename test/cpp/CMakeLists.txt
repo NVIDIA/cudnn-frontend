@@ -11,8 +11,8 @@ if(NOT Catch2_FOUND)
     # Fetch and build catch2
     FetchContent_Declare(
       Catch2
-      GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-      GIT_TAG        v3.3.2
+      URL https://codeload.github.com/catchorg/Catch2/tar.gz/refs/tags/v3.3.2
+      URL_HASH SHA256=8361907f4d9bff3ae7c1edb027f813659f793053c99b67837a0c0375f065bae2
     )
     FetchContent_MakeAvailable(Catch2)
 endif()

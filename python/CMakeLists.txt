@@ -26,14 +26,14 @@ IF(CUDNN_FRONTEND_USE_SYSTEM_DLPACK)
   endif()
 else()
 
-  # Read dlpack version from dlpack_version.txt
+  # Update URL_HASH below when changing dlpack_version.txt.
   file(READ ${PROJECT_SOURCE_DIR}/dlpack_version.txt DLPACK_VERSION)
   string(STRIP "${DLPACK_VERSION}" DLPACK_VERSION)
 
   FetchContent_Declare(
     dlpack
-    GIT_REPOSITORY https://github.com/dmlc/dlpack
-    GIT_TAG        v${DLPACK_VERSION}
+    URL https://codeload.github.com/dmlc/dlpack/tar.gz/refs/tags/v${DLPACK_VERSION}
+    URL_HASH SHA256=f3d567f885f6c142183afc91a58873b31d0e0b36faa2e45c232b98c74596404f
   )
   FetchContent_MakeAvailable(dlpack)
 endif()
