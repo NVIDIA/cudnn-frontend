@@ -1003,7 +1003,7 @@ def test_unbounded_override_offers_no_split_without_an_unsplit_sibling():
     "decls",
     [
         pytest.param([(8, 96, 320), (8, 40, 712)], id="lengths"),
-        # 8 heads: B x H_q stays within the CTA cap through B = 16 on any H100 or H200.
+        # At 8 heads and a 132-CTA cap, B x H_q stays within the cap through B = 16.
         pytest.param([(4, 96, 320), (8, 40, 712)], id="small_batch"),
         pytest.param([(64, 96, 320), (4096, 40, 712)], id="large_batch"),
     ],
@@ -1013,6 +1013,10 @@ def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path,
     batch build the second plan with compiles refused, and both run a live problem smaller than either declaration
     correctly. A batch of another class (B > 8 within the CTA cap) compiles its own plan."""
     from cudnn.frost import compiled_cache
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    # The classes follow the CTA cap; pin it so the pairs above hold on any partition.
+    monkeypatch.setattr(SdpaFwdDslSm90, "_persistent_ctas", lambda self, device: 132)
 
     # The memo hit and the recorded entry are the properties under test: a private persistent cache with the memo on.
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
@@ -1030,7 +1034,8 @@ def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path,
             # The reuse came from the device-keyed cache, which also records the entry this graph serializes.
             assert compiled_cache.stats()["memo_hits"] > hits
         entries.append(g._plan_kernel_entries[g._plan_index])
-        b2, ql2, kl2 = 3, 17, 129
+        # Under the large declarations the live batch exceeds the class's key (17).
+        b2, ql2, kl2 = 40 if b >= 64 else 3, 17, 129
         live = _buffers(b2, ql2, kl2, hq, hk, d, seed=11 + i)
         uids = [t[n].get_uid() for n in ("q", "k", "v", "o", "stats", "cu_q", "cu_kv", "off_q", "off_kv", "off_lse")]
         shapes = [[b2, hq, ql2, d], [b2, hk, kl2, d], [b2, hk, kl2, d], [b2, hq, ql2, d], [b2, hq, ql2, 1]] + [[b2 + 1, 1, 1, 1]] * 5
