@@ -115,6 +115,7 @@ arbitrary user callbacks.
 | `RmsNormSiluPadSm100` and its wrapper | fprop | BF16, FP32 | Unsupported | Supported on SM100 | Unsupported |
 | `graph.conv_wgrad` pinned to `frost_conv_wgrad` | wgrad | Matching FP16/BF16/FP32 (TF32)/FP8 E4M3/E5M2 inputs; independently any of those five dW types; FP32 accumulation | Unsupported | SM100: Replay only (fixed configuration); SM103: Unverified | Unsupported |
 | Cake `dsa_det_forward` / `dsa_det_backward` | fprop, bprop | BF16 | Unsupported | Unverified (SM100 repeatability and isolated-row bounds cases tested; general batch invariance and SM103 unverified) | Unverified |
+| `HSTUFwdSm100` with `func_tensor` and `max_seqlen_q == 1`, including zero-length query sequences | fprop | FP16, BF16 | Unsupported | Unverified (SM100: replay and removal of an empty query sequence are byte-identical for the tested custom-mask decode cases, D32/64/128/256; other batch changes, backward and SM103 unverified; [coverage](../../test/python/determinism_goldens/README.md#hstu-forward-empty-query-sequence-with-func_tensor--2026-12-24)) | Unverified |
 | `grouped_gemm_glu_wrapper_sm100`, `act_func="swiglu"`, `glu_layout="gate_then_up"` | fprop | BF16, NVFP4 E2M1/E4M3, MXFP8 E4M3/E8M0; additionally NVFP4/UE5M3 on SM107; BF16 saved C | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Numerical and replay checks passed; general batch invariance unverified |
 | `grouped_gemm_wrapper_sm90`, dense `B` (`b_major="k"` forward, `b_major="n"` input gradient) | fprop, bprop (dgrad) | BF16 A/B; BF16/FP16 C/D | Supported (H100, tested configurations), including the internal pingpong schedule (128x192 tile, (2, 1) cluster; GLU without C) | Unverified | Unverified |
 | `grouped_gemm_glu_wrapper_sm100`, `act_func="swiglu"`, `glu_layout="gate_then_up"` | fprop | BF16, NVFP4 E2M1/E4M3, MXFP8 E4M3/E8M0; BF16 saved C | Unsupported | Supported (SM100, tested configurations); SM103 unverified | BF16 unverified; NVFP4 and MXFP8 unsupported |
@@ -232,7 +233,8 @@ arbitrary user callbacks.
 | FROST SM90 three-WG THD-Q paged forward (D64/D128/D256; standalone qualification, fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Supported (tested configurations) | Unsupported for this owner | Unsupported for this owner |
 | `pygraph.sdpa`, FROST SM90 three-WG paged forward with FP8 K/V outside the batch-invariant class (engine 20540; D64/D128, dense or THD Q; fixed split count and packing) | fprop | FP16/BF16 Q/O over E4M3/E5M2 K/V, per-tensor `descale_k` / `descale_v`; FP32 Stats | Supported (tested H100 NVL configurations; [coverage](../../test/python/determinism_goldens/README.md#sm90-paged-forward-with-fp8-kv-under-fp16--bf16-q-2026-12-23-pt)) | Unsupported for this owner | Unsupported for this owner |
 | FROST native D128/D256 dense-Q forward on the D512 body (64 x 64 tile; standalone qualification, fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unverified | Unverified |
-| FROST SM90 three-WG THD forward with `score_max` / `score_sum_exp` outputs (engine 20540, D512 body; nonpaged, unsplit, unpacked) | fprop only | matching FP16/BF16 Q/K/V/O; FP32 Stats, `score_max`, `score_sum_exp` | Supported (tested configurations) | Unsupported for this owner | Unsupported for this owner |
+| FROST SM90 dense D192/V128 forward with `score_max` (20540) | fprop only | matching FP16/BF16 Q/K/V/O and FP32 maximum | Replay and batch invariance for tested inputs. | Unsupported for this owner | Unsupported for this owner |
+| FROST SM90 three-WG THD forward with `score_max` / `score_sum_exp` outputs (engine 20540, nonpaged, unsplit, unpacked) | fprop only | matching FP16/BF16 Q/K/V/O and FP32 row outputs | Replay and batch invariance at D512. D192/V128 covers replay with independent offsets and NATURAL/LPT parity for tested score outputs. | Unsupported for this owner | Unsupported for this owner |
 | `pygraph.sdpa`, SM90 nonpaged THD multi-Q forward with `score_max` and `score_sum_exp` (20541, D64, D128, D192/V128 and D256) | fprop only | matching FP16/BF16 Q/K/V/O and FP32 Stats and scores | Replay and batch invariance supported for tested causal configurations, including D192/V128 with 128 keys per tile | Unsupported for this owner | Unsupported for this owner |
 | FROST SM90 D512 body with additive bias (engine 20540; dense, unsplit, unpacked; 64 x 64 tile) | fprop | matching FP16/BF16 Q/K/V/O; bias in FP32 or the Q/K/V dtype; FP32 Stats | Supported (tested D128 and D256 configurations; D512 unverified) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM107 D256 swap-AB decode, 64-column tile (fixed packing and split count) | fprop only | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this tile | Unsupported for this tile | Unverified after output-store register fix; replay and batch checks added |
@@ -543,7 +545,8 @@ a row alone and inside a batch under the entry's own picks.
 
 ## Required settings and precision limits
 
-The SM90 CUDA KDA qualification uses `batch_invariant=True`, K=V=128, equal
+The SM90 CUDA KDA qualification uses `batch_invariant=True`, which retains the full history
+even when `enable_gate_decay_split=True`. It uses K=V=128, equal
 head counts, FP32 log gates/beta/state, and fixed upstream gradients. It covers
 full and partial 64-token chunks, empty documents inside nonempty packs,
 sequence isolation/reordering/duplication, changed neighbors, fresh-buffer
@@ -1445,6 +1448,17 @@ and cumulative length forms produce identical bytes for the same plan settings.
 Other architectures and dense paged cumulative lengths are
 unsupported by this addition; the backward graph API does not expose these
 cumulative-length attributes.
+
+SM80 forward over E4M3 or E5M2 K/V under FP16/BF16 Q/O (`f16_k_prefetch`, D64
+and D128, dense or paged BSHD Q, per-tensor `descale_k` / `descale_v`) is
+repeatable and batch invariant for the tested configurations on A100 (cc 8.0)
+and L40S (cc 8.9):
+O and FP32 Stats keep their bytes under replay, reordered and duplicated
+batches and changed neighbors, and equal the bytes of the same plan over K/V
+widened to the Q dtype. The warm stress of its refilled raw FP8 ring
+found no mismatch but is unverified, because its positive control does not
+build for sm_80. cc 8.6 runs the same body and is unverified by this suite
+([report](../../test/python/determinism_goldens/README.md#sm80-forward-over-fp8-kv-under-fp16--bf16-q--2026-12-24-pt)).
 
 ## SM90 batch-invariant SDPA forward
 

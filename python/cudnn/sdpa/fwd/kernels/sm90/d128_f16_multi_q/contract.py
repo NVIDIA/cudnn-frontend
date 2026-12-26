@@ -14,11 +14,11 @@ LEGACY_ROW = "sdpa_fwd_prefill_sm90"
 
 
 def in_domain(facts):
-    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY
+    from cudnn.sdpa.fwd.config_sm90 import multi_q_geometry
 
     return (
         facts.device_cc == (9, 0)
-        and (facts.d_qk, facts.d_v) in (MULTI_Q_THD_GEOMETRY if facts.thd else MULTI_Q_GEOMETRY)
+        and (facts.d_qk, facts.d_v) in multi_q_geometry(facts.thd, facts.has_score_max)
         and not (facts.invalid or facts.is_backward or facts.is_fp8 or facts.is_mxfp8)
         and facts.dtype in (data_type.HALF, data_type.BFLOAT16)
     )
@@ -80,10 +80,10 @@ def signed_runtime_scale(facts) -> bool:
 
 def geometry(facts) -> Geometry:
     """The geometry of ``facts``' head pair: D128's, or a wide pair's KV tile under its own flavor."""
-    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY, MULTI_Q_THD_GEOMETRY
+    from cudnn.sdpa.fwd.config_sm90 import multi_q_geometry
 
     shape = (facts.d_qk, facts.d_v)
-    geometries = MULTI_Q_THD_GEOMETRY if facts.thd else MULTI_Q_GEOMETRY
+    geometries = multi_q_geometry(facts.thd, facts.has_score_max)
     if shape not in geometries:
         return Geometry()
     # THD compiles the signed runtime-scale body; dense keeps the constant plan's kernel (positive scale only).
@@ -92,7 +92,7 @@ def geometry(facts) -> Geometry:
 
 def mismatch(facts, knobs):
     if not in_domain(facts):
-        return "requires exact D128/V128 or D256/V256, dense D192/V192 or THD D64/V64 or D192/V128 FP16/BF16 on SM90"
+        return "requires exact D128/V128 or D256/V256, dense D192/V192 or THD D64/V64 or D192/V128 (THD or dense score_max) FP16/BF16 on SM90"
     if knobs is not None:
         kv_tile = geometry(facts).kv_tile
         if (facts.d_qk, facts.d_v) == (128, 128) and (knobs.tile_m not in (None, 128) or knobs.tile_n not in (None, 128)):
