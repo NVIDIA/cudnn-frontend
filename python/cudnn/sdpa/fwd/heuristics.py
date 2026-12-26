@@ -2976,6 +2976,26 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     )
 
 
+SM100_THD_D64_PACK_MAX_S_Q = 128  # past it packed and unpacked d64 multi-Q tie
+
+
+def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
+    """Nonpaged causal half THD GQA on cc 10.0 where the packed multi-Q plan leads the unpacked one beyond the groups
+    _prefer_thd_pack_gqa names: every integral d128 group up to 16, and d64 up to SM100_THD_D64_PACK_MAX_S_Q query rows."""
+    group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
+    return (
+        _sm100_f16(caps, facts)
+        and tuple(facts.device_cc or ()) == (10, 0)
+        and facts.thd
+        and not facts.has_paged_kv
+        and facts.causal
+        and not facts.has_epilogue_gate
+        and (facts.d_qk, facts.d_v) in caps.thd_pack_gqa_d_shapes
+        and 2 <= group <= 16
+        and ((facts.d_qk, facts.d_v) == (128, 128) or ((facts.d_qk, facts.d_v) == (64, 64) and facts.s_q <= SM100_THD_D64_PACK_MAX_S_Q))
+    )
+
+
 def _sm100_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
     """Nonpaged mask-free THD d128 bf16 GQA prefill on the SM100 half row: packing leads at every length (unpacked loses on short
     multi-sequence batches and only matches it on long ones), so a declared envelope gets the same order as exact lengths. A
@@ -3074,7 +3094,7 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         # Other envelope widths, exact D256 included, keep their order (unmeasured as a default).
         packed_shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga))
         measured = (facts.d_qk, facts.d_v) in ((192, 192), (512, 512)) and _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
-        prefer = _prefer_thd_pack_gqa(caps, facts) or measured or _sm100_mask_free_thd_pack(caps, facts)
+        prefer = _prefer_thd_pack_gqa(caps, facts) or measured or _sm100_mask_free_thd_pack(caps, facts) or _sm100_nonpaged_thd_pack_first(caps, facts)
         return (True, False) if prefer else (False, True)
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
@@ -3355,17 +3375,16 @@ SM107_WINDOW_SPLIT_CAP_FACTOR = 4  # elsewhere at most this many splits per wind
 
 SM107_WIDE_SPLIT_SHAPES = ((192, 128), (512, 512), (576, 512))  # the D192 multi-Q and D512 / D576 2x2 flavors
 SM107_WIDE_TAIL_SPLIT_MIN_TILES = 16  # a dense cache off the KV tile splits from this many KV tiles (shorter ones lost to unsplit)
+SM107_TAIL_SPLIT_SHAPES = ((128, 128), (256, 256))  # D128 single-/multi-Q and D256, packed or not
 
 
 def _sm107_wide_packed_split(caps: Capabilities, facts, cga, pack_g: int) -> bool:
-    """Rubin packed half splits on the wide flavors, which compose with the scalar KV-tail mask (a dense cache off the KV tile)."""
-    return (
-        caps.sm_lo == 107
-        and pack_g > 1
-        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
-        and not (facts.is_fp8 or facts.is_mxfp8)
-        and _selected_d_shape(caps, facts, SdpaFwdKnobs(split_kv=2, pack_gqa=True, cga=cga)) in SM107_WIDE_SPLIT_SHAPES
-    )
+    """Rubin half splits that compose with the scalar KV-tail mask (a dense cache off the KV tile): the wide flavors packed, and
+    D128 / D256 packed or not."""
+    if not (caps.sm_lo == 107 and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16) and not (facts.is_fp8 or facts.is_mxfp8)):
+        return False
+    shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(split_kv=2, pack_gqa=pack_g > 1, cga=cga))
+    return (pack_g > 1 and shape in SM107_WIDE_SPLIT_SHAPES) or shape in SM107_TAIL_SPLIT_SHAPES
 
 
 def _window_split_decode(caps: Capabilities, facts) -> bool:
@@ -4579,6 +4598,8 @@ def nonpaged_thd_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]:
     the backend ran 2-16x slower than the split, and may fill a second wave
     when that shortens waves x KV loop.
     """
+    if _sm100_short_q_thd_split(caps, facts):
+        return _thd_split_wave_choice(facts, kv_tiles=_ceil_div(facts.s_kv, 128), counted=True, rubin=False)
     d128 = (facts.d_qk, facts.d_v) == (128, 128)
     if d128:
         # Reuse the MLA launch budget for native half ragged prefixes.
@@ -4604,33 +4625,65 @@ def nonpaged_thd_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]:
         and facts.device_sm_count
     ):
         return 1, False
-    # Do not overfill the wave budget (Blackwell/Rubin D128 two, else one): beyond it the extra
-    # partials/combine usually cost more than the shorter loop saves. Four KV
-    # tiles per partition amortize that overhead. Reuse the power-of-two
-    # specialization set; selection uses host graph facts only, never live
-    # device lengths.
-    kv_tiles = _ceil_div(facts.s_kv, 128)
+    return _thd_split_wave_choice(facts, kv_tiles=_ceil_div(facts.s_kv, 128), counted=counted_d128, rubin=caps.sm_lo == 107)
+
+
+def _thd_split_wave_choice(facts, *, kv_tiles: int, counted: bool, rubin: bool) -> Tuple[int, bool]:
+    """nonpaged_thd_split_choice's (split count, packing) once the graph is in its domain.
+
+    Do not overfill the wave budget (Blackwell/Rubin D128 two, else one): beyond it the extra partials/combine usually cost more
+    than the shorter loop saves. Four KV tiles per partition amortize that overhead. Reuse the power-of-two specialization set;
+    selection uses host graph facts only, never live device lengths."""
     group = facts.h_q // facts.h_kv
-    budget = facts.device_sm_count * (2 if counted_d128 else 1)
+    budget = facts.device_sm_count * (2 if counted else 1)
     choices = []
-    for pack in (False, True) if counted_d128 and group > 1 else (False,):
+    for pack in (False, True) if counted and group > 1 else (False,):
         rows = 128 // group if pack else 128
         q_tiles = facts.b * _ceil_div(facts.s_q, rows)
-        if counted_d128 and facts.max_total_seq_len_q:
+        if counted and facts.max_total_seq_len_q:
             # Each sequence leaves at most one partial tile.
             q_tiles = min(q_tiles, (facts.max_total_seq_len_q + facts.b * (rows - 1)) // rows)
         units = q_tiles * (facts.h_q // group if pack else facts.h_q)
         for s in split_kv_candidates(sm_count=facts.device_sm_count, kv_tiles=kv_tiles):
-            if counted_d128 and caps.sm_lo == 107 and s > 16:
+            if counted and rubin and s > 16:
                 break  # Rubin D128 was measured at splits 2-16
             if s > 1 and units * s <= budget and kv_tiles // s >= 4:
                 # Fewest waves x loop, then fewer partials, then unpacked (packed on Rubin).
-                prefer = not pack if caps.sm_lo == 107 else pack
+                prefer = not pack if rubin else pack
                 choices.append((_ceil_div(units * s, facts.device_sm_count) * _ceil_div(kv_tiles, s), s, prefer, pack))
     if not choices:
         return 1, False
     _, splits, _, pack = min(choices)
     return splits, pack
+
+
+SM100_THD_SHORT_Q_SPLIT_MAX_S_Q = 7  # nonpaged_thd_split_choice's prefill band starts at 8 query rows
+
+
+def _sm100_short_q_thd_split(caps: Capabilities, facts) -> bool:
+    """Native nonpaged half THD at 1-7 query rows on cc 10.0, d64 or d128, MHA or an integral group up to 16, any batch: the
+    split single-Q plan leads the unsplit multi-Q tile here, and nonpaged_thd_split_choice's budget picks its split. Declared
+    envelopes take the runtime split instead (device_split_domain)."""
+    group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
+    d64 = (facts.d_qk, facts.d_v) == (64, 64)
+    return (
+        _sm100_f16(caps, facts)
+        and tuple(facts.device_cc or ()) == (10, 0)
+        and bool(facts.device_sm_count)
+        and facts.thd
+        and not facts.has_paged_kv
+        and not facts.shape_overrides
+        and (d64 or (facts.d_qk, facts.d_v) == (128, 128))
+        and (facts.dtype == cudnn.data_type.BFLOAT16 or not d64)
+        and 1 <= facts.s_q <= SM100_THD_SHORT_Q_SPLIT_MAX_S_Q
+        and 1 <= group <= 16
+        and (not facts.causal or facts.bottom_right)
+        and not facts.right_band_widening
+        and facts.window_left is None
+        and not facts.has_sink
+        and thd_split_domain(caps, facts)
+        and getattr(cudnn._pybind_module._SdpaThdBinder, "supports_nonpaged_d64_packed_split" if d64 else "supports_nonpaged_d128_packed_split", False)
+    )
 
 
 def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
@@ -5432,6 +5485,7 @@ FUSED_D128_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 2): 256,
     (148, 4): 128,
     (148, 8): 64,
+    (148, 16): 8,
 }
 
 

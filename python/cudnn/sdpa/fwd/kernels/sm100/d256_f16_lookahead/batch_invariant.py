@@ -97,11 +97,6 @@ def placement_mismatch(facts, knobs):
     if facts.softmax_precision is not None:
         if facts.softmax_precision != data_type.FLOAT:
             return "the batch-invariant class computes the softmax in FP32"
-    # A page below 8 keys loads as one TMA box per page; low-bit K/V land in a raw tile of 64 (FP8) or 32 (NVFP4) bytes per
-    # key and box column, and a box's shared-memory destination must be 128-byte aligned.
-    raw_row = {data_type.FP8_E4M3: 64, data_type.FP8_E5M2: 64, data_type.FP4_E2M1: 32}.get(facts.kv_dtype)
-    if facts.has_paged_kv and raw_row and facts.page_size * raw_row < 128:
-        return f"low-bit K/V page_size {facts.page_size} is below one 128-byte box of the lookahead's raw tile (FP8: 2 keys, NVFP4: 4)"
     if facts.scale is not None and not facts.scale > 0:
         return "the batch-invariant class requires a positive attn_scale"
     if knobs is not None:
