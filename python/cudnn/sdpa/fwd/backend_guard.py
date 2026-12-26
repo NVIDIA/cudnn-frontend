@@ -183,8 +183,9 @@ PAGED_DENSE_DECODE_WRONG_O_MIN_KV = 256  # more than two 128-row KV tiles
 # every GQA ratio measured (4, 16). Max |O - ref| / rms(ref) 2.8-6.9 on cc 10.7 (engines 10 and 18; cuDNN 9.26.0.51,
 # 9.28.1.4, 9.30.0.26) and 4.1-5.4 on cc 10.0 (engine 10; 9.26.0.51, 9.30.0.26 and a 9.31 development build), d64 and d128,
 # KV 1024-4096; page size 2 / 4 / 16 and engine 8 are right on the same tensors. cc 10.3 was not run. It has its own
-# cutoff: the THD / GQA >= 17 fix above does not cover it.
-PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN: Optional[int] = None
+# cutoff: the THD / GQA >= 17 fix above does not cover it. Fixed in the 9.30.0.38 release. Every 9.30.0 build reports
+# 93000, so earlier 9.30.0 development builds (wrong) pass this bound too.
+PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN: Optional[int] = 93000
 
 
 def _paged_thd_sq1_fixed_in(device_cc: Tuple[int, int]) -> Optional[int]:
@@ -240,8 +241,9 @@ def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
 # right. Engine 8 (composite: engine 1) serves this graph. int64 offsets are declined by the backend for this graph.
 MIXED_RAGGED_DECODE_WRONG_O_ENGINES = {(10, 0): (10, 3), (10, 3): (10, 3), (10, 7): (18, 10, 16, 3)}
 # First backend version shown to return the right O, or None while every measured build is wrong. A measurement, re-taken
-# by test_sdpa_backend_guard.py::test_mixed_ragged_decode_engine_guard_is_current on a cc 10.x device.
-MIXED_RAGGED_DECODE_FIXED_IN: Optional[int] = None
+# by test_sdpa_backend_guard.py::test_mixed_ragged_decode_engine_guard_is_current on a cc 10.x device. Fixed in the 9.30.0.38
+# release. Every 9.30.0 build reports 93000, so earlier 9.30.0 development builds (wrong) pass this bound too.
+MIXED_RAGGED_DECODE_FIXED_IN: Optional[int] = 93000
 MIXED_RAGGED_DECODE_WRONG_O_DEVICES = frozenset(MIXED_RAGGED_DECODE_WRONG_O_ENGINES)
 
 

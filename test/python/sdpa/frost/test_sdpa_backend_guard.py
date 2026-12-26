@@ -778,9 +778,8 @@ _PAGED_PAGE1_DECODE = dict(_PAGED_DENSE_DECODE, h_q=32, h_kv=8, s_kv=4096, page_
 @pytest.mark.parametrize("cc, engines", [((10, 0), {10}), ((10, 3), {10}), ((10, 7), {10, 18})])
 @pytest.mark.parametrize("h_q, h_kv, d, s_kv", [(32, 8, 128, 4096), (32, 2, 128, 1024), (64, 4, 128, 8192), (32, 8, 64, 4096)])
 def test_paged_page1_decode_engine_guard_arms(monkeypatch, cc, engines, h_q, h_kv, d, s_kv):
-    # The THD / GQA >= 17 cutoff recorded for cc 10.0 / 10.3 does not lift this guard.
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
-    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.31.0")
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.29.0")
     over = dict(device_cc=cc, h_q=h_q, h_kv=h_kv, d_qk=d, d_v=d, s_kv=s_kv)
     excluded = _bg.backend_engine_guard(None, _facts(**{**_PAGED_PAGE1_DECODE, **over}))
     assert set(excluded) == engines and all("page size 1" in excluded[e] for e in engines)
@@ -801,15 +800,16 @@ def test_paged_page1_decode_engine_guard_arms(monkeypatch, cc, engines, h_q, h_k
     ],
 )
 def test_paged_page1_decode_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
     assert _bg.backend_engine_guard(None, _facts(**{**_PAGED_PAGE1_DECODE, **over})) == {}
 
 
 @pytest.mark.cpu_only_test
 def test_paged_page1_decode_engine_guard_version_bound(monkeypatch):
     facts = _facts(**_PAGED_PAGE1_DECODE)
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
     assert list(_bg.backend_engine_guard(None, facts)) == [10]
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
     monkeypatch.setattr(_bg, "PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN", 93100)
     assert _bg.backend_engine_guard(None, facts) == {}
     monkeypatch.setattr(_bg, "PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN", 93101)
@@ -1109,8 +1109,8 @@ _MIXED_RAGGED_DECODE = dict(
 @pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
 @pytest.mark.parametrize("d", [64, 128])
 def test_mixed_ragged_decode_engine_guard_arms(monkeypatch, cc, engines, dtype, d):
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
-    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.30.0")
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.29.0")
     facts = _facts(**{**_MIXED_RAGGED_DECODE, "device_cc": cc, "dtype": dtype, "dtype_o": dtype, "d_qk": d, "d_v": d})
     excluded = _bg.backend_engine_guard(None, facts)
     assert set(excluded) == engines and all("dense Q / O and ragged K / V" in excluded[e] for e in engines)
@@ -1131,7 +1131,7 @@ def test_mixed_ragged_decode_engine_guard_arms(monkeypatch, cc, engines, dtype, 
     ],
 )
 def test_mixed_ragged_decode_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
     assert _bg.backend_engine_guard(None, _facts(**{**_MIXED_RAGGED_DECODE, **over})) == {}
 
 
