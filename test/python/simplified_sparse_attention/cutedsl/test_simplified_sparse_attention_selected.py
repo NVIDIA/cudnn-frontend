@@ -118,3 +118,23 @@ def test_one_live_key_large_logits(heads, count):
     expected = value[indices[:, 0].long(), 0][:, None, :].expand(count, heads, 256)
     assert torch.equal(actual["output"], expected)
     assert torch.isfinite(actual["lse"]).all()
+
+
+# Two chunks whose maxes differ by 64 near 2^30: rn(max * c) maps both to one value, but the second chunk's weight is
+# 1 / (1 + e^-4). Every input and every FP32 partial sum of S is exact.
+@pytest.mark.L0
+@pytest.mark.parametrize("heads", [16, 32, 96])
+@pytest.mark.parametrize("count", [1, 300])
+def test_two_chunks_close_large_logits(heads, count):
+    query = torch.full((count, heads, 256), 2048.0, dtype=torch.bfloat16, device="cuda")
+    query[..., 0] = 1.0
+    key = torch.full((2, 1, 256), 2048.0, dtype=torch.bfloat16, device="cuda")
+    key[0, 0, 0] = 0.0
+    key[1, 0, 0] = 64.0
+    value = torch.zeros(2, 1, 256, dtype=torch.bfloat16, device="cuda")
+    value[1] = 1.0
+    indices = torch.zeros(count, 1024, dtype=torch.int32, device="cuda")
+    indices[:, 512:] = 1
+    lengths = torch.full((count,), 1024, dtype=torch.int32, device="cuda")
+    actual = run(query, key, value, indices, lengths)
+    check_reference(query, key, value, indices, lengths, actual)

@@ -9,13 +9,14 @@ log-sum-exp lse [R,Hq] FP32 of the scaled scores (scale 1/16).
 Numerical contract (identical bits for any row count and either launch mode; the chunk size C is per Hq route:
 C = 512 for Hq32, 256 for Hq96):
 - Slots form absolute chunks of C from slot 0; a row folds max(ceil(len / C), 1) chunks in chunk order.
-- Per chunk and head: S = K.Q (BF16 MMA, FP32 accumulate), m_c = rn(max over live slots of S * c) with
-  c = scale * log2(e); p = ex2(rn(rn(S - max S) * c)) for live slots, else 0, so the max slot gets exactly 1; l_c sums p per thread over the chunk's
-  128-slot tiles in order, then a five-step butterfly, then (w0 + w1) + (w2 + w3) over the lane-quarter warps;
-  O_c = BF16(p) . V with FP32 accumulate, started fresh per chunk.
-- Fold (``_fold``): (top, a1, a2) = bi_arith.merge_coeffs(M, m_c); L = fma(l_c, a2, L * a1); O = fma(O_c, a2, O * a1);
-  M = top. Finish (``_finish``): (inv, lse) = bi_arith.finalize(M, L); out = BF16(O * inv). A row with no live slot
-  gives out 0 and lse -inf.
+- Per chunk and head: S = K.Q (BF16 MMA, FP32 accumulate), m_c = max over live slots of S (unscaled), with
+  c = scale * log2(e); p = ex2(rn(rn(S - m_c) * c)) for live slots, else 0, so the max slot gets exactly 1; l_c sums p
+  per thread over the chunk's 128-slot tiles in order, then a five-step butterfly, then (w0 + w1) + (w2 + w3) over the
+  lane-quarter warps; O_c = BF16(p) . V with FP32 accumulate, started fresh per chunk.
+- Fold (``_fold``): top = max(M, m_c); a1 = ex2(rn(rn(M - top) * c)), a2 = ex2(rn(rn(m_c - top) * c)) (0 for an empty
+  side); L = fma(l_c, a2, L * a1); O = fma(O_c, a2, O * a1); M = top. Maxes stay unscaled, so no weight carries the
+  rounding of rn(max * c). Finish (``_finish``): (inv, lse) = bi_arith.finalize(rn(M * c), L); out = BF16(O * inv).
+  A row with no live slot gives out 0 and lse -inf.
 - WALK: a persistent grid walks contiguous row ranges and folds every chunk on chip (registers for Hq32; TMEM for the
   running O and shared memory for the running M / L at Hq96). SPLIT: one CTA per (row, chunk) stores (m_c, l_c, O_c)
   and a fixup kernel folds them with the same ``_fold`` / ``_finish``.
@@ -65,9 +66,23 @@ SUPPORTED_TOPK = (512, 1024, 2048)
 
 
 @cute.jit
+def _merge_coeffs(M, mc):
+    """``(top, a1, a2)`` with ``a1 = ex2(rn(M - top) * c)`` (0 while the row is empty) and ``a2 = ex2(rn(mc - top) * c)``
+    (0 for an empty chunk). The maxes are unscaled, so a chunk's weight is not rounded through rn(max * c)."""
+    neg_inf, zero = F32(NEG), F32(0.0)
+    top = cute.arch.fmax(M, mc)
+    a1, a2 = zero, zero
+    if M != neg_inf:
+        a1 = fp_rn.ex2(fp_rn.mul(fp_rn.add(M, F32(0.0) - top), F32(C1)))
+    if mc != neg_inf:
+        a2 = fp_rn.ex2(fp_rn.mul(fp_rn.add(mc, F32(0.0) - top), F32(C1)))
+    return top, a1, a2
+
+
+@cute.jit
 def _fold(M, L, O, mc, lc, oc, NO: cutlass.Constexpr):
     """Merge one chunk's (mc, lc, oc[NO]) into the running (M, L, O[NO]); returns the new M, L."""
-    top, a1, a2 = bi_arith.merge_coeffs(M, mc)
+    top, a1, a2 = _merge_coeffs(M, mc)
     L = fp_rn.fma(lc, a2, fp_rn.mul(L, a1))
     for i in cutlass.range_constexpr(NO):
         O[i] = fp_rn.fma(oc[i], a2, fp_rn.mul(O[i], a1))
@@ -76,7 +91,7 @@ def _fold(M, L, O, mc, lc, oc, NO: cutlass.Constexpr):
 
 @cute.jit
 def _finish(M, L):
-    inv, lse = bi_arith.finalize(M, L, None, False)
+    inv, lse = bi_arith.finalize(fp_rn.mul(M, F32(C1)), L, None, False)
     return inv, lse
 
 
@@ -380,7 +395,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                     cute.arch.barrier()
                     if tidx < HG:
                         cute.autovec_copy(sRedM[tidx, None], pv4)
-                        mch_h = fp_rn.mul(cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3])), F32(C1))
+                        mch_h = cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3]))
                     cute.arch.barrier()
                     if lane == 0:
                         for j in cutlass.range_constexpr(HPG):
@@ -405,7 +420,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                     for j in cutlass.range_constexpr(HPG):
                         cute.autovec_copy(sRedM[h0g + j, None], pv4)
                         mx = cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3]))
-                        mc[j] = fp_rn.mul(mx, F32(C1))
+                        mc[j] = mx
                         mr[j] = F32(0.0) - mx
                     for j in cutlass.range_constexpr(HPG):
                         lc[j] = F32(0.0)
@@ -477,7 +492,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                     if c == 0:
                         Mh = F32(NEG)
                         Lh = F32(0.0)
-                    top, a1, a2 = bi_arith.merge_coeffs(Mh, mch_h)
+                    top, a1, a2 = _merge_coeffs(Mh, mch_h)
                     Mh, Lh = _fold(Mh, Lh, pv4, mch_h, lch, pv4, 0)
                     sRedM[tidx, 0] = a1
                     sRedM[tidx, 1] = a2
