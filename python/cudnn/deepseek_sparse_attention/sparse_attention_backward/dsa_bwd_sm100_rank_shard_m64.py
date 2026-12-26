@@ -144,7 +144,7 @@ RANK_M64_FLAG_WORDS = RANK_M64_WAVE * RANK_M64_PAIR_THREADS
 # ``rank_setup_b`` CTAs take the SMs its CTAs free.
 RANK_M64_TAIL_CTAS = 296
 RANK_M64_ASSIGN_CTAS = 444
-# Top-k widths up to this use ``RANK_M64_TAIL_CTAS`` assignment CTAs (see ``rank_assign_ctas``).
+# By default, top-k widths up to this use ``RANK_M64_TAIL_CTAS`` assignment CTAs (see ``rank_assign_ctas``).
 RANK_M64_ASSIGN_COMPACT_TOPK = 1024
 # Bits per field of the packed (records, overflow rows, segments) allocation counter;
 # conflict-rank storage is selected only while ``W * K`` fits one field.
@@ -525,12 +525,27 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         """Records per tail segment of this plan."""
         return 2 * RANK_M64_SEGMENT if self.q_wave_ctas * self.max_topk <= RANK_M64_LONG_SEGMENT_SLOTS else RANK_M64_SEGMENT
 
+    @property
+    def rank_single_block_k512(self) -> bool:
+        """Whether this is a single head block with D576 and 512 slots per query."""
+        return not self.rank_pair_heads and self.head_dim == 576 and self.max_topk == 512
+
+    @property
+    def rank_tail_ctas(self) -> int:
+        """Use a smaller tail grid to let assignment start sooner for single-block D576 at K=512."""
+        return RANK_M64_WAVE if self.rank_single_block_k512 else RANK_M64_TAIL_CTAS
+
+    @property
+    def rank_assign_threads(self) -> int:
+        """Keep one thread per slot in a full K=512 wave even with the smaller grid."""
+        return 2 * RANK_M64_THREADS if self.rank_single_block_k512 else RANK_M64_THREADS
+
     def rank_assign_ctas(self) -> int:
         """Grid of ``rank_setup_b``: with at most ``RANK_M64_ASSIGN_COMPACT_TOPK`` slots per query the
         assignment fits in one round of resident CTAs, so the merge after ``rank_setup_a`` is not
         held behind a second round of CTAs that only wait for it."""
         if self.q_wave_ctas * self.max_topk <= RANK_M64_WAVE * RANK_M64_ASSIGN_COMPACT_TOPK:
-            return RANK_M64_TAIL_CTAS
+            return self.rank_tail_ctas
         return RANK_M64_ASSIGN_CTAS
 
     @cute.jit
@@ -939,8 +954,8 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         cur_slot3 = self.rank_slot3(cur_begin)
         prev_slot3 = (cur_slot3 + Int32(2)) % Int32(3)
         old_slot3 = (cur_slot3 + Int32(1)) % Int32(3)
-        thread = bidx * Int32(RANK_M64_THREADS) + tidx
-        nthreads = nblocks * Int32(RANK_M64_THREADS)
+        thread = bidx * Int32(self.rank_assign_threads) + tidx
+        nthreads = nblocks * Int32(self.rank_assign_threads)
         warp = thread // Int32(32)
         nwarps = nthreads // Int32(32)
         lane = tidx % Int32(32)
@@ -1123,7 +1138,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
             if quad < Int32(quads):
                 p0, p1, p2, p3 = _rank_load_f32x4(floats + Int64(row) * record + Int64(quad * Int32(4)))
         # Only CTAs with merge items and CTA 0 (this grid ends after ``rank_setup_a``) wait.
-        if bidx * Int32(RANK_M64_THREADS // 32) < items or bidx == Int32(0):
+        if bidx * Int32(self.rank_assign_threads // 32) < items or bidx == Int32(0):
             cute.arch.griddepcontrol_wait()
         sums = cute.make_rmem_tensor((32,), Float32)
         while item < items:
@@ -1282,10 +1297,10 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         prev_begin = q_offset - prev_size
         prev_size = min(prev_size, self.rank_wave_size(prev_begin, total_q))
         self.rank_setup_a(mdKV_acc, mTopkIdxs, mTopkLength, seqlen_kv, q_offset, prev_begin, prev_size, total_q).launch(
-            grid=[RANK_M64_TAIL_CTAS, 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream
+            grid=[self.rank_tail_ctas, 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream
         )
         self.rank_setup_b(mdKV_acc, mTopkIdxs, mTopkLength, seqlen_kv, q_offset, self.rank_wave_size(q_offset, total_q), prev_size, total_q).launch(
-            grid=[self.rank_assign_ctas(), 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream, use_pdl=True
+            grid=[self.rank_assign_ctas(), 1, 1], block=[self.rank_assign_threads, 1, 1], stream=stream, use_pdl=True
         )
 
     @cute.jit
@@ -1312,10 +1327,10 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         last_begin = (total_q - Int32(1)) // Int32(self.q_wave_ctas) * Int32(self.q_wave_ctas)
         last_size = self.rank_wave_size(last_begin, total_q)
         self.rank_setup_a(mdKV_acc, mTopkIdxs, mTopkLength, seqlen_kv, last_begin + Int32(self.q_wave_ctas), last_begin, last_size, total_q).launch(
-            grid=[RANK_M64_TAIL_CTAS, 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream
+            grid=[self.rank_tail_ctas, 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream
         )
         self.rank_setup_b(mdKV_acc, mTopkIdxs, mTopkLength, seqlen_kv, last_begin + Int32(self.q_wave_ctas), Int32(0), last_size, total_q).launch(
-            grid=[self.rank_assign_ctas(), 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream, use_pdl=True
+            grid=[self.rank_assign_ctas(), 1, 1], block=[self.rank_assign_threads, 1, 1], stream=stream, use_pdl=True
         )
 
     @cute.jit

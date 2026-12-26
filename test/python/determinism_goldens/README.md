@@ -10230,6 +10230,16 @@ H96 D576 two-CTA cases passed, including duplicate replay at Top-K 128
 and sorted replay at Top-K 1024. This run leaves SM90, SM100 and SM107
 unverified for this revision.
 
+The single-head-block D576 Top-K 512 schedule also passed two L1 records
+cases on the same B300 setup. H32 exercises shared KV rows across waves.
+H64 covers repeated and invalid indices with CUDA graph replay. Both
+check run-to-run equality and compare gradients with the reference.
+
+```sh
+python -m pytest deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
+    -m L1 -k 'sm100_records_bitwise_and_graph and k512' -q -rs --disable-warnings
+```
+
 #### H96 and H128 single-launch forward on SM107 (2026-12-16)
 
 Tested `f341a33e7` on SM107 (208 SMs), driver 620.70.10 (API 13050),

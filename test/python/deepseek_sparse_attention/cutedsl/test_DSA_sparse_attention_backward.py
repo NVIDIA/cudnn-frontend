@@ -3211,6 +3211,10 @@ def test_DSA_sparse_attention_backward_sm107_plans_keep_shard_layouts(monkeypatc
         pytest.param(64, 512, 300, 4096, 64, {}, marks=pytest.mark.L1, id="d512-partial-wave"),
         pytest.param(16, 576, 300, 4096, 64, {"check_short_workspace": True}, marks=pytest.mark.L1, id="h16-d576-padded-heads"),
         pytest.param(64, 576, 300, 4096, 64, {"duplicate_topk": True, "invalid_topk": True}, marks=pytest.mark.L1, id="d576-duplicate-invalid"),
+        pytest.param(32, 576, 300, 4096, 512, {"shared_topk": True}, marks=pytest.mark.L1, id="h32-d576-k512-shared-rows"),
+        pytest.param(
+            64, 576, 300, 4096, 512, {"check_graph": True, "duplicate_topk": True, "invalid_topk": True}, marks=pytest.mark.L1, id="h64-d576-k512-graph"
+        ),
         pytest.param(64, 576, 1037, 4096, 64, {"check_graph": True}, marks=pytest.mark.L1, id="d576-strided-waves-graph"),
         pytest.param(96, 576, 300, 4096, 64, {"check_graph": True, "duplicate_topk": True}, marks=pytest.mark.L1, id="h96-d576-head-pair-graph"),
         pytest.param(128, 512, 300, 4096, 64, {"shared_topk": True, "invalid_topk": True}, marks=pytest.mark.L1, id="h128-d512-shared-rows"),

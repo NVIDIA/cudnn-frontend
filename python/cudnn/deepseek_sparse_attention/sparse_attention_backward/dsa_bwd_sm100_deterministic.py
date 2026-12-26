@@ -876,7 +876,11 @@ class FlashAttentionDSABackwardSm100DeterministicRankShard(_ConflictRankPlan, Ra
     run_dkv_prefold = False
     rank_shard = True
     rank_bits_in_main = True
-    pipelined_qk = True
+
+    @property
+    def pipelined_qk(self) -> bool:
+        """Single-block D576 at K=512 benefits from finishing dKV before issuing the next QK."""
+        return not self.rank_single_block_k512
 
     def __init__(self, *args, num_heads: int, rank_wave: int, rank_mode: int, **kwargs):
         """Take the plan's head count and wave settings (``rank_m64_plan_config``, which also sizes the workspace).
@@ -884,11 +888,11 @@ class FlashAttentionDSABackwardSm100DeterministicRankShard(_ConflictRankPlan, Ra
         64 < ``num_heads`` <= 128 runs both head blocks of a query as a two-CTA cluster. ``rank_wave`` is the
         wave's query count and ``rank_mode`` the ``rank_m64_mode`` bits (1: interleaved waves, 2: split pairs).
         """
+        # The base constructor selects the TMEM layout from pipelined_qk.
+        self.rank_pair_heads = 64 < int(num_heads) <= 128
         super().__init__(*args, **kwargs)
         if rank_wave not in (RANK_M64_WAVE, RANK_M64_WAVE // 2) or not 0 <= int(rank_mode) <= 3:
             raise ValueError(f"unsupported conflict-rank records wave configuration: wave {rank_wave}, mode {rank_mode}")
-        if 64 < int(num_heads) <= 128:
-            self.rank_pair_heads = True
         self.q_wave_ctas = int(rank_wave)
         self.rank_strided = bool(int(rank_mode) & 1)
         self.rank_split_slots = bool(int(rank_mode) & 2)
