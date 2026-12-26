@@ -61,7 +61,7 @@ _GEOM = {
 }
 
 SUPPORTED_HQ = (32, 96)
-SUPPORTED_TOPK = (2048,)
+SUPPORTED_TOPK = (512, 1024, 2048)
 
 
 @cute.jit
