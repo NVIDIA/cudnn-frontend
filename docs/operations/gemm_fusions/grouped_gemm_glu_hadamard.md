@@ -352,6 +352,7 @@ You may optionally pass a custom `sample_hadamard` / `hadamard_tensor`, but the 
   - Default `False`: `PostRhtAmax` is reduced from `D` in shared memory with a fast Walsh-Hadamard transform
   - `True`: the transform runs as an MMA against the Hadamard tensor and is reduced from TMEM
   - Both paths return the same `PostRhtAmax` bytes in the tested configurations; the choice is a performance knob
+  - On GB300, for the NVFP4 MoE FC1 shapes of the `benchmark/nvfp4_fc1` harness, the shared-memory default is the faster path
 - `tanh_clamp_scale: float | None`
   - Soft-clamp scale `s` for `act_func="srelu"`; default `None` (unclamped). See [Tanh soft clamp](#tanh-soft-clamp-tanh_clamp_scale)
   - Must be finite and positive; rejected for every other `act_func`
