@@ -1181,7 +1181,9 @@ def test_rubin_native_d64_packs_past_one_unpacked_wave(monkeypatch, window, b, s
         device_cc=(10, 7),
         device_sm_count=216,
     )
-    plans = heur.recommend("A", facts, _rubin_offered())
+    offered = _rubin_offered()
+    # The D64 swap-AB decode row's own lead is pinned in test_sdpa_fwd_decode_swap_ab_d128_sm107.py.
+    plans = [p for p in heur.recommend("A", facts, offered) if p.engine_id != offered["sdpa_fwd_sm107_shared_swap_ab"]]
     one_wave = b * facts.h_q <= facts.device_sm_count
     packed_splits = any(p.knobs.pack_gqa and (p.knobs.split_kv or 1) > 1 for p in plans)
     assert plans[0].knobs.pack_gqa == (window is not None or not one_wave or packed_splits)

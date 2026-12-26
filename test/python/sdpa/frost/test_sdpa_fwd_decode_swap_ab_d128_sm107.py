@@ -7,7 +7,7 @@ Host pins: the heuristics put the row's plan FIRST in the FROST list for S_q 1 d
 columns, over a page pool or a dense cache declared without per-batch lengths, with the decode-tile split model's split;
 placement ranks the row after the backend (``TRAIL_ONLY_ROWS``) until a placement fit says where it leads.
 Rubin pins: O / Stats against the fp32 reference at D64 and D128, dense and paged, MHA and packed groups, split and
-unsplit, and the determinism contract at a pinned split (replay, batch order, changed neighbors, inputs preserved).
+unsplit, off the 128-key tile and under a sliding window, and the determinism contract at a pinned split (replay, batch order, changed neighbors, inputs preserved).
 """
 
 import math
@@ -105,9 +105,10 @@ def test_swap_ab_trails_the_backend_until_measured():
                 assert placement.place(spec, f, plan.knobs) == placement.TRAIL, (d, group, paged)
 
 
-def _execute(q, k, v, lens, *, page, split_kv, padded, seed=0):
+def _execute(q, k, v, lens, *, page, split_kv, padded, seed=0, window_left=None):
     """Execute one decode graph on BSHD ``q`` / ``k`` / ``v`` with the row's plan pinned at ``split_kv``; returns {"o", "lse"}.
-    ``padded=False`` declares no per-batch lengths (a dense cache of uniform ``lens``)."""
+    ``padded=False`` declares no per-batch lengths (a dense cache of uniform ``lens``); ``window_left`` adds a bottom-right
+    sliding window."""
     import cudnn
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
 
@@ -126,6 +127,8 @@ def _execute(q, k, v, lens, *, page, split_kv, padded, seed=0):
     if padded:
         sq_t, sk_t = g.tensor_like(seq_q), g.tensor_like(seq_kv)
         kw.update(seq_len_q=sq_t, seq_len_kv=sk_t)
+    if window_left is not None:
+        kw.update(use_causal_mask_bottom_right=True, sliding_window_length=window_left + 1)
     if page:
         k_c, v_c, bt = _pools(k, v, page, True, seed)
         tk, tv = g.tensor_like(bt), g.tensor_like(bt)
@@ -155,8 +158,8 @@ def _execute(q, k, v, lens, *, page, split_kv, padded, seed=0):
     return {"o": o_gpu.transpose(1, 2).contiguous(), "lse": lse.view(B, H, s_q).clone()}
 
 
-def _check(out, q, k, v, lens, d):
-    ref_o, ref_lse = _ref(q, k, v, lens, None, 1.0 / math.sqrt(d))
+def _check(out, q, k, v, lens, d, window_left=None):
+    ref_o, ref_lse = _ref(q, k, v, lens, None, 1.0 / math.sqrt(d), causal_br=window_left is not None, window_left=window_left)
     torch.testing.assert_close(out["o"].float(), ref_o, atol=3e-2, rtol=0)
     live = ~torch.isinf(ref_lse)
     torch.testing.assert_close(out["lse"][live], ref_lse[live], atol=5e-3, rtol=0)
@@ -164,26 +167,39 @@ def _check(out, q, k, v, lens, d):
 
 @_gpu
 @pytest.mark.parametrize(
-    ("d", "H", "KH", "page", "padded", "split_kv", "dtype"),
+    ("d", "H", "KH", "page", "padded", "split_kv", "dtype", "S", "window_left"),
     [
-        (128, 8, 8, 0, False, 1, torch.bfloat16),
-        (128, 24, 8, 0, False, 8, torch.bfloat16),
-        (128, 32, 4, 64, True, 4, torch.bfloat16),
-        (128, 16, 16, 16, True, 1, torch.float16),
-        (64, 16, 4, 64, True, 8, torch.float16),
-        (64, 8, 8, 0, False, 2, torch.bfloat16),
+        (128, 8, 8, 0, False, 1, torch.bfloat16, 2048, None),
+        (128, 24, 8, 0, False, 8, torch.bfloat16, 2048, None),
+        (128, 16, 2, 0, False, 4, torch.bfloat16, 2000, None),
+        (128, 32, 4, 64, True, 4, torch.bfloat16, 2048, None),
+        (128, 16, 4, 64, True, 4, torch.bfloat16, 2048, 200),
+        (128, 16, 16, 16, True, 1, torch.float16, 2048, None),
+        (64, 16, 4, 64, True, 8, torch.float16, 2048, None),
+        (64, 8, 8, 0, False, 2, torch.bfloat16, 2048, None),
+        (64, 16, 2, 0, False, 4, torch.float16, 1000, 300),
     ],
-    ids=["d128_mha_dense", "d128_g3_dense_split8", "d128_g8_paged64_split4", "d128_mha_paged16_f16", "d64_g4_paged64_split8_f16", "d64_mha_dense_split2"],
+    ids=[
+        "d128_mha_dense",
+        "d128_g3_dense_split8",
+        "d128_g8_dense_off_tile_split4",
+        "d128_g8_paged64_split4",
+        "d128_g4_paged64_window_split4",
+        "d128_mha_paged16_f16",
+        "d64_g4_paged64_split8_f16",
+        "d64_mha_dense_split2",
+        "d64_g8_dense_off_tile_window_split4_f16",
+    ],
 )
-def test_swap_ab_decode_matches_the_reference(d, H, KH, page, padded, split_kv, dtype):
+def test_swap_ab_decode_matches_the_reference(d, H, KH, page, padded, split_kv, dtype, S, window_left):
     torch.manual_seed(5)
-    B, S = 4, 2048
-    lens = [2048, 0, 129, 700] if padded else [S] * B
+    B = 4
+    lens = [S, 0, 129, 700] if padded else [S] * B
     q = torch.randn(B, 1, H, d, device="cuda", dtype=dtype)
     k = torch.randn(B, S, KH, d, device="cuda", dtype=dtype)
     v = torch.randn(B, S, KH, d, device="cuda", dtype=dtype)
-    out = _execute(q, k, v, lens, page=page, split_kv=split_kv, padded=padded)
-    _check(out, q, k, v, lens, d)
+    out = _execute(q, k, v, lens, page=page, split_kv=split_kv, padded=padded, window_left=window_left)
+    _check(out, q, k, v, lens, d, window_left)
     if padded:
         assert (out["o"][1] == 0).all() and torch.isneginf(out["lse"][1]).all(), "the keyless sequence: O := 0, LSE := -inf"
 
