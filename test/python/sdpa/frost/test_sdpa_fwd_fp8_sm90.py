@@ -656,6 +656,32 @@ def test_sm90_fp8_decode_split_gain_follows_the_fold(split_kv, skv, sq):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("split_kv,sq", [(1, 1), (2, 1), (32, 1), (32, 3)])
+def test_sm90_fp8_decode_light_split_survives_a_large_gain(split_kv, sq):
+    """Logits of -125 ln 2 on the first 4096 of 8192 keys and 0 on the rest, V = 2^-14 on key 0 only, descale_v = 2^124 and
+    scale_o = 2^27: O = 1 and Amax_O = 2^-27 as unsplit, although the first split's weight (2^-125) times its partial
+    (2^-26 at two splits) underflows FP32 before the gain.  The splits reach the combine's lean (2), decode (32, one
+    query row) and serial (32, three rows) forms."""
+    g, vp, ws, bufs, _ = _decode_case(
+        split_kv=split_kv, b=1, sq=sq, skv=8192, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=torch.bfloat16, attn_scale=125 * math.log(2)
+    )
+    q = torch.zeros(bufs["q"].shape, device="cuda")
+    q[..., 0] = 1.0
+    k = torch.zeros(bufs["k"].shape, device="cuda")
+    k[:, :, :4096, 0] = -1.0
+    v = torch.zeros(bufs["v"].shape, device="cuda")
+    v[:, :, 0] = 2.0**-14
+    for name, value in (("q", q), ("k", k), ("v", v)):
+        bufs[name].copy_(value.to(torch.float8_e5m2))
+    for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o"):
+        bufs[name].fill_({"descale_v": 2.0**124, "scale_o": 2.0**27}.get(name, 1.0))
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    assert torch.equal(bufs["o"].float(), torch.ones_like(bufs["o"].float())), bufs["o"].flatten()[:4]
+    assert bufs["amax_o"].item() == pytest.approx(2.0**-27, rel=1e-3)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("split_kv", [1, 2])
 def test_sm90_fp8_decode_reciprocal_s_scales_cancel(split_kv):
     """descale_s * scale_s = 1 with descale_v = descale_s = 2^-80: O = 1 and the pre-scale Amax_O is 2^-80, although

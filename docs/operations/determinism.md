@@ -187,13 +187,13 @@ arbitrary user callbacks.
 | `RowQuantizeFp4Decode` (4-bit block-scaled quantization of decode rows) | fprop (inference step) | BF16 in; FP4 E2M1 codes with E4M3 block scales out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `RowQuantizeFp8Decode` (per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `RowArgmaxDecode` (row argmax with an id-table lookup for decode rows) | fprop (inference step) | BF16 in; INT32 or INT64 out (the column, or the id table's element) | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
-| `simplified_sparse_attention_forward` | fprop | BF16 output; FP32 indexer loss | Unsupported | SM100: Replay only; SM103: Replay only | Unsupported |
-| `simplified_sparse_attention_forward` | bprop | BF16 Q/K/V and indexer gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
+| `simplified_sparse_attention_forward` | fprop | BF16 output; FP32 indexer loss | Unsupported | SM100: Replay only; SM103: Replay only | Replay only |
+| `simplified_sparse_attention_forward` | bprop | BF16 Q/K/V and indexer gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Not guaranteed |
 | `simplified_sparse_attention_forward_jax` | fprop | BF16 output; FP32 indexer loss | Unsupported | SM100: Replay only; SM103: Replay only | Unsupported |
 | `simplified_sparse_attention_forward_jax` | bprop | BF16 Q/K/V and indexer gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
-| `simplified_sparse_attention_selected_forward` | fprop | BF16 output; FP32 LSE | Unsupported | SM100: Supported; SM103: Unverified | Unsupported |
-| `dense_indexer_kl_forward`, `use_kf=False` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unverified | SM100: Replay only; SM103: Replay only | Unverified |
-| `dense_indexer_kl_forward`, `use_kf=True` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
+| `simplified_sparse_attention_selected_forward` | fprop | BF16 output; FP32 LSE | Unsupported | SM100: Supported; SM103: Unverified | Supported (tested configurations; no golden for this runtime) |
+| `dense_indexer_kl_forward`, `use_kf=False` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unverified | SM100: Replay only; SM103: Replay only | Replay only |
+| `dense_indexer_kl_forward`, `use_kf=True` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Not guaranteed |
 | `qsa_select_forward` with `deterministic=True` | fprop only | BF16, FP16, E4M3, MXFP8, MXFP4, NVFP4 | Not guaranteed for slot order. Selected (block ID, score) pairs matched bitwise on the tested WGMMA chunks and on E4M3 graph replay with FP32 descales. | BF16 and plain E4M3 unverified. FP16 unsupported. MXFP8, MXFP4 and NVFP4 selected (block ID, score) pairs matched bitwise on tested graph replay on SM100 and SM103. | BF16 and plain E4M3 unverified. FP16 unsupported. MXFP8, MXFP4 and NVFP4 selected (block ID, score) pairs matched bitwise on tested graph replay. |
 | `qsa_forward`, `qsa_indexed_forward` | fprop | BF16, FP16 | Replay only | SM100: Replay only, SM103: Unverified | Unverified |
 | `qsa_backward`, `qsa_indexed_backward` | bprop | BF16, FP16 | Replay only | SM100: Replay only, SM103: Unverified | Unverified |

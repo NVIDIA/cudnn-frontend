@@ -54,7 +54,18 @@ SM120_PAGED_BODY_MAX_S_Q = 16  # sdpa_fwd_prefill_sm120 paged d128 up to this s_
 SM120_DENSE_Q_PLAN_HEADS = ((64, 64), (128, 128))
 SM120_DENSE_Q_PLAN_PAGES = (16, 32, 64)
 SM120_DENSE_Q_PLAN_KV = (1024, 65536)
-SM120_DENSE_Q_PLAN_SMS = (188,)
+SM120_DENSE_Q_PLAN_SMS = (188, 170)
+# Parts other than the one the studies ran on admit only the (dtype, head dim, group) classes their transfer check passed;
+# `_sm120_dense_q_plan` is None for the rest. 170 SMs: sm120_dense_q_plan_5090_20261225 (bf16 D128 `gqa_m128ps` and D64
+# `mha_m64` failed its holdout; f16 D64 `*_m64*` was not reached).
+SM120_DENSE_Q_PLAN_PART_CLASSES = {
+    170: frozenset(
+        {("bf16", 64, g) for g in ("gqa_m64", "gqa_m64p", "gqa_m128", "gqa_m128p", "gqa_m128ps", "mha_m128")}
+        | {("bf16", 128, "gqa_m128")}
+        | {("f16", 64, g) for g in ("gqa_m128", "gqa_m128p", "gqa_m128ps", "mha_m128")}
+        | {("f16", 128, g) for g in ("gqa_m128", "gqa_m128ps")}
+    )
+}
 SM100_WINDOW_PREFILL_MIN_S_Q = 256  # the smallest S_q the SM100 windowed packing studies timed (sm100_d192x128_swa_sink_pack_20261118)
 SM100_WINDOW_LONG_CACHE_MIN_S_KV = 1 << 16  # dense d192 x 128 windowed packed prefill from this KV length keys `gqa_long_cache`
 """Rows whose deterministic graphs are classes of their own (phase ``<phase>_det``): the row's deterministic body is a different kernel
@@ -309,7 +320,10 @@ def _sm120_dense_q_plan(row: str, facts) -> Optional[str]:
         return None
     if facts.d_qk == 128 and facts.s_q < SM120_PAGED_DENSE_Q_D128_MIN_S_Q and launch.split_kv == 1:
         return None  # shorter D128 queries trail on every unsplit plan (the hand rule's floor)
-    return f"m{launch.tile_m}" + ("p" if launch.pack_g > 1 else "") + ("s" if launch.split_kv > 1 else "")
+    plan = f"m{launch.tile_m}" + ("p" if launch.pack_g > 1 else "") + ("s" if launch.split_kv > 1 else "")
+    admitted = SM120_DENSE_Q_PLAN_PART_CLASSES.get(facts.device_sm_count)
+    group = ("mha_" if facts.h_q == facts.h_kv else "gqa_") + plan
+    return plan if admitted is None or (_dtype_name(facts.dtype), facts.d_qk, group) in admitted else None
 
 
 def sm120_dense_q_split_leads(facts, spec, knobs) -> bool:
@@ -407,6 +421,7 @@ def _sm80_dense_split(row: str, facts) -> bool:
 
 
 SM80_SMALL_GRID_MIN_S_KV = 1024  # the q1-fill study's shortest cache; shorter ones (a one-tile cache stays unsplit) are unmeasured
+SM80_SMALL_GRID_MAX_S_KV = 131073  # the longest cache timed (2^17 + 1); fill entries that do not fall with length stop here
 
 
 def _sm80_small_grid(row: str, facts) -> bool:
@@ -415,7 +430,7 @@ def _sm80_small_grid(row: str, facts) -> bool:
     no f16, and f16 keeps `gqa`, whose entries it borrows through its qualified transfer."""
     if row != "sdpa_fwd_prefill_sm80" or facts.dtype != cudnn.data_type.BFLOAT16 or not facts.has_paged_kv or facts.s_q != 1 or facts.h_q == facts.h_kv:
         return False
-    if facts.s_kv < SM80_SMALL_GRID_MIN_S_KV:
+    if not SM80_SMALL_GRID_MIN_S_KV <= facts.s_kv <= SM80_SMALL_GRID_MAX_S_KV:
         return False
     from cudnn.sdpa.fwd import heuristics
 
@@ -1242,7 +1257,15 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", False): Entry(
         "ge", 25.503, "sm100_d576_decode_v3_924_20261116"
     ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry("ge", 26.131, "sm100_d576_decode_v2_20261028"),
+    # study sm100_d576_decode_v4_20261226 (off the tile; v2 + v3 grids re-timed at cuDNN 9.24 and 9.30). Its GB300 holdout failed, so
+    # cc 10.3 keeps v3 / v2 through its own entries: an off-the-tile entry needs its on-the-tile twin under the same cc.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry(
+        "ge", 5.055, "sm100_d576_decode_v4_20261226", "kv_tiles"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", False): Entry(
+        "ge", 25.503, "sm100_d576_decode_v3_924_20261116"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry("ge", 26.131, "sm100_d576_decode_v2_20261028"),
     # study sm100_d512_paged_decode_b100_20261030 (cc 10.0 B100 850 W, cuDNN 9.29.0.17; 120 on-tile + 27 off-tile cells, one KV head,
     # h_q 8-128, b 1-128, S_kv 4k-128k, page 16/64, fill 0.25/1; the same threshold on the B200 grid: regret 1.002)
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (512, 512), "q1", "paged", "none", False, "gqa", False): Entry(
@@ -2121,6 +2144,26 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", True): Entry(
         "le", 7.377, "sm80_dense_d128_split_key_v2_20261122", "tiles"
+    ),
+    # study sm100_thd_short_q_lead_20261225 (B200 1000 W, cuDNN 9.30): native nonpaged THD built at its live shape, 1-4 query rows
+    # per request. The backend's first plan is its 128x128 flash prefill, which does not split the cache. FROST leads every q1 graph;
+    # at 2-4 rows, packed GQA leads from a launch cost, and MHA in a short-launch, long-cache band. Groups the first candidate runs
+    # unpacked keep the backend.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "gqa", False): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "gqa", True): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "mha", False): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "mha", True): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "ge", 24.511, "sm100_thd_short_q_lead_20261225"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "ge", 24.138, "sm100_thd_short_q_lead_20261225"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "mha", False): Entry(
+        "le", 30.002, "sm100_thd_short_q_lead_20261225", "cost", also=("ge", 11.0, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "mha", True): Entry(
+        "le", 30.551, "sm100_thd_short_q_lead_20261225", "cost", also=("ge", 10.758, "kv")
     ),
     # study s21_thd_gqa_packed_20261215 (GB200 cuDNN 9.24 / 9.29, B200 1000 W 9.24 / 9.30, B300 SXM6 1100 W 9.30): nonpaged THD
     # mask-free GQA whose first FROST candidate packs leads at every length, exact or under a declared envelope. Graphs whose first

@@ -1980,8 +1980,6 @@ class MoeEp:
                 return out
             if dw1 is not None or dw2 is not None or accumulate_wgrad is not None:
                 raise ValueError("dw1, dw2, and accumulate_wgrad are NVFP4-only options; use out= and accumulate= for MXFP8 training_wgrad")
-            if out is None:
-                raise TypeError("out must be a MoeEpTrainingWgradOutputs or MoeEpTrainingDiscreteWgradOutputs")
             if getattr(self._training_state, "combine_prepared", None) is not None:
                 raise RuntimeError("a fused training instance requires training_backward_with_wgrad")
             execution_state = self._execution_state
@@ -1992,6 +1990,8 @@ class MoeEp:
             if getattr(self._training_state, "wgrad_prepared", None) is None:
                 reason = getattr(self._training_state, "wgrad_unavailable_reason", None)
                 raise RuntimeError(reason or "MoeEp training WGrad is unavailable for this backend")
+            if out is None:
+                raise TypeError("out must be a MoeEpTrainingWgradOutputs or MoeEpTrainingDiscreteWgradOutputs")
             validate_training_wgrad_operands(
                 operands,
                 self._training_requirement_subset(
