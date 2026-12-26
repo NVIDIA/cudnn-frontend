@@ -121,6 +121,8 @@ from ._rank_common_sm100 import (
     _rank_load_once_f32x4,
     _rank_load_u32x4,
     _rank_prefetch_l2,
+    _rank_clear_row_x4_relaxed,
+    _rank_store_s32_relaxed,
     _rank_store_f32x4,
     _rank_store_zero_x4,
     _rank_topk,
@@ -236,7 +238,11 @@ def rank_m64_metadata_words(pitch: int, record: int, slots: int) -> int:
 
 
 def rank_m64_planes(total_s_kv: int, head_dim: int, max_topk: int, wave: int = RANK_M64_WAVE) -> int:
-    """Return the dense plane count of one plan (see the plane policy at ``RANK_M64_DENSE_BUDGET_BYTES``)."""
+    """Return the dense plane count for one records plan.
+
+    If a single plane exceeds the dense budget, keep a second plane for
+    top-k >= 2048 when eight waves of slots cover the padded KV extent.
+    """
     pitch = rank_m64_pitch(total_s_kv)
     record = rank_m64_record(head_dim)
     slots = wave * int(max_topk)
@@ -310,21 +316,6 @@ def _rank_store_u64(destination: cute.Pointer, value: Uint64, *, loc=None, ip=No
         [destination_i64, Uint64(value).ir_value(loc=loc, ip=ip)],
         "st.relaxed.gpu.global.b64 [$0], $1;",
         "l,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
-
-
-@dsl_user_op
-def _rank_store_s32_relaxed(destination: cute.Pointer, value: Int32, *, loc=None, ip=None) -> None:
-    """Store one aligned 32-bit word with relaxed GPU-scope semantics."""
-    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
-    llvm.inline_asm(
-        None,
-        [destination_i64, Int32(value).ir_value(loc=loc, ip=ip)],
-        "st.relaxed.gpu.global.b32 [$0], $1;",
-        "l,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1009,8 +1000,8 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
                     if o_slot < _rank_topk(mTopkIdxs, mTopkLength, o_query):
                         if o_cand >= Int32(0) and o_cand < seqlen_kv:
                             old_entry = old_state + Int64(o_cand) * Int64(RANK_M64_STATE_WORDS)
-                            _rank_store_zero_x4(old_entry)
-                            _rank_store_zero_x4(old_entry + Int64(4))
+                            _rank_clear_row_x4_relaxed(old_entry)
+                            _rank_clear_row_x4_relaxed(old_entry + Int64(4))
             if slot_index < total_slots:
                 ordinal = slot_index // topk_width
                 slot = slot_index - ordinal * topk_width
@@ -1321,7 +1312,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
 
     @cute.jit
     def launch_rank_init(self, mdKV_acc: cute.Tensor, seqlen_kv: Int32, stream: cuda.CUstream):
-        """Clear the conflict-rank workspace once per execution."""
+        """Clear the conflict-rank metadata once per execution, leaving dense planes untouched."""
         self.rank_init(mdKV_acc, seqlen_kv).launch(grid=[RANK_M64_SETUP_CTAS, 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream)
 
     @cute.jit
@@ -1524,8 +1515,8 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
 
                 mma_reduce_dKV_pipeline.consumer_release(mma_reduce_dKV_consumer_state)
                 mma_reduce_dKV_consumer_state.advance()
-                # After the dKV4 handoff (it gates the next tile's S MMA): the next tile's record offsets and
-                # head block 0 of a pair publishing the previous tile's adds (the release waits for them).
+                # Prefetch offsets after releasing dKV4. Only the non-pipelined path gates the next S MMA
+                # on this handoff. Head block 0 publishes the previous tile's adds before waiting on its pair.
                 self._prefetch_record_offsets(row_offsets, max_seqlen_kv, rNextIdx, rNextCode, rNextFirst)
                 if cutlass.const_expr(self.rank_pair_heads):
                     if head_block_idx == Int32(0) and tile_index < tile_count - Int32(1):

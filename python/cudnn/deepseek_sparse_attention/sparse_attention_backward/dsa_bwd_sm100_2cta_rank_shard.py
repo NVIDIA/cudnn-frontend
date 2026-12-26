@@ -111,6 +111,8 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32, Uint64
 from cudnn._cutlass_compat import SmemAllocator
 
+from ._rank_common_sm100 import _rank_clear_row_x4_relaxed, _rank_store_s32_relaxed
+
 RANK_DENSE_BUDGET_BYTES = 1 << 30
 # Reserve for the LSE/OdO statistics segment inside the 1 GiB target (S_q <= 32768).
 RANK_LSE_RESERVE_BYTES = 32 << 20
@@ -144,8 +146,8 @@ RANK_INTERLEAVE_MIN_PLANES = 3
 RANK_FLOOR_PLANES = 3
 # Overflow tail: items per row (128 columns each) and records loaded per step.
 RANK_TAIL_BATCH = 8
-# Plane-use entry words per row: the 64-bit plane-use count, the fused-plan mark word and one padding
-# word (16-byte entries, cleared with the row state by ``rank_init``).
+# Plane-use entry words per row: the 64-bit plane-use count, the fused-plan mark word and the duplicate
+# initialization step (16-byte entries, cleared with the row state by ``rank_init``).
 RANK_USE_WORDS = 4
 # Keeps every rotating parity non-negative: a multiple of 2, 3 and 4.
 RANK_STEP_BIAS = 12
@@ -236,8 +238,9 @@ def rank_merged_planes(total_s_kv: int, max_topk: int, record: int, wave: int, f
     Plans take the planes that fit the workspace budget. When fewer than
     ``RANK_FLOOR_PLANES`` fit, they take at least the expected per-row conflict
     density of a wave (``ceil(W * K / pitch)`` planes, plus one spare once rows
-    are expected to be shared) as long as the private-plane layout still bounds
-    the workspace; with more planes the budget fit always covers that density.
+    are expected to be shared). For top-k >= 1024, demand is at least two
+    planes when 16 waves of slots cover the pitch. The private-plane size
+    limits both rules.
     Fused plans are selected with at least ``RANK_FUSED_MIN_PLANES`` planes, so
     the floor only ever applies to per-wave-setup plans.
     Must match ``RankShardReduction.rank_geometry`` exactly (integer arithmetic only).
@@ -352,12 +355,18 @@ def _rank_load_u32x4_cg(source: cute.Pointer, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _rank_load_s32_cg(source: cute.Pointer, *, loc=None, ip=None) -> Int32:
-    """Load one 32-bit word at the L2 coherence point."""
+def _rank_load_s32_relaxed(source: cute.Pointer, *, loc=None, ip=None) -> Int32:
+    """Read the fused shift mark or duplicate initialization step at GPU scope."""
     source_i64 = source.toint(loc=loc, ip=ip).ir_value()
     return Int32(
         llvm.inline_asm(
-            T.i32(), [source_i64], "ld.global.cg.s32 $0, [$1];", "=r,l", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT
+            T.i32(),
+            [source_i64],
+            "ld.relaxed.gpu.global.b32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
         )
     )
 
@@ -388,21 +397,6 @@ def _rank_store_u64(destination: cute.Pointer, value: Uint64, *, loc=None, ip=No
         [destination_i64, Uint64(value).ir_value(loc=loc, ip=ip)],
         "st.relaxed.gpu.global.b64 [$0], $1;",
         "l,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
-
-
-@dsl_user_op
-def _rank_store_s32_relaxed(destination: cute.Pointer, value: Int32, *, loc=None, ip=None) -> None:
-    """Store one aligned 32-bit word with relaxed GPU-scope semantics."""
-    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
-    llvm.inline_asm(
-        None,
-        [destination_i64, Int32(value).ir_value(loc=loc, ip=ip)],
-        "st.relaxed.gpu.global.b32 [$0], $1;",
-        "l,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -922,7 +916,7 @@ class RankShardReduction:
                         acc[4 * chunk + 2] = acc[4 * chunk + 2] + v2
                         acc[4 * chunk + 3] = acc[4 * chunk + 3] + v3
                     pending = pending ^ lowest
-        dup_init_step = _rank_load_s32_cg(words + use + Int64(row) * Int64(RANK_USE_WORDS) + Int64(3))
+        dup_init_step = _rank_load_s32_relaxed(words + use + Int64(row) * Int64(RANK_USE_WORDS) + Int64(3))
         if dup_init_step == tail_step:
             for chunk in cutlass.range_constexpr(chunks):
                 column = Int64((lane + Int32(32 * chunk)) * Int32(4))
@@ -1061,7 +1055,7 @@ class RankShardReduction:
             # Clear wave w - 1's row state and record wave w + 1's ordinal bit, then issue wave w's
             # row-state, mark and plane-use loads; the three touch disjoint buffers, so their latencies overlap.
             if prev_row >= Int32(0):
-                _rank_store_zero_x4(words + prev_state + Int64(prev_row) * Int64(RANK_STATE_WORDS))
+                _rank_clear_row_x4_relaxed(words + prev_state + Int64(prev_row) * Int64(RANK_STATE_WORDS))
             next_entry = words + next_state + Int64(max(next_row, Int32(0))) * Int64(RANK_STATE_WORDS)
             next_bit = Uint32(1) << Uint32(next_ordinal % Int32(32))
             previous = Uint32(0)
@@ -1078,7 +1072,7 @@ class RankShardReduction:
             if row >= Int32(0):
                 state_0, state_1, state_2, duplicate = _rank_load_u32x4_cg(words + cur_state + Int64(row) * Int64(RANK_STATE_WORDS))
                 if cutlass.const_expr(self.rank_fused):
-                    mark = _rank_load_s32_cg(mark_entry)
+                    mark = _rank_load_s32_relaxed(mark_entry)
                 packed = _rank_load_u64_cg(use_entry)
             # Assign wave w's destinations; each warp allocates its overflow records with one atomic per counter.
             code = Int32(0)
@@ -1112,7 +1106,7 @@ class RankShardReduction:
                             _rank_store_u64(use_entry, entry_value)
                             _rank_store_s32_relaxed(use_entry + Int64(3), step)
                     if cutlass.const_expr(self.rank_fused):
-                        cute.arch.store(cute.recast_ptr(mark_entry, dtype=Int32), (step << Int32(1)) | shift)
+                        _rank_store_s32_relaxed(mark_entry, (step << Int32(1)) | shift)
                 else:
                     count = Int32(cute.arch.popc(state_0) + cute.arch.popc(state_1) + cute.arch.popc(state_2))
                     conflict = Int32(
@@ -1143,7 +1137,7 @@ class RankShardReduction:
                                 need_row = Int32(0)
                                 need_long = Int32(1)
                         if cutlass.const_expr(self.rank_fused):
-                            cute.arch.store(cute.recast_ptr(mark_entry, dtype=Int32), (step << Int32(1)) | shift)
+                            _rank_store_s32_relaxed(mark_entry, (step << Int32(1)) | shift)
             # Wave w + 1's duplicated rows: a query that set its own bit before selects the row twice.
             if next_row >= Int32(0):
                 if (previous & next_bit) != Uint32(0):

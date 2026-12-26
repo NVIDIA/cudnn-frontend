@@ -21,7 +21,9 @@ Dense planes. ``P`` is the larger of the expected per-row load of one wave,
 budget), and the planes that fit in the workspace budget ``min(1 GiB - 32 MiB,
 private-plane bytes - 64 KiB)`` next to the fixed regions of the host-sized wave,
 clamped to ``[1, W]`` (``conflict_rank_planes``; ``RankShardReduction.rank_geometry``
-evaluates the same formula). Ranks beyond ``P`` remain exact through the
+evaluates the same formula). Single-round waves with top-k >= 2048 keep at
+least two planes when ``8 * RANK_LOAD_WAVE * K >= S_kv``, subject to the
+same wave clamp. Ranks beyond ``P`` remain exact through the
 overflow records, so ``P`` only trades memory for tail work.
 
 No dense plane is cleared per execution: each row keeps a high-water mark ``h``
@@ -159,6 +161,8 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 from cudnn._cutlass_compat import SmemAllocator
 
+from ._rank_common_sm100 import _rank_clear_row_x4_relaxed, _rank_store_s32_relaxed
+
 RANK_DENSE_BUDGET_BYTES = 1 << 30
 RANK_STATE_WORDS = 4
 RANK_ORDINAL_WORDS = 3
@@ -242,7 +246,7 @@ RANK_PRIVATE_MARGIN_BYTES = 64 << 10
 # Words of one row's high-water-mark entry (a 64-bit mark and wave stamp).
 RANK_HWM_WORDS = 2
 # Sorted top-k rows: each wave's setup sorts the next wave's queries (one CTA per
-# query) into one of three parities of ``W * K`` words; codes, tiles and the
+# query) into one of three parities of ``W * rank_sorted_stride(K)`` words; codes, tiles and the
 # duplicate tail index slots by sorted position, so a tile's dKV records sit
 # close together in every plane whatever order the caller's top-k uses.
 RANK_SORT_PARITIES = 3
@@ -421,7 +425,7 @@ def _conflict_rank_fixed_words(pitch: int, max_topk: int, record: int, wave: int
 
 
 def conflict_rank_planes(total_s_kv: int, max_topk: int, record: int, wave: int) -> int:
-    """Return the D576 dense plane count: the larger of the load estimate and the workspace budget, within ``[1, wave]``.
+    """Return the D576 dense plane count from the load, budget and wide top-k floor, capped at ``rounds * wave``.
 
     The budget fills ``min(RANK_TOTAL_BUDGET_BYTES, private-plane bytes - margin)``
     with the host-wave layout, so the device plane count (same formula, clamped
@@ -579,21 +583,6 @@ def _rank_store_mark(destination: cute.Pointer, low: Int32, high: Int32, *, loc=
         [destination_i64, Int32(low).ir_value(loc=loc, ip=ip), Int32(high).ir_value(loc=loc, ip=ip)],
         "{ .reg .b64 t; mov.b64 t, {$1, $2}; st.relaxed.gpu.global.b64 [$0], t; }",
         "l,r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
-
-
-@dsl_user_op
-def _rank_store_s32_relaxed(destination: cute.Pointer, value: Int32, *, loc=None, ip=None) -> None:
-    """Store one aligned 32-bit word with relaxed GPU-scope semantics."""
-    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
-    llvm.inline_asm(
-        None,
-        [destination_i64, Int32(value).ir_value(loc=loc, ip=ip)],
-        "st.relaxed.gpu.global.b32 [$0], $1;",
-        "l,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -937,16 +926,19 @@ class RankShardReduction:
             if buckets[item] > buckets[item + 1]:
                 ordered = Int32(0)
         if tidx == Int32(0):
-            sums[RANK_SETUP_THREADS] = Int32(1)
+            sums[RANK_SETUP_THREADS] = Int32(0)
         sums[tidx] = buckets[0]
         cute.arch.barrier()
         if tidx + Int32(1) < Int32(RANK_SETUP_THREADS):
             if buckets[per - 1] > sums[tidx + Int32(1)]:
                 ordered = Int32(0)
-        if ordered == Int32(0):
-            sums[RANK_SETUP_THREADS] = Int32(0)
+        # Several warps may find inversions. Publish one vote per warp to the
+        # CTA-wide disorder flag before choosing the common sort path.
+        inversions = cute.arch.vote_ballot_sync(ordered == Int32(0))
+        if tidx % Int32(32) == Int32(0) and inversions != Uint32(0):
+            cute.arch.atomic_or(sums.iterator + RANK_SETUP_THREADS, Int32(1), sem="relaxed", scope="cta")
         cute.arch.barrier()
-        if sums[RANK_SETUP_THREADS] != Int32(0):
+        if sums[RANK_SETUP_THREADS] == Int32(0):
             for item in cutlass.range_constexpr(per):
                 position = tidx * Int32(per) + Int32(item)
                 if position < Int32(self.max_topk):
@@ -1609,7 +1601,7 @@ class RankShardReduction:
             if slot < prev_extent:
                 if prev_row >= Int32(0) and prev_row < seqlen_kv:
                     for quad in cutlass.range_constexpr(state_words // 4):
-                        _rank_store_zero_x4(words + state_prev + Int64(prev_row) * Int64(state_words) + Int64(4 * quad))
+                        _rank_clear_row_x4_relaxed(words + state_prev + Int64(prev_row) * Int64(state_words) + Int64(4 * quad))
             # Current wave: read its row state and plane marks.
             cur_valid = Int32(0)
             state_0 = Uint32(0)

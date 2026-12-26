@@ -6,8 +6,8 @@
 The records storage (``dsa_bwd_sm100_rank_shard_m64``), the chain relay (``dsa_bwd_sm100_rank_chain_m64``)
 and the main kernel's conflict-rank reducers use these PTX wrappers (vector loads and stores, L2-hinted
 reductions, GPU-scope release/acquire flags, L2 prefetch), the clamped top-k extent, the plane geometry and
-the constants of the records plane rule, which both storages size against. The H128 two-CTA kernels use
-its subset barrier (``_partial_cta_sync``) from their warp-role branches.
+the constants of the records plane rule, which both storages size against. The two-CTA kernels also use
+the relaxed metadata stores and subset barrier (``_partial_cta_sync``).
 """
 
 from typing import Optional
@@ -22,7 +22,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 # correctness needs nothing but the two CTAs of a cluster to be co-resident, on any SM count.
 RANK_M64_WAVE = 148
 # Plane policy of the records rule (``dsa_bwd_sm100_rank_shard_m64.rank_m64_planes``): at most about 1 GiB of
-# dense planes, a second plane within 1.5 GiB, and the margin dropped above ``RANK_M64_COMPACT_BYTES``.
+# dense planes, with exceptions for the two-plane and long-context rules in ``rank_m64_planes``.
 RANK_M64_DENSE_BUDGET_BYTES = 1 << 30
 RANK_M64_PAIR_BUDGET_BYTES = 3 << 29
 RANK_M64_COMPACT_BYTES = (1 << 30) - (64 << 20)
@@ -76,6 +76,40 @@ def _rank_load_u32x4(source: cute.Pointer, *, loc=None, ip=None):
         Uint32(llvm.extractvalue(T.i32(), values, [1], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), values, [2], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), values, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _rank_store_s32_relaxed(destination: cute.Pointer, value: Int32, *, loc=None, ip=None) -> None:
+    """Store one aligned 32-bit word with relaxed GPU-scope semantics."""
+    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [destination_i64, Int32(value).ir_value(loc=loc, ip=ip)],
+        "st.relaxed.gpu.global.b32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _rank_clear_row_x4_relaxed(destination: cute.Pointer, *, loc=None, ip=None) -> None:
+    """Clear four aligned state words when multiple slots can clear the same KV row.
+
+    The setup launch orders reuse. Within the launch, all writers store zero
+    and may be in different CTAs, so use GPU-scope relaxed stores per word.
+    """
+    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [destination_i64],
+        "st.relaxed.gpu.global.v4.b32 [$0], {0, 0, 0, 0};",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
     )
 
 
