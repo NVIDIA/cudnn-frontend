@@ -18,6 +18,8 @@ MAX_ROWS = 64
 # A KV head's query rows: more than MAX_ROWS split into equal chunks, one CTA each, each re-reading the head's K/V.
 MAX_QUERY_ROWS = 2 * MAX_ROWS
 KV_TILE = 128
+# CUDA's grid y and z limit: the launch is (split, H_kv x row chunks, batch).
+MAX_GRID_YZ = 65535
 
 
 def page_served(page_size: int) -> bool:
@@ -35,6 +37,14 @@ def row_chunks(h_q: int, h_kv: int, s_q: int) -> tuple[int, int]:
     rows = (h_q // h_kv) * s_q
     chunks = -(-rows // MAX_ROWS)
     return chunks, -(-(-(-rows // chunks)) // 8) * 8
+
+
+def grid_mismatch(b: int, h_q: int, h_kv: int, s_q: int):
+    """Why the launch grid does not fit, or None; call it once the query rows fit MAX_QUERY_ROWS."""
+    chunks, _ = row_chunks(h_q, h_kv, s_q)
+    if h_kv * chunks > MAX_GRID_YZ or b > MAX_GRID_YZ:
+        return f"{NAME} launches H_kv x row chunks ({h_kv} x {chunks}) and the batch ({b}) on grid y and z, at most {MAX_GRID_YZ} each"
+    return None
 
 
 def in_domain(facts):
@@ -108,6 +118,9 @@ def declaration_mismatch(facts):
         return f"{NAME} serves at most {MAX_QUERY_ROWS} query rows per KV head (H_q / H_kv x S_q); graph has {query_rows(facts)}"
     if facts.window_left is not None and not facts.causal:
         return f"{NAME} serves a sliding window only on the causal diagonal (right bound 0)"
+    grid = grid_mismatch(facts.b, facts.h_q, facts.h_kv, facts.s_q)
+    if grid is not None:
+        return grid
     if facts.has_paged_kv and not page_served(facts.page_size):
         return f"{NAME} pages are 8, 16, 32, 64 or a multiple of 128 tokens; graph has {facts.page_size}"
     if facts.scale is not None and facts.scale < 0:

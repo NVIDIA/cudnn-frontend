@@ -799,6 +799,13 @@ def test_sm90_fp8_decode_declines_too_many_query_rows():
 
 
 @pytest.mark.L0
+def test_sm90_fp8_decode_declines_a_grid_past_65535_head_chunks():
+    """32768 MHA heads over 65 tokens are two row chunks per head: 65536 CTAs on grid y, one past CUDA's limit."""
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="grid y"):
+        _decode_case(b=1, sq=65, skv=8, heads=(32768, 32768))
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize(
     "split_kv,output_dtype,heads,sq,left",
     [

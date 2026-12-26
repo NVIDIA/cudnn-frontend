@@ -93,6 +93,9 @@ class SM90DecodeFp8:
         self.G = self.h_q // self.h_kv
         if self.G * self.s_q > _template_contract.MAX_QUERY_ROWS:
             raise ValueError(f"sdpa_fwd_sm90_decode_fp8: {self.G * self.s_q} query rows per KV head exceed {_template_contract.MAX_QUERY_ROWS}")
+        grid = _template_contract.grid_mismatch(self.b, self.h_q, self.h_kv, self.s_q)
+        if grid is not None:
+            raise ValueError(grid)
         self.chunks, self.N = _template_contract.row_chunks(self.h_q, self.h_kv, self.s_q)
         self.page_size = page_size
         self.split_kv = split_kv
