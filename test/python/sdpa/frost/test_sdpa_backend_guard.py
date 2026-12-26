@@ -778,9 +778,8 @@ _PAGED_PAGE1_DECODE = dict(_PAGED_DENSE_DECODE, h_q=32, h_kv=8, s_kv=4096, page_
 @pytest.mark.parametrize("cc, engines", [((10, 0), {10}), ((10, 3), {10}), ((10, 7), {10, 18})])
 @pytest.mark.parametrize("h_q, h_kv, d, s_kv", [(32, 8, 128, 4096), (32, 2, 128, 1024), (64, 4, 128, 8192), (32, 8, 64, 4096)])
 def test_paged_page1_decode_engine_guard_arms(monkeypatch, cc, engines, h_q, h_kv, d, s_kv):
-    # The THD / GQA >= 17 cutoff recorded for cc 10.0 / 10.3 does not lift this guard.
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
-    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.31.0")
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.29.0")
     over = dict(device_cc=cc, h_q=h_q, h_kv=h_kv, d_qk=d, d_v=d, s_kv=s_kv)
     excluded = _bg.backend_engine_guard(None, _facts(**{**_PAGED_PAGE1_DECODE, **over}))
     assert set(excluded) == engines and all("page size 1" in excluded[e] for e in engines)
@@ -801,15 +800,16 @@ def test_paged_page1_decode_engine_guard_arms(monkeypatch, cc, engines, h_q, h_k
     ],
 )
 def test_paged_page1_decode_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
     assert _bg.backend_engine_guard(None, _facts(**{**_PAGED_PAGE1_DECODE, **over})) == {}
 
 
 @pytest.mark.cpu_only_test
 def test_paged_page1_decode_engine_guard_version_bound(monkeypatch):
     facts = _facts(**_PAGED_PAGE1_DECODE)
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
     assert list(_bg.backend_engine_guard(None, facts)) == [10]
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
     monkeypatch.setattr(_bg, "PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN", 93100)
     assert _bg.backend_engine_guard(None, facts) == {}
     monkeypatch.setattr(_bg, "PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN", 93101)
@@ -1109,8 +1109,8 @@ _MIXED_RAGGED_DECODE = dict(
 @pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
 @pytest.mark.parametrize("d", [64, 128])
 def test_mixed_ragged_decode_engine_guard_arms(monkeypatch, cc, engines, dtype, d):
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
-    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.30.0")
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.29.0")
     facts = _facts(**{**_MIXED_RAGGED_DECODE, "device_cc": cc, "dtype": dtype, "dtype_o": dtype, "d_qk": d, "d_v": d})
     excluded = _bg.backend_engine_guard(None, facts)
     assert set(excluded) == engines and all("dense Q / O and ragged K / V" in excluded[e] for e in engines)
@@ -1131,7 +1131,7 @@ def test_mixed_ragged_decode_engine_guard_arms(monkeypatch, cc, engines, dtype, 
     ],
 )
 def test_mixed_ragged_decode_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
     assert _bg.backend_engine_guard(None, _facts(**{**_MIXED_RAGGED_DECODE, **over})) == {}
 
 
@@ -1145,12 +1145,12 @@ def test_mixed_ragged_decode_engine_guard_version_bound(monkeypatch):
     assert sorted(_bg.backend_engine_guard(None, facts)) == [3, 10]
 
 
-def _mixed_ragged_decode_graph(implementation=None, b=64):
-    """bf16 d128 decode, 32 / 8 heads: Q / O dense (B, H, 1, D), K / V packed with int32 ragged offsets, KV 900-4096.
+def _mixed_ragged_decode_graph(implementation=None, b=64, d=128):
+    """bf16 decode (d128 unless given), 32 / 8 heads: Q / O dense (B, H, 1, D), K / V packed with int32 ragged offsets, KV 900-4096.
     ``implementation``: a cudnn.attention_implementation name, or None for the default."""
     import torch
 
-    hq, hkv, d, s_kv = 32, 8, 128, 4096
+    hq, hkv, s_kv = 32, 8, 4096
     lens = torch.randint(900, s_kv + 1, (b,), generator=torch.Generator().manual_seed(5)).tolist()
     total = sum(lens)
     gen = torch.Generator(device="cuda").manual_seed(2)
@@ -1221,9 +1221,10 @@ def test_mixed_ragged_decode_never_offers_the_wrong_engines_and_its_default_is_r
     assert _wrong_sequences(g, pack, o, ref, 0, runs=10) == [0] * 10, g.get_plan_name_at_index(0)
 
 
-def test_mixed_ragged_decode_engine_guard_is_current(monkeypatch):
+@pytest.mark.parametrize("implementation, d", [(None, 128), ("COMPOSITE", 64)])
+def test_mixed_ragged_decode_engine_guard_is_current(monkeypatch, implementation, d):
     """Detector for MIXED_RAGGED_DECODE_FIXED_IN: with the guard lifted, every plan of the device's guarded engines that the
-    installed backend offers for the default implementation and builds runs the graph above 40 times (the wrong sequences vary from run to run, and on some
+    installed backend offers and builds (default implementation at d128; COMPOSITE at d64, engine 3's d64 defect) runs the graph above 40 times (the wrong sequences vary from run to run, and on some
     builds most runs are right). While no
     fix version is recorded each must still be wrong in some run (all right fails, naming the plans to record); at or above
     a recorded version each must be right in every run. Run it on a full-size part: on a 68-SM cc 10.0 part every run of
@@ -1238,17 +1239,22 @@ def test_mixed_ragged_decode_engine_guard_is_current(monkeypatch):
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     recorded = _bg.MIXED_RAGGED_DECODE_FIXED_IN
     monkeypatch.setattr(_bg, "MIXED_RAGGED_DECODE_FIXED_IN", 0)  # lift the guard
-    g, pack, o, ref = _mixed_ragged_decode_graph()
+    g, pack, o, ref = _mixed_ragged_decode_graph(implementation, d=d)
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     guarded = set(_bg.MIXED_RAGGED_DECODE_WRONG_O_ENGINES[torch.cuda.get_device_capability()])
     wrong = {}  # plan name (engine and knobs) -> wrong sequences per run, for every guarded plan that builds
+    ran = set()  # engine ids of the plans that ran
     for index in [i for i, p in enumerate(g.plans) if int(p.engine_id) in guarded]:
         try:
             wrong[g.get_plan_name_at_index(index)] = _wrong_sequences(g, pack, o, ref, index, runs=40)
         except cudnn.cudnnGraphNotSupportedError:
             continue
+        ran.add(int(g.plans[index].engine_id))
+    # D64 fails on engine 3 only: when the backend offers it, the detector must have run it.
+    if any(int(p.engine_id) == 3 for p in g.plans):
+        assert 3 in ran, f"engine 3 is offered but no engine 3 plan ran (ran: {sorted(ran)})"
     if not wrong:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} builds none of the guarded engines for this graph")
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers none of the guarded engines {sorted(guarded)} for this graph")
     if recorded is None:
         right = [plan for plan, counts in wrong.items() if not any(counts)]
         assert not right, (
