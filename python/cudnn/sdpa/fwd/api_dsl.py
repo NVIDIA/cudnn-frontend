@@ -8936,7 +8936,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self._sm80_origin_geometry = None
         self._thd_origin_batch_strides = (None,) * 5
         self._sm80_extended_origins = False
-        self._thd_sink_stride = None
+        self._sm80_sink_stride = None
         self._sm80_kv_fp8 = 0
 
     # ------------------------------------------------------------------
@@ -8975,6 +8975,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 "SM80 paged KV requires per-request KV lengths",
             )
         self._not_implemented_error_if(self.gate_desc is not None, "epilogue gate fusion is served by the SM107 d256 SDPA engines only")
+        declared_sink_stride = getattr(self, "_sm80_sink_stride", None)
+        self._value_error_if(declared_sink_stride is not None and declared_sink_stride < 0, "SM80 sink head stride must be nonnegative")
         for desc in (self.q_desc, self.k_desc, self.v_desc, self.o_desc):
             self._value_error_if(
                 desc.ndim != 4,
@@ -9496,7 +9498,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         if sinks is not None:
             self._value_error_if(sinks.dtype != torch.float32 or sinks.device != device, "SM80 THD sinks must be float32 on Q's device")
             self._value_error_if(sinks.data_ptr() % 4 != 0, "SM80 THD sinks must be float32-aligned")
-            declared_stride = getattr(self, "_thd_sink_stride", None)
+            declared_stride = getattr(self, "_sm80_sink_stride", None)
             if declared_stride is not None:
                 sink_stride = declared_stride
             elif sinks.ndim == 1 and sinks.shape[0] == self.h_q:
