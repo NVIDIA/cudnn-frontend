@@ -384,7 +384,7 @@ class DenseScoreRecomputeSm90:
         mbar_KV1_ptr = storage.mbar_KV1.data_ptr()
         mbar_KVEmpty0_ptr = storage.mbar_KVEmpty0.data_ptr()
         mbar_KVEmpty1_ptr = storage.mbar_KVEmpty1.data_ptr()
-        if warp_idx == 0:
+        if tidx == 0:
             cute.arch.mbarrier_init(mbar_Q_ptr, 1)
             # Per-stage KV mbarriers; arrive_count=1 because the producer
             # is a single elected thread (warp 0 for stage 0, warp 1 for
