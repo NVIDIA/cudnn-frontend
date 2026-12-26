@@ -89,6 +89,8 @@ class CfgD256DecodeBI(CfgD256Decode):
     # slots of half a tile each, K into TMEM and V into the ring; O_SCALE: the host takes the graph's descale_v.
     DTYPE_KV: int = -1
     O_SCALE: int = 0
+    # FP8 K/V with FP32 per-(token, KV head) K / V scales (graph descale_k / descale_v), no per-tensor descale_v.
+    KV_SCALE_TH: int = 0
     CONVERT_WARPS: int = 0
     RAW_STAGES: int = 0
     # FP8 K/V over pages of 1 / 2 / 4 keys: warps after the converters that share the TMA warp's raw-slot copies.
@@ -180,8 +182,9 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
 
 def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
     fp8 = params.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)
-    if params.dtype_kv not in (-1, DTYPE_E4M3, DTYPE_E5M2) or (params.o_scale and not fp8) or getattr(params, "kv_scale_th", 0):
-        raise ValueError("swap-AB decode: K/V are half or per-tensor FP8 (E4M3 / E5M2); o_scale is FP8 K/V's descale_v")
+    th = bool(getattr(params, "kv_scale_th", 0))
+    if params.dtype_kv not in (-1, DTYPE_E4M3, DTYPE_E5M2) or (params.o_scale and not fp8) or (th and (not fp8 or params.o_scale)):
+        raise ValueError("swap-AB decode: K/V are half or FP8 (E4M3 / E5M2); o_scale is per-tensor FP8 K/V's descale_v, kv_scale_th per-key FP8 scales")
     if not params.batch_invariant:
         if params.key_mask:
             raise ValueError("swap-AB decode: key_mask is served by the batch-invariant class only")
@@ -210,6 +213,7 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
         fp8_fields = dict(
             DTYPE_KV=int(params.dtype_kv),
             O_SCALE=int(params.o_scale),
+            KV_SCALE_TH=int(th),
             CONVERT_WARPS=_BI_FP8_CONVERT_WARPS,
             RAW_STAGES=_BI_FP8_RAW_STAGES if params.decode_q_tile == 16 else _BI_FP8_RAW_STAGES_N32,
             STAGES_KV=_BI_FP8_STAGES,

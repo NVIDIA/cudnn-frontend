@@ -2116,12 +2116,17 @@ def test_fp8_kv_swap_declines_key_mask():
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103) or 256 not in FP8_KV_DIMS, reason="the swap-AB placement takes FP8 K/V at D256 on SM100 / SM103")
 @pytest.mark.parametrize("page", [1, 2, 4])
-def test_fp8_kv_d256_small_pages_keep_the_page16_rows(page):
-    """Per-tensor FP8 K/V at D256 over pools of 1, 2 and 4 keys per page (the swap-AB TMA warp copies each raw half slot
-    with cp.async) store the bytes the same rows store at page 16, with descales, under every offered plan (fused, one
-    chunk per CTA and the persistent walk) and CUDA graph replay, for decode and multi-token decode."""
+@pytest.mark.parametrize("kv", ["fp8_tensor", "fp8_token_head"])
+def test_fp8_kv_d256_small_pages_keep_the_page16_rows(kv, page):
+    """FP8 K/V at D256 with per-tensor descales or per-(token, KV head) scales over pools of 1, 2 and 4 keys per page (the
+    swap-AB TMA warp copies each raw half slot with cp.async) store the bytes the same rows store at page 16 under every
+    offered plan (fused, one chunk per CTA and the persistent walk) and CUDA graph replay, for decode and multi-token
+    decode."""
     dtype, d = torch.bfloat16, 256
-    reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn)
+    if kv == "fp8_token_head":
+        reqs, descale = _th_problem(d, lengths=_lengths_for(d)), {}
+    else:
+        reqs, descale = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn), {"descale": _DESCALE}
     n = reqs[0][0].shape[0]
     steps = {
         "decode": [(0, p, p + 1) for p in (0, 511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)],
@@ -2129,8 +2134,8 @@ def test_fp8_kv_d256_small_pages_keep_the_page16_rows(page):
     }
     splits = set()
     for phase, segments in steps.items():
-        reference = _dense(reqs, segments, d, dtype, page=16, descale=_DESCALE).launch()
-        small = _dense(reqs, segments, d, dtype, page=page, descale=_DESCALE)
+        reference = _dense(reqs, segments, d, dtype, page=16, **descale).launch()
+        small = _dense(reqs, segments, d, dtype, page=page, **descale)
         assert small.plans, f"{phase}: no plan at page {page}"
         for plan in small.plans:
             name = small.g.get_plan_name_at_index(plan)
@@ -2222,16 +2227,21 @@ def test_low_bit_kv_small_pages_off_sm100_get_no_plan(kv, page):
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103) or 256 not in FP8_KV_DIMS, reason="the swap-AB placement takes FP8 K/V at D256 on SM100 / SM103")
 @pytest.mark.parametrize("page", [16, 2])
-def test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile(page, monkeypatch):
+@pytest.mark.parametrize("kv", ["fp8_tensor", "fp8_token_head"])
+def test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile(kv, page, monkeypatch):
     """Four-token steps at a group of 8 (32 live rows per KV head) pack into the swap-AB placement's 32-row tile with FP8
-    K/V at D256, over TMA-loaded pages and pages the TMA warp copies; every offered plan (fused, one chunk per CTA and the
-    persistent walk, packed or not) stores the dense prefill's rows bit for bit."""
+    K/V at D256 (per-tensor descales or per-(token, KV head) scales), over TMA-loaded pages and pages the TMA warp copies;
+    every offered plan (fused, one chunk per CTA and the persistent walk, packed or not) stores the dense prefill's rows
+    bit for bit."""
     monkeypatch.setitem(globals(), "H_Q", 16)
     dtype, d = torch.bfloat16, 256
-    reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn)
+    if kv == "fp8_token_head":
+        reqs, descale = _th_problem(d, lengths=_lengths_for(d)), {}
+    else:
+        reqs, descale = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn), {"descale": _DESCALE}
     n = reqs[0][0].shape[0]
-    reference = _dense(reqs, _full(reqs), d, dtype, page=64, descale=_DESCALE).launch()
-    run = _dense(reqs, [(0, n - 4, n), (1, 513, 517), (2, 60, 64)], d, dtype, page=page, descale=_DESCALE)
+    reference = _dense(reqs, _full(reqs), d, dtype, page=64, **descale).launch()
+    run = _dense(reqs, [(0, n - 4, n), (1, 513, 517), (2, 60, 64)], d, dtype, page=page, **descale)
     wide = set()
     for plan in run.plans:
         name = run.g.get_plan_name_at_index(plan)

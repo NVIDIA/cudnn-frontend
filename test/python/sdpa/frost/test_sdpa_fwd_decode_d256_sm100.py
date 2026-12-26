@@ -842,7 +842,8 @@ def test_decode_prefill_backstop_rejects_decode_record():
         dict(decode_q_tile=16, seq_kv_lens_present=True, dtype_kv=0),
         dict(bi, decode_head_dim=128, dtype_kv=0),
         dict(bi, key_mask=1, dtype_kv=1),
-        dict(bi, dtype_kv=0, kv_scale_th=1),
+        dict(bi, dtype_kv=0, kv_scale_th=1, o_scale=1),
+        dict(bi, kv_scale_th=1),
         dict(bi, dtype_kv=4),
         dict(bi, o_scale=1),
     ):
@@ -850,6 +851,8 @@ def test_decode_prefill_backstop_rejects_decode_record():
             make_cfg_d256_decode(TemplateParamsDecode(**bad))
     fp8, _ = make_cfg_d256_decode(TemplateParamsDecode(**bi, dtype_kv=1, o_scale=1))
     assert (fp8.DTYPE_KV, fp8.CONVERT_WARPS, fp8.RAW_STAGES, fp8.STAGES_KV, fp8.TOTAL_WARPS, fp8.O_SCALE) == (1, 4, 5, 2, 10, 1)
+    th, _ = make_cfg_d256_decode(TemplateParamsDecode(**bi, dtype_kv=0, kv_scale_th=1))
+    assert (th.DTYPE_KV, th.KV_SCALE_TH, th.O_SCALE) == (0, 1, 0)
     # Pages below 8 keys: the TMA warp's three copy warps fill the raw slots. The 32-row tile (FP8 only, 16 live columns
     # per softmax group) keeps four raw slots.
     small, _ = make_cfg_d256_decode(TemplateParamsDecode(**dict(bi, page_size=4), dtype_kv=0))
