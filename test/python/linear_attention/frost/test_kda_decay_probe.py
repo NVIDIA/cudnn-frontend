@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from cudnn.linear_attention.frost.kernel import kda_chain_forward_f16, kda_summary_f16
+from determinism_utils import assert_bitwise, snapshot
 from linear_attention.test_la import frost_la_unavailable
 
 pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
@@ -141,12 +142,18 @@ def test_cross_channel_history_at_piece_boundary(dim, graph, sm100_plans):
         assert sm100_plans == [True]
         with torch.cuda.graph(graph, stream=stream):
             out, state = kimi_delta_attention(q, k, v, gate, beta, cu, **options)
-        for keep in (True, False, True):
+        first = {}
+        for keep in (True, False, True, False):
             gate.fill_(20)
             if keep:
                 gate[:256, 0, 0] = -20
                 gate[256:, 0, 1] = -20
             graph.replay()
+            result = {"out": out, "final_state": state}
+            if keep in first:
+                assert_bitwise(result, first[keep], f"keep={keep}")
+            else:
+                first[keep] = snapshot(result)
             # beta=.5 writes the impulse; the mixing token moves -.5/4 of it
             # into channel 1. Every token on this path then has near-unit decay.
             want = -0.0625 if keep else 0.0
