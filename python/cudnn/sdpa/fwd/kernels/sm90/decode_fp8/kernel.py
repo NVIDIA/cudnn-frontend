@@ -83,6 +83,16 @@ def kv_tile_range(kv_len, split, n_split, first=None, end=None):
     return t0, t1
 
 
+def tile_needs_mask(base, lim_lo, start_hi, windowed):
+    """Whether some column's bounds cut the 128-key tile at ``base``: the tile reaches past the smallest causal limit
+    ``lim_lo``, or (windowed) starts before the largest window start ``start_hi``. Compares ``lim_lo - base``, not
+    ``base + 128``, which wraps in Int32 on the last tile of a paged capacity (``2^31 - page``)."""
+    edge = lim_lo - base < KT
+    if cutlass.const_expr(windowed):
+        edge = edge | (base < start_hi)
+    return edge
+
+
 def window_tiles(kv_len, q_len, first_tok, last_tok, window_left, top_left):
     """A windowed chunk's first visible key and its tiles ``[first, end)``: from token ``first_tok``'s window start to token
     ``last_tok``'s diagonal, clamped to ``kv_len``.
@@ -565,10 +575,7 @@ class SM90DecodeFp8:
             kst.advance()
             par = (t - t0) % 2
             base = t * KT
-            edge = base + KT > lim_lo
-            if cutlass.const_expr(windowed):
-                edge = edge | (base < start_hi)
-            if edge:
+            if tile_needs_mask(base, lim_lo, start_hi, windowed):
                 for j in cutlass.range_constexpr(ncols):
                     bound = limit[j] - base
                     low = start[j] - base
@@ -837,10 +844,7 @@ class SM90DecodeFp8:
             kst.advance()
             par = (t - t0) % 2
             base = t * KT
-            edge = base + KT > lim_lo
-            if cutlass.const_expr(windowed):
-                edge = edge | (base < start_hi)
-            if edge:
+            if tile_needs_mask(base, lim_lo, start_hi, windowed):
                 for j in cutlass.range_constexpr(ncols):
                     bound = limit[j] - base
                     low = start[j] - base

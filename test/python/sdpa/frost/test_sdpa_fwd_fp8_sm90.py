@@ -539,6 +539,7 @@ def _window(mask, left):
         (6, (24, 2), "bottom_right", 2, 100),
         (4, (64, 8), "bottom_right", 1, 40),
         (8, (64, 8), "bottom_right", 3, 150),
+        (8, (32, 2), "bottom_right", 2, 120),
     ],
 )
 def test_sm90_fp8_decode_window_matches_reference(sq, heads, mask, split_kv, left):
@@ -803,6 +804,30 @@ def test_sm90_fp8_decode_window_tile_range_at_the_int32_capacity(n_split, tokens
     ranges = [tuple(int(t) for t in kv_tile_range(kv_len, cutlass.Int32(s), n_split, first, end)) for s in range(n_split)]
     walked = sorted(t for t0, t1 in ranges for t in range(t0, t1))
     assert walked == [2**24 - 1], ranges
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [8, 16, 32, 64, 128])
+def test_sm90_fp8_decode_tile_mask_at_the_int32_capacity(page):
+    """At a paged capacity of 2^31 - page keys, one bottom-right query under a 127-key window keeps exactly 128 keys across
+    the tiles it walks: the consumers' mask predicate still cuts the last tile (zero-filled keys past the end stay out of
+    the softmax sum), and a causal walk without a window masks a partial last tile too."""
+    import cutlass
+    from cudnn.sdpa.fwd.kernels.sm90.decode_fp8.kernel import tile_needs_mask, window_tiles
+
+    kv, left = 2**31 - page, 127
+    limit, start = kv, kv - 1 - left
+    _, first, end = (int(t) for t in window_tiles(cutlass.Int32(kv), cutlass.Int32(1), 0, 0, left, False))
+    kept = 0
+    for t in range(first, end):
+        base = t * 128
+        if tile_needs_mask(cutlass.Int32(base), cutlass.Int32(limit), cutlass.Int32(start), True):
+            kept += sum(start <= base + i < limit for i in range(128))
+        else:
+            kept += 128
+    assert kept == left + 1, (page, first, end, kept)
+    last = (kv - 1) // 128 * 128
+    assert bool(tile_needs_mask(cutlass.Int32(last), cutlass.Int32(kv), cutlass.Int32(0), False)) == (kv % 128 != 0)
 
 
 @pytest.mark.L0
