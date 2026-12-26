@@ -3696,7 +3696,8 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
     width per cluster (the count the model's constants were fitted with);
     ``physical=True`` counts every CTA the cluster launches (D512: 4 for 2)."""
     if caps.implementation == _sm90_decode_fp8.NAME:
-        # One CTA per (row chunk, KV head, batch), split or not; a chunk's rows span at most this many tokens.
+        # One CTA per (row chunk, KV head, batch), split or not; a chunk's rows span at most this many tokens, and a window
+        # clips its walk from the first token's window start to the last token's diagonal.
         chunks, rows = _sm90_decode_fp8.row_chunks(facts.h_q, facts.h_kv, facts.s_q)
         tokens = min(facts.s_q, (rows - 1) // (facts.h_q // facts.h_kv) + 1)
         return _SplitKvLaunch(chunks, facts.h_kv, _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128), 1)
@@ -3739,9 +3740,6 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
         kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)
     elif caps.sm_lo == 107 and facts.is_fp8 and not facts.is_mxfp8 and _selected_d_shape(caps, facts) in ((192, 128), (256, 256), (512, 512)):
         # The Rubin per-tensor FP8 D192 / D256 / D512 bodies clip their KV walk to the window too.
-        kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)
-    elif caps.implementation == "sdpa_fwd_sm90_decode_fp8":
-        # The FP8 decode body walks a row chunk's window, its first token's window start to its last token's diagonal.
         kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)
     elif caps.sm_lo == 90 and caps.sm_hi == 90 and pack_g > 1 and (tile_m or 64) % pack_g:
         # The three-WG body clips its KV walk to the window too; its whole-group launches price the clipped range.
