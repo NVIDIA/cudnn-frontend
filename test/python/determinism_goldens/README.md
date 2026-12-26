@@ -4,6 +4,30 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 / SM103 D256 batch-invariant lookahead: low-bit K/V over pages copied with `cp.async` (2026-12-26 PT)
+
+Engine 20574 (`sdpa_fwd_sm100_bi_lookahead`) now serves FP8 K/V over pages of 1 key and NVFP4 K/V over pages of 1 or 2
+keys, whose TMA boxes would span fewer than 128 bytes: the load warp copies those raw tiles with 16-byte `cp.async`,
+zero for a key outside the walk. Forward only. Raw-byte checks in `sdpa/frost/test_sdpa_fwd_bi.py`:
+
+- `test_low_bit_kv_d256_small_pages_keep_the_page16_rows`: the chunked-prefill step (lookahead) now runs at every page,
+  FP8 page 1 and NVFP4 pages 1 and 2 included, and stores page 16's rows under every plan.
+- `test_low_bit_kv_d256_copied_pages_skip_pages_before_the_window` (new): FP8 (per-tensor and per-(token, KV head)) at
+  page 1 and NVFP4 at pages 1 and 2, a left window over NaN-poisoned pages before it; chunked prefill on the lookahead
+  pair, the other phases on swap-AB, rows equal under every plan.
+- `test_small_pages_skip_pages_before_the_window_sweep` adds a D256 chunked-prefill step on SM100 / SM103.
+
+RED checks: without the swizzle XOR the page-16 test fails at FP8 page 1 and NVFP4 page 2; without the zero-fill the
+window test fails for both FP8 forms (NVFP4 cannot show it: e2m1 has no NaN, and a dead key's staged block scale is 0).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (cc 10.0, 148 SMs) | cuDNN 9.30.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 6 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1693 passed, 37 skipped |
+| same | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k` the three tests above at D256 | 16 passed |
+| GB300 (SM103, 152 SMs), develop before this change | same | `pytest -n 6 -m L0 sdpa/frost/test_sdpa_fwd_bi.py` | 294 passed, 38 skipped |
+
+Not covered: the new pages on SM103 (CI lane), B300.
+
 ### SM107 D64/D128 swap-AB decode, engine 20588 (2026-12-26 PT)
 
 `sdpa_fwd_sm107_shared_swap_ab` runs Rubin half D64/D128 single-token decode on the SM100 swap-AB body's 128-wide
@@ -763,6 +787,24 @@ recorded 148-SM unit bounds, at the plan's own split.
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
 | SM100, 148 SMs (compute capability 10.0) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 8 "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py` | 9 D128 swap-AB device cells and 4 D128 swap-AB CPU cells passed, among 259 cells of the two files (2,368 passed, 9 skipped with the related decode suites) |
+
+### SM100 swap-AB in-launch reduction past 8 chunks (2026-12-23 PT)
+
+`CLUSTER_K_REDUCE=1` on the SM100 swap-AB decode tile now takes 2 to 16 chunks: past 8 the chunks of one unit form a
+non-portable cluster (up to 16 blocks) and fold with the separate pass's 16-split group. `sdpa/frost/sdpa_decode_cluster_reduce_sm100.py`
+(through `test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce`) adds cells to the D256 and D128 groups above: forward only,
+graph API, pinned engine and knob record, both forms against the float64 reference and byte for byte.
+
+| Group | Cells | What varies |
+| --- | --- | --- |
+| D256 numerics and two-form bytes | 3 | splits 12 and 16; 1 and 2 query tokens, causal; 3,072- and 4,096-key declarations; live lengths 0, 1, 129, 1,000, 1,027, 2,047 and 4,096 |
+| D128 swap-AB numerics and two-form bytes | 3 | splits 9, 12 and 16; head ratios 16/1 (sixteen live columns), 16/2 and 32/8; FP16 and BF16; live lengths 0, 1, 129, 1,000, 1,500, 1,777, 2,304, 3,072 and 4,096 |
+| D128 swap-AB element budget | 1 | 128 users x 16/2 heads at 2, 4, 8 and 16 chunks, full caches of 2,048 keys (4,096 at 16 chunks): 1,048,576 BF16 O elements |
+| D128 swap-AB batch invariance and replay | 1 | at 16 chunks, as the 2- and 8-chunk cells |
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100, 148 SMs (compute capability 10.0) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 6 "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_fwd_decode_live_columns_sm100.py` | 864 passed, 5 skipped |
 
 ### GDP `open_chunk` slots (2026-12-11)
 
@@ -2263,7 +2305,9 @@ Replay runs GQA 4 with two tokens per sequence under bottom-right causal, unspli
 over a workspace pre-filled with 0xA5. Batch invariance places one sequence alone and first, middle and last in a larger
 batch, unsplit over dense K/V and at four splits over pages of 32 tokens. The batched copies rewrite the pool pages through
 the table. Two row chunks (G10 over eight tokens, 80 rows per KV head) replay at two splits with E4M3 O and stay batch
-invariant at two splits over pages of 16 (2026-12-26 PT, same part and stack). The paged reference tests also replay the same
+invariant at two splits over pages of 16 (2026-12-26 PT, same part and stack). A sliding window on the bottom-right causal diagonal
+(300 keys, GQA 4 over two tokens) replays at three splits with E4M3 O, and a 200-key window stays batch invariant at three
+splits over pages of 16 (2026-12-26 PT, same part and stack). The paged reference tests also replay the same
 bytes at pages of 16, 64 and 256 with ragged Q / KV lengths. A
 warm-stress check (64 sequences, 4096 keys, unsplit and two splits) matched the cold launch on every warm launch. The tests
 assert bytes directly and record no goldens.

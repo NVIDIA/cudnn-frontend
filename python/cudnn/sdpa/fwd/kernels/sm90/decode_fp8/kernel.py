@@ -14,7 +14,8 @@ split into equal chunks of ``N`` rows (chunk ``c`` holds rows ``[c N, c N + N)``
 - WG2: O^T += V^T P^T (M = head dim), rescaled per column; the epilogue.
 
 Contract: dense K/V ``(B, H_kv, S_kv, D)`` or paged pools ``(pages, H_kv, page, D)`` with a ``(B, max_pages)`` table;
-optional per-batch Q / KV lengths; causal, aligned bottom-right or top-left; ``SPLIT_KV`` splits write FP32 partials normalized by their
+optional per-batch Q / KV lengths; causal, aligned bottom-right or top-left, optionally with a sliding window (a row sees keys
+``[diagonal - window_left, diagonal]``; a chunk walks only the tiles its rows can see); ``SPLIT_KV`` splits write FP32 partials normalized by their
 own sum, before the O gain and scale_o, plus the shared split combine's raw-max Stats slab (``RAW_STATS_PLANES``): the raw score
 maximum, the base-2 log-sum (-inf and 0 when empty, padded query rows included), the base-2 score scale and the O gain
 (descale_v * descale_s * scale_s). The combine applies the gain to the folded row, takes Amax_O, applies scale_o and casts to O. Unsplit, O = PV / l * descale_v * descale_s * scale_s, Amax_O over
@@ -67,21 +68,42 @@ LN_2 = 0.6931471805599453
 FLT_MIN = 1.1754943508222875e-38
 
 
-def kv_tile_range(kv_len, split, n_split):
-    """Split ``split``'s 128-key tiles ``[t0, t1)`` of a ``kv_len``-key sequence; empty when ``t0 >= t1``.
+def kv_tile_range(kv_len, split, n_split, first=None, end=None):
+    """Split ``split``'s 128-key tiles ``[t0, t1)`` of a ``kv_len``-key sequence, or of its tiles ``[first, end)``; empty when
+    ``t0 >= t1``.
 
     The tile count rounds up in 64 bits: a paged capacity reaches ``2^31 - page``, past which Int32 ``kv_len + 127`` wraps."""
     n_tiles = cutlass.Int32((cutlass.Int64(kv_len) + (KT - 1)) // KT)
-    per = (n_tiles + n_split - 1) // n_split
-    t0 = cutlass.min(split * per, n_tiles)
+    if end is not None:
+        n_tiles = cutlass.min(n_tiles, end)
+    lo = 0 if first is None else cutlass.min(first, n_tiles)
+    per = (n_tiles - lo + n_split - 1) // n_split
+    t0 = cutlass.min(lo + split * per, n_tiles)
     t1 = cutlass.min(n_tiles, t0 + per)
     return t0, t1
+
+
+def window_tiles(kv_len, q_len, first_tok, last_tok, window_left, top_left):
+    """A windowed chunk's first visible key and its tiles ``[first, end)``: from token ``first_tok``'s window start to token
+    ``last_tok``'s diagonal, clamped to ``kv_len``.
+
+    The bounds are computed in 64 bits and narrowed after the clamp: near the paged capacity ``2^31 - page`` a diagonal plus
+    127 wraps in Int32."""
+    shift = cutlass.Int64(0)
+    if cutlass.const_expr(not top_left):
+        shift = cutlass.Int64(kv_len) - cutlass.Int64(q_len)
+    kv = cutlass.Int64(kv_len)
+    lo_key = cutlass.min(cutlass.max(cutlass.Int64(first_tok) + shift - window_left, 0), kv)
+    hi_key = cutlass.min(cutlass.max(cutlass.Int64(last_tok) + shift + 1, 0), kv)
+    return cutlass.Int32(lo_key), cutlass.Int32(lo_key // KT), cutlass.Int32((hi_key + (KT - 1)) // KT)
 
 
 class SM90DecodeFp8:
     """The decode body for one declared problem; see the module docstring."""
 
-    def __init__(self, problem, *, page_size, split_kv, causal, seq_q_lens_present, seq_kv_lens_present, has_lse, stats_log2, has_amax, top_left=False):
+    def __init__(
+        self, problem, *, page_size, split_kv, causal, seq_q_lens_present, seq_kv_lens_present, has_lse, stats_log2, has_amax, top_left=False, window_left=None
+    ):
         self.b, self.h_q, self.h_kv, self.s_q, self.s_kv = problem
         self.G = self.h_q // self.h_kv
         if self.G * self.s_q > _template_contract.MAX_QUERY_ROWS:
@@ -94,6 +116,10 @@ class SM90DecodeFp8:
         self.split_kv = split_kv
         self.causal = causal
         self.top_left = causal and top_left
+        # A sliding window on the causal diagonal: a row sees keys [diagonal - window_left, diagonal].
+        if window_left is not None and not causal:
+            raise ValueError("sdpa_fwd_sm90_decode_fp8: a sliding window needs the causal right bound")
+        self.window_left = window_left
         self.q_lens_present = seq_q_lens_present
         self.kv_lens_present = seq_kv_lens_present
         # The prepared host binds the Stats view when this is set: the caller's Stats, or a split's LSE partials.
@@ -297,7 +323,13 @@ class SM90DecodeFp8:
         kv_len = cutlass.Int32(self.s_kv)
         if cutlass.const_expr(self.kv_lens_present):
             kv_len = cutlass.min(cutlass.Int32(seq_kv_lens[b]), kv_len)
-        t0, t1 = kv_tile_range(kv_len, split, self.split_kv)
+        first, end = None, None
+        lo_key = cutlass.Int32(0)
+        if cutlass.const_expr(self.window_left is not None):
+            # Only the tiles from the chunk's first token's window start to its last token's diagonal hold a visible key.
+            last_tok = (cutlass.min(row0 + N, G * self.s_q) - 1) // G
+            lo_key, first, end = window_tiles(kv_len, q_len, row0 // G, last_tok, self.window_left, self.top_left)
+        t0, t1 = kv_tile_range(kv_len, split, self.split_kv, first, end)
         # A runtime descale product can underflow to zero, and (-inf) * 0 would turn the empty running maximum and masked
         # keys into NaN; the smallest normal scale gives the same weights and keeps them at zero. A NaN descale fails the
         # comparison and is not clamped.
@@ -313,7 +345,7 @@ class SM90DecodeFp8:
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.mbarrier_arrive(qbar.get_barrier(0))
             else:
-                self.transpose_v(smem, vrpipe, vpipe, warp - 2, t0, t1, kv_len)
+                self.transpose_v(smem, vrpipe, vpipe, warp - 2, t0, t1, kv_len, lo_key)
         elif warp < 8:
             cute.arch.setmaxregister_increase(232)
             qbar.wait(0, 0)
@@ -415,9 +447,10 @@ class SM90DecodeFp8:
         return page_k, page_v
 
     @cute.jit
-    def transpose_v(self, smem, vrpipe, vpipe, part, t0, t1, kv_len):
-        """Warps 2 and 3: V^T of each raw tile, head columns [64 part, 64 part + 64); rows past the KV length are
-        zeroed first, so a NaN byte there cannot reach P V."""
+    def transpose_v(self, smem, vrpipe, vpipe, part, t0, t1, kv_len, lo_key):
+        """Warps 2 and 3: V^T of each raw tile, head columns [64 part, 64 part + 64); rows past the KV length, and under a
+        window the rows before ``lo_key`` (the chunk's first visible key, left of every row's window), are zeroed first, so
+        a NaN byte there (a recycled page) cannot reach P V as 0 x NaN."""
         lane = cute.arch.lane_idx()
         lane_parts = [fp8_transpose_lane(part * 64 + 32 * blk, lane, KT * 128) for blk in range(2)]
         rst = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stages)
@@ -434,6 +467,14 @@ class SM90DecodeFp8:
                     c = part * 4 + idx % 4
                     cute.make_tensor(raw + r * 128 + ((c ^ (r % 8)) * 16), cute.make_layout(16)).fill(0)
                 cute.arch.sync_warp()
+            if cutlass.const_expr(self.window_left is not None):
+                dead = cutlass.min(lo_key - t * KT, KT)
+                if dead > 0:
+                    for idx in cutlass.range(lane, dead * 4, 32, unroll=1):
+                        r = idx // 4
+                        c = part * 4 + idx % 4
+                        cute.make_tensor(raw + r * 128 + ((c ^ (r % 8)) * 16), cute.make_layout(16)).fill(0)
+                    cute.arch.sync_warp()
             src = cutlass.Int32(raw.toint())
             dst = cutlass.Int32((smem.v.data_ptr() + hst.index * (KT * D)).toint())
             for blk in cutlass.range_constexpr(2):
@@ -465,19 +506,25 @@ class SM90DecodeFp8:
         nkeys = cute.size(s_mn, mode=[0])
         mx = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Float32)
         den = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Float32)
-        # Each column's visible keys end at the KV length or, under causal, at its token's diagonal.
+        # Each column's visible keys end at the KV length or, under causal, at its token's diagonal; a window starts them at
+        # the diagonal minus window_left.
+        windowed = cutlass.const_expr(self.window_left is not None)
         limit = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Int32)
+        start = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Int32)
         for j in cutlass.range_constexpr(ncols):
             mx[j] = -cutlass.Float32.inf
             den[j] = 0.0
             limit[j] = kv_len
+            start[j] = 0
             if cutlass.const_expr(self.causal):
                 tok = (row0 + c_mn[0, j][1]) // G
                 if tok < q_len:
-                    if cutlass.const_expr(self.top_left):
-                        limit[j] = cutlass.min(kv_len, tok + 1)
-                    else:
-                        limit[j] = cutlass.min(kv_len, kv_len - q_len + tok + 1)
+                    diag = tok
+                    if cutlass.const_expr(not self.top_left):
+                        diag = kv_len - q_len + tok
+                    limit[j] = cutlass.min(kv_len, diag + 1)
+                    if cutlass.const_expr(windowed):
+                        start[j] = diag - self.window_left
         kst = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stages)
         pst = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.pstages)
         for t in cutlass.range(t0, t1, unroll=1):
@@ -495,9 +542,13 @@ class SM90DecodeFp8:
             base = t * KT
             for j in cutlass.range_constexpr(ncols):
                 bound = limit[j] - base
+                low = start[j] - base
                 m = -cutlass.Float32.inf
                 for i in cutlass.range_constexpr(nkeys):
-                    if c_mn[i, j][0] >= bound:
+                    if cutlass.const_expr(windowed):
+                        if (c_mn[i, j][0] >= bound) | (c_mn[i, j][0] < low):
+                            s_mn[i, j] = -cutlass.Float32.inf
+                    elif c_mn[i, j][0] >= bound:
                         s_mn[i, j] = -cutlass.Float32.inf
                     m = cute.arch.fmax(m, s_mn[i, j])
                 for off in cutlass.range_constexpr(3):
@@ -686,6 +737,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         split_kv=PARAMS.split_kv,
         causal=PARAMS.causal,
         top_left=PARAMS.bottom_right is False,
+        window_left=PARAMS.window_left,
         seq_q_lens_present=PARAMS.seq_q_lens_present,
         seq_kv_lens_present=PARAMS.seq_kv_lens_present,
         has_lse=PARAMS.has_lse,
