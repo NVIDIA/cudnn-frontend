@@ -8520,13 +8520,19 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         device-side quantity (issue #552), a CTA with nothing left to claim just
         retires, and one with more work loops. So over-launching is harmless and
         under-launching only costs parallelism. One CTA per SM matches the
-        kernel's ``min_blocks_per_mp``.
+        kernel's ``min_blocks_per_mp``. A scoped graph ``sm_count`` budget caps
+        the grid even when ``FROST_THD_CTAS`` or ``FROST_THD_CTAS_PER_SM`` is set.
         """
+        from cudnn.frost.device import build_scope_sm_budget
+
         forced = int(os.environ.get("FROST_THD_CTAS", "0"))
         if forced > 0:
-            return forced
-        per_sm = int(os.environ.get("FROST_THD_CTAS_PER_SM", "1"))
-        return max(1, _device_sm_count(device) * max(1, per_sm))
+            ctas = forced
+        else:
+            per_sm = int(os.environ.get("FROST_THD_CTAS_PER_SM", "1"))
+            ctas = max(1, _device_sm_count(device) * max(1, per_sm))
+        budget = build_scope_sm_budget()
+        return min(ctas, budget) if budget is not None else ctas
 
     def _can_prepare_layout(self):
         operands = (self.q_desc,) + (() if self.paged else (self.k_desc, self.v_desc)) + (() if self.split_kv > 1 else (self.o_desc,))

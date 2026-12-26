@@ -95,6 +95,29 @@ def build_scope_partition(device: int):
     return partition if partition is not None and partition.device == int(device) else None
 
 
+# The graph-level sm_count carve-out (cudnn._pygraph.pygraph(sm_count=T)), scoped
+# in by build_sm_budget(). multiprocessor_count clamps to min(base, budget).
+_build_sm_budget: contextvars.ContextVar = contextvars.ContextVar("cudnn_frost_build_sm_budget", default=None)
+
+
+@contextlib.contextmanager
+def build_sm_budget(sm_count):
+    """Scope a frost build to at most ``sm_count`` SMs; ``None`` or non-positive is no scope."""
+    if sm_count is None or int(sm_count) <= 0:
+        yield
+        return
+    token = _build_sm_budget.set(int(sm_count))
+    try:
+        yield
+    finally:
+        _build_sm_budget.reset(token)
+
+
+def build_scope_sm_budget() -> int | None:
+    """The positive SM budget a surrounding ``build_sm_budget()`` scoped, else ``None``."""
+    return _build_sm_budget.get()
+
+
 def ambient_device() -> int:
     """The live CUDA device, IGNORING any ``build_device()`` scope — the device
     cuDNN's backend and cutedsl's compile-target auto-detect actually see.
@@ -209,9 +232,12 @@ def compute_capability(device: int) -> tuple[int, int]:
 
 
 def multiprocessor_count(device: int) -> int:
-    """SMs a frost plan on ``device`` may use: the scoped green-context partition's, else the device's."""
+    """SMs a frost plan on ``device`` may use: the scoped green-context partition's, else the device's,
+    clamped by any scoped graph ``sm_count`` budget."""
     partition = build_scope_partition(device)
-    return partition.sm_count if partition is not None else device_info(device).sm_count
+    base = partition.sm_count if partition is not None else device_info(device).sm_count
+    budget = _build_sm_budget.get()
+    return min(base, budget) if budget is not None else base
 
 
 def shared_memory_per_block_optin(device: int) -> int:
