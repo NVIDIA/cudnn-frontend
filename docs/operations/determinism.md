@@ -1297,6 +1297,9 @@ for replay, batch-invariance, and stress-test results.
   into `sm_scale`, a launch argument, so they do not change the plan.
   The Hopper FP8 path uses FP32 token/head scales. Indexer forward returns
   FP32 scores; the Hopper FP8 path also returns FP32 LSE.
+- The SM90 FP8 indexer checks include H64 scores and LSE across full and
+  partial tiles. Each valid score has a single writer after the lane reduction.
+  Masked entries in the dense score buffer retain negative infinity.
 - SM90 combined Indexer Forward + Top-K requires packed THD, ratio 4, head
   dimension 128, 64 query heads per single KV head, and `deterministic=True`
   for the documented tie policy. Its indices, logits, optional selected-logit

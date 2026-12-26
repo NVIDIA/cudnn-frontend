@@ -4,6 +4,7 @@
 """Check warp-role shared-memory publication in the SM90 indexer forward."""
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -120,3 +121,51 @@ def test_indexer_forward_sm90_fp8_k_scale_reuse(heads):
     )
     torch.testing.assert_close(result["scores"], expected, atol=3e-3, rtol=3e-3)
     torch.testing.assert_close(result["lse"], torch.logsumexp(expected, dim=-1), atol=5e-3, rtol=5e-3)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("seq_q,seq_k,offset", [(256, 128, 0), (259, 129, 258)], ids=["even", "tail"])
+def test_sm90_fp8_qh64_score_and_lse(seq_q, seq_k, offset, monkeypatch, tmp_path):
+    """Exercise unchecked and checked H64 stores across both full and masked tiles."""
+    from cudnn import DSA
+    from cudnn.deepseek_sparse_attention.indexer_forward import _interface_sm90 as sm90
+    from deepseek_sparse_attention.cutedsl.dsa_utils import _require_sm90
+
+    _require_sm90()
+    cache = {}
+    options = sm90.compile_options
+    monkeypatch.setattr(sm90, "_compile_cache", cache)
+    monkeypatch.setattr(sm90, "compile_options", lambda **kw: options(f'--keep-ptx --dump-dir="{tmp_path}"', **kw))
+
+    # Exact dot products. The 128 features and 64 heads cancel the weight,
+    # leaving a distinct score per key. Prefixes include every length from 0 to 64.
+    q = torch.ones((1, seq_q, 64, 128), device="cuda").to(torch.float8_e4m3fn)
+    k = torch.ones((1, seq_k, 1, 128), device="cuda").to(torch.float8_e4m3fn)
+    w = torch.full(q.shape[:-1], 1 / (64 * 128), device="cuda", dtype=torch.bfloat16)
+    rows = torch.arange(seq_q, device="cuda")
+    cols = torch.arange(seq_k, device="cuda")
+    scales = (cols.float() + 1) / 128
+    result = DSA.indexer_forward_wrapper(
+        q,
+        k,
+        w,
+        ratio=4,
+        qhead_per_kv_head=64,
+        precision="fp8",
+        q_scale=torch.ones_like(w, dtype=torch.float32),
+        k_scale=scales.view(1, seq_k, 1),
+        q_causal_offsets=torch.tensor([offset], dtype=torch.int32, device="cuda"),
+        return_lse=True,
+    )
+    visible = cols[None, :] < ((rows[:, None] + offset + 1) // 4)
+    expected = torch.where(visible, scales[None, :], -torch.inf).unsqueeze(0)
+    torch.testing.assert_close(result["scores"], expected, atol=0, rtol=0)
+    torch.testing.assert_close(result["lse"], torch.logsumexp(expected, dim=-1), atol=5e-5, rtol=5e-5)
+
+    # Check the unaligned 128-thread barrier used by each LSE group.
+    # The compiler can pass the barrier ID as an immediate or a register.
+    (kernel,) = cache.values()
+    ptx = kernel.__ptx__.split(".visible .entry", 1)[1]
+    args = r"\s+(?:1[01]|%r\d+),\s*128\s*;"
+    assert re.search(r"barrier(?:\.cta)?\.sync" + args, ptx)
+    assert not re.search(r"(?:bar\.sync|barrier(?:\.cta)?\.sync\.aligned)" + args, ptx)
