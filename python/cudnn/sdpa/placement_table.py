@@ -52,7 +52,18 @@ SM120_PAGED_BODY_MAX_S_Q = 16  # sdpa_fwd_prefill_sm120 paged d128 up to this s_
 SM120_DENSE_Q_PLAN_HEADS = ((64, 64), (128, 128))
 SM120_DENSE_Q_PLAN_PAGES = (16, 32, 64)
 SM120_DENSE_Q_PLAN_KV = (1024, 65536)
-SM120_DENSE_Q_PLAN_SMS = (188,)
+SM120_DENSE_Q_PLAN_SMS = (188, 170)
+# Parts other than the one the studies ran on admit only the (dtype, head dim, group) classes their transfer check passed;
+# `_sm120_dense_q_plan` is None for the rest. 170 SMs: sm120_dense_q_plan_5090_20261225 (bf16 D128 `gqa_m128ps` and D64
+# `mha_m64` failed its holdout; f16 D64 `*_m64*` was not reached).
+SM120_DENSE_Q_PLAN_PART_CLASSES = {
+    170: frozenset(
+        {("bf16", 64, g) for g in ("gqa_m64", "gqa_m64p", "gqa_m128", "gqa_m128p", "gqa_m128ps", "mha_m128")}
+        | {("bf16", 128, "gqa_m128")}
+        | {("f16", 64, g) for g in ("gqa_m128", "gqa_m128p", "gqa_m128ps", "mha_m128")}
+        | {("f16", 128, g) for g in ("gqa_m128", "gqa_m128ps")}
+    )
+}
 SM100_WINDOW_PREFILL_MIN_S_Q = 256  # the smallest S_q the SM100 windowed packing studies timed (sm100_d192x128_swa_sink_pack_20261118)
 SM100_WINDOW_LONG_CACHE_MIN_S_KV = 1 << 16  # dense d192 x 128 windowed packed prefill from this KV length keys `gqa_long_cache`
 """Rows whose deterministic graphs are classes of their own (phase ``<phase>_det``): the row's deterministic body is a different kernel
@@ -307,7 +318,10 @@ def _sm120_dense_q_plan(row: str, facts) -> Optional[str]:
         return None
     if facts.d_qk == 128 and facts.s_q < SM120_PAGED_DENSE_Q_D128_MIN_S_Q and launch.split_kv == 1:
         return None  # shorter D128 queries trail on every unsplit plan (the hand rule's floor)
-    return f"m{launch.tile_m}" + ("p" if launch.pack_g > 1 else "") + ("s" if launch.split_kv > 1 else "")
+    plan = f"m{launch.tile_m}" + ("p" if launch.pack_g > 1 else "") + ("s" if launch.split_kv > 1 else "")
+    admitted = SM120_DENSE_Q_PLAN_PART_CLASSES.get(facts.device_sm_count)
+    group = ("mha_" if facts.h_q == facts.h_kv else "gqa_") + plan
+    return plan if admitted is None or (_dtype_name(facts.dtype), facts.d_qk, group) in admitted else None
 
 
 def sm120_dense_q_split_leads(facts, spec, knobs) -> bool:
