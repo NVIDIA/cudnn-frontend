@@ -307,6 +307,23 @@ Not covered: goldens, SM120 (its rows keep their own fixed-order dSink), FP8 row
 (20610 serves sinks through the pass, dense and deterministic packed THD, with no replay case), and dSink batch
 invariance (not promised).
 
+### Flex Attention THD packed GQA at D48 (2026-12-18)
+
+Both BF16 and FP16 cases in `test_pack_gqa_varlen_d48_determinism` passed
+on SM100 and SM103. From `test/python`, run
+`python -m pytest -m L0 flex_attention/cutedsl/ -k d48_determinism`.
+
+| GPU | PyTorch | cuDNN | CuTe DSL | D48 replay and batch invariance |
+| --- | --- | --- | --- | --- |
+| SM100 | 2.11.0+cu130 | 9.19.0 | 4.8.0 | 2 passed |
+| B300 (SM103) | 2.12.1+cu130 | 9.20.0 | 4.9.0 | 2 passed |
+
+Both cases use a shared all-visible mask, four query heads, one KV head and
+`deterministic=True`. O, LSE, dQ, dK and dV matched the FP32 reference within
+tolerance. Their bytes matched across eight executions with fresh buffers
+and concurrent work, and when moving or duplicating a 257-token sequence
+among 37-token and empty neighbors.
+
 ### FROST KDA forward summary on GB200
 
 On GB200 (SM100), CUDA 13.0, cuDNN 9.19.0, PyTorch 2.8.0a0 and CuTe DSL 4.9.0,
@@ -546,6 +563,38 @@ zero delta. The dQ case uses independent nonzero K and dS.
 | RTX 5070 Laptop GPU (cc 12.0) | cuDNN 9.26, CuTe DSL 4.8.1, PyTorch 2.15.0+cu132 | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsl_sm120.py -k warm_refill` | 2 passed. Each of four kernel shapes matched for 3,000 warm and 3,000 poisoned launches. The unsafe control failed 200/200. |
 
 This checks stage reuse within a launch. It does not cover SM121, FP16, or batch invariance. No golden hashes changed.
+
+### SM120 deterministic dQ chunk loop
+
+On the RTX 5070 Laptop (cc 12.0), FP16 D192/V128 and D256/V256 match
+the reference and replay for full and partial tiles. The D256 GQA case
+also checks reordered, duplicated and changed-neighbor batches. Its
+runtime-keyed golden matches the unchanged parent byte for byte.
+
+The D128 and D256 backward refill tests each ran 3,000 warm and 3,000
+poisoned launches against independent references for the fused and dQ
+kernels. The unsafe control failed 200/200. The D256 production dQ cubin
+used 206 registers and no stack bytes, compared with 255 registers and
+152 stack bytes on the parent with CuTe DSL 4.8.1 and CUDA 13.4.
+
+At `eb6b224ed4c4` (PyTorch 2.15.0+cu132, cuDNN 9.26), 12 backward cases
+and one D256 THD forward replay case passed without skips. Repeated
+wrapper launches compare snapshots of all three gradients byte for byte.
+
+From the repository root:
+
+```bash
+export CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/test/python/determinism_goldens"
+unset CUDNN_DETERMINISM_RECORD
+suite=test/python/sdpa/frost
+python -m pytest -m L0 -q $suite/test_sdpa_bwd_dsl_sm120.py \
+  -k 'det_2kernel_wide or det_2kernel_d256_batch or warm_refill or deterministic_large_d or mla_deterministic_bitwise or det_2kernel_mla' --tb=short
+python -m pytest -m L0 -q $suite/test_sdpa_fwd_thd_origins_sm120.py \
+  -k 'independent_origins_rebind_replay and 256 and float16 and not bfloat16 and token' --tb=short
+```
+
+SM121 execution and other compiler versions remain unverified by these checks.
 
 ### SM120 per-batch dBias
 
@@ -2062,6 +2111,25 @@ under runtime key `6757e2321d6755d6`. From `test/python`, run
 ```bash
 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -m 'L0 or L1' \
     sdpa/frost/test_sdpa_fwd_paged_sm90.py sdpa/frost/test_sdpa_fwd_paged_thd_sm90.py -k fp8
+```
+
+### SM90 FP8 decode body, engine 20587 (2026-12-23 PT)
+
+| Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
+|---|---|---|---|---|
+| 20587, dense Q (at most 64 query rows per KV head) over dense or paged K/V | E4M3 Q/K/V; BF16 or E4M3 O | O, FP32 Stats, Amax_O | Byte-identical | Byte-identical at a fixed split count |
+
+Replay runs GQA 4 with two tokens per sequence under bottom-right causal, unsplit with E4M3 O and at three splits with BF16 O,
+over a workspace pre-filled with 0xA5. Batch invariance places one sequence alone and first, middle and last in a larger
+batch, unsplit over dense K/V and at four splits over pages of 32 tokens. The batched copies rewrite the pool pages through
+the table. The paged reference tests also replay the same bytes at pages of 16, 64 and 256 with ragged Q / KV lengths. A
+warm-stress check (64 sequences, 4096 keys, unsplit and two splits) matched the cold launch on every warm launch. The tests
+assert bytes directly and record no goldens.
+
+H100 NVL (SM90, 132 SMs, driver 620.85.02), cuDNN 9.30.0.32, CuTe DSL 4.8.0. From `test/python`, run
+
+```bash
+python -m pytest -m L0 sdpa/frost/test_sdpa_fwd_fp8_sm90.py -k decode
 ```
 
 ### SM90 whole-group PackGQA, THD-Q over paged KV
@@ -12495,8 +12563,31 @@ SM121/GB10 runtime-keyed records for D192/D512 and E4M3/FP16/BF16 gradients.
 Each checks dQ/dK/dV and amax_dQ/dK/dV/dP with fixed scalar scales and payloads
 across batch reorder/duplication, fresh pointers, changed-dO capture replay,
 and repeated calls. The independent FP8 numerical oracle is checked first.
-SM120 hardware and cross-runtime bit identity are not covered.
+The RTX 5070 Laptop (cc 12.0), CuTe DSL 4.8.1 and PyTorch 2.15.0+cu132
+also passed these six cases against runtime-keyed goldens. Their input and
+output hashes match the unchanged parent for the reciprocal-scale cases.
+At `67bb6672bac2` (cuDNN 9.26), all 85 FP8 backward cases and one FP8
+forward replay case passed with strict golden checks enabled and no skips.
 
+Four of the backward cases compare nonreciprocal `descale_s` values with the
+independent reference for BF16 and E4M3 gradients. A device-scale mutation
+under CUDA Graph replay checks that only dV and amax_dV double. All five
+failed on the parent and passed with the corrected scale placement.
+
+
+From the repository root:
+
+```bash
+export CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/test/python/determinism_goldens"
+unset CUDNN_DETERMINISM_RECORD
+suite=test/python/sdpa/frost
+python -m pytest -m L0 -q $suite/test_sdpa_bwd_fp8_sm120.py --tb=short
+python -m pytest -m L0 -q $suite/test_sdpa_fp8_v_tail_sync_sm120.py \
+  -k 'v_tail_replay_and_batch and fp8 and 512 and e4m3 and not mxfp8' --tb=short
+```
+
+Cross-runtime bit identity remains unverified.
 
 ### SM120 native MXFP8 backward
 
@@ -12866,6 +12957,50 @@ compute-sanitizer --tool synccheck --error-exitcode 86 python -m pytest \
   simplified_sparse_attention/cutedsl/test_simplified_sparse_attention.py -m L0 -q -s \
   -k 'public_forward_backward_reference and ((k512 and bf16-h16) or (k1024 and bf16-h32) or (k2048 and bf16-h96))'
 ```
+
+## Simplified sparse attention, selected-key forward — 2026-12-25
+
+The suite is
+`simplified_sparse_attention/cutedsl/test_simplified_sparse_attention_selected_determinism.py`.
+It tests the public `cudnn.ops.simplified_sparse_attention_selected_forward`
+call, which has no deterministic mode and needs none. All cases are L0 with
+BF16 input, BF16 output and FP32 LSE, and every Hq/top-k route is covered
+(Hq 16, 32, 96 × top-k 512, 1024, 2048). Every run also passes an
+independent FP32 reference.
+
+| Check | Shapes / variation | Result |
+| --- | --- | --- |
+| Replay | 19 rows, 4,096-token interleaved K/V cache, ragged lengths including 1, top-k−1 and top-k; fresh allocations and concurrent GPU work; input mutation check | Pass, all 9 routes |
+| Scheduling boundary | 2 × SMs + 1 rows (297 on B200); Hq16/top-k2048, Hq32/top-k512, Hq96/top-k2048; first, middle and last rows also match their single-row runs | Pass |
+| Batch changes | 23-row target with 9-row neighbors; insertion, reordering, duplication, changed neighbor, each of four rows alone, and the selected keys relocated inside a larger cache with shifted indices | Pass, all 9 routes |
+| Golden | 5 rows, 1,024-token cache | Recorded after replay and reference passed; strict check passes |
+
+Runtime: NVIDIA B200 (1000 W, 148 SMs), PyTorch 2.14.1+cu130, cuDNN 9.30.0,
+CuTe DSL 4.8.0 with the CUDA 13.4 native compiler, Frontend revision
+`de29cafd49`. The goldens were recorded in a fresh directory, with distinct
+output and LSE hashes per route, and then copied into the repository:
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_RECORD=/path/new-goldens \
+  python -m pytest simplified_sparse_attention/cutedsl/test_simplified_sparse_attention_selected_determinism.py -m L0 -q -k golden
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest simplified_sparse_attention/cutedsl/test_simplified_sparse_attention_selected.py \
+  simplified_sparse_attention/cutedsl/test_simplified_sparse_attention_selected_determinism.py -m L0 -q -rs
+```
+
+The strict B200 run passed **33 of 33** cases (24 suite cases plus 9 goldens),
+with 0 failed and 0 skipped. After the review fixes (output-overlap,
+capture-order and NaN-poisoned graph checks, isolated rows at the scheduling
+boundary), the same strict run at `37fb30e186` passed **35 of 35**. In the same strict mode, the whole
+`simplified_sparse_attention/cutedsl` L0 directory reported 7 failures at this
+revision and the same 7 at its develop base `7c0247316b`. Those are
+golden-missing failures for this runtime: four dense-indexer goldens and the
+three older fprop goldens.
+
+An SM100 functional part (148 SMs, cuDNN 9.27.0) gave 24 passed and 9 golden
+skips, because no baseline exists for that runtime. SM103 is unverified.
+`warm_stress` is not run; the existing simplified sparse attention suite
+does not use it either, and these kernels are unchanged.
 
 ## Simplified sparse attention JAX — 2026-11-09
 
@@ -13451,6 +13586,51 @@ plus `test_sdpa_d512_pack_split_sm107.py`, selected with
 `test_boundaries or g64_split or g128_split or g32_split or g16_split or keyless`.
 Earlier runs stopped before tests on a missing interpreter target and a DSL
 package path; the final execution used the explicitly verified imports above.
+
+### SM120 general forward stage reuse
+
+The half, per-tensor FP8 and MXFP8 general kernels use a shared service
+warpgroup register release before role dispatch. Dense TMA K/V credits
+follow a proxy fence after the last shared read. Paged half copies retain
+their result-dependent stores before the credits.
+
+On the RTX 5070 Laptop (cc 12.0), CuTe DSL 4.8.1 and PyTorch 2.15.0+cu132,
+the host compilation checks passed for 11 dense, THD and paged variants.
+The three dense D128 stage-refill cases each passed 3000 warm and 3000
+poisoned launches against an independent reference with distinct K/V values
+for each tile. The unsafe control failed 200/200. An earlier, broader
+numerical selection passed 29 cases. The fence-removal controls
+failed for all three general kernels. Six D128 half THD and quantized
+runtime-keyed goldens matched the unchanged parent byte for byte.
+
+At `20344890d91d` (cuDNN 9.26), the commands below passed 11 host,
+3 refill, 10 replay (8 quantized and 2 half THD), 25 numerical and 7
+backward cases (2 half, 3 FP8 and 2 MXFP8) without skips.
+
+From the repository root:
+
+```bash
+export CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/test/python/determinism_goldens"
+unset CUDNN_DETERMINISM_RECORD
+suite=test/python/sdpa/frost
+python -m pytest -q $suite/test_sdpa_fwd_sm120_barriers_host_only.py --tb=short
+python -m pytest -m L0 -q $suite/test_sdpa_fwd_sm120_stage_refill.py --tb=short
+python -m pytest -m L0 -q $suite/test_sdpa_fp8_v_tail_sync_sm120.py \
+  $suite/test_sdpa_fwd_thd_origins_sm120.py \
+  -k 'v_tail_replay_and_batch or (independent_origins_rebind_replay and 128 and token)' --tb=short
+python -m pytest -m L0 -q $suite/test_sdpa_fwd_dsl_sm120.py \
+  $suite/test_sdpa_fwd_fp8_sm120.py \
+  -k 'fully_masked_rows or grouped_query_attention or ragged_skv_tail or dense_kv_tail or masks or negative_scale' --tb=short
+python -m pytest -m L0 -q $suite/test_sdpa_bwd_dsl_sm120.py \
+  -k 'deterministic_bitwise and causal and 128' --tb=short
+python -m pytest -m L0 -q $suite/test_sdpa_bwd_fp8_sm120.py \
+  -k 'native_graph and causal and dims2' --tb=short
+python -m pytest -m L0 -q $suite/test_sdpa_bwd_mxfp8_sm120.py \
+  -k 'native_graph and causal and dims2' --tb=short
+```
+
+SM121 execution and cross-runtime byte identity remain unverified by these checks.
 
 ### SM120 FP8/MXFP8 shared-memory synchronization — 2026-11-11
 
