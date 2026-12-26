@@ -4,6 +4,30 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 / SM103 D256 batch-invariant lookahead: low-bit K/V over pages copied with `cp.async` (2026-12-26 PT)
+
+Engine 20574 (`sdpa_fwd_sm100_bi_lookahead`) now serves FP8 K/V over pages of 1 key and NVFP4 K/V over pages of 1 or 2
+keys, whose TMA boxes would span fewer than 128 bytes: the load warp copies those raw tiles with 16-byte `cp.async`,
+zero for a key outside the walk. Forward only. Raw-byte checks in `sdpa/frost/test_sdpa_fwd_bi.py`:
+
+- `test_low_bit_kv_d256_small_pages_keep_the_page16_rows`: the chunked-prefill step (lookahead) now runs at every page,
+  FP8 page 1 and NVFP4 pages 1 and 2 included, and stores page 16's rows under every plan.
+- `test_low_bit_kv_d256_copied_pages_skip_pages_before_the_window` (new): FP8 (per-tensor and per-(token, KV head)) at
+  page 1 and NVFP4 at pages 1 and 2, a left window over NaN-poisoned pages before it; chunked prefill on the lookahead
+  pair, the other phases on swap-AB, rows equal under every plan.
+- `test_small_pages_skip_pages_before_the_window_sweep` adds a D256 chunked-prefill step on SM100 / SM103.
+
+RED checks: without the swizzle XOR the page-16 test fails at FP8 page 1 and NVFP4 page 2; without the zero-fill the
+window test fails for both FP8 forms (NVFP4 cannot show it: e2m1 has no NaN, and a dead key's staged block scale is 0).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (cc 10.0, 148 SMs) | cuDNN 9.30.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 6 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py` | 1693 passed, 37 skipped |
+| same | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k` the three tests above at D256 | 16 passed |
+| GB300 (SM103, 152 SMs), develop before this change | same | `pytest -n 6 -m L0 sdpa/frost/test_sdpa_fwd_bi.py` | 294 passed, 38 skipped |
+
+Not covered: the new pages on SM103 (CI lane), B300.
+
 ### FROST KDA and GDN-2 FP16 FP32-residual update (2026-12-24)
 
 FP16 paths in `python/cudnn/linear_attention/frost/common/residual.py` (`residual_operand`, `residual_pair`) now form
