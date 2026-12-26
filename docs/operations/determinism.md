@@ -324,7 +324,7 @@ arbitrary user callbacks.
 | `cutemok_forward` / `cutemok_backward` with two expert-parallel ranks | fprop, bprop | BF16 and MXFP8 routed weights | Unsupported | Unverified (replay checked on SM103. SM100 and batch invariance unverified) | Unsupported |
 | Grouped GEMM wrappers (unfused, GLU, dGLU, quant, wgrad) with int64 `padded_offsets` / `offsets_tensor` | fprop, bprop | BF16; MXFP8 E4M3/E8M0 | Unsupported | As with int32 offsets: replay and byte equality with the int32 call verified on SM103 (tested configurations); SM100 unverified | Unverified |
 
-SM120 / SM121: `pygraph.sdpa` with numerical note `BATCH_INVARIANT` is supported on the RTX PRO 6000 (cc 12.0) for the tested configurations, FP16 or BF16 at D64 and D128 ([SM120 batch-invariant SDPA forward](#sm120-batch-invariant-sdpa-forward)); cc 12.1 (GB10) is unverified. `pygraph.sdpa_backward` with `use_deterministic_algorithm` on the FROST SM120 FP16/BF16 fused body repeats bitwise on the RTX PRO 6000 for the tested configurations, a negative `attn_scale` included, with batch isolation verified at the negative scale ([SM120 fused backward with a negative attn_scale](../../test/python/determinism_goldens/README.md#sm120-fp16bf16-fused-backward-with-a-negative-attn_scale-2026-12-14-pt)). On engine 20621 (`sdpa_bwd_sm120_f16_two_subgroup`), packed THD with `sink_token` / `dSink_token` (`D_QK, D_V <= 256`) uses the shared fixed-order `dsink_pass`; repeatability and batch isolation of dQ/dK/dV and bitwise dSink replay were verified on RTX 5070 Laptop GPU (cc 12.0, cuDNN 9.26.0) via `test_sdpa_bi_fwd_det_bwd.py`, `test_sdpa_bwd_dsink_repeat.py`, and `test_sdpa_bwd_thd_sm120.py`; cc 12.1 is unverified. The deterministic BF16 backward split also passed [shared-memory refill checks](../../test/python/determinism_goldens/README.md#sm120-backward-stage-refill) at D128 and D256 on cc 12.0. These kernel checks do not establish batch invariance. The other rows were not run on SM120 / SM121.
+SM120 / SM121: `pygraph.sdpa` with numerical note `BATCH_INVARIANT` is supported on the RTX PRO 6000 (cc 12.0) for the tested configurations, FP16 or BF16 at D64 and D128 ([SM120 batch-invariant SDPA forward](#sm120-batch-invariant-sdpa-forward)); cc 12.1 (GB10) is unverified. `pygraph.sdpa_backward` with `use_deterministic_algorithm` on the FROST SM120 FP16/BF16 fused body repeats bitwise on the RTX PRO 6000 for the tested configurations, a negative `attn_scale` included, with batch isolation verified at the negative scale ([SM120 fused backward with a negative attn_scale](../../test/python/determinism_goldens/README.md#sm120-fp16bf16-fused-backward-with-a-negative-attn_scale-2026-12-14-pt)). On engine 20621 (`sdpa_bwd_sm120_f16_two_subgroup`), packed THD with `sink_token` / `dSink_token` (`D_QK, D_V <= 256`) uses the shared fixed-order `dsink_pass`; repeatability and batch isolation of dQ/dK/dV and bitwise dSink replay were verified on RTX 5070 Laptop GPU (cc 12.0; [SM120 packed THD backward with attention sinks](../../test/python/determinism_goldens/README.md#sm120-packed-thd-backward-with-attention-sinks-2026-12-26-pt)), with cc 12.1 unverified. The deterministic BF16 backward split also passed [shared-memory refill checks](../../test/python/determinism_goldens/README.md#sm120-backward-stage-refill) at D128 and D256 on cc 12.0. These kernel checks do not establish batch invariance. The other rows were not run on SM120 / SM121.
 
 On SM89 (GeForce RTX 4090), the FP16 width-four `cudnn.ops.causal_conv1d_update`
 passed replay, batch-isolation, and golden checks for both output and state.
@@ -1555,9 +1555,11 @@ Gaps:
   cell their no-sink twin serves and repeat dSink ([dSink](#attention-sinks-in-the-frost-backward)).
 - **SM90 packed THD.** `sdpa_bwd_sm90` serves dense graphs only, so packed THD runs on backend engine 6, which passes.
   With a sink this cell has no plan below cuDNN 9.30.0.
-- **SM120 / SM121 packed THD.** No plan: the FROST THD row declines deterministic mode and the backend has no
-  deterministic THD backward on SM8x / SM12x (GitHub #3659). Dense cells pass on GB10 (cc 12.1, cuDNN 9.29); the backend
-  sink cells xfail on dSink.
+- **SM120 / SM121 packed THD.** FROST engine 20621 (`sdpa_bwd_sm120_f16_two_subgroup`) serves packed THD deterministic
+  backward for `D_QK, D_V <= 256` with and without `sink_token` / `dSink_token` (using `dsink_pass`; wide `D > 256` and
+  bias remain declined). Verified on cc 12.0 (RTX 5070 Laptop); cc 12.1 (GB10) is unverified. The backend has no
+  deterministic THD backward on SM8x / SM12x. Dense cells pass on GB10 (cc 12.1, cuDNN 9.29); the backend sink cells
+  xfail on dSink.
 - **SM107** passes at D64 and D128; D256 pairing is unverified. No deterministic FROST row serves packed THD at those
   widths, so THD runs on backend engine 17. The backend sink cells xfail on dSink; the FROST sink cells repeat it.
 
@@ -1567,7 +1569,7 @@ Every FROST backward row that takes `sink_token` / `dSink_token` (the SM80 and S
 20632, 20633, 20610, 20638 and 20621 for THD `D <= 256`) computes dSink under `use_deterministic_algorithm` in one fixed-order pass after its main kernels
 ([support](../../python/cudnn/sdpa/frost/support/README.md#attention-sinks-in-the-backward)). dQ / dK / dV keep the
 row's own guarantees. dSink then stores the same bytes on every launch with the same inputs. It sums over every
-sequence, so it is not batch invariant. Without the flag the SM90 / SM100 / SM107 rows still use the pass, and the SM80
+sequence, so it is not batch invariant. Without the flag the SM90 / SM100 / SM107 / SM120 (THD 20621) rows still use the pass, and the SM80
 and SM89 chains add dSink with one atomic per batch and head, which does not repeat: an A100 probe (B=8, cuDNN 9.30.0.26) gave 16 different dSink
 byte patterns in 20 launches of `sdpa_bwd_sm80_f16_two_subgroup` with the deterministic flag set.
 [`test_sdpa_bwd_dsink_repeat.py`](../../test/python/sdpa/frost/test_sdpa_bwd_dsink_repeat.py) runs every FROST plan on
