@@ -12992,7 +12992,7 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest simplified_sparse_attention -m 
 - Training forward and backward: the first runs reported byte differences in
   the classes SM103 already lists in `conftest.py` (indexer loss,
   `saved_dq_idx`, `dk`; issues #3436 and #3524), and the failing set changed
-  from run to run. `conftest.py` lists the union of the 24 names that failed
+  from run to run. `conftest.py` lists the union of the names that failed
   across the runs. Those tests still run: a byte-difference assertion becomes
   an expected failure, while a reference mismatch, a non-finite result or a
   launch failure still fails. Every other training case is checked, including
@@ -13005,8 +13005,15 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest simplified_sparse_attention -m 
 - With that list, three consecutive passes in one job: 236, 237 and 236
   passed, 21 skipped, 22, 21 and 22 expected failures, 0 failed. Every
   expected failure was a byte difference on a listed name.
-- The JAX suites skip (no JAX in this environment); the JAX entry points stay
-  SM100 and SM103 only.
+- The CI lane for cc 10.7 (VR NVL72, cuDNN 9.29, CuTe DSL 4.9.0) reported
+  four more 1-byte loss differences on training forward cases that SM100 or
+  SM103 already list: `test_replay[bf16-h96-split-fprop-cutedsl]`,
+  `test_batch_invariance[bf16-h16-tiny-fprop-torch]`,
+  `test_batch_invariance[bf16-h32-tail-fprop-torch]` and
+  `test_batch_invariance[h16-k512-bf16-fprop]`. They join the list, which is
+  now 28 names.
+- The JAX entry points stay SM100 and SM103 only, so the JAX suites skip on
+  cc 10.7 (`supported_jax_gpu`).
 
 ## Simplified sparse attention JAX — 2026-11-09
 
