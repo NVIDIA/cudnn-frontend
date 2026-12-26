@@ -867,8 +867,15 @@ ordered fixup and carry no such form.
 | --- | --- | --- | --- |
 | B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.28.1.4, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 8 sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce"` plus the decode, heuristics, placement and API-contract suites | 1762 passed, 2 skipped (the D256 suite and the D128 cells above among them) |
 
-Not covered: SM103 (declined), other SM100 SM counts (the heuristics do not apply the form there), the concurrent-load replay of the D256 suite, golden records for
+This SM100 report excludes SM103, other SM100 SM counts (the heuristics do not apply the form there), the concurrent-load replay of the D256 suite, golden records for
 the D128 form, and equality across split counts or with the unsplit plan (not expected).
+
+The [SM103 DSM device suite](../sdpa/frost/test_sdpa_fwd_decode_cluster_reduce_sm103.py)
+separately verified byte replay of O and base-2 Stats on a 148-SM device with
+16 chunks, BF16, 8 query heads and 2 KV heads. Both the uneven THD case and
+the dense-query sink case passed eight fresh-workspace executions and CUDA
+Graph replay. This does not establish equality across chunk counts or with
+the separate reduction.
 
 ### SM120 THD-Q paged-KV per-tensor FP8 forward (2026-12-12 PT)
 

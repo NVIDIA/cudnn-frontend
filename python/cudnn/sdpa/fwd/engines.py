@@ -6559,6 +6559,7 @@ def lower_dsl_prefill(
                             and (
                                 facts.has_paged_kv
                                 or api.packed_thd_split
+                                or getattr(api, "_dsm_cluster", False)
                                 or (facts.device_cc == (10, 7) and api.split_kv == 1)
                                 or (api.split_kv == 1 and sm100_nonpaged_d128_thd_single_cta_leg(spec.capabilities, facts, cga=1, split_kv=1))
                             )

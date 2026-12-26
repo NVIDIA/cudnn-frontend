@@ -1440,6 +1440,7 @@ class SdpaFwdDsl(APIBase):
                 )
         self.use_pdl = bool(use_pdl)
         self._cluster_combine = False
+        self._dsm_cluster = False
         if cluster_reduce and not isinstance(self, SdpaFwdDslSm100):
             raise NotImplementedError("CLUSTER_K_REDUCE is a form of the SM100 D256 swap-AB split decode tile")
         self.cluster_reduce = bool(cluster_reduce)
@@ -3086,8 +3087,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # one query token; split requests use the shared ragged decode tile.
         self.thd_decode_leg = self.thd_decode_leg and not paged_prefill_cga1
         split_cga = self.cga if self.cga is not None else (1 if (int(d_qk), int(d_v)) == (64, 64) else 2)
+        selected = getattr(self, "_selected_kernel", None)
+        self._dsm_cluster = bool(self.cluster_reduce and getattr(selected, "dsm_cluster", False))
         self.packed_thd_split = bool(
-            split_cga == (2 if (int(d_qk), int(d_v)) in ((256, 256), SM100_NATIVE_D576_SHAPE) else 1)
+            not self._dsm_cluster
+            and split_cga == (2 if (int(d_qk), int(d_v)) in ((256, 256), SM100_NATIVE_D576_SHAPE) else 1)
             and self.split_kv > 1
             and supports_thd_split(
                 (int(d_qk), int(d_v)),
@@ -3301,7 +3305,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and not self.thd_decode_leg
                 and not self._rubin_native_d64_pack_leg()
                 and not self._rubin_native_d192_multi_q_leg()
-                and not (self.packed_thd_split and int(d_qk) in (64, 128, 576))
+                and not ((self.packed_thd_split or self._dsm_cluster) and int(d_qk) in (64, 128, 576))
                 and not self._rubin_paged_thd_pack_leg()
                 and not supports_paged_d256_pack_gqa(
                     (int(d_qk), int(d_v)),
@@ -3576,6 +3580,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and not (
                 self.thd_decode_leg
                 or self.packed_thd_split
+                or self._dsm_cluster
                 or paged_prefill_cga1
                 or self._rubin_native_thd_prefill_leg()
                 or self._sm100_nonpaged_thd_single_cta_leg()
@@ -4024,8 +4029,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # recombined O). Structural limits mirror mismatch()'s
             # facts x knobs gate so the standalone API declines identically.
             self._not_implemented_error_if(
-                self.thd and not (self.thd_decode_leg or self.packed_thd_split),
-                "split_kv > 1 is dense-only, except the decode tile's ragged-Q leg and native D128/D256 or nonpaged D192 packed split",
+                self.thd and not (self.thd_decode_leg or self.packed_thd_split or self._dsm_cluster),
+                "split_kv > 1 is dense-only, except the decode tile's ragged-Q leg, DSM cluster single-Q, and native D128/D256 or nonpaged D192 packed split",
             )
             # The split partials are sink-free and the combine folds the sink
             # once. Quantized lowering disables the main kernel's sink, and the
@@ -4069,6 +4074,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self._value_error_if(
                 not self.paged
                 and not self.packed_thd_split
+                and not self._dsm_cluster
                 and self.flavor != SM100_NATIVE_D576_SHAPE
                 and not native_fp8_padded_split
                 and (self.seq_kv_lens_present or self.seq_q_lens_present),
@@ -4477,6 +4483,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 device_cc=self._device_cc,
                 d_flavor=selected.d_flavor,
                 split_kv=self.split_kv,
+                split_kv_runtime=self.split_kv_runtime,
                 sched_policy=getattr(self, "sched_policy", None),
                 thd=self.thd,
                 has_sink=self.has_sink,
@@ -4507,9 +4514,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             )
         if reason is not None:
             return reason
-        if not getattr(_pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False):
+        if not getattr(self, "_dsm_cluster", False) and not getattr(_pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False):
             return "CLUSTER_K_REDUCE=1 needs the native binder that binds the reduced launch over pages and lengths; rebuild the extension"
-        if occupancy.occupancy_map(self.q_desc.device.index)[self.split_kv - 1] == 0:
+        occ_map = occupancy.occupancy_map(self.q_desc.device.index)
+        if self.split_kv > len(occ_map) or occ_map[self.split_kv - 1] == 0:
             return f"CLUSTER_K_REDUCE=1: the device cannot run a thread-block cluster of {self.split_kv} blocks of this kernel"
         return None
 
@@ -4832,9 +4840,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             has_sink=self.has_sink and not self.packed_thd_split and not (self._fp8 and self.split_kv > 1),
             # Packed split owns the final combine in this template. Its main
             # kernel keeps partial Stats natural-log; retain the requested
-            # final base for the combine instead of discarding it here. The
-            # batch-invariant in-launch fold finishes the Stats itself.
-            stats_log2=self.stats_log2 and (self.split_kv == 1 or self.packed_thd_split or (self.batch_invariant and self.cluster_reduce)),
+            # final base for the combine. The batch-invariant and DSM
+            # in-launch reductions each write the final Stats directly.
+            stats_log2=self.stats_log2
+            and (self.split_kv == 1 or self.packed_thd_split or (self.batch_invariant and self.cluster_reduce) or getattr(self, "_dsm_cluster", False)),
             seq_kv_lens_present=self.seq_kv_lens_present,
             seq_q_lens_present=self.seq_q_lens_present,
             kv_tail_mask=getattr(self, "_kv_tail_mask", False),
@@ -5231,7 +5240,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         self._logger.debug("compile completed")
 
     def _can_prepare_dense_layout(self):
-        operands = (self.q_desc,) + (() if self.paged else (self.k_desc, self.v_desc)) + (() if self.split_kv > 1 else (self.o_desc,))
+        o_tail = () if (self.split_kv > 1 and not getattr(self, "_dsm_cluster", False)) else (self.o_desc,)
+        operands = (self.q_desc,) + (() if self.paged else (self.k_desc, self.v_desc)) + o_tail
         return self.thd or all(self._prepared_operand_layout(desc) is not None for desc in operands)
 
     def _can_prepare_fp8(self):
@@ -5320,7 +5330,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         km = self._k_mod
         compile_fn = km.compile_prepared if (getattr(self, "_prepared_fp8", False) or getattr(self, "_prepared_mxfp8", False)) else km.compile
         accepted = _parameter_names(compile_fn)
-        kw = dict(has_lse=(self.lse_desc is not None) or self.split_kv > 1, lse_kind=kind)
+        kw = dict(has_lse=(self.lse_desc is not None) or (self.split_kv > 1 and not getattr(self, "_dsm_cluster", False)), lse_kind=kind)
         if getattr(self, "_thd_origin_specs", None) is not None:
             if "thd_origin_specs" not in accepted:
                 raise NotImplementedError("this THD body does not consume independent physical origins")
@@ -5403,7 +5413,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
         self._thd_spec = self._dense_spec = None
         if self.thd and not self.thd_decode_leg:
-            if self.split_kv == 1 or self.packed_thd_split:
+            if self.split_kv == 1 or self.packed_thd_split or getattr(self, "_dsm_cluster", False):
                 self._thd_spec = build_thd_spec(self, scale_softmax=None)
         else:
             # Dense plans and the ragged-Q decode leg (a dense split launch whose
@@ -5497,7 +5507,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from cudnn.sdpa.fwd.prepared import bind_dense, bind_dense_split, execute_native_dense_tensors, facts_of_tensor
 
         workspace_ptr = 0
-        if self.split_kv > 1 or self._bi_om_bytes():
+        if spec.split > 1 or self._bi_om_bytes():
             # Split partials, or a slotted batch-invariant placement's merged-O scratch.
             required = self.scratch_workspace_bytes()
             if workspace is None:
@@ -5581,7 +5591,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         )
         if ragged is not None:
             facts.update(ragged_q=facts_of_tensor(ragged[0]), ragged_o=facts_of_tensor(ragged[1]), ragged_lse=facts_of_tensor(ragged[2]))
-        if self.split_kv > 1:
+        if spec.split > 1:
             bound = bind_dense_split(spec, facts, workspace_ptr, current_stream, stream_int)
             if bound is None:
                 self._logger.debug("execute skipped: ragged-Q leg with no addressable token / empty producer")
@@ -5599,7 +5609,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             if inv_scale != spec.template[spec.index["inv_scale_softmax"]]:
                 frame[spec.index["inv_scale_softmax"]] = inv_scale
         spec.fn(*frame)
-        if self.split_kv > 1 and not spec.fused_split:
+        if spec.split > 1 and not spec.fused_split:
             spec.combine.fn(*combine_args)
         self._logger.debug("execute completed")
 
@@ -5634,7 +5644,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             return self._thd_workspace_layout()[1]
         if self._fp8 and self.split_kv == 1:
             return 0  # dense FP8/MXFP8: no per-execute scratch (dummies are cached one-time)
-        if self.split_kv > 1:
+        if self.split_kv > 1 and not getattr(self, "_dsm_cluster", False):
             # Split-major partial slabs the main kernel writes and the combine
             # pass reduces: O_s [splits*B, S_q, H, d_v] in the PARTIAL dtype
             # (wider than O -- fp32 on SM100, half on SM120; the combine owns

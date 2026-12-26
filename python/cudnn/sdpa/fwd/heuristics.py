@@ -5391,11 +5391,206 @@ FUSED_SINGLE_Q_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 8): 12,
 }
 
+# Measured SM103 (148 SMs) driver cuOccupancyMaxActiveClusters map at 230,368 B dynamic SMEM (1 CTA/SM, GPC cluster packing).
+SM103_148_MAX_ACTIVE_CLUSTERS: Dict[int, int] = {
+    1: 148,
+    2: 74,
+    3: 45,
+    4: 33,
+    5: 26,
+    6: 22,
+    7: 15,
+    8: 15,
+    9: 15,
+    10: 11,
+    12: 7,
+    14: 7,
+    16: 7,
+}
+SM103_DSM_CANDIDATE_WIDTHS: Tuple[int, ...] = (2, 3, 4, 5, 6, 8, 9, 10, 12, 16)
+
+
+def sm103_max_active_clusters(sm_count: int, cluster_size: int) -> int:
+    """Static active-cluster capacity for ``cluster_size`` 1-CTA/SM blocks on SM103."""
+    if cluster_size <= 1:
+        return max(1, sm_count)
+    if sm_count == 148 and cluster_size in SM103_148_MAX_ACTIVE_CLUSTERS:
+        return SM103_148_MAX_ACTIVE_CLUSTERS[cluster_size]
+    # Generic GPC-quantized fallback for non-148 SM partitions (18-SM nominal GPC).
+    gpc_sms = 18 if cluster_size <= 9 else 16
+    full_gpcs, rem_sms = divmod(max(1, sm_count), gpc_sms)
+    return max(0, full_gpcs * (gpc_sms // cluster_size) + (rem_sms // cluster_size))
+
+
+def _sm103_single_q_units_and_live_rows(facts, pack_gqa: bool) -> Tuple[int, int, int]:
+    """Return ``(units, live_rows_per_unit, pack_g)`` for D128 single-Q on ``facts``."""
+    from .config_common import decode_tile_packs_whole, pack_gqa_group_size
+
+    sm_count = int(facts.device_sm_count or 148)
+    group = facts.h_q // facts.h_kv if (pack_gqa and facts.h_kv) else 1
+    divisor = 128 % group != 0 and not decode_tile_packs_whole(int(facts.b), int(facts.h_kv or 1), facts.window_left is not None, sm_count)
+    pack_g = pack_gqa_group_size(group, 128, partial=True, requires_divisible=divisor) or 1
+    tok_per_tile = max(1, 128 // pack_g)
+    if facts.thd:
+        units = _d128_thd_split_units(facts, pack_g)
+    else:
+        units = int(facts.b) * (int(facts.h_q) // pack_g) * _ceil_div(int(facts.s_q), tok_per_tile)
+    q_tiles_per_seq = max(1, _ceil_div(int(facts.s_q), tok_per_tile))
+    avg_tok = _ceil_div(int(facts.s_q), q_tiles_per_seq)
+    live_rows = min(128, avg_tok * pack_g)
+    return units, live_rows, pack_g
+
+
+def _sm103_estimate_device_split_count(units: int, kv_tiles: int, sm_count: int, s_kv: int, gqa_group: int) -> int:
+    """Analytical twin of ``d128_f16_single_q._device_split_count`` for static cost comparison."""
+    if units <= 0 or kv_tiles < 8:
+        return 1
+    cap = min(16, kv_tiles // 4)
+    if cap < 2:
+        return 1
+    one_wave = None
+    three_waves = None
+    for s in range(2, cap + 1):
+        work = _ceil_div(units * s, sm_count) * _ceil_div(kv_tiles, s)
+        cand = (work, s)
+        if s <= min(cap, sm_count // units):
+            if one_wave is None or cand < one_wave:
+                one_wave = cand
+        if s <= min(cap, (3 * sm_count) // units):
+            if three_waves is None or cand < three_waves:
+                three_waves = cand
+    best = 0
+    if one_wave is not None:
+        best = one_wave[1]
+    elif s_kv >= 4096 and three_waves is not None:
+        best = three_waves[1]
+    if best > 1 and (s_kv > 16384 or gqa_group == 16):
+        if _ceil_div(units * best, sm_count) > best:
+            best = 0
+    return best if best > 1 else 2
+
+
+def select_sm103_d128_dsm_plan(facts, base_knobs: SdpaFwdKnobs) -> Tuple[Optional[SdpaFwdKnobs], bool]:
+    """Static analytical cost model comparing SM103 DSM Cluster single-Q vs 2-launch Split-KV single-Q.
+
+    Returns ``(dsm_knobs, dsm_leads)`` without runtime warmup or online benchmarking:
+      - ``dsm_knobs`` is the optimal ``CLUSTER_K_REDUCE=1`` knob set (``None`` if DSM is ineligible).
+      - ``dsm_leads`` is ``True`` when single-launch DSM Cluster has lower predicted end-to-end latency than 2-launch Split-KV
+        (or when ``facts.build_workspace_limit`` cannot hold the 2-launch partial workspace).
+    """
+    from .kernels.sm100.d128_f16_single_q.contract import cluster_reduce_decline, dsm_cluster_enabled_for_cc
+
+    if tuple(facts.device_cc) != (10, 3) or not dsm_cluster_enabled_for_cc(facts.device_cc):
+        return None, False
+    if (facts.d_qk, facts.d_v) != (128, 128) or (base_knobs.split_kv or 1) <= 1:
+        return None, False
+    if facts.thd and facts.has_paged_kv and int(facts.s_q) == 1:
+        return None, False
+
+    sm_count = int(facts.device_sm_count or 148)
+    units, live_rows, pack_g = _sm103_single_q_units_and_live_rows(facts, bool(base_knobs.pack_gqa))
+    kv_tiles = _ceil_div(int(facts.s_kv), 128)
+    if units <= 0 or kv_tiles < 4:
+        return None, False
+
+    # Hardware-calibrated SM103 (148 SMs) smooth L^4 queuing-roofline model (microseconds):
+    # - Per-tile 128x128 BF16 K+V payload = 65,536 B; aggregate HBM asymptote ~ 5.85 TB/s (5.85e6 B/us).
+    # - Single-CTA pipeline step floor = 0.93 us (<=64 live rows), 1.03 us (<=96 rows), 1.14 us (128 rows).
+    # - Partial-wave decomposition accounts for GPC cluster occupancy cliffs (C=10 -> 11 clusters vs C=12/16 -> 7 clusters).
+    tau_sm_floor = 0.93 if live_rows <= 64 else (1.03 if live_rows <= 96 else 1.14)
+    hbm_bytes_per_us = 5.85e6
+    tile_kv_bytes = 65536.0
+    cta_prol_us = 3.6
+
+    def kv_step_us(active_ctas: int) -> float:
+        bw_bound_us = (active_ctas * tile_kv_bytes) / hbm_bytes_per_us
+        return (tau_sm_floor**4 + bw_bound_us**4) ** 0.25
+
+    def wave_scan_us(total_units: int, max_units_per_wave: int, width: int, tiles_per_cta: int, epilogue_us: float) -> float:
+        full_waves, rem_units = divmod(total_units, max_units_per_wave)
+        t_total = 0.0
+        if full_waves > 0:
+            t_total += full_waves * (cta_prol_us + tiles_per_cta * kv_step_us(max_units_per_wave * width) + epilogue_us)
+        if rem_units > 0:
+            skew = 1.0 if full_waves == 0 else 1.05
+            t_total += cta_prol_us + skew * tiles_per_cta * kv_step_us(rem_units * width) + epilogue_us
+        return t_total
+
+    best_dsm = None
+    for c in SM103_DSM_CANDIDATE_WIDTHS:
+        if kv_tiles // c < 2:
+            continue
+        if (
+            cluster_reduce_decline(
+                device_cc=facts.device_cc,
+                d_flavor=128,
+                split_kv=c,
+                sched_policy=base_knobs.sched_policy,
+                thd=facts.thd,
+                has_sink=facts.has_sink,
+                stats_log2=facts.has_stats_log2,
+                gated=facts.has_epilogue_gate,
+                o_matches_qkv=facts.dtype_o in (None, facts.dtype),
+                uniform_kv=facts.uniform_dtype,
+            )
+            is not None
+        ):
+            continue
+        max_clusters = sm103_max_active_clusters(sm_count, c)
+        if max_clusters <= 0 or _ceil_div(units, max_clusters) > 2:
+            continue
+        tiles_per_cta = _ceil_div(kv_tiles, c)
+        dsm_rows_per_warp = _ceil_div(live_rows, 8 * c)
+        dsm_epi_us = 0.95 + 0.055 * c + 0.22 * dsm_rows_per_warp
+        t_dsm = wave_scan_us(units, max_clusters, c, tiles_per_cta, dsm_epi_us)
+        cand = (t_dsm, c)
+        if best_dsm is None or cand < best_dsm:
+            best_dsm = cand
+
+    if best_dsm is None:
+        return None, False
+
+    t_dsm_best, c_best = best_dsm
+    dsm_knobs = replace(base_knobs, split_kv=c_best, split_kv_runtime=None, cluster_reduce=True)
+    if facts.shape_overrides:
+        return dsm_knobs, False
+
+    # Compare against 2-launch Split-KV latency and workspace requirement.
+    gqa_group = facts.h_q // facts.h_kv if facts.h_kv else 1
+    s_split2 = (
+        _sm103_estimate_device_split_count(units, kv_tiles, sm_count, int(facts.s_kv), gqa_group)
+        if base_knobs.split_kv_runtime
+        else int(base_knobs.split_kv or 2)
+    )
+    tiles_per_cta_split2 = _ceil_div(kv_tiles, s_split2)
+    total_live_q_rows = units * live_rows
+    partial_bytes = total_live_q_rows * s_split2 * (128 + 1) * 4
+    combine_bw = 2.4e6 if partial_bytes <= (24 << 20) else 3.8e6
+    t_combine_us = 8.5 + max(1.8, (2.0 * partial_bytes) / combine_bw)
+    t_partial_write_us = max(0.5, partial_bytes / 3.4e6)
+    t_split2 = wave_scan_us(units * s_split2, sm_count, 1, tiles_per_cta_split2, 0.0) + t_partial_write_us + t_combine_us
+
+    ws_limit = getattr(facts, "build_workspace_limit", None)
+    if ws_limit is not None:
+        cap_q = int(facts.b) * int(facts.s_q)
+        if facts.max_total_seq_len_q is not None:
+            cap_q = min(cap_q, int(facts.max_total_seq_len_q))
+        rule_tok = 3 * sm_count * max(1, 128 // max(1, pack_g)) // max(1, int(facts.h_q) // max(1, pack_g))
+        est_rows = min(16 * cap_q, max(2 * cap_q, rule_tok))
+        est_split2_ws = 2048 + est_rows * int(facts.h_q) * 129 * 4
+        if ws_limit < est_split2_ws:
+            return dsm_knobs, True
+
+    return dsm_knobs, (t_dsm_best <= t_split2)
+
 
 def _fused_single_q_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     """:func:`fused_selected` for a listed set of the SM100 D128 single-Q tile: its contract's ``cluster_reduce_decline``, and
     at most :data:`FUSED_SINGLE_Q_UNIT_BOUND` units for the part and the set's split."""
     from .kernels.sm100.d128_f16_single_q.contract import cluster_reduce_decline
+
+    if tuple(facts.device_cc) != (10, 0):
+        return False
 
     split = int(knobs.split_kv or 1)
     sm_count = int(facts.device_sm_count or 0)
@@ -5940,13 +6135,33 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         return PlanConfig(engine_id, resolved)
 
     out = []
+    from .kernels.sm100.d128_f16_single_q.contract import NAME as _SINGLE_Q_NAME
+
     for knobs in sets:
         plan = resolve(knobs)
         if plan is None and small_pages and knobs.cga not in (None, 1):
             # Only one-CTA bodies gather small pages: a cluster's knob set falls back to its one-CTA twin.
             plan = resolve(replace(knobs, cga=1))
-        if plan is not None and plan not in out:
-            out.append(plan)
+        if plan is not None:
+            spec_obj = next((s for s in ENGINE_SPECS if offered.get(s.name) == plan.engine_id), None)
+            if (
+                kind == "A"
+                and spec_obj is not None
+                and spec_obj.name == _SINGLE_Q_NAME
+                and tuple(facts.device_cc) == (10, 3)
+                and (plan.knobs.split_kv or 1) > 1
+                and not plan.knobs.cluster_reduce
+            ):
+                dsm_knobs, dsm_leads = select_sm103_d128_dsm_plan(facts, plan.knobs)
+                if dsm_knobs is not None and mismatch(spec_obj.capabilities, facts, dsm_knobs) is None:
+                    dsm_plan = PlanConfig(plan.engine_id, dsm_knobs)
+                    ordered_pair = (dsm_plan, plan) if dsm_leads else (plan, dsm_plan)
+                    for p in ordered_pair:
+                        if p not in out:
+                            out.append(p)
+                    continue
+            if plan not in out:
+                out.append(plan)
     return out
 
 
