@@ -52,7 +52,8 @@ TCOLS = 256  # S: CT * HG columns, O_c: 2 * HG columns
 GD = 128  # head-dim depth of one gathered granule (128 slots x 128 d, 32 KiB)
 NGI = 4 * CT  # granules per item: K tiles x 2 depth halves, then V tiles x 2 depth halves
 NS = 5  # granule ring slots
-AHEAD = 3  # granules issued ahead of the one being consumed
+AHEAD_WALK = 2  # granules issued ahead of the one being consumed (a pipeline knob; bits do not depend on it)
+AHEAD_SPLIT = 3
 O_COL = CT * HG
 WALK, SPLIT = 0, 1
 FIX_NT = 256
@@ -122,6 +123,7 @@ def _gather_q(cpa, mQ8, t, sQ8, tidx):
 @cute.kernel
 def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmma_pv, TQ: I32, NBLK: I32, MODE: cutlass.Constexpr):
     NCH = mIdx.shape[1] // CHUNK
+    AHEAD = AHEAD_WALK if MODE == WALK else AHEAD_SPLIT
     P_STAGE = HG * MT
 
     tidx, _, _ = cute.arch.thread_idx()
