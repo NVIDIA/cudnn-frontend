@@ -112,9 +112,9 @@ class SM90DecodeFp8:
         if grid is not None:
             raise ValueError(grid)
         self.chunks, self.N = _template_contract.row_chunks(self.h_q, self.h_kv, self.s_q)
-        # Two consumer warpgroups, each running QK, the softmax and PV for half the chunk's rows, when the halves are whole
-        # 8-row MMA groups; otherwise WG1 runs the softmax and WG2 PV over all N rows.
-        self.H = 2 if self.N % 16 == 0 else 1
+        # Two consumer warpgroups, each running QK, the softmax and PV for half the chunk's rows, when each half holds at least
+        # 16 rows (8-row halves are slower than the one-consumer body); otherwise WG1 runs the softmax and WG2 PV over all N rows.
+        self.H = 2 if self.N % 16 == 0 and self.N >= 32 else 1
         self.Nh = self.N // self.H
         self.page_size = page_size
         self.split_kv = split_kv
