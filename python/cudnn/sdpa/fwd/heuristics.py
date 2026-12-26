@@ -2983,6 +2983,7 @@ def _sm100_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
         and not facts.has_paged_kv
         and not facts.causal
         and facts.window_left is None
+        and not (facts.right_band_widening or facts.has_sink)
         and not facts.has_epilogue_gate
         and not _thd_decode_leg(caps, facts)
         and nonpaged_thd_split_choice(caps, facts)[0] <= 1
@@ -4136,6 +4137,17 @@ def sm80_dense_split_choice(facts) -> int:
         return 1
     sets = _knob_sets(spec, facts)
     return (sets[0].split_kv or 1) if sets else 1
+
+
+def sm80_small_grid(facts) -> bool:
+    """Whether the SM80 engines plan ``facts`` with the small-grid split (``_sm80_small_grid_split``, whole-group PackGQA at the
+    engines' default tiles): the regime placement keys A100 small-grid decode on, read from the planner."""
+    from .kernels.sm80.f16_k_prefetch.contract import NAME
+
+    spec = next((s for s in ENGINE_SPECS if s.name == NAME), None)
+    if spec is None or not facts.h_kv or facts.h_q % facts.h_kv:
+        return False
+    return _sm80_small_grid_split(spec.capabilities, facts, 0, 0, facts.h_q // facts.h_kv)
 
 
 def sm100_dense_split_choice(row: str, facts) -> int:

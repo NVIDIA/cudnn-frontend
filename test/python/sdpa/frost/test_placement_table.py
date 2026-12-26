@@ -89,7 +89,10 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert (
             mask in ("none", "window", "window_narrow", "causal_br", "causal_tl")
             and isinstance(sink, bool)
-            and (group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache") or _SM120_PLAN_GROUP.fullmatch(group))
+            and (
+                group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache", "gqa_fill")
+                or _SM120_PLAN_GROUP.fullmatch(group)
+            )
         )
         # A planned-launch group (`_sm120_dense_q_plan`) keys SM120 padded-Q paged prefill only.
         assert not _SM120_PLAN_GROUP.fullmatch(group) or (row, phase, layout) == ("sdpa_fwd_prefill_sm120", "prefill", "paged"), key
@@ -128,6 +131,31 @@ def test_unmeasured_features_never_reach_the_table(monkeypatch, feature):
     _install(monkeypatch, {pt.class_key(ROW, _facts()): pt.Entry("always", None, "synthetic")})
     assert pt.lookup(ROW, _facts()) is True
     assert pt.lookup(ROW, _facts(**feature)) is None
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("tail", [0, 1], ids=["aligned", "off-tile"])
+def test_sm103_underfilled_thd_gqa_does_not_borrow_the_prefill_entry(monkeypatch, tail):
+    """Changing just the cache can leave query tiles unchanged while taking a graph outside the transfer."""
+
+    def graph(q, kv, **over):
+        cfg = dict(b=1, h_q=12, h_kv=4, d_qk=128, d_v=128, thd=True, has_paged_kv=False, s_q=q, s_kv=kv - tail, device_cc=(10, 3), device_sm_count=148)
+        return _facts(**dict(cfg, **over))
+
+    source = graph(512, 1024, device_cc=(10, 0))
+    monkeypatch.setattr(pt, "PART_TRANSFERS", {(10, 3): ((10, 0), frozenset({"synthetic"}))})
+    _install(monkeypatch, {pt.class_key(ROW, source): pt.Entry("always", None, "synthetic")})
+    short, long = graph(512, 1024), graph(512, 32768)
+    assert pt.log2_tiles(short) == pt.log2_tiles(long)
+    assert pt.lookup(ROW, short) is True
+    assert pt.lookup(ROW, long) is None
+    assert pt.lookup(ROW, graph(5, 32768)) is None
+    assert pt.lookup(ROW, graph(512, 32768, device_cc=(10, 0))) is True
+    assert pt.lookup(ROW, graph(512, 32768, device_sm_count=152)) is True
+    # At the same query size the longer cache can justify the backend at a higher launch count.
+    assert pt.lookup(ROW, graph(768, 4608, h_q=20)) is True
+    assert pt.lookup(ROW, graph(768, 12288, h_q=20)) is None
+    assert pt.lookup(ROW, graph(824, 12288, h_q=20)) is True
 
 
 @pytest.mark.L0
@@ -309,6 +337,42 @@ def test_sm80_dense_split_class_reads_the_planner():
 
     assert pt.class_key(row, f(device_sm_count=None))[8] == "gqa"  # the planner splits nothing without the SM count
     assert pt.class_key(row, f(s_q=8))[4:9:4] == ("verify", "gqa")  # spec-decode verify keeps its own classes
+
+
+@pytest.mark.L0
+def test_sm80_small_grid_decode_class_reads_the_planner():
+    """A100 paged single-row bf16 GQA decode whose launch has at most eight units (B x H_kv Q tiles) keys `gqa_fill`, and the SM80
+    planner leads it with two CTAs per SM over those units; larger launches, other parts, f16 and multi-row graphs keep their classes."""
+    from cudnn.sdpa.fwd import heuristics
+
+    row = "sdpa_fwd_prefill_sm80"
+
+    def f(**over):
+        base = dict(b=1, h_q=16, h_kv=2, s_q=1, s_kv=8192, d_qk=128, d_v=128, causal=True, bottom_right=True, page_size=16, padded=True)
+        base.update(device_cc=(8, 0), has_paged_kv=True, device_sm_count=108)
+        base.update(over)
+        return _facts(**base)
+
+    # (overrides, launch units at one Q tile per (batch, KV head))
+    shapes = [(dict(), 2), (dict(b=4, h_kv=2), 8), (dict(b=8, h_kv=1, d_qk=256, d_v=256), 8), (dict(h_q=32, h_kv=8, d_qk=64, d_v=64), 8)]
+    shapes += [(dict(b=16), 32), (dict(b=4, h_q=32, h_kv=4), 16)]
+    for over, units in shapes:
+        x = f(**over)
+        assert pt.class_key(row, x)[8] == ("gqa_fill" if units <= 8 else "gqa"), over
+        if units <= 8:
+            # a batch may be ragged, so B > 1 never splits shallower than the planner's length model
+            split, fill = heuristics.sm80_dense_split_choice(x), min(2 * 108 // units, 108)
+            assert split == fill if x.b == 1 else split >= fill, over
+
+    assert pt.class_key(row, f(device_sm_count=84, device_cc=(8, 6)))[8] == "gqa"
+    assert pt.class_key(row, f(dtype=cudnn.data_type.HALF))[8] == "gqa"
+    assert pt.class_key(row, f(s_q=2))[8] != "gqa_fill"  # multi-token decode keeps its own classes
+    assert pt.class_key(row, f(has_paged_kv=False))[8] != "gqa_fill"
+    # caches shorter than the study measured keep `gqa`, including one 32-key tile the planner leaves unsplit
+    short = dict(h_q=16, h_kv=2, d_qk=256, d_v=256)
+    assert pt.class_key(row, f(s_kv=pt.SM80_SMALL_GRID_MIN_S_KV, **short))[8] == "gqa_fill"
+    for s_kv in (32, pt.SM80_SMALL_GRID_MIN_S_KV - 1):
+        assert pt.class_key(row, f(s_kv=s_kv, **short))[8] == "gqa", s_kv
 
 
 @pytest.mark.L0
