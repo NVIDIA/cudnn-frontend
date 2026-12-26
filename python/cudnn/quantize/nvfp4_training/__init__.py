@@ -12,6 +12,10 @@ from importlib import import_module
 _EXPORT_MODULES = {
     "nvfp4_training_quantize_forward": ".api",
     "nvfp4_weight_2d_quantize_forward": ".api",
+    "rmsnorm_rht_nvfp4_quantize_forward": ".fused_api",
+    "swiglu_nvfp4_quantize_forward": ".fused_api",
+    "swiglu_nvfp4_quantize_backward": ".fused_api",
+    "nvfp4_adamw_step_forward": ".fused_api",
 }
 
 __all__ = list(_EXPORT_MODULES)
