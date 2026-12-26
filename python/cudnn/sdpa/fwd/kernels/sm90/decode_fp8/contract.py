@@ -63,12 +63,12 @@ class Geometry:
         )
 
     def compiled_mismatch(self, template, params, knobs):
-        from .config import TemplateParams
-
+        # By name: config imports this module, so importing config here would close a cycle.
+        own = f"{__package__}.config"
         config = dict(template=template, query_tile=self.query_tile, kv_tile=self.kv_tile, split_kv=params.split_kv)
         expected = dict(template=self.template, query_tile=knobs.tile_m, kv_tile=knobs.tile_n, split_kv=knobs.split_kv)
-        if type(params) is not TemplateParams:
-            return config, f"compiled parameters belong to {type(params).__module__}, expected {TemplateParams.__module__}"
+        if (type(params).__module__, type(params).__qualname__) != (own, "TemplateParams"):
+            return config, f"compiled parameters belong to {type(params).__module__}, expected {own}"
         return config, None if config == expected else f"expected {expected}"
 
 
