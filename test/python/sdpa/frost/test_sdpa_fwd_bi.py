@@ -1898,20 +1898,23 @@ def _d256_stress_plan(run, reqs, half_reqs, dtype):
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-@pytest.mark.parametrize("d", [128, 64, 256])
-def test_fp8_kv_raw_slots_under_warm_stress(d):
+@pytest.mark.parametrize("d, page", [(128, 64), (64, 64), (256, 64), (128, 2)], ids=["d128", "d64", "d256", "d128-page2"])
+def test_fp8_kv_raw_slots_under_warm_stress(d, page):
     """FP8 K/V: the converter warps hand each raw slot back to the load warp's TMA right after widening it (AGENTS.md
     Rule 11). A paged prefill that refills the slots many times per CTA stores the same O and Stats bytes across warm
-    launches and launches behind a shared-memory poison. D64 runs a ring of two raw slots per side. D256 runs one K slab
+    launches and launches behind a shared-memory poison. D64 runs a ring of two raw slots per side; at page 2 the load
+    warp's lanes refill the one raw slot per side with cp.async instead of TMA. D256 runs one K slab
     and one V slab per CTA of the pair, which its load and store warps widen and its load warp refills; its control runs in clusters of two,
     and its reference is the half rows over the widened K/V."""
     import warm_stress
 
     if d not in FP8_KV_DIMS:
         pytest.skip(f"the class takes FP8 K/V at D{d} on SM100 / SM103 / SM107")
+    if page < 8 and _SM not in (100, 103):
+        pytest.skip("the class gathers FP8 K/V pages below 8 keys on SM100 / SM103")
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn)
-    run = _dense(reqs, _full(reqs), d, dtype, page=64)
+    run = _dense(reqs, _full(reqs), d, dtype, page=page)
     run.g.select_plan(0)
     run.g.build_plans()
     run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
@@ -1924,7 +1927,7 @@ def test_fp8_kv_raw_slots_under_warm_stress(d):
         thread_blocks = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
         refills = sum(t + 1 for q, _, _ in reqs for t in range(-(-q.shape[0] // 128)))
     case = warm_stress.StressCase(
-        name=f"BI FP8 K/V raw slots (D{d} paged prefill, page 64)",
+        name=f"BI FP8 K/V raw slots (D{d} paged prefill, page {page})",
         launch=lambda: run.g.execute(run.vp, run.ws),
         outputs={"o": run.out["o"], "stats": run.out["stats"]},
         thread_blocks=thread_blocks,
@@ -2145,6 +2148,58 @@ def test_fp8_kv_d256_small_pages_keep_the_page16_rows(page):
         torch.cuda.synchronize()
         _assert_rows_equal(reference, small.rows(), f"{phase}, page {page}, CUDA graph replay")
     assert splits == {0, 1, 2}, splits
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103) or 128 not in FP8_KV_DIMS, reason="the single-Q body gathers FP8 K/V pages below 8 keys on SM100 / SM103")
+@pytest.mark.parametrize("page", [1, 2, 4])
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("scales", ["tensor", "token_head"])
+def test_fp8_kv_small_pages_keep_the_page16_rows(scales, d, page):
+    """FP8 K/V at D64 / D128 over pools of 1, 2 and 4 keys per page (the single-Q body's TMA-LDG warp copies each raw tile
+    with cp.async), with per-tensor descales or per-(token, KV head) scales, store the bytes the same rows store at page 16
+    under every offered plan and CUDA graph replay, for decode, multi-token decode, verify-width steps and chunked prefill."""
+    if scales == "token_head" and d not in TH_KV_DIMS:
+        pytest.skip(f"the class takes per-key scales at D{d} here")
+    dtype = torch.bfloat16
+    if scales == "token_head":
+        reqs, descale = _th_problem(d, lengths=_lengths_for(d)), {}
+    else:
+        reqs, descale = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn), {"descale": _DESCALE}
+    n = reqs[0][0].shape[0]
+    steps = {
+        "decode": [(0, p, p + 1) for p in (0, 511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)],
+        "multi-token decode": [(0, n - 4, n), (1, 513, 517), (2, 60, 64)],
+        "verify": [(0, n - 32, n), (1, 517 - 64, 517), (2, 48, 64)],
+        "chunked prefill": [(0, 300, 700), (1, 0, 517), (3, 0, 1)],
+    }
+    for phase, segments in steps.items():
+        reference = _dense(reqs, segments, d, dtype, page=16, **descale).launch()
+        small = _dense(reqs, segments, d, dtype, page=page, **descale)
+        assert small.plans, f"{phase}: no plan at page {page}"
+        for plan in small.plans:
+            _assert_rows_equal(reference, small.launch(plan), f"{phase}, page {page}, plan {small.g.get_plan_name_at_index(plan)}")
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            small.launch()
+            cuda_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cuda_graph, stream=stream):
+                small.g.execute(small.vp, small.ws)
+        small.out["o"].fill_(float("nan"))
+        cuda_graph.replay()
+        torch.cuda.synchronize()
+        _assert_rows_equal(reference, small.rows(), f"{phase}, page {page}, CUDA graph replay")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM in (100, 103) or 128 not in FP8_KV_DIMS, reason="the class gathers FP8 K/V pages below 8 keys on SM100 / SM103")
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_fp8_kv_small_pages_off_sm100_get_no_plan(page):
+    """Off SM100 / SM103 (SM90's class, SM107's row on the shared body) FP8 K/V over pages below 8 keys is declined while
+    plans are ranked."""
+    reqs = _problem(torch.bfloat16, 128, kv_dtype=torch.float8_e4m3fn)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        _dense(reqs, _paged_decode(reqs), 128, torch.bfloat16, page=page, descale=_DESCALE)
 
 
 @pytest.mark.L0
@@ -3239,7 +3294,7 @@ def test_nvfp4_kv_with_key_mask_gets_no_plan():
 @pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103 / SM107")
 @pytest.mark.parametrize("page", [1, 2, 4])
 def test_nvfp4_kv_over_small_pages_gets_no_plan(page):
-    """Pages below 8 keys are gathered for FP16 / BF16 K/V only: an FP4_E2M1 K / V decode over them is declined while
+    """Pages below 8 keys are gathered for FP16 / BF16 or FP8 K/V only: an FP4_E2M1 K / V decode over them is declined while
     plans are ranked."""
     reqs = _nvfp4_problem(128)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
