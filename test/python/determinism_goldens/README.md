@@ -13123,6 +13123,41 @@ skips, because no baseline exists for that runtime. SM103 is unverified.
 `warm_stress` is not run; the existing simplified sparse attention suite
 does not use it either, and these kernels are unchanged.
 
+### Hq32 on the fixed-chunk kernel — 2026-12-26
+
+On SM100 and SM103, Hq32 now runs `sparse_attention_bi_selected` (other
+devices, SM107 included, keep the previous kernel): each row is reduced in fixed
+512-key chunks folded in chunk order, on one CTA per row range (walk) or
+one CTA per chunk plus a fixup kernel (split), chosen by batch size. The
+summation order differs from the previous one-CTA kernel, so the three Hq32
+goldens changed; Hq16 and Hq96 are untouched.
+
+- The new Hq32 records were taken on the same runtime as the committed set
+  (directory `6be875a1049be7e8`: B200 1000 W, 148 SMs, driver 580.178.04,
+  PyTorch 2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0) in a fresh directory,
+  in a run where all 35 selected-forward cases passed, the FP32 reference
+  included.
+- Against the committed files: inputs identical for all nine routes; output
+  and LSE byte-identical for the six Hq16 and Hq96 routes; output and LSE
+  differ for the three Hq32 routes, which were replaced.
+- The scheduling-boundary test gains `h32-k2048`: its 2 × SMs + 1 rows run
+  walk and each single row runs split, and the rows match byte for byte.
+- SM100 functional part (148 SMs, cuDNN 9.27.0): 27 passed, 9 golden skips
+  (no baseline for that runtime). SM103 is unverified.
+- The exponent then changed from ex2(fma(S, c, -rn(max S * c))) to
+  ex2(rn(rn(S - max S) * c)), so the max slot weighs exactly 1. With one live
+  key and scaled logits near 7e9, the old form returned LSE -inf. Re-recorded
+  on the same runtime in a fresh directory, in a run where all 46
+  selected-forward cases passed, the FP32 reference included: inputs and
+  outputs identical for all nine routes; the LSE differs for Hq32 top-k 512
+  and 2048, which were replaced. Hq32 top-k 1024 is byte-identical.
+- The fold then kept chunk maxes unscaled and scales only their difference,
+  ex2(rn(rn(m_c - top) * c)): two chunk maxes 64 apart near 2^30 had weighed
+  0.5 instead of 0.982. Re-recorded the same way (52 of 52 selected-forward
+  cases passed): inputs identical for all nine routes; output and LSE differ
+  for Hq32 top-k 1024 and 2048 (more than one chunk), which were replaced.
+  Hq32 top-k 512 (one chunk) is byte-identical.
+
 ### SM107 — 2026-12-25
 
 One Rubin GPU (cc 10.7, 216 SMs, 2300 W), PyTorch 2.14.1+cu130, cuDNN

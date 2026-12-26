@@ -101,3 +101,40 @@ def test_rejects_unsupported_inputs():
         call(query.clone().requires_grad_(), key, value, indices, lengths)
     with pytest.raises(NotImplementedError, match="autograd"):
         call(query, key, value, indices, lengths, out=torch.empty_like(query).requires_grad_())
+
+
+# Scaled logits near 7e9: the max slot's weight must be exactly 1, so one live key returns its value row bit for bit.
+@pytest.mark.L0
+@pytest.mark.parametrize("heads", [16, 32, 96])
+@pytest.mark.parametrize("count", [1, 300])
+def test_one_live_key_large_logits(heads, count):
+    tokens = 64
+    key, value = pool(tokens)
+    key = torch.full_like(key, 16384.0)
+    query = torch.full((count, heads, 256), 17920.0, dtype=torch.bfloat16, device="cuda")
+    indices = torch.randint(0, tokens, (count, 2048), dtype=torch.int32, device="cuda")
+    lengths = torch.ones(count, dtype=torch.int32, device="cuda")
+    actual = run(query, key, value, indices, lengths)
+    expected = value[indices[:, 0].long(), 0][:, None, :].expand(count, heads, 256)
+    assert torch.equal(actual["output"], expected)
+    assert torch.isfinite(actual["lse"]).all()
+
+
+# Two chunks whose maxes differ by 64 near 2^30: rn(max * c) maps both to one value, but the second chunk's weight is
+# 1 / (1 + e^-4). Every input and every FP32 partial sum of S is exact.
+@pytest.mark.L0
+@pytest.mark.parametrize("heads", [16, 32, 96])
+@pytest.mark.parametrize("count", [1, 300])
+def test_two_chunks_close_large_logits(heads, count):
+    query = torch.full((count, heads, 256), 2048.0, dtype=torch.bfloat16, device="cuda")
+    query[..., 0] = 1.0
+    key = torch.full((2, 1, 256), 2048.0, dtype=torch.bfloat16, device="cuda")
+    key[0, 0, 0] = 0.0
+    key[1, 0, 0] = 64.0
+    value = torch.zeros(2, 1, 256, dtype=torch.bfloat16, device="cuda")
+    value[1] = 1.0
+    indices = torch.zeros(count, 1024, dtype=torch.int32, device="cuda")
+    indices[:, 512:] = 1
+    lengths = torch.full((count,), 1024, dtype=torch.int32, device="cuda")
+    actual = run(query, key, value, indices, lengths)
+    check_reference(query, key, value, indices, lengths, actual)
