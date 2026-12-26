@@ -750,7 +750,11 @@ def unread_matrix_loads(sass_lines) -> list:
                 break
             ops = [o.strip() for o in rest.split(",")]
             nd = 0 if op.startswith(("ST", "RED", "ATOM")) else 1
-            widths = [4, 4, 2, 4] if op.startswith("HMMA.16816.F32") else [2, 4, 2, 2] if op.startswith("HMMA.16816.F16") else None
+            widths = (
+                [4, 4, 2, 4]
+                if op.startswith(("HMMA.16816.F32", "QMMA.16832"))
+                else [4, 4, 2, 4, 1, 1] if op.startswith("QMMA.SF.16832") else [2, 4, 2, 2] if op.startswith("HMMA.16816.F16") else None
+            )
             if widths is None:
                 wide = re.search(r"\.(64|128)\b", op)
                 widths = [{None: 1, "64": 2, "128": 4}[wide.group(1) if wide else None]] * len(ops)

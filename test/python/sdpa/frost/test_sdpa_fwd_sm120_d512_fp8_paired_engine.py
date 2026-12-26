@@ -106,3 +106,137 @@ def test_mxfp8_selected_body_and_retired_legacy_record(monkeypatch, split):
     g.select_plan(len(g.plans) - 1)
     with pytest.raises((NotImplementedError, RuntimeError, cudnn.cudnnGraphNotSupportedError), match="owned by"):
         g.check_support()
+
+
+def _verify_launch_grid(launch, expected_blocks: int, case_name: str) -> bool:
+    """Verify the main CUDA launch grid via launch_records.kernel_records when CUPTI records it."""
+    from launch_records import kernel_records
+
+    launch_error = None
+
+    def checked_launch() -> None:
+        nonlocal launch_error
+        try:
+            launch()
+            torch.cuda.synchronize()
+        except Exception as exc:
+            launch_error = exc
+            raise
+
+    try:
+        records = kernel_records(checked_launch)
+    except Exception:  # noqa: BLE001 -- CUPTI unavailable on this box
+        if launch_error is not None:
+            raise launch_error
+        return False
+    kernels = [r for r in records if all(tok not in r.name.lower() for tok in ("memset", "memcpy", "_reset_amax_kernel", "_unscale_amax_kernel"))]
+    if not kernels or any(r.grid is None for r in kernels):
+        return False
+    grids = [r.grid for r in kernels]
+    assert grids == [(expected_blocks, 1, 1)], f"{case_name}: expected launch grid [({expected_blocks}, 1, 1)], got {grids}"
+    return True
+
+
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group("gpu_exclusive")
+@pytest.mark.parametrize("body", ["fp8", "mxfp8"])
+@pytest.mark.parametrize("in_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_d512_fp8_mxfp8_slab_refill_warm_stress(body, in_dtype):
+    """Warm stress of Q-slab handoff and K/V refills across persistent SM120 CTAs (Rule 11)."""
+    import inspect
+    import math
+    import os
+
+    from cudnn.sdpa.fwd.api_dsl import _device_sm_count
+    from warm_stress import StressCase, assert_warm_stress
+
+    forced = int(os.environ.get("FROST_THD_CTAS", "0"))
+    per_sm = max(1, int(os.environ.get("FROST_THD_CTAS_PER_SM", "1")))
+    cap = forced if forced > 0 else max(1, _device_sm_count(torch.device("cuda")) * per_sm)
+    hq, hk, sq, skv, d = 8, 4, 256, 1024, 512
+    b = max(4, math.ceil(2 * cap / (hq * (sq // 64))))
+    units = b * hq * (sq // 64)
+    blocks = min(units, cap)
+    assert units >= 2 * blocks
+
+    if body == "fp8":
+        import test_sdpa_prepared_fp8 as shared
+
+        g, vp, ws, bufs, _ = shared._case(arch="sm120", b=b, heads=(hq, hk), d=d, sq=sq, skv=skv, dtype=in_dtype, output_dtype=torch.bfloat16, split_kv=1)
+        _identity(g, _FP8, "prefill_d512_fp8", 1)
+        compiled = g._compiled_plans[g._plan_index]._compiled
+        api = inspect.getclosurevars(compiled.default_stream).nonlocals["api"]
+        assert api._persistent_ctas(bufs["q"].device) == cap
+        launch = lambda: g.execute(vp, ws)
+        launch()
+        shared._check(bufs, thd=False, sq=sq, skv=skv)
+        outputs = {"o": bufs["o"].transpose(1, 2), "lse": bufs["lse"], "amax_o": bufs["amax_o"]}
+    else:
+        import cudnn
+        import test_sdpa_fwd_mxfp8_sm120 as mx
+
+        q_op, k_op, v_op = mx._draw(b, hq, hk, sq, skv, d, d, in_dtype)
+        qb, kb, vb = mx._bshd(q_op.data), mx._bshd(k_op.data), mx._bshd(v_op.data)
+        ob_storage = torch.full((b, sq, hq, d), float("nan"), device="cuda", dtype=torch.bfloat16)
+        ob = ob_storage.transpose(1, 2)
+        lseb = torch.full((b, hq, sq, 1), float("nan"), device="cuda", dtype=torch.float32)
+        amax_buf = torch.full((1, 1, 1, 1), float("nan"), device="cuda", dtype=torch.float32)
+        io_dt = cudnn.data_type.FP8_E4M3 if in_dtype == torch.float8_e4m3fn else cudnn.data_type.FP8_E5M2
+        g = cudnn.pygraph(
+            io_data_type=io_dt,
+            intermediate_data_type=cudnn.data_type.FLOAT,
+            compute_data_type=cudnn.data_type.FLOAT,
+        )
+        tq, tk, tv = g.tensor_like(qb), g.tensor_like(kb), g.tensor_like(vb)
+        sfq_t, sfk_t, sfv_t = (mx._sf_tensor(g, op.sf_dims) for op in (q_op, k_op, v_op))
+        to, ts, tamax = g.sdpa_mxfp8(
+            q=tq,
+            k=tk,
+            v=tv,
+            descale_q=sfq_t,
+            descale_k=sfk_t,
+            descale_v=sfv_t,
+            generate_stats=True,
+            attn_scale=d**-0.5,
+            use_causal_mask=True,
+        )
+        to.set_output(True).set_dim([b, hq, sq, d]).set_stride(list(ob.stride())).set_data_type(cudnn.data_type.BFLOAT16)
+        ts.set_output(True).set_dim([b, hq, sq, 1]).set_stride(list(lseb.stride())).set_data_type(cudnn.data_type.FLOAT)
+        tamax.set_output(True).set_dim([1, 1, 1, 1]).set_stride([1, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+        mx._select_engine(g, _MXFP8, pack_gqa=False)
+        g.check_support()
+        g.build_plans()
+        _identity(g, _MXFP8, "prefill_d512_mxfp8", 1)
+        compiled = g._compiled_plans[g._plan_index]._compiled
+        api = inspect.getclosurevars(compiled.default_stream).nonlocals["api"]
+        assert api._persistent_ctas(qb.device) == cap
+        ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+        vp = {
+            tq: qb,
+            tk: kb,
+            tv: vb,
+            sfq_t: q_op.sf,
+            sfk_t: k_op.sf,
+            sfv_t: v_op.sf,
+            to: ob,
+            ts: lseb,
+            tamax: amax_buf,
+        }
+        launch = lambda: g.execute(vp, ws)
+        launch()
+        assert torch.isfinite(ob_storage).all() and torch.isfinite(lseb).all()
+        outputs = {"o": ob_storage, "lse": lseb, "amax_o": amax_buf}
+
+    _verify_launch_grid(launch, blocks, f"sm120-d512-{body}-{in_dtype}")
+    assert_warm_stress(
+        StressCase(
+            name=f"sm120-d512-{body}-{in_dtype}",
+            launch=launch,
+            outputs=outputs,
+            thread_blocks=blocks,
+            refills_per_launch=units // blocks,
+        ),
+    )
