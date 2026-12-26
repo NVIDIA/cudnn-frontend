@@ -140,28 +140,35 @@ def test_padded_envelope_record_uses_the_explicit_owner():
     _check(bufs)
 
 
-def _actual_launch_grids(launch):
-    """Return CUDA launch grids for non-memset/memcpy kernels, or None when CUPTI records no CUDA activity."""
-    import json
-    import tempfile
-    from torch.profiler import ProfilerActivity, profile
+def _verify_launch_grid(launch, expected_blocks: int, case_name: str) -> bool:
+    """Verify the CUDA launch grid via launch_records.kernel_records when CUPTI records it."""
+    from launch_records import kernel_records
 
-    prof = profile(activities=[ProfilerActivity.CUDA])
+    def report(text: str) -> None:
+        try:
+            import frost_routing
+
+            frost_routing.measured(f"d512 warm stress launch grid {case_name}", text)
+        except ImportError:
+            pass
+
     try:
-        prof.start()
-    except Exception:  # noqa: BLE001 -- CUPTI unavailable on this box
-        return None
-    try:
-        launch()
-        torch.cuda.synchronize()
-    finally:
-        prof.stop()
-    with tempfile.NamedTemporaryFile(suffix=".json") as f:
-        prof.export_chrome_trace(f.name)
-        with open(f.name) as trace:
-            events = json.load(trace).get("traceEvents", [])
-    kernels = [e for e in events if e.get("cat") == "kernel" and "memset" not in e["name"].lower() and "memcpy" not in e["name"].lower()]
-    return [e["args"]["grid"] for e in kernels] if kernels else None
+        records = kernel_records(launch)
+    except Exception as exc:  # noqa: BLE001 -- CUPTI unavailable on this box
+        report(f"unverified ({type(exc).__name__}: {exc})")
+        return False
+    kernels = [r for r in records if "memset" not in r.name.lower() and "memcpy" not in r.name.lower()]
+    if not kernels:
+        report("unverified (CUPTI recorded no kernels)")
+        return False
+    if any(r.grid is None for r in kernels):
+        report("unverified (profiler trace omitted grid metadata)")
+        return False
+    grids = [r.grid for r in kernels]
+    expected = [(expected_blocks, 1, 1)]
+    assert grids == expected, f"expected launch grid {expected}, got {grids}"
+    report(f"verified: {grids}")
+    return True
 
 
 @pytest.mark.gpu_exclusive
@@ -250,9 +257,7 @@ def test_d512_slab_refill_warm_stress(mode, dtype):
             torch.testing.assert_close(lse[bi].double(), scores.logsumexp(-1), atol=3e-4, rtol=3e-4)
         outputs = {"o": o_storage, "lse": lse}
         refills = units // blocks
-    grids = _actual_launch_grids(launch)
-    if grids is not None:
-        assert grids == [[blocks, 1, 1]], f"expected launch grid [[{blocks}, 1, 1]], got {grids}"
+    _verify_launch_grid(launch, blocks, f"sm120-d512-{mode}-{dtype}")
     assert_warm_stress(
         StressCase(
             name=f"sm120-d512-{mode}-{dtype}",
