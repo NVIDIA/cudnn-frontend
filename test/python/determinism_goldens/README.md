@@ -15,11 +15,11 @@ rendering. Forward only; no golden recorded.
   uniform lengths declared without them, unsplit and at split 4, and a page-64 pool (lengths 1100, 0, 129, 640) unsplit
   and at split 4.
 - `test_swap_ab_decode_matches_the_reference` checks D64 and D128, dense and paged, MHA and groups of 3, 4 and 8, FP16
-  and BF16, split and unsplit, against the FP32 reference.
+  and BF16, split and unsplit, off the 128-key tile and under a sliding window, against the FP32 reference.
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| GR100 (SM107, 208 SMs) | cuDNN 9.30.0.32, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_decode_swap_ab_d128_sm107.py` | 13 passed |
+| GR100 (SM107, 208 SMs) | cuDNN 9.30.0.32, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_decode_swap_ab_d128_sm107.py` | 16 passed |
 
 Not covered: goldens, SM107 parts with other SM counts, D64 and FP16 in the determinism cases (the numerics cases run both).
 
