@@ -306,13 +306,15 @@ class SM90DecodeFp8:
         if cutlass.const_expr(self.kv_lens_present):
             kv_len = cutlass.min(cutlass.Int32(seq_kv_lens[b]), kv_len)
         first, end = None, None
+        lo_key = cutlass.Int32(0)
         if cutlass.const_expr(self.window_left is not None):
             # Only the tiles from the chunk's first token's window start to its last token's diagonal hold a visible key.
             shift = cutlass.Int32(0)
             if cutlass.const_expr(not self.top_left):
                 shift = kv_len - q_len
             last_tok = (cutlass.min(row0 + N, G * self.s_q) - 1) // G
-            first = cutlass.max(row0 // G + shift - self.window_left, 0) // KT
+            lo_key = cutlass.max(row0 // G + shift - self.window_left, 0)
+            first = lo_key // KT
             end = (cutlass.max(last_tok + shift + 1, 0) + (KT - 1)) // KT
         t0, t1 = kv_tile_range(kv_len, split, self.split_kv, first, end)
         # A runtime descale product can underflow to zero, and (-inf) * 0 would turn the empty running maximum and masked
@@ -330,7 +332,7 @@ class SM90DecodeFp8:
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.mbarrier_arrive(qbar.get_barrier(0))
             else:
-                self.transpose_v(smem, vrpipe, vpipe, warp - 2, t0, t1, kv_len)
+                self.transpose_v(smem, vrpipe, vpipe, warp - 2, t0, t1, kv_len, lo_key)
         elif warp < 8:
             cute.arch.setmaxregister_increase(232)
             qbar.wait(0, 0)
@@ -432,9 +434,10 @@ class SM90DecodeFp8:
         return page_k, page_v
 
     @cute.jit
-    def transpose_v(self, smem, vrpipe, vpipe, part, t0, t1, kv_len):
-        """Warps 2 and 3: V^T of each raw tile, head columns [64 part, 64 part + 64); rows past the KV length are
-        zeroed first, so a NaN byte there cannot reach P V."""
+    def transpose_v(self, smem, vrpipe, vpipe, part, t0, t1, kv_len, lo_key):
+        """Warps 2 and 3: V^T of each raw tile, head columns [64 part, 64 part + 64); rows past the KV length, and under a
+        window the rows before ``lo_key`` (the chunk's first visible key, left of every row's window), are zeroed first, so
+        a NaN byte there (a recycled page) cannot reach P V as 0 x NaN."""
         lane = cute.arch.lane_idx()
         lane_parts = [fp8_transpose_lane(part * 64 + 32 * blk, lane, KT * 128) for blk in range(2)]
         rst = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stages)
@@ -451,6 +454,14 @@ class SM90DecodeFp8:
                     c = part * 4 + idx % 4
                     cute.make_tensor(raw + r * 128 + ((c ^ (r % 8)) * 16), cute.make_layout(16)).fill(0)
                 cute.arch.sync_warp()
+            if cutlass.const_expr(self.window_left is not None):
+                dead = cutlass.min(lo_key - t * KT, KT)
+                if dead > 0:
+                    for idx in cutlass.range(lane, dead * 4, 32, unroll=1):
+                        r = idx // 4
+                        c = part * 4 + idx % 4
+                        cute.make_tensor(raw + r * 128 + ((c ^ (r % 8)) * 16), cute.make_layout(16)).fill(0)
+                    cute.arch.sync_warp()
             src = cutlass.Int32(raw.toint())
             dst = cutlass.Int32((smem.v.data_ptr() + hst.index * (KT * D)).toint())
             for blk in cutlass.range_constexpr(2):

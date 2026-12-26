@@ -531,6 +531,7 @@ def _window(mask, left):
         (4, (16, 4), "bottom_right", 3, 129),
         (3, (40, 8), "top_left", 2, 64),
         (8, (20, 2), "bottom_right", 2, 200),
+        (6, (24, 2), "bottom_right", 2, 100),
     ],
 )
 def test_sm90_fp8_decode_window_matches_reference(sq, heads, mask, split_kv, left):
@@ -540,6 +541,25 @@ def test_sm90_fp8_decode_window_matches_reference(sq, heads, mask, split_kv, lef
     g.execute(vp, ws)
     torch.cuda.synchronize()
     _check(bufs, mask, left)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv", [1, 2])
+def test_sm90_fp8_decode_window_ignores_pages_left_of_the_window(split_kv):
+    """One query over 256 keys in pages of 16 under a 16-key window sees page 15 alone. NaN in the K and V of pages 0-14
+    (a serving stack recycles pages that leave the window), pages 8-14 inside the walked 128-key tile, reaches neither O
+    nor Stats."""
+    left = 16
+    g, vp, ws, bufs, _ = _decode_case(
+        split_kv=split_kv, b=1, sq=1, skv=256, heads=(8, 1), page_size=16, output_dtype=torch.bfloat16, sdpa_kwargs=_window("bottom_right", left)
+    )
+    for name in ("k", "v"):
+        table = bufs[name + "_table"].view(1, -1)
+        for page in range(15):
+            bufs[name + "_pool"].view(torch.uint8)[int(table[0, page])] = 0x7F  # NaN in E4M3 and E5M2
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    _check(bufs, "bottom_right", left)
 
 
 @pytest.mark.L0
