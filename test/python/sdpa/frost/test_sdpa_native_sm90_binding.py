@@ -49,6 +49,27 @@ def _bind(s, facts, thd, workspace=0x30000, stream=17):
 
 
 @pytest.mark.cpu_only_test
+def test_dense_bias_null_score_max_rejected_before_launch():
+    # An integer address carries no observed span. Use the Python frame and a recorder, never a device launch.
+    spec, facts, frames = _spec(False)
+    spec.native = None
+    spec.has_score_max = spec.has_bias = True
+    spec.bias_expect = "bfloat16"
+    for name in ("bias_ptr", "bias_strides", "bias_extents", "score_max_ptr", "score_max_strides"):
+        spec.index[name] = len(spec.template)
+        spec.template.append(None)
+    sq, sk = spec.s_q_max, spec.s_k_max
+    facts["bias"] = prep.BufferFacts(0x30000, spec.bias_expect, (2, 0), sq * sk, (1, 1, sq, sk), (sq * sk, sq * sk, sk, 1))
+    facts["score_max"] = facts["lse"]._replace(ptr=0x40000, span=-1)
+    spec.fn(*prep.bind_dense(spec, facts, 17, 17))
+    assert frames[0][spec.index["score_max_ptr"]] == 0x40000
+    facts["score_max"] = facts["score_max"]._replace(ptr=0)
+    with pytest.raises(ValueError, match="score_max_tensor.*non-null"):
+        spec.fn(*prep.bind_dense(spec, facts, 17, 17))
+    assert len(frames) == 1
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("permutation", list(itertools.permutations(range(3))))
 @pytest.mark.parametrize("wide", [False, True])

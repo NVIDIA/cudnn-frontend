@@ -9,8 +9,6 @@ from dataclasses import dataclass, replace
 from cudnn import data_type
 from cudnn.frost.tile_dsl.constants import SCHED_NATURAL
 
-from .config import page_served
-
 NAME = "sdpa_fwd_sm90_decode_fp8"
 TEMPLATE_NAME = "decode_fp8"
 KERNEL_FILE = "sm90/decode_fp8/kernel.py"
@@ -18,6 +16,11 @@ LEGACY_ROW = "sdpa_fwd_prefill_sm90"
 # The MMA N axis: the KV head's query rows (H_q / H_kv heads x S_q tokens).
 MAX_ROWS = 64
 KV_TILE = 128
+
+
+def page_served(page_size: int) -> bool:
+    """Dense K/V (0), a page that divides the 128-key tile (at least the 8-row swizzle atom), or whole tiles per page."""
+    return page_size == 0 or (8 <= page_size <= 128 and 128 % page_size == 0) or (page_size > 128 and page_size % 128 == 0)
 
 
 def query_rows(facts) -> int:
@@ -60,12 +63,12 @@ class Geometry:
         )
 
     def compiled_mismatch(self, template, params, knobs):
-        from .config import TemplateParams
-
+        # By name: config imports this module, so importing config here would close a cycle.
+        own = f"{__package__}.config"
         config = dict(template=template, query_tile=self.query_tile, kv_tile=self.kv_tile, split_kv=params.split_kv)
         expected = dict(template=self.template, query_tile=knobs.tile_m, kv_tile=knobs.tile_n, split_kv=knobs.split_kv)
-        if type(params) is not TemplateParams:
-            return config, f"compiled parameters belong to {type(params).__module__}, expected {TemplateParams.__module__}"
+        if (type(params).__module__, type(params).__qualname__) != (own, "TemplateParams"):
+            return config, f"compiled parameters belong to {type(params).__module__}, expected {own}"
         return config, None if config == expected else f"expected {expected}"
 
 
