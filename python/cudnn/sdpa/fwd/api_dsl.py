@@ -6112,6 +6112,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 if getattr(self, "_unsplit_sibling", False):
                     # The declared capacity bounds nothing here; a launch too large for two partials runs the sibling.
                     rows = min(rows, rule_tokens)
+                    self._not_implemented_error_if(
+                        rows < 2, "an unbounded-override THD split whose row budget holds fewer than two partial rows runs the unsplit plan"
+                    )
                     # Only the rows bound a launch on this path; B x S_q may exceed Int32.
                     capacity = min(capacity, rows)
                 return thd_split_workspace(base, DEVICE_SPLIT_MAX, capacity, qh, self.head_dim_v, rows=rows)
