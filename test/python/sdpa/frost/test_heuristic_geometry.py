@@ -1211,6 +1211,25 @@ def test_rubin_nonpaged_wide_gqa_decode_packs_on_its_owner(monkeypatch, d_qk, d_
 
 
 @requires_dsl
+@pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged"])
+@pytest.mark.parametrize("s_q", [1, 8])
+def test_rubin_d192_v128_rides_the_swap_ab_tile_for_single_token_only(monkeypatch, s_q, paged):
+    """Half D192 / V128 GQA decode on cc 10.7 leads with the D256 swap-AB tile at one query token; a multi-token graph stays on
+    a multi-Q body."""
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    kw = dict(has_paged_kv=True, page_size=16, padded=True) if paged else {}
+    causal = s_q > 1
+    facts = _facts(
+        b=1, h_q=64, h_kv=4, s_q=s_q, s_kv=131072, d_qk=192, d_v=128, causal=causal, bottom_right=causal, device_cc=(10, 7), device_sm_count=208, **kw
+    )
+    offered = _rubin_offered()
+    plans = heur.recommend("A", facts, offered)
+    assert plans and (plans[0].engine_id == offered["sdpa_fwd_sm107_d256_swap_ab"]) == (s_q == 1)
+
+
+@requires_dsl
 @pytest.mark.parametrize(
     "d_qk,d_v,h_q,h_kv",
     [(192, 128, 64, 4), (512, 512, 64, 1), (128, 128, 8, 1), (128, 128, 24, 8), (256, 256, 8, 1)],
