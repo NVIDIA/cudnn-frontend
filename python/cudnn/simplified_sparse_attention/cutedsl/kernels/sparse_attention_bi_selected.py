@@ -374,26 +374,37 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
 
 
 @cute.kernel
-def _fixup_kernel(mVlen, mO, mLse, mPm, mPl, mPO):
+def _fixup_kernel(mVlen, mO, mLse, mPm, mPl, mPO, NCH: cutlass.Constexpr):
+    """One CTA per (row, head), one thread per d; the chunk partials are loaded together, then folded in order."""
     tidx, _, _ = cute.arch.thread_idx()
-    t, _, _ = cute.arch.block_idx()
+    bid, _, _ = cute.arch.block_idx()
+    t = bid // HG
+    h = bid % HG
     vlen = mVlen[t]
     nch = (vlen + (CHUNK - 1)) // CHUNK
     if nch < 1:
         nch = 1
+    pm = cute.make_rmem_tensor((NCH,), F32)
+    pl = cute.make_rmem_tensor((NCH,), F32)
+    po = cute.make_rmem_tensor((NCH,), F32)
+    for c in cutlass.range_constexpr(NCH):
+        if c < nch:
+            pm[c] = mPm[t, c, h]
+            pl[c] = mPl[t, c, h]
+            po[c] = mPO[t, c, h, tidx]
     O = cute.make_rmem_tensor((1,), F32)
     oc = cute.make_rmem_tensor((1,), F32)
-    for h in cutlass.range(HG):
-        M = F32(NEG)
-        L = F32(0.0)
-        O[0] = F32(0.0)
-        for c in cutlass.range(nch):
-            oc[0] = mPO[t, c, h, tidx]
-            M, L = _fold(M, L, O, mPm[t, c, h], mPl[t, c, h], oc, 1)
-        inv, lse = _finish(M, L)
-        mO[t, h, tidx] = fp_rn.mul(O[0], inv).to(cutlass.BFloat16)
-        if tidx == 0:
-            mLse[t, h] = lse
+    M = F32(NEG)
+    L = F32(0.0)
+    O[0] = F32(0.0)
+    for c in cutlass.range_constexpr(NCH):
+        if c < nch:
+            oc[0] = po[c]
+            M, L = _fold(M, L, O, pm[c], pl[c], oc, 1)
+    inv, lse = _finish(M, L)
+    mO[t, h, tidx] = fp_rn.mul(O[0], inv).to(cutlass.BFloat16)
+    if tidx == 0:
+        mLse[t, h] = lse
 
 
 @cute.jit
@@ -444,7 +455,7 @@ def _launch(
         grid=[grid, 1, 1], block=[NT, 1, 1], smem=SMEM, stream=stream
     )
     if cutlass.const_expr(MODE == SPLIT):
-        _fixup_kernel(mVlen, mO, mLse, mPm, mPl, mPO).launch(grid=[TQ, 1, 1], block=[FIX_NT, 1, 1], stream=stream)
+        _fixup_kernel(mVlen, mO, mLse, mPm, mPl, mPO, NCH).launch(grid=[TQ * HG, 1, 1], block=[FIX_NT, 1, 1], stream=stream)
 
 
 _cache = {}
