@@ -1302,11 +1302,11 @@ def _d192_execute(q, k, v, lens, *, page, split_kv, seed=0):
 
 
 @_gpu
-@pytest.mark.parametrize("split_kv", [1, 4], ids=["unsplit", "split4"])
-@pytest.mark.parametrize("page", [0, 64], ids=["dense", "paged64"])
+@pytest.mark.parametrize(("page", "split_kv"), [(0, 1), (64, 1), (64, 4)], ids=["dense", "paged64", "paged64_split4"])
 def test_decode_graph_d192_v128_determinism(page, split_kv):
     """The D192/V128 swap-AB plan at a pinned split: bitwise replays with fresh outputs under concurrent work, each sequence's
-    bytes unchanged alone, reordered, duplicated and beside changed neighbors, inputs preserved; the fp32 reference checks the values."""
+    bytes unchanged alone, reordered, duplicated and beside changed neighbors, inputs preserved; the fp32 reference checks the values. A padded dense cache stays unsplit on this row (the shared no-split rule), so only the paged form splits.
+    """
     from determinism_utils import assert_bitwise, assert_replays, snapshot
 
     torch.manual_seed(11)
