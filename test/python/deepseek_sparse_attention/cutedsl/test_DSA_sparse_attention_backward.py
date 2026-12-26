@@ -3792,10 +3792,36 @@ def test_DSA_sparse_attention_backward_sm100_compile_cache_is_device_and_address
     assert compiled == [(0, False), (0, True), (1, False)]
 
 
+@pytest.mark.L1
+@torch_fork_set_rng(seed=20261225)
+def test_DSA_sparse_attention_backward_d576_compile_cache_per_device():
+    """Two same-architecture GPUs need separate launchables even for identical H96 rank plans."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two CUDA devices")
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100_d576 as d576
+
+    artifacts = []
+    d576._compile_d576_2cta.cache_clear()
+    try:
+        for device in (0, 1):
+            with torch.cuda.device(device):
+                _require_h128_two_cta()
+                case = _plan_case(96, 576, 128, s_kv=4096, deterministic=True)
+                plan = case[0]
+                artifact = plan._compiled_kernel
+                plan.compile()
+                assert plan._compiled_kernel is artifact
+                artifacts.append(artifact)
+                _assert_execute_allocates_nothing_and_never_synchronizes(*case)
+        assert artifacts[0] is not artifacts[1]
+    finally:
+        d576._compile_d576_2cta.cache_clear()
+
+
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_output_types_and_address_width(monkeypatch):
-    """D576 artifacts distinguish both address width and the dKV output ABI."""
+    """D576 artifacts distinguish device, address width, dKV output ABI and rank sorting."""
     from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100_d576 as interface
 
     compile_artifact = interface._compile_d576_2cta
@@ -3812,20 +3838,25 @@ def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_output
     try:
         for wide in (False, True):
             for dtype in (torch.bfloat16, torch.float32):
-                artifact = compile_artifact(*args, wide, dkv_dtype=dtype)
-                assert compile_artifact(*args, wide, dkv_dtype=dtype) is artifact
+                artifact = compile_artifact(*args, wide, device_index=0, dkv_dtype=dtype)
+                assert compile_artifact(*args, wide, device_index=0, dkv_dtype=dtype) is artifact
         for topk in (128, 512):
             assert not interface._logical_dkv(128, 8191, 128, topk, False, torch.float32)
             assert interface._logical_dkv(128, 8192, 128, topk, False, torch.float32)
         ordinary = ((10, 0), 128, True, False, False, False, 128, 74)
         for dtype in (torch.bfloat16, torch.float32):
             for logical in (False, True):
-                artifact = compile_artifact(*ordinary, dkv_dtype=dtype, logical_dkv=logical)
-                assert compile_artifact(*ordinary, dkv_dtype=dtype, logical_dkv=logical) is artifact
+                artifact = compile_artifact(*ordinary, device_index=0, dkv_dtype=dtype, logical_dkv=logical)
+                assert compile_artifact(*ordinary, device_index=0, dkv_dtype=dtype, logical_dkv=logical) is artifact
+        rank = dict(rank_rounds=1, rank_sort=True)
+        first = compile_artifact(*args, **rank, device_index=0)
+        assert compile_artifact(*args, **rank, device_index=0) is first
+        assert compile_artifact(*args, **rank, device_index=1) is not first
+        assert compile_artifact(*args, rank_rounds=1, rank_sort=False, device_index=0) is not first
     finally:
         compile_artifact.cache_clear()
 
-    assert len(compiled) == 8
+    assert len(compiled) == 11
 
 
 @pytest.mark.cpu_only_test

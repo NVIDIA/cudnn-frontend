@@ -99,9 +99,11 @@ class SparseAttentionBackward(APIBase):
           slot-private overflow records otherwise; records and planes are
           combined in a fixed order. Shapes whose conflict-rank workspace would
           exceed the ``'shards'`` layout use that layout instead. H128 D512 and
-          H96/H128 D576 two-CTA plans use their own conflict-rank storage where
-          its workspace fits their private-plane layout, and that layout
-          elsewhere.
+          H96/H128 D576 two-CTA plans use their own conflict-rank storage
+          within the private-plane size limit. D576 top-k 128 additionally
+          requires the load-sized layout to fit three quarters of that limit.
+          D576 conflict-rank plans sort rows by KV range for top-k >= 1024
+          and at most 131072 KV rows, which can change dQ rounding.
         - ``'chain'``: the chain relay (every head block of a wave in one
           launch; the CTAs sharing a plane row add along a per-row chain in a
           fixed order) where its workspace fits, and the ``'records'`` rule
@@ -488,6 +490,7 @@ class SparseAttentionBackward(APIBase):
                         self.q_desc.shape[0], self.kv_desc.shape[0], self.q_desc.shape[1], self.topk_idxs_desc.shape[1], self.deterministic, self._dkv_dtype
                     ),
                     _iface_d576._rank_shard_sort(*rank_args),
+                    device_index=self.q_desc.device.index,
                 )
             return
         if self.deterministic and self._device_major == 10:

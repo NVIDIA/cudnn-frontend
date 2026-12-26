@@ -168,9 +168,13 @@ def _compile_d576_2cta(
     dkv_dtype: torch.dtype = torch.bfloat16,
     logical_dkv: bool = False,
     rank_sort: bool = False,
+    *,
+    device_index: int,
 ):
     """Compile from metadata; sequence extents and scale remain runtime inputs.
 
+    Call under the CUDA guard for ``device_index``. Its ordinal is part of the
+    cache key because same-architecture devices own separate launchables.
     ``dkv_dtype`` selects the output type independently of BF16 inputs.
     ``logical_dkv`` selects public-order deposits. FP32 output then doubles as
     the accumulator, while BF16 output is rounded from an FP32 workspace.
@@ -454,6 +458,7 @@ def flash_attn_bwd_sm100_d576_2cta(
             dkv_dtype,
             _logical_dkv(sq, skv, num_heads, max_topk, deterministic, dkv_dtype),
             _rank_shard_sort(skv, max_topk, deterministic, num_heads, dkv_mode),
+            device_index=q.device.index,
         )
         current_stream = resolve_stream(current_stream)
         with torch_stream_context(current_stream):
