@@ -795,8 +795,9 @@ SM120 MXFP8 row (``sdpa_fwd_prefill_sm120_mxfp8``, offered by default): the back
 SDPA on cc 12.x ("MXFP8 SDPA is only supported on Blackwell Data Center architectures"), so the row is the only
 provider there and leads every graph it admits.
 
-Rows with no measurement rank after the backend (``TRAIL_ONLY_ROWS``): SM80, and the SM100 MXFP8 explicit owners
-(offered by default since 2026-11-16) together with the opt-in MXFP8 row they split, outside the windowed squares above.
+Rows with no measurement rank after the backend (``TRAIL_ONLY_ROWS``): SM80, the SM100 MXFP8 explicit owners
+(offered by default since 2026-11-16) together with the opt-in MXFP8 row they split, outside the windowed squares above,
+and the SM107 D64 / D128 swap-AB decode row until a placement fit says where it leads.
 On cc 12.0 the SM80 later-parts body leads causal bf16 D512 GQA THD prefill of at least 128 query rows over paged K/V without a window or sink
 (``_sm120_later_parts_d512_thd_lead``; study sm120_later_parts_d512_thd_20261225, RTX PRO 6000 Server, b 1 / 4, groups 8, s_q
 128-32k, KV up to 131k, eng8 leading): all 172 train cells ran 0.63 of the backend's time (worst 0.89). A 64-cell seeded holdout
@@ -1428,6 +1429,7 @@ TRAIL_ONLY_ROWS = frozenset(
         "sdpa_fwd_sm100_d192_mxfp8_multi_q",
         "sdpa_fwd_sm100_d512_mxfp8_slice_recompute",
         "sdpa_fwd_sm100_d512_mxfp8_retained_p",
+        "sdpa_fwd_sm107_shared_swap_ab",
     }
 )
 """Default-offered rows with no hand-written lead shard: offered after the backend's block, so they serve a graph only when

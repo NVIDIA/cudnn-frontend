@@ -5957,6 +5957,36 @@ def _sm90_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
     return [PlanConfig(engine_id, knobs)] if mismatch(spec.capabilities, facts, knobs) is None else []
 
 
+# The 128-wide swap-AB rendering streams half the D256 tile's bytes per KV tile: the decode-tile split model at this weight
+# (study l3 split rule, pre-registered seen / holdout fit).
+SM107_SHARED_SWAP_STREAM_BYTES = 0.5
+
+
+def _sm107_shared_swap_plan(facts, offered: Dict[str, int]) -> Optional[PlanConfig]:
+    """The leading plan for Rubin half D64 / D128 single-token decode on the SM100 swap-AB body's 128-wide rendering
+    (``sm107/shared_f16_swap_ab/contract.py``), split by the decode-tile model, or None outside its measured domain: S_q 1,
+    a page pool or a dense cache declared without per-batch lengths (a padded dense cache stays unsplit on this row), no
+    sink."""
+    from .kernels.sm107.shared_f16_swap_ab import contract as owner
+
+    if owner.NAME not in offered or facts.s_q != 1 or facts.has_sink or (facts.padded and not facts.has_paged_kv) or not facts.device_sm_count:
+        return None
+    group = facts.h_q // facts.h_kv if facts.h_kv > 0 and facts.h_q % facts.h_kv == 0 else 1
+    split = choose_decode_tile_split_kv(
+        units=facts.b * (facts.h_kv if group > 1 else facts.h_q),
+        kv_tiles=_ceil_div(facts.s_kv, 128),
+        sm_count=facts.device_sm_count,
+        q_tile=owner.QUERY_TILE,
+        launch_cost=0.0 if facts.cuda_graph_replay else _DECODE_TILE_SPLIT_LAUNCH_COST_CC107,
+        device_cc=(10, 7),
+        combine_grid=(facts.b, facts.h_q, facts.s_q),
+        stream_bytes=SM107_SHARED_SWAP_STREAM_BYTES,
+    )
+    knobs = SdpaFwdKnobs(tile_m=owner.QUERY_TILE, tile_n=128, cga=1, sched_policy=0, pack_gqa=group > 1, split_kv=split)
+    spec = next(s for s in ENGINE_SPECS if s.name == owner.NAME)
+    return PlanConfig(offered[owner.NAME], knobs) if mismatch(spec.capabilities, facts, knobs) is None else None
+
+
 def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     """Generate and validate the requested mode before bias recovery."""
     from .kernels.sm107 import d512_half_contract as sm107_wide_half
@@ -5966,7 +5996,9 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     if facts.batch_invariant:
         return _recommend_batch_invariant(kind, facts, offered)
     if sm107_half.in_domain(facts):
-        return _recommend_sm100_implementation(kind, facts, offered, select_sm107_half_geometry, policy=sm100_legacy_policy_spec(sm107_half.LEGACY_ROW))
+        plans = _recommend_sm100_implementation(kind, facts, offered, select_sm107_half_geometry, policy=sm100_legacy_policy_spec(sm107_half.LEGACY_ROW))
+        lead = _sm107_shared_swap_plan(facts, offered) if kind == "A" else None
+        return [lead] + [p for p in plans if p != lead] if lead is not None else plans
     if sm107_wide_half.in_domain(facts):
         return _recommend_sm100_implementation(kind, facts, offered, select_sm107_d512_geometry, policy=sm100_legacy_policy_spec(sm107_wide_half.LEGACY_ROW))
     from .kernels.sm100.d256_f16_contract import in_pilot_domain

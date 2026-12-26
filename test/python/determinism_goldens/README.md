@@ -4,6 +4,25 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM107 D64/D128 swap-AB decode, engine 20588 (2026-12-26 PT)
+
+`sdpa_fwd_sm107_shared_swap_ab` runs Rubin half D64/D128 single-token decode on the SM100 swap-AB body's 128-wide
+rendering. Forward only; no golden recorded.
+
+- `test_sdpa_fwd_decode_swap_ab_d128_sm107.py::test_swap_ab_decode_determinism` pins the row's plan (24/8 heads, packed,
+  BF16, D128) and checks O and FP32 Stats by raw bytes over three replays with fresh outputs, a sequence alone,
+  reordered and duplicated, a changed neighbour and preserved inputs, then the FP32 reference. Cases: a dense cache of
+  uniform lengths declared without them, unsplit and at split 4, and a page-64 pool (lengths 1100, 0, 129, 640) unsplit
+  and at split 4.
+- `test_swap_ab_decode_matches_the_reference` checks D64 and D128, dense and paged, MHA and groups of 3, 4 and 8, FP16
+  and BF16, split and unsplit, against the FP32 reference.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| GR100 (SM107, 208 SMs) | cuDNN 9.30.0.32, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_decode_swap_ab_d128_sm107.py` | 13 passed |
+
+Not covered: goldens, SM107 parts with other SM counts, D64 and FP16 in the determinism cases (the numerics cases run both).
+
 ### FROST KDA and GDN-2 FP16 FP32-residual update (2026-12-24)
 
 FP16 paths in `python/cudnn/linear_attention/frost/common/residual.py` (`residual_operand`, `residual_pair`) now form
