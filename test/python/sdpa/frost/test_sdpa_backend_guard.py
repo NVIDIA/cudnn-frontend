@@ -1243,16 +1243,18 @@ def test_mixed_ragged_decode_engine_guard_is_current(monkeypatch, implementation
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     guarded = set(_bg.MIXED_RAGGED_DECODE_WRONG_O_ENGINES[torch.cuda.get_device_capability()])
     wrong = {}  # plan name (engine and knobs) -> wrong sequences per run, for every guarded plan that builds
+    ran = set()  # engine ids of the plans that ran
     for index in [i for i, p in enumerate(g.plans) if int(p.engine_id) in guarded]:
         try:
             wrong[g.get_plan_name_at_index(index)] = _wrong_sequences(g, pack, o, ref, index, runs=40)
         except cudnn.cudnnGraphNotSupportedError:
             continue
-    if not wrong:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} builds none of the guarded engines for this graph")
+        ran.add(int(g.plans[index].engine_id))
     # D64 fails on engine 3 only: when the backend offers it, the detector must have run it.
     if any(int(p.engine_id) == 3 for p in g.plans):
-        assert any(plan.startswith("eng3_") for plan in wrong), f"engine 3 is offered but never ran: {sorted(wrong)}"
+        assert 3 in ran, f"engine 3 is offered but no engine 3 plan ran (ran: {sorted(ran)})"
+    if not wrong:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers none of the guarded engines {sorted(guarded)} for this graph")
     if recorded is None:
         right = [plan for plan, counts in wrong.items() if not any(counts)]
         assert not right, (
