@@ -594,6 +594,9 @@ def _validate_phase1_kf_inputs(
         raise NotImplementedError("SSA Phase-1 KF requires all inputs on one CUDA device")
     if torch.cuda.get_device_capability(query.device) not in ((10, 0), (10, 3), (10, 7)):
         raise NotImplementedError("SSA Phase-1 KF supports SM100, SM103 and SM107 only; got capability " f"{torch.cuda.get_device_capability(query.device)}")
+    from .backend import _check_dsl_target
+
+    _check_dsl_target(torch.cuda.get_device_capability(query.device))
 
     expected_teacher_scale = 1.0 / math.sqrt(_KF_TEACHER_DIM)
     expected_student_scale = 1.0 / math.sqrt(_KF_INDEXER_DIM)

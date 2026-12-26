@@ -246,9 +246,9 @@ _SUPPORTED_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 
 
 def _check_dsl_target(capability: tuple[int, int]) -> None:
-    from cudnn.frost.buffers import cutedsl_arch_requirement_error
+    from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error
 
-    error = cutedsl_arch_requirement_error(capability)
+    error = cutedsl_arch_requirement_error(capability) or cutedsl_compiler_requirement_error(capability)
     if error:
         raise NotImplementedError(error)
 
@@ -663,6 +663,7 @@ def reserve_indexer(max_query_len: int, max_key_len: int, topk: int) -> None:
         raise ValueError(f"reserve_indexer requires positive extents, got {max_query_len}, {max_key_len}.")
     if torch.cuda.is_current_stream_capturing():
         raise NotImplementedError("Simplified sparse attention is not CUDA-graph safe.")
+    _check_dsl_target(_capability(torch.device("cuda", torch.cuda.current_device())))
     _kernel_module("indexer_forward_topk").reserve(max_query_len, max_key_len, topk)
 
 
