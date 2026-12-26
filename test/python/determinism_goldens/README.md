@@ -1532,6 +1532,28 @@ show), so the release rests on the PTX ordering rules, not on that test.
 
 Not covered: SM103 and SM107 hardware (SM107's row on the shared body declines low-bit K/V at D256).
 
+### SM100 / SM103 D256 pages of 1, 2 and 4 keys on the lookahead pair (2026-12-25 PT)
+
+Engine 20574 now takes paged K/V over pages of 1, 2 and 4 keys at D256: each page loads as its own TMA box, so prefill,
+chunked prefill and verify-width steps over such pools run the class at D256 (before, only decode and multi-token
+decode did, on engine 20573). FP16 / BF16 K/V take every such page. Low-bit K/V land in the raw tile at 64 (FP8) or 32
+(NVFP4) bytes per key and box column, and a box's shared-memory destination must be 128-byte aligned, so FP8 takes
+pages of 2 and 4 keys and NVFP4 pages of 4; the placement declines FP8 at page 1 and NVFP4 at pages 1 and 2 by name.
+`test_small_pages_keep_the_page16_rows` adds verify-width and chunked-prefill phases at D256 (page-16 bytes under
+every plan and CUDA Graph replay); `test_small_pages_skip_pages_before_the_window_sweep` adds a D256 verify-width phase
+over NaN pages before a 200-key window; `test_low_bit_kv_d256_small_pages_keep_the_page16_rows` adds chunked prefill on
+the lookahead pair where its boxes fit and checks the declined cells get no plan. Two mutations, live only below 8-key
+pages, fail them: reading each box's page from the next key's slot (page 1), and loading the page before the window
+(pages 1, 2 and 4).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 5 -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_placement_near_best.py sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py sdpa/frost/test_sdpa_fwd_decode_d256_sm107.py sdpa/frost/test_sdpa_fp8_sm107.py` | 1816 passed, 2827 skipped |
+| SM100 (148 SMs) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "(test_small_pages_keep_the_page16_rows and 256) or test_small_pages_skip_pages_before_the_window_sweep or test_low_bit_kv_d256_small_pages_keep_the_page16_rows or test_nvfp4_kv_swap_unaligned_block_scales"` | 21 passed, 1 skipped |
+
+Not covered: SM103 hardware (the same kernel, cc 10.3), SM107 (its row on the shared body keeps pages of at least 8
+keys), and FP8 K/V at page 1 and NVFP4 K/V at pages 1 and 2 on the lookahead pair (declined).
+
 ### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
 
 `sdpa/frost/test_sdpa_fwd_bi.py` runs its FP8 K/V cells on engine 20571's 64 x 64 three-warpgroup placement: E4M3 and

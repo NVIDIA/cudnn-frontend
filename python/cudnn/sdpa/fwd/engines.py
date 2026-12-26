@@ -4369,6 +4369,7 @@ def _sm100_d256_specs():
     bi_lookahead = replace(
         lookahead,
         implementation=_sm100_bi_lookahead_owner.NAME,
+        small_pages=frozenset({1, 2, 4}),
         split_kv_supported=True,
         split_d_shapes=frozenset({(256, 256)}),
         zero_scale=False,  # the class needs a positive scale
