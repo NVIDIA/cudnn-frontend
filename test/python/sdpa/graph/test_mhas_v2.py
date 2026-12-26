@@ -661,11 +661,13 @@ def _exec_sdpa_on_frost(
         ordinary = ("sdpa_fwd_sm107_d128_multi_q",)
         shared_single = ("sdpa_fwd_sm107_shared_single_q",)
         lookahead = ("sdpa_fwd_sm107_d256_lookahead",)
-        small = {"prefill_d128_f16": ordinary + ("sdpa_fwd_sm107_small_batch_pair",), "decode_d128_f16": shared_single}
+        # D64 / D128 single-token decode may ride the shared swap-AB row.
+        swap = ("sdpa_fwd_sm107_shared_swap_ab",)
+        small = {"prefill_d128_f16": ordinary + ("sdpa_fwd_sm107_small_batch_pair",), "decode_d128_f16": shared_single, "decode_d256_f16": swap}
         rubin_owners = {
             (32, 32): small,
             (64, 64): small,
-            (128, 128): {"prefill_d128_f16": ordinary, "decode_d128_f16": shared_single, "prefill_d256_f16": lookahead},
+            (128, 128): {"prefill_d128_f16": ordinary, "decode_d128_f16": shared_single, "prefill_d256_f16": lookahead, "decode_d256_f16": swap},
             # D192/V128 decode rides the D256 swap-AB tile at its envelope.
             (192, 128): {
                 "prefill_d192_d128_f16": ordinary + ("sdpa_fwd_sm107_d192_multi_q",),

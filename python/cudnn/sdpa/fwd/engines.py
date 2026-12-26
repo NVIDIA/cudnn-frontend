@@ -144,6 +144,7 @@ from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi_owne
 from .kernels.sm107.shared_d256_f16_lookahead import batch_invariant as _sm107_bi_lookahead_owner
 from .kernels.sm107.shared_f16_single_q import batch_invariant_quad as _sm107_bi_quad_owner
 from .kernels.sm107.shared_f16_swap_ab import batch_invariant as _sm107_bi_swap_owner
+from .kernels.sm107.shared_f16_swap_ab import contract as _sm107_shared_swap_owner
 from .kernels.sm120.f16_general import batch_invariant as _sm120_bi_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
 from .kernels.sm100.d256_f16_lookahead import contract as _sm100_lookahead_owner
@@ -3157,6 +3158,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         _sm107_bi_quad_owner,
         _sm107_bi_swap_owner,
         _sm120_bi_owner,
+        _sm107_shared_swap_owner,
     ):
         if capabilities.implementation == owner.NAME:
             reason = owner.mismatch(facts, knobs)
@@ -4807,6 +4809,27 @@ def _sm107_bi_lookahead_spec():
         partial(_sm107_bi_lookahead_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
         packed_hn_stats_override=lookahead_host.PACKED_HN_STATS_OVERRIDE,
     )
+
+
+def _sm107_shared_swap_spec():
+    """Rubin half D64/D128 decode on the SM100 swap-AB body's 128-wide rendering (the body the Rubin batch-invariant class's
+    swap-AB placement runs), dense or paged K/V; the owner's mismatch holds the rest."""
+    rubin = dict(sm_lo=107, sm_hi=107, sm_extra=frozenset())
+    sm100_swap = next(spec.capabilities for spec in _sm100_d256_specs() if spec.name == _D256_SWAP_AB)
+    shapes = frozenset(_sm107_shared_swap_owner.D_SHAPES)
+    caps = replace(
+        sm100_swap,
+        implementation=_sm107_shared_swap_owner.NAME,
+        d_shapes=shapes,
+        paged_d_shapes=shapes,
+        tile_ms=frozenset({_sm107_shared_swap_owner.QUERY_TILE}),
+        cluster_reduces=frozenset({False}),
+        small_pages=frozenset(),
+        mixed_fp8_kv_d_shapes=frozenset(),
+        kv_descales=frozenset(),
+        **rubin,
+    )
+    return EngineSpec(_sm107_shared_swap_owner.NAME, caps, partial(_sm107_shared_swap_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
 
 
 def _sm107_bi_decode_specs():
@@ -7627,6 +7650,7 @@ ENGINE_SPECS = (
     _sm107_bi_spec(),
     _sm107_bi_lookahead_spec(),
     *_sm107_bi_decode_specs(),
+    _sm107_shared_swap_spec(),
     *_sm107_wide_half_specs(),
     _sm107_mxfp8_spec(),
     *_sm107_mxfp8_owner_specs(),
