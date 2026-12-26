@@ -195,11 +195,15 @@ class GroupedGemmBf16API(APIBase):
 
     @staticmethod
     def _validate_data_alignment(tensor: torch.Tensor, name: str) -> None:
+        if is_torch_tensor(tensor) and tensor.is_neg():
+            raise ValueError(f"{name} is a negative view; call resolve_neg() first")
         if get_data_ptr(tensor) % 16 != 0:
             raise ValueError(f"{name} data pointer must be 16-byte aligned")
 
     @staticmethod
     def _validate_pointer_array_alignment(tensor: torch.Tensor) -> None:
+        if is_torch_tensor(tensor) and tensor.is_neg():
+            raise ValueError("b_ptrs is a negative view; call resolve_neg() first")
         if get_data_ptr(tensor) % 8 != 0:
             raise ValueError("b_ptrs data pointer must be 8-byte aligned")
 
@@ -348,7 +352,7 @@ class GroupedGemmBf16API(APIBase):
         compute_capability = major * 10 + minor
         if self._is_sm90:
             if not has_wgmma(major):
-                raise RuntimeError(f"GroupedGemmSm90 requires SM90 (WGMMA), found SM{compute_capability}")
+                raise RuntimeError(f"The SM90 grouped GEMM requires SM90 (WGMMA), found SM{compute_capability}")
         elif not has_tcgen05(major):
             raise RuntimeError(f"GroupedGemmSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{compute_capability}")
 
