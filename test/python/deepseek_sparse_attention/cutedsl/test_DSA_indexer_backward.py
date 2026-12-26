@@ -954,13 +954,13 @@ def test_sm90_deterministic_h32_topk512(dk_dtype):
     assert_golden(f"dsa-indexer-sm90-h32-topk512-{str(dk_dtype).removeprefix('torch.')}", inputs, actual)
 
 
-def _sm90_dk_destination_case(s_q, dk_dtype, *, deterministic=False):
+def _sm90_dk_destination_case(s_q, dk_dtype, *, deterministic=False, heads=64, topk=2048):
     from warm_stress import StressCase
 
     _require_sm90()
     DSA = _import_dsa()
-    s_kv, topk, block_I = 4096, 2048, 128
-    index_q = torch.ones((1, s_q, 64, 128), dtype=torch.bfloat16, device="cuda")
+    s_kv, block_I = 4096, 128
+    index_q = torch.ones((1, s_q, heads, 128), dtype=torch.bfloat16, device="cuda")
     index_k = index_q.new_ones((1, s_kv, 128))
     weights = torch.zeros_like(index_q[..., 0])
     weights[..., 0] = 1
@@ -1007,7 +1007,7 @@ def _sm90_dk_destination_case(s_q, dk_dtype, *, deterministic=False):
         outputs={**grads, "attn_score": attn_score},
         reference={**expected, "attn_score": (index_score - target) / s_q},
         thread_blocks=s_q,
-        refills_per_launch=topk // block_I - 3,
+        refills_per_launch=max(0, topk // block_I - 3),
     )
 
 
@@ -1032,6 +1032,38 @@ def test_sm90_indexer_backward_dk_destination_rows_warm_refill():
     from warm_stress import assert_warm_stress
 
     assert_warm_stress(_sm90_dk_destination_case(512, torch.float32))
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("heads,deterministic", [(64, False), (64, True), (32, True)])
+@pytest.mark.parametrize("topk", [128, 256, 512])
+@torch_fork_set_rng(seed=77)
+def test_sm90_sparse_ds_reuse(heads, deterministic, topk, monkeypatch, tmp_path):
+    """Alternate active and zero dS tiles across the first reuse and a K-ring wrap."""
+    _require_sm90()
+    from cudnn.deepseek_sparse_attention.indexer_backward import indexer_backward_sm90 as sm90
+
+    # A numerical replay can pass even when WG0 is permitted to overwrite WG1's
+    # operand. Check ordering in the same kernel that produced the gradients.
+    cache = {}
+    options = sm90.compile_options
+    monkeypatch.setattr(sm90, "_compile_cache", cache)
+    monkeypatch.setattr(sm90, "compile_options", lambda: options(f'--keep-ptx --dump-dir="{tmp_path}"'))
+    case = _sm90_dk_destination_case(2, torch.float32, deterministic=deterministic, heads=heads, topk=topk)
+    case.launch()
+    torch.testing.assert_close(case.outputs, case.reference, rtol=0, atol=0)
+    if topk > 128:
+        import re
+
+        (gemm,) = cache.values()
+        ptx = gemm.__ptx__.split(".visible .entry", 1)[1]
+        # The first stmatrix writes dS. The post-store publication barrier
+        # cannot order the preceding iteration's asynchronous reads.
+        before_store, store, _ = ptx.partition("stmatrix.")
+        assert store
+        after_gemm1 = before_store.rsplit("wgmma.wait_group", 1)
+        assert len(after_gemm1) == 2
+        assert re.search(r"barrier(?:\.cta)?\.sync\s+3,\s*256\s*;", after_gemm1[1])
 
 
 @pytest.mark.gpu_exclusive

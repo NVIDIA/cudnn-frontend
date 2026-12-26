@@ -11830,6 +11830,15 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUTE_DSL_LINEINFO=1 \
     "$suite::test_sm90_indexer_backward_dk_destination_rows" -m L0 -q -rs
 ```
 
+### Hopper sparse indexer backward across key blocks
+
+`test_sm90_sparse_ds_reuse` in `test_DSA_indexer_backward.py` alternates
+active and zero score gradients at top-k 128, 256 and 512. All nine cases
+passed on SM90 with CuTe DSL 4.8.0, covering ordinary H64 and deterministic
+H32/H64. The two H32 top-k 512 replay tests matched parent goldens for BF16
+and FP32 dK. The exact gradient checks for H64 do not establish general
+batch invariance.
+
 ### Hopper DSA sparse attention backward, conflict-rank dKV
 
 `deterministic=True` with the default `deterministic_dkv_mode='records'` on
