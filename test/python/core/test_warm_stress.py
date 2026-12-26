@@ -216,6 +216,7 @@ def test_build_launchers_never_raises_and_a_missing_control_is_reported(monkeypa
     monkeypatch.setattr(ws, "_CONTROL", {})
     monkeypatch.setattr(ws, "_VALIDATION", {})
     monkeypatch.setattr(ws, "_poison_launcher", lambda device: (None, "no DSL here"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: ws.CONTROL_MIN_CC)
     monkeypatch.setattr(buffers, "cutedsl_state", lambda: (False, None))
     assert ws.build_launchers(DEVICE, cluster=2) is None
     assert list(ws._CONTROL.values()) == [(None, "ImportError: the control ring needs the CuTe DSL at the FROST floor")]
@@ -224,6 +225,23 @@ def test_build_launchers_never_raises_and_a_missing_control_is_reported(monkeypa
     assert ws._CONTROL == {}, "the control ring is dropped once its validation is cached"
     ws.build_launchers(DEVICE, cluster=2)
     assert ws._CONTROL == {}, "and it is not built again behind a cached validation"
+
+
+def test_below_sm90_the_control_is_not_built_and_the_stress_is_not_validated(monkeypatch):
+    """The control ring needs SM90 or newer; on an older part the validation names that requirement instead of a compile error,
+    and no DSL compile is attempted."""
+    import cudnn.frost.buffers as buffers
+
+    def no_compile():
+        raise AssertionError("the control ring was built below SM90")
+
+    monkeypatch.setattr(ws, "_CONTROL", {})
+    monkeypatch.setattr(ws, "_VALIDATION", {})
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
+    monkeypatch.setattr(buffers, "cutedsl_state", no_compile)
+    validation = ws.stress_validation(DEVICE)
+    assert not validation.reproduced and not validation.available
+    assert "cc 8.0" in validation.text and "SM90 or newer" in validation.text, validation.text
 
 
 @pytest.mark.parametrize(
