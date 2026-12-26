@@ -4790,21 +4790,44 @@ def test_DSA_sparse_attention_backward_sm100_h96_native_boundaries(has_topk_leng
 def test_DSA_sparse_attention_backward_sm100_h96_index_refill():
     """Distinct KV values per tile expose stale indices in the ordinary unsplit gather."""
     _require_sm100_family()
+    _stress_d576_refill(160, 96, deterministic=False)
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("heads", [32, 64])
+def test_DSA_sparse_attention_backward_sm100_d576_tail_refill(heads):
+    """Exercise both the blocking and arrival-only dKV tail handoffs before QK reuses TMEM."""
+    _require_conflict_rank_device()
+    _stress_d576_refill(448, heads, deterministic=True)
+
+
+def _stress_d576_refill(rows, heads, *, deterministic):
     from cuda.bindings import driver as cuda
     from cudnn import DSA
     from warm_stress import StressCase, assert_warm_stress, stress_validation
 
-    rows, heads, topk = 160, 96, 512
+    topk = 512
+    cluster = 1 if deterministic else 2
     q = torch.zeros((rows, heads, 576), device="cuda", dtype=torch.bfloat16)
     kv = q.new_tensor([1, -1, 2, -2, 4, -4, 8, -8]).repeat_interleave(64)[:, None].expand(topk, 576).contiguous()
+    if deterministic:
+        # Keep QK zero while making every dK tail word depend on the tile's sign and magnitude.
+        q[:, :, 512:] = 1
+        kv[:, 512:] = 0
+        kv = torch.cat((kv, kv.new_zeros((8192 - topk, 576))))
     indices = torch.arange(topk, device=q.device, dtype=torch.int32).expand(rows, topk).contiguous()
     out = q.new_zeros((rows, heads, 512))
     lse = torch.full((rows, heads), math.log(topk), dtype=torch.float32, device=q.device)
     sink = lse.new_full((heads,), -math.inf)
     inputs = (q, kv, out, torch.ones_like(out), lse, sink, indices)
-    plan = DSA.SparseAttentionBackward(*inputs, softmax_scale=1 / 512)
+    plan = DSA.SparseAttentionBackward(*inputs, softmax_scale=1 / 512, deterministic=deterministic)
     assert plan.check_support()
-    assert plan._backend == "h96_d576_2cta_m64"
+    if deterministic:
+        assert plan._backend == "generic_m64" and plan._deterministic_dkv_route() == "records"
+    else:
+        assert plan._backend == "h96_d576_2cta_m64"
     plan.compile()
     workspace = torch.empty(plan.scratch_workspace_bytes(), dtype=torch.uint8, device=q.device)
     dq, dkv, d_sink = torch.empty_like(q), torch.empty_like(kv), torch.empty_like(sink)
@@ -4813,19 +4836,23 @@ def test_DSA_sparse_attention_backward_sm100_h96_index_refill():
     def launch():
         plan.execute(*inputs, dq, dkv, softmax_scale=1 / 512, workspace=workspace, current_stream=stream, d_sink=d_sink)
 
-    # Uniform probabilities and zero mean give dQ = mean(K²). Only dV contributes
-    # to dKV, with identical powers of two so atomic addition is exact.
+    # Uniform probabilities and zero mean give dQ = mean(K²) on the nonzero columns.
+    # The unit query tail contributes dK = V / topk per query and head.
+    expected_dq = torch.full_like(q, (1 + 4 + 16 + 64) / 4)
     expected_dkv = torch.zeros_like(kv)
-    expected_dkv[:, :512] = rows * heads / topk
+    expected_dkv[:topk, :512] = rows * heads / topk
+    if deterministic:
+        expected_dq[:, :, 512:] = 0
+        expected_dkv[:topk, 512:] = kv[:topk, :1] * (rows * heads / topk)
     case = StressCase(
-        name="D576 H96 Top-K index refill",
+        name=f"D576 H{heads} Top-K tile refill",
         launch=launch,
         outputs={"dq": dq, "dkv": dkv, "d_sink": d_sink},
-        reference={"dq": torch.full_like(q, (1 + 4 + 16 + 64) / 4), "dkv": expected_dkv, "d_sink": torch.zeros_like(sink)},
-        thread_blocks=2 * rows,
-        refills_per_launch=topk // 64 - 3,
+        reference={"dq": expected_dq, "dkv": expected_dkv, "d_sink": torch.zeros_like(sink)},
+        thread_blocks=cluster * rows,
+        refills_per_launch=topk // 64 - (1 if deterministic else 3),
     )
-    assert_warm_stress(case, validation=stress_validation(cluster=2))
+    assert_warm_stress(case, validation=stress_validation(cluster=cluster))
 
 
 @pytest.mark.parametrize(

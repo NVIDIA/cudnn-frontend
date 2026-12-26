@@ -98,7 +98,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
-from cutlass._mlir.dialects import llvm
+from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32, Uint64
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -1315,6 +1315,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         problem_shape: Tuple[Int32, Int32, Int32, Tuple[Int32, Int32]],
         mma_reduce_dKV_pipeline,
         slot_begin: Int32 = 0,
+        tail_mask: Optional[Int32] = None,
     ):
         """Conflict-rank records plans: reduce dKV fragments into planes and records (``slot_begin``: first top-k slot of ``mTopkIdxs``)."""
         tdKVtdKV0, tdKVtdKV1, tdKVtdKV2, tdKVtdKV3, tdKVtdKV4 = tdKVtdKV
@@ -1442,10 +1443,18 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
                 rdKV4 = self.t2r_dKV_64(tdKVtdKV4)
                 cute.arch.fence_view_async_tmem_load()
                 if cutlass.const_expr(not self.pipelined_qk):
+                    # QK reuses these columns. Make both handoffs consume every loaded word,
+                    # including lanes with no valid KV row. The kernel argument keeps the count unchanged.
+                    barrier = self.t2r_dKV4_done_barrier
+                    words = cute.recast_tensor(rdKV4, Int32)
+                    consumed = Int32(0)
+                    for i in cutlass.range_constexpr(cute.size(words)):
+                        consumed += words[i]
+                    count = Int32(barrier.num_threads) + (consumed & tail_mask)
                     if blocking:
-                        _partial_cta_sync(self.t2r_dKV4_done_barrier.barrier_id, self.t2r_dKV4_done_barrier.num_threads)
+                        _partial_cta_sync(barrier.barrier_id, count)
                     else:
-                        self.t2r_dKV4_done_barrier.arrive_unaligned()
+                        nvvm.barrier_cta_arrive(Int32(barrier.barrier_id).ir_value(), thread_count=count.ir_value(), aligned=False)
 
                 mma_reduce_dKV_pipeline.consumer_release(mma_reduce_dKV_consumer_state)
                 mma_reduce_dKV_consumer_state.advance()

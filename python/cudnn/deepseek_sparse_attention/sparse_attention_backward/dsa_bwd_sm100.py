@@ -7,6 +7,7 @@ from typing import Optional, Tuple, Type
 
 import cuda.bindings.driver as cuda
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator
+from cudnn.frost.tile_dsl._release_zero import release_zero
 
 import cutlass
 import cutlass.cute as cute
@@ -877,6 +878,7 @@ class FlashAttentionDSABackwardSm100:
                         sum_OdO_smem_layout,
                         valid_smem_layout,
                         mPoolTarget,
+                        Int32(0) if cutlass.const_expr(self.rank_shard and not self.pipelined_qk) else None,
                         *rank_geometry,
                     ).launch(
                         grid=launch_grid,
@@ -1068,14 +1070,19 @@ class FlashAttentionDSABackwardSm100:
         sum_OdO_smem_layout: cute.Layout,
         valid_smem_layout: cute.Layout,
         mPoolTarget: Optional[cute.Tensor],
+        tail_release_zero: Optional[Int32] = None,
         rank_pitch: Optional[Int64] = None,
         rank_planes: Optional[Int32] = None,
     ):
         """Execute one fused query-CTA backward pipeline.
 
         Chain-relay plans pass the host-computed plane geometry (``rank_pitch``, ``rank_planes``); the other
-        plans leave both ``None``.
+        plans leave both ``None``. Only compact records plans pass ``tail_release_zero`` (always zero)
+        to order dKV tail reads before the next QK reuses their TMEM columns.
         """
+        tail_mask = None
+        if cutlass.const_expr(tail_release_zero is not None):
+            tail_mask = release_zero(tail_release_zero).word
         if cutlass.const_expr(self.rank_chain):
             chain_geometry = (rank_pitch, rank_planes)
         wave_idx, launch_head_block_idx, batch_idx = cute.arch.block_idx()
@@ -1511,6 +1518,7 @@ class FlashAttentionDSABackwardSm100:
                     problem_shape,
                     mma_reduce_dKV_pipeline,
                     slot_begin,
+                    tail_mask,
                 )
             else:
                 self.reduce_dKV(
