@@ -3695,8 +3695,8 @@ def _host_chain(
     o_scale: Optional[cutlass.Float32] = None,
     sf_k_ptr: Optional[cute.Pointer] = None,
     sf_v_ptr: Optional[cute.Pointer] = None,
-    sf_k_strides=None,
-    sf_v_strides=None,
+    sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
 ) -> None:
     """Bind the shared explicit SDPA ABI and launch the existing decode kernel.
 
@@ -3963,8 +3963,8 @@ def _host(
     final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     sf_k_ptr: Optional[cute.Pointer] = None,
     sf_v_ptr: Optional[cute.Pointer] = None,
-    sf_k_strides=None,
-    sf_v_strides=None,
+    sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """The plain host entry: :func:`_host_chain` without a key mask. ``o_scale``: FP8 K/V's descale_v (None otherwise);
