@@ -941,7 +941,8 @@ def test_small_pages_keep_a_4gib_page_pitch():
 
 def _check_small_pages_window(d, page):
     """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage, and for the verify-width step
-    at D128 the single-Q body's warp gather, at D256 the lookahead pair's TMA boxes of one page; SM90: the producer warpgroup's cp.async gather, or one TMA box
+    at D128 the single-Q body's warp gather, at D256 the lookahead pair's TMA boxes of one page, for verify-width steps and
+    chunked prefill; SM90: the producer warpgroup's cp.async gather, or one TMA box
     per page where it does not gather) under a left band bound: the pages wholly
     before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
     key gets P = +0, but 0 * NaN read from such a page would still reach O."""
@@ -960,6 +961,8 @@ def _check_small_pages_window(d, page):
     }
     if d == 128 or (d == 256 and _SM in (100, 103)):
         steps["verify width"] = [(0, n - 64, n), (1, 453, 517)]
+    if d == 256 and _SM in (100, 103):
+        steps["chunked prefill"] = [(0, n - 400, n), (1, 317, 517)]
     for phase, segments in steps.items():
         reference = _dense(reqs, segments, d, dtype, window=window).launch()
         small = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=True)
@@ -1025,6 +1028,28 @@ def test_swap_ab_sixteen_live_rows(d, page, kv_dtype):
         cuda_graph.replay()
         torch.cuda.synchronize()
         _assert_rows_equal(reference, run.rows(), f"{phase}, page {page}, CUDA graph replay")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [16, 1])
+def test_swap_ab_subnormal_row_max_keeps_the_bits(page):
+    """A raw score maximum below the fp32 normal range (2^-128 here) is flushed to zero by every plan, so the packed
+    16-column swap-AB tile (S_q 4 x G 4) stores the Stats bytes of the unpacked and dense plans."""
+    if _SM not in (100, 103, 107):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103 / SM107")
+    d, n = 128, 4
+    q = torch.zeros(n, H_Q, d, device="cuda")
+    k = torch.zeros(n, H_KV, d, device="cuda")
+    q[..., 0] = k[..., 0] = 2.0**-64
+    v = torch.randn(n, H_KV, d, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7))
+    reqs = [(q.bfloat16(), k.bfloat16(), v.bfloat16())]
+    segments = [(0, 0, n)]
+    reference = _dense(reqs, segments, d, torch.bfloat16).launch()
+    run = _dense(reqs, segments, d, torch.bfloat16, page=page)
+    names = [run.g.get_plan_name_at_index(plan) for plan in run.plans]
+    assert any(name.startswith(SWAP) and "PACK_GQA=1" in name for name in names), names
+    for plan, name in zip(run.plans, names):
+        _assert_rows_equal(reference, run.launch(plan), f"page {page}, plan {name}")
 
 
 @pytest.mark.L0
@@ -2172,11 +2197,12 @@ def test_fp8_kv_swap_declines_key_mask():
 @pytest.mark.parametrize("kv", ["fp8_tensor", "fp8_token_head", "nvfp4"])
 def test_low_bit_kv_d256_small_pages_keep_the_page16_rows(kv, page):
     """Low-bit K/V at D256 over pools of 1, 2 and 4 keys per page (the swap-AB TMA warp copies each raw half slot, and NVFP4's
-    block-scale rows, with cp.async; the lookahead pair loads one TMA box per page): FP8 with per-tensor descales or
+    block-scale rows, with cp.async; the lookahead pair loads one TMA box per page, or copies the raw tile with cp.async
+    where a box would span less than 128 bytes: FP8 at page 1, NVFP4 at pages 1 and 2): FP8 with per-tensor descales or
     per-(token, KV head) scales, and NVFP4 (V block scales in the 4-token in-page layout at page 4, linear below), store
     the bytes the same rows store at page 16 under every offered plan (swap-AB: fused, one chunk per CTA and the
     persistent walk) and CUDA graph replay, for decode and multi-token decode on the swap-AB placement and chunked
-    prefill on the lookahead pair, which declines FP8 at page 1 and NVFP4 at pages 1 and 2."""
+    prefill on the lookahead pair."""
     dtype, d = torch.bfloat16, 256
     if kv == "nvfp4":
         reqs = _nvfp4_problem(d, lengths=_lengths_for(d))
@@ -2197,14 +2223,8 @@ def test_low_bit_kv_d256_small_pages_keep_the_page16_rows(kv, page):
     steps = {
         "decode": [(0, p, p + 1) for p in (0, 511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)],
         "multi-token decode": [(0, n - 4, n), (1, 513, 517), (2, 60, 64)],
+        "chunked prefill": [(0, 300, 700), (1, 0, 517), (2, 0, 64)],
     }
-    prefill = [(0, 300, 700), (1, 0, 517), (2, 0, 64)]
-    if page * (32 if kv == "nvfp4" else 64) < 128:
-        # The lookahead pair's raw tile takes one 128-byte box per page at least; the swap-AB placement takes decode only.
-        with pytest.raises(cudnn.cudnnGraphNotSupportedError):
-            build(prefill, page)
-    else:
-        steps["chunked prefill"] = prefill
     splits = set()
     for phase, segments in steps.items():
         reference = build(segments, 16).launch()
@@ -3660,9 +3680,9 @@ def test_nvfp4_kv_decodes_every_code_and_scale(d, dtype):
             assert torch.equal(st, torch.zeros_like(st)), (plan, r)
 
 
-def _low_bit_window_runs(fmt, d, page):
+def _low_bit_window_runs(fmt, d, page, chunked=False):
     """{phase: (run over dense K / V, run over paged K / V whose pages wholly before each window hold NaN)} for one
-    low-bit format under a left window."""
+    low-bit format under a left window; ``chunked`` adds a chunked prefill phase."""
     window = 200
     if fmt == "nvfp4":
         reqs = _nvfp4_problem(d)
@@ -3673,7 +3693,27 @@ def _low_bit_window_runs(fmt, d, page):
         build = lambda segs, pg: _dense(reqs, segs, d, torch.bfloat16, window=window, page=pg, descale=descale, nan_before_window=pg is not None)
     n = reqs[0][0].shape[0]
     steps = {"decode": [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)], "multi-token decode": [(0, n - 4, n), (1, 513, 517)]}
+    if chunked:
+        steps["chunked prefill"] = [(0, n - 400, n), (1, 317, 517)]
     return {phase: (build(segs, None), build(segs, page)) for phase, segs in steps.items()}
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103) or 256 not in FP8_KV_DIMS, reason="the lookahead pair copies low-bit pages below one TMA box on SM100 / SM103")
+@pytest.mark.parametrize("fmt, page", [("fp8", 1), ("fp8_per_key", 1), ("nvfp4", 1), ("nvfp4", 2)])
+def test_low_bit_kv_d256_copied_pages_skip_pages_before_the_window(fmt, page):
+    """Low-bit K / V at D256 over pages whose one-page TMA box would span less than 128 bytes (FP8: page 1, NVFP4: pages 1
+    and 2), where the lookahead pair's TMA warp copies the raw tile with cp.async, under a left window: the pages wholly
+    before each segment's window hold NaN (codes and scales) and are copied as zeros, so every offered plan stores the
+    bytes the dense K / V rows store, for decode and multi-token decode on the swap-AB placement and chunked prefill on the
+    lookahead pair."""
+    for phase, (dense, paged) in _low_bit_window_runs(fmt, 256, page, chunked=True).items():
+        reference = dense.launch()
+        assert paged.plans, f"{phase}: no plan at page {page}"
+        names = [paged.g.get_plan_name_at_index(plan) for plan in paged.plans]
+        assert any(name.startswith(LOOKAHEAD if phase == "chunked prefill" else SWAP) for name in names), (phase, names)
+        for plan, name in zip(paged.plans, names):
+            _assert_rows_equal(reference, paged.launch(plan), f"{fmt}, {phase}, page {page}, plan {name}")
 
 
 @pytest.mark.L0
