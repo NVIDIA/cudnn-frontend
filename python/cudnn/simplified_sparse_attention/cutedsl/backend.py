@@ -700,7 +700,9 @@ def _bi_selected_mode(rows: int, topk: int, device: torch.device) -> str:
 
     module = _kernel_module("sparse_attention_bi_selected")
     chunks = topk // (module.MT * module._GEOM[32][1])
-    return "split" if chunks > 1 and rows * chunks <= 3 * device_info(device.index).sm_count else "walk"
+    sms = device_info(device.index).sm_count
+    # split pays off only while walk leaves SMs idle and the split grid stays within a few waves
+    return "split" if chunks > 1 and rows < sms and rows * chunks <= 3 * sms else "walk"
 
 
 def _bi_selected_forward(query, key, value, indices, lengths, out, lse, compiled) -> None:
