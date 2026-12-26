@@ -6708,16 +6708,18 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                     not self._fp8
                     or (d_qk, d_v) != (128, 128)
                     or self.thd
-                    or (h_q // h_kv) * s_q > _decode_fp8.MAX_ROWS
+                    or (h_q // h_kv) * s_q > _decode_fp8.MAX_QUERY_ROWS
+                    or _decode_fp8.grid_mismatch(b, h_q, h_kv, s_q) is not None
                     or (self.paged and not _decode_fp8.page_served(self.paged_page_size))
                     or self.has_sink
                     or self.batch_invariant
                     or self.bias_desc is not None
-                    or left is not None
+                    or (left is not None and not self.is_causal)
                     or right not in (None, 0)
                 ),
-                f"the FP8 decode body outside per-tensor FP8 D128 dense-Q graphs of at most {_decode_fp8.MAX_ROWS} query rows per KV "
-                "head (pages of 8, 16, 32, 64 or a multiple of 128; no sink, bias, sliding window or batch invariance)",
+                f"the FP8 decode body outside per-tensor FP8 D128 dense-Q graphs of at most {_decode_fp8.MAX_QUERY_ROWS} query rows per KV "
+                f"head and at most {_decode_fp8.MAX_GRID_YZ} KV-head row chunks and sequences (pages of 8, 16, 32, 64 or a multiple of "
+                "128; a sliding window only with causal; no sink, bias, right-band widening or batch invariance)",
             ),
             (
                 self._fp8

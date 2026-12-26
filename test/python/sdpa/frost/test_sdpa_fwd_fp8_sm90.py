@@ -25,7 +25,8 @@ _ROW = "sdpa_fwd_sm90_d128_fp8"
 _CAUSAL = {"none": {}, "top_left": {"use_causal_mask": True}, "bottom_right": {"use_causal_mask_bottom_right": True}}
 
 
-def _reference(bufs, mask):
+def _reference(bufs, mask, left=None):
+    """``left``: a sliding window's length (cuDNN's left bound) on the causal diagonal."""
     hq, hk = bufs["q"].shape[1], bufs["k"].shape[1]
     sq, skv = bufs["q"].shape[2], bufs["k"].shape[2]
     q = bufs["q"].float() * bufs["descale_q"]
@@ -37,12 +38,14 @@ def _reference(bufs, mask):
         rows = torch.arange(sq, device="cuda").view(-1, 1)
         cols = torch.arange(skv, device="cuda").view(1, -1)
         scores = scores.masked_fill(cols > rows + shift, float("-inf"))
+        if left is not None:
+            scores = scores.masked_fill(cols <= rows + shift - left, float("-inf"))
     out = (scores.softmax(-1) @ v) * bufs["descale_s"] * bufs["scale_s"]
     return out * bufs["scale_o"], scores.logsumexp(-1), out.abs().amax()
 
 
-def _check(bufs, mask):
-    ref, stats, amax = _reference(bufs, mask)
+def _check(bufs, mask, left=None):
+    ref, stats, amax = _reference(bufs, mask, left)
     atol = 0.03
     if bufs["o"].dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         atol = max(atol, 3.0 * (ref - ref.to(bufs["o"].dtype).float()).abs().max().item())
@@ -460,7 +463,8 @@ def test_sm90_fp8_adapter_declines_outside_its_class(kw):
         _adapter(**kw).check_support()
 
 
-# The FP8 decode body (sdpa_fwd_sm90_decode_fp8): dense Q of at most 64 rows per KV head, dense or paged K/V, split-KV.
+# The FP8 decode body (sdpa_fwd_sm90_decode_fp8): dense Q of at most 128 rows per KV head, dense or paged K/V, split-KV, a
+# sliding window on the causal diagonal.
 _DECODE = "sdpa_fwd_sm90_decode_fp8"
 
 
@@ -475,11 +479,11 @@ def _decode_case(split_kv=1, **kw):
     return g, vp, ws, bufs, tensors
 
 
-def _check_sequences(bufs, mask, lens_q, lens_kv, output_dtype):
+def _check_sequences(bufs, mask, lens_q, lens_kv, output_dtype, left=None):
     for i, (sq, skv) in enumerate(zip(lens_q, lens_kv)):
         one = {name: bufs[name][i : i + 1, :, : (sq if name in ("q", "o", "lse") else skv)] for name in ("q", "k", "v", "o", "lse")}
         one.update({name: bufs[name] for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o")})
-        ref, stats, _ = _reference(one, mask)
+        ref, stats, _ = _reference(one, mask, left)
         atol = 0.03
         if output_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
             atol = max(atol, 3.0 * (ref - ref.to(output_dtype).float()).abs().max().item())
@@ -492,24 +496,85 @@ def _check_sequences(bufs, mask, lens_q, lens_kv, output_dtype):
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize(
     "sq,heads,mask,split_kv",
-    [(1, (32, 8), "none", 1), (4, (16, 16), "bottom_right", 1), (1, (8, 1), "none", 4), (2, (32, 8), "bottom_right", 3), (3, (40, 8), "top_left", 2)],
+    [
+        (1, (32, 8), "none", 1),
+        (4, (16, 16), "bottom_right", 1),
+        (1, (8, 1), "none", 4),
+        (2, (32, 8), "bottom_right", 3),
+        (3, (40, 8), "top_left", 2),
+        (8, (20, 2), "bottom_right", 1),
+        (8, (32, 2), "top_left", 3),
+        (6, (24, 2), "bottom_right", 2),
+    ],
 )
 def test_sm90_fp8_decode_matches_reference(sq, heads, mask, split_kv, dtype, output_dtype):
-    """FP8 Q/K/V on the decode body, unsplit and split, MHA, MQA and groups of 4, 5 and 8, multi-token causal (top-left
-    leaves the last split empty): O, Stats and Amax_O match the FP32 reference over a KV length off the 128-key tile."""
+    """FP8 Q/K/V on the decode body, unsplit and split, MHA, MQA and groups of 4, 5, 8, 10 and 16, multi-token causal
+    (top-left leaves the last split empty), and 72, 80 and 128 rows per KV head in two row chunks (at 72, 40-row chunks split
+    a token's heads and leave dead rows in the second): O, Stats and Amax_O match the FP32 reference over a KV length off the
+    128-key tile."""
     g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=2, sq=sq, skv=1000, heads=heads, dtype=dtype, output_dtype=output_dtype, sdpa_kwargs=_CAUSAL[mask])
     g.execute(vp, ws)
     torch.cuda.synchronize()
     _check(bufs, mask)
 
 
+def _window(mask, left):
+    return {**_CAUSAL[mask], "left_bound": left}
+
+
 @pytest.mark.L0
-@pytest.mark.parametrize("page_size,split_kv", [(16, 1), (64, 3), (256, 2)])
+@pytest.mark.parametrize(
+    "sq,heads,mask,split_kv,left",
+    [
+        (1, (32, 8), "bottom_right", 1, 300),
+        (1, (8, 1), "bottom_right", 4, 1),
+        (4, (16, 4), "bottom_right", 3, 129),
+        (3, (40, 8), "top_left", 2, 64),
+        (8, (20, 2), "bottom_right", 2, 200),
+        (6, (24, 2), "bottom_right", 2, 100),
+    ],
+)
+def test_sm90_fp8_decode_window_matches_reference(sq, heads, mask, split_kv, left):
+    """A sliding window on the causal diagonal (bottom-right and top-left; one key, a window off the 128-key tile, two row
+    chunks, splits of the window's tiles): O, Stats and Amax_O match the FP32 reference."""
+    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=2, sq=sq, skv=1000, heads=heads, output_dtype=torch.float8_e4m3fn, sdpa_kwargs=_window(mask, left))
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    _check(bufs, mask, left)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv", [1, 2])
+def test_sm90_fp8_decode_window_ignores_pages_left_of_the_window(split_kv):
+    """One query over 256 keys in pages of 16 under a 16-key window sees page 15 alone. NaN in the K and V of pages 0-14
+    (a serving stack recycles pages that leave the window), pages 8-14 inside the walked 128-key tile, reaches neither O
+    nor Stats."""
+    left = 16
+    g, vp, ws, bufs, _ = _decode_case(
+        split_kv=split_kv, b=1, sq=1, skv=256, heads=(8, 1), page_size=16, output_dtype=torch.bfloat16, sdpa_kwargs=_window("bottom_right", left)
+    )
+    for name in ("k", "v"):
+        table = bufs[name + "_table"].view(1, -1)
+        for page in range(15):
+            bufs[name + "_pool"].view(torch.uint8)[int(table[0, page])] = 0x7F  # NaN in E4M3 and E5M2
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    _check(bufs, "bottom_right", left)
+
+
+@pytest.mark.L0
+def test_sm90_fp8_decode_declines_a_window_without_causal():
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="causal"):
+        _decode_case(b=1, sq=1, skv=256, heads=(8, 1), sdpa_kwargs={"left_bound": 64})
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page_size,split_kv,left", [(16, 1, None), (64, 3, None), (256, 2, None), (16, 2, 100), (64, 1, 40)])
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_sm90_fp8_decode_paged_matches_reference(page_size, split_kv, output_dtype):
-    """Paged K/V scattered through a NaN-filled pool under per-sequence Q / KV lengths: each sequence's live rows match
-    the reference on its own gathered K/V (a ragged last page and padded query rows included), and a replay writes the
-    same O / Stats / Amax_O bytes."""
+def test_sm90_fp8_decode_paged_matches_reference(page_size, split_kv, left, output_dtype):
+    """Paged K/V scattered through a NaN-filled pool under per-sequence Q / KV lengths, with and without a sliding window:
+    each sequence's live rows match the reference on its own gathered K/V (a ragged last page and padded query rows
+    included), and a replay writes the same O / Stats / Amax_O bytes."""
     lens_q, lens_kv = [4, 1, 3], [333, 100, 150]
     g, vp, ws, bufs, _ = _decode_case(
         split_kv=split_kv,
@@ -520,7 +585,7 @@ def test_sm90_fp8_decode_paged_matches_reference(page_size, split_kv, output_dty
         output_dtype=output_dtype,
         seq_lens=(lens_q, lens_kv),
         page_size=page_size,
-        sdpa_kwargs=_CAUSAL["bottom_right"],
+        sdpa_kwargs=_CAUSAL["bottom_right"] if left is None else _window("bottom_right", left),
     )
     g.execute(vp, ws)
     torch.cuda.synchronize()
@@ -529,15 +594,16 @@ def test_sm90_fp8_decode_paged_matches_reference(page_size, split_kv, output_dty
     torch.cuda.synchronize()
     for name, value in first.items():
         assert torch.equal(value.view(torch.uint8), bufs[name].view(torch.uint8)), f"{name} bytes differ on replay"
-    _check_sequences(bufs, "bottom_right", lens_q, lens_kv, output_dtype)
+    _check_sequences(bufs, "bottom_right", lens_q, lens_kv, output_dtype, left)
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("sq,heads", [(1, (8, 8)), (1, (24, 8)), (3, (40, 8))])
-def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads):
-    """The default heuristic plans include the decode body for MHA and for groups that do not divide its 64-row N axis
-    (the body packs the whole group), and the plan they lead with matches the reference."""
-    g, vp, ws, bufs, _ = harness._case(arch="sm90", b=2, sq=sq, skv=700, heads=heads, sdpa_kwargs=_CAUSAL["bottom_right"])
+@pytest.mark.parametrize("sq,heads,skv", [(1, (8, 8), 700), (1, (24, 8), 700), (3, (40, 8), 700), (1, (96, 1), 4096)])
+def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads, skv):
+    """The default heuristic plans include the decode body for MHA, for groups that do not divide its 64-row N axis (the
+    body packs the whole group) and for a group wider than one 64-row chunk, and the plan they lead with matches the
+    reference."""
+    g, vp, ws, bufs, _ = harness._case(arch="sm90", b=2, sq=sq, skv=skv, heads=heads, sdpa_kwargs=_CAUSAL["bottom_right"])
     assert any(g.get_plan_name_at_index(i).startswith(_DECODE) for i in range(len(g.plans)))
     g.execute(vp, ws)
     torch.cuda.synchronize()
@@ -715,6 +781,24 @@ def test_sm90_fp8_decode_tile_range_at_the_int32_capacity(n_split):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("n_split", [1, 3])
+@pytest.mark.parametrize("tokens", [(0, 0, 1), (0, 7, 8)], ids=["sq1", "sq8"])
+def test_sm90_fp8_decode_window_tile_range_at_the_int32_capacity(n_split, tokens):
+    """At the largest paged capacity (2^31 - 64 keys at page 64), a 31-key bottom-right window walks the last tile alone:
+    the window end rounds up past Int32 without wrapping, and the splits tile [2^24 - 1, 2^24) between them."""
+    import cutlass
+    from cudnn.sdpa.fwd.kernels.sm90.decode_fp8.kernel import kv_tile_range, window_tiles
+
+    first_tok, last_tok, q_len = tokens
+    kv_len = cutlass.Int32(2**31 - 64)
+    lo_key, first, end = (int(t) for t in window_tiles(kv_len, cutlass.Int32(q_len), first_tok, last_tok, 31, False))
+    assert lo_key == 2**31 - 64 - q_len - 31 and (first, end) == (2**24 - 1, 2**24), (lo_key, first, end)
+    ranges = [tuple(int(t) for t in kv_tile_range(kv_len, cutlass.Int32(s), n_split, first, end)) for s in range(n_split)]
+    walked = sorted(t for t0, t1 in ranges for t in range(t0, t1))
+    assert walked == [2**24 - 1], ranges
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("entry", [dict(quantized=False), dict(quantized=True, has_amax=True, has_scale_o=True, dtype_o="e4m3", has_sink=True)])
 def test_split_combine_takes_the_raw_max_slab_on_the_quantized_sink_free_entry_only(entry):
     """The raw-max Stats slab is read by the quantized sink-free entry, whose launch is always the module's own forms; every
@@ -727,18 +811,33 @@ def test_split_combine_takes_the_raw_max_slab_on_the_quantized_sink_free_entry_o
 
 @pytest.mark.L0
 def test_sm90_fp8_decode_declines_too_many_query_rows():
-    """Sixteen query heads per KV head over five tokens are 80 rows, past the body's 64-row N axis."""
-    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="64 query rows"):
-        _decode_case(b=1, sq=5, skv=256, heads=(16, 1))
+    """Sixteen query heads per KV head over nine tokens are 144 rows, past the body's two 64-row chunks."""
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="128 query rows"):
+        _decode_case(b=1, sq=9, skv=256, heads=(16, 1))
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("split_kv,output_dtype", [(1, torch.float8_e4m3fn), (3, torch.bfloat16)])
-def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype):
-    """Two executes over fresh outputs write the same O, Stats and Amax_O bytes, split partials included."""
-    g, vp, ws, bufs, tensors = _decode_case(
-        split_kv=split_kv, b=3, sq=2, skv=2000, heads=(32, 8), output_dtype=output_dtype, sdpa_kwargs=_CAUSAL["bottom_right"]
-    )
+def test_sm90_fp8_decode_declines_a_grid_past_65535_head_chunks():
+    """32768 MHA heads over 65 tokens are two row chunks per head: 65536 CTAs on grid y, one past CUDA's limit."""
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="grid y"):
+        _decode_case(b=1, sq=65, skv=8, heads=(32768, 32768))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "split_kv,output_dtype,heads,sq,left",
+    [
+        (1, torch.float8_e4m3fn, (32, 8), 2, None),
+        (3, torch.bfloat16, (32, 8), 2, None),
+        (2, torch.float8_e4m3fn, (20, 2), 8, None),
+        (3, torch.float8_e4m3fn, (32, 8), 2, 300),
+    ],
+)
+def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype, heads, sq, left):
+    """Two executes over fresh outputs write the same O, Stats and Amax_O bytes, split partials, two row chunks and a sliding
+    window included."""
+    mask = _CAUSAL["bottom_right"] if left is None else _window("bottom_right", left)
+    g, vp, ws, bufs, tensors = _decode_case(split_kv=split_kv, b=3, sq=sq, skv=2000, heads=heads, output_dtype=output_dtype, sdpa_kwargs=mask)
     g.execute(vp, ws)
     torch.cuda.synchronize()
     first = {name: bufs[name].clone() for name in ("o", "lse", "amax_o")}
@@ -753,11 +852,15 @@ def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("split_kv,page_size", [(1, 0), (4, 32)])
-def test_sm90_fp8_decode_batch_invariance(split_kv, page_size):
+@pytest.mark.parametrize(
+    "split_kv,page_size,heads,sq,left", [(1, 0, (16, 2), 3, None), (4, 32, (16, 2), 3, None), (2, 16, (20, 2), 8, None), (3, 16, (16, 2), 3, 200)]
+)
+def test_sm90_fp8_decode_batch_invariance(split_kv, page_size, heads, sq, left):
     """At a fixed split, a sequence's O and Stats bytes are the same planned alone and placed first, middle and last in a
-    larger batch (each CTA reads one sequence; the split count is the plan's, not the batch's)."""
-    shape = dict(heads=(16, 2), sq=3, skv=1500, output_dtype=torch.float8_e4m3fn, sdpa_kwargs=_CAUSAL["bottom_right"], page_size=page_size)
+    larger batch (each CTA reads one sequence; the split count is the plan's, not the batch's), in one or two row chunks and
+    under a sliding window."""
+    mask = _CAUSAL["bottom_right"] if left is None else _window("bottom_right", left)
+    shape = dict(heads=heads, sq=sq, skv=1500, output_dtype=torch.float8_e4m3fn, sdpa_kwargs=mask, page_size=page_size)
     g, vp, ws, alone, _ = _decode_case(split_kv=split_kv, b=1, **shape)
     g.execute(vp, ws)
     torch.cuda.synchronize()
