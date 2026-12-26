@@ -3779,6 +3779,8 @@ def _split_points(
     no_split = 1
     if not caps.split_kv_supported or _sm90_one_wg_graph(caps, facts):
         return [no_split]
+    if facts.sm_carveout is not None and caps.sm_carveout_mode:
+        return [no_split]
     # The decode tile's ragged-Q leg (cga=1 on a THD-over-paged-KV graph at
     # S_q(max) == 1): the combine places the ragged O / Stats rows, so the
     # split path is the ONLY path -- the leading entry is at least 2 and there

@@ -503,6 +503,8 @@ class SdpaGraphFacts:
     key_mask_stride: tuple = ()
     # Build-local copy only. The caller may change the hard limit after ranking.
     build_workspace_limit: Optional[int] = None
+    # Positive (budget, physical_sms) when graph sm_count carves out SMs (cudnn.engines.base.sm_carveout).
+    sm_carveout: Optional[Tuple[int, int]] = None
 
     def __post_init__(self):
         # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
@@ -1249,6 +1251,14 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
     if node is None:
         return None
     facts = _extract_facts(_record_from_node(node, tail))
+    from cudnn.engines.base import sm_carveout as _sm_carveout
+
+    try:
+        carve = _sm_carveout(graph)
+    except (NotImplementedError, RuntimeError, ValueError):
+        carve = None
+    if carve is not None and carve[0] > 0:
+        facts = replace(facts, sm_carveout=carve)
     if getattr(graph, "_cpp_graph_kwargs", {}).get("is_override_shape_enabled", False):
         facts = replace(facts, shape_overrides=True)
     if getattr(graph, "is_cuda_graph_replay_expected", False):

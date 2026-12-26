@@ -848,6 +848,9 @@ class Capabilities:
     ragged_kv_descales: frozenset = frozenset()
     # A THD specialization may support a different mask set from the dense body.
     thd_band: Optional["band.BandSupport"] = None
+    # Graph sm_count carve-out mode: "" = unhonored, "persistent_all" = unsplit dense + THD,
+    # "persistent_thd" = unsplit THD only. APPENDED after thd_band (append-only contract).
+    sm_carveout_mode: str = ""
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -2367,6 +2370,12 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             )
     if knobs is not None and not isinstance(knobs, SdpaFwdKnobs):
         return f"knob request is a {type(knobs).__name__}, not SdpaFwdKnobs — wrong operation's vocabulary"
+    if facts.sm_carveout is not None and capabilities.sm_carveout_mode:
+        budget, device_sms = facts.sm_carveout
+        if capabilities.sm_carveout_mode == "persistent_thd" and not facts.thd:
+            return f"sm_count={budget} reserves SMs on a {device_sms}-SM device; this engine is persistent under THD only"
+        if knobs is not None and (knobs.split_kv or 1) > 1:
+            return f"sm_count={budget} reserves SMs on a {device_sms}-SM device; split-KV combine is non-persistent"
     if knobs is not None and knobs.split_kv_runtime and not _device_split_admits(capabilities, facts, knobs):
         return (
             "SPLIT_KV_RUNTIME=1 (the split count chosen on the device) is served by the SM100/SM103 half single-Q D128 THD split, "
@@ -6014,7 +6023,17 @@ def _sm120_spec() -> EngineSpec:
     )
 
 
-def _sm120_explicit_spec(legacy: EngineSpec, implementation: str, shapes, tile_ms, host_lower, tile_ns=None, *, packed_hn_stats_override=False) -> EngineSpec:
+def _sm120_explicit_spec(
+    legacy: EngineSpec,
+    implementation: str,
+    shapes,
+    tile_ms,
+    host_lower,
+    tile_ns=None,
+    *,
+    packed_hn_stats_override=False,
+    sm_carveout_mode: str = "",
+) -> EngineSpec:
     """An SM120 body on its native head tiles; shared graph binding and launch. ``tile_ns`` None keeps the legacy domain.
 
     A row that delegates its envelope keeps the padding rule on the owners, so padded graphs land on the owner's tile."""
@@ -6029,6 +6048,7 @@ def _sm120_explicit_spec(legacy: EngineSpec, implementation: str, shapes, tile_m
         d_envelope_floors=legacy.capabilities.d_envelope_floors if envelope else (),
         tile_ms=frozenset(tile_ms),
         tile_ns=legacy.capabilities.tile_ns if tile_ns is None else frozenset(tile_ns),
+        sm_carveout_mode=sm_carveout_mode,
     )
     return EngineSpec(
         implementation,
@@ -6044,7 +6064,14 @@ def _sm120_d512_paired_spec() -> EngineSpec:
     from .kernels.sm120.d512_f16_paired import host
 
     return _sm120_explicit_spec(
-        _sm120_spec(), _SM120_D512_PAIRED, WIDE_F16_FLAVORS, {D512_TILE[0]}, host.lower, {D512_TILE[1]}, packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE
+        _sm120_spec(),
+        _SM120_D512_PAIRED,
+        WIDE_F16_FLAVORS,
+        {D512_TILE[0]},
+        host.lower,
+        {D512_TILE[1]},
+        packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE,
+        sm_carveout_mode="persistent_all",
     )
 
 
@@ -6056,7 +6083,7 @@ def _sm120_d512_fp8_paired_spec() -> EngineSpec:
     legacy = _sm120_fp8_spec()
     # The D512 tile has no page loader; per-tensor FP8 pools stay on the general tiles.
     legacy = replace(legacy, capabilities=replace(legacy.capabilities, paged_kv=False, paged_d_shapes=frozenset()))
-    return _sm120_explicit_spec(legacy, _SM120_D512_FP8_PAIRED, {D512_FLAVOR}, {FP8_D512_TILE[0]}, lower, {FP8_D512_TILE[1]})
+    return _sm120_explicit_spec(legacy, _SM120_D512_FP8_PAIRED, {D512_FLAVOR}, {FP8_D512_TILE[0]}, lower, {FP8_D512_TILE[1]}, sm_carveout_mode="persistent_all")
 
 
 def _sm120_d512_mxfp8_paired_spec() -> EngineSpec:
@@ -6064,21 +6091,23 @@ def _sm120_d512_mxfp8_paired_spec() -> EngineSpec:
 
     from .kernels.sm120.d512_mxfp8_paired.host import lower
 
-    return _sm120_explicit_spec(_sm120_mxfp8_spec(), _SM120_D512_MXFP8_PAIRED, {D512_FLAVOR}, {FP8_D512_TILE[0]}, lower, {FP8_D512_TILE[1]})
+    return _sm120_explicit_spec(
+        _sm120_mxfp8_spec(), _SM120_D512_MXFP8_PAIRED, {D512_FLAVOR}, {FP8_D512_TILE[0]}, lower, {FP8_D512_TILE[1]}, sm_carveout_mode="persistent_all"
+    )
 
 
 def _sm120_fp8_general_spec() -> EngineSpec:
     from .kernels.sm120.fp8_general.contract import QUERY_TILES
     from .kernels.sm120.fp8_general.host import lower
 
-    return _sm120_explicit_spec(_sm120_fp8_spec(), _SM120_FP8_GENERAL, _SM120_QUANT_GENERAL_SHAPES, QUERY_TILES, lower)
+    return _sm120_explicit_spec(_sm120_fp8_spec(), _SM120_FP8_GENERAL, _SM120_QUANT_GENERAL_SHAPES, QUERY_TILES, lower, sm_carveout_mode="persistent_thd")
 
 
 def _sm120_mxfp8_general_spec() -> EngineSpec:
     from .kernels.sm120.mxfp8_general.contract import QUERY_TILES
     from .kernels.sm120.mxfp8_general.host import lower
 
-    return _sm120_explicit_spec(_sm120_mxfp8_spec(), _SM120_MXFP8_GENERAL, _SM120_QUANT_GENERAL_SHAPES, QUERY_TILES, lower)
+    return _sm120_explicit_spec(_sm120_mxfp8_spec(), _SM120_MXFP8_GENERAL, _SM120_QUANT_GENERAL_SHAPES, QUERY_TILES, lower, sm_carveout_mode="persistent_thd")
 
 
 def _sm120_d256_all_compute_spec() -> EngineSpec:
@@ -6101,6 +6130,7 @@ def _sm120_f16_general_spec() -> EngineSpec:
         QUERY_TILES,
         host.lower,
         packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE,
+        sm_carveout_mode="persistent_thd",
     )
 
 

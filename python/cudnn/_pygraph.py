@@ -75,11 +75,28 @@ def _default_backend_handle() -> int:
 _IN_DEVICE_SCOPE: contextvars.ContextVar = contextvars.ContextVar("cudnn_pygraph_in_device_scope", default=False)
 
 
-def _device_scope(handle: Any, stream: Any = None):
-    """Scope device facts and JIT builds to ``handle``'s GPU (no device scope without a handle) and
-    to the green-context partition of ``stream`` (default: the handle's, else the caller's)."""
+def _effective_sm_budget(sm_count: Any, ordinal: Optional[int]) -> Optional[int]:
+    """Return ``sm_count`` only when it strictly carves below ``ordinal``'s SM count."""
+    if sm_count is None or int(sm_count) <= 0:
+        return None
+    budget = int(sm_count)
+    if ordinal is not None:
+        from ._device import device_info
+
+        try:
+            if budget >= device_info(ordinal).sm_count:
+                return None
+        except (NotImplementedError, RuntimeError):
+            pass
+    return budget
+
+
+def _device_scope(handle: Any, stream: Any = None, sm_count: Any = None):
+    """Scope device facts and JIT builds to ``handle``'s GPU (no device scope without a handle),
+    to the green-context partition of ``stream`` (default: the handle's, else the caller's), and
+    to any graph ``sm_count`` budget below the device's SM count."""
     from ._device import execution_partition
-    from .frost.device import build_device, build_partition, current_device
+    from .frost.device import build_device, build_partition, build_sm_budget, current_device
 
     device = getattr(handle, "device", None)
     scope = ExitStack()
@@ -96,6 +113,7 @@ def _device_scope(handle: Any, stream: Any = None):
             if stream is None:
                 stream = _current_stream(ordinal)
             scope.enter_context(build_partition(execution_partition(stream, ordinal)))
+        scope.enter_context(build_sm_budget(_effective_sm_budget(sm_count, ordinal)))
         scope.callback(_IN_DEVICE_SCOPE.reset, _IN_DEVICE_SCOPE.set(True))
     except BaseException:
         scope.close()
@@ -1386,11 +1404,15 @@ class pygraph:
     def _planning_scope(self):
         """The graph handle's device scope for planning, unless a caller already scoped one
         (an execute-supplied handle)."""
-        from .frost.device import build_scope_device
+        from .frost.device import build_scope_device, build_sm_budget
 
-        if build_scope_device() is not None or _IN_DEVICE_SCOPE.get():
+        if _IN_DEVICE_SCOPE.get():
             return nullcontext()
-        return _device_scope(self._handle)
+        sm_count = self._cpp_graph_kwargs.get("sm_count")
+        scoped_device = build_scope_device()
+        if scoped_device is not None:
+            return build_sm_budget(_effective_sm_budget(sm_count, scoped_device))
+        return _device_scope(self._handle, sm_count=sm_count)
 
     def _candidate_engines(self) -> List["BaseEngine"]:
         """The python engines this graph may dispatch to: the in-tree manifest
@@ -1462,7 +1484,7 @@ class pygraph:
         caller that reaches the facts first (``key()`` lowering runs the backend
         guards) must not fix the SM count the ranking sees.
         """
-        from .frost.device import build_scope_partition, current_device
+        from .frost.device import build_scope_partition, build_scope_sm_budget, current_device
 
         with self._planning_scope():
             if not self._frozen:
@@ -1474,7 +1496,11 @@ class pygraph:
                 partition = build_scope_partition(current_device())
             except (NotImplementedError, RuntimeError):  # no visible device
                 partition = None
-            key = analyzer if partition is None else (analyzer, int(partition.context), partition.sm_count)
+            budget = build_scope_sm_budget()
+            if partition is None and budget is None:
+                key = analyzer
+            else:
+                key = (analyzer, None if partition is None else (int(partition.context), partition.sm_count), budget)
             if key not in self._facts:
                 self._facts[key] = analyzer(self)
             return self._facts[key]
@@ -2334,7 +2360,7 @@ class pygraph:
         device = self._python_plan_device(handle)
         if ctx is None:
             ctx = ExecutionContext(handle=handle, stream=self._resolve_stream(handle, device))
-        with _device_scope(handle, ctx.stream):
+        with _device_scope(handle, ctx.stream, sm_count=self._cpp_graph_kwargs.get("sm_count")):
             refuse_unhonored_carveout(eng, self)  # a pinned or deserialized entry skipped the ranking's check
             with compiled_cache.record_entries() as entries:
                 plan = eng.build_plan(self, self._plans[index], ctx)
@@ -2699,7 +2725,7 @@ class pygraph:
             # otherwise discarded this (a cudnnGetStream round-trip + an
             # ExecutionContext alloc) on every already-built call.
             caller_ctx = self._build_context(handle) if handle is not None else None
-            with _device_scope(h):
+            with _device_scope(h, sm_count=self._cpp_graph_kwargs.get("sm_count")):
                 if not self._planning_done:
                     self.create_execution_plans()
                 self.build(ctx=caller_ctx)
