@@ -1734,6 +1734,9 @@ def _sm107_paged_d256_decode_tile_leads(caps: Capabilities, facts) -> bool:
     units = facts.b * facts.h_kv
     if facts.causal or facts.page_size not in SM107_PAGED_D256_DECODE_PAGE_SIZES or not d256_decode_tile_selected(caps, facts, group):
         return False
+    if _selected_d_shape(caps, facts) != (256, 256):
+        # The bands were measured on D256 graphs; a D192/V128 graph on the same tile is placed by the table.
+        return False
     kv_lo, kv_hi = SM107_PAGED_D256_DECODE_KV_TOKENS
     if not kv_lo <= facts.s_kv <= kv_hi:
         return False

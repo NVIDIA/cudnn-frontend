@@ -1101,6 +1101,17 @@ def _facts_decode_form_kw(facts: "ga.SdpaGraphFacts") -> dict:
     return dict(paged=paged, masked=masked)
 
 
+def _decode_tile_d_shapes(capabilities: Capabilities, s_q: int) -> frozenset:
+    """The flavors the d256 decode tile serves: (256, 256), and on cc 10.7 single-token (192, 128), which rides the D256
+    envelope at its real widths (``sm107/d256_f16_swap_ab/contract.ENVELOPES``). Multi-token D192 / V128 stays on the
+    multi-Q bodies: the swap-AB tile is slower there once GQA groups pack past one tile."""
+    return _SM107_DECODE_TILE_D_SHAPES if capabilities.sm_lo == 107 and s_q == 1 else _D256_DECODE_TILE_D_SHAPES
+
+
+_D256_DECODE_TILE_D_SHAPES = frozenset({(256, 256)})
+_SM107_DECODE_TILE_D_SHAPES = frozenset({(256, 256), (192, 128)})
+
+
 def d256_decode_tile_selected(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", pack_g: int = 1, split_kv: Optional[int] = None) -> bool:
     """Whether the f16/bf16 row lowers this graph onto the d256 DECODE tile -- the
     swap-AB tile, ``sm100/d256_f16_swap_ab/kernel.py`` on the Blackwell row and
@@ -1146,7 +1157,7 @@ def d256_decode_tile_selected(capabilities: Capabilities, facts: "ga.SdpaGraphFa
         and not facts.thd
         and gate_ok
         and not facts.attn_scale_prefolded
-        and _selected_d_shape(capabilities, facts) == (256, 256)
+        and _selected_d_shape(capabilities, facts) in _decode_tile_d_shapes(capabilities, facts.s_q)
         and decode_d256_q_tile_for_row(
             capabilities, facts.s_q, pack_g, wide_launch=d256_wide_decode_launch_for_facts(facts, pack_g), **_facts_decode_form_kw(facts)
         )
@@ -5278,7 +5289,7 @@ def select_sm107_half_geometry(facts, knobs):
         raise ValueError("SM107 half selection has no supported width envelope")
     group = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
     decode_tile = 0
-    if flavor[0] == 256 and d256_decode_tile_selected(caps, facts, group, knobs.split_kv or 1):
+    if flavor in _decode_tile_d_shapes(caps, facts.s_q) and d256_decode_tile_selected(caps, facts, group, knobs.split_kv or 1):
         decode_tile = decode_d256_q_tile_for_row(caps, facts.s_q, group, **_facts_decode_form_kw(facts))
     return select(
         facts,
