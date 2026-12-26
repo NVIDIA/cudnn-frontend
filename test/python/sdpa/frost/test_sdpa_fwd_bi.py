@@ -1041,9 +1041,10 @@ def test_swap_ab_subnormal_row_max_keeps_the_bits(page):
     segments = [(0, 0, n)]
     reference = _dense(reqs, segments, d, torch.bfloat16).launch()
     run = _dense(reqs, segments, d, torch.bfloat16, page=page)
-    assert any(run.g.get_plan_name_at_index(plan).startswith(SWAP) for plan in run.plans)
-    for plan in run.plans:
-        _assert_rows_equal(reference, run.launch(plan), f"page {page}, plan {run.g.get_plan_name_at_index(plan)}")
+    names = [run.g.get_plan_name_at_index(plan) for plan in run.plans]
+    assert any(name.startswith(SWAP) and "PACK_GQA=1" in name for name in names), names
+    for plan, name in zip(run.plans, names):
+        _assert_rows_equal(reference, run.launch(plan), f"page {page}, plan {name}")
 
 
 @pytest.mark.L0
