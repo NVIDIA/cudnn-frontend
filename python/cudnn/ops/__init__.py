@@ -30,6 +30,7 @@ _LAZY_EXPORTS = {
     "simplified_sparse_attention_forward_jax": ("cudnn.simplified_sparse_attention.jax_api", "simplified_sparse_attention_forward_jax"),
     "SimplifiedSparseAttentionMetadata": ("cudnn.simplified_sparse_attention.api", "SimplifiedSparseAttentionMetadata"),
     "simplified_sparse_attention_reserve": ("cudnn.simplified_sparse_attention.api", "simplified_sparse_attention_reserve"),
+    "simplified_sparse_attention_selected_forward": ("cudnn.simplified_sparse_attention.api", "simplified_sparse_attention_selected_forward"),
     "ragged_grouped_gemm_forward": ("cudnn.gemm.cake.grouped", "ragged_grouped_gemm_forward"),
     "ragged_grouped_gemm_backward": ("cudnn.gemm.cake.grouped", "ragged_grouped_gemm_backward"),
     "dense_gemm_forward": ("cudnn.gemm.cake.dense", "dense_gemm_forward"),

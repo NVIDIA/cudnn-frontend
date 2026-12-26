@@ -346,16 +346,23 @@ def _accumulate_splits(
     acc1,
     acc2,
     acc3,
+    n_splits=None,
+    lse_planes: cutlass.Constexpr[int] = 1,
+    t_ref=None,
 ):
     """One leg of the serial combine's O accumulation over splits ``[lo, hi)``
-    for this lane's four columns ``d0..d0+3``; returns the four accumulators."""
+    for this lane's four columns ``d0..d0+3``; returns the four accumulators.
+    ``n_splits`` locates the log-sum plane of a two-plane slab (``lse_planes=2``), ``t_ref`` its centring reference."""
     op = cutlass.make_array_view(o_partial)
     lp = cutlass.make_array_view(lse_partial)
     for s in cutlass.range(lo, hi, 1, unroll=unroll):
         lse_row = lp[_split_row(batch, s, n_batch), head, :]
         lse_s = cutlass.Float32(lse_row[q_row])
         live = lse_s > neg_inf
-        e = cute.math.exp(lse_s - m_safe, fastmath=True)
+        lo_s = zero
+        if cutlass.const_expr(lse_planes == 2):
+            lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
+        e = _split_weight(lse_s, lo_s, m_safe, lse_planes, t_ref)
         w = cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
         # Finite LSE can still underflow against a dominant split or sink.
         # Its payload is dead too: never multiply zero by a NaN/Inf partial.
@@ -573,22 +580,71 @@ def _fold_sink(m, sink_logit):
     return all_dead, m_safe, sink_term
 
 
-def _lean_accumulate(G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_logit):
+def _split_exponent(lse_s, lo_s, m_safe):
+    """A two-plane split's base-2 log-weight against the row's maximum ``m_safe``: the difference of the two large maxima is
+    taken before the log-sum joins it."""
+    return (lse_s - m_safe) + lo_s
+
+
+def _split_weight(lse_s, lo_s, m_safe, lse_planes, t_ref=None):
+    """A split's weight against the row reference.  One plane: ``exp(lse_s - M)`` on natural-log LSEs.  Two planes
+    (``lse_planes=2``): ``lse_s`` is the split's base-2 scaled maximum and ``lo_s`` its base-2 log-sum, which may be far from 0
+    (it carries the max's rounding residual); ``t_ref`` is the row's largest :func:`_split_exponent`, so the heaviest split
+    weighs exactly 1 and no weight overflows."""
+    if cutlass.const_expr(lse_planes == 2):
+        return cute.math.exp2(_split_exponent(lse_s, lo_s, m_safe) - t_ref, fastmath=True)
+    return cute.math.exp(lse_s - m_safe, fastmath=True)
+
+
+def _exponent_ref(t):
+    """The two-plane row's centring reference from the max of its live exponents (0 on a row with none, which stays dead)."""
+    return cutlass.Float32(arith.select((t == cutlass.Float32(NEG_INF)).ir_value(), cutlass.Float32(0.0).ir_value(), t.ir_value()))
+
+
+def _live_exponent(lse_s, lo_s, m_safe, live):
+    """:func:`_split_exponent` of a live split, -inf otherwise (a dead split's planes may hold anything)."""
+    return cutlass.Float32(arith.select(live.ir_value(), _split_exponent(lse_s, lo_s, m_safe).ir_value(), cutlass.Float32(NEG_INF).ir_value()))
+
+
+def _row_lse(m_safe, den, lse_planes, t_ref=None):
+    """The recombined natural-log LSE of a row from its reference and denominator (base-2 ``m_safe`` and ``t_ref`` on the two-plane slab)."""
+    log_den = cute.math.log(cute.math.max(den, cutlass.Float32(1e-30)), fastmath=True)
+    if cutlass.const_expr(lse_planes == 2):
+        ln2 = cutlass.Float32(0.6931471805599453)
+        return m_safe * ln2 + (t_ref * ln2 + log_den)
+    return m_safe + log_den
+
+
+def _lean_accumulate(G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_logit, lse_planes=1):
+    """:func:`_lean_accumulate_ref` without the two-plane centring reference (the one-plane callers)."""
+    all_dead, den, acc0, acc1, acc2, acc3, m_safe, t_ref = _lean_accumulate_ref(
+        G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_logit, lse_planes
+    )
+    return all_dead, den, acc0, acc1, acc2, acc3, m_safe
+
+
+def _lean_accumulate_ref(G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_logit, lse_planes=1):
     """The lean combine's load + weighted accumulate for ONE lane (columns 4l..4l+3) over the first ``G`` splits, as a trace-time function so the kernel
     can instantiate two group widths and pick one per row: the first group (``G`` = G_LEAN_SMALL) is the cheap one-round-trip form for the common few
     splits; the wide group (``G`` = G_S) keeps one round trip up to G_S splits at the price of the extra clamped loads.  Returns the dead-row flag, the
-    denominator, the four weighted O sums and the (0-substituted) max the LSE is built from.  ``sink_logit`` is the row's sink logit (:func:`_row_sink_logit`)
-    or None without a sink."""
+    denominator, the four weighted O sums, the (0-substituted) max the LSE is built from and the two-plane centring reference
+    (:func:`_split_weight`; 0 on one plane).  ``sink_logit`` is the row's sink logit (:func:`_row_sink_logit`) or None without a sink."""
     neg_inf = cutlass.Float32(NEG_INF)
     zero = cutlass.Float32(0.0)
     # Every load of the row goes out first -- the LSE of the first G splits and their partial-O
     # rows (a clamped split index re-reads the last split for slots past n_splits; those get
     # weight 0) -- so a warp pays ONE memory round trip instead of one per pass.
     lse_v = []
+    lo_v = []
     o_v = []
     for s in range(G):
         s_eff64 = cutlass.Int64(cute.math.min(cutlass.Int32(s), s_last))
         lse_v.append(_ld_global_f32(lse_base + s_eff64 * lse_step))
+        if cutlass.const_expr(lse_planes == 2):
+            # The log-sum plane sits n_splits split-rows past the max plane.
+            lo_v.append(_ld_global_f32(lse_base + (s_eff64 + cutlass.Int64(n_splits)) * lse_step))
+        else:
+            lo_v.append(zero)
         o_v.append(ld_global_v4(o_row_base + s_eff64 * o_step, cutlass.Float32))
     m = neg_inf
     for s in range(G):
@@ -604,17 +660,29 @@ def _lean_accumulate(G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits
     sink_term = zero
     if cutlass.const_expr(sink_logit is not None):
         all_dead, m_safe, sink_term = _fold_sink(m, sink_logit)
+    t_ref = zero
+    x_v = []
+    if cutlass.const_expr(lse_planes == 2):
+        # Each split's exponent once (-inf when dead); the weights reuse it against the row's largest.
+        t = neg_inf
+        for s in range(G):
+            x_v.append(_live_exponent(lse_v[s], lo_v[s], m_safe, (lse_v[s] > neg_inf) & (cutlass.Int32(s) < n_splits)))
+            t = cute.math.max(t, x_v[s])
+        t_ref = _exponent_ref(t)
     acc0 = zero
     acc1 = zero
     acc2 = zero
     acc3 = zero
     den = sink_term
     for s in range(G):
-        lse_s = lse_v[s]
         v = o_v[s]
-        live = (lse_s > neg_inf) & (cutlass.Int32(s) < n_splits)
-        e = cute.math.exp(lse_s - m_safe, fastmath=True)
-        w = cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
+        if cutlass.const_expr(lse_planes == 2):
+            w = cute.math.exp2(x_v[s] - t_ref, fastmath=True)
+        else:
+            lse_s = lse_v[s]
+            live = (lse_s > neg_inf) & (cutlass.Int32(s) < n_splits)
+            e = _split_weight(lse_s, lo_v[s], m_safe, lse_planes)
+            w = cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
         # A finite LSE can still underflow to zero weight; 0 * NaN is not zero.
         live = w > zero
         v0 = cutlass.Float32(arith.select(live.ir_value(), cutlass.Float32(v[0]).ir_value(), zero.ir_value()))
@@ -626,7 +694,7 @@ def _lean_accumulate(G, lse_base, lse_step, o_row_base, o_step, s_last, n_splits
         acc1 = acc1 + w * v1
         acc2 = acc2 + w * v2
         acc3 = acc3 + w * v3
-    return all_dead, den, acc0, acc1, acc2, acc3, m_safe
+    return all_dead, den, acc0, acc1, acc2, acc3, m_safe, t_ref
 
 
 @cute.kernel
@@ -697,6 +765,8 @@ def _combine_kernel(
     # constant read at the gate site only, meaningful with quant_divisor (compile_ptr refuses the other composition); the default arm's traced
     # code is unchanged.
     quant_rounding: cutlass.Constexpr[int] = QUANT_ROUNDING_SINGLE,
+    # The Stats slab's form (compile_ptr(lse_planes=)): 1 = one natural-log LSE per split, 2 = a (base-2 scaled max, base-2 log-sum) plane pair.
+    lse_planes: cutlass.Constexpr[int] = 1,
 ) -> None:
     if cutlass.const_expr(use_pdl):
         wait_on_dependent_grids()
@@ -768,6 +838,7 @@ def _combine_kernel(
         # Pre-declared: both paths assign them and the tail below reads them after the join.
         amax_local = cutlass.Float32(0.0)
         m_safe = zero
+        t_ref = zero
         den = zero
         all_dead = zero > zero
         o_base = o_partial.iterator.toint()
@@ -821,16 +892,16 @@ def _combine_kernel(
                     # splits, the wide one covers up to G_S.  The plain specialization has the narrow group only.
                     if cutlass.const_expr(lean_wide):
                         if n_splits <= cutlass.Int32(G_LEAN_SMALL):
-                            all_dead, den, acc0, acc1, acc2, acc3, m_safe = _lean_accumulate(
-                                G_LEAN_SMALL, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row
+                            all_dead, den, acc0, acc1, acc2, acc3, m_safe, t_ref = _lean_accumulate_ref(
+                                G_LEAN_SMALL, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row, lse_planes
                             )
                         else:
-                            all_dead, den, acc0, acc1, acc2, acc3, m_safe = _lean_accumulate(
-                                G_S, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row
+                            all_dead, den, acc0, acc1, acc2, acc3, m_safe, t_ref = _lean_accumulate_ref(
+                                G_S, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row, lse_planes
                             )
                     else:
-                        all_dead, den, acc0, acc1, acc2, acc3, m_safe = _lean_accumulate(
-                            G_LEAN_SMALL, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row
+                        all_dead, den, acc0, acc1, acc2, acc3, m_safe, t_ref = _lean_accumulate_ref(
+                            G_LEAN_SMALL, lse_base, lse_step, o_row_base, o_step, s_last, n_splits, sink_row, lse_planes
                         )
                     inv_den = cutlass.Float32(1.0) / cute.math.max(den, cutlass.Float32(1e-30))
                     inv_den = cutlass.Float32(arith.select(all_dead.ir_value(), zero.ir_value(), inv_den.ir_value()))
@@ -939,6 +1010,13 @@ def _combine_kernel(
             den = cutlass.Float32(0.0)
             if cutlass.const_expr(sinks is not None):
                 all_dead, m_safe, den = _fold_sink(m, _row_sink_logit(sinks, q_lens, head, batch, q_row))
+            if cutlass.const_expr(lse_planes == 2):
+                t = neg_inf
+                for s in cutlass.range(0, n_all, 1, unroll=_SERIAL_TAIL_UNROLL):
+                    lse_s = cutlass.Float32(lp[_split_row(batch, s, n_batch), head, q_row])
+                    lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
+                    t = cute.math.max(t, _live_exponent(lse_s, lo_s, m_safe, lse_s > neg_inf))
+                t_ref = _exponent_ref(t)
 
             # A dead split (empty KV range) carries lse_s = -inf and must contribute
             # nothing.  Its weight is dropped with a SELECT, not by trusting the
@@ -949,13 +1027,19 @@ def _combine_kernel(
                 lse_row = lp[_split_row(batch, s, n_batch), head, :]
                 lse_s = cutlass.Float32(lse_row[q_row])
                 live = lse_s > neg_inf
-                e = cute.math.exp(lse_s - m_safe, fastmath=True)
+                lo_s = zero
+                if cutlass.const_expr(lse_planes == 2):
+                    lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
+                e = _split_weight(lse_s, lo_s, m_safe, lse_planes, t_ref)
                 den = den + cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
             for s in cutlass.range(n_main, n_all, 1, unroll=_SERIAL_TAIL_UNROLL):
                 lse_row = lp[_split_row(batch, s, n_batch), head, :]
                 lse_s = cutlass.Float32(lse_row[q_row])
                 live = lse_s > neg_inf
-                e = cute.math.exp(lse_s - m_safe, fastmath=True)
+                lo_s = zero
+                if cutlass.const_expr(lse_planes == 2):
+                    lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
+                e = _split_weight(lse_s, lo_s, m_safe, lse_planes, t_ref)
                 den = den + cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
 
             inv_den = cutlass.Float32(1.0) / cute.math.max(den, cutlass.Float32(1e-30))
@@ -1017,6 +1101,9 @@ def _combine_kernel(
                         acc1,
                         acc2,
                         acc3,
+                        n_splits,
+                        lse_planes,
+                        t_ref,
                     )
                     acc0, acc1, acc2, acc3 = _accumulate_splits(
                         n_main,
@@ -1039,6 +1126,9 @@ def _combine_kernel(
                         acc1,
                         acc2,
                         acc3,
+                        n_splits,
+                        lse_planes,
+                        t_ref,
                     )
                     outs = (acc0 * inv_den, acc1 * inv_den, acc2 * inv_den, acc3 * inv_den)
                     if cutlass.const_expr(gate is not None):
@@ -1117,10 +1207,10 @@ def _combine_kernel(
         if cutlass.const_expr(lse_out is not None):
             if (lane == cutlass.Int32(0)) & lse_live:
                 lo = cutlass.make_array_view(lse_out)
-                lse_val = m_safe + cute.math.log(cute.math.max(den, cutlass.Float32(1e-30)), fastmath=True)
+                lse_val = _row_lse(m_safe, den, lse_planes, t_ref)
                 lse_val = cutlass.Float32(arith.select(all_dead.ir_value(), cutlass.Float32(NEG_INF).ir_value(), lse_val.ir_value()))
-                # Base-2 Stats (stats_use_log2): the partials stay natural (the
-                # merge above needs them); only the final value converts.
+                # Base-2 Stats (stats_use_log2): _row_lse is natural-log on either
+                # slab form; only the final value converts.
                 if cutlass.const_expr(stats_log2):
                     lse_val = lse_val * cutlass.Float32(1.4426950408889634)
                 lo[lse_batch, head, lse_tok] = lse_val
@@ -1190,6 +1280,8 @@ def _combine_decode_kernel(
     # constant read at the gate site only, meaningful with quant_divisor (compile_ptr refuses the other composition); the default arm's traced
     # code is unchanged.
     quant_rounding: cutlass.Constexpr[int] = QUANT_ROUNDING_SINGLE,
+    # The Stats slab's form (compile_ptr(lse_planes=)), as _combine_kernel's.
+    lse_planes: cutlass.Constexpr[int] = 1,
 ) -> None:
     """The decode form (S_q < 4): one block of four warps per row set.
 
@@ -1301,6 +1393,29 @@ def _combine_decode_kernel(
     if cutlass.const_expr(sinks is not None):
         all_dead, m_safe, sink_term = _fold_sink(m, _row_sink_logit(sinks, q_lens, head, batch, q_row))
 
+    # --- pass 1b (two planes): the row's largest split exponent, the weights' centring reference ---
+    t_ref = zero
+    if cutlass.const_expr(lse_planes == 2):
+        t = neg_inf
+        for c in cutlass.range(0, n_sub, 32, unroll=1):
+            i = c + lane
+            if active & (i < n_sub):
+                s = warp_in_row + warps_per_row * i
+                lse_s = cutlass.Float32(lp[_split_row(batch, s, n_batch), head, q_row])
+                lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
+                t = cute.math.max(t, _live_exponent(lse_s, lo_s, m_safe, lse_s > neg_inf))
+        for bit in cutlass.range_constexpr(5):
+            t = cute.math.max(t, cute.arch.shuffle_sync_bfly(t, 1 << bit))
+        if shared_row:
+            if lane == cutlass.Int32(0):
+                s_red[warp] = t
+            cute.arch.barrier()
+            t = neg_inf
+            for k in cutlass.range(0, warps_per_row, 1, unroll=1):
+                t = cute.math.max(t, cutlass.Float32(s_red[row_in_blk * warps_per_row + k]))
+            cute.arch.barrier()  # s_red is reused for the sums below
+        t_ref = _exponent_ref(t)
+
     # --- pass 2: den = sum_s exp(lse_s - M) (lane-strided, warp sum, row sum) ---
     # A dead split (empty KV range) carries lse_s = -inf and must contribute
     # nothing.  Its weight is dropped with a SELECT, not by trusting the
@@ -1313,7 +1428,10 @@ def _combine_decode_kernel(
         if active & (i < n_sub):
             s = warp_in_row + warps_per_row * i
             lse_s = cutlass.Float32(lp[_split_row(batch, s, n_batch), head, q_row])
-            e = cute.math.exp(lse_s - m_safe, fastmath=True)
+            lo_s = zero
+            if cutlass.const_expr(lse_planes == 2):
+                lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
+            e = _split_weight(lse_s, lo_s, m_safe, lse_planes, t_ref)
             den_lane = den_lane + cutlass.Float32(arith.select((lse_s > neg_inf).ir_value(), e.ir_value(), zero.ir_value()))
     den = den_lane
     for bit in cutlass.range_constexpr(5):
@@ -1364,7 +1482,10 @@ def _combine_decode_kernel(
             if active & (i_lane < n_sub):
                 s_l = warp_in_row + warps_per_row * i_lane
                 lse_l = cutlass.Float32(lp[batch + s_l * n_batch, head, q_row])
-                e_l = cute.math.exp(lse_l - m_safe, fastmath=True)
+                lo_l = zero
+                if cutlass.const_expr(lse_planes == 2):
+                    lo_l = cutlass.Float32(lp[_split_row(batch, s_l + n_splits, n_batch), head, q_row])
+                e_l = _split_weight(lse_l, lo_l, m_safe, lse_planes, t_ref)
                 w_lane = cutlass.Float32(arith.select((lse_l > neg_inf).ir_value(), e_l.ir_value(), zero.ir_value()))
             n_here = _min_i32(cutlass.Int32(32), n_sub - c)
             for j in cutlass.range(0, n_here, 1, unroll=_DECODE_UNROLL):
@@ -1518,10 +1639,10 @@ def _combine_decode_kernel(
     if cutlass.const_expr(lse_out is not None):
         if (lane == cutlass.Int32(0)) & (warp_in_row == cutlass.Int32(0)) & lse_live:
             lo = cutlass.make_array_view(lse_out)
-            lse_val = m_safe + cute.math.log(cute.math.max(den, cutlass.Float32(1e-30)), fastmath=True)
+            lse_val = _row_lse(m_safe, den, lse_planes, t_ref)
             lse_val = cutlass.Float32(arith.select(all_dead.ir_value(), cutlass.Float32(NEG_INF).ir_value(), lse_val.ir_value()))
-            # Base-2 Stats (stats_use_log2): the partials stay natural (the
-            # merge above needs them); only the final value converts.
+            # Base-2 Stats (stats_use_log2): _row_lse is natural-log on either
+            # slab form; only the final value converts.
             if cutlass.const_expr(stats_log2):
                 lse_val = lse_val * cutlass.Float32(1.4426950408889634)
             lo[lse_batch, head, lse_tok] = lse_val
@@ -2624,6 +2745,7 @@ def _launch_own_forms(
     # constant read at the gate site only, meaningful with quant_divisor (compile_ptr refuses the other composition); the default arm's traced
     # code is unchanged.
     quant_rounding: cutlass.Constexpr[int] = QUANT_ROUNDING_SINGLE,
+    lse_planes: cutlass.Constexpr[int] = 1,
 ) -> None:
     """The module's own THREE-WAY rule -- what ``DECODE_GRID_OFF`` means, and what every launch that takes neither the
     decode-grid kernel nor the lean group walk runs: one of three kernels, chosen per launch from the runtime geometry
@@ -2667,7 +2789,7 @@ def _launch_own_forms(
     # S_q = 1, 2-8 splits: 3.4-4.4 us -> 2.1-2.9 us).
     if cutlass.Int32(SQ) <= cutlass.Int32(ROWS_PER_BLOCK // 2):
         if n_splits > cutlass.Int32(G_S):
-            _combine_decode_kernel(*args, use_pdl=use_pdl, quant_divisor=quant_divisor, quant_rounding=quant_rounding).launch(
+            _combine_decode_kernel(*args, use_pdl=use_pdl, quant_divisor=quant_divisor, quant_rounding=quant_rounding, lse_planes=lse_planes).launch(
                 grid=(1, H, B),
                 block=[THREADS, 1, 1],
                 smem=SMEM_BYTES,
@@ -2678,7 +2800,9 @@ def _launch_own_forms(
             # Each warp owns one row without a CTA barrier or cross-warp
             # exchange. Group heads so short-query batches use fewer blocks;
             # a head tail is guarded independently in the kernel.
-            _combine_kernel(*args, lean_wide=True, use_pdl=use_pdl, pack_heads=True, quant_divisor=quant_divisor, quant_rounding=quant_rounding).launch(
+            _combine_kernel(
+                *args, lean_wide=True, use_pdl=use_pdl, pack_heads=True, quant_divisor=quant_divisor, quant_rounding=quant_rounding, lse_planes=lse_planes
+            ).launch(
                 grid=((H + ROWS_PER_BLOCK - 1) // ROWS_PER_BLOCK, SQ, B),
                 block=[cute.math.min(cutlass.Int32(H), cutlass.Int32(ROWS_PER_BLOCK)) * 32, 1, 1],
                 max_number_threads=[THREADS, 1, 1],
@@ -2686,7 +2810,7 @@ def _launch_own_forms(
                 use_pdl=use_pdl,
             )
     else:
-        _combine_kernel(*args, use_pdl=use_pdl, quant_divisor=quant_divisor, quant_rounding=quant_rounding).launch(
+        _combine_kernel(*args, use_pdl=use_pdl, quant_divisor=quant_divisor, quant_rounding=quant_rounding, lse_planes=lse_planes).launch(
             grid=((SQ + ROWS_PER_BLOCK - 1) // ROWS_PER_BLOCK, H, B),
             block=[THREADS, 1, 1],
             stream=stream,
@@ -2725,6 +2849,8 @@ def _launch_combine(
     # constant read at the gate site only, meaningful with quant_divisor (compile_ptr refuses the other composition); the default arm's traced
     # code is unchanged.
     quant_rounding: cutlass.Constexpr[int] = QUANT_ROUNDING_SINGLE,
+    # The Stats slab's form (compile_ptr(lse_planes=)); a two-plane slab is served by the module's own forms only (DECODE_GRID_OFF).
+    lse_planes: cutlass.Constexpr[int] = 1,
 ) -> None:
     """One launch for every ABI: dense placement (ragged tensors None) or the
     ragged-Q leg's placement at the offsets, bounded by the (O, Stats) packed
@@ -2756,6 +2882,8 @@ def _launch_combine(
     decode-grid kernel admits (``scale_o is None or quant_divisor``) -- the quantized entries' multiplier scale keeps the module's own
     forms as before."""
     B, H, SQ, D = problem_size
+    if cutlass.const_expr(lse_planes != 1 and decode_grid != DECODE_GRID_OFF):
+        raise ValueError("a two-plane Stats slab is served by the module's own forms (DECODE_GRID_OFF)")
     if cutlass.const_expr(
         decode_grid == DECODE_GRID_CHAIN_WALK
         and o_partial.element_type in (cutlass.Float32, cutlass.Float16, cutlass.BFloat16)
@@ -2814,6 +2942,7 @@ def _launch_combine(
                 use_pdl,
                 quant_divisor,
                 quant_rounding,
+                lse_planes,
             )
     elif cutlass.const_expr(decode_grid == DECODE_GRID_LEAN_WALK and o_partial.element_type == cutlass.Float32 and sinks is None and q_lens is None):
         # The LEAN GROUP WALK entry (the cc 10.7 adapter's on a lean-grid-overflow plan): the walk where the lean geometry holds -- the
@@ -2878,6 +3007,7 @@ def _launch_combine(
                 use_pdl,
                 quant_divisor,
                 quant_rounding,
+                lse_planes,
             )
     else:
         # The decode-grid kernel's geometry test is the lean path's own: lane l reads columns 4l..4l+3 of the compact partial rows
@@ -2958,6 +3088,7 @@ def _launch_combine(
                 use_pdl,
                 quant_divisor,
                 quant_rounding,
+                lse_planes,
             )
 
 
@@ -3233,6 +3364,7 @@ def _host_ptr_quantized(
     stats_log2: cutlass.Constexpr[bool],
     stream: _cuda_driver.CUstream = None,
     use_pdl: cutlass.Constexpr[bool] = False,
+    lse_planes: cutlass.Constexpr[int] = 1,
 ) -> None:
     """Preserve the sink-free quantized entry's original positional ABI."""
     _host_ptr_quantized_sink(
@@ -3250,6 +3382,7 @@ def _host_ptr_quantized(
         stats_log2,
         stream,
         use_pdl=use_pdl,
+        lse_planes=lse_planes,
     )
 
 
@@ -3271,6 +3404,7 @@ def _host_ptr_quantized_sink(
     sinks_ptr: Optional[cute.Pointer] = None,
     q_lens_ptr: Optional[cute.Pointer] = None,
     use_pdl: cutlass.Constexpr[bool] = False,
+    lse_planes: cutlass.Constexpr[int] = 1,
 ) -> None:
     """Reduce FP8-input partials, then scale/cast and report the recombined Amax.
 
@@ -3283,7 +3417,7 @@ def _host_ptr_quantized_sink(
     participates in the final normalizer once; padded Q rows remain dead.
     """
     o_partial, lse_partial, o_out, lse_out = _ptr_operands(
-        o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides
+        o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides, lse_planes
     )
     amax_o = None
     if cutlass.const_expr(amax_o_ptr is not None):
@@ -3318,6 +3452,7 @@ def _host_ptr_quantized_sink(
         sinks,
         q_lens,
         use_pdl,
+        lse_planes=lse_planes,
     )
     if cutlass.const_expr(amax_o_ptr is not None and not has_scale_o and scale_o_ptr is not None):
         _unscale_amax_kernel(amax_o_ptr, scale_o_ptr).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
@@ -3631,13 +3766,14 @@ def _host_ptr_ragged_sink_q_lens(
 
 
 @cute.jit
-def _ptr_operands(o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides):
-    """The compact split-major partial slabs and the strided final O / Stats views of a pointer entry."""
+def _ptr_operands(o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides, lse_planes=1):
+    """The compact split-major partial slabs and the strided final O / Stats views of a pointer entry (a two-plane Stats slab holds
+    ``lse_planes`` times the split-major rows)."""
     B, H, SQ, D = problem_size
     b64, h64, sq64, d64 = cutlass.Int64(B), cutlass.Int64(H), cutlass.Int64(SQ), cutlass.Int64(D)
     split_batches = b64 * cutlass.Int64(n_splits)
     o_partial = cute.make_tensor(o_partial_ptr, cute.make_layout((split_batches, SQ, H, D), stride=(sq64 * h64 * d64, h64 * d64, d64, 1)))
-    lse_partial = cute.make_tensor(lse_partial_ptr, cute.make_layout((split_batches, H, SQ), stride=(h64 * sq64, sq64, 1)))
+    lse_partial = cute.make_tensor(lse_partial_ptr, cute.make_layout((split_batches * lse_planes, H, SQ), stride=(h64 * sq64, sq64, 1)))
     o_out = cute.make_tensor(o_out_ptr, cute.make_layout((B, SQ, H, D), stride=o_strides))
     lse_out = None
     if cutlass.const_expr(lse_out_ptr is not None):
@@ -3667,6 +3803,7 @@ def compile_ptr(
     ragged_q_lens: int = 0,
     gate_e4m3: bool = False,
     out_rounding: str = COMBINE_OUT_ROUNDING_SINGLE,
+    lse_planes: int = 1,
 ) -> Callable:
     """Compile a shape-generic pointer entry for prepared split execution.
 
@@ -3732,6 +3869,10 @@ def compile_ptr(
     constexpr of the four kernels and the two launchers, read at the gate site only.  Declined by name: a value outside
     ``heuristics.COMBINE_OUT_ROUNDINGS``, ``"staged"`` without ``gate_e4m3`` (the half and quantized entries round once at their store and take
     no convention), ``"staged"`` with an f16 gate (the convention is a bf16 chain's; the f16 analogue is not wired).
+    ``lse_planes`` (appended; 1 by default; in the key) is the Stats slab's form: 1 = one natural-log LSE per split; 2 = the quantized
+    sink-free entry's (max, log-sum) pair, the split-major base-2 scaled maxima followed by as many base-2 log-sums, so a split's weight
+    is ``exp2((max - M) + log-sum - T)``, ``T`` the row's largest ``(max - M) + log-sum``: its count survives a scaled maximum past
+    2^24, where one FP32 LSE rounds the log-sum away, and the heaviest split weighs 1 however far the log-sums sit from 0.
     """
     if dtype_o not in ("f16", "bf16", "e4m3", "e5m2") or dtype_partial not in ("f16", "bf16", "f32"):
         raise ValueError("prepared split combine requires half/FP8 O and f16/bf16/f32 partials")
@@ -3795,6 +3936,10 @@ def compile_ptr(
         raise ValueError("use_pdl=True is served by the dense entries only (no packed partials, no ragged placement)")
     if use_pdl and has_sink:
         raise ValueError("use_pdl=True is served by the sink-free dense entries only (the sink entries' programmatic-dependent-launch form is not wired)")
+    if lse_planes not in (1, 2):
+        raise ValueError(f"lse_planes is 1 (one LSE per split) or 2 (a max / log-sum pair); got {lse_planes!r}")
+    if lse_planes == 2 and (not quantized or has_sink):
+        raise ValueError("lse_planes=2 serves the quantized sink-free entry (the FP8 decode split's max / log-sum slab)")
     _cache_key = _template_key(globals(), locals(), "compile_ptr")
     gmem = cute.AddressSpace.gmem
 
@@ -3867,6 +4012,7 @@ def compile_ptr(
         # the fused entry's rounding convention: a Constexpr kwarg after use_pdl (the positional frame is unchanged); absent = SINGLE, the
         # default arm, so every existing entry's call is what it was
         **({"quant_rounding": QUANT_ROUNDING_STAGED} if out_rounding == COMBINE_OUT_ROUNDING_STAGED else {}),
+        **({"lse_planes": 2} if lse_planes == 2 else {}),
     )
 
 
