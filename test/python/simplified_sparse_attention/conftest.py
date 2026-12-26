@@ -114,12 +114,13 @@ _SM107_BYTE_DIFFERENCES = {
 _BYTE_DIFFERENCE = re.compile(r"(?:replay \d+|packed slot \d+) \w+: \d+/\d+ bytes differ")
 
 
-def known_sm107_byte_difference(file_name, test_name, capability, error):
+def known_sm107_byte_difference(file_name, test_name, error, capability):
+    """``capability`` is a callable, queried only for a listed byte difference so CPU-only failures report as is."""
     return (
-        capability == (10, 7)
-        and test_name in _SM107_BYTE_DIFFERENCES.get(file_name, ())
+        test_name in _SM107_BYTE_DIFFERENCES.get(file_name, ())
         and isinstance(error, AssertionError)
         and _BYTE_DIFFERENCE.fullmatch(str(error)) is not None
+        and capability() == (10, 7)
     )
 
 
@@ -129,9 +130,13 @@ def pytest_runtest_makereport(item, call):
     report = outcome.get_result()
     if call.when != "call" or not report.failed or call.excinfo is None:
         return
-    import torch
-
     error = call.excinfo.value
-    if known_sm107_byte_difference(item.path.name, item.name, torch.cuda.get_device_capability(), error):
+
+    def capability():
+        import torch
+
+        return torch.cuda.get_device_capability()
+
+    if known_sm107_byte_difference(item.path.name, item.name, error, capability):
         report.outcome = "skipped"
         report.wasxfail = f"known SM107 training-path byte difference; remove when replay and batch invariance are fixed: {error}"

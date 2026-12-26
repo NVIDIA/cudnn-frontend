@@ -12985,8 +12985,9 @@ directory without goldens for this runtime:
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest simplified_sparse_attention -m L0 -q -rfs
 ```
 
-- Selected-key forward: replay, the scheduling boundary (433 rows) and every
-  batch change pass on all 9 routes, and the FP32 reference passes. The 9
+- Selected-key forward: replay and every batch change pass on all 9 routes,
+  the scheduling boundary (433 rows) passes on its 3 routes (Hq16/top-k 2048,
+  Hq32/top-k 512, Hq96/top-k 2048), and the FP32 reference passes. The 9
   goldens skip because this runtime has none.
 - Training forward and backward: the first runs reported byte differences in
   the classes SM103 already lists in `conftest.py` (indexer loss,
