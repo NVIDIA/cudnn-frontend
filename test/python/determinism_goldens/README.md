@@ -2262,7 +2262,9 @@ Replay runs GQA 4 with two tokens per sequence under bottom-right causal, unspli
 over a workspace pre-filled with 0xA5. Batch invariance places one sequence alone and first, middle and last in a larger
 batch, unsplit over dense K/V and at four splits over pages of 32 tokens. The batched copies rewrite the pool pages through
 the table. Two row chunks (G10 over eight tokens, 80 rows per KV head) replay at two splits with E4M3 O and stay batch
-invariant at two splits over pages of 16 (2026-12-26 PT, same part and stack). The paged reference tests also replay the same
+invariant at two splits over pages of 16 (2026-12-26 PT, same part and stack). A sliding window on the bottom-right causal diagonal
+(300 keys, GQA 4 over two tokens) replays at three splits with E4M3 O, and a 200-key window stays batch invariant at three
+splits over pages of 16 (2026-12-26 PT, same part and stack). The paged reference tests also replay the same
 bytes at pages of 16, 64 and 256 with ragged Q / KV lengths. A
 warm-stress check (64 sequences, 4096 keys, unsplit and two splits) matched the cold launch on every warm launch. The tests
 assert bytes directly and record no goldens.
