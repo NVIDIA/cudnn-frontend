@@ -1868,7 +1868,9 @@ def _warp_reduce_max(x):
     # One redux.sync per column at sixteen columns, where the sixteen butterflies below were the longest step of every KV
     # tile's serial chain; at eight columns the butterfly is as fast.
     if cutlass.const_expr(COLS == 16 and _target_has_redux_f32()):
-        return cute.arch.warp_redux_sync(x, "fmax")
+        # redux.sync keeps a subnormal maximum; flush it as the butterfly's max.ftz does, so every plan stores the same Stats.
+        m = cute.arch.warp_redux_sync(x, "fmax")
+        return cute.math.max(m, m, ftz=True)
     # ftz=True (the FMNMX intrinsic, as tile_dsl's row_max_reduction and the sparse sibling spell it): the bare
     # cute.math.max lowers to compare + select -- FSETP.NAN + FSETP.GTU + two FSEL per max, every predicate register busy
     # -- which tipped the 18-warp (N_Q = 64) tile's KV loop over ptxas's 96-register cap; the inline-asm max.f32 form

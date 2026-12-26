@@ -1026,6 +1026,28 @@ def test_swap_ab_sixteen_live_rows(d, page, kv_dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("page", [16, 1])
+def test_swap_ab_subnormal_row_max_keeps_the_bits(page):
+    """A raw score maximum below the fp32 normal range (2^-128 here) is flushed to zero by every plan, so the packed
+    16-column swap-AB tile (S_q 4 x G 4) stores the Stats bytes of the unpacked and dense plans."""
+    if _SM not in (100, 103, 107):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103 / SM107")
+    d, n = 128, 4
+    q = torch.zeros(n, H_Q, d, device="cuda")
+    k = torch.zeros(n, H_KV, d, device="cuda")
+    q[..., 0] = k[..., 0] = 2.0**-64
+    v = torch.randn(n, H_KV, d, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7))
+    reqs = [(q.bfloat16(), k.bfloat16(), v.bfloat16())]
+    segments = [(0, 0, n)]
+    reference = _dense(reqs, segments, d, torch.bfloat16).launch()
+    run = _dense(reqs, segments, d, torch.bfloat16, page=page)
+    names = [run.g.get_plan_name_at_index(plan) for plan in run.plans]
+    assert any(name.startswith(SWAP) and "PACK_GQA=1" in name for name in names), names
+    for plan, name in zip(run.plans, names):
+        _assert_rows_equal(reference, run.launch(plan), f"page {page}, plan {name}")
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("window", [93, None], ids=["window", "no-window"])
 def test_swap_ab_odd_group_offers_only_buildable_plans(window, monkeypatch):
     """GQA 6/2 (a group of 3, no factor in common with the 128-row tile), D128, S_q 3 at page 1: every offered plan builds
