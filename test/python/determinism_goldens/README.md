@@ -13031,6 +13031,13 @@ goldens changed; Hq16 and Hq96 are untouched.
   walk and each single row runs split, and the rows match byte for byte.
 - SM100 functional part (148 SMs, cuDNN 9.27.0): 27 passed, 9 golden skips
   (no baseline for that runtime). SM103 is unverified.
+- The exponent then changed from ex2(fma(S, c, -rn(max S * c))) to
+  ex2(rn(rn(S - max S) * c)), so the max slot weighs exactly 1. With one live
+  key and scaled logits near 7e9, the old form returned LSE -inf. Re-recorded
+  on the same runtime in a fresh directory, in a run where all 46
+  selected-forward cases passed, the FP32 reference included: inputs and
+  outputs identical for all nine routes; the LSE differs for Hq32 top-k 512
+  and 2048, which were replaced. Hq32 top-k 1024 is byte-identical.
 
 ### SM107 — 2026-12-25
 

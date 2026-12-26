@@ -255,7 +255,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     rNxt = cute.make_rmem_tensor((CT * 4,), I32)
     if cutlass.const_expr(BIG):
         mc = cute.make_rmem_tensor((REP,), F32)
-        mr = cute.make_rmem_tensor((REP,), F32)  # unscaled chunk max
+        mr = cute.make_rmem_tensor((REP,), F32)  # negated unscaled chunk max
         lc = cute.make_rmem_tensor((HPG,), F32)  # per-thread sums, live until published after the exp pass
         oc = cute.make_rmem_tensor((2 * REP,), F32)
         Ow = cute.make_rmem_tensor((2 * REP,), F32)
@@ -266,7 +266,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     else:
         sv = cute.make_rmem_tensor((CT * HPG,), F32)
         mc = cute.make_rmem_tensor((HPG,), F32)
-        mr = cute.make_rmem_tensor((HPG,), F32)  # unscaled chunk max
+        mr = cute.make_rmem_tensor((HPG,), F32)  # negated unscaled chunk max
         lc = cute.make_rmem_tensor((HPG,), F32)
         oc = cute.make_rmem_tensor((2 * HPG,), F32)
         Mr = cute.make_rmem_tensor((HPG,), F32)
@@ -351,18 +351,24 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                         for j in cutlass.range_constexpr(REP):
                             h = h0g + sg * REP + j
                             cute.autovec_copy(sRedM[h, None], pv4)
-                            mr[j] = cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3]))
+                            mr[j] = F32(0.0) - cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3]))
                             lc[sg * REP + j] = F32(0.0)
                         for kt in cutlass.range_constexpr(CT):
                             live = cbase + kt * MT + row < vlen
                             tv = cute.make_tensor(tptr + (kt * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
                             cute.copy(tld, thr_ld.partition_S(tv), frg)
-                            for j in cutlass.range_constexpr(REP):
-                                p = F32(0.0)
+                            for j in cutlass.range_constexpr(0, REP, 2):
+                                p0 = F32(0.0)
+                                p1 = F32(0.0)
                                 if live:
-                                    p = fp_rn.ex2(fp_rn.mul(fp_rn.add(frg[j], F32(0.0) - mr[j]), F32(C1)))
-                                lc[sg * REP + j] = fp_rn.add(lc[sg * REP + j], p)
-                                ob[j] = p.to(cutlass.BFloat16)
+                                    x0, x1 = cute.arch.add_packed_f32x2((frg[j], frg[j + 1]), (mr[j], mr[j + 1]))
+                                    x0, x1 = cute.arch.mul_packed_f32x2((x0, x1), (F32(C1), F32(C1)))
+                                    p0 = fp_rn.ex2(x0)
+                                    p1 = fp_rn.ex2(x1)
+                                lc[sg * REP + j] = fp_rn.add(lc[sg * REP + j], p0)
+                                lc[sg * REP + j + 1] = fp_rn.add(lc[sg * REP + j + 1], p1)
+                                ob[j] = p0.to(cutlass.BFloat16)
+                                ob[j + 1] = p1.to(cutlass.BFloat16)
                             cute.autovec_copy(ob, sPv[_pidx(kt, h0g + sg * REP, row, HG), None])
                     for j in cutlass.range_constexpr(HPG):
                         x = lc[j]
@@ -398,18 +404,25 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                     cute.arch.barrier()
                     for j in cutlass.range_constexpr(HPG):
                         cute.autovec_copy(sRedM[h0g + j, None], pv4)
-                        mr[j] = cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3]))
-                        mc[j] = fp_rn.mul(mr[j], F32(C1))
+                        mx = cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3]))
+                        mc[j] = fp_rn.mul(mx, F32(C1))
+                        mr[j] = F32(0.0) - mx
                     for j in cutlass.range_constexpr(HPG):
                         lc[j] = F32(0.0)
                     for kt in cutlass.range_constexpr(CT):
                         live = cbase + kt * MT + row < vlen
-                        for j in cutlass.range_constexpr(HPG):
-                            p = F32(0.0)
+                        for j in cutlass.range_constexpr(0, HPG, 2):
+                            p0 = F32(0.0)
+                            p1 = F32(0.0)
                             if live:
-                                p = fp_rn.ex2(fp_rn.mul(fp_rn.add(sv[kt * HPG + j], F32(0.0) - mr[j]), F32(C1)))
-                            lc[j] = fp_rn.add(lc[j], p)
-                            ob[j] = p.to(cutlass.BFloat16)
+                                x0, x1 = cute.arch.add_packed_f32x2((sv[kt * HPG + j], sv[kt * HPG + j + 1]), (mr[j], mr[j + 1]))
+                                x0, x1 = cute.arch.mul_packed_f32x2((x0, x1), (F32(C1), F32(C1)))
+                                p0 = fp_rn.ex2(x0)
+                                p1 = fp_rn.ex2(x1)
+                            lc[j] = fp_rn.add(lc[j], p0)
+                            lc[j + 1] = fp_rn.add(lc[j + 1], p1)
+                            ob[j] = p0.to(cutlass.BFloat16)
+                            ob[j + 1] = p1.to(cutlass.BFloat16)
                         pidx = (kt * P_STAGE + row * 32 + h0g) // REP
                         cute.autovec_copy(ob, sPv[pidx, None])
                     for j in cutlass.range_constexpr(HPG):
