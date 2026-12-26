@@ -690,6 +690,28 @@ def _check_no_overlap(writes: dict, reads: dict) -> None:
 
 _selected_compiled: set[tuple[int, int, int]] = set()
 
+# Query-head counts whose selected forward runs the fixed-chunk kernel (sparse_attention_bi_selected): a row's bits are
+# fixed by its own chunks, whatever the grid, so the walk / split choice below is a speed choice only.
+_BI_SELECTED_HEADS = (32,)
+
+
+def _bi_selected_mode(rows: int, topk: int, device: torch.device) -> str:
+    from cudnn._device import device_info
+
+    module = _kernel_module("sparse_attention_bi_selected")
+    chunks = topk // (module.MT * module._GEOM[32][1])
+    return "split" if chunks > 1 and rows * chunks <= 3 * device_info(device.index).sm_count else "walk"
+
+
+def _bi_selected_forward(query, key, value, indices, lengths, out, lse, compiled) -> None:
+    module = _kernel_module("sparse_attention_bi_selected")
+    mode = _bi_selected_mode(query.shape[0], indices.shape[1], query.device)
+    if compiled not in _selected_compiled:
+        # compile the other mode too, so a capture at another batch size finds both
+        other = "walk" if mode == "split" else "split"
+        module.run(query[:1], key, value, indices[:1], lengths[:1], torch.empty_like(out[:1]), torch.empty_like(lse[:1]), mode=other)
+    module.run(query, key, value, indices, lengths, out, lse, mode=mode)
+
 
 def selected_forward(
     query: torch.Tensor,
@@ -703,8 +725,9 @@ def selected_forward(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sparse attention over caller-selected key rows; no indexer, no autograd.
 
-    Each row's reduction stays inside one CTA and walks its own selected keys
-    in a fixed order, so a row's output and LSE do not depend on the other rows.
+    Each row's reduction walks its own selected keys in a fixed order (at
+    Hq=32, fixed 512-key chunks folded in chunk order, on one CTA or one CTA
+    per chunk), so a row's output and LSE do not depend on the other rows.
     Every one of the ``topk`` index slots is read, including slots at and past
     ``lengths[r]``; those must still name valid key rows.
     """
@@ -760,6 +783,10 @@ def selected_forward(
         if not bool(((indices >= 0) & (indices < key.shape[0])).all()):
             raise RuntimeError(f"Simplified sparse attention debug check: indices outside [0, {key.shape[0]}).")
 
+    if heads in _BI_SELECTED_HEADS:
+        _bi_selected_forward(query, key, value, indices, lengths, out, lse, compiled)
+        _selected_compiled.add(compiled)
+        return out, lse
     entry = _selected_entries.get((heads, topk))
     if entry is None:
         entry = _selected_entries[(heads, topk)] = _attention_forward_entry(query_heads=heads, topk=topk)
