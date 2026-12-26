@@ -57,7 +57,7 @@ a persistent record releases Q after the O store has read it instead of in the w
 
 Constraints:
 - FP16/BF16 in, O in the input dtype, FP32 accumulation.
-- Exact head pairs from MULTI_Q_GEOMETRY and MULTI_Q_THD_GEOMETRY. A partial last Q or KV tile
+- Exact head pairs from config_sm90.multi_q_geometry. A partial last Q or KV tile
   zero-fills on load and clips on store.
 - Q/K/V/O keep their declared strides: D contiguous, the rest 16-byte multiples.
 - Dense, with optional per-batch lengths, or nonpaged THD on a NATURAL work queue over the live Q tiles
@@ -114,8 +114,7 @@ from cudnn.sdpa.fwd.config_sm90 import (  # noqa: F401 (the planner's names stay
     D128_FLAVOR,
     D192_128_FLAVOR,
     FLAVOR_TILES,
-    MULTI_Q_GEOMETRY,
-    MULTI_Q_THD_GEOMETRY,
+    multi_q_geometry,
     FP8_GEOMETRY,
     FP8_KV_TILES,
     SCALE_POSITIVE,
@@ -430,7 +429,7 @@ class SM90FusedMultiHeadAttentionForward:
     """
 
     # The CTA tile is Q_TILE rows by KV_TILE keys; Q and K span HEAD_QK columns, V and O HEAD_V. The constructor sets
-    # KV_TILE, KV_STAGES, HEAD_QK and HEAD_V from config_sm90.MULTI_Q_GEOMETRY.
+    # KV_TILE, KV_STAGES, HEAD_QK and HEAD_V from config_sm90.multi_q_geometry.
     Q_TILE = FLAVOR_TILES[D128_FLAVOR][0]
     # Query rows per compute warpgroup: one m64 WGMMA row block.
     WG_ROWS = 64
@@ -526,7 +525,7 @@ class SM90FusedMultiHeadAttentionForward:
             its maximum logit with unit scale, whatever the sign of ``scale_mode`` (a zero scale keeps the bias alone).
             ``False`` binds no ``bias`` operand.
         :param bias_fp32: Refused: an FP32 bias tile does not fit beside this body's storage (the D512 body serves it).
-        :param head_dims: The ``(D_QK, D_V)`` storage widths, a ``config_sm90.MULTI_Q_GEOMETRY`` key, which also fixes
+        :param head_dims: The ``(D_QK, D_V)`` storage widths, a ``config_sm90.multi_q_geometry`` key, which also fixes
             the KV tile and the K/V stage count. Bias and the batch-invariant class are (128, 128) only.
         :param kv_dtype: FP8 K/V (``Float8E4M3FN`` / ``Float8E5M2``) of the batch-invariant class: WG0 warp 0 loads each
             K and V tile into a raw slot, and warps 1 (K) and 2 (V) widen it exactly into the half ring; O stages in Q's
@@ -542,7 +541,7 @@ class SM90FusedMultiHeadAttentionForward:
         """
 
         fp8 = in_dtype in (cutlass.Float8E4M3FN, cutlass.Float8E5M2)
-        geometry = FP8_GEOMETRY if fp8 else MULTI_Q_THD_GEOMETRY if thd_varlen else MULTI_Q_GEOMETRY
+        geometry = FP8_GEOMETRY if fp8 else multi_q_geometry(thd_varlen, PARAMS.has_score_max)
         if head_dims not in geometry:
             raise ValueError(f"prefill_d128_f16_sm90: no geometry for head dims {head_dims}; served: {sorted(geometry)}")
         self.HEAD_QK, self.HEAD_V = head_dims
@@ -1882,7 +1881,7 @@ class SM90FusedMultiHeadAttentionForward:
             prims.atomicrmw(prims.AtomicOp.MAX, target, amax.bitcast(cutlass.Int32))
 
     @cute.jit
-    def compute_warp_group(self, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, work, w, bias=None):
+    def compute_warp_group(self, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, work, w, bias=None, score_max=None):
         """Run compute warpgroup ``w`` (0 for WG1, 1 for WG2) on query rows ``64*w ..+63``.
 
         Both compute warpgroups walk the same KV tiles the same number of times, because
@@ -2128,9 +2127,19 @@ class SM90FusedMultiHeadAttentionForward:
                         if cutlass.const_expr(self.fp8):
                             # The sum is of biased P; removing the power-of-two bias is exact.
                             total = total * cutlass.Float32(2.0**-self.P_CAST_LOG2)
+                        if cutlass.const_expr(score_max is not None):
+                            partial_sum[row_half] = total
                         inv, value = normalize_row(softmax_params.anchor[row_half], softmax_params.scale, softmax_params.scale_log2, total, self.softmax_mode)
                     row_sum_inv[row_half], row_lse[row_half] = inv, value
                 row_sum_inv_values, row_lse_values = row_sum_inv.load(0, 2), row_lse.load(0, 2)
+            if cutlass.const_expr(score_max is not None):
+                # One writer per dense row, independent of the optional Stats layout.
+                if local_tid % 4 == 0:
+                    for row_half in cutlass.range_constexpr(2):
+                        token = row_base + owned_row(local_tid, row_half)
+                        if token < work.q_output_limit:
+                            maximum, _ = score_row(anchor[row_half], softmax_scale, partial_sum[row_half], self.softmax_mode)
+                            score_max[cutlass.Int64(work.batch), cutlass.Int64(work.head), cutlass.Int64(token)] = maximum
             # Stores: Stats rows, then this warpgroup's O rows through the epilogue.
             if cutlass.const_expr(lse is not None):
                 # Explicit Int64 strides, every index promoted before its multiply (SDPA Rule
@@ -2945,6 +2954,7 @@ class SM90FusedMultiHeadAttentionForward:
         fp8_scales=None,
         block_tables=None,
         live_extents=None,
+        score_max=None,
     ):
         """Resolve one (Q tile, head, batch) work tile and run this thread's role on it.
 
@@ -2958,7 +2968,7 @@ class SM90FusedMultiHeadAttentionForward:
             self.tmaldg_warp_group(sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, work, bias, sRaw)
         else:
             prims.setmaxregister(self.reg_budgets[1], prims.SetMaxRegisterAction.INCREASE)
-            self.compute_warp_group(tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, work, wg - 1, bias)
+            self.compute_warp_group(tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, work, wg - 1, bias, score_max)
 
     @cute.kernel
     def kernel(
@@ -3350,6 +3360,7 @@ class SM90FusedMultiHeadAttentionForward:
                 fp8_scales,
                 (block_table, block_table_v) if cutlass.const_expr(self.page_size > 0) else None,
                 live_extents,
+                side_ports[1],
             )
 
     kernel.set_name_prefix("cudnn")
@@ -3389,24 +3400,19 @@ class SM90FusedMultiHeadAttentionForward:
     ) -> None:
         """Build the port maps and launch the kernel.
 
-        Only the compiled pointer host calls this internal view-building entry, with the
-        D512 template's argument list; the shared prepared binder validates runtime buffers
-        before launch. Declared per-batch Q/KV lengths are read by the device kernel.
-        ``sinks``, the THD arguments (lengths and the
-        ``thd_ro_q`` .. ``thd_ro_lse`` ragged offsets, ``None`` while ``thd_origins`` is) and
-        the page tables (``block_table``, ``block_table_v``, never passed while ``page_size``
-        is 0) are unread: a D128 specialization declares none of them. Without per-batch
-        lengths, a claim-counter record (causal_claim) instead reads ``seq_kv_lens`` as
-        its work-item counter: word 0 of the
-        caller's workspace, which the launcher binds as ``meta_ptr`` and zeroes on the launch
-        stream before every launch.
+        The prepared host validates runtime buffers and supplies views over caller storage.
+        Packed plans read device lengths, per-port ragged offsets and the THD schedule.
+        A dense claim-counter record without lengths uses the first workspace word as its
+        work-item counter, reset on the launch stream before each execution.
 
-        :param q: Query tensor ``(B, H_q, S_q, 128)`` over the caller's strides.
-        :param k: Key tensor ``(B, H_kv, S_kv, 128)``.
-        :param v: Value tensor ``(B, H_kv, S_kv, 128)``.
-        :param o: Output tensor ``(B, H_q, S_q, 128)``, written in place.
-        :param lse: FP32 Stats ``(B, H_q, S_q)``: the natural-log LSE, or base 2 under
-            ``stats_log2``. ``None`` removes the Stats store at compile time.
+        :param q: Query view ``(B, H_q, S_q, D_qk)`` over the caller's strides.
+        :param k: Key view ``(B, H_kv, S_kv, D_qk)`` for nonpaged attention.
+        :param v: Value view ``(B, H_kv, S_kv, D_v)`` for nonpaged attention.
+        :param o: Output view ``(B, H_q, S_q, D_v)``, written in place.
+        :param lse: Optional FP32 Stats, in natural log units or base 2 under ``stats_log2``.
+        :param score_max: Optional FP32 per-row maximum in natural units. Dense D192/V128
+            uses independent strides. Packed outputs share one Stats layout and offset tensor.
+        :param score_sum_exp: Optional packed FP32 sum of shifted exponentials.
         :param scale: The host softmax scale in natural units; the kernel folds ``log2(e)``
             itself. Its sign must match ``scale_mode``.
         :param stream: CUDA stream of the launch.
@@ -3616,13 +3622,13 @@ def compile(  # noqa: A001
     that sizes the grid, ``q_stride`` .. ``o_stride`` each port's element strides in
     ``(B, H, S, D)`` mode order and ``lse_stride`` the ``(B, H_q, S_q)`` Stats strides of a
     ``has_lse`` template. The result exposes the positional pointer ABI in
-    ``prepared_host.host``. ``(d_qk, d_v)`` must be a ``config_sm90.MULTI_Q_GEOMETRY`` key (``FP8_GEOMETRY`` for an FP8 graph); this
+    ``prepared_host.host``. ``(d_qk, d_v)`` must be a ``config_sm90.multi_q_geometry`` key (``FP8_GEOMETRY`` for an FP8 graph); this
     front coerces them to plain ints, because ``template_key`` refuses a non-plain argument.
     ``persistent_ctas`` caps a persistent record's grid (SdpaFwdDslSm90 sizes it to the
     SM count, as SM120 D512 does): positive exactly when ``PARAMS.persistent``, else 0, so
     a one-tile-per-CTA key never names a device.
     """
-    served = FP8_GEOMETRY if PARAMS.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) else MULTI_Q_THD_GEOMETRY if PARAMS.thd_varlen else MULTI_Q_GEOMETRY
+    served = FP8_GEOMETRY if PARAMS.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) else multi_q_geometry(PARAMS.thd_varlen, PARAMS.has_score_max)
     if (d_qk, d_v) not in served:
         raise ValueError(f"prefill_d128_f16_sm90: serves (D_QK, D_V) in {sorted(served)}; got D_QK={d_qk}/D_V={d_v}")
     if isinstance(persistent_ctas, bool) or int(persistent_ctas) < 0 or PARAMS.persistent != (int(persistent_ctas) > 0):
@@ -3634,6 +3640,19 @@ def compile(  # noqa: A001
         # THD reads every length from the setup metadata and sizes its grid at launch, so the declared S never reaches
         # the build: a shape override's declarations share one compile.
         s_q = s_kv = 0
+    elif PARAMS.dense_bounded and PARAMS.sched_policy == SCHED_NATURAL and not PARAMS.persistent and not PARAMS.has_bias and b > 1:
+        # A bounded NATURAL launch takes its grid and lengths from the bound views and every stride at runtime: the
+        # declaration reaches the build only through the TMA mode order, so declarations that share that order share one
+        # compile. A one-sequence batch orders its modes differently and keeps its declared key.
+        def ranked(stride, shape):
+            out = [0, 0, 0, 1]
+            for rank, mode in enumerate(sorted(range(3), key=lambda mode: (stride[mode], shape[mode], mode))):
+                out[mode] = rank + 2
+            return tuple(out)
+
+        q_stride, o_stride = ranked(q_stride, (b, h_q, s_q)), ranked(o_stride, (b, h_q, s_q))
+        k_stride, v_stride = ranked(k_stride, (b, h_kv, s_kv)), ranked(v_stride, (b, h_kv, s_kv))
+        b, s_q, s_kv, lse_stride = 2, 0, 0, None
     return _compile(
         b,
         h_q,
@@ -3719,7 +3738,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         STORAGE_DTYPE,
         d_qk,
         d_v,
-        PARAMS.has_lse or scores is not None,
+        PARAMS.has_lse or (PARAMS.thd_varlen and scores is not None),
         lse_head_major,
         _cache_key,
         target,

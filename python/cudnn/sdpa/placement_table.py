@@ -52,7 +52,18 @@ SM120_PAGED_BODY_MAX_S_Q = 16  # sdpa_fwd_prefill_sm120 paged d128 up to this s_
 SM120_DENSE_Q_PLAN_HEADS = ((64, 64), (128, 128))
 SM120_DENSE_Q_PLAN_PAGES = (16, 32, 64)
 SM120_DENSE_Q_PLAN_KV = (1024, 131072)
-SM120_DENSE_Q_PLAN_SMS = (188,)
+SM120_DENSE_Q_PLAN_SMS = (188, 170)
+# Parts other than the one the studies ran on admit only the (dtype, head dim, group) classes their transfer check passed;
+# `_sm120_dense_q_plan` is None for the rest. 170 SMs: sm120_dense_q_plan_5090_20261225 (bf16 D128 `gqa_m128ps` and D64
+# `mha_m64` failed its holdout; f16 D64 `*_m64*` was not reached).
+SM120_DENSE_Q_PLAN_PART_CLASSES = {
+    170: frozenset(
+        {("bf16", 64, g) for g in ("gqa_m64", "gqa_m64p", "gqa_m128", "gqa_m128p", "gqa_m128ps", "mha_m128")}
+        | {("bf16", 128, "gqa_m128")}
+        | {("f16", 64, g) for g in ("gqa_m128", "gqa_m128p", "gqa_m128ps", "mha_m128")}
+        | {("f16", 128, g) for g in ("gqa_m128", "gqa_m128ps")}
+    )
+}
 # Past this cache a plan class keys only on a listed part, for the (dtype, head dim, group) classes its study passed; the rest keep the
 # shape's class. 188 SMs: sm120_dense_q_plan_kv128k_20261226 (bf16 D64 `gqa_m64` and `mha_m64`, bf16 and f16 D64 `mha_m128` failed its
 # holdout; classes it did not reach are left out).
@@ -320,7 +331,10 @@ def _sm120_dense_q_plan(row: str, facts) -> Optional[str]:
     if facts.d_qk == 128 and facts.s_q < SM120_PAGED_DENSE_Q_D128_MIN_S_Q and launch.split_kv == 1:
         return None  # shorter D128 queries trail on every unsplit plan (the hand rule's floor)
     plan = f"m{launch.tile_m}" + ("p" if launch.pack_g > 1 else "") + ("s" if launch.split_kv > 1 else "")
+    admitted = SM120_DENSE_Q_PLAN_PART_CLASSES.get(facts.device_sm_count)
     group = ("mha_" if facts.h_q == facts.h_kv else "gqa_") + plan
+    if admitted is not None and (_dtype_name(facts.dtype), facts.d_qk, group) not in admitted:
+        return None
     long_kv = SM120_DENSE_Q_PLAN_LONG_KV_CLASSES.get(facts.device_sm_count, frozenset())
     if facts.s_kv > SM120_DENSE_Q_PLAN_LONG_KV and (_dtype_name(facts.dtype), facts.d_qk, group) not in long_kv:
         return None
@@ -360,6 +374,18 @@ def _packed_split(row: str, facts) -> bool:
         else spec.capabilities
     )
     return heuristics.sm100_paged_packed_split_choice(caps, facts) > 1
+
+
+def _sm103_thd_short_q_long_kv(facts) -> bool:
+    """Separate underfilled, unsplit THD launches from the near-square prefill study transferred to SM103.
+
+    The packed query tile count is independent of the cache length. Count 256-row query groups per head
+    as a proxy for parallel work. Longer caches amortize the backend's extra setup over more keys.
+    """
+    if facts.device_cc != (10, 3) or facts.device_sm_count != 148 or not (4096 <= facts.s_kv <= 32768 and facts.s_kv > 2 * facts.s_q):
+        return False
+    groups = facts.b * facts.h_q * -(-facts.s_q // 256)
+    return groups * (4 if facts.s_kv < 8192 else 2) <= facts.device_sm_count
 
 
 def _sm100_thd_split(row: str, facts) -> bool:
@@ -407,6 +433,23 @@ def _sm80_dense_split(row: str, facts) -> bool:
     from cudnn.sdpa.fwd import heuristics
 
     return heuristics.sm80_dense_split_choice(facts) >= SM80_DENSE_SPLIT_KEY_MIN
+
+
+SM80_SMALL_GRID_MIN_S_KV = 1024  # the q1-fill study's shortest cache; shorter ones (a one-tile cache stays unsplit) are unmeasured
+SM80_SMALL_GRID_MAX_S_KV = 131073  # the longest cache timed (2^17 + 1); fill entries that do not fall with length stop here
+
+
+def _sm80_small_grid(row: str, facts) -> bool:
+    """A100 paged single-row GQA decode that the SM80 engines split to fill two CTAs per SM (``heuristics.sm80_small_grid``): a
+    launch of at most eight units, a different regime from the model-split grids beside it, so it keys apart. bf16 only: the study timed
+    no f16, and f16 keeps `gqa`, whose entries it borrows through its qualified transfer."""
+    if row != "sdpa_fwd_prefill_sm80" or facts.dtype != cudnn.data_type.BFLOAT16 or not facts.has_paged_kv or facts.s_q != 1 or facts.h_q == facts.h_kv:
+        return False
+    if not SM80_SMALL_GRID_MIN_S_KV <= facts.s_kv <= SM80_SMALL_GRID_MAX_S_KV:
+        return False
+    from cudnn.sdpa.fwd import heuristics
+
+    return heuristics.sm80_small_grid(facts)
 
 
 SM107_DENSE_SPLIT_KEY_MIN_S_Q = 256  # placement.SM107_D128_CHUNKED_MIN_S_Q: shorter Rubin d128 chunks lost to the backend (1.37x)
@@ -573,6 +616,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
     if group in ("gqa", "mha") and phase == "prefill" and layout == "paged" and mask == "causal_br" and not facts.has_sink:
         plan = _sm120_dense_q_plan(row, facts)
         group = f"{group}_{plan}" if plan else group
+    if group == "gqa" and phase == "q1" and _sm80_small_grid(row, facts):
+        group = "gqa_fill"
     if group == "gqa" and _sm100_short_window_d192(row, facts):
         group = "gqa_short"
     if group == "gqa" and _sm100_long_cache_window_d192(row, facts):
@@ -581,6 +626,16 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_partial"
     if group == "gqa" and phase == "prefill_thd":
         group = _sm107_paged_thd_pack_regime(row, facts) or group
+    if (
+        row == "sdpa_fwd_prefill_sm100"
+        and dtype == "bf16"
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and (phase, layout, mask, group) == ("prefill", "thd", "none", "gqa")
+        and not facts.has_sink
+        and _sm103_thd_short_q_long_kv(facts)
+    ):
+        # Native split graphs already key as gqa_split. Leave this class to the pre-table order.
+        phase = "prefill_short_q_long_kv"
     # Off the 128-key tile dense KV cannot split and paged KV measures differently near the boundary: its own class, which
     # an on-tile study never answers.
     kv_off_tile = facts.s_kv % 128 != 0
@@ -1211,7 +1266,15 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", False): Entry(
         "ge", 25.503, "sm100_d576_decode_v3_924_20261116"
     ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry("ge", 26.131, "sm100_d576_decode_v2_20261028"),
+    # study sm100_d576_decode_v4_20261226 (off the tile; v2 + v3 grids re-timed at cuDNN 9.24 and 9.30). Its GB300 holdout failed, so
+    # cc 10.3 keeps v3 / v2 through its own entries: an off-the-tile entry needs its on-the-tile twin under the same cc.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry(
+        "ge", 5.055, "sm100_d576_decode_v4_20261226", "kv_tiles"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", False): Entry(
+        "ge", 25.503, "sm100_d576_decode_v3_924_20261116"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry("ge", 26.131, "sm100_d576_decode_v2_20261028"),
     # study sm100_d512_paged_decode_b100_20261030 (cc 10.0 B100 850 W, cuDNN 9.29.0.17; 120 on-tile + 27 off-tile cells, one KV head,
     # h_q 8-128, b 1-128, S_kv 4k-128k, page 16/64, fill 0.25/1; the same threshold on the B200 grid: regret 1.002)
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (512, 512), "q1", "paged", "none", False, "gqa", False): Entry(
@@ -1979,6 +2042,21 @@ TABLE: Dict[Tuple, Entry] = {
         "ge", 24.511, "sm80_paged_d256_q1_v3_pcie_20261118"
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa", True): Entry("ge", 31.001, "sm80_decode_gaps_20261117"),
+    # study sm80_paged_q1_fill_20261224 (A100-SXM4-80GB 400 W, cuDNN 9.24.0.43 and 9.30.0.32; 240 train cells, a 96-cell holdout per backend
+    # scored once): paged single-row GQA decode on the small-grid split. Changed holdout cells ran 0.857 / 0.853 of the default, worst 1.020.
+    # The d64 on-tile rule had no holdout cell under its threshold and passes vacuously, as the pre-registration allows.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_fill", False): Entry("le", 20.855, "sm80_paged_q1_fill_20261224"),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_fill", True): Entry(
+        "le", 3.161, "sm80_paged_q1_fill_20261224", "rows"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_fill", False): Entry(
+        "le", 1.5, "sm80_paged_q1_fill_20261224", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_fill", True): Entry("le", 26.246, "sm80_paged_q1_fill_20261224"),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa_fill", False): Entry(
+        "always", None, "sm80_paged_q1_fill_20261224"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa_fill", True): Entry("le", 27.294, "sm80_paged_q1_fill_20261224"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "q1", "paged", "window", False, "gqa", False): Entry("le", 6.5, "sm80_decode_gaps_20261117", "tiles"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "q1", "paged", "window", False, "gqa", True): Entry("le", 32.001, "sm80_decode_gaps_20261117"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "verify", "paged", "window", False, "gqa", False): Entry("always", None, "sm80_decode_gaps_20261117"),
@@ -2075,6 +2153,26 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", True): Entry(
         "le", 7.377, "sm80_dense_d128_split_key_v2_20261122", "tiles"
+    ),
+    # study sm100_thd_short_q_lead_20261225 (B200 1000 W, cuDNN 9.30): native nonpaged THD built at its live shape, 1-4 query rows
+    # per request. The backend's first plan is its 128x128 flash prefill, which does not split the cache. FROST leads every q1 graph;
+    # at 2-4 rows, packed GQA leads from a launch cost, and MHA in a short-launch, long-cache band. Groups the first candidate runs
+    # unpacked keep the backend.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "gqa", False): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "gqa", True): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "mha", False): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "thd", "none", False, "mha", True): Entry("always", None, "sm100_thd_short_q_lead_20261225"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "ge", 24.511, "sm100_thd_short_q_lead_20261225"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "ge", 24.138, "sm100_thd_short_q_lead_20261225"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "mha", False): Entry(
+        "le", 30.002, "sm100_thd_short_q_lead_20261225", "cost", also=("ge", 11.0, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "mha", True): Entry(
+        "le", 30.551, "sm100_thd_short_q_lead_20261225", "cost", also=("ge", 10.758, "kv")
     ),
     # study s21_thd_gqa_packed_20261215 (GB200 cuDNN 9.24 / 9.29, B200 1000 W 9.24 / 9.30, B300 SXM6 1100 W 9.30): nonpaged THD
     # mask-free GQA whose first FROST candidate packs leads at every length, exact or under a declared envelope. Graphs whose first

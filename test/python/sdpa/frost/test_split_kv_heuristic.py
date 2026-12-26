@@ -930,6 +930,7 @@ def test_split_domains_match_the_wired_lowerings():
         "sdpa_fwd_prefill_sm80_later_parts",
         "sdpa_fwd_sm90_f16_three_wg",
         "sdpa_fwd_sm90_d192x128_multi_q",
+        "sdpa_fwd_sm90_decode_fp8",
         # The batch-invariant classes: KV_CHUNK_SPLIT forwards the absolute-chunk count and launches bi_fixup.
         "sdpa_fwd_sm90_bi",
         "sdpa_fwd_sm100_bi",
@@ -1649,7 +1650,8 @@ def test_sm80_half_sink_split_is_proposed_over_the_whole_cache():
     )
     points = _split_points(caps, facts, 128, 64, 1, 8)
     assert points[0] > 1 and points[-1] == 1, points
-    assert points == _split_points(caps, replace(facts, has_sink=False), 128, 64, 1, 8)
+    # The sink-free graph is a small launch, split by _sm80_small_grid_split instead of the paged model.
+    assert _split_points(caps, replace(facts, has_sink=False), 128, 64, 1, 8)[0] > 1
     assert mismatch(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=points[0])) is None
     assert _split_points(caps, replace(facts, window_left=128, causal=True, bottom_right=True), 128, 64, 1, 8) == [1]
 
@@ -1710,6 +1712,72 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
     fitted = H._split_points(caps, facts, 128, 64, 1, 8)[0]
     monkeypatch.setattr(H, "_split_model_overrides", lambda *a, **k: {})
     assert fitted >= H._split_points(caps, facts, 128, 64, 1, 8)[0] > 1
+
+
+@pytest.mark.cpu_only_test
+def test_sm80_small_grid_split_fills_two_ctas_per_sm(monkeypatch):
+    """A100 paged PackGQA decode on at most _SM80_SMALL_GRID_MAX_UNITS launch units splits to fill two CTAs per SM, bounded by
+    _SM80_SMALL_GRID_MAX_SPLIT and the KV tiles, at a count that need not be a power of two, and the plan admits it; a batch of more
+    than one sequence never splits less than the rule-free planner. A larger launch, a sink, a window, THD, another part and an
+    unpacked graph keep the split the rule-free planner gives."""
+    from dataclasses import replace
+
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    caps = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm80_f16_k_prefetch").capabilities
+    base = ga.SdpaGraphFacts(
+        b=1,
+        h_q=4,
+        h_kv=1,
+        s_q=2,
+        s_kv=2252,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.BFLOAT16,
+        causal=True,
+        bottom_right=True,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_sm_count=108,
+        device_cc=(8, 0),
+    )
+    inside = [
+        replace(base, b=b, h_q=4 * h_kv, h_kv=h_kv, s_q=s_q, s_kv=s_kv)
+        for b, h_kv, s_q, s_kv in ((1, 1, 2, 2252), (4, 1, 2, 1629), (1, 2, 4, 131072), (2, 4, 8, 4096))
+    ]
+    counts = []
+    for f in inside:
+        pack_g = f.h_q // f.h_kv
+        assert H._sm80_small_grid_split(caps, f, None, None, pack_g), f
+        units, kv_tiles = H._sm80_small_grid_launch(f, None, None, pack_g)
+        split = H._split_points(caps, f, None, None, 1, pack_g)[0]
+        assert 1 < split <= min(H._SM80_SMALL_GRID_MAX_SPLIT, kv_tiles) and units * split <= 2 * f.device_sm_count, (f, split)
+        assert units * split > f.device_sm_count or split in (H._SM80_SMALL_GRID_MAX_SPLIT, kv_tiles), (f, split)
+        assert mismatch(caps, f, SdpaFwdKnobs(pack_gqa=True, split_kv=split)) is None
+        counts.append(split)
+    assert any(c & (c - 1) for c in counts), counts
+    outside = (
+        replace(base, b=16),
+        replace(base, has_sink=True),
+        replace(base, window_left=128),
+        replace(base, thd=True),
+        replace(base, device_cc=(8, 6), device_sm_count=84),
+        replace(base, device_sm_count=56),
+    )
+    for f in outside:
+        assert not H._sm80_small_grid_split(caps, f, None, None, 4), f
+    assert not H._sm80_small_grid_split(caps, replace(base, h_q=4, h_kv=4), None, None, 1)
+    rule = [H._split_points(caps, f, None, None, 1, 4) for f in outside]
+    batched = [(f, H._split_points(caps, f, None, None, 1, f.h_q // f.h_kv)[0]) for f in inside if f.b > 1]
+    assert batched
+    monkeypatch.setattr(H, "_sm80_small_grid_split", lambda *a, **k: False)
+    assert rule == [H._split_points(caps, f, None, None, 1, 4) for f in outside]
+    for f, split in batched:
+        assert split >= H._split_points(caps, f, None, None, 1, f.h_q // f.h_kv)[0], f
 
 
 @pytest.mark.host_only(100)
@@ -2361,8 +2429,14 @@ def _chains():
 
 @pytest.mark.host_only(100)
 def test_planned_split_is_admissible_and_gives_every_split_kv(_chains):
-    """The planned split passes the row's own probe, and no split is left without a KV tile."""
+    """The planned split passes the row's own probe, and no split is left without a KV tile (at the engine's own default tile)."""
+    from cudnn.sdpa.fwd import config_sm80
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    def tile_n(caps, f, knobs):
+        if knobs.tile_n or caps.sm_hi != 80:
+            return knobs.tile_n or 128
+        return config_sm80.default_tile_n(f.d_qk, f.d_v, f.s_q, f.thd, knobs.tile_m or config_sm80.default_tile_m(f.d_qk, f.d_v, f.s_q, f.thd))
 
     specs = {s.name: s for s in ENGINE_SPECS}
     from cudnn.engines.manifest import MANIFEST
@@ -2373,7 +2447,7 @@ def test_planned_split_is_admissible_and_gives_every_split_kv(_chains):
         for f, engine, knobs in filter(None, chain):
             split = knobs.split_kv or 1
             assert mismatch(by_id[engine].capabilities, f, knobs) is None, (f, knobs)
-            assert 1 <= split <= -(-f.s_kv // (knobs.tile_n or 128)), (f, knobs)
+            assert 1 <= split <= -(-f.s_kv // tile_n(by_id[engine].capabilities, f, knobs)), (f, knobs)
             checked += 1
     assert checked > 100
     planned = {(f.device_cc, f.device_sm_count) for chain in _chains for f, _, _ in filter(None, chain)}
