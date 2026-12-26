@@ -2063,7 +2063,7 @@ class pygraph:
             try:
                 self._lowered_graph.create_execution_plans([mode])
             except cudnn.cudnnGraphNotSupportedError as exc:
-                failure = exc
+                failure = _detached_exception(exc)
                 continue
             any_ok = True
             now = self._lowered_graph.get_execution_plan_count()
@@ -2071,7 +2071,7 @@ class pygraph:
                 self._backend_mode_spans.append((mode, at, now))
                 at = now
         if not any_ok and failure is not None:
-            raise failure
+            raise _detached_exception(failure)
         self._cpp_plans_created = True
         self._forward_note_filters()  # deferred from _filter_notes(): the plans exist now
 
@@ -4558,6 +4558,7 @@ _STRUCTURED_OPS = {
             "batch_invariant",
             "overwrite_initial_state",
             "output_context",
+            "enable_gate_decay_split",
         ),
         outputs=("O", "final_state", "state_checkpoints", "composed_initial_state"),
         maybe={

@@ -1705,6 +1705,10 @@ def _sched_points(caps: Capabilities, facts, *, d128: bool = False) -> List[Opti
     if len(domain) <= 1:
         return [_sole(domain)]
     if facts.thd and SCHED_NATURAL in domain:
+        if caps.sm_lo == 90 and caps.score_stats_thd and SCHED_LPT in domain:
+            # Long causal MLA walks put the most expensive tiles in the last wave under natural scheduling.
+            prefer_lpt = facts.s_q >= 2048 and facts.h_q <= 128 and facts.window_left is None and not facts.right_band_widening
+            return [SCHED_LPT, SCHED_NATURAL] if prefer_lpt else [SCHED_NATURAL, SCHED_LPT]
         # A ragged batch walks LIVE units through batch_remap over a
         # machine-sized grid. Only flavors with a THD policy decoder can tune
         # its ordering; the dense rectangular LPT decoder cannot serve it.
@@ -2816,6 +2820,8 @@ def _pack_gqa_group(caps: Capabilities, facts, tile_m: Optional[int], packed: Op
     if not packed:
         return 1
     g = facts.h_q // facts.h_kv
+    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+        return g
     # The launched geometry: the owner's contract, not _requires_divisible's decode-only preference.
     p = pack_gqa_group_size(
         g, tile_m or 128, partial=pack_gqa_partial(caps, facts), requires_divisible=pack_gqa_requires_divisible(caps, facts, SdpaFwdKnobs(split_kv=split_kv))
@@ -2981,6 +2987,7 @@ def _sm100_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
         and not facts.has_paged_kv
         and not facts.causal
         and facts.window_left is None
+        and not (facts.right_band_widening or facts.has_sink)
         and not facts.has_epilogue_gate
         and not _thd_decode_leg(caps, facts)
         and nonpaged_thd_split_choice(caps, facts)[0] <= 1
@@ -3050,6 +3057,9 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
     ``(False, True)`` when it is only eligible, ``(False,)`` when it is not.
     ``split_kv`` is the set's split (None = some plan): a GATED d256 graph packs
     only on the decode tile's split, whose combine applies the gate."""
+    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+        # The decode body packs the whole group into its MMA N axis, whatever the group's divisibility of tile_m.
+        return (facts.h_q != facts.h_kv,)
     if not _pack_gqa_eligible(caps, facts, tile_m, split_kv, cga) or _sm90_one_wg_graph(caps, facts):
         return (False,)
     if facts.thd and not _thd_decode_leg(caps, facts):
@@ -3366,7 +3376,9 @@ def _window_split(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, s
 def _sm90_decode_split(caps: Capabilities, facts) -> bool:
     """SM90 half causal decode without a window or sink, S_q <= 16, not THD, on the head dims its study timed: the domain of the SM90
     split constants (_SM90_SPLIT_KV_CTA_COST). A single-row graph counts as causal (its mask is a no-op, and the facts drop it).
-    Windowed graphs keep the shared constants."""
+    Windowed graphs keep the shared constants. The FP8 decode body takes the same constants until its own fit."""
+    if caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+        return True
     return (
         caps.sm_lo == 90
         and caps.sm_hi == 90
@@ -4131,6 +4143,17 @@ def sm80_dense_split_choice(facts) -> int:
     return (sets[0].split_kv or 1) if sets else 1
 
 
+def sm80_small_grid(facts) -> bool:
+    """Whether the SM80 engines plan ``facts`` with the small-grid split (``_sm80_small_grid_split``, whole-group PackGQA at the
+    engines' default tiles): the regime placement keys A100 small-grid decode on, read from the planner."""
+    from .kernels.sm80.f16_k_prefetch.contract import NAME
+
+    spec = next((s for s in ENGINE_SPECS if s.name == NAME), None)
+    if spec is None or not facts.h_kv or facts.h_q % facts.h_kv:
+        return False
+    return _sm80_small_grid_split(spec.capabilities, facts, 0, 0, facts.h_q // facts.h_kv)
+
+
 def sm100_dense_split_choice(row: str, facts) -> int:
     """The KV split the SM100 / SM107 bf16 forward ``row`` leads with on ``facts`` (its first knob set; 1 = unsplit), read from
     the planner as :func:`sm80_dense_split_choice` is. The SM107 row plans through its legacy policy spec."""
@@ -4582,7 +4605,8 @@ def nonpaged_thd_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]:
 
 
 def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
-    """The SM90 row's 128 x 128 set: the dedicated D128 template (#378). Its tile names the template, and mismatch()
+    """Dense D192/V128 with score_max uses 128 x 64 only when there is a full wave of query tiles.
+    The SM90 row's 128 x 128 set: the dedicated D128 template (#378). Its tile names the template, and mismatch()
     admits it only on an exact (128, 128) graph the template serves (engines._sm90_d128_tile_mismatch), so the set
     exists there alone and leads the D512 body's 64 x 64 sets (:func:`_knob_sets`). One CTA, unsplit, unpacked, in the
     order the template's route proposes (_sched_points with ``d128``): its other orders measured slower on causal
@@ -4597,6 +4621,12 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     if shape == D256_FLAVOR and not multi_q_d256_lead(facts):
         return []
     tile_m, tile_n = FLAVOR_TILES[shape if shape in (D192_128_FLAVOR, D256_FLAVOR) else (128, 128)]
+    if facts.has_score_max and not facts.thd:
+        if shape != D192_128_FLAVOR or facts.b * facts.h_q * _ceil_div(facts.s_q, tile_m) < (facts.device_sm_count or _SM90_MEASURED_SMS):
+            return []
+        from .config_sm90 import MULTI_Q_MAX_GEOMETRY
+
+        tile_n = MULTI_Q_MAX_GEOMETRY[shape][0]
     lead = SdpaFwdKnobs(tile_m=tile_m, tile_n=tile_n, cga=1, pack_gqa=False, split_kv=1)
     if caps.sm_lo != 90 or 128 not in effective_tile_ms(caps, facts, lead) or mismatch(caps, facts, lead) is not None:
         return []
@@ -4607,7 +4637,7 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     scheds = _sched_points(caps, facts, d128=shape != D256_FLAVOR)
     first, _ = _auto_sched_cga(spec, facts, split_kv=1, sched_policy=scheds[0], pack_gqa=False)
     unsplit = replace(lead, sched_policy=first)
-    split = _sm90_d192_128_split(caps, facts, tile_m, tile_n) if (facts.d_qk, facts.d_v) == D192_128_FLAVOR else 1
+    split = _sm90_d192_128_split(caps, facts, tile_m, tile_n) if shape == D192_128_FLAVOR and not facts.has_score_max else 1
     if split == 1:
         return [unsplit]
     sched, _ = _auto_sched_cga(spec, facts, split_kv=split, sched_policy=scheds[0], pack_gqa=False)
@@ -5236,7 +5266,7 @@ def select_sm90_geometry(facts, knobs):
 
     if native.in_domain(facts) and not (knobs.pack_gqa or (knobs.split_kv or 1) > 1) and native.declaration_mismatch(facts) is None:
         return native.Geometry()
-    if d192_128.in_domain(facts) and knobs.tile_m == d192_128.QUERY_TILE:
+    if not facts.has_score_max and d192_128.in_domain(facts) and knobs.tile_m == d192_128.QUERY_TILE:
         return d192_128.Geometry()
     return d128.geometry(facts) if 128 in (knobs.tile_m, knobs.tile_n) else three_wg.Geometry()
 

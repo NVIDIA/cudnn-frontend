@@ -73,3 +73,40 @@ def test_work_tile_roundtrip_preserves_static_coordinates(static_coordinates, mo
             values = extract_mlir_values(tile)
             restored = new_from_mlir_values(tile, values)
             assert extract_mlir_values(restored) == values
+
+
+@pytest.mark.parametrize(
+    ("coord_spec", "expected_value_count"),
+    [
+        ("all_dynamic", 4),
+        ("mixed_static", 2),
+        ("all_static", 1),
+    ],
+)
+def test_work_tile_extract_skips_jit_properties_without_trace(coord_spec, expected_value_count, monkeypatch):
+    scheduler = _load_scheduler("static", monkeypatch)
+
+    def _raise_no_trace(_self):
+        raise RuntimeError("No trace is in progress on this thread.")
+
+    # CuTe DSL 4.10 rejects @cute.jit property access outside an active trace.
+    monkeypatch.setattr(scheduler.WorkTileInfo, "tile_idx", property(_raise_no_trace))
+    monkeypatch.setattr(scheduler.WorkTileInfo, "is_valid_tile", property(_raise_no_trace))
+
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.create()
+        with ir.InsertionPoint(module.body):
+            coords = {
+                "all_dynamic": (cutlass.Int32(3), cutlass.Int32(4), cutlass.Int32(0)),
+                "mixed_static": (cutlass.Int32(3), 4, 0),
+                "all_static": (0, 1, 2),
+            }[coord_spec]
+            tile = scheduler.WorkTileInfo(coords, cutlass.Boolean(coord_spec != "all_static"))
+            values = extract_mlir_values(tile)
+            assert len(values) == expected_value_count
+
+            restored = new_from_mlir_values(tile, values)
+            assert extract_mlir_values(restored) == values
+            assert restored._tile_idx_width == expected_value_count - 1
+            re_restored = new_from_mlir_values(restored, values)
+            assert extract_mlir_values(re_restored) == values
