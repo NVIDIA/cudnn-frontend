@@ -7313,6 +7313,31 @@ def test_DSA_sparse_attention_backward_sm90_scratch_workspace_bytes_formula():
         )
         == expected_records
     )
+    slot_bytes = ws_align(s_q * 128 * 4)
+    assert (
+        flash_attn_bwd_sm90_workspace_size(
+            s_q,
+            s_kv,
+            head_dim,
+            num_heads,
+            deterministic=True,
+            deterministic_dkv_mode="records",
+            max_topk=128,
+        )
+        == expected_records + 2 * slot_bytes
+    )
+    assert (
+        flash_attn_bwd_sm90_workspace_size(
+            s_q,
+            s_kv,
+            head_dim,
+            num_heads,
+            deterministic=True,
+            deterministic_dkv_mode="shards",
+            max_topk=128,
+        )
+        == expected_cluster16 + slot_bytes
+    )
     assert (
         flash_attn_bwd_sm90_workspace_size(
             s_q,
@@ -7676,8 +7701,8 @@ def test_DSA_sparse_attention_backward_sm90_kernels_have_public_symbol_prefix():
     module = _import_or_skip("cudnn.deepseek_sparse_attention.sparse_attention_backward.dsa_bwd_sm90")
     source = inspect.getsource(module)
 
-    assert source.count("@cute.kernel") == 6
-    assert source.count('.set_name_prefix("cudnn")') == 6
+    assert source.count("@cute.kernel") == 7
+    assert source.count('.set_name_prefix("cudnn")') == 7
 
 
 @pytest.mark.L0
@@ -7696,6 +7721,257 @@ def test_DSA_sparse_attention_backward_sm90_execute_allocates_nothing_and_never_
     dq, dkv, ds = outputs
     with pytest.raises(ValueError, match="dkv dtype must match the compiled plan"):
         plan.execute(*inputs, dq, torch.empty_like(dkv, dtype=torch.float32), topk_length=topk_length, workspace=workspace, d_sink=ds)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=93)
+@pytest.mark.parametrize("num_heads", [32, 96], ids=["h32", "h96"])
+@pytest.mark.parametrize("dkv_mode", ["records", "shards"])
+def test_DSA_sparse_attention_backward_sm90_deterministic_empty_topk(num_heads, dkv_mode):
+    """Empty Top-K (max_topk == 0) deterministic SM90 runs stay allocation-free and zero outputs."""
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm90 import (
+        flash_attn_bwd_sm90,
+        flash_attn_bwd_sm90_workspace_size,
+    )
+
+    _require_sm90_deterministic_relay()
+    s_q, s_kv, head_dim = 64, 256, 576
+    device = torch.device("cuda")
+    q = torch.randn(s_q, num_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.2
+    kv = torch.randn(s_kv, head_dim, device=device, dtype=torch.bfloat16) * 0.2
+    out = torch.zeros(s_q, num_heads, 512, device=device, dtype=torch.bfloat16)
+    dout = torch.randn(s_q, num_heads, 512, device=device, dtype=torch.bfloat16) * 0.2
+    lse = torch.full((s_q, num_heads), float("-inf"), device=device, dtype=torch.float32)
+    attn_sink = torch.randn(num_heads, device=device, dtype=torch.float32) * 0.1
+    topk_idxs = torch.empty((s_q, 0), device=device, dtype=torch.int32)
+    dq = torch.full_like(q, float("nan"))
+    dkv = torch.full_like(kv, float("nan"))
+    d_sink = torch.full_like(attn_sink, float("nan"))
+    ws_bytes = flash_attn_bwd_sm90_workspace_size(
+        s_q,
+        s_kv,
+        head_dim,
+        num_heads,
+        deterministic=True,
+        deterministic_dkv_mode=dkv_mode,
+        max_topk=0,
+        dkv_dtype=dkv.dtype,
+    )
+    workspace = torch.full((ws_bytes,), 0xA5, device=device, dtype=torch.uint8)
+
+    flash_attn_bwd_sm90(
+        q,
+        kv,
+        out,
+        dout,
+        lse,
+        attn_sink,
+        topk_idxs,
+        dq,
+        dkv,
+        d_sink,
+        workspace,
+        deterministic=True,
+        deterministic_dkv_mode=dkv_mode,
+    )
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(dq) == 0
+    assert torch.count_nonzero(dkv) == 0
+    assert torch.count_nonzero(d_sink) == 0
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=94)
+@pytest.mark.parametrize("num_heads,head_dim", [(32, 576), (96, 576), (96, 512)], ids=["h32-d576", "h96-d576", "h96-d512"])
+def test_DSA_sparse_attention_backward_sm90_m32_and_h96_records_duplicates_and_cuda_graph(num_heads, head_dim):
+    """Native M32 and H96 M64+M32 conflict-rank paths handle duplicates, ragged lengths, and changed-input graph replay."""
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm90 import (
+        flash_attn_bwd_sm90,
+        flash_attn_bwd_sm90_workspace_size,
+    )
+
+    _require_sm90_deterministic_relay()
+    s_q, s_kv, max_topk = 160, 512, 192
+    head_dim_v = 512 if head_dim == 576 else head_dim
+    device = torch.device("cuda")
+    q = torch.randn(s_q, num_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.2
+    kv = torch.randn(s_kv, head_dim, device=device, dtype=torch.bfloat16) * 0.2
+    dout = torch.randn(s_q, num_heads, head_dim_v, device=device, dtype=torch.bfloat16) * 0.2
+    attn_sink = torch.randn(num_heads, device=device, dtype=torch.float32) * 0.1
+    softmax_scale = 1.0 / math.sqrt(head_dim)
+
+    def _make_sparse(seed_offset):
+        gen = torch.Generator(device=device).manual_seed(940 + seed_offset)
+        idx = torch.randint(0, s_kv - 32, (s_q, max_topk), generator=gen, device=device, dtype=torch.int32)
+        idx[:, 1::6] = idx[:, 0::6][:, : idx[:, 1::6].shape[1]]
+        idx[:, 2::11] = -1
+        idx[:, 3::13] = s_kv + 4
+        tlen = torch.randint(0, max_topk + 1, (s_q,), generator=gen, device=device, dtype=torch.int32)
+        tlen[0] = 0
+        tlen[-1] = max_topk
+        out_t, lse_t = ref_sparse_attention_forward_chunked(q, kv, attn_sink, idx, topk_length=tlen, softmax_scale=softmax_scale)
+        return idx, tlen, out_t, lse_t
+
+    topk_idxs, topk_length, out, lse = _make_sparse(0)
+    ws_bytes = flash_attn_bwd_sm90_workspace_size(
+        s_q,
+        s_kv,
+        head_dim,
+        num_heads,
+        deterministic=True,
+        deterministic_dkv_mode="records",
+        max_topk=max_topk,
+        dkv_dtype=kv.dtype,
+    )
+    workspace = torch.full((ws_bytes,), 0xA5, device=device, dtype=torch.uint8)
+    dq = torch.empty_like(q)
+    dkv = torch.empty_like(kv)
+    d_sink = torch.empty_like(attn_sink)
+
+    # Eager warmup + reference check.
+    flash_attn_bwd_sm90(
+        q,
+        kv,
+        out,
+        dout,
+        lse,
+        attn_sink,
+        topk_idxs,
+        dq,
+        dkv,
+        d_sink,
+        workspace,
+        softmax_scale=softmax_scale,
+        topk_length=topk_length,
+        deterministic=True,
+        deterministic_dkv_mode="records",
+    )
+    torch.cuda.synchronize()
+    dq_eager0, dkv_eager0, ds_eager0 = dq.clone(), dkv.clone(), d_sink.clone()
+    assert torch.count_nonzero(dkv_eager0[s_kv - 32 :]) == 0
+    check_ref_dsa_sparse_attention_backward(
+        q,
+        kv,
+        attn_sink,
+        topk_idxs,
+        out,
+        dout,
+        lse,
+        dq_eager0,
+        dkv_eager0,
+        ds_eager0,
+        softmax_scale=softmax_scale,
+        topk_length=topk_length,
+    )
+
+    # Capture on non-default stream.
+    dq_g, dkv_g, ds_g = torch.empty_like(q), torch.empty_like(kv), torch.empty_like(attn_sink)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            flash_attn_bwd_sm90(
+                q,
+                kv,
+                out,
+                dout,
+                lse,
+                attn_sink,
+                topk_idxs,
+                dq_g,
+                dkv_g,
+                ds_g,
+                workspace,
+                softmax_scale=softmax_scale,
+                topk_length=topk_length,
+                deterministic=True,
+                deterministic_dkv_mode="records",
+            )
+    torch.cuda.current_stream().wait_stream(stream)
+
+    # Poisoned replay with original inputs matches eager bitwise.
+    workspace.fill_(0x3C)
+    dq_g.zero_()
+    dkv_g.zero_()
+    ds_g.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(bitwise_bits(dq_g), bitwise_bits(dq_eager0))
+    assert torch.equal(bitwise_bits(dkv_g), bitwise_bits(dkv_eager0))
+    assert torch.equal(bitwise_bits(ds_g), bitwise_bits(ds_eager0))
+
+    # Changed-input replay: mutate topk_idxs, topk_length, out, lse in place and compare to fresh eager run.
+    idx2, tlen2, out2, lse2 = _make_sparse(1)
+    topk_idxs.copy_(idx2)
+    topk_length.copy_(tlen2)
+    out.copy_(out2)
+    lse.copy_(lse2)
+    workspace.fill_(0x7E)
+    dq_g.zero_()
+    dkv_g.zero_()
+    ds_g.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    dq_replay2, dkv_replay2, ds_replay2 = dq_g.clone(), dkv_g.clone(), ds_g.clone()
+
+    workspace.fill_(0xA5)
+    flash_attn_bwd_sm90(
+        q,
+        kv,
+        out,
+        dout,
+        lse,
+        attn_sink,
+        topk_idxs,
+        dq,
+        dkv,
+        d_sink,
+        workspace,
+        softmax_scale=softmax_scale,
+        topk_length=topk_length,
+        deterministic=True,
+        deterministic_dkv_mode="records",
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(bitwise_bits(dq_replay2), bitwise_bits(dq))
+    assert torch.equal(bitwise_bits(dkv_replay2), bitwise_bits(dkv))
+    assert torch.equal(bitwise_bits(ds_replay2), bitwise_bits(d_sink))
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=95)
+@pytest.mark.parametrize(
+    "num_heads,max_topk,deterministic,dkv_mode",
+    [
+        pytest.param(32, 32, False, "records", id="h32-nb1-nd"),
+        pytest.param(32, 100, False, "records", id="h32-nb2-nd"),
+        pytest.param(32, 150, False, "records", id="h32-nb3-nd"),
+        pytest.param(32, 256, False, "records", id="h32-nb4-nd"),
+        pytest.param(96, 256, False, "records", id="h96-nb4-nd"),
+        pytest.param(32, 256, True, "shards", id="h32-nb4-shards"),
+    ],
+)
+def test_DSA_sparse_attention_backward_sm90_m32_nondet_kv_stage2(num_heads, max_topk, deterministic, dkv_mode):
+    """M32 (and H96 tail) KV_stage=2 double buffering matches reference across 1..4 KV blocks (non-det and shards)."""
+    if deterministic:
+        _require_sm90_deterministic_relay()
+    else:
+        _require_sm90()
+    plan, inputs, outputs, topk_length, softmax_scale, workspace = _plan_case(
+        num_heads,
+        576,
+        max_topk,
+        s_q=16,
+        s_kv=320,
+        has_topk_length=True,
+        deterministic=deterministic,
+        deterministic_dkv_mode=dkv_mode,
+    )
+    _assert_execute_allocates_nothing_and_never_synchronizes(plan, inputs, outputs, topk_length, softmax_scale, workspace)
+    q, kv, out, dout, lse, attn_sink, topk_idxs = inputs
+    dq, dkv, d_sink = outputs
+    check_ref_dsa_sparse_attention_backward(q, kv, attn_sink, topk_idxs, out, dout, lse, dq, dkv, d_sink, softmax_scale=softmax_scale, topk_length=topk_length)
 
 
 @pytest.mark.L0

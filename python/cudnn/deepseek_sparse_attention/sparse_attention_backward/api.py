@@ -578,7 +578,9 @@ class SparseAttentionBackward(APIBase):
         cluster size 4, 8, 16, 32, or 64 instead uses 32, 16, 8, 4, or
         2 FP32 planes respectively, followed by packed relay-mask rows. Both
         SM90 deterministic layouts add one int32 per top-k slot for each
-        query's rows in ascending order. Ordinary SM90 and two-CTA plans with
+        query's rows in ascending order, and conflict-rank ``records`` adds a
+        second int32 per top-k slot for precomputed rank codes. Ordinary SM90
+        and two-CTA plans with
         direct FP32 deposits need only the LSE/OdO statistics workspace. The
         returned size is authoritative for this plan. ``execute()`` accepts a larger
         contiguous uint8 buffer on the plan device but never allocates one.

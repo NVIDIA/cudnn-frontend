@@ -402,25 +402,31 @@ H16/H32/H64/H96/H128. A setup kernel builds an immutable 128-bit
 query-selection bitmap for every referenced `(128-query wave, KV row)` and
 writes each query's valid rows in ascending order to the workspace; a second
 pass counts, for every KV row and wave, the queries of earlier waves that
-select the row. The queries that select a KV row are ranked in query order.
-Rank `r` accumulates into dense FP32 plane `r % 4` after rank `r - 4`
+select the row; a third pass precomputes one packed 32-bit conflict-rank code
+per `(query, slot)` so the main kernel loads rank metadata without per-row
+random bitmap reads. The queries that select a KV row are ranked in query
+order. Rank `r` accumulates into dense FP32 plane `r % 4` after rank `r - 4`
 publishes the row's ticket on that plane, so each plane chains a quarter of the
-row's queries; a query's M64 head tiles follow each other on its plane. Each
-row keeps one ticket per column phase, so a later rank starts a phase as soon as
-the earlier rank publishes it. The plan uses `min(4, 2048 / top-k)` phases,
-at least one. One launch covers every query and head tile, and each CTA
-claims the next `(query, head tile)` item from a counter, so every writer it
-can wait for is already running or done; this needs no co-residency and no
-cooperative launch. Every CTA walks its rows in ascending order, so a writer
-reaches a shared row after the lower-ranked writers that started before it.
-The first writer on each plane stores its row instead of adding, so only the
-plane tails are zeroed; a query that selects a row more than once adds every
-copy into a row the setup kernel zeroes. The postprocess kernel combines, in
-fixed order, the planes a row's ranks reached. One warp per head computes
-`d_sink` with a fixed strided-lane/tree reduction order. A duplicate valid
-top-k index publishes its row only after the query's last copy. With
-`cli_target`, rows keep slot order, every plane is zeroed, and duplicate valid
-top-k indices within one query row remain outside this deterministic contract.
+row's queries. Queries with `H <= 32` use a native M32 head tile, and
+`64 < H <= 96` (such as H96) runs an M64 pass followed by an M32 tail pass on
+the same stream after resetting only the ticket and claim counters; wider head
+counts chain their M64 head tiles on each plane. Each row keeps one ticket per
+column phase, so a later rank starts a phase as soon as the earlier rank
+publishes it. The plan uses `min(4, 1024 / top-k)` phases, at least one. Each
+launch covers every query and its head tiles, and each CTA claims the next
+`(query, head tile)` item from a counter, so every writer it can wait for is
+already running or done; this needs no co-residency and no cooperative launch.
+Every CTA walks its rows in ascending order, so a writer reaches a shared row
+after the lower-ranked writers that started before it. The first writer on each
+plane stores its row instead of adding, so only the plane tails are zeroed;
+when a plane's first writer selects a row more than once, the code-builder pass
+zeroes that specific plane row and every copy adds into it. The postprocess
+kernel combines, in fixed order, the planes a row's ranks reached. One CTA (8
+warps) per head computes `d_sink` with a fixed strided-lane/tree reduction
+order. A duplicate valid top-k index publishes its row only after the query's
+last copy. With `cli_target`, rows keep slot order, every plane is zeroed, and
+duplicate valid top-k indices within one query row remain outside this
+deterministic contract.
 
 The conflict-rank dKV allocation is
 `4 * (K64 + mask_rows) * D32 * sizeof(float)`, where
@@ -444,7 +450,9 @@ same row, and the postprocess combines `128 / C` planes. Its allocation is
 `mask_rows = ceil(ceil(total_S_q / 128) * ceil(H / 64) *
 (K64 / (mask_bits / C)) * (mask_bits / 32) / D32)` and `mask_bits` equal to
 64 for C64 and 32 otherwise. Both deterministic layouts also hold the sorted
-rows, `total_S_q * topk_max * sizeof(int32)` bytes after the dKV allocation.
+rows, `total_S_q * topk_max * sizeof(int32)` bytes after the dKV allocation,
+and `'records'` adds `total_S_q * topk_max * sizeof(int32)` bytes for the
+precomputed per-slot conflict-rank codes.
 The caller-owned workspace is cleared and the masks are rebuilt on every
 execution, so changing `topk_idxs` or `topk_length` between launches is safe.
 After one eager execution populates the SM90 concrete-tensor compile caches,

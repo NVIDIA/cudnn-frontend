@@ -14,11 +14,12 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils.hopper_helpers as sm90_utils_basic
-from cutlass import Boolean, Float32, Int32, Uint32, Uint64, const_expr
-from cutlass._mlir.dialects import arith, nvvm
+from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64, const_expr
+from cutlass._mlir.dialects import arith, llvm, nvvm
 from cutlass.cute.nvgpu import cpasync, warpgroup
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator
+from ._dkv_writeback_sm100 import store_dkv_quad
 
 from cudnn.deepseek_sparse_attention.utils.copy import (
     load_s2r,
@@ -73,6 +74,85 @@ def _partial_cta_sync(barrier_id: int, thread_count: int, *, loc=None, ip=None):
         aligned=False,
         loc=loc,
         ip=ip,
+    )
+
+
+@dsl_user_op
+def _load_u32x2(source: cute.Pointer, *, loc=None, ip=None):
+    """Load two aligned 32-bit unsigned words with one 64-bit global load."""
+    source_i64 = source.toint(loc=loc, ip=ip).ir_value()
+    result_type = llvm.StructType.get_literal([T.i32()] * 2)
+    values = llvm.inline_asm(
+        result_type,
+        [source_i64],
+        "ld.global.v2.b32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), values, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), values, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _load_u32x4(source: cute.Pointer, *, loc=None, ip=None):
+    """Load four aligned 32-bit unsigned words with one 128-bit global load."""
+    source_i64 = source.toint(loc=loc, ip=ip).ir_value()
+    result_type = llvm.StructType.get_literal([T.i32()] * 4)
+    values = llvm.inline_asm(
+        result_type,
+        [source_i64],
+        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), values, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), values, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), values, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), values, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _load_f32x4(source: cute.Pointer, *, loc=None, ip=None):
+    """Load four aligned FP32 values with one 128-bit streaming global load."""
+    source_i64 = source.toint(loc=loc, ip=ip).ir_value()
+    result_type = llvm.StructType.get_literal([T.f32()] * 4)
+    values = llvm.inline_asm(
+        result_type,
+        [source_i64],
+        "ld.global.cs.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), values, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), values, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), values, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), values, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _store_zero_f32x4(destination: cute.Pointer, *, loc=None, ip=None) -> None:
+    """Zero four aligned 32-bit words with one 128-bit global store."""
+    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [destination_i64],
+        "st.global.v4.b32 [$0], {0, 0, 0, 0};",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
     )
 
 
@@ -505,6 +585,9 @@ class _FlashAttentionDSABackwardPreprocessSm90:
 class _FlashAttentionDSABackwardDSinkSm90:
     """Deterministic fixed-order dSink reduction for Hopper DSA backward."""
 
+    _NUM_THREADS = 256
+    _NUM_WARPS = _NUM_THREADS // 32
+
     @cute.jit
     def __call__(
         self,
@@ -514,10 +597,10 @@ class _FlashAttentionDSABackwardDSinkSm90:
         mdSink: cute.Tensor,
         stream: cuda.CUstream,
     ):
-        """Launch one fixed-order warp reduction per batch and query head."""
+        """Launch one multi-warp fixed-order reduction per batch and query head."""
         self.kernel(mdPsum, mLSE, mAttnSink, mdSink).launch(
             grid=[mLSE.shape[2], mLSE.shape[0], 1],
-            block=[32, 1, 1],
+            block=[self._NUM_THREADS, 1, 1],
             stream=stream,
         )
 
@@ -529,13 +612,17 @@ class _FlashAttentionDSABackwardDSinkSm90:
         mAttnSink: cute.Tensor,
         mdSink: cute.Tensor,
     ):
-        """Accumulate each lane's strided queries and reduce them in lane order."""
+        """Accumulate strided queries across 8 warps per head, then reduce in fixed warp order."""
         head_idx, batch_idx, _ = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
+        warp = tidx // Int32(32)
+        lane = tidx % Int32(32)
+        smem = SmemAllocator()
+        partials = smem.allocate_tensor(Float32, cute.make_layout((self._NUM_WARPS,)), byte_alignment=16)
         LOG2_E = math.log2(math.e)
         sink_log2 = mAttnSink[head_idx] * LOG2_E
         acc = Float32(0.0)
-        for q_idx in cutlass.range(tidx, mLSE.shape[1], 32):
+        for q_idx in cutlass.range(tidx, mLSE.shape[1], self._NUM_THREADS):
             lse_row = mLSE[batch_idx, q_idx, head_idx]
             p_sink = Float32(0.0)
             if lse_row != Float32.inf:
@@ -545,8 +632,14 @@ class _FlashAttentionDSABackwardDSinkSm90:
                     p_sink = Float32(0.5)
             acc += -p_sink * mdPsum[batch_idx, q_idx, head_idx]
         acc = warp_reduce(acc, operator.add)
-        if tidx == 0:
-            mdSink[head_idx] = acc
+        if lane == Int32(0):
+            partials[warp] = acc
+        cute.arch.sync_threads()
+        if tidx == Int32(0):
+            total = Float32(0.0)
+            for w in cutlass.range_constexpr(self._NUM_WARPS):
+                total += partials[w]
+            mdSink[head_idx] = total
 
     kernel.set_name_prefix("cudnn")
 
@@ -589,12 +682,13 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
         mTopkIdxs: cute.Tensor,
         mTopkLength: Optional[cute.Tensor],
         mSortedIdxs: Optional[cute.Tensor],
+        mRankCodes: Optional[cute.Tensor],
         num_waves: Int32,
         seqlen_kv: Int32,
         padded_seqlen_kv: Int32,
         stream: cuda.CUstream,
     ):
-        """Launch one mask-builder CTA per query and batch item, then count earlier-wave conflict-rank selectors."""
+        """Launch mask-builder, wave prefix-count, and per-slot conflict-rank code precomputation."""
         self.kernel(mdKVaccum, mTopkIdxs, mTopkLength, mSortedIdxs, num_waves, seqlen_kv, padded_seqlen_kv).launch(
             grid=[mTopkIdxs.shape[1], 1, mTopkIdxs.shape[0]],
             block=[self.num_threads, 1, 1],
@@ -604,6 +698,11 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
         if cutlass.const_expr(self.conflict_rank):
             self.count_kernel(mdKVaccum, num_waves, padded_seqlen_kv).launch(
                 grid=[cute.ceil_div(padded_seqlen_kv, self.num_threads), 1, mTopkIdxs.shape[0]],
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+            )
+            self.code_kernel(mdKVaccum, mTopkIdxs, mTopkLength, mSortedIdxs, mRankCodes, num_waves, seqlen_kv, padded_seqlen_kv).launch(
+                grid=[mTopkIdxs.shape[1], 1, mTopkIdxs.shape[0]],
                 block=[self.num_threads, 1, 1],
                 stream=stream,
             )
@@ -650,7 +749,7 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
         if cutlass.const_expr(mTopkLength is not None):
             topk = mTopkLength[batch_idx, query_idx]
         topk = min(max(topk, Int32(0)), mTopkIdxs.shape[2])
-        if cutlass.const_expr(mSortedIdxs is not None):
+        if cutlass.const_expr(self.sorted_topk > 0 and mSortedIdxs is not None):
             keys = sort_query_rows(
                 mTopkIdxs[batch_idx, query_idx, None],
                 topk,
@@ -660,25 +759,30 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
                 sort_cap(self.sorted_topk),
                 self.num_threads,
             )
-            if cutlass.const_expr(self.conflict_rank):
-                # A query that selects a row more than once adds every copy, so the row cannot start unzeroed.
-                for position in cutlass.range(tidx + 1, self.sorted_topk, self.num_threads, unroll=1):
-                    row = keys[position]
-                    if row == keys[position - 1] and row != Int32(SORT_SENTINEL):
-                        for plane in cutlass.range_constexpr(SM90_CONFLICT_RANK_PLANES):
-                            for col in cutlass.range(self.padded_head_dim, unroll=1):
-                                mdKVaccum[batch_idx, plane, row * self.padded_head_dim + col] = Float32(0.0)
-        rank = query_idx % self.relay_cluster_size
-        mask_dtype = Uint32 if cutlass.const_expr(self.conflict_rank) else self.mask_dtype
-        rank_bit = mask_dtype(1) << mask_dtype(query_idx % 32 if cutlass.const_expr(self.conflict_rank) else rank)
-        for slot in cutlass.range(tidx, topk, self.num_threads):
-            kv_row = mTopkIdxs[batch_idx, query_idx, slot]
-            if kv_row >= 0 and kv_row < seqlen_kv:
-                row_shift = mask_dtype(0 if cutlass.const_expr(self.conflict_rank) else (kv_row % self.mask_rows_per_word) * self.relay_cluster_size)
-                bit = rank_bit << row_shift
-                for head_tile in cutlass.range_constexpr(1 if self.conflict_rank else self.num_head_tiles):
-                    mask_ptr = self._mask_word_ptr(mdKVaccum, query_idx, head_tile, kv_row, batch_idx, num_waves, padded_seqlen_kv)
-                    cute.arch.atomic_or(mask_ptr.llvm_ptr, bit, sem="relaxed", scope="gpu")
+            rank = query_idx % self.relay_cluster_size
+            mask_dtype = Uint32 if cutlass.const_expr(self.conflict_rank) else self.mask_dtype
+            rank_bit = mask_dtype(1) << mask_dtype(query_idx % 32 if cutlass.const_expr(self.conflict_rank) else rank)
+            for slot in cutlass.range(tidx, self.sorted_topk, self.num_threads):
+                kv_row = keys[slot]
+                if kv_row != Int32(SORT_SENTINEL):
+                    if slot == Int32(0) or kv_row != keys[slot - 1]:
+                        row_shift = mask_dtype(0 if cutlass.const_expr(self.conflict_rank) else (kv_row % self.mask_rows_per_word) * self.relay_cluster_size)
+                        bit = rank_bit << row_shift
+                        for head_tile in cutlass.range_constexpr(1 if self.conflict_rank else self.num_head_tiles):
+                            mask_ptr = self._mask_word_ptr(mdKVaccum, query_idx, head_tile, kv_row, batch_idx, num_waves, padded_seqlen_kv)
+                            cute.arch.atomic_or(mask_ptr.llvm_ptr, bit, sem="relaxed", scope="gpu")
+        else:
+            rank = query_idx % self.relay_cluster_size
+            mask_dtype = Uint32 if cutlass.const_expr(self.conflict_rank) else self.mask_dtype
+            rank_bit = mask_dtype(1) << mask_dtype(query_idx % 32 if cutlass.const_expr(self.conflict_rank) else rank)
+            for slot in cutlass.range(tidx, topk, self.num_threads):
+                kv_row = mTopkIdxs[batch_idx, query_idx, slot]
+                if kv_row >= 0 and kv_row < seqlen_kv:
+                    row_shift = mask_dtype(0 if cutlass.const_expr(self.conflict_rank) else (kv_row % self.mask_rows_per_word) * self.relay_cluster_size)
+                    bit = rank_bit << row_shift
+                    for head_tile in cutlass.range_constexpr(1 if self.conflict_rank else self.num_head_tiles):
+                        mask_ptr = self._mask_word_ptr(mdKVaccum, query_idx, head_tile, kv_row, batch_idx, num_waves, padded_seqlen_kv)
+                        cute.arch.atomic_or(mask_ptr.llvm_ptr, bit, sem="relaxed", scope="gpu")
 
     kernel.set_name_prefix("cudnn")
 
@@ -687,18 +791,133 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
         """Store, for each KV row and wave, how many queries of earlier waves select the row, then the total."""
         block_idx, _, batch_idx = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
-        kv_row = block_idx * self.num_threads + tidx
+        # Group threads by plane (64 contiguous rows per plane per block) so every warp accesses one plane coalesced.
+        rows_per_plane = self.num_threads // _RANK_BITMAP_WORDS
+        plane = tidx // Int32(rows_per_plane)
+        row_in_plane = block_idx * Int32(rows_per_plane) + (tidx % Int32(rows_per_plane))
+        kv_row = row_in_plane * Int32(_RANK_BITMAP_WORDS) + plane
         if kv_row < padded_seqlen_kv:
-            tail = _rank_tail_ptr(mdKVaccum[batch_idx, kv_row % _RANK_BITMAP_WORDS, None], padded_seqlen_kv, self.padded_head_dim)
+            tail = _rank_tail_ptr(mdKVaccum[batch_idx, plane, None], padded_seqlen_kv, self.padded_head_dim)
             total = Uint32(0)
             for wave_idx in cutlass.range(num_waves, unroll=1):
                 cute.arch.store(_rank_count_ptr(tail, wave_idx, kv_row, num_waves, padded_seqlen_kv), total)
                 bitmap = _rank_bitmap_ptr(tail, wave_idx, kv_row, padded_seqlen_kv)
-                for word in cutlass.range_constexpr(_RANK_BITMAP_WORDS):
-                    total += Uint32(cute.arch.popc(cute.arch.load(bitmap + word, Uint32)))
+                b0, b1, b2, b3 = _load_u32x4(bitmap)
+                total += Uint32(cute.arch.popc(b0) + cute.arch.popc(b1) + cute.arch.popc(b2) + cute.arch.popc(b3))
             cute.arch.store(_rank_count_ptr(tail, num_waves, kv_row, num_waves, padded_seqlen_kv), total)
 
     count_kernel.set_name_prefix("cudnn")
+
+    @cute.kernel
+    def code_kernel(
+        self,
+        mdKVaccum: cute.Tensor,
+        mTopkIdxs: cute.Tensor,
+        mTopkLength: Optional[cute.Tensor],
+        mSortedIdxs: Optional[cute.Tensor],
+        mRankCodes: cute.Tensor,
+        num_waves: Int32,
+        seqlen_kv: Int32,
+        padded_seqlen_kv: Int32,
+    ):
+        """Precompute one packed 32-bit conflict-rank code per (query, slot) at high warp occupancy.
+
+        For ``num_head_tiles == 1``, each entry already holds the exact main-kernel ``sRank`` code:
+        ``(chain << 4) | (store << 3) | (plane << 1) | has_successor``.
+        For ``num_head_tiles > 1``, each entry holds the head-independent query code:
+        ``(q_chain << 5) | (continues << 4) | (store_h0 << 3) | (plane << 1) | has_next_q``,
+        which the main kernel specializes per ``head_idx`` in registers with zero global metadata reads.
+        """
+        query_idx, _, batch_idx = cute.arch.block_idx()
+        tidx, _, _ = cute.arch.thread_idx()
+        wave_idx = query_idx // Int32(self.q_wave_ctas)
+        ordinal = query_idx % Int32(self.q_wave_ctas)
+        first_writer_stores = const_expr(mSortedIdxs is not None)
+        src_idxs = mSortedIdxs if cutlass.const_expr(mSortedIdxs is not None) else mTopkIdxs
+        max_slots = mTopkIdxs.shape[2]
+        active_topk = max_slots
+        if cutlass.const_expr(mSortedIdxs is None and mTopkLength is not None):
+            active_topk = min(max(mTopkLength[batch_idx, query_idx], Int32(0)), max_slots)
+        lane = tidx % Int32(32)
+        quads_per_row = self.padded_head_dim // 4
+        base = tidx - lane
+        while base < max_slots:
+            slot = base + lane
+            code = Int32(0) if cutlass.const_expr(self.num_head_tiles == 1) else Int32(-1)
+            need_zero = Boolean(False)
+            zero_row = Int32(-1)
+            zero_plane = Int32(0)
+            if slot < active_topk:
+                kv_row = src_idxs[batch_idx, query_idx, slot]
+                if kv_row >= Int32(0) and kv_row < seqlen_kv:
+                    tail = _rank_tail_ptr(mdKVaccum[batch_idx, kv_row % _RANK_BITMAP_WORDS, None], padded_seqlen_kv, self.padded_head_dim)
+                    rank = Int32(0)
+                    if wave_idx > Int32(0):
+                        rank = Int32(cute.arch.load(_rank_count_ptr(tail, wave_idx, kv_row, num_waves, padded_seqlen_kv), Uint32))
+                    if ordinal > Int32(0):
+                        bitmap_ptr = _rank_bitmap_ptr(tail, wave_idx, kv_row, padded_seqlen_kv)
+                        if ordinal <= Int32(32):
+                            b0 = cute.arch.load(bitmap_ptr, Uint32)
+                            mask0 = Uint32(0xFFFFFFFF) >> Uint32(Int32(32) - ordinal)
+                            rank += Int32(cute.arch.popc(b0 & mask0))
+                        elif ordinal <= Int32(64):
+                            b0, b1 = _load_u32x2(bitmap_ptr)
+                            mask1 = Uint32(0xFFFFFFFF) >> Uint32(Int32(64) - ordinal)
+                            rank += Int32(cute.arch.popc(b0) + cute.arch.popc(b1 & mask1))
+                        else:
+                            b0, b1, b2, b3 = _load_u32x4(bitmap_ptr)
+                            rank += Int32(cute.arch.popc(b0) + cute.arch.popc(b1))
+                            if ordinal >= Int32(96):
+                                rank += Int32(cute.arch.popc(b2))
+                                if ordinal > Int32(96):
+                                    mask3 = Uint32(0xFFFFFFFF) >> Uint32(Int32(128) - ordinal)
+                                    rank += Int32(cute.arch.popc(b3 & mask3))
+                            else:
+                                mask2 = Uint32(0xFFFFFFFF) >> Uint32(Int32(96) - ordinal)
+                                rank += Int32(cute.arch.popc(b2 & mask2))
+                    total = Int32(cute.arch.load(_rank_count_ptr(tail, num_waves, kv_row, num_waves, padded_seqlen_kv), Uint32))
+                    plane = rank & (SM90_CONFLICT_RANK_PLANES - 1)
+                    q_chain = rank >> _RANK_PLANE_BITS
+                    continues = Boolean(False)
+                    if slot > Int32(0):
+                        continues = src_idxs[batch_idx, query_idx, slot - Int32(1)] == kv_row
+                    store_bit = Int32(0)
+                    if cutlass.const_expr(first_writer_stores):
+                        if q_chain == Int32(0) and not continues:
+                            repeated = Boolean(False)
+                            if slot + Int32(1) < max_slots:
+                                repeated = src_idxs[batch_idx, query_idx, slot + Int32(1)] == kv_row
+                            if not repeated:
+                                store_bit = Int32(1)
+                            else:
+                                # Only a plane's first writer (q_chain == 0) with duplicate copies needs
+                                # that specific plane pre-zeroed; later writers add on top of it.
+                                need_zero = Boolean(True)
+                                zero_row = kv_row
+                                zero_plane = plane
+                    has_next_q = Int32(1) if (rank + SM90_CONFLICT_RANK_PLANES < total) else Int32(0)
+                    if cutlass.const_expr(self.num_head_tiles == 1):
+                        has_succ = has_next_q if not continues else Int32(0)
+                        code = (q_chain << _RANK_CHAIN_SHIFT) | (store_bit << _RANK_STORE_BIT) | (plane << Int32(1)) | has_succ
+                    else:
+                        cont_bit = Int32(1) if continues else Int32(0)
+                        code = (q_chain << Int32(5)) | (cont_bit << Int32(4)) | (store_bit << _RANK_STORE_BIT) | (plane << Int32(1)) | has_next_q
+            if slot < max_slots:
+                mRankCodes[batch_idx, query_idx, slot] = code
+            if cutlass.const_expr(first_writer_stores):
+                pending = Uint32(cute.arch.vote_ballot_sync(need_zero))
+                while pending != Uint32(0):
+                    lowest = pending & (~pending + Uint32(1))
+                    src_lane = Int32(cute.arch.popc(lowest - Uint32(1)))
+                    target_row = cute.arch.shuffle_sync(zero_row, src_lane)
+                    target_plane = cute.arch.shuffle_sync(zero_plane, src_lane)
+                    plane_ptr = mdKVaccum[batch_idx, target_plane, None].iterator + Int64(target_row) * Int64(self.padded_head_dim)
+                    for q_idx in cutlass.range(lane, quads_per_row, 32, unroll=1):
+                        _store_zero_f32x4(plane_ptr + Int64(q_idx * Int32(4)))
+                    pending = pending ^ lowest
+            base += Int32(self.num_threads)
+
+    code_kernel.set_name_prefix("cudnn")
 
 
 class FlashAttentionDSABackwardSm90:
@@ -731,6 +950,7 @@ class FlashAttentionDSABackwardSm90:
         emit_cli_target: bool = False,
         physical_relay_cluster_size: Optional[int] = None,
         direct_dkv: bool = False,
+        first_writer_stores: Optional[bool] = None,
     ):
         """Specialize the Hopper backward kernel and optional deterministic relay."""
         self.dtype = dtype
@@ -750,7 +970,10 @@ class FlashAttentionDSABackwardSm90:
         self.qhead_tiles = (qhead_per_kvhead + tile_m - 1) // tile_m
         self.tile_n = tile_n
         self.num_threads = num_threads
+        assert KV_stage in (1, 2), f"KV_stage must be 1 or 2, got {KV_stage}"
+        assert KV_stage == 1 or dQ_swapAB, "KV_stage=2 double buffering requires dQ_swapAB=True"
         self.KV_stage = KV_stage
+        self.rank_stages = 4 if KV_stage == 2 else 2
         self.PdS_stage = PdS_stage
         self.SdP_swapAB = SdP_swapAB
         self.dKV_swapAB = dKV_swapAB
@@ -760,7 +983,7 @@ class FlashAttentionDSABackwardSm90:
         self.emit_cli_target = emit_cli_target
         self.direct_dkv = direct_dkv
         # CLI targets keep slot order, so a repeated row cannot be found from its neighbors.
-        self.first_writer_stores = conflict_rank and not emit_cli_target
+        self.first_writer_stores = (conflict_rank and not emit_cli_target) if first_writer_stores is None else first_writer_stores
         self.deterministic = deterministic
         self.conflict_rank = conflict_rank
         self.num_dkv_shards = num_dkv_shards
@@ -790,10 +1013,10 @@ class FlashAttentionDSABackwardSm90:
 
         self.hdim_chunk = min(64, self.tile_hdim)  # hdim chunking for dKV GEMM3/5
         self.N_hdim_chunks = self.tile_hdim // self.hdim_chunk
-        # A writer holds a row's plane from its first add until it publishes. A query that walks fewer than 32
+        # A writer holds a row's plane from its first add until it publishes. A query that walks fewer than 16
         # blocks staggers its successors too little to hide a whole-block hold, so short walks publish per column
         # phase; every extra phase costs one handoff per block.
-        self.conflict_ticket_phases = min(SM90_CONFLICT_RANK_TICKET_PHASES, max(1, 2048 // max(max_topk, 1))) if conflict_rank else 1
+        self.conflict_ticket_phases = min(SM90_CONFLICT_RANK_TICKET_PHASES, max(1, 1024 // max(max_topk, 1))) if conflict_rank else 1
         self.hdim_chunk_dq = min(128, self.tile_hdim)  # hdim chunking for dQ GEMM4 (each WG does 2 quarter GEMMs)
         self.N_dQ_chunks = self.tile_hdim // self.hdim_chunk_dq
         # WG0 always does 128+128 (same as V3.1, no extra register pressure).
@@ -884,6 +1107,13 @@ class FlashAttentionDSABackwardSm90:
             (self.tile_m, self.hdim_chunk_dq),
             None,  # (tile_m, 128)
         )
+        # 192-col (or 128-col for d=512) layout for WG1 epilogue R2S target (cols [384:tile_hdim])
+        self.sQ_192_layout = make_smem_layout(
+            self.dtype,
+            LayoutEnum.ROW_MAJOR,
+            (self.tile_m, self.hdim_chunk_dq_wg1_1),
+            None,  # (tile_m, 192 or 128)
+        )
         # chunk layouts for GEMM3/5 B operands (64-col slices of sdO/sQ)
         self.sdO_chunk_layout = make_smem_layout(
             self.dtype,
@@ -907,7 +1137,7 @@ class FlashAttentionDSABackwardSm90:
 
     def _get_tiled_mma(self):
         # All 4 tiled_mma use atom_layout_mnk=(1,1,1) — single WG each
-        # SdP: S = Q @ KV^T, dP = dO @ KV^T (SS, WG0 only)
+        # SdP: S = Q @ KV^T, dP = dO @ KV^T (SS, WG0 only; swapped to KV @ Q^T when tile_m=32)
         tiled_mma_SdP = sm90_utils_basic.make_trivial_tiled_mma(
             self.dtype,
             self.dtype,
@@ -915,7 +1145,7 @@ class FlashAttentionDSABackwardSm90:
             cute.nvgpu.OperandMajorMode.K,
             Float32,
             atom_layout_mnk=(1, 1, 1),
-            tiler_mn=(self.tile_m, self.tile_n),
+            tiler_mn=(self.tile_m, self.tile_n) if not self.SdP_swapAB else (self.tile_n, self.tile_m),
         )
         # dKV: P^T @ dO_chunk + dS^T @ Q_chunk (SS, WG1)
         # tiler N = hdim_chunk (64), loops over 8 chunks
@@ -928,36 +1158,36 @@ class FlashAttentionDSABackwardSm90:
             atom_layout_mnk=(1, 1, 1),
             tiler_mn=(self.tile_n, self.hdim_chunk),
         )
-        # dQ_wg0: dS_scaled(reg) @ KV^T_quarter (RS, WG0) — 2 quarter GEMMs per n_block
+        # dQ_wg0: dS_scaled(reg) @ KV^T_quarter (RS, WG0) or KV^T_quarter @ dS^T (SS, WG0 when dQ_swapAB)
         tiled_mma_dQ_wg0 = sm90_utils_basic.make_trivial_tiled_mma(
             self.dtype,
             self.dtype,
-            cute.nvgpu.OperandMajorMode.K,
-            cute.nvgpu.OperandMajorMode.MN,
+            cute.nvgpu.OperandMajorMode.K if not self.dQ_swapAB else cute.nvgpu.OperandMajorMode.MN,
+            cute.nvgpu.OperandMajorMode.MN if not self.dQ_swapAB else cute.nvgpu.OperandMajorMode.K,
             Float32,
             atom_layout_mnk=(1, 1, 1),
-            tiler_mn=(self.tile_m, self.hdim_chunk_dq),
-            a_source=warpgroup.OperandSource.RMEM,  # RS GEMM
+            tiler_mn=(self.tile_m, self.hdim_chunk_dq) if not self.dQ_swapAB else (64, self.tile_m),
+            a_source=warpgroup.OperandSource.RMEM if not self.dQ_swapAB else warpgroup.OperandSource.SMEM,
         )
         # dQ_wg1: sdS @ KV^T_quarter (SS, WG1) — G4_half_2 (128-col)
         tiled_mma_dQ_wg1 = sm90_utils_basic.make_trivial_tiled_mma(
             self.dtype,
             self.dtype,
-            cute.nvgpu.OperandMajorMode.K,
-            cute.nvgpu.OperandMajorMode.MN,
+            cute.nvgpu.OperandMajorMode.K if not self.dQ_swapAB else cute.nvgpu.OperandMajorMode.MN,
+            cute.nvgpu.OperandMajorMode.MN if not self.dQ_swapAB else cute.nvgpu.OperandMajorMode.K,
             Float32,
             atom_layout_mnk=(1, 1, 1),
-            tiler_mn=(self.tile_m, self.hdim_chunk_dq),
+            tiler_mn=(self.tile_m, self.hdim_chunk_dq) if not self.dQ_swapAB else (64, self.tile_m),
         )
         # dQ_wg1_192: sdS @ KV^T_192 (SS, WG1) — G4_half_3 for 576 config (192-col)
         tiled_mma_dQ_wg1_192 = sm90_utils_basic.make_trivial_tiled_mma(
             self.dtype,
             self.dtype,
-            cute.nvgpu.OperandMajorMode.K,
-            cute.nvgpu.OperandMajorMode.MN,
+            cute.nvgpu.OperandMajorMode.K if not self.dQ_swapAB else cute.nvgpu.OperandMajorMode.MN,
+            cute.nvgpu.OperandMajorMode.MN if not self.dQ_swapAB else cute.nvgpu.OperandMajorMode.K,
             Float32,
             atom_layout_mnk=(1, 1, 1),
-            tiler_mn=(self.tile_m, self.hdim_chunk_dq_wg1_1),  # (tile_m, 192 or 128)
+            tiler_mn=(self.tile_m, self.hdim_chunk_dq_wg1_1) if not self.dQ_swapAB else (64, self.tile_m),
         )
         return tiled_mma_SdP, tiled_mma_dKV, tiled_mma_dQ_wg0, tiled_mma_dQ_wg1, tiled_mma_dQ_wg1_192
 
@@ -965,11 +1195,11 @@ class FlashAttentionDSABackwardSm90:
         sQ_alignment = sKV_alignment = sdO_alignment = 1024
 
         sQ_struct, sKV_struct, sdO_struct = [
-            cute.struct.Align[cute.struct.MemRange[type, cute.cosize(layout)], alignment]
-            for (layout, type, alignment) in [
-                (self.sQ_layout, self.dtype, sQ_alignment),
-                (self.sKV_layout, self.dtype, sKV_alignment),
-                (self.sdO_layout, self.dtype, sdO_alignment),
+            cute.struct.Align[cute.struct.MemRange[type, count], alignment]
+            for (count, type, alignment) in [
+                (cute.cosize(self.sQ_layout), self.dtype, sQ_alignment),
+                (cute.cosize(self.sKV_layout) * self.KV_stage, self.dtype, sKV_alignment),
+                (cute.cosize(self.sdO_layout), self.dtype, sdO_alignment),
             ]
         ]
 
@@ -979,8 +1209,8 @@ class FlashAttentionDSABackwardSm90:
 
         sLSE_struct = cute.struct.Align[cute.struct.MemRange[Float32, cute.round_up(self.tile_m, 64)], 128]
         sdPsum_struct = cute.struct.Align[cute.struct.MemRange[Float32, cute.round_up(self.tile_m, 64)], 128]
-        sValid_struct = cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, 16], 16]
-        sRank_struct = cute.struct.Align[cute.struct.MemRange[Int32, 4 * self.tile_n if self.conflict_rank else 4], 16]
+        sValid_struct = cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, 16 * self.KV_stage], 16]
+        sRank_struct = cute.struct.Align[cute.struct.MemRange[Int32, 2 * self.rank_stages * self.tile_n if self.conflict_rank else 4], 16]
         sCliTarget_struct = cute.struct.Align[cute.struct.MemRange[Float32, 4 * self.tile_n], 16]
         emit_cli_target = self.emit_cli_target
         conflict_rank = self.conflict_rank
@@ -1017,6 +1247,7 @@ class FlashAttentionDSABackwardSm90:
         mdQ: cute.Tensor,
         mdKV: cute.Tensor,
         mTopkIdxs: cute.Tensor,  # (batch, seqlen_q, topk_max) int32
+        mRankCodes: Optional[cute.Tensor],  # (batch, seqlen_q, topk_max) int32 or None
         mTopkLength: cute.Tensor,  # (batch, seqlen_q) int32, per-q valid KV count
         mCliTarget: Optional[cute.Tensor],
         cli_target_head_count: Int32,
@@ -1169,6 +1400,7 @@ class FlashAttentionDSABackwardSm90:
                         tma_tensor_dQ_64,
                         mdKV,
                         mTopkIdxs,
+                        mRankCodes,
                         mTopkLength,
                         mCliTarget,
                         cli_target_head_count,
@@ -1188,6 +1420,7 @@ class FlashAttentionDSABackwardSm90:
                         self.sQ_half_layout,
                         self.sQ_64_layout,
                         self.sQ_quarter_layout,
+                        self.sQ_192_layout,
                         self.sdO_chunk_layout,
                         self.sQ_chunk_layout,
                         self.r2s_tiled_copy_dKVatomic,
@@ -1225,6 +1458,7 @@ class FlashAttentionDSABackwardSm90:
         mdQ_64: cute.Tensor,
         mdKV: cute.Tensor,
         mTopkIdxs: cute.Tensor,  # (batch, seqlen_q, topK_max) int32
+        mRankCodes: Optional[cute.Tensor],
         mTopkLength: cute.Tensor,  # (batch, seqlen_q) int32, per-q valid KV count
         mCliTarget: Optional[cute.Tensor],
         cli_target_head_count: Int32,
@@ -1244,6 +1478,7 @@ class FlashAttentionDSABackwardSm90:
         sQ_half_layout: cute.ComposedLayout,
         sQ_64_layout: cute.ComposedLayout,
         sQ_quarter_layout: cute.ComposedLayout,
+        sQ_192_layout: cute.ComposedLayout,
         sdO_chunk_layout: cute.ComposedLayout,
         sQ_chunk_layout: cute.ComposedLayout,
         r2s_tiled_copy_dKVatomic: cute.TiledCopy,
@@ -1298,9 +1533,17 @@ class FlashAttentionDSABackwardSm90:
         cute.arch.sync_threads()
 
         sQ = storage.sQ.get_tensor(sQ_layout.outer, swizzle=sQ_layout.inner)
-        sKV = storage.sKV.get_tensor(sKV_layout.outer, swizzle=sKV_layout.inner)
-        sValid = storage.sValid.get_tensor(cute.make_layout((4, 4)))
-        sRank = storage.sRank.get_tensor(cute.make_layout((self.tile_n, 2, 2)))
+        if const_expr(self.KV_stage == 1):
+            sKV = storage.sKV.get_tensor(sKV_layout.outer, swizzle=sKV_layout.inner)
+            sValid = storage.sValid.get_tensor(cute.make_layout((4, 4)))
+        else:
+            kv_stage_elems = self.tile_n * self.tile_hdim
+            sKV = storage.sKV.get_tensor(
+                cute.make_layout((*sKV_layout.outer.shape, self.KV_stage), stride=(*sKV_layout.outer.stride, kv_stage_elems)),
+                swizzle=sKV_layout.inner,
+            )
+            sValid = storage.sValid.get_tensor(cute.make_layout((4, 4, self.KV_stage)))
+        sRank = storage.sRank.get_tensor(cute.make_layout((self.tile_n, self.rank_stages, 2)))
         sdO = storage.sdO.get_tensor(sdO_layout.outer, swizzle=sdO_layout.inner)
         sP = storage.sP.get_tensor(sPdS_layout.outer, swizzle=sPdS_layout.inner)
         sCliTarget = None
@@ -1313,14 +1556,24 @@ class FlashAttentionDSABackwardSm90:
         # sKV subviews for GEMM4 B operand:
         #   d=512: 128 + 128 + 128 + 128 = 512  (WG0: q0+q1, WG1: q2+q3)
         #   d=576: 128 + 128 + 128 + 192 = 576  (WG0: q0+q1, WG1: q2+q3_192)
-        sKV_q0 = storage.sKV.get_tensor(sKV_quarter_layout.outer, swizzle=sKV_quarter_layout.inner)
         q_elems_128 = self.tile_n * self.hdim_chunk_dq
-        sKV_q1 = cute.make_tensor(sKV_q0.iterator + 1 * q_elems_128, sKV_quarter_layout.outer)
-        sKV_q2 = cute.make_tensor(sKV_q0.iterator + 2 * q_elems_128, sKV_quarter_layout.outer)
-        sKV_q3_192 = cute.make_tensor(sKV_q0.iterator + 3 * q_elems_128, sKV_192_layout.outer)
-
-        # sV subview: sKV[0:tile_hdimv] = K[0:512] for GEMM2 (dP = dO @ V^T)
-        sV = storage.sKV.get_tensor(sV_layout.outer, swizzle=sV_layout.inner)
+        if const_expr(self.KV_stage == 1):
+            sKV_q0 = storage.sKV.get_tensor(sKV_quarter_layout.outer, swizzle=sKV_quarter_layout.inner)
+            sKV_q1 = cute.make_tensor(sKV_q0.iterator + 1 * q_elems_128, sKV_quarter_layout.outer)
+            sKV_q2 = cute.make_tensor(sKV_q0.iterator + 2 * q_elems_128, sKV_quarter_layout.outer)
+            sKV_q3_192 = cute.make_tensor(sKV_q0.iterator + 3 * q_elems_128, sKV_192_layout.outer)
+            # sV subview: sKV[0:tile_hdimv] = K[0:512] for GEMM2 (dP = dO @ V^T)
+            sV = storage.sKV.get_tensor(sV_layout.outer, swizzle=sV_layout.inner)
+        else:
+            kv_stage_elems = self.tile_n * self.tile_hdim
+            sKV_q_outer = cute.make_layout((*sKV_quarter_layout.outer.shape, self.KV_stage), stride=(*sKV_quarter_layout.outer.stride, kv_stage_elems))
+            sKV_192_outer = cute.make_layout((*sKV_192_layout.outer.shape, self.KV_stage), stride=(*sKV_192_layout.outer.stride, kv_stage_elems))
+            sV_outer = cute.make_layout((*sV_layout.outer.shape, self.KV_stage), stride=(*sV_layout.outer.stride, kv_stage_elems))
+            sKV_q0 = storage.sKV.get_tensor(sKV_q_outer, swizzle=sKV_quarter_layout.inner)
+            sKV_q1 = cute.make_tensor(sKV_q0.iterator + 1 * q_elems_128, sKV_q_outer)
+            sKV_q2 = cute.make_tensor(sKV_q0.iterator + 2 * q_elems_128, sKV_q_outer)
+            sKV_q3_192 = cute.make_tensor(sKV_q0.iterator + 3 * q_elems_128, sKV_192_outer)
+            sV = storage.sKV.get_tensor(sV_outer, swizzle=sV_layout.inner)
 
         # WG0 always writes dQ[0:256], WG1 writes dQ[256:tile_hdim]
         # sQ half views for epilogue TMA S2G (both WGs use 256-col halves)
@@ -1335,7 +1588,7 @@ class FlashAttentionDSABackwardSm90:
         sQ_q2 = cute.make_tensor(sQ_q0.iterator + self.tile_m * 256, sQ_quarter_layout.outer)
         sQ_q3 = cute.make_tensor(sQ_q0.iterator + self.tile_m * 384, sQ_quarter_layout.outer)
         # 192-col SMEM view for WG1 epilogue R2S of acc_dQ_3 (cols [384:576])
-        sQ_192_epi = cute.make_tensor(sQ_q0.iterator + self.tile_m * 384, sKV_192_layout.outer)
+        sQ_192_epi = cute.make_tensor(sQ_q0.iterator + self.tile_m * 384, sQ_192_layout.outer)
 
         TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
         if cutlass.const_expr(self.conflict_rank):
@@ -1355,6 +1608,7 @@ class FlashAttentionDSABackwardSm90:
                 mLSE,
                 mdPsum,
                 mTopkIdxs,
+                mRankCodes,
                 mTopkLength,
                 mCliTarget,
                 cli_target_head_count,
@@ -1385,10 +1639,7 @@ class FlashAttentionDSABackwardSm90:
                 head_offset,
                 relay_rank_offset,
                 TileSchedulerCls,
-                mdKV,
                 sRank,
-                num_waves,
-                padded_seqlen_kv,
             )
         else:
             cute.arch.setmaxregister_increase(self.num_mma_regs)
@@ -1452,78 +1703,6 @@ class FlashAttentionDSABackwardSm90:
         data_plane_elems = padded_seqlen_kv * self.padded_head_dim
         plane = mdKVaccum[None, plane_idx, batch_idx]
         return cute.recast_ptr(plane.iterator, dtype=self.mask_dtype) + data_plane_elems // self.mask_word_elements + word_offset
-
-    @cute.jit
-    def _stage_rank_codes(
-        self,
-        n_block: Int32,
-        wg_tidx: Int32,
-        mTopkIdxs_cur: cute.Tensor,
-        mdKVaccum: cute.Tensor,
-        sRank: cute.Tensor,
-        m_block: Int32,
-        head_idx: Int32,
-        batch_idx: Int32,
-        seqlen_kv: Int32,
-        num_waves: Int32,
-        padded_seqlen_kv: Int32,
-        num_valid_rows: Int32,
-        all_rows_active: Boolean,
-    ):
-        """Write one block's conflict-rank codes and KV rows to its sRank stage while the KV gather is in flight.
-
-        A query's rank among a KV row's selectors picks its plane, and its head tiles follow each other on that plane.
-        A code packs ``chain position``, a store bit, ``plane`` and a successor bit, which is set when a later writer
-        waits for this block's adds; inactive and invalid rows get zero. The rank words are immutable during this
-        kernel, so plain loads suffice.
-
-        With sorted rows the planes start unzeroed: each plane's first writer stores its row, unless the query selects
-        the row more than once. The relay-mask builder zeroes such rows on every plane, and those writers add.
-        """
-        if wg_tidx < self.tile_n:
-            kv_row = Int32(-1)
-            if wg_tidx < num_valid_rows or all_rows_active:
-                kv_row = mTopkIdxs_cur[n_block * self.tile_n + wg_tidx]
-            row_is_valid = kv_row >= 0 and kv_row < seqlen_kv
-            row = Int32(0)
-            if row_is_valid:
-                row = kv_row
-            tail = _rank_tail_ptr(mdKVaccum[None, row % _RANK_BITMAP_WORDS, batch_idx], padded_seqlen_kv, self.padded_head_dim)
-            wave_idx = m_block // self.q_wave_ctas
-            bitmap_ptr = _rank_bitmap_ptr(tail, wave_idx, row, padded_seqlen_kv)
-            earlier = Int32(cute.arch.load(_rank_count_ptr(tail, wave_idx, row, num_waves, padded_seqlen_kv), Uint32))
-            total = Int32(cute.arch.load(_rank_count_ptr(tail, num_waves, row, num_waves, padded_seqlen_kv), Uint32))
-            ordinal = m_block % self.q_wave_ctas
-            rank = earlier
-            for word in cutlass.range_constexpr(_RANK_BITMAP_WORDS):
-                bits = cute.arch.load(bitmap_ptr + word, Uint32)
-                lower = Uint32(0)
-                if ordinal >= Int32((word + 1) * 32):
-                    lower = bits
-                elif ordinal > Int32(word * 32):
-                    lower = bits & ((Uint32(1) << Uint32(ordinal - Int32(word * 32))) - Uint32(1))
-                rank += Int32(cute.arch.popc(lower))
-            # A query's head tiles share its plane and follow each other in the chain, so their adds to a dKV line
-            # arrive close together and combine in L2.
-            plane = rank & (SM90_CONFLICT_RANK_PLANES - 1)
-            chain = (rank >> _RANK_PLANE_BITS) * self.qhead_tiles + head_idx
-            has_successor = head_idx + Int32(1) < Int32(self.qhead_tiles) or rank + SM90_CONFLICT_RANK_PLANES < total
-            code = Int32(0)
-            if row_is_valid:
-                code = (chain << _RANK_CHAIN_SHIFT) | (plane << 1)
-                if cutlass.const_expr(self.first_writer_stores):
-                    if chain == 0:
-                        slot = n_block * self.tile_n + wg_tidx
-                        repeated = self._row_continues(mTopkIdxs_cur, slot, kv_row)
-                        if slot + 1 < mTopkIdxs_cur.shape[0]:
-                            repeated = repeated or mTopkIdxs_cur[slot + 1] == kv_row
-                        if not repeated:
-                            code = code | (Int32(1) << _RANK_STORE_BIT)
-                if has_successor:
-                    if not self._row_continues(mTopkIdxs_cur, n_block * self.tile_n + wg_tidx, kv_row):
-                        code = code | Int32(1)
-            sRank[wg_tidx, n_block % 2, 0] = code
-            sRank[wg_tidx, n_block % 2, 1] = kv_row
 
     @cute.jit
     def acquire_dkv_relay(
@@ -1599,8 +1778,8 @@ class FlashAttentionDSABackwardSm90:
         if cutlass.const_expr(release_phase is not None):
             _partial_cta_sync(int(NamedBarrierBwd.DKVRelay), self.num_threads_per_warp_group)
         if wg_tidx < self.tile_n:
-            code = sRank[wg_tidx, n_block % 2, 0]
-            kv_row = sRank[wg_tidx, n_block % 2, 1]
+            code = sRank[wg_tidx, n_block % self.rank_stages, 0]
+            kv_row = sRank[wg_tidx, n_block % self.rank_stages, 1]
             plane = (code >> Int32(1)) & (SM90_CONFLICT_RANK_PLANES - 1)
             chain_position = code >> _RANK_CHAIN_SHIFT
             tail = _rank_tail_ptr(mdKVaccum[None, plane, batch_idx], padded_seqlen_kv, self.padded_head_dim)
@@ -1692,6 +1871,7 @@ class FlashAttentionDSABackwardSm90:
         mLSE: cute.Tensor,
         mdPsum: cute.Tensor,
         mTopkIdxs: cute.Tensor,  # (batch, seqlen_q, topk_max) int32
+        mRankCodes: Optional[cute.Tensor],
         mTopkLength: cute.Tensor,  # (batch, seqlen_q) int32, per-q valid KV count
         mCliTarget: Optional[cute.Tensor],
         cli_target_head_count: Int32,
@@ -1722,12 +1902,9 @@ class FlashAttentionDSABackwardSm90:
         head_offset: Int32,
         relay_rank_offset: Int32,
         TileSchedulerCls: Callable,
-        mdKVaccum: cute.Tensor,
         sRank: cute.Tensor,
-        num_waves: Int32,
-        padded_seqlen_kv: Int32,
     ):
-        """WG0 mainloop: identical to V3.1 — dQ[0:256] = 128+128, no 576-specific logic."""
+        """WG0 mainloop: dQ[0:256] = 128+128 (RS for M64, SS for M32)."""
         wg_tidx = tidx % self.num_threads_per_warp_group  # 0..127
 
         # Partition fragments for SdP GEMMs (WG0 uses full tidx range 0..127)
@@ -1745,12 +1922,17 @@ class FlashAttentionDSABackwardSm90:
         # GEMM2: dP = dO @ V^T (SS), K dim = tile_hdimv (512)
         tdPrdO, tdPrV = mma_partition_fragment_AB(wg_mma_SdP, sdO, sV, self.SdP_swapAB)
 
-        # GEMM4_WG0: 2 quarter GEMMs — dQ[0:128] and dQ[128:256] (RS, both 128-col)
+        # GEMM4_WG0: 2 quarter GEMMs — dQ[0:128] and dQ[128:256] (RS when !dQ_swapAB, SS when dQ_swapAB)
         wg_mma_dQ = tiled_mma_dQ_wg0.get_slice(wg_tidx)
         sKVt_q0 = transpose_view(sKV_q0)
         sKVt_q1 = transpose_view(sKV_q1)
-        _, tdQrKVt_q0 = mma_partition_fragment_AB(wg_mma_dQ, None, sKVt_q0, self.dQ_swapAB)
-        _, tdQrKVt_q1 = mma_partition_fragment_AB(wg_mma_dQ, None, sKVt_q1, self.dQ_swapAB)
+        if const_expr(not self.dQ_swapAB):
+            tdQrsdS_wg0 = None
+            _, tdQrKVt_q0 = mma_partition_fragment_AB(wg_mma_dQ, None, sKVt_q0, False)
+            _, tdQrKVt_q1 = mma_partition_fragment_AB(wg_mma_dQ, None, sKVt_q1, False)
+        else:
+            tdQrsdS_wg0, tdQrKVt_q0 = mma_partition_fragment_AB(wg_mma_dQ, sdS, sKVt_q0, True)
+            _, tdQrKVt_q1 = mma_partition_fragment_AB(wg_mma_dQ, None, sKVt_q1, True)
 
         # P/dS R2S copy atom
         smem_copy_atom_PdS = get_smem_store_atom(self.arch, self.dtype, transpose=self.SdP_swapAB)
@@ -1774,8 +1956,8 @@ class FlashAttentionDSABackwardSm90:
         tLSEsLSE = make_acc_tensor_mn_view(thr_mma_SdP.partition_C(sLSE_mma))[LSEslice]
         tLSEsdPsum = make_acc_tensor_mn_view(thr_mma_SdP.partition_C(sdPsum_mma))[LSEslice]
 
-        # acc_dQ for WG0 — G4_half_0: (64,128), G4_half_1: (64,192)
-        dQ_shape_quarter = (self.tile_m, self.hdim_chunk_dq)
+        # acc_dQ for WG0 — G4_half_0: (tile_m,128), G4_half_1: (tile_m,128) (transposed when dQ_swapAB)
+        dQ_shape_quarter = (self.tile_m, self.hdim_chunk_dq) if const_expr(not self.dQ_swapAB) else (self.hdim_chunk_dq, self.tile_m)
         acc_dQ_0 = cute.make_rmem_tensor(
             tiled_mma_dQ_wg0.partition_shape_C(dQ_shape_quarter),
             Float32,
@@ -1801,18 +1983,36 @@ class FlashAttentionDSABackwardSm90:
             tdPrV,
             swap_AB=self.SdP_swapAB,
         )
-        mma_dsk_fn_0 = partial(
-            gemm_w_idx,
-            tiled_mma_dQ_wg0,
-            acc_dQ_0,
-            tCrB=tdQrKVt_q0,
-        )
-        mma_dsk_fn_1 = partial(
-            gemm_w_idx,
-            tiled_mma_dQ_wg0,
-            acc_dQ_1,
-            tCrB=tdQrKVt_q1,
-        )
+        if const_expr(not self.dQ_swapAB):
+            mma_dsk_fn_0 = partial(
+                gemm_w_idx,
+                tiled_mma_dQ_wg0,
+                acc_dQ_0,
+                tCrB=tdQrKVt_q0,
+            )
+            mma_dsk_fn_1 = partial(
+                gemm_w_idx,
+                tiled_mma_dQ_wg0,
+                acc_dQ_1,
+                tCrB=tdQrKVt_q1,
+            )
+        else:
+            mma_dsk_fn_0 = partial(
+                gemm_w_idx,
+                tiled_mma_dQ_wg0,
+                acc_dQ_0,
+                tdQrsdS_wg0,
+                tdQrKVt_q0,
+                swap_AB=True,
+            )
+            mma_dsk_fn_1 = partial(
+                gemm_w_idx,
+                tiled_mma_dQ_wg0,
+                acc_dQ_1,
+                tdQrsdS_wg0,
+                tdQrKVt_q1,
+                swap_AB=True,
+            )
 
         # cp.async for KV gather
         warp_idx_in_wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
@@ -1869,32 +2069,21 @@ class FlashAttentionDSABackwardSm90:
 
             mKV_cur = mKV[None, None, head_idx_kv, batch_idx]
             mTopkIdxs_cur = mTopkIdxs[batch_idx, seq_idx, None]
-            stage_rank_codes = None
-            if const_expr(self.conflict_rank):
-                stage_rank_codes = partial(
-                    self._stage_rank_codes,
-                    mTopkIdxs_cur=mTopkIdxs_cur,
-                    mdKVaccum=mdKVaccum,
-                    sRank=sRank,
-                    m_block=m_block,
-                    head_idx=head_idx,
-                    batch_idx=batch_idx,
-                    seqlen_kv=mKV_cur.shape[0],
-                    num_waves=num_waves,
-                    padded_seqlen_kv=padded_seqlen_kv,
-                )
+            mRankCodes_row_ptr = mRankCodes[batch_idx, seq_idx, None].iterator if const_expr(self.conflict_rank) else None
             gather_kv_fn = partial(
                 self._gather_kv_block,
                 wg_tidx=wg_tidx,
                 mKV_cur=mKV_cur,
                 mTopkIdxs_cur=mTopkIdxs_cur,
+                mRankCodes_row_ptr=mRankCodes_row_ptr,
+                head_idx=head_idx,
                 sKV=sKV,
                 sValid=sValid,
+                sRank=sRank,
                 async_copy_atom=async_copy_atom,
                 async_thr_copy=async_thr_copy,
                 idx_in_group=idx_in_group,
                 group_idx=group_idx,
-                stage_rank_codes=stage_rank_codes,
             )
 
             mQ_cur = mQ[None, None, head_idx_kv, seq_idx, batch_idx]
@@ -1921,6 +2110,8 @@ class FlashAttentionDSABackwardSm90:
                 # Gather the tail immediately after Q/dO TMA issue instead of after its wait.
                 # The cp.async copies overlap TMA and LSE/dPsum loads.
                 gather_kv_fn(n_block_max - 1, num_valid_rows=topk_tail_rows)
+                if const_expr(self.KV_stage == 2):
+                    cute.arch.cp_async_commit_group()
 
                 # All 128 threads load the query's head values. Rows beyond qhpkv
                 # are neutralized for the 64-row MMA tile.
@@ -2140,7 +2331,7 @@ class FlashAttentionDSABackwardSm90:
                 local_row = tScDKV_mn[r, 0][0] - row_parity + i
                 if cutlass.const_expr(self.conflict_rank):
                     # The gather stages the row with its rank code and uses -1 for inactive tail slots.
-                    global_kv_row = sRank[local_row, n_block % 2, 1]
+                    global_kv_row = sRank[local_row, n_block % self.rank_stages, 1]
                     pair_is_valid.append(global_kv_row >= 0 and global_kv_row < max_seqlen_kv)
                 else:
                     global_topk_row = n_block * self.tile_n + local_row
@@ -2152,7 +2343,7 @@ class FlashAttentionDSABackwardSm90:
                 row_base = cutlass.Int64(global_kv_row) * self.tile_hdim + chunk_idx * self.hdim_chunk
                 row_pointer = mdKVaccum_cur.iterator
                 if cutlass.const_expr(self.conflict_rank):
-                    code = sRank[local_row, n_block % 2, 0]
+                    code = sRank[local_row, n_block % self.rank_stages, 0]
                     row_pointer = mdKVaccum[None, (code >> Int32(1)) & (SM90_CONFLICT_RANK_PLANES - 1), batch_idx].iterator
                     if cutlass.const_expr(self.first_writer_stores):
                         is_store = (code >> _RANK_STORE_BIT) & Int32(1) == Int32(1)
@@ -2202,19 +2393,24 @@ class FlashAttentionDSABackwardSm90:
         wg_tidx: Int32,
         mKV_cur: cute.Tensor,  # (s_kv, headdim) gmem
         mTopkIdxs_cur: cute.Tensor,  # (topk,) gmem
+        mRankCodes_row_ptr: Optional[cute.Pointer],  # (topk,) precomputed conflict-rank codes or None
+        head_idx: Int32,
         sKV: cute.Tensor,  # (tile_n, headdim) swizzled smem
         sValid: cute.Tensor,  # four packed row-validity words
+        sRank: cute.Tensor,
         async_copy_atom: cute.CopyAtom,
         async_thr_copy: cute.TiledCopy,
         idx_in_group: Int32,
         group_idx: Int32,
         num_valid_rows: Int32,
         all_rows_active: Boolean = False,
-        stage_rank_codes: Optional[Callable] = None,
     ):
-        """Issue cp.async KV copies and write row validity (and conflict-rank codes); _wg0_one_n_block commits and waits."""
+        """Issue cp.async KV copies and stage row validity (and precomputed conflict-rank codes)."""
         NUM_GROUPS = const_expr(self.num_threads_per_warp_group // 8)  # 16
         ROWS_PER_GROUP = const_expr(self.tile_n // NUM_GROUPS)  # 4
+        sKV_stage = sKV if const_expr(self.KV_stage == 1) else sKV[None, None, n_block % self.KV_stage]
+        sValid_stage = sValid if const_expr(self.KV_stage == 1) else sValid[None, None, n_block % self.KV_stage]
+        rank_stage = n_block % self.rank_stages
         for r in cutlass.range_constexpr(ROWS_PER_GROUP):
             row = r * NUM_GROUPS + group_idx
             global_topk_row = n_block * self.tile_n + row
@@ -2222,13 +2418,16 @@ class FlashAttentionDSABackwardSm90:
             token_idx = Int32(-1)
             if row_is_active:
                 token_idx = mTopkIdxs_cur[global_topk_row]
+            if cutlass.const_expr(self.conflict_rank):
+                if idx_in_group == Int32(0):
+                    sRank[row, rank_stage, 1] = token_idx
             row_is_valid = row_is_active and token_idx >= 0 and token_idx < mKV_cur.shape[0]
             valid_bits = cutlass.Uint32(cute.arch.vote_ballot_sync(row_is_valid))
             self._copy_row(
                 mKV_cur,
                 token_idx,
                 row_is_valid,
-                sKV,
+                sKV_stage,
                 row,
                 idx_in_group,
                 async_copy_atom,
@@ -2239,9 +2438,28 @@ class FlashAttentionDSABackwardSm90:
                 valid_nibble = (valid_bits & cutlass.Uint32(1)) | ((valid_bits >> 7) & cutlass.Uint32(2))
                 valid_nibble = valid_nibble | ((valid_bits >> 14) & cutlass.Uint32(4))
                 valid_nibble = valid_nibble | ((valid_bits >> 21) & cutlass.Uint32(8))
-                sValid[wg_tidx // 32, r] = cutlass.Uint8(valid_nibble)
-        if const_expr(stage_rank_codes is not None):
-            stage_rank_codes(n_block=n_block, wg_tidx=wg_tidx, num_valid_rows=num_valid_rows, all_rows_active=all_rows_active)
+                sValid_stage[wg_tidx // 32, r] = cutlass.Uint8(valid_nibble)
+        if cutlass.const_expr(self.conflict_rank):
+            # Coalesced 64-thread load of precomputed rank codes runs while cp.async KV copies are in flight.
+            if wg_tidx < self.tile_n:
+                row_is_active = wg_tidx < num_valid_rows or all_rows_active
+                code = Int32(0)
+                if row_is_active:
+                    q_code = cute.arch.load(mRankCodes_row_ptr + (n_block * self.tile_n + wg_tidx), Int32)
+                    if cutlass.const_expr(self.qhead_tiles == 1):
+                        code = q_code
+                    elif q_code >= Int32(0):
+                        q_chain = q_code >> Int32(5)
+                        continues = (q_code >> Int32(4)) & Int32(1)
+                        store_h0 = (q_code >> _RANK_STORE_BIT) & Int32(1)
+                        plane = (q_code >> Int32(1)) & (SM90_CONFLICT_RANK_PLANES - 1)
+                        has_next_q = q_code & Int32(1)
+                        chain = q_chain * Int32(self.qhead_tiles) + head_idx
+                        has_succ = Int32(1) if head_idx + Int32(1) < Int32(self.qhead_tiles) else has_next_q
+                        has_succ = has_succ & (Int32(1) ^ continues)
+                        store_bit = store_h0 if head_idx == Int32(0) else Int32(0)
+                        code = (chain << _RANK_CHAIN_SHIFT) | (store_bit << _RANK_STORE_BIT) | (plane << Int32(1)) | has_succ
+                sRank[wg_tidx, rank_stage, 0] = code
 
     @cute.jit
     def _wg0_one_n_block(
@@ -2272,17 +2490,22 @@ class FlashAttentionDSABackwardSm90:
         gather: cutlass.Constexpr[bool] = True,
     ):
         """Gather if needed, wait for KV, then compute P/dS and WG0's dQ slices."""
-        if dQ_accumulate:
-            cute.arch.barrier(
-                barrier_id=int(NamedBarrierBwd.KV_empty),
-                number_of_threads=self.num_mma_threads,  # 256 = WG0(128) + WG1(128)
-            )
+        kv_stage = None if const_expr(self.KV_stage == 1) else (n_block % self.KV_stage)
+        sValid_stage = sValid if const_expr(self.KV_stage == 1) else sValid[None, None, kv_stage]
 
-        if const_expr(gather):
-            # cp.async scatter-gather KV → sKV (all 128 WG0 threads)
-            gather_kv_fn(n_block, num_valid_rows=num_valid_rows, all_rows_active=dQ_accumulate)
+        if const_expr(self.KV_stage == 1):
+            if dQ_accumulate:
+                cute.arch.barrier(
+                    barrier_id=int(NamedBarrierBwd.KV_empty),
+                    number_of_threads=self.num_mma_threads,  # 256 = WG0(128) + WG1(128)
+                )
 
-        cute.arch.cp_async_commit_group()
+            if const_expr(gather):
+                # cp.async scatter-gather KV → sKV (all 128 WG0 threads)
+                gather_kv_fn(n_block, num_valid_rows=num_valid_rows, all_rows_active=dQ_accumulate)
+
+            cute.arch.cp_async_commit_group()
+
         cute.arch.cp_async_wait_group(0)
         cute.arch.fence_view_async_shared()
         cute.arch.barrier(
@@ -2293,10 +2516,10 @@ class FlashAttentionDSABackwardSm90:
         smem_idx_PdS = 0
 
         # (1) GEMM1: S = Q @ KV^T
-        acc_S = mma_qkv_fn(B_idx=None, wg_wait=-1)
+        acc_S = mma_qkv_fn(B_idx=kv_stage, wg_wait=-1)
 
         # (2) GEMM2: dP = dO @ KV^T
-        acc_dP = mma_dov_fn(B_idx=None, wg_wait=1)
+        acc_dP = mma_dov_fn(B_idx=kv_stage, wg_wait=1)
 
         # (3) Softmax: P = exp2(S * scale_log2 - LSE)
         #
@@ -2309,7 +2532,7 @@ class FlashAttentionDSABackwardSm90:
         for r in cutlass.range_constexpr(cute.size(acc_S_mn, mode=[0])):
             for c in cutlass.range(cute.size(acc_S_mn, mode=[1]), unroll_full=True):
                 col = tScS_mn[r, c][COL]
-                row_is_valid = self._topk_row_is_valid(sValid, col)
+                row_is_valid = self._topk_row_is_valid(sValid_stage, col)
                 p = cute.math.exp2(acc_S_mn[r, c] * softmax_scale_log2 - tLSErLSE[r], fastmath=True)
                 acc_S_mn[r, c] = self._select_valid_probability(p, row_is_valid)
 
@@ -2378,38 +2601,77 @@ class FlashAttentionDSABackwardSm90:
         # Scale dS in f32 before the single conversion required by the 16-bit MMA operands.
         tdKVrdS_scaled = cvt_f16(make_acc_tensor_frgA_view(acc_dP), self.dtype)
 
-        # (6) Prepare register A operand for GEMM4 RS GEMMs
-        tdQrdS_scaled = cute.make_tensor(
-            tdKVrdS_scaled.iterator,
-            convert_layout_acc_frgA(acc_dP.layout),
-        )
+        if const_expr(not self.dQ_swapAB):
+            # (6) Prepare register A operand for GEMM4 RS GEMMs
+            tdQrdS_scaled = cute.make_tensor(
+                tdKVrdS_scaled.iterator,
+                convert_layout_acc_frgA(acc_dP.layout),
+            )
 
-        # (6.5) G4_half_0: dQ[0:128] += dS_scaled(reg) @ sKVt_q0 (RS, immediate)
-        # Fire before storing dS to shared mem — dS_scaled is still in registers, TC reads at issue time.
-        mma_dsk_fn_0(tCrA=tdQrdS_scaled, B_idx=None, zero_init=not dQ_accumulate, wg_wait=-1)
+            # (6.5) G4_half_0: dQ[0:128] += dS_scaled(reg) @ sKVt_q0 (RS, immediate)
+            # Fire before storing dS to shared mem — dS_scaled is still in registers, TC reads at issue time.
+            mma_dsk_fn_0(tCrA=tdQrdS_scaled, B_idx=None, zero_init=not dQ_accumulate, wg_wait=-1)
 
-        # (7) R2S dS_scaled -> sdS (after G4_half_0 issued, regs still valid)
-        # Wait for sdS consumed from previous iteration (PdS_stage==1)
-        if dQ_accumulate:
-            cute.arch.barrier(
-                barrier_id=int(NamedBarrierBwd.sdS_consumed),
+            # (7) R2S dS_scaled -> sdS (after G4_half_0 issued, regs still valid)
+            # Wait for sdS consumed from previous iteration (PdS_stage==1)
+            if dQ_accumulate:
+                cute.arch.barrier(
+                    barrier_id=int(NamedBarrierBwd.sdS_consumed),
+                    number_of_threads=self.num_mma_threads,
+                )
+            tdSrdS = smem_thr_copy_PdS.retile(tdKVrdS_scaled)
+            cute.copy(smem_thr_copy_PdS, tdSrdS, tdSsdS[None, None, None, smem_idx_PdS])
+            cute.arch.fence_view_async_shared()
+            cute.arch.barrier_arrive(
+                barrier_id=int(NamedBarrierBwd.sdS_ready),
                 number_of_threads=self.num_mma_threads,
             )
-        tdSrdS = smem_thr_copy_PdS.retile(tdKVrdS_scaled)
-        cute.copy(smem_thr_copy_PdS, tdSrdS, tdSsdS[None, None, None, smem_idx_PdS])
-        cute.arch.fence_view_async_shared()
-        cute.arch.barrier_arrive(
-            barrier_id=int(NamedBarrierBwd.sdS_ready),
-            number_of_threads=self.num_mma_threads,
-        )
 
-        # (8) G4_half_1: dQ[128:320] += dS_scaled(reg) @ sKVt_q1_192 (RS, 192-col)
-        # Wait for WG1 to signal TC queue has room (after wg_wait(2) on C0)
-        cute.arch.barrier(
-            barrier_id=int(NamedBarrierBwd.G4_half_ready),
-            number_of_threads=self.num_mma_threads,
-        )
-        mma_dsk_fn_1(tCrA=tdQrdS_scaled, B_idx=None, zero_init=not dQ_accumulate, wg_wait=-1)
+            # (8) G4_half_1: dQ[128:256] += dS_scaled(reg) @ sKVt_q1 (RS)
+            # Wait for WG1 to signal TC queue has room (after wg_wait(2) on C0)
+            cute.arch.barrier(
+                barrier_id=int(NamedBarrierBwd.G4_half_ready),
+                number_of_threads=self.num_mma_threads,
+            )
+            mma_dsk_fn_1(tCrA=tdQrdS_scaled, B_idx=None, zero_init=not dQ_accumulate, wg_wait=-1)
+        else:
+            # (6) R2S dS_scaled -> sdS first so both WG0 and WG1 can run SS GEMM4 (K^T @ dS^T).
+            if dQ_accumulate:
+                cute.arch.barrier(
+                    barrier_id=int(NamedBarrierBwd.sdS_consumed),
+                    number_of_threads=self.num_mma_threads,
+                )
+            tdSrdS = smem_thr_copy_PdS.retile(tdKVrdS_scaled)
+            cute.copy(smem_thr_copy_PdS, tdSrdS, tdSsdS[None, None, None, smem_idx_PdS])
+            cute.arch.fence_view_async_shared()
+            cute.arch.barrier_arrive(
+                barrier_id=int(NamedBarrierBwd.sdS_ready),
+                number_of_threads=self.num_mma_threads,
+            )
+            # Ensure all 4 WG0 warps' sdS stores are visible before WG0's SS GEMM4 reads sdS.
+            cute.arch.barrier(
+                barrier_id=int(NamedBarrierBwd.WG0_producer_sync),
+                number_of_threads=self.num_threads_per_warp_group,
+            )
+
+            # (7) G4_half_0: dQ[0:128]^T += sKVt_q0 @ sdS^T (SS)
+            mma_dsk_fn_0(A_idx=smem_idx_PdS, B_idx=kv_stage, zero_init=not dQ_accumulate, wg_wait=-1)
+
+            if const_expr(self.KV_stage == 2):
+                # Prefetch n_block - 1 into the alternate sKV stage while G4_half_0 runs
+                # and WG0 waits for G4_half_ready. For dQ_accumulate=True, barrier(sdS_consumed)
+                # above already guarantees WG1 finished G4_half_3 on stage (n_block + 1) % 2 ==
+                # (n_block - 1) % 2, and WG0 finished its own reads at wait_group(0) of n_block + 1.
+                if n_block > Int32(0):
+                    gather_kv_fn(n_block - Int32(1), num_valid_rows=self.tile_n, all_rows_active=Boolean(True))
+                    cute.arch.cp_async_commit_group()
+
+            # (8) G4_half_1: dQ[128:256]^T += sKVt_q1 @ sdS^T (SS)
+            cute.arch.barrier(
+                barrier_id=int(NamedBarrierBwd.G4_half_ready),
+                number_of_threads=self.num_mma_threads,
+            )
+            mma_dsk_fn_1(A_idx=smem_idx_PdS, B_idx=kv_stage, zero_init=not dQ_accumulate, wg_wait=-1)
 
         # (9) Wait G4_half_0 + G4_half_1 done. WG0's KV usage is complete.
         # WG0 does NOT explicitly arrive KV_empty — the next iteration's
@@ -2483,12 +2745,12 @@ class FlashAttentionDSABackwardSm90:
         # G4_half_3: partition with 192-col tiled_mma (or 128-col for d=512, same layout)
         tdQrsdS_192, tdQrKVt_q3_192 = mma_partition_fragment_AB(wg_mma_dQ_192, sdS, sKVt_q3_192, self.dQ_swapAB)
 
-        dQ_shape_quarter = (self.tile_m, self.hdim_chunk_dq)
+        dQ_shape_quarter = (self.tile_m, self.hdim_chunk_dq) if const_expr(not self.dQ_swapAB) else (self.hdim_chunk_dq, self.tile_m)
         acc_dQ_2 = cute.make_rmem_tensor(
             tiled_mma_dQ_wg1.partition_shape_C(dQ_shape_quarter),
             Float32,
         )
-        dQ_shape_wg1_1 = (self.tile_m, self.hdim_chunk_dq_wg1_1)
+        dQ_shape_wg1_1 = (self.tile_m, self.hdim_chunk_dq_wg1_1) if const_expr(not self.dQ_swapAB) else (self.hdim_chunk_dq_wg1_1, self.tile_m)
         acc_dQ_3 = cute.make_rmem_tensor(
             tiled_mma_dQ_wg1_192.partition_shape_C(dQ_shape_wg1_1),
             Float32,
@@ -2582,8 +2844,8 @@ class FlashAttentionDSABackwardSm90:
                 # AtomicAdd(C2) → C4(s0) → wg_wait(2) → KV_empty → AtomicAdd(C3) →
                 # C5(s1) → wg_wait(2) → AtomicAdd(C4) → C6(s0) → wg_wait(2) →
                 # AtomicAdd(C5) → C7(s1) → wg_wait(2) → AtomicAdd(C6) →
-                # C8(s0, GEMM5 only) → wg_wait(0) → sP_consumed + sdS_consumed →
-                # AtomicAdd(C7) → AtomicAdd(C8)
+                # C8(s0, GEMM5 only) → wg_wait(1) → sP_consumed → AtomicAdd(C7) →
+                # wg_wait(0) → sdS_consumed → AtomicAdd(C8)
                 # --- Wait sP_ready ---
                 cute.arch.barrier(
                     barrier_id=int(NamedBarrierBwd.sP_ready),
@@ -2670,9 +2932,10 @@ class FlashAttentionDSABackwardSm90:
                 warpgroup.wait_group(2)
 
                 # G4_half_2: dQ[320:448] += sdS @ sKVt_q2 (SS, fills TC gap)
+                kv_stage = None if const_expr(self.KV_stage == 1) else (n_block % self.KV_stage)
                 mma_dQ_wg1_fn_2(
                     A_idx=smem_idx_PdS,
-                    B_idx=None,
+                    B_idx=kv_stage,
                     zero_init=first_iter,
                     wg_wait=-1,
                 )
@@ -2709,7 +2972,7 @@ class FlashAttentionDSABackwardSm90:
                 # G4_half_3: dQ[384:576] += sdS @ sKVt_q3_192 (SS, 192-col for d=576)
                 mma_dQ_wg1_fn_3(
                     A_idx=smem_idx_PdS,
-                    B_idx=None,
+                    B_idx=kv_stage,
                     zero_init=first_iter,
                     wg_wait=-1,
                 )
@@ -2743,11 +3006,13 @@ class FlashAttentionDSABackwardSm90:
                 # --- wg_wait(2): c3 + G4_half_3 done ---
                 warpgroup.wait_group(2)
 
-                # WG1 done reading sKV (G4_half_3 was last sKV user) — arrive KV_empty
-                cute.arch.barrier_arrive(
-                    barrier_id=int(NamedBarrierBwd.KV_empty),
-                    number_of_threads=self.num_mma_threads,  # 256
-                )
+                # WG1 done reading sKV (G4_half_3 was last sKV user) — arrive KV_empty.
+                # For KV_stage=2, WG0's barrier(sdS_consumed) orders reuse of the alternate sKV stage.
+                if const_expr(self.KV_stage == 1):
+                    cute.arch.barrier_arrive(
+                        barrier_id=int(NamedBarrierBwd.KV_empty),
+                        number_of_threads=self.num_mma_threads,  # 256
+                    )
 
                 # AtomicAdd C3 (s1)
                 self._rank_phase_boundary(mdKVaccum, n_block, batch_idx, wg_tidx, sRank, num_waves, padded_seqlen_kv, 3)
@@ -2858,19 +3123,16 @@ class FlashAttentionDSABackwardSm90:
                     sQ_c8 = cute.make_tensor(sQ.iterator + 8 * chunk_elems, sQ_chunk_layout.outer)
                     _, tdKVrQt_c8 = mma_partition_fragment_AB(wg_mma_dKV, None, transpose_view(sQ_c8), self.dKV_swapAB)
 
-                    gemm_w_idx(tiled_mma_dKV, acc_dKV_s0, tdKVrdSt, tdKVrQt_c8, A_idx=smem_idx_PdS, zero_init=True, wg_wait=0, swap_AB=self.dKV_swapAB)
+                    # Wait for c7 (2 groups) while keeping c8 (1 group) in flight during scatter(c7).
+                    gemm_w_idx(tiled_mma_dKV, acc_dKV_s0, tdKVrdSt, tdKVrQt_c8, A_idx=smem_idx_PdS, zero_init=True, wg_wait=1, swap_AB=self.dKV_swapAB)
 
-                    # Release sP/sdS
+                    # Release sP early (c8 only reads sdS and sQ).
                     cute.arch.barrier_arrive(
                         barrier_id=int(NamedBarrierBwd.sP_consumed),
                         number_of_threads=self.num_mma_threads,
                     )
-                    cute.arch.barrier_arrive(
-                        barrier_id=int(NamedBarrierBwd.sdS_consumed),
-                        number_of_threads=self.num_mma_threads,
-                    )
 
-                    # AtomicAdd C7 (s1) + C8 (s0)
+                    # AtomicAdd C7 (s1) overlapped with c8 WGMMA
                     self._rank_phase_boundary(mdKVaccum, n_block, batch_idx, wg_tidx, sRank, num_waves, padded_seqlen_kv, 7)
                     self.scatter_dkv_atomic(
                         acc_dKV_s1,
@@ -2885,6 +3147,13 @@ class FlashAttentionDSABackwardSm90:
                         max_seqlen_kv,
                         thr_mma_dKV,
                         tidx,
+                    )
+
+                    # Drain c8 and release sdS before AtomicAdd C8 (s0)
+                    warpgroup.wait_group(0)
+                    cute.arch.barrier_arrive(
+                        barrier_id=int(NamedBarrierBwd.sdS_consumed),
+                        number_of_threads=self.num_mma_threads,
                     )
                     self._rank_phase_boundary(mdKVaccum, n_block, batch_idx, wg_tidx, sRank, num_waves, padded_seqlen_kv, 8)
                     self.scatter_dkv_atomic(
@@ -3166,6 +3435,8 @@ class _FlashAttentionDSABackwardPostprocessSm90:
         assert hdim_chunk % 16 == 0, "hdim_chunk must be a multiple of 16"
         assert num_threads == hdim_chunk, "num_threads must equal hdim_chunk so each thread handles one fake-col"
 
+    _CONFLICT_ROWS_PER_BLOCK = 8
+
     @cute.jit
     def __call__(
         self,
@@ -3180,15 +3451,17 @@ class _FlashAttentionDSABackwardPostprocessSm90:
         num_head_kv = mdKV.shape[2]
         num_batch = mdKVaccum.shape[0]
         if cutlass.const_expr(self.conflict_rank):
-            num_blocks = seqlen_k
+            num_blocks = cute.ceil_div(seqlen_k, self._CONFLICT_ROWS_PER_BLOCK)
+            block_dims = [32, self._CONFLICT_ROWS_PER_BLOCK, 1]
             smem_bytes = 0
         else:
             num_blocks = cute.ceil_div(mdKV.shape[1], self.tile_n) * self.N_hdim_chunks
+            block_dims = [self.num_threads, 1, 1]
             smem_bytes = self.tile_n * self.hdim_chunk * (self.dtype.width // 8)
 
         self.kernel(mdKVaccum, mdKV, seqlen_k, num_waves, padded_seqlen_kv).launch(
             grid=[num_blocks, num_head_kv, num_batch],
-            block=[self.num_threads, 1, 1],
+            block=block_dims,
             smem=smem_bytes,
             stream=stream,
         )
@@ -3203,35 +3476,82 @@ class _FlashAttentionDSABackwardPostprocessSm90:
         padded_seqlen_kv: cutlass.Int32,
     ):
         """Sum relay shards in index order, convert, and store one output tile."""
-        tidx, _, _ = cute.arch.thread_idx()
+        tidx, warp_y, _ = cute.arch.thread_idx()
         m_block = cute.arch.block_idx()[0]
         head_idx = cute.arch.block_idx()[1]
         batch_idx = cute.arch.block_idx()[2]
 
         mdKV_cur = mdKV[batch_idx, None, head_idx, None]
-        nt = tidx // 16
-        rank = (tidx % 16) // 4
-        k = tidx % 4
-        real_col = nt * 16 + rank * 2 + (k // 2) * 8 + (k % 2)
 
         if cutlass.const_expr(self.conflict_rank):
-            # All chunks of a row share the count. Rank r writes plane r % planes,
-            # so only the prefix reached by this row's selectors is initialized.
-            kv_row = m_block
-            tail = _rank_tail_ptr(mdKVaccum[batch_idx, kv_row % _RANK_BITMAP_WORDS, None], padded_seqlen_kv, self.head_dim_rounded)
-            planes_reached = Int32(cute.arch.load(_rank_count_ptr(tail, num_waves, kv_row, num_waves, padded_seqlen_kv), Uint32))
-            fake_base = cutlass.Int64(kv_row) * self.head_dim_rounded + tidx
-            acc = cute.make_rmem_tensor((self.N_hdim_chunks,), Float32)
-            acc.fill(0.0)
-            for plane in cutlass.range_constexpr(self.num_dkv_shards):
-                if Int32(plane) < planes_reached:
-                    for chunk in cutlass.range_constexpr(self.N_hdim_chunks):
-                        acc[chunk] += mdKVaccum[batch_idx, plane, fake_base + chunk * self.hdim_chunk]
-            # The permutation stays within each group of 16 columns, so a warp
-            # still writes a contiguous span without a shared-memory exchange.
-            for chunk in cutlass.range_constexpr(self.N_hdim_chunks):
-                mdKV_cur[cutlass.Int64(kv_row), chunk * self.hdim_chunk + real_col] = self.dtype(acc[chunk])
+            # One warp per KV row: outer plane loop issues all 128-col panels of each
+            # reached plane concurrently with 128-bit streaming loads for high MLP, then
+            # unpermutes each 16-col N-tile via one offset-1 butterfly shuffle and stores
+            # 4 contiguous logical cols per lane.
+            kv_row = m_block * Int32(self._CONFLICT_ROWS_PER_BLOCK) + warp_y
+            if kv_row < seqlen_k:
+                tail = _rank_tail_ptr(mdKVaccum[batch_idx, kv_row % _RANK_BITMAP_WORDS, None], padded_seqlen_kv, self.head_dim_rounded)
+                planes_reached = Int32(cute.arch.load(_rank_count_ptr(tail, num_waves, kv_row, num_waves, padded_seqlen_kv), Uint32))
+                row_base = Int64(kv_row) * Int64(self.head_dim_rounded)
+                out_row = mdKV_cur[kv_row, None]
+                nt = tidx // Int32(4)
+                rank = tidx % Int32(4)
+                even = (rank % Int32(2)) == Int32(0)
+                real_col_base = nt * Int32(16) + (rank // Int32(2)) * Int32(4) + (rank % Int32(2)) * Int32(8)
+                full_panels = self.head_dim // 128
+                has_tail_64 = (self.head_dim % 128) == 64
+                num_panels = full_panels + (1 if has_tail_64 else 0)
+                acc = cute.make_rmem_tensor((num_panels, 4), Float32)
+                acc.fill(0.0)
+                lane_base = row_base + Int64(tidx * Int32(4))
+                for plane in cutlass.range_constexpr(self.num_dkv_shards):
+                    if Int32(plane) < planes_reached:
+                        plane_ptr = mdKVaccum[batch_idx, plane, None].iterator + lane_base
+                        for panel in cutlass.range_constexpr(full_panels):
+                            v0, v1, v2, v3 = _load_f32x4(plane_ptr + Int64(panel * 128))
+                            acc[panel, 0] = acc[panel, 0] + v0
+                            acc[panel, 1] = acc[panel, 1] + v1
+                            acc[panel, 2] = acc[panel, 2] + v2
+                            acc[panel, 3] = acc[panel, 3] + v3
+                        if cutlass.const_expr(has_tail_64):
+                            if tidx < Int32(16):
+                                v0, v1, v2, v3 = _load_f32x4(plane_ptr + Int64(full_panels * 128))
+                                acc[full_panels, 0] = acc[full_panels, 0] + v0
+                                acc[full_panels, 1] = acc[full_panels, 1] + v1
+                                acc[full_panels, 2] = acc[full_panels, 2] + v2
+                                acc[full_panels, 3] = acc[full_panels, 3] + v3
+                for panel in cutlass.range_constexpr(full_panels):
+                    a0 = acc[panel, 0]
+                    a1 = acc[panel, 1]
+                    a2 = acc[panel, 2]
+                    a3 = acc[panel, 3]
+                    s0 = cute.arch.shuffle_sync_bfly(a2 if even else a0, offset=1)
+                    s1 = cute.arch.shuffle_sync_bfly(a3 if even else a1, offset=1)
+                    quad = cute.make_rmem_tensor((4,), Float32)
+                    quad[0] = a0 if even else s0
+                    quad[1] = a1 if even else s1
+                    quad[2] = s0 if even else a2
+                    quad[3] = s1 if even else a3
+                    store_dkv_quad(out_row, Int32(panel * 128) + real_col_base, quad)
+                if cutlass.const_expr(has_tail_64):
+                    a0 = acc[full_panels, 0]
+                    a1 = acc[full_panels, 1]
+                    a2 = acc[full_panels, 2]
+                    a3 = acc[full_panels, 3]
+                    s0 = cute.arch.shuffle_sync_bfly(a2 if even else a0, offset=1)
+                    s1 = cute.arch.shuffle_sync_bfly(a3 if even else a1, offset=1)
+                    if tidx < Int32(16):
+                        quad = cute.make_rmem_tensor((4,), Float32)
+                        quad[0] = a0 if even else s0
+                        quad[1] = a1 if even else s1
+                        quad[2] = s0 if even else a2
+                        quad[3] = s1 if even else a3
+                        store_dkv_quad(out_row, Int32(full_panels * 128) + real_col_base, quad)
         else:
+            nt = tidx // 16
+            rank = (tidx % 16) // 4
+            k = tidx % 4
+            real_col = nt * 16 + rank * 2 + (k // 2) * 8 + (k % 2)
             n_block = m_block // self.N_hdim_chunks
             chunk_k = m_block % self.N_hdim_chunks
             layout = cute.make_layout((self.tile_n, self.hdim_chunk), stride=(self.hdim_chunk, 1))
