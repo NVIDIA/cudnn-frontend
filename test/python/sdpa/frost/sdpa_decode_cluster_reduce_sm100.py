@@ -957,6 +957,12 @@ def _fp8_graph(runner, order, knobs):
         attn_scale=1.0 / math.sqrt(runner.d),
         generate_stats=runner.stats,
     )
+    if runner.causal:
+        align = cudnn.diagonal_alignment.BOTTOM_RIGHT if runner.causal is True else cudnn.diagonal_alignment.TOP_LEFT
+        kw.update(diagonal_alignment=align, diagonal_band_right_bound=0)
+    if runner.window_left is not None:
+        # The graph's left bound counts the diagonal's own key: keys [q - W, q] are W + 1 of them.
+        kw["diagonal_band_left_bound"] = runner.window_left + 1
     pack = {q: t["q"], k: t["k"], v: t["v"]}
     if runner.kv_lens:
         kw.update(use_padding_mask=True, seq_len_q=sq, seq_len_kv=sk)
@@ -1016,6 +1022,18 @@ FP8_CELLS = {
     # A launch past the small-launch bound (contract.d128_tile): 24 rows on the 32-column unit, 80 rows on 32-column token units.
     "q3-h8x1-s8-page16-tile32": dict(s_q=3, heads=(8, 1), split=8, page=16, tile_m=32, declared=8192, lens=(8192, 4000, 1, 0, 2047)),
     "q10-h8x1-s2-page16-tile32-token-units": dict(s_q=10, heads=(8, 1), split=2, page=16, tile_m=32, declared=8192, lens=(8192, 4000, 1, 0, 2047)),
+    # The 64-row body: 40 rows of a G = 8 group; 64 rows of a 96-wide V over sixteen chunks (owners past d_v receive nothing);
+    # 48 rows of a G = 12 group over pages of 64.
+    "q5-h8x1-s4-page16-tile64": dict(s_q=5, heads=(8, 1), split=4, page=16, tile_m=64, declared=8192, lens=(8192, 4000, 1, 0, 2047)),
+    "dv96-q8-h8x1-s16-page16-tile64": dict(d_v=96, s_q=8, heads=(8, 1), split=16, page=16, tile_m=64, declared=8192, lens=(8192, 2047, 1, 0)),
+    "q4-h48x4-s8-page64-tile64": dict(s_q=4, heads=(48, 4), split=8, page=64, tile_m=64, declared=8192, lens=(8192, 777, 2047)),
+    # A bottom-right window on the 64-row body: the chunks split the window's keys, a short sequence sits inside it.
+    "q4-h16x1-s2-page16-tile64-window": dict(
+        s_q=4, heads=(16, 1), split=2, page=16, tile_m=64, causal=True, window_left=1023, declared=8192, lens=(8192, 4000, 700, 1, 0)
+    ),
+    "q5-h8x1-s16-page16-tile64-window": dict(
+        s_q=5, heads=(8, 1), split=16, page=16, tile_m=64, causal=True, window_left=4095, declared=8192, lens=(8192, 5000, 2047, 1)
+    ),
 }
 # The parts the FP8 swap-AB tile's in-launch reduction is verified on.
 FP8_CCS = ((10, 0), (10, 3), (10, 7))
@@ -1055,22 +1073,23 @@ def test_fp8_byte_identity_element_budget():
     assert compared >= 1_000_000
 
 
-@pytest.mark.parametrize("split", [2, 8])
-def test_fp8_batch_invariance_and_replay(split):
+@pytest.mark.parametrize("split,s_q,tile_m", [(2, 1, 16), (8, 1, 16), (4, 5, 64), (16, 8, 64)], ids=["s2", "s8", "body64-s4", "body64-s16"])
+def test_fp8_batch_invariance_and_replay(split, s_q, tile_m):
     """In the in-launch form, a sequence alone, among 8 and among 64, reordered and duplicated keeps its O and Stats bytes,
-    and eight fresh-workspace launches of one batch store the same bytes."""
+    and eight fresh-workspace launches of one batch store the same bytes (the sixteen-column tile and the 64-row body; at sixteen
+    chunks a batch of 64 needs more clusters than one wave holds)."""
     _device(FP8_CCS)
     lens = [2048, 1000, 0, 129, 1536, 64, 2047, 1]
-    runner = Fp8Runner(d=128, heads=(8, 1), page=16, lens=lens, seed=453)
-    target = _fp8_run(runner, [0], split, True)
+    runner = Fp8Runner(d=128, s_q=s_q, heads=(8, 1), page=16, lens=lens, seed=453)
+    target = _fp8_run(runner, [0], split, True, tile_m)
     orders = ([0, 1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1, 0], [3, 0, 0, 5], [1, 4] * 16 + [0] + [6, 2] * 15 + [0])
     for order in orders:
-        actual = _fp8_run(runner, order, split, True)
+        actual = _fp8_run(runner, order, split, True, tile_m)
         for row, sequence in enumerate(order):
             if sequence == 0:
                 assert_bitwise({k: v[row : row + 1] for k, v in actual.items()}, target, f"sequence 0 at row {row} of {len(order)}")
     order = list(range(len(lens)))
-    first = _fp8_run(runner, order, split, True)
+    first = _fp8_run(runner, order, split, True, tile_m)
     for i in range(7):
-        again = _fp8_run(runner, order, split, True)
+        again = _fp8_run(runner, order, split, True, tile_m)
         assert_bitwise(again, first, f"launch {i + 1} of a fixed batch")

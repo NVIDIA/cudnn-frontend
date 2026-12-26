@@ -1972,10 +1972,10 @@ def test_sm100_fp8_paged_swap_split_prices_only_swap_ab_plans(device_cc, monkeyp
     assert [k for e, k in before[-1] if e == swap] != [k for e, k in after[-1] if e == swap]
 
 
-# Recorded split x reduction-form ladders of the paged FP8 D128 swap-AB tile's 16- and 32-column units (GB200 and GB300, 152
-# SMs; Rubin, 212 SMs): every cell's time in us at each split, "<split>" over two launches and "<split>c" in-launch.
-# SM100_FP8_SWAP_AB_SPLIT_COSTS was fitted on the GB200 and GB300 cells, SM107_FP8_SWAP_AB_SPLIT_COSTS on the Rubin ones. Bounds sit
-# above the models' regret (geomean 1.003 / 1.005 / 1.004, worst 1.11).
+# Recorded split x reduction-form ladders of the paged FP8 D128 swap-AB tile (GB200 and GB300, 152 SMs; Rubin, 212 SMs): every
+# cell's time in us at each split, "<split>" over two launches and "<split>c" in-launch; 16- and 32-column units first, then the
+# 64-row body. SM100_FP8_SWAP_AB_SPLIT_COSTS was fitted on the GB200 and GB300 cells, SM107_FP8_SWAP_AB_SPLIT_COSTS on the Rubin
+# ones. Bounds sit above the models' regret (geomean 1.003 / 1.006 / 1.008, worst 1.12).
 _D128_SWAP_SPLIT_LADDERS = "swap_split_ladders_sm100_fp8_d128.json"
 _D128_SWAP_SPLIT_GEOMEAN_BOUND = 1.02
 _D128_SWAP_SPLIT_CELL_BOUND = 1.12
@@ -2043,12 +2043,14 @@ def test_sm100_fp8_d128_swap_split_counts_the_keys_it_walks(device_cc):
 
 @pytest.mark.host_only(100)
 def test_sm100_fp8_d128_swap_split_cost_orders_by_its_terms():
-    """The swap-AB split model's cost grows with the CTAs an SM runs in turn and with the reduction it adds: an in-launch split
-    costs less than the same split over two launches, a deeper split of a launch of whole waves costs more, and an unsplit
-    launch pays no reduction."""
-    from cudnn.sdpa.fwd.heuristics import SM100_FP8_SWAP_AB_SPLIT_COSTS, SM107_FP8_SWAP_AB_SPLIT_COSTS, fp8_swap_ab_split_cost
+    """The swap-AB split model's cost grows with the CTAs an SM runs in turn and with the reduction it adds: on every tile an
+    in-launch split costs less than the same split over two launches, a deeper split of a launch of whole waves costs more,
+    and an unsplit launch pays no reduction."""
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.heuristics import fp8_swap_ab_split_cost
 
-    for (q_tile, live), costs in ((key, c) for c in (SM100_FP8_SWAP_AB_SPLIT_COSTS, SM107_FP8_SWAP_AB_SPLIT_COSTS) for key in c.cta):
+    lines = (H.SM100_FP8_SWAP_AB_SPLIT_COSTS, H.SM103_FP8_SWAP_AB_SPLIT_COSTS, H.SM107_FP8_SWAP_AB_SPLIT_COSTS)
+    for (q_tile, live), costs in ((key, c) for c in lines for key in c.cta):
         geometry = dict(costs=costs, kv_tiles=128, q_tile=q_tile, live=live, sm_count=152)
         for split in (2, 4, 8, 16):
             fold, combine = (fp8_swap_ab_split_cost(split, units=4, in_launch=f, **geometry) for f in (True, False))
