@@ -94,9 +94,66 @@ def test_recording_runs_the_launches():
     assert type(recording).__name__ == "_Recording"
 
 
-def test_replay_sets_and_restores_the_tensor_producers_stream():
+@pytest.mark.parametrize("environment_stream", [False, True])
+def test_compiled_and_reloaded_calls_share_the_recorded_abi(tmp_path, monkeypatch, environment_stream):
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings import driver as cuda
+    from cutlass.cute.runtime import from_dlpack, make_fake_stream
+
+    from cudnn.cpp_launcher import cpp_launched, launch
+    from cudnn.frost import compiled_cache as cache
+
+    @cute.kernel
+    def write(output: cute.Tensor, value: cutlass.Int32):
+        output[0] = value
+
+    @cute.jit
+    def host(output: cute.Tensor, flag: cutlass.Constexpr, value: cutlass.Int32 = 7, *, stream: cuda.CUstream, scale: cutlass.Int32 = 2):
+        write(output, value * scale).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+    monkeypatch.setenv(cache._ENV_DIR, str(tmp_path))
+    monkeypatch.setenv(cache._ENV_MEMO, "0")
+    monkeypatch.delenv(cache._ENV_DISABLE, raising=False)
+    out = torch.zeros(1, device="cuda", dtype=torch.int32)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    compile_stream = make_fake_stream(use_tvm_ffi_env_stream=True) if environment_stream else stream
+
+    def compile_host(key):
+        return cache.compile_cached(host, from_dlpack(out), True, stream=compile_stream, cache_key=key, options="--enable-tvm-ffi")
+
+    fresh = compile_host(None)
+    compile_host("ffi_call_signature")
+    with cache.refuse_compiles():
+        loaded = compile_host("ffi_call_signature")
+    assert loaded._compiled_cache_entry
+    for artifact in (fresh, loaded):
+        with pytest.raises(TypeError, match="positional"):
+            launch(artifact, out, 7, stream)  # stream is keyword-only
+        calls = []
+
+        @cpp_launched
+        def run(output):
+            calls.append(1)
+            kw = {} if environment_stream else {"stream": cuda.CUstream(torch.cuda.current_stream().cuda_stream)}
+            launch(artifact, output, scale=3, **kw)
+            return output
+
+        side = torch.cuda.Stream()
+        for current in (torch.cuda.current_stream(), side, torch.cuda.current_stream(), side):
+            with torch.cuda.stream(current):
+                output = torch.zeros_like(out)
+                assert run(output).item() == 21
+        assert len(calls) == 2  # ordinary Python call, recording, then two C++ replays
+        (recording,) = run.recordings.values()
+        assert recording.held[id(artifact)] is artifact
+
+
+@pytest.mark.parametrize("use_kwargs", [False, True])
+def test_replay_sets_and_restores_the_tensor_producers_stream(use_kwargs):
     """A kernel with no stream argument reads the launch stream from TVM-FFI."""
     import tvm_ffi
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
 
     from cudnn.cpp_launcher import cpp_launched, launch
 
@@ -109,12 +166,17 @@ def test_replay_sets_and_restores_the_tensor_producers_stream():
             raise RuntimeError("replay failure")
 
     kernel = tvm_ffi.convert(observe)
+    if use_kwargs:
+        kernel = make_kwargs_wrapper(kernel, [], (), ["x"])
     calls = []
 
     @cpp_launched
     def run(x):
         calls.append(1)
-        launch(kernel, x)
+        if use_kwargs:
+            launch(kernel, x=x)
+        else:
+            launch(kernel, x)
         return x
 
     tensor = torch.empty(1, device="cuda")
@@ -134,6 +196,188 @@ def test_replay_sets_and_restores_the_tensor_producers_stream():
         assert tvm_ffi.get_raw_stream(device) == outer.cuda_stream
         assert seen[-1] == a.cuda_stream
         assert len(calls) == 2
+
+
+def test_binding_uses_the_executors_pointer_conversions():
+    import ctypes
+    import inspect
+
+    import cutlass.cute as cute
+    import tvm_ffi
+    from cutlass.base_dsl.jit_executor import ExecutionArgs
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
+
+    from cudnn.cpp_launcher import cpp_launched, launch
+
+    def host(x: cute.Pointer, *, y: cute.Pointer):
+        pass
+
+    seen = []
+    execution = ExecutionArgs(inspect.signature(host), "host")
+    execution.record_arg_specs_from_compile_args((ctypes.c_void_p(32),), {"y": ctypes.c_void_p(64)})
+
+    class Compiled:
+        _kwargs_wrapper = staticmethod(make_kwargs_wrapper(tvm_ffi.convert(lambda *values: seen.append(values)), ["x"], (), ["y"]))
+
+        def __call__(self, *args, **kwargs):
+            args, kwargs = execution.convert_python_pointer_args_for_tvm_ffi(args, kwargs)
+            self._kwargs_wrapper(*args, **kwargs)
+
+    compiled = Compiled()
+
+    @cpp_launched
+    def run(x):
+        launch(compiled, ctypes.c_void_p(x.data_ptr()), y=ctypes.c_void_p(x.data_ptr() + 4))
+        return x
+
+    inputs = [torch.empty(2, device="cuda") for _ in range(4)]
+    for x in inputs:
+        assert run(x) is x
+    assert seen == [(x.data_ptr(), x.data_ptr() + 4) for x in inputs]
+    assert type(next(iter(run.recordings.values()))).__name__ == "_Recording"
+
+
+def test_external_kwargs_wrapper_records_its_actual_call():
+    import weakref
+    from concurrent.futures import ThreadPoolExecutor
+
+    import tvm_ffi
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
+
+    from cudnn.cpp_launcher import cpp_launched, launch, watch
+
+    seen = []
+
+    def sink(*values):
+        seen.append(values)
+        if len(seen) == 2:  # during recording, another caller uses the same wrapper
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(wrapped, 0).result(timeout=5)
+
+    wrapped = watch(make_kwargs_wrapper(tvm_ffi.convert(sink), ["a", "b"], (5,), ["fn"], {"fn": 7}))
+
+    @cpp_launched
+    def run(tensor):
+        launch(wrapped, fn=9, a=3)
+        return tensor
+
+    tensor = torch.zeros(1, device="cuda")
+    for _ in range(2):
+        assert run(tensor) is tensor
+    owner = weakref.ref(wrapped)
+    del wrapped
+    assert owner() is not None
+    for _ in range(2):
+        assert run(tensor) is tensor
+    assert seen == [(3, 5, 9)] * 2 + [(0, 5, 7)] + [(3, 5, 9)] * 2
+    assert type(next(iter(run.recordings.values()))).__name__ == "_Recording"
+
+
+def test_recording_leaves_idle_wrappers_alone():
+    """Recording another kernel must not patch every wrapper in the cache."""
+    import tvm_ffi
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
+
+    from cudnn.cpp_launcher import watch
+
+    entry = tvm_ffi.convert(lambda value: None)
+    idle = [watch(make_kwargs_wrapper(entry, ["value"])) for _ in range(64)]
+    targets = [wrapper.__globals__["__i_target_func"] for wrapper in idle]
+
+    def check(x, out, stream):
+        for wrapper, target in zip(idle, targets):
+            assert wrapper.__globals__["__i_target_func"] is target
+
+    assert not declined(check)
+
+
+def test_watch_inside_recording_catches_a_direct_call():
+    """A cache miss can load a new wrapper after the recording has started."""
+    import tvm_ffi
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
+
+    from cudnn.cpp_launcher import watch
+
+    seen = []
+    entry = tvm_ffi.convert(lambda v: seen.append(v))
+
+    def direct(x, out, stream):
+        wrapper = make_kwargs_wrapper(entry, ["value"])
+        watch(wrapper)
+        wrapper(7)
+
+    assert declined(direct)
+    assert seen == [7, 7, 7]
+
+
+def test_watch_during_launch_persists_across_recordings():
+    import tvm_ffi
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
+
+    from cudnn.cpp_launcher import launch, watch
+
+    wrapped = make_kwargs_wrapper(tvm_ffi.convert(lambda value: None), ["value"])
+    calls = []
+
+    def register(x, out, stream):
+        calls.append(1)
+        launch(wrapped, 7)
+        if len(calls) == 2:
+            watch(wrapped)
+
+    assert not declined(register)
+    assert declined(lambda x, out, stream: wrapped(7))
+
+
+@pytest.mark.parametrize("watched", [False, True])
+def test_wrapper_recovers_after_a_recording_error(watched):
+    import tvm_ffi
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
+
+    from cudnn.cpp_launcher import cpp_launched, launch, watch
+
+    seen = []
+    wrapped = make_kwargs_wrapper(tvm_ffi.convert(lambda value: seen.append(value)), [], (), ["value"], {"value": 7})
+    if watched:
+        watch(wrapped)
+    original = wrapped.__globals__["__i_target_func"]
+    calls = []
+
+    @cpp_launched
+    def run(x):
+        calls.append(1)
+        if len(calls) == 2:
+            launch(wrapped, unknown=1)
+        launch(fn=wrapped)
+        return x
+
+    x = torch.empty(1, device="cuda")
+    run(x)
+    with pytest.raises(TypeError, match="unknown"):
+        run(x)
+    assert wrapped.__globals__["__i_target_func"] is original
+    wrapped(value=8)
+    for _ in range(3):
+        assert run(x) is x
+    assert seen == [7, 8, 7, 7, 7]
+    assert len(calls) == 3
+
+
+def test_unobserved_wrapper_declines_the_whole_recording():
+    import tvm_ffi
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
+
+    from cudnn.cpp_launcher import launch
+
+    entry = tvm_ffi.convert(lambda value: None)
+
+    class AlternateCall:
+        _kwargs_wrapper = staticmethod(make_kwargs_wrapper(entry, ["value"]))
+
+        def __call__(self, value):
+            entry(value)
+
+    assert declined(lambda x, out, stream: launch(AlternateCall(), value=2))
 
 
 def test_a_kernel_with_many_arguments_is_recorded():
@@ -609,7 +853,7 @@ def test_verify_mode_checks_every_call(monkeypatch):
         scratch = torch.empty_like(x).fill_(1.0)
         out = torch.empty_like(x)  # the second launch reads it: a recording has to fill it as the call left it
         out.zero_()
-        launch(scale_add(), x, scratch, alpha, x.numel(), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+        launch(scale_add(), x, scratch, alpha, x.numel(), stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream))
         launch(scale_add(), scratch, out, 1.0, x.numel(), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
         launch(scale_add(), out, y, 1.0, x.numel(), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
         return out, torch.empty(0, device="cuda")

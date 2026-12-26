@@ -62,11 +62,11 @@ import os
 import struct
 import sys
 import threading
-import types
 import weakref
 from numbers import Integral, Rational, Real
 from operator import attrgetter, itemgetter
 
+from cudnn._ffi_call import BoundCall
 from cudnn._tupledict import TupleDict
 
 MODE = os.environ.get("CUDNN_FRONTEND_CPP_LAUNCHER", "1")
@@ -97,18 +97,23 @@ _stream_types = None
 _Recorder = None  # the TorchDispatchMode recordings run under, made on first use
 _Zeroing = None  # the TorchDispatchMode that zero-fills new tensors (verify mode)
 _holder = None  # the tvm-ffi function that hands a recording's kernels to C++; False where the launcher cannot run
-_watched = weakref.WeakSet()  # tvm-ffi kwargs wrappers over raw functions, which the DSL's call paths do not cover
 log = logging.getLogger(__name__)
 
 
-def launch(fn, *args):
-    """``fn(*args)``: launch a compiled kernel (a ``tvm_ffi.Function`` or a CuTeDSL tvm-ffi compiled function).
+def launch(fn=_MISSING, /, *args, **kwargs):
+    """Launch a compiled kernel with its Python calling convention.
 
-    While a call is recorded, the launch is recorded with it."""
+    Pass the callable positionally to forward all keywords, including ``fn``.
+    A recording observes the positional arguments after the kernel binds them.
+    """
+    if fn is _MISSING:  # Preserve launch(fn=kernel) for callers of the original API.
+        if "fn" not in kwargs:
+            raise TypeError("launch() missing required argument 'fn'")
+        fn = kwargs.pop("fn")
     capture = getattr(_state, "capture", None)
     if capture is None:
-        return fn(*args)
-    return capture.launch(fn, args)
+        return fn(*args, **kwargs) if kwargs else fn(*args)
+    return capture.launch(fn, args, kwargs)
 
 
 def scratch(tensor):
@@ -127,8 +132,40 @@ def watch(wrapper):
     A raw function is called below every Python call path a recording can patch, so a kernel reloaded
     as one (``cudnn.frost.compiled_cache``) and called other than through :func:`launch` would be missed;
     a watched wrapper's call instead declines the recording."""
-    _watched.add(wrapper)
+    _intercept(wrapper)
     return wrapper
+
+
+def _intercept(wrapper, temporary=None):
+    """Install once for cached wrappers, or just for this recording for a DSL executor."""
+    import tvm_ffi
+
+    scope = getattr(wrapper, "__globals__", {})
+    target = scope.get("__i_target_func")
+    if not isinstance(target, tvm_ffi.Function):
+        # A repeated launch or watch() reuses the installed hook. Reject
+        # unknown layouts so the cache can fall back to recompilation.
+        if not hasattr(target, "_launcher_watched"):
+            raise TypeError(f"{type(wrapper).__name__} is no tvm-ffi function this module can call")
+        if temporary is None:
+            target._launcher_watched = True
+        return
+
+    # Each generated wrapper has a private namespace. Keep neither the wrapper
+    # nor a recording alive through the hook installed in that namespace.
+    ref = weakref.ref(wrapper)
+
+    def call(*args):
+        if _capturing.locked():
+            capture = getattr(_state, "capture", None)
+            if capture is not None:
+                capture.observe_launch(ref(), target, args)
+        return target(*args)
+
+    call._launcher_watched = temporary is None
+    if temporary is not None:
+        temporary.append((scope, target, call))
+    scope["__i_target_func"] = call
 
 
 def cpp_launched(fn=None, *, env=(), stream=None):
@@ -477,28 +514,60 @@ class _Capture:
         self.ambient = _current_stream(self.device)
         self.stream = _stream_handle(streams[0][1]) if streams else self.ambient
         self.allocations = []
-        self.events = []  # ("fill", tensor, width, value, count) / ("launch", function, entry, positional)
+        self.events = []  # ("fill", tensor, width, value, count) / ("launch", BoundCall)
         self.declined = None
-        self.launching = False
+        self.launching = None  # owner of the current launch
+        self.pending = None  # wrapper whose positional entry has yet to run
+        self.classes = _dsl_classes()
+        self.temporary = []
 
     def decline(self, reason):
         if self.declined is None:
             self.declined = reason
 
-    def launch(self, fn, args):
-        try:
-            entry, positional = _positional(fn, args)
-        except Exception as e:  # a call path of the DSL's this module does not know
-            entry, positional = None, e
-        if entry is None:
-            self.decline(f"{type(fn).__name__} is no tvm-ffi function this module can call")
+    def observe_launch(self, wrapper, entry, args):
+        if self.pending is None or self.pending is not wrapper:
+            self.decline("a tvm-ffi function launched other than through cpp_launcher.launch")
+            return
+        self.events.append(("launch", BoundCall(entry, self.launching, args)))
+        self.pending = None
+
+    def prepare_launch(self, fn, args, kwargs):
+        import tvm_ffi
+
+        if isinstance(fn, tvm_ffi.Function):
+            # The positional-only DSL executor has no wrapper to observe.
+            if kwargs:
+                self.decline("a raw tvm-ffi function with keyword arguments")
+                return
+            execution = getattr(fn, "execution_args", None)
+            if getattr(execution, "has_pointer_address_arg_specs", False):
+                args, _ = execution.convert_python_pointer_args_for_tvm_ffi(args, {})
+            self.events.append(("launch", BoundCall(fn, fn, args)))
         else:
-            self.events.append(("launch", fn, entry, positional))
-        self.launching = True
+            self.pending = getattr(fn, "_kwargs_wrapper", None) or fn
+            _intercept(self.pending, self.temporary)
+
+    def launch(self, fn, args, kwargs):
+        if self.launching is not None:
+            self.decline("nested kernel launches")
+            return fn(*args, **kwargs)
+        self.launching = fn
         try:
-            return fn(*args)
+            try:
+                self.prepare_launch(fn, args, kwargs)
+            except Exception as error:
+                self.decline(f"cannot observe {type(fn).__name__}: {error}")
+            result = fn(*args, **kwargs)
+            if self.pending is not None:
+                self.decline("a tvm-ffi wrapper did not call its positional entry")
+            return result
+        except Exception:
+            # An API may handle the error and return normally.
+            self.decline("a kernel launch raised during recording")
+            raise
         finally:
-            self.launching = False
+            self.launching = self.pending = None
 
     def scratch(self, t):
         if isinstance(t, self.torch.Tensor) and t.is_cuda and all(a.storage != t.untyped_storage()._cdata for a in self.allocations):
@@ -570,38 +639,29 @@ class _Capture:
             return
         self.events.append(("fill", t, width, pattern, t.numel() * size // width))
 
+    @contextlib.contextmanager
     def strays(self):
         """Patch the DSL's call paths so a kernel launched other than through launch() declines the recording."""
-        classes = _dsl_classes()
         capture = self
-
-        @contextlib.contextmanager
-        def patched():
-            saved = []
-            guarded = []
-            for wrapper in list(_watched):
-                scope = wrapper.__globals__
-                guarded.append((scope, scope["__i_target_func"]))
-                scope["__i_target_func"] = _Guarded(scope["__i_target_func"], capture)
-            for cls in classes:
+        saved = []
+        try:
+            for cls in self.classes:
                 original = cls.__dict__["__call__"]
 
                 def call(self, *a, original_call=original, **k):
-                    if getattr(_state, "capture", None) is capture and not capture.launching:
+                    if getattr(_state, "capture", None) is capture and capture.launching is None:
                         capture.decline(f"{type(self).__name__} launched other than through cpp_launcher.launch")
                     return original_call(self, *a, **k)
 
                 saved.append((cls, original))
                 cls.__call__ = call
-            try:
-                yield
-            finally:
-                for cls, original in saved:
-                    cls.__call__ = original
-                for scope, target in guarded:
+            yield
+        finally:
+            for cls, original in reversed(saved):
+                cls.__call__ = original
+            for scope, target, hook in self.temporary:
+                if not hook._launcher_watched:  # watch() can register a wrapper during the call.
                     scope["__i_target_func"] = target
-
-        return patched()
 
     def recording(self, result):
         """The recording of the call; raises _Decline with the reason there is none."""
@@ -644,9 +704,9 @@ class _Capture:
             if where is None:
                 raise _Decline("a fill of a tensor the call was neither passed nor allocated")
             return ("fill", (where, offset, width, pattern, count))
-        _, fn, entry, positional = event
-        held[id(fn)] = fn
-        return ("launch", (entry, [self.argument(v, place) for v in positional]))
+        _, bound = event
+        held[id(bound.owner)] = bound.owner
+        return ("launch", (bound.entry, [self.argument(v, place) for v in bound.args]))
 
     def argument(self, v, place):
         """How one kernel argument follows from the call (see ``_Launcher``)."""
@@ -722,18 +782,6 @@ def _dsl_classes():
     if not classes:
         raise _Decline("this CuTeDSL's call path is not one the C++ launcher can watch")
     return classes
-
-
-class _Guarded:
-    """A watched wrapper's target while a recording runs: declines it unless called through launch()."""
-
-    def __init__(self, target, capture):
-        self.target, self.capture = target, capture
-
-    def __call__(self, *args):
-        if getattr(_state, "capture", None) is self.capture and not self.capture.launching:
-            self.capture.decline("a tvm-ffi function launched other than through cpp_launcher.launch")
-        return self.target(*args)
 
 
 class _Recording:
@@ -846,28 +894,6 @@ class _Recording:
             else:
                 buffers.append(empty(size, dtype=byte, device=device))
         return buffers
-
-
-def _positional(fn, args):
-    """(the tvm-ffi function, the positional arguments it receives) for ``fn(*args)``, or (None, args)."""
-    import tvm_ffi
-
-    execution = getattr(fn, "execution_args", None)
-    if execution is not None and execution.has_pointer_address_arg_specs:
-        args = execution.convert_python_pointer_args_for_tvm_ffi(args, {})[0]
-    wrapper = getattr(fn, "_kwargs_wrapper", None) or (fn if "__i_target_func" in getattr(fn, "__globals__", {}) else None)
-    if wrapper is not None:  # a tvm-ffi kwargs wrapper: run its code against a recorder to learn the positional call
-        target = wrapper.__globals__["__i_target_func"]
-        target = target.target if isinstance(target, _Guarded) else target
-        got = []
-        scope = dict(wrapper.__globals__, __i_target_func=lambda *a: got.append(a))
-        rerun = types.FunctionType(wrapper.__code__, scope, wrapper.__name__, wrapper.__defaults__, wrapper.__closure__)
-        rerun.__kwdefaults__ = wrapper.__kwdefaults__
-        rerun(*args)
-        return (target, got[0]) if isinstance(target, tvm_ffi.Function) else (None, args)
-    if isinstance(fn, tvm_ffi.Function):
-        return fn, args
-    return None, args
 
 
 def _flatten(value):

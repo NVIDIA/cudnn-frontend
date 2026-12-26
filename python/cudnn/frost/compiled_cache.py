@@ -457,10 +457,19 @@ def _wrapper_spec_of(compiled: Any, args: tuple, kwargs: Dict[str, Any]) -> Opti
         if any(dataclasses.is_dataclass(a) and not isinstance(a, type) for a in runtime_args):
             return None
     try:
-        survived = set(inspect.signature(wrapper).parameters)
+        from cudnn._ffi_call import matches_wrapper
+
+        survived = inspect.signature(wrapper, follow_wrapped=False).parameters
+        original = getattr(execution_args, "original_signature", None)
+        if original is not None and any(
+            dataclasses.is_dataclass(p.annotation) or dataclasses.is_dataclass(p.default) for n, p in original.parameters.items() if n in survived
+        ):
+            return None
         full = execution_args.get_kwargs_wrapper_spec(())
         excluded = [n for n in list(full.arg_names) + list(full.kwonly_names) if n not in survived]
         spec = execution_args.get_kwargs_wrapper_spec(excluded) if excluded else full
+        if not matches_wrapper(wrapper, survived, spec):
+            return None
     except Exception:  # noqa: BLE001 -- a DSL whose executor does not expose the spec
         return None
     arg_defaults, kwonly_defaults = list(spec.arg_defaults), dict(spec.kwonly_defaults)
