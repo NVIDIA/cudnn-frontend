@@ -1316,7 +1316,8 @@ def test_sm90_ragged_score_engine_guard_follows_the_lowered_implementation(monke
     ],
 )
 def test_sm90_ragged_score_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    _pin_versions(monkeypatch, 92800)  # inside the affected range, where the unmodified graph is excluded
+    assert list(_bg.backend_engine_guard(None, _facts(**_SM90_RAGGED_SCORE))) == [_bg.SM90_RAGGED_SCORE_NVRTC_ENGINE]
     assert _bg.backend_engine_guard(None, _facts(**{**_SM90_RAGGED_SCORE, **over})) == {}
 
 
@@ -1324,6 +1325,10 @@ def test_sm90_ragged_score_engine_guard_leaves_other_graphs_alone(monkeypatch, o
 def test_sm90_ragged_score_engine_guard_version_bounds(monkeypatch):
     facts = _facts(**_SM90_RAGGED_SCORE)
     monkeypatch.setattr(cudnn, "backend_version", lambda: 91900)  # 9.19.0.56 measured to build
+    assert _bg._sm90_ragged_score_engine_guard(None, facts) == {}
+    _pin_versions(monkeypatch, 92999)
+    assert list(_bg._sm90_ragged_score_engine_guard(None, facts)) == [_bg.SM90_RAGGED_SCORE_NVRTC_ENGINE]
+    _pin_versions(monkeypatch, _bg.SM90_RAGGED_SCORE_NVRTC_FIXED_IN)
     assert _bg._sm90_ragged_score_engine_guard(None, facts) == {}
     _pin_versions(monkeypatch, 93100)
     monkeypatch.setattr(_bg, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", 93100)
