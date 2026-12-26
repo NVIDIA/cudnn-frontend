@@ -1,22 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Batch-invariant selected-key sparse attention forward (SM100 family), Hq=32, D=256, one K/V head.
+"""Batch-invariant selected-key sparse attention forward (SM100 family), Hq in {32, 96}, D=256, one K/V head.
 
-Inputs: Q [R,32,256] BF16, K/V [Tk,1,256] BF16 (token pitch a multiple of 8 elements), indices [R,TopK] int32 naming
-key rows, lengths [R] int32. Slot j of row r is live when j < lengths[r]. Outputs: out [R,32,256] BF16 and the natural
-log-sum-exp lse [R,32] FP32 of the scaled scores (scale 1/16).
+Inputs: Q [R,Hq,256] BF16, K/V [Tk,1,256] BF16 (token pitch a multiple of 8 elements), indices [R,TopK] int32 naming
+key rows, lengths [R] int32. Slot j of row r is live when j < lengths[r]. Outputs: out [R,Hq,256] BF16 and the natural
+log-sum-exp lse [R,Hq] FP32 of the scaled scores (scale 1/16).
 
-Numerical contract (identical bits for any row count and either launch mode):
-- Slots form absolute chunks of 512 from slot 0; a row folds max(ceil(len / 512), 1) chunks in chunk order.
+Numerical contract (identical bits for any row count and either launch mode; the chunk size C is per Hq route:
+C = 512 for Hq32, 256 for Hq96):
+- Slots form absolute chunks of C from slot 0; a row folds max(ceil(len / C), 1) chunks in chunk order.
 - Per chunk and head: S = K.Q (BF16 MMA, FP32 accumulate), m_c = rn(max over live slots of S * c) with
-  c = scale * log2(e); p = ex2(rn-fma(S, c, -m_c)) for live slots, else 0; l_c sums p per thread over its four
+  c = scale * log2(e); p = ex2(rn-fma(S, c, -m_c)) for live slots, else 0; l_c sums p per thread over the chunk's
   128-slot tiles in order, then a five-step butterfly, then (w0 + w1) + (w2 + w3) over the lane-quarter warps;
   O_c = BF16(p) . V with FP32 accumulate, started fresh per chunk.
 - Fold (``_fold``): (top, a1, a2) = bi_arith.merge_coeffs(M, m_c); L = fma(l_c, a2, L * a1); O = fma(O_c, a2, O * a1);
   M = top. Finish (``_finish``): (inv, lse) = bi_arith.finalize(M, L); out = BF16(O * inv). A row with no live slot
   gives out 0 and lse -inf.
-- WALK: a persistent grid walks contiguous row ranges and folds every chunk in registers. SPLIT: one CTA per
-  (row, chunk) stores (m_c, l_c, O_c) and a fixup kernel folds them with the same ``_fold`` / ``_finish``.
+- WALK: a persistent grid walks contiguous row ranges and folds every chunk on chip (registers for Hq32; TMEM for the
+  running O and shared memory for the running M / L at Hq96). SPLIT: one CTA per (row, chunk) stores (m_c, l_c, O_c)
+  and a fixup kernel folds them with the same ``_fold`` / ``_finish``.
 """
 
 import cuda.bindings.driver as cuda
@@ -38,27 +40,27 @@ F32 = cutlass.Float32
 
 D = 256
 MT = 128  # slots per tile (TMEM lanes)
-CT = 4  # tiles per chunk
-CHUNK = MT * CT
-HG = 32  # query heads
 NHG = 4  # 128-thread head groups
-HPG = HG // NHG  # heads per thread
 NT = 128 * NHG
 REP = 8
 SCALE = 0.0625
 C1 = SCALE * 1.4426950408889634
 NEG = float("-inf")
-TCOLS = 256  # S: CT * HG columns, O_c: 2 * HG columns
 GD = 128  # head-dim depth of one gathered granule (128 slots x 128 d, 32 KiB)
-NGI = 4 * CT  # granules per item: K tiles x 2 depth halves, then V tiles x 2 depth halves
-NS = 5  # granule ring slots
 AHEAD_WALK = 2  # granules issued ahead of the one being consumed (a pipeline knob; bits do not depend on it)
 AHEAD_SPLIT = 3
-O_COL = CT * HG
 WALK, SPLIT = 0, 1
 FIX_NT = 256
 
-SUPPORTED_HQ = (32,)
+# Per-route geometry: (heads, tiles per chunk, ring slots, TMEM columns, dynamic shared memory bytes).
+# Hq32: S = CT * 32 columns, O_c = 2 * 32 after them; M / L / O live in registers.
+# Hq96: S = 2 * 96 columns, O_c aliases S (softmax reads S twice, so S is dead before PV), running O at 2 * 96.
+_GEOM = {
+    32: (32, 4, 5, 256, (5 * MT * GD + 32 * D + 4 * 32 * MT) * 2 + 2 * 32 * 4 * 4 + 5 * 8 + 4096),
+    96: (96, 2, 4, 512, 232448),
+}
+
+SUPPORTED_HQ = (32, 96)
 SUPPORTED_TOPK = (2048,)
 
 
@@ -79,11 +81,11 @@ def _finish(M, L):
 
 
 @cute.jit
-def _load_indices(mIdx, t, c, rIdx, tidx):
-    """The key rows this thread copies in each of the chunk's tiles: rIdx[kt * 4 + i] is slot c*CHUNK + kt*MT + r_i."""
+def _load_indices(mIdx, t, c, rIdx, tidx, CT: cutlass.Constexpr):
+    """The key rows this thread copies in each of the chunk's tiles: rIdx[kt * 4 + i] is slot c*C + kt*MT + r_i."""
     for kt in cutlass.range_constexpr(CT):
         for i in cutlass.range_constexpr(MT * 16 // NT):
-            rIdx[kt * 4 + i] = mIdx[t, c * CHUNK + kt * MT + ((i * NT + tidx) >> 4)]
+            rIdx[kt * 4 + i] = mIdx[t, c * (MT * CT) + kt * MT + ((i * NT + tidx) >> 4)]
 
 
 @cute.jit
@@ -102,10 +104,10 @@ def _gather_granule(cpa, mX8, rIdx, kt: cutlass.Constexpr, hh: cutlass.Constexpr
 
 
 @cute.jit
-def _issue(cpa, mK8, mV8, mQ8, rIdx, t, u: cutlass.Constexpr, sK8, sV8, sQ8, slot, tidx, WITH_Q):
+def _issue(cpa, mK8, mV8, mQ8, rIdx, t, u: cutlass.Constexpr, sK8, sV8, sQ8, slot, tidx, WITH_Q, CT: cutlass.Constexpr, HG: cutlass.Constexpr):
     """Issue granule ``u`` of the item whose indices are ``rIdx``: u < 2*CT are K granules, the rest V granules."""
     if WITH_Q:
-        _gather_q(cpa, mQ8, t, sQ8, tidx)
+        _gather_q(cpa, mQ8, t, sQ8, tidx, HG)
     if cutlass.const_expr(u < 2 * CT):
         _gather_granule(cpa, mK8, rIdx, u >> 1, u & 1, sK8, slot, tidx, False)
     else:
@@ -113,18 +115,33 @@ def _issue(cpa, mK8, mV8, mQ8, rIdx, t, u: cutlass.Constexpr, sK8, sV8, sQ8, slo
 
 
 @cute.jit
-def _gather_q(cpa, mQ8, t, sQ8, tidx):
+def _gather_q(cpa, mQ8, t, sQ8, tidx, HG: cutlass.Constexpr):
     for i in cutlass.range_constexpr(HG * D // 8 // NT):
         c = i * NT + tidx
         dc = c % 32
         cute.copy(cpa, mQ8[t, c, None], sQ8[dc // 8, c // 32, dc % 8, None])
 
 
+@cute.jit
+def _pidx(kt, h, row, HG: cutlass.Constexpr):
+    """Flat REP-vector index of P^T[kt][row, h .. h + REP) in the MN-major operand layout (32-head swizzle atoms)."""
+    return (kt * (HG * MT) + (h // 32) * (32 * MT) + row * 32 + h % 32) // REP
+
+
 @cute.kernel
-def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmma_pv, TQ: I32, NBLK: I32, MODE: cutlass.Constexpr):
+def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmma_pv, TQ: I32, NBLK: I32, MODE: cutlass.Constexpr, HQ: cutlass.Constexpr):
+    HG, CT, NS, TCOLS, _ = _GEOM[HQ]
+    CHUNK = MT * CT
+    HPG = HG // NHG  # heads per thread
+    NSUB = HPG // REP  # REP-head subgroups per thread
+    NGI = 4 * CT  # granules per item: K tiles x 2 depth halves, then V tiles x 2 depth halves
+    P_STAGE = HG * MT
+    BIG = HG != 32  # Hq96 layout: O_c aliases S, running O in TMEM, running M / L in shared memory
+    O_COL = 0 if BIG else CT * HG
+    OR_COL = 2 * HG  # running O (BIG only)
+    M_COL = 4 * HG  # BIG: each thread's copy of the running M of its heads, at its own TMEM lane
     NCH = mIdx.shape[1] // CHUNK
     AHEAD = AHEAD_WALK if MODE == WALK else AHEAD_SPLIT
-    P_STAGE = HG * MT
 
     tidx, _, _ = cute.arch.thread_idx()
     blk, _, _ = cute.arch.block_idx()
@@ -173,7 +190,14 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     sQ = smem.allocate_tensor(cutlass.BFloat16, b_l.outer, byte_alignment=1024, swizzle=b_l.inner)
     sP = smem.allocate_tensor(cutlass.BFloat16, pb_l.outer, byte_alignment=1024, swizzle=pb_l.inner)
     sRedM = smem.allocate_tensor(F32, cute.make_layout((HG, 4), stride=(4, 1)), byte_alignment=16)
-    sRedS = smem.allocate_tensor(F32, cute.make_layout((HG, 4), stride=(4, 1)), byte_alignment=16)
+    sRedS = sRedM
+    sL = sRedM
+    if cutlass.const_expr(BIG):
+        # the sum partials go to the P buffer once PV has drained it; the max partials stay for the whole item
+        sRedS = cute.make_tensor(cute.recast_ptr(sP.iterator, dtype=F32), cute.make_layout((HG, 4), stride=(4, 1)))
+        sL = smem.allocate_tensor(F32, cute.make_layout((HG,)), byte_alignment=16)
+    else:
+        sRedS = smem.allocate_tensor(F32, cute.make_layout((HG, 4), stride=(4, 1)), byte_alignment=16)
     mbart = smem.allocate_tensor(cutlass.Int64, cute.make_layout(NS), byte_alignment=16)
     mbar = mbart.iterator
 
@@ -217,26 +241,40 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     tCrd = thr_ld.partition_D(cId)
     frg = cute.make_fragment_like(tCrd, F32)
     row = tCrd[0][0]
+    stop = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition(REP)), F32)
+    tst = tcgen05.make_tmem_copy(stop, tprobe)
+    thr_st = tst.get_slice(sub)
+    sfrg = cute.make_rmem_tensor(thr_st.partition_S(cId).shape, F32)
 
-    sv = cute.make_rmem_tensor((CT * HPG,), F32)
-    mc = cute.make_rmem_tensor((HPG,), F32)
-    lc = cute.make_rmem_tensor((HPG,), F32)
-    oc = cute.make_rmem_tensor((2 * HPG,), F32)
-    Mr = cute.make_rmem_tensor((HPG,), F32)
-    Lr = cute.make_rmem_tensor((HPG,), F32)
-    Or = cute.make_rmem_tensor((2 * HPG,), F32)
     pv4 = cute.make_rmem_tensor((4,), F32)
     ob = cute.make_rmem_tensor((REP,), cutlass.BFloat16)
-
     rCur = cute.make_rmem_tensor((CT * 4,), I32)
     rNxt = cute.make_rmem_tensor((CT * 4,), I32)
+    if cutlass.const_expr(BIG):
+        mc = cute.make_rmem_tensor((REP,), F32)
+        lc = cute.make_rmem_tensor((HPG,), F32)  # live from softmax until the sums are published
+        oc = cute.make_rmem_tensor((2 * REP,), F32)
+        Ow = cute.make_rmem_tensor((2 * REP,), F32)
+        sv = mc
+        Mr = mc
+        Lr = mc
+        Or = mc
+    else:
+        sv = cute.make_rmem_tensor((CT * HPG,), F32)
+        mc = cute.make_rmem_tensor((HPG,), F32)
+        lc = cute.make_rmem_tensor((HPG,), F32)
+        oc = cute.make_rmem_tensor((2 * HPG,), F32)
+        Mr = cute.make_rmem_tensor((HPG,), F32)
+        Lr = cute.make_rmem_tensor((HPG,), F32)
+        Or = cute.make_rmem_tensor((2 * HPG,), F32)
+        Ow = oc
 
     # ---------------- prologue: Q and the first AHEAD granules of the first item ----------------
     if n_items > 0:
-        _load_indices(mIdx, t, c, rCur, tidx)
+        _load_indices(mIdx, t, c, rCur, tidx, CT)
     for u in cutlass.range_constexpr(AHEAD):
         if n_items > 0:
-            _issue(cpa, mK8, mV8, mQ8, rCur, t, u, sK8, sV8, sQ8, u, tidx, u == 0)
+            _issue(cpa, mK8, mV8, mQ8, rCur, t, u, sK8, sV8, sQ8, u, tidx, u == 0, CT, HG)
         cute.arch.cp_async_commit_group()
 
     vlen = mVlen[t]
@@ -246,12 +284,13 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     G = I32(0)  # granules consumed so far; granule G lives in ring slot G % NS
 
     for it in cutlass.range(n_items):
-        if c == 0:
-            for j in cutlass.range_constexpr(HPG):
-                Mr[j] = F32(NEG)
-                Lr[j] = F32(0.0)
-                Or[j] = F32(0.0)
-                Or[HPG + j] = F32(0.0)
+        if cutlass.const_expr(not BIG):
+            if c == 0:
+                for j in cutlass.range_constexpr(HPG):
+                    Mr[j] = F32(NEG)
+                    Lr[j] = F32(0.0)
+                    Or[j] = F32(0.0)
+                    Or[HPG + j] = F32(0.0)
         # next item (walk only)
         tn = t
         cn = c + 1
@@ -262,7 +301,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
         cbase = c * CHUNK
         if cutlass.const_expr(MODE == WALK):
             if has_next:
-                _load_indices(mIdx, tn, cn, rNxt, tidx)
+                _load_indices(mIdx, tn, cn, rNxt, tidx, CT)
 
         for g in cutlass.range_constexpr(NGI):
             # ---- issue granule g + AHEAD once the MMA that last read its slot has completed ----
@@ -270,55 +309,97 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
             if gi >= NS:
                 cute.arch.mbarrier_wait(mbar + (gi - NS) % NS, ((gi - NS) // NS) % 2)
             if cutlass.const_expr(g + AHEAD < NGI):
-                _issue(cpa, mK8, mV8, mQ8, rCur, t, g + AHEAD, sK8, sV8, sQ8, gi % NS, tidx, False)
+                _issue(cpa, mK8, mV8, mQ8, rCur, t, g + AHEAD, sK8, sV8, sQ8, gi % NS, tidx, False, CT, HG)
             else:
                 if cutlass.const_expr(MODE == WALK):
                     if has_next:
-                        _issue(cpa, mK8, mV8, mQ8, rNxt, tn, g + AHEAD - NGI, sK8, sV8, sQ8, gi % NS, tidx, g + AHEAD == NGI and tn != t)
+                        _issue(cpa, mK8, mV8, mQ8, rNxt, tn, g + AHEAD - NGI, sK8, sV8, sQ8, gi % NS, tidx, g + AHEAD == NGI and tn != t, CT, HG)
             cute.arch.cp_async_commit_group()
 
             if cutlass.const_expr(g == 2 * CT):
                 # ---------------- softmax of the chunk (S complete once the last QK granule's MMA is) ----------------
                 cute.arch.mbarrier_wait(mbar + (G - 1) % NS, ((G - 1) // NS) % 2)
-                for j in cutlass.range_constexpr(HPG):
-                    mc[j] = F32(NEG)
-                for kt in cutlass.range_constexpr(CT):
-                    live = cbase + kt * MT + row < vlen
-                    tv = cute.make_tensor(tptr + (kt * HG + h0g), cute.make_layout((MT, REP), stride=(65536, 1)))
-                    cute.copy(tld, thr_ld.partition_S(tv), frg)
+                if cutlass.const_expr(BIG):
+                    # max pass: S read straight from TMEM, REP heads at a time
+                    for sg in cutlass.range_constexpr(NSUB):
+                        for j in cutlass.range_constexpr(REP):
+                            mc[j] = F32(NEG)
+                        for kt in cutlass.range_constexpr(CT):
+                            live = cbase + kt * MT + row < vlen
+                            tv = cute.make_tensor(tptr + (kt * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
+                            cute.copy(tld, thr_ld.partition_S(tv), frg)
+                            for j in cutlass.range_constexpr(REP):
+                                if live:
+                                    mc[j] = cute.arch.fmax(mc[j], frg[j])
+                        for j in cutlass.range_constexpr(REP):
+                            mc[j] = cute.arch.warp_redux_sync(mc[j], "fmax", nan=True)
+                        if lane == 0:
+                            for j in cutlass.range_constexpr(REP):
+                                sRedM[h0g + sg * REP + j, lg] = mc[j]
+                    cute.arch.barrier()
+                    # exp pass: S read again, P to shared memory, per-thread sums kept until published
+                    for sg in cutlass.range_constexpr(NSUB):
+                        for j in cutlass.range_constexpr(REP):
+                            h = h0g + sg * REP + j
+                            cute.autovec_copy(sRedM[h, None], pv4)
+                            mc[j] = fp_rn.mul(cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3])), F32(C1))
+                            lc[sg * REP + j] = F32(0.0)
+                        for kt in cutlass.range_constexpr(CT):
+                            live = cbase + kt * MT + row < vlen
+                            tv = cute.make_tensor(tptr + (kt * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
+                            cute.copy(tld, thr_ld.partition_S(tv), frg)
+                            for j in cutlass.range_constexpr(REP):
+                                p = F32(0.0)
+                                if live:
+                                    p = fp_rn.ex2(fp_rn.fma(frg[j], F32(C1), F32(0.0) - mc[j]))
+                                lc[sg * REP + j] = fp_rn.add(lc[sg * REP + j], p)
+                                ob[j] = p.to(cutlass.BFloat16)
+                            cute.autovec_copy(ob, sPv[_pidx(kt, h0g + sg * REP, row, HG), None])
                     for j in cutlass.range_constexpr(HPG):
-                        sv[kt * HPG + j] = frg[j]
-                        if live:
-                            mc[j] = cute.arch.fmax(mc[j], frg[j])
-                for j in cutlass.range_constexpr(HPG):
-                    mc[j] = cute.arch.warp_redux_sync(mc[j], "fmax", nan=True)
-                if lane == 0:
+                        x = lc[j]
+                        for sh in cutlass.range_constexpr(5):
+                            x = fp_rn.add(x, cute.arch.shuffle_sync_bfly(x, offset=16 >> sh, mask=-1, mask_and_clamp=31))
+                        lc[j] = x
+                else:
                     for j in cutlass.range_constexpr(HPG):
-                        sRedM[h0g + j, lg] = mc[j]
-                cute.arch.barrier()
-                for j in cutlass.range_constexpr(HPG):
-                    cute.autovec_copy(sRedM[h0g + j, None], pv4)
-                    mc[j] = fp_rn.mul(cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3])), F32(C1))
-                for j in cutlass.range_constexpr(HPG):
-                    lc[j] = F32(0.0)
-                for kt in cutlass.range_constexpr(CT):
-                    live = cbase + kt * MT + row < vlen
+                        mc[j] = F32(NEG)
+                    for kt in cutlass.range_constexpr(CT):
+                        live = cbase + kt * MT + row < vlen
+                        tv = cute.make_tensor(tptr + (kt * HG + h0g), cute.make_layout((MT, REP), stride=(65536, 1)))
+                        cute.copy(tld, thr_ld.partition_S(tv), frg)
+                        for j in cutlass.range_constexpr(HPG):
+                            sv[kt * HPG + j] = frg[j]
+                            if live:
+                                mc[j] = cute.arch.fmax(mc[j], frg[j])
                     for j in cutlass.range_constexpr(HPG):
-                        p = F32(0.0)
-                        if live:
-                            p = fp_rn.ex2(fp_rn.fma(sv[kt * HPG + j], F32(C1), F32(0.0) - mc[j]))
-                        lc[j] = fp_rn.add(lc[j], p)
-                        ob[j] = p.to(cutlass.BFloat16)
-                    pidx = (kt * P_STAGE + row * 32 + h0g) // REP
-                    cute.autovec_copy(ob, sPv[pidx, None])
-                for j in cutlass.range_constexpr(HPG):
-                    x = lc[j]
-                    for sh in cutlass.range_constexpr(5):
-                        x = fp_rn.add(x, cute.arch.shuffle_sync_bfly(x, offset=16 >> sh, mask=-1, mask_and_clamp=31))
-                    lc[j] = x
-                if lane == 0:
+                        mc[j] = cute.arch.warp_redux_sync(mc[j], "fmax", nan=True)
+                    if lane == 0:
+                        for j in cutlass.range_constexpr(HPG):
+                            sRedM[h0g + j, lg] = mc[j]
+                    cute.arch.barrier()
                     for j in cutlass.range_constexpr(HPG):
-                        sRedS[h0g + j, lg] = lc[j]
+                        cute.autovec_copy(sRedM[h0g + j, None], pv4)
+                        mc[j] = fp_rn.mul(cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3])), F32(C1))
+                    for j in cutlass.range_constexpr(HPG):
+                        lc[j] = F32(0.0)
+                    for kt in cutlass.range_constexpr(CT):
+                        live = cbase + kt * MT + row < vlen
+                        for j in cutlass.range_constexpr(HPG):
+                            p = F32(0.0)
+                            if live:
+                                p = fp_rn.ex2(fp_rn.fma(sv[kt * HPG + j], F32(C1), F32(0.0) - mc[j]))
+                            lc[j] = fp_rn.add(lc[j], p)
+                            ob[j] = p.to(cutlass.BFloat16)
+                        pidx = (kt * P_STAGE + row * 32 + h0g) // REP
+                        cute.autovec_copy(ob, sPv[pidx, None])
+                    for j in cutlass.range_constexpr(HPG):
+                        x = lc[j]
+                        for sh in cutlass.range_constexpr(5):
+                            x = fp_rn.add(x, cute.arch.shuffle_sync_bfly(x, offset=16 >> sh, mask=-1, mask_and_clamp=31))
+                        lc[j] = x
+                    if lane == 0:
+                        for j in cutlass.range_constexpr(HPG):
+                            sRedS[h0g + j, lg] = lc[j]
                 cute.arch.fence_view_async_tmem_load()
 
             # ---- consume granule g ----
@@ -351,45 +432,125 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
 
         # ---------------- O_c complete: fold or store ----------------
         cute.arch.mbarrier_wait(mbar + (G - 1) % NS, ((G - 1) // NS) % 2)
-        for j in cutlass.range_constexpr(HPG):
-            cute.autovec_copy(sRedS[h0g + j, None], pv4)
-            lc[j] = fp_rn.add(fp_rn.add(pv4[0], pv4[1]), fp_rn.add(pv4[2], pv4[3]))
-
-        for ai in cutlass.range_constexpr(2):
-            tv = cute.make_tensor(tptr + (O_COL + ai * HG + h0g), cute.make_layout((MT, REP), stride=(65536, 1)))
-            cute.copy(tld, thr_ld.partition_S(tv), frg)
-            for j in cutlass.range_constexpr(HPG):
-                oc[ai * HPG + j] = frg[j]
-        cute.arch.fence_view_async_tmem_load()
-
-        if cutlass.const_expr(MODE == SPLIT):
-            for j in cutlass.range_constexpr(HPG):
-                mPO[t, c, h0g + j, row] = oc[j]
-                mPO[t, c, h0g + j, MT + row] = oc[HPG + j]
-            if sub == 0:
+        if cutlass.const_expr(BIG):
+            # PV has drained P: publish the sum partials there
+            if lane == 0:
                 for j in cutlass.range_constexpr(HPG):
-                    mPm[t, c, h0g + j] = mc[j]
-                    mPl[t, c, h0g + j] = lc[j]
+                    sRedS[h0g + j, lg] = lc[j]
+            cute.arch.barrier()
+            for sg in cutlass.range_constexpr(NSUB):
+                for ai in cutlass.range_constexpr(2):
+                    tv = cute.make_tensor(tptr + (O_COL + ai * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
+                    cute.copy(tld, thr_ld.partition_S(tv), frg)
+                    for j in cutlass.range_constexpr(REP):
+                        oc[ai * REP + j] = frg[j]
+                if cutlass.const_expr(MODE == WALK):
+                    if c != 0:
+                        for ai in cutlass.range_constexpr(2):
+                            tv = cute.make_tensor(tptr + (OR_COL + ai * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
+                            cute.copy(tld, thr_ld.partition_S(tv), frg)
+                            for j in cutlass.range_constexpr(REP):
+                                Ow[ai * REP + j] = frg[j]
+                        tv = cute.make_tensor(tptr + (M_COL + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
+                        cute.copy(tld, thr_ld.partition_S(tv), frg)
+                        for j in cutlass.range_constexpr(REP):
+                            mc[j] = frg[j]  # old M
+                cute.arch.fence_view_async_tmem_load()
+                for j in cutlass.range_constexpr(REP):
+                    h = h0g + sg * REP + j
+                    cute.autovec_copy(sRedM[h, None], pv4)
+                    mch = fp_rn.mul(cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3])), F32(C1))
+                    cute.autovec_copy(sRedS[h, None], pv4)
+                    lch = fp_rn.add(fp_rn.add(pv4[0], pv4[1]), fp_rn.add(pv4[2], pv4[3]))
+                    if cutlass.const_expr(MODE == SPLIT):
+                        mPO[t, c, h, row] = oc[j]
+                        mPO[t, c, h, MT + row] = oc[REP + j]
+                        if sub == 0:
+                            mPm[t, c, h] = mch
+                            mPl[t, c, h] = lch
+                    else:
+                        Mo = F32(NEG)
+                        Lo = F32(0.0)
+                        pair = cute.make_rmem_tensor((2,), F32)
+                        po = cute.make_rmem_tensor((2,), F32)
+                        pair[0] = F32(0.0)
+                        pair[1] = F32(0.0)
+                        if c != 0:
+                            Mo = mc[j]
+                            Lo = sL[h]
+                            pair[0] = Ow[j]
+                            pair[1] = Ow[REP + j]
+                        po[0] = oc[j]
+                        po[1] = oc[REP + j]
+                        Mn, Ln = _fold(Mo, Lo, pair, mch, lch, po, 2)
+                        if c == nch - 1:
+                            inv, lse = _finish(Mn, Ln)
+                            mO[t, h, row] = fp_rn.mul(pair[0], inv).to(cutlass.BFloat16)
+                            mO[t, h, MT + row] = fp_rn.mul(pair[1], inv).to(cutlass.BFloat16)
+                            if sub == 0:
+                                mLse[t, h] = lse
+                        Ow[j] = pair[0]
+                        Ow[REP + j] = pair[1]
+                        mc[j] = Mn
+                        lc[sg * REP + j] = Ln  # written to sL by one thread after the end-of-item barrier
+                if cutlass.const_expr(MODE == WALK):
+                    if c != nch - 1:
+                        for ai in cutlass.range_constexpr(2):
+                            for j in cutlass.range_constexpr(REP):
+                                sfrg[j] = Ow[ai * REP + j]
+                            tv = cute.make_tensor(tptr + (OR_COL + ai * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
+                            cute.copy(tst, sfrg, thr_st.partition_D(tv))
+                        for j in cutlass.range_constexpr(REP):
+                            sfrg[j] = mc[j]
+                        tv = cute.make_tensor(tptr + (M_COL + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
+                        cute.copy(tst, sfrg, thr_st.partition_D(tv))
+            cute.arch.fence_view_async_tmem_store()
+            cute.arch.fence_view_async_tmem_load()
         else:
             for j in cutlass.range_constexpr(HPG):
-                pair = cute.make_rmem_tensor((2,), F32)
-                po = cute.make_rmem_tensor((2,), F32)
-                pair[0] = Or[j]
-                pair[1] = Or[HPG + j]
-                po[0] = oc[j]
-                po[1] = oc[HPG + j]
-                Mr[j], Lr[j] = _fold(Mr[j], Lr[j], pair, mc[j], lc[j], po, 2)
-                Or[j] = pair[0]
-                Or[HPG + j] = pair[1]
-            if c == nch - 1:
+                cute.autovec_copy(sRedS[h0g + j, None], pv4)
+                lc[j] = fp_rn.add(fp_rn.add(pv4[0], pv4[1]), fp_rn.add(pv4[2], pv4[3]))
+
+            for ai in cutlass.range_constexpr(2):
+                tv = cute.make_tensor(tptr + (O_COL + ai * HG + h0g), cute.make_layout((MT, REP), stride=(65536, 1)))
+                cute.copy(tld, thr_ld.partition_S(tv), frg)
                 for j in cutlass.range_constexpr(HPG):
-                    inv, lse = _finish(Mr[j], Lr[j])
-                    mO[t, h0g + j, row] = fp_rn.mul(Or[j], inv).to(cutlass.BFloat16)
-                    mO[t, h0g + j, MT + row] = fp_rn.mul(Or[HPG + j], inv).to(cutlass.BFloat16)
-                    if sub == 0:
-                        mLse[t, h0g + j] = lse
+                    oc[ai * HPG + j] = frg[j]
+            cute.arch.fence_view_async_tmem_load()
+
+            if cutlass.const_expr(MODE == SPLIT):
+                for j in cutlass.range_constexpr(HPG):
+                    mPO[t, c, h0g + j, row] = oc[j]
+                    mPO[t, c, h0g + j, MT + row] = oc[HPG + j]
+                if sub == 0:
+                    for j in cutlass.range_constexpr(HPG):
+                        mPm[t, c, h0g + j] = mc[j]
+                        mPl[t, c, h0g + j] = lc[j]
+            else:
+                for j in cutlass.range_constexpr(HPG):
+                    pair = cute.make_rmem_tensor((2,), F32)
+                    po = cute.make_rmem_tensor((2,), F32)
+                    pair[0] = Or[j]
+                    pair[1] = Or[HPG + j]
+                    po[0] = oc[j]
+                    po[1] = oc[HPG + j]
+                    Mr[j], Lr[j] = _fold(Mr[j], Lr[j], pair, mc[j], lc[j], po, 2)
+                    Or[j] = pair[0]
+                    Or[HPG + j] = pair[1]
+                if c == nch - 1:
+                    for j in cutlass.range_constexpr(HPG):
+                        inv, lse = _finish(Mr[j], Lr[j])
+                        mO[t, h0g + j, row] = fp_rn.mul(Or[j], inv).to(cutlass.BFloat16)
+                        mO[t, h0g + j, MT + row] = fp_rn.mul(Or[HPG + j], inv).to(cutlass.BFloat16)
+                        if sub == 0:
+                            mLse[t, h0g + j] = lse
         # sRedM / sRedS, S and O_c TMEM are reused by the next item
         cute.arch.barrier()
+        if cutlass.const_expr(BIG and MODE == WALK):
+            # every thread has read the old L: one thread per head group stores the folded values it computed
+            if sub == 0:
+                for j in cutlass.range_constexpr(HPG):
+                    sL[h0g + j] = lc[j]
 
         if tn != t:
             t = tn
@@ -408,8 +569,10 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
 
 
 @cute.kernel
-def _fixup_kernel(mVlen, mO, mLse, mPm, mPl, mPO, NCH: cutlass.Constexpr):
+def _fixup_kernel(mVlen, mO, mLse, mPm, mPl, mPO, NCH: cutlass.Constexpr, HQ: cutlass.Constexpr):
     """One CTA per (row, head), one thread per d; the chunk partials are loaded together, then folded in order."""
+    HG, CT, _, _, _ = _GEOM[HQ]
+    CHUNK = MT * CT
     tidx, _, _ = cute.arch.thread_idx()
     bid, _, _ = cute.arch.block_idx()
     t = bid // HG
@@ -462,8 +625,10 @@ def _launch(
     stream: cuda.CUstream,
     TOPK: cutlass.Constexpr,
     MODE: cutlass.Constexpr,
-    SMEM: cutlass.Constexpr,
+    HQ: cutlass.Constexpr,
 ):
+    HG, CT, _, _, SMEM = _GEOM[HQ]
+    CHUNK = MT * CT
     q_token_stride = cute.assume(q_token_stride, 8)
     k_token_stride = cute.assume(k_token_stride, 8)
     v_token_stride = cute.assume(v_token_stride, 8)
@@ -485,15 +650,14 @@ def _launch(
         cutlass.BFloat16, cutlass.BFloat16, OperandMajorMode.MN, OperandMajorMode.MN, F32, tcgen05.CtaGroup.ONE, (MT, HG)
     )
     grid = NBLK if cutlass.const_expr(MODE == WALK) else TQ * NCH
-    _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmma_pv, TQ, NBLK, MODE).launch(
+    _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmma_pv, TQ, NBLK, MODE, HQ).launch(
         grid=[grid, 1, 1], block=[NT, 1, 1], smem=SMEM, stream=stream
     )
     if cutlass.const_expr(MODE == SPLIT):
-        _fixup_kernel(mVlen, mO, mLse, mPm, mPl, mPO, NCH).launch(grid=[TQ * HG, 1, 1], block=[FIX_NT, 1, 1], stream=stream)
+        _fixup_kernel(mVlen, mO, mLse, mPm, mPl, mPO, NCH, HQ).launch(grid=[TQ * HG, 1, 1], block=[FIX_NT, 1, 1], stream=stream)
 
 
 _cache = {}
-_SMEM = (NS * MT * GD + HG * D + CT * HG * MT) * 2 + 2 * HG * 4 * 4 + NS * 8 + 4096
 
 
 def _dynamic_tensor(tensor, alignment):
@@ -514,7 +678,7 @@ def run(q, k, v, selected_indices, valid_lengths, out, lse, teacher=None, softma
     if not out.is_contiguous() or not lse.is_contiguous():
         raise ValueError("out and lse must be contiguous")
     MODE = WALK if mode == "walk" else SPLIT
-    nch = topk // CHUNK
+    nch = topk // (MT * _GEOM[hq][1])
     tk = k.shape[0]
     nsm = torch.cuda.get_device_properties(q.device).multi_processor_count
     nblk = min(nsm, tq)
@@ -541,7 +705,7 @@ def run(q, k, v, selected_indices, valid_lengths, out, lse, teacher=None, softma
             options="--enable-tvm-ffi",
             TOPK=topk,
             MODE=MODE,
-            SMEM=_SMEM,
+            HQ=hq,
         )
         _cache[key] = fn
     fn(*args, *scalars)
