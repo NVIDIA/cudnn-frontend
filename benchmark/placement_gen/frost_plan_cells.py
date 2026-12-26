@@ -6,7 +6,7 @@
     python benchmark/placement_gen/frost_plan_cells.py build <sources.json> --out frost_plan_cells.json.gz
     python benchmark/placement_gen/frost_plan_cells.py report [--fixture frost_plan_cells.json.gz]
 
-``placement_cells.json.gz`` prices the default's verdict (FROST or backend) against the two recorded legs; it cannot see a FROST
+``placement_cells/`` prices the default's verdict (FROST or backend) against the two recorded legs; it cannot see a FROST
 default that runs a slower FROST plan than another one the dispatch offers. This fixture records, per cell, every FROST plan a study
 timed on the same inputs, as ratios to the cell's fastest, so the test can price whichever of them the default runs first.
 
