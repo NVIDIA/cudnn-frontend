@@ -3798,7 +3798,7 @@ def test_DSA_sparse_attention_backward_d576_compile_cache_per_device():
     """Two same-architecture GPUs need separate launchables even for identical H96 rank plans."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires two CUDA devices")
-    from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100_d576 as d576
+    d576 = _import_or_skip("cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm100_d576")
 
     artifacts = []
     d576._compile_d576_2cta.cache_clear()

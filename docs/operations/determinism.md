@@ -1198,7 +1198,8 @@ for replay, batch-invariance, and stress-test results.
   `deterministic=True`. Sparse attention backward requires unique active
   indices per query, except in SM90 plans without `cli_target` and in
   SM100/SM103 plans that store dKV in conflict-rank storage, which accept
-  duplicate indices: BF16 H128 two-CTA plans and generic plans for which
+  duplicate indices. These include BF16 H128 D512 and H96/H128 D576
+  two-CTA plans using conflict-rank records, and generic plans for which
   `deterministic_dkv_mode` selects records or the chain relay.
   With 32 heads on SM90, sparse indexer backward reproduces BF16 and FP32 dK
   for a fixed batch layout. Reordering query rows can change which dK plane
