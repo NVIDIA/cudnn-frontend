@@ -435,7 +435,7 @@ or causal flag, does not enable masking.
 - **Implementation**: Select the underlying SDPA implementation:
   - `AUTO` (default): Auto-selects the best implementation. Recommended for most users.
   - `COMPOSITE`: Standard cuDNN graph representing SDPA as distinct operations.
-  - `UNIFIED`: Optimized fused SDPA operation (cuDNN 9.13.1+). Supports a subset of features including block masking.
+  - `UNIFIED`: Optimized fused SDPA operation: the forward from cuDNN 9.13.1 (supports a subset of features including block masking), the FP16 / BF16, FP8 and MXFP8 backward from cuDNN 9.30 (see `sdpa_backward` and `sdpa_fp8_backward`).
 
 - **Unfuse FMA** (`unfuse_fma`): Uses unfused mul/add in the softmax computation.
 
@@ -824,6 +824,9 @@ SDPA_backward_attributes& set_deterministic_algorithm(bool const value);
 
 SDPA_backward_attributes& set_compute_data_type(DataType_t const value);
 
+// Sets the underlying SDPA backward implementation to use (default is AUTO).
+SDPA_backward_attributes& set_implementation(AttentionImplementation_t value);
+
 ```
 
 #### Python API
@@ -843,6 +846,8 @@ graph.sdpa_backward(
     use_padding_mask=False,               # Enable variable sequence length masking
     seq_len_q=None,                       # Per-batch query sequence lengths
     seq_len_kv=None,                      # Per-batch key/value sequence lengths
+    cu_seq_len_q=None,                    # Cumulative query sequence lengths (UNIFIED only)
+    cu_seq_len_kv=None,                   # Cumulative key/value sequence lengths (UNIFIED only)
     max_total_seq_len_q=None,             # Q-side token capacity, including inter-sequence gaps
     max_total_seq_len_kv=None,            # KV-side token capacity, including inter-sequence gaps
     diagonal_alignment=TOP_LEFT,          # Diagonal alignment (must match forward)
@@ -850,6 +855,7 @@ graph.sdpa_backward(
     diagonal_band_right_bound=None,       # Right bound (must match forward)
     dropout=None,                         # Dropout config (must match forward)
     use_deterministic_algorithm=False,    # Force deterministic gradient computation
+    implementation=AUTO,                  # SDPA backward implementation: AUTO, COMPOSITE, UNIFIED
     compute_data_type=NOT_SET,            # Computation data type
     name=None,                            # Operation name
 )
@@ -870,6 +876,7 @@ graph.sdpa_backward(
 - `use_padding_mask` (Optional[bool]): Enable variable sequence length masking. Must match forward pass.
 - `seq_len_q` (Optional[cudnn_tensor]): Per-batch query sequence lengths.
 - `seq_len_kv` (Optional[cudnn_tensor]): Per-batch key/value sequence lengths.
+- `cu_seq_len_q`, `cu_seq_len_kv` (Optional[cudnn_tensor]): Cumulative sequence lengths (prefix sums with a leading 0), as on the forward `sdpa`; an alternative to `seq_len_q` / `seq_len_kv` with the `UNIFIED` implementation.
 - `max_total_seq_len_q` (Optional[int]): Token-axis capacity bound for the ragged Q side, including gaps between sequences. Used for workspace allocation. The bound must cover the token positions addressed by Q, O, dO, Stats and dQ. Defaults to `None` (no explicit packed-capacity bound).
 - `max_total_seq_len_kv` (Optional[int]): Token-axis capacity bound for the ragged K/V side, including gaps between sequences. Used for workspace allocation. The bound must cover the token positions addressed by K, V, dK and dV. Defaults to `None` (no explicit packed-capacity bound).
 - `diagonal_alignment` (Optional[cudnn.diagonal_alignment]): Must match the forward pass.
@@ -878,6 +885,7 @@ graph.sdpa_backward(
 - `dropout` (Optional[tuple]): Dropout configuration. Must match the forward pass to ensure the same dropout mask is applied.
 - `use_deterministic_algorithm` (Optional[bool]): If True, forces deterministic gradient computation. This ensures bitwise-identical results across multiple runs but may be slower. Default is False.
   - **Known issue (backward, f16/bf16, cc 9.0)**: backend engine 6 returns a wrong dQ (and, with fewer KV heads than query heads, a wrong dK) for a deterministic dense graph whose head pair is inside `128 < d_qk <= 192`, `64 < d_v <= 128` other than (192, 128), unless the mask is causal on the top-left diagonal. The frontend keeps the engine off such graphs until a cuDNN release with the fix is recorded in `DETERMINISTIC_DENSE_DQ_FIXED_IN` (`python/cudnn/sdpa/bwd/backend_guard.py`); the remaining backend engines and FROST serve them. Packed graphs and graphs without the deterministic request are not affected.
+- `implementation` (Optional[cudnn.attention_implementation]): SDPA backward implementation to use. `AUTO` (default), `COMPOSITE`, or `UNIFIED`. `UNIFIED` lowers the whole backward pass to a single cuDNN SDPA backward operation and requires cuDNN 9.30 or newer. It covers dense and ragged (THD) layouts with arbitrary strides, GQA / MQA, padding masks, cumulative sequence lengths (`cu_seq_len_q` / `cu_seq_len_kv`) and ragged offset multipliers, the sink token, bias and dBias, ALiBi, diagonal band masks, score modifiers, dropout and the deterministic algorithm, on SM8x, SM9x, SM10x and SM12x; the backend decides per architecture which of these a given graph can run. `UNIFIED` reports `GRAPH_NOT_SUPPORTED` for a graph its backend declines; `AUTO` picks `UNIFIED` where it serves the graph and `COMPOSITE` otherwise, and keeps `COMPOSITE` on backends older than 9.30.
 - `compute_data_type` (Optional[cudnn.data_type]): Data type for internal computation.
 - `name` (Optional[str]): Name for the operation.
 
@@ -1390,8 +1398,11 @@ graph.sdpa_fp8_backward(
     dSink_token=None,
     max_total_seq_len_q=None,
     max_total_seq_len_kv=None,
+    implementation=cudnn.attention_implementation.AUTO,
 )
 ```
+
+`implementation` (C++: `SDPA_fp8_backward_attributes::set_implementation`) selects the FP8 backward implementation, as for `sdpa_backward`: `UNIFIED` lowers the per-tensor FP8 or MXFP8 backward to the single cuDNN SDPA backward operation, carrying the descale, scale and amax tensors, and requires cuDNN 9.30 or newer; `COMPOSITE` builds the graph of separate operations; `AUTO` (default) currently selects `COMPOSITE`, so `UNIFIED` is opt-in. The unified FP8 backward accepts FP8 or FP16 / BF16 O and dQ / dK / dV; which architectures, head dimensions and layouts run is up to the backend.
 
 ```
 Args:

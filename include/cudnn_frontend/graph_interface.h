@@ -3816,11 +3816,27 @@ class Graph : public ICudnn, public INode {
                                     std::make_unique<UnifiedSDPANode>(std::move(sdpa_attributes), context));
                         }
                     } else if (tag == "SDPA_BWD") {
-                        auto sdpa_bwd_attributes = j_sub_node.get<SDPA_backward_attributes>();
+                        // JSON written before the unified backward node existed has no "implementation" key and
+                        // was always lowered through the composite node.
+                        auto j_sdpa_bwd = j_sub_node;
+                        if (!j_sdpa_bwd.contains("implementation")) {
+                            j_sdpa_bwd["implementation"] = AttentionImplementation_t::COMPOSITE;
+                        }
+                        auto sdpa_bwd_attributes = j_sdpa_bwd.get<SDPA_backward_attributes>();
                         CHECK_TENSORS(sdpa_bwd_attributes);
                         FILL_GLOBAL_IO_TENSOR_MAP(sdpa_bwd_attributes);
-                        sub_nodes.emplace_back(
-                            std::make_unique<CompositeSDPABackwardNode>(std::move(sdpa_bwd_attributes), context));
+                        switch (sdpa_bwd_attributes.implementation) {
+                            case AttentionImplementation_t::AUTO:
+                                return {error_code_t::INVALID_VALUE,
+                                        "Implementation cannot be AUTO in serialized form"};
+                            case AttentionImplementation_t::COMPOSITE:
+                                sub_nodes.emplace_back(std::make_unique<CompositeSDPABackwardNode>(
+                                    std::move(sdpa_bwd_attributes), context));
+                                break;
+                            case AttentionImplementation_t::UNIFIED:
+                                sub_nodes.emplace_back(
+                                    std::make_unique<UnifiedSDPABackwardNode>(std::move(sdpa_bwd_attributes), context));
+                        }
                     } else if (tag == "MATMUL") {
                         auto matmul_attributes = j_sub_node.get<Matmul_attributes>();
                         CHECK_TENSORS(matmul_attributes);
@@ -5410,7 +5426,12 @@ Graph::sdpa_fp8_backward(std::shared_ptr<Tensor_attributes> q,
     attributes.inputs[SDPA_fp8_backward_attributes::input_names::Scale_S]  = scale_s;
     attributes.inputs[SDPA_fp8_backward_attributes::input_names::Scale_dP] = scale_dp;
 
-    sub_nodes.emplace_back(std::make_unique<SDPAFP8BackwardNode>(std::move(attributes), context));
+    // AUTO stays on the composite node for FP8 / MXFP8 backward; UNIFIED is opt-in.
+    if (attributes.implementation == AttentionImplementation_t::UNIFIED) {
+        sub_nodes.emplace_back(std::make_unique<UnifiedSDPAFP8BackwardNode>(std::move(attributes), context));
+    } else {
+        sub_nodes.emplace_back(std::make_unique<SDPAFP8BackwardNode>(std::move(attributes), context));
+    }
 
     return {dQ, dK, dV, Amax_dQ, Amax_dK, Amax_dV, Amax_dP};
 }
@@ -5468,7 +5489,12 @@ Graph::sdpa_fp8_backward(std::shared_ptr<Tensor_attributes> q,
     attributes.inputs[SDPA_fp8_backward_attributes::input_names::Descale_dO]   = descale_dO;
     attributes.inputs[SDPA_fp8_backward_attributes::input_names::Descale_dO_T] = descale_dO_T;
 
-    sub_nodes.emplace_back(std::make_unique<SDPAFP8BackwardNode>(std::move(attributes), context));
+    // AUTO stays on the composite node for FP8 / MXFP8 backward; UNIFIED is opt-in.
+    if (attributes.implementation == AttentionImplementation_t::UNIFIED) {
+        sub_nodes.emplace_back(std::make_unique<UnifiedSDPAFP8BackwardNode>(std::move(attributes), context));
+    } else {
+        sub_nodes.emplace_back(std::make_unique<SDPAFP8BackwardNode>(std::move(attributes), context));
+    }
 
     return {dQ, dK, dV, Amax_dQ, Amax_dK, Amax_dV};
 }
@@ -5494,7 +5520,23 @@ Graph::sdpa_backward(std::shared_ptr<Tensor_attributes> q,
     auto dK = attributes.outputs[SDPA_backward_attributes::output_names::dK] = output_tensor(attributes.name + "::dK");
     auto dV = attributes.outputs[SDPA_backward_attributes::output_names::dV] = output_tensor(attributes.name + "::dV");
 
-    sub_nodes.emplace_back(std::make_unique<CompositeSDPABackwardNode>(std::move(attributes), context));
+    if (attributes.implementation == AttentionImplementation_t::AUTO) {
+        // Sets attributes.implementation to a supporting implementation,
+        // or leaves as AUTO if none found
+        attributes._auto_select_implementation(context);
+    }
+
+    switch (attributes.implementation) {
+        case AttentionImplementation_t::AUTO:
+            throw std::runtime_error("No suitable implementation for given SDPA_backward_attributes");
+            break;
+        case AttentionImplementation_t::COMPOSITE:
+            sub_nodes.emplace_back(std::make_unique<CompositeSDPABackwardNode>(std::move(attributes), context));
+            break;
+        case AttentionImplementation_t::UNIFIED:
+            sub_nodes.emplace_back(std::make_unique<UnifiedSDPABackwardNode>(std::move(attributes), context));
+            break;
+    }
 
     return {dQ, dK, dV};
 }

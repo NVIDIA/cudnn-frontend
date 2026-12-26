@@ -1315,4 +1315,337 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
 #endif
 };
 
+
+// Per-tensor FP8 and MXFP8 SDPA backward lowered to one cuDNN SDPA_BWD operation (the unified backward engine),
+// selected with SDPA_fp8_backward_attributes::set_implementation(UNIFIED). The ports map onto the operation's FP8
+// attributes (cuDNN 9.30.0); the frontend keeps its Q_T / K_T / dO_T names for MXFP8's sequence-quantized copies,
+// which the backend calls Q / K / DO_SEQ_QUANT. The engine decides what it supports; the frontend only lowers.
+class UnifiedSDPAFP8BackwardNode : public NodeCRTP<UnifiedSDPAFP8BackwardNode> {
+    using input_names  = SDPA_fp8_backward_attributes::input_names;
+    using output_names = SDPA_fp8_backward_attributes::output_names;
+
+    bool
+    has_input(input_names name) const {
+        auto it = attributes.inputs.find(name);
+        return it != attributes.inputs.end() && it->second != nullptr;
+    }
+
+    bool
+    has_output(output_names name) const {
+        auto it = attributes.outputs.find(name);
+        return it != attributes.outputs.end() && it->second != nullptr;
+    }
+
+    // MXFP8 scales are E8M0 block-scale grids with the F8_128x4 reordering (as in SDPAFP8BackwardNode).
+    bool
+    is_mxfp8_scaling() const {
+        if (!has_input(input_names::Descale_Q)) return false;
+        auto const& descale_q = attributes.inputs.at(input_names::Descale_Q);
+        return descale_q->get_data_type() == DataType_t::FP8_E8M0 &&
+               descale_q->get_reordering_type() == TensorReordering_t::F8_128x4;
+    }
+
+   public:
+    SDPA_fp8_backward_attributes attributes;
+
+    UnifiedSDPAFP8BackwardNode(SDPA_fp8_backward_attributes&& attributes_, detail::Context const& context)
+        : NodeCRTP(context), attributes(std::move(attributes_)) {}
+
+    Type
+    getType() override final {
+        return Type::SDPA_BWD;
+    }
+
+    error_t
+    pre_validate_node() const override final {
+        CUDNN_FE_LOG_LABEL_ENDL("INFO: Validating UnifiedSDPAFP8BackwardNode " << attributes.name);
+
+        RETURN_CUDNN_FRONTEND_ERROR_IF(detail::get_backend_version() < 93000,
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "The unified FP8 / MXFP8 SDPA backward requires cuDNN 9.30.0");
+        bool const mxfp8 = is_mxfp8_scaling();
+        std::vector<input_names> required{input_names::Q,
+                                          input_names::K,
+                                          input_names::V,
+                                          input_names::O,
+                                          input_names::dO,
+                                          input_names::Stats,
+                                          input_names::Descale_Q,
+                                          input_names::Descale_K,
+                                          input_names::Descale_V,
+                                          input_names::Descale_dO};
+        if (mxfp8) {
+            required.insert(required.end(),
+                            {input_names::Q_T,
+                             input_names::K_T,
+                             input_names::dO_T,
+                             input_names::dO_f16,
+                             input_names::Descale_Q_T,
+                             input_names::Descale_K_T,
+                             input_names::Descale_dO_T});
+        } else {
+            required.insert(required.end(),
+                            {input_names::Descale_S,
+                             input_names::Descale_dP,
+                             input_names::Scale_S,
+                             input_names::Scale_dP,
+                             input_names::Scale_dQ,
+                             input_names::Scale_dK,
+                             input_names::Scale_dV});
+        }
+        for (auto name : required) {
+            RETURN_CUDNN_FRONTEND_ERROR_IF(!has_input(name),
+                                           error_code_t::ATTRIBUTE_NOT_SET,
+                                           "The unified FP8 / MXFP8 SDPA backward is missing a required input");
+        }
+        // The backend regenerates no FP8 dropout mask and takes no dropout mask input.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.dropout_probability.has_value() || has_input(input_names::Dropout_mask),
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "The unified FP8 / MXFP8 SDPA backward does not support dropout");
+        // Only SM10x has the deterministic two-kernel plan (the operation's determinism attribute selects it);
+        // elsewhere the engine has only the atomic dQ path.
+        CHECK_CUDNN_FRONTEND_ERROR(context.populate_sm_version_from_device());
+        RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.is_deterministic_algorithm && context.get_sm_version() / 10 != 10,
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "The unified FP8 SDPA backward has no deterministic algorithm outside SM10x");
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            has_output(output_names::DSINK_TOKEN) && !has_input(input_names::SINK_TOKEN),
+            error_code_t::ATTRIBUTE_NOT_SET,
+            "If dsink is set, sink also needs to be set.");
+        return {error_code_t::OK, ""};
+    }
+
+    error_t
+    infer_properties_node() override final {
+        for (auto& key : {input_names::SEQ_LEN_Q, input_names::SEQ_LEN_KV}) {
+            auto const it = attributes.inputs.find(key);
+            if (it != attributes.inputs.end()) promote_1d_index_tensor_to_4d(it->second);
+        }
+        for (auto& [key, value] : attributes.inputs) {
+            CUDNN_FRONTEND_UNUSED(key);
+            if (value != nullptr) promote_1d_index_tensor_to_4d(value->get_ragged_offset());
+        }
+        for (auto& [key, value] : attributes.outputs) {
+            CUDNN_FRONTEND_UNUSED(key);
+            if (value != nullptr) promote_1d_index_tensor_to_4d(value->get_ragged_offset());
+        }
+
+        // dQ / dK / dV default to the layouts of Q / K / V, the amax outputs to FP32 scalars.
+        auto like = [&](output_names out, input_names in) {
+            if (!has_output(out)) return;
+            auto const& t = attributes.outputs.at(out);
+            if (t->get_dim().empty() && t->get_stride().empty()) {
+                auto const& src = attributes.inputs.at(in);
+                t->set_dim(src->get_dim()).set_stride(src->get_stride());
+            }
+        };
+        like(output_names::dQ, input_names::Q);
+        like(output_names::dK, input_names::K);
+        like(output_names::dV, input_names::V);
+        for (auto out : {output_names::Amax_dQ, output_names::Amax_dK, output_names::Amax_dV, output_names::Amax_dP}) {
+            if (!has_output(out)) continue;
+            auto const& t = attributes.outputs.at(out);
+            if (t->get_dim().empty()) t->set_dim({1, 1, 1, 1}).set_stride({1, 1, 1, 1});
+            if (t->get_data_type() == DataType_t::NOT_SET) t->set_data_type(DataType_t::FLOAT);
+        }
+        return {error_code_t::OK, ""};
+    }
+
+    error_t
+    expand_node() override final {
+        attributes.fill_from_context(context);
+
+        // A by-value attention scale becomes a pass-by-value scalar tensor.
+        if (attributes.attn_scale_value.has_value()) {
+            attributes.inputs[input_names::Attn_scale] =
+                std::make_shared<Tensor_attributes>(attributes.attn_scale_value.value());
+        }
+
+        // The backend applies the score-modifier subgraph to the recomputed scores: bias, then the diagonal band.
+        if (attributes.has_bias()) {
+            if (!subgraph) init_subgraph();
+            subgraph_output =
+                attn::score_modifiers::bias(subgraph, subgraph_output, attributes.inputs[input_names::Bias]);
+        }
+        if (attributes.left_bound.has_value() || attributes.right_bound.has_value()) {
+            if (!subgraph) init_subgraph();
+            auto s_q  = attributes.inputs[input_names::Q]->get_dim()[2];
+            auto s_kv = attributes.inputs[input_names::K]->get_dim()[2];
+            auto s_q_ptr = has_input(input_names::SEQ_LEN_Q) ? attributes.inputs[input_names::SEQ_LEN_Q] : nullptr;
+            auto s_kv_ptr = has_input(input_names::SEQ_LEN_KV) ? attributes.inputs[input_names::SEQ_LEN_KV] : nullptr;
+            subgraph_output = attn::score_modifiers::sliding_window_mask(subgraph,
+                                                                         subgraph_output,
+                                                                         attributes.diagonal_alignment,
+                                                                         attributes.left_bound,
+                                                                         attributes.right_bound,
+                                                                         s_q,
+                                                                         s_kv,
+                                                                         s_q_ptr,
+                                                                         s_kv_ptr,
+                                                                         nullptr,
+                                                                         nullptr,
+                                                                         /*compile_time_fill=*/true);
+        }
+        if (subgraph) {
+            subgraph_output->set_name(attributes.name + "::subgraph_output");
+            sub_nodes.emplace_back(std::static_pointer_cast<INode>(subgraph));
+        }
+        return {error_code_t::OK, ""};
+    }
+
+    error_t
+    create_cudnn_operations(
+        std::unordered_set<Tensor_attributes::uid_t>& uids_involved_in_operations,
+        std::vector<std::shared_ptr<cudnn_frontend::Operation>>& operations,
+        managed_backend_descriptor_t& raw_operations,
+        std::unordered_map<int64_t, std::shared_ptr<cudnn_frontend::Tensor>>& tensors) const override final {
+        CUDNN_FRONTEND_UNUSED(operations);
+        CUDNN_FE_LOG_LABEL("INFO: Building UnifiedSDPAFP8BackwardNode operations " << attributes.name << " ");
+        auto cudnn_ver_error =
+            error_t{error_code_t::GRAPH_NOT_SUPPORTED, "The unified FP8 / MXFP8 SDPA backward requires cuDNN 9.30.0"};
+
+#if (CUDNN_VERSION >= 93000)
+        NV_CUDNN_FE_DYNAMIC_CHECK_CUDNN_BACKEND_VERSION(93000, cudnn_ver_error);
+        auto op = make_shared_backend_pointer((cudnnBackendDescriptorType_t)CUDNN_BACKEND_OPERATION_SDPA_BWD_DESCRIPTOR);
+
+        auto set_desc = [&](std::shared_ptr<Tensor_attributes> const& tensor,
+                            cudnnBackendAttributeName_t attr) -> error_t {
+            if (tensor == nullptr) return {error_code_t::OK, ""};
+            auto backend_desc = tensors[tensor->get_uid()]->get_desc()->get_backend_descriptor();
+            _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(
+                op->get_backend_descriptor(), attr, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &backend_desc));
+            return {error_code_t::OK, ""};
+        };
+        auto in  = [&](input_names name) { return has_input(name) ? attributes.inputs.at(name) : nullptr; };
+        auto out = [&](output_names name) { return has_output(name) ? attributes.outputs.at(name) : nullptr; };
+
+        bool const mxfp8 = is_mxfp8_scaling();
+        // The dO the dot(dO, O) pre-pass reads: MXFP8's 16-bit copy goes to DO_F16, the FP8 dO to DODDESC.
+        std::vector<std::pair<std::shared_ptr<Tensor_attributes>, cudnnBackendAttributeName_t>> ports = {
+            {in(input_names::Q), CUDNN_ATTR_OPERATION_SDPA_BWD_QDESC},
+            {in(input_names::K), CUDNN_ATTR_OPERATION_SDPA_BWD_KDESC},
+            {in(input_names::V), CUDNN_ATTR_OPERATION_SDPA_BWD_VDESC},
+            {in(input_names::O), CUDNN_ATTR_OPERATION_SDPA_BWD_ODESC},
+            {in(input_names::dO), CUDNN_ATTR_OPERATION_SDPA_BWD_DODDESC},
+            {in(input_names::Stats), CUDNN_ATTR_OPERATION_SDPA_BWD_STATSDESC},
+            {in(input_names::Attn_scale), CUDNN_ATTR_OPERATION_SDPA_BWD_SCALEDESC},
+            {in(input_names::SEQ_LEN_Q), CUDNN_ATTR_OPERATION_SDPA_BWD_SEQ_LEN_QDESC},
+            {in(input_names::SEQ_LEN_KV), CUDNN_ATTR_OPERATION_SDPA_BWD_SEQ_LEN_KVDESC},
+            {in(input_names::SINK_TOKEN), CUDNN_ATTR_OPERATION_SDPA_BWD_SINK_DESC},
+            {out(output_names::DSINK_TOKEN), CUDNN_ATTR_OPERATION_SDPA_BWD_DSINK_DESC},
+            {out(output_names::dQ), CUDNN_ATTR_OPERATION_SDPA_BWD_DQDESC},
+            {out(output_names::dK), CUDNN_ATTR_OPERATION_SDPA_BWD_DKDESC},
+            {out(output_names::dV), CUDNN_ATTR_OPERATION_SDPA_BWD_DVDESC},
+            {in(input_names::Descale_Q), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_QDESC},
+            {in(input_names::Descale_K), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_KDESC},
+            {in(input_names::Descale_V), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_VDESC},
+            {in(input_names::Descale_dO), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_DODESC},
+            {out(output_names::Amax_dQ), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DQDESC},
+            {out(output_names::Amax_dK), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DKDESC},
+            {out(output_names::Amax_dV), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DVDESC},
+        };
+        if (mxfp8) {
+            ports.insert(ports.end(),
+                         {{in(input_names::Q_T), CUDNN_ATTR_OPERATION_SDPA_BWD_Q_SEQ_QUANT_DESC},
+                          {in(input_names::K_T), CUDNN_ATTR_OPERATION_SDPA_BWD_K_SEQ_QUANT_DESC},
+                          {in(input_names::dO_T), CUDNN_ATTR_OPERATION_SDPA_BWD_DO_SEQ_QUANT_DESC},
+                          {in(input_names::Descale_Q_T), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_Q_SEQ_QUANT_DESC},
+                          {in(input_names::Descale_K_T), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_K_SEQ_QUANT_DESC},
+                          {in(input_names::Descale_dO_T), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_DO_SEQ_QUANT_DESC},
+                          {in(input_names::dO_f16), CUDNN_ATTR_OPERATION_SDPA_BWD_DO_F16_DESC}});
+        } else {
+            ports.insert(ports.end(),
+                         {{in(input_names::Descale_O), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_ODESC},
+                          {in(input_names::Descale_S), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_SDESC},
+                          {in(input_names::Descale_dP), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_DPDESC},
+                          {in(input_names::Scale_S), CUDNN_ATTR_OPERATION_SDPA_BWD_SCALE_SDESC},
+                          {in(input_names::Scale_dP), CUDNN_ATTR_OPERATION_SDPA_BWD_SCALE_DPDESC},
+                          {in(input_names::Scale_dQ), CUDNN_ATTR_OPERATION_SDPA_BWD_SCALE_DQDESC},
+                          {in(input_names::Scale_dK), CUDNN_ATTR_OPERATION_SDPA_BWD_SCALE_DKDESC},
+                          {in(input_names::Scale_dV), CUDNN_ATTR_OPERATION_SDPA_BWD_SCALE_DVDESC},
+                          {out(output_names::Amax_dP), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DPDESC}});
+        }
+        for (auto const& [tensor, attr] : ports) {
+            CHECK_CUDNN_FRONTEND_ERROR(set_desc(tensor, attr));
+        }
+
+        if (attributes.is_deterministic_algorithm) {
+            _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(op->get_backend_descriptor(),
+                                                           CUDNN_ATTR_OPERATION_SDPA_BWD_IS_DETERMINISTIC,
+                                                           CUDNN_TYPE_BOOLEAN,
+                                                           1,
+                                                           &attributes.is_deterministic_algorithm));
+        }
+
+        for (auto [value, attr] : {std::pair{attributes.max_total_seq_len_q, CUDNN_ATTR_OPERATION_SDPA_BWD_MAX_TOTAL_SEQ_LEN_Q},
+                                   std::pair{attributes.max_total_seq_len_kv, CUDNN_ATTR_OPERATION_SDPA_BWD_MAX_TOTAL_SEQ_LEN_KV}}) {
+            if (!value.has_value()) continue;
+            int64_t total = value.value();
+            _CUDNN_CHECK_CUDNN_ERROR(
+                detail::set_attribute(op->get_backend_descriptor(), attr, CUDNN_TYPE_INT64, 1, &total));
+        }
+
+        if (subgraph) {
+            CHECK_CUDNN_FRONTEND_ERROR(attn::score_modifiers::build_operation_subgraph(subgraph));
+            auto subgraph_cudnn   = std::static_pointer_cast<ICudnn>(subgraph);
+            auto backend_subgraph = subgraph_cudnn->get_operation_graph()->get_raw_desc();
+            _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(op->get_backend_descriptor(),
+                                                           CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH,
+                                                           CUDNN_TYPE_BACKEND_DESCRIPTOR,
+                                                           1,
+                                                           &backend_subgraph));
+            int64_t input_uid  = subgraph_input->get_uid();
+            int64_t output_uid = subgraph_output->get_uid();
+            _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(
+                op->get_backend_descriptor(), CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH_INPUT_UID, CUDNN_TYPE_INT64, 1, &input_uid));
+            _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(
+                op->get_backend_descriptor(), CUDNN_ATTR_OPERATION_SDPA_BWD_SUBGRAPH_OUTPUT_UID, CUDNN_TYPE_INT64, 1, &output_uid));
+            uids_involved_in_operations.insert(subgraph_cudnn->variant_pack_uids.begin(),
+                                               subgraph_cudnn->variant_pack_uids.end());
+        }
+
+        _CUDNN_CHECK_CUDNN_ERROR(detail::finalize(op->get_backend_descriptor()));
+        raw_operations.push_back(op);
+
+        auto const& non_virtual_uids = attributes.get_non_virtual_uids();
+        uids_involved_in_operations.insert(non_virtual_uids.begin(), non_virtual_uids.end());
+        return {error_code_t::OK, ""};
+#else
+        CUDNN_FRONTEND_UNUSED(uids_involved_in_operations);
+        CUDNN_FRONTEND_UNUSED(raw_operations);
+        CUDNN_FRONTEND_UNUSED(tensors);
+        return cudnn_ver_error;
+#endif
+    }
+
+#ifndef CUDNN_FRONTEND_SKIP_JSON_LIB
+    virtual void
+    serialize(json& j) const override final {
+        j             = attributes;
+        j["is_mxfp8"] = is_mxfp8_scaling();
+        j.update(is_mxfp8_scaling() ? R"({"tag": "SDPA_MXFP8_BWD"})"_json : R"({"tag": "SDPA_FP8_BWD"})"_json);
+    }
+#endif
+
+   private:
+    std::shared_ptr<Graph> subgraph;  // Score-modifier subgraph applied to the recomputed scores
+    std::shared_ptr<Tensor_attributes> subgraph_input;
+    std::shared_ptr<Tensor_attributes> subgraph_output;
+
+    void
+    init_subgraph() {
+        subgraph               = std::make_shared<Graph>();
+        auto subgraph_node     = std::static_pointer_cast<INode>(subgraph);
+        subgraph_node->context = context;
+        subgraph_input         = std::make_shared<Tensor_attributes>();
+        subgraph_input->set_is_virtual(true);
+        subgraph_input->set_name(attributes.name + "::subgraph_input");
+        auto const& q_dim = attributes.inputs[input_names::Q]->get_dim();
+        auto s_kv         = attributes.inputs[input_names::K]->get_dim()[2];
+        subgraph_input->set_dim({q_dim[0], q_dim[1], q_dim[2], s_kv});
+        subgraph_input->set_stride({q_dim[1] * q_dim[2] * s_kv, q_dim[2] * s_kv, s_kv, 1});
+        subgraph_output = subgraph_input;
+    }
+};
+
 }  // namespace cudnn_frontend::graph

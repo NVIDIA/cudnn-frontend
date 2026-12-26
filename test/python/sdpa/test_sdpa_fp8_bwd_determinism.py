@@ -38,7 +38,7 @@ def _strides(dim):
     return tuple(stride)
 
 
-def _graph(mode, b, deterministic, plan=True):
+def _graph(mode, b, deterministic, plan=True, implementation=cudnn.attention_implementation.AUTO):
     """The backward graph at batch b, with its heuristics plan list when plan is set. Returns (graph, handle, ports,
     dims): name -> graph tensor and its dims."""
     handle = cudnn.create_handle()
@@ -55,7 +55,13 @@ def _graph(mode, b, deterministic, plan=True):
     scalar = lambda name: tensor(name, (1, 1, 1, 1), DT.FLOAT)
     q, k, v, dO = tensor("q", q_dim, DT.FP8_E4M3), tensor("k", k_dim, DT.FP8_E4M3), tensor("v", k_dim, DT.FP8_E4M3), tensor("dO", q_dim, DT.FP8_E4M3)
     stats = tensor("stats", (b, H_Q, S, 1), DT.FLOAT)
-    common = dict(attn_scale=D**-0.5, use_deterministic_algorithm=deterministic, diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT, right_bound=0)
+    common = dict(
+        attn_scale=D**-0.5,
+        use_deterministic_algorithm=deterministic,
+        implementation=implementation,
+        diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT,
+        right_bound=0,
+    )
     if mode == "fp8":
         o = tensor("o", q_dim, DT.FP8_E4M3)
         names = ("dsq", "dsk", "dsv", "dso", "dsdo", "dss", "dsdp", "ss", "sdq", "sdk", "sdv", "sdp")
@@ -252,9 +258,12 @@ def test_deterministic_backward_replays_and_is_batch_invariant(mode):
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9 or cudnn.backend_version() < 90100,
     reason="checked on Hopper, whose FP8 backward is the backend one alone",
 )
-def test_deterministic_request_declines_on_hopper():
+@pytest.mark.parametrize("implementation", ["COMPOSITE", "UNIFIED"])
+def test_deterministic_request_declines_on_hopper(implementation):
     """Hopper's backend FP8 backward accumulates dQ atomically, so a deterministic request has no plan."""
+    if implementation == "UNIFIED" and cudnn.backend_version() < 93000:
+        pytest.skip("the unified FP8 backward needs cuDNN 9.30+")
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="no deterministic algorithm"):
-        g = _graph("fp8", 1, deterministic=True)[0]
+        g = _graph("fp8", 1, deterministic=True, implementation=getattr(cudnn.attention_implementation, implementation))[0]
         g.check_support()
         g.build_plans()
