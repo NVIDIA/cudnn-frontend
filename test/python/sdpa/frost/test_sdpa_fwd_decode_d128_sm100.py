@@ -359,8 +359,8 @@ def test_heuristics_propose_the_decode_tile_for_decode_and_mtp_shapes():
 @pytest.mark.L0
 def test_heuristics_keep_the_prefill_tile_when_the_rows_overflow_one_tile():
     """S_q * G > 128 on the packed leg and dense prefill shapes list both widths
-    (the wave rule picks the lead, issue #1518); THD, paged K/V and the other
-    flavors stay on cga2.  The unpacked runner-up of an overflowing packed leg
+    (the wave rule picks the lead, issue #1518); THD's unsplit legs, paged K/V
+    and the other flavors stay on cga2.  The unpacked runner-up of an overflowing packed leg
     is judged on ITS rows (S_q per head): see
     test_heuristics_decode_geometry_follows_the_selected_packing."""
     nine = _plans(_facts(s_q=9))  # 9 * 16 = 144 packed rows; 9 unpacked
@@ -369,7 +369,10 @@ def test_heuristics_keep_the_prefill_tile_when_the_rows_overflow_one_tile():
     assert {p.knobs.cga for p in _plans(_facts(s_q=512, h_q=8, h_kv=8, s_kv=512, padded=False))} == {1, 2}
     assert {p.knobs.cga for p in _plans(_facts(s_q=2048, causal=True, padded=False))} == {1, 2}
     assert all(p.knobs.cga == 2 for p in _plans(_facts(s_q=9, has_paged_kv=True, page_size=16)) if p.knobs.pack_gqa)
-    assert all(p.knobs.cga == 2 for p in _plans(_facts(thd=True)))
+    thd = _plans(_facts(thd=True))
+    assert all(p.knobs.cga == 2 for p in thd if (p.knobs.split_kv or 1) == 1)
+    # Short-Q nonpaged THD leads with the single-Q KV split, which runs one CTA per cluster.
+    assert (thd[0].knobs.split_kv or 1) > 1 and thd[0].knobs.cga == 1
     # The dedicated small-head owners decline D256. Swap-AB intentionally
     # serves both paged D128 and D256, so keep it out of this negative control.
     from cudnn.sdpa.fwd.heuristics import recommend
