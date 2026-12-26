@@ -524,7 +524,8 @@ def test_training_bundle_fields_match_public_contracts():
         "route_slots",
         "activation_norms",
     ]
-    assert [field.name for field in fields(MoeEpTrainingBackwardOutputs)] == [
+    bwd_fields = [field.name for field in fields(MoeEpTrainingBackwardOutputs)]
+    assert bwd_fields[:8] == [
         "grad_activation",
         "dprob",
         "fc1_b",
@@ -533,6 +534,20 @@ def test_training_bundle_fields_match_public_contracts():
         "fc2_sfa",
         "fc2_b",
         "fc2_sfb",
+    ]
+    assert bwd_fields == [
+        "grad_activation",
+        "dprob",
+        "fc1_b",
+        "fc1_sfb",
+        "fc2_a",
+        "fc2_sfa",
+        "fc2_b",
+        "fc2_sfb",
+        "fc1_wgrad_a",
+        "fc1_wgrad_sfa",
+        "wgrad_expert_offsets",
+        "wgrad_valid_route_counts",
     ]
 
 
@@ -1443,6 +1458,38 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
     with pytest.raises(ValueError, match="EP group is bound to cuda:1, got training device cuda:0"):
         op.prepare_training(device=0)
     assert op._execution_state.backend is None
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("fused", [False, True])
+def test_nvfp4_overlap_margin_failure_reaches_all_ranks(monkeypatch, fused):
+    from cudnn.moe_ep import MoeEpDataPathConfig, _nvfp4_compat
+
+    device = torch.device("cuda", 0)
+    config = _training_public_config(drop_on_overflow=False, physical_recv_pool_rows=1024)
+    op = MoeEp(replace(config, data_path=MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=fused)))
+    _attach_mock_training_group(op, SimpleNamespace(bound_device_id=device))
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "device", lambda selected: contextlib.nullcontext())
+    monkeypatch.setattr(_nvfp4_compat, "require_nvfp4_cutedsl", lambda *args: None)
+    failures = []
+
+    def gather(output, value, *, group):
+        # Replay the failing rank's actual entry payload on the healthy peer.
+        if not failures:
+            assert isinstance(value, _TrainingPreflightError)
+            failures.append(value)
+        output[:] = [failures[0], value]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "bad")
+    with pytest.raises(ValueError, match="CUDNNFE_CLUSTER_OVERLAP_MARGIN"):
+        op.prepare_training(device=device)
+    monkeypatch.delenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN")
+    with pytest.raises(RuntimeError, match="prepare_training entry.*rank 0.*CUDNNFE_CLUSTER_OVERLAP_MARGIN"):
+        op.prepare_training(device=device)
+    assert op._training_state is None
 
 
 @pytest.mark.cpu_only_test
