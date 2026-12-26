@@ -643,7 +643,8 @@ def _shard_name(cell) -> str:
 
 
 def shard_files(data) -> dict:
-    """``{file name: text}`` of the fixture ``data`` (``{"meta", "cells"}``) as shards."""
+    """``{file name: text}`` of the fixture ``data`` (``{"meta", "cells"}``) as shards. Each head records its shard's cell
+    count (``cells``), which ``read_fixture`` checks, so a truncated shard fails to load."""
     meta = data["meta"]
     studies = meta.get("studies", {})
     boards = {k: v for k, v in meta.items() if k not in ("studies", "study_replay")}
@@ -658,18 +659,45 @@ def shard_files(data) -> dict:
     for name in sorted(set(by) | set(studies) | set(boards)):
         assert re.fullmatch(r"[A-Za-z0-9_.-]+", name), name
         head = dict(studies[name], study=name) if name in studies else dict(boards[name], board=name)
+        head["cells"] = len(by[name])
         files[f"{name}.jsonl"] = "".join(_line(r) + "\n" for r in [head] + sorted(by[name], key=_cell_order))
     if meta.get("study_replay"):
         files[REPLAY_SHARD] = "".join(_line(r) + "\n" for r in sorted(set(meta["study_replay"])))
     return files
 
 
+def _owned(out_dir) -> list:
+    """Entries of ``out_dir`` that are not shards this writer wrote (a shard: ``<name>.jsonl`` whose first line is the head
+    of board or study ``name``, or the replay shard)."""
+    foreign = []
+    for name in sorted(os.listdir(out_dir)):
+        path = os.path.join(out_dir, name)
+        if name == REPLAY_SHARD and os.path.isfile(path):
+            continue
+        try:
+            with open(path) as fh:
+                head = json.loads(fh.readline())
+            ok = name.endswith(".jsonl") and isinstance(head, dict) and f"{head.get('board') or head.get('study')}.jsonl" == name
+        except (OSError, ValueError):
+            ok = False
+        if not ok:
+            foreign.append(name)
+    return foreign
+
+
 def write_shards(data, out_dir):
-    """Rewrite ``out_dir`` as the shards of ``data``; a shard ``data`` no longer has is removed."""
+    """Rewrite ``out_dir`` as the shards of ``data``; a shard ``data`` no longer has is removed. Refuses, before touching
+    anything, a fixture with no cells or a directory holding anything but shards."""
+    if not data["cells"]:
+        raise SystemExit("refusing to write a fixture with no cells")
     files = shard_files(data)
+    if os.path.isdir(out_dir):
+        foreign = _owned(out_dir)
+        if foreign:
+            raise SystemExit(f"{out_dir} holds entries that are not fixture shards; move them first: {foreign[:10]}")
     os.makedirs(out_dir, exist_ok=True)
     for name in os.listdir(out_dir):
-        if name.endswith(".jsonl") and name not in files:
+        if name not in files:
             os.remove(os.path.join(out_dir, name))
     for name, text in files.items():
         with open(os.path.join(out_dir, name), "w") as fh:
@@ -687,8 +715,9 @@ def read_fixture(path):
 
 def apply_edits(base, edited, current):
     """``current`` with the edits that turn ``base`` into ``edited``: cells (as lines, with multiplicity) removed or added,
-    board and study meta replaced or dropped, replay commits added. Raises on a removed cell ``current`` does not hold, or on
-    a board or study whose meta both the edits and ``current`` changed, or whose cell count no longer matches its meta."""
+    board and study meta replaced, added or dropped, replay commits added. Cell counts are not compared (the writer
+    derives them). Raises on a removed cell ``current`` does not hold, on a board or study whose meta both sides changed,
+    and on one both sides added."""
     lines = lambda d: collections.Counter(_line(c) for c in d["cells"])  # noqa: E731
     gone, new, have = lines(base) - lines(edited), lines(edited) - lines(base), lines(current)
     missing = gone - have
@@ -696,26 +725,24 @@ def apply_edits(base, edited, current):
         raise SystemExit(f"{sum(missing.values())} cells the edits remove or replace are not in the current fixture (edited there too): {list(missing)[:5]}")
     cells = have - gone + new
     meta = json.loads(json.dumps(current["meta"]))
+    uncounted = lambda v: None if v is None else {k: x for k, x in v.items() if k != "cells"}  # noqa: E731
     both = []
     for key in ("studies", None):
         old = base["meta"].get(key, {}) if key else {k: v for k, v in base["meta"].items() if k not in ("studies", "study_replay")}
         mine = edited["meta"].get(key, {}) if key else {k: v for k, v in edited["meta"].items() if k not in ("studies", "study_replay")}
         into = meta.setdefault("studies", {}) if key else meta
         for k in set(old) | set(mine):
-            if old.get(k) == mine.get(k):
+            o, m, c = uncounted(old.get(k)), uncounted(mine.get(k)), uncounted(into.get(k))
+            if o == m:
                 continue
-            if into.get(k) not in (old.get(k), mine.get(k)):
-                both.append(k)  # the current fixture changed this board or study too (e.g. another branch added the same study)
-            elif k in mine:
+            if c not in (o, m) or (o is None and c is not None):
+                both.append(k)  # the current fixture changed or added this board or study too (e.g. another branch's study)
+            elif m is not None:
                 into[k] = mine[k]
             else:
                 into.pop(k, None)
     if both:
-        raise SystemExit(f"boards or studies the edits change that the current fixture changed too: {sorted(both)}")
-    rows = collections.Counter(json.loads(line).get("study") for line in cells.elements())
-    off = {k: (v.get("cells"), rows[k]) for k, v in meta.get("studies", {}).items() if v.get("cells") != rows[k]}
-    if off:
-        raise SystemExit(f"studies whose meta count no longer matches their cells (both sides edited them): {off}")
+        raise SystemExit(f"boards or studies the edits change that the current fixture changed or added too: {sorted(both)}")
     replay = set(meta.get("study_replay", [])) | (set(edited["meta"].get("study_replay", [])) - set(base["meta"].get("study_replay", [])))
     if replay:
         meta["study_replay"] = sorted(replay)
@@ -724,6 +751,8 @@ def apply_edits(base, edited, current):
 
 def shard(src, out_dir, base=None):
     data = read_fixture(src)
+    if not data["cells"]:
+        raise SystemExit(f"{src} holds no fixture cells")
     if base is not None:
         data = apply_edits(read_fixture(base), data, read_fixture(out_dir))
     write_shards(data, out_dir)

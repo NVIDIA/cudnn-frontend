@@ -80,7 +80,8 @@ _SIG = (
 
 def read_fixture(path):
     """``{"meta", "cells"}`` of a shard directory or a ``.json.gz`` file. A board shard's first line is
-    ``{"board", "cc", "sm"}``, a study shard's ``{"study", "sm", "cells"}``; later lines are cells, in file order."""
+    ``{"board", "cc", "sm", "cells"}``, a study shard's ``{"study", "sm", "cells"}``; later lines are cells, in file order.
+    A shard whose cell count is not its head's ``cells`` (truncated or hand-edited) is refused."""
     if not os.path.isdir(path):
         with gzip.open(path, "rt") as fh:
             return json.load(fh)
@@ -92,6 +93,8 @@ def read_fixture(path):
             meta["study_replay"] = rows
             continue
         head, body = rows[0], rows[1:]
+        if head.get("cells") != len(body):
+            raise ValueError(f"{name}: its head counts {head.get('cells')} cells, the shard holds {len(body)}")
         if "study" in head:
             meta["studies"][head.pop("study")] = head
         else:
@@ -270,7 +273,6 @@ def test_default_dispatch_is_near_best_on_every_recorded_cell():
 def test_fixture_is_well_formed():
     data = _fixture()
     assert data["cells"]
-    per_study = defaultdict(int)
     for cell in data["cells"]:
         assert cell["dir"] in ("fwd", "bwd") and cell["dflt"] in ("frost", "backend")
         assert min(cell["be"], cell["fr"]) == 1 and cell["plan"]
@@ -280,14 +282,12 @@ def test_fixture_is_well_formed():
         assert isinstance(cell.get("fe_timed"), bool), f"cell without fe_timed: {_shape(cell)}"
         if cell["board"] == "study":
             assert cell["study"] in data["meta"]["studies"]
-            per_study[cell["study"]] += 1
         else:
             assert tuple(cell["facts"]["device_cc"]) == tuple(data["meta"][cell["board"]]["cc"])
         assert isinstance(cell["facts"].get("backend_lead_engine", 0), int)
         pools = cell["facts"].get("paged_pool_counts")
         if pools:
             assert [cell["facts"]["k_t"][0][0], cell["facts"]["v_t"][0][0]] == pools
-    assert {k: v["cells"] for k, v in data["meta"]["studies"].items()} == dict(per_study), "a study's meta does not count its cells"
 
 
 @pytest.mark.L0
@@ -312,8 +312,12 @@ def _builder():
 def test_fixture_shards_are_canonical():
     """Every checked-in shard is exactly what the builder writes for the fixture it holds (meta first, sorted keys, cells in
     the builder's order), so placement PRs that edit different cells touch different lines."""
-    files = _builder().shard_files(read_fixture(FIXTURE))
-    on_disk = sorted(n for n in os.listdir(FIXTURE) if n.endswith(".jsonl"))
+    builder = _builder()
+    data = read_fixture(FIXTURE)
+    boards = {tuple(v["cc"]) for k, v in data["meta"].items() if k not in ("studies", "study_replay")}
+    assert boards == builder.PUBLIC_CC, f"a public part has no board shard, or a board shard is not public: {boards ^ builder.PUBLIC_CC}"
+    files = builder.shard_files(data)
+    on_disk = sorted(os.listdir(FIXTURE))
     assert sorted(files) == on_disk
     for name in on_disk:
         with open(os.path.join(FIXTURE, name)) as fh:
@@ -353,9 +357,41 @@ def test_shard_edits_carry_onto_a_fixture_that_moved(tmp_path):
     assert sorted(os.listdir(tmp_path)) == ["gb200.jsonl", "s_new.jsonl", "study_replay.jsonl"]
     with pytest.raises(SystemExit, match="not in the current fixture"):
         builder.apply_edits(base, edited, dict(moved, cells=[cell(1), cell(3)]))
-    other = dict(moved, meta=dict(moved["meta"], studies={"s_new": {"sm": 152, "cells": 2}}))
-    with pytest.raises(SystemExit, match="changed too"):
+    other = dict(moved, meta=dict(moved["meta"], studies={"s_new": {"sm": 152, "cells": 1}}), cells=moved["cells"] + [cell(6, study="s_new")])
+    with pytest.raises(SystemExit, match="changed or added too"):
         builder.apply_edits(base, edited, other)
+
+
+@pytest.mark.L0
+def test_shard_writer_touches_only_its_own_shards(tmp_path):
+    """The writer refuses, before changing anything, a directory holding files it did not write (a raw capture, a file
+    under a shard's name) and an input with no cells; it removes a stale shard of its own."""
+    builder = _builder()
+    data = read_fixture(FIXTURE)
+    small = {"meta": {"a100": data["meta"]["a100"], "studies": {}}, "cells": [c for c in data["cells"] if c["board"] == "a100"][:3]}
+    builder.write_shards(
+        dict(
+            small,
+            meta=dict(small["meta"], studies={"old_study": {"sm": 108, "cells": 1}}),
+            cells=small["cells"] + [dict(small["cells"][0], board="study", study="old_study")],
+        ),
+        str(tmp_path),
+    )
+    assert (tmp_path / "old_study.jsonl").exists()
+    builder.write_shards(small, str(tmp_path))
+    assert sorted(os.listdir(tmp_path)) == ["a100.jsonl"], "a stale shard of the writer's own stays"
+    for name, text in (("cap_x.jsonl", '{"key": 1, "facts": {}}\n'), ("holdout.json", "{}"), ("gb200.jsonl", '{"key": 2}\n')):
+        (tmp_path / name).write_text(text)
+        before = {p.name: p.read_text() for p in tmp_path.iterdir()}
+        with pytest.raises(SystemExit, match="not fixture shards"):
+            builder.write_shards(dict(small, meta=dict(small["meta"], gb200=data["meta"]["gb200"])), str(tmp_path))
+        assert {p.name: p.read_text() for p in tmp_path.iterdir()} == before, f"{name}: the refused write changed the directory"
+        (tmp_path / name).unlink()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(SystemExit, match="no fixture cells"):
+        builder.shard(str(empty), str(tmp_path))
+    assert sorted(os.listdir(tmp_path)) == ["a100.jsonl", "empty"] and (tmp_path / "a100.jsonl").read_text() == builder.shard_files(small)["a100.jsonl"]
 
 
 @pytest.mark.L0
