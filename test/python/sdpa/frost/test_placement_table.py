@@ -96,7 +96,7 @@ def test_entries_are_well_formed_and_name_known_rows():
         )
         # A planned-launch group (`_sm120_dense_q_plan`) keys SM120 padded-Q paged prefill only.
         assert not _SM120_PLAN_GROUP.fullmatch(group) or (row, phase, layout) == ("sdpa_fwd_prefill_sm120", "prefill", "paged"), key
-        assert mask != "window_narrow" or (row, phase) == ("sdpa_bwd_sm80", "prefill_det"), key  # a row-local key
+        assert mask != "window_narrow" or (row in pt.SM80_DET_NARROW_WINDOW_ROWS and phase == "prefill_det"), key  # a row-local key
         assert group != "gqa_body" or (row, layout, phase in ("mtp", "prefill")) == ("sdpa_fwd_prefill_sm120", "paged", True), key
         sm100_window_q1 = (row, phase, layout, mask) == ("sdpa_fwd_prefill_sm100", "q1", "paged", "window")
         sm107_paged_thd = (row, phase, layout) == ("sdpa_fwd_prefill_sm107", "prefill_thd", "paged") and heads in ((512, 512), (192, 192))
@@ -487,17 +487,18 @@ def test_small_part_trails_only_below_its_sm_bound(dtype):
 
 @pytest.mark.L0
 def test_non_bshd_trails_only_off_the_bshd_layout():
-    """Study sm90_bwd_xfer_20261212: a class in NON_BSHD_TRAILS trails on a graph whose tensors are not all BSHD-physical, and answers from
-    its entry as before on a BSHD graph."""
+    """Studies sm90_bwd_xfer_20261212 and sm8x_bwd_bhsd_xfer_20261226: a class in NON_BSHD_TRAILS trails on a graph whose tensors are not
+    all BSHD-physical, and answers from its entry as before on a BSHD graph."""
     for (row, cc), classes in pt.NON_BSHD_TRAILS.items():
         seen, led = set(), False
         for key, entry in pt.TABLE.items():
             if key[0] != row or key[1] != cc or key[2] != "bf16" or key[3:9] not in classes:
                 continue
             (dims, phase, layout, mask, sink, group), s = key[3:9], 2048 + (1 if key[9] else 0)
-            assert phase.startswith("prefill") and layout == "dense" and mask in ("none", "causal_br") and not sink, key  # built below
+            assert phase.startswith("prefill") and layout == "dense" and mask in ("none", "causal_br", "window") and not sink, key  # built below
             f = dict(b=2, h_q=16, h_kv=16 if group == "mha" else 4, s_q=s, s_kv=s, d_qk=dims[0], d_v=dims[1], has_paged_kv=False)
-            f.update(causal=mask == "causal_br", deterministic=phase.endswith("_det"), device_cc=cc, device_sm_count=132)
+            f.update(causal=mask != "none", window_left=1023 if mask == "window" else None)  # 1023: wider than any narrow-window key
+            f.update(deterministic=phase.endswith("_det"), device_cc=cc, device_sm_count=132)
             assert pt.class_key(row, _facts(**f))[3:10] == key[3:10], key
             assert pt.lookup(row, _facts(**f, bshd_layout=False)) is False, key
             assert pt.lookup(row, _facts(**f)) == pt._answer(entry, _facts(**f)), key
