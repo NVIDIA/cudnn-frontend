@@ -1280,13 +1280,6 @@ SDPA_backward_attributes::verify_sdpa_backward_support_surface_for_implementatio
                         "Unified SDPA backward node needs a ragged (packed) Stats tensor for ragged layouts"};
             }
             if (q_ragged) {
-                int64_t const d_qk =
-                    inputs.at(input_names::Q)->get_dim().size() == 4 ? inputs.at(input_names::Q)->get_dim()[3] : 0;
-                if (unified_sm_major == 10 && (is_deterministic_algorithm || d_qk == 256)) {
-                    return {error_code_t::GRAPH_NOT_SUPPORTED,
-                            "Unified SDPA backward node doesn't yet support ragged (packed) layouts with the "
-                            "deterministic algorithm or d = 256 on SM10x"};
-                }
                 if (unified_sm_major == 9 && is_deterministic_algorithm && has_output(output_names::dBias)) {
                     return {error_code_t::GRAPH_NOT_SUPPORTED,
                             "Unified SDPA backward node doesn't yet support ragged (packed) layouts with the "
