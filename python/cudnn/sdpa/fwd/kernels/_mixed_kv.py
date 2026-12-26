@@ -39,11 +39,12 @@ def _packed_asm(src_dtype, out_dtype, *, global_src=False):
     )
 
 
-def _alu_widen(x: str, y: str, high: int, src_dtype, out_dtype) -> str:
+def _alu_widen(x: str, y: str, high: int, src_dtype, out_dtype, sm80: bool = False) -> str:
     """Widen FP8 bytes ``2 * high`` and ``2 * high + 1`` of ``x`` into the half pair ``y`` with integer ops and one
     exact power-of-two multiply, off the conversion pipe. The byte's exponent and mantissa land in the half's fields
     unrebiased, which scales every value (subnormals included) by 2^(src bias - dst bias); the multiply restores it.
-    NaN and Inf codes may widen to finite values."""
+    NaN and Inf codes may widen to finite values. ``sm80``: the BF16 multiply is ``fma.rn.bf16x2`` with a -0 addend
+    (``mul.rn.bf16x2`` needs sm_90); the product is exact, so the sum is the product, signed zeros included."""
     e4m3 = src_dtype == cutlass.Float8E4M3FN
     bf16 = out_dtype == cutlass.BFloat16
     shift = (11 if e4m3 else 10) - (7 if bf16 else 10)
@@ -53,6 +54,8 @@ def _alu_widen(x: str, y: str, high: int, src_dtype, out_dtype) -> str:
         return asm.replace(" t,", f" {y},")
     asm += f" and.b32 m, t, 0x7F007F00; shr.b32 m, m, {shift}; lop3.b32 {y}, m, t, 0x80008000, 0xF8;"
     one = (exp + (127 if bf16 else 15)) << (7 if bf16 else 10)
+    if sm80 and bf16:
+        return asm + f" mov.b32 t, {hex(one << 16 | one)}; mov.b32 m, 0x80008000; fma.rn.bf16x2 {y}, {y}, t, m;"
     return asm + f" mov.b32 t, {hex(one << 16 | one)}; mul.rn.{'bf16x2' if bf16 else 'f16x2'} {y}, {y}, t;"
 
 

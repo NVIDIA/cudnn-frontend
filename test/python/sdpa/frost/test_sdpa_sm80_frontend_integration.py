@@ -37,6 +37,10 @@ def _is_sm80() -> bool:
 
 
 _SM80 = pytest.mark.skipif(not _is_sm80(), reason="needs an SM80 (A100) GPU")
+_SM8X = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability(torch.cuda.current_device()) in ((8, 0), (8, 6), (8, 9))),
+    reason="needs a cc 8.0 / 8.6 / 8.9 GPU (the SM80 row's parts)",
+)
 
 
 def _has_supported_cutedsl() -> bool:
@@ -161,8 +165,8 @@ def _fp8_kv_decode_graph(kv_dtype, b=2, h_q=8, h_kv=2, s_kv=1024, d=D):
 @pytest.mark.L0
 @pytest.mark.parametrize("kv_dtype", _FP8_KV, ids=["e4m3", "e5m2"])
 def test_fp8_kv_sm8x_rows_decline_alike(kv_dtype):
-    """Every SM8x forward row declines half Q with FP8 K/V for the missing FP8 path, not for its head-dim envelope."""
-    facts = dataclasses.replace(ga.analyze(_fp8_kv_decode_graph(kv_dtype)), device_cc=(8, 0))
+    """Outside the FP8 K/V head dims every SM8x forward row declines for the missing FP8 path, not for its head-dim envelope."""
+    facts = dataclasses.replace(ga.analyze(_fp8_kv_decode_graph(kv_dtype, d=256)), device_cc=(8, 0))
     rows = [sp for sp in engines_fwd.ENGINE_SPECS if sp.capabilities.sm_hi < 90]
     assert rows
     for sp in rows:
@@ -173,7 +177,7 @@ def test_fp8_kv_sm8x_rows_decline_alike(kv_dtype):
 @pytest.mark.L0
 @pytest.mark.parametrize("kv_dtype", _FP8_KV, ids=["e4m3", "e5m2"])
 def test_fp8_kv_no_plan_names_sm80_first(kv_dtype):
-    g = _fp8_kv_decode_graph(kv_dtype)
+    g = _fp8_kv_decode_graph(kv_dtype, d=256)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="has no FP8 attention path") as info:
         g.validate()
         g.build_operation_graph()
@@ -183,6 +187,176 @@ def test_fp8_kv_no_plan_names_sm80_first(kv_dtype):
     message = str(info.value)
     # Other architectures' rows are listed after this device's reasons.
     assert message.index("has no FP8 attention path") < message.index("current device is")
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [64, 128])
+def test_fp8_kv_served_by_owner_row(d):
+    facts = dataclasses.replace(ga.analyze(_fp8_kv_decode_graph(cudnn.data_type.FP8_E4M3, d=d)), device_cc=(8, 0))
+    assert engines_fwd.mismatch(_fwd_caps(facts), facts) is None
+
+
+_TORCH_FP8 = {cudnn.data_type.FP8_E4M3: torch.float8_e4m3fn, cudnn.data_type.FP8_E5M2: torch.float8_e5m2}
+_TORCH_IO = {torch.bfloat16: cudnn.data_type.BFLOAT16, torch.float16: _HALF}
+
+
+def _run_fp8_kv(q, k, v, lk, table, s_kv, descale=None, plan=None, attn_scale=None, knobs=None):
+    """Run the SM80 owner's plan (or the plan named ``plan``) over BSHD Q with dense or paged K/V; returns (O, Stats, plan name).
+    ``knobs`` ({knob name: value}) overrides the chosen plan's knobs."""
+    d = q.shape[-1]
+    lq = torch.full((q.shape[0], 1, 1, 1), q.shape[2], dtype=torch.int32, device="cuda")
+
+    def build():
+        g = cudnn.pygraph(io_data_type=_TORCH_IO[q.dtype], intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        tq, tk, tv, tlq, tlk = (g.tensor_like(x) for x in (q, k, v, lq, lk))
+        for t, x in ((tk, k), (tv, v)):
+            t.set_data_type(next((c for c, td in _TORCH_FP8.items() if td == x.dtype), _TORCH_IO.get(x.dtype)))
+        kw, pack = {}, {tq: q, tk: k, tv: v, tlq: lq, tlk: lk}
+        if table is not None:
+            tt = g.tensor_like(table)
+            kw = dict(paged_attention_k_table=tt, paged_attention_v_table=tt, paged_attention_max_seq_len_kv=s_kv)
+            pack[tt] = table
+        for name, value in zip(("descale_k", "descale_v"), descale or ()):
+            node = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+            kw[name], pack[node] = node, torch.full((1, 1, 1, 1), value, dtype=torch.float32)
+        o, stats = g.sdpa(
+            q=tq,
+            k=tk,
+            v=tv,
+            generate_stats=True,
+            attn_scale=d**-0.5 if attn_scale is None else attn_scale,
+            use_causal_mask_bottom_right=True,
+            use_padding_mask=True,
+            seq_len_q=tlq,
+            seq_len_kv=tlk,
+            **kw,
+        )
+        o.set_output(True).set_dim(list(q.shape)).set_stride(list(q.stride()))
+        stats.set_output(True).set_data_type(cudnn.data_type.FLOAT)
+        g.validate()
+        g.build_operation_graph()
+        return g, o, stats, pack
+
+    g, o, stats, pack = build()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.check_support()
+    names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
+    owner = sm80_owner(d, d, table is not None)
+    index = names.index(plan) if plan is not None else next(i for i, n in enumerate(names) if n.startswith(owner))
+    if knobs:
+        engine, chosen = g.get_engine_and_knobs_at_index(index)
+        chosen = {**chosen, **{getattr(cudnn.knob_type, name): value for name, value in knobs.items()}}
+        g, o, stats, pack = build()
+        g.create_execution_plan(engine, chosen)
+        g.check_support()
+        names, index = [g.get_plan_name_at_index(0)], 0
+    o_buf = torch.full_like(q, float("nan"))
+    stats_buf = torch.full((*q.shape[:3], 1), float("nan"), dtype=torch.float32, device="cuda")
+    pack.update({o: o_buf, stats: stats_buf})
+    g.build_plan_at_index(index)
+    ws = torch.empty(max(g.get_workspace_size_plan_at_index(index), 1), dtype=torch.uint8, device="cuda")
+    g.execute_plan_at_index(pack, ws, index=index)
+    torch.cuda.synchronize()
+    return o_buf, stats_buf, names[index]
+
+
+def _fp8_kv_inputs(q_dtype, kv_dtype, d, page, s_q, b=2, h_q=8, h_kv=2, s_kv=640):
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    q = torch.randn(b, s_q, h_q, d, device="cuda", dtype=q_dtype, generator=gen).permute(0, 2, 1, 3)
+    if page:
+        pages = b * (s_kv // page)
+        shape = (pages, h_kv, page, d)
+        table = torch.randperm(pages, device="cuda", dtype=torch.int32, generator=gen).view(b, 1, s_kv // page, 1).contiguous()
+    else:
+        shape, table = (b, h_kv, s_kv, d), None
+    k = (torch.randn(shape, device="cuda", generator=gen) * 2).to(_TORCH_FP8[kv_dtype])
+    v = torch.randn(shape, device="cuda", generator=gen).to(_TORCH_FP8[kv_dtype])
+    lk = torch.tensor([s_kv, s_kv - 77], dtype=torch.int32, device="cuda").view(b, 1, 1, 1)
+    return q, k, v, lk, table, s_kv
+
+
+_FP8_KV_CASES = [
+    pytest.param(torch.bfloat16, cudnn.data_type.FP8_E4M3, 128, 0, 4, marks=pytest.mark.L0, id="bf16-e4m3-d128-dense-q4"),
+    pytest.param(torch.float16, cudnn.data_type.FP8_E5M2, 64, 16, 1, marks=pytest.mark.L0, id="f16-e5m2-d64-paged-q1"),
+] + [
+    pytest.param(qt, kt, d, page, s_q, marks=pytest.mark.L1, id=f"{str(qt)[6:]}-{kt.name}-d{d}-p{page}-q{s_q}")
+    for qt in (torch.bfloat16, torch.float16)
+    for kt in _FP8_KV
+    for d in (64, 128)
+    for page in (0, 16)
+    for s_q in (1, 192)
+]
+
+
+@_SM8X
+@pytest.mark.parametrize("q_dtype,kv_dtype,d,page,s_q", _FP8_KV_CASES)
+def test_fp8_kv_matches_widened_plan(q_dtype, kv_dtype, d, page, s_q):
+    """FP8 K/V is widened exactly to the Q dtype on load: O and Stats bytes equal the same plan over pre-widened K/V."""
+    q, k, v, lk, table, s_kv = _fp8_kv_inputs(q_dtype, kv_dtype, d, page, s_q)
+    o, stats, plan = _run_fp8_kv(q, k, v, lk, table, s_kv)
+    o_ref, stats_ref, _ = _run_fp8_kv(q, k.to(q_dtype), v.to(q_dtype), lk, table, s_kv, plan=plan)
+    assert torch.equal(o.view(torch.uint8), o_ref.view(torch.uint8)), plan
+    assert torch.equal(stats.view(torch.uint8), stats_ref.view(torch.uint8)), plan
+
+
+@_SM8X
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [0, 16], ids=["dense", "paged"])
+def test_fp8_kv_descales(page):
+    """descale_k scales the logits and descale_v the output (power-of-two scales keep the reference exact)."""
+    dk, dv = 0.5, 2.0
+    q, k, v, lk, table, s_kv = _fp8_kv_inputs(torch.bfloat16, cudnn.data_type.FP8_E4M3, 128, page, 4)
+    o, stats, plan = _run_fp8_kv(q, k, v, lk, table, s_kv, descale=(dk, dv))
+    o_ref, stats_ref, _ = _run_fp8_kv(q, (k.float() * dk).to(q.dtype), v.to(q.dtype), lk, table, s_kv, plan=plan)
+    torch.testing.assert_close(o.float(), o_ref.float() * dv, rtol=0, atol=2e-2)
+    torch.testing.assert_close(stats, stats_ref, rtol=0, atol=1e-4)
+
+
+@_SM8X
+@pytest.mark.L0
+@pytest.mark.parametrize("split", [1, 2])
+def test_fp8_kv_descale_v_applies_after_split_reduction(split):
+    """Each split's partial is the softmax average over its own keys: scaling it by descale_v before the reduction overflows
+    the half dtype (2 x 49152 > 65504) although the final O, 2 x 49152 / 2, is finite."""
+    d, s_kv = 64, 1024
+    q = torch.zeros(1, 1, 1, d, dtype=torch.float16, device="cuda")
+    k = torch.zeros(1, 1, s_kv, d, device="cuda").to(torch.float8_e5m2)
+    v = torch.zeros(1, 1, s_kv, d, device="cuda")
+    v[:, :, : s_kv // 2] = 49152.0
+    v = v.to(torch.float8_e5m2)
+    lk = torch.full((1, 1, 1, 1), s_kv, dtype=torch.int32, device="cuda")
+    o, stats, plan = _run_fp8_kv(q, k, v, lk, None, s_kv, descale=(1.0, 2.0), knobs={"SPLIT_KV": split})
+    assert f"SPLIT_KV={split}" in plan, plan
+    assert torch.equal(o, torch.full_like(o, 49152.0)), (plan, o.float().unique())
+    torch.testing.assert_close(stats, torch.full_like(stats, math.log(s_kv)), rtol=0, atol=1e-4)
+
+
+@_SM8X
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "kv_dtype,attn_scale,descale",
+    [
+        pytest.param(torch.float8_e5m2, 1.0, (math.log(2) / 2, 1.0), id="e5m2-folded-scale-half"),
+        pytest.param(torch.float8_e5m2, None, None, id="e5m2"),
+        pytest.param(torch.float16, None, None, id="f16"),
+    ],
+)
+def test_query_with_no_visible_key_returns_empty_row(kv_dtype, attn_scale, descale):
+    """Bottom-right causal over Q 64 / KV 63 leaves query 0 without a visible key while its tile stays live: that row is
+    O = 0 and Stats = -inf, never the average of V over the masked columns."""
+    d, s = 64, 64
+    q = torch.zeros(1, 1, s, d, dtype=torch.float16, device="cuda")
+    k = torch.zeros(1, 1, s, d, device="cuda").to(kv_dtype)
+    v = torch.ones(1, 1, s, d, device="cuda").to(kv_dtype)
+    lk = torch.full((1, 1, 1, 1), s - 1, dtype=torch.int32, device="cuda")
+    o, stats, plan = _run_fp8_kv(q, k, v, lk, None, s, descale=descale, attn_scale=attn_scale)
+    assert torch.equal(o[0, 0, 0], torch.zeros_like(o[0, 0, 0])), (plan, o[0, 0, 0].unique())
+    assert stats[0, 0, 0, 0].item() == -math.inf, (plan, stats[0, 0, 0, 0].item())
+    # Query i > 0 sees keys 0 .. i - 1, all with score 0 and V = 1.
+    assert torch.equal(o[0, 0, 1:], torch.ones_like(o[0, 0, 1:])), plan
+    visible = torch.arange(1, s, dtype=torch.float32, device="cuda")
+    torch.testing.assert_close(stats[0, 0, 1:, 0], visible.log(), rtol=0, atol=1e-4)
 
 
 @_SM80
