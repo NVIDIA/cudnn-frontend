@@ -5966,7 +5966,7 @@ def _sm107_shared_swap_plan(facts, offered: Dict[str, int]) -> Optional[PlanConf
     """The leading plan for Rubin half D64 / D128 single-token decode on the SM100 swap-AB body's 128-wide rendering
     (``sm107/shared_f16_swap_ab/contract.py``), split by the decode-tile model, or None outside its measured domain: S_q 1,
     a page pool or a dense cache declared without per-batch lengths (a padded dense cache stays unsplit on this row), no
-    sink."""
+    sink. The body splits the window-narrowed range, so a window's tiles are what the split prices."""
     from .kernels.sm107.shared_f16_swap_ab import contract as owner
 
     if owner.NAME not in offered or facts.s_q != 1 or facts.has_sink or (facts.padded and not facts.has_paged_kv) or not facts.device_sm_count:
@@ -5974,7 +5974,7 @@ def _sm107_shared_swap_plan(facts, offered: Dict[str, int]) -> Optional[PlanConf
     group = facts.h_q // facts.h_kv if facts.h_kv > 0 and facts.h_q % facts.h_kv == 0 else 1
     split = choose_decode_tile_split_kv(
         units=facts.b * (facts.h_kv if group > 1 else facts.h_q),
-        kv_tiles=_ceil_div(facts.s_kv, 128),
+        kv_tiles=_swa_kv_tiles(facts, token_span=facts.s_q, tile_n=128),
         sm_count=facts.device_sm_count,
         q_tile=owner.QUERY_TILE,
         launch_cost=0.0 if facts.cuda_graph_replay else _DECODE_TILE_SPLIT_LAUNCH_COST_CC107,

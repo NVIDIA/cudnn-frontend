@@ -91,6 +91,23 @@ def test_swap_ab_split_falls_with_launch_size():
 
 
 @pytest.mark.cpu_only_test
+@pytest.mark.parametrize("window", [512, 2048])
+def test_swap_ab_split_counts_the_window(window):
+    """The body splits the window-narrowed range: over 131072 paged keys a windowed graph splits no further than the window's live
+    tiles, and the unwindowed one wider."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    offered = _offered()
+    full = _facts(d=128, group=8, paged=True, padded=True, b=1, s_kv=131072)
+    windowed = replace(full, window_left=window, causal=True, bottom_right=True)
+    split = heuristics.recommend("A", windowed, offered)[0].knobs.split_kv
+    assert split <= -(-(window + 128) // 128) + 1, split
+    assert heuristics.recommend("A", full, offered)[0].knobs.split_kv > split
+
+
+@pytest.mark.cpu_only_test
 def test_swap_ab_trails_the_backend_until_measured():
     """Placement ranks the row after the backend for every graph it serves."""
     from cudnn.sdpa.fwd import engines, heuristics, placement
