@@ -2410,6 +2410,7 @@ class BlackwellFmhaBackwardDQ256:
         # (bN, bK, RestN, RestK, (H, B))
         gV = cute.local_tile(V, cute.select(self.DOV_mma_tiler, mode=[1, 2]), (None, None, None))
 
+        gSFQ = gSFK = gSFK_mn = gSFDO = gSFV = None  # per-tensor mode has no scale factors
         if cutlass.const_expr(self.block_scaled):
             gSFQ = cute.local_tile(SFQ_in, cute.select(self.QK_mma_tiler_sfa_load, mode=[0, 2]), (None, None, None))
 
@@ -2444,6 +2445,7 @@ class BlackwellFmhaBackwardDQ256:
         QK_thr_mma_sfa = QK_tiled_mma_sfa.get_slice(mma_tile_coord_v)
         DOV_thr_mma_sfa = DOV_tiled_mma_sfa.get_slice(mma_tile_coord_v)
 
+        tSTgSFQ = tSTgSFK = tDPgSFDO = tDPTgSFV = tSTgSFK_mn = None
         if cutlass.const_expr(self.block_scaled):
             tSTgSFQ = QK_thr_mma_sfa.partition_A(gSFQ)
             tSTgSFK = QK_thr_mma_sfb.partition_B(gSFK)
