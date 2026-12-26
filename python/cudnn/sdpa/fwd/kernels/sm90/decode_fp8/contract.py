@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM90 per-tensor FP8 decode identity: D128 E4M3 / E5M2 Q/K/V, dense Q with at most 64 query rows per KV head, dense or
+"""SM90 per-tensor FP8 decode identity: D128 E4M3 / E5M2 Q/K/V, dense Q with at most 128 query rows per KV head, dense or
 paged K/V, split-KV."""
 
 from dataclasses import dataclass, replace
@@ -13,9 +13,13 @@ NAME = "sdpa_fwd_sm90_decode_fp8"
 TEMPLATE_NAME = "decode_fp8"
 KERNEL_FILE = "sm90/decode_fp8/kernel.py"
 LEGACY_ROW = "sdpa_fwd_prefill_sm90"
-# The MMA N axis: the KV head's query rows (H_q / H_kv heads x S_q tokens).
+# The MMA N axis of one CTA: a chunk of the KV head's query rows (H_q / H_kv heads x S_q tokens).
 MAX_ROWS = 64
+# A KV head's query rows: more than MAX_ROWS split into equal chunks, one CTA each, each re-reading the head's K/V.
+MAX_QUERY_ROWS = 2 * MAX_ROWS
 KV_TILE = 128
+# CUDA's grid y and z limit: the launch is (split, H_kv x row chunks, batch).
+MAX_GRID_YZ = 65535
 
 
 def page_served(page_size: int) -> bool:
@@ -25,6 +29,22 @@ def page_served(page_size: int) -> bool:
 
 def query_rows(facts) -> int:
     return (facts.h_q // facts.h_kv) * facts.s_q
+
+
+def row_chunks(h_q: int, h_kv: int, s_q: int) -> tuple[int, int]:
+    """(chunks, N): the KV head's query rows in the fewest chunks of at most MAX_ROWS, each padded to whole 8-row groups. The
+    launch is one CTA per (split, KV head x chunk, batch)."""
+    rows = (h_q // h_kv) * s_q
+    chunks = -(-rows // MAX_ROWS)
+    return chunks, -(-(-(-rows // chunks)) // 8) * 8
+
+
+def grid_mismatch(b: int, h_q: int, h_kv: int, s_q: int):
+    """Why the launch grid does not fit, or None; call it once the query rows fit MAX_QUERY_ROWS."""
+    chunks, _ = row_chunks(h_q, h_kv, s_q)
+    if h_kv * chunks > MAX_GRID_YZ or b > MAX_GRID_YZ:
+        return f"{NAME} launches H_kv x row chunks ({h_kv} x {chunks}) and the batch ({b}) on grid y and z, at most {MAX_GRID_YZ} each"
+    return None
 
 
 def in_domain(facts):
@@ -94,8 +114,11 @@ def mismatch(facts, knobs):
 def declaration_mismatch(facts):
     if facts.thd:
         return f"{NAME} serves dense Q"
-    if query_rows(facts) > MAX_ROWS:
-        return f"{NAME} serves at most {MAX_ROWS} query rows per KV head (H_q / H_kv x S_q); graph has {query_rows(facts)}"
+    if query_rows(facts) > MAX_QUERY_ROWS:
+        return f"{NAME} serves at most {MAX_QUERY_ROWS} query rows per KV head (H_q / H_kv x S_q); graph has {query_rows(facts)}"
+    grid = grid_mismatch(facts.b, facts.h_q, facts.h_kv, facts.s_q)
+    if grid is not None:
+        return grid
     if facts.has_paged_kv and not page_served(facts.page_size):
         return f"{NAME} pages are 8, 16, 32, 64 or a multiple of 128 tokens; graph has {facts.page_size}"
     if facts.scale is not None and facts.scale < 0:
