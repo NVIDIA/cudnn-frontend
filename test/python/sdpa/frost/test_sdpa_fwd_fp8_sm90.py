@@ -500,12 +500,14 @@ def _check_sequences(bufs, mask, lens_q, lens_kv, output_dtype):
         (3, (40, 8), "top_left", 2),
         (8, (20, 2), "bottom_right", 1),
         (8, (32, 2), "top_left", 3),
+        (6, (24, 2), "bottom_right", 2),
     ],
 )
 def test_sm90_fp8_decode_matches_reference(sq, heads, mask, split_kv, dtype, output_dtype):
     """FP8 Q/K/V on the decode body, unsplit and split, MHA, MQA and groups of 4, 5, 8, 10 and 16, multi-token causal
-    (top-left leaves the last split empty), and 80 and 128 rows per KV head in two row chunks: O, Stats and Amax_O match the
-    FP32 reference over a KV length off the 128-key tile."""
+    (top-left leaves the last split empty), and 72, 80 and 128 rows per KV head in two row chunks (at 72, 40-row chunks split
+    a token's heads and leave dead rows in the second): O, Stats and Amax_O match the FP32 reference over a KV length off the
+    128-key tile."""
     g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=2, sq=sq, skv=1000, heads=heads, dtype=dtype, output_dtype=output_dtype, sdpa_kwargs=_CAUSAL[mask])
     g.execute(vp, ws)
     torch.cuda.synchronize()
@@ -542,11 +544,12 @@ def test_sm90_fp8_decode_paged_matches_reference(page_size, split_kv, output_dty
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("sq,heads", [(1, (8, 8)), (1, (24, 8)), (3, (40, 8))])
-def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads):
-    """The default heuristic plans include the decode body for MHA and for groups that do not divide its 64-row N axis
-    (the body packs the whole group), and the plan they lead with matches the reference."""
-    g, vp, ws, bufs, _ = harness._case(arch="sm90", b=2, sq=sq, skv=700, heads=heads, sdpa_kwargs=_CAUSAL["bottom_right"])
+@pytest.mark.parametrize("sq,heads,skv", [(1, (8, 8), 700), (1, (24, 8), 700), (3, (40, 8), 700), (1, (96, 1), 4096)])
+def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads, skv):
+    """The default heuristic plans include the decode body for MHA, for groups that do not divide its 64-row N axis (the
+    body packs the whole group) and for a group wider than one 64-row chunk, and the plan they lead with matches the
+    reference."""
+    g, vp, ws, bufs, _ = harness._case(arch="sm90", b=2, sq=sq, skv=skv, heads=heads, sdpa_kwargs=_CAUSAL["bottom_right"])
     assert any(g.get_plan_name_at_index(i).startswith(_DECODE) for i in range(len(g.plans)))
     g.execute(vp, ws)
     torch.cuda.synchronize()

@@ -29,6 +29,14 @@ def query_rows(facts) -> int:
     return (facts.h_q // facts.h_kv) * facts.s_q
 
 
+def row_chunks(h_q: int, h_kv: int, s_q: int) -> tuple[int, int]:
+    """(chunks, N): the KV head's query rows in the fewest chunks of at most MAX_ROWS, each padded to whole 8-row groups. The
+    launch is one CTA per (split, KV head x chunk, batch)."""
+    rows = (h_q // h_kv) * s_q
+    chunks = -(-rows // MAX_ROWS)
+    return chunks, -(-(-(-rows // chunks)) // 8) * 8
+
+
 def in_domain(facts):
     return (
         facts.device_cc == (9, 0)
