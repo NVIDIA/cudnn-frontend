@@ -10,11 +10,11 @@ jax = pytest.importorskip("jax")
 
 from determinism_utils import assert_bitwise, assert_golden, assert_replays
 from ssa_reference import check_reference, pack, sample
-from test_simplified_sparse_attention import supported_gpu
+from test_simplified_sparse_attention import supported_gpu  # noqa: F401
 from test_simplified_sparse_attention_determinism import check_bytes
-from test_simplified_sparse_attention_jax import execute
+from test_simplified_sparse_attention_jax import execute, supported_jax_gpu  # noqa: F401
 
-pytestmark = [pytest.mark.L0, pytest.mark.usefixtures("supported_gpu")]
+pytestmark = [pytest.mark.L0, pytest.mark.usefixtures("supported_jax_gpu")]
 
 
 def checked_run(inputs, backward, topk):

@@ -368,11 +368,42 @@ def test_sm80_small_grid_decode_class_reads_the_planner():
     assert pt.class_key(row, f(dtype=cudnn.data_type.HALF))[8] == "gqa"
     assert pt.class_key(row, f(s_q=2))[8] != "gqa_fill"  # multi-token decode keeps its own classes
     assert pt.class_key(row, f(has_paged_kv=False))[8] != "gqa_fill"
-    # caches shorter than the study measured keep `gqa`, including one 32-key tile the planner leaves unsplit
+    # caches outside the range the study measured keep `gqa`, including one 32-key tile the planner leaves unsplit
     short = dict(h_q=16, h_kv=2, d_qk=256, d_v=256)
-    assert pt.class_key(row, f(s_kv=pt.SM80_SMALL_GRID_MIN_S_KV, **short))[8] == "gqa_fill"
-    for s_kv in (32, pt.SM80_SMALL_GRID_MIN_S_KV - 1):
+    for s_kv in (pt.SM80_SMALL_GRID_MIN_S_KV, pt.SM80_SMALL_GRID_MAX_S_KV):
+        assert pt.class_key(row, f(s_kv=s_kv, **short))[8] == "gqa_fill", s_kv
+    for s_kv in (32, pt.SM80_SMALL_GRID_MIN_S_KV - 1, pt.SM80_SMALL_GRID_MAX_S_KV + 1):
         assert pt.class_key(row, f(s_kv=s_kv, **short))[8] == "gqa", s_kv
+
+
+@pytest.mark.L0
+def test_sm120_dense_q_part_keys_only_the_classes_its_transfer_check_passed(monkeypatch):
+    """On a part listed in SM120_DENSE_Q_PLAN_PART_CLASSES a dense-query plan class keys only when its (dtype, head dim, group) is
+    listed; the rest keep the class the part had before (no plan suffix). Parts not listed key every plan class."""
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    row = "sdpa_fwd_prefill_sm120"
+    for sm, classes in pt.SM120_DENSE_Q_PLAN_PART_CLASSES.items():
+        assert sm in pt.SM120_DENSE_Q_PLAN_SMS and classes
+        for dtype, d, group in classes:
+            assert dtype in ("bf16", "f16") and (d, d) in pt.SM120_DENSE_Q_PLAN_HEADS and _SM120_PLAN_GROUP.fullmatch(group), (sm, dtype, d, group)
+
+    monkeypatch.setattr(heuristics, "planned_launch", lambda facts: SimpleNamespace(tile_m=64, pack_g=1, split_kv=1))
+    monkeypatch.setattr(pt, "SM120_DENSE_Q_PLAN_PART_CLASSES", {170: frozenset({("bf16", 64, "gqa_m64")})})
+
+    def f(**over):
+        base = dict(b=1, h_q=32, h_kv=8, s_q=1024, s_kv=4096, d_qk=64, d_v=64, causal=True, bottom_right=True, page_size=64)
+        base.update(device_cc=(12, 0), device_sm_count=170)
+        base.update(over)
+        return _facts(**base, kv_dtype=base.get("dtype", cudnn.data_type.BFLOAT16))
+
+    assert pt._sm120_dense_q_plan(row, f()) == "m64"
+    assert pt._sm120_dense_q_plan(row, f(h_kv=32)) is None  # mha_m64 is not listed
+    assert pt._sm120_dense_q_plan(row, f(dtype=cudnn.data_type.HALF)) is None
+    assert pt._sm120_dense_q_plan(row, f(h_kv=32, device_sm_count=188)) == "m64"
+    assert pt._sm120_dense_q_plan(row, f(device_sm_count=150)) is None  # a part the studies never reached
 
 
 @pytest.mark.L0
