@@ -5462,6 +5462,7 @@ FUSED_D128_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 2): 256,
     (148, 4): 128,
     (148, 8): 64,
+    (148, 16): 8,
 }
 
 
