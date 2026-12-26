@@ -1903,14 +1903,15 @@ def _d256_stress_plan(run, reqs, half_reqs, dtype):
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-@pytest.mark.parametrize("d, page", [(128, 64), (64, 64), (256, 64), (128, 2)], ids=["d128", "d64", "d256", "d128-page2"])
+@pytest.mark.parametrize("d, page", [(128, 64), (64, 64), (256, 64), (128, 2), (256, 1)], ids=["d128", "d64", "d256", "d128-page2", "d256-page1"])
 def test_fp8_kv_raw_slots_under_warm_stress(d, page):
     """FP8 K/V: the converter warps hand each raw slot back to the load warp's TMA right after widening it (AGENTS.md
     Rule 11). A paged prefill that refills the slots many times per CTA stores the same O and Stats bytes across warm
     launches and launches behind a shared-memory poison. D64 runs a ring of two raw slots per side; at page 2 the load
     warp's lanes refill the one raw slot per side with cp.async instead of TMA. D256 runs one K slab
-    and one V slab per CTA of the pair, which its load and store warps widen and its load warp refills; its control runs in clusters of two,
-    and its reference is the half rows over the widened K/V."""
+    and one V slab per CTA of the pair, which its load and store warps widen and its load warp refills (at page 1 its
+    lanes, with cp.async on the slab's counted arrivals); its control runs in clusters of two, and its reference is the
+    half rows over the widened K/V."""
     import warm_stress
 
     if d not in FP8_KV_DIMS:
@@ -2003,24 +2004,26 @@ def test_fp8_kv_token_head_scale_ring_under_warm_stress():
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-def test_nvfp4_kv_scale_slabs_under_warm_stress():
+@pytest.mark.parametrize("page", [64, 2])
+def test_nvfp4_kv_scale_slabs_under_warm_stress(page):
     """NVFP4 K/V at D256: the load warp stages each tile's E4M3 block scales beside the packed slab it refills (AGENTS.md
-    Rule 11). A paged prefill that refills both many times per CTA stores, across warm launches and launches behind a
-    shared-memory poison, the bytes the same plan stores over half K/V holding the dequantized values (unit descales);
-    the control runs in clusters of two."""
+    Rule 11); at page 2 its lanes copy the packed slab with cp.async too, both on the slab's counted arrivals. A paged
+    prefill that refills both many times per CTA stores, across warm launches and launches behind a shared-memory poison,
+    the bytes the same plan stores over half K/V holding the dequantized values (unit descales); the control runs in
+    clusters of two."""
     import warm_stress
 
     d, dtype = 256, torch.bfloat16
     if d not in NVFP4_KV_DIMS:
         pytest.skip("the class takes NVFP4 K/V at D256 on SM100 / SM103")
     reqs = _nvfp4_problem(d, lengths=_lengths_for(d))
-    run = _nvfp4_dense(reqs, _full(reqs), d, page=64, descale=(1.0, 1.0))
+    run = _nvfp4_dense(reqs, _full(reqs), d, page=page, descale=(1.0, 1.0))
     run.g.select_plan(0)
     run.g.build_plans()
     run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
     thread_blocks, refills, reference = _d256_stress_plan(run, reqs, [(q, k[2].to(dtype), v[2].to(dtype)) for q, k, v in reqs], dtype)
     case = warm_stress.StressCase(
-        name="BI NVFP4 K/V packed and scale slabs (D256 paged prefill, page 64)",
+        name=f"BI NVFP4 K/V packed and scale slabs (D256 paged prefill, page {page})",
         launch=lambda: run.g.execute(run.vp, run.ws),
         outputs={"o": run.out["o"], "stats": run.out["stats"]},
         thread_blocks=thread_blocks,
