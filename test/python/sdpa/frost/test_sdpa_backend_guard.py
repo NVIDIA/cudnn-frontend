@@ -1145,12 +1145,12 @@ def test_mixed_ragged_decode_engine_guard_version_bound(monkeypatch):
     assert sorted(_bg.backend_engine_guard(None, facts)) == [3, 10]
 
 
-def _mixed_ragged_decode_graph(implementation=None, b=64):
-    """bf16 d128 decode, 32 / 8 heads: Q / O dense (B, H, 1, D), K / V packed with int32 ragged offsets, KV 900-4096.
+def _mixed_ragged_decode_graph(implementation=None, b=64, d=128):
+    """bf16 decode (d128 unless given), 32 / 8 heads: Q / O dense (B, H, 1, D), K / V packed with int32 ragged offsets, KV 900-4096.
     ``implementation``: a cudnn.attention_implementation name, or None for the default."""
     import torch
 
-    hq, hkv, d, s_kv = 32, 8, 128, 4096
+    hq, hkv, s_kv = 32, 8, 4096
     lens = torch.randint(900, s_kv + 1, (b,), generator=torch.Generator().manual_seed(5)).tolist()
     total = sum(lens)
     gen = torch.Generator(device="cuda").manual_seed(2)
@@ -1221,9 +1221,10 @@ def test_mixed_ragged_decode_never_offers_the_wrong_engines_and_its_default_is_r
     assert _wrong_sequences(g, pack, o, ref, 0, runs=10) == [0] * 10, g.get_plan_name_at_index(0)
 
 
-def test_mixed_ragged_decode_engine_guard_is_current(monkeypatch):
+@pytest.mark.parametrize("implementation, d", [(None, 128), ("COMPOSITE", 64)])
+def test_mixed_ragged_decode_engine_guard_is_current(monkeypatch, implementation, d):
     """Detector for MIXED_RAGGED_DECODE_FIXED_IN: with the guard lifted, every plan of the device's guarded engines that the
-    installed backend offers for the default implementation and builds runs the graph above 40 times (the wrong sequences vary from run to run, and on some
+    installed backend offers and builds (default implementation at d128; COMPOSITE at d64, engine 3's d64 defect) runs the graph above 40 times (the wrong sequences vary from run to run, and on some
     builds most runs are right). While no
     fix version is recorded each must still be wrong in some run (all right fails, naming the plans to record); at or above
     a recorded version each must be right in every run. Run it on a full-size part: on a 68-SM cc 10.0 part every run of
@@ -1238,7 +1239,7 @@ def test_mixed_ragged_decode_engine_guard_is_current(monkeypatch):
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     recorded = _bg.MIXED_RAGGED_DECODE_FIXED_IN
     monkeypatch.setattr(_bg, "MIXED_RAGGED_DECODE_FIXED_IN", 0)  # lift the guard
-    g, pack, o, ref = _mixed_ragged_decode_graph()
+    g, pack, o, ref = _mixed_ragged_decode_graph(implementation, d=d)
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     guarded = set(_bg.MIXED_RAGGED_DECODE_WRONG_O_ENGINES[torch.cuda.get_device_capability()])
     wrong = {}  # plan name (engine and knobs) -> wrong sequences per run, for every guarded plan that builds
@@ -1249,6 +1250,9 @@ def test_mixed_ragged_decode_engine_guard_is_current(monkeypatch):
             continue
     if not wrong:
         pytest.skip(f"cuDNN {cudnn.backend_version()} builds none of the guarded engines for this graph")
+    # D64 fails on engine 3 only: when the backend offers it, the detector must have run it.
+    if any(int(p.engine_id) == 3 for p in g.plans):
+        assert any(plan.startswith("eng3_") for plan in wrong), f"engine 3 is offered but never ran: {sorted(wrong)}"
     if recorded is None:
         right = [plan for plan, counts in wrong.items() if not any(counts)]
         assert not right, (
