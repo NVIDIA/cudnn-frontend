@@ -71,7 +71,6 @@ this file as evidence that a V-SF builder is correct.
 
 from cudnn.frost.compiled_cache import template_key as _template_key
 import sys
-from functools import lru_cache
 from typing import Callable, Optional, Tuple
 
 
@@ -3027,7 +3026,7 @@ def _host(
 from cudnn.sdpa.fwd.kernels._mxfp8_host import host as _host_prepared
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile_prepared(
     d_qk: int = CFG.TILE_K,
     d_v: int = CFG.TILE_O,

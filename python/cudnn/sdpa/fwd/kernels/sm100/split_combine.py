@@ -182,7 +182,6 @@ bf16 5.0059e-9, times 1e10 = 50.06).
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
 from typing import Callable, Optional, Tuple
 
-from functools import lru_cache
 import hashlib
 from pathlib import Path
 
@@ -3782,7 +3781,7 @@ def _ptr_operands(o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, proble
     return o_partial, lse_partial, o_out, lse_out
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile_ptr(
     dtype_o: str = "f16",
     dtype_partial: str = "f32",

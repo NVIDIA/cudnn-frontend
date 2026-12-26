@@ -279,3 +279,21 @@ def test_sm107_running_max_rule_only_on_kernel_bodies():
 def test_cutlass_symbol_choice_is_per_kernel():
     src = 'k.set_name_prefix(f"cudnn_{NAME}", remove_cutlass_symbol=True)\n'
     assert lint.check_file("python/cudnn/sdpa/fwd/x.py", src) == []
+
+
+@pytest.mark.parametrize(
+    "rel,src,errors",
+    [
+        ("python/cudnn/sdpa/fwd/kernels/sm120/f16_general/kernel.py", "@lru_cache(maxsize=None)\ndef compile():\n    pass\n", 1),
+        ("python/cudnn/sdpa/fwd/kernels/sm100/x/kernel.py", "@functools.lru_cache\ndef compile_prepared():\n    pass\n", 1),
+        ("python/cudnn/sdpa/fwd/kernels/sm100/x/kernel.py", "@lru_cache(maxsize=128)\ndef compile():\n    pass\n", 1),
+        ("python/cudnn/sdpa/fwd/kernels/forward_metadata.py", "@lru_cache(maxsize=128)\ndef compile_metadata():\n    pass\n", 0),
+        ("python/cudnn/sdpa/fwd/kernels/sm80/prepared_host.py", "@functools.lru_cache(maxsize=128)\ndef compile_thd_host():\n    pass\n", 0),
+        ("python/cudnn/sdpa/fwd/kernels/forward_metadata.py", "@lru_cache\ndef compile_metadata():\n    pass\n", 0),
+        ("python/cudnn/sdpa/fwd/kernels/forward_metadata.py", "@lru_cache(None)\ndef compile_metadata():\n    pass\n", 1),
+        ("python/cudnn/sdpa/fwd/kernels/packed_lse.py", "@lru_cache(maxsize=None)\ndef compile_packed_lse():\n    pass\n", 1),
+        ("python/cudnn/sdpa/fwd/engines.py", "@lru_cache(maxsize=None)\ndef spec():\n    pass\n", 0),
+    ],
+)
+def test_sdpa_fwd_lru_cache_rule(rel, src, errors):
+    assert len(lint.check_file(rel, src)) == errors

@@ -327,15 +327,16 @@ def test_compilation_and_launch_preserve_the_declared_or_resolved_device(declare
 
 @pytest.mark.cpu_only_test
 def test_compilation_bypasses_argument_only_caches_across_devices(monkeypatch, sm107_host_target):
+    """Compile reuse delegates to compiled_cache's device-keyed memo (reused per device, distinct across devices)."""
     from contextlib import contextmanager
-    from functools import lru_cache
     from types import SimpleNamespace
     from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107, SparseOperandDesc
     from cudnn.sdpa.fwd.kernels.sm100 import split_combine
     import cudnn.frost.compiled_cache as cache
+    import cudnn.frost.device as frost_device
     import cudnn.frost.template_loader as loader
 
-    current, kernels, combines = [0], [], []
+    current, kernels, combines, plans = [0], [], [], []
 
     @contextmanager
     def context(index):
@@ -345,29 +346,55 @@ def test_compilation_bypasses_argument_only_caches_across_devices(monkeypatch, s
         finally:
             current[0] = old
 
-    @lru_cache(None)
-    def kernel(**kwargs):
+    def build_kernel():
         kernels.append(current[0])
         return lambda **kw: None
 
-    @lru_cache(None)
-    def combine(**kwargs):
+    def build_combine():
         combines.append(current[0])
         return lambda *a: None
 
+    def kernel(**kwargs):
+        return cache.compile_cached(
+            build_kernel,
+            cache_key=f"sparse-kernel:{sorted(kwargs.items())}",
+            symbol="sparse_kernel",
+        )
+
+    def combine(**kwargs):
+        return cache.compile_cached(
+            build_combine,
+            cache_key=f"split-combine:{sorted(kwargs.items())}",
+            symbol="split_combine",
+        )
+
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
     monkeypatch.setattr(torch.cuda, "device", context)
+    monkeypatch.setattr(frost_device, "ambient_device", lambda: current[0])
+    monkeypatch.setattr(frost_device, "current_device", lambda: current[0])
+    monkeypatch.setattr(cache, "_MEMO", {})
+    monkeypatch.setattr(cache, "enabled", lambda: False)
+    monkeypatch.setattr(cache, "memo_enabled", lambda: True)
+    monkeypatch.setattr(cache, "_locked_compile", lambda cute, fn, args, kwargs: fn(*args, **kwargs))
     monkeypatch.setattr(loader, "load_template", lambda *a, **kw: SimpleNamespace(compile=kernel))
     monkeypatch.setattr(split_combine, "compile_ptr", combine)
     monkeypatch.setattr(cache, "positional_entry", lambda owner: owner)
-    for device in (0, 1):
+    for device in (0, 0, 1, 1):
         args = _operands(B=1, S=1, H=2, KH=1, top_k=64)
         for key in ("q", "k", "v", "o", "block_ids"):
             t = args[key]
             args[key] = SparseOperandDesc(t.shape, t.stride(), t.dtype, f"cuda:{device}")
-        SparseGqaFwdDslSm107(**args, split_kv=2).compile()
+        plan = SparseGqaFwdDslSm107(**args, split_kv=2)
+        plan.compile()
+        plans.append(plan)
     assert kernels == [0, 1]
     assert combines == [0, 1]
+    assert plans[0]._fn is plans[1]._fn
+    assert plans[2]._fn is plans[3]._fn
+    assert plans[0]._fn is not plans[2]._fn
+    assert plans[0]._combine is plans[1]._combine
+    assert plans[2]._combine is plans[3]._combine
+    assert plans[0]._combine is not plans[2]._combine
     assert current[0] == 0
 
 

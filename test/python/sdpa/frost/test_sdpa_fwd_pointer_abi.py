@@ -437,10 +437,6 @@ def test_mxfp8_prepared_amax_flag_reaches_compiler(d, dv, has_amax, monkeypatch)
         observed.append(bound.arguments["has_amax"])
         return sentinel
 
-    mod.compile_prepared.cache_clear()
     monkeypatch.setattr(_mxfp8_host, "_compile_cached", compiler)
-    try:
-        assert mod.compile_prepared(d_qk=d, d_v=dv, has_amax=has_amax) is sentinel
-        assert observed == [has_amax]
-    finally:
-        mod.compile_prepared.cache_clear()
+    assert mod.compile_prepared(d_qk=d, d_v=dv, has_amax=has_amax) is sentinel
+    assert observed == [has_amax]

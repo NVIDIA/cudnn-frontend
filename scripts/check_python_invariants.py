@@ -29,6 +29,11 @@ python files). Exit status 1 when any file violates a rule:
   ``running_max_step_finite_sentinel`` or ``row_max_for_exp2``; each
   ``running_max_step_finite_sentinel`` call passes the raw tile max first and a
   ``masked=`` guard (an inlined step turns a fully masked leading tile into NaN).
+* sdpa-fwd-lru-cache (python/cudnn/AGENTS.md Rule 4): under
+  ``SDPA_FWD_KERNELS_ROOT``, only the allowlisted device-keyed metadata/SM80
+  helpers may use ``@lru_cache``, and none may be unbounded (``maxsize=None``).
+  Kernel compile entry points leave reuse and entry recording to
+  ``compiled_cache``.
 * gemm templates (run on the whole template set when any file under
   python/cudnn/gemm/frost/ is checked):
   - epilogue-parity: every template belongs to exactly one group per
@@ -101,6 +106,16 @@ TWO_PHASE_BARRIERS = {"python/cudnn/gemm/frost/projection_decode/kernel/fp8_proj
 
 SM107_FWD_ROOT = "python/cudnn/sdpa/fwd/kernels/sm107/"
 _RAW_TILE_MAX = ("raw_max", "current_max_unscaled", "current_max_raw")
+
+SDPA_FWD_KERNELS_ROOT = "python/cudnn/sdpa/fwd/kernels/"
+SDPA_FWD_DEVICE_KEYED_LRU_CACHES = frozenset(
+    {
+        ("python/cudnn/sdpa/fwd/kernels/forward_metadata.py", "compile_metadata"),
+        ("python/cudnn/sdpa/fwd/kernels/packed_lse.py", "compile_packed_lse"),
+        ("python/cudnn/sdpa/fwd/kernels/varlen_metadata.py", "compile_metadata"),
+        ("python/cudnn/sdpa/fwd/kernels/sm80/prepared_host.py", "compile_thd_host"),
+    }
+)
 
 GEMM_ROOT = "python/cudnn/gemm/frost/"
 GEMM_TEMPLATE_DIRS = ("python/cudnn/gemm/frost/sm100/kernel_templates", "python/cudnn/gemm/frost/sm120/kernel_templates")
@@ -281,6 +296,40 @@ def sm107_running_max_errors(tree: ast.AST) -> list:
     ]
 
 
+def _lru_cache_decorator(decorator: ast.AST) -> tuple[bool, bool]:
+    """Return ``(is_lru_cache, is_unbounded)`` for a function decorator AST node."""
+    call = decorator if isinstance(decorator, ast.Call) else None
+    target = decorator.func if call is not None else decorator
+    name = _dotted_name(target)
+    if name not in ("lru_cache", "functools.lru_cache"):
+        return False, False
+    if call is None:
+        return True, False
+    for kw in call.keywords:
+        if kw.arg == "maxsize":
+            return True, isinstance(kw.value, ast.Constant) and kw.value.value is None
+    if call.args:
+        return True, isinstance(call.args[0], ast.Constant) and call.args[0].value is None
+    return True, False
+
+
+def sdpa_fwd_lru_cache_errors(rel: str, tree: ast.AST) -> list:
+    """Flag non-allowlisted or unbounded ``@lru_cache`` decorators under ``SDPA_FWD_KERNELS_ROOT``."""
+    errors = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            is_lru, is_unbounded = _lru_cache_decorator(dec)
+            if not is_lru:
+                continue
+            if (rel, node.name) not in SDPA_FWD_DEVICE_KEYED_LRU_CACHES:
+                errors.append(f"{node.lineno}: {node.name} must not carry @lru_cache; leave reuse and entry recording to compiled_cache (Rule 4)")
+            elif is_unbounded:
+                errors.append(f"{node.lineno}: {node.name} uses unbounded @lru_cache; keep an explicit bound such as maxsize=128 (Rule 4)")
+    return errors
+
+
 def check_file(path: str, text: str) -> list:
     rel = Path(path).as_posix()
     if rel.startswith("./"):
@@ -312,6 +361,8 @@ def check_file(path: str, text: str) -> list:
         name = rel[len(SM107_FWD_ROOT) :]
         if (name.startswith("prefill_") and "/" not in name) or (name.count("/") == 1 and name.endswith("/kernel.py")):
             errors.extend(f"{rel}:{e}" for e in sm107_running_max_errors(tree))
+    if rel.startswith(SDPA_FWD_KERNELS_ROOT):
+        errors.extend(f"{rel}:{e}" for e in sdpa_fwd_lru_cache_errors(rel, tree))
     if rel in TWO_PHASE_BARRIERS:
         errors.extend(f"{rel}:{e}" for e in two_phase_barrier_errors(tree, TWO_PHASE_BARRIERS[rel]))
     return errors

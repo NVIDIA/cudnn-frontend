@@ -1281,11 +1281,9 @@ class SparseGqaFwdDslSm107:
             self._module = load_template(path, params, tag="sdpa_fwd_sm107_sparse_lean" if lean else "sdpa_fwd_sm107_sparse_d256")
         # Under a split the kernel's LSE is the fp32 PARTIAL (always written: it drives the combine); the caller's LSE presence
         # selects the combine's final-LSE target (the output, or the workspace scratch).
-        # Their outer functools.lru_cache keys only on arguments. Bypass it so compiled_cache's device/context-aware memo
-        # owns reuse: the same specialization compiled by another plan on another GPU is a different launchable.
-        compile_kernel = getattr(self._module.compile, "__wrapped__", self._module.compile)
+        # compiled_cache owns reuse and records each serialized entry per device/context.
         # use_pdl: the programmatic-dependent-launch rendering of the core (its launch attribute + griddepcontrol sites; in the compile key)
-        fn = compile_kernel(has_lse=(self.lse is not None) or self.split_kv > 1, has_block_lens=has_block_lens, use_pdl=self.use_pdl)
+        fn = self._module.compile(has_lse=(self.lse is not None) or self.split_kv > 1, has_block_lens=has_block_lens, use_pdl=self.use_pdl)
         self._fns[has_block_lens] = fn
         if has_block_lens == (self.block_lens is not None):
             self._fn = fn
@@ -1300,11 +1298,10 @@ class SparseGqaFwdDslSm107:
 
             tag = "bf16" if self._dtype_code == 2 else "f16"
             form = self.combine_form()
-            compile_combine = getattr(split_combine.compile_ptr, "__wrapped__", split_combine.compile_ptr)
             # the FUSED gated e4m3 store (fused_e4m3): the gated entry's frame plus the static DEQUANT scale, the e4m3 output rounded once --
             # or, under out_rounding="staged" (check_support admits it with the fused store and bf16 operands only), a serving stack's
             # gate-and-quantize order; the convention is compiled into the entry (in its cache key), never a runtime slot
-            owner = compile_combine(
+            owner = split_combine.compile_ptr(
                 dtype_o="e4m3" if self.fused_e4m3 else tag,
                 dtype_partial="f32",
                 has_lse=True,

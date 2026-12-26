@@ -20,7 +20,6 @@ live rows, then scale_o. Scores are centered on the running maximum before scali
 Key rows past a batch's KV length are zeroed in V before the transpose and masked in S, so any bytes there are inert.
 """
 
-from functools import lru_cache
 from typing import Callable, Optional
 
 import cuda.bindings.driver as cuda_driver
@@ -668,7 +667,7 @@ def compile(  # noqa: A001
     return _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, target=target, d_qk=int(d_qk), d_v=int(d_v))
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, *, target, d_qk, d_v):
     _cache_key = _template_key(globals(), locals(), "compile")
     kernel = SM90DecodeFp8(

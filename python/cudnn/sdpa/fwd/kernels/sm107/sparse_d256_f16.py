@@ -495,7 +495,6 @@ if _DSL_ARCH_ERROR is not None:
     raise NotImplementedError(f"sparse_d256_f16 (sm107): {_DSL_ARCH_ERROR}")
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
-from functools import lru_cache
 from typing import Callable, NamedTuple, Optional, Tuple
 
 from cutlass.experimental import primitives as nvvm
@@ -2303,7 +2302,7 @@ def _host(
 EXPLICIT_ABI = True  # pointer/int host entry; the adapter builds the argument list itself
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile(  # noqa: A001
     has_lse: bool = True,
     has_block_lens: bool = False,

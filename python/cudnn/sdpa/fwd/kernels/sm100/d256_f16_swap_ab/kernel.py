@@ -108,7 +108,6 @@ route), FP8 / MXFP8 Q, and FP8 K/V outside the batch-invariant class or with a k
 """
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
-from functools import lru_cache
 from typing import Callable, NamedTuple, Optional, Tuple
 
 from cutlass.experimental import primitives as nvvm
@@ -3870,7 +3869,7 @@ def cluster_combine_supported(d_qk: int, d_v: int) -> bool:
     )
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile(  # noqa: A001
     d_qk: int = CFG.TILE_K,
     d_v: int = CFG.TILE_O,
