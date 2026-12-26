@@ -223,7 +223,8 @@ class ExecConfig:
     # every engine). Default True: every ragged config fuzzes its layouts.
     # fill_derived_fields auto-falls-back to packed where a gap is not yet
     # expressible or handled: cu / offset-multiplier forms (#538) and the
-    # fp8/mxfp8 harnesses (#537). Configs with explicit strides are
+    # mxfp8 harness (per-tensor fp8 gaps are handled in sdpa/fp8.py, #537).
+    # Configs with explicit strides are
     # unaffected (the gap only fills strides left None).
     with_ragged_token_gap: bool = True
     # Sibling of the above for the HEAD axis (stride[1] != d, e.g. head-interleaved
@@ -424,14 +425,14 @@ class ExecConfig:
         # where a gap is not yet expressible or handled:
         #  - cu / offset-multiplier forms bind offsets as cu (x multiplier)
         #    and cannot declare a token gap (#538);
-        #  - the fp8/mxfp8 harnesses (1-byte data_type) allocate assuming
-        #    packed strides (#537).
+        #  - the mxfp8 harness allocates assuming packed strides; per-tensor
+        #    fp8 expresses declared token/head strides natively (#537).
         _gap_applicable = (
             self.is_ragged
             and (self.with_ragged_token_gap or self.with_ragged_head_gap)
             and not self.is_cu_seq_len
             and not self.with_ragged_offset_multiplier
-            and not (self.data_type is not None and self.data_type.itemsize == 1)
+            and not self.is_mxfp8
         )
         if _gap_applicable:
             _gap_rng = random.Random((self.rng_geom_seed or 0) ^ 0xA80517)
