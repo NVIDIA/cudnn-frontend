@@ -24,7 +24,7 @@ from cudnn.engines.heuristics import BACKEND, is_backend_block
 from cudnn.sdpa.fwd import heuristics, placement
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.cpu_only_test
+pytestmark = pytest.mark.host_only(100)
 
 _FAMILY = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd")
 _SM100 = "sdpa_fwd_prefill_sm100"
@@ -741,6 +741,30 @@ def _place_sm120(name, **over):
 
     spec = next(s for s in ENGINE_SPECS if s.name == name)
     return placement.place(spec, _facts(**{**_SM120_FP8_DENSE, **_SM120_FP8_QUANT, **over}))
+
+
+@pytest.mark.L0
+def test_sm120_paged_sq1_mla_group_gate_structure():
+    """Single-row paged MLA over K/V of Q's dtype leads from its own group bound; paged D512 and FP8 K/V keep the D512 bound."""
+    mla, wide = placement.SM120_PAGED_SQ1_MLA_MIN_GROUP, placement.SM120_PAGED_SQ1_D512_MIN_GROUP
+    assert mla < wide
+    graph = dict(b=8, h_kv=1, s_q=1, s_kv=16384, has_paged_kv=True, page_size=64, device_cc=(12, 0), device_sm_count=188)
+    half = dict(d_qk=576, d_v=512, kv_dtype=cudnn.data_type.BFLOAT16)
+
+    def place(**over):
+        from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+        spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+        return placement.place(spec, _facts(**{**graph, **over}))
+
+    assert place(h_q=mla, **half) == placement.LEAD
+    assert place(h_q=mla // 2, **half) == placement.TRAIL
+    assert place(h_q=mla, d_qk=512, d_v=512, kv_dtype=cudnn.data_type.BFLOAT16) == placement.TRAIL
+    assert place(h_q=wide, d_qk=512, d_v=512, kv_dtype=cudnn.data_type.BFLOAT16) == placement.LEAD
+    assert place(h_q=mla, d_qk=576, d_v=512, kv_dtype=None) == placement.TRAIL
+    for fp8 in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2):
+        assert place(h_q=mla, d_qk=576, d_v=512, kv_dtype=fp8) == placement.TRAIL, fp8
+        assert place(h_q=wide, d_qk=576, d_v=512, kv_dtype=fp8) == placement.LEAD, fp8
 
 
 @pytest.mark.L0
@@ -1903,6 +1927,22 @@ def test_sm100_thd_split_keeps_its_lead_apart_from_the_packed_class(cc, sms, s_q
     assert heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, unsplit)[0] == 1
     assert placement_table.class_key(_SM100, unsplit)[8] == "gqa"
     assert placement.place(row, unsplit) == placement.LEAD
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize(
+    "feature", [pytest.param(dict(right_band_widening=True, right_bound=64), id="right-band"), pytest.param(dict(has_sink=True), id="sink")]
+)
+def test_sm100_short_thd_pack_first_requires_plain_attention(cc, feature):
+    """A backend-first graph can still run its first FROST proposal on fallback."""
+
+    def first_pack(**extra):
+        facts = _facts(h_q=32, h_kv=4, s_q=256, s_kv=256, thd=True, causal=False, bottom_right=False, device_cc=cc, **extra)
+        return next(p.knobs.pack_gqa for p in heuristics.propose("A", facts, _OFFERED) if p.knobs is not None)
+
+    assert first_pack() is True
+    assert first_pack(**feature) is False
 
 
 @pytest.mark.L0

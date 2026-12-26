@@ -26,11 +26,9 @@ class SdpaBwdBinder : private FixedSdpaOperands {
         bool contiguous = false;
         int length_bit  = -1;
     };
-    // Native SM80 and large-head chains write gradients directly. Their declared address sets must be
-    // disjoint, including after rebinding raw graph pointers. Bounding spans
-    // alone cannot distinguish legal interleaved Q/K/V gradient storage.
-    // When any gradient is bound below its declared capacity, every gradient is checked here on every
-    // row: the launch guards see only that gradient's first element.
+    // Direct-write gradients must be disjoint after each binding, including raw graph pointers.
+    // Interleaved gradients and dSink in unused row padding can share a bounding span.
+    // Check bucketed gradients here too: launch guards see only the first element.
     struct Output {
         size_t index;
         int64_t block, period = 0;
@@ -141,6 +139,9 @@ class SdpaBwdBinder : private FixedSdpaOperands {
                 bucketed |= min_span >= 0 && min_span < py::cast<int64_t>(value.attr("span"));
             }
         }
+        const bool sm120         = name_ == "sdpa_bwd_sm120";
+        const bool check_outputs = sm120 || bucketed || name_ == "sdpa_bwd_sm80" || name_ == "sdpa_bwd_sm100" ||
+                                   name_ == "sdpa_bwd_sm107_d512";
         for (size_t i = 0; i < ops.size(); ++i) {
             const auto value = ops[i];
             Carrier carrier;
@@ -158,9 +159,9 @@ class SdpaBwdBinder : private FixedSdpaOperands {
             add_operand(roles[i], value, declared[i]);
             if (!value.is_none() && py::cast<int64_t>(value.attr("itemsize")) != operands_.back().bits / 8)
                 invalid("operand dtype and element width disagree");
-            if (!value.is_none() &&
-                (name_ == "sdpa_bwd_sm80" || name_ == "sdpa_bwd_sm100" || name_ == "sdpa_bwd_sm107_d512" || bucketed) &&
-                (roles[i] == "dq" || roles[i] == "dk" || roles[i] == "dv")) {
+            if (!value.is_none() && check_outputs &&
+                (roles[i] == "dq" || roles[i] == "dk" || roles[i] == "dv" ||
+                 (sm120 && (roles[i] == "dsink" || roles[i] == "dbias")))) {
                 auto shape   = py::cast<std::vector<int64_t>>(value.attr("shape"));
                 auto strides = py::cast<std::vector<int64_t>>(value.attr("strides"));
                 if (shape.size() > 4 || shape.size() != strides.size()) invalid("invalid gradient geometry");
