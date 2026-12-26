@@ -2238,12 +2238,14 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -m 'L0 or 
 
 | Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
 |---|---|---|---|---|
-| 20587, dense Q (at most 64 query rows per KV head) over dense or paged K/V | E4M3 Q/K/V; BF16 or E4M3 O | O, FP32 Stats, Amax_O | Byte-identical | Byte-identical at a fixed split count |
+| 20587, dense Q (at most 128 query rows per KV head; two row chunks past 64) over dense or paged K/V | E4M3 Q/K/V; BF16 or E4M3 O | O, FP32 Stats, Amax_O | Byte-identical | Byte-identical at a fixed split count |
 
 Replay runs GQA 4 with two tokens per sequence under bottom-right causal, unsplit with E4M3 O and at three splits with BF16 O,
 over a workspace pre-filled with 0xA5. Batch invariance places one sequence alone and first, middle and last in a larger
 batch, unsplit over dense K/V and at four splits over pages of 32 tokens. The batched copies rewrite the pool pages through
-the table. The paged reference tests also replay the same bytes at pages of 16, 64 and 256 with ragged Q / KV lengths. A
+the table. Two row chunks (G10 over eight tokens, 80 rows per KV head) replay at two splits with E4M3 O and stay batch
+invariant at two splits over pages of 16 (2026-12-26 PT, same part and stack). The paged reference tests also replay the same
+bytes at pages of 16, 64 and 256 with ragged Q / KV lengths. A
 warm-stress check (64 sequences, 4096 keys, unsplit and two splits) matched the cold launch on every warm launch. The tests
 assert bytes directly and record no goldens.
 

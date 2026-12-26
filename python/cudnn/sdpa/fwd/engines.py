@@ -7556,7 +7556,7 @@ def _sm90_specs():
         zero_scale=False,
         declaration_check=_sm90_d128_fp8_owner.declaration_mismatch,
     )
-    # Per-tensor FP8 decode: D128, dense Q of at most 64 rows per KV head (the owner's declaration_mismatch), dense or
+    # Per-tensor FP8 decode: D128, dense Q of at most 128 rows per KV head (the owner's declaration_mismatch), dense or
     # paged K/V, split-KV. Listed before the multi-Q FP8 row, whose 128-row Q tile it replaces at decode shapes.
     decode_shape = frozenset({(128, 128)})
     decode = replace(

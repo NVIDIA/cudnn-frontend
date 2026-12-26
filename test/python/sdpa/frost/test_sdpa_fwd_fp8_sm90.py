@@ -460,7 +460,7 @@ def test_sm90_fp8_adapter_declines_outside_its_class(kw):
         _adapter(**kw).check_support()
 
 
-# The FP8 decode body (sdpa_fwd_sm90_decode_fp8): dense Q of at most 64 rows per KV head, dense or paged K/V, split-KV.
+# The FP8 decode body (sdpa_fwd_sm90_decode_fp8): dense Q of at most 128 rows per KV head, dense or paged K/V, split-KV.
 _DECODE = "sdpa_fwd_sm90_decode_fp8"
 
 
@@ -492,11 +492,22 @@ def _check_sequences(bufs, mask, lens_q, lens_kv, output_dtype):
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize(
     "sq,heads,mask,split_kv",
-    [(1, (32, 8), "none", 1), (4, (16, 16), "bottom_right", 1), (1, (8, 1), "none", 4), (2, (32, 8), "bottom_right", 3), (3, (40, 8), "top_left", 2)],
+    [
+        (1, (32, 8), "none", 1),
+        (4, (16, 16), "bottom_right", 1),
+        (1, (8, 1), "none", 4),
+        (2, (32, 8), "bottom_right", 3),
+        (3, (40, 8), "top_left", 2),
+        (8, (20, 2), "bottom_right", 1),
+        (8, (32, 2), "top_left", 3),
+        (6, (24, 2), "bottom_right", 2),
+    ],
 )
 def test_sm90_fp8_decode_matches_reference(sq, heads, mask, split_kv, dtype, output_dtype):
-    """FP8 Q/K/V on the decode body, unsplit and split, MHA, MQA and groups of 4, 5 and 8, multi-token causal (top-left
-    leaves the last split empty): O, Stats and Amax_O match the FP32 reference over a KV length off the 128-key tile."""
+    """FP8 Q/K/V on the decode body, unsplit and split, MHA, MQA and groups of 4, 5, 8, 10 and 16, multi-token causal
+    (top-left leaves the last split empty), and 72, 80 and 128 rows per KV head in two row chunks (at 72, 40-row chunks split
+    a token's heads and leave dead rows in the second): O, Stats and Amax_O match the FP32 reference over a KV length off the
+    128-key tile."""
     g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=2, sq=sq, skv=1000, heads=heads, dtype=dtype, output_dtype=output_dtype, sdpa_kwargs=_CAUSAL[mask])
     g.execute(vp, ws)
     torch.cuda.synchronize()
@@ -533,11 +544,12 @@ def test_sm90_fp8_decode_paged_matches_reference(page_size, split_kv, output_dty
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("sq,heads", [(1, (8, 8)), (1, (24, 8)), (3, (40, 8))])
-def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads):
-    """The default heuristic plans include the decode body for MHA and for groups that do not divide its 64-row N axis
-    (the body packs the whole group), and the plan they lead with matches the reference."""
-    g, vp, ws, bufs, _ = harness._case(arch="sm90", b=2, sq=sq, skv=700, heads=heads, sdpa_kwargs=_CAUSAL["bottom_right"])
+@pytest.mark.parametrize("sq,heads,skv", [(1, (8, 8), 700), (1, (24, 8), 700), (3, (40, 8), 700), (1, (96, 1), 4096)])
+def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads, skv):
+    """The default heuristic plans include the decode body for MHA, for groups that do not divide its 64-row N axis (the
+    body packs the whole group) and for a group wider than one 64-row chunk, and the plan they lead with matches the
+    reference."""
+    g, vp, ws, bufs, _ = harness._case(arch="sm90", b=2, sq=sq, skv=skv, heads=heads, sdpa_kwargs=_CAUSAL["bottom_right"])
     assert any(g.get_plan_name_at_index(i).startswith(_DECODE) for i in range(len(g.plans)))
     g.execute(vp, ws)
     torch.cuda.synchronize()
@@ -727,17 +739,26 @@ def test_split_combine_takes_the_raw_max_slab_on_the_quantized_sink_free_entry_o
 
 @pytest.mark.L0
 def test_sm90_fp8_decode_declines_too_many_query_rows():
-    """Sixteen query heads per KV head over five tokens are 80 rows, past the body's 64-row N axis."""
-    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="64 query rows"):
-        _decode_case(b=1, sq=5, skv=256, heads=(16, 1))
+    """Sixteen query heads per KV head over nine tokens are 144 rows, past the body's two 64-row chunks."""
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="128 query rows"):
+        _decode_case(b=1, sq=9, skv=256, heads=(16, 1))
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("split_kv,output_dtype", [(1, torch.float8_e4m3fn), (3, torch.bfloat16)])
-def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype):
-    """Two executes over fresh outputs write the same O, Stats and Amax_O bytes, split partials included."""
+def test_sm90_fp8_decode_declines_a_grid_past_65535_head_chunks():
+    """32768 MHA heads over 65 tokens are two row chunks per head: 65536 CTAs on grid y, one past CUDA's limit."""
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, NotImplementedError), match="grid y"):
+        _decode_case(b=1, sq=65, skv=8, heads=(32768, 32768))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "split_kv,output_dtype,heads,sq", [(1, torch.float8_e4m3fn, (32, 8), 2), (3, torch.bfloat16, (32, 8), 2), (2, torch.float8_e4m3fn, (20, 2), 8)]
+)
+def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype, heads, sq):
+    """Two executes over fresh outputs write the same O, Stats and Amax_O bytes, split partials and two row chunks included."""
     g, vp, ws, bufs, tensors = _decode_case(
-        split_kv=split_kv, b=3, sq=2, skv=2000, heads=(32, 8), output_dtype=output_dtype, sdpa_kwargs=_CAUSAL["bottom_right"]
+        split_kv=split_kv, b=3, sq=sq, skv=2000, heads=heads, output_dtype=output_dtype, sdpa_kwargs=_CAUSAL["bottom_right"]
     )
     g.execute(vp, ws)
     torch.cuda.synchronize()
@@ -753,11 +774,11 @@ def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("split_kv,page_size", [(1, 0), (4, 32)])
-def test_sm90_fp8_decode_batch_invariance(split_kv, page_size):
+@pytest.mark.parametrize("split_kv,page_size,heads,sq", [(1, 0, (16, 2), 3), (4, 32, (16, 2), 3), (2, 16, (20, 2), 8)])
+def test_sm90_fp8_decode_batch_invariance(split_kv, page_size, heads, sq):
     """At a fixed split, a sequence's O and Stats bytes are the same planned alone and placed first, middle and last in a
-    larger batch (each CTA reads one sequence; the split count is the plan's, not the batch's)."""
-    shape = dict(heads=(16, 2), sq=3, skv=1500, output_dtype=torch.float8_e4m3fn, sdpa_kwargs=_CAUSAL["bottom_right"], page_size=page_size)
+    larger batch (each CTA reads one sequence; the split count is the plan's, not the batch's), in one or two row chunks."""
+    shape = dict(heads=heads, sq=sq, skv=1500, output_dtype=torch.float8_e4m3fn, sdpa_kwargs=_CAUSAL["bottom_right"], page_size=page_size)
     g, vp, ws, alone, _ = _decode_case(split_kv=split_kv, b=1, **shape)
     g.execute(vp, ws)
     torch.cuda.synchronize()
