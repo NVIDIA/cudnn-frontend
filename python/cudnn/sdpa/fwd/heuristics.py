@@ -3351,17 +3351,16 @@ SM107_WINDOW_SPLIT_CAP_FACTOR = 4  # elsewhere at most this many splits per wind
 
 SM107_WIDE_SPLIT_SHAPES = ((192, 128), (512, 512), (576, 512))  # the D192 multi-Q and D512 / D576 2x2 flavors
 SM107_WIDE_TAIL_SPLIT_MIN_TILES = 16  # a dense cache off the KV tile splits from this many KV tiles (shorter ones lost to unsplit)
+SM107_TAIL_SPLIT_SHAPES = ((128, 128), (256, 256))  # D128 single-/multi-Q and D256, packed or not
 
 
 def _sm107_wide_packed_split(caps: Capabilities, facts, cga, pack_g: int) -> bool:
-    """Rubin packed half splits on the wide flavors, which compose with the scalar KV-tail mask (a dense cache off the KV tile)."""
-    return (
-        caps.sm_lo == 107
-        and pack_g > 1
-        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
-        and not (facts.is_fp8 or facts.is_mxfp8)
-        and _selected_d_shape(caps, facts, SdpaFwdKnobs(split_kv=2, pack_gqa=True, cga=cga)) in SM107_WIDE_SPLIT_SHAPES
-    )
+    """Rubin half splits that compose with the scalar KV-tail mask (a dense cache off the KV tile): the wide flavors packed, and
+    D128 / D256 packed or not."""
+    if not (caps.sm_lo == 107 and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16) and not (facts.is_fp8 or facts.is_mxfp8)):
+        return False
+    shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(split_kv=2, pack_gqa=pack_g > 1, cga=cga))
+    return (pack_g > 1 and shape in SM107_WIDE_SPLIT_SHAPES) or shape in SM107_TAIL_SPLIT_SHAPES
 
 
 def _window_split_decode(caps: Capabilities, facts) -> bool:
