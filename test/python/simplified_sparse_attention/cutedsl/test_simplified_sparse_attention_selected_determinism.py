@@ -57,6 +57,21 @@ def test_lengths_past_topk(heads, topk):
     assert_bitwise(single, run(query[:1], key, value, indices[:1], full[:1]), "lengths past top-k, one row")
 
 
+# The CTA that owns the last row must not read the length one past it.
+@pytest.mark.parametrize("heads,topk", [(32, 512), (32, 2048)], ids=["h32-k512", "h32-k2048"])
+def test_length_past_last_row(heads, topk):
+    count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count * 2 + 1
+    key, value = pool(TOKENS)
+    for batch in (count, 1):
+        query, indices, lengths = rows(batch, heads, topk, TOKENS)
+        results = []
+        for trailing in (0, -1, 1 << 30):
+            backing = torch.cat([lengths, torch.tensor([trailing], dtype=torch.int32, device="cuda")])
+            results.append(run(query, key, value, indices, backing[:batch]))
+        assert_bitwise(results[1], results[0], f"{batch} rows, trailing -1")
+        assert_bitwise(results[2], results[0], f"{batch} rows, trailing 2^30")
+
+
 @pytest.mark.parametrize("heads,topk", ROUTES, ids=ROUTE_IDS)
 def test_batch_invariance(heads, topk):
     key, value = pool(TOKENS)
