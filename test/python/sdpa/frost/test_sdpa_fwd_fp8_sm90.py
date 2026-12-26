@@ -507,6 +507,9 @@ def _check_sequences(bufs, mask, lens_q, lens_kv, output_dtype, left=None):
         (8, (20, 2), "bottom_right", 1),
         (8, (32, 2), "top_left", 3),
         (6, (24, 2), "bottom_right", 2),
+        (4, (64, 8), "bottom_right", 2),
+        (6, (64, 8), "top_left", 1),
+        (8, (64, 8), "bottom_right", 3),
     ],
 )
 def test_sm90_fp8_decode_matches_reference(sq, heads, mask, split_kv, dtype, output_dtype):
@@ -534,6 +537,8 @@ def _window(mask, left):
         (3, (40, 8), "top_left", 2, 64),
         (8, (20, 2), "bottom_right", 2, 200),
         (6, (24, 2), "bottom_right", 2, 100),
+        (4, (64, 8), "bottom_right", 1, 40),
+        (8, (64, 8), "bottom_right", 3, 150),
     ],
 )
 def test_sm90_fp8_decode_window_matches_reference(sq, heads, mask, split_kv, left):
@@ -870,6 +875,8 @@ def test_sm90_fp8_decode_declines_a_grid_past_65535_head_chunks():
         (3, torch.bfloat16, (32, 8), 2, None),
         (2, torch.float8_e4m3fn, (20, 2), 8, None),
         (3, torch.float8_e4m3fn, (32, 8), 2, 300),
+        (2, torch.float8_e4m3fn, (64, 8), 4, None),
+        (3, torch.bfloat16, (64, 8), 8, 200),
     ],
 )
 def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype, heads, sq, left):
@@ -892,7 +899,15 @@ def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype, heads, sq, left):
 
 @pytest.mark.L0
 @pytest.mark.parametrize(
-    "split_kv,page_size,heads,sq,left", [(1, 0, (16, 2), 3, None), (4, 32, (16, 2), 3, None), (2, 16, (20, 2), 8, None), (3, 16, (16, 2), 3, 200)]
+    "split_kv,page_size,heads,sq,left",
+    [
+        (1, 0, (16, 2), 3, None),
+        (4, 32, (16, 2), 3, None),
+        (2, 16, (20, 2), 8, None),
+        (3, 16, (16, 2), 3, 200),
+        (2, 16, (64, 8), 4, None),
+        (3, 32, (64, 8), 8, 100),
+    ],
 )
 def test_sm90_fp8_decode_batch_invariance(split_kv, page_size, heads, sq, left):
     """At a fixed split, a sequence's O and Stats bytes are the same planned alone and placed first, middle and last in a

@@ -2246,7 +2246,10 @@ batch, unsplit over dense K/V and at four splits over pages of 32 tokens. The ba
 the table. Two row chunks (G10 over eight tokens, 80 rows per KV head) replay at two splits with E4M3 O and stay batch
 invariant at two splits over pages of 16 (2026-12-26 PT, same part and stack). A sliding window on the bottom-right causal diagonal
 (300 keys, GQA 4 over two tokens) replays at three splits with E4M3 O, and a 200-key window stays batch invariant at three
-splits over pages of 16 (2026-12-26 PT, same part and stack). The paged reference tests also replay the same
+splits over pages of 16 (2026-12-26 PT, same part and stack). The two-consumer body (32 or more rows per CTA: G8 over four
+and eight tokens) replays at four splits with E4M3 O and, under a 200-key window, at eight splits with BF16 O; it stays batch
+invariant at two splits over pages of 16 and, under a 100-key window, at three splits over pages of 32 (2026-12-26 PT, same
+part and stack). The paged reference tests also replay the same
 bytes at pages of 16, 64 and 256 with ragged Q / KV lengths. A
 warm-stress check (64 sequences, 4096 keys, unsplit and two splits) matched the cold launch on every warm launch. The tests
 assert bytes directly and record no goldens.
