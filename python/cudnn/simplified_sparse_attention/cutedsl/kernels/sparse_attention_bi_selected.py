@@ -139,7 +139,6 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     BIG = HG != 32  # Hq96 layout: O_c aliases S, running O in TMEM, running M / L in shared memory
     O_COL = 0 if BIG else CT * HG
     OR_COL = 2 * HG  # running O (BIG only)
-    M_COL = 4 * HG  # BIG: each thread's copy of the running M of its heads, at its own TMEM lane
     NCH = mIdx.shape[1] // CHUNK
     AHEAD = AHEAD_WALK if MODE == WALK else AHEAD_SPLIT
 
@@ -191,12 +190,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     sP = smem.allocate_tensor(cutlass.BFloat16, pb_l.outer, byte_alignment=1024, swizzle=pb_l.inner)
     sRedM = smem.allocate_tensor(F32, cute.make_layout((HG, 4), stride=(4, 1)), byte_alignment=16)
     sRedS = sRedM
-    sL = sRedM
-    if cutlass.const_expr(BIG):
-        # the sum partials go to the P buffer once PV has drained it; the max partials stay for the whole item
-        sRedS = cute.make_tensor(cute.recast_ptr(sP.iterator, dtype=F32), cute.make_layout((HG, 4), stride=(4, 1)))
-        sL = smem.allocate_tensor(F32, cute.make_layout((HG,)), byte_alignment=16)
-    else:
+    if cutlass.const_expr(not BIG):
         sRedS = smem.allocate_tensor(F32, cute.make_layout((HG, 4), stride=(4, 1)), byte_alignment=16)
     mbart = smem.allocate_tensor(cutlass.Int64, cute.make_layout(NS), byte_alignment=16)
     mbar = mbart.iterator
@@ -252,7 +246,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     rNxt = cute.make_rmem_tensor((CT * 4,), I32)
     if cutlass.const_expr(BIG):
         mc = cute.make_rmem_tensor((REP,), F32)
-        lc = cute.make_rmem_tensor((HPG,), F32)  # live from softmax until the sums are published
+        lc = cute.make_rmem_tensor((HPG,), F32)  # per-thread sums, live until published after the exp pass
         oc = cute.make_rmem_tensor((2 * REP,), F32)
         Ow = cute.make_rmem_tensor((2 * REP,), F32)
         sv = mc
@@ -282,6 +276,10 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     if nch < 1:
         nch = 1
     G = I32(0)  # granules consumed so far; granule G lives in ring slot G % NS
+    # Hq96: thread h < HG owns head h's chunk max, running M and running L (one scalar fold per head)
+    mch_h = F32(NEG)
+    Mh = F32(NEG)
+    Lh = F32(0.0)
 
     for it in cutlass.range(n_items):
         if cutlass.const_expr(not BIG):
@@ -360,6 +358,16 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                         for sh in cutlass.range_constexpr(5):
                             x = fp_rn.add(x, cute.arch.shuffle_sync_bfly(x, offset=16 >> sh, mask=-1, mask_and_clamp=31))
                         lc[j] = x
+                    # every thread has read the max partials: head h's owner keeps its chunk max, then the sum
+                    # partials replace the max partials in the same scratch
+                    cute.arch.barrier()
+                    if tidx < HG:
+                        cute.autovec_copy(sRedM[tidx, None], pv4)
+                        mch_h = fp_rn.mul(cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3])), F32(C1))
+                    cute.arch.barrier()
+                    if lane == 0:
+                        for j in cutlass.range_constexpr(HPG):
+                            sRedM[h0g + j, lg] = lc[j]
                 else:
                     for j in cutlass.range_constexpr(HPG):
                         mc[j] = F32(NEG)
@@ -433,10 +441,25 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
         # ---------------- O_c complete: fold or store ----------------
         cute.arch.mbarrier_wait(mbar + (G - 1) % NS, ((G - 1) // NS) % 2)
         if cutlass.const_expr(BIG):
-            # PV has drained P: publish the sum partials there
-            if lane == 0:
-                for j in cutlass.range_constexpr(HPG):
-                    sRedS[h0g + j, lg] = lc[j]
+            # head owners fold the scalars and publish (a1, a2, inv) in the scratch row of their head
+            if tidx < HG:
+                cute.autovec_copy(sRedM[tidx, None], pv4)
+                lch = fp_rn.add(fp_rn.add(pv4[0], pv4[1]), fp_rn.add(pv4[2], pv4[3]))
+                if cutlass.const_expr(MODE == SPLIT):
+                    mPm[t, c, tidx] = mch_h
+                    mPl[t, c, tidx] = lch
+                else:
+                    if c == 0:
+                        Mh = F32(NEG)
+                        Lh = F32(0.0)
+                    top, a1, a2 = bi_arith.merge_coeffs(Mh, mch_h)
+                    Mh, Lh = _fold(Mh, Lh, pv4, mch_h, lch, pv4, 0)
+                    sRedM[tidx, 0] = a1
+                    sRedM[tidx, 1] = a2
+                    if c == nch - 1:
+                        inv, lse = _finish(Mh, Lh)
+                        sRedM[tidx, 2] = inv
+                        mLse[t, tidx] = lse
             cute.arch.barrier()
             for sg in cutlass.range_constexpr(NSUB):
                 for ai in cutlass.range_constexpr(2):
@@ -451,48 +474,27 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                             cute.copy(tld, thr_ld.partition_S(tv), frg)
                             for j in cutlass.range_constexpr(REP):
                                 Ow[ai * REP + j] = frg[j]
-                        tv = cute.make_tensor(tptr + (M_COL + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
-                        cute.copy(tld, thr_ld.partition_S(tv), frg)
-                        for j in cutlass.range_constexpr(REP):
-                            mc[j] = frg[j]  # old M
                 cute.arch.fence_view_async_tmem_load()
                 for j in cutlass.range_constexpr(REP):
                     h = h0g + sg * REP + j
-                    cute.autovec_copy(sRedM[h, None], pv4)
-                    mch = fp_rn.mul(cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3])), F32(C1))
-                    cute.autovec_copy(sRedS[h, None], pv4)
-                    lch = fp_rn.add(fp_rn.add(pv4[0], pv4[1]), fp_rn.add(pv4[2], pv4[3]))
                     if cutlass.const_expr(MODE == SPLIT):
                         mPO[t, c, h, row] = oc[j]
                         mPO[t, c, h, MT + row] = oc[REP + j]
-                        if sub == 0:
-                            mPm[t, c, h] = mch
-                            mPl[t, c, h] = lch
                     else:
-                        Mo = F32(NEG)
-                        Lo = F32(0.0)
-                        pair = cute.make_rmem_tensor((2,), F32)
-                        po = cute.make_rmem_tensor((2,), F32)
-                        pair[0] = F32(0.0)
-                        pair[1] = F32(0.0)
+                        cute.autovec_copy(sRedM[h, None], pv4)
+                        o0 = F32(0.0)
+                        o1 = F32(0.0)
                         if c != 0:
-                            Mo = mc[j]
-                            Lo = sL[h]
-                            pair[0] = Ow[j]
-                            pair[1] = Ow[REP + j]
-                        po[0] = oc[j]
-                        po[1] = oc[REP + j]
-                        Mn, Ln = _fold(Mo, Lo, pair, mch, lch, po, 2)
+                            o0 = Ow[j]
+                            o1 = Ow[REP + j]
+                        # the O half of _fold, element for element
+                        o0 = fp_rn.fma(oc[j], pv4[1], fp_rn.mul(o0, pv4[0]))
+                        o1 = fp_rn.fma(oc[REP + j], pv4[1], fp_rn.mul(o1, pv4[0]))
                         if c == nch - 1:
-                            inv, lse = _finish(Mn, Ln)
-                            mO[t, h, row] = fp_rn.mul(pair[0], inv).to(cutlass.BFloat16)
-                            mO[t, h, MT + row] = fp_rn.mul(pair[1], inv).to(cutlass.BFloat16)
-                            if sub == 0:
-                                mLse[t, h] = lse
-                        Ow[j] = pair[0]
-                        Ow[REP + j] = pair[1]
-                        mc[j] = Mn
-                        lc[sg * REP + j] = Ln  # written to sL by one thread after the end-of-item barrier
+                            mO[t, h, row] = fp_rn.mul(o0, pv4[2]).to(cutlass.BFloat16)
+                            mO[t, h, MT + row] = fp_rn.mul(o1, pv4[2]).to(cutlass.BFloat16)
+                        Ow[j] = o0
+                        Ow[REP + j] = o1
                 if cutlass.const_expr(MODE == WALK):
                     if c != nch - 1:
                         for ai in cutlass.range_constexpr(2):
@@ -500,10 +502,6 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                                 sfrg[j] = Ow[ai * REP + j]
                             tv = cute.make_tensor(tptr + (OR_COL + ai * HG + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
                             cute.copy(tst, sfrg, thr_st.partition_D(tv))
-                        for j in cutlass.range_constexpr(REP):
-                            sfrg[j] = mc[j]
-                        tv = cute.make_tensor(tptr + (M_COL + h0g + sg * REP), cute.make_layout((MT, REP), stride=(65536, 1)))
-                        cute.copy(tst, sfrg, thr_st.partition_D(tv))
             cute.arch.fence_view_async_tmem_store()
             cute.arch.fence_view_async_tmem_load()
         else:
@@ -546,11 +544,6 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                             mLse[t, h0g + j] = lse
         # sRedM / sRedS, S and O_c TMEM are reused by the next item
         cute.arch.barrier()
-        if cutlass.const_expr(BIG and MODE == WALK):
-            # every thread has read the old L: one thread per head group stores the folded values it computed
-            if sub == 0:
-                for j in cutlass.range_constexpr(HPG):
-                    sL[h0g + j] = lc[j]
 
         if tn != t:
             t = tn
