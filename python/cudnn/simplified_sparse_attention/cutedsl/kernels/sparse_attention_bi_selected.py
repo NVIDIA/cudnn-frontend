@@ -78,14 +78,22 @@ def _finish(M, L):
 
 
 @cute.jit
-def _gather_granule(cpa, mX8, mIdx, t, base, hh, sX8, slot, tidx, IS_V: cutlass.Constexpr):
-    """128 slots x depth half ``hh`` of K (QK operand layout) or V (transposed PV operand layout) into ``slot``."""
+def _load_indices(mIdx, t, c, rIdx, tidx):
+    """The key rows this thread copies in each of the chunk's tiles: rIdx[kt * 4 + i] is slot c*CHUNK + kt*MT + r_i."""
+    for kt in cutlass.range_constexpr(CT):
+        for i in cutlass.range_constexpr(MT * 16 // NT):
+            rIdx[kt * 4 + i] = mIdx[t, c * CHUNK + kt * MT + ((i * NT + tidx) >> 4)]
+
+
+@cute.jit
+def _gather_granule(cpa, mX8, rIdx, kt: cutlass.Constexpr, hh: cutlass.Constexpr, sX8, slot, tidx, IS_V: cutlass.Constexpr):
+    """128 slots x depth half ``hh`` of tile ``kt`` of K (QK operand layout) or V (transposed PV operand layout)."""
     for i in cutlass.range_constexpr(MT * 16 // NT):
         c = i * NT + tidx
         r = c >> 4
         q = (c >> 3) & 1
         ch = c & 7
-        gi = mIdx[t, base + r]
+        gi = rIdx[kt * 4 + i]
         if cutlass.const_expr(IS_V):
             cute.copy(cpa, mX8[gi, (hh * 2 + q) * 8 + ch, None], sX8[slot, q, ch, r, None])
         else:
@@ -93,14 +101,14 @@ def _gather_granule(cpa, mX8, mIdx, t, base, hh, sX8, slot, tidx, IS_V: cutlass.
 
 
 @cute.jit
-def _issue(cpa, mK8, mV8, mQ8, mIdx, t, c, u: cutlass.Constexpr, sK8, sV8, sQ8, slot, tidx, WITH_Q):
-    """Issue granule ``u`` of item (t, c): u < 2*CT are K granules, the rest V granules."""
+def _issue(cpa, mK8, mV8, mQ8, rIdx, t, u: cutlass.Constexpr, sK8, sV8, sQ8, slot, tidx, WITH_Q):
+    """Issue granule ``u`` of the item whose indices are ``rIdx``: u < 2*CT are K granules, the rest V granules."""
     if WITH_Q:
         _gather_q(cpa, mQ8, t, sQ8, tidx)
     if cutlass.const_expr(u < 2 * CT):
-        _gather_granule(cpa, mK8, mIdx, t, c * CHUNK + (u >> 1) * MT, u & 1, sK8, slot, tidx, False)
+        _gather_granule(cpa, mK8, rIdx, u >> 1, u & 1, sK8, slot, tidx, False)
     else:
-        _gather_granule(cpa, mV8, mIdx, t, c * CHUNK + ((u - 2 * CT) >> 1) * MT, u & 1, sV8, slot, tidx, True)
+        _gather_granule(cpa, mV8, rIdx, (u - 2 * CT) >> 1, u & 1, sV8, slot, tidx, True)
 
 
 @cute.jit
@@ -218,10 +226,15 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     pv4 = cute.make_rmem_tensor((4,), F32)
     ob = cute.make_rmem_tensor((REP,), cutlass.BFloat16)
 
+    rCur = cute.make_rmem_tensor((CT * 4,), I32)
+    rNxt = cute.make_rmem_tensor((CT * 4,), I32)
+
     # ---------------- prologue: Q and the first AHEAD granules of the first item ----------------
+    if n_items > 0:
+        _load_indices(mIdx, t, c, rCur, tidx)
     for u in cutlass.range_constexpr(AHEAD):
         if n_items > 0:
-            _issue(cpa, mK8, mV8, mQ8, mIdx, t, c, u, sK8, sV8, sQ8, u, tidx, u == 0)
+            _issue(cpa, mK8, mV8, mQ8, rCur, t, u, sK8, sV8, sQ8, u, tidx, u == 0)
         cute.arch.cp_async_commit_group()
 
     vlen = mVlen[t]
@@ -245,6 +258,9 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
             tn = t + 1
             cn = 0
         cbase = c * CHUNK
+        if cutlass.const_expr(MODE == WALK):
+            if has_next:
+                _load_indices(mIdx, tn, cn, rNxt, tidx)
 
         for g in cutlass.range_constexpr(NGI):
             # ---- issue granule g + AHEAD once the MMA that last read its slot has completed ----
@@ -252,11 +268,11 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
             if gi >= NS:
                 cute.arch.mbarrier_wait(mbar + (gi - NS) % NS, ((gi - NS) // NS) % 2)
             if cutlass.const_expr(g + AHEAD < NGI):
-                _issue(cpa, mK8, mV8, mQ8, mIdx, t, c, g + AHEAD, sK8, sV8, sQ8, gi % NS, tidx, False)
+                _issue(cpa, mK8, mV8, mQ8, rCur, t, g + AHEAD, sK8, sV8, sQ8, gi % NS, tidx, False)
             else:
                 if cutlass.const_expr(MODE == WALK):
                     if has_next:
-                        _issue(cpa, mK8, mV8, mQ8, mIdx, tn, cn, g + AHEAD - NGI, sK8, sV8, sQ8, gi % NS, tidx, g + AHEAD == NGI and tn != t)
+                        _issue(cpa, mK8, mV8, mQ8, rNxt, tn, g + AHEAD - NGI, sK8, sV8, sQ8, gi % NS, tidx, g + AHEAD == NGI and tn != t)
             cute.arch.cp_async_commit_group()
 
             if cutlass.const_expr(g == 2 * CT):
@@ -380,6 +396,8 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
             if nch < 1:
                 nch = 1
         c = cn
+        for k in cutlass.range_constexpr(CT * 4):
+            rCur[k] = rNxt[k]
 
     cute.arch.cp_async_wait_group(0)
     tmem.relinquish_alloc_permit()
