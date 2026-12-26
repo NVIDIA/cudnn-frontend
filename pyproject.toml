@@ -153,6 +153,7 @@ include = ["**/*"]
     "LICENSE.Apache-2.0",
     "VENDOR.md",
 ]
+"cudnn.moe_ep._trt_blackwell" = ["LICENSE.Apache-2.0"]
 "cudnn.linear_attention.cake.kernels" = ["*.cu", "SHA256SUMS", "UPSTREAM.md"]
 "cudnn.linear_attention.hopper" = ["cuda_kernels/*.cu"]
 
