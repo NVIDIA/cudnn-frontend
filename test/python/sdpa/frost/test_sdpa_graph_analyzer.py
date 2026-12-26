@@ -17,6 +17,9 @@ from cudnn.sdpa.bwd import engines as bwd_engines
 from cudnn.sdpa.fwd import engines
 
 
+from frost_test_utils import SM80_BODY_TRAIL_ROWS  # noqa: E402
+
+
 def _eligible(graph, knobs=None):
     """Names of the FROST SDPA engines whose caps match this graph.
 
@@ -24,7 +27,7 @@ def _eligible(graph, knobs=None):
     removed with the monkey-patch dispatch layer, and a knob request is a
     property of a PLAN (engines.base.PlanConfig.knobs), not of the graph.
     """
-    return {s.name for s in engines.ENGINE_SPECS if engines.analyze_for(s, graph, knobs)[1] is None}
+    return {s.name for s in engines.ENGINE_SPECS if engines.analyze_for(s, graph, knobs)[1] is None} - SM80_BODY_TRAIL_ROWS
 
 
 def _sm100_half_owner(graph):
@@ -230,7 +233,7 @@ def test_zero_attn_scale_declined_where_the_kernel_cannot_run_it(attn_scale):
 @pytest.mark.cpu_only_test
 def test_zero_attn_scale_claims():
     """The rows claiming zero_scale are those qualified at zero scale on GPU, masked and unmasked: SM80 / SM90 forward
-    (score_sign / SCALE_ZERO) and the SM80 / SM89 / SM90 / SM100 / SM107 backward families. A new row claims it only with that qualification."""
+    (score_sign / SCALE_ZERO) and the SM80 / SM89 / SM90 / SM100 / SM107 / SM120 backward families. A new row claims it only with that qualification."""
     fwd = {s.name for s in engines.ENGINE_SPECS if s.capabilities.zero_scale}
     bwd = {s.name for s in bwd_engines.ENGINE_SPECS if s.capabilities.zero_scale}
     assert fwd == {
@@ -242,6 +245,7 @@ def test_zero_attn_scale_claims():
         "sdpa_fwd_sm90_f16_three_wg",
         "sdpa_fwd_sm90_d128_multi_q",
         "sdpa_fwd_sm90_d192x128_multi_q",
+        "sdpa_fwd_prefill_sm80_later_parts",
     }
     assert bwd == {
         "sdpa_bwd_sm80",
@@ -261,6 +265,12 @@ def test_zero_attn_scale_claims():
         "sdpa_bwd_sm100_d256",
         "sdpa_bwd_sm107_d512",
         "sdpa_bwd_sm107_d192",
+        "sdpa_bwd_sm107_d256_envelope",
+        "sdpa_bwd_sm90_f16_two_subgroup",
+        "sdpa_bwd_sm100_f16_two_subgroup",
+        "sdpa_bwd_sm120",
+        "sdpa_bwd_sm120_f16_fused",
+        "sdpa_bwd_sm120_f16_two_subgroup",
     }
 
 
@@ -356,8 +366,7 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
     if d <= 128:
         # Tile-only knobs keep the default unsplit value (None) legal.
         assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64)) is None
-        reason = engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, split_kv=2))
-        assert reason is not None and "decode tile" in reason
+        assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, split_kv=2)) is None
     if d <= 256:
         assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=16, split_kv=2)) is None
     if d == 256:
@@ -2674,7 +2683,7 @@ _BWD_D = 64
 
 def _bwd_eligible(graph, knobs=None):
     """Names of the FROST SDPA-backward engines whose caps match this graph."""
-    return {s.name for s in bwd_engines.ENGINE_SPECS if bwd_engines.analyze_for(s, graph, knobs)[1] is None}
+    return {s.name for s in bwd_engines.ENGINE_SPECS if bwd_engines.analyze_for(s, graph, knobs)[1] is None} - SM80_BODY_TRAIL_ROWS
 
 
 def _bshd_strides(h: int, s: int, d: int) -> tuple[int, int, int, int]:
@@ -2963,7 +2972,7 @@ def test_bwd_sm80_probe_accepts_the_sm120_rejections(monkeypatch):
 @pytest.mark.cpu_only_test
 def test_bwd_sm80_probe_rejections(monkeypatch):
     monkeypatch.setattr(ga, "_device_cc", lambda: (8, 0))
-    assert not _bwd_eligible(_mk_bwd_graph(s_q=1))  # decode-shaped: prefill kernels only
+    assert _bwd_eligible(_mk_bwd_graph(s_q=1))  # a single-query graph runs the two-subgroup body
     assert not _bwd_eligible(_mk_bwd_graph(d=257))  # beyond the qwen (256, 256) envelope
 
 
@@ -4018,7 +4027,12 @@ def test_fp8_bwd_every_other_row_declines_by_message(monkeypatch, cc):
     monkeypatch.setattr(ga, "_device_cc", lambda: cc)
     g, _ = _mk_fp8_bwd_graph(use_causal_mask=True)
     facts = _facts(g)
-    served = {(10, 0): {"sdpa_bwd_d512_fp8"}, (10, 3): {"sdpa_bwd_d512_fp8"}, (10, 7): {"sdpa_bwd_sm107_fp8"}, (12, 0): {"sdpa_bwd_sm120_fp8"}}.get(cc, set())
+    served = {
+        (10, 0): {"sdpa_bwd_d512_fp8", "sdpa_bwd_sm100_d256_fp8"},
+        (10, 3): {"sdpa_bwd_d512_fp8", "sdpa_bwd_sm100_d256_fp8"},
+        (10, 7): {"sdpa_bwd_sm107_fp8"},
+        (12, 0): {"sdpa_bwd_sm120_fp8"},
+    }.get(cc, set())
     assert _bwd_eligible(g) == served and not _eligible(g)
     sm = cc[0] * 10 + cc[1]
     for spec in bwd_engines.ENGINE_SPECS:

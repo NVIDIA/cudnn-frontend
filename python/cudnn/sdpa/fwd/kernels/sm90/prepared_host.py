@@ -55,8 +55,12 @@ def host(
     lse_head_major: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
     split_partials: cutlass.Constexpr[bool] = False,
+    kernel_shared: cutlass.Constexpr = None,
 ):
     """Construct DSL views from validated pointer facts and launch the fixed SM90 tile.
+
+    ``kernel_shared`` (appended) is the shared-K/V MLA tile compiled beside ``kernel``: this call launches it when V is
+    K's own storage (same address and strides and, paged, the same page table), else ``kernel``.
 
     ``o_scale`` is the V descale of a three-warpgroup FP8 K/V plan compiled with it (the binders find it by name), None
     in every other plan. ``sf_k_ptr`` .. ``sf_v_strides`` are a ``kv_scale_th`` plan's FP32 per-key K / V scales (K / V's
@@ -71,7 +75,7 @@ def host(
     another's, and the binder's packed tq / tkv are live-token bounds, not the physical spans of gapped
     buffers. The setup launch clamps every origin into its port's capacity, so a bad offset never
     addresses memory outside the bound buffers."""
-    _launch(
+    args = (
         q_ptr,
         k_ptr,
         v_ptr,
@@ -101,16 +105,25 @@ def host(
         table_strides,
         table_v_strides,
         n_pages,
-        kernel,
-        d_qk,
-        d_v,
-        lse_head_major,
-        stream,
-        None,
-        split_partials,
-        o_scale=o_scale,
-        sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides),
     )
+    tail = (d_qk, d_v, lse_head_major, stream, None, split_partials)
+    if cutlass.const_expr(kernel_shared is None):
+        _launch(*args, kernel, *tail, o_scale=o_scale, sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides))
+    else:
+        if _v_aliases_k(k_ptr, v_ptr, k_strides, v_strides, block_table_ptr, block_table_v_ptr, table_strides, table_v_strides):
+            _launch(*args, kernel_shared, *tail, o_scale=o_scale, sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides))
+        else:
+            _launch(*args, kernel, *tail, o_scale=o_scale, sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides))
+
+
+def _v_aliases_k(k_ptr, v_ptr, k_strides, v_strides, block_table_ptr, block_table_v_ptr, table_strides, table_v_strides):
+    """Whether V is K's own storage: one base address, equal strides and, paged, one page table. The shared-K/V tile then
+    reads V as K's leading columns."""
+    same = (k_ptr.toint() == v_ptr.toint()) & (k_strides[0] == v_strides[0]) & (k_strides[1] == v_strides[1]) & (k_strides[2] == v_strides[2])
+    if cutlass.const_expr(block_table_ptr is not None):
+        same = same & (block_table_ptr.toint() == block_table_v_ptr.toint())
+        same = same & (table_strides[0] == table_v_strides[0]) & (table_strides[1] == table_v_strides[1])
+    return same
 
 
 @cute.jit
@@ -144,23 +157,30 @@ def host_bias(
     table_strides: Tuple[cutlass.Int64, cutlass.Int64],
     table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]],
     n_pages: cutlass.Int32,
-    bias_ptr: cute.Pointer,
+    bias_ptr: Optional[cute.Pointer],
     bias_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
     bias_extents: Tuple[cutlass.Int32, cutlass.Int32],
+    score_max_ptr: Optional[cute.Pointer],
+    score_max_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
     kernel: cutlass.Constexpr,
     d_qk: cutlass.Constexpr[int],
     d_v: cutlass.Constexpr[int],
     lse_head_major: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ):
-    """:func:`host` for a ``has_bias`` tile: the same slots plus the additive bias.
+    """:func:`host` for dense tiles with additive bias or a row maximum.
 
     ``bias_ptr`` addresses the ``[1|B, 1|H_q, S_q, S_kv]`` bias, ``bias_strides`` its
     (batch, head, row) element strides (0 on a broadcast axis) and ``bias_extents`` its
     (batch, head) extents, as the prepared binder's ``_bias_role`` validated them. Keys are
-    contiguous."""
+    contiguous. The optional FP32 score maximum uses its own B/H/S strides."""
     _, _, _, sq, skv, _ = problem_size
-    bias = cute.make_tensor(bias_ptr, cute.make_layout((bias_extents[0], bias_extents[1], sq, skv), stride=(*bias_strides, 1)))
+    maximum = None
+    if cutlass.const_expr(score_max_ptr is not None):
+        maximum = cute.make_tensor(score_max_ptr, cute.make_layout((kernel.b, kernel.h_q, sq), stride=score_max_strides))
+    bias = None
+    if cutlass.const_expr(bias_ptr is not None):
+        bias = cute.make_tensor(bias_ptr, cute.make_layout((bias_extents[0], bias_extents[1], sq, skv), stride=(*bias_strides, 1)))
     _launch(
         q_ptr,
         k_ptr,
@@ -197,6 +217,7 @@ def host_bias(
         lse_head_major,
         stream,
         bias,
+        dense_max=maximum,
     )
 
 
@@ -431,6 +452,7 @@ def _launch(
     o_scale=None,
     sf=None,
     fp8=None,
+    dense_max=None,
 ):
     """Build the kernel's views and launch it; traced inside :func:`host`, :func:`host_bias`, :func:`host_scores` or
     :func:`host_fp8` (``fp8``: the kernel's per-tensor scale tensors)."""
@@ -438,7 +460,7 @@ def _launch(
     live_b, _, _, sq, skv, _ = problem_size
     dynamic_thd = kernel.thd_varlen and getattr(kernel, "persistent", False)
     n_batch = live_b if dynamic_thd else kernel.b
-    batch = 1 if kernel.thd_varlen else kernel.b
+    batch = 1 if kernel.thd_varlen else live_b if getattr(kernel, "dense_bounded", False) else kernel.b
     caps = (sq, skv, skv, sq, sq)
     if cutlass.const_expr(kernel.thd_origins is not None):
         caps = tuple(cutlass.Int32(c) for c in thd_origin_caps)
@@ -480,8 +502,8 @@ def _launch(
         if cutlass.const_expr(kernel.thd_varlen and not split_partials):
             pitch = lse_ext if dynamic_thd else cutlass.Int64(kernel.thd_lse_head_stride)
             strides = (0, pitch, 1) if lse_head_major else (0, 1, kernel.h_q)
-        # A batch-invariant split's Stats slab holds (ms, L): twice the split-major planes.
-        planes = batch * kernel.split_kv * (2 if cutlass.const_expr(getattr(kernel, "bi_split", False)) else 1)
+        # A batch-invariant split's Stats slab holds (ms, L), the FP8 decode split's (max, log-sum): twice the split-major planes.
+        planes = batch * kernel.split_kv * getattr(kernel, "stats_planes", 2 if getattr(kernel, "bi_split", False) else 1)
         return cute.make_tensor(stats_ptr, cute.make_layout((planes, kernel.h_q, caps[4]), stride=strides))
 
     lse = None
@@ -539,8 +561,26 @@ def _launch(
             **th,
             **({"fp8_scales": fp8} if cutlass.const_expr(fp8 is not None) else {}),
         )
-    elif cutlass.const_expr(bias is not None):
-        kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream, bias=bias)
+    elif cutlass.const_expr(bias is not None or dense_max is not None):
+        kernel(
+            q,
+            k,
+            v,
+            o,
+            lse,
+            sinks,
+            q_lens,
+            kv_lens,
+            scale_softmax,
+            thd_max_sq,
+            thd_q_lens,
+            thd_kv_lens,
+            thd_lens_form,
+            *offsets,
+            stream,
+            bias=bias,
+            score_max=dense_max,
+        )
     else:
         if cutlass.const_expr(scores is not None):
             kernel(
@@ -601,16 +641,18 @@ def compile_host(
     kv_dtype=None,
     fp8_out=None,
     has_amax=False,
+    kernel_shared=None,
 ):
     """Compile/cache the pointer ABI with Int64 strides and an explicit CUDA stream.
 
-    ``bias_dtype`` (appended) is the element type of a ``has_bias`` tile's bias, which compiles :func:`host_bias`;
-    None, every other tile, compiles :func:`host`. ``split_host`` (appended) is a THD split template's own entry
+    ``bias_dtype`` is the optional bias element type. A bias or dense maximum selects :func:`host_bias`.
+    ``split_host`` (appended) is a THD split template's own entry
     (three-WG only), compiled over this host's slots plus the partials; a bias tile has no THD split. ``scores`` (appended)
-    is ``(has_score_max, has_score_sum_exp)`` of a THD tile that stores them, which compiles :func:`host_scores`; ``has_lse``
+    is ``(has_score_max, has_score_sum_exp)`` of a THD tile (via :func:`host_scores`) or dense maximum (via :func:`host_bias`); ``has_lse``
     then names the Stats-layout reference slot. ``kv_dtype`` (appended) types the K/V pointers of an FP8 K/V tile, whose
     :func:`host` slot ``o_scale`` is live exactly when the kernel applies it. ``fp8_out`` (appended) is O's element type
-    on a per-tensor FP8 tile (``dtype`` then types Q / K / V), which compiles :func:`host_fp8` with ``has_amax``."""
+    on a per-tensor FP8 tile (``dtype`` then types Q / K / V), which compiles :func:`host_fp8` with ``has_amax``.
+    ``kernel_shared`` (appended) is :func:`host`'s shared-K/V tile, dispatched per call."""
 
     def ptr(dtype, align=16):
         """Describe a pointer argument for tracing; no device allocation is made."""
@@ -622,22 +664,28 @@ def compile_host(
         raise ValueError("SM90 THD split has no additive bias")
     # A bias tile compiles host_bias, whose bias slots follow n_pages; the bias needs only
     # element alignment (the binder still checks its 16-byte pitches).
+    dense_max = scores is not None and not kernel.thd_varlen
+    if dense_max and scores != (True, False):
+        raise ValueError("SM90 dense plans serve only score_max")
     bias_slots = ()
-    if bias_dtype is not None:
-        bias_slots = (ptr(bias_dtype, bias_dtype.width // 8), strides, (cutlass.Int32(1), cutlass.Int32(1)))
+    if bias_dtype is not None or dense_max:
+        bias_ptr = ptr(bias_dtype, bias_dtype.width // 8) if bias_dtype is not None else None
+        bias_slots = (bias_ptr, strides, (cutlass.Int32(1), cutlass.Int32(1)), ptr(cutlass.Float32, 4) if dense_max else None, strides)
     # A THD split's partial slots follow n_pages too.
     # A batch-invariant split's partial O is its raw FP32 merged state.
     split_slots = (ptr(cutlass.Float32 if getattr(kernel, "bi_split", False) else dtype), ptr(cutlass.Float32), strides) if thd_split else ()
-    score_slots = tuple(ptr(cutlass.Float32, 4) if present else None for present in scores) if scores is not None else ()
-    if scores is not None and (thd_split or bias_dtype is not None or not any(scores)):
+    score_slots = tuple(ptr(cutlass.Float32, 4) if present else None for present in scores) if scores is not None and not dense_max else ()
+    if scores is not None and (thd_split or (bias_dtype is not None and not dense_max) or not any(scores)):
         raise ValueError("SM90 score outputs: a THD tile without bias or split")
     fp8 = fp8_out is not None
     if fp8 and (thd_split or bias_dtype is not None or scores is not None):
         raise ValueError("SM90 per-tensor FP8: a dense tile without bias, split or score outputs")
+    if kernel_shared is not None and (fp8 or thd_split or bias_dtype is not None or scores is not None):
+        raise ValueError("SM90 shared K/V: the plain pointer host only")
     if fp8:
         entry = host_fp8
     else:
-        entry = split_host if thd_split else host_bias if bias_dtype is not None else host_scores if scores is not None else host
+        entry = split_host if thd_split else host_bias if bias_slots else host_scores if scores is not None else host
     return compile_cached(
         entry,
         ptr(dtype),
@@ -697,6 +745,7 @@ def compile_host(
         d_v,
         lse_head_major,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+        *((False, kernel_shared) if kernel_shared is not None else ()),
         options=f"--enable-tvm-ffi --gpu-arch={target}",
         cache_key=cache_key,
         symbol="frost_sdpa_fwd_prepared_thd_split" if thd_split else "frost_sdpa_fwd_prepared",

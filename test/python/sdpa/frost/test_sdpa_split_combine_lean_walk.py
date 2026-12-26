@@ -185,8 +185,8 @@ def test_prepared_form_pin_names_the_walk_for_the_measured_cells_on_cc_10_7_only
 def test_compile_ptr_accepts_the_walk_value_and_refuses_the_next():
     from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
 
-    with pytest.raises(ValueError, match="DECODE_GRID_LEAN_WALK"):
-        comb.compile_ptr(dtype_o="bf16", has_lse=True, decode_grid=comb.DECODE_GRID_LEAN_WALK + 1)
+    with pytest.raises(ValueError, match="DECODE_GRID_CHAIN_WALK"):
+        comb.compile_ptr(dtype_o="bf16", has_lse=True, decode_grid=comb.DECODE_GRID_CHAIN_WALK + 1)
     with pytest.raises(ValueError, match="decode_grid"):
         comb.compile_ptr(dtype_o="bf16", has_lse=True, decode_grid=-1)
 

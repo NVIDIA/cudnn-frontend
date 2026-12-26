@@ -403,7 +403,11 @@ def host(
                             part, out, cu_k, dim_in, dim_out, h, hk, dtype, cutlass.Int32(n_seq), cutlass.Int32(skv * hk * dim_out), stream
                         )
         else:
-            module._cast_host(dq_acc, dq, dtype, cutlass.Int32(b * sq * h * d // 2), stream)
+            gate_q = params.has_seq_q_lens or sq % params.tile_q != 0
+            if cutlass.const_expr(module.dq_acc_tile_major(resolved_levers(params)[1], params.has_rope, gate_q)):
+                module._unpermute_dq_host(dq_acc, dq, dtype, params.d_qk, params.tile_q, params.warps_per_sg, params.grad_dim_splits, stream)
+            else:
+                module._cast_host(dq_acc, dq, dtype, cutlass.Int32(b * sq * h * d // 2), stream)
             if cutlass.const_expr(h != hk):
                 module._dkv_reduce_host(dk_work, dk, d, h, hk, dtype, cutlass.Int32(b * skv * hk * d), stream)
                 module._dkv_reduce_host(dv_work, dv, dim_v, h, hk, dtype, cutlass.Int32(b * skv * hk * dim_v), stream)

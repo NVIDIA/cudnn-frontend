@@ -152,6 +152,10 @@ def test_jax_tracing_emits_no_api_range(ranges):
         ("sdpa_backward_jax", "jax"),
         ("gqa_attention_forward", "torch"),
         ("gqa_attention_backward", "torch"),
+        ("rmsnorm_rht_nvfp4_quantize_forward", "torch"),
+        ("swiglu_nvfp4_quantize_forward", "torch"),
+        ("swiglu_nvfp4_quantize_backward", "torch"),
+        ("nvfp4_adamw_step_forward", "torch"),
         ("grouped_gemm_forward", "torch"),
     ],
 )

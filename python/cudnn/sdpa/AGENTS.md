@@ -52,6 +52,9 @@ General (unnumbered):
 
 Related Stats and packed-binding contracts:
 
+- The SM90 standalone dense score maximum binds the output view supplied to each execution. Exercise a compact
+  sample with a strided, nonzero-offset output, verify the neighboring elements, and reject an overlapping view
+  before launch. Detector: `test_standalone_score_max_rebinds_scale_and_storage`.
 - A `(T, H, 1)` carrier is valid for either packing: validate strides/capacity, bind without copying
   (`test_graph_thd_independent_pitches_rebind_replay`).
 - **Explicitly padded Stats** (no ragged offset, `thd_padded_stats=True`) address declared `(B, H, S_max)` strides even
@@ -294,6 +297,9 @@ from whatever GPU you have.**
 
 **Rule S13 — Register redistribution must converge at warpgroup scope.**
 
+- Budget register redistribution per resident CTA. For SM90 packed MLA at two CTAs/SM, `cuobjdump --dump-resource-usage` reports
+  80 registers/thread. The producer, softmax and second PV warpgroups share `3 * 80 = 24 + 136 + 80` registers per lane across the
+  three roles. Check the compiled register count together with the SASS release/allocation operands when changing this partition.
 - All four warps of a warpgroup execute the same `setmaxnreg`. Put the shared service-role release before branching
   into role warps; keep the original register budget reachable by every releasing warp.
 - Detector: in PTX/SASS, one common `setmaxnreg.dec` / `USETMAXREG.DEALLOC` site before role dispatch; trace the release
@@ -584,6 +590,17 @@ Backward (d512 stage 2):
 - SM80 THD compiles explicitly for `sm_80` (`test_graph_thd_targets_nonzero_ordinal_a100`). After compiling
   `score_sign`, launch with `config_sm80.kernel_scale`; zero is a logical zero scale
   (`test_graph_thd_nonpositive_scale_and_replay`).
+- A kernel that multiplies a masked score by a runtime scale fills the mask with the infinity that scale turns into
+  `-inf`, or masks after scaling: `-inf * negative` is `+inf` and `-inf * 0` is NaN. At a zero scale, set the live
+  scores to zero and leave the fill unscaled, or zero the probability after the exponential; a small positive
+  multiplier in place of zero keeps a large finite score live. Run a negative and a zero scale over every mask path
+  (diagonal, window, padding, partial last key tile), and the zero scale with a score near the FP32 maximum.
+  Run them on every geometry an adapter compiles the body for: a declaration check can decline a sign the kernel
+  serves (`test_wide_dense_nonpositive_scale_matches_fp64`).
+  Detectors: `test_sdpa_bwd_dsl_sm120_nonpositive_scale`,
+  `test_sdpa_bwd_dsl_sm120_zero_scale_ignores_score_magnitude`. A
+  backend engine with this defect gets an engine guard and its re-measuring detector
+  (`NONPOSITIVE_SCALE_NAN_FIXED_IN` in `fwd/backend_guard.py` and `bwd/backend_guard.py`).
 - **SM120 shared-memory ownership.** A paged producer that zero-fills invalid rows does not also run compute-warp tail
   sanitation; one warp owns zero fill, then sync before PV. Per-thread `cp.async` publishes with
   `cp_async_mbarrier_arrive(noinc=True)`. Prefill keeps producer commit/wait-group completion (the K-only exception in

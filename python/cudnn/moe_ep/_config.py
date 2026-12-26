@@ -13,6 +13,7 @@ from typing import Literal
 
 import torch.distributed as dist
 
+from ._math import positive_fp32
 from ._tuning import _FORWARD_KERNEL_TUNING_DEFAULTS, MoeEpTuningConfig
 from ._types import MoeEpNativeWeightStorageMode, MoeFormat
 
@@ -91,7 +92,48 @@ class MoeEpParallelConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class MoeEpDataPathConfig:
-    """Formats, top-k placement, FC1 source layout, and clamp semantics."""
+    """Formats, top-k placement, FC1 source layout, clamp, and NVFP4 MegaMoE options.
+
+    ``operand_format`` selects the expert weights and, by default, the
+    activation compute format. Set ``activation_format`` only for mixed
+    precision, e.g. BF16 activations with NVFP4 weights (W4A16). A plain
+    BF16 tensor alone does not change the configured compute format.
+
+    Attributes:
+        output_format: Output activation format (default ``MoeFormat.BF16``).
+        combine_format: Combine reduction format (default ``MoeFormat.BF16``).
+        apply_topk_in_fc1: Apply top-k routing probabilities inside FC1 (default ``True``).
+        fc1_weight_layout: Logical FC1 weight layout (``GATE_THEN_UP`` for NVFP4;
+            ``GATE_UP_INTERLEAVED_32`` for MXFP8 training).
+        gate_up_clamp: Optional positive finite SwiGLU clamp limit.
+        operand_format: Expert weight format (default ``MoeFormat.MXFP8``; must remain
+            ``MoeFormat.MXFP8`` when ``compute_format=MoeFormat.NVFP4``).
+        activation_format: Optional activation compute format for mixed precision.
+        compute_format: Compute quantization format (``MoeFormat.MXFP8`` default, or
+            ``MoeFormat.NVFP4`` for SM100-family NVFP4 MegaMoE).
+        nvfp4_fused_forward: Enable the fused TRT-derived SM100 NVFP4 MegaMoE forward
+            (requires ``compute_format=MoeFormat.NVFP4``).
+        fc1_ring_slots: Bounded FC1 ring size in token blocks for fused NVFP4 forward.
+            ``None`` (default) auto-enables ``max(32, min_ring + 8)`` whenever
+            ``fc1_ring_overlap=True`` and the ring shrinks intermediate pools; ``0``
+            disables the ring; a positive integer requests at least that many slots
+            (requires ``compute_format=MoeFormat.NVFP4``, ``nvfp4_fused_forward=True``,
+            and ``fc1_ring_overlap=True``).
+        fc1_ring_overlap: Allow overlapped FC1/FC2 phase scheduling inside fused NVFP4
+            forward (default ``True``; setting ``False`` disables the FC1 ring).
+        recompute_fc1: Omit saved FC1 preactivations and post-SwiGLU activations from the
+            forward record to reduce saved-activation memory (requires
+            ``nvfp4_fused_forward=True``).
+        dy_norm: Positive finite FP32 global scale for ``dY`` quantization in NVFP4 backward.
+        dgu_norm: Positive finite FP32 global scale for ``dGU`` quantization in NVFP4 backward.
+        x_wgrad_norm: Positive finite FP32 global scale for repacked ``X`` WGrad operands.
+        a_wgrad_norm: Positive finite FP32 global scale for repacked ``A`` WGrad operands.
+        stochastic_rounding: Enable hardware Philox4x32-7 stochastic rounding on NVFP4
+            backward gradients (default ``False``).
+        rht_wgrad: Enable 16-point Random Hadamard Transform on NVFP4 WGrad operands
+            (default ``False``).
+        rht_sign_mask: 16-bit sign mask for ``rht_wgrad=True`` (default ``0xB4D2``).
+    """
 
     output_format: MoeFormat = MoeFormat.BF16
     combine_format: MoeFormat = MoeFormat.BF16
@@ -99,16 +141,79 @@ class MoeEpDataPathConfig:
     fc1_weight_layout: MoeEpFc1WeightLayout = MoeEpFc1WeightLayout.GATE_THEN_UP
     gate_up_clamp: float | None = None
     operand_format: MoeFormat = MoeFormat.MXFP8
+    activation_format: MoeFormat | None = None
+    compute_format: MoeFormat = MoeFormat.MXFP8
+    nvfp4_fused_forward: bool = False
+    fc1_ring_slots: int | None = None
+    fc1_ring_overlap: bool = True
+    recompute_fc1: bool = False
+    dy_norm: float = 1.0
+    dgu_norm: float = 1.0
+    x_wgrad_norm: float = 1.0
+    a_wgrad_norm: float = 1.0
+    stochastic_rounding: bool = False
+    rht_wgrad: bool = False
+    rht_sign_mask: int = 0xB4D2
+
+    @property
+    def _activation_format(self) -> MoeFormat:
+        return self.operand_format if self.activation_format is None else self.activation_format
+
+    @property
+    def _uses_mxfp8_training_kernel(self) -> bool:
+        return self.operand_format._is_mxfp8 and self._activation_format is self.operand_format
 
     def __post_init__(self) -> None:
+        if self.compute_format not in (MoeFormat.MXFP8, MoeFormat.NVFP4) or not isinstance(self.compute_format, MoeFormat):
+            raise ValueError("compute_format must be MoeFormat.MXFP8 or MoeFormat.NVFP4")
+        if type(self.nvfp4_fused_forward) is not bool:
+            raise ValueError("nvfp4_fused_forward must be a bool")
+        if self.nvfp4_fused_forward and self.compute_format is not MoeFormat.NVFP4:
+            raise ValueError("nvfp4_fused_forward requires compute_format=MoeFormat.NVFP4")
+        if self.fc1_ring_slots is not None and (type(self.fc1_ring_slots) is not int or self.fc1_ring_slots < 0):
+            raise ValueError("fc1_ring_slots must be None or a non-negative integer")
+        if type(self.fc1_ring_overlap) is not bool:
+            raise TypeError("fc1_ring_overlap must be a bool")
+        if self.nvfp4_fused_forward and self.fc1_ring_slots and not self.fc1_ring_overlap:
+            raise ValueError("the native FC1 ring executes inside the overlapped MegaMoE kernel")
+        if self.fc1_ring_slots and self.compute_format is not MoeFormat.NVFP4:
+            raise ValueError("fc1_ring_slots requires compute_format=MoeFormat.NVFP4")
+        if self.fc1_ring_slots and not self.nvfp4_fused_forward:
+            raise ValueError("fc1_ring_slots requires nvfp4_fused_forward=True")
+        for flag in ("stochastic_rounding", "rht_wgrad", "recompute_fc1"):
+            if type(getattr(self, flag)) is not bool:
+                raise TypeError(f"{flag} must be a bool")
+            if getattr(self, flag) and self.compute_format is not MoeFormat.NVFP4:
+                raise ValueError(f"{flag} requires compute_format=MoeFormat.NVFP4")
+        if self.recompute_fc1 and not self.nvfp4_fused_forward:
+            raise ValueError("recompute_fc1 requires nvfp4_fused_forward=True")
+        if type(self.rht_sign_mask) is not int or not (0 <= self.rht_sign_mask <= 0xFFFF):
+            raise ValueError("rht_sign_mask must be a 16-bit integer in [0, 0xFFFF]")
+        for name in ("dy_norm", "dgu_norm", "x_wgrad_norm", "a_wgrad_norm"):
+            object.__setattr__(self, name, positive_fp32(getattr(self, name), name))
         for name in ("operand_format", "output_format", "combine_format"):
             value = getattr(self, name)
             if not isinstance(value, MoeFormat):
                 raise TypeError(f"{name} must be a MoeFormat, got {type(value).__name__}")
-        if not self.operand_format._is_mxfp8:
-            raise ValueError("operand_format must be MXFP8 or MXFP8_E5M2")
-        if MoeFormat.MXFP8_E5M2 in (self.combine_format, self.output_format):
-            raise ValueError("MXFP8_E5M2 is supported only as an operand_format")
+        if self.activation_format is not None and not isinstance(self.activation_format, MoeFormat):
+            raise TypeError("activation_format must be a MoeFormat or None")
+        if self.compute_format is MoeFormat.NVFP4:
+            if self.operand_format is not MoeFormat.MXFP8:
+                raise ValueError(f"operand_format={self.operand_format.name} is not supported with compute_format=MoeFormat.NVFP4")
+            if self.activation_format is not None:
+                raise ValueError("activation_format is not supported with compute_format=MoeFormat.NVFP4")
+        if self._activation_format is not self.operand_format:
+            mixed = (
+                (MoeFormat.NVFP4, MoeFormat.BF16),
+                (MoeFormat.MXFP4, MoeFormat.MXFP8),
+                (MoeFormat.MXFP8, MoeFormat.BF16),
+                (MoeFormat.MXFP8_E5M2, MoeFormat.BF16),
+            )
+            if (self.operand_format, self._activation_format) not in mixed:
+                raise ValueError(f"unsupported operand_format={self.operand_format.value} with activation_format={self._activation_format.value}")
+        for fmt in (MoeFormat.MXFP8_E5M2, MoeFormat.MXFP4):
+            if fmt in (self.combine_format, self.output_format):
+                raise ValueError(f"{fmt.name} is supported only as an operand_format or activation_format")
         if not isinstance(self.apply_topk_in_fc1, bool):
             raise ValueError("apply_topk_in_fc1 must be a bool")
         if not isinstance(self.fc1_weight_layout, MoeEpFc1WeightLayout):
@@ -168,11 +273,15 @@ class MoeEpConfig:
             raise ValueError("batch_invariant must be a bool")
         model = self.model
         data_path = self.data_path
-        if data_path.operand_format is MoeFormat.MXFP8_E5M2:
+        if self.batch_invariant and data_path.compute_format is MoeFormat.NVFP4:
+            raise ValueError("batch_invariant=True is not supported with compute_format=MoeFormat.NVFP4")
+        if not data_path._uses_mxfp8_training_kernel or data_path.operand_format is MoeFormat.MXFP8_E5M2:
             if not self.batch_invariant:
-                raise ValueError("operand_format=MXFP8_E5M2 requires batch_invariant=True")
+                raise ValueError(
+                    f"operand_format={data_path.operand_format.name} with {data_path._activation_format.name} activations requires batch_invariant=True"
+                )
             if data_path.combine_format is not MoeFormat.BF16 or data_path.output_format is not MoeFormat.BF16:
-                raise ValueError("operand_format=MXFP8_E5M2 requires BF16 combine_format and output_format")
+                raise ValueError(f"operand_format={data_path.operand_format.name} requires BF16 combine_format and output_format")
         for name, fmt in (
             ("output_format", data_path.output_format),
             ("combine_format", data_path.combine_format),
@@ -276,7 +385,7 @@ def _resolve_receive_capacity(
     if raw_route_count > _MAX_KERNEL_ROUTE_INDEX:
         raise ValueError("raw route count exceeds the kernel Int32 route-index limit: " f"R={raw_route_count}, limit={_MAX_KERNEL_ROUTE_INDEX}")
 
-    training_padding = _PHYSICAL_RECV_POOL_ALIGNMENT
+    training_padding = 256 if config.data_path.compute_format is MoeFormat.NVFP4 else _PHYSICAL_RECV_POOL_ALIGNMENT
     inference_padding = parallel.token_padding_size
     if parallel.physical_recv_pool_rows is None:
         canonical_rows = max(
@@ -291,7 +400,8 @@ def _resolve_receive_capacity(
                 padding_block=inference_padding,
             ),
         )
-        physical_rows = (canonical_rows + _PHYSICAL_RECV_POOL_ALIGNMENT - 1) // _PHYSICAL_RECV_POOL_ALIGNMENT * _PHYSICAL_RECV_POOL_ALIGNMENT
+        pool_align = max(_PHYSICAL_RECV_POOL_ALIGNMENT, training_padding)
+        physical_rows = (canonical_rows + pool_align - 1) // pool_align * pool_align
     else:
         physical_rows = parallel.physical_recv_pool_rows
     if physical_rows > _MAX_KERNEL_ROUTE_INDEX:

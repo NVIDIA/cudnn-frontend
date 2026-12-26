@@ -100,6 +100,7 @@ from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b  # noqa: E402
 from cudnn.sdpa.fwd.kernels.sm80.paged_load import load_kv_tile
 from cudnn.sdpa.fwd.kernels.sm80.gqa import row_offset, load_q, fold_sinks
 from cudnn.sdpa.fwd.kernels.sm80.ragged_origin import sequence_base
+from cudnn.sdpa.fwd.kernels.sm80.tile_bounds import ceil_div
 from cudnn.frost.tile_dsl.tma import load_tile_2d, cp_async_commit, cp_async_wait  # noqa: E402
 from cudnn.frost.tile_dsl.mask import (  # noqa: E402
     MASK_NONE,
@@ -135,6 +136,8 @@ SCHED_DEFAULT = SCHED_NATURAL  # the kernel's plain 3-D grid (q_tile, head, batc
 # and fold at trace time; prepared_host carries the shape axes.
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams(d_qk=256, d_v=256, tile_m=128, num_warps=8, tile_n=64))
 validate_params(PARAMS)
+if PARAMS.kv_fp8:
+    raise ValueError("sm80: FP8 K/V is widened by the f16_k_prefetch body only")
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +277,7 @@ def _sdpa_kernel(
     #   block.  Best for larger SQ where K/V GMEM footprint exceeds L2.
     if cutlass.const_expr(sched_policy == SCHED_DEFAULT):
         bx, by, bz = cute.arch.block_idx()
-        if cutlass.const_expr(PARAMS.split_kv > 1):
+        if cutlass.const_expr(PARAMS.split_kv > 1 and not THD_VARLEN):
             q_tiles = (Q.shape[1] * PARAMS.pack_g + tile_m - 1) // tile_m
             q_tile_idx = bx % q_tiles
             head_idx = (bx // q_tiles) % (Q.shape[2] // PARAMS.pack_g)
@@ -283,6 +286,9 @@ def _sdpa_kernel(
             q_tile_idx = bx
             head_idx = by
             batch_idx = bz
+            if cutlass.const_expr(PARAMS.split_kv > 1):
+                # THD split grid z = batch + split * B; output_batch_idx below.
+                batch_idx = bz % (cu_q.shape[0] - 1)
     else:
         bx, _, _ = cute.arch.block_idx()
         SQ_for_decode = Q.shape[1] * PARAMS.pack_g
@@ -395,7 +401,11 @@ def _sdpa_kernel(
     V_view = cutlass.make_array_view(V)
     O_view = cutlass.make_array_view(O)
     split_idx = cute.arch.block_idx()[2] if cutlass.const_expr(PARAMS.split_kv > 1) else cutlass.Int32(0)
-    output_batch_idx = batch_idx + split_idx * Q.shape[0]
+    split_batches = Q.shape[0]
+    if cutlass.const_expr(THD_VARLEN and PARAMS.split_kv > 1):
+        split_batches = cu_q.shape[0] - 1
+        split_idx = split_idx // split_batches
+    output_batch_idx = batch_idx + split_idx * split_batches
 
     # Shapes (B, S, H, D).  GQA/MQA: H_q (Q heads) may exceed H_kv (K/V
     # heads) when H_q % H_kv == 0.  ``heads_per_kv`` Q-heads share each
@@ -467,6 +477,9 @@ def _sdpa_kernel(
         O_BATCH_OFF = cutlass.Int64(output_batch_idx) * cutlass.Int64(O.stride[0])
         K_BATCH_OFF = cutlass.Int64(batch_idx) * cutlass.Int64(K.stride[0])
         V_BATCH_OFF = cutlass.Int64(batch_idx) * cutlass.Int64(V.stride[0])
+    if cutlass.const_expr(THD_VARLEN and PARAMS.split_kv > 1):
+        # Split partials are dense (split * B, S_q max, H, D_v) slabs; the combine places the final THD rows.
+        O_BATCH_OFF = cutlass.Int64(output_batch_idx) * cutlass.Int64(O.stride[0])
     Q_BASE = Q_BATCH_OFF + cutlass.Int64(base_row) * Q_ROW_STRIDE_E + cutlass.Int64(head_idx) * cutlass.Int64(Q.stride[2])
     O_BASE = O_BATCH_OFF + cutlass.Int64(base_row) * O_ROW_STRIDE_E + cutlass.Int64(head_idx) * cutlass.Int64(O.stride[2])
     # LSE: dense [B, H_q, SQ]; THD packed [1, H_q, T]. Dense strides are
@@ -476,7 +489,7 @@ def _sdpa_kernel(
     if cutlass.const_expr(LSE is not None):
         LSE_view = cutlass.make_array_view(LSE)
         LSE_S_STRIDE_E = cutlass.Int64(LSE.stride[2])
-        if cutlass.const_expr(THD_VARLEN):
+        if cutlass.const_expr(THD_VARLEN and PARAMS.split_kv == 1):
             LSE_BATCH_OFF = sequence_base(ragged_stats, batch_idx, q_seq_origin * LSE_S_STRIDE_E, origin_batch_strides[4], origin_multipliers[4])
             LSE_BASE = LSE_BATCH_OFF + cutlass.Int64(head_idx) * cutlass.Int64(LSE.stride[1]) + cutlass.Int64(base_row) * LSE_S_STRIDE_E
         else:
@@ -536,7 +549,7 @@ def _sdpa_kernel(
     # length does no work (its rows belong to the next sequence).  Mark it
     # invalid → the KV tile range collapses to 0 iters below and the O / LSE
     # stores are predicated off (q_row_base >= eff_sq → no row passes).
-    thd_invalid = cutlass.Int32(q_row_base) >= eff_sq if cutlass.const_expr(THD_VARLEN) else cutlass.Int32(0) != cutlass.Int32(0)
+    thd_invalid = q_first >= eff_sq if cutlass.const_expr(THD_VARLEN) else cutlass.Int32(0) != cutlass.Int32(0)
     # br_base shifts the band right by (eff_SKV - eff_SQ) — PER-BATCH under THD
     # (cu_* diffs) or per-batch padding (seq_kv_lens / seq_len_q); folds to the
     # global SKV - SQ when neither is supplied (eff_skv→skv_runtime,
@@ -546,7 +559,7 @@ def _sdpa_kernel(
     kv_left = cutlass.Int32(0)
     kv_right = n_kv_tiles
     if cutlass.const_expr(has_seq_kv_lens or THD_VARLEN):
-        padded_kv_hi = (eff_skv + cutlass.Int32(tile_n - 1)) // cutlass.Int32(tile_n)
+        padded_kv_hi = ceil_div(eff_skv, tile_n)
         cond_pad_hi = padded_kv_hi < kv_right
         kv_right = cutlass.Int32(
             arith.select(
@@ -558,7 +571,7 @@ def _sdpa_kernel(
     if cutlass.const_expr(mask_flags & MASK_CAUSAL):
         # Last absolute Q row in this CTA = q_row_base + tile_m - 1.
         # kv_right = ceil_div(q_row_base + tile_m + causal_diag, tile_n).
-        causal_kv_hi = (q_last + cutlass.Int32(1) + causal_diag + cutlass.Int32(tile_n - 1)) // cutlass.Int32(tile_n)
+        causal_kv_hi = ceil_div(q_last + cutlass.Int32(1) + causal_diag, tile_n)
         cond_caus = causal_kv_hi < kv_right
         kv_right = cutlass.Int32(
             arith.select(
@@ -687,7 +700,7 @@ def _sdpa_kernel(
         #   kv_iter * tile_n < q_row_base + tile_m - 1 - W
         #   kv_iter < (q_row_base + tile_m - 1 - W + tile_n) // tile_n
         # I.e., kv_iter < ceil((q_row_base + tile_m - W) / tile_n).
-        swa_lo_raw = (q_last + br_base + cutlass.Int32(1 - swa_window) + cutlass.Int32(tile_n - 1)) // cutlass.Int32(tile_n)
+        swa_lo_raw = ceil_div(q_last + br_base + cutlass.Int32(1 - swa_window), tile_n)
         # Clamp to >= kv_left.
         cond_lo = swa_lo_raw > unmasked_lo
         unmasked_lo = cutlass.Int32(
@@ -755,7 +768,20 @@ def _sdpa_kernel(
     valid_cols = None if cutlass.const_expr(is_even_k) else d_runtime
     q_row_base_i = cutlass.Int32(q_row_base)
     if cutlass.const_expr(PARAMS.pack_g > 1):
-        load_q(sQ_buf, q_gmem, q_row_base_i, Q_ROW_STRIDE_E, Q.stride[2], tidx, sq_runtime, valid_cols, tile_m, ELEMS_PER_ROW_Q, threads, PARAMS.pack_g)
+        load_q(
+            sQ_buf,
+            q_gmem,
+            q_row_base_i,
+            Q_ROW_STRIDE_E,
+            Q.stride[2],
+            tidx,
+            eff_sq if cutlass.const_expr(THD_VARLEN) else sq_runtime,
+            valid_cols,
+            tile_m,
+            ELEMS_PER_ROW_Q,
+            threads,
+            PARAMS.pack_g,
+        )
     else:
         load_tile_2d(
             sQ_buf,
@@ -1502,7 +1528,7 @@ def _sdpa_kernel(
     # Store row bound: dense writes padded rows (q < SQ) as zeros into the
     # [B,SQ,H,D] tensor; THD must NOT write rows past this sequence (they
     # belong to the next packed sequence) → bound by the per-batch eff_sq.
-    sq_store_bound = eff_sq if cutlass.const_expr(THD_VARLEN) else sq_runtime * PARAMS.pack_g
+    sq_store_bound = (eff_sq if cutlass.const_expr(THD_VARLEN) else sq_runtime) * PARAMS.pack_g
     # LSE output is None-specialized: no Stats output -> the whole block
     # (compute + stores) is compiled out.
     if cutlass.const_expr(LSE is not None):
@@ -1694,9 +1720,9 @@ def _sdpa_kernel(
                     Pointer(gmem_addr, dtype=cutlass.Int32).store(vec, alignment=16)
 
 
-_sdpa_kernel.set_name_prefix("cudnn")
+_sdpa_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 # Profilers and nsys report the owning engine's name; a symbol change, not a program change.
-_sdpa_kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}")
+_sdpa_kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}", remove_cutlass_symbol=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1771,7 +1797,7 @@ def _sdpa_host(
     #   * SCHED_DEFAULT → 3-D grid (q_tiles, H, B), no decode in kernel.
     #   * SCHED_LPT / SCHED_LPT_L2 → 1-D grid, kernel does the decode.
     if cutlass.const_expr(THD_VARLEN):
-        grid = (thd_q_tiles, cutlass.Int32(H), thd_n_batch)
+        grid = (thd_q_tiles, cutlass.Int32(H), thd_n_batch * PARAMS.split_kv)
     elif cutlass.const_expr(PARAMS.split_kv > 1):
         grid = (q_tiles * H * B, 1, PARAMS.split_kv)
     elif cutlass.const_expr(sched_policy == SCHED_DEFAULT):

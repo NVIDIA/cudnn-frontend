@@ -2169,6 +2169,60 @@ def test_sf_bytes_at_or_above_128_dequantize_with_the_right_sign(which):
     assert cos > 0.999, f"{grad}: cos {cos:.6f} -- a sign flip reads as cos ~ -1"
 
 
+def _assert_sf_padding_byte_replays(source, expected, destination_dtype, launch):
+    from determinism_utils import assert_bitwise, assert_replays
+
+    original = source.clone()
+
+    def run():
+        destination = torch.full(source.shape, 255, device=source.device, dtype=torch.uint8).view(destination_dtype)
+        launch(source, destination)
+        torch.cuda.synchronize()
+        return {"padding": destination.view(torch.uint8)}
+
+    actual = assert_replays(run, repeats=4)
+    assert_bitwise(actual, {"padding": expected}, "byte padding reference")
+    assert_bitwise({"source": source}, {"source": original}, "padding source preserved")
+
+
+@requires_rubin
+@pytest.mark.parametrize("columnwise", [False, True], ids=["rowwise", "columnwise"])
+@pytest.mark.parametrize(
+    "source_dtype,destination_dtype",
+    [(torch.uint8, torch.uint8), (torch.int8, torch.int8), (torch.uint8, torch.int8), (torch.int8, torch.uint8)],
+    ids=["u8-u8", "i8-i8", "u8-i8", "i8-u8"],
+)
+def test_dense_sf_padding_signed_byte_views_replay(columnwise, source_dtype, destination_dtype):
+    """Dense scale-factor padding copies all byte values exactly across signed and unsigned views."""
+    from cutlass.cute.runtime import from_dlpack
+    from cudnn.sdpa.bwd.kernels.sm107.prepared_host import _pad_sf
+
+    offsets = torch.arange(2048, device="cuda")
+    source = ((offsets * 17 + offsets // 512 * 67 + 129) % 256).to(torch.uint8)
+    inside = offsets % 512
+    if columnwise:
+        tile = (offsets // 512) % 2
+        keep = (tile * 4 + inside % 4) * 32 < 65
+    else:
+        tile = offsets // 1024
+        row = inside // 16 + (inside % 16) // 4 * 32
+        keep = tile * 128 + row < 65
+    retained_rank = keep.long().cumsum(0) - 1
+    source = torch.where(keep, retained_rank.remainder(256).to(torch.uint8), source)
+    expected = torch.where(keep, source, 0)
+    assert torch.unique(source[keep]).numel() == 256
+
+    @cute.jit
+    def driver(src: cute.Tensor, dst: cute.Tensor, stream: cuda_driver.CUstream):
+        _pad_sf(src, dst, 65, 1, 2, 2, columnwise, stream)
+
+    def launch(src, dst):
+        stream = cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream)
+        driver(from_dlpack(src, assumed_align=16), from_dlpack(dst, assumed_align=16), stream)
+
+    _assert_sf_padding_byte_replays(source.view(source_dtype), expected, destination_dtype, launch)
+
+
 @requires_rubin
 @pytest.mark.parametrize("columnwise", [True, False], ids=["columnwise", "rowwise"])
 def test_dequant_host_decodes_every_e8m0_byte_unsigned(columnwise):

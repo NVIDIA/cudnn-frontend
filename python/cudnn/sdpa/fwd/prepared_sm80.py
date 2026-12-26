@@ -33,6 +33,8 @@ class LaunchSpec:
     device_index: int
     scale: float
     workspace_bytes: int = 0
+    # FP8 K/V: the frame carries o_scale (descale_v) after inv_scale.
+    kv_fp8: bool = False
     native: object = field(init=False, default=None, repr=False, compare=False)
 
     def __post_init__(self):
@@ -107,7 +109,9 @@ def build_spec(api):
     fn = positional_entry(artifact)
     if fn is None:
         raise NotImplementedError("SM80 prepared forward requires a positional tvm-ffi entry")
-    return LaunchSpec(artifact, fn, tuple(operands), int(api.q_desc.device.index or 0), api.scale_softmax, api.scratch_workspace_bytes())
+    return LaunchSpec(
+        artifact, fn, tuple(operands), int(api.q_desc.device.index or 0), api.scale_softmax, api.scratch_workspace_bytes(), kv_fp8=bool(api._params.kv_fp8)
+    )
 
 
 def bind(spec, facts, stream_int, *, scale=None, overridden=None, raw_storage=False):
@@ -132,10 +136,13 @@ def _check_workspace_pointer(spec, workspace_ptr):
 
 
 class PreparedSm80Launch:
-    def __init__(self, spec, binding, *, runtime_scale=None):
+    def __init__(self, spec, binding, *, runtime_scale=None, kv_descale=None):
         self.spec = spec
         # runtime_scale: the adapter's runtime_scale_arg for an attn_scale read from the pack at every execute (None: static).
         self._runtime_scale = runtime_scale
+        # kv_descale: prepared.KvDescale over the plan's natural attn_scale (the binder applies log2(e)); descale_k
+        # multiplies the scale, descale_v is the kernel's o_scale.
+        self._kv_descale = kv_descale
         self._scale_uid = binding.attn_scale.get_uid() if runtime_scale is not None else None
         self._scale_index = None
         attributes = ("q", "k", "v", "o", "stats", "seq_len_kv", "seq_len_q", "sink_token", "bias", "paged_k_table", "paged_v_table")
@@ -158,16 +165,24 @@ class PreparedSm80Launch:
             self._indices = [pack.index_of(uid) for uid in self._uids]
             if self._scale_uid is not None:
                 self._scale_index = pack.index_of(self._scale_uid)
+            if self._kv_descale is not None:
+                self._kv_descale.prepare(pack.index_of)
         scale = None if self._runtime_scale is None else self._runtime_scale(read_runtime_scale(pack, self._scale_index))
+        o_scale = None
+        if self._kv_descale is not None:
+            k_scale, o_scale = self._kv_descale.read(pack)
+            scale = scale if k_scale is None else k_scale
         if self._native_indices is None:
             roles = dict(zip(self._roles, self._indices))
             self._native_indices = tuple(roles.get(role, -1) for role in PAGED_ROLES[: len(self.spec.operands)])
+        # Half plans keep the six-argument call, which a native extension built before the o_scale slot also takes.
+        args = (pack.native, self._native_indices, stream_int, scale, tuple(pack.overridden), True) + ((o_scale,) if self.spec.kv_fp8 else ())
         if self.spec.workspace_bytes:
             _check_workspace_pointer(self.spec, workspace_ptr)
-            frame = self.spec.native.bind(pack.native, self._native_indices, stream_int, scale, tuple(pack.overridden), True)
+            frame = self.spec.native.bind(*args)
             self.spec.fn(*frame, workspace_ptr)
         else:
-            self.spec.native.execute(pack.native, self._native_indices, stream_int, scale, tuple(pack.overridden), True)
+            self.spec.native.execute(*args)
 
 
 def execute_tensors(spec, buffers, stream_int, *, scale=None, workspace=None):
