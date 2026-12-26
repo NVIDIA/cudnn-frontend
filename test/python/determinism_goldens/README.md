@@ -4,6 +4,25 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM107 D192/V128 half decode on the D256 swap-AB tile (2026-12-26 PT)
+
+Rubin half D192/V128 decode now runs on the SM107 swap-AB tile at its D256 envelope (TMA zero-fills K/Q past 192; the
+epilogue stores the 128 V columns). Forward only; no golden recorded.
+
+- `test_sdpa_fwd_decode_d256_sm107.py::test_decode_graph_d192_v128_determinism` pins the swap-AB plan (24/8 heads, packed,
+  BF16) and checks O and FP32 Stats by raw bytes over three replays with fresh outputs under concurrent work, a sequence
+  alone, reordered and duplicated, a changed neighbour and preserved inputs, then the FP32 reference. Cases: a padded
+  dense cache unsplit (lengths 1100, 0, 129, 640; the row keeps padded dense caches unsplit), a dense cache of uniform
+  lengths declared without them at split 4, and a page-64 pool unsplit and at split 4.
+- `test_decode_graph_d192_v128_rides_the_d256_envelope` checks the default route and the reference (dense and paged,
+  groups of 3 and 16, MHA).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| GR100 (SM107, 208 SMs) | cuDNN 9.30.0.32, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" -k d192_v128 sdpa/frost/test_sdpa_fwd_decode_d256_sm107.py` | 8 passed |
+
+Not covered: goldens, SM107 parts with other SM counts, FP16 in the determinism cases (the numerics cases run FP16).
+
 ### FROST KDA and GDN-2 FP16 FP32-residual update (2026-12-24)
 
 FP16 paths in `python/cudnn/linear_attention/frost/common/residual.py` (`residual_operand`, `residual_pair`) now form
