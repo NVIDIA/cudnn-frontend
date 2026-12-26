@@ -152,9 +152,24 @@ def _verify_launch_grid(launch, expected_blocks: int, case_name: str) -> bool:
         except ImportError:
             pass
 
+    launch_error = None
+
+    def checked_launch() -> None:
+        nonlocal launch_error
+        try:
+            launch()
+            torch.cuda.synchronize()
+        except Exception as exc:
+            launch_error = exc
+            raise
+
     try:
-        records = kernel_records(launch)
+        records = kernel_records(checked_launch)
     except Exception as exc:  # noqa: BLE001 -- CUPTI unavailable on this box
+        if launch_error is not None:
+            if exc is launch_error:
+                raise
+            raise launch_error from exc
         report(f"unverified ({type(exc).__name__}: {exc})")
         return False
     kernels = [r for r in records if "memset" not in r.name.lower() and "memcpy" not in r.name.lower()]
