@@ -1220,7 +1220,7 @@ def test_rubin_nonpaged_wide_gqa_decode_packs_on_its_owner(monkeypatch, d_qk, d_
 def test_rubin_nonpaged_wide_offtile_cache_splits_from_min_tiles(monkeypatch, d_qk, d_v, h_q, h_kv, long_cache):
     """A dense cache off the 128-key tile (the scalar KV-tail mask) splits on Rubin once it holds
     SM107_WIDE_TAIL_SPLIT_MIN_TILES KV tiles, and stays unsplit below: the wide flavors packed, D128 / D256 packed or not
-    (a group of 3 does not pack at TILE_M 128); every proposed plan is one its owner admits."""
+    (a group of 3 packs only on a swap-AB tile, TILE_M < 128); every proposed plan is one its owner admits."""
     from cudnn.frost import buffers
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
@@ -1228,7 +1228,7 @@ def test_rubin_nonpaged_wide_offtile_cache_splits_from_min_tiles(monkeypatch, d_
     facts = _facts(b=1, h_q=h_q, h_kv=h_kv, s_q=1, s_kv=128 * tiles - 37, d_qk=d_qk, d_v=d_v, device_cc=(10, 7), device_sm_count=208)
     offered = _rubin_offered()
     plans = heur.recommend("A", facts, offered)
-    assert plans and bool(plans[0].knobs.pack_gqa) == (h_q // h_kv != 3)
+    assert plans and bool(plans[0].knobs.pack_gqa) == (h_q // h_kv != 3 or plans[0].knobs.tile_m < 128)
     assert ((plans[0].knobs.split_kv or 1) > 1) == long_cache
     by_id = {offered[s.name]: s for s in ENGINE_SPECS if s.name in offered}
     assert all(mismatch(by_id[p.engine_id].capabilities, facts, p.knobs) is None for p in plans)
@@ -1265,7 +1265,9 @@ def test_rubin_native_d64_packs_past_one_unpacked_wave(monkeypatch, window, b, s
         device_cc=(10, 7),
         device_sm_count=216,
     )
-    plans = heur.recommend("A", facts, _rubin_offered())
+    offered = _rubin_offered()
+    # The D64 swap-AB decode row's own lead is pinned in test_sdpa_fwd_decode_swap_ab_d128_sm107.py.
+    plans = [p for p in heur.recommend("A", facts, offered) if p.engine_id != offered["sdpa_fwd_sm107_shared_swap_ab"]]
     one_wave = b * facts.h_q <= facts.device_sm_count
     packed_splits = any(p.knobs.pack_gqa and (p.knobs.split_kv or 1) > 1 for p in plans)
     assert plans[0].knobs.pack_gqa == (window is not None or not one_wave or packed_splits)
