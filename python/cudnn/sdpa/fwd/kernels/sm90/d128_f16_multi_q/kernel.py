@@ -3634,6 +3634,19 @@ def compile(  # noqa: A001
         # THD reads every length from the setup metadata and sizes its grid at launch, so the declared S never reaches
         # the build: a shape override's declarations share one compile.
         s_q = s_kv = 0
+    elif PARAMS.dense_bounded and PARAMS.sched_policy == SCHED_NATURAL and not PARAMS.persistent and not PARAMS.has_bias and b > 1:
+        # A bounded NATURAL launch takes its grid and lengths from the bound views and every stride at runtime: the
+        # declaration reaches the build only through the TMA mode order, so declarations that share that order share one
+        # compile. A one-sequence batch orders its modes differently and keeps its declared key.
+        def ranked(stride, shape):
+            out = [0, 0, 0, 1]
+            for rank, mode in enumerate(sorted(range(3), key=lambda mode: (stride[mode], shape[mode], mode))):
+                out[mode] = rank + 2
+            return tuple(out)
+
+        q_stride, o_stride = ranked(q_stride, (b, h_q, s_q)), ranked(o_stride, (b, h_q, s_q))
+        k_stride, v_stride = ranked(k_stride, (b, h_kv, s_kv)), ranked(v_stride, (b, h_kv, s_kv))
+        b, s_q, s_kv, lse_stride = 2, 0, 0, None
     return _compile(
         b,
         h_q,
