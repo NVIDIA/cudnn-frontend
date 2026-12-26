@@ -242,7 +242,15 @@ def _nvtx_range(name: str):
         torch.cuda.nvtx.range_pop()
 
 
-_SUPPORTED_CAPABILITIES = ((10, 0), (10, 3))
+_SUPPORTED_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
+
+
+def _check_dsl_target(capability: tuple[int, int]) -> None:
+    from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error
+
+    error = cutedsl_arch_requirement_error(capability) or cutedsl_compiler_requirement_error(capability)
+    if error:
+        raise NotImplementedError(error)
 
 
 def _check_qkv_rows(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> None:
@@ -298,8 +306,9 @@ def _validate_inputs(
         raise NotImplementedError("Simplified sparse attention requires all inputs on one CUDA device.")
     if torch.cuda.get_device_capability(query.device) not in _SUPPORTED_CAPABILITIES:
         raise NotImplementedError(
-            "Simplified sparse attention kernels support SM100 and SM103 only; got capability " f"{torch.cuda.get_device_capability(query.device)}."
+            "Simplified sparse attention kernels support SM100, SM103 and SM107 only; got capability " f"{torch.cuda.get_device_capability(query.device)}."
         )
+    _check_dsl_target(torch.cuda.get_device_capability(query.device))
     if torch.cuda.is_current_stream_capturing():
         raise NotImplementedError("Simplified sparse attention is not CUDA-graph safe.")
 
@@ -654,6 +663,7 @@ def reserve_indexer(max_query_len: int, max_key_len: int, topk: int) -> None:
         raise ValueError(f"reserve_indexer requires positive extents, got {max_query_len}, {max_key_len}.")
     if torch.cuda.is_current_stream_capturing():
         raise NotImplementedError("Simplified sparse attention is not CUDA-graph safe.")
+    _check_dsl_target(_capability(torch.device("cuda", torch.cuda.current_device())))
     _kernel_module("indexer_forward_topk").reserve(max_query_len, max_key_len, topk)
 
 
@@ -758,7 +768,8 @@ def selected_forward(
     if not query.is_cuda or any(tensor.device != device for tensor in (key, value, indices, lengths)):
         raise NotImplementedError("Simplified sparse attention requires all inputs on one CUDA device.")
     if _capability(device) not in _SUPPORTED_CAPABILITIES:
-        raise NotImplementedError(f"Simplified sparse attention kernels support SM100 and SM103 only; got capability {_capability(device)}.")
+        raise NotImplementedError(f"Simplified sparse attention kernels support SM100, SM103 and SM107 only; got capability {_capability(device)}.")
+    _check_dsl_target(_capability(device))
     if any(tensor.dtype != torch.bfloat16 for tensor in (query, key, value)):
         raise NotImplementedError(f"Simplified sparse attention requires BF16 Q/K/V; got {query.dtype}, {key.dtype}, {value.dtype}.")
     _check_qkv_rows(query, key, value)

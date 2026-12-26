@@ -13012,7 +13012,8 @@ does not use it either, and these kernels are unchanged.
 
 ### Hq32 on the fixed-chunk kernel — 2026-12-26
 
-Hq32 now runs `sparse_attention_bi_selected`: each row is reduced in fixed
+On SM100 and SM103, Hq32 now runs `sparse_attention_bi_selected` (other
+devices, SM107 included, keep the previous kernel): each row is reduced in fixed
 512-key chunks folded in chunk order, on one CTA per row range (walk) or
 one CTA per chunk plus a fixup kernel (split), chosen by batch size. The
 summation order differs from the previous one-CTA kernel, so the three Hq32
@@ -13030,6 +13031,46 @@ goldens changed; Hq16 and Hq96 are untouched.
   walk and each single row runs split, and the rows match byte for byte.
 - SM100 functional part (148 SMs, cuDNN 9.27.0): 27 passed, 9 golden skips
   (no baseline for that runtime). SM103 is unverified.
+
+### SM107 — 2026-12-25
+
+One Rubin GPU (cc 10.7, 216 SMs, 2300 W), PyTorch 2.14.1+cu130, cuDNN
+9.27.0, CuTe DSL 4.8.0, ran the whole `simplified_sparse_attention` L0
+directory without goldens for this runtime:
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest simplified_sparse_attention -m L0 -q -rfs
+```
+
+- Selected-key forward: replay and every batch change pass on all 9 routes,
+  the scheduling boundary (433 rows) passes on its 3 routes (Hq16/top-k 2048,
+  Hq32/top-k 512, Hq96/top-k 2048), and the FP32 reference passes. The 9
+  goldens skip because this runtime has none.
+- Training forward and backward: the first runs reported byte differences in
+  the classes SM103 already lists in `conftest.py` (indexer loss,
+  `saved_dq_idx`, `dk`; issues #3436 and #3524), and the failing set changed
+  from run to run. `conftest.py` lists the union of the names that failed
+  across the runs. Those tests still run: a byte-difference assertion becomes
+  an expected failure, while a reference mismatch, a non-finite result or a
+  launch failure still fails. Every other training case is checked, including
+  the PyTorch (`use_kf=False`) replay. The one forward-replay difference seen,
+  a 1-byte loss in `test_replay[bf16-h32-tail-fprop-cutedsl]`, is the case
+  SM103 already accepts by message, and SM107 shares that rule. No goldens
+  exist for this runtime, so only replay and batch invariance are checked.
+  These results match the SM107 column of the support page: forward replay
+  holds, batch invariance does not, and the backward is not guaranteed.
+- With that list, three consecutive passes in one job: 236, 237 and 236
+  passed, 21 skipped, 22, 21 and 22 expected failures, 0 failed. Every
+  expected failure was a byte difference on a listed name.
+- The CI lane for cc 10.7 (VR NVL72, cuDNN 9.29, CuTe DSL 4.9.0) reported
+  four more 1-byte loss differences on training forward cases that SM100 or
+  SM103 already list: `test_replay[bf16-h96-split-fprop-cutedsl]`,
+  `test_batch_invariance[bf16-h16-tiny-fprop-torch]`,
+  `test_batch_invariance[bf16-h32-tail-fprop-torch]` and
+  `test_batch_invariance[h16-k512-bf16-fprop]`. They join the list, which is
+  now 28 names.
+- The JAX entry points stay SM100 and SM103 only, so the JAX suites skip on
+  cc 10.7 (`supported_jax_gpu`).
 
 ## Simplified sparse attention JAX — 2026-11-09
 

@@ -9,7 +9,7 @@
 #
 # Why PTX text instead of ``cutlass._mlir.dialects.nvvm`` (the dialect Python
 # binding): that binding is a private/unstable surface that has already
-# broken once across a cutedsl upgrade (enum classes and kwargs renamed:
+# changed incompatibly once across a cutedsl upgrade (enum classes and kwargs renamed:
 # ``Tcgen05GroupKind``/``mma_kind``/``Tcgen05MMAScaleVecSize.X4`` ->
 # ``CTAGroupKind``/``kind``/``Tcgen05MMABlockScale.BLOCK16``). The PTX ISA
 # text syntax for ``tcgen05.mma...block_scale`` has been stable across CUDA
