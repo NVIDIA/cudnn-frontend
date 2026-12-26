@@ -40,8 +40,7 @@ set_compute_data_type(DataType_t value)
 
 ### Batch-invariant BF16 forward
 
-The Python graph API offers the `batch_invariant_gemm` engine on SM90, SM100, SM103 and SM107.
-Request it with the `BATCH_INVARIANT` numerical note on both the rollout and training forward graphs.
+The Python graph API offers the `batch_invariant_gemm` engine on SM90, SM100, SM103, SM107 and SM120 (cc 12.0, NVFP4 forward only). Request it with the `BATCH_INVARIANT` numerical note on both the rollout and training forward graphs.
 
 ```python
 g = cudnn.pygraph(
@@ -137,6 +136,8 @@ and is added to the FP32 accumulator with round-to-nearest; the scale product th
 the SM90 bits are not specified to equal those of SM100, SM103 or SM107. No FlashInfer rollout operation reaches the
 SM90 class: build the same scaled graph for rollout.
 
+On SM120 (cc 12.0), the engine serves NVFP4 (`FP4_E2M1` x `FP4_E2M1` with `FP8_E4M3` 16-element `F8_128x4` scales, optional FP32 `alpha`, `BF16` or `HALF` output, K-major weight, `N % 8 == 0`, `K % 32 == 0` and `lda % 32 == 0`). It uses warp-scoped `mma.sync` (`m16n8k64`) with the shared weight-dependent chunk rule (`chunks_for`), and a workspace-split ordered fixup when `chunks > 1`. Repeatability, batch invariance, independent references, and goldens are verified on RTX PRO 6000 (cc 12.0) for the tested forward configurations; warm stress of the refilled stage is not qualified on the 1-CTA/SM production schedule. The SM120 bits are not specified to match SM100, SM103 or SM107. SM121 (GB10) is unsupported pending native hardware qualification. No FlashInfer rollout operation reaches the SM120 class yet: build the same scaled graph for rollout.
+
 All these paths require N divisible by 8. Per-tensor FP8 requires K divisible
 by 16 (and N divisible by 16 for row-major B). Groupwise FP8 requires a whole
 number of 128-element K blocks. MX/NV paths take K-contiguous operands and K
@@ -169,16 +170,8 @@ number of K blocks up to 4. For A, describe this padded scale buffer as
 When extracting or permuting rows for rollout, move their logical activation
 scales together with the quantized payload and repack the scale buffer.
 
-The bitwise forward contract applies on the same GPU architecture and software
-stack with fixed weights, scales, output dtype and logical input rows. Training
-can compute gradients for the effective floating-point operands using native
-cuDNN matmuls. A scalar output multiplier also multiplies the upstream gradient.
-A Lean model in `test/python/gemm/batch_invariant/lean/` proves that every modelled plan satisfying its `PlanOK`
-hypotheses (instruction format and chunk count of the shape's class, the same padded K-step count) computes the class's
-reduction: the K-step fold, the chunk fold (workspace fixup, in-CTA running sum or in-cluster fold), the block-scale
-promotion and the epilogue chain. It does not cover every record the engine could admit: a test checks those
-hypotheses on the records the Python schedule admits for a finite grid of shapes and batch sizes. Tile, cluster and
-raster choices are not modelled, and the model proves invariance, not that the product is correct.
+The bitwise forward contract applies on the same GPU architecture and software stack with fixed weights, scales, output dtype and logical input rows (verified on SM120 cc 12.0 for NVFP4; see the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/determinism)). Training can compute gradients for the effective floating-point operands using native cuDNN matmuls. A scalar output multiplier also multiplies the upstream gradient. The SM120 NVFP4 batch-invariant path is forward-only; backward batch invariance is not covered.
+A Lean model in `test/python/gemm/batch_invariant/lean/` proves that every modelled plan satisfying its `PlanOK` hypotheses (instruction format and chunk count of the shape's class, the same padded K-step count) computes the class's reduction: the K-step fold, the chunk fold (workspace fixup, in-CTA running sum or in-cluster fold), the block-scale promotion and the epilogue chain. It does not cover every record the engine could admit: a test checks those hypotheses on the records the Python schedule admits for a finite grid of shapes and batch sizes. Tile, cluster and raster choices are not modelled, and the model proves invariance, not that the product is correct. The SM120 NVFP4 additions prove the named opaque `mma64bs_sm120` model terms and finite generated records; hardware correctness and bit exactness are established separately by the GPU tests.
 See the [batch-invariant tests](../../test/python/gemm/batch_invariant/README.md) for executable graphs.
 The [forward benchmark](../../benchmark/gemm/benchmark_batch_invariant.py) measures the selected
 engine and the native cuDNN plan for the same graph. Pass `--flashinfer-legacy` to include

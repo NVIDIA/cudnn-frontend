@@ -98,6 +98,9 @@ The decode-row block-scaled SwiGLU kernel in `python/cudnn/gemm/frost/swiglu_dec
 likewise retains BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
 The SM90 wgmma body of the batch-invariant GEMM, `python/cudnn/gemm/batch_invariant/_sm90/dense_gemm.py`,
 likewise retains BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
+The SM120 NVFP4 body of the batch-invariant GEMM, `python/cudnn/gemm/batch_invariant/_sm120/blockscaled_gemm.py`,
+likewise retains MIT for the cuDNN FROST SM120 template and BSD-3-Clause for the upstream CUTLASS code, and applies
+Apache-2.0 to local changes. Its header records the CUTLASS, phase-0/phase-1, and FROST provenance; no CUTLASS revision is recorded.
 The BT=16 chunked prefill kernel of the batch-invariant recurrent KDA class,
 `python/cudnn/linear_attention/batch_invariant/kda/prefill_bt16.py`, likewise retains
 BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.

@@ -168,6 +168,13 @@ def build(op, device):
         out_fmt = {"fp16": "f16"}.get(op.out_fmt, op.out_fmt)
         steps = (op.a_batch_stride, op.b_batch_stride, op.out_batch_stride * 2)
         return build_sm90(m, n, k, op.lda, "k", False, cfg.chunks, cfg.tile, cfg.max_active_clusters, device, out_fmt, op.in_fmt, batch, steps)
+    if device_info(device).compute_capability == (12, 0):
+        from ._sm120.launch import build as build_sm120
+        from ._sm120.schedule import sm120_schedule
+
+        cfg = sm120_schedule(m, n, k, device)
+        out_fmt = {"fp16": "f16"}.get(op.out_fmt, op.out_fmt)
+        return build_sm120(m, n, k, op.lda, cfg.chunks, cfg.ab_stage, cfg.max_active_ctas, device, out_fmt, op.alpha is not None)
     grid = schedule_for(op, device)
     fmt, chunks = grid.fmt, grid.chunks
     out_fmt = {"fp16": "f16", "fp32": "f32"}.get(op.out_fmt, op.out_fmt)

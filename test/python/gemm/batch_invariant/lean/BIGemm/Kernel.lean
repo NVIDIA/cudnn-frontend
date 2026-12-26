@@ -50,6 +50,7 @@ def stepOf : Fmt → KStep
   | .mxfp8 => GTerm.mma32mx
   | .mxfp8_k64 => GTerm.mma64mx8
   | .nvfp4 => GTerm.mma64bs
+  | .nvfp4_sm120 => GTerm.mma64bs_sm120
   | .nvfp4_k128 => GTerm.mma128bs
   | .mxfp4 => GTerm.mma64mx
   | .mxfp4_k128 => GTerm.mma128mx4
@@ -300,6 +301,12 @@ structure Plan where
   kTile : Nat
   deriving DecidableEq, Repr
 
+/-- The SM120 kernel has only the direct or workspace register fold, with its 64-element k-tile. -/
+def sm120RecordOK (N K : Nat) (p : Plan) : Bool :=
+  p.fam != .sm_120 ||
+    (p.inFmt == .nvfp4 && p.fmt == .nvfp4_sm120 &&
+      !p.ctaChunks && p.clusterK == 1 && p.kTile == 64 && sm120ShapeOK N K p.chunks)
+
 /-- The constraints `can_implement`, `widen_ok` and the schedule put on an admitted record, as the theorems need them.
 `Cases.lean` checks every record the Python admits on a grid of shapes against it. -/
 def PlanOK (N K : Nat) (p : Plan) : Bool :=
@@ -310,7 +317,8 @@ def PlanOK (N K : Nat) (p : Plan) : Bool :=
   (p.clusterK == 1 || (p.clusterK == p.chunks && !p.ctaChunks)) &&
   0 < p.kTile && p.kTile % mmaK p.fmt == 0 &&
   paddedSteps (K / p.chunks) p.kTile (mmaK p.fmt) == classSteps K ⟨p.fmt, p.chunks⟩ &&
-  (p.fmt != .e4m3_bs || (K % 128 == 0 && p.kTile == 128))
+  (p.fmt != .e4m3_bs || (K % 128 == 0 && p.kTile == 128)) &&
+  sm120RecordOK N K p
 
 /-- The class value of an element (before the chain): the fold of the format's step over the class's padded steps,
 chunked when the class is split; the block-scale class folds its 128-element blocks. -/
@@ -338,7 +346,7 @@ theorem rowOut_eq_classFold (N K : Nat) (p : Plan) (hp : PlanOK N K p = true) (o
     rowOut p K o G whole tail stale a b = classFold (classOf p.inFmt N K p.fam) K a b := by
   simp only [PlanOK, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.or_eq_true, Bool.not_eq_true',
     bne_iff_ne, ne_eq] at hp
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hf, hc⟩, _⟩, _⟩, hcta⟩, hck⟩, _⟩, _⟩, hsteps⟩, _⟩ := hp
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hf, hc⟩, _⟩, _⟩, hcta⟩, hck⟩, _⟩, _⟩, hsteps⟩, _⟩, _⟩ := hp
   have hcls : classOf p.inFmt N K p.fam = ⟨p.fmt, p.chunks⟩ := by simp [classOf, ← hf, ← hc]
   rw [hcls]
   -- every chunk partial the kernel folds is the class's chunk partial
@@ -420,5 +428,117 @@ theorem sm90_ne_sm100 (a : RowData) (b : ColData) : kfoldG GTerm.wgmma16 a b 1 �
 /-- The tf32 class is its own class: `kind::tf32` folds 8 elements per step. -/
 theorem tf32_ne_bf16 (a : RowData) (b : ColData) : kfoldG GTerm.mma8tf32 a b 2 ≠ kfoldG GTerm.mma16 a b 1 := by
   simp [kfoldG, foldStepsG]
+
+/-! ## SM120: warp-scoped block-scaled mma.sync with a register accumulator
+
+The SM120 NVFP4 step is `mma64bs_sm120`: a warp-scoped block-scaled `mma.sync` m16n8k64
+with a register accumulator, not a warpgroup or tcgen05 instruction. A chunk is a fold of
+`kc` such steps from `+0` (`ktileFold` with one step per k-tile). With one chunk the
+register fold is epilogued in place; with `1 < C` each chunk partial goes to an
+index-addressed workspace slot and the ascending `fixup` folds them in chunk order, then
+the epilogue applies. The epilogue multiplies by the caller's scalar `alpha` once, only
+when present, and then converts once. Which CTA computes a chunk (`σ`) changes no slot
+and no order, so it is not in the term. -/
+
+/-- The SM120 epilogue: `mul.rn` by `alpha` when `hasAlpha`, then one `cvt` to `fmt`. -/
+def sm120Epilogue (hasAlpha : Bool) (fmt : String) (acc : GTerm) : GTerm :=
+  .cvt fmt (if hasAlpha then .mul acc (.sym "alpha") else acc)
+
+/-- The SM120 fold for `C` chunks of `kc` steps, under chunk-to-CTA assignment `σ`: the
+direct register fold when there is one chunk, the workspace fixup when `1 < C`, then
+the epilogue. -/
+def sm120Fold (C kc : Nat) (hasAlpha : Bool) (fmt : String) (_σ : Nat → Nat) (a : RowData) (b : ColData) : GTerm :=
+  sm120Epilogue hasAlpha fmt
+    (if 1 < C then fixup (fun c => ktileFold GTerm.mma64bs_sm120 a b 1 .zero (c * kc) kc) C
+     else ktileFold GTerm.mma64bs_sm120 a b 1 .zero 0 kc)
+
+theorem sm120Fold_eq (C kc : Nat) (hasAlpha : Bool) (fmt : String) (σ : Nat → Nat) (a : RowData) (b : ColData) :
+    sm120Fold C kc hasAlpha fmt σ a b
+      = sm120Epilogue hasAlpha fmt (if 1 < C then kchunkG GTerm.mma64bs_sm120 a b C kc else kfoldG GTerm.mma64bs_sm120 a b kc) := by
+  unfold sm120Fold
+  have hP : (fun c => ktileFold GTerm.mma64bs_sm120 a b 1 .zero (c * kc) kc) = chunkPartialG GTerm.mma64bs_sm120 a b kc := by
+    funext c; simp [ktileFold_eq, chunkPartialG]
+  by_cases h : 1 < C
+  · simp only [h, if_true, hP]
+    congr 1
+    exact splitKernelG_eq_kchunkG GTerm.mma64bs_sm120 a b C kc (fun _ => 0)
+  · simp only [h, if_false]
+    simp [ktileFold_eq, kfoldG]
+
+theorem sm120Fold_eq_class (C kc : Nat) (hC : 0 < C) (hasAlpha : Bool) (fmt : String) (σ : Nat → Nat) (a : RowData) (b : ColData) :
+    sm120Fold C kc hasAlpha fmt σ a b =
+      sm120Epilogue hasAlpha fmt (classFold ⟨.nvfp4_sm120, C⟩ (C * (kc * 64)) a b) := by
+  rw [sm120Fold_eq]
+  have hdiv : C * (kc * 64) / C = kc * 64 := Nat.mul_div_cancel_left (kc * 64) hC
+  have hsteps : paddedSteps (kc * 64) 64 64 = kc := by
+    unfold paddedSteps
+    omega
+  by_cases hC1 : C = 1
+  · subst C
+    simp [classFold, classSteps, hsteps, defaultKTile, mmaK, stepOf]
+  · have hCgt : 1 < C := by omega
+    simp [classFold, classSteps, hdiv, hsteps, defaultKTile, mmaK, stepOf, hC1, hCgt]
+
+/-- The unsplit SM120 fold also covers a zero-padded final K step, including `K % 64 = 32`. -/
+theorem sm120Fold_eq_class_unsplit (K : Nat) (hasAlpha : Bool) (fmt : String) (σ : Nat → Nat) (a : RowData) (b : ColData) :
+    sm120Fold 1 (paddedSteps K 64 64) hasAlpha fmt σ a b =
+      sm120Epilogue hasAlpha fmt (classFold ⟨.nvfp4_sm120, 1⟩ K a b) := by
+  rw [sm120Fold_eq]
+  simp [classFold, classSteps, defaultKTile, mmaK, stepOf, kfoldG]
+
+theorem sm120_assignment_irrelevant (C kc : Nat) (hasAlpha : Bool) (fmt : String) (σ τ : Nat → Nat) (a : RowData) (b : ColData) :
+    sm120Fold C kc hasAlpha fmt σ a b = sm120Fold C kc hasAlpha fmt τ a b := by
+  rw [sm120Fold_eq, sm120Fold_eq]
+
+/-- K remainder of the SM120 class: padded `mma64bs_sm120` steps read zero-filled slices
+and finite scale padding, and `hz` states the step's identity on them. The case `K % 64 = 32`
+is `steps = K / 64`, `pad = 1`: one zero-filled tail step. -/
+theorem sm120_fold_pad {α : Type} (P : Prims α) (a : RowData) (b : ColData) (steps pad : Nat)
+    (hz : ∀ (acc : α) (t : Nat), steps ≤ t → P.mma64bs_sm120 acc a t b = acc) :
+    eval P (kfoldG GTerm.mma64bs_sm120 a b (steps + pad)) = eval P (kfoldG GTerm.mma64bs_sm120 a b steps) :=
+  fold_padG P GTerm.mma64bs_sm120 P.mma64bs_sm120 (fun _ _ _ _ => rfl) a b steps pad hz
+
+/-- Batch invariance of the SM120 fold: `sm120Fold` takes no batch size, so equal rows
+give equal outputs whatever the batch sizes and positions. -/
+theorem sm120_batch_invariance (C kc : Nat) (hasAlpha : Bool) (fmt : String) (σ : Nat → Nat)
+    {M₁ M₂ : Nat} (rows₁ : Fin M₁ → RowData) (rows₂ : Fin M₂ → RowData) (r₁ : Fin M₁) (r₂ : Fin M₂)
+    (h : rows₁ r₁ = rows₂ r₂) (b : ColData) :
+    launch M₁ rows₁ (fun a b => sm120Fold C kc hasAlpha fmt σ a b) b r₁
+      = launch M₂ rows₂ (fun a b => sm120Fold C kc hasAlpha fmt σ a b) b r₂ :=
+  BIK.GEMM.batch_invariance _ b rows₁ rows₂ r₁ r₂ h
+
+/-- The SM120 class is not the SM100 class: a warp-scoped `mma.sync` folds the same K as
+the tcgen05 `mma64bs` step, but the two are different opaque primitives. -/
+theorem sm120_ne_sm100 (a : RowData) (b : ColData) : kfoldG GTerm.mma64bs_sm120 a b 1 ≠ kfoldG GTerm.mma64bs a b 1 := by
+  simp [kfoldG, foldStepsG]
+
+/-- The SM120 class is not the SM107 class: one 64-element step against the 128-element
+`mma128bs` step. -/
+theorem sm120_ne_sm107 (a : RowData) (b : ColData) : kfoldG GTerm.mma64bs_sm120 a b 1 ≠ kfoldG GTerm.mma128bs a b 1 := by
+  simp [kfoldG, foldStepsG]
+
+/-- The SM120 pure-shape check and its 64-element padded step count. -/
+def sm120PlanOK (N K C steps : Nat) : Bool :=
+  sm120ShapeOK N K C && (steps == paddedSteps (K / C) 64 64)
+
+theorem sm120PlanOK_accepts_partial_tail : sm120PlanOK 128 96 1 2 = true := by decide
+
+theorem sm120PlanOK_rejects_invalid_shapes :
+    sm120PlanOK 12 256 1 4 = false ∧ sm120PlanOK 128 48 1 1 = false := by decide
+
+theorem sm120PlanOK_rejects_overflow :
+    sm120PlanOK (2 ^ 31) 256 1 4 = false ∧ sm120PlanOK 8192 (2 ^ 31) 1 33554432 = false := by decide
+
+theorem sm120PlanOK_rejects_padded_overflow :
+    sm120PlanOK (2 ^ 31 - 8) 32 1 1 = false ∧ sm120PlanOK 128 (2 ^ 31 - 32) 1 33554432 = false := by decide
+
+theorem sm120PlanOK_rejects_invalid_dimensions :
+    sm120PlanOK 0 256 1 4 = false ∧ sm120PlanOK 128 0 1 0 = false ∧
+    sm120PlanOK 128 256 0 0 = false ∧ sm120PlanOK 128 256 1 3 = false ∧
+    sm120PlanOK 128 4096 1 64 = false ∧ sm120PlanOK 128 96 2 1 = false := by decide
+
+theorem sm120_genericPlan_rejects_invalid_records :
+    PlanOK 12 256 { inFmt := .nvfp4, fam := .sm_120, fmt := .nvfp4_sm120, chunks := 1, ctaChunks := false, clusterK := 1, kTile := 64 } = false ∧
+    PlanOK 128 4096 { inFmt := .nvfp4, fam := .sm_120, fmt := .nvfp4_sm120, chunks := 2, ctaChunks := true, clusterK := 1, kTile := 64 } = false := by decide
 
 end BIGemm

@@ -227,8 +227,8 @@ class BatchInvariantGemmEngine(BaseEngine):
         op = graph._facts_for(_match)
         device = devices.current_device()
         cc = devices.compute_capability(device)
-        if cc not in ((9, 0), (10, 0), (10, 3), (10, 7)):
-            raise NotImplementedError(f"batch_invariant_gemm requires SM90, SM100, SM103 or SM107, got {cc}")
+        if cc not in ((9, 0), (10, 0), (10, 3), (10, 7), (12, 0)):
+            raise NotImplementedError(f"batch_invariant_gemm requires SM90, SM100, SM103, SM107 or SM120 (cc 12.0), got {cc}")
         if not cutedsl_state()[0]:
             raise NotImplementedError("batch_invariant_gemm requires nvidia-cutlass-dsl >= 4.8.0")
         reason = cutedsl_requirement_error("batch_invariant_gemm", (4, 8, 0)) or cutedsl_arch_requirement_error(cc)
@@ -245,6 +245,12 @@ class BatchInvariantGemmEngine(BaseEngine):
             from ._sm90.schedule import sm90_schedule
 
             sm90_schedule(op.m, op.n, op.k, device, op.in_fmt)
+        elif cc == (12, 0):
+            if not isinstance(op, ScaledMatmul) or op.kind != "nvfp4":
+                raise NotImplementedError("batch_invariant_gemm on SM120 supports NVFP4 block-scaled matmul only")
+            from ._sm120.schedule import sm120_schedule
+
+            sm120_schedule(op.m, op.n, op.k, device)
         elif isinstance(op, ScaledMatmul):
             from ._quantized.config import schedule_for as scaled_schedule
 

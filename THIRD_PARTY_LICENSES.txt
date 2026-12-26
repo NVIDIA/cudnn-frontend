@@ -101,7 +101,13 @@ CUTLASS is also consumed at runtime as the nvidia-cutlass-dsl PyPI
 package (optional dependency). The decode-row SwiGLU kernel under
 python/cudnn/gemm/frost/swiglu_decode/ descends from the same block-scaled
 example through TensorRT-LLM and FlashInfer (entry 12); its source header
-records the chain.
+records the chain. The SM120 NVFP4 kernel
+python/cudnn/gemm/batch_invariant/_sm120/blockscaled_gemm.py descends from
+examples/python/CuTeDSL/cute/blackwell_geforce/kernel/blockscaled_gemm/dense_blockscaled_gemm_persistent_pingpong.py
+through the phase-0 fold seed and phase-1 fold/pipeline; the CUTLASS source
+revision is not recorded. That file also retains MIT terms for the cuDNN
+FROST SM120 template python/cudnn/gemm/frost/sm120/kernel_templates/sm120_block_scale_matmul.py;
+the MIT text is in LICENSE-MIT.txt.
 
 License: BSD 3-Clause License
 

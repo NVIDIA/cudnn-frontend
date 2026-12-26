@@ -69,6 +69,8 @@ instruction: its leaf is the A slice, the A scale-factor slice, the B slice and 
 `mma32mx` steps `2t` and `2t + 1`): a different opaque step, hence a different class (`kfoldMX8K64_ne_kfoldMX8`). The 4-bit
 steps carry the same leaf: `mma64bs` / `mma128bs` (NVFP4, e4m3 scales per 16 elements, 64 / 128 elements per step) and
 `mma64mx` / `mma128mx4` (MXFP4, UE8M0 scales per 32, 64 / 128 per step); four more opaque steps, four more classes.
+`mma64bs_sm120` is the sm_120 warp-scoped block-scaled `mma.sync` 64-element NVFP4 step (m16n8k64, e4m3 scales per 16), a
+distinct opaque primitive from the tcgen05 `mma64bs` step: the leaf carries the same operand and scale-factor slices.
 `mma8tf32` is the tf32 K-step of 8 elements and `wgmma16` the sm_90 bf16 K-step of 16 (a warpgroup instruction, opaque
 apart from `mma16`); both carry the operand-slice leaf.
 `fma x y acc` is `fma.rn(x, y, acc)` (the block-scale class's per-block promotion), and `sfaBlk a kb` / `sfbBlk b kb`
@@ -82,6 +84,7 @@ inductive GTerm where
   | mma64mx8 (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
   | mma64bs (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
   | mma128bs (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
+  | mma64bs_sm120 (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
   | mma64mx (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
   | mma128mx4 (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
   | mma32mxw48 (acc : GTerm) (a : RowData) (t : Nat) (b : ColData)
@@ -443,6 +446,7 @@ structure Prims (α : Type) where
   mma64mx8 : α → RowData → Nat → ColData → α
   mma64bs : α → RowData → Nat → ColData → α
   mma128bs : α → RowData → Nat → ColData → α
+  mma64bs_sm120 : α → RowData → Nat → ColData → α
   mma64mx : α → RowData → Nat → ColData → α
   mma128mx4 : α → RowData → Nat → ColData → α
   mma32mxw48 : α → RowData → Nat → ColData → α
@@ -468,6 +472,7 @@ def eval (P : Prims α) : GTerm → α
   | .mma64mx8 acc a t b => P.mma64mx8 (eval P acc) a t b
   | .mma64bs acc a t b => P.mma64bs (eval P acc) a t b
   | .mma128bs acc a t b => P.mma128bs (eval P acc) a t b
+  | .mma64bs_sm120 acc a t b => P.mma64bs_sm120 (eval P acc) a t b
   | .mma64mx acc a t b => P.mma64mx (eval P acc) a t b
   | .mma128mx4 acc a t b => P.mma128mx4 (eval P acc) a t b
   | .mma32mxw48 acc a t b => P.mma32mxw48 (eval P acc) a t b

@@ -14,7 +14,7 @@ namespace BIGemm
 
 /-- The instruction formats (`_formats.MMA_K_OF` keys): one opaque MMA step each. -/
 inductive Fmt where
-  | bf16 | tf32 | e4m3 | e5m2 | mxfp8 | mxfp8_k64 | nvfp4 | nvfp4_k128 | mxfp4 | mxfp4_k128 | mxfp4w8a | mxfp4w8a_k64 | e4m3_bs
+  | bf16 | tf32 | e4m3 | e5m2 | mxfp8 | mxfp8_k64 | nvfp4 | nvfp4_sm120 | nvfp4_k128 | mxfp4 | mxfp4_k128 | mxfp4w8a | mxfp4w8a_k64 | e4m3_bs
   deriving DecidableEq, Repr
 
 /-- The graph-level operand formats `select_schedule` receives (`in_fmt`). -/
@@ -23,26 +23,29 @@ inductive InFmt where
   deriving DecidableEq, Repr
 
 inductive Family where
-  | sm_100 | sm_103 | sm_107
+  | sm_100 | sm_103 | sm_107 | sm_120
   deriving DecidableEq, Repr
 
 /-- `_formats.MMA_K_OF`: elements of K per MMA step. -/
 def mmaK : Fmt → Nat
-  | .bf16 => 16 | .tf32 => 8 | .e4m3 => 32 | .e5m2 => 32 | .mxfp8 => 32 | .mxfp8_k64 => 64 | .nvfp4 => 64
+  | .bf16 => 16 | .tf32 => 8 | .e4m3 => 32 | .e5m2 => 32 | .mxfp8 => 32 | .mxfp8_k64 => 64 | .nvfp4 => 64 | .nvfp4_sm120 => 64
   | .nvfp4_k128 => 128 | .mxfp4 => 64 | .mxfp4_k128 => 128 | .mxfp4w8a => 32 | .mxfp4w8a_k64 => 64 | .e4m3_bs => 32
 
 /-- `_formats.ELEM_BITS_OF`. -/
 def elemBits : Fmt → Nat
-  | .bf16 => 16 | .tf32 => 32 | .e4m3 => 8 | .e5m2 => 8 | .mxfp8 => 8 | .mxfp8_k64 => 8 | .nvfp4 => 4
+  | .bf16 => 16 | .tf32 => 32 | .e4m3 => 8 | .e5m2 => 8 | .mxfp8 => 8 | .mxfp8_k64 => 8 | .nvfp4 => 4 | .nvfp4_sm120 => 4
   | .nvfp4_k128 => 4 | .mxfp4 => 4 | .mxfp4_k128 => 4 | .mxfp4w8a => 8 | .mxfp4w8a_k64 => 8 | .e4m3_bs => 8
 
 /-- `_formats.chunk_unit`: the K granule of a chunk (lcm of the step and the scale-factor atom column of 4 x `SF_VEC`). -/
 def chunkUnit : Fmt → Nat
-  | .bf16 => 16 | .tf32 => 8 | .e4m3 => 32 | .e5m2 => 32 | .mxfp8 => 128 | .mxfp8_k64 => 128 | .nvfp4 => 64
+  | .bf16 => 16 | .tf32 => 8 | .e4m3 => 32 | .e5m2 => 32 | .mxfp8 => 128 | .mxfp8_k64 => 128 | .nvfp4 => 64 | .nvfp4_sm120 => 64
   | .nvfp4_k128 => 128 | .mxfp4 => 128 | .mxfp4_k128 => 128 | .mxfp4w8a => 128 | .mxfp4w8a_k64 => 128 | .e4m3_bs => 32
 
 /-- The default k-tile (`arithmetic.MainloopBlock.k_block`: 1024 bits of K per smem stage). -/
-def defaultKTile (f : Fmt) : Nat := 1024 / elemBits f
+def defaultKTile (f : Fmt) : Nat :=
+  match f with
+  | .nvfp4_sm120 => 64
+  | _ => 1024 / elemBits f
 
 def isMixed : Fmt → Bool
   | .mxfp4w8a | .mxfp4w8a_k64 => true
@@ -78,6 +81,22 @@ def chunksFor (N K : Nat) (f : Fmt) : Nat :=
       | none => c1
     if isMixed f ∧ N ≤ 512 ∧ 16384 ≤ K ∧ K % (8 * step) = 0 then max c2 8 else c2
 
+/-- The SM120 pure-shape constraints shared by the generic plan predicate and the SM120 case table.
+M-dependent tile and scheduler geometry remains a Python schedule check. -/
+def sm120ShapeOK (N K C : Nat) : Bool :=
+  0 < N && 0 < K && N < 2 ^ 31 && K < 2 ^ 31 &&
+  0 < C &&
+  N % 8 == 0 && K % 32 == 0 &&
+  ((N + 127) / 128 * 128 < 2 ^ 31) &&
+  ((K + 63) / 64 * 64 < 2 ^ 31) &&
+  (C == chunksFor N K .nvfp4) &&
+  (C == 1 || K % (64 * C) == 0)
+
+/-- SM120 reuses the NVFP4 chunk rule; only the instruction and k-tile differ. -/
+theorem chunksFor_nvfp4_sm120 (N K : Nat) :
+    chunksFor N K .nvfp4_sm120 = chunksFor N K .nvfp4 := by
+  simp [chunksFor, chunkUnit, chainOf, isMixed]
+
 /-- `_schedule._instruction_format` with `mx_class_for` and `fp4_class_for` (`_schedule.py:81-93, 140-145`). -/
 def instrFormat (inFmt : InFmt) (N K : Nat) (fam : Family) : Fmt :=
   match inFmt with
@@ -89,7 +108,7 @@ def instrFormat (inFmt : InFmt) (N K : Nat) (fam : Family) : Fmt :=
   | .mxfp8 => if fam = .sm_107 then .mxfp8_k64 else .mxfp8
   | .mxfp4 => if fam = .sm_107 then .mxfp4_k128 else .mxfp4
   | .mxfp4w8a => if fam = .sm_107 then .mxfp4w8a_k64 else .mxfp4w8a
-  | .nvfp4 => if fam = .sm_107 ∧ chunksFor N K .nvfp4_k128 = 1 then .nvfp4_k128 else .nvfp4
+  | .nvfp4 => if fam = .sm_120 then .nvfp4_sm120 else if fam = .sm_107 ∧ chunksFor N K .nvfp4_k128 = 1 then .nvfp4_k128 else .nvfp4
 
 /-- The class of a plan: its instruction format and chunk count, both functions of `(in_fmt, N, K, family)` only
 (`_schedule._schedule_for_profile`, `_schedule.py:235-236`). -/
