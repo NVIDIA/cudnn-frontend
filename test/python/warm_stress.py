@@ -16,7 +16,8 @@ loop of a handful of launches pass such a kernel.  This helper is the run-time d
   kernel's tensor) is refused where there is no independent reference to differ from;
 * a positive control (:func:`stress_validation`): the unsafe twin of the self-test ring (``warm_stress_ring.py``) must be
   seen to fail in this process on this GPU.  A zero count is reported as a pass only then; elsewhere the test is skipped
-  with ``warm stress not validated on <part>``.
+  with ``warm stress not validated on <part>``.  The ring needs SM90 or newer, so on SM80 / SM86 / SM89 every warm stress
+  skips: a release site of a kernel for those parts has no run-time rate bound, only the disassembly proof of Rule 11.
 
 What a pass means: a RATE BOUND for the shape that was launched (0 of N bounds the per-launch rate at about 3 / N), on this
 GPU, behind this control.  The control shows that the GPU and driver expose the class in the ring's geometry -- three thread
@@ -308,6 +309,8 @@ def _control_ring(device, cluster: int):
     key = (device.index if device.index is not None else torch.cuda.current_device(), int(cluster))
     if key not in _CONTROL:
         try:
+            if torch.cuda.get_device_capability(device) < CONTROL_MIN_CC:
+                raise RuntimeError("the control ring refills its stages with a bulk copy behind an mbarrier transaction count (SM90 or newer)")
             from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
 
             installed, version = cutedsl_state()
@@ -321,6 +324,7 @@ def _control_ring(device, cluster: int):
     return _CONTROL[key]
 
 
+CONTROL_MIN_CC = (9, 0)  # the control ring refills with a bulk copy
 _POISON: Dict[int, tuple] = {}
 _CONTROL: Dict[tuple, tuple] = {}
 _VALIDATION: Dict[tuple, Validation] = {}

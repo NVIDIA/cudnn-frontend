@@ -1454,8 +1454,8 @@ and L40S (cc 8.9):
 O and FP32 Stats keep their bytes under replay, reordered and duplicated
 batches and changed neighbors, and equal the bytes of the same plan over K/V
 widened to the Q dtype. The warm stress of its refilled raw FP8 ring
-found no mismatch but is unverified, because its positive control does not
-build for sm_80. cc 8.6 runs the same body and is unverified by this suite
+found no mismatch but is unverified, because its positive control needs SM90
+or newer. cc 8.6 runs the same body and is unverified by this suite
 ([report](../../test/python/determinism_goldens/README.md#sm80-forward-over-fp8-kv-under-fp16--bf16-q--2026-12-24-pt)).
 
 ## SM90 batch-invariant SDPA forward
