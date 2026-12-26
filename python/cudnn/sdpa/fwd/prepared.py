@@ -290,7 +290,7 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
     if getattr(api, "kv_mask_desc", None) is not None and hasattr(km, "_host_kv_mask"):
         host = km._host_kv_mask
     if (getattr(api, "score_max_desc", None) is not None or getattr(api, "score_sum_exp_desc", None) is not None) and hasattr(km, "_host_scores"):
-        host = km._host_scores
+        host = km._host_scores if api.thd else km._host_bias
     if getattr(api, "key_mask_desc", None) is not None:
         host = km._host_key_mask
     if getattr(api, "packed_thd_split", False):
@@ -1089,7 +1089,7 @@ class DenseLaunchSpec:
         "bi_split",
         # A split whose kernel types its O port FP32 itself (no separate partial slot): the native binder sizes the partials so.
         "fp32_o_port",
-        # Planes of the split Stats region (2: the batch-invariant (ms, L) or the FP8 decode (max, log-sum)): the native binder sizes it so.
+        # Planes of the split Stats region (2: the batch-invariant (ms, L); 4: the FP8 decode's raw-max slab): the native binder sizes it so.
         "stats_planes",
         "bi_om_bytes",
         "bi_om_lock_words",
@@ -1440,17 +1440,19 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.template = t
     # Every admitted dense template, including staged compact cores, owns
     # the native contract. The constructor validates its complete host ABI.
-    # One exception: the score side outputs and the resident-block arms (bias / kv_mask) bind through the python frame
-    # (``bind_dense`` below) -- the native binder's slot vocabulary predates their host slots (it copies the template's
-    # None / zero slots untouched), so a plan that requests them keeps ``native`` None and ``bind_dense`` fills the
-    # pointer / stride slots per call.
-    if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask or s.has_key_mask:
+    from cudnn import _pybind_module
+
+    # The SM90 dense score host can bind the maximum natively. Older extensions and
+    # other score, bias and mask plans keep the Python frame.
+    native_max = s.has_score_max and hasattr(km, "_host_scores") and getattr(_pybind_module._SdpaDenseBinder, "supports_score_max", False)
+    if (s.has_score_max and not native_max) or s.has_score_sum_exp or s.has_bias or s.has_kv_mask or s.has_key_mask:
         if s.claim_counter:
             raise NotImplementedError(f"{km.__name__}: a work-item claim counter binds through the native dense binder only")
         s.native = None
         return s
-    from cudnn import _pybind_module
-
+    if native_max:
+        s.native_roles += ("score_max",)
+        s.native_indices = tuple(range(len(s.native_roles)))
     if s.bi_om_bytes and not getattr(_pybind_module._SdpaDenseBinder, "supports_bi_om_locks", False):
         raise NotImplementedError(f"{km.__name__}: this extension's native dense binder does not reset the merged-O scratch's slot locks")
 
@@ -1850,6 +1852,8 @@ def _dense_lse(spec: DenseLaunchSpec, lse: Optional[BufferFacts], b: int, s_q: i
         _on_plan_device(spec, name, lse)
         if lse.dtype != "float32":
             raise ValueError(f"cudnn.sdpa: {name} must be float32; got {lse.dtype}")
+        if not lse.ptr and b and spec.qh and s_q:
+            raise ValueError(f"cudnn.sdpa: {name} must have a non-null address")
         if lse.ptr % _ALIGN_F32 != 0:
             raise ValueError(f"cudnn.sdpa: {name} must be 4-byte aligned")
         strides, need = _dense_lse_layout(tuple(lse.shape), tuple(lse.strides), b, s_q, spec.qh, name)

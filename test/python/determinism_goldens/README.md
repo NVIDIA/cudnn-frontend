@@ -655,6 +655,14 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/linear_attention/batch_invariant/gdn/goldens" \
 - **Rule 11 PTX pin, shared-memory stage warm stress, contract checks, and sanitizers**: `test_no_deprecation_warnings_and_ptx_pins` compiles `prefill_bt64`, `step`, and `span` to PTX and verifies `warm_stress.release_dependence` across all 15 SMEM/TMEM consumer stage-release arrives (`consume_then_arrive`), register-dependent `barrier.sync.aligned`, and unaligned `barrier.sync` on the subset barrier. `test_warm_stress_stage_handback` ran 3,000 warm + 3,000 SMEM-poisoned launches on `gdn_bi_decode_step` (320 thread blocks = 2.16/SM, 4 stage refills/launch), `gdn_bi_span_commit` (320 thread blocks = 2.16/SM, 6 stage refills/launch), and `gdn_bi_prefill_bt64` with **0 failures** (95% upper rate bound `< 0.0998%`, positive control ring 200/200 failures on SM100). Contract tests cover pre-import DSL/compiler/target declines, disjoint arena views, host-read-free short-span mirror dispatch and captured offset lifetime, PyTorch autograd version tracking (`initial_state`, `output`, `train_states`) and inference-mode transitions, CUDA Graph capture/replay under `torch.cuda.set_sync_debug_mode("error")` with zero allocations, side-stream pool initialization ordered via `cudnn.frost.init_order`, fresh-process `compiled_cache` reload, L1 1,023-step decode sweeps, Lean 4 proofs, and `compute-sanitizer` (`memcheck`, `synccheck`, `racecheck`: `0 errors`, `0 warnings`).
 - **Unverified lanes**: Physical SM103 and SM107 GPU execution were unavailable on this host and remain unverified.
 
+### NVFP4 training quantization with fixed draws
+
+From `test/python`, run `pytest -m L0 quantize/cutedsl/test_nvfp4_training_quantize.py -k fixed_draw_replay`.
+Two 128×128 BF16 cases cover rowwise and dual outputs. They snapshot payloads,
+block scales and the decode scale, poison the first outputs, compare fresh
+results bytewise and vary the offset as a control. SM100, SM103 and SM107
+remain unverified. Reordering examples changes the Philox group indices.
+
 ### Batch-invariant MX and NVFP4 quantizers: cached global scale, native masked MX, and NVFP4 4over6 classes (2026-12-13 PT)
 
 `cudnn.ops.mxfp8_quantize_forward`, `cudnn.ops.mxfp4_quantize_forward`, and `cudnn.ops.nvfp4_quantize_forward`
@@ -16682,6 +16690,24 @@ CuTe DSL 4.8.0 (CUDA 13.4 compiler). Other configurations are unverified.
 ```
 cd test/python
 python -m pytest -s -q sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py -x   # 10 passed across both engines
+```
+
+### SM90 MLA forward with score_max and score_sum_exp
+
+For D192/V128, engine 20540 checks O and the requested FP32 row outputs byte for byte. Dense cases compare
+FP16 and BF16 batches with individual and reordered sequences, and BF16 graph replays
+with a sink. Packed cases change lengths and score offsets, then overwrite live O and
+score rows before a fixed-input replay. NATURAL and LPT comparisons span 3, 4, 32 and
+128 heads and include the maximum, sum, both together and both with Stats. These are forward-only comparisons on the same device, with no saved goldens.
+
+PR #3117 on develop `d6d434e18`, NVIDIA H20-3e, PyTorch 2.9.1+cu128, CUDA 12.8,
+cuDNN 9.30.0.22.dev87760846, CuTe DSL 4.8.1 (CUDA 12.9 compiler).
+
+```sh
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -m L0 \
+    sdpa/frost/test_sdpa_fwd_score_max_sm90.py sdpa/frost/test_sdpa_fwd_thd_sm90_offsets.py \
+    -k "test_mla_score_max_batch_invariance or test_mla_score_max_replay or test_sm90_thd_mla_score_max_replay or test_sm90_packed_mla_causal_tile_order"  # 17 passed
 ```
 
 ### Canonical GLU and dGLU activation parity on B300 - 2026-12-09

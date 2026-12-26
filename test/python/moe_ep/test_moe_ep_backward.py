@@ -503,13 +503,26 @@ def test_training_bundle_fields_match_public_contracts():
     ]
     assert MoeEpForwardWeights(dummy, dummy).fc1 is dummy
     assert MoeEpBackwardWeights(dummy, dummy).w2_transpose is dummy
-    assert [field.name for field in fields(MoeEpTrainingForwardOutputs)] == [
+    fwd_fields = [field.name for field in fields(MoeEpTrainingForwardOutputs)]
+    assert fwd_fields[:6] == [
         "fc1_preact",
         "output",
         "fc1_a",
         "fc1_sfa",
         "valid_route_counts",
         "expert_offsets",
+    ]
+    assert fwd_fields == [
+        "fc1_preact",
+        "output",
+        "fc1_a",
+        "fc1_sfa",
+        "valid_route_counts",
+        "expert_offsets",
+        "saved_a",
+        "saved_sfa",
+        "route_slots",
+        "activation_norms",
     ]
     assert [field.name for field in fields(MoeEpTrainingBackwardOutputs)] == [
         "grad_activation",
@@ -1434,8 +1447,8 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-@pytest.mark.parametrize("mismatch", ["transport", "batch_invariant", "operand_format"])
-def test_training_agreement_rejects_different_effective_config(monkeypatch, mismatch):
+@pytest.mark.parametrize("mismatch", ["transport", "batch_invariant", "operand_format", None])
+def test_training_agreement_checks_effective_config(monkeypatch, mismatch):
     from cudnn import MoeEpTuningConfig
     from cudnn.moe_ep import _backend
     from cudnn.moe_ep import api as api_module
@@ -1448,10 +1461,13 @@ def test_training_agreement_rejects_different_effective_config(monkeypatch, mism
         peer_config = replace(op.config, batch_invariant=True)
     elif mismatch == "operand_format":
         peer_config = replace(op.config, data_path=replace(op.config.data_path, operand_format=MoeFormat.MXFP8_E5M2))
-    else:
+    elif mismatch == "transport":
         peer_config = replace(op.config, training_backward_tuning=MoeEpTuningConfig(token_back_mode="standalone_warps", input_dedup_mode="rank"))
+    else:
+        peer_config = op.config
     peer = replace(resolved, public_config=peer_config)
-    exchanges = iter((("contiguous", False), api_module._training_prepare_signature(peer)))
+    # MXFP8 has no NVFP4 environment signature. A matching peer also participates in backend preflight.
+    exchanges = iter([("contiguous", False), (api_module._training_prepare_signature(peer), None)] + ([None] if mismatch is None else []))
 
     def gather(output, value, *, group):
         assert group is op.ep_group
@@ -1460,10 +1476,16 @@ def test_training_agreement_rejects_different_effective_config(monkeypatch, mism
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.setattr(torch.cuda, "device", lambda selected: contextlib.nullcontext())
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
-    monkeypatch.setattr(_backend, "create_backend", lambda *args: pytest.fail("backend creation should not follow unequal requests"))
-    with pytest.raises(RuntimeError, match="config must match on every expert-parallel rank"):
+
+    def create_backend(*args):
+        assert mismatch is None, "backend creation should not follow unequal requests"
+        raise RuntimeError("reached backend creation")
+
+    monkeypatch.setattr(_backend, "create_backend", create_backend)
+    expected = "reached backend creation" if mismatch is None else "config must match on every expert-parallel rank"
+    with pytest.raises(RuntimeError, match=expected):
         op.prepare_training(device=device)
-    assert next(exchanges, None) is None
+    assert list(exchanges) == []
 
 
 @pytest.mark.cpu_only_test
@@ -2306,8 +2328,9 @@ def test_training_output_requirements_reject_missing_fields(phase, missing):
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_output_types_remain_optional_before_validation():
-    with pytest.raises(TypeError, match="fc1_preact"):
-        MoeEpTrainingForwardOutputs()
+    empty_forward = MoeEpTrainingForwardOutputs()
+    assert empty_forward.fc1_preact is None
+    assert empty_forward.output is None
     forward = MoeEpTrainingForwardOutputs(fc1_preact=torch.empty(1))
     backward = MoeEpTrainingBackwardOutputs()
     assert forward.output is None
