@@ -169,9 +169,9 @@ def test_frost_conv_c96_oracle_detects_wrong_padding_and_missing_tail():
             _close(wrong, causal)
 
 
-@pytest.mark.parametrize("unsupported", ["c32", "c80", "c95", "c97", "c112", "c160", "k128", "half", "stride2", "filter1", "symmetric", "ncdhw", "relu"])
+@pytest.mark.parametrize("unsupported", ["c95", "c97", "stride2", "filter1", "symmetric", "ncdhw", "relu"])
 def test_frost_conv_c96_declines_outside_qualified_envelope(unsupported):
-    """Reject unsupported channels, types, geometry, layouts, and fused epilogues."""
+    """Reject unaligned channels, and C96/K96 geometry, layouts, and fused epilogues outside the qualified envelope."""
     from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
 
     c = int(unsupported[1:]) if unsupported.startswith("c") else 96
@@ -198,6 +198,28 @@ def test_frost_conv_c96_declines_outside_qualified_envelope(unsupported):
     graph.validate()
     with pytest.raises(NotImplementedError, match="frost_conv"):
         FrostConvFpropEngine().check_support(graph)
+
+
+@pytest.mark.parametrize("neighbor", ["c32", "c80", "c112", "c160", "k128", "half"])
+def test_frost_conv_c96_neighbors_run_through_the_channel_tail(neighbor):
+    """Aligned channel counts, K, and FP16 next to the C96 envelope use the generic partial channel tile."""
+    c = int(neighbor[1:]) if neighbor.startswith("c") else 96
+    k = 128 if neighbor == "k128" else 96
+    dtype = torch.float16 if neighbor == "half" else torch.bfloat16
+    graph_dtype = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
+    image = make_input((1, c, 5, 5, 7), dtype, seed=410)
+    weight = make_input((k, c, 3, 3, 3), dtype, seed=411)
+    output = torch.empty((1, k, 5, 5, 7), device="cuda", dtype=dtype, memory_format=torch.channels_last_3d)
+    graph = cudnn.pygraph(io_data_type=graph_dtype, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    x, w = graph.tensor_like(image), graph.tensor_like(weight)
+    y = graph.conv_fprop(x, w, pre_padding=(2, 1, 1), post_padding=(0, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1))
+    y.set_output(True).set_dim(output.shape).set_stride(output.stride()).set_data_type(graph_dtype)
+    select_and_build_frost_plan(graph, "frost_conv_fprop")
+    workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    graph.execute({x: image, w: weight, y: output}, workspace)
+    torch.cuda.synchronize()
+    expected = torch.nn.functional.conv3d(torch.nn.functional.pad(image.float(), (1, 1, 1, 1, 2, 0)), weight.float()).to(dtype)
+    _close(output, expected)
 
 
 @pytest.mark.L0

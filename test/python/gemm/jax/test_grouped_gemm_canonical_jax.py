@@ -235,9 +235,7 @@ def test_canonical_jax_dglu_parity(act_func, situ_betas, experts, shared_wrapper
     assert_outputs(compiled(**inputs), dglu_reference(arrays, **options))
 
 
-@pytest.mark.parametrize(
-    "option,value", [("sf_vec_size", 16), ("dprob_tensor", 1), ("generate_dbias", True), ("use_dynamic_sched", True), ("deterministic", True), ("n", 512)]
-)
+@pytest.mark.parametrize("option,value", [("sf_vec_size", 16), ("dprob_tensor", 1), ("generate_dbias", True), ("deterministic", True), ("n", 512)])
 def test_jax_dglu_rejects_unsupported_options(option, value):
     skip_unless_sm100()
     import cudnn
@@ -247,6 +245,112 @@ def test_jax_dglu_rejects_unsupported_options(option, value):
     options[option] = value
     with pytest.raises(ValueError, match=option):
         cudnn.grouped_gemm_dglu_wrapper_sm100(**inputs, **options)
+
+
+@pytest.mark.parametrize("backward", [False, True], ids=["glu", "dglu"])
+# 32 experts x n=2048 is 256 output tiles, more than the persistent clusters on any SM100/SM103/SM107 part, so tiles are
+# claimed dynamically across clusters rather than one tile per cluster.
+@pytest.mark.parametrize("experts,n", [(1, 512), (4, 512), (32, 2048)], ids=["e1", "e4", "e32_256tiles"])
+@pytest.mark.parametrize("dtype", ["mxfp8", "bf16"])
+def test_canonical_jax_glu_dynamic_sched_matches_static(backward, experts, n, dtype):
+    """Dynamic tile scheduling (the JAX default) only reorders tiles: outputs match the static schedule bit for bit,
+    including under jit with command buffers and on repeated launches of one compiled call (the claim counter is reset
+    before every launch)."""
+    skip_unless_sm100()
+    import cudnn
+
+    if dtype == "bf16":
+        arrays = bf16_problem(experts, backward=backward, n=n)
+        options = {}
+    else:
+        arrays = problem(backward, experts, True, False, n=n)
+        options = dict(discrete_col_sfd=True, d_dtype=ml_dtypes.float8_e4m3fn)
+    if backward:
+        arrays["beta_tensor"] = np.linspace(0.5, 1.5, experts, dtype=np.float32)
+        bridge = partial(cudnn.grouped_gemm_dglu_jax_sm100, act_func="dswiglu", **options)
+    else:
+        bridge = partial(cudnn.grouped_gemm_glu_jax_sm100, act_func="swiglu", generate_c=True, **options)
+    inputs = {name: jnp.asarray(array) for name, array in arrays.items()}
+    poison_allocator()
+    static = jax.block_until_ready(bridge(**inputs, use_dynamic_sched=False))
+    compiled = jax.jit(partial(bridge, use_dynamic_sched=True), compiler_options={"xla_gpu_enable_command_buffer": "FUSION,CUSTOM_CALL"})
+    launches = (lambda: bridge(**inputs), lambda: bridge(**inputs, use_dynamic_sched=True), lambda: compiled(**inputs), lambda: compiled(**inputs))
+    for launch in launches:
+        poison_allocator()  # each launch writes fresh XLA buffers over stale non-zero bytes
+        result = jax.block_until_ready(launch())
+        assert tuple(result.keys()) == tuple(static.keys())
+        for name, expected in static.items():
+            if expected is None:
+                assert result[name] is None
+            elif name == "dprob_tensor":
+                # Accumulated with float atomics, so its summation order varies between any two launches (also between
+                # two static launches). Rows reach ~1e3 while cancellation leaves some near 1e-2, so the absolute bound
+                # scales with the largest value: a few FP32 ulps of it.
+                expected = np.asarray(expected)
+                atol = 1e-6 * float(np.abs(expected).max())
+                np.testing.assert_allclose(np.asarray(result[name]), expected, rtol=1e-4, atol=atol)
+            else:
+                np.testing.assert_array_equal(np.asarray(result[name]).view(np.uint8), np.asarray(expected).view(np.uint8))
+
+
+class _ScheduleReached(Exception):
+    pass
+
+
+@pytest.mark.parametrize("backward", [False, True], ids=["glu", "dglu"])
+@pytest.mark.parametrize("dtype", ["mxfp8", "bf16"])
+@pytest.mark.parametrize("shared_wrapper", [False, True], ids=["jax_entry", "wrapper"])
+@pytest.mark.parametrize("requested", [None, True, False], ids=["omitted", "true", "false"])
+def test_jax_schedule_reaching_the_kernel_path(backward, dtype, shared_wrapper, requested, monkeypatch):
+    """The JAX entry points default to the dynamic schedule; the shared wrappers keep their static default and forward
+    an explicit request. Records the flag at the kernel-building function, so no kernel is compiled or launched."""
+    skip_unless_sm100()
+    import cudnn
+    import cudnn.gemm.cutedsl.grouped.dglu.jax_api as dglu_jax_api
+    import cudnn.gemm.cutedsl.grouped.glu.jax_api as glu_jax_api
+
+    module = dglu_jax_api if backward else glu_jax_api
+    target = f"{'bf16_dense' if dtype == 'bf16' else 'blockscaled'}_{'dglu' if backward else 'glu'}_jax"
+    reached = []
+
+    def record(**kwargs):
+        reached.append(kwargs["use_dynamic_sched"])
+        raise _ScheduleReached
+
+    monkeypatch.setattr(module, target, record)
+    name = "dglu" if backward else "glu"
+    if dtype == "bf16":
+        arrays, options = bf16_problem(1, backward=backward), {}
+    else:
+        arrays, options = problem(backward, 1, True, False), dict(d_dtype=ml_dtypes.float8_e4m3fn)
+        if backward:
+            arrays["beta_tensor"] = np.ones(1, np.float32)
+    if shared_wrapper:
+        fn = getattr(cudnn, f"grouped_gemm_{name}_wrapper_sm100")
+        options.update(sfa_tensor=None) if dtype == "bf16" else options.update(sf_vec_size=32)
+        if backward:
+            options.update(dprob_tensor=None)
+    else:
+        fn = getattr(cudnn, f"grouped_gemm_{name}_jax_sm100")
+    if requested is not None:
+        options["use_dynamic_sched"] = requested
+    inputs = {key: jnp.asarray(array) for key, array in arrays.items()}
+    with pytest.raises(_ScheduleReached):
+        fn(**inputs, **options)
+    expected = requested if requested is not None else not shared_wrapper
+    assert reached == [expected]
+
+
+def test_jax_dynamic_sched_is_the_default():
+    import inspect
+
+    import cudnn
+
+    # The JAX entry points default to dynamic scheduling; the shared (Torch) wrappers keep their static default.
+    for name in ("grouped_gemm_glu_jax_sm100", "grouped_gemm_dglu_jax_sm100"):
+        assert inspect.signature(getattr(cudnn, name)).parameters["use_dynamic_sched"].default is True
+    for name in ("grouped_gemm_glu_wrapper_sm100", "grouped_gemm_dglu_wrapper_sm100"):
+        assert inspect.signature(getattr(cudnn, name)).parameters["use_dynamic_sched"].default is False
 
 
 def wgrad_problem(splits):
@@ -887,11 +991,9 @@ def test_canonical_jax_dglu_fp4(data_format, act_func, shared_wrapper):
         (True, "sf_vec_size", 16),
         (True, "b_major", "n"),
         (True, "sf_fp8_dtype_override", "e5m3"),
-        (True, "use_dynamic_sched", True),
         (True, "act_func", "invalid"),
         (False, "n", 512),
         (False, "vector_f32", True),
-        (False, "use_dynamic_sched", True),
         (False, "act_func", "invalid"),
     ],
 )
