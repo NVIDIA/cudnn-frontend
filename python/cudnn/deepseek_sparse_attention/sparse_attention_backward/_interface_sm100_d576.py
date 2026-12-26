@@ -13,7 +13,7 @@ import cutlass.cute as cute
 from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
 from cudnn.deepseek_sparse_attention.utils.runtime import resolve_stream, torch_stream_context
 
-from .dsa_bwd_sm100_h128_d576_2cta_rank_shard import RANK_KV_RESIDENT_L2_BYTES, rank_max_round_pairs, rank_wave_rounds
+from .dsa_bwd_sm100_h128_d576_2cta_rank_shard import RANK_KV_RESIDENT_L2_BYTES, rank_max_round_pairs, rank_sort_enabled, rank_wave_rounds
 from ._interface_sm100_common import (
     _BLACKWELL_CAPABILITIES,
     _align_workspace_bytes,
@@ -84,7 +84,7 @@ def _launch_pairs(device, deterministic: bool, rank_rounds: int = 0):
 
 def _rank_shard_selected(total_s_kv: int, max_topk: int, deterministic: bool, num_heads: int, dkv_mode: str = "records") -> bool:
     """Whether a plan compiles the conflict-rank deterministic D576 class (``dkv_mode``: the plan's ``deterministic_dkv_mode``)."""
-    return deterministic and num_heads == 128 and _h128_d576_rank_shard_selected(total_s_kv, max_topk, dkv_mode)
+    return deterministic and num_heads in (96, 128) and _h128_d576_rank_shard_selected(total_s_kv, max_topk, dkv_mode)
 
 
 def _rank_shard_rounds(total_s_kv: int, max_topk: int, deterministic: bool, num_heads: int, dkv_mode: str = "records") -> int:
@@ -92,6 +92,13 @@ def _rank_shard_rounds(total_s_kv: int, max_topk: int, deterministic: bool, num_
     if not _rank_shard_selected(total_s_kv, max_topk, deterministic, num_heads, dkv_mode):
         return 0
     return rank_wave_rounds(max_topk, total_s_kv)
+
+
+def _rank_shard_sort(total_s_kv: int, max_topk: int, deterministic: bool, num_heads: int, dkv_mode: str = "records") -> bool:
+    """Whether a conflict-rank plan sorts each query's top-k rows by KV range."""
+    if not _rank_shard_selected(total_s_kv, max_topk, deterministic, num_heads, dkv_mode):
+        return False
+    return rank_sort_enabled(max_topk, total_s_kv)
 
 
 # KV extents whose BF16 rows fit this L2 budget keep their gathers L2-resident;
@@ -107,7 +114,7 @@ _ODO_PRECOMPUTE_MULTI_ROUND_MAX_KV_BYTES = 16 << 20
 def _odo_precompute(total_s_kv: int, max_topk: int, deterministic: bool, num_heads: int, dkv_mode: str = "records") -> bool:
     """Whether a conflict-rank plan wider than top-k 128 takes O*dO from a precompute launch.
 
-    (Deterministic H128 top-k 128 plans precompute O*dO whatever this returns.)
+    (Deterministic H96/H128 top-k 128 plans precompute O*dO whatever this returns.)
 
     Without it each query reduces O.dO ahead of its first dS. One-round waves
     start all their queries together, so the reduction delays every wave by
@@ -160,18 +167,24 @@ def _compile_d576_2cta(
     odo_precompute: bool = False,
     dkv_dtype: torch.dtype = torch.bfloat16,
     logical_dkv: bool = False,
+    rank_sort: bool = False,
+    *,
+    device_index: int,
 ):
     """Compile from metadata; sequence extents and scale remain runtime inputs.
 
+    Call under the CUDA guard for ``device_index``. Its ordinal is part of the
+    cache key because same-architecture devices own separate launchables.
     ``dkv_dtype`` selects the output type independently of BF16 inputs.
     ``logical_dkv`` selects public-order deposits. FP32 output then doubles as
     the accumulator, while BF16 output is rounded from an FP32 workspace.
     ``rank_rounds`` is the conflict-rank plan's wave round count (zero: private-plane
     or nondeterministic plan, see ``_rank_shard_rounds``);
     ``odo_precompute`` selects the O*dO precompute launch (``_odo_precompute``)
-    for top-k above 128; deterministic H128 top-k 128 plans always precompute O*dO.
-    Both follow the plan's KV extent and top-k width, so plans whose extents
-    select different values compile different artifacts.
+    for top-k above 128; deterministic H96/H128 top-k 128 plans always precompute O*dO.
+    ``rank_sort`` enables per-query top-k KV sorting for conflict-rank plans
+    (``_rank_shard_sort``). All three follow the plan's KV extent and top-k width,
+    so plans whose extents select different values compile different artifacts.
     """
     if device_capability not in _BLACKWELL_CAPABILITIES:
         raise ValueError(f"the H96/H128 D576 two-CTA backend requires an SM100-class device with compute capability in {_BLACKWELL_CAPABILITIES}")
@@ -253,6 +266,7 @@ def _compile_d576_2cta(
         if rank_rounds:
             kernel_kwargs["rank_rounds"] = int(rank_rounds)
             kernel_kwargs["odo_precompute"] = bool(odo_precompute)
+            kernel_kwargs["rank_sort"] = bool(rank_sort)
     kernel = kernel_cls(**kernel_kwargs)
     kernel.logical_bf16_scratch = logical_dkv and dkv_dtype == torch.bfloat16
     return cute.compile(
@@ -443,6 +457,8 @@ def flash_attn_bwd_sm100_d576_2cta(
             _odo_precompute(skv, max_topk, deterministic, num_heads, dkv_mode),
             dkv_dtype,
             _logical_dkv(sq, skv, num_heads, max_topk, deterministic, dkv_dtype),
+            _rank_shard_sort(skv, max_topk, deterministic, num_heads, dkv_mode),
+            device_index=q.device.index,
         )
         current_stream = resolve_stream(current_stream)
         with torch_stream_context(current_stream):

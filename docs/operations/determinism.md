@@ -1212,11 +1212,12 @@ for replay, batch-invariance, and stress-test results.
   a scheduling wave on a 148-SM part (no other part was asked); the kernel
   holds no state between thread blocks. No backward entry point exists.
 - DSA sparse attention backward and sparse indexer backward: set
-  `deterministic=True`. Sparse attention backward requires unique active
-  indices per query, except in SM90 plans without `cli_target` and in
-  SM100/SM103 plans that store dKV in conflict-rank storage, which accept
-  duplicate indices: BF16 H128 two-CTA plans and generic plans for which
-  `deterministic_dkv_mode` selects records or the chain relay.
+  `deterministic=True`. Sparse attention backward accepts duplicate active
+  indices per query on SM90 without `cli_target`. On SM100/SM103, BF16 H128
+  D512 and H96/H128 D576 two-CTA plans accept duplicates with either
+  conflict-rank storage or private planes. Generic M64 plans accept them
+  when the selected layout uses records or the chain relay. Other layouts
+  require unique active indices per query.
   With 32 heads on SM90, sparse indexer backward reproduces BF16 and FP32 dK
   for a fixed batch layout. Reordering query rows can change which dK plane
   accumulates each row. See the [Hopper replay tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#hopper-compact-h32-sparse-indexer-backward).
@@ -1248,11 +1249,17 @@ for replay, batch-invariance, and stress-test results.
   differently; generic M64 plans give the same dSink bytes under every mode.
   With any mode, as with the shard layouts alone, dKV is not batch invariant
   once a batch spans several waves: the layout, its waves and its plane or
-  shard count follow the batch's query and KV extents. Forward results, dQ
-  and, for generic M64 plans, dSink keep their bytes while the batch keeps the
-  plan's layout. H128 two-CTA plans sum dSink in an order that follows query
-  positions, and H128 D576 plans with top-k 1024 or wider sort each query's
-  rows by ranges of the batch's KV extent, which also changes dQ. SM107 plans
+  shard count follow the batch's query and KV extents. In the tested packings
+  that preserved the layout, forward results and generic M64 dSink kept
+  their bytes. H128 D512 and H96/H128 D576 two-CTA plans sum dSink in an
+  order that follows query positions.
+  The dQ batch checks cover unsorted two-CTA plans and selected generic M64
+  layouts. Batch invariance of dQ remains unverified for records plans that
+  split dQ into two partial sums and for chain plans where every active
+  query in a wave shares a KV row. Those rows can change the tile order.
+  D576 two-CTA conflict-rank plans sort each query's rows by KV range when
+  top-k is at least 1024 and the batch contains at most 131072 KV rows.
+  Changing the batch can then change the order of the dQ sum. SM107 plans
   keep the shard and relay layouts: `'records'` runs as `'shards'` and
   `'chain'` is rejected.
   For H96 and H128 D576 on SM100/SM103, use `deterministic=True` for

@@ -10345,16 +10345,16 @@ out_fp32, LSE and deterministic dQ/dK/dV bytes before and after the change. On `
 fail, because K/V longer than Q is rejected, and so do the new K/V row checks of `test_indexed_contract_rejection`.
 SM100 is unverified. SM107 rejects K/V longer than Q.
 
-### DSA: 131 cases
+### DSA: 139 cases
 
 The suite lives in `deepseek_sparse_attention/cutedsl/test_DSA_determinism.py`:
-78 `TestDSA` cases, 8 `TestSM90FP32DKV` cases and 45 `TestDSADeterministicDKV` cases.
+78 `TestDSA` cases, 8 `TestSM90FP32DKV` cases and 53 `TestDSADeterministicDKV` cases.
 Each `TestDSA` case checks all returned forward tensors. Backward uses deterministic
 execution and checks dQ, the shared K/V latent gradient dKV, and dSink.
 The five `(heads, QK dimension, Top-K)` layouts are `(64,512,64)`,
 `(64,576,64)`, `(96,512,64)`, `(96,576,64)`, and `(128,512,128)`.
 H96 and H128 use a single two-CTA forward kernel with a dynamic head count.
-`(128,576,64)` runs forward only in this table. The H128 D576 deterministic
+`(128,576,64)` runs forward only in this table. The H96/H128 D576 deterministic
 dKV cases below consume the public forward output and LSE. Only the first
 512 KV dimensions contribute to values.
 
@@ -10547,7 +10547,7 @@ capture the first FP32 execute and replay after changing dO. The accumulation
 order and batch-invariance limits of each layout still apply. SM103 and SM107
 have not been measured for this output dtype.
 
-### DSA deterministic dKV layouts: 45 cases
+### DSA deterministic dKV layouts: 53 cases
 
 `TestDSADeterministicDKV` runs on SM100/SM103, where deterministic backward
 stores dKV in conflict-rank storage, and skips elsewhere: SM107 plans keep the
@@ -10567,15 +10567,17 @@ wave has queries, so shared rows also take overflow records.
 | `shards-h64-d512-k64-bf16` | 64, 512, 64, BF16 | 17, 300 | 1000, 1000 | `shards` | generic M64, shards |
 | `rank-fused-h128-d512-k128-bf16` | 128, 512, 128, BF16 | 40, 60 | 8192, 16384 | `records` | H128 D512 two-CTA, fused conflict-rank |
 | `rank-setup-h128-d512-k1024-bf16` | 128, 512, 1024, BF16 | 40, 60 | 8192, 16384 | `records` | H128 D512 two-CTA, per-wave-setup conflict-rank |
+| `rank-h96-d576-k128-bf16` | 96, 576, 128, BF16 | 17, 60 | 8192, 16384 | `records` | H96 D576 two-CTA, one-round conflict-rank |
+| `rank-sorted-h96-d576-k1024-bf16` | 96, 576, 1024, BF16 | 17, 60 | 2200, 2201 | `records` | H96 D576 two-CTA, one-round conflict-rank, sorted rows |
 | `rank-h128-d576-k128-bf16` | 128, 576, 128, BF16 | 17, 60 | 8192, 16384 | `records` | H128 D576 two-CTA, one-round conflict-rank |
 | `rank-sorted-h128-d576-k1024-bf16` | 128, 576, 1024, BF16 | 17, 60 | 2200, 2201 | `records` | H128 D576 two-CTA, one-round conflict-rank, sorted rows |
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
-| `test_dkv_replay` | L0 | Every layout with full selections; the records BF16, chain, both H128 D512 and the D576 Top-K 128 layouts also with ragged and duplicate selections; shards also with ragged selections. Eight executions with fresh outputs, caller workspaces filled with 0x00, 0xA5 and 0xFF bytes, and side-stream work; input mutation check; numerical reference | 21 |
-| `test_dkv_neighbor_isolation` | L0 | Every layout, ragged selections; the other sequence's values, Top-K selection and lengths change while the shapes stay; every result | 10 |
-| `test_batch_invariance` | L0 | Every layout except the sorted D576 one, ragged selections; each sequence alone, packed, reversed and duplicated; forward results, dQ and, for the generic M64 layouts, dSink | 9 |
-| `test_independent_of_dkv_storage` | L0 | Same inputs under two modes: records and shards (H64; forward results, dQ, dSink), chain and shards (forward results, dSink), conflict-rank and private planes (H128 D512 Top-K 128 and 1024, D576 Top-K 128; forward results and dQ) | 5 |
+| `test_dkv_replay` | L0 | Every layout with full selections; the H64 D512 BF16 records layout with consecutive waves, chain, both H128 D512 and both D576 Top-K 128 layouts also with ragged and duplicate selections; shards also with ragged selections. Eight executions with fresh outputs, caller workspaces filled with 0x00, 0xA5 and 0xFF bytes, and side-stream work; input mutation check; numerical reference | 25 |
+| `test_dkv_neighbor_isolation` | L0 | Every layout, ragged selections; the other sequence's values, Top-K selection and lengths change while the shapes stay; every result | 12 |
+| `test_batch_invariance` | L0 | Every layout except the two sorted D576 layouts, ragged selections; each sequence alone, packed, reversed and duplicated; forward results, dQ and, for the generic M64 layouts, dSink | 10 |
+| `test_independent_of_dkv_storage` | L0 | Same inputs under two modes: records and shards (H64; forward results, dQ, dSink), chain and shards (forward results, dSink), conflict-rank and private planes (H128 D512 Top-K 128 and 1024, H96/H128 D576 Top-K 128; forward results and dQ) | 6 |
 
 Ragged selections add per-query lengths with empty rows and negative and
 out-of-range indices. Duplicate selections repeat a quarter of every row's slots
@@ -10597,22 +10599,83 @@ Known gaps, stated rather than tolerated:
 - Generic M64 plans reduce dSink with one warp per head (lane `t` sums queries
   `t, t + 32, ...`, then an xor butterfly); a uniform query shift only rotates
   the lanes, so dSink is batch invariant under the measured packings and
-  records and chain plans give the shard plans' bits. H128 two-CTA plans sum
+  records and chain plans give the shard plans' bits. Two-CTA plans sum
   dSink in an order that follows query positions, in both layouts, as on
   `develop`; their batch cases do not compare dSink.
-- H128 D576 plans with Top-K 1024 and wider sort each query's rows by ranges of
-  the batch's KV extent and alternate the walk direction between waves, so
-  their dQ is not batch invariant either and differs in bits from the
-  private-plane plans; the sorted layout has replay and neighbor cases only.
+- H96/H128 D576 conflict-rank plans sort rows by KV range at Top-K 1024
+  and wider with at most 131072 KV rows. The Top-K 1024 cases also alternate
+  the walk direction between waves. Packing can change the order of the dQ
+  sum, so the two sorted layouts have replay and neighbor cases only.
 - Not exercised: records plans with split pairs (their dQ adds two partials
   once the batch's KV extent selects them), chain plans whose rows are shared
   by every active query of a wave (their tile order follows those rows),
-  H128 D576 one-round plans wider than Top-K 128 that stride their waves (the
-  wave order follows the batch's indices), the few-plane H128 D512 variant,
-  H96 D576 plans and the cluster relay. The L1 bitwise tests in
+  H96/H128 D576 one-round plans wider than Top-K 128 that stride their waves
+  (the wave order follows the batch's indices), the few-plane H128 D512 variant
+  and the cluster relay. The L1 bitwise tests in
   `test_DSA_sparse_attention_backward.py` cover several of these paths.
 - These layouts have no golden records; their bits depend on the plan, and
   for D576 on the SM count.
+
+#### H96 D576 deterministic backward on B300
+
+Tested `c022d0696` on B300 with PyTorch 2.12.1+cu130, CUDA 13.0, cuDNN
+9.20.0, CuTe DSL 4.8.0 (CUDA 13.4 compiler) and TVM FFI 0.1.13.post3.
+The four `TestDSA` records for `d4b5faf2eb5f57ad` passed replay and the
+independent numerical reference before recording in a separate directory.
+All input and output hashes matched the previous B300 records for H64
+(`7a727a3958771fbc`) and H96/H128 (`0372e77c1e6eeedd`).
+
+Run from `test/python` with the checkout on `PYTHONPATH`. Each command ran
+on a separate GPU with strict golden checks enabled.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUDNN_TEST_TIMEOUT=0 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+suite=deepseek_sparse_attention/cutedsl/test_DSA_determinism.py
+python -m pytest "$suite::TestDSA" "$suite::TestSM90FP32DKV" -m L0 -q -rs --disable-warnings
+python -m pytest "$suite::TestDSADeterministicDKV" -m L0 -k 'not rank' -q -rs --disable-warnings
+python -m pytest "$suite::TestDSADeterministicDKV" -m L0 -k 'rank and not h128' -q -rs --disable-warnings
+python -m pytest "$suite::TestDSADeterministicDKV" -m L0 -k 'rank and h128' -q -rs --disable-warnings
+```
+
+Of 139 cases, **126 passed, 13 skipped, 0 failed**. The first group passed
+73 cases including all four golden checks. Eight skipped cases require SM90
+and five retain the known dKV batch-invariance skips from PR #2266.
+The remaining groups passed 25, 8 and 20 cases respectively. All eight
+H96 D576 two-CTA cases passed, including duplicate replay at Top-K 128
+and sorted replay at Top-K 1024. This run leaves SM90, SM100 and SM107
+unverified for this revision.
+
+##### Compact D576 records and TMEM reuse
+
+On the same B300 setup, `4edfeae22` passed all three strict L0 checks for
+H64 Top-K 64 (dKV replay, neighbor isolation and batch invariance). At
+Top-K 512, both L1 records cases passed replay and numerical checks. H32
+shares KV rows across waves and H64 uses repeated and invalid indices
+with CUDA graph replay.
+
+```sh
+export CUTE_DSL_KEEP=ptx,cubin
+func=deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py
+CUTE_DSL_DUMP_DIR="$(mktemp -d)" python -m pytest "$suite::TestDSADeterministicDKV" \
+    -m L0 -k records-h64-d576-k64-bf16 -q -rs --disable-warnings
+for heads in 32 64; do
+    dump=$(mktemp -d)
+    CUTE_DSL_DUMP_DIR="$dump" python -m pytest "$func" -m L1 \
+        -k "sm100_records_bitwise_and_graph and h${heads}-d576-k512" -q -rs --disable-warnings
+    cuobjdump -sass "$dump"/*RankShard*.cubin > "$dump/out.sass"
+done
+```
+
+In both multi-tile kernels the PTX places `tcgen05.wait::ld.sync.aligned`
+after the dKV tail load and before the sum of all 16 words. The sum
+feeds the participant count for `t2r_dKV4_done` through a zero mask
+supplied by the host. In both cubins, `LDTM.16dp256bit.x4` at `0xdee0`
+writes R4–R19. The adds at `0xdf00`–`0xdf70` read every register into
+the sum in R84. The mask and add of 288 precede both barrier 8 paths,
+`BAR.SYNC.DEFER_BLOCKING` at `0xdfe0` (H32) and `BAR.ARV` at `0xdff0`
+(H64). The MMA warp waits on barrier 8 before the next QK overwrites
+the slot. Top-K 64 has the same dependency but no next tile.
 
 #### H96 and H128 single-launch forward on SM107 (2026-12-16)
 

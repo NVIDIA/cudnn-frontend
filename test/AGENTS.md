@@ -252,6 +252,11 @@ to dQ can release the P/dS stage before its producer commits. A split
 can also advance a dQ- or dKV-only barrier with no waiter. Numerical
 checks can pass in both cases.
 
+For the D576 conflict-rank sort, use an unsorted top-k row with inversions
+in multiple warps. Run Racecheck with `--racecheck-detect-level info --print-level info`
+and check the hazard count. Concurrent identical writes to the shared order
+flag can report zero errors and warnings while still showing WAW hazards.
+
 ## Determinism and batch invariance
 
 - The shared comparator checks bytes, names, shapes and dtypes. Clone each result before the next launch. Keep these suites in L0, including stress cases.
