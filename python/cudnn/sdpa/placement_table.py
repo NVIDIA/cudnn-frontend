@@ -53,7 +53,7 @@ SM120_PAGED_BODY_MAX_S_Q = 16  # sdpa_fwd_prefill_sm120 paged d128 up to this s_
 # these SM counts.
 SM120_DENSE_Q_PLAN_HEADS = ((64, 64), (128, 128))
 SM120_DENSE_Q_PLAN_PAGES = (16, 32, 64)
-SM120_DENSE_Q_PLAN_KV = (1024, 65536)
+SM120_DENSE_Q_PLAN_KV = (1024, 131072)
 SM120_DENSE_Q_PLAN_SMS = (188, 170)
 # Parts other than the one the studies ran on admit only the (dtype, head dim, group) classes their transfer check passed;
 # `_sm120_dense_q_plan` is None for the rest. 170 SMs: sm120_dense_q_plan_5090_20261225 (bf16 D128 `gqa_m128ps` and D64
@@ -64,6 +64,18 @@ SM120_DENSE_Q_PLAN_PART_CLASSES = {
         | {("bf16", 128, "gqa_m128")}
         | {("f16", 64, g) for g in ("gqa_m128", "gqa_m128p", "gqa_m128ps", "mha_m128")}
         | {("f16", 128, g) for g in ("gqa_m128", "gqa_m128ps")}
+    )
+}
+# Past this cache a plan class keys only on a listed part, for the (dtype, head dim, group) classes its study passed; the rest keep the
+# shape's class. 188 SMs: sm120_dense_q_plan_kv128k_20261226 (bf16 D64 `gqa_m64` and `mha_m64`, bf16 and f16 D64 `mha_m128` failed its
+# holdout; classes it did not reach are left out).
+SM120_DENSE_Q_PLAN_LONG_KV = 65536
+SM120_DENSE_Q_PLAN_LONG_KV_CLASSES = {
+    188: frozenset(
+        {("bf16", 128, g) for g in ("gqa_m128", "gqa_m128ps")}
+        | {("bf16", 64, g) for g in ("gqa_m128", "gqa_m128p", "gqa_m128ps", "gqa_m64p")}
+        | {("f16", 128, g) for g in ("gqa_m128", "gqa_m128ps")}
+        | {("f16", 64, g) for g in ("gqa_m128", "gqa_m128ps")}
     )
 }
 SM100_WINDOW_PREFILL_MIN_S_Q = 256  # the smallest S_q the SM100 windowed packing studies timed (sm100_d192x128_swa_sink_pack_20261118)
@@ -323,7 +335,12 @@ def _sm120_dense_q_plan(row: str, facts) -> Optional[str]:
     plan = f"m{launch.tile_m}" + ("p" if launch.pack_g > 1 else "") + ("s" if launch.split_kv > 1 else "")
     admitted = SM120_DENSE_Q_PLAN_PART_CLASSES.get(facts.device_sm_count)
     group = ("mha_" if facts.h_q == facts.h_kv else "gqa_") + plan
-    return plan if admitted is None or (_dtype_name(facts.dtype), facts.d_qk, group) in admitted else None
+    if admitted is not None and (_dtype_name(facts.dtype), facts.d_qk, group) not in admitted:
+        return None
+    long_kv = SM120_DENSE_Q_PLAN_LONG_KV_CLASSES.get(facts.device_sm_count, frozenset())
+    if facts.s_kv > SM120_DENSE_Q_PLAN_LONG_KV and (_dtype_name(facts.dtype), facts.d_qk, group) not in long_kv:
+        return None
+    return plan
 
 
 def sm120_dense_q_split_leads(facts, spec, knobs) -> bool:
@@ -1018,7 +1035,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     ),
     # Backward. Study f16_bwd_transfer_20261129 (v2, pre-registered, fresh cells; B200 / B300 / 208-SM Rubin / A100 80GB / RTX PRO 6000):
     # f16 twins of the classes these bf16 studies lead ran 0.143-0.891 of develop's FE default per board and unit, worst 1.039, every class
-    # at geomean <= 1.0. The other bf16-only backward studies changed no timed cell and stay bf16 only; sm80_bwd_square_*, sm120_bwd_*
+    # at geomean <= 1.0. The other bf16-only backward studies changed no timed cell and stay bf16 only; sm80_bwd_grad_*, sm120_bwd_*
     # and sm121_* have native f16 studies.
     ("sdpa_bwd_sm80", "f16"): ("bf16", frozenset({"sm80_det_bwd_narrow_window_20261117"})),
     ("sdpa_bwd_sm100_d128", "f16"): ("bf16", frozenset({"sm100_det_bwd_20261122"})),
@@ -3438,26 +3455,26 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm120", (12, 0), "bf16", (64, 64), "prefill", "dense", "window", False, "gqa", True): Entry("always", None, "sm120_bwd_bf16_20261107"),
     ("sdpa_bwd_sm120", (12, 0), "bf16", (64, 64), "prefill", "dense", "window", False, "mha", False): Entry("always", None, "sm120_bwd_bf16_20261107"),
     ("sdpa_bwd_sm120", (12, 0), "bf16", (64, 64), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm120_bwd_bf16_20261107"),
-    # study sm80_det_bwd_20261117 (A100-SXM4 80GB, cuDNN 9.24.0.43, FE ba0b35370; deterministic backward, dense BSHD squares, d64 / d128,
-    # MHA and GQA groups 3-8, no mask / causal / 128- and 1024-key windows, S 1k-8k; 192 train cells and a 48-cell holdout scored
-    # once: 19 changed at 0.17-0.64, worst 1.02). On A100 FROST's deterministic body leads only windowed graphs from S 4096 (d128
-    # MHA on cost); every unwindowed class measured `never` and keeps the hand rule. gpt-oss d64 SWA backward ran engine 7 at 9.1x.
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "gqa", False): Entry("ge", 11.5, "sm80_det_bwd_20261117", "kv"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "gqa", True): Entry("ge", 11.5, "sm80_det_bwd_20261117", "kv"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "gqa", False): Entry("ge", 11.5, "sm80_det_bwd_20261117", "kv"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "gqa", True): Entry("ge", 11.5, "sm80_det_bwd_20261117", "kv"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "mha", False): Entry("ge", 34.5, "sm80_det_bwd_20261117"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "mha", True): Entry("ge", 34.5, "sm80_det_bwd_20261117"),
-    # study sm80_det_bwd_d64mha_v3_20261117 (A100, cuDNN 9.24.0.43, FE 1d8a0bfeb; gpt-oss's d64 windowed MHA, heads 16-128, windows
-    # 128 / 1024, S 1k-9k with its own off-tile lattice; 112 train cells, a 36-cell holdout scored once: 14 changed at 0.26 / 0.35,
-    # worst 0.69). The backend's deterministic engine 7 is timed twice per cell and reads 0.63-1.60x apart, so both the fit and the
-    # criterion use the mean of the two timings.
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", False): Entry(
-        "ge", 11.79, "sm80_det_bwd_d64mha_v3_20261117", "kv"
+    # study sm80_bwd_grad_20261225 (A100 80GB and 40GB PCIe, cuDNN 9.24.0.43 and 9.30.0.26; dense BSHD squares, d64 / d128, MHA / GQA,
+    # bf16 and f16, holdout scored once). Its other in-scope classes (non-deterministic and deterministic `window`) trail the backend.
+    # Of its `window_narrow` fit only D128 MHA ships: no feature of the fit sees the window, so the other narrow-window classes keep
+    # the entries below. Squares only (bwd/heuristics.SQUARE_ONLY_STUDIES).
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry(
+        "ge", 10.5, "sm80_bwd_grad_20261225", "kv"
     ),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", True): Entry(
-        "ge", 11.92, "sm80_det_bwd_d64mha_v3_20261117", "kv"
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry(
+        "ge", 34.177, "sm80_bwd_grad_20261225", "cost"
     ),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry(
+        "ge", 10.5, "sm80_bwd_grad_20261225", "kv"
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry(
+        "ge", 34.177, "sm80_bwd_grad_20261225", "cost"
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill", "dense", "none", False, "mha", False): Entry("always", None, "sm80_bwd_grad_20261225"),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill", "dense", "none", False, "mha", True): Entry("never", None, "sm80_bwd_grad_20261225"),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "none", False, "mha", False): Entry("always", None, "sm80_bwd_grad_20261225"),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "none", False, "mha", True): Entry("never", None, "sm80_bwd_grad_20261225"),
     # study sm80_det_bwd_narrow_window_20261117 (A100, cuDNN 9.24.0.43, FE 7c63bf4ff; deterministic backward at windows of up to ~384
     # keys, d64 / d128, MHA and GQA; the earlier A100 studies' narrow-window cells plus 128 short-S cells (S 256-1024) as train, fitted
     # under the criterion; a 56-cell holdout scored once). Narrow windows lead from S ~900 (the `window` class from S ~3k), so
@@ -3480,9 +3497,6 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry(
         "ge", 9.521, "sm80_det_bwd_narrow_window_20261117", "kv"
     ),
-    # d128 MHA narrow windows failed the narrow study's holdout (1.38x off the tile), so they keep sm80_det_bwd_20261117's `window` rule.
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry("ge", 34.5, "sm80_det_bwd_20261117"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry("ge", 34.5, "sm80_det_bwd_20261117"),
     # study sm120_det_bwd_20261117 (RTX PRO 6000 Server, cuDNN 9.24.0.43, FE 9bdf9a8ab; deterministic backward, dense BSHD squares,
     # d64 / d128, MHA and GQA 4 / 8, no mask, causal and 128 / 1024-key windows, S 1k-8k; 128 train cells and a 40-cell holdout
     # scored once: 36 changed cells in 16 classes at 0.14-0.92 geomean, worst 0.93; the two class pairs no holdout cell exercised (d128 causal MHA, d64 no-mask GQA) have no entry). FROST's deterministic body (two kernels) runs 0.1-0.9 of the backend's deterministic engine;
@@ -3672,24 +3686,6 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm89", (8, 9), "f16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry("always", None, "sm89_bwd_grad_20261225"),
     ("sdpa_bwd_sm89_f16_d64", (8, 9), "bf16", (64, 64), "prefill", "dense", "none", False, "mha", False): Entry("always", None, "sm89_bwd_grad_20261225"),
     ("sdpa_bwd_sm89_f16_d64", (8, 9), "f16", (64, 64), "prefill", "dense", "none", False, "mha", False): Entry("le", 35.5, "sm89_bwd_grad_20261225", "cost"),
-    # studies sm80_bwd_square_{bf16,f16}_20261108 (A100, cuDNN 9.27.0; dense BSHD square backward under a bottom-right left window, d64 / d128, MHA / GQA, on and off the tile,
-    # 128 train cases per dtype; gen.py --margin 0.05, keeping a class only if it and its tile twin are `always`). bwd.heuristics._measured_lead lifts only square graphs of this row.
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "window", False, "gqa", False): Entry("always", None, "sm80_bwd_square_bf16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "window", False, "gqa", True): Entry("always", None, "sm80_bwd_square_bf16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "window", False, "mha", False): Entry("always", None, "sm80_bwd_square_bf16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm80_bwd_square_bf16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill", "dense", "window", False, "gqa", False): Entry("always", None, "sm80_bwd_square_bf16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill", "dense", "window", False, "gqa", True): Entry("always", None, "sm80_bwd_square_bf16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill", "dense", "window", False, "mha", False): Entry("always", None, "sm80_bwd_square_bf16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm80_bwd_square_bf16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill", "dense", "window", False, "gqa", False): Entry("always", None, "sm80_bwd_square_f16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill", "dense", "window", False, "gqa", True): Entry("always", None, "sm80_bwd_square_f16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill", "dense", "window", False, "mha", False): Entry("always", None, "sm80_bwd_square_f16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm80_bwd_square_f16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "window", False, "gqa", False): Entry("always", None, "sm80_bwd_square_f16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "window", False, "gqa", True): Entry("always", None, "sm80_bwd_square_f16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "window", False, "mha", False): Entry("always", None, "sm80_bwd_square_f16_20261108"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm80_bwd_square_f16_20261108"),
     # study sm107_d256_bwd_20261122: the sm107 row's d256 body on Rubin, bf16 non-deterministic backward, BSHD and THD, mask-free and
     # causal (top-left squares, bottom-right chunks). cuDNN 9.24.0.43 builds no backend plan for these graphs there, so the classes were
     # decided on a newer development build. Dense causal graphs are the next study's.
