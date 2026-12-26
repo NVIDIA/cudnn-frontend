@@ -89,11 +89,14 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert (
             mask in ("none", "window", "window_narrow", "causal_br", "causal_tl")
             and isinstance(sink, bool)
-            and (group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache") or _SM120_PLAN_GROUP.fullmatch(group))
+            and (
+                group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache", "gqa_fill")
+                or _SM120_PLAN_GROUP.fullmatch(group)
+            )
         )
         # A planned-launch group (`_sm120_dense_q_plan`) keys SM120 padded-Q paged prefill only.
         assert not _SM120_PLAN_GROUP.fullmatch(group) or (row, phase, layout) == ("sdpa_fwd_prefill_sm120", "prefill", "paged"), key
-        assert mask != "window_narrow" or (row, phase) == ("sdpa_bwd_sm80", "prefill_det"), key  # a row-local key
+        assert mask != "window_narrow" or (row in pt.SM80_DET_NARROW_WINDOW_ROWS and phase == "prefill_det"), key  # a row-local key
         assert group != "gqa_body" or (row, layout, phase in ("mtp", "prefill")) == ("sdpa_fwd_prefill_sm120", "paged", True), key
         sm100_window_q1 = (row, phase, layout, mask) == ("sdpa_fwd_prefill_sm100", "q1", "paged", "window")
         sm107_paged_thd = (row, phase, layout) == ("sdpa_fwd_prefill_sm107", "prefill_thd", "paged") and heads in ((512, 512), (192, 192))
@@ -128,6 +131,31 @@ def test_unmeasured_features_never_reach_the_table(monkeypatch, feature):
     _install(monkeypatch, {pt.class_key(ROW, _facts()): pt.Entry("always", None, "synthetic")})
     assert pt.lookup(ROW, _facts()) is True
     assert pt.lookup(ROW, _facts(**feature)) is None
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("tail", [0, 1], ids=["aligned", "off-tile"])
+def test_sm103_underfilled_thd_gqa_does_not_borrow_the_prefill_entry(monkeypatch, tail):
+    """Changing just the cache can leave query tiles unchanged while taking a graph outside the transfer."""
+
+    def graph(q, kv, **over):
+        cfg = dict(b=1, h_q=12, h_kv=4, d_qk=128, d_v=128, thd=True, has_paged_kv=False, s_q=q, s_kv=kv - tail, device_cc=(10, 3), device_sm_count=148)
+        return _facts(**dict(cfg, **over))
+
+    source = graph(512, 1024, device_cc=(10, 0))
+    monkeypatch.setattr(pt, "PART_TRANSFERS", {(10, 3): ((10, 0), frozenset({"synthetic"}))})
+    _install(monkeypatch, {pt.class_key(ROW, source): pt.Entry("always", None, "synthetic")})
+    short, long = graph(512, 1024), graph(512, 32768)
+    assert pt.log2_tiles(short) == pt.log2_tiles(long)
+    assert pt.lookup(ROW, short) is True
+    assert pt.lookup(ROW, long) is None
+    assert pt.lookup(ROW, graph(5, 32768)) is None
+    assert pt.lookup(ROW, graph(512, 32768, device_cc=(10, 0))) is True
+    assert pt.lookup(ROW, graph(512, 32768, device_sm_count=152)) is True
+    # At the same query size the longer cache can justify the backend at a higher launch count.
+    assert pt.lookup(ROW, graph(768, 4608, h_q=20)) is True
+    assert pt.lookup(ROW, graph(768, 12288, h_q=20)) is None
+    assert pt.lookup(ROW, graph(824, 12288, h_q=20)) is True
 
 
 @pytest.mark.L0
@@ -312,6 +340,73 @@ def test_sm80_dense_split_class_reads_the_planner():
 
 
 @pytest.mark.L0
+def test_sm80_small_grid_decode_class_reads_the_planner():
+    """A100 paged single-row bf16 GQA decode whose launch has at most eight units (B x H_kv Q tiles) keys `gqa_fill`, and the SM80
+    planner leads it with two CTAs per SM over those units; larger launches, other parts, f16 and multi-row graphs keep their classes."""
+    from cudnn.sdpa.fwd import heuristics
+
+    row = "sdpa_fwd_prefill_sm80"
+
+    def f(**over):
+        base = dict(b=1, h_q=16, h_kv=2, s_q=1, s_kv=8192, d_qk=128, d_v=128, causal=True, bottom_right=True, page_size=16, padded=True)
+        base.update(device_cc=(8, 0), has_paged_kv=True, device_sm_count=108)
+        base.update(over)
+        return _facts(**base)
+
+    # (overrides, launch units at one Q tile per (batch, KV head))
+    shapes = [(dict(), 2), (dict(b=4, h_kv=2), 8), (dict(b=8, h_kv=1, d_qk=256, d_v=256), 8), (dict(h_q=32, h_kv=8, d_qk=64, d_v=64), 8)]
+    shapes += [(dict(b=16), 32), (dict(b=4, h_q=32, h_kv=4), 16)]
+    for over, units in shapes:
+        x = f(**over)
+        assert pt.class_key(row, x)[8] == ("gqa_fill" if units <= 8 else "gqa"), over
+        if units <= 8:
+            # a batch may be ragged, so B > 1 never splits shallower than the planner's length model
+            split, fill = heuristics.sm80_dense_split_choice(x), min(2 * 108 // units, 108)
+            assert split == fill if x.b == 1 else split >= fill, over
+
+    assert pt.class_key(row, f(device_sm_count=84, device_cc=(8, 6)))[8] == "gqa"
+    assert pt.class_key(row, f(dtype=cudnn.data_type.HALF))[8] == "gqa"
+    assert pt.class_key(row, f(s_q=2))[8] != "gqa_fill"  # multi-token decode keeps its own classes
+    assert pt.class_key(row, f(has_paged_kv=False))[8] != "gqa_fill"
+    # caches outside the range the study measured keep `gqa`, including one 32-key tile the planner leaves unsplit
+    short = dict(h_q=16, h_kv=2, d_qk=256, d_v=256)
+    for s_kv in (pt.SM80_SMALL_GRID_MIN_S_KV, pt.SM80_SMALL_GRID_MAX_S_KV):
+        assert pt.class_key(row, f(s_kv=s_kv, **short))[8] == "gqa_fill", s_kv
+    for s_kv in (32, pt.SM80_SMALL_GRID_MIN_S_KV - 1, pt.SM80_SMALL_GRID_MAX_S_KV + 1):
+        assert pt.class_key(row, f(s_kv=s_kv, **short))[8] == "gqa", s_kv
+
+
+@pytest.mark.L0
+def test_sm120_dense_q_part_keys_only_the_classes_its_transfer_check_passed(monkeypatch):
+    """On a part listed in SM120_DENSE_Q_PLAN_PART_CLASSES a dense-query plan class keys only when its (dtype, head dim, group) is
+    listed; the rest keep the class the part had before (no plan suffix). Parts not listed key every plan class."""
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    row = "sdpa_fwd_prefill_sm120"
+    for sm, classes in pt.SM120_DENSE_Q_PLAN_PART_CLASSES.items():
+        assert sm in pt.SM120_DENSE_Q_PLAN_SMS and classes
+        for dtype, d, group in classes:
+            assert dtype in ("bf16", "f16") and (d, d) in pt.SM120_DENSE_Q_PLAN_HEADS and _SM120_PLAN_GROUP.fullmatch(group), (sm, dtype, d, group)
+
+    monkeypatch.setattr(heuristics, "planned_launch", lambda facts: SimpleNamespace(tile_m=64, pack_g=1, split_kv=1))
+    monkeypatch.setattr(pt, "SM120_DENSE_Q_PLAN_PART_CLASSES", {170: frozenset({("bf16", 64, "gqa_m64")})})
+
+    def f(**over):
+        base = dict(b=1, h_q=32, h_kv=8, s_q=1024, s_kv=4096, d_qk=64, d_v=64, causal=True, bottom_right=True, page_size=64)
+        base.update(device_cc=(12, 0), device_sm_count=170)
+        base.update(over)
+        return _facts(**base, kv_dtype=base.get("dtype", cudnn.data_type.BFLOAT16))
+
+    assert pt._sm120_dense_q_plan(row, f()) == "m64"
+    assert pt._sm120_dense_q_plan(row, f(h_kv=32)) is None  # mha_m64 is not listed
+    assert pt._sm120_dense_q_plan(row, f(dtype=cudnn.data_type.HALF)) is None
+    assert pt._sm120_dense_q_plan(row, f(h_kv=32, device_sm_count=188)) == "m64"
+    assert pt._sm120_dense_q_plan(row, f(device_sm_count=150)) is None  # a part the studies never reached
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("cc, sm", [((10, 0), 152), ((10, 7), 224)], ids=["b200", "rubin"])
 def test_sm100_dense_split_class_reads_the_planner(cc, sm):
     """B200 and Rubin dense d128 GQA causal prefill that the row's planner splits over KV keys `gqa_split`, read from the planner
@@ -392,17 +487,18 @@ def test_small_part_trails_only_below_its_sm_bound(dtype):
 
 @pytest.mark.L0
 def test_non_bshd_trails_only_off_the_bshd_layout():
-    """Study sm90_bwd_xfer_20261212: a class in NON_BSHD_TRAILS trails on a graph whose tensors are not all BSHD-physical, and answers from
-    its entry as before on a BSHD graph."""
+    """Studies sm90_bwd_xfer_20261212 and sm8x_bwd_bhsd_xfer_20261226: a class in NON_BSHD_TRAILS trails on a graph whose tensors are not
+    all BSHD-physical, and answers from its entry as before on a BSHD graph."""
     for (row, cc), classes in pt.NON_BSHD_TRAILS.items():
         seen, led = set(), False
         for key, entry in pt.TABLE.items():
             if key[0] != row or key[1] != cc or key[2] != "bf16" or key[3:9] not in classes:
                 continue
             (dims, phase, layout, mask, sink, group), s = key[3:9], 2048 + (1 if key[9] else 0)
-            assert phase.startswith("prefill") and layout == "dense" and mask in ("none", "causal_br") and not sink, key  # built below
+            assert phase.startswith("prefill") and layout == "dense" and mask in ("none", "causal_br", "window") and not sink, key  # built below
             f = dict(b=2, h_q=16, h_kv=16 if group == "mha" else 4, s_q=s, s_kv=s, d_qk=dims[0], d_v=dims[1], has_paged_kv=False)
-            f.update(causal=mask == "causal_br", deterministic=phase.endswith("_det"), device_cc=cc, device_sm_count=132)
+            f.update(causal=mask != "none", window_left=1023 if mask == "window" else None)  # 1023: wider than any narrow-window key
+            f.update(deterministic=phase.endswith("_det"), device_cc=cc, device_sm_count=132)
             assert pt.class_key(row, _facts(**f))[3:10] == key[3:10], key
             assert pt.lookup(row, _facts(**f, bshd_layout=False)) is False, key
             assert pt.lookup(row, _facts(**f)) == pt._answer(entry, _facts(**f)), key
@@ -501,3 +597,39 @@ def test_square_only_backward_entry_answers_only_full_length_squares(monkeypatch
     assert H._leads(spec, square) is True
     assert H._leads(spec, short_q) is False
     assert H._leads(spec, dataclasses.replace(square, padded=True)) is False
+
+
+@pytest.mark.L0
+def test_sm120_dense_q_long_cache_keys_only_the_classes_its_study_passed(monkeypatch):
+    """Past SM120_DENSE_Q_PLAN_LONG_KV a dense-query plan class keys only on a part listed in SM120_DENSE_Q_PLAN_LONG_KV_CLASSES and
+    when its (dtype, head dim, group) is listed for that part; the rest keep the shape's class. Up to it every plan class keys."""
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    row = "sdpa_fwd_prefill_sm120"
+    assert pt.SM120_DENSE_Q_PLAN_KV[0] < pt.SM120_DENSE_Q_PLAN_LONG_KV < pt.SM120_DENSE_Q_PLAN_KV[1]
+    for sm, classes in pt.SM120_DENSE_Q_PLAN_LONG_KV_CLASSES.items():
+        assert sm in pt.SM120_DENSE_Q_PLAN_SMS and classes
+        for dtype, d, group in classes:
+            assert dtype in ("bf16", "f16") and (d, d) in pt.SM120_DENSE_Q_PLAN_HEADS and _SM120_PLAN_GROUP.fullmatch(group), (sm, dtype, d, group)
+
+    monkeypatch.setattr(heuristics, "planned_launch", lambda facts: SimpleNamespace(tile_m=128, pack_g=8, split_kv=4))
+    monkeypatch.setattr(pt, "SM120_DENSE_Q_PLAN_SMS", (188, 170))
+    monkeypatch.setattr(pt, "SM120_DENSE_Q_PLAN_LONG_KV_CLASSES", {188: frozenset({("bf16", 64, "gqa_m128ps")})})
+    long_kv = pt.SM120_DENSE_Q_PLAN_LONG_KV * 2
+
+    def f(**over):
+        base = dict(b=2, h_q=8, h_kv=1, s_q=64, s_kv=long_kv, d_qk=64, d_v=64, causal=True, bottom_right=True, page_size=64)
+        base.update(device_cc=(12, 0), device_sm_count=188)
+        base.update(over)
+        return _facts(**base, kv_dtype=base.get("dtype", cudnn.data_type.BFLOAT16))
+
+    assert pt._sm120_dense_q_plan(row, f()) == "m128ps"
+    assert pt._sm120_dense_q_plan(row, f(h_q=8, h_kv=8)) is None  # mha_m128ps is not listed
+    assert pt._sm120_dense_q_plan(row, f(dtype=cudnn.data_type.HALF)) is None
+    assert pt._sm120_dense_q_plan(row, f(d_qk=128, d_v=128)) is None
+    assert pt._sm120_dense_q_plan(row, f(h_q=8, h_kv=8, s_kv=pt.SM120_DENSE_Q_PLAN_LONG_KV)) == "m128ps"
+    assert pt._sm120_dense_q_plan(row, f(s_kv=pt.SM120_DENSE_Q_PLAN_KV[1] + 64)) is None  # past the timed range
+    assert pt._sm120_dense_q_plan(row, f(device_sm_count=170)) is None  # a part whose long caches no study timed
+    assert pt._sm120_dense_q_plan(row, f(device_sm_count=170, s_kv=pt.SM120_DENSE_Q_PLAN_LONG_KV)) == "m128ps"

@@ -14,7 +14,15 @@ from cudnn.ops import simplified_sparse_attention_forward_jax
 from ssa_reference import check_reference, pack, sample
 from test_simplified_sparse_attention import supported_gpu
 
-pytestmark = [pytest.mark.L0, pytest.mark.usefixtures("supported_gpu")]
+
+@pytest.fixture
+def supported_jax_gpu(supported_gpu):
+    # The JAX entry points refuse SM107 (jax_api._target).
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("The JAX entry points require SM100 or SM103")
+
+
+pytestmark = [pytest.mark.L0, pytest.mark.usefixtures("supported_jax_gpu")]
 
 
 def test_public_jax_export():
