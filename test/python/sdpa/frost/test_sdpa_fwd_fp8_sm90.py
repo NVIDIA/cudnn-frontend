@@ -544,10 +544,10 @@ def test_sm90_fp8_decode_default_plans_offer_the_body(sq, heads):
     _check(bufs, "bottom_right")
 
 
-def _constant_decode(*, q, k, v, split_kv=1, output_dtype=torch.bfloat16, skv=128, **scales):
+def _constant_decode(*, q, k, v, split_kv=1, output_dtype=torch.bfloat16, skv=128, sq=1, **scales):
     """A one-head decode graph at attn_scale 1 whose Q / K / V are the given constants (E5M2) and whose device scales
     are 1 unless given; returns the executed buffers."""
-    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=1, sq=1, skv=skv, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=output_dtype, attn_scale=1.0)
+    g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=1, sq=sq, skv=skv, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=output_dtype, attn_scale=1.0)
     for name, value in (("q", q), ("k", k), ("v", v)):
         bufs[name].copy_(torch.full(bufs[name].shape, value, device="cuda").to(torch.float8_e5m2))
     for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o"):
@@ -598,18 +598,19 @@ def test_sm90_fp8_decode_underflowing_score_scale(split_kv):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("split_kv", [1, 2])
-def test_sm90_fp8_decode_split_weights_keep_the_key_count_at_large_logits(split_kv):
-    """Q = K = 4096 makes every logit 2^31; V is 1 on keys 0..127 and -128 on key 128, so uniform attention gives O = Amax_O = 0.
-    Split 2 puts 128 keys in one split and 1 in the other: their weights must stay 128 : 1 although the scaled maximum's FP32
-    spacing (256) swallows log(128)."""
+@pytest.mark.parametrize("qk,descale_qk", [(4096.0, 1.0), (6144.0, 1024.0)])
+def test_sm90_fp8_decode_split_weights_keep_the_key_count_at_large_logits(split_kv, qk, descale_qk):
+    """Q = K = 4096 makes every logit 2^31 (and 6144 with descales of 1024 about 2^52); V is 1 on keys 0..127 and -128 on key 128,
+    so uniform attention gives O = Amax_O = 0. Split 2 puts 128 keys in one split and 1 in the other: their weights must stay
+    128 : 1 although the scaled maximum's FP32 spacing (256, and 2^29) swallows log(128)."""
     g, vp, ws, bufs, _ = _decode_case(split_kv=split_kv, b=1, sq=1, skv=129, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=torch.bfloat16, attn_scale=1.0)
     for name in ("q", "k"):
-        bufs[name].copy_(torch.full(bufs[name].shape, 4096.0, device="cuda").to(torch.float8_e5m2))
+        bufs[name].copy_(torch.full(bufs[name].shape, qk, device="cuda").to(torch.float8_e5m2))
     v = torch.ones(bufs["v"].shape, device="cuda")
     v[:, :, 128] = -128.0
     bufs["v"].copy_(v.to(torch.float8_e5m2))
     for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o"):
-        bufs[name].fill_(1.0)
+        bufs[name].fill_(descale_qk if name in ("descale_q", "descale_k") else 1.0)
     g.execute(vp, ws)
     torch.cuda.synchronize()
     assert torch.equal(bufs["o"].float(), torch.zeros_like(bufs["o"].float())), bufs["o"].flatten()[:4]
@@ -641,6 +642,43 @@ def test_sm90_fp8_decode_split_weights_centre_on_the_heaviest_split(split_kv, sk
     want = bufs["q"].shape[-1] * 6144.0 * k + math.log(skv)
     spacing = 2.0 ** (math.floor(math.log2(abs(want))) - 23)
     assert (bufs["lse"].double() - want).abs().max().item() <= 2 * spacing, (bufs["lse"].flatten()[:4], want)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv,skv,sq", [(1, 2048, 1), (16, 2048, 1), (32, 4096, 1), (32, 4096, 3)])
+def test_sm90_fp8_decode_split_gain_follows_the_fold(split_kv, skv, sq):
+    """descale_v = 2^124 with scale_o = 2^-124 over equal splits: O = 1 and Amax_O = 2^124, although 16 gained partials
+    would sum to 2^128 before the divide.  The splits reach the combine's lean (16), decode (32, one query row) and
+    serial (32, three rows) forms."""
+    bufs = _constant_decode(q=0.0, k=0.0, v=1.0, split_kv=split_kv, skv=skv, sq=sq, descale_v=2.0**124, scale_o=2.0**-124)
+    assert torch.equal(bufs["o"].float(), torch.ones_like(bufs["o"].float())), bufs["o"].flatten()[:4]
+    assert bufs["amax_o"].item() == 2.0**124
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split_kv,sq", [(1, 1), (2, 1), (32, 1), (32, 3)])
+def test_sm90_fp8_decode_light_split_survives_a_large_gain(split_kv, sq):
+    """Logits of -125 ln 2 on the first 4096 of 8192 keys and 0 on the rest, V = 2^-14 on key 0 only, descale_v = 2^124 and
+    scale_o = 2^27: O = 1 and Amax_O = 2^-27 as unsplit, although the first split's weight (2^-125) times its partial
+    (2^-26 at two splits) underflows FP32 before the gain.  The splits reach the combine's lean (2), decode (32, one
+    query row) and serial (32, three rows) forms."""
+    g, vp, ws, bufs, _ = _decode_case(
+        split_kv=split_kv, b=1, sq=sq, skv=8192, heads=(1, 1), dtype=torch.float8_e5m2, output_dtype=torch.bfloat16, attn_scale=125 * math.log(2)
+    )
+    q = torch.zeros(bufs["q"].shape, device="cuda")
+    q[..., 0] = 1.0
+    k = torch.zeros(bufs["k"].shape, device="cuda")
+    k[:, :, :4096, 0] = -1.0
+    v = torch.zeros(bufs["v"].shape, device="cuda")
+    v[:, :, 0] = 2.0**-14
+    for name, value in (("q", q), ("k", k), ("v", v)):
+        bufs[name].copy_(value.to(torch.float8_e5m2))
+    for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o"):
+        bufs[name].fill_({"descale_v": 2.0**124, "scale_o": 2.0**27}.get(name, 1.0))
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    assert torch.equal(bufs["o"].float(), torch.ones_like(bufs["o"].float())), bufs["o"].flatten()[:4]
+    assert bufs["amax_o"].item() == pytest.approx(2.0**-27, rel=1e-3)
 
 
 @pytest.mark.L0
@@ -678,13 +716,13 @@ def test_sm90_fp8_decode_tile_range_at_the_int32_capacity(n_split):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("entry", [dict(quantized=False), dict(quantized=True, has_amax=True, has_scale_o=True, dtype_o="e4m3", has_sink=True)])
-def test_split_combine_takes_two_stats_planes_on_the_quantized_sink_free_entry_only(entry):
-    """The (max, log-sum) slab is read by the quantized sink-free entry, whose launch is always the module's own forms; every
+def test_split_combine_takes_the_raw_max_slab_on_the_quantized_sink_free_entry_only(entry):
+    """The raw-max Stats slab is read by the quantized sink-free entry, whose launch is always the module's own forms; every
     other entry (the half ones that name the decode-grid, lean-walk or chain-walk forms, and the sink entries) refuses it."""
     from cudnn.sdpa.fwd.kernels.sm100 import split_combine
 
     with pytest.raises(ValueError, match="lse_planes"):
-        split_combine.compile_ptr(**entry, lse_planes=2)
+        split_combine.compile_ptr(**entry, lse_planes=split_combine.RAW_STATS_PLANES)
 
 
 @pytest.mark.L0
