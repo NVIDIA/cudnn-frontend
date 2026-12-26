@@ -56,6 +56,40 @@ def bi_cluster_fold_decline(*, device_cc, split_kv, kv_chunk_split, d_v, gathere
 D128_LIVE16_CCS = ((10, 0),)
 
 
+def d512_live_columns(s_q: int, group: int) -> int:
+    """The D512 envelope's live Q columns for ``s_q`` tokens of ``group`` packed heads (8 or 16), or 0 where it does not serve
+    them: one 16-row tile, whose three 64 KiB half-width K/V slots leave no shared memory for a wider one."""
+    rows = s_q * group
+    return 8 if 0 < rows <= 8 else 16 if rows <= 16 else 0
+
+
+def d512_decline(facts, group: int):
+    """Why the D512 envelope does not serve this graph, or None: paged K/V of whole TMA boxes, outside the batch-invariant
+    class, without per-key or score-output stores."""
+    if (facts.d_qk, facts.d_v) != (512, 512):
+        return "D512 half swap-AB serves exact D512/V512"
+    from cudnn import data_type
+
+    if facts.dtype not in (data_type.HALF, data_type.BFLOAT16) or facts.is_fp8 or facts.is_mxfp8 or not facts.uniform_dtype:
+        return "D512 half swap-AB serves matching FP16/BF16 Q/K/V/O"
+    if tuple(facts.device_cc or ()) != (10, 0):
+        return "D512 half swap-AB is measured on compute capability 10.0 only"
+    if not facts.has_paged_kv or facts.page_size < 8:
+        return "D512 half swap-AB requires paged K/V with pages of at least 8 keys"
+    if facts.batch_invariant:
+        return "D512 half swap-AB has no batch-invariant form"
+    if facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp:
+        return "D512 half swap-AB has no bias, KV-mask or score-output stores"
+    if not d512_live_columns(facts.s_q, group):
+        return "D512 half swap-AB serves at most sixteen packed query rows"
+    if 16 % group:
+        return "D512 half swap-AB packs a KV-head group that divides its 16-row tile"
+    # Batch rides gridDim.y (CUDA cap 65535); past it the role-split body's flat LPT grid serves the graph.
+    if facts.b > 65535:
+        return "D512 half swap-AB launches batch on gridDim.y, at most 65535"
+    return None
+
+
 def d128_live_columns(s_q: int, group: int, device_cc) -> int:
     """The D128 envelope's live Q columns for ``s_q`` tokens of ``group`` packed heads, or 0 where it does not serve them: up
     to eight rows on two four-warp softmax groups; nine to sixteen on one, on ``D128_LIVE16_CCS`` and for a group that divides
@@ -112,6 +146,12 @@ def mismatch(facts, knobs):
             return "D128 half swap-AB requires paged KV, TILE_M=16 and at most eight live Q columns (sixteen on cc 10.0 for a group dividing the tile)"
         if facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp:
             return "D128 half swap-AB has no bias, KV-mask or score-output stores"
+    if padded_shape(facts) == (512, 512):
+        if tile != 16:
+            return "D512 half swap-AB requires TILE_M=16"
+        reason = d512_decline(facts, group)
+        if reason is not None:
+            return reason
     if group > tile:
         return "D256 swap-AB packs a whole KV-head group, which must fit TILE_M (N_Q)"
     # The D128 rendering packs any whole group within its live columns; dead columns are tail rows.
