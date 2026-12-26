@@ -335,8 +335,8 @@ def test_sm107_decode_body_matches_the_sm100_body():
             (
                 'BI = bool(getattr(CFG, "BI", 0))',
                 'BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))',
-                "if BI and (N_Q != 16 or TILE_O not in (128, 256)):",
-                '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256")',
+                'if BI and (TILE_O not in (128, 256) or not (N_Q == 16 or (N_Q == 32 and TILE_O == 256 and int(getattr(CFG, "DTYPE_KV", -1)) in (0, 1)))):',
+                '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256, or the 32-row tile for FP8 K/V at D256")',
             )
         ): "",
         # The class's split walk (multi-chunk and persistent split CTAs), whose code is its _bi_* functions.
@@ -381,7 +381,20 @@ def test_sm107_decode_body_matches_the_sm100_body():
         "\n    key_mask: Optional[cute.Tensor] = None,": "",
         '\n            **({"key_mask": key_mask} if KEY_MASK else {}),': "",
         # The batch-invariant class's small-page gather stage (kernels/_load_stage.py) outside its branches.
-        "from cudnn.sdpa.fwd.kernels._load_stage import GATHER_CONSUMER_FENCE, PagedSource, Ring, gather_k_ahead_of_v, gather_key_stride": "",
+        "\n".join(
+            (
+                "from cudnn.sdpa.fwd.kernels._load_stage import (",
+                "    GATHER_CONSUMER_FENCE,",
+                "    PagedSource,",
+                "    Ring,",
+                "    _arrive_noinc,",
+                "    _copy16,",
+                "    gather_k_ahead_of_v,",
+                "    gather_key_stride,",
+                "    gather_wait_all,",
+                ")",
+            )
+        ): "",
         "\n".join(
             (
                 'GATHER_WARPS = int(getattr(CFG, "GATHER_WARPS", 0))',
@@ -412,14 +425,30 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 "HALF_ROWS = TILE_N // 2",
                 "RAW_HALF_ELEMS = kvBufferElems // 2",
                 "FP8_BOX_ROWS = min(KV_BOX_ROWS, HALF_ROWS)",
+                "RAW_GATHER = MIXED_FP8_KV and PAGED_KV and PAGE_SIZE < 8",
+                "RAW_GRANULES = TILE_K // 16",
+                "RAW_KEY_STRIDE = 32 // RAW_GRANULES if MIXED_FP8_KV else 1",
+                'COPY_WARPS = int(getattr(CFG, "COPY_WARPS", 0))',
+                "RAW_PARTS = 1 + COPY_WARPS if RAW_GATHER else 1",
                 "K_TMEM_OFF = 128",
+                "COPY_WARP0 = CONVERT_WARP0 + CONVERT_WARPS",
+                "if COPY_WARPS and not RAW_GATHER:",
+                '    raise ValueError("swap-AB copy warps serve FP8 K/V over pages below one TMA box only")',
                 "if MIXED_FP8_KV:",
                 "    TMEM_COLS = 512",
                 "TMEM_BAR_THREADS = 32 * (SOFTMAX_WARPS + 1) + (32 * CONVERT_WARPS if MIXED_FP8_KV else 0)",
                 "if (MIXED_FP8_KV or O_SCALE) and not (",
-                "    BI and MIXED_FP8_KV and CONVERT_WARPS == 4 and RAW_STAGES == 5 and STAGES == 2 and TILE_K == 256 and not GATHER and not KEY_MASK",
+                "    BI and MIXED_FP8_KV and CONVERT_WARPS == 4 and RAW_STAGES == (5 if N_Q == 16 else 4) and STAGES == 2 and TILE_K == 256 and not GATHER and not KEY_MASK",
                 "):",
                 '    raise ValueError("swap-AB FP8 K/V (o_scale is its descale_v): the batch-invariant D256 tile with its converter warps, no gather or key mask")',
+            )
+        ): "",
+        # The FP8 K/V fill's copy-warp part (COPY_WARPS), outside the _bi_* functions that read it.
+        "\n".join(
+            (
+                "def _fp8_part(fp8):",
+                '    """The TMA-role warp\'s copy part (0: the TMA warp itself), appended to its ``fp8`` tuple under COPY_WARPS."""',
+                "    return fp8[6] if len(fp8) > 6 else cutlass.Int32(0)",
             )
         ): "",
         # FP8 K/V's converter warps join the TMEM base hand-off.
