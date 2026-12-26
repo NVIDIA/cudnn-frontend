@@ -414,6 +414,109 @@ def frost_channel_gate_bwd_sum(
             mDA[h] = col.to(mDA.element_type)
 
 
+@cute.kernel
+def frost_fused_channel_gate_bwd_sum(
+    d_k: cutlass.Constexpr[int],
+    mPartA: cute.Tensor | None,
+    mPartDt: cute.Tensor | None,
+    mDA: cute.Tensor | None,
+    mDDt: cute.Tensor | None,
+    h_o: cutlass.Int32,
+    n_seqs: cutlass.Int32,
+    mMainRows: cute.Tensor | None,
+    mGate: cute.Tensor | None,
+    mTailMainRows: cute.Tensor | None,
+    tail_num_seqs: cutlass.Int32,
+    tail_batch_base: cutlass.Int32,
+    tail_first_head_lo: cutlass.Int32,
+    mRaggedMainRows: cute.Tensor | None,
+) -> None:
+    """Grid (HO,), block (ceil(d_k/32)*32,): deterministic reduction of per-slot
+    FP32 safe-gate parameter gradient partials written directly by ``kda_bprop_f16``
+    CG2.  ``mPartA`` holds one scalar per ``(slot, head)`` (already reduced across
+    key channels inside CG2) and is folded by warp 0; ``mPartDt`` holds one scalar
+    per ``(slot, head, channel)`` and thread ``d`` folds its column over 8
+    interleaved chains.  Slot ranges are resolved on-device for chain, uncut,
+    uncut+tail, and uncut+ragged schedules without host sync."""
+    if cutlass.const_expr(USE_PDL):
+        wait_on_dependent_grids()
+    h = cutlass.Int32(cute.arch.block_idx()[0])
+    tidx = cutlass.Int32(cute.arch.thread_idx()[0])
+    d = tidx
+
+    s0_beg = cutlass.Int32(0)
+    s0_end = n_seqs
+    s1_beg = cutlass.Int32(0)
+    s1_end = cutlass.Int32(0)
+    if cutlass.const_expr(mMainRows is not None):
+        s0_end = cutlass.Int32(mMainRows[n_seqs]) // h_o
+    else:
+        ragged_on = cutlass.Boolean(False)
+        if cutlass.const_expr(mRaggedMainRows is not None):
+            if cutlass.Int32(mGate[2]) != cutlass.Int32(0):
+                ragged_on = cutlass.Boolean(True)
+                s0_end = cutlass.Int32(mRaggedMainRows[n_seqs]) // h_o
+        if cutlass.const_expr(mTailMainRows is not None):
+            if (not ragged_on) and (cutlass.Int32(mGate[0]) != cutlass.Int32(0)):
+                s0_end = tail_batch_base + (cutlass.Int32(1) if h < tail_first_head_lo else cutlass.Int32(0))
+                tail_skip = (cutlass.Int32(mTailMainRows[1]) // h_o) if h < tail_first_head_lo else cutlass.Int32(0)
+                tail_total = cutlass.Int32(mTailMainRows[tail_num_seqs]) // h_o
+                s1_beg = n_seqs + tail_skip
+                s1_end = n_seqs + tail_total
+
+    if cutlass.const_expr(mDA is not None):
+        if tidx < cutlass.Int32(32):
+            a_acc = cutlass.Float32(0.0)
+            h_i64 = cutlass.Int64(h)
+            ho_i64 = cutlass.Int64(h_o)
+            s = s0_beg + tidx
+            while s < s0_end:
+                a_acc = a_acc + (mPartA.iterator + cutlass.Int64(s) * ho_i64 + h_i64).load()
+                s += cutlass.Int32(32)
+            if cutlass.const_expr(mTailMainRows is not None):
+                s = s1_beg + tidx
+                while s < s1_end:
+                    a_acc = a_acc + (mPartA.iterator + cutlass.Int64(s) * ho_i64 + h_i64).load()
+                    s += cutlass.Int32(32)
+            a_acc = lane_group_sum(a_acc, 32)
+            if tidx == cutlass.Int32(0):
+                mDA[h] = a_acc.to(mDA.element_type)
+
+    if cutlass.const_expr(mDDt is not None):
+        if d < cutlass.Int32(d_k):
+            d8 = cutlass.Array(cutlass.Float32, 8)
+            for j in cutlass.range_constexpr(8):
+                d8[j] = cutlass.Float32(0.0)
+            d_values = cutlass.Array(cutlass.Float32, 32)
+            row_step = cutlass.Int64(h_o) * cutlass.Int64(d_k)
+            hd_off = cutlass.Int64(h) * cutlass.Int64(d_k) + cutlass.Int64(d)
+            n_segs = 2 if mTailMainRows is not None else 1
+            for seg in cutlass.range_constexpr(n_segs):
+                s = s0_beg if seg == 0 else s1_beg
+                s_end = s0_end if seg == 0 else s1_end
+                base = cutlass.Int64(s) * row_step + hd_off
+                while s + cutlass.Int32(31) < s_end:
+                    for u in cutlass.range_constexpr(32):
+                        d_values[u] = (mPartDt.iterator + base + cutlass.Int64(u) * row_step).load()
+                    for u in cutlass.range_constexpr(32):
+                        d8[u % 8] = d8[u % 8] + d_values[u]
+                    s += cutlass.Int32(32)
+                    base += cutlass.Int64(32) * row_step
+                while s + cutlass.Int32(7) < s_end:
+                    for u in cutlass.range_constexpr(8):
+                        d_values[u] = (mPartDt.iterator + base + cutlass.Int64(u) * row_step).load()
+                    for u in cutlass.range_constexpr(8):
+                        d8[u] = d8[u] + d_values[u]
+                    s += cutlass.Int32(8)
+                    base += cutlass.Int64(8) * row_step
+                while s < s_end:
+                    d8[0] = d8[0] + (mPartDt.iterator + base).load()
+                    s += cutlass.Int32(1)
+                    base += row_step
+            col_dt = ((d8[0] + d8[1]) + (d8[2] + d8[3])) + ((d8[4] + d8[5]) + (d8[6] + d8[7]))
+            mDDt[h, d] = col_dt.to(mDDt.element_type)
+
+
 @cute.jit
 def scalar_gate_bwd_launch(
     d_gate: cute.Tensor,
@@ -462,6 +565,43 @@ def channel_gate_bwd_launch(
         frost_channel_gate_bwd_sum(d_k, part_a, part_dt, d_a_log, d_dt_bias, h_o).launch(
             grid=(h_o, 1, 1), block=(((d_k + 31) // 32) * 32, 1, 1), stream=stream, use_pdl=USE_PDL
         )
+
+
+@cute.jit
+def fused_channel_gate_bwd_sum_launch(
+    d_k: cutlass.Constexpr[int],
+    part_a: cute.Tensor | None,
+    part_dt: cute.Tensor | None,
+    d_a_log: cute.Tensor | None,
+    d_dt_bias: cute.Tensor | None,
+    h_o: cutlass.Int32,
+    n_seqs: cutlass.Int32,
+    main_rows: cute.Tensor | None,
+    gate_words: cute.Tensor | None,
+    tail_main_rows: cute.Tensor | None,
+    tail_num_seqs: cutlass.Int32,
+    tail_batch_base: cutlass.Int32,
+    tail_first_head_lo: cutlass.Int32,
+    ragged_main_rows: cute.Tensor | None,
+    stream: cuda.CUstream,
+):
+    if cutlass.const_expr(d_a_log is not None or d_dt_bias is not None):
+        frost_fused_channel_gate_bwd_sum(
+            d_k,
+            part_a,
+            part_dt,
+            d_a_log,
+            d_dt_bias,
+            h_o,
+            n_seqs,
+            main_rows,
+            gate_words,
+            tail_main_rows,
+            tail_num_seqs,
+            tail_batch_base,
+            tail_first_head_lo,
+            ragged_main_rows,
+        ).launch(grid=(h_o, 1, 1), block=(((d_k + 31) // 32) * 32, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
 @cute.jit
@@ -926,6 +1066,7 @@ frost_scalar_gate_bwd_partial.set_name_prefix("cudnn", remove_cutlass_symbol=Fal
 frost_scalar_gate_bwd_sum.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 frost_channel_gate_bwd_partial.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 frost_channel_gate_bwd_sum.set_name_prefix("cudnn", remove_cutlass_symbol=False)
+frost_fused_channel_gate_bwd_sum.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 frost_mamba2_zgate_bwd.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 frost_mamba2_gate_bwd_partial.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 frost_mamba2_skip_bwd_sum.set_name_prefix("cudnn", remove_cutlass_symbol=False)
