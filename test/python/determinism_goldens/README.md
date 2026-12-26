@@ -907,6 +907,26 @@ query rows, KV splits of 4 to 128), O from this kernel and from the previous sin
 
 Not covered: SM121 and goldens; no golden hashes changed.
 
+### SM120 d512_fp8_paired and d512_mxfp8_paired stage release (2026-12-26 PT)
+
+On `sdpa_fwd_sm120_d512_fp8_paired` and `sdpa_fwd_sm120_d512_mxfp8_paired`, each compute warp now consumes register-resident
+fragments via `store_consumed_result` (butterfly-shuffle warp reduction with lane 0 writing `st.volatile.shared.b32` into
+a dedicated 32-byte `sConsumed` scratch array) before `bar_compute_sync` (under `tma_q`), the second pair barrier in
+`combine_partial_s`, and `bar_v_consumed`. `exchange_partial_s` is split into `publish_partial_s` (before
+`fence.proxy.async.shared::cta` and `bar_k_consumed`) and `combine_partial_s` (after `v_tma_mbar`).
+
+| GPU | Runtime | Command (from repo root) | Result |
+| --- | --- | --- | --- |
+| RTX 5070 Laptop GPU (SM120, 36 SMs) | cuDNN 9.26.0, Torch 2.15.0+cu132, CuTe DSL 4.8.1 (CUDA 13.4) | `pytest -v test/python/sdpa/frost/test_sdpa_fwd_sm120_d512_fp8_release_host_only.py test/python/sdpa/frost/test_sdpa_fwd_sm120_d512_paged_release_host_only.py test/python/sdpa/frost/test_sdpa_fwd_sm120_d512_fp8_paired_contract.py` | 68 passed (`unread_ldsm=0`, `unread_pair_lds=0`, `unfenced=0` on all 10 FP8/MXFP8 renderings; `4a0ff97` failed all 3 detectors) |
+| RTX 5070 Laptop GPU (SM120, 36 SMs) | as above | `pytest -v test/python/sdpa/frost/test_sdpa_fp8_v_tail_sync_sm120.py -k "512"` | 6 passed, 4 skipped (golden checks skipped: no golden for this runtime hash) |
+| RTX 5070 Laptop GPU (SM120, 36 SMs) | as above | `pytest -v test/python/sdpa/frost/test_sdpa_fwd_sm120_d512_fp8_paired_engine.py` | 15 passed (all 4 `warm_stress` cases: 3,000 warm and 3,000 poisoned launches at 36 CTAs = 1.00/SM, 3 refills/launch; unsafe control failed 200/200) |
+
+`compute-sanitizer` reported 0 errors on `synccheck` and `memcheck` (8 persistent cases) and 0 hazards on `racecheck`
+(4 persistent FP8 + 4 single-unit MXFP8); persistent MXFP8 `racecheck` kept the 16 pre-existing Write-Write hazards
+(8 errors, 8 warnings) with 0 Read-access, `sConsumed`, or `sX` hazards. Not covered: SM121, general batch invariance,
+and goldens (no golden record for this runtime hash); the shipped persistent grid is 1 CTA/SM, below the test ring
+control's 3 CTAs/SM geometry, so the static SASS checks are the primary Rule 11 proof.
+
 **Shared K/V tile (2026-12-24 PT).** Paged exact D576/V512 also compiles a tile that reads V from K's slot when V is
 K's first 512 columns under K's page table; the host picks it per call. `test_d576_paged_latent_cache_v_aliasing_k_and_fallback`
 (FP16 unsplit, BF16 split 3) matches the aliased binding, its replay and a copy of K's pool (the separate-V tile) bytewise,

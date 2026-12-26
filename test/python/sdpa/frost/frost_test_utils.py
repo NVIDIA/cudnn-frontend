@@ -737,7 +737,10 @@ def unread_matrix_loads(sass_lines) -> list:
         m = re.match(r"(LDSM\S*)\s+R(\d+),", ins)
         if not m:
             continue
-        pending = {int(m.group(2)) + k for k in range(4 if m.group(1).endswith(".4") else 2 if m.group(1).endswith(".2") else 1)}
+        ldsm_regs = 4 if m.group(1).endswith(".4") else 2 if m.group(1).endswith(".2") else 1
+        if "1616" in m.group(1):
+            ldsm_regs *= 2
+        pending = {int(m.group(2)) + k for k in range(ldsm_regs)}
         pred = re.search(r"U?P\d+", load_guard).group(0) if load_guard else None
         same_guard = load_guard
         reason = "end of text"
@@ -751,7 +754,11 @@ def unread_matrix_loads(sass_lines) -> list:
                 break
             ops = [o.strip() for o in rest.split(",")]
             nd = 0 if op.startswith(("ST", "RED", "ATOM")) else 1
-            widths = [4, 4, 2, 4] if op.startswith("HMMA.16816.F32") else [2, 4, 2, 2] if op.startswith("HMMA.16816.F16") else None
+            widths = (
+                [4, 4, 2, 4]
+                if op.startswith(("HMMA.16816.F32", "QMMA.16832"))
+                else [4, 4, 2, 4, 1, 1] if op.startswith("QMMA.SF.16832") else [2, 4, 2, 2] if op.startswith("HMMA.16816.F16") else None
+            )
             if widths is None:
                 wide = re.search(r"\.(64|128)\b", op)
                 widths = [{None: 1, "64": 2, "128": 4}[wide.group(1) if wide else None]] * len(ops)
