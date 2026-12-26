@@ -1450,3 +1450,48 @@ def test_DSA_indexer_forward_class_head_weight_contract(monkeypatch, weight_dtyp
             DSA.indexer_forward_wrapper(q, k, strided_w, ratio=1)
         with pytest.raises(NotImplementedError, match="stride"):
             DSA.indexer_forward_top_k_wrapper(q, k, strided_w, top_k=1, ratio=1)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("heads", [32, 64])
+@torch_fork_set_rng(seed=71)
+def test_sm100_indexer_forward_tmem_exit(heads, precision, monkeypatch, tmp_path):
+    """Score-only readers must join even when the last tile has no splits."""
+    import re
+
+    _require_sm100_indexer(precision)
+    from cudnn import DSA
+    from cudnn.deepseek_sparse_attention.indexer_forward import _interface as interface
+    from deepseek_sparse_attention.cutedsl import mxfp8_scale_reference as scale_utils
+
+    cache = {}
+    options = interface.compile_options
+    monkeypatch.setattr(interface, "_compile_cache", cache)
+    monkeypatch.setattr(interface, "compile_options", lambda: options(f'--keep-ptx --dump-dir="{tmp_path}"'))
+
+    # The scheduler visits the fully masked tile last. The other tile reads a
+    # single BF16 block or a single block-scaled split.
+    rows = 128 // heads
+    q, q_ref, qs = make_random_indexer_input(precision, (1, 2 * rows, heads, 128), device="cuda", seed=71)
+    k, k_ref, ks = make_random_indexer_input(precision, (1, 128, 1, 128), device="cuda", seed=72)
+    w = torch.randn((1, 2 * rows, heads), dtype=torch.bfloat16, device="cuda") * 0.1
+    offsets = torch.tensor([-rows], dtype=torch.int32, device="cuda")
+    scales = {}
+    if precision == "mxfp8":
+        scales = dict(q_scale=scale_utils.pack_q_scale_bshd(qs, qhead_per_kv_head=heads), k_scale=scale_utils.pack_k_scale_bshd(ks))
+    scores = DSA.indexer_forward_wrapper(q, k, w, ratio=1, q_causal_offsets=offsets, precision=precision, **scales)["scores"]
+    assert torch.isneginf(scores[:, :rows]).all()
+    check_ref_indexer_forward(q_ref, k_ref, w, scores, 1, q_causal_offsets=offsets, atol=1e-3, rtol=1e-3)
+
+    # Check the leader's notification against the barrier waited on by the
+    # deallocating warp. The earlier empty-slot arrivals protect reuse only.
+    (kernel,) = cache.values()
+    ptx = kernel.__ptx__.split(".visible .entry", 1)[1]
+    mma, free, _ = ptx.partition("tcgen05.dealloc")
+    assert free
+    address = re.findall(r"mbarrier\.try_wait[^;\[]*\[([^\]]+)\]", mma)[-1]
+    _, wait, tail = ptx.rpartition("tcgen05.wait::ld")
+    assert wait
+    notify = re.search(r"mbarrier\.arrive[^;\[]*\[" + re.escape(address) + r"\]", tail)
+    assert notify and re.search(r"\bbarrier(?:\.cta)?\.sync\s", tail[: notify.start()])

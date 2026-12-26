@@ -657,7 +657,9 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
                         num_n_blocks = self._dense_compute_n_blocks(m_block, seqlen.seqlen_q, seqlen.seqlen_k, q_causal_offset)
                         num_splits = cute.ceil_div(num_n_blocks, SPLIT)
                         handle_Q = Q_consumer.wait_and_advance()
-                        cute.copy(tiled_copy_s2t_qsfb, tCsQSFB_compact_s2t[(None, None, None, None, handle_Q.index)], tCtQSFB_compact_s2t)
+                        # With no split there is no MMA completion to retire a Q-scale copy.
+                        if num_splits > Int32(0):
+                            cute.copy(tiled_copy_s2t_qsfb, tCsQSFB_compact_s2t[(None, None, None, None, handle_Q.index)], tCtQSFB_compact_s2t)
                         split = Int32(0)
                         while split < num_splits:
                             pipeline_KV.consumer_wait(KV_mma_state)
@@ -827,6 +829,9 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
             work_tile = self._clc_work_tile(tile_sched, clc_response_ptr, clc_consumer_state)
             clc_pipeline.consumer_release(clc_consumer_state)
             clc_consumer_state.advance()
+        # There is no next accumulator reuse to wait for the last readers.
+        # Join all four warps before their leader lets MMA free the allocation.
+        named_barrier_sync(barrier_id=self.MATH_WG_BARRIER_BASE + wg, number_of_threads=self.WARPGROUP_SIZE)
         if tidx_wg == 0:
             cute.arch.mbarrier_arrive(tmem_dealloc_mbar_ptr)
 
@@ -990,7 +995,7 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
         if const_expr(self.compute_lse):
             # Reduce each owned token's online (max, sum) across the warpgroup's 128 key rows.
             warp = tidx_wg // self.WARP_SIZE
-            bar_id = 2 + wg  # named barriers: 0 = CTA sync, 1 = MMA/SF warps
+            bar_id = self.MATH_WG_BARRIER_BASE + wg
             inv_log2_e = Float32(1.0 / math.log2(math.e))
             for u in cutlass.range_constexpr(tpw):
                 wmax = cute.arch.warp_redux_sync(lmax[u], "fmax")

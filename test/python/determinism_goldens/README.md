@@ -11759,6 +11759,15 @@ cd test/python
 pytest -q -s deepseek_sparse_attention/cutedsl/test_DSA_indexer_compressed_sm90_determinism.py
 ```
 
+### SM100 score-only indexer exit
+
+`test_sm100_indexer_forward_tmem_exit` in `test_DSA_indexer_forward.py` exercises
+H32 and H64 with BF16 and MXFP8. All four cases passed on SM100 with CuTe DSL
+4.8.0. They compare visible scores with an independent reference, check that
+fully masked rows stay at negative infinity and inspect the synchronization
+between the last TMEM load wait and the deallocation signal. The BF16, MXFP8
+and NVFP4 forward replay suites also matched parent goldens on this runtime.
+
 ### SM100 IndexerForward regression (2026-11-09)
 
 The existing compressed IndexerForward + Top-K suite ran **96 passed, 0

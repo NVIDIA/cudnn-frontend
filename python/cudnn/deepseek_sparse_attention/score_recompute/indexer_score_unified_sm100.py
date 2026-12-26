@@ -108,6 +108,9 @@ class IndexerScoreSm100Base(ScoreKernelSm100):
     candidate buffer (``is_compressed_logits``), with an optional per-token LSE (``compute_lse``).
     """
 
+    # Barrier 0 is CTA-wide. Block-scaled kernels use 1 for the MMA and scale-factor warps.
+    MATH_WG_BARRIER_BASE = 2
+
     def __init__(
         self,
         *args,
@@ -696,6 +699,9 @@ class IndexerScoreUnifiedSm100(IndexerScoreSm100Base):
             work_tile = tile_sched.get_current_work()
             clc_pipeline.consumer_release(clc_consumer_state)
             clc_consumer_state.advance()
+        # There is no next accumulator reuse to wait for the last readers.
+        # Join all four warps before their leader lets MMA free the allocation.
+        named_barrier_sync(barrier_id=self.MATH_WG_BARRIER_BASE + wg, number_of_threads=self.WARPGROUP_SIZE)
         if tidx_wg == 0:
             cute.arch.mbarrier_arrive(tmem_dealloc_mbar_ptr)
 
@@ -848,7 +854,7 @@ class IndexerScoreUnifiedSm100(IndexerScoreSm100Base):
             blk0 = blk0 + NUM_ACC
         if const_expr(self.compute_lse):
             warp = tidx_wg // self.WARP_SIZE
-            bar_id = 2 + wg  # named barriers: 0 = CTA sync
+            bar_id = self.MATH_WG_BARRIER_BASE + wg
             inv_log2_e = Float32(1.0 / math.log2(math.e))
             for u in cutlass.range_constexpr(tpw):
                 wmax = cute.arch.warp_redux_sync(lmax[u], "fmax")
