@@ -23,13 +23,13 @@ _SR_ARCHS = ((10, 0), (10, 3), (10, 7))
 
 def _require_sm100(device: torch.device | None = None) -> tuple[int, int]:
     if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+        raise pytest.skip.Exception("CUDA required")
     try:
         from cudnn.quantize.nvfp4_training.fused_api import _check_fused_device_and_dsl
 
         return _check_fused_device_and_dsl(device or torch.device("cuda"), "NVFP4 fused training tests")
     except (ImportError, NotImplementedError, RuntimeError) as exc:
-        pytest.skip(str(exc))
+        raise pytest.skip.Exception(str(exc)) from None
 
 
 def _unswizzle_f8_128x4_u8(scale_swz: torch.Tensor, rows: int, groups: int) -> torch.Tensor:
@@ -731,6 +731,8 @@ def test_nvfp4_fused_ops_input_validation():
 
 
 def test_nvfp4_fused_ops_reject_stochastic_rounding_on_sm120(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
     from cudnn.quantize.nvfp4_training import fused_api
 
     x = torch.empty((16, 32), device="cuda")

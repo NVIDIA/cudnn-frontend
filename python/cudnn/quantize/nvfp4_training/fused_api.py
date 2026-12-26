@@ -497,12 +497,12 @@ def swiglu_nvfp4_quantize_forward(
             ``up`` to ``[-L, +L]`` before ``silu(gate) * up``.
         rht: Default enable flag for 16-point RHT (default ``False``); overridden per axis by
             ``rht_row`` / ``rht_col``.
+        rht_row: Optional override for row-wise RHT (defaults to ``rht``).
+        rht_col: Optional override for column-wise RHT (defaults to ``rht``).
         rht_sign_mask: 16-bit RHT sign mask (default ``0xB4D2``); canonicalized when RHT is off.
         return_colwise: Also emit transposed column-wise NVFP4 outputs (default ``False``).
         swizzle_scales: Emit SM100 ``F8_128x4`` padded/swizzled scales when ``True`` (default)
             or linear scales when ``False``.
-        rht_row: Optional override for row-wise RHT (defaults to ``rht``).
-        rht_col: Optional override for column-wise RHT (defaults to ``rht``).
         stream: Optional CUDA stream (``None`` uses the current PyTorch CUDA stream). Zero D2H
             sync and CUDA-Graph capturable once compiled.
 
