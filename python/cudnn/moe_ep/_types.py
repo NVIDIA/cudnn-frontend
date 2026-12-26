@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import operator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Tuple, Union
 
@@ -91,17 +91,32 @@ def _block_scaled_representation(
     return tuple(data_shape), tuple(scale_shape), data_dtype, scale_dtype
 
 
+def _logical_f8_scales(raw, rows, cols):
+    """Decode one F8_128x4 scale plane per expert, trimming padding."""
+    experts = raw.shape[0]
+    row_tiles, col_tiles = ceil_div(rows, 128), ceil_div(cols, 4)
+    logical = raw.reshape(experts, row_tiles, col_tiles, 32, 4, 4).permute(0, 1, 4, 3, 2, 5)
+    return logical.reshape(experts, row_tiles * 128, col_tiles * 4)[:, :rows, :cols]
+
+
 @dataclass(frozen=True)
 class BlockScaledTensor:
-    """Logical MXFP8, MXFP4 or NVFP4 tensor with per-block scales."""
+    """Logical MXFP8, MXFP4 or NVFP4 tensor with per-block scales.
+
+    Scales use logical order by default. For unpadded NVFP4 backward weights
+    with shape [E, N, K], ``scales_swizzled=True`` identifies F8_128x4 storage.
+    """
 
     data: torch.Tensor
     scale: torch.Tensor
     format: Union[MoeFormat, str]
     logical_shape: Tuple[int, ...]
     axis: int = -1
+    scales_swizzled: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.scales_swizzled, bool):
+            raise TypeError("scales_swizzled must be a bool")
         if not isinstance(self.data, torch.Tensor):
             raise ValueError(f"data must be a torch.Tensor, got {type(self.data).__name__}")
         if not isinstance(self.scale, torch.Tensor):
@@ -128,6 +143,10 @@ class BlockScaledTensor:
             logical_shape.append(dim)
         normalized_shape = tuple(logical_shape)
         axis = _normalize_axis(self.axis, len(normalized_shape))
+        if self.scales_swizzled and (
+            fmt is not MoeFormat.NVFP4 or len(normalized_shape) != 3 or axis != 2 or normalized_shape[1] % 128 or normalized_shape[2] % 64
+        ):
+            raise ValueError("scales_swizzled=True requires unpadded NVFP4 [E, N, K] weights with N % 128 == K % 64 == 0")
         (
             expected_data_shape,
             expected_scale_shape,
@@ -159,10 +178,13 @@ class BlockScaledTensor:
         return 16 if self.format is MoeFormat.NVFP4 else 32
 
     def dequantize(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
-        """Decode the logical, unswizzled block-scaled representation."""
+        """Decode the logical values, restoring F8_128x4 scales to row order when needed."""
 
         logical_extent = self.logical_shape[self.axis]
-        scale = self.scale.movedim(self.axis, -1).float()
+        scale = self.scale.movedim(self.axis, -1)
+        if self.scales_swizzled:
+            scale = _logical_f8_scales(scale, scale.shape[1], scale.shape[2])
+        scale = scale.float()
         expanded_scale = scale.repeat_interleave(
             self.block_size,
             dim=-1,
@@ -373,6 +395,8 @@ class MoeEpNvfp4ForwardWeights:
     def __post_init__(self):
         if not isinstance(self.fc1, BlockScaledTensor) or not isinstance(self.fc2, BlockScaledTensor):
             raise TypeError("fc1 and fc2 must be BlockScaledTensor instances")
+        if self.fc1.scales_swizzled or self.fc2.scales_swizzled:
+            raise ValueError("MoeEpNvfp4ForwardWeights requires logical scales")
         if self.fc1.format is not MoeFormat.NVFP4 or self.fc2.format is not MoeFormat.NVFP4:
             raise ValueError("MoeEpNvfp4ForwardWeights requires MoeFormat.NVFP4 matrices")
         if len(self.fc1.shape) != 3 or len(self.fc2.shape) != 3 or self.fc1.axis != 2 or self.fc2.axis != 2:
@@ -412,8 +436,7 @@ class MoeEpNvfp4ForwardWeights:
             if sf.is_neg():
                 raise ValueError("NVFP4 weight scale tensors must not be lazy-negative views")
             raw = sf.view(torch.uint8)[:, :sf_bytes]
-            logical = raw.reshape(experts, row_tiles, col_tiles, 32, 4, 4).permute(0, 1, 4, 3, 2, 5)
-            logical = logical.reshape(experts, row_tiles * 128, col_tiles * 4)[:, :rows, :cols]
+            logical = _logical_f8_scales(raw, rows, cols)
             data = data.view(torch.uint8)
             if gate_up:
 
@@ -431,6 +454,106 @@ class MoeEpNvfp4ForwardWeights:
             view.fc31_alpha,
             view.fc2_alpha,
         )
+
+    @classmethod
+    @torch.no_grad()
+    def from_master_2d(
+        cls,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        *,
+        input_norm: torch.Tensor | None = None,
+        fc1_norm_const: torch.Tensor | None = None,
+        w1_norm: float | None = None,
+        w2_norm: float | None = None,
+        fused_forward: bool = False,
+    ):
+        """Quantize BF16/FP16/FP32 CUDA master weights ``[E, 2I, H]`` and ``[E, H, I]`` with 2D 16x16 block scaling.
+
+        Requires C-contiguous, 16-byte-aligned CUDA tensors on one SM100-family GPU with
+        ``E > 0`` and ``H, I > 0`` divisible by 16 (or divisible by 128 when
+        ``fused_forward=True``). Returns ``(MoeEpNvfp4FusedForwardWeights,
+        MoeEpNvfp4BackwardWeights)`` when ``fused_forward=True``, or
+        ``(MoeEpNvfp4ForwardWeights, MoeEpNvfp4BackwardWeights)`` when
+        ``fused_forward=False``, whose ``W`` and ``W^T`` packs are bitwise
+        transpose-consistent. When ``fused_forward=True``, ``bw.scales_swizzled`` is
+        ``True`` and ``bw.w1_transpose.scale`` / ``bw.w2_transpose.scale`` are stored
+        directly in Blackwell F8_128x4 layout. Each transpose records the layout
+        so its ``dequantize()`` can restore logical scale order.
+        """
+        if (
+            not isinstance(w1, torch.Tensor)
+            or not isinstance(w2, torch.Tensor)
+            or w1.ndim != 3
+            or w2.ndim != 3
+            or w1.device.type != "cuda"
+            or w2.device != w1.device
+            or w1.shape[1] % 2 != 0
+            or w2.shape != (w1.shape[0], w1.shape[2], w1.shape[1] // 2)
+        ):
+            raise ValueError("expected master weights [E,2I,H] and [E,H,I] on one CUDA device")
+        e, two_i, h = w1.shape
+        i = two_i // 2
+        if min(e, i, h) < 1 or (fused_forward and (h % 128 or i % 128)) or (not fused_forward and (h % 16 or i % 16)):
+            raise ValueError("invalid TRT-native NVFP4 matrix or scale geometry" if fused_forward else "invalid NVFP4 master weight dimensions")
+        if input_norm is not None:
+            if not isinstance(input_norm, torch.Tensor) or input_norm.numel() != 1:
+                raise ValueError("input_norm must be a 1-element torch.Tensor")
+            if input_norm.is_neg():
+                raise ValueError("input_norm must not be a lazy-negative view")
+        if fc1_norm_const is not None:
+            if not isinstance(fc1_norm_const, torch.Tensor) or fc1_norm_const.numel() != e:
+                raise ValueError(f"fc1_norm_const must be a torch.Tensor with {e} elements")
+            if fc1_norm_const.is_neg():
+                raise ValueError("fc1_norm_const must not be a lazy-negative view")
+        w1_n_arg = None if w1_norm is None else positive_fp32(w1_norm, "w1_norm")
+        w2_n_arg = None if w2_norm is None else positive_fp32(w2_norm, "w2_norm")
+        dev = w1.device
+        from ._nvfp4_compat import require_nvfp4_cutedsl
+
+        require_nvfp4_cutedsl("NVFP4 master weight quantization", dev)
+        from cudnn.ops import nvfp4_weight_2d_quantize_forward
+
+        in_norm = torch.ones((1,), dtype=torch.float32, device=dev) if input_norm is None else input_norm.to(device=dev, dtype=torch.float32).reshape(1)
+        a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
+        enc1 = None if w1_n_arg is None else torch.tensor([w1_n_arg], dtype=torch.float32, device=dev)
+        enc2 = None if w2_n_arg is None else torch.tensor([w2_n_arg], dtype=torch.float32, device=dev)
+        w1 = w1.resolve_neg()
+        w2 = w2.resolve_neg()
+        if fused_forward:
+            swz_t = h % 128 == 0 and i % 128 == 0
+            q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=swz_t, gate_up_interleave=True)
+            q2 = nvfp4_weight_2d_quantize_forward(
+                w2, enc2, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=swz_t, gate_up_interleave=False
+            )
+        else:
+            swz_t = False
+            q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=True, swizzle_scales=False)
+            q2 = nvfp4_weight_2d_quantize_forward(w2, enc2, return_transpose=True, swizzle_scales=False)
+        w1_n = w1_n_arg if w1_n_arg is not None else q1["encode_scale"]
+        w2_n = w2_n_arg if w2_n_arg is not None else q2["encode_scale"]
+        fc31_alpha = (q1["decode_scale"] / in_norm).expand(e).contiguous().to(torch.float32)
+        fc2_alpha = (q2["decode_scale"] / a1_norm).to(torch.float32)
+
+        w1t_t = BlockScaledTensor(q1["transposed_packed_tensor"].view(torch.uint8), q1["transposed_scale_tensor"], MoeFormat.NVFP4, (e, h, 2 * i))
+        w2t_t = BlockScaledTensor(q2["transposed_packed_tensor"].view(torch.uint8), q2["transposed_scale_tensor"], MoeFormat.NVFP4, (e, i, h))
+        bw = MoeEpNvfp4BackwardWeights(w1t_t, w2t_t, w1_n, w2_n, scales_swizzled=swz_t)
+        if fused_forward:
+            fw_fused = MoeEpNvfp4FusedForwardWeights(
+                q1["packed_tensor"].view(torch.uint8),
+                q1["scale_tensor"].view(e, -1),
+                q2["packed_tensor"].view(torch.uint8),
+                q2["scale_tensor"].view(e, -1),
+                in_norm,
+                a1_norm,
+                fc31_alpha,
+                fc2_alpha,
+            )
+            return fw_fused, bw
+
+        fc1_t = BlockScaledTensor(q1["packed_tensor"].view(torch.uint8), q1["scale_tensor"], MoeFormat.NVFP4, (e, 2 * i, h))
+        fc2_t = BlockScaledTensor(q2["packed_tensor"].view(torch.uint8), q2["scale_tensor"], MoeFormat.NVFP4, (e, h, i))
+        return cls(fc1_t, fc2_t, in_norm, a1_norm, fc31_alpha, fc2_alpha), bw
 
 
 @dataclass(frozen=True)
@@ -586,6 +709,105 @@ class MoeEpNvfp4FusedForwardWeights:
 
 
 @dataclass(frozen=True)
+class MoeEpNvfp4BackwardWeights:
+    """Independent reduction-axis packs made from one version of the logical master weights.
+
+    When ``scales_swizzled=True`` (produced by ``from_master_2d(..., fused_forward=True)``
+    for 128-aligned ``H`` and ``I``), ``w1_transpose.scale`` and ``w2_transpose.scale``
+    hold Blackwell F8_128x4 bytes for zero-copy dgrad binding. The layout travels
+    with each transpose, including through autograd and standalone dequantization.
+    """
+
+    w1_transpose: BlockScaledTensor
+    w2_transpose: BlockScaledTensor
+    w1_norm: float | torch.Tensor
+    w2_norm: float | torch.Tensor
+    scales_swizzled: bool = False
+
+    def __post_init__(self):
+        if not isinstance(self.scales_swizzled, bool):
+            raise TypeError("scales_swizzled must be a bool")
+        if not isinstance(self.w1_transpose, BlockScaledTensor) or not isinstance(self.w2_transpose, BlockScaledTensor):
+            raise TypeError("w1_transpose and w2_transpose must be BlockScaledTensor instances")
+        if (
+            self.w1_transpose.format is not MoeFormat.NVFP4
+            or self.w2_transpose.format is not MoeFormat.NVFP4
+            or self.w1_transpose.axis != 2
+            or self.w2_transpose.axis != 2
+        ):
+            raise ValueError("NVFP4 backward weights must use MoeFormat.NVFP4 with K-axis (axis=2) packing")
+        dev = self.w1_transpose.device
+        if self.w2_transpose.device != dev:
+            raise ValueError("w1_transpose and w2_transpose must reside on the same device")
+        s1, s2 = self.w1_transpose.logical_shape, self.w2_transpose.logical_shape
+        if len(s1) != 3 or len(s2) != 3 or s1[2] % 2 != 0 or s2 != (s1[0], s1[2] // 2, s1[1]):
+            raise ValueError(f"expected transposed backward shapes [E,H,2I] and [E,I,H], got {s1} and {s2}")
+        if self.w1_transpose.scales_swizzled != self.w2_transpose.scales_swizzled or (self.w1_transpose.scales_swizzled and not self.scales_swizzled):
+            raise ValueError("scales_swizzled must agree across the backward weight pack")
+        if self.scales_swizzled and not self.w1_transpose.scales_swizzled:
+            # Existing callers specify layout on the pack. Tag both leaves without mutating the caller's objects.
+            object.__setattr__(self, "w1_transpose", replace(self.w1_transpose, scales_swizzled=True))
+            object.__setattr__(self, "w2_transpose", replace(self.w2_transpose, scales_swizzled=True))
+        if self.w1_transpose.scale.is_neg() or self.w2_transpose.scale.is_neg():
+            raise ValueError("NVFP4 backward weight scale tensors must not be lazy-negative views")
+        for name in ("w1_norm", "w2_norm"):
+            val = getattr(self, name)
+            if isinstance(val, torch.Tensor):
+                if val.dtype != torch.float32 or val.device != dev or val.numel() != 1:
+                    raise ValueError(f"{name} tensor must be a 1-element float32 tensor on {dev}")
+                if dev.type == "cuda":
+                    torch._assert_async((torch.isfinite(val) & (val > 0)).all(), f"{name} must contain a finite positive FP32 scale")
+                elif not bool((torch.isfinite(val) & (val > 0)).all()):
+                    raise ValueError(f"{name} must contain a finite positive FP32 scale")
+            else:
+                object.__setattr__(self, name, positive_fp32(val, name))
+
+    @classmethod
+    @torch.no_grad()
+    def from_master(cls, w1, w2, *, w1_norm=1.0, w2_norm=1.0):
+        """Pack floating CUDA master weights ``[E, 2I, H]`` and ``[E, H, I]`` into transposed NVFP4 backward weights.
+
+        Requires ``E > 0`` and ``H, I > 0`` divisible by 16 on one CUDA device, plus finite
+        positive FP32 ``w1_norm`` and ``w2_norm``.
+        """
+        from ._nvfp4 import MasterWeightPacker
+
+        if (
+            not isinstance(w1, torch.Tensor)
+            or not isinstance(w2, torch.Tensor)
+            or w1.ndim != 3
+            or w2.ndim != 3
+            or w1.device.type != "cuda"
+            or w2.device != w1.device
+            or w1.shape[1] % 2 != 0
+            or w2.shape != (w1.shape[0], w1.shape[2], w1.shape[1] // 2)
+        ):
+            raise ValueError("expected master weights [E,2I,H] and [E,H,I] on one CUDA device")
+        e, two_i, h = w1.shape
+        i = two_i // 2
+        if min(e, i, h) < 1 or not w1.is_floating_point() or not w2.is_floating_point() or two_i % 16 or h % 16:
+            raise ValueError("expected floating master weights with positive dimensions and reduction dims divisible by 16")
+
+        w1_norm, w2_norm = positive_fp32(w1_norm, "w1_norm"), positive_fp32(w2_norm, "w2_norm")
+
+        def transpose(weight, norm):
+            pack_tile = MasterWeightPacker(norm, weight.device)
+            values = weight.transpose(-1, -2)
+            experts, rows, k = values.shape
+            data = torch.empty((experts, rows, k // 2), dtype=torch.uint8, device=weight.device)
+            sf = torch.empty((experts, rows, k // 16), dtype=torch.float8_e4m3fn, device=weight.device)
+            for e_idx in range(experts):
+                for start in range(0, rows, 256):
+                    tile = slice(start, start + 256)
+                    payload, scale = pack_tile(values[e_idx, tile])
+                    data[e_idx, tile].copy_(payload)
+                    sf[e_idx, tile].copy_(scale)
+            return BlockScaledTensor(data, sf, MoeFormat.NVFP4, tuple(values.shape))
+
+        return cls(transpose(w1, w1_norm), transpose(w2, w2_norm), w1_norm, w2_norm)
+
+
+@dataclass(frozen=True)
 class MoeEpTrainingForwardOutputs:
     """Caller-owned forward destinations, including the instance's symmetric output buffer.
 
@@ -609,7 +831,15 @@ class MoeEpTrainingForwardOutputs:
 
 @dataclass(frozen=True)
 class MoeEpTrainingBackwardOutputs:
-    """Backward and WGrad destinations, including the instance's symmetric input gradient."""
+    """Caller-owned backward and WGrad destinations, including the symmetric input gradient.
+
+    For ``MoeFormat.NVFP4``, full deferred-WGrad execution supplies all fields (including
+    ``fc1_wgrad_a``, ``fc1_wgrad_sfa``, and optional ``wgrad_expert_offsets`` /
+    ``wgrad_valid_route_counts``). For inline WGrad (``training_backward(..., dw1=..., dw2=...)``),
+    callers may pass a minimal bundle supplying only ``grad_activation`` and ``dprob``
+    (leaving all WGrad operand fields ``None``) so inline WGrad writes directly into internal
+    grouped operands without allocating duplicate public WGrad buffers.
+    """
 
     grad_activation: torch.Tensor | None = None
     dprob: torch.Tensor | None = None
@@ -619,15 +849,26 @@ class MoeEpTrainingBackwardOutputs:
     fc2_sfa: torch.Tensor | None = None
     fc2_b: torch.Tensor | None = None
     fc2_sfb: torch.Tensor | None = None
+    fc1_wgrad_a: torch.Tensor | None = None
+    fc1_wgrad_sfa: torch.Tensor | None = None
+    wgrad_expert_offsets: torch.Tensor | None = None
+    wgrad_valid_route_counts: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
 class MoeEpTrainingWgradOperands:
     """Non-owning views over caller-owned fixed-capacity WGrad operands.
 
-    ``fc1_a`` and ``fc2_a`` are contiguous token-major activations with shapes
-    ``(T, H)`` and ``(T, I)``. Their corresponding token-major gradient
-    outputs are ``fc1_b=(T, 2I)`` and ``fc2_b=(T, H)``.
+    For MXFP8 training, ``fc1_a`` and ``fc2_a`` are contiguous token-major
+    activations with shapes ``(T, H)`` and ``(T, I)``, and ``fc1_b=(T, 2I)``
+    and ``fc2_b=(T, H)`` are the matching token-major gradients.
+
+    For NVFP4 training, each operand is stored as 256-route token-axis packed
+    tiles: ``fc1_a`` ``(tiles, H, 128)`` / ``fc1_sfa`` ``(tiles, H, 16)``,
+    ``fc1_b`` ``(tiles, 2I, 128)`` / ``fc1_sfb`` ``(tiles, 2I, 16)``,
+    ``fc2_a`` ``(tiles, I, 128)`` / ``fc2_sfa`` ``(tiles, I, 16)``, and
+    ``fc2_b`` ``(tiles, H, 128)`` / ``fc2_sfb`` ``(tiles, H, 16)``, together
+    with ``encoding_norms`` matching the prepared ``MoeEpDataPathConfig``.
 
     For expert ``e``, the physical segment starts at zero or
     ``expert_offsets[e - 1]`` and ends at ``expert_offsets[e]``.  The first
@@ -647,6 +888,7 @@ class MoeEpTrainingWgradOperands:
     fc2_sfb: torch.Tensor
     expert_offsets: torch.Tensor
     valid_route_counts: torch.Tensor
+    encoding_norms: tuple[float, float, float, float] | None = None
 
 
 class MoeEpWgradLayout(str, Enum):
@@ -669,8 +911,9 @@ class MoeEpTrainingWgradOutputs:
     ``(E_local, I, H)``. Each is either row-major in that shape
     (``MoeEpWgradLayout.GEMM_ROW_MAJOR``) or the transpose of a contiguous
     weight-oriented buffer, e.g. ``grad_w1.transpose(1, 2)`` for a contiguous
-    ``(E_local, 2I, H)`` gradient (``WEIGHT_ROW_MAJOR``). The dW1 columns
-    follow ``fc1_b``: gate and up interleaved in 32-column strips.
+    ``(E_local, 2I, H)`` gradient (``WEIGHT_ROW_MAJOR``). For MXFP8, the dW1
+    columns follow ``fc1_b`` with gate and up interleaved in 32-column strips;
+    for NVFP4, dW1 uses contiguous gate-then-up order (``[gate, up]`` along ``2I``).
     """
 
     fc1: torch.Tensor
@@ -717,6 +960,7 @@ __all__ = [
     "MoeEpNativeWeight",
     "MoeEpNativeWeightLayout",
     "MoeEpNativeWeightStorageMode",
+    "MoeEpNvfp4BackwardWeights",
     "MoeEpNvfp4ForwardWeights",
     "MoeEpNvfp4FusedForwardWeights",
     "MoeEpTrainingBackwardOutputs",

@@ -94,11 +94,19 @@ def parse_fused_forward_env_overrides(
     }
 
 
-def env_preflight_signature(env_cfg: dict[str, object] | None) -> tuple[object, ...] | None:
-    """Return a canonical 4-setting tuple for collective EP preflight comparison."""
+def env_preflight_signature(env_cfg: dict[str, object] | None) -> tuple[object, ...]:
+    """Validate the GEMM overlap margin on every rank, including unfused forward."""
+    # TileGemm reads this before the peer rendezvous. Parse it while a local error
+    # can still be reported to all peers through prepare_training entry preflight.
+    raw_margin = os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0")
+    try:
+        margin = int(raw_margin)
+    except ValueError as exc:
+        raise ValueError(f"invalid CUDNNFE_CLUSTER_OVERLAP_MARGIN={raw_margin!r}") from exc
     if env_cfg is None:
-        return None
+        return (margin,)
     return (
+        margin,
         env_cfg["gather_clusters"],
         env_cfg["combine_dedup"],
         env_cfg["hint_mode"],
