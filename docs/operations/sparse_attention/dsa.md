@@ -338,7 +338,7 @@ Backward pass for DeepSeek Sparse Attention. Expects the forward wrapper's
   - `attn_sink`: `(H,)` FP32
   - `topk_idxs`: `(total_S_q, topk_max)` INT32 (global)
   - `topk_length` (optional): `(total_S_q,)` INT32 — per-query valid count.
-    The H128 two-CTA backends (D512 and D576) clamp it to `[0, topk_max]`
+    The H128 D512 and H96/H128 D576 two-CTA backends clamp it to `[0, topk_max]`
     and ignore every slot after that prefix, including valid indices pointing
     to nonfinite KV rows; the other backends expect `topk_length <= topk_max`.
     Omitting this tensor uses all `topk_max` slots.
@@ -347,8 +347,9 @@ On Blackwell SM100/SM103, the public backward entry point automatically selects
 the tuned kernel from the device, dtype, and tensor shape. On SM100 (10, 0) and
 SM103 (10, 3) devices, BF16 H128 with `head_dim = head_dim_v = 512` and
 `topk_max ∈ {128, 512, 1024, 1152, 2048}` uses the two-CTA specialization.
-Contiguous BF16 H128 with `head_dim = 576`, `head_dim_v = 512`, and the same
-`topk_max` set uses the H128/D576 two-CTA specialization. H16 with
+Contiguous BF16 H96 and H128 with `head_dim = 576`, `head_dim_v = 512`, and
+the same `topk_max` set use the D576 two-CTA specialization. H96 also accepts
+`topk_max ∈ {2049, 2050, 2051}` on this path. H16 with
 `head_dim=576` uses the dedicated M128 sparse-row pipeline. FP16, other head
 counts and dimensions, and every other `topk_max` retain the existing
 generic/H16/H32 selection. Other compute capabilities, including SM107, do not
@@ -458,9 +459,8 @@ accumulates dKV either in private FP32 slots or in conflict-rank storage
 (below); ordered duplicate-index writers and stream ordering between waves give
 each update a fixed accumulation order, and fixed-order reductions produce
 `dKV` and `d_sink`. With either two-CTA layout, duplicate indices within a
-query row are inside the deterministic contract, as with the generic M64
-conflict-rank layouts (below) and unlike its shard and relay layouts and the
-SM90 deterministic path. The plan option `deterministic_dkv_mode` (below)
+query row are inside the deterministic contract. Generic M64 supports them
+with conflict-rank storage, and SM90 supports them without `cli_target`. The plan option `deterministic_dkv_mode` (below)
 picks the layout of H128 D512 and H96/H128 D576 two-CTA plans: under `'records'`
 (the default) the plan chooses between the two layouts from the shapes,
 `'shards'` keeps the private-plane layout for every shape, and `'chain'` is

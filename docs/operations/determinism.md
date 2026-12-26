@@ -1195,12 +1195,12 @@ for replay, batch-invariance, and stress-test results.
   a scheduling wave on a 148-SM part (no other part was asked); the kernel
   holds no state between thread blocks. No backward entry point exists.
 - DSA sparse attention backward and sparse indexer backward: set
-  `deterministic=True`. Sparse attention backward requires unique active
-  indices per query, except in SM90 plans without `cli_target` and in
-  SM100/SM103 plans that store dKV in conflict-rank storage, which accept
-  duplicate indices. These include BF16 H128 D512 and H96/H128 D576
-  two-CTA plans using conflict-rank records, and generic plans for which
-  `deterministic_dkv_mode` selects records or the chain relay.
+  `deterministic=True`. Sparse attention backward accepts duplicate active
+  indices per query on SM90 without `cli_target`. On SM100/SM103, BF16 H128
+  D512 and H96/H128 D576 two-CTA plans accept duplicates with either
+  conflict-rank storage or private planes. Generic M64 plans accept them
+  when the selected layout uses records or the chain relay. Other layouts
+  require unique active indices per query.
   With 32 heads on SM90, sparse indexer backward reproduces BF16 and FP32 dK
   for a fixed batch layout. Reordering query rows can change which dK plane
   accumulates each row. See the [Hopper replay tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#hopper-compact-h32-sparse-indexer-backward).

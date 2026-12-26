@@ -2125,20 +2125,22 @@ def test_DSA_sparse_attention_backward_h128_conflict_rank_long_kv(head_dim, topk
     )
 
 
-@pytest.mark.L1
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize(
-    "topk,s_kv",
+    "topk,s_kv,rounds,sort",
     [
-        pytest.param(128, 4096, id="k128"),
-        pytest.param(512, 4096, id="k512"),
-        pytest.param(2048, 4096, id="k2048"),
-        pytest.param(2051, 4096, id="k2051-unaligned"),
+        pytest.param(128, 4096, 1, False, marks=pytest.mark.L1, id="k128"),
+        pytest.param(512, 4096, 3, False, marks=pytest.mark.L1, id="k512"),
+        pytest.param(2048, 4096, 1, True, marks=pytest.mark.L1, id="k2048"),
+        pytest.param(2051, 4096, 1, True, marks=pytest.mark.L1, id="k2051-unaligned"),
+        pytest.param(1024, 131072, 1, True, marks=pytest.mark.L2, id="k1024-sort-limit"),
+        pytest.param(1024, 131073, 1, False, marks=pytest.mark.L2, id="k1024-no-sort"),
+        pytest.param(1024, 1048576, 3, False, marks=pytest.mark.L2, id="k1024-long-three-rounds"),
     ],
 )
 @torch_fork_set_rng(seed=20261110)
-def test_DSA_sparse_attention_backward_h96_d576_conflict_rank_deterministic(topk, s_kv):
+def test_DSA_sparse_attention_backward_h96_d576_conflict_rank_deterministic(topk, s_kv, rounds, sort):
     """Deterministic H96 D576 conflict-rank plans match reference, replay bitwise, and support unaligned top-k."""
     try:
         from cuda.bindings import driver as cuda
@@ -2148,8 +2150,10 @@ def test_DSA_sparse_attention_backward_h96_d576_conflict_rank_deterministic(topk
         return pytest.skip("Environment not supported: cudnn[cutedsl] or cuda-python not installed")
     _require_h128_two_cta()
 
-    s_q = 96
-    assert d576._rank_shard_rounds(s_kv, topk, True, 96) > 0
+    # Cross the first wave even for the long three-round plan (at most 224 queries).
+    s_q = 231 if s_kv == 1048576 else 96
+    assert d576._rank_shard_rounds(s_kv, topk, True, 96) == rounds
+    assert d576._rank_shard_sort(s_kv, topk, True, 96) == sort
     softmax_scale = 1.0 / math.sqrt(576)
     q = (torch.randn(s_q, 96, 576, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
     kv = (torch.randn(s_kv, 576, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
