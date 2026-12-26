@@ -10230,15 +10230,36 @@ H96 D576 two-CTA cases passed, including duplicate replay at Top-K 128
 and sorted replay at Top-K 1024. This run leaves SM90, SM100 and SM107
 unverified for this revision.
 
-The single-head-block D576 Top-K 512 schedule also passed two L1 records
-cases on the same B300 setup. H32 exercises shared KV rows across waves.
-H64 covers repeated and invalid indices with CUDA graph replay. Both
-check run-to-run equality and compare gradients with the reference.
+##### Compact D576 records and TMEM reuse
+
+On the same B300 setup, `4edfeae22` passed all three strict L0 checks for
+H64 Top-K 64 (dKV replay, neighbor isolation and batch invariance). At
+Top-K 512, both L1 records cases passed replay and numerical checks. H32
+shares KV rows across waves and H64 uses repeated and invalid indices
+with CUDA graph replay.
 
 ```sh
-python -m pytest deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
-    -m L1 -k 'sm100_records_bitwise_and_graph and k512' -q -rs --disable-warnings
+export CUTE_DSL_KEEP=ptx,cubin
+func=deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py
+CUTE_DSL_DUMP_DIR="$(mktemp -d)" python -m pytest "$suite::TestDSADeterministicDKV" \
+    -m L0 -k records-h64-d576-k64-bf16 -q -rs --disable-warnings
+for heads in 32 64; do
+    dump=$(mktemp -d)
+    CUTE_DSL_DUMP_DIR="$dump" python -m pytest "$func" -m L1 \
+        -k "sm100_records_bitwise_and_graph and h${heads}-d576-k512" -q -rs --disable-warnings
+    cuobjdump -sass "$dump"/*RankShard*.cubin > "$dump/out.sass"
+done
 ```
+
+In both multi-tile kernels the PTX places `tcgen05.wait::ld.sync.aligned`
+after the dKV tail load and before the sum of all 16 words. The sum
+feeds the participant count for `t2r_dKV4_done` through a zero mask
+supplied by the host. In both cubins, `LDTM.16dp256bit.x4` at `0xdee0`
+writes R4–R19. The adds at `0xdf00`–`0xdf70` read every register into
+the sum in R84. The mask and add of 288 precede both barrier 8 paths,
+`BAR.SYNC.DEFER_BLOCKING` at `0xdfe0` (H32) and `BAR.ARV` at `0xdff0`
+(H64). The MMA warp waits on barrier 8 before the next QK overwrites
+the slot. Top-K 64 has the same dependency but no next tile.
 
 #### H96 and H128 single-launch forward on SM107 (2026-12-16)
 
