@@ -413,8 +413,12 @@ def _run_causal_conv1d_bulk_backend(
     *,
     initial_state: Optional[Tensor] = None,
     output_final_state: bool = False,
+    forward_output: Optional[Tensor] = None,
 ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
-    """Run the current backend without exporting its lifecycle or result type."""
+    """Run the current backend without exporting its lifecycle or result type.
+
+    ``forward_output`` (differentiable stateless calls only) is the ``[B, T, D]`` output another implementation
+    computed; the backend then runs only the backward."""
 
     from cudnn.causal_conv1d_bulk_sm100.autograd import row_major_view
 
@@ -439,11 +443,13 @@ def _run_causal_conv1d_bulk_backend(
             bias=bias,
             initial_state=initial_state,
             output_final_state=output_final_state,
+            forward_output=forward_output,
         )
         if output_final_state:
             return result["output_tensor"], result["final_state_tensor"]
         return result
 
+    assert forward_output is None, "forward_output is only for differentiable calls"
     from cudnn.causal_conv1d_bulk_sm100.api import (
         causal_conv1d_bulk_fwd_wrapper_sm100 as _forward_backend,
     )
@@ -459,6 +465,24 @@ def _run_causal_conv1d_bulk_backend(
     if output_final_state:
         return result["output_tensor"], result["final_state_tensor"]
     return result["output_tensor"]
+
+
+def _run_causal_conv1d_stateless_bulk(x: Tensor, weight: Tensor, bias: Optional[Tensor], activation: str, cu_seqlens: Optional[Tensor]) -> Tensor:
+    """Run a stateless call on the native route; a differentiable one takes its forward from SE when SE admits it."""
+
+    route = _causal_conv1d_native_route(x, weight, bias)
+    forward_output = None
+    if route == "native-autograd":
+        forward_output = _se_forward_for_native_backward(x, weight, bias, activation, cu_seqlens)
+    output_btd = _run_causal_conv1d_bulk_backend(
+        x.transpose(1, 2),
+        weight,
+        bias,
+        cu_seqlens,
+        forward_output=None if forward_output is None else forward_output.transpose(1, 2),
+    )
+    _record_causal_conv1d_route(route if forward_output is None else "se-forward-native-backward")
+    return output_btd.transpose(1, 2)
 
 
 def _can_route_causal_conv1d_bulk(
@@ -571,6 +595,8 @@ def _validate_causal_conv1d_sequence_contract(
     initial_states: Optional[Tensor],
     return_final_states: bool,
     final_states_out: Optional[Tensor],
+    *,
+    defer_alias_check: bool = False,
 ) -> None:
     """Validate sequence and mathematical-state semantics only.
 
@@ -631,7 +657,7 @@ def _validate_causal_conv1d_sequence_contract(
             raise TypeError(f"{name} dtype must match x dtype {x.dtype}, got {state.dtype}")
         if state is not None and state.device != x.device:
             raise ValueError(f"{name} device must match x device {x.device}, got {state.device}")
-    if final_states_out is not None:
+    if final_states_out is not None and not defer_alias_check:
         # The final state is written after the forward, and autograd saves the
         # inputs for backward, so an aliased output would corrupt them.
         for name, tensor in (
@@ -737,6 +763,181 @@ def _run_causal_conv1d_sequence_backend(
     return output, public_final_state
 
 
+def _causal_conv1d_requires_grad(*tensors: Optional[Tensor]) -> bool:
+    return torch.is_grad_enabled() and any(tensor is not None and tensor.requires_grad for tensor in tensors)
+
+
+def _se_packed_operands(x: Tensor, cu_seqlens: Optional[Tensor]) -> Optional[Tuple[Tensor, Tensor]]:
+    """Express a call as packed SE operands without copying, or return None.
+
+    A dense channel-last batch is ``B`` sequences of ``T`` tokens laid end to end.
+    """
+
+    if cu_seqlens is not None:
+        return x, cu_seqlens
+    batch, channels, tokens = x.shape
+    if tokens == 0:
+        return None  # zero offset step; native owns the empty contract
+    x_btd = x.transpose(1, 2)
+    if not x_btd.is_contiguous():
+        return None
+    packed = x_btd.reshape(1, batch * tokens, channels).transpose(1, 2)
+    offsets = torch.arange(0, (batch + 1) * tokens, tokens, device=x.device, dtype=torch.int32)
+    return packed, offsets
+
+
+def _se_admits(
+    packed_x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor],
+    cu_seqlens: Tensor,
+    initial_states: Optional[Tensor],
+    activation: str,
+    return_final_states: bool,
+) -> bool:
+    """SE's own validator decides admission; a decline keeps the call on native."""
+
+    if initial_states is not None and initial_states.ndim != 3:
+        return False  # the public validator names the malformed state
+    if packed_x.shape[-1] == 0:
+        return False  # native owns the empty-pack contract, so inference and training raise alike
+    try:
+        from cudnn.causal_conv1d_se.packed import _validate
+
+        _validate(
+            packed_x[0].transpose(0, 1),
+            weight,
+            cu_seqlens,
+            bias,
+            None if initial_states is None else initial_states.transpose(1, 2),
+            activation == "silu",
+            bool(return_final_states),
+        )
+    except (ImportError, NotImplementedError, ValueError, TypeError):
+        return False
+    return True
+
+
+def _native_declines_training(
+    x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor],
+    cu_seqlens: Optional[Tensor],
+    stateful: bool,
+    activation: str,
+) -> bool:
+    """Whether the native auto route would refuse this differentiable call."""
+
+    if _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, activation):
+        # The native backward reduces dbias with FP32 atomics.
+        return bias is not None and torch.are_deterministic_algorithms_enabled()
+    if stateful or cu_seqlens is not None:
+        return True
+    return x.dtype == torch.bfloat16 and weight.dtype == torch.float32
+
+
+def _try_causal_conv1d_se_dense(x: Tensor, weight: Tensor, bias: Optional[Tensor], activation: str):
+    """Run a stateless dense ``auto`` call on dense SE when SE admits it; return None to keep it on another route."""
+
+    if not x.is_cuda or x.ndim != 3 or weight.ndim != 2 or x.shape[1] != weight.shape[0]:
+        return None
+    try:
+        from cudnn.causal_conv1d_se import dense
+        from cudnn.causal_conv1d_se.runtime import QUALIFIED_CAPABILITIES
+    except ImportError:
+        return None
+    # Checked here because under torch.compile the kernel's own device check runs only at execution.
+    qualified = dense.DENSE_CAPABILITIES if dense._tuned(x, weight, bias, activation) else QUALIFIED_CAPABILITIES
+    capability = torch.cuda.get_device_capability(x.device)
+    if capability not in qualified:
+        return None
+    from cudnn._causal_conv1d_arch import cutedsl_target_requirement_error
+
+    if cutedsl_target_requirement_error(capability) is not None:
+        return None
+    # SE's adapters do not check operand shapes; a malformed bias must not reach the kernels.
+    _validate_causal_conv1d_sequence_contract(x, weight, bias, None, None, None, False, None)
+    try:
+        result = dense.dense_causal_conv1d(x, weight, bias, activation)
+    except (ImportError, NotImplementedError, ValueError, TypeError):
+        return None
+    _record_causal_conv1d_route("se")
+    return result
+
+
+def _try_causal_conv1d_se(
+    x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor],
+    activation: str,
+    cu_seqlens: Optional[Tensor],
+    initial_states: Optional[Tensor],
+    return_final_states: bool,
+    final_states_out: Optional[Tensor],
+):
+    """Run an ``auto`` call on SE when SE admits it; return None to keep it on native."""
+
+    if x.ndim != 3 or weight.ndim != 2 or (cu_seqlens is not None and x.shape[0] != 1):
+        return None
+    packed = _se_packed_operands(x, cu_seqlens)
+    if packed is None:
+        return None
+    packed_x, packed_cu_seqlens = packed
+    if not _se_admits(packed_x, weight, bias, packed_cu_seqlens, initial_states, activation, return_final_states):
+        return None
+    _validate_causal_conv1d_sequence_contract(
+        x,
+        weight,
+        bias,
+        None,
+        cu_seqlens,
+        initial_states,
+        return_final_states,
+        final_states_out,
+        defer_alias_check=torch.compiler.is_compiling(),
+    )
+    from cudnn.causal_conv1d_se.api import causal_conv1d as se_causal_conv1d
+
+    result = se_causal_conv1d(packed_x, weight, bias, activation, packed_cu_seqlens, initial_states, return_final_states, final_states_out)
+    if cu_seqlens is None:
+        batch, channels, tokens = x.shape
+        output = result[0] if return_final_states else result
+        output = output.transpose(1, 2).reshape(batch, tokens, channels).transpose(1, 2)
+        result = (output, result[1]) if return_final_states else output
+    _record_causal_conv1d_route("se")
+    return result
+
+
+def _native_streams_backward(x: Tensor, weight: Tensor, bias: Optional[Tensor], activation: str) -> bool:
+    """Whether a dense stateless differentiable call would get native's single-sequence streaming backward.
+
+    That schedule outruns the dense SE backward, so such a call keeps native's backward with SE's forward.
+    """
+
+    if not _can_route_causal_conv1d_bulk(x, weight, bias, None, activation):
+        return False
+    from cudnn.causal_conv1d_bulk_sm100.backward import streams_single_sequence
+
+    batch, channels, tokens = x.shape
+    return streams_single_sequence(packed=False, batch_size=batch, sequence_length=tokens, n_channels=channels, has_bias=bias is not None, has_state=False)
+
+
+def _se_forward_for_native_backward(x: Tensor, weight: Tensor, bias: Optional[Tensor], activation: str, cu_seqlens: Optional[Tensor]):
+    """SE's output for a stateless call whose backward native runs, or None when SE declines.
+
+    Native's backward recomputes the pre-activation from ``x``, ``weight`` and ``bias`` and never reads the output,
+    so its gradients are the same bits as with native's own forward."""
+
+    operands = [None if t is None else t.detach() for t in (x, weight, bias)]
+    with torch.no_grad():
+        output = None
+        if cu_seqlens is None:
+            output = _try_causal_conv1d_se_dense(*operands, activation)
+        if output is None:
+            output = _try_causal_conv1d_se(*operands, activation, cu_seqlens, None, False, None)
+    return output
+
+
 def causal_conv1d(
     x: Tensor,
     weight: Tensor,
@@ -769,6 +970,24 @@ def causal_conv1d(
     modes fail explicitly without changing the public state shape to match a
     backend cache convention.
 
+    ``backend="auto"`` runs a dense call without history on dense SE whenever
+    SE admits it, for inference and training; deterministic training stays on
+    the other routes, because the dense SE backward reduces parameter gradients
+    with atomics. Other calls run inference on SE whenever SE admits them:
+    packed calls, and dense calls with history whose storage is channel-last
+    (viewed as packed without a copy). Their differentiable calls keep the
+    native backward and use SE only where the native route declines; without
+    history, their forward runs on SE when SE admits it, since the native
+    backward never reads the output. Anything SE does not admit runs on the
+    native route.
+
+    ``backend="se"`` selects the CuTe DSL SE implementation. Packed calls
+    support matching FP16/BF16/FP32 parameters, widths 2 through 8, identity or
+    SiLU, and optional initial/final history. Dense calls support matching
+    FP16/BF16/FP32/FP64 parameters, identity or SiLU, and widths 2 through 128
+    with channel-last storage or 2 through 256 otherwise. See the API guide for
+    the admitted GPUs and the SM103 persistent backward schedule.
+
     ``backend="cake"`` opts into deterministic Cake training kernels on
     SM100a/SM103a/SM107a with CUDA 13.4+. This route requires native channel-last
     BF16 storage, width four, SiLU, channels divisible by eight, FP32 or BF16
@@ -781,12 +1000,31 @@ def causal_conv1d(
     under ``warn_only=True``) because dbias accumulates with FP32 atomics.
     """
 
-    if backend not in ("auto", "cake"):
-        raise ValueError("backend must be 'auto' or 'cake'")
+    if backend not in ("auto", "cake", "se"):
+        raise ValueError("backend must be 'auto', 'cake', or 'se'")
     _reset_causal_conv1d_last_route()
     normalized_activation = _normalize_causal_conv1d_activation(activation)
     if seq_idx is not None and cu_seqlens is not None:
         raise ValueError("seq_idx and cu_seqlens are mutually exclusive")
+    if backend == "se":
+        _validate_causal_conv1d_sequence_contract(
+            x,
+            weight,
+            bias,
+            seq_idx,
+            cu_seqlens,
+            initial_states,
+            return_final_states,
+            final_states_out,
+            defer_alias_check=torch.compiler.is_compiling(),
+        )
+        if seq_idx is not None:
+            raise NotImplementedError("SE causal_conv1d does not implement seq_idx")
+        from cudnn.causal_conv1d_se.api import causal_conv1d as se_causal_conv1d
+
+        result = se_causal_conv1d(x, weight, bias, normalized_activation, cu_seqlens, initial_states, return_final_states, final_states_out)
+        _record_causal_conv1d_route("se")
+        return result
     if backend == "cake":
         _validate_causal_conv1d_sequence_contract(x, weight, bias, seq_idx, cu_seqlens, initial_states, return_final_states, final_states_out)
         if normalized_activation != "silu" or seq_idx is not None or initial_states is not None or return_final_states or final_states_out is not None:
@@ -796,6 +1034,30 @@ def causal_conv1d(
         output = cake_causal_conv1d(x, weight, bias, cu_seqlens)
         _record_causal_conv1d_route("cake")
         return output
+    operands_are_tensors = isinstance(x, Tensor) and isinstance(weight, Tensor)
+    operands_are_tensors = operands_are_tensors and all(t is None or isinstance(t, Tensor) for t in (bias, cu_seqlens, initial_states, final_states_out))
+    if seq_idx is None and operands_are_tensors:
+        stateful = initial_states is not None or return_final_states or final_states_out is not None
+        training = _causal_conv1d_requires_grad(x, weight, bias, initial_states)
+        # The dense SE tiled backward reduces parameter gradients with atomics.
+        dense_se_trains = not (training and torch.are_deterministic_algorithms_enabled())
+        if cu_seqlens is None and not stateful and dense_se_trains and not (training and _native_streams_backward(x, weight, bias, normalized_activation)):
+            result = _try_causal_conv1d_se_dense(x, weight, bias, normalized_activation)
+            if result is not None:
+                return result
+        if not training or _native_declines_training(x, weight, bias, cu_seqlens, stateful, normalized_activation):
+            result = _try_causal_conv1d_se(
+                x,
+                weight,
+                bias,
+                normalized_activation,
+                cu_seqlens,
+                initial_states,
+                return_final_states,
+                final_states_out,
+            )
+            if result is not None:
+                return result
     state_or_seq_idx_call = seq_idx is not None or initial_states is not None or return_final_states or final_states_out is not None
     if state_or_seq_idx_call:
         _validate_causal_conv1d_sequence_contract(
@@ -839,16 +1101,10 @@ def causal_conv1d(
         )
         if not _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, normalized_activation):
             raise NotImplementedError("the current backend cannot execute this cu_seqlens-packed causal_conv1d call")
-        x_btd = x.transpose(1, 2)
-        output = _run_causal_conv1d_bulk_backend(x_btd, weight, bias, cu_seqlens).transpose(1, 2)
-        _record_causal_conv1d_route(_causal_conv1d_native_route(x, weight, bias))
-        return output
+        return _run_causal_conv1d_stateless_bulk(x, weight, bias, normalized_activation, cu_seqlens)
 
     if _can_route_causal_conv1d_bulk(x, weight, bias, None, normalized_activation):
-        output_btd = _run_causal_conv1d_bulk_backend(x.transpose(1, 2), weight, bias, None)
-        output = output_btd.transpose(1, 2)
-        _record_causal_conv1d_route(_causal_conv1d_native_route(x, weight, bias))
-        return output
+        return _run_causal_conv1d_stateless_bulk(x, weight, bias, normalized_activation, None)
 
     if x.dtype == torch.bfloat16 and weight.dtype == torch.float32:
         raise NotImplementedError("BF16 activation with FP32 weight requires the native channel-last " "width-four SiLU route")
@@ -1326,6 +1582,8 @@ def b2b_causal_conv1d(
     weights_proj: Tensor,
     weights_mixer: Tensor,
     skip_bias: Tensor,
+    *,
+    backend: str = "auto",
 ) -> Tensor:
     r"""Fused back-to-back causal conv1d: projection conv, gating, mixer conv, and post-gating.
 
@@ -1347,10 +1605,18 @@ def b2b_causal_conv1d(
         weights_mixer (torch.Tensor): Mixer filter ``(dim, kernel_size_mixer)``.
             ``kernel_size_mixer`` must be between 2 and 256, inclusive.
         skip_bias (torch.Tensor): Skip-connection bias ``(dim,)``.
+        backend (str): ``"auto"`` (default) runs the cuDNN library kernel;
+            ``"se"`` runs the CuTe DSL SE kernel.
 
     Returns:
         torch.Tensor: ``y_gated`` of shape ``(batch, dim, seq_len)`` — the
         post-gated final output of the fused Hyena-SE block.
     """
+    if backend not in ("auto", "se"):
+        raise ValueError("backend must be 'auto' or 'se'")
+    if backend == "se":
+        from cudnn.causal_conv1d_se.b2b import b2b_causal_conv1d as se_b2b_causal_conv1d
+
+        return se_b2b_causal_conv1d(x, weights_proj, weights_mixer, skip_bias)
     _, y_gated = torch.ops.cudnn.b2b_causal_conv1d_fwd_primitive(x, weights_proj, weights_mixer, skip_bias)
     return y_gated

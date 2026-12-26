@@ -14,7 +14,7 @@ from causal_conv1d_reference import causal_conv1d_bulk_reference
 from determinism_utils import assert_bitwise, assert_golden, assert_replays
 
 
-def _require_native_route():
+def _require_native_route(monkeypatch):
     try:
         from cudnn._causal_conv1d_arch import is_functional_arch
         from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
@@ -27,6 +27,11 @@ def _require_native_route():
         capability = torch.cuda.get_device_capability()
         if not is_functional_arch(capability):
             pytest.skip(f"unsupported compute capability {capability}")
+    # These cases cover the native kernels; ``auto`` would send inference to SE.
+    import importlib
+
+    semantic = importlib.import_module("cudnn.ops.causal_conv1d")
+    monkeypatch.setattr(semantic, "_se_admits", lambda *args, **kwargs: False)
 
 
 pytestmark = [
@@ -143,8 +148,8 @@ def _repack(operands, lengths, order, *, negate_neighbors=False, target=None):
 
 @pytest.mark.parametrize("backward", [False, True], ids=["fprop-bf16", "bprop-bf16"])
 @pytest.mark.parametrize("channels", [264, 257], ids=["D264", "D257-tail"])
-def test_packed_zero_length_replay_and_batch_invariance(backward, channels):
-    _require_native_route()
+def test_packed_zero_length_replay_and_batch_invariance(backward, channels, monkeypatch):
+    _require_native_route(monkeypatch)
     operands = _operands(_LENGTHS, channels)
     before = {name: tensor.clone() for name, tensor in operands.items()}
 
@@ -171,8 +176,8 @@ def test_packed_zero_length_replay_and_batch_invariance(backward, channels):
 
 
 @pytest.mark.parametrize("backward", [False, True], ids=["fprop-bf16", "bprop-bf16"])
-def test_packed_zero_length_golden(backward):
-    _require_native_route()
+def test_packed_zero_length_golden(backward, monkeypatch):
+    _require_native_route(monkeypatch)
     lengths = (0, 3, 0, 2)
     operands = _operands(lengths, 16, seed=7)
     actual = assert_replays(lambda: _run(operands, lengths, backward=backward))
