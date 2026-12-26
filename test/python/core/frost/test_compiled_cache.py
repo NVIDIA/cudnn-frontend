@@ -248,6 +248,50 @@ def test_constexpr_dataclasses_do_not_change_the_reloaded_runtime_abi():
 
 
 @pytest.mark.cpu_only_test
+@pytest.mark.parametrize("declared, x, y", [(7, 7, 3), (7, 7, 9), (7, 9, 3), ((3, 5), (3, 5), 3)])
+def test_export_requires_the_wrappers_actual_defaults(declared, x, y):
+    import inspect
+    from types import SimpleNamespace
+
+    from cutlass.base_dsl.jit_executor import ExecutionArgs
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
+
+    def host(x=declared, *, y=3):
+        pass
+
+    wrapper = make_kwargs_wrapper(lambda *a: a, ["x"], (x,), ["y"], {"y": y})
+    compiled = SimpleNamespace(execution_args=ExecutionArgs(inspect.signature(host), "host"), _kwargs_wrapper=wrapper)
+    spec = cc._wrapper_spec_of(compiled, (), {})
+    assert wrapper() == (x, y)
+    if (x, y) == (7, 3):
+        assert cc._rebuild_wrapper(lambda *a: a, spec)() == wrapper()
+    else:
+        assert spec is None  # Mismatched defaults or a tuple that JSON would turn into a list.
+
+
+@pytest.mark.cpu_only_test
+def test_runtime_dataclass_conversion_is_not_exported():
+    import inspect
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    from cutlass.base_dsl.jit_executor import ExecutionArgs
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
+
+    @dataclass
+    class Config:
+        tile: int = 64
+
+    def host(config=None):
+        pass
+
+    wrapper = make_kwargs_wrapper(lambda cfg: cfg, ["config"], (None,), map_dataclass_to_tuple=["config"])
+    assert wrapper(Config()) == (64,)
+    compiled = SimpleNamespace(execution_args=ExecutionArgs(inspect.signature(host), "host"), _kwargs_wrapper=wrapper)
+    assert cc._wrapper_spec_of(compiled, (), {}) is None
+
+
+@pytest.mark.cpu_only_test
 def test_template_key_joins_the_digest_with_plain_arguments_only():
     g = {"FROST_SOURCE_DIGEST": "abc123"}
     key = cc.template_key(g, {"b": 2, "qh": 8, "lse_stride": (1, 2, 3), "flag": True, "opt": None}, "compile")
