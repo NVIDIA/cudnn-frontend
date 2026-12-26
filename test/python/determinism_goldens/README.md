@@ -21,6 +21,35 @@ Not covered on this revision: SM100 (B200) and SM107 (Rubin) re-execution for th
 golden-file matching on a CI runtime with pre-recorded SM103 goldens (existing KDA/GDN-2 goldens are BF16-only and BF16
 codegen is unchanged).
 
+### Oblivious uniform initialization (2026-12-19)
+
+From `test/python`, run `python -m pytest -m L0 oblivious_uniform/cutedsl/test_oblivious_uniform.py`.
+`cudnn.utils.oblivious_uniform` mutates a tensor in place and has no backward
+operation or batch axis. A shard identifies its first
+logical element by `offset`. The suite compares bytes across eight executions
+with fresh buffers and concurrent GPU work, reshapes, grid sizes, shard
+boundaries and shifted storage. It also checks signed-zero cache order, FP64 subnormal
+results, rounding at an FP16 midpoint and agreement with the CPU reference
+for FP16, BF16, FP32 and FP64. The offset test crosses the high-word carry
+of the Philox group counter.
+
+The small golden case pins 37 elements per dtype for `sharded.weight`,
+seed 123, offset 5 and bounds [-1, 1). It checks eight replays and CPU
+reference bytes before comparing the SHA-256 from `tensor_record` with
+the digest in the test. This hardware-independent contract uses one
+digest per dtype across runtimes. Reversing the parameter hash byte order
+in a test copy caused all four golden checks to fail on both GPUs while
+replay and the shared reference still agreed.
+
+For a separate cross-device check, 132,113 elements starting one element
+into the output buffer at logical offset `2**34 + 3` matched the CPU
+reference byte for byte on both GPUs with grid sizes 1, 127 and 1024.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| SM100 | PyTorch 2.11.0+cu130, cuDNN 9.19.0, CuTe DSL 4.8.0 | 167 passed |
+| B300 (SM103) | PyTorch 2.12.1+cu130, cuDNN 9.20.0, CuTe DSL 4.8.0 | 167 passed |
+
 ### SM100 paged D128 swap-AB: whole non-dividing GQA groups (2026-12-23 PT)
 
 Paged half D128 decode whose packed rows fit the swap-AB tile's live columns (S_q x G <= 8) now packs a group that
