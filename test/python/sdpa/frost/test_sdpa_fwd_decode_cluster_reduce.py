@@ -653,7 +653,7 @@ def _paged_fused_fixture(stats):
     path = Path(prep.__file__).parent / "kernels/sm100/d256_f16_swap_ab/kernel.py"
     host = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "_host")
     values = dict(zip(spec.order, spec.template))
-    spec.order = [arg.arg for arg in host.args.args if "Constexpr" not in ast.unparse(arg.annotation)]
+    spec.order = [arg.arg for arg in host.args.args if arg.annotation is None or "Constexpr" not in ast.unparse(arg.annotation)]
     # The low-bit side-scale slots sit between the final O / Stats and the stream; a half plan binds them as None.
     tail = ["final_o_ptr", "final_lse_ptr", "final_o_strides", "final_lse_strides", "sf_k_ptr", "sf_v_ptr", "sf_k_strides", "sf_v_strides", "stream"]
     assert spec.order[-len(tail) :] == tail
