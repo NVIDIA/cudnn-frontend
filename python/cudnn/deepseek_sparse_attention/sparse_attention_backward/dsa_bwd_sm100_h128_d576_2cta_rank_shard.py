@@ -188,7 +188,7 @@ RANK_SETUP_NARROW_MIN_CTAS = RANK_TUNED_SM_COUNT // 2
 RANK_SETUP_WIDE_TOPK = 512
 RANK_SETUP_WIDE_MIN_BLOCKS = 4
 RANK_SETUP_WIDE_CTAS = RANK_SETUP_WIDE_MIN_BLOCKS * RANK_TUNED_SM_COUNT
-# From this top-k width on, the wide launch always keeps its tail-only CTAs.
+# From this width on, only unsorted single-round plans with at least two dense planes skip the tail-only CTAs.
 RANK_SETUP_TAIL_TOPK = 2048
 RANK_SETUP_THREADS = 256
 # Long-chain segment sums: four FP32 values per lane and warp.

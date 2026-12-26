@@ -1143,8 +1143,8 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         """Whether the first two dKV ring generations (round-0 dO^T, heads 0-63) stay in TMEM.
 
         The idle second score stage's 32 columns hold them as a K-major TMEM A
-        operand, written once per query by the math warps, so each tile refills
-        the ring 14 times instead of 16 (same MMAs and accumulation order).
+        operand, written once per query by the math warps. This saves two ring
+        refills per tile and preserves the MMAs and accumulation order.
         Two-tile top-k 128 queries keep the full ring.
         """
         return bool(self.deterministic) and bool(self.rank_shard) and self.SCORE_DONE_STAGES == 1 and self.max_topk != 128
