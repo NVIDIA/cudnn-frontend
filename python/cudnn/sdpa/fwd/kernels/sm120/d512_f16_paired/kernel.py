@@ -101,6 +101,7 @@ from cudnn.frost.tile_dsl.scheduler import (
     lpt_tile_coords,
     lpt_l2_tile_coords,
 )
+from cudnn.frost.tile_dsl.consume import consumed_zero, release_zero
 from cudnn.frost.tile_dsl.mma import mma_m16n8k16_f32
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor
 from cudnn.sdpa.fwd.kernels.thd_helpers import (
@@ -1020,27 +1021,16 @@ class SM120FusedMultiHeadAttentionForward:
                 )
 
     @cute.jit
-    def exchange_partial_s(
+    def publish_partial_s(
         self,
         basic_params: SimpleNamespace,
         s_regs: cutlass.Array,
     ) -> None:
-        """Sum the two head-dim halves of ``S`` across the warps of a Q slab.
-
-        Each warp publishes its partial scores in its own ``sX`` slots
-        (``[warp][k_frag][lane][4]``, one 16-byte store per fragment), meets its
-        partner on the slab's named barrier, and adds the partner's slots in
-        place. The buffer is single-buffered. Both loaders need an explicit
-        pair barrier after the generic shared reads: a K/V copy's completion
-        does not complete the partner warp's reads of these score slots.
-
-        :param basic_params: Lane mapping, warp-pair indices, and ``sX``.
-        :param s_regs: This warp's partial QK scores; the full scores on return.
-        """
+        """Store this warp's partial scores in its own ``sX`` slots (``[warp][k_frag][lane][4]``, one 16-byte store per
+        fragment). The stores read every QK result, so a release behind them follows every ``ldmatrix`` of the K stage."""
         # sX is Int32 storage shared with the Q staging; the fp32 partials
         # travel as bit patterns (16-byte stores / loads with a vector bitcast).
         own_base = basic_params.sX.data_ptr() + (basic_params.compute_warp_idx * self.qk_k_frags * 32 + basic_params.lane) * 4
-        partner_base = basic_params.sX.data_ptr() + (basic_params.partner_warp_idx * self.qk_k_frags * 32 + basic_params.lane) * 4
         for k_frag in cutlass.range_constexpr(self.qk_k_frags):
             s_off = k_frag * 4
             (own_base + k_frag * 32 * 4).store(
@@ -1049,6 +1039,23 @@ class SM120FusedMultiHeadAttentionForward:
                 ),
                 alignment=16,
             )
+
+    @cute.jit
+    def combine_partial_s(
+        self,
+        basic_params: SimpleNamespace,
+        s_regs: cutlass.Array,
+    ) -> None:
+        """Sum the two head-dim halves of ``S`` across the warps of a Q slab, after :meth:`publish_partial_s`.
+
+        Meets the partner on the slab's named barrier and adds the partner's slots in place. The buffer is
+        single-buffered. Both loaders need an explicit pair barrier after the generic shared reads: a K/V copy's
+        completion does not complete the partner warp's reads of these score slots.
+
+        :param basic_params: Lane mapping, warp-pair indices, and ``sX``.
+        :param s_regs: This warp's partial QK scores; the full scores on return.
+        """
+        partner_base = basic_params.sX.data_ptr() + (basic_params.partner_warp_idx * self.qk_k_frags * 32 + basic_params.lane) * 4
         prims.barrier_cta_sync(self.bar_pair_base + basic_params.slab, thread_count=self.HEAD_SPLIT * cute.arch.WARP_SIZE)
         for k_frag in cutlass.range_constexpr(self.qk_k_frags):
             s_off = k_frag * 4
@@ -1059,6 +1066,14 @@ class SM120FusedMultiHeadAttentionForward:
         # necessary for dense/THD TMA as well as paged cp.async: a producer
         # handoff orders its K/V slab, not this separate single-buffered tile.
         prims.barrier_cta_sync(self.bar_pair_base + basic_params.slab, thread_count=self.HEAD_SPLIT * cute.arch.WARP_SIZE)
+
+    def pv_release_id(self, barrier_id: int, basic_params: SimpleNamespace, mma_params: SimpleNamespace):
+        """``barrier_id`` after PV, computed from one word of every PV result fragment where several warps refill the stage
+        (Rule 11): each result is written by the last MMA that read its V fragments, so the barrier cannot run before them.
+        Results, not the V fragments themselves: the O accumulators are live anyway, the fragments would have to be kept."""
+        if basic_params.rz is None:
+            return barrier_id
+        return barrier_id + consumed_zero([mma_params.o_regs[f * 4] for f in range(self.pv_d_frags)], basic_params.rz)
 
     @cute.jit
     def compute_one_kv_tile(
@@ -1094,6 +1109,7 @@ class SM120FusedMultiHeadAttentionForward:
             pass
 
         s_regs = self.mma_qk(basic_params, mma_params, q_regs)
+        self.publish_partial_s(basic_params, s_regs)
         # The load warps wait until every warp has read sK, then issue the next K
         # tile while the other warps run softmax.
         if self.is_load_warp(basic_params.compute_warp_idx):
@@ -1121,7 +1137,7 @@ class SM120FusedMultiHeadAttentionForward:
 
         # Full scores = this warp's head-dim half + the partner's. The exchange
         # explicitly releases both reads before the next iteration reuses sX.
-        self.exchange_partial_s(basic_params, s_regs)
+        self.combine_partial_s(basic_params, s_regs)
 
         p_regs = self.online_softmax(
             basic_params,
@@ -1152,7 +1168,7 @@ class SM120FusedMultiHeadAttentionForward:
             prims.barrier_cta_sync(self.bar_compute_sync, thread_count=self.threads_compute)
         self.mma_pv(basic_params, mma_params, p_regs)
         if self.is_load_warp(basic_params.compute_warp_idx):
-            prims.barrier_cta_sync(self.bar_v_consumed, thread_count=self.threads_kv_pipeline)
+            prims.barrier_cta_sync(self.pv_release_id(self.bar_v_consumed, basic_params, mma_params), thread_count=self.threads_kv_pipeline)
             if kv_tile_idx - 1 >= basic_params.min_kv_tile:
                 self.load_one_kv_tile(
                     mma_params.sV,
@@ -1169,7 +1185,7 @@ class SM120FusedMultiHeadAttentionForward:
                     first_row=basic_params.kv_first_row,
                 )
         else:
-            prims.barrier_cta_arrive(self.bar_v_consumed, self.threads_kv_pipeline)
+            prims.barrier_cta_arrive(self.pv_release_id(self.bar_v_consumed, basic_params, mma_params), self.threads_kv_pipeline)
 
     @cute.jit
     def load_shared_kv_slot(self, basic_params: SimpleNamespace, mma_params: SimpleNamespace, slot, kv_tile_idx: cutlass.Int32) -> None:
@@ -1236,7 +1252,8 @@ class SM120FusedMultiHeadAttentionForward:
         slot_off = slot * self.k_tile_elems
 
         s_regs = self.mma_qk(basic_params, mma_params, q_regs, slot_off)
-        self.exchange_partial_s(basic_params, s_regs)
+        self.publish_partial_s(basic_params, s_regs)
+        self.combine_partial_s(basic_params, s_regs)
         p_regs = self.online_softmax(
             basic_params,
             mma_params,
@@ -1248,11 +1265,11 @@ class SM120FusedMultiHeadAttentionForward:
         )
         self.mma_pv(basic_params, mma_params, p_regs, slot_off)
         if self.is_load_warp(basic_params.compute_warp_idx):
-            prims.barrier_cta_sync(self.bar_k_consumed, thread_count=self.threads_kv_pipeline)
+            prims.barrier_cta_sync(self.pv_release_id(self.bar_k_consumed, basic_params, mma_params), thread_count=self.threads_kv_pipeline)
             if kv_tile_idx - 2 >= basic_params.min_kv_tile:
                 self.load_shared_kv_slot(basic_params, mma_params, slot, kv_tile_idx - 2)
         else:
-            prims.barrier_cta_arrive(self.bar_k_consumed, self.threads_kv_pipeline)
+            prims.barrier_cta_arrive(self.pv_release_id(self.bar_k_consumed, basic_params, mma_params), self.threads_kv_pipeline)
 
     @cute.jit
     def _dense_unit_coords(
@@ -1371,6 +1388,7 @@ class SM120FusedMultiHeadAttentionForward:
         n_q_tiles,
         thd_origins=None,
         thd_origin_specs: cutlass.Constexpr = None,
+        rz=None,
     ) -> cutlass.Int32:
         """Compute one (Q tile, sequence, head) unit, optionally within a KV split.
 
@@ -1576,6 +1594,7 @@ class SM120FusedMultiHeadAttentionForward:
             v_pool=v,
             block_table=block_table,
             block_table_v=block_table_v,
+            rz=rz,
         )
         mma_params = SimpleNamespace(
             sK=sK,
@@ -1941,6 +1960,7 @@ class SM120FusedMultiHeadAttentionForward:
         n_q_tiles: cutlass.Int32,
         thd_origins=None,
         thd_origin_specs: cutlass.Constexpr = None,
+        rz_arg: Optional[cutlass.Int32] = None,
     ) -> None:
         """SM120 FMHA prefill kernel.
 
@@ -1961,16 +1981,20 @@ class SM120FusedMultiHeadAttentionForward:
         :param tma_q_desc: Tensor map descriptor for Q (dense path; the K
             descriptor stands in when Q loads per lane).
         :param softmax_scale_log2: ``softmax_scale * log2(e)``, pre-folded host-side.
+        :param rz_arg: The release-zero (``cudnn.frost.tile_dsl.consume``): 0 from the host, where several warps refill
+            the paged K/V stages; ``None`` elsewhere.
         """
         tidx, _, _ = cute.arch.thread_idx()
         lane = tidx % cute.arch.WARP_SIZE
         warp = cute.arch.warp_idx()
+        rz = release_zero(rz_arg) if cutlass.const_expr(self.shared_paged_loads) else None
 
         # Shared-memory layout:
         #   sK: one kv_tile x head_tile_qk K tile
         #   sV: one kv_tile x head_tile_v V tile (shared K/V: the second K slot)
         #   Release (Rule 11): bar_k_consumed / bar_v_consumed hand sK / sV to the load warps' refill (shared K/V: one
-        #   bar_k_consumed after PV per slot). Every ldmatrix of a stage feeds its MMA in front of that barrier, shown
+        #   bar_k_consumed after PV per slot). The partial-S stores, which read every QK result, precede bar_k_consumed;
+        #   where several warps refill, the PV releases take their barrier id from the PV results (pv_release_id). Shown
         #   per paged rendering by test_sdpa_fwd_sm120_d512_paged_release_host_only.py.
         #   sAux: sQ (every warp's staged Q d-fragments) followed by sX (every
         #         warp's partial-S exchange slots)
@@ -2071,6 +2095,7 @@ class SM120FusedMultiHeadAttentionForward:
                     n_q_tiles,
                     thd_origins=thd_origins,
                     thd_origin_specs=thd_origin_specs,
+                    rz=rz,
                 )
                 _uid = thd_claim_next(seq_kv_lens, cutlass.Int32(4 * _nb + 3), _slot, cutlass.Int32(tidx))
         else:
@@ -2129,6 +2154,7 @@ class SM120FusedMultiHeadAttentionForward:
                     n_q_tiles,
                     thd_origins=thd_origins,
                     thd_origin_specs=thd_origin_specs,
+                    rz=rz,
                 )
                 _uid = self._next_dense_unit(_uid)
 
@@ -2407,6 +2433,7 @@ class SM120FusedMultiHeadAttentionForward:
             cutlass.Int32(n_q_tiles),
             thd_origins=thd_origins,
             thd_origin_specs=thd_origin_specs,
+            rz_arg=cutlass.Int32(0) if cutlass.const_expr(self.shared_paged_loads) else None,
         ).launch(
             grid=grid,
             block=(self.threads_per_cta, 1, 1),
