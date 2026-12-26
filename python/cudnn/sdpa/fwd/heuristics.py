@@ -4015,7 +4015,8 @@ def _split_points(
         _sm100_f16(caps, facts)
         and _selected_d_shape(caps, facts) == (128, 128)
         and sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) in (8, 16)
-        # the measured domain: eight or sixteen live columns, single-token D128 / D128 decode over the whole cache (no top-left
+        and (sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8 or facts.b * (facts.h_q // swap_pack_g) <= _D128_SWAP_AB_FUSED_PRICED_UNITS)
+        # the measured domain: eight live columns, or sixteen up to the priced units, single-token D128 / D128 decode over the whole cache (no top-left
         # causal diagonal or band, which leaves only the first keys visible), no window or sink, every unit owning its KV head's
         # stream (packed, or MHA); an unpacked GQA unit shares the stream with its group's other heads, and that sharing is not
         # modeled
@@ -5534,16 +5535,21 @@ FUSED_D128_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
 }
 
 
-# The in-launch reduce of the D128 swap-AB tile in lone-CTA tile times: it takes the place of the combine pass's fixed cost
-# (_DECODE_TILE_COMBINE_COST) and of the second launch, and keeps the per-partial step.
-_D128_SWAP_AB_FUSED_REDUCE_COST = 1.0
+# The in-launch reduce of the D128 swap-AB tile in lone-CTA tile times, in place of the combine pass (_DECODE_TILE_COMBINE_COST and
+# _DECODE_TILE_COMBINE_PER_SPLIT per partial) and the second launch.
+_D128_SWAP_AB_FUSED_REDUCE_COST = 0.5
+_D128_SWAP_AB_FUSED_PER_SPLIT = 0.14
+# The most grid units the reduce is priced at, and the sixteen-live-column tile takes this split model: past it a held-out
+# B200 measurement ran the reduce at 2 / 4 chunks and the model's shallower G16 splits up to 24 % slower than the two launches.
+_D128_SWAP_AB_FUSED_PRICED_UNITS = 64
 
 
 def _d128_swap_ab_fused_split(facts, tile_m: int, geometry: dict, split: int, launch_cost: float) -> int:
     """The D128 swap-AB decode split once the in-launch reduce is priced: ``split`` (the two-launch model's pick,
     :func:`choose_decode_tile_split_kv` on the Blackwell line) or a split the form admits at this launch
     (:func:`_swap_ab_fused_admitted`), whichever :func:`_decode_tile_cost` prices lower. A form split pays the reduce in place of
-    the combine pass and the second launch; the per-tile streaming and saturation terms are the two-launch model's."""
+    the combine pass and the second launch; the per-tile streaming and saturation terms are the two-launch model's. As in
+    :func:`_decode_tile_argmin`, a split that is not a power of two leads only past _DECODE_TILE_ODD_SPLIT_MARGIN."""
     kw = dict(
         units=geometry["units"],
         kv_tiles=geometry["kv_tiles"],
@@ -5554,14 +5560,22 @@ def _d128_swap_ab_fused_split(facts, tile_m: int, geometry: dict, split: int, la
         blackwell=True,
         stream_bytes=geometry["stream_bytes"],
     )
-    best, best_cost = split, _decode_tile_cost(split, **kw)
-    for s in sorted(s for (sm, s) in FUSED_D128_SWAP_AB_UNIT_BOUND if sm == geometry["sm_count"]):
-        if s > geometry["kv_tiles"] or not _swap_ab_fused_admitted(facts, tile_m, s):
-            continue
-        cost = _decode_tile_cost(s, **kw) - _DECODE_TILE_COMBINE_COST - launch_cost + _D128_SWAP_AB_FUSED_REDUCE_COST
-        if cost < best_cost:
-            best, best_cost = s, cost
-    return best
+    priced = [(_decode_tile_cost(split, **kw), split)]
+    if geometry["units"] <= _D128_SWAP_AB_FUSED_PRICED_UNITS:
+        reduce_delta = (
+            lambda s: _D128_SWAP_AB_FUSED_REDUCE_COST
+            - _DECODE_TILE_COMBINE_COST
+            - launch_cost
+            + s * (_D128_SWAP_AB_FUSED_PER_SPLIT - _DECODE_TILE_COMBINE_PER_SPLIT)
+        )  # noqa: E731
+        for s in sorted(s for (sm, s) in FUSED_D128_SWAP_AB_UNIT_BOUND if sm == geometry["sm_count"]):
+            if s <= geometry["kv_tiles"] and _swap_ab_fused_admitted(facts, tile_m, s):
+                priced.append((_decode_tile_cost(s, **kw) + reduce_delta(s), s))
+    pow2 = min((p for p in priced if p[1] & (p[1] - 1) == 0), default=None)
+    odd = min((p for p in priced if p[1] & (p[1] - 1)), default=None)
+    if pow2 is None or (odd is not None and odd[0] < (1.0 - _DECODE_TILE_ODD_SPLIT_MARGIN) * pow2[0]):
+        return odd[1]
+    return pow2[1]
 
 
 def _fused_fp8_swap_ab_selected(facts, knobs: SdpaFwdKnobs) -> bool:
