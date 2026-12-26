@@ -53,6 +53,12 @@ endif()
 if(CUDNN_FRONTEND_PYTHON_FREE_THREADED)
     list(APPEND binding_options FREE_THREADED)
 endif()
+# nanobind keeps one type registry per domain in each process. A copy of this extension vendored into another package
+# must use its own domain, or its classes collide with those of a separately installed nvidia-cudnn-frontend.
+set(CUDNN_FRONTEND_PYTHON_NB_DOMAIN "" CACHE STRING "nanobind domain for the Python bindings (empty: nanobind's default).")
+if(CUDNN_FRONTEND_PYTHON_NB_DOMAIN)
+    list(APPEND binding_options NB_DOMAIN ${CUDNN_FRONTEND_PYTHON_NB_DOMAIN})
+endif()
 
 # Find cudnn
 include(${PROJECT_SOURCE_DIR}/cmake/cuDNN.cmake)

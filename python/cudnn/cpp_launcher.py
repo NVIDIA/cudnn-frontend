@@ -423,7 +423,7 @@ def _declined(name, error):
 
 
 def _hold():
-    """The tvm-ffi function that hands a recording's kernels to C++ (``cudnn.cpp_launcher.hold``)."""
+    """The tvm-ffi function that hands a recording's kernels to C++ (``<package>.cpp_launcher.hold``, registered by the extension)."""
     global _holder
     if _holder is None:
         if "tvm_ffi" not in sys.modules:
@@ -434,7 +434,7 @@ def _hold():
             from cudnn import _compiled_module
 
             _compiled_module._cpp_launcher_runtime()
-            _holder = tvm_ffi.get_global_func("cudnn.cpp_launcher.hold")
+            _holder = tvm_ffi.get_global_func(f"{__name__}.hold")
         except Exception as e:
             _holder = False
             log.warning("the C++ launcher is off: %s", e)
