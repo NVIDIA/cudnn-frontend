@@ -1113,6 +1113,11 @@ NON_BSHD_TRAILS: Dict[Tuple[str, Tuple[int, int]], FrozenSet[Tuple]] = {
     # study sm90_bwd_xfer_20261212 (pre-registered transfer of sm90_bwd_20261211 to BHSD tensors on H100 / H200 SXM and to H100 PCIe,
     # 114 SMs, scored once): every class held on PCIe; these two passed on BSHD but not on BHSD.
     ("sdpa_bwd_sm90", (9, 0)): frozenset({((128, 128), "prefill", "dense", "causal_br", False, "gqa"), ((256, 256), "prefill", "dense", "none", False, "gqa")}),
+    # study sm8x_bwd_bhsd_xfer_20261226 (pre-registered transfer of sm89_bwd_grad_20261225 and sm80_bwd_grad_20261225 to BHSD tensors on
+    # L40S and A100 PCIe 40GB, their holdout cells, scored once): every A100 class held; these two L40S classes did not off the tile.
+    ("sdpa_bwd_sm89", (8, 9)): frozenset(
+        {((64, 64), "prefill_det", "dense", "causal_br", False, "mha"), ((64, 64), "prefill_det", "dense", "window", False, "mha")}
+    ),
 }
 """Classes (dims, phase, layout, mask, sink, group) that trail on a graph whose Q/K/V/O are not all in BSHD physical order, whatever the
 row's entries say: those entries were fit on BSHD tensors."""
