@@ -584,7 +584,7 @@ def _fold_sink(m, sink_logit):
 
 # The FP8 decode split's Stats slab (compile_ptr(lse_planes=RAW_STATS_PLANES)), four split-major planes: each split's raw score maximum,
 # its base-2 log-sum, the base-2 score scale and the O gain.  The scale applies to differences of raw maxima and the gain to the folded row,
-# so neither a large scale nor a large gain reaches an intermediate.
+# so neither a large scale nor a large gain reaches an intermediate; a bounded part of a large gain lifts the weights (:func:`_exponent_ref`).
 RAW_STATS_PLANES = 4
 
 
@@ -603,9 +603,13 @@ def _split_weight(lse_s, lo_s, m_safe, lse_planes, t_ref=None, sl2=None):
     return cute.math.exp(lse_s - m_safe, fastmath=True)
 
 
-def _exponent_ref(t):
-    """The raw-max row's centring reference from the max of its live exponents (0 on a row with none, which stays dead)."""
-    return cutlass.Float32(arith.select((t == cutlass.Float32(NEG_INF)).ir_value(), cutlass.Float32(0.0).ir_value(), t.ir_value()))
+def _exponent_ref(t, gain):
+    """The raw-max row's centring reference from the max of its live exponents (0 on a row with none, which stays dead), lowered by
+    up to 64 octaves of a large O gain: the weights, the denominator and the weighted sums all scale by that power of two, so the
+    row is unchanged while a light split's weighted partial keeps the range the gain later needs (|partial| < 2^16 and at most
+    2^16 splits keep the sums under 2^96)."""
+    headroom = cute.math.min(cute.math.max(cute.math.log2(gain, fastmath=True), cutlass.Float32(0.0)), cutlass.Float32(64.0))
+    return cutlass.Float32(arith.select((t == cutlass.Float32(NEG_INF)).ir_value(), cutlass.Float32(0.0).ir_value(), (t - headroom).ir_value()))
 
 
 def _live_exponent(lse_s, lo_s, m_safe, live, sl2):
@@ -682,7 +686,7 @@ def _lean_accumulate_ref(G, lse_base, lse_step, o_row_base, o_step, s_last, n_sp
         for s in range(G):
             x_v.append(_live_exponent(lse_v[s], lo_v[s], m_safe, (lse_v[s] > neg_inf) & (cutlass.Int32(s) < n_splits), sl2))
             t = cute.math.max(t, x_v[s])
-        t_ref = _exponent_ref(t)
+        t_ref = _exponent_ref(t, gain)
     acc0 = zero
     acc1 = zero
     acc2 = zero
@@ -1036,7 +1040,7 @@ def _combine_kernel(
                     lse_s = cutlass.Float32(lp[_split_row(batch, s, n_batch), head, q_row])
                     lo_s = cutlass.Float32(lp[_split_row(batch, s + n_splits, n_batch), head, q_row])
                     t = cute.math.max(t, _live_exponent(lse_s, lo_s, m_safe, lse_s > neg_inf, sl2))
-                t_ref = _exponent_ref(t)
+                t_ref = _exponent_ref(t, gain)
 
             # A dead split (empty KV range) carries lse_s = -inf and must contribute
             # nothing.  Its weight is dropped with a SELECT, not by trusting the
@@ -1442,7 +1446,7 @@ def _combine_decode_kernel(
             for k in cutlass.range(0, warps_per_row, 1, unroll=1):
                 t = cute.math.max(t, cutlass.Float32(s_red[row_in_blk * warps_per_row + k]))
             cute.arch.barrier()  # s_red is reused for the sums below
-        t_ref = _exponent_ref(t)
+        t_ref = _exponent_ref(t, gain)
 
     # --- pass 2: den = sum_s exp(lse_s - M) (lane-strided, warp sum, row sum) ---
     # A dead split (empty KV range) carries lse_s = -inf and must contribute
