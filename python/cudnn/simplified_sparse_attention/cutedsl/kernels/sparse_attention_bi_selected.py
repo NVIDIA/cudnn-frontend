@@ -265,6 +265,18 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                 _load_indices(mIdx, tn, cn, rNxt, tidx)
 
         for g in cutlass.range_constexpr(NGI):
+            # ---- issue granule g + AHEAD once the MMA that last read its slot has completed ----
+            gi = G + AHEAD
+            if gi >= NS:
+                cute.arch.mbarrier_wait(mbar + (gi - NS) % NS, ((gi - NS) // NS) % 2)
+            if cutlass.const_expr(g + AHEAD < NGI):
+                _issue(cpa, mK8, mV8, mQ8, rCur, t, g + AHEAD, sK8, sV8, sQ8, gi % NS, tidx, False)
+            else:
+                if cutlass.const_expr(MODE == WALK):
+                    if has_next:
+                        _issue(cpa, mK8, mV8, mQ8, rNxt, tn, g + AHEAD - NGI, sK8, sV8, sQ8, gi % NS, tidx, g + AHEAD == NGI and tn != t)
+            cute.arch.cp_async_commit_group()
+
             if cutlass.const_expr(g == 2 * CT):
                 # ---------------- softmax of the chunk (S complete once the last QK granule's MMA is) ----------------
                 cute.arch.mbarrier_wait(mbar + (G - 1) % NS, ((G - 1) // NS) % 2)
@@ -309,13 +321,9 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                         sRedS[h0g + j, lg] = lc[j]
                 cute.arch.fence_view_async_tmem_load()
 
-            # ---- consume granule g; one thread learns that granule g + AHEAD's slot is free (its last MMA is done) ----
-            gi = G + AHEAD
-            cute.arch.cp_async_wait_group(AHEAD - 1)
+            # ---- consume granule g ----
+            cute.arch.cp_async_wait_group(AHEAD)
             cute.arch.fence_view_async_shared()
-            if tidx == 0:
-                if gi >= NS:
-                    cute.arch.mbarrier_wait(mbar + (gi - NS) % NS, ((gi - NS) // NS) % 2)
             cute.arch.barrier()
             slot = G % NS
             if warp_id == 0:
@@ -339,14 +347,6 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                             cute.gemm(tmma_pv, tO1, tCrV[None, None, kb, slot], tCrP[None, None, kb, v // 2], tO1)
                 with cute.arch.elect_one():
                     tcgen05.commit(mbar + slot)
-            # ---- issue granule g + AHEAD ----
-            if cutlass.const_expr(g + AHEAD < NGI):
-                _issue(cpa, mK8, mV8, mQ8, rCur, t, g + AHEAD, sK8, sV8, sQ8, gi % NS, tidx, False)
-            else:
-                if cutlass.const_expr(MODE == WALK):
-                    if has_next:
-                        _issue(cpa, mK8, mV8, mQ8, rNxt, tn, g + AHEAD - NGI, sK8, sV8, sQ8, gi % NS, tidx, g + AHEAD == NGI and tn != t)
-            cute.arch.cp_async_commit_group()
             G = G + 1
 
         # ---------------- O_c complete: fold or store ----------------
