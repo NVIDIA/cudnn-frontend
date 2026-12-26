@@ -105,14 +105,19 @@ Every one of the `topk` index slots is read, including slots at and past
 accepted: fill unused slots with any valid row. `SSA_DEBUG_CHECKS=1`
 validates lengths and indices with a host synchronization.
 
-Each call also allocates `R × (topk + 2 × Hq)` FP32 of scratch for outputs
-the training path uses, about 128 MiB at `R = 16384` and `topk = 2048`.
-Include it in prefill memory planning.
+At Hq 16 and 96, each call also allocates `R × (topk + 2 × Hq)` FP32 of
+scratch for outputs the training path uses, about 128 MiB at `R = 16384`
+and `topk = 2048`. Include it in prefill memory planning. Hq32 allocates no
+such scratch; below one row per SM with `topk` above 512 it allocates
+`R × (topk / 512) × Hq × 258` FP32 of chunk partials (about 129 KiB per
+row at `topk = 2048`).
 
 Each row's output and LSE are bitwise independent of the other rows in the
-call: of batch size, order, duplication, and neighbor contents. Each row's
-reduction stays inside one CTA and walks its keys in a fixed order, with no
-split-KV reduction. The call launches on the current stream and can be
+call: of batch size, order, duplication, and neighbor contents. At Hq 16
+and 96, each row's reduction stays inside one CTA and walks its keys in a
+fixed order. At Hq32, each row is reduced in fixed 512-key chunks whose
+partials are folded in chunk order; whether the chunks run on one CTA or
+one CTA each does not change the bits. The call launches on the current stream and can be
 captured in a CUDA graph after a first eager call for the same Hq and `topk`
 on the same device. Capturing before that call raises an error.
 
