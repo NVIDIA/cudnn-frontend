@@ -41,6 +41,7 @@ def load_kv_tile(
     page_stride=None,
     batch=None,
     first_row=None,
+    row_tile: cutlass.Constexpr[int] = 0,
 ):
     # Some small KV tiles have fewer complete copy waves than the full CTA
     # can share (for example D192/N16 with eight warps). Use a whole subset
@@ -75,6 +76,23 @@ def load_kv_tile(
             table = Pointer(cutlass.make_array_view(page_table).data_ptr(), dtype=page_table.element_type)
             # Rows before first_row (the request's first visible page, see swa_first_page) zero-fill like dead rows.
             row_lo = cutlass.Int32(0) if cutlass.const_expr(first_row is None) else first_row
+            # row_tile > 0 promises row_base is a multiple of it. When pages and that tile divide one another and this thread's rows
+            # sit a whole number of pages apart, every copy's page is the tile's first page plus a compile-time step and its row within
+            # the page is fixed per thread, so no copy divides its absolute row.
+            row_step = copy_threads // chunks_per_row if copy_threads % chunks_per_row == 0 else 0
+            whole_pages = row_tile > 0 and row_step > 0 and page_size > 0
+            pages_hold_tiles = whole_pages and page_size >= row_tile and page_size % row_tile == 0
+            tiles_hold_pages = whole_pages and page_size < row_tile and row_tile % page_size == 0 and row_step % page_size == 0
+            table_row = cutlass.Int64(batch) * cutlass.Int64(page_table.stride[0])
+            if cutlass.const_expr(pages_hold_tiles or tiles_hold_pages):
+                row0 = tidx // chunks_per_row
+                tile_page = row_base // cutlass.Int32(page_size)
+                if cutlass.const_expr(pages_hold_tiles):
+                    page0 = tile_page
+                    in_page0 = row_base - tile_page * cutlass.Int32(page_size) + row0
+                else:
+                    page0 = tile_page + row0 // cutlass.Int32(page_size)
+                    in_page0 = row0 % cutlass.Int32(page_size)
             for i in cutlass.range_constexpr(rows * chunks_per_row // copy_threads):
                 chunk = i * copy_threads + tidx
                 row = chunk // chunks_per_row
@@ -89,11 +107,15 @@ def load_kv_tile(
                 # table, even though cp.async itself would zero-fill the copy.
                 offset = cutlass.Int64(0)
                 if live != 0:
-                    table_offset = cutlass.Int64(batch) * cutlass.Int64(page_table.stride[0])
-                    table_offset += cutlass.Int64(logical_row // page_size) * cutlass.Int64(page_table.stride[1])
-                    page = cutlass.Int64(table[table_offset])
+                    if cutlass.const_expr(pages_hold_tiles):
+                        page_idx, in_page = page0, in_page0 + cutlass.Int32(i * row_step)
+                    elif cutlass.const_expr(tiles_hold_pages):
+                        page_idx, in_page = page0 + cutlass.Int32(i * (row_step // page_size)), in_page0
+                    else:
+                        page_idx, in_page = logical_row // page_size, logical_row % page_size
+                    page = cutlass.Int64(table[table_row + cutlass.Int64(page_idx) * cutlass.Int64(page_table.stride[1])])
                     offset = page * cutlass.Int64(page_stride)
-                    offset += cutlass.Int64(logical_row % page_size) * cutlass.Int64(gmem_row_stride_elems)
+                    offset += cutlass.Int64(in_page) * cutlass.Int64(gmem_row_stride_elems)
                     offset += cutlass.Int64(col)
                 smem_col = swizzle_xor_128b(row, col, elem_bytes=elem_bytes) if cutlass.const_expr(swizzle) else col
                 dst = smem_dst.subview(row * elems_per_row + smem_col)
