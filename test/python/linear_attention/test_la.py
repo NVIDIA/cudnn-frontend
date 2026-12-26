@@ -198,9 +198,10 @@ def backend(request):
     it has no kernel. ``hopper_cuda`` is the only sm90 backend that serves the
     backward, so it is the only one for which the bwd cases do not waive on
     Hopper. ``frost`` skips where no FROST engine can serve the process
-    (:func:`frost_la_unavailable`), before a test builds its inputs."""
+    (:func:`frost_la_unavailable`), before a test builds its inputs; on SM90
+    it runs GDN (``gdn_frost``'s sm90 path, forward only)."""
     if request.param == "frost":
-        reason = frost_la_unavailable()
+        reason = frost_la_unavailable(getattr(getattr(request.node, "callspec", None), "params", {}).get("variant"))
         if reason:
             pytest.skip(reason)
     clear_caches()
@@ -220,6 +221,13 @@ def waive_unsupported(backend, variant):
         pytest.skip(f"{backend.name} {variant} declined: {exc}")
 
 
+def backward_waiver(backend, variant):
+    """:func:`waive_unsupported` for the backward of a forward the pinned engine served: a forward-only path (FROST's
+    sm90 GDN path) declines it and the test waives; on FROST's Blackwell engines a backward decline stays a failure."""
+    sm90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+    return contextlib.nullcontext() if backend.name == "frost" and not sm90 else waive_unsupported(backend, variant)
+
+
 @contextlib.contextmanager
 def waive_declined(what):
     """The same waiver for tests that pin no backend; a configuration no engine
@@ -230,12 +238,15 @@ def waive_declined(what):
         pytest.skip(f"{what} declined: {exc}")
 
 
-def frost_la_unavailable():
+def frost_la_unavailable(variant=None):
     """Why no FROST linear-attention engine can serve this process, or ``None``:
-    the device and CuTe DSL half of ``frost_la_gate``, read without a graph."""
+    the device and CuTe DSL half of ``frost_la_gate``, read without a graph.
+    With ``variant="gdn"`` SM90 counts too (``gdn_frost``'s sm90 path)."""
     if not torch.cuda.is_available():
         return "the FROST engines need a GPU"
     cc = torch.cuda.get_device_capability()
+    if variant == "gdn" and cc == (9, 0):
+        return None
     if cc not in ((10, 0), (10, 3), (10, 7)):
         return f"the FROST engines need SM100 / SM103 / SM107 (found {cc})"
     from cudnn.frost import cutedsl_runtime_available
@@ -10031,7 +10042,8 @@ def long_grads(backend, case, *, batch_invariant=False, checkpoint=0, initial_st
         grad_outputs.append(d_final_state)
     inputs = list(leaves.values()) + list(extra.values()) + ([state0] if state0 is not None else [])
     names = list(leaves) + list(extra) + (["initial_state"] if state0 is not None else [])
-    grads = dict(zip(names, torch.autograd.grad(outputs, inputs, grad_outputs)))
+    with backward_waiver(backend, case.variant):
+        grads = dict(zip(names, torch.autograd.grad(outputs, inputs, grad_outputs)))
     return o, fs, grads, dO, out
 
 
@@ -10364,7 +10376,8 @@ def test_long_cuda_graph_replay(backend, variant):
         with waive_unsupported(backend, variant):
             out = pinned_op(backend, variant)(*leaves, *op_tail(case), initial_state=state0, output_final_state=True)
         o, fs = out[0], out[1]
-        return [o, fs, *torch.autograd.grad([o, fs], leaves + [state0], [dO, d_final])]
+        with backward_waiver(backend, variant):
+            return [o, fs, *torch.autograd.grad([o, fs], leaves + [state0], [dO, d_final])]
 
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
@@ -10514,8 +10527,9 @@ def test_backward_affine_contract(backend, variant):
     d_o = to_thd(torch.randn(case.B, case.T, HO, V, device="cuda", dtype=torch.float32) * 0.1).to(case.v.dtype)
     d0 = torch.randn(N, HO, V, K, device="cuda", dtype=torch.float32) * 0.1
 
-    _, dh0_full = grads_via_port(case, d_o, d0)
-    _, g_buf = grads_via_port(case, d_o, None)
+    with backward_waiver(backend, variant):
+        _, dh0_full = grads_via_port(case, d_o, d0)
+        _, g_buf = grads_via_port(case, d_o, None)
     m_buf = kernel_m(case)
 
     composed = d0.double() @ m_buf.double().transpose(-1, -2) + g_buf.double()
@@ -10539,9 +10553,10 @@ def test_vjp_superposition(backend, variant):
     d0 = torch.randn(N, HO, V, K, device="cuda", dtype=torch.float32) * 0.1
     zero_o = torch.zeros_like(d_o)
 
-    joint, ds0_joint = grads_via_port(case, d_o, d0)
-    o_only, ds0_o = grads_via_port(case, d_o, None)
-    dht_only, ds0_dht = grads_via_port(case, zero_o, d0)
+    with backward_waiver(backend, variant):
+        joint, ds0_joint = grads_via_port(case, d_o, d0)
+        o_only, ds0_o = grads_via_port(case, d_o, None)
+        dht_only, ds0_dht = grads_via_port(case, zero_o, d0)
 
     for name in joint:
         want = joint[name].double()
@@ -10568,7 +10583,8 @@ def test_g_matches_oracle(backend, variant):
     d_o_full = torch.randn(case.B, case.T, HO, V, device="cuda", dtype=torch.float32) * 0.1
     d_o = to_thd(d_o_full).to(case.v.dtype)
 
-    _, g_buf = grads_via_port(case, d_o, None)
+    with backward_waiver(backend, variant):
+        _, g_buf = grads_via_port(case, d_o, None)
 
     s0_ref = torch.zeros(N, HO, V, K, device="cuda", dtype=torch.float64, requires_grad=True)
     o_ref, _ = reference(case, initial_state=s0_ref)
@@ -10587,7 +10603,8 @@ def test_g_multi_sequence(backend, variant):
     d_o_full = torch.randn(case.B, case.T, HO, V, device="cuda", dtype=torch.float32) * 0.1
     d_o = to_thd(d_o_full).to(case.v.dtype)
 
-    _, g_buf = grads_via_port(case, d_o, None)
+    with backward_waiver(backend, variant):
+        _, g_buf = grads_via_port(case, d_o, None)
 
     s0_ref = torch.zeros(N, HO, V, K, device="cuda", dtype=torch.float64, requires_grad=True)
     o_ref, _ = reference(case, initial_state=s0_ref)
@@ -11222,7 +11239,8 @@ def test_two_tier_backward_assembles_whole_sequence(backend, variant, summary_ca
     spans = case.clone(cu=torch.tensor(TWO_TIER_BOUNDS, dtype=case.cu.dtype, device="cuda"), N=len(TWO_TIER_BOUNDS) - 1, varlen=True)
     s0 = random_state(case, seed=SEED + 5)
     d_o, _, d_final = summary_bwd_inputs(case)
-    _, _, grads_whole = family_forward_backward(case, s0, d_o, d_final)
+    with backward_waiver(backend, variant):
+        _, _, grads_whole = family_forward_backward(case, s0, d_o, d_final)
     h, m = run_summary(spans)
     x = compose_spans(s0[0], h, m)
     g_spans, t_spans = run_summary_bwd(spans, d_o, output_transition=True)
@@ -13363,7 +13381,8 @@ def test_context_parallel_protocol(backend, variant, layout, checkpoint):
     params = [case.gates[name].detach().clone().requires_grad_(True) for name in PARAM_NAMES.get(variant, ())]
     with waive_unsupported(backend, variant):
         o_whole = cp_forward_whole(case.clone(gates={**case.gates, **dict(zip(PARAM_NAMES.get(variant, ()), params))}), leaves)
-    grads_whole = dict(zip(LEAF_NAMES[variant] + PARAM_NAMES.get(variant, ()), torch.autograd.grad([o_whole], leaves + params, [dO])))
+    with backward_waiver(backend, variant):
+        grads_whole = dict(zip(LEAF_NAMES[variant] + PARAM_NAMES.get(variant, ()), torch.autograd.grad([o_whole], leaves + params, [dO])))
 
     cus = [cp_local_cu(bounds, slab_len, r) for r in range(slabs)]
     slab_leaves = [thd_tensors(case, window=(r * slab_len, (r + 1) * slab_len)) for r in range(slabs)]
@@ -13616,7 +13635,8 @@ def test_forward_context(backend, variant, layout, mode):
     op = getattr(la_ops, CP_PREFIX[variant])
     with waive_unsupported(backend, variant):
         plain = op(*args, checkpoint_every_n_tokens=cadence, **kw, **op_kw)
-    want = torch.autograd.grad([plain[0]], leaves + params, [dO])
+    with backward_waiver(backend, variant):
+        want = torch.autograd.grad([plain[0]], leaves + params, [dO])
     handed = op(*args, checkpoint_every_n_tokens=cadence, output_context=True, **kw, **op_kw)
     context = handed[-1]
     assert len(handed) == len(plain) + 1 and context.dtype == torch.uint8

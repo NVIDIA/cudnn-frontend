@@ -758,31 +758,58 @@ def fmul2(a_lo, a_hi, b_lo, b_hi):
     """Packed fp32 multiply (SM100 FMUL2): ``(a_lo * b_lo, a_hi * b_hi)``.
 
     ``mul.f32x2`` operates on register pairs; the ``mov.b64`` packs map to
-    register-pair allocation and usually fold away in SASS."""
+    register-pair allocation and usually fold away in SASS.  Two scalar ``mul.rn.f32`` (bit-identical per lane) on a
+    target without it (Hopper)."""
+    if cutlass.const_expr(_target_has_packed_f32()):
+        ptx = "{ .reg .b64 pa, pb, pc; mov.b64 pa, {$2, $3}; mov.b64 pb, {$4, $5}; mul.f32x2 pc, pa, pb; mov.b64 {$0, $1}, pc; }"
+    else:
+        ptx = "{ mul.rn.f32 $0, $2, $4; mul.rn.f32 $1, $3, $5; }"
     return inline_ptx(
-        "{ .reg .b64 pa, pb, pc; mov.b64 pa, {$2, $3}; mov.b64 pb, {$4, $5}; mul.f32x2 pc, pa, pb; mov.b64 {$0, $1}, pc; }",
+        ptx,
         write_only_types=[cutlass.Float32, cutlass.Float32],
         read_only_args=[a_lo, a_hi, b_lo, b_hi],
     )
 
 
+def _target_has_packed_f32() -> bool:
+    """Whether the target the DSL is compiling for has the packed fp32 pair ops (``add`` / ``fma.rn.f32x2``):
+    compute capability 10.x and later.  Read in plain Python at trace time (as ``rowwise._target_has_redux_f32``), so
+    an older target (Hopper) never sees the packed instruction, which it cannot assemble."""
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    return int(CuTeDSL._get_dsl().get_arch_enum().major) >= 10
+
+
 @cutlass.cute.jit
 def fadd2(a_lo, a_hi, b_lo, b_hi):
-    """Packed fp32 add (SM100 FADD2): ``(a_lo + b_lo, a_hi + b_hi)``.
+    """Packed fp32 add (SM100 FADD2): ``(a_lo + b_lo, a_hi + b_hi)``; two scalar fp32 adds, bit-identical per lane, on
+    a target without it (Hopper).
 
     Native NVVM op, not inline asm: libNVVM rejects ``add.f32x2`` in asm
     blocks (mul/fma made it in, add did not)."""
-    vec_a = cutlass.Vector.from_elements((a_lo, a_hi), cutlass.Float32)
-    vec_b = cutlass.Vector.from_elements((b_lo, b_hi), cutlass.Float32)
-    res = cutlass.Vector(_packed_f32x2(nvvm_ops.add_packed_f32x2, vec_a.ir_value(), vec_b.ir_value()), dtype=cutlass.Float32)
-    return cutlass.Float32(res[0]), cutlass.Float32(res[1])
+    if cutlass.const_expr(_target_has_packed_f32()):
+        vec_a = cutlass.Vector.from_elements((a_lo, a_hi), cutlass.Float32)
+        vec_b = cutlass.Vector.from_elements((b_lo, b_hi), cutlass.Float32)
+        res = cutlass.Vector(_packed_f32x2(nvvm_ops.add_packed_f32x2, vec_a.ir_value(), vec_b.ir_value()), dtype=cutlass.Float32)
+        lo, hi = res[0], res[1]
+    else:
+        lo, hi = a_lo + b_lo, a_hi + b_hi
+    return cutlass.Float32(lo), cutlass.Float32(hi)
 
 
 @cutlass.cute.jit
 def ffma2(a_lo, a_hi, b_lo, b_hi, c_lo, c_hi):
-    """Packed fp32 fma (SM100 FFMA2): ``(a_lo*b_lo + c_lo, a_hi*b_hi + c_hi)``."""
+    """Packed fp32 fma (SM100 FFMA2): ``(a_lo*b_lo + c_lo, a_hi*b_hi + c_hi)``; two scalar ``fma.rn.f32``, bit-identical
+    per lane, on a target without it (Hopper)."""
+    if cutlass.const_expr(_target_has_packed_f32()):
+        ptx = (
+            "{ .reg .b64 pa, pb, pc, pd; mov.b64 pa, {$2, $3}; mov.b64 pb, {$4, $5}; mov.b64 pc, {$6, $7}; "
+            "fma.rn.f32x2 pd, pa, pb, pc; mov.b64 {$0, $1}, pd; }"
+        )
+    else:
+        ptx = "{ fma.rn.f32 $0, $2, $4, $6; fma.rn.f32 $1, $3, $5, $7; }"
     return inline_ptx(
-        "{ .reg .b64 pa, pb, pc, pd; mov.b64 pa, {$2, $3}; mov.b64 pb, {$4, $5}; mov.b64 pc, {$6, $7}; " "fma.rn.f32x2 pd, pa, pb, pc; mov.b64 {$0, $1}, pd; }",
+        ptx,
         write_only_types=[cutlass.Float32, cutlass.Float32],
         read_only_args=[a_lo, a_hi, b_lo, b_hi, c_lo, c_hi],
     )
