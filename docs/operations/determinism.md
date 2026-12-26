@@ -1232,10 +1232,14 @@ for replay, batch-invariance, and stress-test results.
   differently; generic M64 plans give the same dSink bytes under every mode.
   With any mode, as with the shard layouts alone, dKV is not batch invariant
   once a batch spans several waves: the layout, its waves and its plane or
-  shard count follow the batch's query and KV extents. Forward results, dQ
-  and, for generic M64 plans, dSink keep their bytes while the batch keeps the
-  plan's layout, with one exception for sorted dQ below. H128 D512 and H96/H128
-  D576 two-CTA plans sum dSink in an order that follows query positions.
+  shard count follow the batch's query and KV extents. In the tested packings
+  that preserved the layout, forward results and generic M64 dSink kept
+  their bytes. H128 D512 and H96/H128 D576 two-CTA plans sum dSink in an
+  order that follows query positions.
+  The dQ batch checks cover unsorted two-CTA plans and selected generic M64
+  layouts. Batch invariance of dQ remains unverified for records plans that
+  split dQ into two partial sums and for chain plans where every active
+  query in a wave shares a KV row. Those rows can change the tile order.
   D576 two-CTA conflict-rank plans sort each query's rows by KV range when
   top-k is at least 1024 and the batch contains at most 131072 KV rows.
   Changing the batch can then change the order of the dQ sum. SM107 plans
