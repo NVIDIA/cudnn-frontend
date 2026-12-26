@@ -1233,9 +1233,11 @@ for replay, batch-invariance, and stress-test results.
   once a batch spans several waves: the layout, its waves and its plane or
   shard count follow the batch's query and KV extents. Forward results, dQ
   and, for generic M64 plans, dSink keep their bytes while the batch keeps the
-  plan's layout. H128 two-CTA plans sum dSink in an order that follows query
-  positions, and H128 D576 plans with top-k 1024 or wider sort each query's
-  rows by ranges of the batch's KV extent, which also changes dQ. SM107 plans
+  plan's layout, with one exception for sorted dQ below. H128 D512 and H96/H128
+  D576 two-CTA plans sum dSink in an order that follows query positions.
+  D576 two-CTA conflict-rank plans sort each query's rows by KV range when
+  top-k is at least 1024 and the batch contains at most 131072 KV rows.
+  Changing the batch can then change the order of the dQ sum. SM107 plans
   keep the shard and relay layouts: `'records'` runs as `'shards'` and
   `'chain'` is rejected.
   For H96 and H128 D576 on SM100/SM103, use `deterministic=True` for

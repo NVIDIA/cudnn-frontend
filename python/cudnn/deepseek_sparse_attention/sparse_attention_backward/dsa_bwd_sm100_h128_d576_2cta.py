@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM100 two-CTA sparse-attention backward for BF16 H128 D576/V512.
+"""SM100 two-CTA sparse-attention backward for BF16 H96/H128 D576/V512.
 
 QK and dQ include a D64 tensor-core tail. Gather and relay warps feed the
 cluster-wide score, dP, dQ, and dKV pipelines. Warp tensor cores compute

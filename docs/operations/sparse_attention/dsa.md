@@ -500,11 +500,12 @@ which shift a row's ranks off plane 0 while that tail is pending.
   shapes and the mode, so one problem always takes the same path.
 - **Workspace** — `scratch_workspace_bytes()` reports the selected layout; it
   never exceeds the private-plane size of the same problem. The dense planes
-  fill a budget of about 1 GiB, but at least one plane (and the per-row state)
-  is kept, so past a few hundred thousand KV rows the workspace grows with the
-  KV extent: at `total_S_q=4096` about 2.1-2.4 GiB per million KV rows for D512
-  and 2.5-2.7 GiB for D576, about 1% of the private-plane layout (256 and
-  216 GiB per million rows). The D576 size also depends on the plan device's SM
+  target about 1 GiB. Long contexts keep at least one plane, and wide
+  top-k plans can retain two to reduce overflow. For example, at
+  `total_S_q=4096`, `total_S_kv=1048576` and H128, top-k 128 and 2048
+  need 2.093 and 4.378 GiB for D512, respectively, or 2.660 and 4.901 GiB
+  for D576 with 74 cluster pairs per round. The corresponding private-plane
+  layouts need about 256 and 216 GiB. The D576 size also depends on the plan device's SM
   count, through the cluster pairs each wave round launches: query
   `scratch_workspace_bytes()` for the device that executes the plan, since a
   size from a device with fewer SMs can be too small (`execute()` then rejects
@@ -525,8 +526,7 @@ which shift a row's ranks off plane 0 while that tail is pending.
   agree within FP32 rounding, not bitwise. dQ is bitwise equal in both layouts
   except for D576 conflict-rank plans with top-k 1024 and wider up to 131072 KV
   rows, which sort each query's rows by ranges of the KV extent. A sequence's
-  dKV is not batch
-  invariant: packing it with other sequences changes the waves, the ranks and
+  dKV is not batch invariant: packing it with other sequences changes the waves, the ranks and
   the plane count that order its sums, and the sorted D576 plans also change
   its dQ. `d_sink` follows the query positions in both layouts (see
   [Determinism Support](/operations/determinism)).
@@ -560,7 +560,9 @@ follows, and of the H128 D512 and H96/H128 D576 two-CTA plans as described above
   (query, slot) order. The conversion folds each row's used planes in plane
   order. `P` follows the expected number of writers per row and wave
   (`W * top-k / total_S_kv` for `W` query CTAs per wave) plus a margin,
-  within about 1 GiB of planes.
+  usually targeting 1 GiB of planes. When one plane exceeds 1 GiB, top-k
+  widths of at least 2048 retain two planes if eight waves of slots cover
+  the padded KV extent. The table below includes this extra plane.
   H96/H128 run both 64-head blocks of a query as one two-CTA cluster: head
   block 1 adds a tile after head block 0's reducer threads published their
   adds of that tile through per-thread GPU-scope release/acquire completion
@@ -657,13 +659,13 @@ Scratch (`scratch_workspace_bytes()`) of representative BF16 plans:
 | H | D_qk | Q | KV | top-k | `'shards'` | `'records'` | `'chain'` |
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | 64 | 576 | 128 | 32768 | 2048 | 2.250 GiB | 1.382 GiB | 1.003 GiB |
-| 64 | 576 | 16384 | 32768 | 2048 | 9.008 GiB | 1.389 GiB | 1.011 GiB |
+| 64 | 576 | 16384 | 32768 | 2048 | 9.008 GiB | 1.390 GiB | 1.011 GiB |
 | 64 | 512 | 16384 | 32768 | 2048 | 8.008 GiB | 1.239 GiB | 0.963 GiB |
 | 64 | 576 | 4096 | 32768 | 512 | 9.002 GiB | 0.526 GiB | 0.505 GiB |
-| 64 | 576 | 4096 | 65536 | 2048 | 2.283 GiB | 1.387 GiB | 1.008 GiB |
-| 64 | 576 | 16384 | 131072 | 2048 | 9.258 GiB | 1.540 GiB | 0.879 GiB |
-| 64 | 576 | 16384 | 524288 | 2048 | 10.008 GiB | 1.859 GiB | 1.859 GiB (records) |
-| 64 | 576 | 16384 | 1048576 | 2048 | 20.008 GiB | 3.035 GiB | 3.035 GiB (records) |
+| 64 | 576 | 4096 | 65536 | 2048 | 2.283 GiB | 1.388 GiB | 1.008 GiB |
+| 64 | 576 | 16384 | 131072 | 2048 | 9.258 GiB | 1.541 GiB | 0.879 GiB |
+| 64 | 576 | 16384 | 524288 | 2048 | 10.008 GiB | 2.990 GiB | 2.990 GiB (records) |
+| 64 | 576 | 16384 | 1048576 | 2048 | 20.008 GiB | 5.296 GiB | 5.296 GiB (records) |
 
 **Shard and relay layouts.** `deterministic_dkv_mode='shards'`, an explicit
 relay size, and shapes whose conflict-rank workspace would be larger use the

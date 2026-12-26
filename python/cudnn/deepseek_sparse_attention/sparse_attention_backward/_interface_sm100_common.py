@@ -71,10 +71,10 @@ def deterministic_dkv_mode_error(
 ) -> Optional[str]:
     """Return why a plan cannot honor ``deterministic_dkv_mode``, or ``None``.
 
-    The option selects the dKV storage of deterministic SM100 generic M64 and H128 two-CTA plans. Unknown
-    values are rejected, every value but the default needs ``deterministic=True``, and ``'chain'`` is
-    rejected on a backend that never runs the generic M64 kernel (the SM90 and two-CTA backends) rather
-    than ignored, and on a ``device_capability`` without conflict-rank storage (``None``: not checked).
+    This option selects dKV storage for deterministic SM100 generic M64 plans and two-CTA plans
+    (H128 D512 or H96/H128 D576). Only the default is valid without ``deterministic=True``.
+    Reject ``'chain'`` on SM90 and two-CTA backends, which never run the generic M64 kernel, and on
+    devices without conflict-rank storage. Skip the device check when ``device_capability`` is ``None``.
     """
     if not isinstance(dkv_mode, str) or dkv_mode not in DETERMINISTIC_DKV_MODES:
         return f"deterministic_dkv_mode must be one of {DETERMINISTIC_DKV_MODES}, got {dkv_mode!r}"

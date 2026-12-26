@@ -237,8 +237,8 @@ DKV_REPLAY_CASES = (
     + [pytest.param("shards-h64-d512-k64-bf16", "ragged", id="shards-h64-d512-k64-bf16-ragged-bprop")]
 )
 # Results that stay batch invariant while every batch keeps the plan's layout: forward results and dQ, and dSink
-# for the generic M64 kernel, whose single warp per head sees a uniform query shift only as a lane rotation. H128
-# two-CTA plans sum dSink in an order that follows query positions, and H128 D576 plans that sort Top-K rows order
+# for the generic M64 kernel, whose single warp per head sees a uniform query shift only as a lane rotation.
+# Two-CTA plans sum dSink in an order that follows query positions, and H96/H128 D576 plans that sort Top-K rows order
 # a query's dQ terms by the batch's KV extent and the query's wave.
 BATCH_INVARIANT_RESULTS = ("out", "max_logits", "lse", "dq")
 GENERIC_BATCH_INVARIANT_RESULTS = BATCH_INVARIANT_RESULTS + ("d_sink",)
