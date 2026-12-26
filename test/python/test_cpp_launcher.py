@@ -222,6 +222,18 @@ def test_a_negative_zero_argument_is_not_the_recorded_zero(number):
     assert [type(r).__name__ for r in api.recordings.values()] == ["_Recording"] * 4
 
 
+def test_a_negative_view_is_not_the_recorded_tensor():
+    """A negative view of a recorded tensor has its data pointer and metadata but another value: the function runs."""
+    calls = []
+    api = make_api(calls)
+    x = torch.randn(1000, device="cuda")
+    for _ in range(3):
+        api(x, alpha=0.5)
+    assert len(calls) == 2  # the first call and the recorded one; the recording ran the third
+    api(torch._neg_view(x), alpha=0.5)
+    assert len(calls) == 3
+
+
 def test_a_number_that_gives_no_double_is_keyed_by_its_value():
     import struct
 
