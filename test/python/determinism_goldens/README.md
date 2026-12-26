@@ -17861,3 +17861,28 @@ siblings. The cluster-2 control's unsafe twin failed 200 of 200 launches.
 | B200-class SM100 (cc 10.0, 148 SMs) | cuDNN 9.30.0, CUDA 13.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest sdpa/frost/test_sdpa_fwd_bi.py -m L0 -p no:xdist -k "test_fp8_kv_raw_slots_under_warm_stress and d256 or test_nvfp4_kv_scale_slabs_under_warm_stress"` | 4 passed |
 
 SM103 is admitted on the same kernel and unverified.
+
+## SM100 batch-invariant forward: NVFP4 and D256 per-key FP8 scales over ragged K/V — 2026-12-26 (PT)
+
+`sdpa/frost/test_sdpa_fwd_bi.py` now runs THD Q over ragged (nonpaged THD) K/V with FP4_E2M1 K/V and E4M3 block scales
+at D64, D128 and D256 (engines 20572 and 20574), and with per-(token, KV head) FP32 `descale_k` / `descale_v` over E4M3
+K/V at D256 (20574). Each block-scale or per-key scale tensor shares its K / V tensor's ragged offset tensor.
+
+- `test_nvfp4_kv_phases_agree[64|128|256]` adds THD prefill, THD prefill at independent Q, K and V origins (gaps of 3, 2
+  and 5 tokens of random codes and NaN scales between sequences, V scales one byte into their allocation), chunked THD
+  prefill and THD decode over ragged K/V. Every plan the note offers stores the dense prefill's O and Stats bytes.
+- `test_fp8_kv_token_head_scales_phases_agree[d256-e4m3]` now includes the four ragged K/V phases (independent origins
+  of all five ports, NaN gaps).
+- `test_nvfp4_kv_ragged_kv_contract_refused` (6 cases): a block-scale tensor with its own offset tensor or none, a scale
+  buffer holding fewer tokens than its K / V buffer (K and V), K / V bound at a token stride other than the declared one,
+  and the 4-token V-scale swizzle over ragged K/V are refused.
+- RED: dropping the port's token origin from the block-scale staging (both kernels) fails
+  `test_nvfp4_kv_phases_agree[128]` and `[256]` at the second sequence; counting the FP4 ragged offset multiplier in
+  values against the kernel's byte-strided K / V tensor fails `[128]` the same way. Both restored byte-identical.
+
+| GPU | Runtime | Command | Result |
+| --- | --- | --- | --- |
+| B200-class SM100 (cc 10.0, 148 SMs) | cuDNN 9.30.0, CUDA 13.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest sdpa/frost/test_sdpa_fwd_bi.py -m L0 -k "(test_nvfp4_kv_phases_agree and 256) or (test_fp8_kv_token_head_scales_phases_agree and 256) or ragged_kv"` | 19 passed |
+| same | same | `pytest -m L0` over `test_sdpa_fwd_bi.py`, `test_sdpa_graph_analyzer.py`, `test_placement_near_best.py`, `test_sdpa_fwd_thd_origins.py`, `test_sdpa_physical_origins_shared.py`, `test_sdpa_native_thd_binding.py`, `test_sdpa_fwd_paged_thd_origins.py`, `test_sdpa_fwd_decode_d256_sm100.py` | first run: 1454 of 1582 ran (1409 passed, 45 skipped, 0 failed) before a compiled-cache file read stalled on NFS (outside the code under test); the last five files (595 tests) rerun with a local cache: 580 passed, 15 skipped, 0 failed |
+
+SM103 is admitted on the same kernels and unverified; SM90 and SM107 rows do not list block scales over ragged K/V.

@@ -3046,9 +3046,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 or (int(d_qk), int(d_v)) not in nvfp4_flavors,
                 "half-Q/NVFP4-KV requires SM100/SM103 D128, or D64 / D128 in the SM100 / SM107 batch-invariant class (D256 on SM100 / SM103)",
             )
+            ragged_nvfp4 = getattr(_pybind_module._SdpaThdBinder, "supports_ragged_nvfp4_kv", False)
             self._not_implemented_error_if(
-                (self.thd or self.cu_seq_kv_lens) and not self.paged,
-                "half-Q/NVFP4-KV serves dense K/V with dense Q, or paged K/V (no ragged K/V addressing for the block scales)",
+                not self.paged and ((self.thd and not ragged_nvfp4) or (self.cu_seq_kv_lens and not self.thd)),
+                "half-Q/NVFP4-KV serves dense K/V with dense Q, paged K/V, or ragged K/V with ragged Q",
             )
             self._not_implemented_error_if(
                 self.paged and self.nvfp4_v_sf_swizzled and self.paged_page_size % 4 != 0,
