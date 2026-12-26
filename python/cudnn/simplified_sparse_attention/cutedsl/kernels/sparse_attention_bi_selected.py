@@ -69,13 +69,10 @@ SUPPORTED_TOPK = (512, 1024, 2048)
 def _merge_coeffs(M, mc):
     """``(top, a1, a2)`` with ``a1 = ex2(rn(M - top) * c)`` (0 while the row is empty) and ``a2 = ex2(rn(mc - top) * c)``
     (0 for an empty chunk). The maxes are unscaled, so a chunk's weight is not rounded through rn(max * c)."""
-    neg_inf, zero = F32(NEG), F32(0.0)
     top = cute.arch.fmax(M, mc)
-    a1, a2 = zero, zero
-    if M != neg_inf:
-        a1 = fp_rn.ex2(fp_rn.mul(fp_rn.add(M, F32(0.0) - top), F32(C1)))
-    if mc != neg_inf:
-        a2 = fp_rn.ex2(fp_rn.mul(fp_rn.add(mc, F32(0.0) - top), F32(C1)))
+    # branch-free: an empty side gives -inf - top (or NaN when both are empty); fmax maps NaN to -inf, so ex2 gives 0
+    a1 = fp_rn.ex2(fp_rn.mul(cute.arch.fmax(fp_rn.add(M, -top), F32(NEG)), F32(C1)))
+    a2 = fp_rn.ex2(fp_rn.mul(cute.arch.fmax(fp_rn.add(mc, -top), F32(NEG)), F32(C1)))
     return top, a1, a2
 
 

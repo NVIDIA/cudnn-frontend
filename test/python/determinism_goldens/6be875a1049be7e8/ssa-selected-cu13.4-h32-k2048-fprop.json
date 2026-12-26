@@ -46,7 +46,7 @@
   "outputs": {
     "lse": {
       "dtype": "torch.float32",
-      "sha256": "b8f24105228ae168e339dcad9c5c18d57e0a2118caa05eec4b18b15665191944",
+      "sha256": "c4de55f2651ff7729ce167ec86e9c0fa06dffbaac4f1ac864f91804e1f470c3d",
       "shape": [
         5,
         32
@@ -54,7 +54,7 @@
     },
     "output": {
       "dtype": "torch.bfloat16",
-      "sha256": "857676c5ced3492b53810aa19487f062e62aeffd79fcb072ad64ac1f41ba8288",
+      "sha256": "fa50973626683919fc1cb9cb4179a71313d4cab31f563b61e4ed1bff6fdb5c1a",
       "shape": [
         5,
         32,

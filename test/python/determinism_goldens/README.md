@@ -13038,6 +13038,12 @@ goldens changed; Hq16 and Hq96 are untouched.
   selected-forward cases passed, the FP32 reference included: inputs and
   outputs identical for all nine routes; the LSE differs for Hq32 top-k 512
   and 2048, which were replaced. Hq32 top-k 1024 is byte-identical.
+- The fold then kept chunk maxes unscaled and scales only their difference,
+  ex2(rn(rn(m_c - top) * c)): two chunk maxes 64 apart near 2^30 had weighed
+  0.5 instead of 0.982. Re-recorded the same way (52 of 52 selected-forward
+  cases passed): inputs identical for all nine routes; output and LSE differ
+  for Hq32 top-k 1024 and 2048 (more than one chunk), which were replaced.
+  Hq32 top-k 512 (one chunk) is byte-identical.
 
 ### SM107 — 2026-12-25
 
