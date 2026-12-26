@@ -906,6 +906,18 @@ def _th_scales_follow_ragged_kv(facts, block=False):
     return None
 
 
+def _scale_offsets_need_ragged_kv(facts, block=False):
+    """Dense or paged K / V: a side-scale tensor carrying a ragged offset tensor is refused. Its rows would otherwise be
+    bound as ragged (token origins, no declared span) while the kernel addresses them by batch or page. Returns the decline
+    reason, or None."""
+    what = "block_descale" if block else "per-(token, KV head) descale"
+    scales = (facts.kv_block_descale_k_t, facts.kv_block_descale_v_t) if block else (facts.kv_descale_k_t, facts.kv_descale_v_t)
+    for port, scale in zip(("k", "v"), scales):
+        if getattr(scale, "ragged_offset", None) is not None:
+            return f"{what}_{port} carries a ragged offset tensor; only the scales of ragged (nonpaged THD) K / V do"
+    return None
+
+
 def _has_kv_descale(facts: "ga.SdpaGraphFacts") -> bool:
     return facts.kv_descale_k_t is not None or facts.kv_descale_v_t is not None
 
@@ -3285,10 +3297,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         ragged_kv = facts.thd and not facts.has_paged_kv
         if facts.mixed_qkv_ragged or facts.seq_q_trim or (ragged_kv and "block" not in capabilities.ragged_kv_descales):
             return "FP4_E2M1 K / V serve dense BSHD K / V with dense Q rows, paged K / V, or ragged K / V on rows that list them"
+        reason = _th_scales_follow_ragged_kv(facts, block=True) if ragged_kv else _scale_offsets_need_ragged_kv(facts, block=True)
+        if reason is not None:
+            return reason
         if ragged_kv:
-            reason = _th_scales_follow_ragged_kv(facts, block=True)
-            if reason is not None:
-                return reason
             if not getattr(cudnn._pybind_module._SdpaThdBinder, "supports_ragged_nvfp4_kv", False):
                 return "FP4_E2M1 K / V over ragged K / V require the matching native cuDNN Frontend extension"
         if facts.shape_overrides:
@@ -3310,10 +3322,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 return (
                     "per-(token, KV head) descale_k / descale_v serve dense BSHD K / V with dense Q rows, paged K / V, or ragged K / V on rows that list them"
                 )
+            reason = _th_scales_follow_ragged_kv(facts) if ragged_kv else _scale_offsets_need_ragged_kv(facts)
+            if reason is not None:
+                return reason
             if ragged_kv:
-                reason = _th_scales_follow_ragged_kv(facts)
-                if reason is not None:
-                    return reason
                 if not getattr(cudnn._pybind_module._SdpaThdBinder, "supports_ragged_kv_scale_th", False):
                     return "per-(token, KV head) descale_k / descale_v over ragged K / V require the matching native cuDNN Frontend extension"
             if facts.shape_overrides:

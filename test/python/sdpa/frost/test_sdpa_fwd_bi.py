@@ -3892,6 +3892,124 @@ def test_nvfp4_kv_ragged_kv_contract_refused(case, monkeypatch):
         run.launch()
 
 
+class _Planned(Exception):
+    """Raised by the patched ``_plans`` with the plan names the graph was offered, before any plan is built."""
+
+    def __init__(self, names):
+        super().__init__(names)
+        self.names = names
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in NVFP4_KV_DIMS or 128 not in TH_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103 / SM107")
+@pytest.mark.parametrize("side", ["k", "v"])
+@pytest.mark.parametrize("page", [None, 16], ids=["dense", "paged"])
+@pytest.mark.parametrize("fmt", ["nvfp4", "token_head"])
+def test_low_bit_kv_scale_offsets_refused_on_unragged_kv(fmt, page, side, monkeypatch):
+    """Over dense or paged K / V, a block-scale or per-key scale tensor carrying a ragged offset tensor gets no plan: its
+    rows would be bound as ragged (token origins, no declared span) while the kernel addresses them by batch or page."""
+    real_sdpa = _sdpa
+    attach = [False]
+
+    def sdpa(g, q, k, v, *args, descales=None, **kw):
+        if attach[0]:
+            b = q.get_dim()[0]
+            off = g.tensor(dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64)
+            descales[("block_descale_" if fmt == "nvfp4" else "descale_") + side].set_ragged_offset(off).set_ragged_offset_multiplier(1)
+        return real_sdpa(g, q, k, v, *args, descales=descales, **kw)
+
+    def plans(g, bi=True):
+        g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+        g.validate()
+        g.build_operation_graph()
+        try:
+            g.create_execution_plans([cudnn.heur_mode.A])
+        except cudnn.cudnnGraphNotSupportedError as e:
+            raise _Planned([]) from e
+        raise _Planned([g.get_plan_name_at_index(i) for i in range(len(g.plans))])
+
+    monkeypatch.setattr(sys.modules[__name__], "_sdpa", sdpa)
+    monkeypatch.setattr(sys.modules[__name__], "_plans", plans)
+    if fmt == "nvfp4":
+        reqs = _nvfp4_problem(128)
+        build = lambda: _nvfp4_dense(reqs, _full(reqs), 128, page=page)
+    else:
+        reqs = _th_problem(128)
+        build = lambda: _dense(reqs, _full(reqs), 128, torch.bfloat16, page=page)
+    offered = {}
+    for attach[0] in (False, True):
+        with pytest.raises(_Planned) as planned:
+            build()
+        offered[attach[0]] = [n for n in planned.value.names if n.startswith(BI)]
+    assert offered[False], "control: the graph without the offset tensor gets a plan"
+    assert not offered[True], offered[True]
+
+
+class _FakeTensor:
+    def __init__(self, uid, dim, stride, ragged=True):
+        self.uid, self.dim, self.stride, self.ragged_offset = uid, dim, stride, object() if ragged else None
+
+    def get_uid(self):
+        return self.uid
+
+    def get_dim(self):
+        return self.dim
+
+    def get_stride(self):
+        return self.stride
+
+
+class _FakePack:
+    """Observed buffer facts of a ragged-K/V call, without device memory: ``nbytes`` and the K / V (T, H, D) geometry."""
+
+    def __init__(self, nbytes, kv_geometry):
+        self.device, self._bytes, self._kv = 0, nbytes, kv_geometry
+        self.native = self
+
+    def pointer(self, i):
+        return 1 << 20
+
+    def observed_device(self, i):
+        return 2, 0
+
+    def observed_bytes(self, i):
+        return self._bytes[i]
+
+    def shape(self, i):
+        return self._kv[i][0]
+
+    def stride(self, i):
+        return self._kv[i][1]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("per_key", [False, True], ids=["nvfp4", "token_head"])
+def test_ragged_kv_scale_rows_bounded(per_key):
+    """Ragged side scales are staged at row (token origin + key) in 32-bit arithmetic: a K / V buffer whose rows, plus a
+    tile of dead keys, would reach 2^31 scale elements is refused per side at execute; one row less is accepted."""
+    from cudnn.sdpa.fwd.prepared import KvBlockScales, _SCALE_ROW_LIMIT, _SCALE_ROW_SLACK
+
+    d = 64
+    w, kv_bytes = (1, d) if per_key else (d // 16, d // 2)  # scale elements and K / V bytes per token (one KV head)
+    itemsize = 4 if per_key else 1
+    sf = [_FakeTensor(10 + p, [2, 1, 8, w], [8 * w, w, w, 1]) for p in range(2)]
+    kv = [_FakeTensor(20 + p, [2, 1, 8, d], [8 * d, d, d, 1]) for p in range(2)]
+    scales = KvBlockScales(sf[0], sf[1], per_key=per_key, kv=kv)
+    scales.prepare(lambda uid: uid)
+    largest = (_SCALE_ROW_LIMIT - w) // w - _SCALE_ROW_SLACK  # the most K / V tokens whose scale rows stay addressable
+
+    def read(k_tokens, v_tokens):
+        tokens = {20: k_tokens, 21: v_tokens}
+        nbytes = {10: k_tokens * w * itemsize, 11: v_tokens * w * itemsize, 20: k_tokens * kv_bytes, 21: v_tokens * kv_bytes}
+        geometry = {u: ((t, 1, kv_bytes), (kv_bytes, kv_bytes, 1)) for u, t in tokens.items()}
+        return scales.read(_FakePack(nbytes, geometry))
+
+    assert len(read(largest, 64)) == 4
+    for k_tokens, v_tokens in ((largest + 1, 64), (64, largest + 1)):
+        with pytest.raises(ValueError, match="2\\^31"):
+            read(k_tokens, v_tokens)
+
+
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in TH_KV_DIMS, reason="the class takes per-key FP8 K/V scales on SM90 / SM100 / SM103 / SM107")
 @pytest.mark.parametrize("d", [128, 256])

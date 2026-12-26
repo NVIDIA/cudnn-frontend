@@ -718,6 +718,12 @@ class KvDescale:
         return scale, (None if iv is None else read_runtime_scale(pack, iv, "descale_v"))
 
 
+# Ragged side scales: the largest scale element index the 32-bit row arithmetic of the scale staging reaches, and the dead
+# keys past a sequence's last key it may address (a key tile plus the D256 pair's row offset).
+_SCALE_ROW_LIMIT = 2**31 - 1
+_SCALE_ROW_SLACK = 256
+
+
 class KvBlockScales:
     """K / V side scales bound per call: NVFP4's E4M3 block scales, or (``per_key``) the FP32 per-(token, KV head)
     scales of FP8 K / V. Holds the graph-declared geometry (fixed at plan time) and, per call, the bound addresses, as
@@ -745,8 +751,8 @@ class KvBlockScales:
             ragged = getattr(t, "ragged_offset", None) is not None
             self._spans.append(0 if ragged else itemsize * (1 + sum((d - 1) * v for d, v in zip(dims, st))))
             if ragged:
-                if x is None:
-                    raise ValueError("cudnn.sdpa: ragged K / V scales need their K / V tensors")
+                if x is None or getattr(x, "ragged_offset", None) is None:
+                    raise ValueError("cudnn.sdpa: scales with a ragged offset tensor need ragged (nonpaged THD) K / V")
                 row = (dims[1] - 1) * st[1] + (dims[3] - 1) * st[3] + 1
                 self._ragged.append(((st[2], row), (x.get_uid(), int(x.get_stride()[2]) // kv_pack)))
             else:
@@ -803,6 +809,10 @@ class KvBlockScales:
                 tokens, kv_tokens = self._tokens(have // self._itemsize, ts, row), self._bound_tokens(pack.native, kv_i, kv_have, kv_ts, name)
                 if tokens < kv_tokens:
                     raise ValueError(f"cudnn.sdpa: ragged {name} holds {tokens} tokens; its K / V buffer holds {kv_tokens}")
+                # The kernels stage a scale at row (token origin + key) in 32-bit arithmetic: every row a key of this K / V
+                # buffer can reach, plus a tile of dead keys past it, must stay below 2^31 scale elements.
+                if (kv_tokens + _SCALE_ROW_SLACK) * ts + row > _SCALE_ROW_LIMIT:
+                    raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V buffer holds {kv_tokens} tokens; its scale rows must stay below 2^31 elements")
             out += [ptr, strides]
         return tuple(out)
 
