@@ -368,10 +368,11 @@ def test_sm80_small_grid_decode_class_reads_the_planner():
     assert pt.class_key(row, f(dtype=cudnn.data_type.HALF))[8] == "gqa"
     assert pt.class_key(row, f(s_q=2))[8] != "gqa_fill"  # multi-token decode keeps its own classes
     assert pt.class_key(row, f(has_paged_kv=False))[8] != "gqa_fill"
-    # caches shorter than the study measured keep `gqa`, including one 32-key tile the planner leaves unsplit
+    # caches outside the range the study measured keep `gqa`, including one 32-key tile the planner leaves unsplit
     short = dict(h_q=16, h_kv=2, d_qk=256, d_v=256)
-    assert pt.class_key(row, f(s_kv=pt.SM80_SMALL_GRID_MIN_S_KV, **short))[8] == "gqa_fill"
-    for s_kv in (32, pt.SM80_SMALL_GRID_MIN_S_KV - 1):
+    for s_kv in (pt.SM80_SMALL_GRID_MIN_S_KV, pt.SM80_SMALL_GRID_MAX_S_KV):
+        assert pt.class_key(row, f(s_kv=s_kv, **short))[8] == "gqa_fill", s_kv
+    for s_kv in (32, pt.SM80_SMALL_GRID_MIN_S_KV - 1, pt.SM80_SMALL_GRID_MAX_S_KV + 1):
         assert pt.class_key(row, f(s_kv=s_kv, **short))[8] == "gqa", s_kv
 
 
