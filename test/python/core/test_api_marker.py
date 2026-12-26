@@ -156,6 +156,8 @@ def test_jax_tracing_emits_no_api_range(ranges):
         ("swiglu_nvfp4_quantize_forward", "torch"),
         ("swiglu_nvfp4_quantize_backward", "torch"),
         ("nvfp4_adamw_step_forward", "torch"),
+        ("grouped_gemm_forward", "torch"),
+        ("grouped_gemm_glu_forward", "torch"),
     ],
 )
 def test_first_marked_ops(name, framework):
