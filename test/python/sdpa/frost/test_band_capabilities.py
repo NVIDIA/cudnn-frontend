@@ -57,6 +57,8 @@ def _compiler_targets_available(monkeypatch):
 # test_sdpa_bwd_explicit_engines pins the selector and test_sdpa_bwd_sm89 pins the Ada owner.
 # The SM100 / SM107 batch-invariant swap-AB and quadrant placements serve only decode steps of at most eight / 32 live rows, which
 # this matrix's dense baseline cannot sample; their masks are checked row for row against engine 20572 in test_sdpa_fwd_bi.py.
+# The SM107 D64/D128 swap-AB decode row likewise serves only steps of at most eight live rows; its band claims are the SM100
+# D256 swap-AB row's, which this matrix samples, and test_sdpa_fwd_decode_swap_ab_d128_sm107.py runs its window on Rubin.
 _BAND_OWNED = frozenset(
     {
         "sdpa_fwd_sm100_d512_mxfp8_retained_p",
@@ -66,6 +68,7 @@ _BAND_OWNED = frozenset(
         "sdpa_fwd_sm100_bi_quad",
         "sdpa_fwd_sm107_bi_swap",
         "sdpa_fwd_sm107_bi_quad",
+        "sdpa_fwd_sm107_shared_swap_ab",
     }
 )
 
@@ -287,7 +290,7 @@ def _values(kind: str, caps, d_qk: int, d_v: int) -> dict:
         device_sm_count=1024,
         scale=0.1,
     )
-    if getattr(caps, "implementation", "") in {"sdpa_fwd_sm100_d128_fp8_swap_ab", "sdpa_fwd_sm107_d128_fp8_swap_ab"}:
+    if getattr(caps, "implementation", "") in {"sdpa_fwd_sm100_d128_fp8_swap_ab", "sdpa_fwd_sm107_d128_fp8_swap_ab", "sdpa_fwd_sm90_decode_fp8"}:
         # This body has eight live query columns. A 128-row sample would
         # exercise its implementation boundary before any mask decision.
         values["s_q"] = 1
@@ -616,7 +619,7 @@ def test_geometry_relations_do_not_change_the_band_decision():
         caps = dataclasses.replace(spec.capabilities, select_implementation=None) if kind == "bwd" else spec.capabilities
         expected = None if declares(caps, right=band.RIGHT_CAUSAL) else band.feature_reason(band.LABEL_RIGHT_CAUSAL)
         geometries = ((128, 128), (64, 128), (256, 128))
-        if getattr(caps, "implementation", "") in {"sdpa_fwd_sm100_d128_fp8_swap_ab", "sdpa_fwd_sm107_d128_fp8_swap_ab"}:
+        if getattr(caps, "implementation", "") in {"sdpa_fwd_sm100_d128_fp8_swap_ab", "sdpa_fwd_sm107_d128_fp8_swap_ab", "sdpa_fwd_sm90_decode_fp8"}:
             # Exercise all three relations within the eight-column domain.
             geometries = ((4, 4), (4, 8), (8, 4))
         for s_q, s_kv in geometries:

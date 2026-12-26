@@ -13,9 +13,11 @@ QUERY_TILES = (16, 32)
 CGA = 1
 
 # The in-launch reduction of the split partials (the engine's CLUSTER_K_REDUCE knob; kernel.py compile(cluster_combine=True)).
-# One unit's chunks form one thread-block cluster and reduce with the separate pass's lean group, which holds 8 splits.
-CLUSTER_REDUCE_SPLITS = (2, 8)
+# One unit's chunks form one thread-block cluster (non-portable past 8) and reduce with the separate pass's lean group
+# (G_LEAN_SMALL up to 8 splits, G_S up to 16).
+CLUSTER_REDUCE_SPLITS = (2, 16)
 CLUSTER_REDUCE_QUERY_TILE = 16
+CLUSTER_REDUCE_D_SHAPES = ((256, 256), (128, 128))
 # The form's head widths: whole warps of the epilogue (its range guard sits in front of a warp-collective load).
 CLUSTER_REDUCE_WIDTH_STEP = 32
 # The compute capabilities the form has run on. Another part of the line stays declined until a device run exists for it.
@@ -54,6 +56,40 @@ def bi_cluster_fold_decline(*, device_cc, split_kv, kv_chunk_split, d_v, gathere
 D128_LIVE16_CCS = ((10, 0),)
 
 
+def d512_live_columns(s_q: int, group: int) -> int:
+    """The D512 envelope's live Q columns for ``s_q`` tokens of ``group`` packed heads (8 or 16), or 0 where it does not serve
+    them: one 16-row tile, whose three 64 KiB half-width K/V slots leave no shared memory for a wider one."""
+    rows = s_q * group
+    return 8 if 0 < rows <= 8 else 16 if rows <= 16 else 0
+
+
+def d512_decline(facts, group: int):
+    """Why the D512 envelope does not serve this graph, or None: paged K/V of whole TMA boxes, outside the batch-invariant
+    class, without per-key or score-output stores."""
+    if (facts.d_qk, facts.d_v) != (512, 512):
+        return "D512 half swap-AB serves exact D512/V512"
+    from cudnn import data_type
+
+    if facts.dtype not in (data_type.HALF, data_type.BFLOAT16) or facts.is_fp8 or facts.is_mxfp8 or not facts.uniform_dtype:
+        return "D512 half swap-AB serves matching FP16/BF16 Q/K/V/O"
+    if tuple(facts.device_cc or ()) != (10, 0):
+        return "D512 half swap-AB is measured on compute capability 10.0 only"
+    if not facts.has_paged_kv or facts.page_size < 8:
+        return "D512 half swap-AB requires paged K/V with pages of at least 8 keys"
+    if facts.batch_invariant:
+        return "D512 half swap-AB has no batch-invariant form"
+    if facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp:
+        return "D512 half swap-AB has no bias, KV-mask or score-output stores"
+    if not d512_live_columns(facts.s_q, group):
+        return "D512 half swap-AB serves at most sixteen packed query rows"
+    if 16 % group:
+        return "D512 half swap-AB packs a KV-head group that divides its 16-row tile"
+    # Batch rides gridDim.y (CUDA cap 65535); past it the role-split body's flat LPT grid serves the graph.
+    if facts.b > 65535:
+        return "D512 half swap-AB launches batch on gridDim.y, at most 65535"
+    return None
+
+
 def d128_live_columns(s_q: int, group: int, device_cc) -> int:
     """The D128 envelope's live Q columns for ``s_q`` tokens of ``group`` packed heads, or 0 where it does not serve them: up
     to eight rows on two four-warp softmax groups; nine to sixteen on one, on ``D128_LIVE16_CCS`` and for a group that divides
@@ -78,8 +114,8 @@ def cluster_reduce_decline(
     lo, hi = CLUSTER_REDUCE_SPLITS
     if tuple(device_cc) not in CLUSTER_REDUCE_VERIFIED_CCS:
         return "CLUSTER_K_REDUCE=1 is verified on compute capability 10.0 only; it is unverified on this device"
-    if tuple(d_shape) != (256, 256) or tile != CLUSTER_REDUCE_QUERY_TILE:
-        return "CLUSTER_K_REDUCE=1 is implemented on the 16-column D256 swap-AB rendering"
+    if tuple(d_shape) not in CLUSTER_REDUCE_D_SHAPES or tile != CLUSTER_REDUCE_QUERY_TILE:
+        return "CLUSTER_K_REDUCE=1 is implemented on the 16-column D256 and the paged D128 swap-AB renderings"
     if not lo <= split_kv <= hi:
         return f"CLUSTER_K_REDUCE=1 needs {lo} to {hi} KV chunks (SPLIT_KV) in one thread-block cluster"
     if q_rows is not None and q_rows > tile:
@@ -110,9 +146,16 @@ def mismatch(facts, knobs):
             return "D128 half swap-AB requires paged KV, TILE_M=16 and at most eight live Q columns (sixteen on cc 10.0 for a group dividing the tile)"
         if facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp:
             return "D128 half swap-AB has no bias, KV-mask or score-output stores"
+    if padded_shape(facts) == (512, 512):
+        if tile != 16:
+            return "D512 half swap-AB requires TILE_M=16"
+        reason = d512_decline(facts, group)
+        if reason is not None:
+            return reason
     if group > tile:
         return "D256 swap-AB packs a whole KV-head group, which must fit TILE_M (N_Q)"
-    if knobs is not None and knobs.pack_gqa and not pack_gqa_supported(facts.h_q, facts.h_kv, partial=True):
+    # The D128 rendering packs any whole group within its live columns; dead columns are tail rows.
+    if knobs is not None and knobs.pack_gqa and padded_shape(facts) == (256, 256) and not pack_gqa_supported(facts.h_q, facts.h_kv, partial=True):
         return "D256 swap-AB retains the SM100 half PackGQA head-ratio domain"
     if knobs is not None and knobs.sched_policy not in (None, 0):
         return "D256 swap-AB has the direct grid only (SCHED_POLICY=0)"

@@ -137,15 +137,15 @@ def _code_lines(src):
     return "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
 
 
-_BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|KEY_MASK\)|GATHER\)|GATHER_FENCE\))")
+_BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|KEY_MASK\)|GATHER\)|GATHER_FENCE\)|TH_KV\))")
 # ``not BI or ...`` holds whenever BI is false: its body is the arm both arches compile.
 _NOT_BI_BRANCH = re.compile(r"^(\s*)if cutlass\.const_expr\(not BI or ")
 
 
 def _without_bi_branches(src):
     """The SM100 body with the batch-invariant class's branches taken false: every ``if cutlass.const_expr(BI...)`` body
-    (and its ``key_mask`` input's ``KEY_MASK`` branches and its small-page gather stage's ``GATHER`` / ``GATHER_FENCE``
-    branches) dropped and its ``else:`` body kept, dedented; an ``if cutlass.const_expr(not BI or ...)`` body is kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
+    (and its ``key_mask`` input's ``KEY_MASK`` branches, its small-page gather stage's ``GATHER`` / ``GATHER_FENCE``
+    branches and its per-key FP8 scales' ``TH_KV`` branches) dropped and its ``else:`` body kept, dedented; an ``if cutlass.const_expr(not BI or ...)`` body is kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
     that are false whenever the config has no ``BI`` / ``KEY_MASK`` / ``GATHER_WARPS`` field (every SM107 config), so the
     kept text is what both arches compile and stays compared line for line."""
     lines, out, i = src.splitlines(), [], 0
@@ -257,7 +257,9 @@ def test_sm107_decode_body_matches_the_sm100_body():
     the epilogue's per-thread load guard, the knob marker), the SM100 batch-invariant class (its
     ``const_expr(BI)`` branches taken false, its ``_bi_*`` functions, and its pinned hooks), the class's ``key_mask`` input
     (its ``const_expr(KEY_MASK)`` branches taken false, its host entries and its pinned hooks), the class's small-page
-    gather stage (its ``const_expr(GATHER)`` branches taken false and its pinned hooks), and the header prose. The
+    gather stage (its ``const_expr(GATHER)`` branches taken false and its pinned hooks), the class's per-(token, KV head)
+    FP8 scales (its ``const_expr(TH_KV)`` branches taken false, its ``_th_*`` functions, its scale-pool kernel arguments and
+    its pinned hooks), the class's NVFP4 K/V helpers (its ``_nvfp4_*`` functions), and the header prose. The
     optional cluster reducer and
     its host/compiler bindings are separate implementations, exercised by the cluster
     binding/GPU suites. A change to the shared partial producer still fails here."""
@@ -271,12 +273,14 @@ def test_sm107_decode_body_matches_the_sm100_body():
         lines = src.splitlines(keepends=True)
         omitted = set()
         for node in ast.parse(src).body:
-            if isinstance(node, ast.FunctionDef) and (node.name in ("compile", "cluster_combine_supported") or node.name.startswith(("_bi_", "_host"))):
+            if isinstance(node, ast.FunctionDef) and (
+                node.name in ("compile", "cluster_combine_supported") or node.name.startswith(("_bi_", "_host", "_th_", "_nvfp4_"))
+            ):
                 start = min([node.lineno] + [d.lineno for d in node.decorator_list])
                 omitted.update(range(start, node.end_lineno + 1))
             if isinstance(node, ast.FunctionDef) and node.name == "_kernel":
                 for arg in node.args.args:
-                    if arg.arg in ("final_o_tensor", "final_lse_tensor", "n_head_groups", "o_scale"):
+                    if arg.arg in ("final_o_tensor", "final_lse_tensor", "n_head_groups", "o_scale", "sf_k_tensor", "sf_v_tensor"):
                         omitted.update(range(arg.lineno, arg.end_lineno + 1))
                 tail = node.body[-1]
                 if isinstance(tail, ast.If) and ast.unparse(tail.test) == "cutlass.const_expr(final_o_tensor is not None)":
@@ -314,7 +318,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
         ): "",
         # The in-launch reduction of a split (CLUSTER_K_REDUCE) exists on the SM100 tile only. Each hook is
         # pinned as exact text, so an edit to one fails here; the partial producer around them stays shared.
-        "from cudnn.sdpa.fwd.kernels.sm100.split_combine import G_LEAN_SMALL as _FOLD_MAX_SPLITS, lean_fold_quad, lean_fold_stats": "",
+        "from cudnn.sdpa.fwd.kernels.sm100.split_combine import G_S as _FOLD_MAX_SPLITS, lean_fold_quad, lean_fold_stats": "",
         "    reduce_follows: cutlass.Constexpr[bool] = False,": "",
         "\n".join(
             (
@@ -326,6 +330,15 @@ def test_sm107_decode_body_matches_the_sm100_body():
         ): "                if n_tiles > cutlass.Int32(0):",
         "            reduce_follows=final_o_tensor is not None,": "",
         "CLUSTER_COMBINE_BY_KNOB = True": "",
+        # The 16-column tile's one redux.sync max per column exists on the SM100 tile only; SM107 keeps the butterfly.
+        "from cudnn.frost.tile_dsl.rowwise import _target_has_redux_f32": "",
+        "\n".join(
+            (
+                "    if cutlass.const_expr(COLS == 16 and _target_has_redux_f32()):",
+                '        m = cute.arch.warp_redux_sync(x, "fmax")',
+                "        return cute.math.max(m, m, ftz=True)",
+            )
+        ): "",
         # The batch-invariant class's hooks outside its branches (taken false above) and its _bi_* functions: imports,
         # the BI constants, its register state, the raw-score reduction, the second row-sum parity slot.
         "from cudnn.frost.tile_dsl import fp_rn": "",
@@ -335,8 +348,8 @@ def test_sm107_decode_body_matches_the_sm100_body():
             (
                 'BI = bool(getattr(CFG, "BI", 0))',
                 'BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))',
-                "if BI and (N_Q != 16 or TILE_O not in (128, 256)):",
-                '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256")',
+                'if BI and (TILE_O not in (128, 256) or not (N_Q == 16 or (N_Q == 32 and TILE_O == 256 and int(getattr(CFG, "DTYPE_KV", -1)) in (0, 1, 4)))):',
+                '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256, or the 32-row tile for low-bit K/V at D256")',
             )
         ): "",
         # The class's split walk (multi-chunk and persistent split CTAs), whose code is its _bi_* functions.
@@ -348,6 +361,8 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 'BI_PERSIST_CTAS = int(getattr(CFG, "BI_PERSIST_CTAS", 0))',
             )
         ): "",
+        # The class's in-launch fold bound, read only by cluster_combine_supported.
+        "BI_FOLD_MAX_SPLITS = 8": "",
         "\n".join(
             (
                 "    ms_vec = cutlass.Vector.from_elements(tuple(NEG_INF for _ in range(COLS)), cutlass.Float32)",
@@ -366,7 +381,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
         ): "",
         "RED_WORDS * (2 if BI else 1)": "RED_WORDS",
         # The batch-invariant class's key_mask input outside its branches.
-        "import row_max_for_exp2, sdpa_key_mask_tensor, sdpa_operand_tensors": "import row_max_for_exp2, sdpa_operand_tensors",
+        "import _bshd as _bshd_view, row_max_for_exp2, sdpa_key_mask_tensor, sdpa_operand_tensors": "import row_max_for_exp2, sdpa_operand_tensors",
         "\n".join(
             (
                 'KEY_MASK = bool(getattr(CFG, "KEY_MASK", 0))',
@@ -379,7 +394,20 @@ def test_sm107_decode_body_matches_the_sm100_body():
         "\n    key_mask: Optional[cute.Tensor] = None,": "",
         '\n            **({"key_mask": key_mask} if KEY_MASK else {}),': "",
         # The batch-invariant class's small-page gather stage (kernels/_load_stage.py) outside its branches.
-        "from cudnn.sdpa.fwd.kernels._load_stage import GATHER_CONSUMER_FENCE, PagedSource, Ring, gather_k_ahead_of_v, gather_key_stride": "",
+        "\n".join(
+            (
+                "from cudnn.sdpa.fwd.kernels._load_stage import (",
+                "    GATHER_CONSUMER_FENCE,",
+                "    PagedSource,",
+                "    Ring,",
+                "    _arrive_noinc,",
+                "    _copy16,",
+                "    gather_k_ahead_of_v,",
+                "    gather_key_stride,",
+                "    gather_wait_all,",
+                ")",
+            )
+        ): "",
         "\n".join(
             (
                 'GATHER_WARPS = int(getattr(CFG, "GATHER_WARPS", 0))',
@@ -392,7 +420,18 @@ def test_sm107_decode_body_matches_the_sm100_body():
             )
         ): "",
         "init_count=1 + GATHER_THREADS,": "init_count=1,",
-        # The batch-invariant class's FP8 K/V converter warps outside its branches.
+        # The class's per-(token, KV head) FP8 scales (TH_KV) outside its branches and its _th_* functions.
+        "\n"
+        + "\n".join(
+            (
+                'TH_KV = bool(getattr(CFG, "KV_SCALE_TH", 0))',
+                "if TH_KV and (not MIXED_FP8_KV or O_SCALE or not PAGED_KV):",
+                '    raise ValueError("swap-AB per-key K / V scales: paged FP8 K/V without o_scale")',
+            )
+        ): "",
+        "\n    th=None,": "",
+        '\n            **({"th": (sf_k_tensor, sf_v_tensor, block_table_tensor, block_table_v_tensor)} if TH_KV else {}),': "",
+        # The batch-invariant class's low-bit (FP8 / NVFP4) K/V converter warps outside its branches and its _nvfp4_* helpers.
         "from cudnn.frost.tile_dsl.mma import mma_ss, mma_ts": "from cudnn.frost.tile_dsl.mma import mma_ss",
         "from cudnn.frost.tile_dsl.swizzle import swizzle_xor": "",
         "from cutlass.cute.arch.nvvm_wrappers import inline_ptx": "",
@@ -400,7 +439,13 @@ def test_sm107_decode_body_matches_the_sm100_body():
         "\n".join(
             (
                 'MIXED_FP8_KV = int(getattr(CFG, "DTYPE_KV", -1)) in (0, 1)',
-                "KV_STORAGE_DTYPE = (cutlass.Float8E4M3FN if CFG.DTYPE_KV == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE",
+                'NVFP4_KV = int(getattr(CFG, "DTYPE_KV", -1)) == 4',
+                "LOW_BIT_KV = MIXED_FP8_KV or NVFP4_KV",
+                "KV_PACK = 2 if NVFP4_KV else 1",
+                'V_SF_SWIZZLED = bool(getattr(CFG, "V_SF_SWIZZLED", 0))',
+                "if V_SF_SWIZZLED and not NVFP4_KV:",
+                '    raise ValueError("swap-AB: the swizzled V scale layout is NVFP4 K/V\'s")',
+                "KV_STORAGE_DTYPE = cutlass.Uint8 if NVFP4_KV else (cutlass.Float8E4M3FN if CFG.DTYPE_KV == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE",
                 'O_SCALE = bool(getattr(CFG, "O_SCALE", 0))',
                 'CONVERT_WARPS = int(getattr(CFG, "CONVERT_WARPS", 0))',
                 "CONVERT_WARP0 = CFG.TMALDG_WARP_ID + 1",
@@ -409,15 +454,35 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 "CVT_VIA_F16 = (CUDA_VERSION.major, CUDA_VERSION.minor) < (13, 2)",
                 "HALF_ROWS = TILE_N // 2",
                 "RAW_HALF_ELEMS = kvBufferElems // 2",
+                "RAW_ROW_BYTES = GRANU_ELEMS // KV_PACK",
+                "RAW_HALF_BYTES = RAW_HALF_ELEMS // KV_PACK",
+                "SF_ROW = TILE_K // 16",
+                "RAW_SF_OFF = RAW_HALF_BYTES",
                 "FP8_BOX_ROWS = min(KV_BOX_ROWS, HALF_ROWS)",
+                "RAW_GATHER = LOW_BIT_KV and PAGED_KV and PAGE_SIZE < 8",
+                "RAW_GRANULES = TILE_K // (16 * KV_PACK)",
+                "RAW_KEY_STRIDE = 32 // RAW_GRANULES if LOW_BIT_KV else 1",
+                'COPY_WARPS = int(getattr(CFG, "COPY_WARPS", 0))',
+                "RAW_PARTS = 1 + COPY_WARPS if RAW_GATHER else 1",
                 "K_TMEM_OFF = 128",
-                "if MIXED_FP8_KV:",
+                "COPY_WARP0 = CONVERT_WARP0 + CONVERT_WARPS",
+                "if COPY_WARPS and not RAW_GATHER:",
+                '    raise ValueError("swap-AB copy warps serve FP8 K/V over pages below one TMA box only")',
+                "if LOW_BIT_KV:",
                 "    TMEM_COLS = 512",
-                "TMEM_BAR_THREADS = 32 * (SOFTMAX_WARPS + 1) + (32 * CONVERT_WARPS if MIXED_FP8_KV else 0)",
-                "if (MIXED_FP8_KV or O_SCALE) and not (",
-                "    BI and MIXED_FP8_KV and CONVERT_WARPS == 4 and RAW_STAGES == 5 and STAGES == 2 and TILE_K == 256 and not GATHER and not KEY_MASK",
+                "TMEM_BAR_THREADS = 32 * (SOFTMAX_WARPS + 1) + (32 * CONVERT_WARPS if LOW_BIT_KV else 0)",
+                "if (LOW_BIT_KV or O_SCALE) and not (",
+                "    BI and LOW_BIT_KV and CONVERT_WARPS == 4 and RAW_STAGES == (5 if N_Q == 16 else 4) and STAGES == 2 and TILE_K == 256 and not GATHER and not KEY_MASK",
                 "):",
                 '    raise ValueError("swap-AB FP8 K/V (o_scale is its descale_v): the batch-invariant D256 tile with its converter warps, no gather or key mask")',
+            )
+        ): "",
+        # FP8 K/V's copy warps (pages below one TMA box): the TMA-role warp's part index.
+        "\n".join(
+            (
+                "def _fp8_part(fp8):",
+                '    """The TMA-role warp\'s copy part (0: the TMA warp itself), appended to its ``fp8`` tuple under COPY_WARPS."""',
+                "    return fp8[6] if len(fp8) > 6 else cutlass.Int32(0)",
             )
         ): "",
         # FP8 K/V's converter warps join the TMEM base hand-off.
@@ -431,6 +496,272 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 "    v_pool: Optional[cute.Tensor] = None,",
             )
         ): "",
+        # The D512 tile (TILE_K 512) on the SM100 tile only: each K / V tile is D_PARTS ring slots of 256 head-dim columns,
+        # one MMA per part. Each block is pinned as exact text, its ring waits and arrives included.
+        "\n".join(
+            (
+                "SLOT_K = min(TILE_K, 256)",
+                "D_PARTS = TILE_K // SLOT_K",
+                "SLOT_ITERS = QK_ITERS // D_PARTS",
+                "O_BLOCKS_PER_PART = (TILE_O // 128) // D_PARTS",
+                "qBufferElems = N_Q * TILE_K",
+                "kvBufferElems = TILE_N * SLOT_K",
+            )
+        ): "\n".join(
+            (
+                "qBufferElems = N_Q * TILE_K",
+                "kvBufferElems = TILE_N * TILE_K",
+            )
+        ),
+        "\n".join(
+            (
+                "O_BLOCKS = TILE_O // 128",
+                "O_OFF = tuple((2 + b) * N_Q for b in range(O_BLOCKS))",
+                "TMEM_COLS = 32",
+                "while TMEM_COLS < (2 + max(O_BLOCKS, 2)) * N_Q:",
+                "    TMEM_COLS *= 2",
+            )
+        ): "\n".join(
+            (
+                "O_OFF = (2 * N_Q, 3 * N_Q)",
+                "TMEM_COLS = 32",
+                "while TMEM_COLS < 4 * N_Q:",
+                "    TMEM_COLS *= 2",
+                "O_BLOCKS = TILE_O // 128",
+            )
+        ),
+        "    d0: cutlass.Constexpr[int] = 0,": "",
+        "\n".join(
+            (
+                "            tma(cutlass.Int32(d0), kv_head_idx, row_in_page, page),",
+                "            mbar,",
+                "            cta_group=1,",
+                "        )",
+                "@cute.jit",
+                "def _load_kv(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar, d0: cutlass.Constexpr[int] = 0):",
+                '    """One K or V slot (TILE_N keys x SLOT_K from head-dim element ``d0``) into ``smem_tile``: dense TMA box or',
+                '    the paged block-table walk."""',
+                "    if cutlass.const_expr(PAGED_KV):",
+                "        _paged_load_tile(",
+                "            smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar, KV_BOX_ROWS, KV_BOXES, GRANU_ELEMS, d0",
+                "        )",
+                "    else:",
+                "        tma_load_tile(smem_tile, tma(cutlass.Int32(d0), kv_head_idx, kv_tile * cutlass.Int32(TILE_N), batch_idx), mbar, cta_group=1)",
+            )
+        ): "\n".join(
+            (
+                "            tma(cutlass.Int32(0), kv_head_idx, row_in_page, page),",
+                "            mbar,",
+                "            cta_group=1,",
+                "        )",
+                "@cute.jit",
+                "def _load_kv(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar):",
+                '    """One K or V tile (TILE_N keys x TILE_K) into ``smem_tile``: dense TMA box or',
+                '    the paged block-table walk."""',
+                "    if cutlass.const_expr(PAGED_KV):",
+                "        _paged_load_tile(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar, KV_BOX_ROWS, KV_BOXES, GRANU_ELEMS)",
+                "    else:",
+                "        tma_load_tile(smem_tile, tma(cutlass.Int32(0), kv_head_idx, kv_tile * cutlass.Int32(TILE_N), batch_idx), mbar, cta_group=1)",
+            )
+        ),
+        "\n".join(
+            (
+                "        for h in cutlass.range_constexpr(D_PARTS):",
+                "            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)",
+                "            bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())",
+                "            _load_kv(",
+                "                sKV[kv_state.idx],",
+                "                tma_k,",
+                "                block_table_tensor,",
+                "                batch_idx,",
+                "                kv_head_idx,",
+                "                n_pages_b,",
+                "                first_page_b,",
+                "                lo,",
+                "                bars.mb_kv_full[kv_state.idx].smem_ptr,",
+                "                h * SLOT_K,",
+                "            )",
+                "            kv_state = advance(kv_state, STAGES)",
+                "        for i in cutlass.range(0, n_tiles, 1, unroll=1):",
+                "            kv_tile = lo + i",
+                "            if i + cutlass.Int32(1) < n_tiles:",
+                "                for h in cutlass.range_constexpr(D_PARTS):",
+                "                    bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)",
+                "                    bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())",
+                "                    _load_kv(",
+                "                        sKV[kv_state.idx],",
+                "                        tma_k,",
+                "                        block_table_tensor,",
+                "                        batch_idx,",
+                "                        kv_head_idx,",
+                "                        n_pages_b,",
+                "                        first_page_b,",
+                "                        kv_tile + cutlass.Int32(1),",
+                "                        bars.mb_kv_full[kv_state.idx].smem_ptr,",
+                "                        h * SLOT_K,",
+                "                    )",
+                "                    kv_state = advance(kv_state, STAGES)",
+                "            for h in cutlass.range_constexpr(D_PARTS):",
+                "                bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)",
+                "                bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())",
+                "                _load_kv(",
+                "                    sKV[kv_state.idx],",
+                "                    tma_v,",
+                "                    block_table_v_tensor,",
+                "                    batch_idx,",
+                "                    kv_head_idx,",
+                "                    n_pages_b,",
+                "                    first_page_b,",
+                "                    kv_tile,",
+                "                    bars.mb_kv_full[kv_state.idx].smem_ptr,",
+                "                    h * SLOT_K,",
+                "                )",
+                "                kv_state = advance(kv_state, STAGES)",
+            )
+        ): "\n".join(
+            (
+                "        bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)",
+                "        bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())",
+                "        _load_kv(sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr)",
+                "        kv_state = advance(kv_state, STAGES)",
+                "        for i in cutlass.range(0, n_tiles, 1, unroll=1):",
+                "            kv_tile = lo + i",
+                "            if i + cutlass.Int32(1) < n_tiles:",
+                "                bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)",
+                "                bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())",
+                "                _load_kv(",
+                "                    sKV[kv_state.idx],",
+                "                    tma_k,",
+                "                    block_table_tensor,",
+                "                    batch_idx,",
+                "                    kv_head_idx,",
+                "                    n_pages_b,",
+                "                    first_page_b,",
+                "                    kv_tile + cutlass.Int32(1),",
+                "                    bars.mb_kv_full[kv_state.idx].smem_ptr,",
+                "                )",
+                "                kv_state = advance(kv_state, STAGES)",
+                "            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)",
+                "            bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())",
+                "            _load_kv(",
+                "                sKV[kv_state.idx],",
+                "                tma_v,",
+                "                block_table_v_tensor,",
+                "                batch_idx,",
+                "                kv_head_idx,",
+                "                n_pages_b,",
+                "                first_page_b,",
+                "                kv_tile,",
+                "                bars.mb_kv_full[kv_state.idx].smem_ptr,",
+                "            )",
+                "            kv_state = advance(kv_state, STAGES)",
+            )
+        ),
+        "        K=SLOT_K,": "        K=TILE_K,",
+        "\n".join(
+            (
+                "        desc_Q = [sQ[0].shifted(h * SLOT_ITERS * N_Q * GRANU_ELEMS).desc() for h in range(D_PARTS)]",
+                "        for h in cutlass.range_constexpr(D_PARTS):",
+                "            slot0, phase0 = _kv_slot(cutlass.Int32(h), n_tiles)",
+                "            bars.mb_kv_full[slot0].wait(phase0)",
+                "            if cutlass.const_expr(h == 0):",
+                "                bars.mb_s_empty[0].wait(cutlass.Int32(1))",
+                "            nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)",
+                "            mma_ss(bmm1_desc, sK[slot0].desc(), desc_Q[h], tmem_raw.subview(cutlass.Int32(S_ACC_OFF[0])), accumulate=h > 0)",
+                "            elect_p = nvvm.elect_sync()",
+                "            if cutlass.const_expr(h == D_PARTS - 1):",
+                "                bars.mb_s_full[0].arrive(cta_group=1, pred=elect_p)",
+                "            bars.mb_kv_empty[slot0].arrive(cta_group=1, pred=elect_p)",
+                "        for i in cutlass.range(0, n_tiles, 1, unroll=1):",
+                "            if i + cutlass.Int32(1) < n_tiles:",
+                "                t_next = i + cutlass.Int32(1)",
+                "                par_next = t_next & cutlass.Int32(1)",
+                "                phase_s_empty = ((t_next // cutlass.Int32(2)) - cutlass.Int32(1)) & cutlass.Int32(1)",
+                "                s_off_next = _select_i32(par_next == cutlass.Int32(0), S_ACC_OFF[0], S_ACC_OFF[1])",
+                "                for h in cutlass.range_constexpr(D_PARTS):",
+                "                    slot_k, phase_k = _kv_slot(cutlass.Int32(D_PARTS) * (cutlass.Int32(2) * t_next - cutlass.Int32(1)) + cutlass.Int32(h), n_tiles)",
+                "                    bars.mb_kv_full[slot_k].wait(phase_k)",
+                "                    if cutlass.const_expr(h == 0):",
+                "                        bars.mb_s_empty[par_next].wait(phase_s_empty)",
+                "                    nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)",
+                "                    mma_ss(bmm1_desc, sK[slot_k].desc(), desc_Q[h], tmem_raw.subview(s_off_next), accumulate=h > 0)",
+                "                    elect_p1 = nvvm.elect_sync()",
+                "                    if cutlass.const_expr(h == D_PARTS - 1):",
+                "                        bars.mb_s_full[par_next].arrive(cta_group=1, pred=elect_p1)",
+                "                    bars.mb_kv_empty[slot_k].arrive(cta_group=1, pred=elect_p1)",
+                "            seq_v = _select_i32(i + cutlass.Int32(1) < n_tiles, cutlass.Int32(2) * i + cutlass.Int32(2), cutlass.Int32(2) * n_tiles - cutlass.Int32(1))",
+                "            par_cur = i & cutlass.Int32(1)",
+                "            phase_p = (i // cutlass.Int32(2)) & cutlass.Int32(1)",
+                "            accum = cutlass.Boolean(i > cutlass.Int32(0))",
+                "            for h in cutlass.range_constexpr(D_PARTS):",
+                "                slot_v, phase_v = _kv_slot(cutlass.Int32(D_PARTS) * seq_v + cutlass.Int32(h), n_tiles)",
+                "                bars.mb_kv_full[slot_v].wait(phase_v)",
+                "                if cutlass.const_expr(h == 0):",
+                "                    bars.mb_p_full[par_cur].wait(phase_p)",
+                "                nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)",
+                "                desc_P = sP[par_cur].desc()",
+                "                for b in cutlass.range_constexpr(O_BLOCKS_PER_PART):",
+                "                    mma_ss(",
+                "                        bmm2_desc,",
+                "                        sVt[slot_v].shifted(b * 2 * TILE_N * GRANU_ELEMS).desc(),",
+                "                        desc_P,",
+                "                        tmem_raw.subview(cutlass.Int32(O_OFF[h * O_BLOCKS_PER_PART + b])),",
+                "                        accumulate=accum,",
+                "                    )",
+                "                elect_p2 = nvvm.elect_sync()",
+                "                if cutlass.const_expr(h == D_PARTS - 1):",
+                "                    bars.mb_bmm2_done[par_cur].arrive(cta_group=1, pred=elect_p2)",
+                "                bars.mb_kv_empty[slot_v].arrive(cta_group=1, pred=elect_p2)",
+            )
+        ): "\n".join(
+            (
+                "        desc_Q = sQ[0].desc()",
+                "        slot0, phase0 = _kv_slot(cutlass.Int32(0), n_tiles)",
+                "        bars.mb_kv_full[slot0].wait(phase0)",
+                "        bars.mb_s_empty[0].wait(cutlass.Int32(1))",
+                "        nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)",
+                "        mma_ss(bmm1_desc, sK[slot0].desc(), desc_Q, tmem_raw.subview(cutlass.Int32(S_ACC_OFF[0])))",
+                "        elect_p = nvvm.elect_sync()",
+                "        bars.mb_s_full[0].arrive(cta_group=1, pred=elect_p)",
+                "        bars.mb_kv_empty[slot0].arrive(cta_group=1, pred=elect_p)",
+                "        for i in cutlass.range(0, n_tiles, 1, unroll=1):",
+                "            if i + cutlass.Int32(1) < n_tiles:",
+                "                t_next = i + cutlass.Int32(1)",
+                "                slot_k, phase_k = _kv_slot(cutlass.Int32(2) * t_next - cutlass.Int32(1), n_tiles)",
+                "                par_next = t_next & cutlass.Int32(1)",
+                "                phase_s_empty = ((t_next // cutlass.Int32(2)) - cutlass.Int32(1)) & cutlass.Int32(1)",
+                "                bars.mb_kv_full[slot_k].wait(phase_k)",
+                "                bars.mb_s_empty[par_next].wait(phase_s_empty)",
+                "                nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)",
+                "                s_off_next = _select_i32(par_next == cutlass.Int32(0), S_ACC_OFF[0], S_ACC_OFF[1])",
+                "                mma_ss(bmm1_desc, sK[slot_k].desc(), desc_Q, tmem_raw.subview(s_off_next))",
+                "                elect_p1 = nvvm.elect_sync()",
+                "                bars.mb_s_full[par_next].arrive(cta_group=1, pred=elect_p1)",
+                "                bars.mb_kv_empty[slot_k].arrive(cta_group=1, pred=elect_p1)",
+                "            seq_v = _select_i32(i + cutlass.Int32(1) < n_tiles, cutlass.Int32(2) * i + cutlass.Int32(2), cutlass.Int32(2) * n_tiles - cutlass.Int32(1))",
+                "            slot_v, phase_v = _kv_slot(seq_v, n_tiles)",
+                "            par_cur = i & cutlass.Int32(1)",
+                "            phase_p = (i // cutlass.Int32(2)) & cutlass.Int32(1)",
+                "            bars.mb_kv_full[slot_v].wait(phase_v)",
+                "            bars.mb_p_full[par_cur].wait(phase_p)",
+                "            nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)",
+                "            desc_P = sP[par_cur].desc()",
+                "            accum = cutlass.Boolean(i > cutlass.Int32(0))",
+                "            for blk in cutlass.range_constexpr(O_BLOCKS):",
+                "                mma_ss(",
+                "                    bmm2_desc,",
+                "                    sVt[slot_v].shifted(blk * 2 * TILE_N * GRANU_ELEMS).desc(),",
+                "                    desc_P,",
+                "                    tmem_raw.subview(cutlass.Int32(O_OFF[blk])),",
+                "                    accumulate=accum,",
+                "                )",
+                "            elect_p2 = nvvm.elect_sync()",
+                "            bars.mb_bmm2_done[par_cur].arrive(cta_group=1, pred=elect_p2)",
+                "            bars.mb_kv_empty[slot_v].arrive(cta_group=1, pred=elect_p2)",
+            )
+        ),
+        "        tma_loads_per_tile=SLOT_ITERS,": "        tma_loads_per_tile=QK_ITERS,",
+        "        tma_loads_per_tile=VO_ITERS // D_PARTS,": "        tma_loads_per_tile=VO_ITERS,",
     }
     a_src = "\n".join(a)
     for specialized, shared in sm100_only.items():
@@ -925,6 +1256,7 @@ def _run_graph(
     capture=None,
     gate=None,
     explicit_knobs=None,
+    d_v=None,
 ):
     """Build cuDNN's paged (``page`` > 0) or dense SDPA graph -- padded (per-batch
     ``seq_len_kv`` / ``seq_len_q``, the default) or, with ``padded=False`` on a dense cache
@@ -945,7 +1277,8 @@ def _run_graph(
     ``sigmoid(G)`` in fp32; the captured ``gate`` is the BSHD fp32 G.
 
     ``explicit_knobs`` builds a caller-selected public knob configuration, including
-    supported configurations that the default proposal list does not yet contain."""
+    supported configurations that the default proposal list does not yet contain.
+    ``d_v``: V / O width when it differs from ``d`` (D192/V128 rides the D256 tile)."""
     import cudnn
     import cudnn.sdpa  # noqa: F401
 
@@ -956,13 +1289,16 @@ def _run_graph(
     scale = 1.0 / math.sqrt(d)
     q_gpu = torch.randn(B, s_q, H, d, device=dev, dtype=dtype).transpose(1, 2)  # BHSD strides over a BSHD buffer
     k_dense = torch.randn(B, S, KH, d, device=dev, dtype=dtype)
-    v_dense = torch.randn(B, S, KH, d, device=dev, dtype=dtype)
+    d_v = d if d_v is None else d_v
+    v_dense = torch.randn(B, S, KH, d_v, device=dev, dtype=dtype)
     gate_gpu = None
     if gate is not None:
         gate_gpu = (
-            (torch.randn(B, s_q, H, d, device=dev) * 2.0 if gate == "random" else torch.full((B, s_q, H, d), float(gate), device=dev)).to(dtype).transpose(1, 2)
+            (torch.randn(B, s_q, H, d_v, device=dev) * 2.0 if gate == "random" else torch.full((B, s_q, H, d_v), float(gate), device=dev))
+            .to(dtype)
+            .transpose(1, 2)
         )
-    o_gpu = torch.empty(B, s_q, H, d, device=dev, dtype=dtype).transpose(1, 2)
+    o_gpu = torch.empty(B, s_q, H, d_v, device=dev, dtype=dtype).transpose(1, 2)
     seq_kv = torch.tensor(lens, dtype=torch.int32, device=dev)
     seq_q = torch.tensor(q_lens if q_lens is not None else [s_q] * B, dtype=torch.int32, device=dev)
     # ``sink``: False = no sink, True = random logits, a number = that logit on every head.
@@ -1003,11 +1339,11 @@ def _run_graph(
     if gate_gpu is not None:
         # The three-node gate tail: the sdpa output stays VIRTUAL but declared (dim + stride),
         # the mul output is the graph's real O (docs/operations/Attention.md, "Fused epilogue gate").
-        o.set_dim(q_gpu.shape).set_stride(q_gpu.stride())
+        o.set_dim(o_gpu.shape).set_stride(o_gpu.stride())
         gt = g.tensor_like(gate_gpu)
         o = g.mul(a=o, b=g.sigmoid(input=gt, name="sig"), name="gated")
         o.set_data_type(io)
-    o.set_output(True).set_dim(q_gpu.shape).set_stride(q_gpu.stride())
+    o.set_output(True).set_dim(o_gpu.shape).set_stride(o_gpu.stride())
     stats_gpu = None
     if stats:
         stats_gpu = torch.empty(B, H, s_q, 1, device=dev, dtype=torch.float32)
@@ -1233,6 +1569,113 @@ def test_decode_graph_head_groups(H, KH):
     _assert_decode_tile_plan(
         _run_graph(B=3, H=H, KH=KH, s_q=1, lens=[1000, 129, 640], page=32, dtype=torch.bfloat16), G=G, units=3 * (H // G), kv_tiles=8, grid=(3, H, 1)
     )
+
+
+@_gpu
+@pytest.mark.parametrize(
+    ("H", "KH", "page", "dtype"),
+    [(24, 8, 64, torch.bfloat16), (24, 8, 0, torch.bfloat16), (32, 2, 16, torch.float16), (8, 8, 0, torch.float16)],
+    ids=["g3_paged64_bf16", "g3_dense_bf16", "g16_paged16_f16", "mha_dense_f16"],
+)
+def test_decode_graph_d192_v128_rides_the_d256_envelope(H, KH, page, dtype):
+    """D192/V128 decode routes to the swap-AB tile at its real widths (TMA zero-fills K/Q past 192, the epilogue stores 128 V columns):
+    the heuristics' first Rubin plan is the decode tile, packed exactly when there is a group, and O / Stats match the fp32 reference."""
+    plan = _run_graph(B=4, H=H, KH=KH, s_q=1, lens=[1000, 0, 129, 640], d=192, d_v=128, page=page, dtype=dtype)
+    _assert_decode_tile_plan(plan, G=H // KH)
+
+
+def _d192_execute(q, k, v, lens, *, page, split_kv, seed=0, padded=True):
+    """Execute one D192/V128 decode graph on the given BSHD tensors with the swap-AB plan pinned at ``split_kv``; returns
+    {"o", "lse"}. ``padded=False`` declares no per-batch lengths (a dense cache of uniform ``lens``)."""
+    import cudnn
+    from cudnn.engines.manifest import family_for
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+
+    B, s_q, H, _ = q.shape
+    KH, d_v = k.shape[2], v.shape[3]
+    dev, dtype = q.device, q.dtype
+    io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
+    q_gpu = q.transpose(1, 2)
+    o_gpu = torch.empty(B, s_q, H, d_v, device=dev, dtype=dtype).transpose(1, 2)
+    lse = torch.empty(B, H, s_q, 1, device=dev, dtype=torch.float32)
+    seq_q = torch.full((B, 1, 1, 1), s_q, dtype=torch.int32, device=dev)
+    seq_kv = torch.tensor(lens, dtype=torch.int32, device=dev).view(B, 1, 1, 1)
+    g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    qt = g.tensor_like(q_gpu)
+    kw = dict(name="sdpa", q=qt, generate_stats=True, attn_scale=1.0 / math.sqrt(q.shape[3]), use_padding_mask=padded)
+    if padded:
+        sq_t, sk_t = g.tensor_like(seq_q), g.tensor_like(seq_kv)
+        kw.update(seq_len_q=sq_t, seq_len_kv=sk_t)
+    if page:
+        k_c, v_c, bt = _pools(k, v, page, True, seed)
+        tk, tv = g.tensor_like(bt), g.tensor_like(bt)
+        kw.update(paged_attention_k_table=tk, paged_attention_v_table=tv, paged_attention_max_seq_len_kv=k.shape[1])
+    else:
+        k_c, v_c = k.transpose(1, 2), v.transpose(1, 2)
+    kt, vt = g.tensor_like(k_c), g.tensor_like(v_c)
+    o, st = g.sdpa(k=kt, v=vt, **kw)
+    o.set_output(True).set_dim(o_gpu.shape).set_stride(o_gpu.stride())
+    st.set_output(True).set_dim(lse.shape).set_stride(lse.stride()).set_data_type(cudnn.data_type.FLOAT)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    knobs = SdpaFwdKnobs(sched_policy=0, tile_m=16, tile_n=128, cga=1, pack_gqa=H > KH, split_kv=split_kv)
+    g.create_execution_plan(family_for(g).offered_ids(g)["sdpa_fwd_sm107_d256_swap_ab"], knobs.to_public())
+    g.select_plan(g.get_execution_plan_count() - 1)
+    g.check_support()
+    g.build_plans()
+    assert _served_by(g, g._plan_index) == DECODE
+    vp = {qt: q_gpu, kt: k_c, vt: v_c, o: o_gpu, st: lse}
+    if padded:
+        vp.update({sq_t: seq_q, sk_t: seq_kv})
+    if page:
+        vp.update({tk: bt, tv: bt})
+    g.execute(vp, torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8))
+    torch.cuda.synchronize()
+    return {"o": o_gpu.transpose(1, 2).contiguous(), "lse": lse.view(B, H, s_q).clone()}
+
+
+@_gpu
+@pytest.mark.parametrize(
+    ("page", "split_kv", "padded"),
+    [(0, 1, True), (0, 4, False), (64, 1, True), (64, 4, True)],
+    ids=["dense", "dense_unpadded_split4", "paged64", "paged64_split4"],
+)
+def test_decode_graph_d192_v128_determinism(page, split_kv, padded):
+    """The D192/V128 swap-AB plan at a pinned split: bitwise replays with fresh outputs under concurrent work, each sequence's
+    bytes unchanged alone, reordered, duplicated and beside changed neighbors, inputs preserved; the fp32 reference checks the values. A padded dense cache stays unsplit on this row (the shared no-split rule); the dense split runs over a cache of uniform lengths
+    declared without them.
+    """
+    from determinism_utils import assert_bitwise, assert_replays, snapshot
+
+    torch.manual_seed(11)
+    B, H, KH, S, dtype = 4, 24, 8, 1100 if padded else 1024, torch.bfloat16
+    lens = [1100, 0, 129, 640] if padded else [S] * B
+    q = torch.randn(B, 1, H, 192, device="cuda", dtype=dtype)
+    k = torch.randn(B, S, KH, 192, device="cuda", dtype=dtype)
+    v = torch.randn(B, S, KH, 128, device="cuda", dtype=dtype)
+    saved = snapshot(dict(q=q, k=k, v=v))
+
+    def run(order, source_q=q):
+        index = torch.tensor(order, device="cuda")
+        pick = lambda t: t.index_select(0, index)  # noqa: E731
+        return _d192_execute(pick(source_q), pick(k), pick(v), [lens[i] for i in order], page=page, split_kv=split_kv, padded=padded)
+
+    expected = assert_replays(lambda: run(list(range(B))), repeats=3)
+    ref_o, ref_lse = _ref(q, k, v, lens, None, 1.0 / math.sqrt(192))
+    torch.testing.assert_close(expected["o"].float(), ref_o, atol=5e-2, rtol=0)
+    live = ~torch.isinf(ref_lse)
+    torch.testing.assert_close(expected["lse"][live], ref_lse[live], atol=5e-3, rtol=0)
+    if padded:
+        assert (expected["o"][1] == 0).all() and torch.isneginf(expected["lse"][1]).all(), "the keyless sequence: O := 0, LSE := -inf"
+    for order in ([2], [3, 0, 2, 1], [2, 2]):
+        index = torch.tensor(order, device="cuda")
+        assert_bitwise(snapshot(run(order)), {name: value.index_select(0, index) for name, value in expected.items()}, f"batch order {order}")
+    changed_q = q.clone()
+    changed_q[1:].mul_(-0.5)
+    actual = run(list(range(B)), changed_q)
+    assert_bitwise({name: value[:1] for name, value in actual.items()}, {name: value[:1] for name, value in expected.items()}, "changed neighbors")
+    assert_bitwise(dict(q=q, k=k, v=v), saved, "inputs preserved")
 
 
 @_gpu

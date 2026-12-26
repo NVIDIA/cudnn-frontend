@@ -424,7 +424,7 @@ or causal flag, does not enable masking.
   - **FROST engines** (opt-in, f16/bf16): paged decode and MTP graphs run a dedicated decode tile instead of the prefill pipeline. On the SM100 line: `S_q * pack_g <= 128` on the d128 flavor (`pack_g` = the packed head group for a PackGQA plan — `H_q/H_kv`, or its largest divisor of 128 — and 1 otherwise; `TILE_CGA_M=1`). On cc 10.7 (Rubin): the d256 flavor's swap-AB decode tile over a dense or a paged cache — PackGQA packs the whole group into the tile's Q rows (24/2 = 12 rows), the KV range splits (dense or paged) through the shared combine, which also applies the fused epilogue gate when the plan splits, and an MTP step rides it in token units (`S_q * G <= 16` packed rows in one unit of the 16-column tile, rows in (16, 32] on the 32-column tile, a packed group in up to two token units). Other shapes run the prefill pipeline. See `python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`. On cc 10.7 (SM107) the f16/bf16 row serves paged KV for packed (THD / ragged-Q) queries on the d128 and d256 flavors, with or without `sink_token` -- prefill- and decode-shaped packed batches (per-request Q of 1 / 4 / 8), GQA with PackGQA, HND and NHD pools -- through the paged prefill pipeline; dense (BSHD) paged queries are declined there except the decode-shaped d256 graphs the decode tile serves (above), and a sink graph is never split on any row.
   - **MXFP8 page pools** (`sdpa_mxfp8` with `paged_attention_*`): the descales are page pools too (`descale_k [num_pages, H_kv, page_size, ceil4(D/32)]`, `descale_v [num_pages, H_kv, page_size/32, D]`, F8_128x4, so `page_size` is a multiple of 128; for D > 128 the `descale_v` planes are D-plane-major across the whole pool); the cuDNN backend has no engine for them -- the FROST MXFP8 engines serve them on the SM100 line (every native flavor, dense queries) and on cc 10.7 (d128 / d256, dense queries, sinks compose); THD (ragged-Q) queries over MXFP8 pools decline on every arch today. See `python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`.
   - **FROST engines** (cc 10.7, f16/bf16): dense d128 graphs whose `S_q * pack_g <= 128` ride the same decode tile (`TILE_CGA_M=1`, the shared body compiled for sm_107a; issue #1472) and dense d128 GQA packs on the shared prefill body under a diagonal band (a mask-free graph whose rows fit the decode tile unpacked rides it unpacked); paged THD queries keep the prefill pipeline there. With `sink_token`, dense d128 decode / verify graphs inside the measured band (bottom-right causal `S_q <= 16` or mask-free `S_q == 1`, GQA 4 / 8 / 16, at least 32 (batch, KV-head) units, caches 1k-16k, no window) are served by these plans by default, without the opt-in flag. Paged THD queries with GQA 4 / 8 / 16 pack by default there, with or without `sink_token`, and a sink no longer changes the scheduling or tile-width choice of a paged THD plan. See `python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`.
-  - **Known issue (cuDNN 9.28.1 and later, before the applicable device fix is recorded; forward, f16/bf16, cc 10.0 / 10.3 / 10.7)**: the backend's native SM100 / SM107 engine (engine 10, and 18 on cc 10.7) returns a wrong O, without raising, for paged decode with one query token per sequence when (a) the queries are THD (ragged) at d128, or (b) the queries are dense and `H_q / H_kv >= 17` at head dim 65..128 with more than 256 KV rows declared. The frontend keeps these engines off such graphs (the backend's engine 8 and FROST serve them) until the applicable cuDNN fix is recorded in `PAGED_THD_SQ1_WRONG_O_FIXED_IN` or `PAGED_THD_SQ1_WRONG_O_FIXED_IN_BY_DEVICE` (`python/cudnn/sdpa/fwd/backend_guard.py`). The same engines also return a wrong O for dense-Q paged decode with **page size 1** at any GQA ratio (measured on cuDNN 9.26.0.51 through 9.30.0.26 and a 9.31 development build, cc 10.0 and 10.7, d64 / d128). The frontend keeps them off those graphs until `PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN` is recorded; the THD / GQA >= 17 cutoffs do not lift it.
+  - **Known issue (cuDNN 9.28.1 and later, before the applicable device fix is recorded; forward, f16/bf16, cc 10.0 / 10.3 / 10.7)**: the backend's native SM100 / SM107 engine (engine 10, and 18 on cc 10.7) returns a wrong O, without raising, for paged decode with one query token per sequence when (a) the queries are THD (ragged) at d128, or (b) the queries are dense and `H_q / H_kv >= 17` at head dim 65..128 with more than 256 KV rows declared. The frontend keeps these engines off such graphs (the backend's engine 8 and FROST serve them) until the applicable cuDNN fix is recorded in `PAGED_THD_SQ1_WRONG_O_FIXED_IN` or `PAGED_THD_SQ1_WRONG_O_FIXED_IN_BY_DEVICE` (`python/cudnn/sdpa/fwd/backend_guard.py`). The same engines also return a wrong O for dense-Q paged decode with **page size 1** at any GQA ratio (measured on cuDNN 9.26.0.51 through 9.30.0.26 and a 9.31 development build, cc 10.0 and 10.7, d64 / d128). Fixed in cuDNN 9.30.0.38: the frontend keeps them off those graphs below 9.30.0 (`PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN`); 9.30.0 development builds, earlier or later, also report 9.30.0, so use the 9.30.0.38 release or a later release. The THD / GQA >= 17 cutoffs do not lift it.
   - **Known issue (cuDNN 9.24.0 and 9.25.0, forward, per-tensor FP8, cc 10.0 / 10.3)**: the backend's paged decode plan (engine 3 on 9.24.0, engine 10 on 9.25.0) returns a wrong O, without raising, for E4M3 Q / K / V at d128 with one query per sequence over a paged cache when O is BF16 (FP16 and E4M3 O are right; [#3303](https://github.com/NVIDIA/cudnn-frontend/issues/3303)). The frontend keeps both engines off such graphs below cuDNN 9.25.1 (`FP8_PAGED_SQ1_BF16_O_FIXED_IN` in `python/cudnn/sdpa/fwd/backend_guard.py`), and FROST serves them.
   - **Offset calculation**:
     - $K_{cache}[b,h,s,d] = K_{container}[page\_table\_k[b,1,s / bs_k, 1], h, s \mod bs_k, d]$
@@ -492,7 +492,7 @@ significant bits, so the widening into the 16-bit MMA is exact.
 Per-(token, KV head) scales follow FlashInfer's `e4m3kv_th` term. The score of key k is multiplied by its K scale
 before the mask and the maximum. Its probability is multiplied by its V scale before the cast to the PV operand. The
 row sum uses the unscaled probabilities. Block scales and per-key scales serve dense K / V under dense or padded Q, and
-paged K / V under dense, padded or THD Q. On SM90, SM100, SM103 and (batch-invariant class) SM107, per-key scales also serve ragged (non-paged THD) K / V under
+paged K / V under dense, padded or THD Q. On SM90, SM100, SM103 and (batch-invariant class) SM107, per-key scales at D64 and D128 also serve ragged (non-paged THD) K / V under
 THD Q: each scale tensor carries its K / V tensor's ragged offset tensor (the same tensor, addressing the same token rows),
 so a sequence's scales start at its K / V token origin. The K / V buffers must bind at their declared token stride. Block
 scales over ragged K / V are refused.
@@ -501,11 +501,14 @@ scales over ragged K / V are refused.
 there is no separate scaling pass. Descales need a static `attn_scale` (not a tensor, not `attn_scale_prefolded`) and are
 forward only. Every rule in the table is checked in one place, at `validate()`, and a violation is refused with an error
 that names the operand. The cuDNN backend does not take descales on this path. Today the FROST SM100 / SM103 single-Q
-row and the batch-invariant class (engine 20572; at D256 engines 20573 for decode and 20574, FP8 K/V with per-tensor
-descales, and 20574 also NVFP4 K/V with block scales; on SM107 engines 20577 and 20584 with the same limits, except
-NVFP4 K/V at D256) serve them; see the
+row and the batch-invariant class (engine 20572; at D256 engines 20573 for decode, also over pages of 1, 2 or 4 keys, and 20574, FP8 K/V with per-tensor
+or per-(token, KV head) descales and NVFP4 K/V with block scales; on SM107 engines 20577 and 20584
+with the same limits, except per-(token, KV head) descales and NVFP4 K/V at D256) serve them; see the
 [SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md) and the
 [SM107 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm107.md).
+On cc 8.0, 8.6 and 8.9 the SM80 forward row serves FP8 K/V with per-tensor descales at D64 and D128, dense or paged
+K/V under dense Q; see the
+[SM80 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm80.md).
 
 #### Per-row key mask (`key_mask`, batch-invariant class only)
 
@@ -552,10 +555,14 @@ under test.
 
 Under `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1` the FROST f16/bf16 forward engines serve both ports on their d128 prefill flavor
 (SM100 / SM103 and SM107: dense, unsplit, unpaged plans of the 2-CTA tile; the outputs are stored by the kernel's epilogue
-next to `stats`, with `O` bitwise unchanged and `stats` within one fp32 rounding of the plan without them), and decline every
-other selection so the cuDNN backend serves it. Unlike the backend's composite softmax, which outputs `stats` alone or the
-pair alone, these engines serve any combination of the three. See
-`python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`.
+next to `stats`, with `O` bitwise unchanged and `stats` within one fp32 rounding of the plan without them).
+
+On SM90, FROST FP16/BF16 forward supports unsplit, unpaged plans without the `BATCH_INVARIANT` note.
+Dense plans can write `score_max` with or without `stats`, using independent strides. A live row with no visible keys
+includes the sink if present. Rows beyond `seq_len_q` receive `-inf` even with a sink.
+Packed THD plans can return either or both score outputs alongside optional `stats`. All requested row statistics
+share one packed layout and ragged-offset tensor, independent of Q and O. Only live rows are written.
+Packed score outputs exclude sinks, bias and PackGQA. See `python/cudnn/sdpa/frost/support/sm90.md` for engine limits.
 
 #### Limitations
 

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Replay, batch invariance and refill stress for half-width D128 decode.
+"""Replay, batch invariance and refill stress for half-width D128 decode and D512 decode on the swap-AB tile.
 
 This is forward-only coverage of the standalone API. Graph entry points are
 covered by test_sdpa_fwd_decode_live_columns_sm100; backward uses other kernels.
@@ -18,8 +18,16 @@ pytestmark = [pytest.mark.L0, requires_pre_rubin_blackwell, requires_dsl]
 CASES = [(torch.float16, 1, 8, 128, 128, 1), (torch.bfloat16, 1, 8, 128, 128, 4), (torch.float16, 2, 4, 80, 120, 1), (torch.bfloat16, 2, 4, 128, 128, 4)]
 IDS = ["fp16-q1-g8-split1", "bf16-q1-g8-split4", "fp16-q2-g4-d80-v120", "bf16-q2-g4-split4"]
 # Groups that do not divide the 128-row tile, past swap-AB's eight live rows (sixteen only for groups dividing its tile): the single-Q tile packs them whole (dead tail rows).
-WHOLE_CASES = [(torch.bfloat16, 4, 10, 128, 128, 1), (torch.float16, 13, 6, 128, 128, 4), (torch.bfloat16, 8, 3, 128, 128, 1)]
-WHOLE_IDS = ["bf16-q4-g10-split1", "fp16-q13-g6-split4", "bf16-q8-g3-split1"]
+# Within swap-AB's eight live rows the D128 swap-AB tile packs them whole (dead tail columns).
+WHOLE_CASES = [
+    (torch.bfloat16, 4, 10, 128, 128, 1),
+    (torch.float16, 13, 6, 128, 128, 4),
+    (torch.bfloat16, 8, 3, 128, 128, 1),
+    (torch.bfloat16, 1, 5, 128, 128, 1),
+    (torch.float16, 1, 7, 128, 128, 4),
+    (torch.bfloat16, 2, 3, 128, 128, 4),
+]
+WHOLE_IDS = ["bf16-q4-g10-split1", "fp16-q13-g6-split4", "bf16-q8-g3-split1", "bf16-q1-g5-swap-split1", "fp16-q1-g7-swap-split4", "bf16-q2-g3-swap-split4"]
 # Windowed: below one wave of (batch, KV head) units the tile compiles its divisor form, from one wave on the whole group;
 # the batch-invariance orders straddle that boundary (1 vs 513 sequences on one KV head).
 BOUNDARY_CASES = [(torch.bfloat16, 4, 10, 128, 128, 1), (torch.float16, 2, 6, 128, 128, 4)]
@@ -27,11 +35,14 @@ BOUNDARY_IDS = ["bf16-q4-g10-split1", "fp16-q2-g6-split4"]
 # Nine to sixteen packed rows of a group dividing the 16-row tile: swap-AB with sixteen live columns on one softmax group.
 LIVE16_CASES = [(torch.bfloat16, 2, 8, 128, 128, 1), (torch.float16, 4, 4, 128, 128, 4), (torch.bfloat16, 8, 2, 80, 120, 1)]
 LIVE16_IDS = ["bf16-q2-g8-split1", "fp16-q4-g4-split4", "bf16-q8-g2-d80-v120"]
+# D512: each 128-key K/V tile fills two 256-wide ring slots; eight or sixteen live columns on the 16-row tile.
+D512_CASES = [(torch.bfloat16, 1, 8, 512, 512, 1), (torch.float16, 2, 8, 512, 512, 4), (torch.bfloat16, 1, 16, 512, 512, 2)]
+D512_IDS = ["bf16-q1-g8-split1", "fp16-q2-g8-split4", "bf16-q1-g16-split2"]
 
 
 def _runner(dtype, sq, h, d, dv, split, window=73):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
-    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns, d512_live_columns
 
     rng = torch.Generator().manual_seed(73199)
     page, blocks, pool = 16, 33, 47
@@ -86,6 +97,9 @@ def _runner(dtype, sq, h, d, dv, split, window=73):
         torch.testing.assert_close(t["lse"].cpu().double(), lse, atol=0.0006, rtol=0)
         return {name: t[name] for name in ("o", "lse")}
 
+    if d == 512 and torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("D512 on the swap-AB tile is routed on cc 10.0 only")
+
     def prepare(t):
         b = len(t["q"])
         if b not in plans:
@@ -111,15 +125,19 @@ def _runner(dtype, sq, h, d, dv, split, window=73):
             )
             api.check_support()
             api.compile()
-            live = d128_live_columns(sq, h, torch.cuda.get_device_capability())
-            if not live:
+            live = d512_live_columns(sq, h) if d == 512 else d128_live_columns(sq, h, torch.cuda.get_device_capability())
+            if d == 512:
+                assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py")
+                assert api._k_mod.CFG.TILE_K == api._k_mod.CFG.TILE_O == 512
+                assert api._k_mod.N_Q == 16 and api._k_mod.COLS == live
+            elif not live:
                 assert api._k_mod.__file__.endswith("sm100/d128_f16_single_q/kernel.py")
                 whole = window is None or b >= torch.cuda.get_device_properties(0).multi_processor_count
                 assert api._k_mod.HEADS_PER_TILE == (h if whole else math.gcd(h, 128)), (b, api._k_mod.HEADS_PER_TILE)
             else:
                 assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py")
                 assert api._k_mod.CFG.TILE_K == api._k_mod.CFG.TILE_O == 128
-                assert api._k_mod.N_Q == 16 and api._k_mod.COLS == live
+                assert api._k_mod.N_Q == 16 and api._k_mod.COLS == live and api._k_mod.HEADS_PER_TILE == h
             plans[b] = api
         api = plans[b]
         ws = torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device="cuda")
@@ -209,6 +227,19 @@ def test_live16_replay_batch(dtype, sq, h, d, dv, split):
     _replay_batch(run)
 
 
+@pytest.mark.parametrize("dtype,sq,h,d,dv,split", D512_CASES, ids=D512_IDS)
+def test_d512_replay_batch(dtype, sq, h, d, dv, split):
+    run, _, _, _ = _runner(dtype, sq, h, d, dv, split)
+    _replay_batch(run)
+
+
+@pytest.mark.parametrize("dtype,sq,h,d,dv,split", D512_CASES[:2], ids=D512_IDS[:2])
+def test_d512_golden(dtype, sq, h, d, dv, split):
+    run, inputs, _, _ = _runner(dtype, sq, h, d, dv, split)
+    actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
+    assert_golden(f"sdpa-d512-swap-{dtype}-q{sq}-g{h}-split{split}", inputs, actual)
+
+
 @pytest.mark.parametrize("dtype,sq,h,d,dv,split", BOUNDARY_CASES, ids=BOUNDARY_IDS)
 def test_window_one_wave_boundary_replay_batch(dtype, sq, h, d, dv, split):
     run, _, _, _ = _runner(dtype, sq, h, d, dv, split)
@@ -224,11 +255,11 @@ def test_live_columns_golden(dtype, sq, h, d, dv, split):
 
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group("gpu_exclusive")
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
-def test_live_columns_warm_refill(dtype):
+@pytest.mark.parametrize("dtype,d", [(torch.float16, 128), (torch.bfloat16, 128), (torch.bfloat16, 512)], ids=["fp16", "bf16", "bf16-d512"])
+def test_live_columns_warm_refill(dtype, d):
     from warm_stress import StressCase, assert_warm_stress
 
-    run, _, buffers, prepare = _runner(dtype, 1, 8, 128, 128, 1)
+    run, _, buffers, prepare = _runner(dtype, 1, 8, d, d, 1)
     reference = snapshot(run([0]))
     b = 4 * torch.cuda.get_device_properties(0).multi_processor_count
     t = buffers([0] * b)
@@ -239,7 +270,7 @@ def test_live_columns_warm_refill(dtype):
     # The 73-wide sliding window straddles two 128-key tiles at length 513;
     # K/V alternate through the three-slot ring, so the first stage is refilled.
     assert_warm_stress(
-        StressCase("D128 live-column decode", launch, {name: t[name] for name in expected}, thread_blocks=b, refills_per_launch=1, reference=expected),
+        StressCase(f"D{d} live-column decode", launch, {name: t[name] for name in expected}, thread_blocks=b, refills_per_launch=1, reference=expected),
         warm=256,
         poisoned=256,
     )

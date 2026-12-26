@@ -351,6 +351,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm90_d192x128_multi_q": EngineSlot(79),
             # Per-tensor FP8 Q/K/V on the D128 multi-Q body (dense uniform lengths).
             "sdpa_fwd_sm90_d128_fp8": EngineSlot(82),
+            # Per-tensor FP8 decode (swap-AB, up to 64 query rows per KV head; dense or paged K/V, split-KV).
+            "sdpa_fwd_sm90_decode_fp8": EngineSlot(87),
             "sdpa_fwd_prefill_sm120_mxfp8": EngineSlot(18),
             "sdpa_fwd_sm100_d256_lookahead": EngineSlot(19),
             "sdpa_fwd_sm100_d256_swap_ab": EngineSlot(20),
@@ -413,6 +415,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm107_bi_lookahead": EngineSlot(84, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm107_bi_swap": EngineSlot(85, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm107_bi_quad": EngineSlot(86, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            # Rubin half D64/D128 decode on the SM100 swap-AB body's 128-wide rendering.
+            "sdpa_fwd_sm107_shared_swap_ab": EngineSlot(88),
             # The SM80 half bodies compiled for a later part; it lists after the rows written for that part.
             "sdpa_fwd_prefill_sm80_later_parts": EngineSlot(81),
         },

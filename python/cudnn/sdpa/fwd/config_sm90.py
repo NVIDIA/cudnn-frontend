@@ -81,13 +81,24 @@ MULTI_Q_GEOMETRY = {
     D192_FLAVOR: (64, 2, True),
     D256_FLAVOR: (64, 2, True),
 }
-# Nonpaged THD is pinned separately. Dense D64 and D192/V128 keep their dedicated owners.
+# A dense MLA maximum uses the row-split body's 64-key reduction order, matching the three-WG tile.
+MULTI_Q_MAX_GEOMETRY = {D192_128_FLAVOR: (64, 2, True)}
+
+
+# Nonpaged THD is pinned separately. Dense D64 and ordinary D192/V128 keep their dedicated owners.
 MULTI_Q_THD_GEOMETRY = {
-    (64, 64): (128, 2, True),
+    (64, 64): (128, 3, True),
     D128_FLAVOR: MULTI_Q_GEOMETRY[D128_FLAVOR],
-    D192_128_FLAVOR: (FLAVOR_TILES[D192_128_FLAVOR][1], 2, True),
+    D192_128_FLAVOR: (128, 2, True),
     D256_FLAVOR: MULTI_Q_GEOMETRY[D256_FLAVOR],
 }
+
+
+def multi_q_geometry(thd, score_max):
+    """Head pairs and KV tiles served by the half multi-Q body for these output ports."""
+    return MULTI_Q_THD_GEOMETRY if thd else MULTI_Q_MAX_GEOMETRY if score_max else MULTI_Q_GEOMETRY
+
+
 # Per-tensor FP8 D64 pads its rows to 128 bytes.
 D64_FP8 = (64, 64)
 # FP8 Q/K/V on the multi-Q body, per exact head pair: (default kv_tile, kv_stages, unused), and the kv_tile knob's domain.
@@ -637,7 +648,7 @@ def multi_q_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -
     """:func:`d128_graph_decline` for a wide multi-Q geometry (``MULTI_Q_GEOMETRY`` past D128): its declined features
     (``NOT_SERVED``), then the row's S_q == 1 and unpadded bottom-right S_q > S_kv declines."""
     shape = (facts.d_qk, facts.d_v)
-    geometry = MULTI_Q_THD_GEOMETRY if facts.thd else MULTI_Q_GEOMETRY
+    geometry = multi_q_geometry(facts.thd, facts.has_score_max)
     if shape not in geometry or (shape == D128_FLAVOR and not facts.thd):
         return f"SM90's multi-Q geometries serve exact (D_QK, D_V) in {sorted(geometry)}; graph has D_QK={facts.d_qk}/D_V={facts.d_v}"
     declared = _graph_declared(facts, pack_gqa, split_kv)
@@ -800,6 +811,13 @@ class TemplateParams:
     has_amax: bool = False
     # Pass-by-value attn_scale has no build-time sign.
     runtime_scale: bool = False
+    # MLA decode (head_tile 576, V 512) whose V is the first 512 columns of K's own rows (one latent record per token):
+    # the producer loads each K tile once and both PV halves read V from that slot, so the freed V region deepens the
+    # K ring to two slots. The launcher runs it only when the bound V and its page table alias K's. Appended.
+    shared_kv: bool = False
+    # Dense execute-time shape overrides: grid, lengths and the output bound follow the live (B, S_q, S_kv), each at most
+    # its declaration. Unsplit, unpaged, unbiased half-precision multi-Q only, one tile per CTA in NATURAL order.
+    dense_bounded: bool = False
 
 
 # The measured whole-group band: decode / MTP graphs (declared S_q 1-16, a THD envelope included), and THD queries over paged K/V
@@ -874,6 +892,24 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     persistent_thd = params.thd_varlen and params.persistent and flavor in MULTI_Q_THD_GEOMETRY and params.dtype_qkv in (DTYPE_FP16, DTYPE_BF16)
     if params.runtime_scale and not persistent_thd:
         raise ValueError("SM90 runtime attn_scale requires persistent THD")
+    if params.dense_bounded and (
+        flavor not in MULTI_Q_GEOMETRY
+        or params.thd_varlen
+        or params.persistent
+        or params.causal_walk
+        or params.causal_claim
+        or params.sched_policy != SCHED_NATURAL
+        or params.page_size
+        or params.split_kv != 1
+        or params.has_bias
+        or params.batch_invariant
+        or params.pack_gqa
+        or params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16)
+        or params.dtype_kv != -1
+    ):
+        raise ValueError(
+            "SM90 dense shape overrides run the multi-Q body unsplit, unpaged, unbiased and unpacked, FP16/BF16, one tile per CTA in NATURAL order"
+        )
     if (flavor in FLAVORS and flavor != D512_FLAVOR) or flavor == D64_FP8:
         declared = declared_features(
             thd=params.thd_varlen,
@@ -938,8 +974,10 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError("SM90 paged KV requires device KV lengths")
         if params.thd_origins is not None and (params.thd_origins[1] is not None or params.thd_origins[2] is not None):
             raise ValueError("SM90 paged K/V origins are described by the page tables, not THD offsets")
-    if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512, 576):
-        raise ValueError("SM90 head_tile must be 128, 256, 512 or 576")
+    if type(params.head_tile) is not int or params.head_tile not in (128, 192, 256, 512, 576):
+        raise ValueError("SM90 head_tile must be 128, 192, 256, 512 or 576")
+    if params.head_tile == 192 and not (params.has_score_max or params.has_score_sum_exp):
+        raise ValueError("SM90 native D192/V128 requires score_max or score_sum_exp")
     if params.head_tile == 576 and (flavor != D512_FLAVOR or params.thd_varlen):
         raise ValueError("SM90 D576 requires dense Q and the three-warpgroup D512 body")
     if params.bias_fp32 and not params.has_bias:
@@ -966,10 +1004,13 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if params.thd_varlen and params.split_kv > 1 and not params.page_size:
         raise ValueError("SM90 THD split-KV requires paged KV")
     if params.has_score_max or params.has_score_sum_exp:
-        if flavor != D512_FLAVOR and not persistent_thd:
-            raise ValueError(f"{name} has no score outputs; the three-warpgroup body serves them")
-        if params.split_kv != 1 or params.page_size or params.has_bias or params.has_sink or params.batch_invariant or params.pack_gqa:
-            raise ValueError(f"{name} score outputs are served on unsplit, unpaged, unpacked plans without bias, sink or the batch-invariant class")
+        if params.split_kv != 1 or params.page_size or params.batch_invariant or params.dtype_kv != -1 or params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
+            raise ValueError(f"{name} score outputs require unsplit, unpaged half attention without the batch-invariant class")
+        if params.thd_varlen:
+            if (flavor != D512_FLAVOR and not persistent_thd) or params.has_bias or params.has_sink or params.pack_gqa:
+                raise ValueError(f"{name} THD score outputs require the three-WG or persistent multi-Q body without bias, sink or PackGQA")
+        elif params.has_score_sum_exp or (flavor != D512_FLAVOR and (params.head_tile != 192 or params.persistent or params.has_bias)):
+            raise ValueError(f"{name} dense score_max requires the three-WG body or the D192/V128 row-split body")
     if params.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) and flavor in FP8_KV_TILES:
         # An FP8 graph: the multi-Q body at an exact FP8 head pair, dense, one tile per CTA.
         if params.batch_invariant or params.has_bias or params.dtype_kv != -1 or params.persistent:
@@ -1016,7 +1057,11 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError(f"{name} whole-group PackGQA needs pack_gqa on the 64-row tile")
     if params.sched_policy not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2):
         raise ValueError(f"{name} supports only NATURAL/LPT/LPT_L2 single-tile scheduling")
-    if params.thd_varlen and params.sched_policy != SCHED_NATURAL:
+    if (
+        params.thd_varlen
+        and params.sched_policy != SCHED_NATURAL
+        and not (flavor == D512_FLAVOR and params.head_tile == 192 and params.causal and params.sched_policy == SCHED_LPT)
+    ):
         raise ValueError(f"{name} THD uses the natural single-tile work decoder")
     if params.scale_mode not in (SCALE_POSITIVE, SCALE_ZERO, SCALE_NEGATIVE):
         raise ValueError(f"{name} scale mode must be positive, zero, or negative")

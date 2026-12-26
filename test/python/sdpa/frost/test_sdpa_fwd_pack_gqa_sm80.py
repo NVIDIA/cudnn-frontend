@@ -112,7 +112,46 @@ def test_dense_pack_bias_replay(d, dv, splits):
         capture.reset()
 
 
-@pytest.mark.parametrize("d,splits,g,m,n", [(64, 1, 3, 16, 16), (128, 3, 12, 32, 32), (128, 3, 128, 16, 16), (256, 1, 8, 16, 32), (512, 17, 3, 32, 16)])
+@pytest.mark.parametrize("s_q,tile", [(4, 32), (5, 64)], ids=["rows32", "rows40"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=lambda dtype: str(dtype).split(".")[-1])
+@pytest.mark.parametrize("graph_mode", [False, True])
+@pytest.mark.parametrize("splits", [1, 3])
+def test_paged_pack_default_tile_holds_the_packed_rows(s_q, tile, dtype, graph_mode, splits, cudnn_handle, monkeypatch):
+    """The default paged route of a sink-free, windowless D64 PackGQA decode (group 8) compiles the query tile that holds its
+    packed rows -- 32 at S_q 4, 64 at S_q 5 -- and keeps O / Stats through rebinding lengths, page tables and buffers."""
+    from cudnn.sdpa.fwd import api_dsl
+    from test_sdpa_fwd_paged_sm80 import test_native_paged_adapter_rebind_replay
+
+    seen = []
+    original = api_dsl._sm80_load_kernel_module
+
+    def record(flavor, params, *args, **kwargs):
+        seen.append((params.pack_g, params.tile_m))
+        return original(flavor, params, *args, **kwargs)
+
+    monkeypatch.setattr(api_dsl, "_sm80_load_kernel_module", record)
+    knobs = {cudnn.knob_type.PACK_GQA: 1, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.SCHED_POLICY: 0}
+    test_native_paged_adapter_rebind_replay(
+        (64, 64, 16, "HND", "NHD", "br"),
+        dtype,
+        False,
+        graph_mode,
+        cudnn_handle,
+        monkeypatch,
+        case_index=61,
+        graph_knobs=knobs,
+        split_kv=splits,
+        pack_gqa=True,
+        heads=(16, 2),
+        max_s_q=s_q,
+        default_tiles=True,
+    )
+    assert seen and all(entry == (8, tile) for entry in seen), seen
+
+
+@pytest.mark.parametrize(
+    "d,splits,g,m,n", [(64, 1, 3, 16, 16), (64, 3, 8, 32, 64), (128, 3, 12, 32, 32), (128, 3, 128, 16, 16), (256, 1, 8, 16, 32), (512, 17, 3, 32, 16)]
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=lambda dtype: str(dtype).split(".")[-1])
 def test_pack_forward_determinism(d, splits, g, m, n, dtype):
     from test_sdpa_fwd_split_sm80_determinism import test_split_forward_determinism

@@ -720,9 +720,8 @@ def test_d128_template_fits_the_shared_sm90_prepared_host():
 
     def exports(tree):
         assigns = [n for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)]
-        return {
-            n.targets[0].id: ast.literal_eval(n.value) for n in assigns if n.targets[0].id.startswith("PREPARED_") and n.targets[0].id != "PREPARED_FIXED_BATCH"
-        }
+        dynamic = {"PREPARED_FIXED_BATCH", "PREPARED_FIXED_SHAPE"}
+        return {n.targets[0].id: ast.literal_eval(n.value) for n in assigns if n.targets[0].id.startswith("PREPARED_") and n.targets[0].id not in dynamic}
 
     def call_args(tree):
         return [a.arg for a in method(tree, "__call__").args.args]
@@ -1145,11 +1144,13 @@ def test_q_release_follows_the_one_release_rule():
     """Q EMPTY is arrived at exactly the sites the one-release rule names: the one-tile-per-CTA epilogue, and under
     release_q the first tile (one KV tile) and the steady step at its last kv_step, each right after the wait that retires
     the item's last QK; with O staged in Q (``o_in_q``) the persistent epilogue instead, once its O store has read Q. A
-    missing site hangs the producer, an extra one releases Q twice."""
+    nonempty item with O in V releases Q between the last QK and the PV drain. A missing site hangs the producer,
+    an extra one releases Q twice."""
     import ast
 
+    tree = _kernel_ast()
     sites = {}
-    for fn in ast.walk(_kernel_ast()):
+    for fn in ast.walk(tree):
         if isinstance(fn, ast.FunctionDef):
             n = sum(
                 1
@@ -1158,7 +1159,21 @@ def test_q_release_follows_the_one_release_rule():
             )
             if n:
                 sites[fn.name] = n
-    assert sites == {"epilogue": 2, "overlap_first_tile": 1, "overlap_kv_step": 1}, sites
+    assert sites == {"epilogue": 2, "overlap_first_tile": 1, "overlap_kv_step": 1, "walk_items": 1}, sites
+
+    walk = _function(tree, "walk_items")
+    calls = {ast.unparse(c.func): c for c in ast.walk(walk) if isinstance(c, ast.Call)}
+    release = calls["bars.mb_tma_q_empty.arrive"]
+    assert calls["self.item_steps"].lineno < release.lineno < calls["self.overlap_drain"].lineno
+    guards = [ast.unparse(n.test) for n in ast.walk(walk) if isinstance(n, ast.If) and release in ast.walk(n)]
+    assert guards == ["cutlass.const_expr(not self.thd_varlen) or work.iterations > 0", "cutlass.const_expr(self.o_in_v)", "prims.elect_sync()"]
+
+    steps = _function(tree, "item_steps")
+    first = next(k.value for k in calls["self.overlap_first_tile"].keywords if k.arg == "release_q")
+    steady = next(n.value for n in ast.walk(steps) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "release_q")
+    separate = ast.parse("not self.o_in_q and not self.o_in_v", mode="eval").body
+    assert ast.dump(first) == ast.dump(steady) == ast.dump(separate)
+    assert [ast.unparse(k.value) for k in ast.walk(steps) if isinstance(k, ast.keyword) and k.arg == "release_q"] == ["release_q"] * 3
 
 
 @pytest.mark.host_only(80)
@@ -1221,11 +1236,20 @@ def test_deferred_store_wait_sits_outside_the_row_guard():
     stmatrix = [c for c in calls if ast.unparse(c.func) == "store_fragment"]
     assert len(waits) == 1 and len(held) == 2 and len(stmatrix) == 1, ([w.lineno for w in waits], [b.lineno for b in held], [s.lineno for s in stmatrix])
     assert all(waits[0].lineno < b.lineno < stmatrix[0].lineno for b in held), "the deferred wait, then the barrier that holds warps 1 to 3, then stmatrix"
-    in_q = [c for c in calls if any("and self.o_in_q" in g for g in guards(c))]
-    in_q_wait = [c for c in in_q if ast.unparse(c.func) == "tma_store_wait"]
-    in_q_release = [c for c in in_q if ast.unparse(c.func).startswith("bars.mb_tma_q_empty")]
-    assert len(in_q_wait) == 1 and len(in_q_release) == 1, [c.lineno for c in in_q]
-    assert stmatrix[0].lineno < in_q_wait[0].lineno < in_q_release[0].lineno, "with O in Q: stmatrix, the store's wait, then Q's release"
+    shared_guard = ast.unparse(ast.parse("cutlass.const_expr(persistent and self.o_in_v or persistent and self.o_in_q)", mode="eval"))
+    shared = [c for c in calls if shared_guard in guards(c)]
+    (store_wait,) = [c for c in shared if ast.unparse(c.func) == "tma_store_wait"]
+    (release_q,) = [c for c in shared if ast.unparse(c.func) == "bars.mb_tma_q_empty.arrive"]
+    (release_v,) = [c for c in shared if ast.unparse(c.func) == "bars.mb_o_empty[o_slot].arrive"]
+    (early_q,) = [c for c in calls if ast.unparse(c.func) == "bars.mb_tma_q_empty.arrive" and c is not release_q]
+    assert any("not self.o_in_q" in g and "not self.o_in_v" in g for g in guards(early_q))
+    branch = parents[parents[release_q]]
+    assert ast.unparse(branch.test) == "cutlass.const_expr(self.o_in_q)"
+    assert parents[release_q] in branch.body and parents[release_v] in branch.orelse
+    (v_tail,) = [c for c in calls if ast.unparse(c.func) == "warpgroup_barrier_sync" and ast.unparse(c.args[0]) == "self.bar_v_tail"]
+    assert guards(v_tail) == ["cutlass.const_expr(persistent and self.o_in_v)"]
+    (commit,) = [c for c in calls if ast.unparse(c.func) == "tma_store_commit"]
+    assert v_tail.lineno < stmatrix[0].lineno < commit.lineno < store_wait.lineno < branch.lineno
 
 
 def test_persistent_record_requires_every_item_to_have_kv_work():

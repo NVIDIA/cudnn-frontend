@@ -34,6 +34,20 @@ def test_split_launch_domain():
     assert "65535" in engines.launch_grid_mismatch(caps, SimpleNamespace(b=21846, h_q=1, thd=True), knobs)
 
 
+def test_combine_form_keeps_the_own_forms_up_to_sixteen_splits():
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+    from cudnn.sdpa.fwd.kernels.sm80.prepared_host import SM80_DECODE_GRID_MAX_LEAN_BLOCKS, combine_form
+
+    on, off, walk = comb.DECODE_GRID_ON, comb.DECODE_GRID_OFF, comb.DECODE_GRID_CHAIN_WALK
+    assert combine_form(1, 8, 4, 128, 16, False) == off and combine_form(128, 8, 4, 128, 16, False) == off
+    for splits in (17, 64, 128):
+        assert combine_form(1, 8, 4, 512, splits, False) == on
+        assert combine_form(128, 8, 4, 512, splits, False) == walk
+    small = SM80_DECODE_GRID_MAX_LEAN_BLOCKS
+    assert combine_form(1, small, 1, 128, 32, False) == on and combine_form(1, small + 1, 1, 128, 32, False) == walk
+    assert combine_form(1, 8, 4, 128, 32, True) == off and combine_form(1, 8, 4, 66, 32, False) == off
+
+
 @pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128), (256, 256), (512, 512), (576, 512)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("graph_mode", [False, True])
@@ -178,3 +192,27 @@ def test_split_workspace_128_byte_alignment(dtype, graph_mode, pack_gqa, cudnn_h
         pack_gqa=pack_gqa,
         heads=(3, 1),
     )
+
+
+@pytest.mark.parametrize("sq", [65535, 65536])
+def test_chain_walk_long_query_launch(sq):
+    """A deep sink-free split over a long dense query takes the chain walk; its rows past grid Y's 65535 still launch."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
+    from cudnn.sdpa.fwd.kernels.sm80 import prepared_host
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    b, h, d, sk, splits = 1, 1, 64, 4096, 32
+    assert prepared_host.combine_form(b, h, sq, d, splits, False) == comb.DECODE_GRID_CHAIN_WALK
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    q = torch.randn((b, sq, h, d), generator=gen, device="cuda", dtype=torch.float16).transpose(1, 2)
+    k = torch.randn((b, h, sk, d), generator=gen, device="cuda", dtype=torch.float16)
+    v = torch.randn((b, sk, h, d), generator=gen, device="cuda", dtype=torch.float16).transpose(1, 2)
+    o = torch.full((b, sq, h, d), float("nan"), device="cuda", dtype=torch.float16).transpose(1, 2)
+    api = SdpaFwdDslSm80(q, k, v, o, split_kv=splits)
+    assert api.check_support()
+    api.compile()
+    ws = torch.empty(api.scratch_workspace_bytes(), dtype=torch.uint8, device="cuda")
+    api.execute(q, k, v, o, None, workspace=ws)
+    torch.cuda.synchronize()
+    ref = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float())
+    torch.testing.assert_close(o.float(), ref, atol=4e-3, rtol=1e-2)

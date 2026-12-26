@@ -160,3 +160,45 @@ def test_omitted_amax_capture_and_rebinding(monkeypatch):
         graph.execute(rebound, fresh_ws)
     finally:
         torch.cuda.set_sync_debug_mode("default")
+
+
+@pytest.mark.parametrize("s_descale_mul", [0.25, 2.0])
+@pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "e4m3"])
+def test_non_reciprocal_s_scales(monkeypatch, s_descale_mul, grad_dtype):
+    """dS uses unscaled P; only the dV path consumes scale_s / descale_s."""
+    monkeypatch.setattr(fp8, "_D", 128)
+    fp8._run_fp8(
+        b=2,
+        hq=4,
+        hkv=2,
+        sq=65,
+        skv=37,
+        causal=True,
+        left=17,
+        grad_dtype=grad_dtype,
+        s_descale_mul=s_descale_mul,
+    ).check()
+
+
+def test_non_reciprocal_descale_s_device_mutation(monkeypatch):
+    """Doubling device descale_s scales only dV and amax_dV, leaving dQ, dK, and amax_dP bitwise unchanged."""
+    from determinism_utils import assert_bitwise, snapshot
+
+    monkeypatch.setattr(fp8, "_D", 128)
+    run = fp8._run_fp8(b=2, hq=4, hkv=2, sq=33, skv=65, causal=True, left=17, grad_dtype=torch.bfloat16).check()
+    graph, pack, ws = run.graph, run.pack, run.workspace
+    out = {name: pack[run.ts[name]].permute(0, 2, 1, 3) for name in run.outs_t}
+    amax = {name: pack[run.ts["amax_" + name]] for name in run.amax_t}
+    before = snapshot({**out, **{"amax_" + name: value for name, value in amax.items()}})
+
+    capture = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(capture):
+        graph.execute(pack, ws)
+    pack[run.ts["descale_s"]].mul_(2.0)
+    for value in (*out.values(), *amax.values()):
+        value.fill_(float("nan"))
+    ws.fill_(255)
+    capture.replay()
+    after = snapshot({**out, **{"amax_" + name: value for name, value in amax.items()}})
+    expected = {key: value * 2 if key in ("dV", "amax_dV") else value for key, value in before.items()}
+    assert_bitwise(after, expected, "doubling device descale_s scales dV and amax_dV only")

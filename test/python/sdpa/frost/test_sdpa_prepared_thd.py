@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import sdpa_binding_reference as binding_reference
 
+import contextlib
 import math
 import os
 from itertools import accumulate, product
 
-from frost_test_utils import half_engine_names, _is_plan_for
+from frost_test_utils import half_engine_names, _is_plan_for, _SM
 
 import pytest
 import torch
@@ -123,6 +124,10 @@ def _thd_graph(
     independent_o_offsets=False,
     explicit_engine=None,
     max_total_seq_len_q=None,
+    declare_totals=True,
+    explicit_plan=None,
+    kv_descales=None,
+    select=True,
 ):
     """A THD bf16 graph the way FlashInfer declares it: BHSD dims with ragged offsets, cu_seq_len
     lengths, token-major Stats. ``ragged_batch_stride`` mimics FlashInfer's small declared batch
@@ -136,8 +141,13 @@ def _thd_graph(
     q_bs = ragged_batch_stride if ragged_batch_stride is not None else ql * hq * d
     kv_bs = ragged_batch_stride if ragged_batch_stride is not None else kl * hk * d
     tq = g.tensor(dim=[b, hq, ql, d], stride=[q_bs, d, hq * d, 1], data_type=dtype, name="q")
-    tk = g.tensor(dim=[b, hk, kl, d], stride=[kv_bs, d, hk * d, 1], data_type=dtype, name="k")
-    tv = g.tensor(dim=[b, hk, kl, d], stride=[kv_bs, d, hk * d, 1], data_type=dtype, name="v")
+    kv_dtype = dtype if kv_descales is None else cudnn.data_type.FP8_E4M3
+    tk = g.tensor(dim=[b, hk, kl, d], stride=[kv_bs, d, hk * d, 1], data_type=kv_dtype, name="k")
+    tv = g.tensor(dim=[b, hk, kl, d], stride=[kv_bs, d, hk * d, 1], data_type=kv_dtype, name="v")
+    descales = {
+        name: g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True, name=name)
+        for name in (("descale_k", "descale_v") if kv_descales is not None else ())
+    }
     i32 = cudnn.data_type.INT32
     t_cu_q = g.tensor(dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=i32, name="cu_q")
     t_cu_kv = g.tensor(dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=i32, name="cu_kv")
@@ -164,8 +174,8 @@ def _thd_graph(
         use_padding_mask=True,
         cu_seq_len_q=t_cu_q,
         cu_seq_len_kv=t_cu_kv,
-        max_total_seq_len_q=b * ql if max_total_seq_len_q is None else max_total_seq_len_q,
-        max_total_seq_len_kv=b * kl,
+        **descales,
+        **(dict(max_total_seq_len_q=b * ql if max_total_seq_len_q is None else max_total_seq_len_q, max_total_seq_len_kv=b * kl) if declare_totals else {}),
     )
     to.set_output(True).set_dim([b, hq, ql, d]).set_stride([q_bs, d, hq * d, 1]).set_ragged_offset(off_o)
     ts.set_output(True).set_dim([b, hq, ql, 1]).set_stride([ql * hq, 1, hq, 1]).set_data_type(cudnn.data_type.FLOAT)
@@ -178,6 +188,8 @@ def _thd_graph(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
+    if not select:
+        return g, None
     if explicit_engine is not None:
         from cudnn.engines.manifest import family_for
 
@@ -186,7 +198,7 @@ def _thd_graph(
     else:
         names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
         want = half_engine_names(arch)
-        g.select_plan(next(i for i, n in enumerate(names) if _is_plan_for(n, want)))
+        g.select_plan(next(i for i, n in enumerate(names) if _is_plan_for(n, want) and (explicit_plan is None or explicit_plan(n))))
     g.check_support()
     g.build_plans()
     tensors = dict(q=tq, k=tk, v=tv, o=to, stats=ts, cu_q=t_cu_q, cu_kv=t_cu_kv, off_q=off_q, off_kv=off_kv, off_lse=off_lse)
@@ -237,7 +249,7 @@ def _pack(t, bufs):
     }
 
 
-def _reference(bufs, b, ql, kl, hq, hk, d, causal=True):
+def _reference(bufs, b, ql, kl, hq, hk, d, causal=True, bottom_right=False):
     """fp32 causal (or full) attention per sequence with GQA broadcast; returns O (T, H, D) and LSE (T, H)."""
     q, k, v = bufs["q"].float(), bufs["k"].float(), bufs["v"].float()
     o = torch.empty(b * ql, hq, d, device=DEV)
@@ -248,10 +260,10 @@ def _reference(bufs, b, ql, kl, hq, hk, d, causal=True):
         ki = k[i * kl : (i + 1) * kl].transpose(0, 1).repeat_interleave(g, 0)
         vi = v[i * kl : (i + 1) * kl].transpose(0, 1).repeat_interleave(g, 0)
         s = qi @ ki.transpose(1, 2) / math.sqrt(d)
-        if causal:  # use_causal_mask: top-left aligned diagonal
+        if causal:  # top-left aligned diagonal, or bottom-right (shifted by kl - ql)
             row = torch.arange(ql, device=DEV).view(-1, 1)
             col = torch.arange(kl, device=DEV).view(1, -1)
-            s = s.masked_fill(col > row, float("-inf"))
+            s = s.masked_fill(col > row + (kl - ql if bottom_right else 0), float("-inf"))
         lse[i * ql : (i + 1) * ql] = torch.logsumexp(s, dim=-1).transpose(0, 1)
         o[i * ql : (i + 1) * ql] = (torch.softmax(s, dim=-1) @ vi).transpose(0, 1)
     return o, lse
@@ -323,6 +335,30 @@ class _Recorder:
         self.spec.fn = self._fn
         if self._native is not None:
             self.spec.native = self._native
+
+
+@requires_pre_rubin_blackwell
+@requires_dsl
+@pytest.mark.parametrize("ql,expected", [(126, 96), (127, 112), (128, 112)])
+def test_single_q_thd_complete_tokens(ql, expected, monkeypatch):
+    """The single-Q host and binder must count the same G6 tiles as the work prefix before the resident cap."""
+    monkeypatch.delenv("FROST_THD_CLUSTERS", raising=False)
+    b, kl, hq, hk, d = 1, 512, 48, 8, 128
+    bufs = _buffers(b, ql, kl, hq, hk, d)
+    api = _compact_thd_api(bufs, b, ql, kl, hq, hk, d, cga=1, pack_gqa=True, split_kv=2)
+    assert api._k_mod.HEADS_PER_TILE == 6
+    assert api._thd_unit_envelope() * 2 == expected
+    ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device=DEV, dtype=torch.uint8)
+    recorder = _Recorder(api._thd_spec)
+    try:
+        _execute_compact_thd(api, bufs, ws)
+        torch.cuda.synchronize()
+        assert recorder.frames[0]["n_thd_units"] == min(expected, api._thd_plan().units)
+    finally:
+        recorder.restore()
+    o_ref, lse_ref = _reference(bufs, b, ql, kl, hq, hk, d)
+    torch.testing.assert_close(bufs["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(bufs["lse"], lse_ref, atol=1e-3, rtol=1e-3)
 
 
 @requires_pre_rubin_blackwell
@@ -893,6 +929,109 @@ def test_bounded_override_through_graph_execute():
         assert len(rec.frames) == n_before and (odd["lse"] == 7.0).all()
     finally:
         rec.restore()
+
+
+def _override_execute(g, t, live, b, ql, kl, hq, hk, d, ws=None):
+    uids = [t[n].get_uid() for n in ("q", "k", "v", "o", "stats", "cu_q", "cu_kv", "off_q", "off_kv", "off_lse")]
+    shapes = [[b, hq, ql, d], [b, hk, kl, d], [b, hk, kl, d], [b, hq, ql, d], [b, hq, ql, 1]] + [[b + 1, 1, 1, 1]] * 5
+    strides = [[ql * hq * d, d, hq * d, 1], [kl * hk * d, d, hk * d, 1], [kl * hk * d, d, hk * d, 1], [ql * hq * d, d, hq * d, 1], [ql * hq, 1, hq, 1]]
+    ws = torch.empty(max(g.get_workspace_size(), 1), device=DEV, dtype=torch.uint8) if ws is None else ws
+    g.execute(_pack(t, live), ws, override_uids=uids, override_shapes=shapes, override_strides=strides + [[1, 1, 1, 1]] * 5)
+    torch.cuda.synchronize()
+
+
+def _split_count_word(g, ws, hq):
+    """The count a device split publishes after its partial Stats (poison the workspace first to see whether it ran)."""
+    split = g._compiled_plans[g._plan_index]._prepared.spec.split_workspace
+    off = split.off_lse + split.rows * hq * 4
+    return int(ws[off : off + 4].view(torch.int32).item())
+
+
+@requires_pre_rubin_blackwell
+@requires_dsl
+def test_unbounded_override_declaration_splits_short_q_and_runs_long_prefill_on_its_unsplit_sibling():
+    """FlashInfer's default override declaration (4096 sequences, no total-Q bound): the device split leads and serves a
+    short-Q batch; a live prefill too large for two partials of its fixed row budget runs the plan's unsplit sibling in the
+    same execute, bitwise equal to a graph that runs the first unsplit plan."""
+    B, SQ, SKV, hq, hk, d = 4096, 128, 65536, 32, 8, 128
+    kw = dict(override_enabled=True, bottom_right=True, declare_totals=False)
+    # The second declaration's B x S_q (2^31) is past Int32; only the fixed row budget sizes its partials.
+    for sq in (SQ, 1 << 19):
+        g, t = _thd_graph(B, sq, SKV, hq, hk, d, **kw)
+        name = g.get_plan_name_at_index(g._plan_index)
+        assert _is_plan_for(name, "sdpa_fwd_sm100_d128_single_q") and "SPLIT_KV_RUNTIME=1" in name, name
+        b, ql, kl = 1, 16, 8192
+        short = _buffers(b, ql, kl, hq, hk, d, seed=21)
+        ws = torch.full((max(g.get_workspace_size(), 1),), 0xFF, device=DEV, dtype=torch.uint8)
+        _override_execute(g, t, short, b, ql, kl, hq, hk, d, ws=ws)
+        assert _split_count_word(g, ws, hq) >= 2
+        o_ref, lse_ref = _reference(short, b, ql, kl, hq, hk, d, bottom_right=True)
+        torch.testing.assert_close(short["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(short["lse"], lse_ref, atol=1e-3, rtol=1e-3)
+    # 4096 bound Q tokens leave no two partials of the row budget (3 x SMs x 128 rows per 8 packed heads; 1776 on 148 SMs).
+    b, ql, kl = 2, 2048, 2048
+    runs = []
+    for pinned in (False, True):
+        graph, tensors = g, t
+        if pinned:
+            graph, tensors = _thd_graph(B, SQ, SKV, hq, hk, d, **kw, explicit_plan=lambda n: "SPLIT_KV_RUNTIME" not in n)
+            assert "SPLIT_KV=1," in graph.get_plan_name_at_index(graph._plan_index)
+        long = _buffers(b, ql, kl, hq, hk, d, seed=22)
+        ws = torch.full((max(graph.get_workspace_size(), 1),), 0xFF, device=DEV, dtype=torch.uint8)
+        _override_execute(graph, tensors, long, b, ql, kl, hq, hk, d, ws=ws)
+        if not pinned:
+            assert _split_count_word(graph, ws, hq) == -1  # the split never ran
+        runs.append(long)
+    o_ref, lse_ref = _reference(runs[0], b, ql, kl, hq, hk, d, bottom_right=True)
+    torch.testing.assert_close(runs[0]["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
+    assert torch.equal(runs[0]["o"].view(torch.int16), runs[1]["o"].view(torch.int16))
+    assert torch.equal(runs[0]["lse"].view(torch.int32), runs[1]["lse"].view(torch.int32))
+
+
+@requires_pre_rubin_blackwell
+@requires_dsl
+def test_unbounded_override_offers_no_split_without_an_unsplit_sibling():
+    """BF16 Q/O with FP8 K/V scalar descales: the unsplit multi-Q plan refuses the descales, so the unbounded override
+    declaration offers no device split (whose long launches would need that plan); no other FROST plan serves it either."""
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="sdpa_fwd_sm100_d128_multi_q: graph uses descale_k / descale_v"):
+        _thd_graph(4096, 128, 65536, 32, 8, 128, override_enabled=True, bottom_right=True, declare_totals=False, kv_descales=True, select=False)
+
+
+@pytest.mark.skipif(_SM != 90, reason="requires Hopper")
+@requires_dsl
+def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path):
+    """Two shape-override THD graphs that declare different S_q, S_kv and ragged strides build the second plan with
+    compiles refused, and both run a live problem smaller than either declaration correctly."""
+    from cudnn.frost import compiled_cache
+
+    # The memo hit and the recorded entry are the properties under test: a private persistent cache with the memo on.
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", raising=False)
+    monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
+    compiled_cache.clear_memo()
+    hq, hk, d, b = 8, 2, 128, 8
+    entries = []
+    for i, (ql, kl) in enumerate([(96, 320), (40, 712)]):
+        hits = compiled_cache.stats()["memo_hits"]
+        with compiled_cache.refuse_compiles() if i else contextlib.nullcontext():
+            g, t = _thd_graph(b, ql, kl, hq, hk, d, override_enabled=True, arch="sm90")
+        assert _is_plan_for(g.get_plan_name_at_index(g._plan_index), "sdpa_fwd_sm90_d128_multi_q")
+        if i:
+            # The reuse came from the device-keyed cache, which also records the entry this graph serializes.
+            assert compiled_cache.stats()["memo_hits"] > hits
+        entries.append(g._plan_kernel_entries[g._plan_index])
+        b2, ql2, kl2 = 3, 17, 129
+        live = _buffers(b2, ql2, kl2, hq, hk, d, seed=11 + i)
+        uids = [t[n].get_uid() for n in ("q", "k", "v", "o", "stats", "cu_q", "cu_kv", "off_q", "off_kv", "off_lse")]
+        shapes = [[b2, hq, ql2, d], [b2, hk, kl2, d], [b2, hk, kl2, d], [b2, hq, ql2, d], [b2, hq, ql2, 1]] + [[b2 + 1, 1, 1, 1]] * 5
+        strides = [[ql2 * hq * d, d, hq * d, 1], [kl2 * hk * d, d, hk * d, 1], [kl2 * hk * d, d, hk * d, 1], [ql2 * hq * d, d, hq * d, 1], [ql2 * hq, 1, hq, 1]]
+        ws = torch.empty(max(g.get_workspace_size(), 1), device=DEV, dtype=torch.uint8)
+        g.execute(_pack(t, live), ws, override_uids=uids, override_shapes=shapes, override_strides=strides + [[1, 1, 1, 1]] * 5)
+        torch.cuda.synchronize()
+        o_ref, lse_ref = _reference(live, b2, ql2, kl2, hq, hk, d)
+        torch.testing.assert_close(live["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(live["lse"], lse_ref, atol=1e-3, rtol=1e-3)
+    assert entries[0] and entries[1] == entries[0]
 
 
 @requires_pre_rubin_blackwell
@@ -2876,7 +3015,8 @@ def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, s
         if splits > 1:
             assert spec.split_workspace.splits == splits
             assert api.packed_thd_split and api._thd_spec.split_workspace == spec.split_workspace
-            assert api.template_params().thd_batch_one == (b == 1)
+            # SM103 packed splits share one compiled artifact across batch counts.
+            assert api.template_params().thd_batch_one == (b == 1 and torch.cuda.get_device_capability() != (10, 3))
         else:
             assert spec.split_workspace is None and not api.packed_thd_split
         assert workspace_bytes == spec.scratch_bytes == api.scratch_workspace_bytes()

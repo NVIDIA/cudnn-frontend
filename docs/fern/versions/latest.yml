@@ -122,6 +122,12 @@ navigation:
           - page: Fused NVFP4 Quantize-Dequantize (QDQ)
             path: ../../operations/block_scaling/nvfp4_qdq.md
             slug: nvfp4_qdq
+          - page: NVFP4 Training Quantization
+            path: ../../operations/block_scaling/nvfp4_training_quantize.md
+            slug: nvfp4_training_quantize
+          - page: Fused NVFP4 Training Ops
+            path: ../../operations/block_scaling/nvfp4_fused_training_ops.md
+            slug: nvfp4_fused_training_ops
           - page: Batch-invariant MXFP8, MXFP4 and NVFP4 quantization
             path: ../../operations/block_scaling/batch_invariant_mx_quantize.md
             slug: batch_invariant_mx_quantize
@@ -165,6 +171,9 @@ navigation:
           - page: FLA Integration Shims
             path: ../../operations/linear_attention/fla.md
             slug: fla
+          - page: Packed KDA Context Parallelism
+            path: ../../operations/linear_attention/kda_cp.md
+            slug: kda_cp
           - page: Linear Attention in JAX
             path: ../../operations/linear_attention/linear_attention_jax.md
             slug: linear_attention_jax
