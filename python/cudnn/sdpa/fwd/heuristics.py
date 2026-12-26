@@ -3734,6 +3734,9 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
     elif caps.sm_lo == 107 and facts.is_fp8 and not facts.is_mxfp8 and _selected_d_shape(caps, facts) in ((192, 128), (256, 256), (512, 512)):
         # The Rubin per-tensor FP8 D192 / D256 / D512 bodies clip their KV walk to the window too.
         kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)
+    elif caps.implementation == "sdpa_fwd_sm90_decode_fp8":
+        # The FP8 decode body walks a row chunk's window, its first token's window start to its last token's diagonal.
+        kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)
     elif caps.sm_lo == 90 and caps.sm_hi == 90 and pack_g > 1 and (tile_m or 64) % pack_g:
         # The three-WG body clips its KV walk to the window too; its whole-group launches price the clipped range.
         kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)

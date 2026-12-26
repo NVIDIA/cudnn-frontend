@@ -6713,11 +6713,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                     or self.has_sink
                     or self.batch_invariant
                     or self.bias_desc is not None
-                    or left is not None
+                    or (left is not None and not self.is_causal)
                     or right not in (None, 0)
                 ),
                 f"the FP8 decode body outside per-tensor FP8 D128 dense-Q graphs of at most {_decode_fp8.MAX_QUERY_ROWS} query rows per KV "
-                "head (pages of 8, 16, 32, 64 or a multiple of 128; no sink, bias, sliding window or batch invariance)",
+                "head (pages of 8, 16, 32, 64 or a multiple of 128; a sliding window only with causal; no sink, bias, right-band widening "
+                "or batch invariance)",
             ),
             (
                 self._fp8
