@@ -346,15 +346,15 @@ def backend_engine_guard(graph, facts) -> Dict[int, str]:
 # The native SM90 forward engine (global id 9, the backend's engine 2) generates a kernel that fails NVRTC at plan finalize for f16 / bf16 SDPA with ragged (THD)
 # Q/K/V/O and a score_max and / or score_sum_exp output (undefined registers at the output stores), so auto-build falls
 # back to the SM80 engine (global 8, backend 1); every plan of that engine is affected (NVIDIA/cudnn-frontend#3085). Dense graphs and ragged
-# graphs without those outputs build. Measured on an H100: 9.19.0.56 builds and runs it, 9.20.0.48, 9.21.1.3, 9.28.1.4 and the
-# current development build fail at d64, d128 and d192 x 128.
+# graphs without those outputs build. Measured on an H100 at d64, d128 and d192 x 128: 9.19.0.56 builds and runs it, 9.20.0.48
+# through 9.29.0.40 fail, 9.30.0 builds every plan.
 SM90_RAGGED_SCORE_NVRTC_ENGINE = 9
 # A graph lowered as COMPOSITE lists the backend's own engine ids, where the same engine is 2.
 SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE = 2
 SM90_RAGGED_SCORE_NVRTC_SINCE = 92000
-# First backend version whose engine-9 plans build this graph, or None while every build since 9.20.0 fails. Re-taken by
+# First backend version whose engine-9 plans build this graph. Re-taken by
 # test_sdpa_backend_guard.py::test_sm90_ragged_score_engine_guard_is_current on a cc 9.0 device.
-SM90_RAGGED_SCORE_NVRTC_FIXED_IN: Optional[int] = None
+SM90_RAGGED_SCORE_NVRTC_FIXED_IN: Optional[int] = 93000
 
 
 # The unified SDPA node takes score_max / score_sum_exp outputs only from this effective version (the lower of the
