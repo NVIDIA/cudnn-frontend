@@ -136,7 +136,7 @@ arbitrary user callbacks.
 | FROST adaptive LN/RMSNorm followed by `block_scale_quantize` | MXFP8 fprop/bprop; NVFP4 fprop inference | BF16 input; FP32 staging; E4M3/E5M2 + E8M0, or E2M1 + E4M3 | Unsupported | SM100: Supported (tested configurations); SM103: Unverified | Unverified |
 | `kimi_delta_attention` (KDA) | fprop, bprop | FP16 | Unverified | SM103: Supported (re-verified after FP16 FP32-residual update); SM100: Unverified on updated FP16 residual path (retained from earlier run) | Unverified on updated FP16 residual path (retained from earlier run) |
 | `kimi_delta_attention` (KDA) | fprop, bprop | BF16 | Supported for the CUDA K=V=128 path below | Supported | Supported |
-| `kimi_delta_attention`, `plan_name="kda_hopper_cuda"` | fprop, bprop | BF16 Q/K/V; FP32 gates and state | Supported for the qualified configurations below | Unsupported | Unsupported |
+| `kimi_delta_attention`, `plan_name="kda_hopper_cuda"` | fprop, bprop | BF16 Q/K/V; FP32 gates and state | Supported for the qualified forward configurations below and tested finite unfloored steep-decay backward configurations | Unsupported | Unsupported |
 | `kimi_delta_attention_summary` | state / transition summary | BF16 inputs, FP32 outputs | Supported | H and M repeatability and batch invariance verified on SM100 and SM103 with `batch_invariant=True`, K=128, V=64 | Unverified |
 | `kimi_delta_attention_summary` | state / transition summary | FP16 inputs, FP32 outputs | Unsupported | SM103: H and M repeatability and batch invariance verified with `batch_invariant=True`, K=128, V=64. SM100 unverified | Unverified |
 | `kimi_delta_attention_summary_bwd` | state-gradient / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
@@ -552,7 +552,12 @@ even when `enable_gate_decay_split=True`. It uses K=V=128, equal
 head counts, FP32 log gates/beta/state, and fixed upstream gradients. It covers
 full and partial 64-token chunks, empty documents inside nonempty packs,
 sequence isolation/reordering/duplication, changed neighbors, fresh-buffer
-replay, and concurrent work. This row applies only to the pinned CUDA provider;
+replay, and concurrent work. The forward suite also covers unfloored log gates
+of -16 and -91, including ragged packing, nonzero initial state and replay.
+For backward, the tested finite steep gates include -16 and -91 and a
+single-channel spike of -1e8. Replay and batch checks cover all gradients,
+including the initial-state gradient. Backward with a log gate of negative
+infinity remains unverified. This row applies only to the pinned CUDA provider;
 FP16 and grouped-head backward are outside its contract. BF16 P was replaced
 by FP32 P in the backward state-gradient addition, so its output hashes change.
 Packing P into MMA tiles and prefetching it asynchronously preserve those

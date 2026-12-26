@@ -1742,6 +1742,58 @@ RTX 5090 runtime; SM103 execution of the D256-geometry cases; packed THD pairs o
 20638 envelopes; general batch invariance of the D256-geometry rows;
 cross-runtime byte identity.
 
+### SM90 KDA non-steep performance follow-up (2026-12-23)
+
+A separate performance commit preserves the finite steep-decay correction, one-token direct state path and public API. It reuses the prep classification in backward, bounds the steep gate fill to valid rows, removes padded direct products, stages one-token state projections without bank conflicts and simplifies the equivalent forward range check.
+
+The original correctness head and optimized revision were compared with the same H100, inputs and process, using 60 interleaved AB/BA CUDA Event pairs per direction. The 22 cases cover T=64/65/1024/1025, ragged lengths, H=2/16/32, gate values 0/-0.125/-1 and a non-steep value near the classification threshold. Selected median paired changes relative to the unmodified parent are:
+
+| Case | Original correctness head | Optimized revision |
+| --- | ---: | ---: |
+| T64, H2, mild backward | +25.2% | +10.5% |
+| T65, H2, mild backward | +165.2% | +19.3% |
+| T1024, H2, mild backward | +18.7% | +7.2% |
+| T1025, H2, mild backward | +112.8% | +13.9% |
+| T65, H16, mild forward+backward | +105.6% | +14.6% |
+| T4096, H32, mild forward+backward | +19.8% | +4.4% |
+
+Review follow-up bounds the steep sG fill with `i < L`, so a final partial chunk cannot read caller gate rows beyond T. New T66/T127 public completion cases pass memcheck with allocator caching disabled. These cases cover memory-path completion and do not add T66 to the FP64-qualified boundary set.
+
+The one-token/backward cases remain visible because they dominated the original regression. Small-shape overhead remains; this is not a zero-regression claim. Updated-revision validation: 97 passed Hopper/precision tests, 112 passed and 179 skipped KDA/Hopper-CUDA selections, 23 passed targeted cases, five standard memcheck cases and two no-caching partial-tail memcheck cases with zero errors, two one-token racecheck cases with zero hazards and four one-token/partial-tail synccheck cases with zero errors. Both warm-stress cases completed 3000 warm and 3000 poisoned launches with zero wrong outputs, behind a control that failed 200 of 200 unsafe launches. Changed-file pre-commit passed. Explicit safe-gate backward remains unsupported.
+
+### SM90 KDA short-chunk gate-gradient correction (2026-12-23)
+
+Strict FP64 exposed a short-final-chunk error that was independent of the performance commit: T66 dGate had relative RMS 0.186831, with the full 64-token chunk at 0.001266 and the two-token tail at 0.229326. dOutput-only was accurate while dFinalState-only retained the tail error. A second handwritten V-major FP64 recurrence matched the original oracle to 9.8e-17, and two-token finite differences confirmed the reference.
+
+Although each token used gate=-16, chunks of two to five tokens did not meet the steep classification threshold. Their mild fast path omitted saved-value dependencies in the dFinalState gate derivative. The fix recomputes local forward states and reverses the recurrence for steep-classified chunks of 2–7 tokens and mild-classified chunks of 2–7 tokens with gates below -8, producing dGate and dBeta from the same residual. Ordinary mild chunks, one-token paths and steep-classified chunks of eight or more tokens are unchanged. The 0.08 tolerance is unchanged; strict standalone/final-tail cases 2/3/4/66/67/68 now pass, and the existing goldens remain unchanged.
+
+Strict FP64 also covers both trigger boundaries. T71/T72 provide mild-classified final tails of seven/eight tokens with one gate at -60 and the rest at -0.125; four-token mild chunks with uniform gates of -7/-8/-9 cover the gate threshold and both sides. All five cases pass on both the corrected and pre-correction optimized revisions, so they pin the boundary behavior rather than reproduce the original -16 error.
+
+Updated validation: 108 Hopper/precision tests, 112 KDA/Hopper-CUDA selections and 34 targeted cases pass. Eleven standard memcheck cases, two no-caching partial-tail memcheck cases, nine synccheck cases and four scoped racecheck cases complete with zero errors/hazards. The five trigger-boundary cases also pass memcheck and synccheck with zero errors. Both warm-stress cases complete their full launch counts behind the reproducing unsafe control.
+
+The ordinary ragged forward+backward change is +12.1%, and the T4096/H32 mild forward+backward change is +4.4%; the earlier non-steep gains are preserved. Direct short-chunk backward takes about 0.088/0.118/0.152 ms at T=2/3/4. The long steep correctness fallback is about 10% slower than the pre-correction optimized revision; no steep performance-parity claim is made.
+
+### SM90 KDA steep-decay forward and backward (2026-12-07)
+
+`kda_hopper_cuda` forward and per-channel backward handle unfloored finite log gates whose factored inverse-decay operands overflow. Dangerous chunks use bounded direct per-token decay products rather than inverse prefixes or subtracting large FP32 prefixes. The one-token backward tail uses the direct state/W path because its old seed cancellation was not covered by the steep classification; this exception applies under both mild and steep gates. No `-inf` backward support is claimed.
+
+The original two T=64 public-autograd cases use a GPU float64 recurrence. The extended precision cases use an independent CPU FP64 recurrence and check dQ/dK/dV/dG/dBeta/dInitialState globally, per head, per sequence/head and at critical token/channel positions. Coverage includes -16/-91 gates, lengths 1/15/16/17/63/64/65/127/128/129, ragged [33,47] and [65,17,70], nonzero FP32 initial state, simultaneous dOutput/dFinalState, channel mixtures, -91 and finite -1e8 single-channel spikes, mild T=1/T=65 controls and a mild control. Four replay launches, reversed/duplicated batches and packed-vs-alone execution compare raw bytes for every forward output and gradient.
+
+- Final targeted set: **21 passed, 49 deselected** in 16.39s.
+- Backward RED against the forward-only parent with identical tests: **17 failed, 4 passed, 49 deselected**; the failures contain non-finite gradients. The four passes are T=1, mild T=1/T=65 and the mild control.
+- Fixed Hopper and precision suites: **89 passed** in 40.57s on H100 PCIe (114 SMs), with no backward refusal or numerical skip.
+- All KDA/Hopper-CUDA cases in `test_la.py`: **112 passed, 179 skipped, 7551 deselected** in 17.09s. The node-level parent/candidate comparison covers all 291 selected nodes: both have exactly 112 PASSED and 179 SKIPPED, with no added/removed nodes and zero status changes.
+- Safe-gate parent/candidate comparison: the same seven KDA/Hopper-CUDA nodes are SKIPPED on both revisions because safe-gate backward is already unsupported by the Hopper CUDA and cuTile providers. This is preserved coverage, not a passing safe-gate backward claim.
+- Representative memcheck on T=65, single-spike and replay/batch: **3 passed, 0 errors**.
+- Independent racecheck on T=65 and single-spike: **1 passed each**, with **0 hazards, 0 errors and 0 warnings**. Standalone replay/batch racecheck on the final formatted diff: **1 passed** in 1216.80s, with **0 hazards, 0 errors and 0 warnings**.
+- Diagnostic mild performance on the same H100, H=2, 10 warmups and 50 samples: candidate/parent mean latency is 0.5654/0.5558 ms at T=64 (1.017x), 0.5925/0.5328 ms at T=65 (1.112x), and 0.8682/0.8288 ms at T=1024 (1.048x). Candidate -16 steep latency with 10 samples is 37.58 ms at T=64 and 20.49 ms at T=65; the NaN-producing parent is not a valid steep baseline.
+- Forward-only historical result: **68 passed** in 34.61s on the same H100 runtime. The earlier forward-only baseline had five steep NaN failures.
+- Runtime: PyTorch 2.13.0+cu130, cuDNN 9.20, CuTe DSL 4.8.0.
+- Validation patch SHA256 (kernel and tests): `ab0b3f6693efc957c83a049ca6f4c06b641a2d0d89396bd900668a24504e776d`. Full raw logs and commands are in the local evidence bundle.
+- Golden: `05d2e03af58cbef8/kda-sm90-steep-fwd-bf16.json`; the two existing precision goldens were also recorded for this runtime.
+- `git diff --check` passes. Changed-file pre-commit passes clang-format, Black, Black Jupyter and SPDX header checks; Python source invariants are skipped because no Python source file changed.
+- Command: `python -m pytest -q linear_attention/hopper/test_kda_sm90_cuda.py linear_attention/hopper/test_kda_sm90_precision.py linear_attention/hopper/test_kda_sm90_local_precision.py` from `test/python`, with `CUBLAS_WORKSPACE_CONFIG=:4096:8` and `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"`.
+
 ### SM100 packed THD FP8 pair backward (2026-12-02 PT)
 
 Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and
