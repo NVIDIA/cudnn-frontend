@@ -12975,6 +12975,27 @@ skips, because no baseline exists for that runtime. SM103 is unverified.
 `warm_stress` is not run; the existing simplified sparse attention suite
 does not use it either, and these kernels are unchanged.
 
+### Hq32 on the fixed-chunk kernel — 2026-12-26
+
+Hq32 now runs `sparse_attention_bi_selected`: each row is reduced in fixed
+512-key chunks folded in chunk order, on one CTA per row range (walk) or
+one CTA per chunk plus a fixup kernel (split), chosen by batch size. The
+summation order differs from the previous one-CTA kernel, so the three Hq32
+goldens changed; Hq16 and Hq96 are untouched.
+
+- The new Hq32 records were taken on the same runtime as the committed set
+  (directory `6be875a1049be7e8`: B200 1000 W, 148 SMs, driver 580.178.04,
+  PyTorch 2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0) in a fresh directory,
+  in a run where all 35 selected-forward cases passed, the FP32 reference
+  included.
+- Against the committed files: inputs identical for all nine routes; output
+  and LSE byte-identical for the six Hq16 and Hq96 routes; output and LSE
+  differ for the three Hq32 routes, which were replaced.
+- The scheduling-boundary test gains `h32-k2048`: its 2 × SMs + 1 rows run
+  walk and each single row runs split, and the rows match byte for byte.
+- SM100 functional part (148 SMs, cuDNN 9.27.0): 27 passed, 9 golden skips
+  (no baseline for that runtime). SM103 is unverified.
+
 ## Simplified sparse attention JAX — 2026-11-09
 
 The JAX suite is

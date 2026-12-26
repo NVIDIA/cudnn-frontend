@@ -32,7 +32,8 @@ def test_replay(heads, topk):
         assert torch.equal(tensor, original), "input mutated"
 
 
-@pytest.mark.parametrize("heads,topk", [(16, 2048), (32, 512), (96, 2048)], ids=["h16-k2048", "h32-k512", "h96-k2048"])
+# h32-k2048: the full batch runs one CTA per row range and a single row one CTA per chunk.
+@pytest.mark.parametrize("heads,topk", [(16, 2048), (32, 512), (32, 2048), (96, 2048)], ids=["h16-k2048", "h32-k512", "h32-k2048", "h96-k2048"])
 def test_scheduling_boundary(heads, topk):
     count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count * 2 + 1
     key, value = pool(TOKENS)
