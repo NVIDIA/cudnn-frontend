@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import cudnn
 from cudnn import _pybind_module
 
+from ._buffer_utils import reject_negative_view
 from ._device import device_info, ensure_current_context, execution_context, execution_context_matches, pointer_device
 from ._handle import Handle, ThreadHandlePool, to_backend_handle
 from ._torch_stream import caller_stream as _current_stream
@@ -2737,6 +2738,7 @@ class pygraph:
                 raise ValueError(f"{eng.name}: this plan takes no context (get_context_size() is 0); pass context= only to a plan that reports one")
             native_ordered = getattr(plan, "_ordered_native", None) if ordered else None
             if native_ordered is not None:
+                self._reject_ordered_negative_views(tensor_uids, tensor_dict)
                 schema = self._prepare_ordered_binding_schema()
                 if schema is None:
                     raise ValueError("The graph has no operand layout for ordered execution")
@@ -2768,6 +2770,8 @@ class pygraph:
                     self._normalize_ordered(tensor_dict, tensor_uids, workspace, None, None, None)
                     uid_to_data = dict(self._data_bindings)
                     uid_to_data.update(zip(tensor_uids, tensor_dict))
+                else:
+                    self._reject_negative_views(uid_to_data)
                 plan.execute(self, uid_to_data, ctx)
             return
 
@@ -2785,6 +2789,7 @@ class pygraph:
             schema = self._prepare_ordered_binding_schema()
             if schema is None:
                 raise ValueError("The graph has no operand layout for ordered execution")
+            self._reject_ordered_negative_views(tensor_uids, tensor_dict)
             if self._unrecorded_scalar_uids:
                 self._reject_unrecorded_scalar_keys(tensor_uids)
             try:
@@ -2955,6 +2960,38 @@ class pygraph:
             raise ValueError(f"the workspace buffer must be contiguous; got dim {tuple(workspace_tensor.dim)} stride {tuple(workspace_tensor.stride)}")
         return workspace_ptr, _byte_size(workspace_tensor)
 
+    def _reject_ordered_negative_views(self, tensor_uids, buffers) -> None:
+        """Reject lazy negative views on ordered paths that bypass normalization.
+
+        _normalize_ordered owns this check for the Python-normalized paths; the
+        native ordered bypass and the C++ backend read the buffers directly, so
+        they still reject before raw pointer conversion. Explicit buffers
+        override auto-bound inputs exactly as in the mapping form.
+        """
+        effective = dict(self._data_bindings)
+        effective.update(zip(tensor_uids, buffers))
+        self._reject_negative_views(effective)
+
+    def _reject_negative_views(self, uid_to_data: Dict[int, Any], order: Optional[List[int]] = None) -> None:
+        """Reject lazy negative views before any pointer is read.
+
+        ``torch._neg_view`` leaves data_ptr, shape, strides, dtype and the
+        producer exchange interface unchanged; the sign exists only in the
+        producer's ``is_neg()`` metadata. Converting to raw pointers drops it,
+        so the backend and every engine would compute on the un-negated bytes
+        without any way to notice. Unused bindings are ignored, as everywhere
+        else: only the graph's operand slots are inspected.
+        """
+        if order is None:
+            order = self._variant_pack_uids()
+        uids = order if order is not None else list(uid_to_data)
+        for uid in uids:
+            if uid not in uid_to_data:
+                continue
+            declared = self._tensor_by_uid.get(uid)
+            name = getattr(declared, "name", None) or f"tensor uid {uid}"
+            reject_negative_view(uid_to_data[uid], name=repr(name))
+
     def _workspace_extent(self, workspace):
         if workspace is None:
             return 0, 0
@@ -2964,6 +3001,9 @@ class pygraph:
         return self._workspace_extent_fallback(workspace) if extent is None else extent
 
     def _normalize_ordered(self, buffers, tensor_uids, workspace, override_uids=None, override_shapes=None, override_strides=None):
+        effective = dict(self._data_bindings)
+        effective.update(zip(tensor_uids, buffers))
+        self._reject_negative_views(effective)
         schema = self._prepare_ordered_binding_schema()
         if schema is None:
             raise ValueError("The graph has no operand layout for ordered execution")
@@ -3010,6 +3050,10 @@ class pygraph:
         order = self._variant_pack_uids()
         if order is None:
             return None
+        # The message names the tensor, so a caller with several bindings knows
+        # which one to resolve; the check itself happens before any pointer or
+        # description is read (and before any backend launch).
+        self._reject_negative_views(uid_to_data, order)
         native = _pybind_module.VariantPackNative(len(order))
         # One crossing for the whole pack, uid lookups included. What comes back
         # is the slots whose producer publishes no exchange vtable; those are
@@ -3224,6 +3268,11 @@ class pygraph:
     def _native_var_pack(self, uid_to_data: Dict[int, Any], workspace: Any):
         """uid -> device pointer, plus the workspace pointer, for the backend."""
         from .datatypes import _is_torch_tensor
+
+        # This is the raw-pointer conversion: a lazy negative view is only
+        # observable on the producer object, so reject it before the address
+        # is all that is left.
+        self._reject_negative_views(uid_to_data)
 
         def _ptr(d):
             if type(d) is int:
@@ -3754,6 +3803,12 @@ _install_pointwise_builders()
 # keyword, plus a reserved ``out_dims`` kwarg (dims list for a single output,
 # or {port: dims} for several) for the ambiguous-shape ops.
 # ---------------------------------------------------------------------------
+
+
+def _gather_dims(node):
+    from .nodes import gather_shape
+
+    return gather_shape(node.inputs["input"].dim, node.inputs["indices"].dim, node.params.get("axis", 0))
 
 
 def _like(port):  # output dims mirror an input port
@@ -4834,6 +4889,16 @@ _STRUCTURED_OPS = {
         push_output_dims=True,  # wgrad output (filter) dims are not inferable
     ),
     # ---- structural -----------------------------------------------------------
+    "gather": dict(
+        node_type=NodeType.GATHER,
+        inputs=("input", "indices"),
+        attrs=("axis",),
+        outputs=("OUT_0",),
+        infer={"OUT_0": _gather_dims},
+        dtype_like={"OUT_0": "input"},
+        no_cdt=True,
+        python_only=True,
+    ),
     "reshape": dict(
         node_type=NodeType.RESHAPE,
         inputs=("input",),
@@ -4987,6 +5052,8 @@ def _install_structured_builders() -> None:
         builder.__name__ = op
         builder.__qualname__ = f"pygraph.{op}"
         builder.__doc__ = f"{op}({', '.join(input_ports)}) -> ({', '.join(spec['outputs'])})."
+        if op == "gather":
+            builder.__doc__ += " axis=0; replaces that input axis with indices.shape. Negative/out-of-range indices load zero (no wrapping)."
         if spec.get("adaptive_op") or "adaptive" in attr_kws:
             builder.__doc__ += " adaptive=False; True uses per-sample affine parameters and parameter gradients."
         return builder
