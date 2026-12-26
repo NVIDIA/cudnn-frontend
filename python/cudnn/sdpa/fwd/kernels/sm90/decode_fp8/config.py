@@ -8,15 +8,12 @@ from dataclasses import asdict, dataclass
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16
 from cudnn.sdpa.fwd.config_sm90 import TemplateParams as SharedTemplateParams
 
+from .contract import page_served
+
 
 @dataclass(frozen=True)
 class TemplateParams(SharedTemplateParams):
     """The shared SM90 fields; :func:`validate` names the ones this body reads."""
-
-
-def page_served(page_size: int) -> bool:
-    """Dense K/V (0), a page that divides the 128-key tile (at least the 8-row swizzle atom), or whole tiles per page."""
-    return page_size == 0 or (8 <= page_size <= 128 and 128 % page_size == 0) or (page_size > 128 and page_size % 128 == 0)
 
 
 def validate(params) -> None:

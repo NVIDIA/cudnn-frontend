@@ -86,20 +86,27 @@ def get_q2k_block_sparse_row(
     batch_idx: Int32,
     m_block: Int32,
 ) -> Tuple[Int32, cute.Tensor, Int32, cute.Tensor]:
-    """Return the mask/full lists for one batch-local Q work row."""
+    """Return the mask/full lists for one batch-local Q work row.
+
+    A negative ``m_block`` is the tile scheduler's marker for a work tile past
+    the end of its sequence (for example a zero-length query sequence).  Such a
+    row has no K blocks, and the metadata is not read for it: the flat index
+    would land in another sequence's row or before the allocation.
+    """
 
     num_m_blocks = tensors.mask_block_cnt.shape[2]
-    flat_row = batch_idx * num_m_blocks + m_block
-    mask_count = tensors.mask_block_cnt[batch_idx, 0, m_block]
-    full_count = tensors.full_block_cnt[batch_idx, 0, m_block]
-    mask_indices = cute.domain_offset(
-        tensors.mask_block_offset[flat_row],
-        tensors.mask_block_idx,
-    )
-    full_indices = cute.domain_offset(
-        tensors.full_block_offset[flat_row],
-        tensors.full_block_idx,
-    )
+    mask_count = Int32(0)
+    full_count = Int32(0)
+    mask_offset = Int32(0)
+    full_offset = Int32(0)
+    if m_block >= 0:
+        flat_row = batch_idx * num_m_blocks + m_block
+        mask_count = tensors.mask_block_cnt[batch_idx, 0, m_block]
+        full_count = tensors.full_block_cnt[batch_idx, 0, m_block]
+        mask_offset = tensors.mask_block_offset[flat_row]
+        full_offset = tensors.full_block_offset[flat_row]
+    mask_indices = cute.domain_offset(mask_offset, tensors.mask_block_idx)
+    full_indices = cute.domain_offset(full_offset, tensors.full_block_idx)
     return mask_count, mask_indices, full_count, full_indices
 
 

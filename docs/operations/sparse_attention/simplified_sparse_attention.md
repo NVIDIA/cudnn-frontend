@@ -44,7 +44,7 @@ differentiated. Higher-order derivatives are unsupported.
 
 | Property | Supported values |
 | --- | --- |
-| GPU | SM100, SM103 |
+| GPU | SM100, SM103, SM107 (PyTorch; the JAX entry points are SM100 and SM103 only) |
 | Input dtype | BF16 |
 | Query heads | 16, 32, 96 |
 | KV heads / head dimension | 1 / 256 |
@@ -94,7 +94,7 @@ would corrupt the inputs.
 
 | Property | Supported values |
 | --- | --- |
-| GPU | SM100, SM103 |
+| GPU | SM100, SM103, SM107 (PyTorch; the JAX entry points are SM100 and SM103 only) |
 | Input dtype | BF16 |
 | Query heads / `topk` | 16, 32, 96 / 512, 1024, 2048 |
 | `lengths` | `1 <= lengths[r] <= topk` |
@@ -139,7 +139,7 @@ indexer_loss = dense_indexer_kl_forward(
 indexer_loss.backward()
 ```
 
-`use_kf=True` selects the fused CuTe kernel on SM100/SM103: BF16 Q/K and
+`use_kf=True` selects the fused CuTe kernel on SM100/SM103/SM107: BF16 Q/K and
 indexer inputs, Hq 16/32/96, teacher dimension 256, and indexer dimension 128.
 The scales must match the example. Supply contiguous FP32 natural-log
 `teacher_lse` of shape `[Tq, Hq]` from dense attention with the same Q/K,
