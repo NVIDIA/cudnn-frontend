@@ -111,7 +111,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32, Uint64
 from cudnn._cutlass_compat import SmemAllocator
 
-from ._rank_common_sm100 import _rank_clear_row_x4_relaxed, _rank_store_s32_relaxed
+from ._rank_common_sm100 import _rank_clear_row_x4_relaxed, _rank_load_u64_relaxed, _rank_store_s32_relaxed, _rank_store_u64_relaxed
 
 RANK_DENSE_BUDGET_BYTES = 1 << 30
 # Reserve for the LSE/OdO statistics segment inside the 1 GiB target (S_q <= 32768).
@@ -368,38 +368,6 @@ def _rank_load_s32_relaxed(source: cute.Pointer, *, loc=None, ip=None) -> Int32:
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
-    )
-
-
-@dsl_user_op
-def _rank_load_u64_cg(source: cute.Pointer, *, loc=None, ip=None) -> Uint64:
-    """Load one aligned 64-bit plane-use entry with a single relaxed GPU-scope access."""
-    source_i64 = source.toint(loc=loc, ip=ip).ir_value()
-    return Uint64(
-        llvm.inline_asm(
-            T.i64(),
-            [source_i64],
-            "ld.relaxed.gpu.global.b64 $0, [$1];",
-            "=l,l",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
-
-
-@dsl_user_op
-def _rank_store_u64(destination: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
-    """Store one aligned 64-bit plane-use entry with a single relaxed GPU-scope access."""
-    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
-    llvm.inline_asm(
-        None,
-        [destination_i64, Uint64(value).ir_value(loc=loc, ip=ip)],
-        "st.relaxed.gpu.global.b64 [$0], $1;",
-        "l,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
     )
 
 
@@ -1073,7 +1041,7 @@ class RankShardReduction:
                 state_0, state_1, state_2, duplicate = _rank_load_u32x4_cg(words + cur_state + Int64(row) * Int64(RANK_STATE_WORDS))
                 if cutlass.const_expr(self.rank_fused):
                     mark = _rank_load_s32_relaxed(mark_entry)
-                packed = _rank_load_u64_cg(use_entry)
+                packed = _rank_load_u64_relaxed(use_entry)
             # Assign wave w's destinations; each warp allocates its overflow records with one atomic per counter.
             code = Int32(0)
             has_code = Int32(0)
@@ -1103,7 +1071,7 @@ class RankShardReduction:
                         lower = (state_0 & _rank_lower_mask(ordinal, 0)) | (state_1 & _rank_lower_mask(ordinal, 1)) | (state_2 & _rank_lower_mask(ordinal, 2))
                         if lower == Uint32(0):
                             entry_value = (Uint64(Uint32(1)) << Uint64(32)) | Uint64(Uint32(step))
-                            _rank_store_u64(use_entry, entry_value)
+                            _rank_store_u64_relaxed(use_entry, entry_value)
                             _rank_store_s32_relaxed(use_entry + Int64(3), step)
                     if cutlass.const_expr(self.rank_fused):
                         _rank_store_s32_relaxed(mark_entry, (step << Int32(1)) | shift)
@@ -1127,7 +1095,7 @@ class RankShardReduction:
                         now_used = max(used, min(count, planes))
                         if now_used > used:
                             entry_value = (Uint64(Uint32((used << Int32(16)) | now_used)) << Uint64(32)) | Uint64(Uint32(step))
-                            _rank_store_u64(use_entry, entry_value)
+                            _rank_store_u64_relaxed(use_entry, entry_value)
                     if count > planes and conflict == planes:
                         need_records = count - planes
                         need_row = Int32(1)
@@ -1496,7 +1464,7 @@ class RankShardReduction:
             pitch, planes = self.rank_geometry(seqlen)
             _, _, use, _, _, _, _, _, _ = self.rank_offsets(pitch, planes)
             words = cute.recast_ptr(mRows.iterator, dtype=Uint32)
-            packed = _rank_load_u64_cg(words + use + Int64(seq_id) * Int64(RANK_USE_WORDS))
+            packed = _rank_load_u64_relaxed(words + use + Int64(seq_id) * Int64(RANK_USE_WORDS))
             used = Int32(packed >> Uint64(32)) & Int32(0xFFFF)
             source_base = Int64(tidx * Int32(16))
             final_values = cute.make_rmem_tensor((16,), Float32)

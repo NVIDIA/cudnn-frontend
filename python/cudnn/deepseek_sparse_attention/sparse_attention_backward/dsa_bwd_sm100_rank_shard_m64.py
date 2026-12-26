@@ -122,7 +122,9 @@ from ._rank_common_sm100 import (
     _rank_load_u32x4,
     _rank_prefetch_l2,
     _rank_clear_row_x4_relaxed,
+    _rank_load_u64_relaxed,
     _rank_store_s32_relaxed,
+    _rank_store_u64_relaxed,
     _rank_store_f32x4,
     _rank_store_zero_x4,
     _rank_topk,
@@ -287,38 +289,6 @@ def _rank_load_s32_cg(source: cute.Pointer, *, loc=None, ip=None) -> Int32:
         llvm.inline_asm(
             T.i32(), [source_i64], "ld.global.cg.s32 $0, [$1];", "=r,l", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT
         )
-    )
-
-
-@dsl_user_op
-def _rank_load_u64_cg(source: cute.Pointer, *, loc=None, ip=None) -> Uint64:
-    """Load one aligned 64-bit plane-use entry with a single relaxed GPU-scope access."""
-    source_i64 = source.toint(loc=loc, ip=ip).ir_value()
-    return Uint64(
-        llvm.inline_asm(
-            T.i64(),
-            [source_i64],
-            "ld.relaxed.gpu.global.b64 $0, [$1];",
-            "=l,l",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
-
-
-@dsl_user_op
-def _rank_store_u64(destination: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
-    """Store one aligned 64-bit plane-use entry with a single relaxed GPU-scope access."""
-    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
-    llvm.inline_asm(
-        None,
-        [destination_i64, Uint64(value).ir_value(loc=loc, ip=ip)],
-        "st.relaxed.gpu.global.b64 [$0], $1;",
-        "l,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
     )
 
 
@@ -526,25 +496,23 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         return 2 * RANK_M64_SEGMENT if self.q_wave_ctas * self.max_topk <= RANK_M64_LONG_SEGMENT_SLOTS else RANK_M64_SEGMENT
 
     @property
-    def rank_single_block_k512(self) -> bool:
-        """Whether this is a single head block with D576 and 512 slots per query."""
-        return not self.rank_pair_heads and self.head_dim == 576 and self.max_topk == 512
+    def rank_compact_d576(self) -> bool:
+        """Use a single setup CTA per query for one D576 head block and up to four passes of 512 slots."""
+        return not self.rank_pair_heads and self.head_dim == 576 and self.max_topk <= 2048
 
     @property
     def rank_tail_ctas(self) -> int:
-        """Use a smaller tail grid to let assignment start sooner for single-block D576 at K=512."""
-        return RANK_M64_WAVE if self.rank_single_block_k512 else RANK_M64_TAIL_CTAS
+        """A smaller tail grid lets slot assignment start sooner on the compact schedule."""
+        return RANK_M64_WAVE if self.rank_compact_d576 else RANK_M64_TAIL_CTAS
 
     @property
     def rank_assign_threads(self) -> int:
-        """Keep one thread per slot in a full K=512 wave even with the smaller grid."""
-        return 2 * RANK_M64_THREADS if self.rank_single_block_k512 else RANK_M64_THREADS
+        """Double the compact grid's block width only when a query spans more than one standard block."""
+        return 2 * RANK_M64_THREADS if self.rank_compact_d576 and self.max_topk > RANK_M64_THREADS else RANK_M64_THREADS
 
     def rank_assign_ctas(self) -> int:
-        """Grid of ``rank_setup_b``: with at most ``RANK_M64_ASSIGN_COMPACT_TOPK`` slots per query the
-        assignment fits in one round of resident CTAs, so the merge after ``rank_setup_a`` is not
-        held behind a second round of CTAs that only wait for it."""
-        if self.q_wave_ctas * self.max_topk <= RANK_M64_WAVE * RANK_M64_ASSIGN_COMPACT_TOPK:
+        """Limit smaller assignments to one round of resident CTAs so waiting CTAs do not delay the merge."""
+        if self.rank_compact_d576 or self.q_wave_ctas * self.max_topk <= RANK_M64_WAVE * RANK_M64_ASSIGN_COMPACT_TOPK:
             return self.rank_tail_ctas
         return RANK_M64_ASSIGN_CTAS
 
@@ -1030,7 +998,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
                     entry = cur_state + Int64(candidate) * Int64(RANK_M64_STATE_WORDS)
                     state_0, state_1, state_2, state_3 = _rank_load_u32x4(entry)
                     state_4, duplicate, _, _ = _rank_load_u32x4(entry + Int64(4))
-                    packed = _rank_load_u64_cg(use_entry)
+                    packed = _rank_load_u64_relaxed(use_entry)
                 if slot < _rank_topk(mTopkIdxs, mTopkLength, query):
                     if candidate >= Int32(0) and candidate < seqlen_kv:
                         row = candidate
@@ -1051,7 +1019,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
                                 )
                                 if lower == Uint32(0):
                                     entry_value = (Uint64(Uint32(1)) << Uint64(32)) | Uint64(Uint32(cur_step))
-                                    _rank_store_u64(use_entry, entry_value)
+                                    _rank_store_u64_relaxed(use_entry, entry_value)
                                     _rank_store_s32_relaxed(use_entry + Int64(2), cur_step)
                         else:
                             count = Int32(
@@ -1076,7 +1044,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
                                 now_used = max(initialized, min(count, planes))
                                 if now_used > initialized:
                                     entry_value = (Uint64(Uint32((initialized << Int32(16)) | now_used)) << Uint64(32)) | Uint64(Uint32(cur_step))
-                                    _rank_store_u64(use_entry, entry_value)
+                                    _rank_store_u64_relaxed(use_entry, entry_value)
                             if count > planes and conflict == planes:
                                 overflow = count - planes
             segments = (overflow + Int32(self.rank_segment - 1)) // Int32(self.rank_segment)
@@ -1195,7 +1163,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         high = self.rank_high(pitch, planes)
         words = cute.recast_ptr(mdKV_acc.iterator, dtype=Uint32)
         if seq_id < seqlen_kv:
-            packed = _rank_load_u64_cg(words + high + Int64(seq_id) * Int64(RANK_M64_HIGH_WORDS))
+            packed = _rank_load_u64_relaxed(words + high + Int64(seq_id) * Int64(RANK_M64_HIGH_WORDS))
             written = Int32(packed >> Uint64(32)) & Int32(0xFFFF)
             out_row = mdKV[None, seq_id, (0, batch_idx)]
             record = Int64(rank_m64_record(self.head_dim))

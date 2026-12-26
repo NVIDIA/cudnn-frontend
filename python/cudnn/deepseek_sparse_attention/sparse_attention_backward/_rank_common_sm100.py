@@ -7,7 +7,7 @@ The records storage (``dsa_bwd_sm100_rank_shard_m64``), the chain relay (``dsa_b
 and the main kernel's conflict-rank reducers use these PTX wrappers (vector loads and stores, L2-hinted
 reductions, GPU-scope release/acquire flags, L2 prefetch), the clamped top-k extent, the plane geometry and
 the constants of the records plane rule, which both storages size against. The two-CTA kernels also use
-the relaxed metadata stores and subset barrier (``_partial_cta_sync``).
+the relaxed metadata loads and stores and subset barrier (``_partial_cta_sync``).
 """
 
 from typing import Optional
@@ -15,7 +15,7 @@ from typing import Optional
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir.dialects import llvm, nvvm
-from cutlass.cute.typing import Float32, Int32, Int64, Uint32
+from cutlass.cute.typing import Float32, Int32, Int64, Uint32, Uint64
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 # Query CTAs per records wave: one per SM of B200, a plan constant that does not follow the device's SM count;
@@ -76,6 +76,38 @@ def _rank_load_u32x4(source: cute.Pointer, *, loc=None, ip=None):
         Uint32(llvm.extractvalue(T.i32(), values, [1], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), values, [2], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), values, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _rank_load_u64_relaxed(source: cute.Pointer, *, loc=None, ip=None) -> Uint64:
+    """Load one aligned 64-bit plane-use entry with a single relaxed GPU-scope access."""
+    source_i64 = source.toint(loc=loc, ip=ip).ir_value()
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [source_i64],
+            "ld.relaxed.gpu.global.b64 $0, [$1];",
+            "=l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@dsl_user_op
+def _rank_store_u64_relaxed(destination: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
+    """Store one aligned 64-bit plane-use entry with a single relaxed GPU-scope access."""
+    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [destination_i64, Uint64(value).ir_value(loc=loc, ip=ip)],
+        "st.relaxed.gpu.global.b64 [$0], $1;",
+        "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
     )
 
 

@@ -879,8 +879,8 @@ class FlashAttentionDSABackwardSm100DeterministicRankShard(_ConflictRankPlan, Ra
 
     @property
     def pipelined_qk(self) -> bool:
-        """Single-block D576 at K=512 benefits from finishing dKV before issuing the next QK."""
-        return not self.rank_single_block_k512
+        """The compact D576 schedule reuses the dKV tail's TMEM for the next QK."""
+        return not self.rank_compact_d576
 
     def __init__(self, *args, num_heads: int, rank_wave: int, rank_mode: int, **kwargs):
         """Take the plan's head count and wave settings (``rank_m64_plan_config``, which also sizes the workspace).
