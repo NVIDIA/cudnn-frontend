@@ -1171,6 +1171,9 @@ requirements apply.
   required forward bundle (supplying non-`None` tensors raises `ValueError`),
   and `training_backward()` requires `forward_weights` to recompute FC1
   preactivations on the fly.
+- **Training autotuning** is unavailable for NVFP4. Both `autotune_training_forward`
+  and `autotune_training_backward` raise `NotImplementedError` locally or a
+  collective `RuntimeError` with an explicit `ep_group`.
 - **Backward, inline WGrad, & autograd (`training_backward` / `nvfp4_moe_ep_apply`)**:
   `weights` is a `MoeEpNvfp4BackwardWeights` pack containing K-packed transposed
   weights `w1_transpose` `[E_local, H, 2I]` and `w2_transpose` `[E_local, I, H]`
