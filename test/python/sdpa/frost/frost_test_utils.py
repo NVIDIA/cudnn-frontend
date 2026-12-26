@@ -736,7 +736,10 @@ def unread_matrix_loads(sass_lines) -> list:
         m = re.match(r"(LDSM\S*)\s+R(\d+),", ins)
         if not m:
             continue
-        pending = {int(m.group(2)) + k for k in range(4 if m.group(1).endswith(".4") else 2 if m.group(1).endswith(".2") else 1)}
+        ldsm_regs = 4 if m.group(1).endswith(".4") else 2 if m.group(1).endswith(".2") else 1
+        if "1616" in m.group(1):
+            ldsm_regs *= 2
+        pending = {int(m.group(2)) + k for k in range(ldsm_regs)}
         pred = re.search(r"U?P\d+", load_guard).group(0) if load_guard else None
         same_guard = load_guard
         reason = "end of text"

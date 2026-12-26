@@ -260,7 +260,8 @@ def smem_bytes(
     bytes for their fixed M64/N32 tile. ``shared_kv`` sizes the paged D576/V512
     tile whose V is read from K's slot: two K slots and two resident Q fragments.
     The FP8 D512 flavor keeps Q in registers and uses a 64-key tile, so its
-    extra storage is the score exchange plus the three TMA barriers.
+    extra storage is the score exchange, the three TMA barriers, and 32 bytes
+    of per-warp fragment-consumption scratch.
     MXFP8 (``mxfp8``) adds one 128-row K scale-factor tile and one V
     scale-factor tile beside the K/V slab; they are read during the KV loop
     and do not alias the O staging tile. The MXFP8 D512 flavor adds the V
@@ -300,7 +301,8 @@ def smem_bytes(
         scale_factors = mxfp8_sf_tile_bytes(d_v) + MXFP8_D512_K_SF_STAGE_BYTES
     elif mxfp8:
         scale_factors = mxfp8_sf_tile_bytes(d_qk) + mxfp8_sf_tile_bytes(d_v)
-    return kv_or_o + q_resident + exchange + barrier_bytes + scale_factors
+    consumed_scratch = 32 if flavor == D512_FLAVOR and itemsize == 1 else 0
+    return kv_or_o + q_resident + exchange + barrier_bytes + scale_factors + consumed_scratch
 
 
 @dataclass(frozen=True)

@@ -206,7 +206,7 @@ def test_d512_fp8_mxfp8_slab_refill_warm_stress(body, in_dtype):
         g.validate()
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
-        mx._select_engine(g, _MXFP8, pack_gqa=False)
+        mx._select_engine(g, _MXFP8, pack_gqa=False, split_kv=1)
         g.check_support()
         g.build_plans()
         _identity(g, _MXFP8, "prefill_d512_mxfp8", 1)
@@ -227,7 +227,9 @@ def test_d512_fp8_mxfp8_slab_refill_warm_stress(body, in_dtype):
         }
         launch = lambda: g.execute(vp, ws)
         launch()
-        assert torch.isfinite(ob_storage).all() and torch.isfinite(lseb).all()
+        assert torch.isfinite(ob_storage).all() and torch.isfinite(lseb).all() and torch.isfinite(amax_buf).all()
+        o_ref, lse_ref = mx._ref(q_op.dequant, k_op.dequant, v_op.dequant, scale=d**-0.5, is_causal=True)
+        mx._check(mx._RunResult(ob, o_ref, in_dtype, amax_buf, lseb.squeeze(-1), lse_ref), d_qk=d)
         outputs = {"o": ob_storage, "lse": lseb, "amax_o": amax_buf}
 
     _verify_launch_grid(launch, blocks, f"sm120-d512-{body}-{in_dtype}")

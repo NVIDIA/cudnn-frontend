@@ -53,7 +53,7 @@ mod.compile(
     skv=1,
     d_qk=spec["d"][0],
     d_v=spec["d"][1],
-    has_lse=spec.get("split", 1) > 1 or True,
+    has_lse=True,
     prepared=True,
 )
 """
@@ -94,10 +94,12 @@ def _id(spec):
 
 
 def unfenced_stage_releases(sass_lines) -> list:
-    """Return ``(block_idx, bar_id, last_load)`` for stage release barriers reachable from an unfenced shared load.
+    """Return ``(idx, bar_id, kinds)`` for stage release barriers reachable from an unfenced shared load.
 
-    Tracks CFG reachability across labels and ``BRA`` targets within each main kernel section, and ignores
-    always-false scheduling ops (``@!PT`` / ``@!UPT``) and epilogue ``LDS.128`` reads.
+    Tracks CFG reachability across labels, predicated ``EXIT``/``RET``/``BRA``, and conditional ``BRA.U``
+    within each main kernel section. Unpredicated ``FENCE.VIEW.ASYNC`` clears both ``ldsm`` and ``lds``;
+    barrier ``0x1`` requires ``ldsm`` fenced (so epilogue ``LDS.128`` and THD ``_slot`` loads do not
+    false-positive), while ``0x2`` and ``0x3`` require both fenced.
     """
     sections = []
     cur = None
@@ -126,13 +128,21 @@ def unfenced_stage_releases(sass_lines) -> list:
     if cur is not None:
         sections.append(cur)
 
+    def _step(st, guard, ins):
+        op = ins.partition(" ")[0]
+        if op.startswith("LDSM"):
+            return st | {"ldsm"}
+        if op.startswith("LDS"):
+            return st | {"lds"}
+        if op.startswith("FENCE.VIEW.ASYNC") and guard is None:
+            return frozenset()
+        return st
+
     found = []
     for items in sections:
-        # Build basic blocks split at labels and branches/exits.
         blocks = []
         label_to_bb = {}
         cur_bb = []
-
         for item in items:
             if item[0] == "label":
                 if cur_bb:
@@ -150,54 +160,105 @@ def unfenced_stage_releases(sass_lines) -> list:
         if not blocks:
             continue
 
-        # Build successor edges.
         succ = [[] for _ in blocks]
         for bi, bb in enumerate(blocks):
             _, _, guard, last_ins = bb[-1]
             op, _, rest = last_ins.partition(" ")
             if op.startswith(("EXIT", "RET")):
+                if guard is not None and bi + 1 < len(blocks):
+                    succ[bi].append(bi + 1)
                 continue
             if op.startswith("BRA"):
                 tm = re.search(r"(\.L[\w.]+)", rest)
                 if tm and tm.group(1) in label_to_bb:
                     succ[bi].append(label_to_bb[tm.group(1)])
-                if guard is not None and bi + 1 < len(blocks):
+                # Predicated BRA or conditional BRA.U UPx, (.L_target) can fall through.
+                if (guard is not None or "," in rest) and bi + 1 < len(blocks):
                     succ[bi].append(bi + 1)
             elif bi + 1 < len(blocks):
                 succ[bi].append(bi + 1)
 
-        # Dataflow: state is None (clean) or (idx, op) of an unfenced load reaching entry/exit.
+        # Monotone union fixpoint over reachable blocks starting with clean block 0.
         in_state = [None] * len(blocks)
+        in_state[0] = frozenset()
         work = [0]
-        seen_out = [None] * len(blocks)
         while work:
             bi = work.pop()
             st = in_state[bi]
-            for _, idx, _, ins in blocks[bi]:
-                op = ins.partition(" ")[0]
-                if op.startswith("LDSM") or (op.startswith(("LDS.", "LDS")) and ".128" not in op):
-                    st = (idx, op)
-                elif op.startswith("FENCE.VIEW.ASYNC"):
-                    st = None
-            if st is not None and seen_out[bi] is None:
-                seen_out[bi] = st
-                for nb in succ[bi]:
-                    if in_state[nb] is None:
-                        in_state[nb] = st
-                        work.append(nb)
+            for _, _, guard, ins in blocks[bi]:
+                st = _step(st, guard, ins)
+            for nb in succ[bi]:
+                prev = in_state[nb]
+                nxt = st if prev is None else (prev | st)
+                if prev is None or nxt != prev:
+                    in_state[nb] = nxt
+                    work.append(nb)
 
         for bi, bb in enumerate(blocks):
             st = in_state[bi]
-            for _, idx, _, ins in bb:
+            if st is None:
+                continue
+            for _, idx, guard, ins in bb:
                 op, _, rest = ins.partition(" ")
-                if op.startswith("LDSM") or (op.startswith(("LDS.", "LDS")) and ".128" not in op):
-                    st = (idx, op)
-                elif op.startswith("FENCE.VIEW.ASYNC"):
-                    st = None
-                elif op.startswith(("BAR.SYNC", "BAR.ARV")):
+                if op.startswith(("BAR.SYNC", "BAR.ARV")):
                     bar_id = rest.split(",", 1)[0].strip()
-                    if bar_id in ("0x1", "0x2", "0x3") and st is not None:
-                        found.append((idx, bar_id, st))
+                    hit = st & {"ldsm"} if bar_id == "0x1" else st if bar_id in ("0x2", "0x3") else frozenset()
+                    if hit:
+                        found.append((idx, bar_id, tuple(sorted(hit))))
+                else:
+                    st = _step(st, guard, ins)
+    return found
+
+
+def unread_pair_lds_loads(sass_lines) -> list:
+    """Return ``(instruction, reason)`` for any ``LDS`` whose destination regs are unread at a 0x40 pair barrier."""
+    code = []
+    for line in sass_lines:
+        m = re.search(r"/\*[0-9a-f]{4,}\*/\s+(.*?);", line)
+        if m:
+            g = re.match(r"^(@!?U?P[T\d]+)\s+(.*)$", m.group(1).strip())
+            guard, body = (g.group(1), g.group(2)) if g else (None, m.group(1).strip())
+            if guard in ("@!PT", "@!UPT"):
+                continue
+            code.append((None if guard in ("@PT", "@UPT") else guard, body))
+    found = []
+    for i, (load_guard, ins) in enumerate(code):
+        m = re.match(r"(LDS\S*)\s+R(\d+),", ins)
+        if not m:
+            continue
+        op_name = m.group(1)
+        width = 4 if ".128" in op_name else 2 if ".64" in op_name else 1
+        pending = {int(m.group(2)) + k for k in range(width)}
+        pred = re.search(r"U?P\d+", load_guard).group(0) if load_guard else None
+        same_guard = load_guard
+        for guard, later in code[i + 1 :]:
+            op, _, rest = later.partition(" ")
+            if op.startswith("BAR"):
+                if re.search(r",\s*0x40\b", rest):
+                    found.append(((load_guard + " " if load_guard else "") + ins, f"R{sorted(pending)} unread at {later}"))
+                break
+            if op.startswith(("BRA", "EXIT", "RET", "CALL", "BSYNC", "WARPSYNC")):
+                break
+            ops = [o.strip() for o in rest.split(",")]
+            nd = 0 if op.startswith(("ST", "RED", "ATOM")) else 1
+            wide = re.search(r"\.(64|128)\b", op)
+            op_width = {None: 1, "64": 2, "128": 4}[wide.group(1) if wide else None]
+
+            def cover(k):
+                w = 1 if "[" in ops[k] else op_width
+                return {int(r) + d for r in re.findall(r"\bR(\d+)\b", ops[k]) for d in range(w)}
+
+            if guard is None or guard == same_guard:
+                pending -= set().union(set(), *(cover(k) for k in range(nd, len(ops))))
+            if pred and (pred in ops[:3] or op.startswith("R2P")):
+                same_guard = None
+            if not pending:
+                break
+            overwritten = pending & set().union(set(), *(cover(k) for k in range(nd)))
+            if overwritten:
+                pending -= overwritten
+                if not pending:
+                    break
     return found
 
 
@@ -240,12 +301,14 @@ def test_d512_fp8_mxfp8_loads_consumed_and_fenced_before_release(spec, tmp_path)
     assert loads >= 32, f"expected QK/PV matrix loads, found {loads}"
     unread = unread_matrix_loads(sass)
     assert not unread, f"{len(unread)} of {loads} matrix loads unread before release:\n" + "\n".join(f"  {i} :: {r}" for i, r in unread[:20])
+    unread_pair = unread_pair_lds_loads(sass)
+    assert not unread_pair, f"{len(unread_pair)} LDS loads unread before 0x40 pair barrier:\n" + "\n".join(f"  {i} :: {r}" for i, r in unread_pair[:20])
     unfenced = unfenced_stage_releases(sass)
     assert not unfenced, f"{len(unfenced)} stage release barriers lack FENCE.VIEW.ASYNC.S: {unfenced[:10]}"
 
 
 def test_qmma_and_async_fence_detectors():
-    """Negative controls for QMMA.16832 / QMMA.SF.16832 operand widths and missing async-proxy fences."""
+    """Negative controls for QMMA.16832 / QMMA.SF.16832, MT1616, pair LDS.128, and CFG fence tracking."""
     ld_q = "        /*0010*/                   LDSM.16.M88.4 R52, [R2] ;"
     qmma = "        /*0020*/                   QMMA.16832.F32.E4M3.E4M3 R16, R52, R12, RZ ;"
     qmma_sf = "        /*0020*/                   QMMA.SF.16832.F32.E4M3.E4M3.E8 R16, R52, R12, RZ, R0, R51, URZ ;"
@@ -255,12 +318,30 @@ def test_qmma_and_async_fence_detectors():
     assert unread_matrix_loads([ld_q, qmma_sf, fence, bar]) == []
     assert unread_matrix_loads([ld_q, bar, qmma])
     assert unread_matrix_loads([ld_q, bar, qmma_sf])
+    # LDSM.8.MT1616.2 writes four registers (R52..R55); reading only R52..R53 must still fail.
+    ld_mt = "        /*0010*/                   LDSM.8.MT1616.2 R52, [R2] ;"
+    read_half = "        /*0020*/                   IADD3 R10, R52, R53, RZ ;"
+    read_all = "        /*0020*/                   QMMA.16832.F32.E4M3.E4M3 R16, R52, R12, RZ ;"
+    assert unread_matrix_loads([ld_mt, read_half, bar])
+    assert unread_matrix_loads([ld_mt, read_all, bar]) == []
+    # Pair barrier LDS.128 consumption check.
+    lds_pair = "        /*0010*/                   LDS.128 R4, [R6] ;"
+    bar_pair = "        /*0040*/                   BAR.SYNC R20, 0x40 ;"
+    assert unread_pair_lds_loads([lds_pair, bar_pair])
+    read_3 = (
+        "        /*0020*/                   FADD R30, R30, R4 ;\n"
+        "        /*0024*/                   FADD R31, R31, R5 ;\n"
+        "        /*0028*/                   FADD R32, R32, R6 ;"
+    ).splitlines()
+    assert unread_pair_lds_loads([lds_pair, *read_3, bar_pair])
+    read_4 = [*read_3, "        /*002c*/                   FADD R33, R33, R7 ;"]
+    assert unread_pair_lds_loads([lds_pair, *read_4, bar_pair]) == []
     sec = ".section .text.cudnn_sdpa_fwd_sm120_d512_fp8_paired_kernel_SM120FusedMultiHeadAttentionForward"
     assert unfenced_stage_releases([sec, ld_q, qmma, fence, bar]) == []
-    assert unfenced_stage_releases([sec, ld_q, qmma, bar]) == [(3, "0x1", (1, "LDSM.16.M88.4"))]
+    assert unfenced_stage_releases([sec, ld_q, qmma, bar]) == [(3, "0x1", ("ldsm",))]
     lds_sf = "        /*0010*/                   LDS.U8 R4, [R6] ;"
     bar_v = "        /*0040*/                   BAR.ARV 0x3, 0x100 ;"
-    assert unfenced_stage_releases([sec, lds_sf, bar_v]) == [(2, "0x3", (1, "LDS.U8"))]
+    assert unfenced_stage_releases([sec, lds_sf, bar_v]) == [(2, "0x3", ("lds",))]
     assert unfenced_stage_releases([sec, lds_sf, fence, bar_v]) == []
     lds_o = "        /*0010*/                   LDS.128 R4, [R6] ;"
     assert unfenced_stage_releases([sec, lds_o, bar]) == []
@@ -284,3 +365,16 @@ def test_qmma_and_async_fence_detectors():
     # Conversely, an unfenced load before the branch reaches both BAR.SYNC and BAR.ARV.
     unfenced_branch = [branch_around[0], branch_around[1]] + branch_around[3:]
     assert [b for _, b, _ in unfenced_stage_releases(unfenced_branch)] == ["0x2", "0x2"]
+    # Clean prologue block 0 -> predicated EXIT -> BRA.U UP1, (.L_skip) -> predicated fence -> BAR.SYNC must fail.
+    prologue_cfg = [
+        sec,
+        "        /*0000*/              @!P1 EXIT ;",
+        "        /*0004*/                   BRA.U UP1, `(.L_x_skip) ;",
+        ".L_x_body:",
+        ld_q,
+        "        /*0028*/               @P0 FENCE.VIEW.ASYNC.S ;",
+        "        /*0030*/                   BAR.SYNC.DEFER_BLOCKING 0x1, 0x100 ;",
+        ".L_x_skip:",
+        "        /*0040*/                   EXIT ;",
+    ]
+    assert [(b, k) for _, b, k in unfenced_stage_releases(prologue_cfg)] == [("0x1", ("ldsm",))]
