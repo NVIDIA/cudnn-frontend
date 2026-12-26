@@ -1089,7 +1089,7 @@ class DenseLaunchSpec:
         "bi_split",
         # A split whose kernel types its O port FP32 itself (no separate partial slot): the native binder sizes the partials so.
         "fp32_o_port",
-        # Planes of the split Stats region (2: the batch-invariant (ms, L) or the FP8 decode (max, log-sum)): the native binder sizes it so.
+        # Planes of the split Stats region (2: the batch-invariant (ms, L); 4: the FP8 decode's raw-max slab): the native binder sizes it so.
         "stats_planes",
         "bi_om_bytes",
         "bi_om_lock_words",
