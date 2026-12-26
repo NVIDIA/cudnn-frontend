@@ -16,8 +16,9 @@ loop of a handful of launches pass such a kernel.  This helper is the run-time d
   kernel's tensor) is refused where there is no independent reference to differ from;
 * a positive control (:func:`stress_validation`): the unsafe twin of the self-test ring (``warm_stress_ring.py``) must be
   seen to fail in this process on this GPU.  A zero count is reported as a pass only then; elsewhere the test is skipped
-  with ``warm stress not validated on <part>``.  The ring needs SM90 or newer, so on SM80 / SM86 / SM89 every warm stress
-  skips: a release site of a kernel for those parts has no run-time rate bound, only the disassembly proof of Rule 11.
+  with ``warm stress not validated on <part>``.  The ring needs SM90 or newer, so on SM80 / SM86 / SM89 the stress still
+  runs and a mismatch still fails, but a clean run skips: a release site there has no run-time rate bound, only the
+  disassembly proof of Rule 11.
 
 What a pass means: a RATE BOUND for the shape that was launched (0 of N bounds the per-launch rate at about 3 / N), on this
 GPU, behind this control.  The control shows that the GPU and driver expose the class in the ring's geometry -- three thread
