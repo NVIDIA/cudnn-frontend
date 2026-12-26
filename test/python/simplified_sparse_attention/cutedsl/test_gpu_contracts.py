@@ -16,8 +16,8 @@ from cudnn.simplified_sparse_attention.cutedsl.backend import RowMetadata, spars
 pytestmark = [
     pytest.mark.L0,
     pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-        reason="The packaged CuTe kernels require SM100 or SM103",
+        not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+        reason="The packaged CuTe kernels require SM100, SM103 or SM107",
     ),
 ]
 

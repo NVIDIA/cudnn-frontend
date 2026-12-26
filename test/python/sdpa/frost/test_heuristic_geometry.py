@@ -1278,5 +1278,5 @@ def test_sm120_paged_dense_q_split_leads_only_where_placed():
         assert pt.sm120_dense_q_split_leads(f, spec, sets[0])
         with heur.holding_plan(f, spec, sets[0]):
             assert pt.class_key(spec.name, f)[8].endswith("s") and pt.matched_entry(spec.name, f) is not None
-        assert sms == 188 and causal, (d, h_q, b, s_q, s_kv)
+        assert sms in pt.SM120_DENSE_Q_PLAN_SMS and causal, (d, h_q, b, s_q, s_kv)
     assert led
