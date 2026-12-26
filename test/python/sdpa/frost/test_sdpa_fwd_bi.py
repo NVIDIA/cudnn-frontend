@@ -58,6 +58,8 @@ LOW_BIT_EXT_DIMS = (64, 128) if _SM in (100, 103) else ()
 TH_KV_DIMS = (64, 128, 256) if _SM in (100, 103) else (64, 128) if _SM in (90, 107) else ()
 # NVFP4 K/V in the class: SM90 / SM100 / SM103 / SM107; D256 on the SM100 / SM103 lookahead pair.
 NVFP4_KV_DIMS = (64, 128, 256) if _SM in (100, 103) else (64, 128) if _SM in (90, 107) else ()
+# NVFP4 K/V over ragged K/V: the SM100 / SM103 single-Q and lookahead rows.
+NVFP4_RAGGED_KV = _SM in (100, 103)
 # Low-bit K/V without the note runs on the SM100 / SM103 single-Q row; SM107 has no non-invariant low-bit provider here.
 NON_BI_LOW_BIT = _SM in (100, 103)
 H_Q, H_KV = 8, 2
@@ -3456,10 +3458,25 @@ def _poisoned(shape, gen, scales):
 
 
 def _nvfp4_dense(
-    reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False, window=None, nan_before_window=False, dtype=torch.bfloat16, sf_offset=()
+    reqs,
+    segments,
+    d,
+    page=None,
+    swizzle=False,
+    descale=_DESCALE,
+    bi=True,
+    thd=False,
+    window=None,
+    nan_before_window=False,
+    dtype=torch.bfloat16,
+    sf_offset=(),
+    gaps=(0, 0, 0),
+    kv_pitch=1,
 ):
     """Dense padded Q over dense padded or paged NVFP4 K / V (``swizzle``: V scales in the 4-token in-page layout);
-    ``thd``: ragged Q, O and Stats instead (paged K / V only). ``nan_before_window``: the pages wholly before the first
+    ``thd``: ragged Q, O and Stats instead, over paged or ragged K / V. Ragged K / V and their block scales share one
+    offset tensor per port; ``gaps`` puts the Q, K and V sequences that many poisoned tokens apart, ``kv_pitch`` declares
+    ragged K / V with that many times their row as token stride. ``nan_before_window``: the pages wholly before the first
     key a segment's first query row sees under ``window`` keep their poison (NaN scales), as recycled pages would.
     ``sf_offset``: the operands (``"k"`` / ``"v"``) whose block-scale pool starts one byte into its allocation."""
     fp4, e4m3 = cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3
@@ -3470,10 +3487,10 @@ def _nvfp4_dense(
     kv_lens = [kv for _, _, kv in segments]
     s_q, s_kv = max(q_lens), max(kv_lens)
     if thd:
-        starts_q = _starts(q_lens, 0)
+        starts_q = _starts(q_lens, gaps[0])
         q = g.tensor(dim=[b, H_Q, s_q, d], stride=[s_q * H_Q * d, d, H_Q * d, 1], data_type=_io(dtype))
         _ragged(g, q, H_Q * d, starts_q, vp)
-        vp[q] = _store([reqs[r][0][lo:kv] for r, lo, kv in segments], starts_q, 0)
+        vp[q] = _store([reqs[r][0][lo:kv] for r, lo, kv in segments], starts_q, gaps[0])
     else:
         q_store = torch.full((b, H_Q, s_q, d), float("nan"), dtype=dtype, device="cuda")
         for i, (r, lo, kv) in enumerate(segments):
@@ -3506,6 +3523,21 @@ def _nvfp4_dense(
         paging["paged_attention_max_seq_len_kv"] = max_pages * page
     nodes = {}
     for idx, name in ((1, "k"), (2, "v")):
+        if thd and page is None:
+            starts_kv = _starts(kv_lens, gaps[idx])
+            packed = _poisoned((starts_kv[-1], H_KV, d // 2), gen, scales=False)
+            sf = _poisoned((starts_kv[-1], H_KV, d // 16), gen, scales=True)
+            for (r, _, n), lo in zip(segments, starts_kv):
+                packed[lo : lo + n], sf[lo : lo + n] = reqs[r][idx][0][:n], reqs[r][idx][1][:n]
+            if name in sf_offset:
+                sf = torch.empty(sf.numel() + 16, dtype=torch.uint8, device="cuda")[1 : 1 + sf.numel()].view(sf.shape).copy_(sf)
+            ts, ts_sf = H_KV * d * kv_pitch, H_KV * (d // 16)
+            nodes[name] = g.tensor(dim=[b, H_KV, s_kv, d], stride=[s_kv * ts, d, ts, 1], data_type=fp4)
+            nodes[f"sf_{name}"] = g.tensor(dim=[b, H_KV, s_kv, d // 16], stride=[s_kv * ts_sf, d // 16, ts_sf, 1], data_type=e4m3)
+            offsets = _ragged(g, nodes[name], ts, starts_kv, vp)
+            _ragged(g, nodes[f"sf_{name}"], ts_sf, starts_kv, vp, share=offsets)
+            vp[nodes[name]], vp[nodes[f"sf_{name}"]] = packed, sf.view(torch.float8_e4m3fn)
+            continue
         packed = _poisoned((rows[0], H_KV, rows[1], d // 2), gen, scales=False)
         sf = _poisoned((rows[0], H_KV, rows[1], d // 16), gen, scales=True)
         for i, r, span in sources:
@@ -3581,6 +3613,15 @@ def test_nvfp4_kv_phases_agree(d):
                 "THD prefill over paged K/V": _nvfp4_dense(reqs, _full(reqs), d, page=16, thd=True),
                 "multi-token THD decode over paged K/V, swizzled V scales": _nvfp4_dense(reqs, mtp, d, page=8, swizzle=True, thd=True),
                 "THD decode over paged K/V": _nvfp4_dense(reqs, _paged_decode(reqs), d, page=64, thd=True),
+            }
+        )
+    if THD_Q and NVFP4_RAGGED_KV:
+        phases.update(
+            {
+                "THD prefill over ragged K/V": _nvfp4_dense(reqs, _full(reqs), d, thd=True),
+                "THD prefill over ragged K/V at independent origins": _nvfp4_dense(reqs, _full(reqs)[::-1], d, thd=True, gaps=(3, 2, 5), sf_offset=("v",)),
+                "chunked THD prefill over ragged K/V": _nvfp4_dense(reqs, [(0, 0, 300), (1, 0, 200), (0, 300, n), (2, 0, 64)], d, thd=True),
+                "THD decode over ragged K/V": _nvfp4_dense(reqs, _paged_decode(reqs), d, thd=True, gaps=(0, 1, 0)),
             }
         )
     for label, run in phases.items():
@@ -3706,7 +3747,7 @@ def _th_exact(reqs, d):
 )
 def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
     """Per-key K / V scales in the class: every phase, storage form and plan stores the dense prefill's rows bit for bit,
-    within tolerance of FP64 over the scaled K / V. Ragged K/V is not served at D256."""
+    within tolerance of FP64 over the scaled K / V."""
     if d not in TH_KV_DIMS:
         pytest.skip(f"the class takes per-key scales at D{d} on SM100 / SM103")
     dtype = torch.bfloat16
@@ -3723,17 +3764,12 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
         "multi-token decode over paged K/V": _dense(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8),
     }
     if THD_Q:
-        if d != 256:
-            phases.update(
-                {
-                    "THD prefill over ragged K/V": _thd(reqs, _full(reqs), d, dtype),
-                    "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 2, 5, 1, 4)),
-                    "chunked THD prefill over ragged K/V": _thd(reqs, [(0, 0, 300), (1, 0, 200), (0, 300, n), (2, 0, 64)], d, dtype),
-                    "THD decode over ragged K/V": _thd(reqs, _paged_decode(reqs), d, dtype),
-                }
-            )
         phases.update(
             {
+                "THD prefill over ragged K/V": _thd(reqs, _full(reqs), d, dtype),
+                "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 2, 5, 1, 4)),
+                "chunked THD prefill over ragged K/V": _thd(reqs, [(0, 0, 300), (1, 0, 200), (0, 300, n), (2, 0, 64)], d, dtype),
+                "THD decode over ragged K/V": _thd(reqs, _paged_decode(reqs), d, dtype),
                 "THD prefill over paged K/V": _thd(reqs, _full(reqs), d, dtype, page=16),
                 "multi-token THD decode over paged K/V": _thd(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8),
                 "THD decode over paged K/V": _thd(reqs, _paged_decode(reqs), d, dtype, page=64),
@@ -3819,6 +3855,40 @@ def test_fp8_kv_token_head_scales_ragged_kv_singleton_axis_pitch_refused():
     t = store.shape[1] * store.shape[2]
     run.vp[k] = store.as_strided((b, store.shape[1], 1, store.shape[2]), (t, store.shape[2], 2 * t, 1))
     with pytest.raises(ValueError, match="token stride"):
+        run.launch()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(not (THD_Q and NVFP4_RAGGED_KV), reason="ragged K/V with NVFP4 K/V is served on SM100 / SM103")
+@pytest.mark.parametrize("case", ["own_offsets", "no_offsets", "undersized_k", "undersized_v", "bound_stride", "swizzle"])
+def test_nvfp4_kv_ragged_kv_contract_refused(case, monkeypatch):
+    """Over ragged K / V the block scales sit at K's / V's token rows: each must carry its port's ragged offset tensor,
+    hold as many tokens as its K / V buffer, and K / V must bind at their declared token stride. The 4-token swizzle
+    applies to paged caches only."""
+    reqs = _nvfp4_problem(128)
+    if case in ("own_offsets", "no_offsets"):
+        real = _ragged
+
+        def ragged(g, x, rows, starts, vp, share=None):
+            if share is None or case == "own_offsets":
+                return real(g, x, rows, starts, vp)
+            return share
+
+        monkeypatch.setattr(sys.modules[__name__], "_ragged", ragged)
+        with pytest.raises(Exception, match="ragged offset"):
+            _nvfp4_dense(reqs, _full(reqs), 128, thd=True)
+        return
+    if case == "swizzle":
+        with pytest.raises(Exception, match="block_descale_v_layout"):
+            _nvfp4_dense(reqs, _full(reqs), 128, thd=True, swizzle=True)
+        return
+    run = _nvfp4_dense(reqs, _full(reqs), 128, thd=True, kv_pitch=2 if case == "bound_stride" else 1)
+    if case.startswith("undersized"):
+        scales = [n for n, t in run.vp.items() if t.dtype == torch.float8_e4m3fn]
+        assert len(scales) == 2
+        port = scales[case == "undersized_v"]
+        run.vp[port] = run.vp[port][:-64].clone()
+    with pytest.raises(ValueError, match="token stride" if case == "bound_stride" else "holds"):
         run.launch()
 
 

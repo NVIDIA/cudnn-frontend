@@ -843,8 +843,9 @@ class Capabilities:
     # The batch-invariant classes (SdpaGraphFacts.bi_class) a batch-invariant row computes. APPENDED after
     # key_mask_thd (append-only contract above).
     bi_classes: frozenset[str] = frozenset({"decode_optimized"})
-    # The kv_descales granularities the row also applies over ragged (nonpaged THD) K / V, each scale tensor carrying its
-    # K / V tensor's ragged offsets. APPENDED after bi_classes (append-only contract above).
+    # The K / V side scales the row also applies over ragged (nonpaged THD) K / V, each scale tensor carrying its K / V
+    # tensor's ragged offsets: "token_head" (FP32 per-(token, KV head) descales) and "block" (NVFP4's E4M3 block scales).
+    # APPENDED after bi_classes (append-only contract above).
     ragged_kv_descales: frozenset = frozenset()
     # A THD specialization may support a different mask set from the dense body.
     thd_band: Optional["band.BandSupport"] = None
@@ -885,21 +886,23 @@ def _sm90_d128_tile_mismatch(facts: "ga.SdpaGraphFacts", knobs: "SdpaFwdKnobs") 
     return decline(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
 
 
-def _th_scales_follow_ragged_kv(facts):
-    """Ragged K / V with per-(token, KV head) scales: the kernel finds each sequence's scale rows at K's and V's token
-    origins, so each scale tensor must carry its port's ragged offset tensor in the same token units. Returns the decline
-    reason, or None."""
-    for port, scale in (("k", facts.kv_descale_k_t), ("v", facts.kv_descale_v_t)):
+def _th_scales_follow_ragged_kv(facts, block=False):
+    """Ragged K / V with side scales (per-(token, KV head) FP32 descales, or NVFP4's block scales under ``block``): the
+    kernel finds each sequence's scale rows at K's and V's token origins, so each scale tensor must carry its port's
+    ragged offset tensor in the same token units. Returns the decline reason, or None."""
+    what = "block_descale" if block else "per-(token, KV head) descale"
+    scales = (facts.kv_block_descale_k_t, facts.kv_block_descale_v_t) if block else (facts.kv_descale_k_t, facts.kv_descale_v_t)
+    for port, scale in zip(("k", "v"), scales):
         kv = getattr(facts, port + "_t")
         kv_off, sf_off = getattr(kv, "ragged_offset", None), getattr(scale, "ragged_offset", None)
         if (kv_off is None) != (sf_off is None) or (kv_off is not None and kv_off.get_uid() != sf_off.get_uid()):
-            return f"per-(token, KV head) descale_{port} over ragged K / V must carry {port.upper()}'s ragged offset tensor"
+            return f"{what}_{port} over ragged K / V must carry {port.upper()}'s ragged offset tensor"
         if kv_off is not None:
             (mk, sk), (ms, ss) = [(int(t.get_ragged_offset_multiplier() or 1), int(t.get_stride()[2])) for t in (kv, scale)]
             if sk <= 0 or ss <= 0:
-                return f"per-(token, KV head) descale_{port} over ragged K / V needs positive token strides on {port.upper()} and its scale"
+                return f"{what}_{port} over ragged K / V needs positive token strides on {port.upper()} and its scale"
             if mk * ss != ms * sk:
-                return f"per-(token, KV head) descale_{port}'s ragged offset multiplier must address the same token rows as {port.upper()}'s"
+                return f"{what}_{port}'s ragged offset multiplier must address the same token rows as {port.upper()}'s"
     return None
 
 
@@ -3279,8 +3282,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     if facts.kv_block_descale_k_t is not None and (facts.d_qk, facts.d_v) not in capabilities.nvfp4_kv_d_shapes:
         return "FP4_E2M1 K / V (block_descale_k / block_descale_v) are not served by this row at the graph's head dims"
     if facts.kv_block_descale_k_t is not None:
-        if (facts.thd and not facts.has_paged_kv) or facts.mixed_qkv_ragged or facts.seq_q_trim:
-            return "FP4_E2M1 K / V serve dense BSHD K / V with dense Q rows, or paged K / V"
+        ragged_kv = facts.thd and not facts.has_paged_kv
+        if facts.mixed_qkv_ragged or facts.seq_q_trim or (ragged_kv and "block" not in capabilities.ragged_kv_descales):
+            return "FP4_E2M1 K / V serve dense BSHD K / V with dense Q rows, paged K / V, or ragged K / V on rows that list them"
+        if ragged_kv:
+            reason = _th_scales_follow_ragged_kv(facts, block=True)
+            if reason is not None:
+                return reason
+            if not getattr(cudnn._pybind_module._SdpaThdBinder, "supports_ragged_nvfp4_kv", False):
+                return "FP4_E2M1 K / V over ragged K / V require the matching native cuDNN Frontend extension"
         if facts.shape_overrides:
             return "FP4_E2M1 K / V bind their block scales at the graph's declared geometry (no shape / stride overrides)"
         if facts.kv_block_descale_v_swizzled and not facts.has_paged_kv:
@@ -4105,6 +4115,7 @@ def _sm100_d192_half_specs():
         key_mask_thd=True,
         # D64 / D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
         small_pages=frozenset({1, 2, 4}),
+        ragged_kv_descales=frozenset({"token_head", "block"}),
         cluster_reduces=frozenset({False}),  # the ordered fixup reduces the class's chunks
         bi_classes=frozenset({"decode_optimized", "prefill_optimized"}),
     )
@@ -4382,6 +4393,7 @@ def _sm100_d256_specs():
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
         nvfp4_kv_d_shapes=frozenset({(256, 256)}),
         kv_descales=frozenset({"tensor", "token_head"}),
+        ragged_kv_descales=frozenset({"token_head", "block"}),
         # The per-row key mask over half K/V, under dense, padded or THD queries.
         key_mask=True,
         key_mask_thd=True,
@@ -7119,7 +7131,7 @@ def lower_dsl_prefill(
             kv_descale = KvDescale(binding, spec_any.template[scale_slot]) if spec_any is not None else None
 
         kv_block_scales = (
-            KvBlockScales(facts.kv_block_descale_k_t, facts.kv_block_descale_v_t)
+            KvBlockScales(facts.kv_block_descale_k_t, facts.kv_block_descale_v_t, kv=(facts.k_t, facts.v_t))
             if facts.kv_block_descale_k_t is not None
             else KvBlockScales(facts.kv_descale_k_t, facts.kv_descale_v_t, per_key=True, kv=(facts.k_t, facts.v_t)) if facts.kv_descale_token_head else None
         )
