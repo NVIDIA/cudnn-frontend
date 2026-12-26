@@ -6,6 +6,7 @@ from importlib import import_module
 _SYMBOLS = {
     "block_sparse_attention_forward": (".api", "block_sparse_attention_forward"),
     "block_sparse_attention_fp8_forward": (".api", "block_sparse_attention_fp8_forward"),
+    "block_sparse_attention_nvfp4_forward": (".api", "block_sparse_attention_nvfp4_forward"),
     "block_sparse_attention_backward": (".api", "block_sparse_attention_backward"),
     "block_sparse_attention_backward_metadata": (".api", "block_sparse_attention_backward_metadata"),
     "kpage_prepare_layout": (".api", "kpage_prepare_layout"),
