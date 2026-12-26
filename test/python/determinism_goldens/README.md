@@ -365,9 +365,24 @@ is offered.
 | GR100 (SM107, 212 SMs) | cuDNN 9.27.0, FlashInfer Rubin image | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_dsl_sm107.py sdpa/frost/test_sdpa_bwd_d128_sm100.py` | dense dSink cells and the FROST pairing sink cells (D64 / D128) pass; THD skipped (no deterministic FROST THD row at D128 / D256); 8 xfailed (backend engines 17 / 7 dSink) |
 | cc 10.7 (208 SMs), 2026-12-18 | cuDNN 9.29, CuTe DSL 4.8.1, torch 2.15.0 | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py` | 51 passed, 13 skipped (12: the frontend declines the backend's deterministic dSink below cuDNN 9.30; 1: a padded dQ on the SM107 rows). Engine 20638 serves sinks through the pass: the FROST pairing sink cells at D64 / D128, dense and packed THD, list it and pass on it |
 
-Not covered: goldens, SM120 (its rows keep their own fixed-order dSink), FP8 rows (they decline sinks), SM107 D192/V128
+Not covered: goldens, SM120 dense 20618 (keeps its own fixed-order dSink; packed THD 20621 is recorded below), FP8 rows (they decline sinks), SM107 D192/V128
 (20610 serves sinks through the pass, dense and deterministic packed THD, with no replay case), and dSink batch
 invariance (not promised).
+
+### SM120 packed THD backward with attention sinks (2026-12-26 PT)
+
+On SM120 (`cc 12.0`), engine 20621 (`sdpa_bwd_sm120_f16_two_subgroup`) accepts `sink_token` / `dSink_token` for packed
+THD (`D_QK, D_V <= 256`, `TH1` and `HN` stats layouts) in both deterministic and non-deterministic modes through the
+shared fixed-order `dsink_pass`. Wide shapes (`D > 256`) and bias remain declined, and dense engine 20618 is unchanged.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX 5070 Laptop GPU (SM120, 36 SMs) | cuDNN 9.26.0, PyTorch 2.15.0+cu132, CuTe DSL 4.8.1 (CUDA 13.4) | `pytest -v sdpa/frost/test_sdpa_bwd_thd_sm120_eligibility.py sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bwd_thd_sm120.py` | 190 passed (FP64 ref, `TH1`/`HN`, det/nondet, FP16/BF16, D64/192x128/256, window, zero-len Q, bitwise replay and CUDA Graph replay) |
+| RTX 5070 Laptop GPU (SM120, 36 SMs) | same | `pytest -v sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_thd_sm120_gqa.py sdpa/frost/test_sdpa_bwd_sm120_wide.py` | 130 passed, 32 skipped (backend SM12x det THD / cuDNN < 9.30 dSink, SM120 BI D256); deterministic THD sink cells passed replay and batch isolation on dQ/dK/dV |
+
+`compute-sanitizer` (`memcheck` and `racecheck`) on deterministic `TH1` and non-deterministic `HN` packed THD sink
+graphs reported 0 errors and 0 hazards. Not covered: cc 12.1 (GB10), goldens (no golden record for this runtime hash),
+and dSink batch invariance (sums across all sequences).
 
 ### Flex Attention THD packed GQA at D48 (2026-12-18)
 
@@ -416,7 +431,8 @@ every plan the backward offers:
   Q / K / V / dO is redrawn.
 
 With a sink, a backend plan whose dSink moves between launches (within a relative 1e-5) makes the cell xfail; a FROST
-plan doing so fails. Packed THD with a sink skips below cuDNN 9.26, and packed THD skips on SM120 / SM121, where no plan exists.
+plan doing so fails. Packed THD with a sink skips below cuDNN 9.26 on the backend; on SM120 (`cc 12.0`), FROST engine
+20621 serves deterministic packed THD for `D <= 256` with and without a sink (recorded above; SM121 unverified).
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |

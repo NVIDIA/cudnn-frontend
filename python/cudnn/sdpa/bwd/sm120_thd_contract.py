@@ -88,8 +88,6 @@ def graph_mismatch(facts, version):
         return yz_grid_mismatch(facts.b, facts.h_q)
     if facts.device_cc not in ((12, 0), (12, 1)):
         return "SM120 THD backward requires cc 12.0 or 12.1"
-    if facts.has_sink or facts.has_dsink:
-        return "SM120 THD backward does not support sink / dSink"
     try:
         validate_bounds(
             facts.b,

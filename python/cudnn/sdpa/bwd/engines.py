@@ -969,6 +969,7 @@ def _sm120_f16_two_subgroup_spec() -> EngineSpec:
         partial(lower, lower_impl=partial(lower_dsl_bwd, api_type=_SM120)),
         tile_ms=frozenset({16}),
         tile_ns=frozenset({16}),
+        dsink_pass="always",
     )
 
 

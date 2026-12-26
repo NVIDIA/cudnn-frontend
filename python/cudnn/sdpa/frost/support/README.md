@@ -65,11 +65,11 @@ sequence, so it is not batch-isolated. The pass reads O and dO once more and add
 use their declared strides; THD ports are addressed at their bound ragged offsets, so gaps between sequences are not
 read.
 
-Rows: SM90 **20634**, SM100/SM103 **20607** and **20629**, SM107 **20629**, **20632**, **20633**, **20610** and **20638** on every
-sink graph (`dsink_pass="always"`); SM80 and SM89 (all bodies), and the SM80 two-subgroup body on SM90 (**20639**) and
-SM100 / SM103 / SM107 (**20640**), under `use_deterministic_algorithm` only (`"deterministic"`): without it their chain
-keeps its own dSink, one atomic per batch and head. The SM120 rows compute
-dSink in their own fixed-order chain. Detectors:
+Rows: SM90 **20634**, SM100/SM103 **20607** and **20629**, SM107 **20629**, **20632**, **20633**, **20610** and **20638**,
+and SM120 **20621** (packed THD `D <= 256`) on every sink graph (`dsink_pass="always"`); SM80 and SM89 (all bodies), and
+the SM80 two-subgroup body on SM90 (**20639**) and SM100 / SM103 / SM107 (**20640**), under `use_deterministic_algorithm`
+only (`"deterministic"`): without it their chain keeps its own dSink, one atomic per batch and head. The dense SM120
+`f16_fused` row (**20618**) computes dSink in its own fixed-order chain. Detectors:
 [test_sdpa_bwd_dsink_repeat.py](../../../../../test/python/sdpa/frost/test_sdpa_bwd_dsink_repeat.py) (every FROST
 deterministic sink plan: FP64 dSink and bitwise replay, THD with gaps) and the sink cells of
 [test_sdpa_bi_fwd_det_bwd.py](../../../../../test/python/sdpa/frost/test_sdpa_bi_fwd_det_bwd.py) (a sink graph keeps

@@ -51,8 +51,8 @@ def _gap(kind, sink, provider):
         return "packed THD on SM90: sdpa_bwd_sm90 serves dense graphs only"
     if provider == "frost" and kind == "thd" and _SM == 107:
         return "packed THD on SM107: the deterministic FROST rows at D64 / D128 / D256 serve dense graphs only"
-    if kind == "thd" and _SM // 10 == 12:
-        return "packed THD on SM12x: no deterministic backward plan from the backend or the SM120 rows (GitHub #3659)"
+    if provider == "backend" and kind == "thd" and _SM // 10 == 12:
+        return "packed THD on SM12x: the backend offers no deterministic backward plan"
     if provider == "backend" and kind == "thd" and sink and cudnn.backend_version() < 92600:
         return "packed THD with a sink: the backend's ragged sink backward needs cuDNN 9.26"
     if provider == "backend" and sink and cudnn.backend_version() < 93000:
