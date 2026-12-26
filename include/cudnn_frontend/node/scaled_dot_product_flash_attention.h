@@ -1211,10 +1211,12 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
     // True when each token of a packed gradient holds all of its heads ([tokens, h, d]). The packed per-query-head dK /
     // dV buffer reuses the gradient's head stride and scales its token stride and ragged offsets by h_q / h_kv, which
     // only fits this layout. With the heads outermost ([h, tokens, d]) the query heads would overlap, so the padded
-    // buffer is used instead.
+    // buffer is used instead. The same goes for a head stride narrower than a row, which a single KV head may have
+    // because its own stride is never used.
     static bool
     heads_are_inside_each_token(Tensor_attributes const& grad) {
-        return grad.get_dim()[1] * grad.get_stride()[1] <= grad.get_stride()[2];
+        return grad.get_stride()[1] >= grad.get_dim()[3] &&
+               grad.get_dim()[1] * grad.get_stride()[1] <= grad.get_stride()[2];
     }
 
     mutable bool has_workaround_padding_mask         = false;  // Will be edited in pre_validate_node()
