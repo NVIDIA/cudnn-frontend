@@ -684,23 +684,18 @@ def _is_shard(path, name) -> bool:
     return ("board" in head) != ("study" in head) and f"{head.get('board') or head.get('study')}.jsonl" == name
 
 
-def _owned(out_dir) -> list:
-    """Entries of ``out_dir`` that are not shards this writer wrote (``_is_shard``)."""
-    return [name for name in sorted(os.listdir(out_dir)) if not _is_shard(os.path.join(out_dir, name), name)]
-
-
 def write_shards(data, out_dir):
     """Rewrite ``out_dir`` as the shards of ``data``; a shard ``data`` no longer has is removed. Refuses, before touching
     anything, a fixture with no cells or a directory holding anything but shards."""
     if not data["cells"]:
         raise SystemExit("refusing to write a fixture with no cells")
     files = shard_files(data)
-    if os.path.isdir(out_dir):
-        foreign = _owned(out_dir)
-        if foreign:
-            raise SystemExit(f"{out_dir} holds entries that are not fixture shards; move them first: {foreign[:10]}")
+    present = sorted(os.listdir(out_dir)) if os.path.isdir(out_dir) else []
+    foreign = [name for name in present if not _is_shard(os.path.join(out_dir, name), name)]
+    if foreign:
+        raise SystemExit(f"{out_dir} holds entries that are not fixture shards; move them first: {foreign[:10]}")
     os.makedirs(out_dir, exist_ok=True)
-    for name in os.listdir(out_dir):
+    for name in present:  # only entries checked above, never one that appeared since
         if name not in files:
             os.remove(os.path.join(out_dir, name))
     for name, text in files.items():
