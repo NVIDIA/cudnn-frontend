@@ -6,7 +6,9 @@
 SM80 admits eight-aligned head dims and runs the smallest flavor envelope that
 covers them (config_sm80.pick_flavor). Each engine owns the envelopes its body
 serves, so the head dims name the body; the adapter keeps choosing the tile
-from the shape. No performance policy or DSL imports live here.
+from the shape. No DSL imports live here. The one measured input is
+PAGED_D192_MAX_Q_ROWS: over paged KV it splits the d192 envelope between the
+two bodies by query rows.
 """
 
 from dataclasses import dataclass
@@ -20,38 +22,64 @@ LEGACY_ROW = k_prefetch.LEGACY_ROW
 from cudnn.sdpa.native_sm80 import SM80_ROW_PARTS as DEVICE_CCS  # noqa: E402
 
 # config_sm80.FLAVOR_CFGS (D_QK, D_V) in pick order; a test pins the equality.
-FLAVOR_DIMS = (("gptoss", (64, 64)), ("llama", (128, 128)), ("dsv3", (192, 128)), ("qwen", (256, 256)), ("wide512", (512, 512)), ("mla576", (576, 512)))
+FLAVOR_DIMS = (
+    ("gptoss", (64, 64)),
+    ("llama", (128, 128)),
+    ("dsv3", (192, 128)),
+    ("d192", (192, 192)),
+    ("qwen", (256, 256)),
+    ("wide512", (512, 512)),
+    ("mla576", (576, 512)),
+)
 _CONTRACTS = {c.NAME: c for c in (k_prefetch, d256_kv_prefetch, wide_cooperative)}
 IMPLEMENTATIONS = frozenset(_CONTRACTS)
 _OWNER_OF_FLAVOR = {flavor: c.NAME for c in _CONTRACTS.values() for flavor in c.FLAVORS}
 
 
-def pick_flavor(d_qk, d_v):
-    return next((name for name, (q, v) in FLAVOR_DIMS if d_qk <= q and d_v <= v), None)
+# Study sm80_paged_d192_body_20261223 (A100): b * h_q * s_q at or below this runs the d192 flavor over paged KV.
+PAGED_D192_MAX_Q_ROWS = 2172
 
 
-def implementation_for(d_qk, d_v):
-    """The engine whose envelope serves these head dims, or None outside SM80's eight-aligned domain."""
+def paged_q_rows(b, h_q, s_q, paged):
+    """The query rows the paged d192 split reads, or None for dense and THD KV."""
+    return b * h_q * s_q if paged else None
+
+
+def pick_flavor(d_qk, d_v, paged_q_rows=None):
+    flavor = next((name for name, (q, v) in FLAVOR_DIMS if d_qk <= q and d_v <= v), None)
+    return "qwen" if flavor == "d192" and paged_q_rows is not None and paged_q_rows > PAGED_D192_MAX_Q_ROWS else flavor
+
+
+def implementation_for(d_qk, d_v, paged_q_rows=None):
+    """The engine whose envelope serves these head dims, or None outside SM80's eight-aligned domain.
+
+    ``paged_q_rows`` is :func:`paged_q_rows` of the graph: None for dense or THD KV."""
     if d_qk <= 0 or d_v <= 0 or d_qk % 8 or d_v % 8:
         return None
-    flavor = pick_flavor(d_qk, d_v)
+    flavor = pick_flavor(d_qk, d_v, paged_q_rows)
     return None if flavor is None else _OWNER_OF_FLAVOR[flavor]
 
 
 _D_QK_MAX, _D_V_MAX = max(q for _, (q, _) in FLAVOR_DIMS), max(v for _, (_, v) in FLAVOR_DIMS)
 SHAPES = {
-    name: frozenset((q, v) for q in range(8, _D_QK_MAX + 1, 8) for v in range(8, _D_V_MAX + 1, 8) if implementation_for(q, v) == name)
+    name: frozenset(
+        (q, v)
+        for q in range(8, _D_QK_MAX + 1, 8)
+        for v in range(8, _D_V_MAX + 1, 8)
+        for rows in (None, PAGED_D192_MAX_Q_ROWS + 1)
+        if implementation_for(q, v, rows) == name
+    )
     for name in IMPLEMENTATIONS
 }
 
 
 def owner(facts):
-    """The SM80 half engine that owns this graph's head dims, or None."""
+    """The SM80 half engine that owns this graph's head dims and KV layout, or None."""
     if facts.device_cc not in DEVICE_CCS or facts.invalid or facts.is_backward or facts.is_fp8 or facts.is_mxfp8:
         return None
     if facts.dtype not in (data_type.HALF, data_type.BFLOAT16):
         return None
-    return implementation_for(facts.d_qk, facts.d_v)
+    return implementation_for(facts.d_qk, facts.d_v, paged_q_rows(facts.b, facts.h_q, facts.s_q, facts.has_paged_kv))
 
 
 def in_domain(facts):

@@ -31,8 +31,8 @@ GENERAL_HEAD_TILE_MAX = 256
 SUPPORTED_HEAD_TILE_MAX = 576
 GENERAL_HEAD_TILES = tuple(range(SUPPORTED_HEAD_TILE_MIN, GENERAL_HEAD_TILE_MAX + 1, HEAD_TILE_GRANULE))
 PAGED_D_SHAPES = frozenset((q, v) for q in GENERAL_HEAD_TILES for v in GENERAL_HEAD_TILES) | {(512, 512), (576, 512)}
-# THD queries pack GQA on the general half tile at these widths.
-THD_PACK_GQA_SHAPES = frozenset({(64, 64), (128, 128)})
+# THD queries pack GQA at these widths: the general half tile (D64, D128) and the D256 tile.
+THD_PACK_GQA_SHAPES = frozenset({(64, 64), (128, 128), (256, 256)})
 
 
 def paged_head_dims_supported(d_qk: int, d_v: int, *, d512: bool = False, d576: bool = False) -> bool:
@@ -63,9 +63,13 @@ D576_FLAVOR = (576, 512)
 WIDE_F16_FLAVORS = frozenset({D512_FLAVOR, D576_FLAVOR})
 
 
-def wide_q_smem_frags(flavor: tuple[int, int]) -> int:
-    """Q MMA fragments kept in SMEM by each of the eight wide-head warps."""
-    return 3 if flavor == D576_FLAVOR else 4
+def wide_q_smem_frags(flavor: tuple[int, int], shared_kv: bool = False) -> int:
+    """Q MMA fragments kept in SMEM by each of the eight wide-head warps.
+
+    The shared-K/V D576 tile keeps one more in registers: its second K slot needs the 4 KiB."""
+    if flavor == D576_FLAVOR:
+        return 2 if shared_kv else 3
+    return 4
 
 
 D512_TILE = (64, 32)
@@ -236,7 +240,9 @@ def register_budgets(q_tile: int) -> tuple[int, int]:
 MXFP8_D512_K_SF_STAGE_BYTES = 2 * 32 * (8 + 4)
 
 
-def smem_bytes(d_qk: int, d_v: int, q_tile: int, kv_tile: int, itemsize: int = 2, out_itemsize: Optional[int] = None, mxfp8: bool = False) -> int:
+def smem_bytes(
+    d_qk: int, d_v: int, q_tile: int, kv_tile: int, itemsize: int = 2, out_itemsize: Optional[int] = None, mxfp8: bool = False, shared_kv: bool = False
+) -> int:
     """SMEM the SM120 prefill kernel needs for one specialization.
 
     The general and D=256 kernels alias one K tile (D_QK wide) plus one V
@@ -251,7 +257,8 @@ def smem_bytes(d_qk: int, d_v: int, q_tile: int, kv_tile: int, itemsize: int = 2
     Every d512 envelope shape uses the full 512-wide storage on both sides.
     D576/V512 uses direct Q loads, three resident Q fragments per warp and
     stages O through the drained K/V slab. Both wide half flavors need 98328
-    bytes for their fixed M64/N32 tile.
+    bytes for their fixed M64/N32 tile. ``shared_kv`` sizes the paged D576/V512
+    tile whose V is read from K's slot: two K slots and two resident Q fragments.
     The FP8 D512 flavor keeps Q in registers and uses a 64-key tile, so its
     extra storage is the score exchange plus the three TMA barriers.
     MXFP8 (``mxfp8``) adds one 128-row K scale-factor tile and one V
@@ -278,13 +285,13 @@ def smem_bytes(d_qk: int, d_v: int, q_tile: int, kv_tile: int, itemsize: int = 2
     flavor = pick_flavor(d_qk, d_v, fp8=itemsize == 1)
     if flavor in WIDE_F16_FLAVORS:
         d_qk, d_v = flavor
-    kv_or_o = max(kv_tile * (d_qk + d_v) * itemsize, q_tile * d_v * (itemsize if out_itemsize is None else out_itemsize))
+    kv_or_o = max(kv_tile * (d_qk * 2 if shared_kv else d_qk + d_v) * itemsize, q_tile * d_v * (itemsize if out_itemsize is None else out_itemsize))
     q_resident = 0
     exchange = 0
     if flavor == D256_FLAVOR:
         q_resident = q_tile * (flavor[0] // 2) * itemsize
     elif flavor in WIDE_F16_FLAVORS:
-        q_resident = 8 * wide_q_smem_frags(flavor) * 32 * 4 * 4 if itemsize == 2 else 0
+        q_resident = 8 * wide_q_smem_frags(flavor, shared_kv) * 32 * 4 * 4 if itemsize == 2 else 0
         exchange = q_tile * kv_tile * 4 * 2
     barrier_bytes = 24 if flavor in WIDE_F16_FLAVORS else 16
     scale_factors = 0

@@ -492,7 +492,7 @@ significant bits, so the widening into the 16-bit MMA is exact.
 Per-(token, KV head) scales follow FlashInfer's `e4m3kv_th` term. The score of key k is multiplied by its K scale
 before the mask and the maximum. Its probability is multiplied by its V scale before the cast to the PV operand. The
 row sum uses the unscaled probabilities. Block scales and per-key scales serve dense K / V under dense or padded Q, and
-paged K / V under dense, padded or THD Q. On SM90, SM100, SM103 and (batch-invariant class) SM107, per-key scales also serve ragged (non-paged THD) K / V under
+paged K / V under dense, padded or THD Q. On SM90, SM100, SM103 and (batch-invariant class) SM107, per-key scales at D64 and D128 also serve ragged (non-paged THD) K / V under
 THD Q: each scale tensor carries its K / V tensor's ragged offset tensor (the same tensor, addressing the same token rows),
 so a sequence's scales start at its K / V token origin. The K / V buffers must bind at their declared token stride. Block
 scales over ragged K / V are refused.
@@ -501,11 +501,14 @@ scales over ragged K / V are refused.
 there is no separate scaling pass. Descales need a static `attn_scale` (not a tensor, not `attn_scale_prefolded`) and are
 forward only. Every rule in the table is checked in one place, at `validate()`, and a violation is refused with an error
 that names the operand. The cuDNN backend does not take descales on this path. Today the FROST SM100 / SM103 single-Q
-row and the batch-invariant class (engine 20572; at D256 engines 20573 for decode and 20574, FP8 K/V with per-tensor
-descales, and 20574 also NVFP4 K/V with block scales; on SM107 engines 20577 and 20584 with the same limits, except
-NVFP4 K/V at D256) serve them; see the
+row and the batch-invariant class (engine 20572; at D256 engines 20573 for decode, also over pages of 1, 2 or 4 keys, and 20574, FP8 K/V with per-tensor
+or per-(token, KV head) descales and NVFP4 K/V with block scales; on SM107 engines 20577 and 20584
+with the same limits, except per-(token, KV head) descales and NVFP4 K/V at D256) serve them; see the
 [SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md) and the
 [SM107 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm107.md).
+On cc 8.0, 8.6 and 8.9 the SM80 forward row serves FP8 K/V with per-tensor descales at D64 and D128, dense or paged
+K/V under dense Q; see the
+[SM80 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm80.md).
 
 #### Per-row key mask (`key_mask`, batch-invariant class only)
 
@@ -552,10 +555,14 @@ under test.
 
 Under `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1` the FROST f16/bf16 forward engines serve both ports on their d128 prefill flavor
 (SM100 / SM103 and SM107: dense, unsplit, unpaged plans of the 2-CTA tile; the outputs are stored by the kernel's epilogue
-next to `stats`, with `O` bitwise unchanged and `stats` within one fp32 rounding of the plan without them), and decline every
-other selection so the cuDNN backend serves it. Unlike the backend's composite softmax, which outputs `stats` alone or the
-pair alone, these engines serve any combination of the three. See
-`python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`.
+next to `stats`, with `O` bitwise unchanged and `stats` within one fp32 rounding of the plan without them).
+
+On SM90, FROST FP16/BF16 forward supports unsplit, unpaged plans without the `BATCH_INVARIANT` note.
+Dense plans can write `score_max` with or without `stats`, using independent strides. A live row with no visible keys
+includes the sink if present. Rows beyond `seq_len_q` receive `-inf` even with a sink.
+Packed THD plans can return either or both score outputs alongside optional `stats`. All requested row statistics
+share one packed layout and ragged-offset tensor, independent of Q and O. Only live rows are written.
+Packed score outputs exclude sinks, bias and PackGQA. See `python/cudnn/sdpa/frost/support/sm90.md` for engine limits.
 
 #### Limitations
 

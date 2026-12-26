@@ -39,20 +39,47 @@ def _packed_asm(src_dtype, out_dtype, *, global_src=False):
     )
 
 
-def _strided_asm(src_dtype, out_dtype, chunks: int, src_step: int, dst_step: int, via_f16: bool = False):
+def _alu_widen(x: str, y: str, high: int, src_dtype, out_dtype, sm80: bool = False) -> str:
+    """Widen FP8 bytes ``2 * high`` and ``2 * high + 1`` of ``x`` into the half pair ``y`` with integer ops and one
+    exact power-of-two multiply, off the conversion pipe. The byte's exponent and mantissa land in the half's fields
+    unrebiased, which scales every value (subnormals included) by 2^(src bias - dst bias); the multiply restores it.
+    NaN and Inf codes may widen to finite values. ``sm80``: the BF16 multiply is ``fma.rn.bf16x2`` with a -0 addend
+    (``mul.rn.bf16x2`` needs sm_90); the product is exact, so the sum is the product, signed zeros included."""
+    e4m3 = src_dtype == cutlass.Float8E4M3FN
+    bf16 = out_dtype == cutlass.BFloat16
+    shift = (11 if e4m3 else 10) - (7 if bf16 else 10)
+    exp = (127 if bf16 else 15) - (7 if e4m3 else 15)
+    asm = f"prmt.b32 t, {x}, 0, {'0x3424' if high else '0x1404'};"
+    if shift == 0:
+        return asm.replace(" t,", f" {y},")
+    asm += f" and.b32 m, t, 0x7F007F00; shr.b32 m, m, {shift}; lop3.b32 {y}, m, t, 0x80008000, 0xF8;"
+    one = (exp + (127 if bf16 else 15)) << (7 if bf16 else 10)
+    if sm80 and bf16:
+        return asm + f" mov.b32 t, {hex(one << 16 | one)}; mov.b32 m, 0x80008000; fma.rn.bf16x2 {y}, {y}, t, m;"
+    return asm + f" mov.b32 t, {hex(one << 16 | one)}; mul.rn.{'bf16x2' if bf16 else 'f16x2'} {y}, {y}, t;"
+
+
+def _strided_asm(src_dtype, out_dtype, chunks: int, src_step: int, dst_step: int, via_f16: bool = False, alu: bool = False):
     """``chunks`` groups of eight elements at fixed byte steps from two base addresses ($0 source, $1 destination): every
     load first, then each group's widening and store. One asm block, because the compiler cannot hoist a shared load
     above an earlier shared store to a dynamic address, so group by group the loop would run at shared-memory latency.
     The steps are whole swizzle periods: each group's swizzled column is its lane's and the offsets are immediates.
-    ``via_f16`` widens BF16 through FP16 (exact for every FP8 value): SM90 has no direct FP8 -> BF16 conversion."""
+    ``via_f16`` widens BF16 through FP16 (exact for every FP8 value): SM90 has no direct FP8 -> BF16 conversion.
+    ``alu`` widens with :func:`_alu_widen` instead."""
     src = "e4m3x2" if src_dtype == cutlass.Float8E4M3FN else "e5m2x2"
     bf16 = out_dtype == cutlass.BFloat16
     dst = "bf16x2" if bf16 else "f16x2"
     via_f16 = via_f16 and bf16
-    if bf16 and not via_f16 and (CUDA_VERSION.major, CUDA_VERSION.minor) < (13, 2):
-        raise ValueError("strided FP8 widening needs the direct FP8 -> BF16 conversion (PTX 9.2, CUDA 13.2)")
     regs = ", ".join(f"x{i}" for i in range(2 * chunks))
     body = " ".join(f"ld.shared.v2.b32 {{x{2 * i}, x{2 * i + 1}}}, [$0+{i * src_step}];" for i in range(chunks))
+    if alu:
+        for i in range(chunks):
+            for j in range(4):
+                body += " " + _alu_widen(f"x{2 * i + j // 2}", f"y{j}", j % 2, src_dtype, out_dtype)
+            body += f" st.shared.v4.b32 [$1+{i * dst_step}], {{y0, y1, y2, y3}};"
+        return "{ .reg .b32 " + regs + ", y0, y1, y2, y3, t, m; " + body + " }"
+    if bf16 and not via_f16 and (CUDA_VERSION.major, CUDA_VERSION.minor) < (13, 2):
+        raise ValueError("strided FP8 widening needs the direct FP8 -> BF16 conversion (PTX 9.2, CUDA 13.2)")
     for i in range(chunks):
         body += f" mov.b32 {{p0, p1}}, x{2 * i}; mov.b32 {{p2, p3}}, x{2 * i + 1};"
         if via_f16:
@@ -76,6 +103,7 @@ def convert_fp8_smem_tile(
     part=0,
     parts: cutlass.Constexpr[int] = 1,
     via_f16: cutlass.Constexpr[bool] = False,
+    alu: cutlass.Constexpr[bool] = False,
 ):
     """Convert one byte-TMA tile to its corresponding half MMA SMEM layout.
 
@@ -89,7 +117,8 @@ def convert_fp8_smem_tile(
     ``chunks > 0`` selects the strided form: each lane widens ``chunks`` groups
     spaced ``elems_per_stage / chunks`` apart in one asm block, and ``parts`` warps
     split the slab (warp ``part`` takes every ``parts``-th 256-element row of groups).
-    ``via_f16`` (strided form) widens BF16 through FP16, for targets without the direct conversion (SM90).
+    ``via_f16`` (strided form) widens BF16 through FP16, for targets without the direct conversion (SM90);
+    ``alu`` (strided form) widens on the integer pipe (:func:`_alu_widen`).
     Called by all 32 lanes of each converting warp after TMA completion.
     The caller owns publication to the async consumer and the raw-slab reuse barrier.
     """
@@ -113,7 +142,7 @@ def convert_fp8_smem_tile(
             outer = (logical // cutlass.Int32(width * rows)) * cutlass.Int32(width * rows)
             s_ptr = src.base.subview(outer + row * cutlass.Int32(width) + swizzle_xor(row, col, width, 1)).data_ptr()
             d_ptr = dst.base.subview(outer + row * cutlass.Int32(width) + swizzle_xor(row, col, width, 2)).data_ptr()
-            inline_ptx(_strided_asm(src.base.dtype, out_dtype, chunks, step, 2 * step, via_f16), read_only_args=[s_ptr, d_ptr])
+            inline_ptx(_strided_asm(src.base.dtype, out_dtype, chunks, step, 2 * step, via_f16, alu), read_only_args=[s_ptr, d_ptr])
         return
     if cutlass.const_expr(parts != 1):
         raise ValueError("mixed FP8 KV: only the strided conversion splits over warps")

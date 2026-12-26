@@ -134,6 +134,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 ### General
 
 - **CPU-only Python tests.** Mark every test that runs all its checks without a GPU or CUDA driver with `@pytest.mark.cpu_only_test` in addition to its level marker. Use a class or module marker only if every case qualifies. Run `pytest -m cpu_only_test` on a CPU runner and confirm that the new cases pass without skipping.
+  GPU lanes deselect `cpu_only_test`, and the CPU lane has its own gate. A host-side test that must gate the GPU lane a change already triggers (SDPA placement and heuristics on `python/sdpa/frost`) uses `@pytest.mark.host_only(owner_cc)` instead, so that lane runs it once. Detector: the test's module is absent from that lane's junit.
 
 - Do not pin PTX, SASS or module hashes or exact mnemonic counts. Assert a kernel-scoped ordering or register-balance property whose violation can cause wrong output or a hang. Detect pins by searching for `md5`, `hashlib` or `sha` near `ptx`, `sass` or `cubin`, and `== <integer>` on mnemonic counts.
 
@@ -199,7 +200,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 A two-launch equality check is not a race test. For a kernel that hands a shared-memory stage back to its producer (Rule 11 in [python/cudnn/AGENTS.md](../python/cudnn/AGENTS.md)), use `warm_stress.assert_warm_stress(StressCase(...))` with a one-launch callable on the shipping launch path and every tensor the kernel writes (its own storage, never a copy). Example and control: `sdpa/frost/test_tile_dsl_consume_then_arrive.py`; report pin: `core/test_warm_stress.py`.
 1. The shape refills the stage inside one launch: state `refills_per_launch` (zero refused).
 2. State `thread_blocks`; prefer at least two thread blocks per SM.
-3. A zero count passes only where `stress_validation()` saw the unsafe twin fail on this GPU; otherwise skip `warm stress not validated on <part>` and record via `frost_routing.measured`.
+3. A zero count passes only where `stress_validation()` saw the unsafe twin fail on this GPU; otherwise skip `warm stress not validated on <part>` and record via `frost_routing.measured`. The control ring needs SM90 or newer, so on SM80/SM86/SM89 a mismatch still fails but a clean run always skips: record those parts as warm-stress unverified, and rely on the Rule 11 disassembly proof there.
 4. Byte equality only; non-bit-reproducible kernels cannot use it.
 5. Give an independent `reference` whenever one exists. An FP64 oracle with tolerances is not a byte reference: validate both cold launches against it, keep byte comparisons for warm launches (`TestD64ThdPackedUnsplit.test_warm_refill`).
 6. Default 3,000 + 3,000 launches (0.1 % rate bound); larger counts are local runs, never L0. The 60 s budget skips as incomplete on a busy GPU: mark `gpu_exclusive` with its xdist group; never raise a kernel timeout. Under `process_watchdog`, call `warm_stress.build_launchers()` and build the kernel before arming the watchdog.

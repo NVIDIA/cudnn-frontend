@@ -300,11 +300,12 @@ def mxfp8_engine_name(arch, d_qk, d_v) -> str:
     return sm120_owner(f"sdpa_fwd_prefill_{arch}_mxfp8", d_qk, d_v) if arch == "sm120" else f"sdpa_fwd_prefill_{arch}_mxfp8"
 
 
-def sm80_owner(d_qk, d_v):
-    """The SM80 forward engine that serves these head dims (legality only, no ranking)."""
+def sm80_owner(d_qk, d_v, facts=None):
+    """The SM80 forward engine that serves these head dims, for this graph's KV layout when facts are given (legality only, no ranking)."""
     from cudnn.sdpa.fwd.kernels.sm80 import half_flavor_contract as half
 
-    return half.implementation_for(d_qk, d_v) or half.LEGACY_ROW
+    rows = None if facts is None else half.paged_q_rows(facts.b, facts.h_q, facts.s_q, facts.has_paged_kv)
+    return half.implementation_for(d_qk, d_v, rows) or half.LEGACY_ROW
 
 
 def sm120_owner(row, d_qk, d_v, tile_m=None):
@@ -360,7 +361,7 @@ def fp8_engine_names(arch="sm100") -> tuple[str, ...]:
     if arch == "sm120":
         return ("sdpa_fwd_prefill_sm120_fp8", "sdpa_fwd_sm120_d512_fp8_paired", "sdpa_fwd_sm120_fp8_general")
     if arch == "sm90":
-        return ("sdpa_fwd_sm90_d128_fp8",)
+        return ("sdpa_fwd_sm90_decode_fp8", "sdpa_fwd_sm90_d128_fp8")
     if arch == "sm107":
         return (
             "sdpa_fwd_prefill_sm107_fp8",
@@ -714,6 +715,67 @@ def forward_sass_probe_source(body: str, counts: dict = SASS_OPCODE_COUNTS) -> s
         "counts": json.dumps(counts),
         "scope": inspect.getsource(kernel_sass) + "\nsass = kernel_sass(sass)",
     }
+
+
+def unread_matrix_loads(sass_lines) -> list:
+    """Rule 11 detector for a stage released by a barrier: every ``LDSM`` of a disassembly whose destination registers are
+    not all read before the next ``BAR`` (any barrier), branch or exit, in text order. Returns ``(instruction, reason)``
+    pairs, empty when each load feeds its consumer in front of every release. ``HMMA.16816`` reads 4 / 2 / 4 registers
+    from its A / B / C operands and a ``.64`` / ``.128`` data operand 2 / 4; an address operand reads only the registers
+    it names. A destination overwritten before it is read also counts as unread. A read under a predicate counts only when
+    the load carries the same predicate and that predicate register has not been written since the load (a predicate
+    in the first three operands, or ``R2P``, counts as a write); a predicated write still counts as an overwrite."""
+    code = []
+    for line in sass_lines:
+        m = re.search(r"/\*[0-9a-f]{4,}\*/\s+(.*?);", line)
+        if m:
+            g = re.match(r"^(@!?U?P[T\d]+)\s+(.*)$", m.group(1).strip())
+            guard, body = (g.group(1), g.group(2)) if g else (None, m.group(1).strip())
+            code.append((None if guard in ("@PT", "@UPT") else guard, body))
+    found = []
+    for i, (load_guard, ins) in enumerate(code):
+        m = re.match(r"(LDSM\S*)\s+R(\d+),", ins)
+        if not m:
+            continue
+        pending = {int(m.group(2)) + k for k in range(4 if m.group(1).endswith(".4") else 2 if m.group(1).endswith(".2") else 1)}
+        pred = re.search(r"U?P\d+", load_guard).group(0) if load_guard else None
+        same_guard = load_guard
+        reason = "end of text"
+        for guard, later in code[i + 1 :]:
+            op, _, rest = later.partition(" ")
+            if op.startswith("BAR"):
+                reason = f"R{sorted(pending)} unread at {later}"
+                break
+            if op.startswith(("BRA", "EXIT", "RET", "CALL", "BSYNC", "WARPSYNC")):
+                reason = f"R{sorted(pending)} unread at the branch {later}"
+                break
+            ops = [o.strip() for o in rest.split(",")]
+            nd = 0 if op.startswith(("ST", "RED", "ATOM")) else 1
+            widths = [4, 4, 2, 4] if op.startswith("HMMA.16816.F32") else [2, 4, 2, 2] if op.startswith("HMMA.16816.F16") else None
+            if widths is None:
+                wide = re.search(r"\.(64|128)\b", op)
+                widths = [{None: 1, "64": 2, "128": 4}[wide.group(1) if wide else None]] * len(ops)
+
+            def cover(k):
+                # An address operand ([R2+0x10]) reads only the registers it names: widening it would count reads that
+                # never happen and hide an unread load.
+                width = 1 if "[" in ops[k] else widths[k] if k < len(widths) else 1
+                return {int(r) + w for r in re.findall(r"\bR(\d+)\b", ops[k]) for w in range(width)}
+
+            if guard is None or guard == same_guard:
+                pending -= set().union(set(), *(cover(k) for k in range(nd, len(ops))))
+            if pred and (pred in ops[:3] or op.startswith("R2P")):
+                # The guard no longer names the lanes that loaded, so later reads under it prove nothing.
+                same_guard = None
+            if not pending:
+                break
+            overwritten = pending & set().union(set(), *(cover(k) for k in range(nd)))
+            if overwritten:
+                reason = f"R{sorted(overwritten)} overwritten before a read at {later}"
+                break
+        if pending:
+            found.append(((load_guard + " " if load_guard else "") + ins, reason))
+    return found
 
 
 def nvdisasm_candidates() -> list:

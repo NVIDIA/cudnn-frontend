@@ -232,6 +232,7 @@ CVT_CHUNKS = 8
 KV_STORAGE_DTYPE = cutlass.Uint8 if NVFP4_KV else (cutlass.Float8E4M3FN if PARAMS.dtype_kv == 0 else cutlass.Float8E5M2) if LOW_BIT_KV else STORAGE_DTYPE
 from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile, convert_nvfp4_smem_tile
 from cutlass.cute.arch.nvvm_wrappers import inline_ptx
+from cudnn.frost.tile_dsl.swizzle import swizzle_xor
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
     make_split_helpers,
@@ -297,7 +298,7 @@ from cudnn.sdpa.fwd.kernels.thd_origins import (
     origin_map_ptr,
     build_thd_origins,
 )
-from cudnn.sdpa.fwd.kernels._thd_split_host import host as _host_thd_split, compile_host as _compile_thd_split_host
+from cudnn.sdpa.fwd.kernels._thd_split_host import host_independent_kv as _host_thd_split, compile_host as _compile_thd_split_host
 
 _TENSOR_MAP_QWORDS = TENSOR_MAP_QWORDS
 
@@ -314,10 +315,9 @@ _thd_tma_offsets = _sdpa_h.thd_tma_offsets
 # === PackGQA ===
 #
 # HEADS_PER_TILE = CFG.PACK_G heads share one token row-group of the Q tile
-# (row r <-> token r // PACK_G, head r % PACK_G): the whole GQA group when it
-# divides TILE_M, else its largest divisor that does (partial PackGQA -- 96/8
-# packs 4 of its 12 heads, so the grid's head axis holds QH / 4 packed heads
-# and PACKED_HEADS_PER_KV = 3 of them read the same KV head).  CFG.QH_PER_KH
+# (row r <-> token r // PACK_G, head r % PACK_G). A whole group may leave
+# unused rows. Partial PackGQA instead packs a divisor of the group that
+# divides TILE_M. CFG.QH_PER_KH
 # stays the graph's GQA ratio (it drives the bottom-right diagonal).  The
 # bounds helpers take HEADS_PER_TILE (the packed group), never QH_PER_KH --
 # the same mapping as sm100/d128_f16_multi_q/kernel.py.
@@ -452,13 +452,22 @@ TMA_GATHER = (
     and CFG.K_SWZ_BYTES == 128
     and CFG.V_SWZ_BYTES == 128
 )
-if PAGED_KV and PAGE_SIZE < 8 and not TMA_GATHER:
+# Low-bit K/V over pages below 8 keys: the TMA-LDG warp's lanes copy each raw tile with 16 B cp.async in the layout the
+# raw row boxes write (64-element subtiles of TILE_N keys; RAW_SUB_BYTES-byte rows under that width's swizzle), hooked to
+# the raw slot's barrier like the side-scale copies. The converters read the slot with plain loads, so no proxy fence.
+RAW_GATHER = PAGED_KV and PAGE_SIZE < 8 and LOW_BIT_KV and CFG.TILE_N == 128 and CFG.TILE_K == CFG.TILE_O and CFG.TILE_K in (64, 128)
+if PAGED_KV and PAGE_SIZE < 8 and not (TMA_GATHER or RAW_GATHER):
     raise ValueError(f"d128 single-Q: pages of {PAGE_SIZE} keys are gathered on the D64 / half D128 tile only")
 TMA_GATHER_GRANS = CFG.TILE_K * CFG.BPE // 16
 TMA_GATHER_KEY_STEP = 32 // TMA_GATHER_GRANS
 TMA_GATHER_KEYS_PER_LANE = CFG.TILE_N // TMA_GATHER_KEY_STEP
 TMA_GATHER_SLOTS = CFG.TILE_N // max(PAGE_SIZE, 1)
 TMA_GATHER_SLOT_REGS = max(TMA_GATHER_SLOTS // 32, 1)
+RAW_SUB_BYTES = 64 // KV_PACK
+RAW_SUB_GRANS = RAW_SUB_BYTES // 16
+RAW_GATHER_GRANS = CFG.TILE_K // KV_PACK // 16
+RAW_GATHER_KEY_STEP = 32 // RAW_GATHER_GRANS
+RAW_GATHER_KEYS_PER_LANE = CFG.TILE_N // RAW_GATHER_KEY_STEP
 
 
 @dataclass(frozen=True)
@@ -619,6 +628,7 @@ def _kernel(
     # slabs stay on o_partial_f32 / lse_tensor.  None (None-specialized) is the two-launch form, whose traced code is unchanged.
     final_o_tensor: Optional[cute.Tensor] = None,
     final_lse_tensor: Optional[cute.Tensor] = None,
+    v_paged_hnd: cutlass.Constexpr[bool] = False,
 ) -> None:
     rt_splits = n_splits if RUNTIME_SPLIT else None
     if cutlass.const_expr(use_pdl):
@@ -978,6 +988,7 @@ def _kernel(
             block_table_tensor=block_table_tensor,
             block_table_v_tensor=block_table_v_tensor,
             paged_hnd=paged_hnd,
+            v_paged_hnd=v_paged_hnd,
             ragged_q_addr=ragged_q_addr,
             ragged_q_div=ragged_q_div,
             ragged_q_i64=ragged_q_i64,
@@ -1356,6 +1367,42 @@ def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_id
 
 
 @cute.jit
+def _warp_gather_raw_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile):
+    """RAW_GATHER: this lane's 16 B copies of one low-bit K or V tile into its raw slot; the caller hooks them to the slot's
+    barrier. Writes what the raw row boxes write: key ``k``, granule ``g`` of subtile ``s`` at byte
+    ``s * TILE_N * RAW_SUB_BYTES + k * RAW_SUB_BYTES + swizzle_xor(k, 16 g)``. Dead keys and the page ids are handled as
+    in :func:`_warp_gather_tile`.
+    """
+    lane = cute.arch.lane_idx()
+    col = lane % cutlass.Int32(RAW_GATHER_GRANS)
+    key_off = lane // cutlass.Int32(RAW_GATHER_GRANS)
+    sub = col // cutlass.Int32(RAW_SUB_GRANS)
+    gran = col % cutlass.Int32(RAW_SUB_GRANS)
+    # One-byte storage: element strides are byte strides; kept 64-bit (a padded pool's pitch can exceed 32 bits).
+    s_page_b = cutlass.Int64(pool.stride[0])
+    s_row_b = cutlass.Int64(pool.stride[1])
+    base = cutlass.Uint64(pool.iterator.toint() + kv_head_idx.to(cutlass.Int64) * pool.stride[2] + (col * cutlass.Int32(16)).to(cutlass.Int64))
+    bt = cutlass.make_array_view(block_table_tensor)
+    slot0 = kv_tile * cutlass.Int32(TMA_GATHER_SLOTS)
+    held = []
+    for r in cutlass.range_constexpr(TMA_GATHER_SLOT_REGS):
+        slot = slot0 + lane + cutlass.Int32(32 * r)
+        live = (slot >= first_page_b) & (slot < n_pages_b)
+        held.append(_select_i32(live, cutlass.Int32(bt[batch_idx, _select_i32(live, slot, cutlass.Int32(0))]), cutlass.Int32(-1)))
+    dst_sub = slot_addr + (sub * cutlass.Int32(CFG.TILE_N * RAW_SUB_BYTES)).to(cutlass.Int64)
+    for i in cutlass.range_constexpr(RAW_GATHER_KEYS_PER_LANE):
+        key = key_off + cutlass.Int32(RAW_GATHER_KEY_STEP * i)
+        page = cutlass.Int32(cute.arch.shuffle_sync(held[(RAW_GATHER_KEY_STEP * i) // (32 * PAGE_SIZE)], (key // cutlass.Int32(PAGE_SIZE)) % cutlass.Int32(32)))
+        live = page >= cutlass.Int32(0)
+        src = base + cutlass.Uint64(_select_i32(live, page, cutlass.Int32(0)).to(cutlass.Int64) * s_page_b)
+        if cutlass.const_expr(PAGE_SIZE > 1):
+            src = src + cutlass.Uint64((key % cutlass.Int32(PAGE_SIZE)).to(cutlass.Int64) * s_row_b)
+        dst = dst_sub + (key * cutlass.Int32(RAW_SUB_BYTES) + swizzle_xor(key, gran * cutlass.Int32(16), RAW_SUB_BYTES, 1)).to(cutlass.Int64)
+        size = _select_i32(live, cutlass.Int32(16), cutlass.Int32(0))
+        inline_ptx("cp.async.cg.shared.global [$0], [$1], 16, $2;", write_only_types=[], read_only_args=[dst, src, size])
+
+
+@cute.jit
 def _mixed_fp8_issue(
     like,
     raw,
@@ -1375,6 +1422,7 @@ def _mixed_fp8_issue(
     sf_row: cutlass.Constexpr[int] = 0,
     th=None,
     pages=None,
+    pool=None,
 ):
     """TMA one low-bit tile into its raw slot (``like`` gives the half tile's geometry; the raw tile is its bytes).
 
@@ -1406,11 +1454,19 @@ def _mixed_fp8_issue(
             th[4],
         )
         cute.arch.sync_warp()
-    copy_bar.arrive(n_bytes=src.elems_per_stage, pred=nvvm.elect_sync())
-    if cutlass.const_expr(PAGED_KV):
-        _paged_load_tile(src, tma, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, copy_bar.smem_ptr, granu_elems // KV_PACK, pages)
+    if cutlass.const_expr(RAW_GATHER):
+        # Each lane's copies ride the barrier as one pending arrival; the warp sync orders every lane's hook before the
+        # elected arrive that the phase counts.
+        _warp_gather_raw_tile(src.base.data_ptr().toint(), pool, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile)
+        nvvm.inline_ptx("cp.async.mbarrier.arrive.shared.b64 [$0];", read_only_args=[copy_bar.smem_ptr.data_ptr()])
+        cute.arch.sync_warp()
+        copy_bar.arrive(n_bytes=0, pred=nvvm.elect_sync())
     else:
-        tma_load_tile(src, tma(cutlass.Int32(0), kv_head_idx, dense_row, tma_batch), copy_bar.smem_ptr, cta_group=1, acquire=False)
+        copy_bar.arrive(n_bytes=src.elems_per_stage, pred=nvvm.elect_sync())
+        if cutlass.const_expr(PAGED_KV):
+            _paged_load_tile(src, tma, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, copy_bar.smem_ptr, granu_elems // KV_PACK, pages)
+        else:
+            tma_load_tile(src, tma(cutlass.Int32(0), kv_head_idx, dense_row, tma_batch), copy_bar.smem_ptr, cta_group=1, acquire=False)
 
 
 @cute.jit
@@ -1520,6 +1576,7 @@ def _tmaldg_warp_group(
     block_table_tensor=None,
     block_table_v_tensor=None,
     paged_hnd: cutlass.Constexpr[bool] = False,
+    v_paged_hnd: cutlass.Constexpr[bool] = False,
     ragged_q_addr: cutlass.Int64 = 0,
     ragged_q_div: cutlass.Int64 = 1,
     ragged_q_i64: cutlass.Constexpr[bool] = False,
@@ -1567,13 +1624,13 @@ def _tmaldg_warp_group(
         tma_tensormap_acquire(_v_rt_ptr)
         tma_k = lambda *coords: tma_slice_runtime_desc(_k_rt_ptr, *coords)  # noqa: E731
         tma_v = lambda *coords: tma_slice_runtime_desc(_v_rt_ptr, *coords)  # noqa: E731
-    elif cutlass.const_expr(PAGED_KV and paged_hnd):
+    elif cutlass.const_expr(PAGED_KV and (paged_hnd or v_paged_hnd)):
         # HND page pools: the row stride is below the head stride, so _host
         # built the descriptors with dims (D, row, H_kv, page). Every load site
-        # keeps the (d, head, row, page) vocabulary; the swap lives here.
+        # keeps the (d, head, row, page) vocabulary; the swap lives here per operand.
         _tk, _tv = GmemTileTma(tma_k_desc), GmemTileTma(tma_v_desc)
-        tma_k = lambda d, h, r, p: _tk(d, r, h, p)  # noqa: E731
-        tma_v = lambda d, h, r, p: _tv(d, r, h, p)  # noqa: E731
+        tma_k = (lambda d, h, r, p: _tk(d, r, h, p)) if cutlass.const_expr(paged_hnd) else _tk  # noqa: E731
+        tma_v = (lambda d, h, r, p: _tv(d, r, h, p)) if cutlass.const_expr(v_paged_hnd) else _tv  # noqa: E731
     else:
         tma_k = GmemTileTma(tma_k_desc)
         tma_v = GmemTileTma(tma_v_desc)
@@ -1696,7 +1753,7 @@ def _tmaldg_warp_group(
                     # The converter warpgroup owns the half ring's credits; this warp only refills the raw slots.
                     # Paged: read the tile's K and V page ids before waiting, so the reads overlap the conversion.
                     pages_k = pages_v = None
-                    if cutlass.const_expr(PAGED_KV):
+                    if cutlass.const_expr(PAGED_KV and not RAW_GATHER):
                         pages_k = _tile_pages(block_table_tensor, batch_idx, n_pages_b, first_page_b, kv_loop)
                     mb_raw_empty[raw_state.idx].wait(raw_state.phase)
                     _mixed_fp8_issue(
@@ -1722,8 +1779,9 @@ def _tmaldg_warp_group(
                             else None
                         ),
                         pages_k,
+                        k_pool,
                     )
-                    if cutlass.const_expr(PAGED_KV):
+                    if cutlass.const_expr(PAGED_KV and not RAW_GATHER):
                         pages_v = _tile_pages(block_table_v_tensor, batch_idx, n_pages_b, first_page_b, kv_loop)
                     mb_raw_empty[raw_state.idx + cutlass.Int32(RAW_STAGES)].wait(raw_state.phase)
                     _mixed_fp8_issue(
@@ -1745,6 +1803,7 @@ def _tmaldg_warp_group(
                         SF_ROW_V,
                         None,
                         pages_v,
+                        v_pool,
                     )
                     raw_state = advance(raw_state, RAW_STAGES)
                 elif cutlass.const_expr(TMA_GATHER):
@@ -2596,7 +2655,7 @@ def _softmax_kv_body(
     # MMA and correction still consume its zero P rows and alpha=1, and all
     # lanes participate in the exact same barriers as the ordinary path.
     dead_warp = cutlass.Int32(0)
-    if cutlass.const_expr(CFG.PAGED_KV and CFG.PACK_GQA and CFG.TILE_K == 128 and CFG.TILE_O == 128 and not CFG.THD_VARLEN):
+    if cutlass.const_expr(_SKIP_DEAD_Q_WARPS):
         lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
         first_q = cute.arch.make_warp_uniform(q_abs - lane // cutlass.Int32(HEADS_PER_TILE))
         dead_warp = cutlass.Int32(first_q >= eff_seqlen_q)
@@ -2922,7 +2981,9 @@ def _softmax_kv_body_bi_quad(
     return total_max, total_max_safe, total_sum, s_next.idx, s_next.phase, stat_empty_phase
 
 
-_SKIP_DEAD_Q_WARPS = CFG.PAGED_KV and CFG.PACK_GQA and CFG.TILE_K == 128 and CFG.TILE_O == 128 and not CFG.THD_VARLEN
+_SKIP_DEAD_Q_WARPS = (
+    CFG.PAGED_KV and CFG.PACK_GQA and CFG.TILE_K == 128 and CFG.TILE_O == 128 and (not CFG.THD_VARLEN or (bool(CFG.BOTTOM_RIGHT) and 32 % HEADS_PER_TILE == 0))
+)
 _softmax_step = (
     _softmax_kv_body_bi_quad if BI_QUAD else _softmax_kv_body_quad if QUAD_MERGE else (_softmax_kv_body if _SKIP_DEAD_Q_WARPS else _softmax_kv_body_full)
 )
@@ -4009,6 +4070,7 @@ def _launch(
     split_pitch=None,
     split_count=None,
     use_pdl: cutlass.Constexpr[bool] = False,
+    v_paged_hnd: cutlass.Constexpr[bool] = False,
 ) -> None:
     """TMA construction and launch for the explicit pointer host entry."""
     B, QH, KH, SQ, SKV, _ = problem_size
@@ -4032,7 +4094,8 @@ def _launch(
     # descriptor lists dims innermost-first as (D, row, H_kv, page) and the
     # TMA-LDG warp swaps its (head, row) coords to match; NHD is the dense BSHD
     # order with batch -> page.
-    kv_stride_order = (3, 1, 2, 0) if paged_hnd else stride_order
+    k_stride_order = (3, 1, 2, 0) if paged_hnd else stride_order
+    v_stride_order = (3, 1, 2, 0) if v_paged_hnd else stride_order
 
     def _tma_swz(byte_w: int):
         return tmap.TensorMapSwizzle.s128b if byte_w == 128 else tmap.TensorMapSwizzle.s64b if byte_w == 64 else tmap.TensorMapSwizzle.s32b
@@ -4047,14 +4110,14 @@ def _launch(
     tma_k_desc = tmap.create_tensor_map_tiled_from_view(
         k_tensor,
         box_dims=qk_box_k,
-        stride_order=kv_stride_order,
+        stride_order=k_stride_order,
         swizzle=_tma_swz(CFG.K_SWZ_BYTES // (2 * KV_PACK) if LOW_BIT_KV else CFG.K_SWZ_BYTES),
         l2_promotion=tmap.TensorMapL2Promotion.l2_128b,
     )
     tma_v_desc = tmap.create_tensor_map_tiled_from_view(
         v_tensor,
         box_dims=vo_box_v,
-        stride_order=kv_stride_order,
+        stride_order=v_stride_order,
         swizzle=_tma_swz(CFG.V_SWZ_BYTES // (2 * KV_PACK) if LOW_BIT_KV else CFG.V_SWZ_BYTES),
         l2_promotion=tmap.TensorMapL2Promotion.l2_128b,
     )
@@ -4172,11 +4235,12 @@ def _launch(
         split_pitch=split_pitch if DEVICE_SPLIT else cutlass.Int32(0),
         split_count=split_count if DEVICE_SPLIT else None,
         **({"key_mask": key_mask_tensor} if KEY_MASK else {}),
-        k_pool=k_tensor if cutlass.const_expr(TMA_GATHER) else None,
-        v_pool=v_tensor if cutlass.const_expr(TMA_GATHER) else None,
+        k_pool=k_tensor if cutlass.const_expr(TMA_GATHER or RAW_GATHER) else None,
+        v_pool=v_tensor if cutlass.const_expr(TMA_GATHER or RAW_GATHER) else None,
         use_pdl=use_pdl,
         final_o_tensor=final_o_tensor,
         final_lse_tensor=final_lse_tensor,
+        v_paged_hnd=v_paged_hnd,
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
@@ -4222,6 +4286,8 @@ def _host_chain(
     lse_kind: cutlass.Constexpr[str],
     paged_hnd: cutlass.Constexpr[bool],
     ragged_q_i64: cutlass.Constexpr[bool],
+    paged_v_hnd: cutlass.Constexpr = None,
+    table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
@@ -4299,6 +4365,7 @@ def _host_chain(
         block_table_ptr=block_table_ptr,
         block_table_v_ptr=block_table_v_ptr,
         table_strides=table_strides,
+        table_v_strides=table_v_strides,
         n_pages=n_pages,
         stats_planes=2 if BI and SPLIT_KV > 1 else 1,
     )
@@ -4370,6 +4437,7 @@ def _host_chain(
             cute.make_tensor(split_count_ptr, cute.make_layout((1,), stride=(1,))) if cutlass.const_expr(DEVICE_SPLIT and split_count_ptr is not None) else None
         ),
         use_pdl=use_pdl,
+        v_paged_hnd=paged_hnd if cutlass.const_expr(paged_v_hnd is None) else paged_v_hnd,
     )
 
 
@@ -4408,6 +4476,8 @@ def _host(
     lse_kind: cutlass.Constexpr[str],
     paged_hnd: cutlass.Constexpr[bool],
     ragged_q_i64: cutlass.Constexpr[bool],
+    paged_v_hnd: cutlass.Constexpr = None,
+    table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
@@ -4470,6 +4540,8 @@ def _host(
         final_lse_strides=final_lse_strides,
         stream=stream,
         use_pdl=use_pdl,
+        paged_v_hnd=paged_v_hnd,
+        table_v_strides=table_v_strides,
     )
 
 
@@ -4510,6 +4582,8 @@ def _host_key_mask(
     lse_kind: cutlass.Constexpr[str],
     paged_hnd: cutlass.Constexpr[bool],
     ragged_q_i64: cutlass.Constexpr[bool],
+    paged_v_hnd: cutlass.Constexpr = None,
+    table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
@@ -4559,6 +4633,8 @@ def _host_key_mask(
         key_mask_ptr=key_mask_ptr,
         key_mask_strides=key_mask_strides,
         use_pdl=use_pdl,
+        paged_v_hnd=paged_v_hnd,
+        table_v_strides=table_v_strides,
     )
 
 
@@ -4597,6 +4673,8 @@ def _host_split(
     lse_kind: cutlass.Constexpr[str],
     paged_hnd: cutlass.Constexpr[bool],
     ragged_q_i64: cutlass.Constexpr[bool],
+    paged_v_hnd: cutlass.Constexpr = None,
+    table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
@@ -4643,8 +4721,8 @@ def _host_split(
         lse_kind,
         paged_hnd,
         ragged_q_i64,
-        thd_origin_ptrs,
-        thd_origin_specs,
+        thd_origin_ptrs=thd_origin_ptrs,
+        thd_origin_specs=thd_origin_specs,
         o_scale=o_scale,
         stream=stream,
         n_splits=n_splits,
@@ -4652,6 +4730,8 @@ def _host_split(
         split_sm_count=split_sm_count,
         split_pitch=split_pitch,
         split_count_ptr=split_count_ptr,
+        paged_v_hnd=paged_v_hnd,
+        table_v_strides=table_v_strides,
     )
 
 
@@ -4663,7 +4743,14 @@ LSE_KINDS = ("token", "head", "padded") if CFG.THD_VARLEN and SPLIT_KV == 1 else
 
 @lru_cache(maxsize=None)
 def compile_thd_split(
-    *, has_lse: bool = True, lse_kind: str = "head", paged_hnd: bool = False, has_sink: bool = False, thd_origin_specs=None, use_pdl: bool = False
+    *,
+    has_lse: bool = True,
+    lse_kind: str = "head",
+    paged_hnd: bool = False,
+    paged_v_hnd: Optional[bool] = None,
+    has_sink: bool = False,
+    thd_origin_specs=None,
+    use_pdl: bool = False,
 ) -> Callable:
     """Compile only from plan facts; every token capacity and stride is dynamic. ``use_pdl`` is declined: the shared
     packed split host traces its combine without the programmatic-dependent-launch form."""
@@ -4676,6 +4763,8 @@ def compile_thd_split(
         raise ValueError("packed split requires D64, D128, or unpacked nonpaged D192 THD")
     if thd_origin_specs is not None and not (CFG.TILE_O in (64, 128) and thd_origin_specs[0] is not None):
         raise ValueError("physical split origins require D64/D128 or nonpaged D192 with Q offsets")
+    if paged_v_hnd is None:
+        paged_v_hnd = paged_hnd
     cache_key = _template_key(globals(), locals(), "compile_thd_split")
     if has_sink and not (CFG.TILE_K == CFG.TILE_O == 128 and PAGED_KV and not CFG.HAS_SINK):
         raise ValueError("packed split sinks require sink-free D128 paged partials")
@@ -4687,6 +4776,7 @@ def compile_thd_split(
         has_lse=has_lse,
         lse_kind=lse_kind,
         paged_hnd=paged_hnd,
+        paged_v_hnd=paged_v_hnd,
         ragged_q_slots=True,
         has_sink=has_sink,
         thd_origin_specs=thd_origin_specs,
@@ -4745,6 +4835,7 @@ def compile(  # noqa: A001
     use_pdl: bool = False,
     cluster_combine: bool = False,
     has_final_lse: bool = True,
+    paged_v_hnd: Optional[bool] = None,
 ) -> Callable:
     """Compile the shared pointer ABI for dense/paged decode. Shapes and strides
     are runtime arguments; head-dim envelopes, Stats presence, pool layout and the
@@ -4754,6 +4845,8 @@ def compile(  # noqa: A001
     the kernel as a programmatic dependent of the grid in front of it on the stream. ``cluster_combine`` (APPENDED) traces the
     in-launch reduction of the split partials: the host entry then takes the final O / Stats pointers and strides.
     ``has_final_lse`` is read with it only: False compiles the final Stats store out."""
+    if paged_v_hnd is not None and bool(paged_v_hnd) == bool(paged_hnd):
+        paged_v_hnd = None
     _cache_key = _template_key(globals(), locals(), "compile")
     if has_key_mask != KEY_MASK:
         raise ValueError(f"compile(has_key_mask={has_key_mask}) disagrees with the module's KEY_MASK={KEY_MASK}")
@@ -4775,7 +4868,7 @@ def compile(  # noqa: A001
         raise ValueError("d128: split_kv > 1 requires has_lse=True (the per-split LSE drives the combine)")
     if lse_kind not in LSE_KINDS:
         raise ValueError(f"lse_kind must be one of {LSE_KINDS}; got {lse_kind!r}")
-    if paged_hnd and not PAGED_KV:
+    if (paged_hnd or paged_v_hnd) and not PAGED_KV:
         raise ValueError("paged_hnd is a paged-KV specialization")
     if cluster_combine and (not cluster_combine_supported(d_qk, d_v) or not has_lse or thd_origin_specs is not None):
         raise ValueError(
@@ -4846,6 +4939,8 @@ def compile(  # noqa: A001
         thd_origin_specs=thd_origin_specs,
         o_scale=cutlass.Float32(1.0) if O_SCALE else None,
         use_pdl=bool(use_pdl),
+        table_v_strides=(cutlass.Int64(0),) * 2 if PAGED_KV else None,
+        paged_v_hnd=paged_v_hnd,
         # The low-bit scale slots and the in-launch reduction's final O / Stats exist on the plain host only (key_mask serves
         # half K/V on the two-launch form).
         **(
