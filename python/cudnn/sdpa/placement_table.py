@@ -1002,6 +1002,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # f16 twins of the classes these bf16 studies lead ran 0.143-0.891 of develop's FE default per board and unit, worst 1.039, every class
     # at geomean <= 1.0. The other bf16-only backward studies changed no timed cell and stay bf16 only; sm80_bwd_grad_*, sm120_bwd_*
     # and sm121_* have native f16 studies.
+    ("sdpa_bwd_sm80", "f16"): ("bf16", frozenset({"sm80_det_bwd_narrow_window_20261117"})),
     ("sdpa_bwd_sm100_d128", "f16"): ("bf16", frozenset({"sm100_det_bwd_20261122"})),
     ("sdpa_bwd_sm100_d256", "f16"): ("bf16", frozenset({"sm100_d256_bwd_dense_20261122"})),
     ("sdpa_bwd_sm107", "f16"): ("bf16", frozenset({"sm107_d256_bwd_causal_v2_20261122"})),
@@ -3388,51 +3389,37 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm120", (12, 0), "bf16", (64, 64), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm120_bwd_bf16_20261107"),
     # study sm80_bwd_grad_20261225 (A100 80GB and 40GB PCIe, cuDNN 9.24.0.43 and 9.30.0.26; dense BSHD squares, d64 / d128, MHA / GQA,
     # bf16 and f16, holdout scored once). Its other in-scope classes (non-deterministic and deterministic `window`) trail the backend.
-    # Squares only (bwd/heuristics.SQUARE_ONLY_STUDIES).
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "gqa", False): Entry(
-        "ge", 10.5, "sm80_bwd_grad_20261225", "kv"
-    ),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "gqa", True): Entry(
-        "ge", 34.177, "sm80_bwd_grad_20261225", "cost"
-    ),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry(
-        "ge", 10.5, "sm80_bwd_grad_20261225", "kv"
-    ),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry(
-        "ge", 34.177, "sm80_bwd_grad_20261225", "cost"
-    ),
+    # Its `window_narrow` fit is not used: no feature of the fit sees the window, so the deterministic narrow-window classes keep
+    # the entries below. Squares only (bwd/heuristics.SQUARE_ONLY_STUDIES).
     ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill", "dense", "none", False, "mha", False): Entry("always", None, "sm80_bwd_grad_20261225"),
     ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill", "dense", "none", False, "mha", True): Entry("never", None, "sm80_bwd_grad_20261225"),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "gqa", False): Entry(
-        "ge", 10.5, "sm80_bwd_grad_20261225", "kv"
-    ),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "gqa", True): Entry(
-        "ge", 33.177, "sm80_bwd_grad_20261225", "cost"
-    ),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry(
-        "ge", 10.5, "sm80_bwd_grad_20261225", "kv"
-    ),
-    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry("always", None, "sm80_bwd_grad_20261225"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill_det", "dense", "window_narrow", False, "gqa", False): Entry(
-        "ge", 10.5, "sm80_bwd_grad_20261225", "kv"
-    ),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill_det", "dense", "window_narrow", False, "gqa", True): Entry(
-        "ge", 34.177, "sm80_bwd_grad_20261225", "cost"
-    ),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry(
-        "ge", 10.5, "sm80_bwd_grad_20261225", "kv"
-    ),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry(
-        "ge", 34.177, "sm80_bwd_grad_20261225", "cost"
-    ),
     ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "none", False, "mha", False): Entry("always", None, "sm80_bwd_grad_20261225"),
     ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "none", False, "mha", True): Entry("never", None, "sm80_bwd_grad_20261225"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill_det", "dense", "window_narrow", False, "gqa", False): Entry("ge", 10.5, "sm80_bwd_grad_20261225", "kv"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill_det", "dense", "window_narrow", False, "gqa", True): Entry(
-        "ge", 33.177, "sm80_bwd_grad_20261225", "cost"
+    # study sm80_det_bwd_narrow_window_20261117 (A100, cuDNN 9.24.0.43, FE 7c63bf4ff; deterministic backward at windows of up to ~384
+    # keys, d64 / d128, MHA and GQA; the earlier A100 studies' narrow-window cells plus 128 short-S cells (S 256-1024) as train, fitted
+    # under the criterion; a 56-cell holdout scored once). Narrow windows lead from S ~900 (the `window` class from S ~3k), so
+    # gpt-oss's d64 SWA backward at S 2048 leaves engine 7 (2.61x on the a100 nightly).
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "gqa", False): Entry(
+        "ge", 9.792, "sm80_det_bwd_narrow_window_20261117", "kv"
     ),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry("always", None, "sm80_bwd_grad_20261225"),
-    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry("always", None, "sm80_bwd_grad_20261225"),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "gqa", True): Entry(
+        "ge", 10.682, "sm80_det_bwd_narrow_window_20261117", "kv"
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "gqa", False): Entry(
+        "ge", 9.792, "sm80_det_bwd_narrow_window_20261117", "kv"
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "gqa", True): Entry(
+        "ge", 32.449, "sm80_det_bwd_narrow_window_20261117", "cost"
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry(
+        "ge", 9.792, "sm80_det_bwd_narrow_window_20261117", "kv"
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry(
+        "ge", 9.521, "sm80_det_bwd_narrow_window_20261117", "kv"
+    ),
+    # d128 MHA narrow windows failed the narrow study's holdout (1.38x off the tile), so they keep sm80_det_bwd_20261117's `window` rule.
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry("ge", 34.5, "sm80_det_bwd_20261117"),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", True): Entry("ge", 34.5, "sm80_det_bwd_20261117"),
     # study sm120_det_bwd_20261117 (RTX PRO 6000 Server, cuDNN 9.24.0.43, FE 9bdf9a8ab; deterministic backward, dense BSHD squares,
     # d64 / d128, MHA and GQA 4 / 8, no mask, causal and 128 / 1024-key windows, S 1k-8k; 128 train cells and a 40-cell holdout
     # scored once: 36 changed cells in 16 classes at 0.14-0.92 geomean, worst 0.93; the two class pairs no holdout cell exercised (d128 causal MHA, d64 no-mask GQA) have no entry). FROST's deterministic body (two kernels) runs 0.1-0.9 of the backend's deterministic engine;
