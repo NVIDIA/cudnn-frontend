@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import types
 import pytest
 import torch
 
@@ -242,7 +243,7 @@ def _run_fp8_kv(q, k, v, lk, table, s_kv, descale=None, plan=None, attn_scale=No
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     g.check_support()
     names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
-    owner = sm80_owner(d, d, table is not None)
+    owner = sm80_owner(d, d, types.SimpleNamespace(b=q.shape[0], h_q=q.shape[1], s_q=q.shape[2], has_paged_kv=table is not None))
     index = names.index(plan) if plan is not None else next(i for i, n in enumerate(names) if n.startswith(owner))
     if knobs:
         engine, chosen = g.get_engine_and_knobs_at_index(index)

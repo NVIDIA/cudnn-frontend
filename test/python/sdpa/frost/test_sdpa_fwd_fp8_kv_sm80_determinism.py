@@ -6,6 +6,7 @@ The SM80 owner widens E4M3/E5M2 K/V to the Q dtype on load (``f16_k_prefetch``);
 are runtime values. Each record is quantized once; its bytes, lengths and descales stay fixed across batch changes."""
 
 import math
+import types
 
 import pytest
 import torch
@@ -72,7 +73,7 @@ class _Plan:
             g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
             g.check_support()
             names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
-            owner = sm80_owner(d, d, paged)
+            owner = sm80_owner(d, d, types.SimpleNamespace(b=batch, h_q=H, s_q=s_q, has_paged_kv=paged))
             self.index = next(i for i, n in enumerate(names) if n.startswith(owner))
         else:
             # Pinned by engine and knobs: the heuristics' candidate list depends on the batch size.
