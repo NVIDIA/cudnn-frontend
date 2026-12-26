@@ -883,7 +883,8 @@ def test_small_pages_keep_the_page16_rows(d, page):
     """Pools of 1, 2 and 4 keys per page (SM100 / SM103 / SM107: the swap-AB placement's gather stage; SM90: the producer
     warpgroup's cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise) store the bytes the same
     rows store at page 16, under every offered plan and CUDA graph replay, for decode and multi-token decode; on SM100 /
-    SM103 at D64 and D128 also verify-width steps and chunked prefill (the single-Q body's TMA-LDG warp gather)."""
+    SM103 also verify-width steps and chunked prefill (D64 and D128: the single-Q body's TMA-LDG warp gather; D256: the
+    lookahead pair's TMA boxes of one page)."""
     if d == 512 and _SM != 90:
         pytest.skip("D512 is in the SM90 class only")
     dtype = torch.bfloat16
@@ -893,7 +894,7 @@ def test_small_pages_keep_the_page16_rows(d, page):
         "decode": [(0, p, p + 1) for p in (0, 511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)],
         "multi-token decode": [(0, n - 4, n), (1, 513, 517), (2, 60, 64)],
     }
-    if d in (64, 128) and _SM != 90:
+    if (d in (64, 128) and _SM != 90) or (d == 256 and _SM in (100, 103)):
         steps["verify"] = [(0, n - 32, n), (1, 517 - 64, 517), (2, 48, 64)]
         steps["chunked prefill"] = [(0, 300, 700), (1, 0, 517), (3, 0, 1)]
     for phase, segments in steps.items():
@@ -901,7 +902,8 @@ def test_small_pages_keep_the_page16_rows(d, page):
         small = _dense(reqs, segments, d, dtype, page=page)
         assert small.plans, f"{phase}: no plan at page {page}"
         if phase in ("verify", "chunked prefill"):
-            assert any(small.g.get_plan_name_at_index(plan).startswith(BI + "[") for plan in small.plans), phase
+            body = LOOKAHEAD if d == 256 else BI + "["
+            assert any(small.g.get_plan_name_at_index(plan).startswith(body) for plan in small.plans), phase
         for plan in small.plans:
             _assert_rows_equal(reference, small.launch(plan), f"{phase}, page {page}, plan {small.g.get_plan_name_at_index(plan)}")
         stream = torch.cuda.Stream()
@@ -936,8 +938,8 @@ def test_small_pages_keep_a_4gib_page_pitch():
 
 
 def _check_small_pages_window(d, page):
-    """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage, and at D128 the single-Q
-    body's warp gather, which serves the verify-width step; SM90: the producer warpgroup's cp.async gather, or one TMA box
+    """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage, and for the verify-width step
+    at D128 the single-Q body's warp gather, at D256 the lookahead pair's TMA boxes of one page; SM90: the producer warpgroup's cp.async gather, or one TMA box
     per page where it does not gather) under a left band bound: the pages wholly
     before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
     key gets P = +0, but 0 * NaN read from such a page would still reach O."""
@@ -954,7 +956,7 @@ def _check_small_pages_window(d, page):
         # 16 and 12 unpacked rows: the swap-AB placement's 16-column tile.
         "16-row multi-token decode": [(0, n - 16, n), (1, 505, 517)],
     }
-    if d == 128:
+    if d == 128 or (d == 256 and _SM in (100, 103)):
         steps["verify width"] = [(0, n - 64, n), (1, 453, 517)]
     for phase, segments in steps.items():
         reference = _dense(reqs, segments, d, dtype, window=window).launch()
@@ -2168,10 +2170,11 @@ def test_fp8_kv_swap_declines_key_mask():
 @pytest.mark.parametrize("kv", ["fp8_tensor", "fp8_token_head", "nvfp4"])
 def test_low_bit_kv_d256_small_pages_keep_the_page16_rows(kv, page):
     """Low-bit K/V at D256 over pools of 1, 2 and 4 keys per page (the swap-AB TMA warp copies each raw half slot, and NVFP4's
-    block-scale rows, with cp.async): FP8 with per-tensor descales or per-(token, KV head) scales, and NVFP4 (V block scales
-    in the 4-token in-page layout at page 4, linear below), store the bytes the same rows store at page 16 under every
-    offered plan (fused, one chunk per CTA and the persistent walk) and CUDA graph replay, for decode and multi-token
-    decode."""
+    block-scale rows, with cp.async; the lookahead pair loads one TMA box per page): FP8 with per-tensor descales or
+    per-(token, KV head) scales, and NVFP4 (V block scales in the 4-token in-page layout at page 4, linear below), store
+    the bytes the same rows store at page 16 under every offered plan (swap-AB: fused, one chunk per CTA and the
+    persistent walk) and CUDA graph replay, for decode and multi-token decode on the swap-AB placement and chunked
+    prefill on the lookahead pair, which declines FP8 at page 1 and NVFP4 at pages 1 and 2."""
     dtype, d = torch.bfloat16, 256
     if kv == "nvfp4":
         reqs = _nvfp4_problem(d, lengths=_lengths_for(d))
@@ -2193,15 +2196,24 @@ def test_low_bit_kv_d256_small_pages_keep_the_page16_rows(kv, page):
         "decode": [(0, p, p + 1) for p in (0, 511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)],
         "multi-token decode": [(0, n - 4, n), (1, 513, 517), (2, 60, 64)],
     }
+    prefill = [(0, 300, 700), (1, 0, 517), (2, 0, 64)]
+    if page * (32 if kv == "nvfp4" else 64) < 128:
+        # The lookahead pair's raw tile takes one 128-byte box per page at least; the swap-AB placement takes decode only.
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+            build(prefill, page)
+    else:
+        steps["chunked prefill"] = prefill
     splits = set()
     for phase, segments in steps.items():
         reference = build(segments, 16).launch()
         small = build(segments, page)
         assert small.plans, f"{phase}: no plan at page {page}"
-        for plan in small.plans:
-            name = small.g.get_plan_name_at_index(plan)
-            assert name.startswith(SWAP), name
-            splits.add(small.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0))
+        names = [small.g.get_plan_name_at_index(plan) for plan in small.plans]
+        assert any(name.startswith(LOOKAHEAD if phase == "chunked prefill" else SWAP) for name in names), (phase, names)
+        for plan, name in zip(small.plans, names):
+            assert name.startswith((SWAP, LOOKAHEAD)), name
+            if name.startswith(SWAP):
+                splits.add(small.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0))
             _assert_rows_equal(reference, small.launch(plan), f"{phase}, page {page}, plan {name}")
         stream = torch.cuda.Stream()
         with torch.cuda.stream(stream):
