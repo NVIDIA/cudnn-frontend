@@ -14,10 +14,10 @@ from frost_test_utils import requires_dsl
 import cudnn
 from cudnn.sdpa.fwd import heuristics as heur
 from cudnn.sdpa.fwd.config_sm100 import CfgD512, cga_ctas
-from cudnn.sdpa.fwd.engines import ENGINE_SPECS, effective_cgas, mismatch, sm100_legacy_policy_spec
+from cudnn.sdpa.fwd.engines import ENGINE_SPECS, device_split_domain, effective_cgas, mismatch, sm100_legacy_policy_spec, unbounded_override_split
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
+pytestmark = [pytest.mark.L0, pytest.mark.host_only(100)]
 # Geometry-model tests exercise the shared union policy. Public exact-head
 # admission belongs to the explicit owners, covered by their record tests.
 SPEC = sm100_legacy_policy_spec()
@@ -354,7 +354,11 @@ def test_bounded_overrides_use_declared_geometry(batch, heads, q, kv, paged, d, 
     bounded = facts(**args, shape_overrides=True, max_total_seq_len_q=batch * q)
     assert choose(spec.capabilities, bounded) == choose(spec.capabilities, exact)
     unbounded = facts(**args, shape_overrides=True, max_total_seq_len_q=None)
-    assert choose(spec.capabilities, unbounded) == (1, False)
+    if unbounded_override_split(unbounded) and device_split_domain(spec.capabilities, unbounded):
+        # A fixed partial budget lets the declared choice stand; the device picks the count at launch.
+        assert choose(spec.capabilities, unbounded) == choose(spec.capabilities, exact)
+    else:
+        assert choose(spec.capabilities, unbounded) == (1, False)
 
 
 @requires_dsl
@@ -1274,5 +1278,5 @@ def test_sm120_paged_dense_q_split_leads_only_where_placed():
         assert pt.sm120_dense_q_split_leads(f, spec, sets[0])
         with heur.holding_plan(f, spec, sets[0]):
             assert pt.class_key(spec.name, f)[8].endswith("s") and pt.matched_entry(spec.name, f) is not None
-        assert sms == 188 and causal, (d, h_q, b, s_q, s_kv)
+        assert sms in pt.SM120_DENSE_Q_PLAN_SMS and causal, (d, h_q, b, s_q, s_kv)
     assert led
