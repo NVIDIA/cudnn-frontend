@@ -1183,127 +1183,78 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
             packed = _rank_load_u64_cg(words + high + Int64(seq_id) * Int64(RANK_M64_HIGH_WORDS))
             written = Int32(packed >> Uint64(32)) & Int32(0xFFFF)
             out_row = mdKV[None, seq_id, (0, batch_idx)]
-            if cutlass.const_expr(self.head_dim_main % 128 == 0):
-                record = Int64(rank_m64_record(self.head_dim))
-                num_panels = self.head_dim_main // 128
-                plane_stride = pitch * record
-                row_ptr = mdKV_acc.iterator + Int64(seq_id) * record
-                acc_panels = cute.make_rmem_tensor((num_panels * 4,), Float32)
-                acc_panels.fill(0.0)
-                acc_tail = cute.make_rmem_tensor((2,), Float32)
-                acc_tail.fill(0.0)
-                if written > Int32(0):
-                    for panel in cutlass.range_constexpr(num_panels):
-                        v0, v1, v2, v3 = _rank_load_once_f32x4(row_ptr + Int64(panel * 128) + Int64(tidx * Int32(4)))
-                        acc_panels[4 * panel] = v0
-                        acc_panels[4 * panel + 1] = v1
-                        acc_panels[4 * panel + 2] = v2
-                        acc_panels[4 * panel + 3] = v3
-                    if cutlass.const_expr(not self.same_hdim_kv):
-                        first_row = mdKV_acc[None, seq_id, (0, batch_idx)]
-                        for j in cutlass.range_constexpr(2):
-                            acc_tail[j] = first_row[self.head_dim_main + j * 32 + tidx]
-                pair_panels = cute.make_rmem_tensor((2 * num_panels * 4,), Float32)
-                pair_tail = cute.make_rmem_tensor((4,), Float32)
-                plane = Int32(1)
-                while plane + Int32(1) < written:
-                    for half in cutlass.range_constexpr(2):
-                        p_ptr = row_ptr + Int64(plane + Int32(half)) * plane_stride
-                        for panel in cutlass.range_constexpr(num_panels):
-                            v0, v1, v2, v3 = _rank_load_once_f32x4(p_ptr + Int64(panel * 128) + Int64(tidx * Int32(4)))
-                            base = (half * num_panels + panel) * 4
-                            pair_panels[base] = v0
-                            pair_panels[base + 1] = v1
-                            pair_panels[base + 2] = v2
-                            pair_panels[base + 3] = v3
-                        if cutlass.const_expr(not self.same_hdim_kv):
-                            source_row = mdKV_acc[None, (plane + Int32(half)) * Int32(pitch) + seq_id, (0, batch_idx)]
-                            for j in cutlass.range_constexpr(2):
-                                pair_tail[2 * half + j] = source_row[self.head_dim_main + j * 32 + tidx]
-                    for half in cutlass.range_constexpr(2):
-                        for t in cutlass.range_constexpr(num_panels * 4):
-                            acc_panels[t] = acc_panels[t] + pair_panels[half * num_panels * 4 + t]
-                        if cutlass.const_expr(not self.same_hdim_kv):
-                            for j in cutlass.range_constexpr(2):
-                                acc_tail[j] = acc_tail[j] + pair_tail[2 * half + j]
-                    plane += Int32(2)
-                if plane < written:
-                    p_ptr = row_ptr + Int64(plane) * plane_stride
+            record = Int64(rank_m64_record(self.head_dim))
+            num_panels = self.head_dim_main // 128
+            plane_stride = pitch * record
+            row_ptr = mdKV_acc.iterator + Int64(seq_id) * record
+            acc_panels = cute.make_rmem_tensor((num_panels * 4,), Float32)
+            acc_panels.fill(0.0)
+            acc_tail = cute.make_rmem_tensor((2,), Float32)
+            acc_tail.fill(0.0)
+            if written > Int32(0):
+                for panel in cutlass.range_constexpr(num_panels):
+                    v0, v1, v2, v3 = _rank_load_once_f32x4(row_ptr + Int64(panel * 128) + Int64(tidx * Int32(4)))
+                    acc_panels[4 * panel] = v0
+                    acc_panels[4 * panel + 1] = v1
+                    acc_panels[4 * panel + 2] = v2
+                    acc_panels[4 * panel + 3] = v3
+                if cutlass.const_expr(not self.same_hdim_kv):
+                    first_row = mdKV_acc[None, seq_id, (0, batch_idx)]
+                    for j in cutlass.range_constexpr(2):
+                        acc_tail[j] = first_row[self.head_dim_main + j * 32 + tidx]
+            pair_panels = cute.make_rmem_tensor((2 * num_panels * 4,), Float32)
+            pair_tail = cute.make_rmem_tensor((4,), Float32)
+            plane = Int32(1)
+            while plane + Int32(1) < written:
+                for half in cutlass.range_constexpr(2):
+                    p_ptr = row_ptr + Int64(plane + Int32(half)) * plane_stride
                     for panel in cutlass.range_constexpr(num_panels):
                         v0, v1, v2, v3 = _rank_load_once_f32x4(p_ptr + Int64(panel * 128) + Int64(tidx * Int32(4)))
-                        acc_panels[4 * panel] = acc_panels[4 * panel] + v0
-                        acc_panels[4 * panel + 1] = acc_panels[4 * panel + 1] + v1
-                        acc_panels[4 * panel + 2] = acc_panels[4 * panel + 2] + v2
-                        acc_panels[4 * panel + 3] = acc_panels[4 * panel + 3] + v3
+                        base = (half * num_panels + panel) * 4
+                        pair_panels[base] = v0
+                        pair_panels[base + 1] = v1
+                        pair_panels[base + 2] = v2
+                        pair_panels[base + 3] = v3
                     if cutlass.const_expr(not self.same_hdim_kv):
-                        source_row = mdKV_acc[None, plane * Int32(pitch) + seq_id, (0, batch_idx)]
-                        for j in cutlass.range_constexpr(2):
-                            acc_tail[j] = acc_tail[j] + source_row[self.head_dim_main + j * 32 + tidx]
-                col = (tidx // Int32(8)) * Int32(32) + ((tidx % Int32(8)) // Int32(4)) * Int32(4) + (tidx % Int32(4)) * Int32(8)
-                for panel in cutlass.range_constexpr(num_panels):
-                    quad = cute.make_rmem_tensor((4,), Float32)
-                    for c in cutlass.range_constexpr(4):
-                        quad[c] = acc_panels[4 * panel + c]
-                    transpose_dkv_quad(quad, tidx, 1)
-                    store_dkv_quad(out_row, Int32(panel * 128) + col, quad)
-                if cutlass.const_expr(not self.same_hdim_kv):
-                    for j in cutlass.range_constexpr(2):
-                        k = tidx // 2 + j * 16
-                        dim_idx = self.head_dim_main + (k // 8) * 16 + k % 8 + (tidx % 2) * 8
-                        out_row[dim_idx] = mdKV.element_type(acc_tail[j])
-            else:
-                num_128_tiles = self.head_dim_main // 64
-                num_terms = 2 * num_128_tiles + (0 if self.same_hdim_kv else 2)
-                acc = cute.make_rmem_tensor((num_terms,), Float32)
-                acc.fill(0.0)
-                if written > Int32(0):
-                    first_row = mdKV_acc[None, seq_id, (0, batch_idx)]
-                    first_tile = cute.flat_divide(cute.flat_divide(first_row, (64,)), (32,))
-                    for i in cutlass.range_constexpr(num_128_tiles):
-                        for j in cutlass.range_constexpr(2):
-                            acc[2 * i + j] = first_tile[tidx, j, i]
-                    if cutlass.const_expr(not self.same_hdim_kv):
-                        for j in cutlass.range_constexpr(2):
-                            acc[2 * num_128_tiles + j] = first_tile[tidx, j, num_128_tiles]
-                pair = cute.make_rmem_tensor((2 * num_terms,), Float32)
-                plane = Int32(1)
-                while plane + Int32(1) < written:
-                    for half in cutlass.range_constexpr(2):
                         source_row = mdKV_acc[None, (plane + Int32(half)) * Int32(pitch) + seq_id, (0, batch_idx)]
-                        tile = cute.flat_divide(cute.flat_divide(source_row, (64,)), (32,))
-                        for i in cutlass.range_constexpr(num_128_tiles):
-                            for j in cutlass.range_constexpr(2):
-                                pair[half * num_terms + 2 * i + j] = tile[tidx, j, i]
-                        if cutlass.const_expr(not self.same_hdim_kv):
-                            for j in cutlass.range_constexpr(2):
-                                pair[half * num_terms + 2 * num_128_tiles + j] = tile[tidx, j, num_128_tiles]
-                    for half in cutlass.range_constexpr(2):
-                        for t in cutlass.range_constexpr(num_terms):
-                            acc[t] = acc[t] + pair[half * num_terms + t]
-                    plane += Int32(2)
-                if plane < written:
-                    source_row = mdKV_acc[None, plane * Int32(pitch) + seq_id, (0, batch_idx)]
-                    tile = cute.flat_divide(cute.flat_divide(source_row, (64,)), (32,))
-                    for i in cutlass.range_constexpr(num_128_tiles):
                         for j in cutlass.range_constexpr(2):
-                            acc[2 * i + j] = acc[2 * i + j] + tile[tidx, j, i]
+                            pair_tail[2 * half + j] = source_row[self.head_dim_main + j * 32 + tidx]
+                for half in cutlass.range_constexpr(2):
+                    for t in cutlass.range_constexpr(num_panels * 4):
+                        acc_panels[t] = acc_panels[t] + pair_panels[half * num_panels * 4 + t]
                     if cutlass.const_expr(not self.same_hdim_kv):
                         for j in cutlass.range_constexpr(2):
-                            acc[2 * num_128_tiles + j] = acc[2 * num_128_tiles + j] + tile[tidx, j, num_128_tiles]
-                for i in cutlass.range_constexpr(num_128_tiles):
-                    for j in cutlass.range_constexpr(2):
-                        dim_idx = tidx // 4 + tidx % 4 * 8 + j * 32 + i * 64
-                        out_row[dim_idx] = mdKV.element_type(acc[2 * i + j])
+                            acc_tail[j] = acc_tail[j] + pair_tail[2 * half + j]
+                plane += Int32(2)
+            if plane < written:
+                p_ptr = row_ptr + Int64(plane) * plane_stride
+                for panel in cutlass.range_constexpr(num_panels):
+                    v0, v1, v2, v3 = _rank_load_once_f32x4(p_ptr + Int64(panel * 128) + Int64(tidx * Int32(4)))
+                    acc_panels[4 * panel] = acc_panels[4 * panel] + v0
+                    acc_panels[4 * panel + 1] = acc_panels[4 * panel + 1] + v1
+                    acc_panels[4 * panel + 2] = acc_panels[4 * panel + 2] + v2
+                    acc_panels[4 * panel + 3] = acc_panels[4 * panel + 3] + v3
                 if cutlass.const_expr(not self.same_hdim_kv):
+                    source_row = mdKV_acc[None, plane * Int32(pitch) + seq_id, (0, batch_idx)]
                     for j in cutlass.range_constexpr(2):
-                        k = tidx // 2 + j * 16
-                        dim_idx = self.head_dim_main + (k // 8) * 16 + k % 8 + (tidx % 2) * 8
-                        out_row[dim_idx] = mdKV.element_type(acc[2 * num_128_tiles + j])
+                        acc_tail[j] = acc_tail[j] + source_row[self.head_dim_main + j * 32 + tidx]
+            col = (tidx // Int32(8)) * Int32(32) + ((tidx % Int32(8)) // Int32(4)) * Int32(4) + (tidx % Int32(4)) * Int32(8)
+            for panel in cutlass.range_constexpr(num_panels):
+                quad = cute.make_rmem_tensor((4,), Float32)
+                for c in cutlass.range_constexpr(4):
+                    quad[c] = acc_panels[4 * panel + c]
+                transpose_dkv_quad(quad, tidx, 1)
+                store_dkv_quad(out_row, Int32(panel * 128) + col, quad)
+            if cutlass.const_expr(not self.same_hdim_kv):
+                for j in cutlass.range_constexpr(2):
+                    k = tidx // 2 + j * 16
+                    dim_idx = self.head_dim_main + (k // 8) * 16 + k % 8 + (tidx % 2) * 8
+                    out_row[dim_idx] = mdKV.element_type(acc_tail[j])
 
     @cute.jit
     def launch_rank_fold_convert(self, mdKV_acc: cute.Tensor, mdKV: cute.Tensor, seqlen_kv: Int32, stream: cuda.CUstream):
         """Fold the initialized planes and convert to the public dKV."""
-        fold_rows = 8 if self.head_dim_main % 128 == 0 else self.num_threads_seq
+        fold_rows = 8
         self.rank_fold_convert(mdKV_acc, mdKV, seqlen_kv).launch(
             grid=[cute.ceil_div(seqlen_kv, fold_rows), 1, 1],
             block=[self.num_threads_D_convert, fold_rows, 1],
