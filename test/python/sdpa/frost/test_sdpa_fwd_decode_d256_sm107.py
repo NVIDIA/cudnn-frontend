@@ -137,15 +137,15 @@ def _code_lines(src):
     return "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
 
 
-_BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|KEY_MASK\)|GATHER\)|GATHER_FENCE\))")
+_BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|KEY_MASK\)|GATHER\)|GATHER_FENCE\)|TH_KV\))")
 # ``not BI or ...`` holds whenever BI is false: its body is the arm both arches compile.
 _NOT_BI_BRANCH = re.compile(r"^(\s*)if cutlass\.const_expr\(not BI or ")
 
 
 def _without_bi_branches(src):
     """The SM100 body with the batch-invariant class's branches taken false: every ``if cutlass.const_expr(BI...)`` body
-    (and its ``key_mask`` input's ``KEY_MASK`` branches and its small-page gather stage's ``GATHER`` / ``GATHER_FENCE``
-    branches) dropped and its ``else:`` body kept, dedented; an ``if cutlass.const_expr(not BI or ...)`` body is kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
+    (and its ``key_mask`` input's ``KEY_MASK`` branches, its small-page gather stage's ``GATHER`` / ``GATHER_FENCE``
+    branches and its per-key FP8 scales' ``TH_KV`` branches) dropped and its ``else:`` body kept, dedented; an ``if cutlass.const_expr(not BI or ...)`` body is kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
     that are false whenever the config has no ``BI`` / ``KEY_MASK`` / ``GATHER_WARPS`` field (every SM107 config), so the
     kept text is what both arches compile and stays compared line for line."""
     lines, out, i = src.splitlines(), [], 0
@@ -257,7 +257,9 @@ def test_sm107_decode_body_matches_the_sm100_body():
     the epilogue's per-thread load guard, the knob marker), the SM100 batch-invariant class (its
     ``const_expr(BI)`` branches taken false, its ``_bi_*`` functions, and its pinned hooks), the class's ``key_mask`` input
     (its ``const_expr(KEY_MASK)`` branches taken false, its host entries and its pinned hooks), the class's small-page
-    gather stage (its ``const_expr(GATHER)`` branches taken false and its pinned hooks), and the header prose. The
+    gather stage (its ``const_expr(GATHER)`` branches taken false and its pinned hooks), the class's per-(token, KV head)
+    FP8 scales (its ``const_expr(TH_KV)`` branches taken false, its ``_th_*`` functions, its scale-pool kernel arguments and
+    its pinned hooks), the class's NVFP4 K/V helpers (its ``_nvfp4_*`` functions), and the header prose. The
     optional cluster reducer and
     its host/compiler bindings are separate implementations, exercised by the cluster
     binding/GPU suites. A change to the shared partial producer still fails here."""
@@ -271,12 +273,14 @@ def test_sm107_decode_body_matches_the_sm100_body():
         lines = src.splitlines(keepends=True)
         omitted = set()
         for node in ast.parse(src).body:
-            if isinstance(node, ast.FunctionDef) and (node.name in ("compile", "cluster_combine_supported") or node.name.startswith(("_bi_", "_host"))):
+            if isinstance(node, ast.FunctionDef) and (
+                node.name in ("compile", "cluster_combine_supported") or node.name.startswith(("_bi_", "_host", "_th_", "_nvfp4_"))
+            ):
                 start = min([node.lineno] + [d.lineno for d in node.decorator_list])
                 omitted.update(range(start, node.end_lineno + 1))
             if isinstance(node, ast.FunctionDef) and node.name == "_kernel":
                 for arg in node.args.args:
-                    if arg.arg in ("final_o_tensor", "final_lse_tensor", "n_head_groups", "o_scale"):
+                    if arg.arg in ("final_o_tensor", "final_lse_tensor", "n_head_groups", "o_scale", "sf_k_tensor", "sf_v_tensor"):
                         omitted.update(range(arg.lineno, arg.end_lineno + 1))
                 tail = node.body[-1]
                 if isinstance(tail, ast.If) and ast.unparse(tail.test) == "cutlass.const_expr(final_o_tensor is not None)":
@@ -335,8 +339,8 @@ def test_sm107_decode_body_matches_the_sm100_body():
             (
                 'BI = bool(getattr(CFG, "BI", 0))',
                 'BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))',
-                "if BI and (N_Q != 16 or TILE_O not in (128, 256)):",
-                '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256")',
+                'if BI and (TILE_O not in (128, 256) or not (N_Q == 16 or (N_Q == 32 and TILE_O == 256 and int(getattr(CFG, "DTYPE_KV", -1)) in (0, 1, 4)))):',
+                '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256, or the 32-row tile for low-bit K/V at D256")',
             )
         ): "",
         # The class's split walk (multi-chunk and persistent split CTAs), whose code is its _bi_* functions.
@@ -368,7 +372,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
         ): "",
         "RED_WORDS * (2 if BI else 1)": "RED_WORDS",
         # The batch-invariant class's key_mask input outside its branches.
-        "import row_max_for_exp2, sdpa_key_mask_tensor, sdpa_operand_tensors": "import row_max_for_exp2, sdpa_operand_tensors",
+        "import _bshd as _bshd_view, row_max_for_exp2, sdpa_key_mask_tensor, sdpa_operand_tensors": "import row_max_for_exp2, sdpa_operand_tensors",
         "\n".join(
             (
                 'KEY_MASK = bool(getattr(CFG, "KEY_MASK", 0))',
@@ -381,7 +385,20 @@ def test_sm107_decode_body_matches_the_sm100_body():
         "\n    key_mask: Optional[cute.Tensor] = None,": "",
         '\n            **({"key_mask": key_mask} if KEY_MASK else {}),': "",
         # The batch-invariant class's small-page gather stage (kernels/_load_stage.py) outside its branches.
-        "from cudnn.sdpa.fwd.kernels._load_stage import GATHER_CONSUMER_FENCE, PagedSource, Ring, gather_k_ahead_of_v, gather_key_stride": "",
+        "\n".join(
+            (
+                "from cudnn.sdpa.fwd.kernels._load_stage import (",
+                "    GATHER_CONSUMER_FENCE,",
+                "    PagedSource,",
+                "    Ring,",
+                "    _arrive_noinc,",
+                "    _copy16,",
+                "    gather_k_ahead_of_v,",
+                "    gather_key_stride,",
+                "    gather_wait_all,",
+                ")",
+            )
+        ): "",
         "\n".join(
             (
                 'GATHER_WARPS = int(getattr(CFG, "GATHER_WARPS", 0))',
@@ -394,7 +411,18 @@ def test_sm107_decode_body_matches_the_sm100_body():
             )
         ): "",
         "init_count=1 + GATHER_THREADS,": "init_count=1,",
-        # The batch-invariant class's FP8 K/V converter warps outside its branches.
+        # The class's per-(token, KV head) FP8 scales (TH_KV) outside its branches and its _th_* functions.
+        "\n"
+        + "\n".join(
+            (
+                'TH_KV = bool(getattr(CFG, "KV_SCALE_TH", 0))',
+                "if TH_KV and (not MIXED_FP8_KV or O_SCALE or not PAGED_KV):",
+                '    raise ValueError("swap-AB per-key K / V scales: paged FP8 K/V without o_scale")',
+            )
+        ): "",
+        "\n    th=None,": "",
+        '\n            **({"th": (sf_k_tensor, sf_v_tensor, block_table_tensor, block_table_v_tensor)} if TH_KV else {}),': "",
+        # The batch-invariant class's low-bit (FP8 / NVFP4) K/V converter warps outside its branches and its _nvfp4_* helpers.
         "from cudnn.frost.tile_dsl.mma import mma_ss, mma_ts": "from cudnn.frost.tile_dsl.mma import mma_ss",
         "from cudnn.frost.tile_dsl.swizzle import swizzle_xor": "",
         "from cutlass.cute.arch.nvvm_wrappers import inline_ptx": "",
@@ -402,7 +430,13 @@ def test_sm107_decode_body_matches_the_sm100_body():
         "\n".join(
             (
                 'MIXED_FP8_KV = int(getattr(CFG, "DTYPE_KV", -1)) in (0, 1)',
-                "KV_STORAGE_DTYPE = (cutlass.Float8E4M3FN if CFG.DTYPE_KV == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE",
+                'NVFP4_KV = int(getattr(CFG, "DTYPE_KV", -1)) == 4',
+                "LOW_BIT_KV = MIXED_FP8_KV or NVFP4_KV",
+                "KV_PACK = 2 if NVFP4_KV else 1",
+                'V_SF_SWIZZLED = bool(getattr(CFG, "V_SF_SWIZZLED", 0))',
+                "if V_SF_SWIZZLED and not NVFP4_KV:",
+                '    raise ValueError("swap-AB: the swizzled V scale layout is NVFP4 K/V\'s")',
+                "KV_STORAGE_DTYPE = cutlass.Uint8 if NVFP4_KV else (cutlass.Float8E4M3FN if CFG.DTYPE_KV == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE",
                 'O_SCALE = bool(getattr(CFG, "O_SCALE", 0))',
                 'CONVERT_WARPS = int(getattr(CFG, "CONVERT_WARPS", 0))',
                 "CONVERT_WARP0 = CFG.TMALDG_WARP_ID + 1",
@@ -411,15 +445,35 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 "CVT_VIA_F16 = (CUDA_VERSION.major, CUDA_VERSION.minor) < (13, 2)",
                 "HALF_ROWS = TILE_N // 2",
                 "RAW_HALF_ELEMS = kvBufferElems // 2",
+                "RAW_ROW_BYTES = GRANU_ELEMS // KV_PACK",
+                "RAW_HALF_BYTES = RAW_HALF_ELEMS // KV_PACK",
+                "SF_ROW = TILE_K // 16",
+                "RAW_SF_OFF = RAW_HALF_BYTES",
                 "FP8_BOX_ROWS = min(KV_BOX_ROWS, HALF_ROWS)",
+                "RAW_GATHER = LOW_BIT_KV and PAGED_KV and PAGE_SIZE < 8",
+                "RAW_GRANULES = TILE_K // (16 * KV_PACK)",
+                "RAW_KEY_STRIDE = 32 // RAW_GRANULES if LOW_BIT_KV else 1",
+                'COPY_WARPS = int(getattr(CFG, "COPY_WARPS", 0))',
+                "RAW_PARTS = 1 + COPY_WARPS if RAW_GATHER else 1",
                 "K_TMEM_OFF = 128",
-                "if MIXED_FP8_KV:",
+                "COPY_WARP0 = CONVERT_WARP0 + CONVERT_WARPS",
+                "if COPY_WARPS and not RAW_GATHER:",
+                '    raise ValueError("swap-AB copy warps serve FP8 K/V over pages below one TMA box only")',
+                "if LOW_BIT_KV:",
                 "    TMEM_COLS = 512",
-                "TMEM_BAR_THREADS = 32 * (SOFTMAX_WARPS + 1) + (32 * CONVERT_WARPS if MIXED_FP8_KV else 0)",
-                "if (MIXED_FP8_KV or O_SCALE) and not (",
-                "    BI and MIXED_FP8_KV and CONVERT_WARPS == 4 and RAW_STAGES == 5 and STAGES == 2 and TILE_K == 256 and not GATHER and not KEY_MASK",
+                "TMEM_BAR_THREADS = 32 * (SOFTMAX_WARPS + 1) + (32 * CONVERT_WARPS if LOW_BIT_KV else 0)",
+                "if (LOW_BIT_KV or O_SCALE) and not (",
+                "    BI and LOW_BIT_KV and CONVERT_WARPS == 4 and RAW_STAGES == (5 if N_Q == 16 else 4) and STAGES == 2 and TILE_K == 256 and not GATHER and not KEY_MASK",
                 "):",
                 '    raise ValueError("swap-AB FP8 K/V (o_scale is its descale_v): the batch-invariant D256 tile with its converter warps, no gather or key mask")',
+            )
+        ): "",
+        # FP8 K/V's copy warps (pages below one TMA box): the TMA-role warp's part index.
+        "\n".join(
+            (
+                "def _fp8_part(fp8):",
+                '    """The TMA-role warp\'s copy part (0: the TMA warp itself), appended to its ``fp8`` tuple under COPY_WARPS."""',
+                "    return fp8[6] if len(fp8) > 6 else cutlass.Int32(0)",
             )
         ): "",
         # FP8 K/V's converter warps join the TMEM base hand-off.
