@@ -269,6 +269,28 @@ def _sm100_window_decode_partial_pack(row: str, facts) -> bool:
     return pack is not None and 1 < pack < facts.h_q // facts.h_kv
 
 
+def _sm100_q1_paged_decode(row: str, facts) -> bool:
+    """cc 10.0 unwindowed paged single-row GQA decode at D64 (the part of sm100_q1_paged_d64_d128_v2_20261227's domain that ships)."""
+    return (
+        row == "sdpa_fwd_prefill_sm100"
+        and tuple(facts.device_cc or ()) == (10, 0)
+        and facts.s_q == 1
+        and facts.has_paged_kv
+        and not facts.thd
+        and facts.window_left is None
+        and (facts.d_qk, facts.d_v) == (64, 64)
+    )
+
+
+def _sm100_q1_paged_decode_partial_pack(row: str, facts) -> bool:
+    """A :func:`_sm100_q1_paged_decode` graph whose GQA group the row packs only in part: its launch and split differ from the whole
+    packs the study measured, so it keys apart."""
+    if not _sm100_q1_paged_decode(row, facts):
+        return False
+    pack = _decode_pack_group(row, facts)
+    return pack is not None and 1 < pack < facts.h_q // facts.h_kv
+
+
 def _sm107_verify_partial_pack(row: str, facts) -> bool:
     """Rubin padded-Q spec-decode verify whose GQA group the row packs only in part (2 of 6 or 10 heads, 4 of 12 per tile): group 6 ran
     1.04-1.09x the backend at b >= 16 where whole packs ran 0.20-0.66 (sm107_d192x128_sink_verify_20261118), so it keys apart."""
@@ -607,7 +629,7 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "mha_split" if _sm107_paged_mha_split(row, facts) else "mha"
     elif _unpacked_decode(row, facts) or _sm100_unpacked_window_prefill(row, facts):
         group = "gqa_unpacked"
-    elif _sm90_partial_pack(row, facts) or _sm100_window_decode_partial_pack(row, facts):
+    elif _sm90_partial_pack(row, facts) or _sm100_window_decode_partial_pack(row, facts) or _sm100_q1_paged_decode_partial_pack(row, facts):
         group = "gqa_partial"
     else:
         dense_split = phase == "prefill" and mask == "causal_br" and (_sm80_dense_split(row, facts) or _sm100_dense_split(row, facts))
@@ -978,6 +1000,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # whose verdict the transfer changes, up to three per class, timed against the other studies' bf16 verdicts: 49 changed cells ran
     # 0.615 (B200) and 47 ran 0.557 (B300) of the FE default before, every shipped class at geomean <= 1.0 and worst <= 1.10.
     # sm100_d128_window_prefill_unpacked_20261118 failed (1.04, worst 1.11; its bf16 twins lose there too) and is not transferred.
+    # sm100_q1_paged_d64_d128_v2_20261227: its 144 holdout cells timed in f16 (B200, cuDNN 9.24.0.43, cold) passed the bf16 rules'
+    # net-value bar on both D64 class sides (changed-cell geomean 0.938 / 0.888, net time saved > 0).
     ("sdpa_fwd_prefill_sm100", "f16"): (
         "bf16",
         frozenset(
@@ -994,6 +1018,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm100_paged_d64_d256_prefill_20261111",
                 "sm100_paged_unpacked_short_q_20261128",
                 "sm100_prefill_d192_gaps_20261118",
+                "sm100_q1_paged_d64_d128_v2_20261227",
                 "sm100_swa_prefill_20261031",
                 "sm100_window_decode_v2_20261121",
                 "sm103_swa_prefill_20261031",
@@ -1215,6 +1240,15 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa", True): Entry(
         "always", None, "sm100_d256_decode_v4_924_20261116"
+    ),
+    # study sm100_q1_paged_d64_d128_v2_20261227 (B200 1000 W, cold timing, cuDNN 9.24.0.43 fit, 9.24 + 9.30.0.32 holdout): unwindowed paged single-row
+    # packed GQA decode at D64, FE-native and FlashInfer graphs; FROST leads up to a cost ceiling, from a cache floor. Its D128 entries passed on
+    # B200 and failed on GB200 (152 SMs) and do not ship.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa", False): Entry(
+        "le", 29.181, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.989, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa", True): Entry(
+        "le", 30.427, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.908, "kv")
     ),
     # study sm100_window_decode_v2_20261121: windowed paged single-row decode, each cc fit on its own board (B200 for cc 10.0, B300
     # for cc 10.3). FROST leads between a grid floor and a rows / cost ceiling; partial packs key apart (`_sm100_window_decode_partial_pack`),
