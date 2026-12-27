@@ -197,7 +197,7 @@ class BackwardWindow:
         reader.wait_stream(main)
         writer.wait_stream(main)
         t = self.tiles
-        norm, path = state.norm, state.path
+        norm_slots = state.norm_slots
         rows = t * 256
         groups = width // t
         base = state.bounds if state.bounded_groups else state.run_base
@@ -219,7 +219,7 @@ class BackwardWindow:
                     slots,
                     self.p[buffer],
                     self.packed[buffer],
-                    norm[path.dy_norm],
+                    norm_slots["dy"],
                     state.write_window.external,
                     base,
                     group * t,
@@ -251,7 +251,7 @@ class BackwardWindow:
             if self.packed is None:
                 da = self.fc2.run(
                     self.dy[buffer],
-                    norm[path.dy_norm],
+                    norm_slots["dy"],
                     banks[1],
                     e,
                     state.write_window.external,
@@ -300,7 +300,7 @@ class BackwardWindow:
                         e,
                         state.recomp_alpha,
                         state.recomp_fc1_norm,
-                        norm[path.a_wgrad_norm],
+                        norm_slots["a_wgrad"],
                         state.write_window.external,
                         base if state.bounded_groups else state.recomp_bounds,
                         offset,
@@ -314,7 +314,7 @@ class BackwardWindow:
                     self.p[buffer],
                     slots_g,
                     divisors[1:2],
-                    norm[path.dgu_norm],
+                    norm_slots["dgu"],
                     state.write_window.external,
                     base,
                     offset,
@@ -323,7 +323,7 @@ class BackwardWindow:
                     recomp_experts=e if (self.recompute_fc1 or state.fused_grouped_out) else None,
                     recomp_alpha=state.recomp_alpha if self.recompute_fc1 else None,
                     recomp_fc1_norm=state.recomp_fc1_norm if self.recompute_fc1 else None,
-                    a_norm=norm[path.a_wgrad_norm] if self.recompute_fc1 else None,
+                    a_norm=norm_slots["a_wgrad"] if self.recompute_fc1 else None,
                     interleaved_pre=fc1_interleaved,
                     grouped_b=state.grouped[1].b if state.fused_recomp_grouped else None,
                     grouped_a=state.grouped[0].a if state.fused_grouped_out else None,
@@ -340,7 +340,7 @@ class BackwardWindow:
                     dgu = self.activation.run(pre_source, da, self.p[buffer], self.dp[buffer], slots_g, base.view(1), offset, divisors[1:2])
                 dx = self.fc1.run(
                     dgu,
-                    norm[path.dgu_norm],
+                    norm_slots["dgu"],
                     banks[0],
                     e,
                     state.write_window.external,

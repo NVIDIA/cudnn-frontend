@@ -190,7 +190,8 @@ class GroupedWgrad:
         self.one = torch.ones(experts, dtype=torch.float32, device=device)
         # Fuse 1/norm directly into GroupedGemmWgradBlockScaledAPI's epilogue global_scale_a
         # (eliminates a full FP32 read+write pass of grad.div_() and makes TMA accumulation exact).
-        self.scale_a = torch.full((experts,), 1.0 / norm, dtype=torch.float32, device=device) if norm != 1.0 else self.one
+        # Always keep scale_a distinct from self.one so auto backward norms can update it in place.
+        self.scale_a = torch.full((experts,), 1.0 / norm, dtype=torch.float32, device=device)
         # A 256-wide N tile reduces FP32 epilogue work for large matrices.
         # Overwrite uses (128, 256)/(1, 2) for short K and (256, 256)/(2, 1) for long K;
         # accumulate_on_output=True uses (256, 256)/(2, 1) since (1, 2) + accumulate fails on SM100+.

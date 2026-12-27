@@ -1702,3 +1702,227 @@ def test_nvfp4_megamoe_preswizzled_scales_and_direct_weight_eager_cache():
                 g_unpad.bind_dgrad(bw_swz.w1_transpose, scales_swizzled=True)
         finally:
             g_unpad.expert_sf_pad = orig_pad
+
+
+def test_nvfp4_auto_backward_norms_precision_and_zero_sync():
+    """Auto backward norms (None) prevent FP8 scale underflow on tiny gradients with zero recaptures and zero sync."""
+    _require_sm100()
+    torch.manual_seed(211)
+    t, e, h, i, k = 64, 4, 256, 256, 2
+    dev = torch.device("cuda")
+    x = (torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 0.5).contiguous()
+    w1 = (torch.randn((e, 2 * i, h), device=dev, dtype=torch.bfloat16) * 0.05).contiguous()
+    w2 = (torch.randn((e, h, i), device=dev, dtype=torch.bfloat16) * 0.05).contiguous()
+    topk_idx = torch.stack([torch.randperm(e, device=dev)[:k] for _ in range(t)]).to(torch.int32).contiguous()
+    topk_weights = torch.softmax(torch.randn((t, k), device=dev, dtype=torch.float32), dim=-1).contiguous()
+    dy_tiny = (torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 1e-4).contiguous()
+
+    in_norm = torch.tensor([2688.0 / max(x.abs().max().item(), 1e-6)], device=dev, dtype=torch.float32)
+    fc1_norm = torch.full((e,), 2688.0 / 2.0, device=dev, dtype=torch.float32)
+    fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, input_norm=in_norm, fc1_norm_const=fc1_norm, fused_forward=True)
+
+    _, dx_ref, dw1_ref, dw2_ref, dp_ref = _ref_moe_swiglu_autograd(x, w1, w2, topk_idx, topk_weights, dy_tiny)
+
+    def _cos(a, b):
+        return F.cosine_similarity(a.float().reshape(-1), b.float().reshape(-1), dim=0).item()
+
+    # Static 1.0 norms underflow FP8 E4M3 block scales on |dy| ~ 1e-4.
+    static_cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=False, rht_wgrad=True, recompute_fc1=True, validation_mode="trusted")
+    with MoeEp(static_cfg) as static_op:
+        reqs = static_op.prepare_training(device="cuda")
+        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
+        bout = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, dev)
+        dw1_s = torch.empty((e, 2 * i, h), dtype=torch.float32, device=dev)
+        dw2_s = torch.empty((e, h, i), dtype=torch.float32, device=dev)
+        static_op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
+        dx_s, dp_s, _ = static_op.training_backward(
+            dy_tiny, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, dw1=dw1_s, dw2=dw2_s, forward_weights=fw
+        )
+        assert dx_s.abs().max().item() == 0.0 or _cos(dx_s, dx_ref) < 0.5
+
+    # Auto (None) backward norms recover full NVFP4 precision across tiny and large gradients.
+    auto_cfg = replace(
+        static_cfg,
+        data_path=replace(static_cfg.data_path, dy_norm=None, dgu_norm=None, x_wgrad_norm=None, a_wgrad_norm=None),
+    )
+    with MoeEp(auto_cfg) as op:
+        reqs = op.prepare_training(device="cuda")
+        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
+        bout = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, dev)
+        dw1 = torch.empty((e, 2 * i, h), dtype=torch.float32, device=dev)
+        dw2 = torch.empty((e, h, i), dtype=torch.float32, device=dev)
+        op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
+        dx, dp, _ = op.training_backward(dy_tiny, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, dw1=dw1, dw2=dw2, forward_weights=fw)
+        assert _cos(dx, dx_ref) > 0.94
+        assert _cos(dp, dp_ref) > 0.94
+        assert _cos(dw1, dw1_ref) > 0.94
+        assert _cos(dw2, dw2_ref) > 0.94
+
+        # Varying dy across 4 orders of magnitude must trigger 0 graph captures and 0 host syncs.
+        captures = 0
+        orig_cb = torch.cuda.CUDAGraph.capture_begin
+
+        def _count_cb(self_g, *args, **kwargs):
+            nonlocal captures
+            captures += 1
+            return orig_cb(self_g, *args, **kwargs)
+
+        torch.cuda.synchronize()
+        torch.cuda.CUDAGraph.capture_begin = _count_cb
+        prev_sync_mode = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            for scale in (1e-4, 1e-2, 1.0):
+                dy_scaled = (dy_tiny * (scale / 1e-4)).contiguous()
+                dx_i, dp_i, _ = op.training_backward(
+                    dy_scaled, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, dw1=dw1, dw2=dw2, forward_weights=fw
+                )
+            dx_last, dw1_last, dw2_last = dx_i.clone(), dw1.clone(), dw2.clone()
+            # Zero gradient must remain finite and exact zero.
+            dy_zero = torch.zeros_like(dy_tiny)
+            dx_z, dp_z, _ = op.training_backward(
+                dy_zero, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, dw1=dw1, dw2=dw2, forward_weights=fw
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode(prev_sync_mode)
+            torch.cuda.CUDAGraph.capture_begin = orig_cb
+
+        assert captures == 0
+        assert torch.isfinite(dx_last).all() and _cos(dx_last, dx_ref) > 0.94
+        assert torch.isfinite(dw1_last).all() and _cos(dw1_last, dw1_ref) > 0.94
+        assert torch.isfinite(dw2_last).all() and _cos(dw2_last, dw2_ref) > 0.94
+        assert torch.equal(dx_z, torch.zeros_like(dx_z))
+        assert torch.equal(dp_z, torch.zeros_like(dp_z))
+        assert torch.equal(dw1, torch.zeros_like(dw1))
+        assert torch.equal(dw2, torch.zeros_like(dw2))
+
+        # CUDA Graph capture & replay with auto norms must succeed and track updated dy scale.
+        dy_buf = dy_tiny.clone()
+        g = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(g):
+            dx_g, dp_g, _ = op.training_backward(dy_buf, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, dw1=dw1, dw2=dw2, forward_weights=fw)
+        dy_buf.copy_(dy_tiny * 100.0)
+        g.replay()
+        torch.cuda.synchronize()
+        assert _cos(dx_g, dx_ref * 100.0) > 0.94
+        assert _cos(dw1, dw1_ref * 100.0) > 0.94
+        assert abs(dx_g.abs().mean().item() / (dx_ref.abs().mean().item() * 100.0) - 1.0) < 0.15
+
+
+def test_nvfp4_auto_backward_norms_deferred_wgrad_parity_and_contracts():
+    """Auto norms match equivalent static config bitwise, preserve deferred WGrad bundles, and reject bad configs/operands."""
+    _require_sm100()
+    torch.manual_seed(223)
+    t, e, h, i, k = 64, 4, 256, 256, 2
+    dev = torch.device("cuda")
+    x = (torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 0.5).contiguous()
+    w1 = (torch.randn((e, 2 * i, h), device=dev, dtype=torch.bfloat16) * 0.05).contiguous()
+    w2 = (torch.randn((e, h, i), device=dev, dtype=torch.bfloat16) * 0.05).contiguous()
+    topk_idx = torch.stack([torch.randperm(e, device=dev)[:k] for _ in range(t)]).to(torch.int32).contiguous()
+    topk_weights = torch.softmax(torch.randn((t, k), device=dev, dtype=torch.float32), dim=-1).contiguous()
+    dy_a = (torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 1e-4).contiguous()
+    dy_b = (torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 1.0).contiguous()
+    fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True)
+
+    # MXFP8 must reject *_norm=None.
+    for field_name in ("dy_norm", "dgu_norm", "x_wgrad_norm", "a_wgrad_norm"):
+        with pytest.raises(ValueError, match="compute_format=MoeFormat.NVFP4"):
+            MoeEpDataPathConfig(compute_format=MoeFormat.MXFP8, **{field_name: None})
+
+    base_cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=False, rht_wgrad=False, recompute_fc1=True)
+    auto_cfg = replace(
+        base_cfg,
+        data_path=replace(base_cfg.data_path, dy_norm=None, dgu_norm=None, x_wgrad_norm=None, a_wgrad_norm=None),
+    )
+
+    with MoeEp(auto_cfg) as op:
+        reqs = op.prepare_training(device="cuda")
+        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
+        bout_a = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, dev)
+        bout_b = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, dev)
+        op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
+
+        # Inline reference for dy_a and dy_b.
+        dw1_in_a = torch.empty((e, 2 * i, h), dtype=torch.float32, device=dev)
+        dw2_in_a = torch.empty((e, h, i), dtype=torch.float32, device=dev)
+        dx_a, dp_a, ops_a = op.training_backward(
+            dy_a, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout_a, dw1=dw1_in_a, dw2=dw2_in_a, forward_weights=fw
+        )
+        dx_a, dp_a = dx_a.clone(), dp_a.clone()
+        snap_norms_a = tuple(float(op._training_state.norm_slots[k_].item()) for k_ in ("x_wgrad", "dgu", "a_wgrad", "dy"))
+
+        dw1_in_b = torch.empty((e, 2 * i, h), dtype=torch.float32, device=dev)
+        dw2_in_b = torch.empty((e, h, i), dtype=torch.float32, device=dev)
+        _, _, ops_b = op.training_backward(
+            dy_b, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout_b, dw1=dw1_in_b, dw2=dw2_in_b, forward_weights=fw
+        )
+
+        # Interleaved deferred WGrad: ops_a runs AFTER ops_b mutated plan norm slots and must match inline bitwise.
+        dw1_def_a = torch.empty_like(dw1_in_a)
+        dw2_def_a = torch.empty_like(dw2_in_a)
+        dw1_def_b = torch.empty_like(dw1_in_b)
+        dw2_def_b = torch.empty_like(dw2_in_b)
+        op.training_wgrad(ops_a, dw1=dw1_def_a, dw2=dw2_def_a, accumulate=False)
+        op.training_wgrad(ops_b, dw1=dw1_def_b, dw2=dw2_def_b, accumulate=False)
+        assert torch.equal(dw1_def_a, dw1_in_a)
+        assert torch.equal(dw2_def_a, dw2_in_a)
+        assert torch.equal(dw1_def_b, dw1_in_b)
+        assert torch.equal(dw2_def_b, dw2_in_b)
+
+        # Reject invalid encoding_norms on deferred WGrad bundle.
+        with pytest.raises(ValueError, match="encoding_norms"):
+            op.training_wgrad(replace(ops_a, encoding_norms=(1.0, 1.0, 1.0, 1.0)), dw1=dw1_def_a, dw2=dw2_def_a)
+        bad_cpu = (ops_a.encoding_norms[0].cpu(), *ops_a.encoding_norms[1:])
+        with pytest.raises(ValueError, match="encoding_norms"):
+            op.training_wgrad(replace(ops_a, encoding_norms=bad_cpu), dw1=dw1_def_a, dw2=dw2_def_a)
+        aliased_norm = (dw1_def_a.view(-1)[:1], *ops_a.encoding_norms[1:])
+        with pytest.raises(ValueError, match="overlap|alias"):
+            op.training_wgrad(replace(ops_a, encoding_norms=aliased_norm), dw1=dw1_def_a, dw2=dw2_def_a)
+
+        # Verify out=MoeEpTrainingWgradOutputs works for both WEIGHT_ROW_MAJOR and GEMM_ROW_MAJOR
+        # and rejects encoding_norms aliasing staged out buffers.
+        from cudnn.moe_ep import MoeEpTrainingWgradOutputs
+
+        wrm_fc1 = torch.empty((e, 2 * i, h), dtype=torch.float32, device=dev)
+        wrm_fc2 = torch.empty((e, h, i), dtype=torch.float32, device=dev)
+        op.training_wgrad(ops_a, out=MoeEpTrainingWgradOutputs(wrm_fc1.transpose(1, 2), wrm_fc2.transpose(1, 2)), accumulate=False)
+        assert torch.equal(wrm_fc1, dw1_in_a)
+        assert torch.equal(wrm_fc2, dw2_in_a)
+
+        grm_out = MoeEpTrainingWgradOutputs(
+            torch.empty((e, h, 2 * i), dtype=torch.float32, device=dev),
+            torch.empty((e, i, h), dtype=torch.float32, device=dev),
+        )
+        op.training_wgrad(ops_a, out=grm_out, accumulate=False)
+        assert torch.equal(grm_out.fc1.transpose(1, 2), dw1_in_a)
+        assert torch.equal(grm_out.fc2.transpose(1, 2), dw2_in_a)
+        aliased_grm = (grm_out.fc1.view(-1)[:1], *ops_a.encoding_norms[1:])
+        with pytest.raises(ValueError, match="overlap|alias"):
+            op.training_wgrad(replace(ops_a, encoding_norms=aliased_grm), out=grm_out)
+
+    # Static config initialized with the exact auto-computed floats must match auto mode bitwise.
+    static_match_cfg = replace(
+        base_cfg,
+        data_path=replace(
+            base_cfg.data_path,
+            x_wgrad_norm=snap_norms_a[0],
+            dgu_norm=snap_norms_a[1],
+            a_wgrad_norm=snap_norms_a[2],
+            dy_norm=snap_norms_a[3],
+        ),
+    )
+    with MoeEp(static_match_cfg) as static_op:
+        reqs = static_op.prepare_training(device="cuda")
+        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
+        bout = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, dev)
+        dw1_m = torch.empty((e, 2 * i, h), dtype=torch.float32, device=dev)
+        dw2_m = torch.empty((e, h, i), dtype=torch.float32, device=dev)
+        static_op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
+        dx_m, dp_m, _ = static_op.training_backward(
+            dy_a, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, dw1=dw1_m, dw2=dw2_m, forward_weights=fw
+        )
+        assert torch.equal(dx_m, dx_a)
+        assert torch.equal(dp_m, dp_a)
+        assert torch.equal(dw1_m, dw1_in_a)
+        assert torch.equal(dw2_m, dw2_in_a)
