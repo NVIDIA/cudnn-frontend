@@ -754,3 +754,60 @@ def test_a_lazy_negative_view_is_refused_past_the_type_cache():
 
     run = subprocess.run([sys.executable, "-c", _PAST_THE_TYPE_CACHE], capture_output=True, text=True, timeout=300)
     assert run.returncode == 0 and run.stdout.strip().endswith("ok"), run.stdout + run.stderr
+
+
+@pytest.mark.L0
+def test_every_python_plan_refuses_a_lazy_negative_operand_in_both_pack_forms():
+    """A python plan that is handed the caller's uid map unread refuses a lazy negative view as the plans that read a
+    normalized pack do, in the map form and the ordered form alike, and runs the resolved copy as it runs the explicitly
+    negated tensor. Swept over every python plan this device builds for an RMSNorm forward graph."""
+    from cudnn.engines import manifest
+    from cudnn.engines.engine_ids import is_backend_engine
+
+    torch.manual_seed(0)
+    rows, hidden = 64, 1024
+    x = torch.randn(rows, hidden, 1, 1, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(1, hidden, 1, 1, dtype=torch.bfloat16, device="cuda")
+    eps = torch.full((1, 1, 1, 1), 1e-5, dtype=torch.float32)
+    y = torch.empty_like(x)
+    g = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    X, W, E = g.tensor_like(x), g.tensor_like(w), g.tensor_like(eps)
+    Y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=X, scale=W, bias=None, epsilon=E)
+    Y.set_output(True).set_dim(tuple(y.shape)).set_stride(tuple(y.stride())).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    nodes = (X, W, E, Y)
+    uids = [t.get_uid() for t in nodes]
+    served = []
+    for engine in manifest.engines_for(g):
+        if is_backend_engine(engine.engine_id):
+            continue
+        try:
+            g.create_execution_plan(engine.engine_id, {})
+            index = g.get_execution_plan_count() - 1
+            g.build_plan_at_index(index)
+        except (cudnn.cudnnGraphNotSupportedError, NotImplementedError, ValueError):
+            continue
+        ws = torch.empty(max(g.get_workspace_size_plan_at_index(index), 1), dtype=torch.uint8, device="cuda")
+
+        def run(inp, form):
+            bound = [inp, w, eps, y]
+            if form == "map":
+                g.execute_plan_at_index(dict(zip(uids, bound)), ws, index=index)
+            else:
+                g.execute_plan_at_index(bound, ws, index=index, tensor_uids=uids)
+            torch.cuda.synchronize()
+
+        run(torch.neg(x), "map")
+        want = y.clone()
+        for form in ("map", "ordered"):
+            y.fill_(123)
+            with pytest.raises(ValueError, match=f"uid {X.get_uid()}.*negative bit"):
+                run(x._neg_view(), form)
+            assert torch.all(y == 123).item(), f"{engine.name} ({form}): a refused execute launched"
+        run(x._neg_view().resolve_neg(), "map")
+        torch.testing.assert_close(y, want, atol=0, rtol=0)
+        served.append(engine.name)
+    if not served:
+        pytest.skip("this device builds no python plan for the RMSNorm graph")
