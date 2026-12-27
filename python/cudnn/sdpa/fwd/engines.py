@@ -850,6 +850,9 @@ class Capabilities:
     ragged_kv_descales: frozenset = frozenset()
     # A THD specialization may support a different mask set from the dense body.
     thd_band: Optional["band.BandSupport"] = None
+    # Kernel flavors that take an FP32 bias over half Q/K/V although ``bias_io_dtype_only`` is set: the bodies that read
+    # the bias from global memory. APPENDED after thd_band (append-only contract above).
+    bias_f32_d_shapes: frozenset = frozenset()
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -2183,11 +2186,14 @@ def _bias_arm_decline(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
         return f"the {what} is wired on the {wired} kernel flavors only; head dims ({facts.d_qk}, {facts.d_v}) select {selected}"
     if facts.has_bias:
         dims, st = facts.bias_dim, facts.bias_stride
-        elem = 2
+        elem = 4 if facts.bias_t is not None and facts.bias_t.get_data_type() == cudnn.data_type.FLOAT else 2
         if len(st) == 4 and st[3] != 1:
             return f"the bias must have its key dim contiguous (stride 1); got strides {st}"
         if len(st) == 4 and any(n > 1 and (s * elem) % 16 for n, s in zip(dims[:3], st[:3])):
-            return f"every live bias stride must be a 16-byte multiple for TMA (S_kv % 8 == 0 for a compact bias); got dims {dims} strides {st}"
+            return (
+                f"every live bias stride must be a 16-byte multiple for TMA (S_kv % {16 // elem} == 0 for a compact {elem}-byte bias); "
+                f"got dims {dims} strides {st}"
+            )
     if facts.has_kv_mask:
         if facts.kv_mask_dtype not in capabilities.kv_mask_dtypes:
             return f"kv_mask dtype {facts.kv_mask_dtype} not in {sorted(str(d) for d in capabilities.kv_mask_dtypes)}"
@@ -3792,7 +3798,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         bias_dt = facts.bias_t.get_data_type()
         if bias_dt not in (cudnn.data_type.FLOAT, facts.dtype):
             return f"bias dtype {bias_dt} must be fp32 or match the Q/K/V dtype ({facts.dtype})"
-        if capabilities.bias_io_dtype_only and bias_dt != facts.dtype:
+        if capabilities.bias_io_dtype_only and bias_dt != facts.dtype and _selected_d_shape(capabilities, facts, knobs) not in capabilities.bias_f32_d_shapes:
             return f"bias dtype {bias_dt} must match the Q/K/V dtype ({facts.dtype}) on this engine (the resident block loads the io dtype; cast an fp32 bias first)"
     if (facts.has_bias and capabilities.bias and capabilities.bias_d_shapes is not None) or (facts.has_kv_mask and capabilities.kv_mask):
         reason = _bias_arm_decline(capabilities, facts, knobs)
@@ -4032,6 +4038,7 @@ def _sm100_spec() -> EngineSpec:
             bias=True,
             bias_d_shapes=SM100_MASKED_D_SHAPES,
             bias_io_dtype_only=True,
+            bias_f32_d_shapes=SM100_GMEM_BIAS_D_SHAPES,
             kv_mask=True,
             kv_mask_dtypes=frozenset({cudnn.data_type.BOOLEAN, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT}),
             # The small tiles render the 64-wide KV tile too (the TILE_N knob; config_sm100.SM100_TILE_NS_BY_D_SHAPE): the SM100 default stays
@@ -7185,6 +7192,20 @@ def lower_dsl_prefill(
         sm80_descale = _KvDescale(binding, api._sm80_spec.scale) if _has_kv_descale(facts) and not facts.kv_descale_token_head else None
         _execute.prepared = PreparedSm80Launch(api._sm80_spec, binding, runtime_scale=runtime_scale, kv_descale=sm80_descale)
         _execute.default_stream = lambda: api._get_default_stream(None)
+    elif facts.thd and getattr(api, "_thd_launch", None) is not None and getattr(api, "_sm80_origin_descs", None) is not None:
+        from cudnn.sdpa.fwd.prepared_sm80_thd import graph_launch
+
+        forwards_origins = "sample_ragged_q" in _ctor_params or getattr(api, "_thd_origin_specs", None) is not None
+        _execute.prepared = graph_launch(
+            api,
+            binding,
+            facts,
+            lens=(seq_q_src if forward_seq_q else None, seq_kv_src),
+            origins=tuple(getattr(binding, "ragged_" + n) if forwards_origins else None for n in ("q", "k", "v", "o", "stats")),
+            logical_scale=api.scale_softmax if facts.attn_scale_prefolded else facts.scale,
+        )
+        if _execute.prepared is not None:
+            _execute.default_stream = lambda: api._get_default_stream(None)
     if _prepared_decline_reason(spec.capabilities, facts, getattr(api, "split_kv", 1)) is None:
         # The prepared launch (cudnn.sdpa.fwd.prepared): the plan binds the normalized VariantPack itself.
         # THD: the f16 ragged plan without a gate. Dense: the f16 plan whose declared Q/K/V/O layouts TMA
