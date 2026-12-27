@@ -1094,6 +1094,10 @@ def _sm120_paged_dense_q_lead(facts) -> bool:
     """Whether FROST leads a dense-query (padded, non-THD) paged-KV half graph on the SM120 prefill body (module docstring)."""
     if (facts.d_qk, facts.d_v) == SM120_PAGED_MTP_D192 and 1 < facts.s_q <= DECODE_SHAPED_MAX_S_Q:
         return _sm120_paged_mtp_d192_lead(facts)
+    from .heuristics import _sm120_paged_mtp_d192x128
+
+    if _sm120_paged_mtp_d192x128(facts):
+        return True
     if not (
         facts.kv_dtype == facts.dtype
         and facts.d_qk == facts.d_v
@@ -1152,9 +1156,10 @@ def _sm120_paged_body_split_lead(spec, facts) -> bool:
     """Whether SM120 paged D128 MTP off the decode tile, or D64 / D128 MTP the decode tile declines, runs a KV-split first plan,
     which leads ahead of the class's entries (module docstring)."""
     from cudnn.sdpa import placement_table
-    from .heuristics import _sm120_paged_mtp_off_decode, planned_launch
+    from .heuristics import _sm120_paged_mtp_d192x128, _sm120_paged_mtp_off_decode, planned_launch
 
-    if spec.name != "sdpa_fwd_prefill_sm120" or not (placement_table._sm120_paged_body(spec.name, facts) or _sm120_paged_mtp_off_decode(facts)):
+    in_domain = placement_table._sm120_paged_body(spec.name, facts) or _sm120_paged_mtp_off_decode(facts) or _sm120_paged_mtp_d192x128(facts)
+    if spec.name != "sdpa_fwd_prefill_sm120" or not in_domain:
         return False
     launch = planned_launch(facts)
     return launch is not None and launch.split_kv > 1

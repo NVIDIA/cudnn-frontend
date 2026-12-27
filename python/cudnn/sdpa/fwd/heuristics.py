@@ -1475,6 +1475,27 @@ def _sm120_paged_mtp_off_decode(facts) -> bool:
     )
 
 
+def _sm120_paged_mtp_d192x128(facts) -> bool:
+    """Dense-Q paged D192 / V128 MTP whose packed rows pass the decode tile (``s_q * G`` past 32), unmasked or bottom-right causal, over
+    same-dtype K/V: the packed KV split on the smallest tile holding the rows leads it (:func:`_sm120_paged_body_split`) and FROST leads
+    the backend there (``placement._sm120_paged_dense_q_lead``)."""
+    from .placement import DECODE_SHAPED_MAX_S_Q
+
+    return (
+        facts.has_paged_kv
+        and not (facts.thd or facts.is_fp8 or facts.is_mxfp8)
+        and (facts.d_qk, facts.d_v) == (192, 128)
+        and 0 < facts.h_kv
+        and facts.h_q % facts.h_kv == 0
+        and 1 < facts.s_q <= DECODE_SHAPED_MAX_S_Q
+        and facts.s_q * (facts.h_q // facts.h_kv) > 32
+        and facts.kv_dtype in (None, facts.dtype)
+        and ((facts.causal and facts.bottom_right) or (not facts.causal and facts.right_bound is None))
+        and facts.window_left is None
+        and not (facts.has_sink or facts.right_band_widening or facts.has_bias)
+    )
+
+
 def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
     """The decode tile's Q tile (16 or 32) for a decode-shaped graph on the SM120
     half row, else 0.
@@ -2944,14 +2965,15 @@ def _sm120_paged_dense_q_prefill_split(caps: Capabilities, facts) -> bool:
 
 def _sm120_paged_body_split(facts, prefill_split: List[SdpaFwdKnobs]) -> Optional[SdpaFwdKnobs]:
     """The packed split that leads a small plain paged D128 MTP launch off the decode tile (D64 too when the decode tile declines it,
-    :func:`_sm120_paged_mtp_off_decode`), on the smallest packed tile holding the group's rows (the largest when none does) and its
+    :func:`_sm120_paged_mtp_off_decode`; D192 / V128 past the decode tile, :func:`_sm120_paged_mtp_d192x128`), on the smallest packed tile holding the group's rows (the largest when none does) and its
     narrowest KV tile, else None."""
     from cudnn.sdpa.placement_table import _sm120_paged_body
 
-    if facts.window_left is not None or facts.has_sink or not (facts.causal and facts.bottom_right):
-        return None
-    if not (_sm120_paged_body("sdpa_fwd_prefill_sm120", facts) or _sm120_paged_mtp_off_decode(facts)):
-        return None
+    if not _sm120_paged_mtp_d192x128(facts):
+        if facts.window_left is not None or facts.has_sink or not (facts.causal and facts.bottom_right):
+            return None
+        if not (_sm120_paged_body("sdpa_fwd_prefill_sm120", facts) or _sm120_paged_mtp_off_decode(facts)):
+            return None
     rows = facts.s_q * (facts.h_q // facts.h_kv)
     if facts.b * facts.h_kv * _ceil_div(rows, 128) > _SM120_PAGED_BODY_SPLIT_MAX_UNITS:
         return None
