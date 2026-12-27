@@ -612,11 +612,12 @@ def test_thd_general_and_bi_honor_sm_count(kind):
         g_ref, vp_ref, ws_ref, (o_ref, lse_ref) = _thd_half_graph(sm_count=None, engine_prefix=prefix, bi=kind == "bi")
         g_ref.execute(vp_ref, ws_ref)
         g, vp, ws, (o, lse) = _thd_half_graph(sm_count=budget, engine_prefix=prefix, bi=kind == "bi")
-        amax = amax_ref = None
+        amax_pair = None
     else:
         g_ref, vp_ref, ws_ref, (o_ref, lse_ref, amax_ref) = _thd_quant_graph(kind, sm_count=None)
         g_ref.execute(vp_ref, ws_ref)
         g, vp, ws, (o, lse, amax) = _thd_quant_graph(kind, sm_count=budget)
+        amax_pair = (amax, amax_ref)
     grids = _record_grids(lambda: g.execute(vp, ws))
     if grids is not None:
         assert all(grid[0] <= budget for _, grid in grids), f"{kind} THD grid exceeded sm_count={budget}: {grids}"
@@ -624,7 +625,8 @@ def test_thd_general_and_bi_honor_sm_count(kind):
         g.execute(vp, ws)
     torch.testing.assert_close(o, o_ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(lse, lse_ref, atol=1e-3, rtol=1e-3)
-    if amax is not None:
+    if amax_pair is not None:
+        amax, amax_ref = amax_pair
         assert torch.isfinite(amax).all()
         torch.testing.assert_close(amax, amax_ref, atol=1e-3, rtol=1e-3)
 

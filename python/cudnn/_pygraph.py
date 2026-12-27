@@ -96,6 +96,7 @@ def _effective_sm_budget(sm_count: Any, ordinal: Optional[int]) -> Optional[int]
             if budget >= device_info(ordinal).sm_count:
                 return None
         except (NotImplementedError, RuntimeError):
+            # Device query is unavailable on host-only / non-CUDA paths; keep the positive budget.
             pass
     return budget
 
