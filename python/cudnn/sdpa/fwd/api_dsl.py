@@ -7632,7 +7632,7 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
     It retains equal K/V page capacities
     and the shared page-size domain.
 
-    Additive ``sample_bias`` is served on dense exact D128 FP16/BF16,
+    Additive ``sample_bias`` is served on dense exact D64/D72/D80/D128 FP16/BF16,
     unsplit, unpacked prefill (tile_m 64 / 128). Bias is FP32 or the input
     dtype with shape (1|B, 1|H_q, S_q, S_kv), contiguous keys and 16-byte
     outer pitches; ``execute(bias_tensor=...)`` binds its declared storage.
