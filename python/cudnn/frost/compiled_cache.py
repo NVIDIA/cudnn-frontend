@@ -892,7 +892,10 @@ def _warn_foreign_environment_once(root: Path, manifest: Dict[str, str]) -> None
         if env.name == ours or not isinstance(theirs, dict):
             continue
         if all(theirs.get(k) == manifest.get(k) for k in _IDENTITY_FIELDS):
-            foreign.append((env.stat().st_mtime, theirs))
+            try:
+                foreign.append((env.stat().st_mtime, theirs))
+            except OSError:  # pruned by another process since the listing
+                continue
     if foreign:
         _warn_once(
             "compiled-plan cache %s holds kernels for this GPU built under another environment (%s); they cannot be reused, "

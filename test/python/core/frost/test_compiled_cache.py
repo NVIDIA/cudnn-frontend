@@ -822,6 +822,34 @@ def test_a_miss_beside_another_environment_of_this_part_is_reported_once(tmp_pat
 
 
 @pytest.mark.cpu_only_test
+def test_an_environment_pruned_during_the_scan_does_not_fail_the_compile(tmp_path, monkeypatch):
+    """Another process may prune a foreign environment directory between the listing and its stat: the compile still runs."""
+    import shutil
+
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "compute_capability": "10.0", "device_name": "B200"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_warned_foreign_environment", False)
+    calls = []
+    _fake_compile(monkeypatch, calls)
+    _fake_entry(tmp_path, dict(manifest, cudnn_frontend="0.9"))
+    read_json = cc._read_json
+
+    def read_then_prune(path):
+        value = read_json(path)
+        if path.name == cc._MANIFEST and value != manifest:
+            shutil.rmtree(path.parent)
+        return value
+
+    monkeypatch.setattr(cc, "_read_json", read_then_prune)
+    cc.set_cache_dir(tmp_path)
+    try:
+        cc.compile_cached(lambda: None, cache_key="a", options="--enable-tvm-ffi")
+    finally:
+        cc.set_cache_dir(None)
+    assert len(calls) == 1
+
+
+@pytest.mark.cpu_only_test
 def test_compiles_declare_the_divmod_semantics_the_kernels_are_written_for(monkeypatch):
     """Where the DSL offers the choice, every compile states C-truncating ``%`` / ``//`` (the DSL's legacy behaviour) unless
     the caller chose; a DSL without the option gets the caller's options unchanged."""
