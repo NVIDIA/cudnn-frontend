@@ -39,6 +39,7 @@ import torch
 import cudnn
 from cudnn._pygraph import pygraph
 from cudnn.engines import is_python_engine
+from test_utils import skip_if_backend_guards_dense_overrides
 
 if not torch.cuda.is_available():
     pytest.skip("needs a CUDA GPU", allow_module_level=True)
@@ -71,6 +72,7 @@ class OverrideCase:
     def __init__(self, *, s_max=S_MAX, s_kv_max=None, causal=False, stats=False, storage_rows=None, measured=True):
         if measured and (torch.cuda.get_device_capability() != (8, 9) or cudnn.backend_version() != 92600):
             pytest.skip("override window measured on cc 8.9 (SM89) with cuDNN 9.26.0")
+        skip_if_backend_guards_dense_overrides()
         s_kv_max = s_max if s_kv_max is None else s_kv_max
         self.causal = causal
         self.stats = stats
@@ -172,6 +174,7 @@ def test_native_plan_support_failure(monkeypatch, error, expected):
     def reject_support(graph):
         raise error("native support probe")
 
+    skip_if_backend_guards_dense_overrides()
     monkeypatch.setattr(pygraph, "check_support", reject_support)
     with pytest.raises(expected, match="native support probe"):
         OverrideCase(measured=False)
@@ -376,6 +379,7 @@ def test_streamk_decode_config_is_declined_under_overrides(causal_bottom_right):
     error ~0.5 on every cuDNN from 9.21 to 9.30). It must not build; every config that builds serves the override.
     A bottom-right causal band masks nothing on one query row and the expansion drops it (band_masks_nothing), so that
     graph reaches the backend unmasked as well."""
+    skip_if_backend_guards_dense_overrides()
     b, h_q, h_kv, d, s_kv_max, s_kv = 2, 8, 2, 128, 4096, 1024
     dt = cudnn.data_type.BFLOAT16
     g = pygraph(

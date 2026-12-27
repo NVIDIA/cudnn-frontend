@@ -24,6 +24,7 @@ import torch
 import cudnn
 from cudnn._pygraph import pygraph
 from cudnn.engines import is_python_engine
+from test_utils import skip_if_backend_guards_dense_overrides
 
 if not torch.cuda.is_available():
     pytest.skip("needs a CUDA GPU", allow_module_level=True)
@@ -200,6 +201,7 @@ def test_serialized_graph_keeps_the_pointer_check(cudnn_handle):
 
 def test_override_stride_off_the_alignment_is_refused_before_launch():
     """The build-time decline only sees the declared strides; an override is checked at execute."""
+    skip_if_backend_guards_dense_overrides()
     g, *ports = _forward_graph(64, is_override_shape_enabled=True)
     _pin_native(g)
     q, k, v = (_storage(68) for _ in range(3))
