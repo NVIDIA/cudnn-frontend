@@ -221,8 +221,6 @@ def harness_operands(f):
     operands, so they get these too."""
     from types import SimpleNamespace
 
-    import cudnn
-
     def tensor(dims, strides, dtype=f.dtype, ragged=False):
         t = SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
         if ragged:  # the harnesses bind int64 offsets in elements (multiplier 1) to THD Q / O

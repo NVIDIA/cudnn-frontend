@@ -1726,15 +1726,15 @@ def test_sm80_paged_thd_split_model_is_its_own_and_monotone_in_cache():
     from dataclasses import replace
     from types import SimpleNamespace
 
-    import cudnn
+    from cudnn import data_type
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.fwd import heuristics as H
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     caps = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm80_f16_k_prefetch").capabilities
     b, h_q, h_kv, s_q, d = 4, 32, 4, 64, 128
-    ragged = SimpleNamespace(get_data_type=lambda: cudnn.data_type.INT64)
-    o_t = SimpleNamespace(get_dim=lambda: (b, h_q, s_q, d), get_stride=lambda: (s_q * h_q * d, d, h_q * d, 1), get_data_type=lambda: cudnn.data_type.BFLOAT16)
+    ragged = SimpleNamespace(get_data_type=lambda: data_type.INT64)
+    o_t = SimpleNamespace(get_dim=lambda: (b, h_q, s_q, d), get_stride=lambda: (s_q * h_q * d, d, h_q * d, 1), get_data_type=lambda: data_type.BFLOAT16)
     o_t.ragged_offset, o_t.get_ragged_offset_multiplier = ragged, lambda: 1
     facts = ga.SdpaGraphFacts(
         b=b,
@@ -1744,7 +1744,7 @@ def test_sm80_paged_thd_split_model_is_its_own_and_monotone_in_cache():
         s_kv=4096,
         d_qk=d,
         d_v=d,
-        dtype=cudnn.data_type.BFLOAT16,
+        dtype=data_type.BFLOAT16,
         causal=True,
         bottom_right=True,
         has_paged_kv=True,
