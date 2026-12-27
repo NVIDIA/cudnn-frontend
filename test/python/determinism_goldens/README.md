@@ -2326,7 +2326,10 @@ batch, unsplit over dense K/V and at four splits over pages of 32 tokens. The ba
 the table. Two row chunks (G10 over eight tokens, 80 rows per KV head) replay at two splits with E4M3 O and stay batch
 invariant at two splits over pages of 16 (2026-12-26 PT, same part and stack). A sliding window on the bottom-right causal diagonal
 (300 keys, GQA 4 over two tokens) replays at three splits with E4M3 O, and a 200-key window stays batch invariant at three
-splits over pages of 16 (2026-12-26 PT, same part and stack). The paged reference tests also replay the same
+splits over pages of 16 (2026-12-26 PT, same part and stack). The two-consumer body (32 or more rows per CTA: G8 over four
+and eight tokens) replays at four splits with E4M3 O and, under a 200-key window, at eight splits with BF16 O; it stays batch
+invariant at two splits over pages of 16 and, under a 100-key window, at three splits over pages of 32 (2026-12-26 PT, same
+part and stack). The paged reference tests also replay the same
 bytes at pages of 16, 64 and 256 with ragged Q / KV lengths. A
 warm-stress check (64 sequences, 4096 keys, unsplit and two splits) matched the cold launch on every warm launch. The tests
 assert bytes directly and record no goldens.
@@ -15382,6 +15385,33 @@ The ordinary numerical and integration controls are
 `test_sdpa_graph_analyzer.py`, `test_heuristic_geometry.py` and
 `test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_native_rebind_replay`.
 
+## 2026-12-26 — SM120 additive bias at D64/D72/D80
+
+`test_frost_sdpa_bias_sm120_determinism.py` adds eight L0 cases, D64 M128
+causal and D80 M64 dense, over both input and bias dtypes;
+`test_frost_sdpa_bias_sm120_stress.py` adds a BF16 D64 case. On RTX PRO 6000
+Blackwell Server Edition (cc 12.0, 188 SMs), driver API 13050, Torch
+2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0 (CUDA 13.4 compiler):
+
+| Scope | Result |
+|---|---|
+| bias, determinism, API contract and analyzer suites, all levels | 722 passed, 16 skipped |
+| three warm/poisoned stress cases | 3 passed; zero wrong of 3000 + 3000 launches each |
+
+The 16 skips are golden comparisons: this runtime has no committed key, and
+no goldens were recorded. Their replay, batch-isolation and FP64 reference
+checks ran and passed before the skip. Strict golden qualification on the
+`0c261da063500aab` runtime and D72 replay coverage are unverified.
+
+Reproduce from `test/python`:
+
+```bash
+pytest -o addopts= -m "L0 or L1 or L2 or L3 or L4" sdpa/frost/test_frost_sdpa_bias_sm120.py \
+  sdpa/frost/test_frost_sdpa_bias_sm120_determinism.py sdpa/frost/test_sdpa_fwd_api_contract.py \
+  sdpa/frost/test_sdpa_graph_analyzer.py
+pytest -o addopts= -m L0 sdpa/frost/test_frost_sdpa_bias_sm120_stress.py
+```
+
 ## SM90 explicit D64 forward owners (2026-11-14)
 
 This implementation-isolation batch moves exact D64/V64 graph records to
@@ -17861,3 +17891,28 @@ siblings. The cluster-2 control's unsafe twin failed 200 of 200 launches.
 | B200-class SM100 (cc 10.0, 148 SMs) | cuDNN 9.30.0, CUDA 13.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest sdpa/frost/test_sdpa_fwd_bi.py -m L0 -p no:xdist -k "test_fp8_kv_raw_slots_under_warm_stress and d256 or test_nvfp4_kv_scale_slabs_under_warm_stress"` | 4 passed |
 
 SM103 is admitted on the same kernel and unverified.
+
+## SM100 batch-invariant forward: NVFP4 and D256 per-key FP8 scales over ragged K/V — 2026-12-26 (PT)
+
+`sdpa/frost/test_sdpa_fwd_bi.py` now runs THD Q over ragged (nonpaged THD) K/V with FP4_E2M1 K/V and E4M3 block scales
+at D64, D128 and D256 (engines 20572 and 20574), and with per-(token, KV head) FP32 `descale_k` / `descale_v` over E4M3
+K/V at D256 (20574). Each block-scale or per-key scale tensor shares its K / V tensor's ragged offset tensor.
+
+- `test_nvfp4_kv_phases_agree[64|128|256]` adds THD prefill, THD prefill at independent Q, K and V origins (gaps of 3, 2
+  and 5 tokens of random codes and NaN scales between sequences, V scales one byte into their allocation), chunked THD
+  prefill and THD decode over ragged K/V. Every plan the note offers stores the dense prefill's O and Stats bytes.
+- `test_fp8_kv_token_head_scales_phases_agree[d256-e4m3]` now includes the four ragged K/V phases (independent origins
+  of all five ports, NaN gaps).
+- `test_nvfp4_kv_ragged_kv_contract_refused` (6 cases): a block-scale tensor with its own offset tensor or none, a scale
+  buffer holding fewer tokens than its K / V buffer (K and V), K / V bound at a token stride other than the declared one,
+  and the 4-token V-scale swizzle over ragged K/V are refused.
+- RED: dropping the port's token origin from the block-scale staging (both kernels) fails
+  `test_nvfp4_kv_phases_agree[128]` and `[256]` at the second sequence; counting the FP4 ragged offset multiplier in
+  values against the kernel's byte-strided K / V tensor fails `[128]` the same way. Both restored byte-identical.
+
+| GPU | Runtime | Command | Result |
+| --- | --- | --- | --- |
+| B200-class SM100 (cc 10.0, 148 SMs) | cuDNN 9.30.0, CUDA 13.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest sdpa/frost/test_sdpa_fwd_bi.py -m L0 -k "(test_nvfp4_kv_phases_agree and 256) or (test_fp8_kv_token_head_scales_phases_agree and 256) or ragged_kv"` | 19 passed |
+| same | same | `pytest -m L0` over `test_sdpa_fwd_bi.py`, `test_sdpa_graph_analyzer.py`, `test_placement_near_best.py`, `test_sdpa_fwd_thd_origins.py`, `test_sdpa_physical_origins_shared.py`, `test_sdpa_native_thd_binding.py`, `test_sdpa_fwd_paged_thd_origins.py`, `test_sdpa_fwd_decode_d256_sm100.py` | first run: 1454 of 1582 ran (1409 passed, 45 skipped, 0 failed) before a compiled-cache file read stalled on NFS (outside the code under test); the last five files (595 tests) rerun with a local cache: 580 passed, 15 skipped, 0 failed |
+
+SM103 is admitted on the same kernels and unverified; SM90 and SM107 rows do not list block scales over ragged K/V.

@@ -9,6 +9,8 @@ uniform-length graphs at exact D64, D128 or D256, unmasked or causal from either
 
 import math
 
+from itertools import product
+
 import pytest
 import torch
 
@@ -505,6 +507,9 @@ def _check_sequences(bufs, mask, lens_q, lens_kv, output_dtype, left=None):
         (8, (20, 2), "bottom_right", 1),
         (8, (32, 2), "top_left", 3),
         (6, (24, 2), "bottom_right", 2),
+        (4, (64, 8), "bottom_right", 2),
+        (6, (64, 8), "top_left", 1),
+        (8, (64, 8), "bottom_right", 3),
     ],
 )
 def test_sm90_fp8_decode_matches_reference(sq, heads, mask, split_kv, dtype, output_dtype):
@@ -532,6 +537,9 @@ def _window(mask, left):
         (3, (40, 8), "top_left", 2, 64),
         (8, (20, 2), "bottom_right", 2, 200),
         (6, (24, 2), "bottom_right", 2, 100),
+        (4, (64, 8), "bottom_right", 1, 40),
+        (8, (64, 8), "bottom_right", 3, 150),
+        (8, (32, 2), "bottom_right", 2, 120),
     ],
 )
 def test_sm90_fp8_decode_window_matches_reference(sq, heads, mask, split_kv, left):
@@ -799,6 +807,67 @@ def test_sm90_fp8_decode_window_tile_range_at_the_int32_capacity(n_split, tokens
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("page", [8, 16, 32, 64, 128])
+def test_sm90_fp8_decode_tile_mask_at_the_int32_capacity(page):
+    """At a paged capacity of 2^31 - page keys, one bottom-right query under a 127-key window keeps exactly 128 keys across
+    the tiles it walks: the consumers' mask predicate still cuts the last tile (zero-filled keys past the end stay out of
+    the softmax sum), and a causal walk without a window masks a partial last tile too."""
+    import cutlass
+    from cudnn.sdpa.fwd.kernels.sm90.decode_fp8.kernel import tile_needs_mask, window_tiles
+
+    kv, left = 2**31 - page, 127
+    limit, start = kv, kv - 1 - left
+    _, first, end = (int(t) for t in window_tiles(cutlass.Int32(kv), cutlass.Int32(1), 0, 0, left, False))
+    kept = 0
+    for t in range(first, end):
+        base = t * 128
+        if tile_needs_mask(cutlass.Int32(base), cutlass.Int32(limit), cutlass.Int32(start), True):
+            kept += sum(start <= base + i < limit for i in range(128))
+        else:
+            kept += 128
+    assert kept == left + 1, (page, first, end, kept)
+    last = (kv - 1) // 128 * 128
+    assert bool(tile_needs_mask(cutlass.Int32(last), cutlass.Int32(kv), cutlass.Int32(0), False)) == (kv % 128 != 0)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("heads,sq", [((24, 2), 6), ((12, 1), 10), ((36, 4), 13), ((20, 2), 8), ((16, 1), 8), ((8, 1), 1)])
+@pytest.mark.parametrize("bottom_right", [True, False])
+def test_sm90_fp8_decode_split_prices_the_longest_chunk_walk(heads, sq, bottom_right):
+    """Under a window the split model's KV tiles equal the longest walk the kernel's row chunks take (window_tiles), a second
+    chunk that starts inside a token's group included; with device KV lengths the declared count bounds every shorter one."""
+    import cutlass
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.decode_fp8 import contract
+    from cudnn.sdpa.fwd.kernels.sm90.decode_fp8.kernel import window_tiles
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    caps = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm90_decode_fp8").capabilities
+    h_q, h_kv = heads
+    g = h_q // h_kv
+    chunks, rows = contract.row_chunks(h_q, h_kv, sq)
+
+    def walk(kv_len, left):
+        spans = []
+        for c in range(chunks):
+            last = (min((c + 1) * rows, g * sq) - 1) // g
+            _, first, end = window_tiles(cutlass.Int32(kv_len), cutlass.Int32(sq), c * rows // g, last, left, not bottom_right)
+            spans.append(max(0, min(int(end), -(-kv_len // 128)) - int(first)))
+        return max(spans)
+
+    for skv, left, padded in product((130, 258, 261, 387, 513, 700), (1, 16, 100, 127, 128, 300), (False, True)):
+        facts = SdpaGraphFacts(
+            b=1, h_q=h_q, h_kv=h_kv, s_q=sq, s_kv=skv, d_qk=128, d_v=128, dtype=cudnn.data_type.FP8_E4M3, device_cc=(9, 0),
+            device_sm_count=132, causal=True, bottom_right=bottom_right, window_left=left, padded=padded,
+        )  # fmt: skip
+        priced = heuristics._split_launch(caps, facts, 64, 128, 1, g).kv_tiles
+        if padded and bottom_right:
+            assert all(walk(kv, left) <= priced for kv in range(sq, skv + 1)), (skv, left)
+        else:
+            assert priced == walk(skv, left), (skv, left, priced, walk(skv, left))
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("entry", [dict(quantized=False), dict(quantized=True, has_amax=True, has_scale_o=True, dtype_o="e4m3", has_sink=True)])
 def test_split_combine_takes_the_raw_max_slab_on_the_quantized_sink_free_entry_only(entry):
     """The raw-max Stats slab is read by the quantized sink-free entry, whose launch is always the module's own forms; every
@@ -831,6 +900,8 @@ def test_sm90_fp8_decode_declines_a_grid_past_65535_head_chunks():
         (3, torch.bfloat16, (32, 8), 2, None),
         (2, torch.float8_e4m3fn, (20, 2), 8, None),
         (3, torch.float8_e4m3fn, (32, 8), 2, 300),
+        (2, torch.float8_e4m3fn, (64, 8), 4, None),
+        (3, torch.bfloat16, (64, 8), 8, 200),
     ],
 )
 def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype, heads, sq, left):
@@ -853,7 +924,15 @@ def test_sm90_fp8_decode_is_repeatable(split_kv, output_dtype, heads, sq, left):
 
 @pytest.mark.L0
 @pytest.mark.parametrize(
-    "split_kv,page_size,heads,sq,left", [(1, 0, (16, 2), 3, None), (4, 32, (16, 2), 3, None), (2, 16, (20, 2), 8, None), (3, 16, (16, 2), 3, 200)]
+    "split_kv,page_size,heads,sq,left",
+    [
+        (1, 0, (16, 2), 3, None),
+        (4, 32, (16, 2), 3, None),
+        (2, 16, (20, 2), 8, None),
+        (3, 16, (16, 2), 3, 200),
+        (2, 16, (64, 8), 4, None),
+        (3, 32, (64, 8), 8, 100),
+    ],
 )
 def test_sm90_fp8_decode_batch_invariance(split_kv, page_size, heads, sq, left):
     """At a fixed split, a sequence's O and Stats bytes are the same planned alone and placed first, middle and last in a

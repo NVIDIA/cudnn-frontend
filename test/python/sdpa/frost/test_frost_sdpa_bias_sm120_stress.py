@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Warm stage-refill coverage for dense D128 additive-bias forward."""
+"""Warm stage-refill coverage for dense D64/D128 additive-bias forward."""
 
 import pytest
 import torch
@@ -10,13 +10,13 @@ from frost_test_utils import requires_blackwell_geforce, requires_dsl
 pytestmark = [pytest.mark.L0, requires_dsl, requires_blackwell_geforce]
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
-def test_sm120_bias_stage_refill_stress(dtype):
+@pytest.mark.parametrize("dtype,d", [(torch.float16, 128), (torch.bfloat16, 128), (torch.bfloat16, 64)], ids=["fp16", "bf16", "bf16-d64"])
+def test_sm120_bias_stage_refill_stress(dtype, d):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120
     from warm_stress import StressCase, assert_warm_stress
 
     gen = torch.Generator().manual_seed(2193)
-    b, h, hk, sq, sk, d = 3, 64, 16, 257, 513, 128
+    b, h, hk, sq, sk = 3, 64, 16, 257, 513
     q = (torch.randn(b, h, sq, d, generator=gen) * 0.2).to(dtype).cuda()
     k = (torch.randn(b, hk, sk, d, generator=gen) * 0.2).to(dtype).cuda()
     v = (torch.randn(b, hk, sk, d, generator=gen) * 0.2).to(dtype).cuda()
@@ -43,7 +43,7 @@ def test_sm120_bias_stage_refill_stress(dtype):
     assert blocks >= 2 * torch.cuda.get_device_properties(0).multi_processor_count
     assert_warm_stress(
         StressCase(
-            name=f"sm120-d128-bias-{dtype}-m128n128",
+            name=f"sm120-d{d}-bias-{dtype}-m128n128",
             launch=launch,
             outputs={"o": o, "lse": lse},
             thread_blocks=blocks,

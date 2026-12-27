@@ -38,6 +38,9 @@ Layout, and the rules that keep a stale artifact from ever being reused:
   config, dtypes, fusion chain and ``--gpu-arch`` -- plus the exported symbol
   and the compile options. ``entry.json`` embeds the full key and is compared
   on load, so a hash collision or a foreign file is a miss.
+- **Lookup roots** (:func:`add_lookup_root`) are read-only directories in this
+  layout, such as an ahead-of-time bundle shipped in a wheel, consulted after
+  the cache misses. Nothing is copied from them or written to them.
 - Missing, unreadable, mismatched: a miss, never an error. The object is
   written to a temporary name and renamed into place; ``entry.json`` is written
   after it, so a crash never leaves a loadable entry without its key.
@@ -85,6 +88,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import inspect
 import json
@@ -121,8 +125,21 @@ _LOCK = threading.Lock()
 # session before accessing session data" on 4.8.0). Reentrant: a build may compile a nested kernel.
 _DSL_COMPILE_LOCK = threading.RLock()
 _dir_override: Optional[Path] = None
-_stats = {"hits": 0, "misses": 0, "bypassed": 0, "invalid": 0, "export_failed": 0, "pruned": 0, "memo_hits": 0, "seeded": 0, "seed_rejected": 0}
+_stats = {
+    "hits": 0,
+    "misses": 0,
+    "bypassed": 0,
+    "invalid": 0,
+    "export_failed": 0,
+    "pruned": 0,
+    "memo_hits": 0,
+    "seeded": 0,
+    "seed_rejected": 0,
+    "lookup_hits": 0,
+}
 _pruned_this_process = False
+_warned_foreign_environment = False
+_unusable_roots_reported: set = set()  # every lookup re-resolves the root; say each unusable one once
 # The in-process memo: (target device, live device, cache_key, symbol, options) -> the object compile_cached handed out
 # for it in THIS process, whatever the files did (a reloaded artifact or the in-process object); the two devices are
 # _memo_device()'s. Guarded by _LOCK like the counters.
@@ -133,6 +150,7 @@ _pruned_this_process = False
 # would need a reuse pattern to evict by and would reintroduce the full recompile the memo exists to avoid; a caller
 # that mints ever-new keys (a sweep over shapes) pays a compile per key anyway and has clear_memo() as the release valve.
 _MEMO: Dict[tuple, Any] = {}
+_LOOKUP_ROOTS: Tuple[Path, ...] = ()
 # Per-thread stack of lists that record_entries() hands out; compile_cached appends to the innermost.
 _RECORDING = threading.local()
 # Per-thread depth of refuse_compiles() scopes; nonzero makes a cache miss raise instead of compiling.
@@ -176,6 +194,19 @@ def set_cache_dir(path) -> None:
         _dir_override = None if path is None else Path(path)
 
 
+def add_lookup_root(path) -> None:
+    """Also look up entries under ``path``, a read-only directory in this module's layout (an ahead-of-time bundle).
+
+    Consulted after the cache misses and before compiling; never written, pruned or copied from. An entry there
+    loads only under the same environment and key rules as one in the cache.
+    """
+    global _LOOKUP_ROOTS
+    root = Path(path)
+    with _LOCK:
+        if root not in _LOOKUP_ROOTS:
+            _LOOKUP_ROOTS = (*_LOOKUP_ROOTS, root)
+
+
 def get_cache_dir() -> Path:
     """The cache root: :func:`set_cache_dir`, else ``$CUDNN_FRONTEND_COMPILED_CACHE``,
     else ``$XDG_CACHE_HOME/cudnn_frontend/compiled_plans``. Falls back to a
@@ -197,7 +228,11 @@ def get_cache_dir() -> Path:
         suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
         fallback = Path(tempfile.gettempdir()) / f"cudnn_frontend_compiled_plans{suffix}"
         fallback.mkdir(parents=True, exist_ok=True)
-        _LOG.warning("compiled-plan cache %s is unusable (%s); using %s. Set %s to choose another location.", root, exc, fallback, _ENV_DIR)
+        with _LOCK:
+            first = root not in _unusable_roots_reported
+            _unusable_roots_reported.add(root)
+        if first:
+            _LOG.warning("compiled-plan cache %s is unusable (%s); using %s. Set %s to choose another location.", root, exc, fallback, _ENV_DIR)
         return fallback
 
 
@@ -741,9 +776,37 @@ def memo_device() -> Tuple[Optional[int], Optional[int]]:
     return _memo_device()
 
 
+_DIVMOD_FLAG = "--divmod-semantics"
+
+
+_DIVMOD_DSL = (4, 9, 0)  # the first public CuTe DSL with the option
+
+
+@functools.lru_cache(maxsize=None)
+def _dsl_has_divmod_semantics() -> bool:
+    try:
+        from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
+    except ImportError:  # this module loaded on its own: compile as the DSL defaults
+        return False
+    # Internal builds number their own releases, so only a public wheel is known to take the option.
+    version = cutedsl_state()[1]
+    return bool(version) and version[0] == "nvidia-cutlass-dsl" and not cutedsl_too_old(version, _DIVMOD_DSL)
+
+
+def _with_declared_divmod(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """FROST kernels are written for C-truncating ``%`` / ``//`` on signed integers, the DSL's ``legacy`` semantics. A DSL
+    that offers the choice warns on every unspecified compile and will change the default; declaring it keeps the traced
+    code identical, so it is not part of any cache key."""
+    options = str(kwargs.get("options") or "")
+    if _DIVMOD_FLAG in options or not _dsl_has_divmod_semantics():
+        return kwargs
+    return {**kwargs, "options": f"{options} {_DIVMOD_FLAG}=legacy".strip()}
+
+
 def _locked_compile(cute, fn, args, kwargs):
     """``cute.compile`` under :func:`dsl_compile_lock`. Two keys may miss at once, but their traces must not overlap in
     one process (see ``_DSL_COMPILE_LOCK``); other processes are unaffected."""
+    kwargs = _with_declared_divmod(kwargs)
     with _DSL_COMPILE_LOCK:
         return cute.compile(fn, *args, **kwargs)
 
@@ -782,7 +845,7 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
             memo = _MEMO.get(memo_key)
         if memo is not None:
             _count("memo_hits")
-            _record(cache_key, symbol, options, portable)
+            _record(memo)
             return memo
     compiled = _compile_persistent(fn, args, kwargs, cache_key=cache_key, symbol=symbol, options=options, portable=portable)
     if memo_key is not None:
@@ -790,7 +853,7 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
             # Threads that raced on an empty slot each compiled once (one after another); every one of them leaves with the
             # FIRST object stored, so one key means one object for the rest of the process.
             compiled = _MEMO.setdefault(memo_key, compiled)
-    _record(cache_key, symbol, options, portable)
+    _record(compiled)
     return compiled
 
 
@@ -815,6 +878,11 @@ def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, ca
     if loaded is not None:
         _count("hits")
         return loaded
+    for lookup in _LOOKUP_ROOTS:
+        loaded = _try_load(_entry_dir(lookup, manifest, f"{cache_key}|{symbol}|{options}"), cache_key, symbol)
+        if loaded is not None:
+            _count("lookup_hits")
+            return loaded
     with _entry_lock(root, entry):
         # Another process may have published this exact artifact while we
         # waited. Warm loads above need no lock, and different keys can compile
@@ -825,7 +893,55 @@ def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, ca
             _count("hits")
             return loaded
         _refuse_compile(symbol)
+        for scanned in (root, *_LOOKUP_ROOTS):
+            _warn_foreign_environment_once(scanned, manifest)
         return _compile_and_export(fn, args, kwargs, root, entry, cache_key, symbol, manifest)
+
+
+_IDENTITY_FIELDS = ("tier", "compute_capability", "device_name", "sm_count", "l2_bytes", "host_arch")
+
+
+def _mismatch(theirs: Dict[str, Any], ours: Dict[str, str]) -> str:
+    return ", ".join(f"{k} {theirs.get(k)!r} here {ours.get(k)!r}" for k in sorted(set(theirs) | set(ours)) if theirs.get(k) != ours.get(k))
+
+
+def _warn_once(text: str, *args: Any) -> None:
+    """One warning per process: a cold start that misses everything otherwise misses silently, kernel after kernel."""
+    global _warned_foreign_environment
+    with _LOCK:
+        if _warned_foreign_environment:
+            return
+        _warned_foreign_environment = True
+    _LOG.warning(text, *args)
+
+
+def _warn_foreign_environment_once(root: Path, manifest: Dict[str, str]) -> None:
+    """Name the reason when entries for this very part exist under another software environment (an upgraded frontend,
+    CuTe DSL, tvm-ffi or driver): they can never load here, and every kernel compiles again."""
+    if _warned_foreign_environment:
+        return
+    try:
+        envs = [p for p in (root / _SCHEMA).iterdir() if _DIGEST_DIR.fullmatch(p.name)]
+    except OSError:
+        return
+    ours = _digest(_canonical(manifest))
+    foreign = []
+    for env in envs:
+        theirs = _read_json(env / _MANIFEST)
+        if env.name == ours or not isinstance(theirs, dict):
+            continue
+        if all(theirs.get(k) == manifest.get(k) for k in _IDENTITY_FIELDS):
+            try:
+                foreign.append((env.stat().st_mtime, theirs))
+            except OSError:  # pruned by another process since the listing
+                continue
+    if foreign:
+        _warn_once(
+            "compiled-plan cache %s holds kernels for this GPU built under another environment (%s); they cannot be reused, "
+            "so kernels compile on first use. Rebuild ahead-of-time bundles with the installed versions.",
+            root,
+            _mismatch(max(foreign, key=lambda f: f[0])[1], manifest),
+        )
 
 
 @contextmanager
@@ -929,14 +1045,13 @@ def record_entries():
         stack.pop()
 
 
-def _record(cache_key: str, symbol: str, options: str, portable: bool = False) -> None:
+def _record(compiled: Any) -> None:
+    """Record the entry ``compiled`` was loaded from: only that one is known to pass the key check."""
     stack = getattr(_RECORDING, "stack", None)
-    if not stack or not enabled() or "--enable-tvm-ffi" not in options:
+    entry = getattr(compiled, "_compiled_cache_entry", None)
+    if not stack or entry is None:
         return
-    manifest = environment_manifest(portable=True) if portable else environment_manifest()
-    if any(v == "unknown" for v in manifest.values()):
-        return
-    entry = _entry_dir(get_cache_dir(), manifest, f"{cache_key}|{symbol}|{options}")
+    entry = Path(entry)
     if (entry / _ENTRY).is_file() and (entry / _OBJECT).is_file() and entry not in stack[-1]:
         stack[-1].append(entry)
 
@@ -981,6 +1096,12 @@ def seed_entry(description: Dict[str, Any], data: bytes, device: Optional[int] =
         or record.get("schema") != _SCHEMA
     ):
         _count("seed_rejected")
+        if isinstance(environment, dict) and environment != manifest and all(environment.get(k) == manifest.get(k) for k in _IDENTITY_FIELDS):
+            _warn_once(
+                "a compiled-kernel bundle entry was built under another environment (%s) and is ignored, so its kernels compile "
+                "on first use. Rebuild the bundle with the installed versions.",
+                _mismatch(environment, manifest),
+            )
         return False
     entry = get_cache_dir() / _SCHEMA / _digest(_canonical(manifest)) / name
     if (entry / _ENTRY).is_file() and (entry / _OBJECT).is_file():
